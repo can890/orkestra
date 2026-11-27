@@ -22,8 +22,6 @@ import {
 } from '@/core/local-cache';
 import {
   buildActiveWorkList,
-  isConversationAwaitingPermission,
-  isConversationWorking,
   mapAccounts,
   mapAgentNames,
   mapConversations,
@@ -34,7 +32,6 @@ import {
   mapProjects,
   mapSessionSummaries,
   mapTasks,
-  mapTaskStats,
   mapUsage,
   resolveConversationTitle,
   type AccountView,
@@ -44,12 +41,12 @@ import {
   type ProjectView,
   type ProviderUsageView,
   type SessionSummaryView,
-  type TaskStatView,
   type TaskView,
 } from '@/core/mappers';
 import { pendingChats } from '@/core/mobile-outbox';
 import { showNativeNotification, triggerHaptic } from '@/core/native-bridge';
 import { createPairingRepository } from '@/core/pairing-store';
+import { phoneControl, watchPhoneControl } from '@/core/phone-control';
 import { createDeviceSecureStore } from '@/core/secure-store';
 import { getSnooze, useTaskSnoozes } from '@/core/task-snoozes';
 import { initTheme } from '@/core/theme';
@@ -58,8 +55,8 @@ import {
   FREE_CHAT_PROJECT_ID,
   LOCAL_HOST,
   REMOTE_TOPICS,
+  RemoteCallError,
   describeCallError,
-  isFreeChatProjectId,
   topicOf,
   unwrapResult,
   type LiveSubscription,
@@ -68,12 +65,14 @@ import {
 import { ConnectionBanner, GlobalPermissionBanner, Loading, SovraMark } from './ui/components';
 import { CreateModal, type CreateMode } from './ui/CreateModal';
 import { useConnectionStatus, useLive, useQuery } from './ui/hooks';
-import { FolderIcon, GaugeIcon, HomeIcon, PlusIcon, SettingsIcon } from './ui/icons';
+import { FolderIcon, GaugeIcon, MessageSquareIcon, SettingsIcon } from './ui/icons';
+import { TabBar, type TabId } from './ui/kit';
+import { NewChatSheet, type NewChatRequest } from './ui/NewChatSheet';
 import { NotificationsSheet } from './ui/NotificationsSheet';
 import { closeTopOverlay } from './ui/overlay-back';
 import { CORE_USAGE_PROVIDERS, primaryRemainingPercent } from './ui/ProviderBrand';
 import { QuickHostSheet } from './ui/QuickHostSheet';
-import { useRouter, type Route } from './ui/router';
+import { useRouter } from './ui/router';
 import { AccountsScreen } from './ui/screens/AccountsScreen';
 import { ConversationsScreen, TasksScreen } from './ui/screens/BrowseScreens';
 import { ChatScreen } from './ui/screens/ChatScreen';
@@ -81,7 +80,6 @@ import { HomeScreen } from './ui/screens/HomeScreen';
 import { PairingScreen } from './ui/screens/PairingScreen';
 import { ProjectsScreen } from './ui/screens/ProjectsScreen';
 import { SettingsScreen } from './ui/screens/SettingsScreen';
-import { SidebarDrawer } from './ui/SidebarDrawer';
 
 declare global {
   interface Window {
@@ -103,6 +101,12 @@ const QUICK_CHAT_PROVIDERS = [
   'gemini',
 ] as const;
 
+/** İlk mesajdan kısa görev başlığı: ilk satır, en çok 48 karakter. */
+function titleFromPrompt(prompt: string): string {
+  const firstLine = prompt.trim().split(/\r?\n/, 1)[0]!.trim();
+  return firstLine.length > 48 ? `${firstLine.slice(0, 47).trimEnd()}…` : firstLine;
+}
+
 function newMobileUuid(): string {
   const c = globalThis.crypto;
   if (typeof c?.randomUUID === 'function') return c.randomUUID();
@@ -120,7 +124,6 @@ const EMPTY_ACCOUNTS: AccountView[] = [];
 const EMPTY_HANDOFFS: Record<string, HandoffRecordView> = {};
 const EMPTY_SUPERSEDED: Record<string, string> = {};
 const EMPTY_NOTIFICATIONS: NotificationView[] = [];
-const EMPTY_TASK_STATS: Record<string, TaskStatView> = {};
 const EMPTY_TASKS_BY_ID: Record<string, TaskView> = {};
 
 function useAllProjectTasks(
@@ -172,58 +175,6 @@ function useAllProjectTasks(
   }, [api, connected, projectIdsKey]);
 
   return tasksById;
-}
-
-function useAllProjectTaskStats(
-  api: RemoteApi,
-  projects: readonly ProjectView[],
-  connected: boolean
-): Record<string, TaskStatView> {
-  const [stats, setStats] = useState<Record<string, TaskStatView>>(EMPTY_TASK_STATS);
-
-  const projectIdsKey = useMemo(
-    () =>
-      projects
-        .filter((p) => !isFreeChatProjectId(p.id))
-        .slice(0, 12)
-        .map((p) => p.id)
-        .sort()
-        .join(','),
-    [projects]
-  );
-
-  useEffect(() => {
-    if (!connected || !projectIdsKey) return;
-    const ids = projectIdsKey.split(',').filter(Boolean);
-    const byProject = new Map<string, Record<string, TaskStatView>>();
-    const subs: LiveSubscription<unknown>[] = [];
-    let active = true;
-
-    const emitMerged = () => {
-      if (!active) return;
-      const merged: Record<string, TaskStatView> = {};
-      for (const map of byProject.values()) {
-        Object.assign(merged, map);
-      }
-      setStats(merged);
-    };
-
-    for (const projectId of ids) {
-      const sub = api.live<unknown>(topicOf(REMOTE_TOPICS.taskStats, { projectId }), (raw) => {
-        byProject.set(projectId, mapTaskStats(raw));
-        emitMerged();
-      });
-      sub.ready.catch(() => {});
-      subs.push(sub);
-    }
-
-    return () => {
-      active = false;
-      for (const sub of subs) sub.dispose();
-    };
-  }, [api, connected, projectIdsKey]);
-
-  return stats;
 }
 
 export function App() {
@@ -373,10 +324,9 @@ function PairedWorkbench(props: {
   const { api, manager, record } = state;
   const status = useConnectionStatus(manager);
   const snoozes = useTaskSnoozes(api, status.kind === 'connected');
-  const { route, push, replace, back, goBack } = useRouter(
+  const { route, push, replace, back, goBack, navigateTab } = useRouter(
     JSON.stringify([record.deviceId, record.hostId])
   );
-  const [drawerOpen, setDrawerOpen] = useState(false);
   const [notificationsOpen, setNotificationsOpen] = useState(false);
   const [hostSwitcherOpen, setHostSwitcherOpen] = useState(false);
   const [addingHost, setAddingHost] = useState(false);
@@ -424,7 +374,14 @@ function PairedWorkbench(props: {
     }
   }, [record.hostId]);
 
-  // Android native geri tuşu/hareketi: önce modal/çekmece, sonra aktif ekran modalı, sonra önceki ekran
+  const [newChat, setNewChat] = useState<{ open: boolean; projectId: string | null }>({
+    open: false,
+    projectId: null,
+  });
+  const [newChatBusy, setNewChatBusy] = useState(false);
+  const [newChatError, setNewChatError] = useState<string | null>(null);
+
+  // Android native geri tuşu/hareketi: önce açık katman/alt sayfa, sonra aktif ekran modalı, sonra önceki ekran
   useEffect(() => {
     let toastTimer: ReturnType<typeof setTimeout> | null = null;
     window.__orkestraHandleBack = () => {
@@ -443,10 +400,6 @@ function PairedWorkbench(props: {
       }
       if (createSheet.open) {
         setCreateSheet((prev) => ({ ...prev, open: false }));
-        return 'handled';
-      }
-      if (drawerOpen) {
-        setDrawerOpen(false);
         return 'handled';
       }
       if (childBackHandlerRef.current?.()) {
@@ -473,9 +426,7 @@ function PairedWorkbench(props: {
       if (toastTimer) clearTimeout(toastTimer);
       delete window.__orkestraHandleBack;
     };
-  }, [addingHost, hostSwitcherOpen, notificationsOpen, createSheet.open, drawerOpen, goBack]);
-
-  const touchStart = useRef<{ x: number; y: number } | null>(null);
+  }, [addingHost, hostSwitcherOpen, notificationsOpen, createSheet.open, goBack]);
 
   const [cachedWb, setCachedWb] = useState<CachedWorkbench | null>(() =>
     getCachedWorkbenchSync(record.hostId)
@@ -496,11 +447,6 @@ function PairedWorkbench(props: {
   const projectList = projects.data ?? cachedWb?.projects ?? EMPTY_PROJECTS;
   const sessions = useAllHostSessions(api, projectList, status.kind === 'connected');
   const liveTasksById = useAllProjectTasks(api, projectList, status.kind === 'connected');
-  const liveTaskStats = useAllProjectTaskStats(api, projectList, status.kind === 'connected');
-  const taskStats =
-    Object.keys(liveTaskStats).length > 0
-      ? liveTaskStats
-      : (cachedWb?.taskStats ?? EMPTY_TASK_STATS);
   const accounts = useLive(api, topicOf(REMOTE_TOPICS.authList, { host: LOCAL_HOST }), mapAccounts);
   const notificationsLive = useLive(api, REMOTE_TOPICS.notificationsList, mapNotifications);
   const notificationList = notificationsLive.data ?? EMPTY_NOTIFICATIONS;
@@ -575,14 +521,22 @@ function PairedWorkbench(props: {
     agentNotificationPrefs.get,
     agentNotificationPrefs.get
   );
+  // Telefon kontrolü aynı yerel bağlantıyı kullanır: açıkken bildirimler kapalı olsa da bilgisayar
+  // listesi servise verilir. Durum uygulama öne gelince tazelenir (bildirimdeki "Durdur").
+  const phoneControlStatus = useSyncExternalStore(
+    phoneControl.subscribe,
+    phoneControl.get,
+    phoneControl.get
+  );
+  useEffect(() => watchPhoneControl(), []);
   const agentNotifySyncRef = useRef<AgentNotificationSync | null>(null);
   useEffect(() => {
     if (!isAgentNotificationBridgeAvailable()) return;
     agentNotifySyncRef.current ??= new AgentNotificationSync((json) => {
       configureAgentNotifications(json);
     });
-    agentNotifySyncRef.current.sync(agentNotifyPrefs, state.hosts);
-  }, [agentNotifyPrefs, state.hosts]);
+    agentNotifySyncRef.current.sync(agentNotifyPrefs, state.hosts, phoneControlStatus.enabled);
+  }, [agentNotifyPrefs, state.hosts, phoneControlStatus.enabled]);
   const nativeAgentAlerts = agentNotifyPrefs.enabled && isAgentNotificationBridgeAvailable();
 
   // Ön planda açık sohbet: yerel servis o sohbetin uyarısını göstermez.
@@ -622,7 +576,6 @@ function PairedWorkbench(props: {
       return;
     }
     setLaunchTarget(null);
-    setDrawerOpen(false);
     setNotificationsOpen(false);
     if (!conversation.chatCapable) return;
     push({
@@ -754,11 +707,6 @@ function PairedWorkbench(props: {
   useEffect(() => {
     if (accounts.data) saveCachedWorkbench(record.hostId, { accounts: accounts.data });
   }, [record.hostId, accounts.data]);
-  useEffect(() => {
-    if (Object.keys(liveTaskStats).length > 0) {
-      saveCachedWorkbench(record.hostId, { taskStats: liveTaskStats });
-    }
-  }, [record.hostId, liveTaskStats]);
 
   // Arka planda en son 5 sohbetin geçmişini sessizce ısıt (tıklayınca anında açılsın!)
   const prefetchedKeyRef = useRef('');
@@ -801,195 +749,124 @@ function PairedWorkbench(props: {
     };
   }, [api, record.hostId, status.kind, allConversations.data]);
 
-  const openCreate = useCallback((mode: CreateMode, projectId?: string) => {
-    setCreateSheet({ open: true, mode, projectId });
+  const openNewChat = useCallback((projectId?: string | null) => {
+    setNewChatError(null);
+    setNewChat({ open: true, projectId: projectId ?? null });
   }, []);
 
-  const quickCreateInFlight = useRef(false);
-  const quickStartChat = useCallback(
-    async (preferredProjectId?: string, preferredProviderId?: string) => {
-      if (quickCreateInFlight.current) return;
-      const normalProjects = projectList.filter((p) => !isFreeChatProjectId(p.id));
-      const project =
-        (preferredProjectId
-          ? normalProjects.find((p) => p.id === preferredProjectId)
-          : undefined) ??
-        normalProjects.find((p) => conversations.some((c) => c.projectId === p.id)) ??
-        normalProjects[0];
-
-      if (!project) {
-        openCreate('project');
+  /** Projeler ekranlarının "yeni" düğmeleri: görev → yeni sohbet sayfası, proje → proje formu. */
+  const openCreate = useCallback(
+    (mode: CreateMode, projectId?: string) => {
+      if (mode === 'task') {
+        openNewChat(projectId ?? null);
         return;
       }
-
-      const providerId =
-        preferredProviderId ??
-        selectedAgentId ??
-        conversations.find((c) => c.chatCapable && c.providerId)?.providerId ??
-        QUICK_CHAT_PROVIDERS.find((id) => Boolean(agentNames[id])) ??
-        'antigravity';
-
-      // Aynı proje + aynı ajanla açılmış boş bir "Yeni sohbet" varsa gereksiz worktree yaratma.
-      const untouched = conversations.find(
-        (c) =>
-          c.projectId === project.id &&
-          c.providerId === providerId &&
-          c.chatCapable &&
-          !c.hasSession &&
-          /^yeni\s+sohbet(?:\s*\(\d+\))?$/i.test(c.title.trim())
-      );
-      if (untouched) {
-        push({
-          name: 'chat',
-          conversationId: untouched.id,
-          title: untouched.title,
-          providerId: untouched.providerId,
-          projectId: project.id,
-          projectName: project.name,
-          taskId: untouched.taskId,
-          taskName: untouched.title,
-          workspaceId: project.repositoryWorkspaceId ?? undefined,
-        });
-        return;
-      }
-
-      quickCreateInFlight.current = true;
-      const taskId = newMobileUuid();
-      const conversationId = newMobileUuid();
-      try {
-        unwrapResult(
-          await api.call('tasks.createTask', {
-            id: taskId,
-            projectId: project.id,
-            taskConfig: {
-              version: '1',
-              name: 'Yeni sohbet',
-              initialConversation: {
-                id: conversationId,
-                provider: providerId,
-                title: 'Yeni sohbet',
-                type: 'acp',
-              },
-            },
-            workspaceConfig: {
-              version: '2',
-              git: { kind: 'none' },
-              workspace: project.repositoryWorkspaceId
-                ? { kind: 'repository-instance', workspaceId: project.repositoryWorkspaceId }
-                : { kind: 'new-worktree' },
-            },
-          })
-        );
-        handleSelectAgent(providerId);
-        allConversations.reload();
-        push({
-          name: 'chat',
-          conversationId,
-          title: 'Yeni sohbet',
-          providerId,
-          projectId: project.id,
-          projectName: project.name,
-          taskId,
-          taskName: 'Yeni sohbet',
-          workspaceId: project.repositoryWorkspaceId ?? undefined,
-        });
-      } catch {
-        openCreate('task', project.id);
-      } finally {
-        quickCreateInFlight.current = false;
-      }
+      setCreateSheet({ open: true, mode, projectId });
     },
-    [
-      api,
-      projectList,
-      conversations,
-      agentNames,
-      selectedAgentId,
-      handleSelectAgent,
-      allConversations,
-      openCreate,
-      push,
-    ]
+    [openNewChat]
   );
 
-  const startFreeChat = useCallback(
-    async (preferredProviderId?: string) => {
-      if (quickCreateInFlight.current) return;
-      const providerId = preferredProviderId ?? selectedAgentId ?? 'antigravity';
+  const quickCreateInFlight = useRef(false);
+  /**
+   * Yeni sohbet: proje (ya da serbest sohbet alanı) içinde görev açar; ilk mesaj varsa görevle
+   * birlikte gönderilir. Mesaj boşsa aynı yer + ajandaki dokunulmamış "Yeni sohbet" yeniden kullanılır.
+   */
+  const startChat = useCallback(
+    async (request: NewChatRequest): Promise<boolean> => {
+      if (quickCreateInFlight.current) return false;
       quickCreateInFlight.current = true;
+      setNewChatBusy(true);
+      setNewChatError(null);
+      const { providerId } = request;
+      const prompt = request.prompt.trim();
       try {
-        let freeProject: { id: string; repositoryWorkspaceId?: string | null } | null = null;
-        try {
-          const ensured = unwrapResult(
-            await api.call('projects.ensureFreeChatProject', undefined)
-          ) as { id?: string; repositoryWorkspaceId?: string | null } | null;
-          if (ensured?.id) {
-            freeProject = {
-              id: ensured.id,
-              repositoryWorkspaceId: ensured.repositoryWorkspaceId ?? null,
-            };
+        let target: { id: string; name?: string; repositoryWorkspaceId: string | null } | null =
+          null;
+        if (request.projectId) {
+          const project = projectList.find((p) => p.id === request.projectId);
+          if (!project) throw new RemoteCallError('Seçilen proje artık yok.', 'NOT_FOUND');
+          target = {
+            id: project.id,
+            name: project.name,
+            repositoryWorkspaceId: project.repositoryWorkspaceId,
+          };
+        } else {
+          try {
+            const ensured = unwrapResult(
+              await api.call('projects.ensureFreeChatProject', undefined)
+            ) as { id?: string; repositoryWorkspaceId?: string | null } | null;
+            if (ensured?.id) {
+              target = {
+                id: ensured.id,
+                repositoryWorkspaceId: ensured.repositoryWorkspaceId ?? null,
+              };
+            }
+          } catch {
+            // Eski masaüstü: listedeki serbest sohbet projesine düş.
+            const existing = projectList.find((p) => p.id === FREE_CHAT_PROJECT_ID);
+            if (existing) {
+              target = { id: existing.id, repositoryWorkspaceId: existing.repositoryWorkspaceId };
+            }
           }
-        } catch {
-          // Eski masaüstü sürümüyse listedeki serbest sohbet projesine düş.
-          const existing = projectList.find((p) => p.id === FREE_CHAT_PROJECT_ID);
-          if (existing) {
-            freeProject = {
-              id: existing.id,
-              repositoryWorkspaceId: existing.repositoryWorkspaceId,
-            };
+          if (!target) {
+            throw new RemoteCallError(
+              'Bu bilgisayarda serbest sohbet alanı açılamadı; bir proje seç.',
+              'NO_FREE_CHAT'
+            );
           }
         }
 
-        if (!freeProject) {
-          // Hiç serbest sohbet projesi yoksa ilk uygun projede başlat.
-          quickCreateInFlight.current = false;
-          await quickStartChat(undefined, providerId);
-          return;
-        }
-
-        const untouched = conversations.find(
-          (c) =>
-            c.projectId === freeProject!.id &&
-            c.providerId === providerId &&
-            c.chatCapable &&
-            !c.hasSession &&
-            /^yeni\s+sohbet(?:\s*\(\d+\))?$/i.test(c.title.trim())
-        );
-        if (untouched) {
-          push({
-            name: 'chat',
-            conversationId: untouched.id,
-            title: untouched.title,
-            providerId: untouched.providerId,
-            projectId: freeProject.id,
-            taskId: untouched.taskId,
-            taskName: untouched.title,
-            workspaceId: freeProject.repositoryWorkspaceId ?? undefined,
-          });
-          return;
+        const projectName = target.name;
+        const workspaceId = target.repositoryWorkspaceId ?? undefined;
+        if (!prompt) {
+          const untouched = conversations.find(
+            (c) =>
+              c.projectId === target.id &&
+              c.providerId === providerId &&
+              c.chatCapable &&
+              !c.hasSession &&
+              /^yeni\s+sohbet(?:\s*\(\d+\))?$/i.test(c.title.trim())
+          );
+          if (untouched) {
+            handleSelectAgent(providerId);
+            push({
+              name: 'chat',
+              conversationId: untouched.id,
+              title: untouched.title,
+              providerId: untouched.providerId,
+              projectId: target.id,
+              projectName,
+              taskId: untouched.taskId,
+              taskName: untouched.title,
+              workspaceId,
+            });
+            return true;
+          }
         }
 
         const taskId = newMobileUuid();
         const conversationId = newMobileUuid();
+        const title = prompt ? titleFromPrompt(prompt) : 'Yeni sohbet';
         unwrapResult(
           await api.call('tasks.createTask', {
             id: taskId,
-            projectId: freeProject.id,
+            projectId: target.id,
             taskConfig: {
               version: '1',
-              name: 'Yeni sohbet',
+              name: title,
               initialConversation: {
                 id: conversationId,
                 provider: providerId,
-                title: 'Yeni sohbet',
+                title,
                 type: 'acp',
+                ...(prompt ? { initialPrompt: prompt } : {}),
               },
             },
             workspaceConfig: {
               version: '2',
               git: { kind: 'none' },
-              workspace: freeProject.repositoryWorkspaceId
-                ? { kind: 'repository-instance', workspaceId: freeProject.repositoryWorkspaceId }
+              workspace: target.repositoryWorkspaceId
+                ? { kind: 'repository-instance', workspaceId: target.repositoryWorkspaceId }
                 : { kind: 'new-worktree' },
             },
           })
@@ -999,71 +876,24 @@ function PairedWorkbench(props: {
         push({
           name: 'chat',
           conversationId,
-          title: 'Yeni sohbet',
+          title,
           providerId,
-          projectId: freeProject.id,
+          projectId: target.id,
+          projectName,
           taskId,
-          taskName: 'Yeni sohbet',
-          workspaceId: freeProject.repositoryWorkspaceId ?? undefined,
+          taskName: title,
+          workspaceId,
         });
-      } catch {
-        openCreate('task');
+        return true;
+      } catch (error) {
+        setNewChatError(describeCallError(error));
+        return false;
       } finally {
         quickCreateInFlight.current = false;
+        setNewChatBusy(false);
       }
     },
-    [
-      api,
-      projectList,
-      conversations,
-      selectedAgentId,
-      handleSelectAgent,
-      allConversations,
-      openCreate,
-      push,
-      quickStartChat,
-    ]
-  );
-
-  const openTaskDirectly = useCallback(
-    (project: ProjectView, task: TaskView) => {
-      const taskConvs = conversations.filter((c) => c.taskId === task.id && c.chatCapable);
-      if (taskConvs.length > 0) {
-        const preferred =
-          taskConvs.find(
-            (c) =>
-              isConversationWorking(c, sessions[c.id]) ||
-              isConversationAwaitingPermission(c, sessions[c.id])
-          ) ?? taskConvs[0]!;
-        push({
-          name: 'chat',
-          conversationId: preferred.id,
-          title: preferred.title,
-          providerId: preferred.providerId,
-          projectId: project.id,
-          projectName: project.name,
-          taskId: task.id,
-          taskName: task.name,
-          workspaceId: task.workspaceId ?? undefined,
-        });
-      } else {
-        push({
-          name: 'conversations',
-          projectId: project.id,
-          projectName: project.name,
-          taskId: task.id,
-          taskName: task.name,
-        });
-      }
-    },
-    [conversations, sessions, push]
-  );
-
-  const handleDrawerNavigate = useCallback(
-    (next: Route) => {
-      push(next);
-    },
-    [push]
+    [api, projectList, conversations, handleSelectAgent, allConversations, push]
   );
 
   const activeChatRoute = useMemo(() => {
@@ -1166,12 +996,6 @@ function PairedWorkbench(props: {
     });
   }, [usage]);
 
-  const refreshAllData = useCallback(() => {
-    allConversations.reload();
-    handoffQuery.reload();
-    setUsageTick((v) => v + 1);
-  }, [allConversations, handoffQuery]);
-
   const handleOpenNotification = useCallback(
     (item: NotificationView) => {
       if (item.readAt === null) {
@@ -1246,42 +1070,23 @@ function PairedWorkbench(props: {
     allConversations.reload();
   }, [handoffQuery, allConversations]);
 
-  const showDock =
-    route.name === 'home' ||
-    route.name === 'projects' ||
-    route.name === 'accounts' ||
-    route.name === 'settings';
+  const activeTab: TabId | null =
+    route.name === 'home'
+      ? 'home'
+      : route.name === 'projects' || route.name === 'tasks' || route.name === 'conversations'
+        ? 'projects'
+        : route.name === 'accounts'
+          ? 'accounts'
+          : route.name === 'settings'
+            ? 'settings'
+            : null;
 
   const firstPermItem = pendingPermissionItems[0];
 
   return (
-    <div
-      className="app"
-      onTouchStart={(event) => {
-        const touch = event.touches[0];
-        if (!touch) return;
-        if (!drawerOpen && touch.clientX <= 26) {
-          touchStart.current = { x: touch.clientX, y: touch.clientY };
-        } else if (drawerOpen) {
-          touchStart.current = { x: touch.clientX, y: touch.clientY };
-        } else {
-          touchStart.current = null;
-        }
-      }}
-      onTouchEnd={(event) => {
-        const start = touchStart.current;
-        touchStart.current = null;
-        const touch = event.changedTouches[0];
-        if (!start || !touch) return;
-        const dx = touch.clientX - start.x;
-        const dy = Math.abs(touch.clientY - start.y);
-        if (dy > 55) return;
-        if (!drawerOpen && dx > 56) setDrawerOpen(true);
-        if (drawerOpen && dx < -56) setDrawerOpen(false);
-      }}
-    >
+    <div className="app">
       <ConnectionBanner status={status} session={session} />
-      {firstPermItem ? (
+      {firstPermItem && route.name !== 'home' ? (
         <GlobalPermissionBanner
           count={pendingPermissionItems.length}
           title={firstPermItem.title}
@@ -1312,27 +1117,33 @@ function PairedWorkbench(props: {
             conversations={conversations}
             conversationsLoading={allConversations.loading && conversations.length === 0}
             sessions={sessions}
-            taskStats={taskStats}
             snoozes={snoozes.items}
             snoozeError={snoozes.error}
             onUpdateSnooze={snoozes.update}
-            usage={usage}
             agentNames={agentNames}
             hostName={activeHostName}
-            hostCount={state.hosts.length}
             status={status}
             unreadNotificationCount={unreadNotificationCount}
             selectedAgentId={selectedAgentId}
-            onSelectAgent={handleSelectAgent}
             onOpenHostSwitcher={() => setHostSwitcherOpen(true)}
-            onRefreshAll={refreshAllData}
             onOpenNotifications={() => setNotificationsOpen(true)}
-            onOpenMenu={() => setDrawerOpen(true)}
-            onOpenCreate={openCreate}
-            onStartFreeChat={(providerId) => void startFreeChat(providerId)}
-            onQuickStartChat={(projectId, providerId) => void quickStartChat(projectId, providerId)}
-            push={push}
-            replace={replace}
+            onOpenNewChat={() => openNewChat(null)}
+            onOpenConversation={(target) =>
+              push({
+                name: 'chat',
+                conversationId: target.conversation.id,
+                title: target.conversation.title,
+                providerId: target.conversation.providerId,
+                projectId: target.projectId,
+                projectName: target.projectName ?? undefined,
+                taskId: target.taskId,
+                taskName: target.taskName,
+                workspaceId: target.workspaceId ?? undefined,
+              })
+            }
+            onOpenProject={(projectId, projectName) =>
+              push({ name: 'tasks', projectId, projectName })
+            }
           />
         ) : null}
 
@@ -1343,9 +1154,8 @@ function PairedWorkbench(props: {
             error={projects.error}
             conversations={conversations}
             sessions={sessions}
-            onOpenMenu={() => setDrawerOpen(true)}
             onOpenCreate={openCreate}
-            onQuickStartChat={(projectId) => void quickStartChat(projectId)}
+            onQuickStartChat={(projectId) => openNewChat(projectId)}
             push={push}
           />
         ) : null}
@@ -1355,14 +1165,14 @@ function PairedWorkbench(props: {
             api={api}
             projectId={route.projectId}
             projectName={route.projectName}
+            projectPath={projectList.find((p) => p.id === route.projectId)?.path}
             conversations={conversations}
             snoozes={snoozes.items}
             snoozeError={snoozes.error}
             onUpdateSnooze={snoozes.update}
             sessions={sessions}
-            onOpenMenu={() => setDrawerOpen(true)}
             onOpenCreate={openCreate}
-            onQuickStartChat={(projectId) => void quickStartChat(projectId)}
+            onQuickStartChat={(projectId) => openNewChat(projectId)}
             push={push}
             back={back}
           />
@@ -1378,7 +1188,6 @@ function PairedWorkbench(props: {
             taskName={route.taskName}
             sessions={sessions}
             agentNames={agentNames}
-            onOpenMenu={() => setDrawerOpen(true)}
             push={push}
             back={back}
           />
@@ -1409,7 +1218,6 @@ function PairedWorkbench(props: {
             onRefreshHandoffs={refreshHandoffsAndConversations}
             onRefreshUsage={() => setUsageTick((v) => v + 1)}
             onRegisterBackHandler={registerChildBackHandler}
-            onOpenMenu={() => setDrawerOpen(true)}
             onSwitchConversation={replace}
             back={back}
           />
@@ -1426,7 +1234,6 @@ function PairedWorkbench(props: {
             agentNames={agentNames}
             hostName={activeHostName}
             onRefreshUsage={() => setUsageTick((v) => v + 1)}
-            onOpenMenu={() => setDrawerOpen(true)}
           />
         ) : null}
 
@@ -1437,7 +1244,6 @@ function PairedWorkbench(props: {
             hosts={state.hosts}
             manager={manager}
             onAddHost={() => setAddingHost(true)}
-            onOpenMenu={() => setDrawerOpen(true)}
           />
         ) : null}
       </div>
@@ -1458,88 +1264,31 @@ function PairedWorkbench(props: {
         </div>
       ) : null}
 
-      {showDock ? (
-        <nav className="bottom-dock" aria-label="Ana gezinme">
-          <button
-            type="button"
-            className={`dock-item ${route.name === 'home' ? 'is-active' : ''}`}
-            onClick={() => {
-              triggerHaptic('light');
-              push({ name: 'home' });
-            }}
-          >
-            <span className="dock-icon-wrap">
-              <HomeIcon size={20} />
-              {pendingPermissionItems.length > 0 ? <span className="dock-dot is-warn" /> : null}
-            </span>
-            <span>Ana ekran</span>
-          </button>
-          <button
-            type="button"
-            className={`dock-item ${route.name === 'projects' ? 'is-active' : ''}`}
-            onClick={() => {
-              triggerHaptic('light');
-              push({ name: 'projects' });
-            }}
-          >
-            <FolderIcon size={20} />
-            <span>Projeler</span>
-          </button>
-          <button
-            type="button"
-            className="dock-fab"
-            onClick={() => {
-              triggerHaptic('medium');
-              if (route.name === 'projects') openCreate('project');
-              else void startFreeChat(selectedAgentId);
-            }}
-            aria-label={route.name === 'projects' ? 'Yeni proje başlat' : 'Serbest sohbet başlat'}
-          >
-            <PlusIcon size={22} />
-          </button>
-          <button
-            type="button"
-            className={`dock-item ${route.name === 'accounts' ? 'is-active' : ''}`}
-            onClick={() => {
-              triggerHaptic('light');
-              push({ name: 'accounts' });
-            }}
-          >
-            <span className="dock-icon-wrap">
-              <GaugeIcon size={20} />
-              {lowQuotaAlert ? <span className="dock-dot is-danger" /> : null}
-            </span>
-            <span>Limitler</span>
-          </button>
-          <button
-            type="button"
-            className={`dock-item ${route.name === 'settings' ? 'is-active' : ''}`}
-            onClick={() => {
-              triggerHaptic('light');
-              push({ name: 'settings' });
-            }}
-          >
-            <SettingsIcon size={20} />
-            <span>Ayarlar</span>
-          </button>
-        </nav>
+      {activeTab ? (
+        <TabBar
+          active={activeTab}
+          onSelect={(id) => {
+            if (id === activeTab && id !== 'projects') return;
+            navigateTab({ name: id });
+          }}
+          items={[
+            {
+              id: 'home',
+              label: 'Sohbetler',
+              icon: <MessageSquareIcon size={22} />,
+              dot: activeTab !== 'home' && pendingPermissionItems.length > 0 ? 'warn' : null,
+            },
+            { id: 'projects', label: 'Projeler', icon: <FolderIcon size={22} /> },
+            {
+              id: 'accounts',
+              label: 'Limitler',
+              icon: <GaugeIcon size={22} />,
+              dot: lowQuotaAlert ? 'danger' : null,
+            },
+            { id: 'settings', label: 'Ayarlar', icon: <SettingsIcon size={22} /> },
+          ]}
+        />
       ) : null}
-
-      <SidebarDrawer
-        open={drawerOpen}
-        onClose={() => setDrawerOpen(false)}
-        api={api}
-        hostName={activeHostName}
-        status={status}
-        projects={projectList}
-        conversations={conversations}
-        sessions={sessions}
-        agentNames={agentNames}
-        route={route}
-        onNavigate={handleDrawerNavigate}
-        onOpenTask={openTaskDirectly}
-        onOpenHostSwitcher={() => setHostSwitcherOpen(true)}
-      />
 
       <CreateModal
         open={createSheet.open}
@@ -1554,6 +1303,25 @@ function PairedWorkbench(props: {
           setCreateSheet((prev) => ({ ...prev, open: false }));
           allConversations.reload();
           push(nextRoute);
+        }}
+      />
+
+      <NewChatSheet
+        open={newChat.open}
+        providers={QUICK_CHAT_PROVIDERS}
+        selectedProviderId={selectedAgentId}
+        projects={projectList}
+        conversations={conversations}
+        usage={usage}
+        agentNames={agentNames}
+        initialProjectId={newChat.projectId}
+        busy={newChatBusy}
+        error={newChatError}
+        onClose={() => setNewChat((prev) => ({ ...prev, open: false }))}
+        onSubmit={(request) => {
+          void startChat(request).then((started) => {
+            if (started) setNewChat((prev) => ({ ...prev, open: false }));
+          });
         }}
       />
 

@@ -38,7 +38,7 @@ export function applyTheme(mode: ThemeMode): void {
   document.documentElement.dataset.theme = resolved;
   const isDark = resolved === 'dark';
   const meta = document.querySelector('meta[name="theme-color"]');
-  if (meta) meta.setAttribute('content', isDark ? '#090a0d' : '#f5f7fa');
+  if (meta) meta.setAttribute('content', isDark ? '#0b0c0e' : '#f3f4f6');
   try {
     window.SovraNative?.setSystemBars?.(isDark);
   } catch {

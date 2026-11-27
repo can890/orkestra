@@ -28,6 +28,8 @@ public final class AgentNotifyStore {
     private static final String KEY_PREFS = "prefs";
     private static final String KEY_HOSTS = "hosts_enc";
     private static final String KEY_DISMISSED = "ongoing_dismissed_signature";
+    /** Telefon kontrolü (phone-control.md §1): varsayılan KAPALI; yalnızca kullanıcı açar. */
+    private static final String KEY_PHONE_CONTROL = "phone_control_enabled";
     private static final String KEYSTORE_ALIAS = "orkestra_agent_notify_hosts";
     private static final int MAX_HOSTS = 8;
 
@@ -161,6 +163,20 @@ public final class AgentNotifyStore {
         } catch (Exception error) {
             return false;
         }
+    }
+
+    public boolean loadPhoneControlEnabled() {
+        return prefs.getBoolean(KEY_PHONE_CONTROL, false);
+    }
+
+    public void savePhoneControlEnabled(boolean enabled) {
+        // `commit`: Durdur/anahtar sonrası hemen okunur (servis, yürütücü, köprü).
+        prefs.edit().putBoolean(KEY_PHONE_CONTROL, enabled).commit();
+    }
+
+    /** Servis ya da bilgisayar listesi gerekiyor mu (bildirimler ya da telefon kontrolü açık)? */
+    public boolean needsService() {
+        return loadPrefs().enabled || loadPhoneControlEnabled();
     }
 
     public String loadDismissedSignature() {

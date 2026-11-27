@@ -40,6 +40,7 @@ import androidx.core.content.FileProvider;
 import androidx.core.view.WindowInsetsControllerCompat;
 import app.orkestra.mobile.agentnotify.AgentNotifyBridge;
 import app.orkestra.mobile.mediaproxy.MediaProxyHost;
+import app.orkestra.mobile.phonecontrol.PhoneControlBridge;
 import app.orkestra.mobile.widgets.SovraWidgetStore;
 import com.getcapacitor.BridgeActivity;
 import java.io.ByteArrayOutputStream;
@@ -54,8 +55,8 @@ import java.util.concurrent.ConcurrentHashMap;
 import org.json.JSONObject;
 
 public class MainActivity extends BridgeActivity {
-    private static final int DARK_BG = Color.parseColor("#090A0D");
-    private static final int LIGHT_BG = Color.parseColor("#F5F7FA");
+    private static final int DARK_BG = Color.parseColor("#0B0C0E");
+    private static final int LIGHT_BG = Color.parseColor("#F3F4F6");
     private static final String CHANNEL_DEFAULT = "sovra_updates";
     private static final String CHANNEL_URGENT = "sovra_approvals";
     private static final int REQ_POST_NOTIFICATIONS = 4201;
@@ -522,6 +523,24 @@ public class MainActivity extends BridgeActivity {
             String target = pendingLaunchTarget;
             pendingLaunchTarget = null;
             return target != null ? target : "";
+        }
+
+        /** Telefon kontrolü durumu: `{available, enabled, accessibilityEnabled, supported, hosts…}`. */
+        @JavascriptInterface
+        public String phoneControlStatus() {
+            return PhoneControlBridge.status(MainActivity.this);
+        }
+
+        /** Telefon kontrolü anahtarı; güncel durum JSON'unu döner. */
+        @JavascriptInterface
+        public String phoneControlSetEnabled(boolean enabled) {
+            return PhoneControlBridge.setEnabled(MainActivity.this, enabled);
+        }
+
+        @JavascriptInterface
+        public boolean phoneControlOpenAccessibilitySettings() {
+            runOnUiThread(() -> PhoneControlBridge.openAccessibilitySettings(MainActivity.this));
+            return true;
         }
 
         /** Yerel medya vekili var mı (JS özellik denetimi). */

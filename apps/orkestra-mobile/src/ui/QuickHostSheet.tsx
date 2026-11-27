@@ -2,8 +2,10 @@ import type { AppSession } from '@/core/app-session';
 import { describeStatus, type ConnectionStatus } from '@/core/connection-state';
 import { triggerHaptic } from '@/core/native-bridge';
 import type { PairingRecord } from '@/core/pairing-store';
-import { CheckIcon, GlobeIcon, LaptopIcon, PlusIcon, RefreshIcon, XIcon } from './icons';
+import { GlobeIcon, LaptopIcon, PlusIcon, RefreshIcon } from './icons';
+import { Button, IconButton, Option, Sheet } from './kit';
 
+/** Üst çubuktaki bilgisayar adından açılan hızlı bilgisayar değiştirici. */
 export function QuickHostSheet(props: {
   open: boolean;
   session: AppSession;
@@ -13,117 +15,91 @@ export function QuickHostSheet(props: {
   onAddHost: () => void;
   onClose: () => void;
 }) {
-  if (!props.open) return null;
-
   return (
-    <div className="sheet-layer" role="dialog" aria-modal="true" aria-label="Bilgisayar değiştir">
-      <div className="sheet-backdrop" onClick={props.onClose} />
-      <div className="sheet-panel">
-        <div className="sheet-handle" aria-hidden="true" />
-        <div className="sheet-header">
-          <div className="sheet-title-group">
-            <h2 className="sheet-title">Bilgisayarlar</h2>
-            <p className="sheet-subtitle">{describeStatus(props.status)}</p>
-          </div>
-          <button
-            type="button"
-            className="wb-icon-btn sm"
-            onClick={() => {
-              triggerHaptic('light');
-              props.session.refresh();
-            }}
-            aria-label="Bağlantıyı yenile"
-            title="Bağlantıyı yenile"
-          >
-            <RefreshIcon size={15} />
-          </button>
-          <button
-            type="button"
-            className="wb-icon-btn sm"
-            onClick={props.onClose}
-            aria-label="Kapat"
-          >
-            <XIcon size={17} />
-          </button>
-        </div>
-
-        <div className="sheet-body">
-          <div className="host-list">
-            {props.hosts.map((host) => {
-              const isActive = host.hostId === props.activeRecord.hostId;
-              const tunnel = host.addresses.find((a) => a.startsWith('wss://'));
-              const connected = isActive && props.status.kind === 'connected';
-              const failed = isActive && props.status.kind === 'failed';
-              return (
-                <button
-                  key={host.hostId}
-                  type="button"
-                  className={`host-row ${isActive ? 'is-active' : ''}`}
-                  onClick={() => {
-                    triggerHaptic('medium');
-                    if (!isActive) {
-                      void props.session.switchHost(host.hostId);
-                    } else {
-                      props.session.refresh();
-                    }
-                    props.onClose();
-                  }}
-                >
-                  <span className="host-row-icon">
-                    <LaptopIcon size={16} />
+    <Sheet
+      open={props.open}
+      onClose={props.onClose}
+      title="Bilgisayarlar"
+      subtitle={describeStatus(props.status)}
+      headerAction={
+        <IconButton
+          label="Bağlantıyı yenile"
+          onClick={() => {
+            props.session.refresh();
+          }}
+        >
+          <RefreshIcon size={19} />
+        </IconButton>
+      }
+      footer={
+        <Button
+          variant="secondary"
+          block
+          leading={<PlusIcon size={17} />}
+          onClick={() => {
+            props.onClose();
+            props.onAddHost();
+          }}
+        >
+          Bilgisayar ekle
+        </Button>
+      }
+    >
+      <div role="listbox" aria-label="Bilgisayar seç" className="hs-list">
+        {props.hosts.map((host) => {
+          const isActive = host.hostId === props.activeRecord.hostId;
+          const tunnel = host.addresses.find((a) => a.startsWith('wss://'));
+          const tone = !isActive
+            ? null
+            : props.status.kind === 'connected'
+              ? 'ok'
+              : props.status.kind === 'failed'
+                ? 'err'
+                : 'warn';
+          return (
+            <Option
+              key={host.hostId}
+              selected={isActive}
+              onSelect={() => {
+                triggerHaptic('medium');
+                if (!isActive) void props.session.switchHost(host.hostId);
+                else props.session.refresh();
+                props.onClose();
+              }}
+              leading={
+                <span className={`hs-tile${isActive ? ' is-active' : ''}`}>
+                  <LaptopIcon size={19} />
+                </span>
+              }
+              title={host.hostName || 'Adsız bilgisayar'}
+              subtitle={
+                <span className="hs-sub">
+                  {tone ? (
+                    <>
+                      <span className={`set-dot is-${tone}`} aria-hidden="true" />
+                      <span>
+                        {tone === 'ok' ? 'Bağlı' : tone === 'err' ? 'Ulaşılamadı' : 'Bağlanıyor'}
+                      </span>
+                      <span className="hs-sep">·</span>
+                    </>
+                  ) : null}
+                  {tunnel ? <GlobeIcon size={12} className="hs-globe" /> : null}
+                  <span className="hs-addr mono">
+                    {tunnel
+                      ? tunnel.replace(/^wss:\/\//, '')
+                      : `${host.addresses[0] ?? 'yerel'}:${host.port}`}
                   </span>
-                  <span className="host-row-main">
-                    <span className="host-row-name-line">
-                      <span className="host-row-name">{host.hostName || 'Adsız bilgisayar'}</span>
-                      {tunnel ? (
-                        <span className="host-tunnel-tag">
-                          <GlobeIcon size={10} />
-                          <span>Tünel</span>
-                        </span>
-                      ) : null}
-                    </span>
-                    <span className="host-row-sub mono">
-                      {tunnel
-                        ? tunnel.replace(/^wss:\/\//, '')
-                        : `${host.addresses[0] ?? 'yerel'}:${host.port}`}
-                    </span>
-                  </span>
-                  {isActive ? (
-                    <span
-                      className={`host-active-badge ${
-                        connected ? 'is-ok' : failed ? 'is-err' : 'is-warn'
-                      }`}
-                    >
-                      <CheckIcon size={12} />
-                      <span>{connected ? 'Bağlı' : failed ? 'Ulaşılamadı' : 'Bağlanıyor'}</span>
-                    </span>
-                  ) : (
-                    <span className="host-switch-label">Geç</span>
-                  )}
-                </button>
-              );
-            })}
-          </div>
-
-          <p className="muted-note">
-            {props.hosts.length > 1
-              ? 'Aktif bilgisayar kapalıysa Sovra otomatik olarak açık diğer bilgisayara geçer.'
-              : 'İkinci bilgisayarını (Mac / Huawei) ekleyerek otomatik geçişi açabilirsin.'}
-          </p>
-
-          <button
-            type="button"
-            className="btn btn-secondary full"
-            onClick={() => {
-              props.onClose();
-              props.onAddHost();
-            }}
-          >
-            <PlusIcon size={15} />
-            <span>Yeni bilgisayar ekle</span>
-          </button>
-        </div>
+                </span>
+              }
+            />
+          );
+        })}
       </div>
-    </div>
+      <p className="hs-note">
+        {props.hosts.length > 1
+          ? 'Etkin bilgisayar kapalıysa Sovra açık olana kendiliğinden geçer.'
+          : 'İkinci bilgisayarını (Mac / Huawei) ekleyince otomatik geçiş açılır.'}
+      </p>
+    </Sheet>
   );
 }

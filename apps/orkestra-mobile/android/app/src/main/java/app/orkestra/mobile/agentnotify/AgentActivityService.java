@@ -21,6 +21,10 @@ import androidx.core.app.ServiceCompat;
 import androidx.core.content.ContextCompat;
 import app.orkestra.mobile.MainActivity;
 import app.orkestra.mobile.R;
+import app.orkestra.mobile.phonecontrol.PhoneControl;
+import app.orkestra.mobile.phonecontrol.PhoneControlAccessibilityService;
+import app.orkestra.mobile.phonecontrol.PhoneControlExecutor;
+import app.orkestra.mobile.phonecontrol.PhoneControlSession;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
@@ -28,21 +32,30 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
+import org.json.JSONObject;
 
 /**
- * Arka plan ajan bildirimleri için ön plan servisi (Android 14+: `specialUse`). Etkinken her
- * eşleşmiş bilgisayara bir {@link HostLink} açar, ajan etkinliğini {@link ActivityBook}'ta toplar,
- * geçişlerde uyarı bildirimi ve "çalışan ajanlar" kartını gösterir. Bulut/push yoktur: bağlantı
- * doğrudan bilgisayara (LAN / Tailscale / wss tünel) gider.
+ * Arka plan ajan bildirimleri ve telefon kontrolü için ön plan servisi (Android 14+: `specialUse`).
+ * Ajan bildirimleri YA DA telefon kontrolü açıkken çalışır; her eşleşmiş bilgisayara bir
+ * {@link HostLink} açar. Bildirimler açıksa ajan etkinliğini {@link ActivityBook}'ta toplar,
+ * geçişlerde uyarı bildirimi ve "çalışan ajanlar" kartını gösterir. Telefon kontrolü açıksa aynı
+ * oturumda masaüstünün komutlarını yürütür ve "Telefon kontrolü açık" bildirimini (Durdur düğmeli)
+ * gösterir. Bulut/push yoktur: bağlantı doğrudan bilgisayara (LAN / Tailscale / wss tünel) gider.
  */
 public final class AgentActivityService extends Service implements HostLink.Listener {
     public static final String ACTION_RELOAD = "app.orkestra.mobile.agentnotify.RELOAD";
     public static final String ACTION_STOP = "app.orkestra.mobile.agentnotify.STOP";
     public static final String ACTION_HIDE_CARD = "app.orkestra.mobile.agentnotify.HIDE_CARD";
+    /** Telefon kontrolü tercihi ya da erişilebilirlik durumu değişti: `hello`'yu yenile. */
+    public static final String ACTION_PHONE_REFRESH = "app.orkestra.mobile.agentnotify.PHONE_REFRESH";
+    /** "Telefon kontrolü açık" bildirimindeki Durdur düğmesi. */
+    public static final String ACTION_PHONE_STOP = "app.orkestra.mobile.agentnotify.PHONE_STOP";
     public static final String ACTION_OPEN_CONVERSATION = "app.orkestra.mobile.OPEN_CONVERSATION";
     public static final String EXTRA_HOST_ID = "orkestra.hostId";
     public static final String EXTRA_CONVERSATION_ID = "orkestra.conversationId";
     static final int ONGOING_ID = 4310;
+    /** Bildirimler de açıkken ayrı gösterilen telefon kontrolü bildirimi. */
+    static final int PHONE_ID = 4312;
     private static final long PRUNE_INTERVAL_MS = 60_000;
     private static final String CLIENT_NAME = "Android (arka plan bildirimleri)";
 
@@ -63,6 +76,25 @@ public final class AgentActivityService extends Service implements HostLink.List
     private String dismissedSignature = "";
     private String lastPostedKey = "";
     private ConnectivityManager.NetworkCallback networkCallback;
+    private PhoneControlExecutor phoneExecutor;
+    private String lastPhoneKey = "";
+    /** Tüm bağlantılarda ortak telefon kontrolü işleyicisi (tercih her çağrıda okunur). */
+    private final PhoneControlSession.Handler phoneHandler = new PhoneControlSession.Handler() {
+        @Override
+        public boolean enabled() {
+            return store != null && store.loadPhoneControlEnabled();
+        }
+
+        @Override
+        public JSONObject hello(boolean enabled) {
+            return PhoneControl.hello(AgentActivityService.this, enabled);
+        }
+
+        @Override
+        public void execute(JSONObject event, PhoneControlSession.Responder responder) {
+            phoneExecutor().submit(event, responder);
+        }
+    };
     private final Runnable pruneTick = new Runnable() {
         @Override
         public void run() {
@@ -79,6 +111,29 @@ public final class AgentActivityService extends Service implements HostLink.List
     public static void stop(Context context) {
         if (!running) return;
         context.startService(new Intent(context, AgentActivityService.class).setAction(ACTION_STOP));
+    }
+
+    /**
+     * Telefon kontrolü durumu değişti (erişilebilirlik servisi bağlandı/koptu): çalışıyorsa
+     * bağlantılara güncel `hello`'yu gönderttirir.
+     */
+    public static void refreshPhoneControl(Context context) {
+        if (!running) return;
+        try {
+            context.startService(new Intent(context, AgentActivityService.class).setAction(ACTION_PHONE_REFRESH));
+        } catch (RuntimeException ignored) {
+            // Arka plan başlatma kısıtı: bir sonraki bağlantıda `hello` zaten güncel gider.
+        }
+    }
+
+    /** Kullanıcı telefon kontrolünü açtı/kapattı (ayarlar köprüsü). */
+    public static void phoneControlChanged(Context context) {
+        if (running) {
+            refreshPhoneControl(context);
+            return;
+        }
+        AgentNotifyStore store = new AgentNotifyStore(context);
+        if (store.loadPhoneControlEnabled() && !store.loadHosts().isEmpty()) reload(context);
     }
 
     @Override
@@ -102,6 +157,19 @@ public final class AgentActivityService extends Service implements HostLink.List
         if (!inForeground && !enterForeground()) {
             shutdown();
             return START_NOT_STICKY;
+        }
+        if (ACTION_PHONE_STOP.equals(action)) {
+            // Durdur: anahtarı kapat; bildirimler de kapalıysa servisin sır kopyasını sil (JS kapatınca
+            // da aynısı olur). Bağlantılar kapanmadan önce masaüstüne `hello {enabled:false}` gider.
+            store.savePhoneControlEnabled(false);
+            PhoneControl.lastAction = null;
+            if (!store.loadPrefs().enabled) store.saveHosts(new ArrayList<>());
+            refreshPhoneLinks();
+            return START_STICKY;
+        }
+        if (ACTION_PHONE_REFRESH.equals(action)) {
+            refreshPhoneLinks();
+            return START_STICKY;
         }
         if (ACTION_HIDE_CARD.equals(action)) {
             dismissedSignature = book.summary(System.currentTimeMillis()).signature;
@@ -133,9 +201,28 @@ public final class AgentActivityService extends Service implements HostLink.List
         }
     }
 
+    /** Yaşayan bağlantılarda telefon kontrolünü eşitle, sonra yapılandırmayı yeniden yükle. */
+    private void refreshPhoneLinks() {
+        for (HostLink link : links.values()) link.refreshPhoneControl();
+        lastPhoneKey = "";
+        reloadConfiguration();
+    }
+
+    private synchronized PhoneControlExecutor phoneExecutor() {
+        if (phoneExecutor == null) {
+            phoneExecutor = new PhoneControlExecutor(this, summary -> main.post(() -> {
+                PhoneControl.lastAction = summary;
+                updateOngoing();
+            }));
+        }
+        return phoneExecutor;
+    }
+
     private void reloadConfiguration() {
         prefs = store.loadPrefs();
-        List<HostConfig> hosts = prefs.enabled ? store.loadHosts() : new ArrayList<>();
+        // Bildirimler kapalı olsa da telefon kontrolü açıksa bağlantılar gerekir.
+        boolean needed = prefs.enabled || store.loadPhoneControlEnabled();
+        List<HostConfig> hosts = needed ? store.loadHosts() : new ArrayList<>();
         if (hosts.isEmpty()) {
             shutdown();
             return;
@@ -150,11 +237,12 @@ public final class AgentActivityService extends Service implements HostLink.List
                 links.remove(hostId);
                 book.forgetHost(hostId);
                 HOST_STATUS.remove(hostId);
+                PhoneControl.HOST_STATE.remove(hostId);
             }
         }
         for (HostConfig host : hosts) {
             if (links.containsKey(host.hostId)) continue;
-            HostLink link = new HostLink(host, CLIENT_NAME, this, null);
+            HostLink link = new HostLink(host, CLIENT_NAME, this, null, phoneHandler);
             links.put(host.hostId, link);
             HOST_STATUS.put(host.hostId, HostLink.STATUS_CONNECTING);
             link.start();
@@ -175,6 +263,10 @@ public final class AgentActivityService extends Service implements HostLink.List
         for (HostLink link : links.values()) link.stop();
         links.clear();
         HOST_STATUS.clear();
+        PhoneControl.HOST_STATE.clear();
+        PhoneControl.lastAction = null;
+        NotificationManagerCompat.from(this).cancel(PHONE_ID);
+        lastPhoneKey = "";
         running = false;
         if (inForeground) {
             ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE);
@@ -187,6 +279,11 @@ public final class AgentActivityService extends Service implements HostLink.List
     public void onDestroy() {
         for (HostLink link : links.values()) link.stop();
         links.clear();
+        PhoneControl.HOST_STATE.clear();
+        synchronized (this) {
+            if (phoneExecutor != null) phoneExecutor.shutdown();
+            phoneExecutor = null;
+        }
         running = false;
         if (main != null) main.removeCallbacksAndMessages(null);
         unregisterNetworkCallback();
@@ -252,7 +349,8 @@ public final class AgentActivityService extends Service implements HostLink.List
             } else {
                 List<ActivityBook.Alert> alerts = book.applySnapshot(
                         link.hostId(), entries, prefs, foreground(), System.currentTimeMillis());
-                for (ActivityBook.Alert alert : alerts) postAlert(alert);
+                // Servis yalnızca telefon kontrolü için çalışıyorsa ajan uyarısı gösterilmez.
+                if (prefs.enabled) for (ActivityBook.Alert alert : alerts) postAlert(alert);
             }
             updateOngoing();
         });
@@ -263,7 +361,7 @@ public final class AgentActivityService extends Service implements HostLink.List
         main.post(() -> {
             if (links.get(link.hostId()) != link) return;
             ActivityBook.Alert decided = book.applyUpsert(entry, alert, prefs, foreground());
-            if (decided != null) postAlert(decided);
+            if (decided != null && prefs.enabled) postAlert(decided);
             // Sohbet yeniden çalışmaya başladıysa eski uyarısı (ör. "onay bekliyor") kaldırılır.
             if (entry.isActive() && decided == null && ActivityEntry.WORKING.equals(entry.state)) {
                 NotificationManagerCompat.from(this)
@@ -278,6 +376,15 @@ public final class AgentActivityService extends Service implements HostLink.List
         main.post(() -> {
             if (links.get(link.hostId()) != link) return;
             book.applyRemove(link.hostId(), conversationId, revision);
+            updateOngoing();
+        });
+    }
+
+    @Override
+    public void onPhoneControlState(HostLink link, String state) {
+        main.post(() -> {
+            if (links.get(link.hostId()) != link) return;
+            PhoneControl.HOST_STATE.put(link.hostId(), state);
             updateOngoing();
         });
     }
@@ -373,6 +480,19 @@ public final class AgentActivityService extends Service implements HostLink.List
     /** Süren etkinlik kartını (ya da kapalıysa sade servis bildirimini) günceller. */
     private void updateOngoing() {
         if (!inForeground) return;
+        if (!prefs.enabled) {
+            // Servis yalnızca telefon kontrolü için çalışıyor: ön plan bildirimi onun bildirimidir.
+            cancelPhoneNotification();
+            String phoneKey = "phone|" + phoneNotificationKey();
+            if (phoneKey.equals(lastPostedKey)) return;
+            lastPostedKey = phoneKey;
+            try {
+                NotificationManagerCompat.from(this).notify(ONGOING_ID, buildPhoneNotification());
+            } catch (SecurityException ignored) {
+            }
+            return;
+        }
+        updatePhoneNotification();
         long now = System.currentTimeMillis();
         ActivityBook.Summary summary = book.summary(now);
         if (!summary.signature.equals(dismissedSignature) && !dismissedSignature.isEmpty()) {
@@ -412,6 +532,81 @@ public final class AgentActivityService extends Service implements HostLink.List
             NotificationManagerCompat.from(this).notify(ONGOING_ID, notification);
         } catch (SecurityException ignored) {
         }
+    }
+
+    // --- Telefon kontrolü bildirimi -------------------------------------------------------------
+
+    /** Bildirimler de açıkken: kontrol açık ve en az bir bilgisayar bağlıyken ayrı bildirim. */
+    private void updatePhoneNotification() {
+        boolean show = store.loadPhoneControlEnabled() && PhoneControl.activeHostCount() > 0;
+        if (!show) {
+            cancelPhoneNotification();
+            return;
+        }
+        String key = phoneNotificationKey();
+        if (key.equals(lastPhoneKey)) return;
+        lastPhoneKey = key;
+        try {
+            NotificationManagerCompat.from(this).notify(PHONE_ID, buildPhoneNotification());
+        } catch (SecurityException ignored) {
+        }
+    }
+
+    private void cancelPhoneNotification() {
+        if (lastPhoneKey.isEmpty()) return;
+        lastPhoneKey = "";
+        NotificationManagerCompat.from(this).cancel(PHONE_ID);
+    }
+
+    private String phoneNotificationKey() {
+        return phoneTitle() + "|" + phoneText();
+    }
+
+    private String phoneTitle() {
+        if (!store.loadPhoneControlEnabled()) return "Telefon kontrolü kapalı";
+        return PhoneControl.activeHostCount() > 0 ? "Telefon kontrolü açık" : "Telefon kontrolü bekliyor";
+    }
+
+    private String phoneText() {
+        if (!store.loadPhoneControlEnabled()) return "Bağlantı kapatılıyor…";
+        if (PhoneControlAccessibilityService.instance() == null) {
+            return "Erişilebilirlik servisi kapalı: Ayarlar → Erişilebilirlik → Sovra";
+        }
+        String last = PhoneControl.lastAction;
+        if (last != null) return "Son: " + last;
+        int active = PhoneControl.activeHostCount();
+        if (active > 0) {
+            return active == 1 ? "Ajanlar bu telefonu kullanabilir" : active + " bilgisayar bu telefonu kullanabilir";
+        }
+        boolean unsupported = !PhoneControl.HOST_STATE.isEmpty();
+        for (String state : PhoneControl.HOST_STATE.values()) {
+            if (!PhoneControlSession.STATE_UNSUPPORTED.equals(state)) unsupported = false;
+        }
+        return unsupported ? "Bilgisayardaki Orkestra bu özelliği desteklemiyor (güncelleyin)" : "Bilgisayara bağlanılıyor…";
+    }
+
+    private Notification buildPhoneNotification() {
+        String text = phoneText();
+        return new NotificationCompat.Builder(this, AgentNotifyChannels.PHONE)
+                .setSmallIcon(R.drawable.ic_stat_agent)
+                .setContentTitle(phoneTitle())
+                .setContentText(text)
+                .setStyle(new NotificationCompat.BigTextStyle().bigText(text))
+                .setOngoing(true)
+                .setOnlyAlertOnce(true)
+                .setSilent(true)
+                .setShowWhen(false)
+                .setPriority(NotificationCompat.PRIORITY_LOW)
+                .setCategory(NotificationCompat.CATEGORY_STATUS)
+                .setContentIntent(openIntent(null, PHONE_ID))
+                .addAction(0, "Durdur", phoneStopIntent())
+                .build();
+    }
+
+    private PendingIntent phoneStopIntent() {
+        Intent intent = new Intent(this, AgentActivityService.class).setAction(ACTION_PHONE_STOP);
+        return PendingIntent.getService(
+                this, 2, intent, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
     }
 
     private PendingIntent hideCardIntent() {

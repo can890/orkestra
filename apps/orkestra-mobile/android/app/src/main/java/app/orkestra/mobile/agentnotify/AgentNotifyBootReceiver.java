@@ -5,8 +5,8 @@ import android.content.Context;
 import android.content.Intent;
 
 /**
- * Telefon açıldığında ya da uygulama güncellendiğinde, kullanıcı arka plan bildirimlerini açık
- * bıraktıysa servisi yeniden başlatır (`specialUse` türü BOOT_COMPLETED'dan başlatılabilir).
+ * Telefon açıldığında ya da uygulama güncellendiğinde, kullanıcı arka plan bildirimlerini ya da
+ * telefon kontrolünü açık bıraktıysa servisi yeniden başlatır (`specialUse` türü BOOT_COMPLETED'dan başlatılabilir).
  * Uygulama "Zorla durdur" ile durdurulduysa Android bu yayını uygulama yeniden açılana dek iletmez.
  */
 public final class AgentNotifyBootReceiver extends BroadcastReceiver {
@@ -18,7 +18,8 @@ public final class AgentNotifyBootReceiver extends BroadcastReceiver {
             return;
         }
         AgentNotifyStore store = new AgentNotifyStore(context);
-        if (!store.loadPrefs().enabled || store.loadHosts().isEmpty()) return;
+        // Ajan bildirimleri ya da telefon kontrolü açıksa servis gerekir.
+        if (!store.needsService() || store.loadHosts().isEmpty()) return;
         try {
             AgentActivityService.reload(context);
         } catch (RuntimeException ignored) {

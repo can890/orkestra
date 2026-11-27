@@ -1,7 +1,7 @@
 // T3 Code'dan uyarlandı (MIT, © 2026 T3 Tools Inc.) — kaynak: apps/mobile/src/features/settings/SettingsNotificationsRouteScreen.tsx
 // Aynı yapı: ana anahtar, kategori anahtarları, süren etkinlik anahtarı, izin/sistem ayarı
 // yönlendirmeleri. T3'teki bulut hesabı/cihaz kaydı yerine yerel servis durumu gösterilir.
-import { useCallback, useEffect, useState, useSyncExternalStore } from 'react';
+import { useCallback, useEffect, useState, useSyncExternalStore, type ReactNode } from 'react';
 import {
   isAgentNotificationBridgeAvailable,
   openBatteryOptimizationSettings,
@@ -16,34 +16,47 @@ import {
   agentNotificationPrefs,
   type AgentNotificationPrefs,
 } from '@/core/agent-notifications/preferences';
+import { triggerHaptic } from '@/core/native-bridge';
 import type { PairingRecord } from '@/core/pairing-store';
+import { AlertCircleIcon, BellIcon, ExternalLinkIcon, LaptopIcon } from './icons';
+import { Button, Row, Section } from './kit';
 
 const STATUS_REFRESH_MS = 3_000;
 
-function CheckRow(props: {
+/** Açma/kapama satırı (anahtar). Tüm satır dokunulabilir; en az 56 px yükseklik. */
+export function SwitchRow(props: {
   checked: boolean;
   disabled?: boolean;
-  label: string;
-  description?: string;
+  label: ReactNode;
+  description?: ReactNode;
+  leading?: ReactNode;
   onChange: (checked: boolean) => void;
 }) {
   return (
-    <label className="check-row agent-notify-row">
-      <input
-        type="checkbox"
-        checked={props.checked}
-        disabled={props.disabled}
-        onChange={(event) => props.onChange(event.target.checked)}
-      />
-      <span className="agent-notify-row-text">
-        <span>{props.label}</span>
-        {props.description ? <span className="muted-note small">{props.description}</span> : null}
+    <button
+      type="button"
+      role="switch"
+      aria-checked={props.checked}
+      disabled={props.disabled}
+      className="sv-row set-switch-row"
+      onClick={() => {
+        triggerHaptic('light');
+        props.onChange(!props.checked);
+      }}
+    >
+      {props.leading ? <span className="sv-row-leading">{props.leading}</span> : null}
+      <span className="sv-row-main">
+        <span className="set-switch-title">{props.label}</span>
+        {props.description ? <span className="set-switch-desc">{props.description}</span> : null}
       </span>
-    </label>
+      <span className={`set-switch${props.checked ? ' is-on' : ''}`} aria-hidden="true">
+        <span className="set-switch-knob" />
+      </span>
+    </button>
   );
 }
 
-/** Ayarlar → Ajan bildirimleri. Tercihleri yazar; yerel servisi App içindeki eşitleme kancası kurar. */
+/** Ayarlar → Bildirimler. Tercihleri yazar; yerel servisi App içindeki eşitleme kancası kurar. */
 export function AgentNotificationsSection(props: { hosts: readonly PairingRecord[] }) {
   const prefs = useSyncExternalStore(
     agentNotificationPrefs.subscribe,
@@ -77,115 +90,120 @@ export function AgentNotificationsSection(props: { hosts: readonly PairingRecord
     update({ enabled: checked });
   };
 
+  const permissionMissing = status.permission === 'denied' || !status.notificationsEnabled;
+
   return (
-    <section className="wb-section">
-      <div className="wb-section-head">
-        <span className="wb-section-title">Ajan bildirimleri</span>
-      </div>
-      <div className="panel-card agent-notify-card">
-        {!bridge ? (
-          <p className="muted-note">
-            Arka plan bildirimleri yalnızca Android uygulamasında çalışır.
-          </p>
-        ) : null}
-        <CheckRow
+    <Section title="Bildirimler" className="set-section">
+      {!bridge ? (
+        <p className="set-note is-top">
+          Arka plan bildirimleri yalnızca Android uygulamasında çalışır.
+        </p>
+      ) : null}
+      <div className="sv-list">
+        <SwitchRow
           checked={prefs.enabled}
           disabled={!bridge}
+          leading={<BellIcon size={20} />}
           label="Arka plan bildirimleri"
-          description="Uygulama kapalıyken de bir ajan işini bitirince, hata verince, onay bekleyince ya da soru sorunca bildirim alın. Telefon eşleşmiş bilgisayarlarınıza doğrudan bağlı kalır (bulut ya da push servisi yok); bu yüzden kalıcı bir bildirim görünür."
+          description="Uygulama kapalıyken de ajan bitirince, hata verince, onay ya da yanıt bekleyince haber ver."
           onChange={enable}
         />
-
-        <div className="agent-notify-group">
-          <span className="field-label">Bildirim türleri</span>
-          {AGENT_NOTIFICATION_CATEGORIES.map((category) => (
-            <CheckRow
-              key={category.id}
-              checked={prefs[category.id]}
-              label={category.label}
-              description={category.description}
-              onChange={(checked) => update({ [category.id]: checked })}
-            />
-          ))}
-          <CheckRow
-            checked={prefs.ongoing}
-            label="Çalışan ajanlar kartı"
-            description="Süren işleri ve son 15 dakikadaki sonuçları tek bir kalıcı bildirimde özetler. Kartı bildirimden gizleyebilirsiniz; yeni etkinlik olunca yeniden görünür."
-            onChange={(checked) => update({ ongoing: checked })}
+        {bridge && prefs.enabled && permissionMissing ? (
+          <Row
+            tone="danger"
+            leading={<AlertCircleIcon size={20} />}
+            title="Bildirim izni kapalı"
+            subtitle="Dokun ve Sovra'ya bildirim izni ver"
+            chevron
+            onClick={() =>
+              status.permission === 'denied'
+                ? requestNotificationPermission()
+                : openNotificationChannelSettings()
+            }
           />
-          <p className="muted-note small">
-            Uygulama açıkken, ekranda olan sohbet için uyarı gösterilmez.
-          </p>
-        </div>
-
-        {bridge && prefs.enabled ? (
-          <div className="settings-list agent-notify-status">
-            <div className="settings-row">
-              <span className="settings-key">Bildirim izni</span>
-              {status.permission === 'denied' || !status.notificationsEnabled ? (
-                <button
-                  type="button"
-                  className="btn btn-secondary btn-sm"
-                  onClick={() =>
-                    status.permission === 'denied'
-                      ? requestNotificationPermission()
-                      : openNotificationChannelSettings()
-                  }
-                >
-                  İzin ver
-                </button>
-              ) : (
-                <span className="settings-val text-accent">Verildi</span>
-              )}
-            </div>
-            <div className="settings-row">
-              <span className="settings-key">Servis</span>
-              <span className="settings-val">{status.running ? 'Çalışıyor' : 'Durdu'}</span>
-            </div>
-            {props.hosts.map((host) => (
-              <div className="settings-row" key={host.hostId}>
-                <span className="settings-key">{host.hostName || 'Bilgisayar'}</span>
-                <span className="settings-val small">
-                  {describeHostNotificationStatus(status.hosts[host.hostId])}
-                </span>
-              </div>
-            ))}
-            {status.batteryOptimized ? (
-              <div className="settings-action-row">
-                <p className="muted-note small">
-                  Pil optimizasyonu arka plan bağlantısını kesebilir. Sovra'yı pil optimizasyonundan
-                  muaf tutun; Samsung, Xiaomi, Huawei, OnePlus gibi cihazlarda ayrıca üreticinin pil
-                  ayarlarında "arka planda çalışmaya izin ver" / "otomatik başlat" seçeneğini açın.
-                </p>
-                <button
-                  type="button"
-                  className="btn btn-secondary full"
-                  onClick={openBatteryOptimizationSettings}
-                >
-                  Pil ayarlarını aç
-                </button>
-              </div>
-            ) : null}
-          </div>
         ) : null}
-
-        {bridge ? (
-          <button
-            type="button"
-            className="btn btn-secondary full"
-            onClick={openNotificationChannelSettings}
-          >
-            Android bildirim kanallarını aç
-          </button>
-        ) : null}
-        <p className="muted-note small">
-          Her tür ayrı bir Android bildirim kanalıdır; sistem ayarlarından tek tek sessize
-          alabilirsiniz. Sınırlar: uygulamayı "Zorla durdur" ile kapatırsanız bildirimler uygulamayı
-          yeniden açana dek gelmez; telefon bilgisayara ulaşamadığında (farklı ağ, tünel yok)
-          bildirim de gelmez; bilgisayarda Ayarlar → Mobil erişim → "Ajan etkinliğini eşleşmiş
-          cihazlarla paylaş" kapalıysa liste boş kalır.
-        </p>
       </div>
-    </section>
+
+      <p className="sv-label set-sublabel">Hangi durumlarda</p>
+      <div className="sv-list">
+        {AGENT_NOTIFICATION_CATEGORIES.map((category) => (
+          <SwitchRow
+            key={category.id}
+            checked={prefs[category.id]}
+            label={category.label}
+            description={category.description}
+            onChange={(checked) => update({ [category.id]: checked })}
+          />
+        ))}
+        <SwitchRow
+          checked={prefs.ongoing}
+          label="Çalışan ajanlar kartı"
+          description="Süren işleri ve son 15 dakikadaki sonuçları tek kalıcı bildirimde özetler."
+          onChange={(checked) => update({ ongoing: checked })}
+        />
+      </div>
+      <p className="set-note">Ekranda açık olan sohbet için ayrıca uyarı gösterilmez.</p>
+
+      {bridge && prefs.enabled && status.batteryOptimized ? (
+        <div className="set-callout is-warn">
+          <p className="set-callout-title">Pil optimizasyonu bildirimleri geciktirebilir</p>
+          <p className="set-callout-text">
+            Sovra'yı pil optimizasyonundan muaf tut. Samsung, Xiaomi, Huawei, OnePlus gibi
+            cihazlarda üreticinin pil ayarlarında “arka planda çalışmaya izin ver” / “otomatik
+            başlat” seçeneğini de aç.
+          </p>
+          <Button variant="secondary" block onClick={openBatteryOptimizationSettings}>
+            Pil ayarlarını aç
+          </Button>
+        </div>
+      ) : null}
+
+      {bridge && prefs.enabled ? (
+        <>
+          <p className="sv-label set-sublabel">Durum</p>
+          <div className="sv-list">
+            <Row
+              title="Bildirim servisi"
+              trailing={
+                <span className={`set-value${status.running ? ' is-ok' : ''}`}>
+                  {status.running ? 'Çalışıyor' : 'Durdu'}
+                </span>
+              }
+            />
+            {props.hosts.map((host) => (
+              <Row
+                key={host.hostId}
+                leading={<LaptopIcon size={18} />}
+                title={host.hostName || 'Bilgisayar'}
+                subtitle={describeHostNotificationStatus(status.hosts[host.hostId])}
+              />
+            ))}
+          </div>
+        </>
+      ) : null}
+
+      {bridge ? (
+        <div className="sv-list set-gap">
+          <Row
+            leading={<ExternalLinkIcon size={18} />}
+            title="Android bildirim kanalları"
+            subtitle="Türleri sistem ayarlarından tek tek sessize al"
+            chevron
+            onClick={openNotificationChannelSettings}
+          />
+        </div>
+      ) : null}
+
+      <details className="set-details">
+        <summary>Bildirim neden gelmeyebilir?</summary>
+        <p>
+          Telefon eşleşmiş bilgisayarlarına doğrudan bağlı kalır (bulut ya da push servisi yok); bu
+          yüzden kalıcı bir bildirim görünür. Uygulamayı “Zorla durdur” ile kapatırsan bildirimler
+          uygulamayı yeniden açana dek gelmez. Telefon bilgisayara ulaşamadığında (farklı ağ, tünel
+          yok) bildirim de gelmez. Bilgisayarda Ayarlar → Mobil erişim → “Ajan etkinliğini eşleşmiş
+          cihazlarla paylaş” kapalıysa liste boş kalır.
+        </p>
+      </details>
+    </Section>
   );
 }

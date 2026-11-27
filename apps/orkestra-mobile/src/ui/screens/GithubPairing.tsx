@@ -17,8 +17,9 @@ import {
 import { capacitorDeviceFlowHttp } from '@/core/github-http';
 import { ErrorNote, Loading } from '../components';
 import { CheckIcon, CopyIcon, ExternalLinkIcon, GithubIcon, LaptopIcon } from '../icons';
+import { Button, Row } from '../kit';
 
-const NOT_CONFIGURED = 'Bu sürümde GitHub ile giriş yapılandırılmamış. QR Kod sekmesini kullanın.';
+const NOT_CONFIGURED = 'Bu sürümde GitHub ile giriş yapılandırılmamış. QR kod yöntemini kullan.';
 
 type Phase =
   | { name: 'idle' }
@@ -141,12 +142,11 @@ export function GithubPairing(props: { session: AppSession }) {
 
   if (!clientId) {
     return (
-      <div className="gh-stack">
-        <button type="button" className="btn btn-primary full" disabled>
-          <GithubIcon size={16} />
-          <span>GitHub ile bağlan</span>
-        </button>
-        <p className="muted-note">{NOT_CONFIGURED}</p>
+      <div className="pair-gh">
+        <Button variant="primary" size="lg" block disabled leading={<GithubIcon size={18} />}>
+          GitHub ile bağlan
+        </Button>
+        <p className="pair-note">{NOT_CONFIGURED}</p>
       </div>
     );
   }
@@ -154,101 +154,90 @@ export function GithubPairing(props: { session: AppSession }) {
   switch (phase.name) {
     case 'idle':
       return (
-        <button type="button" className="btn btn-primary full" onClick={() => void start()}>
-          <GithubIcon size={16} />
-          <span>GitHub ile bağlan</span>
-        </button>
+        <Button
+          variant="primary"
+          size="lg"
+          block
+          leading={<GithubIcon size={18} />}
+          onClick={() => void start()}
+        >
+          GitHub ile bağlan
+        </Button>
       );
     case 'starting':
       return <Loading label="GitHub bağlantısı kuruluyor…" />;
     case 'code':
       return (
-        <div className="gh-stack">
-          <p className="field-label">GitHub cihaz doğrulama kodu</p>
-          <div className="gh-code-box mono">{phase.userCode}</div>
-          <div className="btn-row">
-            <button
-              type="button"
-              className="btn btn-secondary flex1"
+        <div className="pair-gh">
+          <p className="sv-label">GitHub'da bu kodu gir</p>
+          <div className="pair-gh-code mono" aria-label="Doğrulama kodu">
+            {phase.userCode}
+          </div>
+          <div className="pair-gh-actions">
+            <Button
+              variant="secondary"
+              block
+              leading={copied ? <CheckIcon size={16} /> : <CopyIcon size={16} />}
               onClick={() => void copyText(phase.userCode).then(setCopied)}
             >
-              {copied ? <CheckIcon size={15} /> : <CopyIcon size={15} />}
-              <span>{copied ? 'Kopyalandı' : 'Kopyala'}</span>
-            </button>
-            <button
-              type="button"
-              className="btn btn-primary flex1"
+              {copied ? 'Kopyalandı' : 'Kopyala'}
+            </Button>
+            <Button
+              variant="primary"
+              block
+              leading={<ExternalLinkIcon size={16} />}
               onClick={() => openExternal(phase.verificationUri)}
             >
-              <ExternalLinkIcon size={15} />
-              <span>GitHub&apos;ı aç</span>
-            </button>
+              GitHub&apos;ı aç
+            </Button>
           </div>
           <Loading label="Onay bekleniyor…" />
-          <button
-            type="button"
-            className="btn btn-ghost full"
-            onClick={() => reset({ name: 'idle' })}
-          >
+          <Button variant="ghost" block onClick={() => reset({ name: 'idle' })}>
             Vazgeç
-          </button>
+          </Button>
         </div>
       );
     case 'discovering':
-      return <Loading label="Hesabınızdaki Mac bilgisayarlar aranıyor…" />;
+      return <Loading label="Hesabındaki bilgisayarlar aranıyor…" />;
     case 'choose':
       return (
-        <div className="gh-stack">
-          <p className="field-label">Hangi bilgisayara bağlanılsın?</p>
-          <div className="surface-group">
+        <div className="pair-gh">
+          <p className="sv-label">Hangi bilgisayara bağlanılsın?</p>
+          <div className="sv-list pair-gh-hosts">
             {phase.hosts.map((host) => (
-              <button
+              <Row
                 key={host.id}
-                type="button"
-                className="surface-row"
+                leading={<LaptopIcon size={20} />}
+                title={host.name}
+                subtitle={<span className="mono">{host.addresses[0]}</span>}
+                chevron
                 onClick={() => pick(host)}
-              >
-                <span className="row-leading">
-                  <LaptopIcon size={16} className="icon-accent" />
-                </span>
-                <span className="row-main">
-                  <span className="row-title">{host.name}</span>
-                  <span className="row-sub mono">{host.addresses[0]}</span>
-                </span>
-              </button>
+              />
             ))}
           </div>
-          <button
-            type="button"
-            className="btn btn-ghost full"
-            onClick={() => reset({ name: 'idle' })}
-          >
+          <Button variant="ghost" block onClick={() => reset({ name: 'idle' })}>
             Vazgeç
-          </button>
+          </Button>
         </div>
       );
     case 'waiting-host':
       return (
-        <div className="gh-stack">
+        <div className="pair-gh">
           <Loading
             label={`${phase.hostName} onayı bekleniyor… (en çok ${Math.round(PAIRING_WAIT_MS / 60_000)} dk)`}
           />
-          <button
-            type="button"
-            className="btn btn-ghost full"
-            onClick={() => reset({ name: 'idle' })}
-          >
+          <Button variant="ghost" block onClick={() => reset({ name: 'idle' })}>
             Vazgeç
-          </button>
+          </Button>
         </div>
       );
     case 'error':
       return (
-        <div className="gh-stack">
+        <div className="pair-gh">
           <ErrorNote message={phase.message} />
-          <button type="button" className="btn btn-primary full" onClick={() => void start()}>
+          <Button variant="primary" size="lg" block onClick={() => void start()}>
             Yeniden dene
-          </button>
+          </Button>
         </div>
       );
   }

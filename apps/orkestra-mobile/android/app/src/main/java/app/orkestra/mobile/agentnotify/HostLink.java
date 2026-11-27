@@ -1,5 +1,6 @@
 package app.orkestra.mobile.agentnotify;
 
+import app.orkestra.mobile.phonecontrol.PhoneControlSession;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -14,7 +15,9 @@ import java.util.List;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
@@ -64,6 +67,9 @@ public final class HostLink {
         void onUpsert(HostLink link, ActivityEntry entry, boolean alert);
 
         void onRemove(HostLink link, String conversationId, long revision);
+
+        /** Telefon kontrolü oturum durumu ({@link PhoneControlSession}`.STATE_*`). */
+        default void onPhoneControlState(HostLink link, String state) {}
     }
 
     /** Zaman kaynağı (testlerde sabitlenebilir). */
@@ -75,7 +81,10 @@ public final class HostLink {
     private final Listener listener;
     private final String clientName;
     private final Clock clock;
+    /** Telefon kontrolü (isteğe bağlı); {@code null} ise bu bağlantıda hiç kullanılmaz. */
+    private final PhoneControlSession.Handler phoneControl;
     private final Object sleepLock = new Object();
+    private volatile Session currentSession;
     private volatile boolean stopped = false;
     private volatile boolean wakeRequested = false;
     private volatile MiniWebSocket socket;
@@ -85,6 +94,12 @@ public final class HostLink {
     private Thread thread;
 
     public HostLink(HostConfig config, String clientName, Listener listener, Clock clock) {
+        this(config, clientName, listener, clock, null);
+    }
+
+    public HostLink(HostConfig config, String clientName, Listener listener, Clock clock,
+            PhoneControlSession.Handler phoneControl) {
+        this.phoneControl = phoneControl;
         this.config = config;
         this.liveAddresses = config.addresses;
         this.clientName = clientName;
@@ -125,9 +140,22 @@ public final class HostLink {
 
     public void stop() {
         stopped = true;
-        MiniWebSocket current = socket;
-        if (current != null) current.close(1000);
+        Session session = currentSession;
+        // Telefon kontrolü kapatıldıysa önce masaüstüne `hello {enabled:false}` gider, sonra kapanır.
+        if (session == null || !session.closeAfterPhoneFarewell()) {
+            MiniWebSocket current = socket;
+            if (current != null) current.close(1000);
+        }
         wakeUp();
+    }
+
+    /**
+     * Telefon kontrolü tercihi ya da erişilebilirlik durumu değişti: yaşayan oturumda aboneliği
+     * kur/bırak ve `phoneControl.hello` ile güncel durumu bildir (ağ işi ayrı iş parçacığında).
+     */
+    public void refreshPhoneControl() {
+        Session session = currentSession;
+        if (session != null) session.refreshPhoneControl();
     }
 
     /** Ağ değişti/geri geldi: bekleme süresini atlayıp hemen dener. */
@@ -270,6 +298,7 @@ public final class HostLink {
             return false;
         }
         lastGoodAddress = address;
+        currentSession = session;
         try {
             session.run();
         } catch (MiniWebSocket.ClosedException closed) {
@@ -279,6 +308,7 @@ public final class HostLink {
         } catch (IOException | GeneralSecurityException | JSONException error) {
             // Bağlantı koptu ya da bozuk çerçeve.
         } finally {
+            currentSession = null;
             session.dispose();
             ws.close(1000);
             socket = null;
@@ -453,7 +483,9 @@ public final class HostLink {
         private final JSONObject welcome;
         private final ScheduledExecutorService pinger = Executors.newSingleThreadScheduledExecutor();
         private ScheduledFuture<?> pingTask;
-        private int nextId = 1;
+        /** Okuma, ping ve telefon kontrolü iş parçacıkları aynı sayaçtan kimlik alır. */
+        private final AtomicInteger nextId = new AtomicInteger(1);
+        private final PhoneControlSession phone;
         private String attachId;
         private String snapshotId;
         private long snapshotRevision = -1;
@@ -464,6 +496,74 @@ public final class HostLink {
             this.sealer = sealer;
             this.opener = opener;
             this.welcome = welcome;
+            this.phone = phoneControl == null ? null : new PhoneControlSession(new PhoneControlSession.Wire() {
+                @Override
+                public void send(JSONObject message) throws Exception {
+                    sendWire(message);
+                }
+
+                @Override
+                public String nextId() {
+                    return nextRequestId();
+                }
+            }, new PhoneControlSession.Host() {
+                @Override
+                public boolean enabled() {
+                    return phoneControl.enabled();
+                }
+
+                @Override
+                public JSONObject hello(boolean enabled) {
+                    return phoneControl.hello(enabled);
+                }
+
+                @Override
+                public void execute(JSONObject event, PhoneControlSession.Responder responder) {
+                    phoneControl.execute(event, responder);
+                }
+
+                @Override
+                public void onState(String state) {
+                    listener.onPhoneControlState(HostLink.this, state);
+                }
+            });
+        }
+
+        /** Telefon kontrolünü ping iş parçacığında eşitler (okuma döngüsünü bekletmez). */
+        void refreshPhoneControl() {
+            if (phone == null) return;
+            try {
+                pinger.execute(this::syncPhoneControl);
+            } catch (RejectedExecutionException closed) {
+                // Oturum kapanıyor.
+            }
+        }
+
+        /**
+         * Telefon kontrolü bu oturumda abone ve tercih artık kapalıysa: aboneliği bırakıp
+         * `hello {enabled:false}` gönderdikten sonra soketi kapatır. Gerekmiyorsa {@code false}.
+         */
+        boolean closeAfterPhoneFarewell() {
+            if (phone == null || !phone.isAttached() || phoneControl.enabled()) return false;
+            try {
+                pinger.execute(() -> {
+                    syncPhoneControl();
+                    ws.close(1000);
+                });
+                return true;
+            } catch (RejectedExecutionException closed) {
+                return false;
+            }
+        }
+
+        private void syncPhoneControl() {
+            if (phone == null) return;
+            try {
+                phone.sync();
+            } catch (Exception error) {
+                // Gönderim hatası: bağlantı kopuyordur; okuma döngüsü yeniden bağlanır. Bildirim
+                // oturumu telefon kontrolü yüzünden asla düşürülmez.
+            }
         }
 
         void run() throws IOException, GeneralSecurityException, JSONException, UnsupportedHostException {
@@ -497,6 +597,9 @@ public final class HostLink {
             attachId = nextRequestId();
             sendWire(new JSONObject().put("kind", "attach").put("id", attachId).put("topic", EVENTS_TOPIC));
             requestSnapshot();
+            // Telefon kontrolü: açıksa `phoneControl.commands` aboneliği + `hello`, kapalıysa
+            // yalnızca `hello {enabled:false}`. Eski masaüstü tanımazsa yalnızca "desteklenmiyor".
+            syncPhoneControl();
 
             while (!stopped) {
                 MiniWebSocket.Message message = ws.read();
@@ -512,7 +615,7 @@ public final class HostLink {
         }
 
         private String nextRequestId() {
-            return "n" + (nextId++);
+            return "n" + nextId.getAndIncrement();
         }
 
         private void requestSnapshot() throws IOException, GeneralSecurityException, JSONException {
@@ -524,6 +627,8 @@ public final class HostLink {
 
         private void handleWire(JSONObject message)
                 throws IOException, GeneralSecurityException, JSONException, UnsupportedHostException {
+            // Telefon kontrolüne ait iletiler (kendi abonelik/çağrı kimlikleri ve konusu) önce ayrılır.
+            if (phone != null && phone.handle(message)) return;
             String kind = message.optString("kind");
             switch (kind) {
                 case "result": {
@@ -643,6 +748,10 @@ public final class HostLink {
         void dispose() {
             if (pingTask != null) pingTask.cancel(false);
             pinger.shutdownNow();
+            if (phone != null) {
+                phone.close();
+                listener.onPhoneControlState(HostLink.this, PhoneControlSession.STATE_OFF);
+            }
         }
     }
 

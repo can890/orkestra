@@ -11,7 +11,7 @@ function InlineNodes(props: { tokens: InlineToken[] }) {
             return <Fragment key={index}>{token.text}</Fragment>;
           case 'code':
             return (
-              <code key={index} className="md-inline-code">
+              <code key={index} className="cv-md-code">
                 {token.code}
               </code>
             );
@@ -40,7 +40,7 @@ function InlineNodes(props: { tokens: InlineToken[] }) {
                 href={token.href}
                 target="_blank"
                 rel="noopener noreferrer"
-                className="md-link"
+                className="cv-md-link"
               >
                 {token.label}
               </a>
@@ -65,15 +65,20 @@ function CodeBlock(props: { language: string; code: string }) {
   }
 
   return (
-    <div className="md-code-card">
-      <div className="md-code-header">
-        <span className="md-code-lang">{props.language || 'kod'}</span>
-        <button type="button" className="md-copy-btn" onClick={() => void handleCopy()}>
-          {copied ? <CheckIcon size={13} /> : <CopyIcon size={13} />}
+    <div className="cv-md-block">
+      <div className="cv-md-block-head">
+        <span className="cv-md-lang">{props.language || 'kod'}</span>
+        <button
+          type="button"
+          className={`cv-md-copy${copied ? ' is-copied' : ''}`}
+          onClick={() => void handleCopy()}
+          aria-label={copied ? 'Kopyalandı' : 'Kodu kopyala'}
+        >
+          {copied ? <CheckIcon size={14} /> : <CopyIcon size={14} />}
           <span>{copied ? 'Kopyalandı' : 'Kopyala'}</span>
         </button>
       </div>
-      <pre className="md-code-pre">
+      <pre className="cv-md-pre">
         <code>{props.code}</code>
       </pre>
     </div>
@@ -86,14 +91,14 @@ function BlockNode(props: { block: MarkdownBlock }) {
     case 'heading': {
       const Tag = `h${block.level}` as const;
       return (
-        <Tag className={`md-h md-h${block.level}`}>
+        <Tag className={`cv-md-h is-h${block.level}`}>
           <InlineNodes tokens={block.tokens} />
         </Tag>
       );
     }
     case 'paragraph':
       return (
-        <p className="md-p">
+        <p className="cv-md-p">
           <InlineNodes tokens={block.tokens} />
         </p>
       );
@@ -101,9 +106,9 @@ function BlockNode(props: { block: MarkdownBlock }) {
       return <CodeBlock language={block.language} code={block.code} />;
     case 'list': {
       const items = block.items.map((item, idx) => (
-        <li key={idx} className={item.checked === undefined ? undefined : 'md-task'}>
+        <li key={idx} className={item.checked === undefined ? undefined : 'cv-md-task'}>
           {item.checked !== undefined && (
-            <span className="md-task-box" aria-hidden="true">
+            <span className="cv-md-taskbox" aria-hidden="true">
               {item.checked ? '☑' : '☐'}
             </span>
           )}
@@ -114,16 +119,16 @@ function BlockNode(props: { block: MarkdownBlock }) {
         </li>
       ));
       return block.ordered ? (
-        <ol className="md-ol" start={block.start}>
+        <ol className="cv-md-list is-ordered" start={block.start}>
           {items}
         </ol>
       ) : (
-        <ul className="md-ul">{items}</ul>
+        <ul className="cv-md-list">{items}</ul>
       );
     }
     case 'blockquote':
       return (
-        <blockquote className="md-quote">
+        <blockquote className="cv-md-quote">
           {block.lines.map((line, idx) => (
             <p key={idx}>
               <InlineNodes tokens={line} />
@@ -133,8 +138,8 @@ function BlockNode(props: { block: MarkdownBlock }) {
       );
     case 'table':
       return (
-        <div className="md-table-wrap">
-          <table className="md-table">
+        <div className="cv-md-table-wrap">
+          <table className="cv-md-table">
             <thead>
               <tr>
                 {block.headers.map((cell, idx) => (
@@ -159,14 +164,14 @@ function BlockNode(props: { block: MarkdownBlock }) {
         </div>
       );
     case 'hr':
-      return <hr className="md-hr" />;
+      return <hr className="cv-md-hr" />;
   }
 }
 
 export function MarkdownView(props: { text: string }) {
   const blocks = useMemo(() => parseMarkdown(props.text), [props.text]);
   return (
-    <div className="md-root">
+    <div className="cv-md">
       {blocks.map((block, index) => (
         <BlockNode key={index} block={block} />
       ))}

@@ -18,10 +18,38 @@ onları yeniden yazmaz: taşıma, şifreleme, el sıkışma ve yeniden bağlanma
   - `transcript-store.ts`, `conversation-session.ts` sohbet dökümü (geçmiş sayfaları + canlı etkin tur),
     prompt/iptal/izin eylemleri. `app-session.ts` eşleşme yaşam döngüsü.
 - `src/ui/` — React ekranları (Türkçe, dar görünüm, ≥44px dokunma hedefi, açık/koyu tema).
-  Gezinme `history` API'sidir (Android geri düğmesi WebView geçmişinde geri gider).
+  Gezinme `history` API'sidir (Android geri düğmesi WebView geçmişinde geri gider). Düzen ve
+  tasarım sistemi için aşağıdaki "Arayüz" bölümüne bakın.
 - `src/testing/fake-desktop.ts` — masaüstü yüzeyini taklit eden test denetleyicisi;
   `src/core/e2e.test.ts` gerçek `listenRemoteServer` ile `127.0.0.1` üzerinde uçtan uca sınar.
 - `android/` — Capacitor Android projesi (`android/build`, `android/app/build` git'e girmez).
+
+## Arayüz (Sovra Mobil 2.0)
+
+Telefon arayüzü masaüstü kenar çubuğunun kopyası değildir; dokunmatik ve tek elle kullanım için
+ayrı kurulmuştur.
+
+- **Gezinme:** alt sekme çubuğu (`TabBar`): Sohbetler · Projeler · Limitler · Ayarlar. Sekme
+  geçişi `router.navigateTab` ile yığını `[ana ekran, sekme]` yapar; geri tuşu sekmeler arasında
+  gezinmez. Yan çekmece ve kenardan kaydırma yoktur (Android geri hareketiyle çakışıyordu).
+- **Sohbetler (gelen kutusu):** `src/core/inbox.ts` (`buildInbox`, testli) sohbetleri görev başına
+  tek satıra indirir ve her satırı tek bölüme koyar: Seni bekliyor (onay/soru/hata) → Çalışıyor →
+  Sabitlenenler → Bugün/Dün/Bu hafta/Daha eski; ertelenenler en altta kapalı. Proje çipleri süzer.
+  Uzun basma satır işlemlerini açar (aç, sabitle, ertele, projeye git).
+- **Yeni sohbet:** ana ekrandaki "Ne yaptırmak istersin?" kutusu `NewChatSheet`'i açar: metin, ajan
+  ve yer (serbest sohbet ya da proje) seçilir; `tasks.createTask` görevi `initialPrompt` ile açar.
+  Metin boşsa aynı yer + ajandaki dokunulmamış "Yeni sohbet" yeniden kullanılır (`App.startChat`).
+- **Tasarım sistemi:** `src/styles/tokens.css` (`--sv-*` renk/yazı/köşe/hareket; eski değişken
+  adları bunlara bağlıdır), `src/ui/kit.tsx` + `src/styles/kit.css` (TopBar, IconButton, TabBar,
+  Sheet, Section, Row, Chip, Button, Option…), ekran stilleri `home.css`, `chat.css`,
+  `screens.css`. Giriş `src/styles/index.css`. Alt sayfalar (`Sheet`) Android geri tuşunu
+  `overlay-back` ile kendileri kapatır.
+- **Eski stiller:** `src/styles/legacy.css` `@layer legacy` içindedir; katmansız yeni kurallar her
+  zaman kazanır. Buraya yeni stil eklenmez. Bileşenler yeni sınıflara geçtikçe
+  `node dev/prune-legacy-css.mjs --write` kaynakta geçmeyen sınıfların kurallarını siler.
+- **Önizleme (geliştirme):** `dev/preview-server.ts` gerçek Wire sunucusunu sahte masaüstü verisiyle
+  (`dev/preview-fixtures.ts`) `127.0.0.1:47999`'da açar; tarayıcıdaki Vite uygulaması "Elle Kod"
+  sekmesinden eşleşir. Ayrıntı: `dev/README.md`.
 
 ## GitHub ile giriş (QR'sız eşleşme)
 

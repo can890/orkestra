@@ -1,14 +1,26 @@
-import { useState } from 'react';
+import { useState, type ReactNode } from 'react';
 import type { AppSession } from '@/core/app-session';
 import { githubClientId } from '@/core/github-config';
+import { triggerHaptic } from '@/core/native-bridge';
 import { describePairingFailure, parsePairingPayload } from '@/core/pairing';
 import { ErrorNote, SovraMark } from '../components';
-import { GithubIcon, QrCodeIcon } from '../icons';
+import { CopyIcon, GithubIcon, QrCodeIcon } from '../icons';
+import { Button, TopBar } from '../kit';
 import { scanQrCode } from '../qr-scan';
 import { GithubPairing } from './GithubPairing';
 
 type PairTab = 'github' | 'qr' | 'manual';
 
+const METHODS: readonly { id: PairTab; label: string; hint: string; icon: ReactNode }[] = [
+  { id: 'github', label: 'GitHub', hint: 'Hesapla', icon: <GithubIcon size={22} /> },
+  { id: 'qr', label: 'QR kod', hint: 'Tara', icon: <QrCodeIcon size={22} /> },
+  { id: 'manual', label: 'Elle Kod', hint: 'Yapıştır', icon: <CopyIcon size={22} /> },
+];
+
+/**
+ * İlk açılış eşleşmesi; `onCancel` verilirse "Bilgisayar ekle" katmanı olarak çalışır.
+ * Üç yöntem: GitHub hesabı, QR kod ya da masaüstünden kopyalanan kod.
+ */
 export function PairingScreen(props: {
   session: AppSession;
   onCancel?: () => void;
@@ -18,6 +30,7 @@ export function PairingScreen(props: {
   const [text, setText] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const adding = Boolean(props.onCancel);
 
   async function submit(raw: string): Promise<void> {
     const parsed = parsePairingPayload(raw);
@@ -41,124 +54,112 @@ export function PairingScreen(props: {
     const outcome = await scanQrCode();
     if (outcome.ok) return submit(outcome.text);
     if (outcome.reason === 'unsupported') {
-      setError('Bu cihazda QR tarayıcı kullanılamıyor. "Elle Kod" sekmesini kullanın.');
+      setError('Bu cihazda QR tarayıcı kullanılamıyor. "Elle Kod" yöntemini kullan.');
     } else if (outcome.reason === 'installing') {
-      setError('QR tarayıcı modülü indiriliyor. Birkaç saniye sonra tekrar deneyin.');
+      setError('QR tarayıcı modülü indiriliyor. Birkaç saniye sonra tekrar dene.');
     }
   }
 
   return (
-    <main className="pairing-screen">
-      {props.onCancel ? (
-        <div className="pairing-top-bar">
-          <button type="button" className="btn btn-ghost btn-sm" onClick={props.onCancel}>
-            ← Vazgeç
-          </button>
-        </div>
-      ) : null}
-      <div className="pairing-hero">
-        <div className="pairing-logo-ring">
-          <SovraMark size={48} />
-        </div>
-        <h1 className="pairing-title">{props.onCancel ? 'Bilgisayar Ekle' : 'Sovra'}</h1>
-        <p className="pairing-sub">
-          {props.onCancel
-            ? 'Mac veya Huawei bilgisayarınızı ekleyin; biri kapalıysa telefon otomatik diğerine geçer.'
-            : 'Mac veya Huawei bilgisayarınızdaki Sovra çalışma alanına aynı Wi-Fi gerekmeden her yerden bağlanın.'}
-        </p>
-      </div>
-
-      <div className="segmented" role="tablist" aria-label="Bağlantı yöntemi">
-        <button
-          type="button"
-          role="tab"
-          aria-selected={tab === 'github'}
-          className={`segmented-btn ${tab === 'github' ? 'is-active' : ''}`}
-          onClick={() => setTab('github')}
-        >
-          <GithubIcon size={14} />
-          <span>GitHub</span>
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={tab === 'qr'}
-          className={`segmented-btn ${tab === 'qr' ? 'is-active' : ''}`}
-          onClick={() => setTab('qr')}
-        >
-          <QrCodeIcon size={14} />
-          <span>QR Kod</span>
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={tab === 'manual'}
-          className={`segmented-btn ${tab === 'manual' ? 'is-active' : ''}`}
-          onClick={() => setTab('manual')}
-        >
-          <span>Elle Kod</span>
-        </button>
-      </div>
-
-      {tab === 'github' ? (
-        <section className="panel-card pairing-card">
-          <GithubPairing session={props.session} />
-          <p className="muted-note">
-            Bilgisayarınızda (Mac / Huawei){' '}
-            <strong>Ayarlar → Mobil erişim → GitHub hesabıyla eşleş</strong> açık olmalıdır.
+    <main className={`sv-screen pair-screen${adding ? ' is-adding' : ''}`}>
+      {props.onCancel ? <TopBar onBack={props.onCancel} title="Bilgisayar ekle" /> : null}
+      <div className="pair-scroll">
+        <header className="pair-hero">
+          <span className="pair-logo">
+            <SovraMark size={adding ? 52 : 68} />
+          </span>
+          <h1 className="pair-title">{adding ? 'Yeni bilgisayar' : 'Sovra'}</h1>
+          <p className="pair-sub">
+            {adding
+              ? 'Biri kapalıyken telefon diğer bilgisayara kendiliğinden geçer.'
+              : 'Bilgisayarındaki ajanlara telefondan, her yerden bağlan.'}
           </p>
-        </section>
-      ) : null}
+        </header>
 
-      {tab === 'qr' ? (
-        <section className="panel-card pairing-card">
-          <ol className="pairing-steps">
-            <li>Bilgisayarınızda (Mac / Huawei) Ayarlar → Mobil erişim sayfasını açın.</li>
-            <li>&quot;QR kodu oluştur&quot; düğmesine tıklayın (10 dakika geçerlidir).</li>
-            <li>
-              Aynı Wi-Fi veya otomatik internet tüneli (5G dahil) üzerinden her yerden bağlanır.
-            </li>
-          </ol>
-          <ErrorNote message={error} />
-          <button
-            type="button"
-            className="btn btn-primary full"
-            onClick={() => void scan()}
-            disabled={busy}
-          >
-            <QrCodeIcon size={16} />
-            <span>{busy ? 'Eşleştiriliyor…' : 'QR kodu tara'}</span>
-          </button>
-        </section>
-      ) : null}
+        <p className="sv-label pair-label">Nasıl bağlanmak istersin?</p>
+        <div className="pair-methods" role="tablist" aria-label="Bağlantı yöntemi">
+          {METHODS.map((method) => (
+            <button
+              key={method.id}
+              type="button"
+              role="tab"
+              aria-selected={tab === method.id}
+              className={`pair-method${tab === method.id ? ' is-selected' : ''}`}
+              onClick={() => {
+                triggerHaptic('light');
+                setTab(method.id);
+                setError(null);
+              }}
+            >
+              <span className="pair-method-icon">{method.icon}</span>
+              <span className="pair-method-label">{method.label}</span>
+              <span className="pair-method-hint">{method.hint}</span>
+            </button>
+          ))}
+        </div>
 
-      {tab === 'manual' ? (
-        <section className="panel-card pairing-card">
-          <label htmlFor="pair-code" className="field-label">
-            Masaüstü eşleştirme kodu
-          </label>
-          <textarea
-            id="pair-code"
-            className="code-textarea mono"
-            rows={5}
-            value={text}
-            placeholder='{"k":"orkestra-pair", …}'
-            autoCapitalize="off"
-            autoCorrect="off"
-            spellCheck={false}
-            onChange={(event) => setText(event.target.value)}
-          />
-          <ErrorNote message={error} />
-          <button
-            type="button"
-            className="btn btn-primary full"
-            disabled={busy || text.trim() === ''}
-            onClick={() => void submit(text)}
-          >
-            {busy ? 'Bağlanıyor…' : 'Eşleştir'}
-          </button>
+        <section className="pair-panel" role="tabpanel">
+          {tab === 'github' ? (
+            <>
+              <GithubPairing session={props.session} />
+              <p className="pair-note">
+                Bilgisayarında <strong>Ayarlar → Mobil erişim → GitHub hesabıyla eşleş</strong> açık
+                olmalı.
+              </p>
+            </>
+          ) : null}
+
+          {tab === 'qr' ? (
+            <>
+              <ol className="pair-steps">
+                <li>Bilgisayarında Ayarlar → Mobil erişim sayfasını aç.</li>
+                <li>“QR kodu oluştur”a bas (10 dakika geçerli).</li>
+                <li>Aşağıdan kodu tara; aynı Wi-Fi ya da tünel (5G dahil) üzerinden bağlanır.</li>
+              </ol>
+              <ErrorNote message={error} />
+              <Button
+                variant="primary"
+                size="lg"
+                block
+                busy={busy}
+                leading={<QrCodeIcon size={18} />}
+                onClick={() => void scan()}
+              >
+                {busy ? 'Eşleştiriliyor…' : 'QR kodu tara'}
+              </Button>
+            </>
+          ) : null}
+
+          {tab === 'manual' ? (
+            <>
+              <label htmlFor="pair-code" className="sv-label">
+                Masaüstündeki eşleştirme kodu
+              </label>
+              <textarea
+                id="pair-code"
+                className="sv-field mono pair-code-input"
+                rows={4}
+                value={text}
+                placeholder='{"k":"orkestra-pair", …}'
+                autoCapitalize="off"
+                autoCorrect="off"
+                spellCheck={false}
+                onChange={(event) => setText(event.target.value)}
+              />
+              <ErrorNote message={error} />
+              <Button
+                variant="primary"
+                size="lg"
+                block
+                disabled={busy || text.trim() === ''}
+                onClick={() => void submit(text)}
+              >
+                {busy ? 'Bağlanıyor…' : 'Eşleştir'}
+              </Button>
+            </>
+          ) : null}
         </section>
-      ) : null}
+      </div>
     </main>
   );
 }

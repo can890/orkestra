@@ -1,0 +1,163 @@
+/*
+ * Sovra Mobil 2.0 — tasarım token'ları.
+ *
+ * Tek kaynak: renk, yazı, boşluk, köşe ve hareket değerleri burada. Yeni bileşenler yalnızca
+ * `--sv-*` değişkenlerini kullanır. Dosyanın sonundaki "eski adlar" bloğu, henüz yeniden
+ * yazılmamış eski stillerin (legacy katmanı) aynı paleti kullanmasını sağlar.
+ */
+
+:root,
+[data-theme='dark'] {
+  /* Yüzeyler: arka plan → kart → yükseltilmiş → basılı */
+  --sv-bg: #0b0c0e;
+  --sv-bg-elev: rgba(14, 15, 18, 0.86);
+  --sv-surface: #15171a;
+  --sv-surface-2: #1d1f23;
+  --sv-surface-3: #26292e;
+  --sv-overlay: rgba(0, 0, 0, 0.62);
+
+  --sv-line: rgba(255, 255, 255, 0.07);
+  --sv-line-strong: rgba(255, 255, 255, 0.13);
+
+  /* Metin */
+  --sv-text: #f2f3f5;
+  --sv-text-2: #c8ccd2;
+  --sv-muted: #8b919a;
+  --sv-faint: #5d636c;
+
+  /* Vurgu: zümrüt, idareli kullanılır (birincil eylem, seçili durum, canlı iş) */
+  --sv-accent: #10b981;
+  --sv-accent-strong: #34d399;
+  --sv-accent-soft: rgba(16, 185, 129, 0.14);
+  --sv-accent-line: rgba(52, 211, 153, 0.32);
+  --sv-on-accent: #03140d;
+
+  --sv-warn: #f5b544;
+  --sv-warn-soft: rgba(245, 181, 68, 0.13);
+  --sv-warn-line: rgba(245, 181, 68, 0.32);
+  --sv-danger: #f26464;
+  --sv-danger-soft: rgba(242, 100, 100, 0.13);
+  --sv-danger-line: rgba(242, 100, 100, 0.32);
+  --sv-info: #6aa8ff;
+  --sv-info-soft: rgba(106, 168, 255, 0.13);
+
+  --sv-shadow-sheet: 0 -10px 40px rgba(0, 0, 0, 0.55);
+  --sv-shadow-float: 0 10px 30px rgba(0, 0, 0, 0.5), 0 2px 6px rgba(0, 0, 0, 0.4);
+
+  color-scheme: dark;
+}
+
+[data-theme='light'] {
+  --sv-bg: #f3f4f6;
+  --sv-bg-elev: rgba(243, 244, 246, 0.88);
+  --sv-surface: #ffffff;
+  --sv-surface-2: #eceef1;
+  --sv-surface-3: #e0e3e8;
+  --sv-overlay: rgba(15, 18, 24, 0.38);
+
+  --sv-line: rgba(12, 16, 22, 0.08);
+  --sv-line-strong: rgba(12, 16, 22, 0.15);
+
+  --sv-text: #101317;
+  --sv-text-2: #2b3037;
+  --sv-muted: #626a75;
+  --sv-faint: #9aa1ab;
+
+  --sv-accent: #059669;
+  --sv-accent-strong: #047857;
+  --sv-accent-soft: rgba(5, 150, 105, 0.1);
+  --sv-accent-line: rgba(5, 150, 105, 0.3);
+  --sv-on-accent: #ffffff;
+
+  --sv-warn: #b7791f;
+  --sv-warn-soft: #fdf4e3;
+  --sv-warn-line: #ecd29b;
+  --sv-danger: #d03b3b;
+  --sv-danger-soft: #fdeded;
+  --sv-danger-line: #f2b9b9;
+  --sv-info: #2563eb;
+  --sv-info-soft: #e8f0fe;
+
+  --sv-shadow-sheet: 0 -10px 36px rgba(15, 23, 42, 0.14);
+  --sv-shadow-float: 0 10px 28px rgba(15, 23, 42, 0.14), 0 2px 6px rgba(15, 23, 42, 0.08);
+
+  color-scheme: light;
+}
+
+:root {
+  /* Yazı ölçeği (Android'de sistem yazı tipi Roboto'dur) */
+  --sv-font: system-ui, -apple-system, 'Roboto', 'Segoe UI', sans-serif;
+  --sv-mono: 'JetBrains Mono', 'SF Mono', ui-monospace, 'Roboto Mono', Menlo, monospace;
+  --sv-fs-display: 28px;
+  --sv-fs-title: 17px;
+  --sv-fs-body: 15px;
+  --sv-fs-sub: 13px;
+  --sv-fs-cap: 12px;
+
+  /* Köşeler */
+  --sv-r-xs: 8px;
+  --sv-r-sm: 10px;
+  --sv-r-md: 14px;
+  --sv-r-lg: 20px;
+  --sv-r-xl: 26px;
+  --sv-r-full: 999px;
+
+  /* Ölçüler */
+  --sv-hit: 44px;
+  --sv-topbar-h: 56px;
+  --sv-tabbar-h: 64px;
+  --sv-gutter: 16px;
+
+  /* Hareket */
+  --sv-ease: cubic-bezier(0.2, 0.8, 0.2, 1);
+  --sv-dur: 180ms;
+
+  --safe-top: max(env(safe-area-inset-top, 0px), var(--safe-area-inset-top, 0px));
+  --safe-bottom: max(env(safe-area-inset-bottom, 0px), var(--safe-area-inset-bottom, 0px));
+}
+
+/* ── Eski adlar → yeni palet (legacy katmanındaki stiller için) ─────────────── */
+:root,
+[data-theme='dark'],
+[data-theme='light'] {
+  --bg: var(--sv-bg);
+  --bg-sunken: var(--sv-bg);
+  --surface: var(--sv-surface);
+  --surface-1: var(--sv-surface);
+  --surface-2: var(--sv-surface-2);
+  --surface-3: var(--sv-surface-3);
+  --border: var(--sv-line);
+  --border-subtle: var(--sv-line);
+  --border-strong: var(--sv-line-strong);
+
+  --text: var(--sv-text);
+  --text-body: var(--sv-text-2);
+  --muted: var(--sv-muted);
+  --passive: var(--sv-faint);
+
+  --accent: var(--sv-accent);
+  --accent-hover: var(--sv-accent-strong);
+  --accent-bright: var(--sv-accent-strong);
+  --accent-soft: var(--sv-accent-soft);
+  --accent-border: var(--sv-accent-line);
+  --accent-text: var(--sv-on-accent);
+
+  --ok: var(--sv-accent-strong);
+  --warn: var(--sv-warn);
+  --warn-bg: var(--sv-warn-soft);
+  --warn-border: var(--sv-warn-line);
+  --warn-text: var(--sv-warn);
+  --danger: var(--sv-danger);
+  --danger-bg: var(--sv-danger-soft);
+  --danger-border: var(--sv-danger-line);
+  --danger-text: var(--sv-danger);
+  --info: var(--sv-info);
+
+  --code-bg: var(--sv-surface);
+  --code-head: var(--sv-surface-2);
+  --code-text: var(--sv-text-2);
+  --user-bg: var(--sv-surface-2);
+  --user-border: var(--sv-line);
+  --dock-bg: var(--sv-bg-elev);
+  --shadow-lg: var(--sv-shadow-float);
+}

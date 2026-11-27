@@ -18,6 +18,8 @@ public final class AgentNotifyChannels {
     public static final String FAILED = "agent_failed";
     public static final String APPROVAL = "agent_approval";
     public static final String QUESTION = "agent_question";
+    /** "Telefon kontrolü açık" (son eylem + Durdur). */
+    public static final String PHONE = "phone_control";
 
     private AgentNotifyChannels() {}
 
@@ -74,6 +76,14 @@ public final class AgentNotifyChannels {
         question.enableVibration(true);
         question.setGroup(GROUP);
 
+        NotificationChannel phone =
+                new NotificationChannel(PHONE, "Telefon kontrolü", NotificationManager.IMPORTANCE_LOW);
+        phone.setDescription(
+                "Masaüstündeki ajanlar bu telefonu kullanabilirken görünür; son eylemi gösterir, Durdur ile kapatılır.");
+        phone.setShowBadge(false);
+        phone.setGroup(GROUP);
+
+        manager.createNotificationChannel(phone);
         manager.createNotificationChannel(ongoing);
         manager.createNotificationChannel(service);
         manager.createNotificationChannel(finished);

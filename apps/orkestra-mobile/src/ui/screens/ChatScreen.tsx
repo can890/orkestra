@@ -72,33 +72,31 @@ import {
   shouldShowMobileWorkingIndicator,
   stopReasonBannerText,
 } from '../chat-helpers';
-import {
-  ErrorNote,
-  Loading,
-  WorkbenchHeader,
-  formatTokens,
-  providerDisplayName,
-} from '../components';
+import { ErrorNote, Loading, formatTokens, providerDisplayName } from '../components';
 import { ElicitationCard } from '../ElicitationCard';
 import { useLive } from '../hooks';
 import {
+  AlertCircleIcon,
   ArrowDownIcon,
   ArrowUpIcon,
   CheckIcon,
   ChevronDownIcon,
   ChevronRightIcon,
+  ClockIcon,
   CopyIcon,
   FileCodeIcon,
   GaugeIcon,
   GitBranchIcon,
   GlobeIcon,
   ListChecksIcon,
+  MessageSquareIcon,
   MicIcon,
   PaperclipIcon,
   PlusIcon,
   RefreshIcon,
   RotateCcwIcon,
   SearchIcon,
+  ShareIcon,
   ShieldAlertIcon,
   SlashIcon,
   SparklesIcon,
@@ -107,6 +105,7 @@ import {
   WrenchIcon,
   XIcon,
 } from '../icons';
+import { Button, Chip, IconButton, Option, Row, Section, Sheet, StatusDot, TopBar } from '../kit';
 import { MarkdownView } from '../MarkdownView';
 import { MediaArtifactStrip } from '../MediaPreview';
 import { MobileDiffSheet } from '../MobileDiffSheet';
@@ -122,6 +121,8 @@ import {
 import type { Route } from '../router';
 
 type ActiveModal =
+  | 'options'
+  | 'attach'
   | 'side-chat'
   | 'subagents'
   | 'media'
@@ -342,6 +343,18 @@ function SlidersIcon(props: { size?: number }) {
   );
 }
 
+/** Yatay "⋯" simgesi (ortak ikon setinde yalnızca dikey sürüm var). */
+function MoreHorizontalIcon(props: { size?: number }) {
+  const size = props.size ?? 20;
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+      <circle cx="5" cy="12" r="1.9" />
+      <circle cx="12" cy="12" r="1.9" />
+      <circle cx="19" cy="12" r="1.9" />
+    </svg>
+  );
+}
+
 export function ChatScreen(props: {
   api: RemoteApi;
   hostId: string;
@@ -365,7 +378,8 @@ export function ChatScreen(props: {
   onRefreshHandoffs?: () => void;
   onRefreshUsage?: () => void;
   onRegisterBackHandler?: (handler: (() => boolean) | null) => void;
-  onOpenMenu: () => void;
+  /** @deprecated Çekmece kaldırıldı; yok sayılır. */
+  onOpenMenu?: () => void;
   onSwitchConversation: (route: Route) => void;
   back: () => void;
 }) {
@@ -425,13 +439,13 @@ export function ChatScreen(props: {
 
   if (!handle) {
     return (
-      <main className="screen chat-screen">
-        <WorkbenchHeader
+      <main className="sv-screen cv-screen">
+        <TopBar
           title={props.title}
-          subtitle={props.projectName ? `${props.projectName} · ${providerLabel}` : providerLabel}
+          subtitle={[providerLabel, props.projectName].filter(Boolean).join(' · ')}
           onBack={props.back}
         />
-        <div className="chat-loading-wrap">
+        <div className="cv-loading">
           <Loading label="Oturum açılıyor…" />
         </div>
       </main>
@@ -468,7 +482,6 @@ export function ChatScreen(props: {
       onRefreshHandoffs={props.onRefreshHandoffs}
       onRefreshUsage={props.onRefreshUsage}
       onRegisterBackHandler={props.onRegisterBackHandler}
-      onOpenMenu={props.onOpenMenu}
       onSwitchConversation={props.onSwitchConversation}
       onRetry={() => setRetryKey((k) => k + 1)}
       back={props.back}
@@ -505,7 +518,6 @@ function ChatView(props: {
   onRefreshHandoffs?: () => void;
   onRefreshUsage?: () => void;
   onRegisterBackHandler?: (handler: (() => boolean) | null) => void;
-  onOpenMenu: () => void;
   onSwitchConversation: (route: Route) => void;
   onRetry: () => void;
   back: () => void;
@@ -563,6 +575,7 @@ function ChatView(props: {
   }
 
   const [showScrollBtn, setShowScrollBtn] = useState(false);
+  const [headerScrolled, setHeaderScrolled] = useState(false);
   const [planOpen, setPlanOpen] = useState(false);
   const [activeModal, setActiveModal] = useState<ActiveModal>(null);
   const [forkOriginItemId, setForkOriginItemId] = useState<string | undefined>(undefined);
@@ -982,7 +995,9 @@ function ChatView(props: {
   // Android ana ekran widget'larını (Ajan Durumu + Kullanım Limitleri) canlı senkronla.
   useEffect(() => {
     const usedPct =
-      providerRemaining !== null ? Math.max(0, Math.min(100, 100 - Math.round(providerRemaining))) : 0;
+      providerRemaining !== null
+        ? Math.max(0, Math.min(100, 100 - Math.round(providerRemaining)))
+        : 0;
     syncNativeWidgetSnapshot({
       runningCount: (isWorking ? 1 : 0) + runningSubagents.length,
       waitingApprovalCount: session?.permissions.length ?? 0,
@@ -1003,16 +1018,21 @@ function ChatView(props: {
     providerRemaining,
   ]);
 
-  const subtitle = useMemo(() => {
-    const parts: string[] = [];
-    if (props.projectName) parts.push(props.projectName);
-    if (isWorking) parts.push('Çalışıyor…');
-    else if (session?.lifecycle === 'cancelling') parts.push('Durduruluyor…');
-    else if (session?.lifecycle === 'closed') parts.push('Oturum kapalı');
-    else if (session?.suspended) parts.push('Askıda');
-    else parts.push(props.providerLabel);
-    return parts.join(' · ');
-  }, [props.projectName, props.providerLabel, isWorking, session?.lifecycle, session?.suspended]);
+  // Başlık altı canlı durum: yalnızca dikkat gerektiğinde ya da ajan çalışırken görünür.
+  const permissionCount = session?.permissions.length ?? 0;
+  const elicitationCount = session?.elicitations.length ?? 0;
+  const headerStatus = useMemo((): {
+    dot: 'working' | 'warn' | 'danger' | null;
+    text: string;
+  } | null => {
+    if (permissionCount > 0) return { dot: 'warn', text: 'Onay bekliyor' };
+    if (elicitationCount > 0) return { dot: 'warn', text: 'Yanıt bekliyor' };
+    if (isCancelling) return { dot: 'warn', text: 'Durduruluyor…' };
+    if (isWorking) return { dot: 'working', text: 'Çalışıyor' };
+    if (isClosed) return { dot: 'danger', text: 'Oturum kapalı' };
+    if (session?.suspended) return { dot: null, text: 'Askıda' };
+    return null;
+  }, [permissionCount, elicitationCount, isCancelling, isWorking, isClosed, session?.suspended]);
 
   const effectiveModelLabel = useMemo(() => {
     if (optimisticConfig.model) {
@@ -1054,14 +1074,6 @@ function ChatView(props: {
     }
     return props.config?.collaborationModeLabel ?? null;
   }, [optimisticConfig.collaborationMode, props.config]);
-
-  const hasConfigurableOptions = Boolean(
-    props.config &&
-    (props.config.modelOptions.length > 0 ||
-      props.config.efforts.length > 0 ||
-      props.config.modeOptions.length > 0 ||
-      props.config.collaborationModeOptions.length > 0)
-  );
 
   const pendingHandoffContext =
     props.handoffRecord &&
@@ -1276,7 +1288,6 @@ function ChatView(props: {
         (c) => c.id === props.handoffRecord?.sourceConversationId && c.chatCapable
       )
     : undefined;
-  const showContextStrip = props.agents.length > 0 || Boolean(props.handoffRecord);
   const cleanSearch = searchQuery.trim().toLowerCase();
   const visibleEntries = useMemo(() => {
     if (!cleanSearch) return view.entries;
@@ -1362,302 +1373,204 @@ function ChatView(props: {
       slashDismissedDraft !== draft &&
       matchingSlashCommands.length > 0);
 
+  const hasDraftContent = draft.trim() !== '' || composer.attachments.length > 0;
+  const showStop = canCancel || isCancelling;
+  const modelChipText = [effectiveModelLabel || props.providerLabel, effectiveEffortLabel]
+    .filter(Boolean)
+    .join(' · ');
+  const configSummary = [
+    effectiveModelLabel,
+    effectiveEffortLabel,
+    effectivePermissionModeLabel,
+    effectiveCollaborationModeLabel !== effectivePermissionModeLabel
+      ? effectiveCollaborationModeLabel
+      : null,
+  ]
+    .filter(Boolean)
+    .join(' · ');
+  const quotaWindow = activeProviderUsage?.windows.reduce<
+    (typeof activeProviderUsage.windows)[number] | null
+  >((worst, w) => (!worst || w.usedPercent > worst.usedPercent ? w : worst), null);
+  const quotaReset = quotaWindow ? formatResetCountdown(quotaWindow.resetsAt) : null;
+  const contextWarn = props.usage !== null && props.usage.percent >= 85;
+  const canExportMarkdown = view.entries.some((e) => e.kind === 'message' && e.text.trim() !== '');
+  const unauthenticated = props.accounts.some(
+    (a) => a.providerId === props.providerId && a.auth === 'unauthenticated'
+  );
+
+  function closeModal(): void {
+    setActiveModal(null);
+  }
+
+  function openHandoff(itemId?: string, targetProvider?: string): void {
+    setForkOriginItemId(itemId);
+    setHandoffTargetProvider(targetProvider);
+    setActiveModal('handoff');
+  }
+
+  function switchToSibling(conv: ConversationView): void {
+    triggerHaptic('light');
+    setActiveModal(null);
+    props.onSwitchConversation({
+      name: 'chat',
+      conversationId: conv.id,
+      title: conv.title,
+      providerId: conv.providerId,
+      projectId: props.projectId,
+      projectName: props.projectName,
+      taskId: props.taskId,
+      taskName: props.taskName,
+      workspaceId: props.workspaceId,
+    });
+  }
+
+  const headerSubtitle = (
+    <>
+      {headerStatus ? (
+        <span className={`cv-head-status is-${headerStatus.dot ?? 'muted'}`}>
+          {headerStatus.dot ? <StatusDot status={headerStatus.dot} /> : null}
+          {headerStatus.text}
+        </span>
+      ) : null}
+      <span className="cv-head-meta">
+        {[props.providerLabel, props.projectName].filter(Boolean).join(' · ')}
+      </span>
+    </>
+  );
+
   return (
-    <main className="screen chat-screen">
-      <WorkbenchHeader
+    <main className="sv-screen cv-screen">
+      <TopBar
         title={props.title}
-        subtitle={subtitle}
+        subtitle={headerSubtitle}
         onBack={props.back}
+        onTitleClick={() => setActiveModal('options')}
+        scrolled={headerScrolled}
         trailing={
-          <div className="chat-header-actions">
-            <button
-              type="button"
-              className={`wb-icon-btn sm ${searchOpen ? 'is-active' : ''}`}
-              onClick={() => {
-                triggerHaptic('light');
-                setSearchOpen((v) => {
-                  if (v) setSearchQuery('');
-                  return !v;
-                });
-              }}
-              aria-label="Sohbette ara"
-              title="Sohbette ara"
-            >
-              <SearchIcon size={16} />
-            </button>
-            <button
-              type="button"
-              className={`chat-quota-btn ${providerRemaining === null ? 'is-empty' : ''}`}
-              onClick={() => {
-                triggerHaptic('light');
-                setActiveModal('quota');
-              }}
-              aria-label={`${props.providerLabel} kota durumu`}
-              title={`${props.providerLabel} kota ayrıntıları`}
-            >
-              {providerRemaining !== null ? (
-                <QuotaRing remainingPercent={providerRemaining} size={28} stroke={3} />
-              ) : (
-                <span className="chat-quota-fallback">
-                  <GaugeIcon size={14} />
-                </span>
-              )}
-            </button>
-            {conversationMedia.length > 0 ? (
-              <button
-                type="button"
-                className="wb-icon-btn sm chat-header-icon-pill"
-                style={{ position: 'relative' }}
-                onClick={() => {
-                  triggerHaptic('light');
-                  setActiveModal('media');
-                }}
-                aria-label="Üretilen medya galerisi"
-                title="Üretilen görsel, video ve sesler"
-              >
-                <MediaIcon size={16} />
-                <span className="media-header-badge mono">
-                  {conversationMedia.length > 99 ? '99+' : conversationMedia.length}
-                </span>
-              </button>
-            ) : null}
+          <>
             {props.workspaceId ? (
-              <button
-                type="button"
-                className="wb-icon-btn sm chat-header-icon-pill"
-                onClick={() => {
-                  triggerHaptic('light');
-                  setActiveModal('diff');
-                }}
-                aria-label="Kod değişikliklerini incele"
-                title="Değişen dosyalar ve diff önizlemesi"
-              >
-                <FileCodeIcon size={16} />
-              </button>
+              <IconButton label="Değişiklikleri incele" onClick={() => setActiveModal('diff')}>
+                <FileCodeIcon size={21} />
+              </IconButton>
             ) : null}
-            <button
-              type="button"
-              className="wb-icon-btn sm chat-header-icon-pill"
-              onClick={() => {
-                triggerHaptic('light');
-                setForkOriginItemId(undefined);
-                setActiveModal('handoff');
-              }}
-              aria-label="Devret veya çatalla"
-              title="Başka ajana devret veya çatalla"
+            <IconButton
+              label="Sohbet seçenekleri"
+              badge={runningSubagents.length > 0 ? runningSubagents.length : undefined}
+              onClick={() => setActiveModal('options')}
             >
-              <GitBranchIcon size={16} />
-            </button>
-          </div>
+              <MoreHorizontalIcon size={22} />
+            </IconButton>
+          </>
         }
       />
 
       {searchOpen ? (
-        <div className="chat-search-bar">
-          <SearchIcon size={14} className="chat-search-icon" />
-          <input
-            type="search"
-            className="chat-search-input"
-            value={searchQuery}
-            autoFocus
-            placeholder="Bu sohbette ara…"
-            onChange={(e) => setSearchQuery(e.target.value)}
-          />
-          {cleanSearch ? (
-            <span className="chat-search-count mono">{visibleEntries.length} sonuç</span>
-          ) : null}
-          <button
-            type="button"
-            className="wb-icon-btn sm"
-            onClick={() => {
-              setSearchOpen(false);
-              setSearchQuery('');
-            }}
-            aria-label="Aramayı kapat"
-          >
-            <XIcon size={15} />
-          </button>
-        </div>
-      ) : null}
-
-      {showContextStrip ? (
-        <div className="chat-context-strip">
-          {props.agents.length > 0 ? (
-            <button
-              type="button"
-              className={`subagents-chip ${runningSubagents.length > 0 ? 'is-running' : ''}`}
-              onClick={() => setActiveModal('subagents')}
-            >
-              {runningSubagents.length > 0 ? (
-                <span className="spinner xs" aria-hidden="true" />
-              ) : (
-                <LayersIcon size={13} />
-              )}
-              <span>
-                {runningSubagents.length > 0
-                  ? `${runningSubagents.length} çalışıyor · ${props.agents.length} alt ajan`
-                  : `${props.agents.length} alt ajan`}
-              </span>
-            </button>
-          ) : null}
-
-          {props.handoffRecord ? (
-            sourceSibling ? (
-              <button
-                type="button"
-                className="lineage-chip is-clickable"
-                onClick={() =>
-                  props.onSwitchConversation({
-                    name: 'chat',
-                    conversationId: sourceSibling.id,
-                    title: sourceSibling.title,
-                    providerId: sourceSibling.providerId,
-                    projectId: props.projectId,
-                    projectName: props.projectName,
-                    taskId: props.taskId,
-                    taskName: props.taskName,
-                  })
-                }
-                title="Kaynak sohbete dön"
-              >
-                <GitBranchIcon size={12} />
-                <span>{describeHandoffLineage(props.handoffRecord)}</span>
-              </button>
-            ) : (
-              <span className="lineage-chip">
-                <GitBranchIcon size={12} />
-                <span>{describeHandoffLineage(props.handoffRecord)}</span>
-              </span>
-            )
-          ) : null}
-        </div>
-      ) : null}
-
-      {chatTabs.length > 1 ? (
-        <div className="conv-tabs" role="tablist" aria-label="Görev sohbetleri">
-          {chatTabs.map((conv) => {
-            const active = conv.id === props.conversationId;
-            const hasHandoff = Boolean(props.handoffs?.[conv.id]);
-            return (
-              <button
-                key={conv.id}
-                type="button"
-                role="tab"
-                aria-selected={active}
-                className={`conv-tab ${active ? 'is-active' : ''}`}
-                onClick={() => {
-                  if (!active) {
-                    triggerHaptic('light');
-                    props.onSwitchConversation({
-                      name: 'chat',
-                      conversationId: conv.id,
-                      title: conv.title,
-                      providerId: conv.providerId,
-                      projectId: props.projectId,
-                      projectName: props.projectName,
-                      taskId: props.taskId,
-                      taskName: props.taskName,
-                      workspaceId: props.workspaceId,
-                    });
-                  }
-                }}
-              >
-                {hasHandoff ? <GitBranchIcon size={11} className="conv-tab-icon" /> : null}
-                <span className="conv-tab-title">{conv.title}</span>
-              </button>
-            );
-          })}
-          {props.projectId && props.taskId ? (
-            <button
-              type="button"
-              className="conv-tab conv-tab-add"
+        <div className="cv-search-wrap">
+          <div className="sv-search cv-search">
+            <SearchIcon size={17} />
+            <input
+              type="search"
+              value={searchQuery}
+              autoFocus
+              placeholder="Bu sohbette ara…"
+              aria-label="Bu sohbette ara"
+              onChange={(e) => setSearchQuery(e.target.value)}
+            />
+            {cleanSearch ? (
+              <span className="cv-search-count">{visibleEntries.length} sonuç</span>
+            ) : null}
+            <IconButton
+              label="Aramayı kapat"
               onClick={() => {
-                triggerHaptic('light');
-                setActiveModal('add-tab');
+                setSearchOpen(false);
+                setSearchQuery('');
               }}
-              aria-label="Bu görevde yeni sohbet sekmesi aç"
-              title="Yeni sohbet sekmesi"
             >
-              <PlusIcon size={13} />
-            </button>
-          ) : null}
+              <XIcon size={18} />
+            </IconButton>
+          </div>
         </div>
       ) : null}
 
-      {toastMsg ? (
-        <div
-          className={`chat-toast ${toastMsg.tone === 'err' ? 'is-err' : 'is-ok'}`}
-          role="status"
-          aria-live="polite"
-        >
-          <span>{toastMsg.text}</span>
-          <button
-            type="button"
-            className="chat-toast-close"
-            onClick={() => setToastMsg(null)}
-            aria-label="Bildirimi kapat"
-          >
-            <XIcon size={13} />
-          </button>
-        </div>
-      ) : null}
-
-      <div className="chat-stage">
+      <div className="cv-stage">
         {view.fromCache && view.syncing ? (
-          <div className="chat-sync-badge" role="status" aria-live="polite">
+          <div className="cv-sync" role="status" aria-live="polite">
             <span className="spinner xs" aria-hidden="true" />
             <span>Eşitleniyor…</span>
           </div>
         ) : null}
+
+        {toastMsg ? (
+          <div
+            className={`cv-toast ${toastMsg.tone === 'err' ? 'is-err' : 'is-ok'}`}
+            role="status"
+            aria-live="polite"
+          >
+            <span className="cv-toast-icon" aria-hidden="true">
+              {toastMsg.tone === 'err' ? <AlertCircleIcon size={17} /> : <CheckIcon size={17} />}
+            </span>
+            <span className="cv-toast-text">{toastMsg.text}</span>
+            <button
+              type="button"
+              className="cv-toast-close"
+              onClick={() => setToastMsg(null)}
+              aria-label="Bildirimi kapat"
+            >
+              <XIcon size={16} />
+            </button>
+          </div>
+        ) : null}
+
         <div
-          className="transcript"
+          className="cv-transcript"
           ref={scroller}
           onScroll={(event) => {
             const el = event.currentTarget;
             const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 90;
             stick.current = atBottom;
             setShowScrollBtn(!atBottom);
+            const scrolledNow = el.scrollTop > 4;
+            setHeaderScrolled((prev) => (prev === scrolledNow ? prev : scrolledNow));
           }}
         >
           {view.phase === 'loading' ? <Loading label="Sohbet yükleniyor…" /> : null}
           {view.phase === 'error' ? (
-            <div className="chat-error-box">
+            <div className="cv-error-box">
               <ErrorNote message={view.error} />
-              <button
-                type="button"
-                className="btn btn-primary btn-sm"
+              <Button
+                variant="primary"
+                leading={<RefreshIcon size={16} />}
                 onClick={() => {
                   triggerHaptic('light');
                   props.onRetry();
                 }}
               >
-                <RefreshIcon size={14} />
-                <span>Tekrar dene</span>
-              </button>
+                Tekrar dene
+              </Button>
             </div>
           ) : null}
 
           {view.phase === 'ready' && pendingHandoffContext ? (
-            <div className="handoff-empty-card">
-              <div className="handoff-empty-head">
-                <GitBranchIcon size={15} className="icon-accent" />
+            <div className="cv-handoff-card">
+              <div className="cv-handoff-head">
+                <GitBranchIcon size={17} />
                 <strong>{describeHandoffLineage(pendingHandoffContext)}</strong>
               </div>
-              <p className="handoff-empty-desc">
+              <p className="cv-handoff-desc">
                 Önceki konuşmanın özeti (
                 {pendingHandoffContext.context.length.toLocaleString('tr-TR')} karakter) ilk
                 mesajınızla birlikte gönderilecek.
               </p>
               {pendingHandoffContext.mode === 'handoff' ? (
-                <button
-                  type="button"
-                  className="btn btn-primary btn-sm"
-                  disabled={continuingHandoff}
+                <Button
+                  variant="primary"
+                  block
+                  busy={continuingHandoff}
+                  leading={<SparklesIcon size={16} />}
                   onClick={() => void continueHandoff()}
                 >
-                  <SparklesIcon size={14} />
-                  <span>{continuingHandoff ? 'Gönderiliyor…' : 'Kaldığı yerden devam et'}</span>
-                </button>
+                  {continuingHandoff ? 'Gönderiliyor…' : 'Kaldığı yerden devam et'}
+                </Button>
               ) : null}
             </div>
           ) : null}
@@ -1668,22 +1581,26 @@ function ChatView(props: {
           remoteQueuedPrompts.length === 0 &&
           !isWorking &&
           !pendingHandoffContext ? (
-            <div className="chat-empty-starter">
+            <div className="cv-empty">
               <ProviderAvatar providerId={props.providerId} size="lg" names={props.agentNames} />
-              <h2 className="chat-empty-title">{props.providerLabel} hazır</h2>
-              <p className="chat-empty-sub">
+              <h2 className="cv-empty-title">{props.providerLabel} hazır</h2>
+              <p className="cv-empty-sub">
                 {props.projectName
                   ? `${props.projectName} çalışma alanında doğrudan görev verebilirsin.`
                   : 'Ne üzerinde çalışmak istediğini yaz veya aşağıdan bir hızlı başlangıç seç.'}
               </p>
-              <div className="starter-chip-grid">
+              <div className="sv-list cv-empty-list">
                 {EMPTY_STARTERS.map((starter) => (
-                  <button
+                  <Row
                     key={starter.label}
-                    type="button"
-                    className="starter-chip"
+                    leading={
+                      <span className="cv-row-icon is-accent">
+                        <SparklesIcon size={17} />
+                      </span>
+                    }
+                    title={starter.label}
+                    chevron
                     onClick={() => {
-                      triggerHaptic('light');
                       if (starter.prompt.endsWith(': ')) {
                         setDraft(starter.prompt);
                         requestAnimationFrame(() => textareaRef.current?.focus());
@@ -1691,28 +1608,26 @@ function ChatView(props: {
                         void sendWithOptionalHandoff(starter.prompt, false, 'auto');
                       }
                     }}
-                  >
-                    <SparklesIcon size={13} className="icon-accent" />
-                    <span>{starter.label}</span>
-                  </button>
+                  />
                 ))}
               </div>
             </div>
           ) : null}
 
           {view.hasOlder && !cleanSearch ? (
-            <button
-              type="button"
-              className="btn btn-ghost load-older-btn"
+            <Button
+              variant="ghost"
+              size="sm"
+              className="cv-load-older"
               disabled={view.loadingOlder}
               onClick={handleLoadOlder}
             >
               {view.loadingOlder ? 'Yükleniyor…' : 'Daha eski mesajları yükle'}
-            </button>
+            </Button>
           ) : null}
 
           {cleanSearch && visibleEntries.length === 0 ? (
-            <p className="chat-notice is-info">"{searchQuery.trim()}" için eşleşen mesaj yok.</p>
+            <p className="cv-notice is-info">"{searchQuery.trim()}" için eşleşen mesaj yok.</p>
           ) : null}
 
           {foldedRows.map((row) =>
@@ -1720,16 +1635,8 @@ function ChatView(props: {
               <button
                 key={row.id}
                 type="button"
-                className="btn btn-ghost"
-                style={{
-                  width: '100%',
-                  justifyContent: 'space-between',
-                  fontSize: '12px',
-                  opacity: 0.8,
-                  padding: '6px 10px',
-                  margin: '4px 0',
-                  borderBottom: '1px solid var(--border, rgba(255,255,255,0.08))',
-                }}
+                className={`cv-fold${row.expanded ? ' is-open' : ''}`}
+                aria-expanded={row.expanded}
                 onClick={() => {
                   triggerHaptic('light');
                   setExpandedFoldIds((prev) => {
@@ -1740,8 +1647,10 @@ function ChatView(props: {
                   });
                 }}
               >
-                <span>{row.label}</span>
-                {row.expanded ? <ChevronDownIcon size={14} /> : <ChevronRightIcon size={14} />}
+                <span className="cv-fold-line" aria-hidden="true" />
+                <span className="cv-fold-label">{row.label}</span>
+                <ChevronDownIcon size={15} className="cv-fold-chev" />
+                <span className="cv-fold-line" aria-hidden="true" />
               </button>
             ) : (
               <Entry
@@ -1758,9 +1667,7 @@ function ChatView(props: {
                   props.projectId && props.taskId
                     ? (itemId) => {
                         triggerHaptic('light');
-                        setForkOriginItemId(itemId);
-                        setHandoffTargetProvider(undefined);
-                        setActiveModal('handoff');
+                        openHandoff(itemId);
                       }
                     : undefined
                 }
@@ -1769,36 +1676,38 @@ function ChatView(props: {
           )}
 
           {view.pending.map((item) => (
-            <div key={item.promptId} className="msg-user is-pending">
-              {item.text ? <p className="msg-user-text">{item.text}</p> : null}
+            <div key={item.promptId} className="cv-user is-pending">
               {item.attachments?.length ? (
-                <div className="composer-att-row">
+                <div className="cv-user-atts">
                   {item.attachments.map((image, index) => (
-                    <span key={index} className="composer-chip composer-att-chip">
-                      <img
-                        src={`data:${image.mimeType};base64,${image.data}`}
-                        alt={image.name}
-                        className="composer-att-thumb"
-                      />
-                      <span className="composer-att-name">{image.name}</span>
-                    </span>
+                    <img
+                      key={index}
+                      src={`data:${image.mimeType};base64,${image.data}`}
+                      alt={image.name}
+                      className="cv-user-thumb"
+                    />
                   ))}
                 </div>
               ) : null}
-              <div className="msg-user-meta">
+              {item.text ? (
+                <div className="cv-bubble">
+                  <p className="cv-bubble-text">{item.text}</p>
+                </div>
+              ) : null}
+              <div className={`cv-pending-meta${item.state === 'failed' ? ' is-failed' : ''}`}>
                 {item.state === 'failed' ? (
                   <>
-                    <span className="text-err">{item.error ?? 'Gönderilemedi'}</span>
+                    <span className="cv-pending-state">{item.error ?? 'Gönderilemedi'}</span>
                     <button
                       type="button"
-                      className="text-link"
+                      className="cv-link-btn"
                       onClick={() => void handle.retry(item.promptId)}
                     >
                       Tekrar dene
                     </button>
                     <button
                       type="button"
-                      className="text-link"
+                      className="cv-link-btn"
                       onClick={() => handle.dismissPending(item.promptId)}
                     >
                       Sil
@@ -1806,59 +1715,68 @@ function ChatView(props: {
                   </>
                 ) : item.state === 'queued' ? (
                   <>
-                    <span>Sırada · tur bitince gönderilir</span>
+                    <span className="cv-pending-state">
+                      <ClockIcon size={13} />
+                      Sırada · tur bitince gönderilir
+                    </span>
                     {(() => {
                       const reason = queueReasonText(
                         session?.queueReasons[item.promptId],
                         props.providerLabel
                       );
-                      return reason ? <span className="msg-queue-reason">{reason}</span> : null;
+                      return reason ? <span className="cv-pending-reason">{reason}</span> : null;
                     })()}
-                    {item.attachments?.length ? null : (
+                    <span className="cv-pending-actions">
+                      {item.attachments?.length ? null : (
+                        <button
+                          type="button"
+                          className="cv-link-btn"
+                          onClick={() => {
+                            void handle.removeQueued(item.promptId).then((removed) => {
+                              if (removed)
+                                setDraft((prev) =>
+                                  prev.trim() ? `${prev}\n\n${item.text}` : item.text
+                                );
+                            });
+                          }}
+                        >
+                          Düzenle
+                        </button>
+                      )}
                       <button
                         type="button"
-                        className="text-link"
-                        onClick={() => {
-                          void handle.removeQueued(item.promptId).then((removed) => {
-                            if (removed)
-                              setDraft((prev) =>
-                                prev.trim() ? `${prev}\n\n${item.text}` : item.text
-                              );
-                          });
-                        }}
+                        className="cv-link-btn"
+                        onClick={() => void handle.removeQueued(item.promptId)}
                       >
-                        Düzenle
+                        Sil
                       </button>
-                    )}
-                    <button
-                      type="button"
-                      className="text-link"
-                      onClick={() => void handle.removeQueued(item.promptId)}
-                    >
-                      Sil
-                    </button>
-                    <button
-                      type="button"
-                      className="text-link"
-                      title="Çalışan turu durdurur ve bu mesajı hemen gönderir"
-                      onClick={() => void handle.sendQueuedNow(item.promptId)}
-                    >
-                      Şimdi gönder
-                    </button>
+                      <button
+                        type="button"
+                        className="cv-link-btn is-accent"
+                        title="Çalışan turu durdurur ve bu mesajı hemen gönderir"
+                        onClick={() => void handle.sendQueuedNow(item.promptId)}
+                      >
+                        Şimdi gönder
+                      </button>
+                    </span>
                   </>
                 ) : item.state === 'waiting' ? (
                   <>
-                    <span>Bağlantı bekleniyor · bağlanınca gönderilir</span>
+                    <span className="cv-pending-state">
+                      Bağlantı bekleniyor · bağlanınca gönderilir
+                    </span>
                     <button
                       type="button"
-                      className="text-link"
+                      className="cv-link-btn"
                       onClick={() => void handle.removeQueued(item.promptId)}
                     >
                       Sil
                     </button>
                   </>
                 ) : (
-                  <span>{item.state === 'delivered' ? 'Teslim edildi' : 'Gönderiliyor…'}</span>
+                  <span className="cv-pending-state">
+                    {item.state === 'delivered' ? 'Teslim edildi' : 'Gönderiliyor…'}
+                  </span>
                 )}
               </div>
             </div>
@@ -1871,28 +1789,37 @@ function ChatView(props: {
               props.providerLabel
             );
             return (
-              <div key={`remote-q:${item.id}`} className="msg-user is-pending is-remote-queued">
-                {item.text ? <p className="msg-user-text">{item.text}</p> : null}
-                <div className="msg-user-meta">
-                  <span>Sırada · masaüstü</span>
-                  {reason ? <span className="msg-queue-reason">{reason}</span> : null}
-                  <button
-                    type="button"
-                    className="text-link"
-                    disabled={busy}
-                    onClick={() => void removeRemoteQueued(item.id)}
-                  >
-                    Sil
-                  </button>
-                  <button
-                    type="button"
-                    className="text-link"
-                    disabled={busy}
-                    title="Çalışan turu durdurur ve bu mesajı hemen gönderir"
-                    onClick={() => void sendRemoteQueuedNow(item.id)}
-                  >
-                    Şimdi gönder
-                  </button>
+              <div key={`remote-q:${item.id}`} className="cv-user is-pending">
+                {item.text ? (
+                  <div className="cv-bubble">
+                    <p className="cv-bubble-text">{item.text}</p>
+                  </div>
+                ) : null}
+                <div className="cv-pending-meta">
+                  <span className="cv-pending-state">
+                    <ClockIcon size={13} />
+                    Sırada · masaüstü
+                  </span>
+                  {reason ? <span className="cv-pending-reason">{reason}</span> : null}
+                  <span className="cv-pending-actions">
+                    <button
+                      type="button"
+                      className="cv-link-btn"
+                      disabled={busy}
+                      onClick={() => void removeRemoteQueued(item.id)}
+                    >
+                      Sil
+                    </button>
+                    <button
+                      type="button"
+                      className="cv-link-btn is-accent"
+                      disabled={busy}
+                      title="Çalışan turu durdurur ve bu mesajı hemen gönderir"
+                      onClick={() => void sendRemoteQueuedNow(item.id)}
+                    >
+                      Şimdi gönder
+                    </button>
+                  </span>
                 </div>
               </div>
             );
@@ -1901,7 +1828,7 @@ function ChatView(props: {
           {showLiveWorkingRow ? <LiveWorkingRow startedAt={liveTurnStartedAt} /> : null}
 
           {session?.suspended ? (
-            <p className="suspended-note">
+            <p className="cv-notice is-info">
               Oturum uyku modunda — mesaj gönderdiğinizde masaüstünde otomatik uyanır.
             </p>
           ) : null}
@@ -1910,115 +1837,158 @@ function ChatView(props: {
         {showScrollBtn ? (
           <button
             type="button"
-            className="scroll-bottom-btn"
+            className="cv-jump"
             onClick={scrollToBottom}
             aria-label="En alta in"
           >
-            <ArrowDownIcon size={16} />
+            <ArrowDownIcon size={20} />
           </button>
         ) : null}
       </div>
 
-      {!hasInlinePlan && props.plan.length > 0 ? (
-        <PlanStrip entries={props.plan} open={planOpen} onToggle={() => setPlanOpen((v) => !v)} />
-      ) : null}
+      <div className="cv-dock">
+        {!hasInlinePlan && props.plan.length > 0 ? (
+          <PlanStrip entries={props.plan} open={planOpen} onToggle={() => setPlanOpen((v) => !v)} />
+        ) : null}
 
-      {session?.permissions[0] ? (
-        <PermissionCard
-          key={session.permissions[0].requestId}
-          permission={session.permissions[0]}
-          queueCount={session.permissions.length}
-          onChoose={(optionId) => {
-            triggerHaptic('medium');
-            return handle.resolvePermission(session.permissions[0]!.requestId, optionId);
-          }}
-        />
-      ) : null}
-
-      {stopReasonText && stopReasonKey && dismissedStopReasonKey !== stopReasonKey ? (
-        <div className="banner banner-warn chat-stop-reason-banner" role="status">
-          <span className="banner-text">{stopReasonText}</span>
-          <button
-            type="button"
-            className="chat-toast-close"
-            onClick={() => setDismissedStopReasonKey(stopReasonKey)}
-            aria-label="Uyarıyı kapat"
-          >
-            <XIcon size={13} />
-          </button>
-        </div>
-      ) : null}
-
-      {props.accounts.some(
-        (a) => a.providerId === props.providerId && a.auth === 'unauthenticated'
-      ) ? (
-        <div className="banner banner-warn" role="status">
-          <span className="banner-text">
-            {props.providerLabel} oturumu {props.hostName || 'bilgisayar'} üzerinde kapalı
-            görünüyor.
-          </span>
-          {props.projectId && props.taskId ? (
+        {stopReasonText && stopReasonKey && dismissedStopReasonKey !== stopReasonKey ? (
+          <div className="cv-banner is-warn" role="status">
+            <AlertCircleIcon size={18} className="cv-banner-icon" />
+            <span className="cv-banner-text">{stopReasonText}</span>
             <button
               type="button"
-              className="btn btn-sm"
-              onClick={() => {
-                setForkOriginItemId(undefined);
-                setHandoffTargetProvider(undefined);
-                setActiveModal('handoff');
-              }}
+              className="cv-banner-close"
+              onClick={() => setDismissedStopReasonKey(stopReasonKey)}
+              aria-label="Uyarıyı kapat"
             >
-              Ajan değiştir
+              <XIcon size={16} />
             </button>
-          ) : null}
-        </div>
-      ) : null}
+          </div>
+        ) : null}
 
-      {view.actionError ? (
-        <div className="banner banner-error" role="alert">
-          <span className="banner-text">{view.actionError}</span>
-          <button type="button" className="btn btn-sm" onClick={() => handle.dismissActionError()}>
-            Tamam
-          </button>
-        </div>
-      ) : null}
+        {unauthenticated ? (
+          <div className="cv-banner is-warn" role="status">
+            <AlertCircleIcon size={18} className="cv-banner-icon" />
+            <span className="cv-banner-text">
+              {props.providerLabel} oturumu {props.hostName || 'bilgisayar'} üzerinde kapalı
+              görünüyor.
+            </span>
+            {props.projectId && props.taskId ? (
+              <button type="button" className="cv-banner-action" onClick={() => openHandoff()}>
+                Ajan değiştir
+              </button>
+            ) : null}
+          </div>
+        ) : null}
 
-      {session?.elicitations.length ? (
-        <ElicitationCard
-          requests={session.elicitations}
-          onResolve={(requestId, action, content) =>
-            handle.resolveElicitation(requestId, action, content)
-          }
-        />
-      ) : null}
+        {view.actionError ? (
+          <div className="cv-banner is-danger" role="alert">
+            <AlertCircleIcon size={18} className="cv-banner-icon" />
+            <span className="cv-banner-text">{view.actionError}</span>
+            <button
+              type="button"
+              className="cv-banner-action"
+              onClick={() => handle.dismissActionError()}
+            >
+              Tamam
+            </button>
+          </div>
+        ) : null}
 
-      <div className="composer-dock">
+        {session?.permissions[0] ? (
+          <PermissionCard
+            key={session.permissions[0].requestId}
+            permission={session.permissions[0]}
+            agentLabel={props.providerLabel}
+            queueCount={session.permissions.length}
+            onChoose={(optionId) => {
+              triggerHaptic('medium');
+              return handle.resolvePermission(session.permissions[0]!.requestId, optionId);
+            }}
+          />
+        ) : null}
+
+        {session?.elicitations.length ? (
+          <ElicitationCard
+            requests={session.elicitations}
+            onResolve={(requestId, action, content) =>
+              handle.resolveElicitation(requestId, action, content)
+            }
+          />
+        ) : null}
+
         {showSlashPopover ? (
-          <div className="slash-popover" role="listbox" aria-label="Hızlı komutlar">
+          <div className="cv-slash" role="listbox" aria-label="Hızlı komutlar">
+            <div className="cv-slash-head">
+              <span>Hızlı komutlar</span>
+              <button
+                type="button"
+                className="cv-slash-close"
+                aria-label="Hızlı komutları kapat"
+                onClick={() => {
+                  setSlashMenuOpen(false);
+                  setSlashDismissedDraft(draft);
+                }}
+              >
+                <XIcon size={16} />
+              </button>
+            </div>
             {matchingSlashCommands.map((item) => (
               <button
                 key={item.cmd}
                 type="button"
                 role="option"
-                className="slash-item"
+                aria-selected={false}
+                className="cv-slash-item"
                 onClick={() => applySlashCommand(item.text)}
               >
-                <span className="slash-cmd mono">{item.cmd}</span>
-                <span className="slash-label">{item.label}</span>
+                <span className="cv-slash-cmd">{item.cmd}</span>
+                <span className="cv-slash-label">{item.label}</span>
               </button>
             ))}
           </div>
         ) : null}
 
-        <div className={`composer-card ${isClosed ? 'is-closed' : ''}`}>
+        <div
+          className={`cv-composer${isClosed ? ' is-closed' : ''}${listening ? ' is-listening' : ''}`}
+        >
           {isClosed ? (
-            <div className="composer-closed-note" role="status">
+            <div className="cv-composer-note" role="status">
               Bu oturum kapalı — yeni mesaj gönderilemiyor.
             </div>
           ) : null}
-          <div className="composer-input-wrap">
+          {composer.attachments.length ? (
+            <div className="cv-attach-row">
+              {composer.attachments.map((image, index) => (
+                <button
+                  key={index}
+                  type="button"
+                  className="cv-attach"
+                  aria-label={`${image.name} görselini kaldır`}
+                  onClick={() => {
+                    const current = composerRef.current;
+                    updateComposer({
+                      ...current,
+                      attachments: current.attachments.filter((_, i) => i !== index),
+                    });
+                  }}
+                >
+                  <img
+                    src={`data:${image.mimeType};base64,${image.data}`}
+                    alt={image.name}
+                    className="cv-attach-img"
+                  />
+                  <span className="cv-attach-x" aria-hidden="true">
+                    <XIcon size={12} />
+                  </span>
+                </button>
+              ))}
+            </div>
+          ) : null}
+          <div className="cv-input-wrap">
             <textarea
               ref={textareaRef}
-              className="composer-input"
+              className="cv-input"
               rows={1}
               value={draft}
               disabled={isClosed}
@@ -2033,7 +2003,7 @@ function ChatView(props: {
                         : 'Yazın; mesajınız tur bitince gönderilir…'
                       : session?.queuedCount
                         ? `${session.queuedCount} mesaj sırada · Yeni mesaj yazın…`
-                        : `${props.providerLabel} ile devam et… (/ komutlar)`
+                        : `${props.providerLabel} ile devam et…`
               }
               onFocus={handleTextareaFocus}
               onKeyDown={handleComposerKeyDown}
@@ -2050,11 +2020,11 @@ function ChatView(props: {
               aria-label="Mesaj"
             />
             {activeGhostSuggestion ? (
-              <div className="composer-ghost-layer" aria-hidden={false}>
-                <span className="composer-ghost-text">{activeGhostSuggestion}</span>
+              <div className="cv-ghost">
+                <span className="cv-ghost-text">{activeGhostSuggestion}</span>
                 <button
                   type="button"
-                  className="composer-ghost-tab-btn"
+                  className="cv-ghost-accept"
                   onClick={acceptGhostSuggestion}
                   aria-label="Önerilen mesajı metin kutusuna doldur"
                   title="Öneriyi kabul et (Tab)"
@@ -2064,189 +2034,428 @@ function ChatView(props: {
               </div>
             ) : null}
           </div>
-          {composer.attachments.length ? (
-            <div className="composer-meta composer-att-row">
-              {composer.attachments.map((image, index) => (
-                <button
-                  key={index}
-                  type="button"
-                  className="composer-chip composer-att-chip is-interactive"
-                  aria-label={`${image.name} görselini kaldır`}
-                  onClick={() => {
-                    const current = composerRef.current;
-                    updateComposer({
-                      ...current,
-                      attachments: current.attachments.filter((_, i) => i !== index),
-                    });
-                  }}
-                >
-                  <img
-                    src={`data:${image.mimeType};base64,${image.data}`}
-                    alt={image.name}
-                    className="composer-att-thumb"
-                  />
-                  <span className="composer-att-name">{image.name}</span>
-                  <XIcon size={12} />
-                </button>
-              ))}
-            </div>
-          ) : null}
-          <div className="composer-bar">
-            <div className="composer-meta composer-meta-rail">
+          <div className="cv-composer-bar">
+            <input
+              ref={imageInput}
+              type="file"
+              accept="image/png,image/jpeg,image/gif,image/webp"
+              multiple
+              hidden
+              onChange={(event) => {
+                const files = Array.from(event.currentTarget.files ?? []);
+                event.currentTarget.value = '';
+                if (files.length) void addImages(files);
+              }}
+            />
+            <IconButton
+              label="Ekle"
+              className="cv-bar-btn"
+              active={showSlashPopover}
+              disabled={isClosed}
+              onClick={() => setActiveModal('attach')}
+            >
+              <PlusIcon size={22} />
+            </IconButton>
+            <button
+              type="button"
+              className="cv-model-chip"
+              aria-label="Model ve efor"
+              title={configSummary || modelChipText}
+              disabled={isClosed}
+              onClick={() => {
+                triggerHaptic('light');
+                setActiveModal('config');
+              }}
+            >
+              <span className="cv-model-chip-label">{modelChipText}</span>
+              <ChevronDownIcon size={14} className="cv-model-chip-chev" />
+            </button>
+            {contextWarn && props.usage ? (
               <button
                 type="button"
-                className={`composer-chip is-interactive ${showSlashPopover ? 'is-active' : ''}`}
+                className="cv-bar-pill is-warn"
+                onClick={() => setActiveModal('options')}
+                title="Bağlam penceresi dolmak üzere"
+              >
+                Bağlam %{props.usage.percent}
+              </button>
+            ) : null}
+            {session && session.queuedCount > 0 ? (
+              <span className="cv-bar-pill is-accent" title="Sıradaki mesajlar">
+                +{session.queuedCount} sırada
+              </span>
+            ) : null}
+            <span className="cv-bar-spacer" />
+            {speechAvailable ? (
+              <IconButton
+                label={listening ? 'Sesle yazmayı durdur' : 'Sesle yaz'}
+                className="cv-bar-btn"
+                active={listening}
                 disabled={isClosed}
+                onClick={toggleVoiceDictation}
+              >
+                <MicIcon size={20} />
+              </IconButton>
+            ) : null}
+            {showStop ? (
+              <button
+                type="button"
+                className={`cv-stop${isCancelling ? ' is-cancelling' : ''}${
+                  hasDraftContent && !isCancelling ? ' is-secondary' : ''
+                }`}
+                disabled={isCancelling}
                 onClick={() => {
-                  triggerHaptic('light');
-                  setSlashDismissedDraft(null);
-                  setSlashMenuOpen((v) => !v);
+                  triggerHaptic('warning');
+                  void handle.cancel();
                 }}
-                title="Hızlı komutlar"
-                aria-label="Hızlı komutlar"
+                aria-label={isCancelling ? 'Durduruluyor…' : 'Durdur'}
+                title={isCancelling ? 'Durduruluyor…' : 'Turu durdur'}
               >
-                <SlashIcon size={12} />
+                {isCancelling ? (
+                  <>
+                    <span className="spinner xs" aria-hidden="true" />
+                    <span>Durduruluyor…</span>
+                  </>
+                ) : (
+                  <SquareStopIcon size={17} />
+                )}
               </button>
+            ) : null}
+            {!showStop || hasDraftContent ? (
               <button
                 type="button"
-                className={`composer-chip ${hasConfigurableOptions ? 'is-interactive' : ''}`}
-                onClick={() => {
-                  triggerHaptic('light');
-                  setActiveModal('config');
-                }}
-                title="Model, efor ve izin modunu ayarla"
-              >
-                <SlidersIcon size={11} />
-                <span>{effectiveModelLabel || props.providerLabel}</span>
-              </button>
-              <button
-                type="button"
-                className="composer-chip is-interactive"
-                onClick={() => setActiveModal('side-chat')}
-              >
-                Yan Sohbet
-              </button>
-              {effectiveEffortLabel ? (
-                <button
-                  type="button"
-                  className="composer-chip subtle is-interactive"
-                  onClick={() => setActiveModal('config')}
-                  title="Efor düzeyini değiştir"
-                >
-                  {effectiveEffortLabel}
-                </button>
-              ) : null}
-              {effectivePermissionModeLabel ? (
-                <button
-                  type="button"
-                  className="composer-chip subtle is-interactive"
-                  onClick={() => setActiveModal('config')}
-                  title="İzin modunu değiştir"
-                >
-                  {effectivePermissionModeLabel}
-                </button>
-              ) : null}
-              {effectiveCollaborationModeLabel &&
-              effectiveCollaborationModeLabel !== effectivePermissionModeLabel ? (
-                <button
-                  type="button"
-                  className="composer-chip subtle is-interactive"
-                  onClick={() => setActiveModal('config')}
-                  title="İşbirliği modunu değiştir"
-                >
-                  {effectiveCollaborationModeLabel}
-                </button>
-              ) : null}
-              {props.usage ? (
-                <span
-                  className={`composer-chip mono ${props.usage.percent >= 85 ? 'warn' : 'subtle'}`}
-                  title="Bağlam penceresi kullanımı"
-                >
-                  {formatTokens(props.usage.contextUsed)} / {formatTokens(props.usage.contextSize)}
-                </span>
-              ) : null}
-              {session && session.queuedCount > 0 ? (
-                <span className="composer-chip accent">+{session.queuedCount} sırada</span>
-              ) : null}
-            </div>
-            <div className="composer-actions">
-              <input
-                ref={imageInput}
-                type="file"
-                accept="image/png,image/jpeg,image/gif,image/webp"
-                multiple
-                hidden
-                onChange={(event) => {
-                  const files = Array.from(event.currentTarget.files ?? []);
-                  event.currentTarget.value = '';
-                  if (files.length) void addImages(files);
-                }}
-              />
-              <button
-                type="button"
-                className="composer-mic-btn"
-                disabled={isClosed || composer.attachments.length >= 2}
-                onClick={() => imageInput.current?.click()}
-                aria-label="Görsel ekle"
-                title="Görsel ekle"
-              >
-                <PaperclipIcon size={15} />
-              </button>
-              {speechAvailable ? (
-                <button
-                  type="button"
-                  className={`composer-mic-btn ${listening ? 'is-listening' : ''}`}
-                  disabled={isClosed}
-                  onClick={toggleVoiceDictation}
-                  aria-label={listening ? 'Sesle yazmayı durdur' : 'Sesle yaz'}
-                  title={listening ? 'Dinleniyor…' : 'Sesle yaz'}
-                >
-                  <MicIcon size={15} />
-                </button>
-              ) : null}
-              {canCancel || isCancelling ? (
-                <button
-                  type="button"
-                  className={`composer-stop-btn ${isCancelling ? 'is-cancelling' : ''}`}
-                  disabled={isCancelling}
-                  onClick={() => {
-                    triggerHaptic('warning');
-                    void handle.cancel();
-                  }}
-                  aria-label={isCancelling ? 'Durduruluyor…' : 'Durdur'}
-                  title={isCancelling ? 'Durduruluyor…' : 'Turu durdur'}
-                >
-                  {isCancelling ? (
-                    <>
-                      <span className="spinner xs" aria-hidden="true" />
-                      <span className="composer-stop-label">Durduruluyor…</span>
-                    </>
-                  ) : (
-                    <SquareStopIcon size={15} />
-                  )}
-                </button>
-              ) : null}
-              <button
-                type="button"
-                className="composer-send-btn"
-                disabled={isClosed || (draft.trim() === '' && composer.attachments.length === 0)}
+                className="cv-send"
+                disabled={isClosed || !hasDraftContent}
                 onClick={() => void send()}
                 aria-label="Gönder"
                 title={isClosed ? 'Oturum kapalı' : 'Gönder'}
               >
-                <ArrowUpIcon size={17} />
+                <ArrowUpIcon size={20} />
               </button>
-            </div>
+            ) : null}
           </div>
         </div>
       </div>
+
+      {activeModal === 'attach' ? (
+        <Sheet open onClose={closeModal} title="Ekle">
+          <div className="sv-list">
+            <Row
+              leading={
+                <span className="cv-row-icon">
+                  <MediaIcon size={19} />
+                </span>
+              }
+              title="Görsel ekle"
+              subtitle={
+                composer.attachments.length >= 2
+                  ? 'En fazla iki görsel eklenebilir'
+                  : `PNG, JPEG, GIF veya WebP · ${composer.attachments.length}/2`
+              }
+              onClick={() => {
+                if (composer.attachments.length >= 2) {
+                  setToastMsg({ tone: 'err', text: 'En fazla iki görsel eklenebilir.' });
+                  setActiveModal(null);
+                  return;
+                }
+                imageInput.current?.click();
+                setActiveModal(null);
+              }}
+            />
+            <Row
+              leading={
+                <span className="cv-row-icon">
+                  <SlashIcon size={19} />
+                </span>
+              }
+              title="Hızlı komutlar"
+              subtitle="/plan, /test, /ozet ve oturum komutları"
+              onClick={() => {
+                setActiveModal(null);
+                setSlashDismissedDraft(null);
+                setSlashMenuOpen(true);
+              }}
+            />
+            <Row
+              leading={
+                <span className="cv-row-icon">
+                  <MessageSquareIcon size={19} />
+                </span>
+              }
+              title="Yan sohbet"
+              subtitle="Ana sohbeti bölmeden kısa bir soru sor"
+              onClick={() => setActiveModal('side-chat')}
+            />
+          </div>
+        </Sheet>
+      ) : null}
+
+      {activeModal === 'options' ? (
+        <Sheet
+          open
+          onClose={closeModal}
+          title="Sohbet seçenekleri"
+          subtitle={props.title}
+          className="cv-options-sheet"
+        >
+          <Section title="Oturum">
+            <div className="sv-list">
+              <Row
+                leading={
+                  <span className="cv-row-icon">
+                    <SlidersIcon size={19} />
+                  </span>
+                }
+                title="Model ve efor"
+                subtitle={configSummary || props.providerLabel}
+                chevron
+                onClick={() => setActiveModal('config')}
+              />
+              <Row
+                leading={
+                  providerRemaining !== null ? (
+                    <QuotaRing remainingPercent={providerRemaining} size={34} stroke={3} />
+                  ) : (
+                    <span className="cv-row-icon">
+                      <GaugeIcon size={19} />
+                    </span>
+                  )
+                }
+                title={`${props.providerLabel} kotası`}
+                subtitle={
+                  providerRemaining !== null
+                    ? `%${providerRemaining} kaldı${quotaReset ? ` · Yenilenme: ${quotaReset}` : ''}`
+                    : props.usageLoading
+                      ? 'Sorgulanıyor…'
+                      : 'Kota verisi yok'
+                }
+                chevron
+                onClick={() => setActiveModal('quota')}
+              />
+              {props.usage ? (
+                <div className="sv-row cv-ctx-row">
+                  <span className="cv-row-icon">
+                    <LayersIcon size={19} />
+                  </span>
+                  <span className="sv-row-main">
+                    <span className="sv-row-title">Bağlam kullanımı</span>
+                    <span className="sv-row-sub">
+                      {formatTokens(props.usage.contextUsed)} /{' '}
+                      {formatTokens(props.usage.contextSize)} token · %{props.usage.percent}
+                      {props.usage.cost
+                        ? ` · ${props.usage.cost.amount.toLocaleString('tr-TR', {
+                            maximumFractionDigits: 2,
+                          })} ${props.usage.cost.currency}`
+                        : ''}
+                    </span>
+                    <span
+                      className="cv-meter"
+                      role="progressbar"
+                      aria-label="Bağlam kullanımı"
+                      aria-valuenow={props.usage.percent}
+                      aria-valuemin={0}
+                      aria-valuemax={100}
+                    >
+                      <span
+                        className={`cv-meter-fill${
+                          props.usage.percent >= 85
+                            ? ' is-danger'
+                            : props.usage.percent >= 65
+                              ? ' is-warn'
+                              : ''
+                        }`}
+                        style={{ width: `${props.usage.percent}%` }}
+                      />
+                    </span>
+                  </span>
+                </div>
+              ) : null}
+              <Row
+                leading={
+                  <span className="cv-row-icon">
+                    <SearchIcon size={19} />
+                  </span>
+                }
+                title="Sohbette ara"
+                onClick={() => {
+                  setActiveModal(null);
+                  setSearchOpen(true);
+                }}
+              />
+            </div>
+          </Section>
+
+          <Section title="İşlemler">
+            <div className="sv-list">
+              {props.workspaceId ? (
+                <Row
+                  leading={
+                    <span className="cv-row-icon">
+                      <FileCodeIcon size={19} />
+                    </span>
+                  }
+                  title="Değişiklikleri incele"
+                  subtitle="Değişen dosyalar ve diff"
+                  chevron
+                  onClick={() => setActiveModal('diff')}
+                />
+              ) : null}
+              {conversationMedia.length > 0 ? (
+                <Row
+                  leading={
+                    <span className="cv-row-icon">
+                      <MediaIcon size={19} />
+                    </span>
+                  }
+                  title="Medya galerisi"
+                  subtitle="Üretilen görsel, video, ses ve belgeler"
+                  trailing={<span className="cv-count">{conversationMedia.length}</span>}
+                  chevron
+                  onClick={() => setActiveModal('media')}
+                />
+              ) : null}
+              {props.agents.length > 0 ? (
+                <Row
+                  leading={
+                    <span className="cv-row-icon">
+                      {runningSubagents.length > 0 ? (
+                        <span className="spinner xs" aria-hidden="true" />
+                      ) : (
+                        <LayersIcon size={19} />
+                      )}
+                    </span>
+                  }
+                  title="Alt ajanlar"
+                  subtitle={
+                    runningSubagents.length > 0
+                      ? `${runningSubagents.length} çalışıyor · ${props.agents.length} alt ajan`
+                      : `${props.agents.length} alt ajan`
+                  }
+                  chevron
+                  onClick={() => setActiveModal('subagents')}
+                />
+              ) : null}
+              <Row
+                leading={
+                  <span className="cv-row-icon">
+                    <GitBranchIcon size={19} />
+                  </span>
+                }
+                title="Devret / çatalla"
+                subtitle="Başka ajana aktar ya da paralel dal aç"
+                chevron
+                onClick={() => openHandoff()}
+              />
+              <Row
+                leading={
+                  <span className="cv-row-icon">
+                    <MessageSquareIcon size={19} />
+                  </span>
+                }
+                title="Yan sohbet"
+                subtitle="Ana sohbeti bölmeden kısa bir soru sor"
+                chevron
+                onClick={() => setActiveModal('side-chat')}
+              />
+              {props.handoffRecord ? (
+                <Row
+                  leading={
+                    <span className="cv-row-icon">
+                      <RotateCcwIcon size={19} />
+                    </span>
+                  }
+                  title={sourceSibling ? 'Kaynak sohbete dön' : 'Sohbet kökeni'}
+                  subtitle={describeHandoffLineage(props.handoffRecord)}
+                  chevron={Boolean(sourceSibling)}
+                  onClick={sourceSibling ? () => switchToSibling(sourceSibling) : undefined}
+                />
+              ) : null}
+            </div>
+          </Section>
+
+          {props.projectId && props.taskId ? (
+            <Section title="Bu görevdeki sohbetler" count={chatTabs.length || undefined}>
+              <div className="sv-list">
+                {chatTabs.map((conv) => {
+                  const active = conv.id === props.conversationId;
+                  return (
+                    <Row
+                      key={conv.id}
+                      className={active ? 'cv-sibling is-current' : 'cv-sibling'}
+                      leading={
+                        <ProviderAvatar
+                          providerId={conv.providerId}
+                          size="sm"
+                          names={props.agentNames}
+                        />
+                      }
+                      title={conv.title}
+                      subtitle={
+                        active
+                          ? 'Şu an açık'
+                          : `${providerDisplayName(conv.providerId, props.agentNames)}${
+                              props.handoffs?.[conv.id] ? ' · devir/çatal' : ''
+                            }`
+                      }
+                      trailing={active ? <CheckIcon size={18} className="cv-check" /> : null}
+                      onClick={active ? undefined : () => switchToSibling(conv)}
+                    />
+                  );
+                })}
+                <Row
+                  leading={
+                    <span className="cv-row-icon is-accent">
+                      <PlusIcon size={19} />
+                    </span>
+                  }
+                  title="Yeni sohbet sekmesi"
+                  subtitle="Aynı görevde başka bir ajanla paralel sohbet"
+                  tone="accent"
+                  onClick={() => setActiveModal('add-tab')}
+                />
+              </div>
+            </Section>
+          ) : null}
+
+          {canExportMarkdown ? (
+            <Section title="Dışa aktar">
+              <div className="sv-list">
+                <Row
+                  leading={
+                    <span className="cv-row-icon">
+                      <CopyIcon size={19} />
+                    </span>
+                  }
+                  title="Markdown olarak kopyala"
+                  onClick={() => {
+                    setActiveModal(null);
+                    void copyTranscriptMarkdown();
+                  }}
+                />
+                <Row
+                  leading={
+                    <span className="cv-row-icon">
+                      <ShareIcon size={19} />
+                    </span>
+                  }
+                  title="Paylaş"
+                  onClick={() => {
+                    setActiveModal(null);
+                    void shareTranscriptMarkdown();
+                  }}
+                />
+              </div>
+            </Section>
+          ) : null}
+        </Sheet>
+      ) : null}
 
       {activeModal === 'side-chat' ? (
         <SideChatSheet
           key={`${props.hostId}:${props.conversationId}`}
           api={props.api}
           conversationId={props.conversationId}
-          onClose={() => setActiveModal(null)}
+          onClose={closeModal}
           onTransfer={(text) => {
             setDraft((current) => (current.trimEnd() ? current.trimEnd() + '\n\n' + text : text));
             setActiveModal(null);
@@ -2259,7 +2468,7 @@ function ChatView(props: {
           api={props.api}
           conversationId={props.conversationId}
           artifacts={conversationMedia}
-          onClose={() => setActiveModal(null)}
+          onClose={closeModal}
         />
       ) : null}
 
@@ -2269,7 +2478,7 @@ function ChatView(props: {
           conversationId={props.conversationId}
           agents={props.agents}
           agentNames={props.agentNames}
-          onClose={() => setActiveModal(null)}
+          onClose={closeModal}
         />
       ) : null}
 
@@ -2283,13 +2492,8 @@ function ChatView(props: {
           agentNames={props.agentNames}
           providerUsage={props.providerUsage}
           canSwitchProvider={Boolean(props.projectId && props.taskId)}
-          canExportMarkdown={view.entries.some((e) => e.kind === 'message' && e.text.trim() !== '')}
           onSelectOption={handleOptionChange}
-          onHandoffToProvider={(targetPid) => {
-            setForkOriginItemId(undefined);
-            setHandoffTargetProvider(targetPid);
-            setActiveModal('handoff');
-          }}
+          onHandoffToProvider={(targetPid) => openHandoff(undefined, targetPid)}
           onOpenNewTabWithProvider={(targetPid) => {
             if (!props.projectId || !props.taskId) return;
             const id = newUuid();
@@ -2322,15 +2526,7 @@ function ChatView(props: {
               })
               .catch((cause) => setToastMsg({ tone: 'err', text: describeCallError(cause) }));
           }}
-          onExportMarkdown={() => {
-            setActiveModal(null);
-            void copyTranscriptMarkdown();
-          }}
-          onShareMarkdown={() => {
-            setActiveModal(null);
-            void shareTranscriptMarkdown();
-          }}
-          onClose={() => setActiveModal(null)}
+          onClose={closeModal}
         />
       ) : null}
 
@@ -2376,7 +2572,7 @@ function ChatView(props: {
           usage={activeProviderUsage}
           loading={props.usageLoading ?? false}
           onRefresh={props.onRefreshUsage}
-          onClose={() => setActiveModal(null)}
+          onClose={closeModal}
         />
       ) : null}
 
@@ -2388,7 +2584,7 @@ function ChatView(props: {
             setDraft(`\`${filePath}\` dosyasındaki değişiklikleri incele: `);
             requestAnimationFrame(() => textareaRef.current?.focus());
           }}
-          onClose={() => setActiveModal(null)}
+          onClose={closeModal}
         />
       ) : null}
 
@@ -2407,47 +2603,14 @@ function ChatView(props: {
             props.onRefreshHandoffs?.();
             props.onSwitchConversation(nextRoute);
           }}
-          onClose={() => setActiveModal(null)}
+          onClose={closeModal}
         />
       ) : null}
     </main>
   );
 }
 
-/* ── Alt Sayfa Çerçevesi ────────────────────────────────────────────────────────────────────── */
-
-function BottomSheet(props: {
-  title: string;
-  subtitle?: string;
-  trailing?: ReactNode;
-  onClose: () => void;
-  children: ReactNode;
-}) {
-  return (
-    <div className="sheet-layer" role="dialog" aria-modal="true" aria-label={props.title}>
-      <div className="sheet-backdrop" onClick={props.onClose} />
-      <div className="sheet-panel">
-        <div className="sheet-handle" aria-hidden="true" />
-        <div className="sheet-header">
-          <div className="sheet-title-group">
-            <h2 className="sheet-title">{props.title}</h2>
-            {props.subtitle ? <p className="sheet-subtitle">{props.subtitle}</p> : null}
-          </div>
-          {props.trailing}
-          <button
-            type="button"
-            className="wb-icon-btn sm"
-            onClick={props.onClose}
-            aria-label="Kapat"
-          >
-            <XIcon size={17} />
-          </button>
-        </div>
-        <div className="sheet-body">{props.children}</div>
-      </div>
-    </div>
-  );
-}
+/* ── Yan sohbet ───────────────────────────────────────────────────────────────────────────── */
 
 type SideChatMessage = { id: string; role: 'user' | 'assistant' | 'error'; text: string };
 
@@ -2580,45 +2743,80 @@ function SideChatSheet({
   }
 
   return (
-    <BottomSheet
-      title="Yan Sohbet"
+    <Sheet
+      open
+      size="full"
+      title="Yan sohbet"
+      subtitle="Ana sohbeti bölmeden soru sor"
       onClose={onClose}
-      trailing={
+      className="cv-side-sheet"
+      headerAction={
         messages?.length ? (
-          <button
-            type="button"
-            className="wb-icon-btn sm"
+          <Button
+            variant="ghost"
+            size="sm"
             disabled={busy !== null}
             onClick={() => void update('clear')}
             aria-label="Yan sohbet geçmişini sil"
           >
-            Sil
-          </button>
+            Temizle
+          </Button>
         ) : null
       }
-    >
-      <div className="side-chat-messages" ref={scroll} aria-live="polite">
-        {history?.earlier ? (
+      footer={
+        <form
+          className="cv-side-form"
+          onSubmit={(event) => {
+            event.preventDefault();
+            void update('send');
+          }}
+        >
+          <textarea
+            className="sv-field cv-side-input"
+            rows={1}
+            aria-label="Yan soru"
+            placeholder="Yan soru yaz…"
+            value={question}
+            onChange={(event) => setQuestion(event.target.value)}
+            maxLength={12_000}
+            disabled={busy !== null || messages === null}
+          />
           <button
-            type="button"
-            className="composer-chip is-interactive"
+            type="submit"
+            className="cv-send"
+            disabled={busy !== null || !question.trim() || messages === null}
+            aria-label="Yan soruyu gönder"
+          >
+            {busy === 'send' ? <span className="spinner xs" /> : <ArrowUpIcon size={20} />}
+          </button>
+        </form>
+      }
+    >
+      <div className="cv-side-messages" ref={scroll} aria-live="polite">
+        {history?.earlier ? (
+          <Button
+            variant="ghost"
+            size="sm"
+            className="cv-load-older"
             disabled={busy !== null}
             onClick={() => void loadEarlier()}
           >
             Önceki mesajları yükle
-          </button>
+          </Button>
         ) : null}
         {messages === null && !error ? <Loading /> : null}
         {messages?.length === 0 ? (
-          <p>Yan sorunuzu yazın. Yanıtları ana sohbet taslağına aktarabilirsiniz.</p>
+          <p className="cv-side-empty">
+            Yan sorunuzu yazın. Yanıtları ana sohbet taslağına aktarabilirsiniz.
+          </p>
         ) : null}
         {messages?.map((message) => (
-          <div key={message.id} className={`side-chat-message is-${message.role}`}>
-            <p>{message.text}</p>
+          <div key={message.id} className={`cv-side-msg is-${message.role}`}>
+            <p className="cv-side-text">{message.text}</p>
             {message.role === 'assistant' ? (
               <button
                 type="button"
-                className="composer-chip is-interactive"
+                className="cv-link-btn is-accent"
                 onClick={() => onTransfer(message.text)}
               >
                 Ana taslağa aktar
@@ -2626,35 +2824,9 @@ function SideChatSheet({
             ) : null}
           </div>
         ))}
+        <ErrorNote message={error} />
       </div>
-      {error ? <p role="alert">{error}</p> : null}
-      <form
-        className="side-chat-form"
-        onSubmit={(event) => {
-          event.preventDefault();
-          void update('send');
-        }}
-      >
-        <textarea
-          className="text-area"
-          rows={2}
-          aria-label="Yan soru"
-          placeholder="Yan soru yaz…"
-          value={question}
-          onChange={(event) => setQuestion(event.target.value)}
-          maxLength={12_000}
-          disabled={busy !== null || messages === null}
-        />
-        <button
-          type="submit"
-          className="composer-send-btn"
-          disabled={busy !== null || !question.trim() || messages === null}
-          aria-label="Yan soruyu gönder"
-        >
-          {busy === 'send' ? <span className="spinner xs" /> : <ArrowUpIcon size={16} />}
-        </button>
-      </form>
-    </BottomSheet>
+    </Sheet>
   );
 }
 
@@ -2675,7 +2847,8 @@ function summarizeMobileActivities(activities: readonly AgentActivityView[]): {
   summary: string;
   items: Array<{ id: string; label: string; preview?: string }>;
 } {
-  const aggRe = /^(?:\d+|bir)\s+(?:komut|dosya|araç|arama)\b|komut çalıştırıldı|dosya okundu|araç kullanıldı/i;
+  const aggRe =
+    /^(?:\d+|bir)\s+(?:komut|dosya|araç|arama)\b|komut çalıştırıldı|dosya okundu|araç kullanıldı/i;
   const nonThinking = activities.filter((a) => a.kind !== 'thinking');
   const hasLeaves = nonThinking.some((a) => !aggRe.test(a.title.trim()));
   const items: Array<{ id: string; label: string; preview?: string }> = [];
@@ -2751,7 +2924,11 @@ function MediaGallerySheet(props: {
     return props.artifacts.filter((a) => artifactKind(a) === filter);
   }, [props.artifacts, filter]);
 
-  const tabs: Array<{ id: 'all' | 'image' | 'video' | 'audio' | 'pdf'; label: string; count: number }> = [
+  const tabs: Array<{
+    id: 'all' | 'image' | 'video' | 'audio' | 'pdf';
+    label: string;
+    count: number;
+  }> = [
     { id: 'all', label: 'Tümü', count: props.artifacts.length },
     ...(counts.image > 0 ? [{ id: 'image' as const, label: 'Görsel', count: counts.image }] : []),
     ...(counts.video > 0 ? [{ id: 'video' as const, label: 'Video', count: counts.video }] : []),
@@ -2760,27 +2937,24 @@ function MediaGallerySheet(props: {
   ];
 
   return (
-    <BottomSheet
-      title="Üretilen Medya"
-      subtitle={`${props.artifacts.length} dosya bu sohbette toplandı`}
+    <Sheet
+      open
+      size="full"
+      title="Medya galerisi"
+      subtitle={`${props.artifacts.length} dosya bu sohbette üretildi`}
       onClose={props.onClose}
     >
       {tabs.length > 2 ? (
-        <div className="media-sheet-filters">
+        <div className="sv-chip-bar cv-sheet-chips" role="tablist">
           {tabs.map((tab) => (
-            <button
-              key={tab.id}
-              type="button"
-              className={`media-filter-pill ${filter === tab.id ? 'is-active' : ''}`}
-              onClick={() => setFilter(tab.id)}
-            >
+            <Chip key={tab.id} selected={filter === tab.id} onClick={() => setFilter(tab.id)}>
               {tab.label} {tab.count}
-            </button>
+            </Chip>
           ))}
         </div>
       ) : null}
       {filtered.length === 0 ? (
-        <p className="muted-note">Bu kategoride medya bulunamadı.</p>
+        <p className="cv-sheet-note">Bu kategoride medya bulunamadı.</p>
       ) : (
         <MediaArtifactStrip
           api={props.api}
@@ -2788,7 +2962,7 @@ function MediaGallerySheet(props: {
           artifacts={filtered.slice(0, 48)}
         />
       )}
-    </BottomSheet>
+    </Sheet>
   );
 }
 
@@ -2835,8 +3009,10 @@ function SubagentsSheet(props: {
   }
 
   return (
-    <BottomSheet
-      title="Alt Ajanlar"
+    <Sheet
+      open
+      size="full"
+      title="Alt ajanlar"
       subtitle={
         runningCount > 0
           ? `${runningCount} çalışıyor · toplam ${props.agents.length}`
@@ -2846,9 +3022,9 @@ function SubagentsSheet(props: {
     >
       <ErrorNote message={error} />
       {props.agents.length === 0 ? (
-        <p className="muted-note">Bu oturumda henüz alt ajan çalıştırılmadı.</p>
+        <p className="cv-sheet-note">Bu oturumda henüz alt ajan çalıştırılmadı.</p>
       ) : (
-        <div className="subagent-list">
+        <div className="cv-sub-list">
           {props.agents.map((agent) => {
             const isRunning = agent.status === 'running';
             const isFailed = agent.status === 'failed';
@@ -2856,51 +3032,30 @@ function SubagentsSheet(props: {
             const stopping = Boolean(cancellingIds[agent.agentId]);
             const effortLabel = formatEffortLabel(agent.effort);
             const elapsed = formatElapsed(agent.startedAt, agent.completedAt, now);
+            const state = isRunning ? 'running' : isFailed ? 'failed' : 'done';
+            const summary = cleanMobileSubagentSummary(agent.summary);
+            const normalized =
+              agent.activities.length > 0 ? summarizeMobileActivities(agent.activities) : null;
 
             return (
-              <article
-                key={agent.toolCallId || agent.agentId}
-                className={`subagent-card ${
-                  isRunning ? 'is-running' : isFailed ? 'is-failed' : 'is-done'
-                }`}
-              >
-                <div className="subagent-card-head">
-                  <div className="subagent-card-title-wrap">
-                    <span
-                      className={`subagent-state-dot ${
-                        isRunning ? 'is-running' : isFailed ? 'is-failed' : 'is-done'
-                      }`}
-                      aria-hidden="true"
-                    >
-                      {isRunning ? (
-                        <span className="spinner xs" />
-                      ) : isFailed ? (
-                        <XIcon size={11} />
-                      ) : (
-                        <CheckIcon size={11} />
-                      )}
-                    </span>
-                    <strong className="subagent-card-name">{agent.name}</strong>
-                  </div>
-                  <div className="subagent-card-right">
-                    <span className="subagent-elapsed mono">{elapsed}</span>
-                    {canStop ? (
-                      <button
-                        type="button"
-                        className="btn btn-danger-outline btn-xs"
-                        disabled={stopping}
-                        onClick={() => void stopSubagent(agent)}
-                      >
-                        <SquareStopIcon size={11} />
-                        <span>{stopping ? 'Durduruluyor…' : 'Durdur'}</span>
-                      </button>
-                    ) : null}
-                  </div>
+              <article key={agent.toolCallId || agent.agentId} className={`cv-sub is-${state}`}>
+                <div className="cv-sub-head">
+                  <span className={`cv-sub-state is-${state}`} aria-hidden="true">
+                    {isRunning ? (
+                      <span className="spinner xs" />
+                    ) : isFailed ? (
+                      <XIcon size={13} />
+                    ) : (
+                      <CheckIcon size={13} />
+                    )}
+                  </span>
+                  <strong className="cv-sub-name">{agent.name}</strong>
+                  <span className="cv-sub-elapsed">{elapsed}</span>
                 </div>
 
-                <div className="subagent-badges">
+                <div className="cv-sub-tags">
                   {agent.provider ? (
-                    <span className="subagent-badge">
+                    <span className="cv-tag">
                       <ProviderAvatar
                         providerId={agent.provider}
                         size="sm"
@@ -2909,62 +3064,67 @@ function SubagentsSheet(props: {
                       <span>{providerDisplayName(agent.provider, props.agentNames)}</span>
                     </span>
                   ) : null}
-                  {agent.model ? <span className="subagent-badge mono">{agent.model}</span> : null}
-                  {effortLabel ? <span className="subagent-badge">{effortLabel} efor</span> : null}
+                  {agent.model ? <span className="cv-tag is-mono">{agent.model}</span> : null}
+                  {effortLabel ? <span className="cv-tag">{effortLabel} efor</span> : null}
                   {agent.role && !agent.model ? (
-                    <span className="subagent-badge mono">{agent.role}</span>
+                    <span className="cv-tag is-mono">{agent.role}</span>
                   ) : null}
                 </div>
 
                 {agent.prompt ? (
-                  <div className="subagent-section">
-                    <span className="subagent-section-label">Talimat</span>
-                    <p className="subagent-prompt">{agent.prompt}</p>
+                  <div className="cv-sub-section">
+                    <span className="cv-sub-label">Talimat</span>
+                    <p className="cv-sub-prompt">{agent.prompt}</p>
                   </div>
                 ) : null}
 
-                {agent.activities.length > 0 ? (() => {
-                  const normalized = summarizeMobileActivities(agent.activities);
-                  if (normalized.items.length === 0) return null;
-                  return (
-                    <details className="subagent-activities">
-                      <summary className="subagent-activities-summary">
-                        <span>{normalized.summary}</span>
-                      </summary>
-                      <ul className="subagent-activity-list">
-                        {normalized.items.map((step) => (
-                          <li key={step.id} className="subagent-step-compact">
-                            <span className="subagent-step-compact-label">{step.label}</span>
-                            {step.preview ? (
-                              <span className="subagent-step-compact-preview mono">
-                                {step.preview}
-                              </span>
-                            ) : null}
-                          </li>
-                        ))}
-                      </ul>
-                    </details>
-                  );
-                })() : isRunning ? (
-                  <p className="subagent-waiting">Çalışıyor…</p>
+                {normalized && normalized.items.length > 0 ? (
+                  <details className="cv-sub-acts">
+                    <summary className="cv-sub-acts-sum">
+                      <span>{normalized.summary}</span>
+                      <ChevronDownIcon size={15} className="cv-sub-acts-chev" />
+                    </summary>
+                    <ul className="cv-sub-act-list">
+                      {normalized.items.map((step) => (
+                        <li key={step.id} className="cv-sub-act">
+                          <span className="cv-sub-act-label">{step.label}</span>
+                          {step.preview ? (
+                            <span className="cv-sub-act-preview">{step.preview}</span>
+                          ) : null}
+                        </li>
+                      ))}
+                    </ul>
+                  </details>
+                ) : isRunning && agent.activities.length === 0 ? (
+                  <p className="cv-sub-waiting">Çalışıyor…</p>
                 ) : null}
 
-                {cleanMobileSubagentSummary(agent.summary) ? (
-                  <div className="subagent-section">
-                    <span className="subagent-section-label">
-                      {isFailed ? 'Hata detayı' : 'Yanıt'}
-                    </span>
-                    <div className={`subagent-summary-box ${isFailed ? 'is-failed' : ''}`}>
-                      <MarkdownView text={cleanMobileSubagentSummary(agent.summary)!} />
+                {summary ? (
+                  <div className="cv-sub-section">
+                    <span className="cv-sub-label">{isFailed ? 'Hata detayı' : 'Yanıt'}</span>
+                    <div className={`cv-sub-summary${isFailed ? ' is-failed' : ''}`}>
+                      <MarkdownView text={summary} />
                     </div>
                   </div>
+                ) : null}
+
+                {canStop ? (
+                  <Button
+                    variant="danger"
+                    block
+                    disabled={stopping}
+                    leading={<SquareStopIcon size={15} />}
+                    onClick={() => void stopSubagent(agent)}
+                  >
+                    {stopping ? 'Durduruluyor…' : 'Alt ajanı durdur'}
+                  </Button>
                 ) : null}
               </article>
             );
           })}
         </div>
       )}
-    </BottomSheet>
+    </Sheet>
   );
 }
 
@@ -3115,89 +3275,105 @@ function HandoffSheet(props: {
   }
 
   return (
-    <BottomSheet
-      title="Sohbeti Devret / Çatalla"
+    <Sheet
+      open
+      size="full"
+      title="Devret / çatalla"
       subtitle={props.sourceTitle}
       onClose={() => !busy && props.onClose()}
+      footer={
+        <Button
+          variant="primary"
+          size="lg"
+          block
+          busy={busy}
+          leading={<GitBranchIcon size={18} />}
+          disabled={!summaryPreview || !props.projectId || !props.taskId}
+          onClick={() => void submit()}
+        >
+          {busy
+            ? 'Oluşturuluyor…'
+            : mode === 'handoff'
+              ? 'Devret ve sohbete geç'
+              : 'Çatalla ve sohbete geç'}
+        </Button>
+      }
     >
-      <div className="segmented" role="tablist">
+      <div className="cv-seg" role="tablist">
         <button
           type="button"
           role="tab"
           aria-selected={mode === 'handoff'}
-          className={`segmented-btn ${mode === 'handoff' ? 'is-active' : ''}`}
+          className={`cv-seg-btn${mode === 'handoff' ? ' is-active' : ''}`}
           onClick={() => switchMode('handoff')}
         >
-          <span>Devret</span>
+          Devret
         </button>
         <button
           type="button"
           role="tab"
           aria-selected={mode === 'fork'}
-          className={`segmented-btn ${mode === 'fork' ? 'is-active' : ''}`}
+          className={`cv-seg-btn${mode === 'fork' ? ' is-active' : ''}`}
           onClick={() => switchMode('fork')}
         >
-          <span>Çatalla</span>
+          Çatalla
         </button>
       </div>
 
-      <p className="muted-note">
+      <p className="cv-sheet-note">
         {mode === 'handoff'
           ? 'Konuşma özeti seçilen başka bir yapay zeka ajanına yeni sohbet olarak aktarılır.'
           : `Aynı ajanla (${props.sourceProviderLabel}) paralel bir sohbet dalı açılır.`}
       </p>
 
       {mode === 'handoff' ? (
-        <div className="form-group">
-          <span className="field-label">Hedef yapay zeka ajanı</span>
-          <div className="agent-grid">
+        <>
+          <span className="sv-label cv-sheet-label">Hedef ajan</span>
+          <div className="cv-option-list" role="listbox" aria-label="Hedef ajan">
             {providerChoices.map((id) => {
               const rem = primaryRemainingPercent(props.providerUsage[id]);
               return (
-                <button
+                <Option
                   key={id}
-                  type="button"
-                  className={`agent-tile ${targetProvider === id ? 'is-selected' : ''}`}
-                  onClick={() => setTargetProvider(id)}
-                >
-                  <ProviderAvatar providerId={id} size="sm" names={props.agentNames} />
-                  <span className="agent-tile-name">
-                    {providerDisplayName(id, props.agentNames)}
-                  </span>
-                  {rem !== null ? (
-                    <span className={`agent-tile-quota is-${quotaTone(rem)}`}>%{rem}</span>
-                  ) : null}
-                </button>
+                  selected={targetProvider === id}
+                  onSelect={() => setTargetProvider(id)}
+                  leading={<ProviderAvatar providerId={id} size="sm" names={props.agentNames} />}
+                  title={providerDisplayName(id, props.agentNames)}
+                  subtitle={id === props.sourceProviderId ? 'Bu sohbetin ajanı' : undefined}
+                  trailing={
+                    rem !== null ? (
+                      <span className={`cv-quota is-${quotaTone(rem)}`}>%{rem}</span>
+                    ) : null
+                  }
+                />
               );
             })}
           </div>
-        </div>
+        </>
       ) : null}
 
-      <div className="form-group">
-        <label htmlFor="handoff-title-input" className="field-label">
-          Yeni sohbet başlığı
-        </label>
-        <input
-          id="handoff-title-input"
-          type="text"
-          className="text-input"
-          value={title}
-          onChange={(e) => {
-            setTitleTouched(true);
-            setTitle(e.target.value);
-          }}
-        />
-      </div>
+      <label htmlFor="handoff-title-input" className="sv-label cv-sheet-label">
+        Yeni sohbet başlığı
+      </label>
+      <input
+        id="handoff-title-input"
+        type="text"
+        className="sv-field"
+        value={title}
+        onChange={(e) => {
+          setTitleTouched(true);
+          setTitle(e.target.value);
+        }}
+      />
 
-      <div className="handoff-summary-preview">
+      <p className="cv-sheet-note">
         {summaryPreview
           ? `${messageCount} mesaj özetlenecek (${summaryPreview.length.toLocaleString('tr-TR')} karakter).`
           : 'Bu sohbette henüz aktarılacak mesaj bulunmuyor.'}
-      </div>
+      </p>
 
       {mode === 'handoff' ? (
-        <label className="check-row">
+        <label className="cv-check-row">
           <input
             type="checkbox"
             checked={markSuperseded}
@@ -3208,23 +3384,7 @@ function HandoffSheet(props: {
       ) : null}
 
       <ErrorNote message={error} />
-
-      <button
-        type="button"
-        className="btn btn-primary full lg"
-        disabled={busy || !summaryPreview || !props.projectId || !props.taskId}
-        onClick={() => void submit()}
-      >
-        <GitBranchIcon size={16} />
-        <span>
-          {busy
-            ? 'Oluşturuluyor…'
-            : mode === 'handoff'
-              ? 'Devret ve sohbete geç'
-              : 'Çatalla ve sohbete geç'}
-        </span>
-      </button>
-    </BottomSheet>
+    </Sheet>
   );
 }
 
@@ -3244,63 +3404,61 @@ function QuotaBreakdownSheet(props: {
   const remaining = primaryRemainingPercent(usage);
 
   return (
-    <BottomSheet
-      title={`${displayName} Kotası`}
-      subtitle={usage?.account ?? undefined}
-      trailing={
+    <Sheet
+      open
+      title={`${displayName} kotası`}
+      subtitle={usage?.account || 'Yerel masaüstü oturumu'}
+      headerAction={
         props.onRefresh ? (
-          <button
-            type="button"
-            className={`wb-icon-btn sm ${props.loading ? 'is-spinning' : ''}`}
+          <IconButton
+            label="Kotayı yenile"
+            className={props.loading ? 'cv-spin' : undefined}
             disabled={props.loading}
             onClick={props.onRefresh}
-            aria-label="Kotayı yenile"
           >
-            <RefreshIcon size={15} />
-          </button>
+            <RefreshIcon size={19} />
+          </IconButton>
         ) : null
       }
       onClose={props.onClose}
     >
-      <div className="quota-modal-head">
-        <div className="limit-card-id">
-          <ProviderAvatar providerId={props.providerId} size="md" names={props.agentNames} />
-          <div className="limit-card-titles">
-            <div className="limit-name-row">
-              <strong className="limit-name">{displayName}</strong>
-              {usage?.plan ? <span className="plan-pill">{usage.plan}</span> : null}
-            </div>
-            <span className="limit-sub">{usage?.account || 'Yerel masaüstü oturumu'}</span>
-          </div>
+      <div className="cv-quota-head">
+        <ProviderAvatar providerId={props.providerId} size="md" names={props.agentNames} />
+        <div className="cv-quota-titles">
+          <strong>{displayName}</strong>
+          {usage?.plan ? <span className="cv-tag">{usage.plan}</span> : null}
         </div>
         {remaining !== null ? (
-          <QuotaRing remainingPercent={remaining} size={46} stroke={4} />
+          <QuotaRing remainingPercent={remaining} size={52} stroke={4} />
         ) : null}
       </div>
 
       {usage && usage.windows.length > 0 ? (
-        <div className="limit-windows">
+        <div className="cv-quota-windows">
           {usage.windows.map((window, index) => {
             const rem = Math.max(0, Math.min(100, Math.round(100 - window.usedPercent)));
             const tone = quotaTone(rem);
             const reset = formatResetCountdown(window.resetsAt);
             return (
-              <div key={`${window.label}-${index}`} className="limit-window-row">
-                <div className="limit-window-top">
-                  <span className="limit-window-label">{window.label}</span>
-                  <span className={`limit-window-pct is-${tone}`}>%{rem} kaldı</span>
+              <div key={`${window.label}-${index}`} className="cv-quota-window">
+                <div className="cv-quota-top">
+                  <span className="cv-quota-label">{window.label}</span>
+                  <span className={`cv-quota is-${tone}`}>%{rem} kaldı</span>
                 </div>
                 <div
-                  className="meter-track"
+                  className="cv-meter"
                   role="progressbar"
                   aria-label={`${displayName} ${window.label}`}
                   aria-valuenow={rem}
                   aria-valuemin={0}
                   aria-valuemax={100}
                 >
-                  <div className={`meter-fill is-${tone}`} style={{ width: `${rem}%` }} />
+                  <div
+                    className={`cv-meter-fill${tone === 'ok' ? '' : ` is-${tone}`}`}
+                    style={{ width: `${rem}%` }}
+                  />
                 </div>
-                <div className="limit-window-foot">
+                <div className="cv-quota-foot">
                   <span>%{Math.round(window.usedPercent)} kullanıldı</span>
                   {reset ? <span>Yenilenme: {reset}</span> : null}
                 </div>
@@ -3309,7 +3467,7 @@ function QuotaBreakdownSheet(props: {
           })}
         </div>
       ) : (
-        <p className="muted-note">
+        <p className="cv-sheet-note">
           {props.loading
             ? `Kota bilgileri ${props.hostName || 'bilgisayar'} üzerinden sorgulanıyor…`
             : usage?.message || 'Bu sağlayıcı için pencere kotası verisi alınamadı.'}
@@ -3317,11 +3475,11 @@ function QuotaBreakdownSheet(props: {
       )}
 
       {usage && usage.balances.length > 0 ? (
-        <div className="balance-chips">
+        <div className="cv-quota-balances">
           {usage.balances.map((b, idx) => (
-            <span key={`${b.label}-${idx}`} className="balance-chip">
-              <span className="balance-label">{b.label}</span>
-              <strong className="balance-val mono">
+            <span key={`${b.label}-${idx}`} className="cv-quota-balance">
+              <span>{b.label}</span>
+              <strong>
                 {b.value.toLocaleString('tr-TR', { maximumFractionDigits: 2 })} {b.unit}
               </strong>
             </span>
@@ -3330,11 +3488,9 @@ function QuotaBreakdownSheet(props: {
       ) : null}
 
       {usage && usage.windows.length > 0 && usage.message ? (
-        <p className="muted-note">{usage.message}</p>
+        <p className="cv-sheet-note">{usage.message}</p>
       ) : null}
-
-      {usage?.source ? <div className="limit-source">{usage.source}</div> : null}
-    </BottomSheet>
+    </Sheet>
   );
 }
 
@@ -3343,54 +3499,70 @@ function QuotaBreakdownSheet(props: {
 function PlanStrip(props: { entries: PlanEntryView[]; open: boolean; onToggle: () => void }) {
   const doneCount = props.entries.filter((e) => e.status === 'completed').length;
   const activeStep = props.entries.find((e) => e.status === 'in_progress');
+  const pct = props.entries.length ? Math.round((doneCount / props.entries.length) * 100) : 0;
   return (
-    <div className="plan-strip">
-      <button type="button" className="plan-toggle" onClick={props.onToggle}>
-        <ListChecksIcon size={14} className="icon-accent" />
-        <span className="plan-summary">
+    <div className={`cv-planstrip${props.open ? ' is-open' : ''}`}>
+      <button
+        type="button"
+        className="cv-planstrip-toggle"
+        aria-expanded={props.open}
+        onClick={props.onToggle}
+      >
+        <ListChecksIcon size={17} className="cv-planstrip-icon" />
+        <span className="cv-planstrip-text">
           {activeStep
             ? activeStep.content
             : `Plan · ${doneCount}/${props.entries.length} tamamlandı`}
         </span>
-        <span className="plan-count">
+        <span className="cv-planstrip-count">
           {doneCount}/{props.entries.length}
         </span>
-        {props.open ? <ChevronDownIcon size={14} /> : <ChevronRightIcon size={14} />}
+        <ChevronDownIcon size={16} className="cv-planstrip-chev" />
       </button>
-      {props.open ? (
-        <ul className="plan-list">
-          {props.entries.map((step) => (
-            <li key={step.id} className={`plan-item is-${step.status}`}>
-              <span className="plan-icon" aria-hidden="true">
-                {step.status === 'completed' ? (
-                  <CheckIcon size={12} />
-                ) : step.status === 'in_progress' ? (
-                  <span className="status-dot is-working sm" />
-                ) : (
-                  <span className="plan-bullet" />
-                )}
-              </span>
-              <span>{step.content}</span>
-            </li>
-          ))}
-        </ul>
-      ) : null}
+      <span className="cv-plan-bar" aria-hidden="true">
+        <span className="cv-plan-bar-fill" style={{ width: `${pct}%` }} />
+      </span>
+      {props.open ? <PlanSteps entries={props.entries} /> : null}
     </div>
+  );
+}
+
+function PlanSteps(props: { entries: PlanEntryView[] }) {
+  return (
+    <ul className="cv-plan-list">
+      {props.entries.map((step) => (
+        <li key={step.id} className={`cv-plan-item is-${step.status}`}>
+          <span
+            className={`cv-plan-mark is-${step.status}`}
+            aria-label={
+              step.status === 'completed'
+                ? 'tamamlandı'
+                : step.status === 'in_progress'
+                  ? 'devam ediyor'
+                  : 'bekliyor'
+            }
+          >
+            {step.status === 'completed' ? <CheckIcon size={12} /> : null}
+          </span>
+          <span className="cv-plan-text">{step.content}</span>
+        </li>
+      ))}
+    </ul>
   );
 }
 
 function toolCategoryIcon(title: string, detail: string | null) {
   const text = `${title} ${detail ?? ''}`.toLowerCase();
   if (/(bash|shell|cmd|command|run|terminal|exec|komut)/.test(text)) {
-    return <TerminalIcon size={13} />;
+    return <TerminalIcon size={15} />;
   }
   if (/(read|write|edit|file|grep|glob|search|diff|patch|dosya)/.test(text)) {
-    return <FileCodeIcon size={13} />;
+    return <FileCodeIcon size={15} />;
   }
   if (/(chrome|web|http|url|fetch|browser|tab|navigate)/.test(text)) {
-    return <GlobeIcon size={13} />;
+    return <GlobeIcon size={15} />;
   }
-  return <WrenchIcon size={13} />;
+  return <WrenchIcon size={15} />;
 }
 
 function AddChatTabSheet(props: {
@@ -3445,38 +3617,36 @@ function AddChatTabSheet(props: {
   }
 
   return (
-    <BottomSheet
+    <Sheet
+      open
       title="Yeni sohbet sekmesi"
       subtitle={props.taskName || props.projectName}
       onClose={() => !busyProvider && props.onClose()}
     >
-      <p className="muted-note">
-        Aynı görev ve çalışma alanı içinde paralel bir yapay zeka sekmesi açın.
+      <p className="cv-sheet-note">
+        Aynı görev ve çalışma alanında paralel bir yapay zeka sohbeti açın.
       </p>
       <ErrorNote message={error} />
-      <div className="agent-grid">
+      <div className="sv-list">
         {CORE_USAGE_PROVIDERS.map((id) => {
           const rem = primaryRemainingPercent(props.providerUsage[id]);
           return (
-            <button
+            <Row
               key={id}
-              type="button"
-              className="agent-tile"
-              disabled={Boolean(busyProvider)}
-              onClick={() => void pickProvider(id)}
-            >
-              <ProviderAvatar providerId={id} size="sm" names={props.agentNames} />
-              <span className="agent-tile-name">
-                {busyProvider === id ? 'Açılıyor…' : providerDisplayName(id, props.agentNames)}
-              </span>
-              {rem !== null ? (
-                <span className={`agent-tile-quota is-${quotaTone(rem)}`}>%{rem}</span>
-              ) : null}
-            </button>
+              leading={<ProviderAvatar providerId={id} size="sm" names={props.agentNames} />}
+              title={busyProvider === id ? 'Açılıyor…' : providerDisplayName(id, props.agentNames)}
+              trailing={
+                rem !== null ? (
+                  <span className={`cv-quota is-${quotaTone(rem)}`}>%{rem}</span>
+                ) : null
+              }
+              chevron
+              onClick={busyProvider ? undefined : () => void pickProvider(id)}
+            />
           );
         })}
       </div>
-    </BottomSheet>
+    </Sheet>
   );
 }
 
@@ -3484,14 +3654,14 @@ function InlineToolDiff(props: { diff: ToolDiffPreview }) {
   const removed = props.diff.oldText ? props.diff.oldText.split('\n').slice(0, 14) : [];
   const added = props.diff.newText ? props.diff.newText.split('\n').slice(0, 14) : [];
   return (
-    <pre className="tool-diff-pre mono">
+    <pre className="cv-code cv-diff">
       {removed.map((line, i) => (
-        <div key={`r-${i}`} className="mobile-diff-line is-del">
+        <div key={`r-${i}`} className="cv-diff-line is-del">
           - {line}
         </div>
       ))}
       {added.map((line, i) => (
-        <div key={`a-${i}`} className="mobile-diff-line is-add">
+        <div key={`a-${i}`} className="cv-diff-line is-add">
           + {line}
         </div>
       ))}
@@ -3502,9 +3672,7 @@ function InlineToolDiff(props: { diff: ToolDiffPreview }) {
 function ElapsedTimer(props: { startedAt?: number | null }) {
   const fallbackRef = useRef<number>(Date.now());
   const origin =
-    typeof props.startedAt === 'number' &&
-    Number.isFinite(props.startedAt) &&
-    props.startedAt > 0
+    typeof props.startedAt === 'number' && Number.isFinite(props.startedAt) && props.startedAt > 0
       ? props.startedAt
       : fallbackRef.current;
   const [now, setNow] = useState(() => Date.now());
@@ -3517,20 +3685,25 @@ function ElapsedTimer(props: { startedAt?: number | null }) {
 
   const formatted = formatCompactElapsed(Math.max(0, now - origin));
   if (!formatted) return null;
-  return <span className="live-working-elapsed mono">{formatted}</span>;
+  return <span className="cv-live-time">{formatted}</span>;
+}
+
+function LiveDots() {
+  return (
+    <span className="cv-live-dots" aria-hidden="true">
+      <span />
+      <span />
+      <span />
+    </span>
+  );
 }
 
 function LiveWorkingRow(props: { startedAt?: number | null }) {
   return (
-    <div className="live-working-row" aria-live="polite">
-      <span className="live-working-dots" aria-hidden="true">
-        <span className="live-working-dot" />
-        <span className="live-working-dot" />
-        <span className="live-working-dot" />
-      </span>
-      <span className="live-working-label">Düşünüyor</span>
+    <div className="cv-live" aria-live="polite">
+      <LiveDots />
+      <span className="cv-live-label">Düşünüyor</span>
       <ElapsedTimer startedAt={props.startedAt} />
-      <ChevronRightIcon size={13} className="live-working-chevron" />
     </div>
   );
 }
@@ -3538,42 +3711,58 @@ function LiveWorkingRow(props: { startedAt?: number | null }) {
 function InlinePlanCard(props: { entries: PlanEntryView[]; streaming: boolean }) {
   if (props.entries.length === 0) return null;
   const doneCount = props.entries.filter((entry) => entry.status === 'completed').length;
+  const pct = Math.round((doneCount / props.entries.length) * 100);
   return (
-    <div className={`inline-plan-card ${props.streaming ? 'is-streaming' : ''}`}>
-      <div className="inline-plan-head">
-        <ListChecksIcon size={13} className="inline-plan-head-icon" />
-        <span className="inline-plan-title">Adımlar</span>
-        <span className="inline-plan-progress mono">
+    <div className={`cv-plan${props.streaming ? ' is-streaming' : ''}`}>
+      <div className="cv-plan-head">
+        <ListChecksIcon size={16} className="cv-plan-head-icon" />
+        <span className="cv-plan-title">Adımlar</span>
+        <span className="cv-plan-progress">
           {doneCount}/{props.entries.length}
         </span>
       </div>
-      <ul className="inline-plan-list">
-        {props.entries.map((step) => (
-          <li key={step.id} className={`inline-plan-item is-${step.status}`}>
-            <span
-              className={`inline-plan-status is-${step.status}`}
-              aria-label={
-                step.status === 'completed'
-                  ? 'tamamlandı'
-                  : step.status === 'in_progress'
-                    ? 'devam ediyor'
-                    : 'bekliyor'
-              }
-            >
-              {step.status === 'completed' ? (
-                <CheckIcon size={12} />
-              ) : step.status === 'in_progress' ? (
-                <span className="inline-plan-active-ring" aria-hidden="true" />
-              ) : (
-                <span className="inline-plan-pending-circle" aria-hidden="true" />
-              )}
-            </span>
-            <span className="inline-plan-content">{step.content}</span>
-          </li>
-        ))}
-      </ul>
+      <span className="cv-plan-bar" aria-hidden="true">
+        <span className="cv-plan-bar-fill" style={{ width: `${pct}%` }} />
+      </span>
+      <PlanSteps entries={props.entries} />
     </div>
   );
+}
+
+/** Mesaj altındaki sessiz eylem düğmesi: küçük görünür, dokunma alanı 44 px. */
+function MetaButton(props: {
+  label: string;
+  title?: string;
+  active?: boolean;
+  onClick: () => void;
+  children: ReactNode;
+}) {
+  return (
+    <button
+      type="button"
+      className={`cv-meta-btn${props.active ? ' is-active' : ''}`}
+      aria-label={props.label}
+      title={props.title ?? props.label}
+      onClick={props.onClick}
+    >
+      {props.children}
+    </button>
+  );
+}
+
+function useCopyFlag(text: string) {
+  const [copied, setCopied] = useState(false);
+  async function copy(): Promise<void> {
+    try {
+      await navigator.clipboard.writeText(text);
+      triggerHaptic('light');
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1800);
+    } catch {
+      // Kopyalama izin verilmediyse sessizce geç.
+    }
+  }
+  return { copied, copy };
 }
 
 function UserMessage(props: {
@@ -3583,59 +3772,41 @@ function UserMessage(props: {
   attachments?: { id: string; name: string }[];
   onReusePrompt?: (text: string) => void;
 }) {
-  const [copied, setCopied] = useState(false);
+  const { copied, copy } = useCopyFlag(props.text);
   const timeLabel = formatMessageTime(props.createdAt);
 
-  async function handleCopy(): Promise<void> {
-    try {
-      await navigator.clipboard.writeText(props.text);
-      triggerHaptic('light');
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1800);
-    } catch {
-      // yoksay
-    }
-  }
-
   return (
-    <div className={`msg-user ${props.isElicitationAnswer ? 'is-elicit-answer' : ''}`}>
+    <div className={`cv-user${props.isElicitationAnswer ? ' is-answer' : ''}`}>
       {props.attachments && props.attachments.length > 0 ? (
-        <div className="msg-attachments">
+        <div className="cv-user-atts">
           {props.attachments.map((att) => (
-            <span key={att.id} className="msg-attachment-chip mono">
-              <PaperclipIcon size={11} />
+            <span key={att.id} className="cv-tag">
+              <PaperclipIcon size={12} />
               <span>{att.name}</span>
             </span>
           ))}
         </div>
       ) : null}
-      {props.isElicitationAnswer ? (
-        <div className="msg-user-md">
+      <div className="cv-bubble">
+        {props.isElicitationAnswer ? (
           <MarkdownView text={props.text} />
-        </div>
-      ) : (
-        <p className="msg-user-text">{props.text}</p>
-      )}
-      <div className="msg-user-foot">
-        {timeLabel ? <span className="msg-time mono">{timeLabel}</span> : null}
-        <button
-          type="button"
-          className={`msg-mini-btn ${copied ? 'is-copied' : ''}`}
-          onClick={() => void handleCopy()}
-          aria-label="Mesajı kopyala"
-        >
-          {copied ? <CheckIcon size={11} /> : <CopyIcon size={11} />}
-        </button>
+        ) : (
+          <p className="cv-bubble-text">{props.text}</p>
+        )}
+      </div>
+      <div className="cv-msg-meta is-end">
+        {timeLabel ? <span className="cv-time">{timeLabel}</span> : null}
+        <MetaButton label="Mesajı kopyala" active={copied} onClick={() => void copy()}>
+          {copied ? <CheckIcon size={15} /> : <CopyIcon size={15} />}
+        </MetaButton>
         {props.onReusePrompt && !props.isElicitationAnswer ? (
-          <button
-            type="button"
-            className="msg-mini-btn"
-            onClick={() => props.onReusePrompt?.(props.text)}
-            aria-label="Düzenle veya tekrar yaz"
+          <MetaButton
+            label="Düzenle veya tekrar yaz"
             title="Yazı kutusuna aktar"
+            onClick={() => props.onReusePrompt?.(props.text)}
           >
-            <RotateCcwIcon size={11} />
-          </button>
+            <RotateCcwIcon size={15} />
+          </MetaButton>
         ) : null}
       </div>
     </div>
@@ -3660,7 +3831,7 @@ function AssistantMessage(props: {
   artifacts?: ArtifactView[];
   onForkFromHere?: (itemId: string) => void;
 }) {
-  const [copied, setCopied] = useState(false);
+  const { copied, copy } = useCopyFlag(props.text);
   const timeLabel = formatMessageTime(props.createdAt);
   const mediaItems = useMemo(
     () =>
@@ -3668,19 +3839,8 @@ function AssistantMessage(props: {
     [props.artifacts, props.text]
   );
 
-  async function handleCopy(): Promise<void> {
-    try {
-      await navigator.clipboard.writeText(props.text);
-      triggerHaptic('light');
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1800);
-    } catch {
-      // Kopyalama izin verilmediyse sessizce geç.
-    }
-  }
-
   return (
-    <div className="msg-assistant">
+    <div className="cv-assistant">
       {props.text.trim() !== '' ? <MarkdownView text={props.text} /> : null}
       {mediaItems.length > 0 ? (
         <MediaArtifactStrip
@@ -3690,28 +3850,23 @@ function AssistantMessage(props: {
         />
       ) : null}
       {props.text.trim() !== '' ? (
-        <div className="msg-assistant-actions">
-          <button
-            type="button"
-            className={`msg-action-btn ${copied ? 'is-copied' : ''}`}
-            onClick={() => void handleCopy()}
-            aria-label="Yanıtı kopyala"
+        <div className="cv-msg-meta">
+          <MetaButton
+            label={copied ? 'Kopyalandı' : 'Yanıtı kopyala'}
+            active={copied}
+            onClick={() => void copy()}
           >
-            {copied ? <CheckIcon size={12} /> : <CopyIcon size={12} />}
-            <span>{copied ? 'Kopyalandı' : 'Kopyala'}</span>
-          </button>
+            {copied ? <CheckIcon size={15} /> : <CopyIcon size={15} />}
+          </MetaButton>
           {props.onForkFromHere ? (
-            <button
-              type="button"
-              className="msg-action-btn"
+            <MetaButton
+              label="Bu yanıttan çatalla"
               onClick={() => props.onForkFromHere?.(props.id)}
-              aria-label="Bu yanıttan çatalla"
             >
-              <GitBranchIcon size={12} />
-              <span>Çatalla</span>
-            </button>
+              <GitBranchIcon size={15} />
+            </MetaButton>
           ) : null}
-          {timeLabel ? <span className="msg-time mono">{timeLabel}</span> : null}
+          {timeLabel ? <span className="cv-time">{timeLabel}</span> : null}
         </div>
       ) : null}
     </div>
@@ -3759,30 +3914,27 @@ function Entry(props: {
           return <LiveWorkingRow startedAt={startedAt} />;
         }
         return (
-          <details className="thinking-card is-active">
-            <summary className="thinking-summary is-live">
-              <span className="live-working-dots" aria-hidden="true">
-                <span className="live-working-dot" />
-                <span className="live-working-dot" />
-                <span className="live-working-dot" />
-              </span>
-              <span className="live-working-label">Düşünüyor</span>
+          <details className="cv-think is-active">
+            <summary className="cv-think-sum">
+              <LiveDots />
+              <span className="cv-live-label">Düşünüyor</span>
               <ElapsedTimer startedAt={startedAt} />
-              <ChevronRightIcon size={13} className="live-working-chevron" />
+              <ChevronRightIcon size={15} className="cv-think-chev" />
             </summary>
-            <div className="thinking-body">{entry.text}</div>
+            <div className="cv-think-body">{entry.text}</div>
           </details>
         );
       }
       if (!hasText) return null;
       const dur = formatCompactElapsed(entry.durationMs);
       return (
-        <details className="thinking-card">
-          <summary className="thinking-summary">
-            <SparklesIcon size={13} className="thinking-icon" />
+        <details className="cv-think">
+          <summary className="cv-think-sum">
+            <SparklesIcon size={15} className="cv-think-icon" />
             <span>{dur ? `Düşünce süreci · ${dur}` : 'Düşünce süreci'}</span>
+            <ChevronRightIcon size={15} className="cv-think-chev" />
           </summary>
-          <div className="thinking-body">{entry.text}</div>
+          <div className="cv-think-body">{entry.text}</div>
         </details>
       );
     }
@@ -3797,67 +3949,67 @@ function Entry(props: {
           ? `${entry.output.slice(0, 3500)}\n… (kırpıldı)`
           : entry.output;
       return (
-        <div className="tool-entry-wrap">
-          <details className={`tool-card is-${entry.status}`}>
-            <summary className="tool-summary">
-              <span className={`tool-state-icon is-${entry.status}`} aria-hidden="true">
-                {entry.status === 'running' ? (
-                  <span className="spinner xs" />
-                ) : entry.status === 'done' ? (
-                  <CheckIcon size={12} />
-                ) : entry.status === 'failed' ? (
-                  <XIcon size={12} />
-                ) : (
-                  toolCategoryIcon(entry.title, entry.detail)
-                )}
-              </span>
-              <span className="tool-title">{entry.title}</span>
-              {entry.badge ? <span className="tool-badge">{entry.badge}</span> : null}
-              {preview ? <span className="tool-preview mono">{preview}</span> : null}
-            </summary>
-            <div className="tool-body">
-              {entry.detail ? <pre className="tool-detail mono">{entry.detail}</pre> : null}
-              {entry.locations && entry.locations.length > 1 ? (
-                <div className="tool-locations mono">
-                  {entry.locations.slice(0, 8).map((loc, idx) => (
-                    <span key={idx} className="tool-location-chip">
-                      {loc}
-                    </span>
-                  ))}
-                </div>
-              ) : null}
-              {entry.diff ? <InlineToolDiff diff={entry.diff} /> : null}
-              {clippedOutput ? <pre className="tool-output mono">{clippedOutput}</pre> : null}
-              {entry.children.length > 0 ? (
-                <div className="tool-children">
-                  {entry.children.map((child) => (
-                    <Entry
-                      key={child.id}
-                      api={props.api}
-                      conversationId={props.conversationId}
-                      entry={child}
-                    />
-                  ))}
-                </div>
-              ) : null}
-            </div>
-          </details>
-        </div>
+        <details className={`cv-tool is-${entry.status}`}>
+          <summary className="cv-tool-sum">
+            <span className={`cv-tool-icon is-${entry.status}`} aria-hidden="true">
+              {entry.status === 'running' ? (
+                <span className="spinner xs" />
+              ) : entry.status === 'failed' ? (
+                <XIcon size={14} />
+              ) : (
+                toolCategoryIcon(entry.title, entry.detail)
+              )}
+            </span>
+            <span className="cv-tool-main">
+              <span className="cv-tool-title">{entry.title}</span>
+              {preview ? <span className="cv-tool-preview">{preview}</span> : null}
+            </span>
+            {entry.badge ? <span className="cv-tool-badge">{entry.badge}</span> : null}
+            <ChevronRightIcon size={15} className="cv-tool-chev" />
+          </summary>
+          <div className="cv-tool-body">
+            {entry.detail ? <pre className="cv-code">{entry.detail}</pre> : null}
+            {entry.locations && entry.locations.length > 1 ? (
+              <div className="cv-tool-locs">
+                {entry.locations.slice(0, 8).map((loc, idx) => (
+                  <span key={idx} className="cv-tag is-mono">
+                    {loc}
+                  </span>
+                ))}
+              </div>
+            ) : null}
+            {entry.diff ? <InlineToolDiff diff={entry.diff} /> : null}
+            {clippedOutput ? <pre className="cv-code is-output">{clippedOutput}</pre> : null}
+            {entry.children.length > 0 ? (
+              <div className="cv-tool-children">
+                {entry.children.map((child) => (
+                  <Entry
+                    key={child.id}
+                    api={props.api}
+                    conversationId={props.conversationId}
+                    entry={child}
+                  />
+                ))}
+              </div>
+            ) : null}
+          </div>
+        </details>
       );
     }
 
     case 'notice':
-      return <p className={`chat-notice is-${entry.tone}`}>{entry.text}</p>;
+      return <p className={`cv-notice is-${entry.tone}`}>{entry.text}</p>;
   }
 }
 
 function PermissionCard(props: {
   permission: PermissionView;
+  agentLabel: string;
   queueCount?: number;
   onChoose: (optionId: string) => Promise<void> | void;
 }) {
   const { permission, queueCount = 1 } = props;
-  const [submitting, setSubmitting] = useState(false);
+  const [submitting, setSubmitting] = useState<string | null>(null);
   const submittingRef = useRef(false);
   const mountedRef = useRef(true);
 
@@ -3870,45 +4022,69 @@ function PermissionCard(props: {
 
   useEffect(() => {
     submittingRef.current = false;
-    setSubmitting(false);
+    setSubmitting(null);
   }, [permission.requestId]);
 
   async function choose(optionId: string): Promise<void> {
     if (submittingRef.current) return;
     submittingRef.current = true;
-    setSubmitting(true);
+    setSubmitting(optionId);
     try {
       await props.onChoose(optionId);
     } finally {
       if (mountedRef.current) {
         submittingRef.current = false;
-        setSubmitting(false);
+        setSubmitting(null);
       }
     }
   }
 
+  // Birincil eylem: ilk "izin ver" seçeneği tam genişlikte; kalanlar altta ikili ızgarada.
+  const primary = permission.options.find((option) => option.allow) ?? null;
+  const rest = permission.options.filter((option) => option !== primary);
+
   return (
-    <section className="permission-sheet" role="alertdialog" aria-label="İzin isteği">
-      <div className="permission-head">
-        <ShieldAlertIcon size={16} className="icon-warn" />
-        <strong className="permission-title">{permission.title}</strong>
-        {queueCount > 1 ? (
-          <span className="permission-queue-badge mono">1 / {queueCount}</span>
-        ) : null}
+    <section className="cv-perm" role="alertdialog" aria-label="İzin isteği">
+      <div className="cv-perm-head">
+        <span className="cv-perm-icon" aria-hidden="true">
+          <ShieldAlertIcon size={19} />
+        </span>
+        <div className="cv-perm-titles">
+          <span className="cv-perm-kicker">{props.agentLabel} izin istiyor</span>
+          <strong className="cv-perm-title">{permission.title}</strong>
+        </div>
+        {queueCount > 1 ? <span className="cv-perm-count">1 / {queueCount}</span> : null}
       </div>
-      {permission.detail ? <pre className="permission-code mono">{permission.detail}</pre> : null}
-      <div className="permission-actions">
-        {permission.options.map((option) => (
-          <button
-            key={option.optionId}
-            type="button"
-            disabled={submitting}
-            className={option.allow ? 'btn btn-primary' : 'btn btn-danger-outline'}
-            onClick={() => void choose(option.optionId)}
+      {permission.detail ? <pre className="cv-code cv-perm-code">{permission.detail}</pre> : null}
+      <div className="cv-perm-actions">
+        {primary ? (
+          <Button
+            variant="primary"
+            size="lg"
+            block
+            busy={submitting === primary.optionId}
+            disabled={submitting !== null}
+            onClick={() => void choose(primary.optionId)}
           >
-            {option.name}
-          </button>
-        ))}
+            {primary.name}
+          </Button>
+        ) : null}
+        {rest.length > 0 ? (
+          <div className={`cv-perm-grid${rest.length % 2 === 1 ? ' is-odd' : ''}`}>
+            {rest.map((option) => (
+              <Button
+                key={option.optionId}
+                variant={option.allow ? 'secondary' : 'danger'}
+                size="lg"
+                busy={submitting === option.optionId}
+                disabled={submitting !== null}
+                onClick={() => void choose(option.optionId)}
+              >
+                {option.name}
+              </Button>
+            ))}
+          </div>
+        ) : null}
       </div>
     </section>
   );

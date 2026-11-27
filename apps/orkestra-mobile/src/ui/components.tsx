@@ -3,7 +3,15 @@ import sovraIcon from '@/assets/sovra-icon.png';
 import type { AppSession } from '@/core/app-session';
 import { describeStatus, type ConnectionStatus } from '@/core/connection-state';
 import type { TaskStatus } from '@/core/mappers';
-import { ChevronDownIcon, ChevronLeftIcon, PanelLeftIcon, ShieldAlertIcon } from './icons';
+import {
+  AlertCircleIcon,
+  ChevronDownIcon,
+  ChevronLeftIcon,
+  ChevronRightIcon,
+  PanelLeftIcon,
+  ShieldAlertIcon,
+} from './icons';
+import { Button, Sheet } from './kit';
 
 export function SovraMark(props: { size?: number }) {
   const size = props.size ?? 24;
@@ -62,6 +70,7 @@ export function WorkbenchHeader(props: {
   );
 }
 
+/** Bağlantı durumu hapı: renkli nokta + kısa etiket. Tıklanabilirse 44 px dokunma alanı alır. */
 export function ConnectionPill(props: {
   status: ConnectionStatus;
   hostName?: string;
@@ -72,9 +81,18 @@ export function ConnectionPill(props: {
   const failed = props.status.kind === 'failed';
   const cleanHost = props.hostName?.replace(/\.local$/i, '');
   const label = connected ? cleanHost || 'Bağlı' : failed ? 'Bağlantı yok' : 'Bağlanıyor…';
-  const cls = `conn-pill ${connected ? 'is-ok' : failed ? 'is-err' : 'is-warn'}${
+  const cls = `sv-conn ${connected ? 'is-ok' : failed ? 'is-err' : 'is-warn'}${
     props.onClick ? ' is-clickable' : ''
   }`;
+  const body = (
+    <>
+      <span className="sv-conn-dot" aria-hidden="true" />
+      <span className="sv-conn-text">{label}</span>
+      {props.onClick && props.showChevron ? (
+        <ChevronDownIcon size={13} className="sv-conn-caret" />
+      ) : null}
+    </>
+  );
   if (props.onClick) {
     return (
       <button
@@ -83,20 +101,18 @@ export function ConnectionPill(props: {
         title={describeStatus(props.status)}
         onClick={props.onClick}
       >
-        <span className="conn-pill-dot" aria-hidden="true" />
-        <span className="conn-pill-text">{label}</span>
-        {props.showChevron ? <ChevronDownIcon size={12} className="conn-pill-caret" /> : null}
+        {body}
       </button>
     );
   }
   return (
     <span className={cls} title={describeStatus(props.status)}>
-      <span className="conn-pill-dot" aria-hidden="true" />
-      <span className="conn-pill-text">{label}</span>
+      {body}
     </span>
   );
 }
 
+/** Başka ekrandayken bekleyen izin onayı: ince, tamamı dokunulabilir uyarı şeridi. */
 export function GlobalPermissionBanner(props: {
   count: number;
   title: string;
@@ -104,24 +120,25 @@ export function GlobalPermissionBanner(props: {
 }) {
   if (props.count <= 0) return null;
   return (
-    <button type="button" className="global-perm-banner" onClick={props.onOpen} role="alert">
-      <span className="global-perm-icon" aria-hidden="true">
-        <ShieldAlertIcon size={15} />
-      </span>
-      <span className="global-perm-text">
+    <button type="button" className="sv-banner is-warn" onClick={props.onOpen} role="alert">
+      <ShieldAlertIcon size={17} className="sv-banner-icon" />
+      <span className="sv-banner-text">
         <strong>{props.title}</strong>
-        <span>
-          {props.count > 1 ? ` · +${props.count - 1} onay daha bekliyor` : ' · İzin onayı bekliyor'}
+        <span className="sv-banner-sub">
+          {props.count > 1 ? `+${props.count - 1} onay daha` : 'onay bekliyor'}
         </span>
       </span>
-      <span className="global-perm-cta">Aç</span>
+      <span className="sv-banner-action">Aç</span>
+      <ChevronRightIcon size={17} className="sv-banner-chevron" />
     </button>
   );
 }
 
+/** Bağlantı sorunları için ince şerit; dokununca yeniden bağlanır (yetki hatasında eşleşmeyi kaldırır). */
 export function ConnectionBanner(props: { status: ConnectionStatus; session: AppSession }) {
   const { status } = props;
   const [graceElapsed, setGraceElapsed] = useState(false);
+  const [confirmUnpair, setConfirmUnpair] = useState(false);
 
   const isTransientReconnect =
     status.kind === 'connecting' || (status.kind === 'reconnecting' && status.attempts <= 1);
@@ -144,19 +161,57 @@ export function ConnectionBanner(props: { status: ConnectionStatus; session: App
   if (isTransientReconnect && !graceElapsed) return null;
 
   const failed = status.kind === 'failed';
+  const authFailure = failed && status.reason === 'auth';
   return (
-    <div className={`banner ${failed ? 'banner-error' : 'banner-warn'}`} role="status">
-      <span className="banner-text">{describeStatus(status)}</span>
-      {failed && status.reason === 'auth' ? (
-        <button type="button" className="btn btn-sm" onClick={() => void props.session.unpair()}>
-          Eşleşmeyi kaldır
-        </button>
-      ) : (
-        <button type="button" className="btn btn-sm" onClick={() => props.session.refresh()}>
-          Yenile
-        </button>
-      )}
-    </div>
+    <>
+      <button
+        type="button"
+        className={`sv-banner ${failed ? 'is-danger' : 'is-warn'}`}
+        role="status"
+        onClick={() => {
+          // Eşleşmeyi kaldırmak geri alınamaz: şeride yanlışlıkla dokunma önce onay sorar.
+          if (authFailure) setConfirmUnpair(true);
+          else props.session.refresh();
+        }}
+      >
+        {failed ? (
+          <AlertCircleIcon size={17} className="sv-banner-icon" />
+        ) : (
+          <span className="spinner xs sv-banner-icon" aria-hidden="true" />
+        )}
+        <span className="sv-banner-text">
+          <span className="sv-banner-sub is-main">{describeStatus(status)}</span>
+        </span>
+        <span className="sv-banner-action">{authFailure ? 'Eşleşmeyi kaldır' : 'Yenile'}</span>
+        <ChevronRightIcon size={17} className="sv-banner-chevron" />
+      </button>
+      <Sheet
+        open={confirmUnpair && authFailure}
+        onClose={() => setConfirmUnpair(false)}
+        title="Eşleşme kaldırılsın mı?"
+        subtitle="Bilgisayar bu telefonu artık tanımıyor. Kaldırınca yeniden QR ya da kodla eşleşmen gerekir."
+        footer={
+          <>
+            <Button variant="secondary" size="lg" block onClick={() => setConfirmUnpair(false)}>
+              Vazgeç
+            </Button>
+            <Button
+              variant="danger"
+              size="lg"
+              block
+              onClick={() => {
+                setConfirmUnpair(false);
+                void props.session.unpair();
+              }}
+            >
+              Eşleşmeyi kaldır
+            </Button>
+          </>
+        }
+      >
+        {null}
+      </Sheet>
+    </>
   );
 }
 
@@ -201,25 +256,26 @@ export function providerDisplayName(providerId: string, names?: Record<string, s
 
 export function Empty(props: { icon?: ReactNode; title?: string; children: ReactNode }) {
   return (
-    <div className="empty-state">
-      {props.icon ? <div className="empty-icon">{props.icon}</div> : null}
-      {props.title ? <p className="empty-title">{props.title}</p> : null}
-      <p className="empty-desc">{props.children}</p>
+    <div className="sv-empty">
+      {props.icon ? <div className="sv-empty-icon">{props.icon}</div> : null}
+      {props.title ? <p className="sv-empty-title">{props.title}</p> : null}
+      <p className="sv-empty-desc">{props.children}</p>
     </div>
   );
 }
 
 export function ErrorNote(props: { message: string | null }) {
   return props.message ? (
-    <div className="error-note" role="alert">
-      {props.message}
+    <div className="sv-error" role="alert">
+      <AlertCircleIcon size={16} className="sv-error-icon" />
+      <span className="sv-error-text">{props.message}</span>
     </div>
   ) : null;
 }
 
 export function Loading(props: { label?: string }) {
   return (
-    <div className="loading-row" role="status">
+    <div className="sv-loading" role="status">
       <span className="spinner" aria-hidden="true" />
       <span>{props.label ?? 'Yükleniyor…'}</span>
     </div>

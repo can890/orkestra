@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Telefon kontrolü erişilebilirlik servisi yapılandırması. Olaylar kullanılmaz (en az olay türü);
+  pencere içeriği istek üzerine okunur. Jest, ekran içeriği ve ekran görüntüsü yetkileri gerekir.
+-->
+<accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+    android:accessibilityEventTypes="typeWindowStateChanged"
+    android:accessibilityFeedbackType="feedbackGeneric"
+    android:accessibilityFlags="flagRetrieveInteractiveWindows|flagReportViewIds|flagIncludeNotImportantViews"
+    android:canPerformGestures="true"
+    android:canRetrieveWindowContent="true"
+    android:canTakeScreenshot="true"
+    android:description="@string/phone_control_accessibility_description"
+    android:notificationTimeout="200" />

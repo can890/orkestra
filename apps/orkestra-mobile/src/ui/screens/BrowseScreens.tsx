@@ -1,39 +1,37 @@
-import { useState } from 'react';
+import { useMemo, useState, type ReactNode } from 'react';
 import type { ConnectionManager } from '@/core/connection-manager';
 import {
-  isConversationAwaitingPermission,
-  isConversationWorking,
+  compactTime,
+  conversationStatus,
+  inboxStatusLabel,
+  isAttentionStatus,
+  type InboxStatus,
+} from '@/core/inbox';
+import {
   mapConversations,
   mapTasks,
   mapTaskStats,
-  taskStatusLabel,
   type ConversationView,
   type SessionSummaryView,
   type TaskStatView,
+  type TaskView,
 } from '@/core/mappers';
 import { triggerHaptic } from '@/core/native-bridge';
 import { getSnooze, type TaskSnoozes } from '@/core/task-snoozes';
 import {
   REMOTE_TOPICS,
   describeCallError,
+  isFreeChatProjectId,
   topicOf,
   unwrapResult,
   type RemoteApi,
 } from '@/core/wire-client';
-import {
-  Empty,
-  ErrorNote,
-  Loading,
-  TaskStatusDot,
-  WorkbenchHeader,
-  providerDisplayName,
-  relativeTime,
-  shortTime,
-} from '../components';
+import { ErrorNote, Loading, providerDisplayName } from '../components';
 import type { CreateMode } from '../CreateModal';
 import { useLive, useQuery } from '../hooks';
 import {
-  ChevronRightIcon,
+  CheckIcon,
+  ChevronDownIcon,
   ClockIcon,
   GitBranchIcon,
   MessageSquareIcon,
@@ -42,11 +40,12 @@ import {
   ShieldAlertIcon,
   SparklesIcon,
   TerminalIcon,
-  XIcon,
 } from '../icons';
+import { Button, EmptyState, Row, Section, Sheet, TopBar, useScrolled } from '../kit';
 import { CORE_USAGE_PROVIDERS, ProviderAvatar } from '../ProviderBrand';
 import type { Route } from '../router';
 import { TaskSnoozeSheet } from '../TaskSnoozeSheet';
+import { compactPath } from './ProjectsScreen';
 
 function newUuid(): string {
   const c = globalThis.crypto;
@@ -58,10 +57,51 @@ function newUuid(): string {
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
 }
 
+const STATUS_RANK: Record<InboxStatus, number> = {
+  permission: 5,
+  question: 4,
+  error: 3,
+  working: 2,
+  unread: 1,
+  idle: 0,
+};
+
+/** Durum → satır tonu (home.css'teki `home-status` renkleri). */
+const STATUS_TONE: Record<InboxStatus, string> = {
+  permission: 'warn',
+  question: 'warn',
+  error: 'danger',
+  working: 'working',
+  unread: 'unread',
+  idle: '',
+};
+
+const CLOSED_TASK_STATUSES = new Set(['done', 'cancelled', 'duplicate']);
+
+function parseTime(iso: string | null | undefined): number {
+  if (!iso) return 0;
+  const ms = Date.parse(iso);
+  return Number.isFinite(ms) ? ms : 0;
+}
+
+type TaskRowModel = {
+  task: TaskView;
+  convs: ConversationView[];
+  chatConvs: ConversationView[];
+  status: InboxStatus;
+  providers: string[];
+  lastAt: number;
+  snoozedUntil: number | null;
+  stat: TaskStatView | undefined;
+  closed: boolean;
+};
+
 export function TasksScreen(props: {
   api: RemoteApi;
   projectId: string;
   projectName: string;
+  /** Alt başlıkta gösterilecek klasör yolu (App verirse). */
+  projectPath?: string;
   conversations: ConversationView[];
   snoozes: TaskSnoozes;
   snoozeError: string | null;
@@ -71,13 +111,18 @@ export function TasksScreen(props: {
     durationMs: number | null
   ) => Promise<boolean>;
   sessions: Record<string, SessionSummaryView>;
-  onOpenMenu: () => void;
+  onOpenMenu?: () => void;
   onOpenCreate: (mode: CreateMode, projectId?: string) => void;
   onQuickStartChat: (projectId: string) => void;
   push: (route: Route) => void;
   back: () => void;
 }) {
-  const [snoozeMenu, setSnoozeMenu] = useState<{ id: string; name: string } | null>(null);
+  const [actionsFor, setActionsFor] = useState<TaskRowModel | null>(null);
+  const [snoozedOpen, setSnoozedOpen] = useState(false);
+  const [closedOpen, setClosedOpen] = useState(false);
+  const { scrolled, onScroll } = useScrolled();
+  const isFree = isFreeChatProjectId(props.projectId);
+
   const tasks = useLive(
     props.api,
     topicOf(REMOTE_TOPICS.tasks, { projectId: props.projectId }),
@@ -89,185 +134,359 @@ export function TasksScreen(props: {
     mapTaskStats
   );
 
+  const groups = useMemo(() => {
+    const byTask = new Map<string, ConversationView[]>();
+    for (const c of props.conversations) {
+      if (c.projectId !== props.projectId) continue;
+      const list = byTask.get(c.taskId) ?? [];
+      list.push(c);
+      byTask.set(c.taskId, list);
+    }
+    const rows: TaskRowModel[] = (tasks.data ?? []).map((task) => {
+      const convs = byTask.get(task.id) ?? [];
+      const chatConvs = convs.filter((c) => c.chatCapable);
+      let status: InboxStatus = 'idle';
+      let lastAt = parseTime(task.activityAt);
+      const providers: string[] = [];
+      for (const c of chatConvs.length > 0 ? chatConvs : convs) {
+        const s = conversationStatus(c, props.sessions[c.id]);
+        if (STATUS_RANK[s] > STATUS_RANK[status]) status = s;
+        lastAt = Math.max(lastAt, parseTime(c.lastInteractedAt));
+        if (!providers.includes(c.providerId)) providers.push(c.providerId);
+      }
+      const snooze = getSnooze(props.snoozes, task.projectId, task.id);
+      return {
+        task,
+        convs,
+        chatConvs,
+        status,
+        providers,
+        lastAt,
+        snoozedUntil: snooze?.until ?? null,
+        stat: task.workspaceId ? taskStats.data?.[task.workspaceId] : undefined,
+        closed: CLOSED_TASK_STATUSES.has(task.status),
+      };
+    });
+    const byRecent = (a: TaskRowModel, b: TaskRowModel) =>
+      Number(b.task.pinned) - Number(a.task.pinned) || b.lastAt - a.lastAt;
+    const attention: TaskRowModel[] = [];
+    const working: TaskRowModel[] = [];
+    const open: TaskRowModel[] = [];
+    const snoozed: TaskRowModel[] = [];
+    const closed: TaskRowModel[] = [];
+    for (const row of rows) {
+      if (row.snoozedUntil) snoozed.push(row);
+      else if (isAttentionStatus(row.status)) attention.push(row);
+      else if (row.status === 'working') working.push(row);
+      else if (row.closed) closed.push(row);
+      else open.push(row);
+    }
+    return {
+      attention: attention.sort(byRecent),
+      working: working.sort(byRecent),
+      open: open.sort(byRecent),
+      snoozed: snoozed.sort(byRecent),
+      closed: closed.sort(byRecent),
+      total: rows.length,
+    };
+  }, [
+    tasks.data,
+    taskStats.data,
+    props.conversations,
+    props.sessions,
+    props.snoozes,
+    props.projectId,
+  ]);
+
+  function openTask(row: TaskRowModel): void {
+    const { task } = row;
+    if (row.chatConvs.length === 1) {
+      const only = row.chatConvs[0]!;
+      props.push({
+        name: 'chat',
+        conversationId: only.id,
+        title: only.title,
+        providerId: only.providerId,
+        projectId: task.projectId,
+        projectName: props.projectName,
+        taskId: task.id,
+        taskName: task.name,
+        workspaceId: task.workspaceId ?? undefined,
+      });
+      return;
+    }
+    props.push({
+      name: 'conversations',
+      projectId: task.projectId,
+      projectName: props.projectName,
+      taskId: task.id,
+      taskName: task.name,
+    });
+  }
+
+  const renderRow = (row: TaskRowModel, attention = false) => (
+    <TaskRow
+      key={row.task.id}
+      row={row}
+      attention={attention}
+      onOpen={() => openTask(row)}
+      onActions={() => setActionsFor(row)}
+    />
+  );
+
+  const subtitle = isFree
+    ? 'Projeye bağlı olmayan sohbetler'
+    : props.projectPath
+      ? compactPath(props.projectPath)
+      : groups.total > 0
+        ? `${groups.total} sohbet`
+        : undefined;
+
   return (
-    <main className="screen">
-      <WorkbenchHeader
-        title={props.projectName}
-        subtitle="Görevler"
+    <main className="sv-screen tk-screen">
+      <TopBar
         onBack={props.back}
-        trailing={
-          <div className="chat-header-actions">
-            <button
-              type="button"
-              className="btn btn-primary btn-sm"
-              onClick={() => {
-                triggerHaptic('medium');
-                props.onQuickStartChat(props.projectId);
-              }}
-              title="Hızlı sohbet başlat"
-            >
-              <SparklesIcon size={14} />
-              <span>Sohbet</span>
-            </button>
-            <button
-              type="button"
-              className="wb-icon-btn sm"
-              onClick={() => props.onOpenCreate('task', props.projectId)}
-              aria-label="Özel görev oluştur"
-              title="Özel görev oluştur"
-            >
-              <PlusIcon size={17} />
-            </button>
-          </div>
-        }
+        scrolled={scrolled}
+        title={props.projectName}
+        subtitle={subtitle}
       />
-      <div className="screen-body">
+      <div className="sv-scroll tk-scroll" onScroll={onScroll}>
         <ErrorNote message={tasks.error ?? props.snoozeError} />
-        {tasks.loading ? <Loading label="Görevler yükleniyor…" /> : null}
+        {tasks.loading && !tasks.data ? <Loading label="Sohbetler yükleniyor…" /> : null}
         {tasks.data?.length === 0 ? (
-          <Empty icon={<GitBranchIcon size={28} />} title="Görev yok">
-            Bu projede henüz görev yok. Sağ üstten yeni bir görev ve ajan sohbeti başlatabilirsin.
-          </Empty>
+          <EmptyState icon={<GitBranchIcon size={32} />} title="Henüz sohbet yok">
+            {isFree
+              ? 'Serbest sohbetler projeye bağlı olmadan çalışır.'
+              : 'Aşağıdaki düğmeyle bu projede ilk sohbeti başlat; ajan proje klasöründe çalışır.'}
+          </EmptyState>
         ) : null}
 
-        {tasks.data && tasks.data.length > 0 ? (
-          <div className="chat-card-list">
-            {tasks.data
-              .slice()
-              .sort((a, b) => {
-                const aConvs = props.conversations.filter((c) => c.taskId === a.id);
-                const bConvs = props.conversations.filter((c) => c.taskId === b.id);
-                const aActive = aConvs.some(
-                  (c) =>
-                    isConversationWorking(c, props.sessions[c.id]) ||
-                    isConversationAwaitingPermission(c, props.sessions[c.id])
-                )
-                  ? 1
-                  : 0;
-                const bActive = bConvs.some(
-                  (c) =>
-                    isConversationWorking(c, props.sessions[c.id]) ||
-                    isConversationAwaitingPermission(c, props.sessions[c.id])
-                )
-                  ? 1
-                  : 0;
-                return bActive - aActive;
-              })
-              .map((task) => {
-                const taskConvs = props.conversations.filter((c) => c.taskId === task.id);
-                const working = taskConvs.some((c) =>
-                  isConversationWorking(c, props.sessions[c.id])
-                );
-                const needsPerm = taskConvs.some((c) =>
-                  isConversationAwaitingPermission(c, props.sessions[c.id])
-                );
-                const snooze = getSnooze(props.snoozes, task.projectId, task.id);
-                const stat = task.workspaceId ? taskStats.data?.[task.workspaceId] : undefined;
-                return (
-                  <div key={task.id} className="mac-task-row-wrap">
-                    <button
-                      type="button"
-                      className={`chat-item-card ${needsPerm ? 'is-alert' : working ? 'is-live' : ''}`}
-                      onClick={() => {
-                        triggerHaptic('light');
-                        const chatConvs = taskConvs.filter((c) => c.chatCapable);
-                        if (chatConvs.length === 1) {
-                          const only = chatConvs[0]!;
-                          props.push({
-                            name: 'chat',
-                            conversationId: only.id,
-                            title: only.title,
-                            providerId: only.providerId,
-                            projectId: task.projectId,
-                            projectName: props.projectName,
-                            taskId: task.id,
-                            taskName: task.name,
-                            workspaceId: task.workspaceId ?? undefined,
-                          });
-                          return;
-                        }
-                        props.push({
-                          name: 'conversations',
-                          projectId: task.projectId,
-                          projectName: props.projectName,
-                          taskId: task.id,
-                          taskName: task.name,
-                        });
-                      }}
-                    >
-                      <span className="row-leading">
-                        {needsPerm ? (
-                          <ShieldAlertIcon size={16} className="icon-warn" />
-                        ) : (
-                          <TaskStatusDot status={task.status} working={working} />
-                        )}
-                      </span>
-                      <div className="chat-item-main">
-                        <div className="chat-item-top">
-                          <span className="row-title-line">
-                            {task.pinned ? <PinIcon size={12} className="icon-muted" /> : null}
-                            <span className="chat-item-title">{task.name}</span>
-                          </span>
-                          {task.activityAt ? (
-                            <span className="meta-time">{relativeTime(task.activityAt)}</span>
-                          ) : null}
-                        </div>
-                        <div className="chat-item-meta">
-                          <span className={`status-tag is-${task.status}`}>
-                            {snooze
-                              ? 'Ertelendi'
-                              : working
-                                ? 'Çalışıyor'
-                                : taskStatusLabel(task.status)}
-                          </span>
-                          {taskConvs.length > 0 ? (
-                            <span className="agent-sub-label">{taskConvs.length} sohbet</span>
-                          ) : null}
-                          {stat && (stat.additions > 0 || stat.deletions > 0) ? (
-                            <span className="task-diff-pill mono">
-                              {stat.additions > 0 ? (
-                                <span className="is-add">+{stat.additions}</span>
-                              ) : null}
-                              {stat.deletions > 0 ? (
-                                <span className="is-del">-{stat.deletions}</span>
-                              ) : null}
-                            </span>
-                          ) : null}
-                        </div>
-                      </div>
-                      <ChevronRightIcon size={16} className="row-chevron" />
-                    </button>
-                    {snooze || taskConvs.length > 0 ? (
-                      <button
-                        type="button"
-                        className="mac-section-icon-btn"
-                        aria-label={snooze ? 'Uyandır' : 'Ertele'}
-                        title={snooze ? 'Uyandır' : 'Ertele'}
-                        onClick={() => {
-                          if (snooze) void props.onUpdateSnooze(task.projectId, task.id, null);
-                          else setSnoozeMenu(task);
-                        }}
-                      >
-                        <ClockIcon size={17} />
-                      </button>
-                    ) : null}
-                  </div>
-                );
-              })}
-          </div>
+        {groups.attention.length > 0 ? (
+          <Section
+            title={
+              <>
+                <ShieldAlertIcon size={15} /> Seni bekliyor
+              </>
+            }
+            count={groups.attention.length}
+            tone="warn"
+          >
+            <div className="home-attention">{groups.attention.map((r) => renderRow(r, true))}</div>
+          </Section>
+        ) : null}
+
+        {groups.working.length > 0 ? (
+          <Section
+            title={
+              <>
+                <span className="sv-status-dot is-working" /> Çalışıyor
+              </>
+            }
+            count={groups.working.length}
+            tone="accent"
+          >
+            {groups.working.map((r) => renderRow(r))}
+          </Section>
+        ) : null}
+
+        {groups.open.length > 0 ? (
+          <Section
+            title={
+              groups.attention.length > 0 || groups.working.length > 0
+                ? 'Diğer sohbetler'
+                : 'Sohbetler'
+            }
+          >
+            {groups.open.map((r) => renderRow(r))}
+          </Section>
+        ) : null}
+
+        {groups.snoozed.length > 0 ? (
+          <CollapsibleSection
+            icon={<ClockIcon size={14} />}
+            label="Ertelenenler"
+            count={groups.snoozed.length}
+            open={snoozedOpen}
+            onToggle={() => setSnoozedOpen((v) => !v)}
+          >
+            {groups.snoozed.map((r) => renderRow(r))}
+          </CollapsibleSection>
+        ) : null}
+
+        {groups.closed.length > 0 ? (
+          <CollapsibleSection
+            icon={<CheckIcon size={14} />}
+            label="Tamamlananlar"
+            count={groups.closed.length}
+            open={closedOpen}
+            onToggle={() => setClosedOpen((v) => !v)}
+          >
+            {groups.closed.map((r) => renderRow(r))}
+          </CollapsibleSection>
         ) : null}
       </div>
-      {snoozeMenu ? (
+
+      <div className="tk-dock">
+        <Button
+          variant="primary"
+          size="lg"
+          block
+          leading={<SparklesIcon size={18} />}
+          onClick={() => {
+            triggerHaptic('medium');
+            props.onQuickStartChat(props.projectId);
+          }}
+        >
+          {isFree ? 'Yeni serbest sohbet' : 'Bu projede yeni sohbet'}
+        </Button>
+      </div>
+
+      {actionsFor ? (
         <TaskSnoozeSheet
-          title={snoozeMenu.name}
-          error={props.snoozeError}
-          onSelect={(durationMs) =>
-            props.onUpdateSnooze(props.projectId, snoozeMenu.id, durationMs)
+          title={actionsFor.task.name}
+          subtitle={
+            actionsFor.providers.length > 0
+              ? actionsFor.providers.map((id) => providerDisplayName(id)).join(', ')
+              : undefined
           }
-          onClose={() => setSnoozeMenu(null)}
-        />
+          error={props.snoozeError}
+          snoozedUntil={actionsFor.snoozedUntil}
+          onWake={() => props.onUpdateSnooze(actionsFor.task.projectId, actionsFor.task.id, null)}
+          onSelect={(durationMs) =>
+            props.onUpdateSnooze(actionsFor.task.projectId, actionsFor.task.id, durationMs)
+          }
+          onClose={() => setActionsFor(null)}
+        >
+          <div className="sv-list tk-sheet-actions">
+            <Row
+              leading={<MessageSquareIcon size={20} />}
+              title={actionsFor.chatConvs.length > 1 ? 'Sohbetleri göster' : 'Sohbeti aç'}
+              subtitle={
+                actionsFor.convs.length > 1 ? `${actionsFor.convs.length} sohbet` : undefined
+              }
+              onClick={() => {
+                const row = actionsFor;
+                setActionsFor(null);
+                openTask(row);
+              }}
+            />
+          </div>
+        </TaskSnoozeSheet>
       ) : null}
     </main>
+  );
+}
+
+function CollapsibleSection(props: {
+  icon: ReactNode;
+  label: string;
+  count: number;
+  open: boolean;
+  onToggle: () => void;
+  children: ReactNode;
+}) {
+  return (
+    <Section
+      title={
+        <button
+          type="button"
+          className="home-snoozed-toggle"
+          aria-expanded={props.open}
+          onClick={props.onToggle}
+        >
+          {props.icon} {props.label}
+          <span className="sv-section-count">{props.count}</span>
+          <ChevronDownIcon size={14} className={props.open ? 'is-flipped' : ''} />
+        </button>
+      }
+    >
+      {props.open ? props.children : null}
+    </Section>
+  );
+}
+
+function TaskRow(props: {
+  row: TaskRowModel;
+  attention: boolean;
+  onOpen: () => void;
+  onActions: () => void;
+}) {
+  const { row } = props;
+  const statusLabel = row.snoozedUntil
+    ? 'Ertelendi'
+    : (inboxStatusLabel(row.status) ?? (row.closed ? 'Tamamlandı' : null));
+  const tone = row.snoozedUntil ? '' : STATUS_TONE[row.status];
+  const primary = row.providers[0];
+  const extra = row.providers[1];
+  const additions = row.stat?.additions ?? 0;
+  const deletions = row.stat?.deletions ?? 0;
+  return (
+    <Row
+      className={`home-row tk-row${props.attention ? ' is-attention' : ''}${tone ? ` is-${tone}` : ''}${
+        row.closed ? ' is-closed' : ''
+      }`}
+      ariaLabel={`${row.task.name}${statusLabel ? `, ${statusLabel}` : ''}`}
+      onClick={props.onOpen}
+      onLongPress={props.onActions}
+      leading={
+        <span className="home-avatar">
+          {primary ? (
+            <ProviderAvatar providerId={primary} />
+          ) : (
+            <span className="tk-tile">
+              <GitBranchIcon size={18} />
+            </span>
+          )}
+          {extra ? (
+            <span className="home-avatar-extra">
+              <ProviderAvatar providerId={extra} size="sm" />
+            </span>
+          ) : null}
+        </span>
+      }
+      title={
+        <>
+          {row.task.pinned ? <PinIcon size={12} className="home-pin" /> : null}
+          {row.task.name}
+        </>
+      }
+      subtitle={
+        <>
+          {statusLabel ? (
+            <span className={`home-status is-${tone}`}>
+              {row.status === 'working' && !row.snoozedUntil ? (
+                <span className="sv-status-dot is-working" />
+              ) : null}
+              {statusLabel}
+            </span>
+          ) : null}
+          {statusLabel && (row.convs.length > 1 || additions || deletions) ? (
+            <span className="home-sep">·</span>
+          ) : null}
+          {row.convs.length > 1 ? (
+            <span className="home-count">{row.convs.length} sohbet</span>
+          ) : null}
+          {additions || deletions ? (
+            <span className="tk-diff">
+              {additions ? <span className="is-add">+{additions}</span> : null}
+              {deletions ? <span className="is-del">−{deletions}</span> : null}
+            </span>
+          ) : null}
+          {!statusLabel && row.convs.length <= 1 && !additions && !deletions ? (
+            <span className="home-place">
+              {row.convs[0] ? providerDisplayName(row.convs[0].providerId) : 'Sohbet yok'}
+            </span>
+          ) : null}
+        </>
+      }
+      trailing={
+        <>
+          <span className="home-time">{compactTime(row.lastAt)}</span>
+          {row.status === 'unread' ? <span className="sv-status-dot is-unread" /> : null}
+          {props.attention ? <span className="home-open-cta">Aç</span> : null}
+        </>
+      }
+    />
   );
 }
 
@@ -280,13 +499,14 @@ export function ConversationsScreen(props: {
   taskName: string;
   sessions: Record<string, SessionSummaryView>;
   agentNames: Record<string, string>;
-  onOpenMenu: () => void;
+  onOpenMenu?: () => void;
   push: (route: Route) => void;
   back: () => void;
 }) {
   const [adding, setAdding] = useState(false);
   const [creatingProvider, setCreatingProvider] = useState<string | null>(null);
   const [createErr, setCreateErr] = useState<string | null>(null);
+  const { scrolled, onScroll } = useScrolled();
 
   const list = useQuery<ConversationView[]>(
     props.manager,
@@ -341,166 +561,155 @@ export function ConversationsScreen(props: {
     }
   }
 
+  const sorted = useMemo(
+    () =>
+      (list.data ?? [])
+        .map((conversation) => ({
+          conversation,
+          status: conversationStatus(conversation, props.sessions[conversation.id]),
+          lastAt: parseTime(conversation.lastInteractedAt),
+        }))
+        .sort(
+          (a, b) =>
+            Number(b.conversation.chatCapable) - Number(a.conversation.chatCapable) ||
+            STATUS_RANK[b.status] - STATUS_RANK[a.status] ||
+            b.lastAt - a.lastAt
+        ),
+    [list.data, props.sessions]
+  );
+
+  const isFree = isFreeChatProjectId(props.projectId);
+
   return (
-    <main className="screen">
-      <WorkbenchHeader
-        title={props.taskName}
-        subtitle={props.projectName ? `${props.projectName} · Sohbetler` : 'Sohbetler'}
+    <main className="sv-screen tk-screen">
+      <TopBar
         onBack={props.back}
-        trailing={
-          <button
-            type="button"
-            className="btn btn-primary btn-sm"
-            onClick={() => {
-              triggerHaptic('light');
-              setCreateErr(null);
-              setAdding(true);
-            }}
-          >
-            <PlusIcon size={14} />
-            <span>Yeni sohbet</span>
-          </button>
-        }
+        scrolled={scrolled}
+        title={props.taskName}
+        subtitle={isFree ? 'Serbest sohbet' : props.projectName}
       />
-      <div className="screen-body">
+      <div className="sv-scroll tk-scroll" onScroll={onScroll}>
         <ErrorNote message={list.error} />
         {list.loading && !list.data ? <Loading label="Sohbetler yükleniyor…" /> : null}
         {list.data?.length === 0 ? (
-          <Empty icon={<MessageSquareIcon size={28} />} title="Sohbet yok">
-            Bu görevde henüz sohbet başlatılmamış. Sağ üstteki düğmeyle yeni sohbet açabilirsin.
-          </Empty>
+          <EmptyState icon={<MessageSquareIcon size={32} />} title="Sohbet yok">
+            Bu görevde henüz sohbet yok. Aşağıdan bir ajanla yeni sohbet aç.
+          </EmptyState>
         ) : null}
-        {list.data && list.data.length > 0 ? (
-          <div className="chat-card-list">
-            {list.data
-              .slice()
-              .sort((a, b) => {
-                const aActive =
-                  isConversationWorking(a, props.sessions[a.id]) ||
-                  isConversationAwaitingPermission(a, props.sessions[a.id])
-                    ? 1
-                    : 0;
-                const bActive =
-                  isConversationWorking(b, props.sessions[b.id]) ||
-                  isConversationAwaitingPermission(b, props.sessions[b.id])
-                    ? 1
-                    : 0;
-                return bActive - aActive;
-              })
-              .map((conversation) => {
-                const live = props.sessions[conversation.id];
-                const isWorking = isConversationWorking(conversation, live);
-                const needsPerm = isConversationAwaitingPermission(conversation, live);
+        {sorted.length > 0 ? (
+          <Section title="Bu görevdeki sohbetler" count={sorted.length}>
+            {sorted.map(({ conversation, status, lastAt }) => {
+              const tone = STATUS_TONE[status];
+              const statusLabel = inboxStatusLabel(status);
+              const provider = providerDisplayName(conversation.providerId, props.agentNames);
+              if (!conversation.chatCapable) {
                 return (
-                  <button
+                  <Row
                     key={conversation.id}
-                    type="button"
-                    className={`chat-item-card ${needsPerm ? 'is-alert' : isWorking ? 'is-live' : ''}`}
-                    disabled={!conversation.chatCapable}
-                    onClick={() => {
-                      triggerHaptic('light');
-                      props.push({
-                        name: 'chat',
-                        conversationId: conversation.id,
-                        title: conversation.title,
-                        providerId: conversation.providerId,
-                        projectId: props.projectId,
-                        projectName: props.projectName,
-                        taskId: props.taskId,
-                        taskName: props.taskName,
-                      });
-                    }}
-                  >
-                    {conversation.chatCapable ? (
-                      <div className="chat-avatar-wrap">
-                        <ProviderAvatar
-                          providerId={conversation.providerId}
-                          size="md"
-                          names={props.agentNames}
-                        />
-                        {needsPerm ? (
-                          <span className="avatar-status-badge is-warn" />
-                        ) : isWorking ? (
-                          <span className="avatar-status-badge is-working" />
-                        ) : null}
-                      </div>
-                    ) : (
-                      <span className="project-icon-tile">
-                        <TerminalIcon size={16} />
+                    className="home-row tk-row is-closed"
+                    leading={
+                      <span className="tk-tile">
+                        <TerminalIcon size={18} />
                       </span>
-                    )}
-                    <div className="chat-item-main">
-                      <span className="chat-item-title">{conversation.title}</span>
-                      {conversation.chatCapable ? (
-                        <div className="chat-item-meta">
-                          <span className="agent-sub-label">
-                            {providerDisplayName(conversation.providerId, props.agentNames)}
-                          </span>
-                          {isWorking ? (
-                            <span className="text-accent small">Çalışıyor</span>
-                          ) : conversation.lastInteractedAt ? (
-                            <span className="meta-time">
-                              {shortTime(conversation.lastInteractedAt)}
-                            </span>
-                          ) : null}
-                        </div>
-                      ) : (
-                        <span className="row-sub">Terminal oturumu · yalnızca masaüstünde</span>
-                      )}
-                    </div>
-                    {conversation.chatCapable ? (
-                      <ChevronRightIcon size={16} className="row-chevron" />
-                    ) : null}
-                  </button>
+                    }
+                    title={conversation.title}
+                    subtitle="Terminal oturumu · yalnızca masaüstünde"
+                  />
                 );
-              })}
-          </div>
+              }
+              return (
+                <Row
+                  key={conversation.id}
+                  className={`home-row tk-row${tone ? ` is-${tone}` : ''}`}
+                  ariaLabel={`${conversation.title}, ${provider}${statusLabel ? `, ${statusLabel}` : ''}`}
+                  onClick={() =>
+                    props.push({
+                      name: 'chat',
+                      conversationId: conversation.id,
+                      title: conversation.title,
+                      providerId: conversation.providerId,
+                      projectId: props.projectId,
+                      projectName: props.projectName,
+                      taskId: props.taskId,
+                      taskName: props.taskName,
+                    })
+                  }
+                  leading={
+                    <span className="home-avatar">
+                      <ProviderAvatar
+                        providerId={conversation.providerId}
+                        names={props.agentNames}
+                      />
+                    </span>
+                  }
+                  title={conversation.title}
+                  subtitle={
+                    <>
+                      {statusLabel ? (
+                        <>
+                          <span className={`home-status is-${tone}`}>
+                            {status === 'working' ? (
+                              <span className="sv-status-dot is-working" />
+                            ) : null}
+                            {statusLabel}
+                          </span>
+                          <span className="home-sep">·</span>
+                        </>
+                      ) : null}
+                      <span className="home-place">{provider}</span>
+                    </>
+                  }
+                  trailing={
+                    <>
+                      <span className="home-time">{compactTime(lastAt)}</span>
+                      {status === 'unread' ? <span className="sv-status-dot is-unread" /> : null}
+                    </>
+                  }
+                />
+              );
+            })}
+          </Section>
         ) : null}
       </div>
 
-      {adding ? (
-        <div className="sheet-layer" role="dialog" aria-modal="true" aria-label="Yeni sohbet ekle">
-          <div className="sheet-backdrop" onClick={() => !creatingProvider && setAdding(false)} />
-          <div className="sheet-panel">
-            <div className="sheet-handle" aria-hidden="true" />
-            <div className="sheet-header">
-              <div className="sheet-title-group">
-                <h2 className="sheet-title">Göreve sohbet ekle</h2>
-                <p className="sheet-subtitle">{props.taskName}</p>
-              </div>
-              <button
-                type="button"
-                className="wb-icon-btn sm"
-                onClick={() => !creatingProvider && setAdding(false)}
-                aria-label="Kapat"
-              >
-                <XIcon size={17} />
-              </button>
-            </div>
-            <div className="sheet-body">
-              <ErrorNote message={createErr} />
-              <div className="agent-grid">
-                {CORE_USAGE_PROVIDERS.map((id) => (
-                  <button
-                    key={id}
-                    type="button"
-                    className="agent-tile"
-                    disabled={Boolean(creatingProvider)}
-                    onClick={() => void addConversation(id)}
-                  >
-                    <ProviderAvatar providerId={id} size="sm" names={props.agentNames} />
-                    <span className="agent-tile-name">
-                      {creatingProvider === id
-                        ? 'Açılıyor…'
-                        : providerDisplayName(id, props.agentNames)}
-                    </span>
-                  </button>
-                ))}
-              </div>
-            </div>
-          </div>
+      <div className="tk-dock">
+        <Button
+          variant="primary"
+          size="lg"
+          block
+          leading={<PlusIcon size={18} />}
+          onClick={() => {
+            setCreateErr(null);
+            setAdding(true);
+          }}
+        >
+          Bu göreve sohbet ekle
+        </Button>
+      </div>
+
+      <Sheet
+        open={adding}
+        onClose={() => {
+          if (!creatingProvider) setAdding(false);
+        }}
+        title="Hangi ajanla?"
+        subtitle={props.taskName}
+      >
+        <ErrorNote message={createErr} />
+        <div className="sv-list tk-agent-list">
+          {CORE_USAGE_PROVIDERS.map((id) => (
+            <Row
+              key={id}
+              leading={<ProviderAvatar providerId={id} names={props.agentNames} />}
+              title={providerDisplayName(id, props.agentNames)}
+              trailing={
+                creatingProvider === id ? <span className="spinner xs" aria-hidden="true" /> : null
+              }
+              onClick={creatingProvider ? undefined : () => void addConversation(id)}
+            />
+          ))}
         </div>
-      ) : null}
+      </Sheet>
     </main>
   );
 }

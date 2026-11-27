@@ -10,13 +10,7 @@ import {
   type ElicitationRequestView,
 } from '@/core/elicitation-schema';
 import { triggerHaptic } from '@/core/native-bridge';
-import {
-  CheckIcon,
-  ChevronLeftIcon,
-  ChevronRightIcon,
-  ExternalLinkIcon,
-  XIcon,
-} from './icons';
+import { CheckIcon, ChevronLeftIcon, ChevronRightIcon, ExternalLinkIcon, XIcon } from './icons';
 
 function PencilIcon(props: { size?: number }) {
   const size = props.size ?? 13;
@@ -69,11 +63,7 @@ export interface ElicitationFormCardProps {
   ) => Promise<void> | void;
 }
 
-export function ElicitationFormCard({
-  request,
-  queueCount,
-  onResolve,
-}: ElicitationFormCardProps) {
+export function ElicitationFormCard({ request, queueCount, onResolve }: ElicitationFormCardProps) {
   const fields = useMemo(() => parseElicitationFields(request), [request]);
   const [draft, setDraft] = useState<ElicitationDraft>(() => initialElicitationDraft(fields));
   const [stepIndex, setStepIndex] = useState(0);
@@ -184,9 +174,7 @@ export function ElicitationFormCard({
       if (submittingRef.current) return;
       const target = e.target as HTMLElement | null;
       const isTyping =
-        target?.tagName === 'INPUT' ||
-        target?.tagName === 'TEXTAREA' ||
-        target?.isContentEditable;
+        target?.tagName === 'INPUT' || target?.tagName === 'TEXTAREA' || target?.isContentEditable;
 
       if (e.key === 'Escape') {
         e.preventDefault();
@@ -231,54 +219,48 @@ export function ElicitationFormCard({
 
   if (request.mode === 'url') {
     return (
-      <section className="elicit-card" role="dialog" aria-label="Ajan sorusu">
-        <div className="elicit-head">
-          <div className="elicit-head-text">
-            <p className="elicit-prompt">
+      <section className="cv-ask-card" role="dialog" aria-label="Ajan sorusu">
+        <div className="cv-ask-head">
+          <div className="cv-ask-head-text">
+            <span className="cv-ask-header-kicker">Bağlantı gerekiyor</span>
+            <p className="cv-ask-prompt">
               {request.message || 'Devam etmek için aşağıdaki bağlantıyı açın.'}
             </p>
           </div>
-          <div className="elicit-head-controls">
-            {queueCount > 1 ? (
-              <span className="elicit-queue-badge mono">1/{queueCount}</span>
-            ) : null}
+          <div className="cv-ask-head-controls">
+            {queueCount > 1 ? <span className="cv-ask-queue-badge">1/{queueCount}</span> : null}
             <button
               type="button"
-              className="elicit-icon-btn"
+              className="cv-ask-icon-btn"
               disabled={submitting}
               onClick={() => void runResolve('cancel')}
               aria-label="Kapat"
             >
-              <XIcon size={15} />
+              <XIcon size={18} />
             </button>
           </div>
         </div>
         {request.url ? (
-          <div className="elicit-body">
-            <a
-              href={request.url}
-              target="_blank"
-              rel="noreferrer"
-              className="elicit-url-link"
-            >
+          <div className="cv-ask-body">
+            <a href={request.url} target="_blank" rel="noreferrer" className="cv-ask-url-link">
               <ExternalLinkIcon size={14} />
-              <span className="elicit-url-text">{request.url}</span>
+              <span className="cv-ask-url-text">{request.url}</span>
             </a>
           </div>
         ) : null}
-        <div className="elicit-foot">
+        <div className="cv-ask-foot">
           <button
             type="button"
-            className="elicit-skip-btn"
+            className="cv-ask-skip-btn"
             disabled={submitting}
             onClick={() => void runResolve('decline')}
           >
             Atla
           </button>
-          <div className="elicit-foot-right">
+          <div className="cv-ask-foot-right">
             <button
               type="button"
-              className="elicit-primary-btn"
+              className="cv-ask-primary-btn"
               disabled={submitting}
               onClick={() => void runResolve('accept', {})}
             >
@@ -293,76 +275,88 @@ export function ElicitationFormCard({
   const singleCustomTyped =
     currentField?.kind === 'single-select' &&
     Boolean(
-      currentField.customFieldKey &&
-        (draft.customText[currentField.customFieldKey] ?? '').trim()
+      currentField.customFieldKey && (draft.customText[currentField.customFieldKey] ?? '').trim()
     );
   const showConfirmButton = currentField?.kind !== 'single-select' || singleCustomTyped;
 
+  // Tek soruluk formda alan yalnızca kısa bir başlık taşıyorsa (ör. "Pazar yeri"), asıl soru
+  // `request.message` içindedir: uzun olan ana metin, kısa olan üst etiket olur.
+  const requestMessage = request.message?.trim() ?? '';
+  let kicker = currentField?.header ?? null;
+  let promptText = currentField ? currentField.prompt : request.message;
+  if (
+    currentField &&
+    !kicker &&
+    fields.length === 1 &&
+    requestMessage &&
+    requestMessage !== currentField.prompt
+  ) {
+    const longer = requestMessage.length > currentField.prompt.length;
+    kicker = longer ? currentField.prompt : requestMessage;
+    promptText = longer ? requestMessage : currentField.prompt;
+  }
+
   return (
     <section
-      className={`elicit-card ${submitting ? 'is-submitting' : ''}`}
+      className={`cv-ask-card ${submitting ? 'is-submitting' : ''}`}
       role="dialog"
       aria-label="Ajan sorusu"
     >
-      <div className="elicit-head">
-        <div className="elicit-head-text">
-          {currentField?.header ? (
-            <span className="elicit-header-kicker">{currentField.header}</span>
-          ) : null}
-          <p className="elicit-prompt">
-            {currentField ? currentField.prompt : request.message}
+      <div className="cv-ask-head">
+        <div className="cv-ask-head-text">
+          <span className="cv-ask-header-kicker">{kicker ?? 'Ajan soruyor'}</span>
+          <p className="cv-ask-prompt">
+            {promptText}
             {currentField?.kind === 'multi-select' ? (
-              <span className="elicit-multi-hint"> (birden fazla seçebilirsin)</span>
+              <span className="cv-ask-multi-hint"> (birden fazla seçebilirsin)</span>
             ) : null}
           </p>
         </div>
 
-        <div className="elicit-head-controls">
+        <div className="cv-ask-head-controls">
           {totalSteps > 1 ? (
-            <div className="elicit-stepper" aria-label="Soru adımı">
+            <div className="cv-ask-stepper" aria-label="Soru adımı">
               <button
                 type="button"
-                className="elicit-step-btn"
+                className="cv-ask-step-btn"
                 disabled={submitting || clampedStep === 0}
                 onClick={() => setStepIndex((i) => Math.max(0, i - 1))}
                 aria-label="Önceki soru"
               >
-                <ChevronLeftIcon size={14} />
+                <ChevronLeftIcon size={18} />
               </button>
-              <span className="elicit-step-count mono">
+              <span className="cv-ask-step-count">
                 {clampedStep + 1} / {totalSteps}
               </span>
               <button
                 type="button"
-                className="elicit-step-btn"
+                className="cv-ask-step-btn"
                 disabled={submitting || isLastStep}
                 onClick={() => setStepIndex((i) => Math.min(totalSteps - 1, i + 1))}
                 aria-label="Sonraki soru"
               >
-                <ChevronRightIcon size={14} />
+                <ChevronRightIcon size={18} />
               </button>
             </div>
           ) : null}
-          {queueCount > 1 ? (
-            <span className="elicit-queue-badge mono">1/{queueCount}</span>
-          ) : null}
+          {queueCount > 1 ? <span className="cv-ask-queue-badge">1/{queueCount}</span> : null}
           <button
             type="button"
-            className="elicit-icon-btn"
+            className="cv-ask-icon-btn"
             disabled={submitting}
             onClick={() => void runResolve('cancel')}
             aria-label="İptal et"
             title="İptal et"
           >
-            <XIcon size={15} />
+            <XIcon size={18} />
           </button>
         </div>
       </div>
 
       {currentField ? (
-        <div className="elicit-body">
+        <div className="cv-ask-body">
           {currentField.kind === 'single-select' ? (
-            <div className="elicit-options">
+            <div className="cv-ask-options">
               {currentField.options.map((option, optIdx) => {
                 const selected = draft.values[currentField.key] === option.value;
                 return (
@@ -372,22 +366,26 @@ export function ElicitationFormCard({
                     disabled={submitting}
                     aria-pressed={selected}
                     onClick={() =>
-                      setSingleAndAdvance(currentField.key, option.value, currentField.customFieldKey)
+                      setSingleAndAdvance(
+                        currentField.key,
+                        option.value,
+                        currentField.customFieldKey
+                      )
                     }
-                    className={`elicit-option ${selected ? 'is-selected' : ''}`}
+                    className={`cv-ask-option ${selected ? 'is-selected' : ''}`}
                   >
-                    <span className={`elicit-index-badge ${selected ? 'is-selected' : ''}`}>
-                      {selected ? <CheckIcon size={12} /> : optIdx + 1}
+                    <span className={`cv-ask-index-badge ${selected ? 'is-selected' : ''}`}>
+                      {selected ? <CheckIcon size={14} /> : optIdx + 1}
                     </span>
-                    <span className="elicit-option-copy">
-                      <span className="elicit-option-title">
+                    <span className="cv-ask-option-copy">
+                      <span className="cv-ask-option-title">
                         <span>{option.label}</span>
                         {option.recommended ? (
-                          <span className="elicit-rec-pill">Önerilen</span>
+                          <span className="cv-ask-rec-pill">Önerilen</span>
                         ) : null}
                       </span>
                       {option.description ? (
-                        <span className="elicit-option-desc">{option.description}</span>
+                        <span className="cv-ask-option-desc">{option.description}</span>
                       ) : null}
                     </span>
                   </button>
@@ -396,7 +394,7 @@ export function ElicitationFormCard({
 
               {currentField.customFieldKey ? (
                 <div
-                  className={`elicit-custom-row ${
+                  className={`cv-ask-custom-row ${
                     (draft.customText[currentField.customFieldKey] ?? '').trim()
                       ? 'is-selected'
                       : ''
@@ -404,7 +402,7 @@ export function ElicitationFormCard({
                   onClick={() => customInputRef.current?.focus()}
                 >
                   <span
-                    className={`elicit-index-badge ${
+                    className={`cv-ask-index-badge ${
                       (draft.customText[currentField.customFieldKey] ?? '').trim()
                         ? 'is-selected'
                         : ''
@@ -416,7 +414,7 @@ export function ElicitationFormCard({
                     ref={customInputRef}
                     type="text"
                     disabled={submitting}
-                    className="elicit-custom-input"
+                    className="cv-ask-custom-input"
                     value={draft.customText[currentField.customFieldKey] ?? ''}
                     onChange={(e) =>
                       setCustom(currentField.customFieldKey!, e.target.value, currentField.key)
@@ -435,7 +433,7 @@ export function ElicitationFormCard({
           ) : null}
 
           {currentField.kind === 'multi-select' ? (
-            <div className="elicit-options">
+            <div className="cv-ask-options">
               {currentField.options.map((option) => {
                 const selectedArr = Array.isArray(draft.values[currentField.key])
                   ? (draft.values[currentField.key] as string[])
@@ -449,20 +447,20 @@ export function ElicitationFormCard({
                     aria-checked={checked}
                     disabled={submitting}
                     onClick={() => toggleMulti(currentField.key, option.value)}
-                    className={`elicit-option ${checked ? 'is-selected' : ''}`}
+                    className={`cv-ask-option ${checked ? 'is-selected' : ''}`}
                   >
-                    <span className={`elicit-checkbox ${checked ? 'is-checked' : ''}`}>
-                      {checked ? <CheckIcon size={11} /> : null}
+                    <span className={`cv-ask-checkbox ${checked ? 'is-checked' : ''}`}>
+                      {checked ? <CheckIcon size={13} /> : null}
                     </span>
-                    <span className="elicit-option-copy">
-                      <span className="elicit-option-title">
+                    <span className="cv-ask-option-copy">
+                      <span className="cv-ask-option-title">
                         <span>{option.label}</span>
                         {option.recommended ? (
-                          <span className="elicit-rec-pill">Önerilen</span>
+                          <span className="cv-ask-rec-pill">Önerilen</span>
                         ) : null}
                       </span>
                       {option.description ? (
-                        <span className="elicit-option-desc">{option.description}</span>
+                        <span className="cv-ask-option-desc">{option.description}</span>
                       ) : null}
                     </span>
                   </button>
@@ -471,7 +469,7 @@ export function ElicitationFormCard({
 
               {currentField.customFieldKey ? (
                 <div
-                  className={`elicit-custom-row ${
+                  className={`cv-ask-custom-row ${
                     (draft.customText[currentField.customFieldKey] ?? '').trim()
                       ? 'is-selected'
                       : ''
@@ -479,7 +477,7 @@ export function ElicitationFormCard({
                   onClick={() => customInputRef.current?.focus()}
                 >
                   <span
-                    className={`elicit-checkbox ${
+                    className={`cv-ask-checkbox ${
                       (draft.customText[currentField.customFieldKey] ?? '').trim()
                         ? 'is-checked'
                         : ''
@@ -491,7 +489,7 @@ export function ElicitationFormCard({
                     ref={customInputRef}
                     type="text"
                     disabled={submitting}
-                    className="elicit-custom-input"
+                    className="cv-ask-custom-input"
                     value={draft.customText[currentField.customFieldKey] ?? ''}
                     onChange={(e) => setCustom(currentField.customFieldKey!, e.target.value)}
                     onKeyDown={(e) => {
@@ -520,16 +518,16 @@ export function ElicitationFormCard({
                   values: { ...prev.values, [currentField.key]: !prev.values[currentField.key] },
                 }));
               }}
-              className={`elicit-option elicit-boolean-row ${
+              className={`cv-ask-option cv-ask-boolean-row ${
                 draft.values[currentField.key] ? 'is-selected' : ''
               }`}
             >
               <span
-                className={`elicit-checkbox ${draft.values[currentField.key] ? 'is-checked' : ''}`}
+                className={`cv-ask-checkbox ${draft.values[currentField.key] ? 'is-checked' : ''}`}
               >
-                {draft.values[currentField.key] ? <CheckIcon size={11} /> : null}
+                {draft.values[currentField.key] ? <CheckIcon size={13} /> : null}
               </span>
-              <span className="elicit-option-title">
+              <span className="cv-ask-option-title">
                 {draft.values[currentField.key] ? 'Evet, onaylıyorum' : 'Hayır'}
               </span>
             </button>
@@ -540,7 +538,7 @@ export function ElicitationFormCard({
               type={currentField.inputType === 'text' ? 'text' : 'number'}
               step={currentField.inputType === 'integer' ? '1' : 'any'}
               disabled={submitting}
-              className="elicit-text-input"
+              className="cv-ask-text-input"
               value={
                 typeof draft.values[currentField.key] === 'string'
                   ? (draft.values[currentField.key] as string)
@@ -564,21 +562,21 @@ export function ElicitationFormCard({
         </div>
       ) : null}
 
-      <div className="elicit-foot">
+      <div className="cv-ask-foot">
         <button
           type="button"
-          className="elicit-skip-btn"
+          className="cv-ask-skip-btn"
           disabled={submitting}
           onClick={() => void runResolve('decline')}
         >
           Atla
         </button>
 
-        <div className="elicit-foot-right">
+        <div className="cv-ask-foot-right">
           {totalSteps > 1 && clampedStep > 0 ? (
             <button
               type="button"
-              className="elicit-secondary-btn"
+              className="cv-ask-secondary-btn"
               disabled={submitting}
               onClick={() => setStepIndex((i) => Math.max(0, i - 1))}
             >
@@ -589,7 +587,7 @@ export function ElicitationFormCard({
             totalSteps > 1 && !isLastStep ? (
               <button
                 type="button"
-                className="elicit-primary-btn"
+                className="cv-ask-primary-btn"
                 disabled={submitting || !currentSatisfied}
                 onClick={() => {
                   triggerHaptic('light');
@@ -602,7 +600,7 @@ export function ElicitationFormCard({
             ) : (
               <button
                 type="button"
-                className="elicit-primary-btn"
+                className="cv-ask-primary-btn"
                 disabled={submitting || !allSatisfied}
                 onClick={handleConfirm}
               >

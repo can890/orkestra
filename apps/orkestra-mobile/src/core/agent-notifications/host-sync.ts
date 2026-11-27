@@ -60,10 +60,14 @@ export function hostsSignature(hosts: readonly NativeNotificationHost[]): string
     .join('\n');
 }
 
-/** `SovraNative.agentNotifyConfigure` girdisi. Kapalıyken bilgisayar listesi gönderilmez. */
+/**
+ * `SovraNative.agentNotifyConfigure` girdisi. Bildirimler ve telefon kontrolü ikisi de kapalıyken
+ * bilgisayar listesi gönderilmez (telefon kontrolü aynı yerel bağlantıyı kullanır).
+ */
 export function buildConfigurePayload(
   prefs: AgentNotificationPrefs,
-  hosts: readonly NativeNotificationHost[] | null
+  hosts: readonly NativeNotificationHost[] | null,
+  phoneControl = false
 ): string {
-  return JSON.stringify(prefs.enabled && hosts ? { prefs, hosts } : { prefs });
+  return JSON.stringify((prefs.enabled || phoneControl) && hosts ? { prefs, hosts } : { prefs });
 }

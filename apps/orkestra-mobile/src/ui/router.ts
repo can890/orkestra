@@ -154,5 +154,18 @@ export function useRouter(scope: string) {
     goBack();
   }, [goBack]);
 
-  return { route, push, replace, back, goBack };
+  /**
+   * Alt sekme geçişi: yığını `[ana ekran, sekme]` olarak sıfırlar. Böylece geri tuşu sekmeler
+   * arasında gezinmez; herhangi bir sekmeden bir geri basış ana ekrana döner.
+   */
+  const navigateTab = useCallback(
+    (next: Route) => {
+      const nextStack = next.name === 'home' ? [HOME] : [HOME, next];
+      setStack(() => nextStack);
+      window.history.replaceState({ route: next, scope }, '');
+    },
+    [scope, setStack]
+  );
+
+  return { route, push, replace, back, goBack, navigateTab };
 }

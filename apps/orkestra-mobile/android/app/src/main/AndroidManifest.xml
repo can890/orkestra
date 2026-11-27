@@ -64,6 +64,25 @@
                 android:value="Keeps a direct encrypted connection to the user's own paired computers to show live coding-agent status and alerts (agent finished, failed, needs approval, asked a question). No cloud push service is used." />
         </service>
 
+        <!--
+          Telefon kontrolü (agents/architecture/phone-control.md): kullanıcı Android Ayarlar →
+          Erişilebilirlik'ten açar. Yalnızca Sovra → Ayarlar → "Telefon kontrolü" açıkken, kullanıcının
+          kendi eşleşmiş bilgisayarındaki ajanların komutlarını (ekran görüntüsü, ekran öğeleri,
+          dokunma, kaydırma, yazma, uygulama açma) yürütür. Olay dinlemez, veri toplamaz.
+        -->
+        <service
+            android:name=".phonecontrol.PhoneControlAccessibilityService"
+            android:exported="true"
+            android:label="@string/phone_control_accessibility_label"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/phone_control_accessibility" />
+        </service>
+
         <!-- Açılışta / güncellemede, kullanıcı arka plan bildirimlerini açık bıraktıysa servisi başlatır. -->
         <receiver
             android:name=".agentnotify.AgentNotifyBootReceiver"
@@ -118,6 +137,17 @@
       FOREGROUND_SERVICE_SPECIAL_USE (ön plan servisi), RECEIVE_BOOT_COMPLETED (açılışta yeniden
       başlatma), ACCESS_NETWORK_STATE (ağ geri gelince hemen yeniden bağlanma).
     -->
+    <!--
+      Telefon kontrolü `open_app` / `list_apps`: Android 11+ paket görünürlüğü yalnızca başlatıcıda
+      görünen uygulamalarla sınırlanır (QUERY_ALL_PACKAGES istenmez).
+    -->
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.LAUNCHER" />
+        </intent>
+    </queries>
+
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.VIBRATE" />

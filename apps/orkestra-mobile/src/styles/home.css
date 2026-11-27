@@ -1,0 +1,342 @@
+/* Sovra Mobil 2.0 — Sohbetler (gelen kutusu) ekranı ve yeni sohbet sayfası. */
+
+.home-screen {
+  position: relative;
+}
+
+/* Üst çubuktaki bilgisayar satırı */
+.home-host-dot {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--sv-faint);
+}
+
+.home-host-dot.is-ok {
+  background: var(--sv-accent-strong);
+}
+
+.home-host-dot.is-warn {
+  background: var(--sv-warn);
+}
+
+.home-host-dot.is-err {
+  background: var(--sv-danger);
+}
+
+.home-host-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.home-scroll {
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+  padding-top: 2px;
+  /* Altta yüzen "Ne yaptırmak istersin?" kutusu için boşluk */
+  padding-bottom: 96px;
+}
+
+.home-search {
+  margin-bottom: 12px;
+}
+
+.home-chips {
+  margin-bottom: 14px;
+}
+
+.home-chip-live {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--sv-accent-strong);
+}
+
+.sv-chip.is-selected .home-chip-live {
+  background: var(--sv-accent);
+}
+
+/* Satırlar */
+.home-row {
+  min-height: 66px;
+  margin: 0 -6px;
+  padding: 10px 8px;
+  width: calc(100% + 12px);
+}
+
+.home-avatar {
+  position: relative;
+  display: flex;
+}
+
+.home-avatar > .provider-avatar.is-md {
+  width: 40px;
+  height: 40px;
+  border-radius: 12px;
+}
+
+.home-avatar-extra {
+  position: absolute;
+  right: -5px;
+  bottom: -5px;
+  display: flex;
+  padding: 2px;
+  border-radius: 9px;
+  background: var(--sv-bg);
+}
+
+.home-avatar-extra .provider-avatar.is-sm {
+  width: 20px;
+  height: 20px;
+  border-radius: 7px;
+}
+
+.home-pin {
+  margin-right: 5px;
+  vertical-align: -1px;
+  color: var(--sv-accent-strong);
+}
+
+.home-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 650;
+}
+
+.home-status.is-warn {
+  color: var(--sv-warn);
+}
+
+.home-status.is-danger {
+  color: var(--sv-danger);
+}
+
+.home-status.is-working {
+  color: var(--sv-accent-strong);
+}
+
+.home-status.is-unread {
+  color: var(--sv-info);
+}
+
+.home-sep {
+  color: var(--sv-faint);
+}
+
+.home-place-icon {
+  flex: none;
+  color: var(--sv-faint);
+}
+
+.home-place {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.home-count {
+  flex: none;
+  padding: 0 6px;
+  border-radius: var(--sv-r-full);
+  background: var(--sv-surface-2);
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--sv-text-2);
+}
+
+.home-time {
+  font-variant-numeric: tabular-nums;
+}
+
+.home-row.is-unread .sv-row-title {
+  font-weight: 700;
+}
+
+/* "Seni bekliyor" kartları */
+.home-attention {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.home-row.is-attention {
+  margin: 0;
+  width: 100%;
+  padding: 12px 12px;
+  border: 1px solid var(--sv-warn-line);
+  border-radius: var(--sv-r-lg);
+  background: var(--sv-warn-soft);
+}
+
+.home-row.is-attention.is-danger {
+  border-color: var(--sv-danger-line);
+  background: var(--sv-danger-soft);
+}
+
+.home-row.is-attention:active {
+  background: var(--sv-surface-2);
+}
+
+.home-open-cta {
+  padding: 3px 11px;
+  border-radius: var(--sv-r-full);
+  background: var(--sv-warn);
+  color: #1a1204;
+  font-size: 12.5px;
+  font-weight: 750;
+}
+
+.home-row.is-danger .home-open-cta {
+  background: var(--sv-danger);
+  color: #fff;
+}
+
+.home-row.is-snoozed {
+  opacity: 0.8;
+}
+
+.home-more {
+  margin-top: 12px;
+}
+
+.home-snoozed-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-height: 36px;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+}
+
+.home-snoozed-toggle .is-flipped {
+  transform: rotate(180deg);
+}
+
+/* Alttaki yeni sohbet kutusu */
+.home-compose-dock {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  padding: 18px var(--sv-gutter) 12px;
+  background: linear-gradient(to top, var(--sv-bg) 58%, transparent);
+  pointer-events: none;
+}
+
+.home-compose {
+  pointer-events: auto;
+  width: 100%;
+  height: 54px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 0 7px 0 18px;
+  border: 1px solid var(--sv-line-strong);
+  border-radius: var(--sv-r-full);
+  background: var(--sv-surface-2);
+  box-shadow: var(--sv-shadow-float);
+  color: var(--sv-accent-strong);
+  text-align: left;
+  transition: transform 120ms var(--sv-ease);
+}
+
+.home-compose:active {
+  transform: scale(0.985);
+}
+
+.home-compose-text {
+  flex: 1;
+  min-width: 0;
+  font-size: 15.5px;
+  color: var(--sv-muted);
+}
+
+.home-compose-agent {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 40px;
+  height: 40px;
+  border-radius: 50%;
+  background: var(--sv-surface-3);
+}
+
+/* Satır işlemleri sayfası */
+.home-actions {
+  padding: 0 4px;
+}
+
+.home-actions-label {
+  margin-top: 18px;
+}
+
+.home-snooze-grid {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 8px;
+}
+
+.home-snooze-grid .sv-btn {
+  padding: 0 8px;
+  font-size: 14px;
+}
+
+/* ── Yeni sohbet sayfası ───────────────────────────────────────────────────── */
+
+.new-chat-sheet .sv-sheet-body {
+  padding: 4px 16px 12px;
+}
+
+.new-chat-input {
+  min-height: 96px;
+  max-height: 220px;
+  resize: none;
+  font-size: 16.5px;
+}
+
+.new-chat-label {
+  margin-top: 16px;
+}
+
+.new-chat-chips .provider-avatar.is-sm {
+  width: 22px;
+  height: 22px;
+  margin-left: -6px;
+  border-radius: 7px;
+}
+
+.new-chat-quota {
+  font-size: 12px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+.new-chat-quota.is-ok {
+  color: var(--sv-accent-strong);
+}
+
+.new-chat-quota.is-warn {
+  color: var(--sv-warn);
+}
+
+.new-chat-quota.is-danger {
+  color: var(--sv-danger);
+}
+
+.sv-chip.is-selected .new-chat-quota {
+  color: inherit;
+  opacity: 0.75;
+}
+
+.new-chat-hint {
+  margin: 12px 4px 0;
+  font-size: 13px;
+  color: var(--sv-muted);
+}

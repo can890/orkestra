@@ -7,13 +7,24 @@ import { isValidAddress } from '@/core/pairing';
 import type { PairingRecord } from '@/core/pairing-store';
 import { getThemeMode, setThemeMode, subscribeTheme, type ThemeMode } from '@/core/theme';
 import { AgentNotificationsSection } from '../AgentNotificationsSection';
-import { ConnectionPill, ErrorNote, SovraMark, WorkbenchHeader } from '../components';
+import { ErrorNote, SovraMark } from '../components';
 import { useConnectionStatus } from '../hooks';
-import { CheckIcon, GlobeIcon, LaptopIcon, PlusIcon, RefreshIcon, ServerIcon } from '../icons';
+import {
+  CheckIcon,
+  GlobeIcon,
+  LaptopIcon,
+  PlusIcon,
+  RefreshIcon,
+  ServerIcon,
+  XIcon,
+} from '../icons';
+import { Button, Chip, Row, Section, Sheet, TopBar, useScrolled } from '../kit';
+import { PhoneControlSection } from '../PhoneControlSection';
 
 declare const __APP_VERSION__: string;
 
-const APP_VERSION = typeof __APP_VERSION__ === 'string' && __APP_VERSION__ ? __APP_VERSION__ : '1.2.88';
+const APP_VERSION =
+  typeof __APP_VERSION__ === 'string' && __APP_VERSION__ ? __APP_VERSION__ : '1.2.88';
 
 const THEME_OPTIONS: readonly { id: ThemeMode; label: string }[] = [
   { id: 'dark', label: 'Koyu' },
@@ -28,34 +39,47 @@ function formatEndpoint(address: string, port: number): string {
   return `${address}:${port}`;
 }
 
+function hostEndpoint(host: PairingRecord): string {
+  const tunnel = host.addresses.find((a) => a.startsWith('wss://'));
+  return tunnel ? tunnel.replace(/^wss:\/\//, '') : `${host.addresses[0] ?? 'yerel'}:${host.port}`;
+}
+
 export function SettingsScreen(props: {
   session: AppSession;
   record: PairingRecord;
   hosts: PairingRecord[];
   manager: ConnectionManager;
   onAddHost: () => void;
-  onOpenMenu: () => void;
+  /** Eski kenar çubuğu menüsü; artık çizilmez. */
+  onOpenMenu?: () => void;
 }) {
   const status = useConnectionStatus(props.manager);
   const theme = useSyncExternalStore(subscribeTheme, getThemeMode, getThemeMode);
-  const [confirming, setConfirming] = useState(false);
+  const { scrolled, onScroll } = useScrolled();
+  const [unpairOpen, setUnpairOpen] = useState(false);
+  const [addrOpen, setAddrOpen] = useState(false);
   const [customAddr, setCustomAddr] = useState('');
   const [addrError, setAddrError] = useState<string | null>(null);
+  const [addrBusy, setAddrBusy] = useState(false);
   const [addrSaved, setAddrSaved] = useState(false);
 
-  const hasTunnel = props.record.addresses.some((a) => a.startsWith('wss://'));
   const hasDiscovery = Boolean(props.record.discoveryUrl ?? DEFAULT_DISCOVERY_URL);
+  const statusTone = status.kind === 'connected' ? 'ok' : status.kind === 'failed' ? 'err' : 'warn';
+  const activeName = props.record.hostName || 'Adsız bilgisayar';
 
   async function handleAddAddress(): Promise<void> {
     const trimmed = customAddr.trim();
     if (!isValidAddress(trimmed)) {
-      setAddrError('Geçerli bir IP, alan adı ya da wss:// tünel adresi girin.');
+      setAddrError('Geçerli bir IP, alan adı ya da wss:// tünel adresi gir.');
       return;
     }
     setAddrError(null);
+    setAddrBusy(true);
     const ok = await props.session.addAddress(props.record.hostId, trimmed);
+    setAddrBusy(false);
     if (ok) {
       setCustomAddr('');
+      setAddrOpen(false);
       setAddrSaved(true);
       setTimeout(() => setAddrSaved(false), 2500);
     } else {
@@ -64,226 +88,227 @@ export function SettingsScreen(props: {
   }
 
   return (
-    <main className="screen">
-      <WorkbenchHeader
-        title="Ayarlar"
-        subtitle={`Sovra v${APP_VERSION}`}
-        onMenu={props.onOpenMenu}
-      />
+    <main className="sv-screen set-screen">
+      <TopBar large scrolled={scrolled} title="Ayarlar" />
 
-      <div className="screen-body with-dock">
-        <section className="brand-identity-card">
-          <div className="brand-identity-left">
-            <SovraMark size={42} />
-            <div className="brand-identity-meta">
-              <div className="brand-identity-name-row">
-                <strong className="brand-identity-name">Sovra</strong>
-                <span className="plan-pill">v{APP_VERSION}</span>
-              </div>
-              <span className="brand-identity-sub">
-                {props.record.hostName || 'Bilgisayar'} ·{' '}
-                {hasTunnel || hasDiscovery ? 'Her yerden (LAN + Tünel)' : 'Yerel ağ'}
-              </span>
-            </div>
-          </div>
-          <ConnectionPill
-            status={status}
-            hostName={status.kind === 'connected' ? 'Çevrimiçi' : undefined}
-          />
-        </section>
-
-        {/* Bilgisayarlar (Mac / Huawei) & Otomatik Failover */}
-        <section className="wb-section">
-          <div className="wb-section-head">
-            <span className="wb-section-title">
-              <ServerIcon size={13} />
-              <span>Bilgisayarlar</span>
-            </span>
-            <button type="button" className="section-link" onClick={props.onAddHost}>
-              + Bilgisayar ekle
-            </button>
-          </div>
-          <div className="panel-card host-list-card">
-            <div className="host-list">
-              {props.hosts.map((host) => {
-                const isActive = host.hostId === props.record.hostId;
-                const tunnel = host.addresses.find((a) => a.startsWith('wss://'));
-                return (
-                  <button
-                    key={host.hostId}
-                    type="button"
-                    className={`host-row ${isActive ? 'is-active' : ''}`}
-                    onClick={() => void props.session.switchHost(host.hostId)}
-                  >
-                    <span className="host-row-icon">
-                      <LaptopIcon size={16} />
+      <div className="sv-scroll set-scroll" onScroll={onScroll}>
+        <Section title="Bilgisayarlar" className="set-section">
+          <div className="sv-list">
+            {props.hosts.map((host) => {
+              const isActive = host.hostId === props.record.hostId;
+              return (
+                <Row
+                  key={host.hostId}
+                  className={`set-host${isActive ? ' is-active' : ''}`}
+                  ariaLabel={`${host.hostName || 'Adsız bilgisayar'}${isActive ? ', etkin' : ', geçmek için dokun'}`}
+                  onClick={() => {
+                    if (isActive) props.session.refresh();
+                    else void props.session.switchHost(host.hostId);
+                  }}
+                  leading={
+                    <span className={`set-tile${isActive ? ' is-active' : ''}`}>
+                      <LaptopIcon size={19} />
                     </span>
-                    <span className="host-row-main">
-                      <span className="host-row-name">{host.hostName || 'Adsız bilgisayar'}</span>
-                      <span className="host-row-sub mono">
-                        {tunnel
-                          ? tunnel.replace(/^wss:\/\//, '')
-                          : `${host.addresses[0]}:${host.port}`}
-                      </span>
-                    </span>
-                    {isActive ? (
-                      <span className="host-active-badge">
-                        <CheckIcon size={12} />
-                        <span>Aktif</span>
+                  }
+                  title={host.hostName || 'Adsız bilgisayar'}
+                  subtitle={
+                    isActive ? (
+                      <>
+                        <span className={`set-dot is-${statusTone}`} aria-hidden="true" />
+                        <span className="set-ellipsis">
+                          {status.kind === 'connected' ? 'Bağlı' : describeStatus(status)}
+                        </span>
+                      </>
+                    ) : (
+                      <span className="set-ellipsis mono">{hostEndpoint(host)}</span>
+                    )
+                  }
+                  trailing={
+                    isActive ? (
+                      <span className="set-check" aria-hidden="true">
+                        <CheckIcon size={18} />
                       </span>
                     ) : (
-                      <span className="host-switch-label">Geç</span>
-                    )}
-                  </button>
-                );
-              })}
-            </div>
-            <p className="muted-note">
-              {props.hosts.length > 1
-                ? 'Otomatik geçiş (failover) açık: aktif bilgisayar kapalıysa telefon diğer açık bilgisayara otomatik bağlanır.'
-                : 'Mac ve Huawei’yi birlikte eklediğinizde biri kapalıysa telefon otomatik olarak açık olana geçer.'}
-            </p>
-            <button type="button" className="btn btn-secondary full" onClick={props.onAddHost}>
-              <PlusIcon size={15} />
-              <span>Yeni bilgisayar ekle (Mac / Huawei)</span>
-            </button>
-          </div>
-        </section>
-
-        {/* Aktif Bağlantı & İnternet Tüneli */}
-        <section className="wb-section">
-          <div className="wb-section-head">
-            <span className="wb-section-title">
-              <GlobeIcon size={13} />
-              <span>Uzak bağlantı ve tünel</span>
-            </span>
-          </div>
-          <div className="panel-card settings-list">
-            <div className="settings-row">
-              <span className="settings-key">Aktif bilgisayar</span>
-              <span className="settings-val">{props.record.hostName || 'Adsız bilgisayar'}</span>
-            </div>
-            <div className="settings-row">
-              <span className="settings-key">Durum</span>
-              <ConnectionPill status={status} hostName={describeStatus(status)} />
-            </div>
-            <div className="settings-row">
-              <span className="settings-key">Otomatik tünel keşfi</span>
-              <span className="settings-val text-accent">
-                {hasDiscovery ? 'Etkin (5G / dış ağ)' : 'Kapalı'}
-              </span>
-            </div>
-            <div className="settings-row">
-              <span className="settings-key">Uç noktalar</span>
-              <span className="settings-val mono small">
-                {props.record.addresses
-                  .map((address) => formatEndpoint(address, props.record.port))
-                  .join(', ')}
-              </span>
-            </div>
-            <div className="settings-action-row settings-tunnel-form">
-              <div className="btn-row">
-                <input
-                  type="text"
-                  className="text-input mono small flex1"
-                  value={customAddr}
-                  placeholder="wss://….trycloudflare.com veya IP"
-                  autoCapitalize="off"
-                  autoCorrect="off"
-                  spellCheck={false}
-                  onChange={(e) => setCustomAddr(e.target.value)}
+                      <span className="set-switch-label">Geç</span>
+                    )
+                  }
                 />
-                <button
-                  type="button"
-                  className="btn btn-secondary btn-sm"
-                  disabled={!customAddr.trim()}
-                  onClick={() => void handleAddAddress()}
-                >
-                  {addrSaved ? 'Eklendi' : 'Ekle'}
-                </button>
-              </div>
-              <ErrorNote message={addrError} />
-              <button
-                type="button"
-                className="btn btn-secondary full"
-                onClick={() => props.session.refresh()}
-              >
-                <RefreshIcon size={14} />
-                <span>Bağlantıyı yenile</span>
-              </button>
-            </div>
+              );
+            })}
+            <Row
+              tone="accent"
+              leading={
+                <span className="set-tile is-add">
+                  <PlusIcon size={19} />
+                </span>
+              }
+              title="Bilgisayar ekle"
+              onClick={props.onAddHost}
+            />
           </div>
-        </section>
+          <p className="set-note">
+            {props.hosts.length > 1
+              ? 'Etkin bilgisayar kapalıysa telefon açık olana kendiliğinden geçer.'
+              : 'Mac ve Huawei’yi birlikte eklersen biri kapalıyken telefon diğerine geçer.'}
+          </p>
+          <div className="sv-list set-gap">
+            <Row
+              tone="danger"
+              leading={<XIcon size={19} />}
+              title={
+                props.hosts.length > 1 ? `“${activeName}” eşleşmesini kaldır` : 'Eşleşmeyi kaldır'
+              }
+              onClick={() => setUnpairOpen(true)}
+            />
+          </div>
+        </Section>
+
+        <Section title="Bağlantı" className="set-section">
+          <div className="sv-list">
+            <Row
+              leading={<span className={`set-dot is-lg is-${statusTone}`} aria-hidden="true" />}
+              title={describeStatus(status)}
+              subtitle="Bağlantı durumu"
+            />
+            <Row
+              leading={<ServerIcon size={19} />}
+              title="Uç noktalar"
+              subtitle={
+                <span className="set-endpoints mono">
+                  {props.record.addresses
+                    .map((address) => formatEndpoint(address, props.record.port))
+                    .join('\n')}
+                </span>
+              }
+              className="set-endpoints-row"
+            />
+            <Row
+              leading={<GlobeIcon size={19} />}
+              title="Otomatik tünel keşfi"
+              subtitle="Dış ağda (5G) tüneli kendisi bulur"
+              trailing={
+                <span className={`set-value${hasDiscovery ? ' is-ok' : ''}`}>
+                  {hasDiscovery ? 'Açık' : 'Kapalı'}
+                </span>
+              }
+            />
+            <Row
+              leading={<PlusIcon size={19} />}
+              title={addrSaved ? 'Adres eklendi' : 'Tünel adresi ekle'}
+              subtitle="wss://… ya da IP adresi"
+              chevron
+              onClick={() => {
+                setAddrError(null);
+                setAddrOpen(true);
+              }}
+            />
+            <Row
+              leading={<RefreshIcon size={19} />}
+              title="Bağlantıyı yenile"
+              onClick={() => props.session.refresh()}
+            />
+          </div>
+        </Section>
 
         <AgentNotificationsSection hosts={props.hosts} />
 
-        <section className="wb-section">
-          <div className="wb-section-head">
-            <span className="wb-section-title">Görünüm</span>
-          </div>
-          <div className="panel-card">
-            <p className="muted-note">
-              Sovra masaüstü uygulamasıyla uyumlu obsidyen koyu veya açık temayı seçebilirsiniz.
-            </p>
-            <div className="segmented" role="radiogroup" aria-label="Tema seçimi">
+        <PhoneControlSection hosts={props.hosts} />
+
+        <Section title="Görünüm" className="set-section">
+          <div className="sv-list set-theme">
+            <div className="set-theme-chips" role="radiogroup" aria-label="Tema">
               {THEME_OPTIONS.map((option) => (
-                <button
+                <Chip
                   key={option.id}
-                  type="button"
-                  role="radio"
-                  aria-checked={theme === option.id}
-                  className={`segmented-btn ${theme === option.id ? 'is-active' : ''}`}
+                  selected={theme === option.id}
                   onClick={() => setThemeMode(option.id)}
                 >
                   {option.label}
-                </button>
+                </Chip>
               ))}
             </div>
           </div>
-        </section>
+        </Section>
 
-        <section className="wb-section">
-          <div className="wb-section-head">
-            <span className="wb-section-title">Cihaz eşleşmesi</span>
+        <Section title="Hakkında" className="set-section">
+          <div className="sv-list">
+            <Row
+              leading={<SovraMark size={36} />}
+              title="Sovra"
+              subtitle={`Sürüm ${APP_VERSION}`}
+            />
           </div>
-          <div className="panel-card">
-            <p className="muted-note">
-              Eşleşmeyi kaldırınca seçili bilgisayarın şifreleme anahtarı bu telefondan silinir.
-            </p>
-            {confirming ? (
-              <div className="btn-row">
-                <button
-                  type="button"
-                  className="btn btn-danger flex1"
-                  onClick={() => {
-                    setConfirming(false);
-                    void props.session.removeHost(props.record.hostId);
-                  }}
-                >
-                  Evet, kaldır
-                </button>
-                <button
-                  type="button"
-                  className="btn btn-secondary flex1"
-                  onClick={() => setConfirming(false)}
-                >
-                  Vazgeç
-                </button>
-              </div>
-            ) : (
-              <button
-                type="button"
-                className="btn btn-danger-outline full"
-                onClick={() => setConfirming(true)}
-              >
-                {props.hosts.length > 1
-                  ? `"${props.record.hostName}" eşleşmesini kaldır`
-                  : 'Eşleşmeyi kaldır'}
-              </button>
-            )}
-          </div>
-        </section>
+        </Section>
       </div>
+
+      <Sheet
+        open={addrOpen}
+        onClose={() => {
+          if (!addrBusy) setAddrOpen(false);
+        }}
+        title="Tünel adresi ekle"
+        subtitle={activeName}
+        footer={
+          <Button
+            variant="primary"
+            size="lg"
+            block
+            busy={addrBusy}
+            disabled={!customAddr.trim()}
+            onClick={() => void handleAddAddress()}
+          >
+            Ekle
+          </Button>
+        }
+      >
+        <div className="set-sheet">
+          <input
+            type="text"
+            className="sv-field mono"
+            value={customAddr}
+            placeholder="wss://….trycloudflare.com veya IP"
+            aria-label="Adres"
+            autoCapitalize="off"
+            autoCorrect="off"
+            spellCheck={false}
+            onChange={(e) => setCustomAddr(e.target.value)}
+          />
+          <ErrorNote message={addrError} />
+          <p className="set-note">
+            Bilgisayar farklı bir ağdayken bu adres üzerinden bağlanılır. Adres bu bilgisayarın
+            mevcut uç noktalarına eklenir.
+          </p>
+        </div>
+      </Sheet>
+
+      <Sheet
+        open={unpairOpen}
+        onClose={() => setUnpairOpen(false)}
+        title="Eşleşme kaldırılsın mı?"
+        subtitle={activeName}
+        footer={
+          <>
+            <Button variant="secondary" block onClick={() => setUnpairOpen(false)}>
+              Vazgeç
+            </Button>
+            <Button
+              variant="danger"
+              block
+              onClick={() => {
+                setUnpairOpen(false);
+                void props.session.removeHost(props.record.hostId);
+              }}
+            >
+              Evet, kaldır
+            </Button>
+          </>
+        }
+      >
+        <p className="set-sheet-text">
+          Bu bilgisayarın şifreleme anahtarı telefondan silinir. Yeniden bağlanmak için tekrar
+          eşleştirmen gerekir.
+        </p>
+      </Sheet>
     </main>
   );
 }

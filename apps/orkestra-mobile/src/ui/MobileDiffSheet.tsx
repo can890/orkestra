@@ -27,6 +27,8 @@ import {
   SearchIcon,
   XIcon,
 } from './icons';
+import { Button, IconButton, Sheet } from './kit';
+import { pushOverlayBack } from './overlay-back';
 
 type DiffScopeTab = 'unstaged' | 'staged' | 'pr';
 
@@ -197,6 +199,13 @@ export function MobileDiffSheet(props: {
     };
   }, [props.api, props.workspaceId, patchPath, scope, reviewUrl, reviewRevision]);
 
+  // Android geri tuşu: dosya açıkken önce listeye döner, sayfayı kapatmaz.
+  const hasSelectedFile = selectedFile !== null;
+  useEffect(() => {
+    if (!hasSelectedFile) return;
+    return pushOverlayBack(() => setSelectedFile(null));
+  }, [hasSelectedFile]);
+
   const activeFiles =
     scope === 'pr' ? reviewFiles : scope === 'unstaged' ? unstagedFiles : stagedFiles;
   const unreadFile = reviewFiles.find((file) => !file.viewed);
@@ -230,287 +239,265 @@ export function MobileDiffSheet(props: {
   }
 
   return (
-    <div className="sheet-layer" role="dialog" aria-modal="true" aria-label="Kod değişiklikleri">
-      <div className="sheet-backdrop" onClick={props.onClose} />
-      <div className="sheet-panel diff-sheet-panel">
-        <div className="sheet-handle" aria-hidden="true" />
-        <div className="sheet-header">
-          {selectedFile ? (
-            <button
-              type="button"
-              className="wb-icon-btn sm"
-              onClick={() => setSelectedFile(null)}
-              aria-label="Dosya listesine dön"
-            >
-              <ChevronLeftIcon size={17} />
-            </button>
-          ) : null}
-          <div className="sheet-title-group">
-            <h2 className="sheet-title">
-              {selectedFile ? selectedFile.path.split('/').pop() : 'Değişiklikler'}
-            </h2>
-            <p className="sheet-subtitle mono">
-              {selectedFile
-                ? selectedFile.path
-                : scope === 'pr'
-                  ? `${reviewedCount} / ${reviewFiles.length} dosya incelendi`
-                  : `${unstagedFiles.length} hazırlanmamış · ${stagedFiles.length} hazırlanan`}
-            </p>
-          </div>
-          {selectedFile ? (
-            <button
-              type="button"
-              className="wb-icon-btn sm"
-              onClick={() => void copyText('path', selectedFile.path)}
-              aria-label="Dosya yolunu kopyala"
-              title="Dosya yolunu kopyala"
-            >
-              {copiedId === 'path' ? <CheckIcon size={15} /> : <CopyIcon size={15} />}
-            </button>
-          ) : (
-            <button
-              type="button"
-              className={`wb-icon-btn sm ${filesBusy ? 'is-spinning' : ''}`}
-              onClick={() =>
-                scope === 'pr' ? setReviewRefresh((revision) => revision + 1) : void loadFiles()
-              }
-              aria-label="Değişiklikleri yenile"
-            >
-              <RefreshIcon size={15} />
-            </button>
-          )}
+    <Sheet
+      open
+      size="full"
+      onClose={props.onClose}
+      className={`cv-diff-sheet${selectedFile ? ' is-file' : ''}`}
+      title={
+        selectedFile ? (
           <button
             type="button"
-            className="wb-icon-btn sm"
-            onClick={props.onClose}
-            aria-label="Kapat"
+            className="cv-diff-back"
+            onClick={() => setSelectedFile(null)}
+            aria-label="Dosya listesine dön"
           >
-            <XIcon size={17} />
+            <ChevronLeftIcon size={20} />
+            <span>{selectedFile.path.split('/').pop()}</span>
           </button>
-        </div>
+        ) : (
+          'Değişiklikler'
+        )
+      }
+      subtitle={
+        selectedFile
+          ? selectedFile.path
+          : scope === 'pr'
+            ? `${reviewedCount} / ${reviewFiles.length} dosya incelendi`
+            : `${unstagedFiles.length} hazırlanmamış · ${stagedFiles.length} hazırlanan`
+      }
+      headerAction={
+        selectedFile ? (
+          <IconButton
+            label="Dosya yolunu kopyala"
+            onClick={() => void copyText('path', selectedFile.path)}
+          >
+            {copiedId === 'path' ? <CheckIcon size={18} /> : <CopyIcon size={18} />}
+          </IconButton>
+        ) : (
+          <IconButton
+            label="Değişiklikleri yenile"
+            className={filesBusy ? 'cv-spin' : undefined}
+            onClick={() =>
+              scope === 'pr' ? setReviewRefresh((revision) => revision + 1) : void loadFiles()
+            }
+          >
+            <RefreshIcon size={18} />
+          </IconButton>
+        )
+      }
+    >
+      {!selectedFile ? (
+        <>
+          <div className="cv-seg" role="tablist">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={scope === 'unstaged'}
+              className={`cv-seg-btn${scope === 'unstaged' ? ' is-active' : ''}`}
+              onClick={() => setScope('unstaged')}
+            >
+              Hazırlanmamış · {unstagedFiles.length}
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={scope === 'staged'}
+              className={`cv-seg-btn${scope === 'staged' ? ' is-active' : ''}`}
+              onClick={() => setScope('staged')}
+            >
+              Hazırlanan · {stagedFiles.length}
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={scope === 'pr'}
+              className={`cv-seg-btn${scope === 'pr' ? ' is-active' : ''}`}
+              onClick={() => {
+                setFileFilter('');
+                setScope('pr');
+              }}
+            >
+              PR
+            </button>
+          </div>
 
-        <div className="sheet-body diff-sheet-body">
-          {!selectedFile ? (
-            <>
-              <div className="diff-scope-tabs" role="tablist">
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={scope === 'unstaged'}
-                  className={`diff-scope-tab ${scope === 'unstaged' ? 'is-active' : ''}`}
-                  onClick={() => setScope('unstaged')}
-                >
-                  Hazırlanmamış ({unstagedFiles.length})
-                </button>
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={scope === 'staged'}
-                  className={`diff-scope-tab ${scope === 'staged' ? 'is-active' : ''}`}
-                  onClick={() => setScope('staged')}
-                >
-                  Hazırlanan ({stagedFiles.length})
-                </button>
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={scope === 'pr'}
-                  className={`diff-scope-tab ${scope === 'pr' ? 'is-active' : ''}`}
-                  onClick={() => {
-                    setFileFilter('');
-                    setScope('pr');
-                  }}
-                >
-                  PR İnceleme
-                </button>
-              </div>
-
-              {scope === 'pr' && pullRequests.length > 0 ? (
-                <div className="diff-file-actions-bar">
-                  <select
-                    className="btn btn-secondary btn-sm flex1"
-                    aria-label="İncelenecek PR"
-                    value={reviewUrl}
-                    onChange={(event) => {
-                      setReviewFiles([]);
-                      setReviewUrl(event.target.value);
-                    }}
-                  >
-                    {pullRequests.map((pr) => (
-                      <option key={pr.url} value={pr.url}>
-                        #{pr.number} {pr.title}
-                      </option>
-                    ))}
-                  </select>
-                  {unreadFile ? (
-                    <button
-                      className="btn btn-secondary btn-sm"
-                      type="button"
-                      disabled={reviewLoading}
-                      onClick={() => setSelectedFile(unreadFile)}
-                    >
-                      Devam et
-                    </button>
-                  ) : null}
-                </div>
-              ) : null}
-
-              {activeFiles.length > 0 ? (
-                <div className="diff-summary-strip mono">
-                  <span>{activeFiles.length} dosya</span>
-                  <span className="diff-summary-counts">
-                    {totals.additions > 0 ? (
-                      <span className="is-add">+{totals.additions}</span>
-                    ) : null}
-                    {totals.deletions > 0 ? (
-                      <span className="is-del">-{totals.deletions}</span>
-                    ) : null}
-                  </span>
-                </div>
-              ) : null}
-
-              {activeFiles.length > 4 ? (
-                <div className="search-field">
-                  <SearchIcon size={14} className="search-field-icon" />
-                  <input
-                    type="search"
-                    className="search-field-input"
-                    value={fileFilter}
-                    placeholder="Dosya filtrele…"
-                    onChange={(e) => setFileFilter(e.target.value)}
-                  />
-                  {fileFilter ? (
-                    <button
-                      type="button"
-                      className="search-clear-btn"
-                      onClick={() => setFileFilter('')}
-                      aria-label="Filtreyi temizle"
-                    >
-                      <XIcon size={13} />
-                    </button>
-                  ) : null}
-                </div>
-              ) : null}
-            </>
-          ) : scope === 'pr' && reviewFile ? (
-            <div className="diff-file-actions-bar">
-              <button
-                type="button"
-                className="btn btn-secondary btn-sm flex1"
-                aria-pressed={reviewFile.viewed}
-                disabled={savingReview || loadingHunks || !reviewAccount}
-                onClick={() => void toggleReview(reviewFile)}
-              >
-                {reviewFile.viewed ? <CheckIcon size={15} /> : null}
-                {reviewFile.viewed ? 'İncelenmedi olarak işaretle' : 'İncelendi olarak işaretle'}
-              </button>
-            </div>
-          ) : props.onAskAboutFile ? (
-            <div className="diff-file-actions-bar">
-              <button
-                type="button"
-                className="btn btn-secondary btn-sm flex1"
-                onClick={() => {
-                  triggerHaptic('light');
-                  props.onAskAboutFile?.(selectedFile.path);
-                  props.onClose();
+          {scope === 'pr' && pullRequests.length > 0 ? (
+            <div className="cv-diff-bar">
+              <select
+                className="sv-field cv-diff-select"
+                aria-label="İncelenecek PR"
+                value={reviewUrl}
+                onChange={(event) => {
+                  setReviewFiles([]);
+                  setReviewUrl(event.target.value);
                 }}
               >
-                <MessageSquareIcon size={13} />
-                <span>Bu dosya hakkında ajana sor</span>
-              </button>
+                {pullRequests.map((pr) => (
+                  <option key={pr.url} value={pr.url}>
+                    #{pr.number} {pr.title}
+                  </option>
+                ))}
+              </select>
+              {unreadFile ? (
+                <Button
+                  variant="secondary"
+                  disabled={reviewLoading}
+                  onClick={() => setSelectedFile(unreadFile)}
+                >
+                  Devam et
+                </Button>
+              ) : null}
             </div>
           ) : null}
 
-          <ErrorNote message={error} />
-
-          {selectedFile ? (
-            loadingHunks ? (
-              <Loading label="Diff yükleniyor…" />
-            ) : hunks.length === 0 ? (
-              <Empty icon={<FileCodeIcon size={28} />} title="Metin diff bulunamadı">
-                Dosya ikili olabilir veya bu kapsamda değişiklik içermiyor.
-              </Empty>
-            ) : (
-              <div className="mobile-diff-hunks">
-                {hunks.map((hunk) => (
-                  <div key={hunk.id} className="mobile-diff-hunk">
-                    <div className="mobile-diff-hunk-head mono">
-                      <span className="mobile-diff-hunk-title">{hunk.header}</span>
-                      <button
-                        type="button"
-                        className="md-copy-btn"
-                        onClick={() =>
-                          void copyText(hunk.id, `${hunk.header}\n${hunk.lines.join('\n')}`)
-                        }
-                      >
-                        {copiedId === hunk.id ? <CheckIcon size={12} /> : <CopyIcon size={12} />}
-                        <span>{copiedId === hunk.id ? 'Kopyalandı' : 'Kopyala'}</span>
-                      </button>
-                    </div>
-                    <pre className="mobile-diff-code mono">
-                      {hunk.lines.map((line, idx) => {
-                        const cls = line.startsWith('+')
-                          ? 'is-add'
-                          : line.startsWith('-')
-                            ? 'is-del'
-                            : 'is-ctx';
-                        return (
-                          <div key={idx} className={`mobile-diff-line ${cls}`}>
-                            {line || ' '}
-                          </div>
-                        );
-                      })}
-                    </pre>
-                  </div>
-                ))}
-              </div>
-            )
-          ) : filesBusy ? (
-            <Loading label="Değişen dosyalar alınıyor…" />
-          ) : filteredFiles.length === 0 ? (
-            <Empty icon={<FileCodeIcon size={28} />} title="Değişiklik yok">
-              {fileFilter
-                ? 'Filtreye uyan dosya bulunamadı.'
-                : scope === 'pr'
-                  ? 'Bu çalışma alanında incelenecek açık PR dosyası yok.'
-                  : scope === 'unstaged'
-                    ? 'Çalışma ağacında hazırlanmamış değişiklik yok.'
-                    : 'Hazırlanan (staged) dosya yok.'}
-            </Empty>
-          ) : (
-            <div className="diff-file-list">
-              {filteredFiles.map((file) => {
-                const badge = STATUS_BADGE[file.status] ?? STATUS_BADGE['modified']!;
-                return (
-                  <button
-                    key={file.path}
-                    type="button"
-                    className="diff-file-row"
-                    onClick={() => setSelectedFile(file)}
-                  >
-                    <span className={`diff-status-badge ${badge.cls}`}>{badge.label}</span>
-                    <span className="diff-file-path mono">{file.path}</span>
-                    {'viewed' in file && file.viewed ? (
-                      <span aria-label="İncelendi">
-                        <CheckIcon size={16} />
-                      </span>
-                    ) : null}
-                    <span className="diff-file-counts mono">
-                      {file.additions > 0 ? (
-                        <span className="is-add">+{file.additions}</span>
-                      ) : null}
-                      {file.deletions > 0 ? (
-                        <span className="is-del">-{file.deletions}</span>
-                      ) : null}
-                    </span>
-                  </button>
-                );
-              })}
+          {activeFiles.length > 0 ? (
+            <div className="cv-diff-summary">
+              <span>{activeFiles.length} dosya</span>
+              <span className="cv-diff-counts">
+                {totals.additions > 0 ? <span className="is-add">+{totals.additions}</span> : null}
+                {totals.deletions > 0 ? <span className="is-del">-{totals.deletions}</span> : null}
+              </span>
             </div>
-          )}
+          ) : null}
+
+          {activeFiles.length > 4 ? (
+            <div className="sv-search cv-diff-search">
+              <SearchIcon size={17} />
+              <input
+                type="search"
+                value={fileFilter}
+                placeholder="Dosya filtrele…"
+                aria-label="Dosya filtrele"
+                onChange={(e) => setFileFilter(e.target.value)}
+              />
+              {fileFilter ? (
+                <IconButton label="Filtreyi temizle" onClick={() => setFileFilter('')}>
+                  <XIcon size={17} />
+                </IconButton>
+              ) : null}
+            </div>
+          ) : null}
+        </>
+      ) : scope === 'pr' && reviewFile ? (
+        <div className="cv-diff-bar">
+          <Button
+            variant="secondary"
+            block
+            aria-pressed={reviewFile.viewed}
+            disabled={savingReview || loadingHunks || !reviewAccount}
+            leading={reviewFile.viewed ? <CheckIcon size={17} /> : undefined}
+            onClick={() => void toggleReview(reviewFile)}
+          >
+            {reviewFile.viewed ? 'İncelenmedi olarak işaretle' : 'İncelendi olarak işaretle'}
+          </Button>
         </div>
-      </div>
-    </div>
+      ) : props.onAskAboutFile ? (
+        <div className="cv-diff-bar">
+          <Button
+            variant="secondary"
+            block
+            leading={<MessageSquareIcon size={17} />}
+            onClick={() => {
+              triggerHaptic('light');
+              props.onAskAboutFile?.(selectedFile.path);
+              props.onClose();
+            }}
+          >
+            Bu dosya hakkında ajana sor
+          </Button>
+        </div>
+      ) : null}
+
+      <ErrorNote message={error} />
+
+      {selectedFile ? (
+        loadingHunks ? (
+          <Loading label="Diff yükleniyor…" />
+        ) : hunks.length === 0 ? (
+          <Empty icon={<FileCodeIcon size={28} />} title="Metin diff bulunamadı">
+            Dosya ikili olabilir veya bu kapsamda değişiklik içermiyor.
+          </Empty>
+        ) : (
+          <div className="cv-hunks">
+            {hunks.map((hunk) => (
+              <div key={hunk.id} className="cv-hunk">
+                <div className="cv-hunk-head">
+                  <span className="cv-hunk-title">{hunk.header}</span>
+                  <button
+                    type="button"
+                    className={`cv-md-copy${copiedId === hunk.id ? ' is-copied' : ''}`}
+                    onClick={() =>
+                      void copyText(hunk.id, `${hunk.header}\n${hunk.lines.join('\n')}`)
+                    }
+                  >
+                    {copiedId === hunk.id ? <CheckIcon size={14} /> : <CopyIcon size={14} />}
+                    <span>{copiedId === hunk.id ? 'Kopyalandı' : 'Kopyala'}</span>
+                  </button>
+                </div>
+                <pre className="cv-hunk-code">
+                  {hunk.lines.map((line, idx) => {
+                    const cls = line.startsWith('+')
+                      ? 'is-add'
+                      : line.startsWith('-')
+                        ? 'is-del'
+                        : 'is-ctx';
+                    return (
+                      <div key={idx} className={`cv-diff-line ${cls}`}>
+                        {line || ' '}
+                      </div>
+                    );
+                  })}
+                </pre>
+              </div>
+            ))}
+          </div>
+        )
+      ) : filesBusy ? (
+        <Loading label="Değişen dosyalar alınıyor…" />
+      ) : filteredFiles.length === 0 ? (
+        <Empty icon={<FileCodeIcon size={28} />} title="Değişiklik yok">
+          {fileFilter
+            ? 'Filtreye uyan dosya bulunamadı.'
+            : scope === 'pr'
+              ? 'Bu çalışma alanında incelenecek açık PR dosyası yok.'
+              : scope === 'unstaged'
+                ? 'Çalışma ağacında hazırlanmamış değişiklik yok.'
+                : 'Hazırlanan (staged) dosya yok.'}
+        </Empty>
+      ) : (
+        <div className="sv-list cv-diff-files">
+          {filteredFiles.map((file) => {
+            const badge = STATUS_BADGE[file.status] ?? STATUS_BADGE['modified']!;
+            const slash = file.path.lastIndexOf('/');
+            return (
+              <button
+                key={file.path}
+                type="button"
+                className="cv-diff-file"
+                onClick={() => setSelectedFile(file)}
+              >
+                <span className={`cv-diff-status ${badge.cls}`}>{badge.label}</span>
+                <span className="cv-diff-file-main">
+                  <span className="cv-diff-file-name">{file.path.slice(slash + 1)}</span>
+                  {slash > 0 ? (
+                    <span className="cv-diff-file-dir">{file.path.slice(0, slash)}</span>
+                  ) : null}
+                </span>
+                {'viewed' in file && file.viewed ? (
+                  <span className="cv-diff-viewed" aria-label="İncelendi">
+                    <CheckIcon size={16} />
+                  </span>
+                ) : null}
+                <span className="cv-diff-counts">
+                  {file.additions > 0 ? <span className="is-add">+{file.additions}</span> : null}
+                  {file.deletions > 0 ? <span className="is-del">-{file.deletions}</span> : null}
+                </span>
+              </button>
+            );
+          })}
+        </div>
+      )}
+    </Sheet>
   );
 }

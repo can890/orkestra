@@ -1,0 +1,8 @@
+/* Sovra Mobil stil girişi: önce eski katman, sonra katmansız yeni tasarım sistemi. */
+@layer legacy;
+@import './legacy.css';
+@import './tokens.css';
+@import './kit.css';
+@import './home.css';
+@import './chat.css';
+@import './screens.css';

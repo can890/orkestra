@@ -33,7 +33,8 @@ public final class AgentNotifyBridge {
             JSONObject rawPrefs = root.optJSONObject("prefs");
             NotifyPrefs prefs = rawPrefs != null ? AgentNotifyStore.parsePrefs(rawPrefs) : store.loadPrefs();
             store.savePrefs(prefs);
-            if (!prefs.enabled) {
+            // Telefon kontrolü açıkken bildirimler kapalı olsa da servis ve bilgisayar listesi gerekir.
+            if (!prefs.enabled && !store.loadPhoneControlEnabled()) {
                 store.saveHosts(java.util.Collections.emptyList());
                 AgentActivityService.stop(context);
                 return status(context);
