@@ -26,6 +26,19 @@ export const remoteDeviceSchema = z.object({
   connected: z.boolean(),
   /** Telefonun arka plan bildirim servisi (yardımcı `notifications` kanalı) bağlı mı? */
   notificationsConnected: z.boolean(),
+  /**
+   * Telefon kontrolü durumu (bkz. `agents/architecture/phone-control.md`); cihaz bunu hiç
+   * bildirmediyse `null`. `enabled` kalıcıdır; `connected` komut konusuna abone olduğunu,
+   * `accessibility` son bildirilen Android erişilebilirlik servisi durumunu (bilinmiyorsa `null`)
+   * gösterir.
+   */
+  phoneControl: z
+    .object({
+      enabled: z.boolean(),
+      connected: z.boolean(),
+      accessibility: z.boolean().nullable(),
+    })
+    .nullable(),
 });
 export type RemoteDevice = z.infer<typeof remoteDeviceSchema>;
 

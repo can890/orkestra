@@ -16,6 +16,8 @@ import {
   tmpScratchFiles,
 } from '@core/features/computer-use/node/computer-process';
 import { ComputerUseState } from '@core/features/computer-use/node/computer-use-state';
+import { PhoneAgentTools } from '@core/features/phone-control/node/phone-agent-tools';
+import type { PhoneControlHub } from '@core/features/phone-control/node/phone-control-hub';
 import { MemoryAgentTools } from '@core/features/project-memory/node/memory-agent-tools';
 import { ProjectMemorySettingsStore } from '@core/features/project-memory/node/memory-settings';
 import { ProjectMemoryStore } from '@core/features/project-memory/node/memory-store';
@@ -52,6 +54,11 @@ export type AgentToolsServices = {
   readonly widgetAgentTools: WidgetAgentTools;
   /** Gizli değer istemi, worktree durumu ve PR/CI araçlarını sunan "orkestra-extras" MCP sunucusu. */
   readonly t3AgentTools: T3AgentTools;
+  /**
+   * "orkestra-phone" MCP sunucusu: yalnızca yerel ACP sohbetlerine ve en az bir eşleşmiş telefon
+   * kontrolü açık bildirmişse eklenir (bkz. `agents/architecture/phone-control.md`).
+   */
+  readonly phoneAgentTools: PhoneAgentTools;
 };
 
 /**
@@ -69,6 +76,8 @@ export function createAgentToolsServices(deps: {
   logger: Logger;
   /** "Ajanın iOS Simülatör'ü kullanmasına izin ver" ayarı. */
   isSimulatorAgentToolsEnabled(): Promise<boolean>;
+  /** Telefon kontrolü merkezi; uzak erişim servisi de aynı örneği kullanır. */
+  phoneControl: PhoneControlHub;
 }): AgentToolsServices {
   const agentTools = new AgentToolsHost({
     localDirectory: join(app.getPath('userData'), 'agent-tools'),
@@ -159,7 +168,13 @@ export function createAgentToolsServices(deps: {
     secretsTmpDir: join(app.getPath('userData'), 'ephemeral-secrets'),
     logger: deps.logger,
   });
+  const phoneAgentTools = new PhoneAgentTools({
+    tools: agentTools,
+    hub: deps.phoneControl,
+    logger: deps.logger,
+  });
   deps.scope.add(async () => {
+    phoneAgentTools.dispose();
     t3AgentTools.dispose();
     widgetAgentTools.dispose();
     computerAgentTools.dispose();
@@ -180,5 +195,6 @@ export function createAgentToolsServices(deps: {
     computerPermissions,
     widgetAgentTools,
     t3AgentTools,
+    phoneAgentTools,
   };
 }

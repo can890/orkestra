@@ -1,5 +1,9 @@
 import { WireError, type Controller, type WireFile } from '@orkestra/wire/rpc';
 import { z } from 'zod';
+import {
+  phoneHelloInputSchema,
+  phoneRespondInputSchema,
+} from '@core/features/phone-control/api/contract';
 import { sidebarSnoozeInput } from '@core/primitives/mementos/api';
 import {
   sanitizeRemoteHistoryResult,
@@ -82,7 +86,12 @@ const resolveElicitationInput = z.object({
   content: z
     .record(
       z.string().max(256),
-      z.union([z.string().max(8000), z.number(), z.boolean(), z.array(z.string().max(1000)).max(64)])
+      z.union([
+        z.string().max(8000),
+        z.number(),
+        z.boolean(),
+        z.array(z.string().max(1000)).max(64),
+      ])
     )
     .optional(),
 });
@@ -383,6 +392,18 @@ export const REMOTE_NOTIFICATIONS_PROCEDURES: ReadonlySet<string> = new Set([
 ]);
 export const REMOTE_NOTIFICATIONS_TOPICS: ReadonlySet<string> = new Set(['agentActivity.events']);
 
+/**
+ * Telefon kontrolü (`phoneControl`, bkz. `agents/architecture/phone-control.md`): YALNIZCA
+ * `notifications` kanalında ve yalnızca oturum başına kurulan denetleyici verildiğinde (cihaz
+ * kimliği oturumdan gelir). Ana uzak yüzeyde yoktur. Girdiler sözleşme şemasıyla (sınırlar dahil:
+ * `respond.image.data` ≤ 4 MiB base64) doğrulanır.
+ */
+export const REMOTE_PHONE_CONTROL_PROCEDURES: Readonly<Record<string, Guard>> = {
+  'phoneControl.hello': guardWith(phoneHelloInputSchema),
+  'phoneControl.respond': guardWith(phoneRespondInputSchema),
+};
+export const REMOTE_PHONE_CONTROL_TOPICS: ReadonlySet<string> = new Set(['phoneControl.commands']);
+
 function topicRefId(topic: string): string {
   const index = topic.indexOf('|');
   return index === -1 ? topic : topic.slice(0, index);
@@ -404,6 +425,9 @@ function remoteGuardFor(path: string): Guard | null {
   if (Object.hasOwn(REMOTE_ALLOWED_PROCEDURES, path))
     return REMOTE_ALLOWED_PROCEDURES[path] ?? null;
   if (Object.hasOwn(REMOTE_ONLY_PROCEDURES, path)) return REMOTE_ONLY_PROCEDURES[path] ?? null;
+  if (Object.hasOwn(REMOTE_PHONE_CONTROL_PROCEDURES, path)) {
+    return REMOTE_PHONE_CONTROL_PROCEDURES[path] ?? null;
+  }
   return null;
 }
 
@@ -418,8 +442,13 @@ const MAIN_POLICY: SurfacePolicy = {
 };
 
 const NOTIFICATIONS_POLICY: SurfacePolicy = {
-  procedureAllowed: (path) => REMOTE_NOTIFICATIONS_PROCEDURES.has(path),
-  topicAllowed: (topic) => REMOTE_NOTIFICATIONS_TOPICS.has(topicRefId(topic)),
+  procedureAllowed: (path) =>
+    REMOTE_NOTIFICATIONS_PROCEDURES.has(path) ||
+    Object.hasOwn(REMOTE_PHONE_CONTROL_PROCEDURES, path),
+  topicAllowed: (topic) => {
+    const refId = topicRefId(topic);
+    return REMOTE_NOTIFICATIONS_TOPICS.has(refId) || REMOTE_PHONE_CONTROL_TOPICS.has(refId);
+  },
 };
 
 /** `domain.rest` yollarını ilgili alan denetleyicisine yönlendirir (masaüstü gateway'iyle aynı kural). */
@@ -442,7 +471,10 @@ export function createRemoteSurfaceController(
   return createAllowlistController(controllers, MAIN_POLICY, payloadGuard);
 }
 
-/** Arka plan bildirim kanalının denetleyicisi: yalnızca ajan etkinliği akışı. */
+/**
+ * Arka plan bildirim kanalının denetleyicisi: ajan etkinliği akışı ve (yalnızca `controllers`
+ * oturuma bağlı bir `phoneControl` denetleyicisi içeriyorsa) telefon kontrolü.
+ */
 export function createRemoteNotificationsSurfaceController(
   controllers: Record<string, Controller>,
   payloadGuard?: RemotePayloadGuardOptions

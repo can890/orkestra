@@ -10,6 +10,7 @@ import type { AgentActivityContext } from '@core/features/agent-activity/node/ag
 import { createAgentActivityWireController } from '@core/features/agent-activity/node/wire-controller';
 import { getPluginMetadata } from '@core/features/agents/api/node/plugin-registry';
 import { getIntegrationAccountStore } from '@core/features/integrations/node/integration-account-store-instance';
+import type { PhoneControlHub } from '@core/features/phone-control/node/phone-control-hub';
 import { encodeQr, qrToSvgPath } from '@core/features/remote-access/api/qr-code';
 import {
   AccountPairingCoordinator,
@@ -164,7 +165,10 @@ function attachAgentActivityFeed(service: RemoteAccessService, db: AppDb): void 
   });
 }
 
-export function createRemoteAccessService(db: AppDb): RemoteAccessService {
+export function createRemoteAccessService(
+  db: AppDb,
+  options: { phoneControl?: PhoneControlHub } = {}
+): RemoteAccessService {
   const logger = log.child({ component: 'remote-access' });
   const service = new RemoteAccessService({
     persistence: createKvRemoteAccessPersistence(db),
@@ -183,6 +187,8 @@ export function createRemoteAccessService(db: AppDb): RemoteAccessService {
     })
   );
   attachAgentActivityFeed(service, db);
+  // Telefon kontrolü: `notifications` kanalı oturum başına kurulur (bkz. phone-control.md §3).
+  if (options.phoneControl) service.attachPhoneControl(options.phoneControl);
   const pairSock = process.env.SOVRA_HEADLESS_PAIR_SOCK?.trim();
   if (pairSock) {
     attachHeadlessPairingSocket(service, pairSock);

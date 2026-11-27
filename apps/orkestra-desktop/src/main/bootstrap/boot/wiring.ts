@@ -165,7 +165,7 @@ export function createDesktopWireOptions(
     projectSettings: services.projectSettings,
     providerSettings: services.providerSettings,
     reconcileSweep: services.reconcileSweep,
-    remoteAccess: createRemoteAccessService(database.db),
+    remoteAccess: createRemoteAccessService(database.db, { phoneControl: services.phoneControl }),
     outsideAgents: createOutsideAgentsService(database.db),
     search: services.search,
     sessionLaunchContexts: services.sessionLaunchContexts,

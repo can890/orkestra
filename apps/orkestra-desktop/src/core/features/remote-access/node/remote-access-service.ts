@@ -16,6 +16,7 @@ import {
 import {
   createRemoteServer,
   listenRemoteServer,
+  type RemoteChannelController,
   type RemoteListener,
   type RemoteListenOptions,
   type RemoteServer,
@@ -83,6 +84,21 @@ export type AgentActivityPublisher = {
   controller: Controller;
   setPublishing(enabled: boolean): void;
   dispose?(): void;
+};
+
+/**
+ * Telefon kontrolü merkezinin (bkz. `features/phone-control`) uzak erişim servisinden gördüğü dar
+ * yüzey. Denetleyici `notifications` kanalının HER oturumu için ayrı kurulur ve o cihaza bağlıdır.
+ */
+export type PhoneControlAttachment = {
+  /** Oturuma bağlı `phoneControl` denetleyicisi; oturum kapanınca `dispose` edilir. */
+  sessionController(deviceId: string): Controller;
+  /** Cihaz listesi için eşzamanlı durum; cihaz telefon kontrolünü hiç bildirmediyse `null`. */
+  status(
+    deviceId: string
+  ): { enabled: boolean; connected: boolean; accessibility: boolean | null } | null;
+  /** Cihaz iptal edildi / silindi: kalıcı kaydı da silinir. */
+  forgetDevice(deviceId: string): Promise<void>;
 };
 
 /** Hesap eşleşmesi koordinatörünün servisten gördüğü dar yüzey. */
@@ -181,8 +197,9 @@ export class RemoteAccessService {
   private chain: Promise<unknown> = Promise.resolve();
   private disposed = false;
   private accountPairing: AccountPairingControl | undefined;
-  private notificationsSurface: Controller | undefined;
+  private notificationsChannel: RemoteChannelController | undefined;
   private agentActivity: AgentActivityPublisher | undefined;
+  private phoneControl: PhoneControlAttachment | undefined;
   /** Arka plan bildirim kanalı açık cihazlar. */
   private readonly notificationsConnected = new Set<string>();
 
@@ -194,6 +211,13 @@ export class RemoteAccessService {
    */
   attachAgentActivity(publisher: AgentActivityPublisher): void {
     this.agentActivity = publisher;
+  }
+  /**
+   * Telefon kontrolünü bağlar: `notifications` kanalı oturum başına kurulur ve izin listesine
+   * `phoneControl.*` eklenir (yalnızca o kanalda). `start`'tan önce çağrılmalıdır.
+   */
+  attachPhoneControl(phoneControl: PhoneControlAttachment): void {
+    this.phoneControl = phoneControl;
   }
   /** GitHub hesabıyla eşleşme koordinatörünü bağlar (yoksa özellik kapalı sayılır). */
   attachAccountPairing(control: AccountPairingControl): void {
@@ -220,9 +244,7 @@ export class RemoteAccessService {
       ? { ...controllers, agentActivity: this.agentActivity.controller }
       : controllers;
     this.surface = createRemoteSurfaceController(remoteControllers);
-    this.notificationsSurface = this.agentActivity
-      ? createRemoteNotificationsSurfaceController(remoteControllers)
-      : undefined;
+    this.notificationsChannel = this.createNotificationsChannel(remoteControllers);
     await this.exclusive(async () => {
       const state = await this.load();
       this.agentActivity?.setPublishing(state.publishAgentActivity ?? true);
@@ -465,6 +487,37 @@ export class RemoteAccessService {
 
   // --- İç işlemler -----------------------------------------------------------------------
 
+  /**
+   * `notifications` kanalı: telefon kontrolü bağlıysa oturum başına (cihaza bağlı `phoneControl`
+   * denetleyicisiyle), değilse ajan etkinliği için paylaşılan dar yüzey; ikisi de yoksa kanal yok.
+   */
+  private createNotificationsChannel(
+    remoteControllers: Record<string, Controller>
+  ): RemoteChannelController | undefined {
+    const phoneControl = this.phoneControl;
+    if (!phoneControl) {
+      return this.agentActivity
+        ? createRemoteNotificationsSurfaceController(remoteControllers)
+        : undefined;
+    }
+    return (info) => {
+      const phone = phoneControl.sessionController(info.deviceId);
+      const surface = createRemoteNotificationsSurfaceController({
+        ...remoteControllers,
+        phoneControl: phone,
+      });
+      return {
+        call: (path, input, meta) => surface.call(path, input, meta),
+        resolveLive: (topic) => surface.resolveLive(topic),
+        acquireLive: (topic) => surface.acquireLive(topic),
+        // Yalnızca oturuma ait telefon denetleyicisi kapatılır; alttakiler uygulamaya aittir.
+        dispose: async () => {
+          await phone.dispose?.();
+        },
+      };
+    };
+  }
+
   private async load(): Promise<StoredRemoteAccessState> {
     if (this.stored) return this.stored;
     const loaded = await this.deps.persistence.load();
@@ -490,6 +543,7 @@ export class RemoteAccessService {
       lastSeenAt: device.lastSeenAt,
       connected: this.connected.has(device.id),
       notificationsConnected: this.notificationsConnected.has(device.id),
+      phoneControl: this.phoneControlStatus(device.id),
     }));
     return {
       enabled: state.enabled,
@@ -503,6 +557,17 @@ export class RemoteAccessService {
       publishAgentActivity: state.publishAgentActivity ?? true,
       devices,
     };
+  }
+
+  private phoneControlStatus(deviceId: string): RemoteDevice['phoneControl'] {
+    const status = this.phoneControl?.status(deviceId);
+    return status
+      ? {
+          enabled: status.enabled,
+          connected: status.connected,
+          accessibility: status.accessibility,
+        }
+      : null;
   }
 
   private currentAddresses(): string[] {
@@ -522,11 +587,11 @@ export class RemoteAccessService {
     const surface = this.surface;
     if (!surface) return failure('failed', 'Uygulama henüz hazır değil.');
     const state = await this.load();
-    const notificationsSurface = this.notificationsSurface;
+    const notificationsChannel = this.notificationsChannel;
     const server = createRemoteServer({
       controller: surface,
-      ...(notificationsSurface
-        ? { channelControllers: { [REMOTE_NOTIFICATIONS_CHANNEL]: notificationsSurface } }
+      ...(notificationsChannel
+        ? { channelControllers: { [REMOTE_NOTIFICATIONS_CHANNEL]: notificationsChannel } }
         : {}),
       lookupSecret: (deviceId) => this.lookupSecret(deviceId),
       hostInfo: () => ({
@@ -682,6 +747,7 @@ export class RemoteAccessService {
     this.notificationsConnected.delete(deviceId);
     await this.deps.secrets.deleteSecret(secretKey(deviceId));
     this.server?.closeDevice(deviceId);
+    await this.phoneControl?.forgetDevice(deviceId).catch(() => {});
   }
 
   private async dropPending(state: StoredRemoteAccessState): Promise<void> {

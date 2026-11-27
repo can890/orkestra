@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { WireError, type Controller } from '@orkestra/wire/rpc';
 import { describe, expect, it, vi } from 'vitest';
 import { agentActivityContract } from '@core/features/agent-activity/api/contract';
+import { phoneControlContract } from '@core/features/phone-control/api/contract';
 import { desktopDomainContracts } from '@core/manifests/shared/domain-contracts';
 import {
   createRemoteNotificationsSurfaceController,
@@ -16,6 +17,8 @@ import {
   REMOTE_NOTIFICATIONS_TOPICS,
   REMOTE_ONLY_PROCEDURES,
   REMOTE_ONLY_TOPICS,
+  REMOTE_PHONE_CONTROL_PROCEDURES,
+  REMOTE_PHONE_CONTROL_TOPICS,
 } from './remote-surface';
 
 type Surface = { procedures: Set<string>; topics: Set<string> };
@@ -651,5 +654,87 @@ describe('remote-only agent activity surface', () => {
       expect(surface.resolveLive(topic)).toBeNull();
       expect(surface.acquireLive(topic)).toBeNull();
     }
+  });
+});
+
+describe('phone control surface (notifications channel only)', () => {
+  const hello = {
+    enabled: true,
+    accessibility: true,
+    device: { model: 'Pixel', android: '16', width: 720, height: 1600, scale: 0.59 },
+  };
+
+  it('lists only endpoints of the phoneControl contract and documents them', () => {
+    const here = dirname(fileURLToPath(import.meta.url));
+    const doc = readFileSync(
+      resolve(here, '../../../../../../..', 'agents/architecture/remote-access.md'),
+      'utf8'
+    );
+    const contract = phoneControlContract as unknown as Record<string, { kind?: string }>;
+    expect(Object.keys(REMOTE_PHONE_CONTROL_PROCEDURES)).toEqual([
+      'phoneControl.hello',
+      'phoneControl.respond',
+    ]);
+    expect([...REMOTE_PHONE_CONTROL_TOPICS]).toEqual(['phoneControl.commands']);
+    for (const path of Object.keys(REMOTE_PHONE_CONTROL_PROCEDURES)) {
+      expect(contract[path.split('.')[1]!]?.kind).toBe('procedure');
+      expect(doc).toContain(`\`${path}\``);
+    }
+    for (const topic of REMOTE_PHONE_CONTROL_TOPICS) {
+      expect(contract[topic.split('.')[1]!]?.kind).toBe('eventStream');
+      expect(doc).toContain(`\`${topic}\``);
+    }
+    expect(doc).toContain('phone-control.md');
+  });
+
+  it('is never reachable on the main remote surface', async () => {
+    const surface = createRemoteSurfaceController({
+      ...allDomainSpies(),
+      phoneControl: spyController(),
+    });
+    expect(isRemoteProcedureAllowed('phoneControl.hello')).toBe(false);
+    expect(isRemoteTopicAllowed('phoneControl.commands')).toBe(false);
+    await expect(surface.call('phoneControl.hello', hello)).rejects.toMatchObject({
+      code: 'UNKNOWN_PROCEDURE',
+    });
+    expect(surface.resolveLive('phoneControl.commands')).toBeNull();
+  });
+
+  it('routes the notifications channel to the per-session phone controller with payload limits', async () => {
+    const phone = spyController();
+    const surface = createRemoteNotificationsSurfaceController({
+      agentActivity: spyController(),
+      phoneControl: phone,
+    });
+    await expect(surface.call('phoneControl.hello', hello)).resolves.toBe('called');
+    expect(phone.call).toHaveBeenCalledWith('hello', hello, undefined);
+    expect(surface.resolveLive('phoneControl.commands')).not.toBeNull();
+    // 4 MiB base64 görsel geçer; fazlası ve bozuk girdi reddedilir.
+    const image = { data: 'A'.repeat(4 * 1024 * 1024), mimeType: 'image/jpeg' };
+    await expect(surface.call('phoneControl.respond', { id: 'c1', ok: true, image })).resolves.toBe(
+      'called'
+    );
+    for (const bad of [
+      { id: 'c1', ok: true, image: { ...image, data: `${image.data}AAAA` } },
+      { id: 'c1', ok: true, image: { ...image, mimeType: 'image/gif' } },
+      { id: 'c1', ok: true, text: 't'.repeat(64 * 1024 + 1) },
+      { id: 'c1', ok: false, error: 'e'.repeat(2 * 1024 + 1) },
+      { id: 'c1', ok: false },
+      { ok: true },
+    ]) {
+      await expect(surface.call('phoneControl.respond', bad)).rejects.toMatchObject({
+        code: 'CONTRACT_MISMATCH',
+      });
+    }
+    await expect(surface.call('phoneControl.hello', { enabled: 'yes' })).rejects.toMatchObject({
+      code: 'CONTRACT_MISMATCH',
+    });
+    // Telefon denetleyicisi verilmeyen oturumda alan yoktur.
+    const withoutPhone = createRemoteNotificationsSurfaceController({
+      agentActivity: spyController(),
+    });
+    await expect(withoutPhone.call('phoneControl.hello', hello)).rejects.toMatchObject({
+      code: 'UNKNOWN_PROCEDURE',
+    });
   });
 });

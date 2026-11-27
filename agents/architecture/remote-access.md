@@ -153,8 +153,9 @@ UTF-8 JSON, üç tür:
 ### 4.5 Arka plan bildirim kanalı (`notifications`)
 
 Telefonun yerel (Java) ön plan servisi, ana uygulama kapalıyken de eşleşmiş her bilgisayara bu
-kanaldan bağlanır. Kanal oturumu yalnızca ajan etkinliği akışını görür (`remote-surface.ts`
-`REMOTE_NOTIFICATIONS_*`): `agentActivity.getSnapshot` ve `agentActivity.events`; başka her yol
+kanaldan bağlanır. Kanal oturumu yalnızca ajan etkinliği akışını (`remote-surface.ts`
+`REMOTE_NOTIFICATIONS_*`): `agentActivity.getSnapshot` ve `agentActivity.events`; ve telefon kontrolü
+bağlıysa `phoneControl.*` alanını (`REMOTE_PHONE_CONTROL_*`, aşağıda) görür; başka her yol
 `UNKNOWN_PROCEDURE`/`UNKNOWN_TOPIC`. Aynı eşleştirme sırrıyla açıldığı için ek bir yetki sınırı
 değildir; amaç sürekli açık bağlantının yüzeyini küçültmektir. Cihaz iptali (§8) ana ve kanal
 oturumlarının hepsini `4403` ile kapatır. Masaüstü cihaz listesi kanal bağlantısını ayrıca gösterir
@@ -170,6 +171,19 @@ Snapshot en çok 40 kayıt ve 64 KiB'tır; biten/başarısız sonuçlar host'ta 
 içeriği, dosya yolu ya da komut çıktısı taşınmaz. Masaüstü ayarı **Ayarlar → Mobil erişim →
 "Publish agent activity to paired devices"** (varsayılan açık) kapatılınca snapshot boş döner ve
 olay gönderilmez (yalnızca tek bir `publishing:false` olayı).
+
+**Telefon kontrolü** (`orkestra-phone`; tam sözleşme [`phone-control.md`](phone-control.md)): aynı
+kanal ayrıca `phoneControl.commands` (eventStream, anahtar yok), `phoneControl.hello` ve
+`phoneControl.respond` sunar. Bu alan yalnızca bu kanalda ve **oturum başına** kurulur
+(`channelControllers` değeri `(info: RemoteSessionInfo) => Controller` fabrikasıdır; oturumun
+`deviceId`'si denetleyiciye bağlanır, oturum kapanınca denetleyici `dispose` edilir ve bekleyen
+komutlar "phone disconnected" hatasıyla reddedilir). Telefon, kontrol açıksa `welcome` sonrasında
+`attach phoneControl.commands` yapar ve `hello` çağırır; bu abonelik başarısız olursa (eski
+masaüstü) bildirim oturumu düşürülmez. Girdiler izin listesinde sözleşme şemasıyla korunur
+(`respond.text` ≤ 64 KiB, `respond.error` ≤ 2 KiB, `respond.image.data` ≤ 4 MiB base64 JPEG/PNG);
+ihlal `CONTRACT_MISMATCH`. Ana oturum bu alanı hiç görmez. Masaüstü cihaz listesi durumu
+`phoneControl: {enabled, connected, accessibility} | null` olarak gösterir; `enabled` kalıcıdır ve
+cihaz iptal edilince silinir.
 
 ## 5. Wire konuşması
 
@@ -286,6 +300,8 @@ ve PTY, dosya okuma/yazma, ayar değiştirme, proje/görev oluşturma-silme, MCP
 | `notifications.feed.dismiss` | Bildirim durumu |
 | `textGeneration.generatePromptSuggestions` | `{lastUserText?, lastAssistantText, projectName?, taskName?, activity?}`; son tur bağlamından kısa takip önerileri üretir (salt okunur) |
 | `agentActivity.getSnapshot` | Ajan etkinliği snapshot'ı (yalnızca uzak yüzeyde; §4.5). Arka plan `notifications` kanalında da açık |
+| `phoneControl.hello` | **Yalnızca `notifications` kanalında**, oturum başına (§4.5, `phone-control.md` §3.2): `{enabled, accessibility, device?:{model, android, width, height, scale}}` → `{accepted}` |
+| `phoneControl.respond` | **Yalnızca `notifications` kanalında**, oturum başına (§4.5, `phone-control.md` §3.3): `{id, ok:true, text?, image?}` ya da `{id, ok:false, error}`; `text` ≤ 64 KiB, `error` ≤ 2 KiB, `image.data` ≤ 4 MiB base64. Bilinmeyen `id` → `{accepted:false}` |
 
 `host` değeri `{"type":"local","id":"local"}` biçimindedir (yerel masaüstü).
 
@@ -308,6 +324,7 @@ ve PTY, dosya okuma/yazma, ayar değiştirme, proje/görev oluşturma-silme, MCP
 | `notifications.feed.list` | yok | Bildirim akışı |
 | `notifications.delivery` | yok | Bildirim teslim olayları |
 | `agentActivity.events` | yok | Ajan etkinliği olayları (yalnızca uzak yüzeyde; §4.5). Arka plan `notifications` kanalında da açık |
+| `phoneControl.commands` | yok | **Yalnızca `notifications` kanalında**, oturum başına: masaüstü → telefon komutları `{type:"command", id, tool, args, issuedAt}` (§4.5, `phone-control.md` §3.1) |
 
 Bilerek **yok**: `conversations.acp.session.terminals`, `…mcpServers`, `…terminalOutput`
 (komut/çıktı ve MCP yapılandırması taşıyabilir).

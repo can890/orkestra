@@ -72,6 +72,8 @@ import {
   MediaProvidersService,
   nodeMediaCliRunner,
 } from '@core/features/media-providers/node/media-providers-service';
+import { createKvPhoneControlStore } from '@core/features/phone-control/node/kv-persistence';
+import { PhoneControlHub } from '@core/features/phone-control/node/phone-control-hub';
 import { previewServerService } from '@core/features/preview-servers/api/node/preview-server-service-instance';
 import { PreviewServerAccessService } from '@core/features/preview-servers/node/preview-server-access-service';
 import type { ProjectAttachmentManager } from '@core/features/projects/api/node/project-attachment-manager';
@@ -203,6 +205,8 @@ export type ServicesBundle = {
   readonly computerUse: AgentToolsServices['computerUse'];
   readonly computerPermissions: AgentToolsServices['computerPermissions'];
   readonly openComputerPermissionSettings: AgentToolsServices['openComputerPermissionSettings'];
+  /** Telefon kontrolü merkezi (uzak erişimin `notifications` kanalı + "orkestra-phone" araçları). */
+  readonly phoneControl: PhoneControlHub;
   /** Conversation-scoped tool servers for ACP conversations (TUI conversations get a subset). */
   readonly conversationMcpServers: readonly ConversationMcpServerProvider[];
   readonly automations: AutomationsService;
@@ -402,6 +406,12 @@ export async function bootServices(
       previewServerAccess.forgetProject(projectId);
     })
   );
+  // Telefon kontrolü: uzak erişim servisi (wiring) ve "orkestra-phone" araçları aynı merkezi paylaşır.
+  const phoneControl = new PhoneControlHub({
+    store: createKvPhoneControlStore(db),
+    logger: log.child({ component: 'phone-control' }),
+  });
+  appScope.add(() => phoneControl.dispose());
   // Ajan araç sunucuları (şef ve uygulama içi tarayıcı) için paylaşılan altyapı.
   const {
     agentTools,
@@ -415,6 +425,7 @@ export async function bootServices(
     openComputerPermissionSettings,
     widgetAgentTools,
     t3AgentTools,
+    phoneAgentTools,
   } = createAgentToolsServices({
     scope: appScope,
     getSshProxy: (connectionId) => infrastructure.ssh.manager.getProxy(connectionId),
@@ -424,6 +435,7 @@ export async function bootServices(
     logger: log,
     isSimulatorAgentToolsEnabled: async () =>
       (await appSettingsService.get('simulator')).agentToolsEnabled,
+    phoneControl,
   });
   // Atlas: kart metni başlık/commit iletisiyle aynı metin üretimiyle yazılır; servis aşağıda kurulur.
   const atlas = createDesktopAtlasService({
@@ -462,9 +474,11 @@ export async function bootServices(
     t3AgentTools,
   ];
   // Widget'lar yalnızca ACP transcript'inde çizilir; TUI (PTY) konuşmalarına eklenmez.
+  // Telefon kontrolü de yalnızca ACP sohbetlerine eklenir (phone-control.md §1).
   const acpConversationMcpServers: readonly ConversationMcpServerProvider[] = [
     ...conversationMcpServers,
     widgetAgentTools,
+    phoneAgentTools,
   ];
   const projectSettingsService = new ProjectSettingsService({
     db,
@@ -1062,6 +1076,7 @@ export async function bootServices(
     computerUse,
     computerPermissions,
     openComputerPermissionSettings,
+    phoneControl,
     conversationMcpServers: acpConversationMcpServers,
     github: githubServices,
     gitCredentials,
