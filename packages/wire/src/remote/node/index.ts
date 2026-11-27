@@ -1,6 +1,8 @@
 export {
   createRemoteServer,
   sanitizeLabel,
+  type RemoteChannelController,
+  type RemoteChannelControllerFactory,
   type RemoteHostInfo,
   type RemoteRejection,
   type RemoteServer,

@@ -6,7 +6,11 @@ import { WireError } from '../api/protocol';
 import { createController } from '../rpc/controller';
 import { connectRemoteTransport, RemoteHandshakeError } from './client';
 import { createMemorySocketPair } from './memory-socket';
-import { createRemoteServer, type RemoteSessionInfo } from './node/server';
+import {
+  createRemoteServer,
+  type RemoteChannelController,
+  type RemoteSessionInfo,
+} from './node/server';
 import { REMOTE_CLOSE, REMOTE_NOTIFICATIONS_CHANNEL } from './protocol';
 
 // Yardımcı oturum kanalı: aynı cihazın arka plan bildirim servisi, ana oturumu düşürmeden
@@ -22,7 +26,7 @@ const channelContract = defineContract({
   ping: procedure({ input: z.void(), output: z.string() }),
 });
 
-function harness(options: { withChannel?: boolean } = {}) {
+function harness(options: { withChannel?: boolean; channel?: RemoteChannelController } = {}) {
   const opened: RemoteSessionInfo[] = [];
   const closed: RemoteSessionInfo[] = [];
   const server = createRemoteServer({
@@ -31,9 +35,11 @@ function harness(options: { withChannel?: boolean } = {}) {
       ? {}
       : {
           channelControllers: {
-            [REMOTE_NOTIFICATIONS_CHANNEL]: createController(channelContract, {
-              ping: () => 'pong',
-            }),
+            [REMOTE_NOTIFICATIONS_CHANNEL]:
+              options.channel ??
+              createController(channelContract, {
+                ping: () => 'pong',
+              }),
           },
         }),
     lookupSecret: async (id) => (id === DEVICE_ID ? SECRET : null),
@@ -113,4 +119,101 @@ describe('remote auxiliary channels', () => {
     await expect(h.dial(REMOTE_NOTIFICATIONS_CHANNEL)).rejects.toBeInstanceOf(RemoteHandshakeError);
     expect(h.opened).toEqual([]);
   });
+
+  it('builds a per-session controller from a factory and disposes it when the session closes', async () => {
+    const created: RemoteSessionInfo[] = [];
+    const disposed: string[] = [];
+    let sequence = 0;
+    const h = harness({
+      channel: (info) => {
+        created.push(info);
+        const id = `session-${(sequence += 1)}`;
+        const controller = createController(channelContract, {
+          ping: () => `pong:${info.deviceId}:${id}`,
+        });
+        return {
+          ...controller,
+          dispose: async () => {
+            disposed.push(id);
+            await controller.dispose?.();
+          },
+        };
+      },
+    });
+    const main = await h.dial();
+    // Ana oturum fabrikayı tetiklemez.
+    expect(created).toEqual([]);
+
+    const first = await h.dial(REMOTE_NOTIFICATIONS_CHANNEL);
+    await expect(connect(first).call('ping', undefined)).resolves.toBe(
+      `pong:${DEVICE_ID}:session-1`
+    );
+    expect(created).toHaveLength(1);
+    expect(created[0]).toMatchObject({
+      deviceId: DEVICE_ID,
+      channel: REMOTE_NOTIFICATIONS_CHANNEL,
+      platform: 'android',
+    });
+
+    // Aynı kanalın yeni oturumu eskisinin yerini alır: eski denetleyici dispose edilir.
+    const firstClosed = new Promise<void>((resolve) => first.onClosed(() => resolve()));
+    const second = await h.dial(REMOTE_NOTIFICATIONS_CHANNEL);
+    await firstClosed;
+    await expect(connect(second).call('ping', undefined)).resolves.toBe(
+      `pong:${DEVICE_ID}:session-2`
+    );
+    await waitUntil(() => disposed.length === 1);
+    expect(disposed).toEqual(['session-1']);
+
+    const secondClosed = new Promise<void>((resolve) => second.onClosed(() => resolve()));
+    h.server.closeAll();
+    await secondClosed;
+    await waitUntil(() => disposed.length === 2);
+    expect(disposed).toEqual(['session-1', 'session-2']);
+    expect(main).toBeDefined();
+  });
+
+  it('never disposes a shared channel controller', async () => {
+    const shared = createController(channelContract, { ping: () => 'pong' });
+    let disposeCalls = 0;
+    const h = harness({
+      channel: {
+        ...shared,
+        dispose: async () => {
+          disposeCalls += 1;
+        },
+      },
+    });
+    const background = await h.dial(REMOTE_NOTIFICATIONS_CHANNEL);
+    const closed = new Promise<void>((resolve) => background.onClosed(() => resolve()));
+    h.server.closeAll();
+    await closed;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(disposeCalls).toBe(0);
+  });
+
+  it('closes the session when the channel factory throws', async () => {
+    const h = harness({
+      channel: () => {
+        throw new Error('boom');
+      },
+    });
+    // Kapanış `welcome` ile yarışır: istemci ya el sıkışma hatası ya da PROTOCOL kapanışı görür.
+    const outcome = await h.dial(REMOTE_NOTIFICATIONS_CHANNEL).then(
+      (background) =>
+        new Promise<number>((resolve) => background.onClosed((info) => resolve(info.code))),
+      (error: unknown) => error
+    );
+    if (typeof outcome === 'number') expect(outcome).toBe(REMOTE_CLOSE.PROTOCOL);
+    else expect(outcome).toMatchObject({ code: 'PROTOCOL' });
+    expect(h.opened).toEqual([]);
+  });
 });
+
+async function waitUntil(check: () => boolean, timeoutMs = 2_000): Promise<void> {
+  const start = Date.now();
+  while (!check()) {
+    if (Date.now() - start > timeoutMs) throw new Error('timed out');
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+}

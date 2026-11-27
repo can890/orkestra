@@ -43,6 +43,16 @@ export type RemoteRejection = {
   deviceId?: string;
 };
 
+/**
+ * Oturum başına denetleyici fabrikası: her yeni kanal oturumunda o oturumun bilgisiyle (cihaz
+ * kimliği dahil) çağrılır. Böylece denetleyici hangi cihazın çağırdığını bilir. Döndürülen
+ * denetleyicinin `dispose`'u varsa oturum kapanınca çağrılır.
+ */
+export type RemoteChannelControllerFactory = (info: RemoteSessionInfo) => Controller;
+
+/** Yardımcı kanal girdisi: tüm oturumlarca paylaşılan denetleyici ya da oturum başına fabrika. */
+export type RemoteChannelController = Controller | RemoteChannelControllerFactory;
+
 export type RemoteServerOptions = {
   /**
    * Oturumlara sunulan denetleyici. Çağıran, bunu izin listesiyle filtrelenmiş olarak vermekle
@@ -52,9 +62,11 @@ export type RemoteServerOptions = {
   /**
    * Yardımcı kanallar: kanal adı → o kanalın (genellikle çok daha dar) denetleyicisi. Bir cihaz
    * aynı anda ana oturuma ek olarak her kanaldan bir oturum açabilir; kanal oturumu ana oturumu
-   * düşürmez. Listede olmayan kanal isteği `PROTOCOL` ile reddedilir.
+   * düşürmez. Listede olmayan kanal isteği `PROTOCOL` ile reddedilir. Değer paylaşılan bir
+   * denetleyici ya da oturum başına çağrılan bir fabrika olabilir (bkz.
+   * `RemoteChannelControllerFactory`); paylaşılan denetleyici oturum kapanınca dispose EDİLMEZ.
    */
-  channelControllers?: Readonly<Record<string, Controller>>;
+  channelControllers?: Readonly<Record<string, RemoteChannelController>>;
   /** Cihazın eşleştirme sırrı (32 bayt); bilinmeyen/iptal edilmiş cihaz için `null`. */
   lookupSecret(deviceId: string): Promise<Uint8Array | null>;
   hostInfo(): RemoteHostInfo;
@@ -366,8 +378,28 @@ export function createRemoteServer(options: RemoteServerOptions): RemoteServer {
     const key = sessionKey(auth.deviceId, auth.channel);
     const previous = sessions.get(key);
     previous?.close(REMOTE_CLOSE.REPLACED, 'replaced');
-    const controller =
+    const info: RemoteSessionInfo = {
+      deviceId: auth.deviceId,
+      remoteAddress: address,
+      ...(auth.clientName ? { clientName: sanitizeLabel(auth.clientName) } : {}),
+      ...(auth.platform ? { platform: sanitizeLabel(auth.platform) } : {}),
+      ...(auth.channel !== undefined ? { channel: auth.channel } : {}),
+    };
+    const entry =
       auth.channel !== undefined ? options.channelControllers?.[auth.channel] : options.controller;
+    let controller: Controller | undefined;
+    // Fabrikadan gelen denetleyici yalnızca bu oturuma aittir: oturum kapanınca dispose edilir.
+    let ownsController = false;
+    if (typeof entry === 'function') {
+      try {
+        controller = entry(info);
+        ownsController = true;
+      } catch {
+        controller = undefined;
+      }
+    } else {
+      controller = entry;
+    }
     if (!controller) {
       closeQuietly(socket, REMOTE_CLOSE.PROTOCOL, 'PROTOCOL');
       return;
@@ -380,13 +412,6 @@ export function createRemoteServer(options: RemoteServerOptions): RemoteServer {
       idleTimeoutMs: limits.idleTimeoutMs,
       now: options.now,
     });
-    const info: RemoteSessionInfo = {
-      deviceId: auth.deviceId,
-      remoteAddress: address,
-      ...(auth.clientName ? { clientName: sanitizeLabel(auth.clientName) } : {}),
-      ...(auth.platform ? { platform: sanitizeLabel(auth.platform) } : {}),
-      ...(auth.channel !== undefined ? { channel: auth.channel } : {}),
-    };
     const stopServing = serve(transport, controller);
     const session: Session = {
       info,
@@ -397,10 +422,12 @@ export function createRemoteServer(options: RemoteServerOptions): RemoteServer {
     };
     sessions.set(key, session);
     options.onSessionOpen?.(info);
+    const owned = ownsController ? controller : undefined;
     transport.onClosed(() => {
       stopServing();
       if (sessions.get(key) === session) sessions.delete(key);
       options.onSessionClose?.(info);
+      if (owned) disposeQuietly(owned);
     });
   }
 
@@ -491,6 +518,14 @@ function sendText(socket: RemoteSocket, frame: RemoteErrorFrame | RemoteChalleng
     socket.send(JSON.stringify(frame));
   } catch {
     // Soket zaten kapanmış olabilir.
+  }
+}
+
+function disposeQuietly(controller: Controller): void {
+  try {
+    void controller.dispose?.().catch(() => {});
+  } catch {
+    // Oturum denetleyicisinin temizliği sunucuyu düşürmemeli.
   }
 }
 
