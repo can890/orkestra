@@ -240,6 +240,7 @@ export type ServicesBundle = {
   readonly textGeneration: TextGenerationService;
   readonly taskService: TaskService;
   readonly taskSessions: TaskSessionManager;
+  readonly t3AgentTools: AgentToolsServices['t3AgentTools'];
   readonly workspacePlacement: WorkspacePlacementResolver;
   readonly conversationSync: ConversationSyncService;
   readonly reconcileSweep: ReconcileSweepService;
@@ -1115,6 +1116,7 @@ export async function bootServices(
     taskService,
     textGeneration,
     taskSessions: taskSessionManager,
+    t3AgentTools,
     workspacePlacement,
     conversationSync,
     reconcileSweep,

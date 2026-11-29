@@ -3,7 +3,7 @@ import { isOk } from '@orkestra/shared';
 import { noopLogger } from '@orkestra/shared/logger';
 import { describe, expect, it, vi } from 'vitest';
 import { FakeAcpAgent, nativeSubagentContextBlock } from '#runtimes/acp/node/acp-test-support';
-import { SessionCell } from './cell';
+import { peerChatMessagingInstructions, SessionCell } from './cell';
 
 function makePendingCell(agent = new FakeAcpAgent()) {
   const cell = new SessionCell({
@@ -796,5 +796,77 @@ describe('SessionCell elicitations', () => {
     cell.dispose();
     expect(cell.sessionState.pendingElicitations ?? []).toEqual([]);
     expect(await pending).toEqual({ action: 'cancel' });
+  });
+});
+
+describe('peerChatMessagingInstructions', () => {
+  it.each(['claude', 'codex', 'gemini', 'grok'])(
+    'injects Sovra chat ID and orkestra-extras peer messaging instructions for %s',
+    async (providerId) => {
+      const agent = new FakeAcpAgent();
+      agent.prompt = vi.fn().mockResolvedValue({ stopReason: 'end_turn' });
+      const cell = new SessionCell({
+        conversationId: 'conv-peer-42',
+        providerId,
+        acpSessionId: 'session-peer',
+        agent,
+        resolveAttachment: vi.fn().mockResolvedValue({ data: '', mimeType: 'image/png' }),
+        logger: noopLogger,
+      });
+      cell.applySessionReady();
+
+      await cell.prompt({ text: 'Check the other chat' });
+
+      const sentBlocks = agent.prompt.mock.calls[0]?.[0]?.prompt as Array<{
+        type: string;
+        text?: string;
+      }>;
+      const contextBlock = sentBlocks.find(
+        (b) => b.type === 'text' && b.text?.includes('<orkestra_context>')
+      );
+      expect(contextBlock?.text).toContain('Current Sovra chat ID: conv-peer-42.');
+      expect(contextBlock?.text).toContain('list_chats');
+      expect(contextBlock?.text).toContain('read_chat_messages');
+      expect(contextBlock?.text).toContain('send_chat_message');
+      expect(contextBlock?.text).toContain('@sohbet');
+      expect(contextBlock?.text).toContain('<referenced_chat conversation_id="...">');
+      expect(contextBlock?.text).not.toContain('Important for Antigravity:');
+    }
+  );
+
+  it('adds the explicit native send_message warning for antigravity', async () => {
+    const agent = new FakeAcpAgent();
+    agent.prompt = vi.fn().mockResolvedValue({ stopReason: 'end_turn' });
+    const cell = new SessionCell({
+      conversationId: 'conv-agy-99',
+      providerId: 'antigravity',
+      acpSessionId: 'session-agy',
+      agent,
+      resolveAttachment: vi.fn().mockResolvedValue({ data: '', mimeType: 'image/png' }),
+      logger: noopLogger,
+    });
+    cell.applySessionReady();
+
+    await cell.prompt({ text: 'Ask the Codex chat about the diff' });
+
+    const sentBlocks = agent.prompt.mock.calls[0]?.[0]?.prompt as Array<{
+      type: string;
+      text?: string;
+    }>;
+    const contextBlock = sentBlocks.find(
+      (b) => b.type === 'text' && b.text?.includes('<orkestra_context>')
+    );
+    expect(contextBlock?.text).toContain('Current Sovra chat ID: conv-agy-99.');
+    expect(contextBlock?.text).toContain(
+      'Important for Antigravity: do NOT use the built-in send_message tool for Sovra chats or pasted Sovra chat IDs (native send_message only works for internal Antigravity subagents); always use orkestra-extras (list_chats, read_chat_messages, send_chat_message) to talk to other Sovra chats.'
+    );
+  });
+
+  it('omits peer chat instructions for slash commands and empty conversation IDs', () => {
+    expect(peerChatMessagingInstructions('conv-1', 'claude', '/compact')).toBeUndefined();
+    expect(peerChatMessagingInstructions('   ', 'antigravity', 'hello')).toBeUndefined();
+    expect(peerChatMessagingInstructions('conv-1', 'claude')).toContain(
+      'Current Sovra chat ID: conv-1.'
+    );
   });
 });

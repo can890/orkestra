@@ -1077,6 +1077,7 @@ test('buildArgs auto-allows built-in orkestra MCP tools when present in non-auto
     mcpServers: {
       'orkestra-subagents': { command: 'node', args: ['/mcp/sub.mjs'], disabled: false },
       'orkestra-widgets': { command: 'node', args: ['/mcp/wid.mjs'], disabled: false },
+      'orkestra-extras': { command: 'node', args: ['/mcp/ext.mjs'], disabled: false },
     },
   });
   const settingsIdx = args.indexOf('--settings');
@@ -1086,6 +1087,14 @@ test('buildArgs auto-allows built-in orkestra MCP tools when present in non-auto
     'mcp(orkestra-subagents/list_subagent_models)',
     'mcp(orkestra-subagents/run_subagent)',
     'mcp(orkestra-widgets/show_widget)',
+    'mcp(orkestra-extras/update_steps)',
+    'mcp(orkestra-extras/open_mini_terminal)',
+    'mcp(orkestra-extras/worktree_status)',
+    'mcp(orkestra-extras/pull_request_status)',
+    'mcp(orkestra-extras/ci_logs)',
+    'mcp(orkestra-extras/list_chats)',
+    'mcp(orkestra-extras/read_chat_messages)',
+    'mcp(orkestra-extras/send_chat_message)',
   ]);
 
   const autoArgs = buildArgs({

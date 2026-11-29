@@ -10,6 +10,7 @@ import {
   collectOpenConversationIds,
   useTaskViewSwitchAction,
 } from '@core/features/conversations/api/browser/conversation-view-switch';
+import { conversationRegistry } from '@core/features/conversations/api/browser/stores/conversation-registry';
 import {
   getTaskGitCheckoutStore,
   getTaskPrAssociationStore,
@@ -91,6 +92,14 @@ export const TaskRow = observer(function TaskRow({
       navigate(taskViewDef({ projectId: task.data.projectId, taskId: task.data.id })),
   });
 
+  const convManager = conversationRegistry.get(task.data.id);
+  const chatId =
+    (convManager
+      ? ([...convManager.activeAcpSessionIds][0] ??
+        [...convManager.activeTuiSessionIds][0] ??
+        [...convManager.conversations.keys()][0])
+      : undefined) ?? task.data.id;
+
   return (
     <TaskContextMenu
       isPinned={task.data.isPinned}
@@ -98,6 +107,7 @@ export const TaskRow = observer(function TaskRow({
       isArchived={isArchived}
       branchName={branchName}
       taskId={task.data.id}
+      chatId={chatId}
       viewSwitch={viewSwitch}
       onPin={() => void task.setPinned(true)}
       onUnpin={() => void task.setPinned(false)}

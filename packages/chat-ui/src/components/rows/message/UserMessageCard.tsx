@@ -12,6 +12,7 @@ import {
 import type { RenderCtx } from '@core/define';
 import { blockPlainText } from '@core/markdown/plain-text';
 import { pxTokens } from '@styles/px-tokens';
+import { vars as themeVars } from '@styles/theme.css';
 import { assignInlineVars } from '@vanilla-extract/dynamic';
 import { For, Show, createMemo, createResource } from 'solid-js';
 import type { ChatMediaGalleryItem } from '@/commands';
@@ -31,6 +32,7 @@ import {
   userMessageGeometry,
 } from './metrics';
 import { srOnly } from './message.css';
+import { PEER_MESSAGE_HEADER_HEIGHT, parsePeerChatMessage } from './peer-chat-message';
 import {
   attachFileName,
   attachFilePill,
@@ -82,9 +84,17 @@ export function UserMessageCard(props: { data: ChatMessage; ctx: RenderCtx; vars
     return ctx ? userMessageGeometry(props.data, ctx, props.vars) : null;
   });
 
+  const peerMessage = createMemo(
+    () => geometry()?.peerMessage ?? parsePeerChatMessage(props.data.text)
+  );
+
   // Ölçüm bağlamı henüz yokken yer tutucu: tek satırlık balon.
   const bubbleH = () =>
-    geometry()?.bubbleH ?? 24 + 2 * props.vars.userCardPadY + 2 * props.vars.cardBorder;
+    geometry()?.bubbleH ??
+    (peerMessage() ? PEER_MESSAGE_HEADER_HEIGHT : 0) +
+      24 +
+      2 * props.vars.userCardPadY +
+      2 * props.vars.cardBorder;
   const hasBubble = () => geometry()?.hasBubble ?? true;
 
   /** Balon metni sarar: en uzun satır kadar geniş, en fazla `maxW`. */
@@ -92,14 +102,36 @@ export function UserMessageCard(props: { data: ChatMessage; ctx: RenderCtx; vars
     const g = geometry();
     if (!g) return undefined;
     const contentW = g.stack ? g.stack.width : 0;
-    const innerW = Math.min(g.innerW, Math.ceil(Math.max(contentW, 16)) + 2);
+    const peer = g.peerMessage;
+    const peerHeaderMinW = peer
+      ? Math.min(
+          g.innerW,
+          Math.max(
+            220,
+            `«${peer.senderTitle}» sohbetinden mesaj`.length * 7 +
+              (peer.senderProvider ? peer.senderProvider.length * 6.5 + 24 : 0) +
+              28
+          )
+        )
+      : 0;
+    const innerW = Math.min(g.innerW, Math.ceil(Math.max(contentW, peerHeaderMinW, 16)) + 2);
     return Math.min(g.maxW, innerW + 2 * props.vars.userCardPadX + 2 * props.vars.cardBorder);
   });
 
   const plainText = () => {
     const ctx = mCtx();
+    const peer = peerMessage();
     if (!ctx) return props.data.text;
-    return ctx.caches.parseBlocks(props.data.id, props.data.text).map(blockPlainText).join('\n\n');
+    const bodyText = peer ? peer.body : props.data.text;
+    const bodyPlain = ctx.caches
+      .parseBlocks(props.data.id, bodyText)
+      .map(blockPlainText)
+      .join('\n\n');
+    if (!peer) return bodyPlain;
+    const prefix = peer.senderProvider
+      ? `«${peer.senderTitle}» sohbetinden mesaj (${peer.senderProvider}):`
+      : `«${peer.senderTitle}» sohbetinden mesaj:`;
+    return `${prefix}\n${bodyPlain}`;
   };
 
   const clockTime = () => formatClockTime(props.data.createdAt, now());
@@ -154,12 +186,98 @@ export function UserMessageCard(props: { data: ChatMessage; ctx: RenderCtx; vars
       <Show when={hasBubble()}>
         <div
           data-user-bubble={props.data.id}
+          data-peer-message={peerMessage() ? 'true' : undefined}
           class={card}
           style={{
             ...assignInlineVars(cardVars, pxTokens({ ...styleVars(), height: bubbleH() })),
             ...(bubbleWidth() !== undefined ? { width: `${bubbleWidth()}px` } : {}),
+            ...(peerMessage()
+              ? {
+                  'border-color': `color-mix(in srgb, ${themeVars.link} 30%, transparent)`,
+                  'box-shadow': `inset 3px 0 0 0 color-mix(in srgb, ${themeVars.link} 78%, transparent)`,
+                  background: `color-mix(in srgb, ${themeVars.link} 6%, ${themeVars.userCardBg})`,
+                }
+              : {}),
           }}
         >
+          <Show when={peerMessage()}>
+            {(peer) => (
+              <div
+                data-peer-message-header=""
+                style={{
+                  display: 'flex',
+                  'align-items': 'center',
+                  gap: '6px',
+                  height: `${PEER_MESSAGE_HEADER_HEIGHT}px`,
+                  'padding-bottom': '4px',
+                  'box-sizing': 'border-box',
+                  'flex-shrink': '0',
+                  'min-width': '0',
+                  overflow: 'hidden',
+                  'font-size': '11.5px',
+                  'line-height': '16px',
+                  color: themeVars.fgMuted,
+                  'user-select': 'none',
+                }}
+              >
+                <svg
+                  width="12"
+                  height="12"
+                  viewBox="0 0 16 16"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.6"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  aria-hidden="true"
+                  style={{
+                    'flex-shrink': '0',
+                    color: themeVars.link,
+                  }}
+                >
+                  <path d="M3 8h9" />
+                  <path d="M8.5 4.5 12 8l-3.5 3.5" />
+                </svg>
+                <span
+                  style={{
+                    'min-width': '0',
+                    overflow: 'hidden',
+                    'text-overflow': 'ellipsis',
+                    'white-space': 'nowrap',
+                    'font-weight': '500',
+                    color: themeVars.fg,
+                  }}
+                  title={`«${peer().senderTitle}» sohbetinden mesaj`}
+                >
+                  {`«${peer().senderTitle}» sohbetinden mesaj`}
+                </span>
+                <Show when={peer().senderProvider}>
+                  {(provider) => (
+                    <span
+                      data-peer-message-provider=""
+                      style={{
+                        'flex-shrink': '0',
+                        display: 'inline-flex',
+                        'align-items': 'center',
+                        height: '18px',
+                        padding: '0 6px',
+                        'border-radius': '9999px',
+                        'font-size': '10.5px',
+                        'font-weight': '500',
+                        'line-height': '14px',
+                        'box-sizing': 'border-box',
+                        background: `color-mix(in srgb, ${themeVars.link} 15%, transparent)`,
+                        color: themeVars.link,
+                        border: `1px solid color-mix(in srgb, ${themeVars.link} 28%, transparent)`,
+                      }}
+                    >
+                      {provider()}
+                    </span>
+                  )}
+                </Show>
+              </div>
+            )}
+          </Show>
           <Show when={geometry()?.stack}>{(s) => <BlockStackView node={s()} />}</Show>
         </div>
       </Show>

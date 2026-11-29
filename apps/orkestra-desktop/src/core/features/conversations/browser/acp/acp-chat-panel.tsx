@@ -24,6 +24,7 @@ import type {
 import { Button, DropdownMenu, toast } from '@orkestra/ui/react/primitives';
 import {
   ArrowDown,
+  Check,
   ChevronDown,
   ChevronUp,
   Copy,
@@ -2630,6 +2631,8 @@ export const AcpChatPanel = observer(function AcpChatPanel() {
     store ? store.isEmpty && store.prefixTurnCount === 0 : false
   );
   const activeConversationId = store?.conversationId ?? null;
+  const [chatIdCopied, setChatIdCopied] = useState(false);
+  const copyChatIdTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
     setFocusedChatConversation(activeConversationId);
@@ -2638,7 +2641,41 @@ export const AcpChatPanel = observer(function AcpChatPanel() {
   useEffect(() => {
     setFindOpen(false);
     setCitations([]);
+    setChatIdCopied(false);
   }, [activeConversationId]);
+
+  useEffect(() => {
+    return () => {
+      if (copyChatIdTimerRef.current !== null) {
+        window.clearTimeout(copyChatIdTimerRef.current);
+      }
+    };
+  }, []);
+
+  const handleCopyChatId = useCallback(() => {
+    const id = store?.conversationId;
+    if (!id) return;
+    void navigator.clipboard.writeText(id).then(
+      () => {
+        setChatIdCopied(true);
+        if (copyChatIdTimerRef.current !== null) {
+          window.clearTimeout(copyChatIdTimerRef.current);
+        }
+        copyChatIdTimerRef.current = window.setTimeout(() => {
+          setChatIdCopied(false);
+          copyChatIdTimerRef.current = null;
+        }, 1500);
+        toast('Sohbet kimliği kopyalandı', {
+          description: `${id.slice(0, 8)}… — başka bir sohbete yapıştırıp bu sohbete mesaj atabilirsin.`,
+        });
+      },
+      () => {
+        toast.error('Kopyalanamadı', {
+          description: 'Sohbet kimliği panoya kopyalanamadı.',
+        });
+      }
+    );
+  }, [store]);
 
   // Turn Fold, ToolCallVisibility ve Pano kompakt adım listesi ayarını SolidJS ChatState'e canlı aktar.
   useEffect(() => {
@@ -3452,6 +3489,23 @@ export const AcpChatPanel = observer(function AcpChatPanel() {
                   </DropdownMenu.Item>
                 </DropdownMenu.Content>
               </DropdownMenu.Root>
+            )}
+            {showComposer && store && (
+              <Button
+                type="button"
+                variant="ghost"
+                size="xs"
+                onClick={handleCopyChatId}
+                className="shrink-0 text-foreground-muted hover:text-foreground"
+                aria-label="Sohbet kimliğini kopyala"
+                title="Sohbet kimliğini kopyala"
+              >
+                {chatIdCopied ? (
+                  <Check className="h-3.5 w-3.5 text-emerald-400" />
+                ) : (
+                  <Copy className="h-3.5 w-3.5" />
+                )}
+              </Button>
             )}
             {showComposer && <SpokenRepliesControl source={store} />}
             </div>

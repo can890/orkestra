@@ -819,10 +819,37 @@ test('default mode with requestClient forwards session/request_permission to cli
 });
 
 test('permission helpers', () => {
-  const servers = { 'orkestra-widgets': { command: 'n', args: [], disabled: false } };
+  const servers = {
+    'orkestra-widgets': { command: 'n', args: [], disabled: false },
+    'orkestra-extras': { command: 'n', args: [], disabled: false },
+  };
   assert.ok(
     isBuiltinMcpPermission({ toolCall: { name: 'orkestra-widgets/show_widget' } }, servers)
   );
+  for (const toolName of ['list_chats', 'read_chat_messages', 'send_chat_message']) {
+    assert.ok(
+      isBuiltinMcpPermission(
+        {
+          toolCall: {
+            name: 'call_mcp_tool',
+            rawInput: { ServerName: 'orkestra-extras', ToolName: toolName },
+          },
+        },
+        servers
+      )
+    );
+    assert.ok(
+      !isBuiltinMcpPermission(
+        {
+          toolCall: {
+            name: 'call_mcp_tool',
+            rawInput: { ServerName: 'orkestra-extras', ToolName: toolName },
+          },
+        },
+        { 'orkestra-extras': { disabled: true } }
+      )
+    );
+  }
   assert.ok(!isBuiltinMcpPermission({ toolCall: { name: 'other/show_widget' } }, servers));
   assert.ok(!isBuiltinMcpPermission({ toolCall: { name: 'run_command' } }, servers));
   assert.ok(

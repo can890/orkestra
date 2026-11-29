@@ -89,6 +89,9 @@ const BUILTIN_TOOLS = {
     'worktree_status',
     'pull_request_status',
     'ci_logs',
+    'list_chats',
+    'read_chat_messages',
+    'send_chat_message',
   ]),
   'orkestra-atlas': new Set(['atlas_search', 'atlas_project_history']),
 };

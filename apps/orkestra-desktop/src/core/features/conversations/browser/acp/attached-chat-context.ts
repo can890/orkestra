@@ -106,7 +106,9 @@ export async function buildReferencedChatsContext(
     const lines: string[] = [];
     // 1. Önce bellekteki canlı AcpChatStore'dan oku.
     const liveStores = acpChatRegistry.getAll(ref.taskId);
-    const liveStore = liveStores ? [...liveStores.values()][0] : undefined;
+    const liveEntry = liveStores ? [...liveStores.entries()][0] : undefined;
+    const liveConversationId = liveEntry?.[0];
+    const liveStore = liveEntry?.[1];
     if (liveStore) {
       const turns = transcriptTurns(liveStore.chatState.transcript.state);
       for (const turn of turns.slice(-8)) {
@@ -119,29 +121,33 @@ export async function buildReferencedChatsContext(
       }
     }
 
+    const convManager = conversationRegistry.get(ref.taskId);
+    const registryConvId = convManager
+      ? ([...convManager.activeAcpSessionIds][0] ??
+        [...convManager.activeTuiSessionIds][0] ??
+        [...convManager.conversations.keys()][0])
+      : undefined;
+    const conversationId = liveStore?.conversationId ?? liveConversationId ?? registryConvId;
+
     // 2. Bellekte yoksa kayıtlı sohbet önbelleğinden / diskten oku.
-    if (lines.length === 0) {
-      const convManager = conversationRegistry.get(ref.taskId);
-      const convId = convManager ? [...convManager.conversations.keys()][0] : undefined;
-      if (convId) {
-        try {
-          const acpClient = (await getConversationsClient()).acp as {
-            getCachedHistory?: (input: { conversationId: string }) => Promise<{
-              turns: Array<{ items: Array<{ kind: string; role?: string; text?: string }> }>;
-            }>;
-          };
-          const cached = await acpClient.getCachedHistory?.({ conversationId: convId });
-          for (const turn of (cached?.turns ?? []).slice(-8)) {
-            for (const item of turn.items) {
-              if (item.kind === 'message' && typeof item.text === 'string' && item.text.trim()) {
-                const roleLabel = item.role === 'user' ? 'Kullanıcı' : 'Asistan';
-                lines.push(`[${roleLabel}]: ${item.text.trim().slice(0, 700)}`);
-              }
+    if (lines.length === 0 && conversationId) {
+      try {
+        const acpClient = (await getConversationsClient()).acp as {
+          getCachedHistory?: (input: { conversationId: string }) => Promise<{
+            turns: Array<{ items: Array<{ kind: string; role?: string; text?: string }> }>;
+          }>;
+        };
+        const cached = await acpClient.getCachedHistory?.({ conversationId });
+        for (const turn of (cached?.turns ?? []).slice(-8)) {
+          for (const item of turn.items) {
+            if (item.kind === 'message' && typeof item.text === 'string' && item.text.trim()) {
+              const roleLabel = item.role === 'user' ? 'Kullanıcı' : 'Asistan';
+              lines.push(`[${roleLabel}]: ${item.text.trim().slice(0, 700)}`);
             }
           }
-        } catch {
-          // Okunamazsa yalnızca başlığı referans olarak ekle.
         }
+      } catch {
+        // Okunamazsa yalnızca başlığı referans olarak ekle.
       }
     }
 
@@ -149,7 +155,13 @@ export async function buildReferencedChatsContext(
       lines.length > 0
         ? lines.slice(-14).join('\n\n')
         : '(Sohbet özeti okunamadı; yalnız sohbet başlığı referans verildi.)';
-    blocks.push(`<referenced_chat title="${ref.title.replace(/"/g, "'")}">\n${body}\n</referenced_chat>`);
+    const safeTitle = ref.title.replace(/"/g, "'");
+    const attrs = [
+      `title="${safeTitle}"`,
+      ...(conversationId ? [`conversation_id="${conversationId.replace(/"/g, "'")}"`] : []),
+      `task_id="${ref.taskId.replace(/"/g, "'")}"`,
+    ].join(' ');
+    blocks.push(`<referenced_chat ${attrs}>\n${body}\n</referenced_chat>`);
   }
 
   return blocks.length > 0 ? blocks.join('\n\n') : undefined;

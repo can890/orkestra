@@ -1,7 +1,9 @@
+import { createPeerChatActionsFromController } from '@core/features/agent-extensions/node/peer-chat-actions';
 import { conversationEvents } from '@core/features/conversations/api/node/conversation-events';
 import { conversationWireEvents } from '@core/features/conversations/node/event-host';
 import { loadActiveAgentStatusConversationIds } from '@core/features/conversations/node/load-active-agent-status-conversation-ids';
 import { applyAgentSessionTitle } from '@core/features/conversations/node/renameConversation';
+import { getProjects } from '@core/features/projects/node/operations/getProjects';
 import { acpAgentStatusBridge } from '@main/core/acp/agent-status-bridge';
 import { setAgentStatusConversationEventPublisher } from '@main/core/agent-status/agent-status-service';
 import { tuiAgentStatusBridge } from '@main/core/agent-status/tui-agent-status-bridge';
@@ -23,6 +25,17 @@ export function installGateway(
 ): void {
   installDesktopWire();
   registerDesktopWireControllers(controllers);
+  // Sohbetler arası mesajlaşma araçları (`list_chats`, `read_chat_messages`, `send_chat_message`)
+  // denetleyiciler ayağa kalktıktan sonra `orkestra-extras` MCP sunucusuna bağlanır.
+  const conversationsController = controllers.controllers.conversations;
+  if (conversationsController) {
+    services.t3AgentTools.setPeerChatActions(
+      createPeerChatActionsFromController({
+        conversationsController,
+        getProjects: () => getProjects(database.db),
+      })
+    );
+  }
   const devServerBridgeParticipant = createDesktopDevServerBridgeParticipant(
     runtimes.broker,
     database.workspaceIdentity

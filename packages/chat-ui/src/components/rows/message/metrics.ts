@@ -2,6 +2,11 @@ import type { StackLayout } from '@core/compose';
 import type { MeasureCtx, Measured } from '@core/define';
 import { layoutBlockStack } from '@core/layout/block-stack';
 import type { ChatImageAttachment } from '@/model';
+import {
+  PEER_MESSAGE_HEADER_HEIGHT,
+  parsePeerChatMessage,
+  type ParsedPeerChatMessage,
+} from './peer-chat-message';
 
 export const USER_BUBBLE_MAX_RATIO = 0.78;
 export const ATTACH_FILE_PILL_H = 32;
@@ -99,6 +104,7 @@ export type UserMessageGeometry = {
   innerW: number;
   stripH: number;
   stack: Measured<StackLayout> | null;
+  peerMessage: ParsedPeerChatMessage | null;
   hasBubble: boolean;
   bubbleH: number;
   totalH: number;
@@ -112,20 +118,24 @@ export function userMessageGeometry(
   const maxW = userBubbleMaxWidth(ctx.width);
   const innerW = userInnerWidth(ctx.width, vars);
   const stripH = attachStripHeight(item.attachments, maxW, vars);
-  const blocks = ctx.caches.parseBlocks(item.id, item.text);
+  const peerMessage = parsePeerChatMessage(item.text);
+  const bodyText = peerMessage ? peerMessage.body : item.text;
+  const blocks = ctx.caches.parseBlocks(item.id, bodyText);
   const stack =
     blocks.length > 0
       ? layoutBlockStack(blocks, { ...ctx, width: innerW }, { isCollapsed: ctx.isCollapsed })
       : null;
   // A message with only attachments has no bubble; an entirely empty one keeps a one-line bubble.
-  const hasBubble = stack !== null || stripH === 0;
+  const hasBubble = stack !== null || peerMessage !== null || stripH === 0;
   const textH = stack ? stack.height : ctx.theme.fonts.body.lineHeight;
-  const bubbleH = hasBubble ? textH + 2 * vars.userCardPadY + 2 * vars.cardBorder : 0;
+  const peerHeaderH = peerMessage ? PEER_MESSAGE_HEADER_HEIGHT : 0;
+  const bubbleH = hasBubble ? peerHeaderH + textH + 2 * vars.userCardPadY + 2 * vars.cardBorder : 0;
   return {
     maxW,
     innerW,
     stripH,
     stack,
+    peerMessage,
     hasBubble,
     bubbleH,
     totalH: stripH + bubbleH + vars.userFooterH,
