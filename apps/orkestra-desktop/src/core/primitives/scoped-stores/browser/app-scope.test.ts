@@ -55,4 +55,53 @@ describe('app scope', () => {
     createAppScope(testContributions());
     expect(getAppStores().get(machinesToken)).not.toBe(machines);
   });
+
+  it('allows contributions to read getAppStores() during synchronous activate', () => {
+    const dependentToken = scopedStoreToken<{ resolved: FakeMachines | undefined }>(
+      'test.dependent'
+    );
+    createAppScope([
+      ...testContributions(),
+      contributeScopedStore({
+        token: dependentToken,
+        create: () => ({ resolved: undefined }),
+        activate: (store) => {
+          store.resolved = getAppStores().get(machinesToken);
+        },
+      }),
+    ]);
+
+    expect(getAppStores().get(dependentToken).resolved).toBe(getAppStores().get(machinesToken));
+  });
+
+  it('clears and disposes the app scope if activate throws', () => {
+    const failingToken = scopedStoreToken<object>('test.failing');
+    const createdMachines: FakeMachines[] = [];
+
+    expect(() =>
+      createAppScope([
+        contributeScopedStore({
+          token: machinesToken,
+          create: () => {
+            const instance = new FakeMachines();
+            createdMachines.push(instance);
+            return instance;
+          },
+          dispose: (store) => {
+            store.disposed = true;
+          },
+        }),
+        contributeScopedStore({
+          token: failingToken,
+          create: () => ({}),
+          activate: () => {
+            throw new Error('activate boom');
+          },
+        }),
+      ])
+    ).toThrowError('activate boom');
+
+    expect(createdMachines[0]?.disposed).toBe(true);
+    expect(() => getAppStores()).toThrowError(/createAppScope must run in renderer bootstrap/);
+  });
 });

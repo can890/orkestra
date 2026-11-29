@@ -2,6 +2,7 @@ import { toast } from '@orkestra/ui/react/primitives';
 import { comparer, reaction } from 'mobx';
 import { getConversationsClient } from '@core/features/conversations/api/browser/client';
 import { asAvailableProject } from '@core/features/projects/api/browser/stores/project-selectors';
+import type { ProjectManagerStore } from '@core/features/projects/api/browser/stores/project-manager';
 import { projectManagerStoreToken } from '@core/features/projects/contributions/app-store-tokens';
 import { getTasksWireClient } from '@core/features/tasks/api/browser/client';
 import { handleTaskMovedEvent } from '@core/features/tasks/api/browser/task-move-coordinator';
@@ -20,6 +21,7 @@ import {
 } from '@core/primitives/scoped-stores/browser';
 
 const sidebarStoreToken = scopedStoreToken<SidebarStore>('workbench.sidebar');
+const sidebarProjects = new WeakMap<SidebarStore, ProjectManagerStore>();
 const sidebarSubscriptions = new WeakMap<SidebarStore, () => void>();
 const sidebarNavigationControllerToken = scopedStoreToken<SidebarNavigationController>(
   'workbench.sidebar-navigation'
@@ -30,25 +32,33 @@ const sidebarNavigationControllerToken = scopedStoreToken<SidebarNavigationContr
 export const workbenchAppStoreContributions: readonly AppScopedStoreContribution[] = [
   contributeScopedStore({
     token: sidebarStoreToken,
-    create: (_context, stores) => new SidebarStore(stores.get(projectManagerStoreToken)),
+    create: (_context, stores) => {
+      const projects = stores.get(projectManagerStoreToken);
+      const sidebar = new SidebarStore(projects);
+      sidebarProjects.set(sidebar, projects);
+      return sidebar;
+    },
     activate: (sidebar) => {
       const loading = new Map<string, Set<string>>();
       let stopProjectSync: (() => void) | undefined;
-      let stopNewProjectAutoExpand: (() => void) | undefined;
       let disposed = false;
       let unsubscribe: (() => void) | undefined;
       let unsubscribeTaskEvents: (() => void) | undefined;
-      const projectsForAutoExpand = getAppStores().get(projectManagerStoreToken);
+      const projectsForAutoExpand =
+        sidebarProjects.get(sidebar) ?? getAppStores().get(projectManagerStoreToken);
       let seenInitialProjects = false;
       let knownProjectIds = new Set<string>();
-      void projectsForAutoExpand.load().then(() => {
-        if (disposed) return;
-        knownProjectIds = new Set(
-          [...projectsForAutoExpand.projects.keys()].filter((id) => !isFreeChatProjectId(id))
-        );
-        seenInitialProjects = true;
-      });
-      stopNewProjectAutoExpand = reaction(
+      void projectsForAutoExpand
+        .load()
+        .then(() => {
+          if (disposed) return;
+          knownProjectIds = new Set(
+            [...projectsForAutoExpand.projects.keys()].filter((id) => !isFreeChatProjectId(id))
+          );
+          seenInitialProjects = true;
+        })
+        .catch((error) => log.warn('Sidebar initial projects load failed', error));
+      const stopNewProjectAutoExpand = reaction(
         () => [...projectsForAutoExpand.projects.keys()].filter((id) => !isFreeChatProjectId(id)),
         (currentIds) => {
           if (!seenInitialProjects) return;
@@ -158,7 +168,7 @@ export const workbenchAppStoreContributions: readonly AppScopedStoreContribution
         unsubscribeTaskEvents?.();
         unsubscribeSnoozeExpired();
         stopProjectSync?.();
-        stopNewProjectAutoExpand?.();
+        stopNewProjectAutoExpand();
         loading.clear();
       });
     },

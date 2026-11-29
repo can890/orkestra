@@ -27,8 +27,14 @@ export function createAppScope(contributions: readonly AppScopedStoreContributio
     );
   }
   const host = new ScopedStoreHost<AppScopedStoreContext>({}, contributions);
-  host.activate();
   appScopeHost = host;
+  try {
+    host.activate();
+  } catch (error) {
+    appScopeHost = undefined;
+    host.dispose();
+    throw error;
+  }
 }
 
 /** Lookup for app-scoped stores. Selectors in owning slices are the public access path. */
