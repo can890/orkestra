@@ -121,6 +121,29 @@ export const SidebarVirtualList = observer(function SidebarVirtualList() {
   // task in a collapsed project needs one rerun after `revealProject`.
   const rowsRef = useRef(rows);
   rowsRef.current = rows;
+  const firstRowKey =
+    rows[0]?.kind === 'project'
+      ? `project:${rows[0].projectId}`
+      : rows[0]?.kind === 'task'
+        ? `task:${rows[0].projectId}:${rows[0].taskId}`
+        : '';
+  const pendingScrollProjectId = sidebarStore.pendingScrollProjectId;
+
+  useEffect(() => {
+    virtualizer.measure();
+  }, [firstRowKey, virtualizer]);
+
+  useEffect(() => {
+    if (!pendingScrollProjectId) return;
+    const projectIndex = rows.findIndex(
+      (row) => row.kind === 'project' && row.projectId === pendingScrollProjectId
+    );
+    if (projectIndex < 0) return;
+    virtualizer.measure();
+    virtualizer.scrollToIndex(projectIndex, { align: 'start' });
+    sidebarStore.consumeScrollProject(pendingScrollProjectId);
+  }, [pendingScrollProjectId, rows, sidebarStore, virtualizer]);
+
   useEffect(() => {
     let targetProjectId: string | null = null;
     let targetTaskId: string | null = null;
@@ -151,7 +174,12 @@ export const SidebarVirtualList = observer(function SidebarVirtualList() {
     });
 
     if (activeIndex >= 0) {
-      virtualizer.scrollToIndex(activeIndex, { align: 'auto' });
+      const parentRow = activeIndex > 0 ? rowsRef.current[activeIndex - 1] : undefined;
+      const scrollIndex =
+        targetTaskId && parentRow?.kind === 'project' && parentRow.projectId === targetProjectId
+          ? activeIndex - 1
+          : activeIndex;
+      virtualizer.scrollToIndex(scrollIndex, { align: 'auto' });
     } else if (targetTaskId && !isFreeChatProjectId(targetProjectId)) {
       sidebarStore.revealTask(targetProjectId, targetTaskId);
     }

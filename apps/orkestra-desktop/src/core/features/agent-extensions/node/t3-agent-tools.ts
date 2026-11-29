@@ -45,7 +45,8 @@ const T3_EXTRAS_INSTRUCTIONS = [
   'Orkestra workflow tools for live step checklists, interactive in-chat mini terminals, automatic project creation/chat migration, secrets, git worktrees, and GitHub PR/CI checks.',
   '- Use update_steps to show and update a live checklist in the chat UI for any multi-step task (mark active step in_progress and completed steps completed).',
   '- Use open_mini_terminal whenever the user should run, watch, or interact with a shell command right inside the chat (e.g. dev servers, interactive logins/QR pairing, sudo/ssh commands, installs, tests, or quick diagnostics). Sovra renders an interactive mini terminal card in the conversation where the user can edit/run it inline or launch it in the side terminal.',
-  '- Use create_project_and_move_chat whenever the user (especially in a free chat outside a project) asks to create a new project folder/workspace for their idea and move this conversation into it. Sovra creates the directory, adds it to Projects in the sidebar, and moves this chat there automatically.',
+  '- Use create_project to add a local directory as a standalone Project in Sovra’s sidebar (under Projects) without moving the current chat, so the user can open chats directly under that project.',
+  '- Use create_project_and_move_chat whenever the user asks to create/register a project folder/workspace and move this conversation into it. Sovra creates or registers the directory, adds it to Projects in the sidebar (expanded and scrolled into view), and moves this chat there automatically.',
   '- Use move_chat_to_project when the user asks to move the current chat into an existing Sovra project.',
   '- Use request_secret when a command needs a secret/token/PIN from the user; never ask for secrets in plain chat.',
   '- Use worktree_status to inspect current branch, worktree path, and origin/main divergence.',
@@ -127,6 +128,42 @@ const UPDATE_STEPS_TOOL = {
   annotations: { title: 'Update live step checklist', readOnlyHint: true, openWorldHint: false },
 } as const;
 
+const CREATE_PROJECT_TOOL = {
+  name: 'create_project',
+  description:
+    'Create or register a local folder as a standalone Project in Sovra’s sidebar (under Projects) without moving the current chat, so chats can be opened directly under that project.',
+  inputSchema: {
+    type: 'object',
+    properties: {
+      name: {
+        type: 'string',
+        description: 'Project display name and folder name (e.g. "donutbrowser" or "Fatura Takip").',
+      },
+      parent_directory: {
+        type: 'string',
+        description:
+          'Optional parent directory in which to create the project folder (e.g. "~/Developer"). Omit to use Sovra’s default projects directory.',
+      },
+      path: {
+        type: 'string',
+        description:
+          'Optional exact full path for an existing or new local project folder (e.g. "/Users/selim/Developer/donutbrowser").',
+      },
+      init_git: {
+        type: 'boolean',
+        description: 'Whether to initialize a git repository if missing (default: false).',
+      },
+    },
+    required: ['name'],
+    additionalProperties: false,
+  },
+  annotations: {
+    title: 'Create standalone project',
+    readOnlyHint: false,
+    openWorldHint: false,
+  },
+} as const;
+
 const CREATE_PROJECT_AND_MOVE_CHAT_TOOL = {
   name: 'create_project_and_move_chat',
   description:
@@ -202,6 +239,7 @@ const MOVE_CHAT_TO_PROJECT_TOOL = {
 const T3_EXTRAS_TOOLS = [
   UPDATE_STEPS_TOOL,
   OPEN_MINI_TERMINAL_TOOL,
+  CREATE_PROJECT_TOOL,
   CREATE_PROJECT_AND_MOVE_CHAT_TOOL,
   MOVE_CHAT_TO_PROJECT_TOOL,
   {
@@ -474,7 +512,9 @@ export class T3AgentTools implements ConversationMcpServerProvider {
         ? T3_EXTRAS_TOOLS
         : T3_EXTRAS_TOOLS.filter(
             (tool) =>
-              tool.name !== 'create_project_and_move_chat' && tool.name !== 'move_chat_to_project'
+              tool.name !== 'create_project' &&
+              tool.name !== 'create_project_and_move_chat' &&
+              tool.name !== 'move_chat_to_project'
           );
       return {
         name: T3_EXTRAS_MCP_SERVER_NAME,
@@ -504,6 +544,8 @@ export class T3AgentTools implements ConversationMcpServerProvider {
     }
 
     switch (name) {
+      case 'create_project':
+        return this.runCreateProject(args);
       case 'create_project_and_move_chat':
         return this.runCreateProjectAndMoveChat(conversationId, convCtx?.taskId, args);
       case 'move_chat_to_project':
@@ -521,6 +563,34 @@ export class T3AgentTools implements ConversationMcpServerProvider {
       default:
         return failure(`Unknown tool: ${name}`);
     }
+  }
+
+  private async runCreateProject(args: Record<string, unknown>): Promise<AgentToolCallResult> {
+    if (!this.deps.projectChatActions?.createProject) {
+      return failure('Project creation is not enabled in this session.');
+    }
+    const name = typeof args.name === 'string' ? args.name.trim() : '';
+    if (!name) {
+      return failure('Parameter "name" must be a non-empty project name.');
+    }
+    const parentDirectory =
+      typeof args.parent_directory === 'string' && args.parent_directory.trim()
+        ? args.parent_directory.trim()
+        : undefined;
+    const path =
+      typeof args.path === 'string' && args.path.trim() ? args.path.trim() : undefined;
+    const initGit = typeof args.init_git === 'boolean' ? args.init_git : false;
+
+    const result = await this.deps.projectChatActions.createProject({
+      name,
+      parentDirectory,
+      path,
+      initGit,
+    });
+    if (!result.success) {
+      return failure(result.error);
+    }
+    return text(JSON.stringify(result.data, null, 2));
   }
 
   private async runCreateProjectAndMoveChat(

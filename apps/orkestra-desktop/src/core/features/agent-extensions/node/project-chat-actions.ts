@@ -17,6 +17,22 @@ import {
   type ProjectPlacementError,
 } from '@core/primitives/projects/api';
 
+export type CreateProjectOnlyInput = {
+  name: string;
+  parentDirectory?: string;
+  path?: string;
+  initGit?: boolean;
+};
+
+export type CreateProjectOnlySuccess = {
+  created: boolean;
+  projectId: string;
+  projectName: string;
+  projectPath: string;
+  workspaceId: string | null;
+  note: string;
+};
+
 export type CreateProjectAndMoveChatInput = {
   taskId: string;
   name: string;
@@ -49,6 +65,9 @@ export type ProjectChatActionSuccess = {
 };
 
 export type ProjectChatActions = {
+  createProject?(
+    input: CreateProjectOnlyInput
+  ): Promise<Result<CreateProjectOnlySuccess, string>>;
   createProjectAndMoveChat(
     input: CreateProjectAndMoveChatInput
   ): Promise<Result<ProjectChatActionSuccess, string>>;
@@ -123,70 +142,106 @@ export function createProjectChatActions(deps: ProjectChatActionsDeps): ProjectC
     });
   }
 
+  async function ensureLocalProject(input: {
+    name: string;
+    parentDirectory?: string;
+    path?: string;
+    initGit: boolean;
+  }): Promise<Result<{ project: Project; created: boolean }, string>> {
+    const displayName = input.name.trim();
+    if (!displayName) {
+      return err('Project name cannot be empty.');
+    }
+
+    let targetPath: string;
+    let existingProject: Project | undefined;
+
+    if (input.path?.trim()) {
+      targetPath = expandLocalPath(input.path);
+      existingProject = await deps.getProjectByPath(LOCAL_HOST_REF, targetPath);
+    } else if (input.parentDirectory?.trim()) {
+      const parentDir = expandLocalPath(input.parentDirectory);
+      await mkdir(parentDir, { recursive: true });
+      const dest = await deps.placement.resolveRepositoryDestination(
+        LOCAL_HOST_REF,
+        displayName,
+        parentDir
+      );
+      if (!dest.success) {
+        return err(dest.error.message);
+      }
+      targetPath = dest.data;
+    } else {
+      const ensuredRoot = await deps.ensureDefaultRepositoriesRoot(LOCAL_HOST_REF);
+      if (!ensuredRoot.success) {
+        return err(ensuredRoot.error.message);
+      }
+      const dest = await deps.placement.resolveRepositoryDestination(LOCAL_HOST_REF, displayName);
+      if (!dest.success) {
+        return err(dest.error.message);
+      }
+      targetPath = dest.data;
+    }
+
+    if (existingProject && existingProject.id !== FREE_CHAT_PROJECT_ID) {
+      return ok({ project: existingProject, created: false });
+    }
+
+    await mkdir(targetPath, { recursive: true });
+
+    const created = await deps.createProject({
+      type: 'local',
+      name: displayName,
+      path: targetPath,
+      initGitRepository: input.initGit,
+    });
+    if (!created.success) {
+      // Yol zaten başka bir projeye bağlıysa (yarış durumu), o projeyi döndür.
+      const fallback = await deps.getProjectByPath(LOCAL_HOST_REF, targetPath);
+      if (fallback && fallback.id !== FREE_CHAT_PROJECT_ID) {
+        return ok({ project: fallback, created: false });
+      }
+      const errMessage =
+        'message' in created.error && typeof created.error.message === 'string'
+          ? created.error.message
+          : `Could not create project (${created.error.type}).`;
+      return err(errMessage);
+    }
+
+    return ok({ project: created.data, created: true });
+  }
+
   return {
-    async createProjectAndMoveChat(input) {
-      const displayName = input.name.trim();
-      if (!displayName) {
-        return err('Project name cannot be empty.');
-      }
-
-      const initGit = input.initGit ?? true;
-      let targetPath: string;
-      let existingProject: Project | undefined;
-
-      if (input.path?.trim()) {
-        targetPath = expandLocalPath(input.path);
-        existingProject = await deps.getProjectByPath(LOCAL_HOST_REF, targetPath);
-      } else if (input.parentDirectory?.trim()) {
-        const parentDir = expandLocalPath(input.parentDirectory);
-        await mkdir(parentDir, { recursive: true });
-        const dest = await deps.placement.resolveRepositoryDestination(
-          LOCAL_HOST_REF,
-          displayName,
-          parentDir
-        );
-        if (!dest.success) {
-          return err(dest.error.message);
-        }
-        targetPath = dest.data;
-      } else {
-        const ensuredRoot = await deps.ensureDefaultRepositoriesRoot(LOCAL_HOST_REF);
-        if (!ensuredRoot.success) {
-          return err(ensuredRoot.error.message);
-        }
-        const dest = await deps.placement.resolveRepositoryDestination(LOCAL_HOST_REF, displayName);
-        if (!dest.success) {
-          return err(dest.error.message);
-        }
-        targetPath = dest.data;
-      }
-
-      if (existingProject && existingProject.id !== FREE_CHAT_PROJECT_ID) {
-        return moveAndFormat(existingProject, input.taskId, false, input.chatTitle);
-      }
-
-      await mkdir(targetPath, { recursive: true });
-
-      const created = await deps.createProject({
-        type: 'local',
-        name: displayName,
-        path: targetPath,
-        initGitRepository: initGit,
+    async createProject(input) {
+      const ensured = await ensureLocalProject({
+        name: input.name,
+        parentDirectory: input.parentDirectory,
+        path: input.path,
+        initGit: input.initGit ?? false,
       });
-      if (!created.success) {
-        // Yol zaten başka bir projeye bağlıysa (yarış durumu), o projeye taşımayı dene.
-        const fallback = await deps.getProjectByPath(LOCAL_HOST_REF, targetPath);
-        if (fallback && fallback.id !== FREE_CHAT_PROJECT_ID) {
-          return moveAndFormat(fallback, input.taskId, false, input.chatTitle);
-        }
-        const errMessage =
-          'message' in created.error && typeof created.error.message === 'string'
-            ? created.error.message
-            : `Could not create project (${created.error.type}).`;
-        return err(errMessage);
-      }
+      if (!ensured.success) return ensured;
+      const { project, created } = ensured.data;
+      return ok({
+        created,
+        projectId: project.id,
+        projectName: project.name,
+        projectPath: project.path,
+        workspaceId: project.repositoryWorkspaceId ?? null,
+        note: created
+          ? `Project "${project.name}" was added to Sovra Projects at "${project.path}". Users can open chats directly under it in the sidebar.`
+          : `Project "${project.name}" is already registered in Sovra Projects at "${project.path}".`,
+      });
+    },
 
-      return moveAndFormat(created.data, input.taskId, true, input.chatTitle);
+    async createProjectAndMoveChat(input) {
+      const ensured = await ensureLocalProject({
+        name: input.name,
+        parentDirectory: input.parentDirectory,
+        path: input.path,
+        initGit: input.initGit ?? true,
+      });
+      if (!ensured.success) return ensured;
+      return moveAndFormat(ensured.data.project, input.taskId, ensured.data.created, input.chatTitle);
     },
 
     async moveChatToProject(input) {

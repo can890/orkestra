@@ -109,7 +109,11 @@ export async function moveTaskToProject(
 
   const fromProjectId = existingTask.projectId;
   const conversationRows = await db
-    .select({ id: conversations.id, provider: conversations.provider })
+    .select({
+      id: conversations.id,
+      provider: conversations.provider,
+      providerSessionId: conversations.providerSessionId,
+    })
     .from(conversations)
     .where(and(eq(conversations.taskId, taskId), liveConversations()));
   const conversationIds = conversationRows.map((row) => row.id);
@@ -159,8 +163,16 @@ export async function moveTaskToProject(
 
     if (!row) return undefined;
 
-    for (const convId of conversationIds) {
-      conversationRegistry.annotate(convId, { projectId: toProjectId }, tx);
+    for (const convRow of conversationRows) {
+      conversationRegistry.annotate(convRow.id, { projectId: toProjectId }, tx);
+      tx.update(conversations)
+        .set({
+          workspacePath: targetProject.path,
+          ...(!convRow.providerSessionId ? { cwd: targetProject.path } : {}),
+          updatedAt: sql`CURRENT_TIMESTAMP`,
+        })
+        .where(eq(conversations.id, convRow.id))
+        .run();
     }
 
     tx.update(terminals)

@@ -56,6 +56,13 @@ export async function handleTaskMovedEvent(event: TaskMovedEvent): Promise<void>
   try {
     // 1. Hedef projenin proje listesinde görünüp bağlamının hazırlanmasını bekle.
     const projectManager = getProjectManagerStore();
+    await when(() => projectManager.projects.has(toProjectId), {
+      timeout: TARGET_READY_TIMEOUT_MS,
+    }).catch(() => undefined);
+    const targetProjectStore = projectManager.projects.get(toProjectId);
+    if (targetProjectStore?.data && targetProjectStore.context === null) {
+      void projectManager.hydrateProjectContext(toProjectId);
+    }
     await when(
       () => projectManager.projects.get(toProjectId)?.context?.kind === 'available',
       { timeout: TARGET_READY_TIMEOUT_MS }
@@ -80,10 +87,11 @@ export async function handleTaskMovedEvent(event: TaskMovedEvent): Promise<void>
       taskViewDef({ projectId: toProjectId, taskId })
     );
 
-    // 5. Sol kenar çubuğunda hedef projeyi kalıcı olarak aç ve taşınan sohbeti göster.
+    // 5. Sol kenar çubuğunda hedef projeyi kalıcı olarak aç, taşınan sohbeti göster ve proje başlığını görünür alana kaydır.
     const sidebar = getSidebarStore();
     sidebar.expandProject(toProjectId);
     sidebar.revealTask(toProjectId, taskId);
+    sidebar.requestScrollToProject(toProjectId);
 
     // 6. Kaynak projedeki eski görev örneğini gezinmeyi bozmadan temizle.
     clearTaskMoving(taskId);

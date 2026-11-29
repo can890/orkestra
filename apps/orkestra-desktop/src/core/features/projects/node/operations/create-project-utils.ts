@@ -3,6 +3,7 @@ import { err, ok, type Result } from '@orkestra/shared';
 import { log } from '@orkestra/shared/logger';
 import { hostPathFromNative, nativePathFromHost } from '@core/primitives/desktop-runtime/api';
 import {
+  bareRefName,
   remoteNameFromQualifiedRef,
   resolveBaseRefFromRemoteDefault,
 } from '@core/primitives/git/api';
@@ -20,15 +21,47 @@ export async function resolveProjectBaseRef(
 
   try {
     const [defaultBranch, refs] = await Promise.all([
-      git.repository.getDefaultBranch({ ...repository, remote: remoteName }),
+      git.repository
+        .getDefaultBranch({ ...repository, remote: remoteName })
+        .catch(() => ({ success: false as const, error: undefined })),
       git.repository.model.state(repository, 'refs').snapshot(),
     ]);
-    if (!defaultBranch.success) throw new Error(gitErrorMessage(defaultBranch.error));
-    return resolveBaseRefFromRemoteDefault({
+    const branches = refs.data.branches.map(toBranchRef);
+    const gitDefaultBranch =
+      defaultBranch.success ? (defaultBranch.data.branch ?? undefined) : undefined;
+    const candidate = resolveBaseRefFromRemoteDefault({
       detectedBaseRef,
-      gitDefaultBranch: defaultBranch.data.branch ?? undefined,
-      branches: refs.data.branches.map(toBranchRef),
+      gitDefaultBranch,
+      branches,
     });
+
+    // Uzak dal referansı (ör. sığ etiket klonunda `origin/main`) yerelde yoksa kırık uzak ref
+    // kaydetmek yerine var olan yerel dala düş.
+    const candidateRemote = remoteNameFromQualifiedRef(candidate);
+    if (candidateRemote && branches.length > 0) {
+      const candidateBranch = bareRefName(candidate);
+      const hasRemoteCandidate = branches.some(
+        (b) => b.type === 'remote' && b.remote.name === candidateRemote && b.branch === candidateBranch
+      );
+      if (!hasRemoteCandidate) {
+        const localBranches = branches.filter((b) => b.type === 'local');
+        const preferredNames = [
+          candidateBranch,
+          bareRefName(detectedBaseRef),
+          'main',
+          'master',
+        ];
+        const fallbackLocal =
+          preferredNames
+            .map((name) => localBranches.find((b) => b.branch === name))
+            .find((b) => b !== undefined) ?? localBranches[0];
+        if (fallbackLocal) {
+          return fallbackLocal.branch;
+        }
+      }
+    }
+
+    return candidate;
   } catch (error) {
     log.debug('Failed to resolve project base ref, using detected base ref', {
       detectedBaseRef,

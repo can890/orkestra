@@ -162,6 +162,7 @@ export class SidebarStore {
 
   searchQuery = '';
   statusFilter: SidebarStatusFilter = 'all';
+  pendingScrollProjectId: string | null = null;
 
   constructor(private readonly projectManager: ProjectManagerStore) {
     // `_handle` must stay observable: computeds reading `state` before the
@@ -721,6 +722,18 @@ export class SidebarStore {
     this._revealedProjectIds.add(projectId);
     if (!this.state.expandedProjectIds.includes(projectId)) {
       this.updateExpandedProjects((ids) => (ids.includes(projectId) ? ids : [...ids, projectId]));
+    }
+  }
+
+  /** Sol kenar çubuğunun ilgili proje başlığına tek seferlik kaydırılmasını ister. */
+  requestScrollToProject(projectId: string): void {
+    this.pendingScrollProjectId = projectId;
+  }
+
+  /** Kaydırma uygulandıktan sonra bekleyen proje kaydırma isteğini temizler. */
+  consumeScrollProject(projectId: string): void {
+    if (this.pendingScrollProjectId === projectId) {
+      this.pendingScrollProjectId = null;
     }
   }
 

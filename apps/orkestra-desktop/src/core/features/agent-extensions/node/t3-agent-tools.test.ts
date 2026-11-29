@@ -77,6 +77,16 @@ describe('T3AgentTools project creation & chat migration', () => {
         args: [],
       })),
     };
+    const createProject = vi.fn(async () =>
+      ok({
+        created: true,
+        projectId: 'proj-standalone',
+        projectName: 'donutbrowser',
+        projectPath: '/Users/test/Developer/donutbrowser',
+        workspaceId: 'ws-standalone',
+        note: 'added',
+      })
+    );
     const createProjectAndMoveChat = vi.fn(async () =>
       ok({
         created: true,
@@ -112,7 +122,7 @@ describe('T3AgentTools project creation & chat migration', () => {
       tools: toolsHost as never,
       secretsTmpDir: join(tmpdir(), 'orkestra-test-secrets'),
       logger: noopLogger,
-      projectChatActions: { createProjectAndMoveChat, moveChatToProject },
+      projectChatActions: { createProject, createProjectAndMoveChat, moveChatToProject },
     });
 
     await service.conversationMcpServers({
@@ -127,8 +137,21 @@ describe('T3AgentTools project creation & chat migration', () => {
     const described = (await registeredHandler!('conv-1', 'describe', {})) as {
       tools: Array<{ name: string }>;
     };
+    expect(described.tools.map((t) => t.name)).toContain('create_project');
     expect(described.tools.map((t) => t.name)).toContain('create_project_and_move_chat');
     expect(described.tools.map((t) => t.name)).toContain('move_chat_to_project');
+
+    const standaloneResult = (await registeredHandler!('conv-1', 'call', {
+      name: 'create_project',
+      arguments: { name: 'donutbrowser', path: '/Users/test/Developer/donutbrowser' },
+    })) as { content: Array<{ text: string }>; isError?: boolean };
+    expect(standaloneResult.isError).toBeUndefined();
+    expect(createProject).toHaveBeenCalledWith({
+      name: 'donutbrowser',
+      parentDirectory: undefined,
+      path: '/Users/test/Developer/donutbrowser',
+      initGit: false,
+    });
 
     const createdResult = (await registeredHandler!('conv-1', 'call', {
       name: 'create_project_and_move_chat',

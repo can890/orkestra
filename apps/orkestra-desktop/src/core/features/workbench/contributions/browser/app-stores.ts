@@ -11,6 +11,7 @@ import { SidebarNavigationController } from '@core/features/workbench/browser/si
 import { SidebarStore } from '@core/features/workbench/browser/sidebar/sidebar-store';
 import { log } from '@core/primitives/logging/browser/logger';
 import { navigationStoreToken } from '@core/primitives/navigation/browser/app-stores';
+import { isFreeChatProjectId } from '@core/primitives/projects/api';
 import {
   contributeScopedStore,
   getAppStores,
@@ -33,9 +34,37 @@ export const workbenchAppStoreContributions: readonly AppScopedStoreContribution
     activate: (sidebar) => {
       const loading = new Map<string, Set<string>>();
       let stopProjectSync: (() => void) | undefined;
+      let stopNewProjectAutoExpand: (() => void) | undefined;
       let disposed = false;
       let unsubscribe: (() => void) | undefined;
       let unsubscribeTaskEvents: (() => void) | undefined;
+      const projectsForAutoExpand = getAppStores().get(projectManagerStoreToken);
+      let seenInitialProjects = false;
+      let knownProjectIds = new Set<string>();
+      void projectsForAutoExpand.load().then(() => {
+        if (disposed) return;
+        knownProjectIds = new Set(
+          [...projectsForAutoExpand.projects.keys()].filter((id) => !isFreeChatProjectId(id))
+        );
+        seenInitialProjects = true;
+      });
+      stopNewProjectAutoExpand = reaction(
+        () => [...projectsForAutoExpand.projects.keys()].filter((id) => !isFreeChatProjectId(id)),
+        (currentIds) => {
+          if (!seenInitialProjects) return;
+          for (const projectId of currentIds) {
+            if (!knownProjectIds.has(projectId)) {
+              knownProjectIds.add(projectId);
+              sidebar.expandProject(projectId);
+              sidebar.requestScrollToProject(projectId);
+            }
+          }
+          for (const prevId of [...knownProjectIds]) {
+            if (!currentIds.includes(prevId)) knownProjectIds.delete(prevId);
+          }
+        },
+        { equals: comparer.structural }
+      );
       void getTasksWireClient()
         .then(async (tasksClient) => {
           if (disposed || !tasksClient.events) return;
@@ -129,6 +158,7 @@ export const workbenchAppStoreContributions: readonly AppScopedStoreContribution
         unsubscribeTaskEvents?.();
         unsubscribeSnoozeExpired();
         stopProjectSync?.();
+        stopNewProjectAutoExpand?.();
         loading.clear();
       });
     },

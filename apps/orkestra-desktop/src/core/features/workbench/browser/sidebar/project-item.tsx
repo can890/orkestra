@@ -202,16 +202,16 @@ export const SidebarProjectItem = observer(function SidebarProjectItem({
                   type="button"
                   aria-label={
                     createDisabledReason
-                      ? `New task for ${projectLabel}. ${createDisabledReason}`
-                      : `New task for ${projectLabel}`
+                      ? `${projectLabel} altında yeni sohbet. ${createDisabledReason}`
+                      : `${projectLabel} altında yeni sohbet`
                   }
                   className={
-                    'opacity-0 transition-opacity duration-150 group-hover/row:opacity-100'
+                    'opacity-55 transition-opacity duration-150 hover:opacity-100 group-hover/row:opacity-100'
                   }
                   onPointerEnter={() => prefetchRepository()}
                   onClick={(e) => {
                     e.stopPropagation();
-                    if (!isExpanded) getSidebarStore().toggleProjectExpanded(projectId);
+                    getSidebarStore().expandProject(projectId);
                     void quickCreateTask({ projectId, navigate });
                   }}
                   disabled={project.state === 'unregistered' || !!createDisabledReason}
@@ -223,7 +223,7 @@ export const SidebarProjectItem = observer(function SidebarProjectItem({
             <Tooltip.Content>
               {createDisabledReason ?? (
                 <>
-                  New Task
+                  Yeni sohbet
                   <BoundShortcut command="app.newTask" variant="keycaps" />
                 </>
               )}
@@ -232,6 +232,16 @@ export const SidebarProjectItem = observer(function SidebarProjectItem({
         </SidebarMenuRow>
       </ContextMenu.Trigger>
       <ContextMenu.Content>
+        <ContextMenu.Item
+          disabled={project.state === 'unregistered' || !!createDisabledReason}
+          onClick={() => {
+            getSidebarStore().expandProject(projectId);
+            void quickCreateTask({ projectId, navigate });
+          }}
+        >
+          <Plus className="size-4" />
+          Yeni sohbet
+        </ContextMenu.Item>
         <ContextMenu.Item
           disabled={project.state === 'unregistered' || !!createDisabledReason}
           onClick={() => {
@@ -249,7 +259,7 @@ export const SidebarProjectItem = observer(function SidebarProjectItem({
           }}
         >
           <Pencil className="size-4" />
-          Rename Project
+          Projeyi Yeniden Adlandır
         </ContextMenu.Item>
         <ContextMenu.Separator />
         <ContextMenu.Item
@@ -262,7 +272,7 @@ export const SidebarProjectItem = observer(function SidebarProjectItem({
           }}
         >
           <Trash2 className="size-4" />
-          Remove Project
+          Projeyi Kaldır
         </ContextMenu.Item>
       </ContextMenu.Content>
     </ContextMenu.Root>

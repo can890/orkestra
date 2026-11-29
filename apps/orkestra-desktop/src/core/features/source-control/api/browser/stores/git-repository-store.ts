@@ -366,9 +366,13 @@ export class GitRepositoryStore {
       return this.localBranches.find((branch) => branch.ref === ref);
     }
     const ref = remoteBranchRefSchema.parse(`refs/remotes/${resolved.remote}/${resolved.branch}`);
-    return this.remoteBranches.find(
+    const remoteMatch = this.remoteBranches.find(
       (branch) => branch.ref === ref && branch.remote.name === resolved.remote
     );
+    if (remoteMatch) return remoteMatch;
+    // Sığ klon veya uzak ref eksikliğinde aynı adlı yerel dala düş.
+    const localRef = localBranchRefSchema.parse(`refs/heads/${resolved.branch}`);
+    return this.localBranches.find((branch) => branch.ref === localRef);
   }
 
   get defaultBranchRef(): GitBranchRef | undefined {

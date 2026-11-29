@@ -36,7 +36,7 @@ export async function withProjectWorkspaceContext(
 
   if (isFreeChatProjectId(params.projectId)) {
     note =
-      'This conversation started as a free chat outside any project. Whenever the user asks to create a project folder/workspace for their idea (or move this chat to a project), call the orkestra-extras tool create_project_and_move_chat (or move_chat_to_project for an existing project) instead of only running mkdir: Sovra will create the folder, register it under Projects in the sidebar, and automatically move this conversation there.';
+      'This conversation started as a free chat outside any project. Whenever the user asks to create a project folder/workspace for their idea (or move this chat to a project), call the orkestra-extras tool create_project_and_move_chat (or create_project to add a standalone project without moving this chat, or move_chat_to_project for an existing project) instead of only running mkdir: Sovra will register it under Projects in the sidebar where chats can be opened directly underneath.';
   } else if (
     params.activeWorkspacePath &&
     params.conversationCwd &&

@@ -357,16 +357,39 @@ export async function quickCreateTask(params: {
     }
 
     const taskId = crypto.randomUUID();
-    const createdPromise = taskManager.createTask({
-      id: taskId,
-      projectId,
-      taskConfig: {
-        version: '1',
-        name: taskName,
-        initialConversation,
-      },
-      workspaceConfig,
-    });
+    const baseTaskConfig: TaskConfig = {
+      version: '1',
+      name: taskName,
+      initialConversation,
+    };
+    const createWithFallback = async (): Promise<void> => {
+      try {
+        await taskManager.createTask({
+          id: taskId,
+          projectId,
+          taskConfig: baseTaskConfig,
+          workspaceConfig,
+        });
+      } catch (primaryError) {
+        if (workspaceConfig.workspace.kind !== 'new-worktree' || !repositoryWorkspaceId) {
+          throw primaryError;
+        }
+        log.warn('quick create worktree task failed; falling back to repo-root', {
+          projectId,
+          taskId,
+          error: primaryError instanceof Error ? primaryError.message : String(primaryError),
+        });
+        await taskManager.createTask({
+          id: taskId,
+          projectId,
+          taskConfig: baseTaskConfig,
+          workspaceConfig: buildWorkspaceConfigFromPreset('repo-root', {
+            repositoryWorkspaceId,
+          }),
+        });
+      }
+    };
+    const createdPromise = createWithFallback();
 
     // Pano açıksa yeni sohbet Panodan çıkmadan dengeli biçimde yerleşir (ör. 3 → 2×2 ızgara).
     openCreatedTask({ projectId, taskId }, navigate);

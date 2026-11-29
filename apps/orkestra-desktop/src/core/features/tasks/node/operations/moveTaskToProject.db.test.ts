@@ -115,6 +115,8 @@ describe('moveTaskToProject', () => {
       .where(eq(conversations.id, 'conv-1'));
     expect(convRow?.projectId).toBe('proj-target');
     expect(convRow?.taskId).toBe('task-1');
+    expect(convRow?.workspacePath).toBe('/Users/test/orkestra/repositories/fatura-takip');
+    expect(convRow?.cwd).toBe('/Users/test/orkestra/repositories/fatura-takip');
 
     const [termRow] = await fixture.db.select().from(terminals).where(eq(terminals.id, 'term-1'));
     expect(termRow?.projectId).toBe('proj-target');
