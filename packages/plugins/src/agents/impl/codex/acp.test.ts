@@ -34,6 +34,10 @@ describe('codex acp behavior', () => {
       expect(result.env?.CODEX_PATH).toBe('/usr/local/bin/codex');
     });
 
+    it('opts into the Codex adapter’s expanded context default', () => {
+      expect(acpBehavior().buildSpawn(spawnCtx).env?.ORKESTRA_CODEX_EXPANDED_CONTEXT).toBe('1');
+    });
+
     it('sets ELECTRON_RUN_AS_NODE=1', () => {
       const result = acpBehavior().buildSpawn({ ...spawnCtx, cli: '/x/codex' });
       expect(result.env?.ELECTRON_RUN_AS_NODE).toBe('1');

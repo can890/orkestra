@@ -59,76 +59,76 @@ export const plugin = definePlugin(
         'claude-fable-5-2': {
           name: 'Claude Fable 5.2',
           description: 'En zor ve kritik görevler için Anthropic’in en güçlü Claude modeli.',
-          modelFeatures: { intelligence: 5, speed: 2 },
+          modelFeatures: { contextWindowSize: 1_000_000, intelligence: 5, speed: 2 },
         },
         'claude-opus-5-6': {
           name: 'Claude Opus 5.6',
           description:
             'Karmaşık ve günlük kodlama işleri için yeni nesil amiral gemisi Claude modeli.',
-          modelFeatures: { intelligence: 5, speed: 3 },
+          modelFeatures: { contextWindowSize: 1_000_000, intelligence: 5, speed: 3 },
         },
         'claude-opus-5-5': {
           name: 'Claude Opus 5.5',
           description: 'Karmaşık ve günlük kodlama işleri için amiral gemisi Claude modeli.',
-          modelFeatures: { intelligence: 5, speed: 3 },
+          modelFeatures: { contextWindowSize: 1_000_000, intelligence: 5, speed: 3 },
         },
         'claude-sonnet-5-5': {
           name: 'Claude Sonnet 5.5',
           description: 'Günlük kodlama ve analiz için hızlı, güçlü Claude modeli.',
-          modelFeatures: { intelligence: 4, speed: 4 },
+          modelFeatures: { contextWindowSize: 1_000_000, intelligence: 4, speed: 4 },
         },
         'claude-haiku-5-5': {
           name: 'Claude Haiku 5.5',
           description: 'Hızlı yanıtlar ve basit görevler için en hızlı Claude modeli.',
-          modelFeatures: { intelligence: 4, speed: 5 },
+          modelFeatures: { contextWindowSize: 1_000_000, intelligence: 4, speed: 5 },
         },
         'claude-fable-5-1': {
           name: 'Claude Fable 5.1',
           description: 'Zor ve uzun soluklu görevler için önceki Fable modeli.',
-          modelFeatures: { intelligence: 5, speed: 2 },
+          modelFeatures: { contextWindowSize: 1_000_000, intelligence: 5, speed: 2 },
         },
         'claude-haiku-4-5': {
           name: 'Claude Haiku 4.5',
           description: 'Hızlı ve ekonomik Claude modeli; basit ve mekanik işler için.',
-          modelFeatures: { intelligence: 3, speed: 5 },
+          modelFeatures: { contextWindowSize: 200_000, intelligence: 3, speed: 5 },
         },
         'claude-fable-5': {
           name: 'Claude Fable 5',
-          modelFeatures: { intelligence: 4, speed: 3 },
+          modelFeatures: { contextWindowSize: 1_000_000, intelligence: 4, speed: 3 },
         },
         'claude-opus-5': {
           name: 'Claude Opus 5',
-          modelFeatures: { intelligence: 5, speed: 2 },
+          modelFeatures: { contextWindowSize: 1_000_000, intelligence: 5, speed: 2 },
         },
         'claude-sonnet-5': {
           name: 'Claude Sonnet 5',
-          modelFeatures: { intelligence: 4, speed: 4 },
+          modelFeatures: { contextWindowSize: 1_000_000, intelligence: 4, speed: 4 },
         },
         'claude-opus-4-8': {
           name: 'Claude Opus 4.8',
-          modelFeatures: { intelligence: 5, speed: 2 },
+          modelFeatures: { contextWindowSize: 1_000_000, intelligence: 5, speed: 2 },
         },
         'claude-opus-4-7': {
           name: 'Claude Opus 4.7',
-          modelFeatures: { intelligence: 4, speed: 2 },
+          modelFeatures: { contextWindowSize: 1_000_000, intelligence: 4, speed: 2 },
         },
         'claude-opus-4-6': {
           name: 'Claude Opus 4.6',
-          modelFeatures: { intelligence: 4, speed: 2 },
+          modelFeatures: { contextWindowSize: 1_000_000, intelligence: 4, speed: 2 },
         },
         'claude-sonnet-4-6': {
           name: 'Claude Sonnet 4.6',
-          modelFeatures: { intelligence: 4, speed: 4 },
+          modelFeatures: { contextWindowSize: 1_000_000, intelligence: 4, speed: 4 },
         },
         'claude-mythos-5-2': {
           name: 'Claude Mythos 5.2',
           description: 'Özel erişimli Anthropic Mythos 5.2 modeli.',
-          modelFeatures: { intelligence: 5, speed: 2 },
+          modelFeatures: { contextWindowSize: 1_000_000, intelligence: 5, speed: 2 },
         },
         'claude-mythos-5-1': {
           name: 'Claude Mythos 5.1',
           description: 'Önceki özel erişimli Anthropic Mythos 5.1 modeli.',
-          modelFeatures: { intelligence: 5, speed: 2 },
+          modelFeatures: { contextWindowSize: 1_000_000, intelligence: 5, speed: 2 },
         },
       },
     },
@@ -191,6 +191,7 @@ export const plugin = definePlugin(
 );
 
 export const CLAUDE_EXPERIMENTAL_OPUS_5_6_ID = 'claude-opus-5-6';
+export const CLAUDE_DEFAULT_CONTEXT_WINDOW = 1_000_000;
 
 export function buildClaudeSpawnEnv(
   cli: string,
@@ -200,11 +201,18 @@ export function buildClaudeSpawnEnv(
   const hasCustomModel = Boolean(
     env?.ANTHROPIC_CUSTOM_MODEL_OPTION?.trim() || hostEnv.ANTHROPIC_CUSTOM_MODEL_OPTION?.trim()
   );
+  const hasCustomDefaultContextWindow = Boolean(
+    env?.ORKESTRA_CLAUDE_DEFAULT_CONTEXT_WINDOW?.trim() ||
+      hostEnv.ORKESTRA_CLAUDE_DEFAULT_CONTEXT_WINDOW?.trim()
+  );
   return {
     ELECTRON_RUN_AS_NODE: '1',
     // Point the adapter's Claude Agent SDK at the host-installed claude
     // binary instead of the SDK's auto-downloaded native binary.
     CLAUDE_CODE_EXECUTABLE: cli,
+    ...(hasCustomDefaultContextWindow
+      ? {}
+      : { ORKESTRA_CLAUDE_DEFAULT_CONTEXT_WINDOW: String(CLAUDE_DEFAULT_CONTEXT_WINDOW) }),
     ...(hasCustomModel
       ? {}
       : {
@@ -299,6 +307,10 @@ export const provider = registerPluginBehavior(plugin, {
         wrapped.setSessionConfigOption = async (p) => map(await agent.setSessionConfigOption!(p));
       }
       if (agent.setSessionMode) wrapped.setSessionMode = (p) => agent.setSessionMode!(p);
+      if (agent.closeSession) wrapped.closeSession = (p) => agent.closeSession!(p);
+      if (agent.extMethod) {
+        wrapped.extMethod = (method, params) => agent.extMethod!(method, params);
+      }
       return wrapped;
     },
     enrich: enrichClaudeUpdate,

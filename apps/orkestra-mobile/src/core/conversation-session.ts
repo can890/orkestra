@@ -29,14 +29,14 @@ export const MAX_PROMPT_CHARS = 100_000;
 export type PromptPlacement = 'auto' | 'queue' | 'steer';
 
 /**
- * Ajan çalışırken gönderilen mesajın yerleşimi: araya mesaj alabilen ajana canlı yönlendirme,
- * diğerlerine sıra. Eski bir masaüstü yönlendiremeyen ajanın turunu `steer` ile durdururdu; `queue`
- * her sürümde turu sürdürür.
+ * Ajan çalışırken gönderilen mesajın yerleşimi: tüm yapay zekalara `steer` gönderilir. Canlı
+ * yönlendirmeyi destekleyenlerde işi kesmeden tura eklenir; desteklemeyenlerde ise sıraya
+ * alınmadan mevcut tur kesilip anında gönderilir.
  */
 export function workingPlacement(session: SessionView | null): PromptPlacement {
   const working = session?.lifecycle === 'working' || session?.isGenerating === true;
   if (!working) return 'auto';
-  return session?.supportsSteering ? 'steer' : 'queue';
+  return 'steer';
 }
 
 export type PendingPrompt = {

@@ -1,0 +1,35 @@
+diff --git a/dist/index.js b/dist/index.js
+index c134fd36ed44f4dccb510f8ac7971f0f7e26aba4..e17838411327e5ff78f2e81c433ea5022faacc9e 100755
+--- a/dist/index.js
++++ b/dist/index.js
+@@ -28701,6 +28701,7 @@ var CodexAcpClient = class {
+       baseUrl: activeProvider.baseUrl
+     });
+     const mergedConfig = {
++      ...await this.getDefaultContextConfig(projectPath),
+       ...forceGitRootTurnDiffPaths(mergeGatewayConfig(this.config, this.gatewayConfig)),
+       projects: Object.fromEntries(sessionRoots.map((root) => [root, {
+         trust_level: "trusted"
+@@ -28727,6 +28728,22 @@ var CodexAcpClient = class {
+       "mcp_servers": Object.fromEntries(serversToConfigure.map((mcp) => [mcp.name, this.createMcpSeverConfig(mcp.server)]))
+     };
+   }
++  async getDefaultContextConfig(projectPath) {
++    if (process.env["ORKESTRA_CODEX_EXPANDED_CONTEXT"] !== "1" ||
++        this.gatewayConfig || this.config?.model_context_window != null ||
++        this.config?.model_catalog_json != null) return {};
++    const provider = this.getModelProvider() ?? this.config?.model_provider;
++    if (provider && provider !== "openai") return {};
++    try {
++      const { config } = await this.codexClient.configRead({ includeLayers: false, cwd: projectPath });
++      if (!config || (config.model_provider && config.model_provider !== "openai") ||
++          config.model_context_window != null || config.model_catalog_json != null) return {};
++      // Codex clamps the request to each model's advertised maximum and reports its usable size.
++      return { model_context_window: 1_000_000 };
++    } catch {
++      return {};
++    }
++  }
+   async getConfigMcpServerNames(projectPath) {
+     const response = await this.codexClient.configRead({ includeLayers: true, cwd: projectPath });
+     const effectiveMcpServers = response?.config?.["mcp_servers"];

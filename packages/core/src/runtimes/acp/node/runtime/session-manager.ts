@@ -413,29 +413,33 @@ export class SessionManager {
           onAccepted({ queued: false, steered: true });
           return ok({ queued: false, steered: true });
         }
-        // The agent could not take the message into the running turn (no steering support, a
-        // refusal, `queueRequired` while it waits on background work, a permission prompt...).
-        // Never stop the turn to deliver it: hold it at the back of the queue, in order, so it is
-        // sent automatically when the turn ends. Stopping early stays an explicit user action
-        // ("send now" on the queued message).
+        // Clear any steering refusal state from the attempt above.
         lease.value.cell.takeSteerQueueRequest();
-        // Why it waits, shown next to the queued message (optional; never changes behaviour).
         const reason = lease.value.cell.takeSteerQueueReason();
         const state = lease.value.cell.sessionState;
         const isBusy =
           state.lifecycle === 'working' ||
+          state.lifecycle === 'cancelling' ||
           state.isGenerating ||
           state.agentTurnActive ||
           state.backgroundAgentCount > 0;
         if (isBusy) {
-          const queued = lease.value.cell.queuePrompt(
-            input.prompt,
-            input.promptId,
-            reason ? { reason } : undefined
-          );
-          if (!queued.success) return queued;
-          onAccepted({ queued: true });
-          return ok({ queued: true });
+          // Live steering was unsupported or refused: cancel the active turn and send immediately
+          // so the user's message is never held in a queue.
+          const ready = await lease.value.cell.cancelAndWaitForPromptReady(15_000);
+          if (!ready) {
+            if (lease.value.cell.sessionState.lifecycle === 'closed') {
+              return acpErr.invalidState("Cannot send a prompt while session is 'closed'");
+            }
+            const queued = lease.value.cell.queuePrompt(
+              input.prompt,
+              input.promptId,
+              reason ? { priority: 'front', reason } : { priority: 'front' }
+            );
+            if (!queued.success) return queued;
+            onAccepted({ queued: true });
+            return ok({ queued: true });
+          }
         }
       }
       if (input.placement === 'queue') {

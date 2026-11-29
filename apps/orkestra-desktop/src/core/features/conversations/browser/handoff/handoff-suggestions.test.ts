@@ -111,7 +111,7 @@ describe('sortHandoffCandidates / suggestHandoffAgents', () => {
   });
 
   it('returns an empty result without candidates', () => {
-    expect(suggestHandoffAgents([], {})).toEqual({ buttons: [], moreCount: 0 });
+    expect(suggestHandoffAgents([], {})).toEqual({ buttons: [], moreAgents: [], moreCount: 0 });
   });
 
   it('respects a custom button limit', () => {
@@ -122,12 +122,16 @@ describe('sortHandoffCandidates / suggestHandoffAgents', () => {
 });
 
 describe('agentUsageBadge / formatResetIn', () => {
-  it('labels saturated and tight agents, with the reset time when known', () => {
+  it('labels exhausted agents as limit doldu and saturated/tight agents as az kaldı', () => {
     const resetsAt = new Date(NOW + 2 * HOUR + 15 * 60_000).toISOString();
-    expect(agentUsageBadge({ status: 'saturated', resetsAt }, NOW)).toMatchObject({
+    expect(agentUsageBadge({ status: 'saturated', exhausted: true, resetsAt }, NOW)).toMatchObject({
       label: 'limit doldu',
       tone: 'danger',
       title: 'Kullanım limiti doldu; 2 sa 15 dk sonra yenilenir.',
+    });
+    expect(agentUsageBadge({ status: 'saturated', exhausted: false, resetsAt }, NOW)).toMatchObject({
+      label: 'az kaldı',
+      tone: 'warning',
     });
     expect(agentUsageBadge({ status: 'tight' }, NOW)).toMatchObject({
       label: 'az kaldı',
@@ -175,7 +179,7 @@ describe('limit error detection', () => {
 
 describe('decideLimitBanner', () => {
   const resetsAt = new Date(NOW + 3 * HOUR).toISOString();
-  const saturated = { status: 'saturated' as const, resetsAt };
+  const saturated = { status: 'saturated' as const, exhausted: true, resetsAt };
   const base = {
     providerId: 'kimi',
     capacity: undefined,
@@ -184,13 +188,16 @@ describe('decideLimitBanner', () => {
     now: NOW,
   };
 
-  it('stays hidden without any limit signal', () => {
+  it('stays hidden without any limit exhaustion signal (including 90-99% saturated)', () => {
     expect(decideLimitBanner(base)).toEqual({ show: false });
     expect(decideLimitBanner({ ...base, capacity: { status: 'tight' } })).toEqual({ show: false });
     expect(decideLimitBanner({ ...base, capacity: { status: 'ok' } })).toEqual({ show: false });
+    expect(
+      decideLimitBanner({ ...base, capacity: { status: 'saturated', exhausted: false, resetsAt } })
+    ).toEqual({ show: false });
   });
 
-  it('shows when the agent capacity is saturated, with the reset time', () => {
+  it('shows when the agent capacity is exhausted (100%), with the reset time', () => {
     const decision = decideLimitBanner({ ...base, capacity: saturated });
     expect(decision).toMatchObject({ show: true, reason: 'saturated', resetsAt });
   });
@@ -223,7 +230,7 @@ describe('decideLimitBanner', () => {
     const nextReset = new Date(later + 3 * HOUR).toISOString();
     const decision = decideLimitBanner({
       ...base,
-      capacity: { status: 'saturated', resetsAt: nextReset },
+      capacity: { status: 'saturated', exhausted: true, resetsAt: nextReset },
       dismissals,
       now: later,
     });
@@ -238,7 +245,7 @@ describe('decideLimitBanner', () => {
     expect(
       decideLimitBanner({
         ...base,
-        capacity: { status: 'saturated', resetsAt: jittered },
+        capacity: { status: 'saturated', exhausted: true, resetsAt: jittered },
         dismissals,
       })
     ).toEqual({ show: false });

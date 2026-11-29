@@ -131,7 +131,7 @@ export const SETTINGS_SEARCH_INDEX: SettingsSearchEntry[] = [
     tab: 'general',
     description:
       'Ajan çalışırken yeni mesaj gönderme modu (sıraya al veya turu kes) ve bağlam sıkıştırma uyarısı.',
-    keywords: ['queue', 'steer', 'cancel', 'compact', 'cache', 'yan sohbet', 'sohbet'],
+    keywords: ['queue', 'steer', 'cancel', 'compact', 'yan sohbet', 'sohbet'],
   },
 
   // Agents

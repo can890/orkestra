@@ -3,6 +3,7 @@ import { observer } from 'mobx-react-lite';
 import { Fragment, useCallback, useEffect, useRef, useState } from 'react';
 import {
   buildDefaultBoardLayout,
+  gridPlacement,
   gridShape,
   neighbourAfterRemoval,
   type BoardLayoutNode,
@@ -99,7 +100,9 @@ export const BoardMain = observer(function BoardMain() {
         effectiveFocusedId
       ) {
         event.preventDefault();
-        setMaximizedTaskId((current) => (current === effectiveFocusedId ? undefined : effectiveFocusedId));
+        setMaximizedTaskId((current) =>
+          current === effectiveFocusedId ? undefined : effectiveFocusedId
+        );
       }
     };
     window.addEventListener('keydown', onKeyDown);
@@ -207,6 +210,10 @@ export const BoardMain = observer(function BoardMain() {
   const { columns, rows } = effectiveMaximizedId
     ? { columns: 1, rows: 1 }
     : gridShape(visibleTiles.length);
+  // 5 sohbette boş hücre kalmasın: üstte 3, altta 2 geniş karo (6 izli ızgara).
+  const placement = effectiveMaximizedId
+    ? { tracks: 1, spans: [1] }
+    : gridPlacement(visibleTiles.length);
 
   return (
     <div
@@ -215,11 +222,11 @@ export const BoardMain = observer(function BoardMain() {
       data-rows={rows}
       className="grid h-full min-h-0 min-w-0 gap-1.5 overflow-hidden bg-background p-1.5"
       style={{
-        gridTemplateColumns: `repeat(${columns}, minmax(0, 1fr))`,
+        gridTemplateColumns: `repeat(${placement.tracks}, minmax(0, 1fr))`,
         gridTemplateRows: `repeat(${rows}, minmax(0, 1fr))`,
       }}
     >
-      {visibleTiles.map((tile) => (
+      {visibleTiles.map((tile, index) => (
         <BoardTile
           key={tile.taskId}
           projectId={tile.projectId}
@@ -228,6 +235,7 @@ export const BoardMain = observer(function BoardMain() {
           isFocused={tile.taskId === effectiveFocusedId}
           isMaximized={tile.taskId === effectiveMaximizedId}
           projectsLoaded={projectsLoaded}
+          gridColumnSpan={placement.spans[index]}
           onFocus={handleFocus}
           onToggleMaximize={handleToggleMaximize}
           onRemove={handleRemove}

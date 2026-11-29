@@ -5,7 +5,9 @@ import { cleanup, fireEvent, render, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('../prompt-editor/prompt-editor', () => ({
-  PromptEditor: () => <div data-testid="prompt-editor" />,
+  PromptEditor: ({ placeholder }: { placeholder?: string }) => (
+    <div data-testid="prompt-editor" data-placeholder={placeholder} />
+  ),
 }));
 
 import { ChatComposer } from './index';
@@ -503,5 +505,26 @@ describe('ChatComposer', () => {
     fireEvent.click(getByRole('button', { name: 'Bağlam penceresi: %90 kullanıldı' }));
     const disabledMove = await findByRole('button', { name: 'Yeni sohbete taşı' });
     expect(disabledMove.hasAttribute('disabled')).toBe(true);
+  });
+
+  it('tells the user whether Enter steers or queues while the agent works', () => {
+    const placeholderFor = (mode: 'steer' | 'queue' | undefined) => {
+      const { container, unmount } = render(
+        <ChatComposer
+          isWorking
+          onSubmit={() => {}}
+          onSubmitWhileWorking={() => {}}
+          workingSubmitMode={mode}
+        />
+      );
+      const text = container
+        .querySelector('[data-testid="prompt-editor"]')
+        ?.getAttribute('data-placeholder');
+      unmount();
+      return text;
+    };
+    expect(placeholderFor('steer')).toBe('Yazın; Enter ile işi durdurmadan araya girer');
+    expect(placeholderFor('queue')).toBe('Sıraya almak için Enter tuşuna basın');
+    expect(placeholderFor(undefined)).toBe('Sıraya almak için Enter tuşuna basın');
   });
 });

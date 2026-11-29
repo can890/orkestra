@@ -65,6 +65,7 @@ export function usePromptGhostSuggestion({
         client.generatePromptSuggestions({
           lastUserText: activeCtx.lastUserText,
           lastAssistantText: activeCtx.lastAssistantText,
+          ...(activeCtx.recentTurns ? { recentTurns: activeCtx.recentTurns } : {}),
           projectName,
           taskName,
           activity: activeCtx.activity,

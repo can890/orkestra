@@ -315,9 +315,9 @@ describe('mobil istemci ↔ gerçek geçit (127.0.0.1)', () => {
 
   it.each([
     ['Claude Code / Codex (araya mesaj alır)', true, 'steer'],
-    ['Antigravity, Grok, Kimi, özel ACP (araya mesaj alamaz)', false, 'queue'],
+    ['Antigravity, Grok, Kimi, özel ACP (anında kesip gönderir)', false, 'steer'],
   ] as const)(
-    'çalışan tura yazınca %s: onay sormaz, turu durdurmaz',
+    'çalışan tura yazınca %s: onay sormaz, sıraya almadan steer gönderir',
     async (_label, supportsSteering, expected) => {
       const { manager: m } = start();
       await waitFor(() => m.status().kind === 'connected', 'bağlantı');

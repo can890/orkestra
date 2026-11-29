@@ -5,10 +5,13 @@ import {
   type Controller,
   type LiveSource,
 } from '@orkestra/wire/rpc';
-import { ipcMain, MessageChannelMain } from 'electron';
+import { ipcMain, MessageChannelMain, type IpcMainInvokeEvent } from 'electron';
 import { DESKTOP_WIRE_CHANNEL } from '@core/manifests/shared/wire-channels';
 import type { ControllersBundle } from '@main/bootstrap/boot/phases/controllers';
 import { appScope } from '@main/bootstrap/core/app-scope';
+import { getMainWindow, getRendererUrl } from '@main/host/window';
+import { log } from '@main/lib/logger';
+import { isTrustedWireSender } from './wire-sender-policy';
 
 const scope = appScope.child('desktop-wire');
 let installed = false;
@@ -33,8 +36,27 @@ export function installDesktopWire(): void {
   scope.add(
     exposeWireToWindows({ ipcMain, createMessageChannel }, createLazyRoutingController(), {
       channel: DESKTOP_WIRE_CHANNEL,
+      beforeOpen: (event) => assertTrustedWireSender(event as IpcMainInvokeEvent),
     })
   );
+}
+
+/** Refuses a wire port to anything but the app's own renderer (see `isTrustedWireSender`). */
+function assertTrustedWireSender(event: IpcMainInvokeEvent): void {
+  const mainWindow = getMainWindow();
+  const frame = event.senderFrame;
+  const trusted = isTrustedWireSender({
+    senderId: event.sender.id,
+    mainWindowId: mainWindow && !mainWindow.isDestroyed() ? mainWindow.webContents.id : null,
+    isMainFrame: frame !== null && frame.parent === null,
+    frameUrl: frame?.url ?? '',
+    rendererUrl: getRendererUrl(),
+  });
+  if (trusted) return;
+  log.warn('Refused desktop wire connection from an untrusted sender', {
+    senderId: event.sender.id,
+  });
+  throw new Error('Wire connection refused');
 }
 
 /** Provides the controllers bundle; releases any wire traffic queued so far. */

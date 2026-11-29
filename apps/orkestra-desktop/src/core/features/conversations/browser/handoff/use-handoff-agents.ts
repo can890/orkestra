@@ -3,6 +3,7 @@ import { useMemo } from 'react';
 import { hostRefFromConnectionId } from '@core/features/agents/api/browser/client';
 import { useAgentInstallationStatuses } from '@core/features/agents/api/browser/use-agent-installation-statuses';
 import { useAgents } from '@core/features/agents/api/browser/use-agents';
+import { evaluateUsageExhaustion } from '@core/features/usage-limits/api/usage-capacity';
 import { useProviderCapacities } from '@core/features/usage-limits/contributions/browser/use-provider-capacities';
 import { agentSupportsAcp } from '@core/primitives/agents/api';
 import {
@@ -18,7 +19,8 @@ import {
 export function useHandoffAgents(
   connectionId: string | undefined,
   currentProviderId: string | null,
-  enabled: boolean
+  enabled: boolean,
+  currentModel?: string | null
 ): {
   host: HostRef;
   candidates: HandoffAgentInfo[];
@@ -28,7 +30,7 @@ export function useHandoffAgents(
   const host = useMemo(() => hostRefFromConnectionId(connectionId), [connectionId]);
   const { data: agents } = useAgents(host);
   const { data: statuses } = useAgentInstallationStatuses(host);
-  const { capacities, now } = useProviderCapacities(host, { enabled });
+  const { capacities, snapshot, now } = useProviderCapacities(host, { enabled });
 
   const candidates = useMemo(
     () =>
@@ -46,16 +48,31 @@ export function useHandoffAgents(
     [agents, statuses, currentProviderId]
   );
 
-  const handoffCapacities = useMemo<HandoffCapacities>(
-    () =>
-      Object.fromEntries(
-        Object.entries(capacities).map(([id, capacity]) => [
+  const handoffCapacities = useMemo<HandoffCapacities>(() => {
+    const usageByProvider = new Map(
+      (snapshot?.providers ?? []).map((providerUsage) => [providerUsage.providerId, providerUsage])
+    );
+    return Object.fromEntries(
+      Object.entries(capacities).map(([id, capacity]) => {
+        const providerUsage = usageByProvider.get(id);
+        const exhaustion = evaluateUsageExhaustion(
+          providerUsage,
+          now,
+          id === currentProviderId ? currentModel : undefined
+        );
+        return [
           id,
-          { status: capacity.status, resetsAt: capacity.window?.resetsAt },
-        ])
-      ),
-    [capacities]
-  );
+          {
+            status: capacity.status,
+            exhausted: exhaustion.exhausted,
+            resetsAt:
+              (exhaustion.exhausted ? exhaustion.window?.resetsAt : undefined) ??
+              capacity.window?.resetsAt,
+          },
+        ];
+      })
+    );
+  }, [capacities, snapshot, now, currentProviderId, currentModel]);
 
   return { host, candidates, capacities: handoffCapacities, now };
 }

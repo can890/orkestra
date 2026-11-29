@@ -1,9 +1,9 @@
 import { useCallback } from 'react';
+import { openCreatedTask } from '@core/features/board/api/browser/board-actions';
 import { getConversationsClient } from '@core/features/conversations/api/browser/client';
 import { recordLastUsedAgent } from '@core/features/conversations/api/browser/last-used-agent';
 import { getTaskManagerStore } from '@core/features/tasks/api/browser/task-state/task-selectors';
 import type { InitialConversationState } from '@core/features/tasks/contributions/browser/task-config/initial-conversation-section';
-import { taskViewDef } from '@core/features/tasks/contributions/views';
 import { log } from '@core/primitives/logging/browser/logger';
 import type { NavigateFnTyped } from '@core/primitives/navigation/browser/navigation-hooks';
 import { buildInitialConversation, deriveInitialStatus } from './build-create-task-params';
@@ -56,8 +56,9 @@ export function useCreateTaskCallback({
         },
         workspaceConfig: state.workspaceConfig.resolvedConfig,
       });
-      // createTask inserts the task synchronously, so the view can open right away.
-      navigate(taskViewDef({ projectId, taskId: id }));
+      // createTask inserts the task synchronously, so the view can open right away
+      // (on the Board it is auto-placed as a new tile instead of leaving the Board).
+      openCreatedTask({ projectId, taskId: id }, navigate);
       onCreated();
       return created;
     };

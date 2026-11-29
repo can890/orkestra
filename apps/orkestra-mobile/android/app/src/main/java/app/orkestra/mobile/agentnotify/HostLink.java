@@ -144,7 +144,13 @@ public final class HostLink {
         // Telefon kontrolü kapatıldıysa önce masaüstüne `hello {enabled:false}` gider, sonra kapanır.
         if (session == null || !session.closeAfterPhoneFarewell()) {
             MiniWebSocket current = socket;
-            if (current != null) current.close(1000);
+            if (current != null) {
+                // stop() Android ana iş parçacığından (Service.onStartCommand / onDestroy) çağrılır;
+                // sokete kapanış çerçevesi yazmak NetworkOnMainThreadException fırlatır.
+                Thread closer = new Thread(() -> current.close(1000), "orkestra-ws-close");
+                closer.setDaemon(true);
+                closer.start();
+            }
         }
         wakeUp();
     }
@@ -214,6 +220,12 @@ public final class HostLink {
             } catch (RetryLaterException error) {
                 listener.onStatus(this, STATUS_OFFLINE, "rate-limited");
                 delay = Math.max(error.delayMs, 5_000);
+            } catch (RuntimeException | OutOfMemoryError error) {
+                // Beklenmeyen çalışma zamanı veya bellek hatası arka plan iş parçacığını ve
+                // uygulama sürecini öldürmesin; geri çekilmeyle yeniden dene.
+                listener.onStatus(this, STATUS_OFFLINE, null);
+                delay = BACKOFF_MS[Math.min(attempt, BACKOFF_MS.length - 1)];
+                attempt++;
             }
             if (stopped) break;
             sleep(delay);
@@ -293,7 +305,7 @@ public final class HostLink {
         } catch (TerminalException | RetryLaterException error) {
             ws.close(1000);
             throw error;
-        } catch (IOException | GeneralSecurityException | JSONException error) {
+        } catch (IOException | GeneralSecurityException | JSONException | RuntimeException error) {
             ws.close(1000);
             return false;
         }
@@ -305,7 +317,7 @@ public final class HostLink {
             handleCloseCode(closed.code);
         } catch (SocketTimeoutException idle) {
             // Boşta kalma: karşı taraf 70 sn sessiz; yeniden bağlan.
-        } catch (IOException | GeneralSecurityException | JSONException error) {
+        } catch (IOException | GeneralSecurityException | JSONException | RuntimeException error) {
             // Bağlantı koptu ya da bozuk çerçeve.
         } finally {
             currentSession = null;
@@ -481,7 +493,11 @@ public final class HostLink {
         private final RemoteCrypto.Sealer sealer;
         private final RemoteCrypto.Opener opener;
         private final JSONObject welcome;
-        private final ScheduledExecutorService pinger = Executors.newSingleThreadScheduledExecutor();
+        private final ScheduledExecutorService pinger = Executors.newSingleThreadScheduledExecutor(runnable -> {
+            Thread t = new Thread(runnable, "orkestra-agent-ping");
+            t.setDaemon(true);
+            return t;
+        });
         private ScheduledFuture<?> pingTask;
         /** Okuma, ping ve telefon kontrolü iş parçacıkları aynı sayaçtan kimlik alır. */
         private final AtomicInteger nextId = new AtomicInteger(1);
@@ -589,7 +605,8 @@ public final class HostLink {
             pingTask = pinger.scheduleWithFixedDelay(() -> {
                 try {
                     sendEnvelope(new JSONObject().put("t", "ping"));
-                } catch (IOException | GeneralSecurityException | JSONException ignored) {
+                } catch (Throwable ignored) {
+                    if (ignored instanceof ThreadDeath) throw (ThreadDeath) ignored;
                     ws.close(1000);
                 }
             }, PING_INTERVAL_MS, PING_INTERVAL_MS, TimeUnit.MILLISECONDS);

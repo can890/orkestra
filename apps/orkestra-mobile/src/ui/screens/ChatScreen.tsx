@@ -2492,6 +2492,7 @@ function ChatView(props: {
           agentNames={props.agentNames}
           providerUsage={props.providerUsage}
           canSwitchProvider={Boolean(props.projectId && props.taskId)}
+          isWorking={isWorking}
           onSelectOption={handleOptionChange}
           onHandoffToProvider={(targetPid) => openHandoff(undefined, targetPid)}
           onOpenNewTabWithProvider={(targetPid) => {

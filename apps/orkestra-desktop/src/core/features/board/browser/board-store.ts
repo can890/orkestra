@@ -1,6 +1,6 @@
 import { observable, runInAction } from 'mobx';
 import {
-  addTile,
+  autoPlaceTile,
   buildDefaultBoardLayout,
   insertTileInBoardLayout,
   MAX_BOARD_TILES,
@@ -73,18 +73,18 @@ export class BoardStore {
     return this.tiles.some((tile) => tile.taskId === taskId);
   }
 
+  /**
+   * Yön belirtmeden karo ekler (yeni sohbet, "Panoya ekle"): 3 karoya kadar mevcut düzene
+   * eklenir, 4. karodan itibaren dengeli otomatik ızgaraya geçilir (bkz. `autoPlaceTile`).
+   */
   add(ref: BoardTileRef): void {
     this.mutateState((current) => {
-      const nextTiles = addTile(current.tiles, ref);
-      if (nextTiles === current.tiles) return current;
-      if (!current.layout) {
-        return { version: '1', tiles: [...nextTiles] };
-      }
-      const nextLayout = insertTileInBoardLayout(current.layout, ref, { side: 'right' });
+      const placed = autoPlaceTile({ tiles: current.tiles, layout: current.layout ?? null }, ref);
+      if (placed.tiles === current.tiles) return current;
       return {
         version: '1',
-        tiles: tilesFromLayout(nextLayout),
-        ...(nextLayout.kind === 'split' ? { layout: nextLayout } : {}),
+        tiles: [...placed.tiles],
+        ...(placed.layout && placed.layout.kind === 'split' ? { layout: placed.layout } : {}),
       };
     });
   }

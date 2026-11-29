@@ -1,8 +1,12 @@
-import type { PromptSuggestionTurnActivity } from '@core/features/text-generation/api/contract';
+import type {
+  PromptSuggestionRecentTurn,
+  PromptSuggestionTurnActivity,
+} from '@core/features/text-generation/api/contract';
 
 export type PromptSuggestionInput = {
   lastUserText?: string;
   lastAssistantText: string;
+  recentTurns?: readonly PromptSuggestionRecentTurn[];
   projectName?: string;
   taskName?: string;
   activity?: PromptSuggestionTurnActivity;
@@ -24,6 +28,7 @@ export type TurnSuggestionFacts = {
   alreadyCommitted: boolean;
   alreadySummarized: boolean;
   createdPlan: boolean;
+  pendingPlanSteps: string[];
 };
 
 const CODE_FILE_RE =
@@ -156,6 +161,11 @@ export function analyzeTurnFacts(raw: string | PromptSuggestionInput): TurnSugge
       /(?:uygulama planı|yol haritası|implementation plan|adım adım plan)/i.test(assistantText) &&
       /(?:^|\n)\s*(?:1\.|###?\s*Adım\s*1)/m.test(assistantText));
 
+  const pendingPlanSteps = (activity?.pendingPlanSteps ?? [])
+    .map((step) => step.trim())
+    .filter(Boolean)
+    .slice(0, 6);
+
   return {
     language: detectLanguage(userText, assistantText),
     outcome: activity?.outcome ?? 'done',
@@ -172,6 +182,7 @@ export function analyzeTurnFacts(raw: string | PromptSuggestionInput): TurnSugge
     alreadyCommitted,
     alreadySummarized,
     createdPlan,
+    pendingPlanSteps,
   };
 }
 
@@ -189,7 +200,7 @@ function cleanOptionTitle(rawTitle: string): string {
 
 function extractTailOptions(tail: string, language: 'tr' | 'en'): string[] {
   const asksChoice =
-    /(?:hangisini\s+(?:tercih|seç|yap|uygula|istersin)|hangisi\s+olsun|tercih\s+edersin|seçenek(?:ler)?\s*:|which\s+(?:one|option)\s+(?:do you|would you)|choose\s+(?:one|an option))/i.test(
+    /(?:hangisini\s+(?:tercih|seç|yap|uygula|istersin|seçelim)|hangisiyle\s+(?:devam|ilerleyelim|başlayalım)|hangisi\s+olsun|tercih\s+edersin|seçenek(?:ler)?\s*:|which\s+(?:one|option)\s+(?:do you|would you)|choose\s+(?:one|an option))/i.test(
       tail
     );
   if (!asksChoice) return [];
@@ -257,9 +268,6 @@ function normalizeTurkishOfferAction(rawAction: string): string {
     .trim();
 }
 
-const CLOSING_COMPLETE_RE =
-  /(?:neyle\s+devam\s+edelim|başka\s+(?:bir\s+)?(?:konuya\s+geçebiliriz|yardımcı\s+olabileceğim|isteğin\s+var\s+mı)|doğrudan\s+görebilirsin|doğrudan\s+deneyebilirsin|açılınca\s+.{0,80}(?:görebilirsin|deneyebilirsin)|yeniden\s+başlatılıyor|yeniden\s+başlatıyorum|yeni\s+sürüm\s+açılacak)/i;
-
 function extractTailOffer(tail: string, language: 'tr' | 'en'): string | null {
   const bottom = tail.split(/\r?\n/).slice(-8).join('\n');
 
@@ -322,6 +330,21 @@ export function extractExplicitAssistantFollowUps(
   return offer ? [offer] : [];
 }
 
+const ASSISTANT_VOICE_LEAK_RE =
+  /^(?:istersen(?:iz)?|dilersen(?:iz)?|yardımcı\s+olabilir|başka\s+bir\s+(?:şey|konu)|neyle\s+devam|would\s+you\s+like\s+me\s+to|shall\s+i|should\s+i|i\s+can\s+|let\s+me\s+)/;
+const GENERIC_FILLER_RE =
+  /^(?:değişen\s+dosyalar\s+için\s+test\s+ekle\s+ve\s+çalıştır|olası\s+edge\s+case|değişikliklerin\s+kısa\s+teknik\s+özetini|başka\s+bir\s+sorum\s+yok|teşekkür(?:ler| ederim)|thanks?!?|looks\s+good)$/;
+
+export function sanitizeSuggestionText(raw: string): string {
+  return raw
+    .replace(/[\r\n]+/g, ' ')
+    .replace(/^(?:öneri|suggestion|next\s+prompt)\s*:\s*/i, '')
+    .replace(/^["'«»“”]+|["'«»“”]+$/g, '')
+    .replace(/\s+/g, ' ')
+    .replace(/[.]+$/, '')
+    .trim();
+}
+
 export function filterIllogicalSuggestions(
   candidates: readonly string[],
   facts: TurnSuggestionFacts
@@ -330,8 +353,11 @@ export function filterIllogicalSuggestions(
   const kept: string[] = [];
 
   for (const raw of candidates) {
-    const text = raw.replace(/\s+/g, ' ').trim();
-    if (text.length < 4 || text.length > 95) continue;
+    const text = sanitizeSuggestionText(raw);
+    if (text.length < 3 || text.length > 88) continue;
+    const lowered = text.toLocaleLowerCase('tr');
+    if (ASSISTANT_VOICE_LEAK_RE.test(lowered)) continue;
+    if (GENERIC_FILLER_RE.test(lowered)) continue;
 
     if (facts.outcome !== 'error' && Object.values(ROOT_CAUSE_SUGGESTIONS).includes(text)) continue;
 
@@ -392,7 +418,7 @@ export function buildHeuristicPromptSuggestions(raw: string | PromptSuggestionIn
     return filterIllogicalSuggestions(cancelledSuggestions, facts);
   }
 
-  // Araçların ara hataları, tamamlanmış bir turun hata ile bittiğini göstermez.
+  // 2. Gerçek hata veya çözülmemiş test/derleme hatası:
   if (facts.outcome === 'error' || facts.testsFailed || facts.buildFailed) {
     const errorSuggestions: string[] = [];
     if (facts.testsFailed) {
@@ -411,7 +437,7 @@ export function buildHeuristicPromptSuggestions(raw: string | PromptSuggestionIn
     return filterIllogicalSuggestions(errorSuggestions, facts);
   }
 
-  // 3. Asistan açık seçenekler veya onaylı teklif sunduysa:
+  // 3. Asistan sonda açık seçenekler veya doğrudan onay sorusu sunduysa:
   const explicitFollowUps = extractExplicitAssistantFollowUps(
     input.lastAssistantText,
     facts.language
@@ -437,76 +463,40 @@ export function buildHeuristicPromptSuggestions(raw: string | PromptSuggestionIn
     );
   }
 
-  // 5. Gerçek dosya değişikliği varsa yalnızca henüz yapılmamış adımları öner:
-  // Ancak asistan işi açıkça kapatıp kullanıcıyı denemeye/yeni konuya yönlendirdiyse
-  // alakasız genel öneri basma.
-  if (facts.editedFiles.length > 0 && !CLOSING_COMPLETE_RE.test(input.lastAssistantText.slice(-600))) {
-    const codeSuggestions: string[] = [];
-
-    if (facts.hasCodeEdits && !facts.testsAlreadyPassed && !facts.ranTestCommand) {
-      codeSuggestions.push(
-        facts.editedTestFiles
-          ? isTr
-            ? 'Yazılan testleri çalıştır ve doğrula'
-            : 'Run and verify the updated tests'
-          : isTr
-            ? 'Değişen dosyalar için test ekle ve çalıştır'
-            : 'Add and run tests for the changed files'
-      );
-    }
-
-    if (facts.hasCodeEdits && !facts.buildAlreadyPassed && !facts.ranBuildOrTypecheck) {
-      codeSuggestions.push(isTr ? 'Tip kontrolü ve derlemeyi çalıştır' : 'Run typecheck and build');
-    }
-
-    if (
-      !facts.alreadyCommitted &&
-      (facts.testsAlreadyPassed ||
-        facts.buildAlreadyPassed ||
-        facts.editedOnlyDocs ||
-        !facts.hasCodeEdits)
-    ) {
-      codeSuggestions.push(
-        isTr ? 'Değişiklikleri gözden geçir ve commit et' : 'Review changes and create a commit'
-      );
-    }
-
-    return filterIllogicalSuggestions(codeSuggestions, facts);
-  }
-
-  // 6. Salt soru-cevap / açıklama / inceleme / kod dışı işlem: alakasız öneri üretme.
+  // 5. Kalan durumlarda (yapay zekâ erişilemediğinde) kalıp/jenerik kod şablonları basma:
+  // Claude Code / Codex tarzı sessiz kalmak zorlama ve alakasız öneriden her zaman iyidir.
   return [];
 }
 
 export function parseLlmSuggestionArray(rawText: string): string[] | null {
   const trimmed = rawText.trim();
+  if (!trimmed) return [];
   const fenced = trimmed
     .replace(/^```(?:json)?\s*/i, '')
     .replace(/```$/i, '')
     .trim();
+  const arraySliceMatch = /\[[\s\S]*\]/.exec(fenced);
+  const jsonCandidate = arraySliceMatch ? arraySliceMatch[0] : fenced;
   try {
-    const parsed: unknown = JSON.parse(fenced);
+    const parsed: unknown = JSON.parse(jsonCandidate);
     if (Array.isArray(parsed)) {
       return parsed
         .filter((item): item is string => typeof item === 'string')
-        .map((item) => item.trim())
-        .filter((item) => item.length >= 4 && item.length <= 120)
+        .map((item) => sanitizeSuggestionText(item))
+        .filter((item) => item.length >= 3 && item.length <= 88)
         .slice(0, 3);
     }
   } catch {
     // Satır bazlı ayrıştırmaya düş.
   }
 
+  if (/^(?:none|yok|boş|empty|n\/a|-)$/i.test(fenced)) return [];
+
   const lines = fenced
     .split(/\r?\n/)
-    .map((line) =>
-      line
-        .replace(/^[-*•\d.)\s]+/, '')
-        .replace(/^["']|["']$/g, '')
-        .trim()
-    )
-    .filter((line) => line.length >= 6 && line.length <= 120)
-    .slice(0, 3);
+    .map((line) => sanitizeSuggestionText(line.replace(/^[-*•\d.)\s]+/, '')))
+    .filter((line) => line.length >= 4 && line.length <= 88)
+    .slice(0, 1);
   return lines.length > 0 ? lines : null;
 }
 
@@ -527,32 +517,49 @@ export function buildLlmSuggestionPrompt(
   else if (facts.buildFailed) activityLines.push('Derleme/tip kontrolü: Hata var.');
   if (facts.alreadyCommitted) activityLines.push('Git commit: Bu turda ZATEN commit atıldı.');
   if (facts.createdPlan) activityLines.push('Plan: Bu turda uygulama planı oluşturuldu.');
+  if (facts.pendingPlanSteps.length > 0) {
+    activityLines.push(`Henüz tamamlanmamış plan adımları: ${facts.pendingPlanSteps.join(' | ')}`);
+  }
 
   const langRule =
     facts.language === 'tr'
-      ? 'Tüm önerileri doğal ve kısa Türkçe yaz.'
-      : 'Write all suggestions in concise English.';
+      ? 'Doğal, samimi, çok kısa Türkçe yaz.'
+      : 'Write concise, natural English matching the user’s tone.';
 
   const systemPrompt = [
-    'Sen Claude Code ve Codex tarzında çalışan, mesaj kutusunun içinde silik tek satır (Tab ile kabul edilen) sonraki mesaj önerisi üreten asistansın.',
+    'Claude Code / Codex tarzında mesaj kutusundaki tek satırlık (Tab) sonraki kullanıcı mesajını tahmin et.',
     langRule,
-    'Kullanıcının tam şu anda yazması EN DOĞAL ve EN ALAKALI olan TEK BİR kısa takip mesajı üret (en fazla 68 karakter).',
-    'KESİN KURALLAR:',
-    '- Yalnızca sohbetin akışından doğrudan doğan somut ve alakalı bir sonraki adım varsa öneri ver. Zorlama, jenerik veya klişe ("edge case incele", "özet çıkar", "test ekle") öneriler ASLA üretme.',
-    '- Bu turda ZATEN yapılmış hiçbir işi (testler geçtiyse "test çalıştır", derleme geçtiyse "derle/tip kontrolü yap", commit atıldıysa "commit et") ASLA tekrar önerme.',
-    '- Hiç dosya düzenlenmediyse (`Düzenlenen dosya: Yok`) birim testi, edge case, tip güvenliği, diff veya commit önerisi KESİNLİKLE üretme.',
-    '- Asistan son cümlede somut bir teklif yaptıysa veya soru sorduysa öneri doğrudan ona doğal bir kullanıcı cevabı olsun (örn. "Evet, derleyip kur" veya "1. seçeneği uygula").',
-    '- Sonuç durumu hata değilse ve çözülmemiş bir hata bildirilmediyse hata araştırmayı veya düzeltmeyi önerme.',
-    '- Konuşma doğal olarak tamamlandıysa ve bariz bir sonraki adım yoksa boş JSON dizisi [] döndür.',
-    'Yanıtı YALNIZCA geçerli bir JSON string dizisi olarak ver (ör. [] veya ["..."]). En fazla 1 öğe döndür, ek metin veya markdown yazma.',
+    'Kurallar:',
+    '- Kullanıcının şu an yazması EN OLASI tek bir kısa mesaj üret (2–8 kelime, maks 56 karakter). Asistan ağzı kullanma.',
+    '- Klişe/jenerik öneri ("test ekle", "tip kontrolü yap", "edge case incele", "özet çıkar", "commit et") ASLA uydurma.',
+    '- Zaten yapılan işi (geçen test/derleme/commit) tekrar önerme.',
+    '- Asistan soru/teklif/seçenek sunduysa ona kısa kullanıcı yanıtı ver.',
+    '- Bariz bir sonraki adım yoksa veya sade bilgi sorusu tamamlandıysa KESİNLİKLE [] döndür.',
+    '- Sadece JSON dizisi döndür: [] veya ["..."] (noktasız, tırnaksız, açıklamasız).',
   ].join('\n');
+
+  const recentTurnsBlock =
+    input.recentTurns && input.recentTurns.length > 0
+      ? `Önceki turlar:\n${input.recentTurns
+          .slice(-2)
+          .map((turn) =>
+            [
+              turn.user ? `U: ${turn.user.slice(0, 200)}` : '',
+              turn.assistant ? `A: ${turn.assistant.slice(0, 260)}` : '',
+            ]
+              .filter(Boolean)
+              .join('\n')
+          )
+          .join('\n---\n')}`
+      : '';
 
   const prompt = [
     input.projectName ? `Proje: ${input.projectName}` : '',
     input.taskName ? `Görev: ${input.taskName}` : '',
-    input.lastUserText ? `Kullanıcının son isteği: ${input.lastUserText.slice(0, 800)}` : '',
-    `Bu turdaki gerçek etkinlikler:\n${activityLines.join('\n')}`,
-    `Asistanın son yanıtı:\n${input.lastAssistantText.slice(0, 4200)}`,
+    recentTurnsBlock,
+    input.lastUserText ? `Kullanıcı: ${input.lastUserText.slice(0, 700)}` : '',
+    `Etkinlik:\n${activityLines.join('\n')}`,
+    `Asistan:\n${input.lastAssistantText.slice(0, 2600)}`,
   ]
     .filter(Boolean)
     .join('\n\n');

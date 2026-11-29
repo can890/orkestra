@@ -2,6 +2,7 @@ import { encodeResourceUri } from '@orkestra/core/primitives/path/api';
 import { observer } from 'mobx-react-lite';
 import { useEffect, useRef, useState } from 'react';
 import { HTML_EXTS } from '@core/features/editor/api/browser/renderers/fileKind';
+import { isInlineableTextResource } from '@core/features/editor/api/browser/renderers/html-inline-policy';
 import { resolveWorkspaceResourcePath } from '@core/features/editor/api/browser/renderers/workspace-resource-path';
 import type { FileTabResource } from '@core/features/editor/api/browser/task-editor/stores/file-tab-resource';
 import { getFilesClient } from '@core/features/files/api/browser/client';
@@ -187,7 +188,7 @@ async function processHtmlForPreview(
         containingFilePath,
         resourcePath: href,
       });
-      if (!resolved) return;
+      if (!resolved || !isInlineableTextResource(resolved, 'stylesheet')) return;
       const css = await fetchText(resolved);
       if (css == null) return;
       const style = doc.createElement('style');
@@ -205,7 +206,7 @@ async function processHtmlForPreview(
         containingFilePath,
         resourcePath: src,
       });
-      if (!resolved) return;
+      if (!resolved || !isInlineableTextResource(resolved, 'script')) return;
       const js = await fetchText(resolved);
       if (js == null) return;
       const script = doc.createElement('script');

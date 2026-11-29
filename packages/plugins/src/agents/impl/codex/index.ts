@@ -167,6 +167,7 @@ export const provider = registerPluginBehavior(plugin, {
       env: {
         ELECTRON_RUN_AS_NODE: '1',
         CODEX_PATH: ctx.cli,
+        ORKESTRA_CODEX_EXPANDED_CONTEXT: '1',
       },
     }),
     connect: (io, toClient) => {

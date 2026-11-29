@@ -1,5 +1,6 @@
 import { err, ok, secret, type Result } from '@orkestra/shared';
 import type {
+  PromptSuggestionRecentTurn,
   PromptSuggestionTurnActivity,
   TextGenerationError,
   TextGenerationModelSummary,
@@ -7,6 +8,7 @@ import type {
 } from '@core/features/text-generation/api/contract';
 import type { TextGenerationSettings } from '@core/primitives/app-settings/api';
 import type { SecretStore } from '@core/primitives/secrets/api/secret-store';
+import type { LocalCliTextGenerator } from './local-cli-text-generator';
 import {
   analyzeTurnFacts,
   buildHeuristicPromptSuggestions,
@@ -34,6 +36,7 @@ export type TextGenerationServiceDeps = {
   getSettings: () => Promise<TextGenerationSettings>;
   fetch: TextGenerationFetch;
   isSecureStorageAvailable: () => boolean;
+  localCliGenerator?: LocalCliTextGenerator;
   logger?: TextGenerationLogger;
   timeoutMs?: number;
 };
@@ -403,6 +406,7 @@ export class TextGenerationService {
   async generatePromptSuggestions(input: {
     lastUserText?: string;
     lastAssistantText: string;
+    recentTurns?: readonly PromptSuggestionRecentTurn[];
     projectName?: string;
     taskName?: string;
     activity?: PromptSuggestionTurnActivity;
@@ -413,24 +417,41 @@ export class TextGenerationService {
     if (!settings.promptSuggestionsEnabled) {
       return { source: 'heuristic', suggestions: [] };
     }
-    if (!settings.enabled) {
-      return { source: 'heuristic', suggestions: fallback };
-    }
 
     const { systemPrompt, prompt } = buildLlmSuggestionPrompt(input, facts);
-    const result = await this.generateText({
-      systemPrompt,
-      prompt,
-      maxTokens: 180,
-      temperature: 0.3,
-    });
-    if (!result.success) {
-      return { source: 'heuristic', suggestions: fallback };
+
+    // 1. Kullanıcı açıkça kendi Text Generation API'sini yapılandırdıysa onu kullan.
+    if (settings.enabled) {
+      const result = await this.generateText({
+        systemPrompt,
+        prompt,
+        maxTokens: 160,
+        temperature: 0.25,
+      });
+      if (result.success) {
+        const parsed = parseLlmSuggestionArray(result.data.text);
+        if (parsed !== null) {
+          return { source: 'llm', suggestions: filterIllogicalSuggestions(parsed, facts) };
+        }
+      }
     }
-    const parsed = parseLlmSuggestionArray(result.data.text);
-    if (parsed === null) {
-      return { source: 'heuristic', suggestions: fallback };
+
+    // 2. Ayrı API anahtarı yoksa, oturumu açık yerel hızlı CLI modelini (Claude Haiku / Gemini Flash Lite)
+    // sıfır kurulumla kullanarak Claude Code / Codex kalitesinde bağlamsal öneri üret.
+    if (this.deps.localCliGenerator) {
+      const cliResult = await this.deps.localCliGenerator({
+        systemPrompt,
+        prompt,
+        timeoutMs: 12_000,
+      });
+      if (cliResult) {
+        const parsed = parseLlmSuggestionArray(cliResult.text);
+        if (parsed !== null) {
+          return { source: 'llm', suggestions: filterIllogicalSuggestions(parsed, facts) };
+        }
+      }
     }
-    return { source: 'llm', suggestions: filterIllogicalSuggestions(parsed, facts) };
+
+    return { source: 'heuristic', suggestions: fallback };
   }
 }

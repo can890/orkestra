@@ -30,6 +30,8 @@ export type TerminalShellMenuState =
   | Readonly<{ kind: 'ready'; availability: TerminalShellAvailability[] }>;
 
 interface TerminalDrawerTabBarProps {
+  compact?: boolean;
+  onCloseDrawer?: () => void;
   isFocused: boolean;
   mode: TerminalDrawerMode;
   onModeChange: (mode: TerminalDrawerMode) => void;
@@ -63,6 +65,8 @@ const SCRIPT_STATUS_MAP: Record<LifecycleScriptStatus, ScriptStatusKind> = {
 };
 
 export const TerminalDrawerTabBar = observer(function TerminalDrawerTabBar({
+  compact = false,
+  onCloseDrawer,
   isFocused,
   mode,
   onModeChange,
@@ -86,10 +90,15 @@ export const TerminalDrawerTabBar = observer(function TerminalDrawerTabBar({
   className,
 }: TerminalDrawerTabBarProps) {
   const scripts = lifecycleScriptsMgr?.tabs ?? [];
+  const showModeTabs = !compact || scripts.length > 0 || mode === 'scripts';
 
   return (
     <div
-      className={cn('flex h-9 shrink-0 items-center gap-1 overflow-hidden pr-2 text-sm', className)}
+      className={cn(
+        'flex shrink-0 items-center gap-1 overflow-hidden border-b border-border/70 pr-1.5 text-sm',
+        compact ? 'h-8' : 'h-9 pr-2',
+        className
+      )}
     >
       <div
         className="flex h-full min-w-0 flex-1 items-center overflow-x-auto"
@@ -189,13 +198,37 @@ export const TerminalDrawerTabBar = observer(function TerminalDrawerTabBar({
           ))
         )}
       </div>
-      <div className="mx-1 h-4 w-px shrink-0 bg-border" aria-hidden="true" />
-      <Tabs.Root value={mode} onValueChange={(value) => onModeChange(value as typeof mode)}>
-        <Tabs.List>
-          <Tabs.Tab value="terminals">Terminals</Tabs.Tab>
-          <Tabs.Tab value="scripts">Scripts</Tabs.Tab>
-        </Tabs.List>
-      </Tabs.Root>
+      {showModeTabs && (
+        <>
+          <div className="mx-1 h-4 w-px shrink-0 bg-border" aria-hidden="true" />
+          <Tabs.Root value={mode} onValueChange={(value) => onModeChange(value as typeof mode)}>
+            <Tabs.List>
+              <Tabs.Tab value="terminals">Terminaller</Tabs.Tab>
+              <Tabs.Tab value="scripts">Script&apos;ler</Tabs.Tab>
+            </Tabs.List>
+          </Tabs.Root>
+        </>
+      )}
+      {onCloseDrawer && (
+        <Tooltip.Root>
+          <Tooltip.Trigger
+            render={
+              <Button
+                type="button"
+                variant="ghost"
+                size="xs"
+                icon
+                className="ml-0.5 size-6 shrink-0 text-foreground-muted hover:text-foreground"
+                aria-label="Terminal panelini kapat"
+                onClick={onCloseDrawer}
+              />
+            }
+          >
+            <X className="size-3.5" />
+          </Tooltip.Trigger>
+          <Tooltip.Content>Terminali kapat</Tooltip.Content>
+        </Tooltip.Root>
+      )}
     </div>
   );
 });

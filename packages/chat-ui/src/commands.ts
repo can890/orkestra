@@ -81,6 +81,38 @@ export interface ChatMcpAppHost {
   sendMessage?: (text: string) => Promise<void>;
 }
 
+export interface ChatMiniTerminalSnapshot {
+  readonly status: 'idle' | 'starting' | 'running' | 'done' | 'stopped' | 'error';
+  readonly command: string;
+  readonly lines: readonly string[];
+  readonly exitCode?: number | null;
+  readonly durationMs?: number;
+  readonly error?: string;
+}
+
+/**
+ * Host bridge for interactive in-chat mini terminals (agent-opened `open_mini_terminal` cards,
+ * runnable shell code blocks, and re-runnable Execute tool rows).
+ */
+export interface ChatMiniTerminalHost {
+  /** Subscribe to live output/status changes for an inline mini-terminal card id. */
+  subscribe(cardId: string, listener: (snapshot: ChatMiniTerminalSnapshot) => void): () => void;
+  /** Synchronously read the last known snapshot (preserves state across virtualizer remounts). */
+  getSnapshot(cardId: string): ChatMiniTerminalSnapshot | null;
+  /** Run a shell command inline inside this mini-terminal card (spawns/reuses ephemeral PTY). */
+  run(cardId: string, command: string, options?: { cwd?: string }): Promise<void>;
+  /** Send interactive input (text, newline, or Ctrl+C `\x03`) to the card's live PTY. */
+  sendInput(cardId: string, data: string): Promise<void>;
+  /** Stop/kill the running mini-terminal session for this card. */
+  stop(cardId: string): Promise<void>;
+  /** Open the right-sidebar live PTY terminal and run the command there. */
+  openInSidebarTerminal(command: string, options?: { cwd?: string }): Promise<void>;
+  /** Open the docked live PTY mini-terminal inside the chat panel and run the command there. */
+  openInChatMiniTerminal(command: string, options?: { cwd?: string }): Promise<void>;
+  /** Attach command + output snippet into the chat composer draft. */
+  attachOutputToDraft(command: string, output: string): void;
+}
+
 export type ChatViewCommandId = 'chat.scrollToTop' | 'chat.scrollToBottom';
 
 export type ChatViewCommand = {
@@ -253,6 +285,9 @@ export type ChatCommands = {
 
   /** Interactive MCP apps below MCP tool calls. Omit to render those calls as plain tool rows. */
   mcpApps?: ChatMcpAppHost;
+
+  /** Host runtime bridge for in-chat mini terminals and runnable shell code blocks. */
+  miniTerminal?: ChatMiniTerminalHost;
 
   /**
    * Called when the user clicks a resolved @-mention chip in the transcript.

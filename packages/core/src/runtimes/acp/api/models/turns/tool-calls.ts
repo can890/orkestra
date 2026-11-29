@@ -8,6 +8,10 @@ import {
   type TranscriptMcpCall,
 } from '#primitives/acp-transcript/api/mcp-app';
 import {
+  transcriptMiniTerminalSchema,
+  type TranscriptMiniTerminal,
+} from '#primitives/acp-transcript/api/mini-terminal';
+import {
   transcriptWidgetSchema,
   type TranscriptWidget,
 } from '#primitives/acp-transcript/api/widget';
@@ -24,6 +28,8 @@ export interface BaseToolCallItem {
   inputSummary?: string;
   /** Yalnızca `orkestra-widgets` `show_widget` çağrılarında: doğrulanmış widget girdisi. */
   widget?: TranscriptWidget;
+  /** Yalnızca `orkestra-extras` `open_mini_terminal` çağrılarında: doğrulanmış mini terminal girdisi. */
+  miniTerminal?: TranscriptMiniTerminal;
   /** MCP sunucusu bilinen araç çağrılarında: kimlik ve sınırlı girdi/sonuç (MCP uygulamaları). */
   mcpCall?: TranscriptMcpCall;
   artifacts?: TranscriptArtifact[];
@@ -154,6 +160,7 @@ export const baseToolCallItemSchema = z.object({
   /** Provider/plugin-generated short input description for compact display. */
   inputSummary: z.string().optional(),
   widget: transcriptWidgetSchema.optional(),
+  miniTerminal: transcriptMiniTerminalSchema.optional(),
   mcpCall: transcriptMcpCallSchema.optional(),
   artifacts: z.array(transcriptArtifactSchema).optional(),
   locations: z

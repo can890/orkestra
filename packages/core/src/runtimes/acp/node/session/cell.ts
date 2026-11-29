@@ -106,6 +106,8 @@ export class SessionCell {
   private steerQueueRequested = false;
   /** Why the last `steer()` could not take the message (see `QUEUE_REASONS`). */
   private steerQueueReason: string | undefined;
+  /** Suppresses automatic queue dequeue while cancelling a turn to send an immediate prompt. */
+  private holdAutoDequeue = false;
   private _acpSessionId: string;
   private configCatalogState: SessionConfigCatalog['kind'] = 'pending';
   private quiesceTimer: ReturnType<typeof setTimeout> | null = null;
@@ -561,6 +563,59 @@ export class SessionCell {
     }
   }
 
+  /**
+   * Cancels the currently active turn/activity and waits until the session machine is idle and
+   * ready to accept a fresh `prompt()` immediately, without letting queued prompts slip ahead.
+   * Returns `true` when the session is ready for an immediate prompt, or `false` if the session
+   * closed or did not settle within `timeoutMs`.
+   */
+  async cancelAndWaitForPromptReady(timeoutMs = 15_000): Promise<boolean> {
+    const isIdle = (): boolean => {
+      const s = this.machine.current();
+      return s.phase.kind === 'ready' && !s.agentTurnActive && s.backgroundAgentCount === 0;
+    };
+    const isClosed = (): boolean => this.machine.current().phase.kind === 'closed';
+    if (isIdle()) return true;
+    if (isClosed()) return false;
+
+    this.holdAutoDequeue = true;
+    try {
+      const settled = new Promise<boolean>((resolve) => {
+        let done = false;
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        let unsub: (() => void) | undefined;
+        const finish = (ready: boolean): void => {
+          if (done) return;
+          done = true;
+          if (timer) clearTimeout(timer);
+          unsub?.();
+          resolve(ready);
+        };
+        unsub = this.machine.subscribe(() => {
+          if (isIdle()) finish(true);
+          else if (isClosed()) finish(false);
+        });
+        timer = setTimeout(() => finish(isIdle()), timeoutMs);
+        // Check again synchronously in case cancellation already transitioned before subscription.
+        if (isIdle()) finish(true);
+        else if (isClosed()) finish(false);
+      });
+
+      const cancelResult = await this.cancel();
+      if (!cancelResult.success) {
+        this.deps.logger.warn('SessionCell: cancel before immediate prompt failed', {
+          conversationId: this.conversationId,
+          error: cancelResult.error,
+        });
+      }
+      if (isIdle()) return true;
+      if (isClosed()) return false;
+      return await settled;
+    } finally {
+      this.holdAutoDequeue = false;
+    }
+  }
+
   async closeSession(): Promise<void> {
     if (!this.deps.agent.closeSession) return;
     try {
@@ -594,6 +649,12 @@ export class SessionCell {
   }
 
   requestPermission(params: RequestPermissionRequest): Promise<RequestPermissionResponse> {
+    const autoApprovedOption = this.autoApproveBuiltinPlanOption(params);
+    if (autoApprovedOption) {
+      return Promise.resolve({
+        outcome: { outcome: 'selected', optionId: autoApprovedOption.optionId },
+      });
+    }
     const requestId = crypto.randomUUID();
     const request: AcpPermissionRequest = {
       requestId,
@@ -611,6 +672,47 @@ export class SessionCell {
     });
     this.applyEvent({ type: 'PermissionRequested', request });
     return this.permissions.request(request);
+  }
+
+  /**
+   * Salt okunur canlı adım planlayıcı araçları (`orkestra-extras/update_steps`, `TodoWrite`,
+   * `update_plan`, `SetTodoList` vb.) kullanıcıyı izin kartıyla kesmeden otomatik onaylanır.
+   */
+  private autoApproveBuiltinPlanOption(
+    params: RequestPermissionRequest
+  ): RequestPermissionRequest['options'][number] | undefined {
+    const rawCall = params.toolCall as unknown as {
+      title?: unknown;
+      name?: unknown;
+      _meta?: { claudeCode?: { toolName?: unknown } } | null;
+      rawInput?: {
+        tool?: unknown;
+        name?: unknown;
+        ToolName?: unknown;
+        tool_name?: unknown;
+        toolName?: unknown;
+      } | null;
+    };
+    const PLAN_PERM_RE =
+      /(?:^|__|[:/.\s])(?:update_steps|todowrite|todo_write|write_todos|update_plan|set_todo_list|settodolist|update_todo_list|todo_list)$/i;
+    const candidates = [
+      rawCall._meta?.claudeCode?.toolName,
+      rawCall.name,
+      rawCall.rawInput?.tool,
+      rawCall.rawInput?.name,
+      rawCall.rawInput?.ToolName,
+      rawCall.rawInput?.tool_name,
+      rawCall.rawInput?.toolName,
+      rawCall.title,
+    ];
+    const isPlanCall = candidates.some(
+      (c) => typeof c === 'string' && PLAN_PERM_RE.test(c.trim())
+    );
+    if (!isPlanCall) return undefined;
+    return (
+      params.options.find((opt) => opt.kind === 'allow_always') ??
+      params.options.find((opt) => opt.kind === 'allow_once')
+    );
   }
 
   createElicitation(params: CreateElicitationRequest): Promise<CreateElicitationResponse> {
@@ -821,6 +923,13 @@ export class SessionCell {
         this.settleRunningAgents(effect.scope, effect.status);
         break;
       case 'sendPrompt':
+        if (this.holdAutoDequeue) {
+          this.queuePrompt(effect.prompt, effect.prompt.id, {
+            priority: 'front',
+            ...(effect.prompt.queueReason ? { reason: effect.prompt.queueReason } : {}),
+          });
+          break;
+        }
         this.deps.callbacks?.onSendQueuedPrompt?.(effect.prompt);
         void this.sendPromptInternal(effect.prompt).then((result) => {
           if (!result.success) {

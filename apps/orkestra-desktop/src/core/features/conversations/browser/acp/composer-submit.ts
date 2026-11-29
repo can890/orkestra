@@ -44,13 +44,14 @@ export function composerSubmitRoute(input: ComposerSubmitInput): ComposerSubmitR
 }
 
 /**
- * Ajan çalışırken gönderilen mesajın yerleşimi. Canlı yönlendirmeyi yalnızca bunu bildiren ajana
- * isteriz; diğerlerinde mesaj sıraya girer ve tur bitince kendiliğinden gönderilir. Eski bir
- * çalışma alanı sunucusu da yönlendiremeyen ajanın turunu bu sayede asla durdurmaz.
+ * Ajan çalışırken gönderilen mesajın yerleşimi. Canlı yönlendirme modunda (`steer-cancel`) tüm
+ * yapay zekalara `steer` gönderilir: bunu destekleyen ajanlarda (Claude, GLM, Codex, Antigravity)
+ * çalışan işi kesmeden araya girer; desteklemeyen ajanlarda mevcut turu kesip mesajı sıraya
+ * almadan anında gönderir.
  */
 export function workingTurnPlacement(
   mode: 'queue' | 'steer-cancel',
-  supportsSteering: boolean
+  _supportsSteering?: boolean
 ): Extract<PromptPlacement, 'steer' | 'queue'> {
-  return mode === 'steer-cancel' && supportsSteering ? 'steer' : 'queue';
+  return mode === 'steer-cancel' ? 'steer' : 'queue';
 }

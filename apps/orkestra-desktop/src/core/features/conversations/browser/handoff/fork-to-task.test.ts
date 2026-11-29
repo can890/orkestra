@@ -55,7 +55,8 @@ vi.mock('@core/features/projects/api/browser/stores/project-selectors', () => ({
 }));
 
 vi.mock('@core/primitives/navigation/browser/navigation-selectors', () => ({
-  getNavigation: () => ({ navigate: navigateMock }),
+  // Tek sohbet görünümünden çatallanınca yeni görev yine tek ekranda açılır (Pano dışı).
+  getNavigation: () => ({ navigate: navigateMock, currentRef: { viewId: 'task', params: {} } }),
 }));
 
 function makeTurn(id: string, seq: number, suffix: string): TranscriptTurn {

@@ -1,5 +1,5 @@
 import { SettingsSection } from '@orkestra/ui/react/patterns';
-import { Input, Select, Switch } from '@orkestra/ui/react/primitives';
+import { Select, Switch } from '@orkestra/ui/react/primitives';
 import {
   clampContextHandoffThreshold,
   DEFAULT_CONTEXT_HANDOFF_THRESHOLD,
@@ -22,11 +22,11 @@ import { ResetToDefaultButton } from './ResetToDefaultButton';
 const DEFAULT_CHAT: ChatSettings = {
   workingTurnSubmitMode: 'steer-cancel',
   showContextCompactionBanner: true,
-  cacheExpiryWarningMinutes: 4,
   contextHandoffSuggestion: true,
   contextHandoffThreshold: DEFAULT_CONTEXT_HANDOFF_THRESHOLD,
   autoCollapseCompletedTurns: true,
   toolCallVisibility: 'showAll',
+  autoOpenDocuments: true,
 };
 
 const TOOL_CALL_VISIBILITY_OPTIONS: ReadonlyArray<{
@@ -119,7 +119,7 @@ export function ChatBehaviorSettingsCard() {
       <SettingRow
         managedPath="chat.workingTurnSubmitMode"
         title="Ajan çalışırken yeni mesaj gönderme"
-        description="Ajan çalışırken Enter'a bastığınızda ne olacağını belirler; tüm yapay zekalar için geçerlidir. Canlı yönlendirme mesajı çalışan tura iletir; bunu desteklemeyen ajanlarda mesaj sıraya girer ve tur bitince kendiliğinden gönderilir. Sıraya al, mesajı her zaman tur bitince gönderir. Çalışan tur yalnızca Durdur ya da sıradaki mesajın “Şimdi gönder” eylemiyle durur."
+        description="Ajan çalışırken Enter'a bastığınızda ne olacağını belirler; tüm yapay zekalar için geçerlidir. Canlı yönlendirme, bunu destekleyen ajanlarda (Claude, GLM, Codex, Antigravity) işi kesmeden tura ekler; desteklemeyen ajanlarda ise mesajı sıraya almadan mevcut turu kesip anında gönderir. Sıraya al seçeneği mesajı tur bitince gönderir."
         control={
           <Select.Root
             value={current.workingTurnSubmitMode}
@@ -157,6 +157,19 @@ export function ChatBehaviorSettingsCard() {
       />
 
       <SettingRow
+        title="Teslim edilen belgeleri yanda aç"
+        description="Ajan bir turu, oluşturduğu bir belgenin (Markdown, metin, HTML, CSV, Word…) bağlantısıyla bitirdiğinde belge sohbetin sağındaki bölmede okunur önizlemeyle açılır. Kapalıyken sohbetteki belge kartına tıklayarak açabilirsiniz."
+        control={
+          <Switch
+            aria-label="Teslim edilen belgeleri yanda aç"
+            checked={current.autoOpenDocuments ?? true}
+            disabled={isLoading || isSaving}
+            onCheckedChange={(checked) => update({ autoOpenDocuments: checked })}
+          />
+        }
+      />
+
+      <SettingRow
         title="Araç ve ara adım görünürlüğü"
         description="Çalışma sırasında araç çağrılarının ve ara mesajların nasıl gösterileceğini belirler. Zen modu yalnızca mesajınızı, onay/hataları ve tur bitince son özeti gösterir."
         control={
@@ -189,11 +202,11 @@ export function ChatBehaviorSettingsCard() {
       />
 
       <SettingRow
-        title="Bağlam ve önbellek sıkıştırma uyarısı"
-        description="Bağlam %75 dolduğunda veya uzun beklemelerde /compact öneri şeridi göster. Taşıma önerisi açıksa, eşiği geçen bağlamda yalnızca taşıma önerisi görünür."
+        title="Bağlam sıkıştırma uyarısı"
+        description="Bağlam %75 dolduğunda /compact öneri şeridi göster. Taşıma önerisi açıksa, eşiği geçen bağlamda yalnızca taşıma önerisi görünür."
         control={
           <Switch
-            aria-label="Bağlam ve önbellek sıkıştırma uyarısı"
+            aria-label="Bağlam sıkıştırma uyarısı"
             checked={current.showContextCompactionBanner}
             disabled={isLoading || isSaving}
             onCheckedChange={(checked) => update({ showContextCompactionBanner: checked })}
@@ -240,27 +253,6 @@ export function ChatBehaviorSettingsCard() {
               ))}
             </Select.Content>
           </Select.Root>
-        }
-      />
-
-      <SettingRow
-        title="Önbellek soğuma uyarısı (dakika)"
-        description="Uzun sohbetlerde son turdan sonra kaç dakika hareketsizlikte önbellek uyarısı gösterilsin."
-        control={
-          <Input
-            type="number"
-            min={1}
-            max={30}
-            value={current.cacheExpiryWarningMinutes}
-            onChange={(e) => {
-              const parsed = Number.parseInt(e.target.value, 10);
-              if (Number.isFinite(parsed) && parsed >= 1 && parsed <= 30) {
-                update({ cacheExpiryWarningMinutes: parsed });
-              }
-            }}
-            className="w-20"
-            disabled={isLoading}
-          />
         }
       />
     </SettingsSection>

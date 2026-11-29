@@ -59,6 +59,7 @@ interface TaskContextMenuProps {
   onSnooze?: (durationMs: number) => void;
   onCustomSnooze?: () => void;
   onDelete: () => void;
+  onOpenChange?: (open: boolean) => void;
 }
 
 export function TaskContextMenu({
@@ -85,6 +86,7 @@ export function TaskContextMenu({
   onSnooze,
   onCustomSnooze,
   onDelete,
+  onOpenChange,
 }: TaskContextMenuProps) {
   const archiveDisabledReasonId = React.useId();
   const handleCopyBranchName = async () => {
@@ -114,9 +116,9 @@ export function TaskContextMenu({
   };
 
   return (
-    <ContextMenu.Root>
+    <ContextMenu.Root onOpenChange={onOpenChange}>
       <ContextMenu.Trigger>{children}</ContextMenu.Trigger>
-      <ContextMenu.Content>
+      <ContextMenu.Content finalFocus={false}>
         {canPin &&
           (isPinned ? (
             <ContextMenu.Item onClick={onUnpin}>

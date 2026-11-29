@@ -1,5 +1,5 @@
 import { existsSync } from 'node:fs';
-import { open as fsOpen, stat as fsStat } from 'node:fs/promises';
+import { open as fsOpen, realpath as fsRealpath, stat as fsStat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import {
   basename,
@@ -1543,13 +1543,17 @@ const SAFE_MEDIA_MIME_BY_EXT: Readonly<Record<string, string>> = {
   '.php': 'text/plain',
 };
 
+// Segment başı eşleşmeleri (ilk grup), sır dosyası uzantıları ve DOSYA ADININ herhangi bir yerinde
+// geçen kimlik bilgisi adları (ör. `.credentials.json`, `application_default_credentials.json`,
+// `.git-credentials`, `login.keychain-db`, `oauth_creds.json`).
 const SENSITIVE_PATH_RE =
-  /(^|[/\\])(\.env(\.|$)|\.ssh([/\\]|$)|\.gnupg([/\\]|$)|\.aws([/\\]|$)|\.config[/\\]gh([/\\]|$)|\.netrc$|\.npmrc$|keychain|credentials|secrets|auth\.json$|tokens\.json$|orkestra4\.db|id_rsa|id_ed25519|known_hosts$)|(\.(pem|key|p12|pfx|keystore|jks)$)/i;
+  /(^|[/\\])(\.env(\.|$)|\.ssh([/\\]|$)|\.gnupg([/\\]|$)|\.aws([/\\]|$)|\.kube([/\\]|$)|\.config[/\\]gh([/\\]|$)|\.docker[/\\]config\.json$|\.netrc$|\.npmrc$|\.pgpass$|\.(zsh|bash)_history$|keychain|credentials|secrets|auth\.json$|tokens\.json$|orkestra4\.db|id_rsa|id_ed25519|known_hosts$|Cookies(-journal)?$|Login Data)|(\.(pem|key|p12|pfx|keystore|jks)$)|(credential|keychain|oauth_creds)[^/\\]*$/i;
 
 /** Paths the phone may never read, on this Mac or on a conversation's SSH host. */
-function assertPhoneReadablePath(candidate: string): void {
+export function assertPhoneReadablePath(candidate: string): void {
   if (
     candidate.startsWith('/etc/') ||
+    candidate.startsWith('/private/etc/') ||
     candidate.startsWith('/proc/') ||
     candidate.startsWith('/sys/') ||
     SENSITIVE_PATH_RE.test(candidate)
@@ -1778,6 +1782,10 @@ export async function readSafeMediaPreview(input: {
   if (!info.isFile()) {
     throw new Error('Hedef bir dosya değil.');
   }
+  // Yasak liste sembolik bağın HEDEFİNE de uygulanır (uzak makine okumasıyla aynı kural): izinli
+  // görünen bir yol `~/.ssh` gibi bir yere çözülüyorsa okunmaz. Okuma çözülmüş yoldan yapılır.
+  const realPath = await fsRealpath(fullPath);
+  assertAllowed(realPath);
   const ext = extname(fullPath).toLowerCase();
   const mimeType = SAFE_MEDIA_MIME_BY_EXT[ext] ?? 'application/octet-stream';
   const safeOffset = Math.max(0, Math.min(input.offset, info.size));
@@ -1786,7 +1794,7 @@ export async function readSafeMediaPreview(input: {
   const buf = Buffer.alloc(chunkLen);
   let bytesRead = 0;
   if (chunkLen > 0) {
-    const fh = await fsOpen(fullPath, 'r');
+    const fh = await fsOpen(realPath, 'r');
     try {
       // `read` may return fewer bytes than asked; loop until the range is filled or EOF.
       while (bytesRead < chunkLen) {

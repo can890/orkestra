@@ -39,12 +39,16 @@ export function HandoffLimitBanner({
   autoResumeCountdown?: string | null;
   onToggleAutoResume?: () => void;
   onPick: (agentId: string) => void;
-  onMore: () => void;
+  onMore?: () => void;
   onDismiss: () => void;
 }) {
   const [confirmingReset, setConfirmingReset] = useState(false);
+  const [showAllAgents, setShowAllAgents] = useState(false);
   const reset = formatResetIn(resetsAt, now);
   const resetCreditExpiry = resetCredit?.expiryText ?? null;
+  const visibleAgents = showAllAgents
+    ? [...suggestions.buttons, ...suggestions.moreAgents]
+    : suggestions.buttons;
   return (
     <div
       role="status"
@@ -62,9 +66,9 @@ export function HandoffLimitBanner({
             ? 'Son istek limit hatasıyla bitti. '
             : ''}
           {!autoResumeActive && resetCredit && resetCredit.availableCount > 0
-            ? `Kullanılabilir ${resetCredit.availableCount} sıfırlama hakkınız var${resetCreditExpiry ? ` (son kullanma: ${resetCreditExpiry})` : ''}. Dilerseniz limitinizi sıfırlayabilir veya başka ajanla devam edebilirsiniz.`
+            ? `Kullanılabilir ${resetCredit.availableCount} sıfırlama hakkınız var${resetCreditExpiry ? ` (son kullanma: ${resetCreditExpiry})` : ''}. Dilerseniz limitinizi sıfırlayabilir veya aynı oturumda başka ajanla devam edebilirsiniz.`
             : !autoResumeActive
-              ? 'İşe başka bir ajanla devam edebilirsiniz.'
+              ? 'Aynı oturumda başka bir ajanla devam edebilirsiniz.'
               : ''}
         </p>
       </div>
@@ -137,7 +141,7 @@ export function HandoffLimitBanner({
             {autoResumeActive ? 'Otomatik devam açık' : 'Sıfırlanınca devam et'}
           </Button>
         )}
-        {suggestions.buttons.map((agent) => (
+        {visibleAgents.map((agent) => (
           <Button
             key={agent.id}
             type="button"
@@ -148,8 +152,19 @@ export function HandoffLimitBanner({
             {agent.name} ile devam et
           </Button>
         ))}
-        {suggestions.moreCount > 0 ? (
-          <Button type="button" size="sm" variant="ghost" onClick={onMore}>
+        {!showAllAgents && suggestions.moreCount > 0 ? (
+          <Button
+            type="button"
+            size="sm"
+            variant="ghost"
+            onClick={() => {
+              if (suggestions.moreAgents.length > 0) {
+                setShowAllAgents(true);
+              } else {
+                onMore?.();
+              }
+            }}
+          >
             Diğerleri…
           </Button>
         ) : null}

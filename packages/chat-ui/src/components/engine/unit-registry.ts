@@ -50,6 +50,12 @@ import {
 import { turnFoldUnitDef } from '@components/rows/turn-fold/turn-fold.def';
 import { turnOutcomeUnitDef } from '@components/rows/turn-outcome/turn-outcome.def';
 import { visitWatermarkUnitDef } from '@components/rows/visit-watermark/visit-watermark.def';
+import {
+  isMiniTerminalNode,
+  miniTerminalOfNode,
+  type ChatMiniTerminal,
+} from '@components/rows/mini-terminal/mini-terminal-node';
+import { miniTerminalUnitDef } from '@components/rows/mini-terminal/mini-terminal.def';
 import { isWidgetNode, widgetOfNode, type ChatWidget } from '@components/rows/widget/widget-node';
 import { widgetUnitDef } from '@components/rows/widget/widget.def';
 import { workingUnitDef } from '@components/rows/working/working.def';
@@ -90,7 +96,8 @@ type ToolPresentationData =
   | ChatPlan
   | ChatSubagentToolCall
   | ChatToolCall
-  | ChatWidget;
+  | ChatWidget
+  | ChatMiniTerminal;
 type RegistryUnitDef = UnitDef<unknown, Record<string, number>>;
 
 function nativePassthrough<T extends SegmentItem>(
@@ -164,13 +171,13 @@ function toToolGroupNode(item: ToolNode, ctx: SegmentCtx): ItemNode {
  * group chain cannot host one, so `toToolGroupNode` uses `toPlainUnitData` (plain tool row).
  */
 function toUnitData(item: ToolNode, ctx: SegmentCtx): ToolPresentationData {
-  return widgetOfNode(item) ?? toPlainUnitData(item, ctx);
+  return widgetOfNode(item) ?? miniTerminalOfNode(item) ?? toPlainUnitData(item, ctx);
 }
 
 function toPlainUnitData(
   item: ToolNode,
   ctx: SegmentCtx
-): Exclude<ToolPresentationData, ChatWidget> {
+): Exclude<ToolPresentationData, ChatWidget | ChatMiniTerminal> {
   // Orkestra conductor calls render the same for every provider, whatever tool kind they arrive
   // as: Claude Code reports `mcp__orkestra__<tool>` as an unknown tool, Codex reports
   // `mcp.orkestra.<tool>` as an execute call.
@@ -269,7 +276,9 @@ function toolNodeSegment(kind: ToolNode['kind']): ItemSegmenter {
       const artifacts = artifactUnits(item, toolArtifacts(tool), ctx, firstLeafId(tool));
       if (
         tool.kind === 'tool-group' &&
-        tool.children.some((child) => isOrchestraSpawnNode(child) || isWidgetNode(child))
+        tool.children.some(
+          (child) => isOrchestraSpawnNode(child) || isWidgetNode(child) || isMiniTerminalNode(child)
+        )
       ) {
         const children = tool.children.map((child) => {
           const nested = 'children' in child ? child.children : undefined;
@@ -387,7 +396,15 @@ export const SEGMENTERS: Record<string, ItemSegmenter> = {
   'file-op': nativePassthrough<ChatItem>('file-op', (item) => item, COMPOSITE_CHROME),
   execute: nativePassthrough<ChatItem>('execute', (item) => item, COMPOSITE_CHROME),
   diff: nativePassthrough<ChatItem>('diff', (item) => item, COMPOSITE_CHROME),
-  plan: nativePassthrough<ChatItem>('plan', (item) => item, COMPOSITE_CHROME),
+  plan: nativePassthrough<ChatPlan>(
+    'plan',
+    (item, ctx) => ({
+      ...item,
+      ...(!ctx.active && { turnEnded: true, streaming: false }),
+      ...(ctx.compactPlan?.() && { compact: true }),
+    }),
+    COMPOSITE_CHROME
+  ),
   subagent: nativePassthrough<ChatItem>('subagent', (item) => item, COMPOSITE_CHROME),
   'resource-link': nativePassthrough<ChatItem>('resource-link', (item) => item, COMPOSITE_CHROME),
   'execute-tool-call': toolNodeSegment('execute-tool-call'),
@@ -451,5 +468,6 @@ export const UNIT_REGISTRY: Record<string, RegistryUnitDef> = {
   'visit-watermark': visitWatermarkUnitDef as unknown as RegistryUnitDef,
   'handoff-divider': handoffDividerUnitDef as unknown as RegistryUnitDef,
   widget: widgetUnitDef as unknown as RegistryUnitDef,
+  'mini-terminal': miniTerminalUnitDef as unknown as RegistryUnitDef,
   'mcp-app': mcpAppUnitDef as unknown as RegistryUnitDef,
 };

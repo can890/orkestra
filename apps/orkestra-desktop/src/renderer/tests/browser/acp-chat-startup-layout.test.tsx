@@ -141,6 +141,9 @@ vi.mock('@core/manifests/browser/modal-api', () => ({ openModal: vi.fn() }));
 vi.mock('@core/features/conversations/browser/acp/transcript-file-commands', () => ({
   createTranscriptFileCommands: () => ({}),
 }));
+vi.mock('@core/features/conversations/browser/acp/use-document-auto-open', () => ({
+  useDocumentAutoOpen: () => {},
+}));
 vi.mock('@core/features/voice/contributions/browser/dictation-button', () => ({
   DictationButton: () => null,
 }));

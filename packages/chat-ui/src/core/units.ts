@@ -146,6 +146,8 @@ export type SegmentCtx = {
   visitWatermarkAfterTurnId?: () => string | null;
   /** When true, the host renders the active turn's live plan card docked above the composer. */
   dockActivePlan?: () => boolean;
+  /** When true (Board tiles), plan checklists collapse to a single interactive active-step pill. */
+  compactPlan?: () => boolean;
 };
 
 // ── UnitDef ───────────────────────────────────────────────────────────────────

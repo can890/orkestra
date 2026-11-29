@@ -121,6 +121,7 @@ export type ChatDisplayPolicy = {
   toolCallVisibility: ToolCallVisibility;
   autoCollapseCompletedTurns: boolean;
   dockActivePlan?: boolean;
+  compactPlan?: boolean;
 };
 
 export type ChatState = {
@@ -322,11 +323,13 @@ export function createChatState(ctx: ChatContext, opts?: ChatStateOptions): Chat
             autoCollapseCompletedTurns:
               next.autoCollapseCompletedTurns ?? prev.autoCollapseCompletedTurns,
             dockActivePlan: next.dockActivePlan ?? prev.dockActivePlan ?? false,
+            compactPlan: next.compactPlan ?? prev.compactPlan ?? false,
           };
           if (
             merged.toolCallVisibility === prev.toolCallVisibility &&
             merged.autoCollapseCompletedTurns === prev.autoCollapseCompletedTurns &&
-            merged.dockActivePlan === (prev.dockActivePlan ?? false)
+            merged.dockActivePlan === (prev.dockActivePlan ?? false) &&
+            merged.compactPlan === (prev.compactPlan ?? false)
           ) {
             return prev;
           }

@@ -1,5 +1,8 @@
+import { spawn, type ChildProcess } from 'node:child_process';
+import { existsSync } from 'node:fs';
+import { posix as posixPath } from 'node:path';
 import type { GitCredentialsSessionSpec } from '@orkestra/core/primitives/git-credentials/api';
-import { sshConnectionIdOf, type HostRef } from '@orkestra/core/primitives/host/api';
+import { isLocalHostRef, sshConnectionIdOf, type HostRef } from '@orkestra/core/primitives/host/api';
 import type { HostFileRef } from '@orkestra/core/primitives/path/api';
 import type {
   TerminalShellAvailability,
@@ -121,6 +124,11 @@ export function createTerminalsWireController(
     delete: (input) => deleteTerminal(options, input),
     rename: (input) => renameTerminal(options, input),
     hydrate: (input) => hydrateTerminal(options, input),
+    startMini: (input) => startMiniTerminal(options, input),
+    inlineRun: (input) => startInlineCommand(options, input),
+    inlineStatus: (input) => getInlineCommandStatus(input.runId),
+    inlineSendInput: (input) => sendInlineCommandInput(input.runId, input.data),
+    inlineStop: (input) => stopInlineCommand(input.runId),
     getShellAvailability: (input) => getShellAvailability(options, input),
     output: async (key) =>
       resolveRuntimeSource(options, key.workspaceId, (client, identity) =>
@@ -274,6 +282,291 @@ async function hydrateTerminal(
     .limit(1);
   if (!row) return err(terminalError('missing-terminal', `Terminal ${input.terminalId} not found`));
   return startRuntimeTerminal(options, mapTerminalRowToTerminal(row), input.initialSize);
+}
+
+/**
+ * Sohbet içi mini terminaller için geçici (veritabanına yazılmayan, tmux'suz) canlı PTY başlatır.
+ * Hem yerel Mac hem uzak SSH çalışma alanlarında aynı wire hattı üzerinden çalışır.
+ */
+async function startMiniTerminal(
+  options: CreateTerminalsWireControllerOptions,
+  input: {
+    id: string;
+    projectId: string;
+    taskId: string;
+    cwd?: string;
+    shell?: TerminalShellId;
+    initialSize?: { cols: number; rows: number };
+  }
+): Promise<Result<TerminalHydrateResult, TerminalControllerError>> {
+  const shell = input.shell ?? (await options.settings.get('terminal')).defaultShell;
+  const syntheticTerminal: Terminal = {
+    id: `mini-${input.id}`,
+    projectId: input.projectId,
+    taskId: input.taskId,
+    shellId: shell,
+    name: 'Mini Terminal',
+  };
+  const context = await resolveTerminalContext(options, syntheticTerminal);
+  if (!context.success) return context;
+
+  const trimmedCwd = input.cwd?.trim();
+  const resolvedCwd = trimmedCwd
+    ? posixPath.isAbsolute(trimmedCwd)
+      ? trimmedCwd
+      : posixPath.resolve(context.data.identity.path, trimmedCwd)
+    : context.data.identity.path;
+
+  const size = input.initialSize ?? { cols: 88, rows: 16 };
+  const colorEnv = await options.terminalShell.getColorEnv();
+  const result = await withWorkspaceRuntime(options, context.data.identity.workspaceId, (client) =>
+    client.terminals.start({
+      key: context.data.key,
+      spec: {
+        cwd: resolvedCwd,
+        shellIntent: shell,
+        shellSetup: context.data.shellSetup,
+        tmux: false,
+        env: {
+          ...context.data.taskEnvVars,
+          ...colorEnv,
+        },
+        gitCredentials: context.data.gitCredentials,
+        cols: size.cols,
+        rows: size.rows,
+      },
+    })
+  );
+  if (!result.success) return result;
+  return ok({
+    key: {
+      workspaceId: context.data.identity.workspaceId,
+      terminalId: context.data.key.id,
+    },
+  });
+}
+
+const MAX_INLINE_OUTPUT_BYTES = 256 * 1024;
+
+interface InlineRunRecord {
+  child: ChildProcess | null;
+  status: 'running' | 'done' | 'stopped' | 'error';
+  exitCode: number | null;
+  output: string;
+  startedAt: number;
+  finishedAt: number | null;
+  stopped: boolean;
+  cleanupTimer: ReturnType<typeof setTimeout> | null;
+}
+
+const inlineRuns = new Map<string, InlineRunRecord>();
+
+function appendInlineOutput(record: InlineRunRecord, chunk: string): void {
+  if (!chunk) return;
+  record.output += chunk;
+  if (record.output.length > MAX_INLINE_OUTPUT_BYTES) {
+    record.output = record.output.slice(-MAX_INLINE_OUTPUT_BYTES);
+  }
+}
+
+function scheduleInlineCleanup(runId: string, record: InlineRunRecord): void {
+  if (record.cleanupTimer) clearTimeout(record.cleanupTimer);
+  const timer = setTimeout(() => {
+    if (inlineRuns.get(runId) === record) {
+      inlineRuns.delete(runId);
+    }
+  }, 15 * 60_000);
+  timer.unref();
+  record.cleanupTimer = timer;
+}
+
+function killInlineProcess(child: ChildProcess | null): void {
+  if (!child || child.exitCode !== null || child.killed) return;
+  const pid = child.pid;
+  try {
+    if (pid && process.platform !== 'win32') {
+      process.kill(-pid, 'SIGTERM');
+    } else {
+      child.kill('SIGTERM');
+    }
+  } catch {
+    try {
+      child.kill('SIGTERM');
+    } catch {
+      /* process already exited */
+    }
+  }
+  const forceTimer = setTimeout(() => {
+    if (child.exitCode !== null) return;
+    try {
+      if (pid && process.platform !== 'win32') {
+        process.kill(-pid, 'SIGKILL');
+      } else {
+        child.kill('SIGKILL');
+      }
+    } catch {
+      /* ignore */
+    }
+  }, 1500);
+  forceTimer.unref();
+}
+
+function resolveLocalInlineShell(): { bin: string; argsFor: (cmd: string) => string[] } {
+  if (process.platform === 'darwin' && existsSync('/bin/zsh')) {
+    // `--no-banghist` disables zsh `!` history expansion so double-quoted exclamation marks
+    // like `echo "Merhaba Sovra!"` never hang on `dquote>`.
+    return { bin: '/bin/zsh', argsFor: (cmd) => ['--no-banghist', '-lc', cmd] };
+  }
+  if (existsSync('/bin/bash')) {
+    return { bin: '/bin/bash', argsFor: (cmd) => ['-lc', cmd] };
+  }
+  return { bin: '/bin/sh', argsFor: (cmd) => ['-c', cmd] };
+}
+
+async function startInlineCommand(
+  options: CreateTerminalsWireControllerOptions,
+  input: {
+    runId: string;
+    projectId: string;
+    taskId: string;
+    command: string;
+    cwd?: string;
+  }
+): Promise<Result<{ runId: string; mode: 'local' | 'pty' }, TerminalControllerError>> {
+  const launchContext = await options.sessionLaunchContexts.resolve({
+    projectId: input.projectId,
+    taskId: input.taskId,
+  });
+  if (!launchContext.success) return launchContext;
+
+  const identity = launchContext.data.workspace;
+  if (!isLocalHostRef(identity.host)) {
+    return ok({ runId: input.runId, mode: 'pty' });
+  }
+
+  // Stop any prior run sharing the same runId.
+  const prev = inlineRuns.get(input.runId);
+  if (prev) {
+    prev.stopped = true;
+    killInlineProcess(prev.child);
+    if (prev.cleanupTimer) clearTimeout(prev.cleanupTimer);
+    inlineRuns.delete(input.runId);
+  }
+
+  const trimmedCwd = input.cwd?.trim();
+  const resolvedCwd = trimmedCwd
+    ? posixPath.isAbsolute(trimmedCwd)
+      ? trimmedCwd
+      : posixPath.resolve(identity.path, trimmedCwd)
+    : identity.path;
+
+  const shell = resolveLocalInlineShell();
+  const startedAt = Date.now();
+  const record: InlineRunRecord = {
+    child: null,
+    status: 'running',
+    exitCode: null,
+    output: '',
+    startedAt,
+    finishedAt: null,
+    stopped: false,
+    cleanupTimer: null,
+  };
+  inlineRuns.set(input.runId, record);
+
+  try {
+    const child = spawn(shell.bin, shell.argsFor(input.command), {
+      cwd: resolvedCwd,
+      env: {
+        ...process.env,
+        ...launchContext.data.env,
+        TERM: 'xterm-256color',
+        FORCE_COLOR: '0',
+      },
+      detached: process.platform !== 'win32',
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    record.child = child;
+
+    child.stdout?.setEncoding('utf8');
+    child.stderr?.setEncoding('utf8');
+    child.stdout?.on('data', (chunk: string) => appendInlineOutput(record, chunk));
+    child.stderr?.on('data', (chunk: string) => appendInlineOutput(record, chunk));
+
+    child.on('error', (error) => {
+      record.finishedAt = Date.now();
+      record.status = 'error';
+      appendInlineOutput(record, `${error.message}\n`);
+      record.child = null;
+      scheduleInlineCleanup(input.runId, record);
+    });
+
+    child.on('close', (code) => {
+      record.finishedAt = Date.now();
+      record.exitCode = typeof code === 'number' ? code : null;
+      record.status = record.stopped ? 'stopped' : 'done';
+      record.child = null;
+      scheduleInlineCleanup(input.runId, record);
+    });
+  } catch (error) {
+    record.finishedAt = Date.now();
+    record.status = 'error';
+    appendInlineOutput(record, `${error instanceof Error ? error.message : String(error)}\n`);
+    scheduleInlineCleanup(input.runId, record);
+  }
+
+  return ok({ runId: input.runId, mode: 'local' });
+}
+
+function getInlineCommandStatus(
+  runId: string
+): Result<
+  { status: 'running' | 'done' | 'stopped' | 'error'; exitCode: number | null; output: string; durationMs: number },
+  TerminalControllerError
+> {
+  const record = inlineRuns.get(runId);
+  if (!record) {
+    return err(terminalError('missing-terminal', `Inline terminal run ${runId} not found`));
+  }
+  const endTs = record.finishedAt ?? Date.now();
+  return ok({
+    status: record.status,
+    exitCode: record.exitCode,
+    output: record.output,
+    durationMs: Math.max(0, endTs - record.startedAt),
+  });
+}
+
+function sendInlineCommandInput(
+  runId: string,
+  data: string
+): Result<void, TerminalControllerError> {
+  const record = inlineRuns.get(runId);
+  if (!record?.child?.stdin || !record.child.stdin.writable) {
+    return ok(undefined);
+  }
+  if (data === '\x03') {
+    record.stopped = true;
+    killInlineProcess(record.child);
+    return ok(undefined);
+  }
+  record.child.stdin.write(data);
+  const printable = data.replace(/\r/g, '\n');
+  if (printable.trim().length > 0) {
+    appendInlineOutput(record, `${printable.endsWith('\n') ? printable : `${printable}\n`}`);
+  }
+  return ok(undefined);
+}
+
+function stopInlineCommand(runId: string): Result<void, TerminalControllerError> {
+  const record = inlineRuns.get(runId);
+  if (!record) return ok(undefined);
+  record.stopped = true;
+  killInlineProcess(record.child);
+  record.status = 'stopped';
+  record.finishedAt = Date.now();
+  scheduleInlineCleanup(runId, record);
+  return ok(undefined);
 }
 
 async function getShellAvailability(

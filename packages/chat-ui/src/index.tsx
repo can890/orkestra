@@ -132,10 +132,17 @@ export type {
   ChatMcpAppHost,
   ChatMcpAppView,
   ChatMediaGalleryItem,
+  ChatMiniTerminalHost,
+  ChatMiniTerminalSnapshot,
   ChatViewCommand,
   ChatViewCommandId,
   ScrollToItemOptions,
 } from './commands';
+
+// ── Output artifacts (cards the transcript derives from assistant text) ──────
+
+export { artifactKind, artifactPathKey, artifactReferences } from './lib/artifact-references';
+export type { ArtifactKind } from './lib/artifact-references';
 
 // ── Dev helpers ───────────────────────────────────────────────────────────────
 

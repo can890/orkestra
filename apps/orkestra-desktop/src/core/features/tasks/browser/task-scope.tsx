@@ -105,21 +105,13 @@ const taskScopeImplementation = {
   'task.viewTerminals': (params) => ({
     availability: () => taskAvailability(params),
     execute: () => {
-      getTaskComposition(params.projectId, params.taskId)?.chrome.commands.openTerminalDrawer();
+      void getTaskComposition(params.projectId, params.taskId)?.ensureTerminalAndOpen();
     },
   }),
   'task.toggleTerminalDrawer': (params) => ({
     availability: () => taskAvailability(params),
     execute: () => {
-      const taskView = getTaskComposition(params.projectId, params.taskId);
-      if (!taskView) return;
-      if (taskView.isTerminalDrawerOpen) {
-        taskView.chrome.commands.closeTerminalDrawer();
-      } else if (taskView.terminalTabs.tabs.length === 0) {
-        void taskView.openNewTerminal();
-      } else {
-        taskView.chrome.commands.openTerminalDrawer();
-      }
+      void getTaskComposition(params.projectId, params.taskId)?.toggleTerminalDrawer();
     },
   }),
   'task.toggleRightSidebar': (params) => ({

@@ -6,7 +6,7 @@
 //   packages/wire/src/remote/node/ws.d.ts
 //   apps/orkestra-desktop/src/types/ws.d.ts
 declare module 'ws' {
-  import type { IncomingMessage } from 'node:http';
+  import type { IncomingMessage, Server as HttpServer } from 'node:http';
   import type { AddressInfo } from 'node:net';
   import type { Duplex } from 'node:stream';
 
@@ -39,6 +39,8 @@ declare module 'ws' {
   export interface ServerOptions {
     host?: string;
     port?: number;
+    /** Hazır bir HTTP sunucusuna bağlanır (`host`/`port` yerine). */
+    server?: HttpServer;
     path?: string;
     backlog?: number;
     maxPayload?: number;

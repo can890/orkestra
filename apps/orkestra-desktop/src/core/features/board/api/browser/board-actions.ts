@@ -1,5 +1,9 @@
 import { toast } from '@orkestra/ui/react/primitives';
-import type { BoardDropTarget, BoardTileRef } from '@core/features/board/api/board-layout';
+import {
+  MAX_BOARD_TILES,
+  type BoardDropTarget,
+  type BoardTileRef,
+} from '@core/features/board/api/board-layout';
 import {
   planSideBySidePair,
   planSidebarDrop,
@@ -9,6 +13,7 @@ import { mostRecentEligibleTaskId } from '@core/features/board/api/browser/board
 import { getBoardStore } from '@core/features/board/contributions/app-stores';
 import { boardViewDef } from '@core/features/board/contributions/views';
 import { taskViewDef } from '@core/features/tasks/contributions/views';
+import type { NavigateFnTyped } from '@core/primitives/navigation/browser/navigation-hooks';
 import { getNavigation } from '@core/primitives/navigation/browser/navigation-selectors';
 
 /** Adds a task to the Board (if there is room) and opens the Board view. */
@@ -64,6 +69,27 @@ export function dropTaskOnMainArea(dragged: BoardTileRef, dropTarget?: BoardDrop
   }
   if (plan.focusTaskId) board.requestFocus(plan.focusTaskId);
   if (plan.navigate) getNavigation().navigate(boardViewDef());
+}
+
+/**
+ * Yeni oluşturulan (veya yeniden kullanılan boş) sohbeti açar. Pano açıkken kullanıcıyı Panodan
+ * çıkarmaz: sohbet Panoya dengeli biçimde yerleşir (3 sohbet varken 4. gelince 2×2 ızgara) ve
+ * odaklanır. Pano dışındayken ya da Pano doluyken (6 sohbet) tek sohbet görünümünde açılır.
+ */
+export function openCreatedTask(
+  ref: BoardTileRef,
+  navigate: NavigateFnTyped = (viewRef) => getNavigation().navigate(viewRef)
+): void {
+  if (currentDropView().kind === 'board') {
+    const board = getBoardStore();
+    if (board.hasTask(ref.taskId) || board.tiles.length < MAX_BOARD_TILES) {
+      board.add(ref);
+      board.requestFocus(ref.taskId);
+      return;
+    }
+    toast('Pano dolu (6 sohbet); yeni sohbet tek ekranda açıldı.');
+  }
+  navigate(taskViewDef(ref));
 }
 
 /** Project header dropped on the main area: shows its most recently used eligible task. */

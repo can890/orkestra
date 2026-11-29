@@ -154,6 +154,8 @@ export class TaskManagerStore {
   private _loadPromise: Promise<void> | null = null;
   private _teardownPromises = new Map<string, Promise<void>>();
   private _provisionPromises = new Map<string, Promise<TaskProvisionOutcome>>();
+  private readonly _deletingTaskIds = new Set<string>();
+  private readonly _completedDeletedTaskIds = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly _taskListScope: Scope = createScope({ label: 'task-list-replica' });
   private _taskListRemote: RemoteModel<typeof tasksWireContract.taskList> | null = null;
   private _taskStatsRemote: RemoteModel<typeof tasksWireContract.taskStats> | null = null;
@@ -267,8 +269,35 @@ export class TaskManagerStore {
 
   private async _reconcileTaskRows(rows: readonly TaskListRow[]): Promise<void> {
     const activeTaskReady: Promise<void>[] = [];
+    if (this._completedDeletedTaskIds.size > 0) {
+      const incomingIds = new Set(rows.map((row) => row.id));
+      for (const [id, timer] of this._completedDeletedTaskIds) {
+        if (!incomingIds.has(id)) {
+          clearTimeout(timer);
+          this._completedDeletedTaskIds.delete(id);
+          this._deletingTaskIds.delete(id);
+        }
+      }
+    }
+    // Silme RPC'si devam ederken veya hemen ardından gelen eski conversation/workspace
+    // poke'ları henüz DB'den düşmemiş satırı tekrar getirebilir; silinmekte olan görevleri
+    // asla yeniden oluşturma.
+    if (this._deletingTaskIds.size > 0) {
+      const blocked = rows.filter((row) => this._deletingTaskIds.has(row.id)).map((row) => row.id);
+      if (blocked.length > 0) {
+        log.warn('[delete-trace] taskManager.reconcile.blockedDeletingRows', {
+          projectId: this.projectId,
+          blocked,
+          rowCount: rows.length,
+        });
+      }
+    }
+    const visibleRows =
+      this._deletingTaskIds.size > 0
+        ? rows.filter((row) => !this._deletingTaskIds.has(row.id))
+        : rows;
     reconcileKeyedEntities({
-      rows,
+      rows: visibleRows,
       stores: this.tasks,
       getRowId: (row) => row.id,
       create: (row) => {
@@ -814,7 +843,22 @@ export class TaskManagerStore {
 
   async deleteTasks(taskIds: string[], opts?: DeleteTaskOptions): Promise<void> {
     const removed = new Map<string, TaskStore>();
-    const tasksClient = await getTasksWireClient();
+    log.warn('[delete-trace] taskManager.deleteTasks.start', {
+      projectId: this.projectId,
+      taskIds,
+      opts,
+      tasksSizeBefore: this.tasks.size,
+      presentIds: taskIds.filter((id) => this.tasks.has(id)),
+    });
+
+    for (const id of taskIds) {
+      const existingTimer = this._completedDeletedTaskIds.get(id);
+      if (existingTimer) {
+        clearTimeout(existingTimer);
+        this._completedDeletedTaskIds.delete(id);
+      }
+      this._deletingTaskIds.add(id);
+    }
 
     runInAction(() => {
       for (const id of taskIds) {
@@ -825,18 +869,61 @@ export class TaskManagerStore {
         }
       }
     });
+    log.warn('[delete-trace] taskManager.deleteTasks.afterOptimisticDelete', {
+      projectId: this.projectId,
+      taskIds,
+      removedIds: [...removed.keys()],
+      tasksSizeAfter: this.tasks.size,
+    });
 
     try {
+      const tasksClient = await getTasksWireClient();
       await tasksClient.deleteTasks({
         projectId: this.projectId,
         taskIds,
         options: opts,
       });
+      log.warn('[delete-trace] taskManager.deleteTasks.rpcComplete', {
+        projectId: this.projectId,
+        taskIds,
+        stillPresent: taskIds.filter((id) => this.tasks.has(id)),
+      });
+      runInAction(() => {
+        for (const id of taskIds) {
+          const resurrected = this.tasks.get(id);
+          if (resurrected) {
+            this.tasks.delete(id);
+            resurrected.dispose();
+          }
+        }
+        if (this._taskListData) {
+          const deletedSet = new Set(taskIds);
+          this._taskListData = {
+            ...this._taskListData,
+            tasks: this._taskListData.tasks.filter((row) => !deletedSet.has(row.id)),
+          };
+        }
+      });
       removed.forEach((task) => task.dispose());
-      for (const id of removed.keys()) {
+      for (const id of taskIds) {
         getNavigation().invalidateSubject(taskSubject({ taskId: id }));
+        // Sunucu anlık görüntüsü silinmiş listeyi getirene kadar (en fazla 5 sn) geç gelen
+        // eski bir poke'un görevi geri diriltmesini engelle.
+        const timer = setTimeout(() => {
+          this._completedDeletedTaskIds.delete(id);
+          this._deletingTaskIds.delete(id);
+        }, 5_000);
+        this._completedDeletedTaskIds.set(id, timer);
       }
     } catch (e) {
+      log.warn('[delete-trace] taskManager.deleteTasks.errorRollback', {
+        projectId: this.projectId,
+        taskIds,
+        error: formatErrorMessage(e),
+      });
+      for (const id of taskIds) {
+        this._deletingTaskIds.delete(id);
+      }
       runInAction(() => {
         removed.forEach((t, id) => {
           this.tasks.set(id, t);
@@ -850,6 +937,11 @@ export class TaskManagerStore {
   }
 
   dispose(): void {
+    for (const timer of this._completedDeletedTaskIds.values()) {
+      clearTimeout(timer);
+    }
+    this._completedDeletedTaskIds.clear();
+    this._deletingTaskIds.clear();
     for (const task of this.tasks.values()) {
       task.dispose();
     }

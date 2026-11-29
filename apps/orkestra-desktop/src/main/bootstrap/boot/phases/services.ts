@@ -100,6 +100,7 @@ import { TaskSessionLaunchContextResolver } from '@core/features/tasks/api/node/
 import { TaskSessionManager } from '@core/features/tasks/api/node/task-session-manager';
 import { installAutomationTelemetry } from '@core/features/telemetry/node/automation-telemetry';
 import { installTaskTelemetry } from '@core/features/telemetry/node/task-telemetry';
+import { createLocalCliTextGenerator } from '@core/features/text-generation/node/local-cli-text-generator';
 import { TextGenerationService } from '@core/features/text-generation/node/text-generation-service';
 import { desktopHostEvents } from '@core/features/workbench/node/event-host';
 import {
@@ -1012,6 +1013,7 @@ export async function bootServices(
     getSettings: () => appSettingsService.get('textGeneration'),
     fetch: (url, init) => net.fetch(url, init),
     isSecureStorageAvailable,
+    localCliGenerator: createLocalCliTextGenerator(log),
     logger: log,
   });
   const snapshot = new SnapshotService({

@@ -787,12 +787,43 @@ function MediaLightbox({
             <audio src={url} controls autoPlay className="w-full" />
           </div>
         ) : (
-          <iframe src={url} title={item.name} className="size-full rounded-xl bg-white" />
+          <RemoteSafeDocumentFrame url={url} name={item.name} />
         )}
       </div>
     </div>,
     document.body
   );
+}
+
+/**
+ * Belge (PDF) görüntüleyici. Uzak (http/https) bir adres ana pencerenin içine ASLA gömülmez: `.pdf`
+ * ile biten bir bağlantı aslında betik çalıştıran bir web sayfası olabilir. Uzak belge yalnızca
+ * kullanıcının tarayıcısında açılır; yerel/çözülmüş belgeler eskisi gibi gösterilir.
+ */
+function RemoteSafeDocumentFrame({ url, name }: { url: string; name: string }) {
+  if (isRemoteDocumentUrl(url)) {
+    return (
+      <div className="flex w-full max-w-md flex-col items-center gap-4 rounded-2xl border border-white/[0.1] bg-[#0e0e14] p-6 text-center">
+        <div className="text-sm font-medium text-foreground">{name}</div>
+        <div className="text-xs text-muted-foreground">
+          Bu belge internetteki bir adreste duruyor; güvenlik için uygulamanın içinde açılmaz.
+        </div>
+        <button
+          type="button"
+          className="rounded-lg border border-white/[0.14] px-3 py-1.5 text-xs text-foreground hover:bg-white/[0.06]"
+          onClick={() => window.open(url, '_blank', 'noopener,noreferrer')}
+        >
+          Tarayıcıda aç
+        </button>
+      </div>
+    );
+  }
+  return <iframe src={url} title={name} className="size-full rounded-xl bg-white" />;
+}
+
+/** `true`: adres uzak bir web kaynağı (iframe'e gömülmemeli). */
+function isRemoteDocumentUrl(url: string): boolean {
+  return /^\s*https?:/i.test(url);
 }
 
 const PAGE_STEP = 24;

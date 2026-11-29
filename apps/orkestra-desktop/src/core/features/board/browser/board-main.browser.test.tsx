@@ -105,20 +105,31 @@ describe('BoardMain', () => {
   });
 
   it.each([
-    [1, '1', '1'],
-    [2, '2', '1'],
-    [4, '2', '2'],
-    [5, '3', '2'],
-    [6, '3', '2'],
-  ])('lays out %i tiles as %s x %s', async (count, columns, rows) => {
+    [1, '1', '1', 1],
+    [2, '2', '1', 2],
+    [4, '2', '2', 2],
+    [5, '3', '2', 6],
+    [6, '3', '2', 3],
+  ])('lays out %i tiles as %s x %s', async (count, columns, rows, tracks) => {
     await render(Array.from({ length: count }, (_, i) => `t${i}`));
     expect(tiles()).toHaveLength(count);
     expect(grid()?.dataset.columns).toBe(columns);
     expect(grid()?.dataset.rows).toBe(rows);
-    expect(grid()?.style.gridTemplateColumns).toBe(`repeat(${columns}, minmax(0px, 1fr))`);
+    expect(grid()?.style.gridTemplateColumns).toBe(`repeat(${tracks}, minmax(0px, 1fr))`);
     const first = tiles()[0]!.getBoundingClientRect();
     expect(first.width).toBeGreaterThan(0);
     expect(first.height).toBeGreaterThan(0);
+  });
+
+  it('fills the 5-tile grid without a hole: 3 tiles on top, 2 wide tiles below', async () => {
+    await render(['a', 'b', 'c', 'd', 'e']);
+    expect(tiles().map((tile) => tile.style.gridColumn)).toEqual([
+      'span 2 / span 2',
+      'span 2 / span 2',
+      'span 2 / span 2',
+      'span 3 / span 3',
+      'span 3 / span 3',
+    ]);
   });
 
   it('keeps exactly one tile active and moves it on pointer down', async () => {

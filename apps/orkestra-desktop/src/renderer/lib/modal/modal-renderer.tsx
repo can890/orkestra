@@ -6,6 +6,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef } from 'react'
 import { modalScope } from '@core/features/workbench/contributions/scopes';
 import { modalCatalog } from '@core/manifests/browser/modal-catalog';
 import { confirmRegistry } from '@core/primitives/keybindings/browser';
+import { log } from '@core/primitives/logging/browser/logger';
 import {
   ModalHostContext,
   type ModalHostController,
@@ -103,10 +104,28 @@ const ModalDialog = observer(function ModalDialog({
   }, [instance]);
 
   const completeModal = useCallback(
-    (result: unknown) => modalStore.completeEntry(entry.key, result),
-    [entry.key]
+    (result: unknown) => {
+      if (entry.id === 'deleteTaskModal') {
+        log.warn('[delete-trace] modalRenderer.completeModal', {
+          key: entry.key,
+          id: entry.id,
+          closing: entry.closing,
+        });
+      }
+      modalStore.completeEntry(entry.key, result);
+    },
+    [entry.key, entry.id, entry.closing]
   );
-  const dismissModal = useCallback(() => modalStore.dismissEntry(entry.key), [entry.key]);
+  const dismissModal = useCallback(() => {
+    if (entry.id === 'deleteTaskModal') {
+      log.warn('[delete-trace] modalRenderer.dismissModal', {
+        key: entry.key,
+        id: entry.id,
+        closing: entry.closing,
+      });
+    }
+    modalStore.dismissEntry(entry.key);
+  }, [entry.key, entry.id, entry.closing]);
   const setCloseGuard = useCallback(
     (active: boolean) => modalStore.setEntryCloseGuard(entry.key, active),
     [entry.key]
@@ -141,6 +160,20 @@ const ModalDialog = observer(function ModalDialog({
     open: boolean,
     eventDetails: DialogPrimitive.Root.ChangeEventDetails
   ) => {
+    if (entry.id === 'deleteTaskModal') {
+      const target = (eventDetails.event as Event | undefined)?.target as HTMLElement | null;
+      log.warn('[delete-trace] modalRenderer.openChange', {
+        key: entry.key,
+        id: entry.id,
+        open,
+        reason: eventDetails.reason,
+        isTop,
+        closing: entry.closing,
+        targetTag: target?.tagName ?? null,
+        targetSlot: target?.getAttribute?.('data-slot') ?? null,
+        targetText: target?.textContent?.slice(0, 40) ?? null,
+      });
+    }
     if (!isTop || open || entry.closing) return;
     if (eventDetails.reason === 'escape-key') return;
     const isOutsidePress = eventDetails.reason === 'outside-press';

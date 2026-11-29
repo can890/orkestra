@@ -24,10 +24,12 @@ import {
   getTaskGitCheckoutStore,
   getTaskPrAssociationStore,
 } from '@core/features/source-control/api/browser/stores/task-source-control-selectors';
+import { getTasksWireClient } from '@core/features/tasks/api/browser/client';
 import { type TaskStore } from '@core/features/tasks/api/browser/stores/task-store';
 import {
   getTaskManagerStore,
   getTaskStore,
+  taskHostActionAvailability,
 } from '@core/features/tasks/api/browser/task-state/task-selectors';
 import { TaskContextMenu } from '@core/features/tasks/contributions/browser/task-context-menu';
 import { taskViewDef } from '@core/features/tasks/contributions/views';
@@ -43,18 +45,20 @@ import {
   findComposerDropZoneAt,
   type AttachChatContextEventDetail,
 } from '@core/features/conversations/browser/acp/attached-chat-context';
-import { CustomSnoozeDialog } from './custom-snooze-dialog';
 import { TaskSidebarTrailingSlot } from '@core/features/workbench/browser/sidebar/task-sidebar-agent-status';
 import { getSidebarStore } from '@core/features/workbench/contributions/browser/app-stores';
 import { homeViewDef } from '@core/features/workbench/contributions/views';
 import { useOpenModal } from '@core/manifests/browser/modal-api';
 import { projectAvailabilityUi } from '@core/manifests/browser/project-availability-ui';
+import { log } from '@core/primitives/logging/browser/logger';
 import {
   useNavigate,
   useViewParams,
   useWorkspaceSlots,
 } from '@core/primitives/navigation/browser/navigation-hooks';
+import { getNavigation } from '@core/primitives/navigation/browser/navigation-selectors';
 import { isFreeChatProjectId } from '@core/primitives/projects/api';
+import { queryClient } from '@core/primitives/query/browser/query-client';
 import { cn } from '@core/primitives/styling/browser/cn';
 import { selectCurrentPr } from '@root/src/core/services/pull-requests/api';
 import { PrBadge } from '@root/src/core/services/pull-requests/browser/components/pr-badge';
@@ -89,6 +93,28 @@ export interface SidebarTaskReorder {
 
 const DIRECT_DRAG_THRESHOLD_PX = 6;
 
+const snoozeUntilFormatter = new Intl.DateTimeFormat('tr-TR', {
+  day: 'numeric',
+  month: 'short',
+  hour: '2-digit',
+  minute: '2-digit',
+});
+
+const snoozeTimeOnlyFormatter = new Intl.DateTimeFormat('tr-TR', {
+  hour: '2-digit',
+  minute: '2-digit',
+});
+
+function formatSnoozeTarget(untilMs: number): string {
+  const target = new Date(untilMs);
+  const now = new Date();
+  const sameDay =
+    target.getFullYear() === now.getFullYear() &&
+    target.getMonth() === now.getMonth() &&
+    target.getDate() === now.getDate();
+  return sameDay ? snoozeTimeOnlyFormatter.format(target) : snoozeUntilFormatter.format(target);
+}
+
 export const SidebarTaskItem = observer(function SidebarTaskItem({
   taskId,
   projectId,
@@ -100,6 +126,7 @@ export const SidebarTaskItem = observer(function SidebarTaskItem({
   const openRename = useOpenModal('renameTaskModal');
   const openDeleteTask = useOpenModal('deleteTaskModal');
   const openCodeReview = useOpenModal('codeReviewModal');
+  const openCustomSnooze = useOpenModal('customSnoozeModal');
 
   const { currentView } = useWorkspaceSlots();
   const params = useViewParams(taskViewDef);
@@ -117,7 +144,6 @@ export const SidebarTaskItem = observer(function SidebarTaskItem({
   const cleanupDragRef = useRef<(() => void) | null>(null);
   const [dragChipPos, setDragChipPos] = useState<{ x: number; y: number } | null>(null);
   const [dragOverComposer, setDragOverComposer] = useState(false);
-  const [customSnoozeOpen, setCustomSnoozeOpen] = useState(false);
 
   useEffect(() => () => cleanupDragRef.current?.(), []);
 
@@ -221,8 +247,21 @@ export const SidebarTaskItem = observer(function SidebarTaskItem({
     };
   };
 
+  const isCurrentlyActiveTask = () => {
+    const ref = getNavigation().currentRef;
+    const navParams = ref.params as { projectId?: string; taskId?: string };
+    return ref.viewId === 'task' && navParams.taskId === taskId && navParams.projectId === projectId;
+  };
+
+  const leaveTaskIfActive = () => {
+    if (isCurrentlyActiveTask()) {
+      navigate(isFreeChat ? homeViewDef() : projectViewDef({ projectId }));
+    }
+  };
+
   const handleArchive = () => {
-    if (isActive) navigate(isFreeChat ? homeViewDef() : projectViewDef({ projectId }));
+    getSidebarStore().restoreSnoozedTask(taskId);
+    leaveTaskIfActive();
     void taskManager?.archiveTask(taskId);
     sidebarUndoStore.push('Arşivlendi', async () => {
       await taskManager?.restoreTask(taskId);
@@ -233,19 +272,96 @@ export const SidebarTaskItem = observer(function SidebarTaskItem({
     void openRename({ projectId, taskId, currentName: taskName });
   };
 
+  const handleSnoozeUntil = (untilMs: number) => {
+    getSidebarStore().snoozeTask(projectId, taskId, untilMs);
+    leaveTaskIfActive();
+    sidebarUndoStore.push(`Ertelendi · ${formatSnoozeTarget(untilMs)}`, () => {
+      getSidebarStore().restoreSnoozedTask(taskId);
+    });
+  };
+
+  const handleCustomSnooze = () => {
+    void openCustomSnooze({ taskName: taskName || 'Sohbet' }).then((outcome) => {
+      if (!outcome.success) return;
+      handleSnoozeUntil(outcome.data);
+    });
+  };
+
+  const handleContextMenuOpenChange = (open: boolean) => {
+    if (!open) return;
+    if (taskHostActionAvailability(projectId).kind === 'disabled') return;
+    const taskIds = [taskId];
+    void queryClient.prefetchQuery({
+      queryKey: ['deleteTaskPreflight', projectId, taskIds],
+      staleTime: Infinity,
+      queryFn: async () => {
+        try {
+          return (await (await getTasksWireClient()).getDeletePreflight({ projectId, taskIds }))
+            .tasks;
+        } catch {
+          return [];
+        }
+      },
+    });
+  };
+
   const handleDelete = () => {
+    log.warn('[delete-trace] sidebar.handleDelete.start', {
+      projectId,
+      taskId,
+      taskName,
+      hasTaskBefore: Boolean(getTaskManagerStore(projectId)?.tasks.has(taskId)),
+    });
     void openDeleteTask({
       projectId,
       tasks: [{ taskId, taskName }],
     }).then((outcome) => {
-      if (!outcome.success) return;
-      const { deleteWorktree, deleteBranch, deleteConversations } = outcome.data;
-      void taskManager?.deleteTasks([taskId], {
-        deleteWorktree,
-        deleteBranch,
-        deleteConversations,
+      log.warn('[delete-trace] sidebar.handleDelete.outcome', {
+        projectId,
+        taskId,
+        success: outcome.success,
+        reason: outcome.success ? undefined : outcome.error.reason,
+        data: outcome.success ? outcome.data : undefined,
       });
-      if (isActive) navigate(isFreeChat ? homeViewDef() : projectViewDef({ projectId }));
+      if (!outcome.success) {
+        return;
+      }
+      const { deleteWorktree, deleteBranch, deleteConversations } = outcome.data;
+      try {
+        if (isTaskOnBoard(taskId)) removeTaskFromBoard(taskId);
+      } catch (error) {
+        log.warn('Failed to remove deleting task from board', { projectId, taskId, error });
+      }
+      try {
+        getSidebarStore().restoreSnoozedTask(taskId);
+      } catch (error) {
+        log.warn('Failed to clear snooze for deleting task', { projectId, taskId, error });
+      }
+      try {
+        leaveTaskIfActive();
+      } catch (error) {
+        log.warn('Failed to leave active task before delete', { projectId, taskId, error });
+      }
+      const manager = getTaskManagerStore(projectId) ?? taskManager;
+      log.warn('[delete-trace] sidebar.handleDelete.dispatch', {
+        projectId,
+        taskId,
+        managerFound: Boolean(manager),
+        hasTaskInManager: manager?.tasks.has(taskId) ?? false,
+      });
+      if (!manager) {
+        log.warn('TaskManagerStore unavailable during sidebar delete', { projectId, taskId });
+        return;
+      }
+      void manager
+        .deleteTasks([taskId], {
+          deleteWorktree,
+          deleteBranch,
+          deleteConversations,
+        })
+        .catch((error) => {
+          log.error('Sidebar task delete failed', { projectId, taskId, error });
+        });
     });
   };
 
@@ -319,20 +435,14 @@ export const SidebarTaskItem = observer(function SidebarTaskItem({
       onMoveDown={reorder?.canMoveDown ? () => reorder.move(1) : undefined}
       onSnooze={
         canPin && task.data.type !== 'automation-run'
-          ? (durationMs) => {
-              getSidebarStore().snoozeTask(projectId, taskId, Date.now() + durationMs);
-              sidebarUndoStore.push('Ertelendi', () => {
-                getSidebarStore().restoreSnoozedTask(taskId);
-              });
-            }
+          ? (durationMs) => handleSnoozeUntil(Date.now() + durationMs)
           : undefined
       }
       onCustomSnooze={
-        canPin && task.data.type !== 'automation-run'
-          ? () => setCustomSnoozeOpen(true)
-          : undefined
+        canPin && task.data.type !== 'automation-run' ? handleCustomSnooze : undefined
       }
       onDelete={handleDelete}
+      onOpenChange={handleContextMenuOpenChange}
     >
       <Tooltip.Root>
         <Tooltip.Trigger
@@ -425,17 +535,6 @@ export const SidebarTaskItem = observer(function SidebarTaskItem({
             document.body
           )
         : null}
-      <CustomSnoozeDialog
-        open={customSnoozeOpen}
-        taskName={taskName || 'Sohbet'}
-        onOpenChange={setCustomSnoozeOpen}
-        onConfirm={(untilMs) => {
-          getSidebarStore().snoozeTask(projectId, taskId, untilMs);
-          sidebarUndoStore.push('Ertelendi', () => {
-            getSidebarStore().restoreSnoozedTask(taskId);
-          });
-        }}
-      />
     </TaskContextMenu>
   );
 });

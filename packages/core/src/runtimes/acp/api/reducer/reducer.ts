@@ -568,9 +568,12 @@ function reduceInput(s: ParserState, input: ReducerInput, deps: ReducerDeps): Pa
       if (s.pendingModeId && config.modeOptions) {
         config.modeOptions = { ...config.modeOptions, selected: s.pendingModeId };
       }
+      const previousModel = s.config.modelOptions?.selected;
+      const currentModel = config.modelOptions?.selected;
       return {
         ...s,
         config,
+        usage: previousModel && currentModel && previousModel !== currentModel ? null : s.usage,
         pendingModeId: config.modeOptions ? null : s.pendingModeId,
       };
     }

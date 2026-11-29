@@ -1,13 +1,93 @@
-import { StrictMode } from 'react';
+import { Component, StrictMode, type ErrorInfo, type ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
 import { App } from './App';
 import './styles/index.css';
+
+type ErrorBoundaryState = {
+  error: Error | null;
+};
+
+class RootErrorBoundary extends Component<{ children: ReactNode }, ErrorBoundaryState> {
+  state: ErrorBoundaryState = { error: null };
+
+  static getDerivedStateFromError(error: Error): ErrorBoundaryState {
+    return { error };
+  }
+
+  componentDidCatch(error: Error, info: ErrorInfo): void {
+    console.error('[Sovra] Render hatası yakalandı:', error, info.componentStack);
+  }
+
+  private handleReload = (): void => {
+    this.setState({ error: null });
+    try {
+      window.location.reload();
+    } catch {
+      // Yenileme başarısızsa yalnızca hata durumunu temizle.
+    }
+  };
+
+  render(): ReactNode {
+    if (!this.state.error) return this.props.children;
+    return (
+      <div
+        style={{
+          minHeight: '100dvh',
+          background: '#0B0C0E',
+          color: '#F3F4F6',
+          display: 'flex',
+          flexDirection: 'column',
+          alignItems: 'center',
+          justifyContent: 'center',
+          padding: '24px',
+          textAlign: 'center',
+          gap: '12px',
+          fontFamily: 'system-ui, -apple-system, sans-serif',
+        }}
+      >
+        <div style={{ fontSize: '18px', fontWeight: 600 }}>Bir ekran hatası oluştu</div>
+        <div
+          style={{
+            fontSize: '13px',
+            color: '#9CA3AF',
+            maxWidth: '320px',
+            wordBreak: 'break-word',
+          }}
+        >
+          {this.state.error.message || 'Beklenmeyen bir hata nedeniyle görünüm sıfırlandı.'}
+        </div>
+        <button
+          type="button"
+          onClick={this.handleReload}
+          style={{
+            marginTop: '8px',
+            padding: '10px 20px',
+            borderRadius: '10px',
+            border: 'none',
+            background: '#10B981',
+            color: '#062018',
+            fontWeight: 600,
+            fontSize: '14px',
+          }}
+        >
+          Yeniden yükle
+        </button>
+      </div>
+    );
+  }
+}
+
+window.addEventListener('unhandledrejection', (event) => {
+  console.warn('[Sovra] Yakalanmayan promise hatası:', event.reason);
+});
 
 const root = document.getElementById('root');
 if (root) {
   createRoot(root).render(
     <StrictMode>
-      <App />
+      <RootErrorBoundary>
+        <App />
+      </RootErrorBoundary>
     </StrictMode>
   );
 }

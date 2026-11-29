@@ -222,6 +222,10 @@ export const provider = registerPluginBehavior(plugin, {
             )
           );
       if (agent.setSessionMode) wrapped.setSessionMode = (p) => agent.setSessionMode!(p);
+      if (agent.closeSession) wrapped.closeSession = (p) => agent.closeSession!(p);
+      if (agent.extMethod) {
+        wrapped.extMethod = (method, params) => agent.extMethod!(method, params);
+      }
       return wrapped;
     },
   },

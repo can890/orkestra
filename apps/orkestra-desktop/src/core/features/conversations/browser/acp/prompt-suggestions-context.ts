@@ -1,7 +1,15 @@
-import type { PromptSuggestionTurnActivity } from '@core/features/text-generation/api/contract';
+import type {
+  PromptSuggestionRecentTurn,
+  PromptSuggestionTurnActivity,
+} from '@core/features/text-generation/api/contract';
 
 export type SuggestionToolLocation = {
   path?: string;
+};
+
+export type SuggestionPlanEntry = {
+  content?: string;
+  status?: string;
 };
 
 export type SuggestionTurnItem = {
@@ -14,6 +22,7 @@ export type SuggestionTurnItem = {
   title?: string;
   inputSummary?: string;
   status?: string;
+  entries?: readonly SuggestionPlanEntry[];
   locations?: readonly SuggestionToolLocation[];
   children?: readonly SuggestionTurnItem[];
 };
@@ -33,6 +42,7 @@ export type ExtractedPromptSuggestionContext = {
   outcome?: 'done' | 'cancelled' | 'error' | 'interrupted';
   lastUserText?: string;
   lastAssistantText: string;
+  recentTurns?: PromptSuggestionRecentTurn[];
   activity: PromptSuggestionTurnActivity;
 };
 
@@ -51,12 +61,14 @@ function collectTurnActivity(items: readonly SuggestionTurnItem[]): {
   readFilesCount: number;
   executedCommands: Array<{ command: string; failed?: boolean }>;
   createdPlan: boolean;
+  pendingPlanSteps: string[];
   failedToolsCount: number;
 } {
   const editedFilesSet = new Set<string>();
   const executedCommands: Array<{ command: string; failed?: boolean }> = [];
   let readFilesCount = 0;
   let createdPlan = false;
+  let pendingPlanSteps: string[] = [];
   let failedToolsCount = 0;
 
   const visit = (item: SuggestionTurnItem) => {
@@ -88,7 +100,16 @@ function collectTurnActivity(items: readonly SuggestionTurnItem[]): {
         break;
       }
       case 'create-plan-tool-call': {
-        createdPlan = true;
+        const entries = item.entries ?? [];
+        const remaining = entries
+          .filter((entry) => entry.status !== 'completed' && typeof entry.content === 'string')
+          .map((entry) => entry.content!.trim())
+          .filter(Boolean);
+        // Tüm adımları zaten tamamlanmış canlı checklist, "uygulanmayı bekleyen yeni plan" sayılmaz.
+        if (entries.length === 0 || remaining.length > 0) {
+          createdPlan = true;
+        }
+        pendingPlanSteps = remaining.slice(0, 8);
         if (item.status === 'error') failedToolsCount += 1;
         break;
       }
@@ -116,8 +137,48 @@ function collectTurnActivity(items: readonly SuggestionTurnItem[]): {
     readFilesCount,
     executedCommands: executedCommands.slice(-20),
     createdPlan,
+    pendingPlanSteps,
     failedToolsCount,
   };
+}
+
+function extractTurnUserAndAssistant(turn: SuggestionTurn): {
+  user?: string;
+  assistant?: string;
+} {
+  let user: string | undefined;
+  const assistantParts: string[] = [];
+  for (const item of turn.items) {
+    if (item.role === 'user' && typeof item.text === 'string' && item.text.trim()) {
+      user = item.text.trim().slice(0, 400);
+    } else if (
+      ((item.kind === 'message' && item.role === 'assistant') ||
+        item.kind === 'assistant-message' ||
+        item.kind === 'text' ||
+        (item.role === 'assistant' && !item.kind.endsWith('-tool-call'))) &&
+      typeof item.text === 'string' &&
+      item.text.trim()
+    ) {
+      assistantParts.push(item.text.trim());
+    }
+  }
+  const assistantRaw = assistantParts.join(' ').replace(/\s+/g, ' ').trim();
+  const assistant = assistantRaw ? assistantRaw.slice(0, 600) : undefined;
+  return {
+    ...(user ? { user } : {}),
+    ...(assistant ? { assistant } : {}),
+  };
+}
+
+function collectRecentTurns(turns: readonly SuggestionTurn[]): PromptSuggestionRecentTurn[] {
+  if (turns.length <= 1) return [];
+  const previous = turns.slice(Math.max(0, turns.length - 3), -1);
+  const summaries: PromptSuggestionRecentTurn[] = [];
+  for (const turn of previous) {
+    const pair = extractTurnUserAndAssistant(turn);
+    if (pair.user || pair.assistant) summaries.push(pair);
+  }
+  return summaries;
 }
 
 function findLastUserPrompt(turns: readonly SuggestionTurn[]): string | undefined {
@@ -165,12 +226,14 @@ export function extractPromptSuggestionContext(
   const activitySummary = collectTurnActivity(turn.items);
   const lastAssistantText = truncateAssistantHeadTail(assistantChunks.join('\n\n'));
   const lastUserText = findLastUserPrompt(turns);
+  const recentTurns = collectRecentTurns(turns);
 
   return {
     turnId: turn.id,
     ...(outcome ? { outcome } : {}),
     ...(lastUserText ? { lastUserText } : {}),
     lastAssistantText,
+    ...(recentTurns.length > 0 ? { recentTurns } : {}),
     activity: {
       ...(outcome ? { outcome } : {}),
       ...(activitySummary.editedFiles.length > 0
@@ -183,6 +246,9 @@ export function extractPromptSuggestionContext(
         ? { executedCommands: activitySummary.executedCommands }
         : {}),
       ...(activitySummary.createdPlan ? { createdPlan: true } : {}),
+      ...(activitySummary.pendingPlanSteps.length > 0
+        ? { pendingPlanSteps: activitySummary.pendingPlanSteps }
+        : {}),
       ...(activitySummary.failedToolsCount > 0
         ? { failedToolsCount: activitySummary.failedToolsCount }
         : {}),

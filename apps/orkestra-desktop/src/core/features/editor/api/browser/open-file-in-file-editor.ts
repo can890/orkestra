@@ -48,7 +48,7 @@ export async function openFileInTaskEditor(
   projectId: string,
   taskId: string,
   filePath: string,
-  options: { target?: 'active' | 'right'; line?: number } = {}
+  options: { target?: 'active' | 'right'; line?: number; reveal?: boolean } = {}
 ): Promise<void> {
   const provisioned = asProvisioned(getTaskStore(projectId, taskId));
   if (!provisioned) return;
@@ -63,7 +63,8 @@ export async function openFileInTaskEditor(
   const opened = openFile(ref, {
     context: { projectId, taskId },
     target: options.target ?? 'active',
-    reveal: true,
+    // `reveal: false` dosyayı açar ama Dosyalar kenar çubuğunu ve odağı değiştirmez (otomatik açma).
+    reveal: options.reveal ?? true,
   });
   if (!opened || options.line === undefined) return;
 

@@ -541,6 +541,7 @@ export function ChatRoot(props: ChatRootProps) {
     revealedItemIds: () => state().revealedItemIds.get(),
     visitWatermarkAfterTurnId: () => state().visitWatermarkAfterTurnId.get(),
     dockActivePlan: () => Boolean(state().displayPolicy.get().dockActivePlan),
+    compactPlan: () => Boolean(state().displayPolicy.get().compactPlan),
   });
 
   /** The pinned prompt pill shows a system notice by its label, not its full text. */
@@ -606,7 +607,7 @@ export function ChatRoot(props: ChatRootProps) {
     const policy = s.displayPolicy.get();
     const revealed = s.revealedItemIds.get();
     const watermarkTurnId = s.visitWatermarkAfterTurnId.get();
-    const foldPolicyKey = `${policy.toolCallVisibility}|${policy.autoCollapseCompletedTurns}|${revealed.size}|${watermarkTurnId ?? ''}`;
+    const foldPolicyKey = `${policy.toolCallVisibility}|${policy.autoCollapseCompletedTurns}|${policy.compactPlan ? 1 : 0}|${revealed.size}|${watermarkTurnId ?? ''}`;
     const samePolicy = foldPolicyKey === lastFoldPolicyKey;
     lastFoldPolicyKey = foldPolicyKey;
 

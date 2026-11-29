@@ -63,6 +63,19 @@ describe('decideContextHandoffBanner', () => {
     });
   });
 
+  it('uses the reported larger window to avoid premature handoff warnings', () => {
+    expect(
+      decideContextHandoffBanner(
+        input({ thresholdPercent: 80, usage: { used: 211_000, size: 258_400 } })
+      )
+    ).toEqual({ show: true, step: 'warn', percent: 82 });
+    expect(
+      decideContextHandoffBanner(
+        input({ thresholdPercent: 80, usage: { used: 211_000, size: 828_400 } })
+      )
+    ).toEqual({ show: false });
+  });
+
   it('never shows on stale or unknown usage, when disabled, empty, moved or in flight', () => {
     expect(decideContextHandoffBanner(input({ usageFresh: false })).show).toBe(false);
     expect(decideContextHandoffBanner(input({ usage: null })).show).toBe(false);

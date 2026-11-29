@@ -28,8 +28,11 @@ public final class PhoneControlAccessibilityService extends AccessibilityService
     protected void onServiceConnected() {
         super.onServiceConnected();
         instance = this;
-        // Masaüstüne "erişilebilirlik açık" bilgisini yeniden gönder.
-        AgentActivityService.refreshPhoneControl(this);
+        try {
+            // Masaüstüne "erişilebilirlik açık" bilgisini yeniden gönder.
+            AgentActivityService.refreshPhoneControl(this);
+        } catch (RuntimeException ignored) {
+        }
     }
 
     @Override
@@ -55,7 +58,10 @@ public final class PhoneControlAccessibilityService extends AccessibilityService
     private void clear() {
         if (instance != this) return;
         instance = null;
-        AgentActivityService.refreshPhoneControl(getApplicationContext());
+        try {
+            AgentActivityService.refreshPhoneControl(getApplicationContext());
+        } catch (RuntimeException ignored) {
+        }
     }
 
     /** Servis canlı ya da kullanıcı ayarlarda açık bırakmış mı? */

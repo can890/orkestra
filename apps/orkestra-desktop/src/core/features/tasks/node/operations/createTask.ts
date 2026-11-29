@@ -7,6 +7,7 @@ import { err, ok, type Result } from '@orkestra/shared';
 import { and, eq, isNull, sql } from 'drizzle-orm';
 import { isContextHandoffSystemPrompt } from '@core/features/conversations/api/context-handoff-package';
 import { conversationWireEvents } from '@core/features/conversations/api/node';
+import { resolveServerAcpPermissionDefaults } from '@core/features/conversations/node/default-permission-from-db';
 import {
   buildHostConversationCreateInput,
   compensateHostConversationRecord,
@@ -325,18 +326,30 @@ export async function prepareCreateTask(
   if (params.taskConfig.initialConversation) {
     const ic = params.taskConfig.initialConversation;
     const conversationType = ic.type ?? 'pty';
-    const initialQueue = ic.initialQueue?.filter((prompt) => prompt.text.trim());
+    const trimmedInitialPrompt = ic.initialPrompt?.trim() || '';
+    const filteredQueue = ic.initialQueue?.filter((prompt) => prompt.text.trim());
+    const initialQueue =
+      filteredQueue && filteredQueue.length > 0
+        ? filteredQueue
+        : trimmedInitialPrompt
+          ? [{ text: trimmedInitialPrompt }]
+          : undefined;
+    const acpPermissions =
+      conversationType === 'acp'
+        ? await resolveServerAcpPermissionDefaults(db, ic.provider, {
+            modeId: ic.modeId,
+            autoApprove: ic.autoApprove,
+          })
+        : {};
     const configObj: ConversationConfig =
       conversationType === 'acp'
         ? {
             version: '1',
             type: 'acp',
-            ...((ic.modeId ||
-              ((ic.provider === 'grok' || ic.provider === 'antigravity') &&
-                ic.autoApprove === true)) && {
-              modeId: ic.modeId || (ic.provider === 'grok' ? 'always-approve' : 'auto'),
+            ...(acpPermissions.modeId && { modeId: acpPermissions.modeId }),
+            ...(acpPermissions.autoApprove !== undefined && {
+              autoApprove: acpPermissions.autoApprove,
             }),
-            ...(ic.autoApprove !== undefined && { autoApprove: ic.autoApprove }),
             ...(initialQueue?.length && { initialQueue }),
             ...(ic.model && { model: ic.model }),
             ...(ic.effort && { effort: ic.effort }),
@@ -346,7 +359,7 @@ export async function prepareCreateTask(
             version: '1',
             type: 'pty',
             ...(ic.autoApprove !== undefined && { autoApprove: ic.autoApprove }),
-            ...(ic.initialPrompt?.trim() && { initialPrompt: ic.initialPrompt.trim() }),
+            ...(trimmedInitialPrompt && { initialPrompt: trimmedInitialPrompt }),
             ...(ic.model && { model: ic.model }),
           };
     if (conversationWorkspacePath === null) {

@@ -27,6 +27,7 @@ export function ModelPickerSheet(props: {
   agentNames: Record<string, string>;
   providerUsage: Record<string, ProviderUsageView>;
   canSwitchProvider: boolean;
+  isWorking?: boolean;
   onSelectOption: (key: ConfigOptionKey, value: string) => Promise<boolean>;
   onHandoffToProvider: (providerId: string) => void;
   onOpenNewTabWithProvider: (providerId: string) => void;
@@ -112,6 +113,11 @@ export function ModelPickerSheet(props: {
 
       {isViewingActiveProvider ? (
         <>
+          {props.isWorking && props.activeProviderId === 'antigravity' ? (
+            <p className="cv-pick-note">
+              Yanıt sürerken model veya izin kipi değiştirilemez; tur bitince ya da durdurup seçebilirsin.
+            </p>
+          ) : null}
           <span className="sv-label cv-pick-label">Model</span>
           {groupedModels.length === 0 ? (
             <p className="cv-pick-note">

@@ -58,6 +58,25 @@ export function gridShape(count: number): BoardGridShape {
   return { columns: 3, rows: 2 };
 }
 
+export interface BoardGridPlacement {
+  /** CSS ızgarasındaki sütun izi sayısı (`grid-template-columns`). */
+  readonly tracks: number;
+  /** Her karonun kapladığı sütun izi sayısı, görüntü sırasıyla. */
+  readonly spans: readonly number[];
+}
+
+/**
+ * Otomatik ızgaranın karo yerleşimi. 5 karoda boş hücre kalmasın diye 6 izli ızgarada
+ * üst satırdaki 3 karo 2'şer, alt satırdaki 2 karo 3'er iz kaplar (üstte 3, altta 2 geniş karo).
+ */
+export function gridPlacement(count: number): BoardGridPlacement {
+  if (count === 5) return { tracks: 6, spans: [2, 2, 2, 3, 3] };
+  return {
+    tracks: gridShape(count).columns,
+    spans: Array.from({ length: Math.max(count, 0) }, () => 1),
+  };
+}
+
 /**
  * Picks the tile that should take focus after `removedTaskId` leaves `before`:
  * the next neighbour, otherwise the previous one, otherwise nothing.
@@ -270,4 +289,37 @@ export function insertTileInBoardLayout(
   }
 
   return collapseNode(makeSplit(axis, before ? [leaf, base] : [base, leaf])) ?? leaf;
+}
+
+/** Yönsüz eklemede bu karo sayısından itibaren otomatik ızgaraya geçilir (3 → 4 olunca 2×2). */
+export const AUTO_GRID_MIN_TILES = 4;
+
+export interface BoardArrangement {
+  readonly tiles: readonly BoardTileRef[];
+  /** Özel bölme ağacı; `null` otomatik ızgara (2 karoda yan yana, 4'te 2×2) demektir. */
+  readonly layout: BoardLayoutNode | null;
+}
+
+/**
+ * Yön belirtilmeden gelen karoyu (yeni sohbet, "Panoya ekle") panoya dengeli biçimde yerleştirir:
+ * - Toplam 3 karoya kadar mevcut tek eksenli düzen (yan yana / alt alta) korunur, karo sona eklenir.
+ * - 4 ve üzeri karoda otomatik ızgaraya geçilir: 4 → 2×2, 5 → üstte 3 altta 2, 6 → 3×2.
+ *   Mevcut karolar görsel sıralarını korur, yeni karo en sona (sağ alta) gelir.
+ * Görev zaten panodaysa veya pano doluysa girdiyi aynen döndürür.
+ */
+export function autoPlaceTile(current: BoardArrangement, ref: BoardTileRef): BoardArrangement {
+  const normalized = normalizeBoardLayout(current.layout, current.tiles);
+  const ordered = current.layout && normalized ? tilesFromLayout(normalized) : current.tiles;
+  const nextTiles = addTile(ordered, ref);
+  if (nextTiles === ordered) return current;
+
+  if (!current.layout || !normalized || nextTiles.length >= AUTO_GRID_MIN_TILES) {
+    return { tiles: nextTiles, layout: null };
+  }
+
+  const axis = rootSplitAxis(normalized) ?? 'horizontal';
+  const layout = insertTileInBoardLayout(normalized, ref, {
+    side: axis === 'horizontal' ? 'right' : 'bottom',
+  });
+  return { tiles: tilesFromLayout(layout), layout: layout.kind === 'split' ? layout : null };
 }

@@ -163,7 +163,7 @@ describe('prompt-suggestions mantık ve anti-tekrar motoru', () => {
     ).toEqual([]);
   });
 
-  it('kod dosyası düzenlendi ama henüz test ve derleme yapılmadıysa test ve derleme önerir', () => {
+  it('kod dosyası düzenlendiğinde yapay zekâ olmadan kalıp test/derleme/commit şablonu spamlamaz', () => {
     const result = buildHeuristicPromptSuggestions({
       lastUserText: 'dikte butonuna otomatik gönder ekle',
       lastAssistantText: 'Otomatik gönderme desteğini ekledim.',
@@ -173,13 +173,10 @@ describe('prompt-suggestions mantık ve anti-tekrar motoru', () => {
       },
     });
 
-    expect(result).toEqual([
-      'Değişen dosyalar için test ekle ve çalıştır',
-      'Tip kontrolü ve derlemeyi çalıştır',
-    ]);
+    expect(result).toEqual([]);
   });
 
-  it('test ve derleme ZATEN geçtiyse onları tekrar önermez, yalnızca commit önerir', () => {
+  it('test ve derleme ZATEN geçtiyse kalıp commit şablonu basmadan sessiz kalır', () => {
     const result = buildHeuristicPromptSuggestions({
       lastUserText: 'özelliği ekle ve test et',
       lastAssistantText: 'Değişiklikleri yaptım, vitest (56/56) ve tsgo sorunsuz geçti.',
@@ -199,7 +196,24 @@ describe('prompt-suggestions mantık ve anti-tekrar motoru', () => {
       },
     });
 
-    expect(result).toEqual(['Değişiklikleri gözden geçir ve commit et']);
+    expect(result).toEqual([]);
+  });
+
+  it('filterIllogicalSuggestions asistan ağzından sızan ve klişe dolgu önerilerini eler', () => {
+    const facts = analyzeTurnFacts({
+      lastAssistantText: 'Planlayıcıyı güncelledim.',
+      activity: { outcome: 'done', editedFiles: ['src/planner.ts'] },
+    });
+    expect(
+      filterIllogicalSuggestions(
+        [
+          'İstersen uygulamayı yeniden başlatayım',
+          'Değişen dosyalar için test ekle ve çalıştır',
+          'Sovra.app kurulumunu yap',
+        ],
+        facts
+      )
+    ).toEqual(['Sovra.app kurulumunu yap']);
   });
 
   it('test, derleme ve git commit hepsi zaten yapıldıysa tekrar işi önermez ve boş döner', () => {

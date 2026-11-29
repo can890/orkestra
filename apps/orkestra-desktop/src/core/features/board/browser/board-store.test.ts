@@ -79,3 +79,19 @@ describe('BoardStore split layout & arrangement', () => {
     expect(store.tiles.map((t) => t.taskId)).toEqual(['t1', 't2']);
   });
 });
+
+describe('BoardStore auto placement', () => {
+  it('switches three side-by-side chats to the 2x2 auto grid when a fourth is added', async () => {
+    const store = new BoardStore(() => fakeHandle(empty, Promise.resolve()));
+    store.add({ projectId: 'p', taskId: 't1' });
+    await Promise.resolve();
+    store.add({ projectId: 'p', taskId: 't2' });
+    store.add({ projectId: 'p', taskId: 't3' });
+    store.setArrangement('horizontal');
+    expect(store.layout).toMatchObject({ kind: 'split', axis: 'horizontal' });
+
+    store.add({ projectId: 'p', taskId: 't4' });
+    expect(store.layout).toBeNull();
+    expect(store.tiles.map((t) => t.taskId)).toEqual(['t1', 't2', 't3', 't4']);
+  });
+});

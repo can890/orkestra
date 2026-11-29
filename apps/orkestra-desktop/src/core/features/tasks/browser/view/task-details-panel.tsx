@@ -79,7 +79,11 @@ import {
  * T3 Code tarzı sağ Görev Ayrıntıları kartı (Ortam, Editörle Aç, Proje Scriptleri,
  * Git & Değişiklikler, Çalışan Sunucular ve Alt Ajanlar).
  */
-export const TaskDetailsPanel = observer(function TaskDetailsPanel() {
+export const TaskDetailsPanel = observer(function TaskDetailsPanel({
+  terminalDocked = false,
+}: {
+  terminalDocked?: boolean;
+}) {
   const { projectId, taskId } = useTaskViewContext();
   const taskStore = getTaskStore(projectId, taskId);
   const taskPayload = getRegisteredTaskData(projectId, taskId);
@@ -258,9 +262,25 @@ export const TaskDetailsPanel = observer(function TaskDetailsPanel() {
     );
   };
 
+  const hasActiveDockContent =
+    (dockPanel === 'media' && mediaItems.length > 0) ||
+    (dockPanel === 'history' && subagents.length > 0) ||
+    runningSubagents.length > 0 ||
+    scriptTabs.some((s) => s.status === 'running');
+
   return (
-    <div className="flex h-full flex-col overflow-hidden bg-background px-3 py-3 text-sm text-foreground">
-      <div className="shrink-0 divide-y divide-border/80 overflow-y-auto rounded-xl border border-border bg-background-1 max-h-[54%]">
+    <div
+      className={cn(
+        'flex h-full flex-col overflow-hidden bg-background px-3 text-sm text-foreground',
+        terminalDocked ? 'pt-3 pb-1.5' : 'py-3'
+      )}
+    >
+      <div
+        className={cn(
+          'shrink-0 divide-y divide-border/80 overflow-y-auto rounded-xl border border-border bg-background-1',
+          terminalDocked && !hasActiveDockContent ? 'max-h-full' : 'max-h-[54%]'
+        )}
+      >
         {/* Bölüm 1: Ortam, Editörle Aç ve Proje Scriptleri */}
         <div className="flex flex-col gap-0.5 p-2">
           <div className="flex h-8 items-center justify-between gap-2 rounded-lg px-2 text-xs text-foreground-muted">

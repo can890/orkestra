@@ -630,6 +630,8 @@ const SEMANTIC_MODE_FALLBACKS: Readonly<Record<string, readonly string[]>> = {
   bypassPermissions: ['full-access', 'agent-full-access', 'always-approve', 'yolo', 'auto'],
   'full-access': ['bypassPermissions', 'agent-full-access', 'always-approve', 'yolo', 'auto'],
   'agent-full-access': ['bypassPermissions', 'full-access', 'always-approve', 'yolo', 'auto'],
+  'always-approve': ['bypassPermissions', 'full-access', 'agent-full-access', 'yolo', 'auto'],
+  yolo: ['bypassPermissions', 'full-access', 'agent-full-access', 'always-approve', 'auto'],
   acceptEdits: ['auto', 'always-approve'],
   auto: ['always-approve', 'full-access', 'agent-full-access'],
   plan: ['read-only'],

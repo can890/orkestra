@@ -1,6 +1,7 @@
 import { sshConnectionIdOf, type HostRef } from '@orkestra/core/primitives/host/api';
 import type { HostAbsolutePath } from '@orkestra/core/primitives/path/api';
 import { err, ok, type Result } from '@orkestra/shared';
+import { log } from '@orkestra/shared/logger';
 import { and, eq, isNull, ne } from 'drizzle-orm';
 import { tombstoneConversationForRemoval } from '@core/features/conversations/api/node/operations/conversation-removal';
 import {
@@ -77,6 +78,12 @@ export async function deleteTask(
   const { db } = dependencies;
   const createdAt = Date.now();
   const deleteConversations = input.deleteConversations !== false;
+  log.warn('[delete-trace] main.deleteTask.start', {
+    taskId: input.taskId,
+    deleteWorktree: input.deleteWorktree,
+    deleteBranch: input.deleteBranch,
+    deleteConversations,
+  });
 
   const [task] = await db
     .select()
@@ -84,6 +91,7 @@ export async function deleteTask(
     .where(and(eq(tasks.id, input.taskId), isNull(tasks.deletedAt)))
     .limit(1);
   if (!task) {
+    log.warn('[delete-trace] main.deleteTask.notFound', { taskId: input.taskId });
     return err({ type: 'task-not-found', message: `Task ${input.taskId} was not found` });
   }
   if (projectIsBeingDeleted(db, task.projectId)) {
@@ -153,16 +161,31 @@ export async function deleteTask(
     canDeleteOwnedWorktree &&
     input.deleteWorktree !== false
   ) {
-    await deleteWorkspaceThroughRegistry(db, dependencies.runtimes, task.workspaceId, {
-      deleteBranch: input.deleteBranch ?? false,
-    });
-    if (workspace?.path && workspaceIsUntracked(db, workspace.id)) {
-      const removed = hostFileRefFromNativePath(workspace.path, sshConnectionIdOf(host));
-      await dependencies.evictFileSearchRoot(removed.path, removed.host);
+    try {
+      await deleteWorkspaceThroughRegistry(db, dependencies.runtimes, task.workspaceId, {
+        deleteBranch: input.deleteBranch ?? false,
+      });
+      if (workspace?.path && workspaceIsUntracked(db, workspace.id)) {
+        const removed = hostFileRefFromNativePath(workspace.path, sshConnectionIdOf(host));
+        await dependencies.evictFileSearchRoot(removed.path, removed.host);
+      }
+    } catch (error) {
+      log.warn('Task deleted from DB, but post-delete workspace cleanup failed', {
+        taskId: task.id,
+        workspaceId: task.workspaceId,
+        error,
+      });
     }
   }
 
-  await purgeTaskLocalState(dependencies, task);
+  try {
+    await purgeTaskLocalState(dependencies, task);
+  } catch (error) {
+    log.warn('Task deleted from DB, but local memento cleanup failed', {
+      taskId: task.id,
+      error,
+    });
+  }
   return ok(undefined);
 }
 

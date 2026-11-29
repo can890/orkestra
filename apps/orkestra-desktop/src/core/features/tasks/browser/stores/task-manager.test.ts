@@ -271,6 +271,38 @@ describe('TaskManagerStore lifecycle', () => {
     manager.dispose();
   });
 
+  it('does not resurrect a deleting task if a stale task-list update arrives mid-delete', async () => {
+    const manager = makeTaskManager();
+    const task = makeTask();
+    taskListState.set({ tasks: [task] });
+    await manager.loadTasks();
+    expect(manager.tasks.has('task-1')).toBe(true);
+
+    let resolveDelete!: () => void;
+    mocks.deleteTasks.mockImplementationOnce(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveDelete = resolve;
+        })
+    );
+
+    const pending = manager.deleteTasks(['task-1']);
+    await vi.waitFor(() => expect(mocks.deleteTasks).toHaveBeenCalledTimes(1));
+    expect(manager.tasks.has('task-1')).toBe(false);
+
+    // Silme devam ederken conversation/workspace poke'undan eski görev satırı tekrar gelse bile
+    // görev yan panele geri diriltilmemeli.
+    taskListState.set({ tasks: [{ ...task, updatedAt: '2026-01-02T00:00:00.000Z' }] });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(manager.tasks.has('task-1')).toBe(false);
+
+    taskListState.set({ tasks: [] });
+    resolveDelete();
+    await pending;
+    expect(manager.tasks.has('task-1')).toBe(false);
+    manager.dispose();
+  });
+
   it('restores an active Task from desktop session metadata without Host access', async () => {
     const manager = makeTaskManager();
     const task = makeTask();

@@ -18,6 +18,13 @@ bulut yoktur.
 - Kontrol açıkken telefonda kalıcı bir bildirim görünür ("Telefon kontrolü açık", son eylem,
   **Durdur** düğmesi). Durdur, anahtarı kapatır ve aboneliği hemen bırakır.
 - Telefon parola alanına (`AccessibilityNodeInfo.isPassword()`) yazmayı reddeder.
+- **Güvenli pencere kilidi** (`SecureWindowGuard`, APK 1.2.92+): ekran görüntüsü Android'in
+  "güvenli pencere" hatasıyla dönerse (bankacılık, parola yöneticisi, doğrulayıcı), o uygulama ön
+  planda kaldığı sürece `ui_tree`, `tap`, `long_press`, `swipe` ve `type_text` reddedilir; böylece
+  ekran görüntüsü alınamayan içerik erişilebilirlik ağacından metin olarak da okunamaz. `press`,
+  `open_app` ve yeni `screenshot` serbesttir (uygulamadan çıkılabilsin); ön plandaki uygulama
+  değişince ya da ekran görüntüsü yeniden alınabilince kilit kalkar. Sınır: kilit ancak bir ekran
+  görüntüsü denemesinden sonra devreye girer.
 - Masaüstü aracı yalnızca yerel (SSH olmayan) ACP sohbetlerine ve en az bir eşleşmiş cihaz
   telefon kontrolünü açık bildirmişse eklenir (§4).
 

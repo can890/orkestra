@@ -3,6 +3,8 @@ import {
   decideResetCreditPrompt,
   evaluateProviderCapacities,
   evaluateUsageCapacity,
+  evaluateUsageExhaustion,
+  windowAppliesToModel,
 } from './usage-capacity';
 import type { ProviderUsage } from './usage-limits';
 
@@ -73,6 +75,51 @@ describe('evaluateUsageCapacity', () => {
     expect(evaluateUsageCapacity(usage([[30, 24 * 60 * MIN]], old), NOW).status).toBe('unknown');
     const saturated = evaluateUsageCapacity(usage([[98, 24 * 60 * MIN]], old), NOW);
     expect(saturated).toMatchObject({ status: 'saturated', stale: true });
+  });
+});
+
+describe('evaluateUsageExhaustion / windowAppliesToModel', () => {
+  it('applies general windows to all models and model-scoped windows only to matching models', () => {
+    expect(windowAppliesToModel('Haftalık kota', 'claude-opus-5-5')).toBe(true);
+    expect(windowAppliesToModel('5 saatlik kota', null)).toBe(true);
+    expect(windowAppliesToModel('Fable · haftalık', 'claude-opus-5-5')).toBe(false);
+    expect(windowAppliesToModel('Fable · haftalık', 'Opus 5.5')).toBe(false);
+    expect(windowAppliesToModel('Fable · haftalık', 'claude-fable-5-2')).toBe(true);
+    expect(windowAppliesToModel('Sonnet · haftalık', 'Sonnet 5.5')).toBe(true);
+    expect(windowAppliesToModel('Fable · haftalık', null)).toBe(false);
+  });
+
+  it('marks exhausted only at 100% on an applicable active window', () => {
+    const claudeUsage: ProviderUsage = {
+      ...usage([]),
+      windows: [
+        { label: 'Haftalık kota', usedPercent: 86, resetsAt: new Date(NOW + 60 * MIN).toISOString() },
+        { label: 'Fable · haftalık', usedPercent: 91, resetsAt: new Date(NOW + 60 * MIN).toISOString() },
+      ],
+    };
+    expect(evaluateUsageExhaustion(claudeUsage, NOW, 'claude-opus-5-5 Opus 5.5').exhausted).toBe(
+      false
+    );
+
+    const fableFull: ProviderUsage = {
+      ...claudeUsage,
+      windows: [
+        { label: 'Haftalık kota', usedPercent: 86, resetsAt: new Date(NOW + 60 * MIN).toISOString() },
+        { label: 'Fable · haftalık', usedPercent: 100, resetsAt: new Date(NOW + 60 * MIN).toISOString() },
+      ],
+    };
+    expect(evaluateUsageExhaustion(fableFull, NOW, 'claude-opus-5-5 Opus 5.5').exhausted).toBe(
+      false
+    );
+    expect(evaluateUsageExhaustion(fableFull, NOW, 'claude-fable-5-2').exhausted).toBe(true);
+
+    const weeklyFull: ProviderUsage = {
+      ...claudeUsage,
+      windows: [
+        { label: 'Haftalık kota', usedPercent: 100, resetsAt: new Date(NOW + 60 * MIN).toISOString() },
+      ],
+    };
+    expect(evaluateUsageExhaustion(weeklyFull, NOW, 'claude-opus-5-5').exhausted).toBe(true);
   });
 });
 

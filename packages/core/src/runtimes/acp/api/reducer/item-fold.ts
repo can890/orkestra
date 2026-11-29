@@ -2,6 +2,7 @@ import type { TranscriptArtifact } from '#primitives/acp-transcript/api/artifact
 import { mergeMcpCall, type TranscriptMcpCallPatch } from '#primitives/acp-transcript/api/mcp-app';
 import type { TranscriptWidget } from '#primitives/acp-transcript/api/widget';
 import { isWidgetMcpCall, isWidgetToolName } from '#primitives/acp-transcript/api/widget';
+import type { TranscriptMiniTerminal } from '#primitives/acp-transcript/api/mini-terminal';
 /**
  * Item-level fold: NormalizedEvent -> TranscriptItem[].
  *
@@ -358,6 +359,20 @@ function withWidget(item: ToolCallItem, widget: TranscriptWidget | undefined): T
   const matches =
     isWidgetToolName(item.title) || (item.kind === 'mcp-tool-call' && isWidgetMcpCall(item));
   return matches ? { ...item, widget } : item;
+}
+
+/**
+ * `open_mini_terminal` çağrılarının doğrulanmış girdisini öğeye ekler.
+ * `decode.ts` yalnızca `open_mini_terminal` araç adı veya sarılı `call_mcp_tool`
+ * (`ServerName: orkestra-extras`, `ToolName: open_mini_terminal`) eşleştiğinde
+ * `miniTerminal` alanı üretir.
+ */
+function withMiniTerminal(
+  item: ToolCallItem,
+  miniTerminal: TranscriptMiniTerminal | undefined
+): ToolCallItem {
+  if (miniTerminal === undefined) return item;
+  return { ...item, miniTerminal };
 }
 
 /**
@@ -787,7 +802,10 @@ export function foldItem(
       const existingTool = existing && isToolCallItem(existing) ? existing : undefined;
       const next = upsertToolCallItem(
         base,
-        withMcpCall(withWidget(tool, event.widget), existingTool, event.mcpCall)
+        withMiniTerminal(
+          withMcpCall(withWidget(tool, event.widget), existingTool, event.mcpCall),
+          event.miniTerminal
+        )
       );
       return normalizeToolStructure(next, turnId);
     }
@@ -829,7 +847,12 @@ export function foldItem(
           ...(event.statusUnknown ? { statusUnknown: true as const } : {}),
         });
         next = base.map((it, i) =>
-          i === idx ? withMcpCall(withWidget(updated, event.widget), tool, event.mcpCall) : it
+          i === idx
+            ? withMiniTerminal(
+                withMcpCall(withWidget(updated, event.widget), tool, event.mcpCall),
+                event.miniTerminal
+              )
+            : it
         );
       } else if (hasFileOperationsForToolCall(base, event.toolCallId)) {
         next = base;
@@ -838,29 +861,32 @@ export function foldItem(
       } else {
         next = upsertToolCallItem(
           base,
-          withMcpCall(
-            withWidget(
-              createToolCallItem({
-                id: toolId,
-                seq: nextSeq(base),
-                toolCallId: event.toolCallId,
-                title: event.title ?? 'unknown',
-                toolKind: event.toolKind ?? null,
-                status: event.status ?? null,
-                parentToolCallId,
-                ...(event.inputSummary !== undefined ? { inputSummary: event.inputSummary } : {}),
-                ...(event.outputText !== undefined ? { outputText: event.outputText } : {}),
-                ...(event.artifacts !== undefined ? { artifacts: event.artifacts } : {}),
-                ...(event.terminalId !== undefined ? { terminalId: event.terminalId } : {}),
-                ...(event.locations !== undefined ? { locations: event.locations } : {}),
-                ...(event.backgroundTask ? { backgroundTask: true as const } : {}),
-                ...(event.detached ? { detached: true as const } : {}),
-                ...(event.statusUnknown ? { statusUnknown: true as const } : {}),
-              }),
-              event.widget
+          withMiniTerminal(
+            withMcpCall(
+              withWidget(
+                createToolCallItem({
+                  id: toolId,
+                  seq: nextSeq(base),
+                  toolCallId: event.toolCallId,
+                  title: event.title ?? 'unknown',
+                  toolKind: event.toolKind ?? null,
+                  status: event.status ?? null,
+                  parentToolCallId,
+                  ...(event.inputSummary !== undefined ? { inputSummary: event.inputSummary } : {}),
+                  ...(event.outputText !== undefined ? { outputText: event.outputText } : {}),
+                  ...(event.artifacts !== undefined ? { artifacts: event.artifacts } : {}),
+                  ...(event.terminalId !== undefined ? { terminalId: event.terminalId } : {}),
+                  ...(event.locations !== undefined ? { locations: event.locations } : {}),
+                  ...(event.backgroundTask ? { backgroundTask: true as const } : {}),
+                  ...(event.detached ? { detached: true as const } : {}),
+                  ...(event.statusUnknown ? { statusUnknown: true as const } : {}),
+                }),
+                event.widget
+              ),
+              undefined,
+              event.mcpCall
             ),
-            undefined,
-            event.mcpCall
+            event.miniTerminal
           )
         );
       }

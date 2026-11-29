@@ -22,3 +22,17 @@ function parseOrigin(value: string): { protocol: string; host: string } | undefi
     return undefined;
   }
 }
+
+export type WindowOpenDecision = 'external' | 'deny';
+
+/**
+ * What `window.open` / `target="_blank"` from the main window may do. NOTHING opens a new Electron
+ * window: a child window inherits the main window's privileged preload, and a window the caller
+ * can still navigate (`about:blank`, `blob:`, even the app's own origin) would hand that preload to
+ * whatever content opened it (for example a remote document shown in an iframe). Web links go
+ * through the external-link flow; everything else is refused.
+ */
+export function windowOpenDecision(url: string, rendererUrl: string): WindowOpenDecision {
+  if (!/^https?:\/\//i.test(url)) return 'deny';
+  return isInternalAppUrl(url, rendererUrl) ? 'deny' : 'external';
+}

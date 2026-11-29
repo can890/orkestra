@@ -30,6 +30,7 @@ import type { TelemetryService } from '@core/primitives/telemetry/api/telemetry'
 import type { AppDb } from '@core/services/app-db/node/db';
 import { appDbPokes } from '@core/services/app-db/node/pokes';
 import { tasks } from '@core/services/app-db/node/schema';
+import { resolveServerAcpPermissionDefaults } from './default-permission-from-db';
 import { launchTuiConversation } from './launch-tui-conversation';
 import {
   assertProviderAllowedByPolicy,
@@ -110,19 +111,31 @@ export async function createConversation(
 
   const conversationType = params.type ?? 'pty';
 
-  const initialQueue = params.initialQueue?.filter((prompt) => prompt.text.trim());
+  const trimmedInitialPrompt = params.initialPrompt?.trim() || '';
+  const filteredQueue = params.initialQueue?.filter((prompt) => prompt.text.trim());
+  const initialQueue =
+    filteredQueue && filteredQueue.length > 0
+      ? filteredQueue
+      : trimmedInitialPrompt
+        ? [{ text: trimmedInitialPrompt }]
+        : undefined;
+  const acpPermissions =
+    conversationType === 'acp'
+      ? await resolveServerAcpPermissionDefaults(database, params.provider, {
+          modeId: params.modeId,
+          autoApprove: params.autoApprove,
+        })
+      : {};
   const configObj: ConversationConfig =
     conversationType === 'acp'
       ? {
           version: '1',
           type: 'acp',
-          ...(params.autoApprove !== undefined && { autoApprove: params.autoApprove }),
-          ...(params.model && { model: params.model }),
-          ...((params.modeId ||
-            ((params.provider === 'grok' || params.provider === 'antigravity') &&
-              params.autoApprove === true)) && {
-            modeId: params.modeId || (params.provider === 'grok' ? 'always-approve' : 'auto'),
+          ...(acpPermissions.autoApprove !== undefined && {
+            autoApprove: acpPermissions.autoApprove,
           }),
+          ...(params.model && { model: params.model }),
+          ...(acpPermissions.modeId && { modeId: acpPermissions.modeId }),
           ...(params.effort && { effort: params.effort }),
           ...(params.collaborationMode && { collaborationMode: params.collaborationMode }),
           ...(initialQueue?.length && { initialQueue }),
@@ -132,7 +145,7 @@ export async function createConversation(
           type: 'pty',
           ...(params.autoApprove !== undefined && { autoApprove: params.autoApprove }),
           ...(params.model && { model: params.model }),
-          ...(params.initialPrompt && { initialPrompt: params.initialPrompt }),
+          ...(trimmedInitialPrompt && { initialPrompt: trimmedInitialPrompt }),
         };
   const config = configObj;
 

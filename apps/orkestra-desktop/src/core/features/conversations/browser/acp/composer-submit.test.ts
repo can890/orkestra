@@ -16,16 +16,12 @@ const live: ComposerSubmitInput = {
 };
 
 describe('workingTurnPlacement', () => {
-  it('steers only into an agent that advertises steering (Claude Code, Codex, Antigravity)', () => {
+  it('steers for every agent in default steer-cancel mode so messages are never queued', () => {
     expect(workingTurnPlacement('steer-cancel', true)).toBe('steer');
+    expect(workingTurnPlacement('steer-cancel', false)).toBe('steer');
   });
 
-  it('queues for agents without mid-turn input, so an older host never stops their turn', () => {
-    // Grok, Kimi, GLM, custom ACP agents: the old host answered `steer` with cancel-and-resend.
-    expect(workingTurnPlacement('steer-cancel', false)).toBe('queue');
-  });
-
-  it('honours the "queue" setting for every agent', () => {
+  it('honours the explicit "queue" setting for every agent', () => {
     expect(workingTurnPlacement('queue', true)).toBe('queue');
     expect(workingTurnPlacement('queue', false)).toBe('queue');
   });

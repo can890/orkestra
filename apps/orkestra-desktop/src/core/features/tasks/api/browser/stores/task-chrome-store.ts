@@ -45,7 +45,8 @@ export const taskChromeStore = defineChromeStore({
       return { state: { ...state, sidebarTab: tab, sidebarCollapsed: false } };
     },
     openTerminalDrawer: ({ state }) => ({
-      state: { ...state, terminalDrawerOpen: true },
+      // Terminal sağ panelin alt boşluğunda açılır: açıldığında sağ panel de genişler.
+      state: { ...state, terminalDrawerOpen: true, sidebarCollapsed: false },
       ephemeral: { focusedRegion: 'bottom' as const },
     }),
     closeTerminalDrawer: ({ state }) => ({
@@ -53,10 +54,16 @@ export const taskChromeStore = defineChromeStore({
       ephemeral: { focusedRegion: 'main' as const },
     }),
     toggleTerminalDrawer: ({ state }) => {
-      const open = !state.terminalDrawerOpen;
+      const visible = state.terminalDrawerOpen && !state.sidebarCollapsed;
+      if (visible) {
+        return {
+          state: { ...state, terminalDrawerOpen: false },
+          ephemeral: { focusedRegion: 'main' as const },
+        };
+      }
       return {
-        state: { ...state, terminalDrawerOpen: open },
-        ephemeral: { focusedRegion: open ? ('bottom' as const) : ('main' as const) },
+        state: { ...state, terminalDrawerOpen: true, sidebarCollapsed: false },
+        ephemeral: { focusedRegion: 'bottom' as const },
       };
     },
     focusRegion: (_current, region: TaskFocusedRegion) => ({

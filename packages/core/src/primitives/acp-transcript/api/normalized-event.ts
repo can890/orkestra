@@ -5,6 +5,7 @@ import type {
 } from '@agentclientprotocol/sdk';
 import type { TranscriptArtifact } from './artifacts';
 import type { TranscriptMcpCallPatch } from './mcp-app';
+import type { TranscriptMiniTerminal } from './mini-terminal';
 import type { TranscriptWidget } from './widget';
 
 export type AttachmentRef = {
@@ -98,6 +99,8 @@ export type NormalizedEvent =
       terminalId?: string;
       /** Doğrulanmış `show_widget` girdisi (yalnızca widget araç çağrılarında). */
       widget?: TranscriptWidget;
+      /** Doğrulanmış `open_mini_terminal` girdisi (yalnızca mini terminal çağrılarında). */
+      miniTerminal?: TranscriptMiniTerminal;
       /** MCP araç çağrısı kimliği ve sınırlı girdi/sonuç (MCP uygulamaları için). */
       mcpCall?: TranscriptMcpCallPatch;
       /** Sağlayıcı bu aracı arka plan görevi olarak bildirdi (`_meta.orkestra.backgroundTask`). */
@@ -206,6 +209,8 @@ export type NormalizedEvent =
       terminalId?: string;
       /** Doğrulanmış `show_widget` girdisi (yalnızca widget araç çağrılarında). */
       widget?: TranscriptWidget;
+      /** Doğrulanmış `open_mini_terminal` girdisi (yalnızca mini terminal çağrılarında). */
+      miniTerminal?: TranscriptMiniTerminal;
       /** MCP araç çağrısı kimliği ve sınırlı girdi/sonuç (MCP uygulamaları için). */
       mcpCall?: TranscriptMcpCallPatch;
       /** Sağlayıcı bu aracı arka plan görevi olarak bildirdi (`_meta.orkestra.backgroundTask`). */

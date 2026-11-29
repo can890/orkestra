@@ -842,6 +842,32 @@ describe('SidebarStore snoozes', () => {
     expect(store.waitingEntries).toEqual([]);
     store.dispose();
   });
+
+  it('opens the snoozed section when snoozing and notifies listeners when snoozes expire', () => {
+    vi.useFakeTimers();
+    const store = createStore();
+    const persisted = mementoHandle({
+      ...initial,
+      sectionOpen: { snoozed: false },
+    });
+    store.attachMemento(persisted);
+    expect(store.isSectionOpen('snoozed')).toBe(false);
+
+    const expired: Array<{ projectId: string; taskId: string }> = [];
+    const unsubscribe = store.onSnoozeExpired((entries) => expired.push(...entries));
+
+    const now = Date.now();
+    store.snoozeTask(projectId, taskId, now + 2_000);
+    expect(store.isSectionOpen('snoozed')).toBe(true);
+    expect(store.isSnoozed(taskId)).toBe(true);
+
+    vi.advanceTimersByTime(2_000);
+    expect(store.isSnoozed(taskId)).toBe(false);
+    expect(expired).toEqual([{ projectId, taskId }]);
+
+    unsubscribe();
+    store.dispose();
+  });
 });
 
 describe('SidebarStore project task limit and show more', () => {

@@ -315,6 +315,8 @@ export const SidebarVirtualList = observer(function SidebarVirtualList() {
     >
       <SortableContext items={allDndIds} strategy={verticalListSortingStrategy}>
         <div ref={scrollRef} className="min-h-0 flex-1 overflow-y-auto px-3 pt-1 pb-3">
+          <SidebarAttentionSection section="waiting" />
+          <SidebarAttentionSection section="snoozed" />
           <div style={{ height: virtualizer.getTotalSize(), position: 'relative' }}>
             {virtualizer.getVirtualItems().map((vItem) => {
               const row = rows[vItem.index];
@@ -374,9 +376,7 @@ export const SidebarVirtualList = observer(function SidebarVirtualList() {
               );
             })}
           </div>
-          <SidebarAttentionSection section="waiting" />
           <SidebarFreeChatsList />
-          <SidebarAttentionSection section="snoozed" />
           <SidebarSettledList />
           {(sidebarStore.searchQuery.trim().length > 0 || sidebarStore.statusFilter !== 'all') &&
             rows.length === 0 &&

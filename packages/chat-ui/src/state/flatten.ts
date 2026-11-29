@@ -38,7 +38,9 @@
  *                                 ChatRoot for the pinned-header overlay.
  */
 
+import { isMiniTerminalNode } from '@components/rows/mini-terminal/mini-terminal-node';
 import { isOrchestraSpawnNode } from '@components/rows/tools/subagent/orchestra-tool';
+import { isWidgetNode } from '@components/rows/widget/widget-node';
 import { resolveSeamGap } from '@core/spacing';
 import type { ItemSegmenter, Margin, RenderUnit, SegmentCtx } from '@core/units';
 import { stampGroupRoles } from '@core/units';
@@ -79,7 +81,12 @@ function isActivityStep(item: ChatItem): item is ActivityItem['steps'][number] {
     case 'read-tool-call':
     case 'search-tool-call':
     case 'web-fetch-tool-call':
-      return !isOrchestraSpawnNode(item) && !item.children?.length;
+      return (
+        !isOrchestraSpawnNode(item) &&
+        !isWidgetNode(item) &&
+        !isMiniTerminalNode(item) &&
+        !item.children?.length
+      );
     default:
       return false;
   }

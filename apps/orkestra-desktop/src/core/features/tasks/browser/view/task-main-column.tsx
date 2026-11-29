@@ -13,7 +13,6 @@ import {
   Button,
   Tooltip,
   Resizable,
-  useCollapsiblePanelBinding,
   useResizableDefaultLayout,
 } from '@orkestra/ui/react/primitives';
 import { Columns2, Rows2 } from 'lucide-react';
@@ -27,7 +26,6 @@ import {
   isTerminalDrawerDragData,
   type TerminalDrawerDragData,
 } from '@core/features/terminals/api/browser/task-terminal/terminal-drag';
-import { TerminalsPanel } from '@core/features/terminals/contributions/browser/task-terminal/terminal-panel';
 import { useTaskComposition } from '@core/features/workbench/api/browser/task-composition-context';
 import { PaneProvider } from '@core/features/workbench/contributions/browser/tabs/pane-provider';
 import { createLayoutStorage, type MementoLayoutStorage } from '@core/primitives/mementos/browser';
@@ -43,13 +41,6 @@ type ActiveDrag =
   | { kind: 'tab'; tabId: string }
   | { kind: 'terminal'; terminal: TerminalDrawerDragData };
 
-// Drag-to-close threshold for the bottom drawer, in percent of the column.
-// Below ~10% only the drawer tab bar and a row or two of terminal remain
-// visible, so a drag settling there reads as intent to close rather than a
-// resize. Deliberately under the drawer's old 15% resize floor, so every
-// height the previous UI could persist stays a plain restore, never a close.
-const TERMINAL_DRAWER_CLOSE_THRESHOLD = 10;
-
 const collisionDetection: CollisionDetection = (args) => {
   const collisions = pointerWithin(args);
   const splitZones = collisions.filter((collision) =>
@@ -60,7 +51,7 @@ const collisionDetection: CollisionDetection = (args) => {
 
 export const TaskMainColumn = observer(function TaskMainColumn() {
   const taskView = useTaskComposition();
-  const { paneLayout, taskId } = taskView;
+  const { paneLayout } = taskView;
   const sensors = useSensors(useSensor(PointerSensor, { activationConstraint: { distance: 6 } }));
   const [activeDrag, setActiveDrag] = useState<ActiveDrag | null>(null);
 
@@ -70,15 +61,6 @@ export const TaskMainColumn = observer(function TaskMainColumn() {
     () => createLayoutStorage(taskView.space, taskPanelLayoutsMemento),
     [taskView.space]
   );
-  const drawerBinding = useCollapsiblePanelBinding({
-    storageKey: 'task-main-vertical',
-    storage: layoutStorage,
-    panelIds: ['task-main-content', 'task-terminal-drawer'],
-    collapsiblePanelId: 'task-terminal-drawer',
-    open: taskView.isTerminalDrawerOpen,
-    onCloseRequest: () => taskView.chrome.commands.closeTerminalDrawer(),
-    closeThreshold: TERMINAL_DRAWER_CLOSE_THRESHOLD,
-  });
 
   const handleDragStart = (event: DragStartEvent) => {
     const terminalDragData = event.active.data.current;
@@ -118,32 +100,9 @@ export const TaskMainColumn = observer(function TaskMainColumn() {
       onDragEnd={handleDragEnd}
       onDragCancel={() => setActiveDrag(null)}
     >
-      <Resizable.Group
-        orientation="vertical"
-        // DOM id only; the persisted layout key is `storageKey` above. Unique per task because
-        // the library resolves group state by id across the whole document.
-        id={`task-main-vertical--${taskId}`}
-        {...drawerBinding.groupProps}
-      >
-        <Resizable.Panel id="task-main-content" minSize="30%">
-          <SplitPaneLayout storage={layoutStorage} />
-        </Resizable.Panel>
-        {/* Closed = panel AND handle unmounted (sync contract: never program
-            the panels). Terminal content survives the unmount because each
-            PTY session's xterm DOM is reparented to the off-screen host, not
-            disposed (see usePty). */}
-        {taskView.isTerminalDrawerOpen && (
-          <>
-            <Resizable.Handle />
-            <Resizable.Panel
-              {...drawerBinding.collapsiblePanelProps}
-              defaultSize={drawerBinding.collapsiblePanelProps.defaultSize ?? '25%'}
-            >
-              <TerminalsPanel />
-            </Resizable.Panel>
-          </>
-        )}
-      </Resizable.Group>
+      <div className="h-full min-h-0 w-full overflow-hidden">
+        <SplitPaneLayout storage={layoutStorage} />
+      </div>
       <DragOverlay dropAnimation={null}>
         {activeDrag?.kind === 'tab' ? (
           <TabDragPreview tabId={activeDrag.tabId} />

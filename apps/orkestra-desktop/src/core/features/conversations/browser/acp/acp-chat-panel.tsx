@@ -36,6 +36,7 @@ import {
   MessageSquare,
   MessageSquarePlus,
   Search,
+  Terminal,
   X,
 } from 'lucide-react';
 import { observer, useObserver } from 'mobx-react-lite';
@@ -129,7 +130,7 @@ import { useViewScope } from '@core/primitives/view-scopes/react';
 import { usePaneContext } from '@core/primitives/workbench-shell/browser/tabs/pane-context';
 import { ContextHandoffBanner } from '../handoff/context-handoff-banner';
 import { moveConversationToNewContext } from '../handoff/context-handoff-runtime';
-import { forkConversation, openHandoffDialog } from '../handoff/handoff-actions';
+import { forkConversation } from '../handoff/handoff-actions';
 import { HandoffNotice } from '../handoff/handoff-badge';
 import { composeHandoffHiddenContext, createContinueHandler } from '../handoff/handoff-continue';
 import { HandoffLimitBanner } from '../handoff/handoff-limit-banner';
@@ -159,6 +160,8 @@ import { AcpSideChatDrawer } from './acp-side-chat-drawer';
 import { AcpSubagentsTogglePill } from './acp-subagents-panel';
 import { localizeAgentLabel } from './agent-labels-tr';
 import { withArtifactOutputContext } from './artifact-output-context';
+import { BoardSubagentHeaderPill, BoardSubagentMiniWatch } from './board-subagent-mini-watch';
+import { useTaskSurface } from '@core/features/tasks/api/browser/hooks/task-surface-context';
 import {
   CitationQueueTray,
   formatCitationsMarkdown,
@@ -168,6 +171,7 @@ import { EditMessageChip, ManualCompactButton, ReplyQuoteChip } from './composer
 import { compressImageIfNeeded, formatImageByteSize } from './image-compression';
 import { ThreadFindBar } from './thread-find-bar';
 import { TimelineMinimap } from './timeline-minimap';
+import { useDocumentAutoOpen } from './use-document-auto-open';
 import { workingTurnPlacement } from './composer-submit';
 import { ComputerUseChip } from './computer-use-chip';
 import { ContextCompactionBanner } from './context-compaction-banner';
@@ -179,6 +183,10 @@ import { buildIssueMentionHiddenContext } from './issue-mention-context';
 import { branchConversationFromBeforeItem } from './message-branch-actions';
 import { consumePendingScrollToMessage, onScrollToMessageRequest } from './message-scroll-bus';
 import { usePromptGhostSuggestion } from './prompt-suggestions-bar';
+import {
+  ChatMiniTerminalController,
+  parseComposerBangCommand,
+} from './chat-mini-terminal-controller';
 import { ChatSessionMetricsStrip } from './chat-session-metrics';
 import { ElicitationCard } from './elicitation-card';
 import { ChildSubagentApprovals } from './child-subagent-approvals';
@@ -614,6 +622,9 @@ const ComposerForStore = observer(function ComposerForStore({
   onRegisterEditDraft,
   onRegisterReplyDraft,
   onRegisterDropFiles,
+  miniTerminalOpen,
+  onToggleMiniTerminal,
+  onRunBangCommand,
 }: {
   store: AcpChatStore;
   composerSlot: HTMLElement;
@@ -626,6 +637,12 @@ const ComposerForStore = observer(function ComposerForStore({
   onRegisterReplyDraft?: (reply: ((quote: string) => void) | null) => void;
   /** Sohbet paneline bırakılan dosyaları aynı ekleme akışına yönlendirmek için işleyiciyi bildirir. */
   onRegisterDropFiles?: (handler: ((files: File[]) => Promise<void>) | null) => void;
+  /** Sohbet içi mini terminal alanı açık mı? */
+  miniTerminalOpen?: boolean;
+  /** Besteci çubuğundan sohbet içi mini terminali aç/kapat. */
+  onToggleMiniTerminal?: () => void;
+  /** Claude Code tarzı `!komut` girişini sohbet içi mini terminalde koştur. */
+  onRunBangCommand?: (command: string) => void;
 }) {
   const editorApiRef = useRef<PromptEditorRef | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -737,6 +754,17 @@ const ComposerForStore = observer(function ComposerForStore({
       const promptAttachments = store.draftAttachments;
       if (!value.trim() && promptAttachments.length === 0) return;
 
+      // Claude Code tarzı `!komut` hızlı kabuk modu: yapay zeka turu harcamadan doğrudan sohbet içi
+      // canlı mini terminalde çalıştır.
+      if (!editingTarget && promptAttachments.length === 0 && onRunBangCommand) {
+        const bang = parseComposerBangCommand(value);
+        if (bang) {
+          store.setDraftText('');
+          onRunBangCommand(bang.openOnly ? '' : bang.command);
+          return;
+        }
+      }
+
       if (editingTarget) {
         if (store.affordances.isWorking) {
           toast.warning('Önce mevcut yanıtı durdurun.');
@@ -832,6 +860,7 @@ const ComposerForStore = observer(function ComposerForStore({
       replyQuote,
       attachedChats,
       autoResumeAtMs,
+      onRunBangCommand,
     ]
   );
 
@@ -1221,7 +1250,13 @@ const ComposerForStore = observer(function ComposerForStore({
   const { data: installStatuses } = useAgentInstallationStatuses(host);
   const hasConversationMessages = store.messageCount > 0 || store.prefixTurnCount > 0;
   const handoffActive = hasConversationMessages && providerId !== null;
-  const handoff = useHandoffAgents(connectionId, providerId, handoffActive);
+  const activeModelHint = [
+    store.model,
+    store.model ? store.modelOptions?.[store.model]?.name : undefined,
+  ]
+    .filter((value): value is string => Boolean(value))
+    .join(' ');
+  const handoff = useHandoffAgents(connectionId, providerId, handoffActive, activeModelHint);
   const handoffAvailable = handoffActive && handoff.candidates.length > 0;
 
   const providerCatalog = useMemo<ComposerProviderCatalogEntry[] | null>(() => {
@@ -1427,16 +1462,6 @@ const ComposerForStore = observer(function ComposerForStore({
     },
     [providerId, hasConversationMessages]
   );
-  const handoffSource = useMemo(
-    () => ({
-      conversationId: store.conversationId,
-      projectId: store.projectId,
-      taskId: store.taskId,
-      visibleTurns: () => store.visibleTurns(),
-      isWorking: () => store.affordances.isWorking,
-    }),
-    [store]
-  );
   const handoffAgentOptions = useMemo<ComposerAgentOption[]>(() => {
     if (!handoffAvailable) return agentOptions;
     const current = agentOptions.find((option) => option.id === providerId);
@@ -1462,9 +1487,11 @@ const ComposerForStore = observer(function ComposerForStore({
     handoff.now,
   ]);
   const handleHandoffAgentChange = useCallback(
-    (agentId: string) =>
-      void openHandoffDialog(handoffSource, { targetProviderId: agentId as AgentProviderId }),
-    [handoffSource]
+    (agentId: string) => {
+      setAutoResumeAtMs(null);
+      void handleProviderModelChange(agentId, '');
+    },
+    [handleProviderModelChange]
   );
 
   // Limit şeridi: yalnızca önerir; geçişi kullanıcı tıklar. Kapatma kaydı yerel depolamada.
@@ -1665,12 +1692,6 @@ const ComposerForStore = observer(function ComposerForStore({
             autoResumeCountdown={autoResumeCountdown}
             onToggleAutoResume={limitBanner.resetsAt ? handleToggleAutoResume : undefined}
             onPick={handleHandoffAgentChange}
-            onMore={() =>
-              void openHandoffDialog(handoffSource, {
-                targetProviderId: sortHandoffCandidates(handoff.candidates, handoff.capacities)[0]
-                  ?.id as AgentProviderId | undefined,
-              })
-            }
             onDismiss={() => {
               setAutoResumeAtMs(null);
               const at = Date.now();
@@ -1817,6 +1838,7 @@ const ComposerForStore = observer(function ComposerForStore({
           canSubmit={uploadsPending === 0}
           onSubmit={handleSubmit}
           onSubmitWhileWorking={uploadsPending === 0 ? handleSubmitWhileWorking : undefined}
+          workingSubmitMode={workingTurnPlacement(workingTurnSubmitMode, store.supportsSteering)}
           notice={
             store.submitHoldReason
               ? { variant: 'warning', message: store.submitHoldReason }
@@ -1891,6 +1913,23 @@ const ComposerForStore = observer(function ComposerForStore({
           }
           toolbarAccessory={
             <div className="flex items-center gap-0.5">
+              {onToggleMiniTerminal && (
+                <button
+                  type="button"
+                  onClick={onToggleMiniTerminal}
+                  disabled={Boolean(disabledReason)}
+                  aria-label="Sağ panel terminalini aç/kapat"
+                  aria-pressed={Boolean(miniTerminalOpen)}
+                  title="Sağ panel terminali (!komut ile de çalıştırılır)"
+                  className={
+                    miniTerminalOpen
+                      ? 'inline-flex size-6 cursor-pointer items-center justify-center rounded-md bg-emerald-500/15 text-emerald-400 transition-colors hover:bg-emerald-500/25 disabled:cursor-default disabled:opacity-45'
+                      : 'inline-flex size-6 cursor-pointer items-center justify-center rounded-md text-foreground-passive transition-colors hover:bg-foreground/[0.08] hover:text-foreground disabled:cursor-default disabled:opacity-45'
+                  }
+                >
+                  <Terminal className="size-3.5" />
+                </button>
+              )}
               <ComposerStashMenu
                 entries={stash.entries}
                 open={stash.menuOpen}
@@ -1980,7 +2019,7 @@ const ComposerForStore = observer(function ComposerForStore({
 // editor model while only the active conversation has a mounted editor view.
 
 export const AcpChatPanel = observer(function AcpChatPanel() {
-  const { pane } = usePaneContext();
+  const { pane, paneId } = usePaneContext();
 
   const activeTab = pane.resolvedTabs.find((t) => t.isActive && t.kind === 'acp-chat');
   const store = activeTab ? (activeTab.resource as AcpChatTabResource).store : null;
@@ -1991,6 +2030,7 @@ export const AcpChatPanel = observer(function AcpChatPanel() {
   const [citations, setCitations] = useState<QueuedCitation[]>([]);
   const [findOpen, setFindOpen] = useState(false);
   const { value: panelChatSettings, update: updatePanelChatSettings } = useAppSettingsKey('chat');
+  useDocumentAutoOpen(store, paneId, panelChatSettings?.autoOpenDocuments ?? true);
   const handleAddToDraft = useCallback(
     (text: string) => {
       if (!store) return;
@@ -2063,6 +2103,82 @@ export const AcpChatPanel = observer(function AcpChatPanel() {
   const [atBottom, setAtBottom] = useState(true);
   const [sideChatConversationId, setSideChatConversationId] = useState<string | null>(null);
   const sideChatOpen = store !== null && store.conversationId === sideChatConversationId;
+
+  const runInSidebarTerminal = useCallback(
+    (command?: string, cwd?: string) => {
+      if (!store) return;
+      const comp = getTaskComposition(store.projectId, store.taskId);
+      if (!comp) return;
+      if (command?.trim()) {
+        void comp.runCommandInTerminal(command, { cwd });
+      } else {
+        void comp.ensureTerminalAndOpen();
+      }
+    },
+    [store]
+  );
+
+  const toggleSidebarTerminal = useCallback(() => {
+    if (!store) return;
+    const comp = getTaskComposition(store.projectId, store.taskId);
+    if (!comp) return;
+    void comp.toggleTerminalDrawer();
+  }, [store]);
+
+  const handleAttachTerminalOutput = useCallback(
+    (label: string, output: string) => {
+      const trimmed = output.trim();
+      if (!trimmed) return;
+      const snippet = trimmed.length > 6000 ? `${trimmed.slice(-6000)}` : trimmed;
+      const formatted = `Terminal çıktısı (\`${label}\`):\n\`\`\`text\n${snippet}\n\`\`\``;
+      handleAddToDraft(formatted);
+      toast.success('Terminal çıktısı sohbet taslağına eklendi');
+    },
+    [handleAddToDraft]
+  );
+
+  const miniTerminalController = useMemo(() => {
+    if (!store) return null;
+    const { projectId, taskId } = store;
+    return new ChatMiniTerminalController({
+      projectId,
+      taskId,
+      onOpenInSidebarTerminal: async (command, options) => {
+        const comp = getTaskComposition(projectId, taskId);
+        if (!comp) return;
+        await comp.runCommandInTerminal(command, { cwd: options?.cwd });
+      },
+      onAttachOutputToDraft: (command, output) => {
+        handleAttachTerminalOutput(command, output);
+      },
+    });
+  }, [store, handleAttachTerminalOutput]);
+
+  useEffect(() => {
+    return () => {
+      miniTerminalController?.dispose();
+    };
+  }, [miniTerminalController]);
+  const taskSurface = useTaskSurface();
+  const isBoardCompact = Boolean(taskSurface?.compact);
+  const [boardMiniWatch, setBoardMiniWatch] = useState<{
+    conversationId: string;
+    selectedKey: string | null;
+    collapsed: boolean;
+  } | null>(null);
+  const boardMiniWatchOpen =
+    isBoardCompact && store !== null && boardMiniWatch?.conversationId === store.conversationId;
+  const openBoardMiniWatch = useCallback(
+    (requestedKey?: string | null) => {
+      if (!store) return;
+      setBoardMiniWatch({
+        conversationId: store.conversationId,
+        selectedKey: requestedKey ?? null,
+        collapsed: false,
+      });
+    },
+    [store]
+  );
   const orchestraLinks = useOrchestraWorkerLinks(store);
   const runningNativeSubagents = useRunningNativeSubagents(store);
   const runningSubagents = useMemo(
@@ -2091,17 +2207,19 @@ export const AcpChatPanel = observer(function AcpChatPanel() {
     setCitations([]);
   }, [activeConversationId]);
 
-  // Turn Fold & ToolCallVisibility ayarını SolidJS ChatState'e canlı aktar.
+  // Turn Fold, ToolCallVisibility ve Pano kompakt adım listesi ayarını SolidJS ChatState'e canlı aktar.
   useEffect(() => {
     if (!store) return;
     store.chatState.displayPolicy.set({
       autoCollapseCompletedTurns: panelChatSettings?.autoCollapseCompletedTurns ?? true,
       toolCallVisibility: panelChatSettings?.toolCallVisibility ?? 'showAll',
+      compactPlan: isBoardCompact,
     });
   }, [
     store,
     panelChatSettings?.autoCollapseCompletedTurns,
     panelChatSettings?.toolCallVisibility,
+    isBoardCompact,
   ]);
 
   // Ziyaret / okundu çizgisi (Visit Watermark): sohbet açıldığında daha önce görülen son turu
@@ -2294,8 +2412,12 @@ export const AcpChatPanel = observer(function AcpChatPanel() {
       ? createTranscriptFileCommands({ projectId: store.projectId, taskId: store.taskId })
       : null;
     const subagentCommands: Pick<ChatCommands, 'onOpenSubagent' | 'resolveSubagentPhase'> = {
-      onOpenSubagent: () => {
+      onOpenSubagent: (arg) => {
         if (!store) return;
+        if (isBoardCompact) {
+          openBoardMiniWatch(arg.toolCallId || arg.itemId);
+          return;
+        }
         getTaskComposition(store.projectId, store.taskId)?.chrome.commands.openSidebarTab(
           'details'
         );
@@ -2552,6 +2674,7 @@ export const AcpChatPanel = observer(function AcpChatPanel() {
       },
       classifyLink: fileCommands?.classifyLink,
       onOpenFile: fileCommands?.onOpenFile,
+      miniTerminal: miniTerminalController ?? undefined,
       onClickMention: (arg: Parameters<NonNullable<ChatCommands['onClickMention']>>[0]) => {
         if (!store) return;
         if (arg.kind === 'file') {
@@ -2588,19 +2711,35 @@ export const AcpChatPanel = observer(function AcpChatPanel() {
     };
     // orchestraLinks.key refreshes sub-agent rows when worker phases change.
     // oxlint-disable-next-line react/exhaustive-deps
-  }, [store, handleViewerOpen, orchestraLinks.key, providerId, host]);
+  }, [
+    store,
+    handleViewerOpen,
+    orchestraLinks.key,
+    providerId,
+    host,
+    isBoardCompact,
+    openBoardMiniWatch,
+    miniTerminalController,
+  ]);
 
   const liveSubagents = store ? store.agents : [];
 
   if (!store) return null;
 
   // Alt ajanlar tek yerde, sağdaki Görev Ayrıntıları kartının altında çalışır.
-  // Sol alttaki "alt ajan çalışıyor · İzle >" çipi yalnızca Görev Ayrıntıları kapalıysa
-  // görünür ve tıklandığında Görev Ayrıntıları sekmesini açar.
+  // Pano (compact) görünümünde sağ panel olmadığı için mini izleme modu kullanılır.
+  // Sol alttaki "alt ajan çalışıyor · İzle >" çipi yalnızca Görev Ayrıntıları (ve Pano'da
+  // mini izleyici) kapalıysa görünür.
   const taskComp = getTaskComposition(store.projectId, store.taskId);
   const rightDetailsOpen = Boolean(
-    taskComp && !taskComp.isSidebarCollapsed && taskComp.sidebarTab === 'details'
+    !isBoardCompact && taskComp && !taskComp.isSidebarCollapsed && taskComp.sidebarTab === 'details'
   );
+  const boardRunningSubagentCount = isBoardCompact
+    ? Math.max(
+        liveSubagents.filter((candidate) => candidate.status === 'running').length,
+        runningSubagents.length
+      )
+    : 0;
   const showLiveSubagentsToggle = false;
 
   const hasVisualHistory = store.messageCount > 0 || store.prefixTurnCount > 0;
@@ -2730,6 +2869,19 @@ export const AcpChatPanel = observer(function AcpChatPanel() {
               <AcpSubagentsTogglePill
                 agents={liveSubagents}
                 onOpen={() => taskComp?.chrome.commands.openSidebarTab('details')}
+              />
+            )}
+            {isBoardCompact && boardRunningSubagentCount > 0 && (
+              <BoardSubagentHeaderPill
+                runningCount={boardRunningSubagentCount}
+                isOpen={boardMiniWatchOpen}
+                onToggle={() => {
+                  if (boardMiniWatchOpen) {
+                    setBoardMiniWatch(null);
+                  } else {
+                    openBoardMiniWatch(runningSubagents[0]?.toolCallId ?? null);
+                  }
+                }}
               />
             )}
             {showComposer && !isConversationEmpty && (
@@ -2872,6 +3024,31 @@ export const AcpChatPanel = observer(function AcpChatPanel() {
             </div>
           </div>
         )}
+        {boardMiniWatchOpen && (
+          <BoardSubagentMiniWatch
+            store={store}
+            providerId={providerId ?? undefined}
+            providerName={agent?.name}
+            orchestraLinks={orchestraLinks}
+            selectedKey={boardMiniWatch.selectedKey}
+            collapsed={boardMiniWatch.collapsed}
+            onSelectKey={(nextKey) =>
+              setBoardMiniWatch((prev) =>
+                prev && prev.conversationId === store.conversationId
+                  ? { ...prev, selectedKey: nextKey }
+                  : prev
+              )
+            }
+            onToggleCollapsed={() =>
+              setBoardMiniWatch((prev) =>
+                prev && prev.conversationId === store.conversationId
+                  ? { ...prev, collapsed: !prev.collapsed }
+                  : prev
+              )
+            }
+            onClose={() => setBoardMiniWatch(null)}
+          />
+        )}
         <div className="relative min-h-0 flex-1">
           <ThreadFindBar
             open={findOpen}
@@ -2999,6 +3176,9 @@ export const AcpChatPanel = observer(function AcpChatPanel() {
           onRegisterEditDraft={registerEditDraft}
           onRegisterReplyDraft={registerReplyDraft}
           onRegisterDropFiles={registerDropFiles}
+          miniTerminalOpen={Boolean(taskComp?.isTerminalDrawerVisible)}
+          onToggleMiniTerminal={toggleSidebarTerminal}
+          onRunBangCommand={(command) => runInSidebarTerminal(command)}
         />
       )}
 
@@ -3026,12 +3206,19 @@ export const AcpChatPanel = observer(function AcpChatPanel() {
       {showComposer &&
         composerSlot &&
         !rightDetailsOpen &&
+        !boardMiniWatchOpen &&
         runningSubagents.length > 0 &&
         createPortal(
           <div className="pointer-events-none absolute bottom-full left-3 z-10 mb-2 flex max-w-[60%]">
             <SubagentRunningChip
               running={runningSubagents}
-              onOpen={() => taskComp?.chrome.commands.openSidebarTab('details')}
+              onOpen={(target) => {
+                if (isBoardCompact) {
+                  openBoardMiniWatch(target.toolCallId || target.itemId);
+                  return;
+                }
+                taskComp?.chrome.commands.openSidebarTab('details');
+              }}
             />
           </div>,
           composerSlot

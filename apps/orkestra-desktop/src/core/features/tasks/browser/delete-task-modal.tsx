@@ -2,13 +2,14 @@ import { Button, Checkbox, Dialog } from '@orkestra/ui/react/primitives';
 import { useQuery } from '@tanstack/react-query';
 import { TriangleAlert } from 'lucide-react';
 import { observer } from 'mobx-react-lite';
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { getTasksWireClient } from '@core/features/tasks/api/browser/client';
 import { useTaskSettings } from '@core/features/tasks/api/browser/hooks/useTaskSettings';
 import { taskHostActionAvailability } from '@core/features/tasks/api/browser/task-state/task-selectors';
 import { useModalController } from '@core/manifests/browser/modal-api';
 import { projectAvailabilityUi } from '@core/manifests/browser/project-availability-ui';
 import { ConfirmButton } from '@core/primitives/keybindings/browser/confirm-button';
+import { log } from '@core/primitives/logging/browser/logger';
 import { defineModal } from '@core/primitives/modals/react';
 
 export type DeleteTaskModalArgs = {
@@ -72,6 +73,16 @@ export const DeleteTaskModal = observer(function DeleteTaskModal({
   const effectiveDeleteWorktree = showWorktreeCheckbox && deleteWorktree && !hostUnreachable;
   const effectiveDeleteBranch = deleteBranchOverride ?? deleteBranchByDefault;
   const shouldDeleteBranch = effectiveDeleteWorktree && effectiveDeleteBranch;
+
+  useEffect(() => {
+    log.warn('[delete-trace] deleteTaskModal.state', {
+      projectId,
+      taskIds,
+      isLoading,
+      preflightCount: preflight?.length ?? null,
+      hostUnreachable,
+    });
+  }, [projectId, taskIds, isLoading, preflight?.length, hostUnreachable]);
 
   const handleWorktreeChange = (checked: boolean) => {
     setDeleteWorktree(checked);
@@ -213,19 +224,33 @@ export const DeleteTaskModal = observer(function DeleteTaskModal({
         </label>
       </Dialog.Body>
       <Dialog.Footer>
-        <Button variant="secondary" onClick={dismiss}>
+        <Button
+          variant="secondary"
+          onClick={() => {
+            log.warn('[delete-trace] deleteTaskModal.cancelClick', { projectId, taskIds });
+            dismiss();
+          }}
+        >
           Cancel
         </Button>
         <ConfirmButton
           variant="destructive"
           disabled={isLoading}
-          onClick={() =>
+          onClick={() => {
+            log.warn('[delete-trace] deleteTaskModal.confirmClick', {
+              projectId,
+              taskIds,
+              isLoading,
+              effectiveDeleteWorktree,
+              shouldDeleteBranch: showBranchCheckbox && shouldDeleteBranch,
+              deleteConversations: deleteConversations && !hostActionDisabledReason,
+            });
             complete({
               deleteWorktree: effectiveDeleteWorktree,
               deleteBranch: showBranchCheckbox && shouldDeleteBranch,
               deleteConversations: deleteConversations && !hostActionDisabledReason,
-            })
-          }
+            });
+          }}
         >
           {isLoading ? 'Loading...' : isBulk ? `Delete ${count} tasks` : 'Delete'}
         </ConfirmButton>

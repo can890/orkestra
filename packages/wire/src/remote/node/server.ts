@@ -86,6 +86,11 @@ export type RemoteServerLimits = {
   idleTimeoutMs: number;
   /** Kimlik doğrulanmamış ikili çerçeve (auth) için üst sınır. */
   maxAuthFrameBytes: number;
+  /**
+   * El sıkışma tamamlanana dek bir bağlantıdan kabul edilen toplam ham bayt (hello + auth +
+   * WebSocket çerçeve başlıkları ve ping yanıtları için pay). Aşan bağlantı hemen kesilir.
+   */
+  maxPreAuthBytes: number;
 };
 
 const DEFAULT_LIMITS: RemoteServerLimits = {
@@ -95,6 +100,7 @@ const DEFAULT_LIMITS: RemoteServerLimits = {
   handshakeTimeoutMs: 12_000,
   idleTimeoutMs: 90_000,
   maxAuthFrameBytes: 2048,
+  maxPreAuthBytes: 8192,
 };
 
 export type RemoteServer = {
@@ -141,6 +147,7 @@ export function createRemoteServer(options: RemoteServerOptions): RemoteServer {
 
   function handleConnection(socket: RemoteSocket, rawAddress: string): void {
     const address = normalizeAddress(rawAddress);
+    socket.limitInbound?.(limits.maxPreAuthBytes);
     const reject = (
       code: number,
       error: RemoteErrorCode,
@@ -349,6 +356,7 @@ export function createRemoteServer(options: RemoteServerOptions): RemoteServer {
       if (phase !== 'verifying') return;
       phase = 'open';
       leavePending();
+      socket.limitInbound?.(null);
       limiter.recordSuccess(`ip:${address}`);
       limiter.recordSuccess(`device:${auth.deviceId}`);
       socket.send(sealed);

@@ -135,7 +135,7 @@ const modes = [
     value: 'default',
     name: 'Standart',
     description:
-      'Antigravity izin kurallarını korur. Ek onay isteyen araçlar sohbet modunda çalıştırılmaz.',
+      'Antigravity izin kurallarını korur. Ek onay isteyen araçlar için çalışma öncesi izin ister.',
   },
   { value: 'plan', name: 'Plan', description: 'Antigravity planlama modu.' },
   {
@@ -1143,6 +1143,27 @@ export function buildArgs(session) {
       !session.mcpServers['orkestra-widgets'].disabled
     ) {
       builtinAllows.push('mcp(orkestra-widgets/show_widget)');
+    }
+    if (
+      session.mcpServers['orkestra-extras'] &&
+      !session.mcpServers['orkestra-extras'].disabled
+    ) {
+      builtinAllows.push(
+        'mcp(orkestra-extras/update_steps)',
+        'mcp(orkestra-extras/open_mini_terminal)',
+        'mcp(orkestra-extras/worktree_status)',
+        'mcp(orkestra-extras/pull_request_status)',
+        'mcp(orkestra-extras/ci_logs)'
+      );
+    }
+    if (
+      session.mcpServers['orkestra-atlas'] &&
+      !session.mcpServers['orkestra-atlas'].disabled
+    ) {
+      builtinAllows.push(
+        'mcp(orkestra-atlas/atlas_search)',
+        'mcp(orkestra-atlas/atlas_project_history)'
+      );
     }
     if (builtinAllows.length > 0) {
       const existingPerms =
@@ -3741,12 +3762,51 @@ export class AntigravityBridge {
       }
     }
     if (method !== 'session/request_permission') return undefined;
-    const allow = s.mode === 'auto' || isBuiltinMcpPermission(params, s.mcpServers);
-    if (!allow && proc.currentTurn) proc.currentTurn.deniedTools.push(permissionToolName(params));
-    // A refused sub-agent tool makes agy cancel that sub-agent; its card says why.
-    const subagent = subagentOfToolCallId(params?.toolCall?.toolCallId);
-    if (!allow && subagent) proc.agySubagentDenied?.set(subagent, permissionToolName(params));
-    return permissionResponse(params, { allow });
+    const autoAllow = s.mode === 'auto' || isBuiltinMcpPermission(params, s.mcpServers);
+    if (autoAllow) return permissionResponse(params, { allow: true });
+    const recordDenied = () => {
+      if (proc.currentTurn) proc.currentTurn.deniedTools.push(permissionToolName(params));
+      // A refused sub-agent tool makes agy cancel that sub-agent; its card says why.
+      const subagent = subagentOfToolCallId(params?.toolCall?.toolCallId);
+      if (subagent) proc.agySubagentDenied?.set(subagent, permissionToolName(params));
+    };
+    if (this.requestClient) {
+      try {
+        const rawToolCall =
+          params?.toolCall && typeof params.toolCall === 'object' ? params.toolCall : null;
+        const toolCall = {
+          ...(rawToolCall ?? {}),
+          toolCallId:
+            typeof rawToolCall?.toolCallId === 'string' && rawToolCall.toolCallId
+              ? rawToolCall.toolCallId
+              : randomUUID(),
+          ...(rawToolCall?.title ? {} : { title: permissionToolName(params) }),
+        };
+        const options = Array.isArray(params?.options) ? params.options : [];
+        const res = await this.requestClient('session/request_permission', {
+          ...(params && typeof params === 'object' ? params : {}),
+          sessionId,
+          toolCall,
+          options,
+        });
+        if (res && typeof res === 'object' && res.outcome && typeof res.outcome === 'object') {
+          const denied =
+            res.outcome.outcome === 'cancelled' ||
+            (res.outcome.outcome === 'selected' &&
+              options.some(
+                (opt) =>
+                  opt?.optionId === res.outcome.optionId &&
+                  (opt.kind === 'reject_once' || opt.kind === 'reject_always')
+              ));
+          if (denied) recordDenied();
+          return res;
+        }
+      } catch {
+        /* İstemci onay isteğini yanıtlayamazsa güvenli red yanıtına düş. */
+      }
+    }
+    recordDenied();
+    return permissionResponse(params, { allow: false });
   }
   acpProcessGone(sessionId, proc, error, code) {
     if (proc.closed) return;
@@ -3976,13 +4036,17 @@ export function serve() {
   const requestClient = (method, params) => {
     const id = `agy-client-${++nextClientReqId}`;
     return new Promise((resolve, reject) => {
-      pendingClientRequests.set(id, { resolve, reject });
+      pendingClientRequests.set(id, { method, resolve, reject });
       write({ jsonrpc: '2.0', id, method, params });
     });
   };
   const cancelPendingClientRequests = () => {
     for (const entry of pendingClientRequests.values()) {
-      entry.resolve({ action: 'cancel' });
+      entry.resolve(
+        entry.method === 'session/request_permission'
+          ? { outcome: { outcome: 'cancelled' } }
+          : { action: 'cancel' }
+      );
     }
     pendingClientRequests.clear();
   };

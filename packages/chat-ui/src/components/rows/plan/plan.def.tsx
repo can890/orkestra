@@ -1,3 +1,4 @@
+import { clipTrackedHeight } from '@components/primitives/card-clip';
 import type { StackLayout } from '@core/compose';
 import { type Measured, type MeasureCtx, type RenderCtx } from '@core/define';
 import { layoutBlockStack } from '@core/layout/block-stack';
@@ -6,9 +7,17 @@ import { defineUnit } from '@core/units';
 import { pxTokens } from '@styles/px-tokens';
 import { assignInlineVars } from '@vanilla-extract/dynamic';
 import { Show, createMemo } from 'solid-js';
-import type { ChatPlan, PlanEntryPriority, PlanEntryStatus, ToolNode } from '@/model';
-import { PlanList } from './Plan';
-import { planCard, planVars, type PlanStyleVars } from './plan.css';
+import type { ChatPlan, ChatPlanEntry, PlanEntryPriority, PlanEntryStatus, ToolNode } from '@/model';
+import { PlanCompactBar, PlanList } from './Plan';
+import {
+  planCard,
+  planCardCompact,
+  planCompactChevron,
+  planCompactChevronExpanded,
+  planCompactExpandedBody,
+  planVars,
+  type PlanStyleVars,
+} from './plan.css';
 
 export type PlanVars = {
   /** Border width (px) of the plan card. */
@@ -25,6 +34,8 @@ export type PlanVars = {
   iconGap: number;
   /** Vertical gap (px) between consecutive plan entries. */
   entryGap: number;
+  /** Pano kompakt modunda kapalı tek satır yüksekliği (bordür hariç). */
+  compactBarH: number;
 };
 
 export function planFromItem(
@@ -36,20 +47,43 @@ export function planFromItem(
     kind: 'plan',
     id: item.id,
     entries,
-    streaming: item.status === 'running',
+    turnEnded: !ctx.active,
+    streaming: ctx.active && item.status === 'running',
+    ...(ctx.compactPlan?.() ? { compact: true } : {}),
   };
+}
+
+/**
+ * Pano kompakt modunda kapalıyken gösterilecek öne çıkan tek adımı seçer:
+ * 1) Şu an aktif (`in_progress`) olan adım
+ * 2) Yoksa sıradaki ilk `pending` adım
+ * 3) Hepsi tamamlandıysa son `completed` adım
+ */
+export function pickFeaturedPlanEntry(entries: readonly ChatPlanEntry[]): ChatPlanEntry | null {
+  if (entries.length === 0) return null;
+  const active = entries.find((entry) => entry.status === 'in_progress');
+  if (active) return active;
+  const pending = entries.find((entry) => entry.status === 'pending');
+  if (pending) return pending;
+  return entries[entries.length - 1] ?? entries[0] ?? null;
+}
+
+export type PlanDisplayStatus = PlanEntryStatus | 'unconfirmed';
+
+function planDisplayStatus(status: PlanEntryStatus, turnEnded?: boolean): PlanDisplayStatus {
+  return turnEnded && status === 'in_progress' ? 'unconfirmed' : status;
 }
 
 export type PlanEntryLaid = {
   /** Pre-measured block stack for this entry's content. */
   measured: Measured<StackLayout>;
-  status: PlanEntryStatus;
+  status: PlanDisplayStatus;
   priority: PlanEntryPriority;
 };
 
 /** Total horizontal chrome: 2*padX + 2*border. */
-function chromeX(vars: PlanVars): number {
-  return 2 * vars.padX + 2 * vars.border;
+function chromeX(vars: PlanVars, extraRight = 0): number {
+  return 2 * vars.padX + 2 * vars.border + extraRight;
 }
 
 /** Total vertical chrome: top border + bottom border. */
@@ -62,13 +96,24 @@ function entryIndent(vars: PlanVars): number {
   return vars.iconBox + vars.iconGap;
 }
 
+const COMPACT_EXPANDED_CHEVRON_RESERVE = 22;
+
 /** Lay out each entry's content into a measured block stack. */
-function measureEntries(item: ChatPlan, ctx: MeasureCtx, vars: PlanVars): PlanEntryLaid[] {
-  const bodyWidth = Math.max(40, ctx.width - chromeX(vars) - entryIndent(vars));
+function measureEntries(
+  item: ChatPlan,
+  ctx: MeasureCtx,
+  vars: PlanVars,
+  extraRight = 0
+): PlanEntryLaid[] {
+  const bodyWidth = Math.max(40, ctx.width - chromeX(vars, extraRight) - entryIndent(vars));
   return item.entries.map((entry, i) => {
     const blocks = ctx.caches.parseBlocks(`${item.id}:e${i}`, entry.content);
     const measured = layoutBlockStack(blocks, { ...ctx, width: bodyWidth }, { padY: 0 });
-    return { measured, status: entry.status, priority: entry.priority };
+    return {
+      measured,
+      status: planDisplayStatus(entry.status, item.turnEnded),
+      priority: entry.priority,
+    };
   });
 }
 
@@ -82,48 +127,119 @@ function listHeight(entries: PlanEntryLaid[], vars: PlanVars): number {
   return totalEntryH + gaps + 2 * vars.padY;
 }
 
-function planMeasure(item: ChatPlan, ctx: MeasureCtx, vars: PlanVars): number {
+export function planMeasure(item: ChatPlan, ctx: MeasureCtx, vars: PlanVars): number {
   if (item.entries.length === 0) return 0;
+  if (item.compact) {
+    const isExpanded = ctx.expanded(item.id);
+    if (!isExpanded) return vars.compactBarH + chromeY(vars);
+    const entries = measureEntries(item, ctx, vars, COMPACT_EXPANDED_CHEVRON_RESERVE);
+    return listHeight(entries, vars) + chromeY(vars);
+  }
   const entries = measureEntries(item, ctx, vars);
   return listHeight(entries, vars) + chromeY(vars);
 }
 
 function PlanUnitRender(props: { data: ChatPlan; ctx: RenderCtx; vars: PlanVars }) {
   const mCtx = () => props.ctx.measureCtx?.();
+  const isCompact = () => Boolean(props.data.compact);
+  // Inverted semantics: stored "collapsed" bool = "expanded".
+  const isExpanded = () => !isCompact() || props.ctx.viewState.isCollapsed(props.data.id);
 
   const entries = createMemo(() => {
+    if (!isExpanded()) return [];
     const ctx = mCtx();
     if (!ctx || props.data.entries.length === 0) return [];
-    return measureEntries(props.data, ctx, props.vars);
+    return measureEntries(
+      props.data,
+      ctx,
+      props.vars,
+      isCompact() ? COMPACT_EXPANDED_CHEVRON_RESERVE : 0
+    );
+  });
+
+  const featured = createMemo(() => {
+    const entry = pickFeaturedPlanEntry(props.data.entries);
+    return entry && {
+      content: entry.content,
+      status: planDisplayStatus(entry.status, props.data.turnEnded),
+    };
   });
 
   const totalH = createMemo(() => {
     if (props.data.entries.length === 0) return 0;
     const ctx = mCtx();
-    if (!ctx) return chromeY(props.vars) + 2 * props.vars.padY;
+    if (!ctx) {
+      return isCompact() && !isExpanded()
+        ? props.vars.compactBarH + chromeY(props.vars)
+        : chromeY(props.vars) + 2 * props.vars.padY;
+    }
     return planMeasure(props.data, ctx, props.vars);
   });
 
+  const cardH = clipTrackedHeight(props.ctx, totalH);
+
   const listStyleVars = (): PlanStyleVars => ({
-    cardH: totalH(),
+    cardH: isCompact() ? cardH() : totalH(),
     padX: props.vars.padX,
     padY: props.vars.padY,
     iconBox: props.vars.iconBox,
     entryMinH: props.vars.entryMinH,
     iconGap: props.vars.iconGap,
     entryGap: props.vars.entryGap,
+    compactBarH: props.vars.compactBarH,
   });
 
   return (
     <Show when={props.data.entries.length > 0}>
-      <div
-        class={planCard}
-        style={assignInlineVars(planVars, pxTokens(listStyleVars()))}
-        role="region"
-        aria-label="Çalışma adımları"
+      <Show
+        when={isCompact()}
+        fallback={
+          <div
+            class={planCard}
+            style={assignInlineVars(planVars, pxTokens(listStyleVars()))}
+            role="region"
+            aria-label="Çalışma adımları"
+          >
+            <PlanList entries={entries()} />
+          </div>
+        }
       >
-        <PlanList entries={entries()} />
-      </div>
+        <div
+          class={planCardCompact}
+          style={assignInlineVars(planVars, pxTokens(listStyleVars()))}
+          data-collapse-id={props.data.id}
+          role="button"
+          aria-expanded={isExpanded()}
+          aria-label={
+            isExpanded()
+              ? 'Çalışma adımlarını küçült'
+              : 'Çalışma adımlarının tümünü görmek için tıkla'
+          }
+          title={isExpanded() ? 'Küçültmek için tıkla' : 'Tüm adımları görmek için tıkla'}
+          onClick={(event) => {
+            if (isExpanded() && window.getSelection()?.toString()) {
+              event.stopPropagation();
+            }
+          }}
+        >
+          <Show
+            when={isExpanded()}
+            fallback={
+              <Show when={featured()}>{(entry) => <PlanCompactBar featured={entry()} />}</Show>
+            }
+          >
+            <span
+              class={`${planCompactChevron} ${planCompactChevronExpanded}`}
+              aria-hidden="true"
+            >
+              ›
+            </span>
+            <div class={planCompactExpandedBody}>
+              <PlanList entries={entries()} />
+            </div>
+          </Show>
+        </div>
+      </Show>
     </Show>
   );
 }
@@ -131,6 +247,7 @@ function PlanUnitRender(props: { data: ChatPlan; ctx: RenderCtx; vars: PlanVars 
 export const planUnitDef = defineUnit<ChatPlan, PlanVars>({
   kind: 'plan',
   margin: { top: 10, bottom: 10 },
+  collapseIds: (item) => (item.compact ? [item.id] : []),
   vars: {
     border: 1,
     padX: 18,
@@ -139,15 +256,18 @@ export const planUnitDef = defineUnit<ChatPlan, PlanVars>({
     entryMinH: 20,
     iconGap: 11,
     entryGap: 10,
+    compactBarH: 48,
   },
 
   estimate(item, ctx, vars): number {
     if (item.entries.length === 0) return 0;
+    if (item.compact && !ctx.expanded(item.id)) {
+      return vars.compactBarH + chromeY(vars);
+    }
     const lineH = ctx.theme.fonts.body.lineHeight;
     const entryH = Math.max(lineH, vars.entryMinH);
     const gaps = item.entries.length > 1 ? (item.entries.length - 1) * vars.entryGap : 0;
-    const listH = item.entries.length * entryH + gaps + 2 * vars.padY;
-    return listH + chromeY(vars);
+    return item.entries.length * entryH + gaps + 2 * vars.padY + chromeY(vars);
   },
 
   measure: planMeasure,

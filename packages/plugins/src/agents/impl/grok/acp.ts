@@ -112,6 +112,7 @@ export function withGrokApproval(
       return { configOptions: optionsFor(params.sessionId) };
     },
     ...(agent.setSessionMode ? { setSessionMode: agent.setSessionMode.bind(agent) } : {}),
+    ...(agent.extMethod ? { extMethod: agent.extMethod.bind(agent) } : {}),
     ...(agent.closeSession
       ? {
           closeSession: async (params: Parameters<NonNullable<AcpAgentApi['closeSession']>>[0]) => {

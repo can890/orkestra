@@ -1,26 +1,54 @@
 import type { SessionConfigState } from '#runtimes/acp/api';
 
-const LIVE_PROGRESS_PROVIDERS = new Set(['antigravity', 'claude']);
+function checklistToolHint(providerId: string): string {
+  switch (providerId) {
+    case 'antigravity':
+      return 'update_steps';
+    case 'claude':
+    case 'glm':
+      return 'TodoWrite (or TaskCreate/TaskUpdate, or mcp orkestra-extras update_steps)';
+    case 'codex':
+      return 'update_plan (or mcp orkestra-extras update_steps)';
+    case 'kimi':
+      return 'SetTodoList (or mcp orkestra-extras update_steps)';
+    case 'opencode':
+      return 'todowrite (or mcp orkestra-extras update_steps)';
+    case 'gemini':
+      return 'write_todos (or mcp orkestra-extras update_steps)';
+    default:
+      return 'orkestra-extras update_steps (or your built-in todo/plan tracking tool)';
+  }
+}
 
-const LIVE_PROGRESS_GUIDANCE =
-  'For multi-step or tool-using requests, keep the user updated live with a warm, concise, direct progress flow in the user’s language: ' +
-  'emit one short, friendly sentence right before your first tool call saying what you are starting, ' +
-  'and one brief progress update at each meaningful phase transition (discovery, edit, verification) in the same turn alongside tool calls — ' +
-  'for tasks with 3+ distinct steps, also maintain a live checklist using your step/todo tracking tool (such as update_steps, TodoWrite, TaskCreate/TaskUpdate, or update_plan) by posting the steps up front and updating each step as it moves from in_progress to completed — ' +
-  'never spend an extra text-only turn, do not stall in silent reasoning before initial inspection, and skip preambles for simple direct questions.';
+function buildLiveProgressGuidance(providerId: string): string {
+  const toolHint = checklistToolHint(providerId);
+  return (
+    'For multi-step or tool-using requests, keep the user updated live with a warm, concise, direct progress flow in the user’s language: ' +
+    'emit one short, friendly sentence right before your first tool call saying what you are starting, ' +
+    'and one brief progress update at each meaningful phase transition (discovery, edit, verification) in the same turn alongside tool calls — ' +
+    `for any task with 2+ concrete steps (code edits, debugging, builds, research, or multi-tool work), you MUST maintain a live checklist in the chat UI using ${toolHint}: ` +
+    'post 3–8 short imperative steps up front in the user’s language with the first step marked in_progress and the rest pending, ' +
+    'and update the checklist as each step completes (completed) and the next moves to in_progress until every step is completed — ' +
+    'never spend an extra text-only turn, do not stall in silent reasoning before initial inspection, and skip preambles and checklists for simple direct questions.'
+  );
+}
 
 /**
- * Antigravity (Gemini/Claude) ve Claude oturumlarında canlı ara bildirim talimatı üretir.
+ * Tüm ACP sağlayıcıları (Antigravity, Claude, Codex, Grok, Kimi, OpenCode, GLM, Hermes vb.)
+ * için canlı ara bildirim ve adım adım planlayıcı (checklist) talimatı üretir.
  * Slash komutlarına eklenmez.
  */
-export function antigravityLiveProgressInstructions(
+export function liveProgressInstructions(
   providerId: string,
   _config: Pick<SessionConfigState, 'modelOptions'>,
   prompt: string
 ): string | undefined {
-  if (!LIVE_PROGRESS_PROVIDERS.has(providerId)) return undefined;
+  if (!providerId || !prompt.trim()) return undefined;
   // ACP bağdaştırıcısı slash komutunu birden fazla metin bloğuyla reddedebilir.
   if (/^\s*\/[a-z][\w-]*(?:\s|$)/i.test(prompt)) return undefined;
 
-  return LIVE_PROGRESS_GUIDANCE;
+  return buildLiveProgressGuidance(providerId);
 }
+
+/** Geriye dönük uyumluluk için takma ad. */
+export const antigravityLiveProgressInstructions = liveProgressInstructions;

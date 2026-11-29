@@ -1,5 +1,6 @@
 import type { ChatItem, PrefixTranscriptTurn } from '@orkestra/chat-ui';
 import type { AgentProviderId } from '@orkestra/plugins/agents/types';
+import { openCreatedTask } from '@core/features/board/api/browser/board-actions';
 import { getConversationsClient } from '@core/features/conversations/api/browser/client';
 import {
   nextDefaultConversationTitle,
@@ -17,8 +18,6 @@ import {
   getTaskManagerStore,
   getTaskStore,
 } from '@core/features/tasks/api/browser/task-state/task-selectors';
-import { taskViewDef } from '@core/features/tasks/contributions/views';
-import { getNavigation } from '@core/primitives/navigation/browser/navigation-selectors';
 import { collectHistoryTurns, type HistoryPageResult } from './handoff-history';
 import { getHandoffStore, setCachedPrefixTurns } from './handoff-store';
 import type { VisibleTurnLike } from './switch-provider-in-place';
@@ -241,6 +240,6 @@ export async function forkConversationToNewTask(
     },
   });
 
-  getNavigation().navigate(taskViewDef({ projectId: options.projectId, taskId: newTaskId }));
+  openCreatedTask({ projectId: options.projectId, taskId: newTaskId });
   return { taskId: newTaskId, conversationId: newConversationId };
 }

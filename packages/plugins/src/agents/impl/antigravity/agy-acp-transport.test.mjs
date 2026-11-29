@@ -760,6 +760,64 @@ test('default mode: tools needing approval are refused and reported; app MCP too
   assert.match(h.updates.at(-1).content.text, /write_file/);
 });
 
+test('default mode with requestClient forwards session/request_permission to client UI while auto-approving builtin MCP', async (t) => {
+  const clientRequests = [];
+  const h = await harness(t, {
+    extra: {
+      requestClient: async (method, params) => {
+        clientRequests.push({ method, params });
+        if (params.toolCall?.name === 'run_command') {
+          return { outcome: { outcome: 'selected', optionId: 'no' } };
+        }
+        return { outcome: { outcome: 'selected', optionId: 'yes' } };
+      },
+    },
+  });
+  await h.b.loadSession({
+    sessionId: h.sessionId,
+    cwd: h.directory,
+    mcpServers: [{ name: 'orkestra-atlas', command: 'node', args: ['x'] }],
+  });
+  const { result, child, first } = await startTurn(h);
+  const options = [
+    { optionId: 'yes', kind: 'allow_once', name: 'Yes' },
+    { optionId: 'no', kind: 'reject_once', name: 'No' },
+  ];
+  child.ask(911, 'session/request_permission', {
+    sessionId: NATIVE,
+    toolCall: { toolCallId: 'c1', name: 'read_file', title: 'Read AGENTS.md' },
+    options,
+  });
+  child.ask(912, 'session/request_permission', {
+    sessionId: NATIVE,
+    toolCall: { toolCallId: 'c2', name: 'run_command', title: 'rm -rf /tmp/x' },
+    options,
+  });
+  child.ask(913, 'session/request_permission', {
+    sessionId: NATIVE,
+    toolCall: {
+      toolCallId: 'c3',
+      name: 'call_mcp_tool',
+      rawInput: { ServerName: 'orkestra-atlas', ToolName: 'atlas_search' },
+    },
+    options,
+  });
+  await until(() => child.clientResponses.length === 3);
+  const byId = Object.fromEntries(
+    child.clientResponses.map((r) => [r.id, r.result.outcome.optionId])
+  );
+  assert.deepEqual(byId, { 911: 'yes', 912: 'no', 913: 'yes' });
+  // Builtin orkestra-atlas/atlas_search is auto-approved without bothering requestClient.
+  assert.equal(clientRequests.length, 2);
+  assert.equal(clientRequests[0].method, 'session/request_permission');
+  assert.equal(clientRequests[0].params.sessionId, h.sessionId);
+  assert.equal(clientRequests[1].params.toolCall.name, 'run_command');
+  child.respond(first.id, { stopReason: 'end_turn' });
+  await result;
+  assert.match(h.updates.at(-1).content.text, /run_command/);
+  assert.doesNotMatch(h.updates.at(-1).content.text, /read_file/);
+});
+
 test('permission helpers', () => {
   const servers = { 'orkestra-widgets': { command: 'n', args: [], disabled: false } };
   assert.ok(

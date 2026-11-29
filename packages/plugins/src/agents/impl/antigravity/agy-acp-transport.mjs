@@ -65,6 +65,14 @@ export function buildAcpArgs(session, settings) {
 const BUILTIN_TOOLS = {
   'orkestra-subagents': new Set(['list_subagent_models', 'run_subagent']),
   'orkestra-widgets': new Set(['show_widget']),
+  'orkestra-extras': new Set([
+    'update_steps',
+    'open_mini_terminal',
+    'worktree_status',
+    'pull_request_status',
+    'ci_logs',
+  ]),
+  'orkestra-atlas': new Set(['atlas_search', 'atlas_project_history']),
 };
 function unquote(value) {
   if (typeof value !== 'string') return '';
@@ -96,7 +104,7 @@ export function mcpToolOfPermission(params) {
       tool = match[2];
     }
   }
-  if (!tool) {
+  if (!tool && (!name || name === 'call_mcp_tool')) {
     const title = unquote(call.title);
     const match = /([\w.-]+)[/:]([\w.-]+)\s*$/.exec(title);
     if (match) {

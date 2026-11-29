@@ -234,4 +234,37 @@ describe('TextGenerationService', () => {
     });
     expect(res).toEqual({ source: 'llm', suggestions: [] });
   });
+
+  it('harici API kapalıyken yerel hızlı CLI üreticisiyle sıfır kurulum LLM önerisi üretir', async () => {
+    const secrets = createMemorySecretStore();
+    const localCliGenerator = vi.fn(async () => ({
+      text: '["Sovra.app\'i derleyip kur"]',
+      model: 'claude-haiku-4-5',
+    }));
+    const service = new TextGenerationService({
+      secrets,
+      getSettings: async () => ({
+        enabled: false,
+        provider: 'openai-compatible',
+        baseUrl: 'https://api.openai.com/v1',
+        model: 'gpt-4o-mini',
+        autoTitleTasks: true,
+        promptSuggestionsEnabled: true,
+      }),
+      fetch: vi.fn(),
+      isSecureStorageAvailable: () => true,
+      localCliGenerator,
+    });
+
+    const res = await service.generatePromptSuggestions({
+      lastUserText: 'planlayıcıyı düzelt',
+      lastAssistantText: 'Planlayıcıyı tüm sağlayıcılara açtım, testler geçti.',
+      activity: { outcome: 'done', editedFiles: ['packages/core/src/plan.ts'] },
+    });
+    expect(localCliGenerator).toHaveBeenCalledTimes(1);
+    expect(res).toEqual({
+      source: 'llm',
+      suggestions: ["Sovra.app'i derleyip kur"],
+    });
+  });
 });

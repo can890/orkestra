@@ -27,6 +27,8 @@ export interface BoardTileProps {
   readonly isMaximized: boolean;
   /** False until the project list has loaded; suppresses fallback labels during startup. */
   readonly projectsLoaded: boolean;
+  /** Otomatik ızgarada kaplanan sütun izi sayısı (5 sohbette üstte 3, altta 2 geniş karo). */
+  readonly gridColumnSpan?: number;
   readonly onFocus: (taskId: string) => void;
   readonly onToggleMaximize: (taskId: string) => void;
   readonly onRemove: (taskId: string) => void;
@@ -39,6 +41,7 @@ export const BoardTile = observer(function BoardTile({
   isFocused,
   isMaximized,
   projectsLoaded,
+  gridColumnSpan,
   onFocus,
   onToggleMaximize,
   onRemove,
@@ -112,6 +115,11 @@ export const BoardTile = observer(function BoardTile({
       data-task-id={taskId}
       data-focused={isFocused ? 'true' : 'false'}
       className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden rounded-xl border border-white/[0.09] bg-background"
+      style={
+        gridColumnSpan && gridColumnSpan > 1
+          ? { gridColumn: `span ${gridColumnSpan} / span ${gridColumnSpan}` }
+          : undefined
+      }
       onPointerDownCapture={focus}
       onFocusCapture={focus}
     >

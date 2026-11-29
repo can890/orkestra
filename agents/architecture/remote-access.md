@@ -70,7 +70,16 @@ Kurallar:
   olarak her cihaz, ana oturumu düşürmeden **yardımcı kanal** başına bir oturum açabilir (§4.5);
   aynı kanalın yeni oturumu yalnızca o kanalın eski oturumunu `4409` ile kapatır.
 - Sunucu sınırları: en çok 8 eşzamanlı ana oturum (yardımcı kanal oturumları ayrıca kanal başına
-  8), 32 bekleyen el sıkışma (adres başına 4).
+  8), 32 bekleyen el sıkışma (adres başına 6).
+- Kimlik doğrulama öncesi korumalar (`ws-listener.ts`, sırrı bilmeyen istemciye karşı): en çok 128
+  TCP bağlantısı (yerel ağ adresi başına 24, loopback yani tünel süreci için 64); yükseltme isteğini
+  8 sn içinde tamamlamayan bağlantı kapatılır; el sıkışma bitene dek bağlantı başına en çok 8 KiB
+  ham veri kabul edilir (büyük çerçeve tamponlanmaz); reddedilen soket kapanış yanıtı gelmese de
+  2 sn sonra zorla kapatılır. WebSocket olmayan istek `426` alır.
+- Tünel (ör. `cloudflared`) arkasında tüm internet istemcileri `127.0.0.1` olarak görünür. Eş adresi
+  loopback ise hız sınırı anahtarı tünelin yazdığı `CF-Connecting-IP` (yoksa `X-Forwarded-For`'un
+  son halkası) olur ve `tunnel:<ip>` biçiminde günlüğe geçer; loopback dışındaki eşlerde bu
+  başlıklara güvenilmez.
 
 ## 4. El sıkışma ve anahtar türetme
 

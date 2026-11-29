@@ -11,6 +11,8 @@ import type { ProviderUsage, UsageSnapshot, UsageWindow } from './usage-limits';
  * - Veri yoksa ya da okunamıyorsa durum "unknown"dur; tüketiciler bugünkü davranışı korur.
  */
 
+/** Bu yüzdeye ulaşan aktif pencere gerçekten tükenmiş ("limit bitti") sayılır. */
+export const USAGE_EXHAUSTED_PERCENT = 100;
 /** Bu yüzde ve üstündeki pencere dolu sayılır; Orkestra başka seçenek varken bu ajanı seçmez. */
 export const USAGE_SATURATION_PERCENT = 90;
 /** Limit bitmek üzereyken sıfırlama hakkı önerisinin çıkacağı kullanım yüzdesi eşiği. */
@@ -69,6 +71,55 @@ export function evaluateUsageCapacity(
     status: binding.usedPercent >= USAGE_WARNING_PERCENT ? 'tight' : 'ok',
     window: binding,
     stale,
+  };
+}
+
+const MODEL_SCOPED_WINDOW_FAMILIES = ['sonnet', 'opus', 'haiku', 'fable', 'mythos'] as const;
+
+/**
+ * Model kapsamlı kullanım penceresi (ör. "Fable · haftalık", "Sonnet · haftalık") yalnızca
+ * aktif model o aileye aitse geçerlidir. Genel pencereler ("5 saatlik kota", "Haftalık kota")
+ * her model için geçerlidir.
+ */
+export function windowAppliesToModel(windowLabel: string, activeModel?: string | null): boolean {
+  const separatorIdx = windowLabel.indexOf('·');
+  if (separatorIdx === -1) return true;
+  const scopePrefix = windowLabel.slice(0, separatorIdx).trim().toLowerCase();
+  const family = MODEL_SCOPED_WINDOW_FAMILIES.find((name) => scopePrefix.includes(name));
+  if (!family) return true;
+  const normalizedModel = activeModel?.trim().toLowerCase() ?? '';
+  if (!normalizedModel) return false;
+  return normalizedModel.includes(family);
+}
+
+export type UsageExhaustion = {
+  exhausted: boolean;
+  /** Aktif modele uygulanan pencereler arasından en dolu pencere. */
+  window: UsageWindow | null;
+};
+
+/**
+ * Kullanım limitinin gerçekten bitip bitmediğini (%100'e ulaşıp ulaşmadığını) hesaplar.
+ * Model kapsamlı alt pencereler (ör. "Fable · haftalık") yalnızca aktif model o aileye
+ * aitse değerlendirilir; böylece Opus kullanırken Fable'ın dolması limit bitti sayılmaz.
+ */
+export function evaluateUsageExhaustion(
+  usage: ProviderUsage | null | undefined,
+  now: number,
+  activeModel?: string | null
+): UsageExhaustion {
+  if (!usage) return { exhausted: false, window: null };
+  const windows = activeUsageWindows(usage, now).filter((window) =>
+    windowAppliesToModel(window.label, activeModel)
+  );
+  const binding = windows.reduce<UsageWindow | null>(
+    (worst, window) => (!worst || window.usedPercent > worst.usedPercent ? window : worst),
+    null
+  );
+  if (!binding) return { exhausted: false, window: null };
+  return {
+    exhausted: binding.usedPercent >= USAGE_EXHAUSTED_PERCENT,
+    window: binding,
   };
 }
 

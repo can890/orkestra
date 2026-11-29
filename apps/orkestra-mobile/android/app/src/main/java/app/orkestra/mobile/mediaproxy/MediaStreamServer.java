@@ -346,13 +346,14 @@ public final class MediaStreamServer implements Closeable {
             Socket socket;
             try {
                 socket = serverSocket.accept();
-            } catch (IOException e) {
+            } catch (Throwable e) {
+                if (e instanceof ThreadDeath) throw (ThreadDeath) e;
                 if (closed) return;
                 continue;
             }
             try {
                 connectionPool.execute(() -> handle(socket));
-            } catch (RejectedExecutionException e) {
+            } catch (RuntimeException e) {
                 try {
                     socket.close();
                 } catch (IOException ignored) {
@@ -413,8 +414,9 @@ public final class MediaStreamServer implements Closeable {
                 return;
             }
             serve(req, out);
-        } catch (IOException ignored) {
-            // İstemci bağlantıyı kapattı (ör. ileri sarma) ya da getirme başarısız: bağlantıyı bırak.
+        } catch (Throwable ignored) {
+            if (ignored instanceof ThreadDeath) throw (ThreadDeath) ignored;
+            // İstemci bağlantıyı kapattı (ör. ileri sarma) ya da beklenmeyen hata: bağlantıyı bırak.
         }
     }
 

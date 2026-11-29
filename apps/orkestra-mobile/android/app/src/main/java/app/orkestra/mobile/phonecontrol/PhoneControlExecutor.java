@@ -69,6 +69,7 @@ public final class PhoneControlExecutor {
     private final ActionListener listener;
     private final Handler main = new Handler(Looper.getMainLooper());
     private final ThreadPoolExecutor worker;
+    private final SecureWindowGuard secureWindows = new SecureWindowGuard();
 
     public PhoneControlExecutor(Context context, ActionListener listener) {
         this.app = context.getApplicationContext();
@@ -95,7 +96,8 @@ public final class PhoneControlExecutor {
                 } else {
                     try {
                         result = run(event);
-                    } catch (RuntimeException error) {
+                    } catch (Throwable error) {
+                        if (error instanceof ThreadDeath) throw (ThreadDeath) error;
                         result = PhoneResults.error(id, "Phone command failed: " + error.getClass().getSimpleName());
                     }
                 }
@@ -127,6 +129,10 @@ public final class PhoneControlExecutor {
         if (command.needsUnlockedScreen()) {
             String locked = screenLockError();
             if (locked != null) return PhoneResults.error(command.id, locked);
+        }
+        // Güvenli pencere görülen uygulamada ekran okunmaz ve girdi verilmez (bkz. SecureWindowGuard).
+        if (secureWindows.blocks(command.tool, foregroundPackage(service))) {
+            return PhoneResults.error(command.id, SecureWindowGuard.BLOCKED);
         }
         notifyAction(command);
         ScreenScale scale = PhoneControl.currentScale(service);
@@ -178,6 +184,7 @@ public final class PhoneControlExecutor {
         for (int attempt = 0; attempt < SCREENSHOT_ATTEMPTS; attempt++) {
             ShotOutcome outcome = takeScreenshotOnce(service);
             if (outcome.bitmap != null) {
+                secureWindows.onScreenshotOk();
                 try {
                     return encodeScreenshot(command, service, outcome.bitmap);
                 } finally {
@@ -190,8 +197,10 @@ public final class PhoneControlExecutor {
                 continue;
             }
             if (outcome.errorCode == SCREENSHOT_SECURE_WINDOW) {
+                secureWindows.onSecureWindow(foregroundPackage(service));
                 return PhoneResults.error(command.id,
-                        "The screen shows a secure window (e.g. a banking or password screen); Android blocks screenshots of it. Use ui_tree instead.");
+                        "The screen shows a secure window (e.g. a banking or password screen); Android blocks screenshots of it. "
+                                + SecureWindowGuard.BLOCKED);
             }
             if (outcome.errorCode == AccessibilityService.ERROR_TAKE_SCREENSHOT_NO_ACCESSIBILITY_ACCESS) {
                 return PhoneResults.error(command.id, ACCESSIBILITY_OFF);

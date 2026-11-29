@@ -576,7 +576,7 @@ export class ConversationHandle {
     return {
       state: this.stateValue === 'materializing' ? { ...state, canSubmit: true } : state,
       config: retainedConfig({ ...this.retainedValue, lastKnownCapabilities }),
-      usage: record.cell.usage ?? this.retainedValue.lastKnownUsage,
+      usage: record.cell.usage,
       plan: record.cell.transcript.plan,
       agents: record.cell.transcript.agents,
       activeTurn: state.lifecycle === 'replaying' ? null : record.cell.transcript.activeTurn,
@@ -613,15 +613,19 @@ export class ConversationHandle {
   }
 
   private captureRetained(record: SessionRecord): void {
+    const { lastKnownCapabilities, lastKnownUsage } = this.retainedValue;
+    const capabilities = mergeCapabilities(
+      lastKnownCapabilities,
+      record.cell.config,
+      record.cell.configCatalog
+    );
+    const sameModel =
+      capabilities.modelOptions?.selected === lastKnownCapabilities.modelOptions?.selected;
     const nextContent = {
       configured: this.retainedValue.configured,
-      lastKnownCapabilities: mergeCapabilities(
-        this.retainedValue.lastKnownCapabilities,
-        record.cell.config,
-        record.cell.configCatalog
-      ),
+      lastKnownCapabilities: capabilities,
       lastKnownMcpServers: record.mcpServers,
-      lastKnownUsage: record.cell.usage ?? this.retainedValue.lastKnownUsage,
+      lastKnownUsage: record.cell.usage ?? (sameModel ? lastKnownUsage : null),
     };
     if (sameRetainedContent(this.retainedValue, nextContent)) return;
     this.retainedValue = { ...nextContent, observedAt: this.deps.now() };
@@ -650,7 +654,7 @@ function startingSnapshot(retained: RetainedPresentation): ActivationSnapshot {
   return {
     state: { ...closedSessionState, lifecycle: 'starting', canSubmit: true },
     config: retainedConfig(retained),
-    usage: retained.lastKnownUsage,
+    usage: null,
     plan: null,
     agents: [],
     activeTurn: null,

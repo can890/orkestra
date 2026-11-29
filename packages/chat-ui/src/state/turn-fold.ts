@@ -6,6 +6,7 @@
  */
 
 import { mcpAppsOfNode } from '@components/rows/mcp-app/mcp-app-node';
+import { isMiniTerminalNode } from '@components/rows/mini-terminal/mini-terminal-node';
 import { isOrchestraSpawnNode } from '@components/rows/tools/subagent/orchestra-tool';
 import { isWidgetNode } from '@components/rows/widget/widget-node';
 import type { ItemSegmenter, RenderUnit, SegmentCtx } from '@core/units';
@@ -264,7 +265,11 @@ function isRunningTool(item: ChatItem | SyntheticItem): boolean {
 function hasPersistentVisualOutput(group: TurnSegmentedGroup): boolean {
   if (
     group.units.some(
-      (u) => u.kind === 'widget' || u.kind === 'mcp-app' || u.kind === 'artifact'
+      (u) =>
+        u.kind === 'widget' ||
+        u.kind === 'mini-terminal' ||
+        u.kind === 'mcp-app' ||
+        u.kind === 'artifact'
     )
   ) {
     return true;
@@ -285,7 +290,9 @@ function hasPersistentVisualOutput(group: TurnSegmentedGroup): boolean {
     item.kind === 'tool-group'
   ) {
     const node = item as ToolNode;
-    if (isWidgetNode(node) || mcpAppsOfNode(node).length > 0) return true;
+    if (isWidgetNode(node) || isMiniTerminalNode(node) || mcpAppsOfNode(node).length > 0) {
+      return true;
+    }
   }
   return false;
 }

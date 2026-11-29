@@ -16,6 +16,8 @@ export type HandoffAgentInfo = {
 /** Bir ajanın kullanım kapasitesinin devir kararı için gereken kısmı. */
 export type HandoffCapacity = {
   status: UsageCapacityStatus;
+  /** Aktif modelin kullanım limiti gerçekten tükendi mi (%100). */
+  exhausted?: boolean | undefined;
   /** Bağlayıcı pencerenin yenilenme zamanı (ISO), biliniyorsa. */
   resetsAt?: string | undefined;
 };
@@ -83,6 +85,8 @@ export type HandoffSuggestion = HandoffAgentInfo & { status: UsageCapacityStatus
 export type HandoffSuggestions = {
   /** Şeritteki düğmeler; kapasitesi dolu olanlar burada asla yer almaz. */
   buttons: HandoffSuggestion[];
+  /** "Diğerleri…" açıldığında aynı oturumda seçilebilecek kalan adaylar. */
+  moreAgents: HandoffSuggestion[];
   /** Düğmeye sığmayan (dolu olanlar dahil) aday sayısı; > 0 ise "Diğerleri…" gösterilir. */
   moreCount: number;
 };
@@ -98,7 +102,9 @@ export function suggestHandoffAgents(
     status: statusOf(capacities, agent.id),
   }));
   const buttons = ranked.filter((agent) => agent.status !== 'saturated').slice(0, maxButtons);
-  return { buttons, moreCount: ranked.length - buttons.length };
+  const buttonIds = new Set(buttons.map((agent) => agent.id));
+  const moreAgents = ranked.filter((agent) => !buttonIds.has(agent.id));
+  return { buttons, moreAgents, moreCount: moreAgents.length };
 }
 
 // ── Rozet ────────────────────────────────────────────────────────────────────
@@ -127,7 +133,7 @@ export function agentUsageBadge(
   capacity: HandoffCapacity | undefined,
   now: number
 ): HandoffAgentBadge | null {
-  if (capacity?.status === 'saturated') {
+  if (capacity?.exhausted) {
     const reset = formatResetIn(capacity.resetsAt, now);
     return {
       label: 'limit doldu',
@@ -135,7 +141,7 @@ export function agentUsageBadge(
       title: reset ? `Kullanım limiti doldu; ${reset} sonra yenilenir.` : 'Kullanım limiti doldu.',
     };
   }
-  if (capacity?.status === 'tight') {
+  if (capacity?.status === 'saturated' || capacity?.status === 'tight') {
     return { label: 'az kaldı', tone: 'warning', title: 'Kullanım limiti dolmak üzere.' };
   }
   return null;
@@ -199,12 +205,12 @@ export type LimitBannerDecision =
       signals: readonly LimitSignal[];
     };
 
-/** Şeridi tetikleyen güncel sinyaller: kapasite dolu ve/veya son tur limit hatasıyla bitti. */
+/** Şeridi tetikleyen güncel sinyaller: limit gerçekten tükendiyse (%100) ve/veya son tur limit hatasıyla bitti. */
 export function currentLimitSignals(
   input: Pick<LimitBannerInput, 'providerId' | 'capacity' | 'limitErrorTurnId'>
 ): LimitSignal[] {
   const signals: LimitSignal[] = [];
-  if (input.capacity?.status === 'saturated') {
+  if (input.capacity?.exhausted) {
     const reset = input.capacity.resetsAt ? new Date(input.capacity.resetsAt).getTime() : NaN;
     const bucket = Number.isFinite(reset)
       ? String(Math.round(reset / RESET_KEY_BUCKET_MS))

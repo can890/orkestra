@@ -126,7 +126,11 @@ describe('deleteTask', () => {
       killTerminals: vi.fn(async () => {}),
     };
     const mementos = {
-      deleteBySubject: vi.fn(async () => ({ success: true as const, data: undefined })),
+      deleteBySubject: vi.fn(
+        async (): Promise<
+          { success: true; data: undefined } | { success: false; error: { code: string; message: string } }
+        > => ({ success: true, data: undefined })
+      ),
     };
     const telemetry = { capture: vi.fn() };
     const evictFileSearchRoot = vi.fn();
@@ -314,6 +318,21 @@ describe('deleteTask', () => {
       error: { type: 'task-not-found', message: 'Task missing was not found' },
     });
     expect(registry.deleteWorktree).not.toHaveBeenCalled();
+  });
+
+  it('succeeds even if local memento cleanup fails after the DB row is purged', async () => {
+    await seedTask();
+    const { runtimes } = makeRuntimes();
+    const { dependencies, mementos } = makeDependencies(runtimes);
+    mementos.deleteBySubject.mockResolvedValueOnce({
+      success: false,
+      error: { code: 'persistence', message: 'memento busy' },
+    });
+
+    const result = await deleteTask(dependencies, { taskId: 'task-1' });
+
+    expect(result.success).toBe(true);
+    expect(await fixture.db.select().from(tasks).where(eq(tasks.id, 'task-1'))).toHaveLength(0);
   });
 
   it('refuses while the project is being deleted', async () => {

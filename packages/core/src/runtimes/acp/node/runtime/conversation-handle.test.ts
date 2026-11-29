@@ -18,6 +18,30 @@ import type { SessionRecord } from './conversation-types';
 import { SessionsListProjector } from './sessions-list-projector';
 
 describe('ConversationHandle', () => {
+  it('publishes only fresh context usage after reactivating a conversation', () => {
+    const { handle, projection } = makeHandle();
+    const first = handle.beginMaterialization()!;
+    const previous = makeRecord(handle, first.epoch, {
+      contextUsed: 176_348,
+      contextSize: 258_400,
+      cost: null,
+    });
+    handle.attachProvisional(previous);
+    handle.activate(previous);
+    expect(peek(projection.source)).toMatchObject({
+      kind: 'active',
+      snapshot: { usage: { contextSize: 258_400 } },
+    });
+    handle.suspend();
+
+    const next = handle.beginMaterialization()!;
+    expect(peek(projection.source)).toMatchObject({ kind: 'active', snapshot: { usage: null } });
+    const replacement = makeRecord(handle, next.epoch);
+    handle.attachProvisional(replacement);
+    handle.activate(replacement);
+    expect(peek(projection.source)).toMatchObject({ kind: 'active', snapshot: { usage: null } });
+  });
+
   it('projects MCP failures without persisting them into the next activation', () => {
     const setup = makeHandle();
     const first = setup.handle.beginMaterialization()!;
@@ -321,7 +345,11 @@ function moveTo(handle: ConversationHandle, state: ConversationHandleState): voi
   if (state === 'stopping') handle.beginStopping();
 }
 
-function makeRecord(handle: ConversationHandle, epoch: number): SessionRecord {
+function makeRecord(
+  handle: ConversationHandle,
+  epoch: number,
+  usage: SessionRecord['cell']['usage'] = null
+): SessionRecord {
   const input = handle.materializationInput();
   return {
     conversation: handle,
@@ -337,7 +365,7 @@ function makeRecord(handle: ConversationHandle, epoch: number): SessionRecord {
       sessionState: { ...closedSessionState, lifecycle: 'ready', canSubmit: true },
       config: initialSessionConfigState,
       configCatalog: { kind: 'pending' },
-      usage: null,
+      usage,
       mcpStartupFailures: new Map(),
       transcript: { title: null, plan: null, agents: [], activeTurn: null },
     } as unknown as SessionRecord['cell'],

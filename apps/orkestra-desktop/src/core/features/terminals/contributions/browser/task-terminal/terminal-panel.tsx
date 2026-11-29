@@ -1,6 +1,7 @@
 import type { TerminalShellId } from '@orkestra/core/primitives/terminal-shell/api';
 import { EmptyState } from '@orkestra/ui/react/components';
 import { Button } from '@orkestra/ui/react/primitives';
+import { Loader2 } from 'lucide-react';
 import { observer } from 'mobx-react-lite';
 import { useEffect, useRef, useState } from 'react';
 import { useIsActiveTask } from '@core/features/tasks/api/browser/hooks/use-is-active-task';
@@ -25,7 +26,11 @@ import { projectAvailabilityUi } from '@core/manifests/browser/project-availabil
 import { BoundShortcut } from '@core/primitives/keybindings/browser/shortcut';
 import { ViewScopeInstanceProvider } from '@core/primitives/view-scopes/react';
 
-export const TerminalsPanel = observer(function TerminalsPanel() {
+export const TerminalsPanel = observer(function TerminalsPanel({
+  variant = 'drawer',
+}: {
+  variant?: 'drawer' | 'sidebar';
+} = {}) {
   const { projectId, taskId } = useTaskViewContext();
   const workspaceId = useWorkspaceId();
   const taskView = useTaskComposition();
@@ -41,7 +46,10 @@ export const TerminalsPanel = observer(function TerminalsPanel() {
   const [mode, setMode] = useState<TerminalDrawerMode>(() =>
     taskView.terminalDrawerActiveItem?.kind === 'script' ? 'scripts' : 'terminals'
   );
+  const [autoSpawnFailed, setAutoSpawnFailed] = useState(false);
   const previousActiveItemRef = useRef(taskView.terminalDrawerActiveItem);
+  const closingLastTabRef = useRef(false);
+  const autoCreatingRef = useRef(false);
   const shellAvailabilityQuery = useTerminalShellAvailability(remoteConnectionId, {
     enabled: shouldLoadShellAvailability && !liveActionsDisabled,
   });
@@ -117,6 +125,49 @@ export const TerminalsPanel = observer(function TerminalsPanel() {
     previousActiveItemRef.current = currentActiveItem;
   }, [taskView, taskView.terminalDrawerActiveItem?.id, taskView.terminalDrawerActiveItem?.kind]);
 
+  useEffect(() => {
+    if (!taskView.isTerminalDrawerOpen || terminalTabs.length > 0) {
+      closingLastTabRef.current = false;
+      setAutoSpawnFailed(false);
+    }
+  }, [taskView.isTerminalDrawerOpen, terminalTabs.length]);
+
+  // Terminal açıldığında boş "Henüz terminal yok" ekranı yerine anında canlı bir terminal başlat.
+  useEffect(() => {
+    if (
+      !taskView.isTerminalDrawerOpen ||
+      mode !== 'terminals' ||
+      liveActionsDisabled ||
+      terminalMgr.isLoaded !== true ||
+      terminalTabs.length > 0 ||
+      closingLastTabRef.current ||
+      autoCreatingRef.current ||
+      autoSpawnFailed
+    ) {
+      return;
+    }
+    autoCreatingRef.current = true;
+    void taskView
+      .openNewTerminal()
+      .then((createdId) => {
+        if (!createdId) setAutoSpawnFailed(true);
+      })
+      .catch(() => {
+        setAutoSpawnFailed(true);
+      })
+      .finally(() => {
+        autoCreatingRef.current = false;
+      });
+  }, [
+    taskView,
+    taskView.isTerminalDrawerOpen,
+    mode,
+    liveActionsDisabled,
+    terminalMgr.isLoaded,
+    terminalTabs.length,
+    autoSpawnFailed,
+  ]);
+
   const handleHoverTerminal = (id: string) => {
     if (liveActionsDisabled) return;
     const session = terminalMgr.sessions.get(id);
@@ -132,8 +183,20 @@ export const TerminalsPanel = observer(function TerminalsPanel() {
 
   const handleCreate = async (shell?: TerminalShellId) => {
     if (liveActionsDisabled) return;
+    closingLastTabRef.current = false;
+    setAutoSpawnFailed(false);
     setMode('terminals');
     await taskView.openNewTerminal(shell);
+  };
+
+  const handleRemoveTerminal = (id: string) => {
+    if (terminalTabs.length <= 1) {
+      closingLastTabRef.current = true;
+      terminalTabView.removeTab(id);
+      taskView.chrome?.commands.closeTerminalDrawer();
+      return;
+    }
+    terminalTabView.removeTab(id);
   };
 
   const handleShellMenuOpen = () => {
@@ -177,11 +240,11 @@ export const TerminalsPanel = observer(function TerminalsPanel() {
     taskView.setTerminalDrawerActiveItem({ kind: 'script', id: scriptId });
   };
 
-  const terminalEmptyState = (
+  const terminalEmptyState = autoSpawnFailed ? (
     <EmptyState
       bare
-      label="No terminals yet"
-      description="Add a terminal to run shell commands in this task's working directory."
+      label="Terminal başlatılamadı"
+      description="Shell oturumu açılırken bir sorun oluştu."
       action={
         <projectAvailabilityUi.LiveActionGuard projectId={projectId}>
           <Button
@@ -191,19 +254,24 @@ export const TerminalsPanel = observer(function TerminalsPanel() {
             onClick={() => void handleCreate()}
             className="flex items-center gap-2"
           >
-            New terminal
+            Tekrar dene
             <BoundShortcut command="task.newTerminal" variant="keycaps" />
           </Button>
         </projectAvailabilityUi.LiveActionGuard>
       }
     />
+  ) : (
+    <div className="flex h-full items-center justify-center gap-2 text-xs text-foreground-muted">
+      <Loader2 className="size-3.5 animate-spin" />
+      <span>Terminal başlatılıyor…</span>
+    </div>
   );
 
   const scriptsEmptyState = (
     <EmptyState
       bare
-      label="No scripts configured"
-      description="Add setup, run, or teardown scripts to your project configuration."
+      label="Henüz script tanımlı değil"
+      description="Proje ayarlarından kurulum veya çalıştırma script'i ekleyebilirsiniz."
     />
   );
 
@@ -219,6 +287,10 @@ export const TerminalsPanel = observer(function TerminalsPanel() {
         }}
       >
         <TerminalDrawerTabBar
+          compact={variant === 'sidebar'}
+          onCloseDrawer={
+            variant === 'sidebar' ? () => taskView.chrome?.commands.closeTerminalDrawer() : undefined
+          }
           isFocused={isFocused}
           projectId={projectId}
           liveActionsDisabled={liveActionsDisabled}
@@ -244,7 +316,7 @@ export const TerminalsPanel = observer(function TerminalsPanel() {
             taskView.setTerminalDrawerActiveItem({ kind: 'terminal', id });
           }}
           onAddTerminal={(shell) => void handleCreate(shell)}
-          onRemoveTerminal={(id) => terminalTabView.removeTab(id)}
+          onRemoveTerminal={handleRemoveTerminal}
           onRenameTerminal={(id, name) => void terminalMgr.renameTerminal(id, name)}
           onHoverTerminal={handleHoverTerminal}
         />
@@ -257,8 +329,8 @@ export const TerminalsPanel = observer(function TerminalsPanel() {
           unavailableState={
             <EmptyState
               bare
-              label="Terminal unavailable"
-              description={liveActionDisabledReason ?? 'Live actions are unavailable.'}
+              label="Terminal kullanılamıyor"
+              description={liveActionDisabledReason ?? 'Canlı işlemler şu anda kullanılamıyor.'}
             />
           }
           disabledReason={mode === 'terminals' ? liveActionDisabledReason : null}

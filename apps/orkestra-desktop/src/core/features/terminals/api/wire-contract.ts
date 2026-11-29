@@ -46,6 +46,44 @@ export const terminalHydrateInputSchema = terminalDeleteInputSchema.extend({
   initialSize: terminalSizeSchema.optional(),
 });
 
+export const terminalMiniStartInputSchema = z.object({
+  id: z.string().min(1),
+  projectId: z.string(),
+  taskId: z.string(),
+  cwd: z.string().optional(),
+  shell: terminalShellIdSchema.optional(),
+  initialSize: terminalSizeSchema.optional(),
+});
+
+export const terminalInlineRunInputSchema = z.object({
+  runId: z.string().min(1),
+  projectId: z.string(),
+  taskId: z.string(),
+  command: z.string().min(1),
+  cwd: z.string().optional(),
+});
+
+export const terminalInlineRunResultSchema = z.object({
+  runId: z.string(),
+  mode: z.enum(['local', 'pty']),
+});
+
+export const terminalInlineIdInputSchema = z.object({
+  runId: z.string().min(1),
+});
+
+export const terminalInlineInputDataSchema = z.object({
+  runId: z.string().min(1),
+  data: z.string(),
+});
+
+export const terminalInlineStatusResultSchema = z.object({
+  status: z.enum(['running', 'done', 'stopped', 'error']),
+  exitCode: z.number().int().nullable(),
+  output: z.string(),
+  durationMs: z.number().int().nonnegative(),
+});
+
 export const terminalRenameInputSchema = z.object({
   terminalId: z.string(),
   name: z.string(),
@@ -136,6 +174,31 @@ export const terminalsContract = defineContract({
   hydrate: fallible({
     input: terminalHydrateInputSchema,
     data: terminalHydrateResultSchema,
+    error: terminalSliceErrorSchema,
+  }),
+  startMini: fallible({
+    input: terminalMiniStartInputSchema,
+    data: terminalHydrateResultSchema,
+    error: terminalSliceErrorSchema,
+  }),
+  inlineRun: fallible({
+    input: terminalInlineRunInputSchema,
+    data: terminalInlineRunResultSchema,
+    error: terminalSliceErrorSchema,
+  }),
+  inlineStatus: fallible({
+    input: terminalInlineIdInputSchema,
+    data: terminalInlineStatusResultSchema,
+    error: terminalSliceErrorSchema,
+  }),
+  inlineSendInput: fallible({
+    input: terminalInlineInputDataSchema,
+    data: z.void(),
+    error: terminalSliceErrorSchema,
+  }),
+  inlineStop: fallible({
+    input: terminalInlineIdInputSchema,
+    data: z.void(),
     error: terminalSliceErrorSchema,
   }),
   getShellAvailability: fallible({

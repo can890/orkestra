@@ -19,6 +19,22 @@ export {
   type WidgetValidation,
 } from '#primitives/acp-transcript/api/widget';
 export {
+  extractMiniTerminalInput,
+  isMiniTerminalMcpCall,
+  isMiniTerminalRawInput,
+  isMiniTerminalToolName,
+  MINI_TERMINAL_MAX_COMMAND_LENGTH,
+  MINI_TERMINAL_MAX_CWD_LENGTH,
+  MINI_TERMINAL_MAX_DESCRIPTION_LENGTH,
+  MINI_TERMINAL_MAX_TITLE_LENGTH,
+  MINI_TERMINAL_MCP_SERVER_NAME,
+  MINI_TERMINAL_TOOL_NAME,
+  transcriptMiniTerminalSchema,
+  validateMiniTerminalInput,
+  type MiniTerminalValidation,
+  type TranscriptMiniTerminal,
+} from '#primitives/acp-transcript/api/mini-terminal';
+export {
   clampMcpAppHeight,
   extractMcpCall,
   injectAfterMcpAppCsp,

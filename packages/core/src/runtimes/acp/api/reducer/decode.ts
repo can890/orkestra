@@ -17,6 +17,11 @@
 
 import type { SessionUpdate, ToolCallContent, ToolCallLocation } from '@agentclientprotocol/sdk';
 import { extractMcpCall } from '#primitives/acp-transcript/api/mcp-app';
+import {
+  extractMiniTerminalInput,
+  isMiniTerminalRawInput,
+  isMiniTerminalToolName,
+} from '#primitives/acp-transcript/api/mini-terminal';
 import { extractWidgetInput } from '#primitives/acp-transcript/api/widget';
 import type { PlanEntryInput, PlanEntryPriority, PlanEntryStatus } from '../models/plan';
 import { stripHiddenContextFromTitle } from '../models/hidden-context';
@@ -141,17 +146,34 @@ function wrappedArgumentsDescription(args: unknown): string | undefined {
 }
 
 const PLAN_TOOL_NAME_RE =
-  /^(?:update_steps|todowrite|todo_write|write_todos|update_plan)$/i;
+  /(?:^|__|[:/.\s])(?:update_steps|todowrite|todo_write|write_todos|update_plan|set_todo_list|settodolist|update_todo_list|todo_list)$/i;
+const PLAN_TOOL_TITLE_PREFIX_RE = /^(?:update\s+todos?|update\s+live\s+step\s+checklist)\b/i;
+
+export function isPlanToolName(candidate: unknown): boolean {
+  if (typeof candidate !== 'string') return false;
+  const trimmed = candidate.trim();
+  if (!trimmed) return false;
+  return PLAN_TOOL_NAME_RE.test(trimmed) || PLAN_TOOL_TITLE_PREFIX_RE.test(trimmed);
+}
 
 function normalizePlanEntryStatus(raw: unknown): PlanEntryStatus {
   if (typeof raw !== 'string') return 'pending';
   const normalized = raw.trim().toLowerCase();
-  if (normalized === 'completed' || normalized === 'done') return 'completed';
+  if (
+    normalized === 'completed' ||
+    normalized === 'done' ||
+    normalized === 'finished' ||
+    normalized === 'checked'
+  ) {
+    return 'completed';
+  }
   if (
     normalized === 'in_progress' ||
     normalized === 'in-progress' ||
+    normalized === 'inprogress' ||
     normalized === 'running' ||
-    normalized === 'active'
+    normalized === 'active' ||
+    normalized === 'working'
   ) {
     return 'in_progress';
   }
@@ -179,34 +201,65 @@ function parsePlanItemsArray(value: unknown): unknown[] | undefined {
   return undefined;
 }
 
-function extractPlanEntriesFromRawInput(rawInput: unknown): PlanEntryInput[] | null {
-  if (!rawInput || typeof rawInput !== 'object') return null;
+function unwrapRawInputObject(rawInput: unknown): Record<string, unknown> | null {
+  if (typeof rawInput === 'string') {
+    const trimmed = rawInput.trim();
+    if (trimmed.startsWith('{')) {
+      try {
+        const parsed = JSON.parse(trimmed);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          return unwrapRawInputObject(parsed);
+        }
+      } catch {
+        return null;
+      }
+    }
+    return null;
+  }
+  if (!rawInput || typeof rawInput !== 'object' || Array.isArray(rawInput)) return null;
   const input = rawInput as Record<string, unknown>;
-  const wrappedArgs =
-    input.arguments && typeof input.arguments === 'object'
-      ? (input.arguments as Record<string, unknown>)
-      : undefined;
-  const source = wrappedArgs ?? input;
+  const nested = input.arguments ?? input.Arguments ?? input.input ?? input.params;
+  if (nested !== undefined) {
+    const unwrapped = unwrapRawInputObject(nested);
+    if (unwrapped) return unwrapped;
+  }
+  return input;
+}
+
+function extractPlanEntriesFromRawInput(rawInput: unknown): PlanEntryInput[] | null {
+  const source = unwrapRawInputObject(rawInput);
+  if (!source) return null;
   const rawList =
     parsePlanItemsArray(source.steps) ??
     parsePlanItemsArray(source.todos) ??
-    parsePlanItemsArray(source.plan);
+    parsePlanItemsArray(source.plan) ??
+    parsePlanItemsArray(source.items) ??
+    parsePlanItemsArray(source.tasks);
   if (!rawList) return null;
 
   const entries: PlanEntryInput[] = [];
   for (const item of rawList) {
     if (!item || typeof item !== 'object') continue;
     const record = item as Record<string, unknown>;
+    const status = normalizePlanEntryStatus(record.status);
+    const activeForm =
+      status === 'in_progress' && typeof record.activeForm === 'string' && record.activeForm.trim()
+        ? record.activeForm.trim()
+        : '';
     const text =
+      activeForm ||
       (typeof record.title === 'string' && record.title.trim()) ||
       (typeof record.content === 'string' && record.content.trim()) ||
       (typeof record.step === 'string' && record.step.trim()) ||
+      (typeof record.subject === 'string' && record.subject.trim()) ||
       (typeof record.description === 'string' && record.description.trim()) ||
+      (typeof record.text === 'string' && record.text.trim()) ||
+      (typeof record.name === 'string' && record.name.trim()) ||
       '';
     if (!text) continue;
     entries.push({
       content: text,
-      status: normalizePlanEntryStatus(record.status),
+      status,
       priority: normalizePlanEntryPriority(record.priority),
     });
   }
@@ -218,15 +271,27 @@ function isPlanToolUpdate(update: SessionUpdate): boolean {
     title?: unknown;
     name?: unknown;
     _meta?: { claudeCode?: { toolName?: unknown } } | null;
-    rawInput?: { tool?: unknown } | null;
+    rawInput?: {
+      tool?: unknown;
+      name?: unknown;
+      ToolName?: unknown;
+      tool_name?: unknown;
+      toolName?: unknown;
+    } | null;
   };
+  const mcpCall = extractMcpCall(update);
   const candidates = [
     raw._meta?.claudeCode?.toolName,
+    mcpCall?.tool,
     raw.name,
     raw.rawInput?.tool,
+    raw.rawInput?.name,
+    raw.rawInput?.ToolName,
+    raw.rawInput?.tool_name,
+    raw.rawInput?.toolName,
     raw.title,
   ];
-  return candidates.some((c) => typeof c === 'string' && PLAN_TOOL_NAME_RE.test(c.trim()));
+  return candidates.some((c) => isPlanToolName(c));
 }
 
 function extractMessageTimestamp(update: SessionUpdate): number | undefined {
@@ -312,11 +377,16 @@ export function decodeSessionUpdate(update: SessionUpdate): NormalizedEvent {
       const inputSummary = extractInputSummary(update);
       const artifacts = extractArtifacts([update.content, update.rawOutput]);
       const widget = extractWidgetInput(update.rawInput);
+      const miniTerminal =
+        isMiniTerminalToolName(update.title) || isMiniTerminalRawInput(update.rawInput)
+          ? extractMiniTerminalInput(update.rawInput)
+          : undefined;
       const mcpCall = extractMcpCall(update);
       return {
         kind: 'tool_call',
         ...(artifacts.length ? { artifacts } : {}),
         ...(widget !== undefined ? { widget } : {}),
+        ...(miniTerminal !== undefined ? { miniTerminal } : {}),
         ...(mcpCall !== undefined ? { mcpCall } : {}),
         toolCallId: update.toolCallId,
         title: update.title,
@@ -348,12 +418,17 @@ export function decodeSessionUpdate(update: SessionUpdate): NormalizedEvent {
       const artifacts = extractArtifacts([update.content, update.rawOutput]);
       const hasLocations = hasOwnField(update, 'locations');
       const widget = extractWidgetInput(update.rawInput);
+      const miniTerminal =
+        isMiniTerminalToolName(update.title) || isMiniTerminalRawInput(update.rawInput)
+          ? extractMiniTerminalInput(update.rawInput)
+          : undefined;
       const mcpCall = extractMcpCall(update);
       const extendedKind = readExtendedToolKind(update);
       return {
         kind: 'tool_update',
         ...(artifacts.length ? { artifacts } : {}),
         ...(widget !== undefined ? { widget } : {}),
+        ...(miniTerminal !== undefined ? { miniTerminal } : {}),
         ...(mcpCall !== undefined ? { mcpCall } : {}),
         toolCallId: update.toolCallId,
         parentToolCallId: null,

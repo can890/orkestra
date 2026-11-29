@@ -25,11 +25,13 @@ import android.os.Vibrator;
 import android.os.VibratorManager;
 import android.provider.MediaStore;
 import android.util.Base64;
+import android.util.Log;
 import android.view.HapticFeedbackConstants;
 import android.view.View;
 import android.view.Window;
 import android.webkit.JavascriptInterface;
 import android.webkit.MimeTypeMap;
+import android.webkit.RenderProcessGoneDetail;
 import android.webkit.WebView;
 import android.widget.Toast;
 import androidx.activity.OnBackPressedCallback;
@@ -38,11 +40,14 @@ import androidx.core.app.NotificationCompat;
 import androidx.core.content.ContextCompat;
 import androidx.core.content.FileProvider;
 import androidx.core.view.WindowInsetsControllerCompat;
+import app.orkestra.mobile.agentnotify.AgentActivityService;
 import app.orkestra.mobile.agentnotify.AgentNotifyBridge;
 import app.orkestra.mobile.mediaproxy.MediaProxyHost;
 import app.orkestra.mobile.phonecontrol.PhoneControlBridge;
 import app.orkestra.mobile.widgets.SovraWidgetStore;
+import com.getcapacitor.Bridge;
 import com.getcapacitor.BridgeActivity;
+import com.getcapacitor.BridgeWebViewClient;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
@@ -55,11 +60,16 @@ import java.util.concurrent.ConcurrentHashMap;
 import org.json.JSONObject;
 
 public class MainActivity extends BridgeActivity {
+    private static final String TAG = "SovraMainActivity";
     private static final int DARK_BG = Color.parseColor("#0B0C0E");
     private static final int LIGHT_BG = Color.parseColor("#F3F4F6");
     private static final String CHANNEL_DEFAULT = "sovra_updates";
     private static final String CHANNEL_URGENT = "sovra_approvals";
     private static final int REQ_POST_NOTIFICATIONS = 4201;
+    private static final long RENDER_RECOVERY_WINDOW_MS = 30_000L;
+    private static final int MAX_RENDER_RECOVERIES_IN_WINDOW = 3;
+    private static long lastRenderRecoveryWindowStart = 0L;
+    private static int renderRecoveryCount = 0;
 
     private static final class PendingFileTransfer {
         final File file;
@@ -106,27 +116,60 @@ public class MainActivity extends BridgeActivity {
             }
         });
 
-        WebView webView = getBridge() != null ? getBridge().getWebView() : null;
-        if (webView != null) {
+        Bridge bridge = getBridge();
+        WebView webView = bridge != null ? bridge.getWebView() : null;
+        if (bridge != null && webView != null) {
             webView.addJavascriptInterface(new NativeBridge(), "SovraNative");
+            // Android WebView renderer süreci bellek baskısı (LMKD) veya GPU sıfırlamasıyla
+            // sonlandırılırsa varsayılan davranış tüm uygulamayı anında öldürür. Burada yakalayıp
+            // aktiviteyi güvenle yeniden kurarak uygulamanın kendi kendine kapanmasını önlüyoruz.
+            bridge.setWebViewClient(new BridgeWebViewClient(bridge) {
+                @Override
+                public boolean onRenderProcessGone(WebView view, RenderProcessGoneDetail detail) {
+                    boolean crashed = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
+                        && detail != null
+                        && detail.didCrash();
+                    Log.w(TAG, "WebView render process gone (didCrash=" + crashed + "), recovering");
+                    long now = System.currentTimeMillis();
+                    if (now - lastRenderRecoveryWindowStart > RENDER_RECOVERY_WINDOW_MS) {
+                        lastRenderRecoveryWindowStart = now;
+                        renderRecoveryCount = 0;
+                    }
+                    renderRecoveryCount++;
+                    if (renderRecoveryCount <= MAX_RENDER_RECOVERIES_IN_WINDOW
+                            && !isFinishing()
+                            && !isDestroyed()) {
+                        runOnUiThread(() -> {
+                            if (!isFinishing() && !isDestroyed()) {
+                                recreate();
+                            }
+                        });
+                    }
+                    return true;
+                }
+            });
         }
 
         getOnBackPressedDispatcher().addCallback(this, new OnBackPressedCallback(true) {
             @Override
             public void handleOnBackPressed() {
                 WebView activeWebView = getBridge() != null ? getBridge().getWebView() : null;
-                if (activeWebView == null) {
+                if (activeWebView == null || isFinishing() || isDestroyed()) {
                     moveTaskToBack(true);
                     return;
                 }
-                activeWebView.evaluateJavascript(
-                    "(function(){ try { return window.__orkestraHandleBack ? window.__orkestraHandleBack() : 'exit'; } catch (e) { return 'exit'; } })()",
-                    value -> {
-                        if ("\"exit\"".equals(value)) {
-                            moveTaskToBack(true);
+                try {
+                    activeWebView.evaluateJavascript(
+                        "(function(){ try { return window.__orkestraHandleBack ? window.__orkestraHandleBack() : 'exit'; } catch (e) { return 'exit'; } })()",
+                        value -> {
+                            if ("\"exit\"".equals(value) && !isFinishing() && !isDestroyed()) {
+                                moveTaskToBack(true);
+                            }
                         }
-                    }
-                );
+                    );
+                } catch (Throwable ignored) {
+                    moveTaskToBack(true);
+                }
             }
         });
     }
@@ -139,11 +182,17 @@ public class MainActivity extends BridgeActivity {
         if (target == null) return;
         pendingLaunchTarget = target;
         WebView activeWebView = getBridge() != null ? getBridge().getWebView() : null;
-        if (activeWebView != null) {
-            activeWebView.post(() -> activeWebView.evaluateJavascript(
-                "(function(){ try { window.dispatchEvent(new Event('sovra:open-conversation')); } catch(e){} })()",
-                null
-            ));
+        if (activeWebView != null && !isFinishing() && !isDestroyed()) {
+            activeWebView.post(() -> {
+                if (isFinishing() || isDestroyed()) return;
+                try {
+                    activeWebView.evaluateJavascript(
+                        "(function(){ try { window.dispatchEvent(new Event('sovra:open-conversation')); } catch(e){} })()",
+                        null
+                    );
+                } catch (Throwable ignored) {
+                }
+            });
         }
     }
 
@@ -157,13 +206,44 @@ public class MainActivity extends BridgeActivity {
     public void onResume() {
         super.onResume();
         AgentNotifyBridge.setAppVisible(true);
+        AgentActivityService.retryPendingReloadIfNeeded(this);
         WebView activeWebView = getBridge() != null ? getBridge().getWebView() : null;
-        if (activeWebView != null) {
-            activeWebView.post(() -> activeWebView.evaluateJavascript(
-                "(function(){ try { window.dispatchEvent(new Event('sovra:resume')); } catch(e){} })()",
-                null
-            ));
+        if (activeWebView != null && !isFinishing() && !isDestroyed()) {
+            activeWebView.post(() -> {
+                if (isFinishing() || isDestroyed()) return;
+                try {
+                    activeWebView.evaluateJavascript(
+                        "(function(){ try { window.dispatchEvent(new Event('sovra:resume')); } catch(e){} })()",
+                        null
+                    );
+                } catch (Throwable ignored) {
+                }
+            });
         }
+    }
+
+    @Override
+    public void onDestroy() {
+        AgentNotifyBridge.setAppVisible(false);
+        if (mediaProxy != null) {
+            try {
+                mediaProxy.close();
+            } catch (Throwable ignored) {
+            }
+            mediaProxy = null;
+        }
+        for (PendingFileTransfer transfer : activeTransfers.values()) {
+            try {
+                transfer.out.close();
+            } catch (Throwable ignored) {
+            }
+            try {
+                transfer.file.delete();
+            } catch (Throwable ignored) {
+            }
+        }
+        activeTransfers.clear();
+        super.onDestroy();
     }
 
     private void ensureNotificationChannels() {
@@ -397,11 +477,18 @@ public class MainActivity extends BridgeActivity {
 
     /** `window` üzerinde `CustomEvent(name, {detail})` yayınlar (her iş parçacığından çağrılabilir). */
     private void dispatchWindowEvent(String eventName, JSONObject detail) {
+        if (isFinishing() || isDestroyed()) return;
         WebView activeWebView = getBridge() != null ? getBridge().getWebView() : null;
         if (activeWebView == null) return;
         String script = "(function(){ try { window.dispatchEvent(new CustomEvent("
             + JSONObject.quote(eventName) + ", { detail: " + detail.toString() + " })); } catch(e){} })()";
-        activeWebView.post(() -> activeWebView.evaluateJavascript(script, null));
+        activeWebView.post(() -> {
+            if (isFinishing() || isDestroyed()) return;
+            try {
+                activeWebView.evaluateJavascript(script, null);
+            } catch (Throwable ignored) {
+            }
+        });
     }
 
     /** Önbellekteki dosyayı `download` / `open` / `share` kipine göre teslim eder. */

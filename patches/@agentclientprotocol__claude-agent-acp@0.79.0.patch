@@ -1,0 +1,63 @@
+diff --git a/dist/acp-agent.js b/dist/acp-agent.js
+index 212de03..8e1cddb 100644
+--- a/dist/acp-agent.js
++++ b/dist/acp-agent.js
+@@ -62,7 +62,15 @@ const ZERO_USAGE = Object.freeze({
+     cache_read_input_tokens: 0,
+     cache_creation_input_tokens: 0,
+ });
+-const DEFAULT_CONTEXT_WINDOW = 200000;
++/** Orkestra patch: Claude sessions pass ORKESTRA_CLAUDE_DEFAULT_CONTEXT_WINDOW=1000000 so
++ *  modern 1M Anthropic models do not flash as "full" against a 200k ceiling during turn 1
++ *  before the first `result.modelUsage` arrives. Third-party backends (e.g. GLM / Z.ai) leave
++ *  this unset and keep the 200k fallback. */
++function resolveDefaultContextWindow(raw) {
++    const parsed = raw ? Number.parseInt(raw, 10) : Number.NaN;
++    return Number.isFinite(parsed) && parsed > 0 ? parsed : 200000;
++}
++const DEFAULT_CONTEXT_WINDOW = resolveDefaultContextWindow(process.env.ORKESTRA_CLAUDE_DEFAULT_CONTEXT_WINDOW);
+ /** Floor after `session/cancel` before the adapter forces the active prompt
+  *  loop to return "cancelled". `query.interrupt()` normally makes the SDK
+  *  yield a trailing idle within milliseconds, and the loop returns through its
+@@ -185,6 +193,11 @@ function parseAsyncTaskStopRequest(value) {
+  *  ACP request and hiding the client's user-input card (IJAI-1191). */
+ const STEER_PRIORITY_NOW = "now";
+ const STEER_PRIORITY_LATER = "later";
++/** Orkestra patch: `next` slots the steered message into the running turn at the
++ *  next boundary (after the current tool call / generation) WITHOUT aborting it —
++ *  the same default Claude Code uses for messages typed while it works. `now`
++ *  aborted in-flight tool calls ("Command was aborted") and restarted the work. */
++const STEER_PRIORITY_NEXT = "next";
+ /** Validate raw JSON-RPC params into a {@link SteerRequest}. Kept minimal — the
+  *  content blocks are handed to `promptToClaude`, which tolerates unknown block
+  *  types — but `sessionId` and a non-empty `prompt` array are required. */
+@@ -1763,7 +1776,7 @@ export class ClaudeAcpAgent {
+         // Deliver into the running turn rather than queuing behind it as a fresh
+         // prompt would.
+         userMessage.priority =
+-            (session.pendingUserInputCount ?? 0) > 0 ? STEER_PRIORITY_LATER : STEER_PRIORITY_NOW;
++            (session.pendingUserInputCount ?? 0) > 0 ? STEER_PRIORITY_LATER : STEER_PRIORITY_NEXT;
+         // Mark before the push and in the same synchronous section as the in-flight
+         // check: the interrupt can have the CLI finalizing the aborted cycle by the
+         // time the consumer next runs, and an unmarked result would settle the turn
+@@ -7822,6 +7835,20 @@ function commonPrefixLength(a, b) {
+ function inferContextWindowFromModel(...texts) {
+     if (texts.some((text) => text != null && /\b1m\b/i.test(text)))
+         return 1_000_000;
++    if (texts.some((text) => text != null && /\b200k\b/i.test(text)))
++        return 200_000;
++    if (texts.some((text) => text != null &&
++        (/\bglm(?:[\s.-]|$)/i.test(text) ||
++            /\bclaude-3(?:[\s.-]|$)/i.test(text) ||
++            /\bclaude-(?:opus|sonnet)-4(?:[.-][0-5](?!\d)|[.-]20\d{6}|\b(?![.-][6-9]))/i.test(text) ||
++            /\b(?:claude-)?haiku[\s.-]*4(?:[.-]5)?(?!\d)/i.test(text))))
++        return 200_000;
++    if (texts.some((text) => text != null &&
++        (/\bclaude-(?:opus|sonnet|haiku|fable|mythos)-[5-9](?:[.-]|$)/i.test(text) ||
++            /\bclaude-(?:opus|sonnet)-4-[6-9](?:[.-]|$)/i.test(text) ||
++            /\b(?:opus|sonnet|haiku|fable|mythos)\s+[5-9](?:\.\d+)?\b/i.test(text) ||
++            /\b(?:opus|sonnet)\s+4\.[6-9]\b/i.test(text))))
++        return 1_000_000;
+     return null;
+ }
+ /** Cross-session cache of authoritative context windows, keyed by

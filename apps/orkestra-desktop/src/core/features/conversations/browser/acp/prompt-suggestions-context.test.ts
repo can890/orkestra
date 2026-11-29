@@ -125,4 +125,40 @@ describe('extractPromptSuggestionContext', () => {
       activity: { outcome: 'cancelled' },
     });
   });
+
+  it('önceki turları recentTurns olarak taşır ve tamamlanmış canlı planı yeni plan saymaz', () => {
+    const turns: SuggestionTurn[] = [
+      {
+        id: 't1',
+        items: [
+          { kind: 'message', role: 'user', text: 'Planlayıcıyı incele' },
+          { kind: 'message', role: 'assistant', text: 'İnceledim, eksik yerleri buldum.' },
+        ],
+        outcome: { kind: 'done' },
+      },
+      {
+        id: 't2',
+        items: [
+          { kind: 'message', role: 'user', text: 'Hepsini düzelt' },
+          {
+            kind: 'create-plan-tool-call',
+            status: 'done',
+            entries: [
+              { content: 'Politikayı aç', status: 'completed' },
+              { content: 'Test et', status: 'completed' },
+            ],
+          },
+          { kind: 'message', role: 'assistant', text: 'Hepsi tamamlandı.' },
+        ],
+        outcome: { kind: 'done' },
+      },
+    ];
+
+    const ctx = extractPromptSuggestionContext(turns);
+    expect(ctx?.recentTurns).toEqual([
+      { user: 'Planlayıcıyı incele', assistant: 'İnceledim, eksik yerleri buldum.' },
+    ]);
+    expect(ctx?.activity.createdPlan).toBeUndefined();
+    expect(ctx?.activity.pendingPlanSteps).toBeUndefined();
+  });
 });

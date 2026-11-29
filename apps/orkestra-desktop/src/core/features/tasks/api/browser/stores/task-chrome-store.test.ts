@@ -38,16 +38,16 @@ function createStore(initial?: Partial<TaskChromeState>): TaskChromeStore {
 }
 
 describe('taskChromeStore sidebar commands', () => {
-  it('starts from the memento default: collapsed on the conversations tab', () => {
+  it('starts from the memento default: expanded on the details tab', () => {
     const store = createStore();
 
-    expect(store.state.sidebarCollapsed).toBe(true);
-    expect(store.state.sidebarTab).toBe('conversations');
+    expect(store.state.sidebarCollapsed).toBe(false);
+    expect(store.state.sidebarTab).toBe('details');
     expect(store.state.terminalDrawerOpen).toBe(false);
   });
 
   it('toggleSidebar flips collapsed without touching the tab', () => {
-    const store = createStore({ sidebarTab: 'changes' });
+    const store = createStore({ sidebarTab: 'changes', sidebarCollapsed: true });
 
     store.commands.toggleSidebar();
     expect(store.state.sidebarCollapsed).toBe(false);
@@ -122,17 +122,18 @@ describe('taskChromeStore sidebar commands', () => {
 });
 
 describe('taskChromeStore terminal drawer commands', () => {
-  it('openTerminalDrawer opens the drawer and focuses the bottom region', () => {
-    const store = createStore();
+  it('openTerminalDrawer opens the drawer, expands the right sidebar, and focuses the bottom region', () => {
+    const store = createStore({ sidebarCollapsed: true });
 
     store.commands.openTerminalDrawer();
 
     expect(store.state.terminalDrawerOpen).toBe(true);
+    expect(store.state.sidebarCollapsed).toBe(false);
     expect(store.ephemeral.focusedRegion).toBe('bottom');
   });
 
   it('closeTerminalDrawer closes the drawer and returns focus to main', () => {
-    const store = createStore({ terminalDrawerOpen: true });
+    const store = createStore({ terminalDrawerOpen: true, sidebarCollapsed: false });
     store.commands.focusRegion('bottom');
 
     store.commands.closeTerminalDrawer();
@@ -141,11 +142,12 @@ describe('taskChromeStore terminal drawer commands', () => {
     expect(store.ephemeral.focusedRegion).toBe('main');
   });
 
-  it('toggleTerminalDrawer couples drawer state and focusedRegion both ways', () => {
-    const store = createStore();
+  it('toggleTerminalDrawer couples drawer state, sidebar expansion, and focusedRegion both ways', () => {
+    const store = createStore({ sidebarCollapsed: true });
 
     store.commands.toggleTerminalDrawer();
     expect(store.state.terminalDrawerOpen).toBe(true);
+    expect(store.state.sidebarCollapsed).toBe(false);
     expect(store.ephemeral.focusedRegion).toBe('bottom');
 
     store.commands.toggleTerminalDrawer();
@@ -153,13 +155,24 @@ describe('taskChromeStore terminal drawer commands', () => {
     expect(store.ephemeral.focusedRegion).toBe('main');
   });
 
+  it('toggleTerminalDrawer reveals the sidebar when terminalDrawerOpen is true but sidebar was collapsed', () => {
+    const store = createStore({ terminalDrawerOpen: true, sidebarCollapsed: true });
+
+    store.commands.toggleTerminalDrawer();
+
+    expect(store.state.terminalDrawerOpen).toBe(true);
+    expect(store.state.sidebarCollapsed).toBe(false);
+    expect(store.ephemeral.focusedRegion).toBe('bottom');
+  });
+
   it('reasserts bottom focus when opening an already-open drawer', () => {
-    const store = createStore({ terminalDrawerOpen: true });
+    const store = createStore({ terminalDrawerOpen: true, sidebarCollapsed: false });
     store.commands.focusRegion('main');
 
     store.commands.openTerminalDrawer();
 
     expect(store.state.terminalDrawerOpen).toBe(true);
+    expect(store.state.sidebarCollapsed).toBe(false);
     expect(store.ephemeral.focusedRegion).toBe('bottom');
   });
 });

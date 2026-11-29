@@ -1,19 +1,70 @@
 import type { TranscriptArtifact } from '@orkestra/core/runtimes/acp/api/client';
 
-export type ArtifactKind = 'image' | 'video' | 'audio' | 'pdf' | 'file';
+export type ArtifactKind = 'image' | 'video' | 'audio' | 'pdf' | 'document' | 'file';
+
+/** Belge: masaüstünün dosya bölmesinde okunur biçimde (önizleme) açılabilen metin ve ofis dosyaları. */
+const DOCUMENT_EXTENSIONS: Readonly<Record<string, string>> = {
+  md: 'Markdown',
+  markdown: 'Markdown',
+  mdx: 'Markdown',
+  txt: 'Metin',
+  html: 'HTML',
+  htm: 'HTML',
+  csv: 'CSV',
+  tsv: 'TSV',
+  ipynb: 'Notebook',
+  docx: 'Word',
+  xlsx: 'Excel',
+  pptx: 'PowerPoint',
+};
+
+const DOCUMENT_MIME_LABELS: Readonly<Record<string, string>> = {
+  'text/markdown': 'Markdown',
+  'text/plain': 'Metin',
+  'text/html': 'HTML',
+  'text/csv': 'CSV',
+  'text/tab-separated-values': 'TSV',
+};
+
+function artifactExtension(uri: string): string {
+  const path = uri.split(/[?#]/)[0]!.toLowerCase();
+  return /\.([a-z0-9]+)$/.exec(path)?.[1] ?? '';
+}
+
+function artifactMime(artifact: TranscriptArtifact): string {
+  return artifact.mimeType ?? /^data:([^;,]+)/.exec(artifact.uri)?.[1] ?? '';
+}
 
 export function artifactKind(artifact: TranscriptArtifact): ArtifactKind {
-  const mime = artifact.mimeType ?? /^data:([^;,]+)/.exec(artifact.uri)?.[1] ?? '';
+  const mime = artifactMime(artifact);
   if (mime.startsWith('image/')) return 'image';
   if (mime.startsWith('video/')) return 'video';
   if (mime.startsWith('audio/')) return 'audio';
   if (mime === 'application/pdf') return 'pdf';
+  if (DOCUMENT_MIME_LABELS[mime]) return 'document';
   const path = artifact.uri.split(/[?#]/)[0].toLowerCase();
   if (/\.(png|jpe?g|gif|webp|avif|svg)$/.test(path)) return 'image';
   if (/\.(mp4|webm|mov|m4v|ogv)$/.test(path)) return 'video';
   if (/\.(mp3|wav|ogg|m4a|aac|flac)$/.test(path)) return 'audio';
   if (/\.pdf$/.test(path)) return 'pdf';
+  if (DOCUMENT_EXTENSIONS[artifactExtension(artifact.uri)]) return 'document';
   return 'file';
+}
+
+/** Belge kartında adın yanında gösterilen kısa tür etiketi ("Markdown", "Metin"…). */
+export function documentTypeLabel(artifact: TranscriptArtifact): string | null {
+  return (
+    DOCUMENT_MIME_LABELS[artifactMime(artifact)] ??
+    DOCUMENT_EXTENSIONS[artifactExtension(artifact.uri)] ??
+    null
+  );
+}
+
+/** Bu makinedeki mutlak bir yol mu (`/a/b.md`, `file:///a/b.md`, `C:\a\b.md`)? */
+function isAbsoluteLocalPath(uri: string): boolean {
+  if (/^file:/i.test(uri)) return true;
+  if (/^[A-Za-z]:[\\/]/.test(uri)) return true;
+  return uri.startsWith('/') && !uri.startsWith('//');
 }
 
 /** Same file whether written as a plain path or a `file:` URI (`file:///a%20b.mp4` → `/a b.mp4`). */
@@ -44,6 +95,9 @@ export function artifactDisplayName(uri: string, label?: string): string {
  * Yalnızca yapay zekânın kullanıcıya açıkça sunmak için yazdığı Markdown medya gömmelerini çıkarır:
  * - Görseller için yalnızca `![açıklama](yol)`
  * - Video / ses / PDF için açık Markdown bağlantısı `[ad](yol)` veya `![ad](yol)`
+ * - Belgeler (Markdown, metin, HTML, CSV, ofis) için mutlak yerel yola verilen açık bağlantı
+ *   `[ad](/mutlak/yol.md)`: ajanın teslim ettiği dosya. Göreli bağlantılar (kod açıklamalarındaki
+ *   `[README.md](README.md)`) ve web adresleri metin bağlantısı olarak kalır.
  * Backtick veya düz metin içinde rastgele geçen dosya yolları galeriye dökülmez.
  */
 export function artifactReferences(text: string): TranscriptArtifact[] {
@@ -57,6 +111,7 @@ export function artifactReferences(text: string): TranscriptArtifact[] {
     // düz `[dosya.png](...)` linkleri metin bağlantısı olarak kalır.
     if (kind === 'image' && !isImageSyntax) return;
     if (kind === 'file' && !isImageSyntax) return;
+    if (kind === 'document' && !isImageSyntax && !isAbsoluteLocalPath(uri)) return;
     const key = artifactPathKey(uri);
     if (seen.has(key)) return;
     seen.add(key);

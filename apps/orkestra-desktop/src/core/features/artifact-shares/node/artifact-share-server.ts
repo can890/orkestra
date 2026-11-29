@@ -97,6 +97,9 @@ function emptyResponse(res: ServerResponse, status: number, extra?: Record<strin
  * Artifact anlık görüntülerini yalnızca bellekten, belirteçli yollarla sunan HTTP sunucusu.
  * Hiç etkin paylaşım yokken port dinlenmez; son paylaşım bitince sunucu kapanır.
  */
+/** Paylaşım sunucusunun aynı anda kabul ettiği en fazla TCP bağlantısı. */
+const MAX_CONNECTIONS = 64;
+
 export class ArtifactShareServer {
   private readonly shares = new Map<string, Share>();
   private readonly sockets = new Set<Socket>();
@@ -228,6 +231,8 @@ export class ArtifactShareServer {
     });
     server.headersTimeout = 10_000;
     server.requestTimeout = 30_000;
+    // Yerel ağa açık port: bir bağlantı seli sürecin dosya tanıtıcılarını tüketemesin.
+    server.maxConnections = MAX_CONNECTIONS;
     try {
       await new Promise<void>((resolve, reject) => {
         server.once('error', reject);

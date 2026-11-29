@@ -316,12 +316,13 @@ public final class MiniWebSocket {
         try {
             byte[] payload = new byte[] {(byte) (code >>> 8), (byte) code};
             sendFrame(0x8, payload);
-        } catch (IOException ignored) {
-        }
-        closed = true;
-        try {
-            socket.close();
-        } catch (IOException ignored) {
+        } catch (IOException | RuntimeException ignored) {
+        } finally {
+            closed = true;
+            try {
+                socket.close();
+            } catch (IOException | RuntimeException ignored) {
+            }
         }
     }
 

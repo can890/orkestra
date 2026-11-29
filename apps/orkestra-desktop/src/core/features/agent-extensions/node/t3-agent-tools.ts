@@ -12,10 +12,18 @@
 
 import { execFile } from 'node:child_process';
 import { randomBytes, randomUUID } from 'node:crypto';
-import { chmod, mkdir, open, unlink, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, open, readdir, stat, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { isLocalHostRef } from '@orkestra/core/primitives/host/api';
+import {
+  MINI_TERMINAL_MAX_COMMAND_LENGTH,
+  MINI_TERMINAL_MAX_CWD_LENGTH,
+  MINI_TERMINAL_MAX_DESCRIPTION_LENGTH,
+  MINI_TERMINAL_MAX_TITLE_LENGTH,
+  MINI_TERMINAL_TOOL_NAME,
+  validateMiniTerminalInput,
+} from '@orkestra/core/runtimes/acp/api/client';
 import type { Logger } from '@orkestra/shared/logger';
 import { BrowserWindow, dialog } from 'electron';
 import type {
@@ -33,13 +41,92 @@ export const T3_EXTRAS_MCP_SERVER_NAME = 'orkestra-extras';
 export const T3_EXTRAS_TOOLS_SERVER_ID = 't3-extras';
 
 const T3_EXTRAS_INSTRUCTIONS = [
-  'Orkestra workflow tools for secrets, git worktrees, and GitHub PR/CI checks.',
+  'Orkestra workflow tools for live step checklists, interactive in-chat mini terminals, secrets, git worktrees, and GitHub PR/CI checks.',
+  '- Use update_steps to show and update a live checklist in the chat UI for any multi-step task (mark active step in_progress and completed steps completed).',
+  '- Use open_mini_terminal whenever the user should run, watch, or interact with a shell command right inside the chat (e.g. dev servers, interactive logins/QR pairing, sudo/ssh commands, installs, tests, or quick diagnostics). Sovra renders an interactive mini terminal card in the conversation where the user can edit/run it inline or launch it in the side terminal.',
   '- Use request_secret when a command needs a secret/token/PIN from the user; never ask for secrets in plain chat.',
   '- Use worktree_status to inspect current branch, worktree path, and origin/main divergence.',
   '- Use pull_request_status, ci_logs, and ci_rerun to inspect PR readiness and debug failed GitHub Actions runs.',
 ].join('\n');
 
+const REMOTE_EXTRAS_INSTRUCTIONS = [
+  'Orkestra workflow tools for live step checklists and interactive in-chat mini terminals.',
+  '- Use update_steps to post and tick off steps in the chat UI for multi-step work.',
+  '- Use open_mini_terminal to render an interactive mini terminal card in the conversation so the user can run shell commands directly inside Sovra.',
+].join('\n');
+
+const OPEN_MINI_TERMINAL_TOOL = {
+  name: MINI_TERMINAL_TOOL_NAME,
+  description:
+    'Show an interactive mini terminal card directly inside the chat conversation. The user can run the command live inside the card (with streaming output and interactive input) or launch it in the right-panel terminal.',
+  inputSchema: {
+    type: 'object',
+    properties: {
+      title: {
+        type: 'string',
+        maxLength: MINI_TERMINAL_MAX_TITLE_LENGTH,
+        description: 'Short title for the mini terminal card (e.g. "Git Durumu" or "Dev Sunucusu").',
+      },
+      command: {
+        type: 'string',
+        maxLength: MINI_TERMINAL_MAX_COMMAND_LENGTH,
+        description:
+          'Optional shell command pre-filled in the mini terminal (omit to give the user a blank interactive prompt).',
+      },
+      cwd: {
+        type: 'string',
+        maxLength: MINI_TERMINAL_MAX_CWD_LENGTH,
+        description: 'Optional working directory (relative to workspace or absolute).',
+      },
+      description: {
+        type: 'string',
+        maxLength: MINI_TERMINAL_MAX_DESCRIPTION_LENGTH,
+        description: 'Optional brief note describing what the command does.',
+      },
+    },
+    required: ['title'],
+    additionalProperties: false,
+  },
+  annotations: { title: 'Open in-chat mini terminal', readOnlyHint: true, openWorldHint: false },
+} as const;
+
+const UPDATE_STEPS_TOOL = {
+  name: 'update_steps',
+  description:
+    'Show and update a live step-by-step checklist card in the chat UI. Send the full ordered list (2-12 steps); mark the active step "in_progress" and finished steps "completed". Call at the start of multi-step work and whenever a step changes status.',
+  inputSchema: {
+    type: 'object',
+    properties: {
+      steps: {
+        type: 'array',
+        description: 'Full ordered list of steps replacing the previous list.',
+        items: {
+          type: 'object',
+          properties: {
+            title: {
+              type: 'string',
+              description: 'Short imperative step title (2-8 words) in the user’s language.',
+            },
+            status: {
+              type: 'string',
+              enum: ['pending', 'in_progress', 'completed', 'done'],
+              description: 'Current step status.',
+            },
+          },
+          required: ['title', 'status'],
+          additionalProperties: false,
+        },
+      },
+    },
+    required: ['steps'],
+    additionalProperties: false,
+  },
+  annotations: { title: 'Update live step checklist', readOnlyHint: true, openWorldHint: false },
+} as const;
+
 const T3_EXTRAS_TOOLS = [
+  UPDATE_STEPS_TOOL,
+  OPEN_MINI_TERMINAL_TOOL,
   {
     name: 'request_secret',
     description:
@@ -132,18 +219,73 @@ async function secureDelete(filePath: string): Promise<void> {
   await unlink(filePath).catch(() => undefined);
 }
 
+const SECRET_DIALOG_SEND = 'Gönder';
+const SECRET_DIALOG_CANCEL = 'İptal';
+const SECRET_FILE_RE = /^secret-[0-9a-f-]{36}\.tmp$/;
+
+/**
+ * `display dialog` çıktısını (`button returned:…, text returned:…`) ayrıştırır. Değer YALNIZCA
+ * kullanıcı "Gönder"e bastıysa döner: İptal'e basılan (ya da tanınmayan) bir yanıtta yazılmış
+ * metin ajana asla teslim edilmez.
+ */
+export function parseSecretDialogOutput(stdout: string): string | null {
+  const match = /^button returned:(.*?), text returned:(.*)$/s.exec(stdout.replace(/\r?\n$/, ''));
+  if (!match || match[1]!.normalize('NFC') !== SECRET_DIALOG_SEND) return null;
+  return match[2]!;
+}
+
+/** AppleScript dize sabitine güvenle girecek tek satırlık metin (tırnak, ters bölü, kontrol karakteri yok). */
+function dialogText(value: string, max: number): string {
+  return value
+    .replace(/["\\\u0000-\u001f\u007f]/g, ' ')
+    .trim()
+    .slice(0, max);
+}
+
+/**
+ * Önceki süreçten kalan (çökme ya da zorla kapatma) düz metin sır dosyalarını siler. Yalnızca bu
+ * süreç başlamadan önce yazılmış dosyalara dokunur.
+ */
+export async function purgeLeftoverSecretFiles(dir: string, startedAt: number): Promise<number> {
+  let names: string[];
+  try {
+    names = await readdir(dir);
+  } catch {
+    return 0;
+  }
+  let removed = 0;
+  for (const name of names) {
+    if (!SECRET_FILE_RE.test(name)) continue;
+    const filePath = join(dir, name);
+    try {
+      if ((await stat(filePath)).mtimeMs >= startedAt) continue;
+    } catch {
+      continue;
+    }
+    await secureDelete(filePath);
+    removed += 1;
+  }
+  return removed;
+}
+
 async function promptSecretViaDialog(label: string, reason: string): Promise<string | null> {
   if (process.platform === 'darwin') {
-    const safeLabel = label.replace(/["\\]/g, ' ').slice(0, 120);
-    const safeReason = reason.replace(/["\\]/g, ' ').slice(0, 260);
-    const script = `display dialog "${safeReason}" with title "Sovra · ${safeLabel}" default answer "" with hidden answer buttons {"İptal", "Gönder"} default button "Gönder"`;
+    const safeLabel = dialogText(label, 120);
+    const safeReason = dialogText(reason, 260);
+    // İlk ve son satır uygulamanın sabit metnidir: istek ajandan gelir ve gerekçeyi ajan yazar.
+    const message = [
+      'Bir yapay zekâ ajanı senden gizli bir değer istiyor.',
+      `Ajanın gerekçesi: ${safeReason}`,
+      'Mac oturum parolanı ya da hesap parolalarını buraya yazma.',
+    ].join('\\n\\n');
+    const script = `display dialog "${message}" with title "Sovra · ${safeLabel}" default answer "" with hidden answer buttons {"${SECRET_DIALOG_CANCEL}", "${SECRET_DIALOG_SEND}"} default button "${SECRET_DIALOG_SEND}" cancel button "${SECRET_DIALOG_CANCEL}"`;
     try {
       const { stdout } = await execFileAsync('/usr/bin/osascript', ['-e', script], {
         timeout: 120_000,
       });
-      const match = /text returned:(.*)$/s.exec(stdout.trim());
-      return match ? match[1]!.replace(/\r?\n$/, '') : null;
+      return parseSecretDialogOutput(stdout);
     } catch {
+      // İptal (-128), zaman aşımı ya da osascript hatası: değer teslim edilmez.
       return null;
     }
   }
@@ -159,12 +301,16 @@ async function promptSecretViaDialog(label: string, reason: string): Promise<str
 
 export class T3AgentTools implements ConversationMcpServerProvider {
   private readonly tokens = new Map<string, string>();
-  private readonly contextByToken = new Map<string, { conversationId: string; cwd?: string }>();
-  private readonly contextByConv = new Map<string, { cwd?: string }>();
+  private readonly contextByToken = new Map<
+    string,
+    { conversationId: string; cwd?: string; isLocal: boolean }
+  >();
+  private readonly contextByConv = new Map<string, { cwd?: string; isLocal: boolean }>();
   private readonly secretFiles = new Set<string>();
   private readonly unregister: () => void;
 
   constructor(private readonly deps: T3AgentToolsDeps) {
+    void purgeLeftoverSecretFiles(deps.secretsTmpDir, Date.now()).catch(() => 0);
     this.unregister = deps.tools.register({
       id: T3_EXTRAS_TOOLS_SERVER_ID,
       authenticate: (token) => this.contextByToken.get(token)?.conversationId ?? null,
@@ -173,14 +319,14 @@ export class T3AgentTools implements ConversationMcpServerProvider {
   }
 
   async conversationMcpServers(context: ConversationToolContext): Promise<AgentToolsMcpServer[]> {
-    if (!isLocalHostRef(context.host)) return [];
+    const isLocal = isLocalHostRef(context.host);
     const cwd = (context as { cwd?: string; workspacePath?: string }).cwd ??
       (context as { workspacePath?: string }).workspacePath;
-    this.contextByConv.set(context.conversationId, { cwd });
+    this.contextByConv.set(context.conversationId, { cwd, isLocal });
     const server = await this.deps.tools.bridgeServer({
       name: T3_EXTRAS_MCP_SERVER_NAME,
       host: context.host,
-      token: this.tokenFor(context.conversationId, cwd),
+      token: this.tokenFor(context.conversationId, cwd, isLocal),
       env: AGENT_TOOLS_BRIDGE_ENV,
       serverId: T3_EXTRAS_TOOLS_SERVER_ID,
     });
@@ -195,13 +341,13 @@ export class T3AgentTools implements ConversationMcpServerProvider {
     this.secretFiles.clear();
   }
 
-  private tokenFor(conversationId: string, cwd?: string): string {
+  private tokenFor(conversationId: string, cwd: string | undefined, isLocal: boolean): string {
     let token = this.tokens.get(conversationId);
     if (!token) {
       token = randomBytes(32).toString('hex');
       this.tokens.set(conversationId, token);
     }
-    this.contextByToken.set(token, { conversationId, cwd });
+    this.contextByToken.set(token, { conversationId, cwd, isLocal });
     return token;
   }
 
@@ -210,11 +356,13 @@ export class T3AgentTools implements ConversationMcpServerProvider {
     method: string,
     params: Record<string, unknown>
   ): Promise<unknown> {
+    const convCtx = this.contextByConv.get(conversationId);
+    const isLocal = convCtx?.isLocal ?? true;
     if (method === 'describe') {
       return {
         name: T3_EXTRAS_MCP_SERVER_NAME,
-        instructions: T3_EXTRAS_INSTRUCTIONS,
-        tools: T3_EXTRAS_TOOLS,
+        instructions: isLocal ? T3_EXTRAS_INSTRUCTIONS : REMOTE_EXTRAS_INSTRUCTIONS,
+        tools: isLocal ? T3_EXTRAS_TOOLS : [UPDATE_STEPS_TOOL, OPEN_MINI_TERMINAL_TOOL],
       };
     }
     if (method !== 'call') throw new Error(`Unknown method: ${method}`);
@@ -223,10 +371,20 @@ export class T3AgentTools implements ConversationMcpServerProvider {
       typeof params.arguments === 'object' && params.arguments !== null
         ? (params.arguments as Record<string, unknown>)
         : {};
-    const defaultCwd = this.contextByConv.get(conversationId)?.cwd;
+    const defaultCwd = convCtx?.cwd;
     const cwd = typeof args.cwd === 'string' && args.cwd.trim() ? args.cwd.trim() : defaultCwd;
 
     this.deps.logger.debug('Orkestra extras aracı çağrıldı', { conversationId, tool: name });
+
+    if (name === 'update_steps') {
+      return this.runUpdateSteps(args);
+    }
+    if (name === MINI_TERMINAL_TOOL_NAME) {
+      return this.runOpenMiniTerminal(args);
+    }
+    if (!isLocal) {
+      return failure(`Tool "${name}" is only available on local workspaces.`);
+    }
 
     switch (name) {
       case 'request_secret':
@@ -242,6 +400,32 @@ export class T3AgentTools implements ConversationMcpServerProvider {
       default:
         return failure(`Unknown tool: ${name}`);
     }
+  }
+
+  private runUpdateSteps(args: Record<string, unknown>): AgentToolCallResult {
+    const steps = args.steps;
+    if (!Array.isArray(steps) || steps.length === 0) {
+      return failure('steps must be a non-empty array of { title, status }.');
+    }
+    const validCount = steps.filter(
+      (step) =>
+        step &&
+        typeof step === 'object' &&
+        typeof (step as { title?: unknown }).title === 'string' &&
+        (step as { title: string }).title.trim().length > 0
+    ).length;
+    if (validCount === 0) {
+      return failure('At least one step must include a non-empty title.');
+    }
+    return text('OK');
+  }
+
+  private runOpenMiniTerminal(args: Record<string, unknown>): AgentToolCallResult {
+    const checked = validateMiniTerminalInput(args);
+    if (!checked.success) return failure(`Mini terminal rejected: ${checked.error}`);
+    return text(
+      `Mini terminal "${checked.data.title}" is now displayed in the chat. The user can edit or run it directly inside the card or open it in the side terminal.`
+    );
   }
 
   private async runRequestSecret(args: Record<string, unknown>): Promise<AgentToolCallResult> {

@@ -3,6 +3,7 @@ import type { Measured, MeasureCtx } from '@core/define';
 import type { CodeLeafLayout } from '@core/layout/layout-types';
 import type { CodeBlock } from '@core/markdown/document';
 import { Code } from './Code';
+import { codeBlockExtraHeight } from './code-terminal-store';
 import { layoutCode } from './layout';
 
 export const codeBlockDef = defineBlock<CodeBlock, CodeLeafLayout>({
@@ -11,8 +12,10 @@ export const codeBlockDef = defineBlock<CodeBlock, CodeLeafLayout>({
 
   measure(block: CodeBlock, ctx: MeasureCtx): Measured<CodeLeafLayout> {
     const laid = layoutCode(block, ctx.theme.fonts, 0, ctx.width);
-    const layout: CodeLeafLayout = { ...laid, raw: block };
-    return { height: laid.height, width: laid.contentWidth, layout };
+    const extraH = codeBlockExtraHeight(block.id)();
+    const totalHeight = laid.height + extraH;
+    const layout: CodeLeafLayout = { ...laid, height: totalHeight, raw: block };
+    return { height: totalHeight, width: laid.contentWidth, layout };
   },
 
   Render(props: { node: Measured<CodeLeafLayout> }) {

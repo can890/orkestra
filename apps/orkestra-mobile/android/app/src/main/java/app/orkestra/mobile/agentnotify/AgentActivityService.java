@@ -62,6 +62,8 @@ public final class AgentActivityService extends Service implements HostLink.List
     /** Bilgisayar başına bağlantı durumu (köprü bunu ayarlar ekranına verir). */
     static final Map<String, String> HOST_STATUS = new ConcurrentHashMap<>();
     static volatile boolean running = false;
+    /** Arka plan başlatma kısıtı yüzünden ertelenen servis başlatma isteği (ön plana dönünce denenir). */
+    private static volatile boolean pendingReload = false;
     /** Uygulama ön planda mı ve hangi sohbet açık (MainActivity / JS köprüsü yazar). */
     static volatile boolean appVisible = false;
     static volatile String visibleHostId = null;
@@ -104,13 +106,38 @@ public final class AgentActivityService extends Service implements HostLink.List
     };
 
     public static void reload(Context context) {
+        if (context == null) return;
         Intent intent = new Intent(context, AgentActivityService.class).setAction(ACTION_RELOAD);
-        ContextCompat.startForegroundService(context, intent);
+        try {
+            pendingReload = false;
+            ContextCompat.startForegroundService(context, intent);
+        } catch (RuntimeException error) {
+            // Android 12+ arka plandan ön plan servisi başlatma kısıtı (ForegroundServiceStartNotAllowedException):
+            // uygulamayı çökertmek yerine ön plana dönünce yeniden dene.
+            pendingReload = true;
+        }
+    }
+
+    /** Uygulama ön plana döndüğünde (MainActivity.onResume) ertelenen servis başlatmayı tamamlar. */
+    public static void retryPendingReloadIfNeeded(Context context) {
+        if (!pendingReload || context == null) return;
+        AgentNotifyStore store = new AgentNotifyStore(context);
+        if (!store.needsService() || store.loadHosts().isEmpty()) {
+            pendingReload = false;
+            return;
+        }
+        reload(context);
     }
 
     public static void stop(Context context) {
-        if (!running) return;
-        context.startService(new Intent(context, AgentActivityService.class).setAction(ACTION_STOP));
+        pendingReload = false;
+        if (!running || context == null) return;
+        try {
+            // Android 8+ arka plandan startService() çağrısı IllegalStateException fırlatır;
+            // stopService() ise her durumdan güvenle çağrılır ve onDestroy() temizliğini çalıştırır.
+            context.stopService(new Intent(context, AgentActivityService.class));
+        } catch (RuntimeException ignored) {
+        }
     }
 
     /**
@@ -150,35 +177,42 @@ public final class AgentActivityService extends Service implements HostLink.List
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         String action = intent != null ? intent.getAction() : null;
-        if (ACTION_STOP.equals(action)) {
-            shutdown();
-            return START_NOT_STICKY;
-        }
+        // startForegroundService() ile başlatılan serviste ACTION_STOP gelse bile önce
+        // startForeground() çağrılmazsa Android 5 sn sonra ForegroundServiceDidNotStartInTimeException
+        // fırlatarak uygulamayı öldürür.
         if (!inForeground && !enterForeground()) {
             shutdown();
             return START_NOT_STICKY;
         }
-        if (ACTION_PHONE_STOP.equals(action)) {
-            // Durdur: anahtarı kapat; bildirimler de kapalıysa servisin sır kopyasını sil (JS kapatınca
-            // da aynısı olur). Bağlantılar kapanmadan önce masaüstüne `hello {enabled:false}` gider.
-            store.savePhoneControlEnabled(false);
-            PhoneControl.lastAction = null;
-            if (!store.loadPrefs().enabled) store.saveHosts(new ArrayList<>());
-            refreshPhoneLinks();
-            return START_STICKY;
+        if (ACTION_STOP.equals(action)) {
+            shutdown();
+            return START_NOT_STICKY;
         }
-        if (ACTION_PHONE_REFRESH.equals(action)) {
-            refreshPhoneLinks();
-            return START_STICKY;
+        try {
+            if (ACTION_PHONE_STOP.equals(action)) {
+                // Durdur: anahtarı kapat; bildirimler de kapalıysa servisin sır kopyasını sil (JS kapatınca
+                // da aynısı olur). Bağlantılar kapanmadan önce masaüstüne `hello {enabled:false}` gider.
+                store.savePhoneControlEnabled(false);
+                PhoneControl.lastAction = null;
+                if (!store.loadPrefs().enabled) store.saveHosts(new ArrayList<>());
+                refreshPhoneLinks();
+                return START_STICKY;
+            }
+            if (ACTION_PHONE_REFRESH.equals(action)) {
+                refreshPhoneLinks();
+                return START_STICKY;
+            }
+            if (ACTION_HIDE_CARD.equals(action)) {
+                dismissedSignature = book.summary(System.currentTimeMillis()).signature;
+                store.saveDismissedSignature(dismissedSignature);
+                lastPostedKey = "";
+                updateOngoing();
+                return START_STICKY;
+            }
+            reloadConfiguration();
+        } catch (RuntimeException error) {
+            // Beklenmeyen yapılandırma/bildirim hatası servisi veya uygulamayı çökertmesin.
         }
-        if (ACTION_HIDE_CARD.equals(action)) {
-            dismissedSignature = book.summary(System.currentTimeMillis()).signature;
-            store.saveDismissedSignature(dismissedSignature);
-            lastPostedKey = "";
-            updateOngoing();
-            return START_STICKY;
-        }
-        reloadConfiguration();
         return START_STICKY;
     }
 
@@ -265,11 +299,17 @@ public final class AgentActivityService extends Service implements HostLink.List
         HOST_STATUS.clear();
         PhoneControl.HOST_STATE.clear();
         PhoneControl.lastAction = null;
-        NotificationManagerCompat.from(this).cancel(PHONE_ID);
+        try {
+            NotificationManagerCompat.from(this).cancel(PHONE_ID);
+        } catch (RuntimeException ignored) {
+        }
         lastPhoneKey = "";
         running = false;
         if (inForeground) {
-            ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE);
+            try {
+                ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE);
+            } catch (RuntimeException ignored) {
+            }
             inForeground = false;
         }
         stopSelf();
@@ -279,12 +319,18 @@ public final class AgentActivityService extends Service implements HostLink.List
     public void onDestroy() {
         for (HostLink link : links.values()) link.stop();
         links.clear();
+        HOST_STATUS.clear();
         PhoneControl.HOST_STATE.clear();
+        try {
+            NotificationManagerCompat.from(this).cancel(PHONE_ID);
+        } catch (RuntimeException ignored) {
+        }
         synchronized (this) {
             if (phoneExecutor != null) phoneExecutor.shutdown();
             phoneExecutor = null;
         }
         running = false;
+        inForeground = false;
         if (main != null) main.removeCallbacksAndMessages(null);
         unregisterNetworkCallback();
         super.onDestroy();
@@ -555,7 +601,10 @@ public final class AgentActivityService extends Service implements HostLink.List
     private void cancelPhoneNotification() {
         if (lastPhoneKey.isEmpty()) return;
         lastPhoneKey = "";
-        NotificationManagerCompat.from(this).cancel(PHONE_ID);
+        try {
+            NotificationManagerCompat.from(this).cancel(PHONE_ID);
+        } catch (RuntimeException ignored) {
+        }
     }
 
     private String phoneNotificationKey() {
@@ -648,8 +697,11 @@ public final class AgentActivityService extends Service implements HostLink.List
 
     /** Uygulama bu sohbeti ön planda gösteriyor: varsa bekleyen uyarısını kaldır. */
     static void onConversationVisible(Context context, String hostId, String conversationId) {
-        if (hostId == null || conversationId == null) return;
-        NotificationManagerCompat.from(context)
-                .cancel(ActivityBook.alertNotificationId(hostId, conversationId));
+        if (context == null || hostId == null || conversationId == null) return;
+        try {
+            NotificationManagerCompat.from(context)
+                    .cancel(ActivityBook.alertNotificationId(hostId, conversationId));
+        } catch (RuntimeException ignored) {
+        }
     }
 }

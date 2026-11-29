@@ -278,6 +278,12 @@ export interface ChatComposerProps {
    * When absent, submit attempts while working are silently ignored.
    */
   onSubmitWhileWorking?: (text: string) => void;
+  /**
+   * What `onSubmitWhileWorking` does with the message: `steer` slips it into the running turn
+   * without stopping it, `queue` holds it until the turn ends (default). Only changes the
+   * working-state placeholder and send-button label.
+   */
+  workingSubmitMode?: 'steer' | 'queue';
   onStop?: () => void;
   onAttach?: () => void;
   /**
@@ -722,6 +728,7 @@ export function ChatComposer({
   onInputChange,
   onMentionInsert,
   onSubmitWhileWorking,
+  workingSubmitMode = 'queue',
   onStop,
   onAttach,
   toolbarAccessory,
@@ -980,7 +987,9 @@ export function ChatComposer({
   const resolvedPlaceholder = disabled
     ? 'Oturum kapandı'
     : isWorking
-      ? 'Sıraya almak için Enter tuşuna basın'
+      ? workingSubmitMode === 'steer'
+        ? 'Yazın; Enter ile işi durdurmadan araya girer'
+        : 'Sıraya almak için Enter tuşuna basın'
       : (placeholder ?? 'Komutlar için / yazın, @ ile dosya ekleyin');
   const hasMetaLeft = mcpServers.length > 0 || Boolean(toolbarAccessory);
   const hasAgentSelector =
@@ -1261,7 +1270,13 @@ export function ChatComposer({
                   )}
                   onClick={() => handleSubmit(editorRef.current?.getText() ?? '')}
                   disabled={disabled || (!isWorking && !canSubmit)}
-                  aria-label={isWorking ? 'Mesajı sıraya ekle' : 'Mesaj gönder'}
+                  aria-label={
+                    isWorking
+                      ? workingSubmitMode === 'steer'
+                        ? 'Mesajı çalışan işe ekle'
+                        : 'Mesajı sıraya ekle'
+                      : 'Mesaj gönder'
+                  }
                 >
                   <ArrowUp />
                 </Button>

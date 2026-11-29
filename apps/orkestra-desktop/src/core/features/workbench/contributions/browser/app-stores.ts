@@ -1,8 +1,10 @@
+import { toast } from '@orkestra/ui/react/primitives';
 import { comparer, reaction } from 'mobx';
 import { getConversationsClient } from '@core/features/conversations/api/browser/client';
 import { asAvailableProject } from '@core/features/projects/api/browser/stores/project-selectors';
 import { projectManagerStoreToken } from '@core/features/projects/contributions/app-store-tokens';
 import { taskManagerStoreToken } from '@core/features/tasks/contributions/browser/project-store-tokens';
+import { taskViewDef } from '@core/features/tasks/contributions/views';
 import { SidebarNavigationController } from '@core/features/workbench/browser/sidebar/sidebar-navigation';
 import { SidebarStore } from '@core/features/workbench/browser/sidebar/sidebar-store';
 import { log } from '@core/primitives/logging/browser/logger';
@@ -86,9 +88,27 @@ export const workbenchAppStoreContributions: readonly AppScopedStoreContribution
           }
         })
         .catch((error) => log.warn('Sidebar conversation event subscription failed', error));
+      const unsubscribeSnoozeExpired = sidebar.onSnoozeExpired((entries) => {
+        const projects = getAppStores().get(projectManagerStoreToken);
+        const navigation = getAppStores().get(navigationStoreToken);
+        for (const { projectId, taskId } of entries) {
+          const project = asAvailableProject(projects.projects.get(projectId));
+          const task = project?.get(taskManagerStoreToken).tasks.get(taskId);
+          if (!task) continue;
+          toast('Ertelenen sohbet geri döndü', {
+            description: task.data.name || 'Sohbet',
+            duration: 8_000,
+            action: {
+              label: 'Aç',
+              onClick: () => navigation.navigate(taskViewDef({ projectId, taskId })),
+            },
+          });
+        }
+      });
       sidebarSubscriptions.set(sidebar, () => {
         disposed = true;
         unsubscribe?.();
+        unsubscribeSnoozeExpired();
         stopProjectSync?.();
         loading.clear();
       });

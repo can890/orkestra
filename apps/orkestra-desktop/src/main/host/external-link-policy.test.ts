@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { isInternalAppUrl } from './external-link-policy';
+import { isInternalAppUrl, windowOpenDecision } from './external-link-policy';
 
 const DEV_RENDERER_URL = 'http://localhost:5173';
 const PACKAGED_RENDERER_URL = 'app://orkestra/index.html';
@@ -40,5 +40,30 @@ describe('isInternalAppUrl', () => {
   it('rejects unparsable URLs', () => {
     expect(isInternalAppUrl('not a url', PACKAGED_RENDERER_URL)).toBe(false);
     expect(isInternalAppUrl('', PACKAGED_RENDERER_URL)).toBe(false);
+  });
+});
+
+describe('windowOpenDecision', () => {
+  it('sends web links to the external-link flow', () => {
+    expect(windowOpenDecision('https://github.com/x', PACKAGED_RENDERER_URL)).toBe('external');
+    expect(windowOpenDecision('http://localhost:3000/', PACKAGED_RENDERER_URL)).toBe('external');
+    expect(windowOpenDecision('HTTPS://example.com', DEV_RENDERER_URL)).toBe('external');
+  });
+
+  it('never lets anything open a new Electron window', () => {
+    for (const url of [
+      'about:blank',
+      '',
+      'blob:app://orkestra/1f0c',
+      'data:text/html,<script>1</script>',
+      'file:///etc/passwd',
+      'javascript:alert(1)',
+      'app://orkestra/index.html',
+      'orkestra-media://token/x.mp4',
+    ]) {
+      expect(windowOpenDecision(url, PACKAGED_RENDERER_URL), url).toBe('deny');
+    }
+    // Geliştirme sunucusunun kendi kökeni de yeni pencerede açılmaz.
+    expect(windowOpenDecision('http://localhost:5173/', DEV_RENDERER_URL)).toBe('deny');
   });
 });

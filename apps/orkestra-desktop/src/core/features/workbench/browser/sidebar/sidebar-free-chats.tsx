@@ -11,11 +11,11 @@ import {
 } from 'lucide-react';
 import { observer } from 'mobx-react-lite';
 import { useState } from 'react';
+import { openCreatedTask } from '@core/features/board/api/browser/board-actions';
 import { nextDefaultConversationTitle } from '@core/features/conversations/api/browser/conversation-title-utils';
 import { resolveQuickConversationAgent } from '@core/features/conversations/api/browser/quick-conversation';
 import { getProjectManagerStore } from '@core/features/projects/api/browser/stores/project-selectors';
 import { getTaskManagerStore } from '@core/features/tasks/api/browser/task-state/task-selectors';
-import { taskViewDef } from '@core/features/tasks/contributions/views';
 import { getSidebarStore } from '@core/features/workbench/contributions/browser/app-stores';
 import { log } from '@core/primitives/logging/browser/logger';
 import { useNavigate } from '@core/primitives/navigation/browser/navigation-hooks';
@@ -72,7 +72,7 @@ export const SidebarNewChatButton = observer(function SidebarNewChatButton() {
           },
         },
       });
-      navigate(taskViewDef({ projectId: project.id, taskId }));
+      openCreatedTask({ projectId: project.id, taskId }, navigate);
       void createdPromise.catch((error: unknown) => {
         log.error('Serbest sohbet başlatılamadı', error);
         toast.error('Sohbet başlatılamadı', {

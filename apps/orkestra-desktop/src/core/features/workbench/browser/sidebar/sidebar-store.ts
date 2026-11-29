@@ -35,7 +35,7 @@ export const SIDEBAR_SECTION_DEFAULT_OPEN: Readonly<Record<SidebarSectionId, boo
   freeChats: true,
   externalSessions: true,
   settled: false,
-  snoozed: false,
+  snoozed: true,
   waiting: true,
 };
 
@@ -155,6 +155,7 @@ export class SidebarStore {
   private _handle: MementoHandle<WorkbenchSidebarState> | undefined;
   private _fallbackState: WorkbenchSidebarState = workbenchSidebarMemento.default;
   private stopSnoozeTimer: (() => void) | undefined;
+  private readonly _snoozeExpiredListeners = new Set<(entries: TaskEntry[]) => void>();
   private readonly attention = observable.map<string, WaitingEntry>();
   private readonly _revealedProjectIds = observable.set<string>();
   private readonly _showAllTasksProjectIds = observable.set<string>();
@@ -173,6 +174,7 @@ export class SidebarStore {
       | '_handle'
       | '_revealedProjectIds'
       | '_showAllTasksProjectIds'
+      | '_snoozeExpiredListeners'
       | 'stopSnoozeTimer'
       | 'projectManager'
       | 'orderedFreeChatTasks'
@@ -183,6 +185,7 @@ export class SidebarStore {
       _handle: observable.ref,
       _revealedProjectIds: false,
       _showAllTasksProjectIds: false,
+      _snoozeExpiredListeners: false,
       projectManager: false,
       stopSnoozeTimer: false,
       expandedProjectIds: computed.struct,
@@ -263,15 +266,32 @@ export class SidebarStore {
       );
     };
     const stop = reaction(() => this.nextSnoozeDeadline, schedule, { fireImmediately: true });
+    const checkExpired = () => this.expireSnoozes();
+    const hasDom = typeof window !== 'undefined' && typeof document !== 'undefined';
+    if (hasDom) {
+      window.addEventListener('focus', checkExpired);
+      document.addEventListener('visibilitychange', checkExpired);
+    }
     this.stopSnoozeTimer = () => {
       stop();
       clearTimeout(timer);
+      if (hasDom) {
+        window.removeEventListener('focus', checkExpired);
+        document.removeEventListener('visibilitychange', checkExpired);
+      }
     };
     this.expireSnoozes();
   }
 
   dispose(): void {
     this.stopSnoozeTimer?.();
+  }
+
+  onSnoozeExpired(listener: (entries: TaskEntry[]) => void): () => void {
+    this._snoozeExpiredListeners.add(listener);
+    return () => {
+      this._snoozeExpiredListeners.delete(listener);
+    };
   }
 
   isSnoozed(taskId: string): boolean {
@@ -283,8 +303,10 @@ export class SidebarStore {
     if (!Number.isSafeInteger(until) || until <= since) return;
     this.updateState((current) => ({
       ...current,
+      sectionOpen: { ...current.sectionOpen, snoozed: true },
       snoozedTasks: { ...current.snoozedTasks, [taskId]: { projectId, since, until } },
     }));
+    void this._handle?.flush().catch(() => {});
   }
 
   restoreSnoozedTask(taskId: string): void {
@@ -294,6 +316,7 @@ export class SidebarStore {
       delete snoozedTasks[taskId];
       return { ...current, snoozedTasks };
     });
+    void this._handle?.flush().catch(() => {});
   }
 
   handleConversationEvent(event: ConversationEvent): void {
@@ -353,12 +376,29 @@ export class SidebarStore {
 
   private expireSnoozes(now = Date.now()): void {
     if (this.nextSnoozeDeadline === undefined || this.nextSnoozeDeadline > now) return;
+    const expired: TaskEntry[] = [];
+    for (const [taskId, snooze] of Object.entries(this.state.snoozedTasks ?? {})) {
+      if (snooze.until <= now) {
+        expired.push({ projectId: snooze.projectId, taskId });
+      }
+    }
     this.updateState((current) => ({
       ...current,
       snoozedTasks: Object.fromEntries(
         Object.entries(current.snoozedTasks ?? {}).filter(([, snooze]) => snooze.until > now)
       ),
     }));
+    void this._handle?.flush().catch(() => {});
+    for (const entry of expired) {
+      if (!isFreeChatProjectId(entry.projectId)) {
+        this.revealProject(entry.projectId);
+      }
+    }
+    if (expired.length > 0) {
+      for (const listener of this._snoozeExpiredListeners) {
+        listener(expired);
+      }
+    }
   }
 
   get snoozedEntries(): (TaskEntry & { until: number })[] {

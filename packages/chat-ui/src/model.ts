@@ -337,8 +337,12 @@ export type ChatPlan = {
   kind: 'plan';
   id: string;
   entries: ChatPlanEntry[];
+  /** The owning turn has closed; its last reported step is historical. */
+  turnEnded?: boolean;
   /** True while tasks are still being appended (drives preview auto-scroll + shimmer). */
   streaming?: boolean;
+  /** Pano gibi dar yüzeylerde tek satırlık açılır-kapanır kompakt görünüm kullanılır. */
+  compact?: boolean;
 };
 
 export type WorkingItem = {

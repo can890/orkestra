@@ -1,6 +1,7 @@
 import { createEmitter, type Unsubscribe } from '@orkestra/shared';
 import { makeAutoObservable, observable } from 'mobx';
 import type { JsonObject, JsonValue } from '@core/primitives/json/api';
+import { log } from '@core/primitives/logging/browser/logger';
 import type { MementoHandle } from '@core/primitives/mementos/browser';
 import { modalStore } from '@core/primitives/modals/react/modal-store';
 import type { Subject } from '@core/primitives/subjects/api';
@@ -299,7 +300,17 @@ export class NavigationStore implements NavigationParticipantHost {
     this._currentRef = ref;
     this._lastRefByViewId.set(ref.viewId, ref);
     this.onDidNavigate.emit({ from, to: ref, kind, source });
-    if (kind !== 'refinement') modalStore.dismissAll('navigation');
+    if (kind !== 'refinement') {
+      if (modalStore.stack.some((entry) => entry.id === 'deleteTaskModal' && !entry.closing)) {
+        log.warn('[delete-trace] navigation.dismissAllDeleteModal', {
+          from: from.viewId,
+          to: ref.viewId,
+          kind,
+          source,
+        });
+      }
+      modalStore.dismissAll('navigation');
+    }
   }
 
   private entryFor(ref: ViewRef, location?: JsonValue): HistoryEntry {

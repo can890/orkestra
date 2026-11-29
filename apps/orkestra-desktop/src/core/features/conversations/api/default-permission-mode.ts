@@ -41,6 +41,48 @@ export function permissionModeLabel(mode: DefaultPermissionMode): string {
   );
 }
 
+const YOLO_BYPASS_PROVIDERS = new Set([
+  'kimi',
+  'hermes',
+  'cline',
+  'muse',
+  'rovo',
+  'commandcode',
+  'letta',
+  'qoder',
+]);
+
+const VALID_DEFAULT_PERMISSION_MODES = new Set<DefaultPermissionMode>([
+  'default',
+  'acceptEdits',
+  'plan',
+  'auto',
+  'bypass',
+]);
+
+/**
+ * `app_settings.tasks` kaydından etkin varsayılan izin kipini hesaplar.
+ * Eski `autoApproveByDefault: true` ayarı açıkça başka bir kip seçilmediyse `bypass` olarak yorumlanır.
+ */
+export function resolveEffectiveDefaultPermissionMode(
+  tasksSetting:
+    | {
+        autoApproveByDefault?: unknown;
+        defaultPermissionMode?: unknown;
+      }
+    | null
+    | undefined
+): DefaultPermissionMode {
+  const rawMode =
+    typeof tasksSetting?.defaultPermissionMode === 'string' &&
+    VALID_DEFAULT_PERMISSION_MODES.has(tasksSetting.defaultPermissionMode as DefaultPermissionMode)
+      ? (tasksSetting.defaultPermissionMode as DefaultPermissionMode)
+      : undefined;
+  if (rawMode !== undefined) return rawMode;
+  if (tasksSetting?.autoApproveByDefault === true) return 'bypass';
+  return 'default';
+}
+
 /**
  * Seçilen genel varsayılan izin modunu ilgili yapay zeka sağlayıcısının ACP `modeId` ve `autoApprove`
  * parametrelerine dönüştürür.
@@ -64,7 +106,7 @@ export function resolveDefaultPermissionForProvider(
       return {
         autoApprove: false,
         modeId:
-          providerId === 'claude'
+          providerId === 'claude' || providerId === 'glm'
             ? 'acceptEdits'
             : providerId === 'grok'
               ? 'always-approve'
@@ -84,7 +126,7 @@ export function resolveDefaultPermissionForProvider(
       return {
         autoApprove: true,
         modeId:
-          providerId === 'claude'
+          providerId === 'claude' || providerId === 'glm'
             ? 'bypassPermissions'
             : providerId === 'antigravity'
               ? 'auto'
@@ -92,7 +134,11 @@ export function resolveDefaultPermissionForProvider(
                 ? 'always-approve'
                 : providerId === 'codex'
                   ? 'full-access'
-                  : 'bypassPermissions',
+                  : YOLO_BYPASS_PROVIDERS.has(providerId)
+                    ? 'yolo'
+                    : providerId === 'opencode'
+                      ? undefined
+                      : 'bypassPermissions',
       };
   }
 }

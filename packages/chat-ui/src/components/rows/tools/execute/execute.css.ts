@@ -27,6 +27,35 @@ export const executeHeaderCommand = style({
   fontFamily: vars.typeCodeFontFamily,
 });
 
+export const executeHeaderActions = style({
+  display: 'inline-flex',
+  alignItems: 'center',
+  gap: '4px',
+  marginRight: '4px',
+});
+
+export const executeRunButton = style({
+  display: 'inline-flex',
+  alignItems: 'center',
+  justifyContent: 'center',
+  height: '20px',
+  width: '20px',
+  padding: 0,
+  borderRadius: '4px',
+  border: `1px solid ${vars.border}`,
+  background: 'transparent',
+  color: vars.fgMuted,
+  cursor: 'pointer',
+  userSelect: 'none',
+  transition: 'background-color 120ms ease, color 120ms ease',
+  selectors: {
+    '&:hover': {
+      background: vars.bg2,
+      color: vars.fg,
+    },
+  },
+});
+
 // ── Line ──────────────────────────────────────────────────────────────────────
 
 export const executeLine = style({

@@ -1,3 +1,4 @@
+import { useCommands } from '@components/contexts/CommandsContext';
 import { ROW_H } from '@components/engine/row-metrics';
 import { CollapsibleCard } from '@components/primitives/CollapsibleCard';
 import { IconTerminal } from '@components/primitives/icons';
@@ -10,7 +11,7 @@ import type { ChatExecute } from '@/model';
 import { ExecuteBody } from './Execute';
 import { executeHeaderTitle, executeShowsBody } from './execute-layout';
 import { executeLines, maxOutputLineWidth, type ExecuteDisplayLine } from './execute-lines';
-import { executeHeaderCommand } from './execute.css';
+import { executeHeaderActions, executeHeaderCommand, executeRunButton } from './execute.css';
 
 export { executeFromItem } from './execute.presenter';
 
@@ -139,12 +140,18 @@ function executeUnitH(item: ChatExecute, ctx: MeasureCtx, vars: ExecuteVars): nu
 }
 
 function ExecuteUnitRender(props: { data: ChatExecute; ctx: RenderCtx; vars: ExecuteVars }) {
+  const commands = useCommands();
   const mCtx = () => props.ctx.measureCtx?.();
   // Inverted semantics: stored "collapsed" bool = "expanded".
   const isExpanded = () => props.ctx.viewState.isCollapsed(props.data.id);
 
   const showBody = () => executeShowsBody(props.data, isExpanded());
   const title = createMemo(() => executeHeaderTitle(props.data));
+  const runnableCommand = () => props.data.command.trim();
+  const canRunInTerminal = () =>
+    Boolean(commands().miniTerminal) &&
+    runnableCommand().length > 0 &&
+    props.data.status !== 'running';
 
   const lines = createMemo(() => executeLines(props.data));
   const codeLineH = createMemo(() => mCtx()?.theme.fonts.code.lineHeight ?? 0);
@@ -185,6 +192,36 @@ function ExecuteUnitRender(props: { data: ChatExecute; ctx: RenderCtx; vars: Exe
         <span classList={{ [executeHeaderCommand]: title().mono }} title={title().text}>
           {title().text}
         </span>
+      }
+      headerRight={
+        <Show when={canRunInTerminal()}>
+          <span class={executeHeaderActions}>
+            <button
+              type="button"
+              class={executeRunButton}
+              title="Sağ paneldeki terminalde çalıştır"
+              aria-label="Sağ paneldeki terminalde çalıştır"
+              onClick={(e) => {
+                e.stopPropagation();
+                void commands().miniTerminal?.openInSidebarTerminal(runnableCommand());
+              }}
+            >
+              <svg
+                width="11"
+                height="11"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="2"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                aria-hidden="true"
+              >
+                <polygon points="6 4 20 12 6 20 6 4" />
+              </svg>
+            </button>
+          </span>
+        </Show>
       }
     >
       <Show when={showBody() && codeLineH() > 0}>

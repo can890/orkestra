@@ -1,7 +1,7 @@
 import { shell, type BrowserWindow } from 'electron';
 import { MEDIA_STREAM_SCHEME } from '@core/features/files/api/media-stream';
 import { desktopHostEvents } from '@core/features/workbench/node';
-import { isInternalAppUrl } from '@main/host/external-link-policy';
+import { isInternalAppUrl, windowOpenDecision } from '@main/host/external-link-policy';
 import { getMainWindow } from '@main/host/window';
 import { log } from '@main/lib/logger';
 
@@ -34,13 +34,13 @@ export function registerExternalLinkHandlers(win: BrowserWindow, rendererUrl: st
   const isMediaStreamUrl = (url: string) => url.startsWith(`${MEDIA_STREAM_SCHEME}:`);
 
   // Handle window.open and target="_blank"
+  // Never `allow`: a child window would inherit this window's privileged preload (see
+  // `windowOpenDecision`). Web links are handed to the external-link flow instead.
   wc.setWindowOpenHandler(({ url }) => {
-    if (isMediaStreamUrl(url)) return { action: 'deny' };
-    if (!isInternalAppUrl(url, rendererUrl) && /^https?:\/\//i.test(url)) {
+    if (!isMediaStreamUrl(url) && windowOpenDecision(url, rendererUrl) === 'external') {
       requestExternalLinkOpen(url);
-      return { action: 'deny' };
     }
-    return { action: 'allow' };
+    return { action: 'deny' };
   });
 
   // Intercept navigations that would leave the app

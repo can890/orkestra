@@ -86,9 +86,7 @@ export function createMainWindow(): BrowserWindow {
     mainWindow.setMenuBarVisibility(false);
   }
 
-  const rendererUrl = import.meta.env.DEV
-    ? process.env.ELECTRON_RENDERER_URL!
-    : `${APP_ORIGIN}/index.html`;
+  const rendererUrl = getRendererUrl();
 
   // Mikrofon ve pano izinlerini yalnızca ana pencere renderer kaynağına sınırla; webview sekmelerine açma.
   const allowedRendererPermissions = new Set([
@@ -216,9 +214,35 @@ export function focusAppFromNotification(): BrowserWindow | null {
   return showMainWindow();
 }
 
+/** URL the main window's renderer is loaded from (dev server in development, `app://` otherwise). */
+export function getRendererUrl(): string {
+  return import.meta.env.DEV ? process.env.ELECTRON_RENDERER_URL! : `${APP_ORIGIN}/index.html`;
+}
+
 let browserHumanInputRegistered = false;
+let foreignWebviewGuardRegistered = false;
+
+/**
+ * Only the main window may host `<webview>` tags (its own `will-attach-webview` handler validates
+ * and hardens each one). Any other web contents (a child window, a guest page, a preview) trying to
+ * attach one is refused: an unvalidated webview could load `file:` URLs, borrow the browser
+ * profile's signed-in session or name its own preload script.
+ */
+function registerForeignWebviewGuard(): void {
+  if (foreignWebviewGuardRegistered || typeof app?.on !== 'function') return;
+  foreignWebviewGuardRegistered = true;
+  app.on('web-contents-created', (_event, contents) => {
+    contents.on('will-attach-webview', (event) => {
+      const main = mainWindow && !mainWindow.isDestroyed() ? mainWindow.webContents : null;
+      if (main && contents.id === main.id) return;
+      event.preventDefault();
+      log.warn('Denied webview attachment outside the main window');
+    });
+  });
+}
 
 function registerBrowserWebviewHandlers(win: BrowserWindow): void {
+  registerForeignWebviewGuard();
   if (!browserHumanInputRegistered && typeof ipcMain?.on === 'function') {
     browserHumanInputRegistered = true;
     ipcMain.on('browser:human-input', (event) => {

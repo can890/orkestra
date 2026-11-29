@@ -36,12 +36,19 @@ export const promptSuggestionCommandSchema = z.object({
   failed: z.boolean().optional(),
 });
 
+export const promptSuggestionRecentTurnSchema = z.object({
+  user: z.string().max(400).optional(),
+  assistant: z.string().max(600).optional(),
+});
+export type PromptSuggestionRecentTurn = z.infer<typeof promptSuggestionRecentTurnSchema>;
+
 export const promptSuggestionTurnActivitySchema = z.object({
   outcome: z.enum(['done', 'cancelled', 'error', 'interrupted']).optional(),
   editedFiles: z.array(z.string().max(300)).max(30).optional(),
   readFilesCount: z.number().int().nonnegative().optional(),
   executedCommands: z.array(promptSuggestionCommandSchema).max(20).optional(),
   createdPlan: z.boolean().optional(),
+  pendingPlanSteps: z.array(z.string().max(200)).max(8).optional(),
   failedToolsCount: z.number().int().nonnegative().optional(),
 });
 export type PromptSuggestionTurnActivity = z.infer<typeof promptSuggestionTurnActivitySchema>;
@@ -81,6 +88,7 @@ export const textGenerationContract = defineContract({
     input: z.object({
       lastUserText: z.string().max(2000).optional(),
       lastAssistantText: z.string().max(8000),
+      recentTurns: z.array(promptSuggestionRecentTurnSchema).max(3).optional(),
       projectName: z.string().max(200).optional(),
       taskName: z.string().max(200).optional(),
       activity: promptSuggestionTurnActivitySchema.optional(),

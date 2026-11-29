@@ -1,7 +1,7 @@
 import { useCommands } from '@components/contexts/CommandsContext';
 import { GenericFileIcon } from '@components/primitives/icons';
 import { defineUnit } from '@core/units';
-import { artifactKind, safeArtifactUrl } from '@lib/artifact-references';
+import { artifactKind, documentTypeLabel, safeArtifactUrl } from '@lib/artifact-references';
 import type { TranscriptArtifact } from '@orkestra/core/runtimes/acp/api/client';
 import {
   For,
@@ -49,7 +49,9 @@ import {
   compactAction,
   fileList,
   fileName,
+  fileNameButton,
   filePillSection,
+  fileTypeLabel,
   galleryMediaImg,
   galleryMediaSection,
   groupRoot,
@@ -1019,15 +1021,39 @@ function FileItemView(props: { artifact: TranscriptArtifact; itemId: string }) {
     !safeArtifactUrl(props.artifact.uri) &&
     artifactKind(props.artifact) !== 'file';
 
+  const label = () =>
+    state.error() ? `${props.artifact.name} · ${state.error()}` : props.artifact.name;
+  // Belgenin adı, dosyayı sohbetin yanındaki bölmede (okunur önizlemeyle) açar.
+  const opensBeside = () =>
+    state.kind() === 'document' &&
+    !props.artifact.uri.startsWith('data:') &&
+    !!commands().onOpenFile;
+  const typeLabel = () => (state.kind() === 'document' ? documentTypeLabel(props.artifact) : null);
+
   return (
     <section class={filePillSection} aria-label={`Output: ${props.artifact.name}`}>
       <GenericFileIcon />
-      <span
-        class={fileName}
-        title={props.artifact.uri.startsWith('data:') ? undefined : props.artifact.uri}
+      <Show
+        when={opensBeside()}
+        fallback={
+          <span
+            class={fileName}
+            title={props.artifact.uri.startsWith('data:') ? undefined : props.artifact.uri}
+          >
+            {label()}
+          </span>
+        }
       >
-        {state.error() ? `${props.artifact.name} · ${state.error()}` : props.artifact.name}
-      </span>
+        <button
+          type="button"
+          class={fileNameButton}
+          title={`Yanda aç · ${props.artifact.uri}`}
+          onClick={() => openArtifactFile(commands, props.artifact, props.itemId)}
+        >
+          {label()}
+        </button>
+      </Show>
+      <Show when={typeLabel()}>{(text) => <span class={fileTypeLabel}>{text()}</span>}</Show>
       <Show when={state.kind() === 'pdf' && state.canResolve()}>
         <button type="button" class={compactAction} onClick={openPdf}>
           Önizle

@@ -415,14 +415,15 @@ const ActiveTaskTitlebar = observer(function ActiveTaskTitlebar({
               <Toggle
                 size="sm"
                 icon
-                pressed={taskView.isTerminalDrawerOpen}
-                onPressedChange={() => taskView.chrome.commands.toggleTerminalDrawer()}
+                pressed={taskView.isTerminalDrawerVisible}
+                aria-label="Terminali aç/kapat"
+                onPressedChange={() => void taskView.toggleTerminalDrawer()}
               >
                 <Terminal className="size-3.5" />
               </Toggle>
             </Tooltip.Trigger>
             <Tooltip.Content>
-              Toggle terminal{' '}
+              Terminali aç/kapat{' '}
               <BoundShortcut command="task.toggleTerminalDrawer" variant="keycaps" />
             </Tooltip.Content>
           </Tooltip.Root>

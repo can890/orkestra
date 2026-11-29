@@ -1,5 +1,6 @@
 import type { GitBranchRef } from '@orkestra/core/runtimes/git/api';
 import { toast } from '@orkestra/ui/react/primitives';
+import { openCreatedTask } from '@core/features/board/api/browser/board-actions';
 import { getConversationsClient } from '@core/features/conversations/api/browser/client';
 import { getConversationsForTask } from '@core/features/conversations/api/browser/conversation-selectors';
 import { nextDefaultConversationTitle } from '@core/features/conversations/api/browser/conversation-title-utils';
@@ -24,7 +25,6 @@ import {
   getTaskManagerStore,
   taskHostActionAvailability,
 } from '@core/features/tasks/api/browser/task-state/task-selectors';
-import { taskViewDef } from '@core/features/tasks/contributions/views';
 import type { BranchNamingMode, DefaultPermissionMode } from '@core/primitives/app-settings/api';
 import { log } from '@core/primitives/logging/browser/logger';
 import type { NavigateFnTyped } from '@core/primitives/navigation/browser/navigation-hooks';
@@ -254,7 +254,7 @@ export async function quickCreateTask(params: {
       }
       const reusable = findReusableEmptyQuickTask(candidates);
       if (reusable) {
-        navigate(taskViewDef({ projectId, taskId: reusable.id }));
+        openCreatedTask({ projectId, taskId: reusable.id }, navigate);
         return { taskId: reusable.id };
       }
     }
@@ -368,7 +368,8 @@ export async function quickCreateTask(params: {
       workspaceConfig,
     });
 
-    navigate(taskViewDef({ projectId, taskId }));
+    // Pano açıksa yeni sohbet Panodan çıkmadan dengeli biçimde yerleşir (ör. 3 → 2×2 ızgara).
+    openCreatedTask({ projectId, taskId }, navigate);
 
     if (initialConversation) {
       recordLastUsedAgent({

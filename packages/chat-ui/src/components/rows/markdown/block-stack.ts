@@ -12,17 +12,19 @@ import type {
 } from '@core/markdown/document';
 import { collapse } from '@core/spacing';
 import { BLOCK_REGISTRY } from './block-registry';
+import { codeBlockExtraHeight } from './code/code-terminal-store';
 
 // ── Per-block memo ────────────────────────────────────────────────────────────
 //
 // WeakMap keyed by Block object. Skips re-measures for unchanged blocks inside
-// streaming rows. Fingerprint includes measureEpoch, width, and collapsed state
-// so the cache is invalidated correctly on any relevant change.
+// streaming rows. Fingerprint includes measureEpoch, width, collapsed state,
+// and any inline mini-terminal extra height for shell code blocks.
 
 const blockMemo = new WeakMap<Block, { fingerprint: string; result: Measured<BlockLeafLayout> }>();
 
 export function measureBlockCached(block: Block, ctx: MeasureCtx): Measured<BlockLeafLayout> {
-  const fingerprint = `${ctx.measureEpoch ?? 0}|${ctx.width}|${ctx.isCollapsed(block.id)}`;
+  const extraH = block.kind === 'code' ? codeBlockExtraHeight(block.id)() : 0;
+  const fingerprint = `${ctx.measureEpoch ?? 0}|${ctx.width}|${ctx.isCollapsed(block.id)}|${extraH}`;
   const cached = blockMemo.get(block);
   if (cached?.fingerprint === fingerprint) return cached.result;
 

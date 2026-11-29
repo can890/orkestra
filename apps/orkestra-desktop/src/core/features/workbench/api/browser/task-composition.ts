@@ -330,6 +330,26 @@ export class TaskComposition {
     return this.chrome.state.terminalDrawerOpen;
   }
 
+  /** Terminal sağ panelde görünür durumda mı? (Sağ panel daraltıldıysa kapalı sayılır.) */
+  get isTerminalDrawerVisible(): boolean {
+    return this.chrome.state.terminalDrawerOpen && !this.chrome.state.sidebarCollapsed;
+  }
+
+  /** Ana bölmeye taşınmamış, terminal dock'unda görünen terminaller. */
+  get drawerTerminalIds(): string[] {
+    const openInMain = new Set<string>();
+    for (const group of this.paneLayout.groups) {
+      for (const entry of group.pane.entries.values()) {
+        if (entry.kind !== 'terminal') continue;
+        const terminalId = (entry.state as { terminalId?: unknown }).terminalId;
+        if (typeof terminalId === 'string') openInMain.add(terminalId);
+      }
+    }
+    return this.terminalTabs.tabs
+      .filter((tab) => !openInMain.has(tab.data.id))
+      .map((tab) => tab.data.id);
+  }
+
   get focusedRegion(): TaskFocusedRegion {
     return this.chrome.ephemeral.focusedRegion;
   }
@@ -676,6 +696,84 @@ export class TaskComposition {
     return terminalId;
   }
 
+  /**
+   * Sağ panel terminalini açar; açık bir terminal yoksa anında yeni bir aktif terminal oluşturur.
+   */
+  async ensureTerminalAndOpen(shell?: TerminalShellId): Promise<string | undefined> {
+    this.chrome.commands.openTerminalDrawer();
+    await this._terminals.list.load().catch(() => {});
+    const availableIds = this.drawerTerminalIds;
+    if (availableIds.length === 0) {
+      return this.openNewTerminal(shell);
+    }
+    const targetId =
+      this.terminalTabs.activeTabId && availableIds.includes(this.terminalTabs.activeTabId)
+        ? this.terminalTabs.activeTabId
+        : availableIds[0]!;
+    runInAction(() => {
+      this.terminalTabs.setActiveTab(targetId);
+      this.setTerminalDrawerActiveItem({ kind: 'terminal', id: targetId });
+    });
+    return targetId;
+  }
+
+  /**
+   * Sağ paneldeki terminal alanını aç/kapat. Açılırken hazır terminal yoksa hemen oluşturur.
+   */
+  async toggleTerminalDrawer(): Promise<void> {
+    if (this.isTerminalDrawerVisible) {
+      this.chrome.commands.closeTerminalDrawer();
+      return;
+    }
+    await this.ensureTerminalAndOpen();
+  }
+
+  /**
+   * Verilen shell komutunu sağ paneldeki canlı PTY terminalinde açıp koşturur.
+   */
+  async runCommandInTerminal(
+    command: string,
+    options?: { shell?: TerminalShellId; newTab?: boolean; cwd?: string }
+  ): Promise<string | undefined> {
+    const trimmed = command.trim();
+    if (!trimmed) return this.ensureTerminalAndOpen(options?.shell);
+
+    const createdFresh = options?.newTab || this.drawerTerminalIds.length === 0;
+    const terminalId = createdFresh
+      ? await this.openNewTerminal(options?.shell)
+      : await this.ensureTerminalAndOpen(options?.shell);
+    if (!terminalId) return undefined;
+
+    const session = this._terminals.sessions.get(terminalId);
+    if (!session) return terminalId;
+    await session.connect().catch(() => {});
+
+    const fullCommand = options?.cwd?.trim()
+      ? `cd ${posixSingleQuote(options.cwd.trim())} && ${trimmed}`
+      : trimmed;
+    const rawCmd = fullCommand.replace(/\r\n/g, '\n');
+    // Interactive zsh has BANG_HIST enabled by default, which corrupts `!` inside double quotes
+    // (e.g. `echo "Merhaba!"` → `dquote>`). Wrapping with `eval '...'` keeps single-quoted literal
+    // semantics so `!` and newlines execute cleanly in the current shell with env & aliases intact.
+    const safeCmd =
+      rawCmd.includes('!') || rawCmd.includes('\n')
+        ? `eval ${posixSingleQuote(rawCmd)}`
+        : rawCmd;
+    const normalized = `${safeCmd}\r`;
+    const dispatch = () => {
+      if (session.status === 'ready' && session.pty) {
+        session.pty.sendInput(normalized);
+      }
+    };
+    if (createdFresh) {
+      // Yeni başlatılan shell'in ilk prompt'a oturması için kısa bekleme.
+      window.setTimeout(dispatch, 260);
+    } else {
+      dispatch();
+    }
+    return terminalId;
+  }
+
   private async createDefaultTerminal(shell?: TerminalShellId): Promise<string | undefined> {
     if (this._isCreatingTerminal) return undefined;
     this._isCreatingTerminal = true;
@@ -768,4 +866,8 @@ function sanitizePaneLayoutConversations(
     groups,
     activeGroupId: activeGroupId ?? value.activeGroupId,
   };
+}
+
+function posixSingleQuote(value: string): string {
+  return `'${value.replace(/'/g, "'\\''")}'`;
 }

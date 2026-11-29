@@ -170,6 +170,32 @@ export const fileName = style({
   fontWeight: 500,
 });
 
+/** Belge kartında adı yan bölmede açan düğme: görünüşü `fileName` ile aynı, üstüne gelince altı çizili. */
+export const fileNameButton = style([
+  fileName,
+  {
+    padding: 0,
+    border: 'none',
+    background: 'transparent',
+    color: 'inherit',
+    font: 'inherit',
+    fontWeight: 500,
+    textAlign: 'left',
+    cursor: 'pointer',
+    selectors: {
+      '&:hover': { textDecoration: 'underline' },
+      '&:focus-visible': { outline: `1px solid ${vars.fgMuted}`, outlineOffset: 2 },
+    },
+  },
+]);
+
+/** Belge türü etiketi ("Markdown", "Metin"…). */
+export const fileTypeLabel = style({
+  flexShrink: 0,
+  color: vars.fgMuted,
+  fontSize: '11px',
+});
+
 export const compactAction = style({
   display: 'inline-flex',
   alignItems: 'center',

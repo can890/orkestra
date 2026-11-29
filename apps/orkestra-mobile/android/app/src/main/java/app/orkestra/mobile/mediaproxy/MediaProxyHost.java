@@ -65,6 +65,24 @@ public final class MediaProxyHost {
         this.host = host;
     }
 
+    /** Aktivite kapanırken soket ve iş parçacığı havuzlarını güvenle serbest bırakır. */
+    public synchronized void close() {
+        for (AtomicBoolean flag : saveJobs.values()) {
+            flag.set(true);
+        }
+        saveJobs.clear();
+        if (server != null) {
+            try {
+                server.close();
+            } catch (Throwable ignored) {
+            }
+            server = null;
+        }
+        bridge = null;
+        probeExecutor.shutdownNow();
+        saveExecutor.shutdownNow();
+    }
+
     private synchronized MediaStreamServer server() throws IOException {
         if (server != null) return server;
         JsRangeBridge jsBridge = new JsRangeBridge(detail -> {

@@ -151,10 +151,14 @@ export function createTasksWireController(options: {
       createTask: (input) => taskOperations.createTask(input),
       getDeletePreflight: ({ projectId, taskIds }) =>
         taskOperations.getDeletePreflight(projectId, taskIds),
-      deleteTask: ({ projectId, taskId, options }) =>
-        taskOperations.deleteTask(projectId, taskId, options),
-      deleteTasks: ({ projectId, taskIds, options }) =>
-        taskOperations.deleteTasks(projectId, taskIds, options),
+      deleteTask: async ({ projectId, taskId, options }) => {
+        await taskOperations.deleteTask(projectId, taskId, options);
+        await taskListFamily.peekMember({ projectId })?.refresh();
+      },
+      deleteTasks: async ({ projectId, taskIds, options }) => {
+        await taskOperations.deleteTasks(projectId, taskIds, options);
+        await taskListFamily.peekMember({ projectId })?.refresh();
+      },
       teardownTask: ({ projectId, taskId }) => taskOperations.teardownTask(projectId, taskId),
       generateTaskName: (input) => taskOperations.generateTaskName(input),
       autoTitleTask: ({ projectId, taskId, prompt }) =>

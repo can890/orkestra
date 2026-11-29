@@ -34,7 +34,7 @@ import { useMarkdownLinkOpener } from '@core/primitives/external-links/browser';
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const REAL_EPOCH_MS = 1_000_000_000_000;
 
-function formatElapsed(
+export function formatElapsed(
   startedAt: number,
   completedAt: number | undefined,
   isRunning: boolean,
@@ -72,7 +72,7 @@ function formatTime(timestamp?: number): string {
   }
 }
 
-function formatEffortLabel(effort?: string): string | null {
+export function formatEffortLabel(effort?: string): string | null {
   if (!effort) return null;
   const e = effort.trim().toLowerCase();
   if (e === 'low') return 'Düşük';
@@ -83,7 +83,7 @@ function formatEffortLabel(effort?: string): string | null {
   return effort;
 }
 
-function providerLabel(provider?: string): string {
+export function providerLabel(provider?: string): string {
   const p = (provider || '').toLowerCase();
   if (p === 'codex') return 'Codex';
   if (p === 'claude') return 'Claude';
@@ -96,7 +96,7 @@ function providerLabel(provider?: string): string {
   return provider ? provider.charAt(0).toUpperCase() + provider.slice(1) : 'Ajan';
 }
 
-function formatModelLabel(model?: string): string | null {
+export function formatModelLabel(model?: string): string | null {
   const trimmed = model?.trim();
   if (!trimmed) return null;
   if (trimmed === 'opus') return 'Opus';
@@ -105,7 +105,7 @@ function formatModelLabel(model?: string): string | null {
   return trimmed;
 }
 
-function summarizeMissionLine(taskText?: string, agentName?: string): string | null {
+export function summarizeMissionLine(taskText?: string, agentName?: string): string | null {
   if (!taskText || taskText === CODEX_TASK_UNAVAILABLE) return null;
   const singleLine = taskText
     .replace(/[#*`>_]+/g, ' ')
@@ -120,7 +120,7 @@ function summarizeMissionLine(taskText?: string, agentName?: string): string | n
  * Bazı alt ajan yanıtları dıştan tırnak (`"..."`) ile sarılı dönebiliyor;
  * tüm metin tek bir dış tırnak çiftiyle sarılıysa temizler.
  */
-function cleanSubagentText(raw?: string): string | undefined {
+export function cleanSubagentText(raw?: string): string | undefined {
   const trimmed = raw?.trim();
   if (!trimmed) return undefined;
   if (
@@ -134,7 +134,7 @@ function cleanSubagentText(raw?: string): string | undefined {
   return trimmed;
 }
 
-function resolvePromptText(agent: AgentState): { prompt?: string; taskText?: string } {
+export function resolvePromptText(agent: AgentState): { prompt?: string; taskText?: string } {
   const prompt =
     agent.provider === 'codex'
       ? readableCodexTask(agent.prompt)
@@ -182,7 +182,7 @@ function compactCommandPreview(cmd: string): string {
  * tekrarlayan grup başlıklarını ayıklar, uzun dosya yollarını dosya adına indirger,
  * çok satırlı bash komutlarını tek satırlık özetle gösterir.
  */
-function normalizeSubagentSteps(activities: readonly AgentActivityEntry[]): NormalizedSubagentStep[] {
+export function normalizeSubagentSteps(activities: readonly AgentActivityEntry[]): NormalizedSubagentStep[] {
   const filtered = activities.filter((entry) => entry.kind !== 'thinking');
   const hasLeafSteps = filtered.some((entry) => !AGGREGATE_GROUP_TITLE_RE.test(entry.title.trim()));
 
@@ -308,7 +308,7 @@ function StepCategoryGlyph({ category }: { category: NormalizedStepCategory }) {
 }
 
 /** Ana ajanın sohbetindeki "17 komut çalıştırıldı ›" tarzında sade, tek satırlı adım akışı. */
-function SubagentStepsSection({
+export function SubagentStepsSection({
   activities,
   compact = false,
 }: {
@@ -399,7 +399,7 @@ function SubagentStepsSection({
 }
 
 /** Sağlayıcı logosu + sağ alt köşe durum noktası taşıyan modern cam madalyon. */
-function AgentAvatar({
+export function AgentAvatar({
   provider,
   status,
   interrupted,
@@ -852,7 +852,7 @@ function SubagentDetailView({
 }
 
 /** Tam boyutlu, ferah alt ajan inceleme penceresi (Modal). */
-function SubagentExpandedModal({
+export function SubagentExpandedModal({
   agents,
   selectedIndex,
   now,

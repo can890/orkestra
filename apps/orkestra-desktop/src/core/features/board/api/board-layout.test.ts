@@ -1,7 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import {
   addTile,
+  autoPlaceTile,
   buildDefaultBoardLayout,
+  gridPlacement,
   gridShape,
   insertTileInBoardLayout,
   MAX_BOARD_TILES,
@@ -126,5 +128,64 @@ describe('BoardLayoutNode split tree algebra', () => {
     const raw = buildDefaultBoardLayout([ref(1), ref(99)], 'vertical');
     const normalized = normalizeBoardLayout(raw, [ref(1), ref(2)]);
     expect(tilesFromLayout(normalized).map((t) => t.taskId)).toEqual(['t1', 't2']);
+  });
+});
+
+describe('gridPlacement', () => {
+  it('fills the 5-tile grid without a hole: 3 tiles on top, 2 wide tiles below', () => {
+    expect(gridPlacement(5)).toEqual({ tracks: 6, spans: [2, 2, 2, 3, 3] });
+  });
+
+  it('uses one track per column otherwise', () => {
+    expect(gridPlacement(4)).toEqual({ tracks: 2, spans: [1, 1, 1, 1] });
+    expect(gridPlacement(6)).toEqual({ tracks: 3, spans: [1, 1, 1, 1, 1, 1] });
+  });
+});
+
+describe('autoPlaceTile', () => {
+  const horizontal = (n: number) =>
+    buildDefaultBoardLayout(Array.from({ length: n }, (_, i) => ref(i + 1)));
+
+  it('turns three side-by-side chats into a 2x2 grid when a fourth arrives', () => {
+    const tiles = [ref(1), ref(2), ref(3)];
+    const placed = autoPlaceTile({ tiles, layout: horizontal(3) }, ref(4));
+    expect(placed.layout).toBeNull();
+    expect(placed.tiles).toEqual([ref(1), ref(2), ref(3), ref(4)]);
+    expect(gridShape(placed.tiles.length)).toEqual({ columns: 2, rows: 2 });
+  });
+
+  it('keeps the visual order of a custom layout when switching to the grid', () => {
+    const layout = insertTileInBoardLayout(horizontal(2), ref(3), {
+      side: 'left',
+      targetTaskId: 't1',
+    });
+    const placed = autoPlaceTile({ tiles: [ref(1), ref(2), ref(3)], layout }, ref(4));
+    expect(placed.layout).toBeNull();
+    expect(placed.tiles.map((tile) => tile.taskId)).toEqual(['t3', 't1', 't2', 't4']);
+  });
+
+  it('appends along the chosen axis while the board has at most three chats', () => {
+    const sideBySide = autoPlaceTile({ tiles: [ref(1), ref(2)], layout: horizontal(2) }, ref(3));
+    expect(sideBySide.layout).toMatchObject({ kind: 'split', axis: 'horizontal' });
+    expect(sideBySide.tiles).toEqual([ref(1), ref(2), ref(3)]);
+
+    const stacked = buildDefaultBoardLayout([ref(1), ref(2)], 'vertical');
+    const placed = autoPlaceTile({ tiles: [ref(1), ref(2)], layout: stacked }, ref(3));
+    expect(placed.layout).toMatchObject({ kind: 'split', axis: 'vertical' });
+    expect(placed.tiles).toEqual([ref(1), ref(2), ref(3)]);
+  });
+
+  it('stays on the auto grid when no custom layout is set', () => {
+    const placed = autoPlaceTile({ tiles: [ref(1), ref(2), ref(3), ref(4)], layout: null }, ref(5));
+    expect(placed.layout).toBeNull();
+    expect(placed.tiles).toHaveLength(5);
+  });
+
+  it('returns the input unchanged for a duplicate or a full board', () => {
+    const current = { tiles: [ref(1), ref(2)], layout: null };
+    expect(autoPlaceTile(current, { projectId: 'other', taskId: 't2' })).toBe(current);
+
+    const full = { tiles: Array.from({ length: MAX_BOARD_TILES }, (_, i) => ref(i)), layout: null };
+    expect(autoPlaceTile(full, ref(99))).toBe(full);
   });
 });

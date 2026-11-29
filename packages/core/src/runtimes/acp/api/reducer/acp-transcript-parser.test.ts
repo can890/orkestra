@@ -965,6 +965,91 @@ describe('AcpTranscriptParser', () => {
     });
   });
 
+  it('normalizes MCP orkestra-extras update_steps, Codex update_plan, Claude TodoWrite, and Kimi SetTodoList into live plan rows', () => {
+    const p = new AcpTranscriptParser(deps());
+    p.push(userChunk('u1', 'tüm sağlayıcılarda planlayıcı'), 10);
+
+    // 1. MCP orkestra-extras update_steps (Grok, Hermes, Codex MCP, vb.)
+    p.push(
+      {
+        sessionUpdate: 'tool_call',
+        toolCallId: 'tc-mcp-plan',
+        title: 'mcp__orkestra-extras__update_steps',
+        kind: 'other',
+        status: 'in_progress',
+        rawInput: {
+          server: 'orkestra-extras',
+          tool: 'update_steps',
+          arguments: {
+            steps: [
+              { title: 'Kodu incele', status: 'completed' },
+              { title: 'Düzeltmeyi uygula', status: 'in_progress' },
+            ],
+          },
+        },
+      } as unknown as SessionUpdate,
+      20
+    );
+
+    expect(p.activeTurn?.items.filter((i) => i.kind === 'unknown-tool-call')).toHaveLength(0);
+    expect(p.activeTurn?.items.find((i) => i.kind === 'create-plan-tool-call')).toMatchObject({
+      status: 'running',
+      entries: [
+        { content: 'Kodu incele', status: 'completed', priority: 'medium' },
+        { content: 'Düzeltmeyi uygula', status: 'in_progress', priority: 'medium' },
+      ],
+    });
+
+    // 2. Kimi SetTodoList
+    p.push(
+      {
+        sessionUpdate: 'tool_call',
+        toolCallId: 'tc-kimi-todo',
+        title: 'SetTodoList',
+        kind: 'other',
+        status: 'completed',
+        rawInput: {
+          todos: [
+            { title: 'Kodu incele', status: 'done' },
+            { title: 'Düzeltmeyi uygula', status: 'done' },
+          ],
+        },
+      } as unknown as SessionUpdate,
+      30
+    );
+
+    expect(p.activeTurn?.items.find((i) => i.kind === 'create-plan-tool-call')).toMatchObject({
+      status: 'done',
+      entries: [
+        { content: 'Kodu incele', status: 'completed', priority: 'medium' },
+        { content: 'Düzeltmeyi uygula', status: 'completed', priority: 'medium' },
+      ],
+    });
+
+    // 3. Claude TodoWrite (activeForm desteğiyle)
+    p.push(
+      {
+        sessionUpdate: 'tool_call',
+        toolCallId: 'tc-claude-todo',
+        title: 'Update TODOs: Testleri çalıştır',
+        kind: 'other',
+        status: 'in_progress',
+        _meta: { claudeCode: { toolName: 'TodoWrite' } },
+        rawInput: {
+          todos: [
+            { content: 'Testleri çalıştır', activeForm: 'Testler çalıştırılıyor', status: 'in_progress' },
+          ],
+        },
+      } as unknown as SessionUpdate,
+      40
+    );
+
+    expect(p.activeTurn?.items.find((i) => i.kind === 'create-plan-tool-call')).toMatchObject({
+      status: 'running',
+      entries: [{ content: 'Testler çalıştırılıyor', status: 'in_progress', priority: 'medium' }],
+    });
+  });
+
   it('subagent events update the agents registry and preserve background rows on commit', () => {
     const p = new AcpTranscriptParser(deps());
     p.pushEvent(
@@ -1497,6 +1582,33 @@ describe('AcpTranscriptParser – session slices', () => {
     p.push(usageUpdate(1000, 200000));
     p.push(usageUpdate(2000, 200000));
     expect(p.usage?.contextUsed).toBe(2000);
+  });
+
+  it('waits for the new model’s usage after a model switch', () => {
+    const p = new AcpTranscriptParser(deps());
+    const selectModel = (currentValue: string) =>
+      configOptionUpdate([
+        {
+          id: 'model',
+          category: 'model',
+          type: 'select',
+          currentValue,
+          options: [
+            { value: 'small', name: 'Small' },
+            { value: 'large', name: 'Large' },
+          ],
+        },
+      ]);
+
+    p.push(selectModel('small'));
+    p.push(usageUpdate(211_000, 258_400));
+    p.push(selectModel('small'));
+    expect(p.usage?.contextSize).toBe(258_400);
+
+    p.push(selectModel('large'));
+    expect(p.usage).toBeNull();
+    p.push(usageUpdate(211_000, 828_400));
+    expect(p.usage?.contextSize).toBe(828_400);
   });
 
   // ── session_info_update ────────────────────────────────────────────────────

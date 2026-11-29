@@ -11,7 +11,6 @@ export const CORE_USAGE_PROVIDERS = [
   'antigravity',
   'claude',
   'codex',
-  'gemini',
   'kimi',
   'grok',
   'glm',

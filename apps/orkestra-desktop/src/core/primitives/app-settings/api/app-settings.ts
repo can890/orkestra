@@ -164,7 +164,6 @@ export type ChatToolCallVisibility = 'showAll' | 'hideSuccessful' | 'hideAll' | 
 export type ChatSettings = {
   workingTurnSubmitMode: ChatWorkingTurnSubmitMode;
   showContextCompactionBanner: boolean;
-  cacheExpiryWarningMinutes: number;
   /** Bağlam dolarken "yeni sohbete taşı" önerisi gösterilsin mi. */
   contextHandoffSuggestion: boolean;
   /** Önerinin başladığı bağlam doluluğu (yüzde, 50-95). */
@@ -173,4 +172,6 @@ export type ChatSettings = {
   autoCollapseCompletedTurns: boolean;
   /** Sohbette araç çağrıları ve ara adımların görünürlük modu. */
   toolCallVisibility: ChatToolCallVisibility;
+  /** Ajanın tur sonunda teslim ettiği belgeyi (Markdown, metin…) sohbetin yanındaki bölmede aç. */
+  autoOpenDocuments: boolean;
 };

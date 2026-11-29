@@ -124,6 +124,12 @@ export type RemoteSocket = {
   /** Metin için `string`, ikili için `Uint8Array` iletilir. */
   onMessage(cb: (data: RemoteSocketData) => void): void;
   onClose(cb: (code: number, reason: string) => void): void;
+  /**
+   * İsteğe bağlı: bundan sonra karşıdan kabul edilecek toplam ham bayt bütçesi (`null`: sınırsız).
+   * Sunucu, kimlik doğrulanana dek sırrı bilmeyen bir istemcinin büyük çerçeve tamponlatmasını
+   * önlemek için kullanır; bütçe aşılırsa soket hemen kapatılır.
+   */
+  limitInbound?(maxBytes: number | null): void;
 };
 
 export function isRemoteDeviceId(value: unknown): value is string {
