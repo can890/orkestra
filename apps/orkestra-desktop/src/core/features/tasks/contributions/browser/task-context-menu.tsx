@@ -37,6 +37,8 @@ interface TaskContextMenuProps {
   branchName?: string;
   /** Verilirse "Bağlantıyı kopyala" öğesi görevin `orkestra://task/<id>` bağlantısını kopyalar. */
   taskId?: string;
+  /** Verilirse "Sohbet kimliğini kopyala" öğesi öncelikle bu sohbet kimliğini kopyalar. */
+  chatId?: string;
   /** Varsa sağ tık menüsünde "Terminal moduna geç" / "Sohbet moduna geç" öğesini gösterir. */
   viewSwitch?: TaskContextMenuViewSwitch;
   onPin: () => void;
@@ -70,6 +72,7 @@ export function TaskContextMenu({
   archiveDisabledReason,
   branchName,
   taskId,
+  chatId,
   viewSwitch,
   onPin,
   onUnpin,
@@ -98,6 +101,23 @@ export function TaskContextMenu({
     } catch {
       toast.error('Copy failed', {
         description: 'The branch name could not be copied to the clipboard.',
+      });
+    }
+  };
+
+  const resolvedChatId = chatId || taskId;
+
+  const handleCopyChatId = async () => {
+    if (!resolvedChatId) return;
+
+    try {
+      await navigator.clipboard.writeText(resolvedChatId);
+      toast('Sohbet kimliği kopyalandı', {
+        description: `${resolvedChatId.slice(0, 8)}… — başka bir sohbete yapıştırıp bu sohbete mesaj atabilirsin.`,
+      });
+    } catch {
+      toast.error('Kopyalanamadı', {
+        description: 'Sohbet kimliği panoya kopyalanamadı.',
       });
     }
   };
@@ -242,6 +262,12 @@ export function TaskContextMenu({
           <ContextMenu.Item onClick={() => void handleCopyBranchName()}>
             <Copy className="size-4" />
             Copy branch name
+          </ContextMenu.Item>
+        )}
+        {resolvedChatId && (
+          <ContextMenu.Item onClick={() => void handleCopyChatId()}>
+            <Copy className="size-4" />
+            Sohbet kimliğini kopyala
           </ContextMenu.Item>
         )}
         {taskId && (

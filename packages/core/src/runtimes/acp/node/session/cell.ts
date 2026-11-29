@@ -72,6 +72,31 @@ import { SubagentStateWatcher } from './subagent-state-watcher';
 /** ACP steering extension request (see agents/architecture/acp-runtime.md). */
 export const STEERING_METHOD = '_session/steering';
 
+export function peerChatMessagingInstructions(
+  conversationId: string,
+  providerId: string,
+  prompt?: string
+): string | undefined {
+  const id = conversationId.trim();
+  if (!id) return undefined;
+  // ACP bağdaştırıcısı slash komutunu birden fazla metin bloğuyla reddedebilir.
+  if (prompt && /^\s*\/[a-z][\w-]*(?:\s|$)/i.test(prompt)) return undefined;
+
+  const base =
+    `Current Sovra chat ID: ${id}. ` +
+    'Sovra supports cross-chat messaging across all AI providers via the orkestra-extras MCP tools list_chats, read_chat_messages, and send_chat_message. ' +
+    'Whenever the user provides another chat ID, references a chat via @sohbet or <referenced_chat conversation_id="...">, or asks to check, message, or steer another Sovra chat, call those orkestra-extras tools.';
+
+  if (providerId === 'antigravity') {
+    return (
+      `${base} ` +
+      'Important for Antigravity: do NOT use the built-in send_message tool for Sovra chats or pasted Sovra chat IDs (native send_message only works for internal Antigravity subagents); always use orkestra-extras (list_chats, read_chat_messages, send_chat_message) to talk to other Sovra chats.'
+    );
+  }
+
+  return base;
+}
+
 export interface AcpChatHistory {
   committed: TranscriptTurn[];
   active: TranscriptTurn | null;
@@ -705,9 +730,7 @@ export class SessionCell {
       rawCall.rawInput?.toolName,
       rawCall.title,
     ];
-    const isPlanCall = candidates.some(
-      (c) => typeof c === 'string' && PLAN_PERM_RE.test(c.trim())
-    );
+    const isPlanCall = candidates.some((c) => typeof c === 'string' && PLAN_PERM_RE.test(c.trim()));
     if (!isPlanCall) return undefined;
     return (
       params.options.find((opt) => opt.kind === 'allow_always') ??
@@ -988,7 +1011,18 @@ export class SessionCell {
       this.config,
       prompt.text
     );
-    const hiddenContext = [prompt.hiddenContext, nativePolicy, liveProgressPolicy]
+    const peerChatPolicy = peerChatMessagingInstructions(
+      this.deps.conversationId,
+      this.deps.providerId,
+      prompt.text
+    );
+    const liveProgressWithPeer = liveProgressPolicy
+      ? [liveProgressPolicy, peerChatPolicy].filter(Boolean).join(' ')
+      : undefined;
+    const nativeOrPeer = liveProgressPolicy
+      ? nativePolicy
+      : [nativePolicy, peerChatPolicy].filter(Boolean).join(' ');
+    const hiddenContext = [prompt.hiddenContext, nativeOrPeer, liveProgressWithPeer]
       .filter(Boolean)
       .join('\n\n');
     const attachments = prompt.attachments?.map((attachment, index) => ({

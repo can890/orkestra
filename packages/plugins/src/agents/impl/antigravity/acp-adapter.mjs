@@ -1144,22 +1144,19 @@ export function buildArgs(session) {
     ) {
       builtinAllows.push('mcp(orkestra-widgets/show_widget)');
     }
-    if (
-      session.mcpServers['orkestra-extras'] &&
-      !session.mcpServers['orkestra-extras'].disabled
-    ) {
+    if (session.mcpServers['orkestra-extras'] && !session.mcpServers['orkestra-extras'].disabled) {
       builtinAllows.push(
         'mcp(orkestra-extras/update_steps)',
         'mcp(orkestra-extras/open_mini_terminal)',
         'mcp(orkestra-extras/worktree_status)',
         'mcp(orkestra-extras/pull_request_status)',
-        'mcp(orkestra-extras/ci_logs)'
+        'mcp(orkestra-extras/ci_logs)',
+        'mcp(orkestra-extras/list_chats)',
+        'mcp(orkestra-extras/read_chat_messages)',
+        'mcp(orkestra-extras/send_chat_message)'
       );
     }
-    if (
-      session.mcpServers['orkestra-atlas'] &&
-      !session.mcpServers['orkestra-atlas'].disabled
-    ) {
+    if (session.mcpServers['orkestra-atlas'] && !session.mcpServers['orkestra-atlas'].disabled) {
       builtinAllows.push(
         'mcp(orkestra-atlas/atlas_search)',
         'mcp(orkestra-atlas/atlas_project_history)'

@@ -14,6 +14,7 @@ import {
   collectOpenConversationIds,
   useTaskViewSwitchAction,
 } from '@core/features/conversations/api/browser/conversation-view-switch';
+import { conversationRegistry } from '@core/features/conversations/api/browser/stores/conversation-registry';
 import {
   getProjectStore,
   projectDisplayName,
@@ -406,6 +407,13 @@ export const SidebarTaskItem = observer(function SidebarTaskItem({
   const projectLabel = isFreeChat ? 'Sohbetler' : projectDisplayName(getProjectStore(projectId));
   const linesAdded = git?.totalLinesAdded ?? 0;
   const linesDeleted = git?.totalLinesDeleted ?? 0;
+  const convManager = conversationRegistry.get(taskId);
+  const chatId =
+    (convManager
+      ? ([...convManager.activeAcpSessionIds][0] ??
+        [...convManager.activeTuiSessionIds][0] ??
+        [...convManager.conversations.keys()][0])
+      : undefined) ?? taskId;
 
   return (
     <TaskContextMenu
@@ -414,6 +422,7 @@ export const SidebarTaskItem = observer(function SidebarTaskItem({
       isArchived={false}
       branchName={branchName}
       taskId={taskId}
+      chatId={chatId}
       viewSwitch={viewSwitch}
       onPin={() => void task.setPinned(true)}
       onUnpin={() => {

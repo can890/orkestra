@@ -1,7 +1,7 @@
 import { mkdtemp, readdir, rm, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { LOCAL_HOST_REF } from '@orkestra/core/primitives/host/api';
+import { hostRef, LOCAL_HOST_REF } from '@orkestra/core/primitives/host/api';
 import { ok } from '@orkestra/shared';
 import { noopLogger } from '@orkestra/shared/logger';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -184,6 +184,201 @@ describe('T3AgentTools project creation & chat migration', () => {
       projectPath: undefined,
       chatTitle: undefined,
     });
+
+    service.dispose();
+  });
+});
+
+describe('T3AgentTools peer chat messaging tools', () => {
+  it('exposes and dispatches list_chats, read_chat_messages, and send_chat_message on both local and remote chats', async () => {
+    let registeredHandler:
+      | ((
+          conversationId: string,
+          method: string,
+          params: Record<string, unknown>
+        ) => Promise<unknown>)
+      | undefined;
+    const toolsHost = {
+      register: vi.fn((spec: { handle: typeof registeredHandler }) => {
+        registeredHandler = spec.handle;
+        return () => undefined;
+      }),
+      bridgeServer: vi.fn(async () => ({
+        name: 'orkestra-extras',
+        command: 'node',
+        args: [],
+      })),
+    };
+
+    const listChats = vi.fn(async () =>
+      ok({
+        callerConversationId: 'conv-remote',
+        total: 1,
+        chats: [
+          {
+            conversationId: 'conv-target',
+            taskId: 'task-target',
+            projectId: 'proj-1',
+            projectName: 'Orkestra',
+            title: 'Backend',
+            taskName: 'Backend',
+            provider: 'codex',
+            providerLabel: 'Codex',
+            type: 'acp' as const,
+            sessionId: null,
+            agentStatus: 'idle' as const,
+            lastInteractedAt: null,
+            isCurrent: false,
+            isInitialConversation: true,
+          },
+        ],
+      })
+    );
+    const readChatMessages = vi.fn(async () =>
+      ok({
+        chat: {
+          conversationId: 'conv-target',
+          taskId: 'task-target',
+          projectId: 'proj-1',
+          projectName: 'Orkestra',
+          title: 'Backend',
+          taskName: 'Backend',
+          provider: 'codex',
+          providerLabel: 'Codex',
+          type: 'acp' as const,
+          sessionId: null,
+          agentStatus: 'idle' as const,
+          lastInteractedAt: null,
+          isCurrent: false,
+          isInitialConversation: true,
+        },
+        source: 'cache' as const,
+        messages: [{ role: 'assistant' as const, text: 'All green', createdAt: 1, truncated: false }],
+      })
+    );
+    const sendChatMessage = vi.fn(async () =>
+      ok({
+        delivered: true as const,
+        mode: 'started' as const,
+        sender: {
+          conversationId: 'conv-remote',
+          taskId: 'task-remote',
+          projectId: 'proj-1',
+          projectName: 'Orkestra',
+          title: 'Remote Chat',
+          provider: 'claude',
+          providerLabel: 'Claude',
+          type: 'acp' as const,
+        },
+        target: {
+          conversationId: 'conv-target',
+          taskId: 'task-target',
+          projectId: 'proj-1',
+          projectName: 'Orkestra',
+          title: 'Backend',
+          provider: 'codex',
+          providerLabel: 'Codex',
+          type: 'acp' as const,
+        },
+        relayHop: 1,
+        maxRelayHops: 6,
+        visibleText: '«Remote Chat» sohbetinden mesaj (Claude):\nPing',
+      })
+    );
+
+    const service = new T3AgentTools({
+      tools: toolsHost as never,
+      secretsTmpDir: join(tmpdir(), 'orkestra-test-secrets'),
+      logger: noopLogger,
+    });
+    // Late binding (bootServices -> installGateway).
+    service.setPeerChatActions({ listChats, readChatMessages, sendChatMessage });
+
+    await service.conversationMcpServers({
+      conversationId: 'conv-local',
+      projectId: 'proj-1',
+      taskId: 'task-local',
+      workspaceId: 'ws-local',
+      host: LOCAL_HOST_REF,
+      workspacePath: '/Users/test/repo',
+    });
+    await service.conversationMcpServers({
+      conversationId: 'conv-remote',
+      projectId: 'proj-1',
+      taskId: 'task-remote',
+      workspaceId: 'ws-remote',
+      host: hostRef('remote', 'ssh-1'),
+      workspacePath: '/home/test/repo',
+    });
+
+    const localDescribed = (await registeredHandler!('conv-local', 'describe', {})) as {
+      instructions: string;
+      tools: Array<{ name: string }>;
+    };
+    const remoteDescribed = (await registeredHandler!('conv-remote', 'describe', {})) as {
+      instructions: string;
+      tools: Array<{ name: string }>;
+    };
+
+    for (const described of [localDescribed, remoteDescribed]) {
+      expect(described.tools.map((t) => t.name)).toEqual(
+        expect.arrayContaining(['list_chats', 'read_chat_messages', 'send_chat_message'])
+      );
+      expect(described.instructions).toContain('send_chat_message');
+    }
+
+    // Remote chat can call all 3 peer chat tools cleanly.
+    const listed = (await registeredHandler!('conv-remote', 'call', {
+      name: 'list_chats',
+      arguments: { query: 'back', project_id: 'proj-1', include_current: false, limit: 10 },
+    })) as { content: Array<{ text: string }>; isError?: boolean };
+    expect(listed.isError).toBeUndefined();
+    expect(listChats).toHaveBeenCalledWith({
+      callerConversationId: 'conv-remote',
+      query: 'back',
+      projectId: 'proj-1',
+      includeCurrent: false,
+      limit: 10,
+    });
+
+    const read = (await registeredHandler!('conv-remote', 'call', {
+      name: 'read_chat_messages',
+      arguments: { target: 'Backend', limit: 8, wake_if_needed: true },
+    })) as { content: Array<{ text: string }>; isError?: boolean };
+    expect(read.isError).toBeUndefined();
+    expect(readChatMessages).toHaveBeenCalledWith({
+      callerConversationId: 'conv-remote',
+      target: 'Backend',
+      limit: 8,
+      wakeIfNeeded: true,
+    });
+
+    const sent = (await registeredHandler!('conv-remote', 'call', {
+      name: 'send_chat_message',
+      arguments: { target: 'Backend', message: 'Ping', delivery: 'steer', expect_reply: true },
+    })) as { content: Array<{ text: string }>; isError?: boolean };
+    expect(sent.isError).toBeUndefined();
+    expect(sendChatMessage).toHaveBeenCalledWith({
+      callerConversationId: 'conv-remote',
+      target: 'Backend',
+      message: 'Ping',
+      delivery: 'steer',
+      expectReply: true,
+    });
+
+    // Invalid delivery argument is rejected.
+    const badDelivery = (await registeredHandler!('conv-local', 'call', {
+      name: 'send_chat_message',
+      arguments: { target: 'Backend', message: 'Ping', delivery: 'invalid' },
+    })) as { content: Array<{ text: string }>; isError?: boolean };
+    expect(badDelivery.isError).toBe(true);
+
+    // Local-only tools remain rejected on remote chats.
+    const blockedLocal = (await registeredHandler!('conv-remote', 'call', {
+      name: 'worktree_status',
+      arguments: {},
+    })) as { content: Array<{ text: string }>; isError?: boolean };
+    expect(blockedLocal.isError).toBe(true);
 
     service.dispose();
   });

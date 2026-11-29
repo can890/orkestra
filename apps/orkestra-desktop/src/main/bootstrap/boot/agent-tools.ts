@@ -2,8 +2,9 @@ import { join, posix } from 'node:path';
 import type { Scope } from '@orkestra/shared/concurrency';
 import type { Logger } from '@orkestra/shared/logger';
 import { app, desktopCapturer, shell, systemPreferences } from 'electron';
-import { T3AgentTools } from '@core/features/agent-extensions/node/t3-agent-tools';
+import type { PeerChatActions } from '@core/features/agent-extensions/node/peer-chat-actions';
 import type { ProjectChatActions } from '@core/features/agent-extensions/node/project-chat-actions';
+import { T3AgentTools } from '@core/features/agent-extensions/node/t3-agent-tools';
 import { BrowserAgentTools } from '@core/features/browser/node/agent-tools/browser-agent-tools';
 import type { LoopbackForwardBackend } from '@core/features/browser/node/agent-tools/loopback-forwarding';
 import {
@@ -81,6 +82,8 @@ export function createAgentToolsServices(deps: {
   phoneControl: PhoneControlHub;
   /** Serbest sohbetten yeni proje oluşturup sohbeti otomatik taşıma eylemleri. */
   projectChatActions?: ProjectChatActions;
+  /** Sohbetler arası listeleme, geçmiş okuma ve mesaj gönderme eylemleri. */
+  peerChatActions?: PeerChatActions;
 }): AgentToolsServices {
   const agentTools = new AgentToolsHost({
     localDirectory: join(app.getPath('userData'), 'agent-tools'),
@@ -171,6 +174,7 @@ export function createAgentToolsServices(deps: {
     secretsTmpDir: join(app.getPath('userData'), 'ephemeral-secrets'),
     logger: deps.logger,
     projectChatActions: deps.projectChatActions,
+    peerChatActions: deps.peerChatActions,
   });
   const phoneAgentTools = new PhoneAgentTools({
     tools: agentTools,

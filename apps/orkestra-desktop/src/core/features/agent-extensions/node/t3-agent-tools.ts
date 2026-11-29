@@ -34,6 +34,7 @@ import type {
 } from '@core/services/agent-tools/api/agent-tools';
 import { AGENT_TOOLS_BRIDGE_ENV } from '@core/services/agent-tools/node/agent-tools-bridge';
 import type { AgentToolsBridgeHost } from '@core/services/agent-tools/node/agent-tools-host';
+import type { PeerChatActions, PeerMessageDelivery } from './peer-chat-actions';
 import type { ProjectChatActions } from './project-chat-actions';
 
 const execFileAsync = promisify(execFile);
@@ -42,9 +43,10 @@ export const T3_EXTRAS_MCP_SERVER_NAME = 'orkestra-extras';
 export const T3_EXTRAS_TOOLS_SERVER_ID = 't3-extras';
 
 const T3_EXTRAS_INSTRUCTIONS = [
-  'Orkestra workflow tools for live step checklists, interactive in-chat mini terminals, automatic project creation/chat migration, secrets, git worktrees, and GitHub PR/CI checks.',
+  'Orkestra workflow tools for live step checklists, interactive in-chat mini terminals, chat-to-chat messaging, automatic project creation/chat migration, secrets, git worktrees, and GitHub PR/CI checks.',
   '- Use update_steps to show and update a live checklist in the chat UI for any multi-step task (mark active step in_progress and completed steps completed).',
   '- Use open_mini_terminal whenever the user should run, watch, or interact with a shell command right inside the chat (e.g. dev servers, interactive logins/QR pairing, sudo/ssh commands, installs, tests, or quick diagnostics). Sovra renders an interactive mini terminal card in the conversation where the user can edit/run it inline or launch it in the side terminal.',
+  '- Use list_chats, read_chat_messages, and send_chat_message to discover other Sovra chats, inspect their recent messages, and send messages directly to another chat (ACP or PTY). Always check list_chats if you are unsure of the exact target ID or title.',
   '- Use create_project to add a local directory as a standalone Project in Sovra’s sidebar (under Projects) without moving the current chat, so the user can open chats directly under that project.',
   '- Use create_project_and_move_chat whenever the user asks to create/register a project folder/workspace and move this conversation into it. Sovra creates or registers the directory, adds it to Projects in the sidebar (expanded and scrolled into view), and moves this chat there automatically.',
   '- Use move_chat_to_project when the user asks to move the current chat into an existing Sovra project.',
@@ -54,9 +56,10 @@ const T3_EXTRAS_INSTRUCTIONS = [
 ].join('\n');
 
 const REMOTE_EXTRAS_INSTRUCTIONS = [
-  'Orkestra workflow tools for live step checklists and interactive in-chat mini terminals.',
+  'Orkestra workflow tools for live step checklists, interactive in-chat mini terminals, and chat-to-chat messaging.',
   '- Use update_steps to post and tick off steps in the chat UI for multi-step work.',
   '- Use open_mini_terminal to render an interactive mini terminal card in the conversation so the user can run shell commands directly inside Sovra.',
+  '- Use list_chats, read_chat_messages, and send_chat_message to discover other Sovra chats, read recent messages, and deliver messages across chats.',
 ].join('\n');
 
 const OPEN_MINI_TERMINAL_TOOL = {
@@ -236,9 +239,104 @@ const MOVE_CHAT_TO_PROJECT_TOOL = {
   },
 } as const;
 
+const LIST_CHATS_TOOL = {
+  name: 'list_chats',
+  description:
+    'List active Sovra chats across projects with conversationId, taskId, title, projectName, provider, type (acp/pty), and agentStatus. Use this to find a target chat before reading or sending messages.',
+  inputSchema: {
+    type: 'object',
+    properties: {
+      query: {
+        type: 'string',
+        description:
+          'Optional case-insensitive filter matching chat title, task name, project name, provider, or IDs.',
+      },
+      project_id: {
+        type: 'string',
+        description: 'Optional Sovra project ID to filter chats.',
+      },
+      include_current: {
+        type: 'boolean',
+        description: 'Whether to include the current chat in the list (default: false).',
+      },
+      limit: {
+        type: 'number',
+        description: 'Maximum number of chats to return (default: 20, max: 100).',
+      },
+    },
+    additionalProperties: false,
+  },
+  annotations: { title: 'List Sovra chats', readOnlyHint: true, openWorldHint: false },
+} as const;
+
+const READ_CHAT_MESSAGES_TOOL = {
+  name: 'read_chat_messages',
+  description:
+    'Read recent user and assistant messages from another Sovra chat by conversationId, taskId, provider sessionId, sovra://task/<id> link, or chat title.',
+  inputSchema: {
+    type: 'object',
+    properties: {
+      target: {
+        type: 'string',
+        description:
+          'Target chat identifier: conversationId, taskId, sessionId, ID prefix (>=6 chars), sovra://task/<id> deep-link, or chat title.',
+      },
+      limit: {
+        type: 'number',
+        description: 'Maximum number of recent messages to return (default: 12, max: 30).',
+      },
+      wake_if_needed: {
+        type: 'boolean',
+        description:
+          'If cached transcript is empty for an ACP chat, attach and load live history from the session (default: false).',
+      },
+    },
+    required: ['target'],
+    additionalProperties: false,
+  },
+  annotations: { title: 'Read peer chat messages', readOnlyHint: true, openWorldHint: false },
+} as const;
+
+const SEND_CHAT_MESSAGE_TOOL = {
+  name: 'send_chat_message',
+  description:
+    'Send a message from this chat to another Sovra chat (ACP or PTY). Clearly identifies the sender in the target chat and enforces relay loop/rate limits.',
+  inputSchema: {
+    type: 'object',
+    properties: {
+      target: {
+        type: 'string',
+        description:
+          'Target chat identifier: conversationId, taskId, sessionId, ID prefix (>=6 chars), sovra://task/<id> deep-link, or chat title.',
+      },
+      message: {
+        type: 'string',
+        description: 'Message text to deliver to the target chat.',
+      },
+      delivery: {
+        type: 'string',
+        enum: ['auto', 'queue', 'steer'],
+        description:
+          'Delivery mode for ACP chats: "auto" (default: start if idle, queue if busy), "queue" (always queue), or "steer" (inject into running turn when supported).',
+      },
+      expect_reply: {
+        type: 'boolean',
+        description:
+          'Set true when the target chat should send an answer back to this chat once done (default: false).',
+      },
+    },
+    required: ['target', 'message'],
+    additionalProperties: false,
+  },
+  annotations: { title: 'Send message to peer chat', readOnlyHint: false, openWorldHint: false },
+} as const;
+
+const PEER_CHAT_TOOLS = [LIST_CHATS_TOOL, READ_CHAT_MESSAGES_TOOL, SEND_CHAT_MESSAGE_TOOL] as const;
+
 const T3_EXTRAS_TOOLS = [
   UPDATE_STEPS_TOOL,
   OPEN_MINI_TERMINAL_TOOL,
+  ...PEER_CHAT_TOOLS,
   CREATE_PROJECT_TOOL,
   CREATE_PROJECT_AND_MOVE_CHAT_TOOL,
   MOVE_CHAT_TO_PROJECT_TOOL,
@@ -316,6 +414,7 @@ export type T3AgentToolsDeps = {
   secretsTmpDir: string;
   logger: Logger;
   projectChatActions?: ProjectChatActions;
+  peerChatActions?: PeerChatActions;
 };
 
 async function secureDelete(filePath: string): Promise<void> {
@@ -427,14 +526,20 @@ export class T3AgentTools implements ConversationMcpServerProvider {
   >();
   private readonly secretFiles = new Set<string>();
   private readonly unregister: () => void;
+  private peerChatActions?: PeerChatActions;
 
   constructor(private readonly deps: T3AgentToolsDeps) {
+    this.peerChatActions = deps.peerChatActions;
     void purgeLeftoverSecretFiles(deps.secretsTmpDir, Date.now()).catch(() => 0);
     this.unregister = deps.tools.register({
       id: T3_EXTRAS_TOOLS_SERVER_ID,
       authenticate: (token) => this.contextByToken.get(token)?.conversationId ?? null,
       handle: (conversationId, method, params) => this.handle(conversationId, method, params),
     });
+  }
+
+  setPeerChatActions(actions: PeerChatActions): void {
+    this.peerChatActions = actions;
   }
 
   async conversationMcpServers(context: ConversationToolContext): Promise<AgentToolsMcpServer[]> {
@@ -508,18 +613,34 @@ export class T3AgentTools implements ConversationMcpServerProvider {
     const convCtx = this.contextByConv.get(conversationId);
     const isLocal = convCtx?.isLocal ?? true;
     if (method === 'describe') {
-      const localTools = this.deps.projectChatActions
-        ? T3_EXTRAS_TOOLS
-        : T3_EXTRAS_TOOLS.filter(
-            (tool) =>
-              tool.name !== 'create_project' &&
-              tool.name !== 'create_project_and_move_chat' &&
-              tool.name !== 'move_chat_to_project'
-          );
+      const hasProjectActions = Boolean(this.deps.projectChatActions);
+      const hasPeerActions = Boolean(this.peerChatActions);
+      const localTools = T3_EXTRAS_TOOLS.filter((tool) => {
+        if (
+          !hasProjectActions &&
+          (tool.name === 'create_project' ||
+            tool.name === 'create_project_and_move_chat' ||
+            tool.name === 'move_chat_to_project')
+        ) {
+          return false;
+        }
+        if (
+          !hasPeerActions &&
+          (tool.name === 'list_chats' ||
+            tool.name === 'read_chat_messages' ||
+            tool.name === 'send_chat_message')
+        ) {
+          return false;
+        }
+        return true;
+      });
+      const remoteTools = hasPeerActions
+        ? [UPDATE_STEPS_TOOL, OPEN_MINI_TERMINAL_TOOL, ...PEER_CHAT_TOOLS]
+        : [UPDATE_STEPS_TOOL, OPEN_MINI_TERMINAL_TOOL];
       return {
         name: T3_EXTRAS_MCP_SERVER_NAME,
         instructions: isLocal ? T3_EXTRAS_INSTRUCTIONS : REMOTE_EXTRAS_INSTRUCTIONS,
-        tools: isLocal ? localTools : [UPDATE_STEPS_TOOL, OPEN_MINI_TERMINAL_TOOL],
+        tools: isLocal ? localTools : remoteTools,
       };
     }
     if (method !== 'call') throw new Error(`Unknown method: ${method}`);
@@ -538,6 +659,15 @@ export class T3AgentTools implements ConversationMcpServerProvider {
     }
     if (name === MINI_TERMINAL_TOOL_NAME) {
       return this.runOpenMiniTerminal(args);
+    }
+    if (name === 'list_chats') {
+      return this.runListChats(conversationId, args);
+    }
+    if (name === 'read_chat_messages') {
+      return this.runReadChatMessages(conversationId, args);
+    }
+    if (name === 'send_chat_message') {
+      return this.runSendChatMessage(conversationId, args);
     }
     if (!isLocal) {
       return failure(`Tool "${name}" is only available on local workspaces.`);
@@ -563,6 +693,103 @@ export class T3AgentTools implements ConversationMcpServerProvider {
       default:
         return failure(`Unknown tool: ${name}`);
     }
+  }
+
+  private async runListChats(
+    conversationId: string,
+    args: Record<string, unknown>
+  ): Promise<AgentToolCallResult> {
+    if (!this.peerChatActions) {
+      return failure('Chat-to-chat messaging is not enabled in this session.');
+    }
+    const query =
+      typeof args.query === 'string' && args.query.trim() ? args.query.trim() : undefined;
+    const rawProjectId = args.project_id ?? args.projectId;
+    const projectId =
+      typeof rawProjectId === 'string' && rawProjectId.trim() ? rawProjectId.trim() : undefined;
+    const rawIncludeCurrent = args.include_current ?? args.includeCurrent;
+    const includeCurrent = typeof rawIncludeCurrent === 'boolean' ? rawIncludeCurrent : undefined;
+    const limit =
+      typeof args.limit === 'number' && Number.isFinite(args.limit) ? args.limit : undefined;
+
+    const result = await this.peerChatActions.listChats({
+      callerConversationId: conversationId,
+      query,
+      projectId,
+      includeCurrent,
+      limit,
+    });
+    if (!result.success) {
+      return failure(result.error);
+    }
+    return text(JSON.stringify(result.data, null, 2));
+  }
+
+  private async runReadChatMessages(
+    conversationId: string,
+    args: Record<string, unknown>
+  ): Promise<AgentToolCallResult> {
+    if (!this.peerChatActions) {
+      return failure('Chat-to-chat messaging is not enabled in this session.');
+    }
+    const target = typeof args.target === 'string' ? args.target.trim() : '';
+    if (!target) {
+      return failure('Parameter "target" must be a non-empty chat identifier or title.');
+    }
+    const limit =
+      typeof args.limit === 'number' && Number.isFinite(args.limit) ? args.limit : undefined;
+    const rawWakeIfNeeded = args.wake_if_needed ?? args.wakeIfNeeded;
+    const wakeIfNeeded = typeof rawWakeIfNeeded === 'boolean' ? rawWakeIfNeeded : undefined;
+
+    const result = await this.peerChatActions.readChatMessages({
+      callerConversationId: conversationId,
+      target,
+      limit,
+      wakeIfNeeded,
+    });
+    if (!result.success) {
+      return failure(result.error);
+    }
+    return text(JSON.stringify(result.data, null, 2));
+  }
+
+  private async runSendChatMessage(
+    conversationId: string,
+    args: Record<string, unknown>
+  ): Promise<AgentToolCallResult> {
+    if (!this.peerChatActions) {
+      return failure('Chat-to-chat messaging is not enabled in this session.');
+    }
+    const target = typeof args.target === 'string' ? args.target.trim() : '';
+    if (!target) {
+      return failure('Parameter "target" must be a non-empty chat identifier or title.');
+    }
+    const message = typeof args.message === 'string' ? args.message.trim() : '';
+    if (!message) {
+      return failure('Parameter "message" must be a non-empty string.');
+    }
+    let delivery: PeerMessageDelivery | undefined;
+    if (args.delivery !== undefined) {
+      if (args.delivery === 'auto' || args.delivery === 'queue' || args.delivery === 'steer') {
+        delivery = args.delivery;
+      } else {
+        return failure('Parameter "delivery" must be one of "auto", "queue", or "steer".');
+      }
+    }
+    const rawExpectReply = args.expect_reply ?? args.expectReply;
+    const expectReply = typeof rawExpectReply === 'boolean' ? rawExpectReply : undefined;
+
+    const result = await this.peerChatActions.sendChatMessage({
+      callerConversationId: conversationId,
+      target,
+      message,
+      delivery,
+      expectReply,
+    });
+    if (!result.success) {
+      return failure(result.error);
+    }
+    return text(JSON.stringify(result.data, null, 2));
   }
 
   private async runCreateProject(args: Record<string, unknown>): Promise<AgentToolCallResult> {

@@ -1,6 +1,6 @@
 import { AgentStatus } from '@orkestra/ui/react/components';
-import { Button, Tooltip } from '@orkestra/ui/react/primitives';
-import { ExternalLink, Maximize2, Minimize2, X } from 'lucide-react';
+import { Button, Tooltip, toast } from '@orkestra/ui/react/primitives';
+import { Check, Copy, ExternalLink, Maximize2, Minimize2, X } from 'lucide-react';
 import { observer } from 'mobx-react-lite';
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import {
@@ -10,6 +10,7 @@ import {
 } from '@core/features/board/api/browser/board-drag-store';
 import { getBoardStore } from '@core/features/board/contributions/app-stores';
 import { taskAgentStatus } from '@core/features/conversations/api/browser/conversation-selectors';
+import { conversationRegistry } from '@core/features/conversations/api/browser/stores/conversation-registry';
 import { getTaskStore } from '@core/features/tasks/api/browser/task-state/task-selectors';
 import { EmbeddedTaskView } from '@core/features/tasks/contributions/browser/embedded-task-view';
 import { taskViewDef } from '@core/features/tasks/contributions/views';
@@ -49,12 +50,52 @@ export const BoardTile = observer(function BoardTile({
   const { navigate } = useNavigate();
   const focus = () => onFocus(taskId);
   const cleanupDragRef = useRef<(() => void) | null>(null);
+  const copyResetTimerRef = useRef<number | null>(null);
   const [dragChipPos, setDragChipPos] = useState<{ x: number; y: number } | null>(null);
+  const [chatIdCopied, setChatIdCopied] = useState(false);
 
-  useEffect(() => () => cleanupDragRef.current?.(), []);
+  useEffect(
+    () => () => {
+      cleanupDragRef.current?.();
+      if (copyResetTimerRef.current !== null) {
+        window.clearTimeout(copyResetTimerRef.current);
+      }
+    },
+    []
+  );
 
   const task = getTaskStore(projectId, taskId);
   const dragLabel = task?.data.name || boardProjectName(projectId) || 'Görev';
+  const convManager = conversationRegistry.get(taskId);
+  const chatId =
+    (convManager
+      ? ([...convManager.activeAcpSessionIds][0] ??
+        [...convManager.activeTuiSessionIds][0] ??
+        [...convManager.conversations.keys()][0])
+      : undefined) ?? taskId;
+
+  const handleCopyChatId = () => {
+    void navigator.clipboard.writeText(chatId).then(
+      () => {
+        setChatIdCopied(true);
+        if (copyResetTimerRef.current !== null) {
+          window.clearTimeout(copyResetTimerRef.current);
+        }
+        copyResetTimerRef.current = window.setTimeout(() => {
+          setChatIdCopied(false);
+          copyResetTimerRef.current = null;
+        }, 1500);
+        toast('Sohbet kimliği kopyalandı', {
+          description: `${chatId.slice(0, 8)}… — başka bir sohbete yapıştırıp bu sohbete mesaj atabilirsin.`,
+        });
+      },
+      () => {
+        toast.error('Kopyalanamadı', {
+          description: 'Sohbet kimliği panoya kopyalanamadı.',
+        });
+      }
+    );
+  };
 
   const startHeaderDrag = (e: React.PointerEvent<HTMLElement>) => {
     if (e.button !== 0 || isMaximized) return;
@@ -145,6 +186,13 @@ export const BoardTile = observer(function BoardTile({
           className="flex shrink-0 items-center gap-0.5"
           onDoubleClick={(event) => event.stopPropagation()}
         >
+          <TileAction label="Sohbet kimliğini kopyala" onClick={handleCopyChatId}>
+            {chatIdCopied ? (
+              <Check className="size-3.5 text-emerald-400" />
+            ) : (
+              <Copy className="size-3.5" />
+            )}
+          </TileAction>
           <TileAction
             label={isMaximized ? 'Izgaraya dön' : 'Büyüt (çift tık)'}
             onClick={() => onToggleMaximize(taskId)}

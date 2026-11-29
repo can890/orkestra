@@ -1,7 +1,8 @@
+import { parsePeerChatMessage } from './peer-chat-message';
+
 // Sabitlenmiş istek hapında gösterilecek tek satırlık metin (DOM bağımlılığı yok, test edilebilir).
 
-/** İsteğin ilk anlamlı satırı; Markdown işaretleri ve fazla boşluk atılır. */
-export function pinnedPromptLine(text: string): string {
+function cleanSingleLine(text: string): string {
   const firstLine =
     text
       .split('\n')
@@ -13,4 +14,14 @@ export function pinnedPromptLine(text: string): string {
     .replace(/[*_`~]+/g, '')
     .replace(/\s+/g, ' ')
     .trim();
+}
+
+/** İsteğin ilk anlamlı satırı; Markdown işaretleri ve fazla boşluk atılır. */
+export function pinnedPromptLine(text: string): string {
+  const peer = parsePeerChatMessage(text);
+  if (peer) {
+    const bodyLine = cleanSingleLine(peer.body);
+    return bodyLine ? `«${peer.senderTitle}» → ${bodyLine}` : `«${peer.senderTitle}»`;
+  }
+  return cleanSingleLine(text);
 }
