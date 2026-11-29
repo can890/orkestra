@@ -1,3 +1,5 @@
+import { isFreeChatProjectId } from '@core/primitives/projects/api';
+
 /** Presentation capability sent privately; never replaces the visible user request. */
 export async function withArtifactOutputContext(
   context?: string | Promise<string | undefined>
@@ -15,4 +17,34 @@ export async function withArtifactOutputContext(
   ]
     .filter(Boolean)
     .join('\n\n');
+}
+
+/**
+ * Serbest sohbetlerde projeye terfi aracını, taşınmış sohbetlerde ise güncel proje çalışma
+ * dizinini gizli bağlam olarak ekler.
+ */
+export async function withProjectWorkspaceContext(
+  params: {
+    projectId: string;
+    activeWorkspacePath?: string | null;
+    conversationCwd?: string | null;
+  },
+  context?: string | Promise<string | undefined>
+): Promise<string | undefined> {
+  const existing = await context;
+  let note: string | undefined;
+
+  if (isFreeChatProjectId(params.projectId)) {
+    note =
+      'This conversation started as a free chat outside any project. Whenever the user asks to create a project folder/workspace for their idea (or move this chat to a project), call the orkestra-extras tool create_project_and_move_chat (or move_chat_to_project for an existing project) instead of only running mkdir: Sovra will create the folder, register it under Projects in the sidebar, and automatically move this conversation there.';
+  } else if (
+    params.activeWorkspacePath &&
+    params.conversationCwd &&
+    params.activeWorkspacePath.replace(/[\\/]+$/, '') !==
+      params.conversationCwd.replace(/[\\/]+$/, '')
+  ) {
+    note = `The active Sovra project workspace for this conversation is now "${params.activeWorkspacePath}" (this chat was moved from "${params.conversationCwd}"). Create, edit, and run all project files and commands inside "${params.activeWorkspacePath}".`;
+  }
+
+  return [existing, note].filter(Boolean).join('\n\n') || undefined;
 }

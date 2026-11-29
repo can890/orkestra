@@ -34,6 +34,7 @@ import type {
 } from '@core/services/agent-tools/api/agent-tools';
 import { AGENT_TOOLS_BRIDGE_ENV } from '@core/services/agent-tools/node/agent-tools-bridge';
 import type { AgentToolsBridgeHost } from '@core/services/agent-tools/node/agent-tools-host';
+import type { ProjectChatActions } from './project-chat-actions';
 
 const execFileAsync = promisify(execFile);
 
@@ -41,9 +42,11 @@ export const T3_EXTRAS_MCP_SERVER_NAME = 'orkestra-extras';
 export const T3_EXTRAS_TOOLS_SERVER_ID = 't3-extras';
 
 const T3_EXTRAS_INSTRUCTIONS = [
-  'Orkestra workflow tools for live step checklists, interactive in-chat mini terminals, secrets, git worktrees, and GitHub PR/CI checks.',
+  'Orkestra workflow tools for live step checklists, interactive in-chat mini terminals, automatic project creation/chat migration, secrets, git worktrees, and GitHub PR/CI checks.',
   '- Use update_steps to show and update a live checklist in the chat UI for any multi-step task (mark active step in_progress and completed steps completed).',
   '- Use open_mini_terminal whenever the user should run, watch, or interact with a shell command right inside the chat (e.g. dev servers, interactive logins/QR pairing, sudo/ssh commands, installs, tests, or quick diagnostics). Sovra renders an interactive mini terminal card in the conversation where the user can edit/run it inline or launch it in the side terminal.',
+  '- Use create_project_and_move_chat whenever the user (especially in a free chat outside a project) asks to create a new project folder/workspace for their idea and move this conversation into it. Sovra creates the directory, adds it to Projects in the sidebar, and moves this chat there automatically.',
+  '- Use move_chat_to_project when the user asks to move the current chat into an existing Sovra project.',
   '- Use request_secret when a command needs a secret/token/PIN from the user; never ask for secrets in plain chat.',
   '- Use worktree_status to inspect current branch, worktree path, and origin/main divergence.',
   '- Use pull_request_status, ci_logs, and ci_rerun to inspect PR readiness and debug failed GitHub Actions runs.',
@@ -124,9 +127,83 @@ const UPDATE_STEPS_TOOL = {
   annotations: { title: 'Update live step checklist', readOnlyHint: true, openWorldHint: false },
 } as const;
 
+const CREATE_PROJECT_AND_MOVE_CHAT_TOOL = {
+  name: 'create_project_and_move_chat',
+  description:
+    'Create a new local project folder on disk, register it as a Project in Sovra (under Projects in the sidebar), and automatically move the current chat into that project. Use this whenever the user asks to create a project folder/workspace for what you are discussing and move the chat there.',
+  inputSchema: {
+    type: 'object',
+    properties: {
+      name: {
+        type: 'string',
+        description:
+          'Project display name and folder name (e.g. "fatura-takip" or "Fatura Takip").',
+      },
+      parent_directory: {
+        type: 'string',
+        description:
+          'Optional parent directory in which to create the project folder (e.g. "~/Developer"). Omit to use Sovra’s default projects directory.',
+      },
+      path: {
+        type: 'string',
+        description:
+          'Optional exact full path for the new project folder (e.g. "/Users/selim/Developer/fatura-takip"). Omit to derive automatically from name.',
+      },
+      init_git: {
+        type: 'boolean',
+        description: 'Whether to initialize a git repository in the new project folder (default: true).',
+      },
+      chat_title: {
+        type: 'string',
+        description:
+          'Optional concise title for this chat once moved into the project (defaults to the current title or project name if still "Yeni sohbet").',
+      },
+    },
+    required: ['name'],
+    additionalProperties: false,
+  },
+  annotations: {
+    title: 'Create project & move chat',
+    readOnlyHint: false,
+    openWorldHint: false,
+  },
+} as const;
+
+const MOVE_CHAT_TO_PROJECT_TOOL = {
+  name: 'move_chat_to_project',
+  description:
+    'Move the current chat into an existing Sovra project by project_id, project_name, or project_path.',
+  inputSchema: {
+    type: 'object',
+    properties: {
+      project_id: { type: 'string', description: 'Existing Sovra project ID.' },
+      project_name: {
+        type: 'string',
+        description: 'Existing Sovra project name (case-insensitive match).',
+      },
+      project_path: {
+        type: 'string',
+        description: 'Existing Sovra project directory path.',
+      },
+      chat_title: {
+        type: 'string',
+        description: 'Optional concise title for this chat once moved.',
+      },
+    },
+    additionalProperties: false,
+  },
+  annotations: {
+    title: 'Move chat to existing project',
+    readOnlyHint: false,
+    openWorldHint: false,
+  },
+} as const;
+
 const T3_EXTRAS_TOOLS = [
   UPDATE_STEPS_TOOL,
   OPEN_MINI_TERMINAL_TOOL,
+  CREATE_PROJECT_AND_MOVE_CHAT_TOOL,
+  MOVE_CHAT_TO_PROJECT_TOOL,
   {
     name: 'request_secret',
     description:
@@ -200,6 +277,7 @@ export type T3AgentToolsDeps = {
   tools: AgentToolsBridgeHost;
   secretsTmpDir: string;
   logger: Logger;
+  projectChatActions?: ProjectChatActions;
 };
 
 async function secureDelete(filePath: string): Promise<void> {
@@ -303,9 +381,12 @@ export class T3AgentTools implements ConversationMcpServerProvider {
   private readonly tokens = new Map<string, string>();
   private readonly contextByToken = new Map<
     string,
-    { conversationId: string; cwd?: string; isLocal: boolean }
+    { conversationId: string; cwd?: string; projectId?: string; taskId?: string; isLocal: boolean }
   >();
-  private readonly contextByConv = new Map<string, { cwd?: string; isLocal: boolean }>();
+  private readonly contextByConv = new Map<
+    string,
+    { cwd?: string; projectId?: string; taskId?: string; isLocal: boolean }
+  >();
   private readonly secretFiles = new Set<string>();
   private readonly unregister: () => void;
 
@@ -320,13 +401,19 @@ export class T3AgentTools implements ConversationMcpServerProvider {
 
   async conversationMcpServers(context: ConversationToolContext): Promise<AgentToolsMcpServer[]> {
     const isLocal = isLocalHostRef(context.host);
-    const cwd = (context as { cwd?: string; workspacePath?: string }).cwd ??
-      (context as { workspacePath?: string }).workspacePath;
-    this.contextByConv.set(context.conversationId, { cwd, isLocal });
+    const cwd = (context as { cwd?: string; workspacePath?: string | null }).cwd ??
+      context.workspacePath ??
+      undefined;
+    this.contextByConv.set(context.conversationId, {
+      cwd,
+      projectId: context.projectId,
+      taskId: context.taskId,
+      isLocal,
+    });
     const server = await this.deps.tools.bridgeServer({
       name: T3_EXTRAS_MCP_SERVER_NAME,
       host: context.host,
-      token: this.tokenFor(context.conversationId, cwd, isLocal),
+      token: this.tokenFor(context.conversationId, cwd, context.projectId, context.taskId, isLocal),
       env: AGENT_TOOLS_BRIDGE_ENV,
       serverId: T3_EXTRAS_TOOLS_SERVER_ID,
     });
@@ -341,14 +428,38 @@ export class T3AgentTools implements ConversationMcpServerProvider {
     this.secretFiles.clear();
   }
 
-  private tokenFor(conversationId: string, cwd: string | undefined, isLocal: boolean): string {
+  private tokenFor(
+    conversationId: string,
+    cwd: string | undefined,
+    projectId: string | undefined,
+    taskId: string | undefined,
+    isLocal: boolean
+  ): string {
     let token = this.tokens.get(conversationId);
     if (!token) {
       token = randomBytes(32).toString('hex');
       this.tokens.set(conversationId, token);
     }
-    this.contextByToken.set(token, { conversationId, cwd, isLocal });
+    this.contextByToken.set(token, { conversationId, cwd, projectId, taskId, isLocal });
     return token;
+  }
+
+  private updateMovedConversationContext(
+    conversationIds: readonly string[],
+    projectId: string,
+    projectPath: string
+  ): void {
+    for (const convId of conversationIds) {
+      const existing = this.contextByConv.get(convId);
+      if (existing) {
+        this.contextByConv.set(convId, { ...existing, projectId, cwd: projectPath });
+      }
+      const token = this.tokens.get(convId);
+      const tokenCtx = token ? this.contextByToken.get(token) : undefined;
+      if (token && tokenCtx) {
+        this.contextByToken.set(token, { ...tokenCtx, projectId, cwd: projectPath });
+      }
+    }
   }
 
   private async handle(
@@ -359,10 +470,16 @@ export class T3AgentTools implements ConversationMcpServerProvider {
     const convCtx = this.contextByConv.get(conversationId);
     const isLocal = convCtx?.isLocal ?? true;
     if (method === 'describe') {
+      const localTools = this.deps.projectChatActions
+        ? T3_EXTRAS_TOOLS
+        : T3_EXTRAS_TOOLS.filter(
+            (tool) =>
+              tool.name !== 'create_project_and_move_chat' && tool.name !== 'move_chat_to_project'
+          );
       return {
         name: T3_EXTRAS_MCP_SERVER_NAME,
         instructions: isLocal ? T3_EXTRAS_INSTRUCTIONS : REMOTE_EXTRAS_INSTRUCTIONS,
-        tools: isLocal ? T3_EXTRAS_TOOLS : [UPDATE_STEPS_TOOL, OPEN_MINI_TERMINAL_TOOL],
+        tools: isLocal ? localTools : [UPDATE_STEPS_TOOL, OPEN_MINI_TERMINAL_TOOL],
       };
     }
     if (method !== 'call') throw new Error(`Unknown method: ${method}`);
@@ -387,6 +504,10 @@ export class T3AgentTools implements ConversationMcpServerProvider {
     }
 
     switch (name) {
+      case 'create_project_and_move_chat':
+        return this.runCreateProjectAndMoveChat(conversationId, convCtx?.taskId, args);
+      case 'move_chat_to_project':
+        return this.runMoveChatToProject(conversationId, convCtx?.taskId, args);
       case 'request_secret':
         return this.runRequestSecret(args);
       case 'worktree_status':
@@ -400,6 +521,92 @@ export class T3AgentTools implements ConversationMcpServerProvider {
       default:
         return failure(`Unknown tool: ${name}`);
     }
+  }
+
+  private async runCreateProjectAndMoveChat(
+    conversationId: string,
+    taskId: string | undefined,
+    args: Record<string, unknown>
+  ): Promise<AgentToolCallResult> {
+    if (!this.deps.projectChatActions) {
+      return failure('Project creation and chat migration is not enabled in this session.');
+    }
+    if (!taskId) {
+      return failure('Cannot identify the current chat task to move.');
+    }
+    const name = typeof args.name === 'string' ? args.name.trim() : '';
+    if (!name) {
+      return failure('Parameter "name" must be a non-empty project name.');
+    }
+    const parentDirectory =
+      typeof args.parent_directory === 'string' && args.parent_directory.trim()
+        ? args.parent_directory.trim()
+        : undefined;
+    const path =
+      typeof args.path === 'string' && args.path.trim() ? args.path.trim() : undefined;
+    const initGit = typeof args.init_git === 'boolean' ? args.init_git : true;
+    const chatTitle =
+      typeof args.chat_title === 'string' && args.chat_title.trim()
+        ? args.chat_title.trim()
+        : undefined;
+
+    const result = await this.deps.projectChatActions.createProjectAndMoveChat({
+      taskId,
+      name,
+      parentDirectory,
+      path,
+      initGit,
+      chatTitle,
+    });
+    if (!result.success) {
+      return failure(result.error);
+    }
+    const ids = new Set<string>([conversationId, ...result.data.conversationIds]);
+    this.updateMovedConversationContext([...ids], result.data.projectId, result.data.projectPath);
+    return text(JSON.stringify(result.data, null, 2));
+  }
+
+  private async runMoveChatToProject(
+    conversationId: string,
+    taskId: string | undefined,
+    args: Record<string, unknown>
+  ): Promise<AgentToolCallResult> {
+    if (!this.deps.projectChatActions) {
+      return failure('Chat migration is not enabled in this session.');
+    }
+    if (!taskId) {
+      return failure('Cannot identify the current chat task to move.');
+    }
+    const projectId =
+      typeof args.project_id === 'string' && args.project_id.trim()
+        ? args.project_id.trim()
+        : undefined;
+    const projectName =
+      typeof args.project_name === 'string' && args.project_name.trim()
+        ? args.project_name.trim()
+        : undefined;
+    const projectPath =
+      typeof args.project_path === 'string' && args.project_path.trim()
+        ? args.project_path.trim()
+        : undefined;
+    const chatTitle =
+      typeof args.chat_title === 'string' && args.chat_title.trim()
+        ? args.chat_title.trim()
+        : undefined;
+
+    const result = await this.deps.projectChatActions.moveChatToProject({
+      taskId,
+      projectId,
+      projectName,
+      projectPath,
+      chatTitle,
+    });
+    if (!result.success) {
+      return failure(result.error);
+    }
+    const ids = new Set<string>([conversationId, ...result.data.conversationIds]);
+    this.updateMovedConversationContext([...ids], result.data.projectId, result.data.projectPath);
+    return text(JSON.stringify(result.data, null, 2));
   }
 
   private runUpdateSteps(args: Record<string, unknown>): AgentToolCallResult {

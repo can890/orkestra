@@ -46,6 +46,8 @@ export type Conversation = {
   agentStatusSeen?: boolean;
   /** Transport type: 'pty' (default) uses the terminal/PTY path; 'acp' uses the Agent Client Protocol. */
   type?: ConversationType;
+  /** Konuşma oturumunun başlatıldığı dondurulmuş çalışma dizini (projeye taşınan sohbetlerde hedef dizinden ayrışabilir). */
+  cwd?: string;
 };
 
 export type ConversationEvent =

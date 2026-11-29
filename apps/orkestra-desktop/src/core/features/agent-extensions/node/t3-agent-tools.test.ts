@@ -1,8 +1,16 @@
 import { mkdtemp, readdir, rm, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
-import { parseSecretDialogOutput, purgeLeftoverSecretFiles } from './t3-agent-tools';
+import { LOCAL_HOST_REF } from '@orkestra/core/primitives/host/api';
+import { ok } from '@orkestra/shared';
+import { noopLogger } from '@orkestra/shared/logger';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { FREE_CHAT_PROJECT_ID } from '@core/primitives/projects/api';
+import {
+  T3AgentTools,
+  parseSecretDialogOutput,
+  purgeLeftoverSecretFiles,
+} from './t3-agent-tools';
 
 describe('parseSecretDialogOutput', () => {
   it('returns the typed value only when the user pressed Gönder', () => {
@@ -50,5 +58,110 @@ describe('purgeLeftoverSecretFiles', () => {
     expect(await purgeLeftoverSecretFiles(join(tmpdir(), 'orkestra-no-such-dir'), Date.now())).toBe(
       0
     );
+  });
+});
+
+describe('T3AgentTools project creation & chat migration', () => {
+  it('exposes create_project_and_move_chat and move_chat_to_project and delegates cleanly', async () => {
+    let registeredHandler:
+      | ((conversationId: string, method: string, params: Record<string, unknown>) => Promise<unknown>)
+      | undefined;
+    const toolsHost = {
+      register: vi.fn((spec: { handle: typeof registeredHandler }) => {
+        registeredHandler = spec.handle;
+        return () => undefined;
+      }),
+      bridgeServer: vi.fn(async () => ({
+        name: 'orkestra-extras',
+        command: 'node',
+        args: [],
+      })),
+    };
+    const createProjectAndMoveChat = vi.fn(async () =>
+      ok({
+        created: true,
+        moved: true,
+        projectId: 'proj-new',
+        projectName: 'fatura-takip',
+        projectPath: '/Users/test/orkestra/repositories/fatura-takip',
+        workspaceId: 'ws-new',
+        previousProjectId: FREE_CHAT_PROJECT_ID,
+        taskId: 'task-1',
+        taskName: 'fatura-takip',
+        conversationIds: ['conv-1'],
+        note: 'ready',
+      })
+    );
+    const moveChatToProject = vi.fn(async () =>
+      ok({
+        created: false,
+        moved: true,
+        projectId: 'proj-existing',
+        projectName: 'cansellerai',
+        projectPath: '/Users/test/cansellerai',
+        workspaceId: 'ws-existing',
+        previousProjectId: FREE_CHAT_PROJECT_ID,
+        taskId: 'task-1',
+        taskName: 'cansellerai',
+        conversationIds: ['conv-1'],
+        note: 'moved',
+      })
+    );
+
+    const service = new T3AgentTools({
+      tools: toolsHost as never,
+      secretsTmpDir: join(tmpdir(), 'orkestra-test-secrets'),
+      logger: noopLogger,
+      projectChatActions: { createProjectAndMoveChat, moveChatToProject },
+    });
+
+    await service.conversationMcpServers({
+      conversationId: 'conv-1',
+      projectId: FREE_CHAT_PROJECT_ID,
+      taskId: 'task-1',
+      workspaceId: 'ws-free',
+      host: LOCAL_HOST_REF,
+      workspacePath: '/Users/test/.local/share/orkestra/free-chats',
+    });
+
+    const described = (await registeredHandler!('conv-1', 'describe', {})) as {
+      tools: Array<{ name: string }>;
+    };
+    expect(described.tools.map((t) => t.name)).toContain('create_project_and_move_chat');
+    expect(described.tools.map((t) => t.name)).toContain('move_chat_to_project');
+
+    const createdResult = (await registeredHandler!('conv-1', 'call', {
+      name: 'create_project_and_move_chat',
+      arguments: { name: 'fatura-takip', init_git: true },
+    })) as { content: Array<{ text: string }>; isError?: boolean };
+    expect(createdResult.isError).toBeUndefined();
+    expect(createProjectAndMoveChat).toHaveBeenCalledWith({
+      taskId: 'task-1',
+      name: 'fatura-takip',
+      parentDirectory: undefined,
+      path: undefined,
+      initGit: true,
+      chatTitle: undefined,
+    });
+    expect(JSON.parse(createdResult.content[0]!.text)).toMatchObject({
+      projectId: 'proj-new',
+      projectPath: '/Users/test/orkestra/repositories/fatura-takip',
+      moved: true,
+    });
+
+    const movedResult = (await registeredHandler!('conv-1', 'call', {
+      name: 'move_chat_to_project',
+      arguments: { project_name: 'cansellerai' },
+    })) as { content: Array<{ text: string }>; isError?: boolean };
+    expect(movedResult.isError).toBeUndefined();
+    expect(moveChatToProject).toHaveBeenCalledWith({
+      taskId: 'task-1',
+      projectId: undefined,
+      projectName: 'cansellerai',
+      projectPath: undefined,
+      chatTitle: undefined,
+    });
+
+    service.dispose();
   });
 });

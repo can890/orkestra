@@ -174,6 +174,43 @@ export class BoardStore {
   }
 
   /**
+   * Bir görev başka bir projeye taşındığında Pano üzerindeki karosunun `projectId` alanını
+   * karoyu kapatmadan yerinde günceller.
+   */
+  rebindTaskProject(taskId: string, nextProjectId: string): void {
+    this.mutateState((current) => {
+      let changed = false;
+      const nextTiles = current.tiles.map((tile) => {
+        if (tile.taskId === taskId && tile.projectId !== nextProjectId) {
+          changed = true;
+          return { ...tile, projectId: nextProjectId };
+        }
+        return tile;
+      });
+      const rewriteNode = (node: BoardLayoutNode): BoardLayoutNode => {
+        if (node.kind === 'tile') {
+          if (node.taskId === taskId && node.projectId !== nextProjectId) {
+            changed = true;
+            return { ...node, projectId: nextProjectId };
+          }
+          return node;
+        }
+        const nextChildren = node.children.map(rewriteNode);
+        return nextChildren.some((c, i) => c !== node.children[i])
+          ? { ...node, children: nextChildren }
+          : node;
+      };
+      const nextLayout = current.layout ? rewriteNode(current.layout) : undefined;
+      if (!changed) return current;
+      return {
+        version: '1',
+        tiles: nextTiles,
+        ...(nextLayout && nextLayout.kind === 'split' ? { layout: nextLayout } : {}),
+      };
+    });
+  }
+
+  /**
    * Writes only after the stored value has loaded, so an early click cannot overwrite the saved
    * layout with the default.
    */

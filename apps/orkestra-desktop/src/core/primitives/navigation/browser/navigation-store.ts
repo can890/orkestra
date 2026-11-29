@@ -198,6 +198,29 @@ export class NavigationStore implements NavigationParticipantHost {
     }
   }
 
+  /**
+   * Bir konu (ör. başka projeye taşınan görev) yeni bir ViewRef ile yeniden bağlandığında
+   * geçmiş kayıtlarını ve aktif görünümü kullanıcıyı sohbetten atmadan günceller.
+   */
+  rebindSubject(subject: Subject, nextRef: ViewRef): void {
+    const affects = (ref: ViewRef): boolean => {
+      const definition = this._host.views.byId(ref.viewId);
+      const refSubject = definition?.subject?.(ref.params as never);
+      return refSubject?.kind === subject.kind && refSubject.key === subject.key;
+    };
+
+    this._history.rewrite((entry) =>
+      affects(entry.ref) ? this.entryFor(nextRef, entry.location) : entry
+    );
+    for (const [viewId, ref] of this._lastRefByViewId) {
+      if (affects(ref)) this._lastRefByViewId.set(viewId, nextRef);
+    }
+    if (affects(this._currentRef)) {
+      const resolved = this.resolveChain(nextRef);
+      this.commit(resolved, 'refinement', 'direct');
+    }
+  }
+
   applyEntry(entry: HistoryEntry): boolean {
     const definition = this._host.views.byId(entry.ref.viewId);
     const ref = definition?.safeRef(entry.ref.params);
@@ -301,7 +324,7 @@ export class NavigationStore implements NavigationParticipantHost {
     this._lastRefByViewId.set(ref.viewId, ref);
     this.onDidNavigate.emit({ from, to: ref, kind, source });
     if (kind !== 'refinement') {
-      if (modalStore.stack.some((entry) => entry.id === 'deleteTaskModal' && !entry.closing)) {
+      if (modalStore.stack?.some((entry) => entry.id === 'deleteTaskModal' && !entry.closing)) {
         log.warn('[delete-trace] navigation.dismissAllDeleteModal', {
           from: from.viewId,
           to: ref.viewId,

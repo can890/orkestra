@@ -3,6 +3,8 @@ import { comparer, reaction } from 'mobx';
 import { getConversationsClient } from '@core/features/conversations/api/browser/client';
 import { asAvailableProject } from '@core/features/projects/api/browser/stores/project-selectors';
 import { projectManagerStoreToken } from '@core/features/projects/contributions/app-store-tokens';
+import { getTasksWireClient } from '@core/features/tasks/api/browser/client';
+import { handleTaskMovedEvent } from '@core/features/tasks/api/browser/task-move-coordinator';
 import { taskManagerStoreToken } from '@core/features/tasks/contributions/browser/project-store-tokens';
 import { taskViewDef } from '@core/features/tasks/contributions/views';
 import { SidebarNavigationController } from '@core/features/workbench/browser/sidebar/sidebar-navigation';
@@ -33,6 +35,22 @@ export const workbenchAppStoreContributions: readonly AppScopedStoreContribution
       let stopProjectSync: (() => void) | undefined;
       let disposed = false;
       let unsubscribe: (() => void) | undefined;
+      let unsubscribeTaskEvents: (() => void) | undefined;
+      void getTasksWireClient()
+        .then(async (tasksClient) => {
+          if (disposed || !tasksClient.events) return;
+          const stopTasks = await tasksClient.events.subscribe(undefined, {
+            onEvent: (event) => {
+              if (disposed) return;
+              if (event.type === 'task-moved') {
+                void handleTaskMovedEvent(event);
+              }
+            },
+          });
+          if (disposed) stopTasks();
+          else unsubscribeTaskEvents = stopTasks;
+        })
+        .catch((error) => log.warn('Task move event subscription failed', error));
       void getConversationsClient()
         .then(async (client) => {
           if (disposed) return;
@@ -108,6 +126,7 @@ export const workbenchAppStoreContributions: readonly AppScopedStoreContribution
       sidebarSubscriptions.set(sidebar, () => {
         disposed = true;
         unsubscribe?.();
+        unsubscribeTaskEvents?.();
         unsubscribeSnoozeExpired();
         stopProjectSync?.();
         loading.clear();

@@ -1,5 +1,5 @@
 import { ok } from '@orkestra/shared';
-import { LiveJobFailedError } from '@orkestra/wire/live';
+import { createEventStreamHost, LiveJobFailedError } from '@orkestra/wire/live';
 import { cell } from '@orkestra/wire/state';
 import { expose } from '@orkestra/wire/state';
 import { createTestWire } from '@orkestra/wire/testing';
@@ -197,6 +197,8 @@ function createTaskWire() {
       mocks.deleteTasks(input),
     teardownTask: mocks.teardownTask,
     generateTaskName: vi.fn(async () => 'Task'),
+    moveTaskToProject: vi.fn(),
+    events: createEventStreamHost(tasksWireContract.events),
     taskList: taskListProvider,
     taskStats: taskStatsProvider,
     delete: vi.fn(),

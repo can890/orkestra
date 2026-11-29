@@ -403,6 +403,8 @@ export type ActivityItem = {
   kind: 'activity';
   id: string;
   steps: readonly (ChatThinking | ToolNode)[];
+  /** Aktif turda son adım tamamlanıp bir sonraki model yanıtı beklenirken tek satırı canlı tutar. */
+  pending?: boolean;
 };
 
 export type SyntheticItem =

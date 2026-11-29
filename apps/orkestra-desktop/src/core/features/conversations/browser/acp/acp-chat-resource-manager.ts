@@ -22,9 +22,18 @@ export class AcpChatResourceManager {
   private readonly _entries = new Map<string, Entry>();
 
   constructor(
-    private readonly projectId: string,
+    private projectId: string,
     private readonly taskId: string
   ) {}
+
+  rebindProject(nextProjectId: string): void {
+    if (this.projectId === nextProjectId) return;
+    this.projectId = nextProjectId;
+    const hostAccess = getProjectHostAccess(nextProjectId);
+    for (const entry of this._entries.values()) {
+      entry.store.rebindProject(nextProjectId, hostAccess);
+    }
+  }
 
   acquire(conversationId: string): AcpChatStore {
     let entry = this._entries.get(conversationId);
@@ -104,3 +113,11 @@ export function releaseAcpChatResourceManager(taskId: string): void {
   manager.dispose();
   _registry.delete(taskId);
 }
+
+export function rebindAcpChatResourceManagerProject(taskId: string, projectId: string): void {
+  _registry.get(taskId)?.rebindProject(projectId);
+}
+
+conversationRegistry.onRebindProject((taskId, projectId) => {
+  rebindAcpChatResourceManagerProject(taskId, projectId);
+});

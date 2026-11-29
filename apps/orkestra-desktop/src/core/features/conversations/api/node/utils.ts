@@ -43,6 +43,7 @@ export function mapConversationRowToConversation(row: ConversationRow): Conversa
     agentStatus: (row.agentStatus as AgentStatus | null) ?? null,
     agentStatusSeen: row.agentStatusSeen === 1,
     type: (row.type as ConversationType | null) ?? 'pty',
+    ...(row.cwd ? { cwd: row.cwd } : {}),
   };
 }
 

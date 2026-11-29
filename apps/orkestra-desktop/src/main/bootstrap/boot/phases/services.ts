@@ -20,7 +20,10 @@ import { AccountCredentialStore } from '@core/features/account/node/services/cre
 import { createOrkestraAccountService } from '@core/features/account/node/services/orkestra-account-service';
 import { ProviderTokenDispatcher } from '@core/features/account/node/services/provider-token-dispatcher';
 import { getPluginMetadata } from '@core/features/agents/api/node/plugin-registry';
+import { createProjectChatActions } from '@core/features/agent-extensions/node/project-chat-actions';
 import { AtlasAgentTools } from '@core/features/atlas/node/atlas-agent-tools';
+import { createProject } from '@core/features/projects/node/operations/create-project';
+import { ensureDefaultRepositoriesRoot } from '@core/features/projects/node/operations/ensure-default-repositories-root';
 import type { AtlasService } from '@core/features/atlas/node/atlas-service';
 import { createDesktopAtlasService } from '@core/features/atlas/node/desktop-atlas';
 import { AutomationsService } from '@core/features/automations/api/node/automations-service';
@@ -87,6 +90,7 @@ import type { ProjectDeletionDependencies } from '@core/features/projects/node/o
 import {
   getProjectById,
   getProjectByPath,
+  getProjects,
 } from '@core/features/projects/node/operations/getProjects';
 import { createProjectAttachmentAdapter } from '@core/features/projects/node/project-attachment-adapter';
 import { createProjectAttachmentManager } from '@core/features/projects/node/project-attachment-manager';
@@ -414,6 +418,17 @@ export async function bootServices(
   });
   appScope.add(() => phoneControl.dispose());
   // Ajan araç sunucuları (şef ve uygulama içi tarayıcı) için paylaşılan altyapı.
+  const projectChatActions = createProjectChatActions({
+    placement: workspacePlacement,
+    ensureDefaultRepositoriesRoot: (host) =>
+      ensureDefaultRepositoriesRoot({ placement: workspacePlacement, runtimes }, host),
+    createProject: (params) => createProject({ db, runtimes }, params),
+    getProjectById: (projectId) => getProjectById(db, projectId),
+    getProjectByPath: (host, projectPath) => getProjectByPath(db, host, projectPath),
+    getProjects: () => getProjects(db),
+    // Late-bound: taskService bu fazın hemen aşağısında kurulur; araç çağrıları açılış sonrası gelir.
+    moveTaskToProject: (input) => taskService.moveTaskToProject(input),
+  });
   const {
     agentTools,
     browserAgentTools,
@@ -437,6 +452,7 @@ export async function bootServices(
     isSimulatorAgentToolsEnabled: async () =>
       (await appSettingsService.get('simulator')).agentToolsEnabled,
     phoneControl,
+    projectChatActions,
   });
   // Atlas: kart metni başlık/commit iletisiyle aynı metin üretimiyle yazılır; servis aşağıda kurulur.
   const atlas = createDesktopAtlasService({

@@ -308,6 +308,58 @@ function toolNodeSegment(kind: ToolNode['kind']): ItemSegmenter {
   };
 }
 
+function flattenActivityCalls(tools: readonly ToolNode[]): Exclude<ToolNode, { kind: 'tool-group' }>[] {
+  const out: Exclude<ToolNode, { kind: 'tool-group' }>[] = [];
+  for (const tool of tools) {
+    if (tool.kind === 'tool-group') {
+      out.push(...flattenActivityCalls(tool.children));
+    } else {
+      out.push(tool);
+    }
+  }
+  return out;
+}
+
+function liveToolActionLabel(call: Exclude<ToolNode, { kind: 'tool-group' }>): string {
+  switch (call.kind) {
+    case 'read-tool-call':
+      return 'Dosya okunuyor';
+    case 'search-tool-call':
+      return 'Arama yapılıyor';
+    case 'create-file-tool-call':
+    case 'modify-file-tool-call':
+      return 'Dosya düzenleniyor';
+    case 'delete-file-tool-call':
+      return 'Dosya siliniyor';
+    case 'web-fetch-tool-call':
+      return 'Sayfa inceleniyor';
+    case 'execute-tool-call':
+      return 'Komut çalıştırılıyor';
+    case 'mcp-tool-call':
+      return 'Araç çalışıyor';
+    case 'unknown-tool-call': {
+      const normalized = call.name.trim().toLowerCase();
+      if (normalized.includes('read') || normalized.includes('view')) return 'Dosya okunuyor';
+      if (
+        normalized.includes('edit') ||
+        normalized.includes('write') ||
+        normalized.includes('replace')
+      ) {
+        return 'Dosya düzenleniyor';
+      }
+      if (normalized.includes('search') || normalized.includes('grep') || normalized.includes('find')) {
+        return 'Arama yapılıyor';
+      }
+      if (normalized.includes('command') || normalized.includes('exec') || normalized.includes('bash')) {
+        return 'Komut çalıştırılıyor';
+      }
+      return 'Araç çalışıyor';
+    }
+    default:
+      return 'Çalışıyor';
+  }
+}
+
 const activitySegmenter: ItemSegmenter = {
   kind: 'activity',
   chrome: COMPOSITE_CHROME,
@@ -331,10 +383,10 @@ const activitySegmenter: ItemSegmenter = {
         },
       ];
     });
-    const active = children.some((child) => child.headerState.active);
-    const hasActiveTool = tools.some((tool) => tool.status === 'running');
+    const active = Boolean(activity.pending) || children.some((child) => child.headerState.active);
     const awaitingPermission = children.some((child) => child.headerState.awaitingPermission);
-    const calls = tools.flatMap((tool) => (tool.kind === 'tool-group' ? tool.children : [tool]));
+    const calls = flattenActivityCalls(tools);
+    const runningCalls = calls.filter((call) => call.status === 'running');
     let startedAt: number | undefined;
     for (const step of activity.steps) {
       if (
@@ -346,9 +398,11 @@ const activitySegmenter: ItemSegmenter = {
       }
     }
     const label = active
-      ? hasActiveTool
-        ? 'Çalışıyor'
-        : 'Düşünüyor'
+      ? runningCalls.length > 1
+        ? `${runningCalls.length} araç çalışıyor`
+        : runningCalls.length === 1
+          ? liveToolActionLabel(runningCalls[0]!)
+          : 'Düşünüyor'
       : calls.length > 0
         ? toolGroupDisplayLabel(calls)
         : 'Düşündü';

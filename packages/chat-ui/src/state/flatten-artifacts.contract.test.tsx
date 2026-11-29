@@ -224,3 +224,94 @@ it('groups Antigravity thinking and tools into compact activity while keeping li
   const firstActivity = units[1]!.data as ItemNode;
   expect(firstActivity.children.map(({ item }) => item.id)).toEqual(['th1', 'x1']);
 });
+
+it('collapses interleaved thinking, unknown/mcp/file tools, and active plan updates into a single activity row for all providers', () => {
+  const mixedTurn = {
+    ...turn(
+      't-claude',
+      user('u1', 'Projeyi incele ve düzelt'),
+      { kind: 'thinking', id: 'th1', status: 'done', text: 'Step 1', startedAt: 1_700_000_000_000 },
+      {
+        kind: 'tool-group',
+        id: 'grp-1',
+        seq: 1,
+        label: '2 tools',
+        groupKind: 'tool-run',
+        status: 'done',
+        children: [
+          {
+            kind: 'unknown-tool-call',
+            id: 'unk-1',
+            seq: 1,
+            toolCallId: 'c1',
+            name: 'read_file',
+            toolKind: 'other',
+            title: 'read_file',
+            status: 'done',
+          },
+          {
+            kind: 'mcp-tool-call',
+            id: 'mcp-1',
+            seq: 2,
+            toolCallId: 'c2',
+            server: 'orkestra-extras',
+            tool: 'worktree_status',
+            title: 'worktree_status',
+            status: 'done',
+          },
+        ],
+      },
+      { kind: 'thinking', id: 'th2', status: 'done', text: 'Step 2', startedAt: 1_700_000_001_000 },
+      {
+        kind: 'unknown-tool-call',
+        id: 'unk-run',
+        seq: 3,
+        toolCallId: 'c3',
+        name: 'run_command',
+        toolKind: 'other',
+        title: 'run_command',
+        status: 'done',
+      },
+      {
+        kind: 'plan',
+        id: 'plan-1',
+        entries: [{ content: 'Dosyaları incele', status: 'in_progress', priority: 'medium' }],
+      },
+      { kind: 'thinking', id: 'th3', status: 'done', text: 'Step 3', startedAt: 1_700_000_002_000 },
+      {
+        kind: 'modify-file-tool-call',
+        id: 'mod-1',
+        seq: 4,
+        toolCallId: 'c4',
+        title: 'edit',
+        path: '/app/src/index.ts',
+        oldText: 'a',
+        newText: 'b',
+        status: 'done',
+      }
+    ),
+    providerId: 'claude',
+  };
+
+  // Aktif turda tüm düşünme + araç + ara plan güncellemeleri tek bir aktivite satırında toplanır
+  // ve altına ikinci bir "working" satırı yığılmaz (tek canlı satır).
+  const activeUnits = flattenTier(
+    [mixedTurn],
+    { ...segCtx, active: true, compactActivity: true },
+    SEGMENTERS,
+    UNIT_REGISTRY
+  );
+  expect(activeUnits.map((u) => u.kind)).toEqual(['message', 'plan', 'tool-group']);
+  const liveActivity = activeUnits[2]!.data as ItemNode;
+  expect(liveActivity.headerState.active).toBe(true);
+  expect((liveActivity.item as { name?: string }).name).toBe('Düşünüyor');
+  expect(liveActivity.children.map(({ item }) => item.id)).toEqual([
+    'th1',
+    'unk-1',
+    'mcp-1',
+    'th2',
+    'unk-run',
+    'th3',
+    'mod-1',
+  ]);
+});

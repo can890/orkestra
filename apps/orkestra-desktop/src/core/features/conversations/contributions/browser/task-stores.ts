@@ -23,6 +23,6 @@ export const conversationTaskStoreContributions: readonly ScopedStoreContributio
               : LOCAL_HOST_REF
           )
         ),
-      dispose: (_, { taskId }) => conversationRegistry.release(taskId),
+      dispose: (_, { taskId, projectId }) => conversationRegistry.release(taskId, projectId),
     }),
   ];

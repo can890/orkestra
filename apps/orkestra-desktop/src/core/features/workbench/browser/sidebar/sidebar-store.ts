@@ -716,6 +716,14 @@ export class SidebarStore {
     }
   }
 
+  /** Projeyi sol kenar çubuğunda kalıcı olarak açık duruma getirir. */
+  expandProject(projectId: string): void {
+    this._revealedProjectIds.add(projectId);
+    if (!this.state.expandedProjectIds.includes(projectId)) {
+      this.updateExpandedProjects((ids) => (ids.includes(projectId) ? ids : [...ids, projectId]));
+    }
+  }
+
   revealTask(projectId: string, taskId: string): void {
     this.revealProject(projectId);
     const ids = this.visibleTaskIdsForProject(projectId);

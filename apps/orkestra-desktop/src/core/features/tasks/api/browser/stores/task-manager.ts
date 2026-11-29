@@ -52,6 +52,7 @@ import type {
 } from '@core/primitives/tasks/api';
 import { observeReadableInAction } from '@core/primitives/wire/browser/mobx-readable';
 import { getTasksWireClient } from '../client';
+import { isTaskMovingFrom } from '../task-move-coordinator';
 
 type TaskMutationInvocation<Data, Error> = {
   result: SharedResult<{ data: Data; cursors: unknown[] }, Error>;
@@ -360,13 +361,28 @@ export class TaskManagerStore {
         }
         if (!isDeepEqual(current.data, task)) current.data = task;
       },
-      shouldKeepMissing: (_taskId, task) => isUnregistered(task),
+      shouldKeepMissing: (taskId, task) =>
+        isUnregistered(task) || isTaskMovingFrom(taskId, this.projectId),
       remove: (task, taskId) => {
         task.dispose();
-        getNavigation().invalidateSubject(taskSubject({ taskId }));
+        if (!isTaskMovingFrom(taskId, this.projectId)) {
+          getNavigation().invalidateSubject(taskSubject({ taskId }));
+        }
       },
     });
     await Promise.all(activeTaskReady);
+  }
+
+  /**
+   * Başka projeye taşınan görevin kaynak projedeki eski deposunu gezinmeyi sıfırlamadan temizler.
+   */
+  detachMovedTask(taskId: string): void {
+    const existing = this.tasks.get(taskId);
+    if (!existing) return;
+    runInAction(() => {
+      this.tasks.delete(taskId);
+    });
+    existing.dispose();
   }
 
   private _taskFromRow(row: TaskListRow): RegisteredTaskData {

@@ -203,9 +203,9 @@ export class AcpChatStore {
 
   constructor(
     readonly conversationId: string,
-    readonly projectId: string,
+    public projectId: string,
     readonly taskId: string,
-    readonly hostAccess?: ProjectHostAccess
+    public hostAccess?: ProjectHostAccess
   ) {
     const conversation = conversationRegistry.get(taskId)?.conversations.get(conversationId)?.data;
     this.historyKnown = conversation !== undefined && !conversation.sessionId;
@@ -214,8 +214,7 @@ export class AcpChatStore {
     this._scope = createScope({ label: `acp-chat:${conversationId}` });
     this.chatState = getChatUiRuntime().createChatState(this.chatContext, {
       uri: conversationId,
-      compactActivity:
-        conversation?.providerId === 'codex' || conversation?.providerId === 'antigravity',
+      compactActivity: true,
     });
     const cachedPrefix = getCachedPrefixTurns(conversationId);
     if (cachedPrefix && cachedPrefix.length > 0) {
@@ -241,6 +240,8 @@ export class AcpChatStore {
     );
 
     makeObservable(this, {
+      projectId: observable,
+      hostAccess: observable.ref,
       session: observable.ref,
       historyLoading: observable,
       sideChatSending: observable,
@@ -402,6 +403,16 @@ export class AcpChatStore {
       },
       (error: unknown) => getMementoClient().reportError(error)
     );
+  }
+
+  /**
+   * Görev başka bir projeye taşındığında canlı sohbet oturumunu kesmeden proje bağını günceller.
+   */
+  rebindProject(nextProjectId: string, nextHostAccess?: ProjectHostAccess): void {
+    runInAction(() => {
+      this.projectId = nextProjectId;
+      this.hostAccess = nextHostAccess;
+    });
   }
 
   get model(): string | null {

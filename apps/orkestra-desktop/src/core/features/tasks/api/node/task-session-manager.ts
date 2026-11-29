@@ -304,6 +304,40 @@ export class TaskSessionManager {
     return this._lifecycle.get(taskId)?.persistData;
   }
 
+  /**
+   * Bir sohbet/görev başka bir projeye taşındığında aktif çalışma oturumunu kapatmadan
+   * proje ve çalışma alanı eşlemesini günceller.
+   */
+  rebindTaskProject(
+    taskId: string,
+    next: {
+      projectId: string;
+      workspaceId: string;
+      sshConnectionId?: string;
+      runtimeWorkspace?: HostFileRef;
+    }
+  ): boolean {
+    const stored = this._lifecycle.get(taskId) as RuntimeStoredTask | undefined;
+    if (!stored) return false;
+    const prevProjectId = stored.projectId;
+    if (prevProjectId !== next.projectId) {
+      this.removeTaskFromProjectIndex(prevProjectId, taskId);
+      const byProject = this._tasksByProject.get(next.projectId) ?? new Set<string>();
+      byProject.add(taskId);
+      this._tasksByProject.set(next.projectId, byProject);
+      stored.projectId = next.projectId;
+    }
+    stored.persistData = {
+      ...stored.persistData,
+      workspaceId: next.workspaceId,
+      sshConnectionId: next.sshConnectionId,
+    };
+    if (next.runtimeWorkspace) {
+      stored.runtimeWorkspace = next.runtimeWorkspace;
+    }
+    return true;
+  }
+
   getBootstrapStatus(taskId: string): TaskBootstrapStatus {
     const state = this._lifecycle.state(taskId);
     switch (state.kind) {

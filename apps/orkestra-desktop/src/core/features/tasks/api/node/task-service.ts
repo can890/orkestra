@@ -26,6 +26,11 @@ import type {
   ProvisionResult as SessionProvisionResult,
 } from '@core/features/projects/api/node/project-provider';
 import { buildTaskFromWorkspace } from '@core/features/tasks/api/node/task-provider-assembly';
+import type {
+  MoveTaskToProjectError,
+  MoveTaskToProjectInput,
+  MoveTaskToProjectSuccess,
+} from '@core/features/tasks/api/wire-contract';
 import type { TaskSessionLaunchContextResolver } from '@core/features/tasks/api/node/task-session-launch-context';
 import type { TaskSessionManager } from '@core/features/tasks/api/node/task-session-manager';
 import { mapTaskRowToTask } from '@core/features/tasks/api/node/utils/utils';
@@ -79,6 +84,7 @@ import {
   type GhostFreeChatCleanupResult,
 } from '../../node/operations/ghost-free-chat-cleanup';
 import { renameTask } from '../../node/operations/renameTask';
+import { moveTaskToProject } from '../../node/operations/moveTaskToProject';
 import { restoreTask } from '../../node/operations/restoreTask';
 import { setTaskPinned } from '../../node/operations/setTaskPinned';
 import { updateLinkedIssue } from '../../node/operations/updateLinkedIssue';
@@ -682,6 +688,22 @@ export class TaskService implements Hookable<TaskLifecycleHooks> {
 
   async autoTitleTask(projectId: string, taskId: string, prompt: string): Promise<string | null> {
     return autoTitleTaskFromPrompt(this.dependencies.db, projectId, taskId, prompt);
+  }
+
+  async moveTaskToProject(
+    input: MoveTaskToProjectInput
+  ): Promise<Result<MoveTaskToProjectSuccess, MoveTaskToProjectError>> {
+    const result = await moveTaskToProject(
+      {
+        db: this.dependencies.db,
+        sessions: this.dependencies.sessions,
+      },
+      input
+    );
+    if (result.success) {
+      this._hooks.callHookBackground('task:updated', result.data.task);
+    }
+    return result;
   }
 
   async updateLinkedIssue(

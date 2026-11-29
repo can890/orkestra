@@ -38,6 +38,7 @@
  *                                 ChatRoot for the pinned-header overlay.
  */
 
+import { mcpAppsOfNode } from '@components/rows/mcp-app/mcp-app-node';
 import { isMiniTerminalNode } from '@components/rows/mini-terminal/mini-terminal-node';
 import { isOrchestraSpawnNode } from '@components/rows/tools/subagent/orchestra-tool';
 import { isWidgetNode } from '@components/rows/widget/widget-node';
@@ -71,6 +72,10 @@ function thinkingGroup(steps: readonly ChatThinking[]): ThinkingGroupItem {
   };
 }
 
+function isPlanChatItem(item: ChatItem): boolean {
+  return item.kind === 'plan' || item.kind === 'create-plan-tool-call';
+}
+
 function isActivityStep(item: ChatItem): item is ActivityItem['steps'][number] {
   switch (item.kind) {
     case 'thinking':
@@ -81,10 +86,16 @@ function isActivityStep(item: ChatItem): item is ActivityItem['steps'][number] {
     case 'read-tool-call':
     case 'search-tool-call':
     case 'web-fetch-tool-call':
+    case 'create-file-tool-call':
+    case 'modify-file-tool-call':
+    case 'delete-file-tool-call':
+    case 'mcp-tool-call':
+    case 'unknown-tool-call':
       return (
         !isOrchestraSpawnNode(item) &&
         !isWidgetNode(item) &&
         !isMiniTerminalNode(item) &&
+        mcpAppsOfNode(item).length === 0 &&
         !item.children?.length
       );
     default:
@@ -163,7 +174,7 @@ export function flattenTier(
     const items = turn.items as readonly ChatItem[];
     const compactActivity =
       'providerId' in turn
-        ? turn.providerId === 'codex' || turn.providerId === 'antigravity'
+        ? (ctx.compactActivity ?? Boolean(turn.providerId))
         : ctx.compactActivity;
 
     // Tamamlanan turun son asistan yanıtına çalışma süresini ve bitiş saatini damgala (T3 tarzı).
@@ -187,17 +198,30 @@ export function flattenTier(
       const item = items[i];
       if (compactActivity && isActivityStep(item)) {
         const steps: ActivityItem['steps'][number][] = [item];
+        const deferredPlans: ChatItem[] = [];
         i += 1;
         while (i < items.length) {
           const next = items[i];
-          if (!isActivityStep(next)) break;
-          steps.push(next);
-          i += 1;
+          if (isActivityStep(next)) {
+            steps.push(next);
+            i += 1;
+            continue;
+          }
+          // Aktif turda görev listesi kartı (update_steps / plan) zaten en alta veya composer
+          // üstüne yerleştirildiği için ara plan güncellemeleri düşünme+araç satırını parçalayıp
+          // alt alta yığmasın.
+          if (ctx.active && isPlanChatItem(next)) {
+            deferredPlans.push(next);
+            i += 1;
+            continue;
+          }
+          break;
         }
 
         // Bir komut araç grubuna dönüştüğünde açılır satırın kimliğini koru.
         const first = item.kind === 'tool-group' ? (item.children[0] ?? item) : item;
         segmentItem({ kind: 'activity', id: `${first.id}:activity`, steps });
+        for (const planItem of deferredPlans) segmentItem(planItem);
         continue;
       }
       if (item.kind !== 'thinking') {
@@ -240,25 +264,43 @@ export function flattenTier(
 
     const visibility = ctx.toolCallVisibility?.() ?? 'showAll';
     const showWorking = ctx.active && (visibility === 'zen' ? true : shouldShowWorking(items));
-    if (showWorking) {
-      const turnStartedAt =
-        typeof turn.startedAt === 'number' && turn.startedAt >= 1_000_000_000_000
-          ? turn.startedAt
-          : items.find(
-                (it) =>
-                  it.kind === 'message' &&
-                  typeof (it as ChatMessage).createdAt === 'number' &&
-                  ((it as ChatMessage).createdAt ?? 0) >= 1_000_000_000_000
-              )
-            ? ((
-                items.find(
-                  (it) =>
-                    it.kind === 'message' &&
-                    typeof (it as ChatMessage).createdAt === 'number' &&
-                    ((it as ChatMessage).createdAt ?? 0) >= 1_000_000_000_000
-                ) as ChatMessage
-              ).createdAt)
-            : undefined;
+    const turnStartedAt =
+      typeof turn.startedAt === 'number' && turn.startedAt >= 1_000_000_000_000
+        ? turn.startedAt
+        : (() => {
+            const firstTimedMessage = items.find(
+              (it) =>
+                it.kind === 'message' &&
+                typeof (it as ChatMessage).createdAt === 'number' &&
+                ((it as ChatMessage).createdAt ?? 0) >= 1_000_000_000_000
+            ) as ChatMessage | undefined;
+            return firstTimedMessage?.createdAt;
+          })();
+
+    let absorbedWorkingIntoActivity = false;
+    if (showWorking && compactActivity && visibility !== 'zen') {
+      // Aktif turda son görsel satır zaten kompakt bir aktivite bloğuysa, altına ayrı bir
+      // "Düşünüyor" satırı eklemek yerine aynı satırı canlı tutup titreşimi önle.
+      let lastNonPlanIdx = groups.length - 1;
+      while (lastNonPlanIdx >= 0 && isPlanGroup(groups[lastNonPlanIdx]!)) {
+        lastNonPlanIdx -= 1;
+      }
+      const trailingGroup = lastNonPlanIdx >= 0 ? groups[lastNonPlanIdx] : undefined;
+      if (trailingGroup && trailingGroup.item.kind === 'activity') {
+        const pendingActivity: ActivityItem = { ...trailingGroup.item, pending: true };
+        const seg = segmenters.activity;
+        if (seg) {
+          groups[lastNonPlanIdx] = {
+            item: pendingActivity,
+            units: seg.segment(pendingActivity, ctx),
+            chrome: seg.chrome,
+          };
+          absorbedWorkingIntoActivity = true;
+        }
+      }
+    }
+
+    if (showWorking && !absorbedWorkingIntoActivity) {
       segmentItem({
         kind: 'working',
         id: `${turn.id}:working`,
@@ -392,8 +434,11 @@ function isTrailingLiveStatusGroup(group: SegmentedGroup): boolean {
     return item.steps.some((step) => step.status === 'thinking');
   }
   if (item.kind === 'activity') {
-    return item.steps.some((step) =>
-      step.kind === 'thinking' ? step.status === 'thinking' : hasActiveWorkingIndicator(step)
+    return (
+      Boolean(item.pending) ||
+      item.steps.some((step) =>
+        step.kind === 'thinking' ? step.status === 'thinking' : hasActiveWorkingIndicator(step)
+      )
     );
   }
   return false;

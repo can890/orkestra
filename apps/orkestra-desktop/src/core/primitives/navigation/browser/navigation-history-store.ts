@@ -119,6 +119,18 @@ export class NavigationHistoryStore {
     this.onDidChange.emit(undefined);
   }
 
+  rewrite(transform: (entry: HistoryEntry) => HistoryEntry): void {
+    let changed = false;
+    const next = this.entries.map((entry) => {
+      const updated = transform(entry);
+      if (updated !== entry) changed = true;
+      return updated;
+    });
+    if (!changed) return;
+    this.entries = next;
+    this.onDidChange.emit(undefined);
+  }
+
   private traverse(direction: -1 | 1, apply: (entry: HistoryEntry) => boolean): void {
     while (direction === -1 ? this.index > 0 : this.index < this.entries.length - 1) {
       const targetIndex = this.index + direction;

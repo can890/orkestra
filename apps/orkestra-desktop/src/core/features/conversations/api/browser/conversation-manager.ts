@@ -64,26 +64,28 @@ export class ConversationManagerStore implements Disposable {
   activeAcpSessionIds = observable.set<string>();
 
   constructor(
-    private readonly projectId: string,
+    private _projectId: string,
     private readonly taskId: string,
     preloaded: Conversation[] | undefined,
     private readonly sessionHost: () => SerializedHostRef,
-    readonly hostAccess?: ProjectHostAccess
+    public hostAccess?: ProjectHostAccess
   ) {
-    makeObservable<ConversationManagerStore, '_hasObservedAcpSessions' | '_hasObservedTuiSessions'>(
-      this,
-      {
-        conversations: observable,
-        sessions: observable,
-        activeTuiSessionIds: observable,
-        activeAcpSessionIds: observable,
-        _hasObservedTuiSessions: observable,
-        _hasObservedAcpSessions: observable,
-        activeSessionIds: computed,
-        taskStatus: computed,
-        runtimeObservation: computed,
-      }
-    );
+    makeObservable<
+      ConversationManagerStore,
+      '_hasObservedAcpSessions' | '_hasObservedTuiSessions' | '_projectId'
+    >(this, {
+      _projectId: observable,
+      hostAccess: observable.ref,
+      conversations: observable,
+      sessions: observable,
+      activeTuiSessionIds: observable,
+      activeAcpSessionIds: observable,
+      _hasObservedTuiSessions: observable,
+      _hasObservedAcpSessions: observable,
+      activeSessionIds: computed,
+      taskStatus: computed,
+      runtimeObservation: computed,
+    });
 
     const hasPreloaded = preloaded !== undefined;
     this.list = new Resource<Conversation[]>(
@@ -116,6 +118,25 @@ export class ConversationManagerStore implements Disposable {
     this.offConversationChanges = this.listenToConversationChanges();
     this.offConversationDeleted = this.listenToConversationDeleted();
     if (!hasPreloaded) void this.list.load();
+  }
+
+  get projectId(): string {
+    return this._projectId;
+  }
+
+  /**
+   * Görev başka bir projeye taşındığında canlı konuşma listesini kesmeden proje bağını günceller.
+   */
+  rebindProject(nextProjectId: string, nextHostAccess?: ProjectHostAccess): void {
+    runInAction(() => {
+      this._projectId = nextProjectId;
+      this.hostAccess = nextHostAccess;
+      for (const conversation of this.conversations.values()) {
+        if (conversation.data.projectId !== nextProjectId) {
+          conversation.data = { ...conversation.data, projectId: nextProjectId };
+        }
+      }
+    });
   }
 
   private addConversation(conversation: Conversation): void {
@@ -213,8 +234,12 @@ export class ConversationManagerStore implements Disposable {
     if (typeof window === 'undefined') return () => {};
     let currentScope: ReturnType<typeof createScope> | undefined;
     const disposeReaction = reaction(
-      () => ({ host: this.sessionHost(), accessKind: this.hostAccess?.state.kind }),
-      ({ host, accessKind }) => {
+      () => ({
+        host: this.sessionHost(),
+        accessKind: this.hostAccess?.state.kind,
+        projectId: this._projectId,
+      }),
+      ({ host, accessKind, projectId }) => {
         void currentScope?.dispose();
         currentScope = undefined;
         if (accessKind !== undefined && accessKind !== 'ready') return;
@@ -227,7 +252,7 @@ export class ConversationManagerStore implements Disposable {
             scope,
             lingerMs: 15_000,
           });
-          const member = sessions({ host, projectId: this.projectId });
+          const member = sessions({ host, projectId });
           observe(
             member.states.list,
             (snapshot) => this.handleTuiSessionListChanged(snapshot.value ?? {}),
@@ -259,8 +284,12 @@ export class ConversationManagerStore implements Disposable {
     if (typeof window === 'undefined') return () => {};
     let currentScope: ReturnType<typeof createScope> | undefined;
     const disposeReaction = reaction(
-      () => ({ host: this.sessionHost(), accessKind: this.hostAccess?.state.kind }),
-      ({ host, accessKind }) => {
+      () => ({
+        host: this.sessionHost(),
+        accessKind: this.hostAccess?.state.kind,
+        projectId: this._projectId,
+      }),
+      ({ host, accessKind, projectId }) => {
         void currentScope?.dispose();
         currentScope = undefined;
         if (accessKind !== undefined && accessKind !== 'ready') return;
@@ -273,7 +302,7 @@ export class ConversationManagerStore implements Disposable {
             scope,
             lingerMs: 15_000,
           });
-          const member = sessions({ host, projectId: this.projectId });
+          const member = sessions({ host, projectId });
           observe(
             member.states.list,
             (snapshot) => this.handleAcpSessionListChanged(snapshot.value ?? {}),

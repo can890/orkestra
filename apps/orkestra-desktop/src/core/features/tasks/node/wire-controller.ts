@@ -15,6 +15,7 @@ import type { AppDb } from '@core/services/app-db/node/db';
 import { appDbPokes, matchProject } from '@core/services/app-db/node/pokes';
 import { tasks } from '@core/services/app-db/node/schema';
 import { createTaskOperations } from './controller';
+import { taskWireEvents } from './event-host';
 import type { TaskListOperations } from './task-list-service';
 
 type ContractDefinitionsOf<TContract> = TContract extends Contract<infer Defs> ? Defs : never;
@@ -163,6 +164,8 @@ export function createTasksWireController(options: {
       generateTaskName: (input) => taskOperations.generateTaskName(input),
       autoTitleTask: ({ projectId, taskId, prompt }) =>
         taskOperations.autoTitleTask(projectId, taskId, prompt),
+      moveTaskToProject: (input) => taskOperations.moveTaskToProject(input),
+      events: taskWireEvents,
       cleanupGhostFreeChats: async ({ openTaskIds }) => {
         const result = await options.service.cleanupGhostFreeChats({ openTaskIds });
         return {

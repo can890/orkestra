@@ -5,6 +5,14 @@ import type { Conversation } from '@core/primitives/conversations/api';
 
 export class ConversationRegistry {
   private readonly entries = new Map<string, ConversationManagerStore>();
+  private readonly rebindListeners = new Set<(taskId: string, nextProjectId: string) => void>();
+
+  onRebindProject(listener: (taskId: string, nextProjectId: string) => void): () => void {
+    this.rebindListeners.add(listener);
+    return () => {
+      this.rebindListeners.delete(listener);
+    };
+  }
 
   acquire(
     taskId: string,
@@ -29,9 +37,20 @@ export class ConversationRegistry {
     return this.entries.get(taskId);
   }
 
-  release(taskId: string): void {
+  rebindProject(taskId: string, nextProjectId: string): void {
+    const store = this.entries.get(taskId);
+    if (store && store.projectId !== nextProjectId) {
+      store.rebindProject(nextProjectId, getProjectHostAccess(nextProjectId));
+    }
+    for (const listener of this.rebindListeners) {
+      listener(taskId, nextProjectId);
+    }
+  }
+
+  release(taskId: string, expectedProjectId?: string): void {
     const store = this.entries.get(taskId);
     if (!store) return;
+    if (expectedProjectId !== undefined && store.projectId !== expectedProjectId) return;
     store.dispose();
     this.entries.delete(taskId);
   }

@@ -1,6 +1,7 @@
 import type { Result } from '@orkestra/shared';
 import {
   defineContract,
+  eventStream,
   fallible,
   liveModel,
   liveState,
@@ -23,6 +24,42 @@ import {
   type TaskStatsData,
 } from '@core/primitives/tasks/api';
 import { mutationAckSchema, mutationErrorSchema } from '@core/primitives/wire/api/mutations';
+
+export const taskMovedEventSchema = z.object({
+  type: z.literal('task-moved'),
+  taskId: z.string(),
+  fromProjectId: z.string(),
+  toProjectId: z.string(),
+  toProjectName: z.string(),
+  toProjectPath: z.string(),
+  toWorkspaceId: z.string(),
+  createdProject: z.boolean(),
+});
+
+export type TaskMovedEvent = z.infer<typeof taskMovedEventSchema>;
+
+export type MoveTaskToProjectInput = {
+  taskId: string;
+  toProjectId: string;
+  chatTitle?: string;
+  createdProject?: boolean;
+};
+
+export type MoveTaskToProjectSuccess = {
+  task: Task;
+  fromProjectId: string;
+  toProjectId: string;
+  toProjectName: string;
+  toProjectPath: string;
+  toWorkspaceId: string;
+  conversationIds: string[];
+  moved: boolean;
+};
+
+export type MoveTaskToProjectError =
+  | { type: 'task-not-found'; message: string }
+  | { type: 'project-not-found'; message: string }
+  | { type: 'invalid-target-project'; message: string };
 
 export const deleteTaskInputSchema = z.object({
   taskId: z.string(),
@@ -73,6 +110,19 @@ export const tasksWireContract = defineContract({
   autoTitleTask: procedure({
     input: z.object({ projectId: z.string(), taskId: z.string(), prompt: z.string() }),
     output: z.string().nullable(),
+  }),
+  moveTaskToProject: procedure({
+    input: z.object({
+      taskId: z.string(),
+      toProjectId: z.string(),
+      chatTitle: z.string().optional(),
+      createdProject: z.boolean().optional(),
+    }),
+    output: z.custom<Result<MoveTaskToProjectSuccess, MoveTaskToProjectError>>(),
+  }),
+  events: eventStream({
+    key: z.void(),
+    event: taskMovedEventSchema,
   }),
   /**
    * One-time removal of empty "ghost" free chats left by the host-first registration race.

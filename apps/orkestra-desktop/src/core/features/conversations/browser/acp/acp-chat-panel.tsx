@@ -159,7 +159,10 @@ import {
 import { AcpSideChatDrawer } from './acp-side-chat-drawer';
 import { AcpSubagentsTogglePill } from './acp-subagents-panel';
 import { localizeAgentLabel } from './agent-labels-tr';
-import { withArtifactOutputContext } from './artifact-output-context';
+import {
+  withArtifactOutputContext,
+  withProjectWorkspaceContext,
+} from './artifact-output-context';
 import { BoardSubagentHeaderPill, BoardSubagentMiniWatch } from './board-subagent-mini-watch';
 import { useTaskSurface } from '@core/features/tasks/api/browser/hooks/task-surface-context';
 import {
@@ -844,12 +847,22 @@ const ComposerForStore = observer(function ComposerForStore({
       if (providerId) {
         recordLastUsedAgent({ providerId, model: store.model, effort: store.effort });
       }
-      store.submitPrompt(
-        finalText,
-        promptAttachments,
-        withArtifactOutputContext(hiddenContext),
-        placement
+      const activeWorkspacePath =
+        asProvisioned(getTaskStore(store.projectId, store.taskId))?.workspacePath ??
+        projectData(getProjectStore(store.projectId))?.path ??
+        null;
+      const conversationCwd =
+        conversationRegistry.get(store.taskId)?.conversations.get(store.conversationId)?.data.cwd ??
+        null;
+      const finalHiddenContext = withProjectWorkspaceContext(
+        {
+          projectId: store.projectId,
+          activeWorkspacePath,
+          conversationCwd,
+        },
+        withArtifactOutputContext(hiddenContext)
       );
+      store.submitPrompt(finalText, promptAttachments, finalHiddenContext, placement);
     },
     [
       store,
