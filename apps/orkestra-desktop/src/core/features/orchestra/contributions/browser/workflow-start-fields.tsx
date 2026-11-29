@@ -3,6 +3,7 @@ import { useCallback, useEffect, useState } from 'react';
 import { getWorkflowsClient } from '@core/features/orchestra/api/browser/workflow-client';
 import {
   WORKFLOW_DEFAULT_CONCURRENCY,
+  WORKFLOW_ISOLATED_DEFAULT_CONCURRENCY,
   WORKFLOW_MAX_CONCURRENCY,
   WORKFLOW_MAX_INPUT_CHARS,
   type WorkflowDefinition,
@@ -23,7 +24,22 @@ export function useWorkflowStartDraft() {
   const [input, setInput] = useState('');
   // Varsayılan kapalı: iş akışı işçi izinlerini kendiliğinden onaylamaz.
   const [autoApprove, setAutoApprove] = useState(false);
-  const [maxConcurrency, setMaxConcurrency] = useState(WORKFLOW_DEFAULT_CONCURRENCY);
+  // Varsayılan açık: paralel adımlar kendi geçici Git çalışma kopyasında birbirini ezmeden çalışır.
+  const [isolateWorktrees, setIsolateWorktreesState] = useState(true);
+  const [maxConcurrency, setMaxConcurrency] = useState(WORKFLOW_ISOLATED_DEFAULT_CONCURRENCY);
+
+  const setIsolateWorktrees = useCallback((next: boolean) => {
+    setIsolateWorktreesState(next);
+    setMaxConcurrency((current) => {
+      if (next && current === WORKFLOW_DEFAULT_CONCURRENCY) {
+        return WORKFLOW_ISOLATED_DEFAULT_CONCURRENCY;
+      }
+      if (!next && current > WORKFLOW_DEFAULT_CONCURRENCY) {
+        return WORKFLOW_DEFAULT_CONCURRENCY;
+      }
+      return current;
+    });
+  }, []);
 
   const refresh = useCallback(async () => {
     try {
@@ -48,6 +64,8 @@ export function useWorkflowStartDraft() {
     setInput,
     autoApprove,
     setAutoApprove,
+    isolateWorktrees,
+    setIsolateWorktrees,
     maxConcurrency,
     setMaxConcurrency,
     refresh,
@@ -119,6 +137,19 @@ export function WorkflowStartFields({
         />
       </Field.Root>
       <Field.Root>
+        <div className="flex items-center gap-2">
+          <Switch
+            checked={draft.isolateWorktrees}
+            onCheckedChange={draft.setIsolateWorktrees}
+          />
+          <Field.Label>Her adıma izole Git çalışma kopyası aç (paralel güvenli)</Field.Label>
+        </div>
+        <p className="text-xs text-foreground-muted">
+          Açıkken her paralel adım kendi geçici Git dalında çalışır, birbirinin dosyasını ezmez ve
+          bitince ana çalışma klasörüne otomatik birleştirilir.
+        </p>
+      </Field.Root>
+      <Field.Root>
         <Field.Label>Aynı anda çalışacak adım sayısı</Field.Label>
         <Select.Root
           value={String(draft.maxConcurrency)}
@@ -126,23 +157,31 @@ export function WorkflowStartFields({
         >
           <Select.Trigger appearance="input" className="w-full">
             <Select.Value>
-              {draft.maxConcurrency === 1 ? '1 (sırayla, önerilen)' : String(draft.maxConcurrency)}
+              {draft.maxConcurrency === 1
+                ? '1 (sırayla)'
+                : draft.isolateWorktrees && draft.maxConcurrency === WORKFLOW_ISOLATED_DEFAULT_CONCURRENCY
+                  ? `${draft.maxConcurrency} (paralel, önerilen)`
+                  : `${draft.maxConcurrency} (paralel)`}
             </Select.Value>
           </Select.Trigger>
           <Select.Content align="start" width="trigger">
             {Array.from({ length: WORKFLOW_MAX_CONCURRENCY }, (_, index) => index + 1).map(
               (count) => (
                 <Select.Item key={count} value={String(count)}>
-                  {count === 1 ? '1 (sırayla, önerilen)' : String(count)}
+                  {count === 1
+                    ? '1 (sırayla)'
+                    : draft.isolateWorktrees && count === WORKFLOW_ISOLATED_DEFAULT_CONCURRENCY
+                      ? `${count} (paralel, önerilen)`
+                      : `${count} (paralel)`}
                 </Select.Item>
               )
             )}
           </Select.Content>
         </Select.Root>
-        {draft.maxConcurrency > 1 ? (
+        {draft.maxConcurrency > 1 && !draft.isolateWorktrees ? (
           <p className="text-xs text-foreground-warning">
-            Paralel adımlar aynı worktree'de çalışır; ajanlar birbirinin dosyalarını ezebilir.
-            Yalnızca farklı dosyalara dokunan adımlar için kullanın.
+            İzole çalışma kopyası kapalı: paralel adımlar aynı klasörde çalışır ve aynı dosyayı
+            düzenlerlerse birbirini ezebilir.
           </p>
         ) : null}
       </Field.Root>

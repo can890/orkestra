@@ -18,6 +18,7 @@ export function OrchestraSwarmPanel({ conversationId }: { conversationId: string
   const [draft, setDraft] = useState('');
   const [posting, setPosting] = useState(false);
   const [mergingId, setMergingId] = useState<string | null>(null);
+  const [mergingAll, setMergingAll] = useState(false);
 
   const refresh = useCallback(async () => {
     try {
@@ -81,6 +82,30 @@ export function OrchestraSwarmPanel({ conversationId }: { conversationId: string
     }
   };
 
+  const handleMergeAll = async () => {
+    if (mergingAll || pendingMergeCount === 0) return;
+    setMergingAll(true);
+    try {
+      const client = await getConversationsClient();
+      const res = await client.orchestra.mergeAllWorkers({
+        conversationId,
+        cleanup: true,
+      });
+      if (res.ok && res.failedCount === 0) {
+        toast.success(res.message);
+      } else {
+        toast.warning(res.message);
+      }
+      await refresh();
+    } catch (error) {
+      toast.error('Dallar birleştirilemedi', {
+        description: error instanceof Error ? error.message : String(error),
+      });
+    } finally {
+      setMergingAll(false);
+    }
+  };
+
   const handlePostBoard = async () => {
     const text = draft.trim();
     if (!text || posting) return;
@@ -119,6 +144,18 @@ export function OrchestraSwarmPanel({ conversationId }: { conversationId: string
             {board.length > 0 ? ` · ${board.length} pano notu` : ''}
           </span>
         </button>
+        {pendingMergeCount > 0 && (
+          <Button
+            type="button"
+            size="xs"
+            variant="secondary"
+            disabled={mergingAll || mergingId !== null}
+            onClick={() => void handleMergeAll()}
+          >
+            <GitMerge className="size-3" aria-hidden="true" />
+            {mergingAll ? 'Birleştiriliyor…' : `Tümünü birleştir (${pendingMergeCount})`}
+          </Button>
+        )}
         <button
           type="button"
           onClick={() => setExpanded((prev) => !prev)}
@@ -157,7 +194,7 @@ export function OrchestraSwarmPanel({ conversationId }: { conversationId: string
                         type="button"
                         size="xs"
                         variant="secondary"
-                        disabled={mergingId === worker.workerId}
+                        disabled={mergingAll || mergingId === worker.workerId}
                         onClick={() => void handleMergeWorker(worker.workerId, worker.title)}
                       >
                         <GitMerge className="size-3" aria-hidden="true" />

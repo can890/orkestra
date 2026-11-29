@@ -106,6 +106,27 @@ export const mergeWorkerResultSchema = z.object({
 });
 export type MergeWorkerResult = z.infer<typeof mergeWorkerResultSchema>;
 
+export const mergeAllWorkersItemSchema = z.object({
+  workerId: z.string(),
+  title: z.string(),
+  branchName: z.string(),
+  ok: z.boolean(),
+  merged: z.boolean(),
+  conflicted: z.boolean().optional(),
+  message: z.string(),
+});
+export type MergeAllWorkersItem = z.infer<typeof mergeAllWorkersItemSchema>;
+
+export const mergeAllWorkersResultSchema = z.object({
+  ok: z.boolean(),
+  mergedCount: z.number().int().nonnegative(),
+  failedCount: z.number().int().nonnegative(),
+  skippedCount: z.number().int().nonnegative(),
+  results: z.array(mergeAllWorkersItemSchema),
+  message: z.string(),
+});
+export type MergeAllWorkersResult = z.infer<typeof mergeAllWorkersResultSchema>;
+
 /** Konuşmalar sözleşmesine `orchestra` alt sözleşmesi olarak eklenir. */
 export const orchestraContractDefinitions = {
   register: procedure({
@@ -150,5 +171,13 @@ export const orchestraContractDefinitions = {
       cleanup: z.boolean().optional(),
     }),
     output: mergeWorkerResultSchema,
+  }),
+  /** Bekleyen tüm izole işçi dallarını sırayla ana görev çalışma kopyasına birleştirir. */
+  mergeAllWorkers: procedure({
+    input: z.object({
+      conversationId: z.string().min(1),
+      cleanup: z.boolean().optional(),
+    }),
+    output: mergeAllWorkersResultSchema,
   }),
 };

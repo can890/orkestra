@@ -207,6 +207,7 @@ export const CreateConversationModal = observer(function CreateConversationModal
         input: workflowDraft.input,
         autoApprove: workflowDraft.autoApprove,
         maxConcurrency: workflowDraft.maxConcurrency,
+        isolateWorktrees: workflowDraft.isolateWorktrees,
       });
       if (!result.ok) {
         setError(result.errors.join(' '));

@@ -111,10 +111,17 @@ export function WorkflowRunModal({ runId }: { runId: string }) {
         {run ? (
           <div className="space-y-2">
             {run.maxConcurrency > 1 ? (
-              <p className="text-xs text-foreground-warning">
-                {run.maxConcurrency} adım paralel çalışabilir; aynı worktree'de çalışan ajanlar
-                birbirinin dosyalarını ezebilir.
-              </p>
+              run.isolateWorktrees ? (
+                <p className="text-xs text-foreground-muted">
+                  En fazla {run.maxConcurrency} adım kendi izole Git çalışma kopyasında paralel
+                  çalışır ve bitince ana çalışma klasörüne otomatik birleştirilir.
+                </p>
+              ) : (
+                <p className="text-xs text-foreground-warning">
+                  {run.maxConcurrency} adım paralel çalışabilir; aynı worktree'de çalışan ajanlar
+                  birbirinin dosyalarını ezebilir.
+                </p>
+              )
             ) : null}
             {run.steps.map((step) => {
               const duration = formatDuration(step.startedAt, step.finishedAt, now);
@@ -123,6 +130,23 @@ export function WorkflowRunModal({ runId }: { runId: string }) {
                   <div className="flex items-center gap-2">
                     <span className="text-sm font-medium">{step.id}</span>
                     <Badge tone={STEP_TONE[step.status]}>{STEP_LABEL[step.status]}</Badge>
+                    {step.branchName ? (
+                      <Badge
+                        tone={
+                          step.mergeStatus === 'cleaned' || step.mergeStatus === 'merged'
+                            ? 'success'
+                            : step.mergeStatus === 'conflict'
+                              ? 'error'
+                              : 'neutral'
+                        }
+                      >
+                        {step.mergeStatus === 'cleaned' || step.mergeStatus === 'merged'
+                          ? 'Birleştirildi'
+                          : step.mergeStatus === 'conflict'
+                            ? 'Dal çakışması'
+                            : 'İzole dal'}
+                      </Badge>
+                    ) : null}
                     <span className="text-xs text-foreground-muted">
                       {step.agent}
                       {step.model ? ` · ${step.model}` : ''}

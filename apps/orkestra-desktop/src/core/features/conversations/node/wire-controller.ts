@@ -558,12 +558,26 @@ export function createConversationsWireController(
         return resolved.workspacePath ?? null;
       },
     };
+    const workflowPortDeps = {
+      ...orchestraDeps,
+      resolveTaskWorkspacePath: async (projectId: string, taskId: string) => {
+        const [taskRow] = await options.db
+          .select({ workspaceId: tasks.workspaceId })
+          .from(tasks)
+          .where(and(eq(tasks.id, taskId), eq(tasks.projectId, projectId)))
+          .limit(1);
+        if (!taskRow?.workspaceId) return null;
+        const identity = await options.workspaceIdentity.resolve(taskRow.workspaceId);
+        if (!identity || !isLocalHostRef(identity.host)) return null;
+        return identity.path ?? null;
+      },
+    };
     orchestra = new OrchestraService(orchestraDeps);
     // Deterministic workflows reuse the same host functions; no conductor LLM is involved.
     workflows = new WorkflowService({
       dataDirectory: options.orchestra.dataDirectory,
       logger: options.logger,
-      createPort: (context) => createWorkflowWorkerPort(orchestraDeps, context),
+      createPort: (context) => createWorkflowWorkerPort(workflowPortDeps, context),
     });
     const service = orchestra;
     const workflowService = workflows;
@@ -687,6 +701,7 @@ export function createConversationsWireController(
       board: ({ conversationId }) => orchestra?.board(conversationId) ?? Promise.resolve([]),
       postBoard: (input) => requireOrchestra().postBoard(input),
       mergeWorker: (input) => requireOrchestra().mergeWorker(input),
+      mergeAllWorkers: (input) => requireOrchestra().mergeAllWorkers(input),
     },
     workflows: {
       list: () => requireWorkflows().list(),

@@ -6,10 +6,12 @@ import { z } from 'zod';
 export const WORKFLOW_MAX_STEPS = 20;
 export const WORKFLOW_MAX_PROMPT_CHARS = 20_000;
 export const WORKFLOW_MAX_INPUT_CHARS = 20_000;
-/** Aynı worktree'de birden fazla ajan birbirinin dosyasını ezebilir; üst sınır bu yüzden düşük. */
-export const WORKFLOW_MAX_CONCURRENCY = 3;
-/** Varsayılan 1: adımlar sırayla çalışır; paralellik kullanıcının bilinçli tercihidir. */
+/** İzole Git worktree ile 4 adıma kadar güvenli paralel çalıştırma desteklenir. */
+export const WORKFLOW_MAX_CONCURRENCY = 4;
+/** Paylaşımlı klasörde varsayılan 1: adımlar sırayla çalışır. */
 export const WORKFLOW_DEFAULT_CONCURRENCY = 1;
+/** İzole worktree açıkken varsayılan eşzamanlı adım sayısı. */
+export const WORKFLOW_ISOLATED_DEFAULT_CONCURRENCY = 3;
 /** Bir adımın raporu, sonraki adımın istemine en fazla bu kadar karakterle eklenir. */
 export const WORKFLOW_REPORT_BUDGET_CHARS = 8_000;
 /** Çalıştırma kaydında adım başına saklanan en fazla rapor uzunluğu. */
@@ -75,6 +77,9 @@ export const workflowRunStepSchema = z.object({
   finishedAt: z.number().nullable(),
   report: z.string().nullable(),
   error: z.string().nullable(),
+  /** Adım izole Git worktree içinde çalıştıysa dal adı ve birleştirme durumu. */
+  branchName: z.string().nullable().optional(),
+  mergeStatus: z.enum(['pending', 'merged', 'conflict', 'cleaned']).nullable().optional(),
 });
 export type WorkflowRunStep = z.infer<typeof workflowRunStepSchema>;
 
@@ -87,6 +92,8 @@ export const workflowRunSchema = z.object({
   input: z.string(),
   autoApprove: z.boolean(),
   maxConcurrency: z.number().int().min(1).max(WORKFLOW_MAX_CONCURRENCY),
+  /** Her adıma ayrı geçici Git çalışma kopyası (worktree) açılıp bitince birleştirilsin mi. */
+  isolateWorktrees: z.boolean().optional(),
   status: workflowRunStatusSchema,
   createdAt: z.number(),
   finishedAt: z.number().nullable(),
@@ -126,6 +133,7 @@ export const workflowContractDefinitions = {
       /** Varsayılan kapalı: kapalıyken izinler işçi sohbetinde kullanıcıya kalır. */
       autoApprove: z.boolean(),
       maxConcurrency: z.number().int().min(1).max(WORKFLOW_MAX_CONCURRENCY),
+      isolateWorktrees: z.boolean().optional(),
     }),
     output: z.union([
       z.object({ ok: z.literal(true), run: workflowRunSchema }),

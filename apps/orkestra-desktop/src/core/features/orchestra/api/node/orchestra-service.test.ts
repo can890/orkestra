@@ -1,5 +1,5 @@
-import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { execFileSync, spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { findLiveModelOption } from '@orkestra/core/runtimes/acp/api/client';
@@ -371,6 +371,7 @@ describe('OrchestraService', () => {
       'board_post',
       'board_read',
       'merge_worker',
+      'merge_all_workers',
     ]);
 
     const spawned = await bridge.callTool('spawn_agent', {
@@ -1067,6 +1068,83 @@ describe('OrchestraService', () => {
       });
       const again = await bridge.callJson('spawn_agent', { ...spawnArgs, title: 'Second' });
       expect(again.status).toBe('running');
+    });
+  });
+
+  describe('isolated worktrees & bulk merge', () => {
+    it('teaches the conductor and workers about isolated worktrees and merge_all_workers when enabled', async () => {
+      await service.register({
+        conversationId: 'conductor-iso',
+        projectId: 'project-1',
+        taskId: 'task-1',
+        settings: { ...settings, isolateWorktrees: true },
+      });
+      const context = await service.conductorContext('conductor-iso');
+      expect(context).toContain('isolated Git worktree');
+      expect(context).toContain('merge_all_workers');
+      expect(context).toContain('board_post');
+
+      const merged = await service.mergeAllWorkers({ conversationId: 'conductor-iso' });
+      expect(merged.ok).toBe(true);
+      expect(merged.mergedCount).toBe(0);
+      expect(merged.failedCount).toBe(0);
+    });
+
+    it('spawns two isolated workers in separate Git worktrees and merges both via merge_all_workers', async () => {
+      const repoRoot = await mkdtemp(join(tmpdir(), 'orkestra-bulk-merge-'));
+      const repo = join(repoRoot, 'repo');
+      const gitEnv = {
+        ...process.env,
+        GIT_AUTHOR_NAME: 'Test',
+        GIT_AUTHOR_EMAIL: 'test@example.com',
+        GIT_COMMITTER_NAME: 'Test',
+        GIT_COMMITTER_EMAIL: 'test@example.com',
+      };
+      try {
+        execFileSync('git', ['init', repo], { stdio: 'pipe', env: gitEnv });
+        await writeFile(join(repo, 'base.txt'), 'base\n', 'utf8');
+        execFileSync('git', ['add', '-A'], { cwd: repo, stdio: 'pipe', env: gitEnv });
+        execFileSync('git', ['commit', '-m', 'init'], { cwd: repo, stdio: 'pipe', env: gitEnv });
+
+        await rebuild({
+          resolveWorkspacePath: async () => repo,
+        });
+        await service.register({
+          conversationId: 'conductor-1',
+          projectId: 'project-1',
+          taskId: 'task-1',
+          settings: { ...settings, isolateWorktrees: true },
+        });
+        const bridge = await startBridge();
+
+        const first = await bridge.callJson('spawn_agent', { ...spawnArgs, title: 'Worker A' });
+        const second = await bridge.callJson('spawn_agent', { ...spawnArgs, title: 'Worker B' });
+        expect(first.isolated_worktree).toBe(true);
+        expect(second.isolated_worktree).toBe(true);
+        expect(first.branch_name).toContain('orkestra/worker-');
+        expect(second.branch_name).toContain('orkestra/worker-');
+        expect(fakes.prompts[0]!.hiddenContext).toContain('isolated Git worktree');
+        expect(fakes.prompts[1]!.hiddenContext).toContain('board_post');
+
+        const cwdA = fakes.created[0]?.sessionCwd;
+        const cwdB = fakes.created[1]?.sessionCwd;
+        expect(cwdA).toBeTruthy();
+        expect(cwdB).toBeTruthy();
+        expect(cwdA).not.toBe(cwdB);
+
+        await writeFile(join(cwdA!, 'a.txt'), 'alpha\n', 'utf8');
+        await writeFile(join(cwdB!, 'b.txt'), 'beta\n', 'utf8');
+
+        const mergedAll = await bridge.callJson('merge_all_workers', { cleanup: true });
+        expect(mergedAll.ok).toBe(true);
+        expect(mergedAll.mergedCount).toBe(2);
+        expect(mergedAll.failedCount).toBe(0);
+
+        expect(await readFile(join(repo, 'a.txt'), 'utf8')).toBe('alpha\n');
+        expect(await readFile(join(repo, 'b.txt'), 'utf8')).toBe('beta\n');
+      } finally {
+        await rm(repoRoot, { recursive: true, force: true });
+      }
     });
   });
 });

@@ -303,4 +303,42 @@ describe('WorkflowRunner', () => {
       )
     ).rejects.toThrow('döngü');
   });
+
+  it('isolateWorktrees açıkken her adıma isolateWorktree=true geçirir ve dal/birleştirme durumunu kaydeder', async () => {
+    const seenIsolate: boolean[] = [];
+    const port: WorkflowWorkerPort = {
+      async startWorker({ stepId, isolateWorktree }) {
+        seenIsolate.push(Boolean(isolateWorktree));
+        return { workerId: `w-${stepId}`, branchName: `orkestra/worker-${stepId}` };
+      },
+      async sendPrompt({ workerId }) {
+        return { promptId: `p-${workerId}` };
+      },
+      async waitForReport() {
+        return { status: 'done', report: 'ok', errorMessage: null, mergeStatus: 'cleaned' };
+      },
+      async cancel() {},
+    };
+    const workflow: WorkflowDefinition = {
+      id: 'wf-iso',
+      name: 'İzole Paralel',
+      steps: [step('a'), step('b'), step('c'), step('d')],
+    };
+    const run = createWorkflowRun({
+      id: 'run-iso',
+      workflow,
+      projectId: 'p',
+      taskId: 't',
+      input: 'paralel',
+      autoApprove: true,
+      maxConcurrency: 4,
+      isolateWorktrees: true,
+      now: 1,
+    });
+    await new WorkflowRunner({ port }).execute(workflow, run, new AbortController().signal);
+    expect(run.status).toBe('completed');
+    expect(seenIsolate).toEqual([true, true, true, true]);
+    expect(run.steps.every((s) => s.branchName?.startsWith('orkestra/worker-'))).toBe(true);
+    expect(run.steps.every((s) => s.mergeStatus === 'cleaned')).toBe(true);
+  });
 });

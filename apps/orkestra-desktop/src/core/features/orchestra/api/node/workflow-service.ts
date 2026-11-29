@@ -166,6 +166,7 @@ export class WorkflowService {
     input: string;
     autoApprove: boolean;
     maxConcurrency: number;
+    isolateWorktrees?: boolean;
   }): Promise<{ ok: true; run: WorkflowRun } | { ok: false; errors: string[] }> {
     await this.ensureLoaded();
     const workflow = this.workflows.find((candidate) => candidate.id === input.workflowId);
@@ -181,6 +182,7 @@ export class WorkflowService {
       input: input.input,
       autoApprove: input.autoApprove,
       maxConcurrency: Math.min(WORKFLOW_MAX_CONCURRENCY, Math.max(1, input.maxConcurrency)),
+      ...(input.isolateWorktrees !== undefined ? { isolateWorktrees: input.isolateWorktrees } : {}),
       now: Date.now(),
     });
     this.runs.push(run);

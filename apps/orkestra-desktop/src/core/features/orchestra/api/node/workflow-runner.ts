@@ -12,6 +12,7 @@ export type WorkerOutcome = {
   status: 'done' | 'error' | 'cancelled' | 'lost';
   report: string | null;
   errorMessage: string | null;
+  mergeStatus?: WorkflowRunStep['mergeStatus'];
 };
 
 /**
@@ -27,7 +28,8 @@ export interface WorkflowWorkerPort {
     model: string | null;
     title: string;
     autoApprove: boolean;
-  }): Promise<{ workerId: string }>;
+    isolateWorktree?: boolean;
+  }): Promise<{ workerId: string; branchName?: string | null }>;
   /** İşçiye istemi gönderir; turu tanımlayan istem kimliğini döner. */
   sendPrompt(input: { workerId: string; text: string }): Promise<{ promptId: string }>;
   /**
@@ -75,6 +77,7 @@ export function createWorkflowRun(input: {
   input: string;
   autoApprove: boolean;
   maxConcurrency: number;
+  isolateWorktrees?: boolean;
   now: number;
 }): WorkflowRun {
   return {
@@ -86,6 +89,7 @@ export function createWorkflowRun(input: {
     input: input.input,
     autoApprove: input.autoApprove,
     maxConcurrency: input.maxConcurrency,
+    ...(input.isolateWorktrees !== undefined ? { isolateWorktrees: input.isolateWorktrees } : {}),
     status: 'running',
     createdAt: input.now,
     finishedAt: null,
@@ -137,12 +141,17 @@ export class WorkflowRunner {
     const finishStep = (
       step: WorkflowRunStep,
       status: WorkflowRunStep['status'],
-      patch: { report?: string | null; error?: string | null } = {}
+      patch: {
+        report?: string | null;
+        error?: string | null;
+        mergeStatus?: WorkflowRunStep['mergeStatus'];
+      } = {}
     ) => {
       step.status = status;
       step.finishedAt = this.now();
       if (patch.report !== undefined) step.report = clipStored(patch.report);
       if (patch.error !== undefined) step.error = patch.error;
+      if (patch.mergeStatus !== undefined) step.mergeStatus = patch.mergeStatus;
       if (status === 'completed') reports.set(step.id, patch.report ?? null);
       emit();
     };
@@ -212,18 +221,28 @@ export class WorkflowRunner {
     reports: ReadonlyMap<string, string | null>,
     runSignal: AbortSignal,
     emit: () => void
-  ): Promise<{ status: WorkflowRunStep['status']; report?: string | null; error?: string | null }> {
+  ): Promise<{
+    status: WorkflowRunStep['status'];
+    report?: string | null;
+    error?: string | null;
+    mergeStatus?: WorkflowRunStep['mergeStatus'];
+  }> {
     const { port } = this.options;
     const text = renderPrompt(template, { input: run.input, reports });
-    const { workerId } = await port.startWorker({
+    const { workerId, branchName } = await port.startWorker({
       runId: run.id,
       stepId: step.id,
       agent: step.agent,
       model: step.model,
       title: `${run.workflowName} · ${step.id}`,
       autoApprove: run.autoApprove,
+      isolateWorktree: Boolean(run.isolateWorktrees),
     });
     step.workerId = workerId;
+    if (branchName) {
+      step.branchName = branchName;
+      step.mergeStatus = 'pending';
+    }
     emit();
     if (runSignal.aborted) {
       await this.safeCancel(workerId);
@@ -274,20 +293,31 @@ export class WorkflowRunner {
       }
       switch (result.status) {
         case 'done':
-          return { status: 'completed', report: result.report ?? '' };
+          return {
+            status: 'completed',
+            report: result.report ?? '',
+            ...(result.mergeStatus !== undefined ? { mergeStatus: result.mergeStatus } : {}),
+          };
         case 'cancelled':
-          return { status: 'cancelled', report: result.report, error: result.errorMessage };
+          return {
+            status: 'cancelled',
+            report: result.report,
+            error: result.errorMessage,
+            ...(result.mergeStatus !== undefined ? { mergeStatus: result.mergeStatus } : {}),
+          };
         case 'lost':
           return {
             status: 'failed',
             report: result.report,
             error: result.errorMessage ?? 'İşçinin sonucu belirlenemedi.',
+            ...(result.mergeStatus !== undefined ? { mergeStatus: result.mergeStatus } : {}),
           };
         default:
           return {
             status: 'failed',
             report: result.report,
             error: result.errorMessage ?? 'İşçi hata ile bitti.',
+            ...(result.mergeStatus !== undefined ? { mergeStatus: result.mergeStatus } : {}),
           };
       }
     } finally {

@@ -9,7 +9,7 @@ export const ORCHESTRA_TOOLS = [
   {
     name: 'spawn_agent',
     description:
-      'Start a new worker agent in its own conversation (same task worktree) and give it a task. Returns immediately with a worker_id; the worker runs in the background. Before the first spawn, tell the user your dispatch plan (subtask, agent, model, reason, and why this many workers). Spawn all independent subtasks before waiting. The brief must be self-contained: the worker cannot see this conversation.',
+      'Start a new worker agent in its own conversation (in its own isolated Git worktree branch when isolation is enabled, or in the shared task worktree) and give it a task. Returns immediately with a worker_id; the worker runs in the background. Before the first spawn, tell the user your dispatch plan (subtask, agent, model, reason, and why this many workers). Spawn all independent subtasks before waiting. The brief must be self-contained: the worker cannot see this conversation.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -166,6 +166,21 @@ export const ORCHESTRA_TOOLS = [
         },
       },
       required: ['worker_id'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'merge_all_workers',
+    description:
+      'Safely merge every pending isolated worker Git worktree branch into the main task worktree one by one and optionally clean up merged temporary worktrees. Conflicted branches abort cleanly and stay untouched for manual resolution.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        cleanup: {
+          type: 'boolean',
+          description: 'Remove merged temporary worker worktrees and branches (default true).',
+        },
+      },
       additionalProperties: false,
     },
   },

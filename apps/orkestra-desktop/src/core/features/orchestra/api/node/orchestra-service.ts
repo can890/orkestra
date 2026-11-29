@@ -12,6 +12,8 @@ import type { Result } from '@orkestra/shared';
 import type { Logger } from '@orkestra/shared/logger';
 import { z } from 'zod';
 import type {
+  MergeAllWorkersItem,
+  MergeAllWorkersResult,
   MergeWorkerResult,
   OrchestraBoardMessage,
   OrchestraBoardMessageKind,
@@ -467,6 +469,89 @@ export class OrchestraService {
     return result;
   }
 
+  async mergeAllWorkers(input: {
+    conversationId: string;
+    cleanup?: boolean;
+  }): Promise<MergeAllWorkersResult> {
+    await this.ensureLoaded();
+    const session = this.store.sessions[input.conversationId];
+    if (!session) {
+      return {
+        ok: false,
+        mergedCount: 0,
+        failedCount: 0,
+        skippedCount: 0,
+        results: [],
+        message: 'Orkestra oturumu bulunamadı.',
+      };
+    }
+    const isolated = session.workers.filter(
+      (worker): worker is WorkerRecord & { worktreePath: string; branchName: string } =>
+        Boolean(worker.worktreePath && worker.branchName)
+    );
+    const pending = isolated.filter(
+      (worker) => worker.mergeStatus !== 'merged' && worker.mergeStatus !== 'cleaned'
+    );
+    const skippedCount = isolated.length - pending.length;
+    if (pending.length === 0) {
+      return {
+        ok: true,
+        mergedCount: 0,
+        failedCount: 0,
+        skippedCount,
+        results: [],
+        message: 'Birleştirilecek bekleyen izole işçi dalı yok.',
+      };
+    }
+
+    const results: MergeAllWorkersItem[] = [];
+    let mergedCount = 0;
+    let failedCount = 0;
+
+    // Dallar sırayla birleştirilir; böylece ana Git dizininde eşzamanlı kilit/index çakışması oluşmaz.
+    for (const worker of pending) {
+      const merged = await this.mergeWorker({
+        conversationId: input.conversationId,
+        workerId: worker.workerId,
+        cleanup: input.cleanup,
+      });
+      if (merged.ok && merged.merged) mergedCount += 1;
+      else failedCount += 1;
+      results.push({
+        workerId: worker.workerId,
+        title: worker.title,
+        branchName: worker.branchName,
+        ok: merged.ok,
+        merged: merged.merged,
+        ...(merged.conflicted !== undefined ? { conflicted: merged.conflicted } : {}),
+        message: merged.message,
+      });
+    }
+
+    const summary =
+      failedCount === 0
+        ? `${mergedCount} izole işçi dalı tek seferde temizce birleştirildi.`
+        : `${mergedCount} dal birleştirildi, ${failedCount} dalda çakışma veya hata var.`;
+
+    if (mergedCount > 0 || failedCount > 0) {
+      await this.postBoard({
+        conversationId: input.conversationId,
+        author: 'Sistem',
+        kind: 'result',
+        text: summary,
+      }).catch(() => undefined);
+    }
+
+    return {
+      ok: failedCount === 0,
+      mergedCount,
+      failedCount,
+      skippedCount,
+      results,
+      message: summary,
+    };
+  }
+
   private findSessionByWorker(
     workerId: string
   ): { session: SessionRecord; worker: WorkerRecord } | null {
@@ -616,6 +701,12 @@ export class OrchestraService {
         return this.mergeWorker({
           conversationId: session.conversationId,
           workerId: worker.workerId,
+          cleanup: args.cleanup !== false,
+        });
+      }
+      case 'merge_all_workers': {
+        return this.mergeAllWorkers({
+          conversationId: session.conversationId,
           cleanup: args.cleanup !== false,
         });
       }
@@ -844,7 +935,7 @@ export class OrchestraService {
       provider: providerId as CreateConversationParams['provider'],
       title: `🎼 ${agent.name}${modelName ? ` · ${modelName}` : ''} · ${title}`.slice(0, 120),
       autoApprove: session.settings.autoApproveWorkers,
-      ...(isolatedWorktree ? { cwd: isolatedWorktree.worktreePath } : {}),
+      ...(isolatedWorktree ? { sessionCwd: isolatedWorktree.worktreePath } : {}),
       ...(model ? { model: liveModel?.id ?? model.id } : {}),
       ...(!nativeOrchestrator ? { effort } : {}),
       type: 'acp',
@@ -903,7 +994,16 @@ export class OrchestraService {
         difficulty,
         model,
       });
-      await this.deliver(worker, task, buildWorkerBrief({ title, role }));
+      await this.deliver(
+        worker,
+        task,
+        buildWorkerBrief({
+          title,
+          role,
+          isolated: Boolean(isolatedWorktree),
+          branchName: isolatedWorktree?.branchName ?? null,
+        })
+      );
     } catch (error) {
       // Başlatılamayan işçi ne kayıtta ne sohbette kalsın; sohbet satırları işçilerle sırayla eşleşir.
       await this.discardWorker(session, worker);
@@ -927,6 +1027,12 @@ export class OrchestraService {
       title,
       reason,
       status: 'running',
+      ...(isolatedWorktree
+        ? {
+            isolated_worktree: true,
+            branch_name: isolatedWorktree.branchName,
+          }
+        : {}),
       ...(efficient && model && efficient.id !== model.id
         ? { note: `More efficient for trivial work: ${efficient.id} (${efficient.name}).` }
         : {}),
