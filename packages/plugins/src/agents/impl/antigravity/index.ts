@@ -242,12 +242,34 @@ function resolveAntigravityResumeContext(ctx: CommandContext): CommandContext {
   }
 }
 
+function parseExtraDirsArgList(env: Record<string, string | undefined> | undefined): string[] {
+  const raw = env?.ORKESTRA_EXTRA_DIRS?.trim();
+  if (!raw) return [];
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    const args: string[] = [];
+    for (const item of parsed) {
+      if (typeof item === 'string' && item.trim() && !item.includes('\0')) {
+        args.push('--add-dir', item.trim());
+      }
+    }
+    return args;
+  } catch {
+    return [];
+  }
+}
+
 export const provider = registerPluginBehavior(plugin, {
   acp: {
     buildSpawn: (ctx) => ({
       command: process.execPath,
       args: [resolveAdapterAsset(antigravityAdapter)],
-      env: { ELECTRON_RUN_AS_NODE: '1', ORKESTRA_AGY_EXECUTABLE: ctx.cli },
+      env: {
+        ELECTRON_RUN_AS_NODE: '1',
+        ORKESTRA_AGY_EXECUTABLE: ctx.cli,
+        ...(ctx.env?.ORKESTRA_EXTRA_DIRS ? { ORKESTRA_EXTRA_DIRS: ctx.env.ORKESTRA_EXTRA_DIRS } : {}),
+      },
     }),
     connect: connectStdioAcp,
     enrich: enrichAntigravityUpdate,
@@ -270,10 +292,15 @@ export const provider = registerPluginBehavior(plugin, {
         modelFlag: '--model',
       });
       const settingsJson = resolveAntigravityOrchestratorSettingsJson(resolved.env);
-      if (settingsJson) {
+      const extraDirArgs = parseExtraDirsArgList(resolved.env);
+      const prefixArgs: string[] = [
+        ...extraDirArgs,
+        ...(settingsJson ? ['--settings', settingsJson] : []),
+      ];
+      if (prefixArgs.length > 0) {
         return {
           ...command,
-          args: ['--settings', settingsJson, ...command.args],
+          args: [...prefixArgs, ...command.args],
         };
       }
       return command;

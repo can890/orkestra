@@ -32,6 +32,7 @@ import {
   EyeOff,
   FileJson,
   FileText,
+  FolderOpen,
   ImagePlus,
   MessageSquare,
   MessageSquarePlus,
@@ -67,6 +68,19 @@ import {
 } from '@core/features/conversations/api/browser/chat/transcript-artifact-commands';
 import { recordLastUsedAgent } from '@core/features/conversations/api/browser/last-used-agent';
 import { conversationRegistry } from '@core/features/conversations/api/browser/stores/conversation-registry';
+import { getConversationsClient } from '@core/features/conversations/api/browser/client';
+import {
+  parseLoopSlashCommand,
+  type ConversationLoopEntry,
+  type ConversationLoopKind,
+} from '@core/features/conversations/api/conversation-loop';
+import {
+  extraDirDisplayName,
+  formatExtraDirsContext,
+  parseAddDirSlashCommand,
+} from '@core/features/conversations/api/extra-dirs';
+import { isDoctorSlashCommand } from '@core/features/log-health/api/harness-doctor';
+import { getHostClient } from '@core/primitives/desktop-host/browser/host-client';
 import { contextHandoffSystemNotice } from '@core/features/conversations/api/context-handoff-package';
 import { DEFAULT_PERMISSION_MODE_OPTIONS } from '@core/features/conversations/api/default-permission-mode';
 import { conversationComposerScope } from '@core/features/conversations/contributions/scopes';
@@ -170,7 +184,22 @@ import {
   formatCitationsMarkdown,
   type QueuedCitation,
 } from './citation-queue';
-import { EditMessageChip, ManualCompactButton, ReplyQuoteChip } from './composer-context-chips';
+import { EditMessageChip, ReplyQuoteChip } from './composer-context-chips';
+import {
+  buildFocusedCompactCommand,
+  isContextInspectSlashCommand,
+} from './context-breakdown-model';
+import { ContextBreakdownPopover } from './context-breakdown-popover';
+import {
+  ConversationLoopBanner,
+  ConversationLoopPopover,
+} from './conversation-loop-controls';
+import { ExtraDirsPopover } from './extra-dirs-popover';
+import { OrchestraSwarmPanel } from './orchestra-swarm-panel';
+import {
+  HarnessAutomationsBanners,
+  useHarnessAutomations,
+} from './use-harness-automations';
 import { compressImageIfNeeded, formatImageByteSize } from './image-compression';
 import { ThreadFindBar } from './thread-find-bar';
 import { TimelineMinimap } from './timeline-minimap';
@@ -649,10 +678,17 @@ const ComposerForStore = observer(function ComposerForStore({
 }) {
   const editorApiRef = useRef<PromptEditorRef | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const runDoctorRef = useRef<(() => Promise<void>) | null>(null);
   const [uploadsPending, setUploadsPending] = useState(0);
   const [replyQuote, setReplyQuote] = useState<string | null>(null);
   const [editingTarget, setEditingTarget] = useState<{ itemId: string; text: string } | null>(null);
   const [attachedChats, setAttachedChats] = useState<AttachedChatRef[]>([]);
+  const [extraDirs, setExtraDirs] = useState<string[]>([]);
+  const [extraDirsOpen, setExtraDirsOpen] = useState(false);
+  const [contextPopoverOpen, setContextPopoverOpen] = useState(false);
+  const [loops, setLoops] = useState<ConversationLoopEntry[]>([]);
+  const [loopPopoverOpen, setLoopPopoverOpen] = useState(false);
+  const [loopDefaultKind, setLoopDefaultKind] = useState<ConversationLoopKind>('recurring');
   const [composerCollapsed, setComposerCollapsed] = useState(false);
   const [autoResumeAtMs, setAutoResumeAtMs] = useState<number | null>(null);
   const [autoResumeNow, setAutoResumeNow] = useState(() => Date.now());
@@ -670,7 +706,173 @@ const ComposerForStore = observer(function ComposerForStore({
     setEditingTarget(null);
     setAttachedChats([]);
     setAutoResumeAtMs(null);
+    setExtraDirsOpen(false);
+    setContextPopoverOpen(false);
+    setLoopPopoverOpen(false);
   }, [store.conversationId]);
+
+  // Ek klasörleri ve aktif sohbet döngülerini ana süreçten yükle.
+  const refreshExtraDirs = useCallback(async () => {
+    try {
+      const client = await getConversationsClient();
+      const res = await client.extraDirs.list({ conversationId: store.conversationId });
+      setExtraDirs(res.dirs);
+    } catch {
+      // Başlangıçta sessizce geç.
+    }
+  }, [store.conversationId]);
+
+  const refreshLoops = useCallback(async () => {
+    try {
+      const client = await getConversationsClient();
+      const list = await client.loops.list({ conversationId: store.conversationId });
+      setLoops(list);
+    } catch {
+      // Başlangıçta sessizce geç.
+    }
+  }, [store.conversationId]);
+
+  useEffect(() => {
+    setExtraDirs([]);
+    setLoops([]);
+    void refreshExtraDirs();
+    void refreshLoops();
+  }, [refreshExtraDirs, refreshLoops]);
+
+  const hasActiveLoops = loops.some((item) => item.status === 'active' || item.status === 'paused');
+  useEffect(() => {
+    if (!hasActiveLoops) return;
+    const id = window.setInterval(() => {
+      void refreshLoops();
+    }, 5_000);
+    return () => window.clearInterval(id);
+  }, [hasActiveLoops, refreshLoops]);
+
+  const handleAddExtraDir = useCallback(
+    async (rawPath: string): Promise<boolean> => {
+      try {
+        const client = await getConversationsClient();
+        const isRemote = Boolean(getProjectSshConnectionId(store.projectId));
+        const res = await client.extraDirs.add({
+          conversationId: store.conversationId,
+          path: rawPath,
+          skipLocalCheck: isRemote || undefined,
+        });
+        setExtraDirs(res.dirs);
+        if (res.error) {
+          toast.warning(res.error);
+          return false;
+        }
+        if (res.added) {
+          toast.success(`Ek klasör bağlandı: ${extraDirDisplayName(rawPath)}`);
+        } else {
+          toast('Bu klasör zaten bağlı');
+        }
+        return true;
+      } catch (error) {
+        toast.error('Ek klasör bağlanamadı', {
+          description: error instanceof Error ? error.message : String(error),
+        });
+        return false;
+      }
+    },
+    [store.conversationId, store.projectId]
+  );
+
+  const handlePickLocalExtraDir = useCallback(async () => {
+    const selected = await (
+      await getHostClient()
+    ).openSelectDirectoryDialog({
+      title: 'Ek klasör seç',
+      message: 'Ajanın bu sohbette erişebileceği ek klasörü seçin',
+    });
+    if (selected) {
+      await handleAddExtraDir(selected);
+    }
+  }, [handleAddExtraDir]);
+
+  const handleRemoveExtraDir = useCallback(
+    async (dirPath: string) => {
+      try {
+        const client = await getConversationsClient();
+        const res = await client.extraDirs.remove({
+          conversationId: store.conversationId,
+          path: dirPath,
+        });
+        setExtraDirs(res.dirs);
+      } catch {
+        toast.error('Ek klasör kaldırılamadı');
+      }
+    },
+    [store.conversationId]
+  );
+
+  const handleCreateLoop = useCallback(
+    async (input: {
+      kind: ConversationLoopKind;
+      intervalMs: number;
+      prompt: string;
+      maxRuns?: number;
+    }): Promise<boolean> => {
+      try {
+        const client = await getConversationsClient();
+        await client.loops.create({
+          conversationId: store.conversationId,
+          kind: input.kind,
+          intervalMs: input.intervalMs,
+          prompt: input.prompt,
+          maxRuns: input.maxRuns,
+        });
+        await refreshLoops();
+        toast.success(
+          input.kind === 'once' ? 'Sohbet zamanlayıcısı başlatıldı' : 'Periyodik takip döngüsü başlatıldı'
+        );
+        return true;
+      } catch (error) {
+        toast.error('Zamanlayıcı başlatılamadı', {
+          description: error instanceof Error ? error.message : String(error),
+        });
+        return false;
+      }
+    },
+    [refreshLoops, store.conversationId]
+  );
+
+  const handlePauseLoop = useCallback(
+    async (id: string) => {
+      const client = await getConversationsClient();
+      await client.loops.pause({ id });
+      await refreshLoops();
+    },
+    [refreshLoops]
+  );
+
+  const handleResumeLoop = useCallback(
+    async (id: string) => {
+      const client = await getConversationsClient();
+      await client.loops.resume({ id });
+      await refreshLoops();
+    },
+    [refreshLoops]
+  );
+
+  const handleCancelLoop = useCallback(
+    async (id: string) => {
+      const client = await getConversationsClient();
+      await client.loops.cancel({ id });
+      await refreshLoops();
+    },
+    [refreshLoops]
+  );
+
+  const handleTriggerLoopNow = useCallback(
+    async (id: string) => {
+      const client = await getConversationsClient();
+      await client.loops.triggerNow({ id });
+      await refreshLoops();
+    },
+    [refreshLoops]
+  );
 
   // Sol menüden sürüklenip mesaj kutusuna bırakılan sohbeti bağlam chip'i olarak ekle.
   useEffect(() => {
@@ -768,6 +970,66 @@ const ComposerForStore = observer(function ComposerForStore({
         }
       }
 
+      // Yerleşik Sovra harness komutları (`/add-dir`, `/context`, `/loop`, `/timer`) — model turu harcamaz.
+      if (!editingTarget && promptAttachments.length === 0) {
+        const addDirCmd = parseAddDirSlashCommand(value);
+        if (addDirCmd) {
+          store.setDraftText('');
+          if (addDirCmd.kind === 'open-picker') {
+            if (getProjectSshConnectionId(store.projectId)) {
+              setExtraDirsOpen(true);
+            } else {
+              void handlePickLocalExtraDir();
+            }
+          } else {
+            void handleAddExtraDir(addDirCmd.path);
+          }
+          return;
+        }
+
+        if (isContextInspectSlashCommand(value)) {
+          store.setDraftText('');
+          setContextPopoverOpen(true);
+          return;
+        }
+
+        if (isDoctorSlashCommand(value)) {
+          store.setDraftText('');
+          void runDoctorRef.current?.();
+          return;
+        }
+
+        const loopCmd = parseLoopSlashCommand(value);
+        if (loopCmd) {
+          store.setDraftText('');
+          if (loopCmd.kind === 'open-ui') {
+            setLoopDefaultKind(loopCmd.defaultKind);
+            setLoopPopoverOpen(true);
+          } else if (loopCmd.kind === 'cancel-all') {
+            void getConversationsClient()
+              .then((client) => client.loops.cancelAll({ conversationId: store.conversationId }))
+              .then(async ({ cancelled }) => {
+                await refreshLoops();
+                toast(
+                  cancelled > 0
+                    ? `${cancelled} aktif zamanlayıcı iptal edildi`
+                    : 'Aktif zamanlayıcı yok'
+                );
+              });
+          } else if (loopCmd.kind === 'invalid') {
+            toast.warning(loopCmd.message);
+          } else {
+            void handleCreateLoop({
+              kind: loopCmd.loopKind,
+              intervalMs: loopCmd.intervalMs,
+              prompt: loopCmd.prompt,
+              maxRuns: loopCmd.maxRuns,
+            });
+          }
+          return;
+        }
+      }
+
       if (editingTarget) {
         if (store.affordances.isWorking) {
           toast.warning('Önce mevcut yanıtı durdurun.');
@@ -854,13 +1116,19 @@ const ComposerForStore = observer(function ComposerForStore({
       const conversationCwd =
         conversationRegistry.get(store.taskId)?.conversations.get(store.conversationId)?.data.cwd ??
         null;
+      const extraDirsBlock = formatExtraDirsContext(extraDirs, activeWorkspacePath);
+      const withExtraDirsContext = extraDirsBlock
+        ? Promise.resolve(hiddenContext).then((existing) =>
+            [extraDirsBlock, existing].filter(Boolean).join('\n\n') || undefined
+          )
+        : hiddenContext;
       const finalHiddenContext = withProjectWorkspaceContext(
         {
           projectId: store.projectId,
           activeWorkspacePath,
           conversationCwd,
         },
-        withArtifactOutputContext(hiddenContext)
+        withArtifactOutputContext(withExtraDirsContext)
       );
       store.submitPrompt(finalText, promptAttachments, finalHiddenContext, placement);
     },
@@ -872,8 +1140,13 @@ const ComposerForStore = observer(function ComposerForStore({
       editingTarget,
       replyQuote,
       attachedChats,
+      extraDirs,
       autoResumeAtMs,
       onRunBangCommand,
+      handleAddExtraDir,
+      handlePickLocalExtraDir,
+      handleCreateLoop,
+      refreshLoops,
     ]
   );
 
@@ -1549,12 +1822,56 @@ const ComposerForStore = observer(function ComposerForStore({
   const querySlashItems = useCallback(
     async (query: string): Promise<CommandItem[]> => {
       const normalized = query.trim().toLowerCase();
-      const commands = store.commands
-        .filter((command) => commandMatchesQuery(command, normalized))
-        .map((command) => ({
+      const builtinHarnessCommands: CommandItem[] = [
+        {
+          id: 'sovra:add-dir',
+          name: 'add-dir',
+          label: 'add-dir',
+          description: 'Bu sohbete ek proje veya not klasörü bağla',
+          behavior: 'insert',
+          section: SLASH_COMMANDS_SECTION,
+        },
+        {
+          id: 'sovra:context',
+          name: 'context',
+          label: 'context',
+          description: 'Bağlam dökümünü aç ve hedefli sıkıştırma yap',
+          behavior: 'insert',
+          section: SLASH_COMMANDS_SECTION,
+        },
+        {
+          id: 'sovra:loop',
+          name: 'loop',
+          label: 'loop',
+          description: 'Aynı sohbette periyodik takip başlat (ör. /loop 5dk kontrol et)',
+          behavior: 'insert',
+          section: SLASH_COMMANDS_SECTION,
+        },
+        {
+          id: 'sovra:timer',
+          name: 'timer',
+          label: 'timer',
+          description: 'Tek seferlik sohbet zamanlayıcısı kur (ör. /timer 10dk dene)',
+          behavior: 'insert',
+          section: SLASH_COMMANDS_SECTION,
+        },
+        {
+          id: 'sovra:doctor',
+          name: 'doctor',
+          label: 'doctor',
+          description: 'Ajan, MCP, kural ve kanca sağlık taramasını aç',
+          behavior: 'insert',
+          section: SLASH_COMMANDS_SECTION,
+        },
+      ];
+      const existingNames = new Set(store.commands.map((command) => command.name.toLowerCase()));
+      const mergedCommands = [
+        ...store.commands.map((command) => ({
           ...command,
           section: SLASH_COMMANDS_SECTION,
-        }));
+        })),
+        ...builtinHarnessCommands.filter((item) => !existingNames.has(item.name.toLowerCase())),
+      ].filter((command) => commandMatchesQuery(command, normalized));
       const prompts = promptLibrary
         .filter((prompt) => {
           if (!normalized) return true;
@@ -1571,7 +1888,7 @@ const ComposerForStore = observer(function ComposerForStore({
           insertText: prompt.prompt,
           section: SLASH_PROMPTS_SECTION,
         }));
-      return [...commands, ...prompts];
+      return [...mergedCommands, ...prompts];
     },
     [store, promptLibrary]
   );
@@ -1642,6 +1959,39 @@ const ComposerForStore = observer(function ComposerForStore({
     projectName: issueProviderContext.projectPath?.split(/[/\\]/).pop(),
     taskName: linkedIssue?.title,
   });
+
+  const activeWorkspaceDir =
+    asProvisioned(getTaskStore(store.projectId, store.taskId))?.workspacePath ??
+    projectData(getProjectStore(store.projectId))?.path ??
+    null;
+
+  const harness = useHarnessAutomations({
+    store,
+    providerId,
+    workspacePath: activeWorkspaceDir,
+    autoFallbackOnRateLimit: chatSettings?.autoFallbackOnRateLimit ?? false,
+    fallbackModels: chatSettings?.fallbackModels ?? [],
+    onSwitchSameProviderModel: async (modelId) => {
+      try {
+        store.setModel(modelId);
+        if (providerId) {
+          recordLastUsedAgent({ providerId, model: store.model, effort: store.effort });
+        }
+        return true;
+      } catch {
+        return false;
+      }
+    },
+    onSwitchProvider: (targetProviderId, modelId) => {
+      if (modelId) {
+        void handleProviderModelChange(targetProviderId, modelId);
+      } else {
+        handleHandoffAgentChange(targetProviderId);
+      }
+    },
+    onSendPrompt: (text) => handleSubmit(text),
+  });
+  runDoctorRef.current = harness.runDoctor;
 
   const showCollapsedComposer =
     composerCollapsed && !permissionRequest && store.elicitationQueue.length === 0;
@@ -1741,7 +2091,24 @@ const ComposerForStore = observer(function ComposerForStore({
             }}
           />
         )}
-        <ContextCompactionBanner store={store} onCompact={() => handleSubmit('/compact')} />
+        <ContextCompactionBanner
+          store={store}
+          onCompact={(focus) => handleSubmit(buildFocusedCompactCommand(focus))}
+          onInspectContext={() => setContextPopoverOpen(true)}
+        />
+        <OrchestraSwarmPanel conversationId={store.conversationId} />
+        <HarnessAutomationsBanners
+          postEditFailures={harness.postEditFailures}
+          onSendPostEditFailures={harness.sendPostEditFailuresToAgent}
+          onDismissPostEditFailures={harness.dismissPostEditFailures}
+          manualFallbackOffer={harness.manualFallbackOffer}
+          onApplyManualFallback={harness.applyManualFallback}
+          onDismissManualFallback={harness.dismissManualFallback}
+          doctorReport={harness.doctorReport}
+          doctorLoading={harness.doctorLoading}
+          onRerunDoctor={() => void harness.runDoctor()}
+          onDismissDoctor={harness.dismissDoctor}
+        />
         <ElicitationCard store={store} />
         {showCollapsedComposer ? (
           <div className="mx-3 mb-2 flex h-10 items-center justify-between gap-2 rounded-xl border border-white/[0.09] bg-[#0c0c0e] px-3 text-xs">
@@ -1799,10 +2166,37 @@ const ComposerForStore = observer(function ComposerForStore({
           onAcceptGhostSuggestion={acceptGhostSuggestion}
           onMentionInsert={handleMentionInsert}
           headerSlot={
-            editingTarget || replyQuote || attachedChats.length > 0 ? (
+            editingTarget || replyQuote || attachedChats.length > 0 || extraDirs.length > 0 || hasActiveLoops ? (
               <div className="flex flex-col gap-1 px-3 pt-2">
-                {attachedChats.length > 0 && (
+                {hasActiveLoops && (
+                  <ConversationLoopBanner
+                    loops={loops}
+                    onPause={handlePauseLoop}
+                    onResume={handleResumeLoop}
+                    onCancel={handleCancelLoop}
+                    onTriggerNow={handleTriggerLoopNow}
+                  />
+                )}
+                {(attachedChats.length > 0 || extraDirs.length > 0) && (
                   <div className="flex flex-wrap items-center gap-1.5">
+                    {extraDirs.map((dir) => (
+                      <span
+                        key={dir}
+                        title={dir}
+                        className="inline-flex max-w-[220px] items-center gap-1 rounded-md border border-emerald-400/30 bg-emerald-500/15 px-2 py-0.5 text-[11px] font-medium text-emerald-200"
+                      >
+                        <FolderOpen className="size-3 shrink-0 opacity-80" />
+                        <span className="truncate">{extraDirDisplayName(dir)}</span>
+                        <button
+                          type="button"
+                          onClick={() => void handleRemoveExtraDir(dir)}
+                          className="ml-0.5 cursor-pointer rounded p-0.5 text-emerald-200/70 hover:bg-emerald-400/20 hover:text-white"
+                          aria-label={`${extraDirDisplayName(dir)} klasörünü kaldır`}
+                        >
+                          <X className="size-2.5" />
+                        </button>
+                      </span>
+                    ))}
                     {attachedChats.map((chat) => (
                       <span
                         key={chat.taskId}
@@ -1943,6 +2337,28 @@ const ComposerForStore = observer(function ComposerForStore({
                   <Terminal className="size-3.5" />
                 </button>
               )}
+              <ExtraDirsPopover
+                dirs={extraDirs}
+                open={extraDirsOpen}
+                onOpenChange={setExtraDirsOpen}
+                disabled={Boolean(disabledReason)}
+                isRemote={Boolean(connectionId)}
+                onPickLocalDir={handlePickLocalExtraDir}
+                onAddPath={handleAddExtraDir}
+                onRemoveDir={handleRemoveExtraDir}
+              />
+              <ConversationLoopPopover
+                loops={loops}
+                open={loopPopoverOpen}
+                onOpenChange={setLoopPopoverOpen}
+                defaultKind={loopDefaultKind}
+                disabled={Boolean(disabledReason)}
+                onCreate={handleCreateLoop}
+                onPause={handlePauseLoop}
+                onResume={handleResumeLoop}
+                onCancel={handleCancelLoop}
+                onTriggerNow={handleTriggerLoopNow}
+              />
               <ComposerStashMenu
                 entries={stash.entries}
                 open={stash.menuOpen}
@@ -1952,9 +2368,13 @@ const ComposerForStore = observer(function ComposerForStore({
                 onRestore={stash.restore}
                 onDelete={stash.remove}
               />
-              <ManualCompactButton
-                onClick={() => handleSubmit('/compact')}
-                disabled={!a.canSubmit || a.isWorking || uploadsPending > 0}
+              <ContextBreakdownPopover
+                store={store}
+                extraDirCount={extraDirs.length}
+                open={contextPopoverOpen}
+                onOpenChange={setContextPopoverOpen}
+                compactDisabled={!a.canSubmit || a.isWorking || uploadsPending > 0}
+                onCompact={(focus) => handleSubmit(buildFocusedCompactCommand(focus))}
               />
               <button
                 type="button"

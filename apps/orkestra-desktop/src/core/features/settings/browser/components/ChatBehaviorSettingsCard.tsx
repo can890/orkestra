@@ -1,5 +1,8 @@
 import { SettingsSection } from '@orkestra/ui/react/patterns';
-import { Select, Switch } from '@orkestra/ui/react/primitives';
+import { Button, Input, Select, Switch } from '@orkestra/ui/react/primitives';
+import { ArrowDown, ArrowUp, Plus, Trash2 } from 'lucide-react';
+import { useState } from 'react';
+import { useAgentMetadata } from '@core/features/agents/api/browser/use-agent-metadata';
 import {
   clampContextHandoffThreshold,
   DEFAULT_CONTEXT_HANDOFF_THRESHOLD,
@@ -12,6 +15,7 @@ import { useAppSettingsKey } from '@core/features/settings/api/browser/use-app-s
 import { SettingRow } from '@core/features/settings/browser/components/SettingRow';
 import { useTaskSettings } from '@core/features/tasks/api/browser/hooks/useTaskSettings';
 import type {
+  ChatModelFallbackEntry,
   ChatSettings,
   ChatToolCallVisibility,
   ChatWorkingTurnSubmitMode,
@@ -27,6 +31,8 @@ const DEFAULT_CHAT: ChatSettings = {
   autoCollapseCompletedTurns: true,
   toolCallVisibility: 'showAll',
   autoOpenDocuments: true,
+  autoFallbackOnRateLimit: false,
+  fallbackModels: [],
 };
 
 const TOOL_CALL_VISIBILITY_OPTIONS: ReadonlyArray<{
@@ -68,7 +74,39 @@ const CONTEXT_HANDOFF_THRESHOLD_OPTIONS = [60, 65, 70, 75, 80, 85, 90, 95] as co
 export function ChatBehaviorSettingsCard() {
   const { value, update, isLoading, isSaving } = useAppSettingsKey('chat');
   const taskSettings = useTaskSettings();
+  const { data: agents } = useAgentMetadata();
   const current = value ?? DEFAULT_CHAT;
+  const fallbackModels = current.fallbackModels ?? [];
+  const [newFallbackProvider, setNewFallbackProvider] = useState('claude');
+  const [newFallbackModel, setNewFallbackModel] = useState('');
+
+  const addFallbackEntry = () => {
+    const providerId = newFallbackProvider.trim();
+    if (!providerId || fallbackModels.length >= 10) return;
+    const modelId = newFallbackModel.trim() || null;
+    const agentName = agents?.find((a) => a.id === providerId)?.name ?? providerId;
+    const entry: ChatModelFallbackEntry = {
+      providerId,
+      modelId,
+      label: modelId ? `${agentName} · ${modelId}` : agentName,
+    };
+    update({ fallbackModels: [...fallbackModels, entry] });
+    setNewFallbackModel('');
+  };
+
+  const moveFallback = (index: number, delta: -1 | 1) => {
+    const nextIndex = index + delta;
+    if (nextIndex < 0 || nextIndex >= fallbackModels.length) return;
+    const copy = [...fallbackModels];
+    const [item] = copy.splice(index, 1);
+    if (!item) return;
+    copy.splice(nextIndex, 0, item);
+    update({ fallbackModels: copy });
+  };
+
+  const removeFallback = (index: number) => {
+    update({ fallbackModels: fallbackModels.filter((_, idx) => idx !== index) });
+  };
 
   return (
     <SettingsSection title="Sohbet Davranışı">
@@ -255,6 +293,116 @@ export function ChatBehaviorSettingsCard() {
           </Select.Root>
         }
       />
+
+      <SettingRow
+        title="Kota veya yoğunlukta yedek modele otomatik geç"
+        description="Hız sınırı, kota dolumu veya sunucu yoğunluğu hatasında aşağıdaki sıradaki yedek modele geçip son isteği kendiliğinden yineler."
+        control={
+          <Switch
+            aria-label="Kota veya yoğunlukta yedek modele otomatik geç"
+            checked={current.autoFallbackOnRateLimit ?? false}
+            disabled={isLoading || isSaving}
+            onCheckedChange={(checked) => update({ autoFallbackOnRateLimit: checked })}
+          />
+        }
+      />
+
+      <div className="space-y-2 border-t border-border/60 pt-3">
+        <div>
+          <div className="text-sm font-medium text-foreground">Yedek model zinciri</div>
+          <div className="text-xs text-foreground-muted">
+            Üstten alta sırayla denenir. Aynı sağlayıcıda model değişikliği anında yapılır; farklı sağlayıcıda sohbet devriyle devam edilir.
+          </div>
+        </div>
+        {fallbackModels.length > 0 && (
+          <div className="space-y-1.5">
+            {fallbackModels.map((entry, idx) => (
+              <div
+                key={`${entry.providerId}-${entry.modelId ?? 'default'}-${idx}`}
+                className="flex items-center justify-between gap-2 rounded-md border border-border/70 bg-foreground/[0.03] px-2.5 py-1.5 text-xs"
+              >
+                <span className="truncate font-medium text-foreground">
+                  {idx + 1}. {entry.label || `${entry.providerId}${entry.modelId ? ` · ${entry.modelId}` : ''}`}
+                </span>
+                <div className="flex shrink-0 items-center gap-1">
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="ghost"
+                    icon
+                    disabled={idx === 0 || isSaving}
+                    onClick={() => moveFallback(idx, -1)}
+                    aria-label="Yukarı taşı"
+                  >
+                    <ArrowUp className="size-3" />
+                  </Button>
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="ghost"
+                    icon
+                    disabled={idx === fallbackModels.length - 1 || isSaving}
+                    onClick={() => moveFallback(idx, 1)}
+                    aria-label="Aşağı taşı"
+                  >
+                    <ArrowDown className="size-3" />
+                  </Button>
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="ghost"
+                    icon
+                    disabled={isSaving}
+                    onClick={() => removeFallback(idx)}
+                    aria-label="Yedek modeli kaldır"
+                  >
+                    <Trash2 className="size-3" />
+                  </Button>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+        <div className="flex flex-wrap items-center gap-2">
+          <Select.Root
+            value={newFallbackProvider}
+            onValueChange={(next) => {
+              if (next) setNewFallbackProvider(String(next));
+            }}
+            disabled={isLoading || isSaving}
+          >
+            <Select.Trigger className="w-[160px] shrink-0">
+              <Select.Value>
+                {agents?.find((a) => a.id === newFallbackProvider)?.name ?? newFallbackProvider}
+              </Select.Value>
+            </Select.Trigger>
+            <Select.Content align="start">
+              {(agents ?? []).map((agent) => (
+                <Select.Item key={agent.id} value={agent.id}>
+                  {agent.name}
+                </Select.Item>
+              ))}
+            </Select.Content>
+          </Select.Root>
+          <Input
+            value={newFallbackModel}
+            onChange={(event) => setNewFallbackModel(event.target.value)}
+            placeholder="Model kimliği (isteğe bağlı, ör. claude-sonnet-5-5)"
+            className="h-8 min-w-[200px] flex-1 text-xs"
+            disabled={isLoading || isSaving}
+          />
+          <Button
+            type="button"
+            size="sm"
+            variant="secondary"
+            disabled={isLoading || isSaving || fallbackModels.length >= 10}
+            onClick={addFallbackEntry}
+          >
+            <Plus className="size-3.5" />
+            Ekle
+          </Button>
+        </div>
+      </div>
     </SettingsSection>
   );
 }

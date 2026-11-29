@@ -49,10 +49,28 @@ export function streamJsonOnlyReason(session, { isOrchestratorModel }) {
   return null;
 }
 
-// `agy [--settings <json>] acp [--dangerously-skip-permissions]`: `--settings` yalnızca alt
-// komuttan önce kabul edilir.
-export function buildAcpArgs(session, settings) {
+// `agy [--add-dir <dir>...] [--settings <json>] acp [--dangerously-skip-permissions]`:
+// global bayraklar yalnızca alt komuttan önce kabul edilir.
+export function parseExtraDirsFromEnv(env = process.env) {
+  const raw = typeof env?.ORKESTRA_EXTRA_DIRS === 'string' ? env.ORKESTRA_EXTRA_DIRS.trim() : '';
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter((entry) => typeof entry === 'string' && entry.trim().length > 0 && !entry.includes('\0'))
+      .map((entry) => entry.trim())
+      .slice(0, 10);
+  } catch {
+    return [];
+  }
+}
+
+export function buildAcpArgs(session, settings, env = process.env) {
   const args = [];
+  for (const dir of parseExtraDirsFromEnv(env)) {
+    args.push('--add-dir', dir);
+  }
   if (settings && typeof settings === 'object' && Object.keys(settings).length > 0)
     args.push('--settings', JSON.stringify(settings));
   args.push('acp');

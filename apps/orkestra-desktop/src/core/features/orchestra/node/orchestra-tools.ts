@@ -125,6 +125,54 @@ export const ORCHESTRA_TOOLS = [
       additionalProperties: false,
     },
   },
+  {
+    name: 'board_post',
+    description:
+      'Post a short coordination update, brief, question, or result to the shared Orchestra message board visible to the conductor, all parallel workers, and the user.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        author: { type: 'string', description: 'Optional sender label (defaults to conductor or worker title).' },
+        to: { type: 'string', description: 'Optional target worker title or "all".' },
+        kind: { type: 'string', enum: ['brief', 'update', 'question', 'result'] },
+        text: { type: 'string', description: 'Concise coordination message.' },
+      },
+      required: ['text'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'board_read',
+    description: 'Read messages posted to the shared Orchestra message board by the conductor, workers, or user.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        limit: { type: 'number', description: 'Maximum recent messages to return (default 30).' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'merge_worker',
+    description:
+      'Safely merge an isolated worker Git worktree branch back into the main task worktree and optionally clean up the temporary worktree. Aborts cleanly if there is a conflict.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        worker_id: { type: 'string' },
+        cleanup: {
+          type: 'boolean',
+          description: 'Remove the temporary worker worktree and branch after a clean merge (default true).',
+        },
+      },
+      required: ['worker_id'],
+      additionalProperties: false,
+    },
+  },
 ] as const;
+
+export const ORCHESTRA_WORKER_BOARD_TOOLS = ORCHESTRA_TOOLS.filter(
+  (tool) => tool.name === 'board_post' || tool.name === 'board_read'
+);
 
 export type OrchestraToolName = (typeof ORCHESTRA_TOOLS)[number]['name'];

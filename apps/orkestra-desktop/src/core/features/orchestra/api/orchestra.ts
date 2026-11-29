@@ -27,10 +27,33 @@ export const orchestraSettingsSchema = z.object({
   /** Aynı anda çalışabilecek işçi sayısı; 0 sınırsız demektir. */
   maxParallel: z.number().int().min(0).max(1000),
   autoApproveWorkers: z.boolean(),
+  /** Her işçiye ayrı geçici Git çalışma kopyası (worktree) açılsın mı. */
+  isolateWorktrees: z.boolean().optional(),
   /** Kullanıcının yönlendirme tercihleri; yerleşik profillerin önüne geçer. */
   routingNotes: z.string().max(8000),
 });
 export type OrchestraSettings = z.infer<typeof orchestraSettingsSchema>;
+
+export const orchestraBoardMessageKindSchema = z.enum(['brief', 'update', 'question', 'result']);
+export type OrchestraBoardMessageKind = z.infer<typeof orchestraBoardMessageKindSchema>;
+
+export const orchestraBoardMessageSchema = z.object({
+  id: z.string(),
+  author: z.string().min(1).max(120),
+  to: z.string().max(120).nullable().optional(),
+  kind: orchestraBoardMessageKindSchema,
+  text: z.string().min(1).max(4000),
+  createdAt: z.number().int(),
+});
+export type OrchestraBoardMessage = z.infer<typeof orchestraBoardMessageSchema>;
+
+export const orchestraWorkerMergeStatusSchema = z.enum([
+  'pending',
+  'merged',
+  'conflict',
+  'cleaned',
+]);
+export type OrchestraWorkerMergeStatus = z.infer<typeof orchestraWorkerMergeStatusSchema>;
 
 export const orchestraWorkerStatusSchema = z.enum([
   'starting',
@@ -57,6 +80,10 @@ export const orchestraWorkerSummarySchema = z.object({
   difficulty: z.string().nullable().optional(),
   effort: z.string().nullable().optional(),
   description: z.string().nullable().optional(),
+  /** İzole Git çalışma kopyası bilgileri (paralel dosya çakışmasını önlemek için). */
+  worktreePath: z.string().nullable().optional(),
+  branchName: z.string().nullable().optional(),
+  mergeStatus: orchestraWorkerMergeStatusSchema.nullable().optional(),
 });
 export type OrchestraWorkerSummary = z.infer<typeof orchestraWorkerSummarySchema>;
 
@@ -64,10 +91,20 @@ export const orchestraSessionSchema = z.object({
   conversationId: z.string(),
   settings: orchestraSettingsSchema,
   workers: z.array(orchestraWorkerSummarySchema),
+  board: z.array(orchestraBoardMessageSchema).optional(),
 });
 export type OrchestraSession = z.infer<typeof orchestraSessionSchema>;
 
 const conversationKey = z.object({ conversationId: z.string() });
+
+export const mergeWorkerResultSchema = z.object({
+  ok: z.boolean(),
+  merged: z.boolean(),
+  conflicted: z.boolean().optional(),
+  commitsMerged: z.number().int().nonnegative().optional(),
+  message: z.string(),
+});
+export type MergeWorkerResult = z.infer<typeof mergeWorkerResultSchema>;
 
 /** Konuşmalar sözleşmesine `orchestra` alt sözleşmesi olarak eklenir. */
 export const orchestraContractDefinitions = {
@@ -88,5 +125,30 @@ export const orchestraContractDefinitions = {
   conductorContext: procedure({
     input: conversationKey,
     output: z.string().nullable(),
+  }),
+  /** Ortak mesaj panosundaki iletileri okur. */
+  board: procedure({
+    input: conversationKey,
+    output: z.array(orchestraBoardMessageSchema),
+  }),
+  /** Ortak mesaj panosuna kullanıcı veya şef notu ekler. */
+  postBoard: procedure({
+    input: z.object({
+      conversationId: z.string().min(1),
+      author: z.string().min(1).max(120).optional(),
+      to: z.string().max(120).optional(),
+      kind: orchestraBoardMessageKindSchema.optional(),
+      text: z.string().trim().min(1).max(4000),
+    }),
+    output: orchestraBoardMessageSchema,
+  }),
+  /** İzole bir işçinin dalını ana görev çalışma kopyasına güvenle birleştirir. */
+  mergeWorker: procedure({
+    input: z.object({
+      conversationId: z.string().min(1),
+      workerId: z.string().min(1),
+      cleanup: z.boolean().optional(),
+    }),
+    output: mergeWorkerResultSchema,
   }),
 };

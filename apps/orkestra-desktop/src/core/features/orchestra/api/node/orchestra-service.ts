@@ -12,13 +12,18 @@ import type { Result } from '@orkestra/shared';
 import type { Logger } from '@orkestra/shared/logger';
 import { z } from 'zod';
 import type {
+  MergeWorkerResult,
+  OrchestraBoardMessage,
+  OrchestraBoardMessageKind,
   OrchestraSession,
   OrchestraSettings,
   OrchestraWorkerStatus,
   OrchestraWorkerSummary,
 } from '@core/features/orchestra/api/orchestra';
 import {
+  orchestraBoardMessageSchema,
   orchestraSettingsSchema,
+  orchestraWorkerMergeStatusSchema,
   type OrchestraWorkerAgent,
 } from '@core/features/orchestra/api/orchestra';
 import {
@@ -54,8 +59,14 @@ import {
 } from '@core/features/orchestra/node/orchestra-playbook';
 import {
   ORCHESTRA_TOOLS,
+  ORCHESTRA_WORKER_BOARD_TOOLS,
   type OrchestraToolName,
 } from '@core/features/orchestra/node/orchestra-tools';
+import {
+  cleanupWorkerWorktree,
+  createIsolatedWorkerWorktree,
+  mergeWorkerWorktree,
+} from './worker-worktree';
 import type { ProviderUsage } from '@core/features/usage-limits/api/usage-limits';
 import type { Conversation, CreateConversationParams } from '@core/primitives/conversations/api';
 import type { SshClientProxy } from '@core/primitives/ssh/api/node/ssh-client-proxy';
@@ -169,6 +180,8 @@ export type OrchestraServiceDeps = {
   ) => Promise<Record<string, ProviderUsage | null>>;
   /** Bekleme süreleri (ms); varsayılanlar üretim içindir, testler kısaltır. */
   timing?: { cancelGraceMs?: number; lostGraceMs?: number };
+  /** Yerel görev çalışma alanının yolunu çözer (izole işçi worktree'leri için). */
+  resolveWorkspacePath?: (conversationId: string) => Promise<string | null>;
 };
 
 export type PendingPermission = {
@@ -210,6 +223,10 @@ const workerRecordSchema = z.object({
    * kaydı okuyabilsin diye bu durumda `settled` 'error' olarak tutulur.
    */
   lost: z.literal(true).optional(),
+  /** Paralel işçinin izole Git çalışma kopyası bilgileri. */
+  worktreePath: z.string().nullable().optional(),
+  branchName: z.string().nullable().optional(),
+  mergeStatus: orchestraWorkerMergeStatusSchema.nullable().optional(),
 });
 type WorkerRecord = z.infer<typeof workerRecordSchema>;
 
@@ -219,6 +236,8 @@ const sessionRecordSchema = z.object({
   taskId: z.string(),
   settings: orchestraSettingsSchema,
   workers: z.array(workerRecordSchema),
+  /** Şef ve işçilerin ortak koordinasyon mesaj panosu. */
+  board: z.array(orchestraBoardMessageSchema).optional(),
 });
 type SessionRecord = z.infer<typeof sessionRecordSchema>;
 
@@ -361,7 +380,101 @@ export class OrchestraService {
       conversationId,
       settings: session.settings,
       workers: session.workers.map(toSummary),
+      board: session.board ?? [],
     };
+  }
+
+  async board(conversationId: string): Promise<OrchestraBoardMessage[]> {
+    await this.ensureLoaded();
+    const session = this.store.sessions[conversationId] ?? this.findSessionByWorker(conversationId)?.session;
+    return session?.board ? [...session.board] : [];
+  }
+
+  async postBoard(input: {
+    conversationId: string;
+    author?: string;
+    to?: string;
+    kind?: OrchestraBoardMessageKind;
+    text: string;
+  }): Promise<OrchestraBoardMessage> {
+    await this.ensureLoaded();
+    const direct = this.store.sessions[input.conversationId];
+    const workerMatch = direct ? null : this.findSessionByWorker(input.conversationId);
+    const session = direct ?? workerMatch?.session;
+    if (!session) throw new Error('Bu konuşma bir Orkestra oturumuna ait değil.');
+    const message: OrchestraBoardMessage = {
+      id: randomUUID(),
+      author: input.author?.trim() || workerMatch?.worker.title || 'Kullanıcı',
+      ...(input.to?.trim() ? { to: input.to.trim() } : {}),
+      kind: input.kind ?? 'update',
+      text: input.text.trim().slice(0, 4000),
+      createdAt: Date.now(),
+    };
+    const board = session.board ?? [];
+    board.push(message);
+    session.board = board.length > 100 ? board.slice(-100) : board;
+    await this.persist();
+    return message;
+  }
+
+  async mergeWorker(input: {
+    conversationId: string;
+    workerId: string;
+    cleanup?: boolean;
+  }): Promise<MergeWorkerResult> {
+    await this.ensureLoaded();
+    const session = this.store.sessions[input.conversationId];
+    if (!session) {
+      return { ok: false, merged: false, message: 'Orkestra oturumu bulunamadı.' };
+    }
+    const worker = session.workers.find((item) => item.workerId === input.workerId);
+    if (!worker) {
+      return { ok: false, merged: false, message: 'İşçi bulunamadı.' };
+    }
+    if (!worker.worktreePath || !worker.branchName) {
+      return {
+        ok: true,
+        merged: true,
+        commitsMerged: 0,
+        message: 'Bu işçi ana çalışma kopyasında çalıştı; ayrıca birleştirme gerekmiyor.',
+      };
+    }
+    const baseWorkspacePath = await this.deps.resolveWorkspacePath?.(session.conversationId);
+    if (!baseWorkspacePath) {
+      return { ok: false, merged: false, message: 'Ana çalışma klasörü çözümlenemedi.' };
+    }
+    const result = await mergeWorkerWorktree({
+      baseWorkspacePath,
+      worktreePath: worker.worktreePath,
+      branchName: worker.branchName,
+      commitMessage: `chore(orkestra): ${worker.title}`,
+    });
+    if (result.ok && result.merged) {
+      worker.mergeStatus = 'merged';
+      if (input.cleanup !== false) {
+        await cleanupWorkerWorktree({
+          baseWorkspacePath,
+          worktreePath: worker.worktreePath,
+          branchName: worker.branchName,
+        });
+        worker.mergeStatus = 'cleaned';
+      }
+      await this.persist();
+    } else if (result.conflicted) {
+      worker.mergeStatus = 'conflict';
+      await this.persist();
+    }
+    return result;
+  }
+
+  private findSessionByWorker(
+    workerId: string
+  ): { session: SessionRecord; worker: WorkerRecord } | null {
+    for (const session of Object.values(this.store.sessions)) {
+      const worker = session.workers.find((item) => item.workerId === workerId);
+      if (worker) return { session, worker };
+    }
+    return null;
   }
 
   async conductorContext(conversationId: string): Promise<string | null> {
@@ -370,13 +483,15 @@ export class OrchestraService {
     return session ? buildConductorPlaybook(session.settings) : null;
   }
 
-  /** Şef konuşmasının ACP oturumuna eklenecek MCP köprüsü; şef değilse null. */
+  /** Şef (tam araçlar) ya da işçi (ortak mesaj panosu) oturumuna eklenecek MCP köprüsü. */
   async conductorMcpServers(
     conversationId: string,
     host?: HostRef
   ): Promise<AcpSessionMcpServer[] | null> {
     await this.ensureLoaded();
-    if (!this.store.sessions[conversationId]) return null;
+    const isConductor = Boolean(this.store.sessions[conversationId]);
+    const isWorker = !isConductor && Boolean(this.findSessionByWorker(conversationId));
+    if (!isConductor && !isWorker) return null;
     const token = this.tokenFor(conversationId);
     // Uzak şefin köprüsü, SSH ters tüneliyle bu makinedeki RPC sunucusuna bağlanır; ortam
     // değişkenleri şef köprüsünün ilk sürümündeki adlarla verilir.
@@ -387,7 +502,7 @@ export class OrchestraService {
       env: ORCHESTRA_BRIDGE_ENV,
     });
     if (!server) return null;
-    this.ensurePermissionWatcher();
+    if (isConductor) this.ensurePermissionWatcher();
     return [server];
   }
 
@@ -419,18 +534,31 @@ export class OrchestraService {
   ): Promise<unknown> {
     await this.ensureLoaded();
     const session = this.store.sessions[conversationId];
-    if (!session) throw new Error('Bu konuşma bir Orkestra şefi değil.');
+    const workerOwner = session ? null : this.findSessionByWorker(conversationId);
+    if (!session && !workerOwner) throw new Error('Bu konuşma bir Orkestra oturumuna ait değil.');
     if (method === 'describe') {
+      if (workerOwner) {
+        return {
+          instructions:
+            'You are a parallel Orchestra worker. Use board_post and board_read to coordinate interfaces, progress, and findings with sibling workers and the conductor.',
+          tools: ORCHESTRA_WORKER_BOARD_TOOLS,
+        };
+      }
       return {
-        instructions: buildConductorPlaybook(session.settings),
+        instructions: buildConductorPlaybook(session!.settings),
         tools: ORCHESTRA_TOOLS,
       };
     }
     if (method !== 'call') throw new Error(`Bilinmeyen yöntem: ${method}`);
     const name = String(params.name ?? '') as OrchestraToolName;
     const args = (params.arguments ?? {}) as Record<string, unknown>;
+    if (workerOwner && name !== 'board_post' && name !== 'board_read') {
+      return { text: 'İşçi ajanlar yalnızca ortak pano araçlarını (board_post, board_read) kullanabilir.', isError: true };
+    }
+    const targetSession = session ?? workerOwner!.session;
+    const defaultAuthor = workerOwner ? workerOwner.worker.title : 'Şef';
     try {
-      const result = await this.callTool(session, name, args);
+      const result = await this.callTool(targetSession, name, args, defaultAuthor);
       return { text: JSON.stringify(result, null, 2) };
     } catch (error) {
       return { text: error instanceof Error ? error.message : String(error), isError: true };
@@ -440,7 +568,8 @@ export class OrchestraService {
   private async callTool(
     session: SessionRecord,
     name: OrchestraToolName,
-    args: Record<string, unknown>
+    args: Record<string, unknown>,
+    defaultAuthor = 'Şef'
   ): Promise<unknown> {
     switch (name) {
       case 'list_agents':
@@ -463,6 +592,33 @@ export class OrchestraService {
         };
       case 'cancel_agent':
         return this.cancelAgent(session, requireWorker(session, args.worker_id));
+      case 'board_post': {
+        const text = requireString(args.text, 'text').trim();
+        const kindRaw = typeof args.kind === 'string' ? args.kind : 'update';
+        const kind: OrchestraBoardMessageKind =
+          kindRaw === 'brief' || kindRaw === 'question' || kindRaw === 'result' ? kindRaw : 'update';
+        return this.postBoard({
+          conversationId: session.conversationId,
+          author: typeof args.author === 'string' && args.author.trim() ? args.author.trim() : defaultAuthor,
+          to: typeof args.to === 'string' && args.to.trim() ? args.to.trim() : undefined,
+          kind,
+          text,
+        });
+      }
+      case 'board_read': {
+        const limitRaw = typeof args.limit === 'number' && Number.isFinite(args.limit) ? args.limit : 30;
+        const limit = Math.min(100, Math.max(1, Math.round(limitRaw)));
+        const all = session.board ?? [];
+        return { total: all.length, messages: all.slice(-limit) };
+      }
+      case 'merge_worker': {
+        const worker = requireWorker(session, args.worker_id);
+        return this.mergeWorker({
+          conversationId: session.conversationId,
+          workerId: worker.workerId,
+          cleanup: args.cleanup !== false,
+        });
+      }
       default:
         throw new Error(`Bilinmeyen araç: ${String(name)}`);
     }
@@ -663,6 +819,21 @@ export class OrchestraService {
     const title = (typeof args.title === 'string' && args.title.trim()) || summarizeTitle(task);
     const role = typeof args.role === 'string' && args.role.trim() ? args.role.trim() : null;
     const workerId = randomUUID();
+    // İzole çalışma kopyası açıksa işçiye kendi Git worktree'sini aç (dosya çakışmasını önler).
+    let isolatedWorktree: { worktreePath: string; branchName: string } | null = null;
+    if (session.settings.isolateWorktrees && this.deps.resolveWorkspacePath) {
+      try {
+        const basePath = await this.deps.resolveWorkspacePath(session.conversationId);
+        if (basePath) {
+          isolatedWorktree = await createIsolatedWorkerWorktree(basePath, workerId);
+        }
+      } catch (error) {
+        this.deps.logger.warn('Orkestra: izole işçi worktree açılamadı, ana klasörde devam ediliyor', {
+          workerId,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+    }
     // Sağlayıcının bu model için kendi kimliği biliniyorsa (ör. "opus[1m]") o kaydedilir;
     // oturum yeniden açıldığında da aynı model uygulanır.
     const liveModel = model ? this.liveOptionFor(session, agent.providerId, model) : null;
@@ -673,6 +844,7 @@ export class OrchestraService {
       provider: providerId as CreateConversationParams['provider'],
       title: `🎼 ${agent.name}${modelName ? ` · ${modelName}` : ''} · ${title}`.slice(0, 120),
       autoApprove: session.settings.autoApproveWorkers,
+      ...(isolatedWorktree ? { cwd: isolatedWorktree.worktreePath } : {}),
       ...(model ? { model: liveModel?.id ?? model.id } : {}),
       ...(!nativeOrchestrator ? { effort } : {}),
       type: 'acp',
@@ -699,8 +871,25 @@ export class OrchestraService {
         typeof args.description === 'string' && args.description.trim()
           ? args.description.trim()
           : null,
+      ...(isolatedWorktree
+        ? {
+            worktreePath: isolatedWorktree.worktreePath,
+            branchName: isolatedWorktree.branchName,
+            mergeStatus: 'pending' as const,
+          }
+        : {}),
     };
     session.workers.push(worker);
+    const board = session.board ?? [];
+    board.push({
+      id: randomUUID(),
+      author: 'Şef',
+      to: title,
+      kind: 'brief',
+      text: `${agent.name} görevlendirildi: ${title}${isolatedWorktree ? ` (${isolatedWorktree.branchName})` : ''}`,
+      createdAt: Date.now(),
+    });
+    session.board = board.length > 100 ? board.slice(-100) : board;
     await this.persist();
 
     try {
@@ -1442,6 +1631,9 @@ function toSummary(worker: WorkerRecord): OrchestraWorkerSummary {
     difficulty: worker.difficulty ?? null,
     effort: worker.effort ?? null,
     description: worker.description ?? null,
+    worktreePath: worker.worktreePath ?? null,
+    branchName: worker.branchName ?? null,
+    mergeStatus: worker.mergeStatus ?? null,
   };
 }
 

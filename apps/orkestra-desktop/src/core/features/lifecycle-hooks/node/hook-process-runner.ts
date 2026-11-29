@@ -5,6 +5,8 @@ import { resolveLocalPtySpawn } from '@orkestra/core/services/pty/api';
 export type HookProcessRequest = Readonly<{
   /** Kullanıcının yazdığı komut; olduğu gibi çalışır. */
   command: string;
+  /** İsteğe bağlı çalışma dizini (düzenleme sonrası kontroller için proje kökü). */
+  cwd?: string;
   shellSetup?: string;
   env: Record<string, string>;
   /** Olay verisi: yalnızca stdin'e yazılır. */
@@ -79,7 +81,7 @@ export function createLocalHookProcessRunner(
 
       let child: ChildProcess;
       try {
-        const cwd = options.cwd ?? os.homedir();
+        const cwd = request.cwd ?? options.cwd ?? os.homedir();
         const resolved = resolveLocalPtySpawn({
           intent: {
             kind: 'run-command',

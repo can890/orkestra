@@ -168,6 +168,7 @@ export const provider = registerPluginBehavior(plugin, {
         ELECTRON_RUN_AS_NODE: '1',
         CODEX_PATH: ctx.cli,
         ORKESTRA_CODEX_EXPANDED_CONTEXT: '1',
+        ...(ctx.env?.ORKESTRA_EXTRA_DIRS ? { ORKESTRA_EXTRA_DIRS: ctx.env.ORKESTRA_EXTRA_DIRS } : {}),
       },
     }),
     connect: (io, toClient) => {
@@ -186,8 +187,8 @@ export const provider = registerPluginBehavior(plugin, {
     },
   },
   prompt: {
-    buildCommand: (ctx) =>
-      buildStandardCommand(ctx, {
+    buildCommand: (ctx) => {
+      const command = buildStandardCommand(ctx, {
         autoApproveFlag:
           '-c approval_policy=never -c sandbox_mode=danger-full-access --dangerously-bypass-hook-trust',
         initialPromptFlag: '',
@@ -197,7 +198,23 @@ export const provider = registerPluginBehavior(plugin, {
         resumeWithoutSessionFlag: 'resume --last',
         deduplicateFlags: ['--dangerously-bypass-approvals-and-sandbox'],
         modelFlag: '-m',
-      }),
+      });
+      const extraRaw = ctx.env?.ORKESTRA_EXTRA_DIRS?.trim();
+      if (!extraRaw) return command;
+      try {
+        const parsed: unknown = JSON.parse(extraRaw);
+        if (!Array.isArray(parsed)) return command;
+        const extraArgs: string[] = [];
+        for (const item of parsed) {
+          if (typeof item === 'string' && item.trim() && !item.includes('\0')) {
+            extraArgs.push('--add-dir', item.trim());
+          }
+        }
+        return extraArgs.length > 0 ? { ...command, args: [...extraArgs, ...command.args] } : command;
+      } catch {
+        return command;
+      }
+    },
     buildSessionMcp: buildCodexSessionMcp,
   },
   hooks: buildCodexHookConfig(),

@@ -22,6 +22,7 @@ type OrchestraPreferences = {
   excludedWorkers: string[];
   maxParallel: number;
   autoApproveWorkers: boolean | null;
+  isolateWorktrees?: boolean;
   routingNotes: string;
 };
 
@@ -30,6 +31,7 @@ const DEFAULT_PREFERENCES: OrchestraPreferences = {
   excludedWorkers: [],
   maxParallel: 0,
   autoApproveWorkers: null,
+  isolateWorktrees: true,
   routingNotes: '',
 };
 
@@ -92,6 +94,7 @@ export function useOrchestraDraft(connectionId: string | undefined, autoApproveD
   const excluded = new Set(preferences.excludedWorkers);
   const workers = candidates.filter((candidate) => !excluded.has(candidate.providerId));
   const autoApproveWorkers = preferences.autoApproveWorkers ?? autoApproveDefault;
+  const isolateWorktrees = preferences.isolateWorktrees ?? true;
 
   const settings: OrchestraSettings | null =
     conductor && workers.length > 0
@@ -101,6 +104,7 @@ export function useOrchestraDraft(connectionId: string | undefined, autoApproveD
           workers,
           maxParallel: preferences.maxParallel,
           autoApproveWorkers,
+          isolateWorktrees,
           routingNotes: preferences.routingNotes,
         }
       : null;
@@ -123,6 +127,7 @@ export function useOrchestraDraft(connectionId: string | undefined, autoApproveD
     workers,
     excluded,
     autoApproveWorkers,
+    isolateWorktrees,
     preferences,
     settings,
     disabledReason: disabledDescription,
@@ -137,6 +142,7 @@ export function useOrchestraDraft(connectionId: string | undefined, autoApproveD
       }),
     setMaxParallel: (value: number) => update({ maxParallel: value }),
     setAutoApproveWorkers: (value: boolean) => update({ autoApproveWorkers: value }),
+    setIsolateWorktrees: (value: boolean) => update({ isolateWorktrees: value }),
     setRoutingNotes: (value: string) => update({ routingNotes: value }),
   };
 }
@@ -243,6 +249,15 @@ export function OrchestraConfigFields({
           placeholder={notesPlaceholder}
           onChange={(event) => draft.setRoutingNotes(event.target.value)}
         />
+      </Field.Root>
+      <Field.Root>
+        <div className="flex items-center gap-2">
+          <Switch
+            checked={draft.isolateWorktrees}
+            onCheckedChange={draft.setIsolateWorktrees}
+          />
+          <Field.Label>Her işçiye izole Git çalışma kopyası aç (paralel güvenli)</Field.Label>
+        </div>
       </Field.Root>
       <Field.Root>
         <div className="flex items-center gap-2">

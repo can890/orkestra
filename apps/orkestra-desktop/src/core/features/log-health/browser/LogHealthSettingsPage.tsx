@@ -9,8 +9,14 @@ import {
   toast,
 } from '@orkestra/ui/react/primitives';
 import { observer } from 'mobx-react-lite';
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
+import { getLogHealthClient } from '../api/browser/client';
 import type { LogHealthGroup, LogHealthReport } from '../api/contract';
+import {
+  DOCTOR_CATEGORY_LABELS,
+  type DoctorStatus,
+  type HarnessDoctorReport,
+} from '../api/harness-doctor';
 import { logHealthLevelLabel } from '../api/summary';
 import { getLogHealthStore } from '../contributions/app-stores';
 import type { LogHealthStore } from './log-health-store';
@@ -26,6 +32,27 @@ export const LogHealthSettingsPage = observer(function LogHealthSettingsPage() {
   const report = store.report;
   const [newKeys, setNewKeys] = useState<ReadonlySet<string>>(() => new Set());
   const [showIgnored, setShowIgnored] = useState(false);
+  const [doctorReport, setDoctorReport] = useState<HarnessDoctorReport | null>(null);
+  const [doctorRunning, setDoctorRunning] = useState(false);
+
+  const runDoctorScan = useCallback(async () => {
+    setDoctorRunning(true);
+    try {
+      const client = await getLogHealthClient();
+      const result = await client.runDoctor();
+      setDoctorReport(result);
+    } catch (error) {
+      toast.error('Sağlık taraması çalıştırılamadı', {
+        description: error instanceof Error ? error.message : String(error),
+      });
+    } finally {
+      setDoctorRunning(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void runDoctorScan();
+  }, [runDoctorScan]);
   const attentionKeys = store.attentionGroups.map((group) => group.key).join(',');
 
   // Sayfa açıkken dikkat gerektiren grupları "yeni" olarak etiketle ve rozeti söndür.
@@ -47,6 +74,69 @@ export const LogHealthSettingsPage = observer(function LogHealthSettingsPage() {
         title="Günlük sağlığı"
         description="Uygulama günlüğünde tekrarlayan uyarı ve hataları gruplar. Gösterilen ayrıntılar gizli bilgilerden arındırılmıştır."
       />
+
+      <SettingsSection title="Ajan ve MCP sağlık taraması (Doktor)" bare>
+        <SettingsCard>
+          <div className="space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="text-xs text-foreground-muted">
+                {doctorReport
+                  ? `${doctorReport.summary.ok} sağlıklı · ${doctorReport.summary.warn} uyarı · ${doctorReport.summary.error} hata · Tahmini MCP: ~${Math.round(doctorReport.estimatedMcpTokens / 1000)}K token`
+                  : 'Kurulu ajanlar, MCP sunucuları, kural boyutu ve disk alanı taranıyor…'}
+              </div>
+              <Button
+                size="xs"
+                variant="secondary"
+                disabled={doctorRunning}
+                onClick={() => void runDoctorScan()}
+              >
+                {doctorRunning ? 'Taranıyor…' : 'Yeniden tara'}
+              </Button>
+            </div>
+
+            {doctorReport && (
+              <div className="divide-y divide-border/60">
+                {doctorReport.checks.map((check) => {
+                  const tone: Record<DoctorStatus, 'success' | 'warning' | 'error'> = {
+                    ok: 'success',
+                    warn: 'warning',
+                    error: 'error',
+                  };
+                  const badgeLabel: Record<DoctorStatus, string> = {
+                    ok: 'Sağlıklı',
+                    warn: 'Uyarı',
+                    error: 'Hata',
+                  };
+                  return (
+                    <div key={check.id} className="flex items-start justify-between gap-3 py-2">
+                      <div className="min-w-0 flex-1 space-y-0.5">
+                        <div className="flex items-center gap-2 text-xs font-medium text-foreground">
+                          <span>{check.title}</span>
+                          <span className="text-[10.5px] font-normal text-foreground-muted">
+                            {DOCTOR_CATEGORY_LABELS[check.category]}
+                          </span>
+                        </div>
+                        <div className="text-xs text-foreground-muted">{check.summary}</div>
+                        {check.detail && (
+                          <div className="font-mono text-[11px] text-foreground-muted">
+                            {check.detail}
+                          </div>
+                        )}
+                        {check.suggestion && (
+                          <div className="text-[11px] text-amber-300/90">{check.suggestion}</div>
+                        )}
+                      </div>
+                      <Badge tone={tone[check.status]}>
+                        {badgeLabel[check.status]}
+                      </Badge>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        </SettingsCard>
+      </SettingsSection>
 
       <SettingsSection bare>
         <div className="flex flex-wrap items-center justify-between gap-3">

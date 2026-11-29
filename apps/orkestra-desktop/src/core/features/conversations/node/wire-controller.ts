@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { open as fsOpen, realpath as fsRealpath, stat as fsStat } from 'node:fs/promises';
 import { homedir } from 'node:os';
@@ -120,6 +121,9 @@ import {
   clampPermissionSelectionToPolicy,
   permissionModeDenial,
 } from './managed-permission-policy';
+import { EXTRA_DIRS_ENV_KEY } from '@core/features/conversations/api/extra-dirs';
+import { ConversationLoopService } from '@core/features/conversations/node/conversation-loop-service';
+import { ConversationExtraDirsStore } from '@core/features/conversations/node/extra-dirs-store';
 import { SideChatService, sideChatPage, type SideChatPort } from './side-chat-service';
 import { switchConversationView } from './switch-conversation-view';
 import { ConversationTranscriptCache } from './transcript-cache';
@@ -237,13 +241,32 @@ export function createConversationsWireController(
   let orchestra: OrchestraService | null = null;
   let workflows: WorkflowService | null = null;
   let codeWorkflows: CodeWorkflowService | null = null;
+  const extraDirsStore = new ConversationExtraDirsStore({
+    dataDirectory: options.orchestra?.dataDirectory,
+  });
   // Conductor conversations get the Orkestra MCP bridge so they can manage workers. On remote
   // hosts the bridge reaches this machine's RPC endpoint through an SSH reverse tunnel.
   const resolveTarget = async (conversationId: string): Promise<ConversationRuntimeTarget> => {
     const resolved = await resolveBaseTarget(conversationId);
-    if (!orchestra || !resolved.acpInput) return resolved;
-    const mcpServers = await orchestra.conductorMcpServers(conversationId, resolved.host);
-    return mcpServers ? { ...resolved, acpInput: { ...resolved.acpInput, mcpServers } } : resolved;
+    if (!resolved.acpInput) return resolved;
+    const extraDirs = extraDirsStore.list(conversationId);
+    let acpInput = resolved.acpInput;
+    if (extraDirs.length > 0) {
+      acpInput = {
+        ...acpInput,
+        env: {
+          ...(acpInput.env ?? {}),
+          [EXTRA_DIRS_ENV_KEY]: JSON.stringify(extraDirs),
+        },
+      };
+    }
+    if (orchestra) {
+      const mcpServers = await orchestra.conductorMcpServers(conversationId, resolved.host);
+      if (mcpServers) {
+        acpInput = { ...acpInput, mcpServers };
+      }
+    }
+    return acpInput === resolved.acpInput ? resolved : { ...resolved, acpInput };
   };
   const hooks = options.hooks ?? createDefaultRuntimeHooks(options);
   const handoffPersistence = new HandoffPersistenceService(options.db);
@@ -529,6 +552,11 @@ export function createConversationsWireController(
         await hooks.persistAcpConfigOption(runtimeTarget, 'model', model);
         return true;
       },
+      resolveWorkspacePath: async (conversationId) => {
+        const resolved = await resolveBaseTarget(conversationId).catch(() => null);
+        if (!resolved || !isLocalHostRef(resolved.host)) return null;
+        return resolved.workspacePath ?? null;
+      },
     };
     orchestra = new OrchestraService(orchestraDeps);
     // Deterministic workflows reuse the same host functions; no conductor LLM is involved.
@@ -554,6 +582,43 @@ export function createConversationsWireController(
       });
     }
   }
+  const loopService = new ConversationLoopService({
+    logger: options.logger,
+    isConversationBusy: async (conversationId) => {
+      try {
+        const state = await readAcpSessionState(conversationId);
+        return Boolean(state && (state.isGenerating || state.lifecycle === 'working'));
+      } catch {
+        return false;
+      }
+    },
+    dispatchPrompt: async (conversationId, promptText) => {
+      const attached = await conversationLifecycleLock.runExclusive(conversationId, async () => {
+        const runtimeTarget = await attachTarget(conversationId);
+        const input = runtimeTarget.acpInput;
+        if (!input) throw missingAcpInputError(runtimeTarget);
+        return withConversationRuntime(options, Promise.resolve(runtimeTarget), (client) =>
+          client.acp.attach(input)
+        );
+      });
+      if (!attached.success) {
+        return { ok: false, error: 'Sohbet oturumuna bağlanılamadı.' };
+      }
+      const sent = await run(conversationId, (client) =>
+        client.acp.sendPrompt(
+          {
+            conversationId,
+            promptId: randomUUID(),
+            prompt: { text: promptText },
+          },
+          { timeoutMs: 0 }
+        )
+      );
+      return sent.success ? { ok: true } : { ok: false, error: 'Zamanlanmış mesaj gönderilemedi.' };
+    },
+  });
+  options.orchestra?.scope.add(() => loopService.dispose());
+
   const requireCodeWorkflows = (): CodeWorkflowService => {
     if (!codeWorkflows) throw new Error('Workflows are not available in this environment');
     return codeWorkflows;
@@ -590,6 +655,25 @@ export function createConversationsWireController(
   );
 
   return createController(conversationsContract, {
+    extraDirs: {
+      list: ({ conversationId }) => ({ dirs: extraDirsStore.list(conversationId) }),
+      add: ({ conversationId, path, skipLocalCheck }) =>
+        extraDirsStore.add(conversationId, path, { skipLocalCheck }),
+      remove: ({ conversationId, path }) => ({
+        dirs: extraDirsStore.remove(conversationId, path),
+      }),
+    },
+    loops: {
+      list: ({ conversationId }) => loopService.list(conversationId),
+      create: (input) => loopService.create(input),
+      pause: ({ id }) => loopService.pause(id),
+      resume: ({ id }) => loopService.resume(id),
+      cancel: ({ id }) => loopService.cancel(id),
+      cancelAll: ({ conversationId }) => ({
+        cancelled: loopService.cancelForConversation(conversationId),
+      }),
+      triggerNow: ({ id }) => loopService.triggerNow(id),
+    },
     orchestra: {
       register: (input) =>
         withAttachedProject(options.projects, input.projectId, async () =>
@@ -600,6 +684,9 @@ export function createConversationsWireController(
       get: ({ conversationId }) => orchestra?.get(conversationId) ?? Promise.resolve(null),
       conductorContext: ({ conversationId }) =>
         orchestra?.conductorContext(conversationId) ?? Promise.resolve(null),
+      board: ({ conversationId }) => orchestra?.board(conversationId) ?? Promise.resolve([]),
+      postBoard: (input) => requireOrchestra().postBoard(input),
+      mergeWorker: (input) => requireOrchestra().mergeWorker(input),
     },
     workflows: {
       list: () => requireWorkflows().list(),
@@ -692,6 +779,8 @@ export function createConversationsWireController(
       ),
     deleteConversation: async ({ projectId, taskId, conversationId }) => {
       const cleanup = await prepareCheckpointCleanup(conversationId);
+      extraDirsStore.deleteConversation(conversationId);
+      loopService.deleteForConversation(conversationId);
       await conversationOperations.deleteConversation(projectId, taskId, conversationId);
       transcriptCache.remove(conversationId);
       await cleanup();
@@ -728,6 +817,8 @@ export function createConversationsWireController(
     linkConversationToTask: (input) => conversationOperations.linkConversationToTask(input),
     deleteHostConversation: async ({ conversationId }) => {
       const cleanup = await prepareCheckpointCleanup(conversationId);
+      extraDirsStore.deleteConversation(conversationId);
+      loopService.deleteForConversation(conversationId);
       await conversationOperations.deleteHostConversation(conversationId);
       transcriptCache.remove(conversationId);
       await cleanup();
@@ -1290,7 +1381,7 @@ async function resolveConversationRuntimeTarget(
       : undefined;
   const workspacePath = identity?.path;
   const acpCwd =
-    row.sessionId && row.cwd && (identity?.host.type === 'remote' || existsSync(row.cwd))
+    row.cwd && (identity?.host.type === 'remote' || existsSync(row.cwd))
       ? row.cwd
       : workspacePath;
   // Resolve the ACP agent environment in main from provider and project/task settings. The

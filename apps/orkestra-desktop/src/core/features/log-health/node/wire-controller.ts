@@ -6,5 +6,6 @@ export function createLogHealthWireController(service: LogHealthService): Contro
   return createController(logHealthContract, {
     report: service.feedHost(),
     revealLogFile: async () => service.revealLogFile(),
+    runDoctor: async () => service.runDoctor(),
   });
 }

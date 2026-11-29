@@ -2,6 +2,8 @@ import type { Logger } from '@orkestra/shared/logger';
 import type { LeasedLiveModelProvider } from '@orkestra/wire/rpc';
 import { cell, expose, peek, type Cell } from '@orkestra/wire/state';
 import { logHealthContract, type LogHealthReport, type RevealLogFileResult } from '../api/contract';
+import type { HarnessDoctorReport } from '../api/harness-doctor';
+import { runHarnessDoctor } from './harness-doctor-service';
 import { IncrementalLogReader } from './incremental-log-reader';
 import { LogHealthAggregator } from './log-health-aggregator';
 import { parseLogLine } from './log-line-parser';
@@ -122,6 +124,11 @@ export class LogHealthService {
     } catch (error) {
       return { success: false, error: error instanceof Error ? error.message : String(error) };
     }
+  }
+
+  /** Kurulu ajan CLI'ları, MCP sunucuları, kural şişkinliği ve disk sağlığını tarar. */
+  async runDoctor(): Promise<HarnessDoctorReport> {
+    return runHarnessDoctor();
   }
 
   dispose(): void {

@@ -44,6 +44,11 @@ import {
   preparedTerminalFileSchema,
 } from '@core/services/attachments/api/terminal-files';
 import {
+  conversationLoopEntrySchema,
+  createConversationLoopInputSchema,
+} from './conversation-loop';
+import { extraDirAddResultSchema, extraDirListResultSchema } from './extra-dirs';
+import {
   handoffBulkImportInputSchema,
   handoffListAllOutputSchema,
   handoffRecordSchema,
@@ -289,8 +294,61 @@ const sideChatContract = defineContract({
   }),
 });
 
+const extraDirsContract = defineContract({
+  list: procedure({
+    input: conversationKey,
+    output: extraDirListResultSchema,
+  }),
+  add: procedure({
+    input: conversationKey.extend({
+      path: z.string().min(1).max(2048),
+      skipLocalCheck: z.boolean().optional(),
+    }),
+    output: extraDirAddResultSchema,
+  }),
+  remove: procedure({
+    input: conversationKey.extend({
+      path: z.string().min(1).max(2048),
+    }),
+    output: extraDirListResultSchema,
+  }),
+});
+
+const loopsContract = defineContract({
+  list: procedure({
+    input: conversationKey,
+    output: z.array(conversationLoopEntrySchema),
+  }),
+  create: procedure({
+    input: createConversationLoopInputSchema,
+    output: conversationLoopEntrySchema,
+  }),
+  pause: procedure({
+    input: z.object({ id: z.string().min(1) }),
+    output: conversationLoopEntrySchema.nullable(),
+  }),
+  resume: procedure({
+    input: z.object({ id: z.string().min(1) }),
+    output: conversationLoopEntrySchema.nullable(),
+  }),
+  cancel: procedure({
+    input: z.object({ id: z.string().min(1) }),
+    output: conversationLoopEntrySchema.nullable(),
+  }),
+  cancelAll: procedure({
+    input: conversationKey,
+    output: z.object({ cancelled: z.number().int().nonnegative() }),
+  }),
+  triggerNow: procedure({
+    input: z.object({ id: z.string().min(1) }),
+    output: conversationLoopEntrySchema.nullable(),
+  }),
+});
+
 export const conversationsContract = defineContract({
   sideChat: sideChatContract,
+  extraDirs: extraDirsContract,
+  loops: loopsContract,
   orchestra: defineContract(orchestraContractDefinitions),
   workflows: defineContract(workflowContractDefinitions),
   codeWorkflows: defineContract(codeWorkflowContractDefinitions),

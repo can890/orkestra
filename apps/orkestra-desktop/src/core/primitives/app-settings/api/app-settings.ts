@@ -161,6 +161,12 @@ export type ChatWorkingTurnSubmitMode = 'queue' | 'steer-cancel';
 
 export type ChatToolCallVisibility = 'showAll' | 'hideSuccessful' | 'hideAll' | 'zen';
 
+export type ChatModelFallbackEntry = {
+  providerId: string;
+  modelId?: string | null;
+  label?: string;
+};
+
 export type ChatSettings = {
   workingTurnSubmitMode: ChatWorkingTurnSubmitMode;
   showContextCompactionBanner: boolean;
@@ -174,4 +180,8 @@ export type ChatSettings = {
   toolCallVisibility: ChatToolCallVisibility;
   /** Ajanın tur sonunda teslim ettiği belgeyi (Markdown, metin…) sohbetin yanındaki bölmede aç. */
   autoOpenDocuments: boolean;
+  /** Kota veya hız sınırı hatasında yedek modele kendiliğinden geçiş yap. */
+  autoFallbackOnRateLimit: boolean;
+  /** Sıralı yedek model zinciri (ilk uygun olana geçilir). */
+  fallbackModels: ChatModelFallbackEntry[];
 };

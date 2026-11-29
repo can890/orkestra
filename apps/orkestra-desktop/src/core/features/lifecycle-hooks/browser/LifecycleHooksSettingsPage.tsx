@@ -19,6 +19,16 @@ import {
   projectDisplayName,
 } from '@core/features/projects/api/browser/stores/project-selectors';
 import {
+  GUARD_RULE_PRESETS,
+  GUARD_TARGETS,
+  GUARD_TARGET_LABELS,
+  MAX_GUARD_RULES,
+  MAX_POST_EDIT_CHECKS,
+  type GuardRule,
+  type GuardTarget,
+  type PostEditCheck,
+} from '../api/active-hooks';
+import {
   DEFAULT_HOOK_TIMEOUT_SEC,
   HOOK_EVENTS,
   HOOK_EVENT_LABELS,
@@ -66,6 +76,32 @@ function newHook(): HookDefinition {
     command: '',
     enabled: false,
     timeoutSec: DEFAULT_HOOK_TIMEOUT_SEC,
+    projectIds: [],
+  };
+}
+
+function newGuardRule(preset?: Omit<GuardRule, 'id'>): GuardRule {
+  return {
+    id: `g-${crypto.randomUUID().slice(0, 8)}`,
+    name: preset?.name ?? '',
+    enabled: preset?.enabled ?? true,
+    target: preset?.target ?? 'command',
+    pattern: preset?.pattern ?? '',
+    action: preset?.action ?? 'deny',
+    reason: preset?.reason ?? 'Bu işlem güvenlik freni kuralıyla engellendi.',
+    projectIds: preset?.projectIds ? [...preset.projectIds] : [],
+  };
+}
+
+function newPostEditCheck(): PostEditCheck {
+  return {
+    id: `c-${crypto.randomUUID().slice(0, 8)}`,
+    name: '',
+    enabled: true,
+    command: '',
+    timeoutSec: 60,
+    autoFeedbackToAgent: true,
+    maxAutoRetries: 2,
     projectIds: [],
   };
 }
@@ -120,6 +156,23 @@ export const LifecycleHooksSettingsPage = observer(function LifecycleHooksSettin
       hooks: draft.hooks.map((hook) => (hook.id === id ? { ...hook, ...patch } : hook)),
     });
 
+  const guardRules = draft.guardRules ?? [];
+  const postEditChecks = draft.postEditChecks ?? [];
+
+  const updateGuard = (id: string, patch: Partial<GuardRule>) =>
+    setDraft({
+      ...draft,
+      guardRules: guardRules.map((rule) => (rule.id === id ? { ...rule, ...patch } : rule)),
+    });
+
+  const updatePostEditCheck = (id: string, patch: Partial<PostEditCheck>) =>
+    setDraft({
+      ...draft,
+      postEditChecks: postEditChecks.map((check) =>
+        check.id === id ? { ...check, ...patch } : check
+      ),
+    });
+
   const persist = async (config: LifecycleHooksConfig, successMessage: string) => {
     setSaving(true);
     const result = await model.save(config);
@@ -150,7 +203,7 @@ export const LifecycleHooksSettingsPage = observer(function LifecycleHooksSettin
         sticky
         draggable
         title="Kancalar"
-        description="Ajan ve görev olaylarında kendi yazdığınız komutları çalıştırın. Kancalar yalnızca gözlemlidir: ajanı engelleyemez, geciktiremez ya da değiştiremez."
+        description="İşlem öncesi güvenlik freni, düzenleme sonrası otomatik doğrulama ve olay tabanlı kancaları tek yerden yönetin."
       />
 
       {warning ? (
@@ -199,7 +252,273 @@ export const LifecycleHooksSettingsPage = observer(function LifecycleHooksSettin
         </SettingsCard>
       </SettingsSection>
 
-      <SettingsSection title="Kancalar" bare>
+      <SettingsSection title="Güvenlik freni (İşlem öncesi engel)" bare>
+        <div className="space-y-3">
+          <SettingsCard>
+            <div className="space-y-2.5 text-xs">
+              <p className="text-foreground-muted">
+                İzin isteyen riskli terminal komutlarını veya hassas dosya erişimlerini tüm yapay zeka
+                sağlayıcılarında daha çalışmadan durdurur ya da uyarır.
+              </p>
+              <div className="flex flex-wrap items-center gap-1.5">
+                {GUARD_RULE_PRESETS.map((preset) => (
+                  <Button
+                    key={preset.name}
+                    size="xs"
+                    variant="secondary"
+                    disabled={guardRules.length >= MAX_GUARD_RULES}
+                    onClick={() =>
+                      setDraft({
+                        ...draft,
+                        guardRules: [...guardRules, newGuardRule(preset)],
+                      })
+                    }
+                  >
+                    + {preset.name}
+                  </Button>
+                ))}
+              </div>
+            </div>
+          </SettingsCard>
+
+          {guardRules.map((rule) => (
+            <SettingsCard key={rule.id}>
+              <div className="space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex flex-1 items-center gap-2">
+                    <Switch
+                      aria-label={rule.name || 'Güvenlik kuralı etkin'}
+                      checked={rule.enabled}
+                      onCheckedChange={(enabled) => updateGuard(rule.id, { enabled })}
+                    />
+                    <Input
+                      value={rule.name}
+                      placeholder="Kural adı (ör. .env koruma)"
+                      onChange={(event) => updateGuard(rule.id, { name: event.target.value })}
+                      className="max-w-xs text-xs"
+                    />
+                  </div>
+                  <Button
+                    size="xs"
+                    variant="ghost"
+                    onClick={() =>
+                      setDraft({
+                        ...draft,
+                        guardRules: guardRules.filter((entry) => entry.id !== rule.id),
+                      })
+                    }
+                  >
+                    Sil
+                  </Button>
+                </div>
+
+                <div className="grid gap-3 md:grid-cols-3">
+                  <Field.Root>
+                    <Field.Label>Hedef</Field.Label>
+                    <Select.Root
+                      value={rule.target}
+                      onValueChange={(next) => {
+                        if (next) updateGuard(rule.id, { target: next as GuardTarget });
+                      }}
+                    >
+                      <Select.Trigger>
+                        <Select.Value>{GUARD_TARGET_LABELS[rule.target]}</Select.Value>
+                      </Select.Trigger>
+                      <Select.Content>
+                        {GUARD_TARGETS.map((target) => (
+                          <Select.Item key={target} value={target}>
+                            {GUARD_TARGET_LABELS[target]}
+                          </Select.Item>
+                        ))}
+                      </Select.Content>
+                    </Select.Root>
+                  </Field.Root>
+
+                  <Field.Root>
+                    <Field.Label>Eylem</Field.Label>
+                    <Select.Root
+                      value={rule.action}
+                      onValueChange={(next) => {
+                        if (next === 'deny' || next === 'warn') {
+                          updateGuard(rule.id, { action: next });
+                        }
+                      }}
+                    >
+                      <Select.Trigger>
+                        <Select.Value>
+                          {rule.action === 'deny' ? 'Otomatik engelle' : 'Uyar'}
+                        </Select.Value>
+                      </Select.Trigger>
+                      <Select.Content>
+                        <Select.Item value="deny">Otomatik engelle</Select.Item>
+                        <Select.Item value="warn">Uyar</Select.Item>
+                      </Select.Content>
+                    </Select.Root>
+                  </Field.Root>
+
+                  <Field.Root>
+                    <Field.Label>Eşleşme deseni (Regex / metin)</Field.Label>
+                    <Input
+                      value={rule.pattern}
+                      placeholder="rm\s+-rf|\.env"
+                      onChange={(event) => updateGuard(rule.id, { pattern: event.target.value })}
+                      className="font-mono text-xs"
+                    />
+                  </Field.Root>
+                </div>
+
+                <Field.Root>
+                  <Field.Label>Engelleme / uyarı gerekçesi</Field.Label>
+                  <Input
+                    value={rule.reason}
+                    placeholder="Bu işlem güvenlik kuralıyla engellendi."
+                    onChange={(event) => updateGuard(rule.id, { reason: event.target.value })}
+                    className="text-xs"
+                  />
+                </Field.Root>
+              </div>
+            </SettingsCard>
+          ))}
+
+          <Button
+            size="sm"
+            variant="secondary"
+            disabled={guardRules.length >= MAX_GUARD_RULES}
+            onClick={() => setDraft({ ...draft, guardRules: [...guardRules, newGuardRule()] })}
+          >
+            Güvenlik kuralı ekle
+          </Button>
+        </div>
+      </SettingsSection>
+
+      <SettingsSection title="Düzenleme sonrası otomatik kontrol" bare>
+        <div className="space-y-3">
+          {postEditChecks.length === 0 ? (
+            <SettingsCard>
+              <p className="text-muted-foreground text-sm">
+                Ajan dosya düzenlediğinde otomatik lint, tip kontrolü veya test çalıştırmak için
+                kontrol ekleyin. Hata çıkarsa çıktıyı ajana otomatik geri bildirebilirsiniz.
+              </p>
+            </SettingsCard>
+          ) : null}
+
+          {postEditChecks.map((check) => (
+            <SettingsCard key={check.id}>
+              <div className="space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex flex-1 items-center gap-2">
+                    <Switch
+                      aria-label={check.name || 'Düzenleme sonrası kontrol etkin'}
+                      checked={check.enabled}
+                      onCheckedChange={(enabled) => updatePostEditCheck(check.id, { enabled })}
+                    />
+                    <Input
+                      value={check.name}
+                      placeholder="Kontrol adı (ör. Tip kontrolü)"
+                      onChange={(event) =>
+                        updatePostEditCheck(check.id, { name: event.target.value })
+                      }
+                      className="max-w-xs text-xs"
+                    />
+                  </div>
+                  <Button
+                    size="xs"
+                    variant="ghost"
+                    onClick={() =>
+                      setDraft({
+                        ...draft,
+                        postEditChecks: postEditChecks.filter((entry) => entry.id !== check.id),
+                      })
+                    }
+                  >
+                    Sil
+                  </Button>
+                </div>
+
+                <div className="grid gap-3 md:grid-cols-3">
+                  <div className="md:col-span-2">
+                    <Field.Root>
+                      <Field.Label>Komut (proje klasöründe çalışır)</Field.Label>
+                      <Input
+                        value={check.command}
+                        placeholder="pnpm run typecheck"
+                        onChange={(event) =>
+                          updatePostEditCheck(check.id, { command: event.target.value })
+                        }
+                        className="font-mono text-xs"
+                      />
+                    </Field.Root>
+                  </div>
+                  <Field.Root>
+                    <Field.Label>Zaman aşımı (sn)</Field.Label>
+                    <Input
+                      type="number"
+                      min={1}
+                      max={MAX_HOOK_TIMEOUT_SEC}
+                      value={String(check.timeoutSec)}
+                      onChange={(event) => {
+                        const parsed = Number.parseInt(event.target.value, 10);
+                        if (Number.isFinite(parsed)) {
+                          updatePostEditCheck(check.id, {
+                            timeoutSec: Math.min(MAX_HOOK_TIMEOUT_SEC, Math.max(1, parsed)),
+                          });
+                        }
+                      }}
+                      className="text-xs"
+                    />
+                  </Field.Root>
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <label className="flex items-center gap-2 text-xs text-foreground">
+                    <Switch
+                      checked={check.autoFeedbackToAgent}
+                      onCheckedChange={(autoFeedbackToAgent) =>
+                        updatePostEditCheck(check.id, { autoFeedbackToAgent })
+                      }
+                    />
+                    <span>Hata çıkarsa çıktıyı ajana otomatik geri bildir</span>
+                  </label>
+                  <label className="flex items-center gap-1.5 text-xs text-foreground-muted">
+                    <span>En fazla otomatik düzeltme:</span>
+                    <Select.Root
+                      value={String(check.maxAutoRetries)}
+                      onValueChange={(next) => {
+                        const parsed = Number.parseInt(String(next), 10);
+                        if (parsed >= 1 && parsed <= 3) {
+                          updatePostEditCheck(check.id, { maxAutoRetries: parsed });
+                        }
+                      }}
+                    >
+                      <Select.Trigger className="w-[70px]">
+                        <Select.Value>{check.maxAutoRetries}</Select.Value>
+                      </Select.Trigger>
+                      <Select.Content>
+                        <Select.Item value="1">1</Select.Item>
+                        <Select.Item value="2">2</Select.Item>
+                        <Select.Item value="3">3</Select.Item>
+                      </Select.Content>
+                    </Select.Root>
+                  </label>
+                </div>
+              </div>
+            </SettingsCard>
+          ))}
+
+          <Button
+            size="sm"
+            variant="secondary"
+            disabled={postEditChecks.length >= MAX_POST_EDIT_CHECKS}
+            onClick={() =>
+              setDraft({ ...draft, postEditChecks: [...postEditChecks, newPostEditCheck()] })
+            }
+          >
+            Otomatik kontrol ekle
+          </Button>
+        </div>
+      </SettingsSection>
+
+      <SettingsSection title="Olay kancaları (Gözlemsel)" bare>
         <div className="space-y-4">
           {draft.hooks.length === 0 ? (
             <SettingsCard>

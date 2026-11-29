@@ -13,5 +13,6 @@ export function createLifecycleHooksWireController(service: LifecycleHooksServic
     },
     listRuns: async () => service.runs(),
     clearRuns: async () => service.clearRuns(),
+    runPostEditChecks: async (input) => service.runPostEditChecks(input),
   });
 }

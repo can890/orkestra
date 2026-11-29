@@ -368,6 +368,9 @@ describe('OrchestraService', () => {
       'get_agent_result',
       'list_workers',
       'cancel_agent',
+      'board_post',
+      'board_read',
+      'merge_worker',
     ]);
 
     const spawned = await bridge.callTool('spawn_agent', {

@@ -1,5 +1,11 @@
 import { defineVersionedSchema } from '@orkestra/core/primitives/versioned-schema/api';
 import { z } from 'zod';
+import {
+  guardRuleSchema,
+  MAX_GUARD_RULES,
+  MAX_POST_EDIT_CHECKS,
+  postEditCheckSchema,
+} from './active-hooks';
 
 /**
  * Orkestra düzeyindeki kancaların (hooks) yapılandırması. Yalnızca kullanıcının Ayarlar →
@@ -60,6 +66,10 @@ const configV1Schema = z.object({
   /** "Tüm kancaları duraklat" anahtarı. */
   paused: z.boolean(),
   hooks: z.array(hookDefinitionSchema).max(MAX_HOOKS),
+  /** İşlem öncesi güvenlik freni kuralları (komut/dosya/araç engelleme veya uyarma). */
+  guardRules: z.array(guardRuleSchema).max(MAX_GUARD_RULES).optional(),
+  /** Düzenleme sonrası otomatik doğrulama kontrolleri (lint/tip/test + ajana geri bildirim). */
+  postEditChecks: z.array(postEditCheckSchema).max(MAX_POST_EDIT_CHECKS).optional(),
 });
 
 export const lifecycleHooksConfig = defineVersionedSchema().initial('1', configV1Schema).build();
@@ -78,6 +88,28 @@ export const lifecycleHooksConfigInputSchema = configV1Schema.superRefine((value
       });
     }
     seen.add(hook.id);
+  }
+  const seenGuards = new Set<string>();
+  for (const [index, rule] of (value.guardRules ?? []).entries()) {
+    if (seenGuards.has(rule.id)) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['guardRules', index, 'id'],
+        message: `Yinelenen güvenlik kuralı kimliği: ${rule.id}`,
+      });
+    }
+    seenGuards.add(rule.id);
+  }
+  const seenChecks = new Set<string>();
+  for (const [index, check] of (value.postEditChecks ?? []).entries()) {
+    if (seenChecks.has(check.id)) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['postEditChecks', index, 'id'],
+        message: `Yinelenen doğrulama kimliği: ${check.id}`,
+      });
+    }
+    seenChecks.add(check.id);
   }
 });
 

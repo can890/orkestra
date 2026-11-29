@@ -1,5 +1,6 @@
 import { defineContract, liveModel, liveState, procedure } from '@orkestra/wire/rpc';
 import { z } from 'zod';
+import { harnessDoctorReportSchema } from './harness-doctor';
 
 /**
  * Günlük sağlığı sözleşmesi: ana süreç günlük dosyasındaki warn/error kayıtlarını
@@ -73,6 +74,7 @@ export const logHealthContract = defineContract({
     },
   }),
   revealLogFile: procedure({ input: z.void(), output: z.custom<RevealLogFileResult>() }),
+  runDoctor: procedure({ input: z.void(), output: harnessDoctorReportSchema }),
 });
 
 export type LogHealthContract = typeof logHealthContract;

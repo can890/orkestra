@@ -1,5 +1,6 @@
 import { defineContract, procedure } from '@orkestra/wire/rpc';
 import { z } from 'zod';
+import { postEditChecksRunResultSchema } from './active-hooks';
 import { lifecycleHooksConfigInputSchema } from './hook-config';
 import { hookRunRecordSchema } from './hook-runs';
 
@@ -32,6 +33,14 @@ export const lifecycleHooksContract = defineContract({
   }),
   listRuns: procedure({ input: z.void(), output: z.array(hookRunRecordSchema) }),
   clearRuns: procedure({ input: z.void(), output: z.void() }),
+  runPostEditChecks: procedure({
+    input: z.object({
+      projectId: z.string().min(1).max(128),
+      workspacePath: z.string().min(1).max(2048),
+      conversationId: z.string().max(128).optional(),
+    }),
+    output: postEditChecksRunResultSchema,
+  }),
 });
 
 export type LifecycleHooksContract = typeof lifecycleHooksContract;

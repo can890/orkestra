@@ -22,11 +22,12 @@ function listFiles(dir: string, out: string[] = []): string[] {
 }
 
 describe('kanca yazma yüzeyi', () => {
-  it('Wire sözleşmesi dışında yazma yolu yok: yalnızca dört prosedür, hepsi renderer içindir', () => {
+  it('Wire sözleşmesi dışında yazma yolu yok: yalnızca renderer prosedürleri, tek yazma noktası saveConfig', () => {
     expect(Object.keys(lifecycleHooksContract).sort()).toEqual([
       'clearRuns',
       'getState',
       'listRuns',
+      'runPostEditChecks',
       'saveConfig',
     ]);
     expect(lifecycleHooksDomain).toBe('lifecycleHooks');

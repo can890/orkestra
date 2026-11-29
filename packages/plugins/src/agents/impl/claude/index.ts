@@ -210,6 +210,7 @@ export function buildClaudeSpawnEnv(
     // Point the adapter's Claude Agent SDK at the host-installed claude
     // binary instead of the SDK's auto-downloaded native binary.
     CLAUDE_CODE_EXECUTABLE: cli,
+    ...(env?.ORKESTRA_EXTRA_DIRS ? { ORKESTRA_EXTRA_DIRS: env.ORKESTRA_EXTRA_DIRS } : {}),
     ...(hasCustomDefaultContextWindow
       ? {}
       : { ORKESTRA_CLAUDE_DEFAULT_CONTEXT_WINDOW: String(CLAUDE_DEFAULT_CONTEXT_WINDOW) }),
@@ -319,14 +320,30 @@ export const provider = registerPluginBehavior(plugin, {
     checkStatus: claudeAuthStatus,
   },
   prompt: {
-    buildCommand: (ctx) =>
-      buildStandardCommand(ctx, {
+    buildCommand: (ctx) => {
+      const command = buildStandardCommand(ctx, {
         autoApproveFlag: '--dangerously-skip-permissions',
         initialPromptFlag: '',
         resumeFlag: '--resume',
         sessionIdFlag: '--session-id',
         modelFlag: '--model',
-      }),
+      });
+      const extraRaw = ctx.env?.ORKESTRA_EXTRA_DIRS?.trim();
+      if (!extraRaw) return command;
+      try {
+        const parsed: unknown = JSON.parse(extraRaw);
+        if (!Array.isArray(parsed)) return command;
+        const extraArgs: string[] = [];
+        for (const item of parsed) {
+          if (typeof item === 'string' && item.trim() && !item.includes('\0')) {
+            extraArgs.push('--add-dir', item.trim());
+          }
+        }
+        return extraArgs.length > 0 ? { ...command, args: [...extraArgs, ...command.args] } : command;
+      } catch {
+        return command;
+      }
+    },
     buildSessionMcp: buildClaudeSessionMcp,
   },
   hooks: buildClaudeHookConfig(),

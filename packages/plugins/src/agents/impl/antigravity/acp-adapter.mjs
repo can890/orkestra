@@ -23,6 +23,7 @@ import {
   isSubagentCancelledMessage,
   normalizeTransport,
   parseCreatedSubagent,
+  parseExtraDirsFromEnv,
   permissionResponse,
   permissionToolName,
   probeAgyAcp,
@@ -1113,6 +1114,9 @@ export function buildArgs(session) {
   if (session.nativeId) args.push('--conversation', session.nativeId);
   if (session.mode === 'plan') args.push('--mode', 'plan');
   if (session.mode === 'auto') args.push('--dangerously-skip-permissions');
+  for (const dir of parseExtraDirsFromEnv(process.env)) {
+    args.push('--add-dir', dir);
+  }
   const orchestrator = normalizeOrchestratorSettings(session.orchestrator);
   const baseSettings =
     session.settings && typeof session.settings === 'object' && !Array.isArray(session.settings)
