@@ -326,12 +326,12 @@ export const toolbarWrap = style({
   containerName: toolbarContainer,
 });
 
-// Below `stacked` (~616px, e.g. Board tiles & narrow splits), split into 2 balanced rows.
+// Below `stacked` (~616px, e.g. Board tiles & narrow splits), split into strictly 2 balanced rows.
 const stacked = `${toolbarContainer} (max-width: 38.5rem)`;
-// Below `compact` (~384px), tighten paddings and allow selector+ring wrap when left tools are absent.
+// Below `compact` (~384px), tighten horizontal paddings and gaps so Row 1 stays clean on one line.
 const compact = `${toolbarContainer} (max-width: 24rem)`;
-// Below `tight` (~304px), let mode chips wrap under the model trigger and compact secondary text badges.
-const tight = `${toolbarContainer} (max-width: 19rem)`;
+// Below `tight` (~280px), compact secondary text badges on Row 2 so tools and rings keep breathing room.
+const tight = `${toolbarContainer} (max-width: 17.5rem)`;
 
 export const toolbar = style({
   display: 'flex',
@@ -366,8 +366,11 @@ export const toolbar = style({
     [compact]: {
       selectors: {
         '&:not([data-has-left="true"])[data-has-selectors="true"][data-has-right="true"]': {
-          flexWrap: 'wrap',
+          display: 'grid',
+          gridTemplateColumns: 'minmax(0, 1fr)',
+          gridTemplateAreas: '"selectors" "right"',
           rowGap: '0.25rem',
+          alignItems: 'center',
         },
       },
     },
@@ -377,24 +380,29 @@ export const toolbar = style({
 export const metaLeft = style({
   display: 'flex',
   alignItems: 'center',
+  flexWrap: 'nowrap',
   gap: '0.125rem',
   minHeight: '1.625rem',
   minWidth: 0,
   flexShrink: 0,
   color: vars.foregroundMuted,
+  scrollbarWidth: 'none',
+  selectors: {
+    '&::-webkit-scrollbar': { display: 'none' },
+  },
   '@container': {
     [stacked]: {
       selectors: {
         [`${toolbar}[data-has-left="true"][data-has-selectors="true"] > &`]: {
           gridArea: 'left',
           flexShrink: 1,
-          flexWrap: 'wrap',
+          overflowX: 'auto',
         },
       },
     },
     [tight]: {
       flexShrink: 1,
-      flexWrap: 'wrap',
+      overflowX: 'auto',
     },
   },
 });
@@ -408,6 +416,7 @@ globalStyle(`${metaLeft} [data-composer-compact-label="true"]`, {
 export const toolbarLeft = style({
   display: 'flex',
   alignItems: 'center',
+  flexWrap: 'nowrap',
   justifyContent: 'flex-end',
   gap: '0.375rem',
   minHeight: '1.625rem',
@@ -427,29 +436,38 @@ export const toolbarLeft = style({
       },
     },
     [compact]: {
-      gap: '0.25rem',
+      gap: '0.1875rem',
       selectors: {
         [`${toolbar}:not([data-has-left="true"]) > &`]: {
+          gridArea: 'selectors',
           marginLeft: 0,
+          width: '100%',
           justifyContent: 'flex-start',
         },
       },
     },
-    [tight]: {
-      flexWrap: 'wrap',
-      rowGap: '0.25rem',
-      columnGap: '0.25rem',
-      justifyContent: 'flex-start',
+  },
+});
+
+// Every selector in the meta bar may shrink; its label truncates cleanly without wrapping to a 3rd row.
+globalStyle(`${toolbarLeft} > *`, { minWidth: 0 });
+globalStyle(`${toolbarLeft} > [data-slot="combobox-trigger"]`, {
+  flex: '0 2 auto',
+  minWidth: 0,
+  maxWidth: '100%',
+  '@container': {
+    [compact]: {
+      gap: '0.1875rem',
+      paddingLeft: '0.25rem',
+      paddingRight: '0.25rem',
     },
   },
 });
 
-// Every selector in the meta bar may shrink; its label truncates cleanly if pane is very narrow.
-globalStyle(`${toolbarLeft} > *`, { minWidth: 0 });
-
 export const modeGroup = style({
   display: 'inline-flex',
   alignItems: 'center',
+  flexWrap: 'nowrap',
   gap: '0.375rem',
   minWidth: 0,
   flex: '0 1 auto',
@@ -464,14 +482,10 @@ export const modeGroup = style({
       },
     },
     [compact]: {
-      gap: '0.25rem',
-    },
-    [tight]: {
-      flexWrap: 'wrap',
-      rowGap: '0.25rem',
+      gap: '0.1875rem',
       selectors: {
-        [`${toolbar}[data-has-left="true"][data-has-selectors="true"] ${toolbarLeft} > &`]: {
-          marginLeft: 0,
+        [`${toolbar}:not([data-has-left="true"]) ${toolbarLeft} > &`]: {
+          marginLeft: 'auto',
         },
       },
     },
@@ -525,8 +539,8 @@ export const modeTriggerPill = style({
     [compact]: {
       selectors: {
         [`${modeGroup} > &`]: {
-          paddingLeft: '0.4375rem',
-          paddingRight: '0.4375rem',
+          paddingLeft: '0.375rem',
+          paddingRight: '0.375rem',
         },
       },
     },
@@ -610,7 +624,9 @@ export const toolbarRight = style({
     [compact]: {
       selectors: {
         [`${toolbar}:not([data-has-left="true"])[data-has-selectors="true"] > &`]: {
-          marginLeft: 'auto',
+          gridArea: 'right',
+          justifySelf: 'end',
+          marginLeft: 0,
         },
       },
     },

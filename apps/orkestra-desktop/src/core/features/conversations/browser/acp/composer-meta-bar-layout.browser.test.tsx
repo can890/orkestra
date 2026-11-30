@@ -32,7 +32,7 @@ function ComposerHarness({ width }: { width: number }) {
           placeholder="kod incelemesi için tam senaryo..."
           mcpServers={MOCK_MCP_SERVERS}
           modelOptions={{
-            'gemini-4-neon-xhigh': { name: 'Gemini 4 Neon (XHigh)' },
+            'gemini-4-neon-xhigh': { name: 'Gemini 4 Neon (Çok Yüksek)' },
             'claude-opus-5-5': { name: 'Claude Opus 5.5' },
           }}
           selectedModel="gemini-4-neon-xhigh"
@@ -153,12 +153,15 @@ describe('ChatComposer footer responsive layout', () => {
     await screen.unmount();
   });
 
-  for (const width of [560, 420, 375, 315]) {
-    it(`stacks cleanly into two readable rows at Board width ${width}px without squishing labels`, async () => {
+  for (const width of [560, 420, 375, 315, 298]) {
+    it(`stays strictly two rows at Board width ${width}px without squishing labels`, async () => {
       const screen = await render(<ComposerHarness width={width} />);
       await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
 
       const frame = screen.container.querySelector<HTMLElement>('[data-testid="composer-frame"]')!;
+      const metaBar = screen.container.querySelector<HTMLElement>(
+        '[data-composer-meta-bar="true"]'
+      )!;
       const metaLeft = screen.container.querySelector<HTMLElement>(
         '[data-composer-meta-left="true"]'
       )!;
@@ -180,6 +183,7 @@ describe('ChatComposer footer responsive layout', () => {
       )!;
 
       const frameRect = frame.getBoundingClientRect();
+      const metaBarRect = metaBar.getBoundingClientRect();
       const leftRect = metaLeft.getBoundingClientRect();
       const selectorsRect = selectors.getBoundingClientRect();
       const rightRect = metaRight.getBoundingClientRect();
@@ -188,10 +192,15 @@ describe('ChatComposer footer responsive layout', () => {
       const permRect = permTrigger.getBoundingClientRect();
       const mcpRect = mcpTrigger.getBoundingClientRect();
 
-      // Üst satır: seçiciler; alt satır: sol araçlar + sağ halkalar.
+      // Üst satır: model + çalışma kipi + izin aynı tek satırda (asla 3. sıraya inmez).
+      expect(Math.abs(modelRect.top - collabRect.top)).toBeLessThan(6);
+      expect(Math.abs(modelRect.top - permRect.top)).toBeLessThan(6);
+      // Alt satır: sol araçlar + sağ halkalar tek satırda.
       expect(leftRect.top).toBeGreaterThanOrEqual(selectorsRect.bottom - 1);
       expect(rightRect.top).toBeGreaterThanOrEqual(selectorsRect.bottom - 1);
       expect(Math.abs(leftRect.top - rightRect.top)).toBeLessThan(6);
+      // Toplam yükseklik en fazla 2 satır yüksekliğinde kalır.
+      expect(metaBarRect.height).toBeLessThanOrEqual(66);
 
       // Hiçbir öğe taşmaz veya üst üste binmez.
       expect(rectsOverlap(modelRect, collabRect)).toBe(false);
@@ -202,7 +211,7 @@ describe('ChatComposer footer responsive layout', () => {
 
       // Model, Standart ve izin etiketi tek harfe ezilmez.
       expect(modelRect.width).toBeGreaterThanOrEqual(110);
-      expect(collabRect.width).toBeGreaterThanOrEqual(48);
+      expect(collabRect.width).toBeGreaterThanOrEqual(46);
       expect(permRect.width).toBeGreaterThanOrEqual(65);
       // MCP tetikleyicisi dar pano kartında görünür kalır.
       expect(mcpRect.width).toBeGreaterThan(24);
@@ -211,12 +220,16 @@ describe('ChatComposer footer responsive layout', () => {
     });
   }
 
-  it('wraps gracefully at ultra-narrow width (260px) without overflow or overlapping controls', async () => {
+  it('still stays strictly two rows at ultra-narrow width (260px) with zero overlap', async () => {
     const screen = await render(<ComposerHarness width={260} />);
     await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
 
     const frame = screen.container.querySelector<HTMLElement>('[data-testid="composer-frame"]')!;
+    const metaBar = screen.container.querySelector<HTMLElement>('[data-composer-meta-bar="true"]')!;
     const metaLeft = screen.container.querySelector<HTMLElement>('[data-composer-meta-left="true"]')!;
+    const selectors = screen.container.querySelector<HTMLElement>(
+      '[data-composer-meta-selectors="true"]'
+    )!;
     const metaRight = screen.container.querySelector<HTMLElement>(
       '[data-composer-meta-right="true"]'
     )!;
@@ -232,11 +245,20 @@ describe('ChatComposer footer responsive layout', () => {
     )!;
 
     const frameRect = frame.getBoundingClientRect();
+    const metaBarRect = metaBar.getBoundingClientRect();
     const leftRect = metaLeft.getBoundingClientRect();
+    const selectorsRect = selectors.getBoundingClientRect();
     const rightRect = metaRight.getBoundingClientRect();
     const modelRect = modelTrigger.getBoundingClientRect();
     const collabRect = collabTrigger.getBoundingClientRect();
     const permRect = permTrigger.getBoundingClientRect();
+
+    // Ultra dar kartta bile 3. sıraya gitmez: üstte seçiciler, altta araçlar + halkalar.
+    expect(Math.abs(modelRect.top - collabRect.top)).toBeLessThan(6);
+    expect(Math.abs(modelRect.top - permRect.top)).toBeLessThan(6);
+    expect(leftRect.top).toBeGreaterThanOrEqual(selectorsRect.bottom - 1);
+    expect(Math.abs(leftRect.top - rightRect.top)).toBeLessThan(6);
+    expect(metaBarRect.height).toBeLessThanOrEqual(66);
 
     expect(rectsOverlap(modelRect, collabRect)).toBe(false);
     expect(rectsOverlap(collabRect, permRect)).toBe(false);
@@ -244,9 +266,9 @@ describe('ChatComposer footer responsive layout', () => {
     expect(modelRect.right).toBeLessThanOrEqual(frameRect.right + 1);
     expect(permRect.right).toBeLessThanOrEqual(frameRect.right + 1);
     expect(rightRect.right).toBeLessThanOrEqual(frameRect.right + 1);
-    expect(modelRect.width).toBeGreaterThanOrEqual(110);
-    expect(collabRect.width).toBeGreaterThanOrEqual(48);
-    expect(permRect.width).toBeGreaterThanOrEqual(65);
+    expect(modelRect.width).toBeGreaterThanOrEqual(95);
+    expect(collabRect.width).toBeGreaterThanOrEqual(44);
+    expect(permRect.width).toBeGreaterThanOrEqual(52);
     // Ultra dar kartta %22 ikincil etiketi gizlenip alandan tasarruf sağlar.
     expect(getComputedStyle(compactPercent).display).toBe('none');
 
