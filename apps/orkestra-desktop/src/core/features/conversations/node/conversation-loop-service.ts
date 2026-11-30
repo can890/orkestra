@@ -1,4 +1,6 @@
 import { randomUUID } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { dirname } from 'node:path';
 import type { Logger } from '@orkestra/shared/logger';
 import {
   DEFAULT_LOOP_MAX_RUNS,
@@ -14,6 +16,8 @@ export interface ConversationLoopServiceDeps {
   logger: Logger;
   isConversationBusy(conversationId: string): Promise<boolean>;
   dispatchPrompt(conversationId: string, prompt: string): Promise<{ ok: boolean; error?: string }>;
+  /** İsteğe bağlı disk kalıcılık dosyası; verilirse aktif/duraklatılmış görevler yeniden açılışta korunur. */
+  storagePath?: string;
   now?: () => number;
   setTimer?: (fn: () => void, ms: number) => ReturnType<typeof setTimeout>;
   clearTimer?: (handle: ReturnType<typeof setTimeout>) => void;
@@ -37,6 +41,59 @@ export class ConversationLoopService {
     this.now = deps.now ?? Date.now;
     this.setTimer = deps.setTimer ?? ((fn, ms) => setTimeout(fn, ms));
     this.clearTimer = deps.clearTimer ?? ((handle) => clearTimeout(handle));
+    this.loadFromDisk();
+  }
+
+  private loadFromDisk(): void {
+    const filePath = this.deps.storagePath;
+    if (!filePath || !existsSync(filePath)) return;
+    try {
+      const parsed = JSON.parse(readFileSync(filePath, 'utf8')) as {
+        entries?: ConversationLoopEntry[];
+      };
+      if (!Array.isArray(parsed.entries)) return;
+      const now = this.now();
+      for (const item of parsed.entries) {
+        if (!item?.id || !item.conversationId || !item.prompt) continue;
+        if (item.status !== 'active' && item.status !== 'paused') continue;
+        if (item.status === 'active') {
+          const remaining =
+            typeof item.nextRunAt === 'number'
+              ? Math.max(5_000, item.nextRunAt - now)
+              : item.intervalMs;
+          const restored: ConversationLoopEntry = {
+            ...item,
+            nextRunAt: now + remaining,
+          };
+          this.entries.set(restored.id, restored);
+          this.schedule(restored.id, remaining);
+        } else {
+          this.entries.set(item.id, { ...item, nextRunAt: null });
+        }
+      }
+    } catch (error) {
+      this.deps.logger.warn('Conversation loop store read failed', {
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
+
+  private persistToDisk(): void {
+    const filePath = this.deps.storagePath;
+    if (!filePath) return;
+    try {
+      mkdirSync(dirname(filePath), { recursive: true });
+      const liveEntries = Array.from(this.entries.values()).filter(
+        (entry) => entry.status === 'active' || entry.status === 'paused'
+      );
+      const tmp = `${filePath}.${process.pid}.tmp`;
+      writeFileSync(tmp, JSON.stringify({ version: 1, entries: liveEntries }, null, 2), 'utf8');
+      renameSync(tmp, filePath);
+    } catch (error) {
+      this.deps.logger.warn('Conversation loop store write failed', {
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
   }
 
   list(conversationId: string): ConversationLoopEntry[] {
@@ -84,6 +141,7 @@ export class ConversationLoopService {
 
     this.entries.set(entry.id, entry);
     this.schedule(entry.id, intervalMs);
+    this.persistToDisk();
     return { ...entry };
   }
 
@@ -93,6 +151,7 @@ export class ConversationLoopService {
     this.clearEntryTimer(id);
     const updated: ConversationLoopEntry = { ...entry, status: 'paused', nextRunAt: null };
     this.entries.set(id, updated);
+    this.persistToDisk();
     return { ...updated };
   }
 
@@ -100,9 +159,15 @@ export class ConversationLoopService {
     const entry = this.entries.get(id);
     if (!entry || entry.status !== 'paused') return entry ? { ...entry } : null;
     const nextRunAt = this.now() + entry.intervalMs;
-    const updated: ConversationLoopEntry = { ...entry, status: 'active', nextRunAt };
+    const updated: ConversationLoopEntry = {
+      ...entry,
+      status: 'active',
+      nextRunAt,
+      lastError: undefined,
+    };
     this.entries.set(id, updated);
     this.schedule(id, entry.intervalMs);
+    this.persistToDisk();
     return { ...updated };
   }
 
@@ -112,6 +177,7 @@ export class ConversationLoopService {
     this.clearEntryTimer(id);
     const updated: ConversationLoopEntry = { ...entry, status: 'cancelled', nextRunAt: null };
     this.entries.set(id, updated);
+    this.persistToDisk();
     return { ...updated };
   }
 
@@ -125,15 +191,19 @@ export class ConversationLoopService {
         count += 1;
       }
     }
+    if (count > 0) this.persistToDisk();
     return count;
   }
 
   deleteForConversation(conversationId: string): void {
+    let removed = false;
     for (const entry of Array.from(this.entries.values())) {
       if (entry.conversationId !== conversationId) continue;
       this.clearEntryTimer(entry.id);
       this.entries.delete(entry.id);
+      removed = true;
     }
+    if (removed) this.persistToDisk();
   }
 
   async triggerNow(id: string): Promise<ConversationLoopEntry | null> {
@@ -190,6 +260,13 @@ export class ConversationLoopService {
             nextRunAt: this.now() + retryMs,
           });
           this.schedule(id, retryMs);
+          this.persistToDisk();
+        } else if (still && still.status === 'paused') {
+          this.entries.set(id, {
+            ...still,
+            lastResult: 'deferred-busy',
+          });
+          this.persistToDisk();
         }
         return;
       }
@@ -199,6 +276,26 @@ export class ConversationLoopService {
       if (!latest || latest.status === 'cancelled') return;
 
       const executedAt = this.now();
+      if (!result.ok) {
+        // Başarısız gönderimde runCount artmasın ve tek seferlik zamanlayıcı sessizce silinmesin;
+        // duraklatılmış + hatalı durumda kalsın ki kullanıcı hatayı görüp yeniden deneyebilsin.
+        const nextStatus = latest.kind === 'once' ? 'paused' : latest.status;
+        const nextRunAt = nextStatus === 'active' ? executedAt + latest.intervalMs : null;
+        this.entries.set(id, {
+          ...latest,
+          lastRunAt: executedAt,
+          lastResult: 'error',
+          lastError: result.error ?? 'Zamanlanmış mesaj gönderilemedi.',
+          status: nextStatus,
+          nextRunAt,
+        });
+        if (nextStatus === 'active') {
+          this.schedule(id, latest.intervalMs);
+        }
+        this.persistToDisk();
+        return;
+      }
+
       const nextRunCount = latest.runCount + 1;
       const done = latest.kind === 'once' || nextRunCount >= latest.maxRuns;
       const nextStatus = done ? 'completed' : latest.status;
@@ -208,8 +305,8 @@ export class ConversationLoopService {
         ...latest,
         runCount: nextRunCount,
         lastRunAt: executedAt,
-        lastResult: result.ok ? 'ok' : 'error',
-        lastError: result.ok ? undefined : result.error,
+        lastResult: 'ok',
+        lastError: undefined,
         status: nextStatus,
         nextRunAt,
       });
@@ -217,6 +314,7 @@ export class ConversationLoopService {
       if (nextStatus === 'active') {
         this.schedule(id, latest.intervalMs);
       }
+      this.persistToDisk();
     } catch (error) {
       this.deps.logger.warn('Conversation loop tick failed', {
         loopId: id,
@@ -224,15 +322,20 @@ export class ConversationLoopService {
         error: error instanceof Error ? error.message : String(error),
       });
       const latest = this.entries.get(id);
-      if (latest && latest.status === 'active') {
-        const nextRunAt = this.now() + latest.intervalMs;
+      if (latest && (latest.status === 'active' || latest.status === 'paused')) {
+        const nextStatus = latest.kind === 'once' ? 'paused' : latest.status;
+        const nextRunAt = nextStatus === 'active' ? this.now() + latest.intervalMs : null;
         this.entries.set(id, {
           ...latest,
           lastResult: 'error',
           lastError: error instanceof Error ? error.message : String(error),
+          status: nextStatus,
           nextRunAt,
         });
-        this.schedule(id, latest.intervalMs);
+        if (nextStatus === 'active') {
+          this.schedule(id, latest.intervalMs);
+        }
+        this.persistToDisk();
       }
     } finally {
       this.inFlight.delete(id);

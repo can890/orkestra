@@ -9,6 +9,8 @@ export type ModelFallbackEntry = z.infer<typeof modelFallbackEntrySchema>;
 
 const RATE_LIMIT_PATTERNS: readonly RegExp[] = [
   /\b429\b/i,
+  /\b529\b/i,
+  /resource[_\s-]*exhausted/i,
   /rate[\s_-]*limit/i,
   /too\s+many\s+requests/i,
   /quota\s*(exceeded|exhausted|reached|limit)/i,

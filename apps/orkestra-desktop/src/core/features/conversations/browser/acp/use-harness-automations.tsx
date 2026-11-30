@@ -25,25 +25,44 @@ import { transcriptTurns } from './subagent-activity';
 function extractPermissionCommandAndPaths(request: {
   title?: string | null;
   kind?: string | null;
+  toolKind?: string | null;
+  toolName?: string | null;
+  command?: string | null;
+  paths?: readonly string[] | null;
+  inputSummary?: string | null;
   rawInput?: unknown;
 }): { toolName?: string; title?: string; command?: string; paths: string[] } {
   const paths: string[] = [];
-  let command: string | undefined;
-  let toolName: string | undefined = request.kind ?? undefined;
+  if (Array.isArray(request.paths)) {
+    for (const p of request.paths) {
+      if (typeof p === 'string' && p.trim() && !paths.includes(p.trim())) {
+        paths.push(p.trim());
+      }
+    }
+  }
+  let command: string | undefined =
+    typeof request.command === 'string' && request.command.trim() ? request.command : undefined;
+  let toolName: string | undefined =
+    request.toolName ?? request.toolKind ?? request.kind ?? undefined;
   const raw = request.rawInput;
   if (raw && typeof raw === 'object') {
     const obj = raw as Record<string, unknown>;
-    if (typeof obj.command === 'string') command = obj.command;
-    else if (typeof obj.CommandLine === 'string') command = obj.CommandLine;
-    else if (typeof obj.cmd === 'string') command = obj.cmd;
-    for (const key of ['path', 'Path', 'filePath', 'file_path', 'TargetFile', 'target']) {
-      if (typeof obj[key] === 'string' && obj[key].trim()) paths.push(obj[key]);
+    if (!command) {
+      if (typeof obj.command === 'string') command = obj.command;
+      else if (typeof obj.CommandLine === 'string') command = obj.CommandLine;
+      else if (typeof obj.cmd === 'string') command = obj.cmd;
     }
-    if (typeof obj.toolName === 'string') toolName = obj.toolName;
+    for (const key of ['path', 'Path', 'filePath', 'file_path', 'TargetFile', 'target']) {
+      if (typeof obj[key] === 'string' && obj[key].trim() && !paths.includes(obj[key].trim())) {
+        paths.push(obj[key].trim());
+      }
+    }
+    if (!toolName && typeof obj.toolName === 'string') toolName = obj.toolName;
   }
+  const combinedTitle = [request.title, request.inputSummary].filter(Boolean).join(' ') || undefined;
   return {
     toolName,
-    title: request.title ?? undefined,
+    title: combinedTitle,
     command,
     paths,
   };
@@ -60,16 +79,24 @@ function findRejectOptionId(
   return byName?.optionId ?? null;
 }
 
+const FILE_EDIT_TOOL_KINDS = new Set([
+  'create-file-tool-call',
+  'modify-file-tool-call',
+  'delete-file-tool-call',
+  'execute-tool-call',
+]);
+
 function lastTurnHadFileEdits(store: AcpChatStore): boolean {
   const turns = store.visibleTurns();
   const last = turns[turns.length - 1];
   if (!last) return false;
   return last.items.some((item) => {
     if (item.kind === 'message' || item.kind === 'thought') return false;
+    if (FILE_EDIT_TOOL_KINDS.has(item.kind)) return true;
     const rawKind = 'toolKind' in item ? String((item as { toolKind?: unknown }).toolKind ?? '') : '';
     const title = 'title' in item ? String((item as { title?: unknown }).title ?? '') : '';
     return /edit|write|create|patch|delete|move|bash|command|execute|terminal/i.test(
-      `${rawKind} ${title}`
+      `${item.kind} ${rawKind} ${title}`
     );
   });
 }
@@ -114,8 +141,47 @@ export interface UseHarnessAutomationsOptions {
   autoFallbackOnRateLimit: boolean;
   fallbackModels: readonly ModelFallbackEntry[];
   onSwitchSameProviderModel: (modelId: string) => Promise<boolean>;
-  onSwitchProvider: (targetProviderId: string, modelId?: string | null) => void;
+  onSwitchProvider: (
+    targetProviderId: string,
+    modelId?: string | null,
+    autoSendPromptText?: string | null
+  ) => void;
   onSendPrompt: (text: string) => void;
+}
+
+const FALLBACK_CHAIN_STORAGE_PREFIX = 'sovra:fallback-attempted:';
+const FALLBACK_CHAIN_TTL_MS = 10 * 60_000;
+
+function readCarriedFallbackAttempts(taskId: string): Set<string> {
+  if (typeof window === 'undefined') return new Set();
+  try {
+    const raw = window.sessionStorage.getItem(`${FALLBACK_CHAIN_STORAGE_PREFIX}${taskId}`);
+    if (!raw) return new Set();
+    const parsed = JSON.parse(raw) as { keys?: unknown; ts?: unknown };
+    if (typeof parsed.ts !== 'number' || Date.now() - parsed.ts > FALLBACK_CHAIN_TTL_MS) {
+      window.sessionStorage.removeItem(`${FALLBACK_CHAIN_STORAGE_PREFIX}${taskId}`);
+      return new Set();
+    }
+    return new Set(Array.isArray(parsed.keys) ? parsed.keys.filter((k): k is string => typeof k === 'string') : []);
+  } catch {
+    return new Set();
+  }
+}
+
+function writeCarriedFallbackAttempts(taskId: string, keys: ReadonlySet<string>): void {
+  if (typeof window === 'undefined') return;
+  try {
+    if (keys.size === 0) {
+      window.sessionStorage.removeItem(`${FALLBACK_CHAIN_STORAGE_PREFIX}${taskId}`);
+      return;
+    }
+    window.sessionStorage.setItem(
+      `${FALLBACK_CHAIN_STORAGE_PREFIX}${taskId}`,
+      JSON.stringify({ keys: Array.from(keys), ts: Date.now() })
+    );
+  } catch {
+    // sessionStorage kullanılamıyorsa sessizce geç.
+  }
 }
 
 /**
@@ -144,24 +210,38 @@ export function useHarnessAutomations({
   const evaluatedPermissionsRef = useRef(new Set<string>());
   const prevWorkingRef = useRef(store.affordances.isWorking);
   const autoCheckRetriesRef = useRef(0);
+  const pendingAutoRetrySendRef = useRef(false);
   const handledFallbackTurnsRef = useRef(new Set<string>());
-  const attemptedFallbacksRef = useRef(new Set<string>());
+  const attemptedFallbacksRef = useRef<Set<string>>(readCarriedFallbackAttempts(store.taskId));
 
-  // Kanca yapılandırmasını sohbet açılışında yükle.
+  // Kanca yapılandırmasını sohbet açılışında ve Ayarlar → Kancalar güncellendiğinde canlı yükle.
   useEffect(() => {
     let cancelled = false;
-    void getLifecycleHooksClient()
-      .then((client) => client.getState())
-      .then((state) => {
-        if (!cancelled && state.status === 'ok') {
-          setHooksConfig(state.config);
-        }
-      })
-      .catch(() => {
-        // Kancalar kapalı veya erişilemiyor.
-      });
+    const loadConfig = () => {
+      void getLifecycleHooksClient()
+        .then((client) => client.getState())
+        .then((state) => {
+          if (!cancelled && state.status === 'ok') {
+            setHooksConfig(state.config);
+          }
+        })
+        .catch(() => {
+          // Kancalar kapalı veya erişilemiyor.
+        });
+    };
+    loadConfig();
+    const onHooksUpdated = (event: Event) => {
+      const detail = (event as CustomEvent<LifecycleHooksConfig>).detail;
+      if (detail && !cancelled) setHooksConfig(detail);
+      else loadConfig();
+    };
+    const onFocus = () => loadConfig();
+    window.addEventListener('sovra:lifecycle-hooks-updated', onHooksUpdated);
+    window.addEventListener('focus', onFocus);
     return () => {
       cancelled = true;
+      window.removeEventListener('sovra:lifecycle-hooks-updated', onHooksUpdated);
+      window.removeEventListener('focus', onFocus);
     };
   }, [store.conversationId]);
 
@@ -170,8 +250,9 @@ export function useHarnessAutomations({
     setManualFallbackOffer(null);
     setDoctorReport(null);
     autoCheckRetriesRef.current = 0;
-    attemptedFallbacksRef.current.clear();
-  }, [store.conversationId]);
+    pendingAutoRetrySendRef.current = false;
+    attemptedFallbacksRef.current = readCarriedFallbackAttempts(store.taskId);
+  }, [store.conversationId, store.taskId]);
 
   // 1) İşlem öncesi güvenlik freni (PreToolUse): izin kuyruğuna gelen çağrıları anında denetle.
   const pendingPermission = store.permissionQueue[0];
@@ -216,6 +297,16 @@ export function useHarnessAutomations({
     const wasWorking = prevWorkingRef.current;
     prevWorkingRef.current = isWorking;
 
+    // Yeni kullanıcı turu başladığında otomatik deneme sayacını sıfırla (kendi tetiklediğimiz retry hariç).
+    if (!wasWorking && isWorking) {
+      if (pendingAutoRetrySendRef.current) {
+        pendingAutoRetrySendRef.current = false;
+      } else {
+        autoCheckRetriesRef.current = 0;
+      }
+      return;
+    }
+
     if (!wasWorking || isWorking) return;
     if (!hooksConfig || hooksConfig.paused) return;
     const enabledChecks = (hooksConfig.postEditChecks ?? []).filter(
@@ -243,11 +334,16 @@ export function useHarnessAutomations({
           return;
         }
         setPostEditFailures(result.failures);
-        const autoFailure = result.failures.find((f) => f.autoFeedbackToAgent);
-        if (autoFailure && autoCheckRetriesRef.current < autoFailure.maxAutoRetries) {
+        const autoFeedbackFailures = result.failures.filter((f) => f.autoFeedbackToAgent);
+        const maxRetries = autoFeedbackFailures.reduce(
+          (max, item) => Math.max(max, item.maxAutoRetries),
+          0
+        );
+        if (autoFeedbackFailures.length > 0 && autoCheckRetriesRef.current < maxRetries) {
           autoCheckRetriesRef.current += 1;
+          pendingAutoRetrySendRef.current = true;
           toast.warning('Otomatik kontrolde hata bulundu — ajana düzeltme için iletiliyor');
-          onSendPrompt(formatPostEditFeedbackPrompt(result.failures));
+          onSendPrompt(formatPostEditFeedbackPrompt(autoFeedbackFailures));
         } else {
           toast.warning(`${result.failures.length} otomatik kontrol başarısız oldu`);
         }
@@ -259,12 +355,30 @@ export function useHarnessAutomations({
 
   // 3) Kota / hız sınırı / yoğunluk hatasında yedek modele geçiş
   const turnCount = store.visibleTurns().length;
+  const loadErrorMessage = store.loadError?.message ?? null;
   useEffect(() => {
     if (isWorking || fallbackModels.length === 0) return;
     const { turnKey, errorText, lastUserText } = extractLastTurnErrorAndUserPrompt(store);
-    if (!turnKey || !errorText || !isRateLimitOrOverloadError(errorText)) return;
+    if (!turnKey || !errorText || !isRateLimitOrOverloadError(errorText)) {
+      // Temiz geçen turda taşınan fallback geçmişini temizle.
+      if (!errorText && turnCount > 0 && attemptedFallbacksRef.current.size > 0) {
+        attemptedFallbacksRef.current.clear();
+        writeCarriedFallbackAttempts(store.taskId, attemptedFallbacksRef.current);
+      }
+      return;
+    }
     if (handledFallbackTurnsRef.current.has(turnKey)) return;
     handledFallbackTurnsRef.current.add(turnKey);
+
+    // Hata veren mevcut modeli de denenenlere ekle ki zincir çöken modele asla geri dönmesin.
+    if (providerId) {
+      attemptedFallbacksRef.current.add(
+        fallbackEntryKey({ providerId, modelId: store.model ?? null })
+      );
+      if (!store.model) {
+        attemptedFallbacksRef.current.add(fallbackEntryKey({ providerId, modelId: null }));
+      }
+    }
 
     const nextEntry = pickNextFallbackModel(
       fallbackModels,
@@ -280,6 +394,7 @@ export function useHarnessAutomations({
     }
 
     attemptedFallbacksRef.current.add(fallbackEntryKey(nextEntry));
+    writeCarriedFallbackAttempts(store.taskId, attemptedFallbacksRef.current);
     const displayLabel =
       nextEntry.label || `${nextEntry.providerId}${nextEntry.modelId ? ` · ${nextEntry.modelId}` : ''}`;
 
@@ -292,11 +407,12 @@ export function useHarnessAutomations({
       });
     } else {
       toast.success(`Limit nedeniyle yedek sağlayıcıya geçiliyor: ${displayLabel}`);
-      onSwitchProvider(nextEntry.providerId, nextEntry.modelId);
+      onSwitchProvider(nextEntry.providerId, nextEntry.modelId, lastUserText);
     }
   }, [
     isWorking,
     turnCount,
+    loadErrorMessage,
     fallbackModels,
     providerId,
     autoFallbackOnRateLimit,
@@ -310,15 +426,28 @@ export function useHarnessAutomations({
     if (!manualFallbackOffer) return;
     const { entry, promptText } = manualFallbackOffer;
     setManualFallbackOffer(null);
+    if (providerId) {
+      attemptedFallbacksRef.current.add(
+        fallbackEntryKey({ providerId, modelId: store.model ?? null })
+      );
+    }
     attemptedFallbacksRef.current.add(fallbackEntryKey(entry));
+    writeCarriedFallbackAttempts(store.taskId, attemptedFallbacksRef.current);
     if (entry.providerId === providerId && entry.modelId) {
       void onSwitchSameProviderModel(entry.modelId).then((switched) => {
         if (switched && promptText) onSendPrompt(promptText);
       });
     } else {
-      onSwitchProvider(entry.providerId, entry.modelId);
+      onSwitchProvider(entry.providerId, entry.modelId, promptText);
     }
-  }, [manualFallbackOffer, providerId, onSwitchSameProviderModel, onSwitchProvider, onSendPrompt]);
+  }, [
+    manualFallbackOffer,
+    providerId,
+    store,
+    onSwitchSameProviderModel,
+    onSwitchProvider,
+    onSendPrompt,
+  ]);
 
   const runDoctor = useCallback(async () => {
     setDoctorLoading(true);
@@ -483,6 +612,11 @@ export function HarnessAutomationsBanners({
                       ({DOCTOR_CATEGORY_LABELS[check.category]})
                     </span>
                     <div className="text-foreground-muted">{check.summary}</div>
+                    {check.detail && (
+                      <div className="mt-0.5 break-all font-mono text-[10px] text-foreground-muted/90">
+                        {check.detail}
+                      </div>
+                    )}
                     {check.suggestion && (
                       <div className="text-[10.5px] text-amber-300/90">{check.suggestion}</div>
                     )}

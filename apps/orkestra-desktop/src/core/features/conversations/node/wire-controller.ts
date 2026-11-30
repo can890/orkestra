@@ -598,6 +598,9 @@ export function createConversationsWireController(
   }
   const loopService = new ConversationLoopService({
     logger: options.logger,
+    ...(options.orchestra?.dataDirectory
+      ? { storagePath: joinPath(options.orchestra.dataDirectory, 'conversation-loops.json') }
+      : {}),
     isConversationBusy: async (conversationId) => {
       try {
         const state = await readAcpSessionState(conversationId);

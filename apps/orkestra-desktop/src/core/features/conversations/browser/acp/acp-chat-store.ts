@@ -141,6 +141,11 @@ export type AcpAttachmentUploadInput = AcpAttachmentUploadMetadata &
 type PermissionQueueItem = {
   requestId: string;
   title: string;
+  toolKind?: string;
+  toolName?: string;
+  command?: string;
+  paths?: string[];
+  inputSummary?: string;
   options: Array<{ optionId: string; name: string; kind: string }>;
 };
 
@@ -527,15 +532,34 @@ export class AcpChatStore {
   }
 
   get permissionQueue(): PermissionQueueItem[] {
-    return (this.session?.sessionState.current().pendingPermissions ?? []).map((request) => ({
-      requestId: request.requestId,
-      title: request.toolCall.title,
-      options: request.options.map((option) => ({
-        optionId: option.optionId,
-        name: localizeAgentLabel(option.name),
-        kind: option.kind,
-      })),
-    }));
+    return (this.session?.sessionState.current().pendingPermissions ?? []).map((request) => {
+      const tc = request.toolCall;
+      const paths: string[] = [];
+      if ('path' in tc && typeof tc.path === 'string' && tc.path.trim()) {
+        paths.push(tc.path.trim());
+      }
+      if (Array.isArray(tc.locations)) {
+        for (const loc of tc.locations) {
+          if (loc?.path && !paths.includes(loc.path)) paths.push(loc.path);
+        }
+      }
+      const command = 'command' in tc && typeof tc.command === 'string' ? tc.command : undefined;
+      const toolName = 'tool' in tc && typeof tc.tool === 'string' ? tc.tool : tc.kind;
+      return {
+        requestId: request.requestId,
+        title: tc.title,
+        toolKind: tc.kind,
+        toolName,
+        ...(command ? { command } : {}),
+        ...(paths.length > 0 ? { paths } : {}),
+        ...(tc.inputSummary ? { inputSummary: tc.inputSummary } : {}),
+        options: request.options.map((option) => ({
+          optionId: option.optionId,
+          name: localizeAgentLabel(option.name),
+          kind: option.kind,
+        })),
+      };
+    });
   }
 
   get elicitationQueue(): AcpElicitationRequest[] {

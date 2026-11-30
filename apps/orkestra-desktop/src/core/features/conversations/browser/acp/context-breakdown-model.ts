@@ -120,9 +120,12 @@ export function computeContextBreakdown(input: ContextBreakdownInput): ContextBr
       adjOther = 0;
     } else if (rawEstimatedTotal > totalUsed && rawEstimatedTotal > 0) {
       const scale = totalUsed / rawEstimatedTotal;
-      adjSystem = Math.round(systemTokens * scale);
-      adjMcp = Math.round(mcpTokens * scale);
-      adjFiles = Math.round(fileAndToolTokens * scale);
+      adjSystem = Math.min(totalUsed, Math.round(systemTokens * scale));
+      adjMcp = Math.min(Math.max(0, totalUsed - adjSystem), Math.round(mcpTokens * scale));
+      adjFiles = Math.min(
+        Math.max(0, totalUsed - adjSystem - adjMcp),
+        Math.round(fileAndToolTokens * scale)
+      );
       adjMessages = Math.max(0, totalUsed - adjSystem - adjMcp - adjFiles);
     } else {
       adjOther = Math.max(0, totalUsed - rawEstimatedTotal);
@@ -180,8 +183,8 @@ export function computeContextBreakdown(input: ContextBreakdownInput): ContextBr
 
   const segments: ContextBreakdownSegment[] = rawSegments.map((seg) => ({
     ...seg,
-    percentOfWindow: Number(((seg.tokens / safeWindow) * 100).toFixed(1)),
-    percentOfUsed: totalUsed > 0 ? Math.round((seg.tokens / safeUsed) * 100) : 0,
+    percentOfWindow: Math.min(100, Number(((seg.tokens / safeWindow) * 100).toFixed(1))),
+    percentOfUsed: totalUsed > 0 ? Math.min(100, Math.round((seg.tokens / safeUsed) * 100)) : 0,
   }));
 
   const usedPercent = Math.min(100, Math.round((totalUsed / safeWindow) * 100));

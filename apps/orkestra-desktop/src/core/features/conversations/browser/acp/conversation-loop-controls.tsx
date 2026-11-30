@@ -56,10 +56,14 @@ export function ConversationLoopPopover({
   const [customInterval, setCustomInterval] = useState('');
   const [maxRuns, setMaxRuns] = useState(String(DEFAULT_LOOP_MAX_RUNS));
   const [prompt, setPrompt] = useState('');
+  const [intervalError, setIntervalError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
-    if (open) setKind(defaultKind);
+    if (open) {
+      setKind(defaultKind);
+      setIntervalError(null);
+    }
   }, [open, defaultKind]);
 
   const activeLoops = loops.filter((l) => l.status === 'active' || l.status === 'paused');
@@ -70,7 +74,11 @@ export function ConversationLoopPopover({
     const resolvedInterval = customInterval.trim()
       ? parseLoopDurationMs(customInterval.trim())
       : intervalMs;
-    if (!resolvedInterval) return;
+    if (!resolvedInterval) {
+      setIntervalError('Geçerli bir süre girin (en az 15sn; ör. 30sn, 5dk, 1sa).');
+      return;
+    }
+    setIntervalError(null);
 
     const parsedMax = Number(maxRuns);
     const resolvedMax =
@@ -188,11 +196,19 @@ export function ConversationLoopPopover({
             ))}
             <Input
               value={customInterval}
-              onChange={(event) => setCustomInterval(event.target.value)}
+              onChange={(event) => {
+                setCustomInterval(event.target.value);
+                if (intervalError) setIntervalError(null);
+              }}
               placeholder="Özel (ör. 30sn)"
               className="h-6 w-24 text-[11px]"
             />
           </div>
+          {intervalError && (
+            <div className="text-[11px] text-rose-400" role="alert">
+              {intervalError}
+            </div>
+          )}
 
           <Input
             value={prompt}
@@ -240,6 +256,9 @@ export function ConversationLoopPopover({
                     {` · ${entry.runCount}/${entry.maxRuns}`}
                     {entry.status === 'paused' ? ' · Duraklatıldı' : ''}
                     {entry.lastResult === 'deferred-busy' ? ' · Meşgul, ertelendi' : ''}
+                    {entry.lastResult === 'error'
+                      ? ` · Hata: ${entry.lastError ?? 'Gönderilemedi'}`
+                      : ''}
                   </div>
                 </div>
                 <div className="flex shrink-0 items-center gap-0.5">
@@ -353,6 +372,19 @@ export function ConversationLoopBanner({
               <span className="shrink-0 text-[10px] text-foreground-muted tabular-nums">
                 ({entry.runCount}/{entry.maxRuns})
               </span>
+              {entry.lastResult === 'deferred-busy' && (
+                <span className="shrink-0 rounded bg-amber-500/20 px-1 py-0.5 text-[10px] text-amber-300">
+                  Meşgul, ertelendi
+                </span>
+              )}
+              {entry.lastResult === 'error' && (
+                <span
+                  className="shrink-0 rounded bg-rose-500/20 px-1 py-0.5 text-[10px] text-rose-300"
+                  title={entry.lastError ?? 'Son gönderim başarısız oldu'}
+                >
+                  Hata
+                </span>
+              )}
             </div>
             <div className="flex shrink-0 items-center gap-0.5">
               <button

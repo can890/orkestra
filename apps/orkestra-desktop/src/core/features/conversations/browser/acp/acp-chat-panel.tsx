@@ -765,7 +765,14 @@ const ComposerForStore = observer(function ComposerForStore({
           return false;
         }
         if (res.added) {
-          toast.success(`Ek klasör bağlandı: ${extraDirDisplayName(rawPath)}`);
+          toast.success(`Ek klasör bağlandı: ${extraDirDisplayName(rawPath)}`, {
+            ...(store.messageCount > 0
+              ? {
+                  description:
+                    'Sonraki mesajda aktif bağlama girer; tam CLI dosya sistemi izni için oturumu yenileyebilirsiniz.',
+                }
+              : {}),
+          });
         } else {
           toast('Bu klasör zaten bağlı');
         }
@@ -777,7 +784,7 @@ const ComposerForStore = observer(function ComposerForStore({
         return false;
       }
     },
-    [store.conversationId, store.projectId]
+    [store.conversationId, store.projectId, store.messageCount]
   );
 
   const handlePickLocalExtraDir = useCallback(async () => {
@@ -841,36 +848,67 @@ const ComposerForStore = observer(function ComposerForStore({
 
   const handlePauseLoop = useCallback(
     async (id: string) => {
-      const client = await getConversationsClient();
-      await client.loops.pause({ id });
-      await refreshLoops();
+      try {
+        const client = await getConversationsClient();
+        await client.loops.pause({ id });
+        await refreshLoops();
+      } catch (error) {
+        toast.error('Zamanlayıcı duraklatılamadı', {
+          description: error instanceof Error ? error.message : String(error),
+        });
+      }
     },
     [refreshLoops]
   );
 
   const handleResumeLoop = useCallback(
     async (id: string) => {
-      const client = await getConversationsClient();
-      await client.loops.resume({ id });
-      await refreshLoops();
+      try {
+        const client = await getConversationsClient();
+        await client.loops.resume({ id });
+        await refreshLoops();
+      } catch (error) {
+        toast.error('Zamanlayıcı sürdürülemedi', {
+          description: error instanceof Error ? error.message : String(error),
+        });
+      }
     },
     [refreshLoops]
   );
 
   const handleCancelLoop = useCallback(
     async (id: string) => {
-      const client = await getConversationsClient();
-      await client.loops.cancel({ id });
-      await refreshLoops();
+      try {
+        const client = await getConversationsClient();
+        await client.loops.cancel({ id });
+        await refreshLoops();
+      } catch (error) {
+        toast.error('Zamanlayıcı iptal edilemedi', {
+          description: error instanceof Error ? error.message : String(error),
+        });
+      }
     },
     [refreshLoops]
   );
 
   const handleTriggerLoopNow = useCallback(
     async (id: string) => {
-      const client = await getConversationsClient();
-      await client.loops.triggerNow({ id });
-      await refreshLoops();
+      try {
+        const client = await getConversationsClient();
+        const updated = await client.loops.triggerNow({ id });
+        await refreshLoops();
+        if (updated?.lastResult === 'deferred-busy') {
+          toast('Sohbet şu an meşgul — görev ertelendi');
+        } else if (updated?.lastResult === 'error') {
+          toast.error('Zamanlayıcı mesajı gönderilemedi', {
+            description: updated.lastError ?? undefined,
+          });
+        }
+      } catch (error) {
+        toast.error('Zamanlayıcı çalıştırılamadı', {
+          description: error instanceof Error ? error.message : String(error),
+        });
+      }
     },
     [refreshLoops]
   );
@@ -1063,10 +1101,13 @@ const ComposerForStore = observer(function ComposerForStore({
         return;
       }
 
+      // Slash komutları (`/compact`, `/compact <odak>` vb.) tek metin bloğu olarak gitmelidir:
+      // alıntı öneki veya ekstra gizli metin bloğu eklenmesi bazı ACP adaptörlerinde komutu bozabilir.
+      const isSlashCommand = value.trim().startsWith('/') && promptAttachments.length === 0;
       const activeQuote = replyQuote;
-      const quotePrefix = activeQuote ? formatReplyQuote(activeQuote) : '';
+      const quotePrefix = !isSlashCommand && activeQuote ? formatReplyQuote(activeQuote) : '';
       const finalText = quotePrefix ? `${quotePrefix}${value}` : value;
-      if (activeQuote) {
+      if (activeQuote && !isSlashCommand) {
         setReplyQuote(null);
       }
       const activeAttachedChats = attachedChats;
@@ -1123,14 +1164,16 @@ const ComposerForStore = observer(function ComposerForStore({
             [extraDirsBlock, existing].filter(Boolean).join('\n\n') || undefined
           )
         : hiddenContext;
-      const finalHiddenContext = withProjectWorkspaceContext(
-        {
-          projectId: store.projectId,
-          activeWorkspacePath,
-          conversationCwd,
-        },
-        withArtifactOutputContext(withExtraDirsContext)
-      );
+      const finalHiddenContext = isSlashCommand
+        ? undefined
+        : withProjectWorkspaceContext(
+            {
+              projectId: store.projectId,
+              activeWorkspacePath,
+              conversationCwd,
+            },
+            withArtifactOutputContext(withExtraDirsContext)
+          );
       store.submitPrompt(finalText, promptAttachments, finalHiddenContext, placement);
     },
     [
@@ -1613,7 +1656,8 @@ const ComposerForStore = observer(function ComposerForStore({
       targetProviderId: string,
       targetModelId: string,
       targetEffortId?: string,
-      modes?: ComposerPickerModes
+      modes?: ComposerPickerModes,
+      autoSendPromptText?: string
     ) => {
       const resolvedModelId =
         targetModelId === '__default__' ? undefined : targetModelId || undefined;
@@ -1668,6 +1712,7 @@ const ComposerForStore = observer(function ComposerForStore({
         hasPrefixTurns: store.prefixTurnCount > 0,
         isWorking: store.affordances.isWorking,
         draftText: store.draftText,
+        ...(autoSendPromptText?.trim() ? { autoSendPromptText: autoSendPromptText.trim() } : {}),
         visibleTurns: () => store.visibleTurns(),
       }).catch((error: unknown) => {
         log.warn('[inline-handoff] provider switch failed', { error });
@@ -1974,21 +2019,23 @@ const ComposerForStore = observer(function ComposerForStore({
     fallbackModels: chatSettings?.fallbackModels ?? [],
     onSwitchSameProviderModel: async (modelId) => {
       try {
-        store.setModel(modelId);
-        if (providerId) {
+        const switched = await store.setModelAndEffort(modelId);
+        if (switched && providerId) {
           recordLastUsedAgent({ providerId, model: store.model, effort: store.effort });
         }
-        return true;
+        return switched;
       } catch {
         return false;
       }
     },
-    onSwitchProvider: (targetProviderId, modelId) => {
-      if (modelId) {
-        void handleProviderModelChange(targetProviderId, modelId);
-      } else {
-        handleHandoffAgentChange(targetProviderId);
-      }
+    onSwitchProvider: (targetProviderId, modelId, autoSendPromptText) => {
+      void handleProviderModelChange(
+        targetProviderId,
+        modelId ?? '__default__',
+        undefined,
+        undefined,
+        autoSendPromptText ?? undefined
+      );
     },
     onSendPrompt: (text) => handleSubmit(text),
   });
@@ -2095,7 +2142,10 @@ const ComposerForStore = observer(function ComposerForStore({
         <ContextCompactionBanner
           store={store}
           onCompact={(focus) => handleSubmit(buildFocusedCompactCommand(focus))}
-          onInspectContext={() => setContextPopoverOpen(true)}
+          onInspectContext={() => {
+            setComposerCollapsed(false);
+            setContextPopoverOpen(true);
+          }}
         />
         <OrchestraSwarmPanel conversationId={store.conversationId} />
         <HarnessAutomationsBanners
@@ -3282,6 +3332,8 @@ export const AcpChatPanel = observer(function AcpChatPanel() {
   return (
     <div
       ref={rootRef}
+      onFocusCapture={() => setFocusedChatConversation(activeConversationId)}
+      onPointerDownCapture={() => setFocusedChatConversation(activeConversationId)}
       onContextMenu={selectionMenu.onContextMenu}
       onDragEnter={handlePanelDragEnter}
       onDragOver={handlePanelDragOver}

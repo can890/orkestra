@@ -8,6 +8,8 @@ import {
 describe('fallback-policy', () => {
   it('detects rate-limit, quota, and overload errors in English and Turkish', () => {
     expect(isRateLimitOrOverloadError('HTTP 429 Too Many Requests')).toBe(true);
+    expect(isRateLimitOrOverloadError('HTTP 529 overloaded')).toBe(true);
+    expect(isRateLimitOrOverloadError('gRPC RESOURCE_EXHAUSTED')).toBe(true);
     expect(isRateLimitOrOverloadError('Your usage limit has been reached')).toBe(true);
     expect(isRateLimitOrOverloadError('Model is currently overloaded')).toBe(true);
     expect(isRateLimitOrOverloadError('Kullanım kotanız doldu')).toBe(true);

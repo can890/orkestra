@@ -56,6 +56,11 @@ export function useLifecycleHooks(): LifecycleHooksModel {
       const result = await client.saveConfig(config);
       if (!result.success) return { success: false as const, error: result.error };
       if (mounted.current) setSaved(result.state);
+      if (result.state.status === 'ok' && typeof window !== 'undefined') {
+        window.dispatchEvent(
+          new CustomEvent('sovra:lifecycle-hooks-updated', { detail: result.state.config })
+        );
+      }
       return { success: true as const };
     } catch (error) {
       return {

@@ -101,4 +101,36 @@ describe('ConversationLoopService', () => {
     expect(service.list('conv-1')[0]?.status).toBe('completed');
     service.dispose();
   });
+
+  it('preserves failed one-shot timers as paused error and records deferred-busy on paused triggerNow', async () => {
+    const clock = 2_000_000;
+    let busy = false;
+    const service = new ConversationLoopService({
+      logger: silentLogger as never,
+      now: () => clock,
+      isConversationBusy: async () => busy,
+      dispatchPrompt: async () => ({ ok: false, error: 'Oturum koptu' }),
+      setTimer: () => ({}) as unknown as ReturnType<typeof setTimeout>,
+      clearTimer: () => {},
+    });
+
+    const once = service.create({
+      conversationId: 'conv-err',
+      kind: 'once',
+      intervalMs: 60_000,
+      prompt: 'Tek seferlik dene',
+    });
+    const failed = await service.triggerNow(once.id);
+    expect(failed?.status).toBe('paused');
+    expect(failed?.runCount).toBe(0);
+    expect(failed?.lastResult).toBe('error');
+    expect(failed?.lastError).toBe('Oturum koptu');
+
+    // Duraklatılmış görevde meşgulken manuel tetikleme deferred-busy işaretlemeli
+    busy = true;
+    const deferred = await service.triggerNow(once.id);
+    expect(deferred?.status).toBe('paused');
+    expect(deferred?.lastResult).toBe('deferred-busy');
+    service.dispose();
+  });
 });

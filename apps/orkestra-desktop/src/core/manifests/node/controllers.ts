@@ -287,6 +287,9 @@ function controllerFromImpl<Defs extends ContractDefinitions>(
   return createController(contract, owner.impl);
 }
 
+/** /doctor sağlık taramasının canlı kanca bütünlüğünü okuyabilmesi için aktif servis referansı. */
+let activeLifecycleHooksService: LifecycleHooksService | null = null;
+
 export const desktopNodeControllers = {
   account: {
     create: ({ accountService, logger, telemetry }) =>
@@ -348,13 +351,42 @@ export const desktopNodeControllers = {
         logger
       );
       await service.start();
-      scope.add(() => service.dispose());
+      activeLifecycleHooksService = service;
+      scope.add(() => {
+        if (activeLifecycleHooksService === service) activeLifecycleHooksService = null;
+        service.dispose();
+      });
       return createLifecycleHooksWireController(service);
     },
   },
   logHealth: {
     create: ({ logger, logHealthHost, scope }) => {
-      const service = new LogHealthService({ host: logHealthHost, logger });
+      const service = new LogHealthService({
+        host: logHealthHost,
+        logger,
+        hooksState: () => {
+          const state = activeLifecycleHooksService?.state();
+          if (!state) {
+            return { status: 'ok', paused: false, hookCount: 0, guardCount: 0, postEditCount: 0 };
+          }
+          if (state.status !== 'ok') {
+            return {
+              status: state.status,
+              paused: false,
+              hookCount: 0,
+              guardCount: 0,
+              postEditCount: 0,
+            };
+          }
+          return {
+            status: 'ok',
+            paused: state.config.paused,
+            hookCount: state.config.hooks.length,
+            guardCount: state.config.guardRules?.length ?? 0,
+            postEditCount: state.config.postEditChecks?.length ?? 0,
+          };
+        },
+      });
       scope.add(() => service.dispose());
       service.start();
       return createLogHealthWireController(service);

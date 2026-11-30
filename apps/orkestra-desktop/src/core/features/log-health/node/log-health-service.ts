@@ -3,7 +3,7 @@ import type { LeasedLiveModelProvider } from '@orkestra/wire/rpc';
 import { cell, expose, peek, type Cell } from '@orkestra/wire/state';
 import { logHealthContract, type LogHealthReport, type RevealLogFileResult } from '../api/contract';
 import type { HarnessDoctorReport } from '../api/harness-doctor';
-import { runHarnessDoctor } from './harness-doctor-service';
+import { runHarnessDoctor, type HarnessDoctorDeps } from './harness-doctor-service';
 import { IncrementalLogReader } from './incremental-log-reader';
 import { LogHealthAggregator } from './log-health-aggregator';
 import { parseLogLine } from './log-line-parser';
@@ -34,6 +34,8 @@ export type LogHealthServiceOptions = {
   pollIntervalMs?: number;
   /** Canlı modele yayın sıklığı üst sınırı. */
   publishThrottleMs?: number;
+  /** /doctor taramasında kanca ve güvenlik freni bütünlüğünü okumak için opsiyonel durum sağlayıcı. */
+  hooksState?: HarnessDoctorDeps['hooksState'];
 };
 
 const DEFAULTS = {
@@ -126,9 +128,11 @@ export class LogHealthService {
     }
   }
 
-  /** Kurulu ajan CLI'ları, MCP sunucuları, kural şişkinliği ve disk sağlığını tarar. */
+  /** Kurulu ajan CLI'ları, MCP sunucuları, kural şişkinliği, kancalar ve disk sağlığını tarar. */
   async runDoctor(): Promise<HarnessDoctorReport> {
-    return runHarnessDoctor();
+    return runHarnessDoctor({
+      ...(this.options.hooksState ? { hooksState: this.options.hooksState } : {}),
+    });
   }
 
   dispose(): void {

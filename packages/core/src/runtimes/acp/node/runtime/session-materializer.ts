@@ -179,9 +179,15 @@ export class SessionMaterializer {
         try {
           endLoad = this.callbacks.beginLoad(processOwner, input.sessionId, input.conversationId);
           record.cell.beginReplay();
+          const additionalDirectories = this.parseAdditionalDirectories(input.env);
           const response = await abortable(
             connection.agent.loadSession(
-              this.buildLoadSessionRequest(input.cwd, input.sessionId, mcpServers)
+              this.buildLoadSessionRequest(
+                input.cwd,
+                input.sessionId,
+                mcpServers,
+                additionalDirectories
+              )
             ),
             signal
           );
@@ -248,8 +254,11 @@ export class SessionMaterializer {
       if (!record) {
         let response;
         try {
+          const additionalDirectories = this.parseAdditionalDirectories(input.env);
           response = await abortable(
-            connection.agent.newSession(this.buildNewSessionRequest(input.cwd, mcpServers)),
+            connection.agent.newSession(
+              this.buildNewSessionRequest(input.cwd, mcpServers, additionalDirectories)
+            ),
             signal
           );
         } catch (error) {
@@ -610,19 +619,48 @@ export class SessionMaterializer {
     return null;
   }
 
+  private parseAdditionalDirectories(env?: Record<string, string>): string[] | undefined {
+    const raw = env?.ORKESTRA_EXTRA_DIRS?.trim();
+    if (!raw) return undefined;
+    try {
+      const parsed: unknown = JSON.parse(raw);
+      if (!Array.isArray(parsed)) return undefined;
+      const dirs = parsed
+        .filter(
+          (item): item is string =>
+            typeof item === 'string' && item.trim().length > 0 && !item.includes('\0')
+        )
+        .map((item) => item.trim());
+      return dirs.length > 0 ? dirs : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
   private buildNewSessionRequest(
     cwd: string,
-    mcpServers: NewSessionRequest['mcpServers']
+    mcpServers: NewSessionRequest['mcpServers'],
+    additionalDirectories?: string[]
   ): NewSessionRequest {
-    return { cwd, mcpServers };
+    return {
+      cwd,
+      mcpServers,
+      ...(additionalDirectories?.length ? { additionalDirectories } : {}),
+    };
   }
 
   private buildLoadSessionRequest(
     cwd: string,
     sessionId: string,
-    mcpServers: LoadSessionRequest['mcpServers']
+    mcpServers: LoadSessionRequest['mcpServers'],
+    additionalDirectories?: string[]
   ): LoadSessionRequest {
-    return { cwd, sessionId, mcpServers };
+    return {
+      cwd,
+      sessionId,
+      mcpServers,
+      ...(additionalDirectories?.length ? { additionalDirectories } : {}),
+    };
   }
 }
 

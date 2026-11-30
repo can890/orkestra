@@ -206,6 +206,8 @@ export type SwitchProviderInPlaceOptions = {
   hasPrefixTurns: boolean;
   isWorking: boolean;
   draftText: string;
+  /** Sağlayıcı geçişinden sonra yeni sohbette otomatik gönderilecek ilk kullanıcı isteği (ör. yedek model devri). */
+  autoSendPromptText?: string;
   visibleTurns(): readonly VisibleTurnLike[];
 };
 
@@ -271,6 +273,9 @@ export async function switchConversationProviderInPlace(
       provider: options.targetProviderId,
       title: nextDefaultConversationTitle(options.targetProviderId, []),
       ...targetConfig,
+      ...(options.autoSendPromptText?.trim()
+        ? { initialPrompt: options.autoSendPromptText.trim() }
+        : {}),
       type: 'acp',
     });
 
@@ -387,13 +392,14 @@ export async function switchConversationProviderInPlace(
   }
   persistPrefixTurns(newId, combinedPrefixTurns, client);
 
+  const autoPrompt = options.autoSendPromptText?.trim();
   handoffStore.put(newId, {
     version: 1,
     mode: 'inline-handoff',
     sourceConversationId: options.sourceConversationId,
     sourceTitle: baseTitle,
     context: summary.text,
-    contextDelivered: false,
+    contextDelivered: Boolean(autoPrompt),
     createdAt: Date.now(),
     chain: [...priorChain, divider],
     ...(options.targetEffort ? { targetEffort: options.targetEffort } : {}),
@@ -407,6 +413,16 @@ export async function switchConversationProviderInPlace(
     provider: options.targetProviderId,
     title: source.title,
     ...targetConfig,
+    ...(autoPrompt
+      ? {
+          initialQueue: [
+            {
+              text: autoPrompt,
+              ...(summary.text ? { hiddenContext: summary.text } : {}),
+            },
+          ],
+        }
+      : {}),
     type: 'acp',
   });
 

@@ -101,6 +101,7 @@ export function splitMarkdownIntoBlocks(content: string): MarkdownBlock[] {
       if (!next.trim()) break;
       if (/^\s*#{1,6}\s+/.test(next)) break;
       if (/^\s*(`{3,}|~{3,})/.test(next)) break;
+      if (/^\s*(?:---+|\*\*\*+|___+)\s*$/.test(next)) break;
       i += 1;
     }
     pushBlock(start, i - 1);

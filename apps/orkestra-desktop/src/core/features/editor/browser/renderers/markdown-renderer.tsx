@@ -22,8 +22,41 @@ interface MarkdownEditorRendererProps {
   tab: FileTabResource;
 }
 
-/** Sekme geçişlerinde belge yorumlarını korumak için dosya yolu bazlı geçici bellek deposu. */
+/** Sekme geçişlerinde ve yenilemede belge yorumlarını korumak için dosya yolu bazlı depo. */
+const MARKDOWN_COMMENTS_STORAGE_KEY = 'sovra:markdown-comments:v1';
 const markdownCommentsByPath = new Map<string, MarkdownBlockComment[]>();
+let commentsLoadedFromStorage = false;
+
+function ensureCommentsHydrated(): void {
+  if (commentsLoadedFromStorage || typeof window === 'undefined') return;
+  commentsLoadedFromStorage = true;
+  try {
+    const raw = window.localStorage.getItem(MARKDOWN_COMMENTS_STORAGE_KEY);
+    if (!raw) return;
+    const parsed = JSON.parse(raw) as Record<string, MarkdownBlockComment[]>;
+    if (!parsed || typeof parsed !== 'object') return;
+    for (const [path, items] of Object.entries(parsed)) {
+      if (Array.isArray(items) && items.length > 0) {
+        markdownCommentsByPath.set(path, items);
+      }
+    }
+  } catch {
+    // Bozuk depolama kaydı sessizce yok sayılır.
+  }
+}
+
+function persistCommentsToStorage(): void {
+  if (typeof window === 'undefined') return;
+  try {
+    const snapshot: Record<string, MarkdownBlockComment[]> = {};
+    for (const [path, items] of markdownCommentsByPath.entries()) {
+      if (items.length > 0) snapshot[path] = items;
+    }
+    window.localStorage.setItem(MARKDOWN_COMMENTS_STORAGE_KEY, JSON.stringify(snapshot));
+  } catch {
+    // Kota dolu veya kapalıysa bellekte kalmaya devam eder.
+  }
+}
 
 function lineBadgeText(startLine: number, endLine: number): string {
   return startLine === endLine ? `S${startLine}` : `S${startLine}–${endLine}`;
@@ -46,13 +79,15 @@ export const MarkdownEditorRenderer = observer(function MarkdownEditorRenderer({
   const content = tab.bufferText();
 
   const blocks = useMemo(() => splitMarkdownIntoBlocks(content), [content]);
-  const [comments, setComments] = useState<MarkdownBlockComment[]>(
-    () => markdownCommentsByPath.get(tab.path) ?? []
-  );
+  const [comments, setComments] = useState<MarkdownBlockComment[]>(() => {
+    ensureCommentsHydrated();
+    return markdownCommentsByPath.get(tab.path) ?? [];
+  });
   const [activeBlockId, setActiveBlockId] = useState<string | null>(null);
   const [draftBody, setDraftBody] = useState('');
 
   useEffect(() => {
+    ensureCommentsHydrated();
     setComments(markdownCommentsByPath.get(tab.path) ?? []);
     setActiveBlockId(null);
     setDraftBody('');
@@ -67,6 +102,7 @@ export const MarkdownEditorRenderer = observer(function MarkdownEditorRenderer({
         } else {
           markdownCommentsByPath.set(tab.path, next);
         }
+        persistCommentsToStorage();
         return next;
       });
     },
@@ -149,14 +185,29 @@ export const MarkdownEditorRenderer = observer(function MarkdownEditorRenderer({
 
   const openLink = useMarkdownLinkOpener(openWorkspaceLink);
 
+  const { commentsByBlockId, orphanComments } = useMemo(() => {
+    const byBlock = new Map<string, MarkdownBlockComment[]>();
+    const orphans: MarkdownBlockComment[] = [];
+    for (const item of comments) {
+      const target =
+        blocks.find((block) => block.id === item.blockId) ??
+        blocks.find(
+          (block) => item.startLine >= block.startLine && item.startLine <= block.endLine
+        );
+      if (target) {
+        const list = byBlock.get(target.id) ?? [];
+        list.push(item);
+        byBlock.set(target.id, list);
+      } else {
+        orphans.push(item);
+      }
+    }
+    return { commentsByBlockId: byBlock, orphanComments: orphans };
+  }, [blocks, comments]);
+
   const commentsForBlock = useCallback(
-    (block: MarkdownBlock) =>
-      comments.filter(
-        (item) =>
-          item.blockId === block.id ||
-          (item.startLine >= block.startLine && item.startLine <= block.endLine)
-      ),
-    [comments]
+    (block: MarkdownBlock) => commentsByBlockId.get(block.id) ?? [],
+    [commentsByBlockId]
   );
 
   return (
@@ -315,6 +366,36 @@ export const MarkdownEditorRenderer = observer(function MarkdownEditorRenderer({
                 </div>
               );
             })}
+
+            {orphanComments.length > 0 && (
+              <div className="mt-4 space-y-1.5 rounded-lg border border-amber-500/30 bg-amber-500/[0.06] p-3 text-xs">
+                <div className="font-medium text-amber-200">
+                  Taşınmış veya satırı değişmiş belge yorumları ({orphanComments.length})
+                </div>
+                {orphanComments.map((item) => (
+                  <div
+                    key={item.id}
+                    className="flex items-start justify-between gap-2 rounded-md border border-amber-500/25 bg-amber-500/10 px-2.5 py-1.5 text-foreground"
+                  >
+                    <div className="min-w-0 flex-1">
+                      <div className="text-[10.5px] text-foreground-muted">
+                        {lineBadgeText(item.startLine, item.endLine)} · {item.excerpt}
+                      </div>
+                      <div className="whitespace-pre-wrap leading-relaxed">{item.body}</div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => handleDeleteComment(item.id)}
+                      aria-label="Yorumu sil"
+                      title="Yorumu sil"
+                      className="shrink-0 cursor-pointer rounded p-0.5 text-foreground-muted hover:bg-foreground/10 hover:text-foreground"
+                    >
+                      <Trash2 className="size-3" aria-hidden="true" />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
         )}
       </div>

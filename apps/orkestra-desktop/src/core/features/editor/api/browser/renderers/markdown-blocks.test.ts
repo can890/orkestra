@@ -33,6 +33,15 @@ describe('markdown-blocks', () => {
     expect(blocks[4]).toMatchObject({ startLine: 13, endLine: 14 });
   });
 
+  it('splits horizontal rules without surrounding blank lines into separate blocks', () => {
+    const doc = ['İlk satır', '---', 'İkinci satır'].join('\n');
+    const blocks = splitMarkdownIntoBlocks(doc);
+    expect(blocks).toHaveLength(3);
+    expect(blocks[0]).toMatchObject({ startLine: 1, endLine: 1 });
+    expect(blocks[1]).toMatchObject({ startLine: 2, endLine: 2 });
+    expect(blocks[2]).toMatchObject({ startLine: 3, endLine: 3 });
+  });
+
   it('formats inline document comments sorted by line number for the active chat', () => {
     const comments: MarkdownBlockComment[] = [
       {

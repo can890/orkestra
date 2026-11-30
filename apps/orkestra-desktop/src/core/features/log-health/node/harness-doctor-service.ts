@@ -37,14 +37,18 @@ export interface HarnessDoctorDeps {
   freeDiskBytes?: (dirPath: string) => number | null;
 }
 
-function findExecutableOnPath(command: string, env: NodeJS.ProcessEnv): string | null {
+function findExecutableOnPath(
+  command: string,
+  env: NodeJS.ProcessEnv,
+  homeDir: string = homedir()
+): string | null {
   const trimmed = command.trim();
   if (!trimmed) return null;
   if (trimmed.includes('/') || trimmed.includes('\\')) {
     return existsSync(trimmed) ? trimmed : null;
   }
   const pathEnv = env.PATH ?? process.env.PATH ?? '';
-  const extraDirs = ['/usr/local/bin', '/opt/homebrew/bin', join(homedir(), '.local', 'bin')];
+  const extraDirs = ['/usr/local/bin', '/opt/homebrew/bin', join(homeDir, '.local', 'bin')];
   const dirs = [...pathEnv.split(delimiter).filter(Boolean), ...extraDirs];
   for (const dir of dirs) {
     const full = join(dir, trimmed);
@@ -56,9 +60,10 @@ function findExecutableOnPath(command: string, env: NodeJS.ProcessEnv): string |
 async function defaultProbeVersion(
   binary: string,
   args: string[],
-  env: NodeJS.ProcessEnv
+  env: NodeJS.ProcessEnv,
+  homeDir: string = homedir()
 ): Promise<string | null> {
-  const resolved = findExecutableOnPath(binary, env);
+  const resolved = findExecutableOnPath(binary, env, homeDir);
   if (!resolved) return null;
   try {
     const { stdout, stderr } = await execFileAsync(resolved, args, {
@@ -123,23 +128,31 @@ function discoverMcpServers(homeDir: string): DiscoveredMcpEntry[] {
     }
   }
 
-  // Codex config.toml içinde `[mcp_servers.<ad>]` başlıklarını hafifçe tara.
+  // Codex config.toml içinde `[mcp_servers.<ad>]` başlıklarını sonraki bölüme kadar hafifçe tara.
   const codexToml = join(homeDir, '.codex', 'config.toml');
   if (existsSync(codexToml)) {
     try {
       const text = readFileSync(codexToml, 'utf8');
-      const sectionRe = /^\[mcp_servers\.([A-Za-z0-9_.-]+)\]/gm;
+      const sectionRe = /^\[mcp_servers\.([A-Za-z0-9_.-]+)\]\s*$/gm;
+      const matches: Array<{ name: string; start: number }> = [];
       let match: RegExpExecArray | null;
       while ((match = sectionRe.exec(text)) !== null) {
-        const name = match[1]!;
-        const rest = text.slice(match.index, match.index + 400);
-        const cmdMatch = /^\s*command\s*=\s*"([^"]+)"/m.exec(rest);
-        const urlMatch = /^\s*url\s*=\s*"([^"]+)"/m.exec(rest);
+        matches.push({ name: match[1]!, start: match.index + match[0].length });
+      }
+      for (const item of matches) {
+        const tail = text.slice(item.start);
+        const nextSectionIdx = tail.search(/^\s*\[/m);
+        const body = nextSectionIdx >= 0 ? tail.slice(0, nextSectionIdx) : tail;
+        const cmdMatch = /^\s*command\s*=\s*"([^"]+)"/m.exec(body);
+        const urlMatch = /^\s*url\s*=\s*"([^"]+)"/m.exec(body);
+        const disabled =
+          /^\s*enabled\s*=\s*false\b/m.test(body) || /^\s*disabled\s*=\s*true\b/m.test(body);
         results.push({
           source: 'Codex',
-          name,
+          name: item.name,
           command: cmdMatch?.[1],
           url: urlMatch?.[1],
+          disabled,
         });
       }
     } catch {
@@ -166,7 +179,8 @@ function defaultFreeDiskBytes(dirPath: string): number | null {
 export async function runHarnessDoctor(deps: HarnessDoctorDeps = {}): Promise<HarnessDoctorReport> {
   const homeDir = deps.homeDirectory ?? homedir();
   const env = deps.env ?? process.env;
-  const probeVersion = deps.probeBinaryVersion ?? defaultProbeVersion;
+  const probeVersion =
+    deps.probeBinaryVersion ?? ((binary, args, probeEnv) => defaultProbeVersion(binary, args, probeEnv, homeDir));
   const freeDiskBytes = deps.freeDiskBytes ?? defaultFreeDiskBytes;
 
   const checks: HarnessDoctorCheck[] = [];
@@ -197,8 +211,11 @@ export async function runHarnessDoctor(deps: HarnessDoctorDeps = {}): Promise<Ha
   const brokenMcps: string[] = [];
 
   for (const entry of activeMcps) {
-    if (entry.command && !findExecutableOnPath(entry.command, env)) {
-      brokenMcps.push(`${entry.source}/${entry.name} (${entry.command})`);
+    const cmd = entry.command?.trim();
+    // Göreceli yollar çalışma klasörüne göre çözümlenir; global PATH taramasında hatalı sayma.
+    if (!cmd || cmd.startsWith('./') || cmd.startsWith('../')) continue;
+    if (!findExecutableOnPath(cmd, env, homeDir)) {
+      brokenMcps.push(`${entry.source}/${entry.name} (${cmd})`);
     }
   }
 
