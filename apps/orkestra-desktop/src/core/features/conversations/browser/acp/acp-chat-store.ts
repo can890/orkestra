@@ -3,6 +3,7 @@ import type {
   ChatImageAttachment,
   ChatState,
   ChatView,
+  PrefixTranscriptTurn,
   TranscriptTurn,
 } from '@orkestra/chat-ui';
 import { formatHostRef } from '@orkestra/core/primitives/host/api';
@@ -65,11 +66,16 @@ import {
   type MementoHandle,
   type SubjectSpace,
 } from '@core/primitives/mementos/browser';
-import { resolveForkAncestorPrefixTurns } from '../handoff/fork-ancestor-hydration';
+import {
+  buildFallbackPrefixTurnsFromSummary,
+  resolveForkAncestorPrefixTurns,
+} from '../handoff/fork-ancestor-hydration';
+import { createResilientHistoryPageLoader } from '../handoff/handoff-history';
 import {
   consumePendingDraftText,
   getCachedPrefixTurns,
   getHandoffStore,
+  persistPrefixTurns,
   setCachedPrefixTurns,
 } from '../handoff/handoff-store';
 import { limitErrorTurnId } from '../handoff/handoff-suggestions';
@@ -83,6 +89,7 @@ import {
 import { bindSessionTerminalOutputs } from './acp-terminal-output-binding';
 import {
   getCachedTranscriptSync,
+  loadCachedPrefixTurns,
   loadCachedTranscript,
   saveCachedTranscript,
 } from './acp-transcript-cache';
@@ -157,6 +164,7 @@ export class AcpChatStore {
   loadError: AcpLoadError | null = null;
   messageCount = 0;
   prefixTurnCount = 0;
+  prefixHydrating = false;
   /** Son (tamamlanmış) tur kullanım/oran limiti hatasıyla bittiyse o turun kimliği. */
   lastLimitErrorTurnId: string | null = null;
   private readonly _draftText = observable.box('');
@@ -220,6 +228,15 @@ export class AcpChatStore {
     if (cachedPrefix && cachedPrefix.length > 0) {
       this.chatState.transcript.setPrefixTurns(cachedPrefix);
       this.prefixTurnCount = cachedPrefix.length;
+    } else {
+      const existingHandoff = getHandoffStore().get(conversationId);
+      if (
+        existingHandoff &&
+        ((existingHandoff.mode === 'fork' && Boolean(existingHandoff.sourceConversationId)) ||
+          (existingHandoff.mode === 'inline-handoff' && Boolean(existingHandoff.chain?.length)))
+      ) {
+        this.prefixHydrating = true;
+      }
     }
     const cachedTurns = getCachedTranscriptSync(conversationId);
     if (cachedTurns && cachedTurns.length > 0) {
@@ -250,6 +267,7 @@ export class AcpChatStore {
       loadError: observable,
       messageCount: observable,
       prefixTurnCount: observable,
+      prefixHydrating: observable,
       lastLimitErrorTurnId: observable,
       draftText: computed,
       draftAttachments: observable.shallow,
@@ -1062,61 +1080,105 @@ export class AcpChatStore {
   }
 
   private async _hydrateInlineHandoffPrefix(): Promise<void> {
-    if (this._disposed || this.prefixTurnCount > 0) return;
-    await initHandoffPersistence().catch(() => {});
-    if (this._disposed || this.prefixTurnCount > 0) return;
-    const record = getHandoffStore().get(this.conversationId);
-    if (!record) return;
-    const isInline = record.mode === 'inline-handoff' && Boolean(record.chain?.length);
-    const isFork = record.mode === 'fork' && Boolean(record.sourceConversationId);
-    if (!isInline && !isFork) return;
-    const cached = getCachedPrefixTurns(this.conversationId);
-    if (cached && cached.length > 0) {
-      runInAction(() => {
-        if (this._disposed) return;
-        this.chatState.transcript.setPrefixTurns(cached);
-        this.prefixTurnCount = cached.length;
-      });
+    if (this._disposed || this.prefixTurnCount > 0) {
+      if (!this._disposed && this.prefixHydrating) {
+        runInAction(() => {
+          this.prefixHydrating = false;
+        });
+      }
       return;
     }
-    try {
-      const acpClient = (await getConversationsClient()).acp;
-      const loadHistoryPage = (segmentConvId: string, before: number | undefined) =>
-        acpClient.loadHistory({
-          conversationId: segmentConvId,
-          limit: 100,
-          ...(before === undefined ? {} : { before }),
-        }) as Promise<
-          | {
-              success: true;
-              data: {
-                turns: readonly TranscriptTurn[];
-                nextCursor: number | null;
-                unavailable?: true;
-              };
-            }
-          | { success: false; error: unknown }
-        >;
 
-      const prefixTurns = isFork
+    const applyPrefixTurns = (
+      turns: readonly PrefixTranscriptTurn[],
+      persistToBackend: boolean,
+      acpClient?: Parameters<typeof persistPrefixTurns>[2]
+    ): boolean => {
+      if (this._disposed || turns.length === 0) return false;
+      if (persistToBackend) {
+        persistPrefixTurns(this.conversationId, turns, acpClient);
+      } else {
+        setCachedPrefixTurns(this.conversationId, turns);
+      }
+      runInAction(() => {
+        if (this._disposed) return;
+        this.chatState.transcript.setPrefixTurns(turns);
+        this.prefixTurnCount = turns.length;
+      });
+      return true;
+    };
+
+    try {
+      await initHandoffPersistence().catch(() => {});
+      if (this._disposed || this.prefixTurnCount > 0) return;
+
+      const record = getHandoffStore().get(this.conversationId);
+      if (!record) return;
+      const isInline = record.mode === 'inline-handoff' && Boolean(record.chain?.length);
+      const isFork = record.mode === 'fork' && Boolean(record.sourceConversationId);
+      if (!isInline && !isFork) return;
+
+      const cached = getCachedPrefixTurns(this.conversationId);
+      if (cached && cached.length > 0 && applyPrefixTurns(cached, false)) {
+        return;
+      }
+
+      runInAction(() => {
+        if (!this._disposed) this.prefixHydrating = true;
+      });
+
+      const idbPrefix = await loadCachedPrefixTurns(this.conversationId).catch(() => null);
+      if (this._disposed || this.prefixTurnCount > 0) return;
+      if (idbPrefix && idbPrefix.length > 0 && applyPrefixTurns(idbPrefix, false)) {
+        return;
+      }
+
+      const acpClient = (await getConversationsClient()).acp;
+      if (this._disposed || this.prefixTurnCount > 0) return;
+
+      // 1) Ana süreç SQLite kalıcı ön-geçmiş anlık görüntüsü (kaynak sohbet silinse bile durur).
+      const storedPrefix =
+        typeof acpClient.getPrefixTurns === 'function'
+          ? await acpClient
+              .getPrefixTurns({ conversationId: this.conversationId })
+              .catch(() => null)
+          : null;
+      if (this._disposed || this.prefixTurnCount > 0) return;
+      if (
+        storedPrefix &&
+        Array.isArray(storedPrefix.turns) &&
+        storedPrefix.turns.length > 0 &&
+        applyPrefixTurns(storedPrefix.turns as unknown as PrefixTranscriptTurn[], false)
+      ) {
+        return;
+      }
+
+      // 2) Kaynak/zincir sohbetlerden dayanıklı geri yükleme (canlı -> SQLite/disk/FTS -> IndexedDB).
+      const loadHistoryPage = createResilientHistoryPageLoader(acpClient);
+      let prefixTurns = isFork
         ? await resolveForkAncestorPrefixTurns(this.conversationId, {
             getRecord: (id) => getHandoffStore().get(id),
             loadHistoryPage,
           })
         : await hydrateChainPrefixTurns(record.chain!, loadHistoryPage);
 
-      if (this._disposed || prefixTurns.length === 0) return;
-      setCachedPrefixTurns(this.conversationId, prefixTurns);
-      runInAction(() => {
-        if (this._disposed) return;
-        this.chatState.transcript.setPrefixTurns(prefixTurns);
-        this.prefixTurnCount = prefixTurns.length;
-      });
+      // 3) Son çare: kaynak sohbet ve önbellekler önceden silindiyse devir özetinden geri kur.
+      if (prefixTurns.length === 0 && record.context) {
+        prefixTurns = buildFallbackPrefixTurnsFromSummary(record);
+      }
+
+      applyPrefixTurns(prefixTurns, true, acpClient);
     } catch (error) {
       log.warn('Failed to hydrate prefix history', {
         conversationId: this.conversationId,
         error,
       });
+    } finally {
+      if (!this._disposed && this.prefixHydrating) {
+        runInAction(() => {
+          this.prefixHydrating = false;
+        });
+      }
     }
   }
 

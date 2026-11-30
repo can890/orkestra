@@ -3221,7 +3221,12 @@ export const AcpChatPanel = observer(function AcpChatPanel() {
     (store.historyLoading ||
       (store.loadError !== null && store.loadError.kind !== 'unavailable') ||
       unavailableWithoutTranscript);
-  const showHero = showComposer && !hasVisualHistory && store.isEmpty && store.loadError === null;
+  const showHero =
+    showComposer &&
+    !hasVisualHistory &&
+    !store.prefixHydrating &&
+    store.isEmpty &&
+    store.loadError === null;
   const canAcceptPanelDrop = showComposer && store.liveActionsEnabled;
 
   const handlePanelDragEnter = (e: React.DragEvent<HTMLDivElement>) => {
@@ -3552,7 +3557,9 @@ export const AcpChatPanel = observer(function AcpChatPanel() {
             context={store.chatContext}
             state={store.chatState}
             composer="slot"
-            composerPlacement={hasVisualHistory || !store.isEmpty ? 'bottom' : 'center'}
+            composerPlacement={
+              hasVisualHistory || store.prefixHydrating || !store.isEmpty ? 'bottom' : 'center'
+            }
             contentOverlay
             stickToBottom
             onReady={handleReady}

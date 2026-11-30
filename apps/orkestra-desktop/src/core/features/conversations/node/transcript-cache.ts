@@ -11,6 +11,7 @@ import {
 import { restoreAntigravityReplayAttachments } from '@orkestra/core/runtimes/acp/api/replay-node';
 import { log } from '@orkestra/shared/logger';
 import { and, eq, isNotNull, isNull, sql } from 'drizzle-orm';
+import type { StoredPrefixTurn } from '@core/features/conversations/api/handoff-schemas';
 import { conversationRegistryTable as conversations } from '@core/features/conversations/api/node/registry';
 import type { AppDb } from '@core/services/app-db/node/db';
 import { kv } from '@core/services/app-db/node/schema';
@@ -76,6 +77,16 @@ const EARLIER_KEY_PREFIX = 'transcript:earlier:';
 
 function earlierKey(conversationId: string): string {
   return `${EARLIER_KEY_PREFIX}${conversationId}`;
+}
+
+/**
+ * Çatallanan veya aynı sohbet içinde yapay zekâ değiştirilen sohbetlerin üstünde görünen
+ * salt-okunur ön-geçmiş turlarının kalıcı anlık görüntüsü (kaynak sohbet silinse bile korunur).
+ */
+const PREFIX_KEY_PREFIX = 'transcript:prefix:';
+
+function prefixKey(conversationId: string): string {
+  return `${PREFIX_KEY_PREFIX}${conversationId}`;
 }
 
 function unixNowSeconds(): number {
@@ -477,7 +488,7 @@ function normalizeCachedMessage(
   };
 }
 
-function serializeTurnsBounded(turns: readonly TranscriptTurn[]): string | null {
+function serializeTurnsBounded<T>(turns: readonly T[]): string | null {
   if (turns.length === 0) return null;
   let slice =
     turns.length > MAX_CACHED_TURNS ? turns.slice(turns.length - MAX_CACHED_TURNS) : [...turns];
@@ -554,10 +565,14 @@ export class ConversationTranscriptCache {
     }
   }
 
-  /** Silinen sohbetin önbelleğini (önceki oturumun turları dahil) temizler. */
+  /** Silinen sohbetin önbelleğini (önceki oturum ve çatal ön-geçmiş turları dahil) temizler. */
   remove(conversationId: string): void {
     if (!conversationId || typeof this.db?.delete !== 'function') return;
-    for (const key of [cacheKey(conversationId), earlierKey(conversationId)]) {
+    for (const key of [
+      cacheKey(conversationId),
+      earlierKey(conversationId),
+      prefixKey(conversationId),
+    ]) {
       try {
         this.db.delete(kv).where(eq(kv.key, key)).run();
       } catch {
@@ -569,6 +584,55 @@ export class ConversationTranscriptCache {
   /** Sohbetin önceki (ajanın artık hatırlamadığı) oturumlarından kalan görünen turlar. */
   readEarlierTurns(conversationId: string): TranscriptTurn[] {
     return this.readTurns(earlierKey(conversationId)) ?? [];
+  }
+
+  /** Çatallama veya satır içi yapay zekâ geçişinden kalan kalıcı ön-geçmiş turlarını okur. */
+  readPrefixTurns(conversationId: string): StoredPrefixTurn[] {
+    if (!conversationId || typeof this.db?.select !== 'function') return [];
+    try {
+      const row = this.db
+        .select({ value: kv.value })
+        .from(kv)
+        .where(eq(kv.key, prefixKey(conversationId)))
+        .get();
+      if (!row?.value) return [];
+      const parsed: unknown = JSON.parse(row.value);
+      if (!Array.isArray(parsed) || parsed.length === 0) return [];
+      return parsed.filter(
+        (turn): turn is StoredPrefixTurn =>
+          Boolean(turn) &&
+          typeof turn === 'object' &&
+          typeof (turn as { id?: unknown }).id === 'string' &&
+          typeof (turn as { seq?: unknown }).seq === 'number' &&
+          Array.isArray((turn as { items?: unknown }).items)
+      );
+    } catch {
+      return [];
+    }
+  }
+
+  /** Çatallama veya satır içi geçişin ön-geçmiş turlarını SQLite `kv` tablosuna kalıcı yazar. */
+  savePrefixTurns(conversationId: string, turns: readonly StoredPrefixTurn[]): void {
+    if (!conversationId || turns.length === 0) return;
+    if (typeof this.db?.insert !== 'function') return;
+    const json = serializeTurnsBounded(turns);
+    if (!json) return;
+    try {
+      this.db
+        .insert(kv)
+        .values({
+          key: prefixKey(conversationId),
+          value: json,
+          updatedAt: unixNowSeconds(),
+        })
+        .onConflictDoUpdate({
+          target: kv.key,
+          set: { value: json, updatedAt: unixNowSeconds() },
+        })
+        .run();
+    } catch {
+      // Önbellek yazma hatası canlı akışı asla engellemez.
+    }
   }
 
   /**

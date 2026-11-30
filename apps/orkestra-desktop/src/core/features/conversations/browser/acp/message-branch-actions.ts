@@ -9,18 +9,20 @@ import { buildForkPrefixTurns, sliceTurnsUpToItem } from '../handoff/fork-to-tas
 import { composeHandoffHiddenContext } from '../handoff/handoff-continue';
 import {
   collectHistoryTurns,
+  createResilientHistoryPageLoader,
   handoffTitle,
   type HistoryPageResult,
 } from '../handoff/handoff-history';
 import {
   getCachedPrefixTurns,
   getHandoffStore,
-  setCachedPrefixTurns,
+  persistPrefixTurns,
   setPendingDraftText,
   type HandoffChainSegment,
   type HandoffStore,
 } from '../handoff/handoff-store';
 import { hydrateChainPrefixTurns, type VisibleTurnLike } from '../handoff/switch-provider-in-place';
+import { loadCachedPrefixTurns } from './acp-transcript-cache';
 
 export type BranchItemLike = {
   id?: string;
@@ -231,26 +233,20 @@ export async function branchConversationFromBeforeItem(
   const visibleCurrentTurns = options.visibleTurns.filter((turn) => !isPrefixTurnLike(turn));
 
   const client = (await getConversationsClient()).acp;
-  const loadHistoryPage: LoadHistoryPage = (convId, before) =>
-    client.loadHistory({
-      conversationId: convId,
-      limit: 100,
-      ...(before === undefined ? {} : { before }),
-    }) as Promise<
-      | {
-          success: true;
-          data: {
-            turns: readonly TranscriptTurn[];
-            nextCursor: number | null;
-            unavailable?: true;
-          };
-        }
-      | { success: false; error: unknown }
-    >;
+  const loadHistoryPage: LoadHistoryPage = createResilientHistoryPageLoader(client);
 
   let priorPrefixTurns: VisibleTurnLike[] = visiblePrefixTurns;
   if (priorPrefixTurns.length === 0) {
-    const cached = getCachedPrefixTurns(options.sourceConversationId);
+    const cached =
+      getCachedPrefixTurns(options.sourceConversationId) ??
+      (await loadCachedPrefixTurns(options.sourceConversationId).catch(() => null)) ??
+      (typeof client.getPrefixTurns === 'function'
+        ? ((
+            await client
+              .getPrefixTurns({ conversationId: options.sourceConversationId })
+              .catch(() => null)
+          )?.turns as unknown as PrefixTranscriptTurn[] | undefined)
+        : undefined);
     if (cached && cached.length > 0) {
       priorPrefixTurns = cached as unknown as VisibleTurnLike[];
     } else if (sourceRecord) {
@@ -327,7 +323,7 @@ export async function branchConversationFromBeforeItem(
 
   const wroteHandoffRecord = prefixTurns.length > 0;
   if (wroteHandoffRecord) {
-    setCachedPrefixTurns(newId, prefixTurns);
+    persistPrefixTurns(newId, prefixTurns, client);
     handoffStore.put(newId, {
       version: 1,
       mode: 'fork',

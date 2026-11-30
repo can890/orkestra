@@ -40,8 +40,20 @@ export const handoffListAllOutputSchema = z.object({
   superseded: z.array(z.tuple([z.string().min(1), z.string().min(1)])),
 });
 
+export const storedPrefixTurnSchema = z.object({
+  id: z.string(),
+  seq: z.number(),
+  initiator: z.enum(['user', 'agent']),
+  providerId: z.string().optional(),
+  items: z.array(z.record(z.string(), z.unknown())),
+  outcome: z.record(z.string(), z.unknown()).optional(),
+  startedAt: z.number().optional(),
+  completedAt: z.number().optional(),
+});
+
 export type HandoffMode = z.infer<typeof handoffModeSchema>;
 export type HandoffChainSegment = z.infer<typeof handoffChainSegmentSchema>;
 export type HandoffRecord = z.infer<typeof handoffRecordSchema>;
 export type HandoffBulkImportInput = z.infer<typeof handoffBulkImportInputSchema>;
 export type HandoffListAllOutput = z.infer<typeof handoffListAllOutputSchema>;
+export type StoredPrefixTurn = z.infer<typeof storedPrefixTurnSchema>;

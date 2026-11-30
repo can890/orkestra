@@ -185,3 +185,95 @@ export async function resolveForkAncestorPrefixTurns(
 ): Promise<PrefixTranscriptTurn[]> {
   return resolveRecursive(conversationId, deps, new Set<string>(), 0);
 }
+
+const SUMMARY_MARKER_RE = /(?:^|\n\n)(Kullanıcı:|Ajan \(son yanıt\):)\n/g;
+const SUMMARY_FOOTER_RE = /\n\nDevir özeti sonu\.[\s\S]*$/;
+const SUMMARY_FILES_RE = /\n\nDokunulan dosyalar:\n[\s\S]*$/;
+
+/**
+ * Son çare kurtarma: kaynak sohbet ve tüm önbellekler silinmiş olsa bile `HandoffRecord.context`
+ * içindeki `[Devir özeti]` metninden salt-okunur ön-geçmiş turlarını geri kurar.
+ */
+export function buildFallbackPrefixTurnsFromSummary(record: HandoffRecord): PrefixTranscriptTurn[] {
+  const rawContext = record.context?.trim();
+  if (!rawContext) return [];
+  const body = rawContext
+    .replace(SUMMARY_FOOTER_RE, '')
+    .replace(SUMMARY_FILES_RE, '')
+    .trim();
+
+  const matches = [...body.matchAll(SUMMARY_MARKER_RE)];
+  if (matches.length === 0) return [];
+
+  const entries: Array<{ role: 'user' | 'assistant'; text: string }> = [];
+  for (let i = 0; i < matches.length; i += 1) {
+    const match = matches[i]!;
+    const label = match[1];
+    const start = (match.index ?? 0) + match[0].length;
+    const end = i + 1 < matches.length ? (matches[i + 1]!.index ?? body.length) : body.length;
+    const text = body.slice(start, end).trim();
+    if (!text) continue;
+    entries.push({
+      role: label === 'Kullanıcı:' ? 'user' : 'assistant',
+      text,
+    });
+  }
+  if (entries.length === 0) return [];
+
+  const turns: PrefixTranscriptTurn[] = [];
+  let cursor = 0;
+  for (const entry of entries) {
+    const prev = turns[turns.length - 1];
+    if (entry.role === 'assistant' && prev && prev.initiator === 'user') {
+      const msgIdx = prev.items.length;
+      const nextItems: ChatItem[] = [
+        ...prev.items,
+        {
+          kind: 'message',
+          id: `fork:summary:i:${turns.length - 1}:${msgIdx}`,
+          seq: msgIdx,
+          role: 'assistant',
+          text: entry.text,
+        },
+      ];
+      turns[turns.length - 1] = { ...prev, items: nextItems };
+      continue;
+    }
+    const turnIdx = turns.length;
+    turns.push({
+      id: `fork:summary:t:${turnIdx}`,
+      seq: -1_000_000 + cursor++,
+      initiator: entry.role === 'assistant' ? 'agent' : 'user',
+      items: [
+        {
+          kind: 'message',
+          id: `fork:summary:i:${turnIdx}:0`,
+          seq: 0,
+          role: entry.role,
+          text: entry.text,
+        },
+      ],
+    });
+  }
+
+  if (record.mode === 'inline-handoff' && record.chain && record.chain.length > 0) {
+    const lastSeg = record.chain[record.chain.length - 1]!;
+    turns.push({
+      id: `handoff-divider:summary:${lastSeg.conversationId}`,
+      seq: -1_000_000 + cursor++,
+      initiator: 'agent',
+      items: [
+        {
+          kind: 'handoff-divider',
+          id: `handoff-divider-item:summary:${lastSeg.conversationId}`,
+          fromProviderId: lastSeg.fromProviderId,
+          fromLabel: lastSeg.fromModelLabel,
+          toProviderId: lastSeg.toProviderId,
+          toLabel: lastSeg.toModelLabel,
+        },
+      ],
+    });
+  }
+
+  return turns;
+}

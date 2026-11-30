@@ -18,8 +18,12 @@ import {
   getTaskManagerStore,
   getTaskStore,
 } from '@core/features/tasks/api/browser/task-state/task-selectors';
-import { collectHistoryTurns, type HistoryPageResult } from './handoff-history';
-import { getHandoffStore, setCachedPrefixTurns } from './handoff-store';
+import {
+  collectHistoryTurns,
+  createResilientHistoryPageLoader,
+  type HistoryPageResult,
+} from './handoff-history';
+import { getHandoffStore, persistPrefixTurns } from './handoff-store';
 import type { VisibleTurnLike } from './switch-provider-in-place';
 
 const FORK_SUFFIX = ' fork';
@@ -157,6 +161,7 @@ export async function forkConversationToNewTask(
   const priorPrefixTurns = fallback.filter(isPrefixTurnLike);
   const currentFallbackTurns = fallback.filter((turn) => !isPrefixTurnLike(turn));
 
+  const client = (await getConversationsClient()).acp;
   let combinedTurns: VisibleTurnLike[];
   if (
     options.upToItemId &&
@@ -164,16 +169,11 @@ export async function forkConversationToNewTask(
   ) {
     combinedTurns = [...priorPrefixTurns, ...currentFallbackTurns];
   } else {
-    const client = (await getConversationsClient()).acp;
+    const loadHistoryPage = createResilientHistoryPageLoader(client);
     let currentSegmentTurns: VisibleTurnLike[];
     try {
       currentSegmentTurns = (await collectHistoryTurns(
-        (before) =>
-          client.loadHistory({
-            conversationId: options.sourceConversationId,
-            limit: 100,
-            ...(before === undefined ? {} : { before }),
-          }) as Promise<HistoryPageResult>,
+        (before) => loadHistoryPage(options.sourceConversationId, before) as Promise<HistoryPageResult>,
         currentFallbackTurns
       )) as unknown as VisibleTurnLike[];
       if (currentSegmentTurns.length === 0 && currentFallbackTurns.length > 0) {
@@ -200,7 +200,7 @@ export async function forkConversationToNewTask(
   const newTaskId = crypto.randomUUID();
   const newConversationId = crypto.randomUUID();
 
-  setCachedPrefixTurns(newConversationId, prefixTurns);
+  persistPrefixTurns(newConversationId, prefixTurns, client);
   getHandoffStore().put(newConversationId, {
     version: 1,
     mode: 'fork',

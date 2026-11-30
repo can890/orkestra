@@ -18,8 +18,15 @@ import {
   getTaskManagerStore,
   getTaskStore,
 } from '@core/features/tasks/api/browser/task-state/task-selectors';
-import { collectHistoryTurns, handoffTitle, type HistoryPageResult } from './handoff-history';
-import { getHandoffStore, type HandoffMode } from './handoff-store';
+import { buildForkPrefixTurns, sliceTurnsUpToItem } from './fork-to-task';
+import {
+  collectHistoryTurns,
+  createResilientHistoryPageLoader,
+  handoffTitle,
+  type HistoryPageResult,
+} from './handoff-history';
+import { getHandoffStore, persistPrefixTurns, type HandoffMode } from './handoff-store';
+import type { VisibleTurnLike } from './switch-provider-in-place';
 
 const PAGE_SIZE = 100;
 
@@ -62,13 +69,9 @@ export async function startConversationHandoff(
   if (!taskManager) throw new Error('Görev yöneticisi hazır değil.');
 
   const client = (await getConversationsClient()).acp;
+  const loadHistoryPage = createResilientHistoryPageLoader(client, { limit: PAGE_SIZE });
   const turns = await collectHistoryTurns(
-    (before) =>
-      client.loadHistory({
-        conversationId: options.sourceConversationId,
-        limit: PAGE_SIZE,
-        ...(before === undefined ? {} : { before }),
-      }) as Promise<HistoryPageResult>,
+    (before) => loadHistoryPage(options.sourceConversationId, before) as Promise<HistoryPageResult>,
     options.fallbackTurns
   );
   const sourceTitle = visibleConversationTitle(source.title);
@@ -85,6 +88,14 @@ export async function startConversationHandoff(
   const newTaskId = crypto.randomUUID();
   const conversationId = crypto.randomUUID();
   const fork = options.mode === 'fork';
+  if (fork) {
+    const slicedTurns = sliceTurnsUpToItem(
+      turns as unknown as VisibleTurnLike[],
+      options.upToItemId
+    );
+    const prefixTurns = buildForkPrefixTurns(slicedTurns);
+    persistPrefixTurns(conversationId, prefixTurns, client);
+  }
   getHandoffStore().put(conversationId, {
     version: 1,
     mode: options.mode,

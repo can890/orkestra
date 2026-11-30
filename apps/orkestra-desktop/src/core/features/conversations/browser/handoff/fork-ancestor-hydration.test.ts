@@ -1,6 +1,7 @@
 import type { TranscriptTurn } from '@orkestra/chat-ui';
 import { describe, expect, it, vi } from 'vitest';
 import {
+  buildFallbackPrefixTurnsFromSummary,
   MAX_ANCESTOR_DEPTH,
   resolveForkAncestorPrefixTurns,
   type LoadHistoryPageFn,
@@ -281,5 +282,79 @@ describe('resolveForkAncestorPrefixTurns', () => {
     });
     expect(deepResult.length).toBeLessThanOrEqual(MAX_ANCESTOR_DEPTH);
     assertMonotonicNegativeSeqs(deepResult);
+  });
+});
+
+describe('buildFallbackPrefixTurnsFromSummary', () => {
+  it('parses [Devir özeti] turns cleanly and drops header, files section, and footer', () => {
+    const turns = buildFallbackPrefixTurnsFromSummary({
+      version: 1,
+      mode: 'fork',
+      sourceConversationId: 'deleted-parent',
+      sourceTitle: 'Böyle Birşey Gördüm',
+      createdAt: 100,
+      context: [
+        '[Devir özeti] Bu sohbet, "Böyle Birşey Gördüm" adlı önceki sohbetten devralındı.',
+        '(Daha eski 2 tur bütçe nedeniyle özete alınmadı.)',
+        'Kullanıcı:\nİlk soru burada',
+        'Ajan (son yanıt):\nİlk yanıt burada\n\nİkinci paragraf',
+        'Kullanıcı:\nİkinci soru',
+        'Ajan (son yanıt):\nİkinci yanıt',
+        'Dokunulan dosyalar:\n- src/app.ts (edited)',
+        'Devir özeti sonu. Kullanıcının yeni mesajı aşağıdadır.',
+      ].join('\n\n'),
+    });
+
+    expect(turns).toHaveLength(2);
+    expect(turns[0]?.items).toMatchObject([
+      { kind: 'message', role: 'user', text: 'İlk soru burada' },
+      { kind: 'message', role: 'assistant', text: 'İlk yanıt burada\n\nİkinci paragraf' },
+    ]);
+    expect(turns[1]?.items).toMatchObject([
+      { kind: 'message', role: 'user', text: 'İkinci soru' },
+      { kind: 'message', role: 'assistant', text: 'İkinci yanıt' },
+    ]);
+    assertMonotonicNegativeSeqs(turns);
+  });
+
+  it('appends a handoff-divider for inline-handoff records with chain metadata', () => {
+    const turns = buildFallbackPrefixTurnsFromSummary({
+      version: 1,
+      mode: 'inline-handoff',
+      sourceConversationId: 'seg-1',
+      sourceTitle: 'Sohbet',
+      createdAt: 200,
+      chain: [
+        {
+          conversationId: 'seg-1',
+          fromProviderId: 'codex',
+          fromModelLabel: 'GPT-6.2',
+          toProviderId: 'claude',
+          toModelLabel: 'Opus',
+          createdAt: 200,
+        },
+      ],
+      context: 'Kullanıcı:\nMerhaba\n\nAjan (son yanıt):\nSelam\n\nDevir özeti sonu.',
+    });
+
+    expect(turns).toHaveLength(2);
+    expect(turns[1]?.items[0]).toMatchObject({
+      kind: 'handoff-divider',
+      fromProviderId: 'codex',
+      toProviderId: 'claude',
+    });
+  });
+
+  it('returns empty array for unstructured context strings', () => {
+    expect(
+      buildFallbackPrefixTurnsFromSummary({
+        version: 1,
+        mode: 'fork',
+        sourceConversationId: 'a',
+        sourceTitle: 'A',
+        createdAt: 1,
+        context: 'plain summary without markers',
+      })
+    ).toEqual([]);
   });
 });

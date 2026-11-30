@@ -916,6 +916,12 @@ export function createConversationsWireController(
       getEarlierTurns: ({ conversationId }) => ({
         turns: transcriptCache.readEarlierTurns(conversationId),
       }),
+      getPrefixTurns: ({ conversationId }) => ({
+        turns: transcriptCache.readPrefixTurns(conversationId),
+      }),
+      savePrefixTurns: ({ conversationId, turns }) => {
+        transcriptCache.savePrefixTurns(conversationId, turns);
+      },
       loadHistory: async (input, meta) => {
         const runtimeTarget = await target(input.conversationId);
         return withConversationRuntime(options, Promise.resolve(runtimeTarget), async (client) => {

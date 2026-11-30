@@ -1,5 +1,10 @@
 import type { PrefixTranscriptTurn } from '@orkestra/chat-ui';
 import { log } from '@orkestra/shared/logger';
+import type { StoredPrefixTurn } from '@core/features/conversations/api/handoff-schemas';
+import {
+  getCachedPrefixTurnsSync,
+  saveCachedPrefixTurns,
+} from '@core/features/conversations/browser/acp/acp-transcript-cache';
 
 export type HandoffMode = 'fork' | 'handoff' | 'inline-handoff' | 'context-handoff';
 
@@ -428,12 +433,44 @@ export function setCachedPrefixTurns(
     if (oldest === undefined) break;
     prefixTurnsCache.delete(oldest);
   }
+  saveCachedPrefixTurns(conversationId, turns);
 }
 
 export function getCachedPrefixTurns(
   conversationId: string
 ): readonly PrefixTranscriptTurn[] | undefined {
-  return prefixTurnsCache.get(conversationId);
+  return prefixTurnsCache.get(conversationId) ?? getCachedPrefixTurnsSync(conversationId) ?? undefined;
+}
+
+/**
+ * Çatallanan veya satır içi devredilen sohbetin ön-geçmişini hem bellek/IndexedDB önbelleğine
+ * hem de ana süreç SQLite `kv` deposuna (kaynak sohbet sonradan silinse bile korunması için) yazar.
+ */
+export function persistPrefixTurns(
+  conversationId: string,
+  turns: readonly PrefixTranscriptTurn[],
+  acpClient?: {
+    savePrefixTurns?: (input: {
+      conversationId: string;
+      turns: StoredPrefixTurn[];
+    }) => Promise<unknown>;
+  }
+): void {
+  if (!conversationId || turns.length === 0) return;
+  setCachedPrefixTurns(conversationId, turns);
+  if (typeof acpClient?.savePrefixTurns !== 'function') return;
+  try {
+    const clean = JSON.parse(JSON.stringify(turns)) as StoredPrefixTurn[];
+    if (clean.length === 0) return;
+    void acpClient.savePrefixTurns({ conversationId, turns: clean }).catch((error) => {
+      log.warn('Failed to persist prefix turns to backend', { conversationId, error });
+    });
+  } catch (error) {
+    log.warn('Failed to serialize prefix turns for backend persistence', {
+      conversationId,
+      error,
+    });
+  }
 }
 
 export function setPendingDraftText(conversationId: string, text: string): void {

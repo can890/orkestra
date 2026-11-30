@@ -52,6 +52,7 @@ import {
   handoffBulkImportInputSchema,
   handoffListAllOutputSchema,
   handoffRecordSchema,
+  storedPrefixTurnSchema,
 } from './handoff-schemas';
 
 /**
@@ -193,6 +194,15 @@ const conversationsAcpContract = defineContract({
   getEarlierTurns: procedure({
     input: conversationKey,
     output: z.object({ turns: z.array(transcriptTurnSchema) }),
+  }),
+  /** Çatallanan veya satır içi devredilen sohbetlerin üstünde görünen kalıcı ön-geçmiş turları. */
+  getPrefixTurns: procedure({
+    input: conversationKey,
+    output: z.object({ turns: z.array(storedPrefixTurnSchema) }),
+  }),
+  savePrefixTurns: procedure({
+    input: conversationKey.extend({ turns: z.array(storedPrefixTurnSchema) }),
+    output: z.void(),
   }),
   sessions: desktopAcpSessions,
   session: acpApiContract.session,

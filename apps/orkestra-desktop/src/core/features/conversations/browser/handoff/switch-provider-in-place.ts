@@ -19,11 +19,17 @@ import {
   type HandoffTurn,
 } from '@core/features/conversations/api/handoff-summary';
 import { getTaskComposition } from '@core/features/workbench/api/browser/task-composition-selectors';
-import { collectHistoryTurns, MAX_PAGES, type HistoryPageResult } from './handoff-history';
+import { loadCachedPrefixTurns } from '../acp/acp-transcript-cache';
+import {
+  collectHistoryTurns,
+  createResilientHistoryPageLoader,
+  MAX_PAGES,
+  type HistoryPageResult,
+} from './handoff-history';
 import {
   getCachedPrefixTurns,
   getHandoffStore,
-  setCachedPrefixTurns,
+  persistPrefixTurns,
   setPendingDraftText,
   type HandoffChainSegment,
 } from './handoff-store';
@@ -295,21 +301,20 @@ export async function switchConversationProviderInPlace(
 
   // Durum 2: Geçmişi olan sohbet -> mevcut turları + önceki zinciri topla, ayırıcı ekle.
   const allVisible = options.visibleTurns();
-  const currentFallbackTurns = allVisible.filter(
-    (turn) =>
-      !(turn.id.startsWith('seg:') || turn.id.startsWith('handoff-divider:')) &&
-      !(turn.items as readonly ChatItem[]).some((item) => item.kind === 'handoff-divider')
-  );
+  const isVisiblePrefixTurn = (turn: VisibleTurnLike): boolean =>
+    turn.id.startsWith('seg:') ||
+    turn.id.startsWith('fork:') ||
+    turn.id.startsWith('handoff-divider:') ||
+    (turn.items as readonly ChatItem[]).some((item) => item.kind === 'handoff-divider');
+  const visiblePrefixTurns = allVisible.filter(isVisiblePrefixTurn);
+  const currentFallbackTurns = allVisible.filter((turn) => !isVisiblePrefixTurn(turn));
+
+  const loadHistoryPage = createResilientHistoryPageLoader(client);
 
   let currentSegmentTurns: VisibleTurnLike[];
   try {
     currentSegmentTurns = (await collectHistoryTurns(
-      (before) =>
-        client.loadHistory({
-          conversationId: options.sourceConversationId,
-          limit: 100,
-          ...(before === undefined ? {} : { before }),
-        }) as Promise<HistoryPageResult>,
+      (before) => loadHistoryPage(options.sourceConversationId, before) as Promise<HistoryPageResult>,
       toHandoffTurns(currentFallbackTurns)
     )) as unknown as VisibleTurnLike[];
     if (currentSegmentTurns.length === 0 && currentFallbackTurns.length > 0) {
@@ -332,28 +337,26 @@ export async function switchConversationProviderInPlace(
   };
 
   let priorPrefixTurns: PrefixTranscriptTurn[] = [];
-  if (priorChain.length > 0) {
-    priorPrefixTurns =
+  if (priorChain.length > 0 || existingRecord?.mode === 'fork') {
+    const cachedPrior =
       getCachedPrefixTurns(options.sourceConversationId)?.slice() ??
-      (await hydrateChainPrefixTurns(
-        priorChain,
-        (convId, before) =>
-          client.loadHistory({
-            conversationId: convId,
-            limit: 100,
-            ...(before === undefined ? {} : { before }),
-          }) as Promise<
-            | {
-                success: true;
-                data: {
-                  turns: readonly TranscriptTurn[];
-                  nextCursor: number | null;
-                  unavailable?: true;
-                };
-              }
-            | { success: false; error: unknown }
-          >
-      ));
+      (await loadCachedPrefixTurns(options.sourceConversationId).catch(() => null))?.slice() ??
+      (typeof client.getPrefixTurns === 'function'
+        ? (
+            (
+              await client
+                .getPrefixTurns({ conversationId: options.sourceConversationId })
+                .catch(() => null)
+            )?.turns as unknown as PrefixTranscriptTurn[] | undefined
+          )?.slice()
+        : undefined);
+    if (cachedPrior && cachedPrior.length > 0) {
+      priorPrefixTurns = cachedPrior;
+    } else if (priorChain.length > 0) {
+      priorPrefixTurns = await hydrateChainPrefixTurns(priorChain, loadHistoryPage);
+    } else if (visiblePrefixTurns.length > 0) {
+      priorPrefixTurns = visiblePrefixTurns as unknown as PrefixTranscriptTurn[];
+    }
   }
 
   const appendedCurrentTurns = buildInlineHandoffPrefixTurns([
@@ -382,7 +385,7 @@ export async function switchConversationProviderInPlace(
   if (options.draftText) {
     setPendingDraftText(newId, options.draftText);
   }
-  setCachedPrefixTurns(newId, combinedPrefixTurns);
+  persistPrefixTurns(newId, combinedPrefixTurns, client);
 
   handoffStore.put(newId, {
     version: 1,

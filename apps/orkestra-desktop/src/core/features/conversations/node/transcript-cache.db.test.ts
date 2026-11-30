@@ -429,4 +429,48 @@ describe('ConversationTranscriptCache', () => {
     expect(res.turns[0]?.items).toHaveLength(2);
     expect(res.turns[0]?.items[1]).toMatchObject({ role: 'assistant', text: 'Her şey çalışıyor.' });
   });
+
+  it('persists and reads fork/inline-handoff prefix turns independently of source deletion', () => {
+    const cache = new ConversationTranscriptCache(db, { homeDir });
+    const prefixTurns = [
+      {
+        id: 'fork:t:0:t1',
+        seq: -1_000_000,
+        initiator: 'user' as const,
+        providerId: 'antigravity',
+        items: [
+          { kind: 'message', id: 'fork:i:0:u1', seq: 0, role: 'user', text: 'Önceki soru' },
+          { kind: 'message', id: 'fork:i:0:a1', seq: 1, role: 'assistant', text: 'Önceki yanıt' },
+        ],
+      },
+      {
+        id: 'handoff-divider:0:parent-1',
+        seq: -999_999,
+        initiator: 'agent' as const,
+        items: [
+          {
+            kind: 'handoff-divider',
+            id: 'handoff-divider-item:0:parent-1',
+            fromProviderId: 'antigravity',
+            fromLabel: 'Gemini',
+            toProviderId: 'claude',
+            toLabel: 'Opus',
+          },
+        ],
+      },
+    ];
+
+    cache.savePrefixTurns('fork-child-1', prefixTurns);
+    // Kaynak sohbet silinse bile çatalın ön-geçmişi korunur.
+    cache.remove('parent-1');
+
+    const loaded = cache.readPrefixTurns('fork-child-1');
+    expect(loaded).toHaveLength(2);
+    expect(loaded[0]?.providerId).toBe('antigravity');
+    expect(loaded[1]?.items[0]).toMatchObject({ kind: 'handoff-divider', toProviderId: 'claude' });
+
+    // Çatalın kendisi silindiğinde ön-geçmişi temizlenir.
+    cache.remove('fork-child-1');
+    expect(cache.readPrefixTurns('fork-child-1')).toEqual([]);
+  });
 });
