@@ -314,35 +314,95 @@ export const inputTrailing = style({
 
 /**
  * The meta bar sits directly below the composer input shell (Claude desktop style).
- * It is a size container so in a narrow split pane labels shrink gracefully without overflow.
+ * An outer size container drives container queries so narrow Board tiles and split panes
+ * transition cleanly into a balanced two-row layout without squishing labels or chevrons.
  */
 const toolbarContainer = createContainer();
+
+export const toolbarWrap = style({
+  minWidth: 0,
+  width: '100%',
+  containerType: 'inline-size',
+  containerName: toolbarContainer,
+});
+
+// Below `stacked` (~616px, e.g. Board tiles & narrow splits), split into 2 balanced rows.
+const stacked = `${toolbarContainer} (max-width: 38.5rem)`;
+// Below `compact` (~384px), tighten paddings and allow selector+ring wrap when left tools are absent.
+const compact = `${toolbarContainer} (max-width: 24rem)`;
+// Below `tight` (~304px), let mode chips wrap under the model trigger and compact secondary text badges.
+const tight = `${toolbarContainer} (max-width: 19rem)`;
 
 export const toolbar = style({
   display: 'flex',
   alignItems: 'center',
   justifyContent: 'space-between',
-  gap: '0.5rem',
+  gap: '0.375rem',
   minWidth: 0,
   paddingLeft: '0.375rem',
   paddingRight: '0.25rem',
   paddingTop: '0.375rem',
   paddingBottom: '0.125rem',
-  containerType: 'inline-size',
-  containerName: toolbarContainer,
+  '@container': {
+    [stacked]: {
+      selectors: {
+        '&[data-has-left="true"][data-has-selectors="true"][data-has-right="true"]': {
+          display: 'grid',
+          gridTemplateColumns: 'minmax(0, 1fr) auto',
+          gridTemplateAreas: '"selectors selectors" "left right"',
+          rowGap: '0.25rem',
+          columnGap: '0.375rem',
+          alignItems: 'center',
+        },
+        '&[data-has-left="true"][data-has-selectors="true"]:not([data-has-right="true"])': {
+          display: 'grid',
+          gridTemplateColumns: 'minmax(0, 1fr)',
+          gridTemplateAreas: '"selectors" "left"',
+          rowGap: '0.25rem',
+          alignItems: 'center',
+        },
+      },
+    },
+    [compact]: {
+      selectors: {
+        '&:not([data-has-left="true"])[data-has-selectors="true"][data-has-right="true"]': {
+          flexWrap: 'wrap',
+          rowGap: '0.25rem',
+        },
+      },
+    },
+  },
 });
-
-// Below `compact` the mode labels compact cleanly; below `tight` non-essential badges step aside.
-const compact = `${toolbarContainer} (max-width: 28rem)`;
-const tight = `${toolbarContainer} (max-width: 20rem)`;
 
 export const metaLeft = style({
   display: 'flex',
   alignItems: 'center',
   gap: '0.125rem',
   minHeight: '1.625rem',
+  minWidth: 0,
   flexShrink: 0,
   color: vars.foregroundMuted,
+  '@container': {
+    [stacked]: {
+      selectors: {
+        [`${toolbar}[data-has-left="true"][data-has-selectors="true"] > &`]: {
+          gridArea: 'left',
+          flexShrink: 1,
+          flexWrap: 'wrap',
+        },
+      },
+    },
+    [tight]: {
+      flexShrink: 1,
+      flexWrap: 'wrap',
+    },
+  },
+});
+
+globalStyle(`${metaLeft} [data-composer-compact-label="true"]`, {
+  '@container': {
+    [tight]: { display: 'none' },
+  },
 });
 
 export const toolbarLeft = style({
@@ -355,13 +415,68 @@ export const toolbarLeft = style({
   marginLeft: 'auto',
   flex: '1 1 auto',
   '@container': {
-    [compact]: { gap: '0.25rem' },
-    [tight]: { gap: '0.125rem', overflow: 'hidden' },
+    [stacked]: {
+      selectors: {
+        [`${toolbar}[data-has-left="true"][data-has-selectors="true"] > &`]: {
+          gridArea: 'selectors',
+          justifyContent: 'flex-start',
+          marginLeft: 0,
+          width: '100%',
+          gap: '0.25rem',
+        },
+      },
+    },
+    [compact]: {
+      gap: '0.25rem',
+      selectors: {
+        [`${toolbar}:not([data-has-left="true"]) > &`]: {
+          marginLeft: 0,
+          justifyContent: 'flex-start',
+        },
+      },
+    },
+    [tight]: {
+      flexWrap: 'wrap',
+      rowGap: '0.25rem',
+      columnGap: '0.25rem',
+      justifyContent: 'flex-start',
+    },
   },
 });
 
 // Every selector in the meta bar may shrink; its label truncates cleanly if pane is very narrow.
 globalStyle(`${toolbarLeft} > *`, { minWidth: 0 });
+
+export const modeGroup = style({
+  display: 'inline-flex',
+  alignItems: 'center',
+  gap: '0.375rem',
+  minWidth: 0,
+  flex: '0 1 auto',
+  maxWidth: '100%',
+  '@container': {
+    [stacked]: {
+      selectors: {
+        [`${toolbar}[data-has-left="true"][data-has-selectors="true"] ${toolbarLeft} > &`]: {
+          marginLeft: 'auto',
+          gap: '0.25rem',
+        },
+      },
+    },
+    [compact]: {
+      gap: '0.25rem',
+    },
+    [tight]: {
+      flexWrap: 'wrap',
+      rowGap: '0.25rem',
+      selectors: {
+        [`${toolbar}[data-has-left="true"][data-has-selectors="true"] ${toolbarLeft} > &`]: {
+          marginLeft: 0,
+        },
+      },
+    },
+  },
+});
 
 /** Mode selector trigger (collaboration / permission): Claude-style clean inline meta trigger. */
 export const modeTrigger = style({
@@ -373,7 +488,7 @@ export const modeTrigger = style({
   background: 'transparent',
   color: vars.foreground,
   selectors: {
-    [`${toolbarLeft} > &`]: { flex: '0 1 auto', minWidth: 0, maxWidth: '100%' },
+    [`${modeGroup} > &`]: { flex: '0 1 auto', minWidth: 0, maxWidth: '100%' },
     '&:hover:not(:disabled)': {
       backgroundColor: 'color-mix(in srgb, currentColor 8%, transparent)',
     },
@@ -381,17 +496,11 @@ export const modeTrigger = style({
   '@container': {
     [compact]: {
       selectors: {
-        [`${toolbarLeft} > &`]: {
-          flexShrink: 1,
+        [`${modeGroup} > &`]: {
           gap: '0.125rem',
           paddingLeft: '0.25rem',
           paddingRight: '0.25rem',
         },
-      },
-    },
-    [tight]: {
-      selectors: {
-        [`${toolbarLeft} > &`]: { paddingLeft: '0.25rem', paddingRight: '0.25rem' },
       },
     },
   },
@@ -406,9 +515,20 @@ export const modeTriggerPill = style({
   backgroundColor: 'color-mix(in srgb, currentColor 9%, transparent)',
   color: vars.foregroundMuted,
   selectors: {
+    [`${modeGroup} > &`]: { flex: '0 0 auto', maxWidth: '100%' },
     '&:hover:not(:disabled)': {
       backgroundColor: 'color-mix(in srgb, currentColor 14%, transparent)',
       color: vars.foreground,
+    },
+  },
+  '@container': {
+    [compact]: {
+      selectors: {
+        [`${modeGroup} > &`]: {
+          paddingLeft: '0.4375rem',
+          paddingRight: '0.4375rem',
+        },
+      },
     },
   },
 });
@@ -423,7 +543,7 @@ export const modeTriggerQuiet = style({
 });
 
 // Hide trailing Select chevron inside Claude-style quiet/pill mode triggers for clean typography.
-globalStyle(`${toolbarLeft} > ${modeTrigger} > svg`, {
+globalStyle(`${modeGroup} > ${modeTrigger} > svg`, {
   display: 'none',
 });
 
@@ -472,6 +592,29 @@ export const toolbarRight = style({
   alignItems: 'center',
   gap: '0.125rem',
   flexShrink: 0,
+  selectors: {
+    [`${toolbar}:not([data-has-selectors="true"]) > &`]: {
+      marginLeft: 'auto',
+    },
+  },
+  '@container': {
+    [stacked]: {
+      selectors: {
+        [`${toolbar}[data-has-left="true"][data-has-selectors="true"] > &`]: {
+          gridArea: 'right',
+          justifySelf: 'end',
+          marginLeft: 0,
+        },
+      },
+    },
+    [compact]: {
+      selectors: {
+        [`${toolbar}:not([data-has-left="true"])[data-has-selectors="true"] > &`]: {
+          marginLeft: 'auto',
+        },
+      },
+    },
+  },
 });
 
 export const permissionModeTrigger = style({
@@ -500,7 +643,10 @@ export const mcpTrigger = style([
     outline: 'none',
     transition: 'color 140ms ease, background-color 140ms ease',
     '@container': {
-      [tight]: { display: 'none' },
+      [tight]: {
+        paddingLeft: '0.25rem',
+        paddingRight: '0.25rem',
+      },
     },
     selectors: {
       '&[data-failed]': { color: vars.surfaceDestructiveForeground },

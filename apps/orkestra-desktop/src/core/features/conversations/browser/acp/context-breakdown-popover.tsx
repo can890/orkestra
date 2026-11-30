@@ -73,6 +73,7 @@ export const ContextBreakdownPopover = observer(function ContextBreakdownPopover
             <Minimize2 className="size-3.5" aria-hidden="true" />
             {report.hasLiveUsage && (
               <span
+                data-composer-compact-label="true"
                 className={`text-[10.5px] tabular-nums ${
                   report.usedPercent >= 75 ? 'text-amber-400' : 'text-foreground-muted'
                 }`}

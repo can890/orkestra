@@ -7,6 +7,7 @@ export const triggerControl = style({
   display: 'inline-flex',
   height: '1.5rem',
   minWidth: 0,
+  maxWidth: '100%',
   alignItems: 'center',
   gap: '0.25rem',
   borderRadius: tokenVars.radiusMd,

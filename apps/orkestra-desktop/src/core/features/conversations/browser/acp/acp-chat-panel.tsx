@@ -2320,7 +2320,7 @@ const ComposerForStore = observer(function ComposerForStore({
             />
           }
           toolbarAccessory={
-            <div className="flex items-center gap-0.5">
+            <div className="contents">
               {onToggleMiniTerminal && (
                 <button
                   type="button"

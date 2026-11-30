@@ -997,15 +997,11 @@ export function ChatComposer({
     Boolean(agentOptions && agentOptions.length > 0) &&
     (modelItems.length === 0 || agentHandoff);
   const hasModelSelector = hasUnifiedProviderCatalog || modelItems.length > 0;
+  const hasModeControls = collaborationModeItems.length > 0 || permissionModeItems.length > 0;
+  const hasMetaSelectors = hasAgentSelector || hasModelSelector || hasModeControls;
   const hasContextRing = Boolean(contextUsage && contextUsage.size > 0);
-  const hasMetaBar =
-    hasMetaLeft ||
-    hasAgentSelector ||
-    hasModelSelector ||
-    collaborationModeItems.length > 0 ||
-    permissionModeItems.length > 0 ||
-    hasContextRing ||
-    Boolean(statusAccessory);
+  const hasMetaRight = hasContextRing || Boolean(statusAccessory);
+  const hasMetaBar = hasMetaLeft || hasMetaSelectors || hasMetaRight;
 
   return (
     <div className={cx(styles.composerRoot, composerThemeScope, className)}>
@@ -1286,132 +1282,147 @@ export function ChatComposer({
         </div>
       </div>
 
-      {/* Footer meta bar (kutunun altında): solda araçlar, sağda Claude tarzı model/kip/izin/halka */}
+      {/* Footer meta bar (kutunun altında): genişte tek satır, dar pano kartında iki düzenli satır */}
       {hasMetaBar && (
-        <div className={styles.toolbar} data-composer-meta-bar="true">
-          {hasMetaLeft && (
-            <div className={styles.metaLeft}>
-              {mcpServers.length > 0 && (
-                <Popover.Root>
-                  <Popover.Trigger
-                    className={styles.mcpTrigger}
-                    data-failed={mcpFailureCount > 0 ? '' : undefined}
-                    openOnHover
-                    aria-label={`${mcpServers.length} MCP sunucusu${mcpFailureCount ? `, ${mcpFailureCount} başlatma hatası` : ''}`}
-                  >
-                    <McpIcon size={12} />
-                    {mcpServers.length}
-                  </Popover.Trigger>
-                  <Popover.Content
-                    align="start"
-                    className={cx(styles.mcpPopoverContent, composerThemeScope)}
-                    aria-label="Oturumun MCP sunucuları"
-                    initialFocus={false}
-                  >
-                    <div className={styles.mcpList}>
-                      {mcpServers.map((server) => (
-                        <div
-                          key={`${server.transport}:${server.name}`}
-                          className={styles.mcpRow}
-                          data-failed={server.startupError ? '' : undefined}
-                        >
-                          <div className={styles.mcpNameGroup}>
-                            <span className={styles.mcpName}>{server.name}</span>
-                            {server.startupError && (
-                              <Tooltip.Root>
-                                <Tooltip.Trigger
-                                  render={<Button variant="ghost" size="xs" icon />}
-                                  aria-label={`${server.name} startup error`}
-                                >
-                                  <Info className={styles.mcpInfoIcon} aria-hidden="true" />
-                                </Tooltip.Trigger>
-                                <Tooltip.Content role="tooltip" side="right" align="start">
-                                  <span className={styles.mcpErrorText}>{server.startupError}</span>
-                                </Tooltip.Content>
-                              </Tooltip.Root>
+        <div className={styles.toolbarWrap}>
+          <div
+            className={styles.toolbar}
+            data-composer-meta-bar="true"
+            data-has-left={hasMetaLeft ? 'true' : undefined}
+            data-has-selectors={hasMetaSelectors ? 'true' : undefined}
+            data-has-right={hasMetaRight ? 'true' : undefined}
+          >
+            {hasMetaLeft && (
+              <div className={styles.metaLeft} data-composer-meta-left="true">
+                {mcpServers.length > 0 && (
+                  <Popover.Root>
+                    <Popover.Trigger
+                      className={styles.mcpTrigger}
+                      data-failed={mcpFailureCount > 0 ? '' : undefined}
+                      openOnHover
+                      aria-label={`${mcpServers.length} MCP sunucusu${mcpFailureCount ? `, ${mcpFailureCount} başlatma hatası` : ''}`}
+                    >
+                      <McpIcon size={12} />
+                      {mcpServers.length}
+                    </Popover.Trigger>
+                    <Popover.Content
+                      align="start"
+                      className={cx(styles.mcpPopoverContent, composerThemeScope)}
+                      aria-label="Oturumun MCP sunucuları"
+                      initialFocus={false}
+                    >
+                      <div className={styles.mcpList}>
+                        {mcpServers.map((server) => (
+                          <div
+                            key={`${server.transport}:${server.name}`}
+                            className={styles.mcpRow}
+                            data-failed={server.startupError ? '' : undefined}
+                          >
+                            <div className={styles.mcpNameGroup}>
+                              <span className={styles.mcpName}>{server.name}</span>
+                              {server.startupError && (
+                                <Tooltip.Root>
+                                  <Tooltip.Trigger
+                                    render={<Button variant="ghost" size="xs" icon />}
+                                    aria-label={`${server.name} startup error`}
+                                  >
+                                    <Info className={styles.mcpInfoIcon} aria-hidden="true" />
+                                  </Tooltip.Trigger>
+                                  <Tooltip.Content role="tooltip" side="right" align="start">
+                                    <span className={styles.mcpErrorText}>{server.startupError}</span>
+                                  </Tooltip.Content>
+                                </Tooltip.Root>
+                              )}
+                            </div>
+                            {server.transport && (
+                              <span
+                                className={styles.mcpBadge}
+                                data-failed={server.startupError ? '' : undefined}
+                              >
+                                {server.transport}
+                              </span>
                             )}
                           </div>
-                          {server.transport && (
-                            <span
-                              className={styles.mcpBadge}
-                              data-failed={server.startupError ? '' : undefined}
-                            >
-                              {server.transport}
-                            </span>
-                          )}
-                        </div>
-                      ))}
-                    </div>
-                  </Popover.Content>
-                </Popover.Root>
-              )}
-              {toolbarAccessory}
-            </div>
-          )}
+                        ))}
+                      </div>
+                    </Popover.Content>
+                  </Popover.Root>
+                )}
+                {toolbarAccessory}
+              </div>
+            )}
 
-          <div className={styles.toolbarLeft}>
-            {hasAgentSelector && agentOptions && (
-              <ComposerAgentSelector
-                options={agentOptions}
-                selectedId={selectedAgent}
-                onSelect={(id) => onAgentChange?.(id)}
-                locked={agentLocked && !agentHandoff}
-                handoff={agentHandoff}
-                disabled={disabled}
-              />
+            {hasMetaSelectors && (
+              <div className={styles.toolbarLeft} data-composer-meta-selectors="true">
+                {hasAgentSelector && agentOptions && (
+                  <ComposerAgentSelector
+                    options={agentOptions}
+                    selectedId={selectedAgent}
+                    onSelect={(id) => onAgentChange?.(id)}
+                    locked={agentLocked && !agentHandoff}
+                    handoff={agentHandoff}
+                    disabled={disabled}
+                  />
+                )}
+                {hasModelSelector && (
+                  <ModelEffortMenu
+                    models={modelItems}
+                    efforts={effortItems}
+                    selectedModel={selectedModel ?? null}
+                    selectedEffort={selectedEffort ?? null}
+                    onSelectModel={(id) => onModelChange?.(id)}
+                    onSelectEffort={(id) => onEffortChange?.(id)}
+                    onSelectModelAndEffort={onModelAndEffortChange}
+                    disabled={disabled}
+                    leadingIcon={!agentHandoff ? selectedAgentItem?.icon : undefined}
+                    triggerTitle={selectedAgentTitle}
+                    contentClassName={composerThemeScope}
+                    providers={providerCatalog ?? undefined}
+                    selectedProvider={selectedAgent ?? null}
+                    onSelectProviderModel={onProviderModelChange}
+                    footerHint={providerSwitchHint}
+                    rightPanelOverride={rightPanelOverride}
+                    collaborationModes={collaborationModeItems}
+                    selectedCollaborationMode={selectedCollaborationMode ?? null}
+                    onCollaborationModeChange={onCollaborationModeChange}
+                    permissionModes={permissionModeItems}
+                    selectedPermissionMode={selectedPermissionMode ?? null}
+                    onPermissionModeChange={onPermissionModeChange}
+                  />
+                )}
+                {hasModeControls && (
+                  <div className={styles.modeGroup} data-composer-mode-group="true">
+                    {collaborationModeItems.length > 0 && (
+                      <ComposerModeSelect
+                        items={collaborationModeItems}
+                        selectedId={selectedCollaborationMode}
+                        onChange={onCollaborationModeChange}
+                        disabled={disabled}
+                        isFirst={collaborationModeIsFirst}
+                        ariaLabel="Çalışma kipi"
+                        placeholder="Çalışma kipi…"
+                        variant="pill"
+                      />
+                    )}
+                    {permissionModeItems.length > 0 && (
+                      <ComposerModeSelect
+                        items={permissionModeItems}
+                        selectedId={selectedPermissionMode}
+                        onChange={onPermissionModeChange}
+                        disabled={disabled}
+                        isFirst={permissionModeIsFirst}
+                        ariaLabel="İzin kipi"
+                        placeholder="İzinler…"
+                        variant="quiet"
+                      />
+                    )}
+                  </div>
+                )}
+              </div>
             )}
-            {hasModelSelector && (
-              <ModelEffortMenu
-                models={modelItems}
-                efforts={effortItems}
-                selectedModel={selectedModel ?? null}
-                selectedEffort={selectedEffort ?? null}
-                onSelectModel={(id) => onModelChange?.(id)}
-                onSelectEffort={(id) => onEffortChange?.(id)}
-                onSelectModelAndEffort={onModelAndEffortChange}
-                disabled={disabled}
-                leadingIcon={!agentHandoff ? selectedAgentItem?.icon : undefined}
-                triggerTitle={selectedAgentTitle}
-                contentClassName={composerThemeScope}
-                providers={providerCatalog ?? undefined}
-                selectedProvider={selectedAgent ?? null}
-                onSelectProviderModel={onProviderModelChange}
-                footerHint={providerSwitchHint}
-                rightPanelOverride={rightPanelOverride}
-                collaborationModes={collaborationModeItems}
-                selectedCollaborationMode={selectedCollaborationMode ?? null}
-                onCollaborationModeChange={onCollaborationModeChange}
-                permissionModes={permissionModeItems}
-                selectedPermissionMode={selectedPermissionMode ?? null}
-                onPermissionModeChange={onPermissionModeChange}
-              />
-            )}
-            {collaborationModeItems.length > 0 && (
-              <ComposerModeSelect
-                items={collaborationModeItems}
-                selectedId={selectedCollaborationMode}
-                onChange={onCollaborationModeChange}
-                disabled={disabled}
-                isFirst={collaborationModeIsFirst}
-                ariaLabel="Çalışma kipi"
-                placeholder="Çalışma kipi…"
-                variant="pill"
-              />
-            )}
-            {permissionModeItems.length > 0 && (
-              <ComposerModeSelect
-                items={permissionModeItems}
-                selectedId={selectedPermissionMode}
-                onChange={onPermissionModeChange}
-                disabled={disabled}
-                isFirst={permissionModeIsFirst}
-                ariaLabel="İzin kipi"
-                placeholder="İzinler…"
-                variant="quiet"
-              />
-            )}
-            {(hasContextRing || statusAccessory) && (
-              <div className={styles.toolbarRight}>
+
+            {hasMetaRight && (
+              <div className={styles.toolbarRight} data-composer-meta-right="true">
                 {hasContextRing && contextUsage && (
                   <ContextUsageIndicator
                     usage={contextUsage}

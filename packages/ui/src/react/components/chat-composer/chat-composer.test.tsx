@@ -39,9 +39,45 @@ describe('ChatComposer', () => {
     ).toBeTruthy();
     expect(metaBar!.contains(stash)).toBe(true);
     expect(metaBar!.contains(usageRing)).toBe(true);
+    expect(metaBar!.getAttribute('data-has-left')).toBe('true');
+    expect(metaBar!.getAttribute('data-has-right')).toBe('true');
+    expect(metaBar!.getAttribute('data-has-selectors')).toBeNull();
     expect(
       stash.compareDocumentPosition(usageRing) & Node.DOCUMENT_POSITION_FOLLOWING
     ).toBeTruthy();
+  });
+
+  it('exposes left, selector and right footer sections with mode group for responsive narrow layouts', () => {
+    const { container } = render(
+      <ChatComposer
+        onSubmit={() => {}}
+        mcpServers={[{ name: 'filesystem', transport: 'stdio' }]}
+        toolbarAccessory={<button type="button">Araç</button>}
+        modelOptions={{ 'gemini-4': { name: 'Gemini 4' } }}
+        selectedModel="gemini-4"
+        onModelChange={() => {}}
+        collaborationModeOptions={{ default: { name: 'Standart' } }}
+        selectedCollaborationMode="default"
+        onCollaborationModeChange={() => {}}
+        permissionModeOptions={{ auto: { name: 'Otomatik onay' } }}
+        selectedPermissionMode="auto"
+        onPermissionModeChange={() => {}}
+        statusAccessory={<button type="button">Limit</button>}
+      />
+    );
+
+    const metaBar = container.querySelector('[data-composer-meta-bar="true"]')!;
+    const left = container.querySelector('[data-composer-meta-left="true"]')!;
+    const selectors = container.querySelector('[data-composer-meta-selectors="true"]')!;
+    const modeGroup = container.querySelector('[data-composer-mode-group="true"]')!;
+    const right = container.querySelector('[data-composer-meta-right="true"]')!;
+
+    expect(metaBar.getAttribute('data-has-left')).toBe('true');
+    expect(metaBar.getAttribute('data-has-selectors')).toBe('true');
+    expect(metaBar.getAttribute('data-has-right')).toBe('true');
+    expect(selectors.contains(modeGroup)).toBe(true);
+    expect(left.compareDocumentPosition(selectors) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(selectors.compareDocumentPosition(right) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   });
 
   it('shows startup failures on the MCP trigger and affected server, including while disabled', async () => {
