@@ -160,6 +160,75 @@ describe('AppService.openPath', () => {
   });
 });
 
+describe('AppService.showPathInFolder', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it('reveals a local file in the OS file manager via showItemInFolder', async () => {
+    const directory = await mkdtemp(path.join(os.tmpdir(), 'orkestra-reveal-file-'));
+    const filePath = path.join(directory, 'Kombina.apk');
+    try {
+      await writeFile(filePath, 'apk-bytes');
+
+      const revealed = await appService.showPathInFolder(hostFileRefFromNativePath(filePath));
+
+      expect(revealed).toBe(true);
+      expect(mocks.showItemInFolder).toHaveBeenCalledWith(await realpath(filePath));
+      expect(mocks.openPath).not.toHaveBeenCalled();
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  it('opens a local directory directly via shell.openPath', async () => {
+    const directory = await mkdtemp(path.join(os.tmpdir(), 'orkestra-reveal-dir-'));
+    try {
+      mocks.openPath.mockResolvedValue('');
+
+      const revealed = await appService.showPathInFolder(hostFileRefFromNativePath(directory));
+
+      expect(revealed).toBe(true);
+      expect(mocks.openPath).toHaveBeenCalledWith(await realpath(directory));
+      expect(mocks.showItemInFolder).not.toHaveBeenCalled();
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  it('returns false without opening Finder when onlyIfDirectory is set for a regular file or missing path', async () => {
+    const directory = await mkdtemp(path.join(os.tmpdir(), 'orkestra-reveal-only-dir-'));
+    const filePath = path.join(directory, 'README');
+    try {
+      await writeFile(filePath, 'hello');
+
+      expect(
+        await appService.showPathInFolder(hostFileRefFromNativePath(filePath), {
+          onlyIfDirectory: true,
+        })
+      ).toBe(false);
+      expect(
+        await appService.showPathInFolder(
+          hostFileRefFromNativePath(path.join(directory, 'missing')),
+          { onlyIfDirectory: true }
+        )
+      ).toBe(false);
+      expect(mocks.showItemInFolder).not.toHaveBeenCalled();
+      expect(mocks.openPath).not.toHaveBeenCalled();
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  it('rejects a remote (SSH) file identity before touching the local OS', async () => {
+    await expect(
+      appService.showPathInFolder(hostFileRefFromNativePath('/home/dev/Kombina.apk', 'ssh-1'))
+    ).rejects.toThrow('only available for local files');
+    expect(mocks.showItemInFolder).not.toHaveBeenCalled();
+    expect(mocks.openPath).not.toHaveBeenCalled();
+  });
+});
+
 describe('AppService.showWorkspaceItemInFolder', () => {
   const workspaceRoot = hostPathFromNative('/workspace');
 

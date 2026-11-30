@@ -3,7 +3,11 @@ import { FileQuestion, FileX, FileX2, ShieldAlert } from 'lucide-react';
 import type { LucideIcon } from 'lucide-react';
 import { observer } from 'mobx-react-lite';
 import type { FileTabResource } from '@core/features/editor/api/browser/task-editor/stores/file-tab-resource';
-import { openWithOS } from '@core/features/workbench/api/browser/open-with-os';
+import {
+  getRevealInFolderLabel,
+  openWithOS,
+  revealInOS,
+} from '@core/features/workbench/api/browser/open-with-os';
 
 /**
  * Placeholder for a file tab whose OpenFileStore entry is not ready: the
@@ -45,6 +49,9 @@ export const FileStatusPlaceholder = observer(function FileStatusPlaceholder({
   const openInDefaultApp = () => {
     if (resource.ref) void openWithOS(resource.ref);
   };
+  const showInFolder = () => {
+    if (resource.ref) void revealInOS(resource.ref);
+  };
   const retry = () => resource.retryLoad();
 
   switch (status.code) {
@@ -71,9 +78,14 @@ export const FileStatusPlaceholder = observer(function FileStatusPlaceholder({
             message="File too large to display in the editor"
           />
           {resource.ref?.host.type === 'local' && (
-            <Button variant="secondary" size="sm" onClick={openInDefaultApp}>
-              Open in default app
-            </Button>
+            <div className="flex items-center gap-2">
+              <Button variant="secondary" size="sm" onClick={showInFolder}>
+                {getRevealInFolderLabel()}
+              </Button>
+              <Button variant="secondary" size="sm" onClick={openInDefaultApp}>
+                Open in default app
+              </Button>
+            </div>
           )}
         </Shell>
       );
@@ -82,9 +94,14 @@ export const FileStatusPlaceholder = observer(function FileStatusPlaceholder({
         <Shell>
           <Notice icon={FileQuestion} fileName={fileName} message="Binary file — no preview" />
           {resource.ref?.host.type === 'local' && (
-            <Button variant="secondary" size="sm" onClick={openInDefaultApp}>
-              Open in default app
-            </Button>
+            <div className="flex items-center gap-2">
+              <Button variant="secondary" size="sm" onClick={showInFolder}>
+                {getRevealInFolderLabel()}
+              </Button>
+              <Button variant="secondary" size="sm" onClick={openInDefaultApp}>
+                Open in default app
+              </Button>
+            </div>
           )}
         </Shell>
       );

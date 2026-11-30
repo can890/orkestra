@@ -1,14 +1,18 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { hostFileRefFromNativePath } from '@core/primitives/desktop-runtime/api';
-import { openWithOS } from './open-with-os';
+import { openWithOS, revealDirectoryInOS, revealInOS } from './open-with-os';
 
 const mocks = vi.hoisted(() => ({
   openPath: vi.fn(),
+  showPathInFolder: vi.fn(),
   toastError: vi.fn(),
 }));
 
 vi.mock('@core/primitives/desktop-host/browser/host-client', () => ({
-  getHostClient: async () => ({ openPath: mocks.openPath }),
+  getHostClient: async () => ({
+    openPath: mocks.openPath,
+    showPathInFolder: mocks.showPathInFolder,
+  }),
 }));
 
 vi.mock('@orkestra/ui/react/primitives', () => ({
@@ -54,6 +58,41 @@ describe('openWithOS', () => {
     await openWithOS(ref);
 
     expect(mocks.openPath).toHaveBeenCalledWith({ ref });
+    expect(mocks.toastError).not.toHaveBeenCalled();
+  });
+});
+
+describe('revealInOS & revealDirectoryInOS', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mocks.showPathInFolder.mockResolvedValue({ success: true, revealed: true });
+  });
+
+  it('reveals a local file via showPathInFolder', async () => {
+    const ref = hostFileRefFromNativePath('/Users/selim/Developer/Kombina/Kombina.apk');
+    const revealed = await revealInOS(ref);
+
+    expect(revealed).toBe(true);
+    expect(mocks.showPathInFolder).toHaveBeenCalledWith({ ref });
+    expect(mocks.toastError).not.toHaveBeenCalled();
+  });
+
+  it('never sends a remote file to local Finder', async () => {
+    const revealed = await revealInOS(hostFileRefFromNativePath('/home/dev/Kombina.apk', 'ssh-1'));
+
+    expect(revealed).toBe(false);
+    expect(mocks.showPathInFolder).not.toHaveBeenCalled();
+    expect(mocks.toastError).toHaveBeenCalled();
+  });
+
+  it('checks local directories silently without toasting for non-directories', async () => {
+    const ref = hostFileRefFromNativePath('/Users/selim/Developer/Kombina/README');
+    mocks.showPathInFolder.mockResolvedValueOnce({ success: true, revealed: false });
+
+    const revealed = await revealDirectoryInOS(ref);
+
+    expect(revealed).toBe(false);
+    expect(mocks.showPathInFolder).toHaveBeenCalledWith({ ref, onlyIfDirectory: true });
     expect(mocks.toastError).not.toHaveBeenCalled();
   });
 });

@@ -20,6 +20,16 @@ export const OFFICE_EXTS = new Set(['docx', 'xlsx', 'pptx']);
  * attempting to load into Monaco.
  */
 export const BINARY_EXTS = new Set([
+  'apk',
+  'aab',
+  'ipa',
+  'xapk',
+  'apks',
+  'app',
+  'appimage',
+  'deb',
+  'rpm',
+  'msi',
   'exe',
   'dll',
   'so',
@@ -28,14 +38,28 @@ export const BINARY_EXTS = new Set([
   'zip',
   'tar',
   'gz',
+  'tgz',
   'bz2',
+  'xz',
+  'zst',
+  'lz4',
+  'cab',
   '7z',
   'rar',
   'db',
   'sqlite',
   'sqlite3',
+  'parquet',
   'class',
   'jar',
+  'war',
+  'ear',
+  'aar',
+  'whl',
+  'vsix',
+  'crx',
+  'xpi',
+  'nupkg',
   'pyc',
   'o',
   'a',
@@ -53,6 +77,35 @@ export const BINARY_EXTS = new Set([
   'webm',
   'mov',
   'avi',
+  'mkv',
+  'm4v',
+  'm4a',
+  'aac',
+  'flac',
+  'wmv',
+  'flv',
+  'psd',
+  'ai',
+  'sketch',
+  'fig',
+  'blend',
+  'glb',
+  'gltf',
+  'fbx',
+  'stl',
+  'heic',
+  'heif',
+  'epub',
+  'mobi',
+  'onnx',
+  'safetensors',
+  'gguf',
+  'pt',
+  'pth',
+  'p12',
+  'pfx',
+  'jks',
+  'keystore',
 ]);
 
 /**
@@ -61,7 +114,9 @@ export const BINARY_EXTS = new Set([
  * and checking the `truncated` flag from the FS layer.
  */
 export function getFileKind(filePath: string): Exclude<ManagedFileKind, 'too-large'> {
-  const ext = filePath.split('.').pop()?.toLowerCase() ?? '';
+  const base = filePath.split(/[\\/]/).pop() ?? '';
+  const dot = base.lastIndexOf('.');
+  const ext = dot > 0 ? base.slice(dot + 1).toLowerCase() : '';
   if (RASTER_EXTS.has(ext)) return 'image';
   if (ext === 'svg') return 'svg';
   if (ext === 'csv') return 'csv';

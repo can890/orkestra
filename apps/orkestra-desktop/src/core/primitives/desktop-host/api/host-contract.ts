@@ -67,6 +67,7 @@ export type DesktopHostEvent =
     };
 
 type ActionResult = { success: boolean; error?: string };
+type RevealPathResult = { success: true; revealed: boolean } | { success: false; error: string };
 type RequiredPathResult = { success: true; path: string } | { success: false; error: string };
 type NullablePathResult =
   | { success: true; path: string | null }
@@ -85,6 +86,13 @@ export const desktopHostContract = defineContract({
   openPath: procedure({
     input: z.object({ ref: hostFileRefSchema }),
     output: z.custom<ActionResult>(),
+  }),
+  showPathInFolder: procedure({
+    input: z.object({
+      ref: hostFileRefSchema,
+      onlyIfDirectory: z.boolean().optional(),
+    }),
+    output: z.custom<RevealPathResult>(),
   }),
   showWorkspaceItemInFolder: procedure({
     input: z.object({ workspaceId: z.string(), relativePath: z.string() }),

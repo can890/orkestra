@@ -28,4 +28,13 @@ describe('fileKind', () => {
       expect(isBinaryForDiff(file)).toBe(true);
     }
   });
+
+  it('classifies mobile/desktop packages and archives as binary without misclassifying extensionless names', () => {
+    for (const file of ['Kombina.apk', 'app.aab', 'app.ipa', 'Sovra.dmg', 'archive.zip']) {
+      expect(getFileKind(file)).toBe('binary');
+    }
+    expect(getFileKind('bin')).toBe('text');
+    expect(getFileKind('/repo/lib')).toBe('text');
+    expect(getFileKind('/repo/README')).toBe('text');
+  });
 });

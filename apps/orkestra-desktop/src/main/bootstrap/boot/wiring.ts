@@ -106,6 +106,7 @@ export function createDesktopWireOptions(
     hostOperations: {
       openExternal: ({ url }) => appOperations.openExternal(url),
       openPath: ({ ref }) => appOperations.openPath(ref),
+      showPathInFolder: (input) => appOperations.showPathInFolder(input),
       showWorkspaceItemInFolder: (input) => appOperations.showWorkspaceItemInFolder(input),
       clipboardWriteText: ({ text }) => appOperations.clipboardWriteText(text),
       persistDroppedBlob: (input) => appOperations.persistDroppedBlob(input),

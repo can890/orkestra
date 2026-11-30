@@ -69,6 +69,19 @@ export const appOperations = {
       return { success: false, error: error instanceof Error ? error.message : String(error) };
     }
   },
+  showPathInFolder: async (args: { ref: HostFileRef; onlyIfDirectory?: boolean }) => {
+    try {
+      const revealed = await appService.showPathInFolder(args.ref, {
+        onlyIfDirectory: args.onlyIfDirectory,
+      });
+      return { success: true as const, revealed };
+    } catch (error) {
+      return {
+        success: false as const,
+        error: error instanceof Error ? error.message : String(error),
+      };
+    }
+  },
   showWorkspaceItemInFolder: async (args: { workspaceId: string; relativePath: string }) => {
     const result = await appService.showWorkspaceItemInFolder(args);
     if (result.success) return { success: true };

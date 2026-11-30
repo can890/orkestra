@@ -12,6 +12,7 @@ const mocks = vi.hoisted(() => ({
   getWorkspace: vi.fn(),
   openFile: vi.fn(),
   openPath: vi.fn(),
+  showPathInFolder: vi.fn(),
   requestSelection: vi.fn(),
 }));
 
@@ -33,7 +34,10 @@ vi.mock('@core/features/workspaces/api/browser/stores/workspace-registry', () =>
 }));
 
 vi.mock('@core/primitives/desktop-host/browser/host-client', () => ({
-  getHostClient: async () => ({ openPath: mocks.openPath }),
+  getHostClient: async () => ({
+    openPath: mocks.openPath,
+    showPathInFolder: mocks.showPathInFolder,
+  }),
 }));
 
 async function flushMicrotasks() {
@@ -57,6 +61,7 @@ describe('task file opening', () => {
     });
     mocks.openFile.mockReturnValue(true);
     mocks.openPath.mockResolvedValue({ success: true, data: undefined });
+    mocks.showPathInFolder.mockResolvedValue({ success: true, revealed: true });
   });
 
   it('resolves a task-relative path and opens it through the openFile seam with reveal', async () => {
@@ -160,6 +165,68 @@ describe('task file opening', () => {
 
     expect(mocks.openFile).not.toHaveBeenCalled();
     expect(mocks.openPath).not.toHaveBeenCalled();
+  });
+
+  it('reveals local binary deliverables like APK directly in the OS file manager instead of the editor', async () => {
+    await openFileInAdjacentPane(
+      'project-1',
+      'task-1',
+      '/Users/selim/Developer/Kombina/Kombina.apk'
+    );
+
+    expect(mocks.showPathInFolder).toHaveBeenCalledWith({
+      ref: hostFileRefFromNativePath('/Users/selim/Developer/Kombina/Kombina.apk'),
+    });
+    expect(mocks.openFile).not.toHaveBeenCalled();
+    expect(mocks.openPath).not.toHaveBeenCalled();
+  });
+
+  it('keeps remote (SSH) binary files inside the in-app editor instead of local Finder', async () => {
+    mocks.getWorkspace.mockReturnValue({
+      workspaceId: 'workspace-1',
+      path: '/home/selim/Kombina',
+      sshConnectionId: 'ssh-1',
+    });
+
+    await openFileInAdjacentPane('project-1', 'task-1', '/home/selim/Kombina/Kombina.apk');
+
+    expect(mocks.showPathInFolder).not.toHaveBeenCalled();
+    expect(mocks.openFile).toHaveBeenCalledWith(
+      hostFileRefFromNativePath('/home/selim/Kombina/Kombina.apk', 'ssh-1'),
+      {
+        context: { projectId: 'project-1', taskId: 'task-1' },
+        target: 'right',
+        reveal: true,
+      }
+    );
+  });
+
+  it('opens local trailing-slash directories directly in the OS file manager', async () => {
+    await openFileInAdjacentPane('project-1', 'task-1', '/Users/selim/Developer/Kombina/');
+
+    expect(mocks.showPathInFolder).toHaveBeenCalledWith({
+      ref: hostFileRefFromNativePath('/Users/selim/Developer/Kombina'),
+    });
+    expect(mocks.openFile).not.toHaveBeenCalled();
+  });
+
+  it('opens extensionless local directories in the OS file manager, and falls back to editor for regular files', async () => {
+    mocks.showPathInFolder.mockResolvedValueOnce({ success: true, revealed: true });
+    await openFileInAdjacentPane('project-1', 'task-1', '/Users/selim/Developer/Kombina');
+
+    expect(mocks.showPathInFolder).toHaveBeenCalledWith({
+      ref: hostFileRefFromNativePath('/Users/selim/Developer/Kombina'),
+      onlyIfDirectory: true,
+    });
+    expect(mocks.openFile).not.toHaveBeenCalled();
+
+    mocks.showPathInFolder.mockResolvedValueOnce({ success: true, revealed: false });
+    await openFileInAdjacentPane('project-1', 'task-1', '/repo/README');
+
+    expect(mocks.openFile).toHaveBeenCalledWith(
+      hostFileRefFromNativePath('/repo/README'),
+      expect.anything()
+    );
   });
 });
 

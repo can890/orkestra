@@ -1,11 +1,16 @@
 import type { HostFileRef } from '@orkestra/core/primitives/path/api';
+import { getFileKind } from '@core/features/editor/api/browser/renderers/fileKind';
 import type { FileTabResource } from '@core/features/editor/api/browser/task-editor/stores/file-tab-resource';
 import {
   asProvisioned,
   getTaskStore,
 } from '@core/features/tasks/api/browser/task-state/task-selectors';
 import { openFile } from '@core/features/workbench/api/browser/open-file';
-import { openWithOS } from '@core/features/workbench/api/browser/open-with-os';
+import {
+  openWithOS,
+  revealDirectoryInOS,
+  revealInOS,
+} from '@core/features/workbench/api/browser/open-with-os';
 import { getTaskComposition } from '@core/features/workbench/api/browser/task-composition-selectors';
 import { workspaceRegistry } from '@core/features/workspaces/api/browser/stores/workspace-registry';
 import {
@@ -37,12 +42,29 @@ function resolveTaskFileRef(
   }
 }
 
+function isExplicitDirectoryPath(filePath: string): boolean {
+  const trimmed = filePath.trim();
+  return trimmed.length > 1 && (trimmed.endsWith('/') || trimmed.endsWith('\\'));
+}
+
+function hasNoFileExtension(filePath: string): boolean {
+  const trimmed = filePath.trim().replace(/[\\/]+$/, '');
+  const base = trimmed.split(/[\\/]/).pop() ?? '';
+  if (!base || base === '.' || base === '..') return true;
+  return base.lastIndexOf('.') <= 0;
+}
+
 /**
  * Thin adapter over the {@link openFile} seam for callers that carry task ids
  * and possibly-relative paths (chat links, command palette). Pure resolution +
  * open: no existence precheck — a link to a missing file opens a tab showing
  * the store's not-found placeholder, which auto-recovers once the file is
  * created.
+ *
+ * Local binary deliverables (e.g. `.apk`, `.dmg`, `.zip`) and local directories
+ * cannot be edited in the code pane; on the local machine they reveal directly
+ * in the OS file manager (Finder / Explorer). Remote (SSH) workspaces keep the
+ * in-app editor flow because local Finder cannot reach remote paths.
  */
 export async function openFileInTaskEditor(
   projectId: string,
@@ -58,6 +80,16 @@ export async function openFileInTaskEditor(
   if (ref === null) {
     log.warn('[openFileInTaskEditor] Unresolvable file path:', filePath);
     return;
+  }
+
+  if (ref.host.type === 'local' && options.line === undefined) {
+    if (getFileKind(filePath) === 'binary' || isExplicitDirectoryPath(filePath)) {
+      await revealInOS(ref);
+      return;
+    }
+    if (hasNoFileExtension(filePath) && (await revealDirectoryInOS(ref))) {
+      return;
+    }
   }
 
   const opened = openFile(ref, {

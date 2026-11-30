@@ -219,6 +219,33 @@ class AppService implements Disposable {
     if (errorMessage) throw new Error(errorMessage);
   }
 
+  async showPathInFolder(
+    ref: HostFileRef,
+    options?: { onlyIfDirectory?: boolean }
+  ): Promise<boolean> {
+    if (ref.host.type !== 'local') {
+      throw new Error('Show in file manager is only available for local files');
+    }
+    const nativePath = nativePathFromHost(ref.path);
+    let realPath: string;
+    let info: Awaited<ReturnType<typeof stat>>;
+    try {
+      realPath = await realpath(nativePath);
+      info = await stat(realPath);
+    } catch (error) {
+      if (options?.onlyIfDirectory) return false;
+      throw error;
+    }
+    if (info.isDirectory()) {
+      const errorMessage = await shell.openPath(realPath);
+      if (errorMessage) throw new Error(errorMessage);
+      return true;
+    }
+    if (options?.onlyIfDirectory) return false;
+    shell.showItemInFolder(realPath);
+    return true;
+  }
+
   async showWorkspaceItemInFolder(args: {
     workspaceId: string;
     relativePath: string;
