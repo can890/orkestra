@@ -1,6 +1,8 @@
 import { ContextMenu, Tooltip } from '@orkestra/ui/react/primitives';
 import {
+  Check,
   ChevronRight,
+  Copy,
   FolderClosed,
   FolderInput,
   FolderOpen,
@@ -12,7 +14,7 @@ import {
   TriangleAlert,
 } from 'lucide-react';
 import { observer } from 'mobx-react-lite';
-import React, { useCallback, useEffect } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { ConnectionStatusDot } from '@core/features/machines/contributions/browser/connection-status-dot';
 import {
   isUnregisteredProject,
@@ -40,6 +42,11 @@ import {
 } from '@core/primitives/navigation/browser/navigation-hooks';
 import { cn } from '@core/primitives/styling/browser/cn';
 import {
+  copyProjectPath,
+  getOpenProjectFolderLabel,
+  openLocalProjectFolder,
+} from './project-path-action';
+import {
   SidebarItemMiniButton,
   SidebarMenuAction,
   SidebarMenuButton,
@@ -64,8 +71,33 @@ export const SidebarProjectItem = observer(function SidebarProjectItem({
   const openCreateTaskModal = useOpenModal('taskModal');
   const confirmDeleteProject = useConfirmDeleteProject();
   const openRenameProject = useOpenModal('renameProjectModal');
+  const [copiedPath, setCopiedPath] = useState(false);
+  const copiedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const project = getProjectStore(projectId);
+
+  useEffect(
+    () => () => {
+      if (copiedTimerRef.current !== null) {
+        clearTimeout(copiedTimerRef.current);
+        copiedTimerRef.current = null;
+      }
+    },
+    []
+  );
+
+  const handleCopyProjectPath = useCallback(async (targetPath: string) => {
+    const ok = await copyProjectPath(targetPath);
+    if (!ok) return;
+    setCopiedPath(true);
+    if (copiedTimerRef.current !== null) {
+      clearTimeout(copiedTimerRef.current);
+    }
+    copiedTimerRef.current = setTimeout(() => {
+      setCopiedPath(false);
+      copiedTimerRef.current = null;
+    }, 1800);
+  }, []);
 
   const prefetchRepository = useCallback(() => {
     const repo = getGitRepositoryStore(projectId);
@@ -106,6 +138,9 @@ export const SidebarProjectItem = observer(function SidebarProjectItem({
       : 'connected';
   const ProjectIcon = isSshProject ? FolderInput : isExpanded ? FolderOpen : FolderClosed;
   const projectLabel = project.name ?? 'project';
+  const projectPath = project.data?.path?.trim() || null;
+  const isPathActionDisabled = project.state === 'unregistered' || !projectPath;
+  const openFolderLabel = getOpenProjectFolderLabel();
   const createAvailability = taskHostActionAvailability(projectId);
   const createDisabledReason =
     createAvailability.kind === 'disabled'
@@ -194,41 +229,96 @@ export const SidebarProjectItem = observer(function SidebarProjectItem({
               )}
             </SidebarMenuAction>
           </div>
-          <Tooltip.Root>
-            <Tooltip.Trigger
-              className="h-6"
-              render={
-                <SidebarItemMiniButton
-                  type="button"
-                  aria-label={
-                    createDisabledReason
-                      ? `${projectLabel} altında yeni sohbet. ${createDisabledReason}`
-                      : `${projectLabel} altında yeni sohbet`
-                  }
-                  className={
-                    'opacity-55 transition-opacity duration-150 hover:opacity-100 group-hover/row:opacity-100'
-                  }
-                  onPointerEnter={() => prefetchRepository()}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    getSidebarStore().expandProject(projectId);
-                    void quickCreateTask({ projectId, navigate });
-                  }}
-                  disabled={project.state === 'unregistered' || !!createDisabledReason}
-                >
-                  <Plus className="h-4 w-4" />
-                </SidebarItemMiniButton>
-              }
-            />
-            <Tooltip.Content>
-              {createDisabledReason ?? (
-                <>
-                  Yeni sohbet
-                  <BoundShortcut command="app.newTask" variant="keycaps" />
-                </>
-              )}
-            </Tooltip.Content>
-          </Tooltip.Root>
+          <div className="flex shrink-0 items-center gap-0.5">
+            <Tooltip.Root>
+              <Tooltip.Trigger
+                className="h-6"
+                render={
+                  <SidebarItemMiniButton
+                    type="button"
+                    aria-label={
+                      isSshProject
+                        ? `${projectLabel} dosya yolunu kopyala`
+                        : `${projectLabel} klasörünü aç`
+                    }
+                    className={cn(
+                      'opacity-55 transition-opacity duration-150 hover:opacity-100 group-hover/row:opacity-100',
+                      copiedPath && 'opacity-100'
+                    )}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      if (!projectPath) return;
+                      if (isSshProject) {
+                        void handleCopyProjectPath(projectPath);
+                      } else {
+                        void openLocalProjectFolder(projectPath);
+                      }
+                    }}
+                    disabled={isPathActionDisabled}
+                  >
+                    {isSshProject ? (
+                      copiedPath ? (
+                        <Check className="h-3.5 w-3.5 text-foreground-success" />
+                      ) : (
+                        <Copy className="h-3.5 w-3.5" />
+                      )
+                    ) : (
+                      <FolderOpen className="h-3.5 w-3.5" />
+                    )}
+                  </SidebarItemMiniButton>
+                }
+              />
+              <Tooltip.Content>
+                <div className="flex max-w-72 flex-col gap-0.5">
+                  <span>
+                    {isSshProject
+                      ? copiedPath
+                        ? 'Dosya yolu kopyalandı'
+                        : 'Dosya yolunu kopyala'
+                      : openFolderLabel}
+                  </span>
+                  {projectPath && (
+                    <span className="truncate font-mono text-[11px] opacity-70">{projectPath}</span>
+                  )}
+                </div>
+              </Tooltip.Content>
+            </Tooltip.Root>
+            <Tooltip.Root>
+              <Tooltip.Trigger
+                className="h-6"
+                render={
+                  <SidebarItemMiniButton
+                    type="button"
+                    aria-label={
+                      createDisabledReason
+                        ? `${projectLabel} altında yeni sohbet. ${createDisabledReason}`
+                        : `${projectLabel} altında yeni sohbet`
+                    }
+                    className={
+                      'opacity-55 transition-opacity duration-150 group-hover/row:opacity-100 hover:opacity-100'
+                    }
+                    onPointerEnter={() => prefetchRepository()}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      getSidebarStore().expandProject(projectId);
+                      void quickCreateTask({ projectId, navigate });
+                    }}
+                    disabled={project.state === 'unregistered' || !!createDisabledReason}
+                  >
+                    <Plus className="h-4 w-4" />
+                  </SidebarItemMiniButton>
+                }
+              />
+              <Tooltip.Content>
+                {createDisabledReason ?? (
+                  <>
+                    Yeni sohbet
+                    <BoundShortcut command="app.newTask" variant="keycaps" />
+                  </>
+                )}
+              </Tooltip.Content>
+            </Tooltip.Root>
+          </div>
         </SidebarMenuRow>
       </ContextMenu.Trigger>
       <ContextMenu.Content>
@@ -250,6 +340,27 @@ export const SidebarProjectItem = observer(function SidebarProjectItem({
         >
           <SlidersHorizontal className="size-4" />
           Seçeneklerle Görev Oluştur…
+        </ContextMenu.Item>
+        <ContextMenu.Separator />
+        {!isSshProject && (
+          <ContextMenu.Item
+            disabled={isPathActionDisabled}
+            onClick={() => {
+              if (projectPath) void openLocalProjectFolder(projectPath);
+            }}
+          >
+            <FolderOpen className="size-4" />
+            {openFolderLabel}
+          </ContextMenu.Item>
+        )}
+        <ContextMenu.Item
+          disabled={isPathActionDisabled}
+          onClick={() => {
+            if (projectPath) void handleCopyProjectPath(projectPath);
+          }}
+        >
+          <Copy className="size-4" />
+          Dosya Yolunu Kopyala
         </ContextMenu.Item>
         <ContextMenu.Separator />
         <ContextMenu.Item
