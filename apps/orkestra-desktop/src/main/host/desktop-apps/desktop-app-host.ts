@@ -10,7 +10,7 @@ import {
   Menu,
   nativeImage,
   Notification,
-  protocol,
+  session,
   shell,
   Tray,
 } from 'electron';
@@ -86,52 +86,60 @@ export class ElectronDesktopAppsHost implements DesktopAppsHostAdapter {
   private readonly trays = new Map<string, Tray>();
   private readonly shortcuts = new Map<string, Set<string>>();
   private readonly forceClosing = new Set<string>();
-  private protocolInstalled = false;
+  private readonly protocolSessions = new WeakSet<Electron.Session>();
   private ipcInstalled = false;
 
   attachService(service: DesktopAppsService): void {
     this.service = service;
-    this.ensureProtocol();
+    this.ensureProtocolForSession(session.defaultSession);
     this.ensureIpc();
   }
 
-  private ensureProtocol(): void {
-    if (this.protocolInstalled) return;
-    this.protocolInstalled = true;
-    protocol.handle(DESKTOP_APP_SCHEME, async (request) => {
-      try {
-        const url = new URL(request.url);
-        const appId = decodeURIComponent(url.hostname || '').trim();
-        if (!appId || !this.service) {
-          return new Response('Uygulama bulunamadı.', {
-            status: 404,
-            headers: { 'content-type': 'text/plain; charset=utf-8' },
-          });
-        }
-        const rendered = await this.service.renderAppDocument(appId);
-        if (!rendered) {
-          return new Response('Uygulama bulunamadı.', {
-            status: 404,
-            headers: { 'content-type': 'text/plain; charset=utf-8' },
-          });
-        }
-        return new Response(rendered.html, {
-          status: 200,
-          headers: {
-            'content-type': 'text/html; charset=utf-8',
-            'cache-control': 'no-store',
-          },
-        });
-      } catch (error) {
-        log.warn('desktop-app protocol error', {
-          error: error instanceof Error ? error.message : String(error),
-        });
-        return new Response('Uygulama yüklenemedi.', {
-          status: 500,
+  private async handleProtocolRequest(request: Request): Promise<Response> {
+    try {
+      const url = new URL(request.url);
+      const appId = decodeURIComponent(url.hostname || '').trim();
+      if (!appId || !this.service) {
+        return new Response('Uygulama bulunamadı.', {
+          status: 404,
           headers: { 'content-type': 'text/plain; charset=utf-8' },
         });
       }
-    });
+      const rendered = await this.service.renderAppDocument(appId);
+      if (!rendered) {
+        return new Response('Uygulama bulunamadı.', {
+          status: 404,
+          headers: { 'content-type': 'text/plain; charset=utf-8' },
+        });
+      }
+      return new Response(rendered.html, {
+        status: 200,
+        headers: {
+          'content-type': 'text/html; charset=utf-8',
+          'cache-control': 'no-store',
+        },
+      });
+    } catch (error) {
+      log.warn('desktop-app protocol error', {
+        error: error instanceof Error ? error.message : String(error),
+      });
+      return new Response('Uygulama yüklenemedi.', {
+        status: 500,
+        headers: { 'content-type': 'text/plain; charset=utf-8' },
+      });
+    }
+  }
+
+  private ensureProtocolForSession(targetSession: Electron.Session): void {
+    if (this.protocolSessions.has(targetSession)) return;
+    this.protocolSessions.add(targetSession);
+    // Electron'da özel partition oturumları `defaultSession.protocol`'ü miras almaz;
+    // her kurulu uygulamanın kendi izole oturumuna `desktop-app://` protokolü kaydedilmelidir.
+    if (!targetSession.protocol.isProtocolHandled(DESKTOP_APP_SCHEME)) {
+      targetSession.protocol.handle(DESKTOP_APP_SCHEME, (request) =>
+        this.handleProtocolRequest(request)
+      );
+    }
   }
 
   private ensureIpc(): void {
@@ -200,8 +208,13 @@ export class ElectronDesktopAppsHost implements DesktopAppsHostAdapter {
       if (existing.isMinimized()) existing.restore();
       existing.show();
       existing.focus();
+      if (process.platform === 'darwin') app.focus({ steal: true });
       return;
     }
+
+    const partition = `persist:desktop-app-${input.app.id}`;
+    const appSession = session.fromPartition(partition);
+    this.ensureProtocolForSession(appSession);
 
     const icon = existsSync(input.iconPngPath)
       ? nativeImage.createFromPath(input.iconPngPath)
@@ -219,7 +232,7 @@ export class ElectronDesktopAppsHost implements DesktopAppsHostAdapter {
       autoHideMenuBar: true,
       webPreferences: {
         preload: resolveDesktopAppPreloadPath(),
-        partition: `persist:desktop-app-${input.app.id}`,
+        session: appSession,
         contextIsolation: true,
         sandbox: true,
         nodeIntegration: false,
@@ -267,14 +280,29 @@ export class ElectronDesktopAppsHost implements DesktopAppsHostAdapter {
       input.onClosed();
     });
 
-    win.once('ready-to-show', () => {
-      if (!win.isDestroyed()) {
-        win.show();
-        win.focus();
-      }
-    });
+    const reveal = () => {
+      if (win.isDestroyed()) return;
+      if (!win.isVisible()) win.show();
+      win.focus();
+      if (process.platform === 'darwin') app.focus({ steal: true });
+    };
+    win.once('ready-to-show', reveal);
 
-    await win.loadURL(`${DESKTOP_APP_SCHEME}://${input.app.id}/index.html`);
+    try {
+      await win.loadURL(`${DESKTOP_APP_SCHEME}://${input.app.id}/index.html`);
+      reveal();
+    } catch (error) {
+      log.error('desktop-app window failed to load', {
+        appId: input.app.id,
+        error: error instanceof Error ? error.message : String(error),
+      });
+      this.webContentsToAppId.delete(wcId);
+      if (this.windows.get(input.app.id) === win) {
+        this.windows.delete(input.app.id);
+      }
+      if (!win.isDestroyed()) win.destroy();
+      throw error;
+    }
   }
 
   async reloadWindow(appId: string): Promise<void> {
@@ -298,6 +326,7 @@ export class ElectronDesktopAppsHost implements DesktopAppsHostAdapter {
       if (win.isMinimized()) win.restore();
       win.show();
       win.focus();
+      if (process.platform === 'darwin') app.focus({ steal: true });
       return;
     }
     // Pencere kapalıysa yeniden başlat
