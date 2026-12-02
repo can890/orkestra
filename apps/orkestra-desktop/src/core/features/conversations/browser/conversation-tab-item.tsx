@@ -32,7 +32,7 @@ export const ConversationTabBarItem = observer(function ConversationTabBarItem({
       label={title}
       preSlot={<AgentIcon id={store.data.providerId} size={16} />}
       statusSlot={
-        <span className="transition-opacity group-hover:opacity-0">
+        <span>
           <AgentStatus status={store.indicatorStatus} />
         </span>
       }

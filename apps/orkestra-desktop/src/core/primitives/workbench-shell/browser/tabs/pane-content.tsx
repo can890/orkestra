@@ -24,6 +24,7 @@ export const PaneContent = observer(function PaneContent({
   emptyState,
   trailingSlot,
   hideTabBar = false,
+  onTabBarEmptyDoubleClick,
 }: {
   /** Rendered when the pane has no open tabs (domain-specific, injected by the task view). */
   emptyState?: ReactNode;
@@ -31,6 +32,8 @@ export const PaneContent = observer(function PaneContent({
   trailingSlot?: ReactNode;
   /** Hides the top tab strip when a single primary conversation fills the pane. */
   hideTabBar?: boolean;
+  /** Invoked when the user double-clicks empty space in the tab strip (e.g. maximize/restore). */
+  onTabBarEmptyDoubleClick?: () => void;
 }) {
   const { paneId, pane } = usePaneContext();
   const { setNodeRef: setContentDropRef, isOver: isOverContent } = useDroppable({
@@ -69,7 +72,9 @@ export const PaneContent = observer(function PaneContent({
 
   return (
     <div className="flex h-full flex-col overflow-hidden">
-      {!hideTabBar && <TabBar trailingSlot={trailingSlot} />}
+      {!hideTabBar && (
+        <TabBar trailingSlot={trailingSlot} onEmptyDoubleClick={onTabBarEmptyDoubleClick} />
+      )}
       <div ref={setContentRef} className="surface-paper relative min-h-0 flex-1 bg-(--em-surface)">
         <PaneSplitDropZones paneId={paneId} />
         {/*

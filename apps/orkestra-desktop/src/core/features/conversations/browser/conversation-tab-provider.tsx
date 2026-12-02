@@ -36,6 +36,7 @@ export const conversationTabProvider: TabProvider<
 > = createTabProvider({
   kind: 'conversation',
   mount: 'single',
+  closable: false,
   resourceKey: (s: ConversationState) => s.conversationId,
 
   onBeforeOpen: (args: ConversationOpenArgs): ConversationState | null => {
@@ -60,7 +61,7 @@ export const conversationTabProvider: TabProvider<
         onActivate: undefined,
       } as unknown as ConversationTabResource;
       // Auto-close on next tick.
-      setTimeout(() => void handle.close(), 0);
+      setTimeout(() => void handle.close({ force: true }), 0);
       return dummy;
     }
     return new ConversationTabResource(store, taskCtx.taskId, handle);

@@ -410,8 +410,14 @@ export class PaneStore<R extends TabRegistry = TabRegistry>
     if (entry) entry.isPreview = false;
   }
 
+  isTabClosable(tabId: string): boolean {
+    const entry = this.entries.get(tabId);
+    if (!entry || !this.registry.has(entry.kind)) return true;
+    return this.registry.get(entry.kind).closable !== false;
+  }
+
   closeOthers(tabId: string): void {
-    const toClose = this.tabOrder.filter((id) => id !== tabId);
+    const toClose = this.tabOrder.filter((id) => id !== tabId && this.isTabClosable(id));
     for (const id of toClose) this._removeTab(id, { userInitiated: true });
   }
 
@@ -459,7 +465,7 @@ export class PaneStore<R extends TabRegistry = TabRegistry>
   /** User-initiated close — calls onBeforeClose if defined, then closes on confirm. */
   requestCloseTab(tabId: string): void {
     const entry = this.entries.get(tabId);
-    if (!entry) return;
+    if (!entry || !this.isTabClosable(tabId)) return;
     const resource = this._resources.get(tabId);
     const close = () => {
       if (this.entries.get(tabId) !== entry || this._resources.get(tabId) !== resource) return;
@@ -658,9 +664,9 @@ export class PaneStore<R extends TabRegistry = TabRegistry>
           runInAction(() => this._removeTab(entry.tabId));
           return Promise.resolve(true);
         }
-        // User-style close: run onBeforeClose veto.
+        // User-style close: respect non-closable providers and run onBeforeClose veto.
         const entryRef = this.entries.get(entry.tabId);
-        if (!entryRef) return Promise.resolve(false);
+        if (!entryRef || !this.isTabClosable(entry.tabId)) return Promise.resolve(false);
         const resource = this._resources.get(entry.tabId);
         if (resource && this.registry.has(entryRef.kind)) {
           const def = this.registry.get(entryRef.kind);

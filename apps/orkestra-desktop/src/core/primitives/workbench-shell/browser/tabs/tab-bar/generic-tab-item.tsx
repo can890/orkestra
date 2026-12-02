@@ -40,6 +40,8 @@ export interface GenericTabItemProps {
   renameValue?: string;
   /** Max character length enforced on the rename input. */
   renameMaxLength?: number;
+  /** Override whether this tab can be closed from the tab bar (defaults to provider setting). */
+  closable?: boolean;
 }
 
 /**
@@ -66,10 +68,13 @@ export const GenericTabItem = observer(function GenericTabItem({
   kindCommands,
   renameValue,
   renameMaxLength,
+  closable: closableProp,
 }: GenericTabItemProps) {
   const { isFocusedPane, pane } = usePaneContext();
   const [isEditing, setIsEditing] = useState(false);
   const committedRef = useRef(false);
+  const closable = closableProp ?? (host.isTabClosable ? host.isTabClosable(tab.tabId) : true);
+  const isAnchoredSolo = !closable && host.resolvedTabs.length === 1;
 
   const startRename = useCallback(() => {
     committedRef.current = false;
@@ -106,7 +111,10 @@ export const GenericTabItem = observer(function GenericTabItem({
 
   return (
     <TabContextMenu tab={tab} host={host} ctx={ctx} kindCommands={kindCommands}>
-      <DraggableTab id={tab.tabId}>
+      <DraggableTab
+        id={tab.tabId}
+        className={isAnchoredSolo ? 'min-w-0 max-w-full shrink' : undefined}
+      >
         <div
           role="button"
           tabIndex={0}
@@ -122,18 +130,21 @@ export const GenericTabItem = observer(function GenericTabItem({
             }
           }}
           onMouseDown={(e) => {
-            if (e.button === 1) e.preventDefault();
+            if (e.button === 1 && closable) e.preventDefault();
           }}
           onAuxClick={(e) => {
-            if (e.button === 1) {
+            if (e.button === 1 && closable) {
               e.preventDefault();
               host.requestCloseTab(tab.tabId);
             }
           }}
           title={fullTitle}
           data-tabid={tab.tabId}
+          data-closable={closable ? 'true' : 'false'}
           className={cn(
-            'group relative flex h-full cursor-pointer flex-col text-sm',
+            'group relative flex h-full cursor-pointer flex-col text-[13px]',
+            isAnchoredSolo && 'min-w-0 max-w-full',
+            !closable && !isAnchoredSolo && 'border-r border-border/50',
             tab.isActive ? 'text-foreground' : 'text-foreground-muted hover:text-foreground'
           )}
         >
@@ -145,7 +156,13 @@ export const GenericTabItem = observer(function GenericTabItem({
               )}
             />
           )}
-          <div className="flex h-full items-center pr-3 pl-4">
+          <div
+            className={cn(
+              'flex h-full items-center gap-1',
+              closable ? 'pr-2 pl-3' : 'px-3',
+              isAnchoredSolo && 'min-w-0 max-w-full'
+            )}
+          >
             {preSlot}
             {isEditing ? (
               <input
@@ -174,17 +191,23 @@ export const GenericTabItem = observer(function GenericTabItem({
                   isActive={tab.isActive}
                   isPreview={tab.isPreview}
                   hasError={hasError}
-                  className="px-1.5"
+                  maxWidth={isAnchoredSolo ? 'max-w-none min-w-0' : 'max-w-[200px]'}
+                  className={cn('px-1', !closable && tab.isActive && 'font-medium')}
                 >
                   {label}
                 </TabTitle>
               ))
             )}
-            <TabCloseButton
-              onClose={() => host.requestCloseTab(tab.tabId)}
-              ariaLabel={`Close ${label}`}
-              statusIndicator={statusSlot}
-            />
+            {closable ? (
+              <TabCloseButton
+                onClose={() => host.requestCloseTab(tab.tabId)}
+                ariaLabel={`Close ${label}`}
+                statusIndicator={statusSlot}
+                visible={tab.isActive && !statusSlot}
+              />
+            ) : statusSlot ? (
+              <div className="flex size-4 shrink-0 items-center justify-center">{statusSlot}</div>
+            ) : null}
           </div>
         </div>
       </DraggableTab>

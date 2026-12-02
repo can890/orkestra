@@ -32,6 +32,7 @@ export interface BoardTileProps {
   readonly gridColumnSpan?: number;
   readonly onFocus: (taskId: string) => void;
   readonly onToggleMaximize: (taskId: string) => void;
+  readonly onSetMaximize?: (taskId: string, maximized: boolean) => void;
   readonly onRemove: (taskId: string) => void;
 }
 
@@ -45,6 +46,7 @@ export const BoardTile = observer(function BoardTile({
   gridColumnSpan,
   onFocus,
   onToggleMaximize,
+  onSetMaximize,
   onRemove,
 }: BoardTileProps) {
   const { navigate } = useNavigate();
@@ -211,7 +213,15 @@ export const BoardTile = observer(function BoardTile({
         </div>
       </header>
       <div className="relative min-h-0 flex-1 overflow-hidden">
-        <EmbeddedTaskView projectId={projectId} taskId={taskId} isActive={isFocused} />
+        <EmbeddedTaskView
+          projectId={projectId}
+          taskId={taskId}
+          isActive={isFocused}
+          isMaximized={isMaximized}
+          onSetMaximized={
+            onSetMaximize ? (maximized) => onSetMaximize(taskId, maximized) : undefined
+          }
+        />
       </div>
       {dragChipPos && (
         <div

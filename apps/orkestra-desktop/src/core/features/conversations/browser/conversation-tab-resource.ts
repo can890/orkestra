@@ -33,7 +33,7 @@ export class ConversationTabResource implements TabResource {
       reaction(
         () => conversationRegistry.get(taskId)?.conversations.has(conversationId) ?? false,
         (exists) => {
-          if (!exists) void handle.close();
+          if (!exists) void handle.close({ force: true });
         }
       ),
     ];

@@ -38,6 +38,10 @@ export const TabContextMenu = observer(function TabContextMenu({
   kindCommands?: TabCommand[];
   children: ReactNode;
 }) {
+  const isClosable = host.isTabClosable ? host.isTabClosable(tab.tabId) : true;
+  const hasClosableOthers = host.resolvedTabs.some(
+    (other) => other.tabId !== tab.tabId && (host.isTabClosable ? host.isTabClosable(other.tabId) : true)
+  );
   const engineCommands: TabCommand[] = [
     ...(tab.isPreview
       ? [
@@ -49,18 +53,26 @@ export const TabContextMenu = observer(function TabContextMenu({
           },
         ]
       : []),
-    {
-      id: 'engine:close',
-      label: 'Close Tab',
-      group: 'close' as const,
-      run: () => host.requestCloseTab(tab.tabId),
-    },
-    {
-      id: 'engine:close-others',
-      label: 'Close Other Tabs',
-      group: 'close' as const,
-      run: () => host.closeOthers(tab.tabId),
-    },
+    ...(isClosable
+      ? [
+          {
+            id: 'engine:close',
+            label: 'Close Tab',
+            group: 'close' as const,
+            run: () => host.requestCloseTab(tab.tabId),
+          },
+        ]
+      : []),
+    ...(hasClosableOthers
+      ? [
+          {
+            id: 'engine:close-others',
+            label: 'Close Other Tabs',
+            group: 'close' as const,
+            run: () => host.closeOthers(tab.tabId),
+          },
+        ]
+      : []),
   ];
 
   const visibleEngine = engineCommands.filter((c) => c.isAvailable?.() !== false);
@@ -68,7 +80,7 @@ export const TabContextMenu = observer(function TabContextMenu({
 
   return (
     <ContextMenu.Root>
-      <ContextMenu.Trigger className="flex h-full">{children}</ContextMenu.Trigger>
+      <ContextMenu.Trigger className="flex h-full min-w-0 max-w-full">{children}</ContextMenu.Trigger>
       <ContextMenu.Content finalFocus={false}>
         {visibleEngine.map((cmd) => (
           <ContextMenu.Item key={cmd.id} onClick={() => void cmd.run()}>

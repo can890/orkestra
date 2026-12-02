@@ -6,6 +6,7 @@ import { createTabRegistry } from './core/tab-provider-registry';
 import { PaneContent } from './pane-content';
 import { PaneContext } from './pane-context';
 import { PaneStore } from './pane-store';
+import { GenericTabItem } from './tab-bar/generic-tab-item';
 
 function createTestProvider(kind: 'editor' | 'textarea'): TabProvider {
   return {
@@ -114,4 +115,87 @@ describe('PaneContent focus restoration', () => {
       expect([otherViewport.scrollTop, otherViewport.scrollLeft]).toEqual([1200, 500]);
     }
   );
+});
+
+describe('GenericTabItem closable vs non-closable tabs', () => {
+  let host: HTMLDivElement;
+  let root: Root;
+  let pane: PaneStore;
+
+  beforeEach(async () => {
+    host = document.createElement('div');
+    document.body.appendChild(host);
+    root = createRoot(host);
+    const registry = createTabRegistry([
+      {
+        kind: 'chat',
+        closable: false,
+        resourceKey: (s: { id: string }) => s.id,
+        initialize: () => ({ dispose() {} }),
+        dispose: (_e, r) => r.dispose(),
+        TabBarItem: ({ tab, host: h, ctx }) => (
+          <GenericTabItem tab={tab} host={h} ctx={ctx} label="Sohbet" />
+        ),
+        TabBarItemDragPreview: () => null,
+        TabContent: () => <div>Chat body</div>,
+      },
+      {
+        kind: 'doc',
+        resourceKey: (s: { id: string }) => s.id,
+        initialize: () => ({ dispose() {} }),
+        dispose: (_e, r) => r.dispose(),
+        TabBarItem: ({ tab, host: h, ctx }) => (
+          <GenericTabItem tab={tab} host={h} ctx={ctx} label="rapor.csv" />
+        ),
+        TabBarItemDragPreview: () => null,
+        TabContent: () => <div>Doc body</div>,
+      },
+    ]);
+    pane = new PaneStore(registry, { viewId: 'test-view' });
+    pane.open('chat', { id: 'c1' });
+    pane.open('doc', { id: 'd1' });
+
+    await act(async () => {
+      root.render(
+        <PaneContext.Provider
+          value={{ paneId: 'test-pane', pane, scopeInstance: undefined, isFocusedPane: true }}
+        >
+          <PaneContent />
+        </PaneContext.Provider>
+      );
+    });
+  });
+
+  afterEach(async () => {
+    await act(async () => root.unmount());
+    pane.dispose();
+    host.remove();
+  });
+
+  it('omits close button and ignores middle-click on non-closable chat tab while closing normal doc tabs', async () => {
+    const chatTab = pane.resolvedTabs.find((t) => t.kind === 'chat')!;
+    const docTab = pane.resolvedTabs.find((t) => t.kind === 'doc')!;
+
+    const chatEl = host.querySelector<HTMLElement>(`[data-tabid="${chatTab.tabId}"]`)!;
+    const docEl = host.querySelector<HTMLElement>(`[data-tabid="${docTab.tabId}"]`)!;
+
+    expect(chatEl.dataset.closable).toBe('false');
+    expect(chatEl.querySelector('button[aria-label^="Close"]')).toBeNull();
+
+    // Middle-click on chat tab must NOT close it.
+    await act(async () => {
+      chatEl.dispatchEvent(new MouseEvent('auxclick', { button: 1, bubbles: true }));
+    });
+    expect(pane.entries.has(chatTab.tabId)).toBe(true);
+
+    // Closable doc tab renders its close button and closes on click.
+    expect(docEl.dataset.closable).toBe('true');
+    const closeBtn = docEl.querySelector<HTMLButtonElement>('button[aria-label="Close rapor.csv"]')!;
+    expect(closeBtn).not.toBeNull();
+    await act(async () => {
+      closeBtn.click();
+    });
+    expect(pane.entries.has(docTab.tabId)).toBe(false);
+    expect(pane.entries.has(chatTab.tabId)).toBe(true);
+  });
 });

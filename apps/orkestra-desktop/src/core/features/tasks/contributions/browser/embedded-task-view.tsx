@@ -28,6 +28,10 @@ export interface EmbeddedTaskViewProps {
    * autofocus and mark-seen; exactly one mounted surface should be active at a time.
    */
   readonly isActive: boolean;
+  /** True when the surrounding surface (e.g. board tile) is maximized. */
+  readonly isMaximized?: boolean;
+  /** Lets child panes request expanding/restoring the surrounding surface. */
+  readonly onSetMaximized?: (maximized: boolean) => void;
 }
 
 /**
@@ -43,6 +47,8 @@ export const EmbeddedTaskView = observer(function EmbeddedTaskView({
   projectId,
   taskId,
   isActive,
+  isMaximized,
+  onSetMaximized,
 }: EmbeddedTaskViewProps) {
   const taskStore = getTaskStore(projectId, taskId);
   const kind = taskViewKind(taskStore, projectId);
@@ -65,7 +71,15 @@ export const EmbeddedTaskView = observer(function EmbeddedTaskView({
     return () => clearFocusedTaskSurface(ref);
   }, [isActive, projectId, taskId]);
 
-  const surface = useMemo<TaskSurface>(() => ({ isActive, compact: true }), [isActive]);
+  const surface = useMemo<TaskSurface>(
+    () => ({
+      isActive,
+      compact: true,
+      isMaximized,
+      setMaximized: onSetMaximized,
+    }),
+    [isActive, isMaximized, onSetMaximized]
+  );
 
   // Project hydration and failure are rendered by the main panel itself; every other case
   // without a task row means the task is gone (or not registered yet).

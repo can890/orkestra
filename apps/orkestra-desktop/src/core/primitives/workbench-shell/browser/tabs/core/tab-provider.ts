@@ -155,6 +155,14 @@ export interface TabProvider<
   mount?: 'single' | 'multi';
 
   /**
+   * Whether the user can close tabs of this kind via tab chrome (close button,
+   * middle-click, Cmd+W, context menu Close / Close Other Tabs).
+   * Defaults to `true`. Programmatic closes (`closeTab` / `handle.close({ force: true })`)
+   * still work when `false`.
+   */
+  readonly closable?: boolean;
+
+  /**
    * Normalize/validate open args, perform synchronous side-effects
    * (e.g. create a browser session), and return the initial serializable state.
    * Return null to abort the open.

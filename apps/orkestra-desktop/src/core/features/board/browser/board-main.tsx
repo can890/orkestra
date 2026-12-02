@@ -114,6 +114,12 @@ export const BoardMain = observer(function BoardMain() {
     setMaximizedTaskId((current) => (current === taskId ? undefined : taskId));
     setFocusedTaskId(taskId);
   }, []);
+  const handleSetMaximize = useCallback((taskId: string, maximized: boolean) => {
+    setMaximizedTaskId((current) =>
+      maximized ? taskId : current === taskId ? undefined : current
+    );
+    if (maximized) setFocusedTaskId(taskId);
+  }, []);
   const handleRemove = (taskId: string) => {
     const remaining = tiles.filter((tile) => tile.taskId !== taskId);
     if (taskId === effectiveFocusedId) setFocusedTaskId(neighbourAfterRemoval(tiles, taskId));
@@ -156,6 +162,7 @@ export const BoardMain = observer(function BoardMain() {
             projectsLoaded={projectsLoaded}
             onFocus={handleFocus}
             onToggleMaximize={handleToggleMaximize}
+            onSetMaximize={handleSetMaximize}
             onRemove={handleRemove}
           />
         );
@@ -238,6 +245,7 @@ export const BoardMain = observer(function BoardMain() {
           gridColumnSpan={placement.spans[index]}
           onFocus={handleFocus}
           onToggleMaximize={handleToggleMaximize}
+          onSetMaximize={handleSetMaximize}
           onRemove={handleRemove}
         />
       ))}

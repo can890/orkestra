@@ -20,6 +20,8 @@ export interface TabHost {
   pin(tabId: string): void;
   /** Force-close — no confirmation dialog, calls dispose, removes entry. */
   closeTab(tabId: string): void;
+  /** Returns whether the user is allowed to close the given tab from the tab bar. */
+  isTabClosable?(tabId: string): boolean;
   /**
    * User-initiated close — awaits onBeforeClose veto, then closes if confirmed.
    */

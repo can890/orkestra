@@ -1,26 +1,33 @@
 import { X } from 'lucide-react';
+import { cn } from '@core/primitives/styling/browser/cn';
 
 export function TabCloseButton({
   onClose,
   ariaLabel,
   statusIndicator,
+  visible = false,
 }: {
   onClose: () => void;
   ariaLabel: string;
   statusIndicator?: React.ReactNode;
+  visible?: boolean;
 }) {
   return (
     <div className="relative flex size-5 shrink-0 items-center justify-center">
       {statusIndicator}
       <button
-        className="absolute inset-0 flex items-center justify-center rounded-md text-foreground-muted opacity-0 transition-opacity group-hover:opacity-100 hover:bg-background-2"
+        type="button"
+        className={cn(
+          'absolute inset-0 flex items-center justify-center rounded-md text-foreground-muted transition-opacity hover:bg-background-2 hover:text-foreground',
+          visible ? 'opacity-65 hover:opacity-100' : 'opacity-0 group-hover:opacity-100'
+        )}
         onClick={(e) => {
           e.stopPropagation();
           onClose();
         }}
         aria-label={ariaLabel}
       >
-        <X className="size-4" />
+        <X className="size-3.5" />
       </button>
     </div>
   );

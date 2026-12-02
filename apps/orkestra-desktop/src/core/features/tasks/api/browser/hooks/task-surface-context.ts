@@ -10,6 +10,10 @@ export interface TaskSurface {
   readonly isActive: boolean;
   /** Compact surfaces drop window chrome such as the right sidebar. */
   readonly compact: boolean;
+  /** True when the host surface (e.g. a board tile) is currently expanded to full area. */
+  readonly isMaximized?: boolean;
+  /** Ask the host surface (e.g. a board tile) to expand or restore itself. */
+  readonly setMaximized?: (maximized: boolean) => void;
 }
 
 export const TaskSurfaceContext = createContext<TaskSurface | null>(null);

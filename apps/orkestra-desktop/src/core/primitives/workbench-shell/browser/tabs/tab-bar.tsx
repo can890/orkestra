@@ -3,7 +3,13 @@ import { useEffect, useRef, type ReactNode } from 'react';
 import { usePaneContext } from '@core/primitives/workbench-shell/browser/tabs/pane-context';
 import { PaneDropZone } from './tab-bar/draggable-tab';
 
-export const TabBar = observer(function TabBar({ trailingSlot }: { trailingSlot?: ReactNode }) {
+export const TabBar = observer(function TabBar({
+  trailingSlot,
+  onEmptyDoubleClick,
+}: {
+  trailingSlot?: ReactNode;
+  onEmptyDoubleClick?: () => void;
+}) {
   const { paneId, pane } = usePaneContext();
 
   const resolvedTabs = pane.resolvedTabs;
@@ -28,12 +34,12 @@ export const TabBar = observer(function TabBar({ trailingSlot }: { trailingSlot?
     // carry no fills — the active tab is marked by text contrast plus an
     // underline drawn inside the strip, just above the bottom border.
     <div
-      className="task-tab-bar surface-paper flex h-[41px] shrink-0 items-center border-b border-border bg-(--em-surface)"
+      className="task-tab-bar surface-paper flex h-9 shrink-0 items-center border-b border-border bg-(--em-surface)"
       onClick={() => pane.focusActiveContent()}
     >
       <div
         ref={scrollContainerRef}
-        className="flex h-full w-full overflow-x-auto overflow-y-hidden"
+        className="no-scrollbar flex h-full min-w-0 flex-1 items-center overflow-x-auto overflow-y-hidden"
       >
         {resolvedTabs.map((tab) => {
           if (!pane.registry.has(tab.kind)) return null;
@@ -41,13 +47,13 @@ export const TabBar = observer(function TabBar({ trailingSlot }: { trailingSlot?
           const TabItemComponent = def.TabBarItem;
           return <TabItemComponent key={tab.tabId} tab={tab} host={pane} ctx={pane.ctx} />;
         })}
-        {trailingSlot && (
-          <div className="sticky right-0 z-20 flex h-full shrink-0 items-center bg-(--em-surface) px-1">
-            {trailingSlot}
-          </div>
-        )}
-        <PaneDropZone paneId={paneId} />
+        <PaneDropZone paneId={paneId} onDoubleClick={onEmptyDoubleClick} />
       </div>
+      {trailingSlot && (
+        <div className="flex h-full shrink-0 items-center gap-0.5 border-l border-border/50 bg-(--em-surface) px-1.5">
+          {trailingSlot}
+        </div>
+      )}
     </div>
   );
 });

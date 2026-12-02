@@ -98,3 +98,68 @@ describe('user close lifecycle', () => {
     }
   );
 });
+
+describe('non-closable tab providers', () => {
+  it('blocks user close actions (requestCloseTab, closeActiveTab, closeOthers, non-forced handle.close) while allowing programmatic closeTab and forced handle.close', async () => {
+    const handles: TabHandle[] = [];
+    const registry = createTabRegistry([
+      {
+        kind: 'chat',
+        closable: false,
+        resourceKey: (state: { id: string }) => state.id,
+        initialize: (_entry, handle: TabHandle) => {
+          handles.push(handle);
+          return { dispose: vi.fn() };
+        },
+        dispose() {},
+        TabBarItem: () => null,
+        TabBarItemDragPreview: () => null,
+        TabContent: () => null,
+      },
+      {
+        kind: 'file',
+        resourceKey: (state: { id: string }) => state.id,
+        initialize: () => ({ dispose: vi.fn() }),
+        dispose() {},
+        TabBarItem: () => null,
+        TabBarItemDragPreview: () => null,
+        TabContent: () => null,
+      },
+    ]);
+    const pane = new PaneStore(registry, { viewId: 'test-view' });
+    panes.push(pane);
+
+    pane.open('chat', { id: 'chat-1' });
+    const chatTabId = pane.activeTabId!;
+    pane.open('file', { id: 'file-1' });
+    const file1TabId = pane.activeTabId!;
+    pane.open('file', { id: 'file-2' });
+    const file2TabId = pane.activeTabId!;
+
+    expect(pane.isTabClosable(chatTabId)).toBe(false);
+    expect(pane.isTabClosable(file1TabId)).toBe(true);
+
+    // User close attempts on the non-closable tab must be ignored.
+    pane.setActiveTab(chatTabId);
+    pane.requestCloseTab(chatTabId);
+    pane.closeActiveTab();
+    await expect(handles[0]!.close()).resolves.toBe(false);
+    expect(pane.entries.has(chatTabId)).toBe(true);
+
+    // closeOthers from a file tab must close other closable tabs, never the non-closable chat tab.
+    pane.closeOthers(file2TabId);
+    expect(pane.entries.has(chatTabId)).toBe(true);
+    expect(pane.entries.has(file1TabId)).toBe(false);
+    expect(pane.entries.has(file2TabId)).toBe(true);
+
+    // Programmatic forced closes (e.g. deleting from left sidebar) must still work.
+    await expect(handles[0]!.close({ force: true })).resolves.toBe(true);
+    expect(pane.entries.has(chatTabId)).toBe(false);
+
+    // Reopen and verify direct closeTab() works too.
+    pane.open('chat', { id: 'chat-2' });
+    const chat2TabId = pane.activeTabId!;
+    pane.closeTab(chat2TabId);
+    expect(pane.entries.has(chat2TabId)).toBe(false);
+  });
+});

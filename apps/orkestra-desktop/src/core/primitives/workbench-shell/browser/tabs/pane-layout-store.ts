@@ -46,6 +46,10 @@ export class PaneLayoutStore<R extends TabRegistry = TabRegistry> {
   readonly groups: Pane<R>[] = [];
   activePaneId: string;
   layout: PaneLayoutNode;
+  /** Ephemeral (non-persisted) pane expanded to fill the split layout. */
+  maximizedPaneId: string | null = null;
+  /** Tracks whether maximizing a pane also auto-maximized a host surface (e.g. Board tile). */
+  autoMaximizedSurface = false;
 
   /**
    * True when the owning task view is the currently active route.
@@ -99,13 +103,20 @@ export class PaneLayoutStore<R extends TabRegistry = TabRegistry> {
       groups: observable,
       layout: observable.ref,
       activePaneId: observable,
+      maximizedPaneId: observable,
+      autoMaximizedSurface: observable,
       isViewActive: computed,
       focusedPane: computed,
       canInsertPane: computed,
+      effectiveMaximizedPaneId: computed,
       splitRight: action,
       splitDown: action,
       insertPane: action,
       closePane: action,
+      maximizePane: action,
+      clearMaximizedPane: action,
+      toggleMaximizePane: action,
+      setAutoMaximizedSurface: action,
       moveTab: action,
       handleDragEnd: action,
       materializeDropDestination: action,
@@ -133,6 +144,43 @@ export class PaneLayoutStore<R extends TabRegistry = TabRegistry> {
 
   get canInsertPane(): boolean {
     return this.groups.length < MAX_PANE_COUNT;
+  }
+
+  get effectiveMaximizedPaneId(): string | null {
+    if (this.groups.length <= 1 || !this.maximizedPaneId) return null;
+    return this.groups.some((g) => g.paneId === this.maximizedPaneId) ? this.maximizedPaneId : null;
+  }
+
+  maximizePane(paneId: string, opts?: { autoMaximizedSurface?: boolean }): void {
+    if (this.groups.length <= 1) return;
+    if (!this.groups.some((g) => g.paneId === paneId)) return;
+    this.maximizedPaneId = paneId;
+    this.activePaneId = paneId;
+    if (opts?.autoMaximizedSurface !== undefined) {
+      this.autoMaximizedSurface = opts.autoMaximizedSurface;
+    }
+  }
+
+  clearMaximizedPane(): void {
+    this.maximizedPaneId = null;
+  }
+
+  toggleMaximizePane(paneId: string): boolean {
+    if (this.effectiveMaximizedPaneId === paneId) {
+      this.maximizedPaneId = null;
+      return false;
+    }
+    if (this.groups.length <= 1 || !this.groups.some((g) => g.paneId === paneId)) {
+      this.maximizedPaneId = null;
+      return false;
+    }
+    this.maximizedPaneId = paneId;
+    this.activePaneId = paneId;
+    return true;
+  }
+
+  setAutoMaximizedSurface(value: boolean): void {
+    this.autoMaximizedSurface = value;
   }
 
   splitRight(): void {
@@ -189,6 +237,9 @@ export class PaneLayoutStore<R extends TabRegistry = TabRegistry> {
     if (this.activePaneId === paneId) {
       this.activePaneId = adjacent.paneId;
     }
+    if (this.maximizedPaneId === paneId || this.groups.length <= 1) {
+      this.maximizedPaneId = null;
+    }
 
     this._onPaneDestroyed?.(paneId);
   }
@@ -211,6 +262,9 @@ export class PaneLayoutStore<R extends TabRegistry = TabRegistry> {
       activate: true,
     });
     this.activePaneId = toPaneId;
+    if (this.maximizedPaneId && this.maximizedPaneId !== toPaneId) {
+      this.maximizedPaneId = null;
+    }
   }
 
   handleDragEnd(draggedTabId: string, overId: string): void {
@@ -278,6 +332,9 @@ export class PaneLayoutStore<R extends TabRegistry = TabRegistry> {
   setActiveGroup(paneId: string): void {
     if (this.groups.some((g) => g.paneId === paneId)) {
       this.activePaneId = paneId;
+      if (this.maximizedPaneId && this.maximizedPaneId !== paneId) {
+        this.maximizedPaneId = null;
+      }
     }
   }
 
@@ -401,6 +458,8 @@ export class PaneLayoutStore<R extends TabRegistry = TabRegistry> {
     this.activePaneId = snapshot.groups.some((g) => g.groupId === snapshot.activeGroupId)
       ? snapshot.activeGroupId
       : (snapshot.groups[0]?.groupId ?? this.activePaneId);
+    this.maximizedPaneId = null;
+    this.autoMaximizedSurface = false;
   }
 
   /**
@@ -462,14 +521,21 @@ export class PaneLayoutStore<R extends TabRegistry = TabRegistry> {
     if (target === 'active') return this.focusedPane;
 
     if (typeof target === 'object' && 'paneId' in target) {
-      return this.groups.find((g) => g.paneId === target.paneId)?.pane ?? this.focusedPane;
+      const explicit = this.groups.find((g) => g.paneId === target.paneId);
+      if (explicit) {
+        if (this.maximizedPaneId && this.maximizedPaneId !== explicit.paneId) {
+          this.maximizedPaneId = null;
+        }
+        return explicit.pane;
+      }
+      return this.focusedPane;
     }
 
     // 'left' or 'right' — find adjacent pane, splitting if needed.
     const neighbourId = adjacentPane(this.layout, this.activePaneId, target);
     const existing = this.groups.find((group) => group.paneId === neighbourId);
     if (existing) {
-      this.activePaneId = existing.paneId;
+      this.setActiveGroup(existing.paneId);
       return existing.pane;
     }
 
@@ -477,7 +543,7 @@ export class PaneLayoutStore<R extends TabRegistry = TabRegistry> {
     if (!this.canInsertPane) return this.focusedPane;
     const paneId = this.insertPane(this.activePaneId, target);
     if (!paneId) return this.focusedPane;
-    this.activePaneId = paneId;
+    this.setActiveGroup(paneId);
     return this.focusedPane;
   }
 

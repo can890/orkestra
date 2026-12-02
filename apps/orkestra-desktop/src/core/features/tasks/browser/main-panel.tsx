@@ -417,7 +417,9 @@ const ReadyTaskMainPanel = observer(function ReadyTaskMainPanel() {
   // condition: the saved chrome state and the persisted two-panel layout stay
   // untouched (the binding skips persistence while `open` is false).
   const { isZenActive } = useWorkspaceLayoutContext();
-  const isSidebarOpen = !taskView.isSidebarCollapsed && !isZenActive && !surface?.compact;
+  const isPaneMaximized = Boolean(taskView.paneLayout.effectiveMaximizedPaneId);
+  const isSidebarOpen =
+    !taskView.isSidebarCollapsed && !isZenActive && !surface?.compact && !isPaneMaximized;
 
   // One storage facade per composition. ReadyTaskMainPanel renders below the
   // task view's space.isHydrated gate, so synchronous reads are safe by

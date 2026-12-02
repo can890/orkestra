@@ -69,7 +69,7 @@ export const AcpChatTabBarItem = observer(function AcpChatTabBarItem({
       }
       statusSlot={
         conversation ? (
-          <span className="transition-opacity group-hover:opacity-0">
+          <span>
             <AgentStatus status={conversation.indicatorStatus} />
           </span>
         ) : undefined
@@ -140,6 +140,7 @@ export const acpChatTabProvider: TabProvider<
 > = createTabProvider({
   kind: 'acp-chat',
   mount: 'single',
+  closable: false,
   resourceKey: (s: AcpChatState) => s.conversationId,
 
   onBeforeOpen: (args: AcpChatOpenArgs): AcpChatState | null => {

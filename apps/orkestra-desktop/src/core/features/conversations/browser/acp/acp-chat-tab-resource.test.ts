@@ -50,8 +50,8 @@ afterEach(() => {
   vi.clearAllMocks();
 });
 
-describe('ACP tab notification acknowledgement', () => {
-  it('acknowledges a closed background tab while allowing later attention with no open tabs', async () => {
+describe('ACP tab protection and notification acknowledgement', () => {
+  it('blocks user close requests on ACP chat tabs while still allowing programmatic close and onClose acknowledgement', async () => {
     const records: Conversation[] = ['conversation-1', 'conversation-2'].map((id) => ({
       id,
       projectId: 'project-1',
@@ -78,13 +78,21 @@ describe('ACP tab notification acknowledgement', () => {
       const first = manager.conversations.get('conversation-1');
       if (!firstTabId || !first) throw new Error('Missing conversation fixture');
       pane.open('acp-chat', { conversationId: 'conversation-2' });
+      const secondTabId = pane.activeTabId!;
       first.setAwaitingInput('permission_prompt');
       expect(manager.taskStatus).toBe('awaiting-input');
 
+      expect(pane.isTabClosable(firstTabId)).toBe(false);
+      expect(pane.isTabClosable(secondTabId)).toBe(false);
+
+      // Tab bar close / Cmd+W / Close Others must never close AI chat tabs.
       pane.requestCloseTab(firstTabId);
       pane.closeActiveTab();
+      pane.closeOthers(secondTabId);
+      expect(pane.resolvedTabs).toHaveLength(2);
 
-      expect(pane.resolvedTabs).toHaveLength(0);
+      // Direct resource acknowledgement still works when explicitly invoked.
+      pane.resolvedTabs[0]!.resource.onClose?.();
       expect(manager.taskStatus).toBeNull();
       expect(first.status).toBe('awaiting-input');
       await vi.waitFor(() =>
@@ -92,6 +100,11 @@ describe('ACP tab notification acknowledgement', () => {
           conversationId: 'conversation-1',
         })
       );
+
+      // Programmatic close (e.g. sidebar deletion) removes the tab cleanly.
+      pane.closeTab(firstTabId);
+      pane.closeTab(secondTabId);
+      expect(pane.resolvedTabs).toHaveLength(0);
 
       first.setAwaitingInput('permission_prompt');
       expect(manager.taskStatus).toBe('awaiting-input');

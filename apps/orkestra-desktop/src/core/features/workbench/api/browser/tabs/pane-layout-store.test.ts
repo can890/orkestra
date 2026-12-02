@@ -866,3 +866,41 @@ describe('PaneLayoutStore: onPaneDestroyed', () => {
     expect(onPaneDestroyed).not.toHaveBeenCalled();
   });
 });
+
+describe('PaneLayoutStore: pane maximize / restore', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    browserSessionStore.clear();
+  });
+
+  it('toggles maximize on split panes, ignores single-pane maximize, and clears on close or group switch', () => {
+    const layout = createLayout();
+    layout.open('browser', {});
+    const leftId = layout.groups[0]!.paneId;
+
+    // Single pane cannot be maximized.
+    expect(layout.toggleMaximizePane(leftId)).toBe(false);
+    expect(layout.effectiveMaximizedPaneId).toBeNull();
+
+    // Split into two panes and maximize the right pane.
+    layout.open('browser', {}, { target: 'right' });
+    const rightId = layout.groups[1]!.paneId;
+    expect(layout.toggleMaximizePane(rightId)).toBe(true);
+    expect(layout.effectiveMaximizedPaneId).toBe(rightId);
+    expect(layout.activePaneId).toBe(rightId);
+    // Ephemeral maximize state is not included in persisted snapshots.
+    expect('maximizedPaneId' in layout.snapshot).toBe(false);
+
+    // Focusing another pane automatically restores the split view.
+    layout.setActiveGroup(leftId);
+    expect(layout.effectiveMaximizedPaneId).toBeNull();
+
+    // Maximizing again and closing the maximized pane clears maximize cleanly.
+    expect(layout.toggleMaximizePane(rightId)).toBe(true);
+    layout.closePane(rightId);
+    expect(layout.groups).toHaveLength(1);
+    expect(layout.effectiveMaximizedPaneId).toBeNull();
+
+    layout.dispose();
+  });
+});

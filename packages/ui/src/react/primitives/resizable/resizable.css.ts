@@ -1,3 +1,4 @@
+import { globalStyle } from '@vanilla-extract/css';
 import { recipe } from '@vanilla-extract/recipes';
 import { vars } from '@theme/core/contract/contract.css';
 
@@ -109,4 +110,28 @@ export const handle = recipe({
   defaultVariants: {
     variant: 'hairline',
   },
+});
+
+/**
+ * Ephemeral pane maximize overrides: keeps sibling panels mounted (preserving
+ * editor/chat scroll and streaming state) while expanding the target panel to
+ * 100% of its Resizable.Group without mutating react-resizable-panels layout.
+ */
+globalStyle('[data-group][data-has-maximized="true"] > [data-panel][data-pane-maximize="hidden"]', {
+  display: 'none !important',
+});
+
+globalStyle(
+  '[data-group][data-has-maximized="true"] > [data-panel][data-pane-maximize="expanded"]',
+  {
+    flex: '1 1 100% !important',
+    maxWidth: '100% !important',
+    maxHeight: '100% !important',
+    minWidth: '100% !important',
+    minHeight: '100% !important',
+  }
+);
+
+globalStyle('[data-group][data-has-maximized="true"] > [data-separator]', {
+  display: 'none !important',
 });
