@@ -28,6 +28,20 @@ export type WidgetValidation =
 
 const encoder = new TextEncoder();
 
+function unquoteScalar(value: unknown): unknown {
+  if (typeof value !== 'string') return value;
+  const trimmed = value.trim();
+  if (trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"')) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (typeof parsed === 'string') return parsed;
+    } catch {
+      return value;
+    }
+  }
+  return value;
+}
+
 /**
  * `show_widget` girdisini doğrular: başlık (1-80 karakter), tam olarak bir `html` ya da `svg`
  * metni ve toplam boyut sınırı. Ajan verisi güvenilmezdir; geçen değerler normalize edilir.
@@ -37,10 +51,11 @@ export function validateWidgetInput(input: unknown): WidgetValidation {
     return { success: false, error: 'Girdi bir nesne olmalı: { title, html | svg }.' };
   }
   const raw = input as Record<string, unknown>;
-  if (typeof raw.title !== 'string') {
+  const rawTitle = unquoteScalar(raw.title);
+  if (typeof rawTitle !== 'string') {
     return { success: false, error: 'title alanı metin olmalı.' };
   }
-  const title = raw.title.trim();
+  const title = rawTitle.trim();
   if (title.length === 0) return { success: false, error: 'title boş olamaz.' };
   if (title.length > WIDGET_MAX_TITLE_LENGTH) {
     return {
@@ -54,7 +69,7 @@ export function validateWidgetInput(input: unknown): WidgetValidation {
     return { success: false, error: 'html ve svg alanlarından tam biri verilmeli.' };
   }
   const field = hasHtml ? 'html' : 'svg';
-  const content = hasHtml ? raw.html : raw.svg;
+  const content = unquoteScalar(hasHtml ? raw.html : raw.svg);
   if (typeof content !== 'string' || content.trim().length === 0) {
     return { success: false, error: `${field} alanı boş olmayan bir metin olmalı.` };
   }
@@ -75,7 +90,9 @@ export function validateWidgetInput(input: unknown): WidgetValidation {
  */
 export function isWidgetToolName(name: string | null | undefined): boolean {
   if (!name) return false;
-  const lower = name.toLowerCase();
+  const unquoted = unquoteScalar(name);
+  if (typeof unquoted !== 'string') return false;
+  const lower = unquoted.toLowerCase();
   return lower.includes(WIDGET_MCP_SERVER_NAME) && lower.includes(WIDGET_TOOL_NAME);
 }
 
@@ -88,16 +105,58 @@ export function isWidgetMcpCall(call: { server?: string; tool: string }): boolea
 }
 
 /**
- * ACP `rawInput` değerinden widget girdisini çıkarır. Bazı bağdaştırıcılar MCP argümanlarını
- * `{ server, tool, arguments }` içinde sarar. Doğrulanamayan değer `undefined` döner.
+ * Antigravity `call_mcp_tool` gibi sarılmış ham girdilerin `orkestra-widgets/show_widget`
+ * çağrısı olup olmadığını kontrol eder (`{ ServerName, ToolName, Arguments }`).
  */
-export function extractWidgetInput(rawInput: unknown): TranscriptWidget | undefined {
+export function isWidgetRawInput(rawInput: unknown): boolean {
+  if (typeof rawInput !== 'object' || rawInput === null || Array.isArray(rawInput)) {
+    return false;
+  }
+  const record = rawInput as Record<string, unknown>;
+  const toolVal = unquoteScalar(
+    record.ToolName ?? record.tool_name ?? record.toolName ?? record.tool
+  );
+  if (typeof toolVal !== 'string') return false;
+  const serverVal = unquoteScalar(
+    record.ServerName ?? record.server_name ?? record.serverName ?? record.server
+  );
+  if (typeof serverVal === 'string' && serverVal.trim().length > 0) {
+    return isWidgetMcpCall({ server: serverVal.trim(), tool: toolVal.trim() });
+  }
+  return isWidgetToolName(toolVal);
+}
+
+function unwrapWidgetCandidate(rawInput: unknown): unknown {
+  if (typeof rawInput === 'string') {
+    const trimmed = rawInput.trim();
+    if (trimmed.startsWith('{')) {
+      try {
+        return unwrapWidgetCandidate(JSON.parse(trimmed));
+      } catch {
+        return undefined;
+      }
+    }
+    return undefined;
+  }
   if (typeof rawInput !== 'object' || rawInput === null || Array.isArray(rawInput)) {
     return undefined;
   }
   const record = rawInput as Record<string, unknown>;
-  const candidate =
-    typeof record.arguments === 'object' && record.arguments !== null ? record.arguments : rawInput;
+  const nested = record.arguments ?? record.Arguments ?? record.input;
+  if (nested !== undefined && nested !== null) {
+    return unwrapWidgetCandidate(nested) ?? rawInput;
+  }
+  return rawInput;
+}
+
+/**
+ * ACP `rawInput` değerinden widget girdisini çıkarır. Bazı bağdaştırıcılar MCP argümanlarını
+ * `{ server, tool, arguments }` ya da `{ ServerName, ToolName, Arguments }` içinde sarar.
+ * Doğrulanamayan değer `undefined` döner.
+ */
+export function extractWidgetInput(rawInput: unknown): TranscriptWidget | undefined {
+  const candidate = unwrapWidgetCandidate(rawInput);
+  if (!candidate) return undefined;
   const result = validateWidgetInput(candidate);
   return result.success ? result.data : undefined;
 }

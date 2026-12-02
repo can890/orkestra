@@ -4,6 +4,7 @@ import {
   WIDGET_MAX_TITLE_LENGTH,
   extractWidgetInput,
   isWidgetMcpCall,
+  isWidgetRawInput,
   isWidgetToolName,
   validateWidgetInput,
 } from './widget';
@@ -80,12 +81,26 @@ describe('widget tool detection', () => {
 });
 
 describe('extractWidgetInput', () => {
-  it('reads direct and wrapped arguments', () => {
+  it('reads direct and wrapped arguments (including Antigravity call_mcp_tool shape)', () => {
     const input = { title: 'T', html: '<b>x</b>' };
     expect(extractWidgetInput(input)).toEqual(input);
     expect(
       extractWidgetInput({ server: 'orkestra-widgets', tool: 'show_widget', arguments: input })
     ).toEqual(input);
+    const agyRaw = {
+      ServerName: '"orkestra-widgets"',
+      ToolName: '"show_widget"',
+      Arguments: JSON.stringify(input),
+    };
+    expect(isWidgetRawInput(agyRaw)).toBe(true);
+    expect(extractWidgetInput(agyRaw)).toEqual(input);
+    expect(
+      isWidgetRawInput({
+        ServerName: 'other-server',
+        ToolName: 'show_widget',
+        Arguments: input,
+      })
+    ).toBe(false);
   });
 
   it('ignores invalid input', () => {

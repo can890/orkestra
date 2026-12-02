@@ -22,7 +22,13 @@ import {
   isMiniTerminalRawInput,
   isMiniTerminalToolName,
 } from '#primitives/acp-transcript/api/mini-terminal';
-import { extractWidgetInput } from '#primitives/acp-transcript/api/widget';
+import {
+  WIDGET_MCP_SERVER_NAME,
+  WIDGET_TOOL_NAME,
+  extractWidgetInput,
+  isWidgetRawInput,
+  isWidgetToolName,
+} from '#primitives/acp-transcript/api/widget';
 import type { PlanEntryInput, PlanEntryPriority, PlanEntryStatus } from '../models/plan';
 import { stripHiddenContextFromTitle } from '../models/hidden-context';
 import { readReplayedUserText, replayedImageAttachment } from '../models/replayed-user-attachments';
@@ -376,7 +382,15 @@ export function decodeSessionUpdate(update: SessionUpdate): NormalizedEvent {
       const terminalId = extractTerminalId(update);
       const inputSummary = extractInputSummary(update);
       const artifacts = extractArtifacts([update.content, update.rawOutput]);
-      const widget = extractWidgetInput(update.rawInput);
+      const wrappedWidget = isWidgetRawInput(update.rawInput);
+      const widget =
+        isWidgetToolName(update.title) || wrappedWidget
+          ? extractWidgetInput(update.rawInput)
+          : undefined;
+      const normalizedTitle =
+        wrappedWidget && !isWidgetToolName(update.title)
+          ? `mcp__${WIDGET_MCP_SERVER_NAME}__${WIDGET_TOOL_NAME}`
+          : update.title;
       const miniTerminal =
         isMiniTerminalToolName(update.title) || isMiniTerminalRawInput(update.rawInput)
           ? extractMiniTerminalInput(update.rawInput)
@@ -389,7 +403,7 @@ export function decodeSessionUpdate(update: SessionUpdate): NormalizedEvent {
         ...(miniTerminal !== undefined ? { miniTerminal } : {}),
         ...(mcpCall !== undefined ? { mcpCall } : {}),
         toolCallId: update.toolCallId,
-        title: update.title,
+        title: normalizedTitle,
         // Orkestra's own kinds (e.g. `subagent`) travel in `_meta.orkestra.toolKind` because the
         // ACP contract only allows a fixed `kind` set; see tool-kind.ts.
         toolKind: readExtendedToolKind(update) ?? update.kind ?? null,
@@ -417,7 +431,15 @@ export function decodeSessionUpdate(update: SessionUpdate): NormalizedEvent {
       const hasContent = hasOwnField(update, 'content');
       const artifacts = extractArtifacts([update.content, update.rawOutput]);
       const hasLocations = hasOwnField(update, 'locations');
-      const widget = extractWidgetInput(update.rawInput);
+      const wrappedWidget = isWidgetRawInput(update.rawInput);
+      const widget =
+        isWidgetToolName(update.title) || wrappedWidget || !hasOwnField(update, 'title')
+          ? extractWidgetInput(update.rawInput)
+          : undefined;
+      const normalizedUpdateTitle =
+        wrappedWidget && !isWidgetToolName(update.title)
+          ? `mcp__${WIDGET_MCP_SERVER_NAME}__${WIDGET_TOOL_NAME}`
+          : update.title ?? null;
       const miniTerminal =
         isMiniTerminalToolName(update.title) || isMiniTerminalRawInput(update.rawInput)
           ? extractMiniTerminalInput(update.rawInput)
@@ -432,7 +454,7 @@ export function decodeSessionUpdate(update: SessionUpdate): NormalizedEvent {
         ...(mcpCall !== undefined ? { mcpCall } : {}),
         toolCallId: update.toolCallId,
         parentToolCallId: null,
-        ...(hasOwnField(update, 'title') ? { title: update.title ?? null } : {}),
+        ...(hasOwnField(update, 'title') || wrappedWidget ? { title: normalizedUpdateTitle } : {}),
         ...(extendedKind !== undefined
           ? { toolKind: extendedKind }
           : hasOwnField(update, 'kind')

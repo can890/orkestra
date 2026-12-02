@@ -328,6 +328,40 @@ describe('AcpTranscriptParser – widget calls', () => {
     expect(toolNodes(parser.activeTurn?.items)[0]).toEqual(expect.objectContaining({ widget }));
   });
 
+  it('keeps the validated input for Antigravity wrapped call_mcp_tool widget calls', () => {
+    const parser = new AcpTranscriptParser({ conversationId: 'conv-1' });
+    parser.push(userChunk('u1', 'Çiz'));
+    parser.push({
+      sessionUpdate: 'tool_call',
+      sessionId: 'sess-1',
+      toolCallId: 'w-agy',
+      kind: 'other',
+      title: 'call_mcp_tool',
+      status: 'in_progress',
+      rawInput: {
+        ServerName: '"orkestra-widgets"',
+        ToolName: '"show_widget"',
+        Arguments: JSON.stringify(widget),
+      },
+      content: [],
+    } as unknown as SessionUpdate);
+    parser.push({
+      sessionUpdate: 'tool_call_update',
+      sessionId: 'sess-1',
+      toolCallId: 'w-agy',
+      status: 'completed',
+    } as unknown as SessionUpdate);
+
+    expect(toolNodes(parser.activeTurn?.items)[0]).toEqual(
+      expect.objectContaining({
+        toolCallId: 'w-agy',
+        title: 'mcp__orkestra-widgets__show_widget',
+        widget,
+        status: 'done',
+      })
+    );
+  });
+
   it('never stores the input of other tools, even when it has the same shape', () => {
     const parser = new AcpTranscriptParser({ conversationId: 'conv-1' });
     parser.push(userChunk('u1', 'Çiz'));
