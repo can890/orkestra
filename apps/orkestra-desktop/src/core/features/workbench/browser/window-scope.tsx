@@ -2,6 +2,7 @@ import { toast } from '@orkestra/ui/react/primitives';
 import { useLayoutEffect, type ReactNode } from 'react';
 import { atlasWindowCommandImpls } from '@core/features/atlas/contributions/browser/atlas-window-commands';
 import { boardViewDef } from '@core/features/board/contributions/views';
+import { desktopAppsViewDef } from '@core/features/desktop-apps/contributions/views';
 import { captureDevPerfTrace } from '@core/features/dev-perf/api/browser/capture-trace';
 import { projectViewDef } from '@core/features/projects/contributions/views';
 import { toggleAppTheme } from '@core/features/settings/api/browser/theme-toggle';
@@ -119,6 +120,9 @@ export function WindowScope({ children }: { readonly children: ReactNode }) {
     }),
     'workflows.open': () => ({
       execute: () => navigate(workflowsViewDef()),
+    }),
+    'desktopApps.open': () => ({
+      execute: () => navigate(desktopAppsViewDef()),
     }),
     'devPerf.processPanel': () => ({
       execute: () => {

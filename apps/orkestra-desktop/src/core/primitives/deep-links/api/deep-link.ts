@@ -7,7 +7,7 @@ import { DEEP_LINK_SCHEME } from '@core/primitives/app-identity/api/app-identity
  * `undefined` döner ve sessizce yok sayılır.
  */
 
-export const DEEP_LINK_KINDS = ['task', 'project', 'conversation'] as const;
+export const DEEP_LINK_KINDS = ['task', 'project', 'conversation', 'desktop-app'] as const;
 export type DeepLinkKind = (typeof DEEP_LINK_KINDS)[number];
 
 export interface DeepLinkRoute {
@@ -24,7 +24,7 @@ export const DEEP_LINK_MAX_LENGTH = 256;
  * Nokta, eğik çizgi, yüzde, `@`, `:`, `?`, `#` ve boşluk kasıtlı olarak dışarıdadır.
  */
 const ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
-const KIND_PATTERN = /^(task|project|conversation)$/;
+const KIND_PATTERN = /^(task|project|conversation|desktop-app)$/;
 const CONTROL_OR_SPACE = /[\u0000- \u007f-\u009f]/;
 
 export function isValidDeepLinkId(value: string): boolean {

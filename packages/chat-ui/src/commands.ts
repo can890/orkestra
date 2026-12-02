@@ -167,6 +167,17 @@ export type ChatCommands = {
   onShareArtifact?: (artifact: TranscriptArtifact) => void;
 
   /**
+   * Called when the user asks to install an inline chat widget as a standalone desktop app
+   * (own icon, window, menu bar, notifications, AI/connectors, tiered permissions).
+   */
+  onInstallWidgetAsApp?: (widget: {
+    id: string;
+    title: string;
+    html?: string;
+    svg?: string;
+  }) => void;
+
+  /**
    * Whether a path-referenced artifact (anything not directly embeddable) is a real file on the
    * host. Paths scraped from tool output are often source text, so the card stays hidden until
    * this resolves true. Omit it, or reject (e.g. connection down), to always show the card.

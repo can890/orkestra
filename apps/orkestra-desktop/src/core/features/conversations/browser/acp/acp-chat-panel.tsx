@@ -3064,6 +3064,22 @@ export const AcpChatPanel = observer(function AcpChatPanel() {
               artifact,
             })
         : undefined,
+      onInstallWidgetAsApp: store
+        ? (widget) => {
+            const html = widget.html ?? widget.svg ?? '';
+            if (!html.trim()) return;
+            void openModal('installDesktopAppModal', {
+              initialName: widget.title,
+              html,
+              source: {
+                kind: 'widget',
+                conversationId: store.conversationId,
+                widgetId: widget.id,
+                title: widget.title,
+              },
+            });
+          }
+        : undefined,
       onViewImage: (arg) => {
         const gallerySource =
           arg.gallery && arg.gallery.length > 0

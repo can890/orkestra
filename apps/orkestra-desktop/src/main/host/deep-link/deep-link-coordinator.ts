@@ -24,7 +24,9 @@ export type DeepLinkResolver = (route: DeepLinkRoute) => Promise<DeepLinkTarget>
  */
 export class DeepLinkCoordinator {
   private pending: DeepLinkRoute[] = [];
+  private pendingDesktopApps: string[] = [];
   private sink: DeepLinkSink | undefined;
+  private desktopAppHandler: ((appId: string) => void) | undefined;
 
   constructor(private readonly scheme: string) {}
 
@@ -32,12 +34,33 @@ export class DeepLinkCoordinator {
   handleUrl(raw: unknown): boolean {
     const route = parseDeepLink(raw, this.scheme);
     if (!route) return false;
+    if (route.kind === 'desktop-app') {
+      if (this.desktopAppHandler) {
+        this.desktopAppHandler(route.id);
+      } else {
+        this.pendingDesktopApps.push(route.id);
+        if (this.pendingDesktopApps.length > MAX_PENDING) {
+          this.pendingDesktopApps.splice(0, this.pendingDesktopApps.length - MAX_PENDING);
+        }
+      }
+      return true;
+    }
     this.pending.push(route);
     if (this.pending.length > MAX_PENDING)
       this.pending.splice(0, this.pending.length - MAX_PENDING);
     this.sink?.notifyPending();
     this.sink?.focusWindow();
     return true;
+  }
+
+  /** Kurulu masaüstü uygulamaları servisi hazır olunca bağlanır; soğuk başlatma isteklerini hemen açar. */
+  attachDesktopAppHandler(handler: (appId: string) => void): void {
+    this.desktopAppHandler = handler;
+    const queued = this.pendingDesktopApps;
+    this.pendingDesktopApps = [];
+    for (const appId of queued) {
+      handler(appId);
+    }
   }
 
   /** Windows/Linux ilk argv ve `second-instance`: yalnızca şema ile başlayan tek değer alınır. */

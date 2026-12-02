@@ -6,6 +6,7 @@ import { APP_NAME_LOWER } from '@core/primitives/app-identity/api/app-identity';
 
 export const APP_SCHEME = 'app';
 export const APP_ORIGIN = `${APP_SCHEME}://${APP_NAME_LOWER}`;
+export const DESKTOP_APP_SCHEME = 'desktop-app';
 
 export function registerAppScheme(): void {
   protocol.registerSchemesAsPrivileged([
@@ -19,6 +20,16 @@ export function registerAppScheme(): void {
         // Let Blink persist V8 code cache for app:// scripts, so repeat
         // launches skip recompiling the renderer bundle.
         codeCache: true,
+      },
+    },
+    {
+      // Kurulu masaüstü uygulamaları (`desktop-app://<appId>/index.html`) izole origin'de çalışır.
+      scheme: DESKTOP_APP_SCHEME,
+      privileges: {
+        standard: true,
+        secure: true,
+        supportFetchAPI: true,
+        corsEnabled: true,
       },
     },
     {

@@ -44,3 +44,8 @@ export function attachDeepLinkWindow(focusWindow: () => void): void {
     focusWindow,
   });
 }
+
+/** Kurulu masaüstü uygulaması derin bağlantıları (`orkestra://desktop-app/<id>`) için ana süreç işleyicisi. */
+export function attachDesktopAppDeepLinkHandler(handler: (appId: string) => void): void {
+  deepLinkCoordinator.attachDesktopAppHandler(handler);
+}

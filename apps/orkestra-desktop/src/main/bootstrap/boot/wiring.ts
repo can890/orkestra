@@ -94,6 +94,7 @@ export function createDesktopWireOptions(
     atlas: services.atlas,
     mediaProviders: services.mediaProviders,
     db: database.db,
+    desktopApps: services.desktopApps,
     devPerfOperations: createDevPerfOperations(runtimes),
     editorBuffer: database.editorBuffer,
     github: {

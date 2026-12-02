@@ -36,6 +36,7 @@ import { ConversationBackfillService } from '@core/features/conversations/node/s
 import { ConversationSyncService } from '@core/features/conversations/node/sync/conversation-sync-service';
 import { ConversationTranscriptCache } from '@core/features/conversations/node/transcript-cache';
 import { TuiConversationProvider } from '@core/features/conversations/node/tui-conversation-provider';
+import { DesktopAppsService } from '@core/features/desktop-apps/node/desktop-apps-service';
 import {
   createGitCredentialsService,
   type GitCredentialsService,
@@ -177,6 +178,9 @@ import { createDesktopWorkspaceRuntimeAcquirer } from '@main/gateway/workspace-r
 import { setBrowserCorsRelaxationSettings } from '@main/host/browser/browser-profile-session';
 import { browserWebContentsRegistry } from '@main/host/browser/browser-webcontents-registry';
 import { createChromeBridgeService } from '@main/host/chrome/chrome-bridge-operations';
+import { attachDesktopAppDeepLinkHandler } from '@main/host/deep-link/deep-link-main';
+import { DesktopAppConnectorsBridge } from '@main/host/desktop-apps/desktop-app-connectors';
+import { ElectronDesktopAppsHost } from '@main/host/desktop-apps/desktop-app-host';
 import { HostAttachmentRegistry } from '@main/host/host-attachment-registry';
 import { createSystemNotificationSink } from '@main/host/notifications/system-notification-sink';
 import { encryptedAppSecretsStore } from '@main/host/secrets/encrypted-app-secrets-store';
@@ -243,6 +247,7 @@ export type ServicesBundle = {
   readonly t3AgentTools: AgentToolsServices['t3AgentTools'];
   readonly workspacePlacement: WorkspacePlacementResolver;
   readonly conversationSync: ConversationSyncService;
+  readonly desktopApps: DesktopAppsService;
   readonly reconcileSweep: ReconcileSweepService;
 };
 
@@ -1025,14 +1030,51 @@ export async function bootServices(
     log.warn('session hygiene sweep failed', { error: String(error) });
   });
   registerProviderTokenHandlers();
+  const localCliGenerator = createLocalCliTextGenerator(log);
   const textGeneration = new TextGenerationService({
     secrets: encryptedAppSecretsStore,
     getSettings: () => appSettingsService.get('textGeneration'),
     fetch: (url, init) => net.fetch(url, init),
     isSecureStorageAvailable,
-    localCliGenerator: createLocalCliTextGenerator(log),
+    localCliGenerator,
     logger: log,
   });
+  const desktopAppsHost = new ElectronDesktopAppsHost();
+  const desktopAppsConnectors = new DesktopAppConnectorsBridge({
+    runtimes,
+    version: app.getVersion(),
+    logger: log,
+  });
+  const desktopApps = new DesktopAppsService({
+    rootDir: join(app.getPath('userData'), 'desktop-apps'),
+    host: desktopAppsHost,
+    connectors: desktopAppsConnectors,
+    ai: {
+      async complete(input) {
+        const direct = await textGeneration.generateText(input);
+        if (direct.success) return ok(direct.data);
+        // Ayrı API anahtarı yapılandırılmadıysa oturumu açık yerel CLI modeliyle yanıtla.
+        const cli = await localCliGenerator({
+          prompt: input.prompt,
+          systemPrompt: input.systemPrompt,
+          timeoutMs: 30_000,
+        });
+        if (cli) return ok(cli);
+        return err({ message: direct.error.message });
+      },
+    },
+    logger: log,
+  });
+  desktopAppsHost.attachService(desktopApps);
+  void desktopApps.ensureInitialized().catch((error) => {
+    log.warn('desktop-apps initialization failed', { error: String(error) });
+  });
+  attachDesktopAppDeepLinkHandler((appId) => {
+    void desktopApps.launch(appId).catch((error) => {
+      log.warn('desktop-app deep-link launch failed', { appId, error: String(error) });
+    });
+  });
+  appScope.add(() => desktopAppsConnectors.dispose());
   const snapshot = new SnapshotService({
     getSettings: () => appSettingsService.get('snapshot'),
     registerShortcut: (accelerator, callback) =>
@@ -1119,6 +1161,7 @@ export async function bootServices(
     t3AgentTools,
     workspacePlacement,
     conversationSync,
+    desktopApps,
     reconcileSweep,
   };
 }

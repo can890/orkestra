@@ -22,7 +22,8 @@ export type FocusView =
   | 'settings'
   | 'automations'
   | 'board'
-  | 'workflows';
+  | 'workflows'
+  | 'desktop-apps';
 export type FocusMainPanel = 'agents' | 'editor' | 'diff' | 'browser' | 'terminal';
 export type FocusedRegion = 'main' | 'bottom';
 
@@ -74,6 +75,7 @@ export type TelemetryEventProperties = {
   automations_viewed: { from_view: FocusView | null };
   board_viewed: { from_view: FocusView | null };
   workflows_viewed: { from_view: FocusView | null };
+  desktop_apps_viewed: { from_view: FocusView | null };
 
   automation_created: {
     enabled: boolean;

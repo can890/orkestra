@@ -12,6 +12,7 @@ describe('viewCatalog', () => {
       'home',
       'automations',
       'board',
+      'desktop-apps',
       'project',
       'task',
       'settings',
@@ -62,6 +63,7 @@ describe('viewCatalog', () => {
     ).toEqual({
       home: 'home_viewed',
       automations: 'automations_viewed',
+      'desktop-apps': 'desktop_apps_viewed',
       project: 'project_viewed',
       task: 'task_viewed',
       settings: 'settings_viewed',

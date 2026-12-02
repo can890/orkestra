@@ -1,9 +1,10 @@
 import { Tooltip } from '@orkestra/ui/react/primitives';
-import { Clock, FolderInput, LayoutGrid, Settings, Workflow } from 'lucide-react';
+import { AppWindow, Clock, FolderInput, LayoutGrid, Settings, Workflow } from 'lucide-react';
 import { observer } from 'mobx-react-lite';
 import React from 'react';
 import { automationsViewDef } from '@core/features/automations/contributions/views';
 import { boardViewDef } from '@core/features/board/contributions/views';
+import { desktopAppsViewDef } from '@core/features/desktop-apps/contributions/views';
 import { settingsViewDef } from '@core/features/settings/contributions/views';
 import { UsageLimitsIndicator } from '@core/features/usage-limits/contributions/browser/usage-limits-indicator';
 import { workflowsViewDef } from '@core/features/workflows/contributions/views';
@@ -78,7 +79,7 @@ export const LeftSidebar: React.FC = observer(function LeftSidebar() {
         </SidebarContent>
         <SidebarUndoNotice />
         <SidebarFooter className="px-1.5 py-2">
-          <SidebarMenu className="grid w-full grid-cols-7 items-center gap-0.5">
+          <SidebarMenu className="grid w-full grid-cols-8 items-center gap-0.5">
             <div className="flex min-w-0 items-center justify-center">
               <Tooltip.Root>
                 <Tooltip.Trigger
@@ -155,6 +156,24 @@ export const LeftSidebar: React.FC = observer(function LeftSidebar() {
                   }
                 />
                 <Tooltip.Content side="top">Pano</Tooltip.Content>
+              </Tooltip.Root>
+            </div>
+
+            <div className="flex min-w-0 items-center justify-center">
+              <Tooltip.Root>
+                <Tooltip.Trigger
+                  render={
+                    <SidebarMenuButton
+                      isActive={isCurrentView(currentView, 'desktop-apps')}
+                      onClick={() => navigate(desktopAppsViewDef())}
+                      aria-label="Masaüstü Uygulamaları"
+                      className="size-7 shrink-0 justify-center px-0 py-0"
+                    >
+                      <AppWindow className="size-4 shrink-0" />
+                    </SidebarMenuButton>
+                  }
+                />
+                <Tooltip.Content side="top">Masaüstü Uygulamaları</Tooltip.Content>
               </Tooltip.Root>
             </div>
 

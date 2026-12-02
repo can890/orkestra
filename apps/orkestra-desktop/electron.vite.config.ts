@@ -36,6 +36,7 @@ function sandboxedPreloadsPlugin() {
   const entries = [
     { name: 'browser-guest-preload', entry: resolve('src/entry/browser-guest-preload.ts') },
     { name: 'browser-pip-preload', entry: resolve('src/entry/browser-pip-preload.ts') },
+    { name: 'desktop-app-preload', entry: resolve('src/entry/desktop-app-preload.ts') },
   ];
   return {
     name: 'sandboxed-browser-preloads',

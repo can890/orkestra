@@ -107,6 +107,12 @@ export function setupApplicationMenu(
     {
       label: 'File',
       submenu: [
+        {
+          label: 'Uygulamalar\u2026',
+          accelerator: acceleratorFor('desktopApps.open'),
+          click: () => emitCommand('desktopApps.open'),
+        },
+        { type: 'separator' as const },
         // On non-macOS, put Settings in File menu
         ...(!isMac
           ? [

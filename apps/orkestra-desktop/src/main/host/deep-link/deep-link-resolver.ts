@@ -52,6 +52,8 @@ export function createDeepLinkResolver(db: AppDb) {
           conversationId: row.id,
         };
       }
+      case 'desktop-app':
+        return { kind: 'not-found', route };
     }
   };
 }

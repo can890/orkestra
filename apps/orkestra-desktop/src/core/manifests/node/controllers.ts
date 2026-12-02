@@ -26,6 +26,8 @@ import { BackgroundImageStore } from '@core/features/appearance/node/background-
 import { createAppearanceWireController } from '@core/features/appearance/node/wire-controller';
 import { ArtifactShareServer } from '@core/features/artifact-shares/node/artifact-share-server';
 import { createArtifactSharesWireController } from '@core/features/artifact-shares/node/wire-controller';
+import type { DesktopAppsService } from '@core/features/desktop-apps/node/desktop-apps-service';
+import { createDesktopAppsWireController } from '@core/features/desktop-apps/node/wire-controller';
 import type { AtlasService } from '@core/features/atlas/node/atlas-service';
 import { createAtlasWireController } from '@core/features/atlas/node/wire-controller';
 import type { AutomationsService } from '@core/features/automations/api/node/automations-service';
@@ -212,6 +214,7 @@ export type DesktopControllerContext = {
   /** MCP servers added to every ACP conversation (the in-app browser tools). */
   readonly conversationMcpServers: readonly ConversationMcpServerProvider[];
   readonly db: AppDb;
+  readonly desktopApps: DesktopAppsService;
   readonly devPerfOperations: DevPerfOperations;
   readonly editorBuffer: EditorBufferService;
   readonly github: Omit<Parameters<typeof createGithubWireController>[0], 'logger'>;
@@ -735,6 +738,9 @@ export const desktopNodeControllers = {
   },
   artifactShares: {
     create: ({ scope }) => createArtifactSharesWireController(new ArtifactShareServer(), scope),
+  },
+  desktopApps: {
+    create: ({ desktopApps, scope }) => createDesktopAppsWireController(desktopApps, scope),
   },
   previewServers: {
     create: ({ previewServerAccess }) => createPreviewServersWireController(previewServerAccess),

@@ -1,5 +1,6 @@
 import { automationsViewDef } from '@core/features/automations/contributions/views';
 import { boardViewDef } from '@core/features/board/contributions/views';
+import { desktopAppsViewDef } from '@core/features/desktop-apps/contributions/views';
 import { projectViewDef } from '@core/features/projects/contributions/views';
 import { settingsViewDef } from '@core/features/settings/contributions/views';
 import { taskViewDef } from '@core/features/tasks/contributions/views';
@@ -11,6 +12,7 @@ export const viewCatalog = defineViewCatalog([
   homeViewDef,
   automationsViewDef,
   boardViewDef,
+  desktopAppsViewDef,
   projectViewDef,
   taskViewDef,
   settingsViewDef,

@@ -3,6 +3,7 @@ import { automationsBrowserContributions } from '@core/features/automations/cont
 import { boardBrowserContributions } from '@core/features/board/contributions/browser';
 import { codeReviewBrowserContributions } from '@core/features/code-review/contributions/browser';
 import { conversationsBrowserContributions } from '@core/features/conversations/contributions/browser';
+import { desktopAppsBrowserContributions } from '@core/features/desktop-apps/contributions/browser';
 import { devPerfBrowserContributions } from '@core/features/dev-perf/contributions/browser';
 import { editorBrowserContributions } from '@core/features/editor/contributions/browser';
 import { integrationsBrowserContributions } from '@core/features/integrations/contributions/browser';
@@ -21,6 +22,7 @@ export const featureViewRuntimes = [
   ...workbenchBrowserContributions.views,
   ...automationsBrowserContributions.views,
   ...boardBrowserContributions.views,
+  ...desktopAppsBrowserContributions.views,
   ...projectsBrowserContributions.views,
   ...settingsBrowserContributions.views,
   ...tasksBrowserContributions.views,
@@ -31,6 +33,7 @@ export const featureModalDefs = [
   ...artifactSharesBrowserContributions.modalDefs,
   ...codeReviewBrowserContributions.modalDefs,
   ...conversationsBrowserContributions.modalDefs,
+  ...desktopAppsBrowserContributions.modalDefs,
   ...devPerfBrowserContributions.modalDefs,
   ...editorBrowserContributions.modalDefs,
   ...integrationsBrowserContributions.modalDefs,

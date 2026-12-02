@@ -25,7 +25,10 @@ afterEach(() => {
   errors.mockClear();
 });
 
-function mount(items: TranscriptTurn['items']) {
+function mount(
+  items: TranscriptTurn['items'],
+  commands: Parameters<typeof createChatView>[0]['commands'] = {}
+) {
   const context = createChatContext({ theme: DEFAULT_THEME });
   const state = createChatState(context);
   // Seeding history is the same path a reloaded conversation takes.
@@ -33,7 +36,7 @@ function mount(items: TranscriptTurn['items']) {
   const host = document.createElement('div');
   host.style.cssText = 'position:fixed;inset:0;width:800px;height:900px';
   document.body.appendChild(host);
-  const view = createChatView({ context, state, parent: host, commands: {} });
+  const view = createChatView({ context, state, parent: host, commands });
   cleanups.push(() => {
     view.dispose();
     state.dispose();
@@ -132,5 +135,20 @@ describe('inline widgets', () => {
     ]);
     await settle();
     expect(host.querySelector('iframe')).not.toBeNull();
+  });
+
+  it('offers "Uygulama olarak kur" when onInstallWidgetAsApp command is wired', async () => {
+    const onInstallWidgetAsApp = vi.fn();
+    const host = mount(
+      [widgetCall('w7', { title: 'Siparişler', html: '<p>liste</p>' })],
+      { onInstallWidgetAsApp }
+    );
+    await settle();
+    const btn = host.querySelector('button[aria-label="Uygulama olarak kur"]') as HTMLButtonElement;
+    expect(btn).not.toBeNull();
+    btn.click();
+    expect(onInstallWidgetAsApp).toHaveBeenCalledWith(
+      expect.objectContaining({ id: 'w7', title: 'Siparişler', html: '<p>liste</p>' })
+    );
   });
 });

@@ -1,8 +1,10 @@
 import { describe, expect, it, vi } from 'vitest';
 import { DeepLinkCoordinator } from './deep-link-coordinator';
 
-const found = async (route: { kind: 'task' | 'project' | 'conversation'; id: string }) =>
-  ({ kind: 'task', projectId: 'p', taskId: route.id }) as const;
+const found = async (route: {
+  kind: 'task' | 'project' | 'conversation' | 'desktop-app';
+  id: string;
+}) => ({ kind: 'task', projectId: 'p', taskId: route.id }) as const;
 
 describe('DeepLinkCoordinator', () => {
   it('queues cold-start links until the sink attaches, then notifies once', () => {
@@ -66,5 +68,23 @@ describe('DeepLinkCoordinator', () => {
   it('does not accept the other installation scheme', () => {
     const c = new DeepLinkCoordinator('orkestra');
     expect(c.handleUrl('orkestra-canary://task/a')).toBe(false);
+  });
+
+  it('routes desktop-app deep links directly to the desktop app handler (cold start and live)', () => {
+    const c = new DeepLinkCoordinator('orkestra');
+    const sink = { notifyPending: vi.fn(), focusWindow: vi.fn() };
+    c.attach(sink);
+
+    // Soğuk başlatmada handler bağlanmadan gelen istek sıraya alınır, ana pencere zorla odaklanmaz.
+    expect(c.handleUrl('orkestra://desktop-app/app-123')).toBe(true);
+    expect(sink.focusWindow).not.toHaveBeenCalled();
+
+    const launched: string[] = [];
+    c.attachDesktopAppHandler((id) => launched.push(id));
+    expect(launched).toEqual(['app-123']);
+
+    // Çalışma anında doğrudan handler'a gider.
+    expect(c.handleUrl('orkestra://desktop-app/app-456')).toBe(true);
+    expect(launched).toEqual(['app-123', 'app-456']);
   });
 });

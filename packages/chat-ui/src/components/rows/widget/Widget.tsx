@@ -1,5 +1,6 @@
 import { Show, createEffect, createSignal, onCleanup, onMount } from 'solid-js';
 import { Portal } from 'solid-js/web';
+import { useCommands } from '@components/contexts/CommandsContext';
 import { parseWidgetHeightMessage } from './widget-height';
 import { setWidgetHeight, widgetHeight } from './widget-height-store';
 import type { ChatWidget } from './widget-node';
@@ -41,6 +42,7 @@ function resolveThemeColors(element: HTMLElement): WidgetThemeColors {
  * accepted only from this iframe's own window.
  */
 export function Widget(props: { data: ChatWidget }) {
+  const commands = useCommands();
   let frameEl: HTMLIFrameElement | undefined;
   let probeEl: HTMLSpanElement | undefined;
   let colors: WidgetThemeColors = {};
@@ -105,8 +107,27 @@ export function Widget(props: { data: ChatWidget }) {
         <span class={titleClass} title={props.data.title}>
           {props.data.title}
         </span>
-        <div style={{ display: 'inline-flex', 'align-items': 'center', gap: '8px' }}>
+        <div style={{ display: 'inline-flex', 'align-items': 'center', gap: '6px' }}>
           <span>Widget</span>
+          <Show when={commands().onInstallWidgetAsApp}>
+            <button
+              type="button"
+              onClick={() => commands().onInstallWidgetAsApp?.(props.data)}
+              title="Kendi simgesi ve penceresiyle masaüstü uygulaması olarak kur"
+              aria-label="Uygulama olarak kur"
+              style={{
+                background: 'transparent',
+                border: `1px solid ${vars.border}`,
+                color: vars.fg,
+                'border-radius': '4px',
+                padding: '1px 6px',
+                'font-size': '11px',
+                cursor: 'pointer',
+              }}
+            >
+              Uygulama olarak kur
+            </button>
+          </Show>
           <button
             type="button"
             onClick={() => setZoomed(true)}
@@ -189,21 +210,43 @@ export function Widget(props: { data: ChatWidget }) {
                 }}
               >
                 <span>{props.data.title}</span>
-                <button
-                  type="button"
-                  onClick={() => setZoomed(false)}
-                  style={{
-                    background: 'transparent',
-                    border: `1px solid ${vars.border}`,
-                    color: vars.fg,
-                    'border-radius': '6px',
-                    padding: '4px 10px',
-                    'font-size': '12px',
-                    cursor: 'pointer',
-                  }}
-                >
-                  Kapat (Esc)
-                </button>
+                <div style={{ display: 'inline-flex', 'align-items': 'center', gap: '8px' }}>
+                  <Show when={commands().onInstallWidgetAsApp}>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setZoomed(false);
+                        commands().onInstallWidgetAsApp?.(props.data);
+                      }}
+                      style={{
+                        background: 'transparent',
+                        border: `1px solid ${vars.border}`,
+                        color: vars.fg,
+                        'border-radius': '6px',
+                        padding: '4px 10px',
+                        'font-size': '12px',
+                        cursor: 'pointer',
+                      }}
+                    >
+                      Uygulama olarak kur
+                    </button>
+                  </Show>
+                  <button
+                    type="button"
+                    onClick={() => setZoomed(false)}
+                    style={{
+                      background: 'transparent',
+                      border: `1px solid ${vars.border}`,
+                      color: vars.fg,
+                      'border-radius': '6px',
+                      padding: '4px 10px',
+                      'font-size': '12px',
+                      cursor: 'pointer',
+                    }}
+                  >
+                    Kapat (Esc)
+                  </button>
+                </div>
               </div>
               <iframe
                 title={`${props.data.title} (Tam ekran)`}

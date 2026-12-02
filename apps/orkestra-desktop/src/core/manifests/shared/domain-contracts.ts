@@ -10,6 +10,7 @@ import { catalogDomain, catalogWireContract } from '@core/features/catalog/api';
 import { chromeContract, chromeDomain } from '@core/features/chrome/api/contract';
 import { computerUseContract, computerUseDomain } from '@core/features/computer-use/api';
 import { conversationsContract, conversationsDomain } from '@core/features/conversations/api';
+import { desktopAppsContract, desktopAppsDomain } from '@core/features/desktop-apps/api';
 import { devPerfContract, devPerfDomain } from '@core/features/dev-perf/api';
 import { editorContract, editorDomain } from '@core/features/editor/api';
 import { filesDomain, filesWireContract } from '@core/features/files/api';
@@ -156,6 +157,7 @@ export const desktopDomainContracts = {
   [computerUseDomain]: computerUseContract,
   [previewServersDomain]: previewServersContract,
   [artifactSharesDomain]: artifactSharesContract,
+  [desktopAppsDomain]: desktopAppsContract,
   [githubDomain]: githubContract,
   [integrationsDomain]: integrationsContract,
   [issuesDomain]: issuesContract,
