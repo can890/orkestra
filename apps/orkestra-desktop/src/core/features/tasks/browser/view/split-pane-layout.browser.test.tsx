@@ -45,7 +45,11 @@ vi.mock('@core/features/workbench/api/browser/task-composition-context', () => (
       },
       groups: ['left', 'right-top', 'right-bottom'].map((paneId) => ({
         paneId,
-        pane: { resolvedTabs: Array.from({ length: fixture.tabsPerPane }, () => ({})) },
+        pane: {
+          resolvedTabs: Array.from({ length: fixture.tabsPerPane }, () => ({
+            kind: paneId === 'left' ? 'acp-chat' : 'file',
+          })),
+        },
       })),
     },
   }),
@@ -149,6 +153,14 @@ describe('mixed split pane layout', () => {
     await vi.waitFor(() => expect(rect('left').height).toBeGreaterThan(500));
     expect(container.querySelector('button[aria-label="Paneli sağa böl"]')).toBeNull();
     expect(container.querySelector('button[aria-label="Paneli alta böl"]')).toBeNull();
+    // AI conversation pane must not render the '+' new-tab button, while side document panes keep it.
+    expect(container.querySelector('[data-pane="left"] button[aria-label="Yeni sekme"]')).toBeNull();
+    expect(
+      container.querySelector('[data-pane="left"]')?.textContent?.includes('Yeni sekme')
+    ).toBe(false);
+    expect(
+      container.querySelector('[data-pane="right-top"]')?.textContent?.includes('Yeni sekme')
+    ).toBe(true);
 
     // Maximize right-top pane: fills full 900x600 container and requests board surface maximize.
     await act(async () =>

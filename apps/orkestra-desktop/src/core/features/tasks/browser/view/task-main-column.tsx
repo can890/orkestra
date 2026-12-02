@@ -144,10 +144,15 @@ const SplitPaneContent = observer(function SplitPaneContent({ group }: { group: 
   const isSplit = paneLayout.groups.length > 1;
   const isMaximized = paneLayout.effectiveMaximizedPaneId === group.paneId;
   const firstTabKind = group.pane.resolvedTabs[0]?.kind;
+  const isConversationPane = group.pane.resolvedTabs.some(
+    (tab) => tab.kind === 'acp-chat' || tab.kind === 'conversation'
+  );
   const singleConversationPane =
     paneLayout.groups.length === 1 &&
     group.pane.resolvedTabs.length === 1 &&
     (firstTabKind === 'acp-chat' || firstTabKind === 'conversation');
+  const showNewTabButton = !isConversationPane;
+  const hasTrailingActions = canSplit || isSplit || showNewTabButton;
 
   const handleToggleMaximize = () => {
     const nextMaximized = paneLayout.toggleMaximizePane?.(group.paneId) ?? false;
@@ -180,84 +185,86 @@ const SplitPaneContent = observer(function SplitPaneContent({ group }: { group: 
         emptyState={<PaneEmptyState />}
         onTabBarEmptyDoubleClick={isSplit ? handleToggleMaximize : undefined}
         trailingSlot={
-          <>
-            {canSplit && (
-              <>
+          hasTrailingActions ? (
+            <>
+              {canSplit && (
+                <>
+                  <Tooltip.Root>
+                    <Tooltip.Trigger
+                      render={
+                        <Button
+                          size="sm"
+                          icon
+                          variant="ghost"
+                          aria-label="Paneli sağa böl"
+                          onClick={() => {
+                            paneLayout.setActiveGroup(group.paneId);
+                            paneLayout.splitRight();
+                          }}
+                        >
+                          <Columns2 className="size-3.5" />
+                        </Button>
+                      }
+                    />
+                    <Tooltip.Content>Paneli sağa böl</Tooltip.Content>
+                  </Tooltip.Root>
+                  <Tooltip.Root>
+                    <Tooltip.Trigger
+                      render={
+                        <Button
+                          size="sm"
+                          icon
+                          variant="ghost"
+                          aria-label="Paneli alta böl"
+                          onClick={() => {
+                            paneLayout.setActiveGroup(group.paneId);
+                            paneLayout.splitDown();
+                          }}
+                        >
+                          <Rows2 className="size-3.5" />
+                        </Button>
+                      }
+                    />
+                    <Tooltip.Content>Paneli alta böl</Tooltip.Content>
+                  </Tooltip.Root>
+                </>
+              )}
+              {isSplit && (
                 <Tooltip.Root>
                   <Tooltip.Trigger
                     render={
-                      <Button
-                        size="sm"
-                        icon
-                        variant="ghost"
-                        aria-label="Paneli sağa böl"
-                        onClick={() => {
-                          paneLayout.setActiveGroup(group.paneId);
-                          paneLayout.splitRight();
-                        }}
-                      >
-                        <Columns2 className="size-3.5" />
-                      </Button>
+                      isMaximized ? (
+                        <Button
+                          size="xs"
+                          variant="secondary"
+                          aria-label="Paneli küçült"
+                          className="h-6 gap-1 px-2 text-xs"
+                          onClick={handleToggleMaximize}
+                        >
+                          <Minimize2 className="size-3.5" />
+                          <span>Küçült</span>
+                        </Button>
+                      ) : (
+                        <Button
+                          size="sm"
+                          icon
+                          variant="ghost"
+                          aria-label="Paneli büyüt"
+                          onClick={handleToggleMaximize}
+                        >
+                          <Maximize2 className="size-3.5" />
+                        </Button>
+                      )
                     }
                   />
-                  <Tooltip.Content>Paneli sağa böl</Tooltip.Content>
+                  <Tooltip.Content>
+                    {isMaximized ? 'Bölünmüş görünüme dön' : 'Paneli büyüt (çift tık)'}
+                  </Tooltip.Content>
                 </Tooltip.Root>
-                <Tooltip.Root>
-                  <Tooltip.Trigger
-                    render={
-                      <Button
-                        size="sm"
-                        icon
-                        variant="ghost"
-                        aria-label="Paneli alta böl"
-                        onClick={() => {
-                          paneLayout.setActiveGroup(group.paneId);
-                          paneLayout.splitDown();
-                        }}
-                      >
-                        <Rows2 className="size-3.5" />
-                      </Button>
-                    }
-                  />
-                  <Tooltip.Content>Paneli alta böl</Tooltip.Content>
-                </Tooltip.Root>
-              </>
-            )}
-            {isSplit && (
-              <Tooltip.Root>
-                <Tooltip.Trigger
-                  render={
-                    isMaximized ? (
-                      <Button
-                        size="xs"
-                        variant="secondary"
-                        aria-label="Paneli küçült"
-                        className="h-6 gap-1 px-2 text-xs"
-                        onClick={handleToggleMaximize}
-                      >
-                        <Minimize2 className="size-3.5" />
-                        <span>Küçült</span>
-                      </Button>
-                    ) : (
-                      <Button
-                        size="sm"
-                        icon
-                        variant="ghost"
-                        aria-label="Paneli büyüt"
-                        onClick={handleToggleMaximize}
-                      >
-                        <Maximize2 className="size-3.5" />
-                      </Button>
-                    )
-                  }
-                />
-                <Tooltip.Content>
-                  {isMaximized ? 'Bölünmüş görünüme dön' : 'Paneli büyüt (çift tık)'}
-                </Tooltip.Content>
-              </Tooltip.Root>
-            )}
-            <NewTabButton />
-          </>
+              )}
+              {showNewTabButton && <NewTabButton />}
+            </>
+          ) : undefined
         }
       />
     </PaneProvider>
