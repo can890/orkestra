@@ -97,6 +97,12 @@ export class EditorViewStore {
     this.fileSearchFocusRequest += 1;
   }
 
+  canRevealFile(path: string): boolean {
+    const files = this.files;
+    if (!files) return true;
+    return typeof files.containsPath === 'function' ? files.containsPath(path) : true;
+  }
+
   async revealFile(path: string): Promise<void> {
     const id = this.nextRevealFileRequestId;
     this.nextRevealFileRequestId += 1;
@@ -112,6 +118,10 @@ export class EditorViewStore {
         type: 'unavailable',
         message: 'File tree is unavailable',
       });
+      return;
+    }
+    // Paths outside the workspace tree have no node to reveal; silently skip instead of toasting.
+    if (typeof files.containsPath === 'function' && !files.containsPath(path)) {
       return;
     }
     const run = this.revealScope.run(`reveal:${id}`, (signal) =>

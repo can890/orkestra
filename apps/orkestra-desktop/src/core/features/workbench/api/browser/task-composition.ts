@@ -673,6 +673,12 @@ export class TaskComposition {
   }
 
   revealWorkspaceFile(path: string): void {
+    if (
+      typeof this.editorView.canRevealFile === 'function' &&
+      !this.editorView.canRevealFile(path)
+    ) {
+      return;
+    }
     this.chrome.commands.openSidebarTab('files');
     void this.editorView.revealFile(path);
   }

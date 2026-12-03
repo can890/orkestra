@@ -18,6 +18,7 @@ import {
   hostFileRefFromNativePath,
   hostPathFromNative,
   nativePathFromHost,
+  relativePathWithin,
 } from '@core/primitives/desktop-runtime/api';
 import { log } from '@core/primitives/logging/browser/logger';
 
@@ -39,6 +40,15 @@ function resolveTaskFileRef(
     return hostFileRefFromNativePath(nativePathFromHost(resolved), sshConnectionId);
   } catch {
     return null;
+  }
+}
+
+function isWithinWorkspace(workspacePath: string, filePath: HostFileRef['path']): boolean {
+  try {
+    relativePathWithin(hostPathFromNative(workspacePath), filePath);
+    return true;
+  } catch {
+    return false;
   }
 }
 
@@ -92,11 +102,13 @@ export async function openFileInTaskEditor(
     }
   }
 
+  const inWorkspace = isWithinWorkspace(workspace.path, ref.path);
   const opened = openFile(ref, {
     context: { projectId, taskId },
     target: options.target ?? 'active',
     // `reveal: false` dosyayı açar ama Dosyalar kenar çubuğunu ve odağı değiştirmez (otomatik açma).
-    reveal: options.reveal ?? true,
+    // Çalışma alanı dışındaki dosyalarda kenar çubuğundaki ağaçta gösterme denemesi yapılmaz.
+    reveal: options.reveal ?? inWorkspace,
   });
   if (!opened || options.line === undefined) return;
 

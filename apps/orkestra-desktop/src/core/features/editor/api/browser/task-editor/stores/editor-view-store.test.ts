@@ -127,4 +127,27 @@ describe('EditorViewStore file reveal', () => {
       status: 'ready',
     });
   });
+
+  it('silently skips revealing paths outside the workspace root without emitting an error request', async () => {
+    const store = new EditorViewStore(
+      { groups: [] } as unknown as PaneLayoutStore,
+      'project-1',
+      'workspace-1',
+      mementoHandle({ version: '1', expandedPaths: [] })
+    );
+    const revealFile = vi.fn();
+    const containsPath = vi.fn((candidate: string) => candidate.startsWith('/repo/'));
+    store.files = {
+      revealFile,
+      containsPath,
+    } as unknown as NonNullable<EditorViewStore['files']>;
+
+    expect(store.canRevealFile('/outside/doc.pdf')).toBe(false);
+    expect(store.canRevealFile('/repo/doc.pdf')).toBe(true);
+
+    await store.revealFile('/outside/doc.pdf');
+
+    expect(revealFile).not.toHaveBeenCalled();
+    expect(store.revealFileRequest).toBeNull();
+  });
 });

@@ -119,17 +119,17 @@ describe('task file opening', () => {
     expect(mocks.requestSelection).not.toHaveBeenCalled();
   });
 
-  it('opens absolute paths outside the workspace through the same seam, never the OS', async () => {
+  it('opens absolute paths outside the workspace through the same seam without revealing in sidebar', async () => {
     await openFileInTaskEditor('project-1', 'task-1', '/outside/notes.txt');
 
     expect(mocks.openFile).toHaveBeenCalledWith(
       hostFileRefFromNativePath('/outside/notes.txt'),
-      expect.anything()
+      { context: { projectId: 'project-1', taskId: 'task-1' }, target: 'active', reveal: false }
     );
     expect(mocks.openPath).not.toHaveBeenCalled();
   });
 
-  it('resolves parent-relative paths outside the workspace through the same seam', async () => {
+  it('resolves parent-relative paths outside the workspace through the same seam without revealing', async () => {
     mocks.getWorkspace.mockReturnValue({
       workspaceId: 'workspace-1',
       path: '/repo/worktree',
@@ -139,12 +139,12 @@ describe('task file opening', () => {
 
     expect(mocks.openFile).toHaveBeenCalledWith(
       hostFileRefFromNativePath('/repo/shared/types.ts'),
-      expect.anything()
+      { context: { projectId: 'project-1', taskId: 'task-1' }, target: 'active', reveal: false }
     );
     expect(mocks.openPath).not.toHaveBeenCalled();
   });
 
-  it('resolves absolute paths outside a remote workspace onto the remote host', async () => {
+  it('resolves absolute paths outside a remote workspace onto the remote host without revealing', async () => {
     mocks.getWorkspace.mockReturnValue({
       workspaceId: 'workspace-1',
       path: '/home/dev/repo',
@@ -155,7 +155,7 @@ describe('task file opening', () => {
 
     expect(mocks.openFile).toHaveBeenCalledWith(
       hostFileRefFromNativePath('/tmp/agent-notes.md', 'ssh-1'),
-      expect.anything()
+      { context: { projectId: 'project-1', taskId: 'task-1' }, target: 'active', reveal: false }
     );
     expect(mocks.openPath).not.toHaveBeenCalled();
   });

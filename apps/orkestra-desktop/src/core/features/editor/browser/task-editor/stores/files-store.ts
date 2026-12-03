@@ -263,6 +263,17 @@ export class FilesStore {
     return this.requestDirectoryLoad(dirPath, 'foreground', force);
   }
 
+  /** True when `filePath` resolves inside this workspace tree's root. */
+  containsPath(filePath: string): boolean {
+    try {
+      const absolute = this.resolveWorkspacePath(filePath);
+      this.relative(absolute);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   async revealFile(
     filePath: string,
     options: { signal?: AbortSignal } = {}

@@ -33,4 +33,19 @@ describe('TaskComposition workspace file navigation', () => {
     expect(harness.openSidebarTab).toHaveBeenCalledWith('files');
     expect(harness.revealFile).toHaveBeenCalledWith('/repo/src/already-open.ts');
   });
+
+  it('skips opening the files sidebar when revealing a path outside the workspace root', () => {
+    const harness = createTaskCompositionHarness();
+    Object.defineProperty(harness.taskView, 'editorView', {
+      value: {
+        canRevealFile: () => false,
+        revealFile: harness.revealFile,
+      },
+    });
+
+    harness.taskView.revealWorkspaceFile('/outside/doc.pdf');
+
+    expect(harness.openSidebarTab).not.toHaveBeenCalled();
+    expect(harness.revealFile).not.toHaveBeenCalled();
+  });
 });

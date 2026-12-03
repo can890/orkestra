@@ -263,6 +263,8 @@ describe('FilesStore', () => {
     expect(mutationCalls.filter((call) => call.name === 'reveal')[0]?.input).toEqual({
       path: 'src/index.ts',
     });
+    expect(store.containsPath('/repo/src/index.ts')).toBe(true);
+    expect(store.containsPath('/outside/doc.pdf')).toBe(false);
   });
 
   it('cancels a superseded reveal through the Wire mutation signal', async () => {
