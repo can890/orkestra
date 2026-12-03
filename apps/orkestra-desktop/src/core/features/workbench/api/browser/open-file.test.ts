@@ -126,4 +126,87 @@ describe('openFile placement policy', () => {
 
     expect(opened).toBe(false);
   });
+
+  it('opens files to the right instead of covering an active AI chat pane when no document pane exists', () => {
+    const chatPane = { resolvedTabs: [{ kind: 'acp-chat' }] };
+    const composition = {
+      paneLayout: {
+        activePaneId: 'chat-pane',
+        canInsertPane: true,
+        focusedPane: chatPane,
+        groups: [{ paneId: 'chat-pane', pane: chatPane }],
+        open: vi.fn(),
+      },
+      setFocusedRegion: vi.fn(),
+      revealWorkspaceFile: vi.fn(),
+    };
+    mocks.getTaskComposition.mockReturnValue(composition);
+
+    openFile(hostFileRefFromNativePath('/repo/src/a.ts'), { context: CONTEXT });
+
+    expect(composition.paneLayout.open).toHaveBeenCalledWith(
+      'file',
+      { path: '/repo/src/a.ts' },
+      { preview: false, target: 'right' }
+    );
+  });
+
+  it('reuses an existing non-chat document pane instead of opening inside the AI chat pane', () => {
+    const chatPane = { resolvedTabs: [{ kind: 'acp-chat' }] };
+    const docPane = { resolvedTabs: [{ kind: 'file' }] };
+    const composition = {
+      paneLayout: {
+        activePaneId: 'chat-pane',
+        canInsertPane: true,
+        focusedPane: chatPane,
+        groups: [
+          { paneId: 'chat-pane', pane: chatPane },
+          { paneId: 'doc-pane', pane: docPane },
+        ],
+        open: vi.fn(),
+      },
+      setFocusedRegion: vi.fn(),
+      revealWorkspaceFile: vi.fn(),
+    };
+    mocks.getTaskComposition.mockReturnValue(composition);
+
+    openFile(hostFileRefFromNativePath('/repo/src/b.ts'), { context: CONTEXT });
+
+    expect(composition.paneLayout.open).toHaveBeenCalledWith(
+      'file',
+      { path: '/repo/src/b.ts' },
+      { preview: false, target: { paneId: 'doc-pane' } }
+    );
+  });
+
+  it('reuses the active document pane when target is right so consecutive chat file clicks do not spawn extra columns', () => {
+    const chatPane = { resolvedTabs: [{ kind: 'acp-chat' }] };
+    const docPane = { resolvedTabs: [{ kind: 'file' }] };
+    const composition = {
+      paneLayout: {
+        activePaneId: 'doc-pane',
+        canInsertPane: true,
+        focusedPane: docPane,
+        groups: [
+          { paneId: 'chat-pane', pane: chatPane },
+          { paneId: 'doc-pane', pane: docPane },
+        ],
+        open: vi.fn(),
+      },
+      setFocusedRegion: vi.fn(),
+      revealWorkspaceFile: vi.fn(),
+    };
+    mocks.getTaskComposition.mockReturnValue(composition);
+
+    openFile(hostFileRefFromNativePath('/repo/gen-home-mobile.png'), {
+      context: CONTEXT,
+      target: 'right',
+    });
+
+    expect(composition.paneLayout.open).toHaveBeenCalledWith(
+      'file',
+      { path: '/repo/gen-home-mobile.png' },
+      { preview: false, target: { paneId: 'doc-pane' } }
+    );
+  });
 });

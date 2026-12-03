@@ -110,10 +110,22 @@ export const GenericTabItem = observer(function GenericTabItem({
   const fullTitle = tab.isPreview ? `${base} (preview — double-click to keep)` : base;
 
   return (
-    <TabContextMenu tab={tab} host={host} ctx={ctx} kindCommands={kindCommands}>
+    <TabContextMenu
+      tab={tab}
+      host={host}
+      ctx={ctx}
+      kindCommands={kindCommands}
+      triggerClassName={
+        isAnchoredSolo
+          ? 'flex h-full min-w-0 max-w-full shrink overflow-hidden'
+          : 'flex h-full shrink-0 overflow-hidden'
+      }
+    >
       <DraggableTab
         id={tab.tabId}
-        className={isAnchoredSolo ? 'min-w-0 max-w-full shrink' : undefined}
+        className={
+          isAnchoredSolo ? 'max-w-full min-w-0 shrink overflow-hidden' : 'shrink-0 overflow-hidden'
+        }
       >
         <div
           role="button"
@@ -142,10 +154,11 @@ export const GenericTabItem = observer(function GenericTabItem({
           data-tabid={tab.tabId}
           data-closable={closable ? 'true' : 'false'}
           className={cn(
-            'group relative flex h-full cursor-pointer flex-col text-[13px]',
-            isAnchoredSolo && 'min-w-0 max-w-full',
-            !closable && !isAnchoredSolo && 'border-r border-border/50',
-            tab.isActive ? 'text-foreground' : 'text-foreground-muted hover:text-foreground'
+            'group relative flex h-full cursor-pointer flex-col overflow-hidden text-[13px]',
+            isAnchoredSolo ? 'min-w-0 max-w-full' : 'shrink-0 border-r border-border/40',
+            tab.isActive
+              ? 'bg-background/50 text-foreground'
+              : 'text-foreground-muted hover:bg-foreground/[0.03] hover:text-foreground'
           )}
         >
           {tab.isActive && (

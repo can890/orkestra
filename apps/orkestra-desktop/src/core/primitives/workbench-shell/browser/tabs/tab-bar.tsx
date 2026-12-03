@@ -23,7 +23,7 @@ export const TabBar = observer(function TabBar({
       `[data-tabid="${CSS.escape(id)}"]`
     );
     el?.scrollIntoView({ behavior: 'instant', inline: 'nearest', block: 'nearest' });
-  }, [pane.activeTabId]);
+  }, [pane.activeTabId, resolvedTabs.length]);
 
   return (
     // Any click in the tab bar (select, close, pin, empty space) should return
@@ -40,6 +40,13 @@ export const TabBar = observer(function TabBar({
       <div
         ref={scrollContainerRef}
         className="no-scrollbar flex h-full min-w-0 flex-1 items-center overflow-x-auto overflow-y-hidden"
+        onWheel={(e) => {
+          const el = scrollContainerRef.current;
+          if (!el || el.scrollWidth <= el.clientWidth) return;
+          if (Math.abs(e.deltaY) > Math.abs(e.deltaX) && e.deltaY !== 0) {
+            el.scrollLeft += e.deltaY;
+          }
+        }}
       >
         {resolvedTabs.map((tab) => {
           if (!pane.registry.has(tab.kind)) return null;

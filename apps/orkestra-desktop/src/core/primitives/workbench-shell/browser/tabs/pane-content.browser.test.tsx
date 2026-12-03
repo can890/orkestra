@@ -190,12 +190,122 @@ describe('GenericTabItem closable vs non-closable tabs', () => {
 
     // Closable doc tab renders its close button and closes on click.
     expect(docEl.dataset.closable).toBe('true');
-    const closeBtn = docEl.querySelector<HTMLButtonElement>('button[aria-label="Close rapor.csv"]')!;
+    const closeBtn = docEl.querySelector<HTMLButtonElement>(
+      'button[aria-label="Close rapor.csv"]'
+    )!;
     expect(closeBtn).not.toBeNull();
     await act(async () => {
       closeBtn.click();
     });
     expect(pane.entries.has(docTab.tabId)).toBe(false);
     expect(pane.entries.has(chatTab.tabId)).toBe(true);
+  });
+
+  it('never overlaps tabs inside a narrow tab bar and scrolls horizontally instead', async () => {
+    const style = document.createElement('style');
+    style.textContent = `
+      .flex { display: flex; }
+      .flex-col { flex-direction: column; }
+      .flex-1 { flex: 1 1 0%; }
+      .shrink-0 { flex-shrink: 0; }
+      .shrink { flex-shrink: 1; }
+      .min-w-0 { min-width: 0; }
+      .min-w-3 { min-width: 12px; }
+      .max-w-full { max-width: 100%; }
+      .max-w-\\[200px\\] { max-width: 200px; }
+      .h-full { height: 100%; }
+      .h-9 { height: 36px; }
+      .items-center { align-items: center; }
+      .overflow-x-auto { overflow-x: auto; }
+      .overflow-y-hidden { overflow-y: hidden; }
+      .overflow-hidden { overflow: hidden; }
+      .relative { position: relative; }
+      .absolute { position: absolute; }
+      .inset-0 { inset: 0; }
+      .truncate { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      .pointer-events-none { pointer-events: none; }
+      .size-5 { width: 20px; height: 20px; }
+      .px-3 { padding-left: 12px; padding-right: 12px; }
+      .pl-3 { padding-left: 12px; }
+      .pr-2 { padding-right: 8px; }
+      .gap-1 { gap: 4px; }
+    `;
+    document.head.appendChild(style);
+
+    const narrowHost = document.createElement('div');
+    narrowHost.style.cssText = 'width:260px;height:160px;';
+    document.body.appendChild(narrowHost);
+    const narrowRoot = createRoot(narrowHost);
+
+    const registry = createTabRegistry([
+      {
+        kind: 'doc',
+        resourceKey: (s: { id: string; label: string }) => s.id,
+        initialize: (entry: { state: { label: string } }) => ({
+          label: entry.state.label,
+          dispose() {},
+        }),
+        dispose: (_e, r) => r.dispose(),
+        TabBarItem: ({ tab, host: h, ctx }) => (
+          <GenericTabItem
+            tab={tab}
+            host={h}
+            ctx={ctx}
+            label={(tab.resource as { label: string }).label}
+          />
+        ),
+        TabBarItemDragPreview: () => null,
+        TabContent: () => <div>Doc body</div>,
+      },
+    ]);
+    const narrowPane = new PaneStore(registry, { viewId: 'narrow-view' });
+    narrowPane.open('doc', { id: 'd1', label: 'gen-home-desktop.png' });
+    narrowPane.open('doc', { id: 'd2', label: 'gen-home-mobile.png' });
+    narrowPane.open('doc', { id: 'd3', label: 'gen-settings-tablet.png' });
+
+    try {
+      await act(async () => {
+        narrowRoot.render(
+          <PaneContext.Provider
+            value={{
+              paneId: 'narrow-pane',
+              pane: narrowPane,
+              scopeInstance: undefined,
+              isFocusedPane: true,
+            }}
+          >
+            <PaneContent trailingSlot={<button type="button">+</button>} />
+          </PaneContext.Provider>
+        );
+      });
+
+      const tabEls = narrowPane.resolvedTabs.map(
+        (tab) => narrowHost.querySelector<HTMLElement>(`[data-tabid="${tab.tabId}"]`)!
+      );
+      expect(tabEls).toHaveLength(3);
+
+      const rects = tabEls.map((el) => el.getBoundingClientRect());
+      for (const rect of rects) {
+        expect(rect.width).toBeGreaterThanOrEqual(80);
+      }
+      // Every tab must sit strictly after the previous tab with zero horizontal overlap.
+      expect(rects[0]!.right).toBeLessThanOrEqual(rects[1]!.left + 0.5);
+      expect(rects[1]!.right).toBeLessThanOrEqual(rects[2]!.left + 0.5);
+
+      // The tab strip must scroll horizontally when tabs exceed the narrow container width.
+      const scrollStrip = narrowHost.querySelector<HTMLElement>('.task-tab-bar > div')!;
+      expect(scrollStrip.scrollWidth).toBeGreaterThan(scrollStrip.clientWidth);
+
+      // Inactive tab's hidden close button must not intercept clicks when unhovered.
+      const inactiveCloseBtn = tabEls[0]!.querySelector<HTMLButtonElement>(
+        'button[aria-label^="Close"]'
+      )!;
+      expect(getComputedStyle(inactiveCloseBtn).pointerEvents).toBe('none');
+    } finally {
+      await act(async () => narrowRoot.unmount());
+      narrowPane.dispose();
+      narrowHost.remove();
+      style.remove();
+    }
   });
 });

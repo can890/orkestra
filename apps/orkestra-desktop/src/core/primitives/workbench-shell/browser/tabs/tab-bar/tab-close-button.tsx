@@ -19,8 +19,13 @@ export function TabCloseButton({
         type="button"
         className={cn(
           'absolute inset-0 flex items-center justify-center rounded-md text-foreground-muted transition-opacity hover:bg-background-2 hover:text-foreground',
-          visible ? 'opacity-65 hover:opacity-100' : 'opacity-0 group-hover:opacity-100'
+          visible
+            ? 'opacity-65 hover:opacity-100'
+            : 'pointer-events-none opacity-0 group-hover:pointer-events-auto group-hover:opacity-100 focus-visible:pointer-events-auto focus-visible:opacity-100'
         )}
+        onPointerDown={(e) => {
+          e.stopPropagation();
+        }}
         onClick={(e) => {
           e.stopPropagation();
           onClose();
