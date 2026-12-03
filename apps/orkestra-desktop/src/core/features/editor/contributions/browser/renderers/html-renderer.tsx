@@ -1,12 +1,10 @@
-import { encodeResourceUri } from '@orkestra/core/primitives/path/api';
 import { observer } from 'mobx-react-lite';
 import { useEffect, useRef, useState } from 'react';
 import { HTML_EXTS } from '@core/features/editor/api/browser/renderers/fileKind';
 import { isInlineableTextResource } from '@core/features/editor/api/browser/renderers/html-inline-policy';
 import { resolveWorkspaceResourcePath } from '@core/features/editor/api/browser/renderers/workspace-resource-path';
 import type { FileTabResource } from '@core/features/editor/api/browser/task-editor/stores/file-tab-resource';
-import { getFilesClient } from '@core/features/files/api/browser/client';
-import { readImageFile } from '@core/features/files/api/browser/file-content';
+import { readBinaryFile, readImageFile } from '@core/features/files/api/browser/file-content';
 import { useWorkspace } from '@core/features/workbench/api/browser/task-composition-context';
 import { hostFileRefFromNativePath } from '@core/primitives/desktop-runtime/api';
 import { usePaneContext } from '@core/primitives/workbench-shell/browser/tabs/pane-context';
@@ -282,11 +280,8 @@ async function readWorkspaceText(
   filePath: string,
   sshConnectionId: string | undefined
 ): Promise<string | null> {
-  const client = await getFilesClient();
-  const result = await client.fs.readText({
-    uri: encodeResourceUri(hostFileRefFromNativePath(filePath, sshConnectionId)),
-  });
-  return result.success ? result.data.content : null;
+  const result = await readBinaryFile(hostFileRefFromNativePath(filePath, sshConnectionId));
+  return result.success ? new TextDecoder('utf-8').decode(result.data.bytes) : null;
 }
 
 async function readWorkspaceImage(
@@ -294,5 +289,5 @@ async function readWorkspaceImage(
   sshConnectionId: string | undefined
 ): Promise<string | null> {
   const result = await readImageFile(hostFileRefFromNativePath(filePath, sshConnectionId));
-  return result.success && !result.data.truncated ? result.data.dataUrl : null;
+  return result.success ? result.data.dataUrl : null;
 }

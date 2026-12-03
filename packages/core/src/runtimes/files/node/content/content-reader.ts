@@ -41,11 +41,13 @@ export class ContentReader {
               message: 'Path is not a regular file',
             });
           }
-          const limit = normalizeMaxBytes(this.maxBytes);
-          if (before.size > limit) {
-            // Never truncate silently: over-limit content is a classification,
-            // mirroring the binary classification below (spec §3).
-            return { kind: 'too-large', path: entryPath, byteSize: before.size, limit };
+          if (this.maxBytes !== undefined) {
+            const limit = normalizeMaxBytes(this.maxBytes);
+            if (before.size > limit) {
+              // Never truncate silently: over-limit content is a classification,
+              // mirroring the binary classification below (spec §3).
+              return { kind: 'too-large', path: entryPath, byteSize: before.size, limit };
+            }
           }
           const snapshot = await readStrongSnapshot(handle, before.size, before.size);
           const bytes = snapshot.bytes;

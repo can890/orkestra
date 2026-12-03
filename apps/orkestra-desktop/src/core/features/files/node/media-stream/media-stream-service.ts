@@ -77,6 +77,9 @@ const FORBIDDEN_FETCH_DESTS = new Set([
   'audioworklet',
 ]);
 
+/** Yalnızca `application/pdf` önizlemeleri gömülü çerçeve/nesne olarak yüklenebilir (`nosniff` ile). */
+const PDF_EMBED_FETCH_DESTS = new Set(['iframe', 'frame', 'embed', 'object']);
+
 const BASE_HEADERS: Readonly<Record<string, string>> = {
   'Cache-Control': 'no-store',
   'X-Content-Type-Options': 'nosniff',
@@ -128,11 +131,14 @@ export class MediaStreamService {
     if (request.method !== 'GET' && request.method !== 'HEAD') {
       return emptyResponse(405, { Allow: 'GET, HEAD' });
     }
-    const dest = request.headers.get('sec-fetch-dest');
-    if (dest && FORBIDDEN_FETCH_DESTS.has(dest.toLowerCase())) return emptyResponse(403);
-
     const token = tokenFromUrl(request.url);
     const target = token ? this.registry.resolve(token) : undefined;
+    const dest = request.headers.get('sec-fetch-dest')?.toLowerCase();
+    if (dest && FORBIDDEN_FETCH_DESTS.has(dest)) {
+      const allowedPdfEmbed =
+        target?.mimeType === 'application/pdf' && PDF_EMBED_FETCH_DESTS.has(dest);
+      if (!allowedPdfEmbed) return emptyResponse(403);
+    }
     if (!target) return emptyResponse(404);
 
     const source = this.sourceFor(target);
@@ -149,6 +155,9 @@ export class MediaStreamService {
     }
 
     const headers: Record<string, string> = { ...BASE_HEADERS, 'Content-Type': target.mimeType };
+    if (target.mimeType === 'application/pdf') {
+      headers['Content-Disposition'] = inlineContentDisposition(target.name);
+    }
     if (request.method === 'HEAD') {
       if (isLocalHostRef(target.host)) headers['Accept-Ranges'] = 'bytes';
       headers['Content-Length'] = String(size);
@@ -320,6 +329,15 @@ function tokenFromUrl(url: string): string | undefined {
 
 function emptyResponse(status: number, extra: Record<string, string> = {}): Response {
   return new Response(null, { status, headers: { ...BASE_HEADERS, ...extra } });
+}
+
+function inlineContentDisposition(filename: string): string {
+  const safeAscii = filename.replace(/[^\x20-\x7e]/g, '_').replace(/["\\]/g, '_');
+  const encoded = encodeURIComponent(filename).replace(
+    /[!'()*]/g,
+    (ch) => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`
+  );
+  return `inline; filename="${safeAscii || 'document.pdf'}"; filename*=UTF-8''${encoded || 'document.pdf'}`;
 }
 
 function toMediaError(error: unknown): MediaStreamError {

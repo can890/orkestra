@@ -13,8 +13,6 @@ import {
   nativePathFromHost,
 } from '@core/primitives/desktop-runtime/api';
 
-const MAX_PREVIEW_BYTES = 512 * 1024 * 1024;
-
 type ArtifactHostRef =
   | { supported: true; ref: ReturnType<typeof hostFileRefFromNativePath>; filePath: string }
   | { supported: false; message: string };
@@ -83,7 +81,7 @@ export function createTranscriptArtifactResolver(context: {
     const result = await client.fs.readBytes(
       {
         uri: encodeResourceUri(ref),
-        options: { maxBytes: MAX_PREVIEW_BYTES, stream: true },
+        options: { stream: true, offset: 0 },
       },
       { signal: options?.signal }
     );
@@ -96,9 +94,7 @@ export function createTranscriptArtifactResolver(context: {
     if (result.data.meta.truncated) {
       result.data.cancel();
       throw new Error(
-        result.data.meta.totalSize > MAX_PREVIEW_BYTES
-          ? 'Bu dosya 512 MB önizleme sınırını aşıyor.'
-          : 'Uzak makinenin Orkestra sürümü bu büyüklükteki dosyaları desteklemiyor.'
+        'Uzak makinenin Orkestra sürümü bu büyüklükteki dosyaları desteklemiyor.'
       );
     }
     const cancel = () => result.data.cancel();

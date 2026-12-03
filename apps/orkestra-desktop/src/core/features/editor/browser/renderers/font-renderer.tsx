@@ -1,10 +1,12 @@
-import { Input, Spinner } from '@orkestra/ui/react/primitives';
+import { Button, Input, Spinner } from '@orkestra/ui/react/primitives';
+import { ExternalLink } from 'lucide-react';
 import { observer } from 'mobx-react-lite';
 import { useEffect, useId, useState } from 'react';
 import type { FileTabResource } from '@core/features/editor/api/browser/task-editor/stores/file-tab-resource';
 import { readBinaryFile } from '@core/features/files/api/browser/file-content';
+import { getHostClient } from '@core/primitives/desktop-host/browser/host-client';
+import { formatPreviewBytes } from './utils';
 
-const MAX_FONT_BYTES = 10 * 1024 * 1024;
 const DEFAULT_SAMPLE =
   'Pijamalı hasta yağız şoföre çabucak güvendi. ABCÇDEFGĞHIİJKLMNOÖPRSŞTUÜVYZ 0123456789';
 const GLYPH_STRIP =
@@ -27,20 +29,14 @@ export const FontRenderer = observer(function FontRenderer({ tab }: { tab: FileT
     }
     let cancelled = false;
     let loadedFace: FontFace | null = null;
+    const controller = new AbortController();
     setState({ kind: 'loading' });
 
-    void readBinaryFile(ref)
+    void readBinaryFile(ref, controller.signal)
       .then(async (result) => {
         if (cancelled) return;
         if (!result.success) {
           setState({ kind: 'error', message: 'Yazı tipi dosyası okunamadı.' });
-          return;
-        }
-        if (result.data.truncated || result.data.size > MAX_FONT_BYTES) {
-          setState({
-            kind: 'error',
-            message: 'Yazı tipi önizlemeleri 10 MB ile sınırlıdır.',
-          });
           return;
         }
         const face = new FontFace(familyName, result.data.bytes);
@@ -61,6 +57,7 @@ export const FontRenderer = observer(function FontRenderer({ tab }: { tab: FileT
 
     return () => {
       cancelled = true;
+      controller.abort();
       if (loadedFace) {
         document.fonts.delete(loadedFace);
       }
@@ -77,8 +74,20 @@ export const FontRenderer = observer(function FontRenderer({ tab }: { tab: FileT
 
   if (state.kind === 'error') {
     return (
-      <div className="flex h-full items-center justify-center bg-(--em-surface) p-6 text-xs text-foreground-muted">
-        {state.message}
+      <div className="flex h-full flex-col items-center justify-center gap-2 bg-(--em-surface) p-6 text-center text-xs text-foreground-muted">
+        <span>{state.message}</span>
+        {ref && (
+          <Button
+            type="button"
+            variant="secondary"
+            size="sm"
+            onClick={() => void getHostClient().then((c) => c.openPath({ ref }))}
+            className="gap-1.5"
+          >
+            <ExternalLink className="size-3.5" />
+            Dışarıda Aç
+          </Button>
+        )}
       </div>
     );
   }
@@ -87,7 +96,7 @@ export const FontRenderer = observer(function FontRenderer({ tab }: { tab: FileT
     <div className="flex h-full w-full flex-col bg-(--em-surface)">
       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border px-4 py-2 text-xs">
         <span className="text-foreground-muted">
-          Yazı Tipi Önizleme ({(state.sizeBytes / 1024).toFixed(1)} KB)
+          Yazı Tipi Önizleme ({formatPreviewBytes(state.sizeBytes)})
         </span>
         <div className="flex items-center gap-2">
           <span className="text-foreground-muted">Punto: {fontSize}px</span>

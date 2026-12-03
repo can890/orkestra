@@ -114,14 +114,11 @@ async function resolvePdf(uri: string, signal: AbortSignal) {
   if (!response.ok || !response.body)
     throw new Error('PDF yüklenemedi. Dosya bağlantısını açabilirsin.');
   const parts: ArrayBuffer[] = [];
-  let size = 0;
   const reader = response.body.getReader();
   try {
     while (true) {
       const { done, value } = await reader.read();
       if (done) break;
-      size += value.byteLength;
-      if (size > 512 * 1024 * 1024) throw new Error('PDF önizleme sınırını aşıyor.');
       const buffer = new ArrayBuffer(value.byteLength);
       new Uint8Array(buffer).set(value);
       parts.push(buffer);
@@ -1002,14 +999,25 @@ function LegacyAudioItemView(props: { artifact: TranscriptArtifact; itemId: stri
 
 function FileItemView(props: { artifact: TranscriptArtifact; itemId: string }) {
   const commands = useCommands();
+  const [previewing, setPreviewing] = createSignal(false);
+  const useStreamedPdf = () =>
+    artifactKind(props.artifact) === 'pdf' &&
+    !!commands().mediaUrlForArtifact &&
+    !safeArtifactUrl(props.artifact.uri);
+  const streamedPdf = createStreamedSource(
+    () => props.artifact,
+    () => previewing() && useStreamedPdf()
+  );
   const state = useResolvedArtifact(
     () => props.artifact,
     () => !!safeArtifactUrl(props.artifact.uri)
   );
   let viewer: HTMLDialogElement | undefined;
-  const [previewing, setPreviewing] = createSignal(false);
+  const pdfUrl = () => (useStreamedPdf() ? streamedPdf.url() : state.url());
+  const pdfError = () => (useStreamedPdf() ? streamedPdf.error() : state.error());
+  const canPreviewPdf = () => useStreamedPdf() || state.canResolve();
   const openPdf = () => {
-    if (!state.url() && !state.loading()) state.requestResolve();
+    if (!useStreamedPdf() && !state.url() && !state.loading()) state.requestResolve();
     setPreviewing(true);
     viewer?.showModal();
   };
@@ -1054,12 +1062,14 @@ function FileItemView(props: { artifact: TranscriptArtifact; itemId: string }) {
         </button>
       </Show>
       <Show when={typeLabel()}>{(text) => <span class={fileTypeLabel}>{text()}</span>}</Show>
-      <Show when={state.kind() === 'pdf' && state.canResolve()}>
+      <Show when={state.kind() === 'pdf' && canPreviewPdf()}>
         <button type="button" class={compactAction} onClick={openPdf}>
           Önizle
         </button>
         <dialog
-          ref={viewer}
+          ref={(el) => {
+            viewer = el;
+          }}
           class={pdfDialog}
           aria-label={props.artifact.name}
           onClose={() => setPreviewing(false)}
@@ -1068,16 +1078,14 @@ function FileItemView(props: { artifact: TranscriptArtifact; itemId: string }) {
             Kapat
           </button>
           <Show when={previewing()}>
-            <Show when={state.url()} fallback={<span>{state.error() ?? 'Yükleniyor…'}</span>}>
+            <Show when={pdfUrl()} fallback={<span>{pdfError() ?? 'Yükleniyor…'}</span>}>
               {(src) => (
-                <object
+                <iframe
                   class={pdfPage}
-                  type="application/pdf"
-                  data={src()}
-                  aria-label={props.artifact.name}
-                >
-                  PDF önizlemesi açılamadı.
-                </object>
+                  src={src()}
+                  title={props.artifact.name}
+                  style={{ border: 0 }}
+                />
               )}
             </Show>
           </Show>

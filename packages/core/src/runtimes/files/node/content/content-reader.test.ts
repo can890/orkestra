@@ -45,6 +45,13 @@ describe('ContentReader', () => {
         code: 'not-found',
       }
     );
+
+    const largeText = 'a'.repeat(300 * 1024);
+    await writeFile(path.join(root, 'large.txt'), largeText);
+    await expect(new ContentReader(paths).read(relativePath('large.txt'))).resolves.toMatchObject({
+      kind: 'text',
+      byteSize: largeText.length,
+    });
   });
 });
 

@@ -30,4 +30,16 @@ describe('parseNotebookJson', () => {
     const parsed = parseNotebookJson('{bozuk');
     expect(parsed.kind).toBe('error');
   });
+
+  it('parses notebooks larger than 8 MB without a size cap', () => {
+    const largeSource = 'x'.repeat(9 * 1024 * 1024);
+    const raw = JSON.stringify({
+      cells: [{ cell_type: 'code', source: largeSource }],
+    });
+    const parsed = parseNotebookJson(raw);
+    expect(parsed.kind).toBe('ready');
+    if (parsed.kind === 'ready') {
+      expect(parsed.cells).toHaveLength(1);
+    }
+  });
 });

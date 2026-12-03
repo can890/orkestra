@@ -68,7 +68,7 @@ describe('transcript artifact host resolution', () => {
     expect(mocks.readBytes).toHaveBeenCalledWith(
       {
         uri: encodeResourceUri(hostFileRefFromNativePath(path, 'ssh-1')),
-        options: { stream: true, maxBytes: 512 * 1024 * 1024 },
+        options: { stream: true, offset: 0 },
       },
       { signal: undefined }
     );

@@ -4,8 +4,6 @@ import { observer } from 'mobx-react-lite';
 import { useMemo } from 'react';
 import type { FileTabResource } from '@core/features/editor/api/browser/task-editor/stores/file-tab-resource';
 
-const MAX_NOTEBOOK_BYTES = 8 * 1024 * 1024;
-
 export type NotebookCell = {
   cell_type: 'markdown' | 'code' | 'raw' | string;
   execution_count?: number | null;
@@ -34,12 +32,6 @@ function joinLines(value: string | string[] | undefined): string {
 }
 
 export function parseNotebookJson(raw: string): ParsedNotebook {
-  if (raw.length > MAX_NOTEBOOK_BYTES) {
-    return {
-      kind: 'error',
-      message: 'Notebook önizlemesi 8 MB altındaki dosyalarla sınırlıdır.',
-    };
-  }
   if (!raw.trim()) return { kind: 'empty' };
   try {
     const parsed = JSON.parse(raw) as {

@@ -3,11 +3,8 @@
  * çözümleyen hafif tarayıcı/Node uyumlu önizleme ayrıştırıcısı.
  */
 
-export const MAX_OFFICE_ARCHIVE_BYTES = 25 * 1024 * 1024;
-export const MAX_OFFICE_ENTRIES = 2048;
-export const MAX_OFFICE_ENTRY_BYTES = 12 * 1024 * 1024;
-export const MAX_XLSX_PREVIEW_ROWS = 500;
-export const MAX_XLSX_PREVIEW_COLS = 50;
+export const MAX_XLSX_PREVIEW_ROWS = 5000;
+export const MAX_XLSX_PREVIEW_COLS = 200;
 
 export type DocxPreview = {
   kind: 'docx';
@@ -71,9 +68,6 @@ function stripTagsAndCollectText(xmlFragment: string): string {
 }
 
 function parseZipDirectory(bytes: Uint8Array): Map<string, ZipCentralEntry> {
-  if (bytes.byteLength > MAX_OFFICE_ARCHIVE_BYTES) {
-    throw new Error('Office dosyası önizleme sınırını (25 MB) aşıyor.');
-  }
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   // End of Central Directory (0x06054b50) sondan ara
   const minOffset = Math.max(0, bytes.byteLength - 65558);
@@ -88,9 +82,6 @@ function parseZipDirectory(bytes: Uint8Array): Map<string, ZipCentralEntry> {
     throw new Error('Geçerli bir Office (ZIP) arşivi bulunamadı.');
   }
   const entryCount = view.getUint16(eocdOffset + 10, true);
-  if (entryCount > MAX_OFFICE_ENTRIES) {
-    throw new Error(`Arşiv ${MAX_OFFICE_ENTRIES} girdi sınırını aşıyor.`);
-  }
   const cdOffset = view.getUint32(eocdOffset + 16, true);
   const decoder = new TextDecoder('utf-8');
   const entries = new Map<string, ZipCentralEntry>();
@@ -126,9 +117,6 @@ async function readZipEntryText(
 ): Promise<string | null> {
   const entry = entries.get(name);
   if (!entry) return null;
-  if (entry.uncompressedSize > MAX_OFFICE_ENTRY_BYTES) {
-    throw new Error(`${name} girdisi güvenlik sınırını aşıyor.`);
-  }
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const off = entry.localHeaderOffset;
   if (off + 30 > bytes.byteLength || view.getUint32(off, true) !== 0x04034b50) {

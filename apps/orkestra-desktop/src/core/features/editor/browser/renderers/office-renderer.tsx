@@ -1,13 +1,11 @@
 import { Badge, Button, Input, Spinner } from '@orkestra/ui/react/primitives';
+import { ExternalLink } from 'lucide-react';
 import { observer } from 'mobx-react-lite';
 import { useEffect, useMemo, useState } from 'react';
 import type { FileTabResource } from '@core/features/editor/api/browser/task-editor/stores/file-tab-resource';
 import { readBinaryFile } from '@core/features/files/api/browser/file-content';
-import {
-  MAX_OFFICE_ARCHIVE_BYTES,
-  parseOfficeDocument,
-  type OfficePreviewDocument,
-} from './office-preview-parser';
+import { getHostClient } from '@core/primitives/desktop-host/browser/host-client';
+import { parseOfficeDocument, type OfficePreviewDocument } from './office-preview-parser';
 
 export const OfficeRenderer = observer(function OfficeRenderer({ tab }: { tab: FileTabResource }) {
   const [state, setState] = useState<
@@ -27,20 +25,14 @@ export const OfficeRenderer = observer(function OfficeRenderer({ tab }: { tab: F
       return;
     }
     let cancelled = false;
+    const controller = new AbortController();
     setState({ kind: 'loading' });
 
-    void readBinaryFile(ref)
+    void readBinaryFile(ref, controller.signal)
       .then(async (result) => {
         if (cancelled) return;
         if (!result.success) {
           setState({ kind: 'error', message: 'Office dosyası okunamadı.' });
-          return;
-        }
-        if (result.data.truncated || result.data.size > MAX_OFFICE_ARCHIVE_BYTES) {
-          setState({
-            kind: 'error',
-            message: 'Office önizlemeleri 25 MB ile sınırlıdır.',
-          });
           return;
         }
         const doc = await parseOfficeDocument(tab.path, result.data.bytes);
@@ -57,6 +49,7 @@ export const OfficeRenderer = observer(function OfficeRenderer({ tab }: { tab: F
 
     return () => {
       cancelled = true;
+      controller.abort();
     };
   }, [ref, tab.path]);
 
@@ -81,8 +74,20 @@ export const OfficeRenderer = observer(function OfficeRenderer({ tab }: { tab: F
 
   if (state.kind === 'error') {
     return (
-      <div className="flex h-full items-center justify-center bg-(--em-surface) p-6 text-xs text-foreground-muted">
-        {state.message}
+      <div className="flex h-full flex-col items-center justify-center gap-2 bg-(--em-surface) p-6 text-center text-xs text-foreground-muted">
+        <span>{state.message}</span>
+        {ref && (
+          <Button
+            type="button"
+            variant="secondary"
+            size="sm"
+            onClick={() => void getHostClient().then((c) => c.openPath({ ref }))}
+            className="gap-1.5"
+          >
+            <ExternalLink className="size-3.5" />
+            Dışarıda Aç
+          </Button>
+        )}
       </div>
     );
   }

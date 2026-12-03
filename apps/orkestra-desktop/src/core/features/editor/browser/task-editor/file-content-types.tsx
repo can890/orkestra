@@ -16,7 +16,7 @@ import { observer } from 'mobx-react-lite';
 import { useEffect, useState, type ComponentType } from 'react';
 import type { FileTabResource } from '@core/features/editor/api/browser/task-editor/stores/file-tab-resource';
 import { HtmlRenderer } from '@core/features/editor/contributions/browser/renderers/html-renderer';
-import { readImageFile } from '@core/features/files/api/browser/file-content';
+import { openMediaStreamUrl, readBinaryFile } from '@core/features/files/api/browser/file-content';
 import { BinaryRenderer } from '../renderers/binary-renderer';
 import { CsvRenderer } from '../renderers/csv-renderer';
 import { FontRenderer } from '../renderers/font-renderer';
@@ -55,12 +55,13 @@ function SvgPreview({ tab }: { tab: FileTabResource }) {
 }
 
 /**
- * Raster images bypass the text-content stack: the preview reads the bytes
- * itself as a data URL (the store classifies binary content as an error).
+ * Raster images bypass the text-content stack: the preview streams directly via
+ * `orkestra-media://` with zero memory copy or size limit, falling back to an
+ * unlimited Blob URL read when the media stream service is unavailable.
  */
 const ImagePreview = observer(function ImagePreview({ tab }: { tab: FileTabResource }) {
   const [state, setState] = useState<
-    { kind: 'loading' } | { kind: 'ready'; dataUrl: string } | { kind: 'error' }
+    { kind: 'loading' } | { kind: 'ready'; src: string } | { kind: 'error' }
   >({ kind: 'loading' });
   const ref = tab.ref;
 
@@ -70,21 +71,50 @@ const ImagePreview = observer(function ImagePreview({ tab }: { tab: FileTabResou
       return;
     }
     let cancelled = false;
+    let disposeSource: (() => void) | null = null;
+    const controller = new AbortController();
     setState({ kind: 'loading' });
-    void readImageFile(ref)
-      .then((result) => {
-        if (cancelled) return;
-        if (result.success && !result.data.truncated) {
-          setState({ kind: 'ready', dataUrl: result.data.dataUrl });
-        } else {
-          setState({ kind: 'error' });
+
+    const load = async () => {
+      try {
+        const streamed = await openMediaStreamUrl(ref, controller.signal);
+        if (cancelled) {
+          if (streamed.success) streamed.data.dispose();
+          return;
         }
-      })
-      .catch(() => {
-        if (!cancelled) setState({ kind: 'error' });
-      });
+        if (streamed.success) {
+          disposeSource = streamed.data.dispose;
+          setState({ kind: 'ready', src: streamed.data.url });
+          return;
+        }
+        if (streamed.error.type === 'not-found') {
+          setState({ kind: 'error' });
+          return;
+        }
+      } catch {
+        if (cancelled) return;
+      }
+
+      const result = await readBinaryFile(ref, controller.signal);
+      if (cancelled) return;
+      if (result.success) {
+        const blobUrl = URL.createObjectURL(
+          new Blob([result.data.bytes], { type: result.data.mimeType })
+        );
+        disposeSource = () => URL.revokeObjectURL(blobUrl);
+        setState({ kind: 'ready', src: blobUrl });
+      } else {
+        setState({ kind: 'error' });
+      }
+    };
+
+    void load().catch(() => {
+      if (!cancelled) setState({ kind: 'error' });
+    });
     return () => {
       cancelled = true;
+      controller.abort();
+      disposeSource?.();
     };
   }, [ref]);
 
@@ -102,7 +132,7 @@ const ImagePreview = observer(function ImagePreview({ tab }: { tab: FileTabResou
       </div>
     );
   }
-  return <ImageRenderer file={{ path: tab.path, content: state.dataUrl }} />;
+  return <ImageRenderer file={{ path: tab.path, content: state.src }} />;
 });
 
 function BinaryPreview({ tab }: { tab: FileTabResource }) {

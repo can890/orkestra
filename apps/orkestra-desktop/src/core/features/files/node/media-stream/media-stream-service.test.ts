@@ -187,6 +187,46 @@ describe('MediaStreamService (local)', () => {
       success: true,
       data: { mimeType: 'application/pdf', size: 8 },
     });
+
+    await writeFile(join(dir, 'photo.png'), Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+    const openedPng = await service.open(localRef(join(dir, 'photo.png')));
+    expect(openedPng).toMatchObject({
+      success: true,
+      data: { mimeType: 'image/png', size: 4 },
+    });
+    if (openedPng.success) {
+      const pngRes = await service.handle(
+        request(openedPng.data.url, { 'Sec-Fetch-Dest': 'image' })
+      );
+      expect(pngRes.status).toBe(200);
+      expect(pngRes.headers.get('content-type')).toBe('image/png');
+      await pngRes.body?.cancel();
+    }
+  });
+
+  it('serves PDF streams inside iframe/object/embed with inline disposition while blocking document navigation', async () => {
+    const service = new MediaStreamService({ remoteFs: () => Promise.reject(new Error('no')) });
+    const pdfPath = join(dir, 'PAKET-IRS-EIN.pdf');
+    await writeFile(pdfPath, '%PDF-1.4\n%%EOF\n');
+    const opened = await service.open(localRef(pdfPath));
+    if (!opened.success) throw new Error(opened.error.message);
+
+    for (const dest of ['iframe', 'object', 'embed']) {
+      const res = await service.handle(request(opened.data.url, { 'Sec-Fetch-Dest': dest }));
+      expect(res.status).toBe(200);
+      expect(res.headers.get('content-type')).toBe('application/pdf');
+      expect(res.headers.get('x-content-type-options')).toBe('nosniff');
+      expect(res.headers.get('content-disposition')).toContain('inline;');
+      expect(res.headers.get('content-disposition')).toContain('PAKET-IRS-EIN.pdf');
+      await res.body?.cancel();
+    }
+
+    const docNav = await service.handle(request(opened.data.url, { 'Sec-Fetch-Dest': 'document' }));
+    expect(docNav.status).toBe(403);
+    const scriptReq = await service.handle(
+      request(opened.data.url, { 'Sec-Fetch-Dest': 'script' })
+    );
+    expect(scriptReq.status).toBe(403);
   });
 
   it('saves a copy by streaming to the picked path', async () => {

@@ -164,7 +164,7 @@ export const MarkdownEditorRenderer = observer(function MarkdownEditorRenderer({
       const result = await readImageFile(
         hostFileRefFromNativePath(imagePath, workspace.sshConnectionId)
       );
-      return result.success && !result.data.truncated ? result.data.dataUrl : null;
+      return result.success ? result.data.dataUrl : null;
     },
     [workspace.sshConnectionId, workspacePath, tab.path]
   );
