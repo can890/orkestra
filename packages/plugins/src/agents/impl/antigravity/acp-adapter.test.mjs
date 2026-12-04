@@ -2076,3 +2076,60 @@ test('AntigravityBridge forwards elicitation/create when client supports form el
   );
   assert.deepEqual(cancelled, { action: 'cancel' });
 });
+
+test('AntigravityBridge strips leaked SYSTEM_MESSAGE blocks from live streaming chunks and transcript replay', async (t) => {
+  const leakedBlock =
+    'user\nThe following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as important information to pay attention to.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-04T19:06:12Z sender=abc/task-228 priority=MESSAGE_PRIORITY_HIGH content=Background command is still running after 150s: python3 -c "print(1)"\n</SYSTEM_MESSAGE>';
+
+  // 1) Replay path
+  const transcript = jsonl([
+    { step_index: '1', type: 'USER_INPUT', content: '<USER_REQUEST>Durumu kontrol et</USER_REQUEST>' },
+    {
+      step_index: '2',
+      type: 'PLANNER_RESPONSE',
+      content: 'Bağlandım; ağ ayarlarını kontrol ediyorum.\n' + leakedBlock,
+    },
+    { step_index: '3', type: 'PLANNER_RESPONSE', content: leakedBlock },
+  ]);
+  const { b, sessionId, cwd, updates } = await replaySetup(t, { transcript });
+  await b.loadSession({ sessionId, cwd });
+  const replayedAssistant = updates
+    .filter((u) => u.sessionUpdate === 'agent_message_chunk')
+    .map((u) => u.content?.text ?? '');
+  assert.deepEqual(replayedAssistant, ['Bağlandım; ağ ayarlarını kontrol ediyorum.']);
+
+  // 2) Live ACP streaming path (split across chunk boundaries)
+  const { b: liveBridge, sessionId: liveSessionId, updates: liveUpdates } = await setup(t, []);
+  const proc = {
+    attaching: false,
+    detached: false,
+    childSessionId: 'child-1',
+    currentTurn: { emitted: false },
+    lastResponseStepIndex: null,
+    lastResponseEndedWithNewline: true,
+    agentTextFilter: null,
+    agentTextFilterStep: null,
+    acpTextKey: 0,
+    acpTools: new Map(),
+    acpToolSeq: 0,
+    backgroundTasks: new Map(),
+  };
+  const payload = 'Test ediyorum.\n' + leakedBlock;
+  for (let i = 0; i < payload.length; i += 7) {
+    liveBridge.handleAcpNotification(liveSessionId, proc, {}, 'session/update', {
+      sessionId: 'child-1',
+      update: {
+        sessionUpdate: 'agent_message_chunk',
+        content: { type: 'text', text: payload.slice(i, i + 7) },
+      },
+    });
+  }
+  liveBridge.flushAgentText(liveSessionId, proc);
+  const streamedText = liveUpdates
+    .map((n) => n?.params?.update)
+    .filter((u) => u?.sessionUpdate === 'agent_message_chunk')
+    .map((u) => u.content?.text ?? '')
+    .join('');
+  assert.equal(streamedText, 'Test ediyorum.');
+  assert.equal(proc.currentTurn.emitted, true);
+});

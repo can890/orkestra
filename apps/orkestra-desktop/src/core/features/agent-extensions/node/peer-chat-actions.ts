@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { stripLeakedSystemMessages } from '@orkestra/core/runtimes/acp/api/client';
 import { err, ok, type Result } from '@orkestra/shared';
 import type { Controller } from '@orkestra/wire/rpc';
 import type { AgentStatus } from '@core/primitives/agents/api';
@@ -426,7 +427,8 @@ function extractMessagesFromTurns(
       if (item.kind !== 'message') continue;
       if (item.role !== 'user' && item.role !== 'assistant') continue;
       if (typeof item.text !== 'string') continue;
-      const trimmed = item.text.trim();
+      const raw = item.role === 'assistant' ? stripLeakedSystemMessages(item.text) : item.text;
+      const trimmed = raw.trim();
       if (!trimmed) continue;
       const truncated = trimmed.length > MAX_READ_MESSAGE_CHARS;
       const text = truncated ? `${trimmed.slice(0, MAX_READ_MESSAGE_CHARS - 1)}…` : trimmed;

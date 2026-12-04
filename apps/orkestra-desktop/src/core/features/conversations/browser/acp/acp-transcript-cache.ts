@@ -1,5 +1,8 @@
 import type { PrefixTranscriptTurn } from '@orkestra/chat-ui';
-import type { TranscriptTurn } from '@orkestra/core/runtimes/acp/api/client';
+import {
+  stripLeakedSystemMessages,
+  type TranscriptTurn,
+} from '@orkestra/core/runtimes/acp/api/client';
 
 /**
  * Masaüstü ACP sohbetleri için anlık (0 ms) bellek + kalıcı IndexedDB transkript önbelleği.
@@ -26,6 +29,41 @@ type CachedPrefixRecord = {
   turns: PrefixTranscriptTurn[];
   savedAt: number;
 };
+
+function sanitizeCachedTurns<T extends { items: readonly unknown[] }>(turns: readonly T[]): T[] {
+  let changed = false;
+  const cleaned = turns.map((turn) => {
+    if (!turn || !Array.isArray(turn.items)) return turn;
+    let itemsChanged = false;
+    const nextItems: unknown[] = [];
+    for (const item of turn.items) {
+      if (
+        item &&
+        typeof item === 'object' &&
+        (item as { kind?: unknown }).kind === 'message' &&
+        (item as { role?: unknown }).role === 'assistant' &&
+        typeof (item as { text?: unknown }).text === 'string'
+      ) {
+        const raw = (item as { text: string; artifacts?: unknown[] }).text;
+        const nextText = stripLeakedSystemMessages(raw);
+        if (nextText !== raw) {
+          itemsChanged = true;
+          const hasArtifacts =
+            Array.isArray((item as { artifacts?: unknown[] }).artifacts) &&
+            ((item as { artifacts?: unknown[] }).artifacts?.length ?? 0) > 0;
+          if (!nextText.trim() && !hasArtifacts) continue;
+          nextItems.push({ ...item, text: nextText });
+          continue;
+        }
+      }
+      nextItems.push(item);
+    }
+    if (!itemsChanged) return turn;
+    changed = true;
+    return { ...turn, items: nextItems };
+  });
+  return changed ? cleaned : (turns as T[]);
+}
 
 const memoryCache = new Map<string, CachedTranscriptRecord>();
 const prefixMemoryCache = new Map<string, CachedPrefixRecord>();
@@ -83,7 +121,7 @@ export function prewarmDesktopTranscriptCache(): void {
             if (convId && !prefixMemoryCache.has(convId)) {
               prefixMemoryCache.set(convId, {
                 conversationId: convId,
-                turns: row.turns as PrefixTranscriptTurn[],
+                turns: sanitizeCachedTurns(row.turns as PrefixTranscriptTurn[]),
                 savedAt: row.savedAt ?? 0,
               });
               prefixCount += 1;
@@ -91,7 +129,11 @@ export function prewarmDesktopTranscriptCache(): void {
           } else {
             if (regularCount >= MAX_CACHED_CONVERSATIONS) continue;
             if (!memoryCache.has(row.conversationId)) {
-              memoryCache.set(row.conversationId, row as CachedTranscriptRecord);
+              const rec = row as CachedTranscriptRecord;
+              memoryCache.set(row.conversationId, {
+                ...rec,
+                turns: sanitizeCachedTurns(rec.turns),
+              });
               regularCount += 1;
             }
           }
@@ -128,8 +170,9 @@ export async function loadCachedTranscript(
       req.onsuccess = () => {
         const row = req.result as CachedTranscriptRecord | undefined;
         if (row && Array.isArray(row.turns) && row.turns.length > 0) {
-          memoryCache.set(conversationId, row);
-          resolve(row.turns);
+          const cleanTurns = sanitizeCachedTurns(row.turns);
+          memoryCache.set(conversationId, { ...row, turns: cleanTurns });
+          resolve(cleanTurns);
           return;
         }
         resolve(null);
@@ -148,7 +191,7 @@ function sanitizeTurnsForStorage(turns: readonly TranscriptTurn[]): TranscriptTu
       : [...turns];
   // MobX / Solid proxy sarmalayıcılarını temizle; IndexedDB structuredClone hatasını önler.
   try {
-    return JSON.parse(JSON.stringify(trimmed)) as TranscriptTurn[];
+    return sanitizeCachedTurns(JSON.parse(JSON.stringify(trimmed)) as TranscriptTurn[]);
   } catch {
     return [];
   }
@@ -217,7 +260,7 @@ function sanitizePrefixTurnsForStorage(
       ? turns.slice(turns.length - MAX_TURNS_PER_CONVERSATION)
       : [...turns];
   try {
-    return JSON.parse(JSON.stringify(trimmed)) as PrefixTranscriptTurn[];
+    return sanitizeCachedTurns(JSON.parse(JSON.stringify(trimmed)) as PrefixTranscriptTurn[]);
   } catch {
     return [];
   }
@@ -243,12 +286,13 @@ export async function loadCachedPrefixTurns(
       req.onsuccess = () => {
         const row = req.result as CachedPrefixRecord | undefined;
         if (row && Array.isArray(row.turns) && row.turns.length > 0) {
+          const cleanTurns = sanitizeCachedTurns(row.turns);
           prefixMemoryCache.set(conversationId, {
             conversationId,
-            turns: row.turns,
+            turns: cleanTurns,
             savedAt: row.savedAt ?? Date.now(),
           });
-          resolve(row.turns);
+          resolve(cleanTurns);
           return;
         }
         resolve(null);

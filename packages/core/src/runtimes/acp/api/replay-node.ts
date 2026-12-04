@@ -9,6 +9,12 @@ import {
   wrapAttachmentContext,
 } from './models/replayed-user-attachments';
 
+export {
+  createLeakedSystemMessageFilter,
+  stripLeakedSystemMessages,
+  type LeakedSystemMessageFilter,
+} from './leaked-system-message';
+
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const FILE_NAME = /^([0-9a-f-]{36})\.(png|jpg|jpeg|gif|webp)$/i;
 const MAX_LEGACY_IMAGE_BYTES_PER_MESSAGE = 6 * 1024 * 1024;

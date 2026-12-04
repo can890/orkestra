@@ -298,3 +298,37 @@ describe('collectUserTurnUnits', () => {
     expect(indices).toEqual([0, 2]);
   });
 });
+
+describe('flatten — leaked system message filtering', () => {
+  const LEAK =
+    'user\nThe following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as important information to pay attention to.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-04T19:06:12Z sender=s/task-1 priority=MESSAGE_PRIORITY_HIGH content=Background command is still running\n</SYSTEM_MESSAGE>';
+
+  it('strips leaked SYSTEM_MESSAGE from committed assistant replies and drops leak-only items', () => {
+    const tx = createTranscript();
+    tx.history.seed([
+      turn(
+        't1',
+        0,
+        userMsg('u1', 0),
+        { kind: 'message', id: 'a1', seq: 1, role: 'assistant', text: `Kontrol ediyorum.\n${LEAK}` },
+        { kind: 'message', id: 'a2', seq: 2, role: 'assistant', text: LEAK }
+      ),
+    ]);
+    const units = flattenCommitted(tx);
+    expect(units).toHaveLength(2);
+    expect((units[1]?.data as { text?: string })?.text).toBe('Kontrol ediyorum.');
+  });
+
+  it('hides partial leaked SYSTEM_MESSAGE prefix on active streaming assistant replies', () => {
+    const tx = createTranscript();
+    driveEvent(tx, {
+      type: 'message_chunk',
+      id: 'streaming',
+      role: 'assistant',
+      text: 'Test ediyorum.\nuser\nThe following is a <SYS',
+    });
+    const active = flattenActive(tx);
+    expect(active).toHaveLength(1);
+    expect((active[0]?.data as { text?: string })?.text).toBe('Test ediyorum.');
+  });
+});

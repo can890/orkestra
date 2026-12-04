@@ -473,4 +473,75 @@ describe('ConversationTranscriptCache', () => {
     cache.remove('fork-child-1');
     expect(cache.readPrefixTurns('fork-child-1')).toEqual([]);
   });
+
+  it('strips leaked SYSTEM_MESSAGE blocks from cached KV turns and Antigravity disk transcripts', async () => {
+    const leak =
+      'user\nThe following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as important information to pay attention to.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-04T19:06:12Z sender=s/task-1 priority=MESSAGE_PRIORITY_HIGH content=Background command is still running\n</SYSTEM_MESSAGE>';
+
+    // 1) Legacy dirty KV cache row
+    const dirtyTurns = [
+      {
+        id: 't1',
+        seq: 0,
+        initiator: 'user',
+        items: [
+          { kind: 'message', id: 'u1', seq: 0, role: 'user', text: 'Durum ne?' },
+          {
+            kind: 'message',
+            id: 'a1',
+            seq: 1,
+            role: 'assistant',
+            text: `Sunucuya bağlandım.\n${leak}`,
+          },
+          { kind: 'message', id: 'a2', seq: 2, role: 'assistant', text: leak },
+        ],
+      },
+    ];
+    sqlite
+      .prepare(`INSERT INTO kv (key, value, updated_at) VALUES (?, ?, ?)`)
+      .run('transcript:cache:conv-dirty-kv', JSON.stringify(dirtyTurns), 1700000000);
+
+    const cache = new ConversationTranscriptCache(db, { homeDir });
+    const kvRes = await cache.readInstantTranscript('conv-dirty-kv');
+    expect(kvRes.source).toBe('cache');
+    expect(kvRes.turns[0]?.items).toHaveLength(2);
+    expect(kvRes.turns[0]?.items[1]).toMatchObject({
+      role: 'assistant',
+      text: 'Sunucuya bağlandım.',
+    });
+
+    // 2) Antigravity disk transcript
+    sqlite
+      .prepare(
+        `INSERT INTO conversations (id, title, provider, provider_session_id, location) VALUES (?, ?, ?, ?, ?)`
+      )
+      .run('conv-dirty-disk', 'Disk Chat', 'antigravity', 'native-dirty-1', 'local');
+    const brainLogDir = join(
+      homeDir,
+      '.gemini',
+      'antigravity-cli',
+      'brain',
+      'native-dirty-1',
+      '.system_generated',
+      'logs'
+    );
+    await mkdir(brainLogDir, { recursive: true });
+    await writeFile(
+      join(brainLogDir, 'transcript.jsonl'),
+      [
+        JSON.stringify({ type: 'USER_INPUT', content: '<USER_REQUEST>Kontrol et</USER_REQUEST>' }),
+        JSON.stringify({ type: 'PLANNER_RESPONSE', content: `Hemen bakıyorum.\n${leak}` }),
+        JSON.stringify({ type: 'PLANNER_RESPONSE', content: leak }),
+      ].join('\n'),
+      'utf8'
+    );
+
+    const diskRes = await cache.readInstantTranscript('conv-dirty-disk');
+    expect(diskRes.source).toBe('disk');
+    expect(diskRes.turns[0]?.items).toHaveLength(2);
+    expect(diskRes.turns[0]?.items[1]).toMatchObject({
+      role: 'assistant',
+      text: 'Hemen bakıyorum.',
+    });
+  });
 });

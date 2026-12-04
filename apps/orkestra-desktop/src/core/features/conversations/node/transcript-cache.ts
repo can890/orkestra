@@ -5,6 +5,7 @@ import {
   mergeReplayedAttachments,
   readReplayedUserText,
   replayedImageAttachment,
+  stripLeakedSystemMessages,
   type TranscriptMessage,
   type TranscriptTurn,
 } from '@orkestra/core/runtimes/acp/api/client';
@@ -199,7 +200,7 @@ async function parseAntigravityMessages(
         createdAt: ts,
       });
     } else if (obj.type === 'PLANNER_RESPONSE' && typeof obj.content === 'string') {
-      const clean = stripOrkestraContext(obj.content);
+      const clean = stripOrkestraContext(stripLeakedSystemMessages(obj.content));
       if (!clean) continue;
       out.push({
         itemId: typeof obj.id === 'string' && obj.id ? obj.id : `agy-assistant-${i}`,
@@ -488,6 +489,44 @@ function normalizeCachedMessage(
   };
 }
 
+function sanitizeCachedAssistantItem<T>(item: T): T | null {
+  if (!item || typeof item !== 'object') return item;
+  const rec = item as {
+    kind?: unknown;
+    role?: unknown;
+    text?: unknown;
+    artifacts?: unknown[];
+  };
+  if (rec.kind !== 'message' || rec.role !== 'assistant' || typeof rec.text !== 'string') {
+    return item;
+  }
+  const cleaned = stripLeakedSystemMessages(rec.text);
+  if (cleaned === rec.text) return item;
+  if (!cleaned.trim() && !(Array.isArray(rec.artifacts) && rec.artifacts.length > 0)) {
+    return null;
+  }
+  return { ...item, text: cleaned };
+}
+
+function sanitizeAssistantMessagesInTurns<T extends { items: readonly unknown[] }>(
+  turns: readonly T[]
+): T[] {
+  let changed = false;
+  const out = turns.map((turn) => {
+    let itemsChanged = false;
+    const nextItems: unknown[] = [];
+    for (const item of turn.items) {
+      const next = sanitizeCachedAssistantItem(item);
+      if (next !== item) itemsChanged = true;
+      if (next !== null) nextItems.push(next);
+    }
+    if (!itemsChanged) return turn;
+    changed = true;
+    return { ...turn, items: nextItems };
+  });
+  return changed ? out : (turns as T[]);
+}
+
 function serializeTurnsBounded<T>(turns: readonly T[]): string | null {
   if (turns.length === 0) return null;
   let slice =
@@ -545,7 +584,7 @@ export class ConversationTranscriptCache {
   save(conversationId: string, turns: readonly TranscriptTurn[]): void {
     if (!conversationId || turns.length === 0) return;
     if (typeof this.db?.insert !== 'function') return;
-    const json = serializeTurnsBounded(turns);
+    const json = serializeTurnsBounded(sanitizeAssistantMessagesInTurns(turns));
     if (!json) return;
     try {
       this.db
@@ -598,7 +637,7 @@ export class ConversationTranscriptCache {
       if (!row?.value) return [];
       const parsed: unknown = JSON.parse(row.value);
       if (!Array.isArray(parsed) || parsed.length === 0) return [];
-      return parsed.filter(
+      const valid = parsed.filter(
         (turn): turn is StoredPrefixTurn =>
           Boolean(turn) &&
           typeof turn === 'object' &&
@@ -606,6 +645,7 @@ export class ConversationTranscriptCache {
           typeof (turn as { seq?: unknown }).seq === 'number' &&
           Array.isArray((turn as { items?: unknown }).items)
       );
+      return sanitizeAssistantMessagesInTurns(valid);
     } catch {
       return [];
     }
@@ -756,7 +796,7 @@ export class ConversationTranscriptCache {
       if (!row?.value) return null;
       const parsed: unknown = JSON.parse(row.value);
       if (!Array.isArray(parsed) || parsed.length === 0) return null;
-      const turns = parsed as TranscriptTurn[];
+      const turns = sanitizeAssistantMessagesInTurns(parsed as TranscriptTurn[]);
       return normalize
         ? turns.map((turn) => ({
             ...turn,
@@ -808,7 +848,8 @@ export class ConversationTranscriptCache {
       const items: TranscriptTurn['items'] = [];
       for (const item of turn.items) {
         if (item.kind !== 'message' || item.role !== 'user') {
-          items.push(item);
+          const sanitized = sanitizeCachedAssistantItem(item);
+          if (sanitized !== null) items.push(sanitized);
           continue;
         }
         const content =
@@ -950,10 +991,12 @@ export class ConversationTranscriptCache {
         const r = rows[i];
         if (!r || typeof r.content !== 'string' || !r.content.trim()) continue;
         const role = r.role === 'user' ? 'user' : 'assistant';
+        const text = role === 'assistant' ? stripLeakedSystemMessages(r.content) : r.content;
+        if (!text.trim()) continue;
         messages.push({
           itemId: typeof r.item_id === 'string' && r.item_id ? r.item_id : `fts-${i}`,
           role,
-          text: r.content,
+          text,
           ...(typeof r.created_at === 'number' && Number.isFinite(r.created_at)
             ? { createdAt: r.created_at }
             : {}),

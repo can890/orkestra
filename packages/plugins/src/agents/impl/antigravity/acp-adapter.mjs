@@ -7,7 +7,11 @@ import { dirname, join, isAbsolute, sep } from 'node:path';
 import { createInterface } from 'node:readline';
 import { StringDecoder } from 'node:string_decoder';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { rebuildAntigravityUserChunk } from '@orkestra/core/runtimes/acp/api/replay-node';
+import {
+  createLeakedSystemMessageFilter,
+  rebuildAntigravityUserChunk,
+  stripLeakedSystemMessages,
+} from '@orkestra/core/runtimes/acp/api/replay-node';
 import {
   ACP_CANCEL_GRACE_MS,
   ACP_PROBE_TIMEOUT_MS,
@@ -1064,17 +1068,20 @@ export function parseSubagentTranscript(rawText) {
           }
         });
       }
-      if (typeof step.content === 'string' && step.content.trim()) {
-        const text = truncateText(step.content, 16000);
-        if (!summary) summary = text;
-        activities.push({
-          id: `resp-${stepIndex}`,
-          kind: 'message',
-          title: 'Yanıt',
-          detail: truncateText(step.content, 360),
-          status: step.status === 'DONE' ? 'done' : 'running',
-          ...(timestamp ? { timestamp } : {}),
-        });
+      if (typeof step.content === 'string') {
+        const cleanedContent = stripLeakedSystemMessages(step.content);
+        if (cleanedContent.trim()) {
+          const text = truncateText(cleanedContent, 16000);
+          if (!summary) summary = text;
+          activities.push({
+            id: `resp-${stepIndex}`,
+            kind: 'message',
+            title: 'Yanıt',
+            detail: truncateText(cleanedContent, 360),
+            status: step.status === 'DONE' ? 'done' : 'running',
+            ...(timestamp ? { timestamp } : {}),
+          });
+        }
       }
     }
   }
@@ -1846,9 +1853,12 @@ export class AntigravityBridge {
           begin();
           send('user_message_chunk', content, ts);
         } else if (row.type === 'PLANNER_RESPONSE') {
-          if (typeof row.content === 'string' && row.content.trim()) {
-            begin();
-            send('agent_message_chunk', row.content, ts);
+          if (typeof row.content === 'string') {
+            const cleaned = stripLeakedSystemMessages(row.content);
+            if (cleaned.trim()) {
+              begin();
+              send('agent_message_chunk', cleaned, ts);
+            }
           }
           if (Array.isArray(row.tool_calls)) {
             row.tool_calls.forEach((tool, i) => {
@@ -2247,7 +2257,8 @@ export class AntigravityBridge {
     }
     await proc.done;
   }
-  emitAgentText(sessionId, proc, stepIndex, text) {
+  emitRawAgentText(sessionId, proc, stepIndex, text) {
+    if (!text) return;
     if (
       proc.lastResponseStepIndex !== null &&
       proc.lastResponseStepIndex !== stepIndex &&
@@ -2266,6 +2277,30 @@ export class AntigravityBridge {
       sessionUpdate: 'agent_message_chunk',
       content: { type: 'text', text },
     });
+  }
+  flushAgentText(sessionId, proc) {
+    if (!proc?.agentTextFilter) return;
+    const tail = proc.agentTextFilter.flush();
+    const step = proc.agentTextFilterStep;
+    proc.agentTextFilterStep = null;
+    if (tail) this.emitRawAgentText(sessionId, proc, step, tail);
+  }
+  emitAgentText(sessionId, proc, stepIndex, text, finalize = false) {
+    if (typeof text !== 'string' || !text) {
+      if (finalize) this.flushAgentText(sessionId, proc);
+      return;
+    }
+    if (!proc.agentTextFilter) proc.agentTextFilter = createLeakedSystemMessageFilter();
+    if (proc.agentTextFilterStep !== null && proc.agentTextFilterStep !== stepIndex) {
+      this.flushAgentText(sessionId, proc);
+    }
+    proc.agentTextFilterStep = stepIndex ?? proc.agentTextFilterStep;
+    let clean = proc.agentTextFilter.push(text);
+    if (finalize) {
+      clean += proc.agentTextFilter.flush();
+      proc.agentTextFilterStep = null;
+    }
+    if (clean) this.emitRawAgentText(sessionId, proc, stepIndex, clean);
   }
   transcriptPath(nativeId) {
     return typeof nativeId === 'string' && UUID.test(nativeId)
@@ -2471,7 +2506,11 @@ export class AntigravityBridge {
         !proc.mirroredSteps.has(step)
       ) {
         proc.mirroredSteps.add(step);
-        this.emitAgentText(sessionId, proc, step, row.content);
+        const cleaned = stripLeakedSystemMessages(row.content);
+        if (cleaned.trim()) {
+          this.flushAgentText(sessionId, proc);
+          this.emitRawAgentText(sessionId, proc, step, cleaned);
+        }
       }
       return;
     }
@@ -2542,9 +2581,12 @@ export class AntigravityBridge {
     if (u.step_type === 'agent_response' && u.text_delta && proc.mirroredSteps.has(stepIndex)) {
       if (proc.currentTurn) proc.currentTurn.emitted = true;
     } else if (u.step_type === 'agent_response' && u.text_delta) {
-      this.emitAgentText(sessionId, proc, u.step_index, u.text_delta);
+      this.emitAgentText(sessionId, proc, u.step_index, u.text_delta, u.state === 'DONE');
+    } else if (u.step_type === 'agent_response' && u.state === 'DONE') {
+      this.flushAgentText(sessionId, proc);
     }
     if (u.step_type === 'tool') {
+      this.flushAgentText(sessionId, proc);
       const planEntries = extractAgyPlanEntries(u.tool_name, u.tool_info?.parameters);
       if (planEntries !== null) {
         if (planEntries.length > 0) {
@@ -2846,6 +2888,8 @@ export class AntigravityBridge {
       subagentWatchers: new Map(),
       lastResponseStepIndex: null,
       lastResponseEndedWithNewline: true,
+      agentTextFilter: createLeakedSystemMessageFilter(),
+      agentTextFilterStep: null,
       discarded: false,
       // Background-task tracking (see BACKGROUND_POLL_MS).
       activeTools: new Map(), // toolCallId -> { stepIndex, name }
@@ -2876,6 +2920,7 @@ export class AntigravityBridge {
           }
           const turn = proc.currentTurn;
           if (turn) {
+            this.flushAgentText(sessionId, proc);
             const ended = turn.cancelled
               ? this.backgroundStopReason()
               : final?.status === 'SUCCESS'
@@ -2902,10 +2947,14 @@ export class AntigravityBridge {
                 );
               } else {
                 if (!turn.emitted) {
-                  if (final.response) {
+                  const cleanedFinal =
+                    typeof final.response === 'string'
+                      ? stripLeakedSystemMessages(final.response)
+                      : '';
+                  if (cleanedFinal.trim()) {
                     this.update(sessionId, {
                       sessionUpdate: 'agent_message_chunk',
-                      content: { type: 'text', text: final.response },
+                      content: { type: 'text', text: cleanedFinal },
                     });
                   } else if (turn.deniedTools?.length > 0) {
                     const names = [...new Set(turn.deniedTools)].join(', ');
@@ -3072,6 +3121,8 @@ export class AntigravityBridge {
       proc.transcript = cursor;
       proc.lastResponseStepIndex = null;
       proc.lastResponseEndedWithNewline = true;
+      proc.agentTextFilter?.reset();
+      proc.agentTextFilterStep = null;
       proc.child.stdin.write(JSON.stringify({ event: 'user', message: { content: text } }) + '\n');
       return await turnPromise;
     } catch (error) {
@@ -3216,6 +3267,8 @@ export class AntigravityBridge {
       subagentWatchers: new Map(),
       lastResponseStepIndex: null,
       lastResponseEndedWithNewline: true,
+      agentTextFilter: createLeakedSystemMessageFilter(),
+      agentTextFilterStep: null,
       discarded: false,
       activeTools: new Map(),
       backgroundTasks: new Map(),
@@ -3340,6 +3393,8 @@ export class AntigravityBridge {
     proc.transcript = cursor;
     proc.lastResponseStepIndex = null;
     proc.lastResponseEndedWithNewline = true;
+    proc.agentTextFilter?.reset();
+    proc.agentTextFilterStep = null;
     this.sendAcpPrompt(sessionId, proc, turn, text, false);
   }
   // One `session/prompt` of a turn's chain. The user-visible turn spans the whole chain: agy
@@ -3391,6 +3446,7 @@ export class AntigravityBridge {
     const stopReason = final?.result?.stopReason;
     const cancelled = turn.cancelled || stopReason === 'cancelled';
     const failed = !cancelled && Boolean(final?.error);
+    this.flushAgentText(sessionId, proc);
     this.endBackgroundTracking(
       sessionId,
       proc,
@@ -3453,8 +3509,10 @@ export class AntigravityBridge {
         return;
       }
       case 'agent_thought_chunk':
-        if (u.content?.type === 'text' && u.content.text)
+        if (u.content?.type === 'text' && u.content.text) {
+          this.flushAgentText(sessionId, proc);
           this.update(sessionId, { sessionUpdate: 'agent_thought_chunk', content: u.content });
+        }
         return;
       case 'tool_call':
       case 'tool_call_update': {
@@ -3466,6 +3524,7 @@ export class AntigravityBridge {
         // A closed background row keeps its final state; agy may repeat the end.
         if (known?.closed) return;
         if (!known) {
+          this.flushAgentText(sessionId, proc);
           known = { key: `acp-${++proc.acpToolSeq}` };
           proc.acpTools.set(u.toolCallId, known);
           // Text after a tool is a new reply segment.

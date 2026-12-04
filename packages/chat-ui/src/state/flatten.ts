@@ -38,6 +38,7 @@
  *                                 ChatRoot for the pinned-header overlay.
  */
 
+import { stripLeakedSystemMessages } from '@orkestra/core/runtimes/acp/api/client';
 import { mcpAppsOfNode } from '@components/rows/mcp-app/mcp-app-node';
 import { isMiniTerminalNode } from '@components/rows/mini-terminal/mini-terminal-node';
 import { isOrchestraSpawnNode } from '@components/rows/tools/subagent/orchestra-tool';
@@ -186,7 +187,7 @@ export function flattenTier(
         if (
           candidate.kind === 'message' &&
           (candidate as ChatMessage).role === 'assistant' &&
-          (candidate as ChatMessage).text.trim().length > 0
+          stripLeakedSystemMessages((candidate as ChatMessage).text).trim().length > 0
         ) {
           terminalAssistantItemId = candidate.id;
           break;
@@ -227,26 +228,34 @@ export function flattenTier(
       if (item.kind !== 'thinking') {
         if (item.kind === 'message' && (item as ChatMessage).role === 'assistant') {
           const msg = item as ChatMessage;
+          const isTrailingStreaming = ctx.active && i === items.length - 1;
+          const cleanedText = stripLeakedSystemMessages(msg.text, {
+            streaming: isTrailingStreaming,
+          });
+          if (!cleanedText.trim() && !(msg.artifacts && msg.artifacts.length > 0)) {
+            i += 1;
+            continue;
+          }
+          const cleanMsg = cleanedText === msg.text ? msg : { ...msg, text: cleanedText };
           if (ctx.active) {
             // Uzun çalışan bir turda yalnızca son öğe hâlâ akış halindeyse streaming=true olsun;
             // önceki ara asistan yanıtları saatlerini ve eylemlerini hemen gösterebilsin.
-            const isTrailingStreaming = i === items.length - 1;
-            segmentItem({ ...msg, streaming: isTrailingStreaming });
-          } else if (msg.id === terminalAssistantItemId && completedTurnMeta) {
+            segmentItem({ ...cleanMsg, streaming: isTrailingStreaming });
+          } else if (cleanMsg.id === terminalAssistantItemId && completedTurnMeta) {
             const nextDuration = completedTurnMeta.durationMs;
             const nextCompletedAt =
-              msg.createdAt === undefined ? completedTurnMeta.completedAt : undefined;
+              cleanMsg.createdAt === undefined ? completedTurnMeta.completedAt : undefined;
             if (nextDuration !== undefined || nextCompletedAt !== undefined) {
               segmentItem({
-                ...msg,
+                ...cleanMsg,
                 ...(nextDuration !== undefined ? { turnDurationMs: nextDuration } : {}),
                 ...(nextCompletedAt !== undefined ? { createdAt: nextCompletedAt } : {}),
               });
             } else {
-              segmentItem(item);
+              segmentItem(cleanMsg);
             }
           } else {
-            segmentItem(item);
+            segmentItem(cleanMsg);
           }
         } else {
           segmentItem(item);
@@ -471,7 +480,7 @@ function shouldShowWorking(items: readonly ChatItem[]): boolean {
     last &&
     last.kind === 'message' &&
     (last as ChatMessage).role === 'assistant' &&
-    (last as ChatMessage).text.trim().length > 0
+    stripLeakedSystemMessages((last as ChatMessage).text, { streaming: true }).trim().length > 0
   ) {
     return false;
   }

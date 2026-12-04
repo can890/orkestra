@@ -1,5 +1,8 @@
 import type { ChatItem, PrefixTranscriptTurn, TranscriptTurn } from '@orkestra/chat-ui';
-import { toolGroupDisplayLabel } from '@orkestra/core/runtimes/acp/api/client';
+import {
+  stripLeakedSystemMessages,
+  toolGroupDisplayLabel,
+} from '@orkestra/core/runtimes/acp/api/client';
 
 export type ExportableTurn =
   | TranscriptTurn
@@ -54,7 +57,8 @@ function formatItemAsMarkdown(rawItem: ChatItem | Record<string, unknown>): stri
 
   switch (item.kind) {
     case 'message': {
-      const text = item.text.trim();
+      const raw = item.role === 'assistant' ? stripLeakedSystemMessages(item.text) : item.text;
+      const text = raw.trim();
       if (!text) return null;
       if (item.role === 'user') return `### Kullanıcı\n\n${text}`;
       if (item.role === 'assistant') return `### Asistan\n\n${text}`;
