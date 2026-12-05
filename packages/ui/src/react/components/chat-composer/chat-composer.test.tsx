@@ -10,6 +10,7 @@ vi.mock('../prompt-editor/prompt-editor', () => ({
   ),
 }));
 
+import { Tooltip } from '../../primitives/tooltip';
 import { ChatComposer } from './index';
 
 afterEach(cleanup);
@@ -562,5 +563,27 @@ describe('ChatComposer', () => {
     expect(placeholderFor('steer')).toBe('Yazın; Enter ile işi durdurmadan araya girer');
     expect(placeholderFor('queue')).toBe('Sıraya almak için Enter tuşuna basın');
     expect(placeholderFor(undefined)).toBe('Sıraya almak için Enter tuşuna basın');
+  });
+
+  it('invokes onAttach when clicking the leading + button inside Tooltip.Provider', () => {
+    const onAttach = vi.fn();
+    const { getByRole, rerender } = render(
+      <Tooltip.Provider delay={300}>
+        <ChatComposer onSubmit={() => {}} onAttach={onAttach} />
+      </Tooltip.Provider>
+    );
+
+    const attach = getByRole('button', { name: 'Dosya ekle' });
+    fireEvent.pointerDown(attach);
+    fireEvent.click(attach);
+    expect(onAttach).toHaveBeenCalledTimes(1);
+
+    rerender(
+      <Tooltip.Provider delay={300}>
+        <ChatComposer disabled onSubmit={() => {}} onAttach={onAttach} />
+      </Tooltip.Provider>
+    );
+    fireEvent.click(getByRole('button', { name: 'Dosya ekle' }));
+    expect(onAttach).toHaveBeenCalledTimes(1);
   });
 });

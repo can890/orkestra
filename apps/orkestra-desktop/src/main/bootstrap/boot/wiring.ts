@@ -122,6 +122,8 @@ export function createDesktopWireOptions(
       checkInstalledApps: () => appOperations.checkInstalledApps(),
       listInstalledFonts: (input) => appOperations.listInstalledFonts(input),
       openSelectDirectoryDialog: (input) => appOperations.openSelectDirectoryDialog(input),
+      openSelectFilesDialog: (input) => appOperations.openSelectFilesDialog(input),
+      readPickedFile: ({ token }) => appOperations.readPickedFile(token),
       openSelectAudioFileDialog: (input) => appOperations.openSelectAudioFileDialog(input),
       saveTextFile: (input) => appOperations.saveTextFile(input),
       readAudioFileDataUrl: ({ filePath }) => appOperations.readAudioFileDataUrl(filePath),

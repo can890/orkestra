@@ -10,10 +10,13 @@ import {
 
 const mocks = vi.hoisted(() => ({
   exec: vi.fn(),
+  execFile: vi.fn(),
   getVersion: vi.fn(() => '1.1.27'),
   openExternal: vi.fn(),
   openPath: vi.fn(),
   showItemInFolder: vi.fn(),
+  showOpenDialog: vi.fn(),
+  showSaveDialog: vi.fn(),
   workspaceGet: vi.fn(),
   filesRealPath: vi.fn(),
   menuPopup: vi.fn(),
@@ -27,6 +30,7 @@ const mocks = vi.hoisted(() => ({
 
 vi.mock('node:child_process', () => ({
   exec: mocks.exec,
+  execFile: mocks.execFile,
 }));
 
 vi.mock('electron', () => ({
@@ -39,7 +43,8 @@ vi.mock('electron', () => ({
     writeText: mocks.clipboardWriteText,
   },
   dialog: {
-    showOpenDialog: vi.fn(),
+    showOpenDialog: mocks.showOpenDialog,
+    showSaveDialog: mocks.showSaveDialog,
   },
   shell: {
     openExternal: mocks.openExternal,
@@ -72,6 +77,7 @@ vi.mock('@main/host/events', () => ({
 
 vi.mock('@main/lib/logger', () => ({
   log: {
+    warn: vi.fn(),
     error: vi.fn(),
   },
 }));
@@ -407,5 +413,83 @@ describe('AppService.showTerminalContextMenu', () => {
     copyItem?.click?.({} as Electron.MenuItem, undefined as never, undefined as never);
 
     expect(mocks.clipboardWriteText).toHaveBeenCalledWith('   ');
+  });
+});
+
+describe('AppService.openSelectFilesDialog & readPickedFile', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    setPlatform('linux');
+  });
+
+  afterEach(() => {
+    if (originalPlatform) Object.defineProperty(process, 'platform', originalPlatform);
+  });
+
+  it('returns capability tokens for picked files and streams each file once', async () => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'orkestra-pick-'));
+    try {
+      const filePath = path.join(dir, 'not.txt');
+      await writeFile(filePath, 'merhaba sovra', 'utf8');
+      mocks.showOpenDialog.mockResolvedValueOnce({
+        canceled: false,
+        filePaths: [filePath],
+      });
+
+      const picked = await appService.openSelectFilesDialog({
+        title: 'Dosya seç',
+        message: 'Dosya seçin',
+      });
+
+      expect(picked.canceled).toBe(false);
+      expect(picked.files).toHaveLength(1);
+      expect(picked.files[0]).toMatchObject({
+        name: 'not.txt',
+        mimeType: 'text/plain',
+        size: Buffer.byteLength('merhaba sovra'),
+      });
+
+      const token = picked.files[0]!.token;
+      const downloaded = await appService.readPickedFile(token);
+      expect(downloaded.success).toBe(true);
+      if (downloaded.success) {
+        const chunks: Uint8Array[] = [];
+        for await (const chunk of downloaded.data.source) {
+          chunks.push(chunk);
+        }
+        expect(Buffer.concat(chunks).toString('utf8')).toBe('merhaba sovra');
+      }
+
+      // One-time token: second read is rejected.
+      const replay = await appService.readPickedFile(token);
+      expect(replay.success).toBe(false);
+      if (!replay.success) {
+        expect(replay.error.type).toBe('not_found');
+      }
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('returns canceled when the user closes the file picker without picking files', async () => {
+    mocks.showOpenDialog.mockResolvedValueOnce({
+      canceled: true,
+      filePaths: [],
+    });
+
+    const picked = await appService.openSelectFilesDialog({
+      title: 'Dosya seç',
+      message: 'Dosya seçin',
+    });
+
+    expect(picked).toEqual({ canceled: true, files: [] });
+  });
+
+  it('rejects unknown file tokens without touching disk', async () => {
+    const result = await appService.readPickedFile('nonexistent-token');
+    expect(result.success).toBe(false);
+    if (!result.success) {
+      expect(result.error.type).toBe('not_found');
+    }
   });
 });

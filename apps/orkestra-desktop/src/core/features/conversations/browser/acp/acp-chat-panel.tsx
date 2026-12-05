@@ -1,5 +1,5 @@
 import type { PromptPlacement } from '@orkestra/core/runtimes/acp/api/client';
-import type { AttachmentRef } from '@orkestra/core/services/attachments/api';
+import { MAX_ATTACHMENT_BYTES, type AttachmentRef } from '@orkestra/core/services/attachments/api';
 import type { AgentProviderId } from '@orkestra/plugins/agents/types';
 import {
   ChatComposer,
@@ -679,6 +679,7 @@ const ComposerForStore = observer(function ComposerForStore({
 }) {
   const editorApiRef = useRef<PromptEditorRef | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const filePickerOpenRef = useRef(false);
   const runDoctorRef = useRef<(() => Promise<void>) | null>(null);
   const [uploadsPending, setUploadsPending] = useState(0);
   const [replyQuote, setReplyQuote] = useState<string | null>(null);
@@ -1285,10 +1286,6 @@ const ComposerForStore = observer(function ComposerForStore({
     [store, providerId]
   );
 
-  const handleAttach = useCallback(() => {
-    fileInputRef.current?.click();
-  }, []);
-
   const addFileMentions = useCallback(
     async (files: File[]) => {
       setUploadsPending((count) => count + 1);
@@ -1445,6 +1442,99 @@ const ComposerForStore = observer(function ComposerForStore({
     },
     [addFileMentions, addImageFiles]
   );
+
+  const handleAttach = useCallback(() => {
+    if (filePickerOpenRef.current) return;
+    filePickerOpenRef.current = true;
+    void (async () => {
+      try {
+        const hostClient = await getHostClient();
+        const picked = await hostClient.openSelectFilesDialog({
+          title: 'Dosya seç',
+          message: 'Sohbete eklemek istediğiniz dosyaları seçin',
+        });
+        if (picked.canceled || picked.files.length === 0) return;
+
+        const imageFiles: File[] = [];
+        const videoFiles: File[] = [];
+        const streamedAttachments: AcpPromptAttachment[] = [];
+
+        setUploadsPending((count) => count + 1);
+        try {
+          for (const entry of picked.files) {
+            if (entry.size > MAX_ATTACHMENT_BYTES) {
+              toast.error('Dosya eklenemedi', {
+                description: `${entry.name}: dosya boyutu 250 MB sınırını aşıyor.`,
+              });
+              continue;
+            }
+            const downloaded = await hostClient.readPickedFile({ token: entry.token });
+            if (!downloaded.success) {
+              toast.error('Dosya eklenemedi', {
+                description: downloaded.error.message || entry.name,
+              });
+              continue;
+            }
+
+            const isImage = shouldUseAcpImageAttachment({
+              name: entry.name,
+              type: entry.mimeType,
+            });
+            const isVideo = entry.mimeType.toLowerCase().startsWith('video/');
+
+            if (isImage || isVideo) {
+              const bytes = await downloaded.data.bytes();
+              const file = new File([new Uint8Array(bytes)], entry.name, {
+                type: entry.mimeType,
+              });
+              if (isImage) {
+                imageFiles.push(file);
+              } else {
+                videoFiles.push(file);
+              }
+              continue;
+            }
+
+            try {
+              const ref = await store.uploadAttachment({
+                source: downloaded.data.chunks(),
+                size: downloaded.data.meta.size ?? entry.size,
+                mimeType: entry.mimeType,
+                name: entry.name,
+              });
+              if (ref) {
+                streamedAttachments.push({
+                  ref: { type: 'attachment', id: ref.id, name: ref.name, mimeType: ref.mimeType },
+                });
+              }
+            } catch (error) {
+              downloaded.data.cancel();
+              toast.error('Dosya eklenemedi', {
+                description: error instanceof Error ? error.message : entry.name,
+              });
+            }
+          }
+
+          if (streamedAttachments.length > 0) {
+            store.addDraftAttachments(streamedAttachments);
+          }
+        } finally {
+          setUploadsPending((count) => count - 1);
+        }
+
+        const followUps: Promise<void>[] = [];
+        if (imageFiles.length > 0) followUps.push(addImageFiles(imageFiles));
+        if (videoFiles.length > 0) followUps.push(addFileMentions(videoFiles));
+        if (followUps.length > 0) await Promise.all(followUps);
+        editorApiRef.current?.focus();
+      } catch (error) {
+        log.warn('Native file picker failed; falling back to HTML file input', { error });
+        fileInputRef.current?.click();
+      } finally {
+        filePickerOpenRef.current = false;
+      }
+    })();
+  }, [addFileMentions, addImageFiles, store]);
 
   const workspaceId = useObserver(
     () => asProvisioned(getTaskStore(store.projectId, store.taskId))?.workspaceId

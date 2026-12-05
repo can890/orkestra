@@ -1,14 +1,18 @@
 import { exec } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { createReadStream } from 'node:fs';
 import { readFile, realpath, stat, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { extname, resolve, sep } from 'node:path';
+import { basename, extname, resolve, sep } from 'node:path';
 import type { HostRef } from '@orkestra/core/primitives/host/api';
 import { parsePortableRelativePath, type HostFileRef } from '@orkestra/core/primitives/path/api';
 import type { FsError } from '@orkestra/core/runtimes/files/api';
+import { MAX_ATTACHMENT_BYTES } from '@orkestra/core/services/attachments/api';
 import { err, ok, type Result } from '@orkestra/shared';
 import type { Disposable } from '@orkestra/shared/concurrency';
 import { eq } from 'drizzle-orm';
-import { app, clipboard, dialog, Menu, shell } from 'electron';
+import { app, clipboard, Menu, shell } from 'electron';
+import type { PickedHostFile } from '@core/primitives/desktop-host/api/host-contract';
 import { nativePathFromHost, resolveRelativePath } from '@core/primitives/desktop-runtime/api';
 import {
   getAppById,
@@ -29,6 +33,7 @@ import {
 import { getMainWindow } from '@main/host/window';
 import { buildExternalToolEnv } from '@main/lib/childProcessEnv';
 import { log } from '@main/lib/logger';
+import { showResilientOpenDialog, showResilientSaveDialog } from './native-file-dialog';
 import {
   checkCommand,
   checkMacApp,
@@ -45,6 +50,8 @@ import {
 
 const FONT_CACHE_TTL_MS = 5 * 60 * 1_000;
 const MAX_AUDIO_FILE_BYTES = 20 * 1024 * 1024;
+const PICKED_FILE_TTL_MS = 10 * 60 * 1_000;
+const MAX_PICKED_FILES = 200;
 
 const AUDIO_MIME_TYPES: Record<string, string> = {
   '.aac': 'audio/aac',
@@ -57,6 +64,67 @@ const AUDIO_MIME_TYPES: Record<string, string> = {
   '.wav': 'audio/wav',
   '.webm': 'audio/webm',
 };
+
+const FILE_MIME_TYPES: Record<string, string> = {
+  ...AUDIO_MIME_TYPES,
+  '.avif': 'image/avif',
+  '.bmp': 'image/bmp',
+  '.csv': 'text/csv',
+  '.gif': 'image/gif',
+  '.heic': 'image/heic',
+  '.heif': 'image/heif',
+  '.htm': 'text/html',
+  '.html': 'text/html',
+  '.jpeg': 'image/jpeg',
+  '.jpg': 'image/jpeg',
+  '.js': 'text/javascript',
+  '.json': 'application/json',
+  '.m4v': 'video/x-m4v',
+  '.md': 'text/markdown',
+  '.mjs': 'text/javascript',
+  '.mov': 'video/quicktime',
+  '.mp4': 'video/mp4',
+  '.pdf': 'application/pdf',
+  '.png': 'image/png',
+  '.svg': 'image/svg+xml',
+  '.tif': 'image/tiff',
+  '.tiff': 'image/tiff',
+  '.ts': 'text/typescript',
+  '.tsx': 'text/typescript',
+  '.txt': 'text/plain',
+  '.webp': 'image/webp',
+  '.xml': 'application/xml',
+  '.zip': 'application/zip',
+};
+
+type PickedFileRecord = {
+  readonly path: string;
+  readonly name: string;
+  readonly mimeType: string;
+  readonly size: number;
+  readonly expiresAt: number;
+};
+
+type ReadPickedFileError = {
+  type: 'not_found' | 'expired' | 'too_large' | 'read_failed';
+  message: string;
+};
+
+function inferMimeTypeFromPath(filePath: string): string {
+  const extension = extname(filePath).toLowerCase();
+  return FILE_MIME_TYPES[extension] ?? 'application/octet-stream';
+}
+
+async function* streamFileChunks(filePath: string): AsyncIterable<Uint8Array> {
+  const stream = createReadStream(filePath);
+  try {
+    for await (const chunk of stream) {
+      yield chunk instanceof Uint8Array ? chunk : new Uint8Array(chunk);
+    }
+  } finally {
+    stream.destroy();
+  }
+}
 
 type RemoteTerminalLaunchAttempt = {
   file: string;
@@ -89,6 +157,7 @@ class AppService implements Disposable {
   private cachedAppVersion: string | null = null;
   private cachedAppVersionPromise: Promise<string> | null = null;
   private cachedInstalledFonts: { fonts: string[]; fetchedAt: number } | null = null;
+  private pickedFiles = new Map<string, PickedFileRecord>();
   private emitHostEvent: (event: TerminalContextMenuEvent) => void = () => {};
   private acquireWorkspaceRuntime: WorkspaceRuntimeAcquirer | undefined;
 
@@ -626,12 +695,25 @@ class AppService implements Disposable {
     });
   }
 
+  private prunePickedFiles(now = Date.now()): void {
+    for (const [token, record] of this.pickedFiles) {
+      if (record.expiresAt <= now) {
+        this.pickedFiles.delete(token);
+      }
+    }
+    while (this.pickedFiles.size > MAX_PICKED_FILES) {
+      const oldestKey = this.pickedFiles.keys().next().value;
+      if (!oldestKey) break;
+      this.pickedFiles.delete(oldestKey);
+    }
+  }
+
   async openSelectDirectoryDialog(args: {
     title: string;
     message: string;
     defaultPath?: string;
   }): Promise<string | undefined> {
-    const result = await dialog.showOpenDialog(getMainWindow()!, {
+    const result = await showResilientOpenDialog({
       title: args.title,
       properties: ['openDirectory'],
       message: args.message,
@@ -641,11 +723,96 @@ class AppService implements Disposable {
     return result.filePaths[0];
   }
 
+  async openSelectFilesDialog(args: {
+    title: string;
+    message: string;
+    defaultPath?: string;
+  }): Promise<{ canceled: boolean; files: PickedHostFile[] }> {
+    const result = await showResilientOpenDialog({
+      title: args.title,
+      properties: ['openFile', 'multiSelections'],
+      message: args.message,
+      defaultPath: args.defaultPath,
+    });
+    if (result.canceled || result.filePaths.length === 0) {
+      return { canceled: true, files: [] };
+    }
+
+    const now = Date.now();
+    this.prunePickedFiles(now);
+    const files: PickedHostFile[] = [];
+
+    for (const selectedPath of result.filePaths) {
+      try {
+        const resolvedPath = await realpath(resolve(selectedPath));
+        const fileStat = await stat(resolvedPath);
+        if (!fileStat.isFile()) continue;
+        const token = randomUUID();
+        const name = basename(resolvedPath) || 'attachment';
+        const mimeType = inferMimeTypeFromPath(resolvedPath);
+        this.pickedFiles.set(token, {
+          path: resolvedPath,
+          name,
+          mimeType,
+          size: fileStat.size,
+          expiresAt: now + PICKED_FILE_TTL_MS,
+        });
+        files.push({ token, name, mimeType, size: fileStat.size });
+      } catch (error) {
+        log.warn('Failed to inspect picked file for attachment', { selectedPath, error });
+      }
+    }
+
+    this.prunePickedFiles(now);
+    return { canceled: false, files };
+  }
+
+  async readPickedFile(token: string): Promise<
+    Result<
+      {
+        meta: { name: string; mimeType: string; size: number };
+        source: AsyncIterable<Uint8Array>;
+      },
+      ReadPickedFileError
+    >
+  > {
+    const record = this.pickedFiles.get(token);
+    if (!record) {
+      return err({ type: 'not_found', message: 'Seçilen dosya kaydı bulunamadı.' });
+    }
+    this.pickedFiles.delete(token);
+    if (record.expiresAt <= Date.now()) {
+      return err({ type: 'expired', message: 'Seçilen dosya kaydının süresi doldu.' });
+    }
+
+    try {
+      const fileStat = await stat(record.path);
+      if (!fileStat.isFile()) {
+        return err({ type: 'read_failed', message: `${record.name} okunabilir bir dosya değil.` });
+      }
+      if (fileStat.size > MAX_ATTACHMENT_BYTES) {
+        return err({
+          type: 'too_large',
+          message: `${record.name}: dosya boyutu 250 MB sınırını aşıyor.`,
+        });
+      }
+      return ok({
+        meta: { name: record.name, mimeType: record.mimeType, size: fileStat.size },
+        source: streamFileChunks(record.path),
+      });
+    } catch (error) {
+      return err({
+        type: 'read_failed',
+        message: error instanceof Error ? error.message : 'Dosya okunamadı.',
+      });
+    }
+  }
+
   async openSelectAudioFileDialog(args: {
     title: string;
     message: string;
   }): Promise<string | undefined> {
-    const result = await dialog.showOpenDialog(getMainWindow()!, {
+    const result = await showResilientOpenDialog({
       title: args.title,
       properties: ['openFile'],
       message: args.message,
@@ -666,7 +833,7 @@ class AppService implements Disposable {
     defaultPath: string;
     content: string;
   }): Promise<string | undefined> {
-    const result = await dialog.showSaveDialog(getMainWindow()!, {
+    const result = await showResilientSaveDialog({
       title: args.title,
       defaultPath: args.defaultPath,
       filters: [

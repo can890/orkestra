@@ -175,6 +175,9 @@ export const appOperations = {
   },
   openSelectDirectoryDialog: (args: { title: string; message: string; defaultPath?: string }) =>
     appService.openSelectDirectoryDialog(args),
+  openSelectFilesDialog: (args: { title: string; message: string; defaultPath?: string }) =>
+    appService.openSelectFilesDialog(args),
+  readPickedFile: (token: string) => appService.readPickedFile(token),
   openSelectAudioFileDialog: (args: { title: string; message: string }) =>
     appService.openSelectAudioFileDialog(args),
   saveTextFile: async (args: { title: string; defaultPath: string; content: string }) => {

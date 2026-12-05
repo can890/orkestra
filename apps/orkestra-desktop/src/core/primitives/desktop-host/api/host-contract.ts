@@ -1,5 +1,5 @@
 import { hostFileRefSchema } from '@orkestra/core/primitives/path/api';
-import { defineContract, eventStream, procedure } from '@orkestra/wire/rpc';
+import { defineContract, downloadFile, eventStream, procedure } from '@orkestra/wire/rpc';
 import { z } from 'zod';
 import type { DeepLinkTarget } from '@core/primitives/deep-links/api/deep-link';
 import type { TabNavigationDirection } from '@core/primitives/keybindings/api';
@@ -75,6 +75,20 @@ type NullablePathResult =
 type OptionalPathResult =
   | { success: true; path: string | undefined }
   | { success: false; error: string };
+
+const pickedFileSchema = z.object({
+  token: z.string().min(1),
+  name: z.string().min(1),
+  mimeType: z.string().min(1),
+  size: z.number().int().nonnegative(),
+});
+
+export type PickedHostFile = z.infer<typeof pickedFileSchema>;
+
+const readPickedFileErrorSchema = z.object({
+  type: z.enum(['not_found', 'expired', 'too_large', 'read_failed']),
+  message: z.string(),
+});
 
 export const desktopHostDomain = 'host' as const;
 
@@ -161,6 +175,21 @@ export const desktopHostContract = defineContract({
   openSelectDirectoryDialog: procedure({
     input: z.object({ title: z.string(), message: z.string(), defaultPath: z.string().optional() }),
     output: z.string().optional(),
+  }),
+  openSelectFilesDialog: procedure({
+    input: z.object({
+      title: z.string(),
+      message: z.string(),
+      defaultPath: z.string().optional(),
+    }),
+    output: z.object({
+      canceled: z.boolean(),
+      files: z.array(pickedFileSchema),
+    }),
+  }),
+  readPickedFile: downloadFile({
+    input: z.object({ token: z.string().min(1) }),
+    error: readPickedFileErrorSchema,
   }),
   openSelectAudioFileDialog: procedure({
     input: z.object({ title: z.string(), message: z.string() }),
