@@ -1096,13 +1096,23 @@ export class OrchestraService {
             return this.selectWorkerModel(agent, models, null, effectiveDifficulty);
           })()
         : this.selectWorkerModel(agent, models, requestedModel, effectiveDifficulty);
+    const blueprintAllowsMax =
+      blueprintSlot !== null &&
+      (blueprintSlot.effort === 'xhigh' ||
+        blueprintSlot.effort === 'max' ||
+        /-(xhigh|max|ultra)$/i.test(blueprintSlot.modelId));
     const model =
-      providerId === 'antigravity' && selection.model && !nativeOrchestrator
+      providerId === 'antigravity' && selection.model && !nativeOrchestrator && !blueprintAllowsMax
         ? { ...selection.model, id: capAntigravityModelEffort(selection.model.id) }
         : selection.model;
     const { autoSelected } = selection;
-    const effort =
-      (blueprintSlot ? cappedOrchestraEffort(blueprintSlot.effort) : undefined) ??
+    const blueprintEffort: OrchestraEffort | undefined = blueprintSlot
+      ? blueprintSlot.effort === 'xhigh' || blueprintSlot.effort === 'max'
+        ? 'max'
+        : blueprintSlot.effort
+      : undefined;
+    const effort: OrchestraEffort =
+      blueprintEffort ??
       cappedOrchestraEffort(conductor?.effort) ??
       (conductorProvider === 'antigravity'
         ? orchestraEffortFromModel(conductorModel)
@@ -1180,7 +1190,7 @@ export class OrchestraService {
       difficulty,
       effort: null,
       inheritedModel: inheritedModel !== null,
-      ...(!nativeOrchestrator ? { requestedEffort: effort } : {}),
+      ...(!nativeOrchestrator && effort !== 'max' ? { requestedEffort: effort } : {}),
       description:
         typeof args.description === 'string' && args.description.trim()
           ? args.description.trim()
@@ -1229,7 +1239,7 @@ export class OrchestraService {
             ? args.effort
             : effortForDifficulty(difficulty)
           : effort,
-        capAtHigh: blueprint ? true : !nativeOrchestrator,
+        capAtHigh: blueprint ? !blueprintAllowsMax : !nativeOrchestrator,
         difficulty: effectiveDifficulty,
         model,
       });

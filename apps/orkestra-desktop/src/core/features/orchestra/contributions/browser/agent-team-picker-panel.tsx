@@ -16,10 +16,7 @@ import {
 import { useEffect, useMemo, useState } from 'react';
 import { AgentIcon } from '@core/features/agents/contributions/browser/agent-icon';
 import type { OrchestraSettings, OrchestraWorkerAgent } from '@core/features/orchestra/api/orchestra';
-import {
-  capAntigravityModelEffort,
-  usableOrchestraModels,
-} from '@core/features/orchestra/api/orchestra-models';
+import { usableOrchestraModels } from '@core/features/orchestra/api/orchestra-models';
 import {
   analyzeBlueprintEconomics,
   baseModelFamily,
@@ -110,26 +107,46 @@ function effortFromId(modelId: string): TeamEffortLevel | null {
   const token = match[1]!.toLowerCase();
   if (token === 'low') return 'low';
   if (token === 'medium') return 'medium';
-  return 'high'; // xhigh/max/ultra her zaman high'a düşürülür.
+  if (token === 'high') return 'high';
+  if (token === 'xhigh') return 'xhigh';
+  return 'max';
 }
 
 function stripDisplayEffort(name: string): string {
   return name.replace(DISPLAY_EFFORT_PARENS_RE, '').trim() || name;
 }
 
+const EFFORT_ORDER: readonly TeamEffortLevel[] = ['low', 'medium', 'high', 'xhigh', 'max'];
+
+function providerSeparateEfforts(providerId: string): readonly TeamEffortLevel[] {
+  switch (providerId) {
+    case 'claude':
+    case 'codex':
+      return ['low', 'medium', 'high', 'xhigh', 'max'];
+    case 'kimi':
+      return ['low', 'high', 'max'];
+    default:
+      return ['low', 'medium', 'high', 'xhigh'];
+  }
+}
+
 /**
  * Bir sağlayıcının modellerini normal model seçicideki gibi taban model adıyla gruplar.
- * Böylece "Gemini 4 Neon (Yüksek/Orta/Düşük)" 3 satır yerine tek temiz "Gemini 4 Neon" satırı olur.
+ * Böylece "Gemini 4 Neon (Düşük/Orta/Yüksek/Çok Yüksek)" tek temiz satır olur,
+ * tüm desteklenen efor kademeleri eksiksiz alttaki düşünme şeridinde açılır.
  */
 function buildGroupedModelsForProvider(agent: TeamCandidateAgent): GroupedProviderModel[] {
   const usable = usableOrchestraModels(agent.providerId, agent.models);
   if (usable.length === 0) {
+    const separate = providerSeparateEfforts(agent.providerId);
+    const variants: Partial<Record<TeamEffortLevel, string>> = {};
+    for (const level of separate) variants[level] = '__default__';
     return [
       {
         familyKey: `${agent.providerId}::__default__`,
         providerId: agent.providerId,
         baseName: 'Varsayılan model',
-        variants: { low: '__default__', medium: '__default__', high: '__default__' },
+        variants,
         defaultModelId: '__default__',
         hasEmbeddedEfforts: false,
       },
@@ -138,10 +155,8 @@ function buildGroupedModelsForProvider(agent: TeamCandidateAgent): GroupedProvid
 
   const byFamily = new Map<string, GroupedProviderModel>();
   for (const model of usable) {
-    const cappedId =
-      agent.providerId === 'antigravity' ? capAntigravityModelEffort(model.id) : model.id;
-    const embeddedEffort = effortFromId(cappedId);
-    const family = embeddedEffort ? baseModelFamily(cappedId) : cappedId.toLowerCase();
+    const embeddedEffort = effortFromId(model.id);
+    const family = embeddedEffort ? baseModelFamily(model.id) : model.id.toLowerCase();
     const familyKey = `${agent.providerId}::${family}`;
     const cleanName = stripDisplayEffort(model.name);
 
@@ -152,7 +167,7 @@ function buildGroupedModelsForProvider(agent: TeamCandidateAgent): GroupedProvid
         providerId: agent.providerId,
         baseName: cleanName,
         variants: {},
-        defaultModelId: cappedId,
+        defaultModelId: model.id,
         hasEmbeddedEfforts: Boolean(embeddedEffort),
       };
       byFamily.set(familyKey, group);
@@ -161,20 +176,26 @@ function buildGroupedModelsForProvider(agent: TeamCandidateAgent): GroupedProvid
     if (embeddedEffort) {
       group.hasEmbeddedEfforts = true;
       if (!group.variants[embeddedEffort]) {
-        group.variants[embeddedEffort] = cappedId;
+        group.variants[embeddedEffort] = model.id;
       }
       if (embeddedEffort === 'high') {
-        group.defaultModelId = cappedId;
+        group.defaultModelId = model.id;
       }
     } else {
-      group.variants.low = cappedId;
-      group.variants.medium = cappedId;
-      group.variants.high = cappedId;
-      group.defaultModelId = cappedId;
+      for (const level of providerSeparateEfforts(agent.providerId)) {
+        group.variants[level] = model.id;
+      }
+      group.defaultModelId = model.id;
     }
   }
 
   return Array.from(byFamily.values());
+}
+
+function availableEffortsForGroup(group: GroupedProviderModel | null, providerId: string): TeamEffortLevel[] {
+  if (!group) return [...providerSeparateEfforts(providerId)];
+  const list = EFFORT_ORDER.filter((level) => Boolean(group.variants[level]));
+  return list.length > 0 ? list : [...providerSeparateEfforts(providerId)];
 }
 
 function resolveModelIdForEffort(group: GroupedProviderModel, effort: TeamEffortLevel): string {
@@ -182,8 +203,10 @@ function resolveModelIdForEffort(group: GroupedProviderModel, effort: TeamEffort
   return (
     group.variants[effort] ??
     group.variants.high ??
+    group.variants.xhigh ??
     group.variants.medium ??
     group.variants.low ??
+    group.variants.max ??
     group.defaultModelId
   );
 }
@@ -202,8 +225,7 @@ function compactSlotSummary(
           .replace(/^gemini-4-/i, 'Gemini 4 ')
           .replace(/^claude-/i, 'Claude ')
           .replace(EFFORT_SUFFIX_RE, '');
-  const effortLabel = slot.effort === 'high' ? 'Yüksek' : slot.effort === 'medium' ? 'Orta' : 'Düşük';
-  return `${rawName} · ${effortLabel}`;
+  return `${rawName} · ${EFFORT_LABELS[slot.effort]}`;
 }
 
 function tinySlotName(
@@ -228,12 +250,7 @@ export function buildTeamOrchestraSettings(input: {
   autoApproveWorkers: boolean;
 }): OrchestraSettings {
   const { blueprint, candidates, maxParallel, isolateWorktrees, autoApproveWorkers } = input;
-  const leadModel =
-    blueprint.lead.modelId === '__default__'
-      ? null
-      : blueprint.lead.providerId === 'antigravity'
-        ? capAntigravityModelEffort(blueprint.lead.modelId)
-        : blueprint.lead.modelId;
+  const leadModel = blueprint.lead.modelId === '__default__' ? null : blueprint.lead.modelId;
   return {
     conductorProviderId: blueprint.lead.providerId,
     conductorModel: leadModel,
@@ -284,7 +301,6 @@ const ROLE_META: ReadonlyArray<{
   hint: string;
   dotColor: string;
   activeRing: string;
-  allowedEfforts: readonly TeamEffortLevel[];
 }> = [
   {
     key: 'lead',
@@ -293,7 +309,6 @@ const ROLE_META: ReadonlyArray<{
     hint: 'Planlar ve karar verir · kod yazmaz',
     dotColor: 'bg-blue-400',
     activeRing: 'border-blue-500/45 bg-blue-500/[0.11]',
-    allowedEfforts: ['medium', 'high'],
   },
   {
     key: 'worker',
@@ -302,7 +317,6 @@ const ROLE_META: ReadonlyArray<{
     hint: 'Ayrı klasörlerde yarı maliyetle kodlar',
     dotColor: 'bg-emerald-400',
     activeRing: 'border-emerald-500/45 bg-emerald-500/[0.11]',
-    allowedEfforts: ['low', 'medium', 'high'],
   },
   {
     key: 'verifier',
@@ -311,7 +325,6 @@ const ROLE_META: ReadonlyArray<{
     hint: 'Farklı model · salt-okunur doğrular',
     dotColor: 'bg-rose-400',
     activeRing: 'border-rose-500/45 bg-rose-500/[0.11]',
-    allowedEfforts: ['medium', 'high'],
   },
   {
     key: 'scribe',
@@ -320,7 +333,6 @@ const ROLE_META: ReadonlyArray<{
     hint: 'En ucuz model · ders ve devir notu',
     dotColor: 'bg-amber-400',
     activeRing: 'border-amber-500/45 bg-amber-500/[0.11]',
-    allowedEfforts: ['low', 'medium'],
   },
 ];
 
@@ -328,6 +340,8 @@ const EFFORT_LABELS: Record<TeamEffortLevel, string> = {
   low: 'Düşük',
   medium: 'Orta',
   high: 'Yüksek',
+  xhigh: 'Çok yüksek',
+  max: 'En yüksek',
 };
 
 const PRESET_SHORT_LABELS: Record<string, string> = {
@@ -461,11 +475,14 @@ export function AgentTeamPickerPanel({
   };
 
   const selectModelForActiveRole = (group: GroupedProviderModel) => {
-    if (!activeRoleKey || !activeRoleMeta) return;
+    if (!activeRoleKey) return;
+    const supported = availableEffortsForGroup(group, group.providerId);
     const currentEffort = draft[activeRoleKey].effort;
-    const nextEffort = activeRoleMeta.allowedEfforts.includes(currentEffort)
+    const nextEffort = supported.includes(currentEffort)
       ? currentEffort
-      : activeRoleMeta.allowedEfforts[activeRoleMeta.allowedEfforts.length - 1]!;
+      : supported.includes('high')
+        ? 'high'
+        : (supported[supported.length - 1] ?? 'high');
     const modelId = resolveModelIdForEffort(group, nextEffort);
     setDraft((prev) => ({
       ...prev,
@@ -476,6 +493,14 @@ export function AgentTeamPickerPanel({
       },
     }));
   };
+
+  const activeAvailableEfforts = useMemo(
+    () =>
+      activeSlot
+        ? availableEffortsForGroup(selectedModelGroup, activeSlot.providerId)
+        : (['low', 'medium', 'high', 'xhigh'] as TeamEffortLevel[]),
+    [activeSlot, selectedModelGroup]
+  );
 
   const selectEffortForActiveRole = (effort: TeamEffortLevel) => {
     if (!activeRoleKey) return;
@@ -801,20 +826,15 @@ export function AgentTeamPickerPanel({
                 )}
               </div>
 
-              {/* Alt Düşünme Seviyesi Şeridi (XHigh asla açılmaz) */}
-              <div className="flex shrink-0 items-center justify-between gap-2 border-t border-border/80 bg-background/40 px-3 py-2">
-                <div className="flex items-center gap-1.5">
-                  <span className="text-[11px] font-medium text-foreground-muted">Düşünme</span>
-                  <span className="rounded bg-foreground/[0.06] px-1.5 py-0.5 text-[9.5px] text-foreground-muted">
-                    XHigh kapalı
-                  </span>
-                </div>
+              {/* Alt Düşünme Seviyesi Şeridi — seçilen modelin desteklediği tüm eforlar açık */}
+              <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-t border-border/80 bg-background/40 px-3 py-2">
+                <span className="text-[11px] font-medium text-foreground-muted">Düşünme</span>
                 <div
-                  className="inline-flex rounded-md border border-border/80 bg-background/70 p-0.5"
+                  className="inline-flex flex-wrap items-center rounded-md border border-border/80 bg-background/70 p-0.5"
                   role="radiogroup"
                   aria-label="Rol düşünme seviyesi"
                 >
-                  {activeRoleMeta.allowedEfforts.map((level) => {
+                  {activeAvailableEfforts.map((level) => {
                     const picked = activeSlot.effort === level;
                     return (
                       <button
@@ -825,8 +845,8 @@ export function AgentTeamPickerPanel({
                         onClick={() => selectEffortForActiveRole(level)}
                         className={
                           picked
-                            ? 'cursor-pointer rounded bg-foreground/[0.14] px-2.5 py-0.5 text-[11px] font-semibold text-foreground'
-                            : 'cursor-pointer rounded px-2.5 py-0.5 text-[11px] text-foreground-muted hover:text-foreground'
+                            ? 'cursor-pointer rounded bg-foreground/[0.14] px-2 py-0.5 text-[10.5px] font-semibold text-foreground'
+                            : 'cursor-pointer rounded px-2 py-0.5 text-[10.5px] text-foreground-muted hover:text-foreground'
                         }
                       >
                         {EFFORT_LABELS[level]}

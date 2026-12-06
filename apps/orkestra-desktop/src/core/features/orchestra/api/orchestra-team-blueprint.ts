@@ -13,7 +13,7 @@ import {
  * ortaklaşa kullanılır; Node veya DOM bağımlılığı içermez.
  */
 
-export const TEAM_EFFORT_LEVELS = ['low', 'medium', 'high'] as const;
+export const TEAM_EFFORT_LEVELS = ['low', 'medium', 'high', 'xhigh', 'max'] as const;
 export type TeamEffortLevel = (typeof TEAM_EFFORT_LEVELS)[number];
 
 export const TEAM_ROLE_KINDS = ['worker', 'verifier', 'scribe'] as const;
@@ -31,7 +31,7 @@ export type OrchestraTeamStage = (typeof TEAM_PIPELINE_STAGES)[number];
 export const orchestraTeamRoleSlotSchema = z.object({
   providerId: z.string().min(1),
   modelId: z.string().min(1),
-  /** Blueprint kuralı: hiçbir rol XHigh/Max kullanmaz; tavan her zaman High'dır. */
+  /** Varsayılan şablonlar High/Low ile kota korur; kullanıcı tüm efor kademelerini seçebilir. */
   effort: z.enum(TEAM_EFFORT_LEVELS).default('high'),
 });
 export type OrchestraTeamRoleSlot = z.infer<typeof orchestraTeamRoleSlotSchema>;
@@ -387,11 +387,15 @@ export function sanitizeTeamBlueprint(
   ): OrchestraTeamRoleSlot => {
     const provider = candidates.find((c) => c.providerId === slot.providerId);
     if (!provider) return fallbackSlot;
-    const cappedId = capSlotModel(slot.providerId, slot.modelId);
     if (provider.models.length === 0) {
-      return { ...slot, modelId: cappedId };
+      return slot;
     }
     const usable = usableOrchestraModels(provider.providerId, provider.models);
+    const exact = usable.find((m) => m.id === slot.modelId);
+    if (exact) {
+      return { ...slot, modelId: exact.id };
+    }
+    const cappedId = capSlotModel(slot.providerId, slot.modelId);
     const matched = usable.find((m) => m.id === cappedId);
     if (matched) {
       return { ...slot, modelId: matched.id };
@@ -401,7 +405,7 @@ export function sanitizeTeamBlueprint(
         ? fallbackSlot
         : {
             providerId: provider.providerId,
-            modelId: usable[0]?.id ?? cappedId,
+            modelId: usable[0]?.id ?? slot.modelId,
             effort: slot.effort,
           };
     return sameProviderFallback;
@@ -432,6 +436,10 @@ const EXPENSIVE_TIER_RE = /(carbon|opus|fable|mythos|gpt-6-pro|neon)/i;
 /** Blueprint yapılandırmasının tahmini kota tasarrufu ve 8 sızıntı kilidi durumunu hesaplar. */
 export function analyzeBlueprintEconomics(blueprint: OrchestraTeamBlueprint): BlueprintEconomics {
   const highCapActive =
+    blueprint.lead.effort !== 'xhigh' &&
+    blueprint.lead.effort !== 'max' &&
+    blueprint.worker.effort !== 'xhigh' &&
+    blueprint.worker.effort !== 'max' &&
     !/(xhigh|max|ultra)$/i.test(blueprint.lead.modelId) &&
     !/(xhigh|max|ultra)$/i.test(blueprint.worker.modelId);
   const workerIsCheaperTier =

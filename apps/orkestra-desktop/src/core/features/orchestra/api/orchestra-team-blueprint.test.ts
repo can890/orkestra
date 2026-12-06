@@ -91,13 +91,15 @@ describe('orchestra-team-blueprint', () => {
     expect(biasedEcon.sealedLeakCount).toBe(7);
   });
 
-  it('caps Antigravity XHigh models down to High during sanitization', () => {
+  it('preserves explicit XHigh/Max choices during sanitization and reflects quota economics accurately', () => {
     const bp = resolveTeamBlueprintPreset('gemini-4-trinity', INSTALLED_CANDIDATES);
     const sanitized = sanitizeTeamBlueprint(
-      { ...bp, lead: { providerId: 'antigravity', modelId: 'gemini-4-neon-xhigh', effort: 'high' } },
+      { ...bp, lead: { providerId: 'antigravity', modelId: 'gemini-4-neon-xhigh', effort: 'xhigh' } },
       INSTALLED_CANDIDATES
     );
-    expect(sanitized.lead.modelId).toBe('gemini-4-neon-high');
+    expect(sanitized.lead.modelId).toBe('gemini-4-neon-xhigh');
+    expect(sanitized.lead.effort).toBe('xhigh');
+    expect(analyzeBlueprintEconomics(sanitized).highCapActive).toBe(false);
   });
 
   it('blocks off-limits paths while allowing normal source files', () => {
