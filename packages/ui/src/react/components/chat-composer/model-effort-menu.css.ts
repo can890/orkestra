@@ -105,6 +105,43 @@ export const pickerRootWide = style({
   width: 'min(42rem, calc(100vw - 1.5rem))',
 });
 
+export const pickerRootCustomWide = style({
+  width: 'min(47rem, calc(100vw - 1.5rem))',
+});
+
+export const pickerBodyCustom = style({
+  height: 'auto',
+  minHeight: '22rem',
+  maxHeight: 'min(34rem, calc(100vh - 5rem))',
+});
+
+export const customTabStage = style({
+  flex: '1 1 0%',
+  minWidth: 0,
+  display: 'flex',
+  flexDirection: 'column',
+  overflow: 'hidden',
+});
+
+export const railButtonAccent = style({
+  selectors: {
+    '&[data-mode-active="true"]': {
+      background:
+        'linear-gradient(135deg, rgba(59,130,246,0.22), rgba(16,185,129,0.22), rgba(239,68,68,0.18))',
+      color: vars.foreground,
+      boxShadow: 'inset 0 0 0 1px rgba(96,165,250,0.45)',
+    },
+  },
+});
+
+export const railActiveBarGradient = style({
+  background: 'linear-gradient(180deg, #3b82f6 0%, #10b981 55%, #ef4444 100%)',
+});
+
+export const railBadgeDotSuccess = style({
+  backgroundColor: '#10b981',
+});
+
 export const pickerRootCompact = style({
   width: 'min(31rem, calc(100vw - 1.5rem))',
 });

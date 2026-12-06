@@ -2,6 +2,7 @@ import { execFile } from 'node:child_process';
 import { existsSync, mkdirSync, rmSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { promisify } from 'node:util';
+import { findOffLimitsMatches } from '@core/features/orchestra/api/orchestra-team-blueprint';
 
 const execFileAsync = promisify(execFile);
 
@@ -16,6 +17,7 @@ export interface MergeWorkerWorktreeResult {
   merged: boolean;
   conflicted?: boolean;
   commitsMerged?: number;
+  offLimitsBlocked?: string[];
   message: string;
 }
 
@@ -80,6 +82,9 @@ export async function mergeWorkerWorktree(input: {
   worktreePath: string;
   branchName: string;
   commitMessage?: string;
+  /** Koruma duvarı etkinse bu kalıplara uyan dosyalar açık onay olmadan birleştirilmez. */
+  offLimitsPatterns?: readonly string[];
+  allowOffLimits?: boolean;
 }): Promise<MergeWorkerWorktreeResult> {
   const { baseWorkspacePath, worktreePath, branchName } = input;
   if (!(await isGitWorktree(baseWorkspacePath))) {
@@ -122,6 +127,32 @@ export async function mergeWorkerWorktree(input: {
       commitsMerged: 0,
       message: 'İşçide birleştirilecek yeni değişiklik yok.',
     };
+  }
+
+  // 2.5. Koruma duvarı (Off-Limits Wall): korunan dosyalara dokunulduysa açık onay olmadan birleştirme.
+  if (input.offLimitsPatterns && input.offLimitsPatterns.length > 0 && !input.allowOffLimits) {
+    try {
+      const diffRes = await runGit(baseWorkspacePath, [
+        'diff',
+        '--name-only',
+        `HEAD...${branchName}`,
+      ]);
+      const changedFiles = diffRes.stdout
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter(Boolean);
+      const blocked = findOffLimitsMatches(changedFiles, input.offLimitsPatterns);
+      if (blocked.length > 0) {
+        return {
+          ok: false,
+          merged: false,
+          offLimitsBlocked: blocked,
+          message: `Koruma duvarı devreye girdi: ${blocked.join(', ')} dosyalarına dokunulmuş. Kullanıcı açık onay vermeden birleştirilmedi.`,
+        };
+      }
+    } catch {
+      // Diff okunamadıysa birleştirme adımına geçilir.
+    }
   }
 
   // 3. Ana görev çalışma kopyasına güvenle birleştir; çakışma olursa temiz geri al.

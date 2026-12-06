@@ -1,5 +1,10 @@
 import { procedure } from '@orkestra/wire/rpc';
 import { z } from 'zod';
+import {
+  orchestraTeamBlueprintSchema,
+  orchestraTeamStateSchema,
+  TEAM_ROLE_KINDS,
+} from './orchestra-team-blueprint';
 
 /** Ajan seçicide gösterilen sanal Orkestra girdisinin kimliği. Gerçek bir eklenti değildir. */
 export const ORCHESTRA_AGENT_ID = 'orkestra';
@@ -31,6 +36,8 @@ export const orchestraSettingsSchema = z.object({
   isolateWorktrees: z.boolean().optional(),
   /** Kullanıcının yönlendirme tercihleri; yerleşik profillerin önüne geçer. */
   routingNotes: z.string().max(8000),
+  /** Opsiyonel Ajan Takımı (3 katmanlı Blueprint) yapılandırması. */
+  teamBlueprint: orchestraTeamBlueprintSchema.optional(),
 });
 export type OrchestraSettings = z.infer<typeof orchestraSettingsSchema>;
 
@@ -84,6 +91,11 @@ export const orchestraWorkerSummarySchema = z.object({
   worktreePath: z.string().nullable().optional(),
   branchName: z.string().nullable().optional(),
   mergeStatus: orchestraWorkerMergeStatusSchema.nullable().optional(),
+  /** Blueprint rolü ve dosya sahipliği kısıtları. */
+  teamRole: z.enum(TEAM_ROLE_KINDS).nullable().optional(),
+  ownedPaths: z.array(z.string()).optional(),
+  readOnly: z.boolean().optional(),
+  offLimitsBlocked: z.array(z.string()).optional(),
 });
 export type OrchestraWorkerSummary = z.infer<typeof orchestraWorkerSummarySchema>;
 
@@ -92,6 +104,7 @@ export const orchestraSessionSchema = z.object({
   settings: orchestraSettingsSchema,
   workers: z.array(orchestraWorkerSummarySchema),
   board: z.array(orchestraBoardMessageSchema).optional(),
+  teamState: orchestraTeamStateSchema.optional(),
 });
 export type OrchestraSession = z.infer<typeof orchestraSessionSchema>;
 
@@ -102,6 +115,7 @@ export const mergeWorkerResultSchema = z.object({
   merged: z.boolean(),
   conflicted: z.boolean().optional(),
   commitsMerged: z.number().int().nonnegative().optional(),
+  offLimitsBlocked: z.array(z.string()).optional(),
   message: z.string(),
 });
 export type MergeWorkerResult = z.infer<typeof mergeWorkerResultSchema>;
@@ -169,6 +183,7 @@ export const orchestraContractDefinitions = {
       conversationId: z.string().min(1),
       workerId: z.string().min(1),
       cleanup: z.boolean().optional(),
+      allowOffLimits: z.boolean().optional(),
     }),
     output: mergeWorkerResultSchema,
   }),
@@ -177,6 +192,7 @@ export const orchestraContractDefinitions = {
     input: z.object({
       conversationId: z.string().min(1),
       cleanup: z.boolean().optional(),
+      allowOffLimits: z.boolean().optional(),
     }),
     output: mergeAllWorkersResultSchema,
   }),

@@ -20,7 +20,11 @@ import { buildHandoffAgentGroups } from './agent-handoff-groups';
 import { ContextUsageIndicator } from './context-usage-indicator';
 import type { ContextUsage } from './context-usage-indicator';
 import type { ComposerPickerModes, ComposerProviderCatalogEntry } from './model-effort-groups';
-import { ModelEffortMenu, type ModelPickerRightPanelContext } from './model-effort-menu';
+import {
+  ModelEffortMenu,
+  type ModelPickerCustomTab,
+  type ModelPickerRightPanelContext,
+} from './model-effort-menu';
 import { PermissionBand } from './permission-band';
 import type { ComposerPermissionRequest } from './permission-band';
 import { QueuedPromptsBand } from './queued-prompts-band';
@@ -38,7 +42,7 @@ export type {
 } from '../prompt-editor/types';
 export type { ContextUsage } from './context-usage-indicator';
 export type { ComposerProviderCatalogEntry } from './model-effort-groups';
-export type { ModelPickerRightPanelContext } from './model-effort-menu';
+export type { ModelPickerCustomTab, ModelPickerRightPanelContext } from './model-effort-menu';
 export type { ComposerQueuedPrompt } from './queued-prompts-band';
 
 export type ComposerNoticeVariant = 'error' | 'warning' | 'info';
@@ -236,6 +240,7 @@ export interface ChatComposerProps {
   ) => void;
   providerSwitchHint?: (browsedProviderId: string) => string | null;
   rightPanelOverride?: (ctx: ModelPickerRightPanelContext) => React.ReactNode | null;
+  customRailTabs?: ModelPickerCustomTab[];
   /**
    * True once the session has history (any prompt sent). ACP cannot switch
    * agents mid-conversation, so the trigger becomes a disabled icon button.
@@ -708,6 +713,7 @@ export function ChatComposer({
   onProviderModelChange,
   providerSwitchHint,
   rightPanelOverride,
+  customRailTabs,
   agentLocked = false,
   agentSwitchMode = 'locked',
   modelOptions,
@@ -1382,6 +1388,7 @@ export function ChatComposer({
                     onSelectProviderModel={onProviderModelChange}
                     footerHint={providerSwitchHint}
                     rightPanelOverride={rightPanelOverride}
+                    customRailTabs={customRailTabs}
                     collaborationModes={collaborationModeItems}
                     selectedCollaborationMode={selectedCollaborationMode ?? null}
                     onCollaborationModeChange={onCollaborationModeChange}

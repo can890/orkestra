@@ -327,6 +327,73 @@ describe('ChatComposer', () => {
     expect(onProviderModelChange).toHaveBeenCalledWith('codex', 'gpt-6-luna', 'medium');
   });
 
+  it('renders dedicated custom rail tabs without breaking standard provider tabs', async () => {
+    const onActivate = vi.fn();
+    const { container, findByRole } = render(
+      <ChatComposer
+        selectedAgent="antigravity"
+        selectedModel="gemini-4-neon-high"
+        providerCatalog={[
+          {
+            id: 'antigravity',
+            name: 'Antigravity',
+            models: { 'gemini-4-neon-high': { name: 'Gemini 4 Neon (High)' } },
+          },
+        ]}
+        customRailTabs={[
+          {
+            id: 'agent-team',
+            label: 'Ajan Takımı',
+            icon: <span>T</span>,
+            wide: true,
+            renderContent: ({ closeMenu }) => (
+              <div>
+                <span>Özel Takım Paneli</span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    onActivate();
+                    closeMenu();
+                  }}
+                >
+                  Başlat
+                </button>
+              </div>
+            ),
+          },
+        ]}
+        onProviderModelChange={() => {}}
+        onSubmit={() => {}}
+      />
+    );
+
+    const trigger = container.querySelector<HTMLElement>('[data-slot="combobox-trigger"]')!;
+    fireEvent.click(trigger);
+
+    const teamTab = await findByRole('tab', { name: 'Ajan Takımı' });
+    fireEvent.click(teamTab);
+
+    await waitFor(() => {
+      expect(document.body.querySelector('[data-model-picker-custom-stage="true"]')).not.toBeNull();
+      expect(document.body.textContent).toContain('Özel Takım Paneli');
+      expect(document.body.querySelector('[data-model-picker-confirm-bar="true"]')).toBeNull();
+    });
+
+    // Normal sağlayıcı sekmesi hâlâ çalışır
+    const agTab = await findByRole('tab', { name: 'Antigravity' });
+    fireEvent.click(agTab);
+    await waitFor(() => {
+      expect(document.body.querySelector('[data-model-picker-confirm-bar="true"]')).not.toBeNull();
+      expect(document.body.textContent).toContain('Gemini 4 Neon');
+    });
+
+    // Tekrar özel sekmeye dönüp aksiyonu çalıştır
+    fireEvent.click(await findByRole('tab', { name: 'Ajan Takımı' }));
+    const startBtn = await findByRole('button', { name: 'Başlat' });
+    fireEvent.click(startBtn);
+    expect(onActivate).toHaveBeenCalledOnce();
+  });
+
   it('previews each provider’s modes and applies only the confirmed model and modes', async () => {
     const changeProvider = vi.fn();
     const changePermission = vi.fn();

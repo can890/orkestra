@@ -208,6 +208,10 @@ export type SwitchProviderInPlaceOptions = {
   draftText: string;
   /** Sağlayıcı geçişinden sonra yeni sohbette otomatik gönderilecek ilk kullanıcı isteği (ör. yedek model devri). */
   autoSendPromptText?: string;
+  /** Boş sohbette yeni konuşmaya özel başlık vermek için (ör. "Ajan Takımı"). */
+  customTitle?: string;
+  /** Yeni konuşma oluşturulmadan hemen önce çalışır (ör. Orkestra/Ajan Takımı kaydı için). */
+  beforeCreateConversation?: (newConversationId: string) => Promise<void>;
   visibleTurns(): readonly VisibleTurnLike[];
 };
 
@@ -266,12 +270,15 @@ export async function switchConversationProviderInPlace(
     if (options.draftText) {
       setPendingDraftText(newId, options.draftText);
     }
+    if (options.beforeCreateConversation) {
+      await options.beforeCreateConversation(newId);
+    }
     await manager.createConversation({
       id: newId,
       projectId: options.projectId,
       taskId: options.taskId,
       provider: options.targetProviderId,
-      title: nextDefaultConversationTitle(options.targetProviderId, []),
+      title: options.customTitle?.trim() || nextDefaultConversationTitle(options.targetProviderId, []),
       ...targetConfig,
       ...(options.autoSendPromptText?.trim()
         ? { initialPrompt: options.autoSendPromptText.trim() }
@@ -406,6 +413,9 @@ export async function switchConversationProviderInPlace(
   });
   handoffStore.markSuperseded(options.sourceConversationId, newId);
 
+  if (options.beforeCreateConversation) {
+    await options.beforeCreateConversation(newId);
+  }
   await manager.createConversation({
     id: newId,
     projectId: options.projectId,

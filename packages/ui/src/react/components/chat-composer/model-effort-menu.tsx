@@ -31,6 +31,22 @@ export interface ModelPickerRightPanelContext {
   closeMenu: () => void;
 }
 
+export interface ModelPickerCustomTab {
+  id: string;
+  label: string;
+  title?: string;
+  icon: React.ReactNode;
+  /** True when this custom mode is currently active for the conversation. */
+  active?: boolean;
+  /** Optional custom trigger label shown in the composer button when active. */
+  triggerLabel?: string | null;
+  /** Optional custom trigger icon shown in the composer button when active. */
+  triggerIcon?: React.ReactNode;
+  /** Use wider studio canvas for visual configuration panels. */
+  wide?: boolean;
+  renderContent: (ctx: { closeMenu: () => void }) => React.ReactNode;
+}
+
 export interface ModelEffortMenuProps {
   models: ModelListItem[];
   efforts?: EffortListItem[];
@@ -69,6 +85,8 @@ export interface ModelEffortMenuProps {
   selectedPermissionMode?: string | null;
   onPermissionModeChange?: (modeId: string) => void;
   rightPanelOverride?: (ctx: ModelPickerRightPanelContext) => React.ReactNode | null;
+  /** Dedicated custom mode tabs rendered in the left rail (e.g. Ajan Takımı Blueprint). */
+  customRailTabs?: ModelPickerCustomTab[];
 }
 
 interface PickerRow {
@@ -186,10 +204,19 @@ export function ModelEffortMenu({
   selectedPermissionMode,
   onPermissionModeChange,
   rightPanelOverride,
+  customRailTabs,
 }: ModelEffortMenuProps) {
+  const activeCustomModeTab = React.useMemo(
+    () => customRailTabs?.find((tab) => tab.active) ?? null,
+    [customRailTabs]
+  );
   const [open, setOpen] = React.useState(false);
   const [activeTab, setActiveTab] = React.useState<string>(() =>
-    providers && providers.length > 0 ? (selectedProvider ?? providers[0]!.id) : SINGLE_PROVIDER_ID
+    activeCustomModeTab
+      ? `custom:${activeCustomModeTab.id}`
+      : providers && providers.length > 0
+        ? (selectedProvider ?? providers[0]!.id)
+        : SINGLE_PROVIDER_ID
   );
   const [searchQuery, setSearchQuery] = React.useState('');
   const [expandedTabs, setExpandedTabs] = React.useState<Record<string, boolean>>({});
@@ -202,7 +229,16 @@ export function ModelEffortMenu({
 
   const searchInputRef = React.useRef<HTMLInputElement | null>(null);
 
-  const hasProviderRail = Boolean(providers && providers.length > 0);
+  const hasProviderRail = Boolean(
+    (providers && providers.length > 0) || (customRailTabs && customRailTabs.length > 0)
+  );
+  const selectedCustomTab = React.useMemo(
+    () =>
+      activeTab.startsWith('custom:')
+        ? (customRailTabs?.find((tab) => `custom:${tab.id}` === activeTab) ?? null)
+        : null,
+    [activeTab, customRailTabs]
+  );
 
   const { trigger: directTrigger } = React.useMemo(
     () => buildGroupedModelEntries(models, efforts, selectedModel, selectedEffort),
@@ -295,15 +331,17 @@ export function ModelEffortMenu({
         setExpandedTabs({});
         setModeDrafts({});
         setActiveTab(
-          providers && providers.length > 0
-            ? (selectedProvider ?? providers[0]!.id)
-            : SINGLE_PROVIDER_ID
+          activeCustomModeTab
+            ? `custom:${activeCustomModeTab.id}`
+            : providers && providers.length > 0
+              ? (selectedProvider ?? providers[0]!.id)
+              : SINGLE_PROVIDER_ID
         );
         setFocusedRowKey(null);
         setPendingEffortValue(null);
       }
     },
-    [disabled, providers, selectedProvider]
+    [disabled, activeCustomModeTab, providers, selectedProvider]
   );
 
   // Filtered rows before "Show more" collapse.
@@ -602,13 +640,16 @@ export function ModelEffortMenu({
 
   const hasCustomRightPanel = resolvedRightPanel !== null;
 
+  const effectiveTriggerIcon = activeCustomModeTab?.triggerIcon ?? leadingIcon;
+  const effectiveTriggerLabel = activeCustomModeTab?.triggerLabel ?? null;
+
   return (
     <Popover.Root open={open} onOpenChange={handleOpenChange}>
       <Popover.Trigger
         data-slot="combobox-trigger"
         disabled={disabled}
-        title={triggerTitle}
-        aria-label={triggerTitle}
+        title={activeCustomModeTab?.title ?? triggerTitle}
+        aria-label={activeCustomModeTab?.title ?? triggerTitle}
         className={
           appearance === 'input'
             ? cx(...styles.triggerInput, className)
@@ -619,15 +660,20 @@ export function ModelEffortMenu({
           className={styles.triggerContent}
           style={{
             color:
-              trigger || modellessLabel ? 'var(--em-foreground)' : 'var(--em-foreground-muted)',
+              effectiveTriggerLabel || trigger || modellessLabel
+                ? 'var(--em-foreground)'
+                : 'var(--em-foreground-muted)',
           }}
         >
-          {leadingIcon ? (
-            <span style={{ display: 'inline-flex', flexShrink: 0 }}>{leadingIcon}</span>
+          {effectiveTriggerIcon ? (
+            <span style={{ display: 'inline-flex', flexShrink: 0 }}>{effectiveTriggerIcon}</span>
           ) : null}
           <span className={styles.triggerText}>
-            {trigger?.label ?? modellessLabel ?? (allowDefault ? defaultLabel : placeholder)}
-            {trigger?.effortLabel ? (
+            {effectiveTriggerLabel ??
+              trigger?.label ??
+              modellessLabel ??
+              (allowDefault ? defaultLabel : placeholder)}
+            {!effectiveTriggerLabel && trigger?.effortLabel ? (
               <span className={styles.triggerEffort}> {trigger.effortLabel}</span>
             ) : null}
           </span>
@@ -640,21 +686,23 @@ export function ModelEffortMenu({
         align="start"
         sideOffset={8}
         className={cx(styles.popoverSurface, contentClassName)}
-        onKeyDown={handlePickerKeyDown}
+        onKeyDown={selectedCustomTab ? undefined : handlePickerKeyDown}
         data-model-picker-content="true"
       >
         <div
           className={cx(
             styles.pickerRoot,
             !hasProviderRail && styles.pickerRootCompact,
-            hasCustomRightPanel &&
-              (hasProviderRail ? styles.pickerRootWide : styles.pickerRootCompactWide)
+            selectedCustomTab?.wide
+              ? styles.pickerRootCustomWide
+              : hasCustomRightPanel &&
+                  (hasProviderRail ? styles.pickerRootWide : styles.pickerRootCompactWide)
           )}
           style={{ position: 'relative' }}
         >
-          <div className={styles.pickerBody}>
-            {/* Sütun 1: Sol Sağlayıcı ve Favoriler Şeridi */}
-            {hasProviderRail && providers && (
+          <div className={cx(styles.pickerBody, selectedCustomTab && styles.pickerBodyCustom)}>
+            {/* Sütun 1: Sol Sağlayıcı, Özel Mod ve Favoriler Şeridi */}
+            {hasProviderRail && (
               <div
                 className={styles.providerRail}
                 data-model-picker-sidebar="true"
@@ -686,9 +734,50 @@ export function ModelEffortMenu({
                   {activeTab === 'favorites' && <span className={styles.railActiveBar} />}
                 </div>
 
-                <div className={styles.railDivider} />
+                {customRailTabs && customRailTabs.length > 0 && (
+                  <>
+                    <div className={styles.railDivider} />
+                    {customRailTabs.map((tab) => {
+                      const tabKey = `custom:${tab.id}`;
+                      const isActive = activeTab === tabKey;
+                      return (
+                        <div key={tab.id} className={styles.railItemWrap}>
+                          <button
+                            type="button"
+                            role="tab"
+                            aria-selected={isActive}
+                            aria-label={tab.label}
+                            title={tab.title ?? tab.label}
+                            data-active={isActive ? 'true' : undefined}
+                            data-mode-active={tab.active ? 'true' : undefined}
+                            data-model-picker-custom-tab={tab.id}
+                            className={cx(styles.railButton, styles.railButtonAccent)}
+                            onClick={() => {
+                              setActiveTab(tabKey);
+                              setSearchQuery('');
+                            }}
+                          >
+                            {tab.icon}
+                            {tab.active && (
+                              <span
+                                className={cx(styles.railBadgeDot, styles.railBadgeDotSuccess)}
+                              />
+                            )}
+                          </button>
+                          {isActive && (
+                            <span
+                              className={cx(styles.railActiveBar, styles.railActiveBarGradient)}
+                            />
+                          )}
+                        </div>
+                      );
+                    })}
+                  </>
+                )}
 
-                {providers.map((provider) => {
+                {providers && providers.length > 0 && <div className={styles.railDivider} />}
+
+                {(providers ?? []).map((provider) => {
                   const isActive = activeTab === provider.id;
                   const titleText = provider.badge
                     ? `${provider.name} (${provider.badge.label})`
@@ -733,6 +822,13 @@ export function ModelEffortMenu({
               </div>
             )}
 
+            {/* Sütun 2 + 3: Özel Mod Paneli ya da Standart Model & Düşünme Listesi */}
+            {selectedCustomTab ? (
+              <div className={styles.customTabStage} data-model-picker-custom-stage="true">
+                {selectedCustomTab.renderContent({ closeMenu: () => setOpen(false) })}
+              </div>
+            ) : (
+              <>
             {/* Sütun 2: Arama ve Model Listesi */}
             <div className={styles.modelColumn}>
               <div className={styles.searchBar}>
@@ -946,9 +1042,11 @@ export function ModelEffortMenu({
                 </>
               )}
             </div>
+              </>
+            )}
           </div>
 
-          {showModes && (
+          {!selectedCustomTab && showModes && (
             <div className={styles.modeBar} key={browsedProviderId}>
               {visiblePermissionModes && visiblePermissionModes.length > 0 && (
                 <PickerModes
@@ -970,7 +1068,7 @@ export function ModelEffortMenu({
               )}
             </div>
           )}
-          {(resolvedFooterHint || browsedProvider?.badge) && (
+          {!selectedCustomTab && (resolvedFooterHint || browsedProvider?.badge) && (
             <div className={styles.footerBar}>
               {resolvedFooterHint && (
                 <span className={styles.footerSwitchHint}>
@@ -998,35 +1096,37 @@ export function ModelEffortMenu({
           )}
 
           {/* Onay çubuğu: işaretlenen model/düşünme seviyesi yalnızca "Tamam" ile uygulanır. */}
-          <div className={styles.confirmBar} data-model-picker-confirm-bar="true">
-            <span className={styles.confirmSummary} data-model-picker-pending-summary="true">
-              {isDefaultPending
-                ? defaultLabel
-                : effectiveFocusedRow
-                  ? `${shortModelDisplayName(
-                      effectiveFocusedRow.displayName,
-                      effectiveFocusedRow.providerName
-                    )}${pendingEffortChoice ? ` · ${pendingEffortChoice.label}` : ''}`
-                  : 'Bir model seç'}
-            </span>
-            <button
-              type="button"
-              className={styles.cancelBtn}
-              data-model-picker-cancel="true"
-              onClick={() => setOpen(false)}
-            >
-              Vazgeç
-            </button>
-            <button
-              type="button"
-              className={styles.confirmBtn}
-              data-model-picker-confirm="true"
-              disabled={!canConfirm}
-              onClick={confirmPending}
-            >
-              Tamam
-            </button>
-          </div>
+          {!selectedCustomTab && (
+            <div className={styles.confirmBar} data-model-picker-confirm-bar="true">
+              <span className={styles.confirmSummary} data-model-picker-pending-summary="true">
+                {isDefaultPending
+                  ? defaultLabel
+                  : effectiveFocusedRow
+                    ? `${shortModelDisplayName(
+                        effectiveFocusedRow.displayName,
+                        effectiveFocusedRow.providerName
+                      )}${pendingEffortChoice ? ` · ${pendingEffortChoice.label}` : ''}`
+                    : 'Bir model seç'}
+              </span>
+              <button
+                type="button"
+                className={styles.cancelBtn}
+                data-model-picker-cancel="true"
+                onClick={() => setOpen(false)}
+              >
+                Vazgeç
+              </button>
+              <button
+                type="button"
+                className={styles.confirmBtn}
+                data-model-picker-confirm="true"
+                disabled={!canConfirm}
+                onClick={confirmPending}
+              >
+                Tamam
+              </button>
+            </div>
+          )}
         </div>
       </Popover.Content>
     </Popover.Root>

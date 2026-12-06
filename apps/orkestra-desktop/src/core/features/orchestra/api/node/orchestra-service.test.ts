@@ -1147,4 +1147,215 @@ describe('OrchestraService', () => {
       }
     });
   });
+
+  describe('agent team blueprint mode', () => {
+    it('routes worker, read-only verifier and scribe to their dedicated model tiers, blocks overlapping paths & off-limits files, and records proof verdicts', async () => {
+      const repoRoot = await mkdtemp(join(tmpdir(), 'orkestra-blueprint-'));
+      const repo = join(repoRoot, 'repo');
+      const gitEnv = {
+        ...process.env,
+        GIT_AUTHOR_NAME: 'Test',
+        GIT_AUTHOR_EMAIL: 'test@example.com',
+        GIT_COMMITTER_NAME: 'Test',
+        GIT_COMMITTER_EMAIL: 'test@example.com',
+      };
+      try {
+        execFileSync('git', ['init', repo], { stdio: 'pipe', env: gitEnv });
+        await writeFile(join(repo, 'base.txt'), 'base\n', 'utf8');
+        execFileSync('git', ['add', '-A'], { cwd: repo, stdio: 'pipe', env: gitEnv });
+        execFileSync('git', ['commit', '-m', 'init'], { cwd: repo, stdio: 'pipe', env: gitEnv });
+
+        const antigravityAgent = {
+          providerId: 'antigravity',
+          name: 'Antigravity',
+          models: [
+            { id: 'gemini-4-neon-high', name: 'Gemini 4 Neon (High)' },
+            { id: 'gemini-4-hydrogen-high', name: 'Gemini 4 Hydrogen (High)' },
+            { id: 'gemini-4-hydrogen-low', name: 'Gemini 4 Hydrogen (Low)' },
+            { id: 'gemini-4-carbon-high', name: 'Gemini 4 Carbon (High)' },
+          ],
+        };
+
+        const workerModels = new Map<string, string>();
+        let keepRunning = true;
+        await rebuild({
+          resolveWorkspacePath: async () => repo,
+          loadHistory: async (conversationId) =>
+            keepRunning
+              ? ok({ turns: [] })
+              : ok({
+                  turns: fakes.prompts
+                    .filter((prompt) => prompt.conversationId === conversationId)
+                    .map((prompt) => ({
+                      outcome: { kind: 'done' },
+                      items: [
+                        {
+                          kind: 'message',
+                          role: 'user',
+                          promptId: prompt.promptId,
+                          text: prompt.text,
+                        },
+                        { kind: 'message', role: 'assistant', text: 'Done' },
+                      ],
+                    })),
+                }),
+          sessionState: async () => ({
+            lifecycle: keepRunning ? 'working' : 'ready',
+            suspended: false,
+            isGenerating: keepRunning,
+            queuedPromptIds: [],
+          }),
+          sessionModel: async (conversationId) => {
+            const created = fakes.created.find((item) => item.id === conversationId);
+            const selected =
+              workerModels.get(conversationId) ?? created?.model ?? 'gemini-4-neon-high';
+            return {
+              selected,
+              available: antigravityAgent.models.map((m) => ({ id: m.id, name: m.name })),
+            };
+          },
+          setModel: async (conversationId, model) => {
+            workerModels.set(conversationId, model);
+            return true;
+          },
+        });
+        await service.register({
+          conversationId: 'conductor-1',
+          projectId: 'project-1',
+          taskId: 'task-1',
+          settings: {
+            conductorProviderId: 'antigravity',
+            conductorModel: 'gemini-4-neon-high',
+            workers: [antigravityAgent],
+            maxParallel: 3,
+            autoApproveWorkers: true,
+            isolateWorktrees: true,
+            routingNotes: '',
+            teamBlueprint: {
+              enabled: true,
+              presetId: 'gemini-4-trinity',
+              presetName: 'Gemini 4 Üçlü Takım',
+              lead: { providerId: 'antigravity', modelId: 'gemini-4-neon-high', effort: 'high' },
+              worker: {
+                providerId: 'antigravity',
+                modelId: 'gemini-4-hydrogen-high',
+                effort: 'high',
+              },
+              verifier: {
+                providerId: 'antigravity',
+                modelId: 'gemini-4-carbon-high',
+                effort: 'high',
+              },
+              scribe: {
+                providerId: 'antigravity',
+                modelId: 'gemini-4-hydrogen-low',
+                effort: 'low',
+              },
+              leadNoCodeEdit: true,
+              maxFixRounds: 2,
+              enforceProofGate: true,
+              offLimitsWall: true,
+              lockStablePrefix: true,
+              enableScribeLoop: true,
+              requireUserMergeApproval: true,
+            },
+          },
+        });
+
+        const bridge = await startBridge();
+        const blueprintSpawn = {
+          task: 'Implement lane',
+          difficulty: 'standard',
+          reason: 'Parallel blueprint lane',
+          description: 'Blueprint worker lane',
+        };
+
+        // 1. Worker automatically routes to Hydrogen High (does NOT inherit Lead Neon High)
+        const apiWorker = await bridge.callJson('spawn_agent', {
+          ...blueprintSpawn,
+          title: 'API Şeridi',
+          team_role: 'worker',
+          owned_paths: ['src/api/**'],
+        });
+        expect(apiWorker.model).toBe('gemini-4-hydrogen-high');
+        expect(apiWorker.team_role).toBe('worker');
+        expect(apiWorker.isolated_worktree).toBe(true);
+
+        // 2. Overlapping owned_paths rejected while sibling is still running
+        const overlapRes = await bridge.callTool('spawn_agent', {
+          ...blueprintSpawn,
+          title: 'Çakışan Şerit',
+          team_role: 'worker',
+          owned_paths: ['src/api/auth.ts'],
+        });
+        expect(overlapRes.isError).toBe(true);
+        expect(overlapRes.text).toContain('Dosya sahipliği çakışması');
+        keepRunning = false;
+
+        // 3. Off-limits owned_paths rejected before spawning
+        const offLimitsSpawn = await bridge.callTool('spawn_agent', {
+          ...blueprintSpawn,
+          title: 'Yasak Dosya',
+          team_role: 'worker',
+          owned_paths: ['.env'],
+        });
+        expect(offLimitsSpawn.isError).toBe(true);
+        expect(offLimitsSpawn.text).toContain('Koruma duvarı');
+
+        // 4. Off-limits wall blocks merging a worker branch that touched .env
+        const workerCwd = fakes.created[0]!.sessionCwd!;
+        await writeFile(join(workerCwd, '.env'), 'SECRET=1\n', 'utf8');
+        const blockedMerge = await service.mergeWorker({
+          conversationId: 'conductor-1',
+          workerId: apiWorker.worker_id,
+          cleanup: true,
+        });
+        expect(blockedMerge.ok).toBe(false);
+        expect(blockedMerge.offLimitsBlocked).toContain('.env');
+
+        // 5. Explicit user approval overrides the wall cleanly
+        const approvedMerge = await service.mergeWorker({
+          conversationId: 'conductor-1',
+          workerId: apiWorker.worker_id,
+          cleanup: true,
+          allowOffLimits: true,
+        });
+        expect(approvedMerge.ok).toBe(true);
+        expect(approvedMerge.merged).toBe(true);
+
+        // 6. Read-only verifier routes to Carbon High without isolated worktree
+        const verifier = await bridge.callJson('spawn_agent', {
+          ...blueprintSpawn,
+          title: 'Bağımsız Doğrulama',
+          team_role: 'verifier',
+          difficulty: 'critical',
+        });
+        expect(verifier.model).toBe('gemini-4-carbon-high');
+        expect(verifier.read_only).toBe(true);
+        expect(verifier.isolated_worktree).toBeUndefined();
+
+        // 7. record_verdict updates live teamState
+        const verdictRes = await bridge.callJson('record_verdict', {
+          verdict: 'accept',
+          summary: '42/42 tests pass',
+        });
+        expect(verdictRes.ok).toBe(true);
+        const sessionAfterVerdict = await service.get('conductor-1');
+        expect(sessionAfterVerdict?.teamState?.verifierStatus).toBe('accepted');
+        expect(sessionAfterVerdict?.teamState?.proofSummary).toBe('42/42 tests pass');
+        expect(sessionAfterVerdict?.teamState?.stage).toBe('scribe');
+
+        // 8. Scribe routes to Hydrogen Low (cheapest model)
+        const scribe = await bridge.callJson('spawn_agent', {
+          ...blueprintSpawn,
+          title: 'Öğrenme Yazmanı',
+          team_role: 'scribe',
+          difficulty: 'trivial',
+        });
+        expect(scribe.model).toBe('gemini-4-hydrogen-low');
+      } finally {
+        await rm(repoRoot, { recursive: true, force: true });
+      }
+    });
+  });
 });

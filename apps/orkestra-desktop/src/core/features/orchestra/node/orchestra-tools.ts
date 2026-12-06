@@ -44,6 +44,29 @@ export const ORCHESTRA_TOOLS = [
           type: 'string',
           description: 'Role such as implementer, reviewer, explorer or test author.',
         },
+        team_role: {
+          type: 'string',
+          enum: ['worker', 'verifier', 'scribe'],
+          description:
+            'Blueprint role tier. In Agent Team Blueprint mode: "worker" routes to the fast half-price parallel worker model, "verifier" routes to the independent read-only verifier model, and "scribe" routes to the cheapest learning-loop model.',
+        },
+        owned_paths: {
+          type: 'array',
+          items: { type: 'string' },
+          description:
+            'Explicit file/directory ownership globs (e.g. ["src/api/**"]). Active sibling workers cannot overlap on owned paths, and off-limits paths (.env, secrets/, migrations/) are blocked.',
+        },
+        read_only: {
+          type: 'boolean',
+          description:
+            'Mark worker strictly read-only (automatically true for verifier). Read-only agents must never edit files or mutate Git state.',
+        },
+        proof_commands: {
+          type: 'array',
+          items: { type: 'string' },
+          description:
+            'Proof commands (e.g. ["npm test", "tsc --noEmit"]) that must pass before the task can be marked done.',
+        },
         reason: {
           type: 'string',
           description:
@@ -184,10 +207,45 @@ export const ORCHESTRA_TOOLS = [
       additionalProperties: false,
     },
   },
+  {
+    name: 'record_verdict',
+    description:
+      'Record the independent read-only verifier verdict for the proof gate (no_done_while_red). Call with verdict="accept" only after proof commands pass, or verdict="reject" with concrete fix notes (enforces max fix rounds).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        verdict: {
+          type: 'string',
+          enum: ['accept', 'reject'],
+          description: 'Final proof-gate verdict from the independent verifier.',
+        },
+        summary: {
+          type: 'string',
+          description:
+            'Concise proof summary (e.g. "42/42 tests pass, typecheck clean, 0 regressions").',
+        },
+        fix_notes: {
+          type: 'string',
+          description: 'Required when verdict="reject": exact file/line findings for the owning worker.',
+        },
+      },
+      required: ['verdict', 'summary'],
+      additionalProperties: false,
+    },
+  },
 ] as const;
+
+export const ORCHESTRA_BLUEPRINT_TOOLS = ORCHESTRA_TOOLS;
+export const ORCHESTRA_CLASSIC_TOOLS = ORCHESTRA_TOOLS.filter(
+  (tool) => tool.name !== 'record_verdict'
+);
 
 export const ORCHESTRA_WORKER_BOARD_TOOLS = ORCHESTRA_TOOLS.filter(
   (tool) => tool.name === 'board_post' || tool.name === 'board_read'
+);
+
+export const ORCHESTRA_VERIFIER_TOOLS = ORCHESTRA_TOOLS.filter(
+  (tool) => tool.name === 'board_post' || tool.name === 'board_read' || tool.name === 'record_verdict'
 );
 
 export type OrchestraToolName = (typeof ORCHESTRA_TOOLS)[number]['name'];

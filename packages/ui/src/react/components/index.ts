@@ -22,6 +22,7 @@ export type {
   CommandItem,
   CommandBehavior,
   ContextMentionProvider,
+  ModelPickerCustomTab,
   ModelPickerRightPanelContext,
   PromptEditorRef,
 } from './chat-composer';

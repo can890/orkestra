@@ -47,6 +47,17 @@ import {
   type OrchestraModelInput,
 } from '@core/features/orchestra/api/orchestra-models';
 import {
+  createInitialTeamState,
+  DEFAULT_OFF_LIMITS_PATTERNS,
+  findOffLimitsMatches,
+  findPathOwnershipOverlap,
+  orchestraTeamStateSchema,
+  parseVerifierReport,
+  resolveTeamWorkerRole,
+  TEAM_ROLE_KINDS,
+  type OrchestraTeamWorkerRole,
+} from '@core/features/orchestra/api/orchestra-team-blueprint';
+import {
   agentCapacity,
   describeCapacity,
   isSaturated,
@@ -60,7 +71,9 @@ import {
   routingProfileFor,
 } from '@core/features/orchestra/node/orchestra-playbook';
 import {
-  ORCHESTRA_TOOLS,
+  ORCHESTRA_BLUEPRINT_TOOLS,
+  ORCHESTRA_CLASSIC_TOOLS,
+  ORCHESTRA_VERIFIER_TOOLS,
   ORCHESTRA_WORKER_BOARD_TOOLS,
   type OrchestraToolName,
 } from '@core/features/orchestra/node/orchestra-tools';
@@ -229,6 +242,11 @@ const workerRecordSchema = z.object({
   worktreePath: z.string().nullable().optional(),
   branchName: z.string().nullable().optional(),
   mergeStatus: orchestraWorkerMergeStatusSchema.nullable().optional(),
+  /** Blueprint rolü ve dosya sahipliği kısıtları. */
+  teamRole: z.enum(TEAM_ROLE_KINDS).nullable().optional(),
+  ownedPaths: z.array(z.string()).optional(),
+  readOnly: z.boolean().optional(),
+  offLimitsBlocked: z.array(z.string()).optional(),
 });
 type WorkerRecord = z.infer<typeof workerRecordSchema>;
 
@@ -240,6 +258,8 @@ const sessionRecordSchema = z.object({
   workers: z.array(workerRecordSchema),
   /** Şef ve işçilerin ortak koordinasyon mesaj panosu. */
   board: z.array(orchestraBoardMessageSchema).optional(),
+  /** Ajan Takımı (Blueprint) canlı aşama ve doğrulama durumu. */
+  teamState: orchestraTeamStateSchema.optional(),
 });
 type SessionRecord = z.infer<typeof sessionRecordSchema>;
 
@@ -364,12 +384,17 @@ export class OrchestraService {
     await this.ensureLoaded();
     const settings = orchestraSettingsSchema.parse(input.settings);
     const existing = this.store.sessions[input.conversationId];
+    const teamState = settings.teamBlueprint?.enabled
+      ? (existing?.teamState ?? createInitialTeamState(settings.teamBlueprint))
+      : undefined;
     this.store.sessions[input.conversationId] = {
       conversationId: input.conversationId,
       projectId: input.projectId,
       taskId: input.taskId,
       settings,
       workers: existing?.workers ?? [],
+      ...(existing?.board ? { board: existing.board } : {}),
+      ...(teamState ? { teamState } : {}),
     };
     await this.persist();
   }
@@ -383,6 +408,7 @@ export class OrchestraService {
       settings: session.settings,
       workers: session.workers.map(toSummary),
       board: session.board ?? [],
+      ...(session.teamState ? { teamState: session.teamState } : {}),
     };
   }
 
@@ -423,6 +449,7 @@ export class OrchestraService {
     conversationId: string;
     workerId: string;
     cleanup?: boolean;
+    allowOffLimits?: boolean;
   }): Promise<MergeWorkerResult> {
     await this.ensureLoaded();
     const session = this.store.sessions[input.conversationId];
@@ -445,13 +472,35 @@ export class OrchestraService {
     if (!baseWorkspacePath) {
       return { ok: false, merged: false, message: 'Ana çalışma klasörü çözümlenemedi.' };
     }
+    const blueprint = session.settings.teamBlueprint?.enabled ? session.settings.teamBlueprint : null;
+    const offLimitsPatterns =
+      blueprint && blueprint.offLimitsWall
+        ? blueprint.offLimitsPatterns?.length
+          ? blueprint.offLimitsPatterns
+          : [...DEFAULT_OFF_LIMITS_PATTERNS]
+        : undefined;
     const result = await mergeWorkerWorktree({
       baseWorkspacePath,
       worktreePath: worker.worktreePath,
       branchName: worker.branchName,
       commitMessage: `chore(orkestra): ${worker.title}`,
+      ...(offLimitsPatterns ? { offLimitsPatterns } : {}),
+      ...(input.allowOffLimits ? { allowOffLimits: true } : {}),
     });
-    if (result.ok && result.merged) {
+    if (result.offLimitsBlocked && result.offLimitsBlocked.length > 0) {
+      worker.offLimitsBlocked = result.offLimitsBlocked;
+      if (session.teamState) {
+        session.teamState.offLimitsViolations += result.offLimitsBlocked.length;
+      }
+      await this.persist();
+      await this.postBoard({
+        conversationId: input.conversationId,
+        author: 'Koruma Duvarı',
+        kind: 'result',
+        text: `${worker.title} dalı engellendi: ${result.offLimitsBlocked.join(', ')} (açık onay gerekli).`,
+      }).catch(() => undefined);
+    } else if (result.ok && result.merged) {
+      delete worker.offLimitsBlocked;
       worker.mergeStatus = 'merged';
       if (input.cleanup !== false) {
         await cleanupWorkerWorktree({
@@ -472,6 +521,7 @@ export class OrchestraService {
   async mergeAllWorkers(input: {
     conversationId: string;
     cleanup?: boolean;
+    allowOffLimits?: boolean;
   }): Promise<MergeAllWorkersResult> {
     await this.ensureLoaded();
     const session = this.store.sessions[input.conversationId];
@@ -514,6 +564,7 @@ export class OrchestraService {
         conversationId: input.conversationId,
         workerId: worker.workerId,
         cleanup: input.cleanup,
+        allowOffLimits: input.allowOffLimits,
       });
       if (merged.ok && merged.merged) mergedCount += 1;
       else failedCount += 1;
@@ -623,22 +674,39 @@ export class OrchestraService {
     if (!session && !workerOwner) throw new Error('Bu konuşma bir Orkestra oturumuna ait değil.');
     if (method === 'describe') {
       if (workerOwner) {
+        const isVerifier =
+          workerOwner.worker.teamRole === 'verifier' || workerOwner.worker.readOnly === true;
         return {
-          instructions:
-            'You are a parallel Orchestra worker. Use board_post and board_read to coordinate interfaces, progress, and findings with sibling workers and the conductor.',
-          tools: ORCHESTRA_WORKER_BOARD_TOOLS,
+          instructions: isVerifier
+            ? 'You are the read-only independent verifier. Inspect diffs, re-run proof commands, post concise updates with board_post, and call record_verdict(verdict="accept" | "reject", summary=...) when done.'
+            : 'You are a parallel Orchestra worker. Use board_post and board_read to coordinate interfaces, progress, and findings with sibling workers and the conductor.',
+          tools: isVerifier ? ORCHESTRA_VERIFIER_TOOLS : ORCHESTRA_WORKER_BOARD_TOOLS,
         };
       }
       return {
         instructions: buildConductorPlaybook(session!.settings),
-        tools: ORCHESTRA_TOOLS,
+        tools: session!.settings.teamBlueprint?.enabled
+          ? ORCHESTRA_BLUEPRINT_TOOLS
+          : ORCHESTRA_CLASSIC_TOOLS,
       };
     }
     if (method !== 'call') throw new Error(`Bilinmeyen yöntem: ${method}`);
     const name = String(params.name ?? '') as OrchestraToolName;
     const args = (params.arguments ?? {}) as Record<string, unknown>;
-    if (workerOwner && name !== 'board_post' && name !== 'board_read') {
-      return { text: 'İşçi ajanlar yalnızca ortak pano araçlarını (board_post, board_read) kullanabilir.', isError: true };
+    if (workerOwner) {
+      const isVerifier =
+        workerOwner.worker.teamRole === 'verifier' || workerOwner.worker.readOnly === true;
+      const allowed = isVerifier
+        ? name === 'board_post' || name === 'board_read' || name === 'record_verdict'
+        : name === 'board_post' || name === 'board_read';
+      if (!allowed) {
+        return {
+          text: isVerifier
+            ? 'Salt-okunur doğrulayıcı yalnızca pano araçlarını ve record_verdict aracını kullanabilir.'
+            : 'İşçi ajanlar yalnızca ortak pano araçlarını (board_post, board_read) kullanabilir.',
+          isError: true,
+        };
+      }
     }
     const targetSession = session ?? workerOwner!.session;
     const defaultAuthor = workerOwner ? workerOwner.worker.title : 'Şef';
@@ -710,9 +778,68 @@ export class OrchestraService {
           cleanup: args.cleanup !== false,
         });
       }
+      case 'record_verdict': {
+        return this.recordVerdict(session, args, defaultAuthor);
+      }
       default:
         throw new Error(`Bilinmeyen araç: ${String(name)}`);
     }
+  }
+
+  private async recordVerdict(
+    session: SessionRecord,
+    args: Record<string, unknown>,
+    author: string
+  ) {
+    const verdictRaw = requireString(args.verdict, 'verdict').trim().toLowerCase();
+    if (verdictRaw !== 'accept' && verdictRaw !== 'reject') {
+      throw new Error('"verdict" alanı "accept" veya "reject" olmalıdır.');
+    }
+    const summary = requireString(args.summary, 'summary').trim().slice(0, 400);
+    const fixNotes =
+      typeof args.fix_notes === 'string' && args.fix_notes.trim() ? args.fix_notes.trim() : null;
+    const blueprint = session.settings.teamBlueprint?.enabled ? session.settings.teamBlueprint : null;
+    const maxFixRounds = blueprint?.maxFixRounds ?? 2;
+    const state =
+      session.teamState ?? (blueprint ? createInitialTeamState(blueprint) : undefined);
+
+    if (state) {
+      state.proofSummary = summary;
+      if (verdictRaw === 'accept') {
+        state.verifierStatus = 'accepted';
+        state.stage = blueprint?.enableScribeLoop ? 'scribe' : 'ready';
+      } else {
+        state.verifierStatus = 'rejected';
+        state.verifierFixRound += 1;
+        state.stage = 'verifying';
+      }
+      session.teamState = state;
+      await this.persist();
+    }
+
+    await this.postBoard({
+      conversationId: session.conversationId,
+      author: author === 'Şef' ? 'Müfettiş' : author,
+      kind: 'result',
+      text: `${verdictRaw === 'accept' ? 'ONAYLANDI (ACCEPT)' : 'REDDEDİLDİ (REJECT)'}: ${summary}${fixNotes ? ` — ${fixNotes.slice(0, 300)}` : ''}`,
+    }).catch(() => undefined);
+
+    const fixRound = state?.verifierFixRound ?? 0;
+    const remainingFixRounds = Math.max(0, maxFixRounds - fixRound);
+    return {
+      ok: true,
+      verdict: verdictRaw,
+      summary,
+      fix_round: fixRound,
+      max_fix_rounds: maxFixRounds,
+      remaining_fix_rounds: remainingFixRounds,
+      ...(verdictRaw === 'reject' && remainingFixRounds === 0
+        ? {
+            stop_hook:
+              'Maximum fix rounds reached. Stop automatic fix loops and report remaining failures clearly to the user.',
+          }
+        : {}),
+    };
   }
 
   private async listAgents(session: SessionRecord) {
@@ -723,6 +850,26 @@ export class OrchestraService {
       max_parallel: session.settings.maxParallel === 0 ? 'unlimited' : session.settings.maxParallel,
       running_workers: running.length,
       routing_notes: session.settings.routingNotes.trim() || null,
+      ...(session.settings.teamBlueprint?.enabled
+        ? {
+            team_blueprint: {
+              preset: session.settings.teamBlueprint.presetName,
+              roles: {
+                lead: session.settings.teamBlueprint.lead,
+                worker: session.settings.teamBlueprint.worker,
+                verifier: session.settings.teamBlueprint.verifier,
+                scribe: session.settings.teamBlueprint.scribe,
+              },
+              guardrails: {
+                lead_no_code_edit: session.settings.teamBlueprint.leadNoCodeEdit,
+                enforce_proof_gate: session.settings.teamBlueprint.enforceProofGate,
+                off_limits_wall: session.settings.teamBlueprint.offLimitsWall,
+                max_fix_rounds: session.settings.teamBlueprint.maxFixRounds,
+              },
+              state: session.teamState ?? null,
+            },
+          }
+        : {}),
       model_rules: [
         'Classify every subtask as trivial, standard, hard or critical and pass it as difficulty.',
         'Omit agent and model to inherit the conductor provider and model. If another provider is requested, choose from its model list.',
@@ -844,8 +991,29 @@ export class OrchestraService {
 
   private async spawnAgent(session: SessionRecord, args: Record<string, unknown>) {
     const conductorProvider = session.settings.conductorProviderId;
-    const providerId =
-      typeof args.agent === 'string' && args.agent.trim() ? args.agent.trim() : conductorProvider;
+    const blueprint = session.settings.teamBlueprint?.enabled ? session.settings.teamBlueprint : null;
+    const role = typeof args.role === 'string' && args.role.trim() ? args.role.trim() : null;
+    const teamRole: OrchestraTeamWorkerRole | null = blueprint
+      ? resolveTeamWorkerRole(args.team_role, role)
+      : args.team_role === 'worker' || args.team_role === 'verifier' || args.team_role === 'scribe'
+        ? args.team_role
+        : null;
+    const blueprintSlot = blueprint && teamRole ? blueprint[teamRole] : null;
+    const readOnly = args.read_only === true || teamRole === 'verifier';
+    const ownedPaths = Array.isArray(args.owned_paths)
+      ? args.owned_paths
+          .filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+          .map((item) => item.trim())
+      : [];
+    const proofCommands = Array.isArray(args.proof_commands)
+      ? args.proof_commands
+          .filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+          .map((item) => item.trim())
+      : [];
+
+    const explicitAgent =
+      typeof args.agent === 'string' && args.agent.trim() ? args.agent.trim() : null;
+    const providerId = explicitAgent ?? blueprintSlot?.providerId ?? conductorProvider;
     const configuredAgent = session.settings.workers.find(
       (worker) => worker.providerId === providerId
     );
@@ -860,20 +1028,59 @@ export class OrchestraService {
     if (!isOrchestraDifficulty(args.difficulty)) {
       throw new Error(`"difficulty" alanı gerekli: ${ORCHESTRA_DIFFICULTIES.join(', ')}.`);
     }
+    // Blueprint güvenlik kontrolleri: koruma duvarı + sıfır dosya çakışması + max düzeltme turu.
+    if (blueprint) {
+      if (blueprint.offLimitsWall && !readOnly && ownedPaths.length > 0) {
+        const offLimitsHit = findOffLimitsMatches(ownedPaths, blueprint.offLimitsPatterns);
+        if (offLimitsHit.length > 0) {
+          throw new Error(
+            `Koruma duvarı: "${offLimitsHit.join(', ')}" korunan yollardır. Kullanıcının açık onayı olmadan işçiye atanamaz.`
+          );
+        }
+      }
+      if (!readOnly && teamRole === 'worker' && ownedPaths.length > 0) {
+        const activeWorkers = await this.runningWorkers(session);
+        for (const sibling of activeWorkers) {
+          if (sibling.readOnly || !sibling.ownedPaths?.length) continue;
+          const overlap = findPathOwnershipOverlap(ownedPaths, sibling.ownedPaths);
+          if (overlap) {
+            throw new Error(
+              `Dosya sahipliği çakışması: "${overlap.left}" yolu şu an çalışan "${sibling.title}" işçisinin "${overlap.right}" alanıyla çakışıyor. Çakışmayan yollar verin veya önce wait_for_agents ile bekleyin.`
+            );
+          }
+        }
+      }
+      if (
+        teamRole === 'verifier' &&
+        session.teamState &&
+        session.teamState.verifierFixRound > blueprint.maxFixRounds
+      ) {
+        throw new Error(
+          `Doğrulayıcı en fazla ${blueprint.maxFixRounds} düzeltme turuna izin verir. Otomatik döngüyü durdurup mevcut durumu kullanıcıya raporlayın.`
+        );
+      }
+    }
     const difficulty = args.difficulty;
     const conductor = await this.deps.conductorConfiguration?.(session.conversationId);
     const conductorModel = conductor?.model ?? session.settings.conductorModel;
     const nativeOrchestrator =
       conductorProvider === 'antigravity' && /orchestrator/i.test(conductorModel ?? '');
-    const requestedModel =
+    const explicitModel =
       typeof args.model === 'string' && args.model.trim() ? args.model.trim() : null;
+    const requestedModel =
+      explicitModel ??
+      (blueprintSlot && blueprintSlot.modelId !== '__default__' ? blueprintSlot.modelId : null);
+    // Blueprint modunda işçiler asla pahalı şef modelini miras almaz; her rol kendi katmanını kullanır.
     const inheritedModel =
+      !blueprint &&
       (!requestedModel || (conductorModel && sameModel(requestedModel, conductorModel))) &&
       !nativeOrchestrator &&
       providerId === conductorProvider
         ? conductorModel
         : null;
     const models = this.workerModels(session, agent);
+    const effectiveDifficulty: OrchestraDifficulty =
+      teamRole === 'verifier' ? 'critical' : teamRole === 'scribe' ? 'trivial' : difficulty;
     const selection = inheritedModel
       ? {
           model: {
@@ -882,13 +1089,20 @@ export class OrchestraService {
           },
           autoSelected: true,
         }
-      : this.selectWorkerModel(agent, models, requestedModel, difficulty);
+      : blueprintSlot && requestedModel && !explicitModel
+        ? (() => {
+            const matched = models.find((item) => sameModel(item.id, requestedModel));
+            if (matched) return { model: matched, autoSelected: true };
+            return this.selectWorkerModel(agent, models, null, effectiveDifficulty);
+          })()
+        : this.selectWorkerModel(agent, models, requestedModel, effectiveDifficulty);
     const model =
       providerId === 'antigravity' && selection.model && !nativeOrchestrator
         ? { ...selection.model, id: capAntigravityModelEffort(selection.model.id) }
         : selection.model;
     const { autoSelected } = selection;
     const effort =
+      (blueprintSlot ? cappedOrchestraEffort(blueprintSlot.effort) : undefined) ??
       cappedOrchestraEffort(conductor?.effort) ??
       (conductorProvider === 'antigravity'
         ? orchestraEffortFromModel(conductorModel)
@@ -897,7 +1111,7 @@ export class OrchestraService {
       cappedOrchestraEffort(effortForDifficulty(difficulty)) ??
       'high';
     const reason = requireString(args.reason, 'reason').trim();
-    const capacityWarning = await this.checkCapacity(session, agent, difficulty);
+    const capacityWarning = await this.checkCapacity(session, agent, effectiveDifficulty);
     const modelName = model?.name ?? null;
     if (session.settings.maxParallel > 0) {
       const running = await this.runningWorkers(session);
@@ -908,11 +1122,12 @@ export class OrchestraService {
       }
     }
     const title = (typeof args.title === 'string' && args.title.trim()) || summarizeTitle(task);
-    const role = typeof args.role === 'string' && args.role.trim() ? args.role.trim() : null;
     const workerId = randomUUID();
-    // İzole çalışma kopyası açıksa işçiye kendi Git worktree'sini aç (dosya çakışmasını önler).
+    // Salt-okunur doğrulayıcı ve yazman bütünleşik görev ağacında çalışır; yalnızca kod yazan işçilere izole worktree açılır.
+    const shouldIsolate =
+      Boolean(session.settings.isolateWorktrees) && !readOnly && teamRole !== 'scribe';
     let isolatedWorktree: { worktreePath: string; branchName: string } | null = null;
-    if (session.settings.isolateWorktrees && this.deps.resolveWorkspacePath) {
+    if (shouldIsolate && this.deps.resolveWorkspacePath) {
       try {
         const basePath = await this.deps.resolveWorkspacePath(session.conversationId);
         if (basePath) {
@@ -928,12 +1143,20 @@ export class OrchestraService {
     // Sağlayıcının bu model için kendi kimliği biliniyorsa (ör. "opus[1m]") o kaydedilir;
     // oturum yeniden açıldığında da aynı model uygulanır.
     const liveModel = model ? this.liveOptionFor(session, agent.providerId, model) : null;
+    const rolePrefix =
+      teamRole === 'verifier'
+        ? '🔍 Müfettiş'
+        : teamRole === 'scribe'
+          ? '📝 Yazman'
+          : blueprint
+            ? '⚡ İşçi'
+            : '🎼';
     await this.deps.createConversation({
       id: workerId,
       projectId: session.projectId,
       taskId: session.taskId,
       provider: providerId as CreateConversationParams['provider'],
-      title: `🎼 ${agent.name}${modelName ? ` · ${modelName}` : ''} · ${title}`.slice(0, 120),
+      title: `${rolePrefix} ${agent.name}${modelName ? ` · ${modelName}` : ''} · ${title}`.slice(0, 120),
       autoApprove: session.settings.autoApproveWorkers,
       ...(isolatedWorktree ? { sessionCwd: isolatedWorktree.worktreePath } : {}),
       ...(model ? { model: liveModel?.id ?? model.id } : {}),
@@ -962,6 +1185,9 @@ export class OrchestraService {
         typeof args.description === 'string' && args.description.trim()
           ? args.description.trim()
           : null,
+      ...(teamRole ? { teamRole } : {}),
+      ...(ownedPaths.length > 0 ? { ownedPaths } : {}),
+      ...(readOnly ? { readOnly: true } : {}),
       ...(isolatedWorktree
         ? {
             worktreePath: isolatedWorktree.worktreePath,
@@ -971,13 +1197,26 @@ export class OrchestraService {
         : {}),
     };
     session.workers.push(worker);
+    if (blueprint) {
+      const state = session.teamState ?? createInitialTeamState(blueprint);
+      if (teamRole === 'verifier') {
+        state.stage = 'verifying';
+        state.verifierStatus = 'running';
+      } else if (teamRole === 'scribe') {
+        state.stage = 'scribe';
+        state.scribeStatus = 'running';
+      } else {
+        state.stage = 'swarm';
+      }
+      session.teamState = state;
+    }
     const board = session.board ?? [];
     board.push({
       id: randomUUID(),
       author: 'Şef',
       to: title,
       kind: 'brief',
-      text: `${agent.name} görevlendirildi: ${title}${isolatedWorktree ? ` (${isolatedWorktree.branchName})` : ''}`,
+      text: `${agent.name}${teamRole ? ` (@${teamRole})` : ''} görevlendirildi: ${title}${ownedPaths.length > 0 ? ` [${ownedPaths.join(', ')}]` : ''}${isolatedWorktree ? ` (${isolatedWorktree.branchName})` : ''}`,
       createdAt: Date.now(),
     });
     session.board = board.length > 100 ? board.slice(-100) : board;
@@ -990,8 +1229,8 @@ export class OrchestraService {
             ? args.effort
             : effortForDifficulty(difficulty)
           : effort,
-        capAtHigh: !nativeOrchestrator,
-        difficulty,
+        capAtHigh: blueprint ? true : !nativeOrchestrator,
+        difficulty: effectiveDifficulty,
         model,
       });
       await this.deliver(
@@ -1002,6 +1241,13 @@ export class OrchestraService {
           role,
           isolated: Boolean(isolatedWorktree),
           branchName: isolatedWorktree?.branchName ?? null,
+          teamRole,
+          ownedPaths,
+          readOnly,
+          offLimitsWall: Boolean(blueprint?.offLimitsWall),
+          offLimitsPatterns: blueprint?.offLimitsPatterns,
+          enforceProofGate: Boolean(blueprint?.enforceProofGate),
+          proofCommands,
         })
       );
     } catch (error) {
@@ -1010,7 +1256,7 @@ export class OrchestraService {
       throw error;
     }
     const efficient =
-      model && !inheritedModel && difficulty === 'trivial'
+      model && !inheritedModel && !blueprint && difficulty === 'trivial'
         ? recommendOrchestraModel(agent.providerId, models, 'trivial')
         : null;
     return {
@@ -1020,6 +1266,9 @@ export class OrchestraService {
       model_name: worker.modelName ?? worker.model ?? 'agent default',
       model_auto_selected: autoSelected,
       difficulty,
+      ...(teamRole ? { team_role: teamRole } : {}),
+      ...(readOnly ? { read_only: true } : {}),
+      ...(ownedPaths.length > 0 ? { owned_paths: ownedPaths } : {}),
       effort: worker.effort ?? 'provider default',
       ...(worker.requestedEffort && cappedOrchestraEffort(worker.effort) !== worker.requestedEffort
         ? { requested_effort: worker.requestedEffort }
@@ -1694,6 +1943,27 @@ export class OrchestraService {
       stats.totalSeconds += Math.max(0, (Date.now() - (worker.lastPromptAt ?? Date.now())) / 1000);
       this.store.stats[worker.providerId] = stats;
     }
+    // Blueprint canlı aşama güncellemesi: doğrulayıcı ve yazman bitince durum otomatik ilerler.
+    const blueprint = session.settings.teamBlueprint?.enabled ? session.settings.teamBlueprint : null;
+    if (blueprint && session.teamState && status === 'done') {
+      if (worker.teamRole === 'verifier' && session.teamState.verifierStatus === 'running') {
+        const parsed = parseVerifierReport(worker.report);
+        if (parsed.proofSummary && !session.teamState.proofSummary) {
+          session.teamState.proofSummary = parsed.proofSummary;
+        }
+        if (parsed.verdict === 'accepted') {
+          session.teamState.verifierStatus = 'accepted';
+          session.teamState.stage = blueprint.enableScribeLoop ? 'scribe' : 'ready';
+        } else if (parsed.verdict === 'rejected') {
+          session.teamState.verifierStatus = 'rejected';
+          session.teamState.verifierFixRound += 1;
+          session.teamState.stage = 'verifying';
+        }
+      } else if (worker.teamRole === 'scribe') {
+        session.teamState.scribeStatus = 'done';
+        session.teamState.stage = 'ready';
+      }
+    }
     this.deps.logger.info('Orkestra: işçi tamamlandı', {
       conductor: session.conversationId,
       worker: worker.workerId,
@@ -1740,6 +2010,10 @@ function toSummary(worker: WorkerRecord): OrchestraWorkerSummary {
     worktreePath: worker.worktreePath ?? null,
     branchName: worker.branchName ?? null,
     mergeStatus: worker.mergeStatus ?? null,
+    teamRole: worker.teamRole ?? null,
+    ...(worker.ownedPaths?.length ? { ownedPaths: worker.ownedPaths } : {}),
+    ...(worker.readOnly ? { readOnly: true } : {}),
+    ...(worker.offLimitsBlocked?.length ? { offLimitsBlocked: worker.offLimitsBlocked } : {}),
   };
 }
 
@@ -1755,6 +2029,9 @@ function formatWorker(worker: WorkerRecord, state: WorkerState, full: boolean) {
     model_name: worker.modelName ?? worker.model ?? 'default',
     title: worker.title,
     role: worker.role,
+    ...(worker.teamRole ? { team_role: worker.teamRole } : {}),
+    ...(worker.ownedPaths?.length ? { owned_paths: worker.ownedPaths } : {}),
+    ...(worker.readOnly ? { read_only: true } : {}),
     reason: worker.reason ?? null,
     difficulty: worker.difficulty ?? null,
     effort: worker.effort ?? null,

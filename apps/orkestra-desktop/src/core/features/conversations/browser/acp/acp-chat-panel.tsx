@@ -18,6 +18,7 @@ import type {
   ContextMentionProvider,
   MediaViewerItem,
   MentionItem,
+  ModelPickerCustomTab,
   ModelPickerRightPanelContext,
   PromptEditorRef,
 } from '@orkestra/ui/react/components';
@@ -94,6 +95,16 @@ import {
   submitMcpAppMessage,
 } from '@core/features/mcp-apps/api/browser/chat-mcp-apps';
 import { withOrchestraConductorContext } from '@core/features/orchestra/api/browser/orchestra-client';
+import type {
+  OrchestraSession,
+  OrchestraSettings,
+  OrchestraWorkerAgent,
+} from '@core/features/orchestra/api/orchestra';
+import type { OrchestraTeamBlueprint } from '@core/features/orchestra/api/orchestra-team-blueprint';
+import {
+  AgentTeamIcon,
+  AgentTeamPickerPanel,
+} from '@core/features/orchestra/contributions/browser/agent-team-picker-panel';
 import { withProjectMemoryContext } from '@core/features/project-memory/api/browser/with-project-memory-context';
 import {
   getProjectSshConnectionId,
@@ -993,6 +1004,31 @@ const ComposerForStore = observer(function ComposerForStore({
     composerScopeImpl
   );
 
+  const [activeOrchestraSession, setActiveOrchestraSession] = useState<OrchestraSession | null>(
+    null
+  );
+  const [teamRefreshTick, setTeamRefreshTick] = useState(0);
+
+  useEffect(() => {
+    let cancelled = false;
+    setActiveOrchestraSession(null);
+    void getConversationsClient()
+      .then((client) => client.orchestra.get({ conversationId: store.conversationId }))
+      .then((info) => {
+        if (!cancelled) setActiveOrchestraSession(info);
+      })
+      .catch(() => {
+        if (!cancelled) setActiveOrchestraSession(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [store.conversationId, teamRefreshTick]);
+
+  const activeTeamBlueprint = activeOrchestraSession?.settings.teamBlueprint?.enabled
+    ? activeOrchestraSession.settings.teamBlueprint
+    : null;
+
   const handleSubmit = useCallback(
     (value: string, placement?: PromptPlacement) => {
       if (uploadsPending > 0) return;
@@ -1131,11 +1167,17 @@ const ComposerForStore = observer(function ComposerForStore({
             )
           : issueContext;
       // An Orkestra conductor's first prompt carries the playbook as hidden context.
+      // Blueprint modunda sabit önbellek sırası: değişmeyen mimari önek -> proje hafızası/dersler -> dinamik bağlam.
       const conductorContext = isFirstOwnPrompt
-        ? withProjectMemoryContext(
-            store.projectId,
-            withOrchestraConductorContext(store.conversationId, withChatsContext)
-          )
+        ? activeTeamBlueprint?.lockStablePrefix
+          ? withOrchestraConductorContext(
+              store.conversationId,
+              withProjectMemoryContext(store.projectId, withChatsContext)
+            )
+          : withProjectMemoryContext(
+              store.projectId,
+              withOrchestraConductorContext(store.conversationId, withChatsContext)
+            )
         : withChatsContext;
       // Devredilen/çatallanan sohbetlerde ilk kullanıcı mesajında bağlam özeti gizli bağlam olarak gider;
       // mesaj reddedilirse `contextDelivered` false kaldığı için yeniden denemede tekrar eklenir.
@@ -1192,6 +1234,7 @@ const ComposerForStore = observer(function ComposerForStore({
       handlePickLocalExtraDir,
       handleCreateLoop,
       refreshLoops,
+      activeTeamBlueprint?.lockStablePrefix,
     ]
   );
 
@@ -1751,7 +1794,8 @@ const ComposerForStore = observer(function ComposerForStore({
     ) => {
       const resolvedModelId =
         targetModelId === '__default__' ? undefined : targetModelId || undefined;
-      if (!providerId || targetProviderId === providerId) {
+      // Ajan Takımı aktifken normal sağlayıcı listesinden model seçilirse tekil moda geçilir.
+      if (!providerId || (targetProviderId === providerId && !activeTeamBlueprint)) {
         if (!store.liveActionsEnabled) return;
         if (resolvedModelId) {
           if (!(await store.setModelAndEffort(resolvedModelId, targetEffortId))) return;
@@ -1809,8 +1853,219 @@ const ComposerForStore = observer(function ComposerForStore({
         toast.error('Yapay zeka değiştirilemedi');
       });
     },
-    [providerId, store, disabledReason, providerCatalog]
+    [providerId, store, disabledReason, providerCatalog, activeTeamBlueprint]
   );
+
+  const teamWorkerCandidates = useMemo<OrchestraWorkerAgent[]>(() => {
+    if (!fullAgents || fullAgents.length === 0) return [];
+    const availableSet = new Set(
+      (installStatuses ?? [])
+        .filter((status) => status.status === 'available')
+        .map((status) => status.id)
+    );
+    return fullAgents
+      .filter((agent) => agentSupportsAcp(agent.capabilities))
+      .filter((agent) => agent.id === providerId || availableSet.has(agent.id))
+      .map((agent) => ({
+        providerId: agent.id,
+        name: agent.name,
+        models:
+          agent.capabilities.models.kind === 'selectable'
+            ? Object.entries(agent.capabilities.models.modelOptions).map(([id, option]) => ({
+                id,
+                name: localizeAgentLabel(option.name),
+                ...(option.description ? { description: localizeAgentLabel(option.description) } : {}),
+                ...(option.modelFeatures?.intelligence !== undefined
+                  ? { intelligence: option.modelFeatures.intelligence }
+                  : {}),
+                ...(option.modelFeatures?.speed !== undefined
+                  ? { speed: option.modelFeatures.speed }
+                  : {}),
+              }))
+            : [],
+      }));
+  }, [fullAgents, installStatuses, providerId]);
+
+  const handleActivateAgentTeam = useCallback(
+    async (input: { blueprint: OrchestraTeamBlueprint; settings: OrchestraSettings }) => {
+      if (disabledReason) return;
+      const { blueprint, settings } = input;
+      const targetProviderId = settings.conductorProviderId as AgentProviderId;
+      const targetModel = settings.conductorModel ?? undefined;
+      const targetEffort = blueprint.lead.effort;
+
+      // Bu sohbet zaten Ajan Takımı olarak kayıtlıysa ve şef sağlayıcısı aynıysa yerinde güncelle.
+      if (activeTeamBlueprint && providerId === targetProviderId) {
+        try {
+          const client = await getConversationsClient();
+          await client.orchestra.register({
+            conversationId: store.conversationId,
+            projectId: store.projectId,
+            taskId: store.taskId,
+            settings,
+          });
+          if (store.liveActionsEnabled) {
+            if (targetModel && targetModel !== store.model) {
+              await store.setModelAndEffort(targetModel, targetEffort);
+            } else if (targetEffort && targetEffort !== store.effort) {
+              store.setEffort(targetEffort);
+            }
+          }
+          setTeamRefreshTick((tick) => tick + 1);
+          toast.success(`Ajan Takımı güncellendi (${blueprint.presetName})`);
+        } catch (error) {
+          toast.error('Ajan Takımı güncellenemedi', {
+            description: error instanceof Error ? error.message : String(error),
+          });
+        }
+        return;
+      }
+
+      const currentAgentEntry = providerCatalog?.find((p) => p.id === providerId);
+      const rawSourceName =
+        (store.model ? store.modelOptions?.[store.model]?.name : undefined) ??
+        (store.model ? currentAgentEntry?.models[store.model]?.name : undefined) ??
+        store.model ??
+        currentAgentEntry?.name ??
+        providerId ??
+        'Ajan';
+
+      await switchConversationProviderInPlace({
+        projectId: store.projectId,
+        taskId: store.taskId,
+        sourceConversationId: store.conversationId,
+        sourceProviderId: (providerId ?? targetProviderId) as AgentProviderId,
+        sourceModelLabel: cleanDividerModelLabel(providerId ?? targetProviderId, rawSourceName),
+        sourceProviderLabel: currentAgentEntry?.name,
+        targetProviderId,
+        ...(targetModel ? { targetModel } : {}),
+        targetModelLabel: `Ajan Takımı · ${blueprint.presetName}`,
+        targetEffort,
+        ...(store.permissionMode && AUTO_PERMISSION_MODES.has(store.permissionMode)
+          ? { sourceAutoApprove: true }
+          : {}),
+        sourcePermissionMode: store.permissionMode,
+        isEmpty: store.messageCount === 0,
+        hasPrefixTurns: store.prefixTurnCount > 0,
+        isWorking: store.affordances.isWorking,
+        draftText: store.draftText,
+        customTitle: `Ajan Takımı · ${blueprint.presetName}`,
+        beforeCreateConversation: async (newConversationId) => {
+          const client = await getConversationsClient();
+          await client.orchestra.register({
+            conversationId: newConversationId,
+            projectId: store.projectId,
+            taskId: store.taskId,
+            settings,
+          });
+        },
+        visibleTurns: () => store.visibleTurns(),
+      })
+        .then((result) => {
+          if (result) {
+            toast.success(`Ajan Takımı hazır: ${blueprint.presetName}`);
+          }
+        })
+        .catch((error: unknown) => {
+          log.warn('[agent-team] activation failed', { error });
+          toast.error('Ajan Takımı başlatılamadı');
+        });
+    },
+    [activeTeamBlueprint, disabledReason, providerCatalog, providerId, store]
+  );
+
+  const handleExitAgentTeam = useCallback(async () => {
+    if (disabledReason || !providerId) return;
+    const currentAgentEntry = providerCatalog?.find((p) => p.id === providerId);
+    const rawName =
+      (store.model ? store.modelOptions?.[store.model]?.name : undefined) ??
+      currentAgentEntry?.name ??
+      providerId;
+    await switchConversationProviderInPlace({
+      projectId: store.projectId,
+      taskId: store.taskId,
+      sourceConversationId: store.conversationId,
+      sourceProviderId: providerId as AgentProviderId,
+      sourceModelLabel: `Ajan Takımı · ${activeTeamBlueprint?.presetName ?? 'Blueprint'}`,
+      sourceProviderLabel: 'Ajan Takımı',
+      targetProviderId: providerId as AgentProviderId,
+      ...(store.model ? { targetModel: store.model } : {}),
+      targetModelLabel: cleanDividerModelLabel(providerId, rawName),
+      ...(store.effort ? { targetEffort: store.effort } : {}),
+      ...(store.permissionMode && AUTO_PERMISSION_MODES.has(store.permissionMode)
+        ? { sourceAutoApprove: true }
+        : {}),
+      sourcePermissionMode: store.permissionMode,
+      isEmpty: store.messageCount === 0,
+      hasPrefixTurns: store.prefixTurnCount > 0,
+      isWorking: store.affordances.isWorking,
+      draftText: store.draftText,
+      visibleTurns: () => store.visibleTurns(),
+    })
+      .then((result) => {
+        if (result) toast.info('Tekil ajan moduna geçildi');
+      })
+      .catch(() => {
+        toast.error('Tekil moda geçilemedi');
+      });
+  }, [activeTeamBlueprint?.presetName, disabledReason, providerCatalog, providerId, store]);
+
+  const composerCustomRailTabs = useMemo<ModelPickerCustomTab[]>(() => {
+    const activeLeadLabel = activeTeamBlueprint
+      ? (() => {
+          const provider = teamWorkerCandidates.find(
+            (item) => item.providerId === activeTeamBlueprint.lead.providerId
+          );
+          const modelName =
+            provider?.models.find((m) => m.id === activeTeamBlueprint.lead.modelId)?.name ??
+            activeTeamBlueprint.lead.modelId;
+          const shortLead = modelName
+            .replace(/^Gemini\s*4\s*/i, '')
+            .replace(/^Claude\s*/i, '')
+            .replace(/\s*\([^)]*\)/g, '')
+            .trim();
+          return `Ajan Takımı · ${shortLead || activeTeamBlueprint.presetName}`;
+        })()
+      : null;
+
+    return [
+      {
+        id: 'agent-team',
+        label: 'Ajan Takımı',
+        title: 'Ajan Takımı · 3 Katmanlı Blueprint (-%50 Kota)',
+        icon: <AgentTeamIcon size={16} />,
+        active: Boolean(activeTeamBlueprint),
+        triggerIcon: activeTeamBlueprint ? <AgentTeamIcon size={14} /> : undefined,
+        triggerLabel: activeLeadLabel,
+        wide: true,
+        renderContent: ({ closeMenu }) => (
+          <AgentTeamPickerPanel
+            candidates={teamWorkerCandidates}
+            activeBlueprint={activeTeamBlueprint}
+            activeMaxParallel={activeOrchestraSession?.settings.maxParallel}
+            activeIsolateWorktrees={activeOrchestraSession?.settings.isolateWorktrees}
+            activeAutoApprove={activeOrchestraSession?.settings.autoApproveWorkers}
+            isBusy={store.affordances.isWorking || Boolean(disabledReason)}
+            hasMessages={hasConversationMessages}
+            onActivateTeam={handleActivateAgentTeam}
+            onExitTeamMode={activeTeamBlueprint ? handleExitAgentTeam : undefined}
+            onClose={closeMenu}
+          />
+        ),
+      },
+    ];
+  }, [
+    activeTeamBlueprint,
+    activeOrchestraSession?.settings.autoApproveWorkers,
+    activeOrchestraSession?.settings.isolateWorktrees,
+    activeOrchestraSession?.settings.maxParallel,
+    disabledReason,
+    handleActivateAgentTeam,
+    handleExitAgentTeam,
+    hasConversationMessages,
+    store.affordances.isWorking,
+    teamWorkerCandidates,
+  ]);
 
   const orchestratorRightPanel = useCallback(
     (ctx: ModelPickerRightPanelContext) => {
@@ -2237,7 +2492,10 @@ const ComposerForStore = observer(function ComposerForStore({
             setContextPopoverOpen(true);
           }}
         />
-        <OrchestraSwarmPanel conversationId={store.conversationId} />
+        <OrchestraSwarmPanel
+          conversationId={store.conversationId}
+          refreshKey={teamRefreshTick}
+        />
         <HarnessAutomationsBanners
           postEditFailures={harness.postEditFailures}
           onSendPostEditFailures={harness.sendPostEditFailuresToAgent}
@@ -2436,6 +2694,7 @@ const ComposerForStore = observer(function ComposerForStore({
           onProviderModelChange={!disabledReason ? handleProviderModelChange : undefined}
           providerSwitchHint={providerSwitchHint}
           rightPanelOverride={orchestratorRightPanel}
+          customRailTabs={composerCustomRailTabs}
           contextUsage={
             store.usage
               ? {

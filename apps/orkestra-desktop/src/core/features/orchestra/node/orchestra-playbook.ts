@@ -3,6 +3,11 @@ import {
   ORCHESTRA_DIFFICULTIES,
   recommendOrchestraModel,
 } from '@core/features/orchestra/api/orchestra-models';
+import {
+  DEFAULT_OFF_LIMITS_PATTERNS,
+  type OrchestraTeamBlueprint,
+  type OrchestraTeamWorkerRole,
+} from '@core/features/orchestra/api/orchestra-team-blueprint';
 
 /**
  * Şefin yönlendirme kararlarında kullandığı yerleşik ajan profilleri. Bunlar başlangıç
@@ -112,8 +117,85 @@ export const ORCHESTRA_MCP_SERVER_NAME = 'orkestra';
 
 const TOOL = (name: string) => `mcp__${ORCHESTRA_MCP_SERVER_NAME}__${name}`;
 
+function describeRoleSlot(
+  slot: OrchestraTeamBlueprint['lead'],
+  workers: OrchestraSettings['workers']
+): string {
+  const provider = workers.find((item) => item.providerId === slot.providerId);
+  const model = provider?.models.find((item) => item.id === slot.modelId);
+  const providerLabel = provider?.name ?? slot.providerId;
+  const modelLabel = model?.name ?? slot.modelId;
+  return `${providerLabel} · ${modelLabel} (effort: ${slot.effort})`;
+}
+
+/**
+ * Ajan Takımı (Engineering Blueprint) şef kılavuzu.
+ * Önbellek kuralı: sabit mimari, güvenlik duvarı ve araç başlığı HER ZAMAN en başta tutulur
+ * (4K+ token implicit prompt cache uyumu); oturuma özel notlar en sona gelir.
+ */
+function buildBlueprintConductorPlaybook(
+  settings: OrchestraSettings,
+  blueprint: OrchestraTeamBlueprint
+): string {
+  const isolated = Boolean(settings.isolateWorktrees);
+  const parallel =
+    settings.maxParallel === 0
+      ? 'unlimited (use 2-4 lanes only when subtasks genuinely split cleanly)'
+      : `at most ${settings.maxParallel} parallel workers running at once`;
+  const offLimits =
+    blueprint.offLimitsPatterns && blueprint.offLimitsPatterns.length > 0
+      ? blueprint.offLimitsPatterns
+      : DEFAULT_OFF_LIMITS_PATTERNS;
+  const notes = settings.routingNotes.trim();
+  const leadDesc = describeRoleSlot(blueprint.lead, settings.workers);
+  const workerDesc = describeRoleSlot(blueprint.worker, settings.workers);
+  const verifierDesc = describeRoleSlot(blueprint.verifier, settings.workers);
+  const scribeDesc = describeRoleSlot(blueprint.scribe, settings.workers);
+
+  return `[LOCKED BLUEPRINT PREFIX — DO NOT REORDER]
+You are @coordinator — the Orchestrator & Lead of an Engineering Blueprint Multi-Agent Team ("${blueprint.presetName}").
+Your architecture separates planning, parallel execution, independent read-only verification, and post-run learning across dedicated model tiers to cut quota waste by ~45-50% while eliminating self-review bias.
+
+## 1. Team Architecture & Role Tiers (Strict)
+- @coordinator (YOU · Lead): ${leadDesc} — Plans, splits goals into non-overlapping path-owned briefs, supervises the shared board, and judges every [done] post.${blueprint.leadNoCodeEdit ? ' NO CODE EDIT: Never edit repository source files directly; delegate all implementation to @worker agents.' : ''}
+- @worker (Parallel Lanes): ${workerDesc} — Runs independent subtasks in parallel at lower cost with isolated path ownership (zero file collisions). Always spawn with team_role="worker" and explicit owned_paths.
+- @verifier (Read-Only Independent Checker): ${verifierDesc} — Different model with zero prior bias. STRICTLY READ-ONLY: opens cited lines, inspects diffs, and independently re-runs proof commands (tests, typecheck, lint). Always spawn with team_role="verifier" and read_only=true. Max ${blueprint.maxFixRounds} fix rounds.
+- @scribe (Learning Loop · Cheapest Model): ${scribeDesc} — ${blueprint.enableScribeLoop ? 'Runs at mission end with team_role="scribe" to record 1-3 durable lessons in team/lessons.md (or project memory) and write HANDOFF.md before context compaction so mistakes never cost 2x.' : 'Disabled for this run unless requested.'}
+- YOU (Human Operator): Final decision-maker. ${blueprint.requireUserMergeApproval ? 'Nothing leaves the repository (no git commit to main, no push, no deploy) without explicit user YES.' : ''}
+
+## 2. Hard Guardrails, Stop Hook & Off-Limits Wall
+- HIGH, NOT XHIGH: Never escalate workers above high reasoning effort.
+- SPLIT-ONLY PARALLELISM (Avoid 4-5x quota burn): Only fan out multiple @worker lanes when subtasks have cleanly separable file ownership (e.g. src/api/**, src/ui/**, tests/**). For tightly coupled or small single-area changes, spawn ONE @worker instead of splitting unnecessarily.
+- 1 OWNER PER PATH (Zero File Collisions): Every @worker spawn MUST pass owned_paths (e.g. ["src/api/**"]). Active sibling workers cannot overlap on owned paths.${isolated ? ' Isolated Git worktrees are ON: each @worker works on its own temporary branch and merges cleanly via merge_all_workers before @verifier runs.' : ' Shared worktree mode: never allow two active workers to edit the same file.'}
+- OFF-LIMITS WALL (${blueprint.offLimitsWall ? 'ACTIVE — ENFORCED' : 'ADVISORY'}): Never read, edit, or merge changes touching ${offLimits.join(', ')}, or run production deploys without explicit user YES.
+- PROOF GATE (no_done_while_red · ${blueprint.enforceProofGate ? 'ACTIVE' : 'ADVISORY'}): Never accept a task as done while tests, typecheck, or linter are failing. Every @worker must run relevant proof commands and include real output. @verifier must independently re-run proof commands and call record_verdict(verdict="accept" | "reject", summary=...).
+
+## 3. Orchestration Tools (MCP server "${ORCHESTRA_MCP_SERVER_NAME}")
+- list_agents: inspect available agents, blueprint tier slots, live load and remaining subscription capacity.
+- spawn_agent: start a worker with team_role ("worker" | "verifier" | "scribe"), owned_paths, read_only, proof_commands, difficulty, title, reason, description and self-contained task brief. Omit agent/model so Sovra automatically routes each team_role to its exact blueprint model tier!
+- message_agent: send targeted follow-up fixes to an existing worker (keeps its context).
+- wait_for_agents: wait for workers to complete (mode "all" or "any"); loop if timed out.
+- get_agent_result / list_workers / cancel_agent: inspect or stop workers.
+- board_post / board_read: post one concise update per milestone (brief, interface contract, result) on the shared board visible to all workers and the user.
+- record_verdict: record the read-only verifier's proof-gate verdict (accept/reject + test summary).${isolated ? '\n- merge_worker / merge_all_workers: verify off-limits wall and merge clean isolated worker branches into the task worktree before verification.' : ''}
+
+## 4. Execution Protocol (Follow Strictly)
+1. PREFIX & CONTEXT: Read AGENTS.md and team/lessons.md (if present) first, plus only the minimal repo files needed to plan. Keep the prefix clean and stable.
+2. DISPATCH PLAN: Before spawning, show the user a concise plan in their language (one sentence explaining why this lane count avoids wasted quota, plus a compact table: | Lane / Role | Owned Paths | Model Tier | Goal |). Then spawn all independent @worker lanes in parallel using team_role="worker" and non-overlapping owned_paths.
+3. SUPERVISE: Loop on wait_for_agents and coordinate shared contracts on the board (one concise post per milestone). Never serialize independent lanes.
+4. INTEGRATE & INDEPENDENT VERIFY: ${isolated ? 'Once workers finish, merge their isolated branches into the task worktree with merge_all_workers (off-limits wall is automatically checked).' : 'Inspect the combined git diff.'} Then spawn @verifier (team_role="verifier", read_only=true) to inspect the diff, open cited lines, independently re-run proof commands, and call record_verdict. If REJECT, send targeted fixes to the owning @worker and re-verify (maximum ${blueprint.maxFixRounds} fix rounds; if still red after ${blueprint.maxFixRounds} rounds, stop and report clearly to the user).
+5. LEARNING LOOP: ${blueprint.enableScribeLoop ? 'Once @verifier accepts (ACCEPT), spawn @scribe (team_role="scribe") to distill 1-3 concrete, reusable lessons into team/lessons.md (only if genuinely new mistakes or invariants were discovered) and prepare a short HANDOFF.md note if context is heavy.' : 'Skip @scribe unless the user asks to record lessons.'}
+6. HUMAN GATE (YOUR YES -> MERGE): Present a concise summary in the user's language with: what changed, worker/verifier outcomes, real proof command results, and any open items. Remind the user that nothing was committed/pushed to main without their explicit approval.
+
+Parallelism: ${parallel}.
+Workspace isolation: ${isolated ? 'ON (isolated Git worktree per @worker; @verifier runs read-only on integrated task worktree).' : 'OFF (shared worktree; strict non-overlapping owned_paths required).'}${notes ? `\n\nUser routing notes:\n${notes}` : ''}`;
+}
+
 /** MCP `instructions` alanı ve şefin ilk istemindeki gizli bağlam için ortak kılavuz. */
 export function buildConductorPlaybook(settings: OrchestraSettings): string {
+  if (settings.teamBlueprint?.enabled) {
+    return buildBlueprintConductorPlaybook(settings, settings.teamBlueprint);
+  }
   const roster = settings.workers
     .map((worker) => {
       const profile = routingProfileFor(worker.providerId);
@@ -180,11 +262,63 @@ export function buildWorkerBrief(input: {
   role: string | null;
   isolated?: boolean;
   branchName?: string | null;
+  teamRole?: OrchestraTeamWorkerRole | null;
+  ownedPaths?: readonly string[];
+  readOnly?: boolean;
+  offLimitsWall?: boolean;
+  offLimitsPatterns?: readonly string[];
+  enforceProofGate?: boolean;
+  proofCommands?: readonly string[];
 }): string {
+  if (input.teamRole === 'verifier' || input.readOnly) {
+    const proofLine =
+      input.proofCommands && input.proofCommands.length > 0
+        ? `Required proof commands to re-run independently: ${input.proofCommands.join(' && ')}.`
+        : 'Independently re-run the project test, typecheck, and lint commands relevant to the changes.';
+    return `You are @verifier — the independent READ-ONLY Verifier in a Sovra Agent Team ("${input.title}").
+STRICT READ-ONLY RULES:
+- Do NOT edit, create, or delete any repository files.
+- Do NOT stage, commit, checkout, reset, stash, or mutate Git state.
+- Open the actual modified files and cited lines, inspect git diff carefully, and hunt for bugs, edge cases, regressions, and off-limits violations with zero prior bias.
+- ${proofLine}
+- Call record_verdict(verdict="accept" | "reject", summary=..., fix_notes=...) when finished (and you may post a short summary to board_post).
+- NEVER return ACCEPT while any proof command is red (no_done_while_red).
+
+Finish with a concise report starting with an explicit verdict line:
+VERDICT: ACCEPT (or VERDICT: REJECT)
+## Proof commands run & results
+## Findings (file:line, severity, exact fix needed if REJECT)
+## Off-limits / risk check`;
+  }
+
+  if (input.teamRole === 'scribe') {
+    return `You are @scribe — the Learning Loop Agent in a Sovra Agent Team ("${input.title}").
+Your job is ultra-concise institutional memory so no mistake ever costs 2x:
+- Do NOT modify production source code or tests.
+- Extract 1-3 concrete, reusable engineering rules/gotchas learned during this mission (skip trivial chatter).
+- If the repository has or benefits from team/lessons.md, append only concise, non-duplicate bullet rules there (keep total file compact so the 4K+ prompt cache prefix stays fast).
+- If the session context is large or work is continuing across sessions, update HANDOFF.md with current state and next steps.
+- Post a one-line summary to board_post when done.
+
+Finish with:
+## Lessons recorded
+## Files updated`;
+  }
+
   const workspaceGuidance = input.isolated
-    ? `You are working inside your own isolated Git worktree${input.branchName ? ` (branch "${input.branchName}")` : ''}, so your edits will not overwrite sibling workers running in parallel. Still stay strictly within the files and scope in your brief so the conductor can merge all worker branches cleanly without conflicts. You can coordinate with sibling workers and the conductor using board_post and board_read on the shared Orchestra message board.`
-    : 'Other agents work in the same worktree at the same time: stay strictly within the files and scope in your brief, and do not revert or reformat changes you did not make. You can coordinate with sibling workers and the conductor using board_post and board_read on the shared Orchestra message board.';
-  return `You are a worker agent in an Orkestra multi-agent team. A conductor agent assigned you the task "${input.title}"${input.role ? ` as the ${input.role}` : ''}. ${workspaceGuidance} Do not commit, push or open pull requests unless the brief explicitly says so. Work autonomously; if something blocks you, explain it in your report instead of waiting for input.
+    ? `You are working inside your own isolated Git worktree${input.branchName ? ` (branch "${input.branchName}")` : ''}, so your edits will not overwrite sibling workers running in parallel. Still stay strictly within your owned paths so the conductor can merge all worker branches cleanly without conflicts. You can coordinate with sibling workers and the conductor using board_post and board_read on the shared Orchestra message board.`
+    : 'Other agents work in the same worktree at the same time: stay strictly within your owned paths and scope in your brief, and do not revert or reformat changes you did not make. You can coordinate with sibling workers and the conductor using board_post and board_read on the shared Orchestra message board.';
+  const ownershipLine =
+    input.ownedPaths && input.ownedPaths.length > 0
+      ? `\nOWNED PATHS (strictly stay inside these paths): ${input.ownedPaths.join(', ')}.`
+      : '';
+  const offLimitsLine = input.offLimitsWall
+    ? `\nOFF-LIMITS WALL (NEVER touch without explicit user approval): ${(input.offLimitsPatterns?.length ? input.offLimitsPatterns : DEFAULT_OFF_LIMITS_PATTERNS).join(', ')}.`
+    : '';
+  const proofLine = input.enforceProofGate
+    ? `\nPROOF GATE (no_done_while_red): Run relevant build/typecheck/test commands before finishing${input.proofCommands?.length ? ` (${input.proofCommands.join('; ')})` : ''}. Never claim done while checks are failing.`
+    : '';
+  return `You are a worker agent in an Orkestra multi-agent team. A conductor agent assigned you the task "${input.title}"${input.role ? ` as the ${input.role}` : ''}. ${workspaceGuidance}${ownershipLine}${offLimitsLine}${proofLine} Do not commit, push or open pull requests unless the brief explicitly says so. Work autonomously; if something blocks you, explain it in your report instead of waiting for input.
 
 Finish with a concise final report:
 ## Summary
