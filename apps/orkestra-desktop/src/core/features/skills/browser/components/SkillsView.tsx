@@ -7,7 +7,8 @@ export const SkillsView: React.FC = () => (
     host={LOCAL_HOST_REF}
     header={{
       title: 'Skills',
-      description: 'Extend your agents with reusable skill modules',
+      description:
+        'Manage and explore official Google, OpenAI, Anthropic, and Skills.sh agent skills across Antigravity, Claude, Codex, Gemini, and Kimi.',
     }}
   />
 );

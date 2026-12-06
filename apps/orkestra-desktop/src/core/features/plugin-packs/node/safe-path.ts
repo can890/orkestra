@@ -48,6 +48,24 @@ export async function readFileInside(
   return readFile(path, 'utf8');
 }
 
+/**
+ * Kök içindeki küçük bir metin dosyasını okur; yoksa, dizinse, boyut sınırını aşıyorsa ya da
+ * NUL baytı içeren ikili bir dosyaysa `null` döner.
+ */
+export async function readTextFileInside(
+  root: string,
+  rel: string,
+  maxBytes: number
+): Promise<string | null> {
+  const path = await resolveInside(root, rel);
+  if (!path) return null;
+  const info = await lstat(path);
+  if (!info.isFile() || info.size > maxBytes) return null;
+  const buffer = await readFile(path);
+  if (buffer.includes(0)) return null;
+  return buffer.toString('utf8');
+}
+
 /** Kök içindeki bir dizinin girdilerini sıralı listeler; kök dışına çıkan girdiler atlanır. */
 export async function listDirInside(
   root: string,

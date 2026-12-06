@@ -40,9 +40,15 @@ export async function resolveRuntimeHostTarget(
         content: skill.skillMdContent,
       }));
     },
-    async installSkill({ installId, content }) {
+    async installSkill({ installId, content, files }) {
       const result = await config.installSkill({
-        skill: { id: installId, installId, skillMdContent: content, source: 'local' },
+        skill: {
+          id: installId,
+          installId,
+          skillMdContent: content,
+          files: files && files.length > 0 ? files : undefined,
+          source: 'local',
+        },
       });
       return result.success ? ok(undefined) : err(describeError(result.error));
     },

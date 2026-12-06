@@ -6,6 +6,10 @@ import type {
   AgentConfigMcpError,
   AgentConfigSkillsError,
   HooksStatus,
+  InstallSkillsBatchOutput,
+  ListProjectSkillsInput,
+  RemoveSkillInput,
+  SyncSkillAgentsInput,
 } from '#runtimes/agent-config/api';
 import type { AgentConfigRuntime } from '#runtimes/agent-config/node/runtime/runtime';
 import type { AgentAuthStatus } from '#services/agent-plugins/api/plugins';
@@ -96,10 +100,27 @@ export function createAgentConfigProcedures(runtime: AgentConfigRuntime) {
       const installed = await runtime.installSkill(input);
       return installed.success ? ok({ skills: installed.data }) : installed;
     },
-    async removeSkill(input: {
-      name: string;
-    }): Promise<Result<{ skills: CatalogSkill[] }, AgentConfigSkillsError>> {
-      const removed = await runtime.removeSkill(input.name);
+    async installSkillsBatch(
+      input: Parameters<AgentConfigRuntime['installSkillsBatch']>[0]
+    ): Promise<Result<InstallSkillsBatchOutput, AgentConfigSkillsError>> {
+      return runtime.installSkillsBatch(input);
+    },
+    async listProjectSkills(
+      input: ListProjectSkillsInput
+    ): Promise<Result<{ skills: CatalogSkill[] }, AgentConfigSkillsError>> {
+      const listed = await runtime.listProjectSkills(input.projectPath);
+      return listed.success ? ok({ skills: listed.data }) : listed;
+    },
+    async syncSkillAgents(
+      input: SyncSkillAgentsInput
+    ): Promise<Result<{ skills: CatalogSkill[] }, AgentConfigSkillsError>> {
+      const synced = await runtime.syncSkillAgents(input);
+      return synced.success ? ok({ skills: synced.data }) : synced;
+    },
+    async removeSkill(
+      input: RemoveSkillInput
+    ): Promise<Result<{ skills: CatalogSkill[] }, AgentConfigSkillsError>> {
+      const removed = await runtime.removeSkill(input);
       return removed.success ? ok({ skills: removed.data }) : removed;
     },
     async createSkill(

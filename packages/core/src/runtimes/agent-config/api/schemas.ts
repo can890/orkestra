@@ -3,7 +3,9 @@ import { mcpServerSchema } from '#primitives/mcp/api';
 import {
   catalogSkillSchema,
   createSkillInputSchema,
+  skillAgentTargetSchema,
   skillInstallPayloadSchema,
+  skillScopeSchema,
 } from '#primitives/skills/api';
 import { agentAuthStatusSchema } from '#services/agent-plugins/api/plugins/capabilities/auth';
 import { runtimeUnavailableErrorSchema } from '#workspace-server/shared/schemas';
@@ -116,6 +118,40 @@ export const markUrlHandledCommandSchema = providerCommandSchema.extend({ urlId:
 
 export const mcpServerListSchema = z.array(mcpServerSchema);
 export const installedSkillsSchema = z.array(catalogSkillSchema);
+
+export const removeSkillInputSchema = z.object({
+  name: z.string(),
+  scope: skillScopeSchema.optional(),
+  projectPath: z.string().optional(),
+  agents: z.array(skillAgentTargetSchema).optional(),
+});
+
+export const installSkillsBatchInputSchema = z.object({
+  skills: z.array(skillInstallPayloadSchema),
+});
+
+export const installSkillsBatchFailureSchema = z.object({
+  id: z.string(),
+  message: z.string(),
+});
+
+export const installSkillsBatchOutputSchema = z.object({
+  skills: installedSkillsSchema,
+  installedCount: z.number().int().nonnegative(),
+  failed: z.array(installSkillsBatchFailureSchema),
+});
+
+export const listProjectSkillsInputSchema = z.object({
+  projectPath: z.string(),
+});
+
+export const syncSkillAgentsInputSchema = z.object({
+  name: z.string(),
+  agents: z.array(skillAgentTargetSchema),
+  scope: skillScopeSchema.optional(),
+  projectPath: z.string().optional(),
+});
+
 export { createSkillInputSchema, mcpServerSchema, skillInstallPayloadSchema };
 
 export type AgentConfigError = z.infer<typeof agentConfigErrorSchema>;
@@ -128,3 +164,8 @@ export type AuthPendingUrl = z.infer<typeof authPendingUrlSchema>;
 export type AgentConfigEntry = z.infer<typeof agentConfigEntrySchema>;
 export type AgentConfigList = z.infer<typeof agentConfigListSchema>;
 export type HooksStatus = z.infer<typeof hooksStatusSchema>;
+export type RemoveSkillInput = z.infer<typeof removeSkillInputSchema>;
+export type InstallSkillsBatchInput = z.infer<typeof installSkillsBatchInputSchema>;
+export type InstallSkillsBatchOutput = z.infer<typeof installSkillsBatchOutputSchema>;
+export type ListProjectSkillsInput = z.infer<typeof listProjectSkillsInputSchema>;
+export type SyncSkillAgentsInput = z.infer<typeof syncSkillAgentsInputSchema>;

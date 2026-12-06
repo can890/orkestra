@@ -5,15 +5,18 @@ import { resolveSkillIcon } from './skillIcons';
 
 function processSvg(raw: string, fillColor: string): string {
   let svg = raw.replace(/\bwidth="[^"]*"/g, '').replace(/\bheight="[^"]*"/g, '');
-  svg = svg.replace('<svg ', `<svg fill="${fillColor}" `);
+  if (!svg.includes('fill="#')) {
+    svg = svg.replace('<svg ', `<svg fill="${fillColor}" `);
+  }
   return svg.replace('<svg ', '<svg class="h-full w-full" ');
 }
 
 interface SkillIconRendererProps {
   skill: CatalogSkill;
+  size?: 'sm' | 'md';
 }
 
-export const SkillIconRenderer: React.FC<SkillIconRendererProps> = ({ skill }) => {
+export const SkillIconRenderer: React.FC<SkillIconRendererProps> = ({ skill, size = 'md' }) => {
   const [imgError, setImgError] = useState(false);
   const { effectiveTheme } = useTheme();
   const isDark = effectiveTheme === 'emdark';
@@ -55,8 +58,12 @@ export const SkillIconRenderer: React.FC<SkillIconRendererProps> = ({ skill }) =
     return renderImageIcon() ?? letter;
   };
 
+  const sizeClass = size === 'sm' ? 'size-8 rounded-md p-1.5 text-xs' : 'size-10 rounded-lg p-2';
+
   return (
-    <div className="flex size-10 shrink-0 items-center justify-center rounded-lg bg-background-2 p-2 font-semibold text-foreground/60 transition-colors group-hover:bg-background-3">
+    <div
+      className={`flex shrink-0 items-center justify-center bg-background-2 font-semibold text-foreground/60 transition-colors group-hover:bg-background-3 ${sizeClass}`}
+    >
       {renderIcon()}
     </div>
   );

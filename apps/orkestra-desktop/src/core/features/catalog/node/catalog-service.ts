@@ -5,17 +5,36 @@ import * as path from 'node:path';
 import type { McpCatalogEntry, RawServerEntry } from '@orkestra/core/primitives/mcp/api';
 import {
   generateSkillMd,
+  inferSkillGroup,
   isSafeSkillShPath,
   normalizeSkillShPath,
   normalizeSkillShSkillId,
   parseFrontmatter,
   type CatalogIndex,
   type CatalogSkill,
+  type SkillInstallPayload,
+  type SkillPackageInspectResult,
+  type SkillUpdateCheckItem,
 } from '@orkestra/core/primitives/skills/api';
 import { log } from '@orkestra/shared/logger';
 import { app } from 'electron';
 import { catalogData } from '@core/primitives/mcp/api';
 import bundledCatalog from './bundled-catalog.json';
+import {
+  computeContentHash,
+  encodeRepoPath,
+  fetchGoogleSkillsCatalog,
+  fetchRepoCompanionFiles,
+  loadBundledGoogleSkills,
+  type FetchTextFn,
+} from './google-skills-source';
+import {
+  checkSkillUpdates as checkSkillUpdatesFromUpstream,
+  inspectSkillPackage as inspectSkillPackageFromRepo,
+  resolvePackageSkills as resolvePackageSkillsFromRepo,
+  resolveUpstreamSkillLocation,
+  searchGoogleSkills as searchGoogleSkillsList,
+} from './skills-package-service';
 
 export type CatalogServiceError = {
   type: 'io' | 'network' | 'not-found' | 'invalid-state';
@@ -31,7 +50,7 @@ export type McpCatalogOptions = {
 
 const DEFAULT_MCP_REGISTRY_BASE_URL = 'https://registry.modelcontextprotocol.io';
 const MCP_REGISTRY_CACHE_TTL_MS = 60 * 60 * 1000;
-const CATALOG_VERSION = 2;
+const CATALOG_VERSION = 3;
 const MAX_REDIRECTS = 5;
 const MAX_HTTP_RESPONSE_BYTES = 2 * 1024 * 1024;
 const SKILLSH_SEARCH_CACHE_TTL_MS = 5 * 60 * 1000;
@@ -123,7 +142,8 @@ function httpsGet(
 export class CatalogService {
   constructor(
     private readonly fetchRegistryPage: (url: string) => Promise<string> = (url) =>
-      httpsGet(url, { maxBytes: 8 * 1024 * 1024 })
+      httpsGet(url, { maxBytes: 8 * 1024 * 1024 }),
+    private readonly fetchText: FetchTextFn = (url) => httpsGet(url)
   ) {}
 
   private catalogCache: CatalogIndex | null = null;
@@ -152,21 +172,22 @@ export class CatalogService {
 
   async refreshSkillsCatalog(): Promise<CatalogIndex> {
     try {
-      const [openaiSkills, anthropicSkills] = await Promise.allSettled([
+      const [googleSkills, openaiSkills, anthropicSkills] = await Promise.allSettled([
+        fetchGoogleSkillsCatalog((url) => this.fetchText(url)),
         this.fetchOpenAICatalog(),
         this.fetchAnthropicCatalog(),
       ]);
 
-      const allSkills: CatalogSkill[] = [];
+      const resolvedGoogleSkills =
+        googleSkills.status === 'fulfilled' && googleSkills.value.length > 0
+          ? googleSkills.value
+          : loadBundledGoogleSkills();
+
+      const allSkills: CatalogSkill[] = [...resolvedGoogleSkills];
       if (openaiSkills.status === 'fulfilled') allSkills.push(...openaiSkills.value);
       if (anthropicSkills.status === 'fulfilled') allSkills.push(...anthropicSkills.value);
 
-      const seen = new Set<string>();
-      const skills = allSkills.filter((skill) => {
-        if (seen.has(skill.id)) return false;
-        seen.add(skill.id);
-        return true;
-      });
+      const skills = dedupeCatalogSkills(allSkills);
       if (skills.length === 0) return this.getSkillsCatalog();
 
       const catalog: CatalogIndex = {
@@ -259,25 +280,85 @@ export class CatalogService {
   async getSkillContent(skillId: string): Promise<CatalogSkill> {
     const skill = await this.resolveCatalogSkill(skillId);
     if (!skill) throw catalogError('not-found', `Skill "${skillId}" not found in catalog`);
-    if (skill.skillMdContent) return skill;
+
+    const location = resolveUpstreamSkillLocation(skill);
+    if (skill.skillMdContent && (skill.files !== undefined || !location)) {
+      const files = skill.files ?? [];
+      const contentHash = skill.contentHash ?? computeContentHash(skill.skillMdContent, files);
+      return {
+        ...skill,
+        contentHash,
+        files,
+        companionFilePaths: skill.companionFilePaths ?? files.map((file) => file.path),
+      };
+    }
 
     try {
-      if (skill.source === 'skillssh') {
-        return { ...skill, skillMdContent: await this.fetchSkillShContent(skill) };
+      let skillMdContent = skill.skillMdContent;
+      if (!skillMdContent) {
+        if (skill.source === 'skillssh') {
+          skillMdContent = await this.fetchSkillShContent(skill);
+        } else {
+          const mdUrl = this.getSkillMdUrl(skill);
+          if (mdUrl) {
+            skillMdContent = await this.fetchText(mdUrl);
+          }
+        }
       }
-      const mdUrl = this.getSkillMdUrl(skill);
-      if (!mdUrl) return skill;
-      return { ...skill, skillMdContent: await httpsGet(mdUrl) };
+
+      if (!skillMdContent) return skill;
+
+      const { frontmatter } = parseFrontmatter(skillMdContent);
+      const files =
+        skill.files ??
+        (location?.repo && location.repoPath !== undefined
+          ? await fetchRepoCompanionFiles(
+              location.repo,
+              location.branch,
+              location.repoPath,
+              (url) => this.fetchText(url)
+            )
+          : []);
+      const companionFilePaths = files.map((file) => file.path);
+      const contentHash = computeContentHash(skillMdContent, files);
+      const repo = skill.repo ?? location?.repo;
+      const repoPath = skill.repoPath ?? location?.repoPath;
+      const category = skill.category ?? frontmatter.metadata?.category;
+      const group = skill.group ?? inferSkillGroup(skill.id, category, repoPath);
+      const version = frontmatter.metadata?.version ?? skill.version;
+      const publisher = frontmatter.metadata?.publisher ?? skill.publisher;
+
+      return {
+        ...skill,
+        skillMdContent,
+        repo,
+        repoPath,
+        category,
+        group,
+        ...(version ? { version } : {}),
+        ...(publisher ? { publisher } : {}),
+        contentHash,
+        files,
+        companionFilePaths,
+        frontmatter: {
+          ...skill.frontmatter,
+          ...frontmatter,
+          name: frontmatter.name || skill.frontmatter.name,
+          description: frontmatter.description || skill.frontmatter.description,
+        },
+      };
     } catch (error) {
       log.warn(`Failed to fetch SKILL.md for ${skill.id}`, { error });
       return skill;
     }
   }
 
-  async resolveSkillInstall(skillId: string) {
+  async resolveSkillInstall(skillId: string): Promise<SkillInstallPayload> {
     const skill = await this.getSkillContent(skillId);
     const skillMdContent =
       skill.skillMdContent || generateSkillMd(skill.displayName, skill.description);
+    const files = skill.files ?? [];
+    const contentHash = skill.contentHash ?? computeContentHash(skillMdContent, files);
     return {
       id: skill.id,
       installId: skill.installId ?? (skill.source === 'skillssh' ? undefined : skill.id),
@@ -287,7 +368,50 @@ export class CatalogService {
       catalogSkillId: skill.catalogSkillId,
       skillShPath: skill.skillShPath,
       iconUrl: skill.iconUrl,
+      repo: skill.repo,
+      repoPath: skill.repoPath,
+      category: skill.category,
+      group: skill.group,
+      version: skill.version,
+      publisher: skill.publisher,
+      entrypoint: skill.entrypoint,
+      contentHash,
+      ...(files.length > 0 ? { files } : {}),
     };
+  }
+
+  async inspectSkillPackage(source: string): Promise<SkillPackageInspectResult> {
+    return inspectSkillPackageFromRepo(source, (url) => this.fetchText(url));
+  }
+
+  async resolvePackageSkills(
+    source: string,
+    skillNames: string[] = []
+  ): Promise<SkillInstallPayload[]> {
+    return resolvePackageSkillsFromRepo(source, skillNames, (url) => this.fetchText(url));
+  }
+
+  async checkSkillUpdates(installed: CatalogSkill[]): Promise<SkillUpdateCheckItem[]> {
+    const catalog = await this.getSkillsCatalog();
+    const byId = new Map(catalog.skills.map((skill) => [skill.id, skill]));
+    const enriched = installed.map((skill) => {
+      const match =
+        byId.get(skill.id) ?? (skill.catalogSkillId ? byId.get(skill.catalogSkillId) : undefined);
+      if (!match) return skill;
+      return {
+        ...skill,
+        entrypoint: skill.entrypoint ?? match.entrypoint,
+        repo: skill.repo ?? match.repo,
+        repoPath: skill.repoPath ?? match.repoPath,
+        sourceUrl: skill.sourceUrl ?? match.sourceUrl,
+      };
+    });
+    return checkSkillUpdatesFromUpstream(enriched, (url) => this.fetchText(url));
+  }
+
+  async searchGoogleSkills(query: string): Promise<CatalogSkill[]> {
+    const catalog = await this.getSkillsCatalog();
+    return searchGoogleSkillsList(query, catalog.skills);
   }
 
   async getMcpCatalog(options: McpCatalogOptions = {}): Promise<McpCatalogEntry[]> {
@@ -377,7 +501,14 @@ export class CatalogService {
   }
 
   private loadBundledCatalog(): CatalogIndex {
-    return normalizeCatalogIndex(bundledCatalog as CatalogIndex);
+    const legacyBundled = normalizeCatalogIndex(bundledCatalog as CatalogIndex);
+    const googleSkills = loadBundledGoogleSkills();
+    const skills = dedupeCatalogSkills([...googleSkills, ...legacyBundled.skills]);
+    return {
+      version: CATALOG_VERSION,
+      lastUpdated: legacyBundled.lastUpdated,
+      skills,
+    };
   }
 
   private catalogCacheDir(): string {
@@ -390,6 +521,12 @@ export class CatalogService {
 
   private getSkillMdUrl(skill: CatalogSkill): string | null {
     if (skill.source === 'skillssh' && skill.sourceRef && skill.catalogSkillId) return null;
+    if (skill.entrypoint && /^https?:\/\//i.test(skill.entrypoint)) {
+      return skill.entrypoint;
+    }
+    if (skill.repo && skill.repoPath) {
+      return `https://raw.githubusercontent.com/${skill.repo}/main/${encodeRepoPath(skill.repoPath)}/SKILL.md`;
+    }
     if ((skill.source === 'openai' || skill.source === 'anthropic') && skill.sourceUrl) {
       const match = skill.sourceUrl.match(/github\.com\/([^/]+\/[^/]+)\/tree\/main\/(.+)/);
       if (match) return `https://raw.githubusercontent.com/${match[1]}/main/${match[2]}/SKILL.md`;
@@ -605,8 +742,8 @@ export class CatalogService {
     const baseUrl = 'https://api.github.com/repos/openai/skills/contents/skills';
     const rawBase = 'https://raw.githubusercontent.com/openai/skills/main/skills';
     const [curatedData, systemData] = await Promise.all([
-      httpsGet(`${baseUrl}/.curated`),
-      httpsGet(`${baseUrl}/.system`).catch(() => '[]'),
+      this.fetchText(`${baseUrl}/.curated`),
+      this.fetchText(`${baseUrl}/.system`).catch(() => '[]'),
     ]);
     const entries = [
       ...(JSON.parse(curatedData) as Array<{ name: string; type: string; html_url?: string }>).map(
@@ -628,7 +765,7 @@ export class CatalogService {
 
         try {
           const yamlUrl = `${rawBase}/${entry.category}/${entry.name}/agents/openai.yaml`;
-          const parsed = parseSimpleYaml(await httpsGet(yamlUrl));
+          const parsed = parseSimpleYaml(await this.fetchText(yamlUrl));
           displayName = parsed['display_name'] || fallbackName;
           description = parsed['short_description'] || '';
           defaultPrompt = parsed['default_prompt'];
@@ -667,7 +804,7 @@ export class CatalogService {
   private async fetchAnthropicCatalog(): Promise<CatalogSkill[]> {
     const url = 'https://api.github.com/repos/anthropics/skills/contents/skills';
     const rawBase = 'https://raw.githubusercontent.com/anthropics/skills/main/skills';
-    const entries = JSON.parse(await httpsGet(url)) as Array<{
+    const entries = JSON.parse(await this.fetchText(url)) as Array<{
       name: string;
       type: string;
       html_url?: string;
@@ -694,7 +831,7 @@ export class CatalogService {
 
   private async fetchFrontmatterDescription(url: string): Promise<string> {
     try {
-      const { frontmatter } = parseFrontmatter(await httpsGet(url));
+      const { frontmatter } = parseFrontmatter(await this.fetchText(url));
       return frontmatter.description;
     } catch {
       return '';
@@ -724,6 +861,15 @@ function isCatalogServiceError(error: unknown): error is CatalogServiceError {
     'message' in error &&
     typeof (error as CatalogServiceError).message === 'string'
   );
+}
+
+function dedupeCatalogSkills(skills: readonly CatalogSkill[]): CatalogSkill[] {
+  const seen = new Set<string>();
+  return skills.filter((skill) => {
+    if (seen.has(skill.id)) return false;
+    seen.add(skill.id);
+    return true;
+  });
 }
 
 function normalizeCatalogIndex(catalog: CatalogIndex): CatalogIndex {

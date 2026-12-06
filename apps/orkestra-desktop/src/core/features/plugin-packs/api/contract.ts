@@ -3,6 +3,7 @@ import { defineContract, fallible } from '@orkestra/wire/rpc';
 import { z } from 'zod';
 import {
   installedPluginSummarySchema,
+  marketplaceDetailSchema,
   marketplacePluginSchema,
   marketplaceSchema,
   pluginPacksErrorSchema,
@@ -29,6 +30,11 @@ export const pluginPacksContract = defineContract({
   }),
   removeMarketplace: fallible({
     input: z.object({ id: z.string() }),
+    error: pluginPacksErrorSchema,
+  }),
+  refreshMarketplace: fallible({
+    input: z.object({ marketplaceId: z.string() }),
+    data: marketplaceDetailSchema,
     error: pluginPacksErrorSchema,
   }),
   listPlugins: fallible({

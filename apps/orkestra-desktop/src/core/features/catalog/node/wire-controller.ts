@@ -18,6 +18,11 @@ export function createCatalogWireController(): { impl: CatalogWireImpl; dispose(
       searchSkillSh: ({ query }) => wrap(() => catalogService.searchSkillSh(query)),
       resolveSkillInstall: ({ skillId }) => wrap(() => catalogService.resolveSkillInstall(skillId)),
       getSkillContent: ({ skillId }) => wrap(() => catalogService.getSkillContent(skillId)),
+      inspectSkillPackage: ({ source }) => wrap(() => catalogService.inspectSkillPackage(source)),
+      resolvePackageSkills: ({ source, skillNames }) =>
+        wrap(() => catalogService.resolvePackageSkills(source, skillNames ?? [])),
+      checkSkillUpdates: ({ installed }) => wrap(() => catalogService.checkSkillUpdates(installed)),
+      searchGoogleSkills: ({ query }) => wrap(() => catalogService.searchGoogleSkills(query)),
       getMcpCatalog: (input) => wrap(() => catalogService.getMcpCatalog(input ?? undefined)),
     },
     async dispose() {},

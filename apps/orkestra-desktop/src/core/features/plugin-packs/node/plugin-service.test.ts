@@ -4,7 +4,8 @@ import { dirname, join } from 'node:path';
 import { LOCAL_HOST_REF } from '@orkestra/core/primitives/host/api';
 import { ok, type Result } from '@orkestra/shared';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { PlanMcpServer } from './plugin-reader';
+import type { CloneOptions } from './git-clone';
+import type { PlanMcpServer, PlanSkillFile } from './plugin-reader';
 import {
   PluginPacksService,
   type InstalledMcpInfo,
@@ -13,14 +14,17 @@ import {
 } from './plugin-service';
 import { ProvenanceStore } from './provenance-store';
 
-type Files = Record<string, string>;
+type Files = Record<string, string | Buffer>;
+type CloneCall = { url: string; dest: string; options?: CloneOptions };
 
 let base: string;
 let rootDir: string;
 let fixtureFiles: Files;
-let cloneCalls: string[];
+let externalFixtures: Record<string, Files>;
+let cloneCalls: CloneCall[];
 
-const marketplaceJson = (plugins: unknown[]) => JSON.stringify({ name: 'deneme-pazari', plugins });
+const marketplaceJson = (plugins: unknown[], name = 'deneme-pazari') =>
+  JSON.stringify({ name, plugins });
 
 const richFixture = (): Files => ({
   '.claude-plugin/marketplace.json': marketplaceJson([
@@ -57,6 +61,7 @@ const richFixture = (): Files => ({
 });
 
 async function writeFixture(dest: string, files: Files): Promise<void> {
+  await mkdir(dest, { recursive: true });
   for (const [rel, content] of Object.entries(files)) {
     const path = join(dest, rel);
     await mkdir(dirname(path), { recursive: true });
@@ -65,12 +70,12 @@ async function writeFixture(dest: string, files: Files): Promise<void> {
 }
 
 function fakeTarget() {
-  const skills = new Map<string, InstalledSkillInfo>();
+  const skills = new Map<string, InstalledSkillInfo & { files?: PlanSkillFile[] }>();
   const servers = new Map<string, InstalledMcpInfo>();
   const target: PluginHostTarget = {
     listSkills: async () => [...skills.values()],
-    installSkill: async ({ installId, content }) => {
-      skills.set(installId, { installId, content });
+    installSkill: async ({ installId, content, files }) => {
+      skills.set(installId, { installId, content, files });
       return ok(undefined);
     },
     removeSkill: async (id) => {
@@ -112,9 +117,10 @@ function makeService(fake = fakeTarget()) {
         library = next;
       },
     },
-    clone: async (url, dest) => {
-      cloneCalls.push(url);
-      await writeFixture(dest, fixtureFiles);
+    clone: async (url, dest, options) => {
+      cloneCalls.push({ url, dest, options });
+      const files = externalFixtures[url] ?? fixtureFiles;
+      await writeFixture(dest, files);
     },
     resolveHost: async (): Promise<Result<PluginHostTarget, string>> => ok(fake.target),
   });
@@ -125,6 +131,7 @@ beforeEach(async () => {
   base = await mkdtemp(join(tmpdir(), 'plugin-packs-'));
   rootDir = join(base, 'plugin-packs');
   fixtureFiles = richFixture();
+  externalFixtures = {};
   cloneCalls = [];
 });
 
@@ -132,8 +139,8 @@ afterEach(async () => {
   await rm(base, { recursive: true, force: true });
 });
 
-async function addMarket(service: PluginPacksService): Promise<string> {
-  const added = await service.addMarketplace('acme/pazar');
+async function addMarket(service: PluginPacksService, source = 'acme/pazar'): Promise<string> {
+  const added = await service.addMarketplace(source);
   if (!added.success) throw new Error(added.error);
   return added.data.id;
 }
@@ -151,7 +158,7 @@ describe('addMarketplace', () => {
     const { service } = makeService();
     const added = await service.addMarketplace('acme/pazar');
     expect(added).toMatchObject({ success: true, data: { name: 'deneme-pazari' } });
-    expect(cloneCalls).toEqual(['https://github.com/acme/pazar.git']);
+    expect(cloneCalls.map((c) => c.url)).toEqual(['https://github.com/acme/pazar.git']);
     expect((await service.addMarketplace('acme/pazar')).success).toBe(false);
     const state = await service.getState();
     expect(state.success && state.data.marketplaces).toHaveLength(1);
@@ -165,18 +172,114 @@ describe('addMarketplace', () => {
     const state = await service.getState();
     expect(state.success && state.data.marketplaces).toHaveLength(0);
   });
+
+  it('yalnızca .agents/plugins/marketplace.json içeren depoyu kabul eder', async () => {
+    fixtureFiles = {
+      '.agents/plugins/marketplace.json': JSON.stringify({
+        name: 'agents-pazari',
+        plugins: [
+          {
+            name: 'bigquery',
+            source: { source: 'local', path: './plugins/bigquery' },
+            category: 'Data',
+            policy: { installation: 'AVAILABLE' },
+            interface: { displayName: 'BigQuery Tools' },
+          },
+        ],
+      }),
+      'plugins/bigquery/skills/bq/SKILL.md': '---\nname: bq\ndescription: BQ\n---\nBody',
+    };
+    const { service } = makeService();
+    const added = await service.addMarketplace('google/skills');
+    if (!added.success) throw new Error(added.error);
+    expect(added.data.name).toBe('agents-pazari');
+
+    const listed = await service.listPlugins(added.data.id);
+    if (!listed.success) throw new Error(listed.error);
+    expect(listed.data.plugins).toEqual([
+      expect.objectContaining({
+        name: 'bigquery',
+        displayName: 'BigQuery Tools',
+        category: 'Data',
+        policy: 'AVAILABLE',
+        sourceKind: 'local',
+        unavailableReason: undefined,
+      }),
+    ]);
+  });
 });
 
-describe('listPlugins', () => {
-  it('harici ve kök dışı kaynakları kurulamaz işaretler', async () => {
+describe('listPlugins ve çift marketplace manifest birleştirme', () => {
+  it('yerel ve geçerli harici kaynakları kullanılabilir, kök dışı ve geçersiz kaynakları kurulamaz işaretler', async () => {
+    fixtureFiles['.claude-plugin/marketplace.json'] = marketplaceJson([
+      { name: 'araclar', source: './plugins/araclar', description: 'Deneme eklentisi' },
+      { name: 'harici', source: { source: 'github', repo: 'a/b', ref: 'v1.0.0' } },
+      { name: 'kacak', source: '../disari' },
+      { name: 'bozuk-url', source: { source: 'url', url: 'file:///etc/passwd' } },
+      {
+        name: 'bozuk-subdir',
+        source: { source: 'git-subdir', url: 'a/b', path: '../../disari' },
+      },
+    ]);
     const { service } = makeService();
     const id = await addMarket(service);
     const result = await service.listPlugins(id);
     if (!result.success) throw new Error(result.error);
     const byName = Object.fromEntries(result.data.plugins.map((p) => [p.name, p]));
-    expect(byName.araclar.unavailableReason).toBeUndefined();
-    expect(byName.harici.unavailableReason).toMatch(/Harici/);
+    expect(byName.araclar).toMatchObject({ sourceKind: 'local', unavailableReason: undefined });
+    expect(byName.harici).toMatchObject({
+      sourceKind: 'github',
+      externalRef: 'a/b@v1.0.0',
+      unavailableReason: undefined,
+    });
     expect(byName.kacak.unavailableReason).toMatch(/dışına/);
+    expect(byName['bozuk-url'].unavailableReason).toMatch(/https/);
+    expect(byName['bozuk-subdir'].unavailableReason).toMatch(/dışına/);
+    // listPlugins harici depoları klonlamaz; sadece marketplace klonlandı.
+    expect(cloneCalls).toHaveLength(1);
+  });
+
+  it('.claude-plugin ve .agents/plugins marketplace.json bilgilerini birleştirir', async () => {
+    fixtureFiles['.agents/plugins/marketplace.json'] = JSON.stringify({
+      name: 'google-skills',
+      plugins: [
+        {
+          name: 'araclar',
+          category: 'Cloud',
+          policy: { installation: 'AVAILABLE', authentication: 'ON_INSTALL' },
+          interface: { displayName: 'Google Araçlar' },
+        },
+        {
+          name: 'sadece-agents',
+          source: { source: 'github', repo: 'google/only-agents' },
+          category: 'Data',
+          policy: 'official',
+          interface: { displayName: 'Only Agents' },
+        },
+      ],
+    });
+
+    const { service } = makeService();
+    const id = await addMarket(service);
+    const listed = await service.listPlugins(id);
+    if (!listed.success) throw new Error(listed.error);
+    const byName = Object.fromEntries(listed.data.plugins.map((p) => [p.name, p]));
+    expect(byName.araclar).toMatchObject({
+      name: 'araclar',
+      displayName: 'Google Araçlar',
+      category: 'Cloud',
+      policy: 'AVAILABLE / ON_INSTALL',
+      description: 'Deneme eklentisi',
+    });
+    expect(byName['sadece-agents']).toMatchObject({
+      name: 'sadece-agents',
+      displayName: 'Only Agents',
+      category: 'Data',
+      policy: 'official',
+      sourceKind: 'github',
+      externalRef: 'google/only-agents',
+      unavailableReason: undefined,
+    });
   });
 });
 
@@ -208,6 +311,272 @@ describe('previewPlugin', () => {
       ])
     );
     expect(preview.conflicts).toEqual([]);
+  });
+
+  it('çift/üçlü eklenti manifestini (.claude-plugin, .codex-plugin, plugin.json) birleştirir', async () => {
+    fixtureFiles = {
+      '.claude-plugin/marketplace.json': marketplaceJson([
+        { name: 'cloud-kit', source: './plugins/cloud-kit' },
+      ]),
+      'plugins/cloud-kit/.claude-plugin/plugin.json': JSON.stringify({
+        name: 'cloud-kit',
+        version: '2.1.0',
+        mcpServers: './.mcp.json',
+      }),
+      'plugins/cloud-kit/.codex-plugin/plugin.json': JSON.stringify({
+        interface: {
+          displayName: 'Google Cloud Kit',
+          shortDescription: 'Codex açıklaması',
+          defaultPrompt: ['Projemdeki BigQuery tablolarını listele'],
+        },
+        skills: ['./extra-skills'],
+        mcpServers: './.mcp.json',
+      }),
+      'plugins/cloud-kit/plugin.json': JSON.stringify({
+        suggestedPrompts: ['Cloud Run servislerini kontrol et'],
+      }),
+      'plugins/cloud-kit/skills/temel/SKILL.md':
+        '---\nname: temel-beceri\ndescription: Temel\n---\nİçerik',
+      'plugins/cloud-kit/extra-skills/ekstra/SKILL.md':
+        '---\nname: ekstra-beceri\ndescription: Ekstra\n---\nEkstra içerik',
+      'plugins/cloud-kit/.mcp.json': JSON.stringify({
+        mcpServers: {
+          gcloud: { type: 'streamable-http', url: 'https://cloud.example.com/mcp' },
+        },
+      }),
+    };
+
+    const { service } = makeService();
+    const id = await addMarket(service);
+    const preview = await service.previewPlugin({
+      host: LOCAL_HOST_REF,
+      marketplaceId: id,
+      plugin: 'cloud-kit',
+    });
+    if (!preview.success) throw new Error(preview.error);
+    expect(preview.data.displayName).toBe('Google Cloud Kit');
+    expect(preview.data.description).toBe('Codex açıklaması');
+    expect(preview.data.version).toBe('2.1.0');
+    expect(preview.data.suggestedPrompts).toEqual([
+      'Projemdeki BigQuery tablolarını listele',
+      'Cloud Run servislerini kontrol et',
+    ]);
+    expect(preview.data.skills.map((s) => s.installId)).toEqual([
+      'ekstra-beceri',
+      'temel-beceri',
+    ]);
+    // Aynı .mcp.json dosyası iki manifestten de gösterilse bile tek sefer okunur.
+    expect(preview.data.mcpServers).toHaveLength(1);
+    expect(preview.data.unsupported).toEqual([]);
+  });
+
+  it('streamable-http MCP, headers ve envPlaceholders alanlarını çıkarır ve kurulumda korur', async () => {
+    fixtureFiles = {
+      '.claude-plugin/marketplace.json': marketplaceJson([
+        { name: 'google-data', source: './plugins/google-data' },
+      ]),
+      'plugins/google-data/mcp.json': JSON.stringify({
+        mcpServers: {
+          bigquery: {
+            type: 'streamable-http',
+            url: 'https://bigquery.googleapis.com/mcp',
+            headers: {
+              Authorization: 'Bearer ${GOOGLE_OAUTH_TOKEN}',
+              'x-goog-user-project': '${GOOGLE_CLOUD_PROJECT}',
+            },
+            env: {
+              PROJECT_ID: '${GOOGLE_CLOUD_PROJECT}',
+              REGION: '${BQ_LOCATION}',
+            },
+          },
+          implicitHttp: {
+            url: 'https://spanner.googleapis.com/mcp',
+            headers: { 'x-api-key': '${SPANNER_KEY}' },
+          },
+        },
+      }),
+    };
+
+    const ctx = makeService();
+    const id = await addMarket(ctx.service);
+    const preview = await ctx.service.previewPlugin({
+      host: LOCAL_HOST_REF,
+      marketplaceId: id,
+      plugin: 'google-data',
+    });
+    if (!preview.success) throw new Error(preview.error);
+
+    const bq = preview.data.mcpServers.find((s) => s.sourceName === 'bigquery');
+    expect(bq).toMatchObject({
+      name: 'google-data-bigquery',
+      transport: 'http',
+      url: 'https://bigquery.googleapis.com/mcp',
+      headers: {
+        Authorization: 'Bearer ${GOOGLE_OAUTH_TOKEN}',
+        'x-goog-user-project': '${GOOGLE_CLOUD_PROJECT}',
+      },
+      envPlaceholders: ['${BQ_LOCATION}', '${GOOGLE_CLOUD_PROJECT}', '${GOOGLE_OAUTH_TOKEN}'],
+    });
+    const spanner = preview.data.mcpServers.find((s) => s.sourceName === 'implicitHttp');
+    expect(spanner).toMatchObject({
+      transport: 'http',
+      headers: { 'x-api-key': '${SPANNER_KEY}' },
+      envPlaceholders: ['${SPANNER_KEY}'],
+    });
+
+    const installed = await ctx.service.installPlugin({
+      host: LOCAL_HOST_REF,
+      marketplaceId: id,
+      plugin: 'google-data',
+      digest: preview.data.digest,
+      providers: ['claude'],
+    });
+    if (!installed.success) throw new Error(installed.error);
+    expect(ctx.fake.servers.get('google-data-bigquery')?.headers).toEqual({
+      Authorization: 'Bearer ${GOOGLE_OAUTH_TOKEN}',
+      'x-goog-user-project': '${GOOGLE_CLOUD_PROJECT}',
+    });
+  });
+
+  it('çok dosyalı becerileri (references, scripts, assets) okur, ikili/büyük dosyaları atlar ve installSkill ile geçirir', async () => {
+    fixtureFiles = {
+      '.claude-plugin/marketplace.json': marketplaceJson([
+        { name: 'multi', source: './plugins/multi' },
+      ]),
+      'plugins/multi/skills/deploy-run/SKILL.md':
+        '---\nname: deploy-run\ndescription: Cloud Run deploy\n---\nAna yönerge',
+      'plugins/multi/skills/deploy-run/references/checklist.md': '# Kontrol listesi',
+      'plugins/multi/skills/deploy-run/scripts/verify.sh': '#!/usr/bin/env bash\necho ok\n',
+      'plugins/multi/skills/deploy-run/assets/template.yaml': 'apiVersion: serving.knative.dev/v1',
+      'plugins/multi/skills/deploy-run/assets/logo.png': Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00]),
+      'plugins/multi/skills/deploy-run/references/too-big.txt': 'a'.repeat(300_000),
+    };
+
+    const ctx = makeService();
+    const id = await addMarket(ctx.service);
+    const preview = await ctx.service.previewPlugin({
+      host: LOCAL_HOST_REF,
+      marketplaceId: id,
+      plugin: 'multi',
+    });
+    if (!preview.success) throw new Error(preview.error);
+
+    expect(preview.data.skills).toEqual([
+      expect.objectContaining({
+        installId: 'deploy-run',
+        companionFileCount: 3,
+        companionFiles: [
+          'assets/template.yaml',
+          'references/checklist.md',
+          'scripts/verify.sh',
+        ],
+      }),
+    ]);
+
+    const installed = await ctx.service.installPlugin({
+      host: LOCAL_HOST_REF,
+      marketplaceId: id,
+      plugin: 'multi',
+      digest: preview.data.digest,
+      providers: [],
+    });
+    if (!installed.success) throw new Error(installed.error);
+    expect(ctx.fake.skills.get('deploy-run')?.files).toEqual([
+      { path: 'assets/template.yaml', content: 'apiVersion: serving.knative.dev/v1' },
+      { path: 'references/checklist.md', content: '# Kontrol listesi' },
+      { path: 'scripts/verify.sh', content: '#!/usr/bin/env bash\necho ok\n' },
+    ]);
+  });
+
+  it('rules/*.md dosyalarını önizlemeye ve digest hesabına dahil eder, kurulumda kaydedip kaldırmada temizler', async () => {
+    fixtureFiles = {
+      '.claude-plugin/marketplace.json': marketplaceJson([
+        { name: 'gcp-rules', source: './plugins/gcp-rules' },
+      ]),
+      'plugins/gcp-rules/rules/AGENTS.md': '# Agent Kuralları\nHer zaman bölge doğrula.',
+      'plugins/gcp-rules/rules/google-cloud-discovery.md': '# Keşif\ngcloud config list kullan.',
+    };
+
+    const ctx = makeService();
+    const id = await addMarket(ctx.service);
+    const preview1 = await ctx.service.previewPlugin({
+      host: LOCAL_HOST_REF,
+      marketplaceId: id,
+      plugin: 'gcp-rules',
+    });
+    if (!preview1.success) throw new Error(preview1.error);
+    expect(preview1.data.rules).toEqual([
+      {
+        name: 'AGENTS',
+        relativePath: 'rules/AGENTS.md',
+        content: '# Agent Kuralları\nHer zaman bölge doğrula.',
+      },
+      {
+        name: 'google-cloud-discovery',
+        relativePath: 'rules/google-cloud-discovery.md',
+        content: '# Keşif\ngcloud config list kullan.',
+      },
+    ]);
+
+    // Kural içeriği değişirse digest de değişmelidir.
+    const rulePath = join(rootDir, 'marketplaces', id, 'plugins/gcp-rules/rules/AGENTS.md');
+    await writeFile(rulePath, '# Degisti');
+    const preview2 = await ctx.service.previewPlugin({
+      host: LOCAL_HOST_REF,
+      marketplaceId: id,
+      plugin: 'gcp-rules',
+    });
+    if (!preview2.success) throw new Error(preview2.error);
+    expect(preview2.data.digest).not.toBe(preview1.data.digest);
+
+    // Eski digest reddedilir, yeni digest ile kurulur.
+    expect(
+      (
+        await ctx.service.installPlugin({
+          host: LOCAL_HOST_REF,
+          marketplaceId: id,
+          plugin: 'gcp-rules',
+          digest: preview1.data.digest,
+          providers: [],
+        })
+      ).success
+    ).toBe(false);
+
+    const installed = await ctx.service.installPlugin({
+      host: LOCAL_HOST_REF,
+      marketplaceId: id,
+      plugin: 'gcp-rules',
+      digest: preview2.data.digest,
+      providers: [],
+    });
+    if (!installed.success) throw new Error(installed.error);
+    expect(ctx.library().map((p) => p.id)).toEqual([
+      'kullanici',
+      `plugin-pack-rule:${id}:gcp-rules:AGENTS`,
+      `plugin-pack-rule:${id}:gcp-rules:google-cloud-discovery`,
+    ]);
+
+    // Kullanıcı bir kuralı değiştirirse o korunur, diğer kural silinir.
+    const lib = ctx.library();
+    const edited = lib.find((p) => p.id === `plugin-pack-rule:${id}:gcp-rules:AGENTS`);
+    if (edited) edited.prompt = 'Kullanıcı özel kuralı';
+
+    const uninstalled = await ctx.service.uninstallPlugin({
+      host: LOCAL_HOST_REF,
+      marketplaceId: id,
+      plugin: 'gcp-rules',
+    });
+    if (!uninstalled.success) throw new Error(uninstalled.error);
+    expect(uninstalled.data.removed).toContain(
+      `Kural: plugin-pack-rule:${id}:gcp-rules:google-cloud-discovery`
+    );
+    expect(uninstalled.data.kept).toContain(
+      `Kural: plugin-pack-rule:${id}:gcp-rules:AGENTS (sonradan değiştirilmiş)`
+    );
+    expect(ctx.library().map((p) => p.id)).toEqual([
+      'kullanici',
+      `plugin-pack-rule:${id}:gcp-rules:AGENTS`,
+    ]);
   });
 
   it('skill dizini symlink ile kök dışına çıkıyorsa reddeder', async () => {
@@ -252,6 +621,123 @@ describe('previewPlugin', () => {
       plugin: 'araclar',
     });
     expect(result.success).toBe(false);
+  });
+});
+
+describe('harici kaynaklar (github, url, git-subdir) ve refreshMarketplace', () => {
+  it('github, url ve git-subdir kaynaklarını external/<sha256-12> altında önbellekler ve tekrar klonlamaz', async () => {
+    fixtureFiles = {
+      '.claude-plugin/marketplace.json': marketplaceJson([
+        {
+          name: 'gh-eklenti',
+          source: { source: 'github', repo: 'google/bq-plugin', ref: 'v1.4.0' },
+        },
+        {
+          name: 'url-eklenti',
+          source: {
+            source: 'url',
+            url: 'https://git.example.com/google/looker-plugin.git',
+            ref: 'main',
+          },
+        },
+        {
+          name: 'subdir-eklenti',
+          source: {
+            source: 'git-subdir',
+            url: 'google/monorepo',
+            path: 'plugins/firestore',
+            ref: 'release-2',
+          },
+        },
+      ]),
+    };
+
+    externalFixtures['https://github.com/google/bq-plugin.git'] = {
+      'skills/bq-sql/SKILL.md': '---\nname: bq-sql\ndescription: BigQuery SQL\n---\nSQL yardımcısı',
+    };
+    externalFixtures['https://git.example.com/google/looker-plugin.git'] = {
+      'skills/lookml/SKILL.md': '---\nname: lookml\ndescription: LookML\n---\nLookML yardımcısı',
+    };
+    externalFixtures['https://github.com/google/monorepo.git'] = {
+      'plugins/firestore/skills/fs-rules/SKILL.md':
+        '---\nname: fs-rules\ndescription: Firestore Rules\n---\nKurallar',
+      'plugins/firestore/rules/firestore.md': 'Firestore indekslerini unutma.',
+    };
+
+    const ctx = makeService();
+    const id = await addMarket(ctx.service, 'google/skills');
+    expect(cloneCalls).toHaveLength(1);
+
+    // 1) github kaynağı: ilk preview klonlar (ref ile), ikinci preview + install önbellekten okur.
+    const ghPreview1 = await ctx.service.previewPlugin({
+      host: LOCAL_HOST_REF,
+      marketplaceId: id,
+      plugin: 'gh-eklenti',
+    });
+    if (!ghPreview1.success) throw new Error(ghPreview1.error);
+    expect(ghPreview1.data.skills.map((s) => s.installId)).toEqual(['bq-sql']);
+    expect(cloneCalls).toHaveLength(2);
+    expect(cloneCalls[1]).toMatchObject({
+      url: 'https://github.com/google/bq-plugin.git',
+      options: { ref: 'v1.4.0' },
+    });
+
+    const ghPreview2 = await ctx.service.previewPlugin({
+      host: LOCAL_HOST_REF,
+      marketplaceId: id,
+      plugin: 'gh-eklenti',
+    });
+    expect(ghPreview2.success).toBe(true);
+    expect(cloneCalls).toHaveLength(2); // Önbellek hit: tekrar klonlama yok!
+
+    // 2) url kaynağı
+    const urlPreview = await ctx.service.previewPlugin({
+      host: LOCAL_HOST_REF,
+      marketplaceId: id,
+      plugin: 'url-eklenti',
+    });
+    if (!urlPreview.success) throw new Error(urlPreview.error);
+    expect(urlPreview.data.skills.map((s) => s.installId)).toEqual(['lookml']);
+    expect(cloneCalls[2]).toMatchObject({
+      url: 'https://git.example.com/google/looker-plugin.git',
+      options: { ref: 'main' },
+    });
+
+    // 3) git-subdir kaynağı
+    const subdirPreview = await ctx.service.previewPlugin({
+      host: LOCAL_HOST_REF,
+      marketplaceId: id,
+      plugin: 'subdir-eklenti',
+    });
+    if (!subdirPreview.success) throw new Error(subdirPreview.error);
+    expect(subdirPreview.data.skills.map((s) => s.installId)).toEqual(['fs-rules']);
+    expect(subdirPreview.data.rules.map((r) => r.name)).toEqual(['firestore']);
+    expect(cloneCalls[3]).toMatchObject({
+      url: 'https://github.com/google/monorepo.git',
+      options: { ref: 'release-2' },
+    });
+
+    // 4) refreshMarketplace: marketplace'i yeniden klonlar ve harici önbelleği temizler.
+    externalFixtures['https://github.com/google/bq-plugin.git'] = {
+      'skills/bq-sql-v2/SKILL.md':
+        '---\nname: bq-sql-v2\ndescription: BigQuery SQL v2\n---\nYeni sürüm',
+    };
+    const refreshed = await ctx.service.refreshMarketplace(id);
+    if (!refreshed.success) throw new Error(refreshed.error);
+    expect(refreshed.data.marketplace.id).toBe(id);
+    expect(refreshed.data.plugins.map((p) => p.name)).toEqual([
+      'gh-eklenti',
+      'url-eklenti',
+      'subdir-eklenti',
+    ]);
+
+    const ghAfterRefresh = await ctx.service.previewPlugin({
+      host: LOCAL_HOST_REF,
+      marketplaceId: id,
+      plugin: 'gh-eklenti',
+    });
+    if (!ghAfterRefresh.success) throw new Error(ghAfterRefresh.error);
+    expect(ghAfterRefresh.data.skills.map((s) => s.installId)).toEqual(['bq-sql-v2']);
   });
 });
 

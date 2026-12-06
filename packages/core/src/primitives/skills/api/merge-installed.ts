@@ -28,15 +28,29 @@ export function mergeSkillsInstalledState(
     }
 
     installedMap.delete(local.id);
+    const preferCatalogDisplayName =
+      Boolean(skill.displayName) &&
+      (!local.displayName || local.displayName === local.id || local.displayName === local.installId);
     return {
       ...skill,
-      installId: installName !== skill.id ? installName : skill.installId,
-      displayName: local.displayName || skill.displayName,
+      installId: local.installId ?? (installName !== skill.id ? installName : skill.installId),
+      displayName: preferCatalogDisplayName ? skill.displayName : local.displayName,
       description: local.description || skill.description,
       frontmatter: { ...skill.frontmatter, ...local.frontmatter },
       installed: true,
       localPath: local.localPath,
-      skillMdContent: local.skillMdContent,
+      skillMdContent: local.skillMdContent ?? skill.skillMdContent,
+      version: local.version ?? skill.version ?? local.frontmatter.metadata?.version,
+      installedVersion: local.installedVersion ?? local.version ?? local.frontmatter.metadata?.version,
+      publisher: local.publisher ?? skill.publisher ?? local.frontmatter.metadata?.publisher,
+      scope: local.scope ?? 'global',
+      projectPath: local.projectPath,
+      agents: local.agents,
+      companionFilePaths: local.companionFilePaths,
+      contentHash: local.contentHash,
+      installedAt: local.installedAt,
+      updatedAt: local.updatedAt,
+      updateAvailable: local.updateAvailable,
     };
   });
 

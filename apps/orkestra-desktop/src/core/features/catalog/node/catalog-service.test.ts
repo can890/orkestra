@@ -25,14 +25,52 @@ describe('CatalogService', () => {
     vi.restoreAllMocks();
   });
 
-  it('loads bundled skills as raw catalog entries without installed state merging', async () => {
+  it('loads bundled skills with Google Featured 20 first and without installed state merging', async () => {
     const { CatalogService } = await import('./catalog-service');
     const service = new CatalogService();
 
     const catalog = await service.getSkillsCatalog();
 
-    expect(catalog.skills.length).toBeGreaterThan(0);
+    expect(catalog.version).toBe(3);
+    expect(catalog.skills.length).toBeGreaterThanOrEqual(226);
     expect(catalog.skills.every((skill) => skill.installed === false)).toBe(true);
+    const first20 = catalog.skills.slice(0, 20);
+    expect(first20.every((skill) => skill.source === 'google' && skill.featured === true)).toBe(
+      true
+    );
+    expect(first20.map((skill) => skill.featuredRank)).toEqual(
+      Array.from({ length: 20 }, (_, index) => index + 1)
+    );
+  });
+
+  it('upgrades stale v2 disk cache to v3 bundled catalog including Google skills', async () => {
+    const catalogDir = path.join(userDataDir, 'catalog');
+    await fs.promises.mkdir(catalogDir, { recursive: true });
+    await fs.promises.writeFile(
+      path.join(catalogDir, 'skills-catalog-index.json'),
+      JSON.stringify({
+        version: 2,
+        lastUpdated: '2026-01-01T00:00:00.000Z',
+        skills: [
+          {
+            id: 'legacy-only',
+            displayName: 'Legacy Only',
+            description: 'Old v2 cache',
+            source: 'openai',
+            frontmatter: { name: 'legacy-only', description: 'Old v2 cache' },
+            installed: false,
+          },
+        ],
+      })
+    );
+    const { CatalogService } = await import('./catalog-service');
+    const service = new CatalogService();
+
+    const catalog = await service.getSkillsCatalog();
+
+    expect(catalog.version).toBe(3);
+    expect(catalog.skills.some((skill) => skill.source === 'google')).toBe(true);
+    expect(catalog.skills.some((skill) => skill.id === 'gemini-api')).toBe(true);
   });
 
   it('resolves a cached skill to an agent-config install payload', async () => {
@@ -41,7 +79,7 @@ describe('CatalogService', () => {
     await fs.promises.writeFile(
       path.join(catalogDir, 'skills-catalog-index.json'),
       JSON.stringify({
-        version: 2,
+        version: 3,
         lastUpdated: '2026-01-01T00:00:00.000Z',
         skills: [
           {
@@ -68,6 +106,125 @@ describe('CatalogService', () => {
       source: 'openai',
     });
     expect(payload.skillMdContent).toContain('---');
+    expect(payload.contentHash).toMatch(/^[a-f0-9]{64}$/);
+  });
+
+  it('fetches Google SKILL.md and companion files for getSkillContent and resolveSkillInstall', async () => {
+    const { clearRepoTreeCache } = await import('./google-skills-source');
+    clearRepoTreeCache();
+
+    const skillMd = `---
+name: gemini-api
+description: Build apps with Gemini API
+metadata:
+  version: "2.1.0"
+  publisher: google
+---
+
+# Gemini API
+`;
+    const refContent = '# Reference Guide\nUse streaming.';
+    const fetchText = vi.fn(async (url: string) => {
+      if (url.endsWith('/gemini-api/SKILL.md')) return skillMd;
+      if (url.includes('/git/trees/main?recursive=1')) {
+        return JSON.stringify({
+          tree: [
+            { path: 'skills/cloud/gemini-api/SKILL.md', type: 'blob', size: 120 },
+            { path: 'skills/cloud/gemini-api/references/streaming.md', type: 'blob', size: 32 },
+          ],
+        });
+      }
+      if (url.endsWith('/gemini-api/references/streaming.md')) return refContent;
+      throw new Error(`Unexpected URL: ${url}`);
+    });
+
+    const { CatalogService } = await import('./catalog-service');
+    const service = new CatalogService(undefined, fetchText);
+
+    const content = await service.getSkillContent('gemini-api');
+    expect(content.skillMdContent).toBe(skillMd);
+    expect(content.version).toBe('2.1.0');
+    expect(content.publisher).toBe('google');
+    expect(content.companionFilePaths).toEqual(['references/streaming.md']);
+    expect(content.files).toEqual([{ path: 'references/streaming.md', content: refContent }]);
+    expect(content.contentHash).toMatch(/^[a-f0-9]{64}$/);
+
+    const payload = await service.resolveSkillInstall('gemini-api');
+    expect(payload).toMatchObject({
+      id: 'gemini-api',
+      installId: 'gemini-api',
+      source: 'google',
+      repo: 'google/skills',
+      version: '2.1.0',
+      publisher: 'google',
+      group: 'gemini',
+      contentHash: content.contentHash,
+      files: [{ path: 'references/streaming.md', content: refContent }],
+    });
+  });
+
+  it('preserves bundled Google skills when refreshSkillsCatalog fails to fetch google/skills', async () => {
+    const fetchText = vi.fn(async (url: string) => {
+      if (url.includes('google/skills')) throw new Error('network down');
+      if (url.includes('openai/skills')) return JSON.stringify([]);
+      if (url.includes('anthropics/skills')) return JSON.stringify([]);
+      throw new Error(`Unexpected URL: ${url}`);
+    });
+
+    const { CatalogService } = await import('./catalog-service');
+    const service = new CatalogService(undefined, fetchText);
+
+    const refreshed = await service.refreshSkillsCatalog();
+    expect(refreshed.version).toBe(3);
+    expect(refreshed.skills.filter((skill) => skill.source === 'google').length).toBe(226);
+  });
+
+  it('searches Google skills with scored matching and checks upstream updates', async () => {
+    const { clearRepoTreeCache, computeContentHash } = await import('./google-skills-source');
+    clearRepoTreeCache();
+
+    const latestMd = `---
+name: gemini-api
+description: Build apps with Gemini API
+metadata:
+  version: "2.0.0"
+---
+Updated body
+`;
+    const fetchText = vi.fn(async (url: string) => {
+      if (url.endsWith('/gemini-api/SKILL.md')) return latestMd;
+      throw new Error(`HTTP 404 for ${url}`);
+    });
+
+    const { CatalogService } = await import('./catalog-service');
+    const service = new CatalogService(undefined, fetchText);
+
+    const results = await service.searchGoogleSkills('bigquery');
+    expect(results.length).toBeGreaterThan(0);
+    expect(results.every((skill) => skill.source === 'google')).toBe(true);
+
+    const updates = await service.checkSkillUpdates([
+      {
+        id: 'gemini-api',
+        installId: 'gemini-api',
+        displayName: 'Gemini API',
+        description: 'Build apps with Gemini API',
+        source: 'google',
+        installedVersion: '1.0.0',
+        contentHash: computeContentHash('old content'),
+        frontmatter: { name: 'gemini-api', description: 'Build apps with Gemini API' },
+        installed: true,
+      },
+    ]);
+
+    expect(updates).toHaveLength(1);
+    expect(updates[0]).toMatchObject({
+      skillId: 'gemini-api',
+      installId: 'gemini-api',
+      currentVersion: '1.0.0',
+      latestVersion: '2.0.0',
+      status: 'update-available',
+    });
   });
 
   it('returns the curated in-source MCP catalog by default', async () => {

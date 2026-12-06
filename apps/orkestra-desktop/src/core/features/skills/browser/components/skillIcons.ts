@@ -77,6 +77,30 @@ const skillToIcon: Record<string, string> = {
   netlify: 'netlify',
 };
 
+const googleSubstrings = [
+  'google',
+  'gemini',
+  'genkit',
+  'firebase',
+  'bigquery',
+  'alloydb',
+  'spanner',
+  'cloud-run',
+  'gcloud',
+  'litert',
+  'secops',
+  'bigtable',
+  'filestore',
+  'dataproc',
+  'looker',
+  'ima-',
+  'analytics',
+  'android',
+  'flutter',
+];
+
+const googleTokenRegex = /(^|[-_:/])(gke|ads|dart)([-_:/]|$)/;
+
 const keywordRules: Array<{ test: (id: string) => boolean; icon: string }> = [
   { test: (id) => /^swiftui[-_]/.test(id) || id === 'swift-concurrency-expert', icon: 'swift' },
   { test: (id) => /\b(ios|xcode)\b/.test(id) || id.startsWith('ios-'), icon: 'xcode' },
@@ -97,18 +121,27 @@ const keywordRules: Array<{ test: (id: string) => boolean; icon: string }> = [
   { test: (id) => id.includes('linear'), icon: 'linear' },
   { test: (id) => id.includes('stripe'), icon: 'stripe' },
   { test: (id) => id.includes('resend'), icon: 'resend' },
+  {
+    test: (id) => googleSubstrings.some((k) => id.includes(k)) || googleTokenRegex.test(id),
+    icon: 'google',
+  },
   { test: (id) => id.includes('postgres') || id.includes('postgresql'), icon: 'postgresql' },
   { test: (id) => id.includes('mysql'), icon: 'mysql' },
   { test: (id) => id.includes('playwright'), icon: 'playwright' },
 ];
 
 const sourceIcons: Record<string, string> = {
+  google: 'google',
   openai: 'openai',
   anthropic: 'anthropic',
 };
 
 export function resolveSkillIcon(skillId: string, source: string): string | undefined {
+  const normalizedId = skillId.toLowerCase();
   const name =
-    skillToIcon[skillId] ?? keywordRules.find((r) => r.test(skillId))?.icon ?? sourceIcons[source];
+    skillToIcon[skillId] ??
+    skillToIcon[normalizedId] ??
+    keywordRules.find((r) => r.test(normalizedId))?.icon ??
+    sourceIcons[source];
   return name ? svgByName[name] : undefined;
 }

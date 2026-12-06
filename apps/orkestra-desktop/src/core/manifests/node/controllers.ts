@@ -487,7 +487,8 @@ export const desktopNodeControllers = {
       ),
   },
   skills: {
-    create: ({ runtimes }) => createSkillsWireController({ runtimes }),
+    create: ({ runtimes }) =>
+      createSkillsWireController({ runtimes, userDataDir: app.getPath('userData') }),
   },
   simulator: {
     create: () => createSimulatorWireController(new SimulatorService()),

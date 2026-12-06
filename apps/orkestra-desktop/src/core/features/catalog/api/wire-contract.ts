@@ -3,6 +3,8 @@ import {
   catalogIndexSchema,
   catalogSkillSchema,
   skillInstallPayloadSchema,
+  skillPackageInspectResultSchema,
+  skillUpdateCheckItemSchema,
 } from '@orkestra/core/primitives/skills/api';
 import { defineContract, fallible } from '@orkestra/wire/rpc';
 import { z } from 'zod';
@@ -21,6 +23,19 @@ export const skillSearchInputSchema = z.object({
 
 export const skillIdInputSchema = z.object({
   skillId: z.string(),
+});
+
+export const inspectSkillPackageInputSchema = z.object({
+  source: z.string().min(1),
+});
+
+export const resolvePackageSkillsInputSchema = z.object({
+  source: z.string().min(1),
+  skillNames: z.array(z.string()).optional(),
+});
+
+export const checkSkillUpdatesInputSchema = z.object({
+  installed: z.array(catalogSkillSchema),
 });
 
 export const mcpCatalogInputSchema = z
@@ -59,6 +74,26 @@ export const catalogWireContract = defineContract({
     data: catalogSkillSchema,
     error: catalogErrorSchema,
   }),
+  inspectSkillPackage: fallible({
+    input: inspectSkillPackageInputSchema,
+    data: skillPackageInspectResultSchema,
+    error: catalogErrorSchema,
+  }),
+  resolvePackageSkills: fallible({
+    input: resolvePackageSkillsInputSchema,
+    data: z.array(skillInstallPayloadSchema),
+    error: catalogErrorSchema,
+  }),
+  checkSkillUpdates: fallible({
+    input: checkSkillUpdatesInputSchema,
+    data: z.array(skillUpdateCheckItemSchema),
+    error: catalogErrorSchema,
+  }),
+  searchGoogleSkills: fallible({
+    input: skillSearchInputSchema,
+    data: z.array(catalogSkillSchema),
+    error: catalogErrorSchema,
+  }),
   getMcpCatalog: fallible({
     input: mcpCatalogInputSchema,
     data: z.array(mcpCatalogEntrySchema),
@@ -68,4 +103,7 @@ export const catalogWireContract = defineContract({
 
 export type CatalogError = z.infer<typeof catalogErrorSchema>;
 export type McpCatalogInput = z.infer<typeof mcpCatalogInputSchema>;
+export type InspectSkillPackageInput = z.infer<typeof inspectSkillPackageInputSchema>;
+export type ResolvePackageSkillsInput = z.infer<typeof resolvePackageSkillsInputSchema>;
+export type CheckSkillUpdatesInput = z.infer<typeof checkSkillUpdatesInputSchema>;
 export type CatalogWireContract = typeof catalogWireContract;

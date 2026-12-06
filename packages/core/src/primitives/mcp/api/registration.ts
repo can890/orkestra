@@ -26,6 +26,7 @@ export function registrationToMcpServer(
   const isHttp =
     reg.transport === 'http' ||
     reg.type === 'http' ||
+    reg.type === 'streamable-http' ||
     (typeof reg.url === 'string' && typeof reg.command !== 'string');
   return {
     name: reg.name,

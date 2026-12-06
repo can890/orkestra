@@ -53,6 +53,50 @@ describe('mergeSkillsInstalledState', () => {
 
     expect(merged.skills.map((entry) => entry.id)).toEqual(['catalog-skill', 'local-skill']);
   });
+
+  it('preserves multi-agent, companion, version, and scope metadata from installed skills', () => {
+    const merged = mergeSkillsInstalledState(
+      catalog([
+        skill({
+          id: 'gemini-api',
+          displayName: 'Gemini API',
+          source: 'google',
+          version: '2.0.0',
+          publisher: 'Google',
+        }),
+      ]),
+      [
+        skill({
+          id: 'gemini-api',
+          installId: 'gemini-api',
+          displayName: 'gemini-api',
+          installed: true,
+          localPath: '/home/ada/.agents/skills/gemini-api',
+          scope: 'global',
+          agents: ['universal', 'claude', 'codex'],
+          companionFilePaths: ['references/sdk.md'],
+          version: '1.9.0',
+          installedVersion: '1.9.0',
+          contentHash: 'abc123',
+          installedAt: '2026-12-01T00:00:00.000Z',
+          updatedAt: '2026-12-06T00:00:00.000Z',
+          updateAvailable: true,
+        }),
+      ]
+    );
+
+    expect(merged.skills[0]).toMatchObject({
+      id: 'gemini-api',
+      displayName: 'Gemini API',
+      installed: true,
+      scope: 'global',
+      agents: ['universal', 'claude', 'codex'],
+      companionFilePaths: ['references/sdk.md'],
+      installedVersion: '1.9.0',
+      contentHash: 'abc123',
+      updateAvailable: true,
+    });
+  });
 });
 
 function catalog(skills: CatalogSkill[]): CatalogIndex {

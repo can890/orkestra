@@ -19,16 +19,21 @@ import {
   agentConfigMcpErrorSchema,
   agentConfigSkillsErrorSchema,
   createSkillInputSchema,
-  installedSkillsSchema,
   hooksStatusSchema,
+  installedSkillsSchema,
+  installSkillsBatchInputSchema,
+  installSkillsBatchOutputSchema,
+  listProjectSkillsInputSchema,
   markUrlHandledCommandSchema,
   mcpServerListSchema,
   mcpServerSchema,
   providerCommandSchema,
+  removeSkillInputSchema,
   resizeLoginCommandSchema,
   sendLoginInputCommandSchema,
   skillInstallPayloadSchema,
   startLoginCommandSchema,
+  syncSkillAgentsInputSchema,
 } from './schemas';
 
 export const agentConfigContract = defineContract({
@@ -130,8 +135,23 @@ export const agentConfigContract = defineContract({
     data: z.object({ skills: installedSkillsSchema }),
     error: agentConfigSkillsErrorSchema,
   }),
+  installSkillsBatch: fallible({
+    input: installSkillsBatchInputSchema,
+    data: installSkillsBatchOutputSchema,
+    error: agentConfigSkillsErrorSchema,
+  }),
+  listProjectSkills: fallible({
+    input: listProjectSkillsInputSchema,
+    data: z.object({ skills: installedSkillsSchema }),
+    error: agentConfigSkillsErrorSchema,
+  }),
+  syncSkillAgents: fallible({
+    input: syncSkillAgentsInputSchema,
+    data: z.object({ skills: installedSkillsSchema }),
+    error: agentConfigSkillsErrorSchema,
+  }),
   removeSkill: fallible({
-    input: z.object({ name: z.string() }),
+    input: removeSkillInputSchema,
     data: z.object({ skills: installedSkillsSchema }),
     error: agentConfigSkillsErrorSchema,
   }),

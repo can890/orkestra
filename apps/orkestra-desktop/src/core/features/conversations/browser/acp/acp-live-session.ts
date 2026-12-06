@@ -14,6 +14,10 @@ import {
   type PromptPlacement,
   type SessionState,
   type TerminalState,
+  type ToolCallItem,
+  type ToolNode,
+  type ToolStatus,
+  type TranscriptTurn,
 } from '@orkestra/core/runtimes/acp/api/client';
 import type { RuntimeResolveError } from '@orkestra/core/services/runtime-broker/api';
 import { createEmitter, type Result, type Unsubscribe } from '@orkestra/shared';
@@ -29,6 +33,10 @@ import {
   type ConversationsClient,
 } from '@core/features/conversations/api/browser/client';
 import type { ProjectAttachmentError } from '@core/features/projects/api/attachments';
+import {
+  detectSkillActivityFromTool,
+  getSkillsApiClient,
+} from '@core/features/skills/api/browser/client';
 
 export interface LiveValueSource<T> {
   getSnapshot(): T;
@@ -103,6 +111,7 @@ export class AcpLiveSession {
     string,
     { replica: ReplicaLog; output: AcpTerminalOutput }
   >();
+  private readonly reportedSkillToolCalls = new Set<string>();
   private disposed = false;
   private readonly usableState = observable.box(false);
   private validation = 0;
@@ -174,6 +183,24 @@ export class AcpLiveSession {
     this.activeTurn = activeTurn;
     this.terminals = terminals;
     this.mcpServers = mcpServers;
+    const observeTurnForSkillTelemetry = (turn: TranscriptTurn | null | undefined) => {
+      if (!turn || this.disposed) return;
+      try {
+        this.recordSkillActivityFromTurn(turn);
+      } catch {
+        // Non-blocking telemetry must never disrupt live session updates.
+      }
+    };
+    this.scope.add(
+      state.onChange((next) => {
+        observeTurnForSkillTelemetry(next.transcript?.activeTurn);
+      })
+    );
+    this.scope.add(
+      activeTurn.onChange((turn) => {
+        observeTurnForSkillTelemetry(turn);
+      })
+    );
     this.refreshStates = async () => {
       for (const ancillary of [config, usage, plan, agents, terminals, mcpServers]) {
         void ancillary.refresh().catch(() => {});
@@ -347,6 +374,52 @@ export class AcpLiveSession {
       void replica.dispose();
     }
     this.terminalLogs.clear();
+    this.reportedSkillToolCalls.clear();
+  }
+
+  private recordSkillActivityFromTurn(turn: TranscriptTurn): void {
+    if (turn.items.length === 0) return;
+    for (const item of turn.items) {
+      if (item.kind === 'message' || item.kind === 'thinking') continue;
+      this.scanToolNodeForSkillActivity(item);
+    }
+  }
+
+  private scanToolNodeForSkillActivity(node: ToolNode): void {
+    if (node.kind === 'tool-group') {
+      for (const child of node.children) {
+        this.scanToolNodeForSkillActivity(child);
+      }
+      return;
+    }
+
+    if (node.toolCallId && !this.reportedSkillToolCalls.has(node.toolCallId)) {
+      const { toolName, detailText, summaryDetail } = extractToolCallTelemetryMeta(node);
+      const detected = detectSkillActivityFromTool(toolName, detailText);
+      if (detected) {
+        this.reportedSkillToolCalls.add(node.toolCallId);
+        void getSkillsApiClient()
+          .then((skillsClient) =>
+            skillsClient.recordActivity({
+              skillId: detected.skillId,
+              skillName: detected.skillName,
+              category: detected.category,
+              group: detected.group,
+              conversationId: this.conversationId,
+              status: mapToolStatusToSkillActivityStatus(node.status),
+              trigger: detected.trigger,
+              detail: summaryDetail,
+            })
+          )
+          .catch(() => {});
+      }
+    }
+
+    if (node.children && node.children.length > 0) {
+      for (const child of node.children) {
+        this.scanToolNodeForSkillActivity(child);
+      }
+    }
   }
 }
 
@@ -446,6 +519,70 @@ export function remoteValueState<T>(
       return scope.dispose();
     },
   };
+}
+
+function extractToolCallTelemetryMeta(node: ToolCallItem): {
+  toolName: string;
+  detailText: string;
+  summaryDetail: string | undefined;
+} {
+  const toolNameParts: string[] = [];
+  const detailParts: string[] = [];
+
+  if (node.mcpCall?.server) toolNameParts.push(node.mcpCall.server);
+  if (node.mcpCall?.tool) toolNameParts.push(node.mcpCall.tool);
+
+  switch (node.kind) {
+    case 'mcp-tool-call':
+      if (node.server) toolNameParts.push(node.server);
+      toolNameParts.push(node.tool);
+      break;
+    case 'unknown-tool-call':
+    case 'spawn-subagent-tool-call':
+      toolNameParts.push(node.name);
+      break;
+    case 'execute-tool-call':
+      if (node.command) detailParts.push(node.command);
+      break;
+    case 'web-fetch-tool-call':
+      detailParts.push(node.url);
+      if (node.pageTitle) detailParts.push(node.pageTitle);
+      break;
+    case 'search-tool-call':
+      detailParts.push(node.query);
+      break;
+    case 'create-file-tool-call':
+    case 'modify-file-tool-call':
+    case 'delete-file-tool-call':
+      detailParts.push(node.path);
+      break;
+    default:
+      break;
+  }
+
+  if (node.locations) {
+    for (const loc of node.locations) {
+      if (loc.path) detailParts.push(loc.path);
+    }
+  }
+  if (node.inputSummary) detailParts.push(node.inputSummary);
+  if (node.title) {
+    toolNameParts.push(node.title);
+    detailParts.push(node.title);
+  }
+
+  const toolName = toolNameParts.join(' ');
+  const detailText = detailParts.join(' ');
+  const primaryDetail = detailParts.find((part) => part.trim().length > 0) ?? toolName;
+  const summaryDetail = primaryDetail ? primaryDetail.slice(0, 240) : undefined;
+
+  return { toolName, detailText, summaryDetail };
+}
+
+function mapToolStatusToSkillActivityStatus(status: ToolStatus): 'active' | 'ok' | 'error' {
+  if (status === 'running') return 'active';
+  if (status === 'error') return 'error';
+  return 'ok';
 }
 
 function readableError(error: unknown): Error {

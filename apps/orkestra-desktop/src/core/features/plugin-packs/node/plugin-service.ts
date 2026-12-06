@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import { mkdir, rename, rm, stat } from 'node:fs/promises';
-import { join } from 'node:path';
+import { isAbsolute, join } from 'node:path';
 import type { HostRef } from '@orkestra/core/primitives/host/api';
 import { err, ok, type Result } from '@orkestra/shared';
 import { z } from 'zod';
@@ -8,20 +8,23 @@ import { parseMarketplaceSource } from '../api/marketplace-source';
 import type {
   InstalledPluginSummary,
   Marketplace,
+  MarketplaceDetail,
   MarketplacePlugin,
   PluginPacksState,
   PluginPreview,
+  PluginSourceKind,
   UninstallResult,
 } from '../api/schemas';
-import type { CloneFn } from './git-clone';
+import { isValidGitRef, normalizeGitSourceUrl, type CloneFn } from './git-clone';
 import {
   mcpFingerprint,
   readPluginPlan,
   sanitizeName,
   sha256,
+  type PlanMcpServer,
+  type PlanSkillFile,
   type PluginEntry,
   type PluginPlan,
-  type PlanMcpServer,
 } from './plugin-reader';
 import type { InstallRecord, MarketplaceRecord, ProvenanceStore } from './provenance-store';
 import { PluginPathError, readFileInside, resolveInside } from './safe-path';
@@ -29,6 +32,8 @@ import { PluginPathError, readFileInside, resolveInside } from './safe-path';
 const PLUGIN_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const PROVIDER_ID = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/;
 const MAX_MARKETPLACE_PLUGINS = 500;
+const CLAUDE_MARKETPLACE_PATH = '.claude-plugin/marketplace.json';
+const AGENTS_MARKETPLACE_PATH = '.agents/plugins/marketplace.json';
 
 export type PluginPromptStore = {
   get(): Promise<{ id: string; title: string; prompt: string }[]>;
@@ -50,7 +55,11 @@ export type InstalledMcpInfo = {
 /** Skills ve MCP servislerinin üstündeki, host başına ince bağdaştırıcı. */
 export type PluginHostTarget = {
   listSkills(): Promise<InstalledSkillInfo[]>;
-  installSkill(skill: { installId: string; content: string }): Promise<Result<void, string>>;
+  installSkill(skill: {
+    installId: string;
+    content: string;
+    files?: PlanSkillFile[];
+  }): Promise<Result<void, string>>;
   removeSkill(installId: string): Promise<Result<void, string>>;
   listMcpServers(): Promise<InstalledMcpInfo[]>;
   saveMcpServer(server: PlanMcpServer, providers: string[]): Promise<Result<void, string>>;
@@ -67,21 +76,57 @@ export type PluginPacksServiceDeps = {
   now?: () => number;
 };
 
-const marketplaceManifestSchema = z.object({
-  name: z.string().min(1).max(100),
-  plugins: z
-    .array(
-      z
-        .object({
-          name: z.string(),
-          source: z.union([z.string(), z.record(z.string(), z.unknown())]),
-          description: z.string().optional(),
-          version: z.string().optional(),
-        })
-        .passthrough()
-    )
-    .max(MAX_MARKETPLACE_PLUGINS),
-});
+const rawMarketplacePluginSchema = z
+  .object({
+    name: z.string(),
+    source: z.union([z.string(), z.record(z.string(), z.unknown())]).optional(),
+    displayName: z.string().optional(),
+    description: z.string().optional(),
+    version: z.string().optional(),
+    category: z.string().optional(),
+    policy: z.union([z.string(), z.record(z.string(), z.unknown())]).optional(),
+    interface: z.record(z.string(), z.unknown()).optional(),
+  })
+  .passthrough();
+
+const marketplaceManifestSchema = z
+  .object({
+    name: z.string().min(1).max(100),
+    interface: z.record(z.string(), z.unknown()).optional(),
+    plugins: z.array(rawMarketplacePluginSchema).max(MAX_MARKETPLACE_PLUGINS),
+  })
+  .passthrough();
+
+type RawMarketplacePlugin = z.infer<typeof rawMarketplacePluginSchema>;
+
+type NormalizedMarketplacePlugin = {
+  name: string;
+  source?: string | Record<string, unknown>;
+  displayName?: string;
+  description?: string;
+  version?: string;
+  category?: string;
+  policy?: string;
+  extras: Record<string, unknown>;
+};
+
+type NormalizedMarketplaceManifest = {
+  name: string;
+  plugins: NormalizedMarketplacePlugin[];
+};
+
+type ParsedPluginSource =
+  | { kind: 'local'; rel: string; raw: string }
+  | { kind: 'github'; url: string; ref?: string; externalRef: string; cacheKey: string }
+  | { kind: 'url'; url: string; ref?: string; externalRef: string; cacheKey: string }
+  | {
+      kind: 'git-subdir';
+      url: string;
+      path: string;
+      ref?: string;
+      externalRef: string;
+      cacheKey: string;
+    };
 
 export class PluginPacksService {
   private queue: Promise<unknown> = Promise.resolve();
@@ -94,6 +139,10 @@ export class PluginPacksService {
 
   private marketplaceDir(id: string): string {
     return join(this.deps.rootDir, 'marketplaces', id);
+  }
+
+  private externalCacheDir(cacheKey: string): string {
+    return join(this.deps.rootDir, 'external', cacheKey);
   }
 
   async getState(): Promise<Result<PluginPacksState, string>> {
@@ -156,6 +205,58 @@ export class PluginPacksService {
     });
   }
 
+  async refreshMarketplace(marketplaceId: string): Promise<Result<MarketplaceDetail, string>> {
+    return this.guard(async () => {
+      const state = await this.deps.store.read();
+      const existing = state.marketplaces.find((m) => m.id === marketplaceId);
+      if (!existing) throw new UserError('Marketplace bulunamadı.');
+
+      const targetDir = this.marketplaceDir(marketplaceId);
+      const cacheKeysToClear = new Set<string>();
+      try {
+        const previousManifest = await readMarketplaceManifest(targetDir);
+        for (const key of collectExternalCacheKeys(previousManifest)) cacheKeysToClear.add(key);
+      } catch {
+        // Eski dizin eksik veya bozuk olabilir; taze klonla devam et.
+      }
+
+      const marketplacesDir = join(this.deps.rootDir, 'marketplaces');
+      await mkdir(marketplacesDir, { recursive: true });
+      const tmp = join(marketplacesDir, `.tmp-${randomBytes(6).toString('hex')}`);
+      let manifest: NormalizedMarketplaceManifest;
+      try {
+        await this.deps.clone(existing.url, tmp);
+        manifest = await readMarketplaceManifest(tmp);
+        for (const key of collectExternalCacheKeys(manifest)) cacheKeysToClear.add(key);
+        await rm(targetDir, { recursive: true, force: true });
+        await rename(tmp, targetDir);
+      } finally {
+        await rm(tmp, { recursive: true, force: true });
+      }
+
+      for (const cacheKey of cacheKeysToClear) {
+        await rm(this.externalCacheDir(cacheKey), { recursive: true, force: true });
+      }
+
+      let updatedMarketplace = existing;
+      if (manifest.name !== existing.name) {
+        updatedMarketplace = { ...existing, name: manifest.name };
+        await this.deps.store.update((s) => ({
+          state: {
+            ...s,
+            marketplaces: s.marketplaces.map((m) =>
+              m.id === marketplaceId ? updatedMarketplace : m
+            ),
+          },
+          result: undefined,
+        }));
+      }
+
+      const plugins = await this.buildPluginList(targetDir, marketplaceId, state.installs, manifest);
+      return { marketplace: updatedMarketplace, plugins };
+    });
+  }
+
   async listPlugins(
     marketplaceId: string
   ): Promise<Result<{ plugins: MarketplacePlugin[] }, string>> {
@@ -163,22 +264,7 @@ export class PluginPacksService {
       const state = await this.deps.store.read();
       const dir = this.requireMarketplace(state.marketplaces, marketplaceId);
       const manifest = await readMarketplaceManifest(dir);
-      const plugins: MarketplacePlugin[] = [];
-      for (const entry of manifest.plugins) {
-        if (!PLUGIN_NAME.test(entry.name)) continue;
-        const location = await locatePlugin(dir, entry.source).catch((error: unknown) =>
-          error instanceof Error ? error : new Error(String(error))
-        );
-        plugins.push({
-          name: entry.name,
-          description: entry.description,
-          version: entry.version,
-          unavailableReason: location instanceof Error ? location.message : undefined,
-          installed: state.installs.some(
-            (i) => i.marketplaceId === marketplaceId && i.plugin === entry.name
-          ),
-        });
-      }
+      const plugins = await this.buildPluginList(dir, marketplaceId, state.installs, manifest);
       return { plugins };
     });
   }
@@ -225,6 +311,7 @@ export class PluginPacksService {
           const result = await target.installSkill({
             installId: skill.installId,
             content: skill.content,
+            files: skill.files,
           });
           if (!result.success) throw new UserError(result.error);
           added.skills.push(skill.installId);
@@ -234,13 +321,14 @@ export class PluginPacksService {
           if (!result.success) throw new UserError(result.error);
           added.mcp.push(server.name);
         }
-        if (plan.commands.length > 0) {
+        const promptEntries = [
+          ...plan.commands.map((c) => ({ id: c.promptId, title: c.title, prompt: c.prompt })),
+          ...plan.rules.map((r) => ({ id: r.promptId, title: r.title, prompt: r.content })),
+        ];
+        if (promptEntries.length > 0) {
           const library = await this.deps.prompts.get();
-          await this.deps.prompts.set([
-            ...library,
-            ...plan.commands.map((c) => ({ id: c.promptId, title: c.title, prompt: c.prompt })),
-          ]);
-          added.prompts.push(...plan.commands.map((c) => c.promptId));
+          await this.deps.prompts.set([...library, ...promptEntries]);
+          added.prompts.push(...promptEntries.map((entry) => entry.id));
         }
       } catch (error) {
         await this.rollback(target, added);
@@ -254,7 +342,10 @@ export class PluginPacksService {
         installedAt: this.now,
         skills: plan.skills.map((s) => ({ id: s.installId, hash: sha256(s.content) })),
         mcpServers: plan.mcpServers.map((s) => ({ id: s.name, hash: mcpFingerprint(s) })),
-        prompts: plan.commands.map((c) => ({ id: c.promptId, hash: sha256(c.prompt) })),
+        prompts: [
+          ...plan.commands.map((c) => ({ id: c.promptId, hash: sha256(c.prompt) })),
+          ...plan.rules.map((r) => ({ id: r.promptId, hash: sha256(r.content) })),
+        ],
       };
       try {
         await this.deps.store.update((state) => ({
@@ -319,12 +410,13 @@ export class PluginPacksService {
         for (const item of record.prompts) {
           const current = library.find((p) => p.id === item.id);
           if (!current) continue;
+          const label = item.id.startsWith('plugin-pack-rule:') ? 'Kural' : 'Komut';
           if (sha256(current.prompt) !== item.hash) {
-            kept.push(`Komut: ${item.id} (sonradan değiştirilmiş)`);
+            kept.push(`${label}: ${item.id} (sonradan değiştirilmiş)`);
             continue;
           }
           drop.add(item.id);
-          removed.push(`Komut: ${item.id}`);
+          removed.push(`${label}: ${item.id}`);
         }
         if (drop.size > 0) await this.deps.prompts.set(library.filter((p) => !drop.has(p.id)));
       }
@@ -345,6 +437,84 @@ export class PluginPacksService {
       }));
       return { removed, kept };
     });
+  }
+
+  private async buildPluginList(
+    dir: string,
+    marketplaceId: string,
+    installs: InstallRecord[],
+    manifest: NormalizedMarketplaceManifest
+  ): Promise<MarketplacePlugin[]> {
+    const plugins: MarketplacePlugin[] = [];
+    for (const entry of manifest.plugins) {
+      if (!PLUGIN_NAME.test(entry.name)) continue;
+      let sourceKind: PluginSourceKind | undefined;
+      let externalRef: string | undefined;
+      let unavailableReason: string | undefined;
+      try {
+        const parsed = parsePluginSource(entry.source);
+        sourceKind = parsed.kind;
+        if (parsed.kind === 'local') {
+          await locateLocalPlugin(dir, parsed);
+        } else {
+          externalRef = parsed.externalRef;
+        }
+      } catch (error) {
+        unavailableReason = error instanceof Error ? error.message : String(error);
+      }
+      plugins.push({
+        name: entry.name,
+        displayName: entry.displayName,
+        description: entry.description,
+        version: entry.version,
+        category: entry.category,
+        policy: entry.policy,
+        sourceKind,
+        externalRef,
+        unavailableReason,
+        installed: installs.some(
+          (i) => i.marketplaceId === marketplaceId && i.plugin === entry.name
+        ),
+      });
+    }
+    return plugins;
+  }
+
+  private async ensureExternalClone(url: string, cacheKey: string, ref?: string): Promise<string> {
+    const cacheDir = this.externalCacheDir(cacheKey);
+    try {
+      if ((await stat(cacheDir)).isDirectory()) return cacheDir;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    }
+
+    const externalRoot = join(this.deps.rootDir, 'external');
+    await mkdir(externalRoot, { recursive: true });
+    const tmp = join(externalRoot, `.tmp-${randomBytes(6).toString('hex')}`);
+    try {
+      await this.deps.clone(url, tmp, ref ? { ref } : undefined);
+      await rm(cacheDir, { recursive: true, force: true });
+      await rename(tmp, cacheDir);
+      return cacheDir;
+    } finally {
+      await rm(tmp, { recursive: true, force: true });
+    }
+  }
+
+  private async resolvePluginRoot(marketplaceDir: string, source: unknown): Promise<string> {
+    const parsed = parsePluginSource(source);
+    if (parsed.kind === 'local') {
+      return locateLocalPlugin(marketplaceDir, parsed);
+    }
+    const repoDir = await this.ensureExternalClone(parsed.url, parsed.cacheKey, parsed.ref);
+    if (parsed.kind !== 'git-subdir') return repoDir;
+
+    const resolved = await resolveInside(repoDir, parsed.path);
+    if (!resolved) throw new UserError(`Eklenti alt dizini bulunamadı: ${parsed.path}`);
+    if (!(await stat(resolved)).isDirectory()) {
+      throw new UserError('Eklenti alt dizini bir klasör değil.');
+    }
+    return resolved;
   }
 
   private async rollback(
@@ -387,9 +557,15 @@ export class PluginPacksService {
     const manifest = await readMarketplaceManifest(dir);
     const entry = manifest.plugins.find((p) => p.name === input.plugin);
     if (!entry) throw new UserError('Eklenti marketplace içinde bulunamadı.');
-    const { source: _source, name: _name, description, version, ...extras } = entry;
-    const pluginRoot = await locatePlugin(dir, entry.source);
-    const pluginEntry: PluginEntry = { name: entry.name, description, version, extras };
+    const pluginRoot = await this.resolvePluginRoot(dir, entry.source);
+    const pluginEntry: PluginEntry = {
+      name: entry.name,
+      displayName: entry.displayName,
+      description: entry.description,
+      version: entry.version,
+      category: entry.category,
+      extras: entry.extras,
+    };
     const plan = await readPluginPlan({
       marketplaceId: input.marketplaceId,
       pluginRoot,
@@ -424,6 +600,8 @@ export class PluginPacksService {
     const prompts = new Set((await this.deps.prompts.get()).map((p) => p.id));
     for (const command of plan.commands)
       if (prompts.has(command.promptId)) conflicts.push(`Komut: ${command.name}`);
+    for (const rule of plan.rules)
+      if (prompts.has(rule.promptId)) conflicts.push(`Kural: ${rule.name}`);
     return conflicts;
   }
 
@@ -458,33 +636,235 @@ function toSummary(record: InstallRecord): InstalledPluginSummary {
   };
 }
 
-async function readMarketplaceManifest(
-  dir: string
-): Promise<z.infer<typeof marketplaceManifestSchema>> {
-  const text = await readFileInside(dir, '.claude-plugin/marketplace.json', 1_000_000);
-  if (text === null) throw new UserError('Depoda .claude-plugin/marketplace.json bulunamadı.');
+function nonEmptyString(value: unknown): string | undefined {
+  return typeof value === 'string' && value.trim().length > 0 ? value.trim() : undefined;
+}
+
+function extractPolicy(policy: unknown): string | undefined {
+  const direct = nonEmptyString(policy);
+  if (direct) return direct;
+  if (policy && typeof policy === 'object' && !Array.isArray(policy)) {
+    const rec = policy as Record<string, unknown>;
+    const parts = [nonEmptyString(rec.installation), nonEmptyString(rec.authentication)].filter(
+      (part): part is string => Boolean(part)
+    );
+    if (parts.length > 0) return parts.join(' / ');
+    return nonEmptyString(rec.type) ?? nonEmptyString(rec.mode);
+  }
+  return undefined;
+}
+
+function normalizeMarketplacePlugin(raw: RawMarketplacePlugin): NormalizedMarketplacePlugin {
+  const {
+    name,
+    source,
+    displayName: rawDisplayName,
+    description: rawDescription,
+    version,
+    category,
+    policy: rawPolicy,
+    ...rest
+  } = raw;
+  const iface = raw.interface;
+  const displayName = nonEmptyString(iface?.displayName) ?? nonEmptyString(rawDisplayName);
+  const description =
+    nonEmptyString(rawDescription) ??
+    nonEmptyString(iface?.shortDescription) ??
+    nonEmptyString(iface?.longDescription);
+  return {
+    name,
+    source,
+    displayName,
+    description,
+    version: nonEmptyString(version),
+    category: nonEmptyString(category),
+    policy: extractPolicy(rawPolicy),
+    extras: rest,
+  };
+}
+
+async function readSingleMarketplaceManifest(
+  dir: string,
+  relPath: string
+): Promise<z.infer<typeof marketplaceManifestSchema> | null> {
+  const text = await readFileInside(dir, relPath, 1_000_000);
+  if (text === null) return null;
   let json: unknown;
   try {
     json = JSON.parse(text);
   } catch {
-    throw new UserError('marketplace.json okunamadı (bozuk JSON).');
+    throw new UserError(`${relPath} okunamadı (bozuk JSON).`);
   }
   const parsed = marketplaceManifestSchema.safeParse(json);
-  if (!parsed.success) throw new UserError('marketplace.json geçersiz.');
+  if (!parsed.success) throw new UserError(`${relPath} geçersiz.`);
   return parsed.data;
 }
 
-/** Marketplace girdisinin eklenti dizinini (marketplace kökü içinde) bulur. */
-async function locatePlugin(
-  marketplaceDir: string,
-  source: string | Record<string, unknown>
-): Promise<string> {
-  if (typeof source !== 'string') {
-    throw new UserError('Harici (github/url) eklenti kaynakları desteklenmiyor.');
+async function readMarketplaceManifest(dir: string): Promise<NormalizedMarketplaceManifest> {
+  const claude = await readSingleMarketplaceManifest(dir, CLAUDE_MARKETPLACE_PATH);
+  const agents = await readSingleMarketplaceManifest(dir, AGENTS_MARKETPLACE_PATH);
+
+  if (!claude && !agents) {
+    throw new UserError(
+      `Depoda ${CLAUDE_MARKETPLACE_PATH} veya ${AGENTS_MARKETPLACE_PATH} bulunamadı.`
+    );
   }
-  const rel = source.replace(/^\.\//, '').replace(/\/+$/, '') || '.';
-  const resolved = await resolveInside(marketplaceDir, rel);
-  if (!resolved) throw new UserError(`Eklenti dizini bulunamadı: ${source}`);
+
+  const byName = new Map<string, NormalizedMarketplacePlugin>();
+  for (const entry of claude?.plugins ?? []) {
+    byName.set(entry.name, normalizeMarketplacePlugin(entry));
+  }
+
+  for (const rawAgents of agents?.plugins ?? []) {
+    const normalized = normalizeMarketplacePlugin(rawAgents);
+    const existing = byName.get(normalized.name);
+    if (!existing) {
+      byName.set(normalized.name, normalized);
+      continue;
+    }
+    const existingIface =
+      existing.extras.interface && typeof existing.extras.interface === 'object'
+        ? (existing.extras.interface as Record<string, unknown>)
+        : undefined;
+    const agentsIface =
+      normalized.extras.interface && typeof normalized.extras.interface === 'object'
+        ? (normalized.extras.interface as Record<string, unknown>)
+        : undefined;
+    byName.set(normalized.name, {
+      name: existing.name,
+      source: existing.source ?? normalized.source,
+      displayName: normalized.displayName ?? existing.displayName,
+      description: existing.description ?? normalized.description,
+      version: existing.version ?? normalized.version,
+      category: normalized.category ?? existing.category,
+      policy: normalized.policy ?? existing.policy,
+      extras: {
+        ...existing.extras,
+        ...normalized.extras,
+        ...(existingIface || agentsIface
+          ? { interface: { ...existingIface, ...agentsIface } }
+          : {}),
+      },
+    });
+  }
+
+  const agentsDisplayName =
+    agents?.interface && typeof agents.interface === 'object'
+      ? nonEmptyString((agents.interface as Record<string, unknown>).displayName)
+      : undefined;
+  const name = claude?.name ?? agentsDisplayName ?? agents?.name ?? 'marketplace';
+  return { name, plugins: [...byName.values()] };
+}
+
+function externalCacheKey(url: string, ref?: string): string {
+  return sha256(JSON.stringify([url, ref ?? ''])).slice(0, 12);
+}
+
+function parsePluginSource(raw: unknown): ParsedPluginSource {
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!trimmed) throw new UserError('Eklenti kaynağı boş olamaz.');
+    const rel = trimmed.replace(/^\.\//, '').replace(/\/+$/, '') || '.';
+    return { kind: 'local', rel, raw: trimmed };
+  }
+
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new UserError('Eklenti kaynağı tanımlı değil.');
+  }
+
+  const rec = raw as Record<string, unknown>;
+  const sourceType = nonEmptyString(rec.source);
+  if (!sourceType) throw new UserError('Eklenti kaynak türü belirtilmemiş.');
+
+  if (sourceType === 'local') {
+    const pathValue = nonEmptyString(rec.path);
+    if (!pathValue) throw new UserError('Yerel eklenti kaynağında "path" alanı eksik.');
+    const rel = pathValue.replace(/^\.\//, '').replace(/\/+$/, '') || '.';
+    return { kind: 'local', rel, raw: pathValue };
+  }
+
+  const ref = nonEmptyString(rec.ref) ?? nonEmptyString(rec.sha);
+  if (ref !== undefined && !isValidGitRef(ref)) {
+    throw new UserError(`Geçersiz git ref: ${ref}`);
+  }
+
+  if (sourceType === 'github') {
+    const repo = nonEmptyString(rec.repo);
+    if (!repo) throw new UserError('GitHub eklenti kaynağında "repo" alanı eksik.');
+    const normalized = normalizeGitSourceUrl(repo);
+    if (!normalized.success) throw new UserError(normalized.error);
+    return {
+      kind: 'github',
+      url: normalized.data,
+      ref,
+      externalRef: ref ? `${repo}@${ref}` : repo,
+      cacheKey: externalCacheKey(normalized.data, ref),
+    };
+  }
+
+  if (sourceType === 'url') {
+    const urlValue = nonEmptyString(rec.url);
+    if (!urlValue) throw new UserError('URL eklenti kaynağında "url" alanı eksik.');
+    if (!/^https:\/\//i.test(urlValue)) {
+      throw new UserError("URL eklenti kaynağı https:// ile başlamalıdır.");
+    }
+    const normalized = normalizeGitSourceUrl(urlValue);
+    if (!normalized.success) throw new UserError(normalized.error);
+    return {
+      kind: 'url',
+      url: normalized.data,
+      ref,
+      externalRef: ref ? `${normalized.data}@${ref}` : normalized.data,
+      cacheKey: externalCacheKey(normalized.data, ref),
+    };
+  }
+
+  if (sourceType === 'git-subdir') {
+    const urlValue = nonEmptyString(rec.url);
+    if (!urlValue) throw new UserError('git-subdir eklenti kaynağında "url" alanı eksik.');
+    const subdirRaw = nonEmptyString(rec.path);
+    if (!subdirRaw) throw new UserError('git-subdir eklenti kaynağında "path" alanı eksik.');
+    const normalized = normalizeGitSourceUrl(urlValue);
+    if (!normalized.success) throw new UserError(normalized.error);
+    if (subdirRaw.includes('\0')) throw new PluginPathError('Yol geçersiz karakter içeriyor.');
+    if (isAbsolute(subdirRaw)) throw new PluginPathError(`Mutlak yol reddedildi: ${subdirRaw}`);
+    const relPath = subdirRaw.replace(/^\.\//, '').replace(/\/+$/, '') || '.';
+    if (relPath.split(/[\\/]/).some((segment) => segment === '..')) {
+      throw new PluginPathError(`Yol eklenti kökünün dışına çıkıyor: ${subdirRaw}`);
+    }
+    return {
+      kind: 'git-subdir',
+      url: normalized.data,
+      path: relPath,
+      ref,
+      externalRef: ref ? `${urlValue}#${relPath}@${ref}` : `${urlValue}#${relPath}`,
+      cacheKey: externalCacheKey(normalized.data, ref),
+    };
+  }
+
+  throw new UserError(`Desteklenmeyen eklenti kaynak türü: ${sourceType}`);
+}
+
+function collectExternalCacheKeys(manifest: NormalizedMarketplaceManifest): string[] {
+  const keys: string[] = [];
+  for (const entry of manifest.plugins) {
+    try {
+      const parsed = parsePluginSource(entry.source);
+      if (parsed.kind !== 'local') keys.push(parsed.cacheKey);
+    } catch {
+      // Geçersiz kaynak girdisi önbellek temizliğinde atlanır.
+    }
+  }
+  return keys;
+}
+
+/** Yerel marketplace girdisinin eklenti dizinini (marketplace kökü içinde) bulur. */
+async function locateLocalPlugin(
+  marketplaceDir: string,
+  parsed: Extract<ParsedPluginSource, { kind: 'local' }>
+): Promise<string> {
+  const resolved = await resolveInside(marketplaceDir, parsed.rel);
+  if (!resolved) throw new UserError(`Eklenti dizini bulunamadı: ${parsed.raw}`);
   if (!(await stat(resolved)).isDirectory()) throw new UserError('Eklenti kaynağı dizin değil.');
   return resolved;
 }

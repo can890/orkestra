@@ -1,7 +1,10 @@
 import type { Result } from '@orkestra/shared';
 import type { LiveLogSource } from '@orkestra/wire/live';
 import type { McpServer } from '#primitives/mcp/api';
-import type { CatalogSkill } from '#primitives/skills/api';
+import type {
+  CatalogSkill,
+  SkillInstallPayload,
+} from '#primitives/skills/api';
 import type {
   AgentConfigAuthError,
   AgentConfigMcpError,
@@ -27,7 +30,13 @@ import { AgentAuthManager, type LoginDimensions } from './auth';
 import { AgentInstallManager } from './install';
 import { AgentMcpConfigManager } from './mcp';
 import { installMcpOAuth } from './mcp-oauth';
-import { AgentSkillsManager } from './skills';
+import {
+  AgentSkillsManager,
+  type BatchSkillInstallResult,
+  type CreateSkillInput,
+  type RemoveSkillInput,
+  type SyncSkillAgentsInput,
+} from './skills';
 import type { AgentConfigRuntimeDeps } from './types';
 
 export class AgentConfigRuntime {
@@ -162,29 +171,32 @@ export class AgentConfigRuntime {
   }
 
   installSkill(input: {
-    skill: {
-      id: string;
-      installId?: string;
-      skillMdContent: string;
-      source?: CatalogSkill['source'];
-      sourceRef?: string;
-      catalogSkillId?: string;
-      skillShPath?: string;
-      iconUrl?: string;
-    };
+    skill: SkillInstallPayload;
   }): Promise<Result<CatalogSkill[], AgentConfigSkillsError>> {
     return this.skills.installSkill(input.skill);
   }
 
-  removeSkill(name: string): Promise<Result<CatalogSkill[], AgentConfigSkillsError>> {
-    return this.skills.removeSkill(name);
+  installSkillsBatch(input: {
+    skills: SkillInstallPayload[];
+  }): Promise<Result<BatchSkillInstallResult, AgentConfigSkillsError>> {
+    return this.skills.installSkillsBatch(input.skills);
   }
 
-  createSkill(input: {
-    name: string;
-    description: string;
-    content?: string;
-  }): Promise<Result<CatalogSkill[], AgentConfigSkillsError>> {
+  listProjectSkills(projectPath: string): Promise<Result<CatalogSkill[], AgentConfigSkillsError>> {
+    return this.skills.listProjectSkills(projectPath);
+  }
+
+  syncSkillAgents(
+    input: SyncSkillAgentsInput
+  ): Promise<Result<CatalogSkill[], AgentConfigSkillsError>> {
+    return this.skills.syncSkillAgents(input);
+  }
+
+  removeSkill(input: RemoveSkillInput): Promise<Result<CatalogSkill[], AgentConfigSkillsError>> {
+    return this.skills.removeSkill(input);
+  }
+
+  createSkill(input: CreateSkillInput): Promise<Result<CatalogSkill[], AgentConfigSkillsError>> {
     return this.skills.createSkill(input);
   }
 
