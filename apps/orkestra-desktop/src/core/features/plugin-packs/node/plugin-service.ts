@@ -286,17 +286,53 @@ export class PluginPacksService {
     plugin: string;
     digest: string;
     providers: string[];
+    conflictStrategy?: 'abort' | 'skip' | 'overwrite';
   }): Promise<Result<InstalledPluginSummary, string>> {
     return this.guard(async () => {
       const { plan, target } = await this.buildPlan(input);
       if (plan.preview.digest !== input.digest) {
         throw new UserError('Eklenti içeriği onaylanan özetten farklı; önizlemeyi yenileyin.');
       }
+      const strategy = input.conflictStrategy ?? 'abort';
       const conflicts = await this.findConflicts(plan, target, input);
-      if (conflicts.length > 0) {
+      if (conflicts.includes('Eklenti zaten kurulu')) {
+        throw new UserError('Kurulum engellendi, çakışma var: Eklenti zaten kurulu');
+      }
+      if (strategy === 'abort' && conflicts.length > 0) {
         throw new UserError(`Kurulum engellendi, çakışma var: ${conflicts.join(', ')}`);
       }
-      if (plan.mcpServers.length > 0) {
+
+      const existingSkillIds =
+        strategy === 'skip'
+          ? new Set((await target.listSkills()).map((s) => s.installId))
+          : new Set<string>();
+      const existingServerNames =
+        strategy === 'skip'
+          ? new Set((await target.listMcpServers()).map((s) => s.name))
+          : new Set<string>();
+      const existingPromptIds =
+        strategy === 'skip'
+          ? new Set((await this.deps.prompts.get()).map((p) => p.id))
+          : new Set<string>();
+
+      const skillsToInstall =
+        strategy === 'skip'
+          ? plan.skills.filter((s) => !existingSkillIds.has(s.installId))
+          : plan.skills;
+      const serversToInstall =
+        strategy === 'skip'
+          ? plan.mcpServers.filter((s) => !existingServerNames.has(s.name))
+          : plan.mcpServers;
+      const commandsToInstall =
+        strategy === 'skip'
+          ? plan.commands.filter((c) => !existingPromptIds.has(c.promptId))
+          : plan.commands;
+      const rulesToInstall =
+        strategy === 'skip'
+          ? plan.rules.filter((r) => !existingPromptIds.has(r.promptId))
+          : plan.rules;
+
+      if (serversToInstall.length > 0) {
         if (input.providers.length === 0) {
           throw new UserError('MCP sunucuları için en az bir ajan seçin.');
         }
@@ -307,7 +343,7 @@ export class PluginPacksService {
 
       const added = { skills: [] as string[], mcp: [] as string[], prompts: [] as string[] };
       try {
-        for (const skill of plan.skills) {
+        for (const skill of skillsToInstall) {
           const result = await target.installSkill({
             installId: skill.installId,
             content: skill.content,
@@ -316,18 +352,20 @@ export class PluginPacksService {
           if (!result.success) throw new UserError(result.error);
           added.skills.push(skill.installId);
         }
-        for (const server of plan.mcpServers) {
+        for (const server of serversToInstall) {
           const result = await target.saveMcpServer(server, input.providers);
           if (!result.success) throw new UserError(result.error);
           added.mcp.push(server.name);
         }
         const promptEntries = [
-          ...plan.commands.map((c) => ({ id: c.promptId, title: c.title, prompt: c.prompt })),
-          ...plan.rules.map((r) => ({ id: r.promptId, title: r.title, prompt: r.content })),
+          ...commandsToInstall.map((c) => ({ id: c.promptId, title: c.title, prompt: c.prompt })),
+          ...rulesToInstall.map((r) => ({ id: r.promptId, title: r.title, prompt: r.content })),
         ];
         if (promptEntries.length > 0) {
           const library = await this.deps.prompts.get();
-          await this.deps.prompts.set([...library, ...promptEntries]);
+          const replacingIds = new Set(promptEntries.map((entry) => entry.id));
+          const preserved = library.filter((item) => !replacingIds.has(item.id));
+          await this.deps.prompts.set([...preserved, ...promptEntries]);
           added.prompts.push(...promptEntries.map((entry) => entry.id));
         }
       } catch (error) {
@@ -340,11 +378,11 @@ export class PluginPacksService {
         plugin: input.plugin,
         hostKey: hostKey(input.host),
         installedAt: this.now,
-        skills: plan.skills.map((s) => ({ id: s.installId, hash: sha256(s.content) })),
-        mcpServers: plan.mcpServers.map((s) => ({ id: s.name, hash: mcpFingerprint(s) })),
+        skills: skillsToInstall.map((s) => ({ id: s.installId, hash: sha256(s.content) })),
+        mcpServers: serversToInstall.map((s) => ({ id: s.name, hash: mcpFingerprint(s) })),
         prompts: [
-          ...plan.commands.map((c) => ({ id: c.promptId, hash: sha256(c.prompt) })),
-          ...plan.rules.map((r) => ({ id: r.promptId, hash: sha256(r.content) })),
+          ...commandsToInstall.map((c) => ({ id: c.promptId, hash: sha256(c.prompt) })),
+          ...rulesToInstall.map((r) => ({ id: r.promptId, hash: sha256(r.content) })),
         ],
       };
       try {

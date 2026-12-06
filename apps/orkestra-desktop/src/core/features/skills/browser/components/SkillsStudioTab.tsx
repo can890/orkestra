@@ -1,3 +1,5 @@
+import { settingsViewDef } from '@core/features/settings/contributions/views';
+import { useNavigate } from '@core/primitives/navigation/browser/navigation-hooks';
 import {
   GOOGLE_FEATURED_20_SLUGS,
   SKILL_GROUP_META,
@@ -7,12 +9,15 @@ import {
 } from '@orkestra/core/primitives/skills/api';
 import { Badge, Button } from '@orkestra/ui/react/primitives';
 import {
+  CheckCircle2,
+  Copy,
   Download,
   ExternalLink,
   FolderGit2,
   Grid2x2,
+  HelpCircle,
   Loader2,
-  Play,
+  Plug,
   Plus,
   Sparkles,
 } from 'lucide-react';
@@ -67,6 +72,7 @@ export const SkillsStudioTab: React.FC<SkillsStudioTabProps> = ({
   onOpenCatalogTab,
   onOpenImportTab,
 }) => {
+  const { navigate } = useNavigate();
   const [streamFilter, setStreamFilter] = useState<StreamFilter>('featured');
   const [selectedSkillId, setSelectedSkillId] = useState<string | null>(null);
   const [dispatchingId, setDispatchingId] = useState<string | null>(null);
@@ -83,15 +89,23 @@ export const SkillsStudioTab: React.FC<SkillsStudioTabProps> = ({
     let installedCount = 0;
     let googleCount = 0;
     let featuredCount = 0;
+    let featuredInstalledCount = 0;
 
     for (const skill of skills) {
       if (skill.installed) installedCount += 1;
       if (skill.source === 'google') googleCount += 1;
-      if (isFeaturedSkill(skill)) featuredCount += 1;
+      if (isFeaturedSkill(skill)) {
+        featuredCount += 1;
+        if (skill.installed) featuredInstalledCount += 1;
+      }
     }
 
-    return { installedCount, googleCount, featuredCount };
+    return { installedCount, googleCount, featuredCount, featuredInstalledCount };
   }, [skills]);
+
+  const starterTotal = stats.featuredCount > 0 ? stats.featuredCount : 20;
+  const isStarterPackComplete =
+    stats.featuredCount > 0 && stats.featuredInstalledCount >= stats.featuredCount;
 
   const streamSkills = useMemo(() => {
     let list: CatalogSkill[];
@@ -161,13 +175,13 @@ export const SkillsStudioTab: React.FC<SkillsStudioTabProps> = ({
 
   return (
     <div className="flex flex-col gap-4">
-      {/* Top Studio Header Band */}
+      {/* Üst Stüdyo Başlık Bandı */}
       <div className="bg-muted/30 flex flex-col gap-3 rounded-xl border border-border p-4 lg:flex-row lg:items-center lg:justify-between">
         <div className="flex min-w-0 flex-col gap-2">
           <div className="flex flex-wrap items-center gap-2">
             <Sparkles className="size-4 shrink-0 text-foreground" />
             <h2 className="text-base font-semibold tracking-tight text-foreground">
-              Official Agent Skills
+              Yetenek Stüdyosu — Canlı Kontrol Odası
             </h2>
             <Badge variant="outline" tone="neutral" className="font-mono text-[11px]">
               google/skills
@@ -183,7 +197,7 @@ export const SkillsStudioTab: React.FC<SkillsStudioTabProps> = ({
                   style={{ backgroundColor: SKILL_GROUP_META.data.color }}
                 />
               </span>
-              LIVE
+              CANLI
             </span>
           </div>
 
@@ -192,7 +206,7 @@ export const SkillsStudioTab: React.FC<SkillsStudioTabProps> = ({
               <span className="font-mono font-semibold text-foreground">
                 {stats.installedCount}
               </span>
-              <span>Installed</span>
+              <span>Kurulu</span>
             </span>
             <span className="inline-flex items-center gap-1.5 rounded-md border border-border/80 bg-background/70 px-2 py-0.5">
               <span className="font-mono font-semibold text-foreground">
@@ -201,62 +215,103 @@ export const SkillsStudioTab: React.FC<SkillsStudioTabProps> = ({
               <span>Google</span>
             </span>
             <span className="inline-flex items-center gap-1.5 rounded-md border border-border/80 bg-background/70 px-2 py-0.5">
-              <span className="font-mono font-semibold text-foreground">
-                {stats.featuredCount > 0 ? stats.featuredCount : 20}
-              </span>
-              <span>Featured</span>
+              <span className="font-mono font-semibold text-foreground">{starterTotal}</span>
+              <span>Öne Çıkan</span>
             </span>
-            {telemetry.activeCount > 0 && (
-              <span className="inline-flex items-center gap-1.5 rounded-md border border-border/80 bg-background/70 px-2 py-0.5">
-                <span
-                  className="size-1.5 rounded-full"
-                  style={{ backgroundColor: SKILL_GROUP_META.gemini.color }}
-                />
-                <span className="font-mono font-semibold text-foreground">
-                  {telemetry.activeCount}
-                </span>
-                <span>Active</span>
+            <span className="inline-flex items-center gap-1.5 rounded-md border border-border/80 bg-background/70 px-2 py-0.5">
+              <span
+                className="size-1.5 rounded-full"
+                style={{
+                  backgroundColor: SKILL_GROUP_META.gemini.color,
+                  opacity: telemetry.activeCount > 0 ? 1 : 0.4,
+                }}
+              />
+              <span className="font-mono font-semibold text-foreground">
+                {telemetry.activeCount}
               </span>
-            )}
+              <span>Aktif</span>
+            </span>
           </div>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
           <Button
-            variant="primary"
+            variant={isStarterPackComplete ? 'secondary' : 'primary'}
             size="sm"
-            disabled={isInstallingStarterPack}
+            disabled={isInstallingStarterPack || isStarterPackComplete}
             onClick={() => void onInstallStarterPack()}
           >
             {isInstallingStarterPack ? (
               <Loader2 className="mr-1.5 size-3.5 animate-spin" />
+            ) : isStarterPackComplete ? (
+              <CheckCircle2 className="mr-1.5 size-3.5" />
             ) : (
               <Download className="mr-1.5 size-3.5" />
             )}
-            Install Starter Pack (20)
+            {isStarterPackComplete
+              ? `Başlangıç Paketi Kurulu (${stats.featuredInstalledCount}/${starterTotal})`
+              : `Başlangıç Paketini Kur (${starterTotal})`}
           </Button>
           <Button variant="secondary" size="sm" onClick={onOpenCatalogTab}>
             <Grid2x2 className="mr-1.5 size-3.5" />
-            Browse All 226+
+            Tüm 226+ Katalog
           </Button>
           <Button variant="secondary" size="sm" onClick={onOpenImportTab}>
             <FolderGit2 className="mr-1.5 size-3.5" />
-            Import Repo
+            Depo İçe Aktar
+          </Button>
+          <Button
+            variant="secondary"
+            size="sm"
+            onClick={() => navigate(settingsViewDef({ tab: 'plugins' }))}
+          >
+            <Plug className="mr-1.5 size-3.5" />
+            Eklentiler (18)
           </Button>
         </div>
       </div>
 
-      {/* Middle 2-column Workspace: Skill Stream + Skill Graph */}
+      {/* 3 Adımlı "Nasıl kullanılır?" Rehber Şeridi */}
+      <div className="flex flex-col gap-2 rounded-xl border border-border/80 bg-background/60 px-3.5 py-2.5">
+        <div className="flex items-center gap-1.5 text-[11px] font-semibold tracking-tight text-foreground">
+          <HelpCircle className="text-muted-foreground size-3.5 shrink-0" />
+          <span>Nasıl kullanılır?</span>
+        </div>
+        <div className="grid grid-cols-1 gap-2 md:grid-cols-3">
+          <div className="bg-muted/30 rounded-lg border border-border/60 px-3 py-2 text-[11px] leading-relaxed">
+            <span className="font-semibold text-foreground">1. Yetenek seç:</span>{' '}
+            <span className="text-muted-foreground">
+              Sol listeden veya ortadaki haritadan bir yeteneğe tıkla.
+            </span>
+          </div>
+          <div className="bg-muted/30 rounded-lg border border-border/60 px-3 py-2 text-[11px] leading-relaxed">
+            <span className="font-semibold text-foreground">2. Sohbette kullan:</span>{' '}
+            <span className="text-muted-foreground">
+              &ldquo;İstemi Kopyala&rdquo; ile sohbete yapıştır ya da normal bir sohbette Google /
+              Cloud / Gemini işi iste; ajan kılavuzu kendiliğinden açar.
+            </span>
+          </div>
+          <div className="bg-muted/30 rounded-lg border border-border/60 px-3 py-2 text-[11px] leading-relaxed">
+            <span className="font-semibold text-foreground">3. Canlı izle:</span>{' '}
+            <span className="text-muted-foreground">
+              Sohbetlerde kullanılan her yetenek ve MCP aracı alttaki Çalışma Günlüğü, Grup Yükü ve
+              haritada anlık yanar.
+            </span>
+          </div>
+        </div>
+      </div>
+
+      {/* Orta 2 Sütunlu Alan: Yetenek Akışı + Yetenek Haritası */}
       <div className="grid grid-cols-1 gap-4 xl:grid-cols-12">
-        {/* Left 5 cols: Skill Stream */}
+        {/* Sol 5 sütun: Yetenek Akışı */}
         <section className="bg-muted/30 flex flex-col overflow-hidden rounded-xl border border-border xl:col-span-5">
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border/80 bg-background/60 px-3.5 py-2.5">
-            <h3 className="text-xs font-semibold tracking-tight text-foreground">Skill Stream</h3>
+            <h3 className="text-xs font-semibold tracking-tight text-foreground">Yetenek Akışı</h3>
             <div className="flex items-center gap-1 rounded-lg border border-border bg-background p-0.5">
               {(
                 [
-                  { id: 'featured', label: `Featured ${stats.featuredCount || 20}` },
-                  { id: 'installed', label: `Installed (${stats.installedCount})` },
+                  { id: 'featured', label: `Öne Çıkan (${stats.featuredCount || 20})` },
+                  { id: 'installed', label: `Kurulu (${stats.installedCount})` },
                   { id: 'google', label: `Google (${stats.googleCount})` },
                 ] as const
               ).map((tab) => {
@@ -283,12 +338,12 @@ export const SkillsStudioTab: React.FC<SkillsStudioTabProps> = ({
             {streamSkills.length === 0 ? (
               <div className="flex flex-1 flex-col items-center justify-center px-4 py-10 text-center">
                 <p className="text-xs font-medium text-foreground/80">
-                  No skills match this filter
+                  Bu filtreyle eşleşen yetenek yok
                 </p>
                 <p className="text-muted-foreground mt-1 text-[11px]">
                   {streamFilter === 'installed'
-                    ? 'Install the Starter Pack (20) or pick skills from the catalog.'
-                    : 'Refresh the catalog or import a repository to populate skills.'}
+                    ? 'Başlangıç Paketini (20) kurabilir veya katalogdan yetenek seçebilirsin.'
+                    : 'Yetenekleri yüklemek için kataloğu yenile veya bir depo içe aktar.'}
                 </p>
               </div>
             ) : (
@@ -345,7 +400,7 @@ export const SkillsStudioTab: React.FC<SkillsStudioTabProps> = ({
                         </span>
                         {calls > 0 && (
                           <span className="text-muted-foreground font-mono text-[10px]">
-                            {calls} {calls === 1 ? 'call' : 'calls'}
+                            {calls} çağrı
                           </span>
                         )}
                       </div>
@@ -356,7 +411,7 @@ export const SkillsStudioTab: React.FC<SkillsStudioTabProps> = ({
                         size="sm"
                         variant="ghost"
                         icon
-                        aria-label={`View details for ${skill.displayName}`}
+                        aria-label={`${skill.displayName} ayrıntılarını aç`}
                         onClick={(e: React.MouseEvent<HTMLButtonElement>) => {
                           e.stopPropagation();
                           setSelectedSkillId(skill.id);
@@ -380,16 +435,16 @@ export const SkillsStudioTab: React.FC<SkillsStudioTabProps> = ({
                           {isDispatching ? (
                             <Loader2 className="mr-1 size-3 animate-spin" />
                           ) : (
-                            <Play className="mr-1 size-3" />
+                            <Copy className="mr-1 size-3" />
                           )}
-                          Dispatch
+                          İstemi Kopyala
                         </Button>
                       ) : (
                         <Button
                           size="sm"
                           variant="secondary"
                           icon
-                          aria-label={`Install ${skill.displayName}`}
+                          aria-label={`${skill.displayName} kur`}
                           disabled={isInstalling}
                           onClick={(e: React.MouseEvent<HTMLButtonElement>) => {
                             e.stopPropagation();
@@ -447,7 +502,7 @@ export const SkillsStudioTab: React.FC<SkillsStudioTabProps> = ({
                     </span>
                     {selectedSkill.installed && (
                       <Badge variant="soft" tone="success" className="text-[10px]">
-                        Installed
+                        Kurulu
                       </Badge>
                     )}
                   </div>
@@ -463,7 +518,7 @@ export const SkillsStudioTab: React.FC<SkillsStudioTabProps> = ({
                   variant="secondary"
                   onClick={() => onSelectSkillDetail(selectedSkill)}
                 >
-                  Details
+                  Ayrıntılar
                 </Button>
                 {selectedSkill.installed ? (
                   <Button
@@ -475,9 +530,9 @@ export const SkillsStudioTab: React.FC<SkillsStudioTabProps> = ({
                     {dispatchingId === selectedSkill.id ? (
                       <Loader2 className="mr-1.5 size-3.5 animate-spin" />
                     ) : (
-                      <Play className="mr-1.5 size-3.5" />
+                      <Copy className="mr-1.5 size-3.5" />
                     )}
-                    Dispatch
+                    İstemi Kopyala
                   </Button>
                 ) : (
                   <Button
@@ -491,7 +546,7 @@ export const SkillsStudioTab: React.FC<SkillsStudioTabProps> = ({
                     ) : (
                       <Plus className="mr-1.5 size-3.5" />
                     )}
-                    Install
+                    Kur
                   </Button>
                 )}
               </div>

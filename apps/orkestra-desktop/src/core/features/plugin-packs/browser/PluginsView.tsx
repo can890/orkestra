@@ -137,20 +137,24 @@ export function PluginsView() {
     onError,
   });
   const installPlugin = useMutation({
-    mutationFn: async (p: PluginPreview) =>
+    mutationFn: async (input: {
+      preview: PluginPreview;
+      conflictStrategy?: 'abort' | 'skip' | 'overwrite';
+    }) =>
       unwrap(
         await (
           await getPluginPacksClient()
         ).installPlugin({
           host: LOCAL_HOST_REF,
-          marketplaceId: p.marketplaceId,
-          plugin: p.plugin,
-          digest: p.digest,
+          marketplaceId: input.preview.marketplaceId,
+          plugin: input.preview.plugin,
+          digest: input.preview.digest,
           providers,
+          conflictStrategy: input.conflictStrategy,
         })
       ),
-    onSuccess: (_, p) => {
-      toast.success(`${p.displayName ?? p.plugin} kuruldu`);
+    onSuccess: (_, input) => {
+      toast.success(`${input.preview.displayName ?? input.preview.plugin} kuruldu`);
       setPreview(null);
       void refresh();
     },
@@ -359,8 +363,8 @@ export function PluginsView() {
           onClose={() => {
             if (!installPlugin.isPending) setPreview(null);
           }}
-          onInstall={() => {
-            if (preview) installPlugin.mutate(preview);
+          onInstall={(conflictStrategy) => {
+            if (preview) installPlugin.mutate({ preview, conflictStrategy });
           }}
         />
       </div>
@@ -593,10 +597,12 @@ function PreviewModal(props: {
   providers: string[];
   installing: boolean;
   onClose: () => void;
-  onInstall: () => void;
+  onInstall: (conflictStrategy?: 'abort' | 'skip' | 'overwrite') => void;
 }) {
   const { preview } = props;
-  const blocked = (preview?.conflicts.length ?? 0) > 0;
+  const alreadyInstalled = Boolean(preview?.conflicts.includes('Eklenti zaten kurulu'));
+  const itemConflicts = (preview?.conflicts ?? []).filter((c) => c !== 'Eklenti zaten kurulu');
+  const hasItemConflicts = !alreadyInstalled && itemConflicts.length > 0;
   const needsProvider = (preview?.mcpServers.length ?? 0) > 0 && props.providers.length === 0;
 
   return (
@@ -794,10 +800,22 @@ function PreviewModal(props: {
                 </Group>
               ) : null}
 
-              {blocked ? (
+              {alreadyInstalled ? (
                 <p className="bg-muted/30 text-destructive rounded-md border border-border p-2.5 text-xs">
-                  Kurulum engellendi, mevcut kayıtlarla çakışma var: {preview.conflicts.join(', ')}
+                  Bu eklenti zaten kurulu. Yeniden kurmak için önce mevcut kurulumu kaldırın.
                 </p>
+              ) : null}
+              {hasItemConflicts ? (
+                <div className="bg-muted/30 flex flex-col gap-1 rounded-md border border-border p-2.5 text-xs">
+                  <p className="font-medium text-foreground">
+                    Bu paketteki {itemConflicts.length} öğe zaten sisteminizde kurulu:
+                  </p>
+                  <p className="text-muted-foreground">{itemConflicts.join(', ')}</p>
+                  <p className="text-muted-foreground">
+                    Mevcut yeteneklerinizi koruyarak yalnızca yeni bileşenleri (MCP sunucuları,
+                    ek beceriler ve kurallar) kurabilir ya da üzerine yazabilirsiniz.
+                  </p>
+                </div>
               ) : null}
               {needsProvider ? (
                 <p className="bg-muted/30 text-destructive rounded-md border border-border p-2.5 text-xs">
@@ -806,18 +824,39 @@ function PreviewModal(props: {
               ) : null}
             </Dialog.Body>
 
-            <Dialog.Footer className="gap-2">
+            <Dialog.Footer className="flex-wrap gap-2">
               <Button variant="secondary" disabled={props.installing} onClick={props.onClose}>
                 Vazgeç
               </Button>
-              <Button
-                variant="primary"
-                disabled={blocked || needsProvider || props.installing}
-                onClick={props.onInstall}
-              >
-                {props.installing ? <Spinner size="sm" /> : null}
-                Onayla ve kur
-              </Button>
+              {hasItemConflicts ? (
+                <>
+                  <Button
+                    variant="secondary"
+                    disabled={needsProvider || props.installing}
+                    onClick={() => props.onInstall('overwrite')}
+                  >
+                    {props.installing ? <Spinner size="sm" /> : null}
+                    Üzerine yazarak kur
+                  </Button>
+                  <Button
+                    variant="primary"
+                    disabled={needsProvider || props.installing}
+                    onClick={() => props.onInstall('skip')}
+                  >
+                    {props.installing ? <Spinner size="sm" /> : null}
+                    Mevcutları koruyarak kur
+                  </Button>
+                </>
+              ) : (
+                <Button
+                  variant="primary"
+                  disabled={alreadyInstalled || needsProvider || props.installing}
+                  onClick={() => props.onInstall('abort')}
+                >
+                  {props.installing ? <Spinner size="sm" /> : null}
+                  Onayla ve kur
+                </Button>
+              )}
             </Dialog.Footer>
           </>
         ) : null}

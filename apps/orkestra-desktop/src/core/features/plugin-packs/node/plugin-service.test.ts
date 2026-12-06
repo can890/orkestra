@@ -865,6 +865,64 @@ describe('installPlugin', () => {
     expect((await installAraclar(ctx, id)).success).toBe(true);
     expect((await installAraclar(ctx, id)).success).toBe(false);
   });
+
+  it('conflictStrategy=skip ile mevcut skill korunur ve yeni MCP/komutlar kurulur', async () => {
+    const ctx = makeService();
+    ctx.fake.skills.set('gozden-gecir', { installId: 'gozden-gecir', content: 'kullanicinin' });
+    const id = await addMarket(ctx.service);
+    const preview = await ctx.service.previewPlugin({
+      host: LOCAL_HOST_REF,
+      marketplaceId: id,
+      plugin: 'araclar',
+    });
+    if (!preview.success) throw new Error(preview.error);
+    expect(preview.data.conflicts).toContain('Skill: gozden-gecir');
+
+    const installed = await ctx.service.installPlugin({
+      host: LOCAL_HOST_REF,
+      marketplaceId: id,
+      plugin: 'araclar',
+      digest: preview.data.digest,
+      providers: ['claude'],
+      conflictStrategy: 'skip',
+    });
+    if (!installed.success) throw new Error(installed.error);
+    expect(ctx.fake.skills.get('gozden-gecir')?.content).toBe('kullanicinin');
+    expect(installed.data.skills).toEqual([]);
+    expect([...ctx.fake.servers.keys()].sort()).toEqual(['araclar-uzak', 'araclar-yerel']);
+
+    const uninstalled = await ctx.service.uninstallPlugin({
+      host: LOCAL_HOST_REF,
+      marketplaceId: id,
+      plugin: 'araclar',
+    });
+    if (!uninstalled.success) throw new Error(uninstalled.error);
+    expect(ctx.fake.skills.get('gozden-gecir')?.content).toBe('kullanicinin');
+  });
+
+  it('conflictStrategy=overwrite ile mevcut skill güncellenir ve tüm öğeler kurulur', async () => {
+    const ctx = makeService();
+    ctx.fake.skills.set('gozden-gecir', { installId: 'gozden-gecir', content: 'eski' });
+    const id = await addMarket(ctx.service);
+    const preview = await ctx.service.previewPlugin({
+      host: LOCAL_HOST_REF,
+      marketplaceId: id,
+      plugin: 'araclar',
+    });
+    if (!preview.success) throw new Error(preview.error);
+
+    const installed = await ctx.service.installPlugin({
+      host: LOCAL_HOST_REF,
+      marketplaceId: id,
+      plugin: 'araclar',
+      digest: preview.data.digest,
+      providers: ['claude'],
+      conflictStrategy: 'overwrite',
+    });
+    if (!installed.success) throw new Error(installed.error);
+    expect(ctx.fake.skills.get('gozden-gecir')?.content).toContain('gozden-gecir');
+    expect(installed.data.skills).toEqual(['gozden-gecir']);
+  });
 });
 
 describe('uninstallPlugin', () => {

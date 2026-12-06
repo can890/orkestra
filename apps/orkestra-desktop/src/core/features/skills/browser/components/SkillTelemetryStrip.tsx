@@ -41,9 +41,9 @@ function getStatusBadgeProps(status: SkillActivityStatus): {
   label: string;
   tone: 'success' | 'info' | 'error';
 } {
-  if (status === 'active') return { label: 'ACTIVE', tone: 'info' };
-  if (status === 'error') return { label: 'ERR', tone: 'error' };
-  return { label: 'ok', tone: 'success' };
+  if (status === 'active') return { label: 'AKTİF', tone: 'info' };
+  if (status === 'error') return { label: 'HATA', tone: 'error' };
+  return { label: 'TAMAM', tone: 'success' };
 }
 
 export const SkillTelemetryStrip: React.FC<SkillTelemetryStripProps> = ({
@@ -110,12 +110,14 @@ export const SkillTelemetryStrip: React.FC<SkillTelemetryStripProps> = ({
 
   return (
     <div className="grid grid-cols-1 gap-3 lg:grid-cols-3">
-      {/* 1. Run Log */}
+      {/* 1. Çalışma Günlüğü */}
       <section className="bg-muted/30 flex flex-col rounded-xl border border-border">
         <div className="flex items-center justify-between gap-2 border-b border-border/80 px-3 py-2">
           <div className="flex items-center gap-1.5">
             <Activity className="text-muted-foreground size-3.5" />
-            <h4 className="text-xs font-semibold tracking-tight text-foreground">Run Log</h4>
+            <h4 className="text-xs font-semibold tracking-tight text-foreground">
+              Çalışma Günlüğü
+            </h4>
             <Badge variant="outline" tone="neutral" className="font-mono text-[10px]">
               {telemetry.events.length}
             </Badge>
@@ -128,16 +130,16 @@ export const SkillTelemetryStrip: React.FC<SkillTelemetryStripProps> = ({
             onClick={() => void handleClear()}
           >
             <Trash2 className="mr-1 size-3" />
-            Clear
+            Temizle
           </Button>
         </div>
 
         <div className="flex max-h-48 min-h-36 flex-1 flex-col overflow-y-auto p-2">
           {telemetry.events.length === 0 ? (
             <div className="flex flex-1 flex-col items-center justify-center px-3 py-6 text-center">
-              <p className="text-xs font-medium text-foreground/80">No skill activity yet</p>
-              <p className="text-muted-foreground mt-1 text-[11px]">
-                Dispatch a skill or trigger one from an agent session to see live events here.
+              <p className="text-muted-foreground text-[11px] leading-relaxed">
+                Henüz canlı kayıt yok — bir sohbette yetenek kullanıldığında veya yönlendirme
+                yaptığında burada görünür.
               </p>
             </div>
           ) : (
@@ -182,15 +184,15 @@ export const SkillTelemetryStrip: React.FC<SkillTelemetryStripProps> = ({
         </div>
       </section>
 
-      {/* 2. Group Load */}
+      {/* 2. Grup Yükü */}
       <section className="bg-muted/30 flex flex-col rounded-xl border border-border">
         <div className="flex items-center justify-between gap-2 border-b border-border/80 px-3 py-2">
           <div className="flex items-center gap-1.5">
             <BarChart3 className="text-muted-foreground size-3.5" />
-            <h4 className="text-xs font-semibold tracking-tight text-foreground">Group Load</h4>
+            <h4 className="text-xs font-semibold tracking-tight text-foreground">Grup Yükü</h4>
           </div>
           <span className="text-muted-foreground font-mono text-[11px]">
-            {telemetry.totalCalls} total
+            {telemetry.totalCalls} çağrı
           </span>
         </div>
 
@@ -219,8 +221,8 @@ export const SkillTelemetryStrip: React.FC<SkillTelemetryStripProps> = ({
                   />
                 </div>
 
-                <span className="text-muted-foreground w-8 shrink-0 text-right font-mono text-[10px]">
-                  {row.calls}
+                <span className="text-muted-foreground w-14 shrink-0 text-right font-mono text-[10px]">
+                  {row.calls} çağrı
                 </span>
               </div>
             );
@@ -228,24 +230,26 @@ export const SkillTelemetryStrip: React.FC<SkillTelemetryStripProps> = ({
         </div>
       </section>
 
-      {/* 3. Dispatch & CLI Quick Copy */}
+      {/* 3. En Çok Kullanılanlar ve Hızlı CLI Kopyalama */}
       <section className="bg-muted/30 flex flex-col rounded-xl border border-border">
         <div className="flex items-center justify-between gap-2 border-b border-border/80 px-3 py-2">
           <div className="flex items-center gap-1.5">
             <Zap className="text-muted-foreground size-3.5" />
-            <h4 className="text-xs font-semibold tracking-tight text-foreground">Dispatch</h4>
+            <h4 className="text-xs font-semibold tracking-tight text-foreground">
+              En Çok Kullanılanlar
+            </h4>
           </div>
           <span className="text-muted-foreground font-mono text-[11px]">
-            Top {topDispatches.length}
+            İlk {topDispatches.length}
           </span>
         </div>
 
         <div className="flex flex-1 flex-col justify-between gap-2 p-2.5">
           {topDispatches.length === 0 ? (
             <div className="flex flex-1 flex-col items-center justify-center px-2 py-4 text-center">
-              <p className="text-xs font-medium text-foreground/80">No dispatches recorded</p>
+              <p className="text-xs font-medium text-foreground/80">Henüz çağrı yok</p>
               <p className="text-muted-foreground mt-1 text-[11px]">
-                Top invoked skills rank here by call volume.
+                En sık kullanılan yetenekler çağrı sayısına göre burada sıralanır.
               </p>
             </div>
           ) : (
@@ -304,12 +308,12 @@ export const SkillTelemetryStrip: React.FC<SkillTelemetryStripProps> = ({
               {copied ? (
                 <>
                   <Check className="mr-1 size-3" />
-                  Copied
+                  Kopyalandı
                 </>
               ) : (
                 <>
                   <Copy className="mr-1 size-3" />
-                  Copy
+                  Kopyala
                 </>
               )}
             </Button>

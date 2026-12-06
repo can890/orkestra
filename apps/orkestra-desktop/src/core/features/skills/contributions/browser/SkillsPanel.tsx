@@ -1,3 +1,13 @@
+import { SkillImportTab } from '@core/features/skills/browser/components/SkillImportTab';
+import { SkillsList } from '@core/features/skills/browser/components/SkillsList';
+import { SkillsStudioTab } from '@core/features/skills/browser/components/SkillsStudioTab';
+import { SkillsToolbar } from '@core/features/skills/browser/components/SkillsToolbar';
+import {
+  useSkills,
+  type SkillSourceFilter,
+} from '@core/features/skills/browser/components/useSkills';
+import { useOpenModal } from '@core/manifests/browser/modal-api';
+import { getHostClient } from '@core/primitives/desktop-host/browser/host-client';
 import { sshConnectionIdOf, type HostRef } from '@orkestra/core/primitives/host/api';
 import type { CatalogSkill } from '@orkestra/core/primitives/skills/api';
 import { EmptyState } from '@orkestra/ui/react/components';
@@ -15,16 +25,6 @@ import {
   X,
 } from 'lucide-react';
 import { useCallback, useMemo, useState } from 'react';
-import { SkillImportTab } from '@core/features/skills/browser/components/SkillImportTab';
-import { SkillsList } from '@core/features/skills/browser/components/SkillsList';
-import { SkillsStudioTab } from '@core/features/skills/browser/components/SkillsStudioTab';
-import { SkillsToolbar } from '@core/features/skills/browser/components/SkillsToolbar';
-import {
-  useSkills,
-  type SkillSourceFilter,
-} from '@core/features/skills/browser/components/useSkills';
-import { useOpenModal } from '@core/manifests/browser/modal-api';
-import { getHostClient } from '@core/primitives/desktop-host/browser/host-client';
 
 type SkillsPanelTab = 'studio' | 'catalog' | 'installed' | 'import';
 
@@ -34,13 +34,13 @@ type SkillsPanelProps = {
 };
 
 const SOURCE_FILTERS: readonly { id: SkillSourceFilter; label: string }[] = [
-  { id: 'all', label: 'All' },
-  { id: 'google', label: 'Google Official' },
-  { id: 'featured', label: 'Featured 20' },
+  { id: 'all', label: 'Tümü' },
+  { id: 'google', label: 'Google Resmi' },
+  { id: 'featured', label: 'Öne Çıkan 20' },
   { id: 'openai', label: 'OpenAI' },
   { id: 'anthropic', label: 'Anthropic' },
   { id: 'skillssh', label: 'Skills.sh' },
-  { id: 'local', label: 'Local' },
+  { id: 'local', label: 'Yerel' },
 ];
 
 export function SkillsPanel({ host, header }: SkillsPanelProps) {
@@ -81,9 +81,9 @@ export function SkillsPanel({ host, header }: SkillsPanelProps) {
       const displayName =
         skills.catalog?.skills.find((skill) => skill.id === skillId)?.displayName ?? skillId;
       const outcome = await openConfirm({
-        title: 'Uninstall skill?',
-        description: `This will uninstall "${displayName}" from all agents. This action cannot be undone.`,
-        confirmLabel: 'Uninstall',
+        title: 'Yetenek kaldırılsın mı?',
+        description: `"${displayName}" yeteneği tüm ajanlardan kaldırılacak. Bu işlem geri alınamaz.`,
+        confirmLabel: 'Kaldır',
       });
       if (!outcome.success) return false;
       return skills.uninstall(skillId);
@@ -153,16 +153,16 @@ export function SkillsPanel({ host, header }: SkillsPanelProps) {
 
   const tabItems: readonly PillTab<SkillsPanelTab>[] = useMemo(
     () => [
-      { value: 'studio', label: 'Studio', icon: <Sparkles className="h-3.5 w-3.5" /> },
-      { value: 'catalog', label: 'Catalog', icon: <LayoutGrid className="h-3.5 w-3.5" /> },
+      { value: 'studio', label: 'Canlı Stüdyo', icon: <Sparkles className="h-3.5 w-3.5" /> },
+      { value: 'catalog', label: 'Katalog', icon: <LayoutGrid className="h-3.5 w-3.5" /> },
       {
         value: 'installed',
-        label: `Installed (${installedCount})`,
+        label: `Kurulu (${installedCount})`,
         icon: <CheckCircle2 className="h-3.5 w-3.5" />,
       },
       {
         value: 'import',
-        label: 'Import (npx skills)',
+        label: 'Depo İçe Aktar',
         icon: <Download className="h-3.5 w-3.5" />,
       },
     ],
@@ -233,11 +233,11 @@ export function SkillsPanel({ host, header }: SkillsPanelProps) {
           items={tabItems}
           value={activeTab}
           onValueChange={setActiveTab}
-          ariaLabel="Skills sections"
+          ariaLabel="Yetenek bölümleri"
         />
         {updateCount > 0 && (
           <Badge tone="warning" variant="soft" className="text-xs">
-            {updateCount} update{updateCount === 1 ? '' : 's'} available
+            {updateCount} güncelleme mevcut
           </Badge>
         )}
       </div>
@@ -284,7 +284,7 @@ export function SkillsPanel({ host, header }: SkillsPanelProps) {
                 variant={skills.categoryFilter === 'all' ? 'primary' : 'ghost'}
                 onClick={() => skills.setCategoryFilter('all')}
               >
-                All Categories
+                Tüm Kategoriler
               </Button>
               {skills.availableCategories.map((category) => (
                 <Button
@@ -304,11 +304,10 @@ export function SkillsPanel({ host, header }: SkillsPanelProps) {
             <div className="border-primary/40 bg-primary/5 flex flex-wrap items-center justify-between gap-2 rounded-lg border px-3 py-2">
               <div className="flex items-center gap-2 text-xs">
                 <Badge tone="info" variant="soft">
-                  {skills.selectedSkillIds.size} selected
+                  {skills.selectedSkillIds.size} seçili
                 </Badge>
                 <span className="text-foreground-muted">
-                  Ready to install across {skills.targetAgents.length} target agent
-                  {skills.targetAgents.length === 1 ? '' : 's'}
+                  {skills.targetAgents.length} hedef ajan için kuruluma hazır
                 </span>
               </div>
               <div className="flex items-center gap-2">
@@ -320,7 +319,7 @@ export function SkillsPanel({ host, header }: SkillsPanelProps) {
                   disabled={skills.isInstallingBatch}
                 >
                   <X className="mr-1 h-3.5 w-3.5" />
-                  Clear
+                  Temizle
                 </Button>
                 <Button
                   type="button"
@@ -335,8 +334,8 @@ export function SkillsPanel({ host, header }: SkillsPanelProps) {
                     <Download className="mr-1.5 h-3.5 w-3.5" />
                   )}
                   {skills.isInstallingBatch
-                    ? 'Installing...'
-                    : `Install Selected (${skills.selectedSkillIds.size})`}
+                    ? 'Kuruluyor...'
+                    : `Seçilenleri Kur (${skills.selectedSkillIds.size})`}
                 </Button>
               </div>
             </div>
@@ -366,14 +365,14 @@ export function SkillsPanel({ host, header }: SkillsPanelProps) {
                 onClick={() => skills.setScope('project')}
               >
                 <FolderGit2 className="mr-1.5 h-3.5 w-3.5" />
-                Project
+                Proje
               </Button>
 
               {skills.scope === 'project' && (
                 <Input
                   value={skills.projectPath}
                   onChange={(e) => skills.setProjectPath(e.target.value)}
-                  placeholder="/path/to/project"
+                  placeholder="/proje/klasor/yolu"
                   className="w-64 font-mono text-xs sm:w-80"
                 />
               )}
@@ -389,15 +388,15 @@ export function SkillsPanel({ host, header }: SkillsPanelProps) {
               <ArrowUpCircle
                 className={`mr-1.5 h-3.5 w-3.5 ${skills.isCheckingUpdates ? 'animate-spin' : ''}`}
               />
-              Check Updates
+              Güncellemeleri Denetle
             </Button>
           </div>
 
           {skills.scope === 'project' ? (
             !skills.projectPath.trim() ? (
               <EmptyState
-                label="Select a project path"
-                description="Enter a project directory path above to inspect and manage project-scoped agent skills."
+                label="Bir proje yolu seç"
+                description="Proje kapsamındaki ajan yeteneklerini görmek ve yönetmek için yukarıya proje klasör yolunu gir."
               />
             ) : skills.isLoadingProjectSkills ? (
               <div className="flex min-h-48 items-center justify-center">
@@ -405,8 +404,8 @@ export function SkillsPanel({ host, header }: SkillsPanelProps) {
               </div>
             ) : filteredProjectSkills.length === 0 ? (
               <EmptyState
-                label="No project skills installed"
-                description="Install skills with Project scope from Catalog or Import to populate this project."
+                label="Kurulu proje yeteneği yok"
+                description="Bu projeye yetenek eklemek için Katalog veya Depo İçe Aktar sekmesinden Proje kapsamında kurulum yap."
               />
             ) : (
               <SkillsList
@@ -418,8 +417,8 @@ export function SkillsPanel({ host, header }: SkillsPanelProps) {
             )
           ) : skills.installedSkills.length === 0 && !skills.isLoading ? (
             <EmptyState
-              label="No installed skills yet"
-              description="Install Google Official, OpenAI, Anthropic, or Skills.sh skills from Studio or Catalog."
+              label="Henüz kurulu yetenek yok"
+              description="Canlı Stüdyo veya Katalog sekmesinden Google Resmi, OpenAI, Anthropic ya da Skills.sh yeteneklerini kurabilirsin."
             />
           ) : (
             <SkillsList skills={skills} onOpenTerminal={handleOpenTerminal} mode="installed-only" />

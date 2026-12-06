@@ -1,7 +1,3 @@
-import { Tooltip } from '@orkestra/ui/react/primitives';
-import { AppWindow, Clock, FolderInput, LayoutGrid, Settings, Workflow } from 'lucide-react';
-import { observer } from 'mobx-react-lite';
-import React from 'react';
 import { automationsViewDef } from '@core/features/automations/contributions/views';
 import { boardViewDef } from '@core/features/board/contributions/views';
 import { desktopAppsViewDef } from '@core/features/desktop-apps/contributions/views';
@@ -13,8 +9,21 @@ import {
   isCurrentView,
   useNavigate,
   useWorkspaceSlots,
+  useWorkspaceViewParams,
 } from '@core/primitives/navigation/browser/navigation-hooks';
 import { cn } from '@core/primitives/styling/browser/cn';
+import { Tooltip } from '@orkestra/ui/react/primitives';
+import {
+  AppWindow,
+  Clock,
+  FolderInput,
+  LayoutGrid,
+  Settings,
+  Sparkles,
+  Workflow,
+} from 'lucide-react';
+import { observer } from 'mobx-react-lite';
+import React from 'react';
 import { SidebarPinnedTaskList } from './pinned-task-list';
 import { ProjectsGroupLabel } from './projects-group-label';
 import { SidebarExternalSessionsSection } from './sidebar-external-sessions';
@@ -39,6 +48,9 @@ import { useSidebarDrop } from './use-sidebar-drop';
 export const LeftSidebar: React.FC = observer(function LeftSidebar() {
   const { navigate } = useNavigate();
   const { currentView } = useWorkspaceSlots();
+  const { params: currentViewParams } = useWorkspaceViewParams();
+  const isSkillsStudioActive =
+    isCurrentView(currentView, 'settings') && currentViewParams.tab === 'skills';
 
   const { isDragOver, onDragOver, onDragEnter, onDragLeave, onDrop } = useSidebarDrop();
 
@@ -79,13 +91,15 @@ export const LeftSidebar: React.FC = observer(function LeftSidebar() {
         </SidebarContent>
         <SidebarUndoNotice />
         <SidebarFooter className="px-1.5 py-2">
-          <SidebarMenu className="grid w-full grid-cols-8 items-center gap-0.5">
+          <SidebarMenu className="grid w-full grid-cols-9 items-center gap-0.5">
             <div className="flex min-w-0 items-center justify-center">
               <Tooltip.Root>
                 <Tooltip.Trigger
                   render={
                     <SidebarMenuButton
-                      isActive={isCurrentView(currentView, 'settings')}
+                      isActive={
+                        isCurrentView(currentView, 'settings') && currentViewParams.tab !== 'skills'
+                      }
                       onClick={() => navigate(settingsViewDef())}
                       aria-label="Ayarlar"
                       className="size-7 shrink-0 justify-center px-0 py-0"
@@ -98,6 +112,24 @@ export const LeftSidebar: React.FC = observer(function LeftSidebar() {
                   Ayarlar
                   <BoundShortcut command="app.settings" variant="keycaps" />
                 </Tooltip.Content>
+              </Tooltip.Root>
+            </div>
+
+            <div className="flex min-w-0 items-center justify-center">
+              <Tooltip.Root>
+                <Tooltip.Trigger
+                  render={
+                    <SidebarMenuButton
+                      isActive={isSkillsStudioActive}
+                      onClick={() => navigate(settingsViewDef({ tab: 'skills' }))}
+                      aria-label="Yetenek Stüdyosu"
+                      className="size-7 shrink-0 justify-center px-0 py-0"
+                    >
+                      <Sparkles className="size-4 shrink-0" />
+                    </SidebarMenuButton>
+                  }
+                />
+                <Tooltip.Content side="top">Yetenek Stüdyosu (Canlı Kontrol Odası)</Tooltip.Content>
               </Tooltip.Root>
             </div>
 

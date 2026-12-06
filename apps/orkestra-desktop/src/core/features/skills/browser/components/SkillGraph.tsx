@@ -231,14 +231,19 @@ export const SkillGraph: React.FC<SkillGraphProps> = ({
   return (
     <div className="bg-muted/20 flex flex-col overflow-hidden rounded-xl border border-border">
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border/80 bg-background/60 px-3.5 py-2">
-        <div className="flex items-center gap-2">
-          <Radio className="size-3.5" style={{ color: hubColor }} />
-          <span className="text-xs font-semibold tracking-tight text-foreground">
-            Interactive Skill Graph
-          </span>
-          <Badge variant="outline" tone="neutral" className="font-mono text-[10px]">
-            {visibleNodeCount} / {skills.length} nodes
-          </Badge>
+        <div className="flex flex-col gap-0.5">
+          <div className="flex items-center gap-2">
+            <Radio className="size-3.5" style={{ color: hubColor }} />
+            <span className="text-xs font-semibold tracking-tight text-foreground">
+              Etkileşimli Yetenek Haritası
+            </span>
+            <Badge variant="outline" tone="neutral" className="font-mono text-[10px]">
+              {visibleNodeCount} / {skills.length} düğüm
+            </Badge>
+          </div>
+          <p className="text-muted-foreground text-[11px]">
+            Düğümlere tıklayarak yeteneği seç, çift tıklayarak kılavuzunu aç.
+          </p>
         </div>
 
         <div className="text-muted-foreground flex flex-wrap items-center gap-3 text-[11px]">
@@ -247,7 +252,14 @@ export const SkillGraph: React.FC<SkillGraphProps> = ({
               className="size-2 rounded-full"
               style={{ backgroundColor: SKILL_GROUP_META.data.color }}
             />
-            Installed
+            Kurulu
+          </span>
+          <span className="inline-flex items-center gap-1.5">
+            <span
+              className="size-2 rounded-full border-2 bg-background"
+              style={{ borderColor: SKILL_GROUP_META.ads.color }}
+            />
+            Öne Çıkan
           </span>
           <span className="inline-flex items-center gap-1.5">
             <span className="relative flex size-2">
@@ -260,7 +272,7 @@ export const SkillGraph: React.FC<SkillGraphProps> = ({
                 style={{ backgroundColor: hubColor }}
               />
             </span>
-            Active / Dispatched
+            Aktif
           </span>
           {activeSkillNode && (
             <Button
@@ -269,7 +281,7 @@ export const SkillGraph: React.FC<SkillGraphProps> = ({
               className="h-6 px-2 text-[11px]"
               onClick={() => onOpenDetail(activeSkillNode.skill)}
             >
-              Details
+              Ayrıntılar
               <ExternalLink className="ml-1 size-3" />
             </Button>
           )}
@@ -281,7 +293,7 @@ export const SkillGraph: React.FC<SkillGraphProps> = ({
           viewBox={`0 0 ${VIEW_WIDTH} ${VIEW_HEIGHT}`}
           className="h-auto w-full select-none"
           role="img"
-          aria-label="Radial cluster skill graph"
+          aria-label="Etkileşimli yetenek haritası"
         >
           <defs>
             <pattern id="skill-graph-dot-grid" width="20" height="20" patternUnits="userSpaceOnUse">
@@ -491,8 +503,8 @@ export const SkillGraph: React.FC<SkillGraphProps> = ({
                   >
                     <title>
                       {`${node.skill.displayName} (${cluster.label})${
-                        node.skill.installed ? ' • Installed' : ''
-                      }${node.calls > 0 ? ` • ${node.calls} calls` : ''} — Double-click for details`}
+                        node.skill.installed ? ' • Kurulu' : ''
+                      }${node.calls > 0 ? ` • ${node.calls} çağrı` : ''} — Kılavuz için çift tıkla`}
                     </title>
 
                     {/* Selection / hover halo */}
@@ -525,15 +537,31 @@ export const SkillGraph: React.FC<SkillGraphProps> = ({
                     {/* Node circle */}
                     <circle
                       r={nodeRadius}
-                      className={node.skill.installed ? undefined : 'fill-background stroke-border'}
+                      className={
+                        node.skill.installed
+                          ? undefined
+                          : node.skill.featured
+                            ? 'fill-background'
+                            : 'fill-background stroke-border'
+                      }
                       fill={node.skill.installed ? node.color : undefined}
                       fillOpacity={node.skill.installed ? 0.18 : 1}
                       stroke={
                         isSelected || isHovered || node.isCalled || node.skill.installed
                           ? node.color
-                          : undefined
+                          : node.skill.featured
+                            ? SKILL_GROUP_META.ads.color
+                            : undefined
                       }
-                      strokeWidth={isSelected || isHovered ? 2.2 : node.isCalled ? 1.8 : 1.25}
+                      strokeWidth={
+                        isSelected || isHovered
+                          ? 2.2
+                          : node.isCalled
+                            ? 1.8
+                            : node.skill.featured && !node.skill.installed
+                              ? 1.5
+                              : 1.25
+                      }
                     />
 
                     {/* Inner filled core for installed skills */}
@@ -600,33 +628,24 @@ export const SkillGraph: React.FC<SkillGraphProps> = ({
             <circle r={26} fill={hubColor} opacity="0.1" />
 
             <text
-              y={-3}
+              y={-1}
               textAnchor="middle"
-              fontSize="9.5"
+              fontSize="8.5"
               fontWeight="700"
-              letterSpacing="0.06em"
+              letterSpacing="0.05em"
               className="fill-foreground font-mono"
             >
-              SOVRA
+              SOVRA HUB
             </text>
             <text
-              y={8}
-              textAnchor="middle"
-              fontSize="7.2"
-              fontWeight="600"
-              letterSpacing="0.08em"
-              fill={hubColor}
-              className="font-mono"
-            >
-              AGENT HUB
-            </text>
-            <text
-              y={18}
+              y={11}
               textAnchor="middle"
               fontSize="7"
-              className="fill-muted-foreground font-mono"
+              fontWeight="600"
+              fill={telemetry.totalCalls > 0 ? hubColor : undefined}
+              className={telemetry.totalCalls > 0 ? 'font-mono' : 'fill-muted-foreground font-mono'}
             >
-              {telemetry.totalCalls > 0 ? `${telemetry.totalCalls} calls` : 'READY'}
+              {telemetry.totalCalls > 0 ? `${telemetry.totalCalls} çağrı` : 'HAZIR'}
             </text>
           </g>
         </svg>

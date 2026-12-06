@@ -53,6 +53,8 @@ export const pluginPacksContract = defineContract({
       digest: z.string(),
       /** MCP sunucularının yazılacağı agent kimlikleri. */
       providers: z.array(z.string()),
+      /** Mevcut skill/MCP/kural çakışmalarında izlenecek strateji (varsayılan: abort). */
+      conflictStrategy: z.enum(['abort', 'skip', 'overwrite']).optional(),
     }),
     data: installedPluginSummarySchema,
     error: pluginPacksErrorSchema,

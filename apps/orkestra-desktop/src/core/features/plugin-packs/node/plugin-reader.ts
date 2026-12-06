@@ -660,7 +660,8 @@ async function readMcp(
     }
   }
 
-  const substitute = (value: string) => value.split('${CLAUDE_PLUGIN_ROOT}').join(rootReal);
+  const substitute = (value: string) =>
+    value.split('${CLAUDE_PLUGIN_ROOT}').join(rootReal).split('${PLUGIN_ROOT}').join(rootReal);
   const out: PlanMcpServer[] = [];
   const seen = new Set<string>();
   for (const source of sources) {
@@ -676,11 +677,14 @@ async function readMcp(
         continue;
       }
       const name = `${sanitizeName(plugin)}-${sanitizeName(sourceName)}`.slice(0, 64);
-      if (seen.has(name) || out.length >= MAX_MCP_SERVERS) {
+      // Aynı eklenti içinde .mcp.json ve mcp.json gibi birden fazla manifest aynı sunucuyu
+      // tanımlayabilir; ilk geçerli tanımı koruyup tekrarları sessizce atla.
+      if (seen.has(name)) continue;
+      if (out.length >= MAX_MCP_SERVERS) {
         unsupported.push({
           kind: 'mcp',
           label: sourceName,
-          detail: 'Tekrar eden ad ya da sınır aşıldı.',
+          detail: `En fazla ${MAX_MCP_SERVERS} MCP sunucusu desteklenir.`,
         });
         continue;
       }
