@@ -123,7 +123,7 @@ export const projectsWireContract = defineContract({
     output: z.custom<CreateProjectResult>(),
   }),
   ensureFreeChatProject: procedure({
-    input: z.void(),
+    input: projectHostParamsSchema.optional(),
     output: z.custom<CreateProjectResult>(),
   }),
   inspectProjectPath: procedure({

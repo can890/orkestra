@@ -6,7 +6,7 @@ import type { TaskStore } from '@core/features/tasks/api/browser/stores/task-sto
 import { taskManagerStoreToken } from '@core/features/tasks/contributions/browser/project-store-tokens';
 import type { WorkbenchSidebarState } from '@core/features/workbench/contributions/mementos';
 import type { MementoHandle } from '@core/primitives/mementos/browser';
-import { FREE_CHAT_PROJECT_ID } from '@core/primitives/projects/api';
+import { FREE_CHAT_PROJECT_ID, freeChatProjectIdForHost } from '@core/primitives/projects/api';
 import { SidebarStore, taskMatchesFilter } from './sidebar-store';
 
 type SidebarProjectManager = ConstructorParameters<typeof SidebarStore>[0];
@@ -272,6 +272,42 @@ describe('SidebarStore project ordering', () => {
       { projectId: FREE_CHAT_PROJECT_ID, taskId: 'free-2' },
       { projectId: FREE_CHAT_PROJECT_ID, taskId: 'free-1' },
     ]);
+    expect(store.isEmpty).toBe(false);
+  });
+
+  it('yerel ve uzak SSH serbest sohbet projelerini birlikte freeChatEntries altında listeler ve Projelerden gizler', () => {
+    const huaweiFreeProjectId = freeChatProjectIdForHost({
+      type: 'ssh',
+      connectionId: 'huawei-1',
+    });
+    const manager = projectManagerWithTasks([
+      {
+        id: 'project-1',
+        createdAt: '2026-01-01T00:00:00.000Z',
+        taskIds: ['repo-task'],
+      },
+      {
+        id: FREE_CHAT_PROJECT_ID,
+        createdAt: '2026-01-02T00:00:00.000Z',
+        taskIds: ['mac-chat'],
+      },
+      {
+        id: huaweiFreeProjectId,
+        createdAt: '2026-01-03T00:00:00.000Z',
+        taskIds: ['huawei-chat'],
+      },
+    ]);
+
+    const store = new SidebarStore(manager);
+
+    expect(store.orderedProjects.map((p) => p.id)).toEqual(['project-1']);
+    expect(store.freeChatEntries).toEqual(
+      expect.arrayContaining([
+        { projectId: FREE_CHAT_PROJECT_ID, taskId: 'mac-chat' },
+        { projectId: huaweiFreeProjectId, taskId: 'huawei-chat' },
+      ])
+    );
+    expect(store.freeChatEntries).toHaveLength(2);
     expect(store.isEmpty).toBe(false);
   });
 });

@@ -1,5 +1,5 @@
 import { Tooltip } from '@orkestra/ui/react/primitives';
-import { FolderGit2, GitBranch, Laptop } from 'lucide-react';
+import { FolderGit2, GitBranch, Laptop, Server } from 'lucide-react';
 import { observer } from 'mobx-react-lite';
 import { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
@@ -15,6 +15,7 @@ import {
   useTaskViewSwitchAction,
 } from '@core/features/conversations/api/browser/conversation-view-switch';
 import { conversationRegistry } from '@core/features/conversations/api/browser/stores/conversation-registry';
+import { getMachinesStore } from '@core/features/machines/contributions/app-stores';
 import {
   getProjectStore,
   projectDisplayName,
@@ -58,7 +59,7 @@ import {
   useWorkspaceSlots,
 } from '@core/primitives/navigation/browser/navigation-hooks';
 import { getNavigation } from '@core/primitives/navigation/browser/navigation-selectors';
-import { isFreeChatProjectId } from '@core/primitives/projects/api';
+import { freeChatSshConnectionId, isFreeChatProjectId } from '@core/primitives/projects/api';
 import { queryClient } from '@core/primitives/query/browser/query-client';
 import { cn } from '@core/primitives/styling/browser/cn';
 import { selectCurrentPr } from '@root/src/core/services/pull-requests/api';
@@ -114,6 +115,18 @@ function formatSnoozeTarget(untilMs: number): string {
     target.getMonth() === now.getMonth() &&
     target.getDate() === now.getDate();
   return sameDay ? snoozeTimeOnlyFormatter.format(target) : snoozeUntilFormatter.format(target);
+}
+
+function resolveSshMachineName(connectionId: string | null | undefined): string | null {
+  if (!connectionId) return null;
+  try {
+    return (
+      getMachinesStore().connections.find((entry) => entry.id === connectionId)?.name ??
+      'Uzak SSH Makinesi'
+    );
+  } catch {
+    return 'Uzak SSH Makinesi';
+  }
 }
 
 export const SidebarTaskItem = observer(function SidebarTaskItem({
@@ -405,6 +418,8 @@ export const SidebarTaskItem = observer(function SidebarTaskItem({
   });
 
   const projectLabel = isFreeChat ? 'Sohbetler' : projectDisplayName(getProjectStore(projectId));
+  const sshConnectionId = workspaceStore?.sshConnectionId ?? freeChatSshConnectionId(projectId);
+  const sshMachineName = resolveSshMachineName(sshConnectionId);
   const linesAdded = git?.totalLinesAdded ?? 0;
   const linesDeleted = git?.totalLinesDeleted ?? 0;
   const convManager = conversationRegistry.get(taskId);
@@ -485,6 +500,14 @@ export const SidebarTaskItem = observer(function SidebarTaskItem({
                 </span>
               </SidebarMenuAction>
               <div className="flex shrink-0 items-center justify-end gap-1.5 empty:hidden">
+                {isFreeChat && sshMachineName ? (
+                  <span
+                    title={sshMachineName}
+                    className="max-w-[72px] shrink-0 truncate rounded bg-white/[0.06] px-1.5 py-px text-[10px] font-medium text-foreground-muted"
+                  >
+                    {sshMachineName}
+                  </span>
+                ) : null}
                 <TaskProviderIcons task={task} maxIcons={2} />
                 {showPrStatus && !isFreeChat && <RenderPrBadge task={task} />}
                 <TaskSidebarTrailingSlot task={task} showTimestamp={showTimestamps} />
@@ -524,8 +547,12 @@ export const SidebarTaskItem = observer(function SidebarTaskItem({
                 </span>
               ) : null}
               <span className="flex items-center gap-1.5">
-                <Laptop className="size-3 shrink-0 text-foreground-passive" />
-                <span>{workspaceStore?.sshConnectionId ? 'Uzak SSH Makinesi' : 'Yerel Mac'}</span>
+                {sshConnectionId ? (
+                  <Server className="size-3 shrink-0 text-foreground-passive" />
+                ) : (
+                  <Laptop className="size-3 shrink-0 text-foreground-passive" />
+                )}
+                <span>{sshMachineName ?? 'Yerel Mac'}</span>
               </span>
             </div>
           </div>

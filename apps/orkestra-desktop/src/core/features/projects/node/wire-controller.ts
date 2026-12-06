@@ -57,7 +57,7 @@ export function createProjectsWireController(
   return {
     impl: {
       createProject: (input) => projectOperations.createProject(input),
-      ensureFreeChatProject: () => projectOperations.ensureFreeChatProject(),
+      ensureFreeChatProject: (input) => projectOperations.ensureFreeChatProject(input),
       inspectProjectPath: (input) => projectOperations.inspectProjectPath(input),
       initializeRepository: ({ projectId }) => projectOperations.initializeRepository(projectId),
       resolveRepositoryDestination: (input) =>

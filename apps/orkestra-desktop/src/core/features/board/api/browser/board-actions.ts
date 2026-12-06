@@ -42,6 +42,16 @@ function currentDropView(): SidebarDropView {
 }
 
 /**
+ * Ana alana yeni bir sohbet bırakılarak Panoya eklenebilir mi?
+ * Tek sohbet görünümündeyken her zaman 2'li Pano açılır; diğer görünümlerde
+ * Panoda en fazla 6 sohbet sınırı kontrol edilir.
+ */
+export function canDropNewTaskOnMainArea(): boolean {
+  if (currentDropView().kind === 'task') return true;
+  return getBoardStore().tiles.length < MAX_BOARD_TILES;
+}
+
+/**
  * Applies a task dropped from the sidebar onto the main area: the task is placed according
  * to `dropTarget` (`left | right` = yan yana, `top | bottom` = alt alta).
  */

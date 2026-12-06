@@ -10,7 +10,7 @@ import type {
 } from '@core/features/tasks/api/wire-contract';
 import type { WorkspacePlacementResolver } from '@core/features/workspaces/api/node/placement/workspace-placement-resolver';
 import {
-  FREE_CHAT_PROJECT_ID,
+  isFreeChatProjectId,
   type CreateProjectParams,
   type CreateProjectResult,
   type Project,
@@ -183,7 +183,7 @@ export function createProjectChatActions(deps: ProjectChatActionsDeps): ProjectC
       targetPath = dest.data;
     }
 
-    if (existingProject && existingProject.id !== FREE_CHAT_PROJECT_ID) {
+    if (existingProject && !isFreeChatProjectId(existingProject.id)) {
       return ok({ project: existingProject, created: false });
     }
 
@@ -198,7 +198,7 @@ export function createProjectChatActions(deps: ProjectChatActionsDeps): ProjectC
     if (!created.success) {
       // Yol zaten başka bir projeye bağlıysa (yarış durumu), o projeyi döndür.
       const fallback = await deps.getProjectByPath(LOCAL_HOST_REF, targetPath);
-      if (fallback && fallback.id !== FREE_CHAT_PROJECT_ID) {
+      if (fallback && !isFreeChatProjectId(fallback.id)) {
         return ok({ project: fallback, created: false });
       }
       const errMessage =
@@ -257,13 +257,13 @@ export function createProjectChatActions(deps: ProjectChatActionsDeps): ProjectC
           const wanted = normalizePathForCompare(expanded);
           target = all.find(
             (project) =>
-              project.id !== FREE_CHAT_PROJECT_ID &&
+              !isFreeChatProjectId(project.id) &&
               normalizePathForCompare(project.path) === wanted
           );
         }
       } else if (input.projectName?.trim()) {
         const wanted = input.projectName.trim().toLocaleLowerCase('tr-TR');
-        const all = (await deps.getProjects()).filter((p) => p.id !== FREE_CHAT_PROJECT_ID);
+        const all = (await deps.getProjects()).filter((p) => !isFreeChatProjectId(p.id));
         target =
           all.find((p) => p.name.trim().toLocaleLowerCase('tr-TR') === wanted) ??
           all.find((p) => basename(p.path).toLocaleLowerCase('tr-TR') === wanted);
@@ -271,9 +271,9 @@ export function createProjectChatActions(deps: ProjectChatActionsDeps): ProjectC
         return err('Provide project_id, project_name, or project_path.');
       }
 
-      if (!target || target.id === FREE_CHAT_PROJECT_ID) {
+      if (!target || isFreeChatProjectId(target.id)) {
         const available = (await deps.getProjects())
-          .filter((p) => p.id !== FREE_CHAT_PROJECT_ID)
+          .filter((p) => !isFreeChatProjectId(p.id))
           .map((p) => p.name);
         const hint =
           available.length > 0

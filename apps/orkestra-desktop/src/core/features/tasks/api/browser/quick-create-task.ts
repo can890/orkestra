@@ -1,6 +1,11 @@
 import type { GitBranchRef } from '@orkestra/core/runtimes/git/api';
 import { toast } from '@orkestra/ui/react/primitives';
-import { openCreatedTask } from '@core/features/board/api/browser/board-actions';
+import type { BoardDropTarget } from '@core/features/board/api/board-layout';
+import {
+  canDropNewTaskOnMainArea,
+  dropTaskOnMainArea,
+  openCreatedTask,
+} from '@core/features/board/api/browser/board-actions';
 import { getConversationsClient } from '@core/features/conversations/api/browser/client';
 import { getConversationsForTask } from '@core/features/conversations/api/browser/conversation-selectors';
 import { nextDefaultConversationTitle } from '@core/features/conversations/api/browser/conversation-title-utils';
@@ -200,10 +205,20 @@ async function readCheckoutHeadWithTimeout(workspaceId: string, timeoutMs = 1500
 export async function quickCreateTask(params: {
   projectId: string;
   navigate: NavigateFnTyped;
+  /** False olduğunda mevcut boş "Yeni sohbet" yerine her zaman yeni sohbet oluşturur. */
+  reuseEmpty?: boolean;
+  /** Verildiğinde yeni oluşturulan sohbeti doğrudan Panoya bu kenar/hedef konumuna bırakır. */
+  dropTarget?: BoardDropTarget;
 }): Promise<{ taskId: string } | null> {
-  const { projectId, navigate } = params;
+  const { projectId, navigate, dropTarget } = params;
+  const reuseEmpty = params.reuseEmpty ?? !dropTarget;
   if (inFlightProjects.has(projectId)) return null;
   if (taskHostActionAvailability(projectId).kind !== 'enabled') return null;
+
+  if (dropTarget && !canDropNewTaskOnMainArea()) {
+    toast('Pano dolu (en fazla 6 sohbet)');
+    return null;
+  }
 
   const taskManager = getTaskManagerStore(projectId);
   const projectContext = asAvailableProject(getProjectStore(projectId));
@@ -212,10 +227,13 @@ export async function quickCreateTask(params: {
   inFlightProjects.add(projectId);
   try {
     // Henüz mesaj gönderilmemiş boş bir "Yeni sohbet" varsa gereksiz worktree açma, ona geç.
-    const placeholderStores = Array.from(taskManager.tasks.values()).filter((task) => {
-      const data = task.data;
-      return !('archivedAt' in data && data.archivedAt) && isPlaceholderQuickTaskName(data.name);
-    });
+    // Panoya sürükleyerek yeni sohbet istendiğinde (`reuseEmpty === false`) daima taze sohbet açılır.
+    const placeholderStores = reuseEmpty
+      ? Array.from(taskManager.tasks.values()).filter((task) => {
+          const data = task.data;
+          return !('archivedAt' in data && data.archivedAt) && isPlaceholderQuickTaskName(data.name);
+        })
+      : [];
     if (placeholderStores.length > 0) {
       let conversationsClient: Awaited<ReturnType<typeof getConversationsClient>> | null = null;
       const candidates: QuickTaskCandidate[] = [];
@@ -391,8 +409,13 @@ export async function quickCreateTask(params: {
     };
     const createdPromise = createWithFallback();
 
-    // Pano açıksa yeni sohbet Panodan çıkmadan dengeli biçimde yerleşir (ör. 3 → 2×2 ızgara).
-    openCreatedTask({ projectId, taskId }, navigate);
+    // Panoya sürükleyip bırakıldıysa tam bırakılan konuma yerleştir; aksi halde normal açılış kuralını uygula.
+    if (dropTarget) {
+      dropTaskOnMainArea({ projectId, taskId }, dropTarget);
+    } else {
+      // Pano açıksa yeni sohbet Panodan çıkmadan dengeli biçimde yerleşir (ör. 3 → 2×2 ızgara).
+      openCreatedTask({ projectId, taskId }, navigate);
+    }
 
     if (initialConversation) {
       recordLastUsedAgent({

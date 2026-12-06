@@ -534,19 +534,20 @@ export class SidebarStore {
   }
 
   /**
-   * Serbest sohbetler ("Sohbetler" dahili projesi altındaki arşivlenmemiş, sabitlenmemiş
-   * konuşmalar). Sıra `free-chat-order.ts` kuralını izler: elle yerleştirilmemiş (yeni) sohbetler
-   * en yeni üstte, ardından kullanıcının kalıcı elle sırası. Filtre/arama aynı sırayı daraltır.
+   * Serbest sohbetler ("Sohbetler" dahili projeleri — yerel Mac ve uzak SSH makineleri — altındaki
+   * arşivlenmemiş, sabitlenmemiş konuşmalar). Sıra `free-chat-order.ts` kuralını izler: elle
+   * yerleştirilmemiş (yeni) sohbetler en yeni üstte, ardından kullanıcının kalıcı elle sırası.
+   * Filtre/arama aynı sırayı daraltır.
    */
   get freeChatEntries(): { projectId: string; taskId: string }[] {
     const hasFilter = this.hasActiveFilter;
     return this.orderedFreeChatTasks
       .filter(
-        (task) =>
+        ({ task }) =>
           !this.isSnoozed(task.data.id) &&
           (!hasFilter || taskMatchesFilter(task, this.searchQuery, this.statusFilter))
       )
-      .map((t) => ({ projectId: FREE_CHAT_PROJECT_ID, taskId: t.data.id }));
+      .map(({ projectId, task }) => ({ projectId, taskId: task.data.id }));
   }
 
   /** Arama veya durum filtresi etkin mi? Etkinken "Sohbetler" elle sıralanamaz. */
@@ -596,24 +597,28 @@ export class SidebarStore {
   }
 
   private get freeChatOrderIds(): string[] {
-    return this.orderedFreeChatTasks.map((task) => task.data.id);
+    return this.orderedFreeChatTasks.map(({ task }) => task.data.id);
   }
 
-  private get orderedFreeChatTasks(): TaskStore[] {
-    const project = this.projectManager.projects.get(FREE_CHAT_PROJECT_ID);
-    if (!project) return [];
-    const context = asAvailableProject(project);
-    if (!context) return [];
-    const tasks = Array.from(context.get(taskManagerStoreToken).tasks.values()).filter(
-      (task) => isVisibleRegularTask(task) && !task.data.isPinned
-    );
-    const items = tasks.map((task) => ({
-      id: task.data.id,
-      createdAt: getSortInstant(task, 'created'),
-      task,
-    }));
+  private get orderedFreeChatTasks(): { projectId: string; task: TaskStore }[] {
+    const items: { id: string; createdAt: string | undefined; projectId: string; task: TaskStore }[] =
+      [];
+    for (const project of this.projectManager.projects.values()) {
+      if (!isFreeChatProjectId(project.id)) continue;
+      const context = asAvailableProject(project);
+      if (!context) continue;
+      for (const task of context.get(taskManagerStoreToken).tasks.values()) {
+        if (!isVisibleRegularTask(task) || task.data.isPinned) continue;
+        items.push({
+          id: task.data.id,
+          createdAt: getSortInstant(task, 'created'),
+          projectId: project.id,
+          task,
+        });
+      }
+    }
     return orderFreeChats(items, this.taskOrderByProject[FREE_CHAT_PROJECT_ID]).map(
-      (item) => item.task
+      ({ projectId, task }) => ({ projectId, task })
     );
   }
 
@@ -655,11 +660,13 @@ export class SidebarStore {
 
   get isEmpty(): boolean {
     if (this.orderedProjects.length > 0) return false;
-    const freeProject = this.projectManager.projects.get(FREE_CHAT_PROJECT_ID);
-    const context = freeProject ? asAvailableProject(freeProject) : undefined;
-    if (!context) return true;
-    for (const task of context.get(taskManagerStoreToken).tasks.values()) {
-      if (isVisibleRegularTask(task) || isArchivedRegularTask(task)) return false;
+    for (const project of this.projectManager.projects.values()) {
+      if (!isFreeChatProjectId(project.id)) continue;
+      const context = asAvailableProject(project);
+      if (!context) continue;
+      for (const task of context.get(taskManagerStoreToken).tasks.values()) {
+        if (isVisibleRegularTask(task) || isArchivedRegularTask(task)) return false;
+      }
     }
     return true;
   }

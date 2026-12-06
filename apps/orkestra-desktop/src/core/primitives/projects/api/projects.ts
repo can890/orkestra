@@ -128,9 +128,34 @@ export type ProjectRemoteState = {
   selectedRemoteUrl: string | null;
 };
 
-/** Proje seçilmeden açılan serbest sohbetlerin bağlandığı dahili proje kimliği. */
+/** Proje seçilmeden açılan serbest sohbetlerin bağlandığı dahili proje kimliği (yerel Mac). */
 export const FREE_CHAT_PROJECT_ID = '__orkestra_free_chats__' as const;
 
+/** Uzak SSH makinelerindeki serbest sohbetlerin bağlandığı dahili proje kimliği öneki. */
+export const SSH_FREE_CHAT_PROJECT_PREFIX = '__orkestra_free_chats__ssh__' as const;
+
+export type FreeChatHostTarget =
+  | { type: 'local' }
+  | { type: 'ssh'; connectionId: string };
+
+export function freeChatProjectIdForHost(host?: FreeChatHostTarget): string {
+  if (host?.type === 'ssh') {
+    return `${SSH_FREE_CHAT_PROJECT_PREFIX}${host.connectionId}`;
+  }
+  return FREE_CHAT_PROJECT_ID;
+}
+
+export function freeChatSshConnectionId(projectId: string | null | undefined): string | null {
+  if (!projectId || !projectId.startsWith(SSH_FREE_CHAT_PROJECT_PREFIX)) return null;
+  const connectionId = projectId.slice(SSH_FREE_CHAT_PROJECT_PREFIX.length);
+  return connectionId.length > 0 ? connectionId : null;
+}
+
 export function isFreeChatProjectId(projectId: string | null | undefined): boolean {
-  return projectId === FREE_CHAT_PROJECT_ID;
+  return Boolean(
+    projectId &&
+      (projectId === FREE_CHAT_PROJECT_ID ||
+        (projectId.startsWith(SSH_FREE_CHAT_PROJECT_PREFIX) &&
+          projectId.length > SSH_FREE_CHAT_PROJECT_PREFIX.length))
+  );
 }

@@ -26,6 +26,7 @@ import {
 import { observer } from 'mobx-react-lite';
 import { useState } from 'react';
 import { browserRightPanelStore } from '@core/features/browser/api/browser/browser-right-panel-store';
+import { getMachinesStore } from '@core/features/machines/contributions/app-stores';
 import { ConnectionStatusDot } from '@core/features/machines/contributions/browser/connection-status-dot';
 import {
   asAvailableProject,
@@ -55,7 +56,7 @@ import { formatDiffLineCount } from '@core/primitives/formatting/browser/format-
 import { BoundShortcut } from '@core/primitives/keybindings/browser/shortcut';
 import { linkedIssueDisplayIdentifier, type LinkedIssue } from '@core/primitives/linked-issues/api';
 import { useNavigate } from '@core/primitives/navigation/browser/navigation-hooks';
-import { isFreeChatProjectId } from '@core/primitives/projects/api';
+import { freeChatSshConnectionId, isFreeChatProjectId } from '@core/primitives/projects/api';
 import { cn } from '@core/primitives/styling/browser/cn';
 import { ActivityBadge } from './components/activity-badge';
 import { AutomationRunPill } from './components/automation-run-pill';
@@ -156,6 +157,21 @@ const ActiveTaskTitlebar = observer(function ActiveTaskTitlebar({
 
   const isRemoteProject = projectContext?.project.type === 'ssh';
   const isFreeChat = isFreeChatProjectId(projectId);
+  const remoteConnectionId =
+    projectContext?.project.type === 'ssh'
+      ? projectContext.project.connectionId
+      : freeChatSshConnectionId(projectId);
+  const freeChatMachineName = (() => {
+    if (!isFreeChat || !remoteConnectionId) return null;
+    try {
+      return (
+        getMachinesStore().connections.find((entry) => entry.id === remoteConnectionId)?.name ??
+        'Uzak SSH'
+      );
+    } catch {
+      return 'Uzak SSH';
+    }
+  })();
   return (
     <Titlebar
       leftSlot={
@@ -166,6 +182,12 @@ const ActiveTaskTitlebar = observer(function ActiveTaskTitlebar({
                 <MessageSquare className="size-3.5" />
                 Sohbetler
               </span>
+              {freeChatMachineName ? (
+                <span className="flex items-center gap-1.5 rounded bg-white/[0.06] px-1.5 py-0.5 text-[11px] font-medium text-foreground-muted">
+                  <ConnectionStatusDot state={workspace.connectionState} />
+                  <span>{freeChatMachineName}</span>
+                </span>
+              ) : null}
               <span className="text-sm text-foreground-passive">/</span>
               <span className="max-w-64 truncate text-sm text-foreground-muted">
                 {taskDisplayName(taskStore)}

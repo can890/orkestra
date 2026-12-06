@@ -1,52 +1,137 @@
 import { SortableContext, useSortable, verticalListSortingStrategy } from '@dnd-kit/sortable';
 import { CSS } from '@dnd-kit/utilities';
-import { toast } from '@orkestra/ui/react/primitives';
+import { Popover, toast } from '@orkestra/ui/react/primitives';
 import {
   ChevronDown,
   ChevronRight,
   ChevronUp,
+  Laptop,
   Loader2,
   MessageSquare,
   MessageSquarePlus,
+  Server,
+  Settings2,
 } from 'lucide-react';
 import { observer } from 'mobx-react-lite';
 import { useState } from 'react';
 import { openCreatedTask } from '@core/features/board/api/browser/board-actions';
 import { nextDefaultConversationTitle } from '@core/features/conversations/api/browser/conversation-title-utils';
 import { resolveQuickConversationAgent } from '@core/features/conversations/api/browser/quick-conversation';
+import { getMachinesStore } from '@core/features/machines/contributions/app-stores';
+import { ConnectionStatusDot } from '@core/features/machines/contributions/browser/connection-status-dot';
 import { getProjectManagerStore } from '@core/features/projects/api/browser/stores/project-selectors';
+import { settingsViewDef } from '@core/features/settings/contributions/views';
 import { getTaskManagerStore } from '@core/features/tasks/api/browser/task-state/task-selectors';
 import { getSidebarStore } from '@core/features/workbench/contributions/browser/app-stores';
 import { log } from '@core/primitives/logging/browser/logger';
 import { useNavigate } from '@core/primitives/navigation/browser/navigation-hooks';
 import { FREE_CHAT_PROJECT_ID } from '@core/primitives/projects/api';
+import type { ConnectionState, SshConfig } from '@core/primitives/ssh/api';
 import { toTaskDndId } from './sidebar-dnd-ids';
 import { SidebarGroup, SidebarMenu, SidebarMenuButton } from './sidebar-primitives';
 import { PROJECT_INITIAL_VISIBLE_TASKS } from './sidebar-store';
 import { SidebarTaskItem } from './task-item';
 
+type SshMachineOption = SshConfig & { id: string };
+
+type FreeChatStartTarget =
+  | { type: 'local'; label: string }
+  | { type: 'ssh'; connectionId: string; label: string };
+
+function getLocalMachineLabel(): string {
+  if (typeof navigator !== 'undefined' && /mac/i.test(navigator.platform || navigator.userAgent)) {
+    return 'Mac';
+  }
+  return 'Yerel Bilgisayar';
+}
+
+function readConfiguredSshMachines(): SshMachineOption[] {
+  try {
+    return getMachinesStore().connections.filter(
+      (connection): connection is SshMachineOption =>
+        typeof connection.id === 'string' && connection.id.length > 0
+    );
+  } catch {
+    return [];
+  }
+}
+
+function readSshMachineState(connectionId: string): ConnectionState {
+  try {
+    return getMachinesStore().stateFor(connectionId);
+  } catch {
+    return 'disconnected';
+  }
+}
+
+function sshStatusLabel(state: ConnectionState): string {
+  switch (state) {
+    case 'connected':
+      return 'Bağlı';
+    case 'connecting':
+    case 'reconnecting':
+      return 'Bağlanıyor…';
+    default:
+      return 'Bağlan';
+  }
+}
+
 /**
  * Herhangi bir proje veya git deposu seçmeden doğrudan yeni sohbet başlatmaya yarayan üst buton.
+ * Kayıtlı SSH makineleri varsa (ör. Huawei veya diğer SSH sunucuları) önce çalışma makinesini sorar.
  */
 export const SidebarNewChatButton = observer(function SidebarNewChatButton() {
   const { navigate } = useNavigate();
   const [creating, setCreating] = useState(false);
+  const [creatingLabel, setCreatingLabel] = useState<string | null>(null);
+  const [pickerOpen, setPickerOpen] = useState(false);
 
-  const handleStartFreeChat = async () => {
+  const localLabel = getLocalMachineLabel();
+  const sshMachines = readConfiguredSshMachines();
+  const sortedSshMachines = [...sshMachines].sort((a, b) => {
+    const aConnected = readSshMachineState(a.id) === 'connected' ? 0 : 1;
+    const bConnected = readSshMachineState(b.id) === 'connected' ? 0 : 1;
+    return aConnected - bConnected;
+  });
+
+  const handleStartFreeChat = async (target: FreeChatStartTarget) => {
     if (creating) return;
+    setPickerOpen(false);
     setCreating(true);
+    setCreatingLabel(target.type === 'ssh' ? target.label : null);
     try {
-      const [project, agent] = await Promise.all([
-        getProjectManagerStore().ensureFreeChatProject(),
-        resolveQuickConversationAgent(),
-      ]);
-      if (!project || !project.repositoryWorkspaceId) {
-        toast.error('Sohbet ortamı hazırlanamadı.');
-        return;
+      const projectManager = getProjectManagerStore();
+      let project;
+      let agent;
+      if (target.type === 'ssh') {
+        // SSH makinesinde önce bağlantıyı ve uzak sohbet alanını hazırla, ardından o makinedeki ajanı seç.
+        project = await projectManager.ensureFreeChatProject({
+          type: 'ssh',
+          connectionId: target.connectionId,
+        });
+        if (!project || !project.repositoryWorkspaceId) {
+          toast.error(`${target.label} üzerinde sohbet ortamı hazırlanamadı.`);
+          return;
+        }
+        agent = await resolveQuickConversationAgent(target.connectionId);
+      } else {
+        [project, agent] = await Promise.all([
+          projectManager.ensureFreeChatProject({ type: 'local' }),
+          resolveQuickConversationAgent(),
+        ]);
+        if (!project || !project.repositoryWorkspaceId) {
+          toast.error('Sohbet ortamı hazırlanamadı.');
+          return;
+        }
       }
+
       const taskManager = getTaskManagerStore(project.id);
       if (!taskManager) {
-        toast.error('Sohbet yöneticisi hazır değil.');
+        toast.error(
+          target.type === 'ssh'
+            ? `${target.label} sohbet yöneticisi hazır değil.`
+            : 'Sohbet yöneticisi hazır değil.'
+        );
         return;
       }
 
@@ -75,37 +160,166 @@ export const SidebarNewChatButton = observer(function SidebarNewChatButton() {
       openCreatedTask({ projectId: project.id, taskId }, navigate);
       void createdPromise.catch((error: unknown) => {
         log.error('Serbest sohbet başlatılamadı', error);
-        toast.error('Sohbet başlatılamadı', {
-          description: error instanceof Error ? error.message : String(error),
-        });
+        toast.error(
+          target.type === 'ssh'
+            ? `${target.label} üzerinde sohbet başlatılamadı`
+            : 'Sohbet başlatılamadı',
+          {
+            description: error instanceof Error ? error.message : String(error),
+          }
+        );
       });
     } catch (error) {
       log.error('Serbest sohbet başlatılamadı', error);
-      toast.error('Sohbet başlatılamadı', {
-        description: error instanceof Error ? error.message : String(error),
-      });
+      toast.error(
+        target.type === 'ssh'
+          ? `${target.label} üzerinde sohbet başlatılamadı`
+          : 'Sohbet başlatılamadı',
+        {
+          description: error instanceof Error ? error.message : String(error),
+        }
+      );
     } finally {
       setCreating(false);
+      setCreatingLabel(null);
     }
   };
+
+  const buttonLabel = creating
+    ? creatingLabel
+      ? `${creatingLabel} hazırlanıyor…`
+      : 'Hazırlanıyor…'
+    : 'Yeni sohbet';
+
+  if (sortedSshMachines.length === 0) {
+    return (
+      <SidebarGroup className="mb-0 flex shrink-0 flex-col pt-1">
+        <div className="px-3 pb-1">
+          <SidebarMenuButton
+            type="button"
+            onClick={() => void handleStartFreeChat({ type: 'local', label: localLabel })}
+            disabled={creating}
+            aria-label="Yeni sohbet"
+            className="w-full justify-start gap-2 font-medium text-foreground"
+          >
+            {creating ? (
+              <Loader2 className="h-4 w-4 shrink-0 animate-spin" />
+            ) : (
+              <MessageSquarePlus className="h-4 w-4 shrink-0" />
+            )}
+            <span className="truncate">{buttonLabel}</span>
+          </SidebarMenuButton>
+        </div>
+      </SidebarGroup>
+    );
+  }
 
   return (
     <SidebarGroup className="mb-0 flex shrink-0 flex-col pt-1">
       <div className="px-3 pb-1">
-        <SidebarMenuButton
-          type="button"
-          onClick={() => void handleStartFreeChat()}
-          disabled={creating}
-          aria-label="Yeni sohbet"
-          className="w-full justify-start gap-2 font-medium text-foreground"
-        >
-          {creating ? (
-            <Loader2 className="h-4 w-4 shrink-0 animate-spin" />
-          ) : (
-            <MessageSquarePlus className="h-4 w-4 shrink-0" />
-          )}
-          <span className="truncate">Yeni sohbet</span>
-        </SidebarMenuButton>
+        <Popover.Root open={pickerOpen} onOpenChange={setPickerOpen}>
+          <Popover.Trigger
+            render={
+              <SidebarMenuButton
+                type="button"
+                disabled={creating}
+                aria-label="Yeni sohbet"
+                className="w-full justify-between gap-2 font-medium text-foreground"
+              >
+                <span className="flex min-w-0 items-center gap-2">
+                  {creating ? (
+                    <Loader2 className="h-4 w-4 shrink-0 animate-spin" />
+                  ) : (
+                    <MessageSquarePlus className="h-4 w-4 shrink-0" />
+                  )}
+                  <span className="truncate">{buttonLabel}</span>
+                </span>
+                <ChevronDown className="h-3.5 w-3.5 shrink-0 text-foreground-passive opacity-70" />
+              </SidebarMenuButton>
+            }
+          />
+          <Popover.Content align="start" sideOffset={4} className="w-64 p-1.5">
+            <div className="px-2.5 pt-1 pb-1.5 text-[11px] font-medium text-foreground-passive">
+              Nerede çalışacaksın?
+            </div>
+            <div className="flex flex-col gap-0.5">
+              <button
+                type="button"
+                autoFocus
+                onClick={() => void handleStartFreeChat({ type: 'local', label: localLabel })}
+                className="flex w-full cursor-pointer items-center gap-2.5 rounded-lg px-2.5 py-2 text-left transition-colors hover:bg-white/[0.06] focus-visible:bg-white/[0.06] focus-visible:outline-none"
+              >
+                <span className="flex size-7 shrink-0 items-center justify-center rounded-md bg-white/[0.06] text-foreground">
+                  <Laptop className="size-3.5" />
+                </span>
+                <span className="flex min-w-0 flex-1 flex-col">
+                  <span className="truncate text-[13px] font-medium text-foreground">
+                    {localLabel}
+                  </span>
+                  <span className="truncate text-[11px] text-foreground-muted">Bu bilgisayar</span>
+                </span>
+                <span className="flex shrink-0 items-center gap-1.5 text-[10.5px] text-foreground-muted">
+                  <span className="h-1.5 w-1.5 rounded-full bg-foreground-success" />
+                  <span>Hazır</span>
+                </span>
+              </button>
+
+              <div className="my-1 border-t border-white/[0.07]" />
+
+              {sortedSshMachines.map((machine) => {
+                const state = readSshMachineState(machine.id);
+                const displayName = machine.name.trim() || machine.host;
+                const subtitle = machine.username
+                  ? `${machine.username}@${machine.host}`
+                  : machine.host;
+                return (
+                  <button
+                    key={machine.id}
+                    type="button"
+                    onClick={() =>
+                      void handleStartFreeChat({
+                        type: 'ssh',
+                        connectionId: machine.id,
+                        label: displayName,
+                      })
+                    }
+                    className="flex w-full cursor-pointer items-center gap-2.5 rounded-lg px-2.5 py-2 text-left transition-colors hover:bg-white/[0.06] focus-visible:bg-white/[0.06] focus-visible:outline-none"
+                  >
+                    <span className="flex size-7 shrink-0 items-center justify-center rounded-md bg-white/[0.06] text-foreground">
+                      <Server className="size-3.5" />
+                    </span>
+                    <span className="flex min-w-0 flex-1 flex-col">
+                      <span className="truncate text-[13px] font-medium text-foreground">
+                        {displayName}
+                      </span>
+                      <span className="truncate font-mono text-[10.5px] text-foreground-muted">
+                        {subtitle}
+                      </span>
+                    </span>
+                    <span className="flex shrink-0 items-center gap-1.5 text-[10.5px] text-foreground-muted">
+                      <ConnectionStatusDot state={state} />
+                      <span>{sshStatusLabel(state)}</span>
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+
+            <div className="mt-1 border-t border-white/[0.07] pt-1">
+              <button
+                type="button"
+                onClick={() => {
+                  setPickerOpen(false);
+                  navigate(settingsViewDef({ tab: 'connections' }));
+                }}
+                className="flex w-full cursor-pointer items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-[11.5px] text-foreground-muted transition-colors hover:bg-white/[0.05] hover:text-foreground"
+              >
+                <Settings2 className="size-3.5 shrink-0" />
+                <span className="truncate">SSH makinelerini yönet</span>
+              </button>
+            </div>
+          </Popover.Content>
+        </Popover.Root>
       </div>
     </SidebarGroup>
   );

@@ -33,7 +33,8 @@ export function createProjectOperations(dependencies: ProjectOperationDependenci
   return {
     createProject: (params: Parameters<typeof createProject>[1]) =>
       createProject(dependencies, params),
-    ensureFreeChatProject: () => ensureFreeChatProject(dependencies),
+    ensureFreeChatProject: (host?: Parameters<typeof ensureFreeChatProject>[1]) =>
+      ensureFreeChatProject(dependencies, host),
     inspectProjectPath: (params: Parameters<typeof inspectProjectPath>[1]) =>
       inspectProjectPath(dependencies, params),
     initializeRepository: (projectId: string) => initializeRepository(dependencies, projectId),

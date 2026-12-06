@@ -34,8 +34,10 @@ import {
 } from '@core/primitives/navigation/browser/navigation-selectors';
 import type { StoredIntegrationAccounts } from '@core/primitives/project-settings/api/project-settings';
 import {
-  FREE_CHAT_PROJECT_ID,
+  freeChatProjectIdForHost,
+  type FreeChatHostTarget,
   type LocalProject,
+  type Project,
   type SshProject,
 } from '@core/primitives/projects/api';
 import type { ProviderAccountRef } from '@core/primitives/provider-accounts/api/provider-account-summary';
@@ -65,7 +67,7 @@ export class ProjectManagerStore {
   private _projectCreationJobs = new Map<string, { cancel(): Promise<void> }>();
   private _projectContextHydrations = new Map<string, ProjectContextHydration>();
   private _loadPromise: Promise<void> | null = null;
-  private _ensureFreeChatPromise: Promise<LocalProject | null> | null = null;
+  private _ensureFreeChatPromises = new Map<string, Promise<Project | null>>();
   private readonly _projectListScope: Scope = createScope({ label: 'project-list-replica' });
   private readonly _projectContextScope: Scope = createScope({ label: 'project-contexts' });
   private _projectListRemote: RemoteModel<typeof projectsWireContract.projectList> | null = null;
@@ -813,29 +815,59 @@ export class ProjectManagerStore {
     return result;
   }
 
-  async ensureFreeChatProject(): Promise<LocalProject | null> {
-    if (this._ensureFreeChatPromise) return this._ensureFreeChatPromise;
-    this._ensureFreeChatPromise = this._doEnsureFreeChatProject().finally(() => {
-      this._ensureFreeChatPromise = null;
+  ensureFreeChatProject(): Promise<LocalProject | null>;
+  ensureFreeChatProject(host: { type: 'local' }): Promise<LocalProject | null>;
+  ensureFreeChatProject(host: { type: 'ssh'; connectionId: string }): Promise<SshProject | null>;
+  ensureFreeChatProject(host?: FreeChatHostTarget): Promise<Project | null>;
+  async ensureFreeChatProject(host?: FreeChatHostTarget): Promise<Project | null> {
+    const resolvedHost: FreeChatHostTarget = host ?? { type: 'local' };
+    const key = freeChatProjectIdForHost(resolvedHost);
+    const existing = this._ensureFreeChatPromises.get(key);
+    if (existing) return existing;
+    const promise = this._doEnsureFreeChatProject(resolvedHost).finally(() => {
+      if (this._ensureFreeChatPromises.get(key) === promise) {
+        this._ensureFreeChatPromises.delete(key);
+      }
     });
-    return this._ensureFreeChatPromise;
+    this._ensureFreeChatPromises.set(key, promise);
+    return promise;
   }
 
-  private async _doEnsureFreeChatProject(): Promise<LocalProject | null> {
+  private async _doEnsureFreeChatProject(host: FreeChatHostTarget): Promise<Project | null> {
+    if (host.type === 'ssh') {
+      await (
+        await getHostsClient()
+      ).requestReady({
+        host: hostRef('remote', host.connectionId),
+        cause: 'connect',
+      });
+    }
+
     await this.load().catch(() => {});
-    let store = this.projects.get(FREE_CHAT_PROJECT_ID);
-    let projectData = store?.data?.type === 'local' ? store.data : null;
+    const projectId = freeChatProjectIdForHost(host);
+    let store = this.projects.get(projectId);
+    let projectData: Project | null = store?.data?.type === host.type ? store.data : null;
 
     if (!projectData) {
-      const result = await (await getProjectsWireClient()).ensureFreeChatProject();
-      if (!result.success || result.data.type !== 'local') {
+      const result = await (
+        await getProjectsWireClient()
+      ).ensureFreeChatProject(host.type === 'ssh' ? host : undefined);
+      if (!result.success || result.data.type !== host.type) {
         log.error('Failed to ensure free chat project', {
-          error: result.success ? 'unexpected-ssh-project' : result.error,
+          host,
+          error: result.success ? 'unexpected-project-host-type' : result.error,
         });
+        if (host.type === 'ssh') {
+          const message =
+            !result.success && 'message' in result.error && result.error.message
+              ? result.error.message
+              : 'Uzak makinede sohbet ortamı hazırlanamadı.';
+          throw new Error(message);
+        }
         return null;
       }
       this._applyRegisteredProjectSnapshot(result.data);
-      store = this.projects.get(FREE_CHAT_PROJECT_ID);
+      store = this.projects.get(result.data.id);
       projectData = result.data;
     }
 
@@ -845,14 +877,19 @@ export class ProjectManagerStore {
       hydratedStore?.context?.kind === 'available' &&
       !hydratedStore.context.context.host.requireLive().success
     ) {
+      if (host.type === 'ssh') {
+        void (await getProjectsWireClient())
+          .recoverAttachment({ projectId: projectData.id })
+          .catch(() => {});
+      }
       await when(
         () =>
           hydratedStore.context?.kind === 'available' &&
           hydratedStore.context.context.host.requireLive().success,
-        { timeout: 6_000 }
+        { timeout: host.type === 'ssh' ? 12_000 : 6_000 }
       ).catch(() => {});
     }
-    return hydratedStore?.data?.type === 'local' ? hydratedStore.data : projectData;
+    return hydratedStore?.data?.type === host.type ? hydratedStore.data : projectData;
   }
 
   private _updatePhase(

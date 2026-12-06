@@ -18,7 +18,7 @@ import {
 } from '@core/features/tasks/api/node/auto-title-task';
 import type { TaskSessionManager } from '@core/features/tasks/api/node/task-session-manager';
 import { mapTaskRowToTask } from '@core/features/tasks/api/node/utils/utils';
-import { FREE_CHAT_PROJECT_ID } from '@core/primitives/projects/api';
+import { isFreeChatProjectId } from '@core/primitives/projects/api';
 import { workspaceRegistryTable as workspaces } from '@core/features/workspaces/api/node/registry';
 import type { AppDb } from '@core/services/app-db/node/db';
 import { appDbPokes } from '@core/services/app-db/node/pokes';
@@ -44,7 +44,7 @@ export async function moveTaskToProject(
   const { db, sessions } = dependencies;
   const { taskId, toProjectId } = input;
 
-  if (toProjectId === FREE_CHAT_PROJECT_ID) {
+  if (isFreeChatProjectId(toProjectId)) {
     return err({
       type: 'invalid-target-project',
       message: 'Sohbet serbest sohbet alanına değil gerçek bir projeye taşınabilir.',

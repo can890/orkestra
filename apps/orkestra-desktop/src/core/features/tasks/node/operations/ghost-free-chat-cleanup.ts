@@ -1,9 +1,13 @@
-import { and, eq, isNull, sql } from 'drizzle-orm';
+import { and, eq, isNull, like, or, sql } from 'drizzle-orm';
 import { isDefaultConversationTitle } from '@core/features/conversations/api/default-conversation-title';
 import { conversationRegistryTable as conversations } from '@core/features/conversations/api/node/registry';
 import type { SyncedConversationHost } from '@core/features/conversations/api/node/synced-hosts';
 import { workspaceRegistryTable as workspaces } from '@core/features/workspaces/api/node/registry';
-import { FREE_CHAT_PROJECT_ID } from '@core/primitives/projects/api';
+import {
+  FREE_CHAT_PROJECT_ID,
+  isFreeChatProjectId,
+  SSH_FREE_CHAT_PROJECT_PREFIX,
+} from '@core/primitives/projects/api';
 import type { AppDb } from '@core/services/app-db/node/db';
 import { tasks, terminals } from '@core/services/app-db/node/schema';
 
@@ -80,7 +84,7 @@ export function classifyGhostFreeChat(
   candidate: GhostFreeChatCandidate,
   context: GhostFreeChatSelectionContext
 ): GhostFreeChatVerdict {
-  if (candidate.projectId !== FREE_CHAT_PROJECT_ID) return 'not-free-chat';
+  if (!isFreeChatProjectId(candidate.projectId)) return 'not-free-chat';
   if (candidate.deletedAt !== null) return 'deleted';
   if (candidate.type !== 'task') return 'not-regular-task';
   if (candidate.isPinned) return 'pinned';
@@ -124,7 +128,10 @@ export function loadGhostFreeChatCandidates(db: AppDb, taskId?: string): GhostFr
     .leftJoin(workspaces, eq(workspaces.id, tasks.workspaceId))
     .where(
       and(
-        eq(tasks.projectId, FREE_CHAT_PROJECT_ID),
+        or(
+          eq(tasks.projectId, FREE_CHAT_PROJECT_ID),
+          like(tasks.projectId, `${SSH_FREE_CHAT_PROJECT_PREFIX}%`)
+        ),
         isNull(tasks.deletedAt),
         taskId === undefined ? undefined : eq(tasks.id, taskId)
       )

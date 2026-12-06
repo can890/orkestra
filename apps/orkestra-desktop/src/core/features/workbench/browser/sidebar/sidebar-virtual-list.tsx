@@ -288,7 +288,7 @@ export const SidebarVirtualList = observer(function SidebarVirtualList() {
       aParsed.kind === 'task' &&
       oParsed.kind === 'task' &&
       isFreeChatProjectId(aParsed.projectId) &&
-      oParsed.projectId === aParsed.projectId
+      isFreeChatProjectId(oParsed.projectId)
     ) {
       // "Sohbetler" listesi proje ağacının `rows` dizisinde yer almaz; sırası mağazada tutulur.
       getSidebarStore().dropFreeChat(aParsed.taskId, oParsed.taskId, isAbove);
@@ -448,6 +448,9 @@ const sidebarCollision: CollisionDetection = (args) => {
     if (id === activeId) return false;
     if (parsed.kind === 'task') {
       const cParsed = parseDndId(id);
+      if (isFreeChatProjectId(parsed.projectId)) {
+        return cParsed?.kind === 'task' && isFreeChatProjectId(cParsed.projectId);
+      }
       return cParsed?.kind === 'task' && cParsed.projectId === parsed.projectId;
     }
     return true;
