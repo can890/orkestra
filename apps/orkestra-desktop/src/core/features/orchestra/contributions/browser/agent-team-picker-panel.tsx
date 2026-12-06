@@ -1,16 +1,16 @@
 import {
-  ArrowRight,
-  BookOpen,
+  AlertTriangle,
   Check,
   Crown,
   FlaskConical,
   GitBranch,
-  Layers,
   Lock,
   RotateCcw,
-  ShieldCheck,
+  Search,
+  SlidersHorizontal,
   Sparkles,
   UserCheck,
+  X,
   Zap,
 } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
@@ -22,6 +22,7 @@ import {
 } from '@core/features/orchestra/api/orchestra-models';
 import {
   analyzeBlueprintEconomics,
+  baseModelFamily,
   DEFAULT_OFF_LIMITS_PATTERNS,
   resolveTeamBlueprintPreset,
   sanitizeTeamBlueprint,
@@ -48,6 +49,9 @@ const DEFAULT_STORED_PREFS: StoredTeamBlueprintPrefs = {
   isolateWorktrees: true,
   autoApproveWorkers: true,
 };
+
+type RoleKey = 'lead' | 'worker' | 'verifier' | 'scribe';
+type PanelSection = RoleKey | 'guardrails';
 
 /**
  * Üç katmanlı Ajan Takımı ikonu (Neon mavi · Hydrogen zümrüt · Carbon mercan düğümleri).
@@ -86,68 +90,134 @@ export function AgentTeamIcon({
   );
 }
 
-interface RoleModelChoice {
-  key: string;
+interface GroupedProviderModel {
+  familyKey: string;
   providerId: string;
-  providerName: string;
-  modelId: string;
-  modelName: string;
-  label: string;
+  baseName: string;
+  /** Her düşünme seviyesi (low/medium/high) için eşleşen gerçek model kimliği. */
+  variants: Partial<Record<TeamEffortLevel, string>>;
+  defaultModelId: string;
+  hasEmbeddedEfforts: boolean;
 }
 
-function buildRoleModelChoices(candidates: readonly TeamCandidateAgent[]): RoleModelChoice[] {
-  const choices: RoleModelChoice[] = [];
-  for (const agent of candidates) {
-    const usable = usableOrchestraModels(agent.providerId, agent.models);
-    if (usable.length === 0) {
-      choices.push({
-        key: `${agent.providerId}::__default__`,
+const EFFORT_SUFFIX_RE = /-(low|medium|high|xhigh|max|ultra)$/i;
+const DISPLAY_EFFORT_PARENS_RE =
+  /\s*\((?:low|medium|high|xhigh|extra[- ]?high|max|ultra|düşük|orta|yüksek|çok yüksek|en yüksek)\)\s*$/i;
+
+function effortFromId(modelId: string): TeamEffortLevel | null {
+  const match = modelId.match(EFFORT_SUFFIX_RE);
+  if (!match) return null;
+  const token = match[1]!.toLowerCase();
+  if (token === 'low') return 'low';
+  if (token === 'medium') return 'medium';
+  return 'high'; // xhigh/max/ultra her zaman high'a düşürülür.
+}
+
+function stripDisplayEffort(name: string): string {
+  return name.replace(DISPLAY_EFFORT_PARENS_RE, '').trim() || name;
+}
+
+/**
+ * Bir sağlayıcının modellerini normal model seçicideki gibi taban model adıyla gruplar.
+ * Böylece "Gemini 4 Neon (Yüksek/Orta/Düşük)" 3 satır yerine tek temiz "Gemini 4 Neon" satırı olur.
+ */
+function buildGroupedModelsForProvider(agent: TeamCandidateAgent): GroupedProviderModel[] {
+  const usable = usableOrchestraModels(agent.providerId, agent.models);
+  if (usable.length === 0) {
+    return [
+      {
+        familyKey: `${agent.providerId}::__default__`,
         providerId: agent.providerId,
-        providerName: agent.name,
-        modelId: '__default__',
-        modelName: 'Varsayılan',
-        label: `${agent.name} · Varsayılan`,
-      });
-      continue;
+        baseName: 'Varsayılan model',
+        variants: { low: '__default__', medium: '__default__', high: '__default__' },
+        defaultModelId: '__default__',
+        hasEmbeddedEfforts: false,
+      },
+    ];
+  }
+
+  const byFamily = new Map<string, GroupedProviderModel>();
+  for (const model of usable) {
+    const cappedId =
+      agent.providerId === 'antigravity' ? capAntigravityModelEffort(model.id) : model.id;
+    const embeddedEffort = effortFromId(cappedId);
+    const family = embeddedEffort ? baseModelFamily(cappedId) : cappedId.toLowerCase();
+    const familyKey = `${agent.providerId}::${family}`;
+    const cleanName = stripDisplayEffort(model.name);
+
+    let group = byFamily.get(familyKey);
+    if (!group) {
+      group = {
+        familyKey,
+        providerId: agent.providerId,
+        baseName: cleanName,
+        variants: {},
+        defaultModelId: cappedId,
+        hasEmbeddedEfforts: Boolean(embeddedEffort),
+      };
+      byFamily.set(familyKey, group);
     }
-    const seen = new Set<string>();
-    for (const model of usable) {
-      const cappedId =
-        agent.providerId === 'antigravity' ? capAntigravityModelEffort(model.id) : model.id;
-      if (seen.has(cappedId)) continue;
-      seen.add(cappedId);
-      const displayName =
-        cappedId === model.id
-          ? model.name
-          : (usable.find((item) => item.id === cappedId)?.name ??
-            model.name.replace(/\s*\(?(?:xhigh|extra[- ]?high|max|en yüksek)\)?/gi, ' (High)'));
-      choices.push({
-        key: `${agent.providerId}::${cappedId}`,
-        providerId: agent.providerId,
-        providerName: agent.name,
-        modelId: cappedId,
-        modelName: displayName,
-        label: `${agent.name} · ${displayName}`,
-      });
+
+    if (embeddedEffort) {
+      group.hasEmbeddedEfforts = true;
+      if (!group.variants[embeddedEffort]) {
+        group.variants[embeddedEffort] = cappedId;
+      }
+      if (embeddedEffort === 'high') {
+        group.defaultModelId = cappedId;
+      }
+    } else {
+      group.variants.low = cappedId;
+      group.variants.medium = cappedId;
+      group.variants.high = cappedId;
+      group.defaultModelId = cappedId;
     }
   }
-  return choices;
+
+  return Array.from(byFamily.values());
 }
 
-function compactModelName(
+function resolveModelIdForEffort(group: GroupedProviderModel, effort: TeamEffortLevel): string {
+  if (!group.hasEmbeddedEfforts) return group.defaultModelId;
+  return (
+    group.variants[effort] ??
+    group.variants.high ??
+    group.variants.medium ??
+    group.variants.low ??
+    group.defaultModelId
+  );
+}
+
+function compactSlotSummary(
   slot: OrchestraTeamRoleSlot,
   candidates: readonly TeamCandidateAgent[]
 ): string {
   const provider = candidates.find((c) => c.providerId === slot.providerId);
   const found = provider?.models.find((m) => m.id === slot.modelId);
-  if (found) return found.name;
-  if (slot.modelId === '__default__') return provider?.name ?? slot.providerId;
-  return slot.modelId
-    .replace(/^gemini-4-/i, 'Gemini 4 ')
-    .replace(/^claude-/i, 'Claude ')
-    .replace(/-high$/i, ' (High)')
-    .replace(/-medium$/i, ' (Medium)')
-    .replace(/-low$/i, ' (Low)');
+  const rawName = found
+    ? stripDisplayEffort(found.name)
+    : slot.modelId === '__default__'
+      ? (provider?.name ?? slot.providerId)
+      : slot.modelId
+          .replace(/^gemini-4-/i, 'Gemini 4 ')
+          .replace(/^claude-/i, 'Claude ')
+          .replace(EFFORT_SUFFIX_RE, '');
+  const effortLabel = slot.effort === 'high' ? 'Yüksek' : slot.effort === 'medium' ? 'Orta' : 'Düşük';
+  return `${rawName} · ${effortLabel}`;
+}
+
+function tinySlotName(
+  slot: OrchestraTeamRoleSlot,
+  candidates: readonly TeamCandidateAgent[]
+): string {
+  const provider = candidates.find((c) => c.providerId === slot.providerId);
+  const found = provider?.models.find((m) => m.id === slot.modelId);
+  const raw = found ? stripDisplayEffort(found.name) : slot.modelId.replace(EFFORT_SUFFIX_RE, '');
+  return raw
+    .replace(/^Gemini\s*4\s*/i, '')
+    .replace(/^Claude\s*/i, '')
+    .replace(/^GPT-/i, '')
+    .trim();
 }
 
 export function buildTeamOrchestraSettings(input: {
@@ -207,6 +277,65 @@ export interface AgentTeamPickerPanelProps {
   onClose: () => void;
 }
 
+const ROLE_META: ReadonlyArray<{
+  key: RoleKey;
+  num: string;
+  title: string;
+  hint: string;
+  dotColor: string;
+  activeRing: string;
+  allowedEfforts: readonly TeamEffortLevel[];
+}> = [
+  {
+    key: 'lead',
+    num: '01',
+    title: 'Şef · Planlayıcı',
+    hint: 'Planlar ve karar verir · kod yazmaz',
+    dotColor: 'bg-blue-400',
+    activeRing: 'border-blue-500/45 bg-blue-500/[0.11]',
+    allowedEfforts: ['medium', 'high'],
+  },
+  {
+    key: 'worker',
+    num: '02',
+    title: 'Paralel İşçiler',
+    hint: 'Ayrı klasörlerde yarı maliyetle kodlar',
+    dotColor: 'bg-emerald-400',
+    activeRing: 'border-emerald-500/45 bg-emerald-500/[0.11]',
+    allowedEfforts: ['low', 'medium', 'high'],
+  },
+  {
+    key: 'verifier',
+    num: '03',
+    title: 'Müfettiş',
+    hint: 'Farklı model · salt-okunur doğrular',
+    dotColor: 'bg-rose-400',
+    activeRing: 'border-rose-500/45 bg-rose-500/[0.11]',
+    allowedEfforts: ['medium', 'high'],
+  },
+  {
+    key: 'scribe',
+    num: '04',
+    title: 'Yazman',
+    hint: 'En ucuz model · ders ve devir notu',
+    dotColor: 'bg-amber-400',
+    activeRing: 'border-amber-500/45 bg-amber-500/[0.11]',
+    allowedEfforts: ['low', 'medium'],
+  },
+];
+
+const EFFORT_LABELS: Record<TeamEffortLevel, string> = {
+  low: 'Düşük',
+  medium: 'Orta',
+  high: 'Yüksek',
+};
+
+const PRESET_SHORT_LABELS: Record<string, string> = {
+  'gemini-4-trinity': 'Gemini 4',
+  'cross-provider-elite': 'Karma',
+  'eco-turbo': 'Ekonomik',
+};
+
 export function AgentTeamPickerPanel({
   candidates,
   activeBlueprint,
@@ -214,7 +343,6 @@ export function AgentTeamPickerPanel({
   activeIsolateWorktrees,
   activeAutoApprove,
   isBusy = false,
-  hasMessages = false,
   onActivateTeam,
   onExitTeamMode,
   onClose,
@@ -244,15 +372,76 @@ export function AgentTeamPickerPanel({
   const [autoApproveWorkers, setAutoApproveWorkers] = useState<boolean>(
     activeAutoApprove ?? stored.autoApproveWorkers ?? true
   );
+  const [selectedSection, setSelectedSection] = useState<PanelSection>('lead');
+  const [browsedProviderId, setBrowsedProviderId] = useState<string>(
+    () => initialBlueprint.lead.providerId
+  );
+  const [modelSearch, setModelSearch] = useState('');
   const [submitting, setSubmitting] = useState(false);
 
-  // Aktif oturum değiştiğinde taslağı güncel tut.
   useEffect(() => {
     setDraft(initialBlueprint);
   }, [initialBlueprint]);
 
-  const roleChoices = useMemo(() => buildRoleModelChoices(candidates), [candidates]);
+  const selectSection = (section: PanelSection) => {
+    setSelectedSection(section);
+    if (section !== 'guardrails') {
+      setBrowsedProviderId(draft[section].providerId);
+      setModelSearch('');
+    }
+  };
+
   const economics = useMemo(() => analyzeBlueprintEconomics(draft), [draft]);
+
+  const groupedByProvider = useMemo(() => {
+    const map = new Map<string, GroupedProviderModel[]>();
+    for (const agent of candidates) {
+      map.set(agent.providerId, buildGroupedModelsForProvider(agent));
+    }
+    return map;
+  }, [candidates]);
+
+  const activeRoleKey: RoleKey | null =
+    selectedSection === 'guardrails' ? null : selectedSection;
+  const activeRoleMeta = activeRoleKey
+    ? ROLE_META.find((item) => item.key === activeRoleKey)!
+    : null;
+  const activeSlot = activeRoleKey ? draft[activeRoleKey] : null;
+
+  const visibleModels = useMemo(() => {
+    const query = modelSearch.trim().toLocaleLowerCase('tr-TR');
+    if (query) {
+      const all: GroupedProviderModel[] = [];
+      for (const list of groupedByProvider.values()) {
+        for (const item of list) {
+          const providerName =
+            candidates.find((c) => c.providerId === item.providerId)?.name ?? item.providerId;
+          if (`${item.baseName} ${providerName} ${item.familyKey}`.toLocaleLowerCase('tr-TR').includes(query)) {
+            all.push(item);
+          }
+        }
+      }
+      return all;
+    }
+    const targetProvider =
+      groupedByProvider.has(browsedProviderId)
+        ? browsedProviderId
+        : (candidates[0]?.providerId ?? browsedProviderId);
+    return groupedByProvider.get(targetProvider) ?? [];
+  }, [modelSearch, groupedByProvider, browsedProviderId, candidates]);
+
+  const selectedModelGroup = useMemo(() => {
+    if (!activeSlot) return null;
+    const providerList = groupedByProvider.get(activeSlot.providerId) ?? [];
+    const family = baseModelFamily(activeSlot.modelId);
+    return (
+      providerList.find(
+        (group) =>
+          group.familyKey === `${activeSlot.providerId}::${family}` ||
+          Object.values(group.variants).includes(activeSlot.modelId)
+      ) ?? null
+    );
+  }, [activeSlot, groupedByProvider]);
 
   const applyPreset = (presetId: string) => {
     const next = resolveTeamBlueprintPreset(presetId, candidates);
@@ -266,36 +455,43 @@ export function AgentTeamPickerPanel({
       enableScribeLoop: draft.enableScribeLoop,
       requireUserMergeApproval: draft.requireUserMergeApproval,
     });
+    if (selectedSection !== 'guardrails') {
+      setBrowsedProviderId(next[selectedSection].providerId);
+    }
   };
 
-  const updateRoleSlot = (
-    role: 'lead' | 'worker' | 'verifier' | 'scribe',
-    patch: Partial<OrchestraTeamRoleSlot>
-  ) => {
+  const selectModelForActiveRole = (group: GroupedProviderModel) => {
+    if (!activeRoleKey || !activeRoleMeta) return;
+    const currentEffort = draft[activeRoleKey].effort;
+    const nextEffort = activeRoleMeta.allowedEfforts.includes(currentEffort)
+      ? currentEffort
+      : activeRoleMeta.allowedEfforts[activeRoleMeta.allowedEfforts.length - 1]!;
+    const modelId = resolveModelIdForEffort(group, nextEffort);
     setDraft((prev) => ({
       ...prev,
-      [role]: { ...prev[role], ...patch },
+      [activeRoleKey]: {
+        providerId: group.providerId,
+        modelId,
+        effort: nextEffort,
+      },
     }));
   };
 
-  const handleSlotModelChange = (
-    role: 'lead' | 'worker' | 'verifier' | 'scribe',
-    encodedKey: string
-  ) => {
-    const chosen = roleChoices.find((item) => item.key === encodedKey);
-    if (!chosen) return;
-    const inferredEffort: TeamEffortLevel =
-      role === 'scribe'
-        ? 'low'
-        : /-medium$/i.test(chosen.modelId)
-          ? 'medium'
-          : /-low$/i.test(chosen.modelId)
-            ? 'low'
-            : 'high';
-    updateRoleSlot(role, {
-      providerId: chosen.providerId,
-      modelId: chosen.modelId,
-      effort: inferredEffort,
+  const selectEffortForActiveRole = (effort: TeamEffortLevel) => {
+    if (!activeRoleKey) return;
+    setDraft((prev) => {
+      const slot = prev[activeRoleKey];
+      const nextModelId = selectedModelGroup
+        ? resolveModelIdForEffort(selectedModelGroup, effort)
+        : slot.modelId;
+      return {
+        ...prev,
+        [activeRoleKey]: {
+          ...slot,
+          modelId: nextModelId,
+          effort,
+        },
+      };
     });
   };
 
@@ -325,51 +521,37 @@ export function AgentTeamPickerPanel({
   };
 
   const isActive = Boolean(activeBlueprint?.enabled);
+  const compactChain = `${tinySlotName(draft.lead, candidates)} → ${tinySlotName(draft.worker, candidates)} → ${tinySlotName(draft.verifier, candidates)}`;
 
   return (
     <div
       className="flex h-full min-h-0 flex-col bg-(--em-surface) text-foreground"
       data-agent-team-panel="true"
     >
-      {/* Üst 3 renkli Blueprint vurgu şeridi */}
+      {/* İnce 3 renkli üst şerit */}
       <div
-        className="h-[2.5px] w-full shrink-0"
+        className="h-[2px] w-full shrink-0"
         style={{
           background:
             'linear-gradient(90deg, #3b82f6 0%, #3b82f6 33%, #10b981 33%, #10b981 66%, #ef4444 66%, #ef4444 100%)',
         }}
       />
 
-      {/* Üst Başlık ve Hazır Takım Ön Ayarları */}
-      <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border/80 bg-gradient-to-r from-blue-500/[0.06] via-emerald-500/[0.04] to-rose-500/[0.05] px-3.5 py-2.5">
-        <div className="flex min-w-0 items-center gap-2.5">
-          <div className="flex size-7 shrink-0 items-center justify-center rounded-lg border border-white/10 bg-background/70 shadow-xs">
-            <AgentTeamIcon size={17} />
-          </div>
-          <div className="min-w-0">
-            <div className="flex items-center gap-1.5">
-              <span className="text-[13px] font-semibold tracking-tight text-foreground">
-                Ajan Takımı
-              </span>
-              <span className="inline-flex items-center gap-1 rounded-full border border-emerald-500/30 bg-emerald-500/12 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-400">
-                <Zap className="size-2.5" />
-                -%{economics.estimatedSavingsPct} kota
-              </span>
-              {isActive && (
-                <span className="inline-flex items-center gap-1 rounded-full border border-sky-500/35 bg-sky-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-sky-300">
-                  Aktif
-                </span>
-              )}
-            </div>
-            <p className="truncate text-[11px] text-foreground-muted">
-              Şef planlar · işçiler paralel kodlar · farklı model salt-okunur doğrular
-            </p>
-          </div>
+      {/* Kompakt Üst Başlık: Ajan Takımı + Tasarruf Rozeti + 3 Kısa Şablon */}
+      <div className="flex h-10 shrink-0 items-center justify-between gap-2 border-b border-border/80 px-3">
+        <div className="flex min-w-0 items-center gap-1.5">
+          <AgentTeamIcon size={15} className="shrink-0" />
+          <span className="truncate text-[12.5px] font-semibold tracking-tight text-foreground">
+            Ajan Takımı
+          </span>
+          <span className="inline-flex shrink-0 items-center gap-0.5 rounded-full border border-emerald-500/30 bg-emerald-500/12 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-400">
+            <Zap className="size-2.5" />
+            -%{economics.estimatedSavingsPct}
+          </span>
         </div>
 
-        {/* Ön ayar geçiş düğmeleri */}
         <div
-          className="inline-flex items-center gap-0.5 rounded-lg border border-border/80 bg-background/60 p-0.5"
+          className="inline-flex shrink-0 items-center gap-0.5 rounded-md border border-border/80 bg-background/60 p-0.5"
           role="group"
           aria-label="Takım şablonları"
         >
@@ -383,230 +565,381 @@ export function AgentTeamPickerPanel({
                 onClick={() => applyPreset(preset.id)}
                 className={
                   selected
-                    ? 'cursor-pointer rounded-md bg-foreground/[0.13] px-2 py-1 text-[10.5px] font-semibold text-foreground shadow-2xs transition-colors'
-                    : 'cursor-pointer rounded-md px-2 py-1 text-[10.5px] font-medium text-foreground-muted transition-colors hover:bg-foreground/[0.06] hover:text-foreground'
+                    ? 'cursor-pointer rounded bg-foreground/[0.14] px-2 py-0.5 text-[10.5px] font-semibold text-foreground transition-colors'
+                    : 'cursor-pointer rounded px-2 py-0.5 text-[10.5px] font-medium text-foreground-muted transition-colors hover:bg-foreground/[0.06] hover:text-foreground'
                 }
               >
-                {preset.shortLabel}
+                {PRESET_SHORT_LABELS[preset.id] ?? preset.shortLabel}
               </button>
             );
           })}
         </div>
       </div>
 
-      {/* Ana İçerik: Canlı Akış Şeması + 4 Rol Kartı + Koruma Çipleri */}
-      <div className="min-h-0 flex-1 space-y-2.5 overflow-y-auto px-3.5 py-2.5">
-        {/* Mini Görsel Mimari Akış Şeridi */}
-        <div className="flex flex-wrap items-center justify-between gap-1.5 rounded-lg border border-border/70 bg-background/45 px-2.5 py-1.5 text-[10.5px]">
-          <div className="flex flex-wrap items-center gap-1">
-            <span className="inline-flex items-center gap-1 rounded-md bg-blue-500/12 px-1.5 py-0.5 font-medium text-blue-300">
-              <span className="size-1.5 rounded-full bg-blue-400" />
-              01 Şef
+      {/* Ana 2 Sütun: Solda Rol Listesi · Sağda Normal Model Seçici Tarzı Temiz Panel */}
+      <div className="flex min-h-0 flex-1 overflow-hidden">
+        {/* Sol Sütun: 4 Rol + Güvenlik/Ayarlar */}
+        <div
+          className="flex w-[13.75rem] shrink-0 flex-col gap-1 overflow-y-auto border-r border-border/80 bg-(--em-surface-base)/60 p-2"
+          role="tablist"
+          aria-label="Takım rolleri"
+        >
+          {ROLE_META.map((meta) => {
+            const isSelected = selectedSection === meta.key;
+            const slot = draft[meta.key];
+            const isScribeOff = meta.key === 'scribe' && !draft.enableScribeLoop;
+            const isVerifierSameAsWorker =
+              meta.key === 'verifier' && !economics.verifierIsIndependent;
+
+            return (
+              <button
+                key={meta.key}
+                type="button"
+                role="tab"
+                aria-selected={isSelected}
+                onClick={() => selectSection(meta.key)}
+                className={`group flex w-full cursor-pointer flex-col gap-1 rounded-lg border px-2.5 py-2 text-left transition-colors ${
+                  isSelected
+                    ? meta.activeRing
+                    : 'border-transparent bg-transparent hover:bg-foreground/[0.05]'
+                } ${isScribeOff ? 'opacity-55' : ''}`}
+              >
+                <div className="flex items-center justify-between gap-1.5">
+                  <div className="flex min-w-0 items-center gap-1.5">
+                    <span className={`size-2 shrink-0 rounded-full ${meta.dotColor}`} />
+                    <span className="truncate text-[11.5px] font-semibold text-foreground">
+                      {meta.title}
+                    </span>
+                  </div>
+                  {isVerifierSameAsWorker && (
+                    <span title="İşçiyle aynı model seçili — bağımsız denetim için farklı model önerilir">
+                      <AlertTriangle className="size-3 shrink-0 text-amber-400" />
+                    </span>
+                  )}
+                  {meta.key === 'scribe' && (
+                    <span className="shrink-0 text-[9.5px] font-medium text-foreground-muted">
+                      {draft.enableScribeLoop ? 'Açık' : 'Kapalı'}
+                    </span>
+                  )}
+                </div>
+
+                <div className="flex min-w-0 items-center gap-1.5 pl-3.5">
+                  <AgentIcon id={slot.providerId} size={12} className="shrink-0 rounded-xs" />
+                  <span className="truncate text-[10.5px] text-foreground-muted">
+                    {isScribeOff ? 'Devre dışı' : compactSlotSummary(slot, candidates)}
+                  </span>
+                </div>
+              </button>
+            );
+          })}
+
+          <div className="my-0.5 h-px bg-border/70" />
+
+          <button
+            type="button"
+            role="tab"
+            aria-selected={selectedSection === 'guardrails'}
+            onClick={() => selectSection('guardrails')}
+            className={`flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg border px-2.5 py-2 text-left transition-colors ${
+              selectedSection === 'guardrails'
+                ? 'border-sky-500/40 bg-sky-500/[0.11] text-foreground'
+                : 'border-transparent text-foreground-muted hover:bg-foreground/[0.05] hover:text-foreground'
+            }`}
+          >
+            <span className="flex min-w-0 items-center gap-1.5">
+              <SlidersHorizontal className="size-3.5 shrink-0" />
+              <span className="truncate text-[11.5px] font-medium">Koruma & Ayarlar</span>
             </span>
-            <ArrowRight className="size-3 text-foreground-passive" />
-            <span className="inline-flex items-center gap-1 rounded-md bg-emerald-500/12 px-1.5 py-0.5 font-medium text-emerald-300">
-              <span className="size-1.5 rounded-full bg-emerald-400" />
-              02 Paralel İşçiler
+            <span className="shrink-0 rounded bg-emerald-500/15 px-1.5 py-0.5 text-[9.5px] font-semibold text-emerald-400">
+              {economics.sealedLeakCount}/8
             </span>
-            <ArrowRight className="size-3 text-foreground-passive" />
-            <span className="inline-flex items-center gap-1 rounded-md bg-rose-500/12 px-1.5 py-0.5 font-medium text-rose-300">
-              <span className="size-1.5 rounded-full bg-rose-400" />
-              03 Müfettiş
-            </span>
-            <ArrowRight className="size-3 text-foreground-passive" />
-            <span
-              className={
-                draft.enableScribeLoop
-                  ? 'inline-flex items-center gap-1 rounded-md bg-amber-500/12 px-1.5 py-0.5 font-medium text-amber-300'
-                  : 'inline-flex items-center gap-1 rounded-md bg-foreground/[0.06] px-1.5 py-0.5 text-foreground-passive line-through'
-              }
-            >
-              <span className="size-1.5 rounded-full bg-amber-400" />
-              04 Yazman
-            </span>
-            <ArrowRight className="size-3 text-foreground-passive" />
-            <span className="inline-flex items-center gap-1 rounded-md bg-foreground/[0.09] px-1.5 py-0.5 font-medium text-foreground">
-              Onayın
-            </span>
-          </div>
-          <span className="text-[10px] font-medium text-emerald-400/90">
-            {economics.sealedLeakCount}/{economics.totalLeakCount} sızıntı kapalı
-          </span>
+          </button>
         </div>
 
-        {/* 4 Rol Kartı (2×2 Blueprint Izgarası) */}
-        <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-          <RoleTierCard
-            index="01"
-            title="Şef · Koordinatör"
-            subtitle="Planlar, çakışmasız klasörlere böler, karar verir"
-            accent="blue"
-            icon={<Crown className="size-3.5 text-blue-400" />}
-            badges={[
-              'HIGH · XHigh kapalı',
-              draft.leadNoCodeEdit ? 'Kod yazmaz' : 'Kod yazabilir',
-            ]}
-            slot={draft.lead}
-            choices={roleChoices}
-            candidates={candidates}
-            onChangeModel={(key) => handleSlotModelChange('lead', key)}
-            onChangeEffort={(effort) => updateRoleSlot('lead', { effort })}
-            allowedEfforts={['medium', 'high']}
-          />
+        {/* Sağ Sütun: Seçili Rolün Sağlayıcı + Gruplu Model + Düşünme Seçicisi (ya da Koruma Ayarları) */}
+        <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
+          {activeRoleKey && activeRoleMeta && activeSlot ? (
+            <>
+              {/* Rol Başlığı + Sağlayıcı İkon Şeridi (Normal seçicideki gibi temiz!) */}
+              <div className="flex shrink-0 flex-col gap-1.5 border-b border-border/80 px-3 py-2">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-1.5">
+                      <span className={`size-2 rounded-full ${activeRoleMeta.dotColor}`} />
+                      <span className="truncate text-[12px] font-semibold text-foreground">
+                        {activeRoleMeta.title}
+                      </span>
+                    </div>
+                    <p className="truncate text-[10.5px] text-foreground-muted">
+                      {activeRoleMeta.hint}
+                    </p>
+                  </div>
+                  {activeRoleKey === 'scribe' && (
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={draft.enableScribeLoop}
+                      onClick={() =>
+                        setDraft((prev) => ({
+                          ...prev,
+                          enableScribeLoop: !prev.enableScribeLoop,
+                        }))
+                      }
+                      className={
+                        draft.enableScribeLoop
+                          ? 'shrink-0 cursor-pointer rounded-full border border-amber-500/40 bg-amber-500/20 px-2 py-0.5 text-[10px] font-semibold text-amber-300'
+                          : 'shrink-0 cursor-pointer rounded-full border border-border bg-background/60 px-2 py-0.5 text-[10px] font-medium text-foreground-muted'
+                      }
+                    >
+                      {draft.enableScribeLoop ? 'Yazman Açık' : 'Yazman Kapalı'}
+                    </button>
+                  )}
+                </div>
 
-          <RoleTierCard
-            index="02"
-            title="Paralel İşçiler"
-            subtitle="Aynı anda ayrı klasörlerde kod ve test yazar"
-            accent="emerald"
-            icon={<Layers className="size-3.5 text-emerald-400" />}
-            badges={[
-              economics.workerIsCheaperTier ? '-%50 işçi maliyeti' : 'Özel katman',
-              isolateWorktrees ? 'İzole Git dalı' : 'Ortak klasör',
-            ]}
-            slot={draft.worker}
-            choices={roleChoices}
-            candidates={candidates}
-            onChangeModel={(key) => handleSlotModelChange('worker', key)}
-            onChangeEffort={(effort) => updateRoleSlot('worker', { effort })}
-            allowedEfforts={['medium', 'high']}
-          />
-
-          <RoleTierCard
-            index="03"
-            title="Bağımsız Müfettiş"
-            subtitle="Koda dokunmadan diff inceler, testleri baştan koşar"
-            accent="rose"
-            icon={<ShieldCheck className="size-3.5 text-rose-400" />}
-            badges={[
-              'Salt-okunur',
-              economics.verifierIsIndependent ? 'Sıfır önyargı ✓' : 'İşçiyle aynı model!',
-            ]}
-            badgeWarning={!economics.verifierIsIndependent}
-            slot={draft.verifier}
-            choices={roleChoices}
-            candidates={candidates}
-            onChangeModel={(key) => handleSlotModelChange('verifier', key)}
-            onChangeEffort={(effort) => updateRoleSlot('verifier', { effort })}
-            allowedEfforts={['medium', 'high']}
-          />
-
-          <RoleTierCard
-            index="04"
-            title="Yazman · Hafıza"
-            subtitle="Dersleri hafızaya ve devir notuna işler (2× hata yok)"
-            accent="amber"
-            icon={<BookOpen className="size-3.5 text-amber-400" />}
-            badges={['En ucuz katman', draft.enableScribeLoop ? 'Aktif' : 'Kapalı']}
-            dimmed={!draft.enableScribeLoop}
-            slot={draft.scribe}
-            choices={roleChoices}
-            candidates={candidates}
-            onChangeModel={(key) => handleSlotModelChange('scribe', key)}
-            onChangeEffort={(effort) => updateRoleSlot('scribe', { effort })}
-            allowedEfforts={['low', 'medium']}
-            headerToggle={{
-              checked: draft.enableScribeLoop,
-              onToggle: () =>
-                setDraft((prev) => ({ ...prev, enableScribeLoop: !prev.enableScribeLoop })),
-            }}
-          />
-        </div>
-
-        {/* Güvenlik Duvarı & Kota Kalkanı Çipleri */}
-        <div className="rounded-lg border border-border/75 bg-background/40 p-2">
-          <div className="mb-1.5 flex items-center justify-between gap-2">
-            <span className="text-[10.5px] font-semibold tracking-wide text-foreground-muted uppercase">
-              Güvenlik freni ve kota kalkanı
-            </span>
-            <div className="flex items-center gap-1.5 text-[10.5px] text-foreground-muted">
-              <span>Paralel şerit:</span>
-              <div className="inline-flex rounded-md border border-border/80 bg-background/70 p-0.5">
-                {[
-                  { value: 2, label: '2' },
-                  { value: 3, label: '3' },
-                  { value: 4, label: '4' },
-                  { value: 0, label: '∞' },
-                ].map((opt) => (
-                  <button
-                    key={opt.value}
-                    type="button"
-                    onClick={() => setMaxParallel(opt.value)}
-                    className={
-                      maxParallel === opt.value
-                        ? 'cursor-pointer rounded px-1.5 py-0.5 text-[10px] font-semibold bg-emerald-500/20 text-emerald-300'
-                        : 'cursor-pointer rounded px-1.5 py-0.5 text-[10px] text-foreground-muted hover:text-foreground'
-                    }
+                {/* Sağlayıcı ikonları + kompakt arama */}
+                <div className="flex items-center gap-1.5">
+                  <div
+                    className="flex items-center gap-1 overflow-x-auto"
+                    role="tablist"
+                    aria-label="Rol için sağlayıcı seç"
                   >
-                    {opt.label}
-                  </button>
-                ))}
+                    {candidates.map((agent) => {
+                      const active = !modelSearch.trim() && browsedProviderId === agent.providerId;
+                      return (
+                        <button
+                          key={agent.providerId}
+                          type="button"
+                          role="tab"
+                          aria-selected={active}
+                          title={agent.name}
+                          onClick={() => {
+                            setBrowsedProviderId(agent.providerId);
+                            setModelSearch('');
+                          }}
+                          className={`inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-md border transition-colors ${
+                            active
+                              ? 'border-blue-500/50 bg-blue-500/15 text-foreground'
+                              : 'border-transparent bg-background/50 text-foreground-muted hover:bg-foreground/[0.08] hover:text-foreground'
+                          }`}
+                        >
+                          <AgentIcon id={agent.providerId} size={14} className="rounded-xs" />
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  <div className="flex h-7 min-w-0 flex-1 items-center gap-1.5 rounded-md border border-border/75 bg-background/55 px-2 text-foreground-muted focus-within:border-blue-500/60">
+                    <Search className="size-3 shrink-0" />
+                    <input
+                      type="text"
+                      value={modelSearch}
+                      onChange={(event) => setModelSearch(event.target.value)}
+                      placeholder="Model ara..."
+                      aria-label="Rol için model ara"
+                      className="min-w-0 flex-1 bg-transparent text-[11.5px] text-foreground outline-none placeholder:text-foreground-passive"
+                    />
+                    {modelSearch && (
+                      <button
+                        type="button"
+                        aria-label="Aramayı temizle"
+                        onClick={() => setModelSearch('')}
+                        className="cursor-pointer text-foreground-muted hover:text-foreground"
+                      >
+                        <X className="size-3" />
+                      </button>
+                    )}
+                  </div>
+                </div>
+              </div>
+
+              {/* Temiz Gruplu Model Listesi (Normal seçiciyle birebir aynı sade satırlar!) */}
+              <div
+                className="min-h-0 flex-1 space-y-0.5 overflow-y-auto p-1.5"
+                role="listbox"
+                aria-label={`${activeRoleMeta.title} modelleri`}
+              >
+                {visibleModels.length === 0 ? (
+                  <div className="px-3 py-6 text-center text-[11.5px] text-foreground-muted">
+                    Eşleşen model bulunamadı
+                  </div>
+                ) : (
+                  visibleModels.map((group) => {
+                    const isPicked =
+                      activeSlot.providerId === group.providerId &&
+                      selectedModelGroup?.familyKey === group.familyKey;
+                    const providerName =
+                      candidates.find((c) => c.providerId === group.providerId)?.name ??
+                      group.providerId;
+                    return (
+                      <button
+                        key={group.familyKey}
+                        type="button"
+                        role="option"
+                        aria-selected={isPicked}
+                        onClick={() => selectModelForActiveRole(group)}
+                        className={`flex w-full cursor-pointer items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-left text-[12px] transition-colors ${
+                          isPicked
+                            ? 'bg-blue-500/16 font-medium text-foreground ring-1 ring-inset ring-blue-500/35'
+                            : 'text-foreground hover:bg-foreground/[0.07]'
+                        }`}
+                      >
+                        <span className="flex min-w-0 items-center gap-2">
+                          <AgentIcon id={group.providerId} size={14} className="shrink-0 rounded-xs" />
+                          <span className="truncate">{group.baseName}</span>
+                          {modelSearch.trim() && (
+                            <span className="shrink-0 text-[10px] text-foreground-muted">
+                              {providerName}
+                            </span>
+                          )}
+                        </span>
+                        {isPicked && (
+                          <Check className="size-3.5 shrink-0 text-blue-400" strokeWidth={2.5} />
+                        )}
+                      </button>
+                    );
+                  })
+                )}
+              </div>
+
+              {/* Alt Düşünme Seviyesi Şeridi (XHigh asla açılmaz) */}
+              <div className="flex shrink-0 items-center justify-between gap-2 border-t border-border/80 bg-background/40 px-3 py-2">
+                <div className="flex items-center gap-1.5">
+                  <span className="text-[11px] font-medium text-foreground-muted">Düşünme</span>
+                  <span className="rounded bg-foreground/[0.06] px-1.5 py-0.5 text-[9.5px] text-foreground-muted">
+                    XHigh kapalı
+                  </span>
+                </div>
+                <div
+                  className="inline-flex rounded-md border border-border/80 bg-background/70 p-0.5"
+                  role="radiogroup"
+                  aria-label="Rol düşünme seviyesi"
+                >
+                  {activeRoleMeta.allowedEfforts.map((level) => {
+                    const picked = activeSlot.effort === level;
+                    return (
+                      <button
+                        key={level}
+                        type="button"
+                        role="radio"
+                        aria-checked={picked}
+                        onClick={() => selectEffortForActiveRole(level)}
+                        className={
+                          picked
+                            ? 'cursor-pointer rounded bg-foreground/[0.14] px-2.5 py-0.5 text-[11px] font-semibold text-foreground'
+                            : 'cursor-pointer rounded px-2.5 py-0.5 text-[11px] text-foreground-muted hover:text-foreground'
+                        }
+                      >
+                        {EFFORT_LABELS[level]}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            </>
+          ) : (
+            /* Koruma & Ayarlar Paneli (Ferah dikey satırlar) */
+            <div className="flex min-h-0 flex-1 flex-col overflow-y-auto p-3">
+              <div className="mb-2 flex items-center justify-between gap-2">
+                <span className="text-[12px] font-semibold text-foreground">
+                  Koruma duvarı ve kota kalkanı
+                </span>
+                <div className="flex items-center gap-1.5 text-[11px] text-foreground-muted">
+                  <span>Paralel:</span>
+                  <div className="inline-flex rounded-md border border-border/80 bg-background/70 p-0.5">
+                    {[
+                      { value: 2, label: '2' },
+                      { value: 3, label: '3' },
+                      { value: 4, label: '4' },
+                      { value: 0, label: '∞' },
+                    ].map((opt) => (
+                      <button
+                        key={opt.value}
+                        type="button"
+                        onClick={() => setMaxParallel(opt.value)}
+                        className={
+                          maxParallel === opt.value
+                            ? 'cursor-pointer rounded bg-emerald-500/20 px-1.5 py-0.5 text-[10.5px] font-semibold text-emerald-300'
+                            : 'cursor-pointer rounded px-1.5 py-0.5 text-[10.5px] text-foreground-muted hover:text-foreground'
+                        }
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              </div>
+
+              <div className="space-y-1">
+                <GuardSettingRow
+                  icon={<Lock className="size-3.5 text-rose-400" />}
+                  title="Koruma duvarı"
+                  description=".env, gizli anahtar ve migration dosyaları onaysız birleşmez"
+                  checked={draft.offLimitsWall}
+                  onToggle={() =>
+                    setDraft((prev) => ({ ...prev, offLimitsWall: !prev.offLimitsWall }))
+                  }
+                />
+                <GuardSettingRow
+                  icon={<FlaskConical className="size-3.5 text-emerald-400" />}
+                  title="Test geçmeden bitirme engeli"
+                  description="Kanıt komutları ve müfettiş geçmeden görev kapanmaz"
+                  checked={draft.enforceProofGate}
+                  onToggle={() =>
+                    setDraft((prev) => ({ ...prev, enforceProofGate: !prev.enforceProofGate }))
+                  }
+                />
+                <GuardSettingRow
+                  icon={<Sparkles className="size-3.5 text-blue-400" />}
+                  title="4K+ önbellek kilidi"
+                  description="Sabit proje kuralları en başta kilitlenir (-%95 giriş maliyeti)"
+                  checked={draft.lockStablePrefix}
+                  onToggle={() =>
+                    setDraft((prev) => ({ ...prev, lockStablePrefix: !prev.lockStablePrefix }))
+                  }
+                />
+                <GuardSettingRow
+                  icon={<GitBranch className="size-3.5 text-emerald-400" />}
+                  title="İzole Git çalışma dalları"
+                  description="Her paralel işçi kendi dalında çalışır, dosya çakışması olmaz"
+                  checked={isolateWorktrees}
+                  onToggle={() => setIsolateWorktrees((v) => !v)}
+                />
+                <GuardSettingRow
+                  icon={<Crown className="size-3.5 text-blue-400" />}
+                  title="Şef doğrudan kod yazmasın"
+                  description="Pahalı şef sadece planlar ve karar verir, kodu işçiler yazar"
+                  checked={draft.leadNoCodeEdit}
+                  onToggle={() =>
+                    setDraft((prev) => ({ ...prev, leadNoCodeEdit: !prev.leadNoCodeEdit }))
+                  }
+                />
+                <GuardSettingRow
+                  icon={<UserCheck className="size-3.5 text-amber-400" />}
+                  title="Birleştirmede son söz bende"
+                  description="Açık onayın olmadan ana dala commit veya push yapılmaz"
+                  checked={draft.requireUserMergeApproval}
+                  onToggle={() =>
+                    setDraft((prev) => ({
+                      ...prev,
+                      requireUserMergeApproval: !prev.requireUserMergeApproval,
+                    }))
+                  }
+                />
+                <GuardSettingRow
+                  icon={<Check className="size-3.5 text-sky-400" />}
+                  title="İşçilere otomatik araç izni"
+                  description="Paralel işçiler her dosya düzenlemesinde takılmadan ilerler"
+                  checked={autoApproveWorkers}
+                  onToggle={() => setAutoApproveWorkers((v) => !v)}
+                />
               </div>
             </div>
-          </div>
-
-          <div className="flex flex-wrap gap-1.5">
-            <GuardToggleChip
-              active={draft.offLimitsWall}
-              icon={<Lock className="size-3" />}
-              label="Koruma duvarı (.env / gizli)"
-              onClick={() =>
-                setDraft((prev) => ({ ...prev, offLimitsWall: !prev.offLimitsWall }))
-              }
-            />
-            <GuardToggleChip
-              active={draft.enforceProofGate}
-              icon={<FlaskConical className="size-3" />}
-              label="Test geçmeden bitirme engeli"
-              onClick={() =>
-                setDraft((prev) => ({ ...prev, enforceProofGate: !prev.enforceProofGate }))
-              }
-            />
-            <GuardToggleChip
-              active={draft.lockStablePrefix}
-              icon={<Sparkles className="size-3" />}
-              label="4K+ önbellek kilidi (-%95)"
-              onClick={() =>
-                setDraft((prev) => ({ ...prev, lockStablePrefix: !prev.lockStablePrefix }))
-              }
-            />
-            <GuardToggleChip
-              active={isolateWorktrees}
-              icon={<GitBranch className="size-3" />}
-              label="İzole Git dalları"
-              onClick={() => setIsolateWorktrees((v) => !v)}
-            />
-            <GuardToggleChip
-              active={draft.leadNoCodeEdit}
-              icon={<Crown className="size-3" />}
-              label="Şef kod yazmasın"
-              onClick={() =>
-                setDraft((prev) => ({ ...prev, leadNoCodeEdit: !prev.leadNoCodeEdit }))
-              }
-            />
-            <GuardToggleChip
-              active={draft.requireUserMergeApproval}
-              icon={<UserCheck className="size-3" />}
-              label="Son onay bende"
-              onClick={() =>
-                setDraft((prev) => ({
-                  ...prev,
-                  requireUserMergeApproval: !prev.requireUserMergeApproval,
-                }))
-              }
-            />
-            <GuardToggleChip
-              active={autoApproveWorkers}
-              icon={<Check className="size-3" />}
-              label="İşçilere otomatik araç izni"
-              onClick={() => setAutoApproveWorkers((v) => !v)}
-            />
-          </div>
+          )}
         </div>
       </div>
 
-      {/* Alt Onay ve Başlatma Çubuğu */}
-      <div className="flex shrink-0 items-center justify-between gap-2 border-t border-border/80 bg-(--em-surface-base) px-3.5 py-2">
+      {/* Kompakt Alt Onay Çubuğu (Normal seçicinin Vazgeç / Tamam çizgisinde!) */}
+      <div className="flex shrink-0 items-center justify-between gap-2 border-t border-border/80 bg-(--em-surface-base) px-3 py-2">
         <div className="flex min-w-0 items-center gap-2">
           {isActive && onExitTeamMode ? (
             <button
@@ -615,18 +948,14 @@ export function AgentTeamPickerPanel({
               onClick={() => {
                 void onExitTeamMode().then(() => onClose());
               }}
-              className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-border/80 bg-background/50 px-2 py-1 text-[11px] font-medium text-foreground-muted transition-colors hover:bg-foreground/[0.08] hover:text-foreground disabled:cursor-not-allowed disabled:opacity-50"
+              className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-md border border-border/80 bg-background/50 px-2 py-1 text-[11px] font-medium text-foreground-muted transition-colors hover:bg-foreground/[0.08] hover:text-foreground disabled:cursor-not-allowed disabled:opacity-50"
             >
               <RotateCcw className="size-3" />
               Tekil moda dön
             </button>
           ) : (
-            <span className="truncate text-[11px] text-foreground-muted">
-              {candidates.length === 0
-                ? 'Önce en az bir yapay zeka sağlayıcısı kurulu olmalı'
-                : hasMessages
-                  ? `Bağlam korunarak ${compactModelName(draft.lead, candidates)} şefliğinde geçilir`
-                  : `Şef: ${compactModelName(draft.lead, candidates)} · Mevcut tekil modlar korunur`}
+            <span className="truncate text-[11px] text-foreground-muted" title={compactChain}>
+              {candidates.length === 0 ? 'Kurulu yapay zeka bulunamadı' : compactChain}
             </span>
           )}
         </div>
@@ -644,14 +973,9 @@ export function AgentTeamPickerPanel({
             disabled={submitting || isBusy || candidates.length === 0}
             onClick={() => void handleConfirm()}
             data-agent-team-activate="true"
-            className="inline-flex cursor-pointer items-center gap-1.5 rounded-md bg-gradient-to-r from-blue-600 via-emerald-600 to-teal-600 px-3 py-1 text-xs font-semibold text-white shadow-xs transition-all hover:brightness-110 disabled:cursor-not-allowed disabled:opacity-45"
+            className="inline-flex cursor-pointer items-center gap-1.5 rounded-md bg-blue-600 px-3 py-1 text-xs font-semibold text-white shadow-xs transition-colors hover:bg-blue-500 disabled:cursor-not-allowed disabled:opacity-45"
           >
-            <Sparkles className="size-3" />
-            {submitting
-              ? 'Hazırlanıyor…'
-              : isActive
-                ? 'Takımı Güncelle'
-                : 'Ajan Takımını Başlat'}
+            {submitting ? 'Hazırlanıyor…' : isActive ? 'Güncelle' : 'Takımı Başlat'}
           </button>
         </div>
       </div>
@@ -659,187 +983,45 @@ export function AgentTeamPickerPanel({
   );
 }
 
-const ACCENT_CARD_CLASSES = {
-  blue: 'border-blue-500/25 bg-gradient-to-br from-blue-500/[0.07] via-background/60 to-background/40',
-  emerald:
-    'border-emerald-500/25 bg-gradient-to-br from-emerald-500/[0.07] via-background/60 to-background/40',
-  rose: 'border-rose-500/25 bg-gradient-to-br from-rose-500/[0.07] via-background/60 to-background/40',
-  amber:
-    'border-amber-500/25 bg-gradient-to-br from-amber-500/[0.07] via-background/60 to-background/40',
-} as const;
-
-const ACCENT_NUM_CLASSES = {
-  blue: 'bg-blue-500/20 text-blue-300',
-  emerald: 'bg-emerald-500/20 text-emerald-300',
-  rose: 'bg-rose-500/20 text-rose-300',
-  amber: 'bg-amber-500/20 text-amber-300',
-} as const;
-
-function RoleTierCard({
-  index,
+function GuardSettingRow({
+  icon,
   title,
-  subtitle,
-  accent,
-  icon,
-  badges,
-  badgeWarning = false,
-  dimmed = false,
-  slot,
-  choices,
-  candidates,
-  onChangeModel,
-  onChangeEffort,
-  allowedEfforts,
-  headerToggle,
+  description,
+  checked,
+  onToggle,
 }: {
-  index: string;
+  icon: React.ReactNode;
   title: string;
-  subtitle: string;
-  accent: keyof typeof ACCENT_CARD_CLASSES;
-  icon: React.ReactNode;
-  badges: readonly string[];
-  badgeWarning?: boolean;
-  dimmed?: boolean;
-  slot: OrchestraTeamRoleSlot;
-  choices: readonly RoleModelChoice[];
-  candidates: readonly TeamCandidateAgent[];
-  onChangeModel: (encodedKey: string) => void;
-  onChangeEffort: (effort: TeamEffortLevel) => void;
-  allowedEfforts: readonly TeamEffortLevel[];
-  headerToggle?: { checked: boolean; onToggle: () => void };
-}) {
-  const currentKey = `${slot.providerId}::${slot.modelId}`;
-  const hasExactChoice = choices.some((item) => item.key === currentKey);
-
-  return (
-    <div
-      className={`flex flex-col gap-1.5 rounded-lg border p-2.5 transition-opacity ${ACCENT_CARD_CLASSES[accent]} ${dimmed ? 'opacity-55' : ''}`}
-    >
-      <div className="flex items-center justify-between gap-1.5">
-        <div className="flex min-w-0 items-center gap-1.5">
-          <span
-            className={`inline-flex h-4 items-center rounded px-1 font-mono text-[9.5px] font-bold ${ACCENT_NUM_CLASSES[accent]}`}
-          >
-            {index}
-          </span>
-          {icon}
-          <span className="truncate text-[12px] font-semibold text-foreground">{title}</span>
-        </div>
-        {headerToggle && (
-          <button
-            type="button"
-            role="switch"
-            aria-checked={headerToggle.checked}
-            onClick={headerToggle.onToggle}
-            className={
-              headerToggle.checked
-                ? 'cursor-pointer rounded-full border border-amber-500/40 bg-amber-500/20 px-1.5 py-0.5 text-[9.5px] font-semibold text-amber-300'
-                : 'cursor-pointer rounded-full border border-border bg-background/60 px-1.5 py-0.5 text-[9.5px] font-medium text-foreground-muted'
-            }
-          >
-            {headerToggle.checked ? 'Açık' : 'Kapalı'}
-          </button>
-        )}
-      </div>
-
-      {/* Model seçici + efor kademesi */}
-      <div className="flex items-center gap-1.5">
-        <div className="relative flex min-w-0 flex-1 items-center gap-1.5 rounded-md border border-border/80 bg-background/75 px-2 py-1">
-          <AgentIcon id={slot.providerId} size={13} className="shrink-0 rounded-xs" />
-          <select
-            aria-label={`${title} modeli`}
-            value={hasExactChoice ? currentKey : (choices[0]?.key ?? currentKey)}
-            onChange={(event) => onChangeModel(event.target.value)}
-            className="min-w-0 flex-1 cursor-pointer truncate bg-transparent text-[11px] font-medium text-foreground outline-none"
-          >
-            {!hasExactChoice && (
-              <option value={currentKey} className="bg-neutral-900 text-white">
-                {compactModelName(slot, candidates)}
-              </option>
-            )}
-            {choices.map((choice) => (
-              <option
-                key={choice.key}
-                value={choice.key}
-                className="bg-neutral-900 text-white"
-              >
-                {choice.label}
-              </option>
-            ))}
-          </select>
-        </div>
-
-        {/* Efor kademesi (asla XHigh değil) */}
-        <div
-          className="inline-flex shrink-0 rounded-md border border-border/80 bg-background/70 p-0.5"
-          role="group"
-          aria-label={`${title} düşünme seviyesi`}
-        >
-          {allowedEfforts.map((level) => {
-            const picked = slot.effort === level;
-            const label = level === 'high' ? 'High' : level === 'medium' ? 'Med' : 'Low';
-            return (
-              <button
-                key={level}
-                type="button"
-                onClick={() => onChangeEffort(level)}
-                className={
-                  picked
-                    ? 'cursor-pointer rounded bg-foreground/[0.14] px-1.5 py-0.5 text-[9.5px] font-semibold text-foreground'
-                    : 'cursor-pointer rounded px-1.5 py-0.5 text-[9.5px] text-foreground-muted hover:text-foreground'
-                }
-              >
-                {label}
-              </button>
-            );
-          })}
-        </div>
-      </div>
-
-      {/* Rozetler + kısa açıklama */}
-      <div className="flex flex-wrap items-center gap-1">
-        {badges.map((badge, idx) => (
-          <span
-            key={badge}
-            className={
-              badgeWarning && idx === 1
-                ? 'rounded bg-amber-500/20 px-1.5 py-0.5 text-[9.5px] font-semibold text-amber-300'
-                : 'rounded bg-foreground/[0.06] px-1.5 py-0.5 text-[9.5px] font-medium text-foreground-muted'
-            }
-          >
-            {badge}
-          </span>
-        ))}
-      </div>
-      <p className="text-[10.5px] leading-snug text-foreground-muted">{subtitle}</p>
-    </div>
-  );
-}
-
-function GuardToggleChip({
-  active,
-  icon,
-  label,
-  onClick,
-}: {
-  active: boolean;
-  icon: React.ReactNode;
-  label: string;
-  onClick: () => void;
+  description: string;
+  checked: boolean;
+  onToggle: () => void;
 }) {
   return (
     <button
       type="button"
-      aria-pressed={active}
-      onClick={onClick}
-      className={
-        active
-          ? 'inline-flex cursor-pointer items-center gap-1 rounded-md border border-emerald-500/35 bg-emerald-500/12 px-2 py-1 text-[10.5px] font-medium text-emerald-300 transition-colors hover:bg-emerald-500/18'
-          : 'inline-flex cursor-pointer items-center gap-1 rounded-md border border-border/75 bg-background/50 px-2 py-1 text-[10.5px] font-medium text-foreground-muted transition-colors hover:bg-foreground/[0.06] hover:text-foreground'
-      }
+      role="switch"
+      aria-checked={checked}
+      onClick={onToggle}
+      className="flex w-full cursor-pointer items-center justify-between gap-2.5 rounded-md px-2 py-1.5 text-left transition-colors hover:bg-foreground/[0.05]"
     >
-      {icon}
-      <span>{label}</span>
+      <div className="flex min-w-0 items-start gap-2">
+        <span className="mt-0.5 shrink-0">{icon}</span>
+        <div className="min-w-0">
+          <div className="text-[11.5px] font-medium text-foreground">{title}</div>
+          <div className="text-[10px] leading-snug text-foreground-muted">{description}</div>
+        </div>
+      </div>
+      <span
+        className={`relative inline-flex h-4 w-7 shrink-0 items-center rounded-full transition-colors ${
+          checked ? 'bg-emerald-500/80' : 'bg-foreground/15'
+        }`}
+      >
+        <span
+          className={`inline-block size-3 rounded-full bg-white shadow-xs transition-transform ${
+            checked ? 'translate-x-3.5' : 'translate-x-0.5'
+          }`}
+        />
+      </span>
     </button>
   );
 }

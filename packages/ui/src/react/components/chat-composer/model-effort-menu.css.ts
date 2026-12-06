@@ -106,13 +106,13 @@ export const pickerRootWide = style({
 });
 
 export const pickerRootCustomWide = style({
-  width: 'min(47rem, calc(100vw - 1.5rem))',
+  width: 'min(38.5rem, calc(100vw - 1.5rem))',
 });
 
 export const pickerBodyCustom = style({
-  height: 'auto',
-  minHeight: '22rem',
-  maxHeight: 'min(34rem, calc(100vh - 5rem))',
+  height: '23.5rem',
+  minHeight: '20rem',
+  maxHeight: 'min(26rem, calc(100vh - 5rem))',
 });
 
 export const customTabStage = style({
