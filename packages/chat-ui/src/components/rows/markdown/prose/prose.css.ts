@@ -8,6 +8,7 @@ export const pline = style({
   position: 'absolute',
   display: 'flex',
   alignItems: 'baseline',
+  userSelect: 'text',
 });
 
 /**
@@ -21,6 +22,7 @@ export const pf = style({
   position: 'absolute',
   top: '50%',
   transform: 'translateY(-50%)',
+  userSelect: 'text',
 });
 
 export const pfBody = style({
@@ -129,6 +131,7 @@ export const pbullet = style({
   fontSize: vars.typeBodyFontSize,
   fontFamily: vars.typeBodyFontFamily,
   lineHeight: 1,
+  userSelect: 'none',
   // color — applied via visual class in Prose.tsx
 });
 
@@ -143,6 +146,7 @@ export const pnumber = style({
   fontFamily: vars.typeBodyFontFamily,
   lineHeight: 1,
   whiteSpace: 'nowrap',
+  userSelect: 'none',
 });
 
 export const pquoteRail = style({
@@ -150,6 +154,7 @@ export const pquoteRail = style({
   top: 0,
   bottom: 0,
   width: '3px',
+  userSelect: 'none',
   // background and borderRadius — applied in Prose.tsx via visual class
 });
 

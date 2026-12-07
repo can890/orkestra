@@ -263,6 +263,7 @@ function ProseLine(props: {
   return (
     <div
       class={pline}
+      data-selectable-line=""
       style={{
         top: `${props.line.top}px`,
         left: `${props.line.left}px`,
@@ -377,7 +378,7 @@ export function Prose(props: ProseProps) {
   });
 
   return (
-    <BlockFrame layout={props.block}>
+    <BlockFrame layout={props.block} selectableBlock="prose">
       <Show when={props.block.quoteRail}>
         <ProseQuoteRail left={(props.block.lines[0]?.left ?? 18) - 10} />
       </Show>

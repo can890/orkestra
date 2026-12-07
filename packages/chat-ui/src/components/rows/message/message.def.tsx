@@ -10,9 +10,9 @@ import type { Block } from '@core/markdown/document';
 import { blockPlainText } from '@core/markdown/plain-text';
 import type { SegmentCtx } from '@core/units';
 import { defineUnit } from '@core/units';
+import { formatTurnFoldDuration } from '@state/turn-fold';
 import { pxTokens } from '@styles/px-tokens';
 import { assignInlineVars } from '@vanilla-extract/dynamic';
-import { formatTurnFoldDuration } from '@state/turn-fold';
 import { Show, createMemo } from 'solid-js';
 import type { ChatMessage } from '@/model';
 import { formatClockTime, formatFullMessageTime, useMinuteClock } from './format-time';
@@ -155,7 +155,7 @@ function AssistantRender(props: { data: ChatMessage; ctx: RenderCtx; vars: Messa
     >
       <div class={srOnly}>{plainText()}</div>
       <StreamContext.Provider value={props.data.streaming ? streamAnimation : null}>
-        <Show when={stack()}>{(s) => <BlockStackView node={s()} />}</Show>
+        <Show when={stack()}>{(s) => <BlockStackView node={s()} messageBodyRole={role()} />}</Show>
       </StreamContext.Provider>
       <Show when={props.data.role === 'assistant'}>
         <div

@@ -112,7 +112,15 @@ beforeEach(() => {
   });
 });
 
-function Harness({ initialValue = '' }: { initialValue?: string }) {
+function Harness({
+  initialValue = '',
+  onRegisterStop,
+  onSubmit,
+}: {
+  initialValue?: string;
+  onRegisterStop?: (stop: (() => void) | null) => void;
+  onSubmit?: (text: string) => void;
+}) {
   const [model] = useState(() => new PromptEditorModel({ text: initialValue }));
   const editorRef = useRef<PromptEditorRef | null>(model);
   const [scope, setScope] = useState<HTMLDivElement | null>(null);
@@ -123,7 +131,22 @@ function Harness({ initialValue = '' }: { initialValue?: string }) {
   return (
     <div ref={setScope} className="dark emdark bg-background p-4 text-foreground">
       <div data-testid="live-editor-text">{snapshot.text}</div>
-      <DictationButton editorApiRef={editorRef} shortcutScope={scope} />
+      <DictationButton
+        editorApiRef={editorRef}
+        shortcutScope={scope}
+        onRegisterStop={onRegisterStop}
+      />
+      <button
+        type="button"
+        data-testid="mock-send-btn"
+        onClick={() => {
+          const text = model.getText();
+          model.clear();
+          onSubmit?.(text);
+        }}
+      >
+        Gönder
+      </button>
     </div>
   );
 }
@@ -193,6 +216,57 @@ describe('DictationButton — anlık canlı akışlı yazma', () => {
       expect(editorText()).toBe('Mevcut taslak');
     });
     expect(cancelStreamSpy).toHaveBeenCalledWith({ sessionId: 'live-1' });
+
+    await screen.unmount();
+  });
+
+  it('konuşma sürerken Gönder düğmesine basılınca mikrofon anında susar ve kutu boş kalır', async () => {
+    let stopDictation: (() => void) | null = null;
+    const sent: string[] = [];
+    const screen = await render(
+      <Harness
+        onRegisterStop={(stop) => {
+          stopDictation = stop;
+        }}
+        onSubmit={(text) => {
+          stopDictation?.();
+          sent.push(text);
+        }}
+      />
+    );
+    const micBtn = () => screen.container.querySelector('button[data-dictation-state]')!;
+    const sendBtn = () =>
+      screen.container.querySelector('[data-testid="mock-send-btn"]') as HTMLButtonElement;
+    const editorText = () =>
+      screen.container.querySelector('[data-testid="live-editor-text"]')?.textContent ?? '';
+
+    (micBtn() as HTMLButtonElement).click();
+    await vi.waitFor(() => {
+      expect(micBtn().getAttribute('data-dictation-state')).toBe('recording');
+    });
+
+    // Canlı metin kutuya yazılır
+    emitAudioChunk(4096);
+    await vi.waitFor(() => {
+      expect(editorText()).toBe('Merhaba');
+    });
+
+    // Kullanıcı mikrofonu durdurmadan doğrudan Gönder'e basar
+    sendBtn().click();
+
+    await vi.waitFor(() => {
+      expect(micBtn().getAttribute('data-dictation-state')).toBe('idle');
+      expect(editorText()).toBe('');
+    });
+    expect(sent).toEqual(['Merhaba']);
+    expect(cancelStreamSpy).toHaveBeenCalledWith({ sessionId: 'live-1' });
+
+    // Gönderim sonrasında gecikmeli ses parçası gelse bile kutu kesinlikle boş kalır
+    const callsBefore = pushChunkSpy.mock.calls.length;
+    emitAudioChunk(4096);
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    expect(pushChunkSpy.mock.calls.length).toBe(callsBefore);
+    expect(editorText()).toBe('');
 
     await screen.unmount();
   });

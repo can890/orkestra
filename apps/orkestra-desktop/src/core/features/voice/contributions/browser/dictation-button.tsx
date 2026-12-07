@@ -27,6 +27,8 @@ export type DictationButtonProps = {
   disabled?: boolean;
   /** "Dikte bitince otomatik gönder" açıksa yazdırılan tam metinle gönderimi tetikler. */
   onSubmitAfterDictation?: (text: string) => void;
+  /** Kullanıcı gönderim yaptığında aktif dikteyi anında kesmek için durdurucuyu kaydeder. */
+  onRegisterStop?: (stop: (() => void) | null) => void;
 };
 
 /** Metni imlece ekler; insertText verilen öğe düz metin olarak eklenir (ardından bir boşluk). */
@@ -51,6 +53,7 @@ export function DictationButton({
   shortcutScope,
   disabled,
   onSubmitAfterDictation,
+  onRegisterStop,
 }: DictationButtonProps) {
   const liveRangeRef = useRef<{ from: number; to: number; prefix: string } | null>(null);
 
@@ -109,6 +112,7 @@ export function DictationButton({
       if (meta?.autoSend && onSubmitAfterDictation) {
         const fullText = editor.getText();
         if (fullText.trim()) {
+          editor.clear();
           onSubmitAfterDictation(fullText);
           return;
         }
@@ -133,13 +137,23 @@ export function DictationButton({
     },
     []
   );
-  const { state, toggle, cancel } = useDictation({
+  const { state, toggle, cancel, abortSilently } = useDictation({
     onLiveStart: handleLiveStart,
     onLiveTranscript: handleLiveTranscript,
     onLiveCancel: handleLiveCancel,
     onTranscript: handleTranscript,
     onError: handleError,
   });
+
+  const stopForSubmit = useCallback(() => {
+    liveRangeRef.current = null;
+    abortSilently();
+  }, [abortSilently]);
+
+  useEffect(() => {
+    onRegisterStop?.(stopForSubmit);
+    return () => onRegisterStop?.(null);
+  }, [onRegisterStop, stopForSubmit]);
 
   // Kayıt süresini düzenli aralıkla güncelle.
   const [now, setNow] = useState(() => Date.now());

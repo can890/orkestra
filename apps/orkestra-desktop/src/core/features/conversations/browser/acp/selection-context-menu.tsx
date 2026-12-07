@@ -3,6 +3,11 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { redactSensitiveText } from '@core/features/secrets/api/redact';
 import { useAppSettingsKey } from '@core/features/settings/api/browser/use-app-settings-key';
+import {
+  extractCleanElementText,
+  extractCleanSelectionText,
+  selectSelectableContents,
+} from './chat-text-selection';
 
 type MenuState = {
   x: number;
@@ -15,22 +20,23 @@ type MenuState = {
   messageText: string;
   /** Ayni blogun markdown'a serilestirilmis hali. */
   messageMarkdown: string;
+  /** Sag tiklanan paragraf/blok ogesi (varsa). */
+  blockElement: HTMLElement | null;
+  /** Sag tiklanan mesaj govdesi ogesi (varsa). */
+  messageElement: HTMLElement | null;
 };
 
 /** Sag tiklanan hedeften en yakin <a href> baglantisinin adresini okur. */
 export function extractLinkHref(target: EventTarget | null): string {
   const element =
-    target instanceof Element
-      ? target
-      : target instanceof Node
-        ? target.parentElement
-        : null;
+    target instanceof Element ? target : target instanceof Node ? target.parentElement : null;
   const anchor = element?.closest<HTMLAnchorElement>('a[href]') ?? null;
   if (!anchor) return '';
   return (anchor.getAttribute('href') ?? anchor.href ?? '').trim();
 }
 
 const MESSAGE_SELECTORS = [
+  '[data-chat-message-body]',
   '[data-unit-id]',
   '[data-message-id]',
   '[data-testid="chat-message"]',
@@ -39,6 +45,8 @@ const MESSAGE_SELECTORS = [
   'li',
 ].join(',');
 
+const BLOCK_SELECTORS = '[data-selectable-block], p, li, pre, blockquote';
+
 /** Mesaj DOM'unu kabaca markdown'a cevirir (baslik, liste, kod, link, vurgu). */
 function htmlToMarkdown(node: Node): string {
   if (node.nodeType === Node.TEXT_NODE) return node.textContent ?? '';
@@ -46,6 +54,23 @@ function htmlToMarkdown(node: Node): string {
 
   const el = node as HTMLElement;
   if (el.hidden || el.getAttribute('aria-hidden') === 'true') return '';
+  if (el.tagName === 'BUTTON') return '';
+
+  // Prose duz metin blogunda yumusak sarilmis satirlar tek paragraf olarak birlestirilir.
+  if (el.getAttribute('data-selectable-block') === 'prose') {
+    const lines = Array.from(el.querySelectorAll('[data-selectable-line]'));
+    if (lines.length > 0) {
+      const joined = lines
+        .map((line) => Array.from(line.childNodes).map(htmlToMarkdown).join(''))
+        .reduce((acc, part) => {
+          if (!acc) return part;
+          if (/\s$/.test(acc) || /^\s/.test(part)) return acc + part;
+          return `${acc} ${part}`;
+        }, '')
+        .trim();
+      return joined ? `${joined}\n\n` : '';
+    }
+  }
 
   const tag = el.tagName.toLowerCase();
   const children = () => Array.from(el.childNodes).map(htmlToMarkdown).join('');
@@ -163,9 +188,10 @@ export function useSelectionContextMenu(options: {
     if (target.closest('img')) return;
 
     const linkHref = extractLinkHref(target);
-    const selection = (window.getSelection()?.toString() ?? '').trim();
+    const selection = extractCleanSelectionText(window.getSelection()).trim();
     const container = target.closest<HTMLElement>(MESSAGE_SELECTORS) ?? null;
-    const messageText = (container?.innerText ?? '').trim();
+    const blockElement = target.closest<HTMLElement>(BLOCK_SELECTORS) ?? null;
+    const messageText = container ? extractCleanElementText(container) : '';
     if (!linkHref && !selection && !messageText) return;
 
     event.preventDefault();
@@ -176,6 +202,8 @@ export function useSelectionContextMenu(options: {
       selection,
       messageText,
       messageMarkdown: container ? tidy(htmlToMarkdown(container)) : '',
+      blockElement,
+      messageElement: container,
     });
   }, []);
 
@@ -200,7 +228,8 @@ export function useSelectionContextMenu(options: {
   const items = useMemo(() => {
     if (!menu) return [];
     const sanitize = (text: string) => (shouldRedact ? redactSensitiveText(text) : text);
-    const { linkHref, selection, messageText, messageMarkdown } = menu;
+    const { linkHref, selection, messageText, messageMarkdown, blockElement, messageElement } =
+      menu;
     return [
       ...(linkHref
         ? [
@@ -245,6 +274,31 @@ export function useSelectionContextMenu(options: {
             },
           ]
         : []),
+      { id: 'sep-select', label: '-', enabled: false, run: () => {} },
+      ...(blockElement
+        ? [
+            {
+              id: 'select-paragraph',
+              label: 'Paragrafı seç',
+              enabled: true,
+              run: () => {
+                selectSelectableContents(blockElement);
+              },
+            },
+          ]
+        : []),
+      ...(messageElement
+        ? [
+            {
+              id: 'select-message',
+              label: 'Tüm mesajı seç',
+              enabled: true,
+              run: () => {
+                selectSelectableContents(messageElement);
+              },
+            },
+          ]
+        : []),
       { id: 'sep', label: '-', enabled: false, run: () => {} },
       {
         id: 'copy-message',
@@ -266,8 +320,8 @@ export function useSelectionContextMenu(options: {
         <div
           className="fixed z-[1000] min-w-56 rounded-md border border-(--em-border) bg-(--em-surface) py-1 text-sm shadow-lg"
           style={{
-            left: Math.min(menu.x, window.innerWidth - 260),
-            top: Math.min(menu.y, window.innerHeight - 260),
+            left: Math.max(8, Math.min(menu.x, window.innerWidth - 260)),
+            top: Math.max(8, Math.min(menu.y, window.innerHeight - 340)),
           }}
           onMouseDown={(e) => e.stopPropagation()}
           onContextMenu={(e) => e.preventDefault()}

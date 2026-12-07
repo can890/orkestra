@@ -12,7 +12,6 @@ import {
 import type { RenderCtx } from '@core/define';
 import { blockPlainText } from '@core/markdown/plain-text';
 import { pxTokens } from '@styles/px-tokens';
-import { vars as themeVars } from '@styles/theme.css';
 import { assignInlineVars } from '@vanilla-extract/dynamic';
 import { For, Show, createMemo, createResource } from 'solid-js';
 import type { ChatMediaGalleryItem } from '@/commands';
@@ -31,8 +30,8 @@ import {
   userInnerWidth,
   userMessageGeometry,
 } from './metrics';
-import { srOnly } from './message.css';
 import { PEER_MESSAGE_HEADER_HEIGHT, parsePeerChatMessage } from './peer-chat-message';
+import { srOnly } from './message.css';
 import {
   attachFileName,
   attachFilePill,
@@ -53,6 +52,7 @@ import {
   userTimestamp,
 } from './user-message.css';
 import { actionTooltipEnd } from '@components/primitives/action-tooltip.css';
+import { vars as themeVars } from '@styles/theme.css';
 
 /**
  * Kullanıcının kendi mesajı, Claude uygulamasındaki gibi: sağa yaslı, metni saran, kenarlıksız,
@@ -278,7 +278,9 @@ export function UserMessageCard(props: { data: ChatMessage; ctx: RenderCtx; vars
               </div>
             )}
           </Show>
-          <Show when={geometry()?.stack}>{(s) => <BlockStackView node={s()} />}</Show>
+          <Show when={geometry()?.stack}>
+            {(s) => <BlockStackView node={s()} messageBodyRole="user" />}
+          </Show>
         </div>
       </Show>
       <div class={userActionBar} style={{ height: `${props.vars.userFooterH}px` }}>

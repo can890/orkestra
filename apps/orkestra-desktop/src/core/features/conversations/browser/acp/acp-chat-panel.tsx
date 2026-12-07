@@ -210,6 +210,7 @@ import {
   parseComposerBangCommand,
 } from './chat-mini-terminal-controller';
 import { ChatSessionMetricsStrip } from './chat-session-metrics';
+import { createChatSelectionHandlers } from './chat-text-selection';
 import { ChildSubagentApprovals } from './child-subagent-approvals';
 import { CitationQueueTray, formatCitationsMarkdown, type QueuedCitation } from './citation-queue';
 import { EditMessageChip, ReplyQuoteChip } from './composer-context-chips';
@@ -1027,11 +1028,18 @@ const ComposerForStore = observer(function ComposerForStore({
     ? activeOrchestraSession.settings.teamBlueprint
     : null;
 
+  const stopDictationRef = useRef<(() => void) | null>(null);
+  const registerStopDictation = useCallback((stop: (() => void) | null) => {
+    stopDictationRef.current = stop;
+  }, []);
+
   const handleSubmit = useCallback(
     (value: string, placement?: PromptPlacement) => {
       if (uploadsPending > 0) return;
       const promptAttachments = store.draftAttachments;
       if (!value.trim() && promptAttachments.length === 0) return;
+      // Kullanıcı gönderim yaptığında aktif sesli dikteyi anında durdur; kutuya yeni metin düşmesin.
+      stopDictationRef.current?.();
 
       // Claude Code tarzı `!komut` hızlı kabuk modu: yapay zeka turu harcamadan doğrudan sohbet içi
       // canlı mini terminalde çalıştır.
@@ -2723,6 +2731,7 @@ const ComposerForStore = observer(function ComposerForStore({
                   shortcutScope={composerSlot}
                   disabled={Boolean(disabledReason)}
                   onSubmitAfterDictation={handleSubmit}
+                  onRegisterStop={registerStopDictation}
                 />
               </div>
             }
@@ -2887,6 +2896,7 @@ export const AcpChatPanel = observer(function AcpChatPanel() {
     onAddToDraft: handleAddToDraft,
     onAddCitation: handleAddCitation,
   });
+  const chatSelectionHandlers = useMemo(() => createChatSelectionHandlers(), []);
   const viewRef = useRef<ChatView | null>(null);
   const [composerSlot, setComposerSlot] = useState<HTMLElement | null>(null);
   const [heroSlot, setHeroSlot] = useState<HTMLElement | null>(null);
@@ -3767,6 +3777,8 @@ export const AcpChatPanel = observer(function AcpChatPanel() {
       ref={rootRef}
       onFocusCapture={() => setFocusedChatConversation(activeConversationId)}
       onPointerDownCapture={() => setFocusedChatConversation(activeConversationId)}
+      onMouseDown={chatSelectionHandlers.onMouseDown}
+      onCopy={chatSelectionHandlers.onCopy}
       onContextMenu={selectionMenu.onContextMenu}
       onDragEnter={handlePanelDragEnter}
       onDragOver={handlePanelDragOver}

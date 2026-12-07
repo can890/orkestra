@@ -27,7 +27,7 @@ export type TableProps = {
 
 export function Table(props: TableProps) {
   return (
-    <BlockFrame layout={props.block}>
+    <BlockFrame layout={props.block} selectableBlock="table">
       <div class={tableScroll}>
         <table
           class={pchatTable}

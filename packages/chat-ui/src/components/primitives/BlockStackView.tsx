@@ -14,12 +14,16 @@ function BlockLeafRender(props: { node: Measured<BlockLeafLayout> }) {
 
 export type BlockStackViewProps = {
   node: Measured<StackLayout>;
+  messageBodyRole?: 'assistant' | 'user' | 'thought';
 };
 
 export function BlockStackView(props: BlockStackViewProps) {
   const placed = () => props.node.layout.placed;
   return (
-    <div style={{ position: 'relative', height: `${props.node.height}px`, width: '100%' }}>
+    <div
+      data-chat-message-body={props.messageBodyRole}
+      style={{ position: 'relative', height: `${props.node.height}px`, width: '100%' }}
+    >
       {/*
        * Key by reference. stack() rebuilds placed[] with fresh wrapper objects
        * every layout pass, so <For> recreates each row on every streaming chunk.

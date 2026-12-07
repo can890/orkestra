@@ -33,6 +33,7 @@ export const srOnly = style({
   clip: 'rect(0, 0, 0, 0)',
   whiteSpace: 'nowrap',
   borderWidth: 0,
+  userSelect: 'none',
 });
 
 export const footerRow = style({
@@ -43,6 +44,7 @@ export const footerRow = style({
   bottom: 0,
   left: 0,
   right: 0,
+  userSelect: 'none',
 });
 
 export const assistantActionReveal = style({

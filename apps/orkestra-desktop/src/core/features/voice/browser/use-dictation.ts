@@ -73,6 +73,8 @@ export type DictationController = {
   state: DictationState;
   toggle: () => void;
   cancel: () => void;
+  /** Gönderim anında dikteyi sessizce kapatır; editördeki metne dokunmaz. */
+  abortSilently: () => void;
   dismiss: () => void;
 };
 
@@ -595,14 +597,39 @@ export function useDictation({
       session.cancelled = true;
       session.abort.abort();
       if (session.streaming) {
+        session.streaming.stopping = true;
         const sid = session.streaming.streamSessionId;
         void session.streaming.client.cancelDictationStream({ sessionId: sid }).catch(() => {});
         callbacksRef.current.onLiveCancel?.();
       }
-      if (session.recorder && session.recorder.state !== 'inactive') session.recorder.stop();
+      if (session.recorder && session.recorder.state !== 'inactive') {
+        session.recorder.onstop = null;
+        session.recorder.onerror = null;
+        session.recorder.stop();
+      }
       releaseSession(session);
     }
     dispatch({ type: 'cancel' });
+  }, [releaseSession]);
+
+  const abortSilently = useCallback(() => {
+    const session = sessionRef.current;
+    if (session) {
+      session.cancelled = true;
+      session.abort.abort();
+      if (session.streaming) {
+        session.streaming.stopping = true;
+        const sid = session.streaming.streamSessionId;
+        void session.streaming.client.cancelDictationStream({ sessionId: sid }).catch(() => {});
+      }
+      if (session.recorder && session.recorder.state !== 'inactive') {
+        session.recorder.onstop = null;
+        session.recorder.onerror = null;
+        session.recorder.stop();
+      }
+      releaseSession(session);
+    }
+    dispatch({ type: 'reset' });
   }, [releaseSession]);
 
   const toggle = useCallback(() => {
@@ -633,5 +660,5 @@ export function useDictation({
     [releaseSession]
   );
 
-  return { state, toggle, cancel, dismiss };
+  return { state, toggle, cancel, abortSilently, dismiss };
 }

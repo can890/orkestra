@@ -60,6 +60,7 @@ export type BlockFrameProps = {
   layout: { top: number; height: number; id?: string };
   class?: string;
   style?: JSX.CSSProperties;
+  selectableBlock?: string;
   ref?: (el: HTMLElement) => void;
   children: JSX.Element;
 };
@@ -76,6 +77,7 @@ export function BlockFrame(props: BlockFrameProps) {
         props.ref?.(e);
       }}
       data-block-id={blockId}
+      data-selectable-block={props.selectableBlock}
       class={`${pblock}${props.class ? ` ${props.class}` : ''}`}
       style={{
         ...props.style,

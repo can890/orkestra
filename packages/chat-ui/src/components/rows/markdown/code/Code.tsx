@@ -81,13 +81,7 @@ function IconPlaySmall() {
 
 function IconStopSmall() {
   return (
-    <svg
-      width="11"
-      height="11"
-      viewBox="0 0 24 24"
-      fill="currentColor"
-      aria-hidden="true"
-    >
+    <svg width="11" height="11" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
       <rect x="5" y="5" width="14" height="14" rx="2" />
     </svg>
   );
@@ -277,7 +271,7 @@ export function Code(props: CodeProps) {
   };
 
   return (
-    <BlockFrame layout={props.block} class={codeGroup}>
+    <BlockFrame layout={props.block} class={codeGroup} selectableBlock="code">
       <Show
         when={canRunShell()}
         fallback={<CopyButton text={props.rawBlock.code} variant="overlay" label="Kodu kopyala" />}

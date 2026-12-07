@@ -15,7 +15,8 @@ export type DictationEvent =
   | { type: 'cancel' }
   | { type: 'transcribed' }
   | { type: 'failed'; message: string; needsSettings?: boolean }
-  | { type: 'dismiss' };
+  | { type: 'dismiss' }
+  | { type: 'reset' };
 
 export const initialDictationState: DictationState = { kind: 'idle' };
 
@@ -38,6 +39,8 @@ export function dictationReducer(state: DictationState, event: DictationEvent): 
         : { kind: 'error', message: event.message, needsSettings: event.needsSettings ?? false };
     case 'dismiss':
       return state.kind === 'error' ? { kind: 'idle' } : state;
+    case 'reset':
+      return state.kind === 'idle' ? state : { kind: 'idle' };
   }
 }
 

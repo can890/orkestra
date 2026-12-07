@@ -72,6 +72,7 @@ export const userActionBar = style({
   paddingTop: '4px',
   boxSizing: 'border-box',
   width: '100%',
+  userSelect: 'none',
 });
 
 /** Eylem düğmelerini saran katman — yalnız hover / odaklanmada açılır. */
