@@ -22,8 +22,6 @@ type MenuState = {
   messageMarkdown: string;
   /** Sag tiklanan paragraf/blok ogesi (varsa). */
   blockElement: HTMLElement | null;
-  /** Sag tiklanan mesaj govdesi ogesi (varsa). */
-  messageElement: HTMLElement | null;
 };
 
 /** Sag tiklanan hedeften en yakin <a href> baglantisinin adresini okur. */
@@ -203,7 +201,6 @@ export function useSelectionContextMenu(options: {
       messageText,
       messageMarkdown: container ? tidy(htmlToMarkdown(container)) : '',
       blockElement,
-      messageElement: container,
     });
   }, []);
 
@@ -228,8 +225,7 @@ export function useSelectionContextMenu(options: {
   const items = useMemo(() => {
     if (!menu) return [];
     const sanitize = (text: string) => (shouldRedact ? redactSensitiveText(text) : text);
-    const { linkHref, selection, messageText, messageMarkdown, blockElement, messageElement } =
-      menu;
+    const { linkHref, selection, messageText, messageMarkdown, blockElement } = menu;
     return [
       ...(linkHref
         ? [
@@ -283,18 +279,6 @@ export function useSelectionContextMenu(options: {
               enabled: true,
               run: () => {
                 selectSelectableContents(blockElement);
-              },
-            },
-          ]
-        : []),
-      ...(messageElement
-        ? [
-            {
-              id: 'select-message',
-              label: 'Tüm mesajı seç',
-              enabled: true,
-              run: () => {
-                selectSelectableContents(messageElement);
               },
             },
           ]

@@ -210,7 +210,7 @@ import {
   parseComposerBangCommand,
 } from './chat-mini-terminal-controller';
 import { ChatSessionMetricsStrip } from './chat-session-metrics';
-import { createChatSelectionHandlers } from './chat-text-selection';
+import { attachChatSelectionListeners } from './chat-text-selection';
 import { ChildSubagentApprovals } from './child-subagent-approvals';
 import { CitationQueueTray, formatCitationsMarkdown, type QueuedCitation } from './citation-queue';
 import { EditMessageChip, ReplyQuoteChip } from './composer-context-chips';
@@ -2896,7 +2896,15 @@ export const AcpChatPanel = observer(function AcpChatPanel() {
     onAddToDraft: handleAddToDraft,
     onAddCitation: handleAddCitation,
   });
-  const chatSelectionHandlers = useMemo(() => createChatSelectionHandlers(), []);
+  const [surfaceEl, setSurfaceEl] = useState<HTMLDivElement | null>(null);
+  const setChatSurfaceRef = useCallback((node: HTMLDivElement | null) => {
+    rootRef.current = node;
+    setSurfaceEl(node);
+  }, []);
+  useEffect(() => {
+    if (!surfaceEl) return;
+    return attachChatSelectionListeners(surfaceEl);
+  }, [surfaceEl]);
   const viewRef = useRef<ChatView | null>(null);
   const [composerSlot, setComposerSlot] = useState<HTMLElement | null>(null);
   const [heroSlot, setHeroSlot] = useState<HTMLElement | null>(null);
@@ -3774,11 +3782,9 @@ export const AcpChatPanel = observer(function AcpChatPanel() {
 
   return (
     <div
-      ref={rootRef}
+      ref={setChatSurfaceRef}
       onFocusCapture={() => setFocusedChatConversation(activeConversationId)}
       onPointerDownCapture={() => setFocusedChatConversation(activeConversationId)}
-      onMouseDown={chatSelectionHandlers.onMouseDown}
-      onCopy={chatSelectionHandlers.onCopy}
       onContextMenu={selectionMenu.onContextMenu}
       onDragEnter={handlePanelDragEnter}
       onDragOver={handlePanelDragOver}
