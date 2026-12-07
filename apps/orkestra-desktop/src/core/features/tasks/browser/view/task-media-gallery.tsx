@@ -46,21 +46,41 @@ const PDF_EXTS = new Set(['pdf']);
 const MEDIA_EXT_PATTERN =
   '(?:png|jpe?g|webp|gif|avif|mp4|m4v|webm|mov|mp3|wav|m4a|ogg|aac|flac|pdf)';
 
-// 1) Markdown bağlantıları (boşluklu/parantezli dosya adlarını da eksiksiz yakalar)
+// Yalnızca yapay zekânın kullanıcıya açıkça sunduğu Markdown medya gömmeleri/bağlantıları.
+// Görseller için yalnızca `![...](yol)`, video/ses/PDF için `[...](yol)` veya `![...](yol)`.
 const MARKDOWN_MEDIA_LINK_RE = new RegExp(
-  `!?\\[[^\\]]*\\]\\((?:<([^>]+\\.${MEDIA_EXT_PATTERN})>|([^\\s)]+\\.${MEDIA_EXT_PATTERN}))\\)`,
+  `(!?)\\[[^\\]]*\\]\\((?:<([^>]+\\.${MEDIA_EXT_PATTERN})>|([^\\s)]+\\.${MEDIA_EXT_PATTERN}))(?:\\s+"[^"]*")?\\)`,
   'gi'
 );
-// 2) Ters tırnak içindeki mutlak yollar (boşluklu dosya adları dahil)
-const BACKTICK_MEDIA_PATH_RE = new RegExp(
-  `\`(?:file://)?(/[^\\\`\\n]+\\.${MEDIA_EXT_PATTERN})\``,
-  'gi'
-);
-// 3) Düz mutlak dosya yolları
-const ABSOLUTE_MEDIA_PATH_RE = new RegExp(
-  `(?:file://)?(/[A-Za-z0-9._@+\\-/]+\\.${MEDIA_EXT_PATTERN})\\b`,
-  'gi'
-);
+
+const MEDIA_OUTPUT_TOOL_RE =
+  /(?:^|[_.:/\-\s])(?:imagegen|generate[_-]?(?:image|video|audio|music)|upscale[_-]?(?:image|video)|video[_-]?(?:assemble|captions)|narrate|download[_-]?media|render[_-]?(?:image|video|media)|create[_-]?(?:image|video|chart|diagram)|text[_-]?to[_-]?(?:image|video|speech)|gflow[_-]?(?:generate|upscale|video|narrate|download)|flow[_-]?(?:generate|fetch[_-]?result)|higgsfield[_-]?(?:generate|fetch[_-]?result))(?:$|[_.:/\-\s])/i;
+
+function isIgnoredMediaPath(uri: string): boolean {
+  const normalized = uri.replace(/\\/g, '/').toLowerCase();
+  return (
+    normalized.includes('/node_modules/') ||
+    normalized.includes('/.git/') ||
+    normalized.includes('/.claude/') ||
+    normalized.includes('/tool-results/') ||
+    normalized.includes('/.local/state/orkestra/') ||
+    normalized.includes('/.system_generated/')
+  );
+}
+
+function isDirectMediaOutputTool(node: Exclude<ToolNode, { kind: 'tool-group' }>): boolean {
+  if (node.kind !== 'mcp-tool-call' && node.kind !== 'unknown-tool-call') return false;
+  const candidates: string[] = [];
+  if (node.kind === 'mcp-tool-call') {
+    if (node.tool) candidates.push(node.tool);
+    if (node.title) candidates.push(node.title);
+  } else if (node.kind === 'unknown-tool-call') {
+    if (node.name) candidates.push(node.name);
+    if (node.title) candidates.push(node.title);
+  }
+  if (node.mcpCall?.tool) candidates.push(node.mcpCall.tool);
+  return candidates.some((candidate) => MEDIA_OUTPUT_TOOL_RE.test(candidate));
+}
 
 // Yalnızca başarıyla çözülen medya URL'lerini önbellekte tut; hatalar kalıcı önbelleğe alınmaz
 // ki yeni render edilen videolar veya geçici SSH kopmaları kalıcı "bulunamadı"da takılmasın.
@@ -164,35 +184,24 @@ function normalizeDedupKey(uri: string): string {
   return uri.replace(/^file:\/\//i, '').replace(/^sandbox:/i, '').trim();
 }
 
-function extractPathsFromText(text: string | undefined): string[] {
+function extractExplicitMediaPathsFromAssistantText(text: string | undefined): string[] {
   if (!text) return [];
   const results: string[] = [];
-  const accept = (raw?: string) => {
-    const candidate = raw?.replace(/^file:\/\//i, '').trim();
-    if (!candidate || candidate.length > 260) return;
-    if (
-      candidate.includes('/node_modules/') ||
-      candidate.includes('/.git/') ||
-      candidate.includes('/.claude/') ||
-      candidate.includes('/tool-results/')
-    ) {
-      return;
-    }
-    results.push(candidate);
-  };
 
   MARKDOWN_MEDIA_LINK_RE.lastIndex = 0;
   let match: RegExpExecArray | null;
   while ((match = MARKDOWN_MEDIA_LINK_RE.exec(text)) !== null) {
-    accept(match[1] ?? match[2]);
-  }
-  BACKTICK_MEDIA_PATH_RE.lastIndex = 0;
-  while ((match = BACKTICK_MEDIA_PATH_RE.exec(text)) !== null) {
-    accept(match[1]);
-  }
-  ABSOLUTE_MEDIA_PATH_RE.lastIndex = 0;
-  while ((match = ABSOLUTE_MEDIA_PATH_RE.exec(text)) !== null) {
-    accept(match[1]);
+    const isImageSyntax = match[1] === '!';
+    const raw = match[2] ?? match[3];
+    const candidate = raw?.replace(/^file:\/\//i, '').trim();
+    if (!candidate || candidate.length > 260) continue;
+    if (isIgnoredMediaPath(candidate)) continue;
+    const kind = detectKind(candidate);
+    if (!kind) continue;
+    // Görseller yalnızca açık `![açıklama](yol)` gömmesiyle galeriye girer;
+    // düz `[dosya.png](yol)` referansları veya inceleme yolları galeriye dökülmez.
+    if (kind === 'image' && !isImageSyntax) continue;
+    results.push(candidate);
   }
   return results;
 }
@@ -206,8 +215,9 @@ function formatDuration(seconds: number): string {
 }
 
 /**
- * Görevdeki tüm konuşma turlarından (mesajlar, araç çıktıları ve alt ajanlar)
- * üretilen veya işlenen görsel, video, ses ve PDF dosyalarını kararlı kimliklerle toplar.
+ * Görevdeki tüm konuşma turlarından yalnızca yapay zekânın kullanıcıya açıkça sunduğu
+ * veya medya üretim araçlarıyla doğrudan ürettiği görsel, video, ses ve PDF dosyalarını toplar.
+ * Kullanıcı ekleri, okunan dosyalar ve kabuk çıktısındaki rastgele yollar galeriye alınmaz.
  */
 export function collectTaskMedia(turnGroups: readonly (readonly TranscriptTurn[])[]): TaskMediaItem[] {
   const seen = new Set<string>();
@@ -216,6 +226,7 @@ export function collectTaskMedia(turnGroups: readonly (readonly TranscriptTurn[]
   const pushArtifact = (artifact: TranscriptArtifact) => {
     const uri = artifact.uri?.trim();
     if (!uri) return;
+    if (isIgnoredMediaPath(uri)) return;
     const kind = detectKind(uri, artifact.mimeType);
     if (!kind) return;
     const key = normalizeDedupKey(uri);
@@ -233,26 +244,16 @@ export function collectTaskMedia(turnGroups: readonly (readonly TranscriptTurn[]
     });
   };
 
-  const pushPaths = (text?: string) => {
-    for (const p of extractPathsFromText(text)) {
+  const pushAssistantPaths = (text?: string) => {
+    for (const p of extractExplicitMediaPathsFromAssistantText(text)) {
       pushArtifact({ uri: p, name: fileBasename(p) });
     }
   };
 
   const walkTools = (nodes: readonly ToolNode[]) => {
     for (const node of nodes) {
-      if (node.kind !== 'tool-group' && node.artifacts?.length) {
+      if (node.kind !== 'tool-group' && isDirectMediaOutputTool(node) && node.artifacts?.length) {
         for (const art of node.artifacts) pushArtifact(art);
-      }
-      if (node.kind === 'execute-tool-call') {
-        // Yalnızca komut çıktısındaki gerçek dosya yolları (komut satırındaki geçici/silinen argümanlar değil)
-        pushPaths(node.outputText);
-      } else if (node.kind === 'create-file-tool-call' || node.kind === 'modify-file-tool-call') {
-        pushPaths(node.path);
-      } else if (node.kind === 'read-tool-call') {
-        for (const loc of node.locations ?? []) pushPaths(loc.path);
-      } else if (node.kind === 'spawn-subagent-tool-call') {
-        pushPaths(node.outputText);
       }
       if ('children' in node && node.children?.length) {
         walkTools(node.children);
@@ -264,9 +265,9 @@ export function collectTaskMedia(turnGroups: readonly (readonly TranscriptTurn[]
     for (const turn of turns) {
       for (const item of turn.items) {
         if (item.kind === 'message') {
-          for (const art of item.artifacts ?? []) pushArtifact(art);
           if (item.role === 'assistant') {
-            pushPaths(item.text);
+            for (const art of item.artifacts ?? []) pushArtifact(art);
+            pushAssistantPaths(item.text);
           }
         } else if (item.kind !== 'thinking') {
           walkTools([item]);

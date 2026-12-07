@@ -54,7 +54,7 @@ const message = (id: string, text: string, seq = 0): TranscriptTurn['items'][num
 
 describe('tools that only consume content', () => {
   it.each(['read-tool-call', 'search-tool-call', 'web-fetch-tool-call'] as const)(
-    '%s keeps data: artifacts and drops path references',
+    '%s never leaks inspected images or path references into the chat gallery',
     async (kind) => {
       const host = mount([
         {
@@ -72,11 +72,57 @@ describe('tools that only consume content', () => {
       ]);
       await paint();
       expect(card(host, 'path.png')).toBeNull();
-      expect(card(host, 'bytes.png')).not.toBeNull();
+      expect(card(host, 'bytes.png')).toBeNull();
     }
   );
 
-  it('still promotes artifacts of other tool kinds', async () => {
+  it('blocks Antigravity unknown-tool-call shell/file-read tools and non-media MCP tools from dumping images', async () => {
+    const host = mount([
+      {
+        kind: 'unknown-tool-call',
+        id: 'cmd-1',
+        seq: 0,
+        toolCallId: 'cmd-1',
+        title: 'List attachments',
+        toolKind: 'other',
+        name: 'run_command',
+        status: 'done',
+        artifacts: [
+          { uri: '/Users/selim/.local/state/orkestra/antigravity/attachments/a/shot.png', name: 'shot.png' },
+          { uri: '/work/random.png', name: 'random.png' },
+        ],
+      },
+      {
+        kind: 'unknown-tool-call',
+        id: 'read-1',
+        seq: 1,
+        toolCallId: 'read-1',
+        title: 'Read screenshot',
+        toolKind: 'other',
+        name: 'read_file',
+        status: 'done',
+        artifacts: [{ uri: dataImage, name: 'inspected.png' }],
+      },
+      {
+        kind: 'mcp-tool-call',
+        id: 'mcp-1',
+        seq: 2,
+        toolCallId: 'mcp-1',
+        server: 'orkestra-extras',
+        tool: 'read_chat_messages',
+        title: 'read_chat_messages',
+        status: 'done',
+        artifacts: [{ uri: '/work/leaked-from-chat.png', name: 'leaked-from-chat.png' }],
+      },
+    ]);
+    await paint();
+    expect(card(host, 'shot.png')).toBeNull();
+    expect(card(host, 'random.png')).toBeNull();
+    expect(card(host, 'inspected.png')).toBeNull();
+    expect(card(host, 'leaked-from-chat.png')).toBeNull();
+  });
+
+  it('still promotes artifacts of dedicated media generation tools', async () => {
     const host = mount([
       {
         kind: 'unknown-tool-call',
@@ -89,9 +135,21 @@ describe('tools that only consume content', () => {
         status: 'done',
         artifacts: [{ uri: '/out/made.png', name: 'made.png' }],
       },
+      {
+        kind: 'mcp-tool-call',
+        id: 'gflow',
+        seq: 1,
+        toolCallId: 'gflow',
+        server: 'gflow',
+        tool: 'gflow_generate_image',
+        title: 'gflow_generate_image',
+        status: 'done',
+        artifacts: [{ uri: '/out/nano.png', name: 'nano.png' }],
+      },
     ]);
     await paint();
     expect(card(host, 'made.png')).not.toBeNull();
+    expect(card(host, 'nano.png')).not.toBeNull();
   });
 });
 

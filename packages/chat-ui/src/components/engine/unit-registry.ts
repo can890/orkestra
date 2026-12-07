@@ -235,15 +235,45 @@ function firstLeafId(node: ToolNode): string {
 }
 
 /**
- * Yalnızca açık MCP / özel medya üretim araçlarının doğrudan döndürdüğü çıktılar
- * sohbete otomatik medya kartı olarak eklenir. Okuma (`read`), arama (`search`),
- * kabuk komutu (`execute`) ve alt ajanların (`spawn-subagent`) kendi iç inceleme
- * görselleri/ara dosyaları asla ana sohbete galeri olarak dökülmez.
+ * Yalnızca açık medya üretim/dışa aktarım araçlarının doğrudan döndürdüğü çıktılar
+ * sohbete otomatik medya kartı olarak eklenir. Okuma (`read_file`), arama (`grep`/`search`),
+ * kabuk komutu (`run_command`/`execute`), sohbet okuma (`read_chat_messages`) ve alt ajanların
+ * kendi iç inceleme görselleri/ara dosyaları asla ana sohbete galeri olarak dökülmez.
+ * Yapay zekânın kullanıcıya özellikle sunmak istediği final görseller `![açıklama](yol)` ile
+ * doğrudan yanıt mesajında gösterilir.
  */
 const DIRECT_ARTIFACT_TOOL_KINDS: ReadonlySet<ToolNode['kind']> = new Set([
   'mcp-tool-call',
   'unknown-tool-call',
 ]);
+
+const MEDIA_OUTPUT_TOOL_RE =
+  /(?:^|[_.:/\-\s])(?:imagegen|generate[_-]?(?:image|video|audio|music)|upscale[_-]?(?:image|video)|video[_-]?(?:assemble|captions)|narrate|download[_-]?media|render[_-]?(?:image|video|media)|create[_-]?(?:image|video|chart|diagram)|text[_-]?to[_-]?(?:image|video|speech)|gflow[_-]?(?:generate|upscale|video|narrate|download)|flow[_-]?(?:generate|fetch[_-]?result)|higgsfield[_-]?(?:generate|fetch[_-]?result))(?:$|[_.:/\-\s])/i;
+
+function isInternalAutoArtifactUri(uri: string): boolean {
+  const normalized = uri.replace(/\\/g, '/').toLowerCase();
+  return (
+    normalized.includes('/.local/state/orkestra/') ||
+    normalized.includes('/.system_generated/') ||
+    normalized.includes('/tool-results/') ||
+    normalized.includes('/node_modules/') ||
+    normalized.includes('/.git/')
+  );
+}
+
+function isDirectMediaOutputTool(item: Exclude<ToolNode, { kind: 'tool-group' }>): boolean {
+  if (!DIRECT_ARTIFACT_TOOL_KINDS.has(item.kind)) return false;
+  const candidates: string[] = [];
+  if (item.kind === 'mcp-tool-call') {
+    if (item.tool) candidates.push(item.tool);
+    if (item.title) candidates.push(item.title);
+  } else if (item.kind === 'unknown-tool-call') {
+    if (item.name) candidates.push(item.name);
+    if (item.title) candidates.push(item.title);
+  }
+  if (item.mcpCall?.tool) candidates.push(item.mcpCall.tool);
+  return candidates.some((candidate) => MEDIA_OUTPUT_TOOL_RE.test(candidate));
+}
 
 function toolArtifacts(item: ToolNode): TranscriptArtifact[] {
   if (item.kind === 'tool-group') {
@@ -251,10 +281,12 @@ function toolArtifacts(item: ToolNode): TranscriptArtifact[] {
     for (const child of item.children ?? []) outputs.push(...toolArtifacts(child));
     return uniqueArtifacts(outputs);
   }
-  if (!DIRECT_ARTIFACT_TOOL_KINDS.has(item.kind)) {
+  if (!isDirectMediaOutputTool(item)) {
     return [];
   }
-  return uniqueArtifacts([...(item.artifacts ?? [])]);
+  return uniqueArtifacts(
+    (item.artifacts ?? []).filter((artifact) => !isInternalAutoArtifactUri(artifact.uri))
+  );
 }
 
 /**

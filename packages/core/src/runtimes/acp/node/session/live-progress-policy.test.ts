@@ -28,6 +28,8 @@ describe('live progress instructions', () => {
       expect(guidance).toContain('For multi-step or tool-using requests');
       expect(guidance).toContain('right before your first tool call');
       expect(guidance).toContain(expectedToolHint);
+      expect(guidance).toContain('Writing style (STRICT, applies to BOTH live progress updates and final replies)');
+      expect(guidance).toContain('NEVER scatter raw filenames');
     }
     expect(
       antigravityLiveProgressInstructions('codex', configWithModel('gpt-6.2-sol'), 'İncele')

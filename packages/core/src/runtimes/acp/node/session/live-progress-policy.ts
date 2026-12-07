@@ -29,7 +29,13 @@ function buildLiveProgressGuidance(providerId: string): string {
     `for any task with 2+ concrete steps (code edits, debugging, builds, research, or multi-tool work), you MUST maintain a live checklist in the chat UI using ${toolHint}: ` +
     'post 3–8 short imperative steps up front in the user’s language with the first step marked in_progress and the rest pending, ' +
     'and update the checklist as each step completes (completed) and the next moves to in_progress until every step is completed — ' +
-    'never spend an extra text-only turn, do not stall in silent reasoning before initial inspection, and skip preambles and checklists for simple direct questions.'
+    'never spend an extra text-only turn, do not stall in silent reasoning before initial inspection, and skip preambles and checklists for simple direct questions. ' +
+    'Writing style (STRICT, applies to BOTH live progress updates and final replies): ' +
+    'write in plain, natural, everyday language for a non-technical reader unless the user explicitly asks for code, filenames, or technical details; ' +
+    'NEVER scatter raw filenames, file paths, URL routes, function/variable names, CSS/SQL snippets, or inline-code backtick boxes into progress updates or ordinary replies ' +
+    '(explain what you are checking or changing in plain words instead of quoting filenames, routes, or variable names in backticks); ' +
+    'reserve inline backticks strictly for an exact command the user needs to run or a single path/identifier the user explicitly asked for; ' +
+    'lead final replies with the outcome in 1–2 short sentences, use at most 3–5 concise flat bullets if needed, and avoid nested lists, walls of bold text, and heavy report headings.'
   );
 }
 

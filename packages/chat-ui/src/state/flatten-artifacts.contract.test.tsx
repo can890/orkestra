@@ -29,6 +29,20 @@ function execute(id: string, outputText: string): ToolNode {
   } satisfies Extract<ToolNode, { kind: 'execute-tool-call' }>;
 }
 
+function mediaGenTool(id: string, uris: string[]): ToolNode {
+  return {
+    kind: 'mcp-tool-call',
+    id,
+    seq: 0,
+    toolCallId: `call-${id}`,
+    server: 'gflow',
+    tool: 'gflow_generate_image',
+    title: 'gflow_generate_image',
+    status: 'done',
+    artifacts: uris.map((uri) => ({ uri, name: uri.split('/').pop() ?? 'out' })),
+  };
+}
+
 function assistant(id: string, text: string): ChatMessage {
   return { kind: 'message', id, seq: 0, role: 'assistant', text };
 }
@@ -57,13 +71,13 @@ function flatten(turns: TranscriptTurn[], active = false) {
 }
 
 describe('flatten — output files are shown once per turn', () => {
-  it('keeps only the assistant-message card when a tool printed the same file', () => {
+  it('keeps only the assistant-message card when a media tool produced the same file', () => {
     const units = flatten([
       turn(
         't1',
         user('u1'),
-        execute('x1', 'wrote /work/out/clip.mp4\n'),
-        assistant('a1', 'Done: `/work/out/clip.mp4`')
+        mediaGenTool('x1', ['/work/out/clip.mp4']),
+        assistant('a1', 'Done: [clip.mp4](/work/out/clip.mp4)')
       ),
     ]);
 
@@ -76,8 +90,8 @@ describe('flatten — output files are shown once per turn', () => {
         turn(
           't1',
           user('u1'),
-          execute('x1', 'saved /work/a.png'),
-          assistant('a1', 'Here it is: /work/a.png')
+          mediaGenTool('x1', ['/work/a.png']),
+          assistant('a1', 'Here it is: ![a](/work/a.png)')
         ),
       ],
       true
@@ -86,13 +100,13 @@ describe('flatten — output files are shown once per turn', () => {
     expect(artifactCards(units)).toEqual([{ itemId: 'a1', uris: ['/work/a.png'] }]);
   });
 
-  it('keeps the other files of a tool card and drops only the duplicate', () => {
+  it('keeps the other files of a media tool card and drops only the duplicate', () => {
     const units = flatten([
       turn(
         't1',
         user('u1'),
-        execute('x1', 'saved /work/a.png\nsaved /work/b.png'),
-        assistant('a1', 'The main one is /work/a.png')
+        mediaGenTool('x1', ['/work/a.png', '/work/b.png']),
+        assistant('a1', 'The main one is ![a](/work/a.png)')
       ),
     ]);
 
@@ -107,7 +121,7 @@ describe('flatten — output files are shown once per turn', () => {
       turn(
         't1',
         user('u1'),
-        execute('x1', 'saved /work/a_b.png'),
+        mediaGenTool('x1', ['/work/a_b.png']),
         assistant('a1', '![preview](file:///work/a_b.png)')
       ),
     ]);
@@ -115,13 +129,13 @@ describe('flatten — output files are shown once per turn', () => {
     expect(artifactCards(units)).toEqual([{ itemId: 'a1', uris: ['file:///work/a_b.png'] }]);
   });
 
-  it('shows a file once when two tool calls of the turn print it and no reply mentions it', () => {
+  it('shows a file once when two media tool calls of the turn return it and no reply mentions it', () => {
     const units = flatten([
       turn(
         't1',
         user('u1'),
-        execute('x1', 'saved /work/a.png'),
-        execute('x2', 'checked /work/a.png'),
+        mediaGenTool('x1', ['/work/a.png']),
+        mediaGenTool('x2', ['/work/a.png']),
         assistant('a1', 'All done.')
       ),
     ]);
@@ -129,10 +143,10 @@ describe('flatten — output files are shown once per turn', () => {
     expect(artifactCards(units)).toEqual([{ itemId: 'x1', uris: ['/work/a.png'] }]);
   });
 
-  it('lets a later turn show the same file again', () => {
+  it('lets a later turn show the same file again when explicitly embedded', () => {
     const units = flatten([
-      turn('t1', user('u1'), assistant('a1', 'Made /work/a.png')),
-      turn('t2', user('u2', 'again?'), assistant('a2', 'Still at /work/a.png')),
+      turn('t1', user('u1'), assistant('a1', '![first](/work/a.png)')),
+      turn('t2', user('u2', 'again?'), assistant('a2', '![second](/work/a.png)')),
     ]);
 
     expect(artifactCards(units)).toEqual([
@@ -141,27 +155,54 @@ describe('flatten — output files are shown once per turn', () => {
     ]);
   });
 
+  it('does not leak shell execute or unknown run_command/read_file image paths into chat cards', () => {
+    const units = flatten([
+      turn(
+        't1',
+        user('u1'),
+        execute('x1', 'listed /work/a.png\n/work/b.png'),
+        {
+          kind: 'unknown-tool-call',
+          id: 'u-cmd',
+          seq: 1,
+          toolCallId: 'call-u-cmd',
+          name: 'run_command',
+          toolKind: 'other',
+          title: 'ls attachments',
+          status: 'done',
+          artifacts: [
+            { uri: '/Users/selim/.local/state/orkestra/antigravity/attachments/x/1.png', name: '1.png' },
+            { uri: '/work/c.png', name: 'c.png' },
+          ],
+        },
+        assistant('a1', 'İnceledim, sadece gerekli sonucu gösteriyorum.')
+      ),
+    ]);
+
+    expect(artifactCards(units)).toEqual([]);
+  });
+
   it('resolves seams against the remaining units when a duplicate card is dropped', () => {
     const units = flatten([
       turn(
         't1',
         user('u1'),
-        execute('x1', 'saved /work/a.png'),
-        assistant('a1', 'Done: /work/a.png')
+        mediaGenTool('x1', ['/work/a.png']),
+        assistant('a1', 'Done: ![a](/work/a.png)')
       ),
     ]);
 
-    expect(units.map((u) => u.kind)).toEqual(['message', 'execute', 'message', 'artifact']);
+    expect(units.map((u) => u.kind)).toEqual(['message', 'tool', 'message', 'artifact']);
     const reply = units[2];
     const withoutDuplicate = flatten([
-      turn('t1', user('u1'), execute('x1', 'no files'), assistant('a1', 'Done: /work/a.png')),
+      turn('t1', user('u1'), mediaGenTool('x1', []), assistant('a1', 'Done: ![a](/work/a.png)')),
     ])[2];
     expect(reply.gapBefore).toBe(withoutDuplicate.gapBefore);
   });
 });
 
-it('keeps Codex messages and artifacts visible around compact activity, including failed tools', () => {
-  const failed = { ...execute('x1', 'wrote /work/log.png'), status: 'error' as const };
+it('keeps Codex messages and media artifacts visible around compact activity, including failed tools', () => {
+  const failed = { ...mediaGenTool('x1', ['/work/log.png']), status: 'error' as const };
   const active = { ...execute('x2', ''), status: 'running' as const };
   const codexTurn = turn(
     't1',
@@ -192,7 +233,7 @@ it('keeps Codex messages and artifacts visible around compact activity, includin
   expect(flatten([codexTurn]).map((u) => u.kind)).toEqual([
     'message',
     'thinking',
-    'execute',
+    'tool',
     'artifact',
     'execute',
     'message',
