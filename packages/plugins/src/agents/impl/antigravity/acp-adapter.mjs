@@ -917,6 +917,72 @@ function parseJsonObjectLenient(raw) {
   return null;
 }
 
+const ORKESTRA_MCP_TOOLS = [
+  'list_agents',
+  'spawn_agent',
+  'message_agent',
+  'wait_for_agents',
+  'get_agent_result',
+  'list_workers',
+  'cancel_agent',
+  'board_post',
+  'board_read',
+  'merge_worker',
+  'merge_all_workers',
+  'record_verdict',
+];
+
+function summarizeSingleLine(value, maxLength = 120) {
+  if (typeof value !== 'string') return '';
+  const cleaned = unwrapQuotedString(value).replace(/\s+/g, ' ').trim();
+  if (!cleaned) return '';
+  return cleaned.length > maxLength ? `${cleaned.slice(0, maxLength - 1).trimEnd()}…` : cleaned;
+}
+
+export function extractOrchestraMcpCall(u) {
+  const toolName = unwrapQuotedString(typeof u?.tool_name === 'string' ? u.tool_name : '');
+  const params = u?.tool_info?.parameters;
+  let innerTool = '';
+  let decodedArgs = {};
+
+  if (toolName === 'call_mcp_tool' && params && typeof params === 'object') {
+    const rawServer = params.ServerName ?? params.server_name ?? params.serverName;
+    const server =
+      typeof rawServer === 'string' ? unwrapQuotedString(rawServer).trim().toLowerCase() : '';
+    if (server !== 'orkestra') return null;
+    const rawTool = params.ToolName ?? params.tool_name ?? params.toolName ?? params.name;
+    innerTool = typeof rawTool === 'string' ? unwrapQuotedString(rawTool).trim() : '';
+    if (!/^\w+$/.test(innerTool)) return null;
+    const parsedObj = parseJsonObjectLenient(params.Arguments ?? params.arguments);
+    if (parsedObj) decodedArgs = decodeExternalSubagentParams(parsedObj);
+  } else {
+    const match = /^(?:mcp(?:__|\.|:|\/))?orkestra(?:__|\.|:|\/)(\w+)$/i.exec(toolName.trim());
+    if (!match) return null;
+    innerTool = match[1];
+    if (params && typeof params === 'object') {
+      decodedArgs = decodeExternalSubagentParams(params);
+    }
+  }
+
+  const rawInput = { ...decodedArgs };
+  if (innerTool === 'spawn_agent') {
+    const desc =
+      summarizeSingleLine(rawInput.description, 120) ||
+      summarizeSingleLine(rawInput.title, 120) ||
+      summarizeSingleLine(rawInput.task, 100);
+    if (desc) rawInput.description = desc;
+  } else if (typeof rawInput.description === 'string') {
+    const desc = summarizeSingleLine(rawInput.description, 120);
+    if (desc) rawInput.description = desc;
+  }
+
+  return {
+    tool: innerTool,
+    title: `mcp__orkestra__${innerTool}`,
+    rawInput,
+  };
+}
+
 export function extractExternalSubagentCall(u) {
   const toolName = unwrapQuotedString(typeof u?.tool_name === 'string' ? u.tool_name : '');
   const params = u?.tool_info?.parameters;
@@ -1140,6 +1206,11 @@ export function buildArgs(session) {
   }
   if (session.mode !== 'auto' && session.mcpServers && typeof session.mcpServers === 'object') {
     const builtinAllows = [];
+    if (session.mcpServers.orkestra && !session.mcpServers.orkestra.disabled) {
+      for (const tool of ORKESTRA_MCP_TOOLS) {
+        builtinAllows.push(`mcp(orkestra/${tool})`);
+      }
+    }
     if (
       session.mcpServers['orkestra-subagents'] &&
       !session.mcpServers['orkestra-subagents'].disabled
@@ -2748,13 +2819,14 @@ export class AntigravityBridge {
           return;
         }
         if (backgroundTask) return; // still running; the background row stays as it is
+        const orchMcp = !swarm ? extractOrchestraMcpCall(u) : null;
         const data = {
           sessionUpdate: known ? 'tool_call_update' : 'tool_call',
           toolCallId: id,
-          title: swarm?.title ?? u.display_title ?? (u.tool_name || 'Araç'),
+          title: swarm?.title ?? orchMcp?.title ?? u.display_title ?? (u.tool_name || 'Araç'),
           kind: swarm?.kind ?? 'other',
           status,
-          rawInput: swarm ? swarm.rawInput : u.tool_info?.parameters,
+          rawInput: swarm ? swarm.rawInput : orchMcp ? orchMcp.rawInput : u.tool_info?.parameters,
           rawOutput: u.tool_info?.output,
           ...(swarm?.member
             ? {

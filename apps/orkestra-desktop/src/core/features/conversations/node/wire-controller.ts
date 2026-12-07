@@ -705,6 +705,7 @@ export function createConversationsWireController(
       postBoard: (input) => requireOrchestra().postBoard(input),
       mergeWorker: (input) => requireOrchestra().mergeWorker(input),
       mergeAllWorkers: (input) => requireOrchestra().mergeAllWorkers(input),
+      cancelWorker: (input) => requireOrchestra().cancelWorker(input),
     },
     workflows: {
       list: () => requireWorkflows().list(),

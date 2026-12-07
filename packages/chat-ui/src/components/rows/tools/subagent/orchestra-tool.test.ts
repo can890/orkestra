@@ -29,6 +29,8 @@ describe('orchestraToolName', () => {
     expect(orchestraToolName('orkestra__spawn_agent')).toBe('spawn_agent');
     expect(orchestraToolName('orkestra.spawn_agent')).toBe('spawn_agent');
     expect(orchestraToolName('orkestra:spawn_agent')).toBe('spawn_agent');
+    expect(orchestraToolName('orkestra/spawn_agent')).toBe('spawn_agent');
+    expect(orchestraToolName('mcp/orkestra/spawn_agent')).toBe('spawn_agent');
     expect(orchestraToolName(' mcp.orkestra.list_agents ')).toBe('list_agents');
   });
 

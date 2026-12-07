@@ -81,6 +81,20 @@ export function buildAcpArgs(session, settings, env = process.env) {
 // Uygulamanın kendi MCP araçları izin kipinden bağımsız olarak onaylanır (stream-json'da
 // `permissions.allow` ile yapılanın karşılığı).
 const BUILTIN_TOOLS = {
+  orkestra: new Set([
+    'list_agents',
+    'spawn_agent',
+    'message_agent',
+    'wait_for_agents',
+    'get_agent_result',
+    'list_workers',
+    'cancel_agent',
+    'board_post',
+    'board_read',
+    'merge_worker',
+    'merge_all_workers',
+    'record_verdict',
+  ]),
   'orkestra-subagents': new Set(['list_subagent_models', 'run_subagent']),
   'orkestra-widgets': new Set(['show_widget']),
   'orkestra-extras': new Set([

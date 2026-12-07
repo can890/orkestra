@@ -22,6 +22,11 @@ import { getAcpChatResourceManager } from './acp-chat-resource-manager';
 import type { AcpChatStore } from './acp-chat-store';
 import { AgentFlowDiagram } from './agent-flow-diagram';
 import {
+  formatOrchestraWorkerDisplayName,
+  isOrchestraWorkerActive,
+  resolveOrchestraWorkerPhase,
+} from '@core/features/orchestra/api/orchestra-subagent-adapter';
+import {
   collectNativeSubagents,
   collectOrchestraSpawns,
   findToolNode,
@@ -74,10 +79,14 @@ function sameSpawns(left: readonly OrchestraSpawnRef[], right: readonly Orchestr
 export type OrchestraWorkerLinks = {
   workerFor(toolCallId: string): OrchestraWorkerSummary | null;
   phaseFor(toolCallId: string): SubagentPhase | undefined;
+  /** İşçi konuşma kimliğine göre güncel alt ajan fazı. */
+  phaseForWorker(workerId: string): SubagentPhase | undefined;
+  /** Orkestra oturumundaki tüm işçiler (dökümde henüz eşleşmemiş olanlar dahil). */
+  workers: readonly OrchestraWorkerSummary[];
   /** Durum veya eşleme değiştiğinde değişir; geri çağrıların yenilenmesi için kullanılır. */
   key: string;
   running: SubagentTarget[];
-  /** Sohbette Orkestra işçi başlatma çağrısı var mı (yani bu sohbet bir şef mi). */
+  /** Sohbette Orkestra işçi başlatma çağrısı veya aktif Orkestra oturumu var mı. */
   isConductor: boolean;
   /** Şemada işçi düğümlerinin etiketi, ajan · model · zorluk bilgisi ve canlı durumu. */
   graphWorkers: ReadonlyMap<string, AgentGraphWorker>;
@@ -97,11 +106,14 @@ const DIFFICULTY_LABEL: Record<string, string> = {
 export function useOrchestraWorkerLinks(store: AcpChatStore | null): OrchestraWorkerLinks {
   const [spawns, setSpawns] = useState<OrchestraSpawnRef[]>([]);
   const [workers, setWorkers] = useState<OrchestraWorkerSummary[]>([]);
+  const [isOrchestraSession, setIsOrchestraSession] = useState(false);
   const conversationId = store?.conversationId ?? null;
+  const isConductorWorking = useObserver(() => Boolean(store?.affordances.isWorking));
 
   useEffect(() => {
     setSpawns([]);
     setWorkers([]);
+    setIsOrchestraSession(false);
     if (!store) return;
     const tick = () => {
       const next = collectOrchestraSpawns(transcriptTurns(store.chatState.transcript.state));
@@ -113,48 +125,93 @@ export function useOrchestraWorkerLinks(store: AcpChatStore | null): OrchestraWo
   }, [store]);
 
   const spawnKey = spawns.map((spawn) => `${spawn.toolCallId}:${spawn.status}`).join('|');
+  const hasActiveWorker = workers.some((worker) => isOrchestraWorkerActive(worker));
+  const shouldPollOrchestra =
+    isOrchestraSession && (isConductorWorking || hasActiveWorker || spawns.length > 0);
+
   useEffect(() => {
-    if (!conversationId || spawns.length === 0) return;
+    if (!conversationId) return;
     let cancelled = false;
-    void getConversationsClient()
-      .then((client) => client.orchestra.get({ conversationId }))
-      .then((session) => {
-        if (!cancelled) setWorkers(session?.workers ?? []);
-      })
-      .catch(() => {});
+    const fetchSession = () => {
+      void getConversationsClient()
+        .then((client) => client.orchestra.get({ conversationId }))
+        .then((session) => {
+          if (cancelled) return;
+          setIsOrchestraSession(session !== null);
+          setWorkers(session?.workers ?? []);
+        })
+        .catch(() => {});
+    };
+    fetchSession();
+    if (!shouldPollOrchestra && spawns.length === 0) {
+      return () => {
+        cancelled = true;
+      };
+    }
+    const timer = window.setInterval(fetchSession, SPAWN_POLL_MS);
     return () => {
       cancelled = true;
+      window.clearInterval(timer);
     };
-    // spawnKey yeni bir işçi başladığında listeyi tazeler.
+    // spawnKey yeni bir işçi başladığında listeyi hemen tazeler.
     // oxlint-disable-next-line react/exhaustive-deps
-  }, [conversationId, spawnKey]);
+  }, [conversationId, spawnKey, shouldPollOrchestra]);
 
   const links = useMemo(() => matchOrchestraWorkers(spawns, workers), [spawns, workers]);
   const taskId = store?.taskId ?? null;
-  const statuses = useObserver(() => {
+  const { toolPhases, workerPhases } = useObserver(() => {
     const manager = taskId ? conversationRegistry.get(taskId) : undefined;
-    const result: Record<string, SubagentPhase | undefined> = {};
-    for (const [toolCallId, worker] of links) {
-      result[toolCallId] = phaseFromAgentStatus(
+    const byWorker: Record<string, SubagentPhase | undefined> = {};
+    for (const worker of workers) {
+      byWorker[worker.workerId] = resolveOrchestraWorkerPhase(
+        worker,
         manager?.conversations.get(worker.workerId)?.status
       );
     }
-    return result;
+    const byTool: Record<string, SubagentPhase | undefined> = {};
+    for (const [toolCallId, worker] of links) {
+      byTool[toolCallId] =
+        byWorker[worker.workerId] ??
+        phaseFromAgentStatus(manager?.conversations.get(worker.workerId)?.status);
+    }
+    return { toolPhases: byTool, workerPhases: byWorker };
   });
-  const statusKey = Object.entries(statuses)
-    .map(([toolCallId, phase]) => `${toolCallId}:${phase ?? '-'}`)
+  const workersSig = workers
+    .map((w) => `${w.workerId}:${w.status ?? '-'}:${w.settledAt ?? 0}:${w.effort ?? ''}`)
+    .join('|');
+  const statusKey = Object.entries(workerPhases)
+    .map(([workerId, phase]) => `${workerId}:${phase ?? '-'}`)
     .join('|');
 
   return useMemo(() => {
     const running: SubagentTarget[] = [];
+    const seenRunningWorkerIds = new Set<string>();
     for (const spawn of spawns) {
       const worker = links.get(spawn.toolCallId);
-      const phase = statuses[spawn.toolCallId];
-      if (worker && (phase === 'running' || phase === undefined) && spawn.status !== 'error') {
+      const phase = toolPhases[spawn.toolCallId];
+      if (
+        worker &&
+        (phase === 'running' || phase === 'spawning' || phase === undefined) &&
+        spawn.status !== 'error'
+      ) {
+        seenRunningWorkerIds.add(worker.workerId);
         running.push({
           itemId: spawn.itemId,
           toolCallId: spawn.toolCallId,
-          name: spawn.inputSummary ?? worker.title,
+          name: formatOrchestraWorkerDisplayName(worker, spawn.inputSummary),
+          source: 'orchestra-worker',
+        });
+      }
+    }
+    for (const worker of workers) {
+      if (seenRunningWorkerIds.has(worker.workerId)) continue;
+      const phase = workerPhases[worker.workerId];
+      if (phase === 'running' || phase === 'spawning') {
+        seenRunningWorkerIds.add(worker.workerId);
+        running.push({
+          itemId: worker.workerId,
+          toolCallId: worker.workerId,
+          name: formatOrchestraWorkerDisplayName(worker),
           source: 'orchestra-worker',
         });
       }
@@ -165,24 +222,26 @@ export function useOrchestraWorkerLinks(store: AcpChatStore | null): OrchestraWo
       if (!worker) continue;
       const difficulty = worker.difficulty ? DIFFICULTY_LABEL[worker.difficulty] : undefined;
       const detail = [worker.agentName, worker.modelName, difficulty].filter(Boolean).join(' · ');
-      const phase = statuses[spawn.toolCallId];
+      const phase = toolPhases[spawn.toolCallId];
       graphWorkers.set(spawn.toolCallId, {
-        label: spawn.inputSummary ?? worker.title,
+        label: formatOrchestraWorkerDisplayName(worker, spawn.inputSummary),
         ...(detail ? { detail } : {}),
         ...(phase ? { phase } : {}),
       });
     }
     return {
       workerFor: (toolCallId) => links.get(toolCallId) ?? null,
-      phaseFor: (toolCallId) => statuses[toolCallId],
-      key: `${spawnKey}#${workers.length}#${statusKey}`,
+      phaseFor: (toolCallId) => toolPhases[toolCallId],
+      phaseForWorker: (workerId) => workerPhases[workerId],
+      workers,
+      key: `${spawnKey}#${workersSig}#${statusKey}`,
       running,
-      isConductor: spawns.length > 0,
+      isConductor: spawns.length > 0 || isOrchestraSession,
       graphWorkers,
     };
-    // statusKey, statuses nesnesinin içeriğini temsil eder.
+    // statusKey ve workersSig worker/durum değişimlerini temsil eder.
     // oxlint-disable-next-line react/exhaustive-deps
-  }, [links, spawnKey, statusKey, workers.length]);
+  }, [links, spawnKey, statusKey, workersSig, isOrchestraSession]);
 }
 
 /** Şef/sohbet dökümünde şu an çalışan yerel alt ajanlar. */

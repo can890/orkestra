@@ -239,4 +239,46 @@ describe('collectBoardWatchAgents', () => {
     expect(findMatchingWatchKey(result, 'non-existent')).toBe('tc-worker-1');
     expect(formatDifficultyLabel('hard')).toBe('Zor');
   });
+
+  it('includes agent team workers directly from orchestra.workers before transcript spawns appear', () => {
+    const verifier: OrchestraWorkerSummary = {
+      workerId: '11111111-2222-4333-8444-555555555555',
+      providerId: 'claude',
+      agentName: 'Claude Code',
+      model: 'claude-sonnet-4-6',
+      modelName: 'Sonnet 4.6',
+      title: 'Trafik simülasyonu doğrulaması',
+      role: 'reviewer',
+      teamRole: 'verifier',
+      createdAt: 1_700_000_050_000,
+      effort: 'xhigh',
+      description: 'Hesaplama doğruluğunu kanıtla',
+      status: 'running',
+    };
+
+    const result = collectBoardWatchAgents({
+      agents: [],
+      turns: [],
+      parent: { providerId: 'antigravity', model: 'Gemini 4 Neon', effort: 'xhigh' },
+      orchestra: {
+        workerFor: () => null,
+        phaseFor: () => undefined,
+        phaseForWorker: (id) => (id === verifier.workerId ? 'running' : undefined),
+        workers: [verifier],
+      },
+    });
+
+    expect(result).toHaveLength(1);
+    expect(result[0]).toMatchObject({
+      watchKey: verifier.workerId,
+      source: 'orchestra-worker',
+      workerId: verifier.workerId,
+      name: 'Müfettiş · Hesaplama doğruluğunu kanıtla',
+      role: 'Müfettiş',
+      provider: 'claude',
+      model: 'Sonnet 4.6',
+      effort: 'xhigh',
+      status: 'running',
+    });
+  });
 });

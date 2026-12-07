@@ -20,8 +20,8 @@ const ORCHESTRA_MCP_SERVER = 'orkestra';
 /** Conductor tool that starts a worker; workers are sub-agents in their own conversations. */
 const ORCHESTRA_SPAWN_TOOL = 'spawn_agent';
 
-/** Optional `mcp` prefix, the `orkestra` server, then the tool, joined by `__`, `.` or `:`. */
-const ORCHESTRA_TOOL_NAME = /^(?:mcp(?:__|\.|:))?orkestra(?:__|\.|:)(\w+)$/;
+/** Optional `mcp` prefix, the `orkestra` server, then the tool, joined by `__`, `.`, `:` or `/`. */
+const ORCHESTRA_TOOL_NAME = /^(?:mcp(?:__|\.|:|\/))?orkestra(?:__|\.|:|\/)(\w+)$/;
 
 const BARE_TOOL_NAME = /^\w+$/;
 

@@ -25,6 +25,7 @@ import {
 import { observer } from 'mobx-react-lite';
 import { useEffect, useRef, useState } from 'react';
 import { browserRightPanelStore } from '@core/features/browser/api/browser/browser-right-panel-store';
+import { getConversationsClient } from '@core/features/conversations/api/browser/client';
 import { isSupersededConversation } from '@core/features/conversations/api/browser/handoff-visibility';
 import { getAcpChatResourceManager } from '@core/features/conversations/browser/acp/acp-chat-resource-manager';
 import { AcpSubagentsPanel } from '@core/features/conversations/browser/acp/acp-subagents-panel';
@@ -34,6 +35,12 @@ import {
   toolFeedEntries,
   transcriptTurns,
 } from '@core/features/conversations/browser/acp/subagent-activity';
+import type { OrchestraSession } from '@core/features/orchestra/api/orchestra';
+import {
+  isAgentTeamWorkerTitle,
+  isOrchestraWorkerActive,
+  orchestraWorkerToAgentState,
+} from '@core/features/orchestra/api/orchestra-subagent-adapter';
 import {
   asAvailableProject,
   getProjectStore,
@@ -99,6 +106,7 @@ export const TaskDetailsPanel = observer(function TaskDetailsPanel({
   const [copiedBranch, setCopiedBranch] = useState(false);
   const [dockPanel, setDockPanel] = useState<'none' | 'history' | 'media'>('none');
   const [, setLiveTick] = useState(0);
+  const [orchestraSessions, setOrchestraSessions] = useState<OrchestraSession[]>([]);
   const stableMediaRef = useRef<{ sig: string; items: TaskMediaItem[] }>({ sig: '', items: [] });
 
   const isFreeChat = isFreeChatProjectId(projectId);
@@ -120,8 +128,6 @@ export const TaskDetailsPanel = observer(function TaskDetailsPanel({
     isPushing,
   } = useGitActions(projectId, taskId);
 
-  if (!taskStore || !taskPayload) return null;
-
   const workspacePath = workspace.path;
   const currentBranchName = gitCheckout.branchName;
   const repoStore = getGitRepositoryStore(projectId);
@@ -139,11 +145,84 @@ export const TaskDetailsPanel = observer(function TaskDetailsPanel({
   const allConversations = Array.from(conversations.conversations.values()).filter(
     (c) => !isSupersededConversation(c.data.id)
   );
+  const primaryConversationIds = allConversations
+    .filter((c) => !isAgentTeamWorkerTitle(c.data.title))
+    .map((c) => c.data.id);
+  const primaryConversationIdsKey = primaryConversationIds.join('|');
+  const hasActivePrimarySession = allConversations.some(
+    (c) => !isAgentTeamWorkerTitle(c.data.title) && conversations.isSessionActive(c.data.id)
+  );
+  const hasActiveOrchestraWorker = orchestraSessions.some((session) =>
+    session.workers.some((worker) =>
+      isOrchestraWorkerActive(worker, conversations.conversations.get(worker.workerId)?.status)
+    )
+  );
+  const orchestraWorkerIds = orchestraSessions.flatMap((session) =>
+    session.workers.map((worker) => worker.workerId)
+  );
+  const orchestraWorkerIdsKey = orchestraWorkerIds.join('|');
+
+  // Görevdeki Orkestra / Ajan Takımı oturumlarını ve işçilerini izle;
+  // aktif şef veya çalışan işçi varken düzenli yenileyerek alt ajan kartlarını canlı tut.
+  useEffect(() => {
+    const ids = primaryConversationIdsKey ? primaryConversationIdsKey.split('|') : [];
+    if (ids.length === 0) {
+      setOrchestraSessions([]);
+      return;
+    }
+    let cancelled = false;
+    const refresh = () => {
+      void getConversationsClient()
+        .then((client) =>
+          Promise.all(
+            ids.map((conversationId) =>
+              client.orchestra.get({ conversationId }).catch(() => null)
+            )
+          )
+        )
+        .then((results) => {
+          if (cancelled) return;
+          const next = results.filter((session): session is OrchestraSession => session !== null);
+          setOrchestraSessions(next);
+        })
+        .catch(() => {});
+    };
+    refresh();
+    const shouldPoll = hasActivePrimarySession || hasActiveOrchestraWorker;
+    if (!shouldPoll) {
+      return () => {
+        cancelled = true;
+      };
+    }
+    const timer = window.setInterval(refresh, 1500);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [primaryConversationIdsKey, hasActivePrimarySession, hasActiveOrchestraWorker]);
 
   // Görevdeki tüm ACP oturumlarından alt ajanları ve üretilen medyaları topla;
   // transkript düğümlerinden gerçek isim / canlı adım / prompt / yanıt bilgilerini zenginleştir.
   const acpManager = getAcpChatResourceManager(taskId, projectId);
+
+  // Orkestra / Ajan Takımı işçilerinin kendi sohbet depolarını canlı izle ki
+  // sağ alt ajan panelinde araç adımları ve yanıtlar normal alt ajanlar gibi canlı aksın.
+  useEffect(() => {
+    const workerIds = orchestraWorkerIdsKey ? orchestraWorkerIdsKey.split('|') : [];
+    if (workerIds.length === 0) return;
+    for (const workerId of workerIds) {
+      const workerStore = acpManager.acquire(workerId);
+      workerStore.bootstrap();
+    }
+    return () => {
+      for (const workerId of workerIds) {
+        acpManager.release(workerId);
+      }
+    };
+  }, [acpManager, orchestraWorkerIdsKey]);
+
   const subagents: AgentState[] = [];
+  const seenSubagentIds = new Set<string>();
   const cancelByAgentId = new Map<string, () => Promise<void> | void>();
   const allTurnGroups: Array<ReturnType<typeof transcriptTurns>> = [];
   for (const conv of allConversations) {
@@ -203,10 +282,35 @@ export const TaskDetailsPanel = observer(function TaskDetailsPanel({
         ...(resolvedSummary ? { summary: resolvedSummary } : {}),
         ...(resolvedActivities ? { activities: resolvedActivities } : {}),
       };
+      seenSubagentIds.add(enriched.agentId);
       subagents.push(enriched);
       const cancelFn = () => store.cancelSubagent(agent.agentId);
       cancelByAgentId.set(agent.agentId, cancelFn);
       if (agent.toolCallId) cancelByAgentId.set(agent.toolCallId, cancelFn);
+    }
+  }
+
+  for (const session of orchestraSessions) {
+    for (const worker of session.workers) {
+      if (seenSubagentIds.has(worker.workerId)) continue;
+      seenSubagentIds.add(worker.workerId);
+      const workerStore = acpManager.get(worker.workerId);
+      const liveTurns = workerStore
+        ? transcriptTurns(workerStore.chatState.transcript.state)
+        : undefined;
+      const liveStatus = conversations.conversations.get(worker.workerId)?.status;
+      const agentState = orchestraWorkerToAgentState({
+        worker,
+        liveStatus,
+        liveTurns,
+      });
+      subagents.push(agentState);
+      const conductorId = session.conversationId;
+      const workerId = worker.workerId;
+      cancelByAgentId.set(workerId, async () => {
+        const client = await getConversationsClient();
+        await client.orchestra.cancelWorker({ conversationId: conductorId, workerId });
+      });
     }
   }
   const rawMediaItems = collectTaskMedia(allTurnGroups);
@@ -225,6 +329,9 @@ export const TaskDetailsPanel = observer(function TaskDetailsPanel({
     const timer = window.setInterval(() => setLiveTick((t) => (t + 1) % 100000), 1500);
     return () => window.clearInterval(timer);
   }, [runningSubagentsCount, dockPanel]);
+
+  if (!taskStore || !taskPayload) return null;
+
   const handleCancelSubagent = (runId: string) => cancelByAgentId.get(runId)?.();
 
   const handleOpenFolder = () => {
@@ -599,7 +706,6 @@ export const TaskDetailsPanel = observer(function TaskDetailsPanel({
         taskId={taskId}
         subagents={subagents}
         mediaItems={mediaItems}
-        runningSubagentsCount={runningSubagents.length}
         dockPanel={dockPanel}
         onCloseDockPanel={() => setDockPanel('none')}
         onCancelSubagent={handleCancelSubagent}
@@ -628,7 +734,6 @@ const LiveWorkDock = observer(function LiveWorkDock({
   taskId,
   subagents,
   mediaItems,
-  runningSubagentsCount,
   dockPanel,
   onCloseDockPanel,
   onCancelSubagent,
@@ -639,7 +744,6 @@ const LiveWorkDock = observer(function LiveWorkDock({
   taskId: string;
   subagents: AgentState[];
   mediaItems: TaskMediaItem[];
-  runningSubagentsCount: number;
   dockPanel: 'none' | 'history' | 'media';
   onCloseDockPanel: () => void;
   onCancelSubagent: (runId: string) => Promise<void> | void;

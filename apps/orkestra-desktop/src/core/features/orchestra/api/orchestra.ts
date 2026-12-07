@@ -96,6 +96,11 @@ export const orchestraWorkerSummarySchema = z.object({
   ownedPaths: z.array(z.string()).optional(),
   readOnly: z.boolean().optional(),
   offLimitsBlocked: z.array(z.string()).optional(),
+  /** İşçinin son bilinen durumu, bitiş zamanı ve raporu (alt ajan kartları için). */
+  status: orchestraWorkerStatusSchema.optional(),
+  settledAt: z.number().nullable().optional(),
+  report: z.string().nullable().optional(),
+  errorMessage: z.string().nullable().optional(),
 });
 export type OrchestraWorkerSummary = z.infer<typeof orchestraWorkerSummarySchema>;
 
@@ -195,5 +200,17 @@ export const orchestraContractDefinitions = {
       allowOffLimits: z.boolean().optional(),
     }),
     output: mergeAllWorkersResultSchema,
+  }),
+  /** Çalışan bir Orkestra / Ajan Takımı işçisini alt ajan panelinden durdurur. */
+  cancelWorker: procedure({
+    input: z.object({
+      conversationId: z.string().min(1),
+      workerId: z.string().min(1),
+    }),
+    output: z.object({
+      workerId: z.string(),
+      cancelled: z.boolean(),
+      status: orchestraWorkerStatusSchema,
+    }),
   }),
 };

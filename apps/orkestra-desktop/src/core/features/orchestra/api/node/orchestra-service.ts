@@ -222,7 +222,7 @@ const workerRecordSchema = z.object({
   difficulty: z.enum(ORCHESTRA_DIFFICULTIES).nullable().optional(),
   effort: z.string().nullable().optional(),
   inheritedModel: z.boolean().optional(),
-  requestedEffort: z.enum(['low', 'medium', 'high']).optional(),
+  requestedEffort: z.enum(['low', 'medium', 'high', 'max']).optional(),
   /** Şefin araç satırında gösterdiği açıklama; sohbetteki satırı işçiyle eşlemek için. */
   description: z.string().nullable().optional(),
   /**
@@ -516,6 +516,24 @@ export class OrchestraService {
       await this.persist();
     }
     return result;
+  }
+
+  async cancelWorker(input: {
+    conversationId: string;
+    workerId: string;
+  }): Promise<{ workerId: string; cancelled: boolean; status: OrchestraWorkerStatus }> {
+    await this.ensureLoaded();
+    const session = this.store.sessions[input.conversationId];
+    if (!session) {
+      throw new Error('Orkestra oturumu bulunamadı.');
+    }
+    const worker = requireWorker(session, input.workerId);
+    const result = await this.cancelAgent(session, worker);
+    return {
+      workerId: result.worker_id,
+      cancelled: result.cancelled,
+      status: result.status,
+    };
   }
 
   async mergeAllWorkers(input: {
@@ -1190,7 +1208,7 @@ export class OrchestraService {
       difficulty,
       effort: null,
       inheritedModel: inheritedModel !== null,
-      ...(!nativeOrchestrator && effort !== 'max' ? { requestedEffort: effort } : {}),
+      ...(!nativeOrchestrator && (blueprint || effort !== 'max') ? { requestedEffort: effort } : {}),
       description:
         typeof args.description === 'string' && args.description.trim()
           ? args.description.trim()
@@ -1601,7 +1619,11 @@ export class OrchestraService {
       worker.modelName = resolved.effective.name;
     }
     if (worker.requestedEffort)
-      worker.effort = await this.applyEffort(worker.workerId, worker.requestedEffort);
+      worker.effort = await this.applyEffort(
+        worker.workerId,
+        worker.requestedEffort,
+        !(session.settings.teamBlueprint?.enabled && worker.requestedEffort === 'max')
+      );
     await this.deliver(worker, message);
     return {
       worker_id: worker.workerId,
@@ -2004,6 +2026,18 @@ function createStandaloneAgentTools(deps: OrchestraServiceDeps): AgentToolsHost 
 }
 
 function toSummary(worker: WorkerRecord): OrchestraWorkerSummary {
+  const status: OrchestraWorkerStatus =
+    worker.settled === 'done'
+      ? 'done'
+      : worker.settled === 'cancelled'
+        ? 'cancelled'
+        : worker.settled === 'error'
+          ? worker.lost
+            ? 'lost'
+            : 'error'
+          : worker.lastPromptId
+            ? 'running'
+            : 'starting';
   return {
     workerId: worker.workerId,
     providerId: worker.providerId,
@@ -2015,7 +2049,7 @@ function toSummary(worker: WorkerRecord): OrchestraWorkerSummary {
     modelName: worker.modelName ?? null,
     reason: worker.reason ?? null,
     difficulty: worker.difficulty ?? null,
-    effort: worker.effort ?? null,
+    effort: worker.effort ?? worker.requestedEffort ?? null,
     description: worker.description ?? null,
     worktreePath: worker.worktreePath ?? null,
     branchName: worker.branchName ?? null,
@@ -2024,6 +2058,10 @@ function toSummary(worker: WorkerRecord): OrchestraWorkerSummary {
     ...(worker.ownedPaths?.length ? { ownedPaths: worker.ownedPaths } : {}),
     ...(worker.readOnly ? { readOnly: true } : {}),
     ...(worker.offLimitsBlocked?.length ? { offLimitsBlocked: worker.offLimitsBlocked } : {}),
+    status,
+    settledAt: worker.settledAt ?? null,
+    report: worker.report ?? null,
+    errorMessage: worker.errorMessage ?? null,
   };
 }
 

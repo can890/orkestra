@@ -2,6 +2,7 @@ import { FileSearch, Globe, Loader2, MessageSquare } from 'lucide-react';
 import { observer } from 'mobx-react-lite';
 import { useState, type ReactNode } from 'react';
 import { isSupersededConversation } from '@core/features/conversations/api/browser/handoff-visibility';
+import { isAgentTeamWorkerTitle } from '@core/features/orchestra/api/orchestra-subagent-adapter';
 import { quickCreateTask } from '@core/features/tasks/api/browser/quick-create-task';
 import { useTaskViewContext } from '@core/features/tasks/contributions/browser/task-view-context';
 import {
@@ -26,7 +27,9 @@ export const PaneEmptyState = observer(function PaneEmptyState() {
   const openCommandPalette = useOpenModal('commandPaletteModal');
 
   const existingConversations = Array.from(conversations.conversations.values()).filter(
-    (conversation) => !isSupersededConversation(conversation.data.id)
+    (conversation) =>
+      !isSupersededConversation(conversation.data.id) &&
+      !isAgentTeamWorkerTitle(conversation.data.title)
   );
   const existingConversation =
     existingConversations.find((conversation) => conversation.isInitialConversation) ??

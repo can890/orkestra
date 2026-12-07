@@ -8,7 +8,7 @@ import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { PassThrough } from 'node:stream';
 import { test } from 'node:test';
-import { AntigravityBridge } from './acp-adapter.mjs';
+import { AntigravityBridge, extractOrchestraMcpCall } from './acp-adapter.mjs';
 import {
   acpToolStep,
   buildAcpArgs,
@@ -1540,4 +1540,80 @@ test('an orchestrator session stays on stream-json under the default (auto) tran
   assert.ok(turnProcess.args.includes('--input-format'));
   await b.cancel({ sessionId });
   await result;
+});
+
+test('auto-approves orkestra MCP tools as builtin permissions in agy acp', () => {
+  const servers = { orkestra: { command: 'node' } };
+  for (const tool of ['spawn_agent', 'wait_for_agents', 'record_verdict', 'cancel_agent']) {
+    assert.equal(
+      isBuiltinMcpPermission(
+        {
+          toolCall: {
+            name: 'call_mcp_tool',
+            rawInput: { ServerName: 'orkestra', ToolName: tool, Arguments: {} },
+          },
+        },
+        servers
+      ),
+      true,
+      `orkestra/${tool} should be auto-approved`
+    );
+  }
+  assert.equal(
+    isBuiltinMcpPermission(
+      {
+        toolCall: {
+          name: 'call_mcp_tool',
+          rawInput: { ServerName: 'orkestra', ToolName: 'spawn_agent', Arguments: {} },
+        },
+      },
+      { orkestra: { command: 'node', disabled: true } }
+    ),
+    false
+  );
+});
+
+test('extractOrchestraMcpCall normalizes agy call_mcp_tool and slash orkestra calls', () => {
+  const fromCallMcp = extractOrchestraMcpCall({
+    tool_name: 'call_mcp_tool',
+    tool_info: {
+      parameters: {
+        ServerName: '"orkestra"',
+        ToolName: '"spawn_agent"',
+        Arguments: JSON.stringify({
+          agent: 'codex',
+          title: 'Fizik motoru',
+          task: 'Detaylı görev metni',
+        }),
+      },
+    },
+  });
+  assert.deepEqual(fromCallMcp, {
+    tool: 'spawn_agent',
+    title: 'mcp__orkestra__spawn_agent',
+    rawInput: {
+      agent: 'codex',
+      title: 'Fizik motoru',
+      task: 'Detaylı görev metni',
+      description: 'Fizik motoru',
+    },
+  });
+
+  const fromSlash = extractOrchestraMcpCall({
+    tool_name: 'orkestra/wait_for_agents',
+    tool_info: { parameters: { mode: 'all' } },
+  });
+  assert.deepEqual(fromSlash, {
+    tool: 'wait_for_agents',
+    title: 'mcp__orkestra__wait_for_agents',
+    rawInput: { mode: 'all' },
+  });
+
+  assert.equal(
+    extractOrchestraMcpCall({
+      tool_name: 'call_mcp_tool',
+      tool_info: { parameters: { ServerName: 'github', ToolName: 'spawn_agent' } },
+    }),
+    null
+  );
 });

@@ -18,6 +18,7 @@ import {
 import { observer } from 'mobx-react-lite';
 import { useEffect, useMemo, useState } from 'react';
 import { AgentIcon } from '@core/features/agents/contributions/browser/agent-icon';
+import { getConversationsClient } from '@core/features/conversations/api/browser/client';
 import { getTaskComposition } from '@core/features/workbench/api/browser/task-composition-selectors';
 import { useMarkdownLinkOpener } from '@core/primitives/external-links/browser';
 import { cn } from '@core/primitives/styling/browser/cn';
@@ -297,16 +298,24 @@ export const BoardSubagentMiniWatch = observer(function BoardSubagentMiniWatch({
   );
 
   const canCancel =
-    activeAgent.source === 'subagent' &&
     isRunning &&
-    activeAgent.detached !== true &&
-    UUID_RE.test(activeAgent.agentId);
+    (activeAgent.source === 'orchestra-worker'
+      ? Boolean(activeAgent.workerId)
+      : activeAgent.detached !== true && UUID_RE.test(activeAgent.agentId));
 
   const handleStop = async () => {
     if (!canCancel || stopping) return;
     setStopping(true);
     try {
-      await store.cancelSubagent(activeAgent.agentId);
+      if (activeAgent.source === 'orchestra-worker' && activeAgent.workerId) {
+        const client = await getConversationsClient();
+        await client.orchestra.cancelWorker({
+          conversationId: store.conversationId,
+          workerId: activeAgent.workerId,
+        });
+      } else {
+        await store.cancelSubagent(activeAgent.agentId);
+      }
     } finally {
       setStopping(false);
     }
@@ -485,7 +494,7 @@ export const BoardSubagentMiniWatch = observer(function BoardSubagentMiniWatch({
               })
             ) : (
               <span className="truncate text-[11px] text-foreground-passive">
-                {activeAgent.source === 'orchestra-worker' ? 'Orkestra işçisi' : 'Alt ajan'}
+                {activeAgent.role?.trim() || 'Alt ajan'}
               </span>
             )}
           </div>

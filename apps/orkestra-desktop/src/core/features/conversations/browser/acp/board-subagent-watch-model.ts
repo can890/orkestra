@@ -2,6 +2,11 @@ import type { SubagentPhase, SubagentSource, ToolNode, TranscriptTurn } from '@o
 import type { AgentActivityEntry, AgentState } from '@orkestra/core/runtimes/acp/api/client';
 import type { OrchestraWorkerSummary } from '@core/features/orchestra/api/orchestra';
 import {
+  formatOrchestraTeamRoleLabel,
+  formatOrchestraWorkerDisplayName,
+  resolveOrchestraWorkerPhase,
+} from '@core/features/orchestra/api/orchestra-subagent-adapter';
+import {
   collectOrchestraSpawns,
   findToolNode,
   nativeSubagentName,
@@ -36,6 +41,8 @@ export interface BoardWatchParentContext {
 export interface BoardWatchOrchestraLookup {
   workerFor(toolCallId: string): OrchestraWorkerSummary | null;
   phaseFor(toolCallId: string): SubagentPhase | undefined;
+  phaseForWorker?(workerId: string): SubagentPhase | undefined;
+  workers?: readonly OrchestraWorkerSummary[];
 }
 
 const DIFFICULTY_LABELS: Record<string, string> = {
@@ -200,25 +207,33 @@ export function collectBoardWatchAgents(input: {
     });
   }
 
-  // Orkestra işçileri (spawn_agent çağrıları)
+  // Orkestra işçileri (spawn_agent çağrıları + henüz döküme düşmemiş kayıtlı işçiler)
   if (orchestra) {
+    const seenWorkerIds = new Set<string>();
     const spawns = collectOrchestraSpawns(turns);
     for (const spawn of spawns) {
       if (seenToolCalls.has(spawn.toolCallId)) continue;
       seenToolCalls.add(spawn.toolCallId);
       const worker = orchestra.workerFor(spawn.toolCallId);
+      if (worker) seenWorkerIds.add(worker.workerId);
       const phase =
         spawn.status === 'error'
           ? 'failed'
           : (orchestra.phaseFor(spawn.toolCallId) ??
+            (worker ? resolveOrchestraWorkerPhase(worker) : undefined) ??
             (spawn.status === 'done' ? 'running' : 'spawning'));
       const workerModel = worker?.modelName?.trim() || worker?.model?.trim() || undefined;
       const workerEffort = worker?.effort?.trim() || undefined;
+      const workerRole =
+        formatOrchestraTeamRoleLabel(worker?.teamRole) ?? worker?.role?.trim() ?? undefined;
       const workerPrompt =
         worker?.description?.trim() ||
         worker?.reason?.trim() ||
         spawn.inputSummary?.trim() ||
+        worker?.title?.trim() ||
         undefined;
+      const workerSummary =
+        worker?.errorMessage?.trim() || worker?.report?.trim() || undefined;
 
       items.push({
         watchKey: spawn.toolCallId,
@@ -227,16 +242,59 @@ export function collectBoardWatchAgents(input: {
         agentId: worker?.workerId ?? spawn.toolCallId,
         toolCallId: spawn.toolCallId,
         launchTurnId: null,
-        name: spawn.inputSummary?.trim() || worker?.title || 'Orkestra işçisi',
+        name: worker
+          ? formatOrchestraWorkerDisplayName(worker, spawn.inputSummary)
+          : spawn.inputSummary?.trim() || 'Orkestra işçisi',
         status: phaseToAgentStatus(phase),
+        ...(phase === 'unknown' ? { statusUnknown: true } : {}),
+        ...(worker?.status === 'cancelled' ? { interrupted: true } : {}),
         startedAt: worker?.createdAt ?? 0,
+        ...(worker?.settledAt ? { completedAt: worker.settledAt } : {}),
         ...(worker?.providerId ? { provider: worker.providerId } : {}),
         ...(worker?.agentName ? { providerName: worker.agentName } : {}),
         ...(workerModel ? { model: workerModel } : {}),
         ...(workerEffort ? { effort: workerEffort } : {}),
-        ...(worker?.role ? { role: worker.role } : {}),
+        ...(workerRole ? { role: workerRole } : {}),
         ...(worker?.difficulty ? { difficulty: worker.difficulty } : {}),
         ...(workerPrompt ? { prompt: workerPrompt } : {}),
+        ...(workerSummary ? { summary: workerSummary } : {}),
+      });
+    }
+
+    for (const worker of orchestra.workers ?? []) {
+      if (seenWorkerIds.has(worker.workerId) || seenAgentIds.has(worker.workerId)) continue;
+      seenWorkerIds.add(worker.workerId);
+      const phase =
+        orchestra.phaseForWorker?.(worker.workerId) ?? resolveOrchestraWorkerPhase(worker);
+      const workerModel = worker.modelName?.trim() || worker.model?.trim() || undefined;
+      const workerEffort = worker.effort?.trim() || undefined;
+      const workerRole =
+        formatOrchestraTeamRoleLabel(worker.teamRole) ?? worker.role?.trim() ?? undefined;
+      const workerPrompt =
+        worker.description?.trim() || worker.reason?.trim() || worker.title?.trim() || undefined;
+      const workerSummary = worker.errorMessage?.trim() || worker.report?.trim() || undefined;
+
+      items.push({
+        watchKey: worker.workerId,
+        source: 'orchestra-worker',
+        workerId: worker.workerId,
+        agentId: worker.workerId,
+        toolCallId: worker.workerId,
+        launchTurnId: null,
+        name: formatOrchestraWorkerDisplayName(worker),
+        status: phaseToAgentStatus(phase),
+        ...(phase === 'unknown' ? { statusUnknown: true } : {}),
+        ...(worker.status === 'cancelled' ? { interrupted: true } : {}),
+        startedAt: worker.createdAt,
+        ...(worker.settledAt ? { completedAt: worker.settledAt } : {}),
+        ...(worker.providerId ? { provider: worker.providerId } : {}),
+        ...(worker.agentName ? { providerName: worker.agentName } : {}),
+        ...(workerModel ? { model: workerModel } : {}),
+        ...(workerEffort ? { effort: workerEffort } : {}),
+        ...(workerRole ? { role: workerRole } : {}),
+        ...(worker.difficulty ? { difficulty: worker.difficulty } : {}),
+        ...(workerPrompt ? { prompt: workerPrompt } : {}),
+        ...(workerSummary ? { summary: workerSummary } : {}),
       });
     }
   }

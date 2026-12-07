@@ -16,9 +16,15 @@ export type ConversationLike = Readonly<{
   lastInteractedAt?: string | null;
 }>;
 
-/** Orkestra işçi konuşmaları "🎼" ile başlar; ana konuşma sayılmazlar. */
+/** Orkestra / Ajan Takımı işçi konuşmaları özel rol önekleriyle başlar; ana konuşma sayılmazlar. */
 export function isOrchestraWorkerTitle(title: string): boolean {
-  return title.trimStart().startsWith('🎼');
+  const trimmed = title.trimStart();
+  return (
+    trimmed.startsWith('🎼') ||
+    trimmed.startsWith('⚡ İşçi') ||
+    trimmed.startsWith('🔍 Müfettiş') ||
+    trimmed.startsWith('📝 Yazman')
+  );
 }
 
 /** İnceleme ya da Orkestra işçisi olmayan, kullanıcının yürüttüğü konuşma mı. */

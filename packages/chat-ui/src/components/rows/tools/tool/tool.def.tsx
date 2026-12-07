@@ -18,6 +18,11 @@ const ORCHESTRA_TOOL_LABELS: Record<string, string> = {
   get_agent_result: 'İşçi sonucu',
   list_workers: 'İşçileri listele',
   cancel_agent: 'İşçiyi durdur',
+  board_post: 'Panoya not bırak',
+  board_read: 'Panoyu oku',
+  merge_worker: 'İşçi dalını birleştir',
+  merge_all_workers: 'Tüm işçi dallarını birleştir',
+  record_verdict: 'Doğrulama kararı kaydet',
 };
 
 /**

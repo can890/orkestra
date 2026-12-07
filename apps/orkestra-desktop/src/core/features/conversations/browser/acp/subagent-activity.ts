@@ -46,8 +46,8 @@ export type NativeSubagentRef = {
 const ORCHESTRA_MCP_SERVER = 'orkestra';
 const ORCHESTRA_SPAWN_TOOL = 'spawn_agent';
 
-/** İsteğe bağlı `mcp` öneki, `orkestra` sunucusu ve araç; `__`, `.` veya `:` ile ayrılır. */
-const ORCHESTRA_TOOL_NAME = /^(?:mcp(?:__|\.|:))?orkestra(?:__|\.|:)(\w+)$/;
+/** İsteğe bağlı `mcp` öneki, `orkestra` sunucusu ve araç; `__`, `.`, `:` veya `/` ile ayrılır. */
+const ORCHESTRA_TOOL_NAME = /^(?:mcp(?:__|\.|:|\/))?orkestra(?:__|\.|:|\/)(\w+)$/;
 
 /**
  * Sağlayıcının araç adından Orkestra MCP aracının çıplak adını (`spawn_agent`) çıkarır. Her

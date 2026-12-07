@@ -26,6 +26,7 @@ import type {
 import { formatConversationTitleForDisplay } from '@core/features/conversations/api/browser/conversation-title-utils';
 import { executeConversationViewSwitch } from '@core/features/conversations/api/browser/conversation-view-switch';
 import { isSupersededConversation } from '@core/features/conversations/api/browser/handoff-visibility';
+import { isAgentTeamWorkerTitle } from '@core/features/orchestra/api/orchestra-subagent-adapter';
 import {
   canSwitchConversationView,
   supportsConversationViewSwitch,
@@ -65,7 +66,11 @@ function createConversationListView(conversations: ConversationManagerStore) {
       kind: 'sync',
       items: () =>
         Array.from(conversations.conversations.values())
-          .filter((conversation) => !isSupersededConversation(conversation.data.id))
+          .filter(
+            (conversation) =>
+              !isSupersededConversation(conversation.data.id) &&
+              !isAgentTeamWorkerTitle(conversation.data.title)
+          )
           .sort((left, right) => lastInteractionTimestamp(right) - lastInteractionTimestamp(left)),
     },
     sections: {
