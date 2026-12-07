@@ -63,6 +63,91 @@ export function applyCustomWords(text: string, customWords: readonly string[]): 
   return out;
 }
 
+/**
+ * Türkçe fonetik ses tanıma çıktılarında sık ayrılan veya İngilizce telaffuzla
+ * yazılan geliştirici terimlerini (gündelik Türkçe kelimelerle çakışmayan güvenli çiftler)
+ * doğru teknik yazılışına çevirir.
+ */
+const BUILTIN_TECH_PHONETIC_FIXES: ReadonlyArray<readonly [RegExp, string]> = [
+  [
+    /(?<![\p{L}\p{N}_])(?:git\s+hop|git\s*hub|githab|githap)(?=(?:'[\p{L}]+)?(?![\p{L}\p{N}_]))/giu,
+    'GitHub',
+  ],
+  [/(?<![\p{L}\p{N}_])(?:git\s*lab)(?=(?:'[\p{L}]+)?(?![\p{L}\p{N}_]))/giu, 'GitLab'],
+  [
+    /(?<![\p{L}\p{N}_])(?:type\s*script|tayp\s*skript|taypskript)(?=(?:'[\p{L}]+)?(?![\p{L}\p{N}_]))/giu,
+    'TypeScript',
+  ],
+  [
+    /(?<![\p{L}\p{N}_])(?:java\s*script|cava\s*skript|cavaskript)(?=(?:'[\p{L}]+)?(?![\p{L}\p{N}_]))/giu,
+    'JavaScript',
+  ],
+  [
+    /(?<![\p{L}\p{N}_])(?:chat\s*gpt|çet\s*g\s*p\s*t)(?=(?:'[\p{L}]+)?(?![\p{L}\p{N}_]))/giu,
+    'ChatGPT',
+  ],
+  [
+    /(?<![\p{L}\p{N}_])(?:open\s*ai|opın\s*ey\s*ay)(?=(?:'[\p{L}]+)?(?![\p{L}\p{N}_]))/giu,
+    'OpenAI',
+  ],
+  [
+    /(?<![\p{L}\p{N}_])(?:vs\s+code|vi\s+es\s+kod)(?=(?:'[\p{L}]+)?(?![\p{L}\p{N}_]))/giu,
+    'VS Code',
+  ],
+  [/(?<![\p{L}\p{N}_])(?:mac\s*os|mek\s+o\s+es)(?=(?:'[\p{L}]+)?(?![\p{L}\p{N}_]))/giu, 'macOS'],
+  [
+    /(?<![\p{L}\p{N}_])(?:next\s+js|nekst\s+ce\s+es)(?=(?:'[\p{L}]+)?(?![\p{L}\p{N}_]))/giu,
+    'Next.js',
+  ],
+  [
+    /(?<![\p{L}\p{N}_])(?:node\s+js|nod\s+ce\s+es)(?=(?:'[\p{L}]+)?(?![\p{L}\p{N}_]))/giu,
+    'Node.js',
+  ],
+  [/(?<![\p{L}\p{N}_])(?:supa\s*base|supabeys)(?=(?:'[\p{L}]+)?(?![\p{L}\p{N}_]))/giu, 'Supabase'],
+  [/(?<![\p{L}\p{N}_])(?:postgre\s*sql)(?=(?:'[\p{L}]+)?(?![\p{L}\p{N}_]))/giu, 'PostgreSQL'],
+  [/(?<![\p{L}\p{N}_])(?:pull\s+request)(?=(?:'[\p{L}]+)?(?![\p{L}\p{N}_]))/giu, 'Pull Request'],
+];
+
+export function applyTechPhoneticFixes(text: string): string {
+  if (!text) return text;
+  let out = text;
+  for (const [pattern, replacement] of BUILTIN_TECH_PHONETIC_FIXES) {
+    out = out.replace(pattern, replacement);
+  }
+  return out;
+}
+
+/** Anlık Türkçe dikte hotword listesi (kullanıcı sözlüğü + sık kullanılan geliştirici terimleri). */
+export const DEFAULT_TURKISH_STT_HOTWORDS: readonly string[] = [
+  'Sovra',
+  'Orkestra',
+  'GitHub',
+  'TypeScript',
+  'JavaScript',
+  'Python',
+  'Docker',
+  'Supabase',
+  'Claude',
+  'Gemini',
+  'Codex',
+  'macOS',
+];
+
+export function buildStreamingHotwords(customWords: readonly string[] = []): string[] {
+  const seen = new Set<string>();
+  const merged: string[] = [];
+  for (const word of [...customWords, ...DEFAULT_TURKISH_STT_HOTWORDS]) {
+    const clean = word.trim();
+    if (clean.length < 2) continue;
+    const key = foldTurkishForMatch(clean);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    merged.push(clean);
+    if (merged.length >= 60) break;
+  }
+  return merged;
+}
+
 /** Builds a concise Whisper initial prompt hint from custom words (max ~220 chars). */
 export function buildWhisperCustomWordsPrompt(customWords: readonly string[]): string | undefined {
   const unique = [...new Set(customWords.map((w) => w.trim()).filter(Boolean))];

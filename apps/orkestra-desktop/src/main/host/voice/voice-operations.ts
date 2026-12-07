@@ -3,6 +3,7 @@ import { app, net, safeStorage, shell, systemPreferences } from 'electron';
 import type { MicrophoneAccess, VoicePreferences } from '@core/features/voice/api/contract';
 import { LocalSttRunner } from '@core/features/voice/node/local-stt-runner';
 import { LocalTtsRunner } from '@core/features/voice/node/local-tts-runner';
+import { StreamingSttRunner } from '@core/features/voice/node/streaming-stt-runner';
 import {
   createVoiceService,
   type MicrophonePermissions,
@@ -52,6 +53,12 @@ export function isSecureStorageAvailable(): boolean {
 
 export function createVoiceOperations(db: AppDb, scope?: Scope): VoiceService {
   const kv = new AppDbKeyValueStore<VoiceKvSchema>(db, 'voice', log);
+  const streamingStt = new StreamingSttRunner({
+    userDataDir: app.getPath('userData'),
+    resourcesPath: process.resourcesPath,
+    appPath: app.getAppPath(),
+    logger: log,
+  });
   const localStt = new LocalSttRunner({ logger: log });
   const localTts = new LocalTtsRunner({
     userDataDir: app.getPath('userData'),
@@ -59,10 +66,12 @@ export function createVoiceOperations(db: AppDb, scope?: Scope): VoiceService {
     appPath: app.getAppPath(),
     logger: log,
   });
+  scope?.add(() => streamingStt.dispose());
   scope?.add(() => localStt.dispose());
   scope?.add(() => localTts.dispose());
-  // İlk kurulumda yerel Türkçe ses paketi henüz inmemişse arka planda otomatik hazırla.
+  // İlk kurulumda yerel Türkçe ses paketi ve hafif anlık dikte motoru henüz inmemişse arka planda otomatik hazırla.
   localTts.ensureInstalledInBackground();
+  streamingStt.ensureInstalledInBackground();
   return createVoiceService({
     secrets: encryptedAppSecretsStore,
     preferences: {
@@ -72,6 +81,7 @@ export function createVoiceOperations(db: AppDb, scope?: Scope): VoiceService {
     fetch: (url, init) => net.fetch(url, init),
     isSecureStorageAvailable,
     microphone: microphonePermissions(),
+    streamingStt,
     localStt,
     localTts,
     logger: log,

@@ -1,7 +1,7 @@
 import type { PromptEditorRef } from '@orkestra/ui/react/components';
 import { Button, toast, Tooltip } from '@orkestra/ui/react/primitives';
 import { LoaderCircle, Mic, MicOff, Square } from 'lucide-react';
-import { useCallback, useEffect, useState, type RefObject } from 'react';
+import { useCallback, useEffect, useRef, useState, type RefObject } from 'react';
 import { settingsViewDef } from '@core/features/settings/contributions/views';
 import { getVoiceClient } from '@core/features/voice/api/browser/client';
 import {
@@ -52,11 +52,60 @@ export function DictationButton({
   disabled,
   onSubmitAfterDictation,
 }: DictationButtonProps) {
-  const handleTranscript = useCallback(
-    (text: string, meta?: { autoSend?: boolean }) => {
+  const liveRangeRef = useRef<{ from: number; to: number; prefix: string } | null>(null);
+
+  const handleLiveStart = useCallback(() => {
+    const editor = editorApiRef.current;
+    if (!editor) {
+      liveRangeRef.current = null;
+      return;
+    }
+    const { from, to } = editor.getSelection();
+    liveRangeRef.current = {
+      from,
+      to,
+      prefix: editor.getText().slice(0, from),
+    };
+  }, [editorApiRef]);
+
+  const handleLiveTranscript = useCallback(
+    (text: string) => {
       const editor = editorApiRef.current;
+      const live = liveRangeRef.current;
+      if (!editor?.replaceTextRange || !live) return;
+      const insertion = transcriptInsertion(live.prefix, text);
+      const next = editor.replaceTextRange(live.from, live.to, insertion);
+      liveRangeRef.current = { from: next.from, to: next.to, prefix: live.prefix };
+    },
+    [editorApiRef]
+  );
+
+  const handleLiveCancel = useCallback(() => {
+    const editor = editorApiRef.current;
+    const live = liveRangeRef.current;
+    liveRangeRef.current = null;
+    if (!editor?.replaceTextRange || !live) return;
+    if (live.to > live.from) {
+      editor.replaceTextRange(live.from, live.to, '');
+    }
+  }, [editorApiRef]);
+
+  const handleTranscript = useCallback(
+    (text: string, meta?: { autoSend?: boolean; wasLive?: boolean }) => {
+      const editor = editorApiRef.current;
+      const live = liveRangeRef.current;
+      liveRangeRef.current = null;
       if (!editor) return;
-      insertTranscriptAtCursor(editor, text);
+      if (meta?.wasLive && live && editor.replaceTextRange) {
+        const insertion = transcriptInsertion(live.prefix, text);
+        if (insertion) {
+          editor.replaceTextRange(live.from, live.to, insertion);
+        } else if (live.to > live.from) {
+          editor.replaceTextRange(live.from, live.to, '');
+        }
+      } else {
+        insertTranscriptAtCursor(editor, text);
+      }
       if (meta?.autoSend && onSubmitAfterDictation) {
         const fullText = editor.getText();
         if (fullText.trim()) {
@@ -85,6 +134,9 @@ export function DictationButton({
     []
   );
   const { state, toggle, cancel } = useDictation({
+    onLiveStart: handleLiveStart,
+    onLiveTranscript: handleLiveTranscript,
+    onLiveCancel: handleLiveCancel,
     onTranscript: handleTranscript,
     onError: handleError,
   });

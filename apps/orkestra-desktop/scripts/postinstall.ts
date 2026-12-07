@@ -111,9 +111,9 @@ if (!disableNativeDb) {
   runElectronRebuild(['better-sqlite3']);
 }
 
-// Yerel Türkçe ses özet paketini (Pocket TTS Türkçe) kurulum sırasında otomatik hazırla.
-// Çevrimdışı ortamlarda kurulumu kilitlememesi için --soft modunda çalışır; ilk açılışta
-// uygulama eksikse arka planda tekrar tamamlar.
+// Yerel Türkçe ses paketlerini (Pocket TTS Türkçe + ~71 MB anlık Türkçe dikte) kurulum sırasında
+// otomatik hazırla. Çevrimdışı ortamlarda kurulumu kilitlememesi için --soft modunda çalışır;
+// ilk açılışta uygulama eksikse arka planda tekrar tamamlar.
 const voiceSetupScript = path.resolve(
   appRoot,
   '..',
@@ -122,7 +122,9 @@ const voiceSetupScript = path.resolve(
   'scripts',
   'setup-voice-tts.mjs'
 );
-if (process.env.ORKESTRA_SKIP_VOICE_TTS !== '1' && existsSync(voiceSetupScript)) {
+const skipAllVoice =
+  process.env.ORKESTRA_SKIP_VOICE_TTS === '1' && process.env.ORKESTRA_SKIP_VOICE_STT === '1';
+if (!skipAllVoice && existsSync(voiceSetupScript)) {
   spawnSync(process.execPath, [voiceSetupScript, '--soft'], {
     stdio: 'inherit',
     cwd: appRoot,

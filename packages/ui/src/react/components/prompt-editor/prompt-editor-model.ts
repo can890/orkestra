@@ -202,15 +202,41 @@ export class PromptEditorModel implements PromptEditorRef {
     }
   }
 
+  replaceTextRange(from: number, to: number, text: string): { from: number; to: number } {
+    const safeFrom = Math.max(0, from);
+    const safeTo = Math.max(safeFrom, to);
+    if (!this.editor) {
+      const current = this.getText();
+      const clampedFrom = Math.min(safeFrom, current.length);
+      const clampedTo = Math.min(safeTo, current.length);
+      const next = current.slice(0, clampedFrom) + text + current.slice(clampedTo);
+      this.setText(next);
+      return { from: clampedFrom, to: clampedFrom + text.length };
+    }
+    const { doc } = this.editor.state;
+    const pmFrom = positionAtSerializedOffset(doc, safeFrom);
+    const pmTo = positionAtSerializedOffset(doc, safeTo);
+    const tr = this.editor.state.tr;
+    if (text.length > 0) {
+      tr.insertText(text, pmFrom, pmTo);
+    } else if (pmTo > pmFrom) {
+      tr.delete(pmFrom, pmTo);
+    } else {
+      return { from: safeFrom, to: safeFrom };
+    }
+    this.editor.view.dispatch(tr);
+    if (this.view?.ready) this.editor.view.focus();
+    const nextDoc = this.editor.state.doc;
+    const nextFrom = serializedOffsetAtPosition(nextDoc, pmFrom);
+    const nextTo = serializedOffsetAtPosition(nextDoc, pmFrom + text.length);
+    return { from: nextFrom, to: nextTo };
+  }
+
   /** Silik öneriyi editöre gerçek metin olarak yazar ve imleci metnin sonuna taşır. */
   acceptGhostText(text: string): void {
     if (!text) return;
     if (this.editor) {
-      this.editor
-        .chain()
-        .setContent(plainTextDoc(text), { emitUpdate: true })
-        .focus('end')
-        .run();
+      this.editor.chain().setContent(plainTextDoc(text), { emitUpdate: true }).focus('end').run();
     } else {
       this.setText(text);
     }
@@ -376,6 +402,63 @@ function serializedOffsetAtPosition(doc: ProseMirrorNode, position: number): num
   if (isImageOnlyDraft(doc)) return 0;
   const clamped = Math.max(0, Math.min(position, doc.content.size));
   return serializeDoc(doc.cut(0, clamped)).length;
+}
+
+function positionAtSerializedOffset(doc: ProseMirrorNode, targetOffset: number): number {
+  const maxPos = Math.max(1, doc.content.size - 1);
+  if (isImageOnlyDraft(doc)) return maxPos;
+  let remaining = Math.max(0, targetOffset);
+  let resultPos = maxPos;
+  let paragraphIndex = 0;
+
+  doc.forEach((block, blockOffset) => {
+    if (remaining < 0) return;
+    if (paragraphIndex > 0) {
+      if (remaining === 0) {
+        resultPos = blockOffset + 1;
+        remaining = -1;
+        return;
+      }
+      remaining -= 1;
+    }
+    paragraphIndex += 1;
+
+    let innerOffset = blockOffset + 1;
+    if (remaining === 0) {
+      resultPos = innerOffset;
+      remaining = -1;
+      return;
+    }
+
+    block.forEach((child, childOffset) => {
+      if (remaining < 0) return;
+      const childStart = blockOffset + 1 + childOffset;
+      const serialized = serializeNode(child);
+      if (child.isText) {
+        if (remaining <= serialized.length) {
+          resultPos = childStart + remaining;
+          remaining = -1;
+          return;
+        }
+        remaining -= serialized.length;
+      } else {
+        if (remaining <= serialized.length) {
+          resultPos = remaining === 0 ? childStart : childStart + child.nodeSize;
+          remaining = -1;
+          return;
+        }
+        remaining -= serialized.length;
+      }
+      innerOffset = childStart + child.nodeSize;
+    });
+
+    if (remaining === 0) {
+      resultPos = innerOffset;
+      remaining = -1;
+    }
+  });
+
+  return Math.max(1, Math.min(resultPos, maxPos));
 }
 
 function mentionInsertContent(item: MentionItem): JSONContent[] {

@@ -46,6 +46,11 @@ vi.mock('@core/features/voice/api/browser/client', () => ({
     getStatus: async (): Promise<VoiceStatus> => ({
       hasApiKey: false,
       hasOpenAiSttApiKey: false,
+      streamingStt: {
+        available: false,
+        modelId: 'mihuai/turkish-stt-66m-v2',
+        modelSizeMb: 71,
+      },
       localStt: { available: false, ffmpegAvailable: true, cachedModels: [] },
       effectiveSttProvider: 'none',
       localTts: {

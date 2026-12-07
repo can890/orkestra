@@ -45,8 +45,17 @@ vi.mock('@core/features/voice/api/browser/client', () => ({
     getStatus: async (): Promise<VoiceStatus> => ({
       hasApiKey: false,
       hasOpenAiSttApiKey: false,
+      streamingStt: {
+        available: true,
+        engine: 'sherpa-turkish',
+        pythonPath: '/mock/streaming-stt/venv/bin/python',
+        modelPath: '/mock/streaming-stt/model',
+        modelId: 'mihuai/turkish-stt-66m-v2',
+        modelSizeMb: 71,
+        damgaAvailable: true,
+      },
       localStt: { available: true, engine: 'mlx-whisper', ffmpegAvailable: true, cachedModels: [] },
-      effectiveSttProvider: 'local',
+      effectiveSttProvider: 'local-streaming',
       localTts: {
         available: true,
         engine: 'pocket-tts-turkish',
@@ -63,6 +72,8 @@ vi.mock('@core/features/voice/api/browser/client', () => ({
     listVoices: vi.fn(async () => ok([])),
     testLocalTts: vi.fn(),
     installLocalTts: vi.fn(),
+    testStreamingStt: vi.fn(),
+    installStreamingStt: vi.fn(),
   }),
 }));
 
@@ -105,6 +116,7 @@ describe('VoiceSettingsPage — sade ses ayarları ve tüm hız/ses/mod seçenek
 
     await vi.waitFor(() => {
       expect(screen.container.textContent).toContain('Yerel Türkçe ses hazır');
+      expect(screen.container.textContent).toContain('Hazır · Anlık Türkçe (~71 MB)');
     });
 
     // Gelişmiş bulut ayarları varsayılan kapalıdır.

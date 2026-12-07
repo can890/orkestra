@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useReducer, useRef } from 'react';
-import { getVoiceClient } from '@core/features/voice/api/browser/client';
+import { getVoiceClient, type VoiceClient } from '@core/features/voice/api/browser/client';
 import { cleanDictationText } from '@core/features/voice/api/speech-text';
 import {
   microphoneAccessMessage,
@@ -13,21 +13,43 @@ import {
   type DictationState,
 } from './dictation-machine';
 
-// Dikte oturumunu yönetir: mikrofon izni → MediaRecorder kaydı → ana sürece yükleme →
-// ElevenLabs Scribe ile yazıya dökme. Ses verisi renderer'dan yalnızca Wire dosya kanalıyla
-// ana sürece gider; API anahtarı renderer'a hiç gelmez.
+// Dikte oturumunu yönetir:
+// 1) Gömülü anlık Türkçe akış motoru etkinse (local-streaming): 16 kHz mono PCM parçalarını
+//    ~250 ms aralıklarla ana süreçteki sherpa-onnx işçisine akıtır ve kelimeleri konuşma sürerken
+//    anlık olarak sohbet kutusuna yazar.
+// 2) Çok dilli Whisper veya bulut sağlayıcı etkinse: klasik MediaRecorder kaydı alıp yazıya döker.
 
 /** Kayıt bu süreyi aşarsa kendiliğinden durdurulup yazıya dökülür. */
 export const MAX_RECORDING_MS = 5 * 60 * 1000;
 /** Bundan kısa kayıtlar gönderilmez (yanlışlıkla tıklama). */
 const MIN_RECORDING_MS = 400;
 const TRANSCRIBE_TIMEOUT_MS = 120_000;
+const STREAM_CHUNK_TARGET_SAMPLES = 4000; // 250 ms @ 16 kHz
+const STREAM_TARGET_SAMPLE_RATE = 16_000;
 const PREFERRED_MIME_TYPES = ['audio/webm;codecs=opus', 'audio/webm', 'audio/ogg;codecs=opus'];
+
+type StreamingHandle = {
+  client: VoiceClient;
+  streamSessionId: string;
+  sampleRate: number;
+  removeFillerWords: boolean;
+  autoSend: boolean;
+  audioCtx: AudioContext;
+  sourceNode: MediaStreamAudioSourceNode;
+  processorNode: ScriptProcessorNode;
+  silentGain: GainNode;
+  pcmQueue: Int16Array[];
+  queuedSamples: number;
+  inFlight: Promise<void> | null;
+  lastLiveText: string;
+  stopping: boolean;
+};
 
 type Session = {
   id: number;
   stream: MediaStream | null;
   recorder: MediaRecorder | null;
+  streaming: StreamingHandle | null;
   chunks: Blob[];
   startedAt: number;
   cancelled: boolean;
@@ -40,7 +62,10 @@ async function* singleAudioChunk(bytes: Uint8Array): AsyncIterable<Uint8Array> {
 }
 
 export type UseDictationOptions = {
-  onTranscript: (text: string, meta?: { autoSend?: boolean }) => void;
+  onLiveStart?: () => void;
+  onLiveTranscript?: (text: string) => void;
+  onLiveCancel?: () => void;
+  onTranscript: (text: string, meta?: { autoSend?: boolean; wasLive?: boolean }) => void;
   onError?: (message: string, needsSettings: boolean, needsMicrophoneSettings?: boolean) => void;
 };
 
@@ -56,14 +81,93 @@ function pickMimeType(): string | undefined {
   return PREFERRED_MIME_TYPES.find((type) => MediaRecorder.isTypeSupported(type));
 }
 
-export function useDictation({ onTranscript, onError }: UseDictationOptions): DictationController {
+/** Float32 mikrofon bloğunu anti-aliasing ortalamasıyla hedef 16 kHz Int16 PCM'e indirger. */
+export function downsampleToInt16Pcm(
+  input: Float32Array,
+  inputSampleRate: number,
+  targetSampleRate = STREAM_TARGET_SAMPLE_RATE
+): Int16Array {
+  if (input.length === 0) return new Int16Array(0);
+  if (inputSampleRate === targetSampleRate) {
+    const out = new Int16Array(input.length);
+    for (let i = 0; i < input.length; i += 1) {
+      const clamped = Math.max(-1, Math.min(1, input[i] ?? 0));
+      out[i] = clamped < 0 ? Math.round(clamped * 32768) : Math.round(clamped * 32767);
+    }
+    return out;
+  }
+
+  const ratio = inputSampleRate / targetSampleRate;
+  const outputLength = Math.max(1, Math.round(input.length / ratio));
+  const out = new Int16Array(outputLength);
+  for (let i = 0; i < outputLength; i += 1) {
+    const start = Math.floor(i * ratio);
+    const end = Math.min(input.length, Math.max(start + 1, Math.floor((i + 1) * ratio)));
+    let sum = 0;
+    for (let j = start; j < end; j += 1) {
+      sum += input[j] ?? 0;
+    }
+    const avg = Math.max(-1, Math.min(1, sum / (end - start)));
+    out[i] = avg < 0 ? Math.round(avg * 32768) : Math.round(avg * 32767);
+  }
+  return out;
+}
+
+export function int16ToBase64(samples: Int16Array): string {
+  const bytes = new Uint8Array(samples.buffer, samples.byteOffset, samples.byteLength);
+  const chunkSize = 0x8000;
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    const slice = bytes.subarray(i, Math.min(bytes.length, i + chunkSize));
+    binary += String.fromCharCode(...slice);
+  }
+  return btoa(binary);
+}
+
+function concatInt16Arrays(chunks: Int16Array[], totalLength: number): Int16Array {
+  const merged = new Int16Array(totalLength);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.length;
+  }
+  return merged;
+}
+
+function teardownAudioGraph(streaming: StreamingHandle): void {
+  try {
+    streaming.processorNode.onaudioprocess = null;
+    streaming.sourceNode.disconnect();
+    streaming.processorNode.disconnect();
+    streaming.silentGain.disconnect();
+  } catch {
+    // Düğümler zaten ayrılmış olabilir
+  }
+  if (streaming.audioCtx.state !== 'closed') {
+    void streaming.audioCtx.close().catch(() => undefined);
+  }
+}
+
+export function useDictation({
+  onLiveStart,
+  onLiveTranscript,
+  onLiveCancel,
+  onTranscript,
+  onError,
+}: UseDictationOptions): DictationController {
   const [state, dispatch] = useReducer(dictationReducer, initialDictationState);
   const stateRef = useRef(state);
   stateRef.current = state;
   const sessionRef = useRef<Session | null>(null);
   const sessionCounter = useRef(0);
-  const callbacksRef = useRef({ onTranscript, onError });
-  callbacksRef.current = { onTranscript, onError };
+  const callbacksRef = useRef({
+    onLiveStart,
+    onLiveTranscript,
+    onLiveCancel,
+    onTranscript,
+    onError,
+  });
+  callbacksRef.current = { onLiveStart, onLiveTranscript, onLiveCancel, onTranscript, onError };
 
   const fail = useCallback(
     (message: string, needsSettings = false, needsMicrophoneSettings = false) => {
@@ -74,11 +178,130 @@ export function useDictation({ onTranscript, onError }: UseDictationOptions): Di
   );
 
   const releaseSession = useCallback((session: Session) => {
-    if (session.maxTimer) clearTimeout(session.maxTimer);
+    if (session.maxTimer) {
+      clearTimeout(session.maxTimer);
+      session.maxTimer = null;
+    }
+    if (session.streaming) {
+      teardownAudioGraph(session.streaming);
+    }
     session.stream?.getTracks().forEach((track) => track.stop());
     session.stream = null;
     if (sessionRef.current?.id === session.id) sessionRef.current = null;
   }, []);
+
+  const drainStreamingChunks = useCallback(
+    (session: Session, forceFlush = false): Promise<void> => {
+      const handle = session.streaming;
+      if (!handle || session.cancelled) return Promise.resolve();
+      if (handle.inFlight) return handle.inFlight;
+      if (handle.queuedSamples === 0) return Promise.resolve();
+      if (!forceFlush && handle.queuedSamples < STREAM_CHUNK_TARGET_SAMPLES) {
+        return Promise.resolve();
+      }
+
+      const work = (async () => {
+        while (!session.cancelled && handle.queuedSamples > 0) {
+          if (
+            !forceFlush &&
+            !handle.stopping &&
+            handle.queuedSamples < STREAM_CHUNK_TARGET_SAMPLES
+          ) {
+            break;
+          }
+          const batch = concatInt16Arrays(handle.pcmQueue, handle.queuedSamples);
+          handle.pcmQueue = [];
+          handle.queuedSamples = 0;
+
+          const res = await handle.client.pushDictationChunk(
+            {
+              sessionId: handle.streamSessionId,
+              pcm16Base64: int16ToBase64(batch),
+              sampleRate: handle.sampleRate,
+            },
+            { signal: session.abort.signal, timeoutMs: 15_000 }
+          );
+          if (session.cancelled) return;
+          if (!res.success) {
+            throw new Error(voiceErrorMessage(res.error));
+          }
+          const cleaned = cleanDictationText(res.data.text, {
+            removeFillerWords: handle.removeFillerWords,
+          });
+          if (cleaned !== handle.lastLiveText) {
+            handle.lastLiveText = cleaned;
+            callbacksRef.current.onLiveTranscript?.(cleaned);
+          }
+        }
+      })().finally(() => {
+        if (handle.inFlight === work) {
+          handle.inFlight = null;
+        }
+      });
+
+      handle.inFlight = work;
+      return work;
+    },
+    []
+  );
+
+  const finishStreaming = useCallback(
+    async (session: Session) => {
+      const handle = session.streaming;
+      if (!handle) return;
+      handle.stopping = true;
+      const duration = Date.now() - session.startedAt;
+      releaseSession(session);
+      if (session.cancelled) return;
+
+      try {
+        // Yoldaki ve kuyruktaki son ses parçasını temizce akıt.
+        if (handle.inFlight) {
+          await handle.inFlight.catch(() => undefined);
+        }
+        if (handle.queuedSamples > 0 && !session.cancelled) {
+          await drainStreamingChunks(session, true).catch(() => undefined);
+        }
+        if (session.cancelled) return;
+
+        const result = await handle.client.finishDictationStream(
+          { sessionId: handle.streamSessionId },
+          { signal: session.abort.signal, timeoutMs: 15_000 }
+        );
+        if (session.cancelled) return;
+        if (!result.success) {
+          callbacksRef.current.onLiveCancel?.();
+          fail(voiceErrorMessage(result.error), voiceErrorNeedsSettings(result.error));
+          return;
+        }
+
+        const rawFinal = result.data.text.trim() || handle.lastLiveText.trim();
+        if (!rawFinal) {
+          callbacksRef.current.onLiveCancel?.();
+          if (duration < MIN_RECORDING_MS) {
+            fail('Kayıt çok kısa. Konuşurken kaydı biraz daha açık tutun.');
+          } else {
+            fail('Konuşma algılanamadı. Tekrar deneyin.');
+          }
+          return;
+        }
+
+        const cleaned =
+          cleanDictationText(rawFinal, { removeFillerWords: handle.removeFillerWords }) || rawFinal;
+        callbacksRef.current.onTranscript(cleaned, {
+          autoSend: handle.autoSend,
+          wasLive: true,
+        });
+        dispatch({ type: 'transcribed' });
+      } catch (error) {
+        if (!session.cancelled) {
+          callbacksRef.current.onLiveCancel?.();
+          fail(`Yazıya dökme başarısız: ${error instanceof Error ? error.message : String(error)}`);
+        }
+      }
+    },
+    [drainStreamingChunks, fail, releaseSession]
+  );
 
   const transcribe = useCallback(
     async (session: Session, blob: Blob) => {
@@ -122,16 +345,24 @@ export function useDictation({ onTranscript, onError }: UseDictationOptions): Di
 
   const stopRecording = useCallback(() => {
     const session = sessionRef.current;
-    if (!session?.recorder || session.recorder.state === 'inactive') return;
+    if (!session) return;
+    if (session.streaming) {
+      if (session.streaming.stopping) return;
+      dispatch({ type: 'stop' });
+      void finishStreaming(session);
+      return;
+    }
+    if (!session.recorder || session.recorder.state === 'inactive') return;
     dispatch({ type: 'stop' });
     session.recorder.stop();
-  }, []);
+  }, [finishStreaming]);
 
   const start = useCallback(async () => {
     const session: Session = {
       id: ++sessionCounter.current,
       stream: null,
       recorder: null,
+      streaming: null,
       chunks: [],
       startedAt: 0,
       cancelled: false,
@@ -152,13 +383,16 @@ export function useDictation({ onTranscript, onError }: UseDictationOptions): Di
       const status = await client.getStatus();
       if (session.cancelled) return;
       if (status.effectiveSttProvider === 'none') {
+        const errorReason =
+          status.preferences.sttProvider === 'local-streaming'
+            ? (status.streamingStt?.reason ?? 'Anlık Türkçe dikte motoru henüz kurulu değil.')
+            : status.preferences.sttProvider === 'local'
+              ? (status.localStt.reason ?? 'Yerel Whisper motoru bulunamadı.')
+              : null;
         fail(
           voiceErrorMessage(
-            status.preferences.sttProvider === 'local'
-              ? {
-                  type: 'local_stt_unavailable',
-                  message: status.localStt.reason ?? 'Yerel Whisper motoru bulunamadı.',
-                }
+            errorReason
+              ? { type: 'local_stt_unavailable', message: errorReason }
               : { type: 'missing_api_key' }
           ),
           true
@@ -189,15 +423,125 @@ export function useDictation({ onTranscript, onError }: UseDictationOptions): Di
         }
       }
 
-      let stream: MediaStream;
-      try {
-        stream = await navigator.mediaDevices.getUserMedia(
-          chosenMicId ? { audio: { deviceId: { ideal: chosenMicId } } } : { audio: true }
-        );
-      } catch {
-        if (!chosenMicId) throw new Error('Mikrofon açılamadı.');
-        stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const useStreaming =
+        status.effectiveSttProvider === 'local-streaming' &&
+        typeof window !== 'undefined' &&
+        (typeof window.AudioContext === 'function' ||
+          typeof (window as unknown as { webkitAudioContext?: unknown }).webkitAudioContext ===
+            'function');
+
+      const openMic = async (): Promise<MediaStream> => {
+        try {
+          return await navigator.mediaDevices.getUserMedia(
+            chosenMicId
+              ? {
+                  audio: {
+                    deviceId: { ideal: chosenMicId },
+                    echoCancellation: true,
+                    noiseSuppression: true,
+                    autoGainControl: true,
+                  },
+                }
+              : {
+                  audio: {
+                    echoCancellation: true,
+                    noiseSuppression: true,
+                    autoGainControl: true,
+                  },
+                }
+          );
+        } catch {
+          if (!chosenMicId) throw new Error('Mikrofon açılamadı.');
+          return navigator.mediaDevices.getUserMedia({ audio: true });
+        }
+      };
+
+      if (useStreaming) {
+        // Mikrofonu açarken aynı anda akış oturumunu başlat (sıfır bekleme).
+        const [stream, streamStart] = await Promise.all([
+          openMic(),
+          client.startDictationStream(
+            { language: status.preferences.sttLanguage },
+            { signal: session.abort.signal, timeoutMs: 45_000 }
+          ),
+        ]);
+        session.stream = stream;
+        if (session.cancelled) {
+          if (streamStart.success) {
+            void client.cancelDictationStream({ sessionId: streamStart.data.sessionId });
+          }
+          releaseSession(session);
+          return;
+        }
+        if (!streamStart.success) {
+          releaseSession(session);
+          fail(voiceErrorMessage(streamStart.error), voiceErrorNeedsSettings(streamStart.error));
+          return;
+        }
+
+        const AudioCtx =
+          window.AudioContext ||
+          (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+        const audioCtx = new AudioCtx();
+        if (audioCtx.state === 'suspended') {
+          await audioCtx.resume().catch(() => undefined);
+        }
+        const sourceNode = audioCtx.createMediaStreamSource(stream);
+        const processorNode = audioCtx.createScriptProcessor(4096, 1, 1);
+        const silentGain = audioCtx.createGain();
+        silentGain.gain.value = 0;
+
+        const targetSr = streamStart.data.sampleRate || STREAM_TARGET_SAMPLE_RATE;
+        const streamingHandle: StreamingHandle = {
+          client,
+          streamSessionId: streamStart.data.sessionId,
+          sampleRate: targetSr,
+          removeFillerWords: status.preferences.removeFillerWords ?? true,
+          autoSend: status.preferences.autoSendAfterDictation ?? false,
+          audioCtx,
+          sourceNode,
+          processorNode,
+          silentGain,
+          pcmQueue: [],
+          queuedSamples: 0,
+          inFlight: null,
+          lastLiveText: '',
+          stopping: false,
+        };
+        session.streaming = streamingHandle;
+
+        processorNode.onaudioprocess = (event) => {
+          if (session.cancelled || streamingHandle.stopping) return;
+          const channel = event.inputBuffer.getChannelData(0);
+          const pcm16 = downsampleToInt16Pcm(channel, audioCtx.sampleRate, targetSr);
+          if (pcm16.length === 0) return;
+          streamingHandle.pcmQueue.push(pcm16);
+          streamingHandle.queuedSamples += pcm16.length;
+          if (streamingHandle.queuedSamples >= STREAM_CHUNK_TARGET_SAMPLES) {
+            void drainStreamingChunks(session).catch((err) => {
+              if (session.cancelled || streamingHandle.stopping) return;
+              streamingHandle.stopping = true;
+              releaseSession(session);
+              callbacksRef.current.onLiveCancel?.();
+              fail(err instanceof Error ? err.message : String(err));
+            });
+          }
+        };
+
+        sourceNode.connect(processorNode);
+        processorNode.connect(silentGain);
+        silentGain.connect(audioCtx.destination);
+
+        session.startedAt = Date.now();
+        session.maxTimer = setTimeout(() => {
+          if (sessionRef.current?.id === session.id) stopRecording();
+        }, MAX_RECORDING_MS);
+        callbacksRef.current.onLiveStart?.();
+        dispatch({ type: 'recording-started', at: session.startedAt });
+        return;
       }
+
+      const stream = await openMic();
       session.stream = stream;
       if (session.cancelled) {
         releaseSession(session);
@@ -243,13 +587,18 @@ export function useDictation({ onTranscript, onError }: UseDictationOptions): Di
         fail(`Mikrofon başlatılamadı: ${error instanceof Error ? error.message : String(error)}`);
       }
     }
-  }, [fail, releaseSession, stopRecording, transcribe]);
+  }, [drainStreamingChunks, fail, releaseSession, stopRecording, transcribe]);
 
   const cancel = useCallback(() => {
     const session = sessionRef.current;
     if (session) {
       session.cancelled = true;
       session.abort.abort();
+      if (session.streaming) {
+        const sid = session.streaming.streamSessionId;
+        void session.streaming.client.cancelDictationStream({ sessionId: sid }).catch(() => {});
+        callbacksRef.current.onLiveCancel?.();
+      }
       if (session.recorder && session.recorder.state !== 'inactive') session.recorder.stop();
       releaseSession(session);
     }
@@ -273,6 +622,11 @@ export function useDictation({ onTranscript, onError }: UseDictationOptions): Di
       if (!session) return;
       session.cancelled = true;
       session.abort.abort();
+      if (session.streaming) {
+        void session.streaming.client
+          .cancelDictationStream({ sessionId: session.streaming.streamSessionId })
+          .catch(() => {});
+      }
       if (session.recorder && session.recorder.state !== 'inactive') session.recorder.stop();
       releaseSession(session);
     },

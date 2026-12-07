@@ -14,6 +14,7 @@ import {
   type LocalSttStatus,
   type LocalTtsStatus,
   type MicrophoneAccess,
+  type StreamingSttStatus,
   type Transcription,
   type TtsEmotion,
   type VoiceError,
@@ -23,6 +24,8 @@ import {
 } from '@core/features/voice/api/contract';
 import {
   applyCustomWords,
+  applyTechPhoneticFixes,
+  buildStreamingHotwords,
   buildWhisperCustomWordsPrompt,
 } from '@core/features/voice/api/custom-words';
 import type { SecretStore } from '@core/primitives/secrets/api/secret-store';
@@ -38,6 +41,11 @@ import {
 } from './elevenlabs-requests';
 import type { LocalSttPort } from './local-stt-runner';
 import type { LocalTtsPort } from './local-tts-runner';
+import {
+  STREAMING_STT_MODEL_REPO,
+  STREAMING_STT_MODEL_SIZE_MB,
+  type StreamingSttPort,
+} from './streaming-stt-runner';
 
 // Ana süreçteki ses servisi: ElevenLabs veya OpenAI uyumlu API anahtarlarını şifreli depodan okur,
 // yerel STT (MLX Whisper / faster-whisper) ve gömülü yerel Türkçe TTS (Pocket TTS Türkçe) işçilerini
@@ -46,12 +54,24 @@ import type { LocalTtsPort } from './local-tts-runner';
 export const ELEVENLABS_API_KEY_SECRET = 'voice.elevenlabs.apiKey';
 export const OPENAI_STT_API_KEY_SECRET = 'voice.openaiStt.apiKey';
 
+const DEFAULT_UNAVAILABLE_STREAMING_STT: StreamingSttStatus = {
+  available: false,
+  modelId: STREAMING_STT_MODEL_REPO,
+  modelSizeMb: STREAMING_STT_MODEL_SIZE_MB,
+  reason: 'Anlık Türkçe dikte bu bağlamda yapılandırılmadı.',
+};
+
 const DEFAULT_UNAVAILABLE_LOCAL_STT: LocalSttStatus = {
   available: false,
   ffmpegAvailable: false,
   cachedModels: [],
   reason: 'Yerel STT bu bağlamda yapılandırılmadı.',
 };
+
+function isTurkishStreamingLanguage(language: string | undefined): boolean {
+  const clean = (language ?? 'tr').trim().toLowerCase();
+  return !clean || clean === 'tr' || clean === 'tur' || clean === VOICE_AUTO_LANGUAGE;
+}
 
 const DEFAULT_UNAVAILABLE_LOCAL_TTS: LocalTtsStatus = {
   available: false,
@@ -108,6 +128,7 @@ export type VoiceServiceDeps = {
   fetch: VoiceFetch;
   isSecureStorageAvailable: () => boolean;
   microphone: MicrophonePermissions;
+  streamingStt?: StreamingSttPort;
   localStt?: LocalSttPort;
   localTts?: LocalTtsPort;
   logger?: VoiceLogger;
@@ -123,6 +144,11 @@ const API_KEY_PATTERN = /^[\x21-\x7e]+$/;
 
 export class VoiceService {
   constructor(private readonly deps: VoiceServiceDeps) {}
+
+  private async detectStreamingStt(): Promise<StreamingSttStatus> {
+    if (!this.deps.streamingStt) return DEFAULT_UNAVAILABLE_STREAMING_STT;
+    return this.deps.streamingStt.detect();
+  }
 
   private async detectLocal(preferences: VoicePreferences): Promise<LocalSttStatus> {
     if (!this.deps.localStt) return DEFAULT_UNAVAILABLE_LOCAL_STT;
@@ -159,13 +185,27 @@ export class VoiceService {
 
   private resolveEffectiveProvider(params: {
     preferences: VoicePreferences;
+    streamingAvailable: boolean;
     localAvailable: boolean;
     hasElevenLabsKey: boolean;
     hasOpenAiKey: boolean;
+    language?: string;
   }): EffectiveSttProvider {
-    const { preferences, localAvailable, hasElevenLabsKey, hasOpenAiKey } = params;
+    const {
+      preferences,
+      streamingAvailable,
+      localAvailable,
+      hasElevenLabsKey,
+      hasOpenAiKey,
+      language,
+    } = params;
     const openAiReady = hasOpenAiKey || isLoopbackUrl(preferences.openAiSttBaseUrl);
+    const turkishStreamFit =
+      streamingAvailable && isTurkishStreamingLanguage(language ?? preferences.sttLanguage);
+
     switch (preferences.sttProvider) {
+      case 'local-streaming':
+        return streamingAvailable ? 'local-streaming' : 'none';
       case 'local':
         return localAvailable ? 'local' : 'none';
       case 'openai-compatible':
@@ -174,6 +214,7 @@ export class VoiceService {
         return hasElevenLabsKey ? 'elevenlabs' : 'none';
       case 'auto':
       default:
+        if (turkishStreamFit) return 'local-streaming';
         if (localAvailable) return 'local';
         if (openAiReady) return 'openai-compatible';
         if (hasElevenLabsKey) return 'elevenlabs';
@@ -183,9 +224,10 @@ export class VoiceService {
 
   async getStatus(): Promise<VoiceStatus> {
     const preferences = await this.getPreferences();
-    const [elevenKey, openAiKey, localStt, localTts] = await Promise.all([
+    const [elevenKey, openAiKey, streamingStt, localStt, localTts] = await Promise.all([
       this.readSecretValue(ELEVENLABS_API_KEY_SECRET),
       this.readSecretValue(OPENAI_STT_API_KEY_SECRET),
+      this.detectStreamingStt(),
       this.detectLocal(preferences),
       this.detectLocalTts(preferences),
     ]);
@@ -193,6 +235,7 @@ export class VoiceService {
     const hasOpenAiSttApiKey = openAiKey !== null;
     const effectiveSttProvider = this.resolveEffectiveProvider({
       preferences,
+      streamingAvailable: streamingStt.available,
       localAvailable: localStt.available,
       hasElevenLabsKey: hasApiKey,
       hasOpenAiKey: hasOpenAiSttApiKey,
@@ -205,6 +248,7 @@ export class VoiceService {
     return {
       hasApiKey,
       hasOpenAiSttApiKey,
+      streamingStt,
       localStt,
       effectiveSttProvider,
       localTts,
@@ -243,6 +287,93 @@ export class VoiceService {
 
   async clearOpenAiSttApiKey(): Promise<Result<void, VoiceError>> {
     return this.removeSecretKey(OPENAI_STT_API_KEY_SECRET);
+  }
+
+  async testStreamingStt(): Promise<
+    Result<{ engine: 'sherpa-turkish'; model: string; latencyMs: number }, VoiceError>
+  > {
+    if (!this.deps.streamingStt) {
+      return err({
+        type: 'local_stt_unavailable',
+        message: 'Anlık Türkçe dikte motoru bu ortamda etkin değil.',
+      });
+    }
+    return this.deps.streamingStt.test();
+  }
+
+  async installStreamingStt(): Promise<Result<StreamingSttStatus, VoiceError>> {
+    if (!this.deps.streamingStt) {
+      return err({
+        type: 'local_stt_unavailable',
+        message: 'Anlık Türkçe dikte kurucusu bu ortamda etkin değil.',
+      });
+    }
+    return this.deps.streamingStt.install();
+  }
+
+  async startDictationStream(
+    input: { language?: string } = {},
+    signal?: AbortSignal
+  ): Promise<Result<{ sessionId: string; sampleRate: number }, VoiceError>> {
+    if (!this.deps.streamingStt) {
+      return err({
+        type: 'local_stt_unavailable',
+        message: 'Anlık Türkçe dikte motoru bu ortamda etkin değil.',
+      });
+    }
+    const preferences = await this.getPreferences();
+    const language = input.language ?? preferences.sttLanguage;
+    if (preferences.sttProvider !== 'local-streaming' && !isTurkishStreamingLanguage(language)) {
+      return err({
+        type: 'local_stt_unavailable',
+        message: 'Anlık akış motoru Türkçe için optimize edilmiştir.',
+      });
+    }
+    const hotwords = buildStreamingHotwords(preferences.customWords ?? []);
+    return this.deps.streamingStt.startSession({ hotwords, signal });
+  }
+
+  async pushDictationChunk(
+    input: { sessionId: string; pcm16Base64: string; sampleRate?: number },
+    signal?: AbortSignal
+  ): Promise<Result<{ text: string; isEndpoint: boolean }, VoiceError>> {
+    if (!this.deps.streamingStt) {
+      return err({
+        type: 'local_stt_unavailable',
+        message: 'Anlık Türkçe dikte motoru bu ortamda etkin değil.',
+      });
+    }
+    const preferences = await this.getPreferences();
+    const res = await this.deps.streamingStt.pushChunk({ ...input, signal });
+    if (!res.success) return res;
+    const normalized = applyCustomWords(
+      applyTechPhoneticFixes(res.data.text),
+      preferences.customWords ?? []
+    );
+    return ok({ text: normalized, isEndpoint: res.data.isEndpoint });
+  }
+
+  async finishDictationStream(
+    sessionId: string,
+    signal?: AbortSignal
+  ): Promise<Result<Transcription, VoiceError>> {
+    if (!this.deps.streamingStt) {
+      return err({
+        type: 'local_stt_unavailable',
+        message: 'Anlık Türkçe dikte motoru bu ortamda etkin değil.',
+      });
+    }
+    const preferences = await this.getPreferences();
+    const res = await this.deps.streamingStt.finishSession(sessionId, signal);
+    if (!res.success) return res;
+    return ok({
+      ...res.data,
+      text: applyCustomWords(applyTechPhoneticFixes(res.data.text), preferences.customWords ?? []),
+    });
+  }
+
+  async cancelDictationStream(sessionId: string): Promise<void> {
+    await this.deps.streamingStt?.cancelSession(sessionId);
   }
 
   async testLocalStt(): Promise<
@@ -374,14 +505,16 @@ export class VoiceService {
 
     const provider = this.resolveEffectiveProvider({
       preferences,
+      streamingAvailable: false,
       localAvailable: localStt.available,
       hasElevenLabsKey: elevenKey !== null,
       hasOpenAiKey: openAiKey !== null,
+      language,
     });
 
     const postProcess = (t: Transcription): Transcription => ({
       ...t,
-      text: applyCustomWords(t.text, preferences.customWords ?? []),
+      text: applyCustomWords(applyTechPhoneticFixes(t.text), preferences.customWords ?? []),
     });
 
     if (provider === 'local' && this.deps.localStt) {

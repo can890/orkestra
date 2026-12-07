@@ -37,6 +37,12 @@ const config: Configuration = {
       to: 'pocket-tts',
       filter: ['**/*'],
     },
+    // Gömülü anlık Türkçe ses tanıma işçisi (sherpa-onnx + mihuai/turkish-stt-66m-v2).
+    {
+      from: 'resources/streaming-stt',
+      to: 'streaming-stt',
+      filter: ['**/*'],
+    },
   ],
   asarUnpack: [
     'out/main/adapters/**',

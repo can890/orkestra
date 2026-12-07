@@ -36,6 +36,7 @@ import {
   type LocalSttEngine,
   type LocalSttStatus,
   type LocalTtsStatus,
+  type StreamingSttStatus,
   type SttProvider,
   type TtsEmotion,
   type TtsModelId,
@@ -64,13 +65,15 @@ const PREVIEW_TEXT =
   'Merhaba, ben Sovra. Son özeti seçtiğin ses, mod ve hızla bu şekilde okuyacağım.';
 
 const STT_PROVIDER_OPTIONS: ReadonlyArray<{ value: SttProvider; label: string }> = [
-  { value: 'auto', label: 'Otomatik (Yerel → Groq/OpenAI → ElevenLabs)' },
-  { value: 'local', label: 'Yerel (Çevrimdışı & Ücretsiz Whisper)' },
+  { value: 'auto', label: 'Otomatik (Anlık Türkçe → Yerel Whisper → Bulut)' },
+  { value: 'local-streaming', label: 'Anlık Türkçe Dikte (Gömülü, ~71 MB)' },
+  { value: 'local', label: 'Yerel Whisper (Çok Dilli, Çevrimdışı)' },
   { value: 'openai-compatible', label: 'OpenAI Uyumlu (Groq / OpenAI / Yerel HTTP)' },
   { value: 'elevenlabs', label: 'ElevenLabs Scribe (Bulut)' },
 ];
 
 const LOCAL_ENGINE_LABELS: Record<LocalSttEngine, string> = {
+  'sherpa-turkish': 'Anlık Türkçe Akış (~71 MB)',
   'mlx-whisper': 'MLX Whisper (Apple Silicon)',
   'faster-whisper': 'Faster Whisper',
   whisper: 'OpenAI Whisper (Python)',
@@ -109,8 +112,21 @@ const TTS_PROVIDER_OPTIONS: ReadonlyArray<{ value: TtsProvider; label: string }>
 
 function resolveProviderBadge(
   effectiveProvider: EffectiveSttProvider,
+  streamingStt: StreamingSttStatus | undefined,
   localStt: LocalSttStatus | undefined
 ): { tone: 'success' | 'info' | 'warning'; label: string } {
+  if (streamingStt?.installing && effectiveProvider !== 'local-streaming') {
+    return {
+      tone: 'info',
+      label: streamingStt.installProgress ?? 'Anlık Türkçe dikte kuruluyor…',
+    };
+  }
+  if (effectiveProvider === 'local-streaming') {
+    return {
+      tone: 'success',
+      label: `Hazır · Anlık Türkçe (~${streamingStt?.modelSizeMb ?? 71} MB)`,
+    };
+  }
   if (effectiveProvider === 'local') {
     const engineLabel = localStt?.engine ? LOCAL_ENGINE_LABELS[localStt.engine] : 'Yerel Whisper';
     return { tone: 'success', label: `Hazır · ${engineLabel}` };
@@ -158,10 +174,14 @@ export const VoiceSettingsPage = observer(function VoiceSettingsPage() {
   const status = useQuery({
     queryKey: STATUS_QUERY_KEY,
     queryFn: fetchStatus,
-    refetchInterval: (query) => (query.state.data?.localTts?.installing ? 3_000 : false),
+    refetchInterval: (query) =>
+      query.state.data?.localTts?.installing || query.state.data?.streamingStt?.installing
+        ? 3_000
+        : false,
   });
   const hasApiKey = status.data?.hasApiKey ?? false;
   const hasOpenAiSttApiKey = status.data?.hasOpenAiSttApiKey ?? false;
+  const streamingStt = status.data?.streamingStt;
   const localStt = status.data?.localStt;
   const effectiveSttProvider = status.data?.effectiveSttProvider ?? 'none';
   const localTts = status.data?.localTts;
@@ -225,6 +245,21 @@ export const VoiceSettingsPage = observer(function VoiceSettingsPage() {
     },
   });
 
+  const installStreamingSttMutation = useMutation({
+    mutationFn: async () => {
+      const result = await (await getVoiceClient()).installStreamingStt();
+      if (!result.success) throw new Error(voiceErrorMessage(result.error));
+      return result.data;
+    },
+    onSuccess: () => {
+      toast.success('Anlık Türkçe dikte motoru kuruldu');
+      void queryClient.invalidateQueries({ queryKey: STATUS_QUERY_KEY });
+    },
+    onError: (error) => {
+      toast.error('Dikte kurulumu başarısız', { description: error.message });
+    },
+  });
+
   const voiceOptions = useMemo<VoiceSummary[]>(() => {
     const list = voices.data ?? [];
     if (list.some((voice) => voice.voiceId === preferences.ttsVoiceId)) return list;
@@ -248,10 +283,14 @@ export const VoiceSettingsPage = observer(function VoiceSettingsPage() {
     return filtered.length > 0 ? filtered : POCKET_TTS_VOICES;
   }, [localTts?.voices]);
 
-  const providerBadge = resolveProviderBadge(effectiveSttProvider, localStt);
+  const providerBadge = resolveProviderBadge(effectiveSttProvider, streamingStt, localStt);
   const ttsProviderBadge = resolveTtsProviderBadge(effectiveTtsProvider, localTts);
   const showLocalModelControls =
     preferences.sttProvider === 'auto' || preferences.sttProvider === 'local';
+  const showStreamingInstallCta =
+    status.isSuccess &&
+    !streamingStt?.available &&
+    (preferences.sttProvider === 'auto' || preferences.sttProvider === 'local-streaming');
   const showElevenLabsTtsControls =
     preferences.ttsProvider === 'elevenlabs' ||
     (preferences.ttsProvider === 'auto' && effectiveTtsProvider === 'elevenlabs');
@@ -514,12 +553,32 @@ export const VoiceSettingsPage = observer(function VoiceSettingsPage() {
       <SettingsSection title="Sesle yazma (Dikte)">
         <SettingsRow
           label="Durum ve kısayol"
-          description="Sohbet kutusunda konuşarak yazmak için kısayolu veya mikrofon düğmesini kullanın."
+          description="Türkçe konuşurken kelimeler sohbet kutusuna anlık akar. Başlatmak için kısayolu veya mikrofon düğmesini kullanın."
           control={
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center justify-end gap-2">
               <Badge variant="soft" tone={providerBadge.tone}>
                 {providerBadge.label}
               </Badge>
+              {showStreamingInstallCta && (
+                <Button
+                  type="button"
+                  variant="secondary"
+                  size="sm"
+                  disabled={
+                    installStreamingSttMutation.isPending || Boolean(streamingStt?.installing)
+                  }
+                  onClick={() => installStreamingSttMutation.mutate()}
+                >
+                  {installStreamingSttMutation.isPending || streamingStt?.installing ? (
+                    <LoaderCircle className="size-3.5 animate-spin" />
+                  ) : (
+                    <Download className="size-3.5" />
+                  )}
+                  {installStreamingSttMutation.isPending || streamingStt?.installing
+                    ? 'Kuruluyor…'
+                    : 'Anlık Dikteyi Kur'}
+                </Button>
+              )}
               <span className="text-xs text-foreground-muted">{shortcut}</span>
             </div>
           }
@@ -757,13 +816,15 @@ export const VoiceSettingsPage = observer(function VoiceSettingsPage() {
             <SettingsSection title="Dikte motoru (Gelişmiş)">
               <LocalEngineStatusRow
                 badge={providerBadge}
+                effectiveProvider={effectiveSttProvider}
+                streamingStt={streamingStt}
                 localStt={localStt}
                 loading={status.isLoading}
                 onRefresh={() => void queryClient.invalidateQueries({ queryKey: STATUS_QUERY_KEY })}
               />
               <SettingsRow
                 label="Dikte motoru"
-                description="Otomatik kipte varsa yerel Whisper, yoksa Groq/OpenAI ya da ElevenLabs seçilir."
+                description="Otomatik kipte Türkçe için hafif anlık akış motoru (~71 MB), diğer dillerde yerel Whisper veya bulut seçilir."
                 control={
                   <Select.Root
                     value={preferences.sttProvider}
@@ -998,30 +1059,53 @@ function LocalTtsStatusRow({
 
 function LocalEngineStatusRow({
   badge,
+  effectiveProvider,
+  streamingStt,
   localStt,
   loading,
   onRefresh,
 }: {
   badge: { tone: 'success' | 'info' | 'warning'; label: string };
+  effectiveProvider: EffectiveSttProvider;
+  streamingStt: StreamingSttStatus | undefined;
   localStt: LocalSttStatus | undefined;
   loading: boolean;
   onRefresh: () => void;
 }) {
   const [testing, setTesting] = useState(false);
+  const [installing, setInstalling] = useState(false);
+
+  const usingStreaming =
+    effectiveProvider === 'local-streaming' ||
+    (effectiveProvider !== 'local' && Boolean(streamingStt));
 
   const testLocal = async () => {
     setTesting(true);
     try {
-      const result = await (await getVoiceClient()).testLocalStt();
-      if (result.success) {
-        const engineName = LOCAL_ENGINE_LABELS[result.data.engine] ?? result.data.engine;
-        toast.success('Yerel Whisper motoru hazır', {
-          description: `${engineName} · ${result.data.model} (${result.data.latencyMs} ms)`,
-        });
+      const client = await getVoiceClient();
+      if (effectiveProvider === 'local-streaming' || (usingStreaming && streamingStt?.available)) {
+        const result = await client.testStreamingStt();
+        if (result.success) {
+          toast.success('Anlık Türkçe dikte motoru hazır', {
+            description: `${result.data.model} (${result.data.latencyMs} ms)`,
+          });
+        } else {
+          toast.error('Anlık dikte testi başarısız', {
+            description: voiceErrorMessage(result.error),
+          });
+        }
       } else {
-        toast.error('Yerel motor testi başarısız', {
-          description: voiceErrorMessage(result.error),
-        });
+        const result = await client.testLocalStt();
+        if (result.success) {
+          const engineName = LOCAL_ENGINE_LABELS[result.data.engine] ?? result.data.engine;
+          toast.success('Yerel Whisper motoru hazır', {
+            description: `${engineName} · ${result.data.model} (${result.data.latencyMs} ms)`,
+          });
+        } else {
+          toast.error('Yerel motor testi başarısız', {
+            description: voiceErrorMessage(result.error),
+          });
+        }
       }
       onRefresh();
     } finally {
@@ -1029,11 +1113,34 @@ function LocalEngineStatusRow({
     }
   };
 
-  const detail = localStt
-    ? localStt.available
-      ? `Python: ${localStt.pythonPath ?? 'sistem'} · ffmpeg ${localStt.ffmpegAvailable ? 'hazır' : 'eksik'}`
-      : (localStt.reason ?? 'Sistemde mlx-whisper veya faster-whisper algılanmadı.')
-    : 'Yerel dikte motoru taranıyor…';
+  const installStreaming = async () => {
+    setInstalling(true);
+    try {
+      const result = await (await getVoiceClient()).installStreamingStt();
+      if (result.success) {
+        toast.success('Anlık Türkçe dikte motoru kuruldu');
+      } else {
+        toast.error('Kurulum başarısız', { description: voiceErrorMessage(result.error) });
+      }
+      onRefresh();
+    } finally {
+      setInstalling(false);
+    }
+  };
+
+  const detail =
+    effectiveProvider === 'local-streaming' && streamingStt?.available
+      ? `Gömülü çevrimdışı anlık Türkçe motor (~${streamingStt.modelSizeMb} MB) · sıfır ffmpeg`
+      : localStt
+        ? localStt.available
+          ? `Python: ${localStt.pythonPath ?? 'sistem'} · ffmpeg ${localStt.ffmpegAvailable ? 'hazır' : 'eksik'}`
+          : (streamingStt?.reason ?? localStt.reason ?? 'Yerel dikte motoru henüz kurulmamış.')
+        : 'Yerel dikte motoru taranıyor…';
+
+  const canTest =
+    (effectiveProvider === 'local-streaming' && Boolean(streamingStt?.available)) ||
+    Boolean(localStt?.available) ||
+    Boolean(streamingStt?.available);
 
   return (
     <SettingsRow
@@ -1050,15 +1157,29 @@ function LocalEngineStatusRow({
       }
       control={
         <div className="flex items-center gap-1">
-          <Button
-            variant="secondary"
-            size="sm"
-            disabled={loading || testing || !localStt?.available}
-            onClick={() => void testLocal()}
-          >
-            {testing && <LoaderCircle className="animate-spin" />}
-            Yerel Motoru Test Et
-          </Button>
+          {!streamingStt?.available ? (
+            <Button
+              variant="secondary"
+              size="sm"
+              disabled={loading || installing || Boolean(streamingStt?.installing)}
+              onClick={() => void installStreaming()}
+            >
+              {(installing || streamingStt?.installing) && (
+                <LoaderCircle className="animate-spin" />
+              )}
+              {installing || streamingStt?.installing ? 'Kuruluyor…' : 'Anlık Dikteyi Kur'}
+            </Button>
+          ) : (
+            <Button
+              variant="secondary"
+              size="sm"
+              disabled={loading || testing || !canTest}
+              onClick={() => void testLocal()}
+            >
+              {testing && <LoaderCircle className="animate-spin" />}
+              Motoru Test Et
+            </Button>
+          )}
           <Button
             variant="ghost"
             size="sm"

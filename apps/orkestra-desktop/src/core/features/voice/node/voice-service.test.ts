@@ -452,3 +452,89 @@ describe('VoiceService gömülü Pocket TTS Türkçe motoru', () => {
     expect(fetch).not.toHaveBeenCalled();
   });
 });
+
+describe('VoiceService anlık Türkçe akışlı dikte (streamingStt)', () => {
+  it('auto kipinde Türkçe için hafif anlık motoru önceliklendirir, fonetik + özel sözlüğü canlı uygular ve İngilizcede Whisper/buluta düşer', async () => {
+    const startSession = vi.fn(async () => ok({ sessionId: 'sess-1', sampleRate: 16_000 }));
+    const pushChunk = vi.fn(async () =>
+      ok({ text: 'Bunu git hop ve typescript ile sovra projesine at', isEndpoint: false })
+    );
+    const finishSession = vi.fn(async () =>
+      ok({ text: 'Bunu git hop ve typescript ile sovra projesine at.', languageCode: 'tr' })
+    );
+    const cancelSession = vi.fn(async () => undefined);
+
+    const { service } = setup({
+      apiKey: API_KEY,
+      streamingStt: {
+        detect: async () => ({
+          available: true,
+          engine: 'sherpa-turkish',
+          pythonPath: '/app/streaming-stt/venv/bin/python',
+          modelPath: '/app/streaming-stt/model',
+          modelId: 'mihuai/turkish-stt-66m-v2',
+          modelSizeMb: 71,
+          damgaAvailable: true,
+        }),
+        startSession,
+        pushChunk,
+        finishSession,
+        cancelSession,
+        test: vi.fn(async () =>
+          ok({
+            engine: 'sherpa-turkish' as const,
+            model: 'mihuai/turkish-stt-66m-v2',
+            latencyMs: 14,
+          })
+        ),
+        install: vi.fn(async () =>
+          ok({
+            available: true,
+            engine: 'sherpa-turkish' as const,
+            modelId: 'mihuai/turkish-stt-66m-v2',
+            modelSizeMb: 71,
+          })
+        ),
+        dispose: vi.fn(),
+      },
+    });
+
+    await service.setPreferences({ customWords: ['Sovra'] });
+
+    // Türkçe varsayılan dilde effectiveSttProvider local-streaming olur.
+    const trStatus = await service.getStatus();
+    expect(trStatus.effectiveSttProvider).toBe('local-streaming');
+    expect(trStatus.streamingStt.available).toBe(true);
+
+    const started = await service.startDictationStream();
+    expect(started).toEqual(ok({ sessionId: 'sess-1', sampleRate: 16_000 }));
+    expect(startSession).toHaveBeenCalledWith(
+      expect.objectContaining({
+        hotwords: expect.arrayContaining(['Sovra', 'GitHub', 'TypeScript']),
+      })
+    );
+
+    const chunk = await service.pushDictationChunk({
+      sessionId: 'sess-1',
+      pcm16Base64: 'AAAA',
+    });
+    expect(chunk).toEqual(
+      ok({
+        text: 'Bunu GitHub ve TypeScript ile Sovra projesine at',
+        isEndpoint: false,
+      })
+    );
+
+    const finalRes = await service.finishDictationStream('sess-1');
+    expect(finalRes).toEqual(
+      ok({
+        text: 'Bunu GitHub ve TypeScript ile Sovra projesine at.',
+        languageCode: 'tr',
+      })
+    );
+
+    // Kullanıcı İngilizce seçtiğinde otomatik olarak çok dilli sağlayıcıya (ElevenLabs) düşer.
+    await service.setPreferences({ sttLanguage: 'en' });
+    expect((await service.getStatus()).effectiveSttProvider).toBe('elevenlabs');
+  });
+});

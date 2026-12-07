@@ -104,6 +104,8 @@ export interface PromptEditorRef {
   getPositionAtCoordinates(coordinates: { left: number; top: number }): number | null;
   /** Replace the editor contents with serialized plain text. */
   setText(text: string): void;
+  /** Replace a serialized plain-text range while keeping surrounding mentions intact. */
+  replaceTextRange?(from: number, to: number, text: string): { from: number; to: number };
   /** Imperatively insert a mention node at the current cursor position. */
   insertMention(item: MentionItem): void;
   /** Ensure a mention node exists at the start of the editor, replacing duplicates. */

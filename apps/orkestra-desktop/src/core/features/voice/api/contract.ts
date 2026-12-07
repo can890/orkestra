@@ -89,10 +89,17 @@ export const localTtsStatusSchema = z.object({
 });
 export type LocalTtsStatus = z.infer<typeof localTtsStatusSchema>;
 
-export const sttProviderSchema = z.enum(['auto', 'local', 'openai-compatible', 'elevenlabs']);
+export const sttProviderSchema = z.enum([
+  'auto',
+  'local-streaming',
+  'local',
+  'openai-compatible',
+  'elevenlabs',
+]);
 export type SttProvider = z.infer<typeof sttProviderSchema>;
 
 export const effectiveSttProviderSchema = z.enum([
+  'local-streaming',
   'local',
   'openai-compatible',
   'elevenlabs',
@@ -101,12 +108,27 @@ export const effectiveSttProviderSchema = z.enum([
 export type EffectiveSttProvider = z.infer<typeof effectiveSttProviderSchema>;
 
 export const localSttEngineSchema = z.enum([
+  'sherpa-turkish',
   'mlx-whisper',
   'faster-whisper',
   'whisper',
   'whisper-cli',
 ]);
 export type LocalSttEngine = z.infer<typeof localSttEngineSchema>;
+
+export const streamingSttStatusSchema = z.object({
+  available: z.boolean(),
+  engine: z.literal('sherpa-turkish').optional(),
+  pythonPath: z.string().optional(),
+  modelPath: z.string().optional(),
+  modelId: z.string(),
+  modelSizeMb: z.number().int(),
+  damgaAvailable: z.boolean().optional(),
+  installing: z.boolean().optional(),
+  installProgress: z.string().optional(),
+  reason: z.string().optional(),
+});
+export type StreamingSttStatus = z.infer<typeof streamingSttStatusSchema>;
 
 export const localSttStatusSchema = z.object({
   available: z.boolean(),
@@ -196,7 +218,9 @@ export const voiceStatusSchema = z.object({
   hasApiKey: z.boolean(),
   /** Şifreli depoda OpenAI uyumlu (Groq/OpenAI) STT anahtarı kayıtlı mı? */
   hasOpenAiSttApiKey: z.boolean(),
-  /** Sistemde algılanan yerel çevrimdışı dikte motoru. */
+  /** Uygulama içine gömülü hafif anlık Türkçe dikte motoru (sherpa-onnx, ~71 MB). */
+  streamingStt: streamingSttStatusSchema,
+  /** Sistemde algılanan yerel çevrimdışı dikte motoru (Whisper). */
   localStt: localSttStatusSchema,
   /** Mevcut ayar ve kurulumla etkin olarak kullanılacak dikte sağlayıcısı. */
   effectiveSttProvider: effectiveSttProviderSchema,
@@ -276,6 +300,49 @@ export const voiceContract = defineContract({
       latencyMs: z.number(),
     }),
     error: voiceErrorSchema,
+  }),
+  testStreamingStt: fallible({
+    input: z.void(),
+    data: z.object({
+      engine: z.literal('sherpa-turkish'),
+      model: z.string(),
+      latencyMs: z.number(),
+    }),
+    error: voiceErrorSchema,
+  }),
+  installStreamingStt: fallible({
+    input: z.void(),
+    data: streamingSttStatusSchema,
+    error: voiceErrorSchema,
+  }),
+  startDictationStream: fallible({
+    input: z.object({ language: z.string().max(8).optional() }),
+    data: z.object({
+      sessionId: z.string(),
+      sampleRate: z.number().int(),
+    }),
+    error: voiceErrorSchema,
+  }),
+  pushDictationChunk: fallible({
+    input: z.object({
+      sessionId: z.string().min(1).max(128),
+      pcm16Base64: z.string().max(512_000),
+      sampleRate: z.number().int().min(8000).max(96000).optional(),
+    }),
+    data: z.object({
+      text: z.string(),
+      isEndpoint: z.boolean(),
+    }),
+    error: voiceErrorSchema,
+  }),
+  finishDictationStream: fallible({
+    input: z.object({ sessionId: z.string().min(1).max(128) }),
+    data: transcriptionSchema,
+    error: voiceErrorSchema,
+  }),
+  cancelDictationStream: procedure({
+    input: z.object({ sessionId: z.string().min(1).max(128) }),
+    output: z.void(),
   }),
   testLocalTts: fallible({
     input: z.void(),

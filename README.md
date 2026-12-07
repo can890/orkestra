@@ -4,13 +4,13 @@
 
 Türkçe arayüzle yerel bilgisayarda ve SSH sunucularında kodlama ajanlarını yöneten masaüstü uygulaması.
 
-Claude, Codex, Kimi, GLM, Antigravity ve Grok; uygulama/servis bağlantı kataloğu; görsel ve dosya ekleri; gerçek veri sağlandığında hesap kullanım bilgileri bulunur. Sağlayıcının sunmadığı limit verisi tahmin edilmez. Yerleşik çevrimdışı Türkçe sesli özet okuma (`Pocket TTS Türkçe`: 6 ses, 6 konuşma modu, 0.9×–2× hız) kurulumla birlikte otomatik olarak hazırlanır; isteğe bağlı ElevenLabs desteği de korunur.
+Claude, Codex, Kimi, GLM, Antigravity ve Grok; uygulama/servis bağlantı kataloğu; görsel ve dosya ekleri; gerçek veri sağlandığında hesap kullanım bilgileri bulunur. Sağlayıcının sunmadığı limit verisi tahmin edilmez. Yerleşik çevrimdışı Türkçe sesli özet okuma (`Pocket TTS Türkçe`: 6 ses, 6 konuşma modu, 0.9×–2× hız) ve hafif anlık Türkçe dikte (`~71 MB` akış modeli + Damga sayı/tarih normalizasyonu) kurulumla birlikte otomatik olarak hazırlanır; çok dilli Whisper ve isteğe bağlı bulut desteği de korunur.
 
 ## macOS kurulumu
 
 [En güncel sürüm indirme sayfası](https://github.com/can890/orkestra/releases/latest): Apple Silicon için `orkestra-arm64.dmg` seçin ve içindeki Sovra uygulamasını Applications klasörüne sürükleyin. ZIP paketi ve SHA-256 doğrulama dosyası aynı sayfadadır.
 
-Uygulama ilk kez açıldığında yerleşik çevrimdışı Türkçe ses paketi (`Pocket TTS Türkçe` + 6 konuşmacı modeli) arka planda otomatik olarak kurulur; ekstra Python ya da API anahtarı kurulumu gerekmez. Ses, konuşma modu ve okuma hızı tercihleri `Ayarlar → Ses` altından yönetilir.
+Uygulama ilk kez açıldığında yerleşik çevrimdışı Türkçe ses paketleri (`Pocket TTS Türkçe` 6 konuşmacı + `~71 MB` anlık Türkçe dikte modeli) arka planda otomatik olarak kurulur; ekstra Python, `ffmpeg` ya da API anahtarı kurulumu gerekmez. Ses, konuşma modu, okuma hızı ve dikte tercihleri `Ayarlar → Ses` altından yönetilir.
 
 Paketler Apple Developer ID ile imzalanmamış ve noter onayından geçirilmemiştir. macOS ilk açılışı engellerse indirdiğiniz kaynağı doğrulayıp Sistem Ayarları → Gizlilik ve Güvenlik içinden uygulamaya özel açma izni verin. Otomatik güncelleme kapalıdır; yeni sürümleri GitHub'dan indirin.
 
@@ -23,7 +23,7 @@ pnpm install --frozen-lockfile
 pnpm --filter @orkestra/orkestra-desktop dev
 ```
 
-`pnpm install` komutu yerel Türkçe ses paketini (`Pocket TTS Türkçe` ve 6 konuşmacı modelini) otomatik olarak uygulama verisi klasörüne hazırlar. Elle yeniden kurmak veya güncellemek için `pnpm run setup:voice` komutunu çalıştırabilir, kurulum sırasında atlamak isterseniz `ORKESTRA_SKIP_VOICE_TTS=1` verebilirsiniz.
+`pnpm install` komutu yerel Türkçe ses paketlerini (`Pocket TTS Türkçe` ve `~71 MB` anlık Türkçe dikte modelini) otomatik olarak uygulama verisi klasörüne hazırlar. Elle yeniden kurmak veya güncellemek için `pnpm run setup:voice` komutunu çalıştırabilir, kurulum sırasında atlamak isterseniz `ORKESTRA_SKIP_VOICE_TTS=1` veya `ORKESTRA_SKIP_VOICE_STT=1` verebilirsiniz.
 
 Geliştirme modunda bazı metinler kaynak dilinde olabilir. Paketlenen arayüzün Türkçe çevirisi depodaki araçla derleme sonrasında uygulanır:
 

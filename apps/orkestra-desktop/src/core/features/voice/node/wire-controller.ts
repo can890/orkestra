@@ -13,6 +13,12 @@ export type VoiceOperations = Pick<
   | 'setOpenAiSttApiKey'
   | 'clearOpenAiSttApiKey'
   | 'testLocalStt'
+  | 'testStreamingStt'
+  | 'installStreamingStt'
+  | 'startDictationStream'
+  | 'pushDictationChunk'
+  | 'finishDictationStream'
+  | 'cancelDictationStream'
   | 'testLocalTts'
   | 'installLocalTts'
   | 'setPreferences'
@@ -33,6 +39,13 @@ export function createVoiceWireController(voice: VoiceOperations): Controller {
     setOpenAiSttApiKey: ({ apiKey }) => voice.setOpenAiSttApiKey(apiKey),
     clearOpenAiSttApiKey: () => voice.clearOpenAiSttApiKey(),
     testLocalStt: () => voice.testLocalStt(),
+    testStreamingStt: () => voice.testStreamingStt(),
+    installStreamingStt: () => voice.installStreamingStt(),
+    startDictationStream: (input, meta) => voice.startDictationStream(input, meta.signal),
+    pushDictationChunk: (input, meta) => voice.pushDictationChunk(input, meta.signal),
+    finishDictationStream: ({ sessionId }, meta) =>
+      voice.finishDictationStream(sessionId, meta.signal),
+    cancelDictationStream: ({ sessionId }) => voice.cancelDictationStream(sessionId),
     testLocalTts: () => voice.testLocalTts(),
     installLocalTts: () => voice.installLocalTts(),
     setPreferences: (patch) => voice.setPreferences(patch),
