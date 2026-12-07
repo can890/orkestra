@@ -31,6 +31,12 @@ const config: Configuration = {
       to: 'chrome-extension',
       filter: ['**/*', '!**/*.d.ts', '!README.md'],
     },
+    // Gömülü yerel Türkçe seslendirme işçisi (Pocket TTS Türkçe).
+    {
+      from: 'resources/pocket-tts',
+      to: 'pocket-tts',
+      filter: ['**/*'],
+    },
   ],
   asarUnpack: [
     'out/main/adapters/**',

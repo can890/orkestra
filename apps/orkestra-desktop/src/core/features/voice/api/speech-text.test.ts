@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { cleanDictationText, markdownToSpeechText } from './speech-text';
+import { cleanDictationText, markdownToSpeechText, splitSpeechChunks } from './speech-text';
 
 const speak = (markdown: string, maxChars = 2000) => markdownToSpeechText(markdown, { maxChars });
 
@@ -70,5 +70,32 @@ describe('cleanDictationText', () => {
     expect(cleanDictationText('  Iıı şey,  merhaba  ', { removeFillerWords: false })).toBe(
       'Iıı şey, merhaba'
     );
+  });
+});
+
+describe('splitSpeechChunks', () => {
+  it('kısa metinleri tek parça olarak bırakır', () => {
+    expect(splitSpeechChunks('Bitti. Tüm testler geçti.')).toEqual(['Bitti. Tüm testler geçti.']);
+    expect(splitSpeechChunks('   ')).toEqual([]);
+  });
+
+  it('uzun özetlerde ilk cümleyi hızlı başlangıç için ayırır ve sonrakileri gruplar', () => {
+    const longText =
+      'Tüm değişiklikleri tamamladım ve testler geçti. ' +
+      'İkinci cümlede yeni Türkçe ses motorunu uygulamaya gömdüm ve önbellekleme ekledim. ' +
+      'Üçüncü cümlede yazışma alanına tek tıkla dinleme, ses seçimi ve mod seçimi yerleştirdim. ' +
+      'Dördüncü cümlede ise hem yerel hem de paketli sürüm doğrulamalarını bitirdim.';
+    const chunks = splitSpeechChunks(longText);
+    expect(chunks.length).toBeGreaterThanOrEqual(2);
+    expect(chunks[0]).toBe('Tüm değişiklikleri tamamladım ve testler geçti.');
+    expect(chunks.join(' ')).toBe(longText);
+  });
+
+  it('Türkçe kısaltmalarda cümleyi yanlış yerden bölmez', () => {
+    const text =
+      'Bu işlem örn. dosya okuma ve sn. bazlı ölçüm vb. adımları içerir. '.repeat(5).trim();
+    const chunks = splitSpeechChunks(text);
+    expect(chunks.every((chunk) => !chunk.endsWith('örn.'))).toBe(true);
+    expect(chunks.every((chunk) => !chunk.endsWith('vb.'))).toBe(true);
   });
 });

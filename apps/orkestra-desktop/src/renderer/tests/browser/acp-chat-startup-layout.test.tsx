@@ -149,6 +149,8 @@ vi.mock('@core/features/voice/contributions/browser/dictation-button', () => ({
 }));
 vi.mock('@core/features/voice/contributions/browser/spoken-replies-control', () => ({
   SpokenRepliesControl: () => null,
+  SpokenSummaryQuickButton: () => null,
+  SpokenSummaryNowPlayingBar: () => null,
 }));
 vi.mock('@core/features/code-review/contributions/browser/review-findings-panel', () => ({
   ReviewFindingsSidePanel: () => null,

@@ -339,3 +339,107 @@ describe('VoiceService çoklu dikte motorları (yerel ve OpenAI uyumlu)', () => 
     expect(fetch).not.toHaveBeenCalled();
   });
 });
+
+describe('VoiceService gömülü Pocket TTS Türkçe motoru', () => {
+  it('auto kipinde hazır yerel Pocket TTS motorunu ElevenLabs anahtarına tercih eder ve ses+mod iletir', async () => {
+    const localSynth = vi.fn(async () =>
+      ok({
+        bytes: new Uint8Array([11, 22, 33]),
+        mimeType: 'audio/mpeg',
+        voice: 'male_2',
+        emotion: 'mutlu' as const,
+        durationMs: 920,
+      })
+    );
+    const { service, fetch } = setup({
+      apiKey: API_KEY,
+      localTts: {
+        detect: async () => ({
+          available: true,
+          engine: 'pocket-tts-turkish',
+          pythonPath: '/app/pocket-tts/venv/bin/python',
+          modelPath: '/app/pocket-tts/model',
+          voices: ['female_2', 'female_1', 'male_2'],
+          emotions: ['sakin', 'neutral', 'mutlu', 'şaşkın', 'üzgün', 'kızgın'],
+        }),
+        synthesize: localSynth,
+        test: vi.fn(async () =>
+          ok({
+            engine: 'pocket-tts-turkish' as const,
+            voice: 'female_2',
+            emotion: 'sakin' as const,
+            latencyMs: 280,
+          })
+        ),
+        install: vi.fn(async () =>
+          ok({
+            available: true,
+            engine: 'pocket-tts-turkish' as const,
+            voices: ['female_2'],
+            emotions: ['sakin' as const],
+          })
+        ),
+        dispose: vi.fn(),
+      },
+    });
+
+    const status = await service.getStatus();
+    expect(status.effectiveTtsProvider).toBe('local-pocket');
+    expect(status.localTts.available).toBe(true);
+
+    await service.setPreferences({ localTtsVoice: 'male_2', localTtsEmotion: 'mutlu' });
+    const res = await service.synthesize({ text: 'Son özet hazır.' });
+    expect(res.success && Array.from(res.data.bytes)).toEqual([11, 22, 33]);
+    expect(localSynth).toHaveBeenCalledWith(
+      expect.objectContaining({
+        text: 'Son özet hazır.',
+        voice: 'male_2',
+        emotion: 'mutlu',
+      })
+    );
+    expect(fetch).not.toHaveBeenCalled();
+
+    // İstek bazında ses ve mod geçersiz kılınabilir.
+    await service.synthesize({ text: 'Selam', voiceId: 'female_1', emotion: 'şaşkın' });
+    expect(localSynth).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        voice: 'female_1',
+        emotion: 'şaşkın',
+      })
+    );
+
+    const testRes = await service.testLocalTts();
+    expect(testRes).toEqual(
+      ok({
+        engine: 'pocket-tts-turkish',
+        voice: 'female_2',
+        emotion: 'sakin',
+        latencyMs: 280,
+      })
+    );
+  });
+
+  it('local-pocket seçiliyken motor kurulu değilse local_tts_unavailable döner ve ağ çağrısı yapmaz', async () => {
+    const { service, fetch } = setup({
+      apiKey: API_KEY,
+      localTts: {
+        detect: async () => ({
+          available: false,
+          voices: ['female_2'],
+          emotions: ['sakin'],
+          reason: 'Pocket TTS henüz kurulmadı.',
+        }),
+        synthesize: vi.fn(async () => err({ type: 'local_tts_failed' as const, message: 'hata' })),
+        test: vi.fn(async () => err({ type: 'local_tts_unavailable' as const, message: 'yok' })),
+        install: vi.fn(async () => err({ type: 'local_tts_failed' as const, message: 'yok' })),
+        dispose: vi.fn(),
+      },
+    });
+    await service.setPreferences({ ttsProvider: 'local-pocket' });
+    expect((await service.getStatus()).effectiveTtsProvider).toBe('none');
+    expect(await service.synthesize({ text: 'Deneme' })).toEqual(
+      err({ type: 'local_tts_unavailable', message: 'Pocket TTS henüz kurulmadı.' })
+    );
+    expect(fetch).not.toHaveBeenCalled();
+  });
+});

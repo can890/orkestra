@@ -18,11 +18,15 @@ const SYNTHESIZE_TIMEOUT_MS = 60_000;
 
 function createSpokenRepliesStore(): SpokenRepliesStore {
   return new SpokenRepliesStore({
-    synthesize: async (text, signal) => {
+    synthesize: async (text, signal, options) => {
       try {
         const client = await getVoiceClient();
         const result = await client.synthesize(
-          { text },
+          {
+            text,
+            ...(options?.voiceId ? { voiceId: options.voiceId } : {}),
+            ...(options?.emotion ? { emotion: options.emotion } : {}),
+          },
           { signal, timeoutMs: SYNTHESIZE_TIMEOUT_MS }
         );
         if (!result.success) return result;

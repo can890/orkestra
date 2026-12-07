@@ -13,6 +13,8 @@ export type VoiceOperations = Pick<
   | 'setOpenAiSttApiKey'
   | 'clearOpenAiSttApiKey'
   | 'testLocalStt'
+  | 'testLocalTts'
+  | 'installLocalTts'
   | 'setPreferences'
   | 'listVoices'
   | 'testConnection'
@@ -31,6 +33,8 @@ export function createVoiceWireController(voice: VoiceOperations): Controller {
     setOpenAiSttApiKey: ({ apiKey }) => voice.setOpenAiSttApiKey(apiKey),
     clearOpenAiSttApiKey: () => voice.clearOpenAiSttApiKey(),
     testLocalStt: () => voice.testLocalStt(),
+    testLocalTts: () => voice.testLocalTts(),
+    installLocalTts: () => voice.installLocalTts(),
     setPreferences: (patch) => voice.setPreferences(patch),
     listVoices: (_input, meta) => voice.listVoices(meta.signal),
     testConnection: (_input, meta) => voice.testConnection(meta.signal),
@@ -41,12 +45,13 @@ export function createVoiceWireController(voice: VoiceOperations): Controller {
         meta.signal
       );
     },
-    synthesize: async ({ text, voiceId }, meta) => {
-      const result = await voice.synthesize({ text, voiceId }, meta.signal);
+    synthesize: async ({ text, voiceId, emotion }, meta) => {
+      const result = await voice.synthesize({ text, voiceId, emotion }, meta.signal);
       if (!result.success) return result;
       const { bytes, mimeType } = result.data;
+      const ext = mimeType === 'audio/wav' ? 'wav' : 'mp3';
       return ok({
-        meta: { name: 'yanit.mp3', mimeType, size: bytes.byteLength },
+        meta: { name: `yanit.${ext}`, mimeType, size: bytes.byteLength },
         source: singleChunk(bytes),
       });
     },

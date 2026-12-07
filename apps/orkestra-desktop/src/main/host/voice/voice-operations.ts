@@ -1,7 +1,8 @@
 import type { Scope } from '@orkestra/shared/concurrency';
-import { net, safeStorage, shell, systemPreferences } from 'electron';
+import { app, net, safeStorage, shell, systemPreferences } from 'electron';
 import type { MicrophoneAccess, VoicePreferences } from '@core/features/voice/api/contract';
 import { LocalSttRunner } from '@core/features/voice/node/local-stt-runner';
+import { LocalTtsRunner } from '@core/features/voice/node/local-tts-runner';
 import {
   createVoiceService,
   type MicrophonePermissions,
@@ -52,7 +53,14 @@ export function isSecureStorageAvailable(): boolean {
 export function createVoiceOperations(db: AppDb, scope?: Scope): VoiceService {
   const kv = new AppDbKeyValueStore<VoiceKvSchema>(db, 'voice', log);
   const localStt = new LocalSttRunner({ logger: log });
+  const localTts = new LocalTtsRunner({
+    userDataDir: app.getPath('userData'),
+    resourcesPath: process.resourcesPath,
+    appPath: app.getAppPath(),
+    logger: log,
+  });
   scope?.add(() => localStt.dispose());
+  scope?.add(() => localTts.dispose());
   return createVoiceService({
     secrets: encryptedAppSecretsStore,
     preferences: {
@@ -63,6 +71,7 @@ export function createVoiceOperations(db: AppDb, scope?: Scope): VoiceService {
     isSecureStorageAvailable,
     microphone: microphonePermissions(),
     localStt,
+    localTts,
     logger: log,
   });
 }

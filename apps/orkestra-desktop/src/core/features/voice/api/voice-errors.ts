@@ -4,11 +4,15 @@ import type { MicrophoneAccess, VoiceError } from './contract';
 export function voiceErrorMessage(error: VoiceError): string {
   switch (error.type) {
     case 'missing_api_key':
-      return 'Sesli dikte için yerel bir Whisper motoru ya da API anahtarı yapılandırılmamış. Ayarlar > Ses bölümünden seçin.';
+      return 'Ses işlemi için yerel motor hazır değil ve bulut API anahtarı yapılandırılmamış. Ayarlar > Ses bölümünden seçin.';
     case 'local_stt_unavailable':
       return error.message;
     case 'local_stt_failed':
       return `Yerel ses tanıma hatası: ${error.message}`;
+    case 'local_tts_unavailable':
+      return error.message;
+    case 'local_tts_failed':
+      return `Yerel seslendirme hatası: ${error.message}`;
     case 'invalid_api_key':
       return 'API anahtarı geçersiz ya da bu işlem için yetkisi yok.';
     case 'quota_exceeded':
@@ -18,7 +22,7 @@ export function voiceErrorMessage(error: VoiceError): string {
     case 'invalid_input':
       return `İstek geçersiz: ${error.message}`;
     case 'network':
-      return 'STT sunucusuna ulaşılamadı. İnternet bağlantınızı kontrol edin.';
+      return 'Ses sunucusuna ulaşılamadı. Bağlantınızı kontrol edin.';
     case 'http':
       return `Ses isteği başarısız oldu (HTTP ${error.status}): ${error.message}`;
     case 'storage_unavailable':
@@ -31,7 +35,8 @@ export function voiceErrorNeedsSettings(error: VoiceError): boolean {
   return (
     error.type === 'missing_api_key' ||
     error.type === 'invalid_api_key' ||
-    error.type === 'local_stt_unavailable'
+    error.type === 'local_stt_unavailable' ||
+    error.type === 'local_tts_unavailable'
   );
 }
 

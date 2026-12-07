@@ -126,7 +126,11 @@ import { ComposerUsageRing } from '@core/features/usage-limits/contributions/bro
 import { ResetCreditBanner } from '@core/features/usage-limits/contributions/browser/reset-credit-banner';
 import { useProviderResetCredit } from '@core/features/usage-limits/contributions/browser/use-provider-reset-credit';
 import { DictationButton } from '@core/features/voice/contributions/browser/dictation-button';
-import { SpokenRepliesControl } from '@core/features/voice/contributions/browser/spoken-replies-control';
+import {
+  SpokenRepliesControl,
+  SpokenSummaryNowPlayingBar,
+  SpokenSummaryQuickButton,
+} from '@core/features/voice/contributions/browser/spoken-replies-control';
 import { openModal } from '@core/manifests/browser/modal-api';
 import { projectAvailabilityUi } from '@core/manifests/browser/project-availability-ui';
 import { agentSupportsAcp } from '@core/primitives/agents/api';
@@ -2427,6 +2431,7 @@ const ComposerForStore = observer(function ComposerForStore({
           </div>
         )}
         <ChildSubagentApprovals store={store} />
+        <SpokenSummaryNowPlayingBar source={store} />
         <ContextHandoffBanner
           store={store}
           limitBannerVisible={limitBanner.show || showStandaloneResetCreditBanner}
@@ -2716,12 +2721,15 @@ const ComposerForStore = observer(function ComposerForStore({
           onAttachmentsChange={handleAttachmentsChange}
           onAttach={store.liveActionsEnabled ? handleAttach : undefined}
           inputAccessory={
-            <DictationButton
-              editorApiRef={editorApiRef}
-              shortcutScope={composerSlot}
-              disabled={Boolean(disabledReason)}
-              onSubmitAfterDictation={handleSubmit}
-            />
+            <div className="flex items-center gap-0.5">
+              <SpokenSummaryQuickButton source={store} disabled={Boolean(disabledReason)} />
+              <DictationButton
+                editorApiRef={editorApiRef}
+                shortcutScope={composerSlot}
+                disabled={Boolean(disabledReason)}
+                onSubmitAfterDictation={handleSubmit}
+              />
+            </div>
           }
           toolbarAccessory={
             <div className="contents">

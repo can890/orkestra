@@ -4,6 +4,7 @@ import { SpokenRepliesStore, type AudioLike, type SpokenRepliesDeps } from './sp
 
 class FakeAudio implements AudioLike {
   src = '';
+  playbackRate = 1;
   onended: ((event: Event) => void) | null = null;
   onerror: ((event: Event | string) => void) | null = null;
   play = vi.fn(async () => {});
@@ -110,5 +111,58 @@ describe('SpokenRepliesStore', () => {
     store.markTurnSeen('c1', 't9');
     store.speakTurn('c1', 't9', 'Eski yanıt');
     expect(deps.synthesize).not.toHaveBeenCalled();
+  });
+
+  it('ses, konuşma modu ve oynatma hızını iletir; duraklat/devam çalışır', async () => {
+    const { store, deps, audios } = setup();
+    await store.speak('c1', 'Kısa özet hazır.', {
+      voiceId: 'male_2',
+      emotion: 'mutlu',
+      playbackRate: 1.15,
+    });
+    expect(vi.mocked(deps.synthesize).mock.calls[0]?.[2]).toEqual({
+      voiceId: 'male_2',
+      emotion: 'mutlu',
+    });
+    expect(audios[0]?.playbackRate).toBe(1.15);
+    expect(store.playback?.status).toBe('playing');
+
+    store.togglePause();
+    expect(store.playback?.status).toBe('paused');
+    expect(audios[0]?.pause).toHaveBeenCalledTimes(1);
+
+    store.togglePause();
+    await vi.waitFor(() => expect(store.playback?.status).toBe('playing'));
+    expect(audios[0]?.play).toHaveBeenCalledTimes(2);
+
+    store.setPlaybackRate(1.25);
+    expect(audios[0]?.playbackRate).toBe(1.25);
+  });
+
+  it('uzun özetleri parçalayıp sıradaki cümleyi önden hazırlar ve kesintisiz devam eder', async () => {
+    const { store, deps, audios } = setup();
+    const longSummary =
+      'İlk özet cümlesi hemen başlar. ' +
+      'İkinci cümlede gömülü Türkçe ses motorunun detaylarını anlatıyorum ve hızını kontrol ediyorum. ' +
+      'Üçüncü cümlede yazışma alanına eklenen ses seçici ve duygu modu kontrollerini doğruluyorum. ' +
+      'Dördüncü cümlede ise son kontrolleri bitirip özeti tamamlıyorum.';
+    await store.speak('c1', longSummary, { voiceId: 'female_2', emotion: 'sakin' });
+
+    expect(store.playback?.totalChunks).toBeGreaterThanOrEqual(2);
+    expect(store.playback?.chunkIndex).toBe(0);
+    // İlk cümle oynarken ikinci cümle önden sentezlenmeye başlamış olmalı.
+    expect(deps.synthesize).toHaveBeenCalledTimes(2);
+
+    audios[0]?.onended?.(new Event('ended'));
+    await vi.waitFor(() => expect(store.playback?.chunkIndex).toBe(1));
+    expect(audios.length).toBeGreaterThanOrEqual(2);
+
+    // Kalan tüm parçalar bitince temizlenir.
+    let guard = 0;
+    while (store.playback && guard++ < 10) {
+      audios[audios.length - 1]?.onended?.(new Event('ended'));
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    expect(store.playback).toBeNull();
   });
 });

@@ -14,14 +14,24 @@ import {
 import { useEffect, useMemo, useState } from 'react';
 import { getVoiceClient } from '@core/features/voice/api/browser/client';
 import {
+  DEFAULT_LOCAL_TTS_EMOTION,
+  DEFAULT_LOCAL_TTS_VOICE_ID,
   DEFAULT_OPENAI_STT_BASE_URL,
   DEFAULT_OPENAI_STT_MODEL,
   DEFAULT_VOICE_PREFERENCES,
+  getPocketVoiceLabel,
+  getTtsEmotionLabel,
+  POCKET_TTS_EMOTIONS,
+  POCKET_TTS_VOICES,
   type EffectiveSttProvider,
+  type EffectiveTtsProvider,
   type LocalSttEngine,
   type LocalSttStatus,
+  type LocalTtsStatus,
   type SttProvider,
+  type TtsEmotion,
   type TtsModelId,
+  type TtsProvider,
   type VoiceError,
   type VoicePreferences,
   type VoiceStatus,
@@ -97,6 +107,35 @@ const TTS_MODEL_OPTIONS: ReadonlyArray<{ value: TtsModelId; label: string }> = [
   { value: 'eleven_flash_v2_5', label: 'Flash v2.5 (hızlı, düşük maliyet)' },
 ];
 
+const TTS_PROVIDER_OPTIONS: ReadonlyArray<{ value: TtsProvider; label: string }> = [
+  { value: 'auto', label: 'Otomatik (Gömülü Pocket TTS → ElevenLabs)' },
+  { value: 'local-pocket', label: 'Gömülü Yerel (Pocket TTS Türkçe · Çevrimdışı)' },
+  { value: 'elevenlabs', label: 'ElevenLabs (Bulut)' },
+];
+
+const TTS_RATE_OPTIONS: ReadonlyArray<{ value: number; label: string }> = [
+  { value: 0.9, label: '0.9× (Yavaş)' },
+  { value: 1, label: '1.0× (Doğal)' },
+  { value: 1.15, label: '1.15× (Hızlı)' },
+  { value: 1.25, label: '1.25× (Çok hızlı)' },
+];
+
+function resolveTtsProviderBadge(
+  effectiveProvider: EffectiveTtsProvider,
+  localTts: LocalTtsStatus | undefined
+): { tone: 'success' | 'info' | 'warning'; label: string } {
+  if (effectiveProvider === 'local-pocket') {
+    return {
+      tone: 'success',
+      label: `Yerel hazır · Pocket TTS Türkçe (${localTts?.voices.length ?? 6} ses)`,
+    };
+  }
+  if (effectiveProvider === 'elevenlabs') {
+    return { tone: 'info', label: 'ElevenLabs bulut sesi hazır' };
+  }
+  return { tone: 'warning', label: 'Sesli okuma motoru kurulu değil' };
+}
+
 async function fetchStatus(): Promise<VoiceStatus> {
   return (await getVoiceClient()).getStatus();
 }
@@ -108,6 +147,8 @@ export function VoiceSettingsPage() {
   const hasOpenAiSttApiKey = status.data?.hasOpenAiSttApiKey ?? false;
   const localStt = status.data?.localStt;
   const effectiveSttProvider = status.data?.effectiveSttProvider ?? 'none';
+  const localTts = status.data?.localTts;
+  const effectiveTtsProvider = status.data?.effectiveTtsProvider ?? 'none';
   const preferences = status.data?.preferences ?? DEFAULT_VOICE_PREFERENCES;
 
   const voices = useQuery({
@@ -165,8 +206,14 @@ export function VoiceSettingsPage() {
   }, [localStt?.cachedModels, preferences.localSttModel]);
 
   const providerBadge = resolveProviderBadge(effectiveSttProvider, localStt);
+  const ttsProviderBadge = resolveTtsProviderBadge(effectiveTtsProvider, localTts);
   const showLocalModelControls =
     preferences.sttProvider === 'auto' || preferences.sttProvider === 'local';
+  const showLocalTtsControls =
+    preferences.ttsProvider === 'auto' || preferences.ttsProvider === 'local-pocket';
+  const showElevenLabsTtsControls =
+    preferences.ttsProvider === 'elevenlabs' ||
+    (preferences.ttsProvider === 'auto' && effectiveTtsProvider === 'elevenlabs');
 
   const shortcut = detectPlatformContext().os === 'mac' ? '⌘⇧Space' : 'Ctrl+Shift+Space';
 
@@ -396,72 +443,33 @@ export function VoiceSettingsPage() {
         <TestConnectionRow hasApiKey={hasApiKey} />
       </SettingsSection>
 
-      <SettingsSection title="Sesli yanıtlar">
-        <SettingsRow
-          label="Ses"
-          description={
-            voices.error
-              ? voices.error.message
-              : 'Sohbetteki hoparlör düğmesi açıkken yanıtlar bu sesle okunur.'
-          }
-          control={
-            <div className="flex items-center gap-1">
-              <Select.Root
-                value={preferences.ttsVoiceId}
-                onValueChange={(value) => {
-                  const voice = voiceOptions.find((option) => option.voiceId === value);
-                  savePreferences.mutate({ ttsVoiceId: String(value), ttsVoiceName: voice?.name });
-                }}
-                disabled={status.isLoading}
-              >
-                <Select.Trigger className="w-[183px] shrink-0">
-                  <Select.Value>
-                    {voiceOptions.find((voice) => voice.voiceId === preferences.ttsVoiceId)?.name ??
-                      preferences.ttsVoiceId}
-                  </Select.Value>
-                </Select.Trigger>
-                <Select.Content align="end" className="max-h-80">
-                  {voiceOptions.map((voice) => (
-                    <Select.Item
-                      key={voice.voiceId}
-                      value={voice.voiceId}
-                      title={voice.description}
-                    >
-                      <span className="truncate">{voice.name}</span>
-                    </Select.Item>
-                  ))}
-                </Select.Content>
-              </Select.Root>
-              <Button
-                variant="ghost"
-                size="xs"
-                icon
-                aria-label="Ses listesini yenile"
-                disabled={!hasApiKey || voices.isFetching}
-                onClick={() => void voices.refetch()}
-              >
-                {voices.isFetching ? <LoaderCircle className="animate-spin" /> : <RefreshCw />}
-              </Button>
-            </div>
-          }
+      <SettingsSection title="Sesli özet ve yanıt okuma">
+        <LocalTtsStatusRow
+          badge={ttsProviderBadge}
+          localTts={localTts}
+          loading={status.isLoading}
+          onRefresh={() => void queryClient.invalidateQueries({ queryKey: STATUS_QUERY_KEY })}
         />
         <SettingsRow
-          label="Model"
-          description="Flash daha hızlı ve ucuzdur; Multilingual daha doğal okur."
+          label="Sesli okuma motoru"
+          description="Varsayılan olarak Mac içine gömülü çevrimdışı Pocket TTS Türkçe motoru kullanılır; istenirse ElevenLabs seçilebilir."
           control={
             <Select.Root
-              value={preferences.ttsModelId}
-              onValueChange={(value) => savePreferences.mutate({ ttsModelId: value as TtsModelId })}
+              value={preferences.ttsProvider ?? 'auto'}
+              onValueChange={(value) =>
+                savePreferences.mutate({ ttsProvider: String(value) as TtsProvider })
+              }
               disabled={status.isLoading}
             >
-              <Select.Trigger className="w-[183px] shrink-0">
+              <Select.Trigger className="w-[260px] shrink-0">
                 <Select.Value>
-                  {TTS_MODEL_OPTIONS.find((option) => option.value === preferences.ttsModelId)
-                    ?.label ?? preferences.ttsModelId}
+                  {TTS_PROVIDER_OPTIONS.find(
+                    (option) => option.value === (preferences.ttsProvider ?? 'auto')
+                  )?.label ?? preferences.ttsProvider}
                 </Select.Value>
               </Select.Trigger>
               <Select.Content align="end">
-                {TTS_MODEL_OPTIONS.map((option) => (
+                {TTS_PROVIDER_OPTIONS.map((option) => (
                   <Select.Item key={option.value} value={option.value}>
                     {option.label}
                   </Select.Item>
@@ -470,15 +478,201 @@ export function VoiceSettingsPage() {
             </Select.Root>
           }
         />
+
+        {showLocalTtsControls && (
+          <>
+            <SettingsRow
+              label="Türkçe ses (Pocket TTS)"
+              description="Sohbetteki sesli özet kontrollerinde de anlık olarak değiştirilebilir."
+              control={
+                <Select.Root
+                  value={preferences.localTtsVoice ?? DEFAULT_LOCAL_TTS_VOICE_ID}
+                  onValueChange={(value) =>
+                    savePreferences.mutate({ localTtsVoice: String(value) })
+                  }
+                  disabled={status.isLoading}
+                >
+                  <Select.Trigger className="w-[220px] shrink-0">
+                    <Select.Value>
+                      {getPocketVoiceLabel(
+                        preferences.localTtsVoice ?? DEFAULT_LOCAL_TTS_VOICE_ID
+                      )}
+                    </Select.Value>
+                  </Select.Trigger>
+                  <Select.Content align="end">
+                    {POCKET_TTS_VOICES.map((voice) => (
+                      <Select.Item key={voice.id} value={voice.id} title={voice.description}>
+                        <span>
+                          {voice.name} — {voice.description}
+                        </span>
+                      </Select.Item>
+                    ))}
+                  </Select.Content>
+                </Select.Root>
+              }
+            />
+            <SettingsRow
+              label="Konuşma modu (Mood)"
+              description="Özetin hangi duygu ve tonlamayla seslendirileceğini belirler."
+              control={
+                <Select.Root
+                  value={preferences.localTtsEmotion ?? DEFAULT_LOCAL_TTS_EMOTION}
+                  onValueChange={(value) =>
+                    savePreferences.mutate({ localTtsEmotion: String(value) as TtsEmotion })
+                  }
+                  disabled={status.isLoading}
+                >
+                  <Select.Trigger className="w-[220px] shrink-0">
+                    <Select.Value>
+                      {getTtsEmotionLabel(
+                        preferences.localTtsEmotion ?? DEFAULT_LOCAL_TTS_EMOTION
+                      )}
+                    </Select.Value>
+                  </Select.Trigger>
+                  <Select.Content align="end">
+                    {POCKET_TTS_EMOTIONS.map((emotion) => (
+                      <Select.Item key={emotion.id} value={emotion.id} title={emotion.hint}>
+                        <span>
+                          {emotion.label} — {emotion.hint}
+                        </span>
+                      </Select.Item>
+                    ))}
+                  </Select.Content>
+                </Select.Root>
+              }
+            />
+          </>
+        )}
+
+        <SettingsRow
+          label="Okuma hızı"
+          description="Sesli özet oynatma temposu."
+          control={
+            <Select.Root
+              value={String(preferences.ttsPlaybackRate ?? 1)}
+              onValueChange={(value) => savePreferences.mutate({ ttsPlaybackRate: Number(value) })}
+              disabled={status.isLoading}
+            >
+              <Select.Trigger className="w-[183px] shrink-0">
+                <Select.Value>
+                  {TTS_RATE_OPTIONS.find(
+                    (opt) => Math.abs(opt.value - (preferences.ttsPlaybackRate ?? 1)) < 0.02
+                  )?.label ?? `${preferences.ttsPlaybackRate ?? 1}×`}
+                </Select.Value>
+              </Select.Trigger>
+              <Select.Content align="end">
+                {TTS_RATE_OPTIONS.map((option) => (
+                  <Select.Item key={option.value} value={String(option.value)}>
+                    {option.label}
+                  </Select.Item>
+                ))}
+              </Select.Content>
+            </Select.Root>
+          }
+        />
+
+        {showElevenLabsTtsControls && (
+          <>
+            <SettingsRow
+              label="ElevenLabs sesi"
+              description={
+                voices.error
+                  ? voices.error.message
+                  : 'ElevenLabs seçiliyken yanıtlar bu sesle okunur.'
+              }
+              control={
+                <div className="flex items-center gap-1">
+                  <Select.Root
+                    value={preferences.ttsVoiceId}
+                    onValueChange={(value) => {
+                      const voice = voiceOptions.find((option) => option.voiceId === value);
+                      savePreferences.mutate({
+                        ttsVoiceId: String(value),
+                        ttsVoiceName: voice?.name,
+                      });
+                    }}
+                    disabled={status.isLoading}
+                  >
+                    <Select.Trigger className="w-[183px] shrink-0">
+                      <Select.Value>
+                        {voiceOptions.find((voice) => voice.voiceId === preferences.ttsVoiceId)
+                          ?.name ?? preferences.ttsVoiceId}
+                      </Select.Value>
+                    </Select.Trigger>
+                    <Select.Content align="end" className="max-h-80">
+                      {voiceOptions.map((voice) => (
+                        <Select.Item
+                          key={voice.voiceId}
+                          value={voice.voiceId}
+                          title={voice.description}
+                        >
+                          <span className="truncate">{voice.name}</span>
+                        </Select.Item>
+                      ))}
+                    </Select.Content>
+                  </Select.Root>
+                  <Button
+                    variant="ghost"
+                    size="xs"
+                    icon
+                    aria-label="Ses listesini yenile"
+                    disabled={!hasApiKey || voices.isFetching}
+                    onClick={() => void voices.refetch()}
+                  >
+                    {voices.isFetching ? <LoaderCircle className="animate-spin" /> : <RefreshCw />}
+                  </Button>
+                </div>
+              }
+            />
+            <SettingsRow
+              label="ElevenLabs modeli"
+              description="Flash daha hızlı ve ucuzdur; Multilingual daha doğal okur."
+              control={
+                <Select.Root
+                  value={preferences.ttsModelId}
+                  onValueChange={(value) =>
+                    savePreferences.mutate({ ttsModelId: value as TtsModelId })
+                  }
+                  disabled={status.isLoading}
+                >
+                  <Select.Trigger className="w-[183px] shrink-0">
+                    <Select.Value>
+                      {TTS_MODEL_OPTIONS.find((option) => option.value === preferences.ttsModelId)
+                        ?.label ?? preferences.ttsModelId}
+                    </Select.Value>
+                  </Select.Trigger>
+                  <Select.Content align="end">
+                    {TTS_MODEL_OPTIONS.map((option) => (
+                      <Select.Item key={option.value} value={option.value}>
+                        {option.label}
+                      </Select.Item>
+                    ))}
+                  </Select.Content>
+                </Select.Root>
+              }
+            />
+          </>
+        )}
+
         <SettingsRow
           label="Sesi dinle"
-          description="Seçili sesle kısa bir örnek cümle okur."
+          description="Seçili ses ve konuşma moduyla kısa bir örnek cümle okur."
           control={
             <Button
               variant="secondary"
               size="sm"
-              disabled={!hasApiKey}
-              onClick={() => void getSpokenRepliesStore().speak(PREVIEW_ID, PREVIEW_TEXT)}
+              disabled={effectiveTtsProvider === 'none'}
+              onClick={() =>
+                void getSpokenRepliesStore().speak(PREVIEW_ID, PREVIEW_TEXT, {
+                  voiceId:
+                    effectiveTtsProvider === 'local-pocket'
+                      ? (preferences.localTtsVoice ?? DEFAULT_LOCAL_TTS_VOICE_ID)
+                      : preferences.ttsVoiceId,
+                  emotion: preferences.localTtsEmotion ?? DEFAULT_LOCAL_TTS_EMOTION,
+                  playbackRate: preferences.ttsPlaybackRate ?? 1,
+                  isPreview: true,
+                })
+              }
             >
               <Volume2 />
               Dinle
@@ -487,6 +681,113 @@ export function VoiceSettingsPage() {
         />
       </SettingsSection>
     </div>
+  );
+}
+
+function LocalTtsStatusRow({
+  badge,
+  localTts,
+  loading,
+  onRefresh,
+}: {
+  badge: { tone: 'success' | 'info' | 'warning'; label: string };
+  localTts: LocalTtsStatus | undefined;
+  loading: boolean;
+  onRefresh: () => void;
+}) {
+  const [testing, setTesting] = useState(false);
+  const [installing, setInstalling] = useState(false);
+
+  const testLocalTts = async () => {
+    setTesting(true);
+    try {
+      const result = await (await getVoiceClient()).testLocalTts();
+      if (result.success) {
+        toast.success('Gömülü Türkçe ses motoru hazır', {
+          description: `${getPocketVoiceLabel(result.data.voice)} · ${getTtsEmotionLabel(result.data.emotion)} (${result.data.latencyMs} ms)`,
+        });
+      } else {
+        toast.error('Yerel ses testi başarısız', {
+          description: voiceErrorMessage(result.error),
+        });
+      }
+      onRefresh();
+    } finally {
+      setTesting(false);
+    }
+  };
+
+  const installLocalTts = async () => {
+    setInstalling(true);
+    try {
+      const result = await (await getVoiceClient()).installLocalTts();
+      if (result.success) {
+        toast.success('Pocket TTS Türkçe kuruldu');
+      } else {
+        toast.error('Kurulum başarısız', { description: voiceErrorMessage(result.error) });
+      }
+      onRefresh();
+    } finally {
+      setInstalling(false);
+    }
+  };
+
+  const detail = localTts
+    ? localTts.available
+      ? `Yerel çevrimdışı Pocket TTS Türkçe · ${localTts.voices.length} ses, ${localTts.emotions.length} mod hazır`
+      : (localTts.reason ?? 'Gömülü Pocket TTS Türkçe motoru henüz kurulmamış.')
+    : 'Yerel seslendirme motoru taranıyor…';
+
+  return (
+    <SettingsRow
+      label="Etkin sesli okuma motoru"
+      description={
+        <span className="flex flex-col gap-1">
+          <span>
+            <Badge variant="soft" tone={badge.tone}>
+              {badge.label}
+            </Badge>
+          </span>
+          <span>{detail}</span>
+        </span>
+      }
+      control={
+        <div className="flex items-center gap-1">
+          {localTts?.available ? (
+            <Button
+              variant="secondary"
+              size="sm"
+              disabled={loading || testing}
+              onClick={() => void testLocalTts()}
+            >
+              {testing && <LoaderCircle className="animate-spin" />}
+              Yerel Sesi Test Et
+            </Button>
+          ) : (
+            <Button
+              variant="secondary"
+              size="sm"
+              disabled={loading || installing}
+              onClick={() => void installLocalTts()}
+            >
+              {installing && <LoaderCircle className="animate-spin" />}
+              {installing ? 'Kuruluyor…' : 'Yerel Motoru Kur'}
+            </Button>
+          )}
+          <Button
+            variant="ghost"
+            size="sm"
+            icon
+            aria-label="Yerel ses motorunu yeniden tara"
+            title="Yerel ses motorunu yeniden tara"
+            disabled={loading}
+            onClick={onRefresh}
+          >
+            <RefreshCw className={loading ? 'animate-spin' : undefined} />
+          </Button>
+        </div>
+      }
+    />
   );
 }
 

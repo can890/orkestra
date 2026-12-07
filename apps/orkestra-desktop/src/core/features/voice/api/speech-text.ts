@@ -78,6 +78,86 @@ export function markdownToSpeechText(markdown: string, options: SpeechTextOption
   );
 }
 
+const SHORT_SPEECH_SINGLE_CHUNK_LIMIT = 220;
+const FIRST_CHUNK_MAX_CHARS = 180;
+const NEXT_CHUNK_MAX_CHARS = 320;
+
+/**
+ * Uzun konuşma metnini hızlı ilk ses çıkışı için cümle sınırlarından parçalara böler.
+ * Kısa metinler (<= 220 karakter) tek parça kalır; uzun özetlerde ilk cümle kısa tutulur
+ * ki oynatma ~0.3-0.5 sn içinde başlarken sonraki parçalar arka planda önden hazırlanabilsin.
+ */
+export function splitSpeechChunks(
+  rawText: string,
+  options?: { singleChunkLimit?: number; firstChunkMax?: number; nextChunkMax?: number }
+): string[] {
+  const text = rawText.replace(/\s+/g, ' ').trim();
+  if (!text) return [];
+  const singleLimit = options?.singleChunkLimit ?? SHORT_SPEECH_SINGLE_CHUNK_LIMIT;
+  if (text.length <= singleLimit) return [text];
+
+  const firstMax = options?.firstChunkMax ?? FIRST_CHUNK_MAX_CHARS;
+  const nextMax = options?.nextChunkMax ?? NEXT_CHUNK_MAX_CHARS;
+
+  // Cümle sonu noktalama işaretlerinden böl (yaygın Türkçe kısaltmaları ve ondalıkları koru).
+  const sentences: string[] = [];
+  const rawParts = text.split(/(?<=[.!?…])\s+/u);
+  const abbrevEnd = /(?:^|\s)(?:dr|prof|doç|vb|vs|örn|sn|dk|sa|st|no|sf|yy|m|cm|mm|kg|gr|tl)\.$/iu;
+  for (const part of rawParts) {
+    const clean = part.trim();
+    if (!clean) continue;
+    if (sentences.length > 0 && abbrevEnd.test(sentences[sentences.length - 1]!)) {
+      sentences[sentences.length - 1] = `${sentences[sentences.length - 1]} ${clean}`;
+    } else {
+      sentences.push(clean);
+    }
+  }
+
+  // Çok uzun tek cümleleri virgül/noktalı virgül veya kelime sınırından böl.
+  const atomic: string[] = [];
+  for (const sentence of sentences) {
+    const limit = atomic.length === 0 ? firstMax : nextMax;
+    if (sentence.length <= limit) {
+      atomic.push(sentence);
+      continue;
+    }
+    let remaining = sentence;
+    while (remaining.length > limit) {
+      const slice = remaining.slice(0, limit);
+      const softBreak = Math.max(
+        slice.lastIndexOf('; '),
+        slice.lastIndexOf(': '),
+        slice.lastIndexOf(', ')
+      );
+      const wordBreak = slice.lastIndexOf(' ');
+      const cut =
+        softBreak >= Math.floor(limit * 0.45)
+          ? softBreak + 1
+          : wordBreak >= Math.floor(limit * 0.4)
+            ? wordBreak
+            : limit;
+      atomic.push(remaining.slice(0, cut).trim());
+      remaining = remaining.slice(cut).trim();
+    }
+    if (remaining) atomic.push(remaining);
+  }
+
+  // İlk parçayı kısa tutup sonraki kısa cümleleri akıcı paketlerde birleştir.
+  const chunks: string[] = [];
+  for (const piece of atomic) {
+    if (chunks.length === 0) {
+      chunks.push(piece);
+      continue;
+    }
+    if (chunks.length > 1 && chunks[chunks.length - 1]!.length + 1 + piece.length <= nextMax) {
+      chunks[chunks.length - 1] = `${chunks[chunks.length - 1]} ${piece}`;
+    } else {
+      chunks.push(piece);
+    }
+  }
+  return chunks.filter(Boolean);
+}
+
 /** Çitli blokları satır satır atlar; kapanış çiti açılışla aynı karakterden en az o kadar olmalı. */
 function stripFencedCode(text: string, placeholder: string): string {
   const out: string[] = [];

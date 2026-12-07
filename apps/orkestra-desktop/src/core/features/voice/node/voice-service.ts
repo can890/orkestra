@@ -4,13 +4,18 @@ import {
   DEFAULT_OPENAI_STT_MODEL,
   DEFAULT_VOICE_PREFERENCES,
   MAX_SPEECH_CHARACTERS,
+  POCKET_TTS_EMOTIONS,
+  POCKET_TTS_VOICES,
   VOICE_AUTO_LANGUAGE,
   voicePreferencesSchema,
   type EffectiveSttProvider,
+  type EffectiveTtsProvider,
   type LocalSttEngine,
   type LocalSttStatus,
+  type LocalTtsStatus,
   type MicrophoneAccess,
   type Transcription,
+  type TtsEmotion,
   type VoiceError,
   type VoicePreferences,
   type VoiceStatus,
@@ -32,10 +37,11 @@ import {
   type HttpRequest,
 } from './elevenlabs-requests';
 import type { LocalSttPort } from './local-stt-runner';
+import type { LocalTtsPort } from './local-tts-runner';
 
 // Ana süreçteki ses servisi: ElevenLabs veya OpenAI uyumlu API anahtarlarını şifreli depodan okur,
-// yerel STT işçisini (MLX Whisper / faster-whisper) çalıştırır. Hiçbir anahtar renderer'a
-// ya da günlüğe sızmaz.
+// yerel STT (MLX Whisper / faster-whisper) ve gömülü yerel Türkçe TTS (Pocket TTS Türkçe) işçilerini
+// çalıştırır. Hiçbir anahtar renderer'a ya da günlüğe sızmaz.
 
 export const ELEVENLABS_API_KEY_SECRET = 'voice.elevenlabs.apiKey';
 export const OPENAI_STT_API_KEY_SECRET = 'voice.openaiStt.apiKey';
@@ -45,6 +51,13 @@ const DEFAULT_UNAVAILABLE_LOCAL_STT: LocalSttStatus = {
   ffmpegAvailable: false,
   cachedModels: [],
   reason: 'Yerel STT bu bağlamda yapılandırılmadı.',
+};
+
+const DEFAULT_UNAVAILABLE_LOCAL_TTS: LocalTtsStatus = {
+  available: false,
+  voices: POCKET_TTS_VOICES.map((v) => v.id),
+  emotions: POCKET_TTS_EMOTIONS.map((e) => e.id),
+  reason: 'Gömülü Pocket TTS Türkçe bu bağlamda yapılandırılmadı.',
 };
 
 function isLoopbackUrl(rawUrl: string): boolean {
@@ -96,6 +109,7 @@ export type VoiceServiceDeps = {
   isSecureStorageAvailable: () => boolean;
   microphone: MicrophonePermissions;
   localStt?: LocalSttPort;
+  localTts?: LocalTtsPort;
   logger?: VoiceLogger;
   /** Tek bir ağ isteği için üst süre (ms). */
   requestTimeoutMs?: number;
@@ -115,6 +129,32 @@ export class VoiceService {
     return this.deps.localStt.detect({
       customPythonPath: preferences.localSttPythonPath || undefined,
     });
+  }
+
+  private async detectLocalTts(preferences: VoicePreferences): Promise<LocalTtsStatus> {
+    if (!this.deps.localTts) return DEFAULT_UNAVAILABLE_LOCAL_TTS;
+    return this.deps.localTts.detect({
+      customPythonPath: preferences.localTtsPythonPath || undefined,
+    });
+  }
+
+  private resolveEffectiveTtsProvider(params: {
+    preferences: VoicePreferences;
+    localAvailable: boolean;
+    hasElevenLabsKey: boolean;
+  }): EffectiveTtsProvider {
+    const { preferences, localAvailable, hasElevenLabsKey } = params;
+    switch (preferences.ttsProvider) {
+      case 'local-pocket':
+        return localAvailable ? 'local-pocket' : 'none';
+      case 'elevenlabs':
+        return hasElevenLabsKey ? 'elevenlabs' : 'none';
+      case 'auto':
+      default:
+        if (localAvailable) return 'local-pocket';
+        if (hasElevenLabsKey) return 'elevenlabs';
+        return 'none';
+    }
   }
 
   private resolveEffectiveProvider(params: {
@@ -143,10 +183,11 @@ export class VoiceService {
 
   async getStatus(): Promise<VoiceStatus> {
     const preferences = await this.getPreferences();
-    const [elevenKey, openAiKey, localStt] = await Promise.all([
+    const [elevenKey, openAiKey, localStt, localTts] = await Promise.all([
       this.readSecretValue(ELEVENLABS_API_KEY_SECRET),
       this.readSecretValue(OPENAI_STT_API_KEY_SECRET),
       this.detectLocal(preferences),
+      this.detectLocalTts(preferences),
     ]);
     const hasApiKey = elevenKey !== null;
     const hasOpenAiSttApiKey = openAiKey !== null;
@@ -156,11 +197,18 @@ export class VoiceService {
       hasElevenLabsKey: hasApiKey,
       hasOpenAiKey: hasOpenAiSttApiKey,
     });
+    const effectiveTtsProvider = this.resolveEffectiveTtsProvider({
+      preferences,
+      localAvailable: localTts.available,
+      hasElevenLabsKey: hasApiKey,
+    });
     return {
       hasApiKey,
       hasOpenAiSttApiKey,
       localStt,
       effectiveSttProvider,
+      localTts,
+      effectiveTtsProvider,
       secureStorageAvailable: this.deps.isSecureStorageAvailable(),
       preferences,
     };
@@ -211,6 +259,41 @@ export class VoiceService {
       model: preferences.localSttModel,
       customPythonPath: preferences.localSttPythonPath || undefined,
     });
+  }
+
+  async testLocalTts(): Promise<
+    Result<
+      {
+        engine: 'pocket-tts-turkish';
+        voice: string;
+        emotion: TtsEmotion;
+        latencyMs: number;
+      },
+      VoiceError
+    >
+  > {
+    if (!this.deps.localTts) {
+      return err({
+        type: 'local_tts_unavailable',
+        message: 'Gömülü Pocket TTS Türkçe çalıştırıcısı bu ortamda etkin değil.',
+      });
+    }
+    const preferences = await this.getPreferences();
+    return this.deps.localTts.test({
+      voice: preferences.localTtsVoice,
+      emotion: preferences.localTtsEmotion,
+      customPythonPath: preferences.localTtsPythonPath || undefined,
+    });
+  }
+
+  async installLocalTts(): Promise<Result<LocalTtsStatus, VoiceError>> {
+    if (!this.deps.localTts) {
+      return err({
+        type: 'local_tts_unavailable',
+        message: 'Gömülü Pocket TTS Türkçe kurucusu bu ortamda etkin değil.',
+      });
+    }
+    return this.deps.localTts.install();
   }
 
   private async storeSecretKey(
@@ -376,29 +459,63 @@ export class VoiceService {
   }
 
   async synthesize(
-    input: { text: string; voiceId?: string },
+    input: { text: string; voiceId?: string; emotion?: TtsEmotion },
     signal?: AbortSignal
   ): Promise<Result<SynthesizedSpeech, VoiceError>> {
     const text = input.text.trim().slice(0, MAX_SPEECH_CHARACTERS);
     if (!text) return err({ type: 'invalid_input', message: 'Okunacak metin boş.' });
-    const apiKey = await this.readApiKey();
-    if (!apiKey) return err({ type: 'missing_api_key' });
+
     const preferences = await this.getPreferences();
-    const response = await this.send(
-      buildSpeechRequest({
-        apiKey,
+    const [elevenKey, localTts] = await Promise.all([
+      this.readApiKey(),
+      preferences.ttsProvider === 'auto' || preferences.ttsProvider === 'local-pocket'
+        ? this.detectLocalTts(preferences)
+        : Promise.resolve(DEFAULT_UNAVAILABLE_LOCAL_TTS),
+    ]);
+
+    const provider = this.resolveEffectiveTtsProvider({
+      preferences,
+      localAvailable: localTts.available,
+      hasElevenLabsKey: elevenKey !== null,
+    });
+
+    if (provider === 'local-pocket' && this.deps.localTts) {
+      const localRes = await this.deps.localTts.synthesize({
         text,
-        voiceId: input.voiceId ?? preferences.ttsVoiceId,
-        modelId: preferences.ttsModelId,
-        languageCode:
-          preferences.sttLanguage === 'auto' ? undefined : preferences.sttLanguage.slice(0, 2),
-      }),
-      signal
-    );
-    if (!response.success) return response;
-    const bytes = new Uint8Array(await response.data.arrayBuffer());
-    const mimeType = response.data.headers.get('content-type')?.split(';')[0] || 'audio/mpeg';
-    return ok({ bytes, mimeType });
+        voice: input.voiceId ?? preferences.localTtsVoice,
+        emotion: input.emotion ?? preferences.localTtsEmotion,
+        customPythonPath: preferences.localTtsPythonPath || undefined,
+        signal,
+      });
+      if (!localRes.success) return localRes;
+      return ok({ bytes: localRes.data.bytes, mimeType: localRes.data.mimeType });
+    }
+
+    if (provider === 'elevenlabs' && elevenKey) {
+      const response = await this.send(
+        buildSpeechRequest({
+          apiKey: elevenKey,
+          text,
+          voiceId: input.voiceId ?? preferences.ttsVoiceId,
+          modelId: preferences.ttsModelId,
+          languageCode:
+            preferences.sttLanguage === 'auto' ? undefined : preferences.sttLanguage.slice(0, 2),
+        }),
+        signal
+      );
+      if (!response.success) return response;
+      const bytes = new Uint8Array(await response.data.arrayBuffer());
+      const mimeType = response.data.headers.get('content-type')?.split(';')[0] || 'audio/mpeg';
+      return ok({ bytes, mimeType });
+    }
+
+    if (preferences.ttsProvider === 'local-pocket') {
+      return err({
+        type: 'local_tts_unavailable',
+        message: localTts.reason ?? 'Gömülü Pocket TTS Türkçe motoru bulunamadı.',
+      });
+    }
+    return err({ type: 'missing_api_key' });
   }
 
   getMicrophoneAccess(): MicrophoneAccess {
