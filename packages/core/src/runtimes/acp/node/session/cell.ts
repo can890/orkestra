@@ -63,6 +63,7 @@ import { CodexSubagentWatcher } from './codex-subagent-watcher';
 import { ElicitationBroker } from './elicitation-broker';
 import { formatElicitationTranscriptSummary } from './elicitation-summary';
 import { antigravityLiveProgressInstructions } from './live-progress-policy';
+import { readSubagentRoutingSnapshotMeta } from '../runtime/subagent-routing-file';
 import { nativeSubagentInstructions } from './native-subagent-policy';
 import { PermissionBroker } from './permission-broker';
 import { promptErrorMessageTr } from './prompt-error-tr';
@@ -1005,7 +1006,11 @@ export class SessionCell {
     prompt: QueuedPrompt,
     resolvedAttachments: readonly ResolvedPromptAttachment[]
   ) {
-    const nativePolicy = nativeSubagentInstructions(this.deps.providerId, this.config, prompt.text);
+    const routingMeta = readSubagentRoutingSnapshotMeta();
+    const nativePolicy = nativeSubagentInstructions(this.deps.providerId, this.config, prompt.text, {
+      smartRoutingEnabled: routingMeta.enabled,
+      thresholdPercent: routingMeta.thresholdPercent,
+    });
     const liveProgressPolicy = antigravityLiveProgressInstructions(
       this.deps.providerId,
       this.config,

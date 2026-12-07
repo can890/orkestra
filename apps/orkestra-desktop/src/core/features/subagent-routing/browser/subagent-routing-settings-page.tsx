@@ -269,18 +269,42 @@ export function SubagentRoutingSettingsPage() {
       <PageLayout.Header
         sticky
         title="Sub-agent routing"
-        description="Route sub-agents started through orkestra-subagents by the remaining headroom of each subscription window. When off, sub-agents run exactly as requested."
+        description="Automatically choose the best latest-generation model across all installed AI providers by task complexity and remaining subscription quota. When off, sub-agents default to the parent model."
       />
       <SettingsSection title="Routing">
         <SettingsRow
-          label="Limit-aware sub-agent routing"
-          description="list_subagent_models shows each provider's headroom and a recommended model per tier; run_subagent moves a request away from an exhausted or low pool to an equivalent or cheaper candidate and tells the calling agent why."
+          label="Smart cross-provider sub-agent routing"
+          description="When no model is explicitly named, picks the best latest-generation model across providers (upper-mid for standard tasks, flagship for hard/architectural tasks) while skipping exhausted or low-quota pools."
           control={
             <Switch
-              aria-label="Limit-aware sub-agent routing"
+              aria-label="Smart cross-provider sub-agent routing"
               checked={settings.enabled}
               disabled={disabled}
               onCheckedChange={(enabled) => update({ enabled })}
+            />
+          }
+        />
+        <SettingsRow
+          label="Auto-select tier by task complexity"
+          description="Analyzes each sub-agent prompt locally to route standard work to upper-mid models, hard/architectural work to flagship models, and quick read-only scans to fast models."
+          control={
+            <Switch
+              aria-label="Auto-select tier by task complexity"
+              checked={settings.autoClassifyTasks ?? true}
+              disabled={disabled}
+              onCheckedChange={(autoClassifyTasks) => update({ autoClassifyTasks })}
+            />
+          }
+        />
+        <SettingsRow
+          label="Automatic failover on rate limit"
+          description="If a sub-agent hits a quota, rate-limit, or expired session error at runtime, cools down that provider and immediately retries with the next healthy candidate."
+          control={
+            <Switch
+              aria-label="Automatic failover on rate limit"
+              checked={settings.runtimeFailover ?? true}
+              disabled={disabled}
+              onCheckedChange={(runtimeFailover) => update({ runtimeFailover })}
             />
           }
         />
@@ -362,6 +386,9 @@ export function SubagentRoutingSettingsPage() {
               disabled={disabled}
               onClick={() =>
                 update({
+                  thresholdPercent: DEFAULT_SUBAGENT_ROUTING_SETTINGS.thresholdPercent,
+                  autoClassifyTasks: DEFAULT_SUBAGENT_ROUTING_SETTINGS.autoClassifyTasks,
+                  runtimeFailover: DEFAULT_SUBAGENT_ROUTING_SETTINGS.runtimeFailover,
                   tiers: DEFAULT_SUBAGENT_ROUTING_SETTINGS.tiers,
                   scarceModels: DEFAULT_SUBAGENT_ROUTING_SETTINGS.scarceModels,
                 })

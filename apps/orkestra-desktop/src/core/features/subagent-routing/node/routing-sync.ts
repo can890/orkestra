@@ -37,12 +37,21 @@ export type SubagentRoutingSyncDeps = {
 
 const DEFAULT_INTERVAL_MS = 3 * 60_000;
 
-/** Bir sağlayıcının bağlayıcı (en dolu) geçerli penceresinden kalan kapasite örneği. */
+/** Bir sağlayıcının geçerli pencerelerinden ve oturum durumundan kalan kapasite örneği. */
 export function headroomSampleFromUsage(
   usage: ProviderUsage | null,
   now: number
 ): ProviderHeadroomSample | null {
   if (!usage) return null;
+  if (usage.status === 'auth-required') {
+    return {
+      remainingPercent: 0,
+      windowLabel: 'auth-required',
+      resetsAt: null,
+      measuredAt: usage.measuredAt,
+      unavailableReason: 'auth-required',
+    };
+  }
   const windows = activeUsageWindows(usage, now);
   const binding = windows.reduce<(typeof windows)[number] | null>(
     (worst, window) => (!worst || window.usedPercent > worst.usedPercent ? window : worst),
@@ -54,6 +63,11 @@ export function headroomSampleFromUsage(
     windowLabel: binding.label,
     resetsAt: binding.resetsAt ?? null,
     measuredAt: usage.measuredAt,
+    windows: windows.map((window) => ({
+      label: window.label,
+      remainingPercent: Math.max(0, 100 - window.usedPercent),
+      resetsAt: window.resetsAt ?? null,
+    })),
   };
 }
 
@@ -61,6 +75,8 @@ export function toRoutingPolicy(settings: SubagentRoutingSettings): SubagentRout
   return {
     thresholdPercent: settings.thresholdPercent,
     avoidParentScarceModels: settings.avoidParentScarceModels,
+    autoClassifyTasks: settings.autoClassifyTasks,
+    runtimeFailover: settings.runtimeFailover,
     scarceModels: settings.scarceModels,
     tiers: settings.tiers.map((tier) => ({
       id: tier.id,
@@ -78,9 +94,9 @@ export function toRoutingPolicy(settings: SubagentRoutingSettings): SubagentRout
 
 /**
  * Ayar açıkken politika + yerel makinedeki kullanım pencerelerinden anlık görüntüyü
- * `orkestra-subagents` köprüsünün okuduğu dosyaya yazar; kapalıyken dosyayı siler (köprü bugünkü
- * davranışı birebir sürdürür). Kullanım sorgusu mevcut önbellek üzerinden yapılır; ayrı bir
- * sağlayıcı yoklaması eklenmez.
+ * `orkestra-subagents` köprüsünün okuduğu dosyaya yazar; kapalıyken dosyayı siler (köprü
+ * ebeveyn modeli devralma davranışını birebir sürdürür). Kullanım sorgusu mevcut önbellek
+ * üzerinden yapılır; ayrı bir sağlayıcı yoklaması eklenmez.
  */
 export class SubagentRoutingSync {
   private readonly now: () => number;
@@ -130,7 +146,10 @@ export class SubagentRoutingSync {
         const state = this.deps.router.classifyHeadroom(
           headroom[candidate.provider],
           policy.thresholdPercent,
-          now
+          now,
+          undefined,
+          candidate.model,
+          candidate.provider
         );
         rows.push({
           tierId: tier.id,

@@ -475,3 +475,183 @@ describe('bridge embedding', () => {
     );
   });
 });
+
+describe('smart cross-provider routing enhancements', () => {
+  it('blocks providers below 3% or signed-out (auth-required) with threshold=3', () => {
+    const p3 = policy({ thresholdPercent: 3 });
+    const samples: Record<string, ProviderHeadroomSample> = {
+      codex: {
+        remainingPercent: 2.5,
+        windowLabel: '5-hour',
+        resetsAt: RESET,
+        measuredAt: MEASURED,
+      },
+      claude: {
+        remainingPercent: 0,
+        windowLabel: 'auth-required',
+        resetsAt: null,
+        measuredAt: MEASURED,
+        unavailableReason: 'auth-required',
+      },
+      antigravity: {
+        remainingPercent: 55,
+        windowLabel: 'Gemini · Haftalık',
+        resetsAt: RESET,
+        measuredAt: MEASURED,
+      },
+    };
+    const decision = decide({
+      request: { explicitModel: false, prompt: 'Şu bileşendeki hatayı düzelt ve test ekle' },
+      policy: p3,
+      headroom: samples,
+    });
+    expect(decision.action).toBe('pick');
+    expect(decision.provider).toBe('antigravity');
+    expect(router.classifyHeadroom(samples.codex, 3, NOW).state).toBe('low');
+    expect(router.classifyHeadroom(samples.claude, 3, NOW).state).toBe('exhausted');
+  });
+
+  it('evaluates model-scoped windows independently (e.g. Claude Fable 0% does not block Sonnet/Opus)', () => {
+    const claudeUsage: ProviderHeadroomSample = {
+      remainingPercent: 0,
+      windowLabel: 'Fable · haftalık',
+      resetsAt: RESET,
+      measuredAt: MEASURED,
+      windows: [
+        { label: '5 saatlik kota', remainingPercent: 85, resetsAt: RESET },
+        { label: 'Haftalık kota', remainingPercent: 70, resetsAt: RESET },
+        { label: 'Sonnet · haftalık', remainingPercent: 80, resetsAt: RESET },
+        { label: 'Opus · haftalık', remainingPercent: 75, resetsAt: RESET },
+        { label: 'Fable · haftalık', remainingPercent: 0, resetsAt: RESET },
+      ],
+    };
+    expect(router.classifyHeadroom(claudeUsage, 3, NOW, undefined, 'claude-fable-5-2', 'claude').state).toBe(
+      'exhausted'
+    );
+    expect(router.classifyHeadroom(claudeUsage, 3, NOW, undefined, 'claude-sonnet-5-5', 'claude').state).toBe(
+      'ok'
+    );
+    expect(router.classifyHeadroom(claudeUsage, 3, NOW, undefined, 'claude-opus-5-5', 'claude').state).toBe(
+      'ok'
+    );
+
+    const agyUsage: ProviderHeadroomSample = {
+      remainingPercent: 2,
+      windowLabel: 'Gemini · Haftalık',
+      resetsAt: RESET,
+      measuredAt: MEASURED,
+      windows: [
+        { label: 'Gemini · Haftalık', remainingPercent: 2, resetsAt: RESET },
+        { label: 'Claude · Haftalık', remainingPercent: 90, resetsAt: RESET },
+      ],
+    };
+    expect(
+      router.classifyHeadroom(agyUsage, 3, NOW, undefined, 'gemini-4-neon-high', 'antigravity').state
+    ).toBe('low');
+    expect(
+      router.classifyHeadroom(agyUsage, 3, NOW, undefined, 'claude-sonnet-5-5-high', 'antigravity').state
+    ).toBe('ok');
+  });
+
+  it('classifies task complexity automatically into judgment, execution, and context tiers', () => {
+    const tiers = policy().tiers;
+    expect(
+      router.classifyTaskTier(
+        'Sistemin mimarisini yeniden tasarla, kök neden analizi yap ve güvenlik denetimini çıkar.',
+        'Mimari İnceleme',
+        tiers
+      ).tier
+    ).toBe('judgment');
+    expect(
+      router.classifyTaskTier('Kullanıcı profil formundaki doğrulama hatasını düzelt ve test yaz.', 'Geliştirici', tiers)
+        .tier
+    ).toBe('execution');
+    expect(
+      router.classifyTaskTier('Projede auth dosyaları nerede bulunuyor listele ve özetle.', 'Explorer', tiers).tier
+    ).toBe('context');
+  });
+
+  it('routes hard tasks automatically to flagship (judgment) and standard tasks to upper-mid (execution)', () => {
+    const richHeadroom = headroom({ codex: 'ok', claude: 'ok', antigravity: 'ok' });
+    const hard = decide({
+      request: {
+        explicitModel: false,
+        prompt: 'Çoklu dosya mimarisini incele, race condition kök nedenini bul ve güvenlik denetimi yap.',
+      },
+      parent: { provider: 'claude', model: 'claude-fable-5-2' },
+      headroom: richHeadroom,
+    });
+    expect(hard.action).toBe('pick');
+    expect(hard.tier).toBe('judgment');
+    expect(hard.model).toBe('claude-opus-5-5');
+    expect(hard.fallbacks?.length).toBeGreaterThan(0);
+
+    const standard = decide({
+      request: {
+        explicitModel: false,
+        prompt: 'Ayarlar sayfasına yeni geçiş anahtarı ekle ve kaydetme akışını güncelle.',
+      },
+      parent: { provider: 'antigravity', model: 'gemini-4-neon-xhigh' },
+      headroom: richHeadroom,
+    });
+    expect(standard.action).toBe('pick');
+    expect(standard.tier).toBe('execution');
+    expect(standard.provider).toBe('codex');
+    expect(standard.model).toBe('gpt-6.2-astra');
+  });
+
+  it('upgrades legacy models to the latest generation in the live catalog and rejects legacy models', () => {
+    const codexCatalog = ['gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-6.1-sol', 'gpt-5.6-sol'];
+    expect(router.resolveLatestModelInCatalog('codex', 'gpt-5.6-sol', codexCatalog)).toBe('gpt-6.2-sol');
+    expect(router.resolveLatestModelInCatalog('codex', 'gpt-6-astra', codexCatalog)).toBe('gpt-6.2-astra');
+    expect(router.isLegacyModel('codex', 'gpt-5.6-sol', codexCatalog)).toBe(true);
+    expect(router.isLegacyModel('codex', 'gpt-6.2-sol', codexCatalog)).toBe(false);
+    expect(router.isLegacyModel('claude', 'claude-opus-4-8')).toBe(true);
+    expect(router.isLegacyModel('claude', 'claude-opus-5-5')).toBe(false);
+
+    const legacyPolicy = policy({
+      tiers: [
+        {
+          id: 'execution',
+          label: 'Execution',
+          enabled: true,
+          candidates: [
+            { provider: 'codex', model: 'gpt-5.6-sol', effort: 'high', enabled: true },
+            { provider: 'claude', model: 'claude-sonnet-5-5', enabled: true },
+          ],
+        },
+      ],
+    });
+    const decision = decide({
+      request: { explicitModel: false },
+      policy: legacyPolicy,
+      headroom: headroom({ codex: 'ok', claude: 'ok' }),
+      catalogs: { codex: codexCatalog, claude: ['claude-sonnet-5-5', 'claude-opus-5-5'] },
+    });
+    expect(decision.action).toBe('pick');
+    expect(decision.provider).toBe('codex');
+    expect(decision.model).toBe('gpt-6.2-sol');
+  });
+
+  it('prefers comfortable headroom (>=15%) over tight headroom and respects runtime cooldowns', () => {
+    const decision = decide({
+      request: { explicitModel: false },
+      policy: policy({ thresholdPercent: 3 }),
+      headroom: {
+        codex: { remainingPercent: 6, windowLabel: '5-hour', resetsAt: RESET, measuredAt: MEASURED },
+        claude: { remainingPercent: 72, windowLabel: '5-hour', resetsAt: RESET, measuredAt: MEASURED },
+      },
+    });
+    expect(decision.provider).toBe('claude');
+    expect(decision.model).toBe('claude-sonnet-5-5');
+
+    const cooled = decide({
+      request: { explicitModel: false },
+      policy: policy({ thresholdPercent: 3 }),
+      headroom: headroom({ codex: 'ok', claude: 'ok' }),
+      cooldowns: { codex: { until: NOW + 10 * 60_000, reason: '429 rate limit' } },
+    });
+    expect(cooled.provider).toBe('claude');
+    expect(cooled.model).toBe('claude-sonnet-5-5');
+  });
+});

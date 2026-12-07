@@ -289,4 +289,73 @@ describe('orkestra-subagents bridge with limit-aware routing', () => {
     expect(explicit.json.routing).toMatchObject({ action: 'keep', note: null });
     expect((await cliCalls())[1]!.argv).toContain('claude-fable-5-2');
   });
+
+  it('ON: routes bare run_subagent({ prompt }) across providers without locking to parent model', async () => {
+    await writeSnapshot(true, 75);
+    // Ana ebeveyn Claude olmasına rağmen standart görevde Codex (en üstün bir altı) otomatik seçilir.
+    const standard = await client.callTool('run_subagent', {
+      prompt: 'Ayarlar panelindeki doğrulama hatasını düzelt ve birim testi ekle.',
+    });
+    expect(standard.isError).toBe(false);
+    expect(standard.json.provider).toBe('codex');
+    expect(standard.json.modelSlug).toBe('gpt-6.2-astra');
+    expect(standard.json.routing).toMatchObject({
+      action: 'pick',
+      tier: 'execution',
+      classifiedTier: 'execution',
+    });
+
+    // Zorlu mimari/kök neden görevinde otomatik judgment (en üst) katmanına çıkar.
+    const hard = await client.callTool('run_subagent', {
+      prompt: 'Sistemin mimarisini yeniden tasarla, race condition kök nedenini bul ve güvenlik denetimi yap.',
+      role: 'Mimari Denetçi',
+    });
+    expect(hard.isError).toBe(false);
+    expect(hard.json.provider).toBe('claude');
+    expect(hard.json.modelSlug).toBe('claude-opus-5-5');
+    expect(hard.json.routing).toMatchObject({
+      action: 'pick',
+      tier: 'judgment',
+      classifiedTier: 'judgment',
+    });
+  });
+
+  it('ON: triggers circuit breaker and automatically fails over on runtime 429/quota errors', async () => {
+    // Sahte codex CLI ilk çağrıda 429 rate-limit hatası dönsün.
+    const codexPath = join(root, 'home', '.local', 'bin', 'codex');
+    await writeFile(
+      codexPath,
+      `#!${process.execPath}
+const fs = require('node:fs');
+process.stdin.resume();
+process.stdin.on('end', () => {
+  fs.appendFileSync(${JSON.stringify(logFile)}, JSON.stringify({ argv: process.argv.slice(2), failed: true }) + '\\n');
+  process.stderr.write('Error: 429 Too Many Requests - rate limit exceeded\\n');
+  process.exit(1);
+});
+`
+    );
+    await chmod(codexPath, 0o755);
+
+    await writeSnapshot(true, 75);
+    const first = await client.callTool('run_subagent', {
+      prompt: 'Profil formunu güncelle ve hatayı düzelt.',
+    });
+    expect(first.isError).toBe(false);
+    expect(first.json.provider).toBe('claude');
+    expect(first.json.modelSlug).toBe('claude-sonnet-5-5');
+    expect(first.json.response).toBe('claude done');
+    expect(first.json.failoverFrom).toHaveLength(1);
+    expect(first.json.failoverFrom[0].provider).toBe('codex');
+
+    // İkinci çağrıda Codex soğumada olduğu için hiç denenmeden doğrudan Claude seçilir.
+    const second = await client.callTool('run_subagent', {
+      prompt: 'Başka bir özelliği uygula ve test ekle.',
+    });
+    expect(second.isError).toBe(false);
+    expect(second.json.provider).toBe('claude');
+    const calls = await cliCalls();
+    // 1. çağrı failed codex, 2. çağrı failover claude, 3. çağrı doğrudan claude
+    expect(calls).toHaveLength(3);
+  });
 });

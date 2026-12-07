@@ -28,10 +28,18 @@ const providerControls = new Map([
   ],
 ]);
 
+export type NativeSubagentInstructionsOptions = {
+  /** Akıllı çapraz-sağlayıcı alt ajan yönlendirmesi etkinse ana ajanı `orkestra-subagents` kullanımına yönlendirir. */
+  smartRoutingEnabled?: boolean;
+  /** Yönlendiricinin aktif alt limit eşiği (%). */
+  thresholdPercent?: number;
+};
+
 export function nativeSubagentInstructions(
   providerId: string,
   config: Pick<SessionConfigState, 'modelOptions' | 'efforts' | 'collaborationModeOptions'>,
-  prompt: string
+  prompt: string,
+  options?: NativeSubagentInstructionsOptions
 ): string | undefined {
   // ACP bağdaştırıcısı slash komutunu birden fazla metin bloğuyla reddedebilir.
   if (/^\s*\/[a-z][\w-]*(?:\s|$)/i.test(prompt)) return undefined;
@@ -68,9 +76,27 @@ export function nativeSubagentInstructions(
       : 'Use the parent reasoning effort when known, capped at high.';
 
   const controls = providerControls.get(providerId);
+  const smartGuidance = options?.smartRoutingEnabled
+    ? (() => {
+        const threshold =
+          typeof options.thresholdPercent === 'number' && Number.isFinite(options.thresholdPercent)
+            ? options.thresholdPercent
+            : 3;
+        return (
+          'Smart cross-provider sub-agent routing is ON: when the user asks you to run sub-agents without naming a specific provider or model, ' +
+          'do NOT lock yourself to your own provider or parent model via a native subagent tool — instead call the orkestra-subagents MCP tool run_subagent ' +
+          'without provider or model (pass prompt, and optionally a short role or tier). ' +
+          'Sovra automatically chooses the best latest-generation model across all installed providers (upper-mid tier like Sonnet 5.5 / GPT-6.2 Astra / Gemini 4 Neon for standard work, ' +
+          'or flagship tier like GPT-6.2 Sol / Claude Opus 5.5 / Gemini 4 Carbon for hard/architectural work), never picks legacy models, ' +
+          `skips any provider with no quota or under ${threshold}% remaining headroom, and automatically fails over on runtime rate/quota errors.`
+        );
+      })()
+    : undefined;
+
   return [
     `If you use a provider-native subagent tool, default to ${modelTarget} unless the user explicitly chose another child model. ${effortTarget} Never request a child effort above high.`,
     ...(controls ? [controls] : []),
     'Prefer inheritance when the tool cannot select a setting. If its inherited effort exceeds high and cannot be reduced, do not use that native subagent.',
+    ...(smartGuidance ? [smartGuidance] : []),
   ].join(' ');
 }

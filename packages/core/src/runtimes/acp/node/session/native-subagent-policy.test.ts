@@ -101,4 +101,14 @@ describe('native subagent instructions', () => {
       nativeSubagentInstructions('antigravity', { modelOptions: null, efforts: null }, 'review')
     ).toBeUndefined();
   });
+
+  it('adds smart cross-provider routing guidance when smartRoutingEnabled is true', () => {
+    const policy = nativeSubagentInstructions('antigravity', config('xhigh'), 'alt ajan çalıştır', {
+      smartRoutingEnabled: true,
+      thresholdPercent: 3,
+    });
+    expect(policy).toContain('Smart cross-provider sub-agent routing is ON');
+    expect(policy).toContain('orkestra-subagents MCP tool run_subagent');
+    expect(policy).toContain('under 3% remaining headroom');
+  });
 });

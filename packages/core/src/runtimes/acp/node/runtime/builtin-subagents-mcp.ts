@@ -40,6 +40,9 @@ const STATE_DIR =
 // Dosya yoksa ya da geçersizse köprü bugünkü davranışı aynen sürdürür.
 const ROUTING_FILE =
   process.env.ORKESTRA_SUBAGENTS_ROUTING_FILE || join(dirname(STATE_DIR), 'subagent-routing.json');
+const COOLDOWNS_FILE =
+  process.env.ORKESTRA_SUBAGENTS_COOLDOWNS_FILE || join(dirname(ROUTING_FILE), 'subagent-cooldowns.json');
+const COOLDOWN_MS = 15 * 60 * 1000;
 
 function readRoutingSnapshot() {
   try {
@@ -51,6 +54,45 @@ function readRoutingSnapshot() {
   } catch {
     return null;
   }
+}
+
+function readCooldowns(now) {
+  try {
+    if (!existsSync(COOLDOWNS_FILE)) return {};
+    const parsed = JSON.parse(readFileSync(COOLDOWNS_FILE, 'utf8'));
+    if (!parsed || typeof parsed !== 'object') return {};
+    const active = {};
+    for (const [provider, entry] of Object.entries(parsed)) {
+      if (entry && typeof entry.until === 'number' && entry.until > now) {
+        active[provider] = entry;
+      }
+    }
+    return active;
+  } catch {
+    return {};
+  }
+}
+
+function tripCooldown(provider, reason) {
+  if (!provider) return;
+  try {
+    const now = Date.now();
+    const active = readCooldowns(now);
+    active[provider] = { until: now + COOLDOWN_MS, reason: truncate(String(reason || 'rate-limit'), 180) };
+    mkdirSync(dirname(COOLDOWNS_FILE), { recursive: true, mode: 0o700 });
+    const temp = COOLDOWNS_FILE + '.' + randomUUID() + '.tmp';
+    writeFileSync(temp, JSON.stringify(active), { mode: 0o600 });
+    renameSync(temp, COOLDOWNS_FILE);
+  } catch {
+    /* ignore */
+  }
+}
+
+function isQuotaOrAuthFailure(text) {
+  if (!text) return false;
+  return /\b429\b|rate[\s_-]*limit|too\s+many\s+requests|quota|usage\s+limit|hit\s+your\s+limit|resource[\s_-]*exhausted|insufficient_quota|credit\s+balance|oauth\s+session\s+expired|failed\s+to\s+authenticate|not\s+logged\s+in|capacity\s+exhausted|overloaded_error/i.test(
+    String(text)
+  );
 }
 ${SUBAGENT_ROUTING_SOURCE}
 
@@ -178,7 +220,7 @@ const TOOLS = [
         model: {
           type: 'string',
           description:
-            'Model slug veya doğal adı (örn. "gemini-4-hydrogen-medium", "hydrogen", "gpt-5.6-sol", "kimi-code/k3", "kimi k3", "claude-opus-5-5", "grok-4.7").',
+            'Model slug veya doğal adı (örn. "gpt-6.2-sol", "gpt-6.2-astra", "claude-opus-5-5", "claude-sonnet-5-5", "gemini-4-neon-high", "kimi-code/k3.1-pro", "grok-4.7").',
         },
         effort: {
           type: 'string',
@@ -381,14 +423,14 @@ function resolveModelSlug(provider, modelArg, effort, catalog) {
     return (
       catalog[0]?.slug ||
       (provider === 'codex'
-        ? 'gpt-5.6-sol'
+        ? 'gpt-6.2-sol'
         : provider === 'kimi'
-          ? 'kimi-code/k3'
+          ? 'kimi-code/k3.1-pro'
           : provider === 'claude'
             ? 'claude-sonnet-5-5'
             : provider === 'grok'
               ? 'grok-4.7'
-              : 'gemini-4-hydrogen-medium')
+              : 'gemini-4-neon-high')
     );
   }
   const exact = catalog.find((m) => m.slug.toLowerCase() === raw);
@@ -469,8 +511,20 @@ function installedProviders() {
   };
 }
 
-/** Ayar açıksa isteği politika + kalan kapasiteye göre yönlendirir; kapalıysa null döner. */
-function routeSubagentRequest(args, snapshot, parent) {
+async function fetchAllCatalogSlugs() {
+  const agy = await fetchAgyModels();
+  return {
+    antigravity: agy.map((m) => m.slug),
+    codex: fetchCodexModels().map((m) => m.slug),
+    claude: CLAUDE_MODELS.map((m) => m.slug),
+    kimi: fetchKimiModels().map((m) => m.slug),
+    grok: GROK_MODELS.map((m) => m.slug),
+    gemini: GEMINI_MODELS.map((m) => m.slug),
+  };
+}
+
+/** Ayar açıksa isteği politika + görev zorluğu + canlı katalog + kalan kapasiteye göre yönlendirir; kapalıysa null döner. */
+function routeSubagentRequest(args, snapshot, parent, catalogs, cooldowns) {
   if (!snapshot) return null;
   const explicitModel = typeof args.model === 'string' && args.model.trim().length > 0;
   const requestedProvider =
@@ -484,6 +538,8 @@ function routeSubagentRequest(args, snapshot, parent) {
       effort: normalizeEffort(args.effort),
       tier: typeof args.tier === 'string' && args.tier.trim() ? args.tier.trim() : undefined,
       explicitModel,
+      prompt: typeof args.prompt === 'string' ? args.prompt : undefined,
+      role: typeof args.role === 'string' ? args.role : undefined,
     },
     parent: {
       provider: parent.provider,
@@ -493,6 +549,8 @@ function routeSubagentRequest(args, snapshot, parent) {
     headroom: snapshot.headroom || {},
     now: Date.now(),
     installed: installedProviders(),
+    catalogs: catalogs || undefined,
+    cooldowns: cooldowns || undefined,
   });
   const routedArgs =
     decision.action === 'reroute' || decision.action === 'pick'
@@ -509,8 +567,11 @@ function routeSubagentRequest(args, snapshot, parent) {
       requested: decision.requested,
       routedTo: { provider: decision.provider, model: decision.model },
       tier: decision.tier,
+      classifiedTier: decision.classifiedTier || null,
+      classificationReason: decision.classificationReason || null,
       note: decision.note,
       headroom: decision.headroom,
+      fallbacks: decision.fallbacks || [],
     },
   };
 }
@@ -518,16 +579,21 @@ function routeSubagentRequest(args, snapshot, parent) {
 function toolsWithRouting(snapshot) {
   if (!snapshot) return TOOLS;
   const tierIds = (snapshot.policy.tiers || []).filter((tier) => tier && tier.enabled).map((tier) => tier.id);
+  const threshold = typeof snapshot.policy.thresholdPercent === 'number' ? snapshot.policy.thresholdPercent : 3;
   return TOOLS.map((tool) => {
     if (tool.name !== 'run_subagent' || tierIds.length === 0) return tool;
     return Object.assign({}, tool, {
+      description:
+        'Akıllı çapraz-sağlayıcı alt ajan çalıştırıcı (otomatik yönlendirme AÇIK). Kullanıcı belirli bir yapay zeka veya model belirtmediyse provider ve model alanlarını BOŞ bırak: sistem görevin zorluğuna göre tüm kurulu sağlayıcıların en güncel modellerinden (standart işlerde en üstün bir altı, zor/mimari işlerde en üst model) ve canlı kullanım limitlerinden (<%' +
+        threshold +
+        ' kalan veya tükenmiş sağlayıcıları dışlayarak) en iyisini otomatik seçer; çalışma anında limit hatası olursa sıradaki sağlıklı sağlayıcıya otomatik geçer. Kullanıcı belirli bir model isterse doğrudan belirtebilirsin.',
       inputSchema: Object.assign({}, tool.inputSchema, {
         properties: Object.assign({}, tool.inputSchema.properties, {
           tier: {
             type: 'string',
             enum: tierIds,
             description:
-              'Optional routing tier (limit-aware routing is on). Without a model, Orkestra picks a model from this tier with usage headroom; it never moves a request to a scarcer tier.',
+              'İsteğe bağlı katman seçimi (boş bırakılırsa görev karmaşıklığına göre otomatik belirlenir: context=hızlı keşif, execution=en üstün bir altı, judgment=en üst model).',
           },
         }),
       }),
@@ -1065,6 +1131,15 @@ input.on('line', async (line) => {
         }
         const routingSnapshot = readRoutingSnapshot();
         if (routingSnapshot) {
+          const catalogs = {
+            ...(result.antigravity ? { antigravity: result.antigravity.models.map((m) => m.slug) } : {}),
+            ...(result.codex ? { codex: result.codex.models.map((m) => m.slug) } : {}),
+            ...(result.claude ? { claude: result.claude.models.map((m) => m.slug) } : {}),
+            ...(result.kimi ? { kimi: result.kimi.models.map((m) => m.slug) } : {}),
+            ...(result.grok ? { grok: result.grok.models.map((m) => m.slug) } : {}),
+            ...(result.gemini ? { gemini: result.gemini.models.map((m) => m.slug) } : {}),
+          };
+          const now = Date.now();
           result.routing = Object.assign(
             { enabled: true },
             annotateSubagentModels({
@@ -1074,7 +1149,10 @@ input.on('line', async (line) => {
               },
               policy: routingSnapshot.policy,
               headroom: routingSnapshot.headroom || {},
-              now: Date.now(),
+              now,
+              installed: installedProviders(),
+              catalogs,
+              cooldowns: readCooldowns(now),
             })
           );
           for (const provider of Object.keys(result)) {
@@ -1099,17 +1177,85 @@ input.on('line', async (line) => {
       if (name === 'run_subagent') {
         const parent = readParentConfiguration();
         const nativeOrchestrator = parent.provider === 'antigravity' && /orchestrator/i.test(parent.model || '');
-        const explicitlyRouted = nativeOrchestrator || ALL_PROVIDERS.includes(args.provider) ||
-          (typeof args.model === 'string' && args.model.trim()) ||
-          (typeof args.tier === 'string' && args.tier.trim());
-        const routed = explicitlyRouted ? routeSubagentRequest(args, readRoutingSnapshot(), parent) : null;
+        const routingSnapshot = readRoutingSnapshot();
+        const now = Date.now();
+        const catalogs = routingSnapshot ? await fetchAllCatalogSlugs() : null;
+        const cooldowns = routingSnapshot ? readCooldowns(now) : {};
+        const routed = routingSnapshot
+          ? routeSubagentRequest(args, routingSnapshot, parent, catalogs, cooldowns)
+          : null;
+        const routedPicked = routed && (routed.routing.action === 'pick' || routed.routing.action === 'reroute');
         const requested = routed?.args ?? args;
-        const workerArgs = nativeOrchestrator ? requested : inheritSubagentConfiguration(requested, parent);
-        const outcome = await executeSubagent(
+        const workerArgs = nativeOrchestrator
+          ? requested
+          : routedPicked
+            ? Object.assign({}, requested, {
+                effort: capEffort(requested.effort),
+                model:
+                  requested.provider === 'antigravity'
+                    ? requested.model?.replace(/-(xhigh|max|ultra)$/i, '-high')
+                    : requested.model,
+              })
+            : inheritSubagentConfiguration(requested, parent);
+
+        let outcome = await executeSubagent(
           workerArgs,
           routed?.routing ?? null,
           nativeOrchestrator
         );
+
+        // Çalışma anı (runtime) devre kesici ve otomatik failover (Oh My OpenCode / ClawRouter deseni).
+        const allowFailover = Boolean(
+          routingSnapshot && routingSnapshot.policy.runtimeFailover !== false
+        );
+        if (
+          allowFailover &&
+          !outcome.ok &&
+          !outcome.response &&
+          isQuotaOrAuthFailure(outcome.error)
+        ) {
+          tripCooldown(outcome.provider, outcome.error);
+          const fallbacks = Array.isArray(routed?.routing?.fallbacks)
+            ? routed.routing.fallbacks.slice(0, 2)
+            : [];
+          const failedFrom = [{ provider: outcome.provider, model: outcome.modelSlug, error: outcome.error }];
+          for (const fb of fallbacks) {
+            const fbRouting = Object.assign({}, routed.routing, {
+              action: 'reroute',
+              routedTo: { provider: fb.provider, model: fb.model },
+              tier: fb.tier,
+              headroom: fb.headroom,
+              note:
+                'runtime failover from ' +
+                outcome.provider +
+                '/' +
+                outcome.modelSlug +
+                ' to ' +
+                fb.provider +
+                '/' +
+                fb.model +
+                ' after quota/auth error: ' +
+                truncate(outcome.error || '', 140),
+            });
+            const fbArgs = Object.assign({}, args, {
+              provider: fb.provider,
+              model:
+                fb.provider === 'antigravity'
+                  ? fb.model.replace(/-(xhigh|max|ultra)$/i, '-high')
+                  : fb.model,
+              effort: nativeOrchestrator ? fb.effort || args.effort : capEffort(fb.effort || args.effort),
+            });
+            outcome = await executeSubagent(fbArgs, fbRouting, nativeOrchestrator);
+            outcome.failoverFrom = failedFrom;
+            if (outcome.ok || outcome.response || !isQuotaOrAuthFailure(outcome.error)) {
+              if (routed) routed.routing = fbRouting;
+              break;
+            }
+            tripCooldown(outcome.provider, outcome.error);
+            failedFrom.push({ provider: outcome.provider, model: outcome.modelSlug, error: outcome.error });
+          }
+        }
+
         if (routed) outcome.routing = routed.routing;
         if (!outcome.effort && workerArgs.effort) {
           outcome.requestedEffort = workerArgs.effort;

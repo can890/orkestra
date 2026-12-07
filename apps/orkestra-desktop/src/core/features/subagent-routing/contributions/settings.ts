@@ -5,7 +5,7 @@ import {
   type SubagentRoutingSettings,
 } from '../api/routing-settings';
 
-/** Limit farkındalıklı alt ajan yönlendirmesi (varsayılan kapalı). */
+/** Akıllı ve limit farkındalıklı çapraz-sağlayıcı alt ajan yönlendirmesi (varsayılan açık). */
 export const subagentRoutingSettingsContribution = defineSettingsContribution<
   'subagentRouting',
   SubagentRoutingSettings
