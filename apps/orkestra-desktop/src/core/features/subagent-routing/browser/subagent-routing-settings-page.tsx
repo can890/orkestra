@@ -309,6 +309,20 @@ export function SubagentRoutingSettingsPage() {
           }
         />
         <SettingsRow
+          label="Autonomous self-delegation (own model only)"
+          description="When you did not ask for sub-agents, lets the active agent spawn a sub-agent on its own ONLY if it genuinely speeds up the task — always using its own active model and exact effort (including XHigh/Max)."
+          control={
+            <Switch
+              aria-label="Autonomous self-delegation (own model only)"
+              checked={settings.allowAutonomousSelfDelegation ?? true}
+              disabled={disabled}
+              onCheckedChange={(allowAutonomousSelfDelegation) =>
+                update({ allowAutonomousSelfDelegation })
+              }
+            />
+          }
+        />
+        <SettingsRow
           label="Reroute below (% left)"
           description="A pool with less headroom than this in its tightest current window counts as low."
           control={
@@ -389,6 +403,8 @@ export function SubagentRoutingSettingsPage() {
                   thresholdPercent: DEFAULT_SUBAGENT_ROUTING_SETTINGS.thresholdPercent,
                   autoClassifyTasks: DEFAULT_SUBAGENT_ROUTING_SETTINGS.autoClassifyTasks,
                   runtimeFailover: DEFAULT_SUBAGENT_ROUTING_SETTINGS.runtimeFailover,
+                  allowAutonomousSelfDelegation:
+                    DEFAULT_SUBAGENT_ROUTING_SETTINGS.allowAutonomousSelfDelegation,
                   tiers: DEFAULT_SUBAGENT_ROUTING_SETTINGS.tiers,
                   scarceModels: DEFAULT_SUBAGENT_ROUTING_SETTINGS.scarceModels,
                 })

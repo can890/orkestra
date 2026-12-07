@@ -80,6 +80,7 @@ export function formatEffortLabel(effort?: string): string | null {
   if (e === 'high') return 'Yüksek';
   if (e === 'xhigh') return 'Çok Yüksek';
   if (e === 'max') return 'Maks';
+  if (e === 'ultra') return 'Ultra';
   return effort;
 }
 

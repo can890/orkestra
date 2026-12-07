@@ -224,8 +224,14 @@ const TOOLS = [
         },
         effort: {
           type: 'string',
-          enum: ['low', 'medium', 'high', 'xhigh', 'max'],
-          description: 'Ana konuşmanın düşünme eforu devralınır; efor bilinmiyorsa bu seçenek kullanılır. Üst sınır high.',
+          enum: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
+          description: 'Ana konuşmanın düşünme eforu devralınır; efor bilinmiyorsa bu seçenek kullanılır.',
+        },
+        mode: {
+          type: 'string',
+          enum: ['auto', 'self'],
+          description:
+            'auto (varsayılan, kullanıcı alt ajan istediğinde): görev zorluğu ve limitlere göre tüm yapay zekalardan en uygun son-nesil modeli seçer. self (otonom öz-alt ajan): yalnızca ana oturumun kendi sağlayıcısını, aktif modelini ve aktif eforunu (xhigh/max/ultra dahil kırpmadan) kullanır.',
         },
         role: {
           type: 'string',
@@ -361,13 +367,14 @@ function normalizeEffort(effort) {
   if (['medium', 'orta', 'med'].includes(e)) return 'medium';
   if (['high', 'yüksek', 'yuksek'].includes(e)) return 'high';
   if (['xhigh', 'x-high', 'extra-high', 'extra high', 'çok yüksek', 'cok yuksek'].includes(e)) return 'xhigh';
-  if (['max', 'maximum', 'maks', 'highest', 'en yüksek', 'ultra'].includes(e)) return 'max';
+  if (['max', 'maximum', 'maks', 'highest', 'en yüksek'].includes(e)) return 'max';
+  if (e === 'ultra') return 'ultra';
   return undefined;
 }
 
 function capEffort(value) {
   const effort = normalizeEffort(value);
-  return effort === 'max' || effort === 'xhigh' ? 'high' : effort;
+  return effort === 'max' || effort === 'xhigh' || effort === 'ultra' ? 'high' : effort;
 }
 
 function readParentConfiguration() {
@@ -382,20 +389,34 @@ function readParentConfiguration() {
   }
 }
 
-function inheritSubagentConfiguration(args, parent) {
-  const model = typeof args.model === 'string' && args.model.trim() ? args.model.trim() : undefined;
-  const provider = ALL_PROVIDERS.includes(args.provider)
-    ? args.provider
-    : model ? inferProvider(undefined, model) : parent.provider;
+function inheritSubagentConfiguration(args, parent, preserveFullEffort = true) {
+  const pickEffort = preserveFullEffort ? normalizeEffort : capEffort;
+  const selfOnly = args.mode === 'self';
+  const model = selfOnly
+    ? parent.model || (typeof args.model === 'string' && args.model.trim() ? args.model.trim() : undefined)
+    : typeof args.model === 'string' && args.model.trim()
+      ? args.model.trim()
+      : undefined;
+  const provider = selfOnly
+    ? parent.provider || (ALL_PROVIDERS.includes(args.provider) ? args.provider : inferProvider(undefined, model))
+    : ALL_PROVIDERS.includes(args.provider)
+      ? args.provider
+      : model
+        ? inferProvider(undefined, model)
+        : parent.provider;
   const selected = model || (provider === parent.provider ? parent.model : undefined);
-  const effort = capEffort(parent.effort) ||
-    (parent.provider === 'antigravity' ? capEffort(extractEffortFromSlug(parent.model || '')) : undefined) ||
-    capEffort(args.effort) ||
-    (provider === 'antigravity' ? capEffort(extractEffortFromSlug(selected || '')) : undefined);
+  const effort =
+    pickEffort(parent.effort) ||
+    (parent.provider === 'antigravity' ? pickEffort(extractEffortFromSlug(parent.model || '')) : undefined) ||
+    pickEffort(args.effort) ||
+    (provider === 'antigravity' ? pickEffort(extractEffortFromSlug(selected || '')) : undefined);
   return {
     ...args,
     provider,
-    model: provider === 'antigravity' ? selected?.replace(/-(xhigh|max|ultra)$/i, '-high') : selected,
+    model:
+      provider === 'antigravity' && !preserveFullEffort
+        ? selected?.replace(/-(xhigh|max|ultra)$/i, '-high')
+        : selected,
     effort,
   };
 }
@@ -584,9 +605,9 @@ function toolsWithRouting(snapshot) {
     if (tool.name !== 'run_subagent' || tierIds.length === 0) return tool;
     return Object.assign({}, tool, {
       description:
-        'Akıllı çapraz-sağlayıcı alt ajan çalıştırıcı (otomatik yönlendirme AÇIK). Kullanıcı belirli bir yapay zeka veya model belirtmediyse provider ve model alanlarını BOŞ bırak: sistem görevin zorluğuna göre tüm kurulu sağlayıcıların en güncel modellerinden (standart işlerde en üstün bir altı, zor/mimari işlerde en üst model) ve canlı kullanım limitlerinden (<%' +
+        'Akıllı çapraz-sağlayıcı alt ajan çalıştırıcı (otomatik yönlendirme AÇIK). Kullanıcı belirli bir model belirtmeden alt ajan istediğinde provider ve model alanlarını BOŞ bırak (mode="auto"): sistem görevin zorluğuna göre tüm kurulu sağlayıcıların en güncel modellerinden (standart işlerde en üstün bir altı, zor/mimari işlerde en üst model) ve canlı limitlerden (<%' +
         threshold +
-        ' kalan veya tükenmiş sağlayıcıları dışlayarak) en iyisini otomatik seçer; çalışma anında limit hatası olursa sıradaki sağlıklı sağlayıcıya otomatik geçer. Kullanıcı belirli bir model isterse doğrudan belirtebilirsin.',
+        ' kalan veya tükenmiş sağlayıcıları dışlayarak) en iyisini otomatik seçer; limit hatasında sıradaki sağlıklı sağlayıcıya geçer. Kullanıcı istemeden işi hızlandırmak için kendi kendine (otonom) alt ajan açıyorsan mode="self" kullan: yalnızca kendi aktif sağlayıcın, modelin ve tam eforunla çalışır.',
       inputSchema: Object.assign({}, tool.inputSchema, {
         properties: Object.assign({}, tool.inputSchema.properties, {
           tier: {
@@ -601,7 +622,7 @@ function toolsWithRouting(snapshot) {
   });
 }
 
-async function executeSubagent(args, routing, nativeOrchestrator) {
+async function executeSubagent(args, routing, preserveFullEffort) {
   const prompt = typeof args.prompt === 'string' ? args.prompt.trim() : '';
   if (!prompt) throw new Error('prompt alanı zorunludur.');
   const cwd = typeof args.cwd === 'string' && args.cwd.trim() ? args.cwd.trim() : process.cwd();
@@ -622,12 +643,12 @@ async function executeSubagent(args, routing, nativeOrchestrator) {
               : CLAUDE_MODELS;
 
   const resolvedModelSlug = resolveModelSlug(provider, args.model, effort, catalog);
-  const modelSlug = provider === 'antigravity' && !nativeOrchestrator
+  const modelSlug = provider === 'antigravity' && !preserveFullEffort
     ? resolvedModelSlug.replace(/-(xhigh|max|ultra)$/i, '-high')
     : resolvedModelSlug;
-  const effectiveEffort = !nativeOrchestrator && (provider === 'kimi' || provider === 'gemini')
+  const effectiveEffort = !preserveFullEffort && (provider === 'kimi' || provider === 'gemini')
     ? undefined
-    : effort || (nativeOrchestrator ? extractEffortFromSlug(modelSlug) : capEffort(extractEffortFromSlug(modelSlug)));
+    : effort || (preserveFullEffort ? extractEffortFromSlug(modelSlug) : capEffort(extractEffortFromSlug(modelSlug)));
   const modelLabel = formatModelLabel(modelSlug);
   const role =
     (typeof args.role === 'string' && args.role.trim()) ||
@@ -646,7 +667,9 @@ async function executeSubagent(args, routing, nativeOrchestrator) {
           ? 'Rerouted to ' + routing.routedTo.provider + '/' + routing.routedTo.model
           : routing.action === 'pick'
             ? 'Picked ' + routing.routedTo.provider + '/' + routing.routedTo.model
-            : 'Kept requested model',
+            : routing.action === 'self'
+              ? 'Self-delegated (' + routing.routedTo.provider + '/' + routing.routedTo.model + ')'
+              : 'Kept requested model',
       detail: truncate(routing.note, 320),
       status: 'done',
       timestamp: startedAt,
@@ -710,8 +733,11 @@ async function executeSubagent(args, routing, nativeOrchestrator) {
       modelSlug,
       '--dangerously-skip-permissions',
     ];
-    if (effectiveEffort && ['low', 'medium', 'high', 'xhigh', 'max'].includes(effectiveEffort)) {
-      cliArgs.push('--effort', effectiveEffort);
+    if (effectiveEffort) {
+      const agyEffort = effectiveEffort === 'ultra' ? 'max' : effectiveEffort;
+      if (['low', 'medium', 'high', 'xhigh', 'max'].includes(agyEffort)) {
+        cliArgs.push('--effort', agyEffort);
+      }
     }
     stdinPayload = JSON.stringify({ event: 'user', message: { content: prompt } }) + '\n';
   } else if (provider === 'codex') {
@@ -739,9 +765,9 @@ async function executeSubagent(args, routing, nativeOrchestrator) {
     if (!cmd) throw new Error('grok CLI bulunamadı.');
     cliArgs = [
       '-p', prompt, '-m', modelSlug, '--output-format',
-      nativeOrchestrator ? 'stream-json' : 'streaming-json', '--always-approve',
+      preserveFullEffort ? 'stream-json' : 'streaming-json', '--always-approve',
     ];
-    if (effectiveEffort && !nativeOrchestrator) cliArgs.push('--reasoning-effort', effectiveEffort);
+    if (effectiveEffort && !preserveFullEffort) cliArgs.push('--reasoning-effort', effectiveEffort);
   } else if (provider === 'gemini') {
     cmd = resolveBinary(['gemini']);
     if (!cmd) throw new Error('gemini CLI bulunamadı.');
@@ -758,8 +784,11 @@ async function executeSubagent(args, routing, nativeOrchestrator) {
       modelSlug,
       '--dangerously-skip-permissions',
     ];
-    if (effectiveEffort && ['low', 'medium', 'high', 'max'].includes(effectiveEffort)) {
-      cliArgs.push('--effort', effectiveEffort);
+    if (effectiveEffort) {
+      const claudeEffort = effectiveEffort === 'ultra' ? 'max' : effectiveEffort;
+      if (['low', 'medium', 'high', 'xhigh', 'max'].includes(claudeEffort)) {
+        cliArgs.push('--effort', claudeEffort);
+      }
     }
     cliArgs.push(prompt);
   }
@@ -1177,7 +1206,8 @@ input.on('line', async (line) => {
       if (name === 'run_subagent') {
         const parent = readParentConfiguration();
         const nativeOrchestrator = parent.provider === 'antigravity' && /orchestrator/i.test(parent.model || '');
-        const routingSnapshot = readRoutingSnapshot();
+        const selfMode = args.mode === 'self';
+        const routingSnapshot = selfMode ? null : readRoutingSnapshot();
         const now = Date.now();
         const catalogs = routingSnapshot ? await fetchAllCatalogSlugs() : null;
         const cooldowns = routingSnapshot ? readCooldowns(now) : {};
@@ -1186,6 +1216,7 @@ input.on('line', async (line) => {
           : null;
         const routedPicked = routed && (routed.routing.action === 'pick' || routed.routing.action === 'reroute');
         const requested = routed?.args ?? args;
+        const preserveFullEffort = nativeOrchestrator || selfMode || !routedPicked;
         const workerArgs = nativeOrchestrator
           ? requested
           : routedPicked
@@ -1196,17 +1227,34 @@ input.on('line', async (line) => {
                     ? requested.model?.replace(/-(xhigh|max|ultra)$/i, '-high')
                     : requested.model,
               })
-            : inheritSubagentConfiguration(requested, parent);
+            : inheritSubagentConfiguration(requested, parent, preserveFullEffort);
+
+        const selfRouting = selfMode
+          ? {
+              action: 'self',
+              requested: { provider: parent.provider || null, model: parent.model || null },
+              routedTo: { provider: workerArgs.provider || null, model: workerArgs.model || null },
+              tier: null,
+              note:
+                'autonomous self-delegation: used parent provider, model, and effort (' +
+                (workerArgs.provider || 'unknown') +
+                '/' +
+                (workerArgs.model || 'default') +
+                (workerArgs.effort ? ', ' + workerArgs.effort : '') +
+                ')',
+              headroom: null,
+            }
+          : null;
 
         let outcome = await executeSubagent(
           workerArgs,
-          routed?.routing ?? null,
-          nativeOrchestrator
+          selfRouting ?? routed?.routing ?? null,
+          preserveFullEffort
         );
 
         // Çalışma anı (runtime) devre kesici ve otomatik failover (Oh My OpenCode / ClawRouter deseni).
         const allowFailover = Boolean(
-          routingSnapshot && routingSnapshot.policy.runtimeFailover !== false
+          !selfMode && routingSnapshot && routingSnapshot.policy.runtimeFailover !== false
         );
         if (
           allowFailover &&
@@ -1256,7 +1304,8 @@ input.on('line', async (line) => {
           }
         }
 
-        if (routed) outcome.routing = routed.routing;
+        if (selfRouting) outcome.routing = selfRouting;
+        else if (routed) outcome.routing = routed.routing;
         if (!outcome.effort && workerArgs.effort) {
           outcome.requestedEffort = workerArgs.effort;
           outcome.effortWarning = 'Bu sağlayıcının doğrudan CLI çağrısı efor seçimini desteklemiyor.';

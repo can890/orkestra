@@ -45,6 +45,7 @@ export const subagentRoutingSettingsSchema = z.object({
   avoidParentScarceModels: z.boolean().default(true),
   autoClassifyTasks: z.boolean().default(true),
   runtimeFailover: z.boolean().default(true),
+  allowAutonomousSelfDelegation: z.boolean().default(true),
   scarceModels: z.array(z.string().trim().min(1).max(128)).max(20),
   tiers: z.array(tierSchema).max(6),
 });
@@ -59,6 +60,7 @@ export const DEFAULT_SUBAGENT_ROUTING_SETTINGS: SubagentRoutingSettings = {
   avoidParentScarceModels: true,
   autoClassifyTasks: true,
   runtimeFailover: true,
+  allowAutonomousSelfDelegation: true,
   scarceModels: ['claude-fable-*', 'claude-mythos-*'],
   tiers: [
     {

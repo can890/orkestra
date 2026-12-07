@@ -201,6 +201,7 @@ describe('orkestra-subagents bridge with limit-aware routing', () => {
       'provider',
       'model',
       'effort',
+      'mode',
       'role',
       'prompt',
       'cwd',
@@ -357,5 +358,23 @@ process.stdin.on('end', () => {
     const calls = await cliCalls();
     // 1. çağrı failed codex, 2. çağrı failover claude, 3. çağrı doğrudan claude
     expect(calls).toHaveLength(3);
+  });
+
+  it('ON: mode="self" stays strictly on parent provider, model, and exact high/xhigh effort', async () => {
+    await writeSnapshot(true, 90);
+    // Ana ebeveyn Claude iken mode="self" çapraz sağlayıcıya (Codex) gitmez, kendi sağlayıcısı ve eforunu korur.
+    const selfRun = await client.callTool('run_subagent', {
+      mode: 'self',
+      effort: 'xhigh',
+      prompt: 'Kendi kendine paralel tarama yap.',
+      role: 'Otonom Tarama',
+    });
+    expect(selfRun.isError).toBe(false);
+    expect(selfRun.json.provider).toBe('claude');
+    expect(selfRun.json.effort).toBe('xhigh');
+    expect(selfRun.json.routing).toMatchObject({ action: 'self' });
+    const calls = await cliCalls();
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.argv).toContain('xhigh');
   });
 });

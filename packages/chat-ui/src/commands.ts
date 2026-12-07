@@ -209,6 +209,17 @@ export type ChatCommands = {
   }) => SubagentPhase | undefined;
 
   /**
+   * Optional live metadata suffix (e.g. provider · model · effort) shown directly on the in-chat
+   * sub-agent row so the user immediately sees which model/effort ran even without opening the
+   * side panel.
+   */
+  resolveSubagentMeta?: (arg: {
+    toolCallId: string;
+    name: string;
+    source: SubagentSource;
+  }) => string | undefined;
+
+  /**
    * Called when the user clicks a file path in a diff header, file-op row,
    * resource-link card, or inline prose link.
    */

@@ -117,6 +117,8 @@ describe('Orkestra conductor rows contract', () => {
         onOpenSubagent,
         resolveSubagentPhase: ({ toolCallId }) =>
           toolCallId === 'call-1' ? 'completed' : undefined,
+        resolveSubagentMeta: ({ toolCallId }) =>
+          toolCallId === 'call-1' ? 'Codex · GPT-6.2 Sol · Yüksek' : undefined,
       }
     );
     await nextPaint();
@@ -133,7 +135,7 @@ describe('Orkestra conductor rows contract', () => {
       ['call-1', 'Codex — testler', 'orchestra-worker', 'İzle ›'],
       ['call-2', 'Kimi — belgeler', 'orchestra-worker', 'İzle ›'],
     ]);
-    expect(host.textContent).toContain('Orkestra işçisi · Tamamlandı');
+    expect(host.textContent).toContain('Orkestra işçisi · Tamamlandı · Codex · GPT-6.2 Sol · Yüksek');
     expect(host.textContent).toContain('Orkestra işçisi · Çalışıyor');
     expect(host.textContent).toContain('İşçileri bekle');
     expect(host.textContent).not.toContain('mcp.orkestra');

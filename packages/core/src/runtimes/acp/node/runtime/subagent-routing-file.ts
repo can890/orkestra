@@ -20,6 +20,7 @@ export function resolveSubagentCooldownsFile(env: NodeJS.ProcessEnv = process.en
 export type SubagentRoutingSnapshotMeta = {
   enabled: boolean;
   thresholdPercent: number;
+  allowAutonomousSelfDelegation: boolean;
 };
 
 let cachedSnapshotMeta: { path: string; mtimeMs: number; meta: SubagentRoutingSnapshotMeta } | null =
@@ -27,7 +28,7 @@ let cachedSnapshotMeta: { path: string; mtimeMs: number; meta: SubagentRoutingSn
 
 /**
  * Akıllı alt ajan yönlendirme anlık görüntüsünün diskte mevcut ve etkin olup olmadığını
- * (ve eşik yüzdesini) mtime önbelleğiyle hızlıca okur.
+ * (ve eşik yüzdesini / otonom öz-alt ajan iznini) mtime önbelleğiyle hızlıca okur.
  */
 export function readSubagentRoutingSnapshotMeta(
   env: NodeJS.ProcessEnv = process.env
@@ -39,13 +40,13 @@ export function readSubagentRoutingSnapshotMeta(
     !env.ORKESTRA_SUBAGENTS_ROUTING_FILE?.trim() &&
     !env.ORKESTRA_SUBAGENTS_DIR?.trim()
   ) {
-    return { enabled: false, thresholdPercent: 3 };
+    return { enabled: false, thresholdPercent: 3, allowAutonomousSelfDelegation: true };
   }
   try {
     const filePath = resolveSubagentRoutingFile(env);
     if (!existsSync(filePath)) {
       cachedSnapshotMeta = null;
-      return { enabled: false, thresholdPercent: 3 };
+      return { enabled: false, thresholdPercent: 3, allowAutonomousSelfDelegation: true };
     }
     const stat = statSync(filePath);
     if (
@@ -58,7 +59,11 @@ export function readSubagentRoutingSnapshotMeta(
     const parsed = JSON.parse(readFileSync(filePath, 'utf8')) as {
       version?: unknown;
       enabled?: unknown;
-      policy?: { tiers?: unknown; thresholdPercent?: unknown };
+      policy?: {
+        tiers?: unknown;
+        thresholdPercent?: unknown;
+        allowAutonomousSelfDelegation?: unknown;
+      };
     };
     const enabled =
       parsed?.version === 1 && parsed?.enabled === true && Array.isArray(parsed?.policy?.tiers);
@@ -67,11 +72,12 @@ export function readSubagentRoutingSnapshotMeta(
       Number.isFinite(parsed.policy.thresholdPercent)
         ? parsed.policy.thresholdPercent
         : 3;
-    const meta = { enabled, thresholdPercent };
+    const allowAutonomousSelfDelegation = parsed?.policy?.allowAutonomousSelfDelegation !== false;
+    const meta = { enabled, thresholdPercent, allowAutonomousSelfDelegation };
     cachedSnapshotMeta = { path: filePath, mtimeMs: stat.mtimeMs, meta };
     return meta;
   } catch {
-    return { enabled: false, thresholdPercent: 3 };
+    return { enabled: false, thresholdPercent: 3, allowAutonomousSelfDelegation: true };
   }
 }
 

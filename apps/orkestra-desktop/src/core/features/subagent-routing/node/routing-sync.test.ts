@@ -112,6 +112,7 @@ describe('SubagentRoutingSync', () => {
     expect(DEFAULT_SUBAGENT_ROUTING_SETTINGS.thresholdPercent).toBe(3);
     expect(DEFAULT_SUBAGENT_ROUTING_SETTINGS.autoClassifyTasks).toBe(true);
     expect(DEFAULT_SUBAGENT_ROUTING_SETTINGS.runtimeFailover).toBe(true);
+    expect(DEFAULT_SUBAGENT_ROUTING_SETTINGS.allowAutonomousSelfDelegation).toBe(true);
     expect(DEFAULT_SUBAGENT_ROUTING_SETTINGS.avoidParentScarceModels).toBe(true);
     const allModels = DEFAULT_SUBAGENT_ROUTING_SETTINGS.tiers.flatMap((t) =>
       t.candidates.map((c) => c.model)

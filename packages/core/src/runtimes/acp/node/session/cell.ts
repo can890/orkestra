@@ -1010,6 +1010,7 @@ export class SessionCell {
     const nativePolicy = nativeSubagentInstructions(this.deps.providerId, this.config, prompt.text, {
       smartRoutingEnabled: routingMeta.enabled,
       thresholdPercent: routingMeta.thresholdPercent,
+      allowAutonomousSelfDelegation: routingMeta.allowAutonomousSelfDelegation,
     });
     const liveProgressPolicy = antigravityLiveProgressInstructions(
       this.deps.providerId,

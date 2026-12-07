@@ -77,6 +77,7 @@ export function toRoutingPolicy(settings: SubagentRoutingSettings): SubagentRout
     avoidParentScarceModels: settings.avoidParentScarceModels,
     autoClassifyTasks: settings.autoClassifyTasks,
     runtimeFailover: settings.runtimeFailover,
+    allowAutonomousSelfDelegation: settings.allowAutonomousSelfDelegation,
     scarceModels: settings.scarceModels,
     tiers: settings.tiers.map((tier) => ({
       id: tier.id,

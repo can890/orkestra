@@ -77,8 +77,17 @@ export function SubagentHeader(props: {
       : undefined;
     return live ?? props.item.phase;
   };
+  const meta = (): string | undefined => {
+    const toolCallId = props.item.toolCallId;
+    if (!toolCallId) return undefined;
+    return commands().resolveSubagentMeta?.({ toolCallId, name: props.item.name, source: source() });
+  };
   const kindLabel = () => (source() === 'orchestra-worker' ? 'Orkestra işçisi' : 'Alt ajan');
-  const label = () => `${kindLabel()} · ${PHASE_LABELS[phase()]}`;
+  const label = () => {
+    const base = `${kindLabel()} · ${PHASE_LABELS[phase()]}`;
+    const detail = meta();
+    return detail ? `${base} · ${detail}` : base;
+  };
   const name = () => (props.item.background ? `${props.item.name} (arka plan)` : props.item.name);
   const canOpen = () => Boolean(props.item.toolCallId && commands().onOpenSubagent);
 

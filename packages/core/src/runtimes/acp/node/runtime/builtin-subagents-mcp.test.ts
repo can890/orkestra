@@ -20,7 +20,7 @@ it.skipIf(process.platform === 'win32')(
     const cli = `#!/usr/bin/env node
 const args = process.argv.slice(2);
 if (args[0] === 'models') {
-  console.log('gemini-4-neon-medium\\tGemini Neon Medium\\ngemini-4-carbon-high\\tGemini Carbon High');
+  console.log('gemini-4-neon-medium\\tGemini Neon Medium\\ngemini-4-neon-xhigh\\tGemini Neon XHigh\\ngemini-4-carbon-xhigh\\tGemini Carbon XHigh\\ngemini-4-carbon-high\\tGemini Carbon High');
 } else {
   console.log(JSON.stringify({ event: 'result', result: { status: 'SUCCESS', response: args.join('\\n') } }));
 }
@@ -67,10 +67,10 @@ if (args[0] === 'models') {
       expect(medium).toMatchObject({ modelSlug: 'gemini-4-neon-medium', effort: 'medium' });
       expect(medium.response).toContain('--effort\nmedium');
 
-      configuration.update({ model: 'gemini-4-carbon-xhigh', effort: 'ultra' });
-      const high = await run(2);
-      expect(high).toMatchObject({ modelSlug: 'gemini-4-carbon-high', effort: 'high' });
-      expect(high.response).toContain('--effort\nhigh');
+      configuration.update({ model: 'gemini-4-neon-xhigh', effort: 'xhigh' });
+      const xhigh = await run(2);
+      expect(xhigh).toMatchObject({ modelSlug: 'gemini-4-neon-xhigh', effort: 'xhigh' });
+      expect(xhigh.response).toContain('--effort\nxhigh');
 
       configuration.update({ model: 'gemini-pro-orchestrator-neon', effort: 'ultra' });
       const native = await run(3, {

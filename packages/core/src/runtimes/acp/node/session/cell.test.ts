@@ -89,7 +89,7 @@ describe('SessionCell prompts', () => {
         {
           type: 'text',
           text: expect.stringMatching(
-            /<orkestra_context>[\s\S]+Existing hidden context[\s\S]+claude-opus-example[\s\S]+reasoning effort high[\s\S]+Claude Code Agent[\s\S]+<\/orkestra_context>/
+            /<orkestra_context>[\s\S]+Existing hidden context[\s\S]+claude-opus-example[\s\S]+reasoning effort max[\s\S]+Claude Code Agent[\s\S]+<\/orkestra_context>/
           ),
         },
       ],

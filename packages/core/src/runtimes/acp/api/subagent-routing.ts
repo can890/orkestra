@@ -75,6 +75,8 @@ export type SubagentRoutingPolicy = {
   autoClassifyTasks?: boolean;
   /** Çalışma anında 429/limit/oturum hatasında sıradaki sağlıklı adaya otomatik geçiş. */
   runtimeFailover?: boolean;
+  /** Kullanıcı istemeden gerçekten hız/verimlilik kazandıracaksa ana ajanın yalnız kendi model ve eforuyla otonom alt ajan açmasına izin ver. */
+  allowAutonomousSelfDelegation?: boolean;
   tiers: RoutingTier[];
 };
 

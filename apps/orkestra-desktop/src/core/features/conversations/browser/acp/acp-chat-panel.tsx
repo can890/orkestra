@@ -183,7 +183,12 @@ import {
   uploadDroppedFile,
 } from './acp-dropped-file';
 import { AcpSideChatDrawer } from './acp-side-chat-drawer';
-import { AcpSubagentsTogglePill } from './acp-subagents-panel';
+import {
+  AcpSubagentsTogglePill,
+  formatEffortLabel,
+  formatModelLabel,
+  providerLabel as formatSubagentProviderLabel,
+} from './acp-subagents-panel';
 import { localizeAgentLabel } from './agent-labels-tr';
 import {
   withArtifactOutputContext,
@@ -3276,11 +3281,24 @@ export const AcpChatPanel = observer(function AcpChatPanel() {
     setViewer({ items, initialIndex });
   }, []);
 
+  const liveSubagents = store ? store.agents : [];
+  const liveSubagentsKey = liveSubagents
+    .map(
+      (agent) =>
+        `${agent.toolCallId}:${agent.status}:${agent.provider ?? ''}:${agent.model ?? ''}:${agent.effort ?? ''}`
+    )
+    .join('|');
+  const activeParentModel = store?.model ?? undefined;
+  const activeParentEffort = store?.effort ?? undefined;
+
   const transcriptCommands = useMemo<ChatCommands>(() => {
     const fileCommands = store
       ? createTranscriptFileCommands({ projectId: store.projectId, taskId: store.taskId })
       : null;
-    const subagentCommands: Pick<ChatCommands, 'onOpenSubagent' | 'resolveSubagentPhase'> = {
+    const subagentCommands: Pick<
+      ChatCommands,
+      'onOpenSubagent' | 'resolveSubagentPhase' | 'resolveSubagentMeta'
+    > = {
       onOpenSubagent: (arg) => {
         if (!store) return;
         if (isBoardCompact) {
@@ -3293,6 +3311,47 @@ export const AcpChatPanel = observer(function AcpChatPanel() {
       },
       resolveSubagentPhase: (arg) =>
         arg.source === 'orchestra-worker' ? orchestraLinks.phaseFor(arg.toolCallId) : undefined,
+      resolveSubagentMeta: (arg) => {
+        if (arg.source === 'orchestra-worker') {
+          const worker = orchestraLinks.workerFor(arg.toolCallId);
+          if (!worker) return undefined;
+          const parts = [
+            worker.providerId ? formatSubagentProviderLabel(worker.providerId) : null,
+            worker.model ? formatModelLabel(worker.model) : null,
+            worker.effort ? formatEffortLabel(worker.effort) : null,
+          ].filter(Boolean);
+          return parts.length > 0 ? parts.join(' · ') : undefined;
+        }
+        const matched = liveSubagents.find(
+          (candidate) =>
+            candidate.toolCallId === arg.toolCallId ||
+            (candidate.agentId && candidate.agentId === arg.toolCallId)
+        );
+        const effProvider = matched?.provider ?? providerId;
+        const rawModel = matched?.model ?? activeParentModel;
+        const slugEffortMatch = rawModel?.match(/-(low|medium|high|xhigh|max|ultra)$/i);
+        const effEffort = matched?.effort ?? activeParentEffort ?? slugEffortMatch?.[1];
+        const cleanModel =
+          rawModel && slugEffortMatch
+            ? rawModel
+                .replace(/-(low|medium|high|xhigh|max|ultra)$/i, '')
+                .split('-')
+                .map((part) =>
+                  /^gpt$/i.test(part)
+                    ? 'GPT'
+                    : /^\d+(\.\d+)?$/.test(part)
+                      ? part
+                      : part.charAt(0).toUpperCase() + part.slice(1)
+                )
+                .join(' ')
+            : rawModel;
+        const parts = [
+          effProvider ? formatSubagentProviderLabel(effProvider) : null,
+          cleanModel ? formatModelLabel(cleanModel) : null,
+          effEffort ? formatEffortLabel(effEffort) : null,
+        ].filter(Boolean);
+        return parts.length > 0 ? parts.join(' · ') : undefined;
+      },
     };
     const artifactResolver = store
       ? createTranscriptArtifactResolver({ projectId: store.projectId, taskId: store.taskId })
@@ -3594,20 +3653,21 @@ export const AcpChatPanel = observer(function AcpChatPanel() {
         }
       },
     };
-    // orchestraLinks.key refreshes sub-agent rows when worker phases change.
+    // orchestraLinks.key and liveSubagentsKey refresh sub-agent rows when worker phases or routed models change.
     // oxlint-disable-next-line react/exhaustive-deps
   }, [
     store,
     handleViewerOpen,
     orchestraLinks.key,
+    liveSubagentsKey,
+    activeParentModel,
+    activeParentEffort,
     providerId,
     host,
     isBoardCompact,
     openBoardMiniWatch,
     miniTerminalController,
   ]);
-
-  const liveSubagents = store ? store.agents : [];
 
   if (!store) return null;
 
