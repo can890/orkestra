@@ -140,7 +140,12 @@ export class SpokenRepliesStore {
   }
 
   /** Tur tamamlandığında çağrılır; konuşma için otomatik okuma açıksa yanıtı okur. */
-  speakTurn(conversationId: string, turnId: string, markdown: string, options?: SpeakOptions): void {
+  speakTurn(
+    conversationId: string,
+    turnId: string,
+    markdown: string,
+    options?: SpeakOptions
+  ): void {
     if (!this.isEnabled(conversationId)) return;
     if (this.spokenTurns.get(conversationId) === turnId) return;
     this.spokenTurns.set(conversationId, turnId);
@@ -242,10 +247,7 @@ export class SpokenRepliesStore {
     }
   }
 
-  private requestChunk(
-    session: ActiveSession,
-    index: number
-  ): Promise<Result<Blob, VoiceError>> {
+  private requestChunk(session: ActiveSession, index: number): Promise<Result<Blob, VoiceError>> {
     const existing = session.prefetched.get(index);
     if (existing) return existing;
     const text = session.chunks[index]!;

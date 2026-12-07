@@ -290,19 +290,23 @@ it('adds an inline image mention only when the draft already had text at attachm
   const store = new AcpChatStore('startup-diagnostic', 'project-1', 'task-1');
   fixture.store = store;
   const firstUpload = deferred<void>();
-  const upload = vi.spyOn(store, 'uploadAttachment').mockImplementation(async ({ name = 'image.png' }) => {
-    if (name === 'first.png') await firstUpload.promise;
-    return { id: name, name, mimeType: 'image/png', pathStyle: 'posix', targetPath: '/' + name };
-  });
+  const upload = vi
+    .spyOn(store, 'uploadAttachment')
+    .mockImplementation(async ({ name = 'image.png' }) => {
+      if (name === 'first.png') await firstUpload.promise;
+      return { id: name, name, mimeType: 'image/png', pathStyle: 'posix', targetPath: '/' + name };
+    });
   const parent = document.createElement('div');
   document.body.append(parent);
   const root = createRoot(parent);
   try {
-    await act(async () => root.render(
-      <QueryClientProvider client={new QueryClient()}>
-        <AcpChatPanel />
-      </QueryClientProvider>
-    ));
+    await act(async () =>
+      root.render(
+        <QueryClientProvider client={new QueryClient()}>
+          <AcpChatPanel />
+        </QueryClientProvider>
+      )
+    );
     const input = parent.querySelector<HTMLInputElement>('input[type="file"]')!;
     const editor = parent.querySelector<HTMLElement>('[data-testid="prompt-editor"]')!;
     const addImage = async (name: string) => {

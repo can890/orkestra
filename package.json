@@ -13,6 +13,7 @@
     "affected": "nx affected -t lint typecheck test",
     "check": "node tooling/scripts/check.mjs",
     "doctor": "pnpm --dir apps/orkestra-desktop run doctor",
+    "setup:voice": "node tooling/scripts/setup-voice-tts.mjs",
     "prune:boundary-allowlists": "node tooling/oxlint/scripts/prune-boundary-allowlists.mjs",
     "graph": "nx graph"
   },

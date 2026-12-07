@@ -128,7 +128,9 @@ describe('VoiceSettingsPage — sade ses ayarları ve tüm hız/ses/mod seçenek
     allButtons()
       .find((b) => b.textContent?.includes('Kerem'))!
       .click();
-    await vi.waitFor(() => expect(setPreferencesSpy).toHaveBeenCalledWith({ localTtsVoice: 'male_2' }));
+    await vi.waitFor(() =>
+      expect(setPreferencesSpy).toHaveBeenCalledWith({ localTtsVoice: 'male_2' })
+    );
 
     allButtons()
       .find((b) => b.textContent?.includes('Şaşkın'))!

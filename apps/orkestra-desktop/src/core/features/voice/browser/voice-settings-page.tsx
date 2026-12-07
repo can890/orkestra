@@ -60,7 +60,8 @@ const VOICES_QUERY_KEY = ['voice', 'voices'] as const;
 const API_KEYS_URL = 'https://elevenlabs.io/app/settings/api-keys';
 const GROQ_API_KEYS_URL = 'https://console.groq.com/keys';
 const PREVIEW_ID_PREFIX = '__voice-settings-preview__';
-const PREVIEW_TEXT = 'Merhaba, ben Sovra. Son özeti seçtiğin ses, mod ve hızla bu şekilde okuyacağım.';
+const PREVIEW_TEXT =
+  'Merhaba, ben Sovra. Son özeti seçtiğin ses, mod ve hızla bu şekilde okuyacağım.';
 
 const STT_PROVIDER_OPTIONS: ReadonlyArray<{ value: SttProvider; label: string }> = [
   { value: 'auto', label: 'Otomatik (Yerel → Groq/OpenAI → ElevenLabs)' },
@@ -127,6 +128,12 @@ function resolveTtsProviderBadge(
   effectiveProvider: EffectiveTtsProvider,
   localTts: LocalTtsStatus | undefined
 ): { tone: 'success' | 'info' | 'warning'; label: string } {
+  if (localTts?.installing) {
+    return {
+      tone: 'info',
+      label: localTts.installProgress ?? 'Yerel Türkçe ses paketi kuruluyor…',
+    };
+  }
   if (effectiveProvider === 'local-pocket') {
     return {
       tone: 'success',
@@ -148,7 +155,11 @@ export const VoiceSettingsPage = observer(function VoiceSettingsPage() {
   const spoken = getSpokenRepliesStore();
   const [advancedOpen, setAdvancedOpen] = useState(false);
 
-  const status = useQuery({ queryKey: STATUS_QUERY_KEY, queryFn: fetchStatus });
+  const status = useQuery({
+    queryKey: STATUS_QUERY_KEY,
+    queryFn: fetchStatus,
+    refetchInterval: (query) => (query.state.data?.localTts?.installing ? 3_000 : false),
+  });
   const hasApiKey = status.data?.hasApiKey ?? false;
   const hasOpenAiSttApiKey = status.data?.hasOpenAiSttApiKey ?? false;
   const localStt = status.data?.localStt;
@@ -160,7 +171,8 @@ export const VoiceSettingsPage = observer(function VoiceSettingsPage() {
   const activeVoiceId = preferences.localTtsVoice ?? DEFAULT_LOCAL_TTS_VOICE_ID;
   const activeEmotion: TtsEmotion = preferences.localTtsEmotion ?? DEFAULT_LOCAL_TTS_EMOTION;
   const activeRate = preferences.ttsPlaybackRate ?? 1;
-  const usingPocket = effectiveTtsProvider !== 'elevenlabs' && preferences.ttsProvider !== 'elevenlabs';
+  const usingPocket =
+    effectiveTtsProvider !== 'elevenlabs' && preferences.ttsProvider !== 'elevenlabs';
 
   const voices = useQuery({
     queryKey: VOICES_QUERY_KEY,
@@ -251,9 +263,7 @@ export const VoiceSettingsPage = observer(function VoiceSettingsPage() {
   );
 
   const playPreview = (opts?: { voiceId?: string; emotion?: TtsEmotion; rate?: number }) => {
-    const chosenVoice = usingPocket
-      ? (opts?.voiceId ?? activeVoiceId)
-      : preferences.ttsVoiceId;
+    const chosenVoice = usingPocket ? (opts?.voiceId ?? activeVoiceId) : preferences.ttsVoiceId;
     const chosenEmotion = opts?.emotion ?? activeEmotion;
     const chosenRate = opts?.rate ?? activeRate;
     const previewKey = `${PREVIEW_ID_PREFIX}:${chosenVoice}`;
@@ -315,15 +325,17 @@ export const VoiceSettingsPage = observer(function VoiceSettingsPage() {
                   type="button"
                   variant="primary"
                   size="sm"
-                  disabled={installLocalTtsMutation.isPending}
+                  disabled={installLocalTtsMutation.isPending || Boolean(localTts?.installing)}
                   onClick={() => installLocalTtsMutation.mutate()}
                 >
-                  {installLocalTtsMutation.isPending ? (
+                  {installLocalTtsMutation.isPending || localTts?.installing ? (
                     <LoaderCircle className="size-3.5 animate-spin" />
                   ) : (
                     <Download className="size-3.5" />
                   )}
-                  {installLocalTtsMutation.isPending ? 'Kuruluyor…' : 'Yerel Sesi Kur'}
+                  {installLocalTtsMutation.isPending || localTts?.installing
+                    ? 'Kuruluyor…'
+                    : 'Yerel Sesi Kur'}
                 </Button>
               ) : (
                 <Button
@@ -493,9 +505,7 @@ export const VoiceSettingsPage = observer(function VoiceSettingsPage() {
               aria-label="Yeni özet bitince otomatik seslendir"
               checked={preferences.autoSpeakReplies ?? false}
               disabled={status.isLoading}
-              onCheckedChange={(checked) =>
-                savePreferences.mutate({ autoSpeakReplies: checked })
-              }
+              onCheckedChange={(checked) => savePreferences.mutate({ autoSpeakReplies: checked })}
             />
           }
         />
@@ -678,8 +688,9 @@ export const VoiceSettingsPage = observer(function VoiceSettingsPage() {
                         >
                           <Select.Trigger className="w-[183px] shrink-0">
                             <Select.Value>
-                              {voiceOptions.find((voice) => voice.voiceId === preferences.ttsVoiceId)
-                                ?.name ?? preferences.ttsVoiceId}
+                              {voiceOptions.find(
+                                (voice) => voice.voiceId === preferences.ttsVoiceId
+                              )?.name ?? preferences.ttsVoiceId}
                             </Select.Value>
                           </Select.Trigger>
                           <Select.Content align="end" className="max-h-80">

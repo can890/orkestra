@@ -83,6 +83,8 @@ export const localTtsStatusSchema = z.object({
   modelPath: z.string().optional(),
   voices: z.array(z.string()),
   emotions: z.array(ttsEmotionSchema),
+  installing: z.boolean().optional(),
+  installProgress: z.string().optional(),
   reason: z.string().optional(),
 });
 export type LocalTtsStatus = z.infer<typeof localTtsStatusSchema>;

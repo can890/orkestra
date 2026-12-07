@@ -107,8 +107,24 @@ function runElectronRebuild(onlyModules: string[]) {
 // postinstall handling anymore.
 const disableNativeDb = process.env.ORKESTRA_DISABLE_NATIVE_DB === '1';
 
-if (disableNativeDb) {
-  process.exit(0);
+if (!disableNativeDb) {
+  runElectronRebuild(['better-sqlite3']);
 }
 
-runElectronRebuild(['better-sqlite3']);
+// Yerel Türkçe ses özet paketini (Pocket TTS Türkçe) kurulum sırasında otomatik hazırla.
+// Çevrimdışı ortamlarda kurulumu kilitlememesi için --soft modunda çalışır; ilk açılışta
+// uygulama eksikse arka planda tekrar tamamlar.
+const voiceSetupScript = path.resolve(
+  appRoot,
+  '..',
+  '..',
+  'tooling',
+  'scripts',
+  'setup-voice-tts.mjs'
+);
+if (process.env.ORKESTRA_SKIP_VOICE_TTS !== '1' && existsSync(voiceSetupScript)) {
+  spawnSync(process.execPath, [voiceSetupScript, '--soft'], {
+    stdio: 'inherit',
+    cwd: appRoot,
+  });
+}

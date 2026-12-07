@@ -92,8 +92,9 @@ describe('splitSpeechChunks', () => {
   });
 
   it('Türkçe kısaltmalarda cümleyi yanlış yerden bölmez', () => {
-    const text =
-      'Bu işlem örn. dosya okuma ve sn. bazlı ölçüm vb. adımları içerir. '.repeat(5).trim();
+    const text = 'Bu işlem örn. dosya okuma ve sn. bazlı ölçüm vb. adımları içerir. '
+      .repeat(5)
+      .trim();
     const chunks = splitSpeechChunks(text);
     expect(chunks.every((chunk) => !chunk.endsWith('örn.'))).toBe(true);
     expect(chunks.every((chunk) => !chunk.endsWith('vb.'))).toBe(true);

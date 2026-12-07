@@ -81,7 +81,8 @@ function useVoiceSummaryController(source: SpokenRepliesSource) {
   const activeVoiceId = preferences.localTtsVoice || DEFAULT_LOCAL_TTS_VOICE_ID;
   const activeEmotion: TtsEmotion = preferences.localTtsEmotion || DEFAULT_LOCAL_TTS_EMOTION;
   const activeRate = preferences.ttsPlaybackRate ?? 1;
-  const autoEnabled = Boolean(preferences.autoSpeakReplies) || spoken.isEnabled(source.conversationId);
+  const autoEnabled =
+    Boolean(preferences.autoSpeakReplies) || spoken.isEnabled(source.conversationId);
 
   const { conversationId } = source;
   const summary = readLatestSummary(source);
@@ -167,9 +168,7 @@ export const SpokenRepliesControl = observer(function SpokenRepliesControl({
           const text = finalAssistantText(turn);
           if (turn && text) {
             const voiceId =
-              ctrl.effectiveTts === 'elevenlabs'
-                ? ctrl.preferences.ttsVoiceId
-                : ctrl.activeVoiceId;
+              ctrl.effectiveTts === 'elevenlabs' ? ctrl.preferences.ttsVoiceId : ctrl.activeVoiceId;
             if (!spoken.isEnabled(conversationId)) {
               // Küresel otomatik okuma tercihi açıksa doğrudan speak ile oku (aynı turu tekrarlamadan).
               spoken.markTurnSeen(conversationId, turn.id);

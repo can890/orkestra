@@ -46,11 +46,7 @@ export type LocalTtsPort = {
     customPythonPath?: string;
     signal?: AbortSignal;
   }): Promise<Result<LocalTtsAudio, VoiceError>>;
-  test(options?: {
-    voice?: string;
-    emotion?: TtsEmotion;
-    customPythonPath?: string;
-  }): Promise<
+  test(options?: { voice?: string; emotion?: TtsEmotion; customPythonPath?: string }): Promise<
     Result<
       {
         engine: 'pocket-tts-turkish';
@@ -62,6 +58,7 @@ export type LocalTtsPort = {
     >
   >;
   install(): Promise<Result<LocalTtsStatus, VoiceError>>;
+  ensureInstalledInBackground?(): void;
   dispose(): void;
 };
 
@@ -330,8 +327,31 @@ export class LocalTtsRunner implements LocalTtsPort {
   private queue: Promise<void> = Promise.resolve();
   private idleTimer: ReturnType<typeof setTimeout> | null = null;
   private audioCache = new Map<string, LocalTtsAudio>();
+  private installPromise: Promise<Result<LocalTtsStatus, VoiceError>> | null = null;
+  private installProgress: string | null = null;
+  private autoInstallAttempted = false;
 
   constructor(private readonly options: LocalTtsRunnerOptions = {}) {}
+
+  private managedBaseDir(): string {
+    return this.options.userDataDir
+      ? join(this.options.userDataDir, 'pocket-tts')
+      : join(homedir(), '.local', 'share', 'orkestra', 'pocket-tts');
+  }
+
+  /**
+   * Uygulama ilk kez açıldığında gömülü Türkçe ses ortamı ve model dosyası henüz yoksa
+   * kullanıcıyı bekletmeden arka planda tek seferlik otomatik kurulum başlatır.
+   */
+  ensureInstalledInBackground(): void {
+    if (this.autoInstallAttempted) return;
+    if (process.env.CI === 'true' || process.env.ORKESTRA_SKIP_VOICE_TTS === '1') return;
+    this.autoInstallAttempted = true;
+    void this.detect({ forceRefresh: true }).then((status) => {
+      if (status.available && status.modelPath) return;
+      void this.install();
+    });
+  }
 
   async detect(opts?: {
     customPythonPath?: string;
@@ -372,6 +392,12 @@ export class LocalTtsRunner implements LocalTtsPort {
           ...(modelDir ? { modelPath: modelDir } : {}),
           voices,
           emotions: [...DEFAULT_EMOTIONS],
+          ...(this.installPromise
+            ? {
+                installing: true,
+                installProgress: this.installProgress ?? 'Türkçe ses modeli indiriliyor…',
+              }
+            : {}),
         };
         this.cachedDetect = { key: customKey, expiresAt: now + DETECT_CACHE_TTL_MS, status };
         return status;
@@ -383,8 +409,16 @@ export class LocalTtsRunner implements LocalTtsPort {
       ...(modelDir ? { modelPath: modelDir } : {}),
       voices: [...DEFAULT_VOICES],
       emotions: [...DEFAULT_EMOTIONS],
-      reason:
-        'Gömülü Pocket TTS Türkçe motoru henüz kurulmamış. Ses ayarlarından tek tıkla kurabilirsiniz.',
+      ...(this.installPromise
+        ? {
+            installing: true,
+            installProgress: this.installProgress ?? 'Yerel Türkçe ses paketi kuruluyor…',
+            reason: this.installProgress ?? 'Yerel Türkçe ses paketi arka planda kuruluyor…',
+          }
+        : {
+            reason:
+              'Gömülü Pocket TTS Türkçe motoru henüz kurulmamış. Ayarlar > Ses bölümünden tek tıkla kurabilirsiniz.',
+          }),
     };
     this.cachedDetect = { key: customKey, expiresAt: now + DETECT_CACHE_TTL_MS, status };
     return status;
@@ -536,7 +570,11 @@ export class LocalTtsRunner implements LocalTtsPort {
       return err({ type: 'invalid_input', message: 'Okunacak metin boş.' });
     }
 
-    const status = await this.detect({ customPythonPath: input.customPythonPath });
+    let status = await this.detect({ customPythonPath: input.customPythonPath });
+    if ((!status.available || !status.pythonPath) && this.installPromise) {
+      await this.installPromise;
+      status = await this.detect({ customPythonPath: input.customPythonPath, forceRefresh: true });
+    }
     if (!status.available || !status.pythonPath) {
       return err({
         type: 'local_tts_unavailable',
@@ -645,11 +683,7 @@ export class LocalTtsRunner implements LocalTtsPort {
     });
   }
 
-  async test(opts?: {
-    voice?: string;
-    emotion?: TtsEmotion;
-    customPythonPath?: string;
-  }): Promise<
+  async test(opts?: { voice?: string; emotion?: TtsEmotion; customPythonPath?: string }): Promise<
     Result<
       {
         engine: 'pocket-tts-turkish';
@@ -689,31 +723,77 @@ export class LocalTtsRunner implements LocalTtsPort {
   }
 
   async install(): Promise<Result<LocalTtsStatus, VoiceError>> {
-    const baseDir = this.options.userDataDir
-      ? join(this.options.userDataDir, 'pocket-tts')
-      : join(homedir(), '.local', 'share', 'orkestra', 'pocket-tts');
+    if (this.installPromise) return this.installPromise;
+    const run = this.performInstall().finally(() => {
+      if (this.installPromise === run) {
+        this.installPromise = null;
+        this.installProgress = null;
+        this.cachedDetect = null;
+      }
+    });
+    this.installPromise = run;
+    return run;
+  }
+
+  private async ensureUvBinary(baseDir: string, enrichedPath: string): Promise<string | null> {
+    const existing = await findBinaryInPath('uv', enrichedPath);
+    if (existing) return existing;
+    const localBinDir = join(baseDir, 'bin');
+    const localUv = join(localBinDir, process.platform === 'win32' ? 'uv.exe' : 'uv');
+    if (await isExecutable(localUv)) return localUv;
+    if (process.platform === 'win32') return null;
+
+    this.installProgress = 'Python paket yöneticisi indiriliyor…';
+    this.cachedDetect = null;
+    await mkdir(localBinDir, { recursive: true });
+    await execFileAsync('/bin/sh', ['-c', 'curl -LsSf https://astral.sh/uv/install.sh | sh'], {
+      timeout: 120_000,
+      env: {
+        ...process.env,
+        PATH: enrichedPath,
+        UV_INSTALL_DIR: localBinDir,
+        UV_NO_MODIFY_PATH: '1',
+      },
+    });
+    return (await isExecutable(localUv)) ? localUv : null;
+  }
+
+  private async performInstall(): Promise<Result<LocalTtsStatus, VoiceError>> {
+    const baseDir = this.managedBaseDir();
     const venvDir = join(baseDir, 'venv');
-    const venvPython = join(venvDir, 'bin', 'python');
-    const enrichedPath = buildEnrichedPath();
-    const uvBin = await findBinaryInPath('uv', enrichedPath);
+    const modelDir = join(baseDir, 'model');
+    const venvPython = join(
+      venvDir,
+      process.platform === 'win32' ? 'Scripts' : 'bin',
+      process.platform === 'win32' ? 'python.exe' : 'python'
+    );
+    const enrichedPath = buildEnrichedPath(join(baseDir, 'bin'));
 
     try {
       await mkdir(baseDir, { recursive: true });
+      const uvBin = await this.ensureUvBinary(baseDir, enrichedPath).catch(() => null);
+
       if (uvBin) {
         if (!(await isExecutable(venvPython))) {
+          this.installProgress = 'Türkçe ses ortamı hazırlanıyor (Python 3.12)…';
+          this.cachedDetect = null;
           await execFileAsync(uvBin, ['venv', '--python', '3.12', venvDir], {
-            timeout: 120_000,
+            timeout: 180_000,
             env: { ...process.env, PATH: enrichedPath },
           });
         }
-        await execFileAsync(
-          uvBin,
-          ['pip', 'install', '--python', venvPython, 'pocket-tts-turkish', 'lameenc'],
-          {
-            timeout: 300_000,
-            env: { ...process.env, PATH: enrichedPath },
-          }
-        );
+        if (!(await probePocketTtsPython(venvPython))) {
+          this.installProgress = 'Pocket TTS Türkçe paketleri indiriliyor…';
+          this.cachedDetect = null;
+          await execFileAsync(
+            uvBin,
+            ['pip', 'install', '--python', venvPython, 'pocket-tts-turkish', 'lameenc'],
+            {
+              timeout: 360_000,
+              env: { ...process.env, PATH: enrichedPath },
+            }
+          );
+        }
       } else {
         const pyBin =
           (await findBinaryInPath('python3.12', enrichedPath)) ??
@@ -725,21 +805,57 @@ export class LocalTtsRunner implements LocalTtsPort {
           });
         }
         if (!(await isExecutable(venvPython))) {
+          this.installProgress = 'Türkçe ses ortamı hazırlanıyor…';
+          this.cachedDetect = null;
           await execFileAsync(pyBin, ['-m', 'venv', venvDir], {
-            timeout: 120_000,
+            timeout: 180_000,
             env: { ...process.env, PATH: enrichedPath },
           });
         }
-        await execFileAsync(
-          venvPython,
-          ['-m', 'pip', 'install', '--upgrade', 'pocket-tts-turkish', 'lameenc'],
-          {
-            timeout: 300_000,
-            env: { ...process.env, PATH: enrichedPath },
-          }
-        );
+        if (!(await probePocketTtsPython(venvPython))) {
+          this.installProgress = 'Pocket TTS Türkçe paketleri indiriliyor…';
+          this.cachedDetect = null;
+          await execFileAsync(
+            venvPython,
+            ['-m', 'pip', 'install', '--upgrade', 'pocket-tts-turkish', 'lameenc'],
+            {
+              timeout: 360_000,
+              env: { ...process.env, PATH: enrichedPath },
+            }
+          );
+        }
       }
 
+      // 434 MB Türkçe model ve 6 ses örneğini yerel klasöre indir (ilk dinlemede bekleme olmasın).
+      const hasModel =
+        (await fileExists(join(modelDir, 'model.safetensors'))) &&
+        (await fileExists(join(modelDir, 'config.yaml')));
+      if (!hasModel) {
+        this.installProgress = 'Türkçe ses modeli ve 6 konuşmacı indiriliyor…';
+        this.cachedDetect = null;
+        await mkdir(modelDir, { recursive: true });
+        const downloadScript = [
+          'import os',
+          'from huggingface_hub import snapshot_download',
+          'snapshot_download(',
+          '  repo_id="wite-tech/pocket-tts-turkish",',
+          '  local_dir=os.environ["SOVRA_MODEL_OUT"],',
+          '  allow_patterns=["config.yaml", "model.safetensors", "tokenizer.model", "voices/*.wav"],',
+          '  ignore_patterns=["voices/*/*"],',
+          ')',
+        ].join('\n');
+        await execFileAsync(venvPython, ['-c', downloadScript], {
+          timeout: 360_000,
+          env: {
+            ...process.env,
+            PATH: enrichedPath,
+            SOVRA_MODEL_OUT: modelDir,
+            HF_HUB_DISABLE_PROGRESS_BARS: '1',
+          },
+        });
+      }
+
+      this.installProgress = null;
       this.cachedDetect = null;
       const status = await this.detect({ forceRefresh: true });
       if (!status.available) {

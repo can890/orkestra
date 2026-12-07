@@ -44,7 +44,10 @@ export function applyCustomWords(text: string, customWords: readonly string[]): 
   const foldedText = foldTurkishForMatch(text);
   const pattern = [...byFolded.keys()].map(escapeRegExp).join('|');
   if (!pattern) return text;
-  const re = new RegExp(`(?<![\\p{L}\\p{N}_])(${pattern})(?=(?:'[\\p{L}]+)?(?![\\p{L}\\p{N}_]))`, 'gu');
+  const re = new RegExp(
+    `(?<![\\p{L}\\p{N}_])(${pattern})(?=(?:'[\\p{L}]+)?(?![\\p{L}\\p{N}_]))`,
+    'gu'
+  );
 
   let out = '';
   let lastIndex = 0;

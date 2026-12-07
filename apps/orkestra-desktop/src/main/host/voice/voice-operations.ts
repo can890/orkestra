@@ -61,6 +61,8 @@ export function createVoiceOperations(db: AppDb, scope?: Scope): VoiceService {
   });
   scope?.add(() => localStt.dispose());
   scope?.add(() => localTts.dispose());
+  // İlk kurulumda yerel Türkçe ses paketi henüz inmemişse arka planda otomatik hazırla.
+  localTts.ensureInstalledInBackground();
   return createVoiceService({
     secrets: encryptedAppSecretsStore,
     preferences: {

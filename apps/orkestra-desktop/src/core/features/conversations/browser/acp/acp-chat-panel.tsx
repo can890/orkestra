@@ -68,28 +68,27 @@ import {
   createTranscriptArtifactResolver,
   createTranscriptArtifactSaver,
 } from '@core/features/conversations/api/browser/chat/transcript-artifact-commands';
+import { getConversationsClient } from '@core/features/conversations/api/browser/client';
 import { recordLastUsedAgent } from '@core/features/conversations/api/browser/last-used-agent';
 import { conversationRegistry } from '@core/features/conversations/api/browser/stores/conversation-registry';
-import { getConversationsClient } from '@core/features/conversations/api/browser/client';
+import { contextHandoffSystemNotice } from '@core/features/conversations/api/context-handoff-package';
 import {
   parseLoopSlashCommand,
   type ConversationLoopEntry,
   type ConversationLoopKind,
 } from '@core/features/conversations/api/conversation-loop';
+import { DEFAULT_PERMISSION_MODE_OPTIONS } from '@core/features/conversations/api/default-permission-mode';
 import {
   extraDirDisplayName,
   formatExtraDirsContext,
   parseAddDirSlashCommand,
 } from '@core/features/conversations/api/extra-dirs';
-import { isDoctorSlashCommand } from '@core/features/log-health/api/harness-doctor';
-import { getHostClient } from '@core/primitives/desktop-host/browser/host-client';
-import { contextHandoffSystemNotice } from '@core/features/conversations/api/context-handoff-package';
-import { DEFAULT_PERMISSION_MODE_OPTIONS } from '@core/features/conversations/api/default-permission-mode';
 import { conversationComposerScope } from '@core/features/conversations/contributions/scopes';
 import { useConnectedIssueProviders } from '@core/features/integrations/api/browser/use-connected-issue-providers';
 import { IntegrationIcon } from '@core/features/integrations/contributions/browser/integration-icon';
 import { getIssuesClient } from '@core/features/issues/api/browser/client';
 import { usePromptLibrary } from '@core/features/library/api/browser/prompts/use-prompt-library';
+import { isDoctorSlashCommand } from '@core/features/log-health/api/harness-doctor';
 import {
   createChatMcpAppHost,
   submitMcpAppMessage,
@@ -115,13 +114,13 @@ import {
 import { getSearchClient } from '@core/features/search/api/client';
 import { useAppSettingsKey } from '@core/features/settings/api/browser/use-app-settings-key';
 import { getGitRepositoryStore } from '@core/features/source-control/api/browser/stores/source-control-selectors';
+import { useTaskSurface } from '@core/features/tasks/api/browser/hooks/task-surface-context';
 // TODO(conversations-extraction): Pass task state into ACP chat instead of importing task stores.
 import {
   asProvisioned,
   getRegisteredTaskData,
   getTaskStore,
 } from '@core/features/tasks/api/browser/task-state/task-selectors';
-import { getTaskComposition } from '@core/features/workbench/api/browser/task-composition-selectors';
 import { ComposerUsageRing } from '@core/features/usage-limits/contributions/browser/composer-usage-ring';
 import { ResetCreditBanner } from '@core/features/usage-limits/contributions/browser/reset-credit-banner';
 import { useProviderResetCredit } from '@core/features/usage-limits/contributions/browser/use-provider-reset-credit';
@@ -131,6 +130,7 @@ import {
   SpokenSummaryNowPlayingBar,
   SpokenSummaryQuickButton,
 } from '@core/features/voice/contributions/browser/spoken-replies-control';
+import { getTaskComposition } from '@core/features/workbench/api/browser/task-composition-selectors';
 import { openModal } from '@core/manifests/browser/modal-api';
 import { projectAvailabilityUi } from '@core/manifests/browser/project-availability-ui';
 import { agentSupportsAcp } from '@core/primitives/agents/api';
@@ -146,6 +146,7 @@ import {
   type AntigravityRoleModelFamily,
   type ProviderOrchestratorConfig,
 } from '@core/primitives/app-settings/api';
+import { getHostClient } from '@core/primitives/desktop-host/browser/host-client';
 import { openExternal } from '@core/primitives/desktop-host/browser/host-client';
 import {
   hasDraggedFiles,
@@ -194,55 +195,7 @@ import {
   providerLabel as formatSubagentProviderLabel,
 } from './acp-subagents-panel';
 import { localizeAgentLabel } from './agent-labels-tr';
-import {
-  withArtifactOutputContext,
-  withProjectWorkspaceContext,
-} from './artifact-output-context';
-import { BoardSubagentHeaderPill, BoardSubagentMiniWatch } from './board-subagent-mini-watch';
-import { useTaskSurface } from '@core/features/tasks/api/browser/hooks/task-surface-context';
-import {
-  CitationQueueTray,
-  formatCitationsMarkdown,
-  type QueuedCitation,
-} from './citation-queue';
-import { EditMessageChip, ReplyQuoteChip } from './composer-context-chips';
-import {
-  buildFocusedCompactCommand,
-  isContextInspectSlashCommand,
-} from './context-breakdown-model';
-import { ContextBreakdownPopover } from './context-breakdown-popover';
-import {
-  ConversationLoopBanner,
-  ConversationLoopPopover,
-} from './conversation-loop-controls';
-import { ExtraDirsPopover } from './extra-dirs-popover';
-import { OrchestraSwarmPanel } from './orchestra-swarm-panel';
-import {
-  HarnessAutomationsBanners,
-  useHarnessAutomations,
-} from './use-harness-automations';
-import { compressImageIfNeeded, formatImageByteSize } from './image-compression';
-import { ThreadFindBar } from './thread-find-bar';
-import { TimelineMinimap } from './timeline-minimap';
-import { useDocumentAutoOpen } from './use-document-auto-open';
-import { workingTurnPlacement } from './composer-submit';
-import { ComputerUseChip } from './computer-use-chip';
-import { ContextCompactionBanner } from './context-compaction-banner';
-import {
-  buildTranscriptMarkdownFilename,
-  formatTranscriptAsMarkdown,
-} from './format-transcript-markdown';
-import { buildIssueMentionHiddenContext } from './issue-mention-context';
-import { branchConversationFromBeforeItem } from './message-branch-actions';
-import { consumePendingScrollToMessage, onScrollToMessageRequest } from './message-scroll-bus';
-import { usePromptGhostSuggestion } from './prompt-suggestions-bar';
-import {
-  ChatMiniTerminalController,
-  parseComposerBangCommand,
-} from './chat-mini-terminal-controller';
-import { ChatSessionMetricsStrip } from './chat-session-metrics';
-import { ElicitationCard } from './elicitation-card';
-import { ChildSubagentApprovals } from './child-subagent-approvals';
+import { withArtifactOutputContext, withProjectWorkspaceContext } from './artifact-output-context';
 import {
   ATTACH_CHAT_CONTEXT_EVENT,
   COMPOSER_DROP_ZONE_ATTR,
@@ -251,6 +204,36 @@ import {
   type AttachChatContextEventDetail,
   type AttachedChatRef,
 } from './attached-chat-context';
+import { BoardSubagentHeaderPill, BoardSubagentMiniWatch } from './board-subagent-mini-watch';
+import {
+  ChatMiniTerminalController,
+  parseComposerBangCommand,
+} from './chat-mini-terminal-controller';
+import { ChatSessionMetricsStrip } from './chat-session-metrics';
+import { ChildSubagentApprovals } from './child-subagent-approvals';
+import { CitationQueueTray, formatCitationsMarkdown, type QueuedCitation } from './citation-queue';
+import { EditMessageChip, ReplyQuoteChip } from './composer-context-chips';
+import { workingTurnPlacement } from './composer-submit';
+import { ComputerUseChip } from './computer-use-chip';
+import {
+  buildFocusedCompactCommand,
+  isContextInspectSlashCommand,
+} from './context-breakdown-model';
+import { ContextBreakdownPopover } from './context-breakdown-popover';
+import { ContextCompactionBanner } from './context-compaction-banner';
+import { ConversationLoopBanner, ConversationLoopPopover } from './conversation-loop-controls';
+import { ElicitationCard } from './elicitation-card';
+import { ExtraDirsPopover } from './extra-dirs-popover';
+import {
+  buildTranscriptMarkdownFilename,
+  formatTranscriptAsMarkdown,
+} from './format-transcript-markdown';
+import { compressImageIfNeeded, formatImageByteSize } from './image-compression';
+import { buildIssueMentionHiddenContext } from './issue-mention-context';
+import { branchConversationFromBeforeItem } from './message-branch-actions';
+import { consumePendingScrollToMessage, onScrollToMessageRequest } from './message-scroll-bus';
+import { OrchestraSwarmPanel } from './orchestra-swarm-panel';
+import { usePromptGhostSuggestion } from './prompt-suggestions-bar';
 import { useSelectionContextMenu } from './selection-context-menu';
 import { transcriptTurns } from './subagent-activity';
 import {
@@ -258,7 +241,11 @@ import {
   useOrchestraWorkerLinks,
   useRunningNativeSubagents,
 } from './subagent-side-panel';
+import { ThreadFindBar } from './thread-find-bar';
+import { TimelineMinimap } from './timeline-minimap';
 import { createTranscriptFileCommands } from './transcript-file-commands';
+import { useDocumentAutoOpen } from './use-document-auto-open';
+import { HarnessAutomationsBanners, useHarnessAutomations } from './use-harness-automations';
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
@@ -854,7 +841,9 @@ const ComposerForStore = observer(function ComposerForStore({
         });
         await refreshLoops();
         toast.success(
-          input.kind === 'once' ? 'Sohbet zamanlayıcısı başlatıldı' : 'Periyodik takip döngüsü başlatıldı'
+          input.kind === 'once'
+            ? 'Sohbet zamanlayıcısı başlatıldı'
+            : 'Periyodik takip döngüsü başlatıldı'
         );
         return true;
       } catch (error) {
@@ -1171,8 +1160,9 @@ const ComposerForStore = observer(function ComposerForStore({
           ? Promise.all([
               Promise.resolve(issueContext),
               buildReferencedChatsContext(activeAttachedChats),
-            ]).then(([existing, refsBlock]) =>
-              [refsBlock, existing].filter(Boolean).join('\n\n') || undefined
+            ]).then(
+              ([existing, refsBlock]) =>
+                [refsBlock, existing].filter(Boolean).join('\n\n') || undefined
             )
           : issueContext;
       // An Orkestra conductor's first prompt carries the playbook as hidden context.
@@ -1212,8 +1202,8 @@ const ComposerForStore = observer(function ComposerForStore({
         null;
       const extraDirsBlock = formatExtraDirsContext(extraDirs, activeWorkspacePath);
       const withExtraDirsContext = extraDirsBlock
-        ? Promise.resolve(hiddenContext).then((existing) =>
-            [extraDirsBlock, existing].filter(Boolean).join('\n\n') || undefined
+        ? Promise.resolve(hiddenContext).then(
+            (existing) => [extraDirsBlock, existing].filter(Boolean).join('\n\n') || undefined
           )
         : hiddenContext;
       const finalHiddenContext = isSlashCommand
@@ -1883,7 +1873,9 @@ const ComposerForStore = observer(function ComposerForStore({
             ? Object.entries(agent.capabilities.models.modelOptions).map(([id, option]) => ({
                 id,
                 name: localizeAgentLabel(option.name),
-                ...(option.description ? { description: localizeAgentLabel(option.description) } : {}),
+                ...(option.description
+                  ? { description: localizeAgentLabel(option.description) }
+                  : {}),
                 ...(option.modelFeatures?.intelligence !== undefined
                   ? { intelligence: option.modelFeatures.intelligence }
                   : {}),
@@ -2502,10 +2494,7 @@ const ComposerForStore = observer(function ComposerForStore({
             setContextPopoverOpen(true);
           }}
         />
-        <OrchestraSwarmPanel
-          conversationId={store.conversationId}
-          refreshKey={teamRefreshTick}
-        />
+        <OrchestraSwarmPanel conversationId={store.conversationId} refreshKey={teamRefreshTick} />
         <HarnessAutomationsBanners
           postEditFailures={harness.postEditFailures}
           onSendPostEditFailures={harness.sendPostEditFailuresToAgent}
@@ -2530,7 +2519,7 @@ const ComposerForStore = observer(function ComposerForStore({
               className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 text-left text-foreground-muted hover:text-foreground"
             >
               {a.isWorking && (
-                <span className="size-1.5 shrink-0 rounded-full bg-sky-400 animate-pulse" />
+                <span className="size-1.5 shrink-0 animate-pulse rounded-full bg-sky-400" />
               )}
               <span className="truncate">
                 {store.draftText.trim()
@@ -2569,284 +2558,290 @@ const ComposerForStore = observer(function ComposerForStore({
             </div>
           </div>
         ) : (
-        <ChatComposer
-          model={store.composerModel}
-          ghostSuggestion={ghostSuggestion}
-          onAcceptGhostSuggestion={acceptGhostSuggestion}
-          onMentionInsert={handleMentionInsert}
-          headerSlot={
-            editingTarget || replyQuote || attachedChats.length > 0 || extraDirs.length > 0 || hasActiveLoops ? (
-              <div className="flex flex-col gap-1 px-3 pt-2">
-                {hasActiveLoops && (
-                  <ConversationLoopBanner
-                    loops={loops}
-                    onPause={handlePauseLoop}
-                    onResume={handleResumeLoop}
-                    onCancel={handleCancelLoop}
-                    onTriggerNow={handleTriggerLoopNow}
-                  />
-                )}
-                {(attachedChats.length > 0 || extraDirs.length > 0) && (
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    {extraDirs.map((dir) => (
-                      <span
-                        key={dir}
-                        title={dir}
-                        className="inline-flex max-w-[220px] items-center gap-1 rounded-md border border-emerald-400/30 bg-emerald-500/15 px-2 py-0.5 text-[11px] font-medium text-emerald-200"
-                      >
-                        <FolderOpen className="size-3 shrink-0 opacity-80" />
-                        <span className="truncate">{extraDirDisplayName(dir)}</span>
-                        <button
-                          type="button"
-                          onClick={() => void handleRemoveExtraDir(dir)}
-                          className="ml-0.5 cursor-pointer rounded p-0.5 text-emerald-200/70 hover:bg-emerald-400/20 hover:text-white"
-                          aria-label={`${extraDirDisplayName(dir)} klasörünü kaldır`}
+          <ChatComposer
+            model={store.composerModel}
+            ghostSuggestion={ghostSuggestion}
+            onAcceptGhostSuggestion={acceptGhostSuggestion}
+            onMentionInsert={handleMentionInsert}
+            headerSlot={
+              editingTarget ||
+              replyQuote ||
+              attachedChats.length > 0 ||
+              extraDirs.length > 0 ||
+              hasActiveLoops ? (
+                <div className="flex flex-col gap-1 px-3 pt-2">
+                  {hasActiveLoops && (
+                    <ConversationLoopBanner
+                      loops={loops}
+                      onPause={handlePauseLoop}
+                      onResume={handleResumeLoop}
+                      onCancel={handleCancelLoop}
+                      onTriggerNow={handleTriggerLoopNow}
+                    />
+                  )}
+                  {(attachedChats.length > 0 || extraDirs.length > 0) && (
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {extraDirs.map((dir) => (
+                        <span
+                          key={dir}
+                          title={dir}
+                          className="inline-flex max-w-[220px] items-center gap-1 rounded-md border border-emerald-400/30 bg-emerald-500/15 px-2 py-0.5 text-[11px] font-medium text-emerald-200"
                         >
-                          <X className="size-2.5" />
-                        </button>
-                      </span>
-                    ))}
-                    {attachedChats.map((chat) => (
-                      <span
-                        key={chat.taskId}
-                        className="inline-flex max-w-[220px] items-center gap-1 rounded-md border border-sky-400/30 bg-sky-500/15 px-2 py-0.5 text-[11px] font-medium text-sky-200"
-                      >
-                        <MessageSquare className="size-3 shrink-0 opacity-80" />
-                        <span className="truncate">{chat.title}</span>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setAttachedChats((prev) => prev.filter((c) => c.taskId !== chat.taskId))
-                          }
-                          className="ml-0.5 cursor-pointer rounded p-0.5 text-sky-200/70 hover:bg-sky-400/20 hover:text-white"
-                          aria-label={`${chat.title} bağlamını kaldır`}
+                          <FolderOpen className="size-3 shrink-0 opacity-80" />
+                          <span className="truncate">{extraDirDisplayName(dir)}</span>
+                          <button
+                            type="button"
+                            onClick={() => void handleRemoveExtraDir(dir)}
+                            className="ml-0.5 cursor-pointer rounded p-0.5 text-emerald-200/70 hover:bg-emerald-400/20 hover:text-white"
+                            aria-label={`${extraDirDisplayName(dir)} klasörünü kaldır`}
+                          >
+                            <X className="size-2.5" />
+                          </button>
+                        </span>
+                      ))}
+                      {attachedChats.map((chat) => (
+                        <span
+                          key={chat.taskId}
+                          className="inline-flex max-w-[220px] items-center gap-1 rounded-md border border-sky-400/30 bg-sky-500/15 px-2 py-0.5 text-[11px] font-medium text-sky-200"
                         >
-                          <X className="size-2.5" />
-                        </button>
-                      </span>
-                    ))}
-                  </div>
-                )}
-                {editingTarget && (
-                  <EditMessageChip
-                    text={editingTarget.text}
-                    onCancel={() => {
-                      setEditingTarget(null);
-                      store.setDraftText('');
-                    }}
-                  />
-                )}
-                {replyQuote && (
-                  <ReplyQuoteChip quote={replyQuote} onClear={() => setReplyQuote(null)} />
-                )}
-              </div>
-            ) : undefined
-          }
-          onCompact={() => handleSubmit('/compact')}
-          compactDisabled={!a.canSubmit || a.isWorking || uploadsPending > 0}
-          onMoveToNewContext={() => void moveConversationToNewContext(store)}
-          moveToNewContextDisabled={
-            Boolean(disabledReason) || !(store.messageCount > 0 || store.prefixTurnCount > 0)
-          }
-          isWorking={a.isWorking}
-          // Gönderim ajan durumuna bağlı değildir: bağlantı yoksa mesaj taslakta kalır ve neden
-          // aşağıdaki notta görünür (bkz. AcpChatStore.submitRoute).
-          canSubmit={uploadsPending === 0}
-          onSubmit={handleSubmit}
-          onSubmitWhileWorking={uploadsPending === 0 ? handleSubmitWhileWorking : undefined}
-          workingSubmitMode={workingTurnPlacement(workingTurnSubmitMode, store.supportsSteering)}
-          notice={
-            store.submitHoldReason
-              ? { variant: 'warning', message: store.submitHoldReason }
-              : undefined
-          }
-          onStop={a.canCancel ? handleStop : undefined}
-          permissionRequest={permissionRequest}
-          permissionQueueCount={store.permissionQueue.length}
-          onResolvePermission={handleResolvePermission}
-          queuedPrompts={store.queuedPrompts}
-          onEditQueuedPrompt={(id, text) => store.editQueuedPrompt(id, text)}
-          onDeleteQueuedPrompt={(id) => store.deleteQueuedPrompt(id)}
-          onReorderQueuedPrompts={(ids) => store.reorderQueuedPrompts(ids)}
-          onSendQueuedPromptNow={handleSendQueuedPromptNow}
-          queueAgentName={agentOptions.find((option) => option.id === providerId)?.name}
-          editorApiRef={editorApiRef}
-          modelOptions={store.modelOptions}
-          selectedModel={store.model ?? undefined}
-          onModelChange={store.liveActionsEnabled ? handleModelChange : undefined}
-          effortOptions={store.effortOptions}
-          selectedEffort={store.effort ?? undefined}
-          onEffortChange={store.liveActionsEnabled ? handleEffortChange : undefined}
-          onModelAndEffortChange={
-            store.liveActionsEnabled
-              ? async (modelId, effortId) => {
-                  if ((await store.setModelAndEffort(modelId, effortId)) && providerId) {
-                    recordLastUsedAgent({ providerId, model: store.model, effort: store.effort });
+                          <MessageSquare className="size-3 shrink-0 opacity-80" />
+                          <span className="truncate">{chat.title}</span>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setAttachedChats((prev) =>
+                                prev.filter((c) => c.taskId !== chat.taskId)
+                              )
+                            }
+                            className="ml-0.5 cursor-pointer rounded p-0.5 text-sky-200/70 hover:bg-sky-400/20 hover:text-white"
+                            aria-label={`${chat.title} bağlamını kaldır`}
+                          >
+                            <X className="size-2.5" />
+                          </button>
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                  {editingTarget && (
+                    <EditMessageChip
+                      text={editingTarget.text}
+                      onCancel={() => {
+                        setEditingTarget(null);
+                        store.setDraftText('');
+                      }}
+                    />
+                  )}
+                  {replyQuote && (
+                    <ReplyQuoteChip quote={replyQuote} onClear={() => setReplyQuote(null)} />
+                  )}
+                </div>
+              ) : undefined
+            }
+            onCompact={() => handleSubmit('/compact')}
+            compactDisabled={!a.canSubmit || a.isWorking || uploadsPending > 0}
+            onMoveToNewContext={() => void moveConversationToNewContext(store)}
+            moveToNewContextDisabled={
+              Boolean(disabledReason) || !(store.messageCount > 0 || store.prefixTurnCount > 0)
+            }
+            isWorking={a.isWorking}
+            // Gönderim ajan durumuna bağlı değildir: bağlantı yoksa mesaj taslakta kalır ve neden
+            // aşağıdaki notta görünür (bkz. AcpChatStore.submitRoute).
+            canSubmit={uploadsPending === 0}
+            onSubmit={handleSubmit}
+            onSubmitWhileWorking={uploadsPending === 0 ? handleSubmitWhileWorking : undefined}
+            workingSubmitMode={workingTurnPlacement(workingTurnSubmitMode, store.supportsSteering)}
+            notice={
+              store.submitHoldReason
+                ? { variant: 'warning', message: store.submitHoldReason }
+                : undefined
+            }
+            onStop={a.canCancel ? handleStop : undefined}
+            permissionRequest={permissionRequest}
+            permissionQueueCount={store.permissionQueue.length}
+            onResolvePermission={handleResolvePermission}
+            queuedPrompts={store.queuedPrompts}
+            onEditQueuedPrompt={(id, text) => store.editQueuedPrompt(id, text)}
+            onDeleteQueuedPrompt={(id) => store.deleteQueuedPrompt(id)}
+            onReorderQueuedPrompts={(ids) => store.reorderQueuedPrompts(ids)}
+            onSendQueuedPromptNow={handleSendQueuedPromptNow}
+            queueAgentName={agentOptions.find((option) => option.id === providerId)?.name}
+            editorApiRef={editorApiRef}
+            modelOptions={store.modelOptions}
+            selectedModel={store.model ?? undefined}
+            onModelChange={store.liveActionsEnabled ? handleModelChange : undefined}
+            effortOptions={store.effortOptions}
+            selectedEffort={store.effort ?? undefined}
+            onEffortChange={store.liveActionsEnabled ? handleEffortChange : undefined}
+            onModelAndEffortChange={
+              store.liveActionsEnabled
+                ? async (modelId, effortId) => {
+                    if ((await store.setModelAndEffort(modelId, effortId)) && providerId) {
+                      recordLastUsedAgent({ providerId, model: store.model, effort: store.effort });
+                    }
                   }
-                }
-              : undefined
-          }
-          permissionModeOptions={store.permissionModeOptions}
-          selectedPermissionMode={store.permissionMode ?? undefined}
-          onPermissionModeChange={store.liveActionsEnabled ? handleModeChange : undefined}
-          collaborationModeOptions={store.collaborationModeOptions}
-          selectedCollaborationMode={store.collaborationMode ?? undefined}
-          onCollaborationModeChange={
-            store.liveActionsEnabled ? handleCollaborationModeChange : undefined
-          }
-          mcpServers={store.mcpServers}
-          agentOptions={handoffAvailable ? handoffAgentOptions : agentOptions}
-          selectedAgent={providerId ?? undefined}
-          agentLocked
-          agentSwitchMode={handoffAvailable ? 'handoff' : 'locked'}
-          onAgentChange={handleHandoffAgentChange}
-          providerCatalog={providerCatalog}
-          onProviderModelChange={!disabledReason ? handleProviderModelChange : undefined}
-          providerSwitchHint={providerSwitchHint}
-          rightPanelOverride={orchestratorRightPanel}
-          customRailTabs={composerCustomRailTabs}
-          contextUsage={
-            store.usage
-              ? {
-                  used: store.usage.contextUsed,
-                  size: store.usage.contextSize,
-                  cost: store.usage.cost,
-                }
-              : null
-          }
-          mentionProvider={mentionProvider}
-          renderMentionIcon={renderMentionIcon}
-          queryCommands={querySlashItems}
-          attachments={attachments}
-          onAttachmentsChange={handleAttachmentsChange}
-          onAttach={store.liveActionsEnabled ? handleAttach : undefined}
-          inputAccessory={
-            <div className="flex items-center gap-0.5">
-              <SpokenSummaryQuickButton source={store} disabled={Boolean(disabledReason)} />
-              <DictationButton
-                editorApiRef={editorApiRef}
-                shortcutScope={composerSlot}
-                disabled={Boolean(disabledReason)}
-                onSubmitAfterDictation={handleSubmit}
-              />
-            </div>
-          }
-          toolbarAccessory={
-            <div className="contents">
-              {onToggleMiniTerminal && (
+                : undefined
+            }
+            permissionModeOptions={store.permissionModeOptions}
+            selectedPermissionMode={store.permissionMode ?? undefined}
+            onPermissionModeChange={store.liveActionsEnabled ? handleModeChange : undefined}
+            collaborationModeOptions={store.collaborationModeOptions}
+            selectedCollaborationMode={store.collaborationMode ?? undefined}
+            onCollaborationModeChange={
+              store.liveActionsEnabled ? handleCollaborationModeChange : undefined
+            }
+            mcpServers={store.mcpServers}
+            agentOptions={handoffAvailable ? handoffAgentOptions : agentOptions}
+            selectedAgent={providerId ?? undefined}
+            agentLocked
+            agentSwitchMode={handoffAvailable ? 'handoff' : 'locked'}
+            onAgentChange={handleHandoffAgentChange}
+            providerCatalog={providerCatalog}
+            onProviderModelChange={!disabledReason ? handleProviderModelChange : undefined}
+            providerSwitchHint={providerSwitchHint}
+            rightPanelOverride={orchestratorRightPanel}
+            customRailTabs={composerCustomRailTabs}
+            contextUsage={
+              store.usage
+                ? {
+                    used: store.usage.contextUsed,
+                    size: store.usage.contextSize,
+                    cost: store.usage.cost,
+                  }
+                : null
+            }
+            mentionProvider={mentionProvider}
+            renderMentionIcon={renderMentionIcon}
+            queryCommands={querySlashItems}
+            attachments={attachments}
+            onAttachmentsChange={handleAttachmentsChange}
+            onAttach={store.liveActionsEnabled ? handleAttach : undefined}
+            inputAccessory={
+              <div className="flex items-center gap-0.5">
+                <SpokenSummaryQuickButton source={store} disabled={Boolean(disabledReason)} />
+                <DictationButton
+                  editorApiRef={editorApiRef}
+                  shortcutScope={composerSlot}
+                  disabled={Boolean(disabledReason)}
+                  onSubmitAfterDictation={handleSubmit}
+                />
+              </div>
+            }
+            toolbarAccessory={
+              <div className="contents">
+                {onToggleMiniTerminal && (
+                  <button
+                    type="button"
+                    onClick={onToggleMiniTerminal}
+                    disabled={Boolean(disabledReason)}
+                    aria-label="Sağ panel terminalini aç/kapat"
+                    aria-pressed={Boolean(miniTerminalOpen)}
+                    title="Sağ panel terminali (!komut ile de çalıştırılır)"
+                    className={
+                      miniTerminalOpen
+                        ? 'inline-flex size-6 cursor-pointer items-center justify-center rounded-md bg-emerald-500/15 text-emerald-400 transition-colors hover:bg-emerald-500/25 disabled:cursor-default disabled:opacity-45'
+                        : 'inline-flex size-6 cursor-pointer items-center justify-center rounded-md text-foreground-passive transition-colors hover:bg-foreground/[0.08] hover:text-foreground disabled:cursor-default disabled:opacity-45'
+                    }
+                  >
+                    <Terminal className="size-3.5" />
+                  </button>
+                )}
+                <ExtraDirsPopover
+                  dirs={extraDirs}
+                  open={extraDirsOpen}
+                  onOpenChange={setExtraDirsOpen}
+                  disabled={Boolean(disabledReason)}
+                  isRemote={Boolean(connectionId)}
+                  onPickLocalDir={handlePickLocalExtraDir}
+                  onAddPath={handleAddExtraDir}
+                  onRemoveDir={handleRemoveExtraDir}
+                />
+                <ConversationLoopPopover
+                  loops={loops}
+                  open={loopPopoverOpen}
+                  onOpenChange={setLoopPopoverOpen}
+                  defaultKind={loopDefaultKind}
+                  disabled={Boolean(disabledReason)}
+                  onCreate={handleCreateLoop}
+                  onPause={handlePauseLoop}
+                  onResume={handleResumeLoop}
+                  onCancel={handleCancelLoop}
+                  onTriggerNow={handleTriggerLoopNow}
+                />
+                <ComposerStashMenu
+                  entries={stash.entries}
+                  open={stash.menuOpen}
+                  onOpenChange={stash.setMenuOpen}
+                  canStash={stash.canStash && uploadsPending === 0}
+                  onStash={stash.stash}
+                  onRestore={stash.restore}
+                  onDelete={stash.remove}
+                />
+                <ContextBreakdownPopover
+                  store={store}
+                  extraDirCount={extraDirs.length}
+                  open={contextPopoverOpen}
+                  onOpenChange={setContextPopoverOpen}
+                  compactDisabled={!a.canSubmit || a.isWorking || uploadsPending > 0}
+                  onCompact={(focus) => handleSubmit(buildFocusedCompactCommand(focus))}
+                />
                 <button
                   type="button"
-                  onClick={onToggleMiniTerminal}
-                  disabled={Boolean(disabledReason)}
-                  aria-label="Sağ panel terminalini aç/kapat"
-                  aria-pressed={Boolean(miniTerminalOpen)}
-                  title="Sağ panel terminali (!komut ile de çalıştırılır)"
-                  className={
-                    miniTerminalOpen
-                      ? 'inline-flex size-6 cursor-pointer items-center justify-center rounded-md bg-emerald-500/15 text-emerald-400 transition-colors hover:bg-emerald-500/25 disabled:cursor-default disabled:opacity-45'
-                      : 'inline-flex size-6 cursor-pointer items-center justify-center rounded-md text-foreground-passive transition-colors hover:bg-foreground/[0.08] hover:text-foreground disabled:cursor-default disabled:opacity-45'
-                  }
+                  onClick={() => setComposerCollapsed(true)}
+                  aria-label="Mesaj kutusunu daralt"
+                  title="Mesaj kutusunu daralt"
+                  className="inline-flex size-6 cursor-pointer items-center justify-center rounded-md text-foreground-passive transition-colors hover:bg-foreground/[0.08] hover:text-foreground"
                 >
-                  <Terminal className="size-3.5" />
+                  <ChevronDown className="size-3.5" />
                 </button>
-              )}
-              <ExtraDirsPopover
-                dirs={extraDirs}
-                open={extraDirsOpen}
-                onOpenChange={setExtraDirsOpen}
-                disabled={Boolean(disabledReason)}
-                isRemote={Boolean(connectionId)}
-                onPickLocalDir={handlePickLocalExtraDir}
-                onAddPath={handleAddExtraDir}
-                onRemoveDir={handleRemoveExtraDir}
-              />
-              <ConversationLoopPopover
-                loops={loops}
-                open={loopPopoverOpen}
-                onOpenChange={setLoopPopoverOpen}
-                defaultKind={loopDefaultKind}
-                disabled={Boolean(disabledReason)}
-                onCreate={handleCreateLoop}
-                onPause={handlePauseLoop}
-                onResume={handleResumeLoop}
-                onCancel={handleCancelLoop}
-                onTriggerNow={handleTriggerLoopNow}
-              />
-              <ComposerStashMenu
-                entries={stash.entries}
-                open={stash.menuOpen}
-                onOpenChange={stash.setMenuOpen}
-                canStash={stash.canStash && uploadsPending === 0}
-                onStash={stash.stash}
-                onRestore={stash.restore}
-                onDelete={stash.remove}
-              />
-              <ContextBreakdownPopover
-                store={store}
-                extraDirCount={extraDirs.length}
-                open={contextPopoverOpen}
-                onOpenChange={setContextPopoverOpen}
-                compactDisabled={!a.canSubmit || a.isWorking || uploadsPending > 0}
-                onCompact={(focus) => handleSubmit(buildFocusedCompactCommand(focus))}
-              />
-              <button
-                type="button"
-                onClick={() => setComposerCollapsed(true)}
-                aria-label="Mesaj kutusunu daralt"
-                title="Mesaj kutusunu daralt"
-                className="inline-flex size-6 cursor-pointer items-center justify-center rounded-md text-foreground-passive transition-colors hover:bg-foreground/[0.08] hover:text-foreground"
-              >
-                <ChevronDown className="size-3.5" />
-              </button>
-            </div>
-          }
-          statusAccessory={<ComposerUsageRing providerId={providerId} host={host} />}
-          onImageFilesDropped={
-            store.liveActionsEnabled ? (files) => void addImageFiles(files) : undefined
-          }
-          onFilesDropped={
-            store.liveActionsEnabled ? (files) => void handleFilesDropped(files) : undefined
-          }
-          onViewImage={(att) => {
-            const visualItems: Array<{ entryId: string; item: MediaViewerItem }> = attachments
-              .filter(
-                (entry): entry is ComposerAttachment & { previewUrl: string } =>
-                  (entry.kind === 'image' || entry.kind === 'video') &&
-                  typeof entry.previewUrl === 'string' &&
-                  entry.previewUrl.length > 0
-              )
-              .map((entry) => ({
-                entryId: entry.id,
-                item: {
-                  src: entry.previewUrl,
-                  alt: entry.name,
-                  kind: entry.kind === 'video' ? 'video' : 'image',
-                  downloadName: entry.name,
-                },
-              }));
-            const idx = visualItems.findIndex((x) => x.entryId === att.id);
-            if (visualItems.length > 0 && idx >= 0) {
-              onViewerOpen(
-                visualItems.map((x) => x.item),
-                idx
-              );
-              return;
+              </div>
             }
-            if (att.previewUrl) {
-              onViewerOpen(
-                [
-                  {
-                    src: att.previewUrl,
-                    alt: att.name,
-                    kind: att.kind === 'video' ? 'video' : 'image',
-                    downloadName: att.name,
+            statusAccessory={<ComposerUsageRing providerId={providerId} host={host} />}
+            onImageFilesDropped={
+              store.liveActionsEnabled ? (files) => void addImageFiles(files) : undefined
+            }
+            onFilesDropped={
+              store.liveActionsEnabled ? (files) => void handleFilesDropped(files) : undefined
+            }
+            onViewImage={(att) => {
+              const visualItems: Array<{ entryId: string; item: MediaViewerItem }> = attachments
+                .filter(
+                  (entry): entry is ComposerAttachment & { previewUrl: string } =>
+                    (entry.kind === 'image' || entry.kind === 'video') &&
+                    typeof entry.previewUrl === 'string' &&
+                    entry.previewUrl.length > 0
+                )
+                .map((entry) => ({
+                  entryId: entry.id,
+                  item: {
+                    src: entry.previewUrl,
+                    alt: entry.name,
+                    kind: entry.kind === 'video' ? 'video' : 'image',
+                    downloadName: entry.name,
                   },
-                ],
-                0
-              );
-            }
-          }}
-        />
+                }));
+              const idx = visualItems.findIndex((x) => x.entryId === att.id);
+              if (visualItems.length > 0 && idx >= 0) {
+                onViewerOpen(
+                  visualItems.map((x) => x.item),
+                  idx
+                );
+                return;
+              }
+              if (att.previewUrl) {
+                onViewerOpen(
+                  [
+                    {
+                      src: att.previewUrl,
+                      alt: att.name,
+                      kind: att.kind === 'video' ? 'video' : 'image',
+                      downloadName: att.name,
+                    },
+                  ],
+                  0
+                );
+              }
+            }}
+          />
         )}
       </div>
     </>,
@@ -3113,7 +3108,12 @@ export const AcpChatPanel = observer(function AcpChatPanel() {
     try {
       const savedTurnId = window.localStorage.getItem(storageKey);
       const lastTurnId = turns.at(-1)?.id ?? null;
-      if (savedTurnId && lastTurnId && savedTurnId !== lastTurnId && turns.some((t) => t.id === savedTurnId)) {
+      if (
+        savedTurnId &&
+        lastTurnId &&
+        savedTurnId !== lastTurnId &&
+        turns.some((t) => t.id === savedTurnId)
+      ) {
         store.chatState.visitWatermarkAfterTurnId.set(savedTurnId);
       } else {
         store.chatState.visitWatermarkAfterTurnId.set(null);
@@ -3790,214 +3790,214 @@ export const AcpChatPanel = observer(function AcpChatPanel() {
               )}
             </div>
             <div className="flex shrink-0 items-center gap-2">
-            {showComposer &&
-              store.sessionConnecting &&
-              !store.liveActionsEnabled &&
-              !store.loadError && (
-                <span
-                  className="inline-flex min-w-0 items-center gap-1.5 rounded-full border border-border/60 px-2.5 py-0.5 text-[11px] text-foreground-muted"
-                  title="Canlı oturum bağlanıyor…"
-                >
-                  <span className="h-1.5 w-1.5 shrink-0 animate-pulse rounded-full bg-emerald-400" />
-                  <span className="truncate @max-[28rem]:hidden">Canlı oturum bağlanıyor…</span>
-                </span>
-              )}
-            {showComposer && store.loadError !== null && (
-              <div className="inline-flex min-w-0 items-center gap-2 rounded-full border border-amber-500/35 bg-amber-500/10 px-2.5 py-0.5 text-[11px] text-amber-200">
-                <span className="max-w-[260px] min-w-0 truncate" title={store.loadError.message}>
-                  Önbellekten gösteriliyor · {store.loadError.message}
-                </span>
-                {store.loadError.kind === 'session_not_found' && (
+              {showComposer &&
+                store.sessionConnecting &&
+                !store.liveActionsEnabled &&
+                !store.loadError && (
+                  <span
+                    className="inline-flex min-w-0 items-center gap-1.5 rounded-full border border-border/60 px-2.5 py-0.5 text-[11px] text-foreground-muted"
+                    title="Canlı oturum bağlanıyor…"
+                  >
+                    <span className="h-1.5 w-1.5 shrink-0 animate-pulse rounded-full bg-emerald-400" />
+                    <span className="truncate @max-[28rem]:hidden">Canlı oturum bağlanıyor…</span>
+                  </span>
+                )}
+              {showComposer && store.loadError !== null && (
+                <div className="inline-flex min-w-0 items-center gap-2 rounded-full border border-amber-500/35 bg-amber-500/10 px-2.5 py-0.5 text-[11px] text-amber-200">
+                  <span className="max-w-[260px] min-w-0 truncate" title={store.loadError.message}>
+                    Önbellekten gösteriliyor · {store.loadError.message}
+                  </span>
+                  {store.loadError.kind === 'session_not_found' && (
+                    <button
+                      type="button"
+                      onClick={() => confirmContinueWithNewSession(store)}
+                      className="font-medium text-amber-100 underline decoration-amber-300/60 underline-offset-2 hover:text-white"
+                    >
+                      Yeni oturumla devam et
+                    </button>
+                  )}
                   <button
                     type="button"
-                    onClick={() => confirmContinueWithNewSession(store)}
+                    onClick={() => store.retry()}
                     className="font-medium text-amber-100 underline decoration-amber-300/60 underline-offset-2 hover:text-white"
                   >
-                    Yeni oturumla devam et
+                    Tekrar Dene
                   </button>
-                )}
-                <button
-                  type="button"
-                  onClick={() => store.retry()}
-                  className="font-medium text-amber-100 underline decoration-amber-300/60 underline-offset-2 hover:text-white"
-                >
-                  Tekrar Dene
-                </button>
-              </div>
-            )}
-            {showLiveSubagentsToggle && (
-              <AcpSubagentsTogglePill
-                agents={liveSubagents}
-                onOpen={() => taskComp?.chrome.commands.openSidebarTab('details')}
-              />
-            )}
-            {isBoardCompact && boardRunningSubagentCount > 0 && (
-              <BoardSubagentHeaderPill
-                runningCount={boardRunningSubagentCount}
-                isOpen={boardMiniWatchOpen}
-                onToggle={() => {
-                  if (boardMiniWatchOpen) {
-                    setBoardMiniWatch(null);
-                  } else {
-                    openBoardMiniWatch(runningSubagents[0]?.toolCallId ?? null);
-                  }
-                }}
-              />
-            )}
-            {showComposer && !isConversationEmpty && (
-              <Button
-                type="button"
-                variant={findOpen ? 'secondary' : 'ghost'}
-                size="xs"
-                onClick={() => setFindOpen((prev) => !prev)}
-                className="shrink-0 text-foreground-muted hover:text-foreground"
-                aria-label="Sohbette Ara"
-                title="Sohbette ara (⌘F)"
-              >
-                <Search className="h-3.5 w-3.5" />
-                <span className="@max-[34rem]:hidden">Ara</span>
-              </Button>
-            )}
-            {showComposer && (
-              <Button
-                type="button"
-                variant={panelChatSettings?.toolCallVisibility === 'zen' ? 'secondary' : 'ghost'}
-                size="xs"
-                onClick={() =>
-                  updatePanelChatSettings({
-                    toolCallVisibility:
-                      panelChatSettings?.toolCallVisibility === 'zen' ? 'showAll' : 'zen',
-                  })
-                }
-                className="shrink-0 text-foreground-muted hover:text-foreground"
-                aria-label="Zen Modu"
-                aria-pressed={panelChatSettings?.toolCallVisibility === 'zen'}
-                title={
-                  panelChatSettings?.toolCallVisibility === 'zen'
-                    ? 'Zen modu açık: yalnızca son özet gösteriliyor. Normal görünüme dönmek için tıklayın.'
-                    : 'Zen modu: çalışırken ara adımları gizle, yalnızca son özet kalsın.'
-                }
-              >
-                {panelChatSettings?.toolCallVisibility === 'zen' ? (
-                  <EyeOff className="h-3.5 w-3.5" />
-                ) : (
-                  <Eye className="h-3.5 w-3.5" />
-                )}
-                <span className="@max-[34rem]:hidden">Zen</span>
-              </Button>
-            )}
-            {showComposer && (
-              <Button
-                type="button"
-                variant={sideChatOpen ? 'secondary' : 'ghost'}
-                size="xs"
-                onClick={() =>
-                  setSideChatConversationId(sideChatOpen ? null : store.conversationId)
-                }
-                className="shrink-0 text-foreground-muted hover:text-foreground"
-                aria-label="Yan Sohbet"
-                aria-expanded={sideChatOpen}
-                title="Yan sohbeti aç veya kapat"
-              >
-                <MessageSquarePlus className="h-3.5 w-3.5" />
-                <span className="@max-[28rem]:hidden">Yan Sohbet</span>
-              </Button>
-            )}
-            {showComposer && !isConversationEmpty && store && (
-              <DropdownMenu.Root>
-                <DropdownMenu.Trigger
-                  render={
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      size="xs"
-                      className="shrink-0 text-foreground-muted hover:text-foreground"
-                      aria-label="Dışa Aktar"
-                      title="Sohbeti Markdown veya JSON olarak kopyala / indir"
-                    >
-                      <Download className="h-3.5 w-3.5" />
-                      <span className="@max-[28rem]:hidden">Dışa Aktar</span>
-                    </Button>
-                  }
+                </div>
+              )}
+              {showLiveSubagentsToggle && (
+                <AcpSubagentsTogglePill
+                  agents={liveSubagents}
+                  onOpen={() => taskComp?.chrome.commands.openSidebarTab('details')}
                 />
-                <DropdownMenu.Content align="end">
-                  <DropdownMenu.Item
-                    onClick={() => {
-                      const state = store.chatState.transcript.state;
-                      const turns = state.activeTurnSnapshot
-                        ? [...state.displayTurns, state.activeTurnSnapshot]
-                        : [...state.displayTurns];
-                      const md = formatTranscriptAsMarkdown({
-                        title: conversationStore?.data.title,
-                        providerId: agent?.name ?? providerId,
-                        model: store.model,
-                        turns,
-                      });
-                      void navigator.clipboard.writeText(md).then(
-                        () => toast.success('Sohbet Markdown olarak panoya kopyalandı'),
-                        () => toast.error('Panoya kopyalanamadı')
-                      );
-                    }}
-                  >
+              )}
+              {isBoardCompact && boardRunningSubagentCount > 0 && (
+                <BoardSubagentHeaderPill
+                  runningCount={boardRunningSubagentCount}
+                  isOpen={boardMiniWatchOpen}
+                  onToggle={() => {
+                    if (boardMiniWatchOpen) {
+                      setBoardMiniWatch(null);
+                    } else {
+                      openBoardMiniWatch(runningSubagents[0]?.toolCallId ?? null);
+                    }
+                  }}
+                />
+              )}
+              {showComposer && !isConversationEmpty && (
+                <Button
+                  type="button"
+                  variant={findOpen ? 'secondary' : 'ghost'}
+                  size="xs"
+                  onClick={() => setFindOpen((prev) => !prev)}
+                  className="shrink-0 text-foreground-muted hover:text-foreground"
+                  aria-label="Sohbette Ara"
+                  title="Sohbette ara (⌘F)"
+                >
+                  <Search className="h-3.5 w-3.5" />
+                  <span className="@max-[34rem]:hidden">Ara</span>
+                </Button>
+              )}
+              {showComposer && (
+                <Button
+                  type="button"
+                  variant={panelChatSettings?.toolCallVisibility === 'zen' ? 'secondary' : 'ghost'}
+                  size="xs"
+                  onClick={() =>
+                    updatePanelChatSettings({
+                      toolCallVisibility:
+                        panelChatSettings?.toolCallVisibility === 'zen' ? 'showAll' : 'zen',
+                    })
+                  }
+                  className="shrink-0 text-foreground-muted hover:text-foreground"
+                  aria-label="Zen Modu"
+                  aria-pressed={panelChatSettings?.toolCallVisibility === 'zen'}
+                  title={
+                    panelChatSettings?.toolCallVisibility === 'zen'
+                      ? 'Zen modu açık: yalnızca son özet gösteriliyor. Normal görünüme dönmek için tıklayın.'
+                      : 'Zen modu: çalışırken ara adımları gizle, yalnızca son özet kalsın.'
+                  }
+                >
+                  {panelChatSettings?.toolCallVisibility === 'zen' ? (
+                    <EyeOff className="h-3.5 w-3.5" />
+                  ) : (
+                    <Eye className="h-3.5 w-3.5" />
+                  )}
+                  <span className="@max-[34rem]:hidden">Zen</span>
+                </Button>
+              )}
+              {showComposer && (
+                <Button
+                  type="button"
+                  variant={sideChatOpen ? 'secondary' : 'ghost'}
+                  size="xs"
+                  onClick={() =>
+                    setSideChatConversationId(sideChatOpen ? null : store.conversationId)
+                  }
+                  className="shrink-0 text-foreground-muted hover:text-foreground"
+                  aria-label="Yan Sohbet"
+                  aria-expanded={sideChatOpen}
+                  title="Yan sohbeti aç veya kapat"
+                >
+                  <MessageSquarePlus className="h-3.5 w-3.5" />
+                  <span className="@max-[28rem]:hidden">Yan Sohbet</span>
+                </Button>
+              )}
+              {showComposer && !isConversationEmpty && store && (
+                <DropdownMenu.Root>
+                  <DropdownMenu.Trigger
+                    render={
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="xs"
+                        className="shrink-0 text-foreground-muted hover:text-foreground"
+                        aria-label="Dışa Aktar"
+                        title="Sohbeti Markdown veya JSON olarak kopyala / indir"
+                      >
+                        <Download className="h-3.5 w-3.5" />
+                        <span className="@max-[28rem]:hidden">Dışa Aktar</span>
+                      </Button>
+                    }
+                  />
+                  <DropdownMenu.Content align="end">
+                    <DropdownMenu.Item
+                      onClick={() => {
+                        const state = store.chatState.transcript.state;
+                        const turns = state.activeTurnSnapshot
+                          ? [...state.displayTurns, state.activeTurnSnapshot]
+                          : [...state.displayTurns];
+                        const md = formatTranscriptAsMarkdown({
+                          title: conversationStore?.data.title,
+                          providerId: agent?.name ?? providerId,
+                          model: store.model,
+                          turns,
+                        });
+                        void navigator.clipboard.writeText(md).then(
+                          () => toast.success('Sohbet Markdown olarak panoya kopyalandı'),
+                          () => toast.error('Panoya kopyalanamadı')
+                        );
+                      }}
+                    >
+                      <Copy className="h-3.5 w-3.5" />
+                      Markdown olarak kopyala
+                    </DropdownMenu.Item>
+                    <DropdownMenu.Item
+                      onClick={() => {
+                        const state = store.chatState.transcript.state;
+                        const turns = state.activeTurnSnapshot
+                          ? [...state.displayTurns, state.activeTurnSnapshot]
+                          : [...state.displayTurns];
+                        const md = formatTranscriptAsMarkdown({
+                          title: conversationStore?.data.title,
+                          providerId: agent?.name ?? providerId,
+                          model: store.model,
+                          turns,
+                        });
+                        const blob = new Blob([md], { type: 'text/markdown;charset=utf-8' });
+                        const url = URL.createObjectURL(blob);
+                        const link = document.createElement('a');
+                        link.href = url;
+                        link.download = buildTranscriptMarkdownFilename(
+                          conversationStore?.data.title
+                        );
+                        link.click();
+                        setTimeout(() => URL.revokeObjectURL(url), 1000);
+                      }}
+                    >
+                      <FileText className="h-3.5 w-3.5" />
+                      Markdown (.md) indir
+                    </DropdownMenu.Item>
+                    <DropdownMenu.Separator />
+                    <DropdownMenu.Item onClick={() => store.exportTranscript('parsed')}>
+                      <FileJson className="h-3.5 w-3.5" />
+                      JSON transkript indir
+                    </DropdownMenu.Item>
+                    <DropdownMenu.Item onClick={() => store.exportTranscript('raw')}>
+                      <FileText className="h-3.5 w-3.5" />
+                      Ham ACP günlüğü indir
+                    </DropdownMenu.Item>
+                  </DropdownMenu.Content>
+                </DropdownMenu.Root>
+              )}
+              {showComposer && store && (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="xs"
+                  onClick={handleCopyChatId}
+                  className="shrink-0 text-foreground-muted hover:text-foreground"
+                  aria-label="Sohbet kimliğini kopyala"
+                  title="Sohbet kimliğini kopyala"
+                >
+                  {chatIdCopied ? (
+                    <Check className="h-3.5 w-3.5 text-emerald-400" />
+                  ) : (
                     <Copy className="h-3.5 w-3.5" />
-                    Markdown olarak kopyala
-                  </DropdownMenu.Item>
-                  <DropdownMenu.Item
-                    onClick={() => {
-                      const state = store.chatState.transcript.state;
-                      const turns = state.activeTurnSnapshot
-                        ? [...state.displayTurns, state.activeTurnSnapshot]
-                        : [...state.displayTurns];
-                      const md = formatTranscriptAsMarkdown({
-                        title: conversationStore?.data.title,
-                        providerId: agent?.name ?? providerId,
-                        model: store.model,
-                        turns,
-                      });
-                      const blob = new Blob([md], { type: 'text/markdown;charset=utf-8' });
-                      const url = URL.createObjectURL(blob);
-                      const link = document.createElement('a');
-                      link.href = url;
-                      link.download = buildTranscriptMarkdownFilename(
-                        conversationStore?.data.title
-                      );
-                      link.click();
-                      setTimeout(() => URL.revokeObjectURL(url), 1000);
-                    }}
-                  >
-                    <FileText className="h-3.5 w-3.5" />
-                    Markdown (.md) indir
-                  </DropdownMenu.Item>
-                  <DropdownMenu.Separator />
-                  <DropdownMenu.Item onClick={() => store.exportTranscript('parsed')}>
-                    <FileJson className="h-3.5 w-3.5" />
-                    JSON transkript indir
-                  </DropdownMenu.Item>
-                  <DropdownMenu.Item onClick={() => store.exportTranscript('raw')}>
-                    <FileText className="h-3.5 w-3.5" />
-                    Ham ACP günlüğü indir
-                  </DropdownMenu.Item>
-                </DropdownMenu.Content>
-              </DropdownMenu.Root>
-            )}
-            {showComposer && store && (
-              <Button
-                type="button"
-                variant="ghost"
-                size="xs"
-                onClick={handleCopyChatId}
-                className="shrink-0 text-foreground-muted hover:text-foreground"
-                aria-label="Sohbet kimliğini kopyala"
-                title="Sohbet kimliğini kopyala"
-              >
-                {chatIdCopied ? (
-                  <Check className="h-3.5 w-3.5 text-emerald-400" />
-                ) : (
-                  <Copy className="h-3.5 w-3.5" />
-                )}
-              </Button>
-            )}
-            {showComposer && <SpokenRepliesControl source={store} />}
+                  )}
+                </Button>
+              )}
+              {showComposer && <SpokenRepliesControl source={store} />}
             </div>
           </div>
         )}
