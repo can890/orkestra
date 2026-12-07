@@ -61,6 +61,13 @@ export const POCKET_TTS_EMOTIONS: readonly TtsEmotionOption[] = [
   { id: 'kızgın', label: 'Kızgın', hint: 'Sert ve kararlı ton' },
 ] as const;
 
+export const TTS_PLAYBACK_RATES = [0.9, 1, 1.15, 1.25, 1.5, 1.75, 2] as const;
+export type TtsPlaybackRate = (typeof TTS_PLAYBACK_RATES)[number];
+
+export function formatPlaybackRate(rate: number): string {
+  return `${Number(rate.toFixed(2))}×`;
+}
+
 export function getPocketVoiceLabel(voiceId: string): string {
   return POCKET_TTS_VOICES.find((v) => v.id === voiceId)?.name ?? voiceId;
 }
@@ -153,8 +160,10 @@ export const voicePreferencesSchema = z.object({
   localTtsEmotion: ttsEmotionSchema.default(DEFAULT_LOCAL_TTS_EMOTION),
   /** İsteğe bağlı özel Pocket TTS Python yolu (boşsa gömülü/otomatik ortam kullanılır). */
   localTtsPythonPath: z.string().trim().max(500).default(''),
-  /** Sesli okuma hızı (0.75× – 1.5×). */
-  ttsPlaybackRate: z.number().min(0.75).max(1.5).default(1),
+  /** Sesli okuma hızı (0.75× – 2.5×; hazır seçenekler 0.9× – 2×). */
+  ttsPlaybackRate: z.number().min(0.75).max(2.5).default(1),
+  /** Açıkken tamamlanan her yeni asistan özeti kendiliğinden sesli okunur. */
+  autoSpeakReplies: z.boolean().default(false),
 });
 export type VoicePreferences = z.infer<typeof voicePreferencesSchema>;
 
@@ -177,6 +186,7 @@ export const DEFAULT_VOICE_PREFERENCES: VoicePreferences = {
   localTtsEmotion: DEFAULT_LOCAL_TTS_EMOTION,
   localTtsPythonPath: '',
   ttsPlaybackRate: 1,
+  autoSpeakReplies: false,
 };
 
 export const voiceStatusSchema = z.object({

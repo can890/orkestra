@@ -387,7 +387,16 @@ describe('VoiceService gömülü Pocket TTS Türkçe motoru', () => {
     expect(status.effectiveTtsProvider).toBe('local-pocket');
     expect(status.localTts.available).toBe(true);
 
-    await service.setPreferences({ localTtsVoice: 'male_2', localTtsEmotion: 'mutlu' });
+    await service.setPreferences({
+      localTtsVoice: 'male_2',
+      localTtsEmotion: 'mutlu',
+      ttsPlaybackRate: 2,
+      autoSpeakReplies: true,
+    });
+    const savedPrefs = await service.getPreferences();
+    expect(savedPrefs.ttsPlaybackRate).toBe(2);
+    expect(savedPrefs.autoSpeakReplies).toBe(true);
+
     const res = await service.synthesize({ text: 'Son özet hazır.' });
     expect(res.success && Array.from(res.data.bytes)).toEqual([11, 22, 33]);
     expect(localSynth).toHaveBeenCalledWith(

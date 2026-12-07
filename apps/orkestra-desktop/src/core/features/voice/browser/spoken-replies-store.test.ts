@@ -135,8 +135,13 @@ describe('SpokenRepliesStore', () => {
     await vi.waitFor(() => expect(store.playback?.status).toBe('playing'));
     expect(audios[0]?.play).toHaveBeenCalledTimes(2);
 
-    store.setPlaybackRate(1.25);
-    expect(audios[0]?.playbackRate).toBe(1.25);
+    store.setPlaybackRate(1.75);
+    expect(audios[0]?.playbackRate).toBe(1.75);
+    expect(store.playback?.playbackRate).toBe(1.75);
+
+    store.setPlaybackRate(2);
+    expect(audios[0]?.playbackRate).toBe(2);
+    expect(store.playback?.playbackRate).toBe(2);
   });
 
   it('uzun özetleri parçalayıp sıradaki cümleyi önden hazırlar ve kesintisiz devam eder', async () => {

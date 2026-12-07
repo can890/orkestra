@@ -1,34 +1,21 @@
-import { Badge, Button, Popover, Switch, toast, Tooltip } from '@orkestra/ui/react/primitives';
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import {
-  ChevronDown,
-  Download,
-  Headphones,
-  LoaderCircle,
-  Pause,
-  Play,
-  SlidersHorizontal,
-  Square,
-  Volume2,
-} from 'lucide-react';
+import { Button, toast, Tooltip } from '@orkestra/ui/react/primitives';
+import { useQuery } from '@tanstack/react-query';
+import { LoaderCircle, Pause, Play, SlidersHorizontal, Square, Volume2 } from 'lucide-react';
 import { reaction } from 'mobx';
 import { observer } from 'mobx-react-lite';
-import { useEffect, useState } from 'react';
+import { useEffect } from 'react';
 import { settingsViewDef } from '@core/features/settings/contributions/views';
 import { getVoiceClient } from '@core/features/voice/api/browser/client';
 import {
   DEFAULT_LOCAL_TTS_EMOTION,
   DEFAULT_LOCAL_TTS_VOICE_ID,
   DEFAULT_VOICE_PREFERENCES,
+  formatPlaybackRate,
   getPocketVoiceLabel,
   getTtsEmotionLabel,
-  POCKET_TTS_EMOTIONS,
-  POCKET_TTS_VOICES,
   type TtsEmotion,
-  type VoicePreferences,
   type VoiceStatus,
 } from '@core/features/voice/api/contract';
-import { voiceErrorMessage } from '@core/features/voice/api/voice-errors';
 import {
   finalAssistantText,
   latestAssistantSummary,
@@ -38,15 +25,12 @@ import {
 import { getSpokenRepliesStore } from '@core/features/voice/contributions/app-stores';
 import { getNavigation } from '@core/primitives/navigation/browser/navigation-selectors';
 
-// Sohbet içindeki sesli özet kontrolleri:
-// 1) SpokenRepliesControl: sohbet üst çubuğunda tek tıkla "Son özeti dinle" + ses/mod seçici popover.
-// 2) SpokenSummaryQuickButton: mesaj yazma kutusu içinde mikrofonun yanında hızlı dinle/duraklat düğmesi.
-// 3) SpokenSummaryNowPlayingBar: özet okunurken yazma kutusunun hemen üstünde beliren canlı oynatma şeridi.
+// Sohbet içindeki sade sesli özet kontrolleri (tüm ses/mod/hız ayarları Ayarlar > Ses'tedir):
+// 1) SpokenRepliesControl: üst çubukta tek tıkla "Dinle / Duraklat / Durdur" + doğrudan Ayarlar > Ses düğmesi.
+// 2) SpokenSummaryQuickButton: mesaj yazma kutusunda mikrofonun yanında hızlı dinle/duraklat düğmesi.
+// 3) SpokenSummaryNowPlayingBar: okuma sürerken yazma kutusunun üstünde ince canlı çubuk + Ayarlar'a geçiş.
 
 export const VOICE_STATUS_QUERY_KEY = ['voice', 'status'] as const;
-
-const PLAYBACK_RATES = [0.9, 1, 1.15, 1.25] as const;
-const VOICE_PREVIEW_SENTENCE = 'Merhaba, ben Sovra. Son özeti bu ses ve modla okuyabilirim.';
 
 /** ACP sohbet deposunun sesli özet bileşenlerinin ihtiyaç duyduğu yapısal alt kümesi. */
 export type SpokenRepliesSource = {
@@ -79,61 +63,25 @@ function readLatestSummary(source: SpokenRepliesSource): { turnId: string; text:
   return latestAssistantSummary(displayTurns, activeTurnSnapshot);
 }
 
+function openVoiceSettings(): void {
+  getNavigation().navigate(settingsViewDef({ tab: 'voice' }));
+}
+
 function useVoiceSummaryController(source: SpokenRepliesSource) {
-  const queryClient = useQueryClient();
   const spoken = getSpokenRepliesStore();
   const statusQuery = useQuery({
     queryKey: VOICE_STATUS_QUERY_KEY,
     queryFn: fetchVoiceStatus,
-    staleTime: 60_000,
+    staleTime: 15_000,
     retry: false,
   });
 
   const preferences = statusQuery.data?.preferences ?? DEFAULT_VOICE_PREFERENCES;
   const effectiveTts = statusQuery.data?.effectiveTtsProvider ?? 'local-pocket';
-  const localTts = statusQuery.data?.localTts;
   const activeVoiceId = preferences.localTtsVoice || DEFAULT_LOCAL_TTS_VOICE_ID;
   const activeEmotion: TtsEmotion = preferences.localTtsEmotion || DEFAULT_LOCAL_TTS_EMOTION;
   const activeRate = preferences.ttsPlaybackRate ?? 1;
-
-  const savePreferences = useMutation({
-    mutationFn: async (patch: Partial<VoicePreferences>) => {
-      const result = await (await getVoiceClient()).setPreferences(patch);
-      if (!result.success) throw new Error(voiceErrorMessage(result.error));
-      return result.data;
-    },
-    onMutate: async (patch) => {
-      await queryClient.cancelQueries({ queryKey: VOICE_STATUS_QUERY_KEY });
-      const previous = queryClient.getQueryData<VoiceStatus>(VOICE_STATUS_QUERY_KEY);
-      if (previous) {
-        queryClient.setQueryData<VoiceStatus>(VOICE_STATUS_QUERY_KEY, {
-          ...previous,
-          preferences: { ...previous.preferences, ...patch },
-        });
-      }
-      return { previous };
-    },
-    onError: (error, _patch, context) => {
-      if (context?.previous) queryClient.setQueryData(VOICE_STATUS_QUERY_KEY, context.previous);
-      toast.error('Ses tercihi kaydedilemedi', { description: error.message });
-    },
-    onSettled: () => void queryClient.invalidateQueries({ queryKey: VOICE_STATUS_QUERY_KEY }),
-  });
-
-  const installLocal = useMutation({
-    mutationFn: async () => {
-      const result = await (await getVoiceClient()).installLocalTts();
-      if (!result.success) throw new Error(voiceErrorMessage(result.error));
-      return result.data;
-    },
-    onSuccess: () => {
-      toast.success('Yerel Türkçe ses motoru hazır');
-      void queryClient.invalidateQueries({ queryKey: VOICE_STATUS_QUERY_KEY });
-    },
-    onError: (error) => {
-      toast.error('Yerel ses motoru kurulamadı', { description: error.message });
-    },
-  });
+  const autoEnabled = Boolean(preferences.autoSpeakReplies) || spoken.isEnabled(source.conversationId);
 
   const { conversationId } = source;
   const summary = readLatestSummary(source);
@@ -142,20 +90,16 @@ function useVoiceSummaryController(source: SpokenRepliesSource) {
       ? spoken.playback
       : null;
 
-  const speakLatest = (override?: { voiceId?: string; emotion?: TtsEmotion }) => {
+  const speakLatest = () => {
     const latest = readLatestSummary(source);
     if (!latest) {
       toast.info('Bu sohbette henüz seslendirilecek bir özet yok.');
       return;
     }
-    const voiceId =
-      effectiveTts === 'elevenlabs'
-        ? preferences.ttsVoiceId
-        : (override?.voiceId ?? activeVoiceId);
-    const emotion = override?.emotion ?? activeEmotion;
+    const voiceId = effectiveTts === 'elevenlabs' ? preferences.ttsVoiceId : activeVoiceId;
     void spoken.speak(conversationId, latest.text, {
       voiceId,
-      emotion,
+      emotion: activeEmotion,
       playbackRate: activeRate,
     });
   };
@@ -172,344 +116,46 @@ function useVoiceSummaryController(source: SpokenRepliesSource) {
     spoken.togglePause();
   };
 
-  const selectVoice = (voiceId: string) => {
-    savePreferences.mutate({ localTtsVoice: voiceId });
-    if (playback && playback.status !== 'paused') {
-      speakLatest({ voiceId, emotion: activeEmotion });
-    }
-  };
-
-  const selectEmotion = (emotion: TtsEmotion) => {
-    savePreferences.mutate({ localTtsEmotion: emotion });
-    if (playback && playback.status !== 'paused') {
-      speakLatest({ voiceId: activeVoiceId, emotion });
-    }
-  };
-
-  const selectRate = (rate: number) => {
-    spoken.setPlaybackRate(rate);
-    savePreferences.mutate({ ttsPlaybackRate: rate });
-  };
-
-  const previewVoice = (voiceId: string) => {
-    void spoken.speak(`__preview:${conversationId}:${voiceId}`, VOICE_PREVIEW_SENTENCE, {
-      voiceId,
-      emotion: activeEmotion,
-      playbackRate: activeRate,
-      isPreview: true,
-    });
-  };
-
-  const toggleAutoRead = () => {
-    const nowEnabled = spoken.toggle(conversationId);
-    if (nowEnabled && !source.affordances.isWorking) {
-      const turn = readLatestTurn(source);
-      if (turn) spoken.markTurnSeen(conversationId, turn.id);
-    }
-  };
-
-  const availableVoiceIds = localTts?.voices?.length
-    ? localTts.voices
-    : POCKET_TTS_VOICES.map((v) => v.id);
-  const voiceChoices = POCKET_TTS_VOICES.filter((v) => availableVoiceIds.includes(v.id));
+  const voiceLabel =
+    effectiveTts === 'elevenlabs'
+      ? (preferences.ttsVoiceName ?? 'Ses')
+      : getPocketVoiceLabel(activeVoiceId);
+  const emotionLabel = getTtsEmotionLabel(activeEmotion);
 
   return {
     spoken,
-    statusQuery,
     preferences,
     effectiveTts,
-    localTts,
     activeVoiceId,
     activeEmotion,
     activeRate,
-    voiceChoices: voiceChoices.length > 0 ? voiceChoices : POCKET_TTS_VOICES,
+    voiceLabel,
+    emotionLabel,
     summary,
     playback,
-    autoEnabled: spoken.isEnabled(conversationId),
-    installLocal,
-    speakLatest,
+    autoEnabled,
     handlePrimaryToggle,
-    selectVoice,
-    selectEmotion,
-    selectRate,
-    previewVoice,
-    toggleAutoRead,
   };
 }
 
-function VoiceSummaryPopoverContent({
-  source,
-  onClose,
-}: {
-  source: SpokenRepliesSource;
-  onClose: () => void;
-}) {
-  const ctrl = useVoiceSummaryController(source);
-  const activeVoiceLabel =
-    ctrl.effectiveTts === 'elevenlabs'
-      ? (ctrl.preferences.ttsVoiceName ?? ctrl.preferences.ttsVoiceId)
-      : getPocketVoiceLabel(ctrl.activeVoiceId);
-  const activeEmotionLabel = getTtsEmotionLabel(ctrl.activeEmotion);
-  const isLocalReady = ctrl.localTts?.available ?? false;
-  const usingPocket = ctrl.effectiveTts !== 'elevenlabs';
-
-  return (
-    <div className="flex w-[336px] max-w-[90vw] flex-col gap-3 p-3 text-xs">
-      <div className="flex items-start justify-between gap-2">
-        <div className="min-w-0">
-          <div className="flex items-center gap-1.5 font-semibold text-foreground">
-            <Headphones className="size-3.5 text-emerald-400" aria-hidden="true" />
-            <span>Sesli Özet</span>
-          </div>
-          <div className="mt-0.5 text-[11px] text-foreground-muted">
-            {usingPocket
-              ? isLocalReady
-                ? 'Gömülü yerel Türkçe motor aktif'
-                : 'Yerel Türkçe ses motoru kurulu değil'
-              : 'ElevenLabs bulut sesi aktif'}
-          </div>
-        </div>
-        <Badge
-          variant="soft"
-          tone={isLocalReady || ctrl.effectiveTts === 'elevenlabs' ? 'success' : 'warning'}
-          className="shrink-0 text-[10px]"
-        >
-          {usingPocket ? `${activeVoiceLabel} · ${activeEmotionLabel}` : activeVoiceLabel}
-        </Badge>
-      </div>
-
-      {usingPocket && ctrl.statusQuery.isSuccess && !isLocalReady && (
-        <div className="flex flex-col gap-2 rounded-md border border-amber-500/30 bg-amber-500/10 p-2.5 text-[11px] text-amber-100">
-          <span>
-            Gömülü Pocket TTS Türkçe ortamı henüz hazır değil. Tek tıkla uygulama içine
-            kurabilirsiniz.
-          </span>
-          <div className="flex items-center gap-1.5">
-            <Button
-              type="button"
-              variant="secondary"
-              size="xs"
-              disabled={ctrl.installLocal.isPending}
-              onClick={() => ctrl.installLocal.mutate()}
-            >
-              {ctrl.installLocal.isPending ? (
-                <LoaderCircle className="size-3 animate-spin" />
-              ) : (
-                <Download className="size-3" />
-              )}
-              {ctrl.installLocal.isPending ? 'Kuruluyor…' : 'Yerel Motoru Kur'}
-            </Button>
-            <Button
-              type="button"
-              variant="ghost"
-              size="xs"
-              onClick={() => {
-                onClose();
-                getNavigation().navigate(settingsViewDef({ tab: 'voice' }));
-              }}
-            >
-              Ses Ayarları
-            </Button>
-          </div>
-        </div>
-      )}
-
-      {usingPocket && (
-        <>
-          <div className="flex flex-col gap-1.5">
-            <div className="flex items-center justify-between text-[11px] font-medium text-foreground-muted">
-              <span>Konuşacak Ses</span>
-              <span className="text-[10px] opacity-75">Önizlemek için ▶ tıklayın</span>
-            </div>
-            <div className="grid grid-cols-2 gap-1.5">
-              {ctrl.voiceChoices.map((voice) => {
-                const selected = ctrl.activeVoiceId === voice.id;
-                const previewKey = `__preview:${source.conversationId}:${voice.id}`;
-                const previewing = ctrl.spoken.playback?.conversationId === previewKey;
-                return (
-                  <div
-                    key={voice.id}
-                    className={`flex items-center justify-between gap-1 rounded-md border px-2 py-1.5 transition-colors ${
-                      selected
-                        ? 'border-emerald-500/50 bg-emerald-500/12 text-foreground'
-                        : 'border-border/70 bg-foreground/[0.02] text-foreground-muted hover:border-border hover:bg-foreground/[0.05] hover:text-foreground'
-                    }`}
-                  >
-                    <button
-                      type="button"
-                      onClick={() => ctrl.selectVoice(voice.id)}
-                      className="flex min-w-0 flex-1 cursor-pointer flex-col text-left"
-                      aria-pressed={selected}
-                    >
-                      <span className="truncate font-medium text-foreground">{voice.name}</span>
-                      <span className="truncate text-[10px] text-foreground-muted">
-                        {voice.description}
-                      </span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={(event) => {
-                        event.stopPropagation();
-                        if (previewing) {
-                          ctrl.spoken.stop();
-                        } else {
-                          ctrl.previewVoice(voice.id);
-                        }
-                      }}
-                      aria-label={`${voice.name} sesini önizle`}
-                      title={`${voice.name} sesini dinle`}
-                      className="inline-flex size-5 shrink-0 cursor-pointer items-center justify-center rounded text-foreground-muted transition-colors hover:bg-foreground/[0.1] hover:text-foreground"
-                    >
-                      {previewing ? (
-                        ctrl.spoken.playback?.status === 'loading' ? (
-                          <LoaderCircle className="size-3 animate-spin text-emerald-400" />
-                        ) : (
-                          <Square className="size-2.5 text-emerald-400" />
-                        )
-                      ) : (
-                        <Play className="size-2.5" />
-                      )}
-                    </button>
-                  </div>
-                );
-              })}
-            </div>
-          </div>
-
-          <div className="flex flex-col gap-1.5">
-            <div className="text-[11px] font-medium text-foreground-muted">
-              Konuşma Modu (Mood)
-            </div>
-            <div className="grid grid-cols-3 gap-1">
-              {POCKET_TTS_EMOTIONS.map((emotion) => {
-                const selected = ctrl.activeEmotion === emotion.id;
-                return (
-                  <button
-                    key={emotion.id}
-                    type="button"
-                    onClick={() => ctrl.selectEmotion(emotion.id)}
-                    aria-pressed={selected}
-                    title={emotion.hint}
-                    className={`cursor-pointer rounded-md border px-2 py-1 text-center text-[11px] font-medium transition-colors ${
-                      selected
-                        ? 'border-emerald-500/50 bg-emerald-500/15 text-emerald-200'
-                        : 'border-border/70 bg-foreground/[0.02] text-foreground-muted hover:border-border hover:bg-foreground/[0.06] hover:text-foreground'
-                    }`}
-                  >
-                    {emotion.label}
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-        </>
-      )}
-
-      <div className="flex items-center justify-between gap-2 border-t border-border/60 pt-2">
-        <span className="text-[11px] text-foreground-muted">Okuma hızı</span>
-        <div className="flex items-center gap-1">
-          {PLAYBACK_RATES.map((rate) => {
-            const active = Math.abs(ctrl.activeRate - rate) < 0.02;
-            return (
-              <button
-                key={rate}
-                type="button"
-                onClick={() => ctrl.selectRate(rate)}
-                aria-pressed={active}
-                className={`cursor-pointer rounded px-1.5 py-0.5 text-[11px] tabular-nums transition-colors ${
-                  active
-                    ? 'bg-emerald-500/20 font-medium text-emerald-200'
-                    : 'text-foreground-muted hover:bg-foreground/[0.08] hover:text-foreground'
-                }`}
-              >
-                {rate}×
-              </button>
-            );
-          })}
-        </div>
-      </div>
-
-      <div className="flex items-center justify-between gap-2 border-t border-border/60 pt-2">
-        <div className="min-w-0">
-          <div className="text-[11px] font-medium text-foreground">Otomatik sesli oku</div>
-          <div className="text-[10px] text-foreground-muted">
-            Her yeni özet tamamlandığında kendiliğinden okur
-          </div>
-        </div>
-        <Switch
-          aria-label="Yeni yanıt bitince otomatik oku"
-          checked={ctrl.autoEnabled}
-          onCheckedChange={ctrl.toggleAutoRead}
-        />
-      </div>
-
-      <div className="flex items-center gap-1.5 border-t border-border/60 pt-2">
-        <Button
-          type="button"
-          variant={ctrl.playback ? 'secondary' : 'primary'}
-          size="xs"
-          className="flex-1 justify-center"
-          disabled={!ctrl.playback && !ctrl.summary}
-          onClick={() => {
-            if (ctrl.playback) {
-              ctrl.spoken.stop();
-            } else {
-              ctrl.speakLatest();
-              onClose();
-            }
-          }}
-        >
-          {ctrl.playback ? (
-            <>
-              <Square className="size-3" aria-hidden="true" />
-              Okumayı Durdur
-            </>
-          ) : (
-            <>
-              <Volume2 className="size-3.5" aria-hidden="true" />
-              Son Özeti Şimdi Dinle
-            </>
-          )}
-        </Button>
-        <Tooltip.Root>
-          <Tooltip.Trigger
-            render={
-              <Button
-                type="button"
-                variant="ghost"
-                size="xs"
-                icon
-                aria-label="Ses ayarlarını aç"
-                onClick={() => {
-                  onClose();
-                  getNavigation().navigate(settingsViewDef({ tab: 'voice' }));
-                }}
-              >
-                <SlidersHorizontal className="size-3.5" aria-hidden="true" />
-              </Button>
-            }
-          />
-          <Tooltip.Content>Ses ayarları</Tooltip.Content>
-        </Tooltip.Root>
-      </div>
-    </div>
-  );
-}
-
-/** Sohbet üst çubuğundaki ana sesli özet kontrolü: tek tıkla dinle + ses ve mod seçici. */
+/** Sohbet üst çubuğundaki sade sesli özet kontrolü: tek tıkla dinle + doğrudan Ayarlar > Ses'e geçiş. */
 export const SpokenRepliesControl = observer(function SpokenRepliesControl({
   source,
 }: {
   source: SpokenRepliesSource;
 }) {
-  const [popoverOpen, setPopoverOpen] = useState(false);
   const ctrl = useVoiceSummaryController(source);
-  const { spoken, playback, autoEnabled, summary } = ctrl;
+  const { spoken, playback, autoEnabled, summary, voiceLabel, emotionLabel, activeRate } = ctrl;
   const { conversationId } = source;
 
-  // Otomatik okuma açıksa her yeni tur tamamlandığında son özeti seçili ses & modla okur.
+  // Otomatik okuma açıksa her yeni tur tamamlandığında son özeti seçili ses, mod ve hızla okur.
   useEffect(() => {
     if (!autoEnabled) return;
+    // Zaten tamamlanmış eski yanıt otomatik tetiklenmesin.
+    if (!source.affordances.isWorking) {
+      const existing = readLatestTurn(source);
+      if (existing) spoken.markTurnSeen(conversationId, existing.id);
+    }
     let timer: ReturnType<typeof setTimeout> | null = null;
     const dispose = reaction(
       () => source.affordances.isWorking,
@@ -524,11 +170,21 @@ export const SpokenRepliesControl = observer(function SpokenRepliesControl({
               ctrl.effectiveTts === 'elevenlabs'
                 ? ctrl.preferences.ttsVoiceId
                 : ctrl.activeVoiceId;
-            spoken.speakTurn(conversationId, turn.id, text, {
-              voiceId,
-              emotion: ctrl.activeEmotion,
-              playbackRate: ctrl.activeRate,
-            });
+            if (!spoken.isEnabled(conversationId)) {
+              // Küresel otomatik okuma tercihi açıksa doğrudan speak ile oku (aynı turu tekrarlamadan).
+              spoken.markTurnSeen(conversationId, turn.id);
+              void spoken.speak(conversationId, text, {
+                voiceId,
+                emotion: ctrl.activeEmotion,
+                playbackRate: ctrl.activeRate,
+              });
+            } else {
+              spoken.speakTurn(conversationId, turn.id, text, {
+                voiceId,
+                emotion: ctrl.activeEmotion,
+                playbackRate: ctrl.activeRate,
+              });
+            }
           }
         }, SETTLE_DELAY_MS);
       }
@@ -549,12 +205,7 @@ export const SpokenRepliesControl = observer(function SpokenRepliesControl({
     ctrl.activeRate,
   ]);
 
-  const voiceLabel =
-    ctrl.effectiveTts === 'elevenlabs'
-      ? (ctrl.preferences.ttsVoiceName ?? 'Ses')
-      : getPocketVoiceLabel(ctrl.activeVoiceId);
-  const emotionLabel = getTtsEmotionLabel(ctrl.activeEmotion);
-
+  const rateText = activeRate !== 1 ? ` · ${formatPlaybackRate(activeRate)}` : '';
   const primaryTooltip = playback
     ? playback.status === 'loading'
       ? 'Ses hazırlanıyor… (iptal için tıklayın)'
@@ -562,7 +213,7 @@ export const SpokenRepliesControl = observer(function SpokenRepliesControl({
         ? 'Okumaya devam et'
         : 'Okumayı duraklat'
     : summary
-      ? `Son özeti sesli dinle (${voiceLabel} · ${emotionLabel})`
+      ? `Son özeti sesli dinle (${voiceLabel} · ${emotionLabel}${rateText})`
       : 'Henüz seslendirilecek bir özet yok';
 
   return (
@@ -630,28 +281,29 @@ export const SpokenRepliesControl = observer(function SpokenRepliesControl({
         </Tooltip.Root>
       )}
 
-      <Popover.Root open={popoverOpen} onOpenChange={setPopoverOpen}>
-        <Popover.Trigger
+      <Tooltip.Root>
+        <Tooltip.Trigger
           render={
             <Button
               type="button"
               variant="ghost"
               size="xs"
-              aria-label="Ses ve konuşma modunu seç"
-              title={`Ses ve mod seç (${voiceLabel} · ${emotionLabel})`}
-              className="gap-0.5 rounded-l-none border-l border-border/50 px-1.5 text-foreground-muted hover:text-foreground"
+              aria-label="Ses ayarlarına git"
+              onClick={openVoiceSettings}
+              className="gap-1 rounded-l-none border-l border-border/50 px-1.5 text-foreground-muted hover:text-foreground"
             >
-              <span className="max-w-[92px] truncate text-[10.5px] @max-[40rem]:hidden">
+              <span className="max-w-[96px] truncate text-[10.5px] @max-[40rem]:hidden">
                 {voiceLabel}
+                {rateText}
               </span>
-              <ChevronDown className="size-3 opacity-80" aria-hidden />
+              <SlidersHorizontal className="size-3 opacity-80" aria-hidden />
             </Button>
           }
         />
-        <Popover.Content align="end" side="bottom" className="p-0">
-          <VoiceSummaryPopoverContent source={source} onClose={() => setPopoverOpen(false)} />
-        </Popover.Content>
-      </Popover.Root>
+        <Tooltip.Content>
+          Ses ayarlarına git ({voiceLabel} · {emotionLabel} · {formatPlaybackRate(activeRate)})
+        </Tooltip.Content>
+      </Tooltip.Root>
     </div>
   );
 });
@@ -665,9 +317,8 @@ export const SpokenSummaryQuickButton = observer(function SpokenSummaryQuickButt
   disabled?: boolean;
 }) {
   const ctrl = useVoiceSummaryController(source);
-  const { playback, summary } = ctrl;
-  const voiceLabel = getPocketVoiceLabel(ctrl.activeVoiceId);
-  const emotionLabel = getTtsEmotionLabel(ctrl.activeEmotion);
+  const { playback, summary, voiceLabel, emotionLabel, activeRate } = ctrl;
+  const rateText = activeRate !== 1 ? ` · ${formatPlaybackRate(activeRate)}` : '';
 
   const label = playback
     ? playback.status === 'loading'
@@ -676,7 +327,7 @@ export const SpokenSummaryQuickButton = observer(function SpokenSummaryQuickButt
         ? 'Son özeti okumaya devam et'
         : 'Son özet okumasını duraklat'
     : summary
-      ? `Son özeti sesli dinle (${voiceLabel} · ${emotionLabel})`
+      ? `Son özeti sesli dinle (${voiceLabel} · ${emotionLabel}${rateText})`
       : 'Henüz seslendirilecek özet yok';
 
   return (
@@ -717,7 +368,6 @@ export const SpokenSummaryNowPlayingBar = observer(function SpokenSummaryNowPlay
 }: {
   source: SpokenRepliesSource;
 }) {
-  const [popoverOpen, setPopoverOpen] = useState(false);
   const ctrl = useVoiceSummaryController(source);
   const { playback, spoken } = ctrl;
 
@@ -728,6 +378,7 @@ export const SpokenSummaryNowPlayingBar = observer(function SpokenSummaryNowPlay
       ? (ctrl.preferences.ttsVoiceName ?? 'Ses')
       : getPocketVoiceLabel(playback.voiceId ?? ctrl.activeVoiceId);
   const emotionLabel = getTtsEmotionLabel(playback.emotion ?? ctrl.activeEmotion);
+  const rateLabel = formatPlaybackRate(playback.playbackRate ?? ctrl.activeRate);
 
   return (
     <div
@@ -760,25 +411,18 @@ export const SpokenSummaryNowPlayingBar = observer(function SpokenSummaryNowPlay
       </div>
 
       <div className="flex shrink-0 items-center gap-1">
-        <Popover.Root open={popoverOpen} onOpenChange={setPopoverOpen}>
-          <Popover.Trigger
-            render={
-              <button
-                type="button"
-                className="inline-flex cursor-pointer items-center gap-1 rounded border border-emerald-400/25 bg-emerald-500/15 px-1.5 py-0.5 text-[10.5px] text-emerald-100 transition-colors hover:bg-emerald-500/25"
-                title="Ses ve konuşma modunu değiştir"
-              >
-                <span>
-                  {voiceLabel} · {emotionLabel}
-                </span>
-                <ChevronDown className="size-2.5 opacity-80" aria-hidden />
-              </button>
-            }
-          />
-          <Popover.Content align="end" side="top" className="p-0">
-            <VoiceSummaryPopoverContent source={source} onClose={() => setPopoverOpen(false)} />
-          </Popover.Content>
-        </Popover.Root>
+        <button
+          type="button"
+          onClick={openVoiceSettings}
+          aria-label="Ses ayarlarına git"
+          title="Ses, mod ve hız ayarlarını aç"
+          className="inline-flex cursor-pointer items-center gap-1 rounded border border-emerald-400/25 bg-emerald-500/15 px-1.5 py-0.5 text-[10.5px] text-emerald-100 transition-colors hover:bg-emerald-500/25"
+        >
+          <span>
+            {voiceLabel} · {emotionLabel} · {rateLabel}
+          </span>
+          <SlidersHorizontal className="size-2.5 opacity-80" aria-hidden />
+        </button>
 
         {playback.status !== 'loading' && (
           <button

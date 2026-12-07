@@ -15,6 +15,8 @@ import { voiceErrorMessage, voiceErrorNeedsSettings } from '@core/features/voice
 export type AudioLike = {
   src: string;
   playbackRate?: number;
+  defaultPlaybackRate?: number;
+  preservesPitch?: boolean;
   onended: ((event: Event) => void) | null;
   onerror: ((event: Event | string) => void) | null;
   play(): Promise<void>;
@@ -46,6 +48,7 @@ export type SpokenPlayback = {
   sourceMarkdown: string;
   voiceId?: string;
   emotion?: TtsEmotion;
+  playbackRate: number;
   isPreview?: boolean;
 };
 
@@ -69,7 +72,21 @@ type ActiveSession = {
 
 function clampPlaybackRate(rate: number | undefined): number {
   if (typeof rate !== 'number' || !Number.isFinite(rate)) return 1;
-  return Math.max(0.75, Math.min(1.5, rate));
+  return Math.max(0.75, Math.min(2.5, rate));
+}
+
+function applyAudioPlaybackRate(audio: AudioLike, rate: number): void {
+  try {
+    audio.defaultPlaybackRate = rate;
+    audio.playbackRate = rate;
+    audio.preservesPitch = true;
+    const webkitAudio = audio as AudioLike & { webkitPreservesPitch?: boolean };
+    if ('webkitPreservesPitch' in webkitAudio) {
+      webkitAudio.webkitPreservesPitch = true;
+    }
+  } catch {
+    // Test veya kısıtlı ortamlarda bazı alanlar salt-okunur olabilir.
+  }
 }
 
 export class SpokenRepliesStore {
@@ -114,8 +131,11 @@ export class SpokenRepliesStore {
   setPlaybackRate(rate: number): void {
     const clamped = clampPlaybackRate(rate);
     this.playbackRate = clamped;
-    if (this.audio && 'playbackRate' in this.audio) {
-      this.audio.playbackRate = clamped;
+    if (this.audio) {
+      applyAudioPlaybackRate(this.audio, clamped);
+    }
+    if (this.playback) {
+      this.setPlayback({ ...this.playback, playbackRate: clamped });
     }
   }
 
@@ -248,6 +268,7 @@ export class SpokenRepliesStore {
       sourceMarkdown: session.sourceMarkdown,
       voiceId: session.synthOptions?.voiceId,
       emotion: session.synthOptions?.emotion,
+      playbackRate: this.playbackRate,
       isPreview: session.isPreview,
     });
 
@@ -287,15 +308,14 @@ export class SpokenRepliesStore {
       this.stop();
       this.deps.onError('Ses oynatılamadı.', false);
     };
+    applyAudioPlaybackRate(audio, this.playbackRate);
     audio.src = url;
-    try {
-      audio.playbackRate = this.playbackRate;
-    } catch {
-      // Test veya kısıtlı ortamlarda salt-okunur olabilir.
-    }
+    applyAudioPlaybackRate(audio, this.playbackRate);
 
     try {
       await audio.play();
+      // Chromium src yüklerken playbackRate'i defaultPlaybackRate'e çekebilir; play() sonrası yinele.
+      applyAudioPlaybackRate(audio, this.playbackRate);
       if (session.generation === this.generation) {
         this.setPlayback({
           conversationId: session.conversationId,
@@ -305,6 +325,7 @@ export class SpokenRepliesStore {
           sourceMarkdown: session.sourceMarkdown,
           voiceId: session.synthOptions?.voiceId,
           emotion: session.synthOptions?.emotion,
+          playbackRate: this.playbackRate,
           isPreview: session.isPreview,
         });
       }

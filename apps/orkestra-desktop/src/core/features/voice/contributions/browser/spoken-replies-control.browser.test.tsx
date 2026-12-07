@@ -23,10 +23,7 @@ import {
 
 let currentPrefs: VoicePreferences = { ...DEFAULT_VOICE_PREFERENCES };
 let activeStore!: SpokenRepliesStore;
-const setPreferencesSpy = vi.fn(async (patch: Partial<VoicePreferences>) => {
-  currentPrefs = { ...currentPrefs, ...patch };
-  return ok(currentPrefs);
-});
+const navigateSpy = vi.fn();
 const synthesizeSpy = vi.fn(async () =>
   ok(new Blob([new Uint8Array([1, 2, 3])], { type: 'audio/mpeg' }))
 );
@@ -34,11 +31,15 @@ const synthesizeSpy = vi.fn(async () =>
 class FakeAudio implements AudioLike {
   src = '';
   playbackRate = 1;
+  defaultPlaybackRate = 1;
+  preservesPitch = true;
   onended: ((event: Event) => void) | null = null;
   onerror: ((event: Event | string) => void) | null = null;
   play = vi.fn(async () => {});
   pause = vi.fn(() => {});
 }
+
+let createdAudios: FakeAudio[] = [];
 
 vi.mock('@core/features/voice/api/browser/client', () => ({
   getVoiceClient: async () => ({
@@ -59,8 +60,6 @@ vi.mock('@core/features/voice/api/browser/client', () => ({
       secureStorageAvailable: true,
       preferences: currentPrefs,
     }),
-    setPreferences: setPreferencesSpy,
-    installLocalTts: vi.fn(),
   }),
 }));
 
@@ -69,7 +68,7 @@ vi.mock('@core/features/voice/contributions/app-stores', () => ({
 }));
 
 vi.mock('@core/primitives/navigation/browser/navigation-selectors', () => ({
-  getNavigation: () => ({ navigate: vi.fn() }),
+  getNavigation: () => ({ navigate: navigateSpy }),
 }));
 
 function makeSource(summaryText: string): SpokenRepliesSource {
@@ -106,20 +105,30 @@ function renderWithQuery(ui: React.ReactNode) {
 }
 
 beforeEach(() => {
-  currentPrefs = { ...DEFAULT_VOICE_PREFERENCES };
-  setPreferencesSpy.mockClear();
+  currentPrefs = {
+    ...DEFAULT_VOICE_PREFERENCES,
+    localTtsVoice: 'male_2',
+    localTtsEmotion: 'mutlu',
+    ttsPlaybackRate: 1.75,
+  };
+  navigateSpy.mockClear();
   synthesizeSpy.mockClear();
+  createdAudios = [];
   activeStore = new SpokenRepliesStore({
     synthesize: synthesizeSpy,
-    createAudio: () => new FakeAudio(),
+    createAudio: () => {
+      const audio = new FakeAudio();
+      createdAudios.push(audio);
+      return audio;
+    },
     createObjectURL: () => 'blob:mock-1',
     revokeObjectURL: vi.fn(),
     onError: vi.fn(),
   });
 });
 
-describe('SpokenRepliesControl & yazışma içi sesli özet', () => {
-  it('tek tıkla son özeti okur, canlı oynatma çubuğunu gösterir ve ses+mod seçimini kaydeder', async () => {
+describe('SpokenRepliesControl — sohbet içi sade dinleme ve ayarlara yönlendirme', () => {
+  it('açılır pencere açmadan doğrudan Ayarlar > Ses sayfasına gider ve seçili hızda okur', async () => {
     const source = makeSource('Tüm işler bitti, her şey sorunsuz çalışıyor.');
     const screen = await renderWithQuery(
       <div className="flex flex-col gap-3">
@@ -129,10 +138,21 @@ describe('SpokenRepliesControl & yazışma içi sesli özet', () => {
       </div>
     );
 
-    // İlk durumda canlı oynatma çubuğu görünmez.
-    expect(screen.container.querySelector('[data-testid="spoken-summary-now-playing"]')).toBeNull();
+    // Önce güncel tercihler yüklensin.
+    await vi.waitFor(() => {
+      expect(screen.container.textContent).toContain('Kerem');
+      expect(screen.container.textContent).toContain('1.75×');
+    });
 
-    // Yazışma kutusundaki hızlı dinleme düğmesine tıklayarak son özeti başlat.
+    // Üst çubuktaki ayar düğmesine tıklayınca açılır pencere değil doğrudan Ayarlar > Ses açılır.
+    const settingsBtn = screen.container.querySelector<HTMLButtonElement>(
+      'button[aria-label="Ses ayarlarına git"]'
+    )!;
+    settingsBtn.click();
+    expect(navigateSpy).toHaveBeenCalledTimes(1);
+    expect(document.body.textContent).not.toContain('Konuşacak Ses');
+
+    // Yazışma kutusundaki hızlı dinleme düğmesi seçili ses, mod ve 1.75x hızla başlatır.
     const quickBtn = screen.container.querySelector<HTMLButtonElement>(
       '[data-spoken-summary-state="idle"]'
     )!;
@@ -142,47 +162,26 @@ describe('SpokenRepliesControl & yazışma içi sesli özet', () => {
       expect(synthesizeSpy).toHaveBeenCalledWith(
         'Tüm işler bitti, her şey sorunsuz çalışıyor.',
         expect.any(AbortSignal),
-        { voiceId: 'female_2', emotion: 'sakin' }
+        { voiceId: 'male_2', emotion: 'mutlu' }
       );
     });
 
-    // Canlı oynatma çubuğu belirir.
     await vi.waitFor(() => {
-      expect(
-        screen.container.querySelector('[data-testid="spoken-summary-now-playing"]')
-      ).not.toBeNull();
+      const bar = screen.container.querySelector('[data-testid="spoken-summary-now-playing"]');
+      expect(bar).not.toBeNull();
+      expect(bar?.textContent).toContain('Kerem · Mutlu · 1.75×');
     });
+    expect(createdAudios[0]?.playbackRate).toBe(1.75);
+    expect(createdAudios[0]?.defaultPlaybackRate).toBe(1.75);
+    expect(createdAudios[0]?.preservesPitch).toBe(true);
 
-    // Ses ve mod seçici açılır penceresini aç.
-    const pickerTrigger = screen.container.querySelector<HTMLButtonElement>(
-      'button[aria-label="Ses ve konuşma modunu seç"]'
+    // Canlı oynatma çubuğundaki ses etiketine tıklamak da doğrudan Ayarlar > Ses'e gider.
+    const barSettingsBtn = screen.container.querySelector<HTMLButtonElement>(
+      '[data-testid="spoken-summary-now-playing"] button[aria-label="Ses ayarlarına git"]'
     )!;
-    pickerTrigger.click();
+    barSettingsBtn.click();
+    expect(navigateSpy).toHaveBeenCalledTimes(2);
 
-    await vi.waitFor(() => {
-      expect(document.body.textContent).toContain('Konuşacak Ses');
-      expect(document.body.textContent).toContain('Konuşma Modu (Mood)');
-      expect(document.body.textContent).toContain('Kerem');
-      expect(document.body.textContent).toContain('Mutlu');
-    });
-
-    // Kerem sesini ve Mutlu modunu seç.
-    const buttons = Array.from(document.querySelectorAll('button'));
-    const keremBtn = buttons.find((b) => b.textContent?.includes('Kerem'))!;
-    keremBtn.click();
-    await vi.waitFor(() => {
-      expect(setPreferencesSpy).toHaveBeenCalledWith({ localTtsVoice: 'male_2' });
-    });
-
-    const mutluBtn = Array.from(document.querySelectorAll('button')).find(
-      (b) => b.textContent?.trim() === 'Mutlu'
-    )!;
-    mutluBtn.click();
-    await vi.waitFor(() => {
-      expect(setPreferencesSpy).toHaveBeenCalledWith({ localTtsEmotion: 'mutlu' });
-    });
-
-    // Durdurunca oynatma çubuğu kapanır.
     activeStore.stop();
     await vi.waitFor(() => {
       expect(

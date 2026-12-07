@@ -5,12 +5,18 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   ArrowDown,
   ArrowUp,
+  ChevronDown,
+  ChevronRight,
+  Download,
   ExternalLink,
   LoaderCircle,
   Mic,
+  Play,
   RefreshCw,
+  Square,
   Volume2,
 } from 'lucide-react';
+import { observer } from 'mobx-react-lite';
 import { useEffect, useMemo, useState } from 'react';
 import { getVoiceClient } from '@core/features/voice/api/browser/client';
 import {
@@ -19,10 +25,12 @@ import {
   DEFAULT_OPENAI_STT_BASE_URL,
   DEFAULT_OPENAI_STT_MODEL,
   DEFAULT_VOICE_PREFERENCES,
+  formatPlaybackRate,
   getPocketVoiceLabel,
   getTtsEmotionLabel,
   POCKET_TTS_EMOTIONS,
   POCKET_TTS_VOICES,
+  TTS_PLAYBACK_RATES,
   type EffectiveSttProvider,
   type EffectiveTtsProvider,
   type LocalSttEngine,
@@ -42,15 +50,17 @@ import { getSpokenRepliesStore } from '@core/features/voice/contributions/app-st
 import { openExternal } from '@core/primitives/desktop-host/browser/host-client';
 import { detectPlatformContext } from '@core/primitives/keybindings/api';
 
-// Ayarlar > Ses: çevrimdışı yerel Whisper (MLX / faster-whisper), OpenAI uyumlu HTTP
-// (Groq / OpenAI / yerel sunucu) ve ElevenLabs API anahtarı + sesli yanıt tercihleri.
+// Ayarlar > Ses:
+// 1) Üstte sade ve doğrudan kullanılabilir "Sesli Özet" kartı (6 Türkçe ses + önizleme, 6 mod, 0.9x–2x hız, otomatik okuma).
+// 2) Ortada temel "Sesle Yazma (Dikte)" tercihleri.
+// 3) Altta varsayılan kapalı "Gelişmiş Ayarlar ve Bulut Sağlayıcıları" (motor seçimi, testler, Groq/OpenAI/ElevenLabs).
 
 const STATUS_QUERY_KEY = ['voice', 'status'] as const;
 const VOICES_QUERY_KEY = ['voice', 'voices'] as const;
 const API_KEYS_URL = 'https://elevenlabs.io/app/settings/api-keys';
 const GROQ_API_KEYS_URL = 'https://console.groq.com/keys';
-const PREVIEW_ID = '__voice-settings-preview__';
-const PREVIEW_TEXT = 'Merhaba, ben Sovra. Sesli yanıtlar bu sesle okunacak.';
+const PREVIEW_ID_PREFIX = '__voice-settings-preview__';
+const PREVIEW_TEXT = 'Merhaba, ben Sovra. Son özeti seçtiğin ses, mod ve hızla bu şekilde okuyacağım.';
 
 const STT_PROVIDER_OPTIONS: ReadonlyArray<{ value: SttProvider; label: string }> = [
   { value: 'auto', label: 'Otomatik (Yerel → Groq/OpenAI → ElevenLabs)' },
@@ -73,23 +83,6 @@ const KNOWN_LOCAL_MODELS = [
   'Systran/faster-whisper-small',
 ] as const;
 
-function resolveProviderBadge(
-  effectiveProvider: EffectiveSttProvider,
-  localStt: LocalSttStatus | undefined
-): { tone: 'success' | 'info' | 'warning'; label: string } {
-  if (effectiveProvider === 'local') {
-    const engineLabel = localStt?.engine ? LOCAL_ENGINE_LABELS[localStt.engine] : 'Yerel Whisper';
-    return { tone: 'success', label: `Yerel hazır · ${engineLabel}` };
-  }
-  if (effectiveProvider === 'openai-compatible') {
-    return { tone: 'info', label: 'OpenAI Uyumlu / Groq HTTP hazır' };
-  }
-  if (effectiveProvider === 'elevenlabs') {
-    return { tone: 'info', label: 'ElevenLabs Scribe hazır' };
-  }
-  return { tone: 'warning', label: 'Dikte yapılandırılmadı' };
-}
-
 const STT_LANGUAGE_OPTIONS: ReadonlyArray<{ value: string; label: string }> = [
   { value: 'tr', label: 'Türkçe' },
   { value: 'auto', label: 'Otomatik algıla' },
@@ -108,17 +101,27 @@ const TTS_MODEL_OPTIONS: ReadonlyArray<{ value: TtsModelId; label: string }> = [
 ];
 
 const TTS_PROVIDER_OPTIONS: ReadonlyArray<{ value: TtsProvider; label: string }> = [
-  { value: 'auto', label: 'Otomatik (Gömülü Pocket TTS → ElevenLabs)' },
-  { value: 'local-pocket', label: 'Gömülü Yerel (Pocket TTS Türkçe · Çevrimdışı)' },
+  { value: 'auto', label: 'Otomatik (Gömülü Türkçe Ses → ElevenLabs)' },
+  { value: 'local-pocket', label: 'Gömülü Yerel Türkçe Ses (Çevrimdışı)' },
   { value: 'elevenlabs', label: 'ElevenLabs (Bulut)' },
 ];
 
-const TTS_RATE_OPTIONS: ReadonlyArray<{ value: number; label: string }> = [
-  { value: 0.9, label: '0.9× (Yavaş)' },
-  { value: 1, label: '1.0× (Doğal)' },
-  { value: 1.15, label: '1.15× (Hızlı)' },
-  { value: 1.25, label: '1.25× (Çok hızlı)' },
-];
+function resolveProviderBadge(
+  effectiveProvider: EffectiveSttProvider,
+  localStt: LocalSttStatus | undefined
+): { tone: 'success' | 'info' | 'warning'; label: string } {
+  if (effectiveProvider === 'local') {
+    const engineLabel = localStt?.engine ? LOCAL_ENGINE_LABELS[localStt.engine] : 'Yerel Whisper';
+    return { tone: 'success', label: `Hazır · ${engineLabel}` };
+  }
+  if (effectiveProvider === 'openai-compatible') {
+    return { tone: 'info', label: 'OpenAI Uyumlu / Groq hazır' };
+  }
+  if (effectiveProvider === 'elevenlabs') {
+    return { tone: 'info', label: 'ElevenLabs hazır' };
+  }
+  return { tone: 'warning', label: 'Yapılandırılmadı' };
+}
 
 function resolveTtsProviderBadge(
   effectiveProvider: EffectiveTtsProvider,
@@ -127,21 +130,24 @@ function resolveTtsProviderBadge(
   if (effectiveProvider === 'local-pocket') {
     return {
       tone: 'success',
-      label: `Yerel hazır · Pocket TTS Türkçe (${localTts?.voices.length ?? 6} ses)`,
+      label: `Yerel Türkçe ses hazır (${localTts?.voices.length ?? 6} ses)`,
     };
   }
   if (effectiveProvider === 'elevenlabs') {
-    return { tone: 'info', label: 'ElevenLabs bulut sesi hazır' };
+    return { tone: 'info', label: 'ElevenLabs hazır' };
   }
-  return { tone: 'warning', label: 'Sesli okuma motoru kurulu değil' };
+  return { tone: 'warning', label: 'Ses motoru kurulu değil' };
 }
 
 async function fetchStatus(): Promise<VoiceStatus> {
   return (await getVoiceClient()).getStatus();
 }
 
-export function VoiceSettingsPage() {
+export const VoiceSettingsPage = observer(function VoiceSettingsPage() {
   const queryClient = useQueryClient();
+  const spoken = getSpokenRepliesStore();
+  const [advancedOpen, setAdvancedOpen] = useState(false);
+
   const status = useQuery({ queryKey: STATUS_QUERY_KEY, queryFn: fetchStatus });
   const hasApiKey = status.data?.hasApiKey ?? false;
   const hasOpenAiSttApiKey = status.data?.hasOpenAiSttApiKey ?? false;
@@ -151,9 +157,14 @@ export function VoiceSettingsPage() {
   const effectiveTtsProvider = status.data?.effectiveTtsProvider ?? 'none';
   const preferences = status.data?.preferences ?? DEFAULT_VOICE_PREFERENCES;
 
+  const activeVoiceId = preferences.localTtsVoice ?? DEFAULT_LOCAL_TTS_VOICE_ID;
+  const activeEmotion: TtsEmotion = preferences.localTtsEmotion ?? DEFAULT_LOCAL_TTS_EMOTION;
+  const activeRate = preferences.ttsPlaybackRate ?? 1;
+  const usingPocket = effectiveTtsProvider !== 'elevenlabs' && preferences.ttsProvider !== 'elevenlabs';
+
   const voices = useQuery({
     queryKey: VOICES_QUERY_KEY,
-    enabled: hasApiKey,
+    enabled: hasApiKey && advancedOpen,
     staleTime: 5 * 60_000,
     retry: false,
     queryFn: async (): Promise<VoiceSummary[]> => {
@@ -187,10 +198,24 @@ export function VoiceSettingsPage() {
     onSettled: () => void queryClient.invalidateQueries({ queryKey: STATUS_QUERY_KEY }),
   });
 
+  const installLocalTtsMutation = useMutation({
+    mutationFn: async () => {
+      const result = await (await getVoiceClient()).installLocalTts();
+      if (!result.success) throw new Error(voiceErrorMessage(result.error));
+      return result.data;
+    },
+    onSuccess: () => {
+      toast.success('Yerel Türkçe ses motoru kuruldu');
+      void queryClient.invalidateQueries({ queryKey: STATUS_QUERY_KEY });
+    },
+    onError: (error) => {
+      toast.error('Kurulum başarısız', { description: error.message });
+    },
+  });
+
   const voiceOptions = useMemo<VoiceSummary[]>(() => {
     const list = voices.data ?? [];
     if (list.some((voice) => voice.voiceId === preferences.ttsVoiceId)) return list;
-    // Seçili ses listede yoksa (liste yüklenmedi ya da hesapta yok) yine de göster.
     return [
       { voiceId: preferences.ttsVoiceId, name: preferences.ttsVoiceName ?? preferences.ttsVoiceId },
       ...list,
@@ -205,17 +230,51 @@ export function VoiceSettingsPage() {
     return [...new Set(combined)];
   }, [localStt?.cachedModels, preferences.localSttModel]);
 
+  const availablePocketVoices = useMemo(() => {
+    const ids = localTts?.voices?.length ? localTts.voices : POCKET_TTS_VOICES.map((v) => v.id);
+    const filtered = POCKET_TTS_VOICES.filter((v) => ids.includes(v.id));
+    return filtered.length > 0 ? filtered : POCKET_TTS_VOICES;
+  }, [localTts?.voices]);
+
   const providerBadge = resolveProviderBadge(effectiveSttProvider, localStt);
   const ttsProviderBadge = resolveTtsProviderBadge(effectiveTtsProvider, localTts);
   const showLocalModelControls =
     preferences.sttProvider === 'auto' || preferences.sttProvider === 'local';
-  const showLocalTtsControls =
-    preferences.ttsProvider === 'auto' || preferences.ttsProvider === 'local-pocket';
   const showElevenLabsTtsControls =
     preferences.ttsProvider === 'elevenlabs' ||
     (preferences.ttsProvider === 'auto' && effectiveTtsProvider === 'elevenlabs');
 
   const shortcut = detectPlatformContext().os === 'mac' ? '⌘⇧Space' : 'Ctrl+Shift+Space';
+
+  const isAnyPreviewPlaying = Boolean(
+    spoken.playback?.conversationId.startsWith(PREVIEW_ID_PREFIX)
+  );
+
+  const playPreview = (opts?: { voiceId?: string; emotion?: TtsEmotion; rate?: number }) => {
+    const chosenVoice = usingPocket
+      ? (opts?.voiceId ?? activeVoiceId)
+      : preferences.ttsVoiceId;
+    const chosenEmotion = opts?.emotion ?? activeEmotion;
+    const chosenRate = opts?.rate ?? activeRate;
+    const previewKey = `${PREVIEW_ID_PREFIX}:${chosenVoice}`;
+
+    if (spoken.playback?.conversationId === previewKey) {
+      spoken.stop();
+      return;
+    }
+
+    void spoken.speak(previewKey, PREVIEW_TEXT, {
+      voiceId: chosenVoice,
+      emotion: chosenEmotion,
+      playbackRate: chosenRate,
+      isPreview: true,
+    });
+  };
+
+  const handleSelectRate = (rate: number) => {
+    spoken.setPlaybackRate(rate);
+    savePreferences.mutate({ ttsPlaybackRate: rate });
+  };
 
   return (
     <div className="space-y-8 pb-10">
@@ -223,120 +282,241 @@ export function VoiceSettingsPage() {
         sticky
         draggable
         title="Ses"
-        description="Sohbette çevrimdışı yerel Whisper (MLX), Groq/OpenAI veya ElevenLabs ile sesle yazma ve sesli yanıt okuma."
+        description="Son özetleri sesli dinleme, konuşmacı, mod, hız ve sesle yazma ayarları."
       />
 
       {status.data && !status.data.secureStorageAvailable && (
         <Alert.Root status="warning">
           <Alert.Title>Güvenli depolama kullanılamıyor</Alert.Title>
           <Alert.Description>
-            Bu sistemde şifreli anahtar deposu yok; API anahtarı kaydedilemez.
+            Bu sistemde şifreli anahtar deposu yok; bulut API anahtarı kaydedilemez.
           </Alert.Description>
         </Alert.Root>
       )}
 
+      <SettingsSection title="Sesli özet">
+        <div className="space-y-5 p-4">
+          {/* Üst durum ve örnek dinleme çubuğu */}
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center gap-2">
+              <Badge variant="soft" tone={ttsProviderBadge.tone}>
+                {ttsProviderBadge.label}
+              </Badge>
+              <span className="text-xs text-foreground-muted">
+                {usingPocket
+                  ? `${getPocketVoiceLabel(activeVoiceId)} · ${getTtsEmotionLabel(activeEmotion)} · ${formatPlaybackRate(activeRate)}`
+                  : `${preferences.ttsVoiceName ?? preferences.ttsVoiceId} · ${formatPlaybackRate(activeRate)}`}
+              </span>
+            </div>
+
+            <div className="flex items-center gap-2">
+              {usingPocket && status.isSuccess && !localTts?.available ? (
+                <Button
+                  type="button"
+                  variant="primary"
+                  size="sm"
+                  disabled={installLocalTtsMutation.isPending}
+                  onClick={() => installLocalTtsMutation.mutate()}
+                >
+                  {installLocalTtsMutation.isPending ? (
+                    <LoaderCircle className="size-3.5 animate-spin" />
+                  ) : (
+                    <Download className="size-3.5" />
+                  )}
+                  {installLocalTtsMutation.isPending ? 'Kuruluyor…' : 'Yerel Sesi Kur'}
+                </Button>
+              ) : (
+                <Button
+                  type="button"
+                  variant={isAnyPreviewPlaying ? 'secondary' : 'primary'}
+                  size="sm"
+                  disabled={effectiveTtsProvider === 'none' || status.isLoading}
+                  onClick={() => {
+                    if (isAnyPreviewPlaying) {
+                      spoken.stop();
+                    } else {
+                      playPreview();
+                    }
+                  }}
+                >
+                  {isAnyPreviewPlaying ? (
+                    spoken.playback?.status === 'loading' ? (
+                      <>
+                        <LoaderCircle className="size-3.5 animate-spin" />
+                        Hazırlanıyor…
+                      </>
+                    ) : (
+                      <>
+                        <Square className="size-3.5" />
+                        Önizlemeyi Durdur
+                      </>
+                    )
+                  ) : (
+                    <>
+                      <Volume2 className="size-3.5" />
+                      Örnek Dinle
+                    </>
+                  )}
+                </Button>
+              )}
+            </div>
+          </div>
+
+          {usingPocket && (
+            <>
+              {/* Konuşacak Ses */}
+              <div className="space-y-2">
+                <div className="flex items-center justify-between">
+                  <div className="text-xs font-medium text-foreground">Konuşacak ses</div>
+                  <span className="text-[11px] text-foreground-muted">
+                    Dinlemek için ses kartındaki ▶ düğmesine tıklayın
+                  </span>
+                </div>
+                <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
+                  {availablePocketVoices.map((voice) => {
+                    const selected = activeVoiceId === voice.id;
+                    const previewKey = `${PREVIEW_ID_PREFIX}:${voice.id}`;
+                    const previewing = spoken.playback?.conversationId === previewKey;
+                    return (
+                      <div
+                        key={voice.id}
+                        className={`flex items-center justify-between gap-2 rounded-lg border px-3 py-2.5 transition-colors ${
+                          selected
+                            ? 'border-emerald-500/60 bg-emerald-500/12 text-foreground'
+                            : 'border-border/70 bg-foreground/[0.02] text-foreground-muted hover:border-border hover:bg-foreground/[0.05] hover:text-foreground'
+                        }`}
+                      >
+                        <button
+                          type="button"
+                          onClick={() => savePreferences.mutate({ localTtsVoice: voice.id })}
+                          aria-pressed={selected}
+                          className="flex min-w-0 flex-1 cursor-pointer flex-col text-left"
+                        >
+                          <span className="truncate text-sm font-medium text-foreground">
+                            {voice.name}
+                          </span>
+                          <span className="truncate text-[11px] text-foreground-muted">
+                            {voice.description}
+                          </span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => playPreview({ voiceId: voice.id })}
+                          disabled={effectiveTtsProvider === 'none'}
+                          aria-label={`${voice.name} sesini önizle`}
+                          title={`${voice.name} sesini dinle`}
+                          className="inline-flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-md border border-border/60 bg-background/40 text-foreground-muted transition-colors hover:bg-foreground/[0.1] hover:text-foreground disabled:cursor-default disabled:opacity-40"
+                        >
+                          {previewing ? (
+                            spoken.playback?.status === 'loading' ? (
+                              <LoaderCircle className="size-3.5 animate-spin text-emerald-400" />
+                            ) : (
+                              <Square className="size-3 text-emerald-400" />
+                            )
+                          ) : (
+                            <Play className="size-3" />
+                          )}
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Konuşma Modu (Mood) */}
+              <div className="space-y-2">
+                <div className="text-xs font-medium text-foreground">Konuşma modu</div>
+                <div className="grid grid-cols-3 gap-2 sm:grid-cols-6">
+                  {POCKET_TTS_EMOTIONS.map((emotion) => {
+                    const selected = activeEmotion === emotion.id;
+                    return (
+                      <button
+                        key={emotion.id}
+                        type="button"
+                        onClick={() => savePreferences.mutate({ localTtsEmotion: emotion.id })}
+                        aria-pressed={selected}
+                        title={emotion.hint}
+                        className={`flex cursor-pointer flex-col items-center justify-center rounded-lg border px-2.5 py-2 text-center transition-colors ${
+                          selected
+                            ? 'border-emerald-500/60 bg-emerald-500/15 text-emerald-100'
+                            : 'border-border/70 bg-foreground/[0.02] text-foreground-muted hover:border-border hover:bg-foreground/[0.05] hover:text-foreground'
+                        }`}
+                      >
+                        <span className="text-xs font-medium">{emotion.label}</span>
+                        <span className="mt-0.5 text-[10px] opacity-75">
+                          {emotion.hint.split(' ')[0]}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            </>
+          )}
+
+          {/* Okuma Hızı (0.9x – 2x) */}
+          <div className="space-y-2">
+            <div className="flex items-center justify-between">
+              <div className="text-xs font-medium text-foreground">Okuma hızı</div>
+              <span className="text-[11px] text-foreground-muted tabular-nums">
+                Seçili: {formatPlaybackRate(activeRate)}
+              </span>
+            </div>
+            <div className="flex flex-wrap gap-1.5" role="group" aria-label="Okuma hızı">
+              {TTS_PLAYBACK_RATES.map((rate) => {
+                const selected = Math.abs(activeRate - rate) < 0.02;
+                return (
+                  <button
+                    key={rate}
+                    type="button"
+                    onClick={() => handleSelectRate(rate)}
+                    aria-pressed={selected}
+                    className={`min-w-[54px] cursor-pointer rounded-lg border px-3 py-1.5 text-xs font-medium tabular-nums transition-colors ${
+                      selected
+                        ? 'border-emerald-500/60 bg-emerald-500/15 text-emerald-100'
+                        : 'border-border/70 bg-foreground/[0.02] text-foreground-muted hover:border-border hover:bg-foreground/[0.05] hover:text-foreground'
+                    }`}
+                  >
+                    {formatPlaybackRate(rate)}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        </div>
+
+        <SettingsRow
+          label="Yeni özet bitince otomatik seslendir"
+          description="Açıkken yanıt tamamlandığında son özet kendiliğinden okunur; kapalıyken sohbetten tek tıkla dinlersiniz."
+          control={
+            <Switch
+              aria-label="Yeni özet bitince otomatik seslendir"
+              checked={preferences.autoSpeakReplies ?? false}
+              disabled={status.isLoading}
+              onCheckedChange={(checked) =>
+                savePreferences.mutate({ autoSpeakReplies: checked })
+              }
+            />
+          }
+        />
+      </SettingsSection>
+
       <SettingsSection title="Sesle yazma (Dikte)">
         <SettingsRow
-          label="Özel teknik sözlük (customWords)"
-          description="Sık kullandığınız teknik terimleri virgül ile yazın (ör. Sovra, Supabase, TypeScript, Tailscale). Türkçe ekleri koruyarak yazımı düzeltir ve Whisper istemine ekler."
+          label="Durum ve kısayol"
+          description="Sohbet kutusunda konuşarak yazmak için kısayolu veya mikrofon düğmesini kullanın."
           control={
-            <Input
-              defaultValue={(preferences.customWords ?? []).join(', ')}
-              key={(preferences.customWords ?? []).join(',')}
-              placeholder="Sovra, Supabase, TypeScript, Next.js…"
-              className="w-[280px]"
-              disabled={status.isLoading}
-              onBlur={(e) => {
-                const parsed = e.target.value
-                  .split(/[,\n]+/)
-                  .map((w) => w.trim())
-                  .filter(Boolean)
-                  .slice(0, 200);
-                savePreferences.mutate({ customWords: parsed });
-              }}
-            />
+            <div className="flex items-center gap-2">
+              <Badge variant="soft" tone={providerBadge.tone}>
+                {providerBadge.label}
+              </Badge>
+              <span className="text-xs text-foreground-muted">{shortcut}</span>
+            </div>
           }
         />
-        <LocalEngineStatusRow
-          badge={providerBadge}
-          localStt={localStt}
-          loading={status.isLoading}
-          onRefresh={() => void queryClient.invalidateQueries({ queryKey: STATUS_QUERY_KEY })}
-        />
-        <SettingsRow
-          label="Dikte motoru"
-          description="Otomatik kipte varsa yerel çevrimdışı Whisper, yoksa Groq/OpenAI ya da ElevenLabs seçilir."
-          control={
-            <Select.Root
-              value={preferences.sttProvider}
-              onValueChange={(value) =>
-                savePreferences.mutate({ sttProvider: String(value) as SttProvider })
-              }
-              disabled={status.isLoading}
-            >
-              <Select.Trigger className="w-[260px] shrink-0">
-                <Select.Value>
-                  {STT_PROVIDER_OPTIONS.find((option) => option.value === preferences.sttProvider)
-                    ?.label ?? preferences.sttProvider}
-                </Select.Value>
-              </Select.Trigger>
-              <Select.Content align="end">
-                {STT_PROVIDER_OPTIONS.map((option) => (
-                  <Select.Item key={option.value} value={option.value}>
-                    {option.label}
-                  </Select.Item>
-                ))}
-              </Select.Content>
-            </Select.Root>
-          }
-        />
-        {showLocalModelControls && (
-          <>
-            <SettingsRow
-              label="Yerel model"
-              description={
-                localStt?.cachedModels.length
-                  ? `Önbellekte ${localStt.cachedModels.length} model hazır. Otomatik, önbellekteki en iyi modeli seçer.`
-                  : 'Önerilen yerel Whisper modeli (ör. MLX Whisper large-v3-turbo).'
-              }
-              control={
-                <Select.Root
-                  value={preferences.localSttModel}
-                  onValueChange={(value) =>
-                    savePreferences.mutate({ localSttModel: String(value) })
-                  }
-                  disabled={status.isLoading}
-                >
-                  <Select.Trigger className="w-[260px] shrink-0">
-                    <Select.Value>
-                      {preferences.localSttModel === 'auto'
-                        ? `Önerilen (${localStt?.recommendedModel ?? 'otomatik'})`
-                        : preferences.localSttModel}
-                    </Select.Value>
-                  </Select.Trigger>
-                  <Select.Content align="end">
-                    <Select.Item value="auto">
-                      Önerilen ({localStt?.recommendedModel ?? 'otomatik'})
-                    </Select.Item>
-                    {localModelOptions.map((modelId) => (
-                      <Select.Item key={modelId} value={modelId}>
-                        {modelId}
-                      </Select.Item>
-                    ))}
-                  </Select.Content>
-                </Select.Root>
-              }
-            />
-            <CustomPythonPathRow
-              savedPath={preferences.localSttPythonPath ?? ''}
-              disabled={status.isLoading || savePreferences.isPending}
-              onSave={(nextPath) => savePreferences.mutate({ localSttPythonPath: nextPath })}
-            />
-          </>
-        )}
         <SettingsRow
           label="Konuşma dili"
-          description="Dikte edilen konuşmanın dili. Otomatik algılama karışık dilli konuşmalarda işe yarar."
+          description="Dikte edilen konuşmanın dili."
           control={
             <Select.Root
               value={preferences.sttLanguage}
@@ -360,13 +540,8 @@ export function VoiceSettingsPage() {
           }
         />
         <SettingsRow
-          label="Kısayol"
-          description="Sohbet kutusundayken kaydı başlatır ya da durdurur. Esc kaydı iptal eder."
-          control={<span className="text-sm text-foreground-muted">{shortcut}</span>}
-        />
-        <SettingsRow
           label="Dikte bitince otomatik gönder"
-          description="Açıkken kayıt yazıya çevrildiği anda sohbet mesajını bekletmeden doğrudan gönderir."
+          description="Kayıt yazıya çevrildiği anda mesajı bekletmeden gönderir."
           control={
             <Switch
               aria-label="Dikte bitince otomatik gönder"
@@ -380,13 +555,34 @@ export function VoiceSettingsPage() {
         />
         <SettingsRow
           label="Dolgu kelimelerini temizle"
-          description="Yazıya dökülen metinden 'ııı', 'eee', 'um', 'yani,' gibi konuşma tereddütlerini otomatik temizler."
+          description="Konuşma tereddütlerini ('ııı', 'eee', 'yani,' gibi) otomatik temizler."
           control={
             <Switch
               aria-label="Dolgu kelimelerini temizle"
               checked={preferences.removeFillerWords ?? true}
               disabled={status.isLoading}
               onCheckedChange={(checked) => savePreferences.mutate({ removeFillerWords: checked })}
+            />
+          }
+        />
+        <SettingsRow
+          label="Özel teknik sözlük"
+          description="Sık kullandığınız özel terimleri virgülle yazın (ör. Sovra, Supabase, TypeScript)."
+          control={
+            <Input
+              defaultValue={(preferences.customWords ?? []).join(', ')}
+              key={(preferences.customWords ?? []).join(',')}
+              placeholder="Sovra, Supabase, TypeScript…"
+              className="w-[260px]"
+              disabled={status.isLoading}
+              onBlur={(e) => {
+                const parsed = e.target.value
+                  .split(/[,\n]+/)
+                  .map((w) => w.trim())
+                  .filter(Boolean)
+                  .slice(0, 200);
+                savePreferences.mutate({ customWords: parsed });
+              }}
             />
           }
         />
@@ -397,292 +593,290 @@ export function VoiceSettingsPage() {
         />
       </SettingsSection>
 
-      <SettingsSection title="OpenAI Uyumlu / Groq Whisper (Ekonomik Bulut veya Yerel HTTP)">
-        <OpenAiSttEndpointRow
-          baseUrl={preferences.openAiSttBaseUrl ?? DEFAULT_OPENAI_STT_BASE_URL}
-          model={preferences.openAiSttModel ?? DEFAULT_OPENAI_STT_MODEL}
-          disabled={status.isLoading || savePreferences.isPending}
-          onSave={(patch) => savePreferences.mutate(patch)}
-        />
-        <EncryptedApiKeyRow
-          label="API anahtarı"
-          ariaLabel="OpenAI Uyumlu / Groq STT API anahtarı"
-          placeholder="gsk_… veya sk-…"
-          descriptionPrefix="Groq veya OpenAI anahtarı işletim sisteminin güvenli deposunda şifrelenir (localhost sunucularda anahtar gerekmez)."
-          externalUrl={GROQ_API_KEYS_URL}
-          externalLinkLabel="Groq anahtarı al"
-          savedToast="OpenAI uyumlu STT API anahtarı şifreli olarak kaydedildi"
-          removedToast="OpenAI uyumlu STT API anahtarı kaldırıldı"
-          hasApiKey={hasOpenAiSttApiKey}
-          loading={status.isLoading}
-          onSaveKey={async (apiKey) => (await getVoiceClient()).setOpenAiSttApiKey({ apiKey })}
-          onClearKey={async () => (await getVoiceClient()).clearOpenAiSttApiKey()}
-          onChanged={() => void queryClient.invalidateQueries({ queryKey: STATUS_QUERY_KEY })}
-        />
-      </SettingsSection>
+      {/* Gelişmiş ayarlar ve bulut sağlayıcıları varsayılan kapalı tutulur */}
+      <div className="space-y-4">
+        <button
+          type="button"
+          onClick={() => setAdvancedOpen((prev) => !prev)}
+          aria-expanded={advancedOpen}
+          className="flex w-full cursor-pointer items-center justify-between rounded-lg border border-border/70 bg-foreground/[0.02] px-4 py-3 text-left transition-colors hover:bg-foreground/[0.05]"
+        >
+          <div>
+            <div className="text-sm font-medium text-foreground">
+              Gelişmiş ayarlar ve bulut sağlayıcıları
+            </div>
+            <div className="text-xs text-foreground-muted">
+              Motor seçimi, yerel motor testleri, Groq / OpenAI ve ElevenLabs anahtarları
+            </div>
+          </div>
+          {advancedOpen ? (
+            <ChevronDown className="size-4 text-foreground-muted" aria-hidden />
+          ) : (
+            <ChevronRight className="size-4 text-foreground-muted" aria-hidden />
+          )}
+        </button>
 
-      <SettingsSection title="ElevenLabs (Sesli Yanıtlar & Bulut Dikte)">
-        <EncryptedApiKeyRow
-          label="API anahtarı"
-          ariaLabel="ElevenLabs API anahtarı"
-          placeholder="sk_…"
-          descriptionPrefix="Anahtar işletim sisteminin güvenli deposuyla şifrelenir ve yalnızca ana süreçte kullanılır."
-          externalUrl={API_KEYS_URL}
-          externalLinkLabel="Anahtar al"
-          savedToast="ElevenLabs API anahtarı şifreli olarak kaydedildi"
-          removedToast="ElevenLabs API anahtarı kaldırıldı"
-          hasApiKey={hasApiKey}
-          loading={status.isLoading}
-          onSaveKey={async (apiKey) => (await getVoiceClient()).setApiKey({ apiKey })}
-          onClearKey={async () => (await getVoiceClient()).clearApiKey()}
-          onChanged={() => {
-            void queryClient.invalidateQueries({ queryKey: STATUS_QUERY_KEY });
-            void queryClient.invalidateQueries({ queryKey: VOICES_QUERY_KEY });
-          }}
-        />
-        <TestConnectionRow hasApiKey={hasApiKey} />
-      </SettingsSection>
-
-      <SettingsSection title="Sesli özet ve yanıt okuma">
-        <LocalTtsStatusRow
-          badge={ttsProviderBadge}
-          localTts={localTts}
-          loading={status.isLoading}
-          onRefresh={() => void queryClient.invalidateQueries({ queryKey: STATUS_QUERY_KEY })}
-        />
-        <SettingsRow
-          label="Sesli okuma motoru"
-          description="Varsayılan olarak Mac içine gömülü çevrimdışı Pocket TTS Türkçe motoru kullanılır; istenirse ElevenLabs seçilebilir."
-          control={
-            <Select.Root
-              value={preferences.ttsProvider ?? 'auto'}
-              onValueChange={(value) =>
-                savePreferences.mutate({ ttsProvider: String(value) as TtsProvider })
-              }
-              disabled={status.isLoading}
-            >
-              <Select.Trigger className="w-[260px] shrink-0">
-                <Select.Value>
-                  {TTS_PROVIDER_OPTIONS.find(
-                    (option) => option.value === (preferences.ttsProvider ?? 'auto')
-                  )?.label ?? preferences.ttsProvider}
-                </Select.Value>
-              </Select.Trigger>
-              <Select.Content align="end">
-                {TTS_PROVIDER_OPTIONS.map((option) => (
-                  <Select.Item key={option.value} value={option.value}>
-                    {option.label}
-                  </Select.Item>
-                ))}
-              </Select.Content>
-            </Select.Root>
-          }
-        />
-
-        {showLocalTtsControls && (
-          <>
-            <SettingsRow
-              label="Türkçe ses (Pocket TTS)"
-              description="Sohbetteki sesli özet kontrollerinde de anlık olarak değiştirilebilir."
-              control={
-                <Select.Root
-                  value={preferences.localTtsVoice ?? DEFAULT_LOCAL_TTS_VOICE_ID}
-                  onValueChange={(value) =>
-                    savePreferences.mutate({ localTtsVoice: String(value) })
-                  }
-                  disabled={status.isLoading}
-                >
-                  <Select.Trigger className="w-[220px] shrink-0">
-                    <Select.Value>
-                      {getPocketVoiceLabel(
-                        preferences.localTtsVoice ?? DEFAULT_LOCAL_TTS_VOICE_ID
-                      )}
-                    </Select.Value>
-                  </Select.Trigger>
-                  <Select.Content align="end">
-                    {POCKET_TTS_VOICES.map((voice) => (
-                      <Select.Item key={voice.id} value={voice.id} title={voice.description}>
-                        <span>
-                          {voice.name} — {voice.description}
-                        </span>
-                      </Select.Item>
-                    ))}
-                  </Select.Content>
-                </Select.Root>
-              }
-            />
-            <SettingsRow
-              label="Konuşma modu (Mood)"
-              description="Özetin hangi duygu ve tonlamayla seslendirileceğini belirler."
-              control={
-                <Select.Root
-                  value={preferences.localTtsEmotion ?? DEFAULT_LOCAL_TTS_EMOTION}
-                  onValueChange={(value) =>
-                    savePreferences.mutate({ localTtsEmotion: String(value) as TtsEmotion })
-                  }
-                  disabled={status.isLoading}
-                >
-                  <Select.Trigger className="w-[220px] shrink-0">
-                    <Select.Value>
-                      {getTtsEmotionLabel(
-                        preferences.localTtsEmotion ?? DEFAULT_LOCAL_TTS_EMOTION
-                      )}
-                    </Select.Value>
-                  </Select.Trigger>
-                  <Select.Content align="end">
-                    {POCKET_TTS_EMOTIONS.map((emotion) => (
-                      <Select.Item key={emotion.id} value={emotion.id} title={emotion.hint}>
-                        <span>
-                          {emotion.label} — {emotion.hint}
-                        </span>
-                      </Select.Item>
-                    ))}
-                  </Select.Content>
-                </Select.Root>
-              }
-            />
-          </>
-        )}
-
-        <SettingsRow
-          label="Okuma hızı"
-          description="Sesli özet oynatma temposu."
-          control={
-            <Select.Root
-              value={String(preferences.ttsPlaybackRate ?? 1)}
-              onValueChange={(value) => savePreferences.mutate({ ttsPlaybackRate: Number(value) })}
-              disabled={status.isLoading}
-            >
-              <Select.Trigger className="w-[183px] shrink-0">
-                <Select.Value>
-                  {TTS_RATE_OPTIONS.find(
-                    (opt) => Math.abs(opt.value - (preferences.ttsPlaybackRate ?? 1)) < 0.02
-                  )?.label ?? `${preferences.ttsPlaybackRate ?? 1}×`}
-                </Select.Value>
-              </Select.Trigger>
-              <Select.Content align="end">
-                {TTS_RATE_OPTIONS.map((option) => (
-                  <Select.Item key={option.value} value={String(option.value)}>
-                    {option.label}
-                  </Select.Item>
-                ))}
-              </Select.Content>
-            </Select.Root>
-          }
-        />
-
-        {showElevenLabsTtsControls && (
-          <>
-            <SettingsRow
-              label="ElevenLabs sesi"
-              description={
-                voices.error
-                  ? voices.error.message
-                  : 'ElevenLabs seçiliyken yanıtlar bu sesle okunur.'
-              }
-              control={
-                <div className="flex items-center gap-1">
+        {advancedOpen && (
+          <div className="space-y-6">
+            <SettingsSection title="Sesli okuma motoru (Gelişmiş)">
+              <LocalTtsStatusRow
+                badge={ttsProviderBadge}
+                localTts={localTts}
+                loading={status.isLoading}
+                onRefresh={() => void queryClient.invalidateQueries({ queryKey: STATUS_QUERY_KEY })}
+              />
+              <SettingsRow
+                label="Sesli okuma motoru"
+                description="Otomatik modda gömülü yerel Türkçe ses motoru önceliklidir."
+                control={
                   <Select.Root
-                    value={preferences.ttsVoiceId}
-                    onValueChange={(value) => {
-                      const voice = voiceOptions.find((option) => option.voiceId === value);
-                      savePreferences.mutate({
-                        ttsVoiceId: String(value),
-                        ttsVoiceName: voice?.name,
-                      });
-                    }}
+                    value={preferences.ttsProvider ?? 'auto'}
+                    onValueChange={(value) =>
+                      savePreferences.mutate({ ttsProvider: String(value) as TtsProvider })
+                    }
                     disabled={status.isLoading}
                   >
-                    <Select.Trigger className="w-[183px] shrink-0">
+                    <Select.Trigger className="w-[260px] shrink-0">
                       <Select.Value>
-                        {voiceOptions.find((voice) => voice.voiceId === preferences.ttsVoiceId)
-                          ?.name ?? preferences.ttsVoiceId}
+                        {TTS_PROVIDER_OPTIONS.find(
+                          (option) => option.value === (preferences.ttsProvider ?? 'auto')
+                        )?.label ?? preferences.ttsProvider}
                       </Select.Value>
                     </Select.Trigger>
-                    <Select.Content align="end" className="max-h-80">
-                      {voiceOptions.map((voice) => (
-                        <Select.Item
-                          key={voice.voiceId}
-                          value={voice.voiceId}
-                          title={voice.description}
-                        >
-                          <span className="truncate">{voice.name}</span>
+                    <Select.Content align="end">
+                      {TTS_PROVIDER_OPTIONS.map((option) => (
+                        <Select.Item key={option.value} value={option.value}>
+                          {option.label}
                         </Select.Item>
                       ))}
                     </Select.Content>
                   </Select.Root>
-                  <Button
-                    variant="ghost"
-                    size="xs"
-                    icon
-                    aria-label="Ses listesini yenile"
-                    disabled={!hasApiKey || voices.isFetching}
-                    onClick={() => void voices.refetch()}
-                  >
-                    {voices.isFetching ? <LoaderCircle className="animate-spin" /> : <RefreshCw />}
-                  </Button>
-                </div>
-              }
-            />
-            <SettingsRow
-              label="ElevenLabs modeli"
-              description="Flash daha hızlı ve ucuzdur; Multilingual daha doğal okur."
-              control={
-                <Select.Root
-                  value={preferences.ttsModelId}
-                  onValueChange={(value) =>
-                    savePreferences.mutate({ ttsModelId: value as TtsModelId })
-                  }
-                  disabled={status.isLoading}
-                >
-                  <Select.Trigger className="w-[183px] shrink-0">
-                    <Select.Value>
-                      {TTS_MODEL_OPTIONS.find((option) => option.value === preferences.ttsModelId)
-                        ?.label ?? preferences.ttsModelId}
-                    </Select.Value>
-                  </Select.Trigger>
-                  <Select.Content align="end">
-                    {TTS_MODEL_OPTIONS.map((option) => (
-                      <Select.Item key={option.value} value={option.value}>
-                        {option.label}
-                      </Select.Item>
-                    ))}
-                  </Select.Content>
-                </Select.Root>
-              }
-            />
-          </>
-        )}
+                }
+              />
 
-        <SettingsRow
-          label="Sesi dinle"
-          description="Seçili ses ve konuşma moduyla kısa bir örnek cümle okur."
-          control={
-            <Button
-              variant="secondary"
-              size="sm"
-              disabled={effectiveTtsProvider === 'none'}
-              onClick={() =>
-                void getSpokenRepliesStore().speak(PREVIEW_ID, PREVIEW_TEXT, {
-                  voiceId:
-                    effectiveTtsProvider === 'local-pocket'
-                      ? (preferences.localTtsVoice ?? DEFAULT_LOCAL_TTS_VOICE_ID)
-                      : preferences.ttsVoiceId,
-                  emotion: preferences.localTtsEmotion ?? DEFAULT_LOCAL_TTS_EMOTION,
-                  playbackRate: preferences.ttsPlaybackRate ?? 1,
-                  isPreview: true,
-                })
-              }
-            >
-              <Volume2 />
-              Dinle
-            </Button>
-          }
-        />
-      </SettingsSection>
+              {showElevenLabsTtsControls && (
+                <>
+                  <SettingsRow
+                    label="ElevenLabs sesi"
+                    description={
+                      voices.error
+                        ? voices.error.message
+                        : 'ElevenLabs seçiliyken yanıtlar bu sesle okunur.'
+                    }
+                    control={
+                      <div className="flex items-center gap-1">
+                        <Select.Root
+                          value={preferences.ttsVoiceId}
+                          onValueChange={(value) => {
+                            const voice = voiceOptions.find((option) => option.voiceId === value);
+                            savePreferences.mutate({
+                              ttsVoiceId: String(value),
+                              ttsVoiceName: voice?.name,
+                            });
+                          }}
+                          disabled={status.isLoading}
+                        >
+                          <Select.Trigger className="w-[183px] shrink-0">
+                            <Select.Value>
+                              {voiceOptions.find((voice) => voice.voiceId === preferences.ttsVoiceId)
+                                ?.name ?? preferences.ttsVoiceId}
+                            </Select.Value>
+                          </Select.Trigger>
+                          <Select.Content align="end" className="max-h-80">
+                            {voiceOptions.map((voice) => (
+                              <Select.Item
+                                key={voice.voiceId}
+                                value={voice.voiceId}
+                                title={voice.description}
+                              >
+                                <span className="truncate">{voice.name}</span>
+                              </Select.Item>
+                            ))}
+                          </Select.Content>
+                        </Select.Root>
+                        <Button
+                          variant="ghost"
+                          size="xs"
+                          icon
+                          aria-label="Ses listesini yenile"
+                          disabled={!hasApiKey || voices.isFetching}
+                          onClick={() => void voices.refetch()}
+                        >
+                          {voices.isFetching ? (
+                            <LoaderCircle className="animate-spin" />
+                          ) : (
+                            <RefreshCw />
+                          )}
+                        </Button>
+                      </div>
+                    }
+                  />
+                  <SettingsRow
+                    label="ElevenLabs modeli"
+                    description="Flash daha hızlıdır; Multilingual daha doğal okur."
+                    control={
+                      <Select.Root
+                        value={preferences.ttsModelId}
+                        onValueChange={(value) =>
+                          savePreferences.mutate({ ttsModelId: value as TtsModelId })
+                        }
+                        disabled={status.isLoading}
+                      >
+                        <Select.Trigger className="w-[183px] shrink-0">
+                          <Select.Value>
+                            {TTS_MODEL_OPTIONS.find(
+                              (option) => option.value === preferences.ttsModelId
+                            )?.label ?? preferences.ttsModelId}
+                          </Select.Value>
+                        </Select.Trigger>
+                        <Select.Content align="end">
+                          {TTS_MODEL_OPTIONS.map((option) => (
+                            <Select.Item key={option.value} value={option.value}>
+                              {option.label}
+                            </Select.Item>
+                          ))}
+                        </Select.Content>
+                      </Select.Root>
+                    }
+                  />
+                </>
+              )}
+            </SettingsSection>
+
+            <SettingsSection title="Dikte motoru (Gelişmiş)">
+              <LocalEngineStatusRow
+                badge={providerBadge}
+                localStt={localStt}
+                loading={status.isLoading}
+                onRefresh={() => void queryClient.invalidateQueries({ queryKey: STATUS_QUERY_KEY })}
+              />
+              <SettingsRow
+                label="Dikte motoru"
+                description="Otomatik kipte varsa yerel Whisper, yoksa Groq/OpenAI ya da ElevenLabs seçilir."
+                control={
+                  <Select.Root
+                    value={preferences.sttProvider}
+                    onValueChange={(value) =>
+                      savePreferences.mutate({ sttProvider: String(value) as SttProvider })
+                    }
+                    disabled={status.isLoading}
+                  >
+                    <Select.Trigger className="w-[260px] shrink-0">
+                      <Select.Value>
+                        {STT_PROVIDER_OPTIONS.find(
+                          (option) => option.value === preferences.sttProvider
+                        )?.label ?? preferences.sttProvider}
+                      </Select.Value>
+                    </Select.Trigger>
+                    <Select.Content align="end">
+                      {STT_PROVIDER_OPTIONS.map((option) => (
+                        <Select.Item key={option.value} value={option.value}>
+                          {option.label}
+                        </Select.Item>
+                      ))}
+                    </Select.Content>
+                  </Select.Root>
+                }
+              />
+              {showLocalModelControls && (
+                <>
+                  <SettingsRow
+                    label="Yerel Whisper modeli"
+                    description={
+                      localStt?.cachedModels.length
+                        ? `Önbellekte ${localStt.cachedModels.length} model hazır.`
+                        : 'Önerilen yerel Whisper modeli.'
+                    }
+                    control={
+                      <Select.Root
+                        value={preferences.localSttModel}
+                        onValueChange={(value) =>
+                          savePreferences.mutate({ localSttModel: String(value) })
+                        }
+                        disabled={status.isLoading}
+                      >
+                        <Select.Trigger className="w-[260px] shrink-0">
+                          <Select.Value>
+                            {preferences.localSttModel === 'auto'
+                              ? `Önerilen (${localStt?.recommendedModel ?? 'otomatik'})`
+                              : preferences.localSttModel}
+                          </Select.Value>
+                        </Select.Trigger>
+                        <Select.Content align="end">
+                          <Select.Item value="auto">
+                            Önerilen ({localStt?.recommendedModel ?? 'otomatik'})
+                          </Select.Item>
+                          {localModelOptions.map((modelId) => (
+                            <Select.Item key={modelId} value={modelId}>
+                              {modelId}
+                            </Select.Item>
+                          ))}
+                        </Select.Content>
+                      </Select.Root>
+                    }
+                  />
+                  <CustomPythonPathRow
+                    savedPath={preferences.localSttPythonPath ?? ''}
+                    disabled={status.isLoading || savePreferences.isPending}
+                    onSave={(nextPath) => savePreferences.mutate({ localSttPythonPath: nextPath })}
+                  />
+                </>
+              )}
+            </SettingsSection>
+
+            <SettingsSection title="OpenAI Uyumlu / Groq Whisper">
+              <OpenAiSttEndpointRow
+                baseUrl={preferences.openAiSttBaseUrl ?? DEFAULT_OPENAI_STT_BASE_URL}
+                model={preferences.openAiSttModel ?? DEFAULT_OPENAI_STT_MODEL}
+                disabled={status.isLoading || savePreferences.isPending}
+                onSave={(patch) => savePreferences.mutate(patch)}
+              />
+              <EncryptedApiKeyRow
+                label="API anahtarı"
+                ariaLabel="OpenAI Uyumlu / Groq STT API anahtarı"
+                placeholder="gsk_… veya sk-…"
+                descriptionPrefix="Groq veya OpenAI anahtarı güvenli depoda şifrelenir."
+                externalUrl={GROQ_API_KEYS_URL}
+                externalLinkLabel="Groq anahtarı al"
+                savedToast="OpenAI uyumlu STT API anahtarı şifreli olarak kaydedildi"
+                removedToast="OpenAI uyumlu STT API anahtarı kaldırıldı"
+                hasApiKey={hasOpenAiSttApiKey}
+                loading={status.isLoading}
+                onSaveKey={async (apiKey) =>
+                  (await getVoiceClient()).setOpenAiSttApiKey({ apiKey })
+                }
+                onClearKey={async () => (await getVoiceClient()).clearOpenAiSttApiKey()}
+                onChanged={() => void queryClient.invalidateQueries({ queryKey: STATUS_QUERY_KEY })}
+              />
+            </SettingsSection>
+
+            <SettingsSection title="ElevenLabs (İsteğe Bağlı Bulut)">
+              <EncryptedApiKeyRow
+                label="API anahtarı"
+                ariaLabel="ElevenLabs API anahtarı"
+                placeholder="sk_…"
+                descriptionPrefix="Anahtar işletim sisteminin güvenli deposunda şifrelenir."
+                externalUrl={API_KEYS_URL}
+                externalLinkLabel="Anahtar al"
+                savedToast="ElevenLabs API anahtarı şifreli olarak kaydedildi"
+                removedToast="ElevenLabs API anahtarı kaldırıldı"
+                hasApiKey={hasApiKey}
+                loading={status.isLoading}
+                onSaveKey={async (apiKey) => (await getVoiceClient()).setApiKey({ apiKey })}
+                onClearKey={async () => (await getVoiceClient()).clearApiKey()}
+                onChanged={() => {
+                  void queryClient.invalidateQueries({ queryKey: STATUS_QUERY_KEY });
+                  void queryClient.invalidateQueries({ queryKey: VOICES_QUERY_KEY });
+                }}
+              />
+              <TestConnectionRow hasApiKey={hasApiKey} />
+            </SettingsSection>
+          </div>
+        )}
+      </div>
     </div>
   );
-}
+});
 
 function LocalTtsStatusRow({
   badge,
@@ -722,7 +916,7 @@ function LocalTtsStatusRow({
     try {
       const result = await (await getVoiceClient()).installLocalTts();
       if (result.success) {
-        toast.success('Pocket TTS Türkçe kuruldu');
+        toast.success('Yerel Türkçe ses motoru kuruldu');
       } else {
         toast.error('Kurulum başarısız', { description: voiceErrorMessage(result.error) });
       }
@@ -734,8 +928,8 @@ function LocalTtsStatusRow({
 
   const detail = localTts
     ? localTts.available
-      ? `Yerel çevrimdışı Pocket TTS Türkçe · ${localTts.voices.length} ses, ${localTts.emotions.length} mod hazır`
-      : (localTts.reason ?? 'Gömülü Pocket TTS Türkçe motoru henüz kurulmamış.')
+      ? `Yerel çevrimdışı Türkçe motor · ${localTts.voices.length} ses, ${localTts.emotions.length} mod`
+      : (localTts.reason ?? 'Gömülü yerel Türkçe ses motoru henüz kurulmamış.')
     : 'Yerel seslendirme motoru taranıyor…';
 
   return (
@@ -891,7 +1085,7 @@ function CustomPythonPathRow({
   return (
     <SettingsRow
       label="Özel Python yolu (isteğe bağlı)"
-      description="Boş bırakıldığında mlx-whisper veya faster-whisper yüklü virtualenv otomatik bulunur."
+      description="Boş bırakıldığında mlx-whisper veya faster-whisper yüklü ortam otomatik bulunur."
       control={
         <form
           className="flex items-center gap-1"
@@ -969,7 +1163,7 @@ function OpenAiSttEndpointRow({
       label="Sunucu adresi ve model"
       description={
         <span className="flex flex-col gap-1.5">
-          <span>Groq Whisper, OpenAI veya yerel HTTP (/audio/transcriptions) uç noktası.</span>
+          <span>Groq Whisper, OpenAI veya yerel HTTP uç noktası.</span>
           <span className="flex flex-wrap gap-1">
             <Button
               type="button"
@@ -1263,75 +1457,80 @@ function MicrophonePriorityRow({
 
   const ordered = useMemo(() => {
     const byId = new Map(devices.map((d) => [d.deviceId, d]));
-    const result: Array<{ deviceId: string; label: string }> = [];
+    const list: Array<{ deviceId: string; label: string }> = [];
     for (const id of preferredIds) {
       const found = byId.get(id);
-      if (found) {
-        result.push(found);
-        byId.delete(id);
-      }
+      if (found) list.push(found);
     }
-    for (const item of byId.values()) result.push(item);
-    return result;
+    for (const d of devices) {
+      if (!preferredIds.includes(d.deviceId)) list.push(d);
+    }
+    return list;
   }, [devices, preferredIds]);
 
   const move = (index: number, delta: -1 | 1) => {
-    const ids = ordered.map((d) => d.deviceId);
     const target = index + delta;
-    if (target < 0 || target >= ids.length) return;
-    const [item] = ids.splice(index, 1);
+    if (target < 0 || target >= ordered.length) return;
+    const next = [...ordered];
+    const [item] = next.splice(index, 1);
     if (!item) return;
-    ids.splice(target, 0, item);
-    onChange(ids);
+    next.splice(target, 0, item);
+    onChange(next.map((d) => d.deviceId));
   };
+
+  if (ordered.length === 0) {
+    return (
+      <SettingsRow
+        label="Mikrofon önceliği"
+        description="Mikrofon izni verildikten sonra cihazlar burada sıralanır."
+        control={<span className="text-xs text-foreground-muted">Cihaz listelenmedi</span>}
+      />
+    );
+  }
 
   return (
     <SettingsRow
-      label="Tercih edilen mikrofon sırası"
-      description="Bağlı mikrofonlar arasında dikte başlatılırken üst sıradaki kullanılabilir cihaz seçilir."
+      label="Mikrofon önceliği"
+      description="En üstteki bağlı mikrofon otomatik seçilir."
       control={
-        <div className="w-[260px] space-y-1">
-          {ordered.length === 0 ? (
-            <span className="text-xs text-foreground-muted">
-              Mikrofon listesi için tarayıcı mikrofon izni gerekir.
-            </span>
-          ) : (
-            ordered.map((mic, index) => (
-              <div
-                key={mic.deviceId}
-                className="flex items-center justify-between gap-1.5 rounded border border-border bg-(--em-surface) px-2 py-1 text-xs"
-              >
-                <span className="flex min-w-0 items-center gap-1.5">
-                  <Mic className="text-muted-foreground h-3 w-3 shrink-0" />
-                  <span className="truncate">{mic.label}</span>
+        <div className="flex w-[260px] flex-col gap-1">
+          {ordered.map((device, idx) => (
+            <div
+              key={device.deviceId}
+              className="flex items-center justify-between gap-2 rounded-md border border-border/70 bg-foreground/[0.02] px-2.5 py-1 text-xs"
+            >
+              <span className="flex min-w-0 items-center gap-1.5">
+                <Mic className="size-3 shrink-0 text-foreground-muted" aria-hidden />
+                <span className="truncate" title={device.label}>
+                  {device.label}
                 </span>
-                <div className="flex shrink-0 items-center">
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="xs"
-                    icon
-                    disabled={disabled || index === 0}
-                    onClick={() => move(index, -1)}
-                    aria-label="Yukarı taşı"
-                  >
-                    <ArrowUp className="h-3 w-3" />
-                  </Button>
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="xs"
-                    icon
-                    disabled={disabled || index === ordered.length - 1}
-                    onClick={() => move(index, 1)}
-                    aria-label="Aşağı taşı"
-                  >
-                    <ArrowDown className="h-3 w-3" />
-                  </Button>
-                </div>
-              </div>
-            ))
-          )}
+              </span>
+              <span className="flex shrink-0 items-center gap-0.5">
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="xs"
+                  icon
+                  aria-label="Yukarı taşı"
+                  disabled={disabled || idx === 0}
+                  onClick={() => move(idx, -1)}
+                >
+                  <ArrowUp className="size-3" />
+                </Button>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="xs"
+                  icon
+                  aria-label="Aşağı taşı"
+                  disabled={disabled || idx === ordered.length - 1}
+                  onClick={() => move(idx, 1)}
+                >
+                  <ArrowDown className="size-3" />
+                </Button>
+              </span>
+            </div>
+          ))}
         </div>
       }
     />
