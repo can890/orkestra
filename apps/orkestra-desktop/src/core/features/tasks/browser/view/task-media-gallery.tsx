@@ -16,10 +16,12 @@ import {
   RefreshCw,
   X,
 } from 'lucide-react';
-import { memo, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { toast } from 'sonner';
 import {
+  clearResolvedArtifactCache,
+  createTranscriptArtifactExists,
   createTranscriptArtifactMediaUrl,
   createTranscriptArtifactResolver,
   createTranscriptArtifactSaver,
@@ -46,21 +48,25 @@ const PDF_EXTS = new Set(['pdf']);
 const MEDIA_EXT_PATTERN =
   '(?:png|jpe?g|webp|gif|avif|mp4|m4v|webm|mov|mp3|wav|m4a|ogg|aac|flac|pdf)';
 
-// 1) Markdown bağlantıları (boşluklu/parantezli dosya adlarını da eksiksiz yakalar)
+// 1) Markdown bağlantıları (boşluklu/parantezli, sorgulu veya başlıklı dosya adlarını yakalar)
 const MARKDOWN_MEDIA_LINK_RE = new RegExp(
-  `!?\\[[^\\]]*\\]\\((?:<([^>]+\\.${MEDIA_EXT_PATTERN})>|([^\\s)]+\\.${MEDIA_EXT_PATTERN}))\\)`,
+  `!?\\[[^\\]]*\\]\\((?:<([^>]+\\.${MEDIA_EXT_PATTERN}(?:[?#][^>]*)?)>|([^\\s)]+\\.${MEDIA_EXT_PATTERN}(?:[?#][^\\s)]*)?))(?:\\s+"[^"]*")?\\)`,
   'gi'
 );
-// 2) Ters tırnak içindeki mutlak yollar (boşluklu dosya adları dahil)
+// 2) Ters tırnak içindeki mutlak, ev dizini (~/) veya göreli klasörlü yollar
 const BACKTICK_MEDIA_PATH_RE = new RegExp(
-  `\`(?:file://)?(/[^\\\`\\n]+\\.${MEDIA_EXT_PATTERN})\``,
+  `\`(?:file://)?((?:/|~/|[A-Za-z0-9._-]+/)[^\\\`\\n]+?\\.${MEDIA_EXT_PATTERN}(?:[?#][^\\\`\\s]*)?)\``,
   'gi'
 );
-// 3) Düz mutlak dosya yolları
+// 3) Düz metindeki mutlak veya ~/ dosya yolları (Türkçe/Unicode karakterler dahil; göreli yolun ortasından kesmez)
 const ABSOLUTE_MEDIA_PATH_RE = new RegExp(
-  `(?:file://)?(/[A-Za-z0-9._@+\\-/]+\\.${MEDIA_EXT_PATTERN})\\b`,
-  'gi'
+  `(?<![\\p{L}\\p{N}._@+\\-:/])(?:file://)?((?:~/|/)[\\p{L}\\p{N}._@+\\-/]+\\.${MEDIA_EXT_PATTERN})(?![\\p{L}\\p{N}_-])`,
+  'giu'
 );
+
+const HTTP_URL_SPAN_RE = /\bhttps?:\/\/[^\s"'<>)\]`]+/gi;
+const PROTOCOL_RELATIVE_SPAN_RE = /(?<![:\w])\/\/[^\s"'<>)\]`]+/g;
+const BACKTICK_SPAN_RE = /`[^`\n]+`/g;
 
 // Yalnızca başarıyla çözülen medya URL'lerini önbellekte tut; hatalar kalıcı önbelleğe alınmaz
 // ki yeni render edilen videolar veya geçici SSH kopmaları kalıcı "bulunamadı"da takılmasın.
@@ -70,8 +76,158 @@ type CachedMediaEntry =
 
 const mediaUrlCache = new Map<string, CachedMediaEntry>();
 
-function mediaCacheKey(projectId: string, taskId: string, uri: string): string {
-  return `${projectId}::${taskId}::${uri}`;
+type AvailabilityEntry = {
+  state: 'present' | 'missing';
+  at: number;
+};
+
+const MISSING_AVAILABILITY_TTL_MS = 10_000;
+const MAX_CONCURRENT_AVAILABILITY_PROBES = 6;
+const mediaAvailabilityCache = new Map<string, AvailabilityEntry>();
+
+function mediaCacheKey(projectId: string, taskId: string, itemId: string): string {
+  return `${projectId}::${taskId}::${itemId}`;
+}
+
+function evictCachedMediaUrl(projectId: string, taskId: string, itemId: string): void {
+  const key = mediaCacheKey(projectId, taskId, itemId);
+  const existing = mediaUrlCache.get(key);
+  if (existing?.status === 'ok' && existing.url.startsWith('blob:')) {
+    URL.revokeObjectURL(existing.url);
+  }
+  mediaUrlCache.delete(key);
+}
+
+function clearTaskMediaCaches(projectId: string, taskId: string): void {
+  const prefix = `${projectId}::${taskId}::`;
+  for (const key of mediaAvailabilityCache.keys()) {
+    if (key.startsWith(prefix)) mediaAvailabilityCache.delete(key);
+  }
+  clearResolvedArtifactCache(projectId, taskId);
+}
+
+function getCachedAvailability(
+  key: string,
+  uri: string
+): 'present' | 'missing' | undefined {
+  if (uri.startsWith('data:')) return 'present';
+  const entry = mediaAvailabilityCache.get(key);
+  if (entry) {
+    if (entry.state === 'present') return 'present';
+    if (Date.now() - entry.at < MISSING_AVAILABILITY_TTL_MS) return 'missing';
+    mediaAvailabilityCache.delete(key);
+  }
+  if (/^https?:\/\//i.test(uri)) return 'present';
+  if (mediaUrlCache.get(key)?.status === 'ok') return 'present';
+  return undefined;
+}
+
+/**
+ * Görev medyalarının gerçekten erişilebilir olduğunu arka planda doğrular; bulunamayan
+ * veya okunamayan dosyaları panelden ve sayaçtan tamamen çıkarır.
+ */
+export function useAvailableTaskMedia(
+  items: readonly TaskMediaItem[],
+  projectId: string,
+  taskId: string
+): {
+  items: TaskMediaItem[];
+  refreshToken: number;
+  refresh: () => void;
+  markMissing: (itemId: string) => void;
+} {
+  const [version, setVersion] = useState(0);
+  const [refreshToken, setRefreshToken] = useState(0);
+
+  const itemsSignature = useMemo(() => items.map((it) => it.id).join('\n'), [items]);
+
+  const markMissing = useCallback(
+    (itemId: string) => {
+      const key = mediaCacheKey(projectId, taskId, itemId);
+      evictCachedMediaUrl(projectId, taskId, itemId);
+      mediaAvailabilityCache.set(key, { state: 'missing', at: Date.now() });
+      setVersion((v) => v + 1);
+    },
+    [projectId, taskId]
+  );
+
+  const refresh = useCallback(() => {
+    clearTaskMediaCaches(projectId, taskId);
+    setRefreshToken((n) => n + 1);
+    setVersion((v) => v + 1);
+  }, [projectId, taskId]);
+
+  useEffect(() => {
+    if (items.length === 0) return;
+    const pending = items.filter(
+      (item) =>
+        getCachedAvailability(mediaCacheKey(projectId, taskId, item.id), item.uri) === undefined
+    );
+    if (pending.length === 0) return;
+
+    let cancelled = false;
+    const controller = new AbortController();
+    const exists = createTranscriptArtifactExists({ projectId, taskId });
+    let nextIndex = 0;
+    let notifyTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const scheduleNotify = () => {
+      if (cancelled || notifyTimer !== null) return;
+      notifyTimer = setTimeout(() => {
+        notifyTimer = null;
+        if (!cancelled) setVersion((v) => v + 1);
+      }, 25);
+    };
+
+    const runWorker = async () => {
+      while (!cancelled) {
+        const idx = nextIndex;
+        nextIndex += 1;
+        if (idx >= pending.length) return;
+        const item = pending[idx]!;
+        const key = mediaCacheKey(projectId, taskId, item.id);
+        try {
+          const found = await exists(item.artifact, { signal: controller.signal });
+          if (cancelled || controller.signal.aborted) return;
+          mediaAvailabilityCache.set(key, {
+            state: found ? 'present' : 'missing',
+            at: Date.now(),
+          });
+          if (found) scheduleNotify();
+        } catch {
+          // Geçici erişim/bağlantı hatasında kalıcı "eksik" önbelleği yazma; yenilemede tekrar denenir.
+        }
+      }
+    };
+
+    const workerCount = Math.min(MAX_CONCURRENT_AVAILABILITY_PROBES, pending.length);
+    void Promise.all(Array.from({ length: workerCount }, () => runWorker())).then(() => {
+      if (!cancelled) {
+        if (notifyTimer !== null) {
+          clearTimeout(notifyTimer);
+          notifyTimer = null;
+        }
+        setVersion((v) => v + 1);
+      }
+    });
+
+    return () => {
+      cancelled = true;
+      controller.abort();
+      if (notifyTimer !== null) clearTimeout(notifyTimer);
+    };
+  }, [items, itemsSignature, projectId, taskId, refreshToken]);
+
+  const availableItems = useMemo(() => {
+    void version;
+    void refreshToken;
+    return items.filter(
+      (item) =>
+        getCachedAvailability(mediaCacheKey(projectId, taskId, item.id), item.uri) === 'present'
+    );
+  }, [items, projectId, taskId, version, refreshToken]);
+
+  return { items: availableItems, refreshToken, refresh, markMissing };
 }
 
 function resolveMediaCached(
@@ -82,7 +238,7 @@ function resolveMediaCached(
   if (item.uri.startsWith('data:') || /^https?:\/\//i.test(item.uri)) {
     return Promise.resolve(item.uri);
   }
-  const key = mediaCacheKey(projectId, taskId, item.uri);
+  const key = mediaCacheKey(projectId, taskId, item.id);
   const existing = mediaUrlCache.get(key);
   if (existing?.status === 'ok') return Promise.resolve(existing.url);
   if (existing?.status === 'pending') return existing.promise;
@@ -103,10 +259,18 @@ function resolveMediaCached(
           return res.url;
         }
       }
-      const resolve = createTranscriptArtifactResolver({ projectId, taskId });
-      const res = await resolve(item.artifact);
-      mediaUrlCache.set(key, { status: 'ok', url: res.url });
-      return res.url;
+      try {
+        const resolve = createTranscriptArtifactResolver({ projectId, taskId });
+        const res = await resolve(item.artifact);
+        mediaUrlCache.set(key, { status: 'ok', url: res.url });
+        return res.url;
+      } catch {
+        // Büyük veya akış gerektiren görsellerde orkestra-media:// yedek yolunu dene
+        const mediaUrl = createTranscriptArtifactMediaUrl({ projectId, taskId });
+        const res = await mediaUrl(item.artifact);
+        mediaUrlCache.set(key, { status: 'ok', url: res.url });
+        return res.url;
+      }
     } catch {
       mediaUrlCache.delete(key);
       return null;
@@ -145,8 +309,16 @@ function fileBasename(uri: string, fallback?: string): string {
     return `gorsel.${ext.replace('+xml', '')}`;
   }
   const clean = uri.replace(/^file:\/\//i, '').split(/[?#]/)[0] ?? uri;
-  const parts = clean.split(/[\\/]/).filter(Boolean);
-  return parts[parts.length - 1] ?? clean;
+  let decoded = clean;
+  if (/%[0-9A-Fa-f]{2}/.test(clean)) {
+    try {
+      decoded = decodeURIComponent(clean);
+    } catch {
+      decoded = clean;
+    }
+  }
+  const parts = decoded.split(/[\\/]/).filter(Boolean);
+  return parts[parts.length - 1] ?? decoded;
 }
 
 function folderHintOf(uri: string): string | undefined {
@@ -161,23 +333,56 @@ function normalizeDedupKey(uri: string): string {
   if (uri.startsWith('data:')) {
     return `data:${uri.length}:${uri.slice(0, 80)}:${uri.slice(-32)}`;
   }
-  return uri.replace(/^file:\/\//i, '').replace(/^sandbox:/i, '').trim();
+  const trimmed = uri.trim();
+  if (/^https?:\/\//i.test(trimmed)) return trimmed;
+  let normalized = trimmed
+    .replace(/^file:\/\/(?:localhost)?/i, '')
+    .replace(/^sandbox:/i, '')
+    .split(/[?#]/)[0] ?? trimmed;
+  if (/%[0-9A-Fa-f]{2}/.test(normalized)) {
+    try {
+      normalized = decodeURIComponent(normalized);
+    } catch {
+      // Ham yolu koru
+    }
+  }
+  if (normalized.startsWith('/private/tmp/')) {
+    normalized = normalized.slice('/private'.length);
+  }
+  return normalized.trim();
+}
+
+function isUsableMediaUri(uri: string): boolean {
+  const trimmed = uri.trim();
+  if (!trimmed || trimmed.length > 512) return false;
+  if (trimmed.startsWith('data:') || /^https?:\/\//i.test(trimmed)) return true;
+  // Protokolsüz web adreslerini (//cdn.example.com/a.png) yerel yol sanma
+  if (trimmed.startsWith('//')) return false;
+  const pathOnly = trimmed
+    .replace(/^file:\/\/(?:localhost)?/i, '')
+    .replace(/^sandbox:/i, '')
+    .split(/[?#]/)[0] ?? '';
+  if (!pathOnly) return false;
+  // Kod şablonlarını (${slug}.png), glob kalıplarını (*.mp4) ve printf kalıplarını (%04d.png) ele
+  if (/\$\{[^}]+\}|[*<>]|%0?\d*[dfsx]/.test(pathOnly)) return false;
+  if (
+    pathOnly.includes('/node_modules/') ||
+    pathOnly.includes('/.git/') ||
+    pathOnly.includes('/.claude/') ||
+    pathOnly.includes('/tool-results/')
+  ) {
+    return false;
+  }
+  return true;
 }
 
 function extractPathsFromText(text: string | undefined): string[] {
   if (!text) return [];
   const results: string[] = [];
   const accept = (raw?: string) => {
-    const candidate = raw?.replace(/^file:\/\//i, '').trim();
+    const candidate = raw?.replace(/^file:\/\/(?:localhost)?/i, '').trim();
     if (!candidate || candidate.length > 260) return;
-    if (
-      candidate.includes('/node_modules/') ||
-      candidate.includes('/.git/') ||
-      candidate.includes('/.claude/') ||
-      candidate.includes('/tool-results/')
-    ) {
-      return;
-    }
+    if (!isUsableMediaUri(candidate)) return;
     results.push(candidate);
   };
 
@@ -190,8 +395,15 @@ function extractPathsFromText(text: string | undefined): string[] {
   while ((match = BACKTICK_MEDIA_PATH_RE.exec(text)) !== null) {
     accept(match[1]);
   }
+  // Web URL'lerinin, ters tırnakların ve Markdown bağlantılarının içindeki alt parçaların
+  // sahte yerel yol diye tekrar çıkarılmasını önlemek için düz yol taramasından önce maskele.
+  const withoutAlreadyScanned = text
+    .replace(MARKDOWN_MEDIA_LINK_RE, ' ')
+    .replace(BACKTICK_SPAN_RE, ' ')
+    .replace(HTTP_URL_SPAN_RE, ' ')
+    .replace(PROTOCOL_RELATIVE_SPAN_RE, ' ');
   ABSOLUTE_MEDIA_PATH_RE.lastIndex = 0;
-  while ((match = ABSOLUTE_MEDIA_PATH_RE.exec(text)) !== null) {
+  while ((match = ABSOLUTE_MEDIA_PATH_RE.exec(withoutAlreadyScanned)) !== null) {
     accept(match[1]);
   }
   return results;
@@ -215,7 +427,7 @@ export function collectTaskMedia(turnGroups: readonly (readonly TranscriptTurn[]
 
   const pushArtifact = (artifact: TranscriptArtifact) => {
     const uri = artifact.uri?.trim();
-    if (!uri) return;
+    if (!uri || !isUsableMediaUri(uri)) return;
     const kind = detectKind(uri, artifact.mimeType);
     if (!kind) return;
     const key = normalizeDedupKey(uri);
@@ -306,6 +518,17 @@ function useVisibleOnce(): [React.RefObject<HTMLDivElement | null>, boolean] {
   return [ref, visible];
 }
 
+function readImmediateCachedMediaUrl(
+  item: TaskMediaItem | null,
+  projectId: string,
+  taskId: string
+): string | null {
+  if (!item) return null;
+  if (item.uri.startsWith('data:') || /^https?:\/\//i.test(item.uri)) return item.uri;
+  const cached = mediaUrlCache.get(mediaCacheKey(projectId, taskId, item.id));
+  return cached?.status === 'ok' ? cached.url : null;
+}
+
 /** Önbellekli medya URL kancası — üst bileşen yeniden çizilse bile asla sıfırlanmaz. */
 function useCachedMediaUrl(
   item: TaskMediaItem | null,
@@ -314,28 +537,16 @@ function useCachedMediaUrl(
   enabled: boolean,
   refreshToken = 0
 ): { url: string | null; loading: boolean; error: boolean } {
-  const getImmediate = () => {
-    if (!item) return { url: null as string | null, error: false };
-    if (item.uri.startsWith('data:') || /^https?:\/\//i.test(item.uri)) {
-      return { url: item.uri, error: false };
-    }
-    const cached = mediaUrlCache.get(mediaCacheKey(projectId, taskId, item.uri));
-    if (cached?.status === 'ok') return { url: cached.url, error: false };
-    return { url: null, error: false };
-  };
-
-  const immediate = getImmediate();
-  const [url, setUrl] = useState<string | null>(immediate.url);
+  const immediateUrl = readImmediateCachedMediaUrl(item, projectId, taskId);
+  const [url, setUrl] = useState<string | null>(immediateUrl);
   const [error, setError] = useState<boolean>(false);
-  const [loading, setLoading] = useState<boolean>(
-    Boolean(enabled && item && !immediate.url)
-  );
+  const [loading, setLoading] = useState<boolean>(Boolean(enabled && item && !immediateUrl));
 
   useEffect(() => {
     if (!item || !enabled) return;
-    const snap = getImmediate();
-    if (snap.url) {
-      setUrl(snap.url);
+    const snapUrl = readImmediateCachedMediaUrl(item, projectId, taskId);
+    if (snapUrl) {
+      setUrl(snapUrl);
       setError(false);
       setLoading(false);
       return;
@@ -359,7 +570,7 @@ function useCachedMediaUrl(
     return () => {
       active = false;
     };
-  }, [item?.uri, item?.kind, projectId, taskId, enabled, refreshToken]);
+  }, [item, projectId, taskId, enabled, refreshToken]);
 
   return { url, loading, error };
 }
@@ -368,43 +579,56 @@ const ImageThumbCard = memo(function ImageThumbCard({
   item,
   projectId,
   taskId,
+  refreshToken,
   onOpen,
   onSave,
+  onMissing,
 }: {
   item: TaskMediaItem;
   projectId: string;
   taskId: string;
+  refreshToken: number;
   onOpen: (uri: string) => void;
   onSave: (item: TaskMediaItem) => void;
+  onMissing: (id: string) => void;
 }) {
   const [containerRef, isVisible] = useVisibleOnce();
-  const { url, loading, error } = useCachedMediaUrl(item, projectId, taskId, isVisible);
+  const { url, loading, error } = useCachedMediaUrl(
+    item,
+    projectId,
+    taskId,
+    isVisible,
+    refreshToken
+  );
+  const [decodeError, setDecodeError] = useState(false);
+
+  useEffect(() => {
+    setDecodeError(false);
+  }, [url, refreshToken]);
+
+  const failed = error || decodeError;
+
+  useEffect(() => {
+    if (failed) onMissing(item.id);
+  }, [failed, item.id, onMissing]);
+
+  if (failed) return null;
 
   return (
     <div
       ref={containerRef}
       role="button"
       tabIndex={0}
-      onClick={() => {
-        if (!error) onOpen(item.uri);
-      }}
+      onClick={() => onOpen(item.uri)}
       onKeyDown={(e) => {
-        if (!error && (e.key === 'Enter' || e.key === ' ')) {
+        if (e.key === 'Enter' || e.key === ' ') {
           e.preventDefault();
           onOpen(item.uri);
         }
       }}
-      className={cn(
-        'group relative aspect-[4/3] overflow-hidden rounded-xl border border-white/[0.08] bg-white/[0.03] transition-colors',
-        error ? 'cursor-default opacity-50' : 'cursor-pointer hover:border-white/[0.22]'
-      )}
+      className="group relative aspect-[4/3] cursor-pointer overflow-hidden rounded-xl border border-white/[0.08] bg-white/[0.03] transition-colors hover:border-white/[0.22]"
     >
-      {error ? (
-        <div className="flex size-full flex-col items-center justify-center gap-1 px-2 text-center text-[10px] text-foreground-passive">
-          <ImageIcon className="size-4 opacity-40" />
-          <span className="truncate max-w-full">Dosya bulunamadı</span>
-        </div>
-      ) : loading || !url ? (
+      {loading || !url ? (
         <div className="flex size-full items-center justify-center">
           <Loader2 className="size-4 animate-spin text-foreground-passive" />
         </div>
@@ -413,13 +637,17 @@ const ImageThumbCard = memo(function ImageThumbCard({
           src={url}
           alt={item.name}
           loading="lazy"
+          onError={() => {
+            evictCachedMediaUrl(projectId, taskId, item.id);
+            setDecodeError(true);
+          }}
           className="size-full object-cover transition-transform duration-200 group-hover:scale-[1.03]"
         />
       )}
       <div className="pointer-events-none absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/85 via-black/45 to-transparent px-2 pt-4 pb-1.5">
         <div className="truncate text-[10.5px] font-medium text-white/95">{item.name}</div>
       </div>
-      {!error && !item.uri.startsWith('data:') && (
+      {!item.uri.startsWith('data:') && (
         <button
           type="button"
           onClick={(e) => {
@@ -442,12 +670,16 @@ const AudioMediaRow = memo(function AudioMediaRow({
   item,
   projectId,
   taskId,
+  refreshToken,
   onSave,
+  onMissing,
 }: {
   item: TaskMediaItem;
   projectId: string;
   taskId: string;
+  refreshToken: number;
   onSave: (item: TaskMediaItem) => void;
+  onMissing: (id: string) => void;
 }) {
   const [containerRef, isVisible] = useVisibleOnce();
   const [requested, setRequested] = useState(false);
@@ -455,15 +687,28 @@ const AudioMediaRow = memo(function AudioMediaRow({
     item,
     projectId,
     taskId,
-    isVisible || requested
+    isVisible || requested,
+    refreshToken
   );
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const [playing, setPlaying] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(0);
+  const [decodeError, setDecodeError] = useState(false);
+
+  useEffect(() => {
+    setDecodeError(false);
+  }, [url, refreshToken]);
+
+  const failed = error || decodeError;
+
+  useEffect(() => {
+    if (failed) onMissing(item.id);
+  }, [failed, item.id, onMissing]);
+
+  if (failed) return null;
 
   const togglePlay = () => {
-    if (error) return;
     setRequested(true);
     const audio = audioRef.current;
     if (!audio || !url) return;
@@ -479,16 +724,13 @@ const AudioMediaRow = memo(function AudioMediaRow({
   return (
     <div
       ref={containerRef}
-      className={cn(
-        'flex flex-col gap-2 rounded-xl border border-white/[0.08] bg-white/[0.03] p-2.5',
-        error && 'opacity-50'
-      )}
+      className="flex flex-col gap-2 rounded-xl border border-white/[0.08] bg-white/[0.03] p-2.5"
     >
       <div className="flex items-center justify-between gap-2">
         <div className="flex min-w-0 items-center gap-2">
           <button
             type="button"
-            disabled={error || loading || !url}
+            disabled={loading || !url}
             onClick={togglePlay}
             aria-label={playing ? 'Duraklat' : 'Oynat'}
             className="flex size-7 shrink-0 cursor-pointer items-center justify-center rounded-full bg-white/[0.09] text-foreground transition-colors hover:bg-white/[0.16] disabled:cursor-default disabled:opacity-50"
@@ -505,54 +747,46 @@ const AudioMediaRow = memo(function AudioMediaRow({
             <div className="truncate text-[11.5px] font-medium text-foreground">{item.name}</div>
             <div className="flex items-center gap-1.5 text-[10px] text-foreground-passive">
               {item.folderHint && <span className="truncate">{item.folderHint}</span>}
-              {error ? (
-                <span>Dosya bulunamadı</span>
-              ) : (
-                <span className="font-mono tabular-nums">
-                  {formatDuration(currentTime)}
-                  {duration > 0 ? ` / ${formatDuration(duration)}` : ''}
-                </span>
-              )}
+              <span className="font-mono tabular-nums">
+                {formatDuration(currentTime)}
+                {duration > 0 ? ` / ${formatDuration(duration)}` : ''}
+              </span>
             </div>
           </div>
         </div>
-        {!error && (
-          <button
-            type="button"
-            onClick={() => onSave(item)}
-            title="Kaydet"
-            className="flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-lg text-foreground-passive transition-colors hover:bg-white/[0.08] hover:text-foreground"
-          >
-            <Download className="size-3.5" />
-          </button>
-        )}
+        <button
+          type="button"
+          onClick={() => onSave(item)}
+          title="Kaydet"
+          className="flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-lg text-foreground-passive transition-colors hover:bg-white/[0.08] hover:text-foreground"
+        >
+          <Download className="size-3.5" />
+        </button>
       </div>
 
       {/* İnce koyu ilerleme çubuğu */}
-      {!error && (
+      <div
+        role="slider"
+        aria-label="Ses konumu"
+        aria-valuemin={0}
+        aria-valuemax={Math.floor(duration)}
+        aria-valuenow={Math.floor(currentTime)}
+        tabIndex={0}
+        onClick={(e) => {
+          const audio = audioRef.current;
+          if (!audio || !duration) return;
+          const rect = e.currentTarget.getBoundingClientRect();
+          const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+          audio.currentTime = ratio * duration;
+          setCurrentTime(audio.currentTime);
+        }}
+        className="relative h-1.5 w-full cursor-pointer overflow-hidden rounded-full bg-white/[0.08]"
+      >
         <div
-          role="slider"
-          aria-label="Ses konumu"
-          aria-valuemin={0}
-          aria-valuemax={Math.floor(duration)}
-          aria-valuenow={Math.floor(currentTime)}
-          tabIndex={0}
-          onClick={(e) => {
-            const audio = audioRef.current;
-            if (!audio || !duration) return;
-            const rect = e.currentTarget.getBoundingClientRect();
-            const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
-            audio.currentTime = ratio * duration;
-            setCurrentTime(audio.currentTime);
-          }}
-          className="relative h-1.5 w-full cursor-pointer overflow-hidden rounded-full bg-white/[0.08]"
-        >
-          <div
-            className="h-full rounded-full bg-sky-400/90 transition-[width] duration-100"
-            style={{ width: `${progress}%` }}
-          />
-        </div>
-      )}
+          className="h-full rounded-full bg-sky-400/90 transition-[width] duration-100"
+          style={{ width: `${progress}%` }}
+        />
+      </div>
 
       {url && (
         <audio
@@ -562,6 +796,10 @@ const AudioMediaRow = memo(function AudioMediaRow({
           onPlay={() => setPlaying(true)}
           onPause={() => setPlaying(false)}
           onEnded={() => setPlaying(false)}
+          onError={() => {
+            evictCachedMediaUrl(projectId, taskId, item.id);
+            setDecodeError(true);
+          }}
           onLoadedMetadata={(e) => setDuration(e.currentTarget.duration || 0)}
           onTimeUpdate={(e) => setCurrentTime(e.currentTarget.currentTime || 0)}
           className="hidden"
@@ -596,12 +834,19 @@ const VideoMediaCard = memo(function VideoMediaCard({
     isVisible,
     refreshToken
   );
+  const [decodeError, setDecodeError] = useState(false);
 
   useEffect(() => {
-    if (error) onMissing(item.id);
-  }, [error, item.id, onMissing]);
+    setDecodeError(false);
+  }, [url, refreshToken]);
 
-  if (error) return null;
+  const failed = error || decodeError;
+
+  useEffect(() => {
+    if (failed) onMissing(item.id);
+  }, [failed, item.id, onMissing]);
+
+  if (failed) return null;
 
   return (
     <div
@@ -618,6 +863,10 @@ const VideoMediaCard = memo(function VideoMediaCard({
             src={url}
             controls
             preload="metadata"
+            onError={() => {
+              evictCachedMediaUrl(projectId, taskId, item.id);
+              setDecodeError(true);
+            }}
             className="size-full object-contain"
           />
         )}
@@ -655,21 +904,33 @@ function MediaLightbox({
   activeUri,
   projectId,
   taskId,
+  refreshToken,
   onSelectUri,
   onClose,
   onSave,
+  onMissing,
 }: {
   items: readonly TaskMediaItem[];
   activeUri: string;
   projectId: string;
   taskId: string;
+  refreshToken: number;
   onSelectUri: (uri: string) => void;
   onClose: () => void;
   onSave: (item: TaskMediaItem) => void;
+  onMissing: (id: string) => void;
 }) {
   const index = items.findIndex((x) => x.uri === activeUri);
   const item = index >= 0 ? items[index]! : null;
-  const { url, loading, error } = useCachedMediaUrl(item, projectId, taskId, true);
+  const { url, loading, error } = useCachedMediaUrl(item, projectId, taskId, true, refreshToken);
+
+  useEffect(() => {
+    if (!item || !error) return;
+    onMissing(item.id);
+    const next = items[index + 1] ?? items[index - 1];
+    if (next) onSelectUri(next.uri);
+    else onClose();
+  }, [error, item, index, items, onMissing, onSelectUri, onClose]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -834,32 +1095,45 @@ export const TaskMediaGalleryPanel = memo(function TaskMediaGalleryPanel({
   projectId,
   taskId,
   onClose,
+  refreshToken: externalRefreshToken = 0,
+  onRefresh,
+  onMissingItem,
 }: {
   items: readonly TaskMediaItem[];
   projectId: string;
   taskId: string;
   onClose: () => void;
+  refreshToken?: number;
+  onRefresh?: () => void;
+  onMissingItem?: (id: string) => void;
 }) {
   const [filter, setFilter] = useState<'all' | TaskMediaKind>('all');
   const [expandedModal, setExpandedModal] = useState(false);
   const [lightboxUri, setLightboxUri] = useState<string | null>(null);
   const [visibleLimit, setVisibleLimit] = useState(PAGE_STEP);
   const [missingIds, setMissingIds] = useState<ReadonlySet<string>>(() => new Set());
-  const [refreshToken, setRefreshToken] = useState(0);
+  const [localRefreshToken, setLocalRefreshToken] = useState(0);
+  const refreshToken = externalRefreshToken + localRefreshToken;
 
-  const handleMissing = (id: string) => {
-    setMissingIds((prev) => {
-      if (prev.has(id)) return prev;
-      const next = new Set(prev);
-      next.add(id);
-      return next;
-    });
-  };
+  const handleMissing = useCallback(
+    (id: string) => {
+      setMissingIds((prev) => {
+        if (prev.has(id)) return prev;
+        const next = new Set(prev);
+        next.add(id);
+        return next;
+      });
+      onMissingItem?.(id);
+    },
+    [onMissingItem]
+  );
 
-  const handleRefresh = () => {
+  const handleRefresh = useCallback(() => {
     setMissingIds(new Set());
-    setRefreshToken((n) => n + 1);
-  };
+    clearTaskMediaCaches(projectId, taskId);
+    setLocalRefreshToken((n) => n + 1);
+    onRefresh?.();
+  }, [onRefresh, projectId, taskId]);
 
   // Filtre değişince sayfa limitini sıfırla
   useEffect(() => {
@@ -890,6 +1164,12 @@ export const TaskMediaGalleryPanel = memo(function TaskMediaGalleryPanel({
     return c;
   }, [activeItems]);
 
+  useEffect(() => {
+    if (filter !== 'all' && counts[filter] === 0) {
+      setFilter('all');
+    }
+  }, [filter, counts]);
+
   const filtered = useMemo(
     () => (filter === 'all' ? activeItems : activeItems.filter((it) => it.kind === filter)),
     [activeItems, filter]
@@ -905,6 +1185,8 @@ export const TaskMediaGalleryPanel = memo(function TaskMediaGalleryPanel({
   const audios = useMemo(() => visibleItems.filter((it) => it.kind === 'audio'), [visibleItems]);
   const images = useMemo(() => visibleItems.filter((it) => it.kind === 'image'), [visibleItems]);
   const pdfs = useMemo(() => visibleItems.filter((it) => it.kind === 'pdf'), [visibleItems]);
+
+  if (activeItems.length === 0) return null;
 
   const handleSave = (item: TaskMediaItem) => {
     void (async () => {
@@ -992,7 +1274,9 @@ export const TaskMediaGalleryPanel = memo(function TaskMediaGalleryPanel({
                 item={item}
                 projectId={projectId}
                 taskId={taskId}
+                refreshToken={refreshToken}
                 onSave={handleSave}
+                onMissing={handleMissing}
               />
             ))}
           </div>
@@ -1014,8 +1298,10 @@ export const TaskMediaGalleryPanel = memo(function TaskMediaGalleryPanel({
                 item={item}
                 projectId={projectId}
                 taskId={taskId}
+                refreshToken={refreshToken}
                 onOpen={setLightboxUri}
                 onSave={handleSave}
+                onMissing={handleMissing}
               />
             ))}
           </div>
@@ -1134,7 +1420,7 @@ export const TaskMediaGalleryPanel = memo(function TaskMediaGalleryPanel({
                       Üretilen Medya ve Çıktılar
                     </h2>
                     <span className="rounded-full bg-white/[0.07] px-2 py-0.5 font-mono text-[11px] text-foreground-muted">
-                      {items.length}
+                      {activeItems.length}
                     </span>
                   </div>
                   <button
@@ -1159,9 +1445,11 @@ export const TaskMediaGalleryPanel = memo(function TaskMediaGalleryPanel({
           activeUri={lightboxUri}
           projectId={projectId}
           taskId={taskId}
+          refreshToken={refreshToken}
           onSelectUri={setLightboxUri}
           onClose={() => setLightboxUri(null)}
           onSave={handleSave}
+          onMissing={handleMissing}
         />
       )}
     </>

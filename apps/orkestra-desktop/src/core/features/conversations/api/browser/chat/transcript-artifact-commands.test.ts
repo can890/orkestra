@@ -2,6 +2,7 @@ import { encodeResourceUri } from '@orkestra/core/primitives/path/api';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { hostFileRefFromNativePath } from '@core/primitives/desktop-runtime/api';
 import {
+  clearResolvedArtifactCache,
   createTranscriptArtifactExists,
   createTranscriptArtifactMediaUrl,
   createTranscriptArtifactResolver,
@@ -14,7 +15,12 @@ const mocks = vi.hoisted(() => ({
   mediaOpen: vi.fn(),
   mediaRelease: vi.fn(),
   mediaSaveCopy: vi.fn(),
-  workspace: { path: '/home/dev/project', sshConnectionId: 'ssh-1' },
+  workspace: { path: '/home/dev/project', sshConnectionId: 'ssh-1' as string | undefined },
+  project: undefined as
+    | { type: 'local'; path: string }
+    | { type: 'ssh'; path: string; connectionId: string }
+    | undefined,
+  machines: [] as Array<{ id: string; username?: string; state: string }>,
 }));
 vi.mock('@core/features/files/api/browser/client', () => ({
   getFilesClient: async () => ({
@@ -29,8 +35,21 @@ vi.mock('@core/features/tasks/api/browser/task-state/task-selectors', () => ({
 vi.mock('@core/features/workspaces/api/browser/stores/workspace-registry', () => ({
   workspaceRegistry: { get: () => mocks.workspace },
 }));
+vi.mock('@core/features/projects/api/browser/stores/project-selectors', () => ({
+  getProjectStore: () => (mocks.project ? { data: mocks.project } : undefined),
+}));
+vi.mock('@core/features/machines/contributions/app-stores', () => ({
+  getMachinesStore: () => ({
+    connections: mocks.machines,
+    stateFor: (id: string) => mocks.machines.find((m) => m.id === id)?.state ?? 'disconnected',
+  }),
+}));
 afterEach(() => {
   vi.restoreAllMocks();
+  clearResolvedArtifactCache();
+  mocks.workspace = { path: '/home/dev/project', sshConnectionId: 'ssh-1' };
+  mocks.project = undefined;
+  mocks.machines = [];
   mocks.readBytes.mockReset();
   mocks.exists.mockReset();
   mocks.mediaOpen.mockReset();
@@ -213,5 +232,118 @@ describe('transcript artifact media streaming', () => {
       { uri: encodeResourceUri(hostFileRefFromNativePath('/home/dev/project/a.mp4', 'ssh-1')) },
       { timeoutMs: expect.any(Number) }
     );
+  });
+});
+
+describe('transcript artifact smart fallback resolution', () => {
+  it('resolves web-root paths like /covers/hero.jpg from workspace public directory and reuses cached target', async () => {
+    const publicUri = encodeResourceUri(
+      hostFileRefFromNativePath('/home/dev/project/public/covers/hero.jpg', 'ssh-1')
+    );
+    mocks.exists.mockImplementation(async ({ uri }: { uri: string }) => ({
+      success: true,
+      data: { exists: uri === publicUri },
+    }));
+    mocks.readBytes.mockResolvedValue(download());
+    vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:hero');
+
+    await expect(exists({ uri: '/covers/hero.jpg', name: 'hero.jpg' })).resolves.toBe(true);
+    const resolved = await resolve({ uri: '/covers/hero.jpg', name: 'hero.jpg' });
+    expect(resolved.url).toBe('blob:hero');
+    expect(mocks.readBytes).toHaveBeenCalledWith(
+      { uri: publicUri, options: { stream: true, offset: 0 } },
+      { signal: undefined }
+    );
+  });
+
+  it('expands tilde paths, strips query/hash, and decodes percent-encoded paths', async () => {
+    const tildeUri = encodeResourceUri(
+      hostFileRefFromNativePath('/home/dev/Desktop/shot.png', 'ssh-1')
+    );
+    const decodedUri = encodeResourceUri(
+      hostFileRefFromNativePath('/tmp/my photo.png', 'ssh-1')
+    );
+    mocks.exists.mockImplementation(async ({ uri }: { uri: string }) => ({
+      success: true,
+      data: { exists: uri === tildeUri || uri === decodedUri },
+    }));
+
+    await expect(exists({ uri: '~/Desktop/shot.png?v=2#top', name: 'shot.png' })).resolves.toBe(
+      true
+    );
+    await expect(exists({ uri: '/tmp/my%20photo.png?t=9', name: 'my photo.png' })).resolves.toBe(
+      true
+    );
+  });
+
+  it('falls back from worktree path to main project repository when missing in worktree', async () => {
+    mocks.workspace = {
+      path: '/Users/selim/.orkestra-worktrees/app/orkestra-wt-1',
+      sshConnectionId: undefined,
+    };
+    mocks.project = { type: 'local', path: '/Users/selim/Developer/app' };
+    const repoUri = encodeResourceUri(
+      hostFileRefFromNativePath('/Users/selim/Developer/app/public/logo.png', undefined)
+    );
+    mocks.exists.mockImplementation(async ({ uri }: { uri: string }) => ({
+      success: true,
+      data: { exists: uri === repoUri },
+    }));
+
+    await expect(
+      exists({
+        uri: '/Users/selim/.orkestra-worktrees/app/orkestra-wt-1/public/logo.png',
+        name: 'logo.png',
+      })
+    ).resolves.toBe(true);
+  });
+
+  it('falls back across local Mac and connected SSH hosts for Linux/macOS absolute paths', async () => {
+    mocks.workspace = {
+      path: '/Users/selim/.local/share/orkestra/free-chats',
+      sshConnectionId: undefined,
+    };
+    mocks.machines = [
+      { id: 'huawei-ssh', username: 'selim', state: 'connected' },
+      { id: 'offline-ssh', username: 'other', state: 'disconnected' },
+    ];
+    const remoteUri = encodeResourceUri(
+      hostFileRefFromNativePath('/home/selim/projects/film/kapak.png', 'huawei-ssh')
+    );
+    mocks.exists.mockImplementation(async ({ uri }: { uri: string }) => ({
+      success: true,
+      data: { exists: uri === remoteUri },
+    }));
+    mocks.readBytes.mockImplementation(async ({ uri }: { uri: string }) =>
+      uri === remoteUri
+        ? download()
+        : { success: false, error: { type: 'not-found', path: uri } }
+    );
+    vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:remote-kapak');
+
+    const res = await resolve({
+      uri: '/home/selim/projects/film/kapak.png',
+      name: 'kapak.png',
+    });
+    expect(res.url).toBe('blob:remote-kapak');
+    expect(mocks.exists).not.toHaveBeenCalledWith(
+      {
+        uri: encodeResourceUri(
+          hostFileRefFromNativePath('/home/selim/projects/film/kapak.png', 'offline-ssh')
+        ),
+      },
+      undefined
+    );
+  });
+
+  it('rejects code template and glob paths immediately without probing the host', async () => {
+    await expect(
+      exists({ uri: '/seed-garments/${spec.slug}.png', name: '${spec.slug}.png' })
+    ).resolves.toBe(false);
+    await expect(exists({ uri: '/tmp/frame_%04d.png', name: 'frame_%04d.png' })).resolves.toBe(
+      false
+    );
+    await expect(exists({ uri: '/tmp/scene_*.mp4', name: 'scene_*.mp4' })).resolves.toBe(false);
+    expect(mocks.exists).not.toHaveBeenCalled();
   });
 });

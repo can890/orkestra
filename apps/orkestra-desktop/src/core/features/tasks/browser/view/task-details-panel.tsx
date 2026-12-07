@@ -79,6 +79,7 @@ import { formatPreviewServerLabel } from '../components/preview-servers/preview-
 import {
   collectTaskMedia,
   TaskMediaGalleryPanel,
+  useAvailableTaskMedia,
   type TaskMediaItem,
 } from './task-media-gallery';
 
@@ -318,7 +319,12 @@ export const TaskDetailsPanel = observer(function TaskDetailsPanel({
   if (stableMediaRef.current.sig !== mediaSig) {
     stableMediaRef.current = { sig: mediaSig, items: rawMediaItems };
   }
-  const mediaItems = stableMediaRef.current.items;
+  const {
+    items: mediaItems,
+    refreshToken: mediaRefreshToken,
+    refresh: handleRefreshMedia,
+    markMissing: handleMediaMissing,
+  } = useAvailableTaskMedia(stableMediaRef.current.items, projectId, taskId);
 
   const runningSubagents = subagents.filter((a) => a.status === 'running');
   const runningSubagentsCount = runningSubagents.length;
@@ -706,6 +712,9 @@ export const TaskDetailsPanel = observer(function TaskDetailsPanel({
         taskId={taskId}
         subagents={subagents}
         mediaItems={mediaItems}
+        mediaRefreshToken={mediaRefreshToken}
+        onRefreshMedia={handleRefreshMedia}
+        onMediaMissing={handleMediaMissing}
         dockPanel={dockPanel}
         onCloseDockPanel={() => setDockPanel('none')}
         onCancelSubagent={handleCancelSubagent}
@@ -734,6 +743,9 @@ const LiveWorkDock = observer(function LiveWorkDock({
   taskId,
   subagents,
   mediaItems,
+  mediaRefreshToken,
+  onRefreshMedia,
+  onMediaMissing,
   dockPanel,
   onCloseDockPanel,
   onCancelSubagent,
@@ -744,6 +756,9 @@ const LiveWorkDock = observer(function LiveWorkDock({
   taskId: string;
   subagents: AgentState[];
   mediaItems: TaskMediaItem[];
+  mediaRefreshToken: number;
+  onRefreshMedia: () => void;
+  onMediaMissing: (id: string) => void;
   dockPanel: 'none' | 'history' | 'media';
   onCloseDockPanel: () => void;
   onCancelSubagent: (runId: string) => Promise<void> | void;
@@ -793,6 +808,9 @@ const LiveWorkDock = observer(function LiveWorkDock({
           items={mediaItems}
           projectId={projectId}
           taskId={taskId}
+          refreshToken={mediaRefreshToken}
+          onRefresh={onRefreshMedia}
+          onMissingItem={onMediaMissing}
           onClose={onCloseDockPanel}
         />
       ) : showHistoryPanel ? (

@@ -49,4 +49,53 @@ describe('collectTaskMedia', () => {
       '/work/out/frame.png',
     ]);
   });
+
+  it('ignores template placeholders, globs, and local path fragments inside http URLs while preserving unicode and tilde paths', () => {
+    const turns: TranscriptTurn[] = [
+      {
+        id: 't2',
+        seq: 0,
+        initiator: 'user',
+        items: [
+          {
+            kind: 'message',
+            id: 'a1',
+            seq: 0,
+            role: 'assistant',
+            text: [
+              'Web adresi: https://cdn.example.com/images/banner.png',
+              'Şablonlar: `/seed-garments/${spec.slug}.png`, `/tmp/frame_%04d.png`, `/tmp/scene_*.mp4`',
+              'Protokolsüz: //cdn.example.com/logo.png',
+              'Türkçe yol: /Users/selim/Masaüstü/görsel.png',
+              'Ev dizini: ~/Desktop/kapak.png',
+              'Göreli backtick: `public/hero.png`',
+              'Aynı dosya tekrarı: `file:///tmp/a%20b.png` ve `/private/tmp/a b.png`',
+            ].join('\n'),
+          },
+          {
+            kind: 'unknown-tool-call',
+            id: 'tool1',
+            seq: 1,
+            toolCallId: 'tc1',
+            name: 'run_command',
+            toolKind: 'other',
+            title: 'run_command',
+            status: 'done',
+            artifacts: [
+              { uri: '/seed-garments/${s.slug}.png', name: '${s.slug}.png' },
+              { uri: '/Users/selim/out/h_scene_*.mp4', name: 'h_scene_*.mp4' },
+            ],
+          },
+        ],
+      },
+    ];
+
+    const items = collectTaskMedia([turns]);
+    expect(items.map((item) => item.uri)).toEqual([
+      '~/Desktop/kapak.png',
+      '/Users/selim/Masaüstü/görsel.png',
+      '/tmp/a%20b.png',
+      'public/hero.png',
+    ]);
+  });
 });
