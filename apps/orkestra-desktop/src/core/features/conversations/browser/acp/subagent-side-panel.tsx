@@ -711,9 +711,12 @@ export const SubagentSidePanel = observer(function SubagentSidePanel({
 export function SubagentRunningChip({
   running,
   onOpen,
+  compact = false,
 }: {
   running: SubagentTarget[];
   onOpen: (target: SubagentTarget) => void;
+  /** Pano gibi dar sohbet karolarında tam genişlikte, tek satır hizalı görünüm kullanır. */
+  compact?: boolean;
 }) {
   const first = running[0];
   if (!first) return null;
@@ -722,12 +725,19 @@ export function SubagentRunningChip({
   return (
     <button
       type="button"
-      className="pointer-events-auto flex max-w-full items-center gap-1.5 rounded-full border border-border bg-(--em-surface) px-2.5 py-1 text-xs text-foreground-muted shadow-sm hover:text-foreground"
+      data-testid="subagent-running-chip"
+      className={
+        compact
+          ? 'pointer-events-auto flex w-full min-w-0 cursor-pointer items-center justify-between gap-2 rounded-xl border border-border bg-(--em-surface) px-2.5 py-1.5 text-xs text-foreground-muted transition-colors hover:text-foreground'
+          : 'pointer-events-auto inline-flex max-w-full cursor-pointer items-center gap-1.5 rounded-full border border-border bg-(--em-surface) px-2.5 py-1 text-xs text-foreground-muted shadow-sm transition-colors hover:text-foreground'
+      }
       onClick={() => onOpen(first)}
       title={running.map((target) => target.name).join('\n')}
     >
-      <Loader2 className="size-3 shrink-0 animate-spin" />
-      <span className="truncate">{label}</span>
+      <span className="flex min-w-0 items-center gap-1.5">
+        <Loader2 className="size-3 shrink-0 animate-spin" />
+        <span className="truncate">{label}</span>
+      </span>
       <span className="flex shrink-0 items-center text-foreground-info">
         İzle
         <ChevronRight className="size-3" />

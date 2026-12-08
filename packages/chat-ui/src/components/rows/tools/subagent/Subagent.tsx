@@ -15,6 +15,7 @@ import {
   subagentOpenButton,
   subagentStatusRow,
   subagentStatusRowCollapsible,
+  subagentStatusText,
 } from './subagent.css';
 import { textShimmer } from '@styles/effects.css';
 
@@ -122,10 +123,10 @@ export function SubagentHeader(props: {
             ? (props.item.error ?? PHASE_LABELS.failed)
             : phase() === 'unknown'
               ? 'Son görüldüğünde çalışıyordu; nasıl bittiği bildirilmedi.'
-              : undefined
+              : label()
         }
       >
-        <span>{label()}</span>
+        <span class={subagentStatusText}>{label()}</span>
         <Show when={props.collapsible}>
           <span class={clsx(subagentChevron, props.expanded && subagentChevronExpanded)}>›</span>
         </Show>

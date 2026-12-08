@@ -174,4 +174,32 @@ describe('Orkestra conductor rows contract', () => {
     ).toEqual([['Claude — inceleme', 'orchestra-worker']]);
     expect(host.textContent).toContain('İşçileri bekle');
   });
+
+  it('keeps long Orkestra worker status single-line with ellipsis in narrow Board widths', async () => {
+    const host = mount(
+      [
+        codexMcpCall(
+          'call-narrow',
+          'spawn_agent',
+          spawnArguments('antigravity · gemini-4-neon-high · hard · Canlı yansıtma geliştirici')
+        ),
+      ],
+      {
+        onOpenSubagent: vi.fn(),
+        resolveSubagentPhase: () => 'running',
+        resolveSubagentMeta: () => 'Antigravity · gemini-4-neon-high · Yüksek',
+      }
+    );
+    host.style.width = '320px';
+    await nextPaint();
+
+    const statusSpan = Array.from(host.querySelectorAll<HTMLElement>('span')).find((el) =>
+      el.textContent?.includes('Orkestra işçisi · Çalışıyor · Antigravity')
+    );
+    expect(statusSpan).toBeTruthy();
+    const style = window.getComputedStyle(statusSpan!);
+    expect(style.whiteSpace).toBe('nowrap');
+    expect(style.textOverflow).toBe('ellipsis');
+    expect(style.overflow).toBe('hidden');
+  });
 });

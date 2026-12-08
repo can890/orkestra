@@ -666,6 +666,7 @@ const ComposerForStore = observer(function ComposerForStore({
   miniTerminalOpen,
   onToggleMiniTerminal,
   onRunBangCommand,
+  runningSubagentBanner,
 }: {
   store: AcpChatStore;
   composerSlot: HTMLElement;
@@ -684,6 +685,8 @@ const ComposerForStore = observer(function ComposerForStore({
   onToggleMiniTerminal?: () => void;
   /** Claude Code tarzı `!komut` girişini sohbet içi mini terminalde koştur. */
   onRunBangCommand?: (command: string) => void;
+  /** Çalışan alt ajan çipi (normal akışta yazı kutusunun hemen üstünde durur, akışla çakışmaz). */
+  runningSubagentBanner?: React.ReactNode;
 }) {
   const editorApiRef = useRef<PromptEditorRef | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -2516,6 +2519,7 @@ const ComposerForStore = observer(function ComposerForStore({
           onDismissDoctor={harness.dismissDoctor}
         />
         <ElicitationCard store={store} />
+        {runningSubagentBanner}
         {showCollapsedComposer ? (
           <div className="mx-3 mb-2 flex h-10 items-center justify-between gap-2 rounded-xl border border-white/[0.09] bg-[#0c0c0e] px-3 text-xs">
             <button
@@ -4176,6 +4180,23 @@ export const AcpChatPanel = observer(function AcpChatPanel() {
           miniTerminalOpen={Boolean(taskComp?.isTerminalDrawerVisible)}
           onToggleMiniTerminal={toggleSidebarTerminal}
           onRunBangCommand={(command) => runInSidebarTerminal(command)}
+          runningSubagentBanner={
+            !rightDetailsOpen && !boardMiniWatchOpen && runningSubagents.length > 0 ? (
+              <div className="px-3 pb-1.5">
+                <SubagentRunningChip
+                  running={runningSubagents}
+                  compact={isBoardCompact}
+                  onOpen={(target) => {
+                    if (isBoardCompact) {
+                      openBoardMiniWatch(target.toolCallId || target.itemId);
+                      return;
+                    }
+                    taskComp?.chrome.commands.openSidebarTab('details');
+                  }}
+                />
+              </div>
+            ) : null
+          }
         />
       )}
 
@@ -4194,27 +4215,6 @@ export const AcpChatPanel = observer(function AcpChatPanel() {
               onApplyAll={() => {
                 handleAddToDraft(`${formatCitationsMarkdown(citations)}\n\n`);
                 setCitations([]);
-              }}
-            />
-          </div>,
-          composerSlot
-        )}
-
-      {showComposer &&
-        composerSlot &&
-        !rightDetailsOpen &&
-        !boardMiniWatchOpen &&
-        runningSubagents.length > 0 &&
-        createPortal(
-          <div className="pointer-events-none absolute bottom-full left-3 z-10 mb-2 flex max-w-[60%]">
-            <SubagentRunningChip
-              running={runningSubagents}
-              onOpen={(target) => {
-                if (isBoardCompact) {
-                  openBoardMiniWatch(target.toolCallId || target.itemId);
-                  return;
-                }
-                taskComp?.chrome.commands.openSidebarTab('details');
               }}
             />
           </div>,

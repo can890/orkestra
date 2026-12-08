@@ -22,6 +22,8 @@ export const subagentHeader = style({
   flexDirection: 'column',
   justifyContent: 'center',
   gap: '2px',
+  minWidth: 0,
+  overflow: 'hidden',
 });
 
 export const subagentNameRow = style({
@@ -88,8 +90,16 @@ export const subagentStatusRow = style({
   marginLeft: '22px',
   minWidth: 0,
   flexShrink: 0,
+  overflow: 'hidden',
   color: vars.fgPassive,
   fontSize: vars.typeBodyFontSize,
+});
+
+export const subagentStatusText = style({
+  overflow: 'hidden',
+  textOverflow: 'ellipsis',
+  whiteSpace: 'nowrap',
+  minWidth: 0,
 });
 
 export const subagentStatusRowCollapsible = style({
@@ -101,6 +111,7 @@ export const subagentStatusRowCollapsible = style({
 
 export const subagentChevron = style({
   display: 'inline-block',
+  flexShrink: 0,
   fontSize: '10px',
   transition: 'transform 150ms ease-out',
 });
