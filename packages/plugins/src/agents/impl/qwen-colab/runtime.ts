@@ -1,7 +1,7 @@
 import { spawn, execFile, type ChildProcess } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 
 export const COLAB_QWEN_SESSION = 'qwen4';
 export const COLAB_QWEN_PORT = 8099;
@@ -56,12 +56,66 @@ let tunnelProcess: ChildProcess | null = null;
 let inFlightEnsure: Promise<ColabQwenStatus> | null = null;
 let cancelRequested = false;
 
+interface PersistedStateFile {
+  ownerPid: number;
+  status: ColabQwenStatus;
+}
+
+function resolveSharedStatePath(env: Record<string, string | undefined> = process.env): string {
+  const home = env.HOME || homedir();
+  return join(home, '.local', 'share', 'sovra-colab-qwen4', 'runtime-state.json');
+}
+
+function isPidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function isBusyPhase(phase: ColabQwenPhase): boolean {
+  return (
+    phase === 'starting_vm' ||
+    phase === 'uploading_engine' ||
+    phase === 'downloading_model' ||
+    phase === 'starting_server' ||
+    phase === 'opening_tunnel' ||
+    phase === 'stopping'
+  );
+}
+
+function readSharedState(): PersistedStateFile | null {
+  try {
+    const file = resolveSharedStatePath();
+    if (!existsSync(file)) return null;
+    const parsed = JSON.parse(readFileSync(file, 'utf8')) as PersistedStateFile;
+    if (!parsed || typeof parsed.ownerPid !== 'number' || !parsed.status) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function writeSharedState(status: ColabQwenStatus): void {
+  try {
+    const file = resolveSharedStatePath();
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, JSON.stringify({ ownerPid: process.pid, status }), 'utf8');
+  } catch {
+    // Diske yazılamazsa bellek içi durumla devam et.
+  }
+}
+
 function emitStatus(patch: Partial<ColabQwenStatus>): ColabQwenStatus {
   currentStatus = {
     ...currentStatus,
     ...patch,
     updatedAt: Date.now(),
   };
+  writeSharedState(currentStatus);
   for (const listener of listeners) {
     try {
       listener(currentStatus);
@@ -73,6 +127,16 @@ function emitStatus(patch: Partial<ColabQwenStatus>): ColabQwenStatus {
 }
 
 export function getColabQwenStatus(): ColabQwenStatus {
+  const shared = readSharedState();
+  if (
+    shared &&
+    shared.ownerPid !== process.pid &&
+    shared.status.updatedAt > currentStatus.updatedAt
+  ) {
+    if (!isBusyPhase(shared.status.phase) || isPidAlive(shared.ownerPid)) {
+      currentStatus = shared.status;
+    }
+  }
   return currentStatus;
 }
 
@@ -357,18 +421,38 @@ async function runProvisionSequence(onProgress?: StatusListener): Promise<ColabQ
     error: null,
   });
 
-  // Mevcut qwen4 oturumu açık mı kontrol et; değilse G4 oluştur.
+  // Mevcut qwen4 oturumu açık mı kontrol et; değilse G4 (yoğunlukta H100) oluştur.
   const sessionsRes = await execFileAsync(colabBin, ['sessions'], { timeoutMs: 25_000 });
   const hasSession =
     sessionsRes.code === 0 && new RegExp(`\\b${COLAB_QWEN_SESSION}\\b`).test(sessionsRes.stdout);
 
   if (!hasSession) {
-    const newRes = await execFileAsync(colabBin, ['new', '-s', COLAB_QWEN_SESSION, '--gpu', 'G4'], {
-      timeoutMs: 180_000,
-    });
-    if (newRes.code !== 0) {
+    let opened = false;
+    let lastErr = '';
+    for (const gpu of ['G4', 'H100'] as const) {
+      checkCancelled();
+      notify({
+        phase: 'starting_vm',
+        stageLabel:
+          gpu === 'G4'
+            ? 'G4 ekran kartlı Colab makinesi açılıyor (~45 sn)...'
+            : 'Colab G4 şu an yoğun, 80 GB H100 ekran kartı deneniyor...',
+        error: null,
+      });
+      const newRes = await execFileAsync(colabBin, ['new', '-s', COLAB_QWEN_SESSION, '--gpu', gpu], {
+        timeoutMs: 85_000,
+      });
+      if (newRes.code === 0) {
+        opened = true;
+        break;
+      }
+      lastErr = (newRes.stderr || newRes.stdout).trim();
+    }
+    if (!opened) {
       throw new Error(
-        `Colab G4 makinesi açılamadı: ${(newRes.stderr || newRes.stdout).trim() || 'Bilinmeyen hata'}`
+        /503|Service Unavailable|timed out|SIGTERM/i.test(lastErr) || !lastErr
+          ? 'Google Colab sunucularında anlık yoğunluk (503) var; birkaç dakika sonra Tekrar Dene ile yeniden başlatabilirsiniz.'
+          : `Colab ekran kartı açılamadı: ${lastErr}`
       );
     }
   }
@@ -380,16 +464,25 @@ async function runProvisionSequence(onProgress?: StatusListener): Promise<ColabQ
     activeSession: true,
   });
 
-  // Motor VM içinde zaten kurulu mu kontrol et; değilse yerel yedeği yükle veya derle.
+  // Motor VM içinde zaten kurulu mu kontrol et; Blackwell (12.0) ise hazır yedeği yükle, değilse derle.
   const checkBin = await execFileAsync(
     colabBin,
-    ['ssh', '--force', '-s', COLAB_QWEN_SESSION, '--', 'test -x /content/llama.cpp/build/bin/llama-server && echo OK'],
+    [
+      'ssh',
+      '--force',
+      '-s',
+      COLAB_QWEN_SESSION,
+      '--',
+      'CAP=$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader | head -n1 | tr -d " ."); echo "CAP:$CAP"; test -x /content/llama.cpp/build/bin/llama-server && echo OK',
+    ],
     { timeoutMs: 30_000 }
   );
+  const capMatch = /CAP:(\d+)/.exec(checkBin.stdout);
+  const cudaArch = capMatch ? capMatch[1] : '120';
 
   if (!checkBin.stdout.includes('OK')) {
     const cachedArchive = resolveCachedEngineArchive();
-    if (existsSync(cachedArchive)) {
+    if (cudaArch === '120' && existsSync(cachedArchive)) {
       const upRes = await execFileAsync(
         colabBin,
         ['upload', '-s', COLAB_QWEN_SESSION, cachedArchive, '/tmp/llama-sm120.tar.gz'],
@@ -416,14 +509,14 @@ async function runProvisionSequence(onProgress?: StatusListener): Promise<ColabQ
     } else {
       notify({
         phase: 'uploading_engine',
-        stageLabel: 'Motor bu ekran kartına özel derleniyor (~3 dk)...',
+        stageLabel: 'Motor bu ekran kartına özel derleniyor (~2 dk)...',
       });
       const buildScript = `
 set -e
 cd /content
 if [ ! -d llama.cpp ]; then git clone --depth 1 https://github.com/ggml-org/llama.cpp.git; fi
 cd llama.cpp
-cmake -B build -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=120 -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF
+cmake -B build -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=${cudaArch} -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF
 cmake --build build --config Release --target llama-server -j 48
 `;
       const buildRes = await execFileAsync(
@@ -556,6 +649,48 @@ export function ensureColabQwenReady(onProgress?: StatusListener): Promise<Colab
     if (!onProgress) return inFlightEnsure;
     const unsubscribe = subscribeColabQwenStatus(onProgress);
     return inFlightEnsure.finally(unsubscribe);
+  }
+
+  // Başka bir Sovra süreci (ör. main vs worker) zaten kurulum yürütüyorsa çift istek atma, bekle.
+  const shared = readSharedState();
+  if (
+    shared &&
+    shared.ownerPid !== process.pid &&
+    isBusyPhase(shared.status.phase) &&
+    isPidAlive(shared.ownerPid) &&
+    Date.now() - shared.status.updatedAt < 10 * 60_000
+  ) {
+    const waiter = (async (): Promise<ColabQwenStatus> => {
+      let lastTs = 0;
+      const deadline = Date.now() + 10 * 60_000;
+      while (Date.now() < deadline) {
+        const latest = readSharedState();
+        if (!latest || !isPidAlive(latest.ownerPid)) break;
+        if (latest.status.updatedAt !== lastTs) {
+          lastTs = latest.status.updatedAt;
+          currentStatus = latest.status;
+          onProgress?.(latest.status);
+        }
+        if (latest.status.phase === 'running' && (await checkLocalQwenServerHealth(1500))) {
+          return latest.status;
+        }
+        if (latest.status.phase === 'error') {
+          throw new Error(latest.status.error || latest.status.stageLabel);
+        }
+        if (latest.status.phase === 'stopped') {
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 1500));
+      }
+      if (await checkLocalQwenServerHealth(1500)) {
+        return await refreshColabQwenStatus();
+      }
+      return await runProvisionSequence(onProgress);
+    })().finally(() => {
+      inFlightEnsure = null;
+    });
+    inFlightEnsure = waiter;
+    return waiter;
   }
 
   const run = runProvisionSequence(onProgress)
