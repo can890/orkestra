@@ -8,6 +8,7 @@ import {
   HEY_SOVRA_MOBILE_DOCK_STORAGE_KEY,
   HEY_SOVRA_MOBILE_ORB_SIZE,
   HEY_SOVRA_MOBILE_REVEAL_GAP,
+  HeySovraAssistant,
   HeySovraOrb,
   loadMobileDockPosition,
   MOBILE_ORB_SNAP_TRANSITION,
@@ -15,6 +16,7 @@ import {
   saveMobileDockPosition,
   snapMobileOrbToNearestEdge,
 } from './HeySovraAssistant';
+import type { HeySovraConnection } from '@/core/hey-sovra';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -371,5 +373,187 @@ describe('HeySovraOrb mobile edge dock and logo', () => {
     expect(removeSpy).toHaveBeenCalledWith('pointerup', expect.any(Function));
     expect(removeSpy).toHaveBeenCalledWith('pointercancel', expect.any(Function));
     removeSpy.mockRestore();
+  });
+});
+
+describe('HeySovraAssistant announcements and task completion toggle', () => {
+  it('auto-plays announcement audio even while the drawer is closed and toggles announceTaskCompletions via RPC', async () => {
+    const calls: Array<{ path: string; input: unknown }> = [];
+    let pushedEvent: ((update: { delta?: unknown }) => void) | null = null;
+    const connection: HeySovraConnection = {
+      async call(path, input) {
+        calls.push({ path, input });
+        if (path === 'heySovra.getState') {
+          return {
+            messages: [],
+            settings: {
+              wakeWordEnabled: false,
+              autoSpeakReplies: true,
+              announceTaskCompletions: true,
+              modelId: 'gemini-4-hydrogen-low',
+            },
+            busy: false,
+            conversations: [],
+          };
+        }
+        if (path === 'heySovra.setSettings') {
+          const payload = input as { announceTaskCompletions?: boolean };
+          return {
+            messages: [],
+            settings: {
+              wakeWordEnabled: false,
+              autoSpeakReplies: true,
+              announceTaskCompletions: payload.announceTaskCompletions ?? true,
+              modelId: 'gemini-4-hydrogen-low',
+            },
+            busy: false,
+            conversations: [],
+          };
+        }
+        return {};
+      },
+      async attach(_topic, push) {
+        pushedEvent = push;
+        return () => {
+          pushedEvent = null;
+        };
+      },
+    };
+
+    const playedUrls: string[] = [];
+    const createObjectUrlSpy = vi
+      .spyOn(URL, 'createObjectURL')
+      .mockImplementation(() => `blob:ann-${playedUrls.length + 1}`);
+    const revokeObjectUrlSpy = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => undefined);
+
+    class FakeAudio {
+      src: string;
+      onended: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      constructor(url: string) {
+        this.src = url;
+      }
+      play() {
+        playedUrls.push(this.src);
+        return Promise.resolve();
+      }
+      pause() {
+        // no-op
+      }
+    }
+    vi.stubGlobal('Audio', FakeAudio);
+
+    activeHost = document.createElement('div');
+    document.body.appendChild(activeHost);
+    activeRoot = createRoot(activeHost);
+
+    await act(async () => {
+      activeRoot?.render(
+        <HeySovraAssistant
+          connection={connection}
+          hosts={[]}
+          connected
+          inChat={false}
+          onOpenConversation={() => undefined}
+        />
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    // Çekmece kapalıyken normal audio çalınmaz, desktop anonsu çalınmaz, mobil anons otomatik çalınır.
+    expect(activeHost.querySelector('.hey-sovra-sheet')).toBeNull();
+
+    await act(async () => {
+      pushedEvent?.({
+        delta: {
+          event: {
+            type: 'audio',
+            channel: 'desktop',
+            announcement: true,
+            messageId: 'ann-desktop',
+            audioBase64: 'UklGRg==',
+            audioMimeType: 'audio/wav',
+          },
+        },
+      });
+      pushedEvent?.({
+        delta: {
+          event: {
+            type: 'audio',
+            channel: 'mobile',
+            announcement: false,
+            messageId: 'reply-closed',
+            audioBase64: 'UklGRg==',
+            audioMimeType: 'audio/wav',
+          },
+        },
+      });
+      await Promise.resolve();
+    });
+    expect(playedUrls).toHaveLength(0);
+
+    await act(async () => {
+      pushedEvent?.({
+        delta: {
+          event: {
+            type: 'audio',
+            channel: 'mobile',
+            announcement: true,
+            announcementText: 'İş tamamlandı.',
+            messageId: 'ann-mobile-1',
+            audioBase64: 'UklGRg==',
+            audioMimeType: 'audio/wav',
+          },
+        },
+      });
+      // Aynı messageId ikinci kez çalınmamalı.
+      pushedEvent?.({
+        delta: {
+          event: {
+            type: 'audio',
+            channel: 'mobile',
+            announcement: true,
+            announcementText: 'İş tamamlandı.',
+            messageId: 'ann-mobile-1',
+            audioBase64: 'UklGRg==',
+            audioMimeType: 'audio/wav',
+          },
+        },
+      });
+      await Promise.resolve();
+    });
+    expect(playedUrls).toHaveLength(1);
+
+    // Çekmeceyi aç ve "Biten cevapları otomatik söyle" anahtarını kapat.
+    const orb = activeHost.querySelector('button.hey-sovra-orb');
+    expect(orb).not.toBeNull();
+    await act(async () => {
+      orb?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      await Promise.resolve();
+    });
+
+    const toggle = activeHost.querySelector(
+      'button[aria-label="Biten cevapları otomatik söyle"]'
+    ) as HTMLButtonElement | null;
+    expect(toggle).not.toBeNull();
+    expect(toggle?.getAttribute('aria-checked')).toBe('true');
+    expect(toggle?.textContent).toBe('Açık');
+
+    await act(async () => {
+      toggle?.click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(calls).toContainEqual({
+      path: 'heySovra.setSettings',
+      input: { announceTaskCompletions: false, channel: 'mobile' },
+    });
+    expect(toggle?.getAttribute('aria-checked')).toBe('false');
+    expect(toggle?.textContent).toBe('Kapalı');
+
+    createObjectUrlSpy.mockRestore();
+    revokeObjectUrlSpy.mockRestore();
   });
 });

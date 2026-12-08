@@ -1,6 +1,7 @@
 package app.orkestra.mobile.heysovra;
 
 import android.Manifest;
+import android.app.ActivityManager;
 import android.app.KeyguardManager;
 import android.app.Notification;
 import android.app.NotificationChannel;
@@ -30,6 +31,7 @@ import app.orkestra.mobile.R;
 import java.io.ByteArrayOutputStream;
 import java.util.ArrayDeque;
 import java.util.Deque;
+import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -81,6 +83,7 @@ public final class HeySovraWakeService extends Service {
     public static final double INITIAL_NOISE_FLOOR = 35.0;
     private static final long ECHO_COOLDOWN_MS = 380L;
     private static final int RMS_LOG_INTERVAL_BLOCKS = 50; // ~5 sn
+    static final int MAX_RECENT_ANNOUNCEMENT_IDS = 16;
 
     public interface InAppCaptureCallback {
         void onStarted();
@@ -121,8 +124,22 @@ public final class HeySovraWakeService extends Service {
     private volatile long suppressMicUntilMs = 0L;
     private final AtomicInteger sessionGen = new AtomicInteger(0);
     private volatile int activeSessionGen = 0;
+    private final Deque<String> recentAnnouncementIds = new ArrayDeque<>(MAX_RECENT_ANNOUNCEMENT_IDS + 1);
     private Thread audioThread;
     private String lastNotificationText = "";
+
+    static boolean recordAnnouncementIdIfNew(Deque<String> recentIds, String messageId, int maxSize) {
+        if (messageId == null || messageId.trim().isEmpty()) return true;
+        String key = messageId.trim();
+        if (recentIds.contains(key)) {
+            return false;
+        }
+        while (recentIds.size() >= maxSize) {
+            recentIds.removeFirst();
+        }
+        recentIds.addLast(key);
+        return true;
+    }
 
     static int startModeForPreference(boolean continuousEnabled) {
         return continuousEnabled ? START_STICKY : START_NOT_STICKY;
@@ -265,6 +282,7 @@ public final class HeySovraWakeService extends Service {
                 }
             }
         });
+        hostRpc.setEventListener(this::handleAnnouncementAudio);
         registerNetworkCallback();
     }
 
@@ -1081,6 +1099,118 @@ public final class HeySovraWakeService extends Service {
         if (prefs.isSpeakWhenLocked()) return true;
         KeyguardManager km = (KeyguardManager) getSystemService(Context.KEYGUARD_SERVICE);
         return km == null || !km.isKeyguardLocked();
+    }
+
+    private boolean isScreenInteractive() {
+        try {
+            PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+            return pm != null && pm.isInteractive();
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private boolean isDeviceLocked() {
+        try {
+            KeyguardManager km = (KeyguardManager) getSystemService(Context.KEYGUARD_SERVICE);
+            return km != null && km.isKeyguardLocked();
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private boolean isAppForeground() {
+        try {
+            ActivityManager am = (ActivityManager) getSystemService(Context.ACTIVITY_SERVICE);
+            if (am == null) return false;
+            List<ActivityManager.RunningAppProcessInfo> processes = am.getRunningAppProcesses();
+            if (processes == null) return false;
+            String pkg = getPackageName();
+            for (ActivityManager.RunningAppProcessInfo proc : processes) {
+                if (proc != null
+                        && pkg.equals(proc.processName)
+                        && proc.importance == ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND) {
+                    return true;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return false;
+    }
+
+    private PowerManager.WakeLock acquireTemporaryAnnouncementWakeLock() {
+        try {
+            PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+            if (pm == null) return null;
+            PowerManager.WakeLock lock =
+                    pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Sovra:HeySovraAnnouncementLock");
+            lock.setReferenceCounted(false);
+            lock.acquire(65_000L);
+            return lock;
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private void handleAnnouncementAudio(
+            String messageId, String audioBase64, String audioMimeType, String text) {
+        if (stopRequested || !running || activeInAppSession != null) return;
+        String cleanAudio = audioBase64 == null ? "" : audioBase64.trim();
+        String cleanText = text == null ? "" : text.trim();
+        if (cleanAudio.isEmpty() && cleanText.isEmpty()) return;
+
+        synchronized (recentAnnouncementIds) {
+            if (!recordAnnouncementIdIfNew(recentAnnouncementIds, messageId, MAX_RECENT_ANNOUNCEMENT_IDS)) {
+                logI("Skipping duplicate announcement messageId=" + messageId);
+                return;
+            }
+        }
+
+        // Ekran açık, kilit kapalı ve uygulama ön plandaysa WebView anonsu çalacağı için çift sesi önle.
+        if (isScreenInteractive() && !isDeviceLocked() && isAppForeground()) {
+            logI("Skipping native announcement audio while app is interactive in foreground");
+            return;
+        }
+
+        if (speaker == null) return;
+
+        PowerManager.WakeLock announceLock = acquireTemporaryAnnouncementWakeLock();
+        String previousState = liveState;
+        try {
+            if (!cleanText.isEmpty() && prefs != null) {
+                prefs.setLastReply(cleanText);
+            }
+            setStatus(HeySovraPrefs.STATUS_SPEAKING, "");
+            suppressMicUntilMs = System.currentTimeMillis() + 65_000L;
+            CountDownLatch latch = new CountDownLatch(1);
+            if (!cleanAudio.isEmpty()) {
+                speaker.playBase64Audio(cleanAudio, audioMimeType, latch::countDown);
+            } else {
+                speaker.speakFallbackText(cleanText, latch::countDown);
+            }
+            try {
+                latch.await(60, TimeUnit.SECONDS);
+            } catch (InterruptedException ignored) {
+                Thread.currentThread().interrupt();
+            }
+        } finally {
+            suppressMicUntilMs = System.currentTimeMillis() + ECHO_COOLDOWN_MS;
+            if (!stopRequested && running && HeySovraPrefs.STATUS_SPEAKING.equals(liveState)) {
+                String restored = HeySovraPrefs.STATUS_WAKE.equals(previousState)
+                        || HeySovraPrefs.STATUS_THINKING.equals(previousState)
+                        ? previousState
+                        : (desktopConnected ? HeySovraPrefs.STATUS_LISTENING : HeySovraPrefs.STATUS_OFFLINE);
+                setStatus(restored, "");
+            }
+            if (announceLock != null) {
+                try {
+                    if (announceLock.isHeld()) {
+                        announceLock.release();
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+        }
     }
 
     private void speakIfAllowed(String audioBase64, String fallbackText) {

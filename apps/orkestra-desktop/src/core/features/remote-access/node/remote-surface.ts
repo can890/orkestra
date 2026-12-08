@@ -549,13 +549,17 @@ const heySovraProcessVoiceClipRemoteInput = z
   })
   .strict();
 
-/** Uzak (mobil) oturum Hey Sovra ayarlarında yalnızca mobil sesli yanıt okuma tercihini değiştirebilir. */
+/** Uzak (mobil) oturum Hey Sovra ayarlarında yalnızca mobil sesli okuma ve biten görev anonsu tercihlerini değiştirebilir. */
 const heySovraSetSettingsRemoteInput = z
   .object({
-    autoSpeakReplies: z.boolean(),
+    autoSpeakReplies: z.boolean().optional(),
+    announceTaskCompletions: z.boolean().optional(),
     channel: z.literal('mobile').optional(),
   })
-  .strict();
+  .strict()
+  .refine(
+    (input) => input.autoSpeakReplies !== undefined || input.announceTaskCompletions !== undefined
+  );
 function guardWith(schema: z.ZodType): Guard {
   return (input) => {
     const parsed = schema.safeParse(input);

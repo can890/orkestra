@@ -1223,7 +1223,25 @@ describe('remote surface allowlist', () => {
       surface.call('heySovra.setSettings', { autoSpeakReplies: true, channel: 'mobile' })
     ).resolves.toBe('called');
     await expect(
+      surface.call('heySovra.setSettings', { announceTaskCompletions: false })
+    ).resolves.toBe('called');
+    expect(controllers.heySovra!.call).toHaveBeenLastCalledWith(
+      'setSettings',
+      { announceTaskCompletions: false, channel: 'mobile' },
+      undefined
+    );
+    await expect(
+      surface.call('heySovra.setSettings', {
+        autoSpeakReplies: true,
+        announceTaskCompletions: true,
+        channel: 'mobile',
+      })
+    ).resolves.toBe('called');
+    await expect(
       surface.call('heySovra.setSettings', { autoSpeakReplies: true, channel: 'desktop' })
+    ).rejects.toMatchObject({ code: 'CONTRACT_MISMATCH' });
+    await expect(
+      surface.call('heySovra.setSettings', { announceTaskCompletions: true, channel: 'desktop' })
     ).rejects.toMatchObject({ code: 'CONTRACT_MISMATCH' });
 
     // heySovra.events canlı akışı uzak oturuma yalnızca `mobile` kanal olaylarını geçirir.
@@ -1250,12 +1268,15 @@ describe('remote surface allowlist', () => {
       { code: 'UNKNOWN_PROCEDURE' }
     );
 
-    // Uzak taraftan arka plan daemon kurulumu, uyandırma ayarı veya model değişimi reddedilir.
+    // Uzak taraftan arka plan daemon kurulumu, uyandırma ayarı, görev kapsamı veya model değişimi reddedilir.
     for (const badSettings of [
       { installBackgroundDaemon: true },
       { autoSpeakReplies: true, installBackgroundDaemon: true },
       { wakeWordEnabled: true },
       { modelId: 'gemini-4-hydrogen-high' },
+      { taskAnnouncementScope: 'all' },
+      { announceTaskCompletions: true, taskAnnouncementScope: 'all' },
+      { channel: 'mobile' },
       {},
       null,
     ]) {

@@ -4,6 +4,7 @@ import { TextGenerationSettingsCard } from '@core/features/text-generation/contr
 import { WorkflowsSettingsRow } from '@core/features/workflows/contributions/browser/workflows-settings-row';
 import { ChatBehaviorSettingsCard } from '../components/ChatBehaviorSettingsCard';
 import { ComputerUseSettingsSection } from '../components/ComputerUseSettingsSection';
+import { HeySovraSettingsCard } from '../components/HeySovraSettingsCard';
 import { KeepAwakeRow } from '../components/KeepAwakeRow';
 import NotificationSettingsCard from '../components/NotificationSettingsCard';
 import {
@@ -32,6 +33,9 @@ export function GeneralSettingsPage() {
       </SettingsSection>
       <SettingsSection title="Bildirimler" bare>
         <NotificationSettingsCard />
+      </SettingsSection>
+      <SettingsSection title="Hey Sovra" bare>
+        <HeySovraSettingsCard />
       </SettingsSection>
       <ComputerUseSettingsSection />
       <SnapshotSettingsCard />

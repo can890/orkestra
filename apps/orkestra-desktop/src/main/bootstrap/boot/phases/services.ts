@@ -1,4 +1,8 @@
+import { execFile } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
+import { unlink, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
@@ -11,7 +15,7 @@ import { integrationPluginRegistry } from '@orkestra/plugins/integrations';
 import { err, ok } from '@orkestra/shared';
 import { runWithTimeout } from '@orkestra/shared/scheduling';
 import { peek } from '@orkestra/wire/state';
-import { app, globalShortcut, net, powerMonitor, systemPreferences } from 'electron';
+import { app, BrowserWindow, globalShortcut, net, powerMonitor, systemPreferences } from 'electron';
 import { and, desc, eq } from 'drizzle-orm';
 import { providerTokenRegistry } from '@core/features/account/api/node/provider-token-registry';
 import { AccountAuthServerClient } from '@core/features/account/node/services/account-auth-server-client';
@@ -147,7 +151,9 @@ import type {
   ConversationToolContext,
 } from '@core/services/agent-tools/api/agent-tools';
 import { AppDbKeyValueStore } from '@core/services/app-db/node/key-value-store';
+import { projects as projectsTable, tasks as tasksTable } from '@core/services/app-db/node/schema';
 import { createNotificationService } from '@core/services/notifications/node';
+import { isBackgroundWorkerConversationTitle } from '@core/services/notifications/node/producers/agent-status-producer';
 import { LegacyAccountImports } from '@core/services/provider-accounts/node/migrations/legacy-account-imports';
 import { listProviderAccountSummaries } from '@core/services/provider-accounts/node/provider-account-service';
 import {
@@ -1196,12 +1202,91 @@ export async function bootServices(
         return 'antigravity';
       }
     },
+    readConversationLatestReply: async (conversationId) => {
+      try {
+        const local = await runtimes.client(LOCAL_HOST_REF);
+        if (local.success) {
+          const history = await local.data.acp.loadHistory({ conversationId, limit: 20 });
+          if (history.success) {
+            const fromLive = extractLatestAssistantTextFromTurns(history.data.turns);
+            if (fromLive) return fromLive;
+          }
+        }
+      } catch {
+        // Yerel önbellek yedeğine düş
+      }
+      try {
+        const instant = await new ConversationTranscriptCache(db).readInstantTranscript(
+          conversationId
+        );
+        return extractLatestAssistantTextFromTurns(instant.turns);
+      } catch {
+        return null;
+      }
+    },
+    resolveConversationMeta: async (conversationId) => {
+      try {
+        const [conv] = await db
+          .select({
+            projectId: conversationRegistryTable.projectId,
+            taskId: conversationRegistryTable.taskId,
+            title: conversationRegistryTable.title,
+            provider: conversationRegistryTable.provider,
+          })
+          .from(conversationRegistryTable)
+          .where(eq(conversationRegistryTable.id, conversationId))
+          .limit(1);
+        if (!conv?.projectId || !conv.taskId) return null;
+        const [[project], [task]] = await Promise.all([
+          db
+            .select({ name: projectsTable.name })
+            .from(projectsTable)
+            .where(eq(projectsTable.id, conv.projectId))
+            .limit(1),
+          db
+            .select({ name: tasksTable.name })
+            .from(tasksTable)
+            .where(eq(tasksTable.id, conv.taskId))
+            .limit(1),
+        ]);
+        return {
+          projectId: conv.projectId,
+          projectName: project?.name?.trim() || 'Proje',
+          taskId: conv.taskId,
+          taskTitle: task?.name?.trim() || conv.title?.trim() || 'Görev',
+          provider: conv.provider?.trim() || 'antigravity',
+          isBackgroundWorker: isBackgroundWorkerConversationTitle(conv.title),
+        };
+      } catch {
+        return null;
+      }
+    },
+    hasDesktopWindowOpen: () => BrowserWindow.getAllWindows().some((w) => !w.isDestroyed()),
+    playHostAudioFallback: async (audioBytes, mimeType) => {
+      if (process.platform !== 'darwin' || audioBytes.byteLength === 0) return;
+      const ext = mimeType.includes('mpeg') ? '.mp3' : '.wav';
+      const filePath = join(tmpdir(), `sovra-announce-${randomUUID()}${ext}`);
+      try {
+        await writeFile(filePath, audioBytes);
+        await new Promise<void>((resolve) => {
+          execFile('afplay', [filePath], () => resolve());
+        });
+      } catch {
+        // Ses çalma yedeği asla çökmemelidir.
+      } finally {
+        await unlink(filePath).catch(() => {});
+      }
+    },
     daemon: macWakeDaemon,
     showMainWindow,
     hotkey: DEFAULT_HEY_SOVRA_HOTKEY,
     logger: log,
   });
   heySovraRef = heySovra;
+  const offHeySovraAgentEvents = agentStatusService.on('agent:event', (event) => {
+    void heySovra.handleAgentEvent(event);
+  });
+  appScope.add(() => offHeySovraAgentEvents());
 
   // İlk sesli komutta soğuk başlangıç beklemesi olmaması için Hydrogen ACP + Pocket TTS ön ısıtması.
   if (process.env.CI !== 'true' && process.env.NODE_ENV !== 'test') {
@@ -1299,6 +1384,28 @@ export async function bootServices(
     desktopApps,
     reconcileSweep,
   };
+}
+
+function extractLatestAssistantTextFromTurns(
+  turns: ReadonlyArray<{ readonly items: ReadonlyArray<unknown> }>
+): string | null {
+  for (let t = turns.length - 1; t >= 0; t -= 1) {
+    const items = turns[t]?.items;
+    if (!Array.isArray(items)) continue;
+    for (let i = items.length - 1; i >= 0; i -= 1) {
+      const item = items[i] as { kind?: unknown; role?: unknown; text?: unknown } | null;
+      if (
+        item &&
+        item.kind === 'message' &&
+        item.role === 'assistant' &&
+        typeof item.text === 'string' &&
+        item.text.trim()
+      ) {
+        return item.text.trim();
+      }
+    }
+  }
+  return null;
 }
 
 /**

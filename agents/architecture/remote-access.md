@@ -360,7 +360,7 @@ ve PTY, dosya okuma/yazma, ayar değiştirme, proje/görev oluşturma-silme, MCP
 | `heySovra.newConversation` | `{channel?:"mobile"}?`; mobil kanalda mevcut konuşmayı son 24 saatlik arşivde bırakıp yeni boş konuşma başlatır |
 | `heySovra.selectConversation` | `{conversationId(1..128), channel?:"mobile"}`; mobil kanalda son 24 saatteki kayıtlı bir konuşmaya geçer |
 | `heySovra.cancelListen` | `{channel?:"mobile"}?`; mobil Hey Sovra dinleme durumunu (`listening`/`wake-detected`) temiz biçimde boşta durumuna döndürür |
-| `heySovra.setSettings` | `{autoSpeakReplies, channel?:"mobile"}`; uzak oturumda yalnızca mobil kanalın sesli okuma tercihini değiştirir (arka plan servisi veya model ayarına izin verilmez) |
+| `heySovra.setSettings` | `{autoSpeakReplies?, announceTaskCompletions?, channel?:"mobile"}` (en az bir tercih zorunlu); uzak oturumda yalnızca mobil kanalın sesli okuma ve biten görev anonsu tercihlerini değiştirir (arka plan servisi, görev kapsamı veya model ayarına izin verilmez) |
 | `agentActivity.getSnapshot` | Ajan etkinliği snapshot'ı (yalnızca uzak yüzeyde; §4.5). Arka plan `notifications` kanalında da açık |
 | `phoneControl.hello` | **Yalnızca `notifications` kanalında**, oturum başına (§4.5, `phone-control.md` §3.2): `{enabled, accessibility, device?:{model, android, width, height, scale}}` → `{accepted}` |
 | `phoneControl.respond` | **Yalnızca `notifications` kanalında**, oturum başına (§4.5, `phone-control.md` §3.3): `{id, ok:true, text?, image?}` ya da `{id, ok:false, error}`; `text` ≤ 64 KiB, `error` ≤ 2 KiB, `image.data` ≤ 4 MiB base64. Bilinmeyen `id` → `{accepted:false}` |

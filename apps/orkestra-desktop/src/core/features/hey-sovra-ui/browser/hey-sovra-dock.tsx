@@ -79,8 +79,19 @@ function persistDockPosition(position: HeySovraDockPosition): void {
 }
 
 function mergeIncomingState(prev: HeySovraState, next: HeySovraState): HeySovraState {
-  if (prev.messages.length === 0 || next.messages.length === 0) {
-    return next;
+  const normalizedNext: HeySovraState = {
+    ...next,
+    announceTaskCompletions:
+      next.announceTaskCompletions ??
+      prev.announceTaskCompletions ??
+      DEFAULT_HEY_SOVRA_STATE.announceTaskCompletions,
+    taskAnnouncementScope:
+      next.taskAnnouncementScope ??
+      prev.taskAnnouncementScope ??
+      DEFAULT_HEY_SOVRA_STATE.taskAnnouncementScope,
+  };
+  if (prev.messages.length === 0 || normalizedNext.messages.length === 0) {
+    return normalizedNext;
   }
   const prevAudioById = new Map<string, { audioBase64: string; audioMimeType?: string }>();
   for (const message of prev.messages) {
@@ -91,10 +102,10 @@ function mergeIncomingState(prev: HeySovraState, next: HeySovraState): HeySovraS
       });
     }
   }
-  if (prevAudioById.size === 0) return next;
+  if (prevAudioById.size === 0) return normalizedNext;
 
   let changed = false;
-  const mergedMessages = next.messages.map((message) => {
+  const mergedMessages = normalizedNext.messages.map((message) => {
     if (message.audioBase64) return message;
     const cached = prevAudioById.get(message.id);
     if (!cached) return message;
@@ -106,7 +117,7 @@ function mergeIncomingState(prev: HeySovraState, next: HeySovraState): HeySovraS
     };
   });
 
-  return changed ? { ...next, messages: mergedMessages } : next;
+  return changed ? { ...normalizedNext, messages: mergedMessages } : normalizedNext;
 }
 
 export function HeySovraDock({
@@ -344,10 +355,15 @@ export function HeySovraDock({
             if (disposed) return;
 
             if (event.type === 'audio') {
-              if (event.messageId && event.audioBase64) {
-                const { messageId, audioBase64, audioMimeType } = event;
+              const isAnnouncement = event.announcement === true;
+              const resolvedMessageId =
+                event.messageId ?? (isAnnouncement ? `announcement-${Date.now()}` : undefined);
+              if (resolvedMessageId && event.audioBase64) {
+                const { audioBase64, audioMimeType } = event;
                 setState((prev) => {
-                  const sourceMessages = event.state?.messages.some((m) => m.id === messageId)
+                  const sourceMessages = event.state?.messages.some(
+                    (m) => m.id === resolvedMessageId
+                  )
                     ? event.state.messages
                     : prev.messages;
                   const base = event.state
@@ -356,7 +372,7 @@ export function HeySovraDock({
                   return {
                     ...base,
                     messages: base.messages.map((message) =>
-                      message.id === messageId
+                      message.id === resolvedMessageId
                         ? {
                             ...message,
                             audioBase64,
@@ -370,9 +386,14 @@ export function HeySovraDock({
                   stateRef.current = {
                     ...stateRef.current,
                     autoSpeakReplies: event.state.autoSpeakReplies,
+                    announceTaskCompletions:
+                      event.state.announceTaskCompletions ??
+                      stateRef.current.announceTaskCompletions,
+                    taskAnnouncementScope:
+                      event.state.taskAnnouncementScope ?? stateRef.current.taskAnnouncementScope,
                   };
                 }
-                playReplyAudio(messageId, audioBase64, audioMimeType);
+                playReplyAudio(resolvedMessageId, audioBase64, audioMimeType, isAnnouncement);
               } else if (event.state) {
                 setState((prev) => mergeIncomingState(prev, event.state));
               }
@@ -524,6 +545,23 @@ export function HeySovraDock({
     }
   }, []);
 
+  const handleToggleAnnounceCompletions = useCallback(async (next: boolean) => {
+    setLocalError(null);
+    setState((prev) => ({ ...prev, announceTaskCompletions: next }));
+    try {
+      const client = await getHeySovraClient();
+      const updated = await client.setSettings({
+        announceTaskCompletions: next,
+        channel: DESKTOP_CHANNEL,
+      });
+      setState((prev) => mergeIncomingState(prev, updated));
+    } catch (error) {
+      setLocalError(
+        error instanceof Error ? error.message : 'Otomatik duyuru ayarı güncellenemedi.'
+      );
+    }
+  }, []);
+
   const handleClearHistory = useCallback(async () => {
     setLocalError(null);
     playerRef.current?.stop();
@@ -616,6 +654,9 @@ export function HeySovraDock({
           }}
           onToggleBackgroundWake={(next) => {
             void handleToggleBackgroundWake(next);
+          }}
+          onToggleAnnounceCompletions={(next) => {
+            void handleToggleAnnounceCompletions(next);
           }}
           onClearHistory={() => {
             void handleClearHistory();

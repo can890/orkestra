@@ -39,6 +39,7 @@ export type HeySovraMessage = {
 export type HeySovraSettings = {
   wakeWordEnabled: boolean;
   autoSpeakReplies: boolean;
+  announceTaskCompletions: boolean;
   modelId: string;
 };
 
@@ -86,6 +87,8 @@ export type HeySovraEvent = {
   messageId?: string;
   audioBase64?: string;
   audioMimeType?: string;
+  announcement?: boolean;
+  announcementText?: string;
   wakeSource?: string;
   autoListen?: boolean;
 };
@@ -164,6 +167,7 @@ export const EMPTY_HEY_SOVRA_STATE: HeySovraState = {
   settings: {
     wakeWordEnabled: false,
     autoSpeakReplies: true,
+    announceTaskCompletions: true,
     modelId: 'gemini-4-hydrogen-low',
   },
   busy: false,
@@ -298,6 +302,7 @@ export function normalizeHeySovraState(raw: unknown): HeySovraState {
     settings: {
       wakeWordEnabled: settingsRaw['wakeWordEnabled'] === true,
       autoSpeakReplies: settingsRaw['autoSpeakReplies'] !== false,
+      announceTaskCompletions: settingsRaw['announceTaskCompletions'] !== false,
       modelId,
     },
     busy: raw['busy'] === true || raw['status'] === 'thinking',
@@ -336,6 +341,7 @@ export function normalizeHeySovraEvent(raw: unknown): HeySovraEvent | null {
   const messageId = asString(raw['messageId']) || message?.id || '';
   const audioBase64 = asString(raw['audioBase64']) || message?.audioBase64 || '';
   const audioMimeType = asString(raw['audioMimeType']) || message?.audioMimeType || '';
+  const announcementText = asString(raw['announcementText']).trim();
   const wakeSource = asString(raw['wakeSource']);
   return {
     type,
@@ -345,6 +351,8 @@ export function normalizeHeySovraEvent(raw: unknown): HeySovraEvent | null {
     ...(messageId ? { messageId } : {}),
     ...(audioBase64 ? { audioBase64 } : {}),
     ...(audioMimeType ? { audioMimeType } : {}),
+    ...(typeof raw['announcement'] === 'boolean' ? { announcement: raw['announcement'] } : {}),
+    ...(announcementText ? { announcementText } : {}),
     ...(wakeSource ? { wakeSource } : {}),
     ...(typeof raw['autoListen'] === 'boolean' ? { autoListen: raw['autoListen'] } : {}),
   };
@@ -461,7 +469,7 @@ export async function cancelHeySovraListen(connection: HeySovraConnection): Prom
 
 export async function updateHeySovraSettings(
   connection: HeySovraConnection,
-  settings: { autoSpeakReplies?: boolean }
+  settings: { autoSpeakReplies?: boolean; announceTaskCompletions?: boolean }
 ): Promise<HeySovraState> {
   const raw = unwrapResult(
     await connection.call('heySovra.setSettings', { ...settings, channel: 'mobile' })

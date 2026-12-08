@@ -1,34 +1,45 @@
 import { err, ok } from '@orkestra/shared';
 import { describe, expect, it, vi } from 'vitest';
+import type { AgentEvent } from '@core/primitives/agents/api';
 import {
   HEY_SOVRA_CONVERSATION_TTL_MS,
+  HEY_SOVRA_INACTIVITY_RESET_MS,
   type HeySovraChannel,
   type HeySovraEvent,
   type HeySovraMessage,
 } from '../api/contract';
 import {
   HeySovraService,
+  type HeySovraConversationMeta,
   type HeySovraDaemonPort,
   type HeySovraPersistedConversation,
   type HeySovraPersistedSettings,
   type HeySovraProjectRecord,
   type HeySovraStore,
   type HeySovraTaskDispatcher,
+  type HeySovraTrackedTask,
   type HeySovraVoicePort,
 } from './hey-sovra-service';
-import type { HydrogenRouteDecision } from './hydrogen-router';
+import type {
+  HydrogenRouteDecision,
+  HydrogenTaskCompletionSummaryInput,
+  HydrogenTrackedTaskContext,
+} from './hydrogen-router';
 
 function createMemoryStore(options?: {
   withConversations?: boolean;
   initialConversations?: Partial<Record<HeySovraChannel, HeySovraPersistedConversation[]>>;
+  initialTrackedTasks?: HeySovraTrackedTask[];
 }): HeySovraStore & {
   savedHistoryByChannel: Record<HeySovraChannel, HeySovraMessage[]>;
   savedConversationsByChannel: Record<HeySovraChannel, HeySovraPersistedConversation[]>;
+  savedTrackedTasks: HeySovraTrackedTask[];
   savedSettings: HeySovraPersistedSettings;
 } {
   const store: HeySovraStore & {
     savedHistoryByChannel: Record<HeySovraChannel, HeySovraMessage[]>;
     savedConversationsByChannel: Record<HeySovraChannel, HeySovraPersistedConversation[]>;
+    savedTrackedTasks: HeySovraTrackedTask[];
     savedSettings: HeySovraPersistedSettings;
   } = {
     savedHistoryByChannel: {
@@ -45,19 +56,30 @@ function createMemoryStore(options?: {
         messages: c.messages.map((m) => ({ ...m })),
       })),
     },
+    savedTrackedTasks: (options?.initialTrackedTasks ?? []).map((t) => ({ ...t })),
     savedSettings: {
       wakeWordEnabled: false,
       autoSpeakDesktop: true,
       autoSpeakMobile: true,
       autoSpeakReplies: true,
+      announceTaskCompletions: true,
+      taskAnnouncementScope: 'hey-sovra',
       modelId: 'gemini-4-hydrogen-low',
       lastWakeAt: null,
+      lastWakeDesktopAt: null,
+      lastWakeMobileAt: null,
     } as HeySovraPersistedSettings,
     async getHistory(channel: HeySovraChannel) {
       return store.savedHistoryByChannel[channel].map((m) => ({ ...m }));
     },
     async setHistory(channel: HeySovraChannel, messages: readonly HeySovraMessage[]) {
       store.savedHistoryByChannel[channel] = messages.map((m) => ({ ...m }));
+    },
+    async getTrackedTasks() {
+      return store.savedTrackedTasks.map((t) => ({ ...t }));
+    },
+    async setTrackedTasks(tasks: readonly HeySovraTrackedTask[]) {
+      store.savedTrackedTasks = tasks.map((t) => ({ ...t }));
     },
     async getSettings() {
       return { ...store.savedSettings };
@@ -101,7 +123,14 @@ function createFixture(overrides?: {
   routeImpl?: (input: {
     userText: string;
     history: readonly Pick<HeySovraMessage, 'role' | 'text'>[];
+    recentTasks?: readonly HydrogenTrackedTaskContext[];
   }) => Promise<HydrogenRouteDecision>;
+  summarizeImpl?: (input: HydrogenTaskCompletionSummaryInput) => Promise<string>;
+  readConversationLatestReply?: (conversationId: string) => Promise<string | null>;
+  resolveConversationMeta?: (conversationId: string) => Promise<HeySovraConversationMeta | null>;
+  hasDesktopWindowOpen?: () => boolean;
+  playHostAudioFallback?: (audioBytes: Uint8Array, mimeType: string) => Promise<void>;
+  subscribeEvents?: boolean;
   transcript?: string;
   ttsBytes?: Uint8Array;
   ttsFails?: boolean;
@@ -111,11 +140,13 @@ function createFixture(overrides?: {
   now?: () => number;
   withConversationsStore?: boolean;
   initialConversations?: Partial<Record<HeySovraChannel, HeySovraPersistedConversation[]>>;
+  initialTrackedTasks?: HeySovraTrackedTask[];
   createTaskImpl?: HeySovraTaskDispatcher['createTask'];
 }) {
   const store = createMemoryStore({
     withConversations: overrides?.withConversationsStore,
     initialConversations: overrides?.initialConversations,
+    initialTrackedTasks: overrides?.initialTrackedTasks,
   });
   const route = vi.fn(
     overrides?.routeImpl ??
@@ -124,6 +155,11 @@ function createFixture(overrides?: {
           intent: 'chat' as const,
           reply: 'Merhaba, senin için buradayım.',
         })
+  );
+  const summarizeTaskCompletion = vi.fn(
+    overrides?.summarizeImpl ??
+      (async (input: HydrogenTaskCompletionSummaryInput) =>
+        `${input.projectName} projesindeki ${input.taskTitle} görevi ${input.outcome === 'error' ? 'hata verdi' : 'tamamlandı'}. ${input.rawReply ?? ''}`.trim())
   );
   const startSession = vi.fn(async () => ok({ sessionId: 'stt-1', sampleRate: 16000 }));
   const pushChunk = vi.fn(async () => ok({ text: overrides?.transcript ?? '', isEndpoint: false }));
@@ -214,13 +250,20 @@ function createFixture(overrides?: {
   };
 
   const showMainWindow = vi.fn();
+  const playHostAudioFallback =
+    overrides?.playHostAudioFallback ?? vi.fn(async () => {});
   const service = new HeySovraService({
     store,
-    router: { route, dispose: vi.fn() },
+    router: { route, summarizeTaskCompletion, dispose: vi.fn() },
     voice,
     taskService: { createTask },
     listProjects: async () => PROJECTS,
     resolveDefaultProvider: async () => 'antigravity',
+    readConversationLatestReply: overrides?.readConversationLatestReply,
+    resolveConversationMeta: overrides?.resolveConversationMeta,
+    hasDesktopWindowOpen: overrides?.hasDesktopWindowOpen,
+    playHostAudioFallback,
+    replyReadRetryDelaysMs: [5, 5],
     daemon,
     showMainWindow,
     listenWatchdogMs: overrides?.listenWatchdogMs,
@@ -229,16 +272,21 @@ function createFixture(overrides?: {
   });
 
   const events: HeySovraEvent[] = [];
-  const sub = service.eventHost.resolve(undefined);
-  const unsub = sub.subscribe((update) => {
-    const ev = (update as { delta?: { event?: HeySovraEvent } }).delta?.event;
-    if (ev) events.push(ev);
-  });
+  let unsub: () => void = () => {};
+  if (overrides?.subscribeEvents !== false) {
+    const sub = service.eventHost.resolve(undefined);
+    unsub = sub.subscribe((update) => {
+      const ev = (update as { delta?: { event?: HeySovraEvent } }).delta?.event;
+      if (ev) events.push(ev);
+    });
+  }
 
   return {
     service,
     store,
     route,
+    summarizeTaskCompletion,
+    playHostAudioFallback,
     startSession,
     pushChunk,
     finishSession,
@@ -712,12 +760,12 @@ describe('HeySovraService', () => {
     f.service.dispose();
   });
 
-  it('starts a single fresh conversation on every Hey Sovra wake across Mac and Phone (one-breath & two-phase) while follow-ups continue it', async () => {
+  it('keeps the active conversation across Hey Sovra wakes within 1 hour and archives after 1 hour of inactivity across Mac and Phone', async () => {
     let clock = 1_700_000_000_000;
     let currentTranscript = '';
     const f = createFixture({
       withConversationsStore: true,
-      now: () => (clock += 1_000),
+      now: () => clock,
       routeImpl: async ({ userText }) => ({
         intent: 'chat',
         reply: `Tamam: ${userText}`,
@@ -729,61 +777,55 @@ describe('HeySovraService', () => {
 
     // --- Mac akışı ---
     const macInitial = await f.service.sendMessage({
-      text: 'Eski masaüstü mesajı',
+      text: 'İlk masaüstü mesajı',
       source: 'desktop',
       includeAudio: false,
     });
     const macConv1 = macInitial.state.activeConversationId;
 
-    // İki aşamalı uyandırma (listening -> command): TEK yeni konuşma açar, çift boş konuşma üretmez.
+    // 10 dakika sonra iki aşamalı uyandırma (listening -> command): 1 saat dolmadığı için aynı konuşma devam eder!
+    clock += 10 * 60 * 1000;
     const macListening = await f.service.triggerWake({
       source: 'daemon',
       phase: 'listening',
       daemonCapturing: true,
     });
-    const macConv2 = macListening.activeConversationId;
-    expect(macConv2).not.toBe(macConv1);
-    expect(macListening.messages).toHaveLength(0);
+    expect(macListening.activeConversationId).toBe(macConv1);
+    expect(macListening.messages).toHaveLength(2);
 
+    clock += 2_000;
     const macAfterCmd = await f.service.triggerWake({
       source: 'daemon',
       phase: 'command',
       commandText: 'Saat kaç?',
     });
-    expect(macAfterCmd.activeConversationId).toBe(macConv2);
-    expect(macAfterCmd.messages).toHaveLength(2);
-    expect(macAfterCmd.conversations.map((c) => c.id)).toEqual([macConv2, macConv1]);
+    expect(macAfterCmd.activeConversationId).toBe(macConv1);
+    expect(macAfterCmd.messages).toHaveLength(4);
+    expect(macAfterCmd.conversations.map((c) => c.id)).toEqual([macConv1]);
 
-    // Takip mesajı aynı aktif konuşmayı sürdürür.
-    const macFollowUp = await f.service.sendMessage({
-      text: 'Teşekkürler',
-      source: 'desktop',
-      includeAudio: false,
-    });
-    expect(macFollowUp.state.activeConversationId).toBe(macConv2);
-    expect(macFollowUp.state.messages).toHaveLength(4);
-
-    // Tek nefeste uyandırma ("Hey Sovra, hava nasıl?"): önceki listening olmadan da yeni konuşma açar.
+    // 1 saat boyunca hiç etkileşim olmazsa sonraki uyandırmada eski konuşma 24 saat geçmişe arşivlenir ve yeni konuşma açılır.
+    clock += HEY_SOVRA_INACTIVITY_RESET_MS + 1_000;
     const macOneBreath = await f.service.triggerWake({
       source: 'daemon',
       phase: 'command',
-      commandText: 'Hava nasıl?',
+      commandText: 'Yeni konu açalım',
     });
-    const macConv3 = macOneBreath.activeConversationId;
-    expect(macConv3).not.toBe(macConv2);
+    const macConv2 = macOneBreath.activeConversationId;
+    expect(macConv2).not.toBe(macConv1);
     expect(macOneBreath.messages).toHaveLength(2);
-    expect(macOneBreath.conversations.map((c) => c.id)).toEqual([macConv3, macConv2, macConv1]);
+    expect(macOneBreath.conversations.map((c) => c.id)).toEqual([macConv2, macConv1]);
 
     // --- Telefon akışı ---
     const pcm = Buffer.alloc(640).toString('base64');
     const mobInitial = await f.service.sendMessage({
-      text: 'Eski mobil mesajı',
+      text: 'İlk mobil mesajı',
       source: 'mobile',
       includeAudio: false,
     });
     const mobConv1 = mobInitial.state.activeConversationId;
 
-    // 1. Yalın "Hey Sovra" wake-check -> yeni boş konuşma açar.
+    // 1. 20 dakika sonra yalın "Hey Sovra" wake-check -> 1 saat dolmadığı için aynı konuşma korunur.
+    clock += 20 * 60 * 1000;
     currentTranscript = 'Hey Sovra';
     const mobBareWake = await f.service.processVoiceClip({
       pcm16Base64: pcm,
@@ -791,12 +833,12 @@ describe('HeySovraService', () => {
       source: 'wake-mobile',
       includeAudio: false,
     });
-    const mobConv2 = mobBareWake.state.activeConversationId;
     expect(mobBareWake.wakeDetected).toBe(true);
-    expect(mobConv2).not.toBe(mobConv1);
-    expect(mobBareWake.state.messages).toHaveLength(0);
+    expect(mobBareWake.state.activeConversationId).toBe(mobConv1);
+    expect(mobBareWake.state.messages).toHaveLength(2);
 
-    // 2. Takip komutu (mode: 'command') -> aynı yeni konuşmaya düşer (üçüncü konuşma açmaz).
+    // 2. Takip komutu (mode: 'command') -> aynı konuşmaya eklenir.
+    clock += 2_000;
     currentTranscript = 'Bugün hava güzel mi?';
     const mobCmd = await f.service.processVoiceClip({
       pcm16Base64: pcm,
@@ -804,37 +846,23 @@ describe('HeySovraService', () => {
       source: 'wake-mobile',
       includeAudio: false,
     });
-    expect(mobCmd.state.activeConversationId).toBe(mobConv2);
-    expect(mobCmd.state.messages).toHaveLength(2);
+    expect(mobCmd.state.activeConversationId).toBe(mobConv1);
+    expect(mobCmd.state.messages).toHaveLength(4);
 
-    // 3. İkinci sesli takip (mode: 'command') -> yine aynı aktif konuşmayı sürdürür.
-    currentTranscript = 'Peki yarın?';
-    const mobFollowUpVoice = await f.service.processVoiceClip({
-      pcm16Base64: pcm,
-      mode: 'command',
-      source: 'mobile',
-      includeAudio: false,
-    });
-    expect(mobFollowUpVoice.state.activeConversationId).toBe(mobConv2);
-    expect(mobFollowUpVoice.state.messages).toHaveLength(4);
-
-    // 4. Tek nefeste "Hey Sovra, merhaba" -> yeni üçüncü konuşma açar.
+    // 3. 1 saat sessizlik sonrası "Hey Sovra, merhaba" -> eski konuşma arşivlenir, yeni konuşma başlar.
+    clock += HEY_SOVRA_INACTIVITY_RESET_MS + 1_000;
     currentTranscript = 'Hey Sovra, merhaba';
-    const mobOneBreath = await f.service.processVoiceClip({
+    const mobAfterHour = await f.service.processVoiceClip({
       pcm16Base64: pcm,
       mode: 'wake-check',
       source: 'wake-mobile',
       includeAudio: false,
     });
-    const mobConv3 = mobOneBreath.state.activeConversationId;
-    expect(mobOneBreath.wakeDetected).toBe(true);
-    expect(mobConv3).not.toBe(mobConv2);
-    expect(mobOneBreath.state.messages).toHaveLength(2);
-    expect(mobOneBreath.state.conversations.map((c) => c.id)).toEqual([
-      mobConv3,
-      mobConv2,
-      mobConv1,
-    ]);
+    const mobConv2 = mobAfterHour.state.activeConversationId;
+    expect(mobAfterHour.wakeDetected).toBe(true);
+    expect(mobConv2).not.toBe(mobConv1);
+    expect(mobAfterHour.state.messages).toHaveLength(2);
+    expect(mobAfterHour.state.conversations.map((c) => c.id)).toEqual([mobConv2, mobConv1]);
 
     f.unsub();
     f.service.dispose();
@@ -878,13 +906,13 @@ describe('HeySovraService', () => {
     f.service.dispose();
   });
 
-  it('handles bare Hey Sovra in command mode without invoking router/TTS and avoids duplicate empty chats', async () => {
+  it('handles bare Hey Sovra in command mode without invoking router/TTS and respects 1-hour reset rule', async () => {
     let clock = 1_700_000_000_000;
     const pcm = Buffer.alloc(640).toString('base64');
     const f = createFixture({
       withConversationsStore: true,
       transcript: 'Hey Sovra',
-      now: () => (clock += 1_000),
+      now: () => clock,
       routeImpl: async ({ userText }) => ({
         intent: 'chat',
         reply: `Yanıt: ${userText}`,
@@ -901,26 +929,44 @@ describe('HeySovraService', () => {
     f.route.mockClear();
     f.synthesize.mockClear();
 
-    // 1. wake-mobile + mode:'command' ile çıplak "Hey Sovra": router & TTS çağrılmaz, önceki arşivlenir.
-    const firstBare = await f.service.processVoiceClip({
+    // 1. 1 saat dolmadan çıplak "Hey Sovra": router & TTS çağrılmaz, mevcut konuşma korunur.
+    clock += 5 * 60 * 1000;
+    const withinHourBare = await f.service.processVoiceClip({
       pcm16Base64: pcm,
       mode: 'command',
       source: 'wake-mobile',
       includeAudio: true,
     });
-    const freshConvId = firstBare.state.activeConversationId;
-    expect(firstBare.wakeDetected).toBe(true);
-    expect(firstBare.commandText).toBe('');
-    expect(firstBare.reply).toBeUndefined();
-    expect(firstBare.audioBase64).toBeUndefined();
-    expect(firstBare.state.listeningState).toBe('wake-detected');
-    expect(firstBare.state.messages).toHaveLength(0);
-    expect(freshConvId).not.toBe(prevConvId);
-    expect(firstBare.state.conversations.map((c) => c.id)).toEqual([prevConvId]);
+    expect(withinHourBare.wakeDetected).toBe(true);
+    expect(withinHourBare.commandText).toBe('');
+    expect(withinHourBare.reply).toBeUndefined();
+    expect(withinHourBare.state.activeConversationId).toBe(prevConvId);
+    expect(withinHourBare.state.messages).toHaveLength(2);
     expect(f.route).not.toHaveBeenCalled();
     expect(f.synthesize).not.toHaveBeenCalled();
 
-    // 2. Zaten boş konuşmadayken tekrar çıplak "Hey Sovra" gelirse çift boş konuşma üretmez.
+    // 2. 1 saat sessizlik sonrası çıplak "Hey Sovra": router & TTS çağrılmaz, önceki arşivlenir.
+    clock += HEY_SOVRA_INACTIVITY_RESET_MS + 1_000;
+    const afterHourBare = await f.service.processVoiceClip({
+      pcm16Base64: pcm,
+      mode: 'command',
+      source: 'wake-mobile',
+      includeAudio: true,
+    });
+    const freshConvId = afterHourBare.state.activeConversationId;
+    expect(afterHourBare.wakeDetected).toBe(true);
+    expect(afterHourBare.commandText).toBe('');
+    expect(afterHourBare.reply).toBeUndefined();
+    expect(afterHourBare.audioBase64).toBeUndefined();
+    expect(afterHourBare.state.listeningState).toBe('wake-detected');
+    expect(afterHourBare.state.messages).toHaveLength(0);
+    expect(freshConvId).not.toBe(prevConvId);
+    expect(afterHourBare.state.conversations.map((c) => c.id)).toEqual([prevConvId]);
+    expect(f.route).not.toHaveBeenCalled();
+    expect(f.synthesize).not.toHaveBeenCalled();
+
+    // 3. Zaten boş konuşmadayken tekrar çıplak "Hey Sovra" gelirse çift boş konuşma üretmez.
+    clock += 5_000;
     const secondBare = await f.service.processVoiceClip({
       pcm16Base64: pcm,
       mode: 'command',
@@ -934,7 +980,7 @@ describe('HeySovraService', () => {
     expect(f.route).not.toHaveBeenCalled();
     expect(f.synthesize).not.toHaveBeenCalled();
 
-    // 3. desktop + mode:'command' ile çıplak "Hey Sovra": dinleme durumunda takılı kalmaz (off/idle) ve router çağrılmaz.
+    // 4. desktop + mode:'command' ile çıplak "Hey Sovra": dinleme durumunda takılı kalmaz (off/idle) ve router çağrılmaz.
     const desktopBare = await f.service.processVoiceClip({
       pcm16Base64: pcm,
       mode: 'command',
@@ -953,13 +999,13 @@ describe('HeySovraService', () => {
     f.service.dispose();
   });
 
-  it('archives current conversation and strips wake prefix when wake phrase with command arrives in command mode', async () => {
+  it('strips wake prefix in command mode, continues within 1 hour, and archives after 1 hour', async () => {
     let clock = 1_700_000_000_000;
     const pcm = Buffer.alloc(640).toString('base64');
     const f = createFixture({
       withConversationsStore: true,
-      transcript: 'Hey Sovra, yeni konuyu aç',
-      now: () => (clock += 1_000),
+      transcript: 'Hey Sovra, devam edelim',
+      now: () => clock,
       routeImpl: async ({ userText }) => ({
         intent: 'chat',
         reply: `Açtım: ${userText}`,
@@ -974,6 +1020,26 @@ describe('HeySovraService', () => {
     const prevConvId = initial.state.activeConversationId;
     f.route.mockClear();
 
+    // 1 saat dolmadan: wake öneki soyulur ve mevcut konuşma geçmişiyle devam edilir.
+    clock += 15 * 60 * 1000;
+    const continued = await f.service.processVoiceClip({
+      pcm16Base64: pcm,
+      mode: 'command',
+      source: 'wake-mobile',
+      includeAudio: false,
+    });
+    expect(continued.wakeDetected).toBe(true);
+    expect(continued.commandText).toBe('devam edelim');
+    expect(continued.state.activeConversationId).toBe(prevConvId);
+    expect(f.route).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        userText: 'devam edelim',
+        history: expect.arrayContaining([expect.objectContaining({ text: 'Eski konu' })]),
+      })
+    );
+
+    // 1 saat dolduktan sonra: eski konuşma arşivlenir ve temiz konuşmada başlar.
+    clock += HEY_SOVRA_INACTIVITY_RESET_MS + 1_000;
     const result = await f.service.processVoiceClip({
       pcm16Base64: pcm,
       mode: 'command',
@@ -983,15 +1049,13 @@ describe('HeySovraService', () => {
     const nextConvId = result.state.activeConversationId;
 
     expect(result.wakeDetected).toBe(true);
-    expect(result.transcript).toBe('Hey Sovra, yeni konuyu aç');
-    expect(result.commandText).toBe('yeni konuyu aç');
+    expect(result.commandText).toBe('devam edelim');
     expect(nextConvId).not.toBe(prevConvId);
-    expect(result.reply?.text).toBe('Açtım: yeni konuyu aç');
+    expect(result.reply?.text).toBe('Açtım: devam edelim');
     expect(result.state.conversations.map((c) => c.id)).toEqual([nextConvId, prevConvId]);
-    expect(f.route).toHaveBeenCalledTimes(1);
-    expect(f.route).toHaveBeenCalledWith(
+    expect(f.route).toHaveBeenLastCalledWith(
       expect.objectContaining({
-        userText: 'yeni konuyu aç',
+        userText: 'devam edelim',
         history: [],
       })
     );
@@ -1050,6 +1114,279 @@ describe('HeySovraService', () => {
     const afterDoneState = await f.service.getState({ channel: 'mobile' });
     expect(afterDoneState.busy).toBe(false);
     expect(afterDoneState.conversations.map((c) => c.id)).not.toContain(oldConvId);
+
+    f.unsub();
+    f.service.dispose();
+  });
+
+  it('announces completed dispatched task with summary + audio on source channel, deduplicates, and respects announceTaskCompletions setting', async () => {
+    let clock = 1_700_000_000_000;
+    const readConversationLatestReply = vi
+      .fn<(id: string) => Promise<string | null>>()
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce('Tüm 18 sipariş testi başarıyla geçti ve hata kalmadı.');
+
+    const f = createFixture({
+      withConversationsStore: true,
+      now: () => clock,
+      decision: {
+        intent: 'dispatch_project_task',
+        reply: 'Tamam, Can Seller AI projesinde başlattım.',
+        projectId: 'proj-can',
+        projectName: 'cansellerai',
+        taskTitle: 'Sipariş testlerini çalıştır',
+        agentPrompt: 'Sipariş testlerini çalıştır.',
+      },
+      readConversationLatestReply,
+    });
+
+    // Mobil kanaldan görev başlat.
+    const dispatched = await f.service.sendMessage({
+      text: 'Can Seller AI sipariş testlerini çalıştır',
+      source: 'mobile',
+      includeAudio: false,
+    });
+    const taskConvId = dispatched.message.dispatchedTask!.conversationId;
+    expect(f.store.savedTrackedTasks).toHaveLength(1);
+    expect(f.store.savedTrackedTasks[0]?.status).toBe('running');
+    expect(f.store.savedTrackedTasks[0]?.channel).toBe('mobile');
+
+    // start olayı asla anons üretmemelidir.
+    await f.service.handleAgentEvent({
+      type: 'start',
+      projectId: 'proj-can',
+      taskId: dispatched.message.dispatchedTask!.taskId,
+      conversationId: taskConvId,
+      timestamp: clock,
+      payload: {},
+    });
+    expect(f.events.some((e) => e.announcement === true)).toBe(false);
+
+    // stop olayı geldiğinde (lastAssistantMessage boş → readConversationLatestReply yeniden dener) özet + ses yayılır.
+    clock += 20_000;
+    const stopEvent: AgentEvent = {
+      type: 'stop',
+      projectId: 'proj-can',
+      taskId: dispatched.message.dispatchedTask!.taskId,
+      conversationId: taskConvId,
+      timestamp: clock,
+      payload: {},
+    };
+    await f.service.handleAgentEvent(stopEvent);
+
+    expect(readConversationLatestReply).toHaveBeenCalledTimes(2);
+    expect(f.summarizeTaskCompletion).toHaveBeenCalledTimes(1);
+    const replyAnn = f.events.find((e) => e.type === 'reply' && e.announcement === true);
+    const audioAnn = f.events.find((e) => e.type === 'audio' && e.announcement === true);
+    expect(replyAnn?.channel).toBe('mobile');
+    expect(replyAnn?.message?.intent).toBe('status');
+    expect(replyAnn?.message?.dispatchedTask?.conversationId).toBe(taskConvId);
+    expect(replyAnn?.announcementText).toContain('Tüm 18 sipariş testi başarıyla geçti');
+    expect(audioAnn?.channel).toBe('mobile');
+    expect(audioAnn?.messageId).toBe(replyAnn?.message?.id);
+    expect(audioAnn?.audioBase64).toBe(Buffer.from([1, 2, 3, 4]).toString('base64'));
+    expect(f.playHostAudioFallback).not.toHaveBeenCalled();
+
+    // Aynı stop olayı tekrar gelirse çift anons yapılmaz.
+    await f.service.handleAgentEvent(stopEvent);
+    expect(f.events.filter((e) => e.type === 'reply' && e.announcement === true)).toHaveLength(1);
+
+    // announceTaskCompletions: false iken yeni görevde anons yapılmaz ama durum + son yanıt kaydedilir.
+    await f.service.setSettings({ announceTaskCompletions: false });
+    const second = await f.service.sendMessage({
+      text: 'İkinci kontrolü başlat',
+      source: 'desktop',
+      includeAudio: false,
+    });
+    const secondConvId = second.message.dispatchedTask!.conversationId;
+    clock += 10_000;
+    await f.service.handleAgentEvent({
+      type: 'stop',
+      projectId: 'proj-can',
+      taskId: second.message.dispatchedTask!.taskId,
+      conversationId: secondConvId,
+      timestamp: clock,
+      payload: { lastAssistantMessage: 'İkinci kontrol sorunsuz bitti.' },
+    });
+    expect(
+      f.events.filter((e) => e.type === 'reply' && e.announcement === true && e.channel === 'desktop')
+    ).toHaveLength(0);
+    const savedSecond = f.store.savedTrackedTasks.find((t) => t.conversationId === secondConvId);
+    expect(savedSecond?.status).toBe('completed');
+    expect(savedSecond?.lastAssistantText).toBe('İkinci kontrol sorunsuz bitti.');
+
+    f.unsub();
+    f.service.dispose();
+  });
+
+  it('respects taskAnnouncementScope (hey-sovra vs all), skips background workers, and uses host audio fallback when no subscribers exist', async () => {
+    const resolveConversationMeta = vi.fn(
+      async (conversationId: string): Promise<HeySovraConversationMeta | null> => {
+        if (conversationId === 'conv-worker') {
+          return {
+            projectId: 'proj-can',
+            projectName: 'cansellerai',
+            taskId: 'task-1',
+            taskTitle: '⚡ İşçi: Arka plan işi',
+            provider: 'antigravity',
+            isBackgroundWorker: true,
+          };
+        }
+        return {
+          projectId: 'proj-can',
+          projectName: 'cansellerai',
+          taskId: 'task-2',
+          taskTitle: 'Ana sohbet görevi',
+          provider: 'claude',
+          isBackgroundWorker: false,
+        };
+      }
+    );
+
+    // Abone olmadan kur -> masaüstü host audio fallback çağrılmalıdır.
+    const f = createFixture({
+      withConversationsStore: true,
+      subscribeEvents: false,
+      resolveConversationMeta,
+    });
+
+    // Varsayılan kapsam 'hey-sovra': takip edilmeyen sohbet anons edilmez.
+    await f.service.handleAgentEvent({
+      type: 'stop',
+      projectId: 'proj-can',
+      taskId: 'task-2',
+      conversationId: 'conv-main',
+      timestamp: 1_700_000_010_000,
+      payload: { lastAssistantMessage: 'Ana iş bitti.' },
+    });
+    expect(resolveConversationMeta).not.toHaveBeenCalled();
+    expect(f.playHostAudioFallback).not.toHaveBeenCalled();
+
+    // Kapsamı 'all' yapınca arka plan işçisi yine atlanır, ana proje sohbeti anons edilir ve host audio fallback çalışır.
+    await f.service.setSettings({ taskAnnouncementScope: 'all' });
+    await f.service.handleAgentEvent({
+      type: 'stop',
+      projectId: 'proj-can',
+      taskId: 'task-1',
+      conversationId: 'conv-worker',
+      timestamp: 1_700_000_020_000,
+      payload: { lastAssistantMessage: 'İşçi bitti.' },
+    });
+    expect(f.summarizeTaskCompletion).not.toHaveBeenCalled();
+    expect(f.playHostAudioFallback).not.toHaveBeenCalled();
+
+    await f.service.handleAgentEvent({
+      type: 'stop',
+      projectId: 'proj-can',
+      taskId: 'task-2',
+      conversationId: 'conv-main',
+      timestamp: 1_700_000_030_000,
+      payload: { lastAssistantMessage: 'Ana proje görevi tamamlandı.' },
+    });
+    expect(f.summarizeTaskCompletion).toHaveBeenCalledTimes(1);
+    expect(f.playHostAudioFallback).toHaveBeenCalledTimes(1);
+    expect(f.daemon.setSuppressUntil).toHaveBeenCalledTimes(1);
+
+    const desktopState = await f.service.getState({ channel: 'desktop' });
+    expect(desktopState.taskAnnouncementScope).toBe('all');
+    expect(desktopState.messages).toHaveLength(1);
+    expect(desktopState.messages[0]?.intent).toBe('status');
+
+    f.service.dispose();
+  });
+
+  it('passes recentTasks with live latest reply into router when user asks follow-up status questions', async () => {
+    const readConversationLatestReply = vi.fn(
+      async () => 'Stok eşitleme betiği güncel ve 120 ürün kontrol edildi.'
+    );
+    let callIdx = 0;
+    const f = createFixture({
+      withConversationsStore: true,
+      readConversationLatestReply,
+      routeImpl: async ({ userText, recentTasks }) => {
+        callIdx += 1;
+        if (callIdx === 1) {
+          return {
+            intent: 'dispatch_project_task',
+            reply: 'Başlattım.',
+            projectId: 'proj-can',
+            projectName: 'cansellerai',
+            taskTitle: 'Stok kontrolü',
+            agentPrompt: 'Stok betiğini kontrol et.',
+          };
+        }
+        expect(userText).toBe('Cevap geldi mi, ne diyor?');
+        expect(recentTasks).toEqual([
+          expect.objectContaining({
+            projectName: 'cansellerai',
+            taskTitle: 'Stok kontrolü',
+            status: 'running',
+            latestReply: 'Stok eşitleme betiği güncel ve 120 ürün kontrol edildi.',
+          }),
+        ]);
+        return {
+          intent: 'chat',
+          reply: 'Stok betiği kontrol edilmiş, 120 ürün güncel görünüyor.',
+        };
+      },
+    });
+
+    await f.service.sendMessage({
+      text: 'Can Seller AI stok kontrolü yap',
+      source: 'desktop',
+      includeAudio: false,
+    });
+    const followUp = await f.service.sendMessage({
+      text: 'Cevap geldi mi, ne diyor?',
+      source: 'desktop',
+      includeAudio: false,
+    });
+
+    expect(readConversationLatestReply).toHaveBeenCalledTimes(1);
+    expect(followUp.message.intent).toBe('chat');
+    expect(followUp.message.text).toContain('120 ürün güncel');
+
+    f.unsub();
+    f.service.dispose();
+  });
+
+  it('triggers host audio fallback when event subscribers exist (e.g. mobile) but no desktop window is open', async () => {
+    const f = createFixture({
+      withConversationsStore: true,
+      subscribeEvents: true,
+      hasDesktopWindowOpen: () => false,
+      decision: {
+        intent: 'dispatch_project_task',
+        reply: 'Başlattım.',
+        projectId: 'proj-can',
+        projectName: 'cansellerai',
+        taskTitle: 'Pencere kapalı anons testi',
+        agentPrompt: 'Kontrol et.',
+      },
+    });
+
+    const dispatched = await f.service.sendMessage({
+      text: 'Can Seller AI kontrol et',
+      source: 'desktop',
+      includeAudio: false,
+    });
+    const taskConvId = dispatched.message.dispatchedTask!.conversationId;
+
+    await f.service.handleAgentEvent({
+      type: 'stop',
+      projectId: 'proj-can',
+      taskId: dispatched.message.dispatchedTask!.taskId,
+      conversationId: taskConvId,
+      timestamp: 1_700_000_050_000,
+      payload: { lastAssistantMessage: 'Kontrol tamamlandı, sorun yok.' },
+    });
+
+    expect(f.playHostAudioFallback).toHaveBeenCalledTimes(1);
+    expect(f.playHostAudioFallback).toHaveBeenCalledWith(
+      new Uint8Array([1, 2, 3, 4]),
+      'audio/wav'
+    );
+    expect(f.daemon.setSuppressUntil).toHaveBeenCalledTimes(1);
 
     f.unsub();
     f.service.dispose();

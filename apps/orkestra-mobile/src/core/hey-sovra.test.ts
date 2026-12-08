@@ -136,13 +136,27 @@ describe('hey-sovra wire client', () => {
 
     mock.responses.set('heySovra.setSettings', {
       messages: [],
-      settings: { autoSpeakReplies: false },
+      settings: { autoSpeakReplies: false, announceTaskCompletions: false },
     });
     const updated = await updateHeySovraSettings(mock.connection, { autoSpeakReplies: false });
     expect(updated.settings.autoSpeakReplies).toBe(false);
+    expect(updated.settings.announceTaskCompletions).toBe(false);
     expect(mock.calls[3]).toEqual({
       path: 'heySovra.setSettings',
       input: { autoSpeakReplies: false, channel: 'mobile' },
+    });
+
+    mock.responses.set('heySovra.setSettings', {
+      messages: [],
+      settings: { autoSpeakReplies: true, announceTaskCompletions: false },
+    });
+    const updatedAnnounce = await updateHeySovraSettings(mock.connection, {
+      announceTaskCompletions: false,
+    });
+    expect(updatedAnnounce.settings.announceTaskCompletions).toBe(false);
+    expect(mock.calls[4]).toEqual({
+      path: 'heySovra.setSettings',
+      input: { announceTaskCompletions: false, channel: 'mobile' },
     });
 
     mock.responses.set('heySovra.cancelListen', {
@@ -153,7 +167,8 @@ describe('hey-sovra wire client', () => {
     });
     const cancelled = await cancelHeySovraListen(mock.connection);
     expect(cancelled.activeConversationId).toBe('conv-1');
-    expect(mock.calls[4]).toEqual({
+    expect(cancelled.settings.announceTaskCompletions).toBe(true);
+    expect(mock.calls[5]).toEqual({
       path: 'heySovra.cancelListen',
       input: { channel: 'mobile' },
     });
@@ -292,20 +307,36 @@ describe('hey-sovra wire client', () => {
       normalizeHeySovraEvent({
         type: 'audio',
         channel: 'mobile',
-        messageId: 'msg-1',
+        announcement: true,
+        announcementText: 'Ajan yanıtı hazır.',
+        messageId: 'msg-ann-1',
         audioBase64: 'QUJD',
         audioMimeType: 'audio/mpeg',
       })
     ).toEqual({
       type: 'audio',
       channel: 'mobile',
-      messageId: 'msg-1',
+      announcement: true,
+      announcementText: 'Ajan yanıtı hazır.',
+      messageId: 'msg-ann-1',
       audioBase64: 'QUJD',
       audioMimeType: 'audio/mpeg',
     });
 
     unsubscribe();
     expect(mock.isDetached()).toBe(true);
+  });
+
+  it('defaults announceTaskCompletions to true and preserves explicit boolean values', () => {
+    expect(normalizeHeySovraState({}).settings.announceTaskCompletions).toBe(true);
+    expect(
+      normalizeHeySovraState({ settings: { announceTaskCompletions: false } }).settings
+        .announceTaskCompletions
+    ).toBe(false);
+    expect(
+      normalizeHeySovraState({ settings: { announceTaskCompletions: true } }).settings
+        .announceTaskCompletions
+    ).toBe(true);
   });
 });
 

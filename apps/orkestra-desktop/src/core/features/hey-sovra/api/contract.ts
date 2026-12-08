@@ -7,6 +7,7 @@ export const heySovraDomain = 'heySovra' as const;
 export const DEFAULT_HEY_SOVRA_MODEL_ID = 'gemini-4-hydrogen-low' as const;
 export const DEFAULT_HEY_SOVRA_HOTKEY = 'CommandOrControl+Shift+S' as const;
 export const HEY_SOVRA_CONVERSATION_TTL_MS = 24 * 60 * 60 * 1000;
+export const HEY_SOVRA_INACTIVITY_RESET_MS = 60 * 60 * 1000;
 export const SUPPORTED_HEY_SOVRA_MODELS = [
   'gemini-4-hydrogen-low',
   'gemini-4-hydrogen-medium',
@@ -15,6 +16,9 @@ export const SUPPORTED_HEY_SOVRA_MODELS = [
 
 export const heySovraChannelSchema = z.enum(['desktop', 'mobile']);
 export type HeySovraChannel = z.infer<typeof heySovraChannelSchema>;
+
+export const heySovraTaskAnnouncementScopeSchema = z.enum(['hey-sovra', 'all']);
+export type HeySovraTaskAnnouncementScope = z.infer<typeof heySovraTaskAnnouncementScopeSchema>;
 
 export const heySovraSourceSchema = z.enum(['desktop', 'mobile', 'wake-mac', 'wake-mobile']);
 export type HeySovraSource = z.infer<typeof heySovraSourceSchema>;
@@ -97,6 +101,8 @@ export const heySovraStateSchema = z.object({
   lastError: z.string().nullable(),
   modelId: z.string(),
   autoSpeakReplies: z.boolean(),
+  announceTaskCompletions: z.boolean(),
+  taskAnnouncementScope: heySovraTaskAnnouncementScopeSchema,
   hotkey: z.string(),
 });
 export type HeySovraState = z.infer<typeof heySovraStateSchema>;
@@ -112,6 +118,8 @@ export const heySovraEventSchema = z.object({
   messageId: z.string().optional(),
   audioBase64: z.string().optional(),
   audioMimeType: z.string().optional(),
+  announcement: z.boolean().optional(),
+  announcementText: z.string().optional(),
 });
 export type HeySovraEvent = z.infer<typeof heySovraEventSchema>;
 
@@ -168,6 +176,8 @@ export const heySovraSetSettingsInputSchema = z.object({
   channel: heySovraChannelSchema.optional(),
   wakeWordEnabled: z.boolean().optional(),
   autoSpeakReplies: z.boolean().optional(),
+  announceTaskCompletions: z.boolean().optional(),
+  taskAnnouncementScope: heySovraTaskAnnouncementScopeSchema.optional(),
   installBackgroundDaemon: z.boolean().optional(),
   modelId: z.string().min(1).max(128).optional(),
 });

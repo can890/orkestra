@@ -6,6 +6,7 @@ import {
   DEFAULT_REQUEST_TIMEOUT_MS,
   HydrogenRouter,
   WarmHydrogenRunner,
+  buildFallbackTaskCompletionSummary,
   matchProjectByName,
   parseHydrogenRouterResponse,
   type HydrogenProjectRef,
@@ -152,6 +153,80 @@ describe('HydrogenRouter', () => {
     expect(promptArg).not.toContain('mesaj-0');
     expect(promptArg).toContain('Naber?');
     expect(DEFAULT_REQUEST_TIMEOUT_MS).toBe(18_000);
+  });
+
+  it('includes recentTasks context and status follow-up rule in router prompt', async () => {
+    const ask = vi.fn<HydrogenRunner['ask']>(async () =>
+      JSON.stringify({
+        intent: 'chat',
+        reply: 'Can Seller AI projesindeki testler tamamlandı, tüm 42 test geçti.',
+      })
+    );
+    const router = new HydrogenRouter({ ask, dispose: vi.fn() });
+
+    const decision = await router.route({
+      userText: 'Cevap geldi mi, ne diyor?',
+      history: [{ role: 'user', text: 'Can Seller AI testlerini çalıştır' }],
+      projects: PROJECTS,
+      recentTasks: [
+        {
+          projectName: 'cansellerai',
+          taskTitle: 'Testleri çalıştır',
+          status: 'completed',
+          latestReply: 'Tüm **42** birim testi başarıyla geçti.',
+        },
+      ],
+    });
+
+    expect(decision.intent).toBe('chat');
+    const [promptArg] = ask.mock.calls[0]!;
+    expect(promptArg).toContain('Son başlatılan görevler:');
+    expect(promptArg).toContain('cansellerai | Testleri çalıştır | durum: tamamlandı');
+    expect(promptArg).toContain('Tüm 42 birim testi başarıyla geçti.');
+    expect(promptArg).toContain("Kullanıcı başlatılan görevin durumunu veya gelen cevabı sorarsa");
+  });
+
+  it('summarizes completed task replies naturally and falls back cleanly on Hydrogen error', async () => {
+    const ask = vi
+      .fn<HydrogenRunner['ask']>()
+      .mockResolvedValueOnce(
+        'Can Seller AI projesindeki test görevi bitti. Kırk iki testin tamamı sorunsuz geçti.'
+      )
+      .mockRejectedValueOnce(new Error('timeout'));
+    const router = new HydrogenRouter({ ask, dispose: vi.fn() });
+
+    const summarized = await router.summarizeTaskCompletion({
+      projectName: 'cansellerai',
+      taskTitle: 'Testleri çalıştır',
+      agentPrompt: 'Birim testlerini çalıştır.',
+      rawReply: '```sh\nvitest run\n```\nTüm 42 test başarıyla geçti.',
+      outcome: 'completed',
+      modelId: 'gemini-4-hydrogen-low',
+    });
+
+    expect(summarized).toBe(
+      'Can Seller AI projesindeki test görevi bitti. Kırk iki testin tamamı sorunsuz geçti.'
+    );
+    expect(ask).toHaveBeenCalledTimes(1);
+
+    const fallback = await router.summarizeTaskCompletion({
+      projectName: 'cansellerai',
+      taskTitle: 'Derleme kontrolü',
+      rawReply: 'Dosya `/Users/selim/projects/cansellerai/app.ts` içindeki **tip hatası** giderildi.',
+      outcome: 'completed',
+    });
+    expect(fallback).toContain('cansellerai projesindeki Derleme kontrolü görevi tamamlandı.');
+    expect(fallback).toContain('tip hatası giderildi.');
+    expect(fallback).not.toContain('/Users/selim/');
+    expect(fallback).not.toContain('**');
+
+    const errorFallback = buildFallbackTaskCompletionSummary({
+      projectName: 'shopfy-app',
+      taskTitle: 'Ödeme testi',
+      rawReply: null,
+      outcome: 'error',
+    });
+    expect(errorFallback).toBe('shopfy-app projesindeki Ödeme testi görevi hata ile durdu.');
   });
 });
 

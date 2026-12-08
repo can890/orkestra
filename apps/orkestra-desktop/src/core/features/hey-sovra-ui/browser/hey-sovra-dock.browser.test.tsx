@@ -115,6 +115,8 @@ const setSettingsSpy = vi.fn(async (patch: HeySovraSetSettingsInput) => {
     ...currentState,
     wakeWordEnabled: patch.wakeWordEnabled ?? currentState.wakeWordEnabled,
     autoSpeakReplies: patch.autoSpeakReplies ?? currentState.autoSpeakReplies,
+    announceTaskCompletions: patch.announceTaskCompletions ?? currentState.announceTaskCompletions,
+    taskAnnouncementScope: patch.taskAnnouncementScope ?? currentState.taskAnnouncementScope,
     backgroundDaemonInstalled:
       patch.installBackgroundDaemon ?? currentState.backgroundDaemonInstalled,
     backgroundDaemonRunning: patch.installBackgroundDaemon ?? currentState.backgroundDaemonRunning,
@@ -1014,5 +1016,68 @@ describe('HeySovraDock — yüzen mini küre ve kompakt sohbet paneli', () => {
       expect(dockEl!.getAttribute('data-dragging')).toBe('false');
       expect(dockEl!.style.transition).toBe(HEY_SOVRA_SNAP_TRANSITION);
     });
+  });
+
+  it('biten cevapları otomatik söyle anahtarı setSettings({ announceTaskCompletions: false, channel: desktop }) çağırır', async () => {
+    const screen = await render(<HeySovraDock defaultOpen />);
+
+    const announceSwitch = screen.getByTestId('hey-sovra-announce-toggle');
+    await expect.element(announceSwitch).toHaveAttribute('role', 'switch');
+    await expect.element(announceSwitch).toHaveAttribute('aria-checked', 'true');
+
+    await announceSwitch.click();
+
+    await vi.waitFor(() => {
+      expect(setSettingsSpy).toHaveBeenCalledWith({
+        announceTaskCompletions: false,
+        channel: 'desktop',
+      });
+      expect(
+        screen.container
+          .querySelector('[data-testid="hey-sovra-announce-toggle"]')
+          ?.getAttribute('aria-checked')
+      ).toBe('false');
+    });
+  });
+
+  it('panel kapalıyken announcement: true audio olayı geldiğinde sesli yanıt ayarı kapalı olsa bile sesi otomatik oynatır', async () => {
+    currentState = {
+      ...DEFAULT_HEY_SOVRA_STATE,
+      autoSpeakReplies: false,
+      announceTaskCompletions: true,
+    };
+
+    const fakeAudio = new FakeAudio();
+    const audioPlayer = new HeySovraAudioPlayer({
+      createAudio: () => fakeAudio,
+      createObjectURL: () => 'blob:hey-sovra-announcement',
+      revokeObjectURL: vi.fn(),
+    });
+
+    const screen = await render(<HeySovraDock audioPlayer={audioPlayer} />);
+
+    await vi.waitFor(() => {
+      expect(eventListeners.length).toBe(1);
+    });
+
+    expect(screen.container.querySelector('[data-testid="hey-sovra-panel"]')).toBeNull();
+
+    eventListeners[0]?.({
+      type: 'audio',
+      channel: 'desktop',
+      messageId: 'announcement-msg-1',
+      audioBase64: btoa('task-complete-wav'),
+      audioMimeType: 'audio/wav',
+      announcement: true,
+      announcementText: 'Görev tamamlandı, tüm testler geçti.',
+      state: {
+        ...currentState,
+      },
+    });
+
+    await vi.waitFor(() => {
+      expect(fakeAudio.play).toHaveBeenCalledTimes(1);
+    });
+    expect(screen.container.querySelector('[data-testid="hey-sovra-panel"]')).toBeNull();
   });
 });

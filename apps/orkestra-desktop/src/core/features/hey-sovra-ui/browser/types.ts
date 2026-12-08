@@ -1,5 +1,7 @@
 export type HeySovraChannel = 'desktop' | 'mobile';
 
+export type HeySovraTaskAnnouncementScope = 'hey-sovra' | 'all';
+
 export type HeySovraDockEdge = 'right' | 'left' | 'top' | 'bottom';
 
 export type HeySovraDockPosition = {
@@ -65,6 +67,8 @@ export type HeySovraState = {
   lastError: string | null;
   modelId: string;
   autoSpeakReplies: boolean;
+  announceTaskCompletions: boolean;
+  taskAnnouncementScope: HeySovraTaskAnnouncementScope;
   hotkey: string;
 };
 
@@ -101,6 +105,8 @@ export type HeySovraSetSettingsInput = {
   channel?: HeySovraChannel;
   wakeWordEnabled?: boolean;
   autoSpeakReplies?: boolean;
+  announceTaskCompletions?: boolean;
+  taskAnnouncementScope?: HeySovraTaskAnnouncementScope;
   installBackgroundDaemon?: boolean;
   modelId?: string;
 };
@@ -120,6 +126,8 @@ export type HeySovraEvent = {
   messageId?: string;
   audioBase64?: string;
   audioMimeType?: string;
+  announcement?: boolean;
+  announcementText?: string;
 };
 
 export const DEFAULT_HEY_SOVRA_STATE: HeySovraState = {
@@ -135,5 +143,7 @@ export const DEFAULT_HEY_SOVRA_STATE: HeySovraState = {
   lastError: null,
   modelId: 'hydrogen',
   autoSpeakReplies: true,
+  announceTaskCompletions: true,
+  taskAnnouncementScope: 'hey-sovra',
   hotkey: '⌘⇧S',
 };

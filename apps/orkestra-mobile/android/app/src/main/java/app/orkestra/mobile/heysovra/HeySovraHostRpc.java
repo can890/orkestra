@@ -19,6 +19,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
@@ -37,6 +38,7 @@ import org.json.JSONObject;
 public final class HeySovraHostRpc {
     private static final String TAG = "HeySovraRpc";
     public static final String CHANNEL = "heySovra";
+    public static final String EVENTS_TOPIC = "heySovra.events";
     public static final String PROCESS_VOICE_CLIP_PATH = "heySovra.processVoiceClip";
     public static final int MAX_PCM_BASE64_LENGTH = 2_400_000;
 
@@ -61,6 +63,10 @@ public final class HeySovraHostRpc {
 
     public interface StatusListener {
         void onConnectionState(boolean connected, String hostId, String state, String detail);
+    }
+
+    public interface EventListener {
+        void onAnnouncementAudio(String messageId, String audioBase64, String audioMimeType, String text);
     }
 
     interface HostProvider {
@@ -146,7 +152,13 @@ public final class HeySovraHostRpc {
     private final Map<String, String> lastGoodAddresses = new ConcurrentHashMap<>();
     private final Map<String, Long> lastDiscoveryByHost = new ConcurrentHashMap<>();
     private final Map<String, Long> authRejectedUntilMs = new ConcurrentHashMap<>();
+    private final ExecutorService eventExecutor = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "heysovra-event-dispatch");
+        t.setDaemon(true);
+        return t;
+    });
 
+    private volatile EventListener eventListener;
     private volatile boolean stopped = false;
     private volatile boolean wakeRequested = false;
     private volatile boolean reloadRequested = false;
@@ -195,6 +207,10 @@ public final class HeySovraHostRpc {
         }
     }
 
+    public void setEventListener(EventListener listener) {
+        this.eventListener = listener;
+    }
+
     public synchronized void start() {
         if (loopThread != null) return;
         stopped = false;
@@ -239,6 +255,7 @@ public final class HeySovraHostRpc {
         if (current != null) {
             current.closeAsync();
         }
+        eventExecutor.shutdownNow();
         wakeUp();
         synchronized (connectWaitLock) {
             connectWaitLock.notifyAll();
@@ -692,6 +709,25 @@ public final class HeySovraHostRpc {
         }
     }
 
+    private void dispatchAnnouncementAudio(
+            String messageId, String audioBase64, String audioMimeType, String text) {
+        if (eventListener == null || stopped || eventExecutor.isShutdown()) return;
+        try {
+            eventExecutor.execute(() -> {
+                if (stopped) return;
+                EventListener listener = this.eventListener;
+                if (listener == null) return;
+                try {
+                    listener.onAnnouncementAudio(messageId, audioBase64, audioMimeType, text);
+                } catch (Throwable error) {
+                    logW("EventListener.onAnnouncementAudio error: "
+                            + error.getClass().getSimpleName() + ": " + error.getMessage());
+                }
+            });
+        } catch (RuntimeException ignored) {
+        }
+    }
+
     private static void logI(String message) {
         try {
             Log.i(TAG, message);
@@ -806,6 +842,7 @@ public final class HeySovraHostRpc {
             return t;
         });
         volatile boolean closed = false;
+        volatile String eventsAttachId = "";
         ScheduledFuture<?> pingTask;
 
         ActiveSession(HostConfig host, MiniWebSocket ws, RemoteCrypto.Sealer sealer, RemoteCrypto.Opener opener) {
@@ -825,6 +862,8 @@ public final class HeySovraHostRpc {
                 }
             }, PING_INTERVAL_MS, PING_INTERVAL_MS, TimeUnit.MILLISECONDS);
 
+            subscribeToHeySovraEvents();
+
             while (!stopped && !closed) {
                 MiniWebSocket.Message msg = ws.read();
                 if (msg.text) throw new IOException("unexpected text frame");
@@ -839,17 +878,62 @@ public final class HeySovraHostRpc {
             }
         }
 
+        private void subscribeToHeySovraEvents() {
+            String attachId = "hs" + nextId.getAndIncrement();
+            eventsAttachId = attachId;
+            try {
+                JSONObject attachWire = new JSONObject()
+                        .put("kind", "attach")
+                        .put("id", attachId)
+                        .put("topic", EVENTS_TOPIC);
+                sendEnvelope(new JSONObject().put("t", "wire").put("m", attachWire));
+            } catch (Throwable error) {
+                logW("Failed to attach to " + EVENTS_TOPIC + ": "
+                        + error.getClass().getSimpleName() + ": " + error.getMessage());
+            }
+        }
+
         private void handleWire(JSONObject wire) {
-            if (!"result".equals(wire.optString("kind"))) return;
-            String id = wire.optString("id", "");
-            CompletableFuture<JSONObject> future = pending.remove(id);
-            if (future == null) return;
-            if (wire.optBoolean("ok", false)) {
-                JSONObject value = wire.optJSONObject("value");
-                future.complete(value != null ? value : new JSONObject());
-            } else {
-                String msg = wire.optString("message", wire.optString("code", "RPC error"));
-                future.completeExceptionally(new IllegalStateException(msg));
+            String kind = wire.optString("kind", "");
+            if ("result".equals(kind)) {
+                String id = wire.optString("id", "");
+                if (!id.isEmpty() && id.equals(eventsAttachId)) {
+                    if (wire.optBoolean("ok", false)) {
+                        logI("Subscribed to " + EVENTS_TOPIC);
+                    } else {
+                        String reason = wire.optString("message", wire.optString("code", "unsupported"));
+                        logW("Desktop rejected " + EVENTS_TOPIC + " attach (keeping session alive): " + reason);
+                    }
+                    return;
+                }
+                CompletableFuture<JSONObject> future = pending.remove(id);
+                if (future == null) return;
+                if (wire.optBoolean("ok", false)) {
+                    JSONObject value = wire.optJSONObject("value");
+                    future.complete(value != null ? value : new JSONObject());
+                } else {
+                    String msg = wire.optString("message", wire.optString("code", "RPC error"));
+                    future.completeExceptionally(new IllegalStateException(msg));
+                }
+                return;
+            }
+            if ("update".equals(kind)) {
+                if (!EVENTS_TOPIC.equals(wire.optString("topic", ""))) return;
+                JSONObject update = wire.optJSONObject("update");
+                JSONObject delta = update != null ? update.optJSONObject("delta") : null;
+                JSONObject event = delta != null ? delta.optJSONObject("event") : null;
+                if (event == null) event = delta;
+                if (event == null) return;
+                if (!"audio".equals(event.optString("type", ""))) return;
+                if (!"mobile".equals(event.optString("channel", ""))) return;
+                if (!event.optBoolean("announcement", false)) return;
+                String messageId = event.optString("messageId", "");
+                String audioBase64 = event.optString("audioBase64", "");
+                String audioMimeType = event.optString("audioMimeType", "");
+                if (audioMimeType.isEmpty()) audioMimeType = "audio/wav";
+                String announcementText = event.optString("announcementText", "");
+                if (audioBase64.trim().isEmpty() && announcementText.trim().isEmpty()) return;
+                dispatchAnnouncementAudio(messageId, audioBase64, audioMimeType, announcementText);
             }
         }
 

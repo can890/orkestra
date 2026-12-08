@@ -4,6 +4,7 @@ import {
   ArrowUp,
   FolderGit2,
   History,
+  Megaphone,
   Mic,
   Radio,
   RotateCw,
@@ -50,6 +51,7 @@ export type HeySovraPanelProps = {
   onToggleMic: () => void;
   onToggleAutoSpeak: (next: boolean) => void;
   onToggleBackgroundWake: (next: boolean) => void;
+  onToggleAnnounceCompletions: (next: boolean) => void;
   onNewConversation: () => void;
   onSelectConversation: (conversationId: string) => void;
   onClearHistory: () => void;
@@ -253,6 +255,7 @@ export function HeySovraPanel({
   onToggleMic,
   onToggleAutoSpeak,
   onToggleBackgroundWake,
+  onToggleAnnounceCompletions,
   onNewConversation,
   onSelectConversation,
   onClearHistory,
@@ -269,6 +272,7 @@ export function HeySovraPanel({
   const conversations = state.conversations ?? [];
   const historyCount = conversations.length;
   const isBackgroundActive = state.wakeWordEnabled || state.backgroundDaemonRunning;
+  const isAnnounceActive = state.announceTaskCompletions ?? true;
   const isListening =
     isRecording ||
     state.listeningState === 'listening' ||
@@ -413,55 +417,102 @@ export function HeySovraPanel({
           </div>
         </div>
 
-        {/* Arka planda Hey Sovra uyandırma anahtarı */}
-        <div className="mt-2.5 flex items-center justify-between gap-2 rounded-2xl border border-border/60 bg-background/60 px-2.5 py-1.5">
-          <div className="flex min-w-0 items-center gap-2">
-            <Radio
-              className={cn(
-                'size-3.5 shrink-0',
-                isBackgroundActive ? 'text-sky-500 dark:text-sky-300' : 'text-muted-foreground'
-              )}
-            />
-            <div className="min-w-0">
-              <div className="flex items-center gap-1.5">
-                <span className="truncate text-[11.5px] font-medium text-foreground">
-                  Arka planda Hey Sovra
-                </span>
-                {isBackgroundActive && (
-                  <span className="inline-flex items-center gap-1 rounded-full bg-sky-400/15 px-1.5 py-0.2 text-[9.5px] font-medium text-sky-700 dark:text-sky-200">
-                    <span className="size-1.5 rounded-full bg-sky-400" />
-                    Aktif
-                  </span>
+        {/* Kompakt çift satırlı kontrol alanı: Arka plan uyandırma + biten cevap duyurusu */}
+        <div className="mt-2.5 divide-y divide-border/50 rounded-2xl border border-border/60 bg-background/60">
+          <div className="flex items-center justify-between gap-2 px-2.5 py-1.5">
+            <div className="flex min-w-0 items-center gap-2">
+              <Radio
+                className={cn(
+                  'size-3.5 shrink-0',
+                  isBackgroundActive ? 'text-sky-500 dark:text-sky-300' : 'text-muted-foreground'
                 )}
+              />
+              <div className="min-w-0">
+                <div className="flex items-center gap-1.5">
+                  <span className="truncate text-[11.5px] font-medium text-foreground">
+                    Arka planda Hey Sovra
+                  </span>
+                  {isBackgroundActive && (
+                    <span className="inline-flex items-center gap-1 rounded-full bg-sky-400/15 px-1.5 py-0.2 text-[9.5px] font-medium text-sky-700 dark:text-sky-200">
+                      <span className="size-1.5 rounded-full bg-sky-400" />
+                      Aktif
+                    </span>
+                  )}
+                </div>
+                <p className="truncate text-[10px] text-muted-foreground">
+                  {isBackgroundActive
+                    ? 'Uygulama kapalıyken bile dinlemede'
+                    : 'Uygulama kapalıyken uyandırma kapalı'}
+                </p>
               </div>
-              <p className="truncate text-[10px] text-muted-foreground">
-                {isBackgroundActive
-                  ? 'Uygulama kapalıyken bile dinlemede'
-                  : 'Uygulama kapalıyken uyandırma kapalı'}
-              </p>
             </div>
+
+            <button
+              type="button"
+              role="switch"
+              aria-label="Arka planda Hey Sovra"
+              aria-checked={isBackgroundActive}
+              onClick={() => onToggleBackgroundWake(!isBackgroundActive)}
+              className={cn(
+                'relative inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-300/60',
+                isBackgroundActive
+                  ? 'border-sky-300/70 bg-sky-400/80 dark:bg-sky-400/65'
+                  : 'border-border bg-muted'
+              )}
+            >
+              <span
+                className={cn(
+                  'pointer-events-none block size-3.5 rounded-full bg-white shadow-xs transition-transform',
+                  isBackgroundActive ? 'translate-x-[18px]' : 'translate-x-[2px]'
+                )}
+              />
+            </button>
           </div>
 
-          <button
-            type="button"
-            role="switch"
-            aria-label="Arka planda Hey Sovra"
-            aria-checked={isBackgroundActive}
-            onClick={() => onToggleBackgroundWake(!isBackgroundActive)}
-            className={cn(
-              'relative inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-300/60',
-              isBackgroundActive
-                ? 'border-sky-300/70 bg-sky-400/80 dark:bg-sky-400/65'
-                : 'border-border bg-muted'
-            )}
-          >
-            <span
+          <div className="flex items-center justify-between gap-2 px-2.5 py-1.5">
+            <div className="flex min-w-0 items-center gap-2">
+              <Megaphone
+                className={cn(
+                  'size-3.5 shrink-0',
+                  isAnnounceActive ? 'text-sky-500 dark:text-sky-300' : 'text-muted-foreground'
+                )}
+              />
+              <div className="min-w-0">
+                <span className="block truncate text-[11.5px] font-medium text-foreground">
+                  Biten cevapları otomatik söyle
+                </span>
+                <p className="truncate text-[10px] text-muted-foreground">
+                  {isAnnounceActive
+                    ? state.taskAnnouncementScope === 'all'
+                      ? 'Tüm ana sohbetlerde sesli özetler'
+                      : 'Görev bitince özeti sesli söyler'
+                    : 'Biten cevap duyurusu kapalı'}
+                </p>
+              </div>
+            </div>
+
+            <button
+              type="button"
+              role="switch"
+              data-testid="hey-sovra-announce-toggle"
+              aria-label="Biten cevapları otomatik söyle"
+              aria-checked={isAnnounceActive}
+              onClick={() => onToggleAnnounceCompletions(!isAnnounceActive)}
               className={cn(
-                'pointer-events-none block size-3.5 rounded-full bg-white shadow-xs transition-transform',
-                isBackgroundActive ? 'translate-x-[18px]' : 'translate-x-[2px]'
+                'relative inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-300/60',
+                isAnnounceActive
+                  ? 'border-sky-300/70 bg-sky-400/80 dark:bg-sky-400/65'
+                  : 'border-border bg-muted'
               )}
-            />
-          </button>
+            >
+              <span
+                className={cn(
+                  'pointer-events-none block size-3.5 rounded-full bg-white shadow-xs transition-transform',
+                  isAnnounceActive ? 'translate-x-[18px]' : 'translate-x-[2px]'
+                )}
+              />
+            </button>
+          </div>
         </div>
       </header>
 

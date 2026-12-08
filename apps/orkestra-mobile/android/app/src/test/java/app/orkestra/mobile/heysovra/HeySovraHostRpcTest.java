@@ -17,11 +17,15 @@ import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.Deque;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -59,6 +63,17 @@ public class HeySovraHostRpcTest {
         assertTrue(HeySovraWakeService.isBareWakeTranscript("Hey sonra"));
         assertFalse(HeySovraWakeService.isBareWakeTranscript("Hey Sovra hava nasıl"));
         assertFalse(HeySovraWakeService.isBareWakeTranscript("evet onu yap"));
+
+        Deque<String> recent = new ArrayDeque<>();
+        assertTrue(HeySovraWakeService.recordAnnouncementIdIfNew(recent, "id-1", 16));
+        assertFalse(HeySovraWakeService.recordAnnouncementIdIfNew(recent, "id-1", 16));
+        for (int i = 2; i <= 17; i++) {
+            assertTrue(HeySovraWakeService.recordAnnouncementIdIfNew(recent, "id-" + i, 16));
+        }
+        assertEquals(16, recent.size());
+        // En eski kayıt (id-1) 16 sınırını aşınca düşer, id-17 hâlâ yinelenme korumasındadır.
+        assertFalse(HeySovraWakeService.recordAnnouncementIdIfNew(recent, "id-17", 16));
+        assertTrue(HeySovraWakeService.recordAnnouncementIdIfNew(recent, "id-1", 16));
     }
 
     @Test
@@ -231,6 +246,121 @@ public class HeySovraHostRpcTest {
         }
     }
 
+    @Test
+    public void dispatchesMobileAnnouncementAudioEventsAndFiltersDesktopEvents() throws Exception {
+        byte[] secret = RemoteCrypto.randomBytes(32);
+        AtomicReference<String> receivedAuthChannel = new AtomicReference<>("");
+        AtomicReference<String> attachedTopic = new AtomicReference<>("");
+        CountDownLatch announcementLatch = new CountDownLatch(1);
+        List<String> receivedIds = new CopyOnWriteArrayList<>();
+        AtomicReference<String> receivedAudio = new AtomicReference<>("");
+        AtomicReference<String> receivedMime = new AtomicReference<>("");
+        AtomicReference<String> receivedText = new AtomicReference<>("");
+
+        List<JSONObject> eventsToPush = new ArrayList<>();
+        // Masaüstü olayı filtrelenmeli.
+        eventsToPush.add(new JSONObject()
+                .put("type", "audio")
+                .put("channel", "desktop")
+                .put("announcement", true)
+                .put("messageId", "ann-desktop-1")
+                .put("audioBase64", "UklGRg==")
+                .put("audioMimeType", "audio/wav")
+                .put("announcementText", "Masaüstü anonsu"));
+        // Normal (announcement: false) mobil ses olayı anons dinleyicisini tetiklememeli.
+        eventsToPush.add(new JSONObject()
+                .put("type", "audio")
+                .put("channel", "mobile")
+                .put("announcement", false)
+                .put("messageId", "reply-mobile-1")
+                .put("audioBase64", "UklGRg==")
+                .put("audioMimeType", "audio/wav"));
+        // Mobil otomatik anons olayı dinleyiciyi eksiksiz tetiklemeli.
+        eventsToPush.add(new JSONObject()
+                .put("type", "audio")
+                .put("channel", "mobile")
+                .put("announcement", true)
+                .put("messageId", "ann-mobile-1")
+                .put("audioBase64", "QUJDRA==")
+                .put("audioMimeType", "audio/mpeg")
+                .put("announcementText", "Görev tamamlandı."));
+
+        try (MockHandshakeServer server = new MockHandshakeServer(
+                secret, "heySovra", receivedAuthChannel, false, null, true, eventsToPush, attachedTopic)) {
+            HostConfig host = new HostConfig(
+                    "mac-events",
+                    "Events Mac",
+                    Collections.singletonList("127.0.0.1"),
+                    server.port(),
+                    "dev-hey-sovra",
+                    secret);
+            HeySovraHostRpc rpc = new HeySovraHostRpc(() -> Collections.singletonList(host), null);
+            rpc.setEventListener((messageId, audioBase64, audioMimeType, text) -> {
+                receivedIds.add(messageId);
+                receivedAudio.set(audioBase64);
+                receivedMime.set(audioMimeType);
+                receivedText.set(text);
+                announcementLatch.countDown();
+            });
+            rpc.start();
+            try {
+                assertTrue(
+                        "Expected mobile announcement audio event to trigger EventListener",
+                        announcementLatch.await(5, TimeUnit.SECONDS));
+                // Kısa bekleme: masaüstü/non-announcement olaylarının sonradan gelmediğinden emin ol.
+                Thread.sleep(100L);
+                assertEquals(HeySovraHostRpc.EVENTS_TOPIC, attachedTopic.get());
+                assertEquals(Collections.singletonList("ann-mobile-1"), receivedIds);
+                assertEquals("QUJDRA==", receivedAudio.get());
+                assertEquals("audio/mpeg", receivedMime.get());
+                assertEquals("Görev tamamlandı.", receivedText.get());
+                assertTrue(rpc.isConnected());
+            } finally {
+                rpc.shutdown();
+            }
+        }
+    }
+
+    @Test
+    public void keepsSessionConnectedWhenLegacyDesktopRejectsHeySovraEventsAttach() throws Exception {
+        byte[] secret = RemoteCrypto.randomBytes(32);
+        AtomicReference<String> receivedAuthChannel = new AtomicReference<>("");
+        AtomicReference<String> attachedTopic = new AtomicReference<>("");
+        CountDownLatch connectedLatch = new CountDownLatch(1);
+
+        try (MockHandshakeServer server = new MockHandshakeServer(
+                secret,
+                "heySovra",
+                receivedAuthChannel,
+                false,
+                null,
+                false,
+                Collections.emptyList(),
+                attachedTopic)) {
+            HostConfig host = new HostConfig(
+                    "mac-no-events",
+                    "Older HeySovra Mac",
+                    Collections.singletonList("127.0.0.1"),
+                    server.port(),
+                    "dev-hey-sovra",
+                    secret);
+            HeySovraHostRpc rpc = new HeySovraHostRpc(
+                    () -> Collections.singletonList(host),
+                    (connected, hostId, state, detail) -> {
+                        if (connected) connectedLatch.countDown();
+                    });
+            rpc.start();
+            try {
+                assertTrue(connectedLatch.await(5, TimeUnit.SECONDS));
+                Thread.sleep(250L);
+                assertEquals(HeySovraHostRpc.EVENTS_TOPIC, attachedTopic.get());
+                assertTrue("Attach failure must not disconnect session", rpc.isConnected());
+            } finally {
+                rpc.shutdown();
+            }
+        }
+    }
+
     /** En küçük RFC 6455 şifreli el sıkışma test sunucusu. */
     private static final class MockHandshakeServer implements AutoCloseable {
         private final ServerSocket serverSocket;
@@ -240,10 +370,13 @@ public class HeySovraHostRpcTest {
 
         private final boolean rejectAuth;
         private final AtomicInteger attemptCounter;
+        private final Boolean attachOk;
+        private final List<JSONObject> eventsAfterAttach;
+        private final AtomicReference<String> observedAttachTopic;
 
         MockHandshakeServer(byte[] secret, String welcomeChannel, AtomicReference<String> receivedAuthChannel)
                 throws IOException {
-            this(secret, welcomeChannel, receivedAuthChannel, false, null);
+            this(secret, welcomeChannel, receivedAuthChannel, false, null, null, null, null);
         }
 
         MockHandshakeServer(
@@ -253,8 +386,24 @@ public class HeySovraHostRpcTest {
                 boolean rejectAuth,
                 AtomicInteger attemptCounter)
                 throws IOException {
+            this(secret, welcomeChannel, receivedAuthChannel, rejectAuth, attemptCounter, null, null, null);
+        }
+
+        MockHandshakeServer(
+                byte[] secret,
+                String welcomeChannel,
+                AtomicReference<String> receivedAuthChannel,
+                boolean rejectAuth,
+                AtomicInteger attemptCounter,
+                Boolean attachOk,
+                List<JSONObject> eventsAfterAttach,
+                AtomicReference<String> observedAttachTopic)
+                throws IOException {
             this.rejectAuth = rejectAuth;
             this.attemptCounter = attemptCounter;
+            this.attachOk = attachOk;
+            this.eventsAfterAttach = eventsAfterAttach;
+            this.observedAttachTopic = observedAttachTopic;
             this.serverSocket = new ServerSocket(0, 4, InetAddress.getByName("127.0.0.1"));
             this.thread = new Thread(() -> runServer(secret, welcomeChannel, receivedAuthChannel), "mock-hs-ws");
             this.thread.setDaemon(true);
@@ -319,11 +468,49 @@ public class HeySovraHostRpcTest {
                 }
                 writeServerFrame(out, 0x2, serverSealer.seal(welcome.toString().getBytes(StandardCharsets.UTF_8)));
 
-                // İstemci kapatana kadar bekle.
+                // İstemci kapatana kadar bekle; attach gelirse test yapılandırmasına göre yanıtla ve olay it.
                 while (!stopped) {
                     Frame next = readClientFrame(in);
                     if (next.opcode == 0x8) {
                         break;
+                    }
+                    if (next.opcode == 0x2 && attachOk != null) {
+                        JSONObject env = new JSONObject(new String(serverOpener.open(next.payload), StandardCharsets.UTF_8));
+                        if ("wire".equals(env.optString("t"))) {
+                            JSONObject wire = env.optJSONObject("m");
+                            if (wire != null && "attach".equals(wire.optString("kind"))) {
+                                String attachId = wire.optString("id", "");
+                                String topic = wire.optString("topic", "");
+                                if (observedAttachTopic != null) observedAttachTopic.set(topic);
+                                JSONObject attachRes = new JSONObject()
+                                        .put("kind", "result")
+                                        .put("id", attachId)
+                                        .put("ok", attachOk.booleanValue());
+                                if (!attachOk.booleanValue()) {
+                                    attachRes.put("code", "unsupported");
+                                }
+                                JSONObject resEnv = new JSONObject().put("t", "wire").put("m", attachRes);
+                                writeServerFrame(
+                                        out,
+                                        0x2,
+                                        serverSealer.seal(resEnv.toString().getBytes(StandardCharsets.UTF_8)));
+
+                                if (attachOk.booleanValue() && eventsAfterAttach != null) {
+                                    for (JSONObject event : eventsAfterAttach) {
+                                        JSONObject updateWire = new JSONObject()
+                                                .put("kind", "update")
+                                                .put("topic", topic)
+                                                .put("update", new JSONObject()
+                                                        .put("delta", new JSONObject().put("event", event)));
+                                        JSONObject updEnv = new JSONObject().put("t", "wire").put("m", updateWire);
+                                        writeServerFrame(
+                                                out,
+                                                0x2,
+                                                serverSealer.seal(updEnv.toString().getBytes(StandardCharsets.UTF_8)));
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             } catch (Exception ignored) {

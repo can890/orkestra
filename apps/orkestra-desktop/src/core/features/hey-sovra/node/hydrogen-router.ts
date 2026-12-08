@@ -16,6 +16,23 @@ export type HydrogenProjectRef = {
   readonly path: string;
 };
 
+export type HydrogenTrackedTaskContext = {
+  readonly projectName: string;
+  readonly taskTitle: string;
+  readonly status: 'running' | 'completed' | 'error';
+  readonly latestReply?: string | null;
+};
+
+export type HydrogenTaskCompletionSummaryInput = {
+  readonly projectName: string;
+  readonly taskTitle: string;
+  readonly agentPrompt?: string;
+  readonly rawReply: string | null;
+  readonly outcome: 'completed' | 'error';
+  readonly modelId?: string;
+  readonly timeoutMs?: number;
+};
+
 export type HydrogenRouteDecision = {
   readonly intent: 'chat' | 'dispatch_project_task' | 'clarify';
   readonly reply: string;
@@ -1007,10 +1024,82 @@ export function matchProjectByName(
   return top.project;
 }
 
+function statusLabelTr(status: HydrogenTrackedTaskContext['status']): string {
+  if (status === 'completed') return 'tamamlandı';
+  if (status === 'error') return 'hata';
+  return 'çalışıyor';
+}
+
+function sanitizeSpokenTextForSummary(raw: string, maxChars: number): string {
+  const cleaned = raw
+    .replace(/```[\s\S]*?```/g, ' ')
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+    .replace(/`([^`]+)`/g, '$1')
+    .replace(/^\s{0,3}#{1,6}\s+/gm, '')
+    .replace(/^\s*[-*•]\s+/gm, '')
+    .replace(/\*\*([^*]+)\*\*/g, '$1')
+    .replace(/\*([^*]+)\*/g, '$1')
+    .replace(/(?:file:\/\/|\/(?:Users|home|var|tmp|opt|etc|Applications)\/[^\s),;]+)/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!cleaned) return '';
+  if (cleaned.length <= maxChars) return cleaned;
+
+  const sliced = cleaned.slice(0, maxChars);
+  const lastSentenceEnd = Math.max(
+    sliced.lastIndexOf('. '),
+    sliced.lastIndexOf('! '),
+    sliced.lastIndexOf('? ')
+  );
+  if (lastSentenceEnd >= Math.floor(maxChars * 0.5)) {
+    return sliced.slice(0, lastSentenceEnd + 1).trim();
+  }
+  return `${sliced.trimEnd()}…`;
+}
+
+export function buildFallbackTaskCompletionSummary(input: {
+  projectName: string;
+  taskTitle: string;
+  rawReply?: string | null;
+  outcome: 'completed' | 'error';
+}): string {
+  const project = input.projectName.trim() || 'Proje';
+  const title = input.taskTitle.trim() || 'Görev';
+  const lead =
+    input.outcome === 'error'
+      ? `${project} projesindeki ${title} görevi hata ile durdu.`
+      : `${project} projesindeki ${title} görevi tamamlandı.`;
+  const body = input.rawReply ? sanitizeSpokenTextForSummary(input.rawReply, 260) : '';
+  return body ? `${lead} ${body}` : lead;
+}
+
+function buildTaskCompletionSummaryPrompt(input: HydrogenTaskCompletionSummaryInput): string {
+  const outcomeLabel = input.outcome === 'error' ? 'hata ile sonlandı' : 'tamamlandı';
+  const trimmedReply = (input.rawReply ?? '').trim().slice(0, 4_000);
+  const trimmedPrompt = (input.agentPrompt ?? '').trim().slice(0, 400);
+  return [
+    'Hey Sovra sesli asistanısın. Aşağıdaki biten proje görevinin sonucunu kullanıcıya sesli okunacak şekilde özetle.',
+    'Kurallar:',
+    '1. YALNIZCA 2-3 kısa, doğal ve akıcı konuşma Türkçesi cümlesi yaz.',
+    '2. Markdown, madde işareti, kod bloğu, ham dosya yolu, teknik sınıf/değişken adı veya JSON kullanma.',
+    '3. İlk cümlede hangi projedeki görevin bittiğini (veya hata verdiğini), devamında ajanın final cevabının tam olarak ne olduğunu açıkça söyle.',
+    '4. Sadece okunacak düz metni döndür; başlık veya ek açıklama ekleme.',
+    '',
+    `Proje: ${input.projectName}`,
+    `Görev: ${input.taskTitle}`,
+    `Durum: ${outcomeLabel}`,
+    ...(trimmedPrompt ? [`İstenen iş: ${trimmedPrompt}`] : []),
+    '',
+    'Ajanın final cevabı:',
+    trimmedReply || '(Yanıt metni boş)',
+  ].join('\n');
+}
+
 function buildRouterPrompt(input: {
   userText: string;
   history: readonly Pick<HeySovraMessage, 'role' | 'text'>[];
   projects: readonly HydrogenProjectRef[];
+  recentTasks?: readonly HydrogenTrackedTaskContext[];
 }): string {
   const recentHistory = input.history.slice(-6);
   const historyLines =
@@ -1025,6 +1114,19 @@ function buildRouterPrompt(input: {
       ? input.projects.map((p) => `- ${p.id} | ${p.name}`).join('\n')
       : '(Yok)';
 
+  const recentTasks = input.recentTasks ?? [];
+  const recentTaskLines =
+    recentTasks.length > 0
+      ? recentTasks
+          .map((task) => {
+            const replyPreview = task.latestReply
+              ? sanitizeSpokenTextForSummary(task.latestReply, 420)
+              : '(Henüz yanıt yok)';
+            return `- ${task.projectName} | ${task.taskTitle} | durum: ${statusLabelTr(task.status)} | son yanıt: ${replyPreview}`;
+          })
+          .join('\n')
+      : '(Yok)';
+
   return [
     'Hey Sovra sesli ve yazılı yönlendiricisisin. YALNIZCA tek geçerli ham JSON nesnesi döndür; açıklama veya markdown kod bloğu ekleme.',
     'Kurallar:',
@@ -1034,10 +1136,14 @@ function buildRouterPrompt(input: {
     '4. reply: Kısa, net, doğal konuşma Türkçesi (normal sohbette en fazla 1-2 kısa cümle; markdown, kod bloğu, dosya yolu ve teknik terim yığını yok).',
     '5. dispatch_project_task için: listedeki gerçek projectId ve projectName, 3-6 kelimelik Türkçe taskTitle, ve ek adım/plan uydurmadan YALNIZCA kullanıcının istediği işi sade ve eksiksiz aktaran agentPrompt.',
     "6. Yalnızca aşağıda verilen 'Son mini sohbet geçmişi' bölümünü dikkate al; önceki başka konuşmaları karıştırma.",
+    "7. Kullanıcı başlatılan görevin durumunu veya gelen cevabı sorarsa ('cevap geldi mi', 'ne diyor', 'bitti mi'), aşağıdaki güncel görev durumuna ve son ajan yanıtına bakarak doğal ve net Türkçe özet ver; yeni görev açma.",
     'JSON: {"intent":"chat"|"dispatch_project_task"|"clarify","reply":"...","projectId?":"...","projectName?":"...","taskTitle?":"...","agentPrompt?":"..."}',
     '',
     'Projeler:',
     projectLines,
+    '',
+    'Son başlatılan görevler:',
+    recentTaskLines,
     '',
     'Son mini sohbet geçmişi:',
     historyLines,
@@ -1182,6 +1288,7 @@ export class HydrogenRouter {
     userText: string;
     history: readonly Pick<HeySovraMessage, 'role' | 'text'>[];
     projects: readonly HydrogenProjectRef[];
+    recentTasks?: readonly HydrogenTrackedTaskContext[];
     modelId?: string;
     timeoutMs?: number;
   }): Promise<HydrogenRouteDecision> {
@@ -1189,12 +1296,31 @@ export class HydrogenRouter {
       userText: input.userText,
       history: input.history,
       projects: input.projects,
+      recentTasks: input.recentTasks,
     });
     const raw = await this.runner.ask(prompt, {
       modelId: input.modelId,
       timeoutMs: input.timeoutMs,
     });
     return parseHydrogenRouterResponse(raw, input.userText, input.projects);
+  }
+
+  async summarizeTaskCompletion(input: HydrogenTaskCompletionSummaryInput): Promise<string> {
+    if (!input.rawReply?.trim()) {
+      return buildFallbackTaskCompletionSummary(input);
+    }
+    const prompt = buildTaskCompletionSummaryPrompt(input);
+    try {
+      const raw = await this.runner.ask(prompt, {
+        modelId: input.modelId,
+        timeoutMs: input.timeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS,
+      });
+      const cleaned = sanitizeSpokenTextForSummary(stripCodeFences(raw), 520);
+      if (cleaned) return cleaned;
+    } catch {
+      // Hydrogen hata veya zaman aşımında temiz düz metin özetine düş.
+    }
+    return buildFallbackTaskCompletionSummary(input);
   }
 
   warmUp(): void {

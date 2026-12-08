@@ -527,6 +527,10 @@ export function HeySovraAssistant(props: HeySovraAssistantProps) {
   recordingRef.current = recording;
   const autoSpeakRef = useRef(state.settings.autoSpeakReplies);
   autoSpeakRef.current = state.settings.autoSpeakReplies;
+  const announceTaskCompletionsRef = useRef(state.settings.announceTaskCompletions);
+  announceTaskCompletionsRef.current = state.settings.announceTaskCompletions;
+  const nativeRunningRef = useRef(nativeStatus.running);
+  nativeRunningRef.current = nativeStatus.running;
   const onOpenConversationRef = useRef(onOpenConversation);
   onOpenConversationRef.current = onOpenConversation;
 
@@ -809,6 +813,8 @@ export function HeySovraAssistant(props: HeySovraAssistantProps) {
           const targetId = event.messageId;
           const audioBase64 = event.audioBase64;
           const audioMimeType = event.audioMimeType;
+          const isAnnouncement = event.announcement === true;
+          const announcementText = event.announcementText?.trim();
           if (event.state) {
             setState(event.state);
           } else if (targetId && audioBase64) {
@@ -824,6 +830,24 @@ export function HeySovraAssistant(props: HeySovraAssistantProps) {
                   : msg
               ),
             }));
+          }
+          if (isAnnouncement) {
+            const hiddenWithNative =
+              typeof document !== 'undefined' &&
+              document.visibilityState === 'hidden' &&
+              nativeRunningRef.current;
+            if (!announceTaskCompletionsRef.current || hiddenWithNative) return;
+            if (targetId && lastPlayedIdRef.current === targetId) return;
+            if (audioBase64 || announcementText) {
+              clearPendingAudioFallback();
+              if (targetId) lastPlayedIdRef.current = targetId;
+              playerRef.current?.play({
+                ...(audioBase64 ? { audioBase64 } : {}),
+                ...(audioMimeType ? { audioMimeType } : {}),
+                ...(announcementText ? { fallbackText: announcementText } : {}),
+              });
+            }
+            return;
           }
           if (audioBase64 && autoSpeakRef.current && openRef.current) {
             if (targetId && lastPlayedIdRef.current === targetId) return;
@@ -884,7 +908,7 @@ export function HeySovraAssistant(props: HeySovraAssistantProps) {
 
   useEffect(() => {
     if (!open || view !== 'chat') return;
-    listEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
+    listEndRef.current?.scrollIntoView?.({ behavior: 'smooth', block: 'end' });
   }, [open, view, state.messages.length, busy]);
 
   const handleSendText = useCallback(async () => {
@@ -1049,6 +1073,24 @@ export function HeySovraAssistant(props: HeySovraAssistantProps) {
       // Yerel seçim korunur.
     }
   }, [connection, connected, state.settings.autoSpeakReplies, clearPendingAudioFallback]);
+
+  const handleToggleAnnounceTaskCompletions = useCallback(async () => {
+    triggerHaptic('light');
+    const next = !state.settings.announceTaskCompletions;
+    setState((prev) => ({
+      ...prev,
+      settings: { ...prev.settings, announceTaskCompletions: next },
+    }));
+    if (!connected) return;
+    try {
+      const updated = await updateHeySovraSettings(connection, {
+        announceTaskCompletions: next,
+      });
+      setState(updated);
+    } catch {
+      // Yerel seçim korunur.
+    }
+  }, [connection, connected, state.settings.announceTaskCompletions]);
 
   const handleNewConversation = useCallback(async () => {
     if (!connected || busy) return;
@@ -1235,6 +1277,29 @@ export function HeySovraAssistant(props: HeySovraAssistantProps) {
                 </div>
               </div>
             ) : null}
+
+            <div className="hey-sovra-announce-bar">
+              <div className="hey-sovra-wake-meta">
+                <span className="hey-sovra-wake-label">Biten cevapları otomatik söyle</span>
+                <span className="hey-sovra-wake-sub">
+                  {state.settings.announceTaskCompletions
+                    ? 'Ajan işi bitince kısa özet sesli okunur'
+                    : 'Kapalı · yalnız bildirim gelir'}
+                </span>
+              </div>
+              <div className="hey-sovra-wake-actions">
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={state.settings.announceTaskCompletions}
+                  aria-label="Biten cevapları otomatik söyle"
+                  className={`hey-sovra-toggle-pill${state.settings.announceTaskCompletions ? ' is-on' : ''}`}
+                  onClick={() => void handleToggleAnnounceTaskCompletions()}
+                >
+                  {state.settings.announceTaskCompletions ? 'Açık' : 'Kapalı'}
+                </button>
+              </div>
+            </div>
 
             {view === 'history' ? (
               <div className="hey-sovra-history">
