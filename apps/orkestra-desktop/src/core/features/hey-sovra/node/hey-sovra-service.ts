@@ -64,6 +64,7 @@ import {
   type CommandHubPorts,
 } from './command-hub';
 import { HeySovraDeviceActions } from './device-actions';
+import { matchFastPath } from './fast-path-router';
 import {
   buildFallbackTaskCompletionSummary,
   normalizeHydrogenModelId,
@@ -91,7 +92,12 @@ const MAX_TRACKED_TASKS = 20;
 const RECENT_TASK_CONTEXT_WINDOW_MS = 2 * 60 * 60 * 1000;
 const MAX_RECENT_TASKS_FOR_ROUTER = 5;
 const LATEST_REPLY_READ_TIMEOUT_MS = 1_500;
-const ATLAS_CONTEXT_TIMEOUT_MS = 1_500;
+const ROUTER_PREFETCH_CAP_MS = 150;
+const PREFETCH_CACHE_TTL_MS = 60_000;
+const FIRST_STREAMING_TTS_CHUNK_MAX_CHARS = 110;
+const FIRST_STREAMING_TTS_SINGLE_LIMIT_CHARS = 120;
+const NEXT_STREAMING_TTS_CHUNK_MAX_CHARS = 300;
+const SPECULATIVE_SENTENCE_MIN_CHARS = 18;
 const DUPLICATE_ANNOUNCEMENT_WINDOW_MS = 5_000;
 const DEFAULT_REPLY_RETRY_DELAYS_MS: readonly [number, number] = [300, 600];
 const MAX_CONVERSATION_TITLE_CHARS = 48;
@@ -764,6 +770,42 @@ function splitPcm16Base64Chunks(pcm16Base64: string): string[] {
   return chunks;
 }
 
+const TURKISH_ABBREV_END_RE =
+  /(?:^|\s)(?:dr|prof|doç|vb|vs|örn|sn|dk|sa|st|no|sf|yy|m|cm|mm|kg|gr|tl)\.$/iu;
+
+/**
+ * Canlı akan asistan yanıtından ilk tam cümleyi (`. ` / `! ` / `? ` / `… `, en az 18 karakter)
+ * çıkarır; spekülatif paralel Pocket TTS başlatmak için kullanılır.
+ */
+export function extractFirstCompleteSentence(
+  text: string,
+  minChars = SPECULATIVE_SENTENCE_MIN_CHARS,
+  maxChars = FIRST_STREAMING_TTS_CHUNK_MAX_CHARS
+): string | null {
+  const normalized = text.replace(/\s+/g, ' ').trimStart();
+  if (normalized.length < minChars) return null;
+  const searchBound = Math.min(normalized.length, maxChars + 2);
+  const re = /[.!?…]\s/gu;
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(normalized)) !== null) {
+    const endIdx = match.index + 1;
+    if (endIdx > searchBound) return null;
+    if (endIdx < minChars) continue;
+    const candidate = normalized.slice(0, endIdx).trim();
+    if (candidate.length < minChars) continue;
+    if (TURKISH_ABBREV_END_RE.test(candidate)) continue;
+    return candidate;
+  }
+  return null;
+}
+
+type SynthesizedAudioPayload = {
+  bytes: Uint8Array;
+  audioBase64: string;
+  audioMimeType: string;
+  durationMs?: number;
+};
+
 function estimateSpeechDurationMs(replyText: string, durationMs?: number): number {
   if (typeof durationMs === 'number' && Number.isFinite(durationMs) && durationMs > 0) {
     return Math.min(25_000, Math.round(durationMs) + 1_500);
@@ -863,6 +905,13 @@ export class HeySovraService {
   private readonly deviceActions: HeySovraDeviceActions;
   private readonly commandHub: HeySovraCommandHub;
   private runtimeCommandPorts: CommandHubPorts;
+  private cachedAtlasContext: { value: string | null; fetchedAt: number } | null = null;
+  private atlasRefreshInFlight: Promise<string | null> | null = null;
+  private cachedProjects: { value: readonly HeySovraProjectRecord[]; fetchedAt: number } | null =
+    null;
+  private projectsRefreshInFlight: Promise<readonly HeySovraProjectRecord[]> | null = null;
+  private cachedCustomWords: { value: readonly string[]; fetchedAt: number } | null = null;
+  private customWordsRefreshInFlight: Promise<readonly string[]> | null = null;
 
   constructor(private readonly deps: HeySovraServiceDeps) {
     const initialNow = this.now();
@@ -1498,7 +1547,7 @@ export class HeySovraService {
         if (reader) {
           const fresh = await withTimeout(
             reader(item.conversationId),
-            LATEST_REPLY_READ_TIMEOUT_MS,
+            ROUTER_PREFETCH_CAP_MS,
             null
           );
           if (typeof fresh === 'string' && fresh.trim()) {
@@ -1640,6 +1689,106 @@ export class HeySovraService {
       })();
     }
     await this.hydratePromise;
+  }
+
+  private getAtlasContextFast(atlasPort: HydrogenAtlasPort): Promise<string | null> {
+    const now = this.now();
+    const triggerRefresh = (): Promise<string | null> => {
+      if (!this.atlasRefreshInFlight) {
+        const work = atlasPort
+          .getContextSnapshot()
+          .then((snapshot) => {
+            if (!this.disposed && this.settings.atlasAccessEnabled) {
+              this.cachedAtlasContext = { value: snapshot, fetchedAt: this.now() };
+            }
+            return snapshot;
+          })
+          .catch(() => this.cachedAtlasContext?.value ?? null)
+          .finally(() => {
+            if (this.atlasRefreshInFlight === work) {
+              this.atlasRefreshInFlight = null;
+            }
+          });
+        this.atlasRefreshInFlight = work;
+      }
+      return this.atlasRefreshInFlight;
+    };
+
+    if (this.cachedAtlasContext !== null) {
+      if (now - this.cachedAtlasContext.fetchedAt >= PREFETCH_CACHE_TTL_MS) {
+        void triggerRefresh();
+      }
+      return Promise.resolve(this.cachedAtlasContext.value);
+    }
+
+    return withTimeout(triggerRefresh(), ROUTER_PREFETCH_CAP_MS, null);
+  }
+
+  private getProjectsFast(): Promise<readonly HeySovraProjectRecord[]> {
+    const now = this.now();
+    const triggerRefresh = (): Promise<readonly HeySovraProjectRecord[]> => {
+      if (!this.projectsRefreshInFlight) {
+        const work = this.deps
+          .listProjects()
+          .then((list) => {
+            if (!this.disposed) {
+              this.cachedProjects = { value: list, fetchedAt: this.now() };
+            }
+            return list;
+          })
+          .catch(() => this.cachedProjects?.value ?? [])
+          .finally(() => {
+            if (this.projectsRefreshInFlight === work) {
+              this.projectsRefreshInFlight = null;
+            }
+          });
+        this.projectsRefreshInFlight = work;
+      }
+      return this.projectsRefreshInFlight;
+    };
+
+    if (this.cachedProjects !== null) {
+      if (now - this.cachedProjects.fetchedAt >= PREFETCH_CACHE_TTL_MS) {
+        void triggerRefresh();
+      }
+      return Promise.resolve(this.cachedProjects.value);
+    }
+
+    return withTimeout(triggerRefresh(), ROUTER_PREFETCH_CAP_MS, []);
+  }
+
+  private getCustomWordsFast(): Promise<readonly string[]> {
+    if (!this.deps.voice.getCustomWords) return Promise.resolve([]);
+    const now = this.now();
+    const triggerRefresh = (): Promise<readonly string[]> => {
+      if (!this.customWordsRefreshInFlight) {
+        const work = this.deps.voice
+          .getCustomWords!()
+          .then((words) => {
+            if (!this.disposed) {
+              this.cachedCustomWords = { value: words, fetchedAt: this.now() };
+            }
+            return words;
+          })
+          .catch(() => this.cachedCustomWords?.value ?? [])
+          .finally(() => {
+            if (this.customWordsRefreshInFlight === work) {
+              this.customWordsRefreshInFlight = null;
+            }
+          });
+        this.customWordsRefreshInFlight = work;
+      }
+      return this.customWordsRefreshInFlight;
+    };
+
+    if (this.cachedCustomWords !== null) {
+      if (now - this.cachedCustomWords.fetchedAt >= PREFETCH_CACHE_TTL_MS) {
+        void triggerRefresh();
+      }
+      return Promise.resolve(this.cachedCustomWords.value);
+    }
+
+    return withTimeout(triggerRefresh(), ROUTER_PREFETCH_CAP_MS, []);
   }
 
   private async refreshDaemonStatus(): Promise<void> {
@@ -1955,6 +2104,7 @@ export class HeySovraService {
       }
       if (typeof input.atlasAccessEnabled === 'boolean') {
         next.atlasAccessEnabled = input.atlasAccessEnabled;
+        this.cachedAtlasContext = null;
         this.deps.atlas?.invalidateCache?.();
       }
       if (input.dispatchProvider !== undefined) {
@@ -2487,14 +2637,46 @@ export class HeySovraService {
       autoRelisten?: boolean;
       announcement?: boolean;
       announcementText?: string;
+      speculativeFirstChunk?: {
+        text: string;
+        promise: Promise<SynthesizedAudioPayload | null>;
+      };
     } = {}
   ): Promise<void> {
     const cleanText = replyText.trim();
     if (!cleanText || this.disposed) return;
 
     const generation = this.bumpTtsGeneration(channel);
-    const chunks =
-      this.settings.streamingTtsEnabled !== false ? splitSpeechChunks(cleanText) : [cleanText];
+    const streamingEnabled = this.settings.streamingTtsEnabled !== false;
+    const speculative =
+      streamingEnabled &&
+      options.speculativeFirstChunk &&
+      cleanText.startsWith(options.speculativeFirstChunk.text)
+        ? options.speculativeFirstChunk
+        : null;
+
+    let chunks: string[];
+    if (speculative) {
+      const remainder = cleanText.slice(speculative.text.length).trim();
+      chunks = remainder
+        ? [
+            speculative.text,
+            ...splitSpeechChunks(remainder, {
+              singleChunkLimit: NEXT_STREAMING_TTS_CHUNK_MAX_CHARS,
+              firstChunkMax: NEXT_STREAMING_TTS_CHUNK_MAX_CHARS,
+              nextChunkMax: NEXT_STREAMING_TTS_CHUNK_MAX_CHARS,
+            }),
+          ]
+        : [speculative.text];
+    } else if (streamingEnabled) {
+      chunks = splitSpeechChunks(cleanText, {
+        singleChunkLimit: FIRST_STREAMING_TTS_SINGLE_LIMIT_CHARS,
+        firstChunkMax: FIRST_STREAMING_TTS_CHUNK_MAX_CHARS,
+        nextChunkMax: NEXT_STREAMING_TTS_CHUNK_MAX_CHARS,
+      });
+    } else {
+      chunks = [cleanText];
+    }
     if (chunks.length === 0) return;
 
     const resolvedTurnId = options.turnId ?? messageId;
@@ -2505,7 +2687,10 @@ export class HeySovraService {
         return;
       }
       const chunkText = chunks[chunkIndex]!;
-      const synthesized = await this.synthesizeReplyAudio(chunkText);
+      const synthesized =
+        chunkIndex === 0 && speculative
+          ? await speculative.promise
+          : await this.synthesizeReplyAudio(chunkText);
       if (this.disposed || this.channels[channel].ttsGen !== generation) {
         return;
       }
@@ -3619,9 +3804,11 @@ export class HeySovraService {
       resolveWatchdog();
     });
 
-    await this.persistChannelConversations(channel);
-    await this.deps.store.setSettings(this.settings).catch(() => {});
     this.emitState(channel);
+    const prePersistPromise = Promise.all([
+      this.persistChannelConversations(channel).catch(() => {}),
+      this.deps.store.setSettings(this.settings).catch(() => {}),
+    ]);
 
     const raceWithWatchdog = async <T>(
       work: Promise<T>
@@ -3634,6 +3821,15 @@ export class HeySovraService {
     };
 
     try {
+      const pendingTurnId = randomUUID();
+      const wantAudio = input.includeAudio ?? this.autoSpeakFor(channel);
+      const needsInlineAudio = input.includeInlineAudio === true || source === 'wake-mobile';
+      const canSpeculateTts =
+        wantAudio && !needsInlineAudio && this.settings.streamingTtsEnabled !== false;
+      let speculativeFirstChunk:
+        | { text: string; promise: Promise<SynthesizedAudioPayload | null> }
+        | undefined;
+
       const closeMatch = detectHeySovraCloseCommand(text);
       let decision: Awaited<ReturnType<HeySovraServiceDeps['router']['route']>>;
       let projects: readonly HeySovraProjectRecord[] = [];
@@ -3644,71 +3840,153 @@ export class HeySovraService {
           reply: closeMatch.reply,
         };
       } else {
-        const atlasPort = this.settings.atlasAccessEnabled ? this.deps.atlas : undefined;
-        const [loadedProjects, recentTasks, atlasContext, customWords, preparedAttachments] =
-          await Promise.all([
-            this.deps.listProjects().catch(() => []),
-            this.collectRecentTasksForRouter(channel, conv.id, input.targetConversationId).catch(
-              () => []
-            ),
-            atlasPort
-              ? withTimeout(atlasPort.getContextSnapshot(), ATLAS_CONTEXT_TIMEOUT_MS, null)
-              : Promise.resolve(null),
-            this.deps.voice.getCustomWords?.().catch(() => []) ?? Promise.resolve([]),
-            this.deviceActions.prepareAttachmentsContext(input.attachments).catch(() => ({
-              textBlocks: [],
-              images: [],
-            })),
-          ]);
-        projects = loadedProjects;
-        this.syncDaemonHotwords(projects, customWords);
+        const fastMatch = matchFastPath({
+          userText: text,
+          channel,
+          hasAttachments: Boolean(input.attachments?.length),
+          targetConversationId: input.targetConversationId,
+          pendingPermissionsCount: this.pendingPermissions.size,
+          now: () => this.now(),
+        });
 
-        if (watchdogFired || turnAbort.signal.aborted || ch.turnSeq !== turnToken || this.disposed) {
-          return this.buildWatchdogTimeoutResult(channel, source);
-        }
-
-        const pendingPermissionsSnapshot = this.listPendingPermissions();
-        const routeRace = await raceWithWatchdog(
-          this.deps.router.route({
-            userText: text,
-            history: historyBefore,
-            projects,
-            ...(recentTasks.length > 0 ? { recentTasks } : {}),
-            ...(atlasContext ? { atlasContext } : {}),
-            ...(atlasPort ? { atlas: atlasPort } : {}),
-            actionPort: {
-              execute: (call, ctx) =>
-                this.commandHub.executeAction(call, {
-                  channel: ctx.channel,
-                  userText: ctx.userText,
-                  projects: ctx.projects,
-                }),
-            },
+        if (fastMatch?.kind === 'instant_reply') {
+          decision = {
+            intent: 'chat',
+            reply: fastMatch.reply,
+          };
+        } else if (fastMatch?.kind === 'permission_decision') {
+          const permResult = await this.resolveLatestPendingPermissionInternal({
             channel,
-            ...(preparedAttachments.textBlocks.length > 0
-              ? { attachmentTextBlocks: preparedAttachments.textBlocks }
+            approved: fastMatch.approved,
+          });
+          decision = {
+            intent: 'chat',
+            reply: permResult.summary,
+          };
+        } else if (fastMatch?.kind === 'action_call') {
+          const cachedProjects = this.cachedProjects?.value ?? [];
+          const execRace = await raceWithWatchdog(
+            this.commandHub.executeAction(fastMatch.actionCall, {
+              channel,
+              userText: text,
+              projects: cachedProjects,
+            })
+          );
+          if (
+            execRace.timedOut ||
+            watchdogFired ||
+            turnAbort.signal.aborted ||
+            ch.turnSeq !== turnToken ||
+            this.disposed
+          ) {
+            return this.buildWatchdogTimeoutResult(channel, source);
+          }
+          const execRes = execRace.value;
+          decision = {
+            intent: execRes.dispatchedTask ? 'dispatch_project_task' : 'chat',
+            reply: execRes.summary,
+            ...(execRes.clientAction ? { clientAction: execRes.clientAction } : {}),
+            ...(execRes.dispatchedTask ? { dispatchedTask: execRes.dispatchedTask } : {}),
+            ...(execRes.pendingConfirmation
+              ? { pendingConfirmation: execRes.pendingConfirmation }
               : {}),
-            ...(preparedAttachments.images.length > 0
-              ? { imageAttachments: preparedAttachments.images }
-              : {}),
-            ...(pendingPermissionsSnapshot.length > 0
-              ? { pendingPermissions: pendingPermissionsSnapshot }
-              : {}),
-            modelId: this.settings.modelId,
-            scope: channel,
-            signal: turnAbort.signal,
-          })
-        );
-        if (
-          routeRace.timedOut ||
-          watchdogFired ||
-          turnAbort.signal.aborted ||
-          ch.turnSeq !== turnToken ||
-          this.disposed
-        ) {
-          return this.buildWatchdogTimeoutResult(channel, source);
+          };
+        } else {
+          const atlasPort = this.settings.atlasAccessEnabled ? this.deps.atlas : undefined;
+          const [loadedProjects, recentTasks, atlasContext, customWords, preparedAttachments] =
+            await Promise.all([
+              this.getProjectsFast(),
+              this.collectRecentTasksForRouter(channel, conv.id, input.targetConversationId).catch(
+                () => []
+              ),
+              atlasPort ? this.getAtlasContextFast(atlasPort) : Promise.resolve(null),
+              this.getCustomWordsFast(),
+              this.deviceActions.prepareAttachmentsContext(input.attachments).catch(() => ({
+                textBlocks: [],
+                images: [],
+              })),
+            ]);
+          projects = loadedProjects;
+          this.syncDaemonHotwords(projects, customWords);
+
+          if (
+            watchdogFired ||
+            turnAbort.signal.aborted ||
+            ch.turnSeq !== turnToken ||
+            this.disposed
+          ) {
+            return this.buildWatchdogTimeoutResult(channel, source);
+          }
+
+          const pendingPermissionsSnapshot = this.listPendingPermissions();
+          const routeRace = await raceWithWatchdog(
+            this.deps.router.route({
+              userText: text,
+              history: historyBefore,
+              projects,
+              ...(recentTasks.length > 0 ? { recentTasks } : {}),
+              ...(atlasContext ? { atlasContext } : {}),
+              ...(atlasPort ? { atlas: atlasPort } : {}),
+              actionPort: {
+                execute: (call, ctx) =>
+                  this.commandHub.executeAction(call, {
+                    channel: ctx.channel,
+                    userText: ctx.userText,
+                    projects: ctx.projects,
+                  }),
+              },
+              channel,
+              ...(preparedAttachments.textBlocks.length > 0
+                ? { attachmentTextBlocks: preparedAttachments.textBlocks }
+                : {}),
+              ...(preparedAttachments.images.length > 0
+                ? { imageAttachments: preparedAttachments.images }
+                : {}),
+              ...(pendingPermissionsSnapshot.length > 0
+                ? { pendingPermissions: pendingPermissionsSnapshot }
+                : {}),
+              modelId: this.settings.modelId,
+              scope: channel,
+              signal: turnAbort.signal,
+              onReplyDelta: ({ replyText: streamedText }) => {
+                if (
+                  watchdogFired ||
+                  turnAbort.signal.aborted ||
+                  ch.turnSeq !== turnToken ||
+                  this.disposed
+                ) {
+                  return;
+                }
+                this.eventHost.emit(undefined, {
+                  type: 'reply-delta',
+                  channel,
+                  turnId: pendingTurnId,
+                  text: streamedText,
+                  ...(this.desktopOverlayActive(channel) ? { overlayActive: true } : {}),
+                });
+                if (canSpeculateTts && !speculativeFirstChunk) {
+                  const firstSentence = extractFirstCompleteSentence(streamedText);
+                  if (firstSentence) {
+                    speculativeFirstChunk = {
+                      text: firstSentence,
+                      promise: this.synthesizeReplyAudio(firstSentence),
+                    };
+                  }
+                }
+              },
+            })
+          );
+          if (
+            routeRace.timedOut ||
+            watchdogFired ||
+            turnAbort.signal.aborted ||
+            ch.turnSeq !== turnToken ||
+            this.disposed
+          ) {
+            return this.buildWatchdogTimeoutResult(channel, source);
+          }
+          decision = routeRace.value;
         }
-        decision = routeRace.value;
       }
 
       let dispatchedTask: HeySovraDispatchedTask | undefined = decision.dispatchedTask;
@@ -3816,6 +4094,7 @@ export class HeySovraService {
             replyText = `${decision.newProjectName} projesini oluştururken sorun yaşadım: ${createdRes.error}`;
           } else {
             const targetProject = createdRes.project;
+            this.cachedProjects = null;
             this.syncDaemonHotwords([...projects, targetProject]);
             if (decision.agentPrompt?.trim()) {
               const provider =
@@ -4006,8 +4285,6 @@ export class HeySovraService {
       }
 
       const sessionEnded = finalIntent === 'end_conversation';
-      const wantAudio = input.includeAudio ?? this.autoSpeakFor(channel);
-      const needsInlineAudio = input.includeInlineAudio === true || source === 'wake-mobile';
       let audioBase64: string | undefined;
       let audioMimeType: string | undefined;
 
@@ -4027,7 +4304,7 @@ export class HeySovraService {
 
       const assistantTimestamp = this.now();
       const persistedAssistantMessage: HeySovraMessage = {
-        id: randomUUID(),
+        id: pendingTurnId,
         role: 'assistant',
         text: replyText,
         createdAt: assistantTimestamp,
@@ -4049,6 +4326,7 @@ export class HeySovraService {
       ch.busy = false;
       this.setListeningState(channel, this.idleStateFor(channel));
       this.clearBusyWatchdog(channel);
+      await prePersistPromise;
       await this.persistChannelConversations(channel);
 
       const liveAssistantMessage: HeySovraMessage = {
@@ -4087,6 +4365,7 @@ export class HeySovraService {
           turnId,
           sessionEnded,
           autoRelisten,
+          ...(speculativeFirstChunk ? { speculativeFirstChunk } : {}),
         });
       }
 
@@ -4118,6 +4397,7 @@ export class HeySovraService {
       };
       conv.messages = [...conv.messages, fallbackMessage].slice(-MAX_STORED_MESSAGES);
       conv.updatedAt = fallbackTimestamp;
+      await prePersistPromise;
       await this.persistChannelConversations(channel);
 
       const state = this.buildState(channel);

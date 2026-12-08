@@ -10,6 +10,7 @@ import {
   X,
 } from 'lucide-react';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { getVoiceClient } from '@core/features/voice/api/browser/client';
 import {
   buildDefaultPromptForAttachments,
   formatAttachmentChip,
@@ -22,6 +23,7 @@ import {
   HeySovraVoiceRecorder,
   TARGET_SAMPLE_RATE,
   type CapturedVoiceClip,
+  type StreamingDictationClient,
 } from './hey-sovra-voice';
 import { getHeySovraClient } from './heySovra-client';
 import {
@@ -54,7 +56,26 @@ export type HeySovraOverlayAppProps = {
   hostBridge?: HeySovraOverlayHostBridge;
   audioPlayer?: HeySovraAudioPlayer;
   voiceRecorder?: HeySovraVoiceRecorder;
+  streamingDictationClient?: StreamingDictationClient | null;
 };
+
+async function resolveOptionalStreamingDictationClient(): Promise<StreamingDictationClient | null> {
+  try {
+    const client = await getVoiceClient();
+    if (
+      client &&
+      typeof client.startDictationStream === 'function' &&
+      typeof client.pushDictationChunk === 'function' &&
+      typeof client.finishDictationStream === 'function' &&
+      typeof client.cancelDictationStream === 'function'
+    ) {
+      return client;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
 
 const DESKTOP_CHANNEL = 'desktop' as const;
 const MAX_VISIBLE_MESSAGES = 12;
@@ -217,6 +238,7 @@ export function HeySovraOverlayApp({
   hostBridge,
   audioPlayer: injectedPlayer,
   voiceRecorder: injectedRecorder,
+  streamingDictationClient: injectedStreamingClient,
 }: HeySovraOverlayAppProps) {
   const bridge = hostBridge ?? resolveDefaultHostBridge();
   const bridgeRef = useRef(bridge);
@@ -228,6 +250,9 @@ export function HeySovraOverlayApp({
   const [isRecording, setIsRecording] = useState(false);
   const [audioLevel, setAudioLevel] = useState(0);
   const [interimTranscript, setInterimTranscript] = useState('');
+  const [streamingReply, setStreamingReply] = useState<{ turnId: string; text: string } | null>(
+    null
+  );
   const [playingMessageId, setPlayingMessageId] = useState<string | null>(null);
   const [localError, setLocalError] = useState<string | null>(null);
   const [dismissedBackendError, setDismissedBackendError] = useState<string | null>(null);
@@ -325,6 +350,7 @@ export function HeySovraOverlayApp({
     recordingSessionRef.current += 1;
     partialInFlightRef.current = false;
     setInterimTranscript('');
+    setStreamingReply(null);
     setVisible(false);
     syncIgnoreMouse(true);
     playerRef.current?.stop();
@@ -491,6 +517,7 @@ export function HeySovraOverlayApp({
       recordingSessionRef.current += 1;
       partialInFlightRef.current = false;
       setInterimTranscript('');
+      setStreamingReply(null);
       setIsRecording(false);
       setAudioLevel(0);
       setLocalError(null);
@@ -499,9 +526,83 @@ export function HeySovraOverlayApp({
       clearAutoRelisten();
       pendingAutoCloseRef.current = false;
       userTypingRef.current = false;
-      setState((prev) => ({ ...prev, busy: true, listeningState: 'thinking' }));
 
       const attachedItems = attachmentsRef.current;
+      const liveText = clip.liveTranscript?.trim() ?? '';
+
+      if (liveText) {
+        const optimisticId = `overlay-voice-${Date.now()}`;
+        const optimisticMessage: HeySovraMessage = {
+          id: optimisticId,
+          role: 'user',
+          text: liveText,
+          createdAt: Date.now(),
+          source: 'desktop',
+        };
+        setState((prev) => ({
+          ...prev,
+          busy: true,
+          listeningState: 'thinking',
+          messages: [...prev.messages, optimisticMessage],
+        }));
+
+        try {
+          const client = await getHeySovraClient();
+          const result = await client.sendMessage({
+            text: liveText,
+            source: 'desktop',
+            includeAudio: stateRef.current.autoSpeakReplies,
+            ...(attachedItems.length > 0 ? { attachments: attachedItems } : {}),
+          });
+          setStreamingReply(null);
+          setState((prev) => mergeIncomingState(prev, result.state));
+          if (attachedItems.length > 0) {
+            setAttachments([]);
+          }
+          const wantsAutoRelisten =
+            result.autoRelisten === true &&
+            result.state.autoRelistenOnClarify !== false &&
+            !isSessionEndedReply(result);
+          if (wantsAutoRelisten) {
+            pendingAutoRelistenRef.current = true;
+            userTypingRef.current = false;
+          }
+          if (result.message?.audioBase64) {
+            playReplyAudio(
+              result.message.id,
+              result.message.audioBase64,
+              result.message.audioMimeType,
+              {
+                turnId: result.message.turnId,
+                chunkIndex: 0,
+                chunkCount: 1,
+                isFinalChunk: true,
+                autoRelisten: wantsAutoRelisten,
+              }
+            );
+          } else if (wantsAutoRelisten && !result.state.autoSpeakReplies) {
+            scheduleAutoRelistenRef.current();
+          }
+          if (isSessionEndedReply(result)) {
+            clearAutoRelisten();
+            scheduleFarewellClose(Boolean(result.message?.audioBase64));
+          }
+        } catch (error) {
+          setStreamingReply(null);
+          setState((prev) => ({
+            ...prev,
+            busy: false,
+            listeningState: 'idle',
+            messages: prev.messages.filter((m) => m.id !== optimisticId),
+          }));
+          setLocalError(
+            error instanceof Error ? error.message : 'Sesli komut işlenirken bir sorun oluştu.'
+          );
+        }
+        return;
+      }
+
+      setState((prev) => ({ ...prev, busy: true, listeningState: 'thinking' }));
 
       try {
         const client = await getHeySovraClient();
@@ -513,6 +614,7 @@ export function HeySovraOverlayApp({
           includeAudio: stateRef.current.autoSpeakReplies,
           ...(attachedItems.length > 0 ? { attachments: attachedItems } : {}),
         });
+        setStreamingReply(null);
 
         const emptyTranscript = !result.transcript?.trim();
         const nextState: HeySovraState =
@@ -560,6 +662,7 @@ export function HeySovraOverlayApp({
           scheduleFarewellClose(Boolean(audioBase64));
         }
       } catch (error) {
+        setStreamingReply(null);
         setState((prev) => ({ ...prev, busy: false, listeningState: 'idle' }));
         setLocalError(
           error instanceof Error ? error.message : 'Sesli komut işlenirken bir sorun oluştu.'
@@ -599,8 +702,23 @@ export function HeySovraOverlayApp({
       cancelBackendListen();
     };
 
+    const streamingClient =
+      injectedStreamingClient !== undefined
+        ? injectedStreamingClient
+        : await resolveOptionalStreamingDictationClient();
+
+    if (recordingSessionRef.current !== sessionId || !mountedRef.current) {
+      return;
+    }
+
     const started = await recorderRef.current?.start({
+      streamingClient,
       onLevel: (level) => setAudioLevel(level),
+      onLiveTranscript: (liveText) => {
+        if (mountedRef.current && recordingSessionRef.current === sessionId && liveText.trim()) {
+          setInterimTranscript(liveText.trim());
+        }
+      },
       onPartialPcm: (pcmBase64) => {
         if (partialInFlightRef.current || recordingSessionRef.current !== sessionId) return;
         partialInFlightRef.current = true;
@@ -660,7 +778,13 @@ export function HeySovraOverlayApp({
       setAudioLevel(0);
       notifyCancelOnce();
     }
-  }, [cancelBackendListen, clearAutoCloseTimer, clearAutoRelisten, handleVoiceClipComplete]);
+  }, [
+    cancelBackendListen,
+    clearAutoCloseTimer,
+    clearAutoRelisten,
+    handleVoiceClipComplete,
+    injectedStreamingClient,
+  ]);
 
   const scheduleAutoRelisten = useCallback(() => {
     if (autoRelistenTimerRef.current) {
@@ -836,6 +960,16 @@ export function HeySovraOverlayApp({
             if (event.channel && event.channel !== DESKTOP_CHANNEL) return;
             if (disposed) return;
 
+            if (event.type === 'reply-delta') {
+              if (typeof event.text === 'string' && event.text.trim()) {
+                setStreamingReply({
+                  turnId: event.turnId ?? 'live',
+                  text: event.text,
+                });
+              }
+              return;
+            }
+
             if (event.type === 'audio') {
               const isAnnouncement = event.announcement === true;
               const resolvedMessageId =
@@ -895,16 +1029,23 @@ export function HeySovraOverlayApp({
                   });
                 }
               } else if (event.state) {
-                setState((prev) => mergeIncomingState(prev, event.state));
+                const nextAudioState = event.state;
+                setState((prev) => mergeIncomingState(prev, nextAudioState));
               }
               return;
             }
 
             if (event.state) {
-              setState((prev) => mergeIncomingState(prev, event.state));
+              const incomingState = event.state;
+              setState((prev) => mergeIncomingState(prev, incomingState));
+            }
+
+            if (event.type === 'reply' || event.type === 'task-dispatched') {
+              setStreamingReply(null);
             }
 
             if (event.type === 'wake') {
+              setStreamingReply(null);
               clearAutoCloseTimer();
               clearAutoRelisten();
               pendingAutoCloseRef.current = false;
@@ -1050,6 +1191,7 @@ export function HeySovraOverlayApp({
       userTypingRef.current = false;
       setLocalError(null);
       setDismissedBackendError(null);
+      setStreamingReply(null);
       setDraft('');
       if (attachedItems.length > 0) {
         setAttachments([]);
@@ -1079,6 +1221,7 @@ export function HeySovraOverlayApp({
           includeAudio: stateRef.current.autoSpeakReplies,
           ...(attachedItems.length > 0 ? { attachments: attachedItems } : {}),
         });
+        setStreamingReply(null);
         setState((prev) => mergeIncomingState(prev, result.state));
         if (result.message?.audioBase64) {
           playReplyAudio(
@@ -1092,6 +1235,7 @@ export function HeySovraOverlayApp({
           scheduleFarewellClose(Boolean(result.message?.audioBase64));
         }
       } catch (error) {
+        setStreamingReply(null);
         setState((prev) => ({
           ...prev,
           busy: false,
@@ -1225,7 +1369,7 @@ export function HeySovraOverlayApp({
     const el = listRef.current;
     if (!el) return;
     el.scrollTop = el.scrollHeight;
-  }, [state.messages.length, state.busy, state.listeningState, isRecording]);
+  }, [state.messages.length, state.busy, state.listeningState, isRecording, streamingReply?.text]);
 
   // Textarea yüksekliğini içeriğe göre ayarla.
   useEffect(() => {
@@ -1363,7 +1507,7 @@ export function HeySovraOverlayApp({
         </header>
 
         <div ref={listRef} className="hey-sovra-overlay-messages">
-          {visibleMessages.length === 0 ? (
+          {visibleMessages.length === 0 && !streamingReply?.text ? (
             <div className="hey-sovra-overlay-empty">
               {isListening ? (
                 <>
@@ -1385,65 +1529,79 @@ export function HeySovraOverlayApp({
               )}
             </div>
           ) : (
-            visibleMessages.map((message) => (
-              <div
-                key={message.id}
-                data-role={message.role}
-                className="hey-sovra-overlay-row"
-              >
-                <div className="hey-sovra-overlay-bubble">{message.text}</div>
+            <>
+              {visibleMessages.map((message) => (
+                <div
+                  key={message.id}
+                  data-role={message.role}
+                  className="hey-sovra-overlay-row"
+                >
+                  <div className="hey-sovra-overlay-bubble">{message.text}</div>
 
-                {message.role === 'assistant' && message.dispatchedTask ? (
-                  <div
-                    data-testid="hey-sovra-overlay-task-card"
-                    className="hey-sovra-overlay-task-card"
-                  >
-                    <div className="hey-sovra-overlay-task-meta">
-                      <span className="hey-sovra-overlay-task-project">
-                        {message.dispatchedTask.projectName}
-                      </span>
-                      <span className="hey-sovra-overlay-task-title">
-                        {message.dispatchedTask.taskTitle}
-                      </span>
+                  {message.role === 'assistant' && message.dispatchedTask ? (
+                    <div
+                      data-testid="hey-sovra-overlay-task-card"
+                      className="hey-sovra-overlay-task-card"
+                    >
+                      <div className="hey-sovra-overlay-task-meta">
+                        <span className="hey-sovra-overlay-task-project">
+                          {message.dispatchedTask.projectName}
+                        </span>
+                        <span className="hey-sovra-overlay-task-title">
+                          {message.dispatchedTask.taskTitle}
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        className="hey-sovra-overlay-task-open"
+                        onClick={() => handleOpenTask(message.dispatchedTask!)}
+                      >
+                        <span>Sohbete Git</span>
+                        <ArrowRight className="size-3" />
+                      </button>
                     </div>
+                  ) : null}
+
+                  {message.role === 'assistant' && message.audioBase64 ? (
                     <button
                       type="button"
-                      className="hey-sovra-overlay-task-open"
-                      onClick={() => handleOpenTask(message.dispatchedTask!)}
+                      className="hey-sovra-overlay-audio-btn"
+                      onClick={() => {
+                        if (playingMessageId === message.id) {
+                          playerRef.current?.stop();
+                        } else {
+                          replayMessageAudio(message);
+                        }
+                      }}
                     >
-                      <span>Sohbete Git</span>
-                      <ArrowRight className="size-3" />
+                      {playingMessageId === message.id ? (
+                        <>
+                          <VolumeX className="size-3.5" />
+                          <span>Sustur</span>
+                        </>
+                      ) : (
+                        <>
+                          <Volume2 className="size-3.5" />
+                          <span>Dinle</span>
+                        </>
+                      )}
                     </button>
+                  ) : null}
+                </div>
+              ))}
+              {streamingReply?.text ? (
+                <div
+                  data-role="assistant"
+                  data-testid="hey-sovra-overlay-streaming-reply"
+                  className="hey-sovra-overlay-row"
+                >
+                  <div className="hey-sovra-overlay-bubble hey-sovra-overlay-bubble-streaming">
+                    {streamingReply.text}
+                    <span className="hey-sovra-overlay-stream-caret" aria-hidden="true" />
                   </div>
-                ) : null}
-
-                {message.role === 'assistant' && message.audioBase64 ? (
-                  <button
-                    type="button"
-                    className="hey-sovra-overlay-audio-btn"
-                    onClick={() => {
-                      if (playingMessageId === message.id) {
-                        playerRef.current?.stop();
-                      } else {
-                        replayMessageAudio(message);
-                      }
-                    }}
-                  >
-                    {playingMessageId === message.id ? (
-                      <>
-                        <VolumeX className="size-3.5" />
-                        <span>Sustur</span>
-                      </>
-                    ) : (
-                      <>
-                        <Volume2 className="size-3.5" />
-                        <span>Dinle</span>
-                      </>
-                    )}
-                  </button>
-                ) : null}
-              </div>
-            ))
+                </div>
+              ) : null}
+            </>
           )}
         </div>
 

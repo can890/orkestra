@@ -60,6 +60,9 @@ public final class HeySovraOverlayState {
     private Phase phase = Phase.IDLE;
     private String errorMessage = "";
     private String hostName = "";
+    private String livePartialTranscript = "";
+    private String streamingReplyTurnId = "";
+    private String streamingReplyText = "";
     private boolean visible = false;
     private float audioLevel = 0f;
 
@@ -119,7 +122,44 @@ public final class HeySovraOverlayState {
         this.errorMessage = errorMessage == null ? "" : errorMessage.trim();
         if (this.phase != Phase.LISTENING) {
             this.audioLevel = 0f;
+            this.livePartialTranscript = "";
         }
+        if (this.phase == Phase.ERROR) {
+            this.streamingReplyTurnId = "";
+            this.streamingReplyText = "";
+        }
+    }
+
+    public synchronized String getLivePartialTranscript() {
+        return livePartialTranscript;
+    }
+
+    public synchronized void setLivePartialTranscript(String partial) {
+        this.livePartialTranscript = partial == null ? "" : partial.trim();
+    }
+
+    public synchronized String getStreamingReplyTurnId() {
+        return streamingReplyTurnId;
+    }
+
+    public synchronized String getStreamingReplyText() {
+        return streamingReplyText;
+    }
+
+    public synchronized boolean hasStreamingReply() {
+        return !streamingReplyText.isEmpty();
+    }
+
+    public synchronized void setStreamingReplyDelta(String turnId, String text) {
+        String cleanText = text == null ? "" : text.trim();
+        if (cleanText.isEmpty()) return;
+        this.streamingReplyTurnId = turnId == null ? "" : turnId.trim();
+        this.streamingReplyText = cleanText;
+    }
+
+    public synchronized void clearStreamingReply() {
+        this.streamingReplyTurnId = "";
+        this.streamingReplyText = "";
     }
 
     public synchronized void clear() {
@@ -128,6 +168,9 @@ public final class HeySovraOverlayState {
         pendingConfirmation = null;
         pendingPermissions.clear();
         errorMessage = "";
+        livePartialTranscript = "";
+        streamingReplyTurnId = "";
+        streamingReplyText = "";
         phase = Phase.IDLE;
         audioLevel = 0f;
     }
@@ -190,6 +233,9 @@ public final class HeySovraOverlayState {
 
     public synchronized void appendUserMessage(String text) {
         String clean = text == null ? "" : text.trim();
+        livePartialTranscript = "";
+        streamingReplyTurnId = "";
+        streamingReplyText = "";
         if (clean.isEmpty()) return;
         if (!messages.isEmpty()) {
             MessageItem last = messages.get(messages.size() - 1);
@@ -206,6 +252,8 @@ public final class HeySovraOverlayState {
             String conversationId,
             String projectName,
             String taskTitle) {
+        streamingReplyTurnId = "";
+        streamingReplyText = "";
         String clean = text == null ? "" : text.trim();
         String cleanConv = conversationId == null ? "" : conversationId.trim();
         if (clean.isEmpty() && cleanConv.isEmpty()) return;

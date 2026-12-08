@@ -61,6 +61,7 @@ export type HeySovraPanelProps = {
   isRecording: boolean;
   audioLevel: number;
   interimTranscript?: string;
+  streamingReplyText?: string;
   playingMessageId: string | null;
   localError: string | null;
   dockPosition: HeySovraDockPosition;
@@ -277,6 +278,7 @@ export function HeySovraPanel({
   isRecording,
   audioLevel,
   interimTranscript = '',
+  streamingReplyText = '',
   playingMessageId,
   localError,
   dockPosition,
@@ -363,7 +365,7 @@ export function HeySovraPanel({
     const container = listRef.current;
     if (!container) return;
     container.scrollTop = container.scrollHeight;
-  }, [state.messages.length, isThinking, isListening, historyOpen]);
+  }, [state.messages.length, isThinking, isListening, historyOpen, streamingReplyText]);
 
   useEffect(() => {
     const el = textareaRef.current;
@@ -953,7 +955,7 @@ export function HeySovraPanel({
           ref={listRef}
           className="flex min-h-0 flex-1 flex-col gap-2.5 overflow-y-auto px-3.5 py-3"
         >
-        {state.messages.length === 0 ? (
+        {state.messages.length === 0 && !streamingReplyText ? (
           <div className="my-auto flex flex-col items-center px-2 py-4 text-center">
             <HeySovraMiniGlyph active={isListening} audioLevel={audioLevel} size="md" />
             <p className="mt-3 text-[13px] font-medium text-foreground">
@@ -1053,6 +1055,23 @@ export function HeySovraPanel({
           })
         )}
 
+        {streamingReplyText && (
+          <div className="flex flex-col items-start">
+            <div
+              data-testid="hey-sovra-panel-streaming-reply"
+              className="max-w-[88%] rounded-[18px] rounded-bl-[6px] border border-border/65 bg-muted/65 px-3 py-2 text-[12.5px] leading-relaxed whitespace-pre-wrap text-foreground"
+            >
+              <p>
+                {streamingReplyText}
+                <span
+                  aria-hidden="true"
+                  className="ml-1 inline-block h-3 w-1.5 animate-pulse rounded-xs bg-sky-400/80 align-middle"
+                />
+              </p>
+            </div>
+          </div>
+        )}
+
         {isListening && (
           <div
             data-testid="hey-sovra-listening-banner"
@@ -1075,7 +1094,7 @@ export function HeySovraPanel({
             </span>
             <span
               data-testid="hey-sovra-panel-interim-transcript"
-              className="truncate"
+              className="line-clamp-3 break-words"
             >
               {interimTranscript
                 ? interimTranscript
@@ -1086,7 +1105,7 @@ export function HeySovraPanel({
           </div>
         )}
 
-        {isThinking && !isListening && (
+        {isThinking && !isListening && !streamingReplyText && (
           <div className="flex items-center gap-2 self-start rounded-2xl border border-border/65 bg-muted/60 px-3 py-1.5 text-[11.5px] text-muted-foreground">
             <span aria-hidden="true" className="flex items-center gap-1">
               {[0, 1, 2].map((dot) => (

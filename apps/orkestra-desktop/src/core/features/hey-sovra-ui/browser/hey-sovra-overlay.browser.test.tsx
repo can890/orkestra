@@ -1001,4 +1001,126 @@ describe('HeySovraOverlayApp', () => {
       ).toContain('Orkestra testlerini çalıştır');
     });
   });
+
+  it('canlı diktede onLiveTranscript gösterir, liveTranscript ile processVoiceClip atlayıp doğrudan sendMessage çağırır ve reply-delta akışını balon olarak çizer', async () => {
+    const captured: { current: VoiceRecorderOptions | null } = { current: null };
+    let recordingActive = false;
+    const fakeRecorder = {
+      get isRecording() {
+        return recordingActive;
+      },
+      start: vi.fn(async (options: VoiceRecorderOptions) => {
+        captured.current = options;
+        recordingActive = true;
+        return true;
+      }),
+      stop: vi.fn(),
+      cancel: vi.fn(() => {
+        recordingActive = false;
+      }),
+    } as unknown as HeySovraVoiceRecorder;
+    const bridge: HeySovraOverlayHostBridge = {
+      hide: vi.fn(),
+      focus: vi.fn(),
+      openMainWindow: vi.fn(),
+      openTask: vi.fn(),
+    };
+
+    const screen = await render(
+      <HeySovraOverlayApp
+        defaultVisible
+        hostBridge={bridge}
+        voiceRecorder={fakeRecorder}
+        streamingDictationClient={null}
+      />
+    );
+
+    await vi.waitFor(() => {
+      expect(eventListeners.length).toBe(1);
+    });
+
+    await screen.getByTestId('hey-sovra-overlay-mic').click();
+    await vi.waitFor(() => {
+      expect(captured.current).not.toBeNull();
+    });
+
+    captured.current?.onLiveTranscript?.('Huawei ne durumda');
+    await vi.waitFor(() => {
+      expect(
+        screen.container.querySelector('[data-testid="hey-sovra-overlay-interim-transcript"]')
+          ?.textContent
+      ).toContain('Huawei ne durumda');
+    });
+
+    recordingActive = false;
+    captured.current?.onComplete({
+      pcm16Base64: '',
+      sampleRate: 16_000,
+      durationMs: 900,
+      hadSpeech: true,
+      reason: 'silence',
+      liveTranscript: 'Huawei ne durumda',
+    });
+
+    await vi.waitFor(() => {
+      expect(sendMessageSpy).toHaveBeenCalledWith({
+        text: 'Huawei ne durumda',
+        source: 'desktop',
+        includeAudio: true,
+      });
+      expect(processVoiceClipSpy).not.toHaveBeenCalled();
+    });
+
+    // reply-delta olayı canlı akan asistan balonunu gösterir, final reply gelince temizler
+    eventListeners[0]?.({
+      type: 'reply-delta',
+      channel: 'desktop',
+      turnId: 'turn-live-1',
+      text: 'Huawei sunucusu ayakta, ',
+      overlayActive: true,
+    });
+
+    await vi.waitFor(() => {
+      expect(
+        screen.container.querySelector('[data-testid="hey-sovra-overlay-streaming-reply"]')
+          ?.textContent
+      ).toContain('Huawei sunucusu ayakta,');
+    });
+
+    eventListeners[0]?.({
+      type: 'reply',
+      channel: 'desktop',
+      turnId: 'turn-live-1',
+      overlayActive: true,
+      message: {
+        id: 'turn-live-1',
+        role: 'assistant',
+        text: 'Huawei sunucusu ayakta, tüm servisler sağlıklı.',
+        createdAt: Date.now(),
+        source: 'desktop',
+        intent: 'chat',
+      },
+      state: {
+        ...currentState,
+        messages: [
+          ...currentState.messages,
+          {
+            id: 'turn-live-1',
+            role: 'assistant',
+            text: 'Huawei sunucusu ayakta, tüm servisler sağlıklı.',
+            createdAt: Date.now(),
+            source: 'desktop',
+            intent: 'chat',
+          },
+        ],
+      },
+    });
+
+    await vi.waitFor(() => {
+      expect(
+        screen.container.querySelector('[data-testid="hey-sovra-overlay-streaming-reply"]')
+      ).toBeNull();
+      expect(screen.container.textContent).toContain('tüm servisler sağlıklı.');
+    });
+  });
 });

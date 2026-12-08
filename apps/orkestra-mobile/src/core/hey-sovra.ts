@@ -168,12 +168,14 @@ export type HeySovraVoiceClipResult = {
 };
 
 export type HeySovraEvent = {
-  type: 'state' | 'wake' | 'reply' | 'task-dispatched' | 'audio';
+  type: 'state' | 'wake' | 'reply' | 'reply-delta' | 'task-dispatched' | 'audio';
   channel?: HeySovraChannel;
   state?: HeySovraState;
   message?: HeySovraMessage | null;
   messageId?: string;
   turnId?: string;
+  text?: string;
+  overlayActive?: boolean;
   durationMs?: number;
   chunkIndex?: number;
   chunkCount?: number;
@@ -196,8 +198,10 @@ export type HeySovraNativeInAppStartResult = {
 };
 
 export type HeySovraNativeInAppEvent =
-  | { type: 'inapp-started' }
+  | { type: 'inapp-started'; mode?: string }
   | { type: 'inapp-level'; level: number }
+  | { type: 'inapp-partial'; text: string }
+  | { type: 'inapp-final'; text: string }
   | { type: 'inapp-captured'; pcm16Base64: string; sampleRate: number; durationMs: number }
   | { type: 'inapp-empty'; message: string }
   | { type: 'inapp-cancelled' }
@@ -602,6 +606,7 @@ export function normalizeHeySovraEvent(raw: unknown): HeySovraEvent | null {
     type !== 'state' &&
     type !== 'wake' &&
     type !== 'reply' &&
+    type !== 'reply-delta' &&
     type !== 'task-dispatched' &&
     type !== 'audio'
   ) {
@@ -618,6 +623,8 @@ export function normalizeHeySovraEvent(raw: unknown): HeySovraEvent | null {
   const message = raw['message'] ? normalizeHeySovraMessage(raw['message']) : undefined;
   const messageId = asString(raw['messageId']) || message?.id || '';
   const turnId = asString(raw['turnId']).trim();
+  const text = asString(raw['text']);
+  const overlayActive = typeof raw['overlayActive'] === 'boolean' ? raw['overlayActive'] : undefined;
   const durationMs =
     typeof raw['durationMs'] === 'number' && Number.isFinite(raw['durationMs']) && raw['durationMs'] >= 0
       ? raw['durationMs']
@@ -652,6 +659,8 @@ export function normalizeHeySovraEvent(raw: unknown): HeySovraEvent | null {
     ...(message !== undefined ? { message } : {}),
     ...(messageId ? { messageId } : {}),
     ...(turnId ? { turnId } : {}),
+    ...(text ? { text } : {}),
+    ...(overlayActive !== undefined ? { overlayActive } : {}),
     ...(durationMs !== undefined ? { durationMs } : {}),
     ...(chunkIndex !== undefined ? { chunkIndex } : {}),
     ...(chunkCount !== undefined ? { chunkCount } : {}),
@@ -1399,11 +1408,23 @@ export function parseHeySovraNativeInAppEvent(raw: unknown): HeySovraNativeInApp
   if (!isRecord(raw)) return null;
   const type = asString(raw['type']);
   switch (type) {
-    case 'inapp-started':
-      return { type: 'inapp-started' };
+    case 'inapp-started': {
+      const mode = asString(raw['mode']).trim();
+      return mode ? { type: 'inapp-started', mode } : { type: 'inapp-started' };
+    }
     case 'inapp-level': {
       const level = asNumber(raw['level'], 0);
       return { type: 'inapp-level', level: Math.max(0, Math.min(1, level)) };
+    }
+    case 'inapp-partial': {
+      const text = asString(raw['text']).trim();
+      if (!text) return null;
+      return { type: 'inapp-partial', text };
+    }
+    case 'inapp-final': {
+      const text = asString(raw['text']).trim();
+      if (!text) return null;
+      return { type: 'inapp-final', text };
     }
     case 'inapp-captured': {
       const pcm16Base64 = asString(raw['pcm16Base64']);

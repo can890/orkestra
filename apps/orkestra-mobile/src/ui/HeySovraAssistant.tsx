@@ -532,6 +532,10 @@ export function HeySovraAssistant(props: HeySovraAssistantProps) {
   const [actionNotice, setActionNotice] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [recording, setRecording] = useState(false);
+  const [liveTranscript, setLiveTranscript] = useState('');
+  const [streamingReply, setStreamingReply] = useState<{ turnId: string; text: string } | null>(
+    null
+  );
   const [micLevel, setMicLevel] = useState(0);
   const [speaking, setSpeaking] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -848,6 +852,7 @@ export function HeySovraAssistant(props: HeySovraAssistantProps) {
   // Bağlantı koptuğunda yerel `busy` takılı kalmasın.
   useEffect(() => {
     if (connected) return;
+    setStreamingReply(null);
     if (busyRef.current) {
       setBusy(false);
       setError('Bağlantı kesildi, yeniden bağlanınca tekrar dene.');
@@ -908,6 +913,7 @@ export function HeySovraAssistant(props: HeySovraAssistantProps) {
       }
       const pendingAttachments = attachmentsRef.current;
       setBusy(true);
+      setStreamingReply(null);
       setError(null);
       setActionNotice(null);
       try {
@@ -919,6 +925,7 @@ export function HeySovraAssistant(props: HeySovraAssistantProps) {
           includeAudio: autoSpeakRef.current,
           ...(pendingAttachments.length > 0 ? { attachments: pendingAttachments } : {}),
         });
+        setStreamingReply(null);
         setState(res.state);
         if (!res.state.busy) {
           setNativeStatus(readHeySovraNativeStatus());
@@ -966,10 +973,113 @@ export function HeySovraAssistant(props: HeySovraAssistantProps) {
     [playReplyAudioOnce, closeEndedSession, runClientActionOnce, scheduleAutoRelisten]
   );
 
+  const sendDirectTextMessage = useCallback(
+    async (rawInput: string, options?: { fromVoice?: boolean }) => {
+      const rawText = rawInput.trim();
+      const pendingAttachments = attachmentsRef.current;
+      if ((!rawText && pendingAttachments.length === 0) || busyRef.current) return;
+      if (!connectedRef.current) {
+        setError('Masaüstü bağlı değil; bağlantı kurulunca tekrar dene.');
+        return;
+      }
+      const text =
+        rawText ||
+        (pendingAttachments[0]?.kind === 'clipboard'
+          ? 'Panodaki metni incele'
+          : pendingAttachments[0]?.kind === 'image'
+            ? 'Bu fotoğrafı incele'
+            : 'Bu ekranı incele');
+      const optimisticId = `optimistic_${Date.now()}`;
+      setView('chat');
+      setError(null);
+      setActionNotice(null);
+      setLiveTranscript('');
+      setStreamingReply(null);
+      if (!options?.fromVoice) {
+        setDraft('');
+      }
+      attachmentsRef.current = [];
+      setAttachments([]);
+      setBusy(true);
+      setState((prev) => ({
+        ...prev,
+        messages: [
+          ...prev.messages,
+          {
+            id: optimisticId,
+            role: 'user',
+            text,
+            createdAt: Date.now(),
+            source: 'mobile',
+          },
+        ],
+      }));
+      clearPendingAudioFallback();
+      playerRef.current?.stop();
+      try {
+        const res = await sendHeySovraMessage(connectionRef.current, {
+          text,
+          includeAudio: autoSpeakRef.current,
+          ...(pendingAttachments.length > 0 ? { attachments: pendingAttachments } : {}),
+        });
+        setStreamingReply(null);
+        setState(res.state);
+        if (!res.state.busy) {
+          setNativeStatus(readHeySovraNativeStatus());
+        }
+        if (res.clientAction) {
+          runClientActionOnce(res.clientAction, res.message?.id);
+        }
+        const ended = res.sessionEnded === true || res.message?.intent === 'end_conversation';
+        if (res.autoRelisten && !ended && res.message?.id) {
+          autoRelistenTurnsRef.current.add(res.message.id);
+        }
+        if (autoSpeakRef.current && res.message) {
+          playReplyAudioOnce(res.message.id, {
+            audioBase64: res.message.audioBase64,
+            audioMimeType: res.message.audioMimeType,
+            fallbackText: res.message.text,
+            ...(ended ? { allowWhenClosed: true } : {}),
+            ...(res.autoRelisten && !ended ? { autoRelisten: true } : {}),
+          });
+        } else if (res.autoRelisten && !ended) {
+          scheduleAutoRelisten();
+        }
+        if (ended) {
+          closeEndedSession(res.message?.id);
+        }
+      } catch (err) {
+        setStreamingReply(null);
+        setState((prev) => ({
+          ...prev,
+          messages: prev.messages.filter((item) => item.id !== optimisticId),
+        }));
+        if (!options?.fromVoice) {
+          setDraft(rawText);
+        }
+        attachmentsRef.current = pendingAttachments;
+        setAttachments(pendingAttachments);
+        setError(describeCallError(err));
+      } finally {
+        setBusy(false);
+      }
+    },
+    [
+      clearPendingAudioFallback,
+      playReplyAudioOnce,
+      closeEndedSession,
+      runClientActionOnce,
+      scheduleAutoRelisten,
+    ]
+  );
+
+  const sendDirectTextMessageRef = useRef(sendDirectTextMessage);
+  sendDirectTextMessageRef.current = sendDirectTextMessage;
+
   const sendCapturedVoiceClipRef = useRef(sendCapturedVoiceClip);
   sendCapturedVoiceClipRef.current = sendCapturedVoiceClip;
 
-  // Android yerel uygulama içi mikrofon olaylarını dinle.
+  // Android yerel uygulama içi mikrofon ve canlı dikte olaylarını dinle.
   useEffect(() => {
     if (!isHeySovraNativeAvailable()) return;
     return subscribeHeySovraNativeInAppEvents((event) => {
@@ -979,27 +1089,43 @@ export function HeySovraAssistant(props: HeySovraAssistantProps) {
           setRecording(true);
           setError(null);
           setMicLevel(0);
+          setLiveTranscript('');
           break;
         case 'inapp-level':
           setMicLevel(event.level);
           break;
+        case 'inapp-partial':
+          setRecording(true);
+          setError(null);
+          setLiveTranscript(event.text);
+          break;
+        case 'inapp-final':
+          setRecording(false);
+          setMicLevel(0);
+          setLiveTranscript('');
+          void sendDirectTextMessageRef.current(event.text, { fromVoice: true });
+          break;
         case 'inapp-captured':
           setRecording(false);
           setMicLevel(0);
+          setLiveTranscript('');
           void sendCapturedVoiceClipRef.current(event.pcm16Base64, event.sampleRate);
           break;
         case 'inapp-empty':
           setRecording(false);
           setMicLevel(0);
+          setLiveTranscript('');
           setError(event.message || 'Konuşma algılanamadı, tekrar dene.');
           break;
         case 'inapp-cancelled':
           setRecording(false);
           setMicLevel(0);
+          setLiveTranscript('');
           break;
         case 'inapp-error':
           setRecording(false);
           setMicLevel(0);
+          setLiveTranscript('');
           setError(event.error || 'Mikrofon erişimi açılamadı.');
           break;
       }
@@ -1010,6 +1136,7 @@ export function HeySovraAssistant(props: HeySovraAssistantProps) {
   useEffect(() => {
     if (open) return;
     setView('chat');
+    setLiveTranscript('');
     clearNativeMicStartTimer();
     clearPendingAutoRelistenTimer();
     if (recorderRef.current) {
@@ -1047,6 +1174,16 @@ export function HeySovraAssistant(props: HeySovraAssistantProps) {
       connection,
       (event) => {
         if (event.channel && event.channel !== 'mobile') return;
+        if (event.type === 'reply-delta') {
+          const deltaText = event.text ?? '';
+          if (deltaText.trim()) {
+            setStreamingReply({
+              turnId: event.turnId || 'active',
+              text: deltaText,
+            });
+          }
+          return;
+        }
         if (event.type === 'audio') {
           const targetId = event.messageId;
           const turnKey = event.turnId || targetId || '';
@@ -1185,9 +1322,13 @@ export function HeySovraAssistant(props: HeySovraAssistantProps) {
           }
           return;
         }
+        if (event.type === 'reply' || event.type === 'task-dispatched') {
+          setStreamingReply(null);
+        }
         if (event.state) {
           setState(event.state);
           if (!event.state.busy) {
+            setStreamingReply(null);
             setNativeStatus(readHeySovraNativeStatus());
           }
         }
@@ -1262,7 +1403,7 @@ export function HeySovraAssistant(props: HeySovraAssistantProps) {
   useEffect(() => {
     if (!open || view !== 'chat') return;
     listEndRef.current?.scrollIntoView?.({ behavior: 'smooth', block: 'end' });
-  }, [open, view, state.messages.length, busy]);
+  }, [open, view, state.messages.length, busy, liveTranscript, streamingReply?.text]);
 
   const upsertAttachment = useCallback((nextItem: HeySovraAttachment) => {
     setAttachments((prev) => [
@@ -1380,97 +1521,8 @@ export function HeySovraAssistant(props: HeySovraAssistantProps) {
   );
 
   const handleSendText = useCallback(async () => {
-    const rawText = draft.trim();
-    const pendingAttachments = attachments;
-    if ((!rawText && pendingAttachments.length === 0) || busy) return;
-    if (!connected) {
-      setError('Masaüstü bağlı değil; bağlantı kurulunca tekrar dene.');
-      return;
-    }
-    const text =
-      rawText ||
-      (pendingAttachments[0]?.kind === 'clipboard'
-        ? 'Panodaki metni incele'
-        : pendingAttachments[0]?.kind === 'image'
-          ? 'Bu fotoğrafı incele'
-          : 'Bu ekranı incele');
-    const optimisticId = `optimistic_${Date.now()}`;
-    setView('chat');
-    setError(null);
-    setActionNotice(null);
-    setDraft('');
-    setAttachments([]);
-    setBusy(true);
-    setState((prev) => ({
-      ...prev,
-      messages: [
-        ...prev.messages,
-        {
-          id: optimisticId,
-          role: 'user',
-          text,
-          createdAt: Date.now(),
-          source: 'mobile',
-        },
-      ],
-    }));
-    clearPendingAudioFallback();
-    playerRef.current?.stop();
-    try {
-      const res = await sendHeySovraMessage(connection, {
-        text,
-        includeAudio: state.settings.autoSpeakReplies,
-        ...(pendingAttachments.length > 0 ? { attachments: pendingAttachments } : {}),
-      });
-      setState(res.state);
-      if (!res.state.busy) {
-        setNativeStatus(readHeySovraNativeStatus());
-      }
-      if (res.clientAction) {
-        runClientActionOnce(res.clientAction, res.message?.id);
-      }
-      const ended = res.sessionEnded === true || res.message?.intent === 'end_conversation';
-      if (res.autoRelisten && !ended && res.message?.id) {
-        autoRelistenTurnsRef.current.add(res.message.id);
-      }
-      if (state.settings.autoSpeakReplies && res.message) {
-        playReplyAudioOnce(res.message.id, {
-          audioBase64: res.message.audioBase64,
-          audioMimeType: res.message.audioMimeType,
-          fallbackText: res.message.text,
-          ...(ended ? { allowWhenClosed: true } : {}),
-          ...(res.autoRelisten && !ended ? { autoRelisten: true } : {}),
-        });
-      } else if (res.autoRelisten && !ended) {
-        scheduleAutoRelisten();
-      }
-      if (ended) {
-        closeEndedSession(res.message?.id);
-      }
-    } catch (err) {
-      setState((prev) => ({
-        ...prev,
-        messages: prev.messages.filter((item) => item.id !== optimisticId),
-      }));
-      setDraft(rawText);
-      setAttachments(pendingAttachments);
-      setError(describeCallError(err));
-    } finally {
-      setBusy(false);
-    }
-  }, [
-    draft,
-    attachments,
-    busy,
-    connected,
-    connection,
-    state.settings.autoSpeakReplies,
-    clearPendingAudioFallback,
-    playReplyAudioOnce,
-    closeEndedSession,
-    runClientActionOnce,
-    scheduleAutoRelisten,
-  ]);
+    await sendDirectTextMessage(draft, { fromVoice: false });
+  }, [draft, sendDirectTextMessage]);
 
   const handleToggleMic = useCallback(async () => {
     clearPendingAutoRelistenTimer();
@@ -1660,6 +1712,7 @@ export function HeySovraAssistant(props: HeySovraAssistantProps) {
     triggerHaptic('light');
     clearPendingAudioFallback();
     playerRef.current?.stop();
+    setStreamingReply(null);
     setError(null);
     try {
       const next = await startNewHeySovraConversation(connection);
@@ -1676,6 +1729,7 @@ export function HeySovraAssistant(props: HeySovraAssistantProps) {
       triggerHaptic('light');
       clearPendingAudioFallback();
       playerRef.current?.stop();
+      setStreamingReply(null);
       setError(null);
       try {
         const next = await selectHeySovraConversation(connection, conversationId);
@@ -1693,6 +1747,7 @@ export function HeySovraAssistant(props: HeySovraAssistantProps) {
     triggerHaptic('light');
     clearPendingAudioFallback();
     playerRef.current?.stop();
+    setStreamingReply(null);
     setError(null);
     try {
       const next = await clearHeySovraHistory(connection);
@@ -2111,7 +2166,7 @@ export function HeySovraAssistant(props: HeySovraAssistantProps) {
               </div>
             ) : (
               <div className="hey-sovra-messages">
-                {state.messages.length === 0 ? (
+                {state.messages.length === 0 && !liveTranscript && !streamingReply ? (
                   <div className="hey-sovra-empty">
                     <p className="hey-sovra-empty-title">Dinliyorum, ne yapalım?</p>
                     <p className="hey-sovra-empty-hint">
@@ -2163,11 +2218,31 @@ export function HeySovraAssistant(props: HeySovraAssistantProps) {
                   ))
                 )}
 
+                {recording && liveTranscript ? (
+                  <div
+                    className="hey-sovra-bubble is-user is-live-partial"
+                    data-live-partial="true"
+                  >
+                    <div>{liveTranscript}</div>
+                  </div>
+                ) : null}
+
+                {streamingReply && streamingReply.text.trim() ? (
+                  <div
+                    className="hey-sovra-bubble is-assistant is-streaming"
+                    data-reply-delta="true"
+                  >
+                    <div>{streamingReply.text}</div>
+                  </div>
+                ) : null}
+
                 {recording ? (
                   <div className="hey-sovra-status-chip">
-                    Dinliyor… konuş, bitince otomatik gönderilir
+                    {liveTranscript
+                      ? 'Dinliyor… bitince anında gönderilir'
+                      : 'Dinliyor… konuş, bitince otomatik gönderilir'}
                   </div>
-                ) : isThinkingNow ? (
+                ) : isThinkingNow && !streamingReply ? (
                   <div className="hey-sovra-status-chip">Sovra düşünüyor…</div>
                 ) : isSpeakingNow ? (
                   <div className="hey-sovra-status-chip">Yanıt seslendiriliyor…</div>

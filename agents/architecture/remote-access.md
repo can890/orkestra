@@ -406,7 +406,7 @@ ve PTY, dosya okuma/yazma, ayar değiştirme, proje/görev oluşturma-silme, MCP
 | `agents.auth.list` | `{host}` | Bağlı sağlayıcı hesapları ve oturum durumu (token yok) |
 | `notifications.feed.list` | yok | Bildirim akışı |
 | `notifications.delivery` | yok | Bildirim teslim olayları |
-| `heySovra.events` | yok | Hey Sovra durum, uyandırma, yanıt ve görev başlatma canlı olay akışı |
+| `heySovra.events` | yok | Hey Sovra durum, uyandırma, canlı metin akışı (`reply-delta`), yanıt, ses ve görev başlatma canlı olay akışı |
 | `agentActivity.events` | yok | Ajan etkinliği olayları (yalnızca uzak yüzeyde; §4.5). Arka plan `notifications` kanalında da açık |
 | `phoneControl.commands` | yok | **Yalnızca `notifications` kanalında**, oturum başına: masaüstü → telefon komutları `{type:"command", id, tool, args, issuedAt}` (§4.5, `phone-control.md` §3.1) |
 

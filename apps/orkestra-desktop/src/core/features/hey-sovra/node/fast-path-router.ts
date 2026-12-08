@@ -1,0 +1,447 @@
+import type { HeySovraChannel } from '@core/features/hey-sovra/api/contract';
+import type { CommandHubActionCall } from './command-hub';
+import { detectPermissionVoiceReply } from './safety-gate';
+
+export type FastPathMatchInput = {
+  readonly userText: string;
+  readonly channel: HeySovraChannel;
+  readonly hasAttachments?: boolean;
+  readonly targetConversationId?: string;
+  readonly pendingPermissionsCount?: number;
+  readonly now?: () => number;
+};
+
+export type FastPathMatch =
+  | {
+      readonly kind: 'instant_reply';
+      readonly reply: string;
+      readonly intent: 'chat';
+    }
+  | {
+      readonly kind: 'action_call';
+      readonly actionCall: CommandHubActionCall;
+    }
+  | {
+      readonly kind: 'permission_decision';
+      readonly approved: boolean;
+    };
+
+const PROJECT_OR_TASK_GUARD_RE =
+  /\b(?:projesinde|projede|projesi|projesini|projeye|kod|kodu|kodunu|duzelt|ekle|test|testleri|olustur|gelistir|derle|commit|branch|git|dosya|fonksiyon)\b/;
+
+const MULTI_PART_CONNECTOR_RE = /\b(?:ve|sonra|ardindan|bir de|ayrica)\b/;
+
+const ATLAS_NOTE_PREFIX_RE =
+  /^(?:(?:hey|ey|he|merhaba|selam)\s+sovra[\s,.:;!?-]*|sovra[\s,.:;!?-]*)?(?:atlas['’]?a\s+not\s+(?:al|ekle|kaydet|yaz)|atlas\s+not(?:u)?(?:\s+(?:al|ekle|kaydet|yaz))?)\s*[:,-]?\s+(.+)$/iu;
+
+const TV_APP_ALIASES: ReadonlyArray<readonly [RegExp, string]> = [
+  [/^(?:youtube|yutub|yutup)(?:\s*(?:u|i|yi|yu))?$/, 'YouTube'],
+  [/^netflix(?:\s*(?:i|yi))?$/, 'Netflix'],
+  [/^spotify(?:\s*(?:i|yi))?$/, 'Spotify'],
+  [/^(?:prime|amazon prime|prime video)(?:\s*(?:i|yi|yu))?$/, 'Prime Video'],
+  [/^(?:disney|disney plus|disney\+)(?:\s*(?:i|yi))?$/, 'Disney+'],
+  [/^exxen(?:\s*(?:i|yi))?$/, 'Exxen'],
+  [/^tod(?:\s*(?:u|i|yi))?$/, 'TOD'],
+  [/^(?:bein|bein connect|bein sports)(?:\s*(?:i|yi))?$/, 'beIN Connect'],
+];
+
+const MOBILE_APP_ALIASES: ReadonlyArray<readonly [RegExp, string]> = [
+  [/^(?:whatsapp|vatsap|watsap)(?:\s*(?:i|yi|a))?$/, 'WhatsApp'],
+  [/^(?:instagram|insta)(?:\s*(?:i|yi))?$/, 'Instagram'],
+  [/^spotify(?:\s*(?:i|yi))?$/, 'Spotify'],
+  [/^(?:youtube|yutub|yutup)(?:\s*(?:u|i|yi|yu))?$/, 'YouTube'],
+  [/^(?:haritalar|haritalari|harita|google maps|maps)(?:\s*(?:i|yi))?$/, 'Google Maps'],
+  [/^telegram(?:\s*(?:i|yi))?$/, 'Telegram'],
+];
+
+function foldTurkish(raw: string): string {
+  return raw
+    .replace(/İ/g, 'i')
+    .replace(/I/g, 'i')
+    .toLocaleLowerCase('tr-TR')
+    .replace(/ı/g, 'i')
+    .replace(/ç/g, 'c')
+    .replace(/ğ/g, 'g')
+    .replace(/ö/g, 'o')
+    .replace(/ş/g, 's')
+    .replace(/ü/g, 'u')
+    .replace(/\u0307/g, '')
+    .replace(/[^a-z0-9\s:]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function stripVocativePrefix(folded: string): string {
+  return folded
+    .replace(/^(?:hey|ey|he|merhaba|selam)\s+sovra\b\s*/, '')
+    .replace(/^sovra\b\s*/, '')
+    .trim();
+}
+
+function formatCurrentTimeTr(timestampMs: number): string {
+  const date = new Date(timestampMs);
+  const formatted = new Intl.DateTimeFormat('tr-TR', {
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  }).format(date);
+  return `Şu an saat ${formatted}.`;
+}
+
+function formatCurrentDateTr(timestampMs: number): string {
+  const date = new Date(timestampMs);
+  const formatted = new Intl.DateTimeFormat('tr-TR', {
+    day: 'numeric',
+    month: 'long',
+    year: 'numeric',
+    weekday: 'long',
+  }).format(date);
+  return `Bugün ${formatted}.`;
+}
+
+function matchSimpleGreeting(foldedFull: string): string | null {
+  const normalized = foldedFull.replace(/\s+sovra$/, '').trim();
+  switch (normalized) {
+    case 'merhaba':
+    case 'selam':
+    case 'selamlar':
+    case 'merhabalar':
+    case 'hey':
+      return 'Selam! Nasıl yardımcı olabilirim?';
+    case 'gunaydin':
+      return 'Günaydın! Bugün neye bakalım?';
+    case 'iyi aksamlar':
+      return 'İyi akşamlar! Nasıl yardımcı olabilirim?';
+    case 'iyi geceler':
+      return 'İyi geceler! Bir şey gerekiyorsa buradayım.';
+    case 'nasilsin':
+    case 'ne haber':
+    case 'naber':
+    case 'iyi misin':
+    case 'selam nasilsin':
+    case 'merhaba nasilsin':
+    case 'selam ne haber':
+    case 'merhaba ne haber':
+    case 'selam naber':
+      return 'İyiyim, hazırım! Sen nasılsın, neye bakalım?';
+    default:
+      return null;
+  }
+}
+
+function matchTvAction(cmd: string): CommandHubActionCall | null {
+  if (/^(?:tv(?:\s*yi)?|tvyi|televizyonu)\s+ac$/.test(cmd)) {
+    return { action: 'tv_control', args: { action: 'power_on' } };
+  }
+  if (/^(?:tv(?:\s*yi)?|tvyi|televizyonu)\s+kapat$/.test(cmd)) {
+    return { action: 'tv_control', args: { action: 'power_off' } };
+  }
+  if (/^(?:tv(?:\s*nin)?|televizyon(?:un)?)\s+ses(?:ini|i)\s+(?:ac|yukselt|arttir|artir)$/.test(cmd)) {
+    return { action: 'tv_control', args: { action: 'volume_up' } };
+  }
+  if (/^(?:tv(?:\s*nin)?|televizyon(?:un)?)\s+ses(?:ini|i)\s+(?:kis|azalt|dusur)$/.test(cmd)) {
+    return { action: 'tv_control', args: { action: 'volume_down' } };
+  }
+  if (
+    /^(?:tv(?:\s*yi)?|tvyi|televizyonu)\s+(?:sustur|sessize\s+al)$/.test(cmd) ||
+    /^(?:tv(?:\s*nin)?|televizyon(?:un)?)\s+ses(?:ini|i)\s+(?:kapat|sustur)$/.test(cmd)
+  ) {
+    return { action: 'tv_control', args: { action: 'mute' } };
+  }
+  if (/^(?:tv(?:\s*yi)?|tvyi|televizyonu)\s+(?:duraklat|durdur|devam\s+ettir|oynat)$/.test(cmd)) {
+    return { action: 'tv_control', args: { action: 'play_pause' } };
+  }
+
+  const tvAppMatch = cmd.match(/^(?:tv\s*de|tvde|televizyonda)\s+(.+?)\s+ac$/);
+  if (tvAppMatch?.[1]) {
+    const appQuery = tvAppMatch[1].trim();
+    for (const [pattern, canonical] of TV_APP_ALIASES) {
+      if (pattern.test(appQuery)) {
+        return { action: 'tv_control', args: { action: 'open_app', app: canonical } };
+      }
+    }
+  }
+  return null;
+}
+
+function matchVolumeOrMediaAction(
+  cmd: string,
+  channel: HeySovraChannel
+): CommandHubActionCall | null {
+  let control: 'up' | 'down' | 'mute' | 'unmute' | 'play_pause' | 'next' | 'previous' | null =
+    null;
+  let mobileSetting: 'volume' | 'media' = 'volume';
+
+  if (/^sesi\s+(?:ac|yukselt|arttir|artir)$/.test(cmd)) {
+    control = 'up';
+  } else if (/^sesi\s+(?:kis|azalt|dusur)$/.test(cmd)) {
+    control = 'down';
+  } else if (/^(?:sesi\s+(?:sustur|kapat)|sessize\s+al)$/.test(cmd)) {
+    control = 'mute';
+  } else if (/^(?:sesi\s+geri\s+ac|sessizden\s+cikar)$/.test(cmd)) {
+    control = 'unmute';
+  } else if (
+    /^(?:muzigi|sarkiyi|medyayi)\s+(?:durdur|duraklat|baslat|devam\s+ettir|oynat)$/.test(cmd)
+  ) {
+    control = 'play_pause';
+    mobileSetting = 'media';
+  } else if (
+    /^(?:muzigi|sarkiyi)\s+gec$|^sonraki\s+(?:sarki|parca)$|^sonrakine\s+gec$/.test(cmd)
+  ) {
+    control = 'next';
+    mobileSetting = 'media';
+  } else if (/^onceki\s+(?:sarki|parca)$|^oncekine\s+(?:don|gec)$/.test(cmd)) {
+    control = 'previous';
+    mobileSetting = 'media';
+  }
+
+  if (!control) return null;
+
+  if (channel === 'mobile') {
+    return {
+      action: 'phone_action',
+      args: {
+        operation: 'device_control',
+        setting: mobileSetting,
+        value: control,
+      },
+    };
+  }
+  return {
+    action: 'mac_media_volume',
+    args: { control },
+  };
+}
+
+function matchMobileAppOrClockAction(cmd: string): CommandHubActionCall | null {
+  const openAppMatch = cmd.match(/^(.+?)\s+ac$/);
+  if (openAppMatch?.[1]) {
+    const candidate = openAppMatch[1].trim();
+    for (const [pattern, canonical] of MOBILE_APP_ALIASES) {
+      if (pattern.test(candidate)) {
+        return {
+          action: 'phone_action',
+          args: { operation: 'open_app', app: canonical },
+        };
+      }
+    }
+  }
+
+  const timerMatch = cmd.match(
+    /^(\d{1,3})\s+(dakika(?:lik)?|dk|saniye(?:lik)?|sn)\s+(?:zamanlayici|sayac|timer)\s+(?:kur|baslat|ayarla)$/
+  );
+  if (timerMatch?.[1] && timerMatch[2]) {
+    const amount = Number(timerMatch[1]);
+    if (Number.isFinite(amount) && amount > 0) {
+      const isSeconds = timerMatch[2].startsWith('s');
+      return {
+        action: 'phone_action',
+        args: {
+          operation: 'set_timer',
+          ...(isSeconds ? { seconds: amount } : { minutes: amount }),
+        },
+      };
+    }
+  }
+
+  const alarmMatch = cmd.match(
+    /^(?:saat\s+)?(\d{1,2})(?::(\d{2}))?(?:\s*(?:a|e|ya|ye))?\s+alarm\s+(?:kur|ayarla)$/
+  );
+  if (alarmMatch?.[1]) {
+    const hour = Number(alarmMatch[1]);
+    const minute = alarmMatch[2] ? Number(alarmMatch[2]) : 0;
+    if (
+      Number.isInteger(hour) &&
+      hour >= 0 &&
+      hour <= 23 &&
+      Number.isInteger(minute) &&
+      minute >= 0 &&
+      minute <= 59
+    ) {
+      return {
+        action: 'phone_action',
+        args: { operation: 'set_alarm', hour, minute },
+      };
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Sıfır LLM gecikmeli (<5 ms) kesin Türkçe hızlı yönlendirici.
+ * Belirsiz, proje görevi içeren, ekli veya çok adımlı cümlelerde `null` döner
+ * ve işi doğrudan Hydrogen yönlendiricisine bırakır.
+ */
+export function matchFastPath(input: FastPathMatchInput): FastPathMatch | null {
+  const raw = input.userText.trim();
+  if (!raw) return null;
+  if (input.hasAttachments) return null;
+  if (input.targetConversationId?.trim()) return null;
+
+  // 1. Bekleyen ajan izni varsa kısa "izin ver / onayla / reddet" yanıtını anında yakala.
+  if ((input.pendingPermissionsCount ?? 0) > 0) {
+    const permDecision = detectPermissionVoiceReply(raw);
+    if (permDecision === 'approve') {
+      return { kind: 'permission_decision', approved: true };
+    }
+    if (permDecision === 'reject') {
+      return { kind: 'permission_decision', approved: false };
+    }
+  }
+
+  // 2. Atlas hızlı not alma ("Atlas'a not al: ..." / "Atlas not: ...") — not metni serbest olabilir.
+  const atlasNoteMatch = raw.match(ATLAS_NOTE_PREFIX_RE);
+  if (atlasNoteMatch?.[1]) {
+    const noteText = atlasNoteMatch[1].trim();
+    if (noteText.length >= 2) {
+      return {
+        kind: 'action_call',
+        actionCall: {
+          action: 'atlas_note',
+          args: { text: noteText, target: 'card' },
+        },
+      };
+    }
+  }
+
+  const foldedFull = foldTurkish(raw);
+  if (!foldedFull) return null;
+
+  // 3. Kısa yalın selamlaşmalar ("merhaba", "selam", "günaydın", "iyi akşamlar", "nasılsın" vb.)
+  const greetingReply = matchSimpleGreeting(foldedFull);
+  if (greetingReply) {
+    return { kind: 'instant_reply', intent: 'chat', reply: greetingReply };
+  }
+
+  const cmd = stripVocativePrefix(foldedFull);
+  if (!cmd) return null;
+
+  // Proje/kodlama işi veya çok adımlı bağlaç içeren cümleleri Hydrogen'e bırak.
+  if (PROJECT_OR_TASK_GUARD_RE.test(cmd) || MULTI_PART_CONNECTOR_RE.test(cmd)) {
+    return null;
+  }
+
+  const words = cmd.split(' ').filter(Boolean);
+  if (words.length > 10) return null;
+
+  // 4. Saat ve tarih sorguları (0 ms)
+  if (/^(?:su\s+an\s+)?(?:saat\s+kac(?:\s+oldu)?|saati\s+soyle)$/.test(cmd)) {
+    return {
+      kind: 'instant_reply',
+      intent: 'chat',
+      reply: formatCurrentTimeTr((input.now ?? Date.now)()),
+    };
+  }
+  if (
+    /^(?:bugun\s+(?:ayin\s+kaci|gunlerden\s+ne|tarih\s+ne|hangi\s+gun)|tarih\s+ne|hangi\s+gundeyiz|ayin\s+kaci)$/.test(
+      cmd
+    )
+  ) {
+    return {
+      kind: 'instant_reply',
+      intent: 'chat',
+      reply: formatCurrentDateTr((input.now ?? Date.now)()),
+    };
+  }
+
+  // 5. Fener / flaş
+  if (/^(?:el\s+)?(?:feneri|fener|flasi|flas)\s+ac$/.test(cmd)) {
+    return {
+      kind: 'action_call',
+      actionCall: {
+        action: 'phone_action',
+        args: { operation: 'device_control', setting: 'flashlight', value: 'on' },
+      },
+    };
+  }
+  if (/^(?:el\s+)?(?:feneri|fener|flasi|flas)\s+kapat$/.test(cmd)) {
+    return {
+      kind: 'action_call',
+      actionCall: {
+        action: 'phone_action',
+        args: { operation: 'device_control', setting: 'flashlight', value: 'off' },
+      },
+    };
+  }
+
+  // 6. TV kontrol (genel ses/medya kurallarından önce değerlendirilir)
+  const tvCall = matchTvAction(cmd);
+  if (tvCall) {
+    return { kind: 'action_call', actionCall: tvCall };
+  }
+
+  // 7. Ses ve medya kontrolü
+  const mediaCall = matchVolumeOrMediaAction(cmd, input.channel);
+  if (mediaCall) {
+    return { kind: 'action_call', actionCall: mediaCall };
+  }
+
+  // 8. Mobil kanalda doğrudan uygulama açma, zamanlayıcı ve alarm
+  if (input.channel === 'mobile') {
+    const mobileCall = matchMobileAppOrClockAction(cmd);
+    if (mobileCall) {
+      return { kind: 'action_call', actionCall: mobileCall };
+    }
+  }
+
+  // 9. Kullanım limitleri
+  if (
+    /^(?:kullanim\s+limitlerim|kullanim\s+limitleri|limitlerim(?:\s+ne\s+durumda)?|kotam\s+ne\s+kadar|kotalarim\s+ne\s+durumda|kota\s+durumu)$/.test(
+      cmd
+    )
+  ) {
+    return {
+      kind: 'action_call',
+      actionCall: { action: 'get_usage_limits', args: {} },
+    };
+  }
+
+  // 10. Aktif sohbetler / çalışan işler
+  if (
+    /^(?:aktif\s+isler(?:\s+neler)?|aktif\s+sohbetler(?:\s+neler)?|hangi\s+sohbetler\s+calisiyor|calisan\s+isler(?:\s+var\s+mi|\s+neler)?|su\s+an\s+calisan\s+is\s+var\s+mi)$/.test(
+      cmd
+    )
+  ) {
+    return {
+      kind: 'action_call',
+      actionCall: { action: 'list_active_chats', args: {} },
+    };
+  }
+
+  // 11. Canlı sistem kokpiti (Huawei, Can SellerAI, DropNio, genel sistemler)
+  if (/^huawei(?:\s+sunucusu)?\s+(?:ne\s+durumda|ayakta\s+mi|calisiyor\s+mu|nasil)$/.test(cmd)) {
+    return {
+      kind: 'action_call',
+      actionCall: { action: 'system_cockpit', args: { target: 'huawei' } },
+    };
+  }
+  if (
+    /^(?:can\s*seller\s*ai|cansellerai)\s+(?:ayakta\s+mi|calisiyor\s+mu|ne\s+durumda|nasil)$/.test(
+      cmd
+    )
+  ) {
+    return {
+      kind: 'action_call',
+      actionCall: { action: 'system_cockpit', args: { target: 'cansellerai' } },
+    };
+  }
+  if (/^(?:drop\s*nio|dropnio)\s+(?:calisiyor\s+mu|ayakta\s+mi|ne\s+durumda|nasil)$/.test(cmd)) {
+    return {
+      kind: 'action_call',
+      actionCall: { action: 'system_cockpit', args: { target: 'dropnio' } },
+    };
+  }
+  if (
+    /^(?:sistemler\s+ne\s+durumda|sunucular\s+(?:nasil|ne\s+durumda)|servisler\s+ne\s+durumda|sistem\s+durumu)$/.test(
+      cmd
+    )
+  ) {
+    return {
+      kind: 'action_call',
+      actionCall: { action: 'system_cockpit', args: { target: 'all' } },
+    };
+  }
+
+  return null;
+}

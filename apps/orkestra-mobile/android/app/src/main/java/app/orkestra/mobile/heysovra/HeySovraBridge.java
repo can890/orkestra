@@ -52,6 +52,7 @@ public final class HeySovraBridge {
     private final Activity activity;
     private final WebViewProvider webViewProvider;
     private final HeySovraPrefs prefs;
+    private final HeySovraLiveDictation liveDictation;
     private HeySovraSpeaker fallbackSpeaker;
 
     private volatile boolean pendingEnableAfterPermission = false;
@@ -61,6 +62,8 @@ public final class HeySovraBridge {
     private Thread standaloneThread = null;
     private volatile HeySovraWakeService.InAppCaptureSession standaloneSession = null;
     private volatile boolean inAppUsingService = false;
+    private volatile boolean inAppUsingLiveDictation = false;
+    private final AtomicLong inAppSessionSeq = new AtomicLong(0);
     private final AtomicReference<String> pendingOpenJson = new AtomicReference<>(null);
     private final AtomicLong nextOpenToken = new AtomicLong(1);
     private final ExecutorService contextExecutor = Executors.newSingleThreadExecutor(r -> {
@@ -73,11 +76,14 @@ public final class HeySovraBridge {
         this.activity = activity;
         this.webViewProvider = webViewProvider;
         this.prefs = new HeySovraPrefs(activity);
+        this.liveDictation = new HeySovraLiveDictation(activity);
         activeInstance = new WeakReference<>(this);
     }
 
     public void destroy() {
         cancelInAppListen();
+        liveDictation.destroy();
+        HeySovraWakeService.resumeMicAfterLiveDictation();
         HeySovraBridge current = activeInstance.get();
         if (current == this) {
             activeInstance = new WeakReference<>(null);
@@ -415,6 +421,10 @@ public final class HeySovraBridge {
 
     @JavascriptInterface
     public void stopInAppListen() {
+        if (inAppUsingLiveDictation) {
+            liveDictation.stop();
+            return;
+        }
         if (inAppUsingService) {
             HeySovraWakeService.stopInAppCapture();
         }
@@ -427,6 +437,13 @@ public final class HeySovraBridge {
     @JavascriptInterface
     public void cancelInAppListen() {
         pendingInAppListenAfterPermission = false;
+        inAppSessionSeq.incrementAndGet();
+        if (inAppUsingLiveDictation) {
+            inAppUsingLiveDictation = false;
+            liveDictation.cancel();
+            HeySovraWakeService.resumeMicAfterLiveDictation();
+            emitInAppEvent("inapp-cancelled", null);
+        }
         if (inAppUsingService) {
             inAppUsingService = false;
             HeySovraWakeService.cancelInAppCapture();
@@ -445,6 +462,126 @@ public final class HeySovraBridge {
 
     private String beginInAppListenInternal() {
         // Önceki açık oturum varsa temizle.
+        cancelStandaloneOnly();
+        if (inAppUsingLiveDictation) {
+            inAppUsingLiveDictation = false;
+            liveDictation.cancel();
+            HeySovraWakeService.resumeMicAfterLiveDictation();
+        }
+        if (inAppUsingService) {
+            inAppUsingService = false;
+            HeySovraWakeService.cancelInAppCapture();
+        }
+
+        final long sessionId = inAppSessionSeq.incrementAndGet();
+
+        // Öncelik 1: Android yerel canlı SpeechRecognizer (~100 ms kelime kelime Türkçe dikte, sıfır ses yükleme!)
+        if (HeySovraLiveDictation.isAvailable(activity)) {
+            inAppUsingLiveDictation = true;
+            HeySovraWakeService.pauseMicForLiveDictation();
+            try {
+                contextExecutor.execute(() -> {
+                    // Arka plan AudioRecord donanımını çakışmasız bırakmasını kısaca bekle (en çok 250 ms).
+                    HeySovraWakeService.pauseMicForLiveDictationAndAwaitRelease(250L);
+                    if (inAppSessionSeq.get() != sessionId
+                            || activity.isFinishing()
+                            || activity.isDestroyed()) {
+                        if (inAppSessionSeq.get() == sessionId) {
+                            inAppUsingLiveDictation = false;
+                            HeySovraWakeService.resumeMicAfterLiveDictation();
+                        }
+                        return;
+                    }
+                    startInAppLiveDictation(sessionId);
+                });
+                logI("Starting in-app listen via HeySovraLiveDictation");
+                return null;
+            } catch (RuntimeException rejected) {
+                inAppUsingLiveDictation = false;
+                HeySovraWakeService.resumeMicAfterLiveDictation();
+            }
+        }
+
+        return beginInAppAudioRecordFallback();
+    }
+
+    private void startInAppLiveDictation(long sessionId) {
+        liveDictation.start(HeySovraLiveDictation.DEFAULT_LANGUAGE, new HeySovraLiveDictation.Listener() {
+            @Override
+            public void onReady() {
+                if (inAppSessionSeq.get() != sessionId) return;
+                try {
+                    emitInAppEvent("inapp-started", new JSONObject().put("mode", "live-dictation"));
+                } catch (Exception ignored) {
+                }
+            }
+
+            @Override
+            public void onPartialText(String partial) {
+                if (inAppSessionSeq.get() != sessionId || partial == null || partial.trim().isEmpty()) return;
+                try {
+                    emitInAppEvent("inapp-partial", new JSONObject().put("text", partial.trim()));
+                } catch (Exception ignored) {
+                }
+            }
+
+            @Override
+            public void onRmsLevel(float normalized0to1) {
+                if (inAppSessionSeq.get() != sessionId) return;
+                try {
+                    emitInAppEvent("inapp-level", new JSONObject().put("level", normalized0to1));
+                } catch (Exception ignored) {
+                }
+            }
+
+            @Override
+            public void onFinalText(String text) {
+                if (inAppSessionSeq.get() != sessionId) return;
+                inAppUsingLiveDictation = false;
+                HeySovraWakeService.resumeMicAfterLiveDictation();
+                String clean = text == null ? "" : text.trim();
+                if (clean.isEmpty()) {
+                    try {
+                        emitInAppEvent(
+                                "inapp-empty",
+                                new JSONObject().put("message", "Konuşma algılanamadı, tekrar dene."));
+                    } catch (Exception ignored) {
+                    }
+                    return;
+                }
+                try {
+                    emitInAppEvent("inapp-final", new JSONObject().put("text", clean));
+                } catch (Exception ignored) {
+                }
+            }
+
+            @Override
+            public void onError(int errorCode, String message) {
+                if (inAppSessionSeq.get() != sessionId) return;
+                boolean shouldFallback = liveDictation.didLastErrorSuggestFallback();
+                inAppUsingLiveDictation = false;
+                HeySovraWakeService.resumeMicAfterLiveDictation();
+                if (shouldFallback) {
+                    logW("In-app live dictation failed (code=" + errorCode
+                            + "); falling back to native AudioRecord");
+                    beginInAppAudioRecordFallback();
+                    return;
+                }
+                try {
+                    emitInAppEvent(
+                            "inapp-empty",
+                            new JSONObject().put(
+                                    "message",
+                                    message != null && !message.isEmpty()
+                                            ? message
+                                            : "Konuşma algılanamadı, tekrar dene."));
+                } catch (Exception ignored) {
+                }
+            }
+        });
+    }
+
+    private String beginInAppAudioRecordFallback() {
         cancelStandaloneOnly();
         HeySovraWakeService.InAppCaptureCallback callback = new HeySovraWakeService.InAppCaptureCallback() {
             @Override

@@ -1,18 +1,21 @@
+import { cleanDictationText } from '@core/features/voice/api/speech-text';
+
 export const TARGET_SAMPLE_RATE = 16_000 as const;
-export const DEFAULT_SILENCE_STOP_MS = 1_050;
+export const DEFAULT_SILENCE_STOP_MS = 580;
 export const DEFAULT_NO_SPEECH_TIMEOUT_MS = 6_000;
 export const DEFAULT_MAX_CLIP_MS = 15_000;
 export const DEFAULT_PARTIAL_PCM_INTERVAL_MS = 1_200;
+export const STREAM_DICTATION_CHUNK_SAMPLES = 3_200; // ~200 ms @ 16 kHz
 export const MIN_CLIP_DURATION_MS = 280;
 const PARTIAL_MAX_WINDOW_SAMPLES = TARGET_SAMPLE_RATE * 12;
 const PARTIAL_MIN_SAMPLES = Math.floor(TARGET_SAMPLE_RATE * 0.25);
 export const INITIAL_NOISE_FLOOR = 0.005;
 export const MIN_NOISE_FLOOR = 0.002;
 export const MAX_NOISE_FLOOR = 0.045;
-export const NOISE_CALIBRATION_MS = 180;
+export const NOISE_CALIBRATION_MS = 120;
 const NOISE_FLOOR_EMA_ALPHA = 0.08;
 const MIN_SPEECH_THRESHOLD = 0.01;
-const MIN_SPEECH_HOLD_MS = 120;
+export const MIN_SPEECH_HOLD_MS = 90;
 const NORMALIZE_MIN_PEAK = 200;
 const NORMALIZE_MAX_PEAK = 5_000;
 const NORMALIZE_TARGET_PEAK = 13_000;
@@ -377,12 +380,39 @@ export class HeySovraAudioPlayer {
   }
 }
 
+export type StreamingDictationClient = {
+  startDictationStream: (
+    input: { language?: string },
+    options?: { signal?: AbortSignal; timeoutMs?: number }
+  ) => Promise<
+    | { success: true; data: { sessionId: string; sampleRate: number } }
+    | { success: false; error: unknown }
+  >;
+  pushDictationChunk: (
+    input: { sessionId: string; pcm16Base64: string; sampleRate?: number },
+    options?: { signal?: AbortSignal; timeoutMs?: number }
+  ) => Promise<
+    | { success: true; data: { text: string; isEndpoint: boolean } }
+    | { success: false; error: unknown }
+  >;
+  finishDictationStream: (
+    input: { sessionId: string },
+    options?: { signal?: AbortSignal; timeoutMs?: number }
+  ) => Promise<
+    | { success: true; data: { text: string; languageCode?: string } }
+    | { success: false; error: unknown }
+  >;
+  cancelDictationStream: (input: { sessionId: string }) => Promise<unknown>;
+};
+
 export type CapturedVoiceClip = {
   pcm16Base64: string;
   sampleRate: typeof TARGET_SAMPLE_RATE;
   durationMs: number;
   hadSpeech: boolean;
   reason: 'manual' | 'silence' | 'timeout';
+  /** Canlı akış motoru (sherpa-onnx) konuşma sırasında çözümlediyse hazır temiz metin. */
+  liveTranscript?: string;
 };
 
 export type VoiceRecorderOptions = {
@@ -390,11 +420,26 @@ export type VoiceRecorderOptions = {
   noSpeechTimeoutMs?: number;
   maxClipMs?: number;
   partialIntervalMs?: number;
+  streamingClient?: StreamingDictationClient | null;
+  language?: string;
   onLevel?: (normalizedLevel: number) => void;
+  onLiveTranscript?: (text: string) => void;
   onPartialPcm?: (pcmBase64: string) => void;
   onComplete: (clip: CapturedVoiceClip) => void;
   onCancel?: () => void;
   onError?: (message: string) => void;
+};
+
+type ActiveStreamingDictation = {
+  client: StreamingDictationClient;
+  sessionId: string;
+  sampleRate: number;
+  abort: AbortController;
+  pcmQueue: Int16Array[];
+  queuedSamples: number;
+  inFlight: Promise<void> | null;
+  lastLiveText: string;
+  failed: boolean;
 };
 
 type ActiveRecording = {
@@ -414,6 +459,7 @@ type ActiveRecording = {
   lastPartialSamples: number;
   checkTimer: ReturnType<typeof setInterval>;
   stopped: boolean;
+  streaming: ActiveStreamingDictation | null;
   options: VoiceRecorderOptions;
 };
 
@@ -449,19 +495,47 @@ export class HeySovraVoiceRecorder {
       return false;
     }
 
-    let stream: MediaStream;
-    try {
-      stream = await navigator.mediaDevices.getUserMedia({
-        audio: {
-          echoCancellation: true,
-          noiseSuppression: true,
-          autoGainControl: true,
-        },
-      });
-    } catch (error) {
+    const streamAbort = new AbortController();
+    const streamingClient = options.streamingClient ?? null;
+    const micPromise = navigator.mediaDevices.getUserMedia({
+      audio: {
+        echoCancellation: true,
+        noiseSuppression: true,
+        autoGainControl: true,
+      },
+    });
+    const streamStartPromise = streamingClient
+      ? streamingClient
+          .startDictationStream(
+            { language: options.language ?? 'tr' },
+            { signal: streamAbort.signal, timeoutMs: 8_000 }
+          )
+          .catch(() => null)
+      : Promise.resolve(null);
+
+    const [micResult, streamStartResult] = await Promise.allSettled([
+      micPromise,
+      streamStartPromise,
+    ]);
+
+    const startedStream =
+      streamStartResult.status === 'fulfilled' && streamStartResult.value?.success
+        ? streamStartResult.value.data
+        : null;
+
+    const cancelStartedStream = () => {
+      streamAbort.abort();
+      if (streamingClient && startedStream) {
+        void streamingClient.cancelDictationStream({ sessionId: startedStream.sessionId }).catch(() => {});
+      }
+    };
+
+    if (micResult.status === 'rejected') {
+      cancelStartedStream();
       if (sessionGen !== this.sessionGeneration) {
         return false;
       }
+      const error = micResult.reason;
       const name = error instanceof DOMException ? error.name : '';
       if (name === 'NotAllowedError' || name === 'SecurityError') {
         options.onError?.('Mikrofon izni verilmedi. Sistem ayarlarından Sovra için izin ver.');
@@ -473,8 +547,11 @@ export class HeySovraVoiceRecorder {
       return false;
     }
 
+    const stream = micResult.value;
+
     // Başlatma sırasında cancel() veya yeni start() çağrıldıysa akışı anında serbest bırak.
     if (sessionGen !== this.sessionGeneration) {
+      cancelStartedStream();
       stream.getTracks().forEach((track) => track.stop());
       return false;
     }
@@ -489,6 +566,7 @@ export class HeySovraVoiceRecorder {
 
     // AudioContext.resume() beklenirken iptal edildiyse hem akışı hem ses bağlamını hemen kapat.
     if (sessionGen !== this.sessionGeneration) {
+      cancelStartedStream();
       if (audioCtx.state !== 'closed') {
         void audioCtx.close().catch(() => undefined);
       }
@@ -505,6 +583,7 @@ export class HeySovraVoiceRecorder {
       silentGain = audioCtx.createGain();
       silentGain.gain.value = 0;
     } catch {
+      cancelStartedStream();
       if (audioCtx.state !== 'closed') {
         void audioCtx.close().catch(() => undefined);
       }
@@ -512,6 +591,21 @@ export class HeySovraVoiceRecorder {
       options.onError?.('Ses motoru bu pencerede başlatılamadı.');
       return false;
     }
+
+    const streamingState: ActiveStreamingDictation | null =
+      streamingClient && startedStream
+        ? {
+            client: streamingClient,
+            sessionId: startedStream.sessionId,
+            sampleRate: startedStream.sampleRate || TARGET_SAMPLE_RATE,
+            abort: streamAbort,
+            pcmQueue: [],
+            queuedSamples: 0,
+            inFlight: null,
+            lastLiveText: '',
+            failed: false,
+          }
+        : null;
 
     const now = Date.now();
     const silenceStopMs = options.silenceStopMs ?? DEFAULT_SILENCE_STOP_MS;
@@ -538,6 +632,7 @@ export class HeySovraVoiceRecorder {
       lastPartialEmitAt: now,
       lastPartialSamples: 0,
       stopped: false,
+      streaming: streamingState,
       options,
       checkTimer: setInterval(() => {
         if (recording.stopped) return;
@@ -554,7 +649,7 @@ export class HeySovraVoiceRecorder {
         if (!recording.speechConfirmed && elapsed >= noSpeechTimeoutMs) {
           this.finalize(recording, 'timeout');
         }
-      }, 120),
+      }, 100),
     };
 
     processorNode.onaudioprocess = (event) => {
@@ -588,10 +683,21 @@ export class HeySovraVoiceRecorder {
         }
       }
 
-      const pcm16 = downsampleToInt16Pcm(channel, audioCtx.sampleRate, TARGET_SAMPLE_RATE);
+      const targetSr = recording.streaming?.sampleRate ?? TARGET_SAMPLE_RATE;
+      const pcm16 = downsampleToInt16Pcm(channel, audioCtx.sampleRate, targetSr);
       if (pcm16.length > 0) {
         recording.chunks.push(pcm16);
         recording.totalSamples += pcm16.length;
+
+        const liveStream = recording.streaming;
+        if (liveStream && !liveStream.failed) {
+          liveStream.pcmQueue.push(pcm16);
+          liveStream.queuedSamples += pcm16.length;
+          if (liveStream.queuedSamples >= STREAM_DICTATION_CHUNK_SAMPLES && !liveStream.inFlight) {
+            void this.drainStreamingQueue(recording, liveStream, false);
+          }
+          return;
+        }
       }
 
       if (
@@ -635,9 +741,148 @@ export class HeySovraVoiceRecorder {
     const current = this.active;
     if (!current) return;
     current.stopped = true;
+    if (current.streaming) {
+      current.streaming.failed = true;
+      current.streaming.abort.abort();
+      void current.streaming.client
+        .cancelDictationStream({ sessionId: current.streaming.sessionId })
+        .catch(() => {});
+    }
     this.cleanup(current);
     current.options.onLevel?.(0);
     current.options.onCancel?.();
+  }
+
+  private drainStreamingQueue(
+    recording: ActiveRecording,
+    streaming: ActiveStreamingDictation,
+    forceFlush: boolean
+  ): Promise<void> {
+    if (streaming.failed || streaming.queuedSamples === 0) return Promise.resolve();
+    if (streaming.inFlight) return streaming.inFlight;
+    if (!forceFlush && streaming.queuedSamples < STREAM_DICTATION_CHUNK_SAMPLES) {
+      return Promise.resolve();
+    }
+
+    const work = (async () => {
+      try {
+        while (!streaming.failed && streaming.queuedSamples > 0) {
+          if (
+            !forceFlush &&
+            !recording.stopped &&
+            streaming.queuedSamples < STREAM_DICTATION_CHUNK_SAMPLES
+          ) {
+            break;
+          }
+          const batch = concatInt16Chunks(streaming.pcmQueue, streaming.queuedSamples);
+          streaming.pcmQueue = [];
+          streaming.queuedSamples = 0;
+
+          const res = await streaming.client.pushDictationChunk(
+            {
+              sessionId: streaming.sessionId,
+              pcm16Base64: int16ToBase64(batch),
+              sampleRate: streaming.sampleRate,
+            },
+            { signal: streaming.abort.signal, timeoutMs: 8_000 }
+          );
+          if (streaming.failed || streaming.abort.signal.aborted) return;
+          if (!res.success) {
+            streaming.failed = true;
+            void streaming.client
+              .cancelDictationStream({ sessionId: streaming.sessionId })
+              .catch(() => {});
+            return;
+          }
+
+          const cleaned = cleanDictationText(res.data.text, { removeFillerWords: true });
+          if (cleaned && cleaned !== streaming.lastLiveText) {
+            streaming.lastLiveText = cleaned;
+            if (!recording.speechConfirmed) {
+              recording.speechConfirmed = true;
+              recording.lastSpeechAt = Date.now();
+            }
+            if (!recording.stopped) {
+              recording.options.onLiveTranscript?.(cleaned);
+            }
+          }
+        }
+      } catch {
+        streaming.failed = true;
+        void streaming.client
+          .cancelDictationStream({ sessionId: streaming.sessionId })
+          .catch(() => {});
+      }
+    })().finally(() => {
+      if (streaming.inFlight === work) {
+        streaming.inFlight = null;
+      }
+    });
+
+    streaming.inFlight = work;
+    return work;
+  }
+
+  private async finalizeStreaming(
+    recording: ActiveRecording,
+    streaming: ActiveStreamingDictation,
+    merged: Int16Array,
+    durationMs: number,
+    hadSpeech: boolean,
+    reason: CapturedVoiceClip['reason']
+  ): Promise<void> {
+    try {
+      if (streaming.inFlight) {
+        await streaming.inFlight.catch(() => undefined);
+      }
+      if (!streaming.failed && streaming.queuedSamples > 0) {
+        await this.drainStreamingQueue(recording, streaming, true).catch(() => undefined);
+      }
+      if (!streaming.failed) {
+        const finished = await streaming.client
+          .finishDictationStream(
+            { sessionId: streaming.sessionId },
+            { signal: streaming.abort.signal, timeoutMs: 5_000 }
+          )
+          .catch(() => null);
+        const rawFinal =
+          (finished && finished.success ? finished.data.text.trim() : '') ||
+          streaming.lastLiveText.trim();
+        const cleaned =
+          cleanDictationText(rawFinal, { removeFillerWords: true }) || rawFinal;
+        if (cleaned) {
+          recording.options.onComplete({
+            pcm16Base64: '',
+            sampleRate: TARGET_SAMPLE_RATE,
+            durationMs,
+            hadSpeech: true,
+            reason,
+            liveTranscript: cleaned,
+          });
+          return;
+        }
+      }
+    } catch {
+      // Canlı akış bitirilemezse aşağıdaki toplu PCM yedeğine temizce düş.
+    }
+
+    void streaming.client
+      .cancelDictationStream({ sessionId: streaming.sessionId })
+      .catch(() => {});
+
+    if (reason === 'timeout' && !hadSpeech) {
+      recording.options.onCancel?.();
+      return;
+    }
+
+    const normalized = normalizeQuietPcm16(merged);
+    recording.options.onComplete({
+      pcm16Base64: int16ToBase64(normalized),
+      sampleRate: TARGET_SAMPLE_RATE,
+      durationMs,
+      hadSpeech,
+      reason,
+    });
   }
 
   private finalize(recording: ActiveRecording, reason: CapturedVoiceClip['reason']): void {
@@ -646,16 +891,36 @@ export class HeySovraVoiceRecorder {
     const durationMs = Date.now() - recording.startedAt;
     const merged = concatInt16Chunks(recording.chunks, recording.totalSamples);
     const hadSpeech = recording.speechConfirmed;
+    const streaming = recording.streaming;
     this.cleanup(recording);
     recording.options.onLevel?.(0);
 
     if (merged.length === 0 || durationMs < MIN_CLIP_DURATION_MS) {
+      if (streaming) {
+        streaming.failed = true;
+        streaming.abort.abort();
+        void streaming.client
+          .cancelDictationStream({ sessionId: streaming.sessionId })
+          .catch(() => {});
+      }
       recording.options.onCancel?.();
       return;
     }
 
-    if (reason === 'timeout' && !hadSpeech) {
+    if (reason === 'timeout' && !hadSpeech && !streaming?.lastLiveText.trim()) {
+      if (streaming) {
+        streaming.failed = true;
+        streaming.abort.abort();
+        void streaming.client
+          .cancelDictationStream({ sessionId: streaming.sessionId })
+          .catch(() => {});
+      }
       recording.options.onCancel?.();
+      return;
+    }
+
+    if (streaming && !streaming.failed) {
+      void this.finalizeStreaming(recording, streaming, merged, durationMs, hadSpeech, reason);
       return;
     }
 

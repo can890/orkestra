@@ -4,11 +4,15 @@ import type { ChildProcessWithoutNullStreams } from 'node:child_process';
 import { describe, expect, it, vi } from 'vitest';
 import {
   DEFAULT_REQUEST_TIMEOUT_MS,
+  DIRECT_REPLY_ACTIONS,
   HydrogenRouter,
   WarmHydrogenRunner,
   buildFallbackTaskCompletionSummary,
+  extractStreamingReplyFromJson,
+  isDirectReplyActionCall,
   matchProjectByName,
   parseHydrogenRouterResponse,
+  shouldIncludeAtlasContext,
   type HydrogenProjectRef,
   type HydrogenRunner,
 } from './hydrogen-router';
@@ -1035,5 +1039,173 @@ describe('steer_task and create_project routing', () => {
       PROJECTS
     );
     expect(missingName.intent).toBe('clarify');
+  });
+});
+
+describe('Speed F1: streaming reply JSON extraction, direct-reply action skip, and smart Atlas gating', () => {
+  it('decodes partially streamed JSON reply text safely including escapes and unicode', () => {
+    expect(extractStreamingReplyFromJson('{"intent":"chat","reply":"Merh')).toEqual({
+      intent: 'chat',
+      reply: 'Merh',
+      complete: false,
+    });
+    expect(
+      extractStreamingReplyFromJson('```json\n{"intent":"chat","reply":"Sat\\u0131r 1\\n\\"Alıntı\\"')
+    ).toEqual({
+      intent: 'chat',
+      reply: 'Satır 1\n"Alıntı"',
+      complete: false,
+    });
+    // Yarım kaçış karakteri ve yarım unicode güvenli biçimde beklenir
+    expect(extractStreamingReplyFromJson('{"intent":"chat","reply":"Selam\\')).toEqual({
+      intent: 'chat',
+      reply: 'Selam',
+      complete: false,
+    });
+    expect(extractStreamingReplyFromJson('{"intent":"chat","reply":"Selam\\u01')).toEqual({
+      intent: 'chat',
+      reply: 'Selam',
+      complete: false,
+    });
+    expect(
+      extractStreamingReplyFromJson('{"intent":"chat","reply":"Tamamlandı."}')
+    ).toEqual({
+      intent: 'chat',
+      reply: 'Tamamlandı.',
+      complete: true,
+    });
+  });
+
+  it('skips redundant 2nd LLM round-trip for self-sufficient DIRECT_REPLY_ACTIONS while keeping 2nd turn for read tools and failures', async () => {
+    expect(DIRECT_REPLY_ACTIONS.has('tv_control')).toBe(true);
+    expect(DIRECT_REPLY_ACTIONS.has('system_cockpit')).toBe(true);
+    expect(isDirectReplyActionCall({ action: 'phone_action', args: { operation: 'open_app' } })).toBe(true);
+    expect(isDirectReplyActionCall({ action: 'phone_action', args: { operation: 'screenshot' } })).toBe(false);
+    expect(isDirectReplyActionCall({ action: 'phone_action', args: { operation: 'ui_tree' } })).toBe(false);
+    expect(isDirectReplyActionCall({ action: 'read_chat', args: {} })).toBe(false);
+
+    // Self-sufficient action -> only 1 LLM call!
+    const askDirect = vi.fn<HydrogenRunner['ask']>().mockResolvedValueOnce(
+      JSON.stringify({
+        intent: 'action_call',
+        reply: '',
+        action: 'get_usage_limits',
+        args: {},
+      })
+    );
+    const routerDirect = new HydrogenRouter({ ask: askDirect, dispose: vi.fn() });
+    const directRes = await routerDirect.route({
+      userText: 'Kotalarım ne durumda?',
+      history: [],
+      projects: [],
+      actionPort: {
+        execute: async () => ({
+          ok: true,
+          summary: 'Güncel sağlayıcı kotaları: Claude yüzde 82 kalan.',
+        }),
+      },
+    });
+    expect(askDirect).toHaveBeenCalledTimes(1);
+    expect(directRes).toEqual({
+      intent: 'chat',
+      reply: 'Güncel sağlayıcı kotaları: Claude yüzde 82 kalan.',
+    });
+
+    // Read tool (read_chat) -> MUST run 2nd LLM synthesis turn!
+    const askRead = vi
+      .fn<HydrogenRunner['ask']>()
+      .mockResolvedValueOnce(
+        JSON.stringify({ intent: 'action_call', reply: '', action: 'read_chat', args: {} })
+      )
+      .mockResolvedValueOnce(
+        JSON.stringify({ intent: 'chat', reply: 'Son sohbette testlerin geçtiği yazıyor.' })
+      );
+    const routerRead = new HydrogenRouter({ ask: askRead, dispose: vi.fn() });
+    const readRes = await routerRead.route({
+      userText: 'Son sohbette ne yazıyor?',
+      history: [],
+      projects: [],
+      actionPort: {
+        execute: async () => ({ ok: true, summary: 'Ajan: 42 test geçti.' }),
+      },
+    });
+    expect(askRead).toHaveBeenCalledTimes(2);
+    expect(readRes.reply).toBe('Son sohbette testlerin geçtiği yazıyor.');
+  });
+
+  it('streams onReplyDelta chunks for chat replies and suppresses deltas for action_call', async () => {
+    const deltas: Array<{ intent: string | null; replyText: string }> = [];
+    const ask = vi.fn<HydrogenRunner['ask']>(async (_prompt, opts) => {
+      const pieces = [
+        '{"intent":"chat","reply":"',
+        'İlk cümle hazır. ',
+        'İkinci cümle de geliyor."}',
+      ];
+      let buf = '';
+      for (const piece of pieces) {
+        buf += piece;
+        opts?.onChunk?.(piece, buf);
+      }
+      return buf;
+    });
+    const router = new HydrogenRouter({ ask, dispose: vi.fn() });
+    const res = await router.route({
+      userText: 'Bana kısa bir özet ver',
+      history: [],
+      projects: [],
+      onReplyDelta: (d) => deltas.push(d),
+    });
+    expect(res.reply).toBe('İlk cümle hazır. İkinci cümle de geliyor.');
+    expect(deltas.length).toBeGreaterThanOrEqual(2);
+    expect(deltas[0]?.replyText).toBe('İlk cümle hazır. ');
+    expect(deltas.at(-1)?.replyText).toBe('İlk cümle hazır. İkinci cümle de geliyor.');
+
+    // action_call must NOT emit reply-delta
+    const actionDeltas: Array<{ intent: string | null; replyText: string }> = [];
+    const askAction = vi.fn<HydrogenRunner['ask']>(async (_prompt, opts) => {
+      const buf = '{"intent":"action_call","reply":"dummy","action":"tv_control","args":{"action":"power_on"}}';
+      opts?.onChunk?.(buf, buf);
+      return buf;
+    });
+    const routerAction = new HydrogenRouter({ ask: askAction, dispose: vi.fn() });
+    await routerAction.route({
+      userText: 'Televizyonu açar mısın',
+      history: [],
+      projects: [],
+      actionPort: {
+        execute: async () => ({ ok: true, summary: 'TV açıldı.' }),
+      },
+      onReplyDelta: (d) => actionDeltas.push(d),
+    });
+    expect(actionDeltas).toHaveLength(0);
+  });
+
+  it('gates <atlas-notes> out of everyday non-Atlas prompts and trims to 1200 chars when included', async () => {
+    expect(shouldIncludeAtlasContext('İstanbulda hava nasıl?')).toBe(false);
+    expect(shouldIncludeAtlasContext('Atlas notlarında K21 ne durumda?')).toBe(true);
+
+    const ask = vi.fn<HydrogenRunner['ask']>(async () =>
+      JSON.stringify({ intent: 'chat', reply: 'Güneşli görünüyor.' })
+    );
+    const router = new HydrogenRouter({ ask, dispose: vi.fn() });
+    const hugeAtlas = 'A'.repeat(2_500);
+
+    await router.route({
+      userText: 'İstanbulda hava nasıl?',
+      history: [],
+      projects: [],
+      atlasContext: hugeAtlas,
+    });
+    expect(ask.mock.calls[0]![0]).not.toContain('<atlas-notes');
+
+    await router.route({
+      userText: 'Atlas notlarımda son karar neydi?',
+      history: [],
+      projects: [],
+      atlasContext: hugeAtlas,
+    });
+    const atlasPrompt = ask.mock.calls[1]![0];
+    expect(atlasPrompt).toContain('<atlas-notes source="atlas baglam" untrusted="true">');
+    expect(atlasPrompt).not.toContain('A'.repeat(1_300));
   });
 });

@@ -14,6 +14,7 @@ import {
 } from '../api/contract';
 import {
   HeySovraService,
+  extractFirstCompleteSentence,
   normalizeBaseRefToGitBranchRef,
   type HeySovraConversationMeta,
   type HeySovraDaemonPort,
@@ -379,7 +380,7 @@ describe('HeySovraService', () => {
   it('drops oversized TTS audio silently without failing text reply or emitting audio event', async () => {
     const oversized = new Uint8Array(3 * 1024 * 1024);
     const f = createFixture({ ttsBytes: oversized });
-    const result = await f.service.sendMessage({ text: 'Merhaba', includeAudio: true });
+    const result = await f.service.sendMessage({ text: 'Bugünkü notları özetler misin?', includeAudio: true });
 
     await new Promise((r) => setTimeout(r, 20));
     expect(result.message.text).toBe('Merhaba, senin için buradayım.');
@@ -1451,7 +1452,7 @@ describe('HeySovraService', () => {
     await f.service.setSettings({ atlasAccessEnabled: false });
     expect(atlas.invalidateCache).toHaveBeenCalledTimes(1);
 
-    await f.service.sendMessage({ text: 'Selam', source: 'desktop', includeAudio: false });
+    await f.service.sendMessage({ text: 'Bugünkü hava durumu nasıl?', source: 'desktop', includeAudio: false });
     expect(atlas.getContextSnapshot).toHaveBeenCalledTimes(1);
     expect(f.route.mock.calls[1]?.[0]?.atlasContext).toBeUndefined();
     expect(f.route.mock.calls[1]?.[0]?.atlas).toBeUndefined();
@@ -1471,7 +1472,7 @@ describe('HeySovraService', () => {
     // Önce normal bir tur konuşma oluştur.
     clock += 1_000;
     const first = await f.service.sendMessage({
-      text: 'Merhaba Sovra',
+      text: 'Bugün neler yapalım?',
       source: 'desktop',
       includeAudio: false,
     });
@@ -1751,7 +1752,7 @@ describe('HeySovraService', () => {
     ).toBe(true);
 
     const replyOut = await f.service.sendMessage({
-      text: 'Selam',
+      text: 'Bana kısa bir bilgi ver',
       source: 'desktop',
       includeAudio: false,
     });
@@ -2722,6 +2723,197 @@ describe('HeySovraService', () => {
     expect(out.message.dispatchedTask?.projectName).toBe('Fatura Takip');
     expect(out.message.dispatchedTask?.actionKind).toBe('created_project');
     expect(starter).toHaveBeenCalledTimes(1);
+
+    f.unsub();
+    f.service.dispose();
+  });
+
+  it('extractFirstCompleteSentence handles Turkish abbreviations, min length, and max chunk cap', () => {
+    expect(extractFirstCompleteSentence('Kısa. Devamı var')).toBeNull();
+    expect(
+      extractFirstCompleteSentence('Randevuyu Dr. Yılmaz yarın sabah saat onda onayladı. Harika.')
+    ).toBe('Randevuyu Dr. Yılmaz yarın sabah saat onda onayladı.');
+    expect(
+      extractFirstCompleteSentence(
+        'Selim, testlerin tamamı geçti ve sürüm yayına hazır! Şimdi detayları da özetliyorum.'
+      )
+    ).toBe('Selim, testlerin tamamı geçti ve sürüm yayına hazır!');
+    expect(extractFirstCompleteSentence('A'.repeat(130) + '. İkinci cümle.')).toBeNull();
+  });
+
+  it('routes zero-LLM fast-path replies and direct actions without invoking Hydrogen router', async () => {
+    const f = createFixture({
+      decision: { intent: 'chat', reply: 'Router çağrıldı.' },
+    });
+
+    const timeRes = await f.service.sendMessage({
+      text: 'saat kaç',
+      source: 'desktop',
+      includeAudio: false,
+    });
+    expect(timeRes.message.intent).toBe('chat');
+    expect(timeRes.message.text).toMatch(/Şu an saat \d{2}:\d{2}\./);
+    expect(f.route).not.toHaveBeenCalled();
+
+    const greetRes = await f.service.sendMessage({
+      text: 'Merhaba',
+      source: 'desktop',
+      includeAudio: false,
+    });
+    expect(greetRes.message.intent).toBe('chat');
+    expect(greetRes.message.text).toMatch(/Selam|yardımcı/i);
+    expect(f.route).not.toHaveBeenCalled();
+
+    const limitsRes = await f.service.sendMessage({
+      text: 'limitlerim ne durumda',
+      source: 'desktop',
+      includeAudio: false,
+    });
+    expect(limitsRes.message.intent).toBe('chat');
+    expect(limitsRes.message.text.trim().length).toBeGreaterThan(0);
+    expect(f.route).not.toHaveBeenCalled();
+
+    // Ek varsa fast-path devre dışı kalır ve router çalışır.
+    await f.service.sendMessage({
+      text: 'Merhaba',
+      source: 'desktop',
+      includeAudio: false,
+      attachments: [{ kind: 'clipboard', mimeType: 'text/plain', text: 'log satırı' }],
+    });
+    expect(f.route).toHaveBeenCalledTimes(1);
+
+    f.unsub();
+    f.service.dispose();
+  });
+
+  it('emits live reply-delta events and reuses speculative parallel first-sentence TTS as chunk 0', async () => {
+    const synthTexts: string[] = [];
+    const store = createMemoryStore();
+    const service = new HeySovraService({
+      store,
+      router: {
+        route: vi.fn(async (input) => {
+          const sentence1 = 'Selim, kurulumun tamamlandı ve sistem sorunsuz çalışıyor.';
+          const sentence2 = 'Şimdi de arka plandaki tüm testleri kontrol ediyorum ve sonuçları birazdan paylaşacağım.';
+          input.onReplyDelta?.({ intent: 'chat', replyText: 'Selim, kurulumun ' });
+          input.onReplyDelta?.({
+            intent: 'chat',
+            replyText: `${sentence1} Şimdi`,
+          });
+          // Spekülatif TTS'in arka planda tetiklenmesi için kısa mikro-tur ver.
+          await new Promise((r) => setTimeout(r, 15));
+          input.onReplyDelta?.({
+            intent: 'chat',
+            replyText: `${sentence1} ${sentence2}`,
+          });
+          return {
+            intent: 'chat' as const,
+            reply: `${sentence1} ${sentence2}`,
+          };
+        }),
+        dispose: vi.fn(),
+      },
+      voice: {
+        streamingStt: {
+          startSession: vi.fn(async () => ok({ sessionId: 's-spec', sampleRate: 16000 })),
+          pushChunk: vi.fn(async () => ok({ text: '', isEndpoint: false })),
+          finishSession: vi.fn(async () => ok({ text: '', languageCode: 'tr' })),
+          cancelSession: vi.fn(async () => {}),
+        },
+        synthesize: vi.fn(async ({ text }: { text: string }) => {
+          synthTexts.push(text);
+          return ok({ bytes: new Uint8Array([9, 8, 7, 6]), mimeType: 'audio/wav' });
+        }),
+      },
+      taskService: { createTask: vi.fn() },
+      listProjects: async () => PROJECTS,
+    });
+
+    const events: HeySovraEvent[] = [];
+    const sub = service.eventHost.resolve(undefined);
+    const unsub = sub.subscribe((update) => {
+      const ev = (update as { delta?: { event?: HeySovraEvent } }).delta?.event;
+      if (ev) events.push(ev);
+    });
+
+    const res = await service.sendMessage({
+      text: 'Sistemin son durumunu uzun uzun anlatır mısın',
+      source: 'desktop',
+      includeAudio: true,
+    });
+    expect(res.message.text).toContain('Selim, kurulumun tamamlandı');
+
+    await vi.waitFor(() => {
+      const audioEvents = events.filter((e) => e.type === 'audio');
+      expect(audioEvents.some((e) => e.isFinalChunk === true)).toBe(true);
+    });
+
+    const deltaEvents = events.filter((e) => e.type === 'reply-delta');
+    expect(deltaEvents.length).toBeGreaterThanOrEqual(2);
+    expect(deltaEvents[0]?.turnId).toBe(res.message.id);
+
+    const audioEvents = events.filter((e) => e.type === 'audio');
+    expect(audioEvents.length).toBe(2);
+    expect(audioEvents[0]?.chunkIndex).toBe(0);
+    expect(audioEvents[0]?.isFinalChunk).toBe(false);
+    expect(audioEvents[1]?.chunkIndex).toBe(1);
+    expect(audioEvents[1]?.isFinalChunk).toBe(true);
+
+    // İlk cümle spekülatif olarak YALNIZCA BİR KEZ sentezlenip chunk 0 olarak yeniden kullanılmalı.
+    expect(synthTexts).toHaveLength(2);
+    expect(synthTexts[0]).toBe('Selim, kurulumun tamamlandı ve sistem sorunsuz çalışıyor.');
+    expect(synthTexts[1]).toContain('arka plandaki tüm testleri');
+
+    unsub();
+    service.dispose();
+  });
+
+  it('caps cold Atlas pre-router fetch at ~150ms and serves cached snapshot on subsequent turns', async () => {
+    let atlasCalls = 0;
+    let resolveColdAtlas!: (value: string) => void;
+    const coldAtlasPromise = new Promise<string>((resolve) => {
+      resolveColdAtlas = resolve;
+    });
+
+    const seenAtlasContexts: Array<string | null | undefined> = [];
+    const f = createFixture({
+      atlas: {
+        getContextSnapshot: vi.fn(async () => {
+          atlasCalls += 1;
+          return coldAtlasPromise;
+        }),
+        lookup: vi.fn(async () => ({ ok: true, source: 'atlas', content: '' })),
+      },
+      routeImpl: async (input) => {
+        seenAtlasContexts.push(input.atlasContext);
+        return { intent: 'chat' as const, reply: 'Tamam, not aldım.' };
+      },
+    });
+
+    const t0 = Date.now();
+    await f.service.sendMessage({
+      text: 'Atlas notlarımda son durum nedir',
+      source: 'desktop',
+      includeAudio: false,
+    });
+    const elapsedMs = Date.now() - t0;
+
+    // 150ms sınırından dolayı soğuk Atlas çağrısı yönlendirmeyi uzun süre bloklamamalı.
+    expect(elapsedMs).toBeLessThan(600);
+    expect(seenAtlasContexts[0]).toBeUndefined();
+    expect(atlasCalls).toBe(1);
+
+    // Arka plan Atlas çağrısı tamamlandığında önbellek dolar ve sonraki turda anında (0ms) gelir.
+    resolveColdAtlas('## Acik Konular\n- Hiz optimizasyonu');
+    await new Promise((r) => setTimeout(r, 20));
+
+    await f.service.sendMessage({
+      text: 'Şimdi Atlas notlarıma tekrar bak',
+      source: 'desktop',
+      includeAudio: false,
+    });
+    expect(seenAtlasContexts[1]).toContain('Hiz optimizasyonu');
+    expect(atlasCalls).toBe(1);
 
     f.unsub();
     f.service.dispose();

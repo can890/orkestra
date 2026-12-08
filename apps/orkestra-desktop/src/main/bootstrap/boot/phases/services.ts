@@ -1637,14 +1637,19 @@ export async function bootServices(
     offHeySovraAgentStatus();
   });
 
-  // İlk sesli komutta soğuk başlangıç beklemesi olmaması için Hydrogen ACP + Pocket TTS ön ısıtması.
+  // İlk sesli komutta soğuk başlangıç beklemesi olmaması için Hydrogen ACP (desktop + mobile) + Pocket TTS ön ısıtması.
   // Huawei/başsız (SOVRA_HEADLESS=1) modda açılış RAM tüketimini korumak için ön ısıtma ve overlay atlanır.
   if (process.env.CI !== 'true' && process.env.NODE_ENV !== 'test') {
+    let mobilePrewarmTimer: ReturnType<typeof setTimeout> | null = null;
     const prewarmTimer = setTimeout(() => {
       if (!isHeadless) {
         prewarmHeySovraOverlayWindow();
-        hydrogenRouter.warmUp();
+        hydrogenRouter.warmUp('desktop');
         voiceRuntime.localTts.warmUp();
+        mobilePrewarmTimer = setTimeout(() => {
+          hydrogenRouter.warmUp('mobile');
+        }, 1_500);
+        mobilePrewarmTimer.unref();
       }
       if (process.platform === 'darwin') {
         void Promise.all([
@@ -1667,7 +1672,10 @@ export async function bootServices(
       }
     }, 2500);
     prewarmTimer.unref();
-    appScope.add(() => clearTimeout(prewarmTimer));
+    appScope.add(() => {
+      clearTimeout(prewarmTimer);
+      if (mobilePrewarmTimer) clearTimeout(mobilePrewarmTimer);
+    });
   }
 
   attachHeySovraDeepLinkHandler((link) => {

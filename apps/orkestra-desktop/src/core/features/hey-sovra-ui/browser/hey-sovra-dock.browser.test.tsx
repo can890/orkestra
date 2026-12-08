@@ -1661,4 +1661,116 @@ describe('HeySovraDock — yüzen mini küre ve kompakt sohbet paneli', () => {
       ).toContain('Atlas açık konulara bak');
     });
   });
+
+  it('canlı dikte liveTranscript ile doğrudan sendMessage gönderir ve panelde reply-delta akışını gösterir', async () => {
+    const captured: { current: VoiceRecorderOptions | null } = { current: null };
+    let recordingActive = false;
+    const fakeRecorder = {
+      get isRecording() {
+        return recordingActive;
+      },
+      start: vi.fn(async (options: VoiceRecorderOptions) => {
+        captured.current = options;
+        recordingActive = true;
+        return true;
+      }),
+      stop: vi.fn(),
+      cancel: vi.fn(() => {
+        recordingActive = false;
+      }),
+    } as unknown as HeySovraVoiceRecorder;
+
+    const screen = await render(
+      <HeySovraDock
+        defaultOpen
+        voiceRecorder={fakeRecorder}
+        streamingDictationClient={null}
+      />
+    );
+
+    await vi.waitFor(() => {
+      expect(eventListeners.length).toBe(1);
+    });
+
+    await screen.getByTestId('hey-sovra-mic-button').click();
+    await vi.waitFor(() => {
+      expect(captured.current).not.toBeNull();
+    });
+
+    captured.current?.onLiveTranscript?.('Limitlerim ne durumda');
+    await vi.waitFor(() => {
+      expect(
+        screen.container.querySelector('[data-testid="hey-sovra-panel-interim-transcript"]')
+          ?.textContent
+      ).toContain('Limitlerim ne durumda');
+    });
+
+    recordingActive = false;
+    captured.current?.onComplete({
+      pcm16Base64: '',
+      sampleRate: 16_000,
+      durationMs: 850,
+      hadSpeech: true,
+      reason: 'silence',
+      liveTranscript: 'Limitlerim ne durumda',
+    });
+
+    await vi.waitFor(() => {
+      expect(sendMessageSpy).toHaveBeenCalledWith({
+        text: 'Limitlerim ne durumda',
+        source: 'desktop',
+        includeAudio: true,
+      });
+      expect(processVoiceClipSpy).not.toHaveBeenCalled();
+    });
+
+    eventListeners[0]?.({
+      type: 'reply-delta',
+      channel: 'desktop',
+      turnId: 'panel-live-1',
+      text: 'Kotaların şu an ',
+    });
+
+    await vi.waitFor(() => {
+      expect(
+        screen.container.querySelector('[data-testid="hey-sovra-panel-streaming-reply"]')
+          ?.textContent
+      ).toContain('Kotaların şu an');
+    });
+
+    eventListeners[0]?.({
+      type: 'reply',
+      channel: 'desktop',
+      turnId: 'panel-live-1',
+      message: {
+        id: 'panel-live-1',
+        role: 'assistant',
+        text: 'Kotaların şu an gayet rahat görünüyor.',
+        createdAt: Date.now(),
+        source: 'desktop',
+        intent: 'chat',
+      },
+      state: {
+        ...currentState,
+        messages: [
+          ...currentState.messages,
+          {
+            id: 'panel-live-1',
+            role: 'assistant',
+            text: 'Kotaların şu an gayet rahat görünüyor.',
+            createdAt: Date.now(),
+            source: 'desktop',
+            intent: 'chat',
+          },
+        ],
+      },
+    });
+
+    await vi.waitFor(() => {
+      expect(
+        screen.container.querySelector('[data-testid="hey-sovra-panel-streaming-reply"]')
+      ).toBeNull();
+      expect(screen.container.textContent).toContain('gayet rahat görünüyor.');
+    });
+  });
 });

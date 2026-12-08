@@ -16,6 +16,7 @@ import {
   isHeySovraNativeInAppListenAvailable,
   normalizeHeySovraEvent,
   normalizeHeySovraState,
+  parseHeySovraNativeInAppEvent,
   parseHeySovraNativeStatus,
   pcm16ToBase64,
   readHeySovraClipboardContext,
@@ -1276,5 +1277,51 @@ describe('Android native Hey Sovra bridge helpers', () => {
       type: 'dial_contact',
       params: { target: 'Annem' },
     });
+  });
+
+  it('normalizes reply-delta events and parses native live dictation partial/final events', async () => {
+    const mock = createMockConnection();
+    const received: HeySovraEvent[] = [];
+    const unsub = subscribeHeySovraEvents(mock.connection, (event) => received.push(event));
+    await Promise.resolve();
+
+    mock.pushUpdate({
+      delta: {
+        event: {
+          type: 'reply-delta',
+          channel: 'mobile',
+          turnId: 'turn-live-7',
+          text: 'Orkestra derlemesi',
+          overlayActive: true,
+        },
+      },
+    });
+    expect(received).toEqual([
+      {
+        type: 'reply-delta',
+        channel: 'mobile',
+        turnId: 'turn-live-7',
+        text: 'Orkestra derlemesi',
+        overlayActive: true,
+      },
+    ]);
+    unsub();
+
+    expect(parseHeySovraNativeInAppEvent({ type: 'inapp-started', mode: 'live-dictation' })).toEqual({
+      type: 'inapp-started',
+      mode: 'live-dictation',
+    });
+    expect(parseHeySovraNativeInAppEvent({ type: 'inapp-partial', text: '  Hava nasıl  ' })).toEqual({
+      type: 'inapp-partial',
+      text: 'Hava nasıl',
+    });
+    expect(parseHeySovraNativeInAppEvent({ type: 'inapp-partial', text: '   ' })).toBeNull();
+    expect(
+      parseHeySovraNativeInAppEvent({ type: 'inapp-final', text: 'Bugün hava nasıl' })
+    ).toEqual({
+      type: 'inapp-final',
+      text: 'Bugün hava nasıl',
+    });
+    expect(parseHeySovraNativeInAppEvent({ type: 'inapp-final', text: '' })).toBeNull();
   });
 });

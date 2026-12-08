@@ -13,9 +13,12 @@ import {
   int16ToBase64,
   MAX_NOISE_FLOOR,
   MIN_NOISE_FLOOR,
+  MIN_SPEECH_HOLD_MS,
+  NOISE_CALIBRATION_MS,
   normalizeQuietPcm16,
   updateNoiseFloor,
   type AudioElementLike,
+  type StreamingDictationClient,
 } from './hey-sovra-voice';
 
 describe('hey-sovra-voice yardımcıları', () => {
@@ -188,7 +191,9 @@ describe('hey-sovra-voice yardımcıları', () => {
   });
 
   it('sıkılaştırılmış VAD zaman aşımı varsayılanlarını dışa aktarır', () => {
-    expect(DEFAULT_SILENCE_STOP_MS).toBe(1_050);
+    expect(DEFAULT_SILENCE_STOP_MS).toBe(580);
+    expect(NOISE_CALIBRATION_MS).toBe(120);
+    expect(MIN_SPEECH_HOLD_MS).toBe(90);
     expect(DEFAULT_NO_SPEECH_TIMEOUT_MS).toBe(6_000);
     expect(DEFAULT_MAX_CLIP_MS).toBe(15_000);
     expect(INITIAL_NOISE_FLOOR).toBe(0.005);
@@ -476,13 +481,17 @@ describe('HeySovraVoiceRecorder — adaptif VAD zaman aşımı ve elle durdurma'
     expect(levels.at(-1)).toBeLessThanOrEqual(1);
     expect(partials).toHaveLength(0);
 
-    // 1.2 sn geçmeden ikinci çağrı gelmemeli
-    vi.advanceTimersByTime(600);
+    // 1.2 sn geçmeden sürekli konuşma sırasında ara PCM gelmemeli (580ms VAD sessizliğe düşmeden 300ms arayla konuşma)
+    vi.advanceTimersByTime(300);
+    emitSamples(speech);
+    vi.advanceTimersByTime(300);
     emitSamples(speech);
     expect(partials).toHaveLength(0);
 
     // >= 1.2 sn sonra ilk kısmi PCM gönderilir
-    vi.advanceTimersByTime(700);
+    vi.advanceTimersByTime(300);
+    emitSamples(speech);
+    vi.advanceTimersByTime(350);
     emitSamples(speech);
     expect(partials).toHaveLength(1);
     expect(partials[0]!.length).toBeGreaterThan(16);
@@ -492,12 +501,130 @@ describe('HeySovraVoiceRecorder — adaptif VAD zaman aşımı ve elle durdurma'
     emitSamples(speech);
     expect(partials).toHaveLength(1);
 
-    // Bir 1.2 sn daha geçince ikinci kısmi PCM gönderilir
-    vi.advanceTimersByTime(1_000);
+    // Bir 1.2 sn daha sürekli konuşunca ikinci kısmi PCM gönderilir
+    vi.advanceTimersByTime(300);
+    emitSamples(speech);
+    vi.advanceTimersByTime(300);
+    emitSamples(speech);
+    vi.advanceTimersByTime(350);
     emitSamples(speech);
     expect(partials).toHaveLength(2);
 
     recorder.cancel();
     expect(levels.at(-1)).toBe(0);
+  });
+
+  it('canlı dikte istemcisiyle ~200ms PCM16 parçalarını anlık akıtır, onLiveTranscript üretir ve finishDictationStream sonrası liveTranscript döner', async () => {
+    vi.useFakeTimers();
+    const { emitSamples } = setupMockAudioEnv();
+
+    const startDictationStream = vi.fn(async () => ({
+      success: true as const,
+      data: { sessionId: 'stream-1', sampleRate: 16_000 },
+    }));
+    let pushCount = 0;
+    const pushDictationChunk = vi.fn(async () => {
+      pushCount += 1;
+      return {
+        success: true as const,
+        data: {
+          text: pushCount === 1 ? 'eee saat kaç' : 'saat kaç oldu',
+          isEndpoint: false,
+        },
+      };
+    });
+    const finishDictationStream = vi.fn(async () => ({
+      success: true as const,
+      data: { text: 'saat kaç oldu' },
+    }));
+    const cancelDictationStream = vi.fn(async () => {});
+
+    const streamingClient: StreamingDictationClient = {
+      startDictationStream,
+      pushDictationChunk,
+      finishDictationStream,
+      cancelDictationStream,
+    };
+
+    const liveTexts: string[] = [];
+    const onComplete = vi.fn();
+    const onPartialPcm = vi.fn();
+    const recorder = new HeySovraVoiceRecorder();
+
+    const started = await recorder.start({
+      streamingClient,
+      onLiveTranscript: (t) => liveTexts.push(t),
+      onPartialPcm,
+      onComplete,
+    });
+    expect(started).toBe(true);
+    expect(startDictationStream).toHaveBeenCalledTimes(1);
+
+    // 4096 örnek (> 3200 eşik) gönderince hemen pushDictationChunk tetiklenmeli
+    const speech = new Float32Array(4096);
+    for (let i = 0; i < speech.length; i += 1) {
+      speech[i] = i % 2 === 0 ? 0.14 : -0.14;
+    }
+    emitSamples(speech);
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(pushDictationChunk).toHaveBeenCalledTimes(1);
+    expect(liveTexts).toEqual(['saat kaç']);
+    expect(onPartialPcm).not.toHaveBeenCalled();
+
+    vi.advanceTimersByTime(220);
+    emitSamples(speech);
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(pushDictationChunk).toHaveBeenCalledTimes(2);
+    expect(liveTexts).toEqual(['saat kaç', 'saat kaç oldu']);
+
+    // 580ms sessizlik sonrası otomatik finalize olur ve liveTranscript ile döner (pcm16Base64: '')
+    vi.advanceTimersByTime(650);
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(finishDictationStream).toHaveBeenCalledWith(
+      { sessionId: 'stream-1' },
+      expect.any(Object)
+    );
+    expect(onComplete).toHaveBeenCalledTimes(1);
+    expect(onComplete.mock.calls[0]?.[0]).toMatchObject({
+      pcm16Base64: '',
+      liveTranscript: 'saat kaç oldu',
+      hadSpeech: true,
+      reason: 'silence',
+    });
+  });
+
+  it('startDictationStream başarısız olursa otomatik olarak toplu PCM16 yedeğine düşer', async () => {
+    vi.useFakeTimers();
+    const { emitSamples } = setupMockAudioEnv();
+
+    const streamingClient: StreamingDictationClient = {
+      startDictationStream: vi.fn(async () => ({
+        success: false as const,
+        error: { type: 'local_stt_unavailable', message: 'not installed' },
+      })),
+      pushDictationChunk: vi.fn(),
+      finishDictationStream: vi.fn(),
+      cancelDictationStream: vi.fn(async () => {}),
+    };
+
+    const onComplete = vi.fn();
+    const recorder = new HeySovraVoiceRecorder();
+    await recorder.start({ streamingClient, onComplete });
+
+    const speech = new Float32Array(4096).fill(0.1);
+    emitSamples(speech);
+    vi.advanceTimersByTime(400);
+    recorder.stop();
+
+    expect(onComplete).toHaveBeenCalledTimes(1);
+    expect(onComplete.mock.calls[0]?.[0]?.liveTranscript).toBeUndefined();
+    expect(onComplete.mock.calls[0]?.[0]?.pcm16Base64.length).toBeGreaterThan(16);
   });
 });

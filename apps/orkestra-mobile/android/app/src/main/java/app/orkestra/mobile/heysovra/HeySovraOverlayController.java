@@ -77,6 +77,8 @@ public final class HeySovraOverlayController {
     private ScrollView messagesScrollView;
     private LinearLayout messagesListLayout;
     private TextView emptyHintView;
+    private TextView livePartialTextView;
+    private TextView streamingReplyTextView;
     private LinearLayout approvalsContainer;
     private LinearLayout contextRowLayout;
     private LinearLayout attachmentChipsLayout;
@@ -219,6 +221,45 @@ public final class HeySovraOverlayController {
 
     public void appendUserMessage(String text) {
         state.appendUserMessage(text);
+        mainHandler.post(() -> {
+            if (attached) {
+                renderStateOnMain();
+            }
+        });
+    }
+
+    /** Canlı SpeechRecognizer ara metnini kayan panelde anlık balon olarak gösterir. */
+    public void setLivePartialTranscript(String partial) {
+        state.setLivePartialTranscript(partial);
+        mainHandler.post(() -> {
+            if (!attached) return;
+            String current = state.getLivePartialTranscript();
+            if (!current.isEmpty() && livePartialTextView != null) {
+                livePartialTextView.setText(current);
+                updateMessagesScrollHeightOnMain();
+                return;
+            }
+            renderStateOnMain();
+        });
+    }
+
+    /** Hydrogen `reply-delta` canlı yanıt metnini kayan panelde yerinde günceller. */
+    public void setStreamingReplyDelta(String turnId, String text) {
+        state.setStreamingReplyDelta(turnId, text);
+        mainHandler.post(() -> {
+            if (!attached) return;
+            String current = state.getStreamingReplyText();
+            if (!current.isEmpty() && streamingReplyTextView != null) {
+                streamingReplyTextView.setText(current);
+                updateMessagesScrollHeightOnMain();
+                return;
+            }
+            renderStateOnMain();
+        });
+    }
+
+    public void clearStreamingReply() {
+        state.clearStreamingReply();
         mainHandler.post(() -> {
             if (attached) {
                 renderStateOnMain();
@@ -1172,8 +1213,12 @@ public final class HeySovraOverlayController {
 
         if (messagesListLayout != null && messagesScrollView != null) {
             messagesListLayout.removeAllViews();
+            livePartialTextView = null;
+            streamingReplyTextView = null;
             List<HeySovraOverlayState.MessageItem> items = state.snapshotMessages();
-            if (items.isEmpty()) {
+            String livePartial = state.getLivePartialTranscript();
+            String streamingReply = state.getStreamingReplyText();
+            if (items.isEmpty() && livePartial.isEmpty() && streamingReply.isEmpty()) {
                 if (phase == HeySovraOverlayState.Phase.THINKING) {
                     emptyHintView.setText("Düşünüyor…");
                 } else {
@@ -1184,24 +1229,83 @@ public final class HeySovraOverlayController {
                 for (HeySovraOverlayState.MessageItem item : items) {
                     messagesListLayout.addView(buildMessageRow(item));
                 }
+                if (!livePartial.isEmpty()) {
+                    messagesListLayout.addView(buildLivePartialRow(livePartial));
+                }
+                if (!streamingReply.isEmpty()) {
+                    messagesListLayout.addView(buildStreamingReplyRow(streamingReply));
+                }
             }
 
-            DisplayMetrics metrics = context.getResources().getDisplayMetrics();
-            int maxScrollPx = Math.min(dp(220), Math.round(metrics.heightPixels * 0.34f));
-            messagesScrollView.measure(
-                    View.MeasureSpec.makeMeasureSpec(
-                            Math.max(dp(260), metrics.widthPixels - dp(48)),
-                            View.MeasureSpec.AT_MOST),
-                    View.MeasureSpec.makeMeasureSpec(maxScrollPx, View.MeasureSpec.AT_MOST));
-            LinearLayout.LayoutParams lp = (LinearLayout.LayoutParams) messagesScrollView.getLayoutParams();
-            lp.height = Math.min(messagesScrollView.getMeasuredHeight(), maxScrollPx);
-            messagesScrollView.setLayoutParams(lp);
-            messagesScrollView.post(() -> messagesScrollView.fullScroll(View.FOCUS_DOWN));
+            updateMessagesScrollHeightOnMain();
         }
 
         renderApprovalsOnMain();
         renderContextRowOnMain();
         updateSendButtonState();
+    }
+
+    private void updateMessagesScrollHeightOnMain() {
+        if (messagesScrollView == null) return;
+        DisplayMetrics metrics = context.getResources().getDisplayMetrics();
+        int maxScrollPx = Math.min(dp(220), Math.round(metrics.heightPixels * 0.34f));
+        messagesScrollView.measure(
+                View.MeasureSpec.makeMeasureSpec(
+                        Math.max(dp(260), metrics.widthPixels - dp(48)),
+                        View.MeasureSpec.AT_MOST),
+                View.MeasureSpec.makeMeasureSpec(maxScrollPx, View.MeasureSpec.AT_MOST));
+        LinearLayout.LayoutParams lp = (LinearLayout.LayoutParams) messagesScrollView.getLayoutParams();
+        lp.height = Math.min(messagesScrollView.getMeasuredHeight(), maxScrollPx);
+        messagesScrollView.setLayoutParams(lp);
+        messagesScrollView.post(() -> messagesScrollView.fullScroll(View.FOCUS_DOWN));
+    }
+
+    private View buildLivePartialRow(String text) {
+        LinearLayout row = new LinearLayout(context);
+        row.setOrientation(LinearLayout.VERTICAL);
+        row.setGravity(Gravity.END);
+        LinearLayout.LayoutParams rowLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT);
+        rowLp.bottomMargin = dp(8);
+        row.setLayoutParams(rowLp);
+
+        TextView bubble = new TextView(context);
+        bubble.setText(text);
+        bubble.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
+        bubble.setLineSpacing(dp(2), 1.0f);
+        bubble.setPadding(dp(12), dp(8), dp(12), dp(8));
+        bubble.setMaxWidth(dp(320));
+        bubble.setTextColor(Color.parseColor("#E2E8F0"));
+        bubble.setBackground(makeRoundedDrawable(
+                Color.parseColor("#1D2636"), dp(16), dp(1), Color.parseColor("#6634D399")));
+        livePartialTextView = bubble;
+        row.addView(bubble);
+        return row;
+    }
+
+    private View buildStreamingReplyRow(String text) {
+        LinearLayout row = new LinearLayout(context);
+        row.setOrientation(LinearLayout.VERTICAL);
+        row.setGravity(Gravity.START);
+        LinearLayout.LayoutParams rowLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT);
+        rowLp.bottomMargin = dp(8);
+        row.setLayoutParams(rowLp);
+
+        TextView bubble = new TextView(context);
+        bubble.setText(text);
+        bubble.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
+        bubble.setLineSpacing(dp(2), 1.0f);
+        bubble.setPadding(dp(12), dp(8), dp(12), dp(8));
+        bubble.setMaxWidth(dp(320));
+        bubble.setTextColor(Color.parseColor("#F1F5F9"));
+        bubble.setBackground(makeRoundedDrawable(
+                Color.parseColor("#191E2A"), dp(16), dp(1), Color.parseColor("#4D7DD3FC")));
+        streamingReplyTextView = bubble;
+        row.addView(bubble);
+        return row;
     }
 
     private View buildMessageRow(HeySovraOverlayState.MessageItem item) {

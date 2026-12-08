@@ -85,6 +85,8 @@ public final class HeySovraHostRpc {
 
         default void onReplyAutoRelisten(String messageId, boolean autoRelisten) {}
 
+        default void onReplyDelta(String turnId, String text) {}
+
         default void onApprovalStateChanged(ApprovalStateSnapshot snapshot) {}
 
         default void onClientAction(HeySovraPhoneActions.ClientAction action) {}
@@ -1719,6 +1721,28 @@ public final class HeySovraHostRpc {
         }
     }
 
+    private void dispatchReplyDelta(String turnId, String text) {
+        ExecutorService exec = this.eventExecutor;
+        if (eventListener == null || text == null || text.trim().isEmpty() || stopped || exec == null || exec.isShutdown()) {
+            return;
+        }
+        String cleanTurnId = turnId == null ? "" : turnId.trim();
+        try {
+            exec.execute(() -> {
+                if (stopped) return;
+                EventListener listener = this.eventListener;
+                if (listener == null) return;
+                try {
+                    listener.onReplyDelta(cleanTurnId, text);
+                } catch (Throwable error) {
+                    logW("EventListener.onReplyDelta error: "
+                            + error.getClass().getSimpleName() + ": " + error.getMessage());
+                }
+            });
+        } catch (RuntimeException ignored) {
+        }
+    }
+
     private void dispatchClientAction(String messageId, HeySovraPhoneActions.ClientAction action) {
         ExecutorService exec = this.eventExecutor;
         if (eventListener == null || action == null || stopped || exec == null || exec.isShutdown()) return;
@@ -2179,6 +2203,14 @@ public final class HeySovraHostRpc {
                 String eventChannel = event.optString("channel", "");
                 if (!eventChannel.isEmpty() && !"mobile".equals(eventChannel)) return;
                 String eventType = event.optString("type", "");
+                if ("reply-delta".equals(eventType)) {
+                    String turnId = event.optString("turnId", "").trim();
+                    String deltaText = event.optString("text", "");
+                    if (!deltaText.trim().isEmpty()) {
+                        dispatchReplyDelta(turnId, deltaText);
+                    }
+                    return;
+                }
                 if ("state".equals(eventType) || "reply".equals(eventType) || "task-dispatched".equals(eventType)) {
                     if (event.has("state") || event.has("pendingConfirmation") || event.has("pendingPermissions")) {
                         dispatchApprovalStateChanged(parseApprovalState(event));

@@ -294,10 +294,37 @@
 .hey-sovra-overlay-interim-text {
   min-width: 0;
   flex: 1 1 auto;
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
   overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  word-break: break-word;
   color: rgba(241, 245, 249, 0.92);
+}
+
+.hey-sovra-overlay-bubble-streaming {
+  border-color: rgba(125, 211, 252, 0.24);
+}
+
+.hey-sovra-overlay-stream-caret {
+  display: inline-block;
+  width: 6px;
+  height: 12px;
+  margin-left: 4px;
+  border-radius: 2px;
+  vertical-align: -1px;
+  background: rgba(125, 211, 252, 0.85);
+  animation: hey-sovra-stream-caret-blink 0.9s ease-in-out infinite;
+}
+
+@keyframes hey-sovra-stream-caret-blink {
+  0%,
+  100% {
+    opacity: 0.25;
+  }
+  50% {
+    opacity: 1;
+  }
 }
 
 .hey-sovra-overlay-interim-placeholder {

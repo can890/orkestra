@@ -240,9 +240,10 @@ export type HeySovraTriggerWakeInput = {
 };
 
 export type HeySovraEvent = {
-  type: 'state' | 'wake' | 'reply' | 'task-dispatched' | 'audio';
+  type: 'state' | 'wake' | 'reply' | 'reply-delta' | 'task-dispatched' | 'audio';
   channel?: HeySovraChannel;
-  state: HeySovraState;
+  state?: HeySovraState;
+  text?: string;
   message?: HeySovraMessage;
   wakeSource?: string;
   autoListen?: boolean;

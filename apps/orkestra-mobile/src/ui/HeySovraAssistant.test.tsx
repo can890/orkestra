@@ -2038,4 +2038,258 @@ describe('HeySovraAssistant announcements and task completion toggle', () => {
 
     delete (window as unknown as { SovraHeySovra?: unknown }).SovraHeySovra;
   });
+
+  it('streams live partial transcript, sends direct sendMessage without processVoiceClip, and renders reply-delta live before final reply', async () => {
+    const calls: Array<{ path: string; input: unknown }> = [];
+    let pushUpdate: ((update: { delta?: unknown }) => void) | null = null;
+    let resolveSendMessage: ((value: unknown) => void) | null = null;
+
+    const startInAppListen = vi.fn(() => JSON.stringify({ ok: true }));
+    const stopInAppListen = vi.fn();
+    const cancelInAppListen = vi.fn();
+    const readClipboardJson = vi.fn(() =>
+      JSON.stringify({
+        ok: true,
+        attachment: {
+          kind: 'clipboard',
+          mimeType: 'text/plain',
+          text: 'Hata satırı 42',
+          label: 'Pano metni',
+        },
+      })
+    );
+
+    (window as unknown as { SovraHeySovra?: Record<string, unknown> }).SovraHeySovra = {
+      getStatusJson: () =>
+        JSON.stringify({
+          supported: true,
+          enabled: true,
+          running: true,
+          hasMicPermission: true,
+          hasOverlayPermission: true,
+          ignoringBatteryOptimizations: true,
+          speakWhenLocked: true,
+          state: 'listening',
+        }),
+      startInAppListen,
+      stopInAppListen,
+      cancelInAppListen,
+      readClipboardJson,
+    };
+
+    const connection: HeySovraConnection = {
+      async call(path, input) {
+        calls.push({ path, input });
+        if (path === 'heySovra.getState') {
+          return {
+            messages: [],
+            conversations: [],
+            settings: {
+              wakeWordEnabled: true,
+              autoSpeakReplies: false,
+              announceTaskCompletions: true,
+            },
+            busy: false,
+          };
+        }
+        if (path === 'heySovra.sendMessage') {
+          return new Promise((resolve) => {
+            resolveSendMessage = resolve;
+          });
+        }
+        return {};
+      },
+      async attach(_topic, push) {
+        pushUpdate = push;
+        return () => undefined;
+      },
+    };
+
+    activeHost = document.createElement('div');
+    document.body.appendChild(activeHost);
+    activeRoot = createRoot(activeHost);
+
+    await act(async () => {
+      activeRoot?.render(
+        <HeySovraAssistant
+          connection={connection}
+          hosts={[]}
+          connected
+          inChat={false}
+          onOpenConversation={() => undefined}
+        />
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const orb = activeHost.querySelector('button.hey-sovra-orb') as HTMLButtonElement | null;
+    await act(async () => {
+      orb?.click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    // Pano eki ekle ki canlı dikte sonunda doğrudan sendMessage'a eklendiği de doğrulansın.
+    const clipBtn = Array.from(activeHost.querySelectorAll('button.hey-sovra-context-btn')).find(
+      (b) => b.textContent?.trim() === 'Pano'
+    ) as HTMLButtonElement | undefined;
+    await act(async () => {
+      clipBtn?.click();
+      await Promise.resolve();
+    });
+    expect(activeHost.textContent).toContain('Pano eklendi');
+
+    // Mikrofon butonuna bas -> Android yerel canlı dikte başlasın.
+    const micBtn = activeHost.querySelector('button.hey-sovra-mic-btn') as HTMLButtonElement | null;
+    expect(micBtn).not.toBeNull();
+    await act(async () => {
+      micBtn?.click();
+      await Promise.resolve();
+    });
+    expect(startInAppListen).toHaveBeenCalledTimes(1);
+
+    // 1) Canlı kelime kelime ara metin olayları ekranda anlık balonda görünmeli.
+    await act(async () => {
+      window.dispatchEvent(
+        new CustomEvent('sovra:hey-sovra', {
+          detail: { type: 'inapp-started', mode: 'live-dictation' },
+        })
+      );
+      window.dispatchEvent(
+        new CustomEvent('sovra:hey-sovra', {
+          detail: { type: 'inapp-partial', text: 'Bu hatayı' },
+        })
+      );
+    });
+    let livePartialEl = activeHost.querySelector('[data-live-partial="true"]');
+    expect(livePartialEl?.textContent).toBe('Bu hatayı');
+
+    await act(async () => {
+      window.dispatchEvent(
+        new CustomEvent('sovra:hey-sovra', {
+          detail: { type: 'inapp-partial', text: 'Bu hatayı incele' },
+        })
+      );
+    });
+    livePartialEl = activeHost.querySelector('[data-live-partial="true"]');
+    expect(livePartialEl?.textContent).toBe('Bu hatayı incele');
+
+    // 2) Konuşma bitince `inapp-final` gelir -> sıfır ses yükleme, doğrudan `heySovra.sendMessage`!
+    await act(async () => {
+      window.dispatchEvent(
+        new CustomEvent('sovra:hey-sovra', {
+          detail: { type: 'inapp-final', text: 'Bu hatayı incele' },
+        })
+      );
+      await Promise.resolve();
+    });
+    expect(activeHost.querySelector('[data-live-partial="true"]')).toBeNull();
+    expect(calls.filter((c) => c.path === 'heySovra.processVoiceClip')).toHaveLength(0);
+    const sendCall = calls.find((c) => c.path === 'heySovra.sendMessage');
+    expect(sendCall).toBeDefined();
+    expect(sendCall?.input).toMatchObject({
+      text: 'Bu hatayı incele',
+      source: 'mobile',
+      attachments: [
+        {
+          kind: 'clipboard',
+          mimeType: 'text/plain',
+          text: 'Hata satırı 42',
+        },
+      ],
+    });
+
+    // 3) Hydrogen canlı `reply-delta` akışı geldiğinde canlı yanıt balonu anında görünmeli; desktop kanalı yoksayılmalı.
+    await act(async () => {
+      pushUpdate?.({
+        delta: {
+          event: {
+            type: 'reply-delta',
+            channel: 'desktop',
+            turnId: 'turn-mac-ignored',
+            text: 'Masaüstü mesajı görünmemeli',
+          },
+        },
+      });
+      pushUpdate?.({
+        delta: {
+          event: {
+            type: 'reply-delta',
+            channel: 'mobile',
+            turnId: 'turn-live-1',
+            text: 'Satır 42 incelemesi',
+          },
+        },
+      });
+    });
+    let deltaBubble = activeHost.querySelector('[data-reply-delta="true"]');
+    expect(deltaBubble?.textContent).toBe('Satır 42 incelemesi');
+    expect(activeHost.textContent).not.toContain('Masaüstü mesajı görünmemeli');
+
+    await act(async () => {
+      pushUpdate?.({
+        delta: {
+          event: {
+            type: 'reply-delta',
+            channel: 'mobile',
+            turnId: 'turn-live-1',
+            text: 'Satır 42 incelemesi tamamlandı, eksik null kontrolü var.',
+          },
+        },
+      });
+    });
+    deltaBubble = activeHost.querySelector('[data-reply-delta="true"]');
+    expect(deltaBubble?.textContent).toBe(
+      'Satır 42 incelemesi tamamlandı, eksik null kontrolü var.'
+    );
+
+    // 4) Kesin yanıt gelince canlı akış balonu kaldırılıp tek kesin asistan mesajıyla değişmeli.
+    const finalText = 'Satır 42 incelemesi tamamlandı, eksik null kontrolü var.';
+    await act(async () => {
+      resolveSendMessage?.({
+        success: true,
+        data: {
+          message: {
+            id: 'm-final-42',
+            role: 'assistant',
+            text: finalText,
+            createdAt: Date.now(),
+          },
+          state: {
+            messages: [
+              {
+                id: 'u-42',
+                role: 'user',
+                text: 'Bu hatayı incele',
+                createdAt: Date.now() - 500,
+              },
+              {
+                id: 'm-final-42',
+                role: 'assistant',
+                text: finalText,
+                createdAt: Date.now(),
+              },
+            ],
+            conversations: [],
+            settings: {
+              wakeWordEnabled: true,
+              autoSpeakReplies: false,
+              announceTaskCompletions: true,
+            },
+            busy: false,
+          },
+        },
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(activeHost.querySelector('[data-reply-delta="true"]')).toBeNull();
+    const assistantBubbles = activeHost.querySelectorAll('.hey-sovra-bubble.is-assistant');
+    expect(assistantBubbles).toHaveLength(1);
+    expect(assistantBubbles[0]?.textContent).toContain(finalText);
+
+    delete (window as unknown as { SovraHeySovra?: unknown }).SovraHeySovra;
+  });
 });

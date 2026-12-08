@@ -62,9 +62,27 @@ public class HeySovraHostRpcTest {
         assertFalse(HeySovraWakeService.shouldAutoStartOnAppResume(true, false, false));
 
         assertEquals(3, HeySovraWakeService.WAKE_MIN_SPEECH_BLOCKS);
+        assertEquals(5, HeySovraWakeService.WAKE_SILENCE_BLOCKS);
+        assertEquals(6, HeySovraWakeService.CMD_SILENCE_BLOCKS);
+        assertEquals(5, HeySovraWakeService.FOLLOWUP_SILENCE_BLOCKS);
+        assertEquals(160L, HeySovraWakeService.CHIME_ECHO_DRAIN_MS);
         assertEquals(115.0, HeySovraWakeService.MIN_SPEECH_RMS, 1e-6);
         assertEquals(60, HeySovraWakeService.FOLLOWUP_START_WAIT_BLOCKS);
         assertEquals(5, HeySovraWakeService.MAX_FOLLOWUP_TURNS);
+
+        // Ekran açık + kilitli değilken canlı SpeechRecognizer kullanılır; ekran kapalı veya kilitliyken AudioRecord korunur.
+        assertTrue(HeySovraWakeService.shouldUseLiveDictationForOverlay(true, false, true));
+        assertFalse(HeySovraWakeService.shouldUseLiveDictationForOverlay(false, false, true));
+        assertFalse(HeySovraWakeService.shouldUseLiveDictationForOverlay(true, true, true));
+        assertFalse(HeySovraWakeService.shouldUseLiveDictationForOverlay(true, false, false));
+
+        // Canlı dikte duraklatma / devam ettirme bayrakları AudioRecord çakışmasını önler.
+        HeySovraWakeService.pauseMicForLiveDictation();
+        assertTrue(HeySovraWakeService.isLiveDictationMicPaused());
+        assertTrue(HeySovraWakeService.shouldYieldMicrophone(AudioManager.MODE_NORMAL, false, true));
+        HeySovraWakeService.resumeMicAfterLiveDictation();
+        assertFalse(HeySovraWakeService.isLiveDictationMicPaused());
+        assertFalse(HeySovraWakeService.shouldYieldMicrophone(AudioManager.MODE_NORMAL, false, false));
 
         assertTrue(HeySovraWakeService.isBareWakeTranscript("Hey Sovra"));
         assertTrue(HeySovraWakeService.isBareWakeTranscript("Hey sonra"));
@@ -406,6 +424,69 @@ public class HeySovraHostRpcTest {
                 assertEquals("audio/mpeg", receivedMime.get());
                 assertEquals("Görev tamamlandı.", receivedText.get());
                 assertTrue(rpc.isConnected());
+            } finally {
+                rpc.shutdown();
+            }
+        }
+    }
+
+    @Test
+    public void dispatchesMobileReplyDeltaEventsAndFiltersDesktopReplyDeltas() throws Exception {
+        byte[] secret = RemoteCrypto.randomBytes(32);
+        AtomicReference<String> receivedAuthChannel = new AtomicReference<>("");
+        AtomicReference<String> attachedTopic = new AtomicReference<>("");
+        CountDownLatch deltaLatch = new CountDownLatch(2);
+        List<String> receivedDeltas = new CopyOnWriteArrayList<>();
+
+        List<JSONObject> eventsToPush = new ArrayList<>();
+        // Masaüstü reply-delta olayı filtrelenmeli.
+        eventsToPush.add(new JSONObject()
+                .put("type", "reply-delta")
+                .put("channel", "desktop")
+                .put("turnId", "turn-desktop-1")
+                .put("text", "Masaüstü akışı"));
+        // Mobil reply-delta olayları sırayla ulaşmalı.
+        eventsToPush.add(new JSONObject()
+                .put("type", "reply-delta")
+                .put("channel", "mobile")
+                .put("turnId", "turn-mob-1")
+                .put("text", "Hava bugün"));
+        eventsToPush.add(new JSONObject()
+                .put("type", "reply-delta")
+                .put("channel", "mobile")
+                .put("turnId", "turn-mob-1")
+                .put("text", "Hava bugün güneşli ve 22 derece."));
+
+        try (MockHandshakeServer server = new MockHandshakeServer(
+                secret, "heySovra", receivedAuthChannel, false, null, true, eventsToPush, attachedTopic)) {
+            HostConfig host = new HostConfig(
+                    "mac-delta",
+                    "Delta Mac",
+                    Collections.singletonList("127.0.0.1"),
+                    server.port(),
+                    "dev-hey-sovra",
+                    secret);
+            HeySovraHostRpc rpc = new HeySovraHostRpc(() -> Collections.singletonList(host), null);
+            rpc.setEventListener(new HeySovraHostRpc.EventListener() {
+                @Override
+                public void onAnnouncementAudio(
+                        String messageId, String audioBase64, String audioMimeType, String text) {}
+
+                @Override
+                public void onReplyDelta(String turnId, String text) {
+                    receivedDeltas.add(turnId + ":" + text);
+                    deltaLatch.countDown();
+                }
+            });
+            rpc.start();
+            try {
+                assertTrue("Expected mobile reply-delta events", deltaLatch.await(5, TimeUnit.SECONDS));
+                Thread.sleep(80L);
+                assertEquals(
+                        Arrays.asList(
+                                "turn-mob-1:Hava bugün",
+                                "turn-mob-1:Hava bugün güneşli ve 22 derece."),
+                        receivedDeltas);
             } finally {
                 rpc.shutdown();
             }

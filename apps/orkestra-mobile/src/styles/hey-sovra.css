@@ -771,6 +771,24 @@
   border-bottom-left-radius: 6px;
 }
 
+.hey-sovra-bubble.is-live-partial {
+  opacity: 0.9;
+  border-style: dashed;
+  border-color: rgba(110, 231, 183, 0.52);
+}
+
+.hey-sovra-bubble.is-streaming {
+  border-color: rgba(125, 211, 252, 0.36);
+}
+
+[data-theme='light'] .hey-sovra-bubble.is-live-partial {
+  border-color: rgba(5, 150, 105, 0.45);
+}
+
+[data-theme='light'] .hey-sovra-bubble.is-streaming {
+  border-color: rgba(37, 99, 235, 0.34);
+}
+
 /* ── Proje Görevi Aksiyon Kartı ───────────────────────────────────────────── */
 
 .hey-sovra-task-card {

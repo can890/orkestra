@@ -172,13 +172,18 @@ describe('remote-payload-guard', () => {
     });
 
     emitUpdate!(makeUpdate({ event: { type: 'reply', channel: 'desktop' } }));
+    emitUpdate!(makeUpdate({ event: { type: 'reply-delta', channel: 'desktop', turnId: 't1', text: 'gizli' } }));
     emitUpdate!(makeUpdate({ event: { type: 'reply' } }));
     emitUpdate!(makeUpdate({ event: { type: 'reply', channel: 123 } }));
     emitUpdate!(makeUpdate({}));
+    emitUpdate!(makeUpdate({ event: { type: 'reply-delta', channel: 'mobile', turnId: 't2', text: 'canlı' } }));
     emitUpdate!(makeUpdate({ event: { type: 'reply', channel: 'mobile' } }));
 
-    expect(received).toHaveLength(1);
-    expect(received[0]!.delta).toEqual({ event: { type: 'reply', channel: 'mobile' } });
+    expect(received).toHaveLength(2);
+    expect(received[0]!.delta).toEqual({
+      event: { type: 'reply-delta', channel: 'mobile', turnId: 't2', text: 'canlı' },
+    });
+    expect(received[1]!.delta).toEqual({ event: { type: 'reply', channel: 'mobile' } });
   });
 
   it('forwards desktop task announcements on heySovra.events when allowAllAnnouncements is enabled while still failing closed on malformed events', () => {

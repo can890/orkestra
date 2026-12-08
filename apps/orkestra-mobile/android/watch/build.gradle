@@ -10,8 +10,8 @@ android {
         applicationId "app.orkestra.mobile"
         minSdkVersion 30
         targetSdkVersion rootProject.ext.targetSdkVersion
-        versionCode 200156
-        versionName "1.2.156"
+        versionCode 200157
+        versionName "1.2.157"
     }
 
     buildTypes {

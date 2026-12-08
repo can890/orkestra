@@ -128,4 +128,47 @@ public class HeySovraOverlayStateTest {
         assertTrue(HeySovraOverlayState.shouldEmitAudioLevel(1_020L, 1_000L, 0.2f, 0f));
         assertTrue(HeySovraOverlayState.shouldEmitAudioLevel(1_070L, 1_000L, 0.2f, 0.5f));
     }
+
+    @Test
+    public void managesLivePartialTranscriptAndStreamingReplyDeltaFinalization() {
+        HeySovraOverlayState state = new HeySovraOverlayState();
+        state.setPhase(HeySovraOverlayState.Phase.LISTENING, "");
+
+        state.setLivePartialTranscript("Bugün hava");
+        assertEquals("Bugün hava", state.getLivePartialTranscript());
+        state.setLivePartialTranscript("Bugün hava nasıl");
+        assertEquals("Bugün hava nasıl", state.getLivePartialTranscript());
+
+        // Kullanıcı mesajı kesinleşince canlı ara metin temizlenir.
+        state.appendUserMessage("Bugün hava nasıl");
+        assertEquals("", state.getLivePartialTranscript());
+        assertEquals(1, state.snapshotMessages().size());
+
+        // Hydrogen reply-delta geldikçe canlı asistan metni yerinde güncellenir.
+        state.setPhase(HeySovraOverlayState.Phase.THINKING, "");
+        state.setStreamingReplyDelta("turn-9", "İstanbul'da hava");
+        assertTrue(state.hasStreamingReply());
+        assertEquals("turn-9", state.getStreamingReplyTurnId());
+        assertEquals("İstanbul'da hava", state.getStreamingReplyText());
+
+        state.setStreamingReplyDelta("turn-9", "İstanbul'da hava güneşli ve 22 derece.");
+        assertEquals("İstanbul'da hava güneşli ve 22 derece.", state.getStreamingReplyText());
+        // Kesinleşmeden önce mesaj listesine yinelenmiş kayıt eklenmez.
+        assertEquals(1, state.snapshotMessages().size());
+
+        // Kesin yanıt gelince canlı akış satırı temizlenip tek kesin asistan mesajına dönüşür.
+        state.appendAssistantMessage(
+                "İstanbul'da hava güneşli ve 22 derece.", "mac-1", "", "", "");
+        assertFalse(state.hasStreamingReply());
+        assertEquals("", state.getStreamingReplyText());
+        assertEquals(2, state.snapshotMessages().size());
+        assertEquals(HeySovraOverlayState.Role.ASSISTANT, state.snapshotMessages().get(1).role);
+        assertEquals("İstanbul'da hava güneşli ve 22 derece.", state.snapshotMessages().get(1).text);
+
+        // Hata aşamasına geçilince yarım kalan canlı akış metni sıfırlanır.
+        state.setStreamingReplyDelta("turn-10", "Yarım kalan");
+        assertTrue(state.hasStreamingReply());
+        state.setPhase(HeySovraOverlayState.Phase.ERROR, "Bağlantı koptu");
+        assertFalse(state.hasStreamingReply());
+    }
 }

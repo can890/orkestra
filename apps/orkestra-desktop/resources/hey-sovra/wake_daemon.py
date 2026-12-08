@@ -35,7 +35,7 @@ FRAME_BYTES = FRAME_SAMPLES * 2  # Int16 mono
 
 VAD_MIN_RMS = float(os.environ.get("SOVRA_WAKE_RMS_THRESHOLD", "0.010"))
 INITIAL_NOISE_FLOOR = 0.004
-SILENCE_FRAMES_TO_END = 9       # ~0.9 sn sessizlik -> konuşma bitti
+SILENCE_FRAMES_TO_END = 6       # ~0.6 sn sessizlik -> konuşma bitti
 MAX_SPEECH_FRAMES = 120         # ~12.0 sn üst pencere (tek nefeste uzun komutlar kesilmesin)
 PRE_ROLL_FRAMES = 3             # ~0.3 sn konuşma öncesi tampon
 WAKE_COOLDOWN_SEC = 2.2
@@ -43,7 +43,7 @@ BRIDGE_META_REFRESH_SEC = 0.4
 CHIME_DRAIN_FRAMES = 5          # ~0.45-0.50 sn uyandırma sesi yankı boşaltma
 FOLLOWUP_WAIT_FRAMES = 65       # ~6.5 sn takip komutu bekleme
 FOLLOWUP_MIN_VOICED_FRAMES = 3  # ~0.30 sn (en az 3 sesli kare) gerçek konuşma eşiği
-FOLLOWUP_SILENCE_FRAMES = 9     # ~0.85-0.9 sn sessizlik -> takip komutu bitti
+FOLLOWUP_SILENCE_FRAMES = 6     # ~0.6 sn sessizlik -> takip komutu bitti
 FOLLOWUP_MAX_FRAMES = 100       # ~10.0 sn takip komutu üst süresi
 AUDIO_READ_TIMEOUT_SEC = 10.0   # 10 sn boyunca kare gelmezse ses sürecini yeniden başlat
 MEDIA_DUCK_TIMEOUT_SEC = 0.5    # osascript kısma/geri alma üst bekleme süresi

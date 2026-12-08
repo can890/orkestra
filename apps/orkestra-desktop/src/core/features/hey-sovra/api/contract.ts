@@ -220,9 +220,10 @@ export const heySovraStateSchema = z.object({
 export type HeySovraState = z.infer<typeof heySovraStateSchema>;
 
 export const heySovraEventSchema = z.object({
-  type: z.enum(['state', 'wake', 'reply', 'task-dispatched', 'audio']),
+  type: z.enum(['state', 'wake', 'reply', 'reply-delta', 'task-dispatched', 'audio']),
   channel: heySovraChannelSchema,
-  state: heySovraStateSchema,
+  state: heySovraStateSchema.optional(),
+  text: z.string().optional(),
   message: heySovraMessageSchema.optional(),
   wakeSource: heySovraWakeSourceSchema.optional(),
   autoListen: z.boolean().optional(),
