@@ -108,6 +108,7 @@ public final class HeySovraWakeService extends Service {
     private static volatile InAppCaptureSession activeInAppSession = null;
 
     private static volatile boolean running = false;
+    private static volatile boolean audioLoopAlive = false;
     private static volatile String liveState = HeySovraPrefs.STATUS_OFF;
 
     private Handler main;
@@ -164,6 +165,15 @@ public final class HeySovraWakeService extends Service {
         return running;
     }
 
+    /** Servisin hem ön planda hem de canlı mikrofon döngüsüyle gerçekten dinlediğini doğrular. */
+    public static boolean isHealthy() {
+        return running && audioLoopAlive;
+    }
+
+    static boolean shouldAutoStartOnAppResume(boolean enabled, boolean micGranted, boolean healthy) {
+        return enabled && micGranted && !healthy;
+    }
+
     public static String currentState() {
         return liveState;
     }
@@ -211,6 +221,41 @@ public final class HeySovraWakeService extends Service {
         Intent intent = new Intent(context, HeySovraWakeService.class).setAction(ACTION_START);
         ContextCompat.startForegroundService(context, intent);
         return true;
+    }
+
+    /**
+     * Kullanıcı arka plan dinlemeyi açık bıraktıysa (örn. APK güncellemesi, cihaz yeniden
+     * başlatma veya sistem temizliği sonrası) uygulama ön plana gelince servisi otomatik canlandırır.
+     */
+    public static boolean ensureStartedIfEnabled(Context context) {
+        if (context == null) return false;
+        boolean enabled = HeySovraPrefs.isEnabled(context);
+        boolean micGranted = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO)
+                == PackageManager.PERMISSION_GRANTED;
+        if (!shouldAutoStartOnAppResume(enabled, micGranted, isHealthy())) {
+            return false;
+        }
+        try {
+            boolean ok = start(context);
+            if (ok) {
+                logI("Auto-started HeySovraWakeService on foreground resume (running="
+                        + running + ", audioLoopAlive=" + audioLoopAlive + ")");
+                cancelRestartPromptNotification(context);
+            }
+            return ok;
+        } catch (RuntimeException error) {
+            logW("ensureStartedIfEnabled failed: "
+                    + error.getClass().getSimpleName() + ": " + error.getMessage());
+            return false;
+        }
+    }
+
+    private static void cancelRestartPromptNotification(Context context) {
+        if (context == null) return;
+        try {
+            NotificationManagerCompat.from(context).cancel(HeySovraBootReceiver.RESTART_PROMPT_ID);
+        } catch (RuntimeException ignored) {
+        }
     }
 
     public static void stop(Context context) {
@@ -352,8 +397,13 @@ public final class HeySovraWakeService extends Service {
             }
             inForeground = true;
             running = true;
+            cancelRestartPromptNotification(this);
             return true;
         } catch (RuntimeException error) {
+            logW("enterForeground failed: " + error.getClass().getSimpleName() + ": " + error.getMessage());
+            if (prefs != null) {
+                prefs.setLastError("Arka plan dinleme servisi başlatılamadı");
+            }
             return false;
         }
     }
@@ -368,209 +418,261 @@ public final class HeySovraWakeService extends Service {
 
     private void audioLoop() {
         int loopGen = activeSessionGen;
-        AudioRecord recorder = HeySovraAudioUtils.openBestAudioRecord(this, SAMPLE_RATE, BLOCK_SAMPLES);
-        if (recorder == null) {
-            logW("Failed to open AudioRecord in wake service");
-            failPendingInAppSession("Mikrofon başlatılamadı.");
-            setStatus(HeySovraPrefs.STATUS_ERROR, "Mikrofon başlatılamadı");
-            main.post(this::shutdownSelf);
-            return;
-        }
-
-        short[] block = new short[BLOCK_SAMPLES];
-        Deque<byte[]> preRoll = new ArrayDeque<>(PRE_ROLL_BLOCKS + 1);
-        ByteArrayOutputStream speechBuf = new ByteArrayOutputStream(SAMPLE_RATE * 2 * 5);
-
-        double noiseFloor = INITIAL_NOISE_FLOOR;
-        boolean inSpeech = false;
-        int speechBlocks = 0;
-        int silenceBlocks = 0;
-        double peakSpeechRms = 0.0;
-        long idleBlockCounter = 0L;
-
-        if (!manualListenRequested) {
-            String initialStatus = HeySovraHostRpc.STATE_UNSUPPORTED.equals(hostRpc.getConnectionState())
-                    ? HeySovraPrefs.STATUS_UNSUPPORTED
-                    : (desktopConnected ? HeySovraPrefs.STATUS_LISTENING : HeySovraPrefs.STATUS_OFFLINE);
-            setStatus(initialStatus, "");
-        }
-
+        audioLoopAlive = true;
+        int consecutiveFailures = 0;
+        final int maxConsecutiveFailures = 5;
         try {
-            recorder.startRecording();
-            logI("AudioRecord started (rate=" + SAMPLE_RATE + ", minSpeechRms=" + MIN_SPEECH_RMS
-                    + ", initNoiseFloor=" + INITIAL_NOISE_FLOOR + ", continuous=" + prefs.isEnabled() + ")");
             while (!stopRequested) {
-                InAppCaptureSession inApp = activeInAppSession;
-                if (inApp != null) {
-                    inSpeech = false;
-                    speechBlocks = 0;
-                    silenceBlocks = 0;
-                    peakSpeechRms = 0.0;
-                    speechBuf.reset();
-                    preRoll.clear();
-                    suppressMicUntilMs = 0L;
-                    if (speaker != null) speaker.stopCurrent();
-                    noiseFloor = runInAppCaptureWithRecorder(
-                            recorder, block, noiseFloor, inApp, () -> stopRequested);
-                    synchronized (IN_APP_LOCK) {
-                        if (activeInAppSession == inApp) {
-                            activeInAppSession = null;
-                        }
+                AudioRecord recorder = HeySovraAudioUtils.openBestAudioRecord(this, SAMPLE_RATE, BLOCK_SAMPLES);
+                if (recorder == null) {
+                    consecutiveFailures++;
+                    logW("Failed to open AudioRecord in wake service (attempt=" + consecutiveFailures + ")");
+                    failPendingInAppSession("Mikrofon başlatılamadı.");
+                    if (!prefs.isEnabled() || consecutiveFailures >= maxConsecutiveFailures) {
+                        setStatus(HeySovraPrefs.STATUS_ERROR, "Mikrofon başlatılamadı");
+                        int currentGen = activeSessionGen;
+                        stopRequested = true;
+                        main.post(() -> shutdownSelfIfGen(currentGen));
+                        return;
                     }
-                    if (!stopRequested && prefs.isEnabled()) {
-                        setStatus(desktopConnected ? HeySovraPrefs.STATUS_LISTENING : HeySovraPrefs.STATUS_OFFLINE, "");
-                    }
-                    continue;
-                }
-
-                if (manualListenRequested) {
-                    manualListenRequested = false;
-                    inSpeech = false;
-                    speechBlocks = 0;
-                    silenceBlocks = 0;
-                    peakSpeechRms = 0.0;
-                    speechBuf.reset();
-                    preRoll.clear();
-                    int cmdGen = activeSessionGen;
+                    setStatus(HeySovraPrefs.STATUS_ERROR, "Mikrofon yeniden deneniyor…");
                     try {
-                        runManualOrFollowupCommand(recorder, block, noiseFloor, true);
-                    } finally {
-                        if (shouldStopAfterOneShotCommand(prefs.isEnabled(), manualListenRequested)
-                                && activeSessionGen == cmdGen) {
-                            stopRequested = true;
-                            main.post(() -> shutdownSelfIfGen(cmdGen));
-                        }
+                        Thread.sleep(Math.min(5_000L, 1_500L * consecutiveFailures));
+                    } catch (InterruptedException ignored) {
+                        Thread.currentThread().interrupt();
+                        return;
                     }
-                    if (stopRequested) break;
                     continue;
                 }
 
-                if (shouldStopAfterOneShotCommand(prefs.isEnabled(), manualListenRequested)) {
-                    int currentGen = activeSessionGen;
-                    stopRequested = true;
-                    main.post(() -> shutdownSelfIfGen(currentGen));
+                short[] block = new short[BLOCK_SAMPLES];
+                Deque<byte[]> preRoll = new ArrayDeque<>(PRE_ROLL_BLOCKS + 1);
+                ByteArrayOutputStream speechBuf = new ByteArrayOutputStream(SAMPLE_RATE * 2 * 5);
+
+                double noiseFloor = INITIAL_NOISE_FLOOR;
+                boolean inSpeech = false;
+                int speechBlocks = 0;
+                int silenceBlocks = 0;
+                double peakSpeechRms = 0.0;
+                long idleBlockCounter = 0L;
+                int consecutiveReadErrors = 0;
+                boolean shouldRetryRecorder = false;
+
+                if (!manualListenRequested) {
+                    String initialStatus = HeySovraHostRpc.STATE_UNSUPPORTED.equals(hostRpc.getConnectionState())
+                            ? HeySovraPrefs.STATUS_UNSUPPORTED
+                            : (desktopConnected ? HeySovraPrefs.STATUS_LISTENING : HeySovraPrefs.STATUS_OFFLINE);
+                    setStatus(initialStatus, "");
+                }
+
+                try {
+                    recorder.startRecording();
+                    consecutiveFailures = 0;
+                    logI("AudioRecord started (rate=" + SAMPLE_RATE + ", minSpeechRms=" + MIN_SPEECH_RMS
+                            + ", initNoiseFloor=" + INITIAL_NOISE_FLOOR + ", continuous=" + prefs.isEnabled() + ")");
+                    while (!stopRequested) {
+                        InAppCaptureSession inApp = activeInAppSession;
+                        if (inApp != null) {
+                            inSpeech = false;
+                            speechBlocks = 0;
+                            silenceBlocks = 0;
+                            peakSpeechRms = 0.0;
+                            speechBuf.reset();
+                            preRoll.clear();
+                            suppressMicUntilMs = 0L;
+                            if (speaker != null) speaker.stopCurrent();
+                            noiseFloor = runInAppCaptureWithRecorder(
+                                    recorder, block, noiseFloor, inApp, () -> stopRequested);
+                            synchronized (IN_APP_LOCK) {
+                                if (activeInAppSession == inApp) {
+                                    activeInAppSession = null;
+                                }
+                            }
+                            if (!stopRequested && prefs.isEnabled()) {
+                                setStatus(
+                                        desktopConnected ? HeySovraPrefs.STATUS_LISTENING : HeySovraPrefs.STATUS_OFFLINE,
+                                        "");
+                            }
+                            continue;
+                        }
+
+                        if (manualListenRequested) {
+                            manualListenRequested = false;
+                            inSpeech = false;
+                            speechBlocks = 0;
+                            silenceBlocks = 0;
+                            peakSpeechRms = 0.0;
+                            speechBuf.reset();
+                            preRoll.clear();
+                            int cmdGen = activeSessionGen;
+                            try {
+                                runManualOrFollowupCommand(recorder, block, noiseFloor, true);
+                            } finally {
+                                if (shouldStopAfterOneShotCommand(prefs.isEnabled(), manualListenRequested)
+                                        && activeSessionGen == cmdGen) {
+                                    stopRequested = true;
+                                    main.post(() -> shutdownSelfIfGen(cmdGen));
+                                }
+                            }
+                            if (stopRequested) break;
+                            continue;
+                        }
+
+                        if (shouldStopAfterOneShotCommand(prefs.isEnabled(), manualListenRequested)) {
+                            int currentGen = activeSessionGen;
+                            stopRequested = true;
+                            main.post(() -> shutdownSelfIfGen(currentGen));
+                            break;
+                        }
+
+                        int read = recorder.read(block, 0, block.length);
+                        if (read <= 0) {
+                            if (read < 0) {
+                                consecutiveReadErrors++;
+                                logW("AudioRecord.read returned " + read + " (errCount=" + consecutiveReadErrors + ")");
+                                if (consecutiveReadErrors >= 15) {
+                                    shouldRetryRecorder = true;
+                                    break;
+                                }
+                                Thread.sleep(50);
+                            }
+                            continue;
+                        }
+                        consecutiveReadErrors = 0;
+
+                        // Oynatma veya yankı soğuma penceresi sırasında kendi sesimizi yakalama!
+                        if (System.currentTimeMillis() < suppressMicUntilMs) {
+                            inSpeech = false;
+                            speechBlocks = 0;
+                            silenceBlocks = 0;
+                            peakSpeechRms = 0.0;
+                            speechBuf.reset();
+                            preRoll.clear();
+                            continue;
+                        }
+
+                        double rms = HeySovraAudioUtils.computeRms(block, read);
+                        double threshold = HeySovraAudioUtils.adaptiveThreshold(noiseFloor, MIN_SPEECH_RMS);
+                        byte[] pcmBytes = HeySovraAudioUtils.shortsToLittleEndianBytes(block, read);
+
+                        if (!inSpeech) {
+                            idleBlockCounter++;
+                            if (idleBlockCounter == 1 || idleBlockCounter % RMS_LOG_INTERVAL_BLOCKS == 0) {
+                                logI(String.format(
+                                        java.util.Locale.US,
+                                        "VAD idle block=%d rms=%.1f noiseFloor=%.1f threshold=%.1f connected=%b",
+                                        idleBlockCounter, rms, noiseFloor, threshold, desktopConnected));
+                            }
+                            // Uyarlamalı gürültü tabanı (yalnızca sessizlikte güncellenir)
+                            if (rms < threshold) {
+                                noiseFloor = HeySovraAudioUtils.updateNoiseFloor(noiseFloor, rms);
+                                if (preRoll.size() >= PRE_ROLL_BLOCKS) preRoll.removeFirst();
+                                preRoll.addLast(pcmBytes);
+                            } else {
+                                inSpeech = true;
+                                speechBlocks = 1;
+                                silenceBlocks = 0;
+                                peakSpeechRms = rms;
+                                speechBuf.reset();
+                                for (byte[] prior : preRoll) {
+                                    speechBuf.write(prior, 0, prior.length);
+                                }
+                                preRoll.clear();
+                                speechBuf.write(pcmBytes, 0, pcmBytes.length);
+                            }
+                        } else {
+                            if (activeInAppSession != null) {
+                                // Uygulama içi mikrofon istendi: uyandırma klibini iptal edip hemen devret.
+                                inSpeech = false;
+                                speechBlocks = 0;
+                                silenceBlocks = 0;
+                                peakSpeechRms = 0.0;
+                                speechBuf.reset();
+                                preRoll.clear();
+                                continue;
+                            }
+                            speechBuf.write(pcmBytes, 0, pcmBytes.length);
+                            if (rms > peakSpeechRms) peakSpeechRms = rms;
+                            if (rms >= threshold * 0.72) {
+                                speechBlocks++;
+                                silenceBlocks = 0;
+                            } else {
+                                silenceBlocks++;
+                            }
+                            int totalBlocks = speechBuf.size() / (BLOCK_SAMPLES * 2);
+                            if (silenceBlocks >= WAKE_SILENCE_BLOCKS || totalBlocks >= WAKE_MAX_BLOCKS) {
+                                byte[] clipBytes = speechBuf.toByteArray();
+                                int voiced = speechBlocks;
+                                double clipPeakRms = peakSpeechRms;
+                                inSpeech = false;
+                                speechBlocks = 0;
+                                silenceBlocks = 0;
+                                peakSpeechRms = 0.0;
+                                speechBuf.reset();
+                                preRoll.clear();
+
+                                if (voiced >= WAKE_MIN_SPEECH_BLOCKS) {
+                                    logI(String.format(
+                                            java.util.Locale.US,
+                                            "Wake candidate clip bytes=%d voicedBlocks=%d peakRms=%.1f noiseFloor=%.1f",
+                                            clipBytes.length, voiced, clipPeakRms, noiseFloor));
+                                    handleWakeCandidateClip(recorder, block, clipBytes, noiseFloor);
+                                }
+                            }
+                        }
+                    }
+                } catch (InterruptedException ignored) {
+                    Thread.currentThread().interrupt();
+                    break;
+                } catch (Throwable error) {
+                    logW("audioLoop exception: " + error.getClass().getSimpleName() + ": " + error.getMessage());
+                    failPendingInAppSession("Mikrofon dinlemesi kesildi.");
+                    if (!stopRequested) {
+                        if (prefs.isEnabled()) {
+                            shouldRetryRecorder = true;
+                        } else {
+                            setStatus(HeySovraPrefs.STATUS_ERROR, "Dinleme kesildi");
+                            int currentGen = activeSessionGen;
+                            stopRequested = true;
+                            main.post(() -> shutdownSelfIfGen(currentGen));
+                        }
+                    }
+                } finally {
+                    try {
+                        recorder.stop();
+                    } catch (Throwable ignored) {
+                    }
+                    try {
+                        recorder.release();
+                    } catch (Throwable ignored) {
+                    }
+                    logI("AudioRecord stopped and released");
+                }
+
+                if (stopRequested || !shouldRetryRecorder || !prefs.isEnabled()) {
                     break;
                 }
-
-                int read = recorder.read(block, 0, block.length);
-                if (read <= 0) {
-                    if (read < 0) {
-                        logW("AudioRecord.read returned " + read);
-                        Thread.sleep(50);
-                    }
-                    continue;
+                consecutiveFailures++;
+                if (consecutiveFailures >= maxConsecutiveFailures) {
+                    setStatus(HeySovraPrefs.STATUS_ERROR, "Mikrofon dinlemesi kesildi");
+                    break;
                 }
-
-                // Oynatma veya yankı soğuma penceresi sırasında kendi sesimizi yakalama!
-                if (System.currentTimeMillis() < suppressMicUntilMs) {
-                    inSpeech = false;
-                    speechBlocks = 0;
-                    silenceBlocks = 0;
-                    peakSpeechRms = 0.0;
-                    speechBuf.reset();
-                    preRoll.clear();
-                    continue;
-                }
-
-                double rms = HeySovraAudioUtils.computeRms(block, read);
-                double threshold = HeySovraAudioUtils.adaptiveThreshold(noiseFloor, MIN_SPEECH_RMS);
-                byte[] pcmBytes = HeySovraAudioUtils.shortsToLittleEndianBytes(block, read);
-
-                if (!inSpeech) {
-                    idleBlockCounter++;
-                    if (idleBlockCounter == 1 || idleBlockCounter % RMS_LOG_INTERVAL_BLOCKS == 0) {
-                        logI(String.format(
-                                java.util.Locale.US,
-                                "VAD idle block=%d rms=%.1f noiseFloor=%.1f threshold=%.1f connected=%b",
-                                idleBlockCounter, rms, noiseFloor, threshold, desktopConnected));
-                    }
-                    // Uyarlamalı gürültü tabanı (yalnızca sessizlikte güncellenir)
-                    if (rms < threshold) {
-                        noiseFloor = HeySovraAudioUtils.updateNoiseFloor(noiseFloor, rms);
-                        if (preRoll.size() >= PRE_ROLL_BLOCKS) preRoll.removeFirst();
-                        preRoll.addLast(pcmBytes);
-                    } else {
-                        inSpeech = true;
-                        speechBlocks = 1;
-                        silenceBlocks = 0;
-                        peakSpeechRms = rms;
-                        speechBuf.reset();
-                        for (byte[] prior : preRoll) {
-                            speechBuf.write(prior, 0, prior.length);
-                        }
-                        preRoll.clear();
-                        speechBuf.write(pcmBytes, 0, pcmBytes.length);
-                    }
-                } else {
-                    if (activeInAppSession != null) {
-                        // Uygulama içi mikrofon istendi: uyandırma klibini iptal edip hemen devret.
-                        inSpeech = false;
-                        speechBlocks = 0;
-                        silenceBlocks = 0;
-                        peakSpeechRms = 0.0;
-                        speechBuf.reset();
-                        preRoll.clear();
-                        continue;
-                    }
-                    speechBuf.write(pcmBytes, 0, pcmBytes.length);
-                    if (rms > peakSpeechRms) peakSpeechRms = rms;
-                    if (rms >= threshold * 0.72) {
-                        speechBlocks++;
-                        silenceBlocks = 0;
-                    } else {
-                        silenceBlocks++;
-                    }
-                    int totalBlocks = speechBuf.size() / (BLOCK_SAMPLES * 2);
-                    if (silenceBlocks >= WAKE_SILENCE_BLOCKS || totalBlocks >= WAKE_MAX_BLOCKS) {
-                        byte[] clipBytes = speechBuf.toByteArray();
-                        int voiced = speechBlocks;
-                        double clipPeakRms = peakSpeechRms;
-                        inSpeech = false;
-                        speechBlocks = 0;
-                        silenceBlocks = 0;
-                        peakSpeechRms = 0.0;
-                        speechBuf.reset();
-                        preRoll.clear();
-
-                        if (voiced >= WAKE_MIN_SPEECH_BLOCKS) {
-                            logI(String.format(
-                                    java.util.Locale.US,
-                                    "Wake candidate clip bytes=%d voicedBlocks=%d peakRms=%.1f noiseFloor=%.1f",
-                                    clipBytes.length, voiced, clipPeakRms, noiseFloor));
-                            handleWakeCandidateClip(recorder, block, clipBytes, noiseFloor);
-                        }
-                    }
-                }
-            }
-        } catch (InterruptedException ignored) {
-            Thread.currentThread().interrupt();
-        } catch (Throwable error) {
-            logW("audioLoop exception: " + error.getClass().getSimpleName() + ": " + error.getMessage());
-            failPendingInAppSession("Mikrofon dinlemesi kesildi.");
-            if (!stopRequested) {
-                setStatus(HeySovraPrefs.STATUS_ERROR, "Dinleme kesildi");
-                if (!prefs.isEnabled()) {
-                    int currentGen = activeSessionGen;
-                    stopRequested = true;
-                    main.post(() -> shutdownSelfIfGen(currentGen));
+                logI("Reopening AudioRecord after interruption (attempt=" + consecutiveFailures + ")");
+                try {
+                    Thread.sleep(Math.min(5_000L, 1_500L * consecutiveFailures));
+                } catch (InterruptedException ignored) {
+                    Thread.currentThread().interrupt();
+                    break;
                 }
             }
         } finally {
+            audioLoopAlive = false;
             cancelPendingInAppSession();
-            try {
-                recorder.stop();
-            } catch (Throwable ignored) {
-            }
-            try {
-                recorder.release();
-            } catch (Throwable ignored) {
-            }
-            logI("AudioRecord stopped and released");
             synchronized (this) {
                 if (audioThread == Thread.currentThread()) {
                     audioThread = null;
                 }
-                if (activeSessionGen != loopGen && (manualListenRequested || prefs.isEnabled())) {
+                if (!stopRequested && activeSessionGen != loopGen && (manualListenRequested || prefs.isEnabled())) {
                     ensureAudioLoopStarted();
                 }
             }
@@ -1265,9 +1367,9 @@ public final class HeySovraWakeService extends Service {
         }
     }
 
-    private static void drainRecorder(AudioRecord recorder, short[] block, long durationMs) {
+    private void drainRecorder(AudioRecord recorder, short[] block, long durationMs) {
         long end = System.currentTimeMillis() + durationMs;
-        while (System.currentTimeMillis() < end) {
+        while (!stopRequested && activeInAppSession == null && System.currentTimeMillis() < end) {
             int r = recorder.read(block, 0, block.length);
             if (r <= 0) break;
         }

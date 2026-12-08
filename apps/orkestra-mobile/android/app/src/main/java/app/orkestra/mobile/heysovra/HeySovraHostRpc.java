@@ -76,6 +76,12 @@ public final class HeySovraHostRpc {
     interface LastConnectedHostStore {
         String getLastConnectedHostId();
         void setLastConnectedHostId(String hostId);
+
+        default String getLastGoodAddress(String hostId) {
+            return "";
+        }
+
+        default void setLastGoodAddress(String hostId, String address) {}
     }
 
     private static final class UnsupportedChannelException extends Exception {
@@ -185,6 +191,16 @@ public final class HeySovraHostRpc {
                     @Override
                     public void setLastConnectedHostId(String hostId) {
                         prefs.setLastConnectedHostId(hostId);
+                    }
+
+                    @Override
+                    public String getLastGoodAddress(String hostId) {
+                        return prefs.getLastGoodAddress(hostId);
+                    }
+
+                    @Override
+                    public void setLastGoodAddress(String hostId, String address) {
+                        prefs.setLastGoodAddress(hostId, address);
                     }
                 });
     }
@@ -476,6 +492,16 @@ public final class HeySovraHostRpc {
     private List<String> orderedAddresses(HostConfig host) {
         List<String> out = new ArrayList<>();
         String lastGood = lastGoodAddresses.get(host.hostId);
+        if ((lastGood == null || lastGood.isEmpty()) && lastConnectedHostStore != null) {
+            try {
+                String persisted = lastConnectedHostStore.getLastGoodAddress(host.hostId);
+                if (persisted != null && !persisted.isEmpty()
+                        && (persisted.startsWith("wss://") || host.addresses.contains(persisted))) {
+                    lastGood = persisted;
+                }
+            } catch (RuntimeException ignored) {
+            }
+        }
         if (lastGood != null && !lastGood.isEmpty()) out.add(lastGood);
         for (String addr : host.addresses) {
             if (!out.contains(addr)) out.add(addr);
@@ -524,6 +550,7 @@ public final class HeySovraHostRpc {
         if (lastConnectedHostStore != null) {
             try {
                 lastConnectedHostStore.setLastConnectedHostId(host.hostId);
+                lastConnectedHostStore.setLastGoodAddress(host.hostId, address);
             } catch (RuntimeException ignored) {
             }
         }

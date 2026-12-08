@@ -7,6 +7,7 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.os.Build;
+import android.util.Log;
 import androidx.core.app.NotificationCompat;
 import androidx.core.app.NotificationManagerCompat;
 import androidx.core.content.ContextCompat;
@@ -20,7 +21,8 @@ import app.orkestra.mobile.R;
  * servisi açabileceği sessiz bir bildirim gösterir.
  */
 public final class HeySovraBootReceiver extends BroadcastReceiver {
-    private static final int RESTART_PROMPT_ID = 4412;
+    private static final String TAG = "HeySovraBoot";
+    static final int RESTART_PROMPT_ID = 4412;
 
     @Override
     public void onReceive(Context context, Intent intent) {
@@ -37,6 +39,11 @@ public final class HeySovraBootReceiver extends BroadcastReceiver {
         try {
             HeySovraWakeService.start(context);
         } catch (RuntimeException restricted) {
+            try {
+                Log.w(TAG, "Background wake FGS start restricted on " + action + ": "
+                        + restricted.getClass().getSimpleName() + ": " + restricted.getMessage());
+            } catch (RuntimeException ignored) {
+            }
             postRestartPrompt(context);
         }
     }

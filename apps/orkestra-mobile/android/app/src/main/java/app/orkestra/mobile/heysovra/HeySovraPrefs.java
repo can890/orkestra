@@ -43,6 +43,7 @@ public final class HeySovraPrefs {
     private static final String KEY_LAST_CONVERSATION_ID = "last_conversation_id";
     private static final String KEY_LAST_HOST_ID = "last_host_id";
     private static final String KEY_LAST_CONNECTED_HOST_ID = "last_connected_host_id";
+    private static final String KEY_LAST_GOOD_ADDR_PREFIX = "last_good_addr_";
     private static final String KEY_HOSTS = "hosts_enc";
     private static final String KEYSTORE_ALIAS = "orkestra_hey_sovra_hosts";
 
@@ -125,6 +126,21 @@ public final class HeySovraPrefs {
 
     public void setLastConnectedHostId(String hostId) {
         prefs.edit().putString(KEY_LAST_CONNECTED_HOST_ID, hostId == null ? "" : hostId).apply();
+    }
+
+    public String getLastGoodAddress(String hostId) {
+        if (hostId == null || hostId.isEmpty()) return "";
+        return prefs.getString(KEY_LAST_GOOD_ADDR_PREFIX + hostId, "");
+    }
+
+    public void setLastGoodAddress(String hostId, String address) {
+        if (hostId == null || hostId.isEmpty()) return;
+        String key = KEY_LAST_GOOD_ADDR_PREFIX + hostId;
+        if (address == null || address.trim().isEmpty()) {
+            prefs.edit().remove(key).apply();
+        } else {
+            prefs.edit().putString(key, address.trim()).apply();
+        }
     }
 
     /** Hey Sovra kendi şifreli deposundaki bilgisayarları okur; boşsa AgentNotifyStore'a düşer. */

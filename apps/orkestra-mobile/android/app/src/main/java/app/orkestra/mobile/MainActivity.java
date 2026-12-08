@@ -50,6 +50,7 @@ import androidx.core.view.WindowInsetsControllerCompat;
 import app.orkestra.mobile.agentnotify.AgentActivityService;
 import app.orkestra.mobile.agentnotify.AgentNotifyBridge;
 import app.orkestra.mobile.heysovra.HeySovraBridge;
+import app.orkestra.mobile.heysovra.HeySovraWakeService;
 import app.orkestra.mobile.mediaproxy.MediaProxyHost;
 import app.orkestra.mobile.phonecontrol.PhoneControlBridge;
 import app.orkestra.mobile.widgets.SovraWidgetStore;
@@ -148,6 +149,7 @@ public class MainActivity extends BridgeActivity {
         WebView webView = bridge != null ? bridge.getWebView() : null;
         heySovraBridge = new HeySovraBridge(this, () -> getBridge() != null ? getBridge().getWebView() : null);
         heySovraBridge.handleIntent(getIntent());
+        HeySovraWakeService.ensureStartedIfEnabled(this);
         if (bridge != null && webView != null) {
             webView.addJavascriptInterface(new NativeBridge(), "SovraNative");
             webView.addJavascriptInterface(heySovraBridge, "SovraHeySovra");
@@ -288,6 +290,7 @@ public class MainActivity extends BridgeActivity {
         super.onResume();
         AgentNotifyBridge.setAppVisible(true);
         AgentActivityService.retryPendingReloadIfNeeded(this);
+        HeySovraWakeService.ensureStartedIfEnabled(this);
         WebView activeWebView = getBridge() != null ? getBridge().getWebView() : null;
         if (activeWebView != null && !isFinishing() && !isDestroyed()) {
             activeWebView.post(() -> {

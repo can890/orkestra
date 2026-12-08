@@ -54,6 +54,11 @@ public class HeySovraHostRpcTest {
         assertFalse(HeySovraWakeService.shouldStopAfterOneShotCommand(true, false));
         assertFalse(HeySovraWakeService.shouldStopAfterOneShotCommand(false, true));
 
+        assertTrue(HeySovraWakeService.shouldAutoStartOnAppResume(true, true, false));
+        assertFalse(HeySovraWakeService.shouldAutoStartOnAppResume(true, true, true));
+        assertFalse(HeySovraWakeService.shouldAutoStartOnAppResume(false, true, false));
+        assertFalse(HeySovraWakeService.shouldAutoStartOnAppResume(true, false, false));
+
         assertEquals(3, HeySovraWakeService.WAKE_MIN_SPEECH_BLOCKS);
         assertEquals(115.0, HeySovraWakeService.MIN_SPEECH_RMS, 1e-6);
         assertEquals(60, HeySovraWakeService.FOLLOWUP_START_WAIT_BLOCKS);
@@ -176,6 +181,7 @@ public class HeySovraHostRpcTest {
                     "dev-mac",
                     secret);
 
+            AtomicReference<String> persistedGoodAddr = new AtomicReference<>("");
             HeySovraHostRpc.LastConnectedHostStore store = new HeySovraHostRpc.LastConnectedHostStore() {
                 @Override
                 public String getLastConnectedHostId() {
@@ -185,6 +191,16 @@ public class HeySovraHostRpcTest {
                 @Override
                 public void setLastConnectedHostId(String hostId) {
                     persistedHostId.set(hostId);
+                }
+
+                @Override
+                public String getLastGoodAddress(String hostId) {
+                    return "mac-air".equals(hostId) ? persistedGoodAddr.get() : "";
+                }
+
+                @Override
+                public void setLastGoodAddress(String hostId, String address) {
+                    if ("mac-air".equals(hostId)) persistedGoodAddr.set(address);
                 }
             };
 
@@ -202,6 +218,7 @@ public class HeySovraHostRpcTest {
                 assertTrue("Expected failover to MacBook Air", connectedLatch.await(5, TimeUnit.SECONDS));
                 assertEquals("mac-air", connectedHostId.get());
                 assertEquals("mac-air", persistedHostId.get());
+                assertEquals("127.0.0.1", persistedGoodAddr.get());
                 assertEquals("heySovra", receivedAuthChannel.get());
                 assertEquals(1, rejectedAttempts.get());
             } finally {

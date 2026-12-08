@@ -197,8 +197,10 @@ public final class HeySovraBridge {
             List<HostConfig> hosts = AgentNotifyStore.parseHosts(
                     hostsJson != null && !hostsJson.trim().isEmpty() ? new JSONArray(hostsJson) : new JSONArray());
             boolean saved = prefs.saveHosts(hosts);
-            if (HeySovraWakeService.isRunning()) {
+            if (HeySovraWakeService.isHealthy()) {
                 HeySovraWakeService.reloadHosts(activity);
+            } else if (prefs.isEnabled() && hasMicPermission(activity)) {
+                HeySovraWakeService.ensureStartedIfEnabled(activity);
             }
             return saved;
         } catch (Exception error) {
@@ -577,7 +579,7 @@ public final class HeySovraBridge {
     private static JSONObject buildStatusJson(Context context, HeySovraPrefs prefs) {
         JSONObject out = new JSONObject();
         try {
-            boolean running = HeySovraWakeService.isRunning();
+            boolean running = HeySovraWakeService.isHealthy();
             String state = running ? HeySovraWakeService.currentState() : prefs.getLastStatus();
             if (!running
                     && !HeySovraPrefs.STATUS_ERROR.equals(state)

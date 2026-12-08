@@ -531,6 +531,9 @@ export function HeySovraAssistant(props: HeySovraAssistantProps) {
   announceTaskCompletionsRef.current = state.settings.announceTaskCompletions;
   const nativeRunningRef = useRef(nativeStatus.running);
   nativeRunningRef.current = nativeStatus.running;
+  const nativeStateRef = useRef(nativeStatus.state);
+  nativeStateRef.current = nativeStatus.state;
+  const lastNativeWakeAudioAtRef = useRef(0);
   const closingAudioMessageIdRef = useRef<string | null>(null);
   const onOpenConversationRef = useRef(onOpenConversation);
   onOpenConversationRef.current = onOpenConversation;
@@ -652,10 +655,25 @@ export function HeySovraAssistant(props: HeySovraAssistantProps) {
     };
     refreshNative();
     const unsubNative = subscribeHeySovraNativeEvents((nextStatus, raw) => {
+      const prevState = nativeStateRef.current;
+      nativeStateRef.current = nextStatus.state;
       setNativeStatus(nextStatus);
+      const rawType = typeof raw['type'] === 'string' ? raw['type'] : '';
+      if (nextStatus.state === 'speaking' || rawType === 'reply') {
+        lastNativeWakeAudioAtRef.current = Date.now();
+      }
       if (raw['sessionEnded'] === true) {
         setView('chat');
         setOpen(false);
+      } else {
+        const isVisible = typeof document === 'undefined' || document.visibilityState === 'visible';
+        if (isVisible && nextStatus.state === 'wake' && prevState !== 'wake') {
+          setView('chat');
+          setOpen(true);
+        }
+      }
+      if (rawType === 'reply') {
+        void loadStateRef.current();
       }
     });
     const unsubOpen = subscribeHeySovraOpenIntents((detail) => {
@@ -874,10 +892,18 @@ export function HeySovraAssistant(props: HeySovraAssistantProps) {
             }
             return;
           }
+          const nativeHandlingAudio =
+            nativeStateRef.current === 'speaking' ||
+            Date.now() - lastNativeWakeAudioAtRef.current < 4_000;
           const allowClosedPlayback =
             event.sessionEnded === true ||
             (Boolean(targetId) && closingAudioMessageIdRef.current === targetId);
-          if (audioBase64 && autoSpeakRef.current && (openRef.current || allowClosedPlayback)) {
+          if (
+            audioBase64 &&
+            autoSpeakRef.current &&
+            (openRef.current || allowClosedPlayback) &&
+            !nativeHandlingAudio
+          ) {
             if (targetId && lastPlayedIdRef.current === targetId) return;
             clearPendingAudioFallback();
             if (targetId) {
@@ -896,7 +922,8 @@ export function HeySovraAssistant(props: HeySovraAssistantProps) {
               pending &&
               pending.messageId === targetId &&
               autoSpeakRef.current &&
-              (openRef.current || allowClosedPlayback)
+              (openRef.current || allowClosedPlayback) &&
+              !nativeHandlingAudio
             ) {
               clearPendingAudioFallback();
               if (lastPlayedIdRef.current !== targetId) {
@@ -922,11 +949,16 @@ export function HeySovraAssistant(props: HeySovraAssistantProps) {
         }
         const ended =
           event.sessionEnded === true || event.message?.intent === 'end_conversation';
+        const isNativeWakeReply =
+          event.message?.source === 'wake-mobile' ||
+          nativeStateRef.current === 'speaking' ||
+          Date.now() - lastNativeWakeAudioAtRef.current < 4_000;
         if (
           (event.type === 'reply' || event.type === 'task-dispatched') &&
           event.message &&
           autoSpeakRef.current &&
-          (openRef.current || ended)
+          (openRef.current || ended) &&
+          !isNativeWakeReply
         ) {
           if (event.message.audioBase64) {
             playReplyAudioOnce(event.message.id, {
