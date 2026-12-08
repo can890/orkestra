@@ -126,16 +126,11 @@ export const customTabStage = style({
 export const railButtonAccent = style({
   selectors: {
     '&[data-mode-active="true"]': {
-      background:
-        'linear-gradient(135deg, rgba(59,130,246,0.22), rgba(16,185,129,0.22), rgba(239,68,68,0.18))',
+      backgroundColor: vars.surfaceBaseSelected,
       color: vars.foreground,
-      boxShadow: 'inset 0 0 0 1px rgba(96,165,250,0.45)',
+      boxShadow: `inset 0 0 0 1px ${vars.border1}`,
     },
   },
-});
-
-export const railActiveBarGradient = style({
-  background: 'linear-gradient(180deg, #3b82f6 0%, #10b981 55%, #ef4444 100%)',
 });
 
 export const railBadgeDotSuccess = style({

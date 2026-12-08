@@ -764,11 +764,7 @@ export function ModelEffortMenu({
                               />
                             )}
                           </button>
-                          {isActive && (
-                            <span
-                              className={cx(styles.railActiveBar, styles.railActiveBarGradient)}
-                            />
-                          )}
+                          {isActive && <span className={styles.railActiveBar} />}
                         </div>
                       );
                     })}

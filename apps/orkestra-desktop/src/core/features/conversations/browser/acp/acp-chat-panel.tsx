@@ -2041,7 +2041,7 @@ const ComposerForStore = observer(function ComposerForStore({
       {
         id: 'agent-team',
         label: 'Ajan Takımı',
-        title: 'Ajan Takımı · 3 Katmanlı Blueprint (-%50 Kota)',
+        title: 'Ajan Takımı',
         icon: <AgentTeamIcon size={16} />,
         active: Boolean(activeTeamBlueprint),
         triggerIcon: activeTeamBlueprint ? <AgentTeamIcon size={14} /> : undefined,
