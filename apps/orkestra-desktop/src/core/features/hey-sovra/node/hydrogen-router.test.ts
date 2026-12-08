@@ -111,6 +111,23 @@ describe('parseHydrogenRouterResponse', () => {
       reply: 'Merhaba, elbette yardımcı olurum!',
     });
   });
+
+  it('parses end_conversation intent and supplies default farewell reply when omitted', () => {
+    const raw = JSON.stringify({ intent: 'end_conversation', reply: '' });
+    expect(parseHydrogenRouterResponse(raw, 'artık gidelim', PROJECTS)).toEqual({
+      intent: 'end_conversation',
+      reply: 'Tamamdır, konuşmayı kapattım.',
+    });
+
+    const custom = JSON.stringify({
+      intent: 'end_conversation',
+      reply: 'Görüşürüz, yine seslenebilirsin.',
+    });
+    expect(parseHydrogenRouterResponse(custom, 'hoşça kal', PROJECTS)).toEqual({
+      intent: 'end_conversation',
+      reply: 'Görüşürüz, yine seslenebilirsin.',
+    });
+  });
 });
 
 describe('HydrogenRouter', () => {
@@ -147,6 +164,7 @@ describe('HydrogenRouter', () => {
       "Yalnızca aşağıda verilen 'Son mini sohbet geçmişi' bölümünü dikkate al; önceki başka konuşmaları karıştırma."
     );
     expect(promptArg).toContain('Son mini sohbet geçmişi:');
+    expect(promptArg).toContain('end_conversation');
     expect(promptArg).toContain('mesaj-11');
     expect(promptArg).toContain('mesaj-6');
     expect(promptArg).not.toContain('mesaj-5');

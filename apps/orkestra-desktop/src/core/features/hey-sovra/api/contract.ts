@@ -73,6 +73,7 @@ export const heySovraIntentSchema = z.enum([
   'dispatch_project_task',
   'status',
   'clarify',
+  'end_conversation',
 ]);
 export type HeySovraIntent = z.infer<typeof heySovraIntentSchema>;
 
@@ -152,6 +153,7 @@ export const heySovraEventSchema = z.object({
   audioMimeType: z.string().optional(),
   announcement: z.boolean().optional(),
   announcementText: z.string().optional(),
+  sessionEnded: z.boolean().optional(),
 });
 export type HeySovraEvent = z.infer<typeof heySovraEventSchema>;
 
@@ -166,6 +168,7 @@ export type HeySovraSendMessageInput = z.infer<typeof heySovraSendMessageInputSc
 export const heySovraSendMessageOutputSchema = z.object({
   message: heySovraMessageSchema,
   state: heySovraStateSchema,
+  sessionEnded: z.boolean().optional(),
 });
 export type HeySovraSendMessageOutput = z.infer<typeof heySovraSendMessageOutputSchema>;
 
@@ -186,6 +189,7 @@ export const heySovraProcessVoiceClipOutputSchema = z.object({
   audioBase64: z.string().optional(),
   audioMimeType: z.string().optional(),
   state: heySovraStateSchema,
+  sessionEnded: z.boolean().optional(),
 });
 export type HeySovraProcessVoiceClipOutput = z.infer<typeof heySovraProcessVoiceClipOutputSchema>;
 

@@ -157,3 +157,310 @@ export function detectHeySovraWake(transcript: string): HeySovraWakeResult {
 
   return { matched: false, commandText: '' };
 }
+
+export type HeySovraCloseResult = {
+  matched: boolean;
+  matchedPhrase?: string;
+  reply: string;
+};
+
+const CLOSE_LEADING_SINGLE_WRAPPERS = new Set([
+  'tamam',
+  'tamamdır',
+  'peki',
+  'oldu',
+  'olur',
+  'teşekkürler',
+  'teşekkür',
+  'sağol',
+  'sağolasın',
+  'eyvallah',
+  'süper',
+  'harika',
+  'hadi',
+  'haydi',
+  'artık',
+  'şimdilik',
+  'lütfen',
+  'ya',
+  'yahu',
+  'kanka',
+  'dostum',
+  'sovra',
+  'sovram',
+  'ok',
+  'okay',
+  'thanks',
+]);
+
+const CLOSE_LEADING_DOUBLE_WRAPPERS = new Set([
+  'sağ ol',
+  'çok teşekkür',
+  'çok teşekkürler',
+  'teşekkür ederim',
+  'teşekkür ediyorum',
+  'eline sağlık',
+  'elinize sağlık',
+  'thank you',
+  'hey sovra',
+  'ey sovra',
+  'he sovra',
+  'merhaba sovra',
+  'selam sovra',
+]);
+
+const CLOSE_TRAILING_SINGLE_WRAPPERS = new Set([
+  'lütfen',
+  'artık',
+  'şimdilik',
+  'tamam',
+  'peki',
+  'teşekkürler',
+  'teşekkür',
+  'sağol',
+  'eyvallah',
+  'kanka',
+  'dostum',
+  'sovra',
+  'sovram',
+  'ya',
+  'yahu',
+  'please',
+  'thanks',
+]);
+
+const CLOSE_TRAILING_DOUBLE_WRAPPERS = new Set([
+  'sağ ol',
+  'teşekkür ederim',
+  'thank you',
+  'hey sovra',
+]);
+
+const CLOSE_FILLER_ADVERBS = new Set(['artık', 'şimdi', 'şimdilik', 'lütfen']);
+
+const FAREWELL_CLOSE_PHRASES = new Set([
+  'görüşürüz',
+  'görüşmek üzere',
+  'hoşça kal',
+  'hoşçakal',
+  'kendine iyi bak',
+  'bay bay',
+  'baybay',
+  'bye',
+  'bye bye',
+  'goodbye',
+  'see you',
+  'good night',
+  'iyi geceler',
+]);
+
+const EXACT_CLOSE_PHRASES = new Set([
+  'kapat',
+  'kapatabilirsin',
+  'kapatalım',
+  'kapatır mısın',
+  'kapatıver',
+  'kapatayım',
+  'kapatıyorum',
+  'kapan',
+  'kapanabilirsin',
+  'bitir',
+  'bitireyim',
+  'bitirelim',
+  'bitiriyorum',
+  'bitirebilirsin',
+  'bitirir misin',
+  'sonlandır',
+  'sonlandırayım',
+  'sonlandıralım',
+  'sonlandırıyorum',
+  'sonlandırabilirsin',
+  'durdur',
+  'dur',
+  'sus',
+  'yeter',
+  'bu kadar',
+  'bu kadar yeter',
+  'bu kadar yeterli',
+  'başka bir şey yok',
+  'başka birşey yok',
+  'başka bir şey istemiyorum',
+  'çık',
+  'çıkış',
+  'çıkış yap',
+  'uykuya geç',
+  'uykuya dön',
+  'beklemeye geç',
+  'beklemeye dön',
+  'konuşma bitti',
+  'sohbet bitti',
+  'oturum bitti',
+  'işimiz bitti',
+  'close',
+  'close chat',
+  'close panel',
+  'end chat',
+  'end session',
+  'end conversation',
+  'stop listening',
+  ...FAREWELL_CLOSE_PHRASES,
+]);
+
+const CLOSE_TARGETS = new Set([
+  'konuşmayı',
+  'konuşmamızı',
+  'konuşma',
+  'sohbeti',
+  'sohbetimizi',
+  'sohbet',
+  'oturumu',
+  'oturumumuzu',
+  'oturum',
+  'paneli',
+  'pencereyi',
+  'ekranı',
+  'botu',
+  'asistanı',
+  'sesi',
+  'sesliyi',
+  'sesli sohbeti',
+  'sesli konuşmayı',
+  'dinlemeyi',
+  'mikrofonu',
+  'bunu',
+  'kendini',
+]);
+
+const CLOSE_VERBS = new Set([
+  'kapat',
+  'kapatabilirsin',
+  'kapatalım',
+  'kapatır mısın',
+  'kapatıver',
+  'kapatayım',
+  'kapatıyorum',
+  'bitir',
+  'bitireyim',
+  'bitirelim',
+  'bitiriyorum',
+  'bitirebilirsin',
+  'bitirir misin',
+  'sonlandır',
+  'sonlandırayım',
+  'sonlandıralım',
+  'sonlandırıyorum',
+  'sonlandırabilirsin',
+  'durdur',
+  'durdurayım',
+  'durduralım',
+  'kes',
+  'keselim',
+]);
+
+function stripEdgeWrappers(words: string[]): string[] {
+  let start = 0;
+  let end = words.length;
+
+  let changed = true;
+  while (changed && start < end) {
+    changed = false;
+    if (end - start >= 2) {
+      const headPair = `${words[start]} ${words[start + 1]}`;
+      if (CLOSE_LEADING_DOUBLE_WRAPPERS.has(headPair)) {
+        start += 2;
+        changed = true;
+        continue;
+      }
+    }
+    if (CLOSE_LEADING_SINGLE_WRAPPERS.has(words[start]!)) {
+      start += 1;
+      changed = true;
+      continue;
+    }
+    if (end - start >= 2) {
+      const tailPair = `${words[end - 2]} ${words[end - 1]}`;
+      if (CLOSE_TRAILING_DOUBLE_WRAPPERS.has(tailPair)) {
+        end -= 2;
+        changed = true;
+        continue;
+      }
+    }
+    if (CLOSE_TRAILING_SINGLE_WRAPPERS.has(words[end - 1]!)) {
+      end -= 1;
+      changed = true;
+    }
+  }
+
+  return words.slice(start, end);
+}
+
+function matchTargetAndVerb(words: readonly string[]): boolean {
+  if (words.length < 2 || words.length > 4) return false;
+  for (let split = 1; split < words.length; split += 1) {
+    const target = words.slice(0, split).join(' ');
+    const verb = words.slice(split).join(' ');
+    if (CLOSE_TARGETS.has(target) && CLOSE_VERBS.has(verb)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function buildCloseReply(corePhrase: string): string {
+  if (corePhrase === 'iyi geceler' || corePhrase === 'good night') {
+    return 'İyi geceler, konuşmayı kapattım.';
+  }
+  if (FAREWELL_CLOSE_PHRASES.has(corePhrase)) {
+    return 'Görüşürüz, konuşmayı kapattım.';
+  }
+  return 'Tamamdır, konuşmayı kapattım.';
+}
+
+/**
+ * Kullanıcının Hey Sovra oturumunu/panelini kapatma veya konuşmayı bitirme isteğini
+ * ("kapat", "konuşmayı bitireyim", "oturumu sonlandır", "görüşürüz" vb.) algılar.
+ * Proje görevlerindeki "kapat butonunu düzelt" veya "servisi kapat" gibi ifadelerde
+ * yanlış pozitif üretmemek için sarmalayıcı + çekirdek tam eşleşme uygular.
+ */
+export function detectHeySovraCloseCommand(transcript: string): HeySovraCloseResult {
+  const raw = typeof transcript === 'string' ? transcript.trim() : '';
+  if (!raw) {
+    return { matched: false, reply: '' };
+  }
+
+  const wake = detectHeySovraWake(raw);
+  const effectiveText = wake.matched && wake.commandText ? wake.commandText : raw;
+
+  const words = tokenize(effectiveText).map((t) => t.norm);
+  if (words.length === 0) {
+    return { matched: false, reply: '' };
+  }
+
+  const remaining = stripEdgeWrappers(words);
+  if (remaining.length === 0) {
+    return { matched: false, reply: '' };
+  }
+
+  const core = remaining.join(' ');
+  if (EXACT_CLOSE_PHRASES.has(core) || matchTargetAndVerb(remaining)) {
+    return {
+      matched: true,
+      matchedPhrase: core,
+      reply: buildCloseReply(core),
+    };
+  }
+
+  const filteredMiddle = remaining.filter((w) => !CLOSE_FILLER_ADVERBS.has(w));
+  if (filteredMiddle.length > 0 && filteredMiddle.length < remaining.length) {
+    const compactCore = filteredMiddle.join(' ');
+    if (EXACT_CLOSE_PHRASES.has(compactCore) || matchTargetAndVerb(filteredMiddle)) {
+      return {
+        matched: true,
+        matchedPhrase: compactCore,
+        reply: buildCloseReply(compactCore),
+      };
+    }
+  }
+
+  return { matched: false, reply: '' };
+}

@@ -90,7 +90,10 @@ public final class HeySovraSpeaker {
         try {
             short[] pcm = synthesizeTwoToneChime();
             int byteLen = pcm.length * 2;
-            logI("Playing wake chime (USAGE_MEDIA, samples=" + pcm.length + ")");
+            int minBuf = AudioTrack.getMinBufferSize(
+                    CHIME_SAMPLE_RATE, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT);
+            int bufSize = Math.max(byteLen, minBuf > 0 ? minBuf : byteLen);
+            logI("Playing wake chime (USAGE_MEDIA, MODE_STREAM, samples=" + pcm.length + ", buf=" + bufSize + ")");
             track = new AudioTrack.Builder()
                     .setAudioAttributes(chimeAttributes())
                     .setAudioFormat(new AudioFormat.Builder()
@@ -98,16 +101,15 @@ public final class HeySovraSpeaker {
                             .setSampleRate(CHIME_SAMPLE_RATE)
                             .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
                             .build())
-                    .setBufferSizeInBytes(Math.max(byteLen, AudioTrack.getMinBufferSize(
-                            CHIME_SAMPLE_RATE, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT)))
-                    .setTransferMode(AudioTrack.MODE_STATIC)
+                    .setBufferSizeInBytes(bufSize)
+                    .setTransferMode(AudioTrack.MODE_STREAM)
                     .build();
             if (track.getState() != AudioTrack.STATE_INITIALIZED) {
                 throw new IllegalStateException("AudioTrack init failed");
             }
-            track.write(pcm, 0, pcm.length);
             track.play();
-            long durationMs = (long) ((pcm.length * 1000.0) / CHIME_SAMPLE_RATE) + 30L;
+            track.write(pcm, 0, pcm.length);
+            long durationMs = (long) ((pcm.length * 1000.0) / CHIME_SAMPLE_RATE) + 45L;
             Thread.sleep(durationMs);
             logI("Wake chime completed");
         } catch (Throwable error) {

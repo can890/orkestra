@@ -79,6 +79,18 @@ function persistDockPosition(position: HeySovraDockPosition): void {
   }
 }
 
+function isSessionEndedReply(payload: {
+  sessionEnded?: boolean;
+  message?: HeySovraMessage;
+  reply?: HeySovraMessage;
+}): boolean {
+  return (
+    payload.sessionEnded === true ||
+    payload.message?.intent === 'end_conversation' ||
+    payload.reply?.intent === 'end_conversation'
+  );
+}
+
 function mergeIncomingState(prev: HeySovraState, next: HeySovraState): HeySovraState {
   const normalizedNext: HeySovraState = {
     ...next,
@@ -264,6 +276,9 @@ export function HeySovraDock({
         if (audioBase64) {
           playReplyAudio(replyId, audioBase64, audioMimeType);
         }
+        if (isSessionEndedReply(result)) {
+          closePanelRef.current();
+        }
       } catch (error) {
         setState((prev) => ({ ...prev, busy: false, listeningState: 'idle' }));
         setLocalError(
@@ -338,6 +353,9 @@ export function HeySovraDock({
       cancelBackendListen();
     }
   }, [cancelBackendListen, isRecording]);
+
+  const closePanelRef = useRef(handleClosePanel);
+  closePanelRef.current = handleClosePanel;
 
   // Oynatıcı durumunu bileşene bağla.
   useEffect(() => {
@@ -456,6 +474,9 @@ export function HeySovraDock({
                 event.message.audioMimeType
               );
             }
+            if (event.type === 'reply' && isSessionEndedReply(event)) {
+              closePanelRef.current();
+            }
           },
         });
 
@@ -528,6 +549,9 @@ export function HeySovraDock({
             result.message.audioBase64,
             result.message.audioMimeType
           );
+        }
+        if (isSessionEndedReply(result)) {
+          closePanelRef.current();
         }
       } catch (error) {
         setState((prev) => ({

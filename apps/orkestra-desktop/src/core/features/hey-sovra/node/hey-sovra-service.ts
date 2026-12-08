@@ -44,7 +44,7 @@ import {
   type HydrogenTrackedTaskContext,
 } from './hydrogen-router';
 import type { MacWakeDaemonStatus } from './mac-wake-daemon';
-import { detectHeySovraWake } from './wake-word';
+import { detectHeySovraCloseCommand, detectHeySovraWake } from './wake-word';
 
 const MAX_STORED_MESSAGES = 60;
 const MAX_STORED_CONVERSATIONS = 30;
@@ -1389,6 +1389,16 @@ export class HeySovraService {
       return state;
     }
 
+    if ((phase === 'command' || commandText) && commandText && detectHeySovraCloseCommand(commandText).matched) {
+      const source: HeySovraSource = wakeSource === 'daemon' ? 'wake-mac' : 'desktop';
+      const result = await this.sendMessage({
+        text: commandText,
+        source,
+        includeAudio: this.autoSpeakFor(channel),
+      });
+      return result.state;
+    }
+
     this.deps.showMainWindow?.();
 
     if (phase === 'listening') {
@@ -1540,13 +1550,15 @@ export class HeySovraService {
           };
         }
 
-        this.eventHost.emit(undefined, {
-          type: 'wake',
-          channel,
-          state: this.buildState(channel),
-          wakeSource: input.source,
-          autoListen: false,
-        });
+        if (!detectHeySovraCloseCommand(wake.commandText).matched) {
+          this.eventHost.emit(undefined, {
+            type: 'wake',
+            channel,
+            state: this.buildState(channel),
+            wakeSource: input.source,
+            autoListen: false,
+          });
+        }
 
         const sent = await this.sendMessageUnlocked({
           text: wake.commandText,
@@ -1560,6 +1572,7 @@ export class HeySovraService {
           reply: sent.message,
           ...(sent.message.audioBase64 ? { audioBase64: sent.message.audioBase64 } : {}),
           ...(sent.message.audioMimeType ? { audioMimeType: sent.message.audioMimeType } : {}),
+          ...(sent.sessionEnded ? { sessionEnded: true } : {}),
           state: sent.state,
         };
       }
@@ -1632,6 +1645,7 @@ export class HeySovraService {
           reply: sent.message,
           ...(sent.message.audioBase64 ? { audioBase64: sent.message.audioBase64 } : {}),
           ...(sent.message.audioMimeType ? { audioMimeType: sent.message.audioMimeType } : {}),
+          ...(sent.sessionEnded ? { sessionEnded: true } : {}),
           state: sent.state,
         };
       }
@@ -1648,6 +1662,7 @@ export class HeySovraService {
         reply: sent.message,
         ...(sent.message.audioBase64 ? { audioBase64: sent.message.audioBase64 } : {}),
         ...(sent.message.audioMimeType ? { audioMimeType: sent.message.audioMimeType } : {}),
+        ...(sent.sessionEnded ? { sessionEnded: true } : {}),
         state: sent.state,
       };
     });
@@ -1987,31 +2002,43 @@ export class HeySovraService {
     };
 
     try {
-      const atlasPort = this.settings.atlasAccessEnabled ? this.deps.atlas : undefined;
-      const [projects, recentTasks, atlasContext] = await Promise.all([
-        this.deps.listProjects().catch(() => []),
-        this.collectRecentTasksForRouter(channel, conv.id).catch(() => []),
-        atlasPort
-          ? withTimeout(atlasPort.getContextSnapshot(), ATLAS_CONTEXT_TIMEOUT_MS, null)
-          : Promise.resolve(null),
-      ]);
-      this.syncDaemonHotwords(projects);
+      const closeMatch = detectHeySovraCloseCommand(text);
+      let decision: Awaited<ReturnType<HeySovraServiceDeps['router']['route']>>;
+      let projects: readonly HeySovraProjectRecord[] = [];
 
-      const routeRace = await raceWithWatchdog(
-        this.deps.router.route({
-          userText: text,
-          history: historyBefore,
-          projects,
-          ...(recentTasks.length > 0 ? { recentTasks } : {}),
-          ...(atlasContext ? { atlasContext } : {}),
-          ...(atlasPort ? { atlas: atlasPort } : {}),
-          modelId: this.settings.modelId,
-        })
-      );
-      if (routeRace.timedOut || watchdogFired || this.disposed) {
-        return this.buildWatchdogTimeoutResult(channel, source);
+      if (closeMatch.matched) {
+        decision = {
+          intent: 'end_conversation',
+          reply: closeMatch.reply,
+        };
+      } else {
+        const atlasPort = this.settings.atlasAccessEnabled ? this.deps.atlas : undefined;
+        const [loadedProjects, recentTasks, atlasContext] = await Promise.all([
+          this.deps.listProjects().catch(() => []),
+          this.collectRecentTasksForRouter(channel, conv.id).catch(() => []),
+          atlasPort
+            ? withTimeout(atlasPort.getContextSnapshot(), ATLAS_CONTEXT_TIMEOUT_MS, null)
+            : Promise.resolve(null),
+        ]);
+        projects = loadedProjects;
+        this.syncDaemonHotwords(projects);
+
+        const routeRace = await raceWithWatchdog(
+          this.deps.router.route({
+            userText: text,
+            history: historyBefore,
+            projects,
+            ...(recentTasks.length > 0 ? { recentTasks } : {}),
+            ...(atlasContext ? { atlasContext } : {}),
+            ...(atlasPort ? { atlas: atlasPort } : {}),
+            modelId: this.settings.modelId,
+          })
+        );
+        if (routeRace.timedOut || watchdogFired || this.disposed) {
+          return this.buildWatchdogTimeoutResult(channel, source);
+        }
+        decision = routeRace.value;
       }
-      const decision = routeRace.value;
 
       let dispatchedTask: HeySovraDispatchedTask | undefined;
       let replyText = decision.reply;
@@ -2084,6 +2111,7 @@ export class HeySovraService {
         }
       }
 
+      const sessionEnded = finalIntent === 'end_conversation';
       const wantAudio = input.includeAudio ?? this.autoSpeakFor(channel);
       const needsInlineAudio = source === 'wake-mobile';
       let audioBase64: string | undefined;
@@ -2116,6 +2144,10 @@ export class HeySovraService {
 
       conv.messages = [...conv.messages, persistedAssistantMessage].slice(-MAX_STORED_MESSAGES);
       conv.updatedAt = assistantTimestamp;
+      if (sessionEnded) {
+        this.startFreshConversationUnlocked(channel);
+        this.clearListenWatchdog(channel);
+      }
       ch.busy = false;
       this.setListeningState(channel, this.idleStateFor(channel));
       this.clearBusyWatchdog(channel);
@@ -2133,6 +2165,7 @@ export class HeySovraService {
         channel,
         state,
         message: liveAssistantMessage,
+        ...(sessionEnded ? { sessionEnded: true } : {}),
       });
 
       // Etkileşimli masaüstü/mobil çağrılarda metni anında teslim et; TTS arka planda `audio` olayıyla gelir.
@@ -2150,11 +2183,16 @@ export class HeySovraService {
             messageId,
             audioBase64: synthesized.audioBase64,
             audioMimeType: synthesized.audioMimeType,
+            ...(sessionEnded ? { sessionEnded: true } : {}),
           });
         });
       }
 
-      return { message: liveAssistantMessage, state };
+      return {
+        message: liveAssistantMessage,
+        state,
+        ...(sessionEnded ? { sessionEnded: true } : {}),
+      };
     } catch (error) {
       if (watchdogFired) {
         return this.buildWatchdogTimeoutResult(channel, source);

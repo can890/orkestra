@@ -54,6 +54,11 @@ public class HeySovraHostRpcTest {
         assertFalse(HeySovraWakeService.shouldStopAfterOneShotCommand(true, false));
         assertFalse(HeySovraWakeService.shouldStopAfterOneShotCommand(false, true));
 
+        assertTrue(HeySovraWakeService.shouldAutoStartOnAppResume(true, true, false));
+        assertFalse(HeySovraWakeService.shouldAutoStartOnAppResume(true, true, true));
+        assertFalse(HeySovraWakeService.shouldAutoStartOnAppResume(false, true, false));
+        assertFalse(HeySovraWakeService.shouldAutoStartOnAppResume(true, false, false));
+
         assertEquals(3, HeySovraWakeService.WAKE_MIN_SPEECH_BLOCKS);
         assertEquals(115.0, HeySovraWakeService.MIN_SPEECH_RMS, 1e-6);
         assertEquals(60, HeySovraWakeService.FOLLOWUP_START_WAIT_BLOCKS);
@@ -63,6 +68,12 @@ public class HeySovraHostRpcTest {
         assertTrue(HeySovraWakeService.isBareWakeTranscript("Hey sonra"));
         assertFalse(HeySovraWakeService.isBareWakeTranscript("Hey Sovra hava nasıl"));
         assertFalse(HeySovraWakeService.isBareWakeTranscript("evet onu yap"));
+
+        assertFalse(HeySovraWakeService.shouldContinueFollowup(false, false, "devam et"));
+        assertFalse(HeySovraWakeService.shouldContinueFollowup(true, true, "devam et"));
+        assertFalse(HeySovraWakeService.shouldContinueFollowup(true, false, "kapat"));
+        assertFalse(HeySovraWakeService.shouldContinueFollowup(true, false, "konuşmayı bitireyim"));
+        assertTrue(HeySovraWakeService.shouldContinueFollowup(true, false, "projede testleri çalıştır"));
 
         Deque<String> recent = new ArrayDeque<>();
         assertTrue(HeySovraWakeService.recordAnnouncementIdIfNew(recent, "id-1", 16));
@@ -74,6 +85,38 @@ public class HeySovraHostRpcTest {
         // En eski kayıt (id-1) 16 sınırını aşınca düşer, id-17 hâlâ yinelenme korumasındadır.
         assertFalse(HeySovraWakeService.recordAnnouncementIdIfNew(recent, "id-17", 16));
         assertTrue(HeySovraWakeService.recordAnnouncementIdIfNew(recent, "id-1", 16));
+    }
+
+    @Test
+    public void parsesSessionEndedFromTopLevelFlagOrEndConversationIntent() throws Exception {
+        JSONObject byFlag = new JSONObject()
+                .put("success", true)
+                .put("data", new JSONObject()
+                        .put("transcript", "kapat")
+                        .put("sessionEnded", true)
+                        .put("reply", new JSONObject().put("text", "Tamamdır, konuşmayı kapattım.")));
+        HeySovraHostRpc.VoiceClipResponse flagResp = HeySovraHostRpc.parseVoiceClipResponse(byFlag, "mac-1");
+        assertTrue(flagResp.ok);
+        assertTrue(flagResp.sessionEnded);
+        assertEquals("Tamamdır, konuşmayı kapattım.", flagResp.reply);
+
+        JSONObject byIntent = new JSONObject()
+                .put("transcript", "görüşürüz")
+                .put("reply", new JSONObject()
+                        .put("text", "Görüşürüz, konuşmayı kapattım.")
+                        .put("intent", "end_conversation"));
+        HeySovraHostRpc.VoiceClipResponse intentResp = HeySovraHostRpc.parseVoiceClipResponse(byIntent, "mac-1");
+        assertTrue(intentResp.ok);
+        assertTrue(intentResp.sessionEnded);
+
+        JSONObject normal = new JSONObject()
+                .put("transcript", "hava nasıl")
+                .put("reply", new JSONObject()
+                        .put("text", "Güneşli.")
+                        .put("intent", "chat"));
+        HeySovraHostRpc.VoiceClipResponse normalResp = HeySovraHostRpc.parseVoiceClipResponse(normal, "mac-1");
+        assertTrue(normalResp.ok);
+        assertFalse(normalResp.sessionEnded);
     }
 
     @Test
@@ -138,6 +181,7 @@ public class HeySovraHostRpcTest {
                     "dev-mac",
                     secret);
 
+            AtomicReference<String> persistedGoodAddr = new AtomicReference<>("");
             HeySovraHostRpc.LastConnectedHostStore store = new HeySovraHostRpc.LastConnectedHostStore() {
                 @Override
                 public String getLastConnectedHostId() {
@@ -147,6 +191,16 @@ public class HeySovraHostRpcTest {
                 @Override
                 public void setLastConnectedHostId(String hostId) {
                     persistedHostId.set(hostId);
+                }
+
+                @Override
+                public String getLastGoodAddress(String hostId) {
+                    return "mac-air".equals(hostId) ? persistedGoodAddr.get() : "";
+                }
+
+                @Override
+                public void setLastGoodAddress(String hostId, String address) {
+                    if ("mac-air".equals(hostId)) persistedGoodAddr.set(address);
                 }
             };
 
@@ -164,6 +218,7 @@ public class HeySovraHostRpcTest {
                 assertTrue("Expected failover to MacBook Air", connectedLatch.await(5, TimeUnit.SECONDS));
                 assertEquals("mac-air", connectedHostId.get());
                 assertEquals("mac-air", persistedHostId.get());
+                assertEquals("127.0.0.1", persistedGoodAddr.get());
                 assertEquals("heySovra", receivedAuthChannel.get());
                 assertEquals(1, rejectedAttempts.get());
             } finally {

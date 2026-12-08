@@ -77,4 +77,42 @@ public class WakeWordMatcherTest {
             assertFalse("Expected NO match for: " + sample, result.matched);
         }
     }
+
+    @Test
+    public void detectsCloseAndEndConversationCommandsWithoutFalsePositives() {
+        String[] closePositives = {
+            "kapat",
+            "Tamam kapat",
+            "Hey Sovra kapat",
+            "konuşmayı bitireyim",
+            "Konuşmayı bitir lütfen",
+            "oturumu sonlandır",
+            "sohbeti kapatabilirsin",
+            "paneli kapat",
+            "görüşürüz",
+            "Teşekkürler, hoşça kal",
+            "şimdilik bu kadar",
+            "İyi geceler",
+            "close",
+            "end conversation"
+        };
+        for (String sample : closePositives) {
+            assertTrue("Expected close command match for: " + sample, WakeWordMatcher.isCloseCommand(sample));
+        }
+
+        String[] closeNegatives = {
+            "",
+            "   ",
+            "Orkestra projesindeki kapat butonunu düzelt",
+            "CanSellerAI servisini kapat",
+            "Bilgisayarı kapat",
+            "Bunu kapatınca hata veriyor",
+            "Tamam",
+            "Teşekkürler",
+            "İyi geceler yarın sabah 9'da hatırlat"
+        };
+        for (String sample : closeNegatives) {
+            assertFalse("Expected NO close match for: " + sample, WakeWordMatcher.isCloseCommand(sample));
+        }
+    }
 }

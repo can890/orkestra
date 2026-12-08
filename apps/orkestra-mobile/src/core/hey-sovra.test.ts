@@ -653,4 +653,97 @@ describe('Android native Hey Sovra bridge helpers', () => {
     unsubStatus();
     vi.unstubAllGlobals();
   });
+
+  it('normalizes sessionEnded from explicit flag or end_conversation intent across RPC and events', async () => {
+    const mock = createMockConnection();
+
+    mock.responses.set('heySovra.sendMessage', {
+      success: true,
+      data: {
+        message: {
+          id: 'm-end-1',
+          role: 'assistant',
+          text: 'Tamamdır, konuşmayı kapattım.',
+          createdAt: 1_700_000_002_000,
+          intent: 'end_conversation',
+        },
+        state: {
+          messages: [],
+          conversations: [
+            {
+              id: 'c-1',
+              title: 'kapat',
+              createdAt: 1_700_000_001_000,
+              updatedAt: 1_700_000_002_000,
+              messageCount: 2,
+              lastMessagePreview: 'Tamamdır, konuşmayı kapattım.',
+            },
+          ],
+        },
+      },
+    });
+
+    const msgRes = await sendHeySovraMessage(mock.connection, { text: 'kapat' });
+    expect(msgRes.sessionEnded).toBe(true);
+    expect(msgRes.message?.intent).toBe('end_conversation');
+
+    mock.responses.set('heySovra.processVoiceClip', {
+      success: true,
+      data: {
+        transcript: 'konuşmayı bitireyim',
+        wakeDetected: false,
+        commandText: 'konuşmayı bitireyim',
+        sessionEnded: true,
+        reply: {
+          id: 'm-end-2',
+          role: 'assistant',
+          text: 'Tamamdır, konuşmayı kapattım.',
+          createdAt: 1_700_000_003_000,
+          intent: 'end_conversation',
+        },
+        state: { messages: [] },
+      },
+    });
+
+    const voiceRes = await sendHeySovraVoiceClip(mock.connection, {
+      pcm16Base64: 'A'.repeat(24),
+      mode: 'command',
+    });
+    expect(voiceRes.sessionEnded).toBe(true);
+    expect(voiceRes.reply).toBe('Tamamdır, konuşmayı kapattım.');
+
+    const fromFlag = normalizeHeySovraEvent({
+      type: 'reply',
+      channel: 'mobile',
+      sessionEnded: true,
+      message: { id: 'm-end-3', role: 'assistant', text: 'Görüşürüz.', createdAt: 1_700_000_004_000 },
+    });
+    expect(fromFlag?.sessionEnded).toBe(true);
+
+    const fromIntent = normalizeHeySovraEvent({
+      type: 'reply',
+      channel: 'mobile',
+      message: {
+        id: 'm-end-4',
+        role: 'assistant',
+        text: 'Tamamdır.',
+        createdAt: 1_700_000_005_000,
+        intent: 'end_conversation',
+      },
+    });
+    expect(fromIntent?.sessionEnded).toBe(true);
+
+    const normal = normalizeHeySovraEvent({
+      type: 'reply',
+      channel: 'mobile',
+      message: {
+        id: 'm-chat',
+        role: 'assistant',
+        text: 'Devam edelim.',
+        createdAt: 1_700_000_006_000,
+        intent: 'chat',
+      },
+    });
+    expect(normal?.sessionEnded).toBeUndefined();
+  });
 });

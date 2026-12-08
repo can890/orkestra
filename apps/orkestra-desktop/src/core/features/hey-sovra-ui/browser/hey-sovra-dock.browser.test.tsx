@@ -1154,4 +1154,82 @@ describe('HeySovraDock — yüzen mini küre ve kompakt sohbet paneli', () => {
       });
     });
   });
+
+  it('kullanıcı konuşmayı bitireyim dediğinde sendMessage sessionEnded: true dönerse panel otomatik kapanır', async () => {
+    sendMessageSpy.mockImplementationOnce(async (input: HeySovraSendMessageInput) => {
+      const assistantMessage: HeySovraMessage = {
+        id: 'a-close',
+        role: 'assistant',
+        text: 'Tamamdır, konuşmayı kapattım.',
+        createdAt: Date.now() + 1,
+        source: 'desktop',
+        intent: 'end_conversation',
+      };
+      currentState = {
+        ...currentState,
+        activeConversationId: 'conv-next-fresh',
+        conversations: [
+          {
+            id: 'conv-closed',
+            title: input.text,
+            createdAt: Date.now(),
+            updatedAt: Date.now() + 1,
+            messageCount: 2,
+            lastMessagePreview: assistantMessage.text,
+          },
+        ],
+        busy: false,
+        listeningState: 'idle',
+        messages: [],
+      };
+      return { message: assistantMessage, state: currentState, sessionEnded: true };
+    });
+
+    const screen = await render(<HeySovraDock defaultOpen />);
+    expect(screen.container.querySelector('[data-testid="hey-sovra-panel"]')).not.toBeNull();
+
+    const inputEl = screen.getByLabelText('Hey Sovra mesaj kutusu');
+    await inputEl.fill('konuşmayı bitireyim');
+    await screen.getByRole('button', { name: 'Gönder' }).click();
+
+    await vi.waitFor(() => {
+      expect(sendMessageSpy).toHaveBeenCalledWith({
+        text: 'konuşmayı bitireyim',
+        source: 'desktop',
+        includeAudio: true,
+      });
+      expect(screen.container.querySelector('[data-testid="hey-sovra-panel"]')).toBeNull();
+    });
+  });
+
+  it('arka plandan sessionEnded: true reply olayı geldiğinde açık panel otomatik kapanır', async () => {
+    const screen = await render(<HeySovraDock defaultOpen />);
+
+    await vi.waitFor(() => {
+      expect(eventListeners.length).toBe(1);
+    });
+    expect(screen.container.querySelector('[data-testid="hey-sovra-panel"]')).not.toBeNull();
+
+    eventListeners[0]?.({
+      type: 'reply',
+      channel: 'desktop',
+      sessionEnded: true,
+      message: {
+        id: 'a-bg-close',
+        role: 'assistant',
+        text: 'Tamamdır, konuşmayı kapattım.',
+        createdAt: Date.now(),
+        source: 'wake-mac',
+        intent: 'end_conversation',
+      },
+      state: {
+        ...currentState,
+        messages: [],
+      },
+    });
+
+    await vi.waitFor(() => {
+      expect(screen.container.querySelector('[data-testid="hey-sovra-panel"]')).toBeNull();
+    });
+  });
 });

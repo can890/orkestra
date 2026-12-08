@@ -663,4 +663,161 @@ describe('HeySovraAssistant announcements and task completion toggle', () => {
       },
     });
   });
+
+  it('closes the mobile drawer automatically when sendMessage, reply event, or native event signals sessionEnded', async () => {
+    const calls: Array<{ path: string; input: unknown }> = [];
+    let pushedEvent: ((update: { delta?: unknown }) => void) | null = null;
+    const nativeListeners = new Set<(event: Event) => void>();
+    const origAdd = window.addEventListener.bind(window);
+    const origRemove = window.removeEventListener.bind(window);
+    const addSpy = vi
+      .spyOn(window, 'addEventListener')
+      .mockImplementation((type, listener, options) => {
+        if (type === 'sovra:hey-sovra' && typeof listener === 'function') {
+          nativeListeners.add(listener as (event: Event) => void);
+          return;
+        }
+        origAdd(type, listener as EventListenerOrEventListenerObject, options);
+      });
+    const removeSpy = vi
+      .spyOn(window, 'removeEventListener')
+      .mockImplementation((type, listener, options) => {
+        if (type === 'sovra:hey-sovra' && typeof listener === 'function') {
+          nativeListeners.delete(listener as (event: Event) => void);
+          return;
+        }
+        origRemove(type, listener as EventListenerOrEventListenerObject, options);
+      });
+
+    const connection: HeySovraConnection = {
+      async call(path, input) {
+        calls.push({ path, input });
+        if (path === 'heySovra.getState') {
+          return {
+            messages: [],
+            conversations: [],
+            settings: { wakeWordEnabled: false, autoSpeakReplies: false, announceTaskCompletions: true },
+            busy: false,
+          };
+        }
+        if (path === 'heySovra.sendMessage') {
+          return {
+            success: true,
+            data: {
+              sessionEnded: true,
+              message: {
+                id: 'm-close-1',
+                role: 'assistant',
+                text: 'Tamamdır, konuşmayı kapattım.',
+                createdAt: Date.now(),
+                intent: 'end_conversation',
+              },
+              state: {
+                messages: [],
+                conversations: [],
+                settings: { wakeWordEnabled: false, autoSpeakReplies: false, announceTaskCompletions: true },
+                busy: false,
+              },
+            },
+          };
+        }
+        return {};
+      },
+      async attach(_topic, push) {
+        pushedEvent = push;
+        return () => undefined;
+      },
+    };
+
+    activeHost = document.createElement('div');
+    document.body.appendChild(activeHost);
+    activeRoot = createRoot(activeHost);
+
+    await act(async () => {
+      activeRoot?.render(
+        <HeySovraAssistant
+          connection={connection}
+          hosts={[]}
+          connected
+          inChat={false}
+          onOpenConversation={() => undefined}
+        />
+      );
+      await Promise.resolve();
+    });
+
+    const openDrawer = async () => {
+      const orb = activeHost?.querySelector('button.hey-sovra-orb') as HTMLButtonElement | null;
+      expect(orb).not.toBeNull();
+      await act(async () => {
+        orb?.click();
+        await Promise.resolve();
+      });
+      expect(activeHost?.querySelector('[role="dialog"]')).not.toBeNull();
+    };
+
+    // 1) Kullanıcı "konuşmayı bitireyim" gönderince çekmece otomatik kapanmalı.
+    await openDrawer();
+    const input = activeHost.querySelector('input.hey-sovra-input') as HTMLInputElement | null;
+    const form = activeHost.querySelector('form.hey-sovra-composer') as HTMLFormElement | null;
+    expect(input).not.toBeNull();
+    expect(form).not.toBeNull();
+
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+      setter?.call(input, 'konuşmayı bitireyim');
+      input?.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(async () => {
+      form?.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(activeHost.querySelector('[role="dialog"]')).toBeNull();
+
+    // 2) Canlı reply olayı sessionEnded: true ile geldiğinde açık çekmece kapanmalı.
+    await openDrawer();
+    await act(async () => {
+      pushedEvent?.({
+        delta: {
+          event: {
+            type: 'reply',
+            channel: 'mobile',
+            sessionEnded: true,
+            message: {
+              id: 'm-close-2',
+              role: 'assistant',
+              text: 'Görüşürüz, konuşmayı kapattım.',
+              createdAt: Date.now(),
+              intent: 'end_conversation',
+            },
+            state: { messages: [] },
+          },
+        },
+      });
+      await Promise.resolve();
+    });
+    expect(activeHost.querySelector('[role="dialog"]')).toBeNull();
+
+    // 3) Native köprüden sessionEnded: true olayı geldiğinde açık çekmece kapanmalı.
+    await openDrawer();
+    await act(async () => {
+      for (const fn of nativeListeners) {
+        fn({
+          detail: {
+            type: 'reply',
+            supported: true,
+            enabled: true,
+            running: true,
+            state: 'listening',
+            sessionEnded: true,
+          },
+        } as unknown as Event);
+      }
+      await Promise.resolve();
+    });
+    expect(activeHost.querySelector('[role="dialog"]')).toBeNull();
+    addSpy.mockRestore();
+    removeSpy.mockRestore();
+  });
 });

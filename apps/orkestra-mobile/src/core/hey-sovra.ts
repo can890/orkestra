@@ -31,6 +31,7 @@ export type HeySovraMessage = {
   text: string;
   createdAt: number;
   source?: string;
+  intent?: string;
   audioBase64?: string;
   audioMimeType?: string;
   dispatchedTask?: HeySovraDispatchedTask | null;
@@ -84,6 +85,7 @@ export type HeySovraState = {
 export type HeySovraSendResult = {
   message: HeySovraMessage | null;
   state: HeySovraState;
+  sessionEnded?: boolean;
 };
 
 export type HeySovraChannel = 'desktop' | 'mobile';
@@ -97,6 +99,7 @@ export type HeySovraVoiceClipResult = {
   audioBase64?: string;
   audioMimeType?: string;
   state: HeySovraState;
+  sessionEnded?: boolean;
 };
 
 export type HeySovraEvent = {
@@ -111,6 +114,7 @@ export type HeySovraEvent = {
   announcementText?: string;
   wakeSource?: string;
   autoListen?: boolean;
+  sessionEnded?: boolean;
 };
 
 export type HeySovraNativeInAppStartResult = {
@@ -273,12 +277,14 @@ export function normalizeHeySovraMessage(raw: unknown): HeySovraMessage | null {
   const audioBase64 = asString(raw['audioBase64']);
   const audioMimeType = asString(raw['audioMimeType']);
   const source = asString(raw['source']);
+  const intent = asString(raw['intent']);
   return {
     id,
     role,
     text,
     createdAt: asNumber(raw['createdAt'] ?? raw['timestamp'], Date.now()),
     ...(source ? { source } : {}),
+    ...(intent ? { intent } : {}),
     ...(audioBase64 ? { audioBase64 } : {}),
     ...(audioMimeType ? { audioMimeType } : {}),
     ...(dispatchedTask ? { dispatchedTask } : {}),
@@ -427,6 +433,7 @@ export function normalizeHeySovraEvent(raw: unknown): HeySovraEvent | null {
   const audioMimeType = asString(raw['audioMimeType']) || message?.audioMimeType || '';
   const announcementText = asString(raw['announcementText']).trim();
   const wakeSource = asString(raw['wakeSource']);
+  const sessionEnded = raw['sessionEnded'] === true || message?.intent === 'end_conversation';
   return {
     type,
     ...(channel ? { channel } : {}),
@@ -439,6 +446,7 @@ export function normalizeHeySovraEvent(raw: unknown): HeySovraEvent | null {
     ...(announcementText ? { announcementText } : {}),
     ...(wakeSource ? { wakeSource } : {}),
     ...(typeof raw['autoListen'] === 'boolean' ? { autoListen: raw['autoListen'] } : {}),
+    ...(sessionEnded ? { sessionEnded: true } : {}),
   };
 }
 
@@ -467,9 +475,12 @@ export async function sendHeySovraMessage(
   if (!isRecord(raw)) {
     return { message: null, state: EMPTY_HEY_SOVRA_STATE };
   }
+  const message = normalizeHeySovraMessage(raw['message']);
+  const sessionEnded = raw['sessionEnded'] === true || message?.intent === 'end_conversation';
   return {
-    message: normalizeHeySovraMessage(raw['message']),
+    message,
     state: normalizeHeySovraState(raw['state'] ?? raw),
+    ...(sessionEnded ? { sessionEnded: true } : {}),
   };
 }
 
@@ -512,6 +523,7 @@ export async function sendHeySovraVoiceClip(
   const replyMessageId = replyMessage?.id || asString(raw['messageId']);
   const audioBase64 = asString(raw['audioBase64']) || replyMessage?.audioBase64 || '';
   const audioMimeType = asString(raw['audioMimeType']) || replyMessage?.audioMimeType || '';
+  const sessionEnded = raw['sessionEnded'] === true || replyMessage?.intent === 'end_conversation';
   return {
     transcript: asString(raw['transcript']),
     wakeDetected: raw['wakeDetected'] === true,
@@ -520,6 +532,7 @@ export async function sendHeySovraVoiceClip(
     ...(replyMessageId ? { replyMessageId } : {}),
     ...(audioBase64 ? { audioBase64 } : {}),
     ...(audioMimeType ? { audioMimeType } : {}),
+    ...(sessionEnded ? { sessionEnded: true } : {}),
     state: normalizeHeySovraState(raw['state']),
   };
 }

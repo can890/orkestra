@@ -76,6 +76,12 @@ public final class HeySovraHostRpc {
     interface LastConnectedHostStore {
         String getLastConnectedHostId();
         void setLastConnectedHostId(String hostId);
+
+        default String getLastGoodAddress(String hostId) {
+            return "";
+        }
+
+        default void setLastGoodAddress(String hostId, String address) {}
     }
 
     private static final class UnsupportedChannelException extends Exception {
@@ -103,6 +109,7 @@ public final class HeySovraHostRpc {
         public final String audioBase64;
         public final String audioMimeType;
         public final String conversationId;
+        public final boolean sessionEnded;
 
         private VoiceClipResponse(
                 boolean ok,
@@ -116,7 +123,8 @@ public final class HeySovraHostRpc {
                 String reply,
                 String audioBase64,
                 String audioMimeType,
-                String conversationId) {
+                String conversationId,
+                boolean sessionEnded) {
             this.ok = ok;
             this.offline = offline;
             this.unsupported = unsupported;
@@ -129,18 +137,19 @@ public final class HeySovraHostRpc {
             this.audioBase64 = audioBase64 == null ? "" : audioBase64;
             this.audioMimeType = audioMimeType == null ? "" : audioMimeType;
             this.conversationId = conversationId == null ? "" : conversationId;
+            this.sessionEnded = sessionEnded;
         }
 
         static VoiceClipResponse offline(String message) {
-            return new VoiceClipResponse(false, true, false, message, "", "", false, "", "", "", "", "");
+            return new VoiceClipResponse(false, true, false, message, "", "", false, "", "", "", "", "", false);
         }
 
         static VoiceClipResponse unsupported(String message) {
-            return new VoiceClipResponse(false, false, true, message, "", "", false, "", "", "", "", "");
+            return new VoiceClipResponse(false, false, true, message, "", "", false, "", "", "", "", "", false);
         }
 
         static VoiceClipResponse failure(String message) {
-            return new VoiceClipResponse(false, false, false, message, "", "", false, "", "", "", "", "");
+            return new VoiceClipResponse(false, false, false, message, "", "", false, "", "", "", "", "", false);
         }
     }
 
@@ -182,6 +191,16 @@ public final class HeySovraHostRpc {
                     @Override
                     public void setLastConnectedHostId(String hostId) {
                         prefs.setLastConnectedHostId(hostId);
+                    }
+
+                    @Override
+                    public String getLastGoodAddress(String hostId) {
+                        return prefs.getLastGoodAddress(hostId);
+                    }
+
+                    @Override
+                    public void setLastGoodAddress(String hostId, String address) {
+                        prefs.setLastGoodAddress(hostId, address);
                     }
                 });
     }
@@ -308,6 +327,7 @@ public final class HeySovraHostRpc {
                     + " transcriptLen=" + parsed.transcript.length()
                     + " replyLen=" + parsed.reply.length()
                     + " audioLen=" + parsed.audioBase64.length()
+                    + " sessionEnded=" + parsed.sessionEnded
                     + (parsed.error.isEmpty() ? "" : " err=" + parsed.error));
             return parsed;
         } catch (TimeoutException timeout) {
@@ -472,6 +492,16 @@ public final class HeySovraHostRpc {
     private List<String> orderedAddresses(HostConfig host) {
         List<String> out = new ArrayList<>();
         String lastGood = lastGoodAddresses.get(host.hostId);
+        if ((lastGood == null || lastGood.isEmpty()) && lastConnectedHostStore != null) {
+            try {
+                String persisted = lastConnectedHostStore.getLastGoodAddress(host.hostId);
+                if (persisted != null && !persisted.isEmpty()
+                        && (persisted.startsWith("wss://") || host.addresses.contains(persisted))) {
+                    lastGood = persisted;
+                }
+            } catch (RuntimeException ignored) {
+            }
+        }
         if (lastGood != null && !lastGood.isEmpty()) out.add(lastGood);
         for (String addr : host.addresses) {
             if (!out.contains(addr)) out.add(addr);
@@ -520,6 +550,7 @@ public final class HeySovraHostRpc {
         if (lastConnectedHostStore != null) {
             try {
                 lastConnectedHostStore.setLastConnectedHostId(host.hostId);
+                lastConnectedHostStore.setLastGoodAddress(host.hostId, address);
             } catch (RuntimeException ignored) {
             }
         }
@@ -742,7 +773,7 @@ public final class HeySovraHostRpc {
         }
     }
 
-    private static VoiceClipResponse parseVoiceClipResponse(JSONObject raw, String hostId) {
+    static VoiceClipResponse parseVoiceClipResponse(JSONObject raw, String hostId) {
         if (raw == null) return VoiceClipResponse.failure("Boş yanıt");
         JSONObject payload = raw;
         if (raw.has("success") && raw.opt("success") instanceof Boolean) {
@@ -773,6 +804,10 @@ public final class HeySovraHostRpc {
         }
         if (audioMimeType.isEmpty()) audioMimeType = "audio/wav";
         String conversationId = extractConversationId(payload, replyObj);
+        boolean sessionEnded = payload.optBoolean("sessionEnded", false);
+        if (!sessionEnded && replyObj != null) {
+            sessionEnded = "end_conversation".equals(replyObj.optString("intent", ""));
+        }
         return new VoiceClipResponse(
                 true,
                 false,
@@ -785,7 +820,8 @@ public final class HeySovraHostRpc {
                 reply,
                 audioBase64,
                 audioMimeType,
-                conversationId);
+                conversationId,
+                sessionEnded);
     }
 
     private static String extractConversationId(JSONObject payload, JSONObject replyObj) {
