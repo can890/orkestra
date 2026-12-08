@@ -531,6 +531,7 @@ export function HeySovraAssistant(props: HeySovraAssistantProps) {
   announceTaskCompletionsRef.current = state.settings.announceTaskCompletions;
   const nativeRunningRef = useRef(nativeStatus.running);
   nativeRunningRef.current = nativeStatus.running;
+  const closingAudioMessageIdRef = useRef<string | null>(null);
   const onOpenConversationRef = useRef(onOpenConversation);
   onOpenConversationRef.current = onOpenConversation;
 
@@ -552,7 +553,12 @@ export function HeySovraAssistant(props: HeySovraAssistantProps) {
   const playReplyAudioOnce = useCallback(
     (
       messageId: string | undefined,
-      options: { audioBase64?: string; audioMimeType?: string; fallbackText?: string }
+      options: {
+        audioBase64?: string;
+        audioMimeType?: string;
+        fallbackText?: string;
+        allowWhenClosed?: boolean;
+      }
     ) => {
       if (!autoSpeakRef.current) return;
       if (messageId && lastPlayedIdRef.current === messageId) return;
@@ -572,9 +578,10 @@ export function HeySovraAssistant(props: HeySovraAssistantProps) {
       // hemen yerel TTS'e düşmek yerine kısa bir bekleme penceresiyle gerçek sesi bekle.
       clearPendingAudioFallback();
       const targetId = messageId || `fallback_${Date.now()}`;
+      const allowWhenClosed = options.allowWhenClosed === true;
       const timer = setTimeout(() => {
         pendingAudioFallbackRef.current = null;
-        if (!autoSpeakRef.current || !openRef.current) return;
+        if (!autoSpeakRef.current || (!openRef.current && !allowWhenClosed)) return;
         if (lastPlayedIdRef.current === targetId) return;
         lastPlayedIdRef.current = targetId;
         playerRef.current?.play({ fallbackText });
@@ -583,6 +590,14 @@ export function HeySovraAssistant(props: HeySovraAssistantProps) {
     },
     [clearPendingAudioFallback]
   );
+
+  const closeEndedSession = useCallback((messageId?: string) => {
+    if (messageId) {
+      closingAudioMessageIdRef.current = messageId;
+    }
+    setView('chat');
+    setOpen(false);
+  }, []);
 
   useEffect(() => {
     const player = createReplyAudioPlayer(setSpeaking);
@@ -636,8 +651,12 @@ export function HeySovraAssistant(props: HeySovraAssistantProps) {
       void loadStateRef.current();
     };
     refreshNative();
-    const unsubNative = subscribeHeySovraNativeEvents((nextStatus) => {
+    const unsubNative = subscribeHeySovraNativeEvents((nextStatus, raw) => {
       setNativeStatus(nextStatus);
+      if (raw['sessionEnded'] === true) {
+        setView('chat');
+        setOpen(false);
+      }
     });
     const unsubOpen = subscribeHeySovraOpenIntents((detail) => {
       if (detail.conversationId) {
@@ -719,7 +738,13 @@ export function HeySovraAssistant(props: HeySovraAssistantProps) {
             audioBase64: res.audioBase64,
             audioMimeType: res.audioMimeType,
             fallbackText: res.reply,
+            ...(res.sessionEnded ? { allowWhenClosed: true } : {}),
           });
+          if (res.sessionEnded) {
+            closeEndedSession(messageId);
+          }
+        } else if (res.sessionEnded) {
+          closeEndedSession(res.replyMessageId);
         }
       } catch (err) {
         setError(describeCallError(err));
@@ -727,7 +752,7 @@ export function HeySovraAssistant(props: HeySovraAssistantProps) {
         setBusy(false);
       }
     },
-    [playReplyAudioOnce]
+    [playReplyAudioOnce, closeEndedSession]
   );
 
   const sendCapturedVoiceClipRef = useRef(sendCapturedVoiceClip);
@@ -849,20 +874,36 @@ export function HeySovraAssistant(props: HeySovraAssistantProps) {
             }
             return;
           }
-          if (audioBase64 && autoSpeakRef.current && openRef.current) {
+          const allowClosedPlayback =
+            event.sessionEnded === true ||
+            (Boolean(targetId) && closingAudioMessageIdRef.current === targetId);
+          if (audioBase64 && autoSpeakRef.current && (openRef.current || allowClosedPlayback)) {
             if (targetId && lastPlayedIdRef.current === targetId) return;
             clearPendingAudioFallback();
-            if (targetId) lastPlayedIdRef.current = targetId;
+            if (targetId) {
+              lastPlayedIdRef.current = targetId;
+              if (closingAudioMessageIdRef.current === targetId) {
+                closingAudioMessageIdRef.current = null;
+              }
+            }
             playerRef.current?.play({
               audioBase64,
               audioMimeType,
             });
           } else if (!audioBase64 && targetId) {
             const pending = pendingAudioFallbackRef.current;
-            if (pending && pending.messageId === targetId && autoSpeakRef.current && openRef.current) {
+            if (
+              pending &&
+              pending.messageId === targetId &&
+              autoSpeakRef.current &&
+              (openRef.current || allowClosedPlayback)
+            ) {
               clearPendingAudioFallback();
               if (lastPlayedIdRef.current !== targetId) {
                 lastPlayedIdRef.current = targetId;
+                if (closingAudioMessageIdRef.current === targetId) {
+                  closingAudioMessageIdRef.current = null;
+                }
                 playerRef.current?.play({ fallbackText: pending.fallbackText });
               }
             }
@@ -879,24 +920,30 @@ export function HeySovraAssistant(props: HeySovraAssistantProps) {
           setView('chat');
           setOpen(true);
         }
+        const ended =
+          event.sessionEnded === true || event.message?.intent === 'end_conversation';
         if (
           (event.type === 'reply' || event.type === 'task-dispatched') &&
           event.message &&
           autoSpeakRef.current &&
-          openRef.current
+          (openRef.current || ended)
         ) {
           if (event.message.audioBase64) {
             playReplyAudioOnce(event.message.id, {
               audioBase64: event.message.audioBase64,
               audioMimeType: event.message.audioMimeType,
               fallbackText: event.message.text,
+              ...(ended ? { allowWhenClosed: true } : {}),
             });
           }
+        }
+        if (event.type === 'reply' && ended) {
+          closeEndedSession(event.message?.id);
         }
       },
       () => void loadState()
     );
-  }, [connection, connected, loadState, clearPendingAudioFallback, playReplyAudioOnce]);
+  }, [connection, connected, loadState, clearPendingAudioFallback, playReplyAudioOnce, closeEndedSession]);
 
   useEffect(() => {
     if (!open) return;
@@ -947,12 +994,17 @@ export function HeySovraAssistant(props: HeySovraAssistantProps) {
       if (!res.state.busy) {
         setNativeStatus(readHeySovraNativeStatus());
       }
+      const ended = res.sessionEnded === true || res.message?.intent === 'end_conversation';
       if (state.settings.autoSpeakReplies && res.message) {
         playReplyAudioOnce(res.message.id, {
           audioBase64: res.message.audioBase64,
           audioMimeType: res.message.audioMimeType,
           fallbackText: res.message.text,
+          ...(ended ? { allowWhenClosed: true } : {}),
         });
+      }
+      if (ended) {
+        closeEndedSession(res.message?.id);
       }
     } catch (err) {
       setState((prev) => ({
@@ -972,6 +1024,7 @@ export function HeySovraAssistant(props: HeySovraAssistantProps) {
     state.settings.autoSpeakReplies,
     clearPendingAudioFallback,
     playReplyAudioOnce,
+    closeEndedSession,
   ]);
 
   const handleToggleMic = useCallback(async () => {

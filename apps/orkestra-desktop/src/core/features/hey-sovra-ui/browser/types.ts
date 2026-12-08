@@ -11,7 +11,12 @@ export type HeySovraDockPosition = {
 
 export type HeySovraSource = 'desktop' | 'mobile' | 'wake-mac' | 'wake-mobile';
 
-export type HeySovraIntent = 'chat' | 'dispatch_project_task' | 'status' | 'clarify';
+export type HeySovraIntent =
+  | 'chat'
+  | 'dispatch_project_task'
+  | 'status'
+  | 'clarify'
+  | 'end_conversation';
 
 export type HeySovraListeningState =
   | 'off'
@@ -81,6 +86,7 @@ export type HeySovraSendMessageInput = {
 export type HeySovraSendMessageOutput = {
   message: HeySovraMessage;
   state: HeySovraState;
+  sessionEnded?: boolean;
 };
 
 export type HeySovraProcessVoiceClipInput = {
@@ -99,6 +105,7 @@ export type HeySovraProcessVoiceClipOutput = {
   audioBase64?: string;
   audioMimeType?: string;
   state: HeySovraState;
+  sessionEnded?: boolean;
 };
 
 export type HeySovraSetSettingsInput = {
@@ -128,6 +135,7 @@ export type HeySovraEvent = {
   audioMimeType?: string;
   announcement?: boolean;
   announcementText?: string;
+  sessionEnded?: boolean;
 };
 
 export const DEFAULT_HEY_SOVRA_STATE: HeySovraState = {

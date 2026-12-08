@@ -38,6 +38,57 @@ public final class WakeWordMatcher {
     /** Tek başına uyanma sözcüğü olamayacak, ön ek + kısa gürültü koruması için uzunluk sınırları. */
     private static final int MAX_PREFIX_LEAD_WORDS = 2;
 
+    private static final Set<String> CLOSE_LEADING_SINGLE_WRAPPERS = new HashSet<>(Arrays.asList(
+            "tamam", "tamamdir", "peki", "oldu", "olur", "tesekkurler", "tesekkur",
+            "sagol", "sagolasin", "eyvallah", "super", "harika", "hadi", "haydi",
+            "artik", "simdilik", "lutfen", "ya", "yahu", "kanka", "dostum",
+            "sovra", "sovram", "ok", "okay", "thanks"));
+
+    private static final Set<String> CLOSE_LEADING_DOUBLE_WRAPPERS = new HashSet<>(Arrays.asList(
+            "sag ol", "cok tesekkur", "cok tesekkurler", "tesekkur ederim", "tesekkur ediyorum",
+            "eline saglik", "elinize saglik", "thank you", "hey sovra", "ey sovra",
+            "he sovra", "merhaba sovra", "selam sovra"));
+
+    private static final Set<String> CLOSE_TRAILING_SINGLE_WRAPPERS = new HashSet<>(Arrays.asList(
+            "lutfen", "artik", "simdilik", "tamam", "peki", "tesekkurler", "tesekkur",
+            "sagol", "eyvallah", "kanka", "dostum", "sovra", "sovram", "ya", "yahu",
+            "please", "thanks"));
+
+    private static final Set<String> CLOSE_TRAILING_DOUBLE_WRAPPERS = new HashSet<>(Arrays.asList(
+            "sag ol", "tesekkur ederim", "thank you", "hey sovra"));
+
+    private static final Set<String> CLOSE_FILLER_ADVERBS = new HashSet<>(Arrays.asList(
+            "artik", "simdi", "simdilik", "lutfen"));
+
+    private static final Set<String> EXACT_CLOSE_PHRASES = new HashSet<>(Arrays.asList(
+            "kapat", "kapatabilirsin", "kapatalim", "kapatir misin", "kapativer",
+            "kapatayim", "kapatiyorum", "kapan", "kapanabilirsin",
+            "bitir", "bitireyim", "bitirelim", "bitiriyorum", "bitirebilirsin", "bitirir misin",
+            "sonlandir", "sonlandirayim", "sonlandiralim", "sonlandiriyorum", "sonlandirabilirsin",
+            "durdur", "dur", "sus", "yeter", "bu kadar", "bu kadar yeter", "bu kadar yeterli",
+            "baska bir sey yok", "baska birsey yok", "baska bir sey istemiyorum",
+            "cik", "cikis", "cikis yap", "uykuya gec", "uykuya don",
+            "beklemeye gec", "beklemeye don",
+            "konusma bitti", "sohbet bitti", "oturum bitti", "isimiz bitti",
+            "gorusuruz", "gorusmek uzere", "hosca kal", "hoscakal", "kendine iyi bak",
+            "bay bay", "baybay", "bye", "bye bye", "goodbye", "see you",
+            "good night", "iyi geceler",
+            "close", "close chat", "close panel", "end chat", "end session",
+            "end conversation", "stop listening"));
+
+    private static final Set<String> CLOSE_TARGETS = new HashSet<>(Arrays.asList(
+            "konusmayi", "konusmamizi", "konusma", "sohbeti", "sohbetimizi", "sohbet",
+            "oturumu", "oturumumuzu", "oturum", "paneli", "pencereyi", "ekrani",
+            "botu", "asistani", "sesi", "sesliyi", "sesli sohbeti", "sesli konusmayi",
+            "dinlemeyi", "mikrofonu", "bunu", "kendini"));
+
+    private static final Set<String> CLOSE_VERBS = new HashSet<>(Arrays.asList(
+            "kapat", "kapatabilirsin", "kapatalim", "kapatir misin", "kapativer",
+            "kapatayim", "kapatiyorum",
+            "bitir", "bitireyim", "bitirelim", "bitiriyorum", "bitirebilirsin", "bitirir misin",
+            "sonlandir", "sonlandirayim", "sonlandiralim", "sonlandiriyorum", "sonlandirabilirsin",
+            "durdur", "durdurayim", "durduralim", "kes", "keselim"));
+
     public static final class MatchResult {
         public final boolean matched;
         public final String matchedPhrase;
@@ -124,6 +175,108 @@ public final class WakeWordMatcher {
         }
 
         return MatchResult.noMatch();
+    }
+
+    /**
+     * Kullanıcının konuşmayı veya oturumu kapatma isteğini ("kapat", "konuşmayı bitireyim",
+     * "oturumu sonlandır", "görüşürüz" vb.) algılar; proje görevlerindeki kapat ifadelerinde
+     * yanlış pozitif üretmemek için sarmalayıcı + çekirdek tam eşleşme uygular.
+     */
+    public static boolean isCloseCommand(String transcript) {
+        if (transcript == null) return false;
+        String trimmed = transcript.trim();
+        if (trimmed.isEmpty()) return false;
+
+        MatchResult wake = match(trimmed);
+        String effective = (wake.matched && !wake.commandText.isEmpty()) ? wake.commandText : trimmed;
+        List<Token> tokens = tokenize(effective);
+        if (tokens.isEmpty()) return false;
+
+        List<String> words = new ArrayList<>(tokens.size());
+        for (Token t : tokens) {
+            words.add(t.norm);
+        }
+
+        List<String> remaining = stripCloseWrappers(words);
+        if (remaining.isEmpty()) return false;
+
+        String core = joinWords(remaining);
+        if (EXACT_CLOSE_PHRASES.contains(core) || matchTargetAndVerb(remaining)) {
+            return true;
+        }
+
+        List<String> compact = new ArrayList<>(remaining.size());
+        for (String w : remaining) {
+            if (!CLOSE_FILLER_ADVERBS.contains(w)) {
+                compact.add(w);
+            }
+        }
+        if (!compact.isEmpty() && compact.size() < remaining.size()) {
+            String compactCore = joinWords(compact);
+            return EXACT_CLOSE_PHRASES.contains(compactCore) || matchTargetAndVerb(compact);
+        }
+
+        return false;
+    }
+
+    private static List<String> stripCloseWrappers(List<String> words) {
+        int start = 0;
+        int end = words.size();
+        boolean changed = true;
+        while (changed && start < end) {
+            changed = false;
+            if (end - start >= 2) {
+                String headPair = words.get(start) + " " + words.get(start + 1);
+                if (CLOSE_LEADING_DOUBLE_WRAPPERS.contains(headPair)) {
+                    start += 2;
+                    changed = true;
+                    continue;
+                }
+            }
+            if (CLOSE_LEADING_SINGLE_WRAPPERS.contains(words.get(start))) {
+                start += 1;
+                changed = true;
+                continue;
+            }
+            if (end - start >= 2) {
+                String tailPair = words.get(end - 2) + " " + words.get(end - 1);
+                if (CLOSE_TRAILING_DOUBLE_WRAPPERS.contains(tailPair)) {
+                    end -= 2;
+                    changed = true;
+                    continue;
+                }
+            }
+            if (CLOSE_TRAILING_SINGLE_WRAPPERS.contains(words.get(end - 1))) {
+                end -= 1;
+                changed = true;
+            }
+        }
+        return words.subList(start, end);
+    }
+
+    private static boolean matchTargetAndVerb(List<String> words) {
+        if (words.size() < 2 || words.size() > 4) return false;
+        for (int split = 1; split < words.size(); split++) {
+            String target = joinRange(words, 0, split);
+            String verb = joinRange(words, split, words.size());
+            if (CLOSE_TARGETS.contains(target) && CLOSE_VERBS.contains(verb)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static String joinWords(List<String> words) {
+        return joinRange(words, 0, words.size());
+    }
+
+    private static String joinRange(List<String> words, int from, int to) {
+        StringBuilder sb = new StringBuilder();
+        for (int i = from; i < to; i++) {
+            if (i > from) sb.append(' ');
+            sb.append(words.get(i));
+        }
+        return sb.toString();
     }
 
     private static boolean isGreetingPrefix(String norm) {

@@ -64,6 +64,12 @@ public class HeySovraHostRpcTest {
         assertFalse(HeySovraWakeService.isBareWakeTranscript("Hey Sovra hava nasıl"));
         assertFalse(HeySovraWakeService.isBareWakeTranscript("evet onu yap"));
 
+        assertFalse(HeySovraWakeService.shouldContinueFollowup(false, false, "devam et"));
+        assertFalse(HeySovraWakeService.shouldContinueFollowup(true, true, "devam et"));
+        assertFalse(HeySovraWakeService.shouldContinueFollowup(true, false, "kapat"));
+        assertFalse(HeySovraWakeService.shouldContinueFollowup(true, false, "konuşmayı bitireyim"));
+        assertTrue(HeySovraWakeService.shouldContinueFollowup(true, false, "projede testleri çalıştır"));
+
         Deque<String> recent = new ArrayDeque<>();
         assertTrue(HeySovraWakeService.recordAnnouncementIdIfNew(recent, "id-1", 16));
         assertFalse(HeySovraWakeService.recordAnnouncementIdIfNew(recent, "id-1", 16));
@@ -74,6 +80,38 @@ public class HeySovraHostRpcTest {
         // En eski kayıt (id-1) 16 sınırını aşınca düşer, id-17 hâlâ yinelenme korumasındadır.
         assertFalse(HeySovraWakeService.recordAnnouncementIdIfNew(recent, "id-17", 16));
         assertTrue(HeySovraWakeService.recordAnnouncementIdIfNew(recent, "id-1", 16));
+    }
+
+    @Test
+    public void parsesSessionEndedFromTopLevelFlagOrEndConversationIntent() throws Exception {
+        JSONObject byFlag = new JSONObject()
+                .put("success", true)
+                .put("data", new JSONObject()
+                        .put("transcript", "kapat")
+                        .put("sessionEnded", true)
+                        .put("reply", new JSONObject().put("text", "Tamamdır, konuşmayı kapattım.")));
+        HeySovraHostRpc.VoiceClipResponse flagResp = HeySovraHostRpc.parseVoiceClipResponse(byFlag, "mac-1");
+        assertTrue(flagResp.ok);
+        assertTrue(flagResp.sessionEnded);
+        assertEquals("Tamamdır, konuşmayı kapattım.", flagResp.reply);
+
+        JSONObject byIntent = new JSONObject()
+                .put("transcript", "görüşürüz")
+                .put("reply", new JSONObject()
+                        .put("text", "Görüşürüz, konuşmayı kapattım.")
+                        .put("intent", "end_conversation"));
+        HeySovraHostRpc.VoiceClipResponse intentResp = HeySovraHostRpc.parseVoiceClipResponse(byIntent, "mac-1");
+        assertTrue(intentResp.ok);
+        assertTrue(intentResp.sessionEnded);
+
+        JSONObject normal = new JSONObject()
+                .put("transcript", "hava nasıl")
+                .put("reply", new JSONObject()
+                        .put("text", "Güneşli.")
+                        .put("intent", "chat"));
+        HeySovraHostRpc.VoiceClipResponse normalResp = HeySovraHostRpc.parseVoiceClipResponse(normal, "mac-1");
+        assertTrue(normalResp.ok);
+        assertFalse(normalResp.sessionEnded);
     }
 
     @Test

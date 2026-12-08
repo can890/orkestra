@@ -1,5 +1,9 @@
 import { describe, expect, it } from 'vitest';
-import { detectHeySovraWake, normalizeTurkishWakeText } from './wake-word';
+import {
+  detectHeySovraCloseCommand,
+  detectHeySovraWake,
+  normalizeTurkishWakeText,
+} from './wake-word';
 
 describe('detectHeySovraWake', () => {
   it.each([
@@ -62,5 +66,42 @@ describe('detectHeySovraWake', () => {
 
   it('normalizes Turkish İ and I properly', () => {
     expect(normalizeTurkishWakeText('İSTANBUL IŞIK')).toBe('istanbul ışık');
+  });
+});
+
+describe('detectHeySovraCloseCommand', () => {
+  it.each([
+    ['kapat', 'Tamamdır, konuşmayı kapattım.'],
+    ['Tamam kapat', 'Tamamdır, konuşmayı kapattım.'],
+    ['Hey Sovra kapat', 'Tamamdır, konuşmayı kapattım.'],
+    ['konuşmayı bitireyim', 'Tamamdır, konuşmayı kapattım.'],
+    ['Konuşmayı bitir lütfen', 'Tamamdır, konuşmayı kapattım.'],
+    ['oturumu sonlandır', 'Tamamdır, konuşmayı kapattım.'],
+    ['sohbeti kapatabilirsin', 'Tamamdır, konuşmayı kapattım.'],
+    ['paneli kapat', 'Tamamdır, konuşmayı kapattım.'],
+    ['görüşürüz', 'Görüşürüz, konuşmayı kapattım.'],
+    ['Teşekkürler, hoşça kal', 'Görüşürüz, konuşmayı kapattım.'],
+    ['şimdilik bu kadar', 'Tamamdır, konuşmayı kapattım.'],
+    ['İyi geceler', 'İyi geceler, konuşmayı kapattım.'],
+    ['close', 'Tamamdır, konuşmayı kapattım.'],
+    ['end conversation', 'Tamamdır, konuşmayı kapattım.'],
+  ])('matches close command %j', (input, expectedReply) => {
+    const res = detectHeySovraCloseCommand(input);
+    expect(res.matched).toBe(true);
+    expect(res.reply).toBe(expectedReply);
+  });
+
+  it.each([
+    '',
+    '   ',
+    'Orkestra projesindeki kapat butonunu düzelt',
+    'CanSellerAI servisini kapat',
+    'Bilgisayarı kapat',
+    'Bunu kapatınca hata veriyor',
+    'Tamam',
+    'Teşekkürler',
+    "İyi geceler yarın sabah 9'da hatırlat",
+  ])('does not trigger false positive for %j', (input) => {
+    expect(detectHeySovraCloseCommand(input)).toEqual({ matched: false, reply: '' });
   });
 });

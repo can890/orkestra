@@ -154,6 +154,12 @@ public final class HeySovraWakeService extends Service {
         return match.matched && match.commandText.isEmpty();
     }
 
+    static boolean shouldContinueFollowup(
+            boolean continuousEnabled, boolean sessionEnded, String transcript) {
+        if (!continuousEnabled || sessionEnded) return false;
+        return !WakeWordMatcher.isCloseCommand(transcript);
+    }
+
     public static boolean isRunning() {
         return running;
     }
@@ -798,8 +804,9 @@ public final class HeySovraWakeService extends Service {
             // Tek nefeste "Hey Sovra, ..." dedi ve masaüstü cevabı döndü!
             suppressMicUntilMs = System.currentTimeMillis() + 60_000L;
             speaker.playWakeChimeBlocking();
-            boolean allowFollowup = prefs.isEnabled();
-            deliverReply(response, !allowFollowup);
+            String effectiveCmd = !response.commandText.isEmpty() ? response.commandText : response.transcript;
+            boolean allowFollowup = shouldContinueFollowup(prefs.isEnabled(), response.sessionEnded, effectiveCmd);
+            deliverReply(response, !allowFollowup, response.sessionEnded || !allowFollowup);
             if (allowFollowup) {
                 runFollowupConversationLoop(recorder, scratchBlock, noiseFloor);
             }
@@ -815,8 +822,9 @@ public final class HeySovraWakeService extends Service {
             HeySovraHostRpc.VoiceClipResponse cmdResp =
                     hostRpc.processVoiceClip(b64, SAMPLE_RATE, "command", "wake-mobile", true);
             if (cmdResp.ok && !cmdResp.reply.isEmpty()) {
-                boolean allowFollowup = prefs.isEnabled();
-                deliverReply(cmdResp, !allowFollowup);
+                String effectiveCmd = !cmdResp.commandText.isEmpty() ? cmdResp.commandText : cmdResp.transcript;
+                boolean allowFollowup = shouldContinueFollowup(prefs.isEnabled(), cmdResp.sessionEnded, effectiveCmd);
+                deliverReply(cmdResp, !allowFollowup, cmdResp.sessionEnded || !allowFollowup);
                 if (allowFollowup) {
                     runFollowupConversationLoop(recorder, scratchBlock, noiseFloor);
                 }
@@ -977,8 +985,9 @@ public final class HeySovraWakeService extends Service {
                 prefs.setLastTranscript(response.transcript);
             }
             if (!response.reply.isEmpty() || !response.audioBase64.isEmpty()) {
-                boolean allowFollowup = prefs.isEnabled();
-                deliverReply(response, !allowFollowup);
+                String effectiveCmd = !response.commandText.isEmpty() ? response.commandText : response.transcript;
+                boolean allowFollowup = shouldContinueFollowup(prefs.isEnabled(), response.sessionEnded, effectiveCmd);
+                deliverReply(response, !allowFollowup, response.sessionEnded || !allowFollowup);
                 if (allowFollowup) {
                     runFollowupConversationLoop(recorder, block, currentFloor);
                 }
@@ -1065,7 +1074,13 @@ public final class HeySovraWakeService extends Service {
                 prefs.setLastTranscript(response.transcript);
             }
             if (!response.reply.isEmpty() || !response.audioBase64.isEmpty()) {
-                deliverReply(response, false);
+                String effectiveCmd = !response.commandText.isEmpty() ? response.commandText : response.transcript;
+                boolean endNow = !shouldContinueFollowup(prefs.isEnabled(), response.sessionEnded, effectiveCmd);
+                deliverReply(response, endNow, response.sessionEnded || endNow);
+                if (endNow) {
+                    logI("Conversation ended by user command; exiting follow-up loop");
+                    break;
+                }
             } else {
                 break;
             }
@@ -1077,6 +1092,11 @@ public final class HeySovraWakeService extends Service {
     }
 
     private void deliverReply(HeySovraHostRpc.VoiceClipResponse response, boolean resetToStandby) {
+        deliverReply(response, resetToStandby, response != null && response.sessionEnded);
+    }
+
+    private void deliverReply(
+            HeySovraHostRpc.VoiceClipResponse response, boolean resetToStandby, boolean sessionEnded) {
         ensureWakeLockHeld();
         if (!response.transcript.isEmpty()) prefs.setLastTranscript(response.transcript);
         if (!response.reply.isEmpty()) prefs.setLastReply(response.reply);
@@ -1084,7 +1104,7 @@ public final class HeySovraWakeService extends Service {
         prefs.setLastConversation(response.hostId, response.conversationId);
 
         postReplyNotification(response.transcript, response.reply, response.hostId, response.conversationId);
-        emitBridgeEvent("reply", response.transcript, response.reply, response.conversationId);
+        emitBridgeEvent("reply", response.transcript, response.reply, response.conversationId, sessionEnded);
 
         if (shouldSpeakNow()) {
             speakBlocking(response.audioBase64, response.audioMimeType, response.reply);
@@ -1369,6 +1389,11 @@ public final class HeySovraWakeService extends Service {
     }
 
     private void emitBridgeEvent(String type, String transcript, String reply, String conversationId) {
+        emitBridgeEvent(type, transcript, reply, conversationId, false);
+    }
+
+    private void emitBridgeEvent(
+            String type, String transcript, String reply, String conversationId, boolean sessionEnded) {
         try {
             JSONObject detail = new JSONObject()
                     .put("type", type)
@@ -1378,7 +1403,8 @@ public final class HeySovraWakeService extends Service {
                     .put("lastTranscript", transcript == null ? "" : transcript)
                     .put("lastReply", reply == null ? "" : reply)
                     .put("lastError", prefs.getLastError())
-                    .put("conversationId", conversationId == null ? "" : conversationId);
+                    .put("conversationId", conversationId == null ? "" : conversationId)
+                    .put("sessionEnded", sessionEnded);
             HeySovraBridge.dispatchEvent(detail);
         } catch (Throwable ignored) {
         }

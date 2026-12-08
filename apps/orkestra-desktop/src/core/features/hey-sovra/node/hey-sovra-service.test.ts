@@ -1391,4 +1391,150 @@ describe('HeySovraService', () => {
     f.unsub();
     f.service.dispose();
   });
+
+  it('ends conversation immediately on "kapat" and "konuşmayı bitireyim", archives history, and emits sessionEnded', async () => {
+    let clock = 1_700_000_000_000;
+    const f = createFixture({
+      withConversationsStore: true,
+      now: () => clock,
+      decision: { intent: 'chat', reply: 'Normal cevap.' },
+    });
+
+    // Önce normal bir tur konuşma oluştur.
+    clock += 1_000;
+    const first = await f.service.sendMessage({
+      text: 'Merhaba Sovra',
+      source: 'desktop',
+      includeAudio: false,
+    });
+    const firstConvId = first.state.activeConversationId;
+    expect(f.route).toHaveBeenCalledTimes(1);
+
+    // "konuşmayı bitireyim" router'a gitmeden anında oturumu kapatmalı.
+    clock += 1_000;
+    const ended = await f.service.sendMessage({
+      text: 'konuşmayı bitireyim',
+      source: 'desktop',
+      includeAudio: true,
+    });
+    expect(f.route).toHaveBeenCalledTimes(1);
+    expect(ended.message.intent).toBe('end_conversation');
+    expect(ended.sessionEnded).toBe(true);
+    expect(ended.message.text).toBe('Tamamdır, konuşmayı kapattım.');
+    // Biten konuşma 24 saatlik geçmişe arşivlenmiş ve aktif konuşma temizlenmiş olmalı.
+    expect(ended.state.activeConversationId).not.toBe(firstConvId);
+    expect(ended.state.messages).toHaveLength(0);
+    expect(ended.state.conversations).toHaveLength(1);
+    expect(ended.state.conversations[0]?.id).toBe(firstConvId);
+    expect(ended.state.conversations[0]?.messageCount).toBe(4);
+    expect(ended.state.listeningState).toBe('off');
+
+    // TTS async ses olayı dahil yayınlanan reply ve audio olaylarında sessionEnded: true olmalı.
+    await new Promise((r) => setTimeout(r, 20));
+    const replyEvent = f.events.find(
+      (e) => e.type === 'reply' && e.message?.id === ended.message.id
+    );
+    const audioEvent = f.events.find(
+      (e) => e.type === 'audio' && e.messageId === ended.message.id
+    );
+    expect(replyEvent?.sessionEnded).toBe(true);
+    expect(audioEvent?.sessionEnded).toBe(true);
+
+    // "kapat" da aynı şekilde anında oturumu kapatmalı.
+    clock += 1_000;
+    const closedViaKapat = await f.service.sendMessage({
+      text: 'kapat',
+      source: 'desktop',
+      includeAudio: false,
+    });
+    expect(f.route).toHaveBeenCalledTimes(1);
+    expect(closedViaKapat.sessionEnded).toBe(true);
+    expect(closedViaKapat.message.intent).toBe('end_conversation');
+
+    f.unsub();
+    f.service.dispose();
+  });
+
+  it('ends conversation when Hydrogen router returns end_conversation for indirect farewell', async () => {
+    const f = createFixture({
+      withConversationsStore: true,
+      decision: {
+        intent: 'end_conversation',
+        reply: 'Görüşürüz, yine buradayım.',
+      },
+    });
+
+    const result = await f.service.sendMessage({
+      text: 'Şimdilik işimiz bitti gibi görünüyor, kaçtım ben',
+      source: 'desktop',
+      includeAudio: false,
+    });
+
+    expect(f.route).toHaveBeenCalledTimes(1);
+    expect(result.sessionEnded).toBe(true);
+    expect(result.message.intent).toBe('end_conversation');
+    expect(result.state.messages).toHaveLength(0);
+    expect(result.state.conversations).toHaveLength(1);
+
+    f.unsub();
+    f.service.dispose();
+  });
+
+  it('returns sessionEnded from processVoiceClip and avoids waking window on daemon close command', async () => {
+    const f = createFixture({
+      withConversationsStore: true,
+      transcript: 'konuşmayı bitireyim',
+    });
+
+    const voiceRes = await f.service.processVoiceClip({
+      pcm16Base64: 'A'.repeat(32),
+      sampleRate: 16_000,
+      mode: 'command',
+      source: 'mobile',
+      includeAudio: false,
+    });
+    expect(voiceRes.sessionEnded).toBe(true);
+    expect(voiceRes.reply?.intent).toBe('end_conversation');
+    expect(f.route).not.toHaveBeenCalled();
+
+    const daemonState = await f.service.triggerWake({
+      source: 'daemon',
+      phase: 'command',
+      commandText: 'kapat',
+    });
+    expect(f.showMainWindow).not.toHaveBeenCalled();
+    expect(f.events.some((e) => e.type === 'wake')).toBe(false);
+    expect(daemonState.messages).toHaveLength(0);
+    expect(f.events.some((e) => e.type === 'reply' && e.sessionEnded === true)).toBe(true);
+
+    f.unsub();
+    f.service.dispose();
+  });
+
+  it('routes project-scoped close tasks like "CanSellerAI servisini kapat" normally without ending session', async () => {
+    const f = createFixture({
+      withConversationsStore: true,
+      decision: {
+        intent: 'dispatch_project_task',
+        reply: 'CanSellerAI projesinde işlemi başlattım.',
+        projectId: 'proj-can',
+        projectName: 'cansellerai',
+        taskTitle: 'Servisi kapat',
+        agentPrompt: 'CanSellerAI servisini kapat',
+      },
+    });
+
+    const res = await f.service.sendMessage({
+      text: 'CanSellerAI servisini kapat',
+      source: 'desktop',
+      includeAudio: false,
+    });
+    expect(f.route).toHaveBeenCalledTimes(1);
+    expect(res.sessionEnded).toBeUndefined();
+    expect(res.message.intent).toBe('dispatch_project_task');
+    expect(res.state.messages).toHaveLength(2);
+
+    f.unsub();
+    f.service.dispose();
+  });
 });

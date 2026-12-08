@@ -103,6 +103,7 @@ public final class HeySovraHostRpc {
         public final String audioBase64;
         public final String audioMimeType;
         public final String conversationId;
+        public final boolean sessionEnded;
 
         private VoiceClipResponse(
                 boolean ok,
@@ -116,7 +117,8 @@ public final class HeySovraHostRpc {
                 String reply,
                 String audioBase64,
                 String audioMimeType,
-                String conversationId) {
+                String conversationId,
+                boolean sessionEnded) {
             this.ok = ok;
             this.offline = offline;
             this.unsupported = unsupported;
@@ -129,18 +131,19 @@ public final class HeySovraHostRpc {
             this.audioBase64 = audioBase64 == null ? "" : audioBase64;
             this.audioMimeType = audioMimeType == null ? "" : audioMimeType;
             this.conversationId = conversationId == null ? "" : conversationId;
+            this.sessionEnded = sessionEnded;
         }
 
         static VoiceClipResponse offline(String message) {
-            return new VoiceClipResponse(false, true, false, message, "", "", false, "", "", "", "", "");
+            return new VoiceClipResponse(false, true, false, message, "", "", false, "", "", "", "", "", false);
         }
 
         static VoiceClipResponse unsupported(String message) {
-            return new VoiceClipResponse(false, false, true, message, "", "", false, "", "", "", "", "");
+            return new VoiceClipResponse(false, false, true, message, "", "", false, "", "", "", "", "", false);
         }
 
         static VoiceClipResponse failure(String message) {
-            return new VoiceClipResponse(false, false, false, message, "", "", false, "", "", "", "", "");
+            return new VoiceClipResponse(false, false, false, message, "", "", false, "", "", "", "", "", false);
         }
     }
 
@@ -308,6 +311,7 @@ public final class HeySovraHostRpc {
                     + " transcriptLen=" + parsed.transcript.length()
                     + " replyLen=" + parsed.reply.length()
                     + " audioLen=" + parsed.audioBase64.length()
+                    + " sessionEnded=" + parsed.sessionEnded
                     + (parsed.error.isEmpty() ? "" : " err=" + parsed.error));
             return parsed;
         } catch (TimeoutException timeout) {
@@ -742,7 +746,7 @@ public final class HeySovraHostRpc {
         }
     }
 
-    private static VoiceClipResponse parseVoiceClipResponse(JSONObject raw, String hostId) {
+    static VoiceClipResponse parseVoiceClipResponse(JSONObject raw, String hostId) {
         if (raw == null) return VoiceClipResponse.failure("Boş yanıt");
         JSONObject payload = raw;
         if (raw.has("success") && raw.opt("success") instanceof Boolean) {
@@ -773,6 +777,10 @@ public final class HeySovraHostRpc {
         }
         if (audioMimeType.isEmpty()) audioMimeType = "audio/wav";
         String conversationId = extractConversationId(payload, replyObj);
+        boolean sessionEnded = payload.optBoolean("sessionEnded", false);
+        if (!sessionEnded && replyObj != null) {
+            sessionEnded = "end_conversation".equals(replyObj.optString("intent", ""));
+        }
         return new VoiceClipResponse(
                 true,
                 false,
@@ -785,7 +793,8 @@ public final class HeySovraHostRpc {
                 reply,
                 audioBase64,
                 audioMimeType,
-                conversationId);
+                conversationId,
+                sessionEnded);
     }
 
     private static String extractConversationId(JSONObject payload, JSONObject replyObj) {

@@ -34,7 +34,7 @@ export type HydrogenTaskCompletionSummaryInput = {
 };
 
 export type HydrogenRouteDecision = {
-  readonly intent: 'chat' | 'dispatch_project_task' | 'clarify';
+  readonly intent: 'chat' | 'dispatch_project_task' | 'clarify' | 'end_conversation';
   readonly reply: string;
   readonly projectId?: string;
   readonly projectName?: string;
@@ -1137,7 +1137,8 @@ function buildRouterPrompt(input: {
     '5. dispatch_project_task için: listedeki gerçek projectId ve projectName, 3-6 kelimelik Türkçe taskTitle, ve ek adım/plan uydurmadan YALNIZCA kullanıcının istediği işi sade ve eksiksiz aktaran agentPrompt.',
     "6. Yalnızca aşağıda verilen 'Son mini sohbet geçmişi' bölümünü dikkate al; önceki başka konuşmaları karıştırma.",
     "7. Kullanıcı başlatılan görevin durumunu veya gelen cevabı sorarsa ('cevap geldi mi', 'ne diyor', 'bitti mi'), aşağıdaki güncel görev durumuna ve son ajan yanıtına bakarak doğal ve net Türkçe özet ver; yeni görev açma.",
-    'JSON: {"intent":"chat"|"dispatch_project_task"|"clarify","reply":"...","projectId?":"...","projectName?":"...","taskTitle?":"...","agentPrompt?":"..."}',
+    '8. Kullanıcı konuşmayı/oturumu bitirmek, sohbeti kapatmak veya vedalaşmak istiyorsa ("kapat", "konuşmayı bitireyim", "oturumu sonlandır", "görüşürüz", "tamam bu kadar" vb.) -> intent:"end_conversation", kısa doğal bir veda cümlesi yaz ve görev açma. Ancak belirli bir projedeki özellik, buton veya servisi kapatmaktan söz ediyorsa (örn. "kapat butonunu düzelt", "servisi kapat") end_conversation kullanma.',
+    'JSON: {"intent":"chat"|"dispatch_project_task"|"clarify"|"end_conversation","reply":"...","projectId?":"...","projectName?":"...","taskTitle?":"...","agentPrompt?":"..."}',
     '',
     'Projeler:',
     projectLines,
@@ -1219,8 +1220,11 @@ export function parseHydrogenRouterResponse(
   }
 
   const rawIntent = parsed.intent;
-  const intent: 'chat' | 'dispatch_project_task' | 'clarify' =
-    rawIntent === 'dispatch_project_task' || rawIntent === 'clarify' || rawIntent === 'chat'
+  const intent: 'chat' | 'dispatch_project_task' | 'clarify' | 'end_conversation' =
+    rawIntent === 'dispatch_project_task' ||
+    rawIntent === 'clarify' ||
+    rawIntent === 'chat' ||
+    rawIntent === 'end_conversation'
       ? rawIntent
       : 'chat';
 
@@ -1233,7 +1237,9 @@ export function parseHydrogenRouterResponse(
         rawReply ||
         (intent === 'clarify'
           ? 'Hangi projede işlem yapmamı istediğini söyler misin?'
-          : 'Tamamdır, nasıl yardımcı olabilirim?'),
+          : intent === 'end_conversation'
+            ? 'Tamamdır, konuşmayı kapattım.'
+            : 'Tamamdır, nasıl yardımcı olabilirim?'),
     };
   }
 
