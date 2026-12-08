@@ -18,9 +18,11 @@ let activePreviewTones: Array<() => void> = [];
 let previewGeneration = 0;
 let unsubscribeSettingsCache: (() => void) | null = null;
 const recentSounds = new Map<string, number>();
+let lastPlayedAnyAt = 0;
 
 const NOTIFICATIONS_QUERY_KEY = ['appSettings', 'notifications', 'meta'] as const;
-const SOUND_DEDUPE_WINDOW_MS = 1_000;
+const SOUND_DEDUPE_WINDOW_MS = 3_000;
+const GLOBAL_SOUND_COOLDOWN_MS = 1_500;
 
 function pruneRecentSounds(now: number): void {
   for (const [key, lastPlayedAt] of recentSounds) {
@@ -179,14 +181,19 @@ function stopActivePreview(): void {
 
 export const soundPlayer = {
   play(event: SoundEvent, dedupeKey?: string): void {
+    if (event !== 'task_complete') return;
+
+    const now = Date.now();
+    if (lastPlayedAnyAt > 0 && now - lastPlayedAnyAt < GLOBAL_SOUND_COOLDOWN_MS) return;
+
     if (dedupeKey) {
-      const now = Date.now();
       pruneRecentSounds(now);
       const key = `${event}:${dedupeKey}`;
       const lastPlayedAt = recentSounds.get(key);
       if (lastPlayedAt !== undefined && now - lastPlayedAt < SOUND_DEDUPE_WINDOW_MS) return;
       recentSounds.set(key, now);
     }
+    lastPlayedAnyAt = now;
 
     try {
       const customSoundPath = settings.customSoundPath?.trim() ?? '';
@@ -212,7 +219,7 @@ export const soundPlayer = {
         .then((dataUrl) => {
           if (generation !== previewGeneration) return;
           if (!dataUrl) {
-            activePreviewTones = playBuiltinSound('needs_attention');
+            activePreviewTones = playBuiltinSound('task_complete');
             return;
           }
 
@@ -229,12 +236,12 @@ export const soundPlayer = {
         })
         .catch(() => {
           if (generation === previewGeneration) {
-            activePreviewTones = playBuiltinSound('needs_attention');
+            activePreviewTones = playBuiltinSound('task_complete');
           }
         });
       return;
     }
 
-    activePreviewTones = playBuiltinSound('needs_attention');
+    activePreviewTones = playBuiltinSound('task_complete');
   },
 };

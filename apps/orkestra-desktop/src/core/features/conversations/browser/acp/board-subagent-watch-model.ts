@@ -52,10 +52,133 @@ const DIFFICULTY_LABELS: Record<string, string> = {
   critical: 'Kritik',
 };
 
+const MODEL_EFFORT_SUFFIX_RE = /-(low|medium|high|xhigh|max|ultra)$/i;
+const RAW_MODEL_SLUG_RE = /^[a-z0-9][a-z0-9._-]*$/;
+const DIFFICULTY_SUFFIX_RE = /\b(?:trivial|standard|hard|critical|basit|standart|zor|kritik)$/i;
+
 export function formatDifficultyLabel(difficulty?: string | null): string | null {
   if (!difficulty) return null;
   const key = difficulty.trim().toLowerCase();
   return DIFFICULTY_LABELS[key] ?? difficulty.trim();
+}
+
+export function formatEffortLabel(effort?: string | null): string | null {
+  if (!effort) return null;
+  const e = effort.trim().toLowerCase();
+  if (e === 'low') return 'Düşük';
+  if (e === 'medium') return 'Orta';
+  if (e === 'high') return 'Yüksek';
+  if (e === 'xhigh') return 'Çok Yüksek';
+  if (e === 'max') return 'Maks';
+  if (e === 'ultra') return 'Ultra';
+  return effort;
+}
+
+export function providerLabel(provider?: string | null): string {
+  const p = (provider || '').toLowerCase();
+  if (p === 'codex') return 'Codex';
+  if (p === 'claude') return 'Claude';
+  if (p === 'kimi') return 'Kimi';
+  if (p === 'grok') return 'Grok';
+  if (p === 'glm') return 'GLM';
+  if (p === 'gemini') return 'Gemini';
+  if (p === 'opencode') return 'OpenCode';
+  if (p === 'antigravity') return 'Antigravity';
+  return provider ? provider.charAt(0).toUpperCase() + provider.slice(1) : 'Ajan';
+}
+
+/**
+ * Uzun `<ajan> · <model> · <zorluk> — <görev>` öneklerini temizleyerek
+ * kullanıcıya yalın ve görev odaklı başlık gösterir.
+ */
+export function formatCleanSubagentName(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  const dashMatch = trimmed.match(/^(.+?)\s+[—–]\s+(.+)$/);
+  if (dashMatch) {
+    const prefix = dashMatch[1]!.trim();
+    const rest = dashMatch[2]!.trim();
+    if (rest && (prefix.includes('·') || DIFFICULTY_SUFFIX_RE.test(prefix))) {
+      return rest;
+    }
+  }
+  return trimmed;
+}
+
+export function formatModelLabel(model?: string | null): string | null {
+  const trimmed = model?.trim();
+  if (!trimmed) return null;
+  const lower = trimmed.toLowerCase();
+  if (lower === 'opus') return 'Opus';
+  if (lower === 'sonnet') return 'Sonnet';
+  if (lower === 'haiku') return 'Haiku';
+
+  const withoutEffort = trimmed.replace(MODEL_EFFORT_SUFFIX_RE, '').trim();
+  if (!withoutEffort) return trimmed;
+
+  // Zaten okunaklı insan adıysa (boşluk içeriyor veya büyük harfli biçimlendirilmişse) koru.
+  if (!withoutEffort.includes('-') || !RAW_MODEL_SLUG_RE.test(withoutEffort)) {
+    return withoutEffort;
+  }
+
+  const rawParts = withoutEffort.split('-').filter(Boolean);
+  const mergedParts: string[] = [];
+  for (let i = 0; i < rawParts.length; i += 1) {
+    const current = rawParts[i]!;
+    const next = rawParts[i + 1];
+    if (i > 0 && /^\d{1,2}$/.test(current) && next && /^\d{1,2}$/.test(next)) {
+      mergedParts.push(`${current}.${next}`);
+      i += 1;
+      continue;
+    }
+    mergedParts.push(current);
+  }
+
+  return mergedParts
+    .map((part) => {
+      if (/^(?:gpt|glm|ai)$/i.test(part)) return part.toUpperCase();
+      if (/^\d+(?:\.\d+)*$/.test(part)) return part;
+      return part.charAt(0).toUpperCase() + part.slice(1);
+    })
+    .join(' ');
+}
+
+function modelAlreadyIncludesEffort(
+  modelLabel: string,
+  effortLabel: string,
+  rawEffort?: string
+): boolean {
+  const lowerModel = modelLabel.trim().toLocaleLowerCase('tr-TR');
+  const lowerEffort = effortLabel.trim().toLocaleLowerCase('tr-TR');
+  if (lowerModel.endsWith(`(${lowerEffort})`)) return true;
+  if (rawEffort && lowerModel.endsWith(`(${rawEffort.trim().toLocaleLowerCase('tr-TR')})`)) {
+    return true;
+  }
+  return false;
+}
+
+/** Tek satırlık, tekrar etmeyen model/efor/sağlayıcı özeti (ör. `Gemini 4 Neon · Yüksek`). */
+export function formatSubagentMetaLine(
+  provider?: string | null,
+  model?: string | null,
+  effort?: string | null
+): string {
+  const trimmedModel = model?.trim();
+  const slugEffort = trimmedModel?.match(MODEL_EFFORT_SUFFIX_RE)?.[1];
+  const modelLabel = trimmedModel ? formatModelLabel(trimmedModel) : null;
+  const resolvedEffort = effort?.trim() || slugEffort;
+  const effortLabel = resolvedEffort ? formatEffortLabel(resolvedEffort) : null;
+
+  const primary = modelLabel ?? (provider ? providerLabel(provider) : null);
+  const parts: string[] = [];
+  if (primary) parts.push(primary);
+  if (
+    effortLabel &&
+    (!modelLabel || !modelAlreadyIncludesEffort(modelLabel, effortLabel, resolvedEffort))
+  ) {
+    parts.push(effortLabel);
+  }
+  return parts.join(' · ');
 }
 
 function phaseToAgentStatus(phase: SubagentPhase | undefined): AgentState['status'] {

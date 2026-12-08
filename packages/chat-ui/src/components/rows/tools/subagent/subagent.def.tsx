@@ -5,12 +5,15 @@ import { pxTokens } from '@styles/px-tokens';
 import { assignInlineVars } from '@vanilla-extract/dynamic';
 import type { ChatSubagentToolCall, SubagentPhase, ToolNode } from '@/model';
 import type { OrchestraToolCallNode } from './orchestra-tool';
-import { SubagentHeader } from './Subagent';
+import { cleanSubagentTitle, SubagentHeader } from './Subagent';
 import { subagentRoot, subagentVars } from './subagent.css';
 
+export { cleanSubagentTitle };
+
 export const SUBAGENT_INDICATOR_W = 16;
+const SUBAGENT_HEADER_PAD_Y = 4;
 const SUBAGENT_ROW_GAP = 2;
-const SUBAGENT_STATUS_ROW_H = 24;
+const SUBAGENT_STATUS_ROW_H = 18;
 
 type SpawnSubagentToolNode = Extract<ToolNode, { kind: 'spawn-subagent-tool-call' }>;
 
@@ -34,11 +37,11 @@ function subagentDisplayName(item: SpawnSubagentToolNode): string {
 }
 
 export function subagentHeaderH(ctx: MeasureCtx): number {
-  return ctx.theme.fonts.body.lineHeight + SUBAGENT_ROW_GAP + SUBAGENT_STATUS_ROW_H;
+  return subagentHeaderHFromLineHeight(ctx.theme.fonts.body.lineHeight);
 }
 
 export function subagentHeaderHFromLineHeight(lineHeight: number): number {
-  return lineHeight + SUBAGENT_ROW_GAP + SUBAGENT_STATUS_ROW_H;
+  return lineHeight + SUBAGENT_ROW_GAP + SUBAGENT_STATUS_ROW_H + SUBAGENT_HEADER_PAD_Y * 2;
 }
 
 export function subagentFromItem(

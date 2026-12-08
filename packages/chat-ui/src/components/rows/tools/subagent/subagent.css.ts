@@ -18,18 +18,28 @@ export const subagentRoot = style({
 });
 
 export const subagentHeader = style({
+  boxSizing: 'border-box',
   display: 'flex',
   flexDirection: 'column',
   justifyContent: 'center',
   gap: '2px',
+  padding: '4px 8px',
+  borderRadius: vars.radiusMd,
   minWidth: 0,
   overflow: 'hidden',
+  transition: 'background-color 140ms ease',
+  selectors: {
+    '&:hover': {
+      backgroundColor: vars.bg1,
+    },
+  },
 });
 
 export const subagentNameRow = style({
   display: 'flex',
   alignItems: 'center',
   gap: '6px',
+  height: vars.typeBodyLineHeight,
   minWidth: 0,
 });
 
@@ -40,27 +50,35 @@ export const subagentIndicator = style({
   display: 'inline-flex',
   alignItems: 'center',
   justifyContent: 'center',
-  color: vars.fgMuted,
+  color: vars.fgPassive,
+  fontSize: '12px',
+  lineHeight: 1,
+});
+
+export const subagentSpinner = style({
+  color: vars.fgPassive,
+  fontSize: '12px',
+  lineHeight: 1,
+});
+
+export const subagentCheckCompleted = style({
+  color: `color-mix(in srgb, ${vars.diffAdded} 75%, ${vars.fgMuted})`,
+  fontSize: '12px',
+  fontWeight: 600,
   lineHeight: 1,
 });
 
 export const subagentDot = style({
-  width: '8px',
-  height: '8px',
+  width: '7px',
+  height: '7px',
   borderRadius: vars.radiusFull,
 });
-
-export const subagentDotCompleted = style([
-  subagentDot,
-  {
-    background: vars.link,
-  },
-]);
 
 export const subagentDotFailed = style([
   subagentDot,
   {
     background: vars.fgError,
+    opacity: 0.85,
   },
 ]);
 
@@ -68,14 +86,16 @@ export const subagentDotFailed = style([
 export const subagentDotUnknown = style([
   subagentDot,
   {
-    border: `1.5px solid ${vars.fgMuted}`,
+    border: `1.5px solid ${vars.fgPassive}`,
     boxSizing: 'border-box',
   },
 ]);
 
 export const subagentName = style({
   fontSize: vars.typeBodyFontSize,
-  color: vars.fgMuted,
+  lineHeight: vars.typeBodyLineHeight,
+  fontWeight: 500,
+  color: vars.fgBody,
   overflow: 'hidden',
   textOverflow: 'ellipsis',
   whiteSpace: 'nowrap',
@@ -86,13 +106,14 @@ export const subagentStatusRow = style({
   display: 'flex',
   alignItems: 'center',
   gap: '4px',
-  height: '24px',
+  height: '18px',
   marginLeft: '22px',
   minWidth: 0,
   flexShrink: 0,
   overflow: 'hidden',
   color: vars.fgPassive,
-  fontSize: vars.typeBodyFontSize,
+  fontSize: `calc(${vars.typeBodyFontSize} * 0.86)`,
+  lineHeight: '18px',
 });
 
 export const subagentStatusText = style({
@@ -127,13 +148,21 @@ export const subagentChildrenOffset = style({
 export const subagentOpenButton = style({
   marginLeft: 'auto',
   flexShrink: 0,
-  padding: '0 6px',
+  display: 'inline-flex',
+  alignItems: 'center',
+  height: '18px',
+  padding: '0 7px',
   borderRadius: vars.radiusFull,
-  fontSize: vars.typeBodyFontSize,
-  color: vars.link,
+  fontSize: `calc(${vars.typeBodyFontSize} * 0.86)`,
+  lineHeight: 1,
+  color: vars.fgPassive,
   cursor: 'pointer',
   whiteSpace: 'nowrap',
+  transition: 'color 140ms ease, background-color 140ms ease',
   selectors: {
-    '&:hover': { textDecoration: 'underline' },
+    '&:hover': {
+      color: vars.fg,
+      backgroundColor: vars.bg2,
+    },
   },
 });

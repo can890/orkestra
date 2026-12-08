@@ -135,8 +135,9 @@ describe('Orkestra conductor rows contract', () => {
       ['call-1', 'Codex — testler', 'orchestra-worker', 'İzle ›'],
       ['call-2', 'Kimi — belgeler', 'orchestra-worker', 'İzle ›'],
     ]);
-    expect(host.textContent).toContain('Orkestra işçisi · Tamamlandı · Codex · GPT-6.2 Sol · Yüksek');
-    expect(host.textContent).toContain('Orkestra işçisi · Çalışıyor');
+    expect(host.textContent).toContain('Tamamlandı · Codex · GPT-6.2 Sol · Yüksek');
+    expect(host.textContent).not.toContain('Orkestra işçisi · ');
+    expect(host.textContent).toContain('Çalışıyor');
     expect(host.textContent).toContain('İşçileri bekle');
     expect(host.textContent).not.toContain('mcp.orkestra');
 
@@ -194,12 +195,25 @@ describe('Orkestra conductor rows contract', () => {
     await nextPaint();
 
     const statusSpan = Array.from(host.querySelectorAll<HTMLElement>('span')).find((el) =>
-      el.textContent?.includes('Orkestra işçisi · Çalışıyor · Antigravity')
+      el.textContent?.includes('Çalışıyor · Antigravity')
     );
     expect(statusSpan).toBeTruthy();
     const style = window.getComputedStyle(statusSpan!);
     expect(style.whiteSpace).toBe('nowrap');
     expect(style.textOverflow).toBe('ellipsis');
     expect(style.overflow).toBe('hidden');
+  });
+
+  it('strips verbose provider, model, and difficulty prefixes from sub-agent titles', async () => {
+    const rawTitle = 'Antigravity · Gemini 4 Neon (Yüksek) · hard — 24 saatlik konuşma geçmişi';
+    const host = mount([codexMcpCall('call-verbose', 'spawn_agent', spawnArguments(rawTitle))], {
+      onOpenSubagent: vi.fn(),
+    });
+    await nextPaint();
+
+    const nameSpan = host.querySelector<HTMLElement>(`[title="${rawTitle}"]`);
+    expect(nameSpan?.textContent).toBe('24 saatlik konuşma geçmişi');
+    expect(host.textContent).toContain('24 saatlik konuşma geçmişi');
+    expect(host.textContent).not.toContain('Antigravity · Gemini 4 Neon (Yüksek) · hard');
   });
 });

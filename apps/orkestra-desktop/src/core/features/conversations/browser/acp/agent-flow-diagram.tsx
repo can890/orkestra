@@ -2,6 +2,7 @@ import type { SubagentPhase } from '@orkestra/chat-ui';
 import { Bot, Network, Workflow } from 'lucide-react';
 import { useId, useMemo } from 'react';
 import { cn } from '@core/primitives/styling/browser/cn';
+import { formatCleanSubagentName } from './board-subagent-watch-model';
 import { countGraphPhases, type AgentGraphNode } from './subagent-activity';
 
 const PAD_X = 12;
@@ -31,20 +32,20 @@ const PHASE_LABEL: Record<SubagentPhase, string> = {
   unknown: 'Durumu bilinmiyor',
 };
 
-const PHASE_CARD: Record<SubagentPhase, string> = {
-  spawning: 'border-border-warning bg-background-warning/30',
-  running: 'border-border-info bg-background-info/30',
-  completed: 'border-border-success',
-  failed: 'border-border-destructive',
-  unknown: 'border-border',
+const PHASE_DOT: Record<SubagentPhase, string> = {
+  spawning: 'animate-pulse bg-foreground/60',
+  running: 'animate-pulse bg-foreground/75',
+  completed: 'bg-emerald-500/75',
+  failed: 'bg-rose-400/85',
+  unknown: 'bg-foreground-passive/50',
 };
 
 const PHASE_TEXT: Record<SubagentPhase, string> = {
-  spawning: 'text-foreground-warning',
-  running: 'text-foreground-info',
-  completed: 'text-foreground-success',
-  failed: 'text-foreground-destructive',
-  unknown: 'text-foreground-muted',
+  spawning: 'text-foreground-passive',
+  running: 'text-foreground-muted',
+  completed: 'text-foreground-passive',
+  failed: 'text-rose-400/90',
+  unknown: 'text-foreground-passive',
 };
 
 function nodeHeight(node: AgentGraphNode): number {
@@ -82,7 +83,7 @@ export function layoutAgentGraph(root: AgentGraphNode): { nodes: PlacedNode[]; h
 }
 
 function NodeIcon({ node }: { node: AgentGraphNode }) {
-  const className = cn('size-3.5 shrink-0', PHASE_TEXT[node.phase]);
+  const className = 'size-3.5 shrink-0 text-foreground-muted';
   if (node.kind === 'root') return <Workflow className={className} />;
   if (node.kind === 'orchestra-worker') return <Network className={className} />;
   return <Bot className={className} />;
@@ -94,7 +95,7 @@ function elbowY(placed: PlacedNode): number {
 
 /**
  * Ebeveynin gövdesinden çocuğa giden dirsek. Gövde, bir önceki kardeşin dirseğinden devam eder;
- * böylece çizgiler üst üste binmez ve her parça altındaki çocuğun durum rengini alır.
+ * böylece çizgiler üst üste binmez ve sakin, yalın bir akış çizgisi oluşturur.
  */
 function Connector({ child, markerId }: { child: PlacedNode; markerId: string }) {
   const parent = child.parent;
@@ -109,21 +110,10 @@ function Connector({ child, markerId }: { child: PlacedNode; markerId: string })
       d={`M ${trunkX} ${startY} V ${midY - 6} Q ${trunkX} ${midY} ${trunkX + 6} ${midY} H ${endX}`}
       fill="none"
       stroke="currentColor"
-      strokeWidth={1.5}
-      strokeDasharray={active ? '5 4' : undefined}
+      strokeWidth={1.25}
       markerEnd={`url(#${markerId})`}
-      className={active ? PHASE_TEXT[child.node.phase] : 'text-foreground-passive'}
-    >
-      {active ? (
-        <animate
-          attributeName="stroke-dashoffset"
-          from="18"
-          to="0"
-          dur="0.9s"
-          repeatCount="indefinite"
-        />
-      ) : null}
-    </path>
+      className={active ? 'text-foreground-passive' : 'text-border'}
+    />
   );
 }
 
@@ -138,17 +128,17 @@ function NodeCard({
   const clickable = Boolean(onSelect && node.toolCallId);
   const showStep = node.phase === 'running' && Boolean(node.currentStep);
   const stepsLabel = node.steps > 0 ? `${node.steps} adım` : null;
+  const displayLabel = formatCleanSubagentName(node.label) || node.label;
   return (
     <button
       type="button"
       disabled={!clickable}
       onClick={clickable ? () => onSelect?.(node) : undefined}
-      title={clickable ? `${node.label} — akışı göster` : node.label}
+      title={clickable ? `${displayLabel} — akışı göster` : displayLabel}
       className={cn(
-        'absolute flex flex-col justify-center rounded-lg border bg-(--em-surface) px-2.5 text-left shadow-xs transition-colors',
-        PHASE_CARD[node.phase],
-        node.kind === 'root' && 'border-2',
-        clickable ? 'cursor-pointer hover:bg-background-2' : 'cursor-default'
+        'absolute flex flex-col justify-center rounded-lg border border-border bg-background-1 px-2.5 text-left transition-colors',
+        node.kind === 'root' && 'border-border/90',
+        clickable ? 'cursor-pointer hover:bg-background-2/60' : 'cursor-default'
       )}
       style={{
         left: placed.x,
@@ -158,32 +148,16 @@ function NodeCard({
       }}
     >
       <div className="flex min-w-0 items-center gap-1.5">
-        <span className="relative flex size-2 shrink-0">
-          {node.phase === 'running' ? (
-            <span
-              className={cn(
-                'absolute inline-flex size-full animate-ping rounded-full opacity-60',
-                'bg-foreground-info'
-              )}
-            />
-          ) : null}
-          <span
-            className={cn(
-              'relative inline-flex size-2 rounded-full',
-              node.phase === 'running'
-                ? 'bg-foreground-info'
-                : node.phase === 'completed'
-                  ? 'bg-foreground-success'
-                  : node.phase === 'failed'
-                    ? 'bg-foreground-destructive'
-                    : node.phase === 'unknown'
-                      ? 'bg-foreground-muted'
-                      : 'bg-foreground-warning'
-            )}
-          />
-        </span>
+        <span className={cn('inline-flex size-1.5 shrink-0 rounded-full', PHASE_DOT[node.phase])} />
         <NodeIcon node={node} />
-        <span className="min-w-0 flex-1 truncate text-xs text-foreground">{node.label}</span>
+        <span
+          className={cn(
+            'min-w-0 flex-1 truncate text-xs text-foreground',
+            node.kind === 'root' && 'font-medium'
+          )}
+        >
+          {displayLabel}
+        </span>
         {stepsLabel ? (
           <span className="shrink-0 rounded-full bg-background-2 px-1.5 text-[10px] text-foreground-muted">
             {stepsLabel}
@@ -191,13 +165,13 @@ function NodeCard({
         ) : null}
       </div>
       {node.detail ? (
-        <div className="truncate pl-[26px] text-[11px] text-foreground-muted">{node.detail}</div>
+        <div className="truncate pl-[24px] text-[11px] text-foreground-muted">{node.detail}</div>
       ) : null}
-      <div className={cn('truncate pl-[26px] text-[11px]', PHASE_TEXT[node.phase])}>
+      <div className={cn('truncate pl-[24px] text-[11px]', PHASE_TEXT[node.phase])}>
         {PHASE_LABEL[node.phase]}
       </div>
       {showStep ? (
-        <div className="truncate pl-[26px] font-mono text-[10.5px] text-foreground-muted">
+        <div className="truncate pl-[24px] font-mono text-[10.5px] text-foreground-muted">
           ↳ {node.currentStep}
         </div>
       ) : null}

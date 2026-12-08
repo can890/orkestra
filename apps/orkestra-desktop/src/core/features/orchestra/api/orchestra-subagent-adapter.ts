@@ -33,13 +33,43 @@ export function isAgentTeamWorkerTitle(title: string | null | undefined): boolea
   );
 }
 
+const DIFFICULTY_WORD = '(?:trivial|standard|hard|critical|basit|standart|zor|kritik)';
+const DIFFICULTY_SUFFIX_RE = new RegExp(`(?:^|[\\s·|/,(-])${DIFFICULTY_WORD}\\)?$`, 'i');
+const DIFFICULTY_DOT_PREFIX_RE = new RegExp(
+  `^.+?\\s*·\\s*${DIFFICULTY_WORD}\\s*·\\s*(.+)$`,
+  'i'
+);
+
+/** Alt ajan başlıklarındaki uzun `<ajan> · <model> · <zorluk> — ` önekini temizler. */
+export function cleanSubagentTitle(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+
+  const dashMatch = /\s+[—–]\s+/.exec(trimmed);
+  if (dashMatch) {
+    const left = trimmed.slice(0, dashMatch.index).trim();
+    const right = trimmed.slice(dashMatch.index + dashMatch[0].length).trim();
+    if (right && (left.includes('·') || DIFFICULTY_SUFFIX_RE.test(left))) {
+      return right;
+    }
+  }
+
+  const dotMatch = DIFFICULTY_DOT_PREFIX_RE.exec(trimmed);
+  if (dotMatch?.[1]?.trim()) {
+    return dotMatch[1].trim();
+  }
+
+  return trimmed;
+}
+
 /** İşçinin alt ajan satırlarında ve kartlarında görünecek temiz adı. */
 export function formatOrchestraWorkerDisplayName(
   worker: Pick<OrchestraWorkerSummary, 'title' | 'description' | 'teamRole'>,
   spawnSummary?: string | null
 ): string {
-  const base =
+  const rawBase =
     spawnSummary?.trim() || worker.description?.trim() || worker.title?.trim() || 'Alt ajan';
+  const base = cleanSubagentTitle(rawBase) || rawBase;
   if (worker.teamRole === 'verifier' && !/^müfettiş(?=$|[\s·—:-])/i.test(base)) {
     return `Müfettiş · ${base}`;
   }

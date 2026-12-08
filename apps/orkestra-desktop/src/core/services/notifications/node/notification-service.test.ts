@@ -146,7 +146,7 @@ describe('NotificationService', () => {
     expect(sink.deliver).not.toHaveBeenCalled();
   });
 
-  it('routes flushed batches to registered sinks', async () => {
+  it('routes flushed completion batches to registered system and sound sinks', async () => {
     const clock = new ManualClock();
     const systemSink = { id: 'system', deliver: vi.fn() };
     const soundSink = { id: 'sound', deliver: vi.fn() };
@@ -159,7 +159,13 @@ describe('NotificationService', () => {
     service.registerSink(systemSink);
     service.registerSink(soundSink);
 
-    const id = service.publish(input());
+    const id = service.publish(
+      input({
+        kind: 'agent-complete',
+        body: 'Your agent has finished working',
+        sound: 'task_complete',
+      })
+    );
     clock.runAll();
 
     await vi.waitFor(() =>
@@ -172,6 +178,30 @@ describe('NotificationService', () => {
         expect.objectContaining({ notification: expect.objectContaining({ id }) })
       )
     );
+  });
+
+  it('does not route agent-attention notifications to the sound sink', async () => {
+    const clock = new ManualClock();
+    const systemSink = { id: 'system', deliver: vi.fn() };
+    const soundSink = { id: 'sound', deliver: vi.fn() };
+    service = new NotificationService({
+      store: new MemoryNotificationStore(),
+      clock,
+      routingContext: routingContext,
+      batchWindowMs: 1,
+    });
+    service.registerSink(systemSink);
+    service.registerSink(soundSink);
+
+    const id = service.publish(input({ kind: 'agent-attention', sound: 'needs_attention' }));
+    clock.runAll();
+
+    await vi.waitFor(() =>
+      expect(systemSink.deliver).toHaveBeenCalledWith(
+        expect.objectContaining({ notification: expect.objectContaining({ id }) })
+      )
+    );
+    expect(soundSink.deliver).not.toHaveBeenCalled();
   });
 
   it('emits delivery stream events', () => {

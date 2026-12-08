@@ -3,9 +3,9 @@ import { clsx } from 'clsx';
 import { createEffect, createSignal, onCleanup, Show } from 'solid-js';
 import type { ChatSubagentToolCall, SubagentPhase } from '@/model';
 import {
+  subagentCheckCompleted,
   subagentChevron,
   subagentChevronExpanded,
-  subagentDotCompleted,
   subagentDotFailed,
   subagentDotUnknown,
   subagentHeader,
@@ -13,6 +13,7 @@ import {
   subagentName,
   subagentNameRow,
   subagentOpenButton,
+  subagentSpinner,
   subagentStatusRow,
   subagentStatusRowCollapsible,
   subagentStatusText,
@@ -21,6 +22,38 @@ import { textShimmer } from '@styles/effects.css';
 
 const SPINNER_FRAMES = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
 const SPINNER_INTERVAL_MS = 80;
+
+const DIFFICULTY_WORD = '(?:trivial|standard|hard|critical|basit|standart|zor|kritik)';
+const DIFFICULTY_SUFFIX_RE = new RegExp(`(?:^|[\\s·|/,(-])${DIFFICULTY_WORD}\\)?$`, 'i');
+const DIFFICULTY_DOT_PREFIX_RE = new RegExp(
+  `^.+?\\s*·\\s*${DIFFICULTY_WORD}\\s*·\\s*(.+)$`,
+  'i'
+);
+
+/**
+ * Strips verbose `<agent> · <model> · <difficulty> — ` metadata prefixes from sub-agent titles
+ * while keeping short intentional role prefixes like `Müfettiş — kanıt kontrolü` or `Codex — testler`.
+ */
+export function cleanSubagentTitle(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+
+  const dashMatch = /\s+[—–]\s+/.exec(trimmed);
+  if (dashMatch) {
+    const left = trimmed.slice(0, dashMatch.index).trim();
+    const right = trimmed.slice(dashMatch.index + dashMatch[0].length).trim();
+    if (right && (left.includes('·') || DIFFICULTY_SUFFIX_RE.test(left))) {
+      return right;
+    }
+  }
+
+  const dotMatch = DIFFICULTY_DOT_PREFIX_RE.exec(trimmed);
+  if (dotMatch?.[1]?.trim()) {
+    return dotMatch[1].trim();
+  }
+
+  return trimmed;
+}
 
 const PHASE_LABELS: Record<SubagentPhase, string> = {
   spawning: 'Başlatılıyor',
@@ -45,19 +78,22 @@ function SubagentProgressIndicator(props: { phase: SubagentPhase }) {
   return (
     <span class={subagentIndicator} aria-label={PHASE_LABELS[props.phase]}>
       <Show
-        when={props.phase === 'completed' || props.phase === 'failed' || props.phase === 'unknown'}
-        fallback={SPINNER_FRAMES[frame()]}
+        when={props.phase === 'completed'}
+        fallback={
+          <Show
+            when={props.phase === 'failed' || props.phase === 'unknown'}
+            fallback={<span class={subagentSpinner}>{SPINNER_FRAMES[frame()]}</span>}
+          >
+            <span
+              class={props.phase === 'failed' ? subagentDotFailed : subagentDotUnknown}
+              title={PHASE_LABELS[props.phase]}
+            />
+          </Show>
+        }
       >
-        <span
-          class={
-            props.phase === 'completed'
-              ? subagentDotCompleted
-              : props.phase === 'failed'
-                ? subagentDotFailed
-                : subagentDotUnknown
-          }
-          title={PHASE_LABELS[props.phase]}
-        />
+        <span class={subagentCheckCompleted} title={PHASE_LABELS.completed} aria-hidden="true">
+          ✓
+        </span>
       </Show>
     </span>
   );
@@ -83,21 +119,28 @@ export function SubagentHeader(props: {
     if (!toolCallId) return undefined;
     return commands().resolveSubagentMeta?.({ toolCallId, name: props.item.name, source: source() });
   };
-  const kindLabel = () => (source() === 'orchestra-worker' ? 'Orkestra işçisi' : 'Alt ajan');
   const label = () => {
-    const base = `${kindLabel()} · ${PHASE_LABELS[phase()]}`;
+    const base = PHASE_LABELS[phase()];
     const detail = meta();
     return detail ? `${base} · ${detail}` : base;
   };
-  const name = () => (props.item.background ? `${props.item.name} (arka plan)` : props.item.name);
+  const rawName = () =>
+    props.item.background ? `${props.item.name} (arka plan)` : props.item.name;
+  const displayName = () => {
+    const cleaned = cleanSubagentTitle(props.item.name) || props.item.name.trim();
+    return props.item.background ? `${cleaned} (arka plan)` : cleaned;
+  };
   const canOpen = () => Boolean(props.item.toolCallId && commands().onOpenSubagent);
 
   return (
     <div class={subagentHeader} style={{ height: `${props.height}px` }}>
       <div class={subagentNameRow}>
         <SubagentProgressIndicator phase={phase()} />
-        <span class={clsx(subagentName, phase() === 'running' && textShimmer)} title={name()}>
-          {name()}
+        <span
+          class={clsx(subagentName, phase() === 'running' && textShimmer)}
+          title={rawName()}
+        >
+          {displayName()}
         </span>
         <Show when={canOpen()}>
           <span

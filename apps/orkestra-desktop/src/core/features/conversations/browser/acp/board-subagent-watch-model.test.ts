@@ -5,7 +5,10 @@ import type { OrchestraWorkerSummary } from '@core/features/orchestra/api/orches
 import {
   collectBoardWatchAgents,
   findMatchingWatchKey,
+  formatCleanSubagentName,
   formatDifficultyLabel,
+  formatModelLabel,
+  formatSubagentMetaLine,
 } from './board-subagent-watch-model';
 
 describe('collectBoardWatchAgents', () => {
@@ -280,5 +283,47 @@ describe('collectBoardWatchAgents', () => {
       effort: 'xhigh',
       status: 'running',
     });
+  });
+});
+
+describe('subagent display formatters', () => {
+  it('formatCleanSubagentName strips verbose agent/model/difficulty prefixes', () => {
+    expect(formatCleanSubagentName('Codex · GPT-6.1 Sol · zor — testler')).toBe('testler');
+    expect(formatCleanSubagentName('Claude · Sonnet 5.5 – Panel sadeleştirme')).toBe(
+      'Panel sadeleştirme'
+    );
+    expect(formatCleanSubagentName('hard — Fix UI')).toBe('Fix UI');
+    expect(formatCleanSubagentName('kritik — Kilit sorunu')).toBe('Kilit sorunu');
+    expect(formatCleanSubagentName('Müfettiş · Hesaplama doğruluğunu kanıtla')).toBe(
+      'Müfettiş · Hesaplama doğruluğunu kanıtla'
+    );
+    expect(formatCleanSubagentName('Genel inceleme — özet')).toBe('Genel inceleme — özet');
+  });
+
+  it('formatModelLabel converts raw model slugs into readable labels without effort suffixes', () => {
+    expect(formatModelLabel('gemini-4-neon-high')).toBe('Gemini 4 Neon');
+    expect(formatModelLabel('claude-sonnet-5-5')).toBe('Claude Sonnet 5.5');
+    expect(formatModelLabel('gpt-5.4-xhigh')).toBe('GPT 5.4');
+    expect(formatModelLabel('GPT-5.4')).toBe('GPT-5.4');
+    expect(formatModelLabel('Gemini 4 Neon')).toBe('Gemini 4 Neon');
+    expect(formatModelLabel('opus')).toBe('Opus');
+    expect(formatModelLabel('')).toBeNull();
+  });
+
+  it('formatSubagentMetaLine formats one crisp line without duplicating effort', () => {
+    expect(formatSubagentMetaLine('antigravity', 'gemini-4-neon-high', 'high')).toBe(
+      'Gemini 4 Neon · Yüksek'
+    );
+    expect(formatSubagentMetaLine('antigravity', 'gemini-4-neon-high')).toBe(
+      'Gemini 4 Neon · Yüksek'
+    );
+    expect(formatSubagentMetaLine('antigravity', 'Gemini 4 Neon (Yüksek)', 'high')).toBe(
+      'Gemini 4 Neon (Yüksek)'
+    );
+    expect(formatSubagentMetaLine('antigravity', 'Gemini 4 Neon (High)', 'high')).toBe(
+      'Gemini 4 Neon (High)'
+    );
+    expect(formatSubagentMetaLine('claude', undefined, 'high')).toBe('Claude · Yüksek');
+    expect(formatSubagentMetaLine('claude')).toBe('Claude');
   });
 });

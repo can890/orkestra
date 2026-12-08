@@ -2,7 +2,12 @@ import type { SegmentCtx } from '@core/units';
 import { describe, expect, it } from 'vitest';
 import type { ToolNode } from '@/model';
 import type { OrchestraToolCallNode } from './orchestra-tool';
-import { orchestraWorkerFromItem, subagentPhase } from './subagent.def';
+import {
+  cleanSubagentTitle,
+  orchestraWorkerFromItem,
+  subagentHeaderHFromLineHeight,
+  subagentPhase,
+} from './subagent.def';
 
 const ctx = {
   pendingToolCallIds: () => new Set<string>(['call-pending']),
@@ -53,5 +58,45 @@ describe('subagentPhase', () => {
     expect(subagentPhase({ status: 'done', statusUnknown: true })).toBe('unknown');
     expect(subagentPhase({ status: 'done' })).toBe('completed');
     expect(subagentPhase({ status: 'running' })).toBe('running');
+  });
+});
+
+describe('cleanSubagentTitle', () => {
+  it('strips verbose agent, model and difficulty metadata prefixes before dashes', () => {
+    expect(
+      cleanSubagentTitle('Antigravity · Gemini 4 Neon (Yüksek) · hard — 24 saatlik konuşma geçmişi')
+    ).toBe('24 saatlik konuşma geçmişi');
+    expect(
+      cleanSubagentTitle('Codex · GPT-6.2 Sol · critical – Çekirdek hata düzeltmesi')
+    ).toBe('Çekirdek hata düzeltmesi');
+    expect(
+      cleanSubagentTitle('Antigravity · Gemini 4 Neon (Yüksek) — Sohbet satırı — sadeleştirme')
+    ).toBe('Sohbet satırı — sadeleştirme');
+    expect(cleanSubagentTitle('hard — Veritabanı şemasını onar')).toBe('Veritabanı şemasını onar');
+    expect(cleanSubagentTitle('Codex (zor) — Rapor hazırla')).toBe('Rapor hazırla');
+    expect(
+      cleanSubagentTitle('antigravity · gemini-4-neon-high · hard · Canlı yansıtma geliştirici')
+    ).toBe('Canlı yansıtma geliştirici');
+  });
+
+  it('preserves short intentional role and agent prefixes', () => {
+    expect(cleanSubagentTitle('Müfettiş — kanıt kontrolü')).toBe('Müfettiş — kanıt kontrolü');
+    expect(cleanSubagentTitle('Müfettiş · Kanıt kontrolü')).toBe('Müfettiş · Kanıt kontrolü');
+    expect(cleanSubagentTitle('Yazman · Öğrenilen dersler')).toBe('Yazman · Öğrenilen dersler');
+    expect(cleanSubagentTitle('Codex — testler')).toBe('Codex — testler');
+  });
+
+  it('handles blank strings and empty task suffixes safely', () => {
+    expect(cleanSubagentTitle('   ')).toBe('');
+    expect(cleanSubagentTitle('Antigravity · Gemini 4 Neon —   ')).toBe(
+      'Antigravity · Gemini 4 Neon —'
+    );
+  });
+});
+
+describe('subagentHeaderHFromLineHeight', () => {
+  it('includes vertical padding, row gap and compact status row height', () => {
+    // 20 (lineHeight) + 2 (gap) + 18 (status row) + 8 (4px top + 4px bottom padding)
+    expect(subagentHeaderHFromLineHeight(20)).toBe(48);
   });
 });

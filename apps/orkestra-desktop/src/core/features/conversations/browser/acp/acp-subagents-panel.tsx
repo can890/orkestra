@@ -30,6 +30,21 @@ import { useEffect, useMemo, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { AgentIcon } from '@core/features/agents/contributions/browser/agent-icon';
 import { useMarkdownLinkOpener } from '@core/primitives/external-links/browser';
+import {
+  formatCleanSubagentName,
+  formatEffortLabel,
+  formatModelLabel,
+  formatSubagentMetaLine,
+  providerLabel,
+} from './board-subagent-watch-model';
+
+export {
+  formatCleanSubagentName,
+  formatEffortLabel,
+  formatModelLabel,
+  formatSubagentMetaLine,
+  providerLabel,
+};
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const REAL_EPOCH_MS = 1_000_000_000_000;
@@ -70,40 +85,6 @@ function formatTime(timestamp?: number): string {
   } catch {
     return '';
   }
-}
-
-export function formatEffortLabel(effort?: string): string | null {
-  if (!effort) return null;
-  const e = effort.trim().toLowerCase();
-  if (e === 'low') return 'Düşük';
-  if (e === 'medium') return 'Orta';
-  if (e === 'high') return 'Yüksek';
-  if (e === 'xhigh') return 'Çok Yüksek';
-  if (e === 'max') return 'Maks';
-  if (e === 'ultra') return 'Ultra';
-  return effort;
-}
-
-export function providerLabel(provider?: string): string {
-  const p = (provider || '').toLowerCase();
-  if (p === 'codex') return 'Codex';
-  if (p === 'claude') return 'Claude';
-  if (p === 'kimi') return 'Kimi';
-  if (p === 'grok') return 'Grok';
-  if (p === 'glm') return 'GLM';
-  if (p === 'gemini') return 'Gemini';
-  if (p === 'opencode') return 'OpenCode';
-  if (p === 'antigravity') return 'Antigravity';
-  return provider ? provider.charAt(0).toUpperCase() + provider.slice(1) : 'Ajan';
-}
-
-export function formatModelLabel(model?: string): string | null {
-  const trimmed = model?.trim();
-  if (!trimmed) return null;
-  if (trimmed === 'opus') return 'Opus';
-  if (trimmed === 'sonnet') return 'Sonnet';
-  if (trimmed === 'haiku') return 'Haiku';
-  return trimmed;
 }
 
 export function summarizeMissionLine(taskText?: string, agentName?: string): string | null {
@@ -300,10 +281,10 @@ function summarizeNormalizedSteps(steps: readonly NormalizedSubagentStep[]): str
 }
 
 function StepCategoryGlyph({ category }: { category: NormalizedStepCategory }) {
-  if (category === 'error') return <AlertCircle className="size-3 shrink-0 text-rose-400" />;
+  if (category === 'error') return <AlertCircle className="size-3 shrink-0 text-rose-400/85" />;
   if (category === 'command') return <Terminal className="size-3 shrink-0 text-foreground-passive" />;
   if (category === 'read') return <FileText className="size-3 shrink-0 text-foreground-passive" />;
-  if (category === 'edit') return <FilePen className="size-3 shrink-0 text-emerald-400/80" />;
+  if (category === 'edit') return <FilePen className="size-3 shrink-0 text-foreground-muted" />;
   if (category === 'search') return <Search className="size-3 shrink-0 text-foreground-passive" />;
   return <Wrench className="size-3 shrink-0 text-foreground-passive" />;
 }
@@ -312,11 +293,13 @@ function StepCategoryGlyph({ category }: { category: NormalizedStepCategory }) {
 export function SubagentStepsSection({
   activities,
   compact = false,
+  defaultOpen = false,
 }: {
   activities: readonly AgentActivityEntry[];
   compact?: boolean;
+  defaultOpen?: boolean;
 }) {
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useState(defaultOpen);
   const [expandedRowId, setExpandedRowId] = useState<string | null>(null);
   const steps = useMemo(() => normalizeSubagentSteps(activities), [activities]);
 
@@ -328,7 +311,7 @@ export function SubagentStepsSection({
       <button
         type="button"
         onClick={() => setOpen((v) => !v)}
-        className={`inline-flex cursor-pointer items-center gap-1.5 rounded-lg px-1.5 py-1 font-medium text-foreground-passive transition-colors hover:bg-white/[0.05] hover:text-foreground ${
+        className={`inline-flex cursor-pointer items-center gap-1.5 rounded-lg px-1.5 py-1 font-medium text-foreground-muted transition-colors hover:bg-background-2/70 hover:text-foreground ${
           compact ? 'text-[11px]' : 'text-xs'
         }`}
       >
@@ -342,7 +325,7 @@ export function SubagentStepsSection({
 
       {open && (
         <div
-          className={`space-y-0.5 rounded-xl border border-white/[0.06] bg-white/[0.02] p-1.5 ${
+          className={`space-y-0.5 rounded-xl border border-border/60 bg-background-2/40 p-1.5 ${
             compact ? 'max-h-52 overflow-y-auto' : 'max-h-72 overflow-y-auto'
           }`}
         >
@@ -352,7 +335,7 @@ export function SubagentStepsSection({
               step.fullDetail && step.fullDetail !== step.preview && step.fullDetail.length > 50
             );
             return (
-              <div key={step.id} className="rounded-lg transition-colors hover:bg-white/[0.04]">
+              <div key={step.id} className="rounded-lg transition-colors hover:bg-background-2/70">
                 <button
                   type="button"
                   onClick={() => {
@@ -364,7 +347,7 @@ export function SubagentStepsSection({
                 >
                   <StepCategoryGlyph category={step.category} />
                   <span
-                    className={`shrink-0 font-medium text-foreground/75 ${
+                    className={`shrink-0 font-medium text-foreground/80 ${
                       compact ? 'text-[11px]' : 'text-[11.5px]'
                     }`}
                   >
@@ -380,13 +363,13 @@ export function SubagentStepsSection({
                     </span>
                   )}
                   {step.timestamp && (
-                    <span className="shrink-0 font-mono text-[9.5px] tabular-nums text-foreground-passive/70">
+                    <span className="shrink-0 font-mono text-[9.5px] tabular-nums text-foreground-passive/75">
                       {formatTime(step.timestamp)}
                     </span>
                   )}
                 </button>
                 {isExpanded && step.fullDetail && (
-                  <pre className="mx-2 mb-1.5 overflow-x-auto rounded-lg bg-black/40 px-2.5 py-1.5 font-mono text-[10.5px] leading-relaxed whitespace-pre-wrap break-all text-foreground/80 select-text">
+                  <pre className="mx-2 mb-1.5 overflow-x-auto rounded-lg border border-border/50 bg-background px-2.5 py-1.5 font-mono text-[10.5px] leading-relaxed whitespace-pre-wrap break-all text-foreground-muted select-text">
                     {step.fullDetail}
                   </pre>
                 )}
@@ -399,7 +382,7 @@ export function SubagentStepsSection({
   );
 }
 
-/** Sağlayıcı logosu + sağ alt köşe durum noktası taşıyan modern cam madalyon. */
+/** Sağlayıcı logosu + sağ alt köşe durum noktası taşıyan sade madalyon. */
 export function AgentAvatar({
   provider,
   status,
@@ -419,7 +402,7 @@ export function AgentAvatar({
 
   return (
     <span
-      className={`relative flex shrink-0 items-center justify-center rounded-full bg-white/[0.06] ring-1 ring-white/[0.1] ${boxClass}`}
+      className={`relative flex shrink-0 items-center justify-center rounded-full bg-background-2 ring-1 ring-border/70 ${boxClass}`}
     >
       {provider ? (
         <AgentIcon id={provider} size={iconPx} />
@@ -427,25 +410,21 @@ export function AgentAvatar({
         <Bot className="size-3.5 text-foreground-muted" />
       )}
       <span
-        className={`absolute -right-0.5 -bottom-0.5 flex size-2.5 items-center justify-center rounded-full ring-2 ring-[#0b0b0f] ${
+        className={`absolute -right-0.5 -bottom-0.5 size-2 rounded-full ring-2 ring-background-1 ${
           isRunning
-            ? 'bg-sky-400'
+            ? 'animate-pulse bg-foreground/75'
             : isFailed
-              ? 'bg-rose-400'
+              ? 'bg-rose-400/90'
               : isInterrupted
-                ? 'bg-zinc-500'
-                : 'bg-emerald-400'
+                ? 'bg-foreground-passive/60'
+                : 'bg-emerald-500/80'
         }`}
-      >
-        {isRunning && (
-          <span className="absolute inline-flex size-full animate-ping rounded-full bg-sky-400/75" />
-        )}
-      </span>
+      />
     </span>
   );
 }
 
-/** Aktif çalışan tek bir alt ajan satırı: başlık, model/efor, gönderilme amacı ve canlı adım. */
+/** Aktif çalışan tek bir alt ajan satırı: sade, 2 satırlı ve sakin düzen. */
 function LiveSubagentRow({
   agent,
   now,
@@ -460,31 +439,28 @@ function LiveSubagentRow({
   onCancelSubagent?: (runId: string) => Promise<void> | void;
 }) {
   const [stopping, setStopping] = useState(false);
-  const activities = agent.activities ?? [];
-  const normalizedSteps = useMemo(() => normalizeSubagentSteps(activities), [activities]);
+  const normalizedSteps = useMemo(
+    () => normalizeSubagentSteps(agent.activities ?? []),
+    [agent.activities]
+  );
   const lastStep = normalizedSteps[normalizedSteps.length - 1];
   const elapsed = formatElapsed(agent.startedAt, agent.completedAt, agent.status === 'running', now);
   const stoppable = agent.detached !== true;
   const isValidUuid = UUID_RE.test(agent.agentId);
   const canCancel = Boolean(onCancelSubagent) && stoppable && isValidUuid;
 
-  const { taskText } = resolvePromptText(agent);
-  const missionLine = summarizeMissionLine(taskText, agent.name);
-  const modelLabel = formatModelLabel(agent.model);
-  const effortLabel = formatEffortLabel(agent.effort);
-  const metaText = [
-    providerLabel(agent.provider),
-    modelLabel,
-    effortLabel ? `${effortLabel} efor` : null,
-  ]
-    .filter(Boolean)
-    .join(' · ');
+  const displayName = formatCleanSubagentName(agent.name) || 'Alt ajan';
+  const modelText = formatModelLabel(agent.model) ?? providerLabel(agent.provider);
 
   const liveStepLine = lastStep
     ? lastStep.preview
       ? `${lastStep.label}: ${lastStep.preview}`
       : lastStep.label
     : null;
+
+  const statusLine = liveStepLine
+    ? [modelText, `${normalizedSteps.length} adım`, liveStepLine].filter(Boolean).join(' · ')
+    : [modelText, 'Çalışıyor…'].filter(Boolean).join(' · ');
 
   const handleStop = async (event: React.MouseEvent) => {
     event.stopPropagation();
@@ -509,19 +485,21 @@ function LiveSubagentRow({
           onSelect();
         }
       }}
-      className="group/card flex w-full cursor-pointer flex-col gap-1.5 px-3 py-2.5 text-left transition-colors hover:bg-white/[0.035] outline-none"
+      className="group/card flex w-full cursor-pointer flex-col gap-1 px-3 py-2.5 text-left transition-colors hover:bg-background-2/60 outline-none"
     >
-      {/* 1. Satır: Gerçek görev adı + süre + hover büyüt/durdur */}
+      {/* 1. Satır: Sade görev başlığı + süre + hover büyüt/durdur */}
       <div className="flex items-center justify-between gap-2">
         <div className="flex min-w-0 items-center gap-2">
-          <span className="flex size-5 shrink-0 items-center justify-center rounded-full bg-white/[0.06]">
+          <span className="flex size-5 shrink-0 items-center justify-center rounded-full bg-background-2 ring-1 ring-border/60">
             {agent.provider ? (
               <AgentIcon id={agent.provider} size={12} />
             ) : (
               <Bot className="size-3 text-foreground-muted" />
             )}
           </span>
-          <span className="truncate text-[12px] font-medium text-foreground">{agent.name}</span>
+          <span className="truncate text-[12px] font-medium text-foreground" title={displayName}>
+            {displayName}
+          </span>
         </div>
 
         <div className="flex shrink-0 items-center gap-1">
@@ -533,7 +511,7 @@ function LiveSubagentRow({
             }}
             title="Büyük pencerede aç"
             aria-label="Büyük pencerede aç"
-            className="flex size-5 cursor-pointer items-center justify-center rounded-md text-foreground-passive opacity-0 transition-all group-hover/card:opacity-100 hover:bg-white/[0.08] hover:text-foreground focus:opacity-100"
+            className="flex size-5 cursor-pointer items-center justify-center rounded-md text-foreground-passive opacity-0 transition-all group-hover/card:opacity-100 hover:bg-background-2 hover:text-foreground focus:opacity-100"
           >
             <Maximize2 className="size-3" />
           </button>
@@ -561,25 +539,11 @@ function LiveSubagentRow({
         </div>
       </div>
 
-      {/* 2. Satır: Sağlayıcı · Model · Efor */}
-      <div className="truncate pl-7 text-[10.5px] text-foreground-passive">{metaText}</div>
-
-      {/* 3. Satır: Ne için gönderildi (prompt özeti) */}
-      {missionLine && (
-        <p className="line-clamp-2 pl-7 text-[11px] leading-[1.45] text-foreground/75">
-          {missionLine}
-        </p>
-      )}
-
-      {/* 4. Satır: Gerçek canlı adım (sabit dönen ikon + adım sayısı, zıplayan çubuk yok) */}
-      <div className="flex items-center justify-between gap-2 pl-7 text-[10.5px] text-foreground-muted">
+      {/* 2. Satır: Model · adım özeti tek sakin satırda */}
+      <div className="flex items-center justify-between gap-2 pl-7 text-[11px] text-foreground-muted">
         <span className="flex min-w-0 items-center gap-1.5">
-          <Loader2 className="size-3 shrink-0 animate-spin text-sky-400/90" />
-          <span className="truncate">
-            {liveStepLine
-              ? `${normalizedSteps.length} adım · ${liveStepLine}`
-              : 'Çalışıyor…'}
-          </span>
+          <Loader2 className="size-3 shrink-0 animate-spin text-foreground-muted" />
+          <span className="truncate">{statusLine}</span>
         </span>
         <ChevronRight className="size-3 shrink-0 text-foreground-passive opacity-45 transition-transform group-hover/card:translate-x-0.5 group-hover/card:opacity-90" />
       </div>
@@ -587,7 +551,7 @@ function LiveSubagentRow({
   );
 }
 
-/** Sağ dar panelde sohbet akışı tarzında şık detay görünümü + tek tıkla büyütme. */
+/** Sağ dar panelde sade, adım ve yanıt odaklı detay görünümü. */
 function SubagentDetailView({
   agent,
   now,
@@ -602,25 +566,40 @@ function SubagentDetailView({
   onCancelSubagent?: (runId: string) => Promise<void> | void;
 }) {
   const openLink = useMarkdownLinkOpener();
-  const [promptExpanded, setPromptExpanded] = useState(false);
+  const [promptOpen, setPromptOpen] = useState(false);
   const [copiedPrompt, setCopiedPrompt] = useState(false);
   const [copiedResponse, setCopiedResponse] = useState(false);
   const [stopping, setStopping] = useState(false);
+
+  const agentIdentityKey = agent.toolCallId || agent.agentId;
+
+  useEffect(() => {
+    setPromptOpen(false);
+    setCopiedPrompt(false);
+    setCopiedResponse(false);
+    setStopping(false);
+  }, [agentIdentityKey]);
 
   const isRunning = agent.status === 'running';
   const isInterrupted = agent.status === 'failed' && agent.interrupted === true;
   const isFailed = agent.status === 'failed' && !isInterrupted;
   const activities = agent.activities ?? [];
   const elapsed = formatElapsed(agent.startedAt, agent.completedAt, agent.status === 'running', now);
-  const effortLabel = formatEffortLabel(agent.effort);
   const { prompt, taskText } = resolvePromptText(agent);
   const cleanedSummary = cleanSubagentText(agent.summary);
-  const isLongPrompt = Boolean(taskText && (taskText.length > 180 || taskText.split('\n').length > 4));
+  const displayName = formatCleanSubagentName(agent.name) || 'Alt ajan';
+  const statusText = isRunning
+    ? 'Çalışıyor'
+    : isFailed
+      ? 'Hata'
+      : isInterrupted
+        ? 'Durduruldu'
+        : 'Tamamlandı';
 
   const metaLine = [
-    agent.provider ? providerLabel(agent.provider) : null,
-    agent.model || agent.role || null,
-    effortLabel ? `${effortLabel}` : null,
+    formatSubagentMetaLine(agent.provider, agent.model, agent.effort) || agent.role || null,
+    statusText,
+    elapsed && (isRunning || elapsed !== '0s') ? elapsed : null,
   ]
     .filter(Boolean)
     .join(' · ');
@@ -639,37 +618,33 @@ function SubagentDetailView({
   };
 
   return (
-    <div className="mt-2.5 flex min-h-0 w-full flex-1 flex-col overflow-hidden rounded-2xl border border-white/[0.08] bg-[#0b0b0f]">
-      {/* Üst bar: Geri + süre + durdur + Büyüt */}
-      <div className="flex shrink-0 items-center justify-between gap-1.5 border-b border-white/[0.06] px-2 py-1.5">
+    <div className="mt-2.5 flex min-h-0 w-full flex-1 flex-col overflow-hidden rounded-xl border border-border bg-background-1">
+      {/* Üst bar: Geri + durdur + Büyüt */}
+      <div className="flex shrink-0 items-center justify-between gap-1.5 border-b border-border/60 px-2 py-1.5">
         <button
           type="button"
           onClick={onBack}
-          className="inline-flex cursor-pointer items-center gap-1 rounded-lg px-2 py-1 text-[11.5px] font-medium text-foreground-muted transition-colors hover:bg-white/[0.06] hover:text-foreground"
+          className="inline-flex cursor-pointer items-center gap-1 rounded-lg px-2 py-1 text-[11.5px] font-medium text-foreground-muted transition-colors hover:bg-background-2/70 hover:text-foreground"
         >
           <ArrowLeft className="size-3.5" />
           <span>Geri</span>
         </button>
 
         <div className="flex items-center gap-1">
-          {elapsed && (isRunning || elapsed !== '0s') && (
-            <span className="px-1 font-mono text-[10.5px] tabular-nums text-foreground-passive">
-              {elapsed}
-            </span>
-          )}
           {isRunning && canCancel && (
             <button
               type="button"
               onClick={() => void handleStop()}
               disabled={stopping}
               title="Durdur"
-              className="inline-flex cursor-pointer items-center gap-1 rounded-md bg-rose-500/15 px-1.5 py-0.5 text-[10.5px] font-medium text-rose-300 transition-colors hover:bg-rose-500/25 disabled:opacity-50"
+              className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-border px-1.5 py-0.5 text-[10.5px] font-medium text-foreground-muted transition-colors hover:border-rose-500/30 hover:bg-rose-500/10 hover:text-rose-400 disabled:opacity-50"
             >
               {stopping ? (
                 <Loader2 className="size-3 animate-spin" />
               ) : (
                 <Square className="size-2.5 fill-current" />
               )}
+              <span>Durdur</span>
             </button>
           )}
           <button
@@ -677,7 +652,7 @@ function SubagentDetailView({
             onClick={onExpand}
             title="Büyük pencerede aç"
             aria-label="Büyük pencerede aç"
-            className="inline-flex cursor-pointer items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-medium text-foreground-muted transition-colors hover:bg-white/[0.08] hover:text-foreground"
+            className="inline-flex cursor-pointer items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-medium text-foreground-muted transition-colors hover:bg-background-2/70 hover:text-foreground"
           >
             <Maximize2 className="size-3" />
             <span>Büyüt</span>
@@ -685,8 +660,8 @@ function SubagentDetailView({
         </div>
       </div>
 
-      {/* Tek akışlı sohbet tarzı gövde (iç içe kutu yok) */}
-      <div className="flex-1 space-y-3.5 overflow-y-auto px-3 py-3">
+      {/* Ferah, tek akışlı gövde */}
+      <div className="flex-1 space-y-3.5 overflow-y-auto px-3.5 py-3">
         {/* Ajan kimlik satırı */}
         <div className="flex items-start gap-2.5">
           <AgentAvatar
@@ -696,23 +671,36 @@ function SubagentDetailView({
             size="md"
           />
           <div className="min-w-0 flex-1">
-            <div className="line-clamp-2 text-[12.5px] leading-snug font-semibold text-foreground">
-              {agent.name}
+            <div
+              className="line-clamp-2 text-[12.5px] leading-snug font-semibold text-foreground"
+              title={displayName}
+            >
+              {displayName}
             </div>
             {metaLine && (
-              <div className="mt-0.5 truncate text-[10.5px] text-foreground-passive">{metaLine}</div>
+              <div className="mt-0.5 truncate text-[11px] text-foreground-passive">{metaLine}</div>
             )}
           </div>
         </div>
 
-        {/* 1) Verilen Prompt — Şık kullanıcı mesaj balonu */}
+        {/* 1) Verilen görev — Varsayılan kapalı tek satırlık açılır başlık */}
         {taskText && (
-          <div className="rounded-2xl rounded-tr-md border border-white/[0.06] bg-white/[0.045] px-3 py-2.5">
-            <div className="mb-1.5 flex items-center justify-between gap-2">
-              <span className="text-[10px] font-medium tracking-wide text-foreground-passive uppercase">
-                Verilen prompt
-              </span>
-              {prompt && (
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between gap-2">
+              <button
+                type="button"
+                onClick={() => setPromptOpen((v) => !v)}
+                aria-expanded={promptOpen}
+                className="inline-flex cursor-pointer items-center gap-1 rounded-lg px-1.5 py-1 text-[11px] font-medium text-foreground-muted transition-colors hover:bg-background-2/70 hover:text-foreground"
+              >
+                <span>Verilen görev</span>
+                {promptOpen ? (
+                  <ChevronDown className="size-3 opacity-70" />
+                ) : (
+                  <ChevronRight className="size-3 opacity-70" />
+                )}
+              </button>
+              {promptOpen && prompt && (
                 <button
                   type="button"
                   onClick={() => {
@@ -721,64 +709,60 @@ function SubagentDetailView({
                       window.setTimeout(() => setCopiedPrompt(false), 1500);
                     });
                   }}
-                  title="Promptu kopyala"
-                  className="inline-flex cursor-pointer items-center gap-1 rounded px-1 py-0.5 text-[10px] text-foreground-passive transition-colors hover:bg-white/[0.07] hover:text-foreground"
+                  title="Görevi kopyala"
+                  className="inline-flex cursor-pointer items-center gap-1 rounded px-1.5 py-0.5 text-[10.5px] text-foreground-passive transition-colors hover:bg-background-2/70 hover:text-foreground"
                 >
                   {copiedPrompt ? (
-                    <Check className="size-2.5 text-emerald-400" />
+                    <>
+                      <Check className="size-2.5 text-emerald-500" />
+                      <span className="text-emerald-500">Kopyalandı</span>
+                    </>
                   ) : (
-                    <Copy className="size-2.5" />
+                    <>
+                      <Copy className="size-2.5" />
+                      <span>Kopyala</span>
+                    </>
                   )}
                 </button>
               )}
             </div>
 
-            <div className="relative">
-              <div
-                className={`text-[11.5px] leading-[1.55] break-words text-foreground/85 select-text [&_*:last-child]:mb-0 [&_code]:break-all [&_code]:rounded [&_code]:bg-white/[0.08] [&_code]:px-1 [&_code]:py-[1px] [&_code]:text-[10.5px] ${
-                  !promptExpanded && isLongPrompt ? 'max-h-[5.5rem] overflow-hidden' : ''
-                }`}
-              >
-                <Markdown
-                  content={taskText}
-                  variant="compact"
-                  allowHtml={false}
-                  onOpenLink={openLink}
-                />
+            {promptOpen && (
+              <div className="rounded-xl border border-border/60 bg-background-2/40 px-3 py-2.5">
+                <div className="text-[11.5px] leading-[1.58] break-words text-foreground/85 select-text [&_*:last-child]:mb-0 [&_code]:break-all [&_code]:rounded [&_code]:bg-background-2 [&_code]:px-1 [&_code]:py-[1px] [&_code]:text-[10.5px]">
+                  <Markdown
+                    content={taskText}
+                    variant="compact"
+                    allowHtml={false}
+                    onOpenLink={openLink}
+                  />
+                </div>
               </div>
-              {!promptExpanded && isLongPrompt && (
-                <div className="pointer-events-none absolute inset-x-0 bottom-0 h-8 bg-gradient-to-t from-[#16161c] to-transparent" />
-              )}
-            </div>
-
-            {isLongPrompt && (
-              <button
-                type="button"
-                onClick={() => setPromptExpanded((v) => !v)}
-                className="mt-1.5 inline-flex cursor-pointer items-center gap-1 text-[10.5px] font-medium text-foreground-muted transition-colors hover:text-foreground"
-              >
-                {promptExpanded ? 'Daralt' : 'Devamını gör'}
-              </button>
             )}
           </div>
         )}
 
-        {/* 2) Çalışma adımları — Ana ajan tarzında sade gruplanmış özet */}
-        <SubagentStepsSection activities={activities} compact />
+        {/* 2) Çalışma adımları — Canlı çalışırken otomatik açık */}
+        <SubagentStepsSection
+          key={agentIdentityKey}
+          activities={activities}
+          compact
+          defaultOpen={isRunning}
+        />
 
-        {/* 3) Alt Ajan Yanıtı — Çerçevesiz, ferah editoryal akış */}
+        {/* 3) Alt Ajan Yanıtı — Sade editoryal akış */}
         <div className="space-y-1.5">
           <div className="flex items-center justify-between gap-2">
-            <span className="inline-flex items-center gap-1.5 text-[10px] font-medium tracking-wide text-foreground-passive uppercase">
+            <span className="inline-flex items-center gap-1.5 text-[10.5px] font-medium text-foreground-passive">
               <span
                 className={`size-1.5 rounded-full ${
                   isRunning
-                    ? 'animate-pulse bg-sky-400'
+                    ? 'animate-pulse bg-foreground/70'
                     : isFailed
-                      ? 'bg-rose-400'
+                      ? 'bg-rose-400/90'
                       : isInterrupted
-                        ? 'bg-zinc-500'
-                        : 'bg-emerald-400'
+                        ? 'bg-foreground-passive/60'
+                        : 'bg-emerald-500/80'
                 }`}
               />
               {isFailed ? 'Hata' : isRunning ? 'Yanıt hazırlanıyor' : 'Yanıt'}
@@ -792,12 +776,12 @@ function SubagentDetailView({
                     window.setTimeout(() => setCopiedResponse(false), 1500);
                   });
                 }}
-                className="inline-flex cursor-pointer items-center gap-1 rounded px-1.5 py-0.5 text-[10.5px] text-foreground-passive transition-colors hover:bg-white/[0.06] hover:text-foreground"
+                className="inline-flex cursor-pointer items-center gap-1 rounded px-1.5 py-0.5 text-[10.5px] text-foreground-passive transition-colors hover:bg-background-2/70 hover:text-foreground"
               >
                 {copiedResponse ? (
                   <>
-                    <Check className="size-3 text-emerald-400" />
-                    <span className="text-emerald-400">Kopyalandı</span>
+                    <Check className="size-3 text-emerald-500" />
+                    <span className="text-emerald-500">Kopyalandı</span>
                   </>
                 ) : (
                   <>
@@ -811,14 +795,14 @@ function SubagentDetailView({
 
           {isRunning && !cleanedSummary ? (
             <div className="flex items-center gap-2 py-2 text-xs text-foreground-muted">
-              <Loader2 className="size-3.5 animate-spin text-sky-400" />
+              <Loader2 className="size-3.5 animate-spin text-foreground-muted" />
               <span>Alt ajan yanıt oluşturuyor…</span>
             </div>
           ) : cleanedSummary ? (
             <div
-              className={`text-[12px] leading-[1.62] break-words select-text [&_*:last-child]:mb-0 [&_code]:break-all [&_code]:rounded-[5px] [&_code]:bg-white/[0.07] [&_code]:px-1.5 [&_code]:py-[1px] [&_code]:text-[11px] [&_code]:font-normal [&_pre]:my-2 [&_pre]:overflow-x-auto [&_pre]:rounded-xl [&_pre]:bg-white/[0.04] [&_pre]:p-2.5 [&_pre]:text-[11px] ${
+              className={`text-[12px] leading-[1.64] break-words select-text [&_*:last-child]:mb-0 [&_code]:break-all [&_code]:rounded-[5px] [&_code]:bg-background-2 [&_code]:px-1.5 [&_code]:py-[1px] [&_code]:text-[11px] [&_code]:font-normal [&_pre]:my-2 [&_pre]:overflow-x-auto [&_pre]:rounded-xl [&_pre]:border [&_pre]:border-border/60 [&_pre]:bg-background-2/50 [&_pre]:p-2.5 [&_pre]:text-[11px] ${
                 isFailed
-                  ? 'rounded-xl border border-rose-500/20 bg-rose-500/[0.05] px-3 py-2.5 text-rose-100/90'
+                  ? 'rounded-xl border border-rose-500/25 bg-rose-500/[0.05] px-3 py-2.5 text-foreground/90'
                   : 'text-foreground/90'
               }`}
             >
@@ -838,11 +822,11 @@ function SubagentDetailView({
       </div>
 
       {/* Alt hızlı büyütme çubuğu */}
-      <div className="shrink-0 border-t border-white/[0.06] px-2.5 py-2">
+      <div className="shrink-0 border-t border-border/60 px-2.5 py-2">
         <button
           type="button"
           onClick={onExpand}
-          className="flex w-full cursor-pointer items-center justify-center gap-1.5 rounded-xl bg-white/[0.04] py-1.5 text-[11px] font-medium text-foreground-muted transition-colors hover:bg-white/[0.08] hover:text-foreground"
+          className="flex w-full cursor-pointer items-center justify-center gap-1.5 rounded-lg bg-background-2/60 py-1.5 text-[11px] font-medium text-foreground-muted transition-colors hover:bg-background-2 hover:text-foreground"
         >
           <Maximize2 className="size-3" />
           <span>Büyük pencerede detaylı incele</span>
@@ -909,19 +893,20 @@ export function SubagentExpandedModal({
   const isFailed = agent.status === 'failed' && !isInterrupted;
   const activities = agent.activities ?? [];
   const elapsed = formatElapsed(agent.startedAt, agent.completedAt, agent.status === 'running', now);
-  const effortLabel = formatEffortLabel(agent.effort);
   const { prompt, taskText } = resolvePromptText(agent);
   const cleanedSummary = cleanSubagentText(agent.summary);
+  const displayName = formatCleanSubagentName(agent.name) || 'Alt ajan';
+  const metaSummary = formatSubagentMetaLine(agent.provider, agent.model, agent.effort);
   const stoppable = agent.detached !== true;
   const canCancel = isRunning && Boolean(onCancelSubagent) && stoppable && UUID_RE.test(agent.agentId);
 
-  const statusPill = isRunning
-    ? { label: 'Çalışıyor', cls: 'bg-sky-500/15 text-sky-300 border-sky-400/25' }
+  const statusInfo = isRunning
+    ? { label: 'Çalışıyor', dot: 'animate-pulse bg-foreground/75' }
     : isFailed
-      ? { label: 'Hata', cls: 'bg-rose-500/15 text-rose-300 border-rose-400/25' }
+      ? { label: 'Hata', dot: 'bg-rose-400/90' }
       : isInterrupted
-        ? { label: 'Durduruldu', cls: 'bg-white/[0.06] text-foreground-muted border-white/[0.1]' }
-        : { label: 'Tamamlandı', cls: 'bg-emerald-500/15 text-emerald-300 border-emerald-400/25' };
+        ? { label: 'Durduruldu', dot: 'bg-foreground-passive/60' }
+        : { label: 'Tamamlandı', dot: 'bg-emerald-500/80' };
 
   const handleStop = async () => {
     if (!canCancel || !onCancelSubagent || stopping) return;
@@ -937,16 +922,16 @@ export function SubagentExpandedModal({
     <div
       role="dialog"
       aria-modal="true"
-      aria-label={agent.name}
+      aria-label={displayName}
       onClick={onClose}
-      className="fixed inset-0 z-[120] flex items-center justify-center bg-black/75 p-5 backdrop-blur-md"
+      className="fixed inset-0 z-[120] flex items-center justify-center bg-black/60 p-5 backdrop-blur-sm"
     >
       <div
         onClick={(e) => e.stopPropagation()}
-        className="flex h-[min(86vh,820px)] w-[min(92vw,880px)] flex-col overflow-hidden rounded-3xl border border-white/[0.1] bg-[#09090d] shadow-[0_32px_90px_-12px_rgba(0,0,0,0.9)]"
+        className="flex h-[min(86vh,820px)] w-[min(92vw,880px)] flex-col overflow-hidden rounded-2xl border border-border bg-background shadow-2xl"
       >
         {/* Modal Üst Başlık */}
-        <header className="flex shrink-0 items-center justify-between gap-4 border-b border-white/[0.07] px-6 py-4">
+        <header className="flex shrink-0 items-center justify-between gap-4 border-b border-border/70 bg-background-1/60 px-6 py-4">
           <div className="flex min-w-0 items-center gap-3.5">
             <AgentAvatar
               provider={agent.provider}
@@ -956,29 +941,23 @@ export function SubagentExpandedModal({
             />
             <div className="min-w-0">
               <h2 className="truncate text-[15px] font-semibold tracking-[-0.01em] text-foreground">
-                {agent.name}
+                {displayName}
               </h2>
-              <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[11px] text-foreground-passive">
-                <span className={`rounded-full border px-2 py-0.5 text-[10.5px] font-medium ${statusPill.cls}`}>
-                  {statusPill.label}
+              <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[11.5px] text-foreground-muted">
+                <span className="inline-flex items-center gap-1.5 text-foreground-muted">
+                  <span className={`size-1.5 rounded-full ${statusInfo.dot}`} />
+                  <span>{statusInfo.label}</span>
                 </span>
-                <span>{providerLabel(agent.provider)}</span>
-                {agent.model && (
+                {metaSummary && (
                   <>
                     <span className="opacity-40">·</span>
-                    <span className="text-foreground-muted">{agent.model}</span>
-                  </>
-                )}
-                {effortLabel && (
-                  <>
-                    <span className="opacity-40">·</span>
-                    <span>{effortLabel} efor</span>
+                    <span>{metaSummary}</span>
                   </>
                 )}
                 {elapsed && (isRunning || elapsed !== '0s') && (
                   <>
                     <span className="opacity-40">·</span>
-                    <span className="font-mono tabular-nums">{elapsed}</span>
+                    <span className="font-mono tabular-nums text-foreground-passive">{elapsed}</span>
                   </>
                 )}
               </div>
@@ -987,13 +966,13 @@ export function SubagentExpandedModal({
 
           <div className="flex shrink-0 items-center gap-2">
             {agents.length > 1 && (
-              <div className="flex items-center gap-0.5 rounded-xl border border-white/[0.08] bg-white/[0.03] p-0.5">
+              <div className="flex items-center gap-0.5 rounded-lg border border-border bg-background-2/60 p-0.5">
                 <button
                   type="button"
                   disabled={selectedIndex <= 0}
                   onClick={() => onSelectIndex(selectedIndex - 1)}
                   title="Önceki alt ajan (←)"
-                  className="flex size-7 cursor-pointer items-center justify-center rounded-lg text-foreground-muted transition-colors hover:bg-white/[0.07] hover:text-foreground disabled:cursor-not-allowed disabled:opacity-30"
+                  className="flex size-7 cursor-pointer items-center justify-center rounded-md text-foreground-muted transition-colors hover:bg-background-2 hover:text-foreground disabled:cursor-not-allowed disabled:opacity-30"
                 >
                   <ChevronLeft className="size-4" />
                 </button>
@@ -1005,7 +984,7 @@ export function SubagentExpandedModal({
                   disabled={selectedIndex >= agents.length - 1}
                   onClick={() => onSelectIndex(selectedIndex + 1)}
                   title="Sonraki alt ajan (→)"
-                  className="flex size-7 cursor-pointer items-center justify-center rounded-lg text-foreground-muted transition-colors hover:bg-white/[0.07] hover:text-foreground disabled:cursor-not-allowed disabled:opacity-30"
+                  className="flex size-7 cursor-pointer items-center justify-center rounded-md text-foreground-muted transition-colors hover:bg-background-2 hover:text-foreground disabled:cursor-not-allowed disabled:opacity-30"
                 >
                   <ChevronRight className="size-4" />
                 </button>
@@ -1017,7 +996,7 @@ export function SubagentExpandedModal({
                 type="button"
                 onClick={() => void handleStop()}
                 disabled={stopping}
-                className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl bg-rose-500/15 px-3 py-1.5 text-xs font-medium text-rose-300 transition-colors hover:bg-rose-500/25 disabled:opacity-50"
+                className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-border bg-background-2/60 px-3 py-1.5 text-xs font-medium text-foreground-muted transition-colors hover:border-rose-500/30 hover:bg-rose-500/10 hover:text-rose-400 disabled:opacity-50"
               >
                 {stopping ? (
                   <Loader2 className="size-3.5 animate-spin" />
@@ -1033,7 +1012,7 @@ export function SubagentExpandedModal({
               onClick={onClose}
               title="Kapat (Esc)"
               aria-label="Kapat"
-              className="flex size-8 cursor-pointer items-center justify-center rounded-xl text-foreground-passive transition-colors hover:bg-white/[0.08] hover:text-foreground"
+              className="flex size-8 cursor-pointer items-center justify-center rounded-lg text-foreground-passive transition-colors hover:bg-background-2 hover:text-foreground"
             >
               <X className="size-4" />
             </button>
@@ -1043,12 +1022,12 @@ export function SubagentExpandedModal({
         {/* Modal Gövde — Ferah sohbet & okuma düzeni */}
         <div className="flex-1 overflow-y-auto px-7 py-6">
           <div className="mx-auto w-full max-w-[740px] space-y-6">
-            {/* Verilen Prompt Kartı */}
+            {/* Verilen Görev Kartı */}
             {taskText && (
-              <section className="rounded-2xl rounded-tr-md border border-white/[0.08] bg-white/[0.04] px-5 py-4">
-                <div className="mb-2.5 flex items-center justify-between gap-2">
-                  <span className="text-[11px] font-medium tracking-wide text-foreground-passive uppercase">
-                    Verilen prompt
+              <section className="rounded-xl border border-border/70 bg-background-1/60 px-5 py-4">
+                <div className="mb-2 flex items-center justify-between gap-2">
+                  <span className="text-[11px] font-medium text-foreground-passive">
+                    Verilen görev
                   </span>
                   {prompt && (
                     <button
@@ -1059,12 +1038,12 @@ export function SubagentExpandedModal({
                           window.setTimeout(() => setCopiedPrompt(false), 1500);
                         });
                       }}
-                      className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg px-2 py-1 text-[11px] text-foreground-passive transition-colors hover:bg-white/[0.07] hover:text-foreground"
+                      className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg px-2 py-1 text-[11px] text-foreground-passive transition-colors hover:bg-background-2 hover:text-foreground"
                     >
                       {copiedPrompt ? (
                         <>
-                          <Check className="size-3 text-emerald-400" />
-                          <span className="text-emerald-400">Kopyalandı</span>
+                          <Check className="size-3 text-emerald-500" />
+                          <span className="text-emerald-500">Kopyalandı</span>
                         </>
                       ) : (
                         <>
@@ -1075,7 +1054,7 @@ export function SubagentExpandedModal({
                     </button>
                   )}
                 </div>
-                <div className="text-[13.5px] leading-[1.68] break-words text-foreground/90 select-text [&_*:last-child]:mb-0 [&_code]:rounded-md [&_code]:bg-white/[0.08] [&_code]:px-1.5 [&_code]:py-0.5 [&_code]:text-[12px]">
+                <div className="text-[13.5px] leading-[1.68] break-words text-foreground/90 select-text [&_*:last-child]:mb-0 [&_code]:rounded-md [&_code]:bg-background-2 [&_code]:px-1.5 [&_code]:py-0.5 [&_code]:text-[12px]">
                   <Markdown
                     content={taskText}
                     variant="compact"
@@ -1086,26 +1065,20 @@ export function SubagentExpandedModal({
               </section>
             )}
 
-            {/* Çalışma Adımları — Ana ajan tarzında sade gruplanmış özet */}
-            <SubagentStepsSection activities={activities} />
+            {/* Çalışma Adımları — Canlı çalışırken otomatik açık */}
+            <SubagentStepsSection
+              key={agent.toolCallId || agent.agentId}
+              activities={activities}
+              defaultOpen={isRunning}
+            />
 
             {/* Alt Ajan Yanıtı */}
             <section className="space-y-3">
-              <div className="flex items-center justify-between gap-2 border-b border-white/[0.06] pb-2.5">
+              <div className="flex items-center justify-between gap-2 border-b border-border/60 pb-2.5">
                 <div className="flex items-center gap-2">
-                  <span
-                    className={`size-2 rounded-full ${
-                      isRunning
-                        ? 'animate-pulse bg-sky-400'
-                        : isFailed
-                          ? 'bg-rose-400'
-                          : isInterrupted
-                            ? 'bg-zinc-500'
-                            : 'bg-emerald-400'
-                    }`}
-                  />
-                  <span className="text-xs font-medium tracking-wide text-foreground-muted uppercase">
-                    {isFailed ? 'Hata detayı' : isRunning ? 'Canlı yanıt' : 'Alt ajan yanıtı'}
+                  <span className={`size-1.5 rounded-full ${statusInfo.dot}`} />
+                  <span className="text-xs font-medium text-foreground-muted">
+                    {isFailed ? 'Hata detayı' : isRunning ? 'Canlı yanıt' : 'Yanıt'}
                   </span>
                 </div>
                 {cleanedSummary && (
@@ -1117,12 +1090,12 @@ export function SubagentExpandedModal({
                         window.setTimeout(() => setCopiedResponse(false), 1500);
                       });
                     }}
-                    className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs text-foreground-muted transition-colors hover:bg-white/[0.07] hover:text-foreground"
+                    className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs text-foreground-muted transition-colors hover:bg-background-2 hover:text-foreground"
                   >
                     {copiedResponse ? (
                       <>
-                        <Check className="size-3.5 text-emerald-400" />
-                        <span className="text-emerald-400">Kopyalandı</span>
+                        <Check className="size-3.5 text-emerald-500" />
+                        <span className="text-emerald-500">Kopyalandı</span>
                       </>
                     ) : (
                       <>
@@ -1136,14 +1109,14 @@ export function SubagentExpandedModal({
 
               {isRunning && !cleanedSummary ? (
                 <div className="flex items-center gap-2.5 py-4 text-sm text-foreground-muted">
-                  <Loader2 className="size-4 animate-spin text-sky-400" />
+                  <Loader2 className="size-4 animate-spin text-foreground-muted" />
                   <span>Alt ajan yanıt hazırlıyor…</span>
                 </div>
               ) : cleanedSummary ? (
                 <div
                   className={`select-text ${
                     isFailed
-                      ? 'rounded-2xl border border-rose-500/25 bg-rose-500/[0.05] p-5 text-rose-100/95'
+                      ? 'rounded-xl border border-rose-500/25 bg-rose-500/[0.05] p-5 text-foreground/95'
                       : 'text-foreground/95'
                   }`}
                 >
@@ -1183,15 +1156,11 @@ export function AcpSubagentsTogglePill({
       type="button"
       onClick={onOpen}
       title={label}
-      className={`pointer-events-auto inline-flex cursor-pointer items-center gap-2 rounded-full border px-3 py-1 text-[11.5px] font-medium shadow-md backdrop-blur-md transition-all outline-none ${
-        runningCount > 0
-          ? 'border-sky-500/35 bg-background/90 text-foreground'
-          : 'border-border/70 bg-background/85 text-foreground-muted hover:text-foreground'
-      }`}
+      className="pointer-events-auto inline-flex cursor-pointer items-center gap-2 rounded-full border border-border/80 bg-background-1/90 px-3 py-1 text-[11.5px] font-medium text-foreground-muted shadow-xs backdrop-blur-md transition-colors hover:bg-background-2/80 hover:text-foreground outline-none"
     >
       <span
-        className={`size-2 rounded-full ${
-          runningCount > 0 ? 'animate-pulse bg-sky-400' : 'bg-emerald-400/80'
+        className={`size-1.5 rounded-full ${
+          runningCount > 0 ? 'animate-pulse bg-foreground/75' : 'bg-emerald-500/75'
         }`}
       />
       <span className="@max-[28rem]:hidden">{label}</span>
@@ -1294,7 +1263,7 @@ export function AcpSubagentsPanel({
         <div className="mt-2.5 flex min-h-0 w-full flex-1 flex-col overflow-hidden rounded-xl border border-border bg-background-1">
           <div className="flex shrink-0 items-center justify-between border-b border-border/70 px-3 py-2">
             <span className="flex items-center gap-2 text-[11px] font-medium text-foreground-muted">
-              <span className="size-1.5 rounded-full bg-sky-400" />
+              <span className="size-1.5 animate-pulse rounded-full bg-foreground/70" />
               <span>Çalışan alt ajanlar</span>
             </span>
             <span className="font-mono text-[11px] tabular-nums text-foreground-passive">
@@ -1334,11 +1303,11 @@ export function AcpSubagentsPanel({
       <aside
         className={
           embedded
-            ? 'relative mt-2.5 flex min-h-0 w-full flex-1 flex-col overflow-hidden rounded-2xl border border-white/[0.08] bg-[#0b0b0f]'
-            : 'relative flex h-full w-[340px] max-w-[45%] shrink-0 flex-col border-l border-border/60 bg-(--em-surface)'
+            ? 'relative mt-2.5 flex min-h-0 w-full flex-1 flex-col overflow-hidden rounded-xl border border-border bg-background-1'
+            : 'relative flex h-full w-[340px] max-w-[45%] shrink-0 flex-col border-l border-border/70 bg-(--em-surface)'
         }
       >
-        <header className="flex shrink-0 items-center justify-between border-b border-white/[0.07] px-3.5 py-2.5">
+        <header className="flex shrink-0 items-center justify-between border-b border-border/70 px-3.5 py-2.5">
           <div className="flex min-w-0 flex-col">
             <div className="flex items-center gap-2">
               <Layers className="size-3.5 text-foreground-passive" />
@@ -1359,7 +1328,7 @@ export function AcpSubagentsPanel({
               onClick={onClose}
               title="Kapat"
               aria-label="Kapat"
-              className="flex size-6 cursor-pointer items-center justify-center rounded-lg text-foreground-passive transition-colors hover:bg-white/[0.07] hover:text-foreground"
+              className="flex size-6 cursor-pointer items-center justify-center rounded-lg text-foreground-passive transition-colors hover:bg-background-2 hover:text-foreground"
             >
               {embedded ? <X className="size-3.5" /> : <PanelRightClose className="size-3.5" />}
             </button>
@@ -1373,6 +1342,8 @@ export function AcpSubagentsPanel({
             const isFailed = agent.status === 'failed' && !agent.interrupted;
             const elapsed = formatElapsed(agent.startedAt, agent.completedAt, isRunning, now);
             const showElapsed = elapsed !== null && (isRunning || elapsed !== '0s');
+            const displayName = formatCleanSubagentName(agent.name) || 'Alt ajan';
+            const metaLine = formatSubagentMetaLine(agent.provider, agent.model, agent.effort);
 
             return (
               <div
@@ -1387,7 +1358,7 @@ export function AcpSubagentsPanel({
                     setSelectedKey(key);
                   }
                 }}
-                className="group/item flex w-full cursor-pointer items-center justify-between gap-2 rounded-xl px-2.5 py-2 text-left transition-colors hover:bg-white/[0.05] outline-none"
+                className="group/item flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left transition-colors hover:bg-background-2/60 outline-none"
               >
                 <div className="flex min-w-0 items-center gap-2.5">
                   <AgentAvatar
@@ -1400,15 +1371,18 @@ export function AcpSubagentsPanel({
                     <span
                       className={`truncate text-[12px] font-medium ${
                         isFailed
-                          ? 'text-rose-300'
+                          ? 'text-rose-400/90'
                           : 'text-foreground/90 group-hover/item:text-foreground'
                       }`}
+                      title={displayName}
                     >
-                      {agent.name}
+                      {displayName}
                     </span>
-                    <span className="truncate text-[10.5px] text-foreground-passive">
-                      {agent.model || providerLabel(agent.provider)}
-                    </span>
+                    {metaLine && (
+                      <span className="truncate text-[10.5px] text-foreground-passive">
+                        {metaLine}
+                      </span>
+                    )}
                   </div>
                 </div>
 
@@ -1421,7 +1395,7 @@ export function AcpSubagentsPanel({
                     }}
                     title="Büyük pencerede aç"
                     aria-label="Büyük pencerede aç"
-                    className="flex size-5 cursor-pointer items-center justify-center rounded-md text-foreground-passive opacity-0 transition-all group-hover/item:opacity-100 hover:bg-white/[0.09] hover:text-foreground focus:opacity-100"
+                    className="flex size-5 cursor-pointer items-center justify-center rounded-md text-foreground-passive opacity-0 transition-all group-hover/item:opacity-100 hover:bg-background-2 hover:text-foreground focus:opacity-100"
                   >
                     <Maximize2 className="size-3" />
                   </button>
@@ -1436,7 +1410,7 @@ export function AcpSubagentsPanel({
             <button
               type="button"
               onClick={() => setShowAllFinished(true)}
-              className="mt-1 flex w-full cursor-pointer items-center justify-center rounded-xl py-1.5 text-[11px] font-medium text-foreground-passive transition-colors hover:bg-white/[0.04] hover:text-foreground"
+              className="mt-1 flex w-full cursor-pointer items-center justify-center rounded-lg py-1.5 text-[11px] font-medium text-foreground-passive transition-colors hover:bg-background-2/60 hover:text-foreground"
             >
               +{hiddenCount} alt ajan daha göster
             </button>
@@ -1444,7 +1418,7 @@ export function AcpSubagentsPanel({
             <button
               type="button"
               onClick={() => setShowAllFinished(false)}
-              className="mt-1 flex w-full cursor-pointer items-center justify-center rounded-xl py-1.5 text-[11px] font-medium text-foreground-passive transition-colors hover:bg-white/[0.04] hover:text-foreground"
+              className="mt-1 flex w-full cursor-pointer items-center justify-center rounded-lg py-1.5 text-[11px] font-medium text-foreground-passive transition-colors hover:bg-background-2/60 hover:text-foreground"
             >
               Daha az göster
             </button>

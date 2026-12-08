@@ -31,7 +31,8 @@ export const defaultRoutingPolicy: RoutingPolicy = (notification, context) => {
   return {
     system: context.settings.osNotifications && !context.appFocused,
     sound:
-      notification.sound !== null &&
+      notification.kind === 'agent-complete' &&
+      notification.sound === 'task_complete' &&
       context.settings.sound &&
       (context.settings.soundFocusMode === 'always' || !context.appFocused),
   };

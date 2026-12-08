@@ -36,7 +36,7 @@ export function agentNotificationInputFromEvent(
 export function notificationMapping(event: AgentEvent): {
   kind: 'agent-attention' | 'agent-complete';
   body: string;
-  sound: 'needs_attention' | 'task_complete';
+  sound: 'task_complete' | null;
 } | null {
   if (event.type === 'stop') {
     return {
@@ -50,7 +50,7 @@ export function notificationMapping(event: AgentEvent): {
     return {
       kind: 'agent-attention',
       body: 'Your agent is waiting for input',
-      sound: 'needs_attention',
+      sound: null,
     };
   }
 

@@ -3328,6 +3328,38 @@ export const AcpChatPanel = observer(function AcpChatPanel() {
     const fileCommands = store
       ? createTranscriptFileCommands({ projectId: store.projectId, taskId: store.taskId })
       : null;
+    const formatCompactSubagentMeta = (
+      provider?: string | null,
+      rawModel?: string | null,
+      rawEffort?: string | null
+    ): string | undefined => {
+      const trimmedModel = rawModel?.trim();
+      const slugEffort = trimmedModel?.match(/-(low|medium|high|xhigh|max|ultra)$/i)?.[1];
+      const modelLabel = trimmedModel ? formatModelLabel(trimmedModel) : null;
+      const resolvedEffort = rawEffort?.trim() || slugEffort;
+      const effortLabel = resolvedEffort ? formatEffortLabel(resolvedEffort) : null;
+
+      if (modelLabel) {
+        if (effortLabel) {
+          const lowerModel = modelLabel.toLocaleLowerCase('tr-TR');
+          const lowerEffort = effortLabel.toLocaleLowerCase('tr-TR');
+          const lowerRaw = resolvedEffort?.toLocaleLowerCase('tr-TR');
+          if (
+            lowerModel.endsWith(`(${lowerEffort})`) ||
+            (lowerRaw && lowerModel.endsWith(`(${lowerRaw})`))
+          ) {
+            return modelLabel;
+          }
+          return `${modelLabel} (${effortLabel})`;
+        }
+        return modelLabel;
+      }
+
+      const providerText = provider ? formatSubagentProviderLabel(provider) : null;
+      if (providerText && effortLabel) return `${providerText} (${effortLabel})`;
+      return providerText ?? effortLabel ?? undefined;
+    };
+
     const subagentCommands: Pick<
       ChatCommands,
       'onOpenSubagent' | 'resolveSubagentPhase' | 'resolveSubagentMeta'
@@ -3348,12 +3380,11 @@ export const AcpChatPanel = observer(function AcpChatPanel() {
         if (arg.source === 'orchestra-worker') {
           const worker = orchestraLinks.workerFor(arg.toolCallId);
           if (!worker) return undefined;
-          const parts = [
-            worker.providerId ? formatSubagentProviderLabel(worker.providerId) : null,
-            worker.model ? formatModelLabel(worker.model) : null,
-            worker.effort ? formatEffortLabel(worker.effort) : null,
-          ].filter(Boolean);
-          return parts.length > 0 ? parts.join(' · ') : undefined;
+          return formatCompactSubagentMeta(
+            worker.providerId,
+            worker.modelName?.trim() || worker.model,
+            worker.effort
+          );
         }
         const matched = liveSubagents.find(
           (candidate) =>
@@ -3361,29 +3392,13 @@ export const AcpChatPanel = observer(function AcpChatPanel() {
             (candidate.agentId && candidate.agentId === arg.toolCallId)
         );
         const effProvider = matched?.provider ?? providerId;
-        const rawModel = matched?.model ?? activeParentModel;
-        const slugEffortMatch = rawModel?.match(/-(low|medium|high|xhigh|max|ultra)$/i);
-        const effEffort = matched?.effort ?? activeParentEffort ?? slugEffortMatch?.[1];
-        const cleanModel =
-          rawModel && slugEffortMatch
-            ? rawModel
-                .replace(/-(low|medium|high|xhigh|max|ultra)$/i, '')
-                .split('-')
-                .map((part) =>
-                  /^gpt$/i.test(part)
-                    ? 'GPT'
-                    : /^\d+(\.\d+)?$/.test(part)
-                      ? part
-                      : part.charAt(0).toUpperCase() + part.slice(1)
-                )
-                .join(' ')
-            : rawModel;
-        const parts = [
-          effProvider ? formatSubagentProviderLabel(effProvider) : null,
-          cleanModel ? formatModelLabel(cleanModel) : null,
-          effEffort ? formatEffortLabel(effEffort) : null,
-        ].filter(Boolean);
-        return parts.length > 0 ? parts.join(' · ') : undefined;
+        const parentModelName =
+          activeParentModel && store?.modelOptions?.[activeParentModel]?.name
+            ? store.modelOptions[activeParentModel].name
+            : activeParentModel;
+        const rawModel = matched?.model ?? parentModelName;
+        const effEffort = matched?.effort ?? activeParentEffort;
+        return formatCompactSubagentMeta(effProvider, rawModel, effEffort);
       },
     };
     const artifactResolver = store

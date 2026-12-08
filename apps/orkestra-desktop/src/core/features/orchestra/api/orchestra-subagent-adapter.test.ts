@@ -41,6 +41,52 @@ describe('orchestra-subagent-adapter', () => {
     ).toBe('Yazman · Öğrenilen dersler');
   });
 
+  it('strips verbose provider, model and difficulty metadata prefixes while keeping clean task titles', () => {
+    expect(
+      formatOrchestraWorkerDisplayName(
+        {
+          title: 'Görev',
+          description: null,
+          teamRole: 'worker',
+        },
+        'Antigravity · Gemini 4 Neon (Yüksek) · hard — 24 saatlik konuşma geçmişi'
+      )
+    ).toBe('24 saatlik konuşma geçmişi');
+
+    expect(
+      formatOrchestraWorkerDisplayName(
+        {
+          title: 'Görev',
+          description: null,
+          teamRole: 'verifier',
+        },
+        'Codex · GPT-6.2 Sol · standard — Birim test kanıtlarını doğrula'
+      )
+    ).toBe('Müfettiş · Birim test kanıtlarını doğrula');
+
+    expect(
+      formatOrchestraWorkerDisplayName(
+        {
+          title: 'Görev',
+          description: null,
+          teamRole: 'scribe',
+        },
+        'Claude · Sonnet 5.5 · kritik – Oturum notlarını özetle'
+      )
+    ).toBe('Yazman · Oturum notlarını özetle');
+
+    expect(
+      formatOrchestraWorkerDisplayName(
+        {
+          title: 'Görev',
+          description: null,
+          teamRole: 'worker',
+        },
+        'Codex — testler'
+      )
+    ).toBe('Codex — testler');
+  });
+
   it('maps a live orchestra worker with transcript turns into a standard AgentState', () => {
     const worker: OrchestraWorkerSummary = {
       workerId: '22222222-3333-4444-8555-666666666666',

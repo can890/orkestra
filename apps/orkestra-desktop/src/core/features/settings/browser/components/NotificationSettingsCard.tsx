@@ -121,7 +121,7 @@ const NotificationSettingsCard: React.FC = () => {
           <SeparatedList gap="0.75rem" direction="column">
             <SettingRow
               title="Sound"
-              description="Play audio cues for agent events."
+              description="Play a sound only when a task completes."
               control={
                 <>
                   <ResetToDefaultButton

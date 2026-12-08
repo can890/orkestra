@@ -20,6 +20,10 @@ import { getTaskComposition } from '@core/features/workbench/api/browser/task-co
 import { cn } from '@core/primitives/styling/browser/cn';
 import { getAcpChatResourceManager } from './acp-chat-resource-manager';
 import type { AcpChatStore } from './acp-chat-store';
+import {
+  formatCleanSubagentName,
+  formatSubagentMetaLine,
+} from './acp-subagents-panel';
 import { AgentFlowDiagram } from './agent-flow-diagram';
 import {
   formatOrchestraWorkerDisplayName,
@@ -221,7 +225,13 @@ export function useOrchestraWorkerLinks(store: AcpChatStore | null): OrchestraWo
       const worker = links.get(spawn.toolCallId);
       if (!worker) continue;
       const difficulty = worker.difficulty ? DIFFICULTY_LABEL[worker.difficulty] : undefined;
-      const detail = [worker.agentName, worker.modelName, difficulty].filter(Boolean).join(' · ');
+      const detail =
+        formatSubagentMetaLine(
+          worker.providerId,
+          worker.modelName?.trim() || worker.model,
+          worker.effort
+        ) ||
+        [worker.agentName, difficulty].filter(Boolean).join(' · ');
       const phase = toolPhases[spawn.toolCallId];
       graphWorkers.set(spawn.toolCallId, {
         label: formatOrchestraWorkerDisplayName(worker, spawn.inputSummary),
@@ -299,7 +309,7 @@ function FeedMessage({ entry }: { entry: Extract<SubagentFeedEntry, { kind: 'mes
       {long ? (
         <button
           type="button"
-          className="mt-1 text-[11px] text-foreground-info hover:underline"
+          className="mt-1 cursor-pointer text-[11px] text-foreground-muted transition-colors hover:text-foreground hover:underline"
           onClick={() => setExpanded((value) => !value)}
         >
           {expanded ? 'Daha az göster' : 'Devamını göster'}
@@ -595,8 +605,17 @@ export const SubagentSidePanel = observer(function SubagentSidePanel({
   }, [isWorker, store, target]);
 
   const phase = !target ? undefined : isWorker ? links.phaseFor(target.toolCallId) : nativePhase;
+  const displayName = target
+    ? formatCleanSubagentName(target.name) || (isWorker ? 'Orkestra işçisi' : 'Alt ajan')
+    : '';
   const subtitle = isWorker
-    ? [worker?.agentName, worker?.modelName].filter(Boolean).join(' · ') || 'Orkestra işçisi'
+    ? formatSubagentMetaLine(
+        worker?.providerId,
+        worker?.modelName?.trim() || worker?.model,
+        worker?.effort
+      ) ||
+      worker?.agentName ||
+      'Orkestra işçisi'
     : 'Alt ajan';
   const showFeed = view === 'feed' && target !== null;
 
@@ -663,8 +682,8 @@ export const SubagentSidePanel = observer(function SubagentSidePanel({
               <PhaseIcon phase={phase} />
             </span>
             <div className="min-w-0 flex-1">
-              <div className="truncate text-sm text-foreground" title={target.name}>
-                {target.name || (isWorker ? 'Orkestra işçisi' : 'Alt ajan')}
+              <div className="truncate text-sm text-foreground" title={displayName}>
+                {displayName}
               </div>
               <div className="truncate text-xs text-foreground-muted">
                 {subtitle}
@@ -722,23 +741,26 @@ export function SubagentRunningChip({
   if (!first) return null;
   const label =
     running.length === 1 ? '1 alt ajan çalışıyor' : `${running.length} alt ajan çalışıyor`;
+  const tooltip = running
+    .map((target) => formatCleanSubagentName(target.name) || target.name)
+    .join('\n');
   return (
     <button
       type="button"
       data-testid="subagent-running-chip"
       className={
         compact
-          ? 'pointer-events-auto flex w-full min-w-0 cursor-pointer items-center justify-between gap-2 rounded-xl border border-border bg-(--em-surface) px-2.5 py-1.5 text-xs text-foreground-muted transition-colors hover:text-foreground'
-          : 'pointer-events-auto inline-flex max-w-full cursor-pointer items-center gap-1.5 rounded-full border border-border bg-(--em-surface) px-2.5 py-1 text-xs text-foreground-muted shadow-sm transition-colors hover:text-foreground'
+          ? 'group pointer-events-auto flex w-full min-w-0 cursor-pointer items-center justify-between gap-2 rounded-xl border border-border bg-background-1 px-2.5 py-1.5 text-xs text-foreground-muted transition-colors hover:bg-background-2/60 hover:text-foreground'
+          : 'group pointer-events-auto inline-flex max-w-full cursor-pointer items-center gap-1.5 rounded-full border border-border bg-background-1 px-2.5 py-1 text-xs text-foreground-muted shadow-xs transition-colors hover:bg-background-2/60 hover:text-foreground'
       }
       onClick={() => onOpen(first)}
-      title={running.map((target) => target.name).join('\n')}
+      title={tooltip}
     >
       <span className="flex min-w-0 items-center gap-1.5">
-        <Loader2 className="size-3 shrink-0 animate-spin" />
+        <Loader2 className="size-3 shrink-0 animate-spin text-foreground-muted" />
         <span className="truncate">{label}</span>
       </span>
-      <span className="flex shrink-0 items-center text-foreground-info">
+      <span className="flex shrink-0 items-center gap-0.5 text-foreground-passive transition-colors group-hover:text-foreground">
         İzle
         <ChevronRight className="size-3" />
       </span>

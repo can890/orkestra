@@ -124,7 +124,7 @@ export function publishWorkflowQuestion(
     dedupeKey: `workflow-question:${run.id}:${entry.name}`,
     title: `Workflow needs you: ${run.title ?? run.workflow}`,
     body: `${entry.question?.title ?? entry.name} — answer it on the Workflows page.`,
-    sound: 'needs_attention',
+    sound: null,
     target: { kind: 'none' },
     source: { kind: 'app' },
   });
