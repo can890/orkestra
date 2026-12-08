@@ -172,7 +172,10 @@ export function DictationButton({
         if (!disabled || state.kind === 'recording') toggle();
         return;
       }
-      if (event.key === 'Escape' && (state.kind === 'recording' || state.kind === 'requesting')) {
+      if (
+        event.key === 'Escape' &&
+        (state.kind === 'recording' || state.kind === 'requesting' || state.kind === 'transcribing')
+      ) {
         event.preventDefault();
         event.stopPropagation();
         cancel();

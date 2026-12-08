@@ -1429,12 +1429,12 @@ const ComposerForStore = observer(function ComposerForStore({
 
   const attachDroppedFiles = useCallback(
     async (files: File[]) => {
-      if (!store.liveActionsEnabled || files.length === 0) return;
+      if (disabledReason || files.length === 0) return;
       const images = files.filter(shouldUseAcpImageAttachment);
       await Promise.all([addImageFiles(images), addFileMentions(files)]);
       editorApiRef.current?.focus();
     },
-    [store, addImageFiles, addFileMentions]
+    [disabledReason, addImageFiles, addFileMentions]
   );
 
   useEffect(() => {
@@ -1502,10 +1502,13 @@ const ComposerForStore = observer(function ComposerForStore({
     void (async () => {
       try {
         const hostClient = await getHostClient();
-        const picked = await hostClient.openSelectFilesDialog({
-          title: 'Dosya seç',
-          message: 'Sohbete eklemek istediğiniz dosyaları seçin',
-        });
+        const picked = await hostClient.openSelectFilesDialog(
+          {
+            title: 'Dosya seç',
+            message: 'Sohbete eklemek istediğiniz dosyaları seçin',
+          },
+          { timeoutMs: 0 }
+        );
         if (picked.canceled || picked.files.length === 0) return;
 
         const imageFiles: File[] = [];
@@ -2726,7 +2729,7 @@ const ComposerForStore = observer(function ComposerForStore({
             queryCommands={querySlashItems}
             attachments={attachments}
             onAttachmentsChange={handleAttachmentsChange}
-            onAttach={store.liveActionsEnabled ? handleAttach : undefined}
+            onAttach={!disabledReason ? handleAttach : undefined}
             inputAccessory={
               <div className="flex items-center gap-0.5">
                 <SpokenSummaryQuickButton source={store} disabled={Boolean(disabledReason)} />

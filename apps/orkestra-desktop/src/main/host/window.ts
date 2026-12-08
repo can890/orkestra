@@ -91,6 +91,7 @@ export function createMainWindow(): BrowserWindow {
   // Mikrofon ve pano izinlerini yalnızca ana pencere renderer kaynağına sınırla; webview sekmelerine açma.
   const allowedRendererPermissions = new Set([
     'media',
+    'audioCapture',
     'mediaKeySystem',
     'clipboard-read',
     'clipboard-sanitized-write',
@@ -118,6 +119,16 @@ export function createMainWindow(): BrowserWindow {
         webContents === hostWebContents &&
           allowedRendererPermissions.has(permission) &&
           isRendererOrigin(requestingUrl)
+      );
+    }
+  );
+  hostWebContents.session.setPermissionCheckHandler(
+    (webContents, permission, requestingOrigin) => {
+      const origin = requestingOrigin || webContents?.getURL() || '';
+      return (
+        webContents === hostWebContents &&
+        allowedRendererPermissions.has(permission) &&
+        isRendererOrigin(origin)
       );
     }
   );

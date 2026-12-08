@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process';
 import { existsSync, statSync } from 'node:fs';
 import { dirname, basename } from 'node:path';
-import { dialog, type BrowserWindow, type OpenDialogOptions, type OpenDialogReturnValue, type SaveDialogOptions, type SaveDialogReturnValue } from 'electron';
+import { BrowserWindow, dialog, type OpenDialogOptions, type OpenDialogReturnValue, type SaveDialogOptions, type SaveDialogReturnValue } from 'electron';
 import { getMainWindow } from '@main/host/window';
 import { log } from '@main/lib/logger';
 
@@ -9,9 +9,11 @@ import { log } from '@main/lib/logger';
  * macOS'ta çalışan `.app` paketi diskte yer değiştirdiğinde veya silindiğinde
  * `com.apple.appkit.xpc.openAndSavePanelService` imza doğrulamasından (SecCode 100002)
  * geçemez ve `dialog.showOpenDialog` birkaç milisaniye içinde sessizce `canceled: true` döner.
- * Bu eşik, gerçek bir insanın paneli görüp iptal etmesi için imkânsız olacak kadar kısadır.
+ * Ayrıca bundle değişmemiş olsa bile XPC servisi yeniden başlarken veya pencere sheet kilidindeyken
+ * panel <300 ms içinde kullanıcıya hiç görünmeden `canceled: true` dönebilir.
  */
 export const MAC_INSTANT_CANCEL_FALLBACK_MS = 500;
+export const MAC_HEALTHY_INSTANT_CANCEL_MS = 300;
 const OSASCRIPT_BIN = '/usr/bin/osascript';
 const OSASCRIPT_MAX_BUFFER = 4 * 1024 * 1024;
 
@@ -224,6 +226,20 @@ function defaultShowSaveDialog(
   return win ? dialog.showSaveDialog(win, options) : dialog.showSaveDialog(options);
 }
 
+function defaultGetWindow(): BrowserWindow | null {
+  try {
+    const focused = typeof BrowserWindow?.getFocusedWindow === 'function'
+      ? BrowserWindow.getFocusedWindow()
+      : null;
+    if (focused && (typeof focused.isDestroyed !== 'function' || !focused.isDestroyed())) {
+      return focused;
+    }
+  } catch {
+    // Test veya başlangıç anında odak penceresi okunamazsa ana pencereye düş.
+  }
+  return getMainWindow();
+}
+
 function resolveLiveWindow(getWindow: () => BrowserWindow | null): BrowserWindow | undefined {
   const win = getWindow();
   if (!win) return undefined;
@@ -231,96 +247,145 @@ function resolveLiveWindow(getWindow: () => BrowserWindow | null): BrowserWindow
   return win;
 }
 
+let dialogSerialQueue: Promise<unknown> = Promise.resolve();
+
+function runSerializedDialog<T>(task: () => Promise<T>): Promise<T> {
+  const next = dialogSerialQueue.then(task, task);
+  dialogSerialQueue = next.then(
+    () => undefined,
+    () => undefined
+  );
+  return next;
+}
+
 export async function showResilientOpenDialog(
   options: OpenDialogOptions,
   deps: NativeDialogDeps = {}
 ): Promise<OpenDialogReturnValue> {
-  const platform = deps.platform ?? process.platform;
-  const getWindow = deps.getWindow ?? getMainWindow;
-  const showOpen = deps.showOpenDialog ?? defaultShowOpenDialog;
-  const now = deps.now ?? Date.now;
-  const isReplaced = deps.isBundleReplaced ?? (() => isMacBundleReplacedOnDisk());
-  const runFallback = deps.runMacOpenFallback ?? runMacOsascriptOpenDialog;
+  return runSerializedDialog(async () => {
+    const platform = deps.platform ?? process.platform;
+    const getWindow = deps.getWindow ?? defaultGetWindow;
+    const showOpen = deps.showOpenDialog ?? defaultShowOpenDialog;
+    const now = deps.now ?? Date.now;
+    const isReplaced = deps.isBundleReplaced ?? (() => isMacBundleReplacedOnDisk());
+    const runFallback = deps.runMacOpenFallback ?? runMacOsascriptOpenDialog;
 
-  const win = resolveLiveWindow(getWindow);
-  const startedAt = now();
-  let electronResult: OpenDialogReturnValue | null = null;
-  let electronError: unknown = null;
+    const win = resolveLiveWindow(getWindow);
+    const bundleReplaced = platform === 'darwin' && isReplaced();
+    const cancelThresholdMs = bundleReplaced
+      ? MAC_INSTANT_CANCEL_FALLBACK_MS
+      : MAC_HEALTHY_INSTANT_CANCEL_MS;
 
-  try {
-    electronResult = await showOpen(win, options);
-  } catch (error) {
-    electronError = error;
-  }
+    const tryElectron = async (targetWin: BrowserWindow | undefined) => {
+      const startedAt = now();
+      try {
+        const result = await showOpen(targetWin, options);
+        return { result, error: null as unknown, elapsedMs: now() - startedAt };
+      } catch (error) {
+        return { result: null as OpenDialogReturnValue | null, error, elapsedMs: now() - startedAt };
+      }
+    };
 
-  const elapsedMs = now() - startedAt;
-  const bundleReplaced = platform === 'darwin' && isReplaced();
-  const instantSilentFailure =
-    platform === 'darwin' &&
-    bundleReplaced &&
-    electronResult !== null &&
-    electronResult.canceled &&
-    electronResult.filePaths.length === 0 &&
-    elapsedMs < MAC_INSTANT_CANCEL_FALLBACK_MS;
+    let attempt = await tryElectron(win);
+    let instantSilentFailure =
+      platform === 'darwin' &&
+      attempt.result !== null &&
+      attempt.result.canceled &&
+      attempt.result.filePaths.length === 0 &&
+      attempt.elapsedMs < cancelThresholdMs;
 
-  if (platform === 'darwin' && (electronError !== null || instantSilentFailure)) {
-    log.warn('Electron open dialog failed on macOS; falling back to osascript picker', {
-      bundleReplaced,
-      elapsedMs,
-      error: electronError instanceof Error ? electronError.message : electronError ?? undefined,
-    });
-    return await runFallback(options);
-  }
+    // macOS'ta pencereye bağlı sheet bazen XPC/odak çakışmasıyla anında iptal döner;
+    // önce penceresiz bağımsız NSOpenPanel olarak bir kez daha dene.
+    if (platform === 'darwin' && win && !bundleReplaced && (attempt.error !== null || instantSilentFailure)) {
+      log.warn('Electron sheet open dialog failed on macOS; retrying detached dialog', {
+        elapsedMs: attempt.elapsedMs,
+        error: attempt.error instanceof Error ? attempt.error.message : attempt.error ?? undefined,
+      });
+      attempt = await tryElectron(undefined);
+      instantSilentFailure =
+        attempt.result !== null &&
+        attempt.result.canceled &&
+        attempt.result.filePaths.length === 0 &&
+        attempt.elapsedMs < cancelThresholdMs;
+    }
 
-  if (electronError !== null) {
-    throw electronError;
-  }
-  return electronResult!;
+    if (platform === 'darwin' && (attempt.error !== null || instantSilentFailure)) {
+      log.warn('Electron open dialog failed on macOS; falling back to osascript picker', {
+        bundleReplaced,
+        elapsedMs: attempt.elapsedMs,
+        error: attempt.error instanceof Error ? attempt.error.message : attempt.error ?? undefined,
+      });
+      return await runFallback(options);
+    }
+
+    if (attempt.error !== null) {
+      throw attempt.error;
+    }
+    return attempt.result!;
+  });
 }
 
 export async function showResilientSaveDialog(
   options: SaveDialogOptions,
   deps: NativeDialogDeps = {}
 ): Promise<SaveDialogReturnValue> {
-  const platform = deps.platform ?? process.platform;
-  const getWindow = deps.getWindow ?? getMainWindow;
-  const showSave = deps.showSaveDialog ?? defaultShowSaveDialog;
-  const now = deps.now ?? Date.now;
-  const isReplaced = deps.isBundleReplaced ?? (() => isMacBundleReplacedOnDisk());
-  const runFallback = deps.runMacSaveFallback ?? runMacOsascriptSaveDialog;
+  return runSerializedDialog(async () => {
+    const platform = deps.platform ?? process.platform;
+    const getWindow = deps.getWindow ?? defaultGetWindow;
+    const showSave = deps.showSaveDialog ?? defaultShowSaveDialog;
+    const now = deps.now ?? Date.now;
+    const isReplaced = deps.isBundleReplaced ?? (() => isMacBundleReplacedOnDisk());
+    const runFallback = deps.runMacSaveFallback ?? runMacOsascriptSaveDialog;
 
-  const win = resolveLiveWindow(getWindow);
-  const startedAt = now();
-  let electronResult: SaveDialogReturnValue | null = null;
-  let electronError: unknown = null;
+    const win = resolveLiveWindow(getWindow);
+    const bundleReplaced = platform === 'darwin' && isReplaced();
+    const cancelThresholdMs = bundleReplaced
+      ? MAC_INSTANT_CANCEL_FALLBACK_MS
+      : MAC_HEALTHY_INSTANT_CANCEL_MS;
 
-  try {
-    electronResult = await showSave(win, options);
-  } catch (error) {
-    electronError = error;
-  }
+    const tryElectron = async (targetWin: BrowserWindow | undefined) => {
+      const startedAt = now();
+      try {
+        const result = await showSave(targetWin, options);
+        return { result, error: null as unknown, elapsedMs: now() - startedAt };
+      } catch (error) {
+        return { result: null as SaveDialogReturnValue | null, error, elapsedMs: now() - startedAt };
+      }
+    };
 
-  const elapsedMs = now() - startedAt;
-  const bundleReplaced = platform === 'darwin' && isReplaced();
-  const instantSilentFailure =
-    platform === 'darwin' &&
-    bundleReplaced &&
-    electronResult !== null &&
-    electronResult.canceled &&
-    !electronResult.filePath &&
-    elapsedMs < MAC_INSTANT_CANCEL_FALLBACK_MS;
+    let attempt = await tryElectron(win);
+    let instantSilentFailure =
+      platform === 'darwin' &&
+      attempt.result !== null &&
+      attempt.result.canceled &&
+      !attempt.result.filePath &&
+      attempt.elapsedMs < cancelThresholdMs;
 
-  if (platform === 'darwin' && (electronError !== null || instantSilentFailure)) {
-    log.warn('Electron save dialog failed on macOS; falling back to osascript picker', {
-      bundleReplaced,
-      elapsedMs,
-      error: electronError instanceof Error ? electronError.message : electronError ?? undefined,
-    });
-    return await runFallback(options);
-  }
+    if (platform === 'darwin' && win && !bundleReplaced && (attempt.error !== null || instantSilentFailure)) {
+      log.warn('Electron sheet save dialog failed on macOS; retrying detached dialog', {
+        elapsedMs: attempt.elapsedMs,
+        error: attempt.error instanceof Error ? attempt.error.message : attempt.error ?? undefined,
+      });
+      attempt = await tryElectron(undefined);
+      instantSilentFailure =
+        attempt.result !== null &&
+        attempt.result.canceled &&
+        !attempt.result.filePath &&
+        attempt.elapsedMs < cancelThresholdMs;
+    }
 
-  if (electronError !== null) {
-    throw electronError;
-  }
-  return electronResult!;
+    if (platform === 'darwin' && (attempt.error !== null || instantSilentFailure)) {
+      log.warn('Electron save dialog failed on macOS; falling back to osascript picker', {
+        bundleReplaced,
+        elapsedMs: attempt.elapsedMs,
+        error: attempt.error instanceof Error ? attempt.error.message : attempt.error ?? undefined,
+      });
+      return await runFallback(options);
+    }
+
+    if (attempt.error !== null) {
+      throw attempt.error;
+    }
+    return attempt.result!;
+  });
 }

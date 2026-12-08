@@ -326,7 +326,11 @@ export class StreamingSttRunner implements StreamingSttPort {
       this.worker &&
       this.worker.pythonPath === pythonPath &&
       this.worker.modelDir === modelDir &&
-      !this.worker.proc.killed
+      !this.worker.proc.killed &&
+      this.worker.proc.exitCode === null &&
+      this.worker.proc.signalCode === null &&
+      !this.worker.proc.stdin.destroyed &&
+      this.worker.proc.stdin.writable
     ) {
       return this.worker.proc;
     }
@@ -445,6 +449,8 @@ export class StreamingSttRunner implements StreamingSttPort {
         return await new Promise<WorkerResponse>((resolve, reject) => {
           const timer = setTimeout(() => {
             this.pending.delete(reqId);
+            // Takılı kalan Python işçisini öldür ki sonraki dikte isteği taze süreçle başlasın.
+            this.dispose();
             reject(new Error('Anlık dikte isteği zaman aşımına uğradı.'));
           }, timeoutMs);
 
@@ -514,8 +520,10 @@ export class StreamingSttRunner implements StreamingSttPort {
     const ready = await this.requireReadyStatus();
     if (!ready.success) return ready;
 
-    const sessionId = randomUUID();
-    try {
+    const tryStart = async (): Promise<
+      Result<{ sessionId: string; sampleRate: number }, VoiceError>
+    > => {
+      const sessionId = randomUUID();
       const response = await this.sendWorkerCommand(
         ready.data.pythonPath,
         ready.data.modelDir,
@@ -533,10 +541,27 @@ export class StreamingSttRunner implements StreamingSttPort {
         sessionId: response.sessionId || sessionId,
         sampleRate: response.sampleRate ?? 16_000,
       });
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      this.options.logger?.warn('Anlık dikte oturumu başlatılamadı', { message });
-      return err({ type: 'local_stt_failed', message });
+    };
+
+    try {
+      return await tryStart();
+    } catch (firstError) {
+      if (options?.signal?.aborted) {
+        const message = firstError instanceof Error ? firstError.message : String(firstError);
+        return err({ type: 'local_stt_failed', message });
+      }
+      // Uyku-uyanma veya eski süreç kopması durumunda işçiyi temizleyip bir kez yeniden başlat.
+      this.options.logger?.warn('Anlık dikte işçisi ilk denemede yanıt vermedi; yeniden başlatılıyor', {
+        message: firstError instanceof Error ? firstError.message : String(firstError),
+      });
+      this.dispose();
+      try {
+        return await tryStart();
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        this.options.logger?.warn('Anlık dikte oturumu başlatılamadı', { message });
+        return err({ type: 'local_stt_failed', message });
+      }
     }
   }
 

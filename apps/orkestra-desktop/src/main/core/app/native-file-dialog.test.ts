@@ -141,6 +141,81 @@ describe('showResilientOpenDialog', () => {
     expect(runMacOpenFallback).not.toHaveBeenCalled();
   });
 
+  it('retries detached dialog and falls back to osascript when healthy macOS OpenPanel silently cancels immediately', async () => {
+    let clock = 1000;
+    const win = { isDestroyed: () => false } as unknown as BrowserWindow;
+    const showOpenDialog = vi.fn().mockImplementation(async () => {
+      clock += 20;
+      return { canceled: true, filePaths: [] };
+    });
+    const runMacOpenFallback = vi.fn().mockResolvedValue({
+      canceled: false,
+      filePaths: ['/Users/selim/Desktop/picked.png'],
+    });
+
+    const result = await showResilientOpenDialog(
+      { title: 'Dosya seç', properties: ['openFile', 'multiSelections'] },
+      {
+        platform: 'darwin',
+        getWindow: () => win,
+        showOpenDialog,
+        now: () => clock,
+        isBundleReplaced: () => false,
+        runMacOpenFallback,
+      }
+    );
+
+    expect(showOpenDialog).toHaveBeenCalledTimes(2);
+    expect(showOpenDialog).toHaveBeenNthCalledWith(1, win, {
+      title: 'Dosya seç',
+      properties: ['openFile', 'multiSelections'],
+    });
+    expect(showOpenDialog).toHaveBeenNthCalledWith(2, undefined, {
+      title: 'Dosya seç',
+      properties: ['openFile', 'multiSelections'],
+    });
+    expect(runMacOpenFallback).toHaveBeenCalledTimes(1);
+    expect(result).toEqual({
+      canceled: false,
+      filePaths: ['/Users/selim/Desktop/picked.png'],
+    });
+  });
+
+  it('recovers via detached dialog when macOS sheet dialog fails transiently without needing osascript', async () => {
+    let clock = 1000;
+    const win = { isDestroyed: () => false } as unknown as BrowserWindow;
+    const showOpenDialog = vi
+      .fn()
+      .mockImplementationOnce(async () => {
+        clock += 15;
+        return { canceled: true, filePaths: [] };
+      })
+      .mockImplementationOnce(async () => {
+        clock += 800;
+        return { canceled: false, filePaths: ['/Users/selim/Desktop/direct.pdf'] };
+      });
+    const runMacOpenFallback = vi.fn();
+
+    const result = await showResilientOpenDialog(
+      { title: 'Dosya seç', properties: ['openFile'] },
+      {
+        platform: 'darwin',
+        getWindow: () => win,
+        showOpenDialog,
+        now: () => clock,
+        isBundleReplaced: () => false,
+        runMacOpenFallback,
+      }
+    );
+
+    expect(showOpenDialog).toHaveBeenCalledTimes(2);
+    expect(runMacOpenFallback).not.toHaveBeenCalled();
+    expect(result).toEqual({
+      canceled: false,
+      filePaths: ['/Users/selim/Desktop/direct.pdf'],
+    });
+  });
+
   it('falls back to osascript when Electron open dialog throws on macOS', async () => {
     const showOpenDialog = vi.fn().mockRejectedValue(new Error('OpenPanel XPC failed'));
     const runMacOpenFallback = vi.fn().mockResolvedValue({

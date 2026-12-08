@@ -29,7 +29,11 @@ export function dictationReducer(state: DictationState, event: DictationEvent): 
     case 'stop':
       return state.kind === 'recording' ? { kind: 'transcribing' } : state;
     case 'cancel':
-      return state.kind === 'requesting' || state.kind === 'recording' ? { kind: 'idle' } : state;
+      return state.kind === 'requesting' ||
+        state.kind === 'recording' ||
+        state.kind === 'transcribing'
+        ? { kind: 'idle' }
+        : state;
     case 'transcribed':
       return state.kind === 'transcribing' ? { kind: 'idle' } : state;
     case 'failed':

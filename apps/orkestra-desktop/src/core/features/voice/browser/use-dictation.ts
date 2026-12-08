@@ -360,6 +360,24 @@ export function useDictation({
   }, [finishStreaming]);
 
   const start = useCallback(async () => {
+    const previous = sessionRef.current;
+    if (previous) {
+      previous.cancelled = true;
+      previous.abort.abort();
+      if (previous.streaming) {
+        previous.streaming.stopping = true;
+        void previous.streaming.client
+          .cancelDictationStream({ sessionId: previous.streaming.streamSessionId })
+          .catch(() => {});
+      }
+      if (previous.recorder && previous.recorder.state !== 'inactive') {
+        previous.recorder.onstop = null;
+        previous.recorder.onerror = null;
+        previous.recorder.stop();
+      }
+      releaseSession(previous);
+    }
+
     const session: Session = {
       id: ++sessionCounter.current,
       stream: null,
@@ -382,7 +400,10 @@ export function useDictation({
 
     try {
       const client = await getVoiceClient();
-      const status = await client.getStatus();
+      const status = await client.getStatus(undefined, {
+        signal: session.abort.signal,
+        timeoutMs: 12_000,
+      });
       if (session.cancelled) return;
       if (status.effectiveSttProvider === 'none') {
         const errorReason =
@@ -402,7 +423,10 @@ export function useDictation({
         releaseSession(session);
         return;
       }
-      const access = await client.requestMicrophoneAccess();
+      const access = await client.requestMicrophoneAccess(undefined, {
+        signal: session.abort.signal,
+        timeoutMs: 12_000,
+      });
       if (session.cancelled) return;
       const accessMessage = microphoneAccessMessage(access);
       if (accessMessage) {
@@ -432,6 +456,10 @@ export function useDictation({
           typeof (window as unknown as { webkitAudioContext?: unknown }).webkitAudioContext ===
             'function');
 
+      const hasBatchFallback =
+        typeof MediaRecorder !== 'undefined' &&
+        (status.localStt.available || status.hasOpenAiSttApiKey || status.hasApiKey);
+
       const openMic = async (): Promise<MediaStream> => {
         try {
           return await navigator.mediaDevices.getUserMedia(
@@ -452,98 +480,152 @@ export function useDictation({
                   },
                 }
           );
-        } catch {
-          if (!chosenMicId) throw new Error('Mikrofon açılamadı.');
-          return navigator.mediaDevices.getUserMedia({ audio: true });
+        } catch (firstErr) {
+          const name = firstErr instanceof DOMException ? firstErr.name : '';
+          if (name === 'NotAllowedError' || name === 'SecurityError' || name === 'NotFoundError') {
+            throw firstErr;
+          }
+          // Bazı Bluetooth/sanal mikrofonlar gelişmiş ses kısıtlarını reddeder; düz ses akışıyla tekrar dene.
+          return await navigator.mediaDevices.getUserMedia({ audio: true });
         }
       };
 
+      let preopenedStream: MediaStream | null = null;
+
       if (useStreaming) {
         // Mikrofonu açarken aynı anda akış oturumunu başlat (sıfır bekleme).
-        const [stream, streamStart] = await Promise.all([
+        const [micResult, streamStartResult] = await Promise.allSettled([
           openMic(),
           client.startDictationStream(
             { language: status.preferences.sttLanguage },
             { signal: session.abort.signal, timeoutMs: 45_000 }
           ),
         ]);
+
+        if (micResult.status === 'rejected') {
+          if (streamStartResult.status === 'fulfilled' && streamStartResult.value.success) {
+            void client
+              .cancelDictationStream({ sessionId: streamStartResult.value.data.sessionId })
+              .catch(() => {});
+          }
+          throw micResult.reason;
+        }
+
+        const stream = micResult.value;
         session.stream = stream;
+
         if (session.cancelled) {
-          if (streamStart.success) {
-            void client.cancelDictationStream({ sessionId: streamStart.data.sessionId });
+          if (streamStartResult.status === 'fulfilled' && streamStartResult.value.success) {
+            void client
+              .cancelDictationStream({ sessionId: streamStartResult.value.data.sessionId })
+              .catch(() => {});
           }
           releaseSession(session);
           return;
         }
-        if (!streamStart.success) {
-          releaseSession(session);
-          fail(voiceErrorMessage(streamStart.error), voiceErrorNeedsSettings(streamStart.error));
-          return;
-        }
 
-        const AudioCtx =
-          window.AudioContext ||
-          (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-        const audioCtx = new AudioCtx();
-        if (audioCtx.state === 'suspended') {
-          await audioCtx.resume().catch(() => undefined);
-        }
-        const sourceNode = audioCtx.createMediaStreamSource(stream);
-        const processorNode = audioCtx.createScriptProcessor(4096, 1, 1);
-        const silentGain = audioCtx.createGain();
-        silentGain.gain.value = 0;
+        const streamStart =
+          streamStartResult.status === 'fulfilled' ? streamStartResult.value : null;
 
-        const targetSr = streamStart.data.sampleRate || STREAM_TARGET_SAMPLE_RATE;
-        const streamingHandle: StreamingHandle = {
-          client,
-          streamSessionId: streamStart.data.sessionId,
-          sampleRate: targetSr,
-          removeFillerWords: status.preferences.removeFillerWords ?? true,
-          autoSend: status.preferences.autoSendAfterDictation ?? false,
-          audioCtx,
-          sourceNode,
-          processorNode,
-          silentGain,
-          pcmQueue: [],
-          queuedSamples: 0,
-          inFlight: null,
-          lastLiveText: '',
-          stopping: false,
-        };
-        session.streaming = streamingHandle;
+        if (!streamStart || !streamStart.success) {
+          if (hasBatchFallback) {
+            // Anlık akış işçisi geçici olarak yanıt vermezse klasik kayıt akışına düş.
+            preopenedStream = stream;
+          } else {
+            releaseSession(session);
+            if (streamStart && !streamStart.success) {
+              fail(
+                voiceErrorMessage(streamStart.error),
+                voiceErrorNeedsSettings(streamStart.error)
+              );
+            } else {
+              const reason =
+                streamStartResult.status === 'rejected'
+                  ? streamStartResult.reason instanceof Error
+                    ? streamStartResult.reason.message
+                    : String(streamStartResult.reason)
+                  : 'Anlık dikte başlatılamadı.';
+              fail(reason);
+            }
+            return;
+          }
+        } else {
+          const AudioCtx =
+            window.AudioContext ||
+            (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+          const audioCtx = new AudioCtx();
+          if (audioCtx.state === 'suspended') {
+            await Promise.race([
+              audioCtx.resume().catch(() => undefined),
+              new Promise<void>((resolve) => setTimeout(resolve, 1_500)),
+            ]);
+          }
 
-        processorNode.onaudioprocess = (event) => {
-          if (session.cancelled || streamingHandle.stopping) return;
-          const channel = event.inputBuffer.getChannelData(0);
-          const pcm16 = downsampleToInt16Pcm(channel, audioCtx.sampleRate, targetSr);
-          if (pcm16.length === 0) return;
-          streamingHandle.pcmQueue.push(pcm16);
-          streamingHandle.queuedSamples += pcm16.length;
-          if (streamingHandle.queuedSamples >= STREAM_CHUNK_TARGET_SAMPLES) {
-            void drainStreamingChunks(session).catch((err) => {
+          if (audioCtx.state === 'suspended' && hasBatchFallback) {
+            void audioCtx.close().catch(() => undefined);
+            void client
+              .cancelDictationStream({ sessionId: streamStart.data.sessionId })
+              .catch(() => {});
+            preopenedStream = stream;
+          } else {
+            const sourceNode = audioCtx.createMediaStreamSource(stream);
+            const processorNode = audioCtx.createScriptProcessor(4096, 1, 1);
+            const silentGain = audioCtx.createGain();
+            silentGain.gain.value = 0;
+
+            const targetSr = streamStart.data.sampleRate || STREAM_TARGET_SAMPLE_RATE;
+            const streamingHandle: StreamingHandle = {
+              client,
+              streamSessionId: streamStart.data.sessionId,
+              sampleRate: targetSr,
+              removeFillerWords: status.preferences.removeFillerWords ?? true,
+              autoSend: status.preferences.autoSendAfterDictation ?? false,
+              audioCtx,
+              sourceNode,
+              processorNode,
+              silentGain,
+              pcmQueue: [],
+              queuedSamples: 0,
+              inFlight: null,
+              lastLiveText: '',
+              stopping: false,
+            };
+            session.streaming = streamingHandle;
+
+            processorNode.onaudioprocess = (event) => {
               if (session.cancelled || streamingHandle.stopping) return;
-              streamingHandle.stopping = true;
-              releaseSession(session);
-              callbacksRef.current.onLiveCancel?.();
-              fail(err instanceof Error ? err.message : String(err));
-            });
+              const channel = event.inputBuffer.getChannelData(0);
+              const pcm16 = downsampleToInt16Pcm(channel, audioCtx.sampleRate, targetSr);
+              if (pcm16.length === 0) return;
+              streamingHandle.pcmQueue.push(pcm16);
+              streamingHandle.queuedSamples += pcm16.length;
+              if (streamingHandle.queuedSamples >= STREAM_CHUNK_TARGET_SAMPLES) {
+                void drainStreamingChunks(session).catch((err) => {
+                  if (session.cancelled || streamingHandle.stopping) return;
+                  streamingHandle.stopping = true;
+                  releaseSession(session);
+                  callbacksRef.current.onLiveCancel?.();
+                  fail(err instanceof Error ? err.message : String(err));
+                });
+              }
+            };
+
+            sourceNode.connect(processorNode);
+            processorNode.connect(silentGain);
+            silentGain.connect(audioCtx.destination);
+
+            session.startedAt = Date.now();
+            session.maxTimer = setTimeout(() => {
+              if (sessionRef.current?.id === session.id) stopRecording();
+            }, MAX_RECORDING_MS);
+            callbacksRef.current.onLiveStart?.();
+            dispatch({ type: 'recording-started', at: session.startedAt });
+            return;
           }
-        };
-
-        sourceNode.connect(processorNode);
-        processorNode.connect(silentGain);
-        silentGain.connect(audioCtx.destination);
-
-        session.startedAt = Date.now();
-        session.maxTimer = setTimeout(() => {
-          if (sessionRef.current?.id === session.id) stopRecording();
-        }, MAX_RECORDING_MS);
-        callbacksRef.current.onLiveStart?.();
-        dispatch({ type: 'recording-started', at: session.startedAt });
-        return;
+        }
       }
 
-      const stream = await openMic();
+      const stream = preopenedStream ?? (await openMic());
       session.stream = stream;
       if (session.cancelled) {
         releaseSession(session);
