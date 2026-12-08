@@ -13,6 +13,7 @@ const PROVIDER_NAMES: Record<string, string> = {
   glm: 'GLM / Z.ai',
   grok: 'Grok',
   antigravity: 'Antigravity',
+  'qwen-colab': 'Qwen 4 (Colab)',
 };
 
 export function usageProviderName(providerId: string): string {

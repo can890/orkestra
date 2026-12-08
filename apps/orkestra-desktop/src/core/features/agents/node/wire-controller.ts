@@ -3,6 +3,12 @@ import {
   sshConnectionIdOf,
   type HostRef,
 } from '@orkestra/core/primitives/host/api';
+import {
+  ensureColabQwenReady,
+  getColabQwenStatus,
+  refreshColabQwenStatus,
+  stopColabQwenRuntime,
+} from '@orkestra/plugins/agents';
 import type { AgentProviderId } from '@orkestra/plugins/agents/types';
 import { err, ok, type Result } from '@orkestra/shared';
 import type { LiveModelProvider, LiveSource } from '@orkestra/wire/rpc';
@@ -156,6 +162,13 @@ export function createAgentsWireController(options: CreateAgentsWireControllerOp
       resolveRuntimeSource(options.runtimes, host, (runtime) =>
         runtime.agentConfig.loginOutput.handle({ providerId }).asLiveSource()
       ),
+    colabQwenStatus: async (input) =>
+      input?.refresh ? await refreshColabQwenStatus() : getColabQwenStatus(),
+    colabQwenStart: async () => {
+      void ensureColabQwenReady().catch(() => undefined);
+      return getColabQwenStatus();
+    },
+    colabQwenStop: async () => await stopColabQwenRuntime(),
   });
 }
 

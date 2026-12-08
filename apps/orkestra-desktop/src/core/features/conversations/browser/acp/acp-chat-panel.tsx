@@ -210,6 +210,7 @@ import {
   parseComposerBangCommand,
 } from './chat-mini-terminal-controller';
 import { ChatSessionMetricsStrip } from './chat-session-metrics';
+import { ColabQwenControlBar } from './colab-qwen-control-bar';
 import { attachChatSelectionListeners } from './chat-text-selection';
 import { ChildSubagentApprovals } from './child-subagent-approvals';
 import { CitationQueueTray, formatCitationsMarkdown, type QueuedCitation } from './citation-queue';
@@ -292,6 +293,7 @@ const providerModeCatalog: Partial<
 > = {
   claude: { permissionModes: claudePermissionModes },
   glm: { permissionModes: claudePermissionModes },
+  'qwen-colab': { permissionModes: claudePermissionModes },
   codex: {
     permissionModes: [
       { id: 'read-only', name: 'Onay iste' },
@@ -2508,6 +2510,7 @@ const ComposerForStore = observer(function ComposerForStore({
             setContextPopoverOpen(true);
           }}
         />
+        <ColabQwenControlBar providerId={providerId} />
         <OrchestraSwarmPanel conversationId={store.conversationId} refreshKey={teamRefreshTick} />
         <HarnessAutomationsBanners
           postEditFailures={harness.postEditFailures}

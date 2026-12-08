@@ -60,6 +60,31 @@ export const remoteAgentCatalogItemSchema = z.object({
 });
 export type RemoteAgentCatalogItem = z.infer<typeof remoteAgentCatalogItemSchema>;
 
+export const colabQwenPhaseSchema = z.enum([
+  'stopped',
+  'starting_vm',
+  'uploading_engine',
+  'downloading_model',
+  'starting_server',
+  'opening_tunnel',
+  'running',
+  'stopping',
+  'error',
+]);
+
+export const colabQwenStatusSchema = z.object({
+  phase: colabQwenPhaseSchema,
+  stageLabel: z.string(),
+  balanceUnits: z.number().nullable(),
+  usageRatePerHour: z.number().nullable(),
+  activeSession: z.boolean(),
+  tunnelOpen: z.boolean(),
+  serverHealthy: z.boolean(),
+  error: z.string().nullable(),
+  updatedAt: z.number(),
+});
+export type ColabQwenStatusDto = z.infer<typeof colabQwenStatusSchema>;
+
 export const agentsDomain = 'agents' as const;
 
 export const agentsContract = defineContract({
@@ -192,6 +217,18 @@ export const agentsContract = defineContract({
   }),
   loginOutput: liveLog({
     key: providerInputSchema,
+  }),
+  colabQwenStatus: procedure({
+    input: z.object({ refresh: z.boolean().optional() }).optional(),
+    output: colabQwenStatusSchema,
+  }),
+  colabQwenStart: procedure({
+    input: z.void(),
+    output: colabQwenStatusSchema,
+  }),
+  colabQwenStop: procedure({
+    input: z.void(),
+    output: colabQwenStatusSchema,
   }),
 });
 

@@ -81,6 +81,7 @@ export function providerLabel(provider?: string | null): string {
   if (p === 'kimi') return 'Kimi';
   if (p === 'grok') return 'Grok';
   if (p === 'glm') return 'GLM';
+  if (p === 'qwen-colab') return 'Qwen 4 (Colab)';
   if (p === 'gemini') return 'Gemini';
   if (p === 'opencode') return 'OpenCode';
   if (p === 'antigravity') return 'Antigravity';

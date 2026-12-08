@@ -26,6 +26,7 @@ const PROVIDER_LABELS: Readonly<Record<string, string>> = {
   grok: 'Grok',
   kimi: 'Kimi',
   glm: 'GLM',
+  'qwen-colab': 'Qwen 4 (Colab)',
   opencode: 'OpenCode',
   cursor: 'Cursor',
   copilot: 'Copilot',

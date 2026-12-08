@@ -9,6 +9,18 @@ import { provider as codex } from './impl/codex';
 import { provider as glm } from './impl/glm';
 import { provider as grok } from './impl/grok';
 import { provider as kimi } from './impl/kimi';
+import { provider as qwenColab } from './impl/qwen-colab';
+
+export {
+  ensureColabQwenReady,
+  getColabQwenStatus,
+  isStopMachineIntent,
+  refreshColabQwenStatus,
+  stopColabQwenRuntime,
+  subscribeColabQwenStatus,
+  type ColabQwenPhase,
+  type ColabQwenStatus,
+} from './impl/qwen-colab/runtime';
 
 export { asAgentProviderId } from './types';
 export type { AgentProviderId } from './types';
@@ -30,7 +42,7 @@ export { connectStdioAcp } from './helpers/acp-stdio';
 
 const builtInRegistry = createPluginRegistry<CLIAgentPluginProvider>();
 
-for (const p of [claude, codex, kimi, glm, antigravity, grok]) {
+for (const p of [claude, codex, kimi, glm, antigravity, grok, qwenColab]) {
   builtInRegistry.register(p);
 }
 

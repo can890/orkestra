@@ -12,7 +12,15 @@ import type { ConversationConfig } from '@core/primitives/conversations/api';
  * - antigravity: `~/.gemini/antigravity-cli/brain/<id>`; ACP köprüsü ve `agy --conversation=<id>`
  *   aynı konuşma geçmişini paylaşır.
  */
-const VIEW_SWITCH_PROVIDERS = new Set(['claude', 'codex', 'grok', 'kimi', 'antigravity', 'glm']);
+const VIEW_SWITCH_PROVIDERS = new Set([
+  'claude',
+  'codex',
+  'grok',
+  'kimi',
+  'antigravity',
+  'glm',
+  'qwen-colab',
+]);
 
 /**
  * Yeni oturumda Orkestra'nın seçtiği kimliği kabul etmeyen sağlayıcılar. Terminalde başlatılan bir

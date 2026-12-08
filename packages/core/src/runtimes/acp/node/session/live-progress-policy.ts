@@ -6,6 +6,7 @@ function checklistToolHint(providerId: string): string {
       return 'update_steps';
     case 'claude':
     case 'glm':
+    case 'qwen-colab':
       return 'TodoWrite (or TaskCreate/TaskUpdate, or mcp orkestra-extras update_steps)';
     case 'codex':
       return 'update_plan (or mcp orkestra-extras update_steps)';

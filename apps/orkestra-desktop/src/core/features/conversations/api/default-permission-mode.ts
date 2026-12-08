@@ -106,7 +106,7 @@ export function resolveDefaultPermissionForProvider(
       return {
         autoApprove: false,
         modeId:
-          providerId === 'claude' || providerId === 'glm'
+          providerId === 'claude' || providerId === 'glm' || providerId === 'qwen-colab'
             ? 'acceptEdits'
             : providerId === 'grok'
               ? 'always-approve'
@@ -126,7 +126,7 @@ export function resolveDefaultPermissionForProvider(
       return {
         autoApprove: true,
         modeId:
-          providerId === 'claude' || providerId === 'glm'
+          providerId === 'claude' || providerId === 'glm' || providerId === 'qwen-colab'
             ? 'bypassPermissions'
             : providerId === 'antigravity'
               ? 'auto'

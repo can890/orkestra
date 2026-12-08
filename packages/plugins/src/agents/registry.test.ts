@@ -1,16 +1,24 @@
 import { describe, expect, it } from 'vitest';
 import { pluginRegistry } from './registry';
 
-const GLOBAL_HOOK_PROVIDERS = ['antigravity', 'claude', 'codex', 'glm', 'grok', 'kimi'].sort();
+const GLOBAL_HOOK_PROVIDERS = [
+  'antigravity',
+  'claude',
+  'codex',
+  'glm',
+  'grok',
+  'kimi',
+  'qwen-colab',
+].sort();
 
 describe('agent plugin registry', () => {
-  it('ships only the six Orkestra providers', () => {
+  it('ships only the seven Orkestra providers', () => {
     expect(
       pluginRegistry
         .getAll()
         .map((provider) => provider.metadata.id)
         .sort()
-    ).toEqual(['antigravity', 'claude', 'codex', 'glm', 'grok', 'kimi']);
+    ).toEqual(['antigravity', 'claude', 'codex', 'glm', 'grok', 'kimi', 'qwen-colab']);
   });
 
   it('advertises Claude Fable 5.1', () => {
