@@ -1,4 +1,12 @@
-import { useCallback, useEffect, useRef, useState, type MouseEvent, type PointerEvent } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type MouseEvent,
+  type PointerEvent,
+} from 'react';
 import sovraIcon from '@/assets/sovra-icon.png';
 import {
   cancelHeySovraNativeInAppListen,
@@ -54,7 +62,8 @@ export const HEY_SOVRA_MOBILE_PEEK_RATIO = 0.42;
 export const HEY_SOVRA_MOBILE_REVEAL_GAP = 10;
 export const HEY_SOVRA_MOBILE_DRAG_THRESHOLD_PX = 8;
 
-const MOBILE_ORB_SNAP_TRANSITION = 'transform 360ms cubic-bezier(0.22, 1, 0.36, 1)';
+export const MOBILE_ORB_SNAP_TRANSITION = 'transform 360ms cubic-bezier(0.22, 1, 0.36, 1)';
+const useIsomorphicLayoutEffect = typeof window !== 'undefined' ? useLayoutEffect : useEffect;
 const MOBILE_ORB_TOP_SAFE_MARGIN = 72;
 const MOBILE_ORB_BOTTOM_SAFE_MARGIN = 92;
 const MOBILE_ORB_CHAT_BOTTOM_SAFE_MARGIN = 132;
@@ -201,8 +210,8 @@ export function HeySovraOrb(props: {
   );
   const [viewport, setViewport] = useState<MobileViewport>(() => readViewport());
   const [dragging, setDragging] = useState(false);
-  const [dragCoords, setDragCoords] = useState<{ x: number; y: number } | null>(null);
 
+  const orbElRef = useRef<HTMLButtonElement | null>(null);
   const dragRef = useRef<{
     pointerId: number;
     startX: number;
@@ -213,7 +222,33 @@ export function HeySovraOrb(props: {
     lastY: number;
     moved: boolean;
   } | null>(null);
+  const windowListenersRef = useRef<{
+    move: (event: globalThis.PointerEvent) => void;
+    up: (event: globalThis.PointerEvent) => void;
+    cancel: (event: globalThis.PointerEvent) => void;
+  } | null>(null);
+  const draggingRef = useRef(dragging);
+  draggingRef.current = dragging;
+  const viewportRef = useRef(viewport);
+  viewportRef.current = viewport;
+  const inChatRef = useRef(props.inChat);
+  inChatRef.current = props.inChat;
+  const onOpenRef = useRef(props.onOpen);
+  onOpenRef.current = props.onOpen;
   const lastPointerOpenRef = useRef(0);
+  const lastDragEndRef = useRef(0);
+
+  const isActive = props.listening || props.thinking || props.speaking;
+  const isActiveRef = useRef(isActive);
+  isActiveRef.current = isActive;
+  const revealed = isActive || dragging;
+
+  const snapped = resolveMobileOrbCoords({
+    position: dockPosition,
+    viewport,
+    inChat: props.inChat,
+    revealed,
+  });
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
@@ -226,17 +261,155 @@ export function HeySovraOrb(props: {
     };
   }, []);
 
-  const isActive = props.listening || props.thinking || props.speaking;
-  const revealed = isActive || dragging;
+  const detachWindowListeners = useCallback(() => {
+    if (typeof window === 'undefined') return;
+    const listeners = windowListenersRef.current;
+    if (!listeners) return;
+    window.removeEventListener('pointermove', listeners.move);
+    window.removeEventListener('pointerup', listeners.up);
+    window.removeEventListener('pointercancel', listeners.cancel);
+    windowListenersRef.current = null;
+  }, []);
 
-  const snapped = resolveMobileOrbCoords({
-    position: dockPosition,
-    viewport,
-    inChat: props.inChat,
-    revealed,
-  });
-  const activeX = dragging && dragCoords ? dragCoords.x : snapped.x;
-  const activeY = dragging && dragCoords ? dragCoords.y : snapped.y;
+  useEffect(() => {
+    return () => {
+      detachWindowListeners();
+      dragRef.current = null;
+    };
+  }, [detachWindowListeners]);
+
+  // Normal yerleşim, ekran boyutu ve aktif durum değişimlerinde konumu DOM üzerinde yönet.
+  // Sürükleme aktifken doğrudan DOM mutasyonunu asla ezme.
+  useIsomorphicLayoutEffect(() => {
+    const orbEl = orbElRef.current;
+    if (!orbEl) return;
+    if (dragging || dragRef.current?.moved) return;
+    const nextTransform = `translate3d(${snapped.x}px, ${snapped.y}px, 0)`;
+    if (orbEl.style.transition !== MOBILE_ORB_SNAP_TRANSITION) {
+      orbEl.style.transition = MOBILE_ORB_SNAP_TRANSITION;
+    }
+    if (orbEl.style.transform !== nextTransform) {
+      orbEl.style.transform = nextTransform;
+    }
+  }, [dragging, snapped.x, snapped.y]);
+
+  const applyPointerMove = useCallback((pointerId: number, clientX: number, clientY: number) => {
+    const drag = dragRef.current;
+    if (!drag || drag.pointerId !== pointerId) return;
+    const dx = clientX - drag.startX;
+    const dy = clientY - drag.startY;
+    if (!drag.moved && Math.hypot(dx, dy) < HEY_SOVRA_MOBILE_DRAG_THRESHOLD_PX) return;
+
+    const currentViewport = viewportRef.current;
+    const size = HEY_SOVRA_MOBILE_ORB_SIZE;
+    const nextX = clamp(clientX - size / 2, 6, currentViewport.width - size - 6);
+    const nextY = clamp(
+      clientY - size / 2,
+      MOBILE_ORB_TOP_SAFE_MARGIN - 20,
+      currentViewport.height - size - 16
+    );
+
+    if (drag.moved && drag.lastX === nextX && drag.lastY === nextY) return;
+
+    const firstMove = !drag.moved;
+    drag.moved = true;
+    drag.lastX = nextX;
+    drag.lastY = nextY;
+
+    const orbEl = orbElRef.current;
+    if (orbEl) {
+      orbEl.style.transition = 'none';
+      orbEl.style.transform = `translate3d(${nextX}px, ${nextY}px, 0) scale(1.05)`;
+    }
+
+    if (firstMove && !draggingRef.current) {
+      draggingRef.current = true;
+      setDragging(true);
+    }
+  }, []);
+
+  const finishPointer = useCallback(
+    (pointerId: number, cancelled = false, captureTarget?: HTMLButtonElement | null) => {
+      const drag = dragRef.current;
+      if (!drag || drag.pointerId !== pointerId) return;
+      const wasMoved = drag.moved;
+      const finalX = drag.lastX;
+      const finalY = drag.lastY;
+      dragRef.current = null;
+      detachWindowListeners();
+
+      const targetEl = captureTarget ?? orbElRef.current;
+      try {
+        targetEl?.releasePointerCapture(pointerId);
+      } catch {
+        // yoksay
+      }
+
+      if (wasMoved) {
+        lastDragEndRef.current = Date.now();
+        const currentViewport = viewportRef.current;
+        const half = HEY_SOVRA_MOBILE_ORB_SIZE / 2;
+        const nextPosition = snapMobileOrbToNearestEdge({
+          centerX: finalX + half,
+          centerY: finalY + half,
+          viewport: currentViewport,
+          inChat: inChatRef.current,
+        });
+        const targetCoords = resolveMobileOrbCoords({
+          position: nextPosition,
+          viewport: currentViewport,
+          inChat: inChatRef.current,
+          revealed: isActiveRef.current,
+        });
+
+        const orbEl = orbElRef.current;
+        if (orbEl) {
+          orbEl.style.transition = 'none';
+          orbEl.style.transform = `translate3d(${finalX}px, ${finalY}px, 0) scale(1.05)`;
+          void orbEl.offsetWidth;
+          orbEl.style.transition = MOBILE_ORB_SNAP_TRANSITION;
+          orbEl.style.transform = `translate3d(${targetCoords.x}px, ${targetCoords.y}px, 0)`;
+        }
+
+        draggingRef.current = false;
+        setDragging(false);
+        setDockPosition(nextPosition);
+        saveMobileDockPosition(nextPosition);
+        triggerHaptic('light');
+        return;
+      }
+
+      if (draggingRef.current) {
+        draggingRef.current = false;
+        setDragging(false);
+      }
+
+      if (!cancelled) {
+        lastPointerOpenRef.current = Date.now();
+        triggerHaptic('light');
+        onOpenRef.current();
+      }
+    },
+    [detachWindowListeners]
+  );
+
+  const attachWindowListeners = useCallback(() => {
+    if (typeof window === 'undefined') return;
+    detachWindowListeners();
+    const move = (event: globalThis.PointerEvent) => {
+      applyPointerMove(event.pointerId, event.clientX, event.clientY);
+    };
+    const up = (event: globalThis.PointerEvent) => {
+      finishPointer(event.pointerId, false);
+    };
+    const cancel = (event: globalThis.PointerEvent) => {
+      finishPointer(event.pointerId, true);
+    };
+    windowListenersRef.current = { move, up, cancel };
+    window.addEventListener('pointermove', move);
+    window.addEventListener('pointerup', up);
+    window.addEventListener('pointercancel', cancel);
+  }, [applyPointerMove, detachWindowListeners, finishPointer]);
 
   const handlePointerDown = (event: PointerEvent<HTMLButtonElement>) => {
     if (event.pointerType === 'mouse' && event.button !== 0) return;
@@ -250,6 +423,7 @@ export function HeySovraOrb(props: {
       lastY: snapped.y,
       moved: false,
     };
+    attachWindowListeners();
     try {
       event.currentTarget.setPointerCapture(event.pointerId);
     } catch {
@@ -258,71 +432,12 @@ export function HeySovraOrb(props: {
   };
 
   const handlePointerMove = (event: PointerEvent<HTMLButtonElement>) => {
-    const drag = dragRef.current;
-    if (!drag || drag.pointerId !== event.pointerId) return;
-    const dx = event.clientX - drag.startX;
-    const dy = event.clientY - drag.startY;
-    if (!drag.moved && Math.hypot(dx, dy) < HEY_SOVRA_MOBILE_DRAG_THRESHOLD_PX) return;
-
-    drag.moved = true;
-    const size = HEY_SOVRA_MOBILE_ORB_SIZE;
-    const nextX = Math.round(clamp(event.clientX - size / 2, 6, viewport.width - size - 6));
-    const nextY = Math.round(
-      clamp(event.clientY - size / 2, MOBILE_ORB_TOP_SAFE_MARGIN - 20, viewport.height - size - 16)
-    );
-    drag.lastX = nextX;
-    drag.lastY = nextY;
-
-    if (!dragging) {
-      setDragging(true);
-    }
-    setDragCoords({ x: nextX, y: nextY });
-  };
-
-  const finishPointer = (event: PointerEvent<HTMLButtonElement>, cancelled = false) => {
-    const drag = dragRef.current;
-    if (!drag || drag.pointerId !== event.pointerId) return;
-    const wasMoved = drag.moved;
-    const finalX = drag.lastX;
-    const finalY = drag.lastY;
-    dragRef.current = null;
-
-    try {
-      event.currentTarget.releasePointerCapture(event.pointerId);
-    } catch {
-      // yoksay
-    }
-
-    if (wasMoved) {
-      const half = HEY_SOVRA_MOBILE_ORB_SIZE / 2;
-      const nextPosition = snapMobileOrbToNearestEdge({
-        centerX: finalX + half,
-        centerY: finalY + half,
-        viewport,
-        inChat: props.inChat,
-      });
-      setDragging(false);
-      setDragCoords(null);
-      setDockPosition(nextPosition);
-      saveMobileDockPosition(nextPosition);
-      triggerHaptic('light');
-      return;
-    }
-
-    if (dragging) {
-      setDragging(false);
-      setDragCoords(null);
-    }
-
-    if (!cancelled) {
-      lastPointerOpenRef.current = Date.now();
-      triggerHaptic('light');
-      props.onOpen();
-    }
+    applyPointerMove(event.pointerId, event.clientX, event.clientY);
   };
 
   const handleClick = (event: MouseEvent<HTMLButtonElement>) => {
-    if (dragging) return;
+    if (draggingRef.current || dragRef.current?.moved) return;
+    if (lastDragEndRef.current > Date.now() - 250) return;
     if (event.detail > 0 && lastPointerOpenRef.current > Date.now() - 120) return;
     triggerHaptic('light');
     props.onOpen();
@@ -343,6 +458,7 @@ export function HeySovraOrb(props: {
 
   return (
     <button
+      ref={orbElRef}
       type="button"
       className={classes}
       data-dock-edge={dockPosition.edge}
@@ -351,15 +467,11 @@ export function HeySovraOrb(props: {
       style={{
         width: `${HEY_SOVRA_MOBILE_ORB_SIZE}px`,
         height: `${HEY_SOVRA_MOBILE_ORB_SIZE}px`,
-        transform: dragging
-          ? `translate3d(${activeX}px, ${activeY}px, 0) scale(1.06)`
-          : `translate3d(${activeX}px, ${activeY}px, 0)`,
-        transition: dragging ? 'none' : MOBILE_ORB_SNAP_TRANSITION,
       }}
       onPointerDown={handlePointerDown}
       onPointerMove={handlePointerMove}
-      onPointerUp={(event) => finishPointer(event, false)}
-      onPointerCancel={(event) => finishPointer(event, true)}
+      onPointerUp={(event) => finishPointer(event.pointerId, false, event.currentTarget)}
+      onPointerCancel={(event) => finishPointer(event.pointerId, true, event.currentTarget)}
       onClick={handleClick}
     >
       {isActive ? <span className="hey-sovra-orb-ring" aria-hidden="true" /> : null}

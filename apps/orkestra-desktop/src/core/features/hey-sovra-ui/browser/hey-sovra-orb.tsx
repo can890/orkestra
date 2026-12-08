@@ -1,4 +1,4 @@
-import React, { useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import sovraLogo from '@/assets/images/orkestra/orkestra.png';
 import { cn } from '@core/primitives/styling/browser/cn';
 import type {
@@ -19,9 +19,15 @@ export const DEFAULT_HEY_SOVRA_DOCK_POSITION: HeySovraDockPosition = {
 };
 
 const DRAG_THRESHOLD_PX = 6;
-const SNAP_TRANSITION = 'transform 380ms cubic-bezier(0.22, 1, 0.36, 1)';
+const DRAG_INNER_TRANSFORM = 'translate3d(0px, 0px, 0) scale(1.04)';
+export const HEY_SOVRA_SNAP_TRANSITION = 'transform 380ms cubic-bezier(0.22, 1, 0.36, 1)';
+const SNAP_TRANSITION = HEY_SOVRA_SNAP_TRANSITION;
 const REVEAL_TRANSITION =
   'transform 300ms cubic-bezier(0.22, 1, 0.36, 1), box-shadow 240ms ease-out, border-color 220ms ease-out';
+
+function formatTranslate3d(x: number, y: number): string {
+  return `translate3d(${x}px, ${y}px, 0)`;
+}
 
 export type ViewportSize = {
   width: number;
@@ -171,7 +177,7 @@ export function HeySovraMiniGlyph({
 
   return (
     <span
-      className="relative flex shrink-0 items-center justify-center"
+      className="pointer-events-none relative flex shrink-0 items-center justify-center"
       style={{
         display: 'inline-flex',
         position: 'relative',
@@ -220,7 +226,7 @@ export function HeySovraMiniGlyph({
           height={glyphPx}
           draggable={false}
           data-testid="hey-sovra-logo"
-          className="select-none"
+          className="pointer-events-none select-none"
           style={{
             width: glyphPx,
             height: glyphPx,
@@ -263,7 +269,7 @@ function getInnerShiftTransform(
   dragging: boolean
 ): string {
   if (dragging) {
-    return 'translate3d(0px, 0px, 0) scale(1.05)';
+    return DRAG_INNER_TRANSFORM;
   }
   const offset = revealed ? -HEY_SOVRA_REVEAL_GAP : HEY_SOVRA_PEEK_OFFSET;
   switch (edge) {
@@ -338,7 +344,16 @@ export function HeySovraOrb({
   const [hovered, setHovered] = useState(false);
   const [focused, setFocused] = useState(false);
   const [dragging, setDragging] = useState(false);
-  const [dragCenter, setDragCenter] = useState<{ x: number; y: number } | null>(null);
+
+  const dockElRef = useRef<HTMLDivElement | null>(null);
+  const innerElRef = useRef<HTMLDivElement | null>(null);
+  const isDraggingRef = useRef(false);
+  const initializedRef = useRef(false);
+  const lastAppliedOuterTransformRef = useRef<string | null>(null);
+  const lastAppliedInnerTransformRef = useRef<string | null>(null);
+  const pendingSnapRef = useRef<{ transform: string; expiresAt: number } | null>(null);
+  const cleanupWindowListenersRef = useRef<(() => void) | null>(null);
+  const suppressNextClickRef = useRef(false);
 
   const dragRef = useRef<{
     pointerId: number;
@@ -349,6 +364,8 @@ export function HeySovraOrb({
     lastCenterX: number;
     lastCenterY: number;
     moved: boolean;
+    captureEl: HTMLButtonElement | null;
+    lastMoveEvent: Event | null;
   } | null>(null);
   const lastPointerToggleRef = useRef(0);
 
@@ -359,13 +376,219 @@ export function HeySovraOrb({
   const formattedHotkey = formatHotkeyLabel(hotkey);
   const tooltipLabel = `Hey Sovra · ${formattedHotkey}`;
 
+  const latestRef = useRef({
+    viewport,
+    focused,
+    open,
+    isAnimated,
+    onDockPositionChange,
+    onToggle,
+  });
+  latestRef.current = {
+    viewport,
+    focused,
+    open,
+    isAnimated,
+    onDockPositionChange,
+    onToggle,
+  };
+
   const snappedCenter = resolveDockAnchorCenter(dockPosition, viewport);
-  const activeCenter = dragging && dragCenter ? dragCenter : snappedCenter;
-  const outerX = Math.round(activeCenter.x - HEY_SOVRA_ORB_SIZE / 2);
-  const outerY = Math.round(activeCenter.y - HEY_SOVRA_ORB_SIZE / 2);
+  const halfSize = HEY_SOVRA_ORB_SIZE / 2;
+  const outerTransform = formatTranslate3d(snappedCenter.x - halfSize, snappedCenter.y - halfSize);
+  const innerTransform = getInnerShiftTransform(dockPosition.edge, revealed, dragging);
+
+  const detachWindowDragListeners = useCallback(() => {
+    cleanupWindowListenersRef.current?.();
+    cleanupWindowListenersRef.current = null;
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      detachWindowDragListeners();
+    };
+  }, [detachWindowDragListeners]);
+
+  useLayoutEffect(() => {
+    if (isDraggingRef.current) return;
+
+    const dockEl = dockElRef.current;
+    const innerEl = innerElRef.current;
+
+    if (!initializedRef.current) {
+      if (dockEl) {
+        dockEl.style.transition = 'none';
+        dockEl.style.transform = outerTransform;
+        lastAppliedOuterTransformRef.current = outerTransform;
+      }
+      if (innerEl) {
+        innerEl.style.transition = 'none';
+        innerEl.style.transform = innerTransform;
+        lastAppliedInnerTransformRef.current = innerTransform;
+      }
+      initializedRef.current = true;
+      return;
+    }
+
+    const pendingSnap = pendingSnapRef.current;
+    if (pendingSnap) {
+      if (outerTransform === pendingSnap.transform) {
+        pendingSnapRef.current = null;
+        if (innerEl && lastAppliedInnerTransformRef.current !== innerTransform) {
+          innerEl.style.transition = REVEAL_TRANSITION;
+          innerEl.style.transform = innerTransform;
+          lastAppliedInnerTransformRef.current = innerTransform;
+        }
+        return;
+      }
+      if (performance.now() < pendingSnap.expiresAt) {
+        return;
+      }
+      pendingSnapRef.current = null;
+    }
+
+    if (dockEl && lastAppliedOuterTransformRef.current !== outerTransform) {
+      dockEl.style.transition = SNAP_TRANSITION;
+      dockEl.style.transform = outerTransform;
+      lastAppliedOuterTransformRef.current = outerTransform;
+    }
+    if (innerEl && lastAppliedInnerTransformRef.current !== innerTransform) {
+      innerEl.style.transition = REVEAL_TRANSITION;
+      innerEl.style.transform = innerTransform;
+      lastAppliedInnerTransformRef.current = innerTransform;
+    }
+  }, [outerTransform, innerTransform]);
+
+  const applyPointerMove = useCallback(
+    (pointerId: number, clientX: number, clientY: number, nativeEvent: Event | null) => {
+      const drag = dragRef.current;
+      if (!drag || drag.pointerId !== pointerId) return;
+      if (nativeEvent && drag.lastMoveEvent === nativeEvent) return;
+      drag.lastMoveEvent = nativeEvent;
+
+      const dx = clientX - drag.startX;
+      const dy = clientY - drag.startY;
+      if (!drag.moved && Math.hypot(dx, dy) < DRAG_THRESHOLD_PX) return;
+
+      drag.moved = true;
+      const half = HEY_SOVRA_ORB_SIZE / 2;
+      const currentViewport = latestRef.current.viewport;
+      const nextCenterX = clampNumber(clientX, half + 8, currentViewport.width - half - 8);
+      const nextCenterY = clampNumber(clientY, half + 8, currentViewport.height - half - 8);
+      drag.lastCenterX = nextCenterX;
+      drag.lastCenterY = nextCenterY;
+
+      const left = nextCenterX - half;
+      const top = nextCenterY - half;
+      const liveTransform = formatTranslate3d(left, top);
+
+      const dockEl = dockElRef.current;
+      if (dockEl) {
+        dockEl.style.transition = 'none';
+        dockEl.style.transform = liveTransform;
+        lastAppliedOuterTransformRef.current = liveTransform;
+      }
+
+      const innerEl = innerElRef.current;
+      if (innerEl) {
+        innerEl.style.transition = 'none';
+        innerEl.style.transform = DRAG_INNER_TRANSFORM;
+        lastAppliedInnerTransformRef.current = DRAG_INNER_TRANSFORM;
+      }
+
+      pendingSnapRef.current = null;
+
+      if (!isDraggingRef.current) {
+        isDraggingRef.current = true;
+        setDragging(true);
+      }
+    },
+    []
+  );
+
+  const finishDrag = useCallback(
+    (pointerId: number, cancelled = false, fallbackTarget?: Element | null) => {
+      const drag = dragRef.current;
+      if (!drag || drag.pointerId !== pointerId) return;
+      const wasMoved = drag.moved;
+      const finalX = drag.lastCenterX;
+      const finalY = drag.lastCenterY;
+      const releaseTarget = drag.captureEl ?? fallbackTarget ?? null;
+      dragRef.current = null;
+      detachWindowDragListeners();
+
+      if (releaseTarget) {
+        try {
+          releaseTarget.releasePointerCapture(pointerId);
+        } catch {
+          // Yoksay
+        }
+      }
+
+      if (wasMoved) {
+        const {
+          viewport: currentViewport,
+          focused: isFocused,
+          open: isOpen,
+          isAnimated: animated,
+          onDockPositionChange: emitDockPositionChange,
+        } = latestRef.current;
+        const half = HEY_SOVRA_ORB_SIZE / 2;
+        const snapped = snapCenterToNearestEdge(finalX, finalY, currentViewport);
+        const targetCenter = resolveDockAnchorCenter(snapped, currentViewport);
+        const dropTransform = formatTranslate3d(finalX - half, finalY - half);
+        const targetTransform = formatTranslate3d(targetCenter.x - half, targetCenter.y - half);
+
+        const dockEl = dockElRef.current;
+        if (dockEl) {
+          dockEl.style.transition = 'none';
+          dockEl.style.transform = dropTransform;
+          void dockEl.offsetWidth;
+          dockEl.style.transition = SNAP_TRANSITION;
+          dockEl.style.transform = targetTransform;
+          lastAppliedOuterTransformRef.current = targetTransform;
+        }
+
+        const innerEl = innerElRef.current;
+        if (innerEl) {
+          const nextRevealed = isFocused || isOpen || animated;
+          const nextInnerTransform = getInnerShiftTransform(snapped.edge, nextRevealed, false);
+          innerEl.style.transition = REVEAL_TRANSITION;
+          innerEl.style.transform = nextInnerTransform;
+          lastAppliedInnerTransformRef.current = nextInnerTransform;
+        }
+
+        pendingSnapRef.current = {
+          transform: targetTransform,
+          expiresAt: performance.now() + 150,
+        };
+        suppressNextClickRef.current = true;
+        isDraggingRef.current = false;
+        setDragging(false);
+        setHovered(false);
+        emitDockPositionChange(snapped);
+        return;
+      }
+
+      if (isDraggingRef.current) {
+        isDraggingRef.current = false;
+        setDragging(false);
+      }
+
+      if (!cancelled) {
+        lastPointerToggleRef.current = Date.now();
+        latestRef.current.onToggle();
+      }
+    },
+    [detachWindowDragListeners]
+  );
 
   const handlePointerDown = (event: React.PointerEvent<HTMLButtonElement>) => {
     if (event.button !== 0) return;
+    suppressNextClickRef.current = false;
+    detachWindowDragListeners();
+
+    const targetButton = event.currentTarget;
     dragRef.current = {
       pointerId: event.pointerId,
       startX: event.clientX,
@@ -375,71 +598,55 @@ export function HeySovraOrb({
       lastCenterX: snappedCenter.x,
       lastCenterY: snappedCenter.y,
       moved: false,
+      captureEl: targetButton,
+      lastMoveEvent: null,
     };
+
+    const handleWindowPointerMove = (moveEvent: PointerEvent) => {
+      applyPointerMove(moveEvent.pointerId, moveEvent.clientX, moveEvent.clientY, moveEvent);
+    };
+    const handleWindowPointerUp = (upEvent: PointerEvent) => {
+      finishDrag(upEvent.pointerId, false, targetButton);
+    };
+    const handleWindowPointerCancel = (cancelEvent: PointerEvent) => {
+      finishDrag(cancelEvent.pointerId, true, targetButton);
+    };
+
+    window.addEventListener('pointermove', handleWindowPointerMove, { capture: true, passive: true });
+    window.addEventListener('pointerup', handleWindowPointerUp, { capture: true });
+    window.addEventListener('pointercancel', handleWindowPointerCancel, { capture: true });
+    cleanupWindowListenersRef.current = () => {
+      window.removeEventListener('pointermove', handleWindowPointerMove, { capture: true });
+      window.removeEventListener('pointerup', handleWindowPointerUp, { capture: true });
+      window.removeEventListener('pointercancel', handleWindowPointerCancel, { capture: true });
+    };
+
     try {
-      event.currentTarget.setPointerCapture(event.pointerId);
+      targetButton.setPointerCapture(event.pointerId);
     } catch {
       // Sentetik test olaylarında pointer capture desteklenmeyebilir.
     }
   };
 
   const handlePointerMove = (event: React.PointerEvent<HTMLButtonElement>) => {
-    const drag = dragRef.current;
-    if (!drag || drag.pointerId !== event.pointerId) return;
-    const dx = event.clientX - drag.startX;
-    const dy = event.clientY - drag.startY;
-    if (!drag.moved && Math.hypot(dx, dy) < DRAG_THRESHOLD_PX) return;
-
-    drag.moved = true;
-    const half = HEY_SOVRA_ORB_SIZE / 2;
-    const nextX = clampNumber(event.clientX, half + 8, viewport.width - half - 8);
-    const nextY = clampNumber(event.clientY, half + 8, viewport.height - half - 8);
-    drag.lastCenterX = nextX;
-    drag.lastCenterY = nextY;
-
-    if (!dragging) {
-      setDragging(true);
-    }
-    setDragCenter({ x: nextX, y: nextY });
+    applyPointerMove(event.pointerId, event.clientX, event.clientY, event.nativeEvent);
   };
 
-  const finishDrag = (event: React.PointerEvent<HTMLButtonElement>, cancelled = false) => {
-    const drag = dragRef.current;
-    if (!drag || drag.pointerId !== event.pointerId) return;
-    const wasMoved = drag.moved;
-    const finalX = drag.lastCenterX;
-    const finalY = drag.lastCenterY;
-    dragRef.current = null;
+  const handlePointerUp = (event: React.PointerEvent<HTMLButtonElement>) => {
+    finishDrag(event.pointerId, false, event.currentTarget);
+  };
 
-    try {
-      event.currentTarget.releasePointerCapture(event.pointerId);
-    } catch {
-      // Yoksay
-    }
-
-    if (wasMoved) {
-      const snapped = snapCenterToNearestEdge(finalX, finalY, viewport);
-      setDragging(false);
-      setDragCenter(null);
-      setHovered(false);
-      onDockPositionChange(snapped);
-      return;
-    }
-
-    if (dragging) {
-      setDragging(false);
-      setDragCenter(null);
-    }
-
-    if (!cancelled) {
-      lastPointerToggleRef.current = Date.now();
-      onToggle();
-    }
+  const handlePointerCancel = (event: React.PointerEvent<HTMLButtonElement>) => {
+    finishDrag(event.pointerId, true, event.currentTarget);
   };
 
   const handleClick = (event: React.MouseEvent<HTMLButtonElement>) => {
     // Klavye etkinleştirmesinde (Enter/Space) veya pointer olayları tetiklenmeyen test tıklamalarında çalışır.
-    if (dragging) return;
+    if (dragging || isDraggingRef.current) return;
+    if (suppressNextClickRef.current) {
+      suppressNextClickRef.current = false;
+      return;
+    }
     if (event.detail > 0 && lastPointerToggleRef.current > Date.now() - 80) return;
     onToggle();
   };
@@ -451,12 +658,18 @@ export function HeySovraOrb({
 
   return (
     <div
+      ref={dockElRef}
       data-testid="hey-sovra-orb-dock"
       data-dock-edge={dockPosition.edge}
       data-peek-state={peekState}
-      onMouseEnter={() => setHovered(true)}
-      onMouseLeave={() => setHovered(false)}
-      className="fixed top-0 left-0 z-40 select-none"
+      data-dragging={dragging ? 'true' : 'false'}
+      onMouseEnter={() => {
+        if (!isDraggingRef.current) setHovered(true);
+      }}
+      onMouseLeave={() => {
+        if (!isDraggingRef.current) setHovered(false);
+      }}
+      className="hey-sovra-orb-dock fixed top-0 left-0 z-40 select-none"
       style={{
         position: 'fixed',
         top: 0,
@@ -464,18 +677,18 @@ export function HeySovraOrb({
         zIndex: 40,
         width: `${HEY_SOVRA_ORB_SIZE}px`,
         height: `${HEY_SOVRA_ORB_SIZE}px`,
-        transform: `translate3d(${outerX}px, ${outerY}px, 0)`,
-        transition: dragging ? 'none' : SNAP_TRANSITION,
+        willChange: 'transform',
+        contain: 'layout style',
       }}
     >
       <div style={shellAnchorStyle}>
         <div
+          ref={innerElRef}
           style={{
             position: 'relative',
-            transform: getInnerShiftTransform(dockPosition.edge, revealed, dragging),
-            transition: dragging ? 'none' : REVEAL_TRANSITION,
+            willChange: 'transform',
           }}
-          className="relative"
+          className="hey-sovra-orb-inner relative"
         >
           {/* Hover sırasında kenar boşluğunda titremeyi önleyen görünmez köprü */}
           {!dragging && (
@@ -491,6 +704,7 @@ export function HeySovraOrb({
             data-testid="hey-sovra-orb"
             data-dock-edge={dockPosition.edge}
             data-peek-state={peekState}
+            data-dragging={dragging ? 'true' : 'false'}
             aria-label={tooltipLabel}
             aria-expanded={open}
             title={tooltipLabel}
@@ -498,8 +712,8 @@ export function HeySovraOrb({
             onBlur={() => setFocused(false)}
             onPointerDown={handlePointerDown}
             onPointerMove={handlePointerMove}
-            onPointerUp={(event) => finishDrag(event, false)}
-            onPointerCancel={(event) => finishDrag(event, true)}
+            onPointerUp={handlePointerUp}
+            onPointerCancel={handlePointerCancel}
             onClick={handleClick}
             style={{
               display: 'inline-flex',
@@ -507,18 +721,21 @@ export function HeySovraOrb({
               height: HEY_SOVRA_ORB_SIZE,
               minWidth: HEY_SOVRA_ORB_SIZE,
               width: showExpandedLabel ? undefined : HEY_SOVRA_ORB_SIZE,
+              touchAction: 'none',
             }}
             className={cn(
-              'group relative z-10 flex items-center rounded-full border border-border/80 bg-card/88 text-foreground shadow-[0_8px_28px_rgba(15,23,42,0.22)] backdrop-blur-xl transition-colors duration-200 hover:border-emerald-300/55 hover:shadow-[0_10px_32px_rgba(16,185,129,0.18)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-300/60',
+              'group relative z-10 flex items-center rounded-full border border-border/80 text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-300/60',
               showExpandedLabel ? 'gap-2.5 pr-3.5 pl-2' : 'justify-center p-1.5',
-              open && 'border-emerald-300/65 bg-card/95',
-              dragging ? 'cursor-grabbing shadow-[0_16px_38px_rgba(15,23,42,0.34)]' : 'cursor-pointer'
+              open && !dragging && 'border-emerald-300/65 bg-card/95',
+              dragging
+                ? 'cursor-grabbing bg-card/96 shadow-[0_14px_30px_rgba(15,23,42,0.3)] backdrop-blur-none transition-none'
+                : 'cursor-pointer bg-card/88 shadow-[0_8px_28px_rgba(15,23,42,0.22)] backdrop-blur-xl transition-colors duration-200 hover:border-emerald-300/55 hover:shadow-[0_10px_32px_rgba(16,185,129,0.18)]'
             )}
           >
             <HeySovraMiniGlyph active={isAnimated} audioLevel={audioLevel} />
 
             {showExpandedLabel && (
-              <span className="flex flex-col items-start pr-0.5 text-left leading-tight whitespace-nowrap">
+              <span className="pointer-events-none flex flex-col items-start pr-0.5 text-left leading-tight whitespace-nowrap">
                 <span className="text-[12.5px] font-medium tracking-[-0.01em] text-foreground">
                   Hey Sovra
                 </span>
@@ -541,7 +758,12 @@ export function HeySovraOrb({
                   getWakeDotClass(dockPosition.edge)
                 )}
               >
-                <span className="absolute inline-flex size-full animate-ping rounded-full bg-emerald-400/60" />
+                <span
+                  className={cn(
+                    'absolute inline-flex size-full rounded-full bg-emerald-400/60',
+                    !dragging && 'animate-ping'
+                  )}
+                />
                 <span className="relative inline-flex size-2 rounded-full border border-card bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.9)]" />
               </span>
             )}

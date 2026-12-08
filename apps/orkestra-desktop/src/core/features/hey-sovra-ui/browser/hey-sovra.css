@@ -80,3 +80,23 @@
 .hey-sovra-thinking-dot {
   animation: hey-sovra-dot-pulse 1.1s ease-in-out infinite;
 }
+
+.hey-sovra-orb-dock {
+  will-change: transform;
+  contain: layout style;
+  backface-visibility: hidden;
+}
+
+.hey-sovra-orb-inner {
+  will-change: transform;
+  backface-visibility: hidden;
+}
+
+.hey-sovra-orb-dock[data-dragging='true'] .hey-sovra-active-ring {
+  animation: none;
+  filter: none;
+}
+
+.hey-sovra-orb-dock[data-dragging='true'] .hey-sovra-wave-bar {
+  animation: none;
+}

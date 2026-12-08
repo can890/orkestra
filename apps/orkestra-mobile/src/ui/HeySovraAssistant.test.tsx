@@ -1,3 +1,6 @@
+// @vitest-environment jsdom
+import { act, Profiler } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
@@ -7,13 +10,89 @@ import {
   HEY_SOVRA_MOBILE_REVEAL_GAP,
   HeySovraOrb,
   loadMobileDockPosition,
+  MOBILE_ORB_SNAP_TRANSITION,
   resolveMobileOrbCoords,
   saveMobileDockPosition,
   snapMobileOrbToNearestEdge,
 } from './HeySovraAssistant';
 
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+let activeRoot: Root | null = null;
+let activeHost: HTMLDivElement | null = null;
+
+function createPointerEvent(
+  type: string,
+  options: {
+    clientX: number;
+    clientY: number;
+    pointerId?: number;
+    pointerType?: string;
+    button?: number;
+  }
+): Event {
+  const event = new MouseEvent(type, {
+    bubbles: true,
+    cancelable: true,
+    clientX: options.clientX,
+    clientY: options.clientY,
+    button: options.button ?? 0,
+  });
+  Object.defineProperty(event, 'pointerId', { value: options.pointerId ?? 1 });
+  Object.defineProperty(event, 'pointerType', { value: options.pointerType ?? 'touch' });
+  return event;
+}
+
+function mountOrb(
+  props?: Partial<Parameters<typeof HeySovraOrb>[0]>,
+  onRender?: () => void
+): HTMLButtonElement {
+  activeHost = document.createElement('div');
+  document.body.appendChild(activeHost);
+  activeRoot = createRoot(activeHost);
+  const orb = (
+    <HeySovraOrb
+      inChat={false}
+      listening={false}
+      thinking={false}
+      speaking={false}
+      wakeArmed
+      offline={false}
+      onOpen={() => undefined}
+      {...props}
+    />
+  );
+  act(() => {
+    activeRoot?.render(
+      onRender ? (
+        <Profiler id="hey-sovra-orb" onRender={() => onRender()}>
+          {orb}
+        </Profiler>
+      ) : (
+        orb
+      )
+    );
+  });
+  const button = activeHost.querySelector('button.hey-sovra-orb');
+  if (!(button instanceof HTMLButtonElement)) {
+    throw new Error('HeySovraOrb button mount edilemedi');
+  }
+  return button;
+}
+
 afterEach(() => {
+  if (activeRoot) {
+    act(() => {
+      activeRoot?.unmount();
+    });
+    activeRoot = null;
+  }
+  if (activeHost) {
+    activeHost.remove();
+    activeHost = null;
+  }
   vi.unstubAllGlobals();
+  window.localStorage.clear();
 });
 
 describe('HeySovraOrb mobile edge dock and logo', () => {
@@ -139,5 +218,158 @@ describe('HeySovraOrb mobile edge dock and logo', () => {
     // Bozuk JSON güvenli biçimde varsayılana düşer.
     store.set(HEY_SOVRA_MOBILE_DOCK_STORAGE_KEY, '{bad-json');
     expect(loadMobileDockPosition()).toEqual(DEFAULT_MOBILE_DOCK_POSITION);
+  });
+
+  it('mutates translate3d directly during drag with subpixel precision and zero React re-renders', () => {
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: 390 });
+    Object.defineProperty(window, 'innerHeight', { configurable: true, value: 844 });
+
+    let renderCount = 0;
+    const onOpen = vi.fn();
+    const button = mountOrb({ onOpen }, () => {
+      renderCount += 1;
+    });
+
+    const initialSnapped = resolveMobileOrbCoords({
+      position: DEFAULT_MOBILE_DOCK_POSITION,
+      viewport: { width: 390, height: 844 },
+      inChat: false,
+      revealed: false,
+    });
+    expect(button.style.transform).toBe(`translate3d(${initialSnapped.x}px, ${initialSnapped.y}px, 0)`);
+    expect(button.style.transition).toBe(MOBILE_ORB_SNAP_TRANSITION);
+
+    const rendersBeforeDrag = renderCount;
+
+    act(() => {
+      button.dispatchEvent(createPointerEvent('pointerdown', { clientX: 370, clientY: 600 }));
+    });
+    expect(renderCount).toBe(rendersBeforeDrag);
+
+    // İlk eşiği geçişte yalnızca bir kez is-dragging state'i açılır ve DOM anında güncellenir.
+    act(() => {
+      button.dispatchEvent(createPointerEvent('pointermove', { clientX: 250.5, clientY: 420.25 }));
+    });
+    expect(button.classList.contains('is-dragging')).toBe(true);
+    expect(button.style.transition).toBe('none');
+    expect(button.style.transform).toBe('translate3d(226.5px, 396.25px, 0) scale(1.05)');
+    const rendersAfterDragStart = renderCount;
+    expect(rendersAfterDragStart).toBe(rendersBeforeDrag + 1);
+
+    // Parmak hareketi sürerken (button + window olayları dahil) sıfır React re-render olur.
+    const moves = [
+      { clientX: 210.25, clientY: 380.75, target: button },
+      { clientX: 180.5, clientY: 340.5, target: window },
+      { clientX: 140.75, clientY: 310.25, target: button },
+      { clientX: 100.25, clientY: 290.5, target: window },
+    ];
+    for (const step of moves) {
+      act(() => {
+        step.target.dispatchEvent(
+          createPointerEvent('pointermove', { clientX: step.clientX, clientY: step.clientY })
+        );
+      });
+      const expectedX = step.clientX - HEY_SOVRA_MOBILE_ORB_SIZE / 2;
+      const expectedY = step.clientY - HEY_SOVRA_MOBILE_ORB_SIZE / 2;
+      expect(button.style.transition).toBe('none');
+      expect(button.style.transform).toBe(`translate3d(${expectedX}px, ${expectedY}px, 0) scale(1.05)`);
+    }
+
+    expect(renderCount).toBe(rendersAfterDragStart);
+    expect(onOpen).not.toHaveBeenCalled();
+  });
+
+  it('snaps smoothly to the nearest edge with MOBILE_ORB_SNAP_TRANSITION on release (both opposite and same edge)', () => {
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: 390 });
+    Object.defineProperty(window, 'innerHeight', { configurable: true, value: 844 });
+
+    const onOpen = vi.fn();
+    const button = mountOrb({ onOpen });
+
+    // Sağdan sol yarıya sürükleyip window pointerup ile bırak.
+    act(() => {
+      button.dispatchEvent(createPointerEvent('pointerdown', { clientX: 370, clientY: 600 }));
+      window.dispatchEvent(createPointerEvent('pointermove', { clientX: 90.5, clientY: 320.5 }));
+    });
+    expect(button.style.transition).toBe('none');
+    expect(button.style.transform).toBe('translate3d(66.5px, 296.5px, 0) scale(1.05)');
+
+    act(() => {
+      window.dispatchEvent(createPointerEvent('pointerup', { clientX: 90.5, clientY: 320.5 }));
+    });
+
+    const expectedLeftDock = snapMobileOrbToNearestEdge({
+      centerX: 90.5,
+      centerY: 320.5,
+      viewport: { width: 390, height: 844 },
+      inChat: false,
+    });
+    const expectedLeftCoords = resolveMobileOrbCoords({
+      position: expectedLeftDock,
+      viewport: { width: 390, height: 844 },
+      inChat: false,
+      revealed: false,
+    });
+    expect(button.getAttribute('data-dock-edge')).toBe('left');
+    expect(button.classList.contains('is-dragging')).toBe(false);
+    expect(button.style.transition).toBe(MOBILE_ORB_SNAP_TRANSITION);
+    expect(button.style.transform).toBe(
+      `translate3d(${expectedLeftCoords.x}px, ${expectedLeftCoords.y}px, 0)`
+    );
+    expect(loadMobileDockPosition()).toEqual(expectedLeftDock);
+    expect(onOpen).not.toHaveBeenCalled();
+
+    // Aynı kenara (sol kenardan biraz çekip yine sol yarıda) bırakıldığında da snap transition uygulanır.
+    act(() => {
+      button.dispatchEvent(
+        createPointerEvent('pointerdown', { pointerId: 2, clientX: 12, clientY: 320 })
+      );
+      button.dispatchEvent(
+        createPointerEvent('pointermove', { pointerId: 2, clientX: 74.5, clientY: 320.5 })
+      );
+    });
+    expect(button.style.transition).toBe('none');
+    expect(button.style.transform).toBe('translate3d(50.5px, 296.5px, 0) scale(1.05)');
+
+    act(() => {
+      button.dispatchEvent(
+        createPointerEvent('pointerup', { pointerId: 2, clientX: 74.5, clientY: 320.5 })
+      );
+    });
+    expect(button.getAttribute('data-dock-edge')).toBe('left');
+    expect(button.style.transition).toBe(MOBILE_ORB_SNAP_TRANSITION);
+    expect(button.style.transform).toBe(
+      `translate3d(${expectedLeftCoords.x}px, ${expectedLeftCoords.y}px, 0)`
+    );
+    expect(onOpen).not.toHaveBeenCalled();
+  });
+
+  it('opens on tap below drag threshold and cleans up window listeners on unmount', () => {
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: 390 });
+    Object.defineProperty(window, 'innerHeight', { configurable: true, value: 844 });
+
+    const onOpen = vi.fn();
+    const button = mountOrb({ onOpen });
+
+    act(() => {
+      button.dispatchEvent(createPointerEvent('pointerdown', { pointerId: 3, clientX: 370, clientY: 600 }));
+      button.dispatchEvent(createPointerEvent('pointermove', { pointerId: 3, clientX: 372, clientY: 601 }));
+      button.dispatchEvent(createPointerEvent('pointerup', { pointerId: 3, clientX: 372, clientY: 601 }));
+    });
+    expect(onOpen).toHaveBeenCalledTimes(1);
+
+    // Sürükleme ortasında unmount olunca kalan window dinleyicisi hata üretmez.
+    const removeSpy = vi.spyOn(window, 'removeEventListener');
+    act(() => {
+      button.dispatchEvent(createPointerEvent('pointerdown', { pointerId: 4, clientX: 370, clientY: 600 }));
+    });
+    act(() => {
+      activeRoot?.unmount();
+      activeRoot = null;
+    });
+    expect(removeSpy).toHaveBeenCalledWith('pointermove', expect.any(Function));
+    expect(removeSpy).toHaveBeenCalledWith('pointerup', expect.any(Function));
+    expect(removeSpy).toHaveBeenCalledWith('pointercancel', expect.any(Function));
+    removeSpy.mockRestore();
   });
 });

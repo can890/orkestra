@@ -3,6 +3,12 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { render } from 'vitest-browser-react';
 import { HeySovraDock } from './hey-sovra-dock';
 import {
+  HEY_SOVRA_ORB_SIZE,
+  HEY_SOVRA_SNAP_TRANSITION,
+  resolveDockAnchorCenter,
+  snapCenterToNearestEdge,
+} from './hey-sovra-orb';
+import {
   HeySovraAudioPlayer,
   type AudioElementLike,
   type HeySovraVoiceRecorder,
@@ -849,6 +855,164 @@ describe('HeySovraDock — yüzen mini küre ve kompakt sohbet paneli', () => {
       expect(panelRect.right).toBeLessThanOrEqual(window.innerWidth - 15);
       expect(panelRect.top).toBeGreaterThanOrEqual(15);
       expect(panelRect.bottom).toBeLessThanOrEqual(window.innerHeight - 15);
+    });
+  });
+
+  it('sürükleme sırasında ara pointermove adımlarında anında fare koordinatına taşınır ve bırakınca SNAP_TRANSITION ile kenara yapışır', async () => {
+    currentState = {
+      ...DEFAULT_HEY_SOVRA_STATE,
+      wakeWordEnabled: true,
+      backgroundDaemonRunning: true,
+    };
+
+    const screen = await render(<HeySovraDock />);
+
+    const dockEl = screen.container.querySelector(
+      '[data-testid="hey-sovra-orb-dock"]'
+    ) as HTMLDivElement | null;
+    const orbEl = screen.container.querySelector(
+      '[data-testid="hey-sovra-orb"]'
+    ) as HTMLButtonElement | null;
+    expect(dockEl).not.toBeNull();
+    expect(orbEl).not.toBeNull();
+
+    await vi.waitFor(() => {
+      expect(screen.container.querySelector('[data-testid="hey-sovra-wake-dot"]')).not.toBeNull();
+    });
+
+    const half = HEY_SOVRA_ORB_SIZE / 2;
+    const rect = orbEl!.getBoundingClientRect();
+    const startX = Math.max(10, Math.min(window.innerWidth - 4, rect.left + 8));
+    const startY = Math.max(10, Math.min(window.innerHeight - 10, rect.top + rect.height / 2));
+
+    orbEl!.dispatchEvent(
+      new PointerEvent('pointerdown', {
+        bubbles: true,
+        button: 0,
+        pointerId: 7,
+        clientX: startX,
+        clientY: startY,
+      })
+    );
+
+    // 1. ara adım (alt piksel koordinat, kabarcıklanmayan buton olayı)
+    const mid1X = Math.min(window.innerWidth - half - 20, Math.max(half + 20, 220.5));
+    const mid1Y = Math.min(window.innerHeight - half - 20, Math.max(half + 20, 180.25));
+    orbEl!.dispatchEvent(
+      new PointerEvent('pointermove', {
+        bubbles: false,
+        button: 0,
+        pointerId: 7,
+        clientX: mid1X,
+        clientY: mid1Y,
+      })
+    );
+
+    expect(dockEl!.style.transition).toBe('none');
+    expect(dockEl!.style.transform).toMatch(
+      new RegExp(`^translate3d\\(${mid1X - half}px,\\s*${mid1Y - half}px,\\s*0(?:px)?\\)$`)
+    );
+
+    // Sürükleme sırasında GPU ağır efektleri (backdrop-blur-xl, animate-ping) kapanır
+    await vi.waitFor(() => {
+      expect(dockEl!.getAttribute('data-dragging')).toBe('true');
+      expect(orbEl!.className).toContain('backdrop-blur-none');
+      expect(orbEl!.className).not.toContain('backdrop-blur-xl');
+      const wakeDot = screen.container.querySelector('[data-testid="hey-sovra-wake-dot"]');
+      expect(wakeDot?.querySelector('.animate-ping')).toBeNull();
+    });
+
+    // 2. ara adım (window üzerinden gelen hızlı fare hareketi)
+    const mid2X = Math.min(window.innerWidth - half - 20, Math.max(half + 20, 110.5));
+    const mid2Y = Math.min(window.innerHeight - half - 20, Math.max(half + 20, 240.75));
+    window.dispatchEvent(
+      new PointerEvent('pointermove', {
+        bubbles: true,
+        button: 0,
+        pointerId: 7,
+        clientX: mid2X,
+        clientY: mid2Y,
+      })
+    );
+
+    expect(dockEl!.style.transition).toBe('none');
+    expect(dockEl!.style.transform).toMatch(
+      new RegExp(`^translate3d\\(${mid2X - half}px,\\s*${mid2Y - half}px,\\s*0(?:px)?\\)$`)
+    );
+
+    // Bırakma: en yakın kenara SNAP_TRANSITION ile mıknatıs gibi yapışır
+    window.dispatchEvent(
+      new PointerEvent('pointerup', {
+        bubbles: true,
+        button: 0,
+        pointerId: 7,
+        clientX: mid2X,
+        clientY: mid2Y,
+      })
+    );
+
+    const viewport = {
+      width: Math.max(320, window.innerWidth),
+      height: Math.max(320, window.innerHeight),
+    };
+    const expectedSnap = snapCenterToNearestEdge(mid2X, mid2Y, viewport);
+    const expectedCenter = resolveDockAnchorCenter(expectedSnap, viewport);
+
+    expect(dockEl!.style.transition).toBe(HEY_SOVRA_SNAP_TRANSITION);
+    const snapMatch = dockEl!.style.transform.match(
+      /^translate3d\(([-\d.]+)px,\s*([-\d.]+)px,\s*0(?:px)?\)$/
+    );
+    expect(snapMatch).not.toBeNull();
+    expect(Number(snapMatch![1])).toBeCloseTo(expectedCenter.x - half, 2);
+    expect(Number(snapMatch![2])).toBeCloseTo(expectedCenter.y - half, 2);
+
+    await vi.waitFor(() => {
+      expect(dockEl!.getAttribute('data-dragging')).toBe('false');
+      expect(dockEl!.getAttribute('data-dock-edge')).toBe(expectedSnap.edge);
+      expect(orbEl!.className).toContain('backdrop-blur-xl');
+      expect(dockEl!.style.transition).toBe(HEY_SOVRA_SNAP_TRANSITION);
+    });
+
+    // Aynı kenara doğru biraz sürükleyip geri bırakınca da SNAP_TRANSITION ile geri kayar
+    const sameEdgeStartX = Math.max(10, expectedCenter.x);
+    const sameEdgeStartY = Math.max(10, expectedCenter.y);
+    const sameEdgeDragX = Math.min(window.innerWidth - half - 20, half + 44);
+    const sameEdgeDragY = sameEdgeStartY;
+
+    orbEl!.dispatchEvent(
+      new PointerEvent('pointerdown', {
+        bubbles: true,
+        button: 0,
+        pointerId: 8,
+        clientX: sameEdgeStartX,
+        clientY: sameEdgeStartY,
+      })
+    );
+    window.dispatchEvent(
+      new PointerEvent('pointermove', {
+        bubbles: true,
+        button: 0,
+        pointerId: 8,
+        clientX: sameEdgeDragX,
+        clientY: sameEdgeDragY,
+      })
+    );
+    expect(dockEl!.style.transition).toBe('none');
+
+    window.dispatchEvent(
+      new PointerEvent('pointerup', {
+        bubbles: true,
+        button: 0,
+        pointerId: 8,
+        clientX: sameEdgeDragX,
+        clientY: sameEdgeDragY,
+      })
+    );
+
+    expect(dockEl!.style.transition).toBe(HEY_SOVRA_SNAP_TRANSITION);
+    await vi.waitFor(() => {
+      expect(dockEl!.getAttribute('data-dragging')).toBe('false');
+      expect(dockEl!.style.transition).toBe(HEY_SOVRA_SNAP_TRANSITION);
     });
   });
 });
