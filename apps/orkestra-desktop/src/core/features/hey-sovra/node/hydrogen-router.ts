@@ -49,7 +49,7 @@ export type WarmHydrogenRunnerOptions = {
 };
 
 const DEFAULT_IDLE_TIMEOUT_MS = 15 * 60_000;
-const DEFAULT_REQUEST_TIMEOUT_MS = 40_000;
+export const DEFAULT_REQUEST_TIMEOUT_MS = 18_000;
 const DEFAULT_MAX_TURNS_PER_SESSION = 20;
 const MAX_LINE_BYTES = 2 * 1024 * 1024;
 const ISOLATED_ROUTER_DIR_NAME = 'sovra-hey-router';
@@ -1033,12 +1033,13 @@ function buildRouterPrompt(input: {
     '3. Proje görevi istiyor ama hedef proje belirsizse -> intent:"clarify", hangi proje olduğunu kısaca sor.',
     '4. reply: Kısa, net, doğal konuşma Türkçesi (normal sohbette en fazla 1-2 kısa cümle; markdown, kod bloğu, dosya yolu ve teknik terim yığını yok).',
     '5. dispatch_project_task için: listedeki gerçek projectId ve projectName, 3-6 kelimelik Türkçe taskTitle, ve ek adım/plan uydurmadan YALNIZCA kullanıcının istediği işi sade ve eksiksiz aktaran agentPrompt.',
+    "6. Yalnızca aşağıda verilen 'Son mini sohbet geçmişi' bölümünü dikkate al; önceki başka konuşmaları karıştırma.",
     'JSON: {"intent":"chat"|"dispatch_project_task"|"clarify","reply":"...","projectId?":"...","projectName?":"...","taskTitle?":"...","agentPrompt?":"..."}',
     '',
     'Projeler:',
     projectLines,
     '',
-    'Son geçmiş:',
+    'Son mini sohbet geçmişi:',
     historyLines,
     '',
     `Son mesaj: ${input.userText}`,

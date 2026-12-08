@@ -16,6 +16,8 @@ import android.util.Log;
 public final class HeySovraAudioUtils {
     private static final String TAG = "HeySovraAudio";
 
+    static final double MIN_NOISE_FLOOR = 12.0;
+    static final double MAX_NOISE_FLOOR = 320.0;
     static final int NORMALIZE_MIN_PEAK = 160;
     static final int NORMALIZE_MAX_PEAK = 6_500;
     static final double NORMALIZE_TARGET_PEAK = 14_000.0;
@@ -36,11 +38,11 @@ public final class HeySovraAudioUtils {
     }
 
     public static double adaptiveThreshold(double noiseFloor, double minSpeechRms) {
-        return Math.max(minSpeechRms, noiseFloor * 2.8 + 45.0);
+        return Math.max(minSpeechRms, noiseFloor * 2.4 + 45.0);
     }
 
     public static double updateNoiseFloor(double currentFloor, double rms) {
-        return Math.min(900.0, Math.max(12.0, currentFloor * 0.94 + rms * 0.06));
+        return Math.min(MAX_NOISE_FLOOR, Math.max(MIN_NOISE_FLOOR, currentFloor * 0.94 + rms * 0.06));
     }
 
     /**

@@ -11,6 +11,7 @@ import {
 import {
   DEFAULT_HEY_SOVRA_STATE,
   type HeySovraChannel,
+  type HeySovraConversationSummary,
   type HeySovraEvent,
   type HeySovraMessage,
   type HeySovraSendMessageInput,
@@ -61,9 +62,42 @@ const processVoiceClipSpy = vi.fn(async () => ({
 }));
 
 const clearHistorySpy = vi.fn(async (_input?: { channel?: HeySovraChannel }) => {
-  currentState = { ...currentState, messages: [] };
+  currentState = {
+    ...currentState,
+    activeConversationId: undefined,
+    conversations: [],
+    messages: [],
+  };
   return currentState;
 });
+
+const newConversationSpy = vi.fn(async (_input?: { channel?: HeySovraChannel }) => {
+  currentState = {
+    ...currentState,
+    activeConversationId: 'conv-fresh',
+    messages: [],
+  };
+  return currentState;
+});
+
+const selectConversationSpy = vi.fn(
+  async (input: { conversationId: string; channel?: HeySovraChannel }) => {
+    currentState = {
+      ...currentState,
+      activeConversationId: input.conversationId,
+      messages: [
+        {
+          id: `restored-${input.conversationId}`,
+          role: 'assistant',
+          text: `Seçilen konuşma yüklendi: ${input.conversationId}`,
+          createdAt: Date.now(),
+          source: 'desktop',
+        },
+      ],
+    };
+    return currentState;
+  }
+);
 
 const cancelListenSpy = vi.fn(async (_input?: { channel?: HeySovraChannel }) => {
   currentState = { ...currentState, listeningState: 'idle' };
@@ -100,6 +134,8 @@ vi.mock('./heySovra-client', () => ({
     sendMessage: sendMessageSpy,
     processVoiceClip: processVoiceClipSpy,
     clearHistory: clearHistorySpy,
+    newConversation: newConversationSpy,
+    selectConversation: selectConversationSpy,
     cancelListen: cancelListenSpy,
     setSettings: setSettingsSpy,
     triggerWake: triggerWakeSpy,
@@ -116,8 +152,15 @@ class FakeAudio implements AudioElementLike {
 }
 
 beforeEach(() => {
+  try {
+    window.localStorage.removeItem('hey-sovra-dock-position-v2');
+  } catch {
+    // Yoksay
+  }
   currentState = {
     ...DEFAULT_HEY_SOVRA_STATE,
+    activeConversationId: undefined,
+    conversations: [],
     messages: [],
   };
   eventListeners = [];
@@ -126,6 +169,8 @@ beforeEach(() => {
   sendMessageSpy.mockClear();
   processVoiceClipSpy.mockClear();
   clearHistorySpy.mockClear();
+  newConversationSpy.mockClear();
+  selectConversationSpy.mockClear();
   cancelListenSpy.mockClear();
   setSettingsSpy.mockClear();
   triggerWakeSpy.mockClear();
@@ -574,6 +619,236 @@ describe('HeySovraDock — yüzen mini küre ve kompakt sohbet paneli', () => {
     await vi.waitFor(() => {
       expect(screen.container.textContent).toContain('Ses duyulmadı, tekrar deneyebilirsin.');
       expect(screen.container.textContent).not.toContain('Dinliyor…');
+    });
+  });
+
+  it('konuşmayı yenile tuşuna basınca newConversation({ channel: desktop }) çağırır ve geçmiş görünümünü kapatır', async () => {
+    const now = Date.now();
+    currentState = {
+      ...DEFAULT_HEY_SOVRA_STATE,
+      activeConversationId: 'conv-1',
+      conversations: [
+        {
+          id: 'conv-1',
+          title: 'Hava durumu sohbeti',
+          createdAt: now - 5 * 60_000,
+          updatedAt: now - 5 * 60_000,
+          messageCount: 2,
+          lastMessagePreview: 'İstanbul bugün güneşli görünüyor.',
+        },
+      ],
+      messages: [
+        {
+          id: 'msg-old-1',
+          role: 'user',
+          text: 'Eski konuşmadaki mesaj',
+          createdAt: now - 5 * 60_000,
+          source: 'desktop',
+        },
+      ],
+    };
+
+    const screen = await render(<HeySovraDock defaultOpen />);
+
+    await vi.waitFor(() => {
+      expect(screen.container.textContent).toContain('Eski konuşmadaki mesaj');
+    });
+
+    await screen.getByTestId('hey-sovra-history-button').click();
+    await vi.waitFor(() => {
+      expect(screen.container.querySelector('[data-testid="hey-sovra-history-view"]')).not.toBeNull();
+    });
+
+    await screen.getByTestId('hey-sovra-new-chat-button').click();
+
+    await vi.waitFor(() => {
+      expect(newConversationSpy).toHaveBeenCalledWith({ channel: 'desktop' });
+      expect(screen.container.querySelector('[data-testid="hey-sovra-history-view"]')).toBeNull();
+      expect(screen.container.textContent).toContain('Selam! Bir şeye hemen bakalım mı?');
+      expect(screen.container.textContent).not.toContain('Eski konuşmadaki mesaj');
+    });
+  });
+
+  it('geçmiş paneli son 24 saat konuşmalarını, otomatik sıfırlama notunu gösterir, konuşma seçer ve tümünü temizler', async () => {
+    const now = Date.now();
+    const pastConversations: HeySovraConversationSummary[] = [
+      {
+        id: 'conv-recent',
+        title: 'Proje durum özeti',
+        createdAt: now - 5 * 60_000,
+        updatedAt: now - 5 * 60_000,
+        messageCount: 4,
+        lastMessagePreview: 'Orkestra üzerinde 2 aktif görev var.',
+      },
+      {
+        id: 'conv-earlier',
+        title: 'Kısa hatırlatma',
+        createdAt: now - 2 * 60 * 60_000,
+        updatedAt: now - 2 * 60 * 60_000,
+        messageCount: 2,
+        lastMessagePreview: 'Akşam 7 toplantısını not aldım.',
+      },
+    ];
+
+    currentState = {
+      ...DEFAULT_HEY_SOVRA_STATE,
+      activeConversationId: 'conv-recent',
+      conversations: pastConversations,
+      messages: [
+        {
+          id: 'm-active-1',
+          role: 'assistant',
+          text: 'Aktif konuşma mesajı.',
+          createdAt: now - 5 * 60_000,
+          source: 'desktop',
+        },
+      ],
+    };
+
+    const screen = await render(<HeySovraDock defaultOpen />);
+
+    await vi.waitFor(() => {
+      expect(screen.container.querySelector('[data-testid="hey-sovra-history-badge"]')?.textContent).toBe('2');
+    });
+
+    await screen.getByTestId('hey-sovra-history-button').click();
+
+    await vi.waitFor(() => {
+      expect(screen.container.textContent).toContain('Son 24 saat · 24 saat sonra otomatik sıfırlanır');
+      expect(screen.container.textContent).toContain('Proje durum özeti');
+      expect(screen.container.textContent).toContain('5 dk önce');
+      expect(screen.container.textContent).toContain('Kısa hatırlatma');
+      expect(screen.container.textContent).toContain('2 sa önce');
+      expect(screen.container.textContent).toContain('Akşam 7 toplantısını not aldım.');
+    });
+
+    const activeRow = screen.container.querySelector('[data-testid="hey-sovra-history-item-conv-recent"]');
+    expect(activeRow?.getAttribute('aria-current')).toBe('true');
+
+    await screen.getByTestId('hey-sovra-history-item-conv-earlier').click();
+
+    await vi.waitFor(() => {
+      expect(selectConversationSpy).toHaveBeenCalledWith({
+        conversationId: 'conv-earlier',
+        channel: 'desktop',
+      });
+      expect(screen.container.querySelector('[data-testid="hey-sovra-history-view"]')).toBeNull();
+      expect(screen.container.textContent).toContain('Seçilen konuşma yüklendi: conv-earlier');
+    });
+
+    await screen.getByTestId('hey-sovra-history-button').click();
+    await vi.waitFor(() => {
+      expect(screen.container.querySelector('[data-testid="hey-sovra-history-view"]')).not.toBeNull();
+    });
+
+    await screen.getByRole('button', { name: 'Tümünü temizle' }).click();
+
+    await vi.waitFor(() => {
+      expect(clearHistorySpy).toHaveBeenCalledWith({ channel: 'desktop' });
+      expect(screen.container.querySelector('[data-testid="hey-sovra-history-view"]')).toBeNull();
+      expect(screen.container.querySelector('[data-testid="hey-sovra-history-badge"]')).toBeNull();
+    });
+
+    await screen.getByTestId('hey-sovra-history-button').click();
+    await vi.waitFor(() => {
+      expect(screen.container.textContent).toContain('Son 24 saatte kayıtlı konuşma yok');
+    });
+  });
+
+  it('gerçek Sovra logosunu render eder, boşta sağ kenarda yarım görünür ve hover ile tamamen açılır', async () => {
+    const screen = await render(<HeySovraDock />);
+
+    const orb = screen.getByTestId('hey-sovra-orb');
+    await expect.element(orb).toBeVisible();
+    await expect.element(orb).toHaveAttribute('data-dock-edge', 'right');
+    await expect.element(orb).toHaveAttribute('data-peek-state', 'peek');
+
+    const orbLogo = screen.container.querySelector(
+      '[data-testid="hey-sovra-orb"] img[data-testid="hey-sovra-logo"]'
+    ) as HTMLImageElement | null;
+    expect(orbLogo).not.toBeNull();
+    expect(orbLogo?.getAttribute('src')?.length ?? 0).toBeGreaterThan(0);
+
+    await orb.hover();
+
+    await vi.waitFor(() => {
+      expect(screen.container.querySelector('[data-testid="hey-sovra-orb"]')?.getAttribute('data-peek-state')).toBe(
+        'expanded'
+      );
+      expect(screen.container.textContent).toContain('Hey Sovra');
+    });
+
+    await orb.click();
+    await vi.waitFor(() => {
+      const panelLogo = screen.container.querySelector(
+        '[data-testid="hey-sovra-panel"] img[data-testid="hey-sovra-logo"]'
+      ) as HTMLImageElement | null;
+      expect(panelLogo).not.toBeNull();
+      expect(panelLogo?.getAttribute('src')?.length ?? 0).toBeGreaterThan(0);
+    });
+  });
+
+  it('sol kenara yakın sürükleyip bırakınca en yakın kenara (left) yapışır ve paneli ekran sınırları içinde açar', async () => {
+    const screen = await render(<HeySovraDock />);
+
+    const orbEl = screen.container.querySelector(
+      '[data-testid="hey-sovra-orb"]'
+    ) as HTMLButtonElement | null;
+    expect(orbEl).not.toBeNull();
+    expect(orbEl?.getAttribute('data-dock-edge')).toBe('right');
+
+    const rect = orbEl!.getBoundingClientRect();
+    const startX = Math.max(10, Math.min(window.innerWidth - 4, rect.left + 8));
+    const startY = Math.max(10, Math.min(window.innerHeight - 10, rect.top + rect.height / 2));
+
+    orbEl!.dispatchEvent(
+      new PointerEvent('pointerdown', {
+        bubbles: true,
+        button: 0,
+        pointerId: 1,
+        clientX: startX,
+        clientY: startY,
+      })
+    );
+    orbEl!.dispatchEvent(
+      new PointerEvent('pointermove', {
+        bubbles: true,
+        button: 0,
+        pointerId: 1,
+        clientX: 28,
+        clientY: Math.round(window.innerHeight * 0.45),
+      })
+    );
+    orbEl!.dispatchEvent(
+      new PointerEvent('pointerup', {
+        bubbles: true,
+        button: 0,
+        pointerId: 1,
+        clientX: 28,
+        clientY: Math.round(window.innerHeight * 0.45),
+      })
+    );
+
+    await vi.waitFor(() => {
+      expect(orbEl?.getAttribute('data-dock-edge')).toBe('left');
+    });
+
+    const saved = window.localStorage.getItem('hey-sovra-dock-position-v2');
+    expect(saved).not.toBeNull();
+    expect(JSON.parse(saved!) as { edge: string }).toMatchObject({ edge: 'left' });
+
+    await screen.getByTestId('hey-sovra-orb').click();
+    await vi.waitFor(() => {
+      const panel = screen.container.querySelector(
+        '[data-testid="hey-sovra-panel"]'
+      ) as HTMLElement | null;
+      expect(panel).not.toBeNull();
+      expect(panel?.getAttribute('data-dock-edge')).toBe('left');
+      const panelRect = panel!.getBoundingClientRect();
+      expect(panelRect.left).toBeGreaterThanOrEqual(15);
+      expect(panelRect.right).toBeLessThanOrEqual(window.innerWidth - 15);
+      expect(panelRect.top).toBeGreaterThanOrEqual(15);
+      expect(panelRect.bottom).toBeLessThanOrEqual(window.innerHeight - 15);
     });
   });
 });

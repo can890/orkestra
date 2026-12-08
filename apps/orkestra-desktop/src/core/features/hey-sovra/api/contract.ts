@@ -6,6 +6,7 @@ export const heySovraDomain = 'heySovra' as const;
 
 export const DEFAULT_HEY_SOVRA_MODEL_ID = 'gemini-4-hydrogen-low' as const;
 export const DEFAULT_HEY_SOVRA_HOTKEY = 'CommandOrControl+Shift+S' as const;
+export const HEY_SOVRA_CONVERSATION_TTL_MS = 24 * 60 * 60 * 1000;
 export const SUPPORTED_HEY_SOVRA_MODELS = [
   'gemini-4-hydrogen-low',
   'gemini-4-hydrogen-medium',
@@ -72,8 +73,20 @@ export const heySovraMessageSchema = z.object({
 });
 export type HeySovraMessage = z.infer<typeof heySovraMessageSchema>;
 
+export const heySovraConversationSummarySchema = z.object({
+  id: z.string(),
+  title: z.string(),
+  createdAt: z.number(),
+  updatedAt: z.number(),
+  messageCount: z.number().int().nonnegative(),
+  lastMessagePreview: z.string(),
+});
+export type HeySovraConversationSummary = z.infer<typeof heySovraConversationSummarySchema>;
+
 export const heySovraStateSchema = z.object({
   channel: heySovraChannelSchema,
+  activeConversationId: z.string(),
+  conversations: z.array(heySovraConversationSummarySchema),
   messages: z.array(heySovraMessageSchema),
   busy: z.boolean(),
   wakeWordEnabled: z.boolean(),
@@ -143,6 +156,14 @@ export const heySovraChannelInputSchema = z
   .optional();
 export type HeySovraChannelInput = z.infer<typeof heySovraChannelInputSchema>;
 
+export const heySovraSelectConversationInputSchema = z.object({
+  conversationId: z.string().min(1).max(128),
+  channel: heySovraChannelSchema.optional(),
+});
+export type HeySovraSelectConversationInput = z.infer<
+  typeof heySovraSelectConversationInputSchema
+>;
+
 export const heySovraSetSettingsInputSchema = z.object({
   channel: heySovraChannelSchema.optional(),
   wakeWordEnabled: z.boolean().optional(),
@@ -177,6 +198,14 @@ export const heySovraContract = defineContract({
   }),
   clearHistory: procedure({
     input: heySovraChannelInputSchema,
+    output: heySovraStateSchema,
+  }),
+  newConversation: procedure({
+    input: heySovraChannelInputSchema,
+    output: heySovraStateSchema,
+  }),
+  selectConversation: procedure({
+    input: heySovraSelectConversationInputSchema,
     output: heySovraStateSchema,
   }),
   cancelListen: procedure({

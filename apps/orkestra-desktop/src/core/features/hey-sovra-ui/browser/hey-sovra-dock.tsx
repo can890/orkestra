@@ -1,7 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { taskViewDef } from '@core/features/tasks/contributions/views';
 import { useNavigate } from '@core/primitives/navigation/browser/navigation-hooks';
-import { HeySovraOrb } from './hey-sovra-orb';
+import {
+  clampNumber,
+  DEFAULT_HEY_SOVRA_DOCK_POSITION,
+  HeySovraOrb,
+  type ViewportSize,
+} from './hey-sovra-orb';
 import { HeySovraPanel } from './hey-sovra-panel';
 import {
   HeySovraAudioPlayer,
@@ -12,6 +17,7 @@ import { getHeySovraClient } from './heySovra-client';
 import {
   DEFAULT_HEY_SOVRA_STATE,
   type HeySovraDispatchedTask,
+  type HeySovraDockPosition,
   type HeySovraMessage,
   type HeySovraState,
 } from './types';
@@ -28,6 +34,49 @@ export type HeySovraDockProps = {
 };
 
 const DESKTOP_CHANNEL = 'desktop' as const;
+const DOCK_POSITION_STORAGE_KEY = 'hey-sovra-dock-position-v2';
+
+function readViewportSize(): ViewportSize {
+  if (typeof window === 'undefined') {
+    return { width: 1280, height: 800 };
+  }
+  return {
+    width: Math.max(320, window.innerWidth),
+    height: Math.max(320, window.innerHeight),
+  };
+}
+
+function loadSavedDockPosition(): HeySovraDockPosition {
+  if (typeof window === 'undefined') {
+    return DEFAULT_HEY_SOVRA_DOCK_POSITION;
+  }
+  try {
+    const raw = window.localStorage.getItem(DOCK_POSITION_STORAGE_KEY);
+    if (!raw) return DEFAULT_HEY_SOVRA_DOCK_POSITION;
+    const parsed = JSON.parse(raw) as Partial<HeySovraDockPosition> | null;
+    const edge = parsed?.edge;
+    const ratio = parsed?.ratio;
+    if (
+      (edge === 'right' || edge === 'left' || edge === 'top' || edge === 'bottom') &&
+      typeof ratio === 'number' &&
+      Number.isFinite(ratio)
+    ) {
+      return { edge, ratio: clampNumber(ratio, 0, 1) };
+    }
+  } catch {
+    // localStorage erişilemiyorsa varsayılan kenar konumunu kullan.
+  }
+  return DEFAULT_HEY_SOVRA_DOCK_POSITION;
+}
+
+function persistDockPosition(position: HeySovraDockPosition): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(DOCK_POSITION_STORAGE_KEY, JSON.stringify(position));
+  } catch {
+    // Depolama dolu veya kısıtlıysa sessizce yoksay.
+  }
+}
 
 function mergeIncomingState(prev: HeySovraState, next: HeySovraState): HeySovraState {
   if (prev.messages.length === 0 || next.messages.length === 0) {
@@ -73,7 +122,27 @@ export function HeySovraDock({
   const [audioLevel, setAudioLevel] = useState(0);
   const [playingMessageId, setPlayingMessageId] = useState<string | null>(null);
   const [localError, setLocalError] = useState<string | null>(null);
-  const [offset, setOffset] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
+  const [dockPosition, setDockPosition] = useState<HeySovraDockPosition>(() =>
+    loadSavedDockPosition()
+  );
+  const [viewport, setViewport] = useState<ViewportSize>(() => readViewportSize());
+
+  useEffect(() => {
+    const handleResize = () => {
+      setViewport(readViewportSize());
+    };
+    window.addEventListener('resize', handleResize);
+    return () => window.removeEventListener('resize', handleResize);
+  }, []);
+
+  const handleDockPositionChange = useCallback((next: HeySovraDockPosition) => {
+    const normalized: HeySovraDockPosition = {
+      edge: next.edge,
+      ratio: clampNumber(next.ratio, 0, 1),
+    };
+    setDockPosition(normalized);
+    persistDockPosition(normalized);
+  }, []);
 
   const playerRef = useRef<HeySovraAudioPlayer | null>(null);
   if (!playerRef.current) {
@@ -467,6 +536,33 @@ export function HeySovraDock({
     }
   }, []);
 
+  const handleNewConversation = useCallback(async () => {
+    setLocalError(null);
+    playerRef.current?.stop();
+    try {
+      const client = await getHeySovraClient();
+      const updated = await client.newConversation({ channel: DESKTOP_CHANNEL });
+      setState(updated);
+    } catch (error) {
+      setLocalError(error instanceof Error ? error.message : 'Yeni konuşma başlatılamadı.');
+    }
+  }, []);
+
+  const handleSelectConversation = useCallback(async (conversationId: string) => {
+    setLocalError(null);
+    playerRef.current?.stop();
+    try {
+      const client = await getHeySovraClient();
+      const updated = await client.selectConversation({
+        conversationId,
+        channel: DESKTOP_CHANNEL,
+      });
+      setState((prev) => mergeIncomingState(prev, updated));
+    } catch (error) {
+      setLocalError(error instanceof Error ? error.message : 'Konuşma açılamadı.');
+    }
+  }, []);
+
   const handlePlayMessageAudio = useCallback(
     (message: HeySovraMessage) => {
       if (!message.audioBase64) return;
@@ -508,7 +604,8 @@ export function HeySovraDock({
           audioLevel={audioLevel}
           playingMessageId={playingMessageId}
           localError={localError}
-          offset={offset}
+          dockPosition={dockPosition}
+          viewport={viewport}
           onClose={handleClosePanel}
           onSendMessage={(text) => {
             void handleSendMessage(text);
@@ -522,6 +619,12 @@ export function HeySovraDock({
           }}
           onClearHistory={() => {
             void handleClearHistory();
+          }}
+          onNewConversation={() => {
+            void handleNewConversation();
+          }}
+          onSelectConversation={(conversationId) => {
+            void handleSelectConversation(conversationId);
           }}
           onPlayMessageAudio={handlePlayMessageAudio}
           onStopAudio={handleStopAudio}
@@ -539,8 +642,9 @@ export function HeySovraDock({
         wakeActive={wakeActive}
         hotkey={state.hotkey}
         audioLevel={audioLevel}
-        offset={offset}
-        onOffsetChange={setOffset}
+        dockPosition={dockPosition}
+        viewport={viewport}
+        onDockPositionChange={handleDockPositionChange}
         onToggle={() => {
           if (open) {
             handleClosePanel();

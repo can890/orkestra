@@ -357,6 +357,8 @@ ve PTY, dosya okuma/yazma, ayar değiştirme, proje/görev oluşturma-silme, MCP
 | `heySovra.sendMessage` | `{text(1..4000), source?, includeAudio?, preferredProvider?}`; Hydrogen yönlendiricisine mesaj gönderir ve gerekirse hedef projede görev açar |
 | `heySovra.processVoiceClip` | `{pcm16Base64(16..2400000), sampleRate?(8000..48000), mode:"wake-check"\|"command", source, includeAudio?}`; yerel Türkçe STT ile uyandırma/komut çözer ve opsiyonel sesli yanıt döner. Arka plan `heySovra` yardımcı kanalında da sıkı şema korumasıyla açık (`notifications` kanalında kapalı) |
 | `heySovra.clearHistory` | `{channel?:"mobile"}?`; yalnızca mobil Hey Sovra mini sohbet geçmişini temizler |
+| `heySovra.newConversation` | `{channel?:"mobile"}?`; mobil kanalda mevcut konuşmayı son 24 saatlik arşivde bırakıp yeni boş konuşma başlatır |
+| `heySovra.selectConversation` | `{conversationId(1..128), channel?:"mobile"}`; mobil kanalda son 24 saatteki kayıtlı bir konuşmaya geçer |
 | `heySovra.cancelListen` | `{channel?:"mobile"}?`; mobil Hey Sovra dinleme durumunu (`listening`/`wake-detected`) temiz biçimde boşta durumuna döndürür |
 | `heySovra.setSettings` | `{autoSpeakReplies, channel?:"mobile"}`; uzak oturumda yalnızca mobil kanalın sesli okuma tercihini değiştirir (arka plan servisi veya model ayarına izin verilmez) |
 | `agentActivity.getSnapshot` | Ajan etkinliği snapshot'ı (yalnızca uzak yüzeyde; §4.5). Arka plan `notifications` kanalında da açık |

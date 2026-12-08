@@ -37,8 +37,9 @@ MAX_SPEECH_FRAMES = 60          # ~6.0 sn üst pencere
 PRE_ROLL_FRAMES = 3             # ~0.3 sn konuşma öncesi tampon
 WAKE_COOLDOWN_SEC = 2.2
 BRIDGE_META_REFRESH_SEC = 0.4
-CHIME_DRAIN_FRAMES = 3          # ~0.30 sn uyandırma sesi yankı boşaltma
-FOLLOWUP_WAIT_FRAMES = 55       # ~5.5 sn takip komutu bekleme
+CHIME_DRAIN_FRAMES = 5          # ~0.45-0.50 sn uyandırma sesi yankı boşaltma
+FOLLOWUP_WAIT_FRAMES = 65       # ~6.5 sn takip komutu bekleme
+FOLLOWUP_MIN_VOICED_FRAMES = 3  # ~0.30 sn (en az 3 sesli kare) gerçek konuşma eşiği
 FOLLOWUP_SILENCE_FRAMES = 9     # ~0.85-0.9 sn sessizlik -> takip komutu bitti
 FOLLOWUP_MAX_FRAMES = 100       # ~10.0 sn takip komutu üst süresi
 
@@ -422,7 +423,7 @@ def _capture_followup_command(
     if audio_proc.stdout is None:
         return [], noise_floor, False
 
-    # Uyandırma çınlamasının (Pop.aiff) mikrofondaki yankısını boşalt.
+    # Uyandırma çınlamasının (Pop.aiff) mikrofondaki yankısını tamamen boşalt (~450-500 ms).
     for _ in range(CHIME_DRAIN_FRAMES):
         if _STOP:
             return [], noise_floor, False
@@ -433,6 +434,8 @@ def _capture_followup_command(
     pre_roll: collections.deque[bytes] = collections.deque(maxlen=PRE_ROLL_FRAMES)
     captured: list[bytes] = []
     started = False
+    voiced_frames = 0
+    candidate_frames = 0
     wait_frames = 0
     silent_frames = 0
 
@@ -448,6 +451,8 @@ def _capture_followup_command(
             pre_roll.append(frame)
             if rms >= cmd_threshold:
                 started = True
+                voiced_frames = 1
+                candidate_frames = 1
                 silent_frames = 0
                 captured = list(pre_roll)
             else:
@@ -458,12 +463,31 @@ def _capture_followup_command(
             continue
 
         captured.append(frame)
+        candidate_frames += 1
         if rms < cmd_threshold:
             silent_frames += 1
         else:
+            voiced_frames += 1
             silent_frames = 0
 
-        if silent_frames >= FOLLOWUP_SILENCE_FRAMES or len(captured) >= FOLLOWUP_MAX_FRAMES:
+        if silent_frames >= FOLLOWUP_SILENCE_FRAMES:
+            if voiced_frames < FOLLOWUP_MIN_VOICED_FRAMES:
+                # 3 sesli kareden kısa pop/çıt yankısını at ve kalan 6.5 sn penceresinde beklemeyi sürdür.
+                wait_frames += candidate_frames
+                captured = []
+                started = False
+                voiced_frames = 0
+                candidate_frames = 0
+                silent_frames = 0
+                pre_roll.clear()
+                if wait_frames >= FOLLOWUP_WAIT_FRAMES:
+                    return [], noise_floor, True
+                continue
+            return captured, noise_floor, True
+
+        if len(captured) >= FOLLOWUP_MAX_FRAMES:
+            if voiced_frames < FOLLOWUP_MIN_VOICED_FRAMES:
+                return [], noise_floor, True
             return captured, noise_floor, True
 
     return captured, noise_floor, False

@@ -4,14 +4,17 @@ import type { Logger } from '@orkestra/shared/logger';
 import {
   DEFAULT_HEY_SOVRA_HOTKEY,
   DEFAULT_HEY_SOVRA_MODEL_ID,
+  HEY_SOVRA_CONVERSATION_TTL_MS,
   heySovraContract,
   type HeySovraChannel,
   type HeySovraChannelInput,
+  type HeySovraConversationSummary,
   type HeySovraDispatchedTask,
   type HeySovraListeningState,
   type HeySovraMessage,
   type HeySovraProcessVoiceClipInput,
   type HeySovraProcessVoiceClipOutput,
+  type HeySovraSelectConversationInput,
   type HeySovraSendMessageInput,
   type HeySovraSendMessageOutput,
   type HeySovraSetSettingsInput,
@@ -34,10 +37,16 @@ import type { MacWakeDaemonStatus } from './mac-wake-daemon';
 import { detectHeySovraWake } from './wake-word';
 
 const MAX_STORED_MESSAGES = 60;
+const MAX_STORED_CONVERSATIONS = 30;
+const MAX_CONVERSATION_TITLE_CHARS = 48;
+const MAX_PREVIEW_CHARS = 120;
+const DEFAULT_CONVERSATION_TITLE = 'Yeni konuşma';
 const MAX_REPLY_AUDIO_BYTES = Math.floor(2.5 * 1024 * 1024);
 const STREAM_CHUNK_RAW_BYTES = 160_000;
 const DEFAULT_PROVIDER_ID = 'antigravity';
 const DEFAULT_LISTEN_WATCHDOG_MS = 16_000;
+export const BUSY_WATCHDOG_MS = 35_000;
+const PRUNE_SWEEP_INTERVAL_MS = 15 * 60_000;
 
 export function resolveChannelForSource(source?: HeySovraSource): HeySovraChannel {
   return source === 'mobile' || source === 'wake-mobile' ? 'mobile' : 'desktop';
@@ -62,9 +71,22 @@ const DEFAULT_SETTINGS: HeySovraPersistedSettings = {
   lastWakeAt: null,
 };
 
+export type HeySovraPersistedConversation = {
+  id: string;
+  title: string;
+  createdAt: number;
+  updatedAt: number;
+  messages: HeySovraMessage[];
+};
+
 export type HeySovraStore = {
   getHistory(channel: HeySovraChannel): Promise<HeySovraMessage[]>;
   setHistory(channel: HeySovraChannel, messages: readonly HeySovraMessage[]): Promise<void>;
+  getConversations?(channel: HeySovraChannel): Promise<HeySovraPersistedConversation[] | null>;
+  setConversations?(
+    channel: HeySovraChannel,
+    conversations: readonly HeySovraPersistedConversation[]
+  ): Promise<void>;
   getSettings(): Promise<HeySovraPersistedSettings>;
   setSettings(settings: HeySovraPersistedSettings): Promise<void>;
 };
@@ -73,32 +95,75 @@ type HeySovraKvSchema = {
   history: HeySovraMessage[];
   historyDesktop: HeySovraMessage[];
   historyMobile: HeySovraMessage[];
+  conversationsDesktop: HeySovraPersistedConversation[];
+  conversationsMobile: HeySovraPersistedConversation[];
   settings: Partial<HeySovraPersistedSettings>;
 };
 
-export function createDbHeySovraStore(db: AppDb, logger?: Logger): HeySovraStore {
+export function createDbHeySovraStore(
+  db: AppDb,
+  logger?: Logger,
+  now: () => number = Date.now
+): HeySovraStore {
   const kv = new AppDbKeyValueStore<HeySovraKvSchema>(db, 'hey-sovra', logger);
+  const getHistory = async (channel: HeySovraChannel): Promise<HeySovraMessage[]> => {
+    const key = channel === 'mobile' ? 'historyMobile' : 'historyDesktop';
+    const stored = await kv.get(key).catch(() => null);
+    if (Array.isArray(stored)) {
+      return stored.slice(-MAX_STORED_MESSAGES).map(stripAudioFields);
+    }
+    // Eski tekil `history` anahtarı yalnızca masaüstü kanalına taşınır; mobile asla sızdırılmaz.
+    if (channel === 'desktop') {
+      const legacy = await kv.get('history').catch(() => null);
+      if (Array.isArray(legacy)) {
+        const migrated = legacy.slice(-MAX_STORED_MESSAGES).map(stripAudioFields);
+        await kv.set('historyDesktop', migrated).catch(() => {});
+        return migrated;
+      }
+    }
+    return [];
+  };
+
   return {
-    async getHistory(channel) {
-      const key = channel === 'mobile' ? 'historyMobile' : 'historyDesktop';
-      const stored = await kv.get(key).catch(() => null);
-      if (Array.isArray(stored)) {
-        return stored.slice(-MAX_STORED_MESSAGES).map(stripAudioFields);
-      }
-      // Eski tekil `history` anahtarı yalnızca masaüstü kanalına taşınır; mobile asla sızdırılmaz.
-      if (channel === 'desktop') {
-        const legacy = await kv.get('history').catch(() => null);
-        if (Array.isArray(legacy)) {
-          const migrated = legacy.slice(-MAX_STORED_MESSAGES).map(stripAudioFields);
-          await kv.set('historyDesktop', migrated).catch(() => {});
-          return migrated;
-        }
-      }
-      return [];
-    },
+    getHistory,
     async setHistory(channel, messages) {
       const key = channel === 'mobile' ? 'historyMobile' : 'historyDesktop';
       const sanitized = messages.slice(-MAX_STORED_MESSAGES).map(stripAudioFields);
+      await kv.set(key, sanitized);
+    },
+    async getConversations(channel) {
+      const key = channel === 'mobile' ? 'conversationsMobile' : 'conversationsDesktop';
+      const stored = await kv.get(key).catch(() => null);
+      if (Array.isArray(stored)) {
+        return stored
+          .map((item) => sanitizePersistedConversation(item, now()))
+          .filter((item): item is HeySovraPersistedConversation => item !== null)
+          .sort((a, b) => b.updatedAt - a.updatedAt || b.createdAt - a.createdAt)
+          .slice(0, MAX_STORED_CONVERSATIONS);
+      }
+
+      const legacy = await getHistory(channel);
+      const currentNow = now();
+      const cutoff = currentNow - HEY_SOVRA_CONVERSATION_TTL_MS;
+      const validLegacy = legacy.filter((m) => m.createdAt >= cutoff);
+      const migrated = conversationFromLegacyMessages(validLegacy, currentNow);
+      const result = migrated ? [migrated] : [];
+      if (migrated || legacy.length > 0) {
+        await kv.set(key, result).catch(() => {});
+      }
+      return result;
+    },
+    async setConversations(channel, conversations) {
+      const key = channel === 'mobile' ? 'conversationsMobile' : 'conversationsDesktop';
+      const currentNow = now();
+      const sanitized = conversations
+        .map((item) => sanitizePersistedConversation(item, currentNow))
+        .filter(
+          (item): item is HeySovraPersistedConversation =>
+            item !== null && item.messages.length > 0
+        )
+        .sort((a, b) => b.updatedAt - a.updatedAt || b.createdAt - a.createdAt)
+        .slice(0, MAX_STORED_CONVERSATIONS);
       await kv.set(key, sanitized);
     },
     async getSettings() {
@@ -203,27 +268,114 @@ export type HeySovraServiceDeps = {
   readonly showMainWindow?: () => void;
   readonly hotkey?: string;
   readonly listenWatchdogMs?: number;
+  readonly busyWatchdogMs?: number;
   readonly now?: () => number;
   readonly logger?: Pick<Logger, 'info' | 'warn' | 'debug'>;
 };
 
 type ChannelRuntime = {
-  messages: HeySovraMessage[];
+  conversations: HeySovraPersistedConversation[];
+  activeConversationId: string;
+  freshConversationFromWake: boolean;
   busy: boolean;
+  turnSeq: number;
   listeningState: HeySovraListeningState;
   lastError: string | null;
   chain: Promise<unknown>;
   listenWatchdog: ReturnType<typeof setTimeout> | null;
+  busyWatchdog: ReturnType<typeof setTimeout> | null;
 };
 
-function createChannelRuntime(initialListeningState: HeySovraListeningState): ChannelRuntime {
+function deriveConversationTitle(text: string): string {
+  const normalized = text.replace(/\s+/g, ' ').trim();
+  if (!normalized) return DEFAULT_CONVERSATION_TITLE;
+  if (normalized.length <= MAX_CONVERSATION_TITLE_CHARS) return normalized;
+  return `${normalized.slice(0, MAX_CONVERSATION_TITLE_CHARS - 1).trimEnd()}…`;
+}
+
+function deriveMessagePreview(text: string): string {
+  const normalized = text.replace(/\s+/g, ' ').trim();
+  if (normalized.length <= MAX_PREVIEW_CHARS) return normalized;
+  return `${normalized.slice(0, MAX_PREVIEW_CHARS - 1).trimEnd()}…`;
+}
+
+function createEmptyConversation(now: number): HeySovraPersistedConversation {
   return {
+    id: randomUUID(),
+    title: DEFAULT_CONVERSATION_TITLE,
+    createdAt: now,
+    updatedAt: now,
     messages: [],
+  };
+}
+
+function conversationFromLegacyMessages(
+  messages: readonly HeySovraMessage[],
+  now: number
+): HeySovraPersistedConversation | null {
+  const clean = messages.slice(-MAX_STORED_MESSAGES).map(stripAudioFields);
+  if (clean.length === 0) return null;
+  const firstUser = clean.find((m) => m.role === 'user');
+  const createdAt = clean[0]?.createdAt ?? now;
+  const updatedAt = clean[clean.length - 1]?.createdAt ?? now;
+  return {
+    id: randomUUID(),
+    title: deriveConversationTitle(firstUser?.text ?? clean[0]?.text ?? ''),
+    createdAt,
+    updatedAt,
+    messages: clean,
+  };
+}
+
+function sanitizePersistedConversation(
+  raw: HeySovraPersistedConversation,
+  fallbackNow: number
+): HeySovraPersistedConversation | null {
+  if (!raw || typeof raw !== 'object' || typeof raw.id !== 'string' || !raw.id.trim()) {
+    return null;
+  }
+  const messages = Array.isArray(raw.messages)
+    ? raw.messages.slice(-MAX_STORED_MESSAGES).map(stripAudioFields)
+    : [];
+  const firstUser = messages.find((m) => m.role === 'user');
+  const title =
+    typeof raw.title === 'string' && raw.title.trim()
+      ? deriveConversationTitle(raw.title)
+      : deriveConversationTitle(firstUser?.text ?? '');
+  const fallbackTs = messages[messages.length - 1]?.createdAt ?? fallbackNow;
+  const createdAt =
+    typeof raw.createdAt === 'number' && Number.isFinite(raw.createdAt)
+      ? raw.createdAt
+      : (messages[0]?.createdAt ?? fallbackTs);
+  const updatedAt =
+    typeof raw.updatedAt === 'number' && Number.isFinite(raw.updatedAt)
+      ? raw.updatedAt
+      : fallbackTs;
+  return {
+    id: raw.id.trim(),
+    title,
+    createdAt,
+    updatedAt,
+    messages,
+  };
+}
+
+function createChannelRuntime(
+  initialListeningState: HeySovraListeningState,
+  now: number
+): ChannelRuntime {
+  const initial = createEmptyConversation(now);
+  return {
+    conversations: [initial],
+    activeConversationId: initial.id,
+    freshConversationFromWake: false,
     busy: false,
+    turnSeq: 0,
     listeningState: initialListeningState,
     lastError: null,
     chain: Promise.resolve(),
     listenWatchdog: null,
+    busyWatchdog: null,
   };
 }
 
@@ -275,10 +427,7 @@ function estimateSpeechDurationMs(replyText: string, durationMs?: number): numbe
 export class HeySovraService {
   readonly eventHost = createEventStreamHost(heySovraContract.events);
 
-  private readonly channels: Record<HeySovraChannel, ChannelRuntime> = {
-    desktop: createChannelRuntime('off'),
-    mobile: createChannelRuntime('idle'),
-  };
+  private readonly channels: Record<HeySovraChannel, ChannelRuntime>;
   private settings: HeySovraPersistedSettings = { ...DEFAULT_SETTINGS };
   private hydrated = false;
   private hydratePromise: Promise<void> | null = null;
@@ -291,8 +440,19 @@ export class HeySovraService {
     bridgePort: null,
   };
   private lastSyncedHotwordsKey = '';
+  private pruneTimer: ReturnType<typeof setInterval> | null = null;
 
-  constructor(private readonly deps: HeySovraServiceDeps) {}
+  constructor(private readonly deps: HeySovraServiceDeps) {
+    const initialNow = this.now();
+    this.channels = {
+      desktop: createChannelRuntime('off', initialNow),
+      mobile: createChannelRuntime('idle', initialNow),
+    };
+    this.pruneTimer = setInterval(() => {
+      void this.sweepExpiredConversations();
+    }, PRUNE_SWEEP_INTERVAL_MS);
+    this.pruneTimer.unref();
+  }
 
   private now(): number {
     return (this.deps.now ?? Date.now)();
@@ -304,6 +464,10 @@ export class HeySovraService {
 
   private get listenWatchdogMs(): number {
     return this.deps.listenWatchdogMs ?? DEFAULT_LISTEN_WATCHDOG_MS;
+  }
+
+  private get busyWatchdogMs(): number {
+    return this.deps.busyWatchdogMs ?? BUSY_WATCHDOG_MS;
   }
 
   private idleStateFor(channel: HeySovraChannel): HeySovraListeningState {
@@ -328,6 +492,25 @@ export class HeySovraService {
       clearTimeout(ch.listenWatchdog);
       ch.listenWatchdog = null;
     }
+  }
+
+  private clearBusyWatchdog(channel: HeySovraChannel): void {
+    const ch = this.channels[channel];
+    if (ch.busyWatchdog) {
+      clearTimeout(ch.busyWatchdog);
+      ch.busyWatchdog = null;
+    }
+  }
+
+  private armBusyWatchdog(channel: HeySovraChannel, onTimeout: () => void): void {
+    this.clearBusyWatchdog(channel);
+    if (this.disposed || this.busyWatchdogMs <= 0) return;
+    const ch = this.channels[channel];
+    ch.busyWatchdog = setTimeout(() => {
+      ch.busyWatchdog = null;
+      onTimeout();
+    }, this.busyWatchdogMs);
+    ch.busyWatchdog.unref();
   }
 
   private armListenWatchdog(channel: HeySovraChannel): void {
@@ -355,26 +538,197 @@ export class HeySovraService {
     }
   }
 
+  private getActiveConversation(channel: HeySovraChannel): HeySovraPersistedConversation {
+    const ch = this.channels[channel];
+    const found = ch.conversations.find((c) => c.id === ch.activeConversationId);
+    if (found) return found;
+    const fresh = createEmptyConversation(this.now());
+    ch.conversations.unshift(fresh);
+    ch.activeConversationId = fresh.id;
+    return fresh;
+  }
+
+  private pruneExpiredConversations(channel: HeySovraChannel): boolean {
+    const ch = this.channels[channel];
+    const now = this.now();
+    const cutoff = now - HEY_SOVRA_CONVERSATION_TTL_MS;
+    let removedOrTrimmed = false;
+
+    const keptNonEmpty: HeySovraPersistedConversation[] = [];
+    let activeEmpty: HeySovraPersistedConversation | null = null;
+
+    for (const conv of ch.conversations) {
+      if (conv.messages.length === 0) {
+        if (conv.id === ch.activeConversationId && conv.updatedAt >= cutoff) {
+          activeEmpty = conv;
+        }
+        continue;
+      }
+
+      const validMessages = conv.messages.filter((m) => m.createdAt >= cutoff);
+      if (validMessages.length === 0) {
+        removedOrTrimmed = true;
+        continue;
+      }
+
+      const latestMsgAt = validMessages[validMessages.length - 1]!.createdAt;
+      const effectiveUpdatedAt =
+        validMessages.length < conv.messages.length
+          ? latestMsgAt
+          : Math.max(conv.updatedAt, latestMsgAt);
+
+      if (effectiveUpdatedAt < cutoff) {
+        removedOrTrimmed = true;
+        continue;
+      }
+
+      if (validMessages.length < conv.messages.length) {
+        removedOrTrimmed = true;
+        const firstUser = validMessages.find((m) => m.role === 'user');
+        keptNonEmpty.push({
+          ...conv,
+          title:
+            conv.title && conv.title !== DEFAULT_CONVERSATION_TITLE
+              ? conv.title
+              : deriveConversationTitle(firstUser?.text ?? validMessages[0]?.text ?? ''),
+          createdAt: validMessages[0]!.createdAt,
+          updatedAt: effectiveUpdatedAt,
+          messages: validMessages.slice(-MAX_STORED_MESSAGES),
+        });
+      } else {
+        keptNonEmpty.push(conv);
+      }
+    }
+
+    keptNonEmpty.sort((a, b) => b.updatedAt - a.updatedAt || b.createdAt - a.createdAt);
+    if (keptNonEmpty.length > MAX_STORED_CONVERSATIONS) {
+      keptNonEmpty.length = MAX_STORED_CONVERSATIONS;
+      removedOrTrimmed = true;
+    }
+
+    const nextList: HeySovraPersistedConversation[] = activeEmpty
+      ? [activeEmpty, ...keptNonEmpty]
+      : [...keptNonEmpty];
+
+    const activeStillExists = nextList.some((c) => c.id === ch.activeConversationId);
+    if (!activeStillExists) {
+      const fresh = createEmptyConversation(now);
+      nextList.unshift(fresh);
+      ch.activeConversationId = fresh.id;
+    }
+
+    ch.conversations = nextList;
+    return removedOrTrimmed;
+  }
+
+  private startFreshConversationUnlocked(channel: HeySovraChannel): boolean {
+    const ch = this.channels[channel];
+    const pruned = this.pruneExpiredConversations(channel);
+    const active = this.getActiveConversation(channel);
+    const now = this.now();
+    ch.lastError = null;
+    if (active.messages.length === 0) {
+      active.updatedAt = now;
+      return pruned;
+    }
+    const fresh = createEmptyConversation(now);
+    ch.conversations = [
+      fresh,
+      ...ch.conversations
+        .filter((c) => c.messages.length > 0)
+        .sort((a, b) => b.updatedAt - a.updatedAt || b.createdAt - a.createdAt)
+        .slice(0, MAX_STORED_CONVERSATIONS),
+    ];
+    ch.activeConversationId = fresh.id;
+    return true;
+  }
+
+  private async persistChannelConversations(channel: HeySovraChannel): Promise<void> {
+    const ch = this.channels[channel];
+    const nonEmpty = ch.conversations
+      .filter((c) => c.messages.length > 0)
+      .sort((a, b) => b.updatedAt - a.updatedAt || b.createdAt - a.createdAt)
+      .slice(0, MAX_STORED_CONVERSATIONS)
+      .map((c) => ({
+        ...c,
+        messages: c.messages.slice(-MAX_STORED_MESSAGES).map(stripAudioFields),
+      }));
+
+    if (this.deps.store.setConversations) {
+      await this.deps.store.setConversations(channel, nonEmpty);
+    } else {
+      const active = this.getActiveConversation(channel);
+      await this.deps.store.setHistory(
+        channel,
+        active.messages.slice(-MAX_STORED_MESSAGES).map(stripAudioFields)
+      );
+    }
+  }
+
+  private async sweepExpiredConversations(): Promise<void> {
+    if (this.disposed || !this.hydrated) return;
+    for (const channel of ['desktop', 'mobile'] as const) {
+      await this.exclusiveForChannel(channel, async () => {
+        if (this.disposed) return;
+        if (this.pruneExpiredConversations(channel)) {
+          await this.persistChannelConversations(channel).catch(() => {});
+          this.emitState(channel);
+        }
+      });
+    }
+  }
+
+  private async loadChannelFromStore(channel: HeySovraChannel): Promise<boolean> {
+    const now = this.now();
+    let loaded: HeySovraPersistedConversation[] | null = null;
+    if (this.deps.store.getConversations) {
+      const fromStore = await this.deps.store.getConversations(channel);
+      if (Array.isArray(fromStore)) {
+        loaded = fromStore
+          .map((item) => sanitizePersistedConversation(item, now))
+          .filter((item): item is HeySovraPersistedConversation => item !== null)
+          .sort((a, b) => b.updatedAt - a.updatedAt || b.createdAt - a.createdAt)
+          .slice(0, MAX_STORED_CONVERSATIONS);
+      }
+    }
+    if (loaded === null) {
+      const legacyHistory = await this.deps.store.getHistory(channel);
+      const migrated = conversationFromLegacyMessages(legacyHistory, now);
+      loaded = migrated ? [migrated] : [];
+    }
+
+    const ch = this.channels[channel];
+    if (loaded.length > 0) {
+      ch.conversations = loaded;
+      ch.activeConversationId = loaded[0]!.id;
+    } else {
+      const fresh = createEmptyConversation(now);
+      ch.conversations = [fresh];
+      ch.activeConversationId = fresh.id;
+    }
+    return this.pruneExpiredConversations(channel);
+  }
+
   private async ensureHydrated(): Promise<void> {
     if (this.hydrated) return;
     if (!this.hydratePromise) {
       this.hydratePromise = (async () => {
-        const [desktopHistory, mobileHistory, settings, daemonStatus] = await Promise.all([
-          this.deps.store.getHistory('desktop'),
-          this.deps.store.getHistory('mobile'),
+        const [desktopPruned, mobilePruned, settings, daemonStatus] = await Promise.all([
+          this.loadChannelFromStore('desktop'),
+          this.loadChannelFromStore('mobile'),
           this.deps.store.getSettings(),
           this.deps.daemon?.getStatus().catch(() => null) ?? Promise.resolve(null),
         ]);
-        this.channels.desktop.messages = desktopHistory
-          .slice(-MAX_STORED_MESSAGES)
-          .map(stripAudioFields);
-        this.channels.mobile.messages = mobileHistory
-          .slice(-MAX_STORED_MESSAGES)
-          .map(stripAudioFields);
         this.settings = settings;
         if (daemonStatus) this.daemonStatus = daemonStatus;
         this.channels.desktop.listeningState = this.idleStateFor('desktop');
         this.channels.mobile.listeningState = this.idleStateFor('mobile');
+        if (desktopPruned) {
+          await this.persistChannelConversations('desktop').catch(() => {});
+        }
+        if (mobilePruned) {
+          await this.persistChannelConversations('mobile').catch(() => {});
+        }
         this.hydrated = true;
       })();
     }
@@ -417,9 +771,24 @@ export class HeySovraService {
 
   private buildState(channel: HeySovraChannel): HeySovraState {
     const ch = this.channels[channel];
+    const active = this.getActiveConversation(channel);
+    const conversations: HeySovraConversationSummary[] = ch.conversations
+      .filter((c) => c.messages.length > 0)
+      .sort((a, b) => b.updatedAt - a.updatedAt || b.createdAt - a.createdAt)
+      .map((c) => ({
+        id: c.id,
+        title: c.title || DEFAULT_CONVERSATION_TITLE,
+        createdAt: c.createdAt,
+        updatedAt: c.updatedAt,
+        messageCount: c.messages.length,
+        lastMessagePreview: deriveMessagePreview(c.messages[c.messages.length - 1]?.text ?? ''),
+      }));
+
     return {
       channel,
-      messages: ch.messages.map((m) => ({ ...m })),
+      activeConversationId: ch.activeConversationId,
+      conversations,
+      messages: active.messages.map((m) => ({ ...m })),
       busy: ch.busy,
       wakeWordEnabled: this.settings.wakeWordEnabled,
       backgroundDaemonInstalled: this.daemonStatus.installed,
@@ -444,6 +813,9 @@ export class HeySovraService {
   async getState(input?: HeySovraChannelInput): Promise<HeySovraState> {
     const channel: HeySovraChannel = input?.channel ?? 'desktop';
     await this.ensureHydrated();
+    if (!this.channels[channel].busy && this.pruneExpiredConversations(channel)) {
+      await this.persistChannelConversations(channel);
+    }
     await this.refreshDaemonStatus();
     return this.buildState(channel);
   }
@@ -453,11 +825,59 @@ export class HeySovraService {
     return this.exclusiveForChannel(channel, async () => {
       await this.ensureHydrated();
       const ch = this.channels[channel];
-      ch.messages = [];
+      const fresh = createEmptyConversation(this.now());
+      ch.conversations = [fresh];
+      ch.activeConversationId = fresh.id;
+      ch.freshConversationFromWake = false;
       ch.lastError = null;
-      await this.deps.store.setHistory(channel, []);
+      await this.persistChannelConversations(channel);
+      if (this.deps.store.setConversations) {
+        await this.deps.store.setHistory(channel, []).catch(() => {});
+      }
       const state = this.buildState(channel);
       this.eventHost.emit(undefined, { type: 'state', channel, state });
+      return state;
+    });
+  }
+
+  async newConversation(input?: HeySovraChannelInput): Promise<HeySovraState> {
+    const channel: HeySovraChannel = input?.channel ?? 'desktop';
+    return this.exclusiveForChannel(channel, async () => {
+      await this.ensureHydrated();
+      const ch = this.channels[channel];
+      ch.freshConversationFromWake = false;
+      const changed = this.startFreshConversationUnlocked(channel);
+      if (changed) {
+        await this.persistChannelConversations(channel);
+      }
+      const state = this.buildState(channel);
+      this.eventHost.emit(undefined, { type: 'state', channel, state });
+      return state;
+    });
+  }
+
+  async selectConversation(input: HeySovraSelectConversationInput): Promise<HeySovraState> {
+    const channel: HeySovraChannel = input.channel ?? 'desktop';
+    return this.exclusiveForChannel(channel, async () => {
+      await this.ensureHydrated();
+      const pruned = this.pruneExpiredConversations(channel);
+      const ch = this.channels[channel];
+      const target = ch.conversations.find((c) => c.id === input.conversationId);
+      if (target) {
+        ch.activeConversationId = target.id;
+        ch.lastError = null;
+        ch.freshConversationFromWake = false;
+        ch.conversations = ch.conversations.filter(
+          (c) => c.messages.length > 0 || c.id === ch.activeConversationId
+        );
+      }
+      if (pruned) {
+        await this.persistChannelConversations(channel);
+      }
+      const state = this.buildState(channel);
+      if (target || pruned) {
+        this.eventHost.emit(undefined, { type: 'state', channel, state });
+      }
       return state;
     });
   }
@@ -467,6 +887,7 @@ export class HeySovraService {
     await this.ensureHydrated();
     const ch = this.channels[channel];
     this.clearListenWatchdog(channel);
+    ch.freshConversationFromWake = false;
     if (ch.listeningState === 'listening' || ch.listeningState === 'wake-detected') {
       ch.listeningState = this.idleStateFor(channel);
     }
@@ -530,6 +951,10 @@ export class HeySovraService {
     if (phase === 'cancelled') {
       this.clearListenWatchdog(channel);
       const ch = this.channels.desktop;
+      ch.freshConversationFromWake = false;
+      if (this.pruneExpiredConversations(channel)) {
+        await this.persistChannelConversations(channel);
+      }
       if (!ch.busy) {
         ch.listeningState = this.idleStateFor(channel);
       }
@@ -542,9 +967,14 @@ export class HeySovraService {
 
     if (phase === 'listening') {
       await this.exclusiveForChannel(channel, async () => {
+        const changed = this.startFreshConversationUnlocked(channel);
+        this.channels.desktop.freshConversationFromWake = true;
         this.settings = { ...this.settings, lastWakeAt: this.now() };
         this.channels.desktop.lastError = null;
         this.setListeningState(channel, 'listening');
+        if (changed) {
+          await this.persistChannelConversations(channel);
+        }
         await this.deps.store.setSettings(this.settings);
         this.eventHost.emit(undefined, {
           type: 'wake',
@@ -560,9 +990,20 @@ export class HeySovraService {
 
     if (phase === 'command' || commandText) {
       await this.exclusiveForChannel(channel, async () => {
+        const ch = this.channels.desktop;
+        let changed = this.pruneExpiredConversations(channel);
+        if (!ch.freshConversationFromWake) {
+          if (this.startFreshConversationUnlocked(channel)) {
+            changed = true;
+          }
+        }
+        ch.freshConversationFromWake = false;
         this.settings = { ...this.settings, lastWakeAt: this.now() };
-        this.channels.desktop.lastError = null;
+        ch.lastError = null;
         this.setListeningState(channel, commandText ? 'thinking' : this.idleStateFor(channel));
+        if (changed) {
+          await this.persistChannelConversations(channel);
+        }
         await this.deps.store.setSettings(this.settings);
         this.eventHost.emit(undefined, {
           type: 'wake',
@@ -587,6 +1028,9 @@ export class HeySovraService {
     }
 
     await this.exclusiveForChannel(channel, async () => {
+      if (this.pruneExpiredConversations(channel)) {
+        await this.persistChannelConversations(channel);
+      }
       this.settings = { ...this.settings, lastWakeAt: this.now() };
       this.channels.desktop.lastError = null;
       this.setListeningState(channel, 'wake-detected');
@@ -615,6 +1059,9 @@ export class HeySovraService {
     const channel = resolveChannelForSource(input.source);
     return this.exclusiveForChannel(channel, async () => {
       await this.ensureHydrated();
+      if (this.pruneExpiredConversations(channel)) {
+        await this.persistChannelConversations(channel);
+      }
 
       const projects = await this.deps.listProjects().catch(() => []);
       this.syncDaemonHotwords(projects);
@@ -646,11 +1093,16 @@ export class HeySovraService {
           };
         }
 
+        const changed = this.startFreshConversationUnlocked(channel);
         this.settings = { ...this.settings, lastWakeAt: this.now() };
         this.channels[channel].lastError = null;
+        if (changed) {
+          await this.persistChannelConversations(channel);
+        }
         await this.deps.store.setSettings(this.settings);
 
         if (!wake.commandText) {
+          this.channels[channel].freshConversationFromWake = true;
           this.setListeningState(channel, 'wake-detected');
           const state = this.buildState(channel);
           this.eventHost.emit(undefined, {
@@ -668,6 +1120,7 @@ export class HeySovraService {
           };
         }
 
+        this.channels[channel].freshConversationFromWake = false;
         this.eventHost.emit(undefined, {
           type: 'wake',
           channel,
@@ -695,6 +1148,7 @@ export class HeySovraService {
       // mode === 'command'
       const cleanCommand = transcript.trim();
       if (!cleanCommand) {
+        this.channels[channel].freshConversationFromWake = false;
         this.setListeningState(channel, this.idleStateFor(channel));
         const state = this.buildState(channel);
         this.emitState(channel);
@@ -706,6 +1160,67 @@ export class HeySovraService {
         };
       }
 
+      const wake = detectHeySovraWake(cleanCommand);
+      if (wake.matched) {
+        const changed = this.startFreshConversationUnlocked(channel);
+        this.settings = { ...this.settings, lastWakeAt: this.now() };
+        this.channels[channel].lastError = null;
+        if (changed) {
+          await this.persistChannelConversations(channel);
+        }
+        await this.deps.store.setSettings(this.settings);
+
+        if (!wake.commandText) {
+          this.channels[channel].freshConversationFromWake = true;
+          const isBackgroundWake = input.source === 'wake-mac' || input.source === 'wake-mobile';
+          if (isBackgroundWake) {
+            this.setListeningState(channel, 'wake-detected');
+            const state = this.buildState(channel);
+            this.eventHost.emit(undefined, {
+              type: 'wake',
+              channel,
+              state,
+              wakeSource: input.source,
+              autoListen: false,
+              ...(input.source === 'wake-mac' ? { daemonCapturing: true } : {}),
+            });
+            return {
+              transcript: cleanCommand,
+              wakeDetected: true,
+              commandText: '',
+              state,
+            };
+          }
+
+          this.setListeningState(channel, this.idleStateFor(channel));
+          const state = this.buildState(channel);
+          this.emitState(channel);
+          return {
+            transcript: cleanCommand,
+            wakeDetected: true,
+            commandText: '',
+            state,
+          };
+        }
+
+        this.channels[channel].freshConversationFromWake = false;
+        const sent = await this.sendMessageUnlocked({
+          text: wake.commandText,
+          source: input.source,
+          includeAudio: input.includeAudio,
+        });
+        return {
+          transcript: cleanCommand,
+          wakeDetected: true,
+          commandText: wake.commandText,
+          reply: sent.message,
+          ...(sent.message.audioBase64 ? { audioBase64: sent.message.audioBase64 } : {}),
+          ...(sent.message.audioMimeType ? { audioMimeType: sent.message.audioMimeType } : {}),
+          state: sent.state,
+        };
+      }
+
+      this.channels[channel].freshConversationFromWake = false;
       const sent = await this.sendMessageUnlocked({
         text: cleanCommand,
         source: input.source,
@@ -725,9 +1240,32 @@ export class HeySovraService {
 
   dispose(): void {
     this.disposed = true;
+    if (this.pruneTimer) {
+      clearInterval(this.pruneTimer);
+      this.pruneTimer = null;
+    }
     this.clearListenWatchdog('desktop');
     this.clearListenWatchdog('mobile');
+    this.clearBusyWatchdog('desktop');
+    this.clearBusyWatchdog('mobile');
     this.deps.router.dispose();
+  }
+
+  private buildWatchdogTimeoutResult(
+    channel: HeySovraChannel,
+    source: HeySovraSource
+  ): HeySovraSendMessageOutput {
+    return {
+      message: {
+        id: randomUUID(),
+        role: 'assistant',
+        text: 'Yanıt süresi aşıldı, tekrar deneyebilirsin.',
+        createdAt: this.now(),
+        source,
+        intent: 'chat',
+      },
+      state: this.buildState(channel),
+    };
   }
 
   private async sendMessageUnlocked(
@@ -739,32 +1277,77 @@ export class HeySovraService {
     const source: HeySovraSource = input.source ?? 'desktop';
     const channel = resolveChannelForSource(source);
     const ch = this.channels[channel];
-    const historyBefore = [...ch.messages];
+    this.pruneExpiredConversations(channel);
+    ch.freshConversationFromWake = false;
+
+    const conv = this.getActiveConversation(channel);
+    const historyBefore = [...conv.messages];
+    const userTimestamp = this.now();
 
     const userMessage: HeySovraMessage = {
       id: randomUUID(),
       role: 'user',
       text,
-      createdAt: this.now(),
+      createdAt: userTimestamp,
       source,
     };
 
-    ch.messages = [...ch.messages, userMessage].slice(-MAX_STORED_MESSAGES);
+    conv.messages = [...conv.messages, userMessage].slice(-MAX_STORED_MESSAGES);
+    conv.updatedAt = userTimestamp;
+    if (!conv.title || conv.title === DEFAULT_CONVERSATION_TITLE) {
+      conv.title = deriveConversationTitle(text);
+    }
+    this.pruneExpiredConversations(channel);
+
+    const turnToken = ++ch.turnSeq;
+    let watchdogFired = false;
+    let resolveWatchdog!: () => void;
+    const watchdogPromise = new Promise<'watchdog-timeout'>((resolve) => {
+      resolveWatchdog = () => resolve('watchdog-timeout');
+    });
+
     ch.busy = true;
     ch.lastError = null;
     this.setListeningState(channel, 'thinking');
-    await this.deps.store.setHistory(channel, ch.messages);
+    this.armBusyWatchdog(channel, () => {
+      if (this.disposed || ch.turnSeq !== turnToken || !ch.busy) return;
+      watchdogFired = true;
+      ch.busy = false;
+      ch.lastError = 'Yanıt süresi aşıldı, tekrar deneyebilirsin.';
+      this.setListeningState(channel, this.idleStateFor(channel));
+      this.emitState(channel);
+      resolveWatchdog();
+    });
+
+    await this.persistChannelConversations(channel);
     this.emitState(channel);
+
+    const raceWithWatchdog = async <T>(
+      work: Promise<T>
+    ): Promise<{ timedOut: true } | { timedOut: false; value: T }> => {
+      work.catch(() => {});
+      return Promise.race([
+        work.then((value) => ({ timedOut: false as const, value })),
+        watchdogPromise.then(() => ({ timedOut: true as const })),
+      ]);
+    };
 
     try {
       const projects = await this.deps.listProjects().catch(() => []);
       this.syncDaemonHotwords(projects);
-      const decision = await this.deps.router.route({
-        userText: text,
-        history: historyBefore,
-        projects,
-        modelId: this.settings.modelId,
-      });
+
+      const routeRace = await raceWithWatchdog(
+        this.deps.router.route({
+          userText: text,
+          history: historyBefore,
+          projects,
+          modelId: this.settings.modelId,
+        })
+      );
+      if (routeRace.timedOut || watchdogFired || this.disposed) {
+        return this.buildWatchdogTimeoutResult(channel, source);
+      }
+      const decision = routeRace.value;
 
       let dispatchedTask: HeySovraDispatchedTask | undefined;
       let replyText = decision.reply;
@@ -777,12 +1360,18 @@ export class HeySovraService {
             input.preferredProvider?.trim() ||
             (await this.deps.resolveDefaultProvider?.().catch(() => DEFAULT_PROVIDER_ID)) ||
             DEFAULT_PROVIDER_ID;
-          const dispatched = await this.dispatchTaskToProject({
-            project: targetProject,
-            taskTitle: decision.taskTitle ?? text.slice(0, 80),
-            agentPrompt: decision.agentPrompt ?? text,
-            provider,
-          });
+          const dispatchRace = await raceWithWatchdog(
+            this.dispatchTaskToProject({
+              project: targetProject,
+              taskTitle: decision.taskTitle ?? text.slice(0, 80),
+              agentPrompt: decision.agentPrompt ?? text,
+              provider,
+            })
+          );
+          if (dispatchRace.timedOut || watchdogFired || this.disposed) {
+            return this.buildWatchdogTimeoutResult(channel, source);
+          }
+          const dispatched = dispatchRace.value;
           if (dispatched.ok) {
             dispatchedTask = dispatched.task;
           } else {
@@ -800,27 +1389,34 @@ export class HeySovraService {
       if (wantAudio && replyText.trim() && needsInlineAudio) {
         this.setListeningState(channel, 'speaking');
         this.emitState(channel);
-        const synthesized = await this.synthesizeReplyAudio(replyText);
+        const ttsRace = await raceWithWatchdog(this.synthesizeReplyAudio(replyText));
+        if (ttsRace.timedOut || watchdogFired || this.disposed) {
+          return this.buildWatchdogTimeoutResult(channel, source);
+        }
+        const synthesized = ttsRace.value;
         if (synthesized) {
           audioBase64 = synthesized.audioBase64;
           audioMimeType = synthesized.audioMimeType;
         }
       }
 
+      const assistantTimestamp = this.now();
       const persistedAssistantMessage: HeySovraMessage = {
         id: randomUUID(),
         role: 'assistant',
         text: replyText,
-        createdAt: this.now(),
+        createdAt: assistantTimestamp,
         source,
         intent: finalIntent,
         ...(dispatchedTask ? { dispatchedTask } : {}),
       };
 
-      ch.messages = [...ch.messages, persistedAssistantMessage].slice(-MAX_STORED_MESSAGES);
+      conv.messages = [...conv.messages, persistedAssistantMessage].slice(-MAX_STORED_MESSAGES);
+      conv.updatedAt = assistantTimestamp;
       ch.busy = false;
       this.setListeningState(channel, this.idleStateFor(channel));
-      await this.deps.store.setHistory(channel, ch.messages);
+      this.clearBusyWatchdog(channel);
+      await this.persistChannelConversations(channel);
 
       const liveAssistantMessage: HeySovraMessage = {
         ...persistedAssistantMessage,
@@ -857,22 +1453,27 @@ export class HeySovraService {
 
       return { message: liveAssistantMessage, state };
     } catch (error) {
+      if (watchdogFired) {
+        return this.buildWatchdogTimeoutResult(channel, source);
+      }
       const errorMessage = error instanceof Error ? error.message : String(error);
       ch.busy = false;
       ch.lastError = errorMessage;
       this.setListeningState(channel, 'error');
       this.deps.logger?.warn('Hey Sovra yanıtı üretilemedi', { channel, error: errorMessage });
 
+      const fallbackTimestamp = this.now();
       const fallbackMessage: HeySovraMessage = {
         id: randomUUID(),
         role: 'assistant',
         text: 'Şu an yanıt veremedim, birazdan tekrar dener misin?',
-        createdAt: this.now(),
+        createdAt: fallbackTimestamp,
         source,
         intent: 'chat',
       };
-      ch.messages = [...ch.messages, fallbackMessage].slice(-MAX_STORED_MESSAGES);
-      await this.deps.store.setHistory(channel, ch.messages);
+      conv.messages = [...conv.messages, fallbackMessage].slice(-MAX_STORED_MESSAGES);
+      conv.updatedAt = fallbackTimestamp;
+      await this.persistChannelConversations(channel);
 
       const state = this.buildState(channel);
       this.eventHost.emit(undefined, {
@@ -882,6 +1483,13 @@ export class HeySovraService {
         message: fallbackMessage,
       });
       return { message: fallbackMessage, state };
+    } finally {
+      this.clearBusyWatchdog(channel);
+      if (ch.turnSeq === turnToken && ch.busy) {
+        ch.busy = false;
+        this.setListeningState(channel, this.idleStateFor(channel));
+        this.emitState(channel);
+      }
     }
   }
 

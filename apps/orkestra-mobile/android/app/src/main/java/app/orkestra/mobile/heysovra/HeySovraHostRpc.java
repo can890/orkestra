@@ -48,12 +48,15 @@ public final class HeySovraHostRpc {
     private static final String CLIENT_NAME = "Android (Hey Sovra)";
     private static final long PING_INTERVAL_MS = 25_000L;
     private static final int IDLE_TIMEOUT_MS = 70_000;
-    private static final int LAN_CONNECT_TIMEOUT_MS = 4_000;
+    private static final int LAN_CONNECT_TIMEOUT_MS = 2_000;
     private static final int TUNNEL_CONNECT_TIMEOUT_MS = 12_000;
     private static final int DISCOVERY_TIMEOUT_MS = 6_000;
     private static final int DISCOVERY_MAX_BYTES = 256 * 1024;
     private static final long DISCOVERY_MIN_INTERVAL_MS = 15_000L;
     private static final long UNSUPPORTED_RETRY_MS = 30 * 60_000L;
+    static final long AUTH_REJECTED_COOLDOWN_MS = 5 * 60_000L;
+    private static final long COMMAND_RPC_TIMEOUT_MS = 35_000L;
+    private static final long WAKE_CHECK_RPC_TIMEOUT_MS = 15_000L;
     private static final long[] BACKOFF_MS = {1_500, 3_000, 8_000, 20_000, 45_000, 90_000};
 
     public interface StatusListener {
@@ -64,8 +67,19 @@ public final class HeySovraHostRpc {
         List<HostConfig> resolveHosts();
     }
 
+    interface LastConnectedHostStore {
+        String getLastConnectedHostId();
+        void setLastConnectedHostId(String hostId);
+    }
+
     private static final class UnsupportedChannelException extends Exception {
         UnsupportedChannelException(String message) {
+            super(message);
+        }
+    }
+
+    private static final class AuthRejectedException extends IOException {
+        AuthRejectedException(String message) {
             super(message);
         }
     }
@@ -126,25 +140,59 @@ public final class HeySovraHostRpc {
 
     private final HostProvider hostProvider;
     private final StatusListener statusListener;
+    private final LastConnectedHostStore lastConnectedHostStore;
     private final Object sleepLock = new Object();
     private final Object connectWaitLock = new Object();
     private final Map<String, String> lastGoodAddresses = new ConcurrentHashMap<>();
     private final Map<String, Long> lastDiscoveryByHost = new ConcurrentHashMap<>();
+    private final Map<String, Long> authRejectedUntilMs = new ConcurrentHashMap<>();
 
     private volatile boolean stopped = false;
     private volatile boolean wakeRequested = false;
     private volatile boolean reloadRequested = false;
+    private volatile String lastConnectedHostId = "";
     private volatile String connectionState = STATE_OFFLINE;
     private volatile ActiveSession activeSession;
     private Thread loopThread;
 
     public HeySovraHostRpc(Context context, StatusListener statusListener) {
-        this(() -> HeySovraPrefs.resolveHosts(context.getApplicationContext()), statusListener);
+        this(
+                () -> HeySovraPrefs.resolveHosts(context.getApplicationContext()),
+                statusListener,
+                new LastConnectedHostStore() {
+                    private final HeySovraPrefs prefs = new HeySovraPrefs(context.getApplicationContext());
+
+                    @Override
+                    public String getLastConnectedHostId() {
+                        return prefs.getLastConnectedHostId();
+                    }
+
+                    @Override
+                    public void setLastConnectedHostId(String hostId) {
+                        prefs.setLastConnectedHostId(hostId);
+                    }
+                });
     }
 
     HeySovraHostRpc(HostProvider hostProvider, StatusListener statusListener) {
+        this(hostProvider, statusListener, null);
+    }
+
+    HeySovraHostRpc(
+            HostProvider hostProvider,
+            StatusListener statusListener,
+            LastConnectedHostStore lastConnectedHostStore) {
         this.hostProvider = hostProvider;
         this.statusListener = statusListener;
+        this.lastConnectedHostStore = lastConnectedHostStore;
+        if (lastConnectedHostStore != null) {
+            try {
+                String saved = lastConnectedHostStore.getLastConnectedHostId();
+                this.lastConnectedHostId = saved == null ? "" : saved;
+            } catch (RuntimeException ignored) {
+                this.lastConnectedHostId = "";
+            }
+        }
     }
 
     public synchronized void start() {
@@ -167,6 +215,7 @@ public final class HeySovraHostRpc {
 
     public void reloadHosts() {
         reloadRequested = true;
+        authRejectedUntilMs.clear();
         if (STATE_UNSUPPORTED.equals(connectionState)) {
             connectionState = STATE_OFFLINE;
         }
@@ -228,7 +277,7 @@ public final class HeySovraHostRpc {
                     .put("mode", mode)
                     .put("source", source)
                     .put("includeAudio", includeAudio);
-            long timeoutMs = "command".equals(mode) ? 55_000L : 22_000L;
+            long timeoutMs = "command".equals(mode) ? COMMAND_RPC_TIMEOUT_MS : WAKE_CHECK_RPC_TIMEOUT_MS;
             JSONObject result = session.call(PROCESS_VOICE_CLIP_PATH, input, timeoutMs);
             VoiceClipResponse parsed = parseVoiceClipResponse(result, session.host.hostId);
             long elapsedMs = System.currentTimeMillis() - startedAt;
@@ -295,10 +344,12 @@ public final class HeySovraHostRpc {
                 sleep(5_000L);
                 continue;
             }
+            List<HostConfig> orderedHosts = orderHostsForReconnect(
+                    hosts, lastConnectedHostId, authRejectedUntilMs, System.currentTimeMillis());
             boolean establishedAny = false;
             boolean unsupportedAny = false;
             String unsupportedHostId = "";
-            for (HostConfig host : hosts) {
+            for (HostConfig host : orderedHosts) {
                 if (stopped || reloadRequested) break;
                 try {
                     if (tryHost(host)) {
@@ -339,21 +390,64 @@ public final class HeySovraHostRpc {
         notifyStatus(false, "", STATE_STOPPED, "Durduruldu");
     }
 
+    /**
+     * Son başarılı bağlanılan bilgisayarı her zaman ilk sıraya alır ve kimlik doğrulaması
+     * reddedilmiş bilgisayarları soğuma süresi boyunca atlar.
+     */
+    static List<HostConfig> orderHostsForReconnect(
+            List<HostConfig> hosts,
+            String preferredHostId,
+            Map<String, Long> authRejectedUntilMs,
+            long nowMs) {
+        if (hosts == null || hosts.isEmpty()) return Collections.emptyList();
+        List<HostConfig> eligible = new ArrayList<>(hosts.size());
+        for (HostConfig host : hosts) {
+            if (host == null) continue;
+            Long blockedUntil = authRejectedUntilMs != null ? authRejectedUntilMs.get(host.hostId) : null;
+            if (blockedUntil != null && blockedUntil > nowMs) {
+                continue;
+            }
+            eligible.add(host);
+        }
+        if (eligible.size() <= 1 || preferredHostId == null || preferredHostId.isEmpty()) {
+            return eligible;
+        }
+        List<HostConfig> ordered = new ArrayList<>(eligible.size());
+        for (HostConfig host : eligible) {
+            if (preferredHostId.equals(host.hostId)) {
+                ordered.add(host);
+            }
+        }
+        for (HostConfig host : eligible) {
+            if (!preferredHostId.equals(host.hostId)) {
+                ordered.add(host);
+            }
+        }
+        return ordered;
+    }
+
     private boolean tryHost(HostConfig host) throws UnsupportedChannelException {
         List<String> candidates = orderedAddresses(host);
         List<String> tried = new ArrayList<>();
-        for (String address : candidates) {
+        try {
+            for (String address : candidates) {
+                if (stopped) return false;
+                tried.add(address);
+                if (connectAndRun(host, address)) return true;
+            }
             if (stopped) return false;
-            tried.add(address);
-            if (connectAndRun(host, address)) return true;
-        }
-        if (stopped) return false;
-        List<String> discovered = discoverAddresses(host);
-        for (String address : discovered) {
-            if (stopped) return false;
-            if (tried.contains(address)) continue;
-            tried.add(address);
-            if (connectAndRun(host, address)) return true;
+            List<String> discovered = discoverAddresses(host);
+            for (String address : discovered) {
+                if (stopped) return false;
+                if (tried.contains(address)) continue;
+                tried.add(address);
+                if (connectAndRun(host, address)) return true;
+            }
+        } catch (AuthRejectedException rejected) {
+            long until = System.currentTimeMillis() + AUTH_REJECTED_COOLDOWN_MS;
+            authRejectedUntilMs.put(host.hostId, until);
+            logW("Auth rejected host=" + host.hostName + "; skipping for "
+                    + (AUTH_REJECTED_COOLDOWN_MS / 1000L) + "s");
         }
         return false;
     }
@@ -368,7 +462,8 @@ public final class HeySovraHostRpc {
         return out;
     }
 
-    private boolean connectAndRun(HostConfig host, String address) throws UnsupportedChannelException {
+    private boolean connectAndRun(HostConfig host, String address)
+            throws UnsupportedChannelException, AuthRejectedException {
         boolean tunnel = address.startsWith("wss://");
         logI("Connecting host=" + host.hostName + " tunnel=" + tunnel);
         MiniWebSocket ws;
@@ -390,6 +485,10 @@ public final class HeySovraHostRpc {
             logW("Handshake rejected host=" + host.hostName + " reason=" + unsupported.getMessage());
             ws.close(1000);
             throw unsupported;
+        } catch (AuthRejectedException rejected) {
+            logW("Handshake auth rejected host=" + host.hostName);
+            ws.close(1000);
+            throw rejected;
         } catch (Exception error) {
             logW("Handshake failed host=" + host.hostName
                     + " err=" + error.getClass().getSimpleName() + ": " + error.getMessage());
@@ -399,6 +498,14 @@ public final class HeySovraHostRpc {
 
         logI("Handshake OK host=" + host.hostName + " channel=" + CHANNEL);
         lastGoodAddresses.put(host.hostId, address);
+        authRejectedUntilMs.remove(host.hostId);
+        lastConnectedHostId = host.hostId;
+        if (lastConnectedHostStore != null) {
+            try {
+                lastConnectedHostStore.setLastConnectedHostId(host.hostId);
+            } catch (RuntimeException ignored) {
+            }
+        }
         activeSession = session;
         connectionState = STATE_CONNECTED;
         synchronized (connectWaitLock) {
@@ -463,7 +570,7 @@ public final class HeySovraHostRpc {
         ws.sendBinary(sealer.seal(auth.toString().getBytes(StandardCharsets.UTF_8)));
 
         MiniWebSocket.Message welcomeMsg = ws.read();
-        if (welcomeMsg.text) throw new IOException("auth rejected");
+        if (welcomeMsg.text) throw new AuthRejectedException("auth rejected");
         JSONObject welcome = new JSONObject(new String(opener.open(welcomeMsg.data), StandardCharsets.UTF_8));
         if (!"welcome".equals(welcome.optString("t"))) throw new IOException("bad welcome");
         if (!isAcceptedWelcomeChannel(welcome)) {

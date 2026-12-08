@@ -17,9 +17,14 @@ import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
+import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import org.json.JSONObject;
 import org.junit.Test;
@@ -44,6 +49,112 @@ public class HeySovraHostRpcTest {
         assertTrue(HeySovraWakeService.shouldStopAfterOneShotCommand(false, false));
         assertFalse(HeySovraWakeService.shouldStopAfterOneShotCommand(true, false));
         assertFalse(HeySovraWakeService.shouldStopAfterOneShotCommand(false, true));
+
+        assertEquals(3, HeySovraWakeService.WAKE_MIN_SPEECH_BLOCKS);
+        assertEquals(115.0, HeySovraWakeService.MIN_SPEECH_RMS, 1e-6);
+        assertEquals(60, HeySovraWakeService.FOLLOWUP_START_WAIT_BLOCKS);
+        assertEquals(5, HeySovraWakeService.MAX_FOLLOWUP_TURNS);
+
+        assertTrue(HeySovraWakeService.isBareWakeTranscript("Hey Sovra"));
+        assertTrue(HeySovraWakeService.isBareWakeTranscript("Hey sonra"));
+        assertFalse(HeySovraWakeService.isBareWakeTranscript("Hey Sovra hava nasıl"));
+        assertFalse(HeySovraWakeService.isBareWakeTranscript("evet onu yap"));
+    }
+
+    @Test
+    public void orderHostsForReconnectPrioritizesLastConnectedHostAndSkipsAuthCooldown() {
+        byte[] secret = RemoteCrypto.randomBytes(32);
+        HostConfig huawei = new HostConfig(
+                "huawei-1", "Huawei", Collections.singletonList("10.0.0.1"), 4721, "dev-1", secret);
+        HostConfig mac = new HostConfig(
+                "mac-1", "MacBook", Collections.singletonList("10.0.0.2"), 4721, "dev-2", secret);
+        HostConfig desktop = new HostConfig(
+                "desk-1", "Desktop", Collections.singletonList("10.0.0.3"), 4721, "dev-3", secret);
+
+        List<HostConfig> all = Arrays.asList(huawei, mac, desktop);
+        Map<String, Long> cooldowns = new HashMap<>();
+
+        // Son bağlanılan MacBook ilk sıraya alınmalı.
+        List<HostConfig> preferredOrder = HeySovraHostRpc.orderHostsForReconnect(all, "mac-1", cooldowns, 10_000L);
+        assertEquals(3, preferredOrder.size());
+        assertEquals("mac-1", preferredOrder.get(0).hostId);
+        assertEquals("huawei-1", preferredOrder.get(1).hostId);
+        assertEquals("desk-1", preferredOrder.get(2).hostId);
+
+        // Kimlik doğrulaması reddedilen Huawei soğuma süresince atlanmalı.
+        cooldowns.put("huawei-1", 10_000L + HeySovraHostRpc.AUTH_REJECTED_COOLDOWN_MS);
+        List<HostConfig> skippingHuawei = HeySovraHostRpc.orderHostsForReconnect(all, "mac-1", cooldowns, 20_000L);
+        assertEquals(2, skippingHuawei.size());
+        assertEquals("mac-1", skippingHuawei.get(0).hostId);
+        assertEquals("desk-1", skippingHuawei.get(1).hostId);
+
+        // Soğuma süresi dolunca Huawei yeniden aday listesine dönmeli.
+        List<HostConfig> afterCooldown = HeySovraHostRpc.orderHostsForReconnect(
+                all, "mac-1", cooldowns, 10_000L + HeySovraHostRpc.AUTH_REJECTED_COOLDOWN_MS + 1L);
+        assertEquals(3, afterCooldown.size());
+        assertEquals("mac-1", afterCooldown.get(0).hostId);
+    }
+
+    @Test
+    public void persistsLastConnectedHostAndSkipsAuthRejectedHostOnFailover() throws Exception {
+        byte[] secret = RemoteCrypto.randomBytes(32);
+        AtomicReference<String> receivedAuthChannel = new AtomicReference<>("");
+        AtomicReference<String> persistedHostId = new AtomicReference<>("");
+        AtomicInteger rejectedAttempts = new AtomicInteger(0);
+        CountDownLatch connectedLatch = new CountDownLatch(1);
+        AtomicReference<String> connectedHostId = new AtomicReference<>("");
+
+        try (MockHandshakeServer badHostServer =
+                        new MockHandshakeServer(secret, "heySovra", new AtomicReference<>(""), true, rejectedAttempts);
+                MockHandshakeServer goodHostServer =
+                        new MockHandshakeServer(secret, "heySovra", receivedAuthChannel, false, null)) {
+            HostConfig badHost = new HostConfig(
+                    "huawei-stale",
+                    "Huawei Stale",
+                    Collections.singletonList("127.0.0.1"),
+                    badHostServer.port(),
+                    "dev-stale",
+                    secret);
+            HostConfig goodHost = new HostConfig(
+                    "mac-air",
+                    "MacBook Air",
+                    Collections.singletonList("127.0.0.1"),
+                    goodHostServer.port(),
+                    "dev-mac",
+                    secret);
+
+            HeySovraHostRpc.LastConnectedHostStore store = new HeySovraHostRpc.LastConnectedHostStore() {
+                @Override
+                public String getLastConnectedHostId() {
+                    return persistedHostId.get();
+                }
+
+                @Override
+                public void setLastConnectedHostId(String hostId) {
+                    persistedHostId.set(hostId);
+                }
+            };
+
+            HeySovraHostRpc rpc = new HeySovraHostRpc(
+                    () -> Arrays.asList(badHost, goodHost),
+                    (connected, hostId, state, detail) -> {
+                        if (connected) {
+                            connectedHostId.set(hostId);
+                            connectedLatch.countDown();
+                        }
+                    },
+                    store);
+            rpc.start();
+            try {
+                assertTrue("Expected failover to MacBook Air", connectedLatch.await(5, TimeUnit.SECONDS));
+                assertEquals("mac-air", connectedHostId.get());
+                assertEquals("mac-air", persistedHostId.get());
+                assertEquals("heySovra", receivedAuthChannel.get());
+                assertEquals(1, rejectedAttempts.get());
+            } finally {
+                rpc.shutdown();
+            }
+        }
     }
 
     @Test
@@ -127,8 +238,23 @@ public class HeySovraHostRpcTest {
         private final CountDownLatch clientClosed = new CountDownLatch(1);
         private volatile boolean stopped = false;
 
+        private final boolean rejectAuth;
+        private final AtomicInteger attemptCounter;
+
         MockHandshakeServer(byte[] secret, String welcomeChannel, AtomicReference<String> receivedAuthChannel)
                 throws IOException {
+            this(secret, welcomeChannel, receivedAuthChannel, false, null);
+        }
+
+        MockHandshakeServer(
+                byte[] secret,
+                String welcomeChannel,
+                AtomicReference<String> receivedAuthChannel,
+                boolean rejectAuth,
+                AtomicInteger attemptCounter)
+                throws IOException {
+            this.rejectAuth = rejectAuth;
+            this.attemptCounter = attemptCounter;
             this.serverSocket = new ServerSocket(0, 4, InetAddress.getByName("127.0.0.1"));
             this.thread = new Thread(() -> runServer(secret, welcomeChannel, receivedAuthChannel), "mock-hs-ws");
             this.thread.setDaemon(true);
@@ -145,6 +271,7 @@ public class HeySovraHostRpcTest {
 
         private void runServer(byte[] secret, String welcomeChannel, AtomicReference<String> receivedAuthChannel) {
             try (Socket client = serverSocket.accept()) {
+                if (attemptCounter != null) attemptCounter.incrementAndGet();
                 client.setSoTimeout(4_000);
                 InputStream in = client.getInputStream();
                 OutputStream out = client.getOutputStream();
@@ -176,6 +303,12 @@ public class HeySovraHostRpcTest {
                 Frame authFrame = readClientFrame(in);
                 JSONObject auth = new JSONObject(new String(serverOpener.open(authFrame.payload), StandardCharsets.UTF_8));
                 receivedAuthChannel.set(auth.optString("channel", ""));
+
+                if (rejectAuth) {
+                    JSONObject err = new JSONObject().put("t", "error").put("code", "auth_failed");
+                    writeServerFrame(out, 0x1, err.toString().getBytes(StandardCharsets.UTF_8));
+                    return;
+                }
 
                 JSONObject welcome = new JSONObject()
                         .put("t", "welcome")

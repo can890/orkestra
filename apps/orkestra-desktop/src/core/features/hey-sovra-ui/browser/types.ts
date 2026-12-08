@@ -1,5 +1,12 @@
 export type HeySovraChannel = 'desktop' | 'mobile';
 
+export type HeySovraDockEdge = 'right' | 'left' | 'top' | 'bottom';
+
+export type HeySovraDockPosition = {
+  edge: HeySovraDockEdge;
+  ratio: number;
+};
+
 export type HeySovraSource = 'desktop' | 'mobile' | 'wake-mac' | 'wake-mobile';
 
 export type HeySovraIntent = 'chat' | 'dispatch_project_task' | 'status' | 'clarify';
@@ -35,8 +42,19 @@ export type HeySovraMessage = {
   audioMimeType?: string;
 };
 
+export type HeySovraConversationSummary = {
+  id: string;
+  title: string;
+  createdAt: number;
+  updatedAt: number;
+  messageCount: number;
+  lastMessagePreview: string;
+};
+
 export type HeySovraState = {
   channel?: HeySovraChannel;
+  activeConversationId?: string;
+  conversations?: HeySovraConversationSummary[];
   messages: HeySovraMessage[];
   busy: boolean;
   wakeWordEnabled: boolean;
@@ -106,6 +124,7 @@ export type HeySovraEvent = {
 
 export const DEFAULT_HEY_SOVRA_STATE: HeySovraState = {
   channel: 'desktop',
+  conversations: [],
   messages: [],
   busy: false,
   wakeWordEnabled: false,

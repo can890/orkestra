@@ -1,9 +1,12 @@
 import {
+  ArrowLeft,
   ArrowRight,
   ArrowUp,
   FolderGit2,
+  History,
   Mic,
   Radio,
+  RotateCw,
   Square,
   Trash2,
   Volume2,
@@ -12,8 +15,20 @@ import {
 } from 'lucide-react';
 import React, { useEffect, useRef, useState } from 'react';
 import { cn } from '@core/primitives/styling/browser/cn';
-import { HeySovraMiniGlyph } from './hey-sovra-orb';
-import type { HeySovraDispatchedTask, HeySovraMessage, HeySovraState } from './types';
+import {
+  clampNumber,
+  HEY_SOVRA_ORB_SIZE,
+  HEY_SOVRA_REVEAL_GAP,
+  HeySovraMiniGlyph,
+  resolveDockAnchorCenter,
+  type ViewportSize,
+} from './hey-sovra-orb';
+import type {
+  HeySovraDispatchedTask,
+  HeySovraDockPosition,
+  HeySovraMessage,
+  HeySovraState,
+} from './types';
 import './hey-sovra.css';
 
 const QUICK_CHIPS = [
@@ -28,18 +43,157 @@ export type HeySovraPanelProps = {
   audioLevel: number;
   playingMessageId: string | null;
   localError: string | null;
-  offset: { x: number; y: number };
+  dockPosition: HeySovraDockPosition;
+  viewport: ViewportSize;
   onClose: () => void;
   onSendMessage: (text: string) => void;
   onToggleMic: () => void;
   onToggleAutoSpeak: (next: boolean) => void;
   onToggleBackgroundWake: (next: boolean) => void;
+  onNewConversation: () => void;
+  onSelectConversation: (conversationId: string) => void;
   onClearHistory: () => void;
   onPlayMessageAudio: (message: HeySovraMessage) => void;
   onStopAudio: () => void;
   onNavigateToTask: (task: HeySovraDispatchedTask) => void;
   onDismissError: () => void;
 };
+
+const PANEL_VIEWPORT_PAD = 16;
+const PANEL_GAP = 12;
+const PANEL_MAX_WIDTH = 364;
+const PANEL_MAX_HEIGHT = 480;
+const EXPANDED_ORB_CLEARANCE = 168;
+
+function computePanelStyle(
+  dockPosition: HeySovraDockPosition,
+  viewport: ViewportSize
+): React.CSSProperties {
+  const width = Math.min(PANEL_MAX_WIDTH, Math.max(260, viewport.width - PANEL_VIEWPORT_PAD * 2));
+  const anchor = resolveDockAnchorCenter(dockPosition, viewport);
+  const maxLeft = Math.max(PANEL_VIEWPORT_PAD, viewport.width - width - PANEL_VIEWPORT_PAD);
+
+  if (dockPosition.edge === 'top') {
+    const top = HEY_SOVRA_REVEAL_GAP + HEY_SOVRA_ORB_SIZE + PANEL_GAP;
+    const maxHeight = Math.min(
+      PANEL_MAX_HEIGHT,
+      Math.max(220, viewport.height - top - PANEL_VIEWPORT_PAD)
+    );
+    const left = clampNumber(anchor.x - width / 2, PANEL_VIEWPORT_PAD, maxLeft);
+    return { left, top, width, maxHeight };
+  }
+
+  if (dockPosition.edge === 'bottom') {
+    const bottom = HEY_SOVRA_REVEAL_GAP + HEY_SOVRA_ORB_SIZE + PANEL_GAP;
+    const maxHeight = Math.min(
+      PANEL_MAX_HEIGHT,
+      Math.max(220, viewport.height - bottom - PANEL_VIEWPORT_PAD)
+    );
+    const left = clampNumber(anchor.x - width / 2, PANEL_VIEWPORT_PAD, maxLeft);
+    return { left, bottom, width, maxHeight };
+  }
+
+  if (dockPosition.edge === 'left') {
+    if (viewport.width >= EXPANDED_ORB_CLEARANCE + width + PANEL_VIEWPORT_PAD) {
+      const maxHeight = Math.min(
+        PANEL_MAX_HEIGHT,
+        Math.max(220, viewport.height - PANEL_VIEWPORT_PAD * 2)
+      );
+      const top = clampNumber(
+        anchor.y - maxHeight / 2,
+        PANEL_VIEWPORT_PAD,
+        Math.max(PANEL_VIEWPORT_PAD, viewport.height - maxHeight - PANEL_VIEWPORT_PAD)
+      );
+      return {
+        left: clampNumber(EXPANDED_ORB_CLEARANCE, PANEL_VIEWPORT_PAD, maxLeft),
+        top,
+        width,
+        maxHeight,
+      };
+    }
+
+    if (anchor.y >= viewport.height * 0.5) {
+      const orbTop = anchor.y - HEY_SOVRA_ORB_SIZE / 2;
+      const bottom = clampNumber(
+        viewport.height - (orbTop - PANEL_GAP),
+        PANEL_VIEWPORT_PAD,
+        Math.max(PANEL_VIEWPORT_PAD, viewport.height - 240)
+      );
+      const maxHeight = Math.min(
+        PANEL_MAX_HEIGHT,
+        Math.max(220, viewport.height - bottom - PANEL_VIEWPORT_PAD)
+      );
+      return { left: PANEL_VIEWPORT_PAD, bottom, width, maxHeight };
+    }
+
+    const orbBottom = anchor.y + HEY_SOVRA_ORB_SIZE / 2;
+    const top = clampNumber(
+      orbBottom + PANEL_GAP,
+      PANEL_VIEWPORT_PAD,
+      Math.max(PANEL_VIEWPORT_PAD, viewport.height - 240)
+    );
+    const maxHeight = Math.min(
+      PANEL_MAX_HEIGHT,
+      Math.max(220, viewport.height - top - PANEL_VIEWPORT_PAD)
+    );
+    return { left: PANEL_VIEWPORT_PAD, top, width, maxHeight };
+  }
+
+  // Sağ kenar: alt bölgede orb'un hemen üstünde, orta/üst bölgede solunda açılır.
+  if (anchor.y >= viewport.height * 0.62) {
+    const orbTop = anchor.y - HEY_SOVRA_ORB_SIZE / 2;
+    const bottom = clampNumber(
+      viewport.height - (orbTop - PANEL_GAP),
+      PANEL_VIEWPORT_PAD,
+      Math.max(PANEL_VIEWPORT_PAD, viewport.height - 240)
+    );
+    const maxHeight = Math.min(
+      PANEL_MAX_HEIGHT,
+      Math.max(220, viewport.height - bottom - PANEL_VIEWPORT_PAD)
+    );
+    return { left: maxLeft, bottom, width, maxHeight };
+  }
+
+  if (viewport.width >= EXPANDED_ORB_CLEARANCE + width + PANEL_VIEWPORT_PAD) {
+    const maxHeight = Math.min(
+      PANEL_MAX_HEIGHT,
+      Math.max(220, viewport.height - PANEL_VIEWPORT_PAD * 2)
+    );
+    const left = clampNumber(
+      viewport.width - EXPANDED_ORB_CLEARANCE - width,
+      PANEL_VIEWPORT_PAD,
+      maxLeft
+    );
+    const top = clampNumber(
+      anchor.y - maxHeight / 2,
+      PANEL_VIEWPORT_PAD,
+      Math.max(PANEL_VIEWPORT_PAD, viewport.height - maxHeight - PANEL_VIEWPORT_PAD)
+    );
+    return { left, top, width, maxHeight };
+  }
+
+  const orbBottom = anchor.y + HEY_SOVRA_ORB_SIZE / 2;
+  const top = clampNumber(
+    orbBottom + PANEL_GAP,
+    PANEL_VIEWPORT_PAD,
+    Math.max(PANEL_VIEWPORT_PAD, viewport.height - 240)
+  );
+  const maxHeight = Math.min(
+    PANEL_MAX_HEIGHT,
+    Math.max(220, viewport.height - top - PANEL_VIEWPORT_PAD)
+  );
+  return { left: maxLeft, top, width, maxHeight };
+}
+
+function formatRelativeTimeTr(timestamp: number): string {
+  const diffMs = Math.max(0, Date.now() - timestamp);
+  const diffMinutes = Math.floor(diffMs / 60_000);
+  if (diffMinutes < 1) return 'Az önce';
+  if (diffMinutes < 60) return `${diffMinutes} dk önce`;
+  const diffHours = Math.floor(diffMinutes / 60);
+  if (diffHours < 24) return `${diffHours} sa önce`;
+  return '24 sa önce';
+}
 
 function DispatchedTaskCard({
   task,
@@ -92,12 +246,15 @@ export function HeySovraPanel({
   audioLevel,
   playingMessageId,
   localError,
-  offset,
+  dockPosition,
+  viewport,
   onClose,
   onSendMessage,
   onToggleMic,
   onToggleAutoSpeak,
   onToggleBackgroundWake,
+  onNewConversation,
+  onSelectConversation,
   onClearHistory,
   onPlayMessageAudio,
   onStopAudio,
@@ -105,9 +262,12 @@ export function HeySovraPanel({
   onDismissError,
 }: HeySovraPanelProps) {
   const [draft, setDraft] = useState('');
+  const [historyOpen, setHistoryOpen] = useState(false);
   const listRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
 
+  const conversations = state.conversations ?? [];
+  const historyCount = conversations.length;
   const isBackgroundActive = state.wakeWordEnabled || state.backgroundDaemonRunning;
   const isListening =
     isRecording ||
@@ -120,10 +280,17 @@ export function HeySovraPanel({
   const canSend = draft.trim().length > 0 && !state.busy;
 
   useEffect(() => {
+    if (isListening) {
+      setHistoryOpen(false);
+    }
+  }, [isListening]);
+
+  useEffect(() => {
+    if (historyOpen) return;
     const container = listRef.current;
     if (!container) return;
     container.scrollTop = container.scrollHeight;
-  }, [state.messages.length, isThinking, isListening]);
+  }, [state.messages.length, isThinking, isListening, historyOpen]);
 
   useEffect(() => {
     const el = textareaRef.current;
@@ -136,6 +303,7 @@ export function HeySovraPanel({
     const trimmed = draft.trim();
     if (!trimmed || state.busy) return;
     setDraft('');
+    setHistoryOpen(false);
     onSendMessage(trimmed);
   };
 
@@ -146,14 +314,19 @@ export function HeySovraPanel({
     }
   };
 
+  const panelStyle: React.CSSProperties = {
+    position: 'fixed',
+    zIndex: 40,
+    ...computePanelStyle(dockPosition, viewport),
+  };
+
   return (
     <section
       data-testid="hey-sovra-panel"
+      data-dock-edge={dockPosition.edge}
       aria-label="Hey Sovra mini sohbet paneli"
-      className="hey-sovra-panel-enter fixed right-5 bottom-[76px] z-40 flex max-h-[min(480px,calc(100vh-104px))] w-[364px] max-w-[calc(100vw-2rem)] flex-col overflow-hidden rounded-[22px] border border-border/80 bg-card/92 text-foreground shadow-[0_20px_54px_rgba(15,23,42,0.28)] backdrop-blur-xl"
-      style={{
-        transform: `translate3d(${offset.x}px, ${offset.y}px, 0)`,
-      }}
+      className="hey-sovra-panel-enter fixed z-40 flex flex-col overflow-hidden rounded-[22px] border border-border/80 bg-card/92 text-foreground shadow-[0_20px_54px_rgba(15,23,42,0.28)] backdrop-blur-xl"
+      style={panelStyle}
     >
       {/* Üst başlık çubuğu */}
       <header className="border-b border-border/70 px-3.5 pt-3 pb-2.5">
@@ -173,6 +346,45 @@ export function HeySovraPanel({
           <div className="flex items-center gap-1">
             <button
               type="button"
+              data-testid="hey-sovra-new-chat-button"
+              aria-label="Konuşmayı yenile"
+              title="Yeni konuşma başlat"
+              disabled={state.busy}
+              onClick={() => {
+                setHistoryOpen(false);
+                onNewConversation();
+              }}
+              className="flex size-7 items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-muted/80 hover:text-foreground disabled:opacity-40"
+            >
+              <RotateCw className="size-3.5" />
+            </button>
+
+            <button
+              type="button"
+              data-testid="hey-sovra-history-button"
+              aria-label="Geçmiş konuşmalar"
+              aria-pressed={historyOpen}
+              title="Son 24 saatteki konuşmalar"
+              onClick={() => setHistoryOpen((prev) => !prev)}
+              className={cn(
+                'relative flex size-7 items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-muted/80 hover:text-foreground',
+                historyOpen && 'bg-sky-400/12 text-sky-700 dark:text-sky-200'
+              )}
+            >
+              <History className="size-3.5" />
+              {historyCount > 0 && (
+                <span
+                  data-testid="hey-sovra-history-badge"
+                  aria-hidden="true"
+                  className="pointer-events-none absolute -top-0.5 -right-0.5 flex h-[14px] min-w-[14px] items-center justify-center rounded-full bg-sky-500/90 px-1 text-[9px] font-semibold leading-none text-white shadow-xs"
+                >
+                  {historyCount > 9 ? '9+' : historyCount}
+                </span>
+              )}
+            </button>
+
+            <button
+              type="button"
               aria-label={state.autoSpeakReplies ? 'Sesli yanıtı kapat' : 'Sesli yanıtı aç'}
               aria-pressed={state.autoSpeakReplies}
               title={state.autoSpeakReplies ? 'Sesli yanıt açık' : 'Sesli yanıt kapalı'}
@@ -187,17 +399,6 @@ export function HeySovraPanel({
               ) : (
                 <VolumeX className="size-3.5" />
               )}
-            </button>
-
-            <button
-              type="button"
-              aria-label="Sohbeti temizle"
-              title="Sohbeti temizle"
-              disabled={state.messages.length === 0 || state.busy}
-              onClick={onClearHistory}
-              className="flex size-7 items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-muted/80 hover:text-foreground disabled:opacity-40"
-            >
-              <Trash2 className="size-3.5" />
             </button>
 
             <button
@@ -264,11 +465,115 @@ export function HeySovraPanel({
         </div>
       </header>
 
-      {/* Sohbet akışı */}
-      <div
-        ref={listRef}
-        className="flex min-h-[210px] flex-1 flex-col gap-2.5 overflow-y-auto px-3.5 py-3"
-      >
+      {/* Geçmiş konuşmalar (son 24 saat) veya sohbet akışı */}
+      {historyOpen ? (
+        <div
+          data-testid="hey-sovra-history-view"
+          className="flex min-h-[210px] flex-1 flex-col overflow-hidden"
+        >
+          <div className="flex flex-col gap-1 border-b border-border/60 bg-background/45 px-3.5 py-2">
+            <div className="flex items-center justify-between gap-2">
+              <button
+                type="button"
+                onClick={() => setHistoryOpen(false)}
+                className="-ml-1.5 inline-flex items-center gap-1 rounded-lg px-1.5 py-0.5 text-[11.5px] font-medium text-foreground transition-colors hover:bg-muted/70"
+              >
+                <ArrowLeft className="size-3.5" />
+                <span>Geri</span>
+              </button>
+              <span className="text-[10.5px] font-medium text-muted-foreground">
+                Geçmiş konuşmalar
+              </span>
+            </div>
+            <p className="text-[10.5px] leading-snug text-muted-foreground">
+              Son 24 saat · 24 saat sonra otomatik sıfırlanır
+            </p>
+          </div>
+
+          <div className="flex flex-1 flex-col gap-1.5 overflow-y-auto px-3.5 py-2.5">
+            {conversations.length === 0 ? (
+              <div className="my-auto flex flex-col items-center px-3 py-6 text-center">
+                <span className="flex size-9 items-center justify-center rounded-full border border-border/70 bg-muted/60 text-muted-foreground">
+                  <History className="size-4" />
+                </span>
+                <p className="mt-2.5 text-[12px] font-medium text-foreground">
+                  Son 24 saatte kayıtlı konuşma yok
+                </p>
+                <p className="mt-1 text-[11px] text-muted-foreground">
+                  Yeni konuşma başlattığında önceki sohbetlerin burada 24 saat saklanır.
+                </p>
+              </div>
+            ) : (
+              conversations.map((conversation) => {
+                const isActive = conversation.id === state.activeConversationId;
+                return (
+                  <button
+                    key={conversation.id}
+                    type="button"
+                    data-testid={`hey-sovra-history-item-${conversation.id}`}
+                    aria-current={isActive ? 'true' : undefined}
+                    onClick={() => {
+                      setHistoryOpen(false);
+                      onSelectConversation(conversation.id);
+                    }}
+                    className={cn(
+                      'flex w-full flex-col gap-1 rounded-2xl border px-3 py-2 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-300/60',
+                      isActive
+                        ? 'border-sky-300/60 bg-sky-400/10 text-foreground'
+                        : 'border-border/65 bg-background/60 text-foreground hover:border-sky-300/50 hover:bg-muted/70'
+                    )}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex min-w-0 items-center gap-1.5">
+                        {isActive && (
+                          <span
+                            aria-hidden="true"
+                            className="size-1.5 shrink-0 rounded-full bg-sky-400"
+                          />
+                        )}
+                        <span className="truncate text-[12px] font-medium text-foreground">
+                          {conversation.title}
+                        </span>
+                      </div>
+                      <span className="shrink-0 text-[10px] text-muted-foreground">
+                        {formatRelativeTimeTr(conversation.updatedAt)}
+                      </span>
+                    </div>
+                    {conversation.lastMessagePreview && (
+                      <p className="line-clamp-2 text-[11px] leading-snug text-muted-foreground">
+                        {conversation.lastMessagePreview}
+                      </p>
+                    )}
+                  </button>
+                );
+              })
+            )}
+          </div>
+
+          <div className="flex items-center justify-between border-t border-border/60 bg-background/45 px-3.5 py-2">
+            <span className="text-[10.5px] text-muted-foreground">
+              {conversations.length > 0 ? `${conversations.length} konuşma` : 'Geçmiş boş'}
+            </span>
+            <button
+              type="button"
+              data-testid="hey-sovra-clear-all-history-button"
+              disabled={state.busy || (conversations.length === 0 && state.messages.length === 0)}
+              onClick={() => {
+                setHistoryOpen(false);
+                onClearHistory();
+              }}
+              className="inline-flex items-center gap-1 rounded-xl px-2 py-1 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-muted/80 hover:text-foreground disabled:opacity-40"
+            >
+              <Trash2 className="size-3" />
+              <span>Tümünü temizle</span>
+            </button>
+          </div>
+        </div>
+      ) : (
+        <div
+          ref={listRef}
+          className="flex min-h-[210px] flex-1 flex-col gap-2.5 overflow-y-auto px-3.5 py-3"
+        >
         {state.messages.length === 0 ? (
           <div className="my-auto flex flex-col items-center px-2 py-4 text-center">
             <HeySovraMiniGlyph active={isListening} audioLevel={audioLevel} size="md" />
@@ -421,7 +726,8 @@ export function HeySovraPanel({
             </button>
           </div>
         )}
-      </div>
+        </div>
+      )}
 
       {/* Alt giriş ve büyük mikrofon çubuğu */}
       <footer className="border-t border-border/70 bg-background/55 px-3 py-2.5">

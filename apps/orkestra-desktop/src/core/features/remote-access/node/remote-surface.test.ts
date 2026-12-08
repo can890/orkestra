@@ -1125,6 +1125,46 @@ describe('remote surface allowlist', () => {
       { code: 'CONTRACT_MISMATCH' }
     );
 
+    await expect(surface.call('heySovra.newConversation', undefined)).resolves.toBe('called');
+    expect(controllers.heySovra!.call).toHaveBeenLastCalledWith(
+      'newConversation',
+      { channel: 'mobile' },
+      undefined
+    );
+    await expect(surface.call('heySovra.newConversation', { channel: 'mobile' })).resolves.toBe(
+      'called'
+    );
+    await expect(
+      surface.call('heySovra.newConversation', { channel: 'desktop' })
+    ).rejects.toMatchObject({ code: 'CONTRACT_MISMATCH' });
+
+    await expect(
+      surface.call('heySovra.selectConversation', { conversationId: 'conv-123' })
+    ).resolves.toBe('called');
+    expect(controllers.heySovra!.call).toHaveBeenLastCalledWith(
+      'selectConversation',
+      { conversationId: 'conv-123', channel: 'mobile' },
+      undefined
+    );
+    await expect(
+      surface.call('heySovra.selectConversation', {
+        conversationId: 'conv-123',
+        channel: 'mobile',
+      })
+    ).resolves.toBe('called');
+    for (const badSelect of [
+      { conversationId: 'conv-123', channel: 'desktop' },
+      { conversationId: '' },
+      { conversationId: 'a'.repeat(129) },
+      { conversationId: 'conv-123', extra: true },
+      {},
+      null,
+    ]) {
+      await expect(
+        surface.call('heySovra.selectConversation', badSelect)
+      ).rejects.toMatchObject({ code: 'CONTRACT_MISMATCH' });
+    }
+
     await expect(surface.call('heySovra.cancelListen', undefined)).resolves.toBe('called');
     expect(controllers.heySovra!.call).toHaveBeenLastCalledWith(
       'cancelListen',

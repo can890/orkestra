@@ -42,6 +42,17 @@ export const heySovraUiContract = defineContract({
     input: channelInputSchema,
     output: z.custom<HeySovraState>(),
   }),
+  newConversation: procedure({
+    input: channelInputSchema,
+    output: z.custom<HeySovraState>(),
+  }),
+  selectConversation: procedure({
+    input: z.object({
+      conversationId: z.string(),
+      channel: z.enum(['desktop', 'mobile']).optional(),
+    }),
+    output: z.custom<HeySovraState>(),
+  }),
   cancelListen: procedure({
     input: channelInputSchema,
     output: z.custom<HeySovraState>(),

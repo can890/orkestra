@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState, type MouseEvent, type PointerEvent } from 'react';
+import sovraIcon from '@/assets/sovra-icon.png';
 import {
   cancelHeySovraNativeInAppListen,
   clearHeySovraHistory,
@@ -9,11 +10,14 @@ import {
   isHeySovraNativeAvailable,
   isHeySovraNativeInAppListenAvailable,
   readHeySovraNativeStatus,
+  requestHeySovraBatteryExemption,
+  selectHeySovraConversation,
   sendHeySovraMessage,
   sendHeySovraVoiceClip,
   setHeySovraNativeEnabled,
   startHeySovraNativeInAppListen,
   startInAppVoiceRecording,
+  startNewHeySovraConversation,
   stopHeySovraNativeInAppListen,
   subscribeHeySovraEvents,
   subscribeHeySovraNativeEvents,
@@ -32,6 +36,7 @@ import type { PairingRecord } from '@/core/pairing-store';
 import { describeCallError } from '@/core/wire-client';
 import {
   ArrowUpIcon,
+  HistoryIcon,
   MicIcon,
   RotateCcwIcon,
   SquareStopIcon,
@@ -40,6 +45,140 @@ import {
 } from './icons';
 import { pushOverlayBack } from './overlay-back';
 
+const BUSY_SAFETY_TIMEOUT_MS = 32_000;
+const NATIVE_MIC_START_TIMEOUT_MS = 4_500;
+
+export const HEY_SOVRA_MOBILE_DOCK_STORAGE_KEY = 'hey-sovra-mobile-dock-v2';
+export const HEY_SOVRA_MOBILE_ORB_SIZE = 48;
+export const HEY_SOVRA_MOBILE_PEEK_RATIO = 0.42;
+export const HEY_SOVRA_MOBILE_REVEAL_GAP = 10;
+export const HEY_SOVRA_MOBILE_DRAG_THRESHOLD_PX = 8;
+
+const MOBILE_ORB_SNAP_TRANSITION = 'transform 360ms cubic-bezier(0.22, 1, 0.36, 1)';
+const MOBILE_ORB_TOP_SAFE_MARGIN = 72;
+const MOBILE_ORB_BOTTOM_SAFE_MARGIN = 92;
+const MOBILE_ORB_CHAT_BOTTOM_SAFE_MARGIN = 132;
+
+export type MobileDockEdge = 'left' | 'right';
+
+export type MobileDockPosition = {
+  edge: MobileDockEdge;
+  ratioY: number;
+};
+
+export type MobileViewport = {
+  width: number;
+  height: number;
+};
+
+export const DEFAULT_MOBILE_DOCK_POSITION: MobileDockPosition = {
+  edge: 'right',
+  ratioY: 0.72,
+};
+
+function clamp(value: number, min: number, max: number): number {
+  if (max < min) return min;
+  return Math.min(max, Math.max(min, value));
+}
+
+export function loadMobileDockPosition(): MobileDockPosition {
+  if (typeof window === 'undefined') return DEFAULT_MOBILE_DOCK_POSITION;
+  try {
+    const raw = window.localStorage.getItem(HEY_SOVRA_MOBILE_DOCK_STORAGE_KEY);
+    if (!raw) return DEFAULT_MOBILE_DOCK_POSITION;
+    const parsed: unknown = JSON.parse(raw);
+    if (typeof parsed !== 'object' || parsed === null) return DEFAULT_MOBILE_DOCK_POSITION;
+    const record = parsed as Record<string, unknown>;
+    const edge: MobileDockEdge = record['edge'] === 'left' ? 'left' : 'right';
+    const ratioRaw = record['ratioY'];
+    const ratioY =
+      typeof ratioRaw === 'number' && Number.isFinite(ratioRaw)
+        ? clamp(ratioRaw, 0.08, 0.92)
+        : DEFAULT_MOBILE_DOCK_POSITION.ratioY;
+    return { edge, ratioY };
+  } catch {
+    return DEFAULT_MOBILE_DOCK_POSITION;
+  }
+}
+
+export function saveMobileDockPosition(position: MobileDockPosition): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(HEY_SOVRA_MOBILE_DOCK_STORAGE_KEY, JSON.stringify(position));
+  } catch {
+    // Depolama kısıtlıysa sessizce yoksay.
+  }
+}
+
+export function resolveMobileOrbCoords(options: {
+  position: MobileDockPosition;
+  viewport: MobileViewport;
+  inChat: boolean;
+  revealed: boolean;
+}): { x: number; y: number } {
+  const { position, viewport, inChat, revealed } = options;
+  const size = HEY_SOVRA_MOBILE_ORB_SIZE;
+  const peekOffset = Math.round(size * HEY_SOVRA_MOBILE_PEEK_RATIO);
+  const bottomSafe = inChat ? MOBILE_ORB_CHAT_BOTTOM_SAFE_MARGIN : MOBILE_ORB_BOTTOM_SAFE_MARGIN;
+  const minY = MOBILE_ORB_TOP_SAFE_MARGIN;
+  const maxY = Math.max(minY, viewport.height - bottomSafe - size);
+  const y = Math.round(clamp(position.ratioY * viewport.height - size / 2, minY, maxY));
+
+  const x =
+    position.edge === 'left'
+      ? revealed
+        ? HEY_SOVRA_MOBILE_REVEAL_GAP
+        : -peekOffset
+      : revealed
+        ? Math.max(HEY_SOVRA_MOBILE_REVEAL_GAP, viewport.width - size - HEY_SOVRA_MOBILE_REVEAL_GAP)
+        : viewport.width - size + peekOffset;
+
+  return { x: Math.round(x), y };
+}
+
+export function snapMobileOrbToNearestEdge(options: {
+  centerX: number;
+  centerY: number;
+  viewport: MobileViewport;
+  inChat: boolean;
+}): MobileDockPosition {
+  const { centerX, centerY, viewport, inChat } = options;
+  const size = HEY_SOVRA_MOBILE_ORB_SIZE;
+  const half = size / 2;
+  const distLeft = Math.max(0, centerX);
+  const distRight = Math.max(0, viewport.width - centerX);
+  const edge: MobileDockEdge = distLeft <= distRight ? 'left' : 'right';
+
+  const bottomSafe = inChat ? MOBILE_ORB_CHAT_BOTTOM_SAFE_MARGIN : MOBILE_ORB_BOTTOM_SAFE_MARGIN;
+  const minCenterY = MOBILE_ORB_TOP_SAFE_MARGIN + half;
+  const maxCenterY = Math.max(minCenterY, viewport.height - bottomSafe - half);
+  const clampedCenterY = clamp(centerY, minCenterY, maxCenterY);
+  const ratioY = clamp(clampedCenterY / Math.max(1, viewport.height), 0.08, 0.92);
+
+  return { edge, ratioY };
+}
+
+function readViewport(): MobileViewport {
+  if (typeof window === 'undefined') {
+    return { width: 390, height: 844 };
+  }
+  return {
+    width: window.innerWidth || 390,
+    height: window.innerHeight || 844,
+  };
+}
+
+function formatRelativeTimeTr(timestamp: number): string {
+  if (!Number.isFinite(timestamp) || timestamp <= 0) return '';
+  const diffSec = Math.max(0, Math.floor((Date.now() - timestamp) / 1000));
+  if (diffSec < 45) return 'az önce';
+  const diffMin = Math.floor(diffSec / 60);
+  if (diffMin < 60) return `${diffMin} dk önce`;
+  const diffHour = Math.floor(diffMin / 60);
+  if (diffHour < 24) return `${diffHour} sa önce`;
+  return '1 gün önce';
+}
+
 type HeySovraAssistantProps = {
   connection: HeySovraConnection;
   hosts: readonly PairingRecord[];
@@ -47,28 +186,6 @@ type HeySovraAssistantProps = {
   inChat: boolean;
   onOpenConversation: (conversationId: string, projectId?: string) => void;
 };
-
-function HeySovraGlyph() {
-  return (
-    <svg
-      width="22"
-      height="22"
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="2"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-    >
-      <path d="M12 4v16" />
-      <path d="M8 8v8" />
-      <path d="M16 8v8" />
-      <path d="M4.5 10.5v3" />
-      <path d="M19.5 10.5v3" />
-    </svg>
-  );
-}
 
 export function HeySovraOrb(props: {
   inChat: boolean;
@@ -79,12 +196,146 @@ export function HeySovraOrb(props: {
   offline: boolean;
   onOpen: () => void;
 }) {
+  const [dockPosition, setDockPosition] = useState<MobileDockPosition>(() =>
+    loadMobileDockPosition()
+  );
+  const [viewport, setViewport] = useState<MobileViewport>(() => readViewport());
+  const [dragging, setDragging] = useState(false);
+  const [dragCoords, setDragCoords] = useState<{ x: number; y: number } | null>(null);
+
+  const dragRef = useRef<{
+    pointerId: number;
+    startX: number;
+    startY: number;
+    originX: number;
+    originY: number;
+    lastX: number;
+    lastY: number;
+    moved: boolean;
+  } | null>(null);
+  const lastPointerOpenRef = useRef(0);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const onResize = () => setViewport(readViewport());
+    window.addEventListener('resize', onResize);
+    window.visualViewport?.addEventListener('resize', onResize);
+    return () => {
+      window.removeEventListener('resize', onResize);
+      window.visualViewport?.removeEventListener('resize', onResize);
+    };
+  }, []);
+
+  const isActive = props.listening || props.thinking || props.speaking;
+  const revealed = isActive || dragging;
+
+  const snapped = resolveMobileOrbCoords({
+    position: dockPosition,
+    viewport,
+    inChat: props.inChat,
+    revealed,
+  });
+  const activeX = dragging && dragCoords ? dragCoords.x : snapped.x;
+  const activeY = dragging && dragCoords ? dragCoords.y : snapped.y;
+
+  const handlePointerDown = (event: PointerEvent<HTMLButtonElement>) => {
+    if (event.pointerType === 'mouse' && event.button !== 0) return;
+    dragRef.current = {
+      pointerId: event.pointerId,
+      startX: event.clientX,
+      startY: event.clientY,
+      originX: snapped.x,
+      originY: snapped.y,
+      lastX: snapped.x,
+      lastY: snapped.y,
+      moved: false,
+    };
+    try {
+      event.currentTarget.setPointerCapture(event.pointerId);
+    } catch {
+      // Sentetik test olaylarında pointer capture desteklenmeyebilir.
+    }
+  };
+
+  const handlePointerMove = (event: PointerEvent<HTMLButtonElement>) => {
+    const drag = dragRef.current;
+    if (!drag || drag.pointerId !== event.pointerId) return;
+    const dx = event.clientX - drag.startX;
+    const dy = event.clientY - drag.startY;
+    if (!drag.moved && Math.hypot(dx, dy) < HEY_SOVRA_MOBILE_DRAG_THRESHOLD_PX) return;
+
+    drag.moved = true;
+    const size = HEY_SOVRA_MOBILE_ORB_SIZE;
+    const nextX = Math.round(clamp(event.clientX - size / 2, 6, viewport.width - size - 6));
+    const nextY = Math.round(
+      clamp(event.clientY - size / 2, MOBILE_ORB_TOP_SAFE_MARGIN - 20, viewport.height - size - 16)
+    );
+    drag.lastX = nextX;
+    drag.lastY = nextY;
+
+    if (!dragging) {
+      setDragging(true);
+    }
+    setDragCoords({ x: nextX, y: nextY });
+  };
+
+  const finishPointer = (event: PointerEvent<HTMLButtonElement>, cancelled = false) => {
+    const drag = dragRef.current;
+    if (!drag || drag.pointerId !== event.pointerId) return;
+    const wasMoved = drag.moved;
+    const finalX = drag.lastX;
+    const finalY = drag.lastY;
+    dragRef.current = null;
+
+    try {
+      event.currentTarget.releasePointerCapture(event.pointerId);
+    } catch {
+      // yoksay
+    }
+
+    if (wasMoved) {
+      const half = HEY_SOVRA_MOBILE_ORB_SIZE / 2;
+      const nextPosition = snapMobileOrbToNearestEdge({
+        centerX: finalX + half,
+        centerY: finalY + half,
+        viewport,
+        inChat: props.inChat,
+      });
+      setDragging(false);
+      setDragCoords(null);
+      setDockPosition(nextPosition);
+      saveMobileDockPosition(nextPosition);
+      triggerHaptic('light');
+      return;
+    }
+
+    if (dragging) {
+      setDragging(false);
+      setDragCoords(null);
+    }
+
+    if (!cancelled) {
+      lastPointerOpenRef.current = Date.now();
+      triggerHaptic('light');
+      props.onOpen();
+    }
+  };
+
+  const handleClick = (event: MouseEvent<HTMLButtonElement>) => {
+    if (dragging) return;
+    if (event.detail > 0 && lastPointerOpenRef.current > Date.now() - 120) return;
+    triggerHaptic('light');
+    props.onOpen();
+  };
+
   const classes = [
     'hey-sovra-orb',
     props.inChat ? 'is-in-chat' : '',
+    isActive ? 'is-active' : '',
     props.listening ? 'is-listening' : '',
     props.thinking ? 'is-thinking' : '',
     props.speaking ? 'is-speaking' : '',
+    dragging ? 'is-dragging' : '',
     props.offline ? 'is-offline' : '',
   ]
     .filter(Boolean)
@@ -94,14 +345,31 @@ export function HeySovraOrb(props: {
     <button
       type="button"
       className={classes}
+      data-dock-edge={dockPosition.edge}
+      data-peek-state={revealed ? 'expanded' : 'peek'}
       aria-label="Hey Sovra sesli asistanı aç"
-      onClick={() => {
-        triggerHaptic('light');
-        props.onOpen();
+      style={{
+        width: `${HEY_SOVRA_MOBILE_ORB_SIZE}px`,
+        height: `${HEY_SOVRA_MOBILE_ORB_SIZE}px`,
+        transform: dragging
+          ? `translate3d(${activeX}px, ${activeY}px, 0) scale(1.06)`
+          : `translate3d(${activeX}px, ${activeY}px, 0)`,
+        transition: dragging ? 'none' : MOBILE_ORB_SNAP_TRANSITION,
       }}
+      onPointerDown={handlePointerDown}
+      onPointerMove={handlePointerMove}
+      onPointerUp={(event) => finishPointer(event, false)}
+      onPointerCancel={(event) => finishPointer(event, true)}
+      onClick={handleClick}
     >
-      <span className="hey-sovra-orb-glyph">
-        <HeySovraGlyph />
+      {isActive ? <span className="hey-sovra-orb-ring" aria-hidden="true" /> : null}
+      <span className="hey-sovra-orb-logo-frame">
+        <img
+          src={sovraIcon}
+          alt=""
+          draggable={false}
+          className="hey-sovra-orb-logo"
+        />
       </span>
       {props.wakeArmed ? <span className="hey-sovra-orb-dot" aria-hidden="true" /> : null}
     </button>
@@ -111,6 +379,7 @@ export function HeySovraOrb(props: {
 export function HeySovraAssistant(props: HeySovraAssistantProps) {
   const { connection, hosts, connected, inChat, onOpenConversation } = props;
   const [open, setOpen] = useState(false);
+  const [view, setView] = useState<'chat' | 'history'>('chat');
   const [state, setState] = useState<HeySovraState>(EMPTY_HEY_SOVRA_STATE);
   const [nativeStatus, setNativeStatus] = useState<HeySovraNativeStatus>(() =>
     readHeySovraNativeStatus()
@@ -126,6 +395,7 @@ export function HeySovraAssistant(props: HeySovraAssistantProps) {
   const playerRef = useRef<ReplyAudioPlayer | null>(null);
   const listEndRef = useRef<HTMLDivElement | null>(null);
   const lastPlayedIdRef = useRef<string | null>(null);
+  const nativeMicStartTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pendingAudioFallbackRef = useRef<{
     timer: ReturnType<typeof setTimeout>;
     messageId: string;
@@ -133,6 +403,10 @@ export function HeySovraAssistant(props: HeySovraAssistantProps) {
   } | null>(null);
   const openRef = useRef(open);
   openRef.current = open;
+  const viewRef = useRef(view);
+  viewRef.current = view;
+  const busyRef = useRef(busy);
+  busyRef.current = busy;
   const connectedRef = useRef(connected);
   connectedRef.current = connected;
   const connectionRef = useRef(connection);
@@ -143,6 +417,13 @@ export function HeySovraAssistant(props: HeySovraAssistantProps) {
   autoSpeakRef.current = state.settings.autoSpeakReplies;
   const onOpenConversationRef = useRef(onOpenConversation);
   onOpenConversationRef.current = onOpenConversation;
+
+  const clearNativeMicStartTimer = useCallback(() => {
+    if (nativeMicStartTimerRef.current) {
+      clearTimeout(nativeMicStartTimerRef.current);
+      nativeMicStartTimerRef.current = null;
+    }
+  }, []);
 
   const clearPendingAudioFallback = useCallback(() => {
     const pending = pendingAudioFallbackRef.current;
@@ -197,10 +478,16 @@ export function HeySovraAssistant(props: HeySovraAssistantProps) {
     };
   }, [clearPendingAudioFallback]);
 
-  // Android geri tuşuyla çekmeceyi kapat.
+  // Android geri tuşuyla önce geçmişten sohbete dön, sonra çekmeceyi kapat.
   useEffect(() => {
     if (!open) return;
-    return pushOverlayBack(() => setOpen(false));
+    return pushOverlayBack(() => {
+      if (viewRef.current === 'history') {
+        setView('chat');
+        return;
+      }
+      setOpen(false);
+    });
   }, [open]);
 
   // Eşleşmiş bilgisayar listesini Android arka plan Hey Sovra deposuna eşitle.
@@ -209,9 +496,29 @@ export function HeySovraAssistant(props: HeySovraAssistantProps) {
     syncHeySovraNativeHosts(hosts);
   }, [hosts]);
 
-  // Native durum olaylarını ve bildirimden açılış niyetlerini dinle.
+  const loadState = useCallback(async () => {
+    if (!connectedRef.current) return;
+    try {
+      const next = await fetchHeySovraState(connectionRef.current);
+      setState(next);
+      if (!next.busy) {
+        setNativeStatus(readHeySovraNativeStatus());
+      }
+    } catch {
+      // Masaüstü henüz güncel değilse sessizce geç; kullanıcı işlem yaparken bildirilir.
+    }
+  }, []);
+
+  const loadStateRef = useRef(loadState);
+  loadStateRef.current = loadState;
+
+  // Native durum olaylarını, bildirimden açılış niyetlerini ve arka plandan dönüşü dinle.
   useEffect(() => {
     const refreshNative = () => setNativeStatus(readHeySovraNativeStatus());
+    const handleResume = () => {
+      refreshNative();
+      void loadStateRef.current();
+    };
     refreshNative();
     const unsubNative = subscribeHeySovraNativeEvents((nextStatus) => {
       setNativeStatus(nextStatus);
@@ -221,25 +528,47 @@ export function HeySovraAssistant(props: HeySovraAssistantProps) {
         onOpenConversationRef.current(detail.conversationId);
         return;
       }
+      setView('chat');
       setOpen(true);
     });
-    window.addEventListener('sovra:resume', refreshNative);
+    window.addEventListener('sovra:resume', handleResume);
     return () => {
       unsubNative();
       unsubOpen();
-      window.removeEventListener('sovra:resume', refreshNative);
+      window.removeEventListener('sovra:resume', handleResume);
     };
   }, []);
 
-  const loadState = useCallback(async () => {
-    if (!connected) return;
-    try {
-      const next = await fetchHeySovraState(connection);
-      setState(next);
-    } catch {
-      // Masaüstü henüz güncel değilse sessizce geç; kullanıcı işlem yaparken bildirilir.
+  // Bağlantı koptuğunda yerel `busy` takılı kalmasın.
+  useEffect(() => {
+    if (connected) return;
+    if (busyRef.current) {
+      setBusy(false);
+      setError('Bağlantı kesildi, yeniden bağlanınca tekrar dene.');
     }
-  }, [connection, connected]);
+    setState((prev) => (prev.busy ? { ...prev, busy: false } : prev));
+  }, [connected]);
+
+  // Yerel `busy` için son çare 32 sn donma koruması.
+  useEffect(() => {
+    if (!busy) return;
+    const timer = setTimeout(() => {
+      setBusy(false);
+      setError('Yanıt zaman aşımına uğradı, tekrar dene.');
+      setNativeStatus(readHeySovraNativeStatus());
+      void loadStateRef.current();
+    }, BUSY_SAFETY_TIMEOUT_MS);
+    return () => clearTimeout(timer);
+  }, [busy]);
+
+  // Yerel `thinking` durumu arka plandan dönüşte bayat kalırsa tazele.
+  useEffect(() => {
+    if (!nativeStatus.running || nativeStatus.state !== 'thinking' || busy || state.busy) return;
+    const timer = setTimeout(() => {
+      setNativeStatus(readHeySovraNativeStatus());
+    }, 2_500);
+    return () => clearTimeout(timer);
+  }, [nativeStatus.running, nativeStatus.state, busy, state.busy]);
 
   const sendCapturedVoiceClip = useCallback(
     async (pcm16Base64: string, sampleRate: number) => {
@@ -258,6 +587,9 @@ export function HeySovraAssistant(props: HeySovraAssistantProps) {
           includeAudio: autoSpeakRef.current,
         });
         setState(res.state);
+        if (!res.state.busy) {
+          setNativeStatus(readHeySovraNativeStatus());
+        }
         if (!res.transcript.trim() && !res.reply) {
           setError('Sesin tam anlaşılamadı, tekrar dener misin?');
           return;
@@ -289,6 +621,7 @@ export function HeySovraAssistant(props: HeySovraAssistantProps) {
   useEffect(() => {
     if (!isHeySovraNativeAvailable()) return;
     return subscribeHeySovraNativeInAppEvents((event) => {
+      clearNativeMicStartTimer();
       switch (event.type) {
         case 'inapp-started':
           setRecording(true);
@@ -319,11 +652,13 @@ export function HeySovraAssistant(props: HeySovraAssistantProps) {
           break;
       }
     });
-  }, []);
+  }, [clearNativeMicStartTimer]);
 
   // Çekmece kapanırken veya bileşen ayrılırken aktif ses kaydını temizce iptal et.
   useEffect(() => {
     if (open) return;
+    setView('chat');
+    clearNativeMicStartTimer();
     if (recorderRef.current) {
       recorderRef.current.cancel();
       recorderRef.current = null;
@@ -335,10 +670,11 @@ export function HeySovraAssistant(props: HeySovraAssistantProps) {
       setRecording(false);
       setMicLevel(0);
     }
-  }, [open]);
+  }, [open, clearNativeMicStartTimer]);
 
   useEffect(() => {
     return () => {
+      clearNativeMicStartTimer();
       if (recorderRef.current) {
         recorderRef.current.cancel();
         recorderRef.current = null;
@@ -347,7 +683,7 @@ export function HeySovraAssistant(props: HeySovraAssistantProps) {
         cancelHeySovraNativeInAppListen();
       }
     };
-  }, []);
+  }, [clearNativeMicStartTimer]);
 
   // Bağlıyken ilk durumu yükle ve canlı heySovra.events akışına abone ol (yalnızca mobil kanal!).
   useEffect(() => {
@@ -397,8 +733,14 @@ export function HeySovraAssistant(props: HeySovraAssistantProps) {
           }
           return;
         }
-        if (event.state) setState(event.state);
+        if (event.state) {
+          setState(event.state);
+          if (!event.state.busy) {
+            setNativeStatus(readHeySovraNativeStatus());
+          }
+        }
         if (event.type === 'wake' && event.autoListen) {
+          setView('chat');
           setOpen(true);
         }
         if (
@@ -421,15 +763,17 @@ export function HeySovraAssistant(props: HeySovraAssistantProps) {
   }, [connection, connected, loadState, clearPendingAudioFallback, playReplyAudioOnce]);
 
   useEffect(() => {
-    if (open && connected) {
+    if (!open) return;
+    setNativeStatus(readHeySovraNativeStatus());
+    if (connected) {
       void loadState();
     }
   }, [open, connected, loadState]);
 
   useEffect(() => {
-    if (!open) return;
+    if (!open || view !== 'chat') return;
     listEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
-  }, [open, state.messages.length, busy]);
+  }, [open, view, state.messages.length, busy]);
 
   const handleSendText = useCallback(async () => {
     const text = draft.trim();
@@ -438,9 +782,24 @@ export function HeySovraAssistant(props: HeySovraAssistantProps) {
       setError('Masaüstü bağlı değil; bağlantı kurulunca tekrar dene.');
       return;
     }
+    const optimisticId = `optimistic_${Date.now()}`;
+    setView('chat');
     setError(null);
     setDraft('');
     setBusy(true);
+    setState((prev) => ({
+      ...prev,
+      messages: [
+        ...prev.messages,
+        {
+          id: optimisticId,
+          role: 'user',
+          text,
+          createdAt: Date.now(),
+          source: 'mobile',
+        },
+      ],
+    }));
     clearPendingAudioFallback();
     playerRef.current?.stop();
     try {
@@ -449,6 +808,9 @@ export function HeySovraAssistant(props: HeySovraAssistantProps) {
         includeAudio: state.settings.autoSpeakReplies,
       });
       setState(res.state);
+      if (!res.state.busy) {
+        setNativeStatus(readHeySovraNativeStatus());
+      }
       if (state.settings.autoSpeakReplies && res.message) {
         playReplyAudioOnce(res.message.id, {
           audioBase64: res.message.audioBase64,
@@ -457,6 +819,10 @@ export function HeySovraAssistant(props: HeySovraAssistantProps) {
         });
       }
     } catch (err) {
+      setState((prev) => ({
+        ...prev,
+        messages: prev.messages.filter((item) => item.id !== optimisticId),
+      }));
       setDraft(text);
       setError(describeCallError(err));
     } finally {
@@ -494,6 +860,14 @@ export function HeySovraAssistant(props: HeySovraAssistantProps) {
       const started = startHeySovraNativeInAppListen();
       if (started.ok) {
         setRecording(true);
+        clearNativeMicStartTimer();
+        nativeMicStartTimerRef.current = setTimeout(() => {
+          nativeMicStartTimerRef.current = null;
+          cancelHeySovraNativeInAppListen();
+          setRecording(false);
+          setMicLevel(0);
+          setError('Mikrofon başlatılamadı, tekrar dene.');
+        }, NATIVE_MIC_START_TIMEOUT_MS);
       } else if (!started.pendingPermission) {
         setError(started.error || 'Mikrofon erişimi açılamadı.');
       }
@@ -543,7 +917,7 @@ export function HeySovraAssistant(props: HeySovraAssistantProps) {
           : describeCallError(err)
       );
     }
-  }, [recording, busy, connected, clearPendingAudioFallback, sendCapturedVoiceClip]);
+  }, [recording, busy, connected, clearPendingAudioFallback, clearNativeMicStartTimer, sendCapturedVoiceClip]);
 
   const handleToggleAutoSpeak = useCallback(async () => {
     const next = !state.settings.autoSpeakReplies;
@@ -564,8 +938,43 @@ export function HeySovraAssistant(props: HeySovraAssistantProps) {
     }
   }, [connection, connected, state.settings.autoSpeakReplies, clearPendingAudioFallback]);
 
-  const handleClear = useCallback(async () => {
+  const handleNewConversation = useCallback(async () => {
     if (!connected || busy) return;
+    triggerHaptic('light');
+    clearPendingAudioFallback();
+    playerRef.current?.stop();
+    setError(null);
+    try {
+      const next = await startNewHeySovraConversation(connection);
+      setState(next);
+      setView('chat');
+    } catch (err) {
+      setError(describeCallError(err));
+    }
+  }, [connection, connected, busy, clearPendingAudioFallback]);
+
+  const handleSelectConversation = useCallback(
+    async (conversationId: string) => {
+      if (!connected || busy) return;
+      triggerHaptic('light');
+      clearPendingAudioFallback();
+      playerRef.current?.stop();
+      setError(null);
+      try {
+        const next = await selectHeySovraConversation(connection, conversationId);
+        setState(next);
+        setView('chat');
+      } catch (err) {
+        setError(describeCallError(err));
+      }
+    },
+    [connection, connected, busy, clearPendingAudioFallback]
+  );
+
+  const handleClearAllHistory = useCallback(async () => {
+    if (!connected || busy) return;
+    triggerHaptic('light');
+    clearPendingAudioFallback();
     playerRef.current?.stop();
     setError(null);
     try {
@@ -574,7 +983,7 @@ export function HeySovraAssistant(props: HeySovraAssistantProps) {
     } catch (err) {
       setError(describeCallError(err));
     }
-  }, [connection, connected, busy]);
+  }, [connection, connected, busy, clearPendingAudioFallback]);
 
   const handleToggleScreenOffWake = useCallback(() => {
     triggerHaptic('light');
@@ -582,12 +991,19 @@ export function HeySovraAssistant(props: HeySovraAssistantProps) {
     setNativeStatus(next);
   }, [nativeStatus.enabled, hosts]);
 
-  const isListeningNow = recording || nativeStatus.state === 'wake';
-  const isThinkingNow = busy || state.busy || nativeStatus.state === 'thinking';
-  const isSpeakingNow = speaking || nativeStatus.state === 'speaking';
+  const handleRequestBatteryExemption = useCallback(() => {
+    triggerHaptic('light');
+    requestHeySovraBatteryExemption();
+  }, []);
+
+  const isListeningNow = recording || (nativeStatus.running && nativeStatus.state === 'wake');
+  const isThinkingNow = busy || state.busy || (nativeStatus.running && nativeStatus.state === 'thinking');
+  const isSpeakingNow = speaking || (nativeStatus.running && nativeStatus.state === 'speaking');
   const wakeArmed = nativeStatus.supported && nativeStatus.enabled && nativeStatus.running;
   const nativeOffline =
     wakeArmed && (nativeStatus.state === 'offline' || nativeStatus.state === 'unsupported');
+  const needsBatteryExemption =
+    nativeStatus.supported && nativeStatus.enabled && !nativeStatus.ignoringBatteryOptimizations;
 
   return (
     <>
@@ -618,6 +1034,14 @@ export function HeySovraAssistant(props: HeySovraAssistantProps) {
 
             <header className="hey-sovra-header">
               <div className="hey-sovra-title-group">
+                <span className="hey-sovra-header-logo-frame" aria-hidden="true">
+                  <img
+                    src={sovraIcon}
+                    alt=""
+                    draggable={false}
+                    className="hey-sovra-header-logo"
+                  />
+                </span>
                 <h2 className="hey-sovra-title">Hey Sovra</h2>
                 <span className="hey-sovra-badge">{state.modelLabel || 'Hydrogen'}</span>
               </div>
@@ -635,10 +1059,28 @@ export function HeySovraAssistant(props: HeySovraAssistantProps) {
                 </button>
                 <button
                   type="button"
+                  className={`hey-sovra-icon-btn${view === 'history' ? ' is-active' : ''}`}
+                  aria-label="Geçmiş konuşmalar"
+                  title="Son 24 saatlik konuşmalar"
+                  onClick={() => {
+                    triggerHaptic('light');
+                    setView((prev) => (prev === 'history' ? 'chat' : 'history'));
+                  }}
+                >
+                  <HistoryIcon size={16} />
+                  {state.conversations.length > 0 ? (
+                    <span className="hey-sovra-icon-count">
+                      {state.conversations.length > 9 ? '9+' : state.conversations.length}
+                    </span>
+                  ) : null}
+                </button>
+                <button
+                  type="button"
                   className="hey-sovra-icon-btn"
-                  aria-label="Sohbet geçmişini temizle"
-                  disabled={state.messages.length === 0 || busy}
-                  onClick={() => void handleClear()}
+                  aria-label="Konuşmayı yenile"
+                  title="Yeni konuşma başlat"
+                  disabled={!connected || busy}
+                  onClick={() => void handleNewConversation()}
                 >
                   <RotateCcwIcon size={16} />
                 </button>
@@ -661,121 +1103,200 @@ export function HeySovraAssistant(props: HeySovraAssistantProps) {
                     {describeHeySovraNativeState(nativeStatus)}
                   </span>
                 </div>
-                <button
-                  type="button"
-                  className={`hey-sovra-toggle-pill${nativeStatus.enabled ? ' is-on' : ''}`}
-                  onClick={handleToggleScreenOffWake}
-                >
-                  {nativeStatus.enabled ? 'Açık' : 'Kapalı'}
-                </button>
+                <div className="hey-sovra-wake-actions">
+                  {needsBatteryExemption ? (
+                    <button
+                      type="button"
+                      className="hey-sovra-battery-btn"
+                      onClick={handleRequestBatteryExemption}
+                    >
+                      Pil kısıtını kaldır
+                    </button>
+                  ) : null}
+                  <button
+                    type="button"
+                    className={`hey-sovra-toggle-pill${nativeStatus.enabled ? ' is-on' : ''}`}
+                    onClick={handleToggleScreenOffWake}
+                  >
+                    {nativeStatus.enabled ? 'Açık' : 'Kapalı'}
+                  </button>
+                </div>
               </div>
             ) : null}
 
-            <div className="hey-sovra-messages">
-              {state.messages.length === 0 ? (
-                <div className="hey-sovra-empty">
-                  <p className="hey-sovra-empty-title">Dinliyorum, ne yapalım?</p>
-                  <p className="hey-sovra-empty-hint">
-                    Kısa sorular sorabilir veya herhangi bir projen için doğrudan yeni iş
-                    başlatabilirsin.
-                  </p>
-                </div>
-              ) : (
-                state.messages.map((msg) => (
-                  <div
-                    key={msg.id}
-                    className={`hey-sovra-bubble ${msg.role === 'user' ? 'is-user' : 'is-assistant'}`}
+            {view === 'history' ? (
+              <div className="hey-sovra-history">
+                <div className="hey-sovra-history-bar">
+                  <span className="hey-sovra-history-note">
+                    Son 24 saat · 24 saat sonra otomatik sıfırlanır
+                  </span>
+                  <button
+                    type="button"
+                    className="hey-sovra-history-clear"
+                    disabled={
+                      !connected ||
+                      busy ||
+                      (state.conversations.length === 0 && state.messages.length === 0)
+                    }
+                    onClick={() => void handleClearAllHistory()}
                   >
-                    {msg.text ? <div>{msg.text}</div> : null}
-                    {msg.dispatchedTask ? (
-                      <div className="hey-sovra-task-card">
-                        {msg.dispatchedTask.projectName ? (
-                          <span className="hey-sovra-task-project">
-                            {msg.dispatchedTask.projectName}
-                          </span>
-                        ) : null}
-                        {msg.dispatchedTask.taskTitle ? (
-                          <span className="hey-sovra-task-title">
-                            {msg.dispatchedTask.taskTitle}
-                          </span>
-                        ) : null}
-                        {msg.dispatchedTask.promptText ? (
-                          <span className="hey-sovra-task-prompt">
-                            {msg.dispatchedTask.promptText}
-                          </span>
-                        ) : null}
-                        {msg.dispatchedTask.conversationId ? (
-                          <button
-                            type="button"
-                            className="hey-sovra-task-cta"
-                            onClick={() => {
-                              const cid = msg.dispatchedTask?.conversationId;
-                              if (!cid) return;
-                              setOpen(false);
-                              onOpenConversation(cid, msg.dispatchedTask?.projectId || undefined);
-                            }}
-                          >
-                            Sohbete Git
-                          </button>
-                        ) : null}
-                      </div>
-                    ) : null}
-                  </div>
-                ))
-              )}
-
-              {recording ? (
-                <div className="hey-sovra-status-chip">
-                  Dinliyor… konuş, bitince otomatik gönderilir
+                    Tümünü temizle
+                  </button>
                 </div>
-              ) : isThinkingNow ? (
-                <div className="hey-sovra-status-chip">Hydrogen düşünüyor…</div>
-              ) : isSpeakingNow ? (
-                <div className="hey-sovra-status-chip">Yanıt seslendiriliyor…</div>
-              ) : null}
 
-              <div ref={listEndRef} />
-            </div>
+                {state.conversations.length === 0 ? (
+                  <div className="hey-sovra-empty">
+                    <p className="hey-sovra-empty-title">Son 24 saatte konuşma yok</p>
+                    <p className="hey-sovra-empty-hint">
+                      Yeni bir soru sorduğunda veya konuşmayı yenilediğinde geçmişin burada görünür.
+                    </p>
+                  </div>
+                ) : (
+                  <div className="hey-sovra-history-list">
+                    {state.conversations.map((item) => {
+                      const isActive =
+                        Boolean(state.activeConversationId) &&
+                        item.id === state.activeConversationId;
+                      return (
+                        <button
+                          key={item.id}
+                          type="button"
+                          className={`hey-sovra-history-item${isActive ? ' is-active' : ''}`}
+                          disabled={!connected || busy}
+                          onClick={() => void handleSelectConversation(item.id)}
+                        >
+                          <div className="hey-sovra-history-item-top">
+                            <span className="hey-sovra-history-item-title">{item.title}</span>
+                            <span className="hey-sovra-history-item-time">
+                              {formatRelativeTimeTr(item.updatedAt)}
+                            </span>
+                          </div>
+                          {item.lastMessagePreview ? (
+                            <span className="hey-sovra-history-item-preview">
+                              {item.lastMessagePreview}
+                            </span>
+                          ) : null}
+                          <div className="hey-sovra-history-item-meta">
+                            <span>{item.messageCount} mesaj</span>
+                            {isActive ? (
+                              <span className="hey-sovra-history-active-pill">Aktif</span>
+                            ) : null}
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            ) : (
+              <div className="hey-sovra-messages">
+                {state.messages.length === 0 ? (
+                  <div className="hey-sovra-empty">
+                    <p className="hey-sovra-empty-title">Dinliyorum, ne yapalım?</p>
+                    <p className="hey-sovra-empty-hint">
+                      Kısa sorular sorabilir veya herhangi bir projen için doğrudan yeni iş
+                      başlatabilirsin.
+                    </p>
+                  </div>
+                ) : (
+                  state.messages.map((msg) => (
+                    <div
+                      key={msg.id}
+                      className={`hey-sovra-bubble ${msg.role === 'user' ? 'is-user' : 'is-assistant'}`}
+                    >
+                      {msg.text ? <div>{msg.text}</div> : null}
+                      {msg.dispatchedTask ? (
+                        <div className="hey-sovra-task-card">
+                          {msg.dispatchedTask.projectName ? (
+                            <span className="hey-sovra-task-project">
+                              {msg.dispatchedTask.projectName}
+                            </span>
+                          ) : null}
+                          {msg.dispatchedTask.taskTitle ? (
+                            <span className="hey-sovra-task-title">
+                              {msg.dispatchedTask.taskTitle}
+                            </span>
+                          ) : null}
+                          {msg.dispatchedTask.promptText ? (
+                            <span className="hey-sovra-task-prompt">
+                              {msg.dispatchedTask.promptText}
+                            </span>
+                          ) : null}
+                          {msg.dispatchedTask.conversationId ? (
+                            <button
+                              type="button"
+                              className="hey-sovra-task-cta"
+                              onClick={() => {
+                                const cid = msg.dispatchedTask?.conversationId;
+                                if (!cid) return;
+                                setOpen(false);
+                                onOpenConversation(cid, msg.dispatchedTask?.projectId || undefined);
+                              }}
+                            >
+                              Sohbete Git
+                            </button>
+                          ) : null}
+                        </div>
+                      ) : null}
+                    </div>
+                  ))
+                )}
+
+                {recording ? (
+                  <div className="hey-sovra-status-chip">
+                    Dinliyor… konuş, bitince otomatik gönderilir
+                  </div>
+                ) : isThinkingNow ? (
+                  <div className="hey-sovra-status-chip">Sovra düşünüyor…</div>
+                ) : isSpeakingNow ? (
+                  <div className="hey-sovra-status-chip">Yanıt seslendiriliyor…</div>
+                ) : null}
+
+                <div ref={listEndRef} />
+              </div>
+            )}
 
             {error ? <div className="hey-sovra-error">{error}</div> : null}
 
-            <form
-              className="hey-sovra-composer"
-              onSubmit={(event) => {
-                event.preventDefault();
-                void handleSendText();
-              }}
-            >
-              <input
-                type="text"
-                className="hey-sovra-input"
-                value={draft}
-                placeholder="Hey Sovra'ya yaz veya konuş…"
-                disabled={busy}
-                onChange={(event) => setDraft(event.target.value)}
-              />
-              <button
-                type="button"
-                className={`hey-sovra-mic-btn${recording ? ' is-recording' : ''}`}
-                aria-label={recording ? 'Kaydı bitir ve gönder' : 'Sesle konuş'}
-                style={
-                  recording
-                    ? { transform: `scale(${(1 + micLevel * 0.14).toFixed(2)})` }
-                    : undefined
-                }
-                onClick={() => void handleToggleMic()}
+            {view === 'chat' ? (
+              <form
+                className="hey-sovra-composer"
+                onSubmit={(event) => {
+                  event.preventDefault();
+                  void handleSendText();
+                }}
               >
-                {recording ? <SquareStopIcon size={18} /> : <MicIcon size={20} />}
-              </button>
-              <button
-                type="submit"
-                className="hey-sovra-send-btn"
-                aria-label="Gönder"
-                disabled={!draft.trim() || busy}
-              >
-                <ArrowUpIcon size={18} />
-              </button>
-            </form>
+                <input
+                  type="text"
+                  className="hey-sovra-input"
+                  value={draft}
+                  placeholder="Hey Sovra'ya yaz veya konuş…"
+                  disabled={busy}
+                  onChange={(event) => setDraft(event.target.value)}
+                />
+                <button
+                  type="button"
+                  className={`hey-sovra-mic-btn${recording ? ' is-recording' : ''}`}
+                  aria-label={recording ? 'Kaydı bitir ve gönder' : 'Sesle konuş'}
+                  style={
+                    recording
+                      ? { transform: `scale(${(1 + micLevel * 0.14).toFixed(2)})` }
+                      : undefined
+                  }
+                  onClick={() => void handleToggleMic()}
+                >
+                  {recording ? <SquareStopIcon size={18} /> : <MicIcon size={20} />}
+                </button>
+                <button
+                  type="submit"
+                  className="hey-sovra-send-btn"
+                  aria-label="Gönder"
+                  disabled={!draft.trim() || busy}
+                >
+                  <ArrowUpIcon size={18} />
+                </button>
+              </form>
+            ) : null}
           </section>
         </div>
       ) : null}

@@ -29,13 +29,13 @@ public class HeySovraAudioUtilsTest {
 
     @Test
     public void adaptiveThresholdUsesFloorAndMinSpeechRms() {
-        // Sessiz ortamda (noiseFloor=20): 20*2.8 + 45 = 101 -> minSpeechRms=110 baskın gelir.
-        assertEquals(110.0, HeySovraAudioUtils.adaptiveThreshold(20.0, 110.0), 1e-6);
+        // Sessiz ortamda (noiseFloor=20): 20*2.4 + 45 = 93 -> minSpeechRms=115 baskın gelir.
+        assertEquals(115.0, HeySovraAudioUtils.adaptiveThreshold(20.0, 115.0), 1e-6);
         // Gerçek Xiaomi konuşma seviyesi (150-230 RMS) sessiz ortamda eşiği aşar.
-        assertTrue(150.0 > HeySovraAudioUtils.adaptiveThreshold(20.0, 110.0));
+        assertTrue(150.0 > HeySovraAudioUtils.adaptiveThreshold(20.0, 115.0));
 
-        // Gürültülü ortamda (noiseFloor=100): 100*2.8 + 45 = 325 > 110.
-        assertEquals(325.0, HeySovraAudioUtils.adaptiveThreshold(100.0, 110.0), 1e-6);
+        // Gürültülü ortamda (noiseFloor=100): 100*2.4 + 45 = 285 > 115.
+        assertEquals(285.0, HeySovraAudioUtils.adaptiveThreshold(100.0, 115.0), 1e-6);
     }
 
     @Test
@@ -43,8 +43,9 @@ public class HeySovraAudioUtilsTest {
         assertEquals(35.0 * 0.94 + 80.0 * 0.06, HeySovraAudioUtils.updateNoiseFloor(35.0, 80.0), 1e-6);
         // Alt sınır 12.0
         assertEquals(12.0, HeySovraAudioUtils.updateNoiseFloor(10.0, 0.0), 1e-6);
-        // Üst sınır 900.0
-        assertEquals(900.0, HeySovraAudioUtils.updateNoiseFloor(950.0, 2000.0), 1e-6);
+        // Üst sınır 320.0 (kısa oda gürültüsü uyanma algılamasını sağırlaştırmaz)
+        assertEquals(320.0, HeySovraAudioUtils.updateNoiseFloor(400.0, 2000.0), 1e-6);
+        assertEquals(320.0, HeySovraAudioUtils.MAX_NOISE_FLOOR, 1e-6);
     }
 
     @Test

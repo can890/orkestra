@@ -14,10 +14,12 @@ import {
   normalizeHeySovraState,
   parseHeySovraNativeStatus,
   pcm16ToBase64,
+  selectHeySovraConversation,
   sendHeySovraMessage,
   sendHeySovraVoiceClip,
   setHeySovraNativeEnabled,
   startHeySovraNativeInAppListen,
+  startNewHeySovraConversation,
   stopHeySovraNativeInAppListen,
   subscribeHeySovraEvents,
   subscribeHeySovraNativeEvents,
@@ -36,14 +38,14 @@ afterEach(() => {
 });
 
 function createMockConnection() {
-  const calls: Array<{ path: string; input: unknown }> = [];
+  const calls: Array<{ path: string; input: unknown; options?: { timeoutMs?: number } }> = [];
   let attachedPush: ((update: { delta?: unknown }) => void) | null = null;
   let detached = false;
   const responses = new Map<string, unknown>();
 
   const connection: HeySovraConnection = {
-    async call(path, input) {
-      calls.push({ path, input });
+    async call(path, input, options) {
+      calls.push({ path, input, ...(options ? { options } : {}) });
       return responses.get(path);
     },
     async attach(topic, push) {
@@ -121,6 +123,7 @@ describe('hey-sovra wire client', () => {
     expect(mock.calls[1]).toEqual({
       path: 'heySovra.sendMessage',
       input: { text: 'Selam', source: 'mobile', includeAudio: true },
+      options: { timeoutMs: 30_000 },
     });
 
     mock.responses.set('heySovra.clearHistory', { messages: [], settings: {} });
@@ -142,12 +145,58 @@ describe('hey-sovra wire client', () => {
       input: { autoSpeakReplies: false, channel: 'mobile' },
     });
 
-    mock.responses.set('heySovra.cancelListen', { ok: true });
-    await cancelHeySovraListen(mock.connection);
+    mock.responses.set('heySovra.cancelListen', {
+      messages: [],
+      activeConversationId: 'conv-1',
+      conversations: [],
+      settings: {},
+    });
+    const cancelled = await cancelHeySovraListen(mock.connection);
+    expect(cancelled.activeConversationId).toBe('conv-1');
     expect(mock.calls[4]).toEqual({
       path: 'heySovra.cancelListen',
       input: { channel: 'mobile' },
     });
+  });
+
+  it('normalizes 24h conversations and supports newConversation and selectConversation RPCs', async () => {
+    const mock = createMockConnection();
+    const summary = {
+      id: 'hs-conv-1',
+      title: 'İstanbul hava durumu',
+      createdAt: 1_700_000_000_000,
+      updatedAt: 1_700_000_060_000,
+      messageCount: 4,
+      lastMessagePreview: 'Yarın güneşli 22 derece.',
+    };
+    mock.responses.set('heySovra.newConversation', {
+      messages: [],
+      activeConversationId: 'hs-conv-2',
+      conversations: [summary],
+      settings: { autoSpeakReplies: true },
+    });
+    const fresh = await startNewHeySovraConversation(mock.connection);
+    expect(mock.calls[0]).toEqual({
+      path: 'heySovra.newConversation',
+      input: { channel: 'mobile' },
+    });
+    expect(fresh.activeConversationId).toBe('hs-conv-2');
+    expect(fresh.conversations).toEqual([summary]);
+
+    mock.responses.set('heySovra.selectConversation', {
+      messages: [{ id: 'm1', role: 'user', text: 'Hava nasıl?', createdAt: 1_700_000_000_000 }],
+      activeConversationId: 'hs-conv-1',
+      conversations: [summary],
+      settings: { autoSpeakReplies: true },
+    });
+    const selected = await selectHeySovraConversation(mock.connection, 'hs-conv-1');
+    expect(mock.calls[1]).toEqual({
+      path: 'heySovra.selectConversation',
+      input: { conversationId: 'hs-conv-1', channel: 'mobile' },
+    });
+    expect(selected.activeConversationId).toBe('hs-conv-1');
+    expect(selected.messages).toHaveLength(1);
+    expect(selected.conversations).toHaveLength(1);
   });
 
   it('sends voice clips and rejects oversized payloads before hitting wire', async () => {
@@ -178,6 +227,7 @@ describe('hey-sovra wire client', () => {
     expect(res.wakeDetected).toBe(true);
     expect(res.reply).toBe('Test tamam.');
     expect(res.audioBase64).toBe('UklGRg==');
+    expect(mock.calls[0]?.options).toEqual({ timeoutMs: 30_000 });
 
     await expect(
       sendHeySovraVoiceClip(mock.connection, {

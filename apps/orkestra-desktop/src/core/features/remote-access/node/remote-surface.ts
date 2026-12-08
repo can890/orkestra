@@ -523,6 +523,13 @@ const heySovraMobileChannelInput = z
   .strict()
   .optional();
 
+const heySovraSelectConversationRemoteInput = z
+  .object({
+    conversationId: z.string().min(1).max(128),
+    channel: z.literal('mobile').optional(),
+  })
+  .strict();
+
 const heySovraSendMessageRemoteInput = z
   .object({
     text: z.string().min(1).max(4000),
@@ -658,6 +665,8 @@ export const REMOTE_ALLOWED_PROCEDURES: Readonly<Record<string, Guard | null>> =
   'heySovra.sendMessage': guardWith(heySovraSendMessageRemoteInput),
   'heySovra.processVoiceClip': guardWith(heySovraProcessVoiceClipRemoteInput),
   'heySovra.clearHistory': guardWith(heySovraMobileChannelInput),
+  'heySovra.newConversation': guardWith(heySovraMobileChannelInput),
+  'heySovra.selectConversation': guardWith(heySovraSelectConversationRemoteInput),
   'heySovra.cancelListen': guardWith(heySovraMobileChannelInput),
   'heySovra.setSettings': guardWith(heySovraSetSettingsRemoteInput),
 };
@@ -967,11 +976,16 @@ function createAllowlistController(
       } else if (
         path === 'heySovra.getState' ||
         path === 'heySovra.clearHistory' ||
+        path === 'heySovra.newConversation' ||
         path === 'heySovra.cancelListen'
       ) {
         // Uzak istemci `channel` alanını atlasa bile asla masaüstü geçmişini/durumunu sızdırma.
         forwardInput = { channel: 'mobile' };
-      } else if (path === 'heySovra.setSettings' && input && typeof input === 'object') {
+      } else if (
+        (path === 'heySovra.setSettings' || path === 'heySovra.selectConversation') &&
+        input &&
+        typeof input === 'object'
+      ) {
         forwardInput = { ...(input as Record<string, unknown>), channel: 'mobile' };
       } else if (
         (path === 'heySovra.sendMessage' || path === 'heySovra.processVoiceClip') &&

@@ -8,6 +8,8 @@ export function createHeySovraWireController(service: HeySovraService): Controll
     sendMessage: (input) => service.sendMessage(input),
     processVoiceClip: (input) => service.processVoiceClip(input),
     clearHistory: (input) => service.clearHistory(input),
+    newConversation: (input) => service.newConversation(input),
+    selectConversation: (input) => service.selectConversation(input),
     cancelListen: (input) => service.cancelListen(input),
     setSettings: (input) => service.setSettings(input),
     triggerWake: (input) => service.triggerWake(input),

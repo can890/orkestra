@@ -3,6 +3,7 @@ import { PassThrough } from 'node:stream';
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
 import { describe, expect, it, vi } from 'vitest';
 import {
+  DEFAULT_REQUEST_TIMEOUT_MS,
   HydrogenRouter,
   WarmHydrogenRunner,
   matchProjectByName,
@@ -141,11 +142,16 @@ describe('HydrogenRouter', () => {
     expect(optsArg).toEqual({ modelId: 'gemini-4-hydrogen-medium', timeoutMs: undefined });
     expect(promptArg).toContain('- p-can | cansellerai');
     expect(promptArg).toContain('1-2 kısa cümle');
+    expect(promptArg).toContain(
+      "Yalnızca aşağıda verilen 'Son mini sohbet geçmişi' bölümünü dikkate al; önceki başka konuşmaları karıştırma."
+    );
+    expect(promptArg).toContain('Son mini sohbet geçmişi:');
     expect(promptArg).toContain('mesaj-11');
     expect(promptArg).toContain('mesaj-6');
     expect(promptArg).not.toContain('mesaj-5');
     expect(promptArg).not.toContain('mesaj-0');
     expect(promptArg).toContain('Naber?');
+    expect(DEFAULT_REQUEST_TIMEOUT_MS).toBe(18_000);
   });
 });
 

@@ -11,9 +11,13 @@ import android.media.ToneGenerator;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.VibrationEffect;
+import android.os.Vibrator;
+import android.os.VibratorManager;
 import android.speech.tts.TextToSpeech;
 import android.speech.tts.UtteranceProgressListener;
 import android.util.Base64;
+import android.util.Log;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.util.Locale;
@@ -27,8 +31,10 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * - Harici varlık gerektirmeyen yumuşak iki tonlu PCM sinüs uyanma sesi (chime) üretir.
  */
 public final class HeySovraSpeaker {
+    private static final String TAG = "HeySovraSpeaker";
     private static final long PLAYBACK_SAFETY_TIMEOUT_MS = 60_000L;
     private static final int CHIME_SAMPLE_RATE = 24_000;
+    private static final long CHIME_VIBRATION_MS = 25L;
 
     private final Context context;
     private final AudioManager audioManager;
@@ -54,14 +60,14 @@ public final class HeySovraSpeaker {
 
     private AudioAttributes speechAttributes() {
         return new AudioAttributes.Builder()
-                .setUsage(AudioAttributes.USAGE_ASSISTANT)
+                .setUsage(AudioAttributes.USAGE_MEDIA)
                 .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
                 .build();
     }
 
     private AudioAttributes chimeAttributes() {
         return new AudioAttributes.Builder()
-                .setUsage(AudioAttributes.USAGE_ASSISTANT)
+                .setUsage(AudioAttributes.USAGE_MEDIA)
                 .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
                 .build();
     }
@@ -79,10 +85,12 @@ public final class HeySovraSpeaker {
     }
 
     private void playChimeSync() {
+        triggerChimeVibration();
         AudioTrack track = null;
         try {
             short[] pcm = synthesizeTwoToneChime();
             int byteLen = pcm.length * 2;
+            logI("Playing wake chime (USAGE_MEDIA, samples=" + pcm.length + ")");
             track = new AudioTrack.Builder()
                     .setAudioAttributes(chimeAttributes())
                     .setAudioFormat(new AudioFormat.Builder()
@@ -101,9 +109,12 @@ public final class HeySovraSpeaker {
             track.play();
             long durationMs = (long) ((pcm.length * 1000.0) / CHIME_SAMPLE_RATE) + 30L;
             Thread.sleep(durationMs);
-        } catch (Throwable ignored) {
+            logI("Wake chime completed");
+        } catch (Throwable error) {
+            logW("AudioTrack chime failed, falling back to ToneGenerator: "
+                    + error.getClass().getSimpleName() + ": " + error.getMessage());
             try {
-                ToneGenerator tg = new ToneGenerator(AudioManager.STREAM_MUSIC, 65);
+                ToneGenerator tg = new ToneGenerator(AudioManager.STREAM_MUSIC, 85);
                 tg.startTone(ToneGenerator.TONE_PROP_BEEP2, 160);
                 Thread.sleep(190);
                 tg.release();
@@ -123,14 +134,36 @@ public final class HeySovraSpeaker {
         }
     }
 
+    private void triggerChimeVibration() {
+        try {
+            Vibrator vibrator = null;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                VibratorManager vm = (VibratorManager) context.getSystemService(Context.VIBRATOR_MANAGER_SERVICE);
+                if (vm != null) vibrator = vm.getDefaultVibrator();
+            } else {
+                vibrator = (Vibrator) context.getSystemService(Context.VIBRATOR_SERVICE);
+            }
+            if (vibrator == null || !vibrator.hasVibrator()) return;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                vibrator.vibrate(VibrationEffect.createOneShot(
+                        CHIME_VIBRATION_MS, VibrationEffect.DEFAULT_AMPLITUDE));
+            } else {
+                @SuppressWarnings("deprecation")
+                long duration = CHIME_VIBRATION_MS;
+                vibrator.vibrate(duration);
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
     private static short[] synthesizeTwoToneChime() {
         // 95 ms D5 (587.33 Hz) + 15 ms boşluk + 125 ms A5 (880 Hz), yumuşak kosinüs zarflı.
         int n1 = (int) (CHIME_SAMPLE_RATE * 0.095);
         int gap = (int) (CHIME_SAMPLE_RATE * 0.015);
         int n2 = (int) (CHIME_SAMPLE_RATE * 0.125);
         short[] out = new short[n1 + gap + n2];
-        fillTone(out, 0, n1, 587.33, 0.24);
-        fillTone(out, n1 + gap, n2, 880.0, 0.28);
+        fillTone(out, 0, n1, 587.33, 0.50);
+        fillTone(out, n1 + gap, n2, 880.0, 0.58);
         return out;
     }
 
@@ -198,14 +231,20 @@ public final class HeySovraSpeaker {
             }
             main.postDelayed(finish, PLAYBACK_SAFETY_TIMEOUT_MS);
 
-            player.setOnCompletionListener(mp -> finish.run());
+            player.setOnCompletionListener(mp -> {
+                logI("MediaPlayer reply playback completed");
+                finish.run();
+            });
             player.setOnErrorListener((mp, what, extra) -> {
+                logW("MediaPlayer playback error what=" + what + " extra=" + extra);
                 finish.run();
                 return true;
             });
             player.prepare();
+            logI("MediaPlayer starting reply playback bytes=" + bytes.length + " ext=" + ext);
             player.start();
         } catch (Throwable error) {
+            logW("MediaPlayer start failed: " + error.getClass().getSimpleName() + ": " + error.getMessage());
             finish.run();
         }
     }
@@ -227,6 +266,7 @@ public final class HeySovraSpeaker {
         };
 
         synchronized (lock) {
+            logI("TTS fallback requested chars=" + clean.length());
             if (ttsReady && tts != null) {
                 speakWithTtsLocked(clean, finish);
                 return;
@@ -261,6 +301,7 @@ public final class HeySovraSpeaker {
                             speakWithTtsLocked(text, done);
                         }
                     } else {
+                        logW("TTS init failed status=" + status);
                         ttsReady = false;
                         Runnable done = pendingTtsDone;
                         pendingTtsText = null;
@@ -273,6 +314,7 @@ public final class HeySovraSpeaker {
                 tts = created;
             }
         } catch (Throwable error) {
+            logW("TTS init threw: " + error.getClass().getSimpleName() + ": " + error.getMessage());
             synchronized (lock) {
                 ttsInitializing = false;
                 ttsReady = false;
@@ -296,30 +338,43 @@ public final class HeySovraSpeaker {
         requestAudioFocus();
         tts.setOnUtteranceProgressListener(new UtteranceProgressListener() {
             @Override
-            public void onStart(String id) {}
+            public void onStart(String id) {
+                if (utteranceId.equals(id)) logI("TTS playback started");
+            }
 
             @Override
             public void onDone(String id) {
-                if (utteranceId.equals(id)) finish.run();
+                if (utteranceId.equals(id)) {
+                    logI("TTS playback completed");
+                    finish.run();
+                }
             }
 
             @Override
             @SuppressWarnings("deprecation")
             public void onError(String id) {
-                if (utteranceId.equals(id)) finish.run();
+                if (utteranceId.equals(id)) {
+                    logW("TTS playback error");
+                    finish.run();
+                }
             }
 
             @Override
             public void onError(String id, int errorCode) {
-                if (utteranceId.equals(id)) finish.run();
+                if (utteranceId.equals(id)) {
+                    logW("TTS playback error code=" + errorCode);
+                    finish.run();
+                }
             }
         });
         try {
             int res = tts.speak(text, TextToSpeech.QUEUE_FLUSH, null, utteranceId);
             if (res != TextToSpeech.SUCCESS) {
+                logW("TTS speak returned non-success result=" + res);
                 finish.run();
             }
         } catch (Throwable error) {
+            logW("TTS speak exception: " + error.getClass().getSimpleName() + ": " + error.getMessage());
             finish.run();
         }
     }
@@ -458,6 +513,20 @@ public final class HeySovraSpeaker {
         try {
             runnable.run();
         } catch (Throwable ignored) {
+        }
+    }
+
+    private static void logI(String message) {
+        try {
+            Log.i(TAG, message);
+        } catch (RuntimeException ignored) {
+        }
+    }
+
+    private static void logW(String message) {
+        try {
+            Log.w(TAG, message);
+        } catch (RuntimeException ignored) {
         }
     }
 }

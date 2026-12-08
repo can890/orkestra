@@ -42,11 +42,22 @@ export type HeySovraSettings = {
   modelId: string;
 };
 
+export type HeySovraConversationSummary = {
+  id: string;
+  title: string;
+  createdAt: number;
+  updatedAt: number;
+  messageCount: number;
+  lastMessagePreview: string;
+};
+
 export type HeySovraState = {
   messages: HeySovraMessage[];
   settings: HeySovraSettings;
   busy: boolean;
   modelLabel: string;
+  activeConversationId?: string;
+  conversations: HeySovraConversationSummary[];
 };
 
 export type HeySovraSendResult = {
@@ -157,6 +168,7 @@ export const EMPTY_HEY_SOVRA_STATE: HeySovraState = {
   },
   busy: false,
   modelLabel: 'Hydrogen',
+  conversations: [],
 };
 
 export const UNSUPPORTED_HEY_SOVRA_NATIVE: HeySovraNativeStatus = {
@@ -243,6 +255,27 @@ export function normalizeHeySovraMessage(raw: unknown): HeySovraMessage | null {
   };
 }
 
+export function normalizeHeySovraConversationSummary(
+  raw: unknown
+): HeySovraConversationSummary | null {
+  if (!isRecord(raw)) return null;
+  const id = asString(raw['id']).trim();
+  if (!id) return null;
+  const createdAt = asNumber(raw['createdAt'], Date.now());
+  const updatedAt = asNumber(raw['updatedAt'], createdAt);
+  const title = asString(raw['title']).trim() || 'Konuşma';
+  const messageCount = Math.max(0, Math.floor(asNumber(raw['messageCount'], 0)));
+  const lastMessagePreview = asString(raw['lastMessagePreview']).trim();
+  return {
+    id,
+    title,
+    createdAt,
+    updatedAt,
+    messageCount,
+    lastMessagePreview,
+  };
+}
+
 export function normalizeHeySovraState(raw: unknown): HeySovraState {
   if (!isRecord(raw)) return EMPTY_HEY_SOVRA_STATE;
   const rawMessages = Array.isArray(raw['messages']) ? raw['messages'] : [];
@@ -251,6 +284,13 @@ export function normalizeHeySovraState(raw: unknown): HeySovraState {
     const parsed = normalizeHeySovraMessage(item);
     if (parsed) messages.push(parsed);
   }
+  const rawConversations = Array.isArray(raw['conversations']) ? raw['conversations'] : [];
+  const conversations: HeySovraConversationSummary[] = [];
+  for (const item of rawConversations) {
+    const parsed = normalizeHeySovraConversationSummary(item);
+    if (parsed) conversations.push(parsed);
+  }
+  const activeConversationId = asString(raw['activeConversationId']).trim();
   const settingsRaw = isRecord(raw['settings']) ? raw['settings'] : raw;
   const modelId = asString(settingsRaw['modelId'], 'gemini-4-hydrogen-low');
   return {
@@ -262,6 +302,8 @@ export function normalizeHeySovraState(raw: unknown): HeySovraState {
     },
     busy: raw['busy'] === true || raw['status'] === 'thinking',
     modelLabel: modelId.toLowerCase().includes('hydrogen') ? 'Hydrogen' : modelId,
+    ...(activeConversationId ? { activeConversationId } : {}),
+    conversations,
   };
 }
 
@@ -327,7 +369,7 @@ export async function sendHeySovraMessage(
         source: 'mobile',
         includeAudio: input.includeAudio ?? true,
       },
-      { timeoutMs: 65_000 }
+      { timeoutMs: 30_000 }
     )
   );
   if (!isRecord(raw)) {
@@ -362,7 +404,7 @@ export async function sendHeySovraVoiceClip(
         source: input.source ?? 'mobile',
         includeAudio: input.includeAudio ?? true,
       },
-      { timeoutMs: 65_000 }
+      { timeoutMs: 30_000 }
     )
   );
   if (!isRecord(raw)) {
@@ -395,8 +437,26 @@ export async function clearHeySovraHistory(connection: HeySovraConnection): Prom
   return normalizeHeySovraState(raw);
 }
 
-export async function cancelHeySovraListen(connection: HeySovraConnection): Promise<void> {
-  await connection.call('heySovra.cancelListen', { channel: 'mobile' });
+export async function startNewHeySovraConversation(
+  connection: HeySovraConnection
+): Promise<HeySovraState> {
+  const raw = unwrapResult(await connection.call('heySovra.newConversation', { channel: 'mobile' }));
+  return normalizeHeySovraState(raw);
+}
+
+export async function selectHeySovraConversation(
+  connection: HeySovraConnection,
+  conversationId: string
+): Promise<HeySovraState> {
+  const raw = unwrapResult(
+    await connection.call('heySovra.selectConversation', { conversationId, channel: 'mobile' })
+  );
+  return normalizeHeySovraState(raw);
+}
+
+export async function cancelHeySovraListen(connection: HeySovraConnection): Promise<HeySovraState> {
+  const raw = unwrapResult(await connection.call('heySovra.cancelListen', { channel: 'mobile' }));
+  return normalizeHeySovraState(raw);
 }
 
 export async function updateHeySovraSettings(
