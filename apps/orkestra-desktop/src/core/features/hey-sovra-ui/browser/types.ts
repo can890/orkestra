@@ -1,0 +1,110 @@
+export type HeySovraSource = 'desktop' | 'mobile' | 'wake-mac' | 'wake-mobile';
+
+export type HeySovraIntent = 'chat' | 'dispatch_project_task' | 'status' | 'clarify';
+
+export type HeySovraListeningState =
+  | 'off'
+  | 'idle'
+  | 'listening'
+  | 'wake-detected'
+  | 'thinking'
+  | 'speaking'
+  | 'error';
+
+export type HeySovraDispatchedTask = {
+  projectId: string;
+  projectName: string;
+  taskId: string;
+  conversationId: string;
+  taskTitle: string;
+  agentPrompt: string;
+  provider: string;
+};
+
+export type HeySovraMessage = {
+  id: string;
+  role: 'user' | 'assistant';
+  text: string;
+  createdAt: number;
+  source: HeySovraSource;
+  intent?: HeySovraIntent;
+  dispatchedTask?: HeySovraDispatchedTask;
+  audioBase64?: string;
+  audioMimeType?: string;
+};
+
+export type HeySovraState = {
+  messages: HeySovraMessage[];
+  busy: boolean;
+  wakeWordEnabled: boolean;
+  backgroundDaemonInstalled: boolean;
+  backgroundDaemonRunning: boolean;
+  listeningState: HeySovraListeningState;
+  lastWakeAt: number | null;
+  lastError: string | null;
+  modelId: string;
+  autoSpeakReplies: boolean;
+  hotkey: string;
+};
+
+export type HeySovraSendMessageInput = {
+  text: string;
+  source: 'desktop';
+  includeAudio?: boolean;
+};
+
+export type HeySovraSendMessageOutput = {
+  message: HeySovraMessage;
+  state: HeySovraState;
+};
+
+export type HeySovraProcessVoiceClipInput = {
+  pcm16Base64: string;
+  sampleRate: 16000;
+  mode: 'command' | 'wake-check';
+  source: 'desktop';
+  includeAudio?: boolean;
+};
+
+export type HeySovraProcessVoiceClipOutput = {
+  transcript: string;
+  wakeDetected: boolean;
+  commandText: string;
+  reply?: HeySovraMessage;
+  audioBase64?: string;
+  audioMimeType?: string;
+  state: HeySovraState;
+};
+
+export type HeySovraSetSettingsInput = {
+  wakeWordEnabled?: boolean;
+  autoSpeakReplies?: boolean;
+  installBackgroundDaemon?: boolean;
+  modelId?: string;
+};
+
+export type HeySovraTriggerWakeInput = {
+  source: 'desktop';
+};
+
+export type HeySovraEvent = {
+  type: 'state' | 'wake' | 'reply' | 'task-dispatched';
+  state: HeySovraState;
+  message?: HeySovraMessage;
+  wakeSource?: string;
+  autoListen?: boolean;
+};
+
+export const DEFAULT_HEY_SOVRA_STATE: HeySovraState = {
+  messages: [],
+  busy: false,
+  wakeWordEnabled: false,
+  backgroundDaemonInstalled: false,
+  backgroundDaemonRunning: false,
+  listeningState: 'idle',
+  lastWakeAt: null,
+  lastError: null,
+  modelId: 'hydrogen',
+  autoSpeakReplies: true,
+  hotkey: '⌘⇧S',
+};

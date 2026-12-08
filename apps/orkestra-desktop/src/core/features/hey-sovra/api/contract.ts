@@ -1,0 +1,177 @@
+import { defineContract, eventStream, procedure } from '@orkestra/wire/rpc';
+import { z } from 'zod';
+
+/** Hey Sovra sesli ve yazılı mini asistan alanının Wire sözleşmesi. */
+export const heySovraDomain = 'heySovra' as const;
+
+export const DEFAULT_HEY_SOVRA_MODEL_ID = 'gemini-4-hydrogen-low' as const;
+export const DEFAULT_HEY_SOVRA_HOTKEY = 'CommandOrControl+Shift+S' as const;
+export const SUPPORTED_HEY_SOVRA_MODELS = [
+  'gemini-4-hydrogen-low',
+  'gemini-4-hydrogen-medium',
+  'gemini-4-hydrogen-high',
+] as const;
+
+export const heySovraSourceSchema = z.enum(['desktop', 'mobile', 'wake-mac', 'wake-mobile']);
+export type HeySovraSource = z.infer<typeof heySovraSourceSchema>;
+
+export const heySovraWakeSourceSchema = z.enum([
+  'desktop',
+  'mobile',
+  'wake-mac',
+  'wake-mobile',
+  'tray',
+  'daemon',
+  'shortcut',
+]);
+export type HeySovraWakeSource = z.infer<typeof heySovraWakeSourceSchema>;
+
+export const heySovraListeningStateSchema = z.enum([
+  'off',
+  'idle',
+  'listening',
+  'wake-detected',
+  'thinking',
+  'speaking',
+  'error',
+]);
+export type HeySovraListeningState = z.infer<typeof heySovraListeningStateSchema>;
+
+export const heySovraIntentSchema = z.enum([
+  'chat',
+  'dispatch_project_task',
+  'status',
+  'clarify',
+]);
+export type HeySovraIntent = z.infer<typeof heySovraIntentSchema>;
+
+export const heySovraDispatchedTaskSchema = z.object({
+  projectId: z.string(),
+  projectName: z.string(),
+  taskId: z.string(),
+  conversationId: z.string(),
+  taskTitle: z.string(),
+  agentPrompt: z.string(),
+  provider: z.string(),
+});
+export type HeySovraDispatchedTask = z.infer<typeof heySovraDispatchedTaskSchema>;
+
+export const heySovraMessageSchema = z.object({
+  id: z.string(),
+  role: z.enum(['user', 'assistant']),
+  text: z.string(),
+  createdAt: z.number(),
+  source: heySovraSourceSchema,
+  intent: heySovraIntentSchema.optional(),
+  dispatchedTask: heySovraDispatchedTaskSchema.optional(),
+  audioBase64: z.string().optional(),
+  audioMimeType: z.string().optional(),
+});
+export type HeySovraMessage = z.infer<typeof heySovraMessageSchema>;
+
+export const heySovraStateSchema = z.object({
+  messages: z.array(heySovraMessageSchema),
+  busy: z.boolean(),
+  wakeWordEnabled: z.boolean(),
+  backgroundDaemonInstalled: z.boolean(),
+  backgroundDaemonRunning: z.boolean(),
+  listeningState: heySovraListeningStateSchema,
+  lastWakeAt: z.number().nullable(),
+  lastError: z.string().nullable(),
+  modelId: z.string(),
+  autoSpeakReplies: z.boolean(),
+  hotkey: z.string(),
+});
+export type HeySovraState = z.infer<typeof heySovraStateSchema>;
+
+export const heySovraEventSchema = z.object({
+  type: z.enum(['state', 'wake', 'reply', 'task-dispatched']),
+  state: heySovraStateSchema,
+  message: heySovraMessageSchema.optional(),
+  wakeSource: heySovraWakeSourceSchema.optional(),
+  autoListen: z.boolean().optional(),
+});
+export type HeySovraEvent = z.infer<typeof heySovraEventSchema>;
+
+export const heySovraSendMessageInputSchema = z.object({
+  text: z.string().min(1).max(4000),
+  source: heySovraSourceSchema.optional(),
+  includeAudio: z.boolean().optional(),
+  preferredProvider: z.string().min(1).max(64).optional(),
+});
+export type HeySovraSendMessageInput = z.infer<typeof heySovraSendMessageInputSchema>;
+
+export const heySovraSendMessageOutputSchema = z.object({
+  message: heySovraMessageSchema,
+  state: heySovraStateSchema,
+});
+export type HeySovraSendMessageOutput = z.infer<typeof heySovraSendMessageOutputSchema>;
+
+export const heySovraProcessVoiceClipInputSchema = z.object({
+  pcm16Base64: z.string().min(16).max(2_400_000),
+  sampleRate: z.number().int().min(8000).max(48000).optional(),
+  mode: z.enum(['wake-check', 'command']),
+  source: heySovraSourceSchema,
+  includeAudio: z.boolean().optional(),
+});
+export type HeySovraProcessVoiceClipInput = z.infer<typeof heySovraProcessVoiceClipInputSchema>;
+
+export const heySovraProcessVoiceClipOutputSchema = z.object({
+  transcript: z.string(),
+  wakeDetected: z.boolean(),
+  commandText: z.string(),
+  reply: heySovraMessageSchema.optional(),
+  audioBase64: z.string().optional(),
+  audioMimeType: z.string().optional(),
+  state: heySovraStateSchema,
+});
+export type HeySovraProcessVoiceClipOutput = z.infer<typeof heySovraProcessVoiceClipOutputSchema>;
+
+export const heySovraSetSettingsInputSchema = z.object({
+  wakeWordEnabled: z.boolean().optional(),
+  autoSpeakReplies: z.boolean().optional(),
+  installBackgroundDaemon: z.boolean().optional(),
+  modelId: z.string().min(1).max(128).optional(),
+});
+export type HeySovraSetSettingsInput = z.infer<typeof heySovraSetSettingsInputSchema>;
+
+export const heySovraTriggerWakeInputSchema = z
+  .object({
+    source: z.enum(['desktop', 'tray', 'daemon', 'shortcut']).optional(),
+    commandText: z.string().max(4000).optional(),
+  })
+  .optional();
+export type HeySovraTriggerWakeInput = z.infer<typeof heySovraTriggerWakeInputSchema>;
+
+export const heySovraContract = defineContract({
+  getState: procedure({
+    input: z.undefined().optional(),
+    output: heySovraStateSchema,
+  }),
+  sendMessage: procedure({
+    input: heySovraSendMessageInputSchema,
+    output: heySovraSendMessageOutputSchema,
+  }),
+  processVoiceClip: procedure({
+    input: heySovraProcessVoiceClipInputSchema,
+    output: heySovraProcessVoiceClipOutputSchema,
+  }),
+  clearHistory: procedure({
+    input: z.undefined().optional(),
+    output: heySovraStateSchema,
+  }),
+  setSettings: procedure({
+    input: heySovraSetSettingsInputSchema,
+    output: heySovraStateSchema,
+  }),
+  triggerWake: procedure({
+    input: heySovraTriggerWakeInputSchema,
+    output: heySovraStateSchema,
+  }),
+  events: eventStream({
+    key: z.void(),
+    event: heySovraEventSchema,
+  }),
+});
+
+export type HeySovraContract = typeof heySovraContract;

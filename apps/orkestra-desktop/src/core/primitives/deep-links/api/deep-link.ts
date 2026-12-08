@@ -86,3 +86,89 @@ export type DeepLinkTarget =
   | { kind: 'task'; projectId: string; taskId: string }
   | { kind: 'conversation'; projectId: string; taskId: string; conversationId: string }
   | { kind: 'not-found'; route: DeepLinkRoute };
+
+export type HeySovraDeepLinkSource = 'desktop' | 'tray' | 'daemon' | 'shortcut';
+
+export interface HeySovraDeepLink {
+  readonly kind: 'hey-sovra';
+  readonly source: HeySovraDeepLinkSource;
+  readonly commandText?: string;
+}
+
+const HEY_SOVRA_DEEP_LINK_MAX_LENGTH = 4600;
+const HEY_SOVRA_SOURCES = new Set<HeySovraDeepLinkSource>([
+  'desktop',
+  'tray',
+  'daemon',
+  'shortcut',
+]);
+
+function allowedHeySovraSchemes(scheme: string): string[] {
+  const lower = scheme.toLowerCase();
+  if (lower.includes('canary')) {
+    return [lower, 'sovra-canary'];
+  }
+  return [lower, 'sovra'];
+}
+
+/**
+ * `orkestra://hey-sovra` veya `sovra://hey-sovra` uyandırma bağlantısını sıkı biçimde ayrıştırır.
+ * İsteğe bağlı `source` (`daemon` | `desktop` | `tray` | `shortcut`) ve `command` (<= 4000 karakter)
+ * parametrelerini kabul eder; bilinmeyen yol veya bozuk şema `undefined` döner.
+ */
+export function parseHeySovraDeepLink(
+  raw: unknown,
+  scheme: string = DEEP_LINK_SCHEME
+): HeySovraDeepLink | undefined {
+  if (typeof raw !== 'string') return undefined;
+  if (raw.length === 0 || raw.length > HEY_SOVRA_DEEP_LINK_MAX_LENGTH) return undefined;
+  if (/[\u0000-\u001f\u007f-\u009f]/.test(raw)) return undefined;
+
+  const schemes = allowedHeySovraSchemes(scheme);
+  const lower = raw.toLowerCase();
+  const matchedScheme = schemes.find((candidate) => lower.startsWith(`${candidate}://`));
+  if (!matchedScheme) return undefined;
+
+  let parsed: URL;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    return undefined;
+  }
+
+  if (parsed.username || parsed.password || parsed.port) return undefined;
+  if (parsed.hostname.toLowerCase() !== 'hey-sovra') return undefined;
+  if (parsed.pathname !== '' && parsed.pathname !== '/') return undefined;
+
+  const rawSource = parsed.searchParams.get('source')?.trim().toLowerCase();
+  const source: HeySovraDeepLinkSource =
+    rawSource && HEY_SOVRA_SOURCES.has(rawSource as HeySovraDeepLinkSource)
+      ? (rawSource as HeySovraDeepLinkSource)
+      : 'daemon';
+
+  const rawCommand = parsed.searchParams.get('command')?.trim();
+  const commandText =
+    rawCommand && rawCommand.length > 0 ? rawCommand.slice(0, 4000) : undefined;
+
+  return {
+    kind: 'hey-sovra',
+    source,
+    ...(commandText ? { commandText } : {}),
+  };
+}
+
+/**
+ * Argv içinden yalnızca tek bir `orkestra://hey-sovra` veya `sovra://hey-sovra` bağlantısı çıkarır.
+ */
+export function extractHeySovraDeepLinkFromArgv(
+  argv: readonly unknown[],
+  scheme: string = DEEP_LINK_SCHEME
+): string | undefined {
+  const schemes = allowedHeySovraSchemes(scheme);
+  const matches = argv.filter((arg): arg is string => {
+    if (typeof arg !== 'string') return false;
+    const lower = arg.toLowerCase();
+    return schemes.some((s) => lower.startsWith(`${s}://hey-sovra`));
+  });
+  return matches.length === 1 ? matches[0] : undefined;
+}

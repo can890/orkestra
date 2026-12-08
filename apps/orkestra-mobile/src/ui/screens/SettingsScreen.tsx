@@ -33,6 +33,7 @@ import {
   XIcon,
 } from '../icons';
 import { Button, Chip, Row, Section, Sheet, TopBar, useScrolled } from '../kit';
+import { HeySovraSettingsSection } from '../HeySovraSettingsSection';
 import { PhoneControlSection } from '../PhoneControlSection';
 
 declare const __APP_VERSION__: string;
@@ -412,6 +413,8 @@ export function SettingsScreen(props: {
         </Section>
 
         <AgentNotificationsSection hosts={props.hosts} />
+
+        <HeySovraSettingsSection hosts={props.hosts} />
 
         <PhoneControlSection hosts={props.hosts} />
 

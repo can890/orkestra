@@ -60,6 +60,8 @@ import { createSftpRangeOpener } from '@core/features/files/node/media-stream/sf
 import { createFilesWireController } from '@core/features/files/node/wire-controller';
 import type { GitCredentialsService } from '@core/features/github/api/node/services/git-credentials-service';
 import { createGithubWireController } from '@core/features/github/node/wire-controller';
+import type { HeySovraService } from '@core/features/hey-sovra/node/hey-sovra-service';
+import { createHeySovraWireController } from '@core/features/hey-sovra/node/wire-controller';
 import { createIntegrationsWireController } from '@core/features/integrations/node/wire-controller';
 import { listIssues } from '@core/features/issues/node/operations';
 import type { IssueProviderRegistry } from '@core/features/issues/node/registry';
@@ -219,6 +221,8 @@ export type DesktopControllerContext = {
   readonly editorBuffer: EditorBufferService;
   readonly github: Omit<Parameters<typeof createGithubWireController>[0], 'logger'>;
   readonly gitCredentials: GitCredentialsService;
+  /** Hey Sovra sesli ve yazılı mini asistan servisi. */
+  readonly heySovra: HeySovraService;
   readonly computerUse: ComputerUseControllerDeps;
   readonly hostAvailability: HostAvailabilityService;
   readonly hostIsReachable: HostReachabilityProbe;
@@ -748,6 +752,9 @@ export const desktopNodeControllers = {
   },
   github: {
     create: ({ github, logger }) => createGithubWireController({ ...github, logger }),
+  },
+  heySovra: {
+    create: ({ heySovra }) => createHeySovraWireController(heySovra),
   },
   integrations: {
     create: () => createIntegrationsWireController(),

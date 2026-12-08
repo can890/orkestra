@@ -33,7 +33,7 @@ export type RemoteSessionInfo = {
   clientName?: string;
   platform?: string;
   remoteAddress: string;
-  /** Yardımcı kanal oturumu ise kanal adı (ör. `notifications`); ana oturumda yok. */
+  /** Yardımcı kanal oturumu ise kanal adı (ör. `notifications`, `heySovra`); ana oturumda yok. */
   channel?: string;
 };
 
@@ -339,7 +339,7 @@ export function createRemoteServer(options: RemoteServerOptions): RemoteServer {
         fail(REMOTE_CLOSE.PROTOCOL, 'PROTOCOL', 'Unknown channel', 'bad-hello', false);
         return;
       }
-      // Kanallar ayrı sayılır: arka plan bildirim oturumları ana oturum sınırını tüketmez.
+      // Kanallar ayrı sayılır: yardımcı kanal oturumları (notifications, heySovra) ana oturum sınırını tüketmez.
       const key = sessionKey(auth.deviceId, auth.channel);
       if (countSessions(auth.channel) >= limits.maxSessions && !sessions.has(key)) {
         fail(REMOTE_CLOSE.BUSY, 'BUSY', 'Too many sessions', 'busy', false);

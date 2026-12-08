@@ -93,6 +93,21 @@
             </intent-filter>
         </receiver>
 
+        <!-- Hey Sovra: ekran kapalıyken düşük güçlü yerel VAD ile uyanma sözcüğü dinleyen ön plan mikrofon servisi. -->
+        <service
+            android:name=".heysovra.HeySovraWakeService"
+            android:exported="false"
+            android:foregroundServiceType="microphone" />
+
+        <receiver
+            android:name=".heysovra.HeySovraBootReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+            </intent-filter>
+        </receiver>
+
         <!-- Ana ekran widget'ları: Ajan Durumu ve Kullanım Limitleri -->
         <receiver
             android:name=".widgets.AgentStatusWidgetProvider"
@@ -162,6 +177,9 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
     <uses-permission
         android:name="android.permission.WRITE_EXTERNAL_STORAGE"
         android:maxSdkVersion="28" />

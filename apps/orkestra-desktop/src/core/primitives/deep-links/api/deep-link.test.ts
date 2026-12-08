@@ -122,3 +122,41 @@ describe('extractDeepLinkFromArgv', () => {
     expect(extractDeepLinkFromArgv(['orkestra-canary://task/a'], 'orkestra')).toBeUndefined();
   });
 });
+
+import { extractHeySovraDeepLinkFromArgv, parseHeySovraDeepLink } from './deep-link';
+
+describe('parseHeySovraDeepLink', () => {
+  it('parses orkestra://hey-sovra and sovra://hey-sovra with optional source and command', () => {
+    expect(parseHeySovraDeepLink('orkestra://hey-sovra', 'orkestra')).toEqual({
+      kind: 'hey-sovra',
+      source: 'daemon',
+    });
+    expect(
+      parseHeySovraDeepLink(
+        'sovra://hey-sovra?source=daemon&command=Can%20Seller%20AI%20testleri%20%C3%A7al%C4%B1%C5%9Ft%C4%B1r',
+        'orkestra'
+      )
+    ).toEqual({
+      kind: 'hey-sovra',
+      source: 'daemon',
+      commandText: 'Can Seller AI testleri çalıştır',
+    });
+    expect(parseHeySovraDeepLink('orkestra://hey-sovra/?source=tray', 'orkestra')).toEqual({
+      kind: 'hey-sovra',
+      source: 'tray',
+    });
+  });
+
+  it('rejects invalid paths, schemes, and control characters', () => {
+    expect(parseHeySovraDeepLink('orkestra://hey-sovra/extra', 'orkestra')).toBeUndefined();
+    expect(parseHeySovraDeepLink('https://hey-sovra', 'orkestra')).toBeUndefined();
+    expect(parseHeySovraDeepLink('orkestra://hey-sovra', 'orkestra-canary')).toBeUndefined();
+    expect(parseHeySovraDeepLink('orkestra://hey-sovra?command=a\nb', 'orkestra')).toBeUndefined();
+  });
+
+  it('extracts a single hey-sovra link from argv', () => {
+    expect(
+      extractHeySovraDeepLinkFromArgv(['/Applications/Sovra.app', 'sovra://hey-sovra?source=daemon'], 'orkestra')
+    ).toBe('sovra://hey-sovra?source=daemon');
+  });
+});

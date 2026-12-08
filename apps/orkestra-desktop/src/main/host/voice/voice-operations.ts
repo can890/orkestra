@@ -51,7 +51,12 @@ export function isSecureStorageAvailable(): boolean {
   return safeStorage.getSelectedStorageBackend?.() !== 'basic_text';
 }
 
-export function createVoiceOperations(db: AppDb, scope?: Scope): VoiceService {
+export type VoiceRuntimeBundle = {
+  readonly voiceOperations: VoiceService;
+  readonly streamingStt: StreamingSttRunner;
+};
+
+export function createVoiceRuntime(db: AppDb, scope?: Scope): VoiceRuntimeBundle {
   const kv = new AppDbKeyValueStore<VoiceKvSchema>(db, 'voice', log);
   const streamingStt = new StreamingSttRunner({
     userDataDir: app.getPath('userData'),
@@ -72,7 +77,7 @@ export function createVoiceOperations(db: AppDb, scope?: Scope): VoiceService {
   // İlk kurulumda yerel Türkçe ses paketi ve hafif anlık dikte motoru henüz inmemişse arka planda otomatik hazırla.
   localTts.ensureInstalledInBackground();
   streamingStt.ensureInstalledInBackground();
-  return createVoiceService({
+  const voiceOperations = createVoiceService({
     secrets: encryptedAppSecretsStore,
     preferences: {
       get: () => kv.get('preferences'),
@@ -86,4 +91,9 @@ export function createVoiceOperations(db: AppDb, scope?: Scope): VoiceService {
     localTts,
     logger: log,
   });
+  return { voiceOperations, streamingStt };
+}
+
+export function createVoiceOperations(db: AppDb, scope?: Scope): VoiceService {
+  return createVoiceRuntime(db, scope).voiceOperations;
 }

@@ -9,6 +9,11 @@ import { IS_CANARY, PRODUCT_NAME } from '@core/primitives/app-identity/api/app-i
 import { showMainWindow } from './window';
 
 let tray: Tray | null = null;
+let heySovraWakeHandler: (() => void) | null = null;
+
+export function setTrayHeySovraWakeHandler(handler: (() => void) | null): void {
+  heySovraWakeHandler = handler;
+}
 
 // macOS menu bar icons are template images: black glyph + alpha, rendered by
 // the OS for light/dark menu bars. Both DPI representations are added
@@ -47,6 +52,16 @@ function initializeTray(): Tray {
       {
         label: `Open ${PRODUCT_NAME}`,
         click: () => showMainWindow(),
+      },
+      {
+        label: 'Hey Sovra · Mini Sohbet',
+        click: () => {
+          if (heySovraWakeHandler) {
+            heySovraWakeHandler();
+          } else {
+            showMainWindow();
+          }
+        },
       },
       { type: 'separator' },
       {

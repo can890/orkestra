@@ -4,6 +4,8 @@ import {
   base64UrlDecode,
   connectRemoteTransport,
   createMemorySocketPair,
+  REMOTE_HEY_SOVRA_CHANNEL,
+  REMOTE_NOTIFICATIONS_CHANNEL,
   type RemoteClientTransport,
 } from '@orkestra/wire/remote';
 import type { RemoteListener, RemoteServer } from '@orkestra/wire/remote/node';
@@ -107,7 +109,8 @@ function setup(options: { enabledAtBoot?: boolean; secureStorage?: boolean } = {
 async function pairPhone(
   ctx: ReturnType<typeof setup>,
   payloadText: string,
-  address = '10.0.0.2'
+  address = '10.0.0.2',
+  channel?: string
 ): Promise<RemoteClientTransport> {
   const payload = parsePairingPayload(payloadText)!;
   const pair = createMemorySocketPair();
@@ -121,6 +124,7 @@ async function pairPhone(
     createSocket: () => pair.client,
     pingIntervalMs: 0,
     idleTimeoutMs: 0,
+    ...(channel ? { channel } : {}),
   });
 }
 
@@ -200,6 +204,98 @@ describe('RemoteAccessService', () => {
     await expect(api.ssh.list()).rejects.toMatchObject({ code: 'UNKNOWN_PROCEDURE' });
     expect(ctx.sshCall).not.toHaveBeenCalled();
     transport.close?.();
+  });
+
+  it('keeps notifications and heySovra auxiliary channels open concurrently for the same paired device', async () => {
+    const ctx = setup();
+    const activitySnapshot = vi.fn(() => ({ revision: 1, entries: [] }));
+    const processVoiceClip = vi.fn(() => ({ wakeDetected: true }));
+    const activityContract = defineContract({
+      getSnapshot: procedure({ input: z.void(), output: z.object({ revision: z.number() }) }),
+    });
+    const heySovraContract = defineContract({
+      processVoiceClip: procedure({
+        input: z.any(),
+        output: z.object({ wakeDetected: z.boolean() }),
+      }),
+    });
+    ctx.service.attachAgentActivity({
+      controller: createController(activityContract, {
+        getSnapshot: () => activitySnapshot(),
+      }),
+      setPublishing: () => {},
+    });
+    const controllers: Record<string, Controller> = {
+      ...ctx.controllers,
+      heySovra: createController(heySovraContract, {
+        processVoiceClip: () => processVoiceClip(),
+      }),
+    };
+    await ctx.service.start(controllers);
+    await ctx.service.setEnabled(true);
+    const pairing = await ctx.service.createPairing();
+    if (!pairing.success) throw new Error('pairing failed');
+
+    const mainTransport = await pairPhone(ctx, pairing.data.payload);
+    const notifTransport = await pairPhone(
+      ctx,
+      pairing.data.payload,
+      '10.0.0.2',
+      REMOTE_NOTIFICATIONS_CHANNEL
+    );
+    const heySovraTransport = await pairPhone(
+      ctx,
+      pairing.data.payload,
+      '10.0.0.2',
+      REMOTE_HEY_SOVRA_CHANNEL
+    );
+
+    let mainClosed = false;
+    let notifClosed = false;
+    let heySovraClosed = false;
+    mainTransport.onClosed(() => (mainClosed = true));
+    notifTransport.onClosed(() => (notifClosed = true));
+    heySovraTransport.onClosed(() => (heySovraClosed = true));
+
+    expect(notifTransport.welcome.channel).toBe(REMOTE_NOTIFICATIONS_CHANNEL);
+    expect(heySovraTransport.welcome.channel).toBe(REMOTE_HEY_SOVRA_CHANNEL);
+
+    const notifConn = connect(notifTransport);
+    const heySovraConn = connect(heySovraTransport);
+    const validClip = {
+      pcm16Base64: 'A'.repeat(64),
+      sampleRate: 16000,
+      mode: 'wake-check',
+      source: 'wake-mobile',
+    };
+
+    await expect(notifConn.call('agentActivity.getSnapshot', undefined)).resolves.toMatchObject({
+      revision: 1,
+    });
+    await expect(notifConn.call('heySovra.processVoiceClip', validClip)).rejects.toMatchObject({
+      code: 'UNKNOWN_PROCEDURE',
+    });
+
+    await expect(heySovraConn.call('heySovra.processVoiceClip', validClip)).resolves.toEqual({
+      wakeDetected: true,
+    });
+    await expect(
+      heySovraConn.call('heySovra.processVoiceClip', { ...validClip, extra: true })
+    ).rejects.toMatchObject({ code: 'CONTRACT_MISMATCH' });
+    await expect(heySovraConn.call('agentActivity.getSnapshot', undefined)).rejects.toMatchObject({
+      code: 'UNKNOWN_PROCEDURE',
+    });
+    await expect(
+      heySovraConn.call('conversations.getConversations', undefined)
+    ).rejects.toMatchObject({ code: 'UNKNOWN_PROCEDURE' });
+
+    expect(mainClosed).toBe(false);
+    expect(notifClosed).toBe(false);
+    expect(heySovraClosed).toBe(false);
+
+    mainTransport.close?.();
+    notifTransport.close?.();
+    heySovraTransport.close?.();
   });
 
   it('never persists or exposes the secret outside the secret store and the QR payload', async () => {

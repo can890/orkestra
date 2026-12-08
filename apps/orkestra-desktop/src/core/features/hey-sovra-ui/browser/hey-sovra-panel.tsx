@@ -1,0 +1,481 @@
+import {
+  ArrowRight,
+  ArrowUp,
+  FolderGit2,
+  Mic,
+  Radio,
+  Square,
+  Trash2,
+  Volume2,
+  VolumeX,
+  X,
+} from 'lucide-react';
+import React, { useEffect, useRef, useState } from 'react';
+import { cn } from '@core/primitives/styling/browser/cn';
+import { HeySovraMiniGlyph } from './hey-sovra-orb';
+import type { HeySovraDispatchedTask, HeySovraMessage, HeySovraState } from './types';
+import './hey-sovra.css';
+
+const QUICK_CHIPS = [
+  'Nasılsın, ne yapıyorsun?',
+  'Bir projede yeni görev başlat',
+  'Hangi projelerim var?',
+] as const;
+
+export type HeySovraPanelProps = {
+  state: HeySovraState;
+  isRecording: boolean;
+  audioLevel: number;
+  playingMessageId: string | null;
+  localError: string | null;
+  offset: { x: number; y: number };
+  onClose: () => void;
+  onSendMessage: (text: string) => void;
+  onToggleMic: () => void;
+  onToggleAutoSpeak: (next: boolean) => void;
+  onToggleBackgroundWake: (next: boolean) => void;
+  onClearHistory: () => void;
+  onPlayMessageAudio: (message: HeySovraMessage) => void;
+  onStopAudio: () => void;
+  onNavigateToTask: (task: HeySovraDispatchedTask) => void;
+  onDismissError: () => void;
+};
+
+function DispatchedTaskCard({
+  task,
+  onNavigate,
+}: {
+  task: HeySovraDispatchedTask;
+  onNavigate: (task: HeySovraDispatchedTask) => void;
+}) {
+  return (
+    <div
+      data-testid="hey-sovra-task-card"
+      className="mt-2 rounded-2xl border border-border/80 bg-background/80 p-3 shadow-xs backdrop-blur-sm"
+    >
+      <div className="flex items-center justify-between gap-2">
+        <span className="inline-flex min-w-0 items-center gap-1.5 rounded-full border border-sky-300/35 bg-sky-400/10 px-2 py-0.5 text-[11px] font-medium text-sky-700 dark:text-sky-200">
+          <FolderGit2 className="size-3 shrink-0" />
+          <span className="truncate">{task.projectName}</span>
+        </span>
+        {task.provider && (
+          <span className="shrink-0 rounded-full bg-muted px-2 py-0.5 text-[10px] font-medium text-muted-foreground">
+            {task.provider}
+          </span>
+        )}
+      </div>
+
+      <p className="mt-2 text-[12.5px] font-medium text-foreground">{task.taskTitle}</p>
+      {task.agentPrompt && (
+        <p className="mt-1 line-clamp-2 text-[11.5px] leading-relaxed text-muted-foreground">
+          {task.agentPrompt}
+        </p>
+      )}
+
+      <div className="mt-2.5 flex justify-end">
+        <button
+          type="button"
+          onClick={() => onNavigate(task)}
+          className="inline-flex items-center gap-1.5 rounded-xl border border-border/80 bg-card px-2.5 py-1.5 text-[11.5px] font-medium text-foreground transition-colors hover:border-sky-300/60 hover:bg-muted/70 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-300/60"
+        >
+          <span>Sohbete Git</span>
+          <ArrowRight className="size-3.5" />
+        </button>
+      </div>
+    </div>
+  );
+}
+
+export function HeySovraPanel({
+  state,
+  isRecording,
+  audioLevel,
+  playingMessageId,
+  localError,
+  offset,
+  onClose,
+  onSendMessage,
+  onToggleMic,
+  onToggleAutoSpeak,
+  onToggleBackgroundWake,
+  onClearHistory,
+  onPlayMessageAudio,
+  onStopAudio,
+  onNavigateToTask,
+  onDismissError,
+}: HeySovraPanelProps) {
+  const [draft, setDraft] = useState('');
+  const listRef = useRef<HTMLDivElement | null>(null);
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+
+  const isBackgroundActive = state.wakeWordEnabled || state.backgroundDaemonRunning;
+  const isSpeaking = playingMessageId !== null || state.listeningState === 'speaking';
+  const isThinking = state.busy || state.listeningState === 'thinking';
+  const isLiveOrb = isRecording || isSpeaking || isThinking;
+  const visibleError = localError || state.lastError;
+  const canSend = draft.trim().length > 0 && !state.busy;
+
+  useEffect(() => {
+    const container = listRef.current;
+    if (!container) return;
+    container.scrollTop = container.scrollHeight;
+  }, [state.messages.length, isThinking, isRecording]);
+
+  useEffect(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    el.style.height = 'auto';
+    el.style.height = `${Math.min(el.scrollHeight, 96)}px`;
+  }, [draft]);
+
+  const submitDraft = () => {
+    const trimmed = draft.trim();
+    if (!trimmed || state.busy) return;
+    setDraft('');
+    onSendMessage(trimmed);
+  };
+
+  const handleKeyDown = (event: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (event.key === 'Enter' && !event.shiftKey) {
+      event.preventDefault();
+      submitDraft();
+    }
+  };
+
+  return (
+    <section
+      data-testid="hey-sovra-panel"
+      aria-label="Hey Sovra mini sohbet paneli"
+      className="hey-sovra-panel-enter fixed right-5 bottom-[76px] z-40 flex max-h-[min(480px,calc(100vh-104px))] w-[364px] max-w-[calc(100vw-2rem)] flex-col overflow-hidden rounded-[22px] border border-border/80 bg-card/92 text-foreground shadow-[0_20px_54px_rgba(15,23,42,0.28)] backdrop-blur-xl"
+      style={{
+        transform: `translate3d(${offset.x}px, ${offset.y}px, 0)`,
+      }}
+    >
+      {/* Üst başlık çubuğu */}
+      <header className="border-b border-border/70 px-3.5 pt-3 pb-2.5">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex min-w-0 items-center gap-2.5">
+            <HeySovraMiniGlyph active={isLiveOrb} audioLevel={audioLevel} size="sm" />
+            <div className="flex min-w-0 items-center gap-1.5">
+              <h2 className="truncate text-[13.5px] font-semibold tracking-[-0.01em] text-foreground">
+                Hey Sovra
+              </h2>
+              <span className="shrink-0 rounded-full border border-border/70 bg-muted/75 px-2 py-0.5 text-[10px] font-medium text-muted-foreground">
+                Hydrogen
+              </span>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-1">
+            <button
+              type="button"
+              aria-label={state.autoSpeakReplies ? 'Sesli yanıtı kapat' : 'Sesli yanıtı aç'}
+              aria-pressed={state.autoSpeakReplies}
+              title={state.autoSpeakReplies ? 'Sesli yanıt açık' : 'Sesli yanıt kapalı'}
+              onClick={() => onToggleAutoSpeak(!state.autoSpeakReplies)}
+              className={cn(
+                'flex size-7 items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-muted/80 hover:text-foreground',
+                state.autoSpeakReplies && 'bg-sky-400/12 text-sky-700 dark:text-sky-200'
+              )}
+            >
+              {state.autoSpeakReplies ? (
+                <Volume2 className="size-3.5" />
+              ) : (
+                <VolumeX className="size-3.5" />
+              )}
+            </button>
+
+            <button
+              type="button"
+              aria-label="Sohbeti temizle"
+              title="Sohbeti temizle"
+              disabled={state.messages.length === 0 || state.busy}
+              onClick={onClearHistory}
+              className="flex size-7 items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-muted/80 hover:text-foreground disabled:opacity-40"
+            >
+              <Trash2 className="size-3.5" />
+            </button>
+
+            <button
+              type="button"
+              aria-label="Paneli kapat"
+              title="Kapat"
+              onClick={onClose}
+              className="flex size-7 items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-muted/80 hover:text-foreground"
+            >
+              <X className="size-3.5" />
+            </button>
+          </div>
+        </div>
+
+        {/* Arka planda Hey Sovra uyandırma anahtarı */}
+        <div className="mt-2.5 flex items-center justify-between gap-2 rounded-2xl border border-border/60 bg-background/60 px-2.5 py-1.5">
+          <div className="flex min-w-0 items-center gap-2">
+            <Radio
+              className={cn(
+                'size-3.5 shrink-0',
+                isBackgroundActive ? 'text-sky-500 dark:text-sky-300' : 'text-muted-foreground'
+              )}
+            />
+            <div className="min-w-0">
+              <div className="flex items-center gap-1.5">
+                <span className="truncate text-[11.5px] font-medium text-foreground">
+                  Arka planda Hey Sovra
+                </span>
+                {isBackgroundActive && (
+                  <span className="inline-flex items-center gap-1 rounded-full bg-sky-400/15 px-1.5 py-0.2 text-[9.5px] font-medium text-sky-700 dark:text-sky-200">
+                    <span className="size-1.5 rounded-full bg-sky-400" />
+                    Aktif
+                  </span>
+                )}
+              </div>
+              <p className="truncate text-[10px] text-muted-foreground">
+                {isBackgroundActive
+                  ? 'Uygulama kapalıyken bile dinlemede'
+                  : 'Uygulama kapalıyken uyandırma kapalı'}
+              </p>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            role="switch"
+            aria-label="Arka planda Hey Sovra"
+            aria-checked={isBackgroundActive}
+            onClick={() => onToggleBackgroundWake(!isBackgroundActive)}
+            className={cn(
+              'relative inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-300/60',
+              isBackgroundActive
+                ? 'border-sky-300/70 bg-sky-400/80 dark:bg-sky-400/65'
+                : 'border-border bg-muted'
+            )}
+          >
+            <span
+              className={cn(
+                'pointer-events-none block size-3.5 rounded-full bg-white shadow-xs transition-transform',
+                isBackgroundActive ? 'translate-x-[18px]' : 'translate-x-[2px]'
+              )}
+            />
+          </button>
+        </div>
+      </header>
+
+      {/* Sohbet akışı */}
+      <div
+        ref={listRef}
+        className="flex min-h-[210px] flex-1 flex-col gap-2.5 overflow-y-auto px-3.5 py-3"
+      >
+        {state.messages.length === 0 ? (
+          <div className="my-auto flex flex-col items-center px-2 py-4 text-center">
+            <HeySovraMiniGlyph active={isRecording} audioLevel={audioLevel} size="md" />
+            <p className="mt-3 text-[13px] font-medium text-foreground">
+              Selam! Bir şeye hemen bakalım mı?
+            </p>
+            <p className="mt-1 text-[11.5px] leading-relaxed text-muted-foreground">
+              Yazabilir ya da mikrofona basıp konuşabilirsin; istersen doğrudan bir projede görev
+              başlatırım.
+            </p>
+
+            <div className="mt-4 flex w-full flex-col gap-1.5">
+              {QUICK_CHIPS.map((chip) => (
+                <button
+                  key={chip}
+                  type="button"
+                  onClick={() => onSendMessage(chip)}
+                  className="w-full rounded-xl border border-border/75 bg-background/65 px-3 py-2 text-left text-[12px] text-foreground transition-colors hover:border-sky-300/55 hover:bg-muted/70"
+                >
+                  {chip}
+                </button>
+              ))}
+            </div>
+          </div>
+        ) : (
+          state.messages.map((message) => {
+            const isUser = message.role === 'user';
+            const isThisPlaying = playingMessageId === message.id;
+
+            return (
+              <div
+                key={message.id}
+                className={cn('flex flex-col', isUser ? 'items-end' : 'items-start')}
+              >
+                <div
+                  className={cn(
+                    'max-w-[88%] rounded-[18px] px-3 py-2 text-[12.5px] leading-relaxed whitespace-pre-wrap',
+                    isUser
+                      ? 'rounded-br-[6px] bg-foreground text-background'
+                      : 'rounded-bl-[6px] border border-border/65 bg-muted/65 text-foreground'
+                  )}
+                >
+                  <p>{message.text}</p>
+
+                  {!isUser && message.audioBase64 && (
+                    <div className="mt-2 flex items-center gap-2 border-t border-border/50 pt-1.5">
+                      {isThisPlaying && (
+                        <span
+                          aria-hidden="true"
+                          className="flex items-center gap-[2px] text-sky-500 dark:text-sky-300"
+                        >
+                          {[0, 1, 2].map((bar) => (
+                            <span
+                              key={bar}
+                              className="hey-sovra-wave-bar h-2.5 w-[2px] rounded-full bg-current"
+                              style={{ animationDelay: `${bar * 140}ms` }}
+                            />
+                          ))}
+                        </span>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() =>
+                          isThisPlaying ? onStopAudio() : onPlayMessageAudio(message)
+                        }
+                        className="inline-flex items-center gap-1 text-[11px] font-medium text-muted-foreground transition-colors hover:text-foreground"
+                      >
+                        {isThisPlaying ? (
+                          <>
+                            <Square className="size-2.5 fill-current" />
+                            <span>Durdur</span>
+                          </>
+                        ) : (
+                          <>
+                            <Volume2 className="size-3" />
+                            <span>Tekrar Dinle</span>
+                          </>
+                        )}
+                      </button>
+                    </div>
+                  )}
+                </div>
+
+                {!isUser && message.dispatchedTask && (
+                  <div className="w-full max-w-[94%]">
+                    <DispatchedTaskCard
+                      task={message.dispatchedTask}
+                      onNavigate={onNavigateToTask}
+                    />
+                  </div>
+                )}
+              </div>
+            );
+          })
+        )}
+
+        {isRecording && (
+          <div className="flex items-center gap-2 self-start rounded-2xl border border-sky-300/45 bg-sky-400/10 px-3 py-1.5 text-[11.5px] text-sky-800 dark:text-sky-200">
+            <span aria-hidden="true" className="flex items-center gap-[2px]">
+              {[0, 1, 2].map((bar) => (
+                <span
+                  key={bar}
+                  className="hey-sovra-wave-bar w-[2px] rounded-full bg-current"
+                  style={{
+                    height: `${Math.round(8 + audioLevel * (bar === 1 ? 8 : 5))}px`,
+                    animationDelay: `${bar * 130}ms`,
+                  }}
+                />
+              ))}
+            </span>
+            <span>Dinliyorum… sessizleşince gönderirim</span>
+          </div>
+        )}
+
+        {isThinking && !isRecording && (
+          <div className="flex items-center gap-2 self-start rounded-2xl border border-border/65 bg-muted/60 px-3 py-1.5 text-[11.5px] text-muted-foreground">
+            <span aria-hidden="true" className="flex items-center gap-1">
+              {[0, 1, 2].map((dot) => (
+                <span
+                  key={dot}
+                  className="hey-sovra-thinking-dot size-1.5 rounded-full bg-current"
+                  style={{ animationDelay: `${dot * 160}ms` }}
+                />
+              ))}
+            </span>
+            <span>Sovra düşünüyor…</span>
+          </div>
+        )}
+
+        {visibleError && (
+          <div
+            role="alert"
+            className="flex items-start justify-between gap-2 rounded-xl border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-[11.5px] text-amber-800 dark:text-amber-200"
+          >
+            <span className="leading-snug">{visibleError}</span>
+            <button
+              type="button"
+              aria-label="Uyarıyı kapat"
+              onClick={onDismissError}
+              className="shrink-0 opacity-70 hover:opacity-100"
+            >
+              <X className="size-3.5" />
+            </button>
+          </div>
+        )}
+      </div>
+
+      {/* Alt giriş ve büyük mikrofon çubuğu */}
+      <footer className="border-t border-border/70 bg-background/55 px-3 py-2.5">
+        <div className="flex items-end gap-2">
+          <div className="flex min-h-[40px] flex-1 items-center rounded-2xl border border-border/80 bg-card/85 px-3 py-1.5 focus-within:border-sky-300/65">
+            <textarea
+              ref={textareaRef}
+              rows={1}
+              value={draft}
+              onChange={(event) => setDraft(event.target.value)}
+              onKeyDown={handleKeyDown}
+              placeholder="Bir şey sor ya da bir projeden iş iste…"
+              aria-label="Hey Sovra mesaj kutusu"
+              className="max-h-24 w-full resize-none bg-transparent text-[12.5px] leading-snug text-foreground placeholder:text-muted-foreground focus:outline-none"
+            />
+          </div>
+
+          {/* Büyük dokunması keyifli mikrofon tuşu */}
+          <button
+            type="button"
+            data-testid="hey-sovra-mic-button"
+            aria-label={isRecording ? 'Kaydı durdur ve gönder' : 'Sesli konuş'}
+            aria-pressed={isRecording}
+            title={isRecording ? 'Bitir ve gönder' : 'Mikrofonla konuş'}
+            onClick={onToggleMic}
+            className={cn(
+              'relative flex size-10 shrink-0 items-center justify-center rounded-full border transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-300/60',
+              isRecording
+                ? 'border-sky-300 bg-sky-400/20 text-sky-700 dark:text-sky-100'
+                : 'border-border/80 bg-card text-foreground hover:border-sky-300/60 hover:bg-muted/70'
+            )}
+          >
+            {isRecording && (
+              <span
+                aria-hidden="true"
+                className="pointer-events-none absolute inset-0 rounded-full border border-sky-300/75 bg-sky-300/15 transition-transform duration-75"
+                style={{ transform: `scale(${1 + Math.min(0.45, audioLevel * 0.55)})` }}
+              />
+            )}
+            {isRecording ? (
+              <Square className="relative z-10 size-3.5 fill-current" />
+            ) : (
+              <Mic className="relative z-10 size-4" />
+            )}
+          </button>
+
+          {/* Gönder tuşu */}
+          <button
+            type="button"
+            data-testid="hey-sovra-send-button"
+            aria-label="Gönder"
+            title="Gönder"
+            disabled={!canSend}
+            onClick={submitDraft}
+            className={cn(
+              'flex size-10 shrink-0 items-center justify-center rounded-full transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-300/60',
+              canSend
+                ? 'bg-foreground text-background hover:opacity-90'
+                : 'border border-border/70 bg-muted/60 text-muted-foreground opacity-55'
+            )}
+          >
+            <ArrowUp className="size-4" />
+          </button>
+        </div>
+      </footer>
+    </section>
+  );
+}

@@ -1,0 +1,57 @@
+import { defineContract, eventStream, procedure, type ContractClient } from '@orkestra/wire/rpc';
+import { z } from 'zod';
+import { domainClient } from '@core/primitives/wire/browser/connection';
+import type {
+  HeySovraEvent,
+  HeySovraProcessVoiceClipInput,
+  HeySovraProcessVoiceClipOutput,
+  HeySovraSendMessageInput,
+  HeySovraSendMessageOutput,
+  HeySovraSetSettingsInput,
+  HeySovraState,
+  HeySovraTriggerWakeInput,
+} from './types';
+
+export const heySovraDomain = 'heySovra' as const;
+
+/**
+ * Ortak wire kontratının arayüz tarafı tanımı.
+ * Backend dilimiyle doğrudan dosya bağımlılığı kurmadan `heySovra.*` prosedürlerine
+ * ve `heySovra.events` canlı olay akışına bağlanır.
+ */
+export const heySovraUiContract = defineContract({
+  getState: procedure({
+    input: z.void(),
+    output: z.custom<HeySovraState>(),
+  }),
+  sendMessage: procedure({
+    input: z.custom<HeySovraSendMessageInput>(),
+    output: z.custom<HeySovraSendMessageOutput>(),
+  }),
+  processVoiceClip: procedure({
+    input: z.custom<HeySovraProcessVoiceClipInput>(),
+    output: z.custom<HeySovraProcessVoiceClipOutput>(),
+  }),
+  clearHistory: procedure({
+    input: z.void(),
+    output: z.custom<HeySovraState>(),
+  }),
+  setSettings: procedure({
+    input: z.custom<HeySovraSetSettingsInput>(),
+    output: z.custom<HeySovraState>(),
+  }),
+  triggerWake: procedure({
+    input: z.custom<HeySovraTriggerWakeInput>(),
+    output: z.custom<HeySovraState>(),
+  }),
+  events: eventStream({
+    key: z.void(),
+    event: z.custom<HeySovraEvent>(),
+  }),
+});
+
+export type HeySovraClient = ContractClient<typeof heySovraUiContract>;
+
+export function getHeySovraClient(): Promise<HeySovraClient> {
+  return domainClient<HeySovraClient>(heySovraDomain, heySovraUiContract);
+}

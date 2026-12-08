@@ -48,6 +48,7 @@ import androidx.core.content.FileProvider;
 import androidx.core.view.WindowInsetsControllerCompat;
 import app.orkestra.mobile.agentnotify.AgentActivityService;
 import app.orkestra.mobile.agentnotify.AgentNotifyBridge;
+import app.orkestra.mobile.heysovra.HeySovraBridge;
 import app.orkestra.mobile.mediaproxy.MediaProxyHost;
 import app.orkestra.mobile.phonecontrol.PhoneControlBridge;
 import app.orkestra.mobile.widgets.SovraWidgetStore;
@@ -108,6 +109,8 @@ public class MainActivity extends BridgeActivity {
     private volatile boolean speechRecognitionAvailable = false;
     private volatile String pendingDictationLang = null;
     private volatile boolean dictationActive = false;
+    /** Hey Sovra sesli asistan ve kapalı ekran uyanma köprüsü. */
+    private HeySovraBridge heySovraBridge;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -138,8 +141,11 @@ public class MainActivity extends BridgeActivity {
 
         Bridge bridge = getBridge();
         WebView webView = bridge != null ? bridge.getWebView() : null;
+        heySovraBridge = new HeySovraBridge(this, () -> getBridge() != null ? getBridge().getWebView() : null);
+        heySovraBridge.handleIntent(getIntent());
         if (bridge != null && webView != null) {
             webView.addJavascriptInterface(new NativeBridge(), "SovraNative");
+            webView.addJavascriptInterface(heySovraBridge, "SovraHeySovra");
             // Android WebView renderer süreci bellek baskısı (LMKD) veya GPU sıfırlamasıyla
             // sonlandırılırsa varsayılan davranış tüm uygulamayı anında öldürür. Burada yakalayıp
             // aktiviteyi güvenle yeniden kurarak uygulamanın kendi kendine kapanmasını önlüyoruz.
@@ -198,6 +204,7 @@ public class MainActivity extends BridgeActivity {
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
         setIntent(intent);
+        if (heySovraBridge != null && heySovraBridge.handleIntent(intent)) return;
         String target = AgentNotifyBridge.launchTargetFrom(intent);
         if (target == null) return;
         pendingLaunchTarget = target;
@@ -264,6 +271,10 @@ public class MainActivity extends BridgeActivity {
             ttsReady = false;
             ttsInitializing = false;
         }
+        if (heySovraBridge != null) {
+            heySovraBridge.destroy();
+            heySovraBridge = null;
+        }
         if (mediaProxy != null) {
             try {
                 mediaProxy.close();
@@ -291,6 +302,10 @@ public class MainActivity extends BridgeActivity {
             @NonNull String[] permissions,
             @NonNull int[] grantResults
     ) {
+        if (heySovraBridge != null
+                && heySovraBridge.onRequestPermissionsResult(requestCode, permissions, grantResults)) {
+            return;
+        }
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
         if (requestCode == REQUEST_RECORD_AUDIO) {
             String lang = pendingDictationLang != null ? pendingDictationLang : "tr-TR";

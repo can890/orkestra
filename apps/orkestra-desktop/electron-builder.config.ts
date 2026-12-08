@@ -43,6 +43,12 @@ const config: Configuration = {
       to: 'streaming-stt',
       filter: ['**/*'],
     },
+    // Hey Sovra macOS arka plan uyandırma servisi (AVFoundation + Sherpa-ONNX).
+    {
+      from: 'resources/hey-sovra',
+      to: 'hey-sovra',
+      filter: ['**/*'],
+    },
   ],
   asarUnpack: [
     'out/main/adapters/**',

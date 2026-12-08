@@ -89,6 +89,8 @@ import { NotificationsSheet } from './ui/NotificationsSheet';
 import { closeTopOverlay } from './ui/overlay-back';
 import { CORE_USAGE_PROVIDERS, primaryRemainingPercent } from './ui/ProviderBrand';
 import { QuickHostSheet } from './ui/QuickHostSheet';
+import { HeySovraAssistant } from './ui/HeySovraAssistant';
+import './styles/hey-sovra.css';
 import { useRouter } from './ui/router';
 import { AccountsScreen } from './ui/screens/AccountsScreen';
 import { ConversationsScreen, TasksScreen } from './ui/screens/BrowseScreens';
@@ -1180,6 +1182,29 @@ function PairedWorkbench(props: {
     [conversations, sessions]
   );
 
+  const handleOpenHeySovraConversation = useCallback(
+    (conversationId: string, projectId?: string) => {
+      if (!conversationId) return;
+      allConversations.reload();
+      const conv = conversations.find((c) => c.id === conversationId);
+      const resolvedProjectId = projectId ?? conv?.projectId;
+      const project = resolvedProjectId
+        ? projectList.find((p) => p.id === resolvedProjectId)
+        : undefined;
+      push({
+        name: 'chat',
+        conversationId,
+        title: conv?.title ?? 'Hey Sovra görevi',
+        providerId: conv?.providerId ?? selectedAgentId,
+        projectId: resolvedProjectId,
+        projectName: project?.name,
+        taskId: conv?.taskId,
+        workspaceId: project?.repositoryWorkspaceId ?? undefined,
+      });
+    },
+    [allConversations, conversations, projectList, push, selectedAgentId]
+  );
+
   const activeTab: TabId | null =
     route.name === 'home'
       ? 'home'
@@ -1502,6 +1527,14 @@ function PairedWorkbench(props: {
         status={status}
         onAddHost={() => setAddingHost(true)}
         onClose={() => setHostSwitcherOpen(false)}
+      />
+
+      <HeySovraAssistant
+        connection={manager.connection}
+        hosts={state.hosts}
+        connected={status.kind === 'connected'}
+        inChat={route.name === 'chat'}
+        onOpenConversation={handleOpenHeySovraConversation}
       />
     </div>
   );

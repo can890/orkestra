@@ -87,4 +87,22 @@ describe('DeepLinkCoordinator', () => {
     expect(c.handleUrl('orkestra://desktop-app/app-456')).toBe(true);
     expect(launched).toEqual(['app-123', 'app-456']);
   });
+
+  it('routes hey-sovra deep links on cold start and live without touching pending navigation', () => {
+    const c = new DeepLinkCoordinator('orkestra');
+    expect(c.handleArgv(['/app/Sovra', 'sovra://hey-sovra?source=daemon&command=merhaba'])).toBe(
+      true
+    );
+    expect(c.pendingCount).toBe(0);
+
+    const woken: Array<{ source: string; commandText?: string }> = [];
+    c.attachHeySovraHandler((link) => woken.push(link));
+    expect(woken).toEqual([{ kind: 'hey-sovra', source: 'daemon', commandText: 'merhaba' }]);
+
+    expect(c.handleUrl('orkestra://hey-sovra')).toBe(true);
+    expect(woken).toEqual([
+      { kind: 'hey-sovra', source: 'daemon', commandText: 'merhaba' },
+      { kind: 'hey-sovra', source: 'daemon' },
+    ]);
+  });
 });

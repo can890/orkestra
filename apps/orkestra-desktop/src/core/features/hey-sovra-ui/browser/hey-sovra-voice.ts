@@ -1,0 +1,421 @@
+export const TARGET_SAMPLE_RATE = 16_000 as const;
+export const DEFAULT_SILENCE_STOP_MS = 1_400;
+export const DEFAULT_NO_SPEECH_TIMEOUT_MS = 7_500;
+export const DEFAULT_MAX_CLIP_MS = 25_000;
+export const MIN_CLIP_DURATION_MS = 280;
+const SPEECH_RMS_THRESHOLD = 0.014;
+const MIN_SPEECH_HOLD_MS = 120;
+
+export type AudioElementLike = {
+  src: string;
+  onended: ((event: Event) => void) | null;
+  onerror: ((event: Event | string) => void) | null;
+  play(): Promise<void>;
+  pause(): void;
+};
+
+export type HeySovraAudioPlayerDeps = {
+  createAudio?: () => AudioElementLike;
+  createObjectURL?: (blob: Blob) => string;
+  revokeObjectURL?: (url: string) => void;
+};
+
+export type PlaybackSnapshot = {
+  playingMessageId: string | null;
+};
+
+/** Float32 mikrofon bloğunu anti-aliasing ortalamasıyla 16 kHz Int16 PCM dizisine indirger. */
+export function downsampleToInt16Pcm(
+  input: Float32Array,
+  inputSampleRate: number,
+  targetSampleRate: number = TARGET_SAMPLE_RATE
+): Int16Array {
+  if (input.length === 0) return new Int16Array(0);
+  if (inputSampleRate === targetSampleRate) {
+    const out = new Int16Array(input.length);
+    for (let i = 0; i < input.length; i += 1) {
+      const clamped = Math.max(-1, Math.min(1, input[i] ?? 0));
+      out[i] = clamped < 0 ? Math.round(clamped * 32768) : Math.round(clamped * 32767);
+    }
+    return out;
+  }
+
+  const ratio = inputSampleRate / targetSampleRate;
+  const outputLength = Math.max(1, Math.round(input.length / ratio));
+  const out = new Int16Array(outputLength);
+  for (let i = 0; i < outputLength; i += 1) {
+    const start = Math.floor(i * ratio);
+    const end = Math.min(input.length, Math.max(start + 1, Math.floor((i + 1) * ratio)));
+    let sum = 0;
+    for (let j = start; j < end; j += 1) {
+      sum += input[j] ?? 0;
+    }
+    const avg = Math.max(-1, Math.min(1, sum / (end - start)));
+    out[i] = avg < 0 ? Math.round(avg * 32768) : Math.round(avg * 32767);
+  }
+  return out;
+}
+
+/** Int16 PCM örneklerini base64 dizgesine dönüştürür. */
+export function int16ToBase64(samples: Int16Array): string {
+  const bytes = new Uint8Array(samples.buffer, samples.byteOffset, samples.byteLength);
+  const chunkSize = 0x8000;
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    const slice = bytes.subarray(i, Math.min(bytes.length, i + chunkSize));
+    binary += String.fromCharCode(...slice);
+  }
+  return btoa(binary);
+}
+
+/** Float32 ses bloğunun RMS enerji değerini (0..1) hesaplar. */
+export function computeRms(samples: Float32Array): number {
+  if (samples.length === 0) return 0;
+  let sumSq = 0;
+  for (let i = 0; i < samples.length; i += 1) {
+    const value = samples[i] ?? 0;
+    sumSq += value * value;
+  }
+  return Math.min(1, Math.sqrt(sumSq / samples.length));
+}
+
+/** Base64 ses verisini tarayıcıda oynatılabilir Blob nesnesine çevirir. */
+export function base64ToAudioBlob(audioBase64: string, mimeType = 'audio/wav'): Blob {
+  const cleaned = audioBase64.includes(',') ? (audioBase64.split(',').pop() ?? '') : audioBase64;
+  const binary = atob(cleaned);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return new Blob([bytes], { type: mimeType || 'audio/wav' });
+}
+
+function concatInt16Chunks(chunks: Int16Array[], totalSamples: number): Int16Array {
+  const merged = new Int16Array(totalSamples);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.length;
+  }
+  return merged;
+}
+
+/**
+ * Asistanın sesli yanıtlarını tek kanalda yönetir; yeni yanıt gelince önceki sesi keser
+ * ve geçici blob adreslerini temizler.
+ */
+export class HeySovraAudioPlayer {
+  private audio: AudioElementLike | null = null;
+  private objectUrl: string | null = null;
+  private playingMessageId: string | null = null;
+  private readonly listeners = new Set<(snapshot: PlaybackSnapshot) => void>();
+
+  constructor(private readonly deps: HeySovraAudioPlayerDeps = {}) {}
+
+  getSnapshot(): PlaybackSnapshot {
+    return { playingMessageId: this.playingMessageId };
+  }
+
+  subscribe(listener: (snapshot: PlaybackSnapshot) => void): () => void {
+    this.listeners.add(listener);
+    listener(this.getSnapshot());
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+
+  private emit(): void {
+    const snapshot = this.getSnapshot();
+    for (const listener of this.listeners) {
+      listener(snapshot);
+    }
+  }
+
+  stop(): void {
+    if (this.audio) {
+      this.audio.onended = null;
+      this.audio.onerror = null;
+      try {
+        this.audio.pause();
+      } catch {
+        // Test veya kapatılmış ortamda pause yoksayılabilir.
+      }
+      this.audio = null;
+    }
+    if (this.objectUrl) {
+      const revoke =
+        this.deps.revokeObjectURL ??
+        (typeof URL !== 'undefined' ? URL.revokeObjectURL.bind(URL) : () => undefined);
+      revoke(this.objectUrl);
+      this.objectUrl = null;
+    }
+    if (this.playingMessageId !== null) {
+      this.playingMessageId = null;
+      this.emit();
+    }
+  }
+
+  async play(messageId: string, audioBase64: string, mimeType = 'audio/wav'): Promise<boolean> {
+    this.stop();
+    if (!audioBase64.trim()) return false;
+
+    const blob = base64ToAudioBlob(audioBase64, mimeType);
+    const createUrl =
+      this.deps.createObjectURL ??
+      (typeof URL !== 'undefined' ? URL.createObjectURL.bind(URL) : null);
+    const createAudio =
+      this.deps.createAudio ??
+      (typeof Audio !== 'undefined' ? () => new Audio() as unknown as AudioElementLike : null);
+
+    if (!createUrl || !createAudio) return false;
+
+    const url = createUrl(blob);
+    const audio = createAudio();
+    this.objectUrl = url;
+    this.audio = audio;
+    this.playingMessageId = messageId;
+    this.emit();
+
+    const finish = () => {
+      if (this.audio !== audio) return;
+      this.stop();
+    };
+
+    audio.onended = finish;
+    audio.onerror = finish;
+    audio.src = url;
+
+    try {
+      await audio.play();
+      return true;
+    } catch {
+      finish();
+      return false;
+    }
+  }
+}
+
+export type CapturedVoiceClip = {
+  pcm16Base64: string;
+  sampleRate: typeof TARGET_SAMPLE_RATE;
+  durationMs: number;
+  hadSpeech: boolean;
+  reason: 'manual' | 'silence' | 'timeout';
+};
+
+export type VoiceRecorderOptions = {
+  silenceStopMs?: number;
+  noSpeechTimeoutMs?: number;
+  maxClipMs?: number;
+  onLevel?: (normalizedLevel: number) => void;
+  onComplete: (clip: CapturedVoiceClip) => void;
+  onCancel?: () => void;
+  onError?: (message: string) => void;
+};
+
+type ActiveRecording = {
+  stream: MediaStream;
+  audioCtx: AudioContext;
+  sourceNode: MediaStreamAudioSourceNode;
+  processorNode: ScriptProcessorNode;
+  silentGain: GainNode;
+  chunks: Int16Array[];
+  totalSamples: number;
+  startedAt: number;
+  speechStartedAt: number | null;
+  speechConfirmed: boolean;
+  lastSpeechAt: number;
+  checkTimer: ReturnType<typeof setInterval>;
+  stopped: boolean;
+  options: VoiceRecorderOptions;
+};
+
+/**
+ * WebAudio API ile 16 kHz mono PCM16 kayıt alır, canlı ses düzeyi bildirir
+ * ve konuşma sonrası 1.4 sn sessizlikte otomatik durur.
+ */
+export class HeySovraVoiceRecorder {
+  private active: ActiveRecording | null = null;
+
+  get isRecording(): boolean {
+    return this.active !== null && !this.active.stopped;
+  }
+
+  async start(options: VoiceRecorderOptions): Promise<boolean> {
+    this.cancel();
+
+    if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
+      options.onError?.('Bu ortamda mikrofon kaydı desteklenmiyor.');
+      return false;
+    }
+
+    const AudioCtx =
+      typeof window !== 'undefined'
+        ? window.AudioContext ||
+          (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext
+        : undefined;
+
+    if (!AudioCtx) {
+      options.onError?.('Ses motoru bu pencerede kullanılamıyor.');
+      return false;
+    }
+
+    let stream: MediaStream;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+        },
+      });
+    } catch (error) {
+      const name = error instanceof DOMException ? error.name : '';
+      if (name === 'NotAllowedError' || name === 'SecurityError') {
+        options.onError?.('Mikrofon izni verilmedi. Sistem ayarlarından Sovra için izin ver.');
+      } else if (name === 'NotFoundError') {
+        options.onError?.('Kullanılabilir bir mikrofon bulunamadı.');
+      } else {
+        options.onError?.('Mikrofon başlatılamadı.');
+      }
+      return false;
+    }
+
+    const audioCtx = new AudioCtx();
+    if (audioCtx.state === 'suspended') {
+      await Promise.race([
+        audioCtx.resume().catch(() => undefined),
+        new Promise<void>((resolve) => setTimeout(resolve, 1_000)),
+      ]);
+    }
+
+    const sourceNode = audioCtx.createMediaStreamSource(stream);
+    const processorNode = audioCtx.createScriptProcessor(4096, 1, 1);
+    const silentGain = audioCtx.createGain();
+    silentGain.gain.value = 0;
+
+    const now = Date.now();
+    const silenceStopMs = options.silenceStopMs ?? DEFAULT_SILENCE_STOP_MS;
+    const noSpeechTimeoutMs = options.noSpeechTimeoutMs ?? DEFAULT_NO_SPEECH_TIMEOUT_MS;
+    const maxClipMs = options.maxClipMs ?? DEFAULT_MAX_CLIP_MS;
+
+    const recording: ActiveRecording = {
+      stream,
+      audioCtx,
+      sourceNode,
+      processorNode,
+      silentGain,
+      chunks: [],
+      totalSamples: 0,
+      startedAt: now,
+      speechStartedAt: null,
+      speechConfirmed: false,
+      lastSpeechAt: now,
+      stopped: false,
+      options,
+      checkTimer: setInterval(() => {
+        if (recording.stopped) return;
+        const current = Date.now();
+        const elapsed = current - recording.startedAt;
+        if (elapsed >= maxClipMs) {
+          this.finalize(recording, 'timeout');
+          return;
+        }
+        if (recording.speechConfirmed && current - recording.lastSpeechAt >= silenceStopMs) {
+          this.finalize(recording, 'silence');
+          return;
+        }
+        if (!recording.speechConfirmed && elapsed >= noSpeechTimeoutMs) {
+          this.finalize(recording, 'timeout');
+        }
+      }, 120),
+    };
+
+    processorNode.onaudioprocess = (event) => {
+      if (recording.stopped) return;
+      const channel = event.inputBuffer.getChannelData(0);
+      const rms = computeRms(channel);
+      const normalized = Math.min(1, rms * 5.2);
+      recording.options.onLevel?.(normalized);
+
+      const sampleNow = Date.now();
+      if (rms >= SPEECH_RMS_THRESHOLD) {
+        if (recording.speechStartedAt === null) {
+          recording.speechStartedAt = sampleNow;
+        } else if (sampleNow - recording.speechStartedAt >= MIN_SPEECH_HOLD_MS) {
+          recording.speechConfirmed = true;
+        }
+        recording.lastSpeechAt = sampleNow;
+      }
+
+      const pcm16 = downsampleToInt16Pcm(channel, audioCtx.sampleRate, TARGET_SAMPLE_RATE);
+      if (pcm16.length > 0) {
+        recording.chunks.push(pcm16);
+        recording.totalSamples += pcm16.length;
+      }
+    };
+
+    sourceNode.connect(processorNode);
+    processorNode.connect(silentGain);
+    silentGain.connect(audioCtx.destination);
+
+    this.active = recording;
+    return true;
+  }
+
+  stop(): void {
+    if (!this.active || this.active.stopped) return;
+    this.finalize(this.active, 'manual');
+  }
+
+  cancel(): void {
+    const current = this.active;
+    if (!current) return;
+    current.stopped = true;
+    this.cleanup(current);
+    current.options.onLevel?.(0);
+    current.options.onCancel?.();
+  }
+
+  private finalize(recording: ActiveRecording, reason: CapturedVoiceClip['reason']): void {
+    if (recording.stopped) return;
+    recording.stopped = true;
+    const durationMs = Date.now() - recording.startedAt;
+    const merged = concatInt16Chunks(recording.chunks, recording.totalSamples);
+    const hadSpeech = recording.speechConfirmed;
+    this.cleanup(recording);
+    recording.options.onLevel?.(0);
+
+    if (merged.length === 0 || durationMs < MIN_CLIP_DURATION_MS) {
+      recording.options.onCancel?.();
+      return;
+    }
+
+    recording.options.onComplete({
+      pcm16Base64: int16ToBase64(merged),
+      sampleRate: TARGET_SAMPLE_RATE,
+      durationMs,
+      hadSpeech,
+      reason,
+    });
+  }
+
+  private cleanup(recording: ActiveRecording): void {
+    clearInterval(recording.checkTimer);
+    try {
+      recording.processorNode.onaudioprocess = null;
+      recording.sourceNode.disconnect();
+      recording.processorNode.disconnect();
+      recording.silentGain.disconnect();
+    } catch {
+      // Düğümler zaten ayrılmış olabilir.
+    }
+    if (recording.audioCtx.state !== 'closed') {
+      void recording.audioCtx.close().catch(() => undefined);
+    }
+    recording.stream.getTracks().forEach((track) => track.stop());
+    if (this.active === recording) {
+      this.active = null;
+    }
+  }
+}

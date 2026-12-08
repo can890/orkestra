@@ -29,12 +29,10 @@ import { createRemoteAccessService } from '@main/host/remote-access/remote-acces
 import { encryptedAppSecretsStore } from '@main/host/secrets/encrypted-app-secrets-store';
 import { setTrayVisible } from '@main/host/tray';
 import { updateOperations } from '@main/host/updates/controller-operations';
-import { createVoiceOperations } from '@main/host/voice/voice-operations';
 import { applyNativeTheme } from '@main/host/window';
 import { log } from '@main/lib/logger';
 import { telemetryService } from '@main/lib/telemetry';
 import { getUserShellEnv } from '@main/lib/userEnv';
-import { appScope } from '../core/app-scope';
 import type { DatabaseBundle } from './phases/database';
 import type { ServicesBundle } from './phases/services';
 
@@ -103,6 +101,7 @@ export function createDesktopWireOptions(
       repositoryService: github.repositories,
     },
     gitCredentials: services.gitCredentials,
+    heySovra: services.heySovra,
     hostAvailability: runtimes.hostAvailability,
     hostOperations: {
       openExternal: ({ url }) => appOperations.openExternal(url),
@@ -192,7 +191,7 @@ export function createDesktopWireOptions(
       getColorEnv: getTerminalColorEnv,
     },
     updateOperations,
-    voiceOperations: createVoiceOperations(database.db, appScope),
+    voiceOperations: services.voiceOperations,
     workspaceIdentity: database.workspaceIdentity,
     workspacePlacement: services.workspacePlacement,
     workspaces: {

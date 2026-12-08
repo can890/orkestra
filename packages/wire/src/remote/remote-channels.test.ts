@@ -11,7 +11,12 @@ import {
   type RemoteChannelController,
   type RemoteSessionInfo,
 } from './node/server';
-import { REMOTE_CLOSE, REMOTE_NOTIFICATIONS_CHANNEL } from './protocol';
+import {
+  isRemoteChannelName,
+  REMOTE_CLOSE,
+  REMOTE_HEY_SOVRA_CHANNEL,
+  REMOTE_NOTIFICATIONS_CHANNEL,
+} from './protocol';
 
 // Yardımcı oturum kanalı: aynı cihazın arka plan bildirim servisi, ana oturumu düşürmeden
 // yalnızca dar bir yüzeye bağlanabilmeli.
@@ -25,23 +30,38 @@ const mainContract = defineContract({
 const channelContract = defineContract({
   ping: procedure({ input: z.void(), output: z.string() }),
 });
+const heySovraChannelContract = defineContract({
+  voicePing: procedure({ input: z.void(), output: z.string() }),
+});
 
-function harness(options: { withChannel?: boolean; channel?: RemoteChannelController } = {}) {
+function harness(
+  options: {
+    withChannel?: boolean;
+    channel?: RemoteChannelController;
+    withHeySovraChannel?: boolean;
+    heySovraChannel?: RemoteChannelController;
+  } = {}
+) {
   const opened: RemoteSessionInfo[] = [];
   const closed: RemoteSessionInfo[] = [];
+  const channelControllers: Record<string, RemoteChannelController> = {};
+  if (options.withChannel !== false) {
+    channelControllers[REMOTE_NOTIFICATIONS_CHANNEL] =
+      options.channel ??
+      createController(channelContract, {
+        ping: () => 'pong',
+      });
+  }
+  if (options.withHeySovraChannel !== false && options.withChannel !== false) {
+    channelControllers[REMOTE_HEY_SOVRA_CHANNEL] =
+      options.heySovraChannel ??
+      createController(heySovraChannelContract, {
+        voicePing: () => 'sovra-pong',
+      });
+  }
   const server = createRemoteServer({
     controller: createController(mainContract, { echo: ({ text }) => `echo:${text}` }),
-    ...(options.withChannel === false
-      ? {}
-      : {
-          channelControllers: {
-            [REMOTE_NOTIFICATIONS_CHANNEL]:
-              options.channel ??
-              createController(channelContract, {
-                ping: () => 'pong',
-              }),
-          },
-        }),
+    ...(Object.keys(channelControllers).length > 0 ? { channelControllers } : {}),
     lookupSecret: async (id) => (id === DEVICE_ID ? SECRET : null),
     hostInfo: () => ({ hostId: 'host-1', hostName: 'Mac', addresses: ['10.0.0.2'], port: 4000 }),
     onSessionOpen: (info) => opened.push(info),
@@ -190,6 +210,76 @@ describe('remote auxiliary channels', () => {
     await closed;
     await new Promise((resolve) => setTimeout(resolve, 20));
     expect(disposeCalls).toBe(0);
+  });
+
+  it('keeps main, notifications and heySovra sessions open simultaneously for the same device without 4409 drops', async () => {
+    expect(REMOTE_HEY_SOVRA_CHANNEL).toBe('heySovra');
+    expect(isRemoteChannelName(REMOTE_HEY_SOVRA_CHANNEL)).toBe(true);
+    expect(isRemoteChannelName(REMOTE_NOTIFICATIONS_CHANNEL)).toBe(true);
+
+    const h = harness();
+    const main = await h.dial();
+    const notifications = await h.dial(REMOTE_NOTIFICATIONS_CHANNEL);
+    const heySovra = await h.dial(REMOTE_HEY_SOVRA_CHANNEL);
+
+    let mainClosed = false;
+    let notificationsClosed = false;
+    let heySovraClosed = false;
+    main.onClosed(() => (mainClosed = true));
+    notifications.onClosed(() => (notificationsClosed = true));
+    heySovra.onClosed(() => (heySovraClosed = true));
+
+    expect(main.welcome.channel).toBeUndefined();
+    expect(notifications.welcome.channel).toBe(REMOTE_NOTIFICATIONS_CHANNEL);
+    expect(heySovra.welcome.channel).toBe(REMOTE_HEY_SOVRA_CHANNEL);
+
+    const mainConnection = connect(main);
+    const notificationsConnection = connect(notifications);
+    const heySovraConnection = connect(heySovra);
+
+    await expect(mainConnection.call('echo', { text: 'ok' })).resolves.toBe('echo:ok');
+    await expect(notificationsConnection.call('ping', undefined)).resolves.toBe('pong');
+    await expect(heySovraConnection.call('voicePing', undefined)).resolves.toBe('sovra-pong');
+
+    // Kanallar birbirinin yordamlarına erişemez.
+    await expect(heySovraConnection.call('ping', undefined)).rejects.toBeInstanceOf(WireError);
+    await expect(heySovraConnection.call('echo', { text: 'x' })).rejects.toBeInstanceOf(WireError);
+    await expect(notificationsConnection.call('voicePing', undefined)).rejects.toBeInstanceOf(
+      WireError
+    );
+
+    expect(mainClosed).toBe(false);
+    expect(notificationsClosed).toBe(false);
+    expect(heySovraClosed).toBe(false);
+    expect(h.server.connectedDeviceIds()).toEqual([DEVICE_ID]);
+    expect(h.opened.map((info) => info.channel)).toEqual([
+      undefined,
+      REMOTE_NOTIFICATIONS_CHANNEL,
+      REMOTE_HEY_SOVRA_CHANNEL,
+    ]);
+
+    // Aynı heySovra kanalından ikinci bağlantı yalnızca eski heySovra oturumunu 4409 ile değiştirir.
+    const prevHeySovraClosed = new Promise<{ code: number }>((resolve) =>
+      heySovra.onClosed(resolve)
+    );
+    const replacement = await h.dial(REMOTE_HEY_SOVRA_CHANNEL);
+    expect((await prevHeySovraClosed).code).toBe(REMOTE_CLOSE.REPLACED);
+    expect(replacement.welcome.channel).toBe(REMOTE_HEY_SOVRA_CHANNEL);
+    expect(mainClosed).toBe(false);
+    expect(notificationsClosed).toBe(false);
+
+    // Cihaz iptali üç oturumu da (ana + notifications + heySovra) 4403 ile kapatır.
+    const codes = Promise.all([
+      new Promise<number>((resolve) => main.onClosed((info) => resolve(info.code))),
+      new Promise<number>((resolve) => notifications.onClosed((info) => resolve(info.code))),
+      new Promise<number>((resolve) => replacement.onClosed((info) => resolve(info.code))),
+    ]);
+    expect(h.server.closeDevice(DEVICE_ID)).toBe(3);
+    expect(await codes).toEqual([
+      REMOTE_CLOSE.REVOKED,
+      REMOTE_CLOSE.REVOKED,
+      REMOTE_CLOSE.REVOKED,
+    ]);
   });
 
   it('closes the session when the channel factory throws', async () => {

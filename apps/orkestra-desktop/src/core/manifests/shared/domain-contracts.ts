@@ -15,6 +15,7 @@ import { devPerfContract, devPerfDomain } from '@core/features/dev-perf/api';
 import { editorContract, editorDomain } from '@core/features/editor/api';
 import { filesDomain, filesWireContract } from '@core/features/files/api';
 import { githubContract, githubDomain } from '@core/features/github/api';
+import { heySovraContract, heySovraDomain } from '@core/features/hey-sovra/api/contract';
 import { integrationsContract, integrationsDomain } from '@core/features/integrations/api';
 import { issuesContract, issuesDomain } from '@core/features/issues/api';
 import { legacyPortContract, legacyPortDomain } from '@core/features/legacy-port/api';
@@ -159,6 +160,7 @@ export const desktopDomainContracts = {
   [artifactSharesDomain]: artifactSharesContract,
   [desktopAppsDomain]: desktopAppsContract,
   [githubDomain]: githubContract,
+  [heySovraDomain]: heySovraContract,
   [integrationsDomain]: integrationsContract,
   [issuesDomain]: issuesContract,
   [sshDomain]: sshContract,

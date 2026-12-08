@@ -1,5 +1,6 @@
 import { WireError, type Controller, type WireFile } from '@orkestra/wire/rpc';
 import { z } from 'zod';
+import { heySovraSourceSchema } from '@core/features/hey-sovra/api/contract';
 import {
   MAX_LOOP_INTERVAL_MS,
   MAX_LOOP_MAX_RUNS,
@@ -514,6 +515,31 @@ function sanitizeRemoteVoicePreferencesResult(result: unknown): unknown {
   };
 }
 
+const heySovraSendMessageRemoteInput = z
+  .object({
+    text: z.string().min(1).max(4000),
+    source: heySovraSourceSchema.optional(),
+    includeAudio: z.boolean().optional(),
+    preferredProvider: z.string().min(1).max(64).optional(),
+  })
+  .strict();
+
+const heySovraProcessVoiceClipRemoteInput = z
+  .object({
+    pcm16Base64: z.string().min(16).max(2_400_000),
+    sampleRate: z.number().int().min(8000).max(48000).optional(),
+    mode: z.enum(['wake-check', 'command']),
+    source: heySovraSourceSchema,
+    includeAudio: z.boolean().optional(),
+  })
+  .strict();
+
+/** Uzak (mobil) oturum Hey Sovra ayarlarında yalnızca sesli yanıt okuma tercihini değiştirebilir. */
+const heySovraSetSettingsRemoteInput = z
+  .object({
+    autoSpeakReplies: z.boolean(),
+  })
+  .strict();
 function guardWith(schema: z.ZodType): Guard {
   return (input) => {
     const parsed = schema.safeParse(input);
@@ -618,6 +644,12 @@ export const REMOTE_ALLOWED_PROCEDURES: Readonly<Record<string, Guard | null>> =
   'voice.getRemoteStatus': guardWith(z.undefined()),
   'voice.synthesizeRemote': guardWith(voiceSynthesizeRemoteInput),
   'voice.setPreferences': guardWith(voiceRemotePreferencesInput),
+  // Hey Sovra sesli ve yazılı mini asistan (sıkı şema korumalı; uzak tarafta daemon/model ayarı yok)
+  'heySovra.getState': guardWith(z.undefined().optional()),
+  'heySovra.sendMessage': guardWith(heySovraSendMessageRemoteInput),
+  'heySovra.processVoiceClip': guardWith(heySovraProcessVoiceClipRemoteInput),
+  'heySovra.clearHistory': guardWith(z.undefined().optional()),
+  'heySovra.setSettings': guardWith(heySovraSetSettingsRemoteInput),
 };
 
 /**
@@ -639,6 +671,7 @@ export const REMOTE_ALLOWED_TOPICS: ReadonlySet<string> = new Set([
   'agents.auth.list',
   'notifications.feed.list',
   'notifications.delivery',
+  'heySovra.events',
 ]);
 
 /**
@@ -661,6 +694,17 @@ export const REMOTE_NOTIFICATIONS_PROCEDURES: ReadonlySet<string> = new Set([
   'agentActivity.getSnapshot',
 ]);
 export const REMOTE_NOTIFICATIONS_TOPICS: ReadonlySet<string> = new Set(['agentActivity.events']);
+
+/**
+ * Telefonun arka plan Hey Sovra uyandırma servisinin yardımcı kanalı (`heySovra`) yalnızca
+ * ses klibi işleme yordamını (`heySovra.processVoiceClip`) görür; canlı konu yoktur.
+ * `notifications` kanalından ayrı tutularak aynı cihazda iki arka plan servisinin birbirini
+ * `4409` ile düşürmesi engellenir.
+ */
+export const REMOTE_HEY_SOVRA_PROCEDURES: ReadonlySet<string> = new Set([
+  'heySovra.processVoiceClip',
+]);
+export const REMOTE_HEY_SOVRA_TOPICS: ReadonlySet<string> = new Set<string>();
 
 /**
  * Telefon kontrolü (`phoneControl`, bkz. `agents/architecture/phone-control.md`): YALNIZCA
@@ -721,6 +765,11 @@ const NOTIFICATIONS_POLICY: SurfacePolicy = {
   },
 };
 
+const HEY_SOVRA_POLICY: SurfacePolicy = {
+  procedureAllowed: (path) => REMOTE_HEY_SOVRA_PROCEDURES.has(path),
+  topicAllowed: (topic) => REMOTE_HEY_SOVRA_TOPICS.has(topicRefId(topic)),
+};
+
 /** `domain.rest` yollarını ilgili alan denetleyicisine yönlendirir (masaüstü gateway'iyle aynı kural). */
 function routeToDomain(path: string, controllers: Record<string, Controller>) {
   const [prefix, ...rest] = path.split('.');
@@ -750,6 +799,17 @@ export function createRemoteNotificationsSurfaceController(
   payloadGuard?: RemotePayloadGuardOptions
 ): Controller {
   return createAllowlistController(controllers, NOTIFICATIONS_POLICY, payloadGuard);
+}
+
+/**
+ * Arka plan Hey Sovra uyandırma kanalının denetleyicisi: yalnızca sıkı şema korumalı
+ * `heySovra.processVoiceClip` yordamını açar; canlı konu sunmaz.
+ */
+export function createRemoteHeySovraSurfaceController(
+  controllers: Record<string, Controller>,
+  payloadGuard?: RemotePayloadGuardOptions
+): Controller {
+  return createAllowlistController(controllers, HEY_SOVRA_POLICY, payloadGuard);
 }
 
 function wireImage(image: z.infer<typeof mobileImage>): WireFile {

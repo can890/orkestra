@@ -1,8 +1,11 @@
 import {
   extractDeepLinkFromArgv,
+  extractHeySovraDeepLinkFromArgv,
   parseDeepLink,
+  parseHeySovraDeepLink,
   type DeepLinkRoute,
   type DeepLinkTarget,
+  type HeySovraDeepLink,
 } from '@core/primitives/deep-links/api/deep-link';
 
 /** Pencere hazır olmadan gelen bağlantılar kaybolmasın; ama sınırsız da birikmesin. */
@@ -25,13 +28,27 @@ export type DeepLinkResolver = (route: DeepLinkRoute) => Promise<DeepLinkTarget>
 export class DeepLinkCoordinator {
   private pending: DeepLinkRoute[] = [];
   private pendingDesktopApps: string[] = [];
+  private pendingHeySovra: HeySovraDeepLink[] = [];
   private sink: DeepLinkSink | undefined;
   private desktopAppHandler: ((appId: string) => void) | undefined;
+  private heySovraHandler: ((link: HeySovraDeepLink) => void) | undefined;
 
   constructor(private readonly scheme: string) {}
 
   /** macOS `open-url` ya da herhangi bir ham bağlantı metni. Geçersizse sessizce yok sayılır. */
   handleUrl(raw: unknown): boolean {
+    const heySovra = parseHeySovraDeepLink(raw, this.scheme);
+    if (heySovra) {
+      if (this.heySovraHandler) {
+        this.heySovraHandler(heySovra);
+      } else {
+        this.pendingHeySovra.push(heySovra);
+        if (this.pendingHeySovra.length > MAX_PENDING) {
+          this.pendingHeySovra.splice(0, this.pendingHeySovra.length - MAX_PENDING);
+        }
+      }
+      return true;
+    }
     const route = parseDeepLink(raw, this.scheme);
     if (!route) return false;
     if (route.kind === 'desktop-app') {
@@ -63,8 +80,22 @@ export class DeepLinkCoordinator {
     }
   }
 
+  /** Hey Sovra servisi hazır olunca bağlanır; soğuk başlatmada gelen uyandırma isteklerini tetikler. */
+  attachHeySovraHandler(handler: (link: HeySovraDeepLink) => void): void {
+    this.heySovraHandler = handler;
+    const queued = this.pendingHeySovra;
+    this.pendingHeySovra = [];
+    for (const link of queued) {
+      handler(link);
+    }
+  }
+
   /** Windows/Linux ilk argv ve `second-instance`: yalnızca şema ile başlayan tek değer alınır. */
   handleArgv(argv: readonly unknown[]): boolean {
+    const heySovraRaw = extractHeySovraDeepLinkFromArgv(argv, this.scheme);
+    if (heySovraRaw !== undefined) {
+      return this.handleUrl(heySovraRaw);
+    }
     const raw = extractDeepLinkFromArgv(argv, this.scheme);
     return raw === undefined ? false : this.handleUrl(raw);
   }

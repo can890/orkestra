@@ -12,6 +12,7 @@ import { err, ok } from '@orkestra/shared';
 import { runWithTimeout } from '@orkestra/shared/scheduling';
 import { peek } from '@orkestra/wire/state';
 import { app, globalShortcut, net, powerMonitor, systemPreferences } from 'electron';
+import { and, desc, eq } from 'drizzle-orm';
 import { providerTokenRegistry } from '@core/features/account/api/node/provider-token-registry';
 import { AccountAuthServerClient } from '@core/features/account/node/services/account-auth-server-client';
 import { AccountOAuthClient } from '@core/features/account/node/services/account-oauth-client';
@@ -55,6 +56,22 @@ import { githubIdentityClient } from '@core/features/github/node/services/github
 import { LegacyGitHubTokenMigrationStore } from '@core/features/github/node/services/legacy-github-token-migration-store';
 import { clearOctokitCache } from '@core/features/github/node/services/octokit-cache';
 import { createGitHubRepositoryService } from '@core/features/github/node/services/repo-service';
+import {
+  DEFAULT_HEY_SOVRA_HOTKEY,
+} from '@core/features/hey-sovra/api/contract';
+import {
+  createDbHeySovraStore,
+  HeySovraService,
+} from '@core/features/hey-sovra/node/hey-sovra-service';
+import {
+  HydrogenRouter,
+  WarmHydrogenRunner,
+} from '@core/features/hey-sovra/node/hydrogen-router';
+import { MacWakeDaemonController } from '@core/features/hey-sovra/node/mac-wake-daemon';
+import {
+  conversationRegistryTable,
+  liveConversations,
+} from '@core/features/conversations/api/node/registry';
 import { createProjectIntegrationAccountResolver } from '@core/features/integrations/api/node/project-integration-account-resolver';
 import { integrationsEvents } from '@core/features/integrations/node/event-host';
 import { IntegrationAccountStore } from '@core/features/integrations/node/integration-account-store';
@@ -119,6 +136,7 @@ import type { TaskProviderOpts } from '@core/features/workspaces/api/node/worksp
 import { createWorkspaceDeletionSweepKind } from '@core/features/workspaces/node/sweep/workspace-deletion-sweep';
 import { WorkspaceRegistryBackfillService } from '@core/features/workspaces/node/sync/workspace-registry-backfill';
 import { WorkspaceRegistrySyncService } from '@core/features/workspaces/node/sync/workspace-registry-sync-service';
+import { DEEP_LINK_SCHEME } from '@core/primitives/app-identity/api/app-identity';
 import { isGitHubAccountSummary } from '@core/primitives/github/api';
 import { startPeriodicSweep } from '@core/primitives/periodic-sweep/node/periodic-sweep';
 import { DEFAULT_AGENT_GIT_CREDENTIALS } from '@core/primitives/project-settings/api';
@@ -178,17 +196,23 @@ import { createDesktopWorkspaceRuntimeAcquirer } from '@main/gateway/workspace-r
 import { setBrowserCorsRelaxationSettings } from '@main/host/browser/browser-profile-session';
 import { browserWebContentsRegistry } from '@main/host/browser/browser-webcontents-registry';
 import { createChromeBridgeService } from '@main/host/chrome/chrome-bridge-operations';
-import { attachDesktopAppDeepLinkHandler } from '@main/host/deep-link/deep-link-main';
+import {
+  attachDesktopAppDeepLinkHandler,
+  attachHeySovraDeepLinkHandler,
+} from '@main/host/deep-link/deep-link-main';
 import { DesktopAppConnectorsBridge } from '@main/host/desktop-apps/desktop-app-connectors';
 import { ElectronDesktopAppsHost } from '@main/host/desktop-apps/desktop-app-host';
 import { HostAttachmentRegistry } from '@main/host/host-attachment-registry';
 import { createSystemNotificationSink } from '@main/host/notifications/system-notification-sink';
 import { encryptedAppSecretsStore } from '@main/host/secrets/encrypted-app-secrets-store';
 import { toPlaintextSecretStore } from '@main/host/secrets/plaintext-secret-store';
-import { setTrayVisible } from '@main/host/tray';
+import { setTrayHeySovraWakeHandler, setTrayVisible } from '@main/host/tray';
 import { installUpdateNotifications } from '@main/host/updates/update-notifications';
-import { isSecureStorageAvailable } from '@main/host/voice/voice-operations';
-import { applyNativeTheme, getMainWindow, isAppFocused } from '@main/host/window';
+import {
+  createVoiceRuntime,
+  isSecureStorageAvailable,
+} from '@main/host/voice/voice-operations';
+import { applyNativeTheme, getMainWindow, isAppFocused, showMainWindow } from '@main/host/window';
 import { log } from '@main/lib/logger';
 import { telemetryService } from '@main/lib/telemetry';
 import { getUserShellEnv } from '@main/lib/userEnv';
@@ -227,6 +251,11 @@ export type ServicesBundle = {
     repositories: ReturnType<typeof createGitHubRepositoryService>;
   };
   readonly gitCredentials: GitCredentialsService;
+  /** Hey Sovra sesli ve yazılı mini asistan servisi. */
+  readonly heySovra: HeySovraService;
+  /** macOS arka plan uyandırma LaunchAgent + yerel HTTP köprüsü. */
+  readonly macWakeDaemon: MacWakeDaemonController;
+  readonly voiceOperations: ReturnType<typeof createVoiceRuntime>['voiceOperations'];
   readonly issueProviders: ReturnType<typeof createIssueProviderRegistry>;
   readonly hostIsReachable: HostReachabilityProbe;
   readonly hostAttachments: HostAttachmentRegistry;
@@ -1123,6 +1152,90 @@ export async function bootServices(
     },
   });
   appScope.add(() => automationWebhooks.dispose());
+
+  // Paylaşımlı ses katmanı + Hey Sovra mini asistan + macOS arka plan uyandırma servisi.
+  const voiceRuntime = createVoiceRuntime(db, appScope);
+  const hydrogenRouter = new HydrogenRouter(
+    new WarmHydrogenRunner({ logger: log })
+  );
+  let heySovraRef: HeySovraService | null = null;
+  const macWakeDaemon = new MacWakeDaemonController({
+    userDataDir: app.getPath('userData'),
+    resourcesPath: process.resourcesPath,
+    appPath: app.getAppPath(),
+    deepLinkScheme: DEEP_LINK_SCHEME,
+    onWake: (payload) => {
+      void heySovraRef?.triggerWake({
+        source: payload.source,
+        commandText: payload.commandText,
+      });
+    },
+    logger: log,
+  });
+  const heySovra = new HeySovraService({
+    store: createDbHeySovraStore(db, log),
+    router: hydrogenRouter,
+    voice: {
+      streamingStt: voiceRuntime.streamingStt,
+      synthesize: (input) => voiceRuntime.voiceOperations.synthesize(input),
+    },
+    taskService,
+    listProjects: () => getProjects(db),
+    resolveDefaultProvider: async () => {
+      try {
+        const [latest] = await db
+          .select({ provider: conversationRegistryTable.provider })
+          .from(conversationRegistryTable)
+          .where(and(liveConversations(), eq(conversationRegistryTable.type, 'acp')))
+          .orderBy(desc(conversationRegistryTable.updatedAt))
+          .limit(1);
+        return latest?.provider?.trim() || 'antigravity';
+      } catch {
+        return 'antigravity';
+      }
+    },
+    daemon: macWakeDaemon,
+    showMainWindow,
+    hotkey: DEFAULT_HEY_SOVRA_HOTKEY,
+    logger: log,
+  });
+  heySovraRef = heySovra;
+
+  attachHeySovraDeepLinkHandler((link) => {
+    void heySovra
+      .triggerWake({ source: link.source, commandText: link.commandText })
+      .catch((error) => {
+        log.warn('hey-sovra deep-link wake failed', { error: String(error) });
+      });
+  });
+  setTrayHeySovraWakeHandler(() => {
+    void heySovra.triggerWake({ source: 'tray' });
+  });
+
+  let heySovraShortcutRegistered = false;
+  if (app.isReady()) {
+    try {
+      heySovraShortcutRegistered = globalShortcut.register(DEFAULT_HEY_SOVRA_HOTKEY, () => {
+        void heySovra.triggerWake({ source: 'shortcut' });
+      });
+    } catch {
+      heySovraShortcutRegistered = false;
+    }
+    if (!heySovraShortcutRegistered) {
+      log.debug('Hey Sovra global kısayolu kaydedilemedi, sessizce devam ediliyor', {
+        hotkey: DEFAULT_HEY_SOVRA_HOTKEY,
+      });
+    }
+  }
+  appScope.add(async () => {
+    setTrayHeySovraWakeHandler(null);
+    if (heySovraShortcutRegistered && app.isReady()) {
+      globalShortcut.unregister(DEFAULT_HEY_SOVRA_HOTKEY);
+    }
+    heySovra.dispose();
+    await macWakeDaemon.dispose();
+  });
+
   return {
     account: accountService,
     agentTools,
@@ -1141,6 +1254,9 @@ export async function bootServices(
     conversationMcpServers: acpConversationMcpServers,
     github: githubServices,
     gitCredentials,
+    heySovra,
+    macWakeDaemon,
+    voiceOperations: voiceRuntime.voiceOperations,
     hostIsReachable,
     hostAttachments,
     issueProviders,

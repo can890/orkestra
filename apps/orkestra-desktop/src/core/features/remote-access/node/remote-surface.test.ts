@@ -7,12 +7,15 @@ import { agentActivityContract } from '@core/features/agent-activity/api/contrac
 import { phoneControlContract } from '@core/features/phone-control/api/contract';
 import { desktopDomainContracts } from '@core/manifests/shared/domain-contracts';
 import {
+  createRemoteHeySovraSurfaceController,
   createRemoteNotificationsSurfaceController,
   createRemoteSurfaceController,
   isRemoteProcedureAllowed,
   isRemoteTopicAllowed,
   REMOTE_ALLOWED_PROCEDURES,
   REMOTE_ALLOWED_TOPICS,
+  REMOTE_HEY_SOVRA_PROCEDURES,
+  REMOTE_HEY_SOVRA_TOPICS,
   REMOTE_NOTIFICATIONS_PROCEDURES,
   REMOTE_NOTIFICATIONS_TOPICS,
   REMOTE_ONLY_PROCEDURES,
@@ -132,6 +135,7 @@ const FORBIDDEN_DOMAINS = [
 const ALLOWED_DOMAINS = new Set([
   'agents',
   'conversations',
+  'heySovra',
   'mementos',
   'notifications',
   // Yalnızca salt okunur proje hafızası (`getState`, `read`); yazma/silme kapalıdır.
@@ -1082,6 +1086,114 @@ describe('remote surface allowlist', () => {
     }
   });
 
+  it('guards heySovra endpoints strictly across main, heySovra and notifications channels', async () => {
+    const controllers = {
+      ...allDomainSpies(),
+      agentActivity: spyController(),
+      phoneControl: spyController(),
+    };
+    const surface = createRemoteSurfaceController(controllers);
+    const notifSurface = createRemoteNotificationsSurfaceController(controllers);
+    const heySovraSurface = createRemoteHeySovraSurfaceController(controllers);
+
+    const validClip = {
+      pcm16Base64: 'A'.repeat(64),
+      sampleRate: 16000,
+      mode: 'wake-check' as const,
+      source: 'wake-mobile' as const,
+      includeAudio: true,
+    };
+
+    await expect(surface.call('heySovra.getState', undefined)).resolves.toBe('called');
+    await expect(surface.call('heySovra.clearHistory', undefined)).resolves.toBe('called');
+    await expect(
+      surface.call('heySovra.sendMessage', {
+        text: 'Selam Sovra',
+        source: 'mobile',
+        includeAudio: true,
+      })
+    ).resolves.toBe('called');
+    await expect(surface.call('heySovra.processVoiceClip', validClip)).resolves.toBe('called');
+    await expect(
+      surface.call('heySovra.setSettings', { autoSpeakReplies: false })
+    ).resolves.toBe('called');
+    expect(surface.resolveLive('heySovra.events')).not.toBeNull();
+
+    // triggerWake yalnızca yerel masaüstü içindir; uzak yüzeyde kapalıdır.
+    await expect(surface.call('heySovra.triggerWake', { source: 'desktop' })).rejects.toMatchObject(
+      { code: 'UNKNOWN_PROCEDURE' }
+    );
+
+    // Uzak taraftan arka plan daemon kurulumu, uyandırma ayarı veya model değişimi reddedilir.
+    for (const badSettings of [
+      { installBackgroundDaemon: true },
+      { autoSpeakReplies: true, installBackgroundDaemon: true },
+      { wakeWordEnabled: true },
+      { modelId: 'gemini-4-hydrogen-high' },
+      {},
+      null,
+    ]) {
+      await expect(surface.call('heySovra.setSettings', badSettings)).rejects.toMatchObject({
+        code: 'CONTRACT_MISMATCH',
+      });
+    }
+
+    // Aşırı büyük ses yükü, kısa/boş ses, geçersiz örnekleme hızı ve bilinmeyen alanlar hem ana
+    // yüzeyde hem de dar heySovra yardımcı kanalında sıkı şema korumasıyla reddedilir.
+    for (const badClip of [
+      { ...validClip, pcm16Base64: 'A'.repeat(2_400_001) },
+      { ...validClip, pcm16Base64: 'short' },
+      { ...validClip, sampleRate: 96000 },
+      { ...validClip, sampleRate: 4000 },
+      { ...validClip, mode: 'raw' },
+      { ...validClip, extra: true },
+      null,
+    ]) {
+      await expect(surface.call('heySovra.processVoiceClip', badClip)).rejects.toMatchObject({
+        code: 'CONTRACT_MISMATCH',
+      });
+      await expect(
+        heySovraSurface.call('heySovra.processVoiceClip', badClip)
+      ).rejects.toMatchObject({
+        code: 'CONTRACT_MISMATCH',
+      });
+    }
+
+    // Dar heySovra kanalı yalnızca heySovra.processVoiceClip kabul eder; diğer tüm prosedür ve konuları reddeder.
+    expect([...REMOTE_HEY_SOVRA_PROCEDURES]).toEqual(['heySovra.processVoiceClip']);
+    expect([...REMOTE_HEY_SOVRA_TOPICS]).toEqual([]);
+    await expect(heySovraSurface.call('heySovra.processVoiceClip', validClip)).resolves.toBe(
+      'called'
+    );
+    for (const path of [
+      ...Object.keys(REMOTE_ALLOWED_PROCEDURES).filter((p) => p !== 'heySovra.processVoiceClip'),
+      ...Object.keys(REMOTE_ONLY_PROCEDURES),
+      ...Object.keys(REMOTE_PHONE_CONTROL_PROCEDURES),
+    ]) {
+      await expect(heySovraSurface.call(path, {})).rejects.toMatchObject({
+        code: 'UNKNOWN_PROCEDURE',
+      });
+    }
+    for (const topic of [
+      ...REMOTE_ALLOWED_TOPICS,
+      ...REMOTE_ONLY_TOPICS,
+      ...REMOTE_PHONE_CONTROL_TOPICS,
+    ]) {
+      expect(heySovraSurface.resolveLive(topic), topic).toBeNull();
+      expect(heySovraSurface.acquireLive(topic), topic).toBeNull();
+    }
+
+    // Notifications kanalı saf ajan etkinliği + telefon kontrolüdür: heySovra.processVoiceClip dahil tüm heySovra uçları reddedilir.
+    await expect(notifSurface.call('heySovra.processVoiceClip', validClip)).rejects.toMatchObject({
+      code: 'UNKNOWN_PROCEDURE',
+    });
+    await expect(
+      notifSurface.call('heySovra.setSettings', { autoSpeakReplies: true })
+    ).rejects.toMatchObject({ code: 'UNKNOWN_PROCEDURE' });
+    await expect(
+      notifSurface.call('heySovra.sendMessage', { text: 'merhaba' })
+    ).rejects.toMatchObject({ code: 'UNKNOWN_PROCEDURE' });
+  });
   it('is documented: every allowlisted entry appears in the protocol document', () => {
     const here = dirname(fileURLToPath(import.meta.url));
     const doc = readFileSync(
@@ -1118,7 +1230,7 @@ describe('remote-only agent activity surface', () => {
     expect(isRemoteTopicAllowed('agentActivity.events')).toBe(true);
   });
 
-  it('gives the background notifications channel nothing but the activity feed', async () => {
+  it('gives the background notifications channel only the activity feed', async () => {
     const controllers = {
       ...allDomainSpies(),
       agentActivity: spyController(),

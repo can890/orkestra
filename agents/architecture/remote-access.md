@@ -108,12 +108,18 @@ Tüm baytlar **base64url** (RFC 4648 §5, dolgusuz) olarak JSON'da taşınır.
 sunucunun `welcome`'ı sunucuyu doğrular. Sunucu, `auth` doğrulanmadan önce hiçbir şifreli çerçeve
 göndermez ve hiçbir Wire mesajı işlemez.
 
-### 4.1.1 Yardımcı kanal (`channel`)
+### 4.1.1 Yardımcı kanallar (`channel`)
 
-`auth` çerçevesi isteğe bağlı `"channel":"<ad>"` taşıyabilir (`^[a-z][a-z0-9-]{0,31}$`). Şimdilik tek
-kanal vardır: **`notifications`** — telefonun arka plan bildirim servisi (§4.5). Kanal isteyen
-istemciyi sunucu `welcome` içinde aynı `"channel"` alanını yansıtarak kabul eder; sunmadığı kanal
-için `PROTOCOL` (`4400`) ile reddeder. Kanalı tanımayan **eski sunucu** alanı yok sayar ve
+`auth` çerçevesi isteğe bağlı `"channel":"<ad>"` taşıyabilir (`^[a-z][a-zA-Z0-9-]{0,31}$`). İki
+yardımcı kanal vardır:
+
+- **`notifications`** — telefonun arka plan bildirim ve telefon kontrolü servisi (§4.5).
+- **`heySovra`** — telefonun arka plan Hey Sovra uyandırma servisi (§4.6).
+
+Aynı cihaz, ana oturumunun yanında `notifications` ve `heySovra` kanallarını **eşzamanlı** açık
+tutabilir; bir kanaldaki yeni oturum yalnızca aynı kanalın eski oturumunu `4409` ile kapatır. Kanal
+isteyen istemciyi sunucu `welcome` içinde aynı `"channel"` alanını yansıtarak kabul eder; sunmadığı
+kanal için `PROTOCOL` (`4400`) ile reddeder. Kanalı tanımayan **eski sunucu** alanı yok sayar ve
 `welcome`'da yansıtmaz: istemci bunu görünce bağlantıyı **hemen kapatmalıdır** (aksi halde ana
 oturumun yerine geçmiş olur). Bozuk kanal adı `AUTH_FAILED` sayılır.
 
@@ -164,11 +170,11 @@ UTF-8 JSON, üç tür:
 Telefonun yerel (Java) ön plan servisi, ana uygulama kapalıyken de eşleşmiş her bilgisayara bu
 kanaldan bağlanır. Kanal oturumu yalnızca ajan etkinliği akışını (`remote-surface.ts`
 `REMOTE_NOTIFICATIONS_*`): `agentActivity.getSnapshot` ve `agentActivity.events`; ve telefon kontrolü
-bağlıysa `phoneControl.*` alanını (`REMOTE_PHONE_CONTROL_*`, aşağıda) görür; başka her yol
-`UNKNOWN_PROCEDURE`/`UNKNOWN_TOPIC`. Aynı eşleştirme sırrıyla açıldığı için ek bir yetki sınırı
-değildir; amaç sürekli açık bağlantının yüzeyini küçültmektir. Cihaz iptali (§8) ana ve kanal
-oturumlarının hepsini `4403` ile kapatır. Masaüstü cihaz listesi kanal bağlantısını ayrıca gösterir
-(`notificationsConnected`).
+bağlıysa `phoneControl.*` alanını (`REMOTE_PHONE_CONTROL_*`, aşağıda) görür; `heySovra.*` dahil
+başka her yol `UNKNOWN_PROCEDURE`/`UNKNOWN_TOPIC` ile reddedilir. Aynı eşleştirme sırrıyla açıldığı
+için ek bir yetki sınırı değildir; amaç sürekli açık bağlantının yüzeyini küçültmektir. Cihaz iptali
+(§8) ana ve tüm yardımcı kanal oturumlarını `4403` ile kapatır. Masaüstü cihaz listesi kanal
+bağlantısını ayrıca gösterir (`notificationsConnected`).
 
 Akış: istemci önce `attach` (`agentActivity.events`), sonra `call` (`agentActivity.getSnapshot`)
 gönderir; snapshot'taki `revision`'dan eski olayları yok sayar. Olaylar `update.delta.event`
@@ -193,6 +199,16 @@ masaüstü) bildirim oturumu düşürülmez. Girdiler izin listesinde sözleşme
 ihlal `CONTRACT_MISMATCH`. Ana oturum bu alanı hiç görmez. Masaüstü cihaz listesi durumu
 `phoneControl: {enabled, connected, accessibility} | null` olarak gösterir; `enabled` kalıcıdır ve
 cihaz iptal edilince silinir.
+
+### 4.6 Arka plan Hey Sovra uyandırma kanalı (`heySovra`)
+
+Telefonun arka plan Hey Sovra uyandırma servisi (`HeySovraWakeService`), bildirim servisiyle aynı
+cihazda çakışmadan (`4409` düşmesi olmadan) bağlanabilmek için ayrı `heySovra` yardımcı kanalını
+kullanır. Bu kanal (`remote-surface.ts` `REMOTE_HEY_SOVRA_*`) yalnızca sıkı şema korumalı
+`heySovra.processVoiceClip` yordamını açar; canlı konu sunmaz (`REMOTE_HEY_SOVRA_TOPICS` boştur).
+Diğer tüm `heySovra.*`, `agentActivity.*`, `phoneControl.*` ve ana yüzey uç noktaları
+`UNKNOWN_PROCEDURE`/`UNKNOWN_TOPIC` ile reddedilir. Cihaz iptali (§8) bu kanalın oturumunu da
+`4403` ile kapatır.
 
 ## 5. Wire konuşması
 
@@ -337,6 +353,11 @@ ve PTY, dosya okuma/yazma, ayar değiştirme, proje/görev oluşturma-silme, MCP
 | `voice.getRemoteStatus` | Temizlenmiş sesli okuma durumu (`effectiveTtsProvider`, `localTts` ses/mod listesi ve güvenli TTS tercihleri; API anahtarı, yerel dosya yolu ve STT/mikrofon alanı yok) |
 | `voice.synthesizeRemote` | `{text(1–2000), voiceId?, emotion?}`; masaüstü TTS motoruyla üretilen sesi base64 + `mimeType` olarak döner (ham ses ≤ 2.5 MiB) |
 | `voice.setPreferences` | `{localTtsVoice?, localTtsEmotion?, ttsPlaybackRate?(0.75–2.25), autoSpeakReplies?}`; yalnızca güvenli sesli okuma tercihlerini günceller (STT/sağlayıcı/yol alanları reddedilir) |
+| `heySovra.getState` | Hey Sovra mini asistan durumu ve geçmişi (ses baytları hariç) |
+| `heySovra.sendMessage` | `{text(1..4000), source?, includeAudio?, preferredProvider?}`; Hydrogen yönlendiricisine mesaj gönderir ve gerekirse hedef projede görev açar |
+| `heySovra.processVoiceClip` | `{pcm16Base64(16..2400000), sampleRate?(8000..48000), mode:"wake-check"\|"command", source, includeAudio?}`; yerel Türkçe STT ile uyandırma/komut çözer ve opsiyonel sesli yanıt döner. Arka plan `heySovra` yardımcı kanalında da sıkı şema korumasıyla açık (`notifications` kanalında kapalı) |
+| `heySovra.clearHistory` | Hey Sovra mini sohbet geçmişini temizler |
+| `heySovra.setSettings` | `{autoSpeakReplies}`; uzak oturumda yalnızca sesli okuma tercihini değiştirir (arka plan servisi veya model ayarına izin verilmez) |
 | `agentActivity.getSnapshot` | Ajan etkinliği snapshot'ı (yalnızca uzak yüzeyde; §4.5). Arka plan `notifications` kanalında da açık |
 | `phoneControl.hello` | **Yalnızca `notifications` kanalında**, oturum başına (§4.5, `phone-control.md` §3.2): `{enabled, accessibility, device?:{model, android, width, height, scale}}` → `{accepted}` |
 | `phoneControl.respond` | **Yalnızca `notifications` kanalında**, oturum başına (§4.5, `phone-control.md` §3.3): `{id, ok:true, text?, image?}` ya da `{id, ok:false, error}`; `text` ≤ 64 KiB, `error` ≤ 2 KiB, `image.data` ≤ 4 MiB base64. Bilinmeyen `id` → `{accepted:false}` |
@@ -361,6 +382,7 @@ ve PTY, dosya okuma/yazma, ayar değiştirme, proje/görev oluşturma-silme, MCP
 | `agents.auth.list` | `{host}` | Bağlı sağlayıcı hesapları ve oturum durumu (token yok) |
 | `notifications.feed.list` | yok | Bildirim akışı |
 | `notifications.delivery` | yok | Bildirim teslim olayları |
+| `heySovra.events` | yok | Hey Sovra durum, uyandırma, yanıt ve görev başlatma canlı olay akışı |
 | `agentActivity.events` | yok | Ajan etkinliği olayları (yalnızca uzak yüzeyde; §4.5). Arka plan `notifications` kanalında da açık |
 | `phoneControl.commands` | yok | **Yalnızca `notifications` kanalında**, oturum başına: masaüstü → telefon komutları `{type:"command", id, tool, args, issuedAt}` (§4.5, `phone-control.md` §3.1) |
 

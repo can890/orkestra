@@ -1,5 +1,6 @@
 import { Toaster } from '@orkestra/ui/react/primitives';
 import { BrowserWebviewLayer } from '@core/features/browser/browser/browser-webview-layer';
+import { HeySovraDock } from '@core/features/hey-sovra-ui/browser/hey-sovra-dock';
 import { HistorySwipeNavigation } from '@core/features/workbench/browser/history-swipe-navigation';
 import { QuitHoldOverlay } from '@core/features/workbench/browser/quit-hold-overlay';
 import { LeftSidebar } from '@core/features/workbench/browser/sidebar/left-sidebar';
@@ -37,6 +38,7 @@ export function Workspace() {
       <HistorySwipeNavigation />
       <QuitHoldOverlay />
       <Toaster />
+      <HeySovraDock />
     </WindowScope>
   );
 }

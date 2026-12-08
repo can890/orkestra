@@ -9,6 +9,7 @@ import {
   isRemoteDeviceId,
   isValidRemoteAddress,
   randomBytes,
+  REMOTE_HEY_SOVRA_CHANNEL,
   REMOTE_NOTIFICATIONS_CHANNEL,
   REMOTE_PROTOCOL_VERSION,
   REMOTE_SECRET_BYTES,
@@ -38,6 +39,7 @@ import {
 } from '../api/pairing-payload';
 import { candidateAddresses, type NetworkInterfaceMap } from './network-addresses';
 import {
+  createRemoteHeySovraSurfaceController,
   createRemoteNotificationsSurfaceController,
   createRemoteSurfaceController,
 } from './remote-surface';
@@ -198,6 +200,7 @@ export class RemoteAccessService {
   private disposed = false;
   private accountPairing: AccountPairingControl | undefined;
   private notificationsChannel: RemoteChannelController | undefined;
+  private heySovraChannel: RemoteChannelController | undefined;
   private agentActivity: AgentActivityPublisher | undefined;
   private phoneControl: PhoneControlAttachment | undefined;
   /** Arka plan bildirim kanalı açık cihazlar. */
@@ -245,6 +248,7 @@ export class RemoteAccessService {
       : controllers;
     this.surface = createRemoteSurfaceController(remoteControllers);
     this.notificationsChannel = this.createNotificationsChannel(remoteControllers);
+    this.heySovraChannel = createRemoteHeySovraSurfaceController(remoteControllers);
     await this.exclusive(async () => {
       const state = await this.load();
       this.agentActivity?.setPublishing(state.publishAgentActivity ?? true);
@@ -587,12 +591,16 @@ export class RemoteAccessService {
     const surface = this.surface;
     if (!surface) return failure('failed', 'Uygulama henüz hazır değil.');
     const state = await this.load();
-    const notificationsChannel = this.notificationsChannel;
+    const channelControllers: Record<string, RemoteChannelController> = {};
+    if (this.notificationsChannel) {
+      channelControllers[REMOTE_NOTIFICATIONS_CHANNEL] = this.notificationsChannel;
+    }
+    if (this.heySovraChannel) {
+      channelControllers[REMOTE_HEY_SOVRA_CHANNEL] = this.heySovraChannel;
+    }
     const server = createRemoteServer({
       controller: surface,
-      ...(notificationsChannel
-        ? { channelControllers: { [REMOTE_NOTIFICATIONS_CHANNEL]: notificationsChannel } }
-        : {}),
+      ...(Object.keys(channelControllers).length > 0 ? { channelControllers } : {}),
       lookupSecret: (deviceId) => this.lookupSecret(deviceId),
       hostInfo: () => ({
         hostId: state.hostId,

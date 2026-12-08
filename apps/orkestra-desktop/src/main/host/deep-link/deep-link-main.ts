@@ -1,6 +1,7 @@
 import { app } from 'electron';
 import { desktopHostEvents } from '@core/features/workbench/node';
 import { DEEP_LINK_SCHEME } from '@core/primitives/app-identity/api/app-identity';
+import type { HeySovraDeepLink } from '@core/primitives/deep-links/api/deep-link';
 import { log } from '@main/lib/logger';
 import { DeepLinkCoordinator } from './deep-link-coordinator';
 
@@ -48,4 +49,9 @@ export function attachDeepLinkWindow(focusWindow: () => void): void {
 /** Kurulu masaüstü uygulaması derin bağlantıları (`orkestra://desktop-app/<id>`) için ana süreç işleyicisi. */
 export function attachDesktopAppDeepLinkHandler(handler: (appId: string) => void): void {
   deepLinkCoordinator.attachDesktopAppHandler(handler);
+}
+
+/** Hey Sovra uyandırma derin bağlantıları (`orkestra://hey-sovra`, `sovra://hey-sovra`) için ana süreç işleyicisi. */
+export function attachHeySovraDeepLinkHandler(handler: (link: HeySovraDeepLink) => void): void {
+  deepLinkCoordinator.attachHeySovraHandler(handler);
 }
