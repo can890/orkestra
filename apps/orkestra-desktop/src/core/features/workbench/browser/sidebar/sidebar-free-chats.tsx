@@ -13,8 +13,18 @@ import {
   Settings2,
 } from 'lucide-react';
 import { observer } from 'mobx-react-lite';
-import { useState } from 'react';
-import { openCreatedTask } from '@core/features/board/api/browser/board-actions';
+import { useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
+import type { BoardDropTarget } from '@core/features/board/api/board-layout';
+import {
+  canDropNewTaskOnMainArea,
+  dropTaskOnMainArea,
+  openCreatedTask,
+} from '@core/features/board/api/browser/board-actions';
+import {
+  isPointOverMainDropZone,
+  resolveMainDropTarget,
+} from '@core/features/board/api/browser/board-drag-store';
 import { nextDefaultConversationTitle } from '@core/features/conversations/api/browser/conversation-title-utils';
 import { resolveQuickConversationAgent } from '@core/features/conversations/api/browser/quick-conversation';
 import { getMachinesStore } from '@core/features/machines/contributions/app-stores';
@@ -28,6 +38,7 @@ import { useNavigate } from '@core/primitives/navigation/browser/navigation-hook
 import { FREE_CHAT_PROJECT_ID } from '@core/primitives/projects/api';
 import type { ConnectionState, SshConfig } from '@core/primitives/ssh/api';
 import { toTaskDndId } from './sidebar-dnd-ids';
+import { sidebarDragStore } from './sidebar-drag-store';
 import { SidebarGroup, SidebarMenu, SidebarMenuButton } from './sidebar-primitives';
 import { PROJECT_INITIAL_VISIBLE_TASKS } from './sidebar-store';
 import { SidebarTaskItem } from './task-item';
@@ -37,6 +48,15 @@ type SshMachineOption = SshConfig & { id: string };
 type FreeChatStartTarget =
   | { type: 'local'; label: string }
   | { type: 'ssh'; connectionId: string; label: string };
+
+interface FreeChatDragChipState {
+  x: number;
+  y: number;
+  label: string;
+  isSsh: boolean;
+}
+
+const FREE_CHAT_DRAG_THRESHOLD_PX = 6;
 
 function getLocalMachineLabel(): string {
   if (typeof navigator !== 'undefined' && /mac/i.test(navigator.platform || navigator.userAgent)) {
@@ -85,6 +105,11 @@ export const SidebarNewChatButton = observer(function SidebarNewChatButton() {
   const [creating, setCreating] = useState(false);
   const [creatingLabel, setCreatingLabel] = useState<string | null>(null);
   const [pickerOpen, setPickerOpen] = useState(false);
+  const [dragChip, setDragChip] = useState<FreeChatDragChipState | null>(null);
+  const suppressClickRef = useRef(false);
+  const cleanupDragRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => () => cleanupDragRef.current?.(), []);
 
   const localLabel = getLocalMachineLabel();
   const sshMachines = readConfiguredSshMachines();
@@ -94,8 +119,12 @@ export const SidebarNewChatButton = observer(function SidebarNewChatButton() {
     return aConnected - bConnected;
   });
 
-  const handleStartFreeChat = async (target: FreeChatStartTarget) => {
+  const handleStartFreeChat = async (target: FreeChatStartTarget, dropTarget?: BoardDropTarget) => {
     if (creating) return;
+    if (dropTarget && !canDropNewTaskOnMainArea()) {
+      toast('Pano dolu (en fazla 6 sohbet)');
+      return;
+    }
     setPickerOpen(false);
     setCreating(true);
     setCreatingLabel(target.type === 'ssh' ? target.label : null);
@@ -157,7 +186,11 @@ export const SidebarNewChatButton = observer(function SidebarNewChatButton() {
           },
         },
       });
-      openCreatedTask({ projectId: project.id, taskId }, navigate);
+      if (dropTarget) {
+        dropTaskOnMainArea({ projectId: project.id, taskId }, dropTarget);
+      } else {
+        openCreatedTask({ projectId: project.id, taskId }, navigate);
+      }
       void createdPromise.catch((error: unknown) => {
         log.error('Serbest sohbet başlatılamadı', error);
         toast.error(
@@ -185,6 +218,93 @@ export const SidebarNewChatButton = observer(function SidebarNewChatButton() {
     }
   };
 
+  const startFreeChatDragToBoard = (
+    e: React.PointerEvent<HTMLButtonElement>,
+    target: FreeChatStartTarget
+  ) => {
+    e.stopPropagation();
+    if (e.button !== 0 || creating) return;
+
+    const startX = e.clientX;
+    const startY = e.clientY;
+    const dragLabel = `${target.label} · Yeni sohbet`;
+    let dragging = false;
+
+    const cleanup = () => {
+      window.removeEventListener('pointermove', onMove, true);
+      window.removeEventListener('pointerup', onEnd, true);
+      window.removeEventListener('pointercancel', onCancel, true);
+      cleanupDragRef.current = null;
+      setDragChip(null);
+      sidebarDragStore.reset();
+    };
+
+    const onMove = (moveEvent: PointerEvent) => {
+      const point = { x: moveEvent.clientX, y: moveEvent.clientY };
+      if (!dragging) {
+        if (Math.hypot(point.x - startX, point.y - startY) < FREE_CHAT_DRAG_THRESHOLD_PX) return;
+        dragging = true;
+        suppressClickRef.current = true;
+        setPickerOpen(false);
+        sidebarDragStore.start(true, isPointOverMainDropZone(point), dragLabel, null);
+      }
+      sidebarDragStore.updatePoint(point);
+      setDragChip({
+        x: point.x,
+        y: point.y,
+        label: dragLabel,
+        isSsh: target.type === 'ssh',
+      });
+    };
+
+    const onEnd = (endEvent: PointerEvent) => {
+      const point = { x: endEvent.clientX, y: endEvent.clientY };
+      const hit = dragging ? resolveMainDropTarget(point, null) : null;
+      cleanup();
+      if (hit) {
+        void handleStartFreeChat(target, {
+          side: hit.side,
+          ...(hit.targetTaskId ? { targetTaskId: hit.targetTaskId } : {}),
+        });
+      }
+      if (dragging) {
+        window.setTimeout(() => {
+          suppressClickRef.current = false;
+        }, 0);
+      }
+    };
+
+    const onCancel = () => {
+      cleanup();
+      suppressClickRef.current = false;
+    };
+
+    cleanupDragRef.current?.();
+    window.addEventListener('pointermove', onMove, true);
+    window.addEventListener('pointerup', onEnd, true);
+    window.addEventListener('pointercancel', onCancel, true);
+    cleanupDragRef.current = cleanup;
+  };
+
+  const dragChipPortal =
+    dragChip && typeof document !== 'undefined'
+      ? createPortal(
+          <div
+            data-testid="free-chat-drag-chip"
+            className="pointer-events-none fixed z-[9999] flex max-w-64 items-center gap-1.5 truncate rounded-md border border-border bg-background-tertiary-2 px-2.5 py-1 text-xs font-medium text-foreground shadow-lg"
+            style={{ left: dragChip.x + 12, top: dragChip.y + 8 }}
+          >
+            {dragChip.isSsh ? (
+              <Server className="size-3.5 shrink-0 text-foreground-muted" />
+            ) : (
+              <Laptop className="size-3.5 shrink-0 text-foreground-muted" />
+            )}
+            <span className="truncate">{dragChip.label}</span>
+          </div>,
+          document.body
+        )
+      : null;
+
   const buttonLabel = creating
     ? creatingLabel
       ? `${creatingLabel} hazırlanıyor…`
@@ -192,136 +312,160 @@ export const SidebarNewChatButton = observer(function SidebarNewChatButton() {
     : 'Yeni sohbet';
 
   if (sortedSshMachines.length === 0) {
+    const localTarget: FreeChatStartTarget = { type: 'local', label: localLabel };
     return (
-      <SidebarGroup className="mb-0 flex shrink-0 flex-col pt-1">
-        <div className="px-3 pb-1">
-          <SidebarMenuButton
-            type="button"
-            onClick={() => void handleStartFreeChat({ type: 'local', label: localLabel })}
-            disabled={creating}
-            aria-label="Yeni sohbet"
-            className="w-full justify-start gap-2 font-medium text-foreground"
-          >
-            {creating ? (
-              <Loader2 className="h-4 w-4 shrink-0 animate-spin" />
-            ) : (
-              <MessageSquarePlus className="h-4 w-4 shrink-0" />
-            )}
-            <span className="truncate">{buttonLabel}</span>
-          </SidebarMenuButton>
-        </div>
-      </SidebarGroup>
+      <>
+        <SidebarGroup className="mb-0 flex shrink-0 flex-col pt-1">
+          <div className="px-3 pb-1">
+            <SidebarMenuButton
+              type="button"
+              onPointerDown={(e) => startFreeChatDragToBoard(e, localTarget)}
+              onClick={() => {
+                if (suppressClickRef.current) return;
+                void handleStartFreeChat(localTarget);
+              }}
+              disabled={creating}
+              aria-label="Yeni sohbet"
+              className="w-full select-none justify-start gap-2 font-medium text-foreground"
+            >
+              {creating ? (
+                <Loader2 className="h-4 w-4 shrink-0 animate-spin" />
+              ) : (
+                <MessageSquarePlus className="h-4 w-4 shrink-0" />
+              )}
+              <span className="truncate">{buttonLabel}</span>
+            </SidebarMenuButton>
+          </div>
+        </SidebarGroup>
+        {dragChipPortal}
+      </>
     );
   }
 
   return (
-    <SidebarGroup className="mb-0 flex shrink-0 flex-col pt-1">
-      <div className="px-3 pb-1">
-        <Popover.Root open={pickerOpen} onOpenChange={setPickerOpen}>
-          <Popover.Trigger
-            render={
-              <SidebarMenuButton
-                type="button"
-                disabled={creating}
-                aria-label="Yeni sohbet"
-                className="w-full justify-between gap-2 font-medium text-foreground"
-              >
-                <span className="flex min-w-0 items-center gap-2">
-                  {creating ? (
-                    <Loader2 className="h-4 w-4 shrink-0 animate-spin" />
-                  ) : (
-                    <MessageSquarePlus className="h-4 w-4 shrink-0" />
-                  )}
-                  <span className="truncate">{buttonLabel}</span>
-                </span>
-                <ChevronDown className="h-3.5 w-3.5 shrink-0 text-foreground-passive opacity-70" />
-              </SidebarMenuButton>
-            }
-          />
-          <Popover.Content align="start" sideOffset={4} className="w-64 p-1.5">
-            <div className="px-2.5 pt-1 pb-1.5 text-[11px] font-medium text-foreground-passive">
-              Nerede çalışacaksın?
-            </div>
-            <div className="flex flex-col gap-0.5">
-              <button
-                type="button"
-                autoFocus
-                onClick={() => void handleStartFreeChat({ type: 'local', label: localLabel })}
-                className="flex w-full cursor-pointer items-center gap-2.5 rounded-lg px-2.5 py-2 text-left transition-colors hover:bg-white/[0.06] focus-visible:bg-white/[0.06] focus-visible:outline-none"
-              >
-                <span className="flex size-7 shrink-0 items-center justify-center rounded-md bg-white/[0.06] text-foreground">
-                  <Laptop className="size-3.5" />
-                </span>
-                <span className="flex min-w-0 flex-1 flex-col">
-                  <span className="truncate text-[13px] font-medium text-foreground">
-                    {localLabel}
+    <>
+      <SidebarGroup className="mb-0 flex shrink-0 flex-col pt-1">
+        <div className="px-3 pb-1">
+          <Popover.Root open={pickerOpen} onOpenChange={setPickerOpen}>
+            <Popover.Trigger
+              render={
+                <SidebarMenuButton
+                  type="button"
+                  disabled={creating}
+                  aria-label="Yeni sohbet"
+                  className="w-full justify-between gap-2 font-medium text-foreground"
+                >
+                  <span className="flex min-w-0 items-center gap-2">
+                    {creating ? (
+                      <Loader2 className="h-4 w-4 shrink-0 animate-spin" />
+                    ) : (
+                      <MessageSquarePlus className="h-4 w-4 shrink-0" />
+                    )}
+                    <span className="truncate">{buttonLabel}</span>
                   </span>
-                  <span className="truncate text-[11px] text-foreground-muted">Bu bilgisayar</span>
-                </span>
-                <span className="flex shrink-0 items-center gap-1.5 text-[10.5px] text-foreground-muted">
-                  <span className="h-1.5 w-1.5 rounded-full bg-foreground-success" />
-                  <span>Hazır</span>
-                </span>
-              </button>
-
-              <div className="my-1 border-t border-white/[0.07]" />
-
-              {sortedSshMachines.map((machine) => {
-                const state = readSshMachineState(machine.id);
-                const displayName = machine.name.trim() || machine.host;
-                const subtitle = machine.username
-                  ? `${machine.username}@${machine.host}`
-                  : machine.host;
-                return (
-                  <button
-                    key={machine.id}
-                    type="button"
-                    onClick={() =>
-                      void handleStartFreeChat({
-                        type: 'ssh',
-                        connectionId: machine.id,
-                        label: displayName,
-                      })
-                    }
-                    className="flex w-full cursor-pointer items-center gap-2.5 rounded-lg px-2.5 py-2 text-left transition-colors hover:bg-white/[0.06] focus-visible:bg-white/[0.06] focus-visible:outline-none"
-                  >
-                    <span className="flex size-7 shrink-0 items-center justify-center rounded-md bg-white/[0.06] text-foreground">
-                      <Server className="size-3.5" />
+                  <ChevronDown className="h-3.5 w-3.5 shrink-0 text-foreground-passive opacity-70" />
+                </SidebarMenuButton>
+              }
+            />
+            <Popover.Content align="start" sideOffset={4} className="w-64 p-1.5">
+              <div className="px-2.5 pt-1 pb-1.5 text-[11px] font-medium text-foreground-passive">
+                Nerede çalışacaksın?
+              </div>
+              <div className="flex flex-col gap-0.5">
+                <button
+                  type="button"
+                  autoFocus
+                  onPointerDown={(e) =>
+                    startFreeChatDragToBoard(e, { type: 'local', label: localLabel })
+                  }
+                  onClick={() => {
+                    if (suppressClickRef.current) return;
+                    void handleStartFreeChat({ type: 'local', label: localLabel });
+                  }}
+                  title="Tıkla veya Panoya sürükle"
+                  className="flex w-full cursor-pointer select-none items-center gap-2.5 rounded-lg px-2.5 py-2 text-left transition-colors hover:bg-white/[0.06] focus-visible:bg-white/[0.06] focus-visible:outline-none"
+                >
+                  <span className="flex size-7 shrink-0 items-center justify-center rounded-md bg-white/[0.06] text-foreground">
+                    <Laptop className="size-3.5" />
+                  </span>
+                  <span className="flex min-w-0 flex-1 flex-col">
+                    <span className="truncate text-[13px] font-medium text-foreground">
+                      {localLabel}
                     </span>
-                    <span className="flex min-w-0 flex-1 flex-col">
-                      <span className="truncate text-[13px] font-medium text-foreground">
-                        {displayName}
+                    <span className="truncate text-[11px] text-foreground-muted">
+                      Bu bilgisayar
+                    </span>
+                  </span>
+                  <span className="flex shrink-0 items-center gap-1.5 text-[10.5px] text-foreground-muted">
+                    <span className="h-1.5 w-1.5 rounded-full bg-foreground-success" />
+                    <span>Hazır</span>
+                  </span>
+                </button>
+
+                <div className="my-1 border-t border-white/[0.07]" />
+
+                {sortedSshMachines.map((machine) => {
+                  const state = readSshMachineState(machine.id);
+                  const displayName = machine.name.trim() || machine.host;
+                  const subtitle = machine.username
+                    ? `${machine.username}@${machine.host}`
+                    : machine.host;
+                  const sshTarget: FreeChatStartTarget = {
+                    type: 'ssh',
+                    connectionId: machine.id,
+                    label: displayName,
+                  };
+                  return (
+                    <button
+                      key={machine.id}
+                      type="button"
+                      onPointerDown={(e) => startFreeChatDragToBoard(e, sshTarget)}
+                      onClick={() => {
+                        if (suppressClickRef.current) return;
+                        void handleStartFreeChat(sshTarget);
+                      }}
+                      title="Tıkla veya Panoya sürükle"
+                      className="flex w-full cursor-pointer select-none items-center gap-2.5 rounded-lg px-2.5 py-2 text-left transition-colors hover:bg-white/[0.06] focus-visible:bg-white/[0.06] focus-visible:outline-none"
+                    >
+                      <span className="flex size-7 shrink-0 items-center justify-center rounded-md bg-white/[0.06] text-foreground">
+                        <Server className="size-3.5" />
                       </span>
-                      <span className="truncate font-mono text-[10.5px] text-foreground-muted">
-                        {subtitle}
+                      <span className="flex min-w-0 flex-1 flex-col">
+                        <span className="truncate text-[13px] font-medium text-foreground">
+                          {displayName}
+                        </span>
+                        <span className="truncate font-mono text-[10.5px] text-foreground-muted">
+                          {subtitle}
+                        </span>
                       </span>
-                    </span>
-                    <span className="flex shrink-0 items-center gap-1.5 text-[10.5px] text-foreground-muted">
-                      <ConnectionStatusDot state={state} />
-                      <span>{sshStatusLabel(state)}</span>
-                    </span>
-                  </button>
-                );
-              })}
-            </div>
+                      <span className="flex shrink-0 items-center gap-1.5 text-[10.5px] text-foreground-muted">
+                        <ConnectionStatusDot state={state} />
+                        <span>{sshStatusLabel(state)}</span>
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
 
-            <div className="mt-1 border-t border-white/[0.07] pt-1">
-              <button
-                type="button"
-                onClick={() => {
-                  setPickerOpen(false);
-                  navigate(settingsViewDef({ tab: 'connections' }));
-                }}
-                className="flex w-full cursor-pointer items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-[11.5px] text-foreground-muted transition-colors hover:bg-white/[0.05] hover:text-foreground"
-              >
-                <Settings2 className="size-3.5 shrink-0" />
-                <span className="truncate">SSH makinelerini yönet</span>
-              </button>
-            </div>
-          </Popover.Content>
-        </Popover.Root>
-      </div>
-    </SidebarGroup>
+              <div className="mt-1 border-t border-white/[0.07] pt-1">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPickerOpen(false);
+                    navigate(settingsViewDef({ tab: 'connections' }));
+                  }}
+                  className="flex w-full cursor-pointer items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-[11.5px] text-foreground-muted transition-colors hover:bg-white/[0.05] hover:text-foreground"
+                >
+                  <Settings2 className="size-3.5 shrink-0" />
+                  <span className="truncate">SSH makinelerini yönet</span>
+                </button>
+              </div>
+            </Popover.Content>
+          </Popover.Root>
+        </div>
+      </SidebarGroup>
+      {dragChipPortal}
+    </>
   );
 });
 

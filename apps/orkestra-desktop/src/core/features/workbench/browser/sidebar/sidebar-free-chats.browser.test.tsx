@@ -20,6 +20,8 @@ const mocks = vi.hoisted(() => ({
   resolveQuickConversationAgent: vi.fn(),
   createTask: vi.fn(),
   openCreatedTask: vi.fn(),
+  dropTaskOnMainArea: vi.fn(),
+  canDropNewTaskOnMainArea: vi.fn(() => true),
   navigate: vi.fn(),
 }));
 
@@ -66,6 +68,8 @@ vi.mock('./task-item', () => ({
 
 vi.mock('@core/features/board/api/browser/board-actions', () => ({
   openCreatedTask: mocks.openCreatedTask,
+  dropTaskOnMainArea: mocks.dropTaskOnMainArea,
+  canDropNewTaskOnMainArea: mocks.canDropNewTaskOnMainArea,
 }));
 
 vi.mock('@core/primitives/navigation/browser/navigation-hooks', () => ({
@@ -98,6 +102,7 @@ describe('SidebarNewChatButton machine picker', () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    mocks.canDropNewTaskOnMainArea.mockReturnValue(true);
     mocks.connections = [];
     mocks.connectionStates.clear();
     mocks.resolveQuickConversationAgent.mockResolvedValue({
@@ -240,5 +245,239 @@ describe('SidebarNewChatButton machine picker', () => {
       expect.objectContaining({ projectId: FREE_CHAT_PROJECT_ID }),
       mocks.navigate
     );
+  });
+
+  it('opens a new SSH chat on the board when dragging Huawei onto the right side of the main area', async () => {
+    mocks.connections = [
+      {
+        id: 'huawei-1',
+        name: 'Huawei',
+        host: '100.64.0.10',
+        port: 22,
+        username: 'selim',
+        authType: 'key',
+      },
+    ];
+    mocks.connectionStates.set('huawei-1', 'connected');
+
+    const dropZone = document.createElement('div');
+    dropZone.setAttribute('data-sidebar-main-drop-zone', '');
+    dropZone.style.position = 'fixed';
+    dropZone.style.left = '300px';
+    dropZone.style.top = '0px';
+    dropZone.style.width = '600px';
+    dropZone.style.height = '400px';
+    document.body.appendChild(dropZone);
+
+    try {
+      await renderNewChatButton(root);
+
+      await userEvent.click(page.getByRole('button', { name: 'Yeni sohbet' }));
+      await expect.element(page.getByText('Huawei')).toBeVisible();
+
+      const huaweiBtn = Array.from(document.querySelectorAll<HTMLButtonElement>('button')).find(
+        (b) => b.textContent?.includes('Huawei')
+      )!;
+      expect(huaweiBtn).toBeTruthy();
+      const rect = huaweiBtn.getBoundingClientRect();
+
+      await act(async () => {
+        huaweiBtn.dispatchEvent(
+          new PointerEvent('pointerdown', {
+            bubbles: true,
+            button: 0,
+            clientX: rect.left + rect.width / 2,
+            clientY: rect.top + rect.height / 2,
+          })
+        );
+      });
+
+      await act(async () => {
+        window.dispatchEvent(
+          new PointerEvent('pointermove', {
+            bubbles: true,
+            clientX: 820,
+            clientY: 200,
+          })
+        );
+      });
+
+      const chip = document.querySelector('[data-testid="free-chat-drag-chip"]');
+      expect(chip?.textContent).toContain('Huawei · Yeni sohbet');
+
+      await act(async () => {
+        window.dispatchEvent(
+          new PointerEvent('pointerup', {
+            bubbles: true,
+            clientX: 820,
+            clientY: 200,
+          })
+        );
+      });
+
+      await vi.waitFor(() => {
+        expect(mocks.dropTaskOnMainArea).toHaveBeenCalledTimes(1);
+      });
+      expect(document.querySelector('[data-testid="free-chat-drag-chip"]')).toBeNull();
+      expect(mocks.ensureFreeChatProject).toHaveBeenCalledWith({
+        type: 'ssh',
+        connectionId: 'huawei-1',
+      });
+      expect(mocks.resolveQuickConversationAgent).toHaveBeenCalledWith('huawei-1');
+      expect(mocks.dropTaskOnMainArea).toHaveBeenCalledWith(
+        expect.objectContaining({
+          projectId: freeChatProjectIdForHost({ type: 'ssh', connectionId: 'huawei-1' }),
+        }),
+        { side: 'right' }
+      );
+      expect(mocks.openCreatedTask).not.toHaveBeenCalled();
+    } finally {
+      dropZone.remove();
+    }
+  });
+
+  it('opens a new local chat on a specific board tile when dragging Mac onto its bottom half', async () => {
+    mocks.connections = [
+      {
+        id: 'huawei-1',
+        name: 'Huawei',
+        host: '100.64.0.10',
+        port: 22,
+        username: 'selim',
+        authType: 'key',
+      },
+    ];
+    mocks.connectionStates.set('huawei-1', 'connected');
+
+    const dropZone = document.createElement('div');
+    dropZone.setAttribute('data-sidebar-main-drop-zone', '');
+    dropZone.style.position = 'fixed';
+    dropZone.style.left = '300px';
+    dropZone.style.top = '0px';
+    dropZone.style.width = '600px';
+    dropZone.style.height = '400px';
+    const tile = document.createElement('div');
+    tile.setAttribute('data-testid', 'board-tile');
+    tile.setAttribute('data-task-id', 'existing-tile-1');
+    tile.style.position = 'absolute';
+    tile.style.left = '0px';
+    tile.style.top = '0px';
+    tile.style.width = '300px';
+    tile.style.height = '400px';
+    dropZone.appendChild(tile);
+    document.body.appendChild(dropZone);
+
+    try {
+      await renderNewChatButton(root);
+
+      await userEvent.click(page.getByRole('button', { name: 'Yeni sohbet' }));
+      await expect.element(page.getByText('Bu bilgisayar')).toBeVisible();
+
+      const localBtn = Array.from(document.querySelectorAll<HTMLButtonElement>('button')).find(
+        (b) => b.textContent?.includes('Bu bilgisayar')
+      )!;
+      const rect = localBtn.getBoundingClientRect();
+
+      await act(async () => {
+        localBtn.dispatchEvent(
+          new PointerEvent('pointerdown', {
+            bubbles: true,
+            button: 0,
+            clientX: rect.left + rect.width / 2,
+            clientY: rect.top + rect.height / 2,
+          })
+        );
+      });
+
+      await act(async () => {
+        window.dispatchEvent(
+          new PointerEvent('pointermove', {
+            bubbles: true,
+            clientX: 450,
+            clientY: 360,
+          })
+        );
+      });
+
+      await act(async () => {
+        window.dispatchEvent(
+          new PointerEvent('pointerup', {
+            bubbles: true,
+            clientX: 450,
+            clientY: 360,
+          })
+        );
+      });
+
+      await vi.waitFor(() => {
+        expect(mocks.dropTaskOnMainArea).toHaveBeenCalledTimes(1);
+      });
+      expect(mocks.ensureFreeChatProject).toHaveBeenCalledWith({ type: 'local' });
+      expect(mocks.dropTaskOnMainArea).toHaveBeenCalledWith(
+        expect.objectContaining({ projectId: FREE_CHAT_PROJECT_ID }),
+        { side: 'bottom', targetTaskId: 'existing-tile-1' }
+      );
+      expect(mocks.openCreatedTask).not.toHaveBeenCalled();
+    } finally {
+      dropZone.remove();
+    }
+  });
+
+  it('cancels without creating a chat when dragging a machine option outside the drop zone', async () => {
+    mocks.connections = [
+      {
+        id: 'huawei-1',
+        name: 'Huawei',
+        host: '100.64.0.10',
+        port: 22,
+        username: 'selim',
+        authType: 'key',
+      },
+    ];
+    mocks.connectionStates.set('huawei-1', 'connected');
+
+    await renderNewChatButton(root);
+    await userEvent.click(page.getByRole('button', { name: 'Yeni sohbet' }));
+    await expect.element(page.getByText('Huawei')).toBeVisible();
+
+    const huaweiBtn = Array.from(document.querySelectorAll<HTMLButtonElement>('button')).find((b) =>
+      b.textContent?.includes('Huawei')
+    )!;
+    const rect = huaweiBtn.getBoundingClientRect();
+
+    await act(async () => {
+      huaweiBtn.dispatchEvent(
+        new PointerEvent('pointerdown', {
+          bubbles: true,
+          button: 0,
+          clientX: rect.left + rect.width / 2,
+          clientY: rect.top + rect.height / 2,
+        })
+      );
+    });
+
+    await act(async () => {
+      window.dispatchEvent(
+        new PointerEvent('pointermove', {
+          bubbles: true,
+          clientX: rect.left + 80,
+          clientY: rect.top + 10,
+        })
+      );
+    });
+
+    await act(async () => {
+      window.dispatchEvent(
+        new PointerEvent('pointerup', {
+          bubbles: true,
+          clientX: rect.left + 80,
+          clientY: rect.top + 10,
+        })
+      );
+    });
+
+    expect(mocks.ensureFreeChatProject).not.toHaveBeenCalled();
+    expect(mocks.dropTaskOnMainArea).not.toHaveBeenCalled();
+    expect(mocks.openCreatedTask).not.toHaveBeenCalled();
   });
 });
