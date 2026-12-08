@@ -2,13 +2,18 @@ import { defineContract, eventStream, procedure, type ContractClient } from '@or
 import { z } from 'zod';
 import { domainClient } from '@core/primitives/wire/browser/connection';
 import type {
+  HeySovraContextCaptureOutput,
   HeySovraEvent,
   HeySovraProcessVoiceClipInput,
   HeySovraProcessVoiceClipOutput,
+  HeySovraResolveAgentPermissionInput,
+  HeySovraResolveConfirmationInput,
   HeySovraSendMessageInput,
   HeySovraSendMessageOutput,
   HeySovraSetSettingsInput,
   HeySovraState,
+  HeySovraTranscribePartialInput,
+  HeySovraTranscribePartialOutput,
   HeySovraTriggerWakeInput,
 } from './types';
 
@@ -38,6 +43,10 @@ export const heySovraUiContract = defineContract({
     input: z.custom<HeySovraProcessVoiceClipInput>(),
     output: z.custom<HeySovraProcessVoiceClipOutput>(),
   }),
+  transcribePartial: procedure({
+    input: z.custom<HeySovraTranscribePartialInput>(),
+    output: z.custom<HeySovraTranscribePartialOutput>(),
+  }),
   clearHistory: procedure({
     input: channelInputSchema,
     output: z.custom<HeySovraState>(),
@@ -57,6 +66,18 @@ export const heySovraUiContract = defineContract({
     input: channelInputSchema,
     output: z.custom<HeySovraState>(),
   }),
+  clearError: procedure({
+    input: channelInputSchema,
+    output: z.custom<HeySovraState>(),
+  }),
+  suppressDaemon: procedure({
+    input: z.object({
+      ms: z.number().int().min(500).max(60_000),
+    }),
+    output: z.object({
+      suppressedUntilMs: z.number().int().nonnegative(),
+    }),
+  }),
   setSettings: procedure({
     input: z.custom<HeySovraSetSettingsInput>(),
     output: z.custom<HeySovraState>(),
@@ -64,6 +85,22 @@ export const heySovraUiContract = defineContract({
   triggerWake: procedure({
     input: z.custom<HeySovraTriggerWakeInput>(),
     output: z.custom<HeySovraState>(),
+  }),
+  resolveConfirmation: procedure({
+    input: z.custom<HeySovraResolveConfirmationInput>(),
+    output: z.custom<HeySovraState>(),
+  }),
+  resolveAgentPermission: procedure({
+    input: z.custom<HeySovraResolveAgentPermissionInput>(),
+    output: z.custom<HeySovraState>(),
+  }),
+  captureScreenContext: procedure({
+    input: z.undefined().optional(),
+    output: z.custom<HeySovraContextCaptureOutput>(),
+  }),
+  readClipboardContext: procedure({
+    input: z.undefined().optional(),
+    output: z.custom<HeySovraContextCaptureOutput>(),
   }),
   events: eventStream({
     key: z.void(),

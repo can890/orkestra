@@ -42,6 +42,8 @@ export type RemotePayloadGuardOptions = {
   cacheDir?: string;
   /** `loadHistory` yanıtı için hedef bayt üst sınırı. */
   maxHistoryBytes?: number;
+  /** Akıllı saat (`heySovraWatch`) kanalı için tüm kanallardaki biten görev anonslarına izin verir. */
+  allowAllAnnouncements?: boolean;
 };
 
 const AGENTS_TOPIC = 'conversations.acp.session.agents';
@@ -229,13 +231,24 @@ export function wrapLiveSourceForRemote(
   if (isHeySovraEvents) {
     // Mobil uzak oturumlara yalnızca `mobile` kanalındaki Hey Sovra olayları iletilir;
     // masaüstü uyandırma/sohbet/ses olayları telefonla asla karışmaz.
+    // Akıllı saat (`allowAllAnnouncements`) kanalında ise masaüstünde başlatılıp biten görevlerin
+    // tamamlanma anonsları (`announcement: true`) da saate iletilir.
+    const allowAllAnnouncements = options.allowAllAnnouncements === true;
     return {
       snapshot: () => source.snapshot(),
       subscribe(cb, subscribeOptions) {
         return source.subscribe((update: LiveUpdate) => {
-          const delta = update.delta as { event?: { channel?: unknown } } | undefined;
+          const delta = update.delta as
+            | { event?: { channel?: unknown; announcement?: unknown } }
+            | undefined;
           const channel = delta?.event?.channel;
-          if (typeof channel === 'string' && channel !== 'mobile') {
+          const isAnnouncement = delta?.event?.announcement === true;
+          // Fail-closed: yalnız açıkça `mobile` olarak etiketlenen olaylar (veya saat kanalında
+          // açıkça `announcement: true` işaretli geçerli kanallı görev anonsları) uzak istemciye geçer.
+          if (
+            channel !== 'mobile' &&
+            !(allowAllAnnouncements && isAnnouncement && typeof channel === 'string')
+          ) {
             return;
           }
           cb(update);

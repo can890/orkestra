@@ -11,7 +11,9 @@ import app.orkestra.mobile.agentnotify.RemoteCrypto;
 import java.nio.charset.StandardCharsets;
 import java.security.KeyStore;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
+import java.util.UUID;
 import javax.crypto.Cipher;
 import javax.crypto.KeyGenerator;
 import javax.crypto.SecretKey;
@@ -36,6 +38,10 @@ public final class HeySovraPrefs {
     private static final String PREFS_NAME = "orkestra_hey_sovra";
     private static final String KEY_ENABLED = "enabled";
     private static final String KEY_SPEAK_WHEN_LOCKED = "speak_when_locked";
+    private static final String KEY_HEADSET_TRIGGER_ENABLED = "headset_trigger_enabled";
+    private static final String KEY_LOCAL_WAKE_ONLY_ENABLED = "local_wake_only_enabled";
+    private static final String KEY_PENDING_ATLAS_NOTES = "pending_offline_atlas_notes";
+    public static final int MAX_PENDING_ATLAS_NOTES = 20;
     private static final String KEY_LAST_STATUS = "last_status";
     private static final String KEY_LAST_TRANSCRIPT = "last_transcript";
     private static final String KEY_LAST_REPLY = "last_reply";
@@ -43,6 +49,7 @@ public final class HeySovraPrefs {
     private static final String KEY_LAST_CONVERSATION_ID = "last_conversation_id";
     private static final String KEY_LAST_HOST_ID = "last_host_id";
     private static final String KEY_LAST_CONNECTED_HOST_ID = "last_connected_host_id";
+    private static final String KEY_PREFERRED_HOST_ID = "preferred_host_id";
     private static final String KEY_LAST_GOOD_ADDR_PREFIX = "last_good_addr_";
     private static final String KEY_HOSTS = "hosts_enc";
     private static final String KEYSTORE_ALIAS = "orkestra_hey_sovra_hosts";
@@ -71,6 +78,137 @@ public final class HeySovraPrefs {
 
     public void setSpeakWhenLocked(boolean speakWhenLocked) {
         prefs.edit().putBoolean(KEY_SPEAK_WHEN_LOCKED, speakWhenLocked).apply();
+    }
+
+    /** Çevrimdışıyken kuyruğa alınan gizli olmayan Atlas notu kaydı. */
+    public static final class OfflineAtlasNote {
+        public final String id;
+        public final String text;
+        public final long createdAt;
+
+        public OfflineAtlasNote(String id, String text, long createdAt) {
+            this.id = id == null ? "" : id.trim();
+            this.text = text == null ? "" : text.trim();
+            this.createdAt = createdAt;
+        }
+    }
+
+    public boolean isHeadsetTriggerEnabled() {
+        return prefs.getBoolean(KEY_HEADSET_TRIGGER_ENABLED, false);
+    }
+
+    public void setHeadsetTriggerEnabled(boolean enabled) {
+        prefs.edit().putBoolean(KEY_HEADSET_TRIGGER_ENABLED, enabled).apply();
+    }
+
+    public boolean isLocalWakeOnlyEnabled() {
+        return prefs.getBoolean(KEY_LOCAL_WAKE_ONLY_ENABLED, false);
+    }
+
+    public void setLocalWakeOnlyEnabled(boolean enabled) {
+        prefs.edit().putBoolean(KEY_LOCAL_WAKE_ONLY_ENABLED, enabled).apply();
+    }
+
+    public List<OfflineAtlasNote> loadPendingOfflineAtlasNotes() {
+        return parsePendingAtlasNotesJson(prefs.getString(KEY_PENDING_ATLAS_NOTES, ""));
+    }
+
+    public int getPendingOfflineNoteCount() {
+        return loadPendingOfflineAtlasNotes().size();
+    }
+
+    public synchronized boolean enqueueOfflineAtlasNote(String noteText) {
+        String clean = noteText == null ? "" : noteText.trim();
+        if (clean.isEmpty()) return false;
+        List<OfflineAtlasNote> current = new ArrayList<>(loadPendingOfflineAtlasNotes());
+        List<OfflineAtlasNote> updated = appendPendingAtlasNote(
+                current, clean, System.currentTimeMillis(), MAX_PENDING_ATLAS_NOTES);
+        prefs.edit().putString(KEY_PENDING_ATLAS_NOTES, serializePendingAtlasNotesJson(updated)).apply();
+        return true;
+    }
+
+    public synchronized void removePendingOfflineAtlasNote(String noteId) {
+        if (noteId == null || noteId.trim().isEmpty()) return;
+        String cleanId = noteId.trim();
+        List<OfflineAtlasNote> current = loadPendingOfflineAtlasNotes();
+        if (current.isEmpty()) return;
+        List<OfflineAtlasNote> remaining = new ArrayList<>(current.size());
+        for (OfflineAtlasNote item : current) {
+            if (!cleanId.equals(item.id)) {
+                remaining.add(item);
+            }
+        }
+        if (remaining.isEmpty()) {
+            prefs.edit().remove(KEY_PENDING_ATLAS_NOTES).apply();
+        } else {
+            prefs.edit().putString(KEY_PENDING_ATLAS_NOTES, serializePendingAtlasNotesJson(remaining)).apply();
+        }
+    }
+
+    public synchronized void clearPendingOfflineAtlasNotes() {
+        prefs.edit().remove(KEY_PENDING_ATLAS_NOTES).apply();
+    }
+
+    /** Saf JVM yardımcı: kuyruğa yeni not ekler ve üst sınırı (20) koruyarak en eskiyi düşürür. */
+    static List<OfflineAtlasNote> appendPendingAtlasNote(
+            List<OfflineAtlasNote> existing, String noteText, long nowMs, int maxItems) {
+        String clean = noteText == null ? "" : noteText.trim();
+        List<OfflineAtlasNote> out = existing == null
+                ? new ArrayList<>()
+                : new ArrayList<>(existing);
+        if (clean.isEmpty()) {
+            return Collections.unmodifiableList(out);
+        }
+        if (clean.length() > 1_000) {
+            clean = clean.substring(0, 1_000);
+        }
+        String id = "atlas_" + nowMs + "_" + UUID.randomUUID().toString().substring(0, 6);
+        out.add(new OfflineAtlasNote(id, clean, nowMs));
+        int cap = Math.max(1, maxItems);
+        while (out.size() > cap) {
+            out.remove(0);
+        }
+        return Collections.unmodifiableList(out);
+    }
+
+    static String serializePendingAtlasNotesJson(List<OfflineAtlasNote> notes) {
+        JSONArray array = new JSONArray();
+        if (notes != null) {
+            for (OfflineAtlasNote note : notes) {
+                if (note == null || note.text.isEmpty()) continue;
+                try {
+                    array.put(new JSONObject()
+                            .put("id", note.id)
+                            .put("text", note.text)
+                            .put("createdAt", note.createdAt));
+                } catch (Exception ignored) {
+                }
+            }
+        }
+        return array.toString();
+    }
+
+    static List<OfflineAtlasNote> parsePendingAtlasNotesJson(String raw) {
+        if (raw == null || raw.trim().isEmpty()) {
+            return Collections.emptyList();
+        }
+        try {
+            JSONArray array = new JSONArray(raw);
+            List<OfflineAtlasNote> out = new ArrayList<>();
+            for (int i = 0; i < array.length() && out.size() < MAX_PENDING_ATLAS_NOTES; i++) {
+                JSONObject obj = array.optJSONObject(i);
+                if (obj == null) continue;
+                String id = obj.optString("id", "").trim();
+                String text = obj.optString("text", "").trim();
+                long createdAt = obj.optLong("createdAt", 0L);
+                if (text.isEmpty()) continue;
+                if (id.isEmpty()) id = "atlas_" + i;
+                out.add(new OfflineAtlasNote(id, text, createdAt));
+            }
+            return Collections.unmodifiableList(out);
+        } catch (Exception ignored) {
+            return Collections.emptyList();
+        }
     }
 
     public String getLastStatus() {
@@ -128,6 +266,19 @@ public final class HeySovraPrefs {
         prefs.edit().putString(KEY_LAST_CONNECTED_HOST_ID, hostId == null ? "" : hostId).apply();
     }
 
+    public String getPreferredHostId() {
+        return prefs.getString(KEY_PREFERRED_HOST_ID, "");
+    }
+
+    public void setPreferredHostId(String hostId) {
+        String clean = hostId == null ? "" : hostId.trim();
+        if (clean.isEmpty()) {
+            prefs.edit().remove(KEY_PREFERRED_HOST_ID).apply();
+        } else {
+            prefs.edit().putString(KEY_PREFERRED_HOST_ID, clean).apply();
+        }
+    }
+
     public String getLastGoodAddress(String hostId) {
         if (hostId == null || hostId.isEmpty()) return "";
         return prefs.getString(KEY_LAST_GOOD_ADDR_PREFIX + hostId, "");
@@ -169,7 +320,18 @@ public final class HeySovraPrefs {
 
     public boolean saveHosts(List<HostConfig> hosts) {
         if (hosts == null || hosts.isEmpty()) {
-            prefs.edit().remove(KEY_HOSTS).apply();
+            SharedPreferences.Editor editor = prefs.edit()
+                    .remove(KEY_HOSTS)
+                    .remove(KEY_PREFERRED_HOST_ID)
+                    .remove(KEY_LAST_CONNECTED_HOST_ID)
+                    .remove(KEY_LAST_HOST_ID)
+                    .remove(KEY_LAST_CONVERSATION_ID);
+            for (String key : prefs.getAll().keySet()) {
+                if (key != null && key.startsWith(KEY_LAST_GOOD_ADDR_PREFIX)) {
+                    editor.remove(key);
+                }
+            }
+            editor.commit();
             return true;
         }
         try {

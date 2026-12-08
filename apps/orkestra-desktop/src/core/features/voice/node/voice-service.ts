@@ -136,7 +136,7 @@ export type VoiceServiceDeps = {
   requestTimeoutMs?: number;
 };
 
-export type SynthesizedSpeech = { bytes: Uint8Array; mimeType: string };
+export type SynthesizedSpeech = { bytes: Uint8Array; mimeType: string; durationMs?: number };
 
 const DEFAULT_TIMEOUT_MS = 90_000;
 /** API anahtarlarında boşluk ve kontrol karakteri olamaz. */
@@ -621,7 +621,13 @@ export class VoiceService {
         signal,
       });
       if (!localRes.success) return localRes;
-      return ok({ bytes: localRes.data.bytes, mimeType: localRes.data.mimeType });
+      return ok({
+        bytes: localRes.data.bytes,
+        mimeType: localRes.data.mimeType,
+        ...(typeof localRes.data.durationMs === 'number'
+          ? { durationMs: localRes.data.durationMs }
+          : {}),
+      });
     }
 
     if (provider === 'elevenlabs' && elevenKey) {

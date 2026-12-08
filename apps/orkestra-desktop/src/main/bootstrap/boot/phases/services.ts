@@ -1,12 +1,13 @@
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { unlink, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { mkdir, unlink, writeFile } from 'node:fs/promises';
+import { hostname, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   hostRef,
+  hostRefFromParts,
   isLocalHostRef,
   LOCAL_HOST_REF,
   type HostRef,
@@ -15,7 +16,7 @@ import { integrationPluginRegistry } from '@orkestra/plugins/integrations';
 import { err, ok } from '@orkestra/shared';
 import { runWithTimeout } from '@orkestra/shared/scheduling';
 import { peek } from '@orkestra/wire/state';
-import { app, BrowserWindow, globalShortcut, net, powerMonitor, systemPreferences } from 'electron';
+import { app, BrowserWindow, clipboard, globalShortcut, net, powerMonitor, shell, systemPreferences } from 'electron';
 import { and, desc, eq } from 'drizzle-orm';
 import { providerTokenRegistry } from '@core/features/account/api/node/provider-token-registry';
 import { AccountAuthServerClient } from '@core/features/account/node/services/account-auth-server-client';
@@ -29,6 +30,7 @@ import { createProjectChatActions } from '@core/features/agent-extensions/node/p
 import { AtlasAgentTools } from '@core/features/atlas/node/atlas-agent-tools';
 import { createProject } from '@core/features/projects/node/operations/create-project';
 import { ensureDefaultRepositoriesRoot } from '@core/features/projects/node/operations/ensure-default-repositories-root';
+import { ensureFreeChatProject } from '@core/features/projects/node/operations/ensure-free-chat-project';
 import type { AtlasService } from '@core/features/atlas/node/atlas-service';
 import { createDesktopAtlasService } from '@core/features/atlas/node/desktop-atlas';
 import { AutomationsService } from '@core/features/automations/api/node/automations-service';
@@ -63,7 +65,10 @@ import { createGitHubRepositoryService } from '@core/features/github/node/servic
 import {
   DEFAULT_HEY_SOVRA_HOTKEY,
 } from '@core/features/hey-sovra/api/contract';
+import { attachEcosystemActions } from '@core/features/hey-sovra/node/command-hub';
+import { HeySovraDeviceActions } from '@core/features/hey-sovra/node/device-actions';
 import { listDesktopHeySovraDispatchAgents } from '@core/features/hey-sovra/node/dispatch-agents';
+import { HeySovraEcosystemActions } from '@core/features/hey-sovra/node/ecosystem-actions';
 import { createHeySovraAtlasPort } from '@core/features/hey-sovra/node/hey-sovra-atlas';
 import {
   createDbHeySovraStore,
@@ -74,6 +79,11 @@ import {
   WarmHydrogenRunner,
 } from '@core/features/hey-sovra/node/hydrogen-router';
 import { MacWakeDaemonController } from '@core/features/hey-sovra/node/mac-wake-daemon';
+import { createTekBeyinSyncStore } from '@core/features/hey-sovra/node/tek-beyin-sync';
+import {
+  buildStreamingHotwords,
+  HEY_SOVRA_SPOKEN_PROJECT_ALIASES,
+} from '@core/features/voice/api/custom-words';
 import {
   conversationRegistryTable,
   liveConversations,
@@ -130,6 +140,8 @@ import { installAutomationTelemetry } from '@core/features/telemetry/node/automa
 import { installTaskTelemetry } from '@core/features/telemetry/node/task-telemetry';
 import { createLocalCliTextGenerator } from '@core/features/text-generation/node/local-cli-text-generator';
 import { TextGenerationService } from '@core/features/text-generation/node/text-generation-service';
+import { INDICATOR_USAGE_PROVIDERS } from '@core/features/usage-limits/api/usage-limits';
+import { usageLimitsServiceFor } from '@core/features/usage-limits/node/wire-controller';
 import { desktopHostEvents } from '@core/features/workbench/node/event-host';
 import {
   createWorkspaceLifecycleParticipants,
@@ -1178,6 +1190,7 @@ export async function bootServices(
     userDataDir: app.getPath('userData'),
     resourcesPath: process.resourcesPath,
     appPath: app.getAppPath(),
+    appVersion: app.getVersion(),
     deepLinkScheme: DEEP_LINK_SCHEME,
     onWake: (payload) => {
       void heySovraRef?.triggerWake({
@@ -1189,16 +1202,316 @@ export async function bootServices(
     },
     logger: log,
   });
+  const heySovraDeviceActions = new HeySovraDeviceActions({
+    openExternalUrl: (url) => shell.openExternal(url),
+    clipboard: {
+      readText: () => clipboard.readText(),
+      readImagePngBase64: () => {
+        const image = clipboard.readImage();
+        if (image.isEmpty()) return null;
+        return image.toPNG().toString('base64');
+      },
+    },
+    chromeBridge,
+    phoneControl,
+    fetchFn: (input, init) =>
+      net.fetch(typeof input === 'string' ? input : input.toString(), init),
+    logger: log,
+  });
+  const heySovraAtlasPort = createHeySovraAtlasPort(atlas, { logger: log });
+  const heySovraEcosystemActions = new HeySovraEcosystemActions({
+    atlas: heySovraAtlasPort,
+    isAtlasAccessEnabled: async () =>
+      heySovraRef ? (await heySovraRef.getState({ channel: 'desktop' })).atlasAccessEnabled : true,
+    fetchFn: (input, init) =>
+      net.fetch(typeof input === 'string' ? input : input.toString(), init),
+    logger: log,
+  });
+  attachEcosystemActions(heySovraDeviceActions, heySovraEcosystemActions);
+  const usageLimitsService = usageLimitsServiceFor({
+    runtimes,
+    providerSettings: providerOverrideSettings,
+  });
+  const localHostDisplayName = process.platform === 'darwin' ? 'Mac' : hostname();
+  const isHeadless = process.env.SOVRA_HEADLESS === '1';
+  const listHeySovraProjects = async () => {
+    const [projects, machines] = await Promise.all([
+      getProjects(db),
+      infrastructure.ssh.machines.getMachines().catch(() => []),
+    ]);
+    const machineNameById = new Map<string, string>();
+    for (const machine of machines) {
+      const display = machine.name?.trim() || machine.host?.trim();
+      if (display) {
+        machineNameById.set(machine.id, display);
+      }
+    }
+    return projects.map((project) =>
+      project.type === 'ssh'
+        ? {
+            id: project.id,
+            name: project.name,
+            path: project.path,
+            baseRef: project.baseRef,
+            repositoryWorkspaceId: project.repositoryWorkspaceId,
+            machineType: 'ssh' as const,
+            sshConnectionId: project.connectionId || null,
+            hostName: machineNameById.get(project.connectionId) ?? 'Huawei',
+          }
+        : {
+            id: project.id,
+            name: project.name,
+            path: project.path,
+            baseRef: project.baseRef,
+            repositoryWorkspaceId: project.repositoryWorkspaceId,
+            machineType: 'local' as const,
+            sshConnectionId: null,
+            hostName: localHostDisplayName,
+          }
+    );
+  };
   const heySovra = new HeySovraService({
     store: createDbHeySovraStore(db, log),
     router: hydrogenRouter,
     voice: {
       streamingStt: voiceRuntime.streamingStt,
+      getCustomWords: () =>
+        voiceRuntime.voiceOperations.getPreferences().then((p) => p.customWords ?? []),
       synthesize: (input) => voiceRuntime.voiceOperations.synthesize(input),
     },
     taskService,
-    listProjects: () => getProjects(db),
-    atlas: createHeySovraAtlasPort(atlas, { logger: log }),
+    listProjects: listHeySovraProjects,
+    createLocalProject: async ({ name }) => {
+      const displayName = name.trim();
+      if (!displayName) {
+        return { ok: false, error: 'Proje adı boş olamaz.' };
+      }
+      const toLocalRecord = (project: {
+        id: string;
+        name: string;
+        path: string;
+        baseRef: string | null;
+        repositoryWorkspaceId: string | null;
+      }) => ({
+        id: project.id,
+        name: project.name,
+        path: project.path,
+        baseRef: project.baseRef,
+        repositoryWorkspaceId: project.repositoryWorkspaceId,
+        machineType: 'local' as const,
+        sshConnectionId: null,
+        hostName: localHostDisplayName,
+      });
+      try {
+        const ensuredRoot = await ensureDefaultRepositoriesRoot(
+          { placement: workspacePlacement, runtimes },
+          LOCAL_HOST_REF
+        );
+        if (!ensuredRoot.success) {
+          return { ok: false, error: ensuredRoot.error.message };
+        }
+        const dest = await workspacePlacement.resolveRepositoryDestination(
+          LOCAL_HOST_REF,
+          displayName
+        );
+        if (!dest.success) {
+          return { ok: false, error: dest.error.message };
+        }
+        const targetPath = dest.data;
+        const existing = await getProjectByPath(db, LOCAL_HOST_REF, targetPath);
+        if (existing) {
+          return { ok: true, project: toLocalRecord(existing), created: false };
+        }
+        await mkdir(targetPath, { recursive: true });
+        const created = await createProject(
+          { db, runtimes },
+          {
+            type: 'local',
+            name: displayName,
+            path: targetPath,
+            initGitRepository: true,
+          }
+        );
+        if (!created.success) {
+          const fallback = await getProjectByPath(db, LOCAL_HOST_REF, targetPath);
+          if (fallback) {
+            return { ok: true, project: toLocalRecord(fallback), created: false };
+          }
+          const msg =
+            'message' in created.error && typeof created.error.message === 'string'
+              ? created.error.message
+              : created.error.type;
+          return { ok: false, error: msg };
+        }
+        return { ok: true, project: toLocalRecord(created.data), created: true };
+      } catch (error) {
+        return {
+          ok: false,
+          error: error instanceof Error ? error.message : String(error),
+        };
+      }
+    },
+    listRecentConversations: async () => {
+      try {
+        const rows = await db
+          .select({
+            id: conversationRegistryTable.id,
+            projectId: conversationRegistryTable.projectId,
+            taskId: conversationRegistryTable.taskId,
+            title: conversationRegistryTable.title,
+            provider: conversationRegistryTable.provider,
+            agentStatus: conversationRegistryTable.agentStatus,
+            updatedAt: conversationRegistryTable.updatedAt,
+          })
+          .from(conversationRegistryTable)
+          .where(and(liveConversations(), eq(conversationRegistryTable.type, 'acp')))
+          .orderBy(desc(conversationRegistryTable.updatedAt))
+          .limit(8);
+        if (rows.length === 0) return [];
+        const allProjects = await getProjects(db).catch(() => []);
+        const projectById = new Map(allProjects.map((p) => [p.id, p.name]));
+        const out: Array<{
+          conversationId: string;
+          projectId: string;
+          projectName: string;
+          taskId: string;
+          taskTitle: string;
+          provider: string;
+          isBackgroundWorker: boolean;
+          updatedAt?: number;
+          status: 'running' | 'completed' | 'error';
+        }> = [];
+        for (const row of rows) {
+          if (!row.projectId || !row.taskId) continue;
+          if (isBackgroundWorkerConversationTitle(row.title)) continue;
+          const [taskRow] = await db
+            .select({ name: tasksTable.name })
+            .from(tasksTable)
+            .where(eq(tasksTable.id, row.taskId))
+            .limit(1);
+          const updatedAtMs = row.updatedAt ? Date.parse(row.updatedAt) : NaN;
+          const status: 'running' | 'completed' | 'error' =
+            row.agentStatus === 'working'
+              ? 'running'
+              : row.agentStatus === 'error'
+                ? 'error'
+                : 'completed';
+          out.push({
+            conversationId: row.id,
+            projectId: row.projectId,
+            projectName: projectById.get(row.projectId)?.trim() || 'Proje',
+            taskId: row.taskId,
+            taskTitle: taskRow?.name?.trim() || row.title?.trim() || 'Görev',
+            provider: row.provider?.trim() || 'antigravity',
+            isBackgroundWorker: false,
+            ...(Number.isFinite(updatedAtMs) ? { updatedAt: updatedAtMs } : {}),
+            status,
+          });
+        }
+        return out;
+      } catch {
+        return [];
+      }
+    },
+    ensureFreeChatProject: async () => {
+      const ensured = await ensureFreeChatProject({ db, runtimes });
+      if (!ensured.success) return null;
+      return {
+        id: ensured.data.id,
+        name: ensured.data.name,
+        path: ensured.data.path,
+        baseRef: ensured.data.baseRef,
+        repositoryWorkspaceId: ensured.data.repositoryWorkspaceId,
+        machineType: 'local' as const,
+        sshConnectionId: null,
+        hostName: localHostDisplayName,
+      };
+    },
+    deviceActions: heySovraDeviceActions,
+    commandHubPorts: {
+      createLocalProject: async ({ name, initGitRepository }) => {
+        const root = await ensureDefaultRepositoriesRoot(
+          { placement: workspacePlacement, runtimes },
+          LOCAL_HOST_REF
+        );
+        if (!root.success) {
+          return { ok: false, error: 'Varsayılan proje klasörü çözümlenemedi.' };
+        }
+        const safeFolder = name
+          .trim()
+          .replace(/[^\p{L}\p{N}._-]+/gu, '-')
+          .replace(/^-+|-+$/g, '')
+          .slice(0, 64);
+        if (!safeFolder) {
+          return { ok: false, error: 'Geçerli bir proje klasör adı üretilemedi.' };
+        }
+        const created = await createProject(
+          { db, runtimes },
+          {
+            type: 'local',
+            name: name.trim(),
+            path: join(root.data, safeFolder),
+            initGitRepository: initGitRepository !== false,
+          }
+        );
+        if (!created.success) {
+          const message =
+            'message' in created.error && typeof created.error.message === 'string'
+              ? created.error.message
+              : created.error.type;
+          return { ok: false, error: message };
+        }
+        return { ok: true, project: { id: created.data.id, name: created.data.name } };
+      },
+      createAutomation: async (input) => {
+        const created = await automationsService.create({
+          projectId: input.projectId,
+          name: input.name,
+          triggerConfig: { expr: input.cronExpr },
+          conversationConfig: {
+            prompt: input.prompt,
+            provider: input.provider ?? 'antigravity',
+            ...(input.model ? { model: input.model } : {}),
+            autoApprove: true,
+            type: 'acp',
+          },
+          taskConfig: {
+            version: '1',
+            taskConfig: { version: '1', name: input.name },
+            workspaceConfig: {
+              version: '2',
+              git: { kind: 'none' },
+              workspace: { kind: 'new-worktree' },
+            },
+          },
+          enabled: true,
+        });
+        if (!created.success) {
+          return { ok: false, error: created.error.message };
+        }
+        return { ok: true, automationId: created.data.id, name: created.data.name };
+      },
+      getUsageLimits: () =>
+        usageLimitsService.peek(LOCAL_HOST_REF, INDICATOR_USAGE_PROVIDERS, 3_000),
+    },
+    onReminderNotification: (reminder) => {
+      notificationService.publish({
+        kind: 'hey-sovra-reminder',
+        groupKey: `hey-sovra-reminder:${reminder.id}`,
+        title: 'Hey Sovra Hatırlatma',
+        body: reminder.text,
+        target: { kind: 'none' },
+        source: { kind: 'app' },
+        sound: 'needs_attention',
+        dedupeKey: `hey-sovra-reminder:${reminder.id}`,
+      });
+    },
+    atlas: heySovraAtlasPort,
+    tekBeyinSync: createTekBeyinSyncStore({
+      userDataDir: app.getPath('userData'),
+      logger: log,
+    }),
+    hostName: localHostDisplayName,
     listDispatchAgents: () => listDesktopHeySovraDispatchAgents(),
     resolveDefaultProvider: async () => {
       try {
@@ -1215,9 +1528,21 @@ export async function bootServices(
     },
     readConversationLatestReply: async (conversationId) => {
       try {
-        const local = await runtimes.client(LOCAL_HOST_REF);
-        if (local.success) {
-          const history = await local.data.acp.loadHistory({ conversationId, limit: 20 });
+        // SSH/Huawei sohbetlerinin canlı yanıtını kendi uzak hostundan oku; yerel sohbetlerde LOCAL_HOST_REF kullan.
+        const [convRow] = await db
+          .select({
+            location: conversationRegistryTable.location,
+            sshConnectionId: conversationRegistryTable.sshConnectionId,
+          })
+          .from(conversationRegistryTable)
+          .where(eq(conversationRegistryTable.id, conversationId))
+          .limit(1);
+        const targetHost = convRow
+          ? hostRefFromParts(convRow.location, convRow.sshConnectionId)
+          : LOCAL_HOST_REF;
+        const runtimeClient = await runtimes.client(targetHost);
+        if (runtimeClient.success) {
+          const history = await runtimeClient.data.acp.loadHistory({ conversationId, limit: 20 });
           if (history.success) {
             const fromLive = extractLatestAssistantTextFromTurns(history.data.turns);
             if (fromLive) return fromLive;
@@ -1272,7 +1597,10 @@ export async function bootServices(
         return null;
       }
     },
-    hasDesktopWindowOpen: () => BrowserWindow.getAllWindows().some((w) => !w.isDestroyed()),
+    hasDesktopWindowOpen: () =>
+      BrowserWindow.getAllWindows().some(
+        (w) => !w.isDestroyed() && w.isVisible() && !w.isMinimized()
+      ),
     playHostAudioFallback: async (audioBytes, mimeType) => {
       if (process.platform !== 'darwin' || audioBytes.byteLength === 0) return;
       const ext = mimeType.includes('mpeg') ? '.mp3' : '.wav';
@@ -1301,21 +1629,42 @@ export async function bootServices(
   const offHeySovraAgentEvents = agentStatusService.on('agent:event', (event) => {
     void heySovra.handleAgentEvent(event);
   });
-  appScope.add(() => offHeySovraAgentEvents());
+  const offHeySovraAgentStatus = agentStatusService.on('status:changed', (change) => {
+    heySovra.handleAgentStatusChange(change);
+  });
+  appScope.add(() => {
+    offHeySovraAgentEvents();
+    offHeySovraAgentStatus();
+  });
 
   // İlk sesli komutta soğuk başlangıç beklemesi olmaması için Hydrogen ACP + Pocket TTS ön ısıtması.
+  // Huawei/başsız (SOVRA_HEADLESS=1) modda açılış RAM tüketimini korumak için ön ısıtma ve overlay atlanır.
   if (process.env.CI !== 'true' && process.env.NODE_ENV !== 'test') {
     const prewarmTimer = setTimeout(() => {
-      prewarmHeySovraOverlayWindow();
-      hydrogenRouter.warmUp();
-      voiceRuntime.localTts.warmUp();
-      void getProjects(db)
-        .then((projects) =>
-          macWakeDaemon.updateBridgeMeta({
-            hotwords: ['Hey Sovra', 'Sovra', ...projects.map((p) => p.name)],
-          })
-        )
-        .catch(() => {});
+      if (!isHeadless) {
+        prewarmHeySovraOverlayWindow();
+        hydrogenRouter.warmUp();
+        voiceRuntime.localTts.warmUp();
+      }
+      if (process.platform === 'darwin') {
+        void Promise.all([
+          getProjects(db),
+          voiceRuntime.voiceOperations
+            .getPreferences()
+            .then((p) => p.customWords ?? [])
+            .catch(() => []),
+        ])
+          .then(([projects, customWords]) =>
+            macWakeDaemon.updateBridgeMeta({
+              hotwords: buildStreamingHotwords([
+                ...customWords,
+                ...HEY_SOVRA_SPOKEN_PROJECT_ALIASES,
+                ...projects.map((p) => p.name),
+              ]),
+            })
+          )
+          .catch(() => {});
+      }
     }, 2500);
     prewarmTimer.unref();
     appScope.add(() => clearTimeout(prewarmTimer));

@@ -64,6 +64,7 @@ export type HeySovraMessage = {
   dispatchedTask?: HeySovraDispatchedTask;
   audioBase64?: string;
   audioMimeType?: string;
+  turnId?: string;
 };
 
 export type HeySovraConversationSummary = {
@@ -73,6 +74,66 @@ export type HeySovraConversationSummary = {
   updatedAt: number;
   messageCount: number;
   lastMessagePreview: string;
+};
+
+export type HeySovraAttachmentKind = 'screenshot' | 'image' | 'clipboard';
+
+export type HeySovraAttachment = {
+  kind: HeySovraAttachmentKind;
+  mimeType: string;
+  dataBase64?: string;
+  text?: string;
+  label?: string;
+};
+
+export type HeySovraPendingConfirmation = {
+  id: string;
+  actionType: string;
+  summary: string;
+  createdAt: number;
+  expiresAt: number;
+};
+
+export type HeySovraPendingPermission = {
+  requestId: string;
+  conversationId: string;
+  projectName: string;
+  title: string;
+  detail?: string;
+  createdAt: number;
+};
+
+export type HeySovraClientActionType =
+  | 'open_app'
+  | 'dial_contact'
+  | 'set_alarm'
+  | 'set_timer'
+  | 'navigate'
+  | 'device_control'
+  | 'read_notifications';
+
+export type HeySovraClientAction = {
+  type: HeySovraClientActionType;
+  params: Record<string, string | number | boolean>;
+};
+
+export type HeySovraResolveConfirmationInput = {
+  id: string;
+  approved: boolean;
+  channel?: HeySovraChannel;
+};
+
+export type HeySovraResolveAgentPermissionInput = {
+  requestId: string;
+  conversationId: string;
+  approved: boolean;
+  channel?: HeySovraChannel;
+};
+
+export type HeySovraContextCaptureOutput = {
+  ok: boolean;
+  attachment?: HeySovraAttachment;
+  error?: string;
 };
 
 export type HeySovraState = {
@@ -98,18 +159,29 @@ export type HeySovraState = {
   dispatchPermissionMode: HeySovraDispatchPermissionMode | null;
   dispatchAgents: HeySovraDispatchAgentOption[];
   hotkey: string;
+  hostName?: string;
+  mediaDuckOnWake?: boolean;
+  autoRelistenOnClarify?: boolean;
+  streamingTtsEnabled?: boolean;
+  pendingConfirmation?: HeySovraPendingConfirmation | null;
+  pendingPermissions?: HeySovraPendingPermission[];
 };
 
 export type HeySovraSendMessageInput = {
   text: string;
   source: 'desktop';
   includeAudio?: boolean;
+  includeInlineAudio?: boolean;
+  attachments?: HeySovraAttachment[];
 };
 
 export type HeySovraSendMessageOutput = {
   message: HeySovraMessage;
   state: HeySovraState;
   sessionEnded?: boolean;
+  conversationEnded?: boolean;
+  autoRelisten?: boolean;
+  clientAction?: HeySovraClientAction | null;
 };
 
 export type HeySovraProcessVoiceClipInput = {
@@ -118,6 +190,7 @@ export type HeySovraProcessVoiceClipInput = {
   mode: 'command' | 'wake-check';
   source: 'desktop';
   includeAudio?: boolean;
+  attachments?: HeySovraAttachment[];
 };
 
 export type HeySovraProcessVoiceClipOutput = {
@@ -129,6 +202,19 @@ export type HeySovraProcessVoiceClipOutput = {
   audioMimeType?: string;
   state: HeySovraState;
   sessionEnded?: boolean;
+  conversationEnded?: boolean;
+  autoRelisten?: boolean;
+  clientAction?: HeySovraClientAction | null;
+};
+
+export type HeySovraTranscribePartialInput = {
+  pcmBase64: string;
+  sampleRate?: number;
+  channel?: HeySovraChannel;
+};
+
+export type HeySovraTranscribePartialOutput = {
+  text: string;
 };
 
 export type HeySovraSetSettingsInput = {
@@ -143,6 +229,9 @@ export type HeySovraSetSettingsInput = {
   dispatchEffort?: string | null;
   dispatchPermissionMode?: HeySovraDispatchPermissionMode | null;
   installBackgroundDaemon?: boolean;
+  mediaDuckOnWake?: boolean;
+  autoRelistenOnClarify?: boolean;
+  streamingTtsEnabled?: boolean;
   modelId?: string;
 };
 
@@ -159,13 +248,20 @@ export type HeySovraEvent = {
   autoListen?: boolean;
   daemonCapturing?: boolean;
   messageId?: string;
+  turnId?: string;
   audioBase64?: string;
   audioMimeType?: string;
+  chunkIndex?: number;
+  chunkCount?: number;
+  isFinalChunk?: boolean;
+  autoRelisten?: boolean;
   announcement?: boolean;
   announcementText?: string;
   sessionEnded?: boolean;
+  conversationEnded?: boolean;
   overlayActive?: boolean;
   targetSurface?: 'dock' | 'overlay';
+  clientAction?: HeySovraClientAction | null;
 };
 
 export const DEFAULT_HEY_SOVRA_STATE: HeySovraState = {
@@ -190,4 +286,9 @@ export const DEFAULT_HEY_SOVRA_STATE: HeySovraState = {
   dispatchPermissionMode: null,
   dispatchAgents: [],
   hotkey: '⌘⇧S',
+  mediaDuckOnWake: true,
+  autoRelistenOnClarify: true,
+  streamingTtsEnabled: true,
+  pendingConfirmation: null,
+  pendingPermissions: [],
 };

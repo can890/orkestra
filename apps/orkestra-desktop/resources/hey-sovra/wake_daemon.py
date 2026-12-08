@@ -6,6 +6,7 @@ Sovra "Hey Sovra" macOS arka plan uyandırma servisi.
 - Önce derlenmiş Apple AVFoundation `mic-capture` ikilisini, olmazsa ffmpeg avfoundation yedeğini kullanır.
 - RMS tabanlı hafif VAD ile yalnızca konuşma anında Sherpa-ONNX (mihuai/turkish-stt-66m-v2) çalıştırır.
 - "Hey Sovra" fonetik eşleşince önce çalışan Sovra köprüsüne POST atar, kapalıysa derin bağlantı / Sovra.app ile açar.
+- Dinleme fazında macOS ses seviyesini nazikçe kısar (media ducking) ve bitince/iptalde mutlaka geri yükler.
 """
 
 from __future__ import annotations
@@ -15,10 +16,12 @@ import json
 import math
 import os
 import re
+import select
 import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -33,7 +36,7 @@ FRAME_BYTES = FRAME_SAMPLES * 2  # Int16 mono
 VAD_MIN_RMS = float(os.environ.get("SOVRA_WAKE_RMS_THRESHOLD", "0.010"))
 INITIAL_NOISE_FLOOR = 0.004
 SILENCE_FRAMES_TO_END = 9       # ~0.9 sn sessizlik -> konuşma bitti
-MAX_SPEECH_FRAMES = 60          # ~6.0 sn üst pencere
+MAX_SPEECH_FRAMES = 120         # ~12.0 sn üst pencere (tek nefeste uzun komutlar kesilmesin)
 PRE_ROLL_FRAMES = 3             # ~0.3 sn konuşma öncesi tampon
 WAKE_COOLDOWN_SEC = 2.2
 BRIDGE_META_REFRESH_SEC = 0.4
@@ -42,6 +45,18 @@ FOLLOWUP_WAIT_FRAMES = 65       # ~6.5 sn takip komutu bekleme
 FOLLOWUP_MIN_VOICED_FRAMES = 3  # ~0.30 sn (en az 3 sesli kare) gerçek konuşma eşiği
 FOLLOWUP_SILENCE_FRAMES = 9     # ~0.85-0.9 sn sessizlik -> takip komutu bitti
 FOLLOWUP_MAX_FRAMES = 100       # ~10.0 sn takip komutu üst süresi
+AUDIO_READ_TIMEOUT_SEC = 10.0   # 10 sn boyunca kare gelmezse ses sürecini yeniden başlat
+MEDIA_DUCK_TIMEOUT_SEC = 0.5    # osascript kısma/geri alma üst bekleme süresi
+MEDIA_DUCK_TARGET_MAX_VOL = 15
+
+# Bastırma (`suppressUntilMs`) sırasında yakın-mikrofon söz kesme (barge-in) eşikleri
+BARGE_IN_MIN_RMS_INT16 = float(os.environ.get("SOVRA_BARGE_IN_MIN_RMS_INT16", "2600"))
+BARGE_IN_MIN_RMS = BARGE_IN_MIN_RMS_INT16 / 32768.0
+BARGE_IN_NOISE_MULTIPLIER = 5.0
+BARGE_IN_MIN_HIGH_FRAMES = 3    # >= 300 ms yüksek enerjili yakın konuşma
+BARGE_IN_SILENCE_FRAMES = 5     # ~500 ms sessizlik -> söz kesme çözümleme
+BARGE_IN_MAX_FRAMES = 32        # ~3.2 sn söz kesme üst penceresi
+BARGE_IN_COOLDOWN_SEC = 1.0
 
 MODEL_REPO = os.environ.get("SOVRA_STREAMING_STT_MODEL_REPO", "mihuai/turkish-stt-66m-v2")
 DEEP_LINK_SCHEME = os.environ.get("SOVRA_DEEP_LINK_SCHEME", "orkestra").strip() or "orkestra"
@@ -58,6 +73,9 @@ GREETING_SOVRA_TARGETS = {
 }
 COMBINED_SINGLE_TOKENS = {"heysovra", "eysovra", "hesovra", "heysonra", "heysofra"}
 STANDALONE_HEAD_TARGETS = {"sovra", "sovram"}
+BARGE_IN_PREFIXES = {"hey", "dur"}
+BARGE_IN_STRICT_TARGETS = {"sovra", "sovram"}
+BARGE_IN_COMBINED_TOKENS = {"heysovra", "dursovra"}
 
 _STOP = False
 
@@ -117,6 +135,39 @@ def detect_hey_sovra_wake(transcript: str) -> tuple[bool, str, str]:
     return False, "", ""
 
 
+def detect_barge_in_wake(transcript: str) -> tuple[bool, str, str]:
+    """
+    Bastırma penceresinde yalnızca katı "Hey Sovra" / "Dur Sovra" söz kesmelerini kabul eder.
+    Hoparlör yankısının üretebileceği gevşek fonetik eşleşmeleri ("sonra", "sofra" vb.) reddeder.
+    """
+    raw = (transcript or "").strip()
+    if not raw:
+        return False, "", ""
+
+    tokens: list[tuple[str, int, int]] = []
+    for m in re.finditer(r"[A-Za-zÇĞİÖŞÜçğıöşü0-9]+", raw):
+        tokens.append((normalize_turkish(m.group(0)), m.start(), m.end()))
+
+    if not tokens:
+        return False, "", ""
+
+    def clean_tail(tail: str) -> str:
+        tail = re.sub(r'^[\s,.:;!?—–\-\'"“”‘’()\[\]]+', "", tail)
+        return re.sub(r"\s+", " ", tail).strip()
+
+    for i in range(len(tokens) - 1):
+        first, _, _ = tokens[i]
+        second, _, second_end = tokens[i + 1]
+        if first in BARGE_IN_PREFIXES and second in BARGE_IN_STRICT_TARGETS:
+            return True, clean_tail(raw[second_end:]), f"{first} {second}"
+
+    for norm, _, end in tokens:
+        if norm in BARGE_IN_COMBINED_TOKENS:
+            return True, clean_tail(raw[end:]), norm
+
+    return False, "", ""
+
+
 def _resolve_user_data_dir() -> Path:
     env_dir = os.environ.get("SOVRA_USER_DATA_DIR", "").strip()
     if env_dir:
@@ -171,15 +222,17 @@ def _encode_hotwords(tokens_map: dict[str, int], phrases: list[str]) -> str:
         pieces: list[str] = []
         ok = True
         for word in words:
+            lower_word = normalize_turkish(word)
+            upper_word = word.replace("i", "İ").replace("ı", "I").upper()
             matched = None
-            for cand in (f"\u2581{word}", f"\u2581{word.lower()}", f"\u2581{word.upper()}"):
+            for cand in (f"\u2581{word}", f"\u2581{lower_word}", f"\u2581{upper_word}"):
                 if cand in tokens_map:
                     matched = cand
                     break
             if matched is not None:
                 pieces.append(matched)
                 continue
-            rem = f"\u2581{word.lower()}"
+            rem = f"\u2581{lower_word}"
             while rem:
                 found = None
                 for length in range(min(len(rem), 16), 0, -1):
@@ -197,6 +250,125 @@ def _encode_hotwords(tokens_map: dict[str, int], phrases: list[str]) -> str:
         if ok and pieces:
             lines.append(" ".join(pieces))
     return "\n".join(dict.fromkeys(lines))
+
+
+def _reap_process(proc: subprocess.Popen[bytes] | subprocess.Popen[str]) -> None:
+    try:
+        proc.wait()
+    except Exception:
+        pass
+
+
+def _spawn_detached_reaped(args: list[str]) -> bool:
+    """Kısa ömürlü yardımcı alt süreç başlatır ve zombi kalmaması için arka planda toplar."""
+    try:
+        proc = subprocess.Popen(
+            args,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        threading.Thread(target=_reap_process, args=(proc,), daemon=True).start()
+        return True
+    except Exception:
+        return False
+
+
+def _drain_stderr_pipe(pipe: object, label: str) -> None:
+    """Alt süreç stderr borusunu sürekli boşaltır; 64 KiB boru dolup kilitlenmesini önler."""
+    if pipe is None:
+        return
+    try:
+        readline = getattr(pipe, "readline", None)
+        if not callable(readline):
+            return
+        while True:
+            raw_line = readline()
+            if not raw_line:
+                break
+            if isinstance(raw_line, bytes):
+                text = raw_line.decode("utf-8", errors="replace").strip()
+            else:
+                text = str(raw_line).strip()
+            if text:
+                _log(f"[{label}] {text[:400]}")
+    except Exception:
+        pass
+    finally:
+        close_fn = getattr(pipe, "close", None)
+        if callable(close_fn):
+            try:
+                close_fn()
+            except Exception:
+                pass
+
+
+def _start_stderr_drain(proc: subprocess.Popen[bytes], label: str) -> None:
+    if proc.stderr is None:
+        return
+    threading.Thread(
+        target=_drain_stderr_pipe,
+        args=(proc.stderr, label),
+        name=f"drain-{label}",
+        daemon=True,
+    ).start()
+
+
+def _read_audio_frame(
+    audio_proc: subprocess.Popen[bytes],
+    frame_bytes: int = FRAME_BYTES,
+    timeout_sec: float = AUDIO_READ_TIMEOUT_SEC,
+) -> bytes | None:
+    """
+    select + os.read ile ses akışından tam bir PCM16 karesi okur.
+    Akış kapanırsa, durdurma sinyali gelirse veya `timeout_sec` içinde kare dolmazsa None döner.
+    """
+    stdout = audio_proc.stdout
+    if stdout is None:
+        return None
+
+    try:
+        fd = stdout.fileno()
+    except Exception:
+        return None
+
+    buf = bytearray()
+    deadline = time.monotonic() + timeout_sec
+
+    while len(buf) < frame_bytes:
+        if _STOP:
+            return None
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            _log(
+                f"Ses akışı {timeout_sec:.0f} sn boyunca kare üretmedi; yakalama süreci yeniden başlatılıyor"
+            )
+            return None
+
+        wait_slice = min(0.5, remaining)
+        try:
+            readable, _, _ = select.select([fd], [], [], wait_slice)
+        except InterruptedError:
+            continue
+        except Exception as exc:
+            _log(f"Ses akışı select hatası: {exc}")
+            return None
+
+        if not readable:
+            continue
+
+        try:
+            chunk = os.read(fd, frame_bytes - len(buf))
+        except InterruptedError:
+            continue
+        except Exception as exc:
+            _log(f"Ses akışı okuma hatası: {exc}")
+            return None
+
+        if not chunk:
+            return None
+        buf.extend(chunk)
+
+    return bytes(buf)
 
 
 def _ensure_mic_capture_binary() -> Path | None:
@@ -218,7 +390,17 @@ def _ensure_mic_capture_binary() -> Path | None:
         tmp_out = cache_dir / f"mic-capture.{os.getpid()}.tmp"
         _log("mic_capture.swift derleniyor...")
         proc = subprocess.run(
-            [swiftc, "-O", "-framework", "AVFoundation", str(swift_src), "-o", str(tmp_out)],
+            [
+                swiftc,
+                "-O",
+                "-framework",
+                "AppKit",
+                "-framework",
+                "AVFoundation",
+                str(swift_src),
+                "-o",
+                str(tmp_out),
+            ],
             capture_output=True,
             text=True,
             timeout=90,
@@ -240,12 +422,14 @@ def _spawn_audio_stream() -> subprocess.Popen[bytes] | None:
     if mic_bin is not None:
         try:
             _log(f"Ses akışı başlatılıyor: {mic_bin}")
-            return subprocess.Popen(
+            proc = subprocess.Popen(
                 [str(mic_bin)],
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
-                bufsize=FRAME_BYTES * 4,
+                bufsize=0,
             )
+            _start_stderr_drain(proc, "mic-capture")
+            return proc
         except Exception as exc:
             _log(f"mic-capture başlatılamadı, ffmpeg yedeğine geçiliyor: {exc}")
 
@@ -253,7 +437,7 @@ def _spawn_audio_stream() -> subprocess.Popen[bytes] | None:
     if ffmpeg:
         try:
             _log("Ses akışı ffmpeg avfoundation yedeğiyle başlatılıyor")
-            return subprocess.Popen(
+            proc = subprocess.Popen(
                 [
                     ffmpeg,
                     "-hide_banner",
@@ -273,8 +457,10 @@ def _spawn_audio_stream() -> subprocess.Popen[bytes] | None:
                 ],
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
-                bufsize=FRAME_BYTES * 4,
+                bufsize=0,
             )
+            _start_stderr_drain(proc, "ffmpeg")
+            return proc
         except Exception as exc:
             _log(f"ffmpeg başlatılamadı: {exc}")
     return None
@@ -284,14 +470,80 @@ def _play_wake_chime() -> None:
     sound = Path("/System/Library/Sounds/Pop.aiff")
     afplay = shutil.which("afplay")
     if afplay and sound.is_file():
-        try:
-            subprocess.Popen(
-                [afplay, str(sound)],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-        except Exception:
-            pass
+        _spawn_detached_reaped([afplay, str(sound)])
+
+
+def _duck_macos_media() -> dict[str, int | bool] | None:
+    """
+    Dinleme fazında macOS çıkış sesini tek bir hızlı osascript çağrısıyla nazikçe kısar.
+    Hata durumunda yakalamayı asla kesmez; geri yükleme için önceki durumu döner.
+    """
+    if sys.platform != "darwin":
+        return None
+    osascript = shutil.which("osascript")
+    if not osascript:
+        return None
+
+    script = (
+        "set s to get volume settings\n"
+        "set prevVol to output volume of s\n"
+        "set prevMuted to output muted of s\n"
+        f"if prevMuted is false and prevVol > {MEDIA_DUCK_TARGET_MAX_VOL} then\n"
+        "  set targetVol to round (prevVol * 0.25)\n"
+        f"  if targetVol > {MEDIA_DUCK_TARGET_MAX_VOL} then set targetVol to {MEDIA_DUCK_TARGET_MAX_VOL}\n"
+        "  if targetVol < 4 then set targetVol to 4\n"
+        "  set volume output volume targetVol\n"
+        "  return (prevVol as text) & \",0,1\"\n"
+        "end if\n"
+        "if prevMuted then\n"
+        "  return (prevVol as text) & \",1,0\"\n"
+        "else\n"
+        "  return (prevVol as text) & \",0,0\"\n"
+        "end if"
+    )
+    try:
+        res = subprocess.run(
+            [osascript, "-e", script],
+            capture_output=True,
+            text=True,
+            timeout=MEDIA_DUCK_TIMEOUT_SEC,
+        )
+        if res.returncode != 0:
+            return None
+        parts = [p.strip() for p in res.stdout.strip().split(",")]
+        if len(parts) != 3:
+            return None
+        prev_vol = max(0, min(100, int(parts[0])))
+        prev_muted = parts[1] == "1"
+        ducked = parts[2] == "1"
+        if not ducked:
+            return None
+        return {"volume": prev_vol, "muted": prev_muted}
+    except Exception:
+        return None
+
+
+def _restore_macos_media(prev_state: dict[str, int | bool] | None) -> None:
+    """Kısılmış macOS çıkış sesini ve sessiz durumunu güvenle geri yükler."""
+    if not prev_state or sys.platform != "darwin":
+        return
+    osascript = shutil.which("osascript")
+    if not osascript:
+        return
+
+    vol = max(0, min(100, int(prev_state.get("volume", 50))))
+    muted = bool(prev_state.get("muted", False))
+    mute_clause = "with output muted" if muted else "without output muted"
+    script = f"set volume output volume {vol} {mute_clause}"
+    try:
+        subprocess.run(
+            [osascript, "-e", script],
+            capture_output=True,
+            text=True,
+            timeout=MEDIA_DUCK_TIMEOUT_SEC,
+        )
+    except Exception:
+        pass
 
 
 def _candidate_bridge_files() -> list[Path]:
@@ -315,19 +567,85 @@ def _vad_threshold(noise_floor: float) -> float:
     return max(VAD_MIN_RMS, noise_floor * 2.5 + 0.006)
 
 
+def _barge_in_threshold(noise_floor: float) -> float:
+    """
+    Bastırma (`suppressUntilMs`) sırasında yüksek enerjili söz kesme RMS eşiği.
+    Int16 ölçeğinde `max(noise_floor_int16 * 5.0, 2600)` değerine karşılık gelir.
+    """
+    return max(noise_floor * BARGE_IN_NOISE_MULTIPLIER, BARGE_IN_MIN_RMS)
+
+
+class BargeInGate:
+    """
+    Sovra konuşurken (`suppressUntilMs`) yüksek enerjili yakın-mikrofon söz kesmelerini
+    toplar; en az 300 ms boyunca eşik üstü enerji görüldüğünde çözümlenecek kareleri döner.
+    Normal hoparlör yankısını gürültü tabanına dokunmadan sessizce yoksayar.
+    """
+
+    def __init__(self) -> None:
+        self.pre_roll: collections.deque[bytes] = collections.deque(maxlen=PRE_ROLL_FRAMES)
+        self.frames: list[bytes] = []
+        self.high_frames = 0
+        self.silent_frames = 0
+        self.active = False
+
+    def reset(self) -> None:
+        self.pre_roll.clear()
+        self.frames = []
+        self.high_frames = 0
+        self.silent_frames = 0
+        self.active = False
+
+    def feed(self, frame: bytes, rms: float, noise_floor: float) -> list[bytes] | None:
+        threshold = _barge_in_threshold(noise_floor)
+        if not self.active:
+            self.pre_roll.append(frame)
+            if rms > threshold:
+                self.active = True
+                self.high_frames = 1
+                self.silent_frames = 0
+                self.frames = list(self.pre_roll)
+            return None
+
+        self.frames.append(frame)
+        if rms > threshold:
+            self.high_frames += 1
+            self.silent_frames = 0
+        else:
+            self.silent_frames += 1
+
+        if (
+            self.silent_frames >= BARGE_IN_SILENCE_FRAMES
+            or len(self.frames) >= BARGE_IN_MAX_FRAMES
+        ):
+            captured = self.frames if self.high_frames >= BARGE_IN_MIN_HIGH_FRAMES else None
+            self.reset()
+            return captured
+
+        return None
+
+
 def _update_noise_floor(noise_floor: float, rms: float) -> float:
     return min(0.05, max(0.002, noise_floor * 0.94 + rms * 0.06))
 
 
-def _read_bridge_meta(cache: dict[str, object], force: bool = False) -> tuple[float, list[str]]:
+def _read_bridge_meta(
+    cache: dict[str, object],
+    force: bool = False,
+) -> tuple[float, list[str], bool]:
     now = time.monotonic()
     last_checked = float(cache.get("checked_at", 0.0))
     if not force and (now - last_checked) < BRIDGE_META_REFRESH_SEC:
-        return float(cache.get("suppress_until_ms", 0.0)), list(cache.get("hotwords", []))
+        return (
+            float(cache.get("suppress_until_ms", 0.0)),
+            list(cache.get("hotwords", [])),
+            bool(cache.get("media_duck_on_wake", True)),
+        )
 
     cache["checked_at"] = now
     suppress_until_ms = 0.0
     hotwords: list[str] = []
+    media_duck_on_wake = True
 
     for bridge_file in _candidate_bridge_files():
         if not bridge_file.is_file():
@@ -344,13 +662,16 @@ def _read_bridge_meta(cache: dict[str, object], force: bool = False) -> tuple[fl
                     for item in raw_hw
                     if isinstance(item, str) and len(item.strip()) >= 2
                 ]
+            if data.get("mediaDuckOnWake") is False:
+                media_duck_on_wake = False
             break
         except Exception:
             continue
 
     cache["suppress_until_ms"] = suppress_until_ms
     cache["hotwords"] = hotwords
-    return suppress_until_ms, hotwords
+    cache["media_duck_on_wake"] = media_duck_on_wake
+    return suppress_until_ms, hotwords, media_duck_on_wake
 
 
 def _post_bridge_wake(payload: dict[str, object]) -> bool:
@@ -384,10 +705,13 @@ def _post_bridge_wake(payload: dict[str, object]) -> bool:
     return False
 
 
-def _open_deep_link(command_text: str) -> None:
-    query = urllib.parse.urlencode(
-        {"source": "daemon", **({"command": command_text} if command_text else {})}
-    )
+def _open_deep_link(command_text: str = "", phase: str | None = None) -> None:
+    params: dict[str, str] = {"source": "daemon"}
+    if phase:
+        params["phase"] = phase
+    if command_text:
+        params["command"] = command_text
+    query = urllib.parse.urlencode(params)
     deep_url = f"{DEEP_LINK_SCHEME}://hey-sovra?{query}"
     _log(f"Sovra kapalı görünüyor, derin bağlantı ile açılıyor: {deep_url}")
     try:
@@ -400,24 +724,21 @@ def _open_deep_link(command_text: str) -> None:
     # Şema henüz kayıtlı değilse doğrudan uygulama paketini aç.
     for app_path in ("/Applications/Sovra.app", "/Applications/Orkestra.app"):
         if Path(app_path).exists():
-            try:
-                subprocess.Popen(
-                    ["open", "-a", app_path, "--args", deep_url],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                )
+            if _spawn_detached_reaped(["open", "-a", app_path, "--args", deep_url]):
                 return
-            except Exception as exc:
-                _log(f"Uygulama açılamadı ({app_path}): {exc}")
+            _log(f"Uygulama açılamadı ({app_path})")
 
 
 def _capture_followup_command(
     audio_proc: subprocess.Popen[bytes],
     np_mod: object,
     noise_floor: float,
+    bridge_meta_cache: dict[str, object],
+    ignore_suppress_until_ms: float = 0.0,
 ) -> tuple[list[bytes], float, bool]:
     """
     Açık mikrofon akışından kesintisiz takip komutu yakalar.
+    Yankı bastırma (`suppressUntilMs`) penceresine uyar.
     Dönüş: (yakalanan_kareler, güncel_gürültü_tabanı, akış_sağlıklı_mı)
     """
     if audio_proc.stdout is None:
@@ -427,8 +748,8 @@ def _capture_followup_command(
     for _ in range(CHIME_DRAIN_FRAMES):
         if _STOP:
             return [], noise_floor, False
-        drained = audio_proc.stdout.read(FRAME_BYTES)
-        if not drained or len(drained) < FRAME_BYTES:
+        drained = _read_audio_frame(audio_proc, FRAME_BYTES)
+        if drained is None:
             return [], noise_floor, False
 
     pre_roll: collections.deque[bytes] = collections.deque(maxlen=PRE_ROLL_FRAMES)
@@ -440,9 +761,26 @@ def _capture_followup_command(
     silent_frames = 0
 
     while not _STOP:
-        frame = audio_proc.stdout.read(FRAME_BYTES)
-        if not frame or len(frame) < FRAME_BYTES:
+        frame = _read_audio_frame(audio_proc, FRAME_BYTES)
+        if frame is None:
             return captured, noise_floor, False
+
+        suppress_until_ms, _, _ = _read_bridge_meta(bridge_meta_cache)
+        if (
+            suppress_until_ms > 0
+            and suppress_until_ms > ignore_suppress_until_ms
+            and (time.time() * 1000.0) < suppress_until_ms
+        ):
+            captured = []
+            started = False
+            voiced_frames = 0
+            candidate_frames = 0
+            silent_frames = 0
+            pre_roll.clear()
+            wait_frames += 1
+            if wait_frames >= FOLLOWUP_WAIT_FRAMES:
+                return [], noise_floor, True
+            continue
 
         rms = _pcm16_rms(frame, np_mod)
         cmd_threshold = _vad_threshold(noise_floor)
@@ -547,7 +885,7 @@ def run_daemon() -> int:
         return 2
 
     tokens_map = _load_tokens_map(model_dir / "tokens.txt")
-    base_hotwords = ["Hey Sovra", "Sovra"]
+    base_hotwords = ["Hey Sovra", "Dur Sovra", "Sovra"]
     active_hotwords_key = "\0".join(base_hotwords)
     hotwords_encoded = _encode_hotwords(tokens_map, base_hotwords)
 
@@ -590,26 +928,149 @@ def run_daemon() -> int:
         in_speech = False
         silent_frames = 0
         noise_floor = INITIAL_NOISE_FLOOR
+        barge_in_gate = BargeInGate()
+        suppressed_broken_until_ms = 0.0
 
         try:
             while not _STOP:
-                frame = audio_proc.stdout.read(FRAME_BYTES)
-                if not frame or len(frame) < FRAME_BYTES:
+                frame = _read_audio_frame(audio_proc, FRAME_BYTES)
+                if frame is None:
                     break
 
-                suppress_until_ms, extra_hotwords = _read_bridge_meta(bridge_meta_cache)
+                suppress_until_ms, extra_hotwords, media_duck_on_wake = _read_bridge_meta(
+                    bridge_meta_cache
+                )
                 if extra_hotwords:
                     refresh_hotwords(extra_hotwords)
 
-                # Sovra kendi yanıtını seslendirirken veya masaüstü kayıt yaparken yankıdan uyanma.
-                if suppress_until_ms > 0 and (time.time() * 1000.0) < suppress_until_ms:
+                rms = _pcm16_rms(frame, np)
+                now_ms = time.time() * 1000.0
+
+                # Sovra kendi yanıtını seslendirirken normal yankıyı yoksay; yalnızca yüksek enerjili
+                # yakın-mikrofon "Hey Sovra" / "Dur Sovra" söz kesmesine izin ver.
+                if (
+                    suppress_until_ms > 0
+                    and suppress_until_ms > suppressed_broken_until_ms
+                    and now_ms < suppress_until_ms
+                ):
                     in_speech = False
                     speech_frames = []
                     silent_frames = 0
                     pre_roll.clear()
+                    barge_candidate = barge_in_gate.feed(frame, rms, noise_floor)
+                    if not barge_candidate:
+                        continue
+
+                    try:
+                        barge_transcript = _decode_utterance(
+                            recognizer, hotwords_encoded, barge_candidate, np
+                        )
+                    except Exception as exc:
+                        _log(f"Söz kesme çözümleme hatası: {exc}")
+                        continue
+
+                    if not barge_transcript:
+                        continue
+
+                    b_matched, b_cmd, b_phrase = detect_barge_in_wake(barge_transcript)
+                    now = time.monotonic()
+                    if not (b_matched and (now - last_wake_at) >= BARGE_IN_COOLDOWN_SEC):
+                        continue
+
+                    suppressed_broken_until_ms = suppress_until_ms
+                    bridge_meta_cache["suppress_until_ms"] = 0.0
+                    last_wake_at = now
+                    _log(f"Söz kesme algılandı ({b_phrase!r}): {b_cmd!r}")
+
+                    if b_phrase.startswith("dur") and not b_cmd:
+                        if not _post_bridge_wake(
+                            {
+                                "source": "daemon",
+                                "phase": "command",
+                                "commandText": "dur",
+                            }
+                        ):
+                            _open_deep_link("dur", phase="command")
+                        continue
+
+                    if b_cmd:
+                        _play_wake_chime()
+                        if not _post_bridge_wake(
+                            {
+                                "source": "daemon",
+                                "phase": "command",
+                                "commandText": b_cmd,
+                            }
+                        ):
+                            _open_deep_link(b_cmd)
+                        continue
+
+                    _, _, fresh_duck = _read_bridge_meta(bridge_meta_cache, force=True)
+                    duck_state: dict[str, int | bool] | None = None
+                    bridge_reached = False
+                    try:
+                        if fresh_duck:
+                            duck_state = _duck_macos_media()
+                        _play_wake_chime()
+                        bridge_reached = _post_bridge_wake(
+                            {
+                                "source": "daemon",
+                                "phase": "listening",
+                                "daemonCapturing": True,
+                            }
+                        )
+                        if not bridge_reached:
+                            _open_deep_link(phase="listening")
+
+                        followup_frames, noise_floor, stream_ok = _capture_followup_command(
+                            audio_proc,
+                            np,
+                            noise_floor,
+                            bridge_meta_cache,
+                            ignore_suppress_until_ms=suppressed_broken_until_ms,
+                        )
+                    finally:
+                        _restore_macos_media(duck_state)
+
+                    if not stream_ok:
+                        if bridge_reached:
+                            _post_bridge_wake({"source": "daemon", "phase": "cancelled"})
+                        break
+
+                    followup_cmd = ""
+                    if len(followup_frames) >= 4:
+                        _, fresh_hw, _ = _read_bridge_meta(bridge_meta_cache, force=True)
+                        if fresh_hw:
+                            refresh_hotwords(fresh_hw)
+                        try:
+                            followup_raw = _decode_utterance(
+                                recognizer, hotwords_encoded, followup_frames, np
+                            )
+                        except Exception as exc:
+                            _log(f"Söz kesme takip komutu çözümleme hatası: {exc}")
+                            followup_raw = ""
+                        if followup_raw:
+                            re_matched, re_tail, _ = detect_hey_sovra_wake(followup_raw)
+                            followup_cmd = re_tail if re_matched else followup_raw.strip()
+
+                    last_wake_at = time.monotonic()
+                    if followup_cmd:
+                        _log(f"Söz kesme takip komutu algılandı: {followup_cmd!r}")
+                        if not _post_bridge_wake(
+                            {
+                                "source": "daemon",
+                                "phase": "command",
+                                "commandText": followup_cmd,
+                            }
+                        ):
+                            _open_deep_link(followup_cmd)
+                    else:
+                        _log("Söz kesme takip komutu gelmedi, dinleme iptal ediliyor")
+                        if bridge_reached:
+                            _post_bridge_wake({"source": "daemon", "phase": "cancelled"})
                     continue
 
-                rms = _pcm16_rms(frame, np)
+                barge_in_gate.reset()
                 vad_threshold = _vad_threshold(noise_floor)
 
                 if not in_speech:
@@ -669,18 +1130,29 @@ def run_daemon() -> int:
                         continue
 
                     # Yalın "Hey Sovra": iki aşamalı dinleme (aynı açık mikrofon akışından takip komutu).
-                    _play_wake_chime()
-                    bridge_reached = _post_bridge_wake(
-                        {
-                            "source": "daemon",
-                            "phase": "listening",
-                            "daemonCapturing": True,
-                        }
-                    )
+                    _, _, fresh_duck = _read_bridge_meta(bridge_meta_cache, force=True)
+                    duck_state: dict[str, int | bool] | None = None
+                    bridge_reached = False
+                    try:
+                        if fresh_duck:
+                            duck_state = _duck_macos_media()
+                        _play_wake_chime()
+                        bridge_reached = _post_bridge_wake(
+                            {
+                                "source": "daemon",
+                                "phase": "listening",
+                                "daemonCapturing": True,
+                            }
+                        )
+                        if not bridge_reached:
+                            _open_deep_link(phase="listening")
 
-                    followup_frames, noise_floor, stream_ok = _capture_followup_command(
-                        audio_proc, np, noise_floor
-                    )
+                        followup_frames, noise_floor, stream_ok = _capture_followup_command(
+                            audio_proc, np, noise_floor, bridge_meta_cache
+                        )
+                    finally:
+                        _restore_macos_media(duck_state)
+
                     if not stream_ok:
                         if bridge_reached:
                             _post_bridge_wake({"source": "daemon", "phase": "cancelled"})
@@ -688,7 +1160,7 @@ def run_daemon() -> int:
 
                     followup_cmd = ""
                     if len(followup_frames) >= 4:
-                        _, fresh_hw = _read_bridge_meta(bridge_meta_cache, force=True)
+                        _, fresh_hw, _ = _read_bridge_meta(bridge_meta_cache, force=True)
                         if fresh_hw:
                             refresh_hotwords(fresh_hw)
                         try:
@@ -724,6 +1196,7 @@ def run_daemon() -> int:
             except Exception:
                 try:
                     audio_proc.kill()
+                    audio_proc.wait(timeout=1)
                 except Exception:
                     pass
 

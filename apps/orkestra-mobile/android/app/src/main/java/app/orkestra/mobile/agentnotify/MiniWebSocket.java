@@ -27,7 +27,7 @@ import javax.net.ssl.SSLSocketFactory;
  * doğrulaması) destekler. Engelleyen G/Ç kullanır: okuma tek iş parçacığından yapılmalıdır.
  */
 public final class MiniWebSocket {
-    public static final int MAX_MESSAGE_BYTES = 4 * 1024 * 1024;
+    public static final int MAX_MESSAGE_BYTES = 16 * 1024 * 1024;
     private static final String GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
     /** Alınan veri mesajı: metin ya da ikili. Kontrol çerçeveleri içeride işlenir. */

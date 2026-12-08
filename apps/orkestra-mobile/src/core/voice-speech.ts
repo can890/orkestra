@@ -5,6 +5,7 @@ import {
   onNativeTtsEvent,
   speakNativeTts,
   stopNativeTts,
+  suppressWakeMicFor,
   type NativeTtsEvent,
 } from './native-bridge';
 import { RemoteCallError, unwrapResult, type RemoteApi } from './wire-client';
@@ -770,6 +771,7 @@ export class MobileSpokenRepliesController {
   pause(): void {
     const playback = this.state.playback;
     if (!playback || playback.status !== 'playing') return;
+    suppressWakeMicFor(0);
 
     if (this.audio) {
       this.audio.pause();
@@ -802,6 +804,7 @@ export class MobileSpokenRepliesController {
     if (this.audio) {
       try {
         applyAudioPlaybackRate(this.audio, this.state.preferences.ttsPlaybackRate);
+        suppressWakeMicFor(65_000);
         await this.audio.play();
         if (generation === this.generation && this.state.playback) {
           this.emit({ playback: { ...this.state.playback, status: 'playing' } });
@@ -824,6 +827,7 @@ export class MobileSpokenRepliesController {
     const synth = this.getWebSpeechFn();
     if (synth && this.activeUtterance) {
       try {
+        suppressWakeMicFor(65_000);
         synth.resume();
         this.emit({ playback: { ...playback, status: 'playing' } });
       } catch {
@@ -845,6 +849,7 @@ export class MobileSpokenRepliesController {
   stop(): void {
     this.generation += 1;
     this.session = null;
+    suppressWakeMicFor(0);
     this.releaseAudio();
     this.releaseDeviceSpeech();
     if (this.state.playback !== null) {
@@ -1023,6 +1028,7 @@ export class MobileSpokenRepliesController {
     applyAudioPlaybackRate(audio, rate);
 
     try {
+      suppressWakeMicFor(65_000);
       await audio.play();
       // WebView/Chromium src yüklerken hızı sıfırlayabilir; play() sonrası yinele.
       applyAudioPlaybackRate(audio, this.state.preferences.ttsPlaybackRate);
@@ -1102,6 +1108,7 @@ export class MobileSpokenRepliesController {
       });
 
       this.emit({ playback: { ...basePlayback, status: 'loading' } });
+      suppressWakeMicFor(65_000);
       const started = this.speakNativeTtsFn(uttId, text, rate, 'tr-TR');
       if (started) {
         if (session.generation === this.generation && this.state.playback?.status === 'loading') {
@@ -1159,6 +1166,7 @@ export class MobileSpokenRepliesController {
 
       this.activeUtterance = utt;
       this.emit({ playback: basePlayback });
+      suppressWakeMicFor(65_000);
       synth.speak(utt);
     } catch {
       this.stop();

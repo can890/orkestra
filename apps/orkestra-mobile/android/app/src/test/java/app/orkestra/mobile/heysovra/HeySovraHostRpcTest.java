@@ -5,7 +5,9 @@ import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
 import android.app.Service;
+import android.media.AudioManager;
 import app.orkestra.mobile.agentnotify.HostConfig;
+import app.orkestra.mobile.agentnotify.MiniWebSocket;
 import app.orkestra.mobile.agentnotify.RemoteCrypto;
 import java.io.ByteArrayOutputStream;
 import java.io.EOFException;
@@ -450,6 +452,580 @@ public class HeySovraHostRpcTest {
         }
     }
 
+    @Test
+    public void failsOverImmediatelyWhenOneHostIsUnsupportedInsteadOfGlobalLockout() throws Exception {
+        byte[] secret = RemoteCrypto.randomBytes(32);
+        AtomicReference<String> legacyChannel = new AtomicReference<>("");
+        AtomicReference<String> modernChannel = new AtomicReference<>("");
+        CountDownLatch connectedLatch = new CountDownLatch(1);
+        AtomicReference<String> connectedHostId = new AtomicReference<>("");
+        List<String> observedStates = new CopyOnWriteArrayList<>();
+
+        try (MockHandshakeServer legacyServer = new MockHandshakeServer(secret, "", legacyChannel);
+                MockHandshakeServer modernServer = new MockHandshakeServer(secret, "heySovra", modernChannel)) {
+            HostConfig legacyHost = new HostConfig(
+                    "mac-legacy",
+                    "Legacy Mac",
+                    Collections.singletonList("127.0.0.1"),
+                    legacyServer.port(),
+                    "dev-legacy",
+                    secret);
+            HostConfig modernHost = new HostConfig(
+                    "huawei-modern",
+                    "Huawei",
+                    Collections.singletonList("127.0.0.1"),
+                    modernServer.port(),
+                    "dev-huawei",
+                    secret);
+
+            HeySovraHostRpc rpc = new HeySovraHostRpc(
+                    () -> Arrays.asList(legacyHost, modernHost),
+                    (connected, hostId, state, detail) -> {
+                        observedStates.add(state);
+                        if (connected) {
+                            connectedHostId.set(hostId);
+                            connectedLatch.countDown();
+                        }
+                    });
+            rpc.start();
+            try {
+                assertTrue("Expected immediate failover to modern Huawei host", connectedLatch.await(5, TimeUnit.SECONDS));
+                assertEquals("huawei-modern", connectedHostId.get());
+                assertEquals("huawei-modern", rpc.getConnectedHostId());
+                assertFalse("Must not enter global STATE_UNSUPPORTED when another host supports heySovra",
+                        observedStates.contains(HeySovraHostRpc.STATE_UNSUPPORTED));
+            } finally {
+                rpc.shutdown();
+            }
+        }
+    }
+
+    @Test
+    public void classifiesOnlyExplicitAuthFailuresAsAuthRejectionAndAllowsRateLimitRetry() throws Exception {
+        assertTrue(HeySovraHostRpc.isExplicitAuthFailureCode("auth-failed"));
+        assertTrue(HeySovraHostRpc.isExplicitAuthFailureCode("AUTH_FAILED"));
+        assertTrue(HeySovraHostRpc.isExplicitAuthFailureCode("auth_failed"));
+        assertTrue(HeySovraHostRpc.isExplicitAuthFailureCode("unauthorized"));
+        assertTrue(HeySovraHostRpc.isExplicitAuthFailureCode("REVOKED"));
+
+        assertFalse(HeySovraHostRpc.isExplicitAuthFailureCode("RATE_LIMITED"));
+        assertFalse(HeySovraHostRpc.isExplicitAuthFailureCode("INTERNAL_ERROR"));
+        assertFalse(HeySovraHostRpc.isExplicitAuthFailureCode(""));
+        assertFalse(HeySovraHostRpc.isExplicitAuthFailureCode(null));
+
+        // 16 MB çerçeve limiti uzun WAV yanıtlarını kesmemeli.
+        assertEquals(16 * 1024 * 1024, MiniWebSocket.MAX_MESSAGE_BYTES);
+
+        // Tek seferlik overlay keepalive ve çağrı/dikte mikrofon bırakma kuralları.
+        assertEquals(HeySovraWakeService.ONE_SHOT_OVERLAY_KEEPALIVE_MS, HeySovraWakeService.oneShotShutdownDelayMs(true));
+        assertEquals(0L, HeySovraWakeService.oneShotShutdownDelayMs(false));
+        assertTrue(HeySovraWakeService.shouldYieldMicrophone(AudioManager.MODE_IN_CALL, false));
+        assertTrue(HeySovraWakeService.shouldYieldMicrophone(AudioManager.MODE_IN_COMMUNICATION, false));
+        assertTrue(HeySovraWakeService.shouldYieldMicrophone(AudioManager.MODE_RINGTONE, false));
+        assertTrue(HeySovraWakeService.shouldYieldMicrophone(AudioManager.MODE_NORMAL, true));
+        assertFalse(HeySovraWakeService.shouldYieldMicrophone(AudioManager.MODE_NORMAL, false));
+    }
+
+    @Test
+    public void canRestartCleanlyAfterShutdown() throws Exception {
+        byte[] secret = RemoteCrypto.randomBytes(32);
+        AtomicReference<String> receivedChannel = new AtomicReference<>("");
+        CountDownLatch firstConnect = new CountDownLatch(1);
+        CountDownLatch secondConnect = new CountDownLatch(1);
+        AtomicInteger connectCount = new AtomicInteger(0);
+
+        try (MockHandshakeServer server = new MockHandshakeServer(secret, "heySovra", receivedChannel, 2)) {
+            HostConfig host = new HostConfig(
+                    "mac-restart",
+                    "Mac Restart",
+                    Collections.singletonList("127.0.0.1"),
+                    server.port(),
+                    "dev-restart",
+                    secret);
+            HeySovraHostRpc rpc = new HeySovraHostRpc(
+                    () -> Collections.singletonList(host),
+                    (connected, hostId, state, detail) -> {
+                        if (connected) {
+                            int n = connectCount.incrementAndGet();
+                            if (n == 1) firstConnect.countDown();
+                            if (n == 2) secondConnect.countDown();
+                        }
+                    });
+
+            rpc.start();
+            assertTrue("First start should connect", firstConnect.await(5, TimeUnit.SECONDS));
+            rpc.shutdown();
+            Thread.sleep(100L);
+
+            rpc.start();
+            try {
+                assertTrue("Second start after shutdown should reconnect cleanly", secondConnect.await(5, TimeUnit.SECONDS));
+                assertTrue(rpc.isConnected());
+            } finally {
+                rpc.shutdown();
+            }
+        }
+    }
+
+    @Test
+    public void parsesDiscoveryPortAndAddressesAndPreferredHostOrdering() throws Exception {
+        String gistJson = new JSONObject()
+                .put("files", new JSONObject()
+                        .put("sovra-endpoints.json", new JSONObject()
+                                .put("content", new JSONObject()
+                                        .put("hosts", new JSONObject()
+                                                .put("huawei-1", new JSONObject()
+                                                        .put("port", 4899)
+                                                        .put("tunnelUrl", "wss://huawei.trycloudflare.com")
+                                                        .put("addresses", Arrays.asList("100.64.0.10", "192.168.1.20"))))
+                                        .toString())))
+                .toString();
+
+        HeySovraHostRpc.DiscoveryResult parsed = HeySovraHostRpc.parseDiscovery(gistJson, "huawei-1");
+        assertEquals(4899, parsed.port);
+        assertEquals(3, parsed.addresses.size());
+        assertEquals("wss://huawei.trycloudflare.com", parsed.addresses.get(0));
+
+        // Preferred host önceliklendirme ve per-host unsupported atlama.
+        byte[] secret = RemoteCrypto.randomBytes(32);
+        HostConfig mac = new HostConfig("mac-1", "Mac", Collections.singletonList("10.0.0.1"), 4721, "dev-1", secret);
+        HostConfig huawei = new HostConfig("huawei-1", "Huawei", Collections.singletonList("10.0.0.2"), 4721, "dev-2", secret);
+        List<HostConfig> both = Arrays.asList(mac, huawei);
+        Map<String, Long> unsupported = new HashMap<>();
+        unsupported.put("mac-1", 50_000L);
+
+        assertFalse(HeySovraHostRpc.allHostsUnsupported(both, unsupported, 10_000L));
+        List<HostConfig> eligible = HeySovraHostRpc.orderHostsForReconnect(
+                both, "huawei-1", "mac-1", Collections.emptyMap(), unsupported, 10_000L);
+        assertEquals(1, eligible.size());
+        assertEquals("huawei-1", eligible.get(0).hostId);
+
+        unsupported.put("huawei-1", 50_000L);
+        assertTrue(HeySovraHostRpc.allHostsUnsupported(both, unsupported, 10_000L));
+    }
+
+    @Test
+    public void parsesClaimWakeArbitrationResultsAndToleratesLegacyHosts() throws Exception {
+        HeySovraHostRpc.ClaimWakeResult granted = HeySovraHostRpc.parseClaimWakeResult(
+                new JSONObject().put("success", true).put("data", new JSONObject().put("granted", true)));
+        assertTrue(granted.granted);
+        assertFalse(granted.unsupported);
+
+        HeySovraHostRpc.ClaimWakeResult activeOwnerSuppressed = HeySovraHostRpc.parseClaimWakeResult(
+                new JSONObject()
+                        .put("success", true)
+                        .put("data", new JSONObject()
+                                .put("granted", false)
+                                .put("activeOwner", "desktop")
+                                .put("owner", "mobile")));
+        assertFalse(activeOwnerSuppressed.granted);
+        assertEquals("desktop", activeOwnerSuppressed.owner);
+
+        HeySovraHostRpc.ClaimWakeResult nullActiveOwner = HeySovraHostRpc.parseClaimWakeResult(
+                new JSONObject()
+                        .put("success", true)
+                        .put("data", new JSONObject()
+                                .put("granted", true)
+                                .put("activeOwner", JSONObject.NULL)));
+        assertTrue(nullActiveOwner.granted);
+        assertEquals("", nullActiveOwner.owner);
+
+        HeySovraHostRpc.ClaimWakeResult fallbackClaimedBy = HeySovraHostRpc.parseClaimWakeResult(
+                new JSONObject()
+                        .put("granted", false)
+                        .put("activeOwner", JSONObject.NULL)
+                        .put("claimedBy", "desktop"));
+        assertFalse(fallbackClaimedBy.granted);
+        assertEquals("desktop", fallbackClaimedBy.owner);
+
+        HeySovraHostRpc.ClaimWakeResult suppressed = HeySovraHostRpc.parseClaimWakeResult(
+                new JSONObject()
+                        .put("success", true)
+                        .put("data", new JSONObject().put("granted", false).put("owner", "desktop")));
+        assertFalse(suppressed.granted);
+        assertEquals("desktop", suppressed.owner);
+
+        HeySovraHostRpc.ClaimWakeResult legacyError = HeySovraHostRpc.parseClaimWakeResult(
+                new JSONObject().put("success", false).put("error", new JSONObject().put("code", "UNKNOWN_PROCEDURE")));
+        assertTrue(legacyError.granted);
+        assertTrue(legacyError.unsupported);
+    }
+
+    @Test
+    public void forwardsAttachmentsInProcessVoiceClipPayloadAndOverWire() throws Exception {
+        HeySovraContextCapture.Attachment screenshot = new HeySovraContextCapture.Attachment(
+                HeySovraContextCapture.KIND_SCREENSHOT, "image/jpeg", "U0NS", "", "Ekran görüntüsü");
+        HeySovraContextCapture.Attachment clipboard = new HeySovraContextCapture.Attachment(
+                HeySovraContextCapture.KIND_CLIPBOARD, "text/plain", "", "Hata satırı 42", "Pano metni");
+
+        JSONObject payloadWithAtts = HeySovraHostRpc.buildProcessVoiceClipInput(
+                "QUFBQUFBQUFBQUFBQUFBQQ==",
+                16_000,
+                "command",
+                "wake-mobile",
+                true,
+                Arrays.asList(screenshot, clipboard));
+        assertTrue(payloadWithAtts.has("attachments"));
+        org.json.JSONArray attsArr = payloadWithAtts.getJSONArray("attachments");
+        assertEquals(2, attsArr.length());
+        assertEquals("screenshot", attsArr.getJSONObject(0).getString("kind"));
+        assertEquals("U0NS", attsArr.getJSONObject(0).getString("dataBase64"));
+        assertEquals("clipboard", attsArr.getJSONObject(1).getString("kind"));
+        assertEquals("Hata satırı 42", attsArr.getJSONObject(1).getString("text"));
+
+        JSONObject payloadWithoutAtts = HeySovraHostRpc.buildProcessVoiceClipInput(
+                "QUFBQUFBQUFBQUFBQUFBQQ==",
+                16_000,
+                "command",
+                "wake-mobile",
+                true,
+                Collections.emptyList());
+        assertFalse(payloadWithoutAtts.has("attachments"));
+
+        // Canlı şifreli WebSocket bağlantısı üzerinden processVoiceClip ek aktarımını doğrula.
+        byte[] secret = RemoteCrypto.randomBytes(32);
+        AtomicReference<String> receivedChannel = new AtomicReference<>("");
+        AtomicReference<String> observedCallPath = new AtomicReference<>("");
+        AtomicReference<JSONObject> observedCallInput = new AtomicReference<>(null);
+        CountDownLatch connectedLatch = new CountDownLatch(1);
+
+        try (MockHandshakeServer server = new MockHandshakeServer(
+                secret,
+                "heySovra",
+                receivedChannel,
+                false,
+                null,
+                true,
+                Collections.emptyList(),
+                null,
+                1,
+                observedCallPath,
+                observedCallInput)) {
+            HostConfig host = new HostConfig(
+                    "mac-voice-att",
+                    "Voice Att Mac",
+                    Collections.singletonList("127.0.0.1"),
+                    server.port(),
+                    "dev-voice-att",
+                    secret);
+            HeySovraHostRpc rpc = new HeySovraHostRpc(
+                    () -> Collections.singletonList(host),
+                    (connected, hostId, state, detail) -> {
+                        if (connected) connectedLatch.countDown();
+                    });
+            rpc.start();
+            try {
+                assertTrue(connectedLatch.await(5, TimeUnit.SECONDS));
+                HeySovraHostRpc.VoiceClipResponse res = rpc.processVoiceClip(
+                        "QUFBQUFBQUFBQUFBQUFBQQ==",
+                        16_000,
+                        "command",
+                        "wake-mobile",
+                        true,
+                        Arrays.asList(screenshot, clipboard));
+                assertTrue(res.ok);
+                assertEquals("Ekranı inceledim.", res.reply);
+                assertEquals(HeySovraHostRpc.PROCESS_VOICE_CLIP_PATH, observedCallPath.get());
+                JSONObject wireInput = observedCallInput.get();
+                assertTrue(wireInput != null && wireInput.has("attachments"));
+                assertEquals(2, wireInput.getJSONArray("attachments").length());
+            } finally {
+                rpc.shutdown();
+            }
+        }
+    }
+
+    @Test
+    public void parsesClientActionAndInlineApprovalsFromRpcResponses() throws Exception {
+        assertEquals("heySovra.resolveConfirmation", HeySovraHostRpc.RESOLVE_CONFIRMATION_PATH);
+        assertEquals("heySovra.resolveAgentPermission", HeySovraHostRpc.RESOLVE_AGENT_PERMISSION_PATH);
+
+        JSONObject raw = new JSONObject()
+                .put("success", true)
+                .put("data", new JSONObject()
+                        .put("message", new JSONObject()
+                                .put("id", "m-act-1")
+                                .put("text", "WhatsApp açılıyor.")
+                                .put("clientAction", new JSONObject()
+                                        .put("type", "open_app")
+                                        .put("params", new JSONObject().put("app", "WhatsApp"))))
+                        .put("state", new JSONObject()
+                                .put("pendingConfirmation", new JSONObject()
+                                        .put("id", "conf-1")
+                                        .put("actionType", "delete_branch")
+                                        .put("summary", "Eski dalı silmek istiyor musun?")
+                                        .put("createdAt", 1000L)
+                                        .put("expiresAt", 2000L))
+                                .put("pendingPermissions", new org.json.JSONArray()
+                                        .put(new JSONObject()
+                                                .put("requestId", "perm-1")
+                                                .put("conversationId", "conv-9")
+                                                .put("projectName", "Orkestra")
+                                                .put("title", "Terminal komutu çalıştır")
+                                                .put("detail", "pnpm test")
+                                                .put("createdAt", 1500L)))));
+
+        HeySovraHostRpc.VoiceClipResponse res =
+                HeySovraHostRpc.parseSendMessageResponse(raw, "mac-1", "WhatsApp aç");
+        assertTrue(res.ok);
+        assertTrue(res.clientAction != null);
+        assertEquals("open_app", res.clientAction.type);
+        assertEquals("WhatsApp", res.clientAction.optString("app"));
+        assertTrue(res.pendingConfirmation != null);
+        assertEquals("conf-1", res.pendingConfirmation.id);
+        assertEquals("Eski dalı silmek istiyor musun?", res.pendingConfirmation.summary);
+        assertEquals(1, res.pendingPermissions.size());
+        assertEquals("perm-1", res.pendingPermissions.get(0).requestId);
+        assertEquals("Orkestra", res.pendingPermissions.get(0).projectName);
+
+        HeySovraHostRpc.VoiceClipResponse resolved = HeySovraHostRpc.parseStateResolutionResponse(
+                new JSONObject()
+                        .put("messages", new org.json.JSONArray()
+                                .put(new JSONObject().put("role", "assistant").put("text", "Onaylandı.")))
+                        .put("pendingPermissions", new org.json.JSONArray()),
+                "mac-1");
+        assertTrue(resolved.ok);
+        assertEquals("Onaylandı.", resolved.reply);
+        assertTrue(resolved.pendingConfirmation == null);
+        assertTrue(resolved.pendingPermissions.isEmpty());
+    }
+
+    @Test
+    public void extractsConfirmedClientActionAndMessageIdFromResolveConfirmationStateAndDeduplicates()
+            throws Exception {
+        // 1) resolveConfirmation doğrudan HeySovraState döndürdüğünde son assistant mesajından clientAction + messageId çıkarılmalı.
+        JSONObject stateWithConfirmedDial = new JSONObject()
+                .put("messages", new org.json.JSONArray()
+                        .put(new JSONObject()
+                                .put("id", "m-user-1")
+                                .put("role", "user")
+                                .put("text", "Annemi ara"))
+                        .put(new JSONObject()
+                                .put("id", "m-ask-1")
+                                .put("role", "assistant")
+                                .put("text", "Annemi aramamı onaylıyor musun?"))
+                        .put(new JSONObject()
+                                .put("id", "m-dial-confirmed-1")
+                                .put("role", "assistant")
+                                .put("text", "Annemi arıyorum.")
+                                .put("clientAction", new JSONObject()
+                                        .put("type", "dial_contact")
+                                        .put("params", new JSONObject().put("target", "Annem")))))
+                .put("pendingConfirmation", JSONObject.NULL)
+                .put("pendingPermissions", new org.json.JSONArray());
+
+        HeySovraHostRpc.VoiceClipResponse resolved =
+                HeySovraHostRpc.parseStateResolutionResponse(stateWithConfirmedDial, "mac-1");
+        assertTrue(resolved.ok);
+        assertEquals("Annemi arıyorum.", resolved.reply);
+        assertEquals("m-dial-confirmed-1", resolved.replyMessageId);
+        assertTrue(resolved.clientAction != null);
+        assertEquals("dial_contact", resolved.clientAction.type);
+        assertEquals("Annem", resolved.clientAction.optString("target"));
+        assertTrue(resolved.pendingConfirmation == null);
+
+        // 2) Zarflı { success: true, data: { state: ... } } cevabında da aynı çıkarım çalışmalı.
+        JSONObject wrapped = new JSONObject()
+                .put("success", true)
+                .put("data", new JSONObject().put("state", stateWithConfirmedDial));
+        HeySovraHostRpc.VoiceClipResponse resolvedWrapped =
+                HeySovraHostRpc.parseStateResolutionResponse(wrapped, "mac-1");
+        assertTrue(resolvedWrapped.ok);
+        assertEquals("m-dial-confirmed-1", resolvedWrapped.replyMessageId);
+        assertTrue(resolvedWrapped.clientAction != null);
+        assertEquals("dial_contact", resolvedWrapped.clientAction.type);
+
+        // 3) Son mesaj kullanıcı mesajıysa önceki assistant mesajının eski clientAction'ı tekrar çıkarılmamalı.
+        JSONObject trailingUserState = new JSONObject()
+                .put("messages", new org.json.JSONArray()
+                        .put(new JSONObject()
+                                .put("id", "m-old-dial")
+                                .put("role", "assistant")
+                                .put("text", "Aradım.")
+                                .put("clientAction", new JSONObject()
+                                        .put("type", "dial_contact")
+                                        .put("params", new JSONObject().put("target", "Annem"))))
+                        .put(new JSONObject()
+                                .put("id", "m-user-2")
+                                .put("role", "user")
+                                .put("text", "Tamam")));
+        HeySovraHostRpc.VoiceClipResponse trailingUserRes =
+                HeySovraHostRpc.parseStateResolutionResponse(trailingUserState, "mac-1");
+        assertTrue(trailingUserRes.ok);
+        assertEquals("", trailingUserRes.replyMessageId);
+        assertTrue(trailingUserRes.clientAction == null);
+
+        // 4) WakeService dedupe kontrolü: aynı messageId hem RPC hem event yolundan gelse tek sefer yürütülür.
+        Deque<String> recentExecuted = new ArrayDeque<>();
+        assertTrue(HeySovraWakeService.shouldExecuteClientActionForMessage("", recentExecuted, "m-dial-confirmed-1", 16));
+        assertFalse(HeySovraWakeService.shouldExecuteClientActionForMessage(
+                "m-dial-confirmed-1", recentExecuted, "m-dial-confirmed-1", 16));
+        assertTrue(HeySovraWakeService.shouldExecuteClientActionForMessage(
+                "m-dial-confirmed-1", recentExecuted, "m-dial-confirmed-2", 16));
+        assertFalse(HeySovraWakeService.shouldExecuteClientActionForMessage(
+                "m-dial-confirmed-2", recentExecuted, "m-dial-confirmed-1", 16));
+
+        // 5) Canlı WebSocket reply olayında onClientAction(messageId, action) hem messageId hem action taşımalı.
+        byte[] secret = RemoteCrypto.randomBytes(32);
+        AtomicReference<String> receivedChannel = new AtomicReference<>("");
+        CountDownLatch actionLatch = new CountDownLatch(1);
+        AtomicReference<String> eventMessageId = new AtomicReference<>("");
+        AtomicReference<String> eventActionType = new AtomicReference<>("");
+        JSONObject pushReplyEvent = new JSONObject()
+                .put("type", "reply")
+                .put("channel", "mobile")
+                .put("messageId", "m-evt-dial-7")
+                .put("message", new JSONObject()
+                        .put("id", "m-evt-dial-7")
+                        .put("role", "assistant")
+                        .put("text", "Annemi arıyorum.")
+                        .put("clientAction", new JSONObject()
+                                .put("type", "dial_contact")
+                                .put("params", new JSONObject().put("target", "Annem"))));
+
+        try (MockHandshakeServer server = new MockHandshakeServer(
+                secret,
+                "heySovra",
+                receivedChannel,
+                false,
+                null,
+                true,
+                Collections.singletonList(pushReplyEvent),
+                null)) {
+            HostConfig host = new HostConfig(
+                    "mac-confirm-evt",
+                    "Confirm Event Mac",
+                    Collections.singletonList("127.0.0.1"),
+                    server.port(),
+                    "dev-confirm-evt",
+                    secret);
+            HeySovraHostRpc rpc = new HeySovraHostRpc(() -> Collections.singletonList(host), null);
+            rpc.setEventListener(new HeySovraHostRpc.EventListener() {
+                @Override
+                public void onAnnouncementAudio(
+                        String messageId, String audioBase64, String audioMimeType, String text) {}
+
+                @Override
+                public void onClientAction(String messageId, HeySovraPhoneActions.ClientAction action) {
+                    eventMessageId.set(messageId);
+                    eventActionType.set(action != null ? action.type : "");
+                    actionLatch.countDown();
+                }
+            });
+            rpc.start();
+            try {
+                assertTrue("Expected onClientAction with messageId", actionLatch.await(5, TimeUnit.SECONDS));
+                assertEquals("m-evt-dial-7", eventMessageId.get());
+                assertEquals("dial_contact", eventActionType.get());
+            } finally {
+                rpc.shutdown();
+            }
+        }
+    }
+
+    @Test
+    public void parsesWave3StreamingAudioChunksAutoRelistenAndOrderedPlaybackQueue() throws Exception {
+        // 1) Akışlı audio chunk ve autoRelisten ayrıştırması.
+        JSONObject chunk0Json = new JSONObject()
+                .put("type", "audio")
+                .put("channel", "mobile")
+                .put("messageId", "m-stream-1")
+                .put("turnId", "turn-42")
+                .put("chunkIndex", 0)
+                .put("chunkCount", 2)
+                .put("isFinalChunk", false)
+                .put("audioBase64", "QUFB")
+                .put("audioMimeType", "audio/wav");
+        HeySovraHostRpc.AudioChunkEvent c0 = HeySovraHostRpc.parseAudioChunkEvent(chunk0Json);
+        assertTrue(c0 != null);
+        assertEquals("turn-42", c0.effectiveTurnKey());
+        assertEquals(0, c0.chunkIndex);
+        assertEquals(2, c0.chunkCount);
+        assertFalse(c0.isFinalChunk);
+        assertFalse(c0.autoRelisten);
+
+        JSONObject chunk1Json = new JSONObject()
+                .put("type", "audio")
+                .put("channel", "mobile")
+                .put("messageId", "m-stream-1")
+                .put("turnId", "turn-42")
+                .put("chunkIndex", 1)
+                .put("chunkCount", 2)
+                .put("isFinalChunk", true)
+                .put("autoRelisten", true)
+                .put("audioBase64", "QkJC")
+                .put("audioMimeType", "audio/wav");
+        HeySovraHostRpc.AudioChunkEvent c1 = HeySovraHostRpc.parseAudioChunkEvent(chunk1Json);
+        assertTrue(c1 != null);
+        assertEquals(1, c1.chunkIndex);
+        assertTrue(c1.isFinalChunk);
+        assertTrue(c1.autoRelisten);
+
+        // 2) VoiceClipResponse & SendMessage autoRelisten bayrağı.
+        HeySovraHostRpc.VoiceClipResponse voiceRelisten = HeySovraHostRpc.parseVoiceClipResponse(
+                new JSONObject()
+                        .put("transcript", "sunucuyu yeniden başlat")
+                        .put("autoRelisten", true)
+                        .put("reply", new JSONObject().put("id", "m-rel-1").put("text", "Onaylıyor musun?")),
+                "mac-1");
+        assertTrue(voiceRelisten.ok);
+        assertTrue(voiceRelisten.autoRelisten);
+
+        HeySovraHostRpc.VoiceClipResponse sendRelisten = HeySovraHostRpc.parseSendMessageResponse(
+                new JSONObject()
+                        .put("autoRelisten", true)
+                        .put("message", new JSONObject().put("id", "m-rel-2").put("text", "Hangi proje?")),
+                "mac-1",
+                "görev başlat");
+        assertTrue(sendRelisten.ok);
+        assertTrue(sendRelisten.autoRelisten);
+
+        // 3) OrderedChunkQueue: cümle 1 önce gelse bile cümle 0'ı bekler, 0 -> 1 -> 2 sırayla oynatır; cancelAll anında siler.
+        HeySovraSpeaker.OrderedChunkQueue queue = new HeySovraSpeaker.OrderedChunkQueue();
+        HeySovraSpeaker.QueuedChunk q1 = new HeySovraSpeaker.QueuedChunk(
+                "turn-99", 1, 3, false, false, "QkJC", "audio/wav", "");
+        HeySovraSpeaker.QueuedChunk q0 = new HeySovraSpeaker.QueuedChunk(
+                "turn-99", 0, 3, false, false, "QUFB", "audio/wav", "");
+        HeySovraSpeaker.QueuedChunk q2 = new HeySovraSpeaker.QueuedChunk(
+                "turn-99", 2, 3, true, true, "Q0ND", "audio/wav", "");
+
+        assertEquals(null, queue.enqueue(q1));
+        assertTrue(queue.hasWaitingGap());
+        HeySovraSpeaker.QueuedChunk first = queue.enqueue(q0);
+        assertTrue(first != null);
+        assertEquals(0, first.chunkIndex);
+        int gen = queue.currentGeneration();
+
+        assertEquals(null, queue.enqueue(q2));
+        HeySovraSpeaker.QueuedChunk second = queue.onChunkFinished(gen);
+        assertTrue(second != null);
+        assertEquals(1, second.chunkIndex);
+
+        HeySovraSpeaker.QueuedChunk third = queue.onChunkFinished(gen);
+        assertTrue(third != null);
+        assertEquals(2, third.chunkIndex);
+        assertFalse(queue.isTurnFinished(gen));
+
+        assertEquals(null, queue.onChunkFinished(gen));
+        assertTrue(queue.isTurnFinished(gen));
+        assertTrue(queue.isAutoRelistenOnComplete());
+
+        // Barge-in / stopCurrent senaryosu: cancelAll kuyruğu ve autoRelisten bayrağını anında sıfırlar.
+        queue.enqueue(new HeySovraSpeaker.QueuedChunk("turn-100", 0, 2, false, false, "QUFB", "audio/wav", ""));
+        queue.enqueue(new HeySovraSpeaker.QueuedChunk("turn-100", 1, 2, true, true, "QkJC", "audio/wav", ""));
+        assertTrue(queue.isActive());
+        queue.cancelAll();
+        assertFalse(queue.isActive());
+        assertFalse(queue.isAutoRelistenOnComplete());
+        assertEquals(0, queue.bufferedSize());
+
+        // 4) Auto-relisten kararı: continuousEnabled=false olsa bile autoRelisten=true ise tekrar dinler; kapat/sessionEnded durdurur.
+        assertTrue(HeySovraWakeService.shouldAutoRelisten(false, false, true, "sunucuyu başlat"));
+        assertFalse(HeySovraWakeService.shouldAutoRelisten(false, false, false, "saat kaç"));
+        assertFalse(HeySovraWakeService.shouldAutoRelisten(true, true, true, "tamam"));
+        assertFalse(HeySovraWakeService.shouldAutoRelisten(true, false, true, "kapat"));
+    }
+
     /** En küçük RFC 6455 şifreli el sıkışma test sunucusu. */
     private static final class MockHandshakeServer implements AutoCloseable {
         private final ServerSocket serverSocket;
@@ -462,10 +1038,19 @@ public class HeySovraHostRpcTest {
         private final Boolean attachOk;
         private final List<JSONObject> eventsAfterAttach;
         private final AtomicReference<String> observedAttachTopic;
+        private final int maxAccepts;
+        private final AtomicReference<String> observedCallPath;
+        private final AtomicReference<JSONObject> observedCallInput;
 
         MockHandshakeServer(byte[] secret, String welcomeChannel, AtomicReference<String> receivedAuthChannel)
                 throws IOException {
-            this(secret, welcomeChannel, receivedAuthChannel, false, null, null, null, null);
+            this(secret, welcomeChannel, receivedAuthChannel, false, null, null, null, null, 1, null, null);
+        }
+
+        MockHandshakeServer(
+                byte[] secret, String welcomeChannel, AtomicReference<String> receivedAuthChannel, int maxAccepts)
+                throws IOException {
+            this(secret, welcomeChannel, receivedAuthChannel, false, null, null, null, null, maxAccepts, null, null);
         }
 
         MockHandshakeServer(
@@ -475,7 +1060,7 @@ public class HeySovraHostRpcTest {
                 boolean rejectAuth,
                 AtomicInteger attemptCounter)
                 throws IOException {
-            this(secret, welcomeChannel, receivedAuthChannel, rejectAuth, attemptCounter, null, null, null);
+            this(secret, welcomeChannel, receivedAuthChannel, rejectAuth, attemptCounter, null, null, null, 1, null, null);
         }
 
         MockHandshakeServer(
@@ -488,11 +1073,31 @@ public class HeySovraHostRpcTest {
                 List<JSONObject> eventsAfterAttach,
                 AtomicReference<String> observedAttachTopic)
                 throws IOException {
+            this(secret, welcomeChannel, receivedAuthChannel, rejectAuth, attemptCounter, attachOk,
+                    eventsAfterAttach, observedAttachTopic, 1, null, null);
+        }
+
+        MockHandshakeServer(
+                byte[] secret,
+                String welcomeChannel,
+                AtomicReference<String> receivedAuthChannel,
+                boolean rejectAuth,
+                AtomicInteger attemptCounter,
+                Boolean attachOk,
+                List<JSONObject> eventsAfterAttach,
+                AtomicReference<String> observedAttachTopic,
+                int maxAccepts,
+                AtomicReference<String> observedCallPath,
+                AtomicReference<JSONObject> observedCallInput)
+                throws IOException {
             this.rejectAuth = rejectAuth;
             this.attemptCounter = attemptCounter;
             this.attachOk = attachOk;
             this.eventsAfterAttach = eventsAfterAttach;
             this.observedAttachTopic = observedAttachTopic;
+            this.maxAccepts = Math.max(1, maxAccepts);
+            this.observedCallPath = observedCallPath;
+            this.observedCallInput = observedCallInput;
             this.serverSocket = new ServerSocket(0, 4, InetAddress.getByName("127.0.0.1"));
             this.thread = new Thread(() -> runServer(secret, welcomeChannel, receivedAuthChannel), "mock-hs-ws");
             this.thread.setDaemon(true);
@@ -508,6 +1113,17 @@ public class HeySovraHostRpcTest {
         }
 
         private void runServer(byte[] secret, String welcomeChannel, AtomicReference<String> receivedAuthChannel) {
+            try {
+                for (int accepted = 0; accepted < maxAccepts && !stopped; accepted++) {
+                    handleSingleClient(secret, welcomeChannel, receivedAuthChannel);
+                }
+            } finally {
+                clientClosed.countDown();
+            }
+        }
+
+        private void handleSingleClient(
+                byte[] secret, String welcomeChannel, AtomicReference<String> receivedAuthChannel) {
             try (Socket client = serverSocket.accept()) {
                 if (attemptCounter != null) attemptCounter.incrementAndGet();
                 client.setSoTimeout(4_000);
@@ -598,13 +1214,31 @@ public class HeySovraHostRpcTest {
                                                 serverSealer.seal(updEnv.toString().getBytes(StandardCharsets.UTF_8)));
                                     }
                                 }
+                            } else if (wire != null && "call".equals(wire.optString("kind"))) {
+                                String callId = wire.optString("id", "");
+                                String path = wire.optString("path", "");
+                                JSONObject inputObj = wire.optJSONObject("input");
+                                if (observedCallPath != null) observedCallPath.set(path);
+                                if (observedCallInput != null) observedCallInput.set(inputObj);
+                                JSONObject callValue = new JSONObject()
+                                        .put("transcript", "ekranı incele")
+                                        .put("commandText", "ekranı incele")
+                                        .put("reply", new JSONObject().put("id", "m-v1").put("text", "Ekranı inceledim."));
+                                JSONObject callRes = new JSONObject()
+                                        .put("kind", "result")
+                                        .put("id", callId)
+                                        .put("ok", true)
+                                        .put("value", callValue);
+                                JSONObject resEnv = new JSONObject().put("t", "wire").put("m", callRes);
+                                writeServerFrame(
+                                        out,
+                                        0x2,
+                                        serverSealer.seal(resEnv.toString().getBytes(StandardCharsets.UTF_8)));
                             }
                         }
                     }
                 }
             } catch (Exception ignored) {
-            } finally {
-                clientClosed.countDown();
             }
         }
 

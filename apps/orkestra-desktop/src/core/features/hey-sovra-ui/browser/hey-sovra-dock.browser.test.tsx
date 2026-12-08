@@ -16,10 +16,15 @@ import {
 } from './hey-sovra-voice';
 import {
   DEFAULT_HEY_SOVRA_STATE,
+  type HeySovraAttachment,
   type HeySovraChannel,
+  type HeySovraContextCaptureOutput,
   type HeySovraConversationSummary,
   type HeySovraEvent,
   type HeySovraMessage,
+  type HeySovraProcessVoiceClipInput,
+  type HeySovraResolveAgentPermissionInput,
+  type HeySovraResolveConfirmationInput,
   type HeySovraSendMessageInput,
   type HeySovraSetSettingsInput,
   type HeySovraState,
@@ -60,7 +65,7 @@ const sendMessageSpy = vi.fn(async (input: HeySovraSendMessageInput) => {
   return { message: assistantMessage, state: currentState };
 });
 
-const processVoiceClipSpy = vi.fn(async () => ({
+const processVoiceClipSpy = vi.fn(async (_input?: HeySovraProcessVoiceClipInput) => ({
   transcript: 'Selam Sovra',
   wakeDetected: false,
   commandText: 'Selam Sovra',
@@ -110,6 +115,8 @@ const cancelListenSpy = vi.fn(async (_input?: { channel?: HeySovraChannel }) => 
   return currentState;
 });
 
+const suppressDaemonSpy = vi.fn(async () => ({ ok: true }));
+
 const setSettingsSpy = vi.fn(async (patch: HeySovraSetSettingsInput) => {
   currentState = {
     ...currentState,
@@ -131,12 +138,58 @@ const setSettingsSpy = vi.fn(async (patch: HeySovraSetSettingsInput) => {
     backgroundDaemonInstalled:
       patch.installBackgroundDaemon ?? currentState.backgroundDaemonInstalled,
     backgroundDaemonRunning: patch.installBackgroundDaemon ?? currentState.backgroundDaemonRunning,
+    mediaDuckOnWake:
+      patch.mediaDuckOnWake !== undefined ? patch.mediaDuckOnWake : currentState.mediaDuckOnWake,
+    autoRelistenOnClarify:
+      patch.autoRelistenOnClarify !== undefined
+        ? patch.autoRelistenOnClarify
+        : currentState.autoRelistenOnClarify,
+    streamingTtsEnabled:
+      patch.streamingTtsEnabled !== undefined
+        ? patch.streamingTtsEnabled
+        : currentState.streamingTtsEnabled,
     modelId: patch.modelId ?? currentState.modelId,
   };
   return currentState;
 });
 
 const triggerWakeSpy = vi.fn(async () => currentState);
+const resolveConfirmationSpy = vi.fn(async (_input: HeySovraResolveConfirmationInput) => {
+  currentState = { ...currentState, pendingConfirmation: null, busy: false };
+  return currentState;
+});
+const resolveAgentPermissionSpy = vi.fn(async (input: HeySovraResolveAgentPermissionInput) => {
+  currentState = {
+    ...currentState,
+    pendingPermissions: (currentState.pendingPermissions ?? []).filter(
+      (item) => item.requestId !== input.requestId
+    ),
+  };
+  return currentState;
+});
+const captureScreenContextSpy = vi.fn(
+  async (): Promise<HeySovraContextCaptureOutput> => ({
+    ok: true,
+    attachment: {
+      kind: 'screenshot',
+      mimeType: 'image/png',
+      dataBase64: 'iVBORw0KGgo=',
+      label: 'Ekran görüntüsü',
+    },
+  })
+);
+const readClipboardContextSpy = vi.fn(
+  async (): Promise<HeySovraContextCaptureOutput> => ({
+    ok: true,
+    attachment: {
+      kind: 'clipboard',
+      mimeType: 'text/plain',
+      text: 'git status -sb',
+    },
+  })
+);
+
+const transcribePartialSpy = vi.fn(async () => ({ text: 'Atlas açık konulara bak' }));
 
 const subscribeSpy = vi.fn(
   async (_key: undefined, observer: { onEvent: (event: HeySovraEvent) => void }) => {
@@ -152,12 +205,18 @@ vi.mock('./heySovra-client', () => ({
     getState: getStateSpy,
     sendMessage: sendMessageSpy,
     processVoiceClip: processVoiceClipSpy,
+    transcribePartial: transcribePartialSpy,
     clearHistory: clearHistorySpy,
     newConversation: newConversationSpy,
     selectConversation: selectConversationSpy,
     cancelListen: cancelListenSpy,
+    suppressDaemon: suppressDaemonSpy,
     setSettings: setSettingsSpy,
     triggerWake: triggerWakeSpy,
+    resolveConfirmation: resolveConfirmationSpy,
+    resolveAgentPermission: resolveAgentPermissionSpy,
+    captureScreenContext: captureScreenContextSpy,
+    readClipboardContext: readClipboardContextSpy,
     events: { subscribe: subscribeSpy },
   }),
 }));
@@ -191,8 +250,13 @@ beforeEach(() => {
   newConversationSpy.mockClear();
   selectConversationSpy.mockClear();
   cancelListenSpy.mockClear();
+  suppressDaemonSpy.mockClear();
   setSettingsSpy.mockClear();
   triggerWakeSpy.mockClear();
+  resolveConfirmationSpy.mockClear();
+  resolveAgentPermissionSpy.mockClear();
+  captureScreenContextSpy.mockClear();
+  readClipboardContextSpy.mockClear();
   subscribeSpy.mockClear();
 });
 
@@ -1271,5 +1335,330 @@ describe('HeySovraDock — yüzen mini küre ve kompakt sohbet paneli', () => {
     await new Promise((r) => setTimeout(r, 40));
     expect(screen.container.querySelector('[data-testid="hey-sovra-panel"]')).toBeNull();
     expect((audioSpy.play as unknown as ReturnType<typeof vi.fn>)).not.toHaveBeenCalled();
+  });
+
+  it('state.busy iken hızlı öneri butonlarını devre dışı bırakır ve çift gönderimi engeller', async () => {
+    currentState = {
+      ...DEFAULT_HEY_SOVRA_STATE,
+      busy: true,
+      messages: [],
+    };
+
+    const screen = await render(<HeySovraDock defaultOpen />);
+
+    await vi.waitFor(() => {
+      const chip = screen.getByRole('button', { name: 'Aktif işler' });
+      expect((chip.element() as HTMLButtonElement).disabled).toBe(true);
+      expect(screen.container.textContent).toContain('Limitlerim');
+      expect(screen.container.textContent).toContain('Ekranıma bak');
+      expect(screen.container.textContent).toContain('Atlas açık konular');
+    });
+
+    expect(sendMessageSpy).not.toHaveBeenCalled();
+  });
+
+  it('mini panel başlığında Tek Beyin cihaz rozetini gösterir ve çekmeceden Uyanınca sesi/medyayı kıs ayarını günceller', async () => {
+    currentState = {
+      ...DEFAULT_HEY_SOVRA_STATE,
+      hostName: 'Mac Studio',
+      mediaDuckOnWake: true,
+    };
+
+    const screen = await render(<HeySovraDock defaultOpen />);
+
+    await vi.waitFor(() => {
+      expect(
+        screen.container.querySelector('[data-testid="hey-sovra-panel-host-badge"]')?.textContent
+      ).toBe('Mac Studio');
+    });
+
+    await screen.getByTestId('hey-sovra-dispatch-config-toggle').click();
+    await vi.waitFor(() => {
+      expect(
+        screen.container.querySelector('[data-testid="hey-sovra-media-duck-toggle"]')
+      ).not.toBeNull();
+    });
+
+    const duckSwitch = screen.getByTestId('hey-sovra-media-duck-toggle');
+    await expect.element(duckSwitch).toHaveAttribute('aria-checked', 'true');
+
+    await duckSwitch.click();
+
+    await vi.waitFor(() => {
+      expect(setSettingsSpy).toHaveBeenCalledWith({
+        mediaDuckOnWake: false,
+        channel: 'desktop',
+      });
+      expect(
+        screen.container
+          .querySelector('[data-testid="hey-sovra-media-duck-toggle"]')
+          ?.getAttribute('aria-checked')
+      ).toBe('false');
+    });
+  });
+
+  it('mini panelde güvenlik onayı, bekleyen ajan izni ve ekran/pano eklerini destekler', async () => {
+    const captured: { current: VoiceRecorderOptions | null } = { current: null };
+    const fakeRecorder = {
+      isRecording: false,
+      start: vi.fn(async (options: VoiceRecorderOptions) => {
+        captured.current = options;
+        return true;
+      }),
+      stop: vi.fn(),
+      cancel: vi.fn(),
+    } as unknown as HeySovraVoiceRecorder;
+
+    currentState = {
+      ...DEFAULT_HEY_SOVRA_STATE,
+      pendingConfirmation: {
+        id: 'panel-conf-1',
+        actionType: 'run_cleanup',
+        summary: 'Geçici derleme dosyalarını temizleyeyim mi?',
+        createdAt: Date.now(),
+        expiresAt: Date.now() + 60_000,
+      },
+      pendingPermissions: [
+        {
+          requestId: 'panel-perm-1',
+          conversationId: 'conv-panel-1',
+          projectName: 'Orkestra-ana',
+          title: 'Test çalıştır',
+          createdAt: Date.now(),
+        },
+      ],
+    };
+
+    const screen = await render(<HeySovraDock defaultOpen voiceRecorder={fakeRecorder} />);
+
+    await vi.waitFor(() => {
+      expect(screen.container.textContent).toContain('Geçici derleme dosyalarını temizleyeyim mi?');
+      expect(screen.container.textContent).toContain('Orkestra-ana');
+      expect(screen.container.textContent).toContain('Test çalıştır');
+    });
+
+    await screen.getByTestId('hey-sovra-panel-confirm-approve').click();
+    await vi.waitFor(() => {
+      expect(resolveConfirmationSpy).toHaveBeenCalledWith({
+        id: 'panel-conf-1',
+        approved: true,
+        channel: 'desktop',
+      });
+    });
+
+    await screen.getByTestId('hey-sovra-panel-permission-allow-panel-perm-1').click();
+    await vi.waitFor(() => {
+      expect(resolveAgentPermissionSpy).toHaveBeenCalledWith({
+        requestId: 'panel-perm-1',
+        conversationId: 'conv-panel-1',
+        approved: true,
+        channel: 'desktop',
+      });
+    });
+
+    // Ekranı Göster & Panoyu Ekle -> metin gönderiminde attachments iletir
+    await screen.getByTestId('hey-sovra-panel-capture-screen').click();
+    await screen.getByTestId('hey-sovra-panel-read-clipboard').click();
+
+    await vi.waitFor(() => {
+      expect(
+        screen.container.querySelector('[data-testid="hey-sovra-panel-attachment-screenshot"]')
+      ).not.toBeNull();
+      expect(
+        screen.container.querySelector('[data-testid="hey-sovra-panel-attachment-clipboard"]')
+          ?.textContent
+      ).toContain('git status -sb');
+    });
+
+    const input = screen.getByRole('textbox', { name: 'Hey Sovra mesaj kutusu' });
+    await input.fill('İkisini kontrol et');
+    await screen.getByTestId('hey-sovra-send-button').click();
+
+    await vi.waitFor(() => {
+      expect(sendMessageSpy).toHaveBeenCalledWith({
+        text: 'İkisini kontrol et',
+        source: 'desktop',
+        includeAudio: true,
+        attachments: [
+          {
+            kind: 'screenshot',
+            mimeType: 'image/png',
+            dataBase64: 'iVBORw0KGgo=',
+            label: 'Ekran görüntüsü',
+          },
+          {
+            kind: 'clipboard',
+            mimeType: 'text/plain',
+            text: 'git status -sb',
+          },
+        ] satisfies HeySovraAttachment[],
+      });
+      expect(
+        screen.container.querySelector('[data-testid="hey-sovra-panel-attachments"]')
+      ).toBeNull();
+    });
+
+    // Sesli gönderimde de ekli pano içeriği attachments ile iletilip temizlenir
+    await screen.getByTestId('hey-sovra-panel-read-clipboard').click();
+    await vi.waitFor(() => {
+      expect(
+        screen.container.querySelector('[data-testid="hey-sovra-panel-attachment-clipboard"]')
+      ).not.toBeNull();
+    });
+
+    await screen.getByTestId('hey-sovra-mic-button').click();
+    await vi.waitFor(() => {
+      expect(captured.current).not.toBeNull();
+    });
+
+    captured.current?.onComplete({
+      pcm16Base64: btoa('panel-voice'),
+      sampleRate: 16_000,
+      durationMs: 900,
+      hadSpeech: true,
+      reason: 'manual',
+    });
+
+    await vi.waitFor(() => {
+      expect(processVoiceClipSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          mode: 'command',
+          source: 'desktop',
+          attachments: [
+            {
+              kind: 'clipboard',
+              mimeType: 'text/plain',
+              text: 'git status -sb',
+            },
+          ],
+        })
+      );
+      expect(
+        screen.container.querySelector('[data-testid="hey-sovra-panel-attachments"]')
+      ).toBeNull();
+    });
+  });
+
+  it('electronAPI.heySovraOverlay mevcutken ⌘⇧S kısayolunda dock panelini açıp çakışma yaratmaz', async () => {
+    const prevElectronApi = window.electronAPI;
+    (window as unknown as { electronAPI?: unknown }).electronAPI = {
+      ...(prevElectronApi ?? {}),
+      heySovraOverlay: {
+        hide: vi.fn(),
+        focus: vi.fn(),
+        setIgnoreMouseEvents: vi.fn(),
+        openMainWindow: vi.fn(),
+        openTask: vi.fn(),
+        onVisibilityChange: () => () => {},
+      },
+    };
+
+    try {
+      const screen = await render(<HeySovraDock />);
+      expect(screen.container.querySelector('[data-testid="hey-sovra-panel"]')).toBeNull();
+
+      window.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 's', metaKey: true, shiftKey: true, bubbles: true })
+      );
+      await new Promise((r) => setTimeout(r, 30));
+      expect(screen.container.querySelector('[data-testid="hey-sovra-panel"]')).toBeNull();
+    } finally {
+      (window as unknown as { electronAPI?: unknown }).electronAPI = prevElectronApi;
+    }
+  });
+
+  it('mini panelde söz kesme, 4 çubuklu nabız, canlı ara transkript ve yeni akıcı ses ayar anahtarlarını çalıştırır', async () => {
+    const createdAudios: FakeAudio[] = [];
+    const audioPlayer = new HeySovraAudioPlayer({
+      createAudio: () => {
+        const audio = new FakeAudio();
+        createdAudios.push(audio);
+        return audio;
+      },
+      createObjectURL: () => `blob:dock-stream-${createdAudios.length}`,
+      revokeObjectURL: vi.fn(),
+    });
+    const captured: { current: VoiceRecorderOptions | null } = { current: null };
+    let recordingActive = false;
+    const fakeRecorder = {
+      get isRecording() {
+        return recordingActive;
+      },
+      start: vi.fn(async (options: VoiceRecorderOptions) => {
+        captured.current = options;
+        recordingActive = true;
+        return true;
+      }),
+      stop: vi.fn(),
+      cancel: vi.fn(() => {
+        recordingActive = false;
+      }),
+    } as unknown as HeySovraVoiceRecorder;
+
+    const screen = await render(
+      <HeySovraDock defaultOpen audioPlayer={audioPlayer} voiceRecorder={fakeRecorder} />
+    );
+
+    await vi.waitFor(() => {
+      expect(eventListeners.length).toBe(1);
+    });
+
+    // Çekmecede iki yeni monokrom ayar anahtarı görünmeli ve setSettings çağırmalı
+    await screen.getByTestId('hey-sovra-dispatch-config-toggle').click();
+    await screen.getByTestId('hey-sovra-auto-relisten-toggle').click();
+    await screen.getByTestId('hey-sovra-streaming-tts-toggle').click();
+
+    await vi.waitFor(() => {
+      expect(setSettingsSpy).toHaveBeenCalledWith({
+        autoRelistenOnClarify: false,
+        channel: 'desktop',
+      });
+      expect(setSettingsSpy).toHaveBeenCalledWith({
+        streamingTtsEnabled: false,
+        channel: 'desktop',
+      });
+    });
+
+    // Çekmeceyi kapatıp mikrofon söz kesme akışını test et
+    await screen.getByTestId('hey-sovra-dispatch-config-toggle').click();
+
+    // Sovra konuşurken mikrofon tuşu söz kesme modunda olmalı ve tıklayınca sesi kesip kayda geçmeli
+    eventListeners[0]?.({
+      type: 'audio',
+      channel: 'desktop',
+      messageId: 'dock-speak-1',
+      turnId: 'dock-turn-1',
+      chunkIndex: 0,
+      chunkCount: 2,
+      isFinalChunk: false,
+      audioBase64: btoa('dock-part-0'),
+      audioMimeType: 'audio/wav',
+      state: { ...currentState, listeningState: 'speaking' },
+    });
+
+    await vi.waitFor(() => {
+      const micBtn = screen.container.querySelector('[data-testid="hey-sovra-mic-button"]');
+      expect(micBtn?.getAttribute('data-barge-in')).toBe('true');
+      expect(micBtn?.getAttribute('aria-label')).toBe('Sözünü kes / Konuş');
+    });
+
+    await screen.getByTestId('hey-sovra-mic-button').click();
+
+    await vi.waitFor(() => {
+      expect(createdAudios[0]?.pause).toHaveBeenCalledTimes(1);
+      expect(fakeRecorder.start).toHaveBeenCalledTimes(1);
+    });
+
+    captured.current?.onLevel?.(0.65);
+    captured.current?.onPartialPcm?.('B'.repeat(64));
+
+    await vi.waitFor(() => {
+      const pulse = screen.container.querySelector('[data-testid="hey-sovra-panel-voice-pulse"]');
+      expect(pulse?.querySelectorAll('span').length).toBe(4);
+      expect(
+        screen.container.querySelector('[data-testid="hey-sovra-panel-interim-transcript"]')
+          ?.textContent
+      ).toContain('Atlas açık konulara bak');
+    });
   });
 });

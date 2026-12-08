@@ -149,4 +149,75 @@ describe('remote-payload-guard', () => {
       .activeTurn.artifacts[0]!.uri;
     expect(deltaUri).toBe(snapUri);
   });
+
+  it('fails closed on heySovra.events when channel is missing, non-string, or desktop', () => {
+    let emitUpdate: ((u: LiveUpdate) => void) | null = null;
+    const rawSource: LiveSource = {
+      snapshot: () => ({ generation: 1, sequence: 1, timestamp: 1000, data: null }),
+      subscribe: (cb) => {
+        emitUpdate = cb;
+        return () => {};
+      },
+    };
+    const wrapped = wrapLiveSourceForRemote('heySovra.events', rawSource);
+    const received: LiveUpdate[] = [];
+    void wrapped.subscribe((u) => received.push(u));
+
+    const makeUpdate = (delta: unknown): LiveUpdate => ({
+      generation: 1,
+      baseSequence: 1,
+      sequence: 2,
+      timestamp: 1001,
+      delta,
+    });
+
+    emitUpdate!(makeUpdate({ event: { type: 'reply', channel: 'desktop' } }));
+    emitUpdate!(makeUpdate({ event: { type: 'reply' } }));
+    emitUpdate!(makeUpdate({ event: { type: 'reply', channel: 123 } }));
+    emitUpdate!(makeUpdate({}));
+    emitUpdate!(makeUpdate({ event: { type: 'reply', channel: 'mobile' } }));
+
+    expect(received).toHaveLength(1);
+    expect(received[0]!.delta).toEqual({ event: { type: 'reply', channel: 'mobile' } });
+  });
+
+  it('forwards desktop task announcements on heySovra.events when allowAllAnnouncements is enabled while still failing closed on malformed events', () => {
+    let emitUpdate: ((u: LiveUpdate) => void) | null = null;
+    const rawSource: LiveSource = {
+      snapshot: () => ({ generation: 1, sequence: 1, timestamp: 1000, data: null }),
+      subscribe: (cb) => {
+        emitUpdate = cb;
+        return () => {};
+      },
+    };
+    const wrapped = wrapLiveSourceForRemote('heySovra.events', rawSource, {
+      allowAllAnnouncements: true,
+    });
+    const received: LiveUpdate[] = [];
+    void wrapped.subscribe((u) => received.push(u));
+
+    const makeUpdate = (delta: unknown): LiveUpdate => ({
+      generation: 1,
+      baseSequence: 1,
+      sequence: 2,
+      timestamp: 1001,
+      delta,
+    });
+
+    emitUpdate!(makeUpdate({ event: { type: 'wake', channel: 'desktop' } }));
+    emitUpdate!(makeUpdate({ event: { type: 'audio', announcement: true } }));
+    emitUpdate!(makeUpdate({ event: { type: 'audio', channel: 123, announcement: true } }));
+    emitUpdate!(
+      makeUpdate({
+        event: { type: 'audio', channel: 'desktop', announcement: true, announcementText: 'Bitti.' },
+      })
+    );
+    emitUpdate!(makeUpdate({ event: { type: 'reply', channel: 'mobile' } }));
+
+    expect(received).toHaveLength(2);
+    expect(received[0]!.delta).toEqual({
+      event: { type: 'audio', channel: 'desktop', announcement: true, announcementText: 'Bitti.' },
+    });
+    expect(received[1]!.delta).toEqual({ event: { type: 'reply', channel: 'mobile' } });
+  });
 });

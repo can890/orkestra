@@ -1,7 +1,6 @@
 package app.orkestra.mobile.heysovra;
 
 import android.Manifest;
-import android.app.ActivityManager;
 import android.app.KeyguardManager;
 import android.app.Notification;
 import android.app.NotificationChannel;
@@ -12,7 +11,13 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.content.pm.ServiceInfo;
+import android.media.AudioDeviceCallback;
+import android.media.AudioDeviceInfo;
+import android.media.AudioManager;
 import android.media.AudioRecord;
+import android.media.audiofx.AcousticEchoCanceler;
+import android.media.session.MediaSession;
+import android.media.session.PlaybackState;
 import android.net.ConnectivityManager;
 import android.net.Network;
 import android.os.Build;
@@ -22,34 +27,41 @@ import android.os.Looper;
 import android.os.PowerManager;
 import android.util.Base64;
 import android.util.Log;
+import android.view.KeyEvent;
+import java.util.Collections;
+import java.util.List;
 import androidx.core.app.NotificationCompat;
 import androidx.core.app.NotificationManagerCompat;
 import androidx.core.app.ServiceCompat;
 import androidx.core.content.ContextCompat;
 import app.orkestra.mobile.MainActivity;
 import app.orkestra.mobile.R;
+import app.orkestra.mobile.agentnotify.AgentNotifyBridge;
+import app.orkestra.mobile.wearsync.SovraWearCompanion;
 import java.io.ByteArrayOutputStream;
 import java.util.ArrayDeque;
 import java.util.Deque;
-import java.util.List;
-import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import org.json.JSONObject;
 
 /**
  * Ekran kapalı ve uygulama arka plandayken dahi "Hey Sovra" uyanma sözcüğünü dinleyen,
  * düşük güçlü yerel VAD + 400 ms ön tamponlu ön plan mikrofon servisi (Android 14+: microphone).
- * Ortam sessizken sıfır ağ isteği gönderir; uyanınca cevabı kilitli ekranda bile sesli okur.
+ * - Wake-check RPC'leri ayrı tek-uçuşlu iş parçacığında çalışır; AudioRecord döngüsü asla bloklanmaz.
+ * - Telefon görüşmesi, VoIP veya dikte sırasında mikrofonu anında bırakır; bitince geri alır.
+ * - Bluetooth / kablolu kulaklık bağlanıp ayrıldığında dinamik olarak yönlendirir.
  */
 public final class HeySovraWakeService extends Service {
     public static final String ACTION_START = "app.orkestra.mobile.heysovra.START";
     public static final String ACTION_STOP = "app.orkestra.mobile.heysovra.STOP";
     public static final String ACTION_MANUAL_LISTEN = "app.orkestra.mobile.heysovra.MANUAL_LISTEN";
+    public static final String ACTION_TRIGGER_LISTEN = "app.orkestra.mobile.heysovra.TRIGGER_LISTEN";
     public static final String ACTION_RELOAD_HOSTS = "app.orkestra.mobile.heysovra.RELOAD_HOSTS";
+    public static final String ACTION_REFRESH_HEADSET_TRIGGER = "app.orkestra.mobile.heysovra.REFRESH_HEADSET_TRIGGER";
 
     public static final String ACTION_OPEN_HEY_SOVRA = "app.orkestra.mobile.OPEN_HEY_SOVRA";
     public static final String EXTRA_CONVERSATION_ID = "heysovra.conversationId";
@@ -60,6 +72,7 @@ public final class HeySovraWakeService extends Service {
     public static final String CHANNEL_REPLY = "hey_sovra_reply";
     private static final int ONGOING_NOTIFICATION_ID = 4410;
     private static final int REPLY_NOTIFICATION_ID = 4411;
+    private static final int OPEN_FALLBACK_NOTIFICATION_ID = 4413;
 
     private static final String TAG = "HeySovraWake";
 
@@ -80,6 +93,8 @@ public final class HeySovraWakeService extends Service {
     public static final int CMD_MAX_BLOCKS = 120; // 12.0 sn azami kayıt
     static final int MAX_FOLLOWUP_TURNS = 5;
     static final int MAX_BARE_WAKE_RETRIES = 1;
+    static final int ZERO_PCM_WARN_BLOCKS = 100; // 10.0 sn kesintisiz sıfır PCM
+    static final long ONE_SHOT_OVERLAY_KEEPALIVE_MS = 8_000L;
 
     public static final double MIN_SPEECH_RMS = 115.0;
     public static final double INITIAL_NOISE_FLOOR = 35.0;
@@ -106,12 +121,47 @@ public final class HeySovraWakeService extends Service {
         }
     }
 
+    private static final class PendingWakeResult {
+        final HeySovraHostRpc.VoiceClipResponse response;
+        final String audioBase64;
+        final double noiseFloor;
+        final boolean locallyConfirmed;
+        final String localTranscript;
+        final String localCommandText;
+
+        PendingWakeResult(
+                HeySovraHostRpc.VoiceClipResponse response,
+                String audioBase64,
+                double noiseFloor) {
+            this(response, audioBase64, noiseFloor, false, "", "");
+        }
+
+        PendingWakeResult(
+                HeySovraHostRpc.VoiceClipResponse response,
+                String audioBase64,
+                double noiseFloor,
+                boolean locallyConfirmed,
+                String localTranscript,
+                String localCommandText) {
+            this.response = response;
+            this.audioBase64 = audioBase64;
+            this.noiseFloor = noiseFloor;
+            this.locallyConfirmed = locallyConfirmed;
+            this.localTranscript = localTranscript == null ? "" : localTranscript;
+            this.localCommandText = localCommandText == null ? "" : localCommandText;
+        }
+    }
+
     private static final Object IN_APP_LOCK = new Object();
     private static volatile InAppCaptureSession activeInAppSession = null;
 
     private static volatile boolean running = false;
     private static volatile boolean audioLoopAlive = false;
     private static volatile String liveState = HeySovraPrefs.STATUS_OFF;
+    private static volatile String activeHostId = "";
+    private static volatile String activeHostName = "";
+    private static volatile long globalSuppressMicUntilMs = 0L;
+    private static volatile boolean externalDictationActive = false;
 
     private Handler main;
     private HeySovraPrefs prefs;
@@ -123,8 +173,22 @@ public final class HeySovraWakeService extends Service {
         t.setDaemon(true);
         return t;
     });
+    private final ExecutorService wakeCheckExecutor = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "heysovra-wake-check");
+        t.setDaemon(true);
+        return t;
+    });
+    private final AtomicBoolean wakeCheckInFlight = new AtomicBoolean(false);
+    private final AtomicBoolean flushingOfflineNotes = new AtomicBoolean(false);
+    private final AtomicReference<PendingWakeResult> pendingWakeResult = new AtomicReference<>(null);
+    private volatile boolean streamingReplyAutoRelisten = false;
+    private volatile String activeStreamingTurnKey = "";
+    private volatile boolean bargeInInterrupted = false;
+
     private PowerManager.WakeLock wakeLock;
     private ConnectivityManager.NetworkCallback networkCallback;
+    private AudioDeviceCallback audioDeviceCallback;
+    private MediaSession headsetMediaSession;
 
     private boolean inForeground = false;
     private volatile boolean stopRequested = false;
@@ -132,13 +196,43 @@ public final class HeySovraWakeService extends Service {
     private volatile boolean desktopConnected = false;
     private volatile boolean activeOverlaySession = false;
     private volatile boolean overlayTypedInterrupt = false;
+    private volatile boolean overlayReplyInProgress = false;
+    private volatile boolean audioDeviceChanged = false;
     private final AtomicInteger overlayDismissSeq = new AtomicInteger(0);
     private volatile long suppressMicUntilMs = 0L;
     private final AtomicInteger sessionGen = new AtomicInteger(0);
     private volatile int activeSessionGen = 0;
+    private volatile Runnable pendingOneShotShutdown;
     private final Deque<String> recentAnnouncementIds = new ArrayDeque<>(MAX_RECENT_ANNOUNCEMENT_IDS + 1);
+    private final Object clientActionDedupeLock = new Object();
+    private volatile String lastExecutedClientActionMessageId = "";
+    private final Deque<String> recentClientActionMessageIds = new ArrayDeque<>(MAX_RECENT_ANNOUNCEMENT_IDS + 1);
     private Thread audioThread;
     private String lastNotificationText = "";
+
+    static boolean shouldExecuteClientActionForMessage(
+            String lastExecutedMessageId, Deque<String> recentMessageIds, String messageId, int maxSize) {
+        String cleanId = messageId == null ? "" : messageId.trim();
+        if (cleanId.isEmpty()) return true;
+        if (cleanId.equals(lastExecutedMessageId)) return false;
+        return recordAnnouncementIdIfNew(recentMessageIds, cleanId, maxSize);
+    }
+
+    private boolean claimClientActionExecution(String messageId) {
+        String cleanId = messageId == null ? "" : messageId.trim();
+        if (cleanId.isEmpty()) return true;
+        synchronized (clientActionDedupeLock) {
+            if (!shouldExecuteClientActionForMessage(
+                    lastExecutedClientActionMessageId,
+                    recentClientActionMessageIds,
+                    cleanId,
+                    MAX_RECENT_ANNOUNCEMENT_IDS)) {
+                return false;
+            }
+            lastExecutedClientActionMessageId = cleanId;
+            return true;
+        }
+    }
 
     static boolean recordAnnouncementIdIfNew(Deque<String> recentIds, String messageId, int maxSize) {
         if (messageId == null || messageId.trim().isEmpty()) return true;
@@ -161,6 +255,14 @@ public final class HeySovraWakeService extends Service {
         return !continuousEnabled && !pendingManualListen;
     }
 
+    static long oneShotShutdownDelayMs(boolean overlayShowing) {
+        return overlayShowing ? ONE_SHOT_OVERLAY_KEEPALIVE_MS : 0L;
+    }
+
+    static boolean shouldYieldMicrophone(int audioMode, boolean dictationActive) {
+        return dictationActive || HeySovraAudioUtils.isCallOrVoipMode(audioMode);
+    }
+
     static boolean isBareWakeTranscript(String transcript) {
         WakeWordMatcher.MatchResult match = WakeWordMatcher.match(transcript);
         return match.matched && match.commandText.isEmpty();
@@ -170,6 +272,39 @@ public final class HeySovraWakeService extends Service {
             boolean continuousEnabled, boolean sessionEnded, String transcript) {
         if (!continuousEnabled || sessionEnded) return false;
         return !WakeWordMatcher.isCloseCommand(transcript);
+    }
+
+    /**
+     * Wave 3 otomatik yeniden dinleme (auto-relisten) kararı:
+     * Yanıt veya son ses parçası `autoRelisten: true` taşıyorsa (netleştirme sorusu veya
+     * "Onaylıyor musun?" güvenlik onayı) sürekli dinleme kapalı olsa bile tek seferlik taze
+     * takip dinleme penceresi açar.
+     */
+    static boolean shouldAutoRelisten(
+            boolean continuousEnabled,
+            boolean sessionEnded,
+            boolean autoRelisten,
+            String transcript) {
+        if (sessionEnded) return false;
+        if (WakeWordMatcher.isCloseCommand(transcript)) return false;
+        if (autoRelisten) return true;
+        return continuousEnabled;
+    }
+
+    /**
+     * Bluetooth kulaklık sesli komut tuşu: normal müzik oynat/duraklat/ileri/geri tuşlarını
+     * ASLA çalmadan yalnızca `KEYCODE_VOICE_ASSIST` tuşunda tetiklenir (JUnit test edilebilir).
+     */
+    static boolean shouldTriggerFromMediaKey(int keyCode, int keyAction, boolean headsetTriggerEnabled) {
+        return headsetTriggerEnabled
+                && keyAction == KeyEvent.ACTION_DOWN
+                && keyCode == KeyEvent.KEYCODE_VOICE_ASSIST;
+    }
+
+    static boolean isListenTriggerAction(String action) {
+        return ACTION_MANUAL_LISTEN.equals(action)
+                || ACTION_TRIGGER_LISTEN.equals(action)
+                || Intent.ACTION_VOICE_COMMAND.equals(action);
     }
 
     public static boolean isRunning() {
@@ -187,6 +322,38 @@ public final class HeySovraWakeService extends Service {
 
     public static String currentState() {
         return liveState;
+    }
+
+    public static String currentHostId() {
+        return activeHostId;
+    }
+
+    public static String currentHostName() {
+        return activeHostName;
+    }
+
+    /**
+     * Uygulama içi sesli özet (MainActivity TTS / voiceSpeech) çalarken uyanma mikrofonunu bastırır.
+     */
+    public static void suppressMicFor(long durationMs) {
+        if (durationMs <= 0L) {
+            clearMicSuppression();
+            return;
+        }
+        long clamped = Math.min(durationMs, 120_000L);
+        long until = System.currentTimeMillis() + clamped;
+        if (until > globalSuppressMicUntilMs) {
+            globalSuppressMicUntilMs = until;
+        }
+    }
+
+    public static void clearMicSuppression() {
+        globalSuppressMicUntilMs = System.currentTimeMillis() + ECHO_COOLDOWN_MS;
+    }
+
+    /** Uygulama içi SpeechRecognizer diktesi çalışırken arka plan mikrofonunu hemen bırakır. */
+    public static void setDictationActive(boolean active) {
+        externalDictationActive = active;
     }
 
     /**
@@ -279,14 +446,30 @@ public final class HeySovraWakeService extends Service {
     }
 
     public static void manualListen(Context context) {
-        if (context == null) return;
+        triggerListen(context);
+    }
+
+    /** Hızlı Ayarlar kutucuğu, Varsayılan Asistan, kısayol veya kulaklıktan anlık dinleme başlatır. */
+    public static boolean triggerListen(Context context) {
+        if (context == null) return false;
         if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO)
                 != PackageManager.PERMISSION_GRANTED) {
-            return;
+            return false;
         }
-        Intent intent = new Intent(context, HeySovraWakeService.class).setAction(ACTION_MANUAL_LISTEN);
+        Intent intent = new Intent(context, HeySovraWakeService.class).setAction(ACTION_TRIGGER_LISTEN);
         try {
             ContextCompat.startForegroundService(context, intent);
+            return true;
+        } catch (RuntimeException ignored) {
+            return false;
+        }
+    }
+
+    public static void refreshHeadsetTrigger(Context context) {
+        if (context == null || !running) return;
+        try {
+            context.startService(new Intent(context, HeySovraWakeService.class)
+                    .setAction(ACTION_REFRESH_HEADSET_TRIGGER));
         } catch (RuntimeException ignored) {
         }
     }
@@ -328,15 +511,24 @@ public final class HeySovraWakeService extends Service {
         speaker = new HeySovraSpeaker(this);
         overlayController = new HeySovraOverlayController(this, main, new HeySovraOverlayController.Callback() {
             @Override
-            public void onSendTypedText(String text) {
-                handleOverlayTypedText(text);
+            public void onSendTypedText(String text, List<HeySovraContextCapture.Attachment> attachments) {
+                cancelPendingOneShotShutdown();
+                handleOverlayTypedText(text, attachments);
             }
 
             @Override
             public void onMicPressed() {
+                cancelPendingOneShotShutdown();
                 overlayDismissSeq.incrementAndGet();
                 overlayController.cancelScheduledAutoDismiss();
+                activeOverlaySession = true;
+                bargeInInterrupted = true;
+                streamingReplyAutoRelisten = false;
+                overlayReplyInProgress = false;
+                overlayTypedInterrupt = false;
+                suppressMicUntilMs = 0L;
                 if (speaker != null) speaker.stopCurrent();
+                overlayController.setPhase(HeySovraOverlayState.Phase.LISTENING, "");
                 manualListenRequested = true;
             }
 
@@ -345,17 +537,59 @@ public final class HeySovraWakeService extends Service {
                 overlayDismissSeq.incrementAndGet();
                 activeOverlaySession = false;
                 if (speaker != null) speaker.stopCurrent();
+                if (!prefs.isEnabled() && !manualListenRequested) {
+                    int gen = activeSessionGen;
+                    cancelPendingOneShotShutdown();
+                    main.post(() -> shutdownSelfIfGen(gen));
+                }
             }
 
             @Override
             public void onOpenConversation(String hostId, String conversationId) {
+                cancelPendingOneShotShutdown();
                 openConversationFromOverlay(hostId, conversationId);
+            }
+
+            @Override
+            public void onCaptureScreenRequested() {
+                cancelPendingOneShotShutdown();
+                handleOverlayScreenCapture();
+            }
+
+            @Override
+            public void onReadClipboardRequested() {
+                cancelPendingOneShotShutdown();
+                handleOverlayClipboardRead();
+            }
+
+            @Override
+            public void onResolveConfirmation(String id, boolean approved) {
+                cancelPendingOneShotShutdown();
+                handleOverlayResolveConfirmation(id, approved);
+            }
+
+            @Override
+            public void onResolvePermission(String requestId, String conversationId, boolean approved) {
+                cancelPendingOneShotShutdown();
+                handleOverlayResolvePermission(requestId, conversationId, approved);
             }
         });
         ensureChannels(this);
 
         hostRpc = new HeySovraHostRpc(this, (connected, hostId, connState, detail) -> {
             desktopConnected = connected;
+            if (connected) {
+                activeHostId = hostId != null ? hostId : "";
+                activeHostName = detail != null ? detail : "";
+                if (overlayController != null) {
+                    overlayController.setActiveHostName(activeHostName);
+                }
+                ensureWakeLockHeld();
+                flushPendingOfflineAtlasNotesAsync();
+            } else if (HeySovraHostRpc.STATE_STOPPED.equals(connState)) {
+                activeHostId = "";
+                activeHostName = "";
+            }
             if (!stopRequested && running) {
                 if (HeySovraHostRpc.STATE_UNSUPPORTED.equals(connState)) {
                     setStatus(HeySovraPrefs.STATUS_UNSUPPORTED, detail);
@@ -370,8 +604,60 @@ public final class HeySovraWakeService extends Service {
                 }
             }
         });
-        hostRpc.setEventListener(this::handleAnnouncementAudio);
+        hostRpc.setEventListener(new HeySovraHostRpc.EventListener() {
+            @Override
+            public void onAnnouncementAudio(
+                    String messageId, String audioBase64, String audioMimeType, String text) {
+                handleAnnouncementAudio(messageId, audioBase64, audioMimeType, text);
+            }
+
+            @Override
+            public void onAudioChunk(HeySovraHostRpc.AudioChunkEvent chunk) {
+                handleStreamingAudioChunk(chunk);
+            }
+
+            @Override
+            public void onReplyAutoRelisten(String messageId, boolean autoRelisten) {
+                if (autoRelisten) {
+                    streamingReplyAutoRelisten = true;
+                }
+            }
+
+            @Override
+            public void onApprovalStateChanged(HeySovraHostRpc.ApprovalStateSnapshot snapshot) {
+                if (overlayController != null && snapshot != null) {
+                    overlayController.setApprovalState(
+                            snapshot.pendingConfirmation, snapshot.pendingPermissions);
+                }
+            }
+
+            @Override
+            public void onClientAction(String messageId, HeySovraPhoneActions.ClientAction action) {
+                if (action != null && !isAppForeground()) {
+                    executeAndReportClientAction(messageId, action);
+                }
+            }
+        });
+        hostRpc.setPowerHintListener(this::handleBackoffPowerHint);
         registerNetworkCallback();
+        registerAudioDeviceCallback();
+        syncHeadsetMediaSession();
+    }
+
+    private void handleBackoffPowerHint(boolean sleeping) {
+        if (sleeping) {
+            if (!activeOverlaySession
+                    && !overlayReplyInProgress
+                    && !manualListenRequested
+                    && activeInAppSession == null
+                    && !HeySovraPrefs.STATUS_WAKE.equals(liveState)
+                    && !HeySovraPrefs.STATUS_THINKING.equals(liveState)
+                    && !HeySovraPrefs.STATUS_SPEAKING.equals(liveState)) {
+                releaseWakeLock();
+            }
+        } else if (!stopRequested && running) {
+            ensureWakeLockHeld();
+        }
     }
 
     @Override
@@ -403,16 +689,24 @@ public final class HeySovraWakeService extends Service {
             return startModeForPreference(continuousEnabled);
         }
 
-        if (!continuousEnabled && !ACTION_MANUAL_LISTEN.equals(action)) {
+        if (ACTION_REFRESH_HEADSET_TRIGGER.equals(action)) {
+            syncHeadsetMediaSession();
+            return startModeForPreference(continuousEnabled);
+        }
+
+        boolean listenTrigger = isListenTriggerAction(action);
+        if (!continuousEnabled && !listenTrigger) {
             shutdownSelf();
             return START_NOT_STICKY;
         }
 
+        cancelPendingOneShotShutdown();
         activeSessionGen = sessionGen.incrementAndGet();
         acquireWakeLock();
         hostRpc.start();
+        syncHeadsetMediaSession();
 
-        if (ACTION_MANUAL_LISTEN.equals(action)) {
+        if (listenTrigger) {
             manualListenRequested = true;
         }
 
@@ -437,9 +731,15 @@ public final class HeySovraWakeService extends Service {
             cancelRestartPromptNotification(this);
             return true;
         } catch (RuntimeException error) {
+            // Android 14/15/16 açılış/güncelleme sonrası arka plandan mikrofon FGS kısıtı
+            // (`SecurityException` / `ForegroundServiceStartNotAllowedException`) yakalanırsa
+            // sessizce ölmek yerine kullanıcıya tek dokunuşla başlatma bildirimi göster.
             logW("enterForeground failed: " + error.getClass().getSimpleName() + ": " + error.getMessage());
             if (prefs != null) {
                 prefs.setLastError("Arka plan dinleme servisi başlatılamadı");
+                if (prefs.isEnabled()) {
+                    HeySovraBootReceiver.postRestartPrompt(this);
+                }
             }
             return false;
         }
@@ -453,13 +753,40 @@ public final class HeySovraWakeService extends Service {
         audioThread.start();
     }
 
+    private boolean shouldYieldMicrophoneNow() {
+        return externalDictationActive || HeySovraAudioUtils.isCallOrVoipActive(this);
+    }
+
     private void audioLoop() {
         int loopGen = activeSessionGen;
         audioLoopAlive = true;
         int consecutiveFailures = 0;
         final int maxConsecutiveFailures = 5;
+        short[] block = new short[BLOCK_SAMPLES];
+        byte[] frameBuf = new byte[BLOCK_SAMPLES * 2];
+        byte[][] preRollRing = new byte[PRE_ROLL_BLOCKS][BLOCK_SAMPLES * 2];
+        int[] preRollLens = new int[PRE_ROLL_BLOCKS];
+        ByteArrayOutputStream speechBuf = new ByteArrayOutputStream(SAMPLE_RATE * 2 * 5);
+
         try {
             while (!stopRequested) {
+                // Telefon görüşmesi, VoIP veya uygulama içi dikte sürerken mikrofonu hiç tutma.
+                if (shouldYieldMicrophoneNow()) {
+                    HeySovraAudioUtils.clearCommunicationDeviceIfOwned(this);
+                    if (speaker != null) speaker.stopCurrent();
+                    logI("Yielding microphone for active phone call / VoIP / dictation");
+                    while (!stopRequested && shouldYieldMicrophoneNow()) {
+                        try {
+                            Thread.sleep(400L);
+                        } catch (InterruptedException ignored) {
+                            Thread.currentThread().interrupt();
+                            return;
+                        }
+                    }
+                    if (stopRequested) return;
+                    logI("Resuming microphone after call / VoIP / dictation ended");
+                }
+
                 AudioRecord recorder = HeySovraAudioUtils.openBestAudioRecord(this, SAMPLE_RATE, BLOCK_SAMPLES);
                 if (recorder == null) {
                     consecutiveFailures++;
@@ -482,9 +809,9 @@ public final class HeySovraWakeService extends Service {
                     continue;
                 }
 
-                short[] block = new short[BLOCK_SAMPLES];
-                Deque<byte[]> preRoll = new ArrayDeque<>(PRE_ROLL_BLOCKS + 1);
-                ByteArrayOutputStream speechBuf = new ByteArrayOutputStream(SAMPLE_RATE * 2 * 5);
+                int preRollHead = 0;
+                int preRollCount = 0;
+                speechBuf.reset();
 
                 double noiseFloor = INITIAL_NOISE_FLOOR;
                 boolean inSpeech = false;
@@ -493,7 +820,11 @@ public final class HeySovraWakeService extends Service {
                 double peakSpeechRms = 0.0;
                 long idleBlockCounter = 0L;
                 int consecutiveReadErrors = 0;
+                int consecutiveZeroBlocks = 0;
+                boolean zeroPcmWarned = false;
                 boolean shouldRetryRecorder = false;
+                boolean yieldedForExternal = false;
+                audioDeviceChanged = false;
 
                 if (!manualListenRequested) {
                     String initialStatus = HeySovraHostRpc.STATE_UNSUPPORTED.equals(hostRpc.getConnectionState())
@@ -502,20 +833,24 @@ public final class HeySovraWakeService extends Service {
                     setStatus(initialStatus, "");
                 }
 
+                AcousticEchoCanceler hardwareAec = HeySovraAudioUtils.attachHardwareAec(recorder);
                 try {
                     recorder.startRecording();
                     consecutiveFailures = 0;
                     logI("AudioRecord started (rate=" + SAMPLE_RATE + ", minSpeechRms=" + MIN_SPEECH_RMS
                             + ", initNoiseFloor=" + INITIAL_NOISE_FLOOR + ", continuous=" + prefs.isEnabled() + ")");
                     while (!stopRequested) {
+                        // 1. Öncelik: Uygulama içi mikrofon devralma (<100 ms gecikme!)
                         InAppCaptureSession inApp = activeInAppSession;
                         if (inApp != null) {
+                            pendingWakeResult.set(null);
                             inSpeech = false;
                             speechBlocks = 0;
                             silenceBlocks = 0;
                             peakSpeechRms = 0.0;
                             speechBuf.reset();
-                            preRoll.clear();
+                            preRollHead = 0;
+                            preRollCount = 0;
                             suppressMicUntilMs = 0L;
                             if (speaker != null) speaker.stopCurrent();
                             noiseFloor = runInAppCaptureWithRecorder(
@@ -533,29 +868,72 @@ public final class HeySovraWakeService extends Service {
                             continue;
                         }
 
-                        if (manualListenRequested) {
-                            manualListenRequested = false;
+                        // 2. Telefon görüşmesi / VoIP / dikte başladıysa mikrofonu hemen serbest bırak.
+                        if (shouldYieldMicrophoneNow()) {
+                            yieldedForExternal = true;
+                            shouldRetryRecorder = true;
+                            break;
+                        }
+
+                        // 3. Bluetooth / kablolu kulaklık bağlandı veya ayrıldıysa dinamik yönlendir.
+                        if (audioDeviceChanged) {
+                            audioDeviceChanged = false;
+                            String routed = HeySovraAudioUtils.applyPreferredInputMic(this, recorder);
+                            logI("Dynamic audio routing updated: " + routed);
+                        }
+
+                        // 4. Arka plan wake-check işçisinden onaylanmış uyanma sonucu geldiyse işle.
+                        PendingWakeResult wake = pendingWakeResult.getAndSet(null);
+                        if (wake != null && !overlayReplyInProgress && !overlayTypedInterrupt) {
                             inSpeech = false;
                             speechBlocks = 0;
                             silenceBlocks = 0;
                             peakSpeechRms = 0.0;
                             speechBuf.reset();
-                            preRoll.clear();
+                            preRollHead = 0;
+                            preRollCount = 0;
+                            processConfirmedWakeResult(recorder, block, frameBuf, wake);
+                            continue;
+                        }
+
+                        // 5. Manuel tek seferlik dinleme isteği
+                        if (manualListenRequested) {
+                            manualListenRequested = false;
+                            pendingWakeResult.set(null);
+                            inSpeech = false;
+                            speechBlocks = 0;
+                            silenceBlocks = 0;
+                            peakSpeechRms = 0.0;
+                            speechBuf.reset();
+                            preRollHead = 0;
+                            preRollCount = 0;
                             int cmdGen = activeSessionGen;
                             try {
-                                runManualOrFollowupCommand(recorder, block, noiseFloor, true);
+                                runManualOrFollowupCommand(recorder, block, frameBuf, noiseFloor, true);
                             } finally {
                                 if (shouldStopAfterOneShotCommand(prefs.isEnabled(), manualListenRequested)
                                         && activeSessionGen == cmdGen) {
-                                    stopRequested = true;
-                                    main.post(() -> shutdownSelfIfGen(cmdGen));
+                                    boolean overlayShowing = activeOverlaySession
+                                            || (overlayController != null && overlayController.isShowingOrPending());
+                                    long keepaliveMs = oneShotShutdownDelayMs(overlayShowing);
+                                    if (keepaliveMs > 0L) {
+                                        scheduleOneShotShutdown(cmdGen, keepaliveMs);
+                                    } else {
+                                        stopRequested = true;
+                                        main.post(() -> shutdownSelfIfGen(cmdGen));
+                                    }
                                 }
                             }
                             if (stopRequested) break;
                             continue;
                         }
 
+                        // Tek seferlik görev tamamlanıp overlay keepalive bekliyorsa mikrofonu boşta tut.
                         if (shouldStopAfterOneShotCommand(prefs.isEnabled(), manualListenRequested)) {
+                            if (pendingOneShotShutdown != null) {
+                                Thread.sleep(150L);
+                                continue;
+                            }
                             int currentGen = activeSessionGen;
                             stopRequested = true;
                             main.post(() -> shutdownSelfIfGen(currentGen));
@@ -577,20 +955,42 @@ public final class HeySovraWakeService extends Service {
                         }
                         consecutiveReadErrors = 0;
 
-                        // Oynatma veya yankı soğuma penceresi sırasında kendi sesimizi yakalama!
-                        if (System.currentTimeMillis() < suppressMicUntilMs) {
+                        // OS mikrofon gizlilik kilidi (Android 12+ Privacy Toggle): 10 sn üst üste hep 0 PCM.
+                        if (HeySovraAudioUtils.isAllZeroPcm(block, read)) {
+                            consecutiveZeroBlocks++;
+                            if (consecutiveZeroBlocks >= ZERO_PCM_WARN_BLOCKS && !zeroPcmWarned) {
+                                zeroPcmWarned = true;
+                                logW("Sustained all-zero PCM frames detected; Android mic privacy toggle may be muted");
+                                setStatus(HeySovraPrefs.STATUS_ERROR, "Android mikrofon gizlilik kilidi kapalı olabilir");
+                            }
+                        } else {
+                            consecutiveZeroBlocks = 0;
+                            if (zeroPcmWarned) {
+                                zeroPcmWarned = false;
+                                setStatus(
+                                        desktopConnected ? HeySovraPrefs.STATUS_LISTENING : HeySovraPrefs.STATUS_OFFLINE,
+                                        "");
+                            }
+                        }
+
+                        // Oynatma, yankı soğuması, uygulama içi TTS veya yazarak overlay yanıtı sırasında yakalama!
+                        long nowMs = System.currentTimeMillis();
+                        if (nowMs < suppressMicUntilMs
+                                || nowMs < globalSuppressMicUntilMs
+                                || overlayReplyInProgress) {
                             inSpeech = false;
                             speechBlocks = 0;
                             silenceBlocks = 0;
                             peakSpeechRms = 0.0;
                             speechBuf.reset();
-                            preRoll.clear();
+                            preRollHead = 0;
+                            preRollCount = 0;
                             continue;
                         }
 
                         double rms = HeySovraAudioUtils.computeRms(block, read);
                         double threshold = HeySovraAudioUtils.adaptiveThreshold(noiseFloor, MIN_SPEECH_RMS);
-                        byte[] pcmBytes = HeySovraAudioUtils.shortsToLittleEndianBytes(block, read);
+                        int byteLen = HeySovraAudioUtils.shortsToLittleEndianBytes(block, read, frameBuf);
 
                         if (!inSpeech) {
                             idleBlockCounter++;
@@ -600,35 +1000,39 @@ public final class HeySovraWakeService extends Service {
                                         "VAD idle block=%d rms=%.1f noiseFloor=%.1f threshold=%.1f connected=%b",
                                         idleBlockCounter, rms, noiseFloor, threshold, desktopConnected));
                             }
-                            // Uyarlamalı gürültü tabanı (yalnızca sessizlikte güncellenir)
                             if (rms < threshold) {
                                 noiseFloor = HeySovraAudioUtils.updateNoiseFloor(noiseFloor, rms);
-                                if (preRoll.size() >= PRE_ROLL_BLOCKS) preRoll.removeFirst();
-                                preRoll.addLast(pcmBytes);
-                            } else {
+                                System.arraycopy(frameBuf, 0, preRollRing[preRollHead], 0, byteLen);
+                                preRollLens[preRollHead] = byteLen;
+                                preRollHead = (preRollHead + 1) % PRE_ROLL_BLOCKS;
+                                if (preRollCount < PRE_ROLL_BLOCKS) preRollCount++;
+                            } else if (!wakeCheckInFlight.get()) {
                                 inSpeech = true;
                                 speechBlocks = 1;
                                 silenceBlocks = 0;
                                 peakSpeechRms = rms;
                                 speechBuf.reset();
-                                for (byte[] prior : preRoll) {
-                                    speechBuf.write(prior, 0, prior.length);
+                                int startIdx = (preRollHead - preRollCount + PRE_ROLL_BLOCKS) % PRE_ROLL_BLOCKS;
+                                for (int i = 0; i < preRollCount; i++) {
+                                    int slot = (startIdx + i) % PRE_ROLL_BLOCKS;
+                                    speechBuf.write(preRollRing[slot], 0, preRollLens[slot]);
                                 }
-                                preRoll.clear();
-                                speechBuf.write(pcmBytes, 0, pcmBytes.length);
+                                preRollHead = 0;
+                                preRollCount = 0;
+                                speechBuf.write(frameBuf, 0, byteLen);
                             }
                         } else {
-                            if (activeInAppSession != null) {
-                                // Uygulama içi mikrofon istendi: uyandırma klibini iptal edip hemen devret.
+                            if (activeInAppSession != null || overlayReplyInProgress) {
                                 inSpeech = false;
                                 speechBlocks = 0;
                                 silenceBlocks = 0;
                                 peakSpeechRms = 0.0;
                                 speechBuf.reset();
-                                preRoll.clear();
+                                preRollHead = 0;
+                                preRollCount = 0;
                                 continue;
                             }
-                            speechBuf.write(pcmBytes, 0, pcmBytes.length);
+                            speechBuf.write(frameBuf, 0, byteLen);
                             if (rms > peakSpeechRms) peakSpeechRms = rms;
                             if (rms >= threshold * 0.72) {
                                 speechBlocks++;
@@ -646,14 +1050,34 @@ public final class HeySovraWakeService extends Service {
                                 silenceBlocks = 0;
                                 peakSpeechRms = 0.0;
                                 speechBuf.reset();
-                                preRoll.clear();
+                                preRollHead = 0;
+                                preRollCount = 0;
 
                                 if (voiced >= WAKE_MIN_SPEECH_BLOCKS) {
-                                    logI(String.format(
-                                            java.util.Locale.US,
-                                            "Wake candidate clip bytes=%d voicedBlocks=%d peakRms=%.1f noiseFloor=%.1f",
-                                            clipBytes.length, voiced, clipPeakRms, noiseFloor));
-                                    handleWakeCandidateClip(recorder, block, clipBytes, noiseFloor);
+                                    HeySovraLocalWakeGate.Evaluation gate =
+                                            HeySovraLocalWakeGate.evaluatePcm16(clipBytes, SAMPLE_RATE, noiseFloor);
+                                    if (!gate.accepted) {
+                                        logI(String.format(
+                                                java.util.Locale.US,
+                                                "Local wake gate rejected clip reason=%s rms=%.1f peak=%.1f zcr=%.3f band=%.2f stability=%.2f",
+                                                gate.reason,
+                                                gate.rms,
+                                                gate.peakRms,
+                                                gate.zcr,
+                                                gate.speechBandRatio,
+                                                gate.speechFrameRatio));
+                                    } else {
+                                        logI(String.format(
+                                                java.util.Locale.US,
+                                                "Wake candidate clip passed local DSP gate bytes=%d voicedBlocks=%d peakRms=%.1f zcr=%.3f band=%.2f stability=%.2f",
+                                                clipBytes.length,
+                                                voiced,
+                                                clipPeakRms,
+                                                gate.zcr,
+                                                gate.speechBandRatio,
+                                                gate.speechFrameRatio));
+                                        submitWakeCandidateClipAsync(clipBytes, noiseFloor);
+                                    }
                                 }
                             }
                         }
@@ -675,6 +1099,7 @@ public final class HeySovraWakeService extends Service {
                         }
                     }
                 } finally {
+                    HeySovraAudioUtils.releaseHardwareAec(hardwareAec);
                     try {
                         recorder.stop();
                     } catch (Throwable ignored) {
@@ -683,11 +1108,16 @@ public final class HeySovraWakeService extends Service {
                         recorder.release();
                     } catch (Throwable ignored) {
                     }
+                    HeySovraAudioUtils.clearCommunicationDeviceIfOwned(this);
                     logI("AudioRecord stopped and released");
                 }
 
                 if (stopRequested || !shouldRetryRecorder || !prefs.isEnabled()) {
                     break;
+                }
+                if (yieldedForExternal) {
+                    // Çağrı/VoIP/dikte bitişinde hata sayacını artırmadan temizce yeniden aç.
+                    continue;
                 }
                 consecutiveFailures++;
                 if (consecutiveFailures >= maxConsecutiveFailures) {
@@ -705,6 +1135,7 @@ public final class HeySovraWakeService extends Service {
         } finally {
             audioLoopAlive = false;
             cancelPendingInAppSession();
+            HeySovraAudioUtils.clearCommunicationDeviceIfOwned(this);
             synchronized (this) {
                 if (audioThread == Thread.currentThread()) {
                     audioThread = null;
@@ -713,6 +1144,32 @@ public final class HeySovraWakeService extends Service {
                     ensureAudioLoopStarted();
                 }
             }
+        }
+    }
+
+    private void scheduleOneShotShutdown(int cmdGen, long delayMs) {
+        cancelPendingOneShotShutdown();
+        if (overlayController != null && !overlayController.isUserComposingText()) {
+            overlayController.scheduleAutoDismiss(delayMs);
+        }
+        Runnable task = () -> {
+            pendingOneShotShutdown = null;
+            if (overlayController != null && overlayController.isUserComposingText()) {
+                // Kullanıcı hâlâ yazıyorsa biraz daha bekle.
+                scheduleOneShotShutdown(cmdGen, ONE_SHOT_OVERLAY_KEEPALIVE_MS);
+                return;
+            }
+            shutdownSelfIfGen(cmdGen);
+        };
+        pendingOneShotShutdown = task;
+        main.postDelayed(task, delayMs);
+    }
+
+    private void cancelPendingOneShotShutdown() {
+        Runnable existing = pendingOneShotShutdown;
+        pendingOneShotShutdown = null;
+        if (existing != null && main != null) {
+            main.removeCallbacks(existing);
         }
     }
 
@@ -738,7 +1195,12 @@ public final class HeySovraWakeService extends Service {
         }
 
         ByteArrayOutputStream cmdBuf = new ByteArrayOutputStream(SAMPLE_RATE * 2 * 10);
-        Deque<byte[]> preRoll = new ArrayDeque<>(PRE_ROLL_BLOCKS + 1);
+        byte[] frameBuf = new byte[block.length * 2];
+        byte[][] preRollRing = new byte[PRE_ROLL_BLOCKS][block.length * 2];
+        int[] preRollLens = new int[PRE_ROLL_BLOCKS];
+        int preRollHead = 0;
+        int preRollCount = 0;
+
         boolean started = false;
         int waitBlocks = 0;
         int silenceBlocks = 0;
@@ -765,29 +1227,34 @@ public final class HeySovraWakeService extends Service {
             float level = (float) HeySovraAudioUtils.normalizeLevel(rms, noiseFloor);
             safeInAppLevel(cb, level);
 
-            byte[] pcmBytes = HeySovraAudioUtils.shortsToLittleEndianBytes(block, read);
+            int byteLen = HeySovraAudioUtils.shortsToLittleEndianBytes(block, read, frameBuf);
             if (!started) {
                 waitBlocks++;
                 if (rms >= threshold) {
                     started = true;
                     peakRms = rms;
-                    for (byte[] prior : preRoll) {
-                        cmdBuf.write(prior, 0, prior.length);
+                    int startIdx = (preRollHead - preRollCount + PRE_ROLL_BLOCKS) % PRE_ROLL_BLOCKS;
+                    for (int i = 0; i < preRollCount; i++) {
+                        int slot = (startIdx + i) % PRE_ROLL_BLOCKS;
+                        cmdBuf.write(preRollRing[slot], 0, preRollLens[slot]);
                     }
-                    preRoll.clear();
-                    cmdBuf.write(pcmBytes, 0, pcmBytes.length);
+                    preRollHead = 0;
+                    preRollCount = 0;
+                    cmdBuf.write(frameBuf, 0, byteLen);
                     recordedBlocks = 1;
                     silenceBlocks = 0;
                 } else {
                     noiseFloor = HeySovraAudioUtils.updateNoiseFloor(noiseFloor, rms);
-                    if (preRoll.size() >= PRE_ROLL_BLOCKS) preRoll.removeFirst();
-                    preRoll.addLast(pcmBytes);
+                    System.arraycopy(frameBuf, 0, preRollRing[preRollHead], 0, byteLen);
+                    preRollLens[preRollHead] = byteLen;
+                    preRollHead = (preRollHead + 1) % PRE_ROLL_BLOCKS;
+                    if (preRollCount < PRE_ROLL_BLOCKS) preRollCount++;
                     if (session.stopRequested || waitBlocks >= CMD_START_WAIT_BLOCKS) {
                         break;
                     }
                 }
             } else {
-                cmdBuf.write(pcmBytes, 0, pcmBytes.length);
+                cmdBuf.write(frameBuf, 0, byteLen);
                 recordedBlocks++;
                 if (rms > peakRms) peakRms = rms;
                 if (rms >= threshold * 0.72) {
@@ -896,12 +1363,74 @@ public final class HeySovraWakeService extends Service {
         }
     }
 
-    private void handleWakeCandidateClip(
-            AudioRecord recorder, short[] scratchBlock, byte[] clipBytes, double noiseFloor) {
+    /**
+     * Wake-check RPC'sini tek-uçuşlu arka plan iş parçacığına aktarır; `heysovra-audio-vad`
+     * döngüsü AudioRecord'u kesintisiz boşaltmaya ve in-app mikrofon isteğini <200 ms içinde
+     * devralmaya devam eder.
+     */
+    private void submitWakeCandidateClipAsync(byte[] clipBytes, double noiseFloor) {
+        if (stopRequested || activeInAppSession != null || overlayReplyInProgress) return;
+        if (!wakeCheckInFlight.compareAndSet(false, true)) {
+            return;
+        }
+        try {
+            wakeCheckExecutor.execute(() -> {
+                try {
+                    runWakeCandidateCheckOnWorker(clipBytes, noiseFloor);
+                } finally {
+                    wakeCheckInFlight.set(false);
+                }
+            });
+        } catch (RuntimeException rejected) {
+            wakeCheckInFlight.set(false);
+        }
+    }
+
+    private void runWakeCandidateCheckOnWorker(byte[] clipBytes, double noiseFloor) {
+        if (stopRequested || activeInAppSession != null || overlayReplyInProgress) return;
         ensureWakeLockHeld();
         byte[] normalized = HeySovraAudioUtils.normalizeQuietPcm16(clipBytes);
         String b64 = Base64.encodeToString(normalized, Base64.NO_WRAP);
         if (b64.length() > HeySovraHostRpc.MAX_PCM_BASE64_LENGTH) return;
+
+        boolean onDeviceAvailable = HeySovraLocalWakeGate.isOnDeviceSpeechAvailable(this);
+        boolean useLocalOnlyGate = HeySovraLocalWakeGate.shouldUseOnDeviceKeywordGate(
+                prefs != null && prefs.isLocalWakeOnlyEnabled(), onDeviceAvailable);
+
+        if (useLocalOnlyGate || (!desktopConnected && onDeviceAvailable)) {
+            HeySovraLocalWakeGate.OnDeviceVerifyResult localVerify =
+                    HeySovraLocalWakeGate.verifyWakeClipOnDevice(this, main, normalized, SAMPLE_RATE);
+            logI("On-device wake gate status=" + localVerify.status
+                    + " reason=" + localVerify.reason
+                    + " transcript=" + clip(localVerify.transcript, 64));
+            if (stopRequested || activeInAppSession != null || overlayReplyInProgress) return;
+            if (localVerify.status == HeySovraLocalWakeGate.OnDeviceStatus.REJECTED) {
+                return;
+            }
+            if (localVerify.status == HeySovraLocalWakeGate.OnDeviceStatus.CONFIRMED) {
+                if (desktopConnected) {
+                    HeySovraHostRpc.ClaimWakeResult claim = hostRpc.claimWake("mobile", "wake-mobile");
+                    if (!claim.granted) {
+                        logI("Wake suppressed by Tek Beyin arbitration (owner=" + claim.owner + ")");
+                        setStatus(HeySovraPrefs.STATUS_LISTENING, "");
+                        return;
+                    }
+                }
+                if (stopRequested || activeInAppSession != null || overlayReplyInProgress) return;
+                pendingWakeResult.set(new PendingWakeResult(
+                        null,
+                        b64,
+                        noiseFloor,
+                        true,
+                        localVerify.transcript,
+                        localVerify.commandText));
+                return;
+            }
+            // UNAVAILABLE: cihaz içi model yoksa veya çevrimdışı değilse DSP kapılı uzak kontrole düş.
+            if (!desktopConnected) {
+                return;
+            }
+        }
 
         HeySovraHostRpc.VoiceClipResponse response =
                 hostRpc.processVoiceClip(b64, SAMPLE_RATE, "wake-check", "wake-mobile", true);
@@ -914,7 +1443,7 @@ public final class HeySovraWakeService extends Service {
                 + " replyLen=" + response.reply.length()
                 + (response.error.isEmpty() ? "" : " err=" + response.error));
 
-        if (stopRequested || activeInAppSession != null) return;
+        if (stopRequested || activeInAppSession != null || overlayReplyInProgress) return;
         if (response.unsupported) {
             setStatus(HeySovraPrefs.STATUS_UNSUPPORTED, response.error);
             return;
@@ -924,7 +1453,6 @@ public final class HeySovraWakeService extends Service {
             return;
         }
         if (!response.ok) {
-            // Geçici ağ/transkripsiyon hatası: sessizce dinlemeye dön.
             setStatus(desktopConnected ? HeySovraPrefs.STATUS_LISTENING : HeySovraPrefs.STATUS_OFFLINE, "");
             return;
         }
@@ -935,6 +1463,91 @@ public final class HeySovraWakeService extends Service {
             return;
         }
 
+        // Tek Beyin uyanma hakemliği: oda içinde Mac zaten uyandıysa telefonu sessizce bastır!
+        HeySovraHostRpc.ClaimWakeResult claim = hostRpc.claimWake("mobile", "wake-mobile");
+        if (!claim.granted) {
+            logI("Wake suppressed by Tek Beyin arbitration (owner=" + claim.owner + ")");
+            setStatus(desktopConnected ? HeySovraPrefs.STATUS_LISTENING : HeySovraPrefs.STATUS_OFFLINE, "");
+            return;
+        }
+
+        if (stopRequested || activeInAppSession != null || overlayReplyInProgress) return;
+        pendingWakeResult.set(new PendingWakeResult(response, b64, noiseFloor));
+    }
+
+    private void processConfirmedWakeResult(
+            AudioRecord recorder, short[] scratchBlock, byte[] frameBuf, PendingWakeResult wake) {
+        HeySovraHostRpc.VoiceClipResponse response = wake.response;
+        String b64 = wake.audioBase64;
+        double noiseFloor = wake.noiseFloor;
+        bargeInInterrupted = false;
+        streamingReplyAutoRelisten = false;
+
+        if (wake.locallyConfirmed && response == null) {
+            String transcript = wake.localTranscript;
+            String commandText = wake.localCommandText;
+            prefs.setLastTranscript(transcript);
+            setStatus(HeySovraPrefs.STATUS_WAKE, "");
+
+            if (!commandText.isEmpty()) {
+                int cmdDismissSeq = overlayDismissSeq.get();
+                if (!desktopConnected) {
+                    if (tryHandleOfflineFallback(commandText, cmdDismissSeq)) {
+                        return;
+                    }
+                }
+                if (shouldShowOverlayNow()) {
+                    activeOverlaySession = true;
+                    overlayController.setActiveHostName(activeHostName);
+                    overlayController.showListeningSession(true);
+                    overlayController.appendUserMessage(commandText);
+                    overlayController.setPhase(HeySovraOverlayState.Phase.THINKING, "");
+                }
+                suppressMicUntilMs = System.currentTimeMillis() + 60_000L;
+                speaker.playWakeChimeBlocking();
+                setStatus(HeySovraPrefs.STATUS_THINKING, "");
+                HeySovraHostRpc.VoiceClipResponse cmdResp =
+                        hostRpc.processVoiceClip(b64, SAMPLE_RATE, "command", "wake-mobile", true);
+                if (stopRequested || activeInAppSession != null || overlayTypedInterrupt || overlayReplyInProgress) {
+                    return;
+                }
+                if (cmdResp.offline && tryHandleOfflineFallback(commandText, cmdDismissSeq)) {
+                    return;
+                }
+                if (cmdResp.ok && (!cmdResp.reply.isEmpty() || !cmdResp.audioBase64.isEmpty())) {
+                    String effectiveCmd = !cmdResp.commandText.isEmpty() ? cmdResp.commandText : cmdResp.transcript;
+                    boolean effectiveAutoRelisten = cmdResp.autoRelisten || streamingReplyAutoRelisten;
+                    boolean allowFollowup = shouldAutoRelisten(
+                            prefs.isEnabled(), cmdResp.sessionEnded, effectiveAutoRelisten, effectiveCmd);
+                    deliverReply(cmdResp, !allowFollowup, cmdResp.sessionEnded || !allowFollowup, cmdDismissSeq);
+                    if (allowFollowup
+                            && !bargeInInterrupted
+                            && cmdDismissSeq == overlayDismissSeq.get()
+                            && !overlayTypedInterrupt
+                            && !overlayReplyInProgress) {
+                        runFollowupConversationLoop(
+                                recorder, scratchBlock, frameBuf, noiseFloor, effectiveAutoRelisten);
+                    }
+                } else {
+                    suppressMicUntilMs = System.currentTimeMillis() + ECHO_COOLDOWN_MS;
+                    if (activeOverlaySession && overlayController != null) {
+                        overlayController.setPhase(
+                                HeySovraOverlayState.Phase.ERROR,
+                                cmdResp.error.isEmpty() ? "Yanıt alınamadı" : cmdResp.error);
+                        overlayController.scheduleAutoDismiss(2_800L);
+                        activeOverlaySession = false;
+                    }
+                    setStatus(cmdResp.offline ? HeySovraPrefs.STATUS_OFFLINE : HeySovraPrefs.STATUS_LISTENING,
+                            cmdResp.error);
+                }
+                return;
+            }
+            // Yalnızca "Hey Sovra" yerelde doğrulandı: chime çal ve asıl komutu dinle!
+            runManualOrFollowupCommand(recorder, scratchBlock, frameBuf, noiseFloor, true);
+            return;
+        }
+
+        WakeWordMatcher.MatchResult localMatch = WakeWordMatcher.match(response.transcript);
         String commandText = !response.commandText.isEmpty() ? response.commandText : localMatch.commandText;
         prefs.setLastTranscript(response.transcript);
         setStatus(HeySovraPrefs.STATUS_WAKE, "");
@@ -943,16 +1556,27 @@ public final class HeySovraWakeService extends Service {
             // Tek nefeste "Hey Sovra, ..." dedi ve masaüstü cevabı döndü!
             suppressMicUntilMs = System.currentTimeMillis() + 60_000L;
             speaker.playWakeChimeBlocking();
+            if (stopRequested || activeInAppSession != null || overlayTypedInterrupt || overlayReplyInProgress) {
+                return;
+            }
             String effectiveCmd = !response.commandText.isEmpty() ? response.commandText : response.transcript;
-            boolean allowFollowup = shouldContinueFollowup(prefs.isEnabled(), response.sessionEnded, effectiveCmd);
+            boolean effectiveAutoRelisten = response.autoRelisten || streamingReplyAutoRelisten;
+            boolean allowFollowup = shouldAutoRelisten(
+                    prefs.isEnabled(), response.sessionEnded, effectiveAutoRelisten, effectiveCmd);
             int seqBeforeDeliver = overlayDismissSeq.get();
             if (shouldShowOverlayNow()) {
                 activeOverlaySession = true;
+                overlayController.setActiveHostName(activeHostName);
                 overlayController.showListeningSession(true);
             }
             deliverReply(response, !allowFollowup, response.sessionEnded || !allowFollowup, seqBeforeDeliver);
-            if (allowFollowup && seqBeforeDeliver == overlayDismissSeq.get()) {
-                runFollowupConversationLoop(recorder, scratchBlock, noiseFloor);
+            if (allowFollowup
+                    && !bargeInInterrupted
+                    && seqBeforeDeliver == overlayDismissSeq.get()
+                    && !overlayTypedInterrupt
+                    && !overlayReplyInProgress) {
+                runFollowupConversationLoop(
+                        recorder, scratchBlock, frameBuf, noiseFloor, effectiveAutoRelisten);
             }
             return;
         }
@@ -963,6 +1587,7 @@ public final class HeySovraWakeService extends Service {
             int cmdDismissSeq = overlayDismissSeq.get();
             if (shouldShowOverlayNow()) {
                 activeOverlaySession = true;
+                overlayController.setActiveHostName(activeHostName);
                 overlayController.showListeningSession(true);
                 overlayController.appendUserMessage(commandText);
                 overlayController.setPhase(HeySovraOverlayState.Phase.THINKING, "");
@@ -972,12 +1597,25 @@ public final class HeySovraWakeService extends Service {
             setStatus(HeySovraPrefs.STATUS_THINKING, "");
             HeySovraHostRpc.VoiceClipResponse cmdResp =
                     hostRpc.processVoiceClip(b64, SAMPLE_RATE, "command", "wake-mobile", true);
+            if (stopRequested || activeInAppSession != null || overlayTypedInterrupt || overlayReplyInProgress) {
+                return;
+            }
+            if (cmdResp.offline && tryHandleOfflineFallback(commandText, cmdDismissSeq)) {
+                return;
+            }
             if (cmdResp.ok && !cmdResp.reply.isEmpty()) {
                 String effectiveCmd = !cmdResp.commandText.isEmpty() ? cmdResp.commandText : cmdResp.transcript;
-                boolean allowFollowup = shouldContinueFollowup(prefs.isEnabled(), cmdResp.sessionEnded, effectiveCmd);
+                boolean effectiveAutoRelisten = cmdResp.autoRelisten || streamingReplyAutoRelisten;
+                boolean allowFollowup = shouldAutoRelisten(
+                        prefs.isEnabled(), cmdResp.sessionEnded, effectiveAutoRelisten, effectiveCmd);
                 deliverReply(cmdResp, !allowFollowup, cmdResp.sessionEnded || !allowFollowup, cmdDismissSeq);
-                if (allowFollowup && cmdDismissSeq == overlayDismissSeq.get()) {
-                    runFollowupConversationLoop(recorder, scratchBlock, noiseFloor);
+                if (allowFollowup
+                        && !bargeInInterrupted
+                        && cmdDismissSeq == overlayDismissSeq.get()
+                        && !overlayTypedInterrupt
+                        && !overlayReplyInProgress) {
+                    runFollowupConversationLoop(
+                            recorder, scratchBlock, frameBuf, noiseFloor, effectiveAutoRelisten);
                 }
             } else {
                 suppressMicUntilMs = System.currentTimeMillis() + ECHO_COOLDOWN_MS;
@@ -997,13 +1635,16 @@ public final class HeySovraWakeService extends Service {
         }
 
         // Kullanıcı yalnızca "Hey Sovra" dedi: chime çal ve asıl komutu dinle!
-        runManualOrFollowupCommand(recorder, scratchBlock, noiseFloor, true);
+        runManualOrFollowupCommand(recorder, scratchBlock, frameBuf, noiseFloor, true);
     }
 
     private CapturedCommand captureCommandClip(
-            AudioRecord recorder, short[] block, double noiseFloor, int startWaitBlocks) {
+            AudioRecord recorder, short[] block, byte[] frameBuf, double noiseFloor, int startWaitBlocks) {
         ByteArrayOutputStream cmdBuf = new ByteArrayOutputStream(SAMPLE_RATE * 2 * 10);
-        Deque<byte[]> preRoll = new ArrayDeque<>(PRE_ROLL_BLOCKS + 1);
+        byte[][] preRollRing = new byte[PRE_ROLL_BLOCKS][block.length * 2];
+        int[] preRollLens = new int[PRE_ROLL_BLOCKS];
+        int preRollHead = 0;
+        int preRollCount = 0;
         double currentFloor = noiseFloor;
         int startDismissSeq = overlayDismissSeq.get();
 
@@ -1016,30 +1657,43 @@ public final class HeySovraWakeService extends Service {
         while (!stopRequested
                 && activeInAppSession == null
                 && overlayDismissSeq.get() == startDismissSeq
-                && !overlayTypedInterrupt) {
+                && !overlayTypedInterrupt
+                && !overlayReplyInProgress
+                && !shouldYieldMicrophoneNow()) {
             int read = recorder.read(block, 0, block.length);
             if (read <= 0) continue;
             double rms = HeySovraAudioUtils.computeRms(block, read);
             double threshold = HeySovraAudioUtils.adaptiveThreshold(currentFloor, MIN_SPEECH_RMS * 0.9);
-            byte[] pcmBytes = HeySovraAudioUtils.shortsToLittleEndianBytes(block, read);
+            if (activeOverlaySession && overlayController != null) {
+                float level = (float) HeySovraAudioUtils.normalizeLevel(rms, currentFloor);
+                overlayController.setAudioLevel(level);
+            }
+            int byteLen = HeySovraAudioUtils.shortsToLittleEndianBytes(block, read, frameBuf);
 
             if (!started) {
                 waitBlocks++;
                 if (rms >= threshold) {
                     started = true;
                     peakRms = rms;
-                    for (byte[] prior : preRoll) cmdBuf.write(prior, 0, prior.length);
-                    preRoll.clear();
-                    cmdBuf.write(pcmBytes, 0, pcmBytes.length);
+                    int startIdx = (preRollHead - preRollCount + PRE_ROLL_BLOCKS) % PRE_ROLL_BLOCKS;
+                    for (int i = 0; i < preRollCount; i++) {
+                        int slot = (startIdx + i) % PRE_ROLL_BLOCKS;
+                        cmdBuf.write(preRollRing[slot], 0, preRollLens[slot]);
+                    }
+                    preRollHead = 0;
+                    preRollCount = 0;
+                    cmdBuf.write(frameBuf, 0, byteLen);
                     recordedBlocks = 1;
                 } else {
                     currentFloor = HeySovraAudioUtils.updateNoiseFloor(currentFloor, rms);
-                    if (preRoll.size() >= PRE_ROLL_BLOCKS) preRoll.removeFirst();
-                    preRoll.addLast(pcmBytes);
+                    System.arraycopy(frameBuf, 0, preRollRing[preRollHead], 0, byteLen);
+                    preRollLens[preRollHead] = byteLen;
+                    preRollHead = (preRollHead + 1) % PRE_ROLL_BLOCKS;
+                    if (preRollCount < PRE_ROLL_BLOCKS) preRollCount++;
                     if (waitBlocks >= startWaitBlocks) break;
                 }
             } else {
-                cmdBuf.write(pcmBytes, 0, pcmBytes.length);
+                cmdBuf.write(frameBuf, 0, byteLen);
                 recordedBlocks++;
                 if (rms > peakRms) peakRms = rms;
                 if (rms >= threshold * 0.72) {
@@ -1053,10 +1707,15 @@ public final class HeySovraWakeService extends Service {
             }
         }
 
+        if (overlayController != null) {
+            overlayController.setAudioLevel(0f);
+        }
         if (stopRequested
                 || activeInAppSession != null
                 || overlayDismissSeq.get() != startDismissSeq
-                || overlayTypedInterrupt) {
+                || overlayTypedInterrupt
+                || overlayReplyInProgress
+                || shouldYieldMicrophoneNow()) {
             return null;
         }
         byte[] commandBytes = cmdBuf.toByteArray();
@@ -1067,7 +1726,7 @@ public final class HeySovraWakeService extends Service {
     }
 
     private void runManualOrFollowupCommand(
-            AudioRecord recorder, short[] block, double noiseFloor, boolean playChime) {
+            AudioRecord recorder, short[] block, byte[] frameBuf, double noiseFloor, boolean playChime) {
         ensureWakeLockHeld();
         double currentFloor = noiseFloor;
         int sessionDismissSeq = overlayDismissSeq.get();
@@ -1075,6 +1734,7 @@ public final class HeySovraWakeService extends Service {
         if (shouldShowOverlayNow()) {
             boolean reset = !activeOverlaySession || (overlayController != null && !overlayController.isShowingOrPending());
             activeOverlaySession = true;
+            overlayController.setActiveHostName(activeHostName);
             overlayController.showListeningSession(reset);
         }
 
@@ -1083,7 +1743,9 @@ public final class HeySovraWakeService extends Service {
                         && !stopRequested
                         && activeInAppSession == null
                         && overlayDismissSeq.get() == sessionDismissSeq
-                        && !overlayTypedInterrupt;
+                        && !overlayTypedInterrupt
+                        && !overlayReplyInProgress
+                        && !shouldYieldMicrophoneNow();
                 bareRetry++) {
             setStatus(HeySovraPrefs.STATUS_WAKE, "");
             if (activeOverlaySession && overlayController != null) {
@@ -1092,16 +1754,18 @@ public final class HeySovraWakeService extends Service {
             if (playChime || bareRetry > 0) {
                 suppressMicUntilMs = System.currentTimeMillis() + 1_500L;
                 speaker.playWakeChimeBlocking();
-                // Chime yankısı sönene kadar kısa bekleme + mikrofon tamponunu boşalt.
                 drainRecorder(recorder, block, 220L);
+            }
+            if (overlayTypedInterrupt || overlayReplyInProgress) {
+                return;
             }
             suppressMicUntilMs = 0L;
 
-            CapturedCommand captured = captureCommandClip(recorder, block, currentFloor, CMD_START_WAIT_BLOCKS);
-            if (stopRequested || activeInAppSession != null) return;
-            if (overlayDismissSeq.get() != sessionDismissSeq || overlayTypedInterrupt) {
+            CapturedCommand captured = captureCommandClip(recorder, block, frameBuf, currentFloor, CMD_START_WAIT_BLOCKS);
+            if (stopRequested || activeInAppSession != null || shouldYieldMicrophoneNow()) return;
+            if (overlayDismissSeq.get() != sessionDismissSeq || overlayTypedInterrupt || overlayReplyInProgress) {
                 overlayTypedInterrupt = false;
-                if (prefs.isEnabled()) {
+                if (prefs.isEnabled() && !overlayReplyInProgress) {
                     setStatus(desktopConnected ? HeySovraPrefs.STATUS_LISTENING : HeySovraPrefs.STATUS_OFFLINE, "");
                 }
                 return;
@@ -1144,8 +1808,12 @@ public final class HeySovraWakeService extends Service {
                 overlayController.setPhase(HeySovraOverlayState.Phase.THINKING, "");
             }
             setStatus(HeySovraPrefs.STATUS_THINKING, "");
-            HeySovraHostRpc.VoiceClipResponse response =
-                    hostRpc.processVoiceClip(b64, SAMPLE_RATE, "command", "wake-mobile", true);
+            List<HeySovraContextCapture.Attachment> pendingAttachments =
+                    (activeOverlaySession && overlayController != null)
+                            ? overlayController.takePendingAttachments()
+                            : Collections.emptyList();
+            HeySovraHostRpc.VoiceClipResponse response = hostRpc.processVoiceClip(
+                    b64, SAMPLE_RATE, "command", "wake-mobile", true, pendingAttachments);
 
             logI("Command RPC result ok=" + response.ok
                     + " offline=" + response.offline
@@ -1154,7 +1822,13 @@ public final class HeySovraWakeService extends Service {
                     + " replyLen=" + response.reply.length()
                     + (response.error.isEmpty() ? "" : " err=" + response.error));
 
-            if (stopRequested || activeInAppSession != null || overlayDismissSeq.get() != sessionDismissSeq) return;
+            if (stopRequested
+                    || activeInAppSession != null
+                    || overlayDismissSeq.get() != sessionDismissSeq
+                    || overlayTypedInterrupt
+                    || overlayReplyInProgress) {
+                return;
+            }
             if (response.unsupported) {
                 if (activeOverlaySession && overlayController != null) {
                     overlayController.setPhase(HeySovraOverlayState.Phase.ERROR, response.error);
@@ -1165,6 +1839,12 @@ public final class HeySovraWakeService extends Service {
                 return;
             }
             if (response.offline) {
+                String localTranscript = HeySovraLocalWakeGate.transcribeClipOnDevice(
+                        this, main, normalized, SAMPLE_RATE);
+                if (!localTranscript.isEmpty()
+                        && tryHandleOfflineFallback(localTranscript, sessionDismissSeq)) {
+                    return;
+                }
                 if (activeOverlaySession && overlayController != null) {
                     overlayController.setPhase(HeySovraOverlayState.Phase.ERROR, "Bilgisayarına şu an ulaşılamıyor.");
                     overlayController.scheduleAutoDismiss(3_000L);
@@ -1184,10 +1864,9 @@ public final class HeySovraWakeService extends Service {
                 return;
             }
 
-            // Kullanıcı uyanma sesini duymayıp tekrar yalnızca "Hey Sovra" dediyse sohbete anlamsız
-            // mesaj olarak işlemek yerine bir kez daha uyanma tonu çalıp asıl komutu dinle.
             if (isBareWakeTranscript(response.transcript)) {
                 logI("Bare wake word repeated during command listen (retry=" + bareRetry + "); re-prompting");
+                restoreOverlayAttachmentsIfAlive(pendingAttachments, sessionDismissSeq);
                 if (bareRetry < MAX_BARE_WAKE_RETRIES) {
                     continue;
                 }
@@ -1209,10 +1888,23 @@ public final class HeySovraWakeService extends Service {
             }
             if (!response.reply.isEmpty() || !response.audioBase64.isEmpty()) {
                 String effectiveCmd = !response.commandText.isEmpty() ? response.commandText : response.transcript;
-                boolean allowFollowup = shouldContinueFollowup(prefs.isEnabled(), response.sessionEnded, effectiveCmd);
-                deliverReply(response, !allowFollowup, response.sessionEnded || !allowFollowup, sessionDismissSeq);
-                if (allowFollowup && sessionDismissSeq == overlayDismissSeq.get()) {
-                    runFollowupConversationLoop(recorder, block, currentFloor);
+                boolean effectiveAutoRelisten = response.autoRelisten || streamingReplyAutoRelisten;
+                boolean allowFollowup = shouldAutoRelisten(
+                        prefs.isEnabled(), response.sessionEnded, effectiveAutoRelisten, effectiveCmd);
+                boolean isOneShot = !prefs.isEnabled();
+                deliverReply(
+                        response,
+                        !allowFollowup,
+                        response.sessionEnded || (!allowFollowup && !isOneShot),
+                        sessionDismissSeq,
+                        isOneShot);
+                if (allowFollowup
+                        && !bargeInInterrupted
+                        && sessionDismissSeq == overlayDismissSeq.get()
+                        && !overlayTypedInterrupt
+                        && !overlayReplyInProgress) {
+                    runFollowupConversationLoop(
+                            recorder, block, frameBuf, currentFloor, effectiveAutoRelisten);
                 }
             } else {
                 if (activeOverlaySession && overlayController != null) {
@@ -1230,36 +1922,46 @@ public final class HeySovraWakeService extends Service {
         }
     }
 
-    /**
-     * Ekran kapalıyken yanıt okunduktan sonra sessiz 6 sn'lik devam konuşması penceresi açar.
-     * Kullanıcı 6 sn içinde yanıt verirse aynı canlı konuşmayı kesintisiz sürdürür (en fazla 5 tur);
-     * sessiz kalırsa sessizce bekleme (standby) moduna döner.
-     */
-    private void runFollowupConversationLoop(AudioRecord recorder, short[] block, double noiseFloor) {
+    private void runFollowupConversationLoop(
+            AudioRecord recorder,
+            short[] block,
+            byte[] frameBuf,
+            double noiseFloor,
+            boolean allowOneShotRelisten) {
         double currentFloor = noiseFloor;
         boolean endedWithErrorState = false;
         int loopDismissSeq = overlayDismissSeq.get();
+        boolean oneShotRelistenPending = allowOneShotRelisten;
 
         for (int turn = 0;
                 turn < MAX_FOLLOWUP_TURNS
                         && !stopRequested
                         && activeInAppSession == null
-                        && prefs.isEnabled()
+                        && (prefs.isEnabled() || oneShotRelistenPending)
                         && overlayDismissSeq.get() == loopDismissSeq
-                        && !overlayTypedInterrupt;
+                        && !overlayTypedInterrupt
+                        && !overlayReplyInProgress
+                        && !shouldYieldMicrophoneNow();
                 turn++) {
+            oneShotRelistenPending = false;
+            bargeInInterrupted = false;
+            streamingReplyAutoRelisten = false;
             ensureWakeLockHeld();
             setStatus(HeySovraPrefs.STATUS_WAKE, "");
             if (activeOverlaySession && overlayController != null) {
                 overlayController.setPhase(HeySovraOverlayState.Phase.LISTENING, "");
             }
             drainRecorder(recorder, block, 200L);
+            if (overlayTypedInterrupt || overlayReplyInProgress) {
+                return;
+            }
             suppressMicUntilMs = 0L;
 
             logI("Opening silent follow-up window turn=" + (turn + 1) + "/" + MAX_FOLLOWUP_TURNS);
-            CapturedCommand captured = captureCommandClip(recorder, block, currentFloor, FOLLOWUP_START_WAIT_BLOCKS);
-            if (stopRequested || activeInAppSession != null) return;
-            if (overlayDismissSeq.get() != loopDismissSeq || overlayTypedInterrupt) {
+            CapturedCommand captured = captureCommandClip(
+                    recorder, block, frameBuf, currentFloor, FOLLOWUP_START_WAIT_BLOCKS);
+            if (stopRequested || activeInAppSession != null || shouldYieldMicrophoneNow()) return;
+            if (overlayDismissSeq.get() != loopDismissSeq || overlayTypedInterrupt || overlayReplyInProgress) {
                 overlayTypedInterrupt = false;
                 return;
             }
@@ -1285,8 +1987,12 @@ public final class HeySovraWakeService extends Service {
                 overlayController.setPhase(HeySovraOverlayState.Phase.THINKING, "");
             }
             setStatus(HeySovraPrefs.STATUS_THINKING, "");
-            HeySovraHostRpc.VoiceClipResponse response =
-                    hostRpc.processVoiceClip(b64, SAMPLE_RATE, "command", "wake-mobile", true);
+            List<HeySovraContextCapture.Attachment> followupAttachments =
+                    (activeOverlaySession && overlayController != null)
+                            ? overlayController.takePendingAttachments()
+                            : Collections.emptyList();
+            HeySovraHostRpc.VoiceClipResponse response = hostRpc.processVoiceClip(
+                    b64, SAMPLE_RATE, "command", "wake-mobile", true, followupAttachments);
 
             logI("Follow-up RPC result turn=" + (turn + 1)
                     + " ok=" + response.ok
@@ -1295,7 +2001,13 @@ public final class HeySovraWakeService extends Service {
                     + " transcript=" + clip(response.transcript, 64)
                     + " replyLen=" + response.reply.length());
 
-            if (stopRequested || activeInAppSession != null || overlayDismissSeq.get() != loopDismissSeq) return;
+            if (stopRequested
+                    || activeInAppSession != null
+                    || overlayDismissSeq.get() != loopDismissSeq
+                    || overlayTypedInterrupt
+                    || overlayReplyInProgress) {
+                return;
+            }
             if (response.unsupported) {
                 if (activeOverlaySession && overlayController != null) {
                     overlayController.setPhase(HeySovraOverlayState.Phase.ERROR, response.error);
@@ -1307,6 +2019,12 @@ public final class HeySovraWakeService extends Service {
                 break;
             }
             if (response.offline) {
+                String localTranscript = HeySovraLocalWakeGate.transcribeClipOnDevice(
+                        this, main, normalized, SAMPLE_RATE);
+                if (!localTranscript.isEmpty()
+                        && tryHandleOfflineFallback(localTranscript, loopDismissSeq)) {
+                    break;
+                }
                 if (activeOverlaySession && overlayController != null) {
                     overlayController.setPhase(HeySovraOverlayState.Phase.ERROR, response.error);
                     overlayController.scheduleAutoDismiss(3_000L);
@@ -1329,7 +2047,8 @@ public final class HeySovraWakeService extends Service {
 
             if (isBareWakeTranscript(response.transcript)) {
                 logI("Bare wake word in follow-up window; switching to fresh command listen");
-                runManualOrFollowupCommand(recorder, block, currentFloor, true);
+                restoreOverlayAttachmentsIfAlive(followupAttachments, loopDismissSeq);
+                runManualOrFollowupCommand(recorder, block, frameBuf, currentFloor, true);
                 return;
             }
 
@@ -1338,10 +2057,13 @@ public final class HeySovraWakeService extends Service {
             }
             if (!response.reply.isEmpty() || !response.audioBase64.isEmpty()) {
                 String effectiveCmd = !response.commandText.isEmpty() ? response.commandText : response.transcript;
-                boolean endNow = !shouldContinueFollowup(prefs.isEnabled(), response.sessionEnded, effectiveCmd);
+                boolean effectiveAutoRelisten = response.autoRelisten || streamingReplyAutoRelisten;
+                boolean endNow = !shouldAutoRelisten(
+                        prefs.isEnabled(), response.sessionEnded, effectiveAutoRelisten, effectiveCmd);
+                oneShotRelistenPending = effectiveAutoRelisten && !prefs.isEnabled() && !endNow;
                 deliverReply(response, endNow, response.sessionEnded || endNow, loopDismissSeq);
-                if (endNow) {
-                    logI("Conversation ended by user command; exiting follow-up loop");
+                if (endNow || bargeInInterrupted) {
+                    logI("Conversation ended by user command or barge-in; exiting follow-up loop");
                     break;
                 }
             } else {
@@ -1355,7 +2077,8 @@ public final class HeySovraWakeService extends Service {
                 && activeOverlaySession
                 && overlayController != null
                 && overlayDismissSeq.get() == loopDismissSeq
-                && !overlayTypedInterrupt) {
+                && !overlayTypedInterrupt
+                && !overlayReplyInProgress) {
             overlayController.setPhase(HeySovraOverlayState.Phase.IDLE, "");
             if (!overlayController.isUserComposingText()) {
                 overlayController.scheduleAutoDismiss(3_200L);
@@ -1363,18 +2086,13 @@ public final class HeySovraWakeService extends Service {
             }
         }
 
-        if (!endedWithErrorState && !stopRequested && activeInAppSession == null && prefs.isEnabled()) {
+        if (!endedWithErrorState
+                && !stopRequested
+                && activeInAppSession == null
+                && !overlayReplyInProgress
+                && prefs.isEnabled()) {
             setStatus(desktopConnected ? HeySovraPrefs.STATUS_LISTENING : HeySovraPrefs.STATUS_OFFLINE, "");
         }
-    }
-
-    private void deliverReply(HeySovraHostRpc.VoiceClipResponse response, boolean resetToStandby) {
-        deliverReply(response, resetToStandby, response != null && response.sessionEnded, overlayDismissSeq.get());
-    }
-
-    private void deliverReply(
-            HeySovraHostRpc.VoiceClipResponse response, boolean resetToStandby, boolean sessionEnded) {
-        deliverReply(response, resetToStandby, sessionEnded, overlayDismissSeq.get());
     }
 
     private void deliverReply(
@@ -1382,20 +2100,66 @@ public final class HeySovraWakeService extends Service {
             boolean resetToStandby,
             boolean sessionEnded,
             int expectedDismissSeq) {
+        deliverReply(response, resetToStandby, sessionEnded, expectedDismissSeq, false);
+    }
+
+    private void deliverReply(
+            HeySovraHostRpc.VoiceClipResponse response,
+            boolean resetToStandby,
+            boolean sessionEnded,
+            int expectedDismissSeq,
+            boolean keepOverlayForOneShot) {
         ensureWakeLockHeld();
         if (!response.transcript.isEmpty()) prefs.setLastTranscript(response.transcript);
         if (!response.reply.isEmpty()) prefs.setLastReply(response.reply);
         prefs.setLastError("");
         prefs.setLastConversation(response.hostId, response.conversationId);
 
-        postReplyNotification(response.transcript, response.reply, response.hostId, response.conversationId);
-        emitBridgeEvent("reply", response.transcript, response.reply, response.conversationId, sessionEnded);
+        boolean willSpeakNatively = shouldSpeakNow()
+                && (!response.audioBase64.isEmpty() || !response.reply.isEmpty());
+
+        HeySovraPhoneActions.ActionResult clientActionResult = null;
+        if (response.clientAction != null && claimClientActionExecution(response.replyMessageId)) {
+            clientActionResult = HeySovraPhoneActions.execute(this, response.clientAction);
+            logI("Executed native clientAction=" + response.clientAction.type
+                    + " ok=" + clientActionResult.ok + " msg=" + clientActionResult.message);
+        }
+
+        String effectiveReplyText = response.reply;
+        if (clientActionResult != null && !clientActionResult.message.isEmpty()) {
+            if (effectiveReplyText.isEmpty()
+                    || HeySovraPhoneActions.ACTION_READ_NOTIFICATIONS.equals(response.clientAction.type)
+                    || !clientActionResult.ok) {
+                effectiveReplyText = effectiveReplyText.isEmpty()
+                        ? clientActionResult.message
+                        : effectiveReplyText + "\n" + clientActionResult.message;
+            }
+        }
+        if (!effectiveReplyText.isEmpty()) {
+            prefs.setLastReply(effectiveReplyText);
+        }
+
+        postReplyNotification(response.transcript, effectiveReplyText, response.hostId, response.conversationId);
+        emitBridgeEvent(
+                "reply",
+                response.transcript,
+                effectiveReplyText,
+                response.conversationId,
+                sessionEnded,
+                response.replyMessageId,
+                willSpeakNatively,
+                response.clientAction,
+                clientActionResult);
+
+        boolean hasPendingApprovals = response.pendingConfirmation != null
+                || !response.pendingPermissions.isEmpty();
 
         boolean allowOverlay = expectedDismissSeq == overlayDismissSeq.get()
                 && overlayController != null
                 && (activeOverlaySession || shouldShowOverlayNow());
         if (allowOverlay) {
             activeOverlaySession = true;
+            overlayController.setActiveHostName(activeHostName);
             if (!overlayController.isShowingOrPending()) {
                 overlayController.showListeningSession(false);
             }
@@ -1405,27 +2169,44 @@ public final class HeySovraWakeService extends Service {
                 overlayController.appendUserMessage(userText);
             }
             overlayController.appendAssistantReply(
-                    response.reply,
+                    effectiveReplyText,
                     response.hostId,
                     response.conversationId,
                     response.dispatchedProjectName,
                     response.dispatchedTaskTitle);
+            overlayController.setApprovalState(
+                    response.pendingConfirmation, response.pendingPermissions);
             overlayController.setPhase(HeySovraOverlayState.Phase.SPEAKING, "");
         }
 
-        if (shouldSpeakNow()) {
-            speakBlocking(response.audioBase64, response.audioMimeType, response.reply);
+        if (willSpeakNatively || (shouldSpeakNow() && !effectiveReplyText.isEmpty() && response.reply.isEmpty())) {
+            String turnKey = !response.replyMessageId.isEmpty() ? response.replyMessageId : activeStreamingTurnKey;
+            if (speaker != null && !turnKey.isEmpty() && speaker.hasActiveStreamFor(turnKey)) {
+                ensureWakeLockHeld();
+                setStatus(HeySovraPrefs.STATUS_SPEAKING, "");
+                suppressMicUntilMs = System.currentTimeMillis() + 65_000L;
+                try {
+                    speaker.awaitActiveTurnBlocking(60_000L);
+                } finally {
+                    suppressMicUntilMs = System.currentTimeMillis() + ECHO_COOLDOWN_MS;
+                }
+            } else {
+                speakBlocking(response.audioBase64, response.audioMimeType, effectiveReplyText);
+            }
         }
 
         if (allowOverlay && expectedDismissSeq == overlayDismissSeq.get()) {
-            if (sessionEnded) {
+            if (sessionEnded && !hasPendingApprovals) {
                 activeOverlaySession = false;
                 overlayController.scheduleAutoDismiss(450L);
             } else if (resetToStandby) {
                 overlayController.setPhase(HeySovraOverlayState.Phase.IDLE, "");
-                if (!overlayController.isUserComposingText()) {
-                    overlayController.scheduleAutoDismiss(3_200L);
-                    activeOverlaySession = false;
+                if (!overlayController.isUserComposingText() && !overlayController.hasPendingApprovals()) {
+                    long dismissDelay = keepOverlayForOneShot ? ONE_SHOT_OVERLAY_KEEPALIVE_MS : 3_200L;
+                    overlayController.scheduleAutoDismiss(dismissDelay);
+                    if (!keepOverlayForOneShot) {
+                        activeOverlaySession = false;
+                    }
                 }
             }
         }
@@ -1438,14 +2219,25 @@ public final class HeySovraWakeService extends Service {
     private boolean shouldShowOverlayNow() {
         return overlayController != null
                 && HeySovraOverlayState.shouldShowSystemOverlay(
-                        overlayController.canDrawOverlays(), isScreenInteractive(), isAppForeground());
+                        overlayController.canDrawOverlays(),
+                        isScreenInteractive(),
+                        isAppForeground(),
+                        isDeviceLocked());
     }
 
-    private void handleOverlayTypedText(String text) {
+    private void handleOverlayTypedText(
+            String text, List<HeySovraContextCapture.Attachment> attachments) {
         String clean = text == null ? "" : text.trim();
-        if (clean.isEmpty() || stopRequested || hostRpc == null || overlayController == null) return;
+        boolean hasAttachments = attachments != null && !attachments.isEmpty();
+        if ((clean.isEmpty() && !hasAttachments)
+                || stopRequested
+                || hostRpc == null
+                || overlayController == null) {
+            return;
+        }
         ensureWakeLockHeld();
         overlayTypedInterrupt = true;
+        overlayReplyInProgress = true;
         int opDismissSeq = overlayDismissSeq.get();
         activeOverlaySession = true;
         overlayController.cancelScheduledAutoDismiss();
@@ -1455,25 +2247,296 @@ public final class HeySovraWakeService extends Service {
         setStatus(HeySovraPrefs.STATUS_THINKING, "");
 
         overlayRpcExecutor.execute(() -> {
-            HeySovraHostRpc.VoiceClipResponse response =
-                    hostRpc.sendMessage(clean, "wake-mobile", true);
-            if (stopRequested || opDismissSeq != overlayDismissSeq.get()) {
-                return;
-            }
-            if (response.unsupported || response.offline || !response.ok) {
-                String msg = !response.error.isEmpty()
-                        ? response.error
-                        : (response.offline ? "Masaüstü çevrimdışı" : "Yanıt alınamadı");
-                overlayController.setPhase(HeySovraOverlayState.Phase.ERROR, msg);
-                setStatus(response.offline ? HeySovraPrefs.STATUS_OFFLINE : HeySovraPrefs.STATUS_ERROR, msg);
-                return;
-            }
-            boolean endNow = response.sessionEnded || WakeWordMatcher.isCloseCommand(clean);
-            deliverReply(response, endNow, endNow, opDismissSeq);
-            if (!endNow && activeOverlaySession && overlayController.isShowingOrPending()) {
-                overlayController.setPhase(HeySovraOverlayState.Phase.IDLE, "");
+            try {
+                bargeInInterrupted = false;
+                streamingReplyAutoRelisten = false;
+                if (!desktopConnected && tryHandleOfflineFallback(clean, opDismissSeq)) {
+                    return;
+                }
+                HeySovraHostRpc.VoiceClipResponse response =
+                        hostRpc.sendMessage(clean, "wake-mobile", true, attachments);
+                if (stopRequested || opDismissSeq != overlayDismissSeq.get()) {
+                    return;
+                }
+                if (response.offline && tryHandleOfflineFallback(clean, opDismissSeq)) {
+                    return;
+                }
+                if (response.unsupported || response.offline || !response.ok) {
+                    String msg = !response.error.isEmpty()
+                            ? response.error
+                            : (response.offline ? "Masaüstü çevrimdışı" : "Yanıt alınamadı");
+                    overlayController.setPhase(HeySovraOverlayState.Phase.ERROR, msg);
+                    setStatus(response.offline ? HeySovraPrefs.STATUS_OFFLINE : HeySovraPrefs.STATUS_ERROR, msg);
+                    return;
+                }
+                boolean endNow = response.sessionEnded || WakeWordMatcher.isCloseCommand(clean);
+                boolean effectiveAutoRelisten = response.autoRelisten || streamingReplyAutoRelisten;
+                deliverReply(response, endNow, endNow, opDismissSeq);
+                if (!endNow && effectiveAutoRelisten && !bargeInInterrupted && !stopRequested) {
+                    manualListenRequested = true;
+                } else if (!endNow && activeOverlaySession && overlayController.isShowingOrPending()) {
+                    overlayController.setPhase(HeySovraOverlayState.Phase.IDLE, "");
+                }
+            } finally {
+                overlayReplyInProgress = false;
+                overlayTypedInterrupt = false;
             }
         });
+    }
+
+    /**
+     * Hem Mac hem Huawei çevrimdışıyken yerel telefon komutlarını ve Atlas not kuyruğunu çalıştırır.
+     * İşlendiyse `true` döner (hata/çevrimdışı uyarısı gösterilmez).
+     */
+    private boolean tryHandleOfflineFallback(String rawText, int expectedDismissSeq) {
+        HeySovraOfflineFallback.ExecutionResult res =
+                HeySovraOfflineFallback.execute(this, prefs, rawText);
+        if (!res.handled) return false;
+
+        logI("Executed offline fallback queuedAtlasNote=" + res.queuedAtlasNote
+                + " ok=" + res.ok + " reply=" + clip(res.replyText, 64));
+        String cleanUser = rawText == null ? "" : rawText.trim();
+        if (!cleanUser.isEmpty()) prefs.setLastTranscript(cleanUser);
+        if (!res.replyText.isEmpty()) prefs.setLastReply(res.replyText);
+        prefs.setLastError("");
+
+        boolean willSpeak = shouldSpeakNow() && !res.replyText.isEmpty();
+        emitBridgeEvent(
+                "reply",
+                cleanUser,
+                res.replyText,
+                "",
+                false,
+                "",
+                willSpeak,
+                res.clientAction,
+                null);
+
+        boolean allowOverlay = expectedDismissSeq == overlayDismissSeq.get()
+                && overlayController != null
+                && (activeOverlaySession || shouldShowOverlayNow());
+        if (allowOverlay) {
+            activeOverlaySession = true;
+            overlayController.setActiveHostName("Çevrimdışı · Yerel");
+            if (!overlayController.isShowingOrPending()) {
+                overlayController.showListeningSession(false);
+            }
+            overlayController.cancelScheduledAutoDismiss();
+            if (!cleanUser.isEmpty()) {
+                overlayController.appendUserMessage(cleanUser);
+            }
+            overlayController.appendAssistantReply(res.replyText, "", "", "", "");
+            overlayController.setPhase(HeySovraOverlayState.Phase.SPEAKING, "");
+        }
+
+        if (willSpeak) {
+            speakBlocking("", "audio/wav", res.replyText);
+        }
+
+        if (allowOverlay && expectedDismissSeq == overlayDismissSeq.get()) {
+            overlayController.setPhase(HeySovraOverlayState.Phase.IDLE, "");
+            if (!overlayController.isUserComposingText()) {
+                overlayController.scheduleAutoDismiss(3_200L);
+                activeOverlaySession = false;
+            }
+        }
+        if (!stopRequested && prefs.isEnabled()) {
+            setStatus(HeySovraPrefs.STATUS_OFFLINE, "");
+        }
+        return true;
+    }
+
+    /** Mac veya Huawei tekrar bağlandığında çevrimdışı kuyruktaki Atlas notlarını otomatik gönderir. */
+    private void flushPendingOfflineAtlasNotesAsync() {
+        if (stopRequested || prefs == null || hostRpc == null) return;
+        if (prefs.getPendingOfflineNoteCount() <= 0) return;
+        if (!flushingOfflineNotes.compareAndSet(false, true)) return;
+        try {
+            overlayRpcExecutor.execute(() -> {
+                try {
+                    List<HeySovraPrefs.OfflineAtlasNote> pending = prefs.loadPendingOfflineAtlasNotes();
+                    int sentCount = 0;
+                    for (HeySovraPrefs.OfflineAtlasNote note : pending) {
+                        if (stopRequested || !desktopConnected || !hostRpc.isConnected()) {
+                            break;
+                        }
+                        HeySovraHostRpc.VoiceClipResponse res = hostRpc.sendMessage(
+                                "Atlas'a not al: " + note.text, "wake-mobile", false);
+                        if (res.ok) {
+                            prefs.removePendingOfflineAtlasNote(note.id);
+                            sentCount++;
+                        } else if (res.offline) {
+                            break;
+                        }
+                    }
+                    if (sentCount > 0) {
+                        logI("Flushed " + sentCount + " queued offline Atlas note(s) on reconnect");
+                        emitBridgeEvent(
+                                "status",
+                                prefs.getLastTranscript(),
+                                prefs.getLastReply(),
+                                prefs.getLastConversationId(),
+                                false,
+                                "",
+                                false);
+                    }
+                } finally {
+                    flushingOfflineNotes.set(false);
+                }
+            });
+        } catch (RuntimeException rejected) {
+            flushingOfflineNotes.set(false);
+        }
+    }
+
+    /** Wave 3 akışlı (chunked) TTS ses parçalarını sıralı oynatıcı kuyruğuna ekler. */
+    private void handleStreamingAudioChunk(HeySovraHostRpc.AudioChunkEvent chunk) {
+        if (chunk == null || stopRequested || !running || activeInAppSession != null) return;
+        if (chunk.autoRelisten) {
+            streamingReplyAutoRelisten = true;
+        }
+        // Uygulama ön planda ve kayan yerel panel açık değilse WebView akışlı parçaları çalar (çift sesi önle).
+        boolean handleNatively = activeOverlaySession
+                || isDeviceLocked()
+                || !isScreenInteractive()
+                || !isAppForeground();
+        if (!handleNatively || !shouldSpeakNow() || speaker == null) {
+            return;
+        }
+
+        String turnKey = chunk.effectiveTurnKey();
+        activeStreamingTurnKey = turnKey;
+        ensureWakeLockHeld();
+        setStatus(HeySovraPrefs.STATUS_SPEAKING, "");
+        if (activeOverlaySession && overlayController != null) {
+            overlayController.setPhase(HeySovraOverlayState.Phase.SPEAKING, "");
+        }
+        suppressMicUntilMs = System.currentTimeMillis() + 65_000L;
+
+        HeySovraSpeaker.QueuedChunk queued = new HeySovraSpeaker.QueuedChunk(
+                turnKey,
+                chunk.chunkIndex,
+                chunk.chunkCount,
+                chunk.isFinalChunk,
+                chunk.autoRelisten,
+                chunk.audioBase64,
+                chunk.audioMimeType,
+                chunk.text);
+        speaker.enqueueChunk(queued, (completedTurn, autoRelisten, wasStopped) -> {
+            if (turnKey.equals(activeStreamingTurnKey)) {
+                activeStreamingTurnKey = "";
+            }
+            suppressMicUntilMs = System.currentTimeMillis() + ECHO_COOLDOWN_MS;
+            if (!wasStopped && autoRelisten && !stopRequested && activeOverlaySession) {
+                streamingReplyAutoRelisten = true;
+            }
+        });
+    }
+
+    private void restoreOverlayAttachmentsIfAlive(
+            List<HeySovraContextCapture.Attachment> attachments, int expectedDismissSeq) {
+        if (attachments == null || attachments.isEmpty() || overlayController == null) return;
+        if (stopRequested || overlayDismissSeq.get() != expectedDismissSeq) return;
+        for (HeySovraContextCapture.Attachment att : attachments) {
+            if (att != null) {
+                overlayController.addAttachment(att);
+            }
+        }
+    }
+
+    private void handleOverlayScreenCapture() {
+        if (stopRequested || overlayController == null) return;
+        activeOverlaySession = true;
+        overlayController.hideForScreenshotAndRun(150L, () -> overlayRpcExecutor.execute(() -> {
+            HeySovraContextCapture.CaptureResult captured = HeySovraContextCapture.captureScreen(this);
+            overlayController.restoreAfterScreenshot();
+            if (captured.ok && captured.attachment != null) {
+                overlayController.addAttachment(captured.attachment);
+            } else {
+                overlayController.showTransientNotice(
+                        captured.error.isEmpty() ? "Ekran görüntüsü alınamadı." : captured.error);
+            }
+        }));
+    }
+
+    private void handleOverlayClipboardRead() {
+        if (stopRequested || overlayController == null) return;
+        activeOverlaySession = true;
+        HeySovraContextCapture.CaptureResult result = HeySovraContextCapture.readClipboard(this);
+        if (result.ok && result.attachment != null) {
+            overlayController.addAttachment(result.attachment);
+        } else {
+            overlayController.showTransientNotice(
+                    result.error.isEmpty() ? "Panoda metin bulunamadı." : result.error);
+        }
+    }
+
+    private void handleOverlayResolveConfirmation(String id, boolean approved) {
+        if (stopRequested || hostRpc == null || overlayController == null) return;
+        ensureWakeLockHeld();
+        int opDismissSeq = overlayDismissSeq.get();
+        overlayController.setPhase(HeySovraOverlayState.Phase.THINKING, "");
+        overlayRpcExecutor.execute(() -> {
+            HeySovraHostRpc.VoiceClipResponse res = hostRpc.resolveConfirmation(id, approved);
+            if (stopRequested || opDismissSeq != overlayDismissSeq.get()) return;
+            if (!res.ok) {
+                overlayController.setPhase(
+                        HeySovraOverlayState.Phase.ERROR,
+                        res.error.isEmpty() ? "Onay gönderilemedi." : res.error);
+                return;
+            }
+            overlayController.setApprovalState(res.pendingConfirmation, res.pendingPermissions);
+            if (!res.reply.isEmpty()) {
+                overlayController.appendAssistantReply(res.reply, res.hostId, res.conversationId, "", "");
+            }
+            if (approved && res.clientAction != null) {
+                executeAndReportClientAction(res.replyMessageId, res.clientAction);
+            }
+            overlayController.setPhase(HeySovraOverlayState.Phase.IDLE, "");
+        });
+    }
+
+    private void handleOverlayResolvePermission(String requestId, String conversationId, boolean approved) {
+        if (stopRequested || hostRpc == null || overlayController == null) return;
+        ensureWakeLockHeld();
+        int opDismissSeq = overlayDismissSeq.get();
+        overlayController.setPhase(HeySovraOverlayState.Phase.THINKING, "");
+        overlayRpcExecutor.execute(() -> {
+            HeySovraHostRpc.VoiceClipResponse res =
+                    hostRpc.resolveAgentPermission(requestId, conversationId, approved);
+            if (stopRequested || opDismissSeq != overlayDismissSeq.get()) return;
+            if (!res.ok) {
+                overlayController.setPhase(
+                        HeySovraOverlayState.Phase.ERROR,
+                        res.error.isEmpty() ? "İzin yanıtı gönderilemedi." : res.error);
+                return;
+            }
+            overlayController.setApprovalState(res.pendingConfirmation, res.pendingPermissions);
+            if (!res.reply.isEmpty()) {
+                overlayController.appendAssistantReply(res.reply, res.hostId, res.conversationId, "", "");
+            }
+            overlayController.setPhase(HeySovraOverlayState.Phase.IDLE, "");
+        });
+    }
+
+    private void executeAndReportClientAction(String messageId, HeySovraPhoneActions.ClientAction action) {
+        if (action == null) return;
+        if (!claimClientActionExecution(messageId)) {
+            logI("Skipped duplicate clientAction=" + action.type + " messageId=" + messageId);
+            return;
+        }
+        HeySovraPhoneActions.ActionResult result = HeySovraPhoneActions.execute(this, action);
+        logI("Event clientAction=" + action.type + " ok=" + result.ok + " msg=" + result.message);
+        emitBridgeEvent(
+                "client-action",
+                "",
+                result.message,
+                "",
+                false,
+                messageId == null ? "" : messageId,
+                false,
+                action,
+                result);
     }
 
     private void openConversationFromOverlay(String hostId, String conversationId) {
@@ -1491,16 +2554,67 @@ public final class HeySovraWakeService extends Service {
         if (hostId != null && !hostId.isEmpty()) {
             openIntent.putExtra(EXTRA_HOST_ID, hostId);
         }
+        boolean started = false;
         try {
             startActivity(openIntent);
-        } catch (RuntimeException ignored) {
+            started = true;
+        } catch (RuntimeException error) {
+            logW("openConversationFromOverlay startActivity blocked: " + error.getClass().getSimpleName());
+        }
+        if (!started) {
+            postOpenConversationFallbackNotification(hostId, conversationId);
+        } else if (main != null) {
+            // HyperOS / Android 10+ arka plandan aktivite başlatmayı sessizce engellediyse
+            // 600 ms sonra uygulama öne gelmediyse dokunarak açma bildirimi düş.
+            main.postDelayed(() -> {
+                if (!AgentNotifyBridge.isAppVisible()) {
+                    postOpenConversationFallbackNotification(hostId, conversationId);
+                }
+            }, 600L);
+        }
+    }
+
+    private void postOpenConversationFallbackNotification(String hostId, String conversationId) {
+        if (Build.VERSION.SDK_INT >= 33
+                && ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
+                        != PackageManager.PERMISSION_GRANTED) {
+            return;
+        }
+        if (!NotificationManagerCompat.from(this).areNotificationsEnabled()) return;
+        ensureChannels(this);
+
+        Intent openIntent = new Intent(this, MainActivity.class)
+                .setAction(ACTION_OPEN_HEY_SOVRA)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+        if (conversationId != null && !conversationId.isEmpty()) {
+            openIntent.putExtra(EXTRA_CONVERSATION_ID, conversationId);
+        }
+        if (hostId != null && !hostId.isEmpty()) {
+            openIntent.putExtra(EXTRA_HOST_ID, hostId);
+        }
+        PendingIntent pending = PendingIntent.getActivity(
+                this,
+                OPEN_FALLBACK_NOTIFICATION_ID,
+                openIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+
+        Notification notification = new NotificationCompat.Builder(this, CHANNEL_REPLY)
+                .setSmallIcon(R.drawable.ic_stat_agent)
+                .setContentTitle("Sovra'da Aç")
+                .setContentText("Başlatılan görevi açmak için dokun")
+                .setAutoCancel(true)
+                .setPriority(NotificationCompat.PRIORITY_HIGH)
+                .setContentIntent(pending)
+                .build();
+        try {
+            NotificationManagerCompat.from(this).notify(OPEN_FALLBACK_NOTIFICATION_ID, notification);
+        } catch (SecurityException ignored) {
         }
     }
 
     private boolean shouldSpeakNow() {
         if (prefs.isSpeakWhenLocked()) return true;
-        KeyguardManager km = (KeyguardManager) getSystemService(Context.KEYGUARD_SERVICE);
-        return km == null || !km.isKeyguardLocked();
+        return !isDeviceLocked();
     }
 
     private boolean isScreenInteractive() {
@@ -1522,22 +2636,7 @@ public final class HeySovraWakeService extends Service {
     }
 
     private boolean isAppForeground() {
-        try {
-            ActivityManager am = (ActivityManager) getSystemService(Context.ACTIVITY_SERVICE);
-            if (am == null) return false;
-            List<ActivityManager.RunningAppProcessInfo> processes = am.getRunningAppProcesses();
-            if (processes == null) return false;
-            String pkg = getPackageName();
-            for (ActivityManager.RunningAppProcessInfo proc : processes) {
-                if (proc != null
-                        && pkg.equals(proc.processName)
-                        && proc.importance == ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND) {
-                    return true;
-                }
-            }
-        } catch (Throwable ignored) {
-        }
-        return false;
+        return AgentNotifyBridge.isAppVisible();
     }
 
     private PowerManager.WakeLock acquireTemporaryAnnouncementWakeLock() {
@@ -1568,9 +2667,17 @@ public final class HeySovraWakeService extends Service {
             }
         }
 
+        SovraWearCompanion.forwardAnnouncementToWatchAsync(this, messageId, cleanAudio, audioMimeType, cleanText);
+
         // Ekran açık, kilit kapalı ve uygulama ön plandaysa WebView anonsu çalacağı için çift sesi önle.
         if (isScreenInteractive() && !isDeviceLocked() && isAppForeground()) {
             logI("Skipping native announcement audio while app is interactive in foreground");
+            return;
+        }
+
+        // Kilitli ekranda sesli yanıt tercihi kapalıysa anonsu da seslendirme.
+        if (!shouldSpeakNow()) {
+            logI("Skipping native announcement audio because device is locked and speakWhenLocked=false");
             return;
         }
 
@@ -1582,19 +2689,10 @@ public final class HeySovraWakeService extends Service {
             if (!cleanText.isEmpty() && prefs != null) {
                 prefs.setLastReply(cleanText);
             }
+            emitBridgeEvent("announcement-played", "", cleanText, "", false, messageId, true);
             setStatus(HeySovraPrefs.STATUS_SPEAKING, "");
             suppressMicUntilMs = System.currentTimeMillis() + 65_000L;
-            CountDownLatch latch = new CountDownLatch(1);
-            if (!cleanAudio.isEmpty()) {
-                speaker.playBase64Audio(cleanAudio, audioMimeType, latch::countDown);
-            } else {
-                speaker.speakFallbackText(cleanText, latch::countDown);
-            }
-            try {
-                latch.await(60, TimeUnit.SECONDS);
-            } catch (InterruptedException ignored) {
-                Thread.currentThread().interrupt();
-            }
+            speaker.speakBlocking(cleanAudio, audioMimeType, cleanText);
         } finally {
             suppressMicUntilMs = System.currentTimeMillis() + ECHO_COOLDOWN_MS;
             if (!stopRequested && running && HeySovraPrefs.STATUS_SPEAKING.equals(liveState)) {
@@ -1622,34 +2720,25 @@ public final class HeySovraWakeService extends Service {
     }
 
     private void speakBlocking(String audioBase64, String audioMimeType, String fallbackText) {
+        if (speaker == null) return;
         ensureWakeLockHeld();
         setStatus(HeySovraPrefs.STATUS_SPEAKING, "");
         suppressMicUntilMs = System.currentTimeMillis() + 65_000L;
-        CountDownLatch latch = new CountDownLatch(1);
-        AtomicBoolean usedFallback = new AtomicBoolean(false);
         try {
-            if (audioBase64 != null && !audioBase64.isEmpty()) {
-                speaker.playBase64Audio(audioBase64, audioMimeType, latch::countDown);
-            } else if (fallbackText != null && !fallbackText.isEmpty()) {
-                usedFallback.set(true);
-                speaker.speakFallbackText(fallbackText, latch::countDown);
-            } else {
-                latch.countDown();
-            }
-            latch.await(60, TimeUnit.SECONDS);
-        } catch (InterruptedException ignored) {
-            Thread.currentThread().interrupt();
+            speaker.speakBlocking(audioBase64, audioMimeType, fallbackText);
         } finally {
             suppressMicUntilMs = System.currentTimeMillis() + ECHO_COOLDOWN_MS;
-        }
-        if (!usedFallback.get() && audioBase64 == null && fallbackText != null && !fallbackText.isEmpty()) {
-            // No-op safeguard
         }
     }
 
     private void drainRecorder(AudioRecord recorder, short[] block, long durationMs) {
         long end = System.currentTimeMillis() + durationMs;
-        while (!stopRequested && activeInAppSession == null && System.currentTimeMillis() < end) {
+        while (!stopRequested
+                && activeInAppSession == null
+                && !overlayTypedInterrupt
+                && !overlayReplyInProgress
+                && !shouldYieldMicrophoneNow()
+                && System.currentTimeMillis() < end) {
             int r = recorder.read(block, 0, block.length);
             if (r <= 0) break;
         }
@@ -1674,7 +2763,14 @@ public final class HeySovraWakeService extends Service {
         prefs.setLastStatus(status);
         if (error != null) prefs.setLastError(error);
         updateOngoingNotification(describeStatusText(status, error));
-        emitBridgeEvent("status", prefs.getLastTranscript(), prefs.getLastReply(), prefs.getLastConversationId());
+        emitBridgeEvent(
+                "status",
+                prefs.getLastTranscript(),
+                prefs.getLastReply(),
+                prefs.getLastConversationId(),
+                false,
+                "",
+                false);
     }
 
     private static String describeStatusText(String status, String error) {
@@ -1770,23 +2866,52 @@ public final class HeySovraWakeService extends Service {
         }
     }
 
-    private void emitBridgeEvent(String type, String transcript, String reply, String conversationId) {
-        emitBridgeEvent(type, transcript, reply, conversationId, false);
+    private void emitBridgeEvent(
+            String type,
+            String transcript,
+            String reply,
+            String conversationId,
+            boolean sessionEnded,
+            String messageId,
+            boolean spokenByNative) {
+        emitBridgeEvent(
+                type, transcript, reply, conversationId, sessionEnded, messageId, spokenByNative, null, null);
     }
 
     private void emitBridgeEvent(
-            String type, String transcript, String reply, String conversationId, boolean sessionEnded) {
+            String type,
+            String transcript,
+            String reply,
+            String conversationId,
+            boolean sessionEnded,
+            String messageId,
+            boolean spokenByNative,
+            HeySovraPhoneActions.ClientAction clientAction,
+            HeySovraPhoneActions.ActionResult clientActionResult) {
         try {
             JSONObject detail = new JSONObject()
                     .put("type", type)
                     .put("state", liveState)
                     .put("running", running)
-                    .put("enabled", prefs.isEnabled())
+                    .put("enabled", prefs != null && prefs.isEnabled())
                     .put("lastTranscript", transcript == null ? "" : transcript)
                     .put("lastReply", reply == null ? "" : reply)
-                    .put("lastError", prefs.getLastError())
+                    .put("lastError", prefs != null ? prefs.getLastError() : "")
                     .put("conversationId", conversationId == null ? "" : conversationId)
-                    .put("sessionEnded", sessionEnded);
+                    .put("hostId", activeHostId)
+                    .put("hostName", activeHostName)
+                    .put("sessionEnded", sessionEnded)
+                    .put("deviceLocked", isDeviceLocked())
+                    .put("spokenByNative", spokenByNative);
+            if (messageId != null && !messageId.isEmpty()) {
+                detail.put("messageId", messageId);
+            }
+            if (clientAction != null) {
+                detail.put("clientAction", clientAction.toJson());
+            }
+            if (clientActionResult != null) {
+                detail.put("clientActionResult", clientActionResult.toJson());
+            }
             HeySovraBridge.dispatchEvent(detail);
         } catch (Throwable ignored) {
         }
@@ -1819,6 +2944,103 @@ public final class HeySovraWakeService extends Service {
         } catch (Throwable ignored) {
         }
         wakeLock = null;
+    }
+
+    private void registerAudioDeviceCallback() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return;
+        try {
+            AudioManager am = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
+            if (am == null) return;
+            audioDeviceCallback = new AudioDeviceCallback() {
+                @Override
+                public void onAudioDevicesAdded(AudioDeviceInfo[] addedDevices) {
+                    if (containsExternalHeadsetMic(addedDevices)) {
+                        audioDeviceChanged = true;
+                    }
+                }
+
+                @Override
+                public void onAudioDevicesRemoved(AudioDeviceInfo[] removedDevices) {
+                    if (containsExternalHeadsetMic(removedDevices)) {
+                        audioDeviceChanged = true;
+                    }
+                }
+            };
+            am.registerAudioDeviceCallback(audioDeviceCallback, main);
+        } catch (Throwable ignored) {
+            audioDeviceCallback = null;
+        }
+    }
+
+    private static boolean containsExternalHeadsetMic(AudioDeviceInfo[] devices) {
+        if (devices == null) return false;
+        for (AudioDeviceInfo dev : devices) {
+            if (HeySovraAudioUtils.isExternalHeadsetMic(dev)) return true;
+        }
+        return false;
+    }
+
+    private void unregisterAudioDeviceCallback() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M || audioDeviceCallback == null) return;
+        try {
+            AudioManager am = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
+            if (am != null) {
+                am.unregisterAudioDeviceCallback(audioDeviceCallback);
+            }
+        } catch (Throwable ignored) {
+        }
+        audioDeviceCallback = null;
+    }
+
+    private synchronized void syncHeadsetMediaSession() {
+        boolean wantHeadset = prefs != null && prefs.isHeadsetTriggerEnabled() && !stopRequested;
+        if (!wantHeadset) {
+            releaseHeadsetMediaSession();
+            return;
+        }
+        if (headsetMediaSession != null) return;
+        try {
+            MediaSession session = new MediaSession(this, "SovraHeySovraHeadset");
+            session.setFlags(MediaSession.FLAG_HANDLES_MEDIA_BUTTONS);
+            session.setPlaybackState(new PlaybackState.Builder()
+                    .setState(PlaybackState.STATE_NONE, 0L, 0f)
+                    .build());
+            session.setCallback(new MediaSession.Callback() {
+                @Override
+                public boolean onMediaButtonEvent(Intent mediaButtonIntent) {
+                    if (mediaButtonIntent == null) return false;
+                    KeyEvent keyEvent = Build.VERSION.SDK_INT >= 33
+                            ? mediaButtonIntent.getParcelableExtra(Intent.EXTRA_KEY_EVENT, KeyEvent.class)
+                            : mediaButtonIntent.getParcelableExtra(Intent.EXTRA_KEY_EVENT);
+                    if (keyEvent == null) return false;
+                    boolean enabled = prefs != null && prefs.isHeadsetTriggerEnabled();
+                    if (shouldTriggerFromMediaKey(keyEvent.getKeyCode(), keyEvent.getAction(), enabled)) {
+                        logI("Triggered Hey Sovra listen from headset KEYCODE_VOICE_ASSIST");
+                        cancelPendingOneShotShutdown();
+                        manualListenRequested = true;
+                        return true;
+                    }
+                    // Normal müzik oynat/duraklat/ileri/geri tuşlarını ASLA çalma!
+                    return false;
+                }
+            }, main);
+            session.setActive(true);
+            headsetMediaSession = session;
+        } catch (Throwable error) {
+            logW("Failed to initialize headset MediaSession: " + error.getClass().getSimpleName());
+            releaseHeadsetMediaSession();
+        }
+    }
+
+    private synchronized void releaseHeadsetMediaSession() {
+        MediaSession session = headsetMediaSession;
+        headsetMediaSession = null;
+        if (session == null) return;
+        try {
+            session.setActive(false);
+            session.release();
+        } catch (Throwable ignored) {
+        }
     }
 
     private void registerNetworkCallback() {
@@ -1855,15 +3077,21 @@ public final class HeySovraWakeService extends Service {
     }
 
     private void shutdownSelf() {
+        cancelPendingOneShotShutdown();
         stopRequested = true;
         running = false;
         activeOverlaySession = false;
+        overlayReplyInProgress = false;
+        overlayTypedInterrupt = false;
+        pendingWakeResult.set(null);
         liveState = HeySovraPrefs.STATUS_OFF;
         cancelPendingInAppSession();
         if (overlayController != null) overlayController.dismissImmediate();
         if (prefs != null) prefs.setLastStatus(HeySovraPrefs.STATUS_OFF);
         if (speaker != null) speaker.stopCurrent();
         if (hostRpc != null) hostRpc.shutdown();
+        HeySovraAudioUtils.clearCommunicationDeviceIfOwned(this);
+        releaseHeadsetMediaSession();
         releaseWakeLock();
         if (inForeground) {
             try {
@@ -1872,18 +3100,32 @@ public final class HeySovraWakeService extends Service {
             }
             inForeground = false;
         }
-        emitBridgeEvent("status", prefs != null ? prefs.getLastTranscript() : "", prefs != null ? prefs.getLastReply() : "", "");
+        emitBridgeEvent(
+                "status",
+                prefs != null ? prefs.getLastTranscript() : "",
+                prefs != null ? prefs.getLastReply() : "",
+                "",
+                false,
+                "",
+                false);
         stopSelf();
     }
 
     @Override
     public void onDestroy() {
+        cancelPendingOneShotShutdown();
         stopRequested = true;
         running = false;
         activeOverlaySession = false;
+        overlayReplyInProgress = false;
+        overlayTypedInterrupt = false;
+        pendingWakeResult.set(null);
         liveState = HeySovraPrefs.STATUS_OFF;
+        activeHostId = "";
+        activeHostName = "";
         cancelPendingInAppSession();
         overlayRpcExecutor.shutdownNow();
+        wakeCheckExecutor.shutdownNow();
         if (overlayController != null) {
             overlayController.dismissImmediate();
             overlayController = null;
@@ -1901,7 +3143,10 @@ public final class HeySovraWakeService extends Service {
             speaker.release();
             speaker = null;
         }
+        HeySovraAudioUtils.clearCommunicationDeviceIfOwned(this);
+        releaseHeadsetMediaSession();
         releaseWakeLock();
+        unregisterAudioDeviceCallback();
         unregisterNetworkCallback();
         inForeground = false;
         super.onDestroy();

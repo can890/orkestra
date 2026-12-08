@@ -75,6 +75,10 @@ def _load_tokens(tokens_path: str) -> None:
     _token_list = sorted(mapping.keys(), key=len, reverse=True)
 
 
+def _tr_lower(text: str) -> str:
+    return text.replace("İ", "i").replace("I", "ı").lower()
+
+
 def _tokenize_hotword(phrase: str) -> str | None:
     """Metni tokens.txt BPE parçalarına çevirerek sherpa-onnx hotword satırı üretir."""
     if not _tokens_map:
@@ -84,13 +88,14 @@ def _tokenize_hotword(phrase: str) -> str | None:
         return None
     pieces: list[str] = []
     for word in words:
+        lower_word = _tr_lower(word)
         # SentencePiece başlangıç boşluk imi (\u2581) + küçük/orijinal eşleşme dene.
-        for candidate in (f"\u2581{word}", f"\u2581{word.lower()}", f"\u2581{word.upper()}"):
+        for candidate in (f"\u2581{word}", f"\u2581{lower_word}", f"\u2581{word.upper()}"):
             if candidate in _tokens_map:
                 pieces.append(candidate)
                 break
         else:
-            rem = f"\u2581{word.lower()}"
+            rem = f"\u2581{lower_word}"
             matched_all = True
             while rem:
                 found = None

@@ -2,21 +2,37 @@ import { describe, expect, it, vi } from 'vitest';
 import {
   HEY_SOVRA_LAUNCH_AGENT_LABEL,
   MacWakeDaemonController,
+  SOVRA_WAKE_DAEMON_HASH_ENV,
   type MacWakeDaemonFs,
 } from './mac-wake-daemon';
 
 function createMemoryFs(initialFiles: Record<string, string> = {}): MacWakeDaemonFs & {
   files: Map<string, { content: string; mode?: number }>;
+  renames: Array<{ from: string; to: string }>;
 } {
   const files = new Map<string, { content: string; mode?: number }>();
+  const renames: Array<{ from: string; to: string }> = [];
   for (const [k, v] of Object.entries(initialFiles)) {
     files.set(k, { content: v });
   }
   return {
     files,
+    renames,
     mkdir: vi.fn(async () => {}),
+    readFile: vi.fn(async (path) => {
+      const entry = files.get(path);
+      if (!entry) throw new Error(`ENOENT: ${path}`);
+      return entry.content;
+    }),
     writeFile: vi.fn(async (path, data, opts) => {
       files.set(path, { content: data, mode: opts?.mode });
+    }),
+    rename: vi.fn(async (oldPath, newPath) => {
+      const entry = files.get(oldPath);
+      if (!entry) throw new Error(`ENOENT: ${oldPath}`);
+      files.delete(oldPath);
+      files.set(newPath, entry);
+      renames.push({ from: oldPath, to: newPath });
     }),
     chmod: vi.fn(async (path, mode) => {
       const existing = files.get(path);
@@ -30,16 +46,19 @@ function createMemoryFs(initialFiles: Record<string, string> = {}): MacWakeDaemo
 }
 
 describe('MacWakeDaemonController', () => {
-  it('installs, reports running status, and uninstalls LaunchAgent on macOS', async () => {
+  it('installs, reports running status, includes ~/.local/bin PATH and hash, and uninstalls LaunchAgent on macOS', async () => {
     const scriptPath = '/app/resources/hey-sovra/wake_daemon.py';
+    const swiftPath = '/app/resources/hey-sovra/mic_capture.swift';
     const pythonPath = '/tmp/userData/streaming-stt/venv/bin/python';
     const fs = createMemoryFs({
-      [scriptPath]: '# daemon',
+      [scriptPath]: '# daemon v1',
+      [swiftPath]: '// swift v1',
       [pythonPath]: '# python',
     });
 
     let loaded = false;
-    const exec = vi.fn(async (_cmd: string, args: readonly string[]) => {
+    const exec = vi.fn(async (cmd: string, args: readonly string[]) => {
+      if (cmd === pythonPath) return { stdout: '', stderr: '' };
       if (args[0] === 'bootstrap') loaded = true;
       if (args[0] === 'bootout') loaded = false;
       if (args[0] === 'print') {
@@ -52,6 +71,7 @@ describe('MacWakeDaemonController', () => {
     const controller = new MacWakeDaemonController({
       userDataDir: '/tmp/userData',
       resourcesPath: '/app/resources',
+      appVersion: '1.2.155',
       homeDir: '/Users/tester',
       uid: 501,
       platform: 'darwin',
@@ -70,6 +90,8 @@ describe('MacWakeDaemonController', () => {
     expect(plist).toContain(HEY_SOVRA_LAUNCH_AGENT_LABEL);
     expect(plist).toContain(pythonPath);
     expect(plist).toContain(scriptPath);
+    expect(plist).toContain('/Users/tester/.local/bin:');
+    expect(plist).toContain(`<key>${SOVRA_WAKE_DAEMON_HASH_ENV}</key>`);
     expect(exec).toHaveBeenCalledWith('launchctl', [
       'bootstrap',
       'gui/501',
@@ -112,6 +134,140 @@ describe('MacWakeDaemonController', () => {
     expect(plist).toContain('/repo/apps/orkestra-desktop/resources');
   });
 
+  it('refuses system python lacking sherpa_onnx/numpy while venv is installing, then auto-installs once venv is ready', async () => {
+    const scriptPath = '/app/resources/hey-sovra/wake_daemon.py';
+    const venvPython = '/tmp/userData/streaming-stt/venv/bin/python';
+    const fs = createMemoryFs({
+      [scriptPath]: '# daemon',
+      '/usr/bin/python3': '# system python',
+      '/opt/homebrew/bin/python3': '# brew python',
+    });
+
+    let loaded = false;
+    const exec = vi.fn(async (cmd: string, args: readonly string[]) => {
+      if (cmd === '/usr/bin/python3' || cmd === '/opt/homebrew/bin/python3') {
+        throw new Error('ModuleNotFoundError: No module named sherpa_onnx');
+      }
+      if (cmd === venvPython) return { stdout: '', stderr: '' };
+      if (args[0] === 'bootstrap') loaded = true;
+      if (args[0] === 'bootout') loaded = false;
+      if (args[0] === 'print') {
+        if (!loaded) throw new Error('Could not find service');
+        return { stdout: 'state = running\npid = 9001\n', stderr: '' };
+      }
+      return { stdout: '', stderr: '' };
+    });
+
+    const controller = new MacWakeDaemonController({
+      userDataDir: '/tmp/userData',
+      resourcesPath: '/app/resources',
+      homeDir: '/Users/tester',
+      uid: 501,
+      platform: 'darwin',
+      onWake: vi.fn(),
+      fs,
+      exec,
+    });
+
+    const pending = await controller.installLaunchAgent();
+    expect(pending).toMatchObject({ supported: true, installed: false, running: false });
+    expect(fs.files.has(controller.plistPath)).toBe(false);
+
+    // venv hazır olunca reconcileLaunchAgent / getStatus otomatik kurulumu tamamlar
+    fs.files.set(venvPython, { content: '# ready venv python' });
+    const reconciled = await controller.reconcileLaunchAgent();
+    expect(reconciled).toBe(true);
+    expect(fs.files.has(controller.plistPath)).toBe(true);
+    expect(fs.files.get(controller.plistPath)!.content).toContain(venvPython);
+  });
+
+  it('automatically reconciles and kickstarts LaunchAgent inside startBridge when script or appVersion hash changes', async () => {
+    const scriptPath = '/app/resources/hey-sovra/wake_daemon.py';
+    const swiftPath = '/app/resources/hey-sovra/mic_capture.swift';
+    const venvPython = '/tmp/userData/streaming-stt/venv/bin/python';
+    const fs = createMemoryFs({
+      [scriptPath]: '# daemon v1',
+      [swiftPath]: '// swift v1',
+      [venvPython]: '# venv python',
+    });
+
+    const exec = vi.fn(async (_cmd: string, args: readonly string[]) => {
+      if (args[0] === 'print') return { stdout: 'state = running\npid = 5150\n', stderr: '' };
+      return { stdout: '', stderr: '' };
+    });
+
+    const controllerV1 = new MacWakeDaemonController({
+      userDataDir: '/tmp/userData',
+      resourcesPath: '/app/resources',
+      appVersion: '1.2.154',
+      homeDir: '/Users/tester',
+      uid: 501,
+      platform: 'darwin',
+      onWake: vi.fn(),
+      fs,
+      exec,
+    });
+
+    await controllerV1.installLaunchAgent();
+    const plistV1 = fs.files.get(controllerV1.plistPath)!.content;
+    exec.mockClear();
+
+    // Aynı sürüm ve içerikle startBridge gereksiz kickstart yapmaz
+    await controllerV1.startBridge();
+    expect(exec).not.toHaveBeenCalledWith('launchctl', expect.arrayContaining(['kickstart']));
+    await controllerV1.stopBridge();
+
+    // Yeni sürümde wake_daemon.py değişince startBridge plist'i otomatik günceller ve yeniden başlatır
+    fs.files.set(scriptPath, { content: '# daemon v2 with media ducking' });
+    const controllerV2 = new MacWakeDaemonController({
+      userDataDir: '/tmp/userData',
+      resourcesPath: '/app/resources',
+      appVersion: '1.2.155',
+      homeDir: '/Users/tester',
+      uid: 501,
+      platform: 'darwin',
+      onWake: vi.fn(),
+      fs,
+      exec,
+    });
+
+    await controllerV2.startBridge();
+    const plistV2 = fs.files.get(controllerV2.plistPath)!.content;
+    expect(plistV2).not.toBe(plistV1);
+    expect(exec).toHaveBeenCalledWith('launchctl', [
+      'kickstart',
+      '-k',
+      `gui/501/${HEY_SOVRA_LAUNCH_AGENT_LABEL}`,
+    ]);
+    await controllerV2.stopBridge();
+  });
+
+  it('does not report running=true when launchctl print shows spawn scheduled or waiting crash-loop states', async () => {
+    const plistPath = `/Users/tester/Library/LaunchAgents/${HEY_SOVRA_LAUNCH_AGENT_LABEL}.plist`;
+    const fs = createMemoryFs({ [plistPath]: '<plist/>' });
+
+    let launchctlOutput = 'state = spawn scheduled\nlast exit code = 1\n';
+    const exec = vi.fn(async () => ({ stdout: launchctlOutput, stderr: '' }));
+
+    const controller = new MacWakeDaemonController({
+      userDataDir: '/tmp/userData',
+      homeDir: '/Users/tester',
+      uid: 501,
+      platform: 'darwin',
+      onWake: vi.fn(),
+      fs,
+      exec,
+    });
+
+    expect((await controller.getStatus()).running).toBe(false);
+
+    launchctlOutput = 'state = waiting\n';
+    expect((await controller.getStatus()).running).toBe(false);
+
+    launchctlOutput = 'state = running\npid = 7777\n';
+    expect((await controller.getStatus()).running).toBe(true);
+  });
+
   it('acts as a safe no-op on non-macOS platforms', async () => {
     const fs = createMemoryFs();
     const exec = vi.fn();
@@ -129,7 +285,7 @@ describe('MacWakeDaemonController', () => {
     expect(exec).not.toHaveBeenCalled();
   });
 
-  it('starts a localhost Bearer-protected wake bridge, handles /wake, and cleans up on stop', async () => {
+  it('starts a localhost Bearer-protected wake bridge, writes bridge JSON atomically with mediaDuckOnWake, handles /wake, and cleans up on stop', async () => {
     const fs = createMemoryFs();
     const onWake = vi.fn();
     const controller = new MacWakeDaemonController({
@@ -144,6 +300,17 @@ describe('MacWakeDaemonController', () => {
     const bridge = await controller.startBridge();
     expect(bridge).not.toBeNull();
     expect(fs.files.get(controller.primaryBridgePath)?.mode).toBe(0o600);
+    // Atomik yazım: geçici .tmp dosyasına yazıp hedef üzerine rename etmeli
+    expect(
+      fs.renames.some(
+        (entry) =>
+          entry.from.startsWith(`${controller.primaryBridgePath}.tmp.`) &&
+          entry.to === controller.primaryBridgePath
+      )
+    ).toBe(true);
+    expect(
+      [...fs.files.keys()].some((k) => k.includes('.tmp.'))
+    ).toBe(false);
 
     // Yanlış token -> 401
     const unauth = await fetch(`http://127.0.0.1:${bridge!.port}/wake`, {
@@ -199,17 +366,20 @@ describe('MacWakeDaemonController', () => {
       phase: 'cancelled',
     });
 
-    // Yankı bastırma ve proje anahtar kelimeleri köprü JSON dosyalarına yazılır
+    // Yankı bastırma, proje anahtar kelimeleri ve mediaDuckOnWake köprü JSON dosyalarına yazılır
     await controller.updateBridgeMeta({
       suppressUntilMs: 1_700_000_005_000,
       hotwords: ['Hey Sovra', 'Sovra', 'cansellerai', 'cansellerai', ' '],
+      mediaDuckOnWake: false,
     });
     const writtenPrimary = JSON.parse(fs.files.get(controller.primaryBridgePath)!.content) as {
       suppressUntilMs: number;
       hotwords: string[];
+      mediaDuckOnWake: boolean;
     };
     expect(writtenPrimary.suppressUntilMs).toBe(1_700_000_005_000);
     expect(writtenPrimary.hotwords).toEqual(['Hey Sovra', 'Sovra', 'cansellerai']);
+    expect(writtenPrimary.mediaDuckOnWake).toBe(false);
 
     await controller.stopBridge();
     expect(fs.files.has(controller.primaryBridgePath)).toBe(false);

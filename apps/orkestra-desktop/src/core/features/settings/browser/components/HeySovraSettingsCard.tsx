@@ -57,6 +57,11 @@ function normalizeHeySovraState(incoming?: Partial<HeySovraState> | null): HeySo
     dispatchAgents: Array.isArray(incoming.dispatchAgents)
       ? incoming.dispatchAgents
       : DEFAULT_HEY_SOVRA_STATE.dispatchAgents,
+    mediaDuckOnWake: incoming.mediaDuckOnWake ?? DEFAULT_HEY_SOVRA_STATE.mediaDuckOnWake,
+    autoRelistenOnClarify:
+      incoming.autoRelistenOnClarify ?? DEFAULT_HEY_SOVRA_STATE.autoRelistenOnClarify,
+    streamingTtsEnabled:
+      incoming.streamingTtsEnabled ?? DEFAULT_HEY_SOVRA_STATE.streamingTtsEnabled,
   };
 }
 
@@ -251,6 +256,60 @@ export function HeySovraSettingsCard() {
                     wakeWordEnabled: next,
                     backgroundDaemonRunning: next ? state.backgroundDaemonRunning : false,
                   }
+                );
+              }}
+            />
+          }
+        />
+
+        <SettingRow
+          title="Uyanınca sesi/medyayı kıs"
+          description="Hey Sovra uyandığında çalan müzik veya videonun sesini geçici olarak kısar."
+          control={
+            <Switch
+              data-testid="hey-sovra-settings-media-duck-switch"
+              aria-label="Uyanınca sesi/medyayı kıs"
+              checked={state.mediaDuckOnWake ?? true}
+              disabled={controlsDisabled}
+              onCheckedChange={(next) => {
+                void updateSettings({ mediaDuckOnWake: next }, { mediaDuckOnWake: next });
+              }}
+            />
+          }
+        />
+
+        <SettingRow
+          title="Soru ve onay sonrası otomatik dinle"
+          description="Sovra bir soru sorduğunda veya onay beklediğinde sesli yanıt bitince mikrofonu otomatik açar."
+          control={
+            <Switch
+              data-testid="hey-sovra-settings-auto-relisten-switch"
+              aria-label="Soru ve onay sonrası otomatik dinle"
+              checked={state.autoRelistenOnClarify ?? true}
+              disabled={controlsDisabled}
+              onCheckedChange={(next) => {
+                void updateSettings(
+                  { autoRelistenOnClarify: next },
+                  { autoRelistenOnClarify: next }
+                );
+              }}
+            />
+          }
+        />
+
+        <SettingRow
+          title="Cümle cümle hızlı seslendirme"
+          description="Uzun yanıtların ilk cümlesini hemen seslendirirken devamını arka planda hazırlar."
+          control={
+            <Switch
+              data-testid="hey-sovra-settings-streaming-tts-switch"
+              aria-label="Cümle cümle hızlı seslendirme"
+              checked={state.streamingTtsEnabled ?? true}
+              disabled={controlsDisabled}
+              onCheckedChange={(next) => {
+                void updateSettings(
+                  { streamingTtsEnabled: next },
+                  { streamingTtsEnabled: next }
                 );
               }}
             />

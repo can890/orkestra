@@ -2,10 +2,14 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   cancelHeySovraListen,
   cancelHeySovraNativeInAppListen,
+  captureHeySovraScreenContext,
+  claimHeySovraWake,
   clearHeySovraHistory,
   consumeHeySovraPendingOpen,
+  createReplyAudioPlayer,
   describeHeySovraNativeState,
   downsampleToPcm16,
+  executeHeySovraClientAction,
   fetchHeySovraState,
   HEY_SOVRA_EVENTS_TOPIC,
   HEY_SOVRA_MAX_PCM_BASE64,
@@ -14,9 +18,13 @@ import {
   normalizeHeySovraState,
   parseHeySovraNativeStatus,
   pcm16ToBase64,
+  readHeySovraClipboardContext,
+  resolveHeySovraAgentPermission,
+  resolveHeySovraConfirmation,
   selectHeySovraConversation,
   sendHeySovraMessage,
   sendHeySovraVoiceClip,
+  setHeySovraLocalWakeOnlyEnabled,
   setHeySovraNativeEnabled,
   startHeySovraNativeInAppListen,
   startNewHeySovraConversation,
@@ -243,6 +251,26 @@ describe('hey-sovra wire client', () => {
     expect(res.reply).toBe('Test tamam.');
     expect(res.audioBase64).toBe('UklGRg==');
     expect(mock.calls[0]?.options).toEqual({ timeoutMs: 30_000 });
+    expect((mock.calls[0]?.input as Record<string, unknown> | undefined)?.['attachments']).toBeUndefined();
+
+    const attachments = [
+      { kind: 'screenshot' as const, mimeType: 'image/jpeg', dataBase64: 'U0NS', label: 'Ekran görüntüsü' },
+      { kind: 'clipboard' as const, mimeType: 'text/plain', text: 'Pano notu', label: 'Pano metni' },
+    ];
+    await sendHeySovraVoiceClip(mock.connection, {
+      pcm16Base64: 'AAAA',
+      mode: 'command',
+      source: 'mobile',
+      attachments,
+    });
+    expect(mock.calls[1]?.input).toEqual({
+      pcm16Base64: 'AAAA',
+      sampleRate: 16_000,
+      mode: 'command',
+      source: 'mobile',
+      includeAudio: true,
+      attachments,
+    });
 
     await expect(
       sendHeySovraVoiceClip(mock.connection, {
@@ -745,5 +773,508 @@ describe('Android native Hey Sovra bridge helpers', () => {
       },
     });
     expect(normal?.sessionEnded).toBeUndefined();
+  });
+
+  it('fans out native events via a Set so out-of-order unmounts never drop surviving listeners', () => {
+    const domListeners = new Map<string, Set<(event: Event) => void>>();
+    const win: Record<string, unknown> = {
+      addEventListener: (type: string, fn: (event: Event) => void) => {
+        const set = domListeners.get(type) ?? new Set();
+        set.add(fn);
+        domListeners.set(type, set);
+      },
+      removeEventListener: (type: string, fn: (event: Event) => void) => {
+        domListeners.get(type)?.delete(fn);
+      },
+    };
+    vi.stubGlobal('window', win);
+
+    const receivedA: string[] = [];
+    const receivedB: string[] = [];
+    const unsubA = subscribeHeySovraNativeEvents((s) => receivedA.push(s.state));
+    const unsubB = subscribeHeySovraNativeEvents((s) => receivedB.push(s.state));
+
+    // A önce ayrılıyor (LIFO sırası bozuluyor); B olay almaya kesintisiz devam etmeli.
+    unsubA();
+
+    const cb = win['__sovraHeySovraEvent'] as ((p: unknown) => void) | undefined;
+    cb?.({ supported: true, enabled: true, running: true, state: 'listening' });
+    cb?.({ supported: true, enabled: true, running: true, state: 'wake' });
+
+    expect(receivedA).toEqual([]);
+    expect(receivedB).toEqual(['listening', 'wake']);
+
+    unsubB();
+    vi.unstubAllGlobals();
+  });
+
+  it('cancels pending speakFallback timer cleanly in createReplyAudioPlayer on stop or replay', () => {
+    vi.useFakeTimers();
+    const speakText = vi.fn(() => true);
+    const stopSpeaking = vi.fn();
+    vi.stubGlobal('window', {
+      SovraHeySovra: {
+        speakText,
+        stopSpeaking,
+      },
+    });
+
+    const states: boolean[] = [];
+    const player = createReplyAudioPlayer((playing) => states.push(playing));
+
+    // 1. kısa yanıt başlar (~2.2 sn zamanlayıcı), 1 sn sonra 2. uzun yanıt başlar.
+    player.play({ fallbackText: 'Kısa' });
+    vi.advanceTimersByTime(1_000);
+    player.play({ fallbackText: 'Bu çok daha uzun bir ikinci sesli yanıt metnidir, erken bitmemeli.' });
+
+    // İlk zamanlayıcı (2200 ms) artık iptal edilmiş olmalı; 1500 ms daha geçince false gelmemeli.
+    vi.advanceTimersByTime(1_500);
+    expect(states[states.length - 1]).toBe(true);
+
+    player.stop();
+    expect(states[states.length - 1]).toBe(false);
+    expect(stopSpeaking).toHaveBeenCalled();
+
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  it('supports Tek Beyin claimHeySovraWake arbitration and tolerates legacy hosts', async () => {
+    const mock = createMockConnection();
+    mock.responses.set('heySovra.claimWake', {
+      granted: false,
+      activeOwner: 'desktop',
+      owner: 'mobile',
+    });
+    const byActiveOwner = await claimHeySovraWake(mock.connection);
+    expect(byActiveOwner).toEqual({ granted: false, owner: 'desktop' });
+
+    mock.responses.set('heySovra.claimWake', { granted: true, activeOwner: null });
+    const grantedNullOwner = await claimHeySovraWake(mock.connection);
+    expect(grantedNullOwner).toEqual({ granted: true });
+
+    mock.responses.set('heySovra.claimWake', { granted: false, owner: 'desktop' });
+    const suppressed = await claimHeySovraWake(mock.connection);
+    expect(suppressed).toEqual({ granted: false, owner: 'desktop' });
+
+    mock.responses.set('heySovra.claimWake', {
+      granted: false,
+      activeOwner: null,
+      claimedBy: 'desktop',
+    });
+    const fallbackClaimedBy = await claimHeySovraWake(mock.connection);
+    expect(fallbackClaimedBy).toEqual({ granted: false, owner: 'desktop' });
+
+    const failingConnection: HeySovraConnection = {
+      async call() {
+        throw new Error('UNKNOWN_PROCEDURE');
+      },
+      async attach() {
+        return () => undefined;
+      },
+    };
+    const fallback = await claimHeySovraWake(failingConnection);
+    expect(fallback).toEqual({ granted: true, unsupported: true });
+  });
+
+  it('forwards attachments, parses clientAction + inline approvals, and resolves confirmations/permissions', async () => {
+    const mock = createMockConnection();
+    mock.responses.set('heySovra.sendMessage', {
+      success: true,
+      data: {
+        message: { id: 'm-w2', role: 'assistant', text: 'Ekranını gördüm, WhatsApp açıyorum.', createdAt: 10 },
+        clientAction: { type: 'open_app', params: { app: 'WhatsApp' } },
+        state: {
+          messages: [{ id: 'm-w2', role: 'assistant', text: 'Ekranını gördüm, WhatsApp açıyorum.', createdAt: 10 }],
+          pendingConfirmation: {
+            id: 'conf-42',
+            actionType: 'restart_service',
+            summary: 'Servisi yeniden başlatayım mı?',
+            createdAt: 10,
+            expiresAt: 60_000,
+          },
+          pendingPermissions: [
+            {
+              requestId: 'req-7',
+              conversationId: 'conv-7',
+              projectName: 'Orkestra',
+              title: 'Dosya düzenleme izni',
+              detail: 'src/App.tsx',
+              createdAt: 12,
+            },
+          ],
+        },
+      },
+    });
+
+    const sent = await sendHeySovraMessage(mock.connection, {
+      text: 'Bu ekranı kontrol et',
+      attachments: [
+        { kind: 'screenshot', mimeType: 'image/jpeg', dataBase64: 'QUJD', label: 'Ekran görüntüsü' },
+      ],
+    });
+    expect(mock.calls[0]?.input).toEqual({
+      text: 'Bu ekranı kontrol et',
+      source: 'mobile',
+      includeAudio: true,
+      attachments: [
+        { kind: 'screenshot', mimeType: 'image/jpeg', dataBase64: 'QUJD', label: 'Ekran görüntüsü' },
+      ],
+    });
+    expect(sent.clientAction).toEqual({ type: 'open_app', params: { app: 'WhatsApp' } });
+    expect(sent.state.pendingConfirmation?.id).toBe('conf-42');
+    expect(sent.state.pendingPermissions).toHaveLength(1);
+    expect(sent.state.pendingPermissions?.[0]?.requestId).toBe('req-7');
+
+    mock.responses.set('heySovra.resolveConfirmation', {
+      messages: [],
+      pendingConfirmation: null,
+      pendingPermissions: [],
+    });
+    const afterConf = await resolveHeySovraConfirmation(mock.connection, {
+      id: 'conf-42',
+      approved: true,
+    });
+    expect(mock.calls[1]).toEqual({
+      path: 'heySovra.resolveConfirmation',
+      input: { id: 'conf-42', approved: true, channel: 'mobile' },
+    });
+    expect(afterConf.pendingConfirmation).toBeNull();
+
+    mock.responses.set('heySovra.resolveAgentPermission', {
+      messages: [],
+      pendingPermissions: [],
+    });
+    const afterPerm = await resolveHeySovraAgentPermission(mock.connection, {
+      requestId: 'req-7',
+      conversationId: 'conv-7',
+      approved: false,
+    });
+    expect(mock.calls[2]).toEqual({
+      path: 'heySovra.resolveAgentPermission',
+      input: {
+        requestId: 'req-7',
+        conversationId: 'conv-7',
+        approved: false,
+        channel: 'mobile',
+      },
+    });
+    expect(afterPerm.pendingPermissions).toEqual([]);
+  });
+
+  it('captures screen/clipboard via native Android bridge or RPC fallback and executes client actions', async () => {
+    const domListeners = new Map<string, Set<(event: Event) => void>>();
+    const executeClientAction = vi.fn(() =>
+      JSON.stringify({ ok: true, actionType: 'open_app', message: 'WhatsApp açıldı.' })
+    );
+    const readClipboardJson = vi.fn(() =>
+      JSON.stringify({
+        ok: true,
+        attachment: { kind: 'clipboard', mimeType: 'text/plain', text: 'Örnek pano', label: 'Pano metni' },
+      })
+    );
+    const win: Record<string, unknown> = {
+      SovraHeySovra: {
+        executeClientAction,
+        readClipboardJson,
+        captureScreenAsync: (requestId: string) => {
+          const cb = win['__sovraHeySovraEvent'] as ((p: unknown) => void) | undefined;
+          cb?.({
+            type: 'inapp-screen-captured',
+            requestId,
+            ok: true,
+            attachment: {
+              kind: 'screenshot',
+              mimeType: 'image/jpeg',
+              dataBase64: 'U0NS',
+              label: 'Ekran görüntüsü',
+            },
+          });
+        },
+      },
+      addEventListener: (type: string, fn: (event: Event) => void) => {
+        const set = domListeners.get(type) ?? new Set();
+        set.add(fn);
+        domListeners.set(type, set);
+      },
+      removeEventListener: (type: string, fn: (event: Event) => void) => {
+        domListeners.get(type)?.delete(fn);
+      },
+    };
+    vi.stubGlobal('window', win);
+
+    const screen = await captureHeySovraScreenContext();
+    expect(screen.ok).toBe(true);
+    expect(screen.attachment?.kind).toBe('screenshot');
+    expect(screen.attachment?.dataBase64).toBe('U0NS');
+
+    const clip = await readHeySovraClipboardContext();
+    expect(clip.ok).toBe(true);
+    expect(clip.attachment?.text).toBe('Örnek pano');
+
+    const actionRes = executeHeySovraClientAction({
+      type: 'open_app',
+      params: { app: 'WhatsApp' },
+    });
+    expect(actionRes).toEqual({
+      ok: true,
+      actionType: 'open_app',
+      message: 'WhatsApp açıldı.',
+    });
+    expect(executeClientAction).toHaveBeenCalledTimes(1);
+
+    const richStatus = parseHeySovraNativeStatus(
+      JSON.stringify({
+        supported: true,
+        enabled: true,
+        running: true,
+        hasMicPermission: true,
+        hasNotificationListenerAccess: true,
+        hasAccessibilityAccess: true,
+        headsetTriggerEnabled: true,
+        quickSettingsTileSupported: true,
+        ignoringBatteryOptimizations: true,
+        state: 'listening',
+      })
+    );
+    expect(richStatus.headsetTriggerEnabled).toBe(true);
+    expect(richStatus.hasNotificationListenerAccess).toBe(true);
+    expect(richStatus.hasAccessibilityAccess).toBe(true);
+    expect(richStatus.quickSettingsTileSupported).toBe(true);
+
+    vi.unstubAllGlobals();
+  });
+
+  it('parses Wave 3 streaming audio chunks, autoRelisten, and localWakeOnly settings', async () => {
+    const audioEvt = normalizeHeySovraEvent({
+      type: 'audio',
+      channel: 'mobile',
+      messageId: 'm-stream-7',
+      turnId: 'turn-7',
+      chunkIndex: 1,
+      chunkCount: 3,
+      isFinalChunk: false,
+      autoRelisten: true,
+      durationMs: 920,
+      audioBase64: 'UklGRg==',
+      audioMimeType: 'audio/wav',
+    });
+    expect(audioEvt).toMatchObject({
+      type: 'audio',
+      channel: 'mobile',
+      messageId: 'm-stream-7',
+      turnId: 'turn-7',
+      chunkIndex: 1,
+      chunkCount: 3,
+      isFinalChunk: false,
+      autoRelisten: true,
+      durationMs: 920,
+    });
+
+    const replyEvt = normalizeHeySovraEvent({
+      type: 'reply',
+      channel: 'mobile',
+      autoRelisten: true,
+      message: { id: 'm-clarify', role: 'assistant', text: 'Onaylıyor musun?', createdAt: 100 },
+    });
+    expect(replyEvt?.autoRelisten).toBe(true);
+
+    const state = normalizeHeySovraState({
+      messages: [],
+      settings: { autoRelistenOnClarify: false, streamingTtsEnabled: true },
+    });
+    expect(state.settings.autoRelistenOnClarify).toBe(false);
+    expect(state.settings.streamingTtsEnabled).toBe(true);
+
+    const mock = createMockConnection();
+    mock.responses.set('heySovra.sendMessage', {
+      autoRelisten: true,
+      message: { id: 'm-ask', role: 'assistant', text: 'Hangi dalı sileyim?', createdAt: 10 },
+      state: { messages: [] },
+    });
+    const sent = await sendHeySovraMessage(mock.connection, { text: 'dalı sil' });
+    expect(sent.autoRelisten).toBe(true);
+
+    const setLocalWakeOnlyEnabled = vi.fn((enabled: boolean) =>
+      JSON.stringify({
+        supported: true,
+        enabled: true,
+        running: true,
+        hasMicPermission: true,
+        ignoringBatteryOptimizations: true,
+        speakWhenLocked: true,
+        localWakeOnlyEnabled: enabled,
+        onDeviceWakeAvailable: true,
+        pendingOfflineNotesCount: 2,
+        state: 'listening',
+      })
+    );
+    vi.stubGlobal('window', { SovraHeySovra: { setLocalWakeOnlyEnabled } });
+    const nextStatus = setHeySovraLocalWakeOnlyEnabled(true);
+    expect(setLocalWakeOnlyEnabled).toHaveBeenCalledWith(true);
+    expect(nextStatus.localWakeOnlyEnabled).toBe(true);
+    expect(nextStatus.onDeviceWakeAvailable).toBe(true);
+    expect(nextStatus.pendingOfflineNotesCount).toBe(2);
+    vi.unstubAllGlobals();
+  });
+
+  it('plays multi-chunk streaming TTS in strict order and cancels entire queue on stop()', () => {
+    const createdAudios: Array<{
+      url: string;
+      paused: boolean;
+      onended: (() => void) | null;
+      onerror: (() => void) | null;
+      play: () => Promise<void>;
+      pause: () => void;
+      src: string;
+    }> = [];
+    let urlSeq = 0;
+    const createObjectURL = vi.fn(() => `blob:chunk-${++urlSeq}`);
+    const revokeObjectURL = vi.fn();
+
+    class FakeAudio {
+      url: string;
+      src: string;
+      paused = false;
+      onended: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      constructor(url: string) {
+        this.url = url;
+        this.src = url;
+        createdAudios.push(this);
+      }
+      play() {
+        return Promise.resolve();
+      }
+      pause() {
+        this.paused = true;
+      }
+    }
+
+    vi.stubGlobal('URL', { createObjectURL, revokeObjectURL });
+    vi.stubGlobal('Audio', FakeAudio);
+
+    const playingHistory: boolean[] = [];
+    const completions: Array<{ turnKey: string; autoRelisten: boolean; stopped: boolean }> = [];
+    const player = createReplyAudioPlayer(
+      (playing) => playingHistory.push(playing),
+      (info) => completions.push(info)
+    );
+
+    // Parça 1, parça 0'dan önce gelsin: parça 0 gelmeden başlamamalı!
+    player.enqueueChunk({
+      turnId: 'turn-stream',
+      chunkIndex: 1,
+      chunkCount: 3,
+      isFinalChunk: false,
+      audioBase64: 'QkJCQg==',
+    });
+    expect(createdAudios).toHaveLength(0);
+
+    // Parça 0 gelince hemen başlamalı.
+    player.enqueueChunk({
+      turnId: 'turn-stream',
+      chunkIndex: 0,
+      chunkCount: 3,
+      isFinalChunk: false,
+      audioBase64: 'QUFBQQ==',
+    });
+    expect(createdAudios).toHaveLength(1);
+    expect(player.isPlaying()).toBe(true);
+
+    // Parça 2 son parça olarak autoRelisten: true ile kuyruğa eklenir.
+    player.enqueueChunk({
+      turnId: 'turn-stream',
+      chunkIndex: 2,
+      chunkCount: 3,
+      isFinalChunk: true,
+      autoRelisten: true,
+      audioBase64: 'Q0NDQw==',
+    });
+    expect(createdAudios).toHaveLength(1);
+
+    // 0 -> 1 -> 2 arka arkaya kesintisiz çalınmalı.
+    createdAudios[0]?.onended?.();
+    expect(createdAudios).toHaveLength(2);
+    createdAudios[1]?.onended?.();
+    expect(createdAudios).toHaveLength(3);
+    expect(completions).toHaveLength(0);
+
+    createdAudios[2]?.onended?.();
+    expect(player.isPlaying()).toBe(false);
+    expect(completions).toEqual([
+      { turnKey: 'turn-stream', autoRelisten: true, stopped: false },
+    ]);
+
+    // Barge-in / stop(): aktif parçayı ve bekleyen kuyruğu anında iptal eder, autoRelisten tetiklemez.
+    player.enqueueChunk({
+      turnId: 'turn-barge',
+      chunkIndex: 0,
+      chunkCount: 2,
+      isFinalChunk: false,
+      audioBase64: 'QUFBQQ==',
+    });
+    player.enqueueChunk({
+      turnId: 'turn-barge',
+      chunkIndex: 1,
+      chunkCount: 2,
+      isFinalChunk: true,
+      autoRelisten: true,
+      audioBase64: 'QkJCQg==',
+    });
+    expect(createdAudios).toHaveLength(4);
+    player.stop();
+    expect(createdAudios[3]?.paused).toBe(true);
+    expect(player.isPlaying()).toBe(false);
+    expect(completions[completions.length - 1]).toEqual({
+      turnKey: 'turn-barge',
+      autoRelisten: false,
+      stopped: true,
+    });
+    // Eski sesin geciken onended olayı artık kuyruktaki 1. parçayı başlatmamalı.
+    createdAudios[3]?.onended?.();
+    expect(createdAudios).toHaveLength(4);
+
+    vi.unstubAllGlobals();
+  });
+
+  it('preserves clientAction on mapped assistant messages returned by resolveHeySovraConfirmation', async () => {
+    const mock = createMockConnection();
+    mock.responses.set('heySovra.resolveConfirmation', {
+      messages: [
+        {
+          id: 'm-ask-dial',
+          role: 'assistant',
+          text: 'Annemi aramamı onaylıyor musun?',
+          createdAt: 100,
+        },
+        {
+          id: 'm-dial-confirmed',
+          role: 'assistant',
+          text: 'Annemi arıyorum.',
+          createdAt: 200,
+          clientAction: {
+            type: 'dial_contact',
+            params: { target: 'Annem' },
+          },
+        },
+      ],
+      pendingConfirmation: null,
+      pendingPermissions: [],
+    });
+
+    const nextState = await resolveHeySovraConfirmation(mock.connection, {
+      id: 'conf-dial-1',
+      approved: true,
+    });
+
+    expect(nextState.pendingConfirmation).toBeNull();
+    expect(nextState.messages).toHaveLength(2);
+    const latest = nextState.messages[nextState.messages.length - 1];
+    expect(latest?.id).toBe('m-dial-confirmed');
+    expect(latest?.clientAction).toEqual({
+      type: 'dial_contact',
+      params: { target: 'Annem' },
+    });
   });
 });

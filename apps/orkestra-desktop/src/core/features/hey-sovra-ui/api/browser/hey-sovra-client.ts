@@ -1,11 +1,21 @@
 export { getHeySovraClient, type HeySovraClient } from '../../browser/heySovra-client';
 export {
   DEFAULT_HEY_SOVRA_STATE,
+  type HeySovraAttachment,
+  type HeySovraAttachmentKind,
+  type HeySovraClientAction,
+  type HeySovraContextCaptureOutput,
   type HeySovraDispatchAgentOption,
   type HeySovraDispatchOption,
   type HeySovraDispatchPermissionMode,
   type HeySovraEvent,
+  type HeySovraPendingConfirmation,
+  type HeySovraPendingPermission,
+  type HeySovraResolveAgentPermissionInput,
+  type HeySovraResolveConfirmationInput,
   type HeySovraSetSettingsInput,
   type HeySovraState,
   type HeySovraTaskAnnouncementScope,
+  type HeySovraTranscribePartialInput,
+  type HeySovraTranscribePartialOutput,
 } from '../../browser/types';

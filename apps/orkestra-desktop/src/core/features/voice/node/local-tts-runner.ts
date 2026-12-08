@@ -385,6 +385,7 @@ export class LocalTtsRunner implements LocalTtsPort {
             await new Promise<WorkerResponse>((resolve, reject) => {
               const timer = setTimeout(() => {
                 this.pending.delete(reqId);
+                this.dispose();
                 reject(new Error('Yerel ses ısıtma zaman aşımına uğradı.'));
               }, REQUEST_TIMEOUT_MS);
               timer.unref();
@@ -524,7 +525,11 @@ export class LocalTtsRunner implements LocalTtsPort {
       this.worker &&
       this.worker.pythonPath === pythonPath &&
       this.worker.modelSource === modelSource &&
-      !this.worker.proc.killed
+      !this.worker.proc.killed &&
+      this.worker.proc.exitCode === null &&
+      this.worker.proc.signalCode === null &&
+      !this.worker.proc.stdin.destroyed &&
+      this.worker.proc.stdin.writable
     ) {
       return this.worker.proc;
     }
@@ -685,8 +690,11 @@ export class LocalTtsRunner implements LocalTtsPort {
         const response = await new Promise<WorkerResponse>((resolve, reject) => {
           const timer = setTimeout(() => {
             this.pending.delete(reqId);
+            // Takılı kalan Python işçisini öldür ki sıralı kuyruk kaymasın.
+            this.dispose();
             reject(new Error('Yerel seslendirme zaman aşımına uğradı.'));
           }, REQUEST_TIMEOUT_MS);
+          timer.unref();
 
           const onAbort = () => {
             clearTimeout(timer);

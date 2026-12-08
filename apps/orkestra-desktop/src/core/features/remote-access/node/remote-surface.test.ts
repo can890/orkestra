@@ -8,6 +8,7 @@ import { phoneControlContract } from '@core/features/phone-control/api/contract'
 import { desktopDomainContracts } from '@core/manifests/shared/domain-contracts';
 import {
   createRemoteHeySovraSurfaceController,
+  createRemoteHeySovraWatchSurfaceController,
   createRemoteNotificationsSurfaceController,
   createRemoteSurfaceController,
   isRemoteProcedureAllowed,
@@ -16,6 +17,8 @@ import {
   REMOTE_ALLOWED_TOPICS,
   REMOTE_HEY_SOVRA_PROCEDURES,
   REMOTE_HEY_SOVRA_TOPICS,
+  REMOTE_HEY_SOVRA_WATCH_PROCEDURES,
+  REMOTE_HEY_SOVRA_WATCH_TOPICS,
   REMOTE_NOTIFICATIONS_PROCEDURES,
   REMOTE_NOTIFICATIONS_TOPICS,
   REMOTE_ONLY_PROCEDURES,
@@ -1240,6 +1243,8 @@ describe('remote surface allowlist', () => {
     await expect(
       surface.call('heySovra.setSettings', {
         atlasAccessEnabled: false,
+        autoRelistenOnClarify: false,
+        streamingTtsEnabled: false,
         dispatchProvider: 'antigravity',
         dispatchModel: 'gemini-4-neon-high',
         dispatchEffort: 'high',
@@ -1250,6 +1255,8 @@ describe('remote surface allowlist', () => {
       'setSettings',
       {
         atlasAccessEnabled: false,
+        autoRelistenOnClarify: false,
+        streamingTtsEnabled: false,
         dispatchProvider: 'antigravity',
         dispatchModel: 'gemini-4-neon-high',
         dispatchEffort: 'high',
@@ -1329,26 +1336,219 @@ describe('remote surface allowlist', () => {
       });
     }
 
-    // Dar heySovra kanalı yalnızca heySovra.processVoiceClip ve heySovra.sendMessage kabul eder; diğer tüm prosedür ve konuları reddeder.
+    // Dar heySovra kanalı yalnız izinli Tek Beyin, ses ve onay uçlarını kabul eder; diğer tüm prosedür ve konuları reddeder.
     expect([...REMOTE_HEY_SOVRA_PROCEDURES]).toEqual([
       'heySovra.processVoiceClip',
+      'heySovra.transcribePartial',
       'heySovra.sendMessage',
+      'heySovra.claimWake',
+      'heySovra.getSyncSnapshot',
+      'heySovra.mergeSyncSnapshot',
+      'heySovra.resolveConfirmation',
+      'heySovra.resolveAgentPermission',
     ]);
     expect([...REMOTE_HEY_SOVRA_TOPICS]).toEqual([]);
     await expect(heySovraSurface.call('heySovra.processVoiceClip', validClip)).resolves.toBe(
       'called'
     );
+    const clipWithAttachment = {
+      ...validClip,
+      attachments: [
+        {
+          kind: 'screenshot' as const,
+          mimeType: 'image/jpeg',
+          dataBase64: 'AAAA',
+          label: 'Mobil ekran',
+        },
+      ],
+    };
+    await expect(
+      surface.call('heySovra.processVoiceClip', clipWithAttachment)
+    ).resolves.toBe('called');
+    expect(controllers.heySovra!.call).toHaveBeenLastCalledWith(
+      'processVoiceClip',
+      { ...clipWithAttachment, source: 'wake-mobile' },
+      undefined
+    );
+    await expect(
+      heySovraSurface.call('heySovra.processVoiceClip', clipWithAttachment)
+    ).resolves.toBe('called');
+    for (const badAttachmentClip of [
+      {
+        ...validClip,
+        attachments: [
+          { kind: 'clipboard', mimeType: 'text/plain', text: '1' },
+          { kind: 'clipboard', mimeType: 'text/plain', text: '2' },
+          { kind: 'clipboard', mimeType: 'text/plain', text: '3' },
+          { kind: 'clipboard', mimeType: 'text/plain', text: '4' },
+        ],
+      },
+      {
+        ...validClip,
+        attachments: [{ kind: 'clipboard', mimeType: 'text/plain', text: 'x', extra: true }],
+      },
+      {
+        ...validClip,
+        attachments: [{ kind: 'screenshot', mimeType: 'image/png', dataBase64: 'A'.repeat(2_097_153) }],
+      },
+    ]) {
+      await expect(
+        surface.call('heySovra.processVoiceClip', badAttachmentClip)
+      ).rejects.toMatchObject({ code: 'CONTRACT_MISMATCH' });
+      await expect(
+        heySovraSurface.call('heySovra.processVoiceClip', badAttachmentClip)
+      ).rejects.toMatchObject({ code: 'CONTRACT_MISMATCH' });
+    }
+    await expect(
+      heySovraSurface.call('heySovra.transcribePartial', {
+        pcmBase64: 'A'.repeat(64),
+        sampleRate: 16000,
+      })
+    ).resolves.toBe('called');
+    expect(controllers.heySovra!.call).toHaveBeenLastCalledWith(
+      'transcribePartial',
+      { pcmBase64: 'A'.repeat(64), sampleRate: 16000, channel: 'mobile' },
+      undefined
+    );
+    for (const badPartial of [
+      { pcmBase64: 'short' },
+      { pcmBase64: 'A'.repeat(64), sampleRate: 4000 },
+      { pcmBase64: 'A'.repeat(64), channel: 'desktop' },
+      { pcmBase64: 'A'.repeat(64), extra: true },
+      null,
+    ]) {
+      await expect(surface.call('heySovra.transcribePartial', badPartial)).rejects.toMatchObject({
+        code: 'CONTRACT_MISMATCH',
+      });
+    }
+    await expect(
+      heySovraSurface.call('heySovra.sendMessage', {
+        text: 'ekranıma bak',
+        source: 'wake-mobile',
+        attachments: [
+          {
+            kind: 'screenshot',
+            mimeType: 'image/jpeg',
+            dataBase64: 'AAAA',
+            label: 'Telefon ekranı',
+          },
+        ],
+      })
+    ).resolves.toBe('called');
+    await expect(
+      heySovraSurface.call('heySovra.sendMessage', {
+        text: 'fazla ek',
+        source: 'mobile',
+        attachments: [
+          { kind: 'clipboard', mimeType: 'text/plain', text: '1' },
+          { kind: 'clipboard', mimeType: 'text/plain', text: '2' },
+          { kind: 'clipboard', mimeType: 'text/plain', text: '3' },
+          { kind: 'clipboard', mimeType: 'text/plain', text: '4' },
+        ],
+      })
+    ).rejects.toMatchObject({ code: 'CONTRACT_MISMATCH' });
     await expect(
       heySovraSurface.call('heySovra.sendMessage', { text: 'merhaba', source: 'wake-mobile' })
     ).resolves.toBe('called');
     expect(controllers.heySovra!.call).toHaveBeenLastCalledWith(
       'sendMessage',
-      { text: 'merhaba', source: 'wake-mobile' },
+      { text: 'merhaba', source: 'wake-mobile', includeInlineAudio: true },
       undefined
     );
+
+    // Dalga 2A güvenlik onayı, ajan izni ve ekran/pano yakalama uçları (mobil kanal zorlamalı)
+    await expect(
+      heySovraSurface.call('heySovra.resolveConfirmation', { id: 'conf-1', approved: true })
+    ).resolves.toBe('called');
+    expect(controllers.heySovra!.call).toHaveBeenLastCalledWith(
+      'resolveConfirmation',
+      { id: 'conf-1', approved: true, channel: 'mobile' },
+      undefined
+    );
+    await expect(
+      surface.call('heySovra.resolveConfirmation', {
+        id: 'conf-1',
+        approved: false,
+        channel: 'desktop',
+      })
+    ).rejects.toMatchObject({ code: 'CONTRACT_MISMATCH' });
+
+    await expect(
+      heySovraSurface.call('heySovra.resolveAgentPermission', {
+        requestId: 'req-1',
+        conversationId: 'conv-1',
+        approved: true,
+      })
+    ).resolves.toBe('called');
+    expect(controllers.heySovra!.call).toHaveBeenLastCalledWith(
+      'resolveAgentPermission',
+      { requestId: 'req-1', conversationId: 'conv-1', approved: true, channel: 'mobile' },
+      undefined
+    );
+    await expect(
+      surface.call('heySovra.resolveAgentPermission', {
+        requestId: 'req-1',
+        conversationId: 'conv-1',
+        approved: true,
+        channel: 'desktop',
+      })
+    ).rejects.toMatchObject({ code: 'CONTRACT_MISMATCH' });
+
+    await expect(surface.call('heySovra.captureScreenContext', undefined)).resolves.toBe('called');
+    await expect(surface.call('heySovra.readClipboardContext', undefined)).resolves.toBe('called');
+    await expect(surface.call('heySovra.captureScreenContext', { extra: true })).rejects.toMatchObject(
+      { code: 'CONTRACT_MISMATCH' }
+    );
+
+    // Yeni Tek Beyin uzak uçları (clearError, claimWake, suppressDaemon, getSyncSnapshot, mergeSyncSnapshot)
+    await expect(surface.call('heySovra.clearError', undefined)).resolves.toBe('called');
+    expect(controllers.heySovra!.call).toHaveBeenLastCalledWith(
+      'clearError',
+      { channel: 'mobile' },
+      undefined
+    );
+    await expect(
+      surface.call('heySovra.clearError', { channel: 'desktop' })
+    ).rejects.toMatchObject({ code: 'CONTRACT_MISMATCH' });
+
+    await expect(
+      heySovraSurface.call('heySovra.claimWake', { source: 'wake-mobile', leaseMs: 10_000 })
+    ).resolves.toBe('called');
+    expect(controllers.heySovra!.call).toHaveBeenLastCalledWith(
+      'claimWake',
+      { channel: 'mobile', source: 'wake-mobile', leaseMs: 10_000 },
+      undefined
+    );
+    await expect(
+      surface.call('heySovra.claimWake', { channel: 'desktop', source: 'mobile' })
+    ).rejects.toMatchObject({ code: 'CONTRACT_MISMATCH' });
+
+    await expect(surface.call('heySovra.suppressDaemon', { ms: 5_000 })).resolves.toBe('called');
+    await expect(surface.call('heySovra.suppressDaemon', { ms: 100 })).rejects.toMatchObject({
+      code: 'CONTRACT_MISMATCH',
+    });
+
+    await expect(heySovraSurface.call('heySovra.getSyncSnapshot', undefined)).resolves.toBe(
+      'called'
+    );
+    const validSyncSnapshot = {
+      version: 1 as const,
+      hostName: 'Huawei',
+      updatedAt: 1_700_000_010_000,
+      activeConversationIds: { desktop: 'c1', mobile: 'c2' },
+      conversations: { desktop: [], mobile: [] },
+      trackedTasks: [],
+    };
+    await expect(
+      heySovraSurface.call('heySovra.mergeSyncSnapshot', validSyncSnapshot)
+    ).resolves.toBe('called');
+    await expect(
+      heySovraSurface.call('heySovra.mergeSyncSnapshot', { ...validSyncSnapshot, extra: true })
+    ).rejects.toMatchObject({ code: 'CONTRACT_MISMATCH' });
+
     for (const path of [
       ...Object.keys(REMOTE_ALLOWED_PROCEDURES).filter(
-        (p) => p !== 'heySovra.processVoiceClip' && p !== 'heySovra.sendMessage'
+        (p) => !REMOTE_HEY_SOVRA_PROCEDURES.has(p)
       ),
       ...Object.keys(REMOTE_ONLY_PROCEDURES),
       ...Object.keys(REMOTE_PHONE_CONTROL_PROCEDURES),
@@ -1512,5 +1712,116 @@ describe('phone control surface (notifications channel only)', () => {
     await expect(withoutPhone.call('phoneControl.hello', hello)).rejects.toMatchObject({
       code: 'UNKNOWN_PROCEDURE',
     });
+  });
+});
+
+describe('smartwatch heySovraWatch channel surface', () => {
+  it('exposes only voice/task watch procedures and heySovra.events with cross-channel task announcements', async () => {
+    const callbacks: Array<
+      (u: {
+        generation: number;
+        baseSequence: number;
+        sequence: number;
+        timestamp: number;
+        delta: unknown;
+      }) => void
+    > = [];
+    const heySovraController: Controller = {
+      call: vi.fn(async (_path, input) => ({ ok: true, input })),
+      resolveLive: vi.fn(() => ({
+        snapshot: vi.fn(async () => ({
+          generation: 1,
+          sequence: 1,
+          timestamp: 1_000,
+          data: null,
+        })),
+        subscribe: vi.fn(
+          (
+            cb: (u: {
+              generation: number;
+              baseSequence: number;
+              sequence: number;
+              timestamp: number;
+              delta: unknown;
+            }) => void
+          ) => {
+            callbacks.push(cb);
+            return () => {};
+          }
+        ),
+      })),
+      acquireLive: vi.fn(() => null),
+    };
+    const watchSurface = createRemoteHeySovraWatchSurfaceController({
+      ...allDomainSpies(),
+      heySovra: heySovraController,
+    });
+
+    expect([...REMOTE_HEY_SOVRA_WATCH_PROCEDURES]).toEqual([
+      'heySovra.processVoiceClip',
+      'heySovra.sendMessage',
+      'heySovra.getState',
+      'heySovra.newConversation',
+      'heySovra.setSettings',
+    ]);
+    expect([...REMOTE_HEY_SOVRA_WATCH_TOPICS]).toEqual(['heySovra.events']);
+
+    await expect(
+      watchSurface.call('heySovra.processVoiceClip', {
+        pcm16Base64: 'AAAAAAAAAAAAAAAAAAAA',
+        sampleRate: 16000,
+        mode: 'command',
+        source: 'wake-mobile',
+        includeAudio: true,
+        targetConversationId: 'conv-123',
+      })
+    ).resolves.toMatchObject({ ok: true });
+
+    await expect(watchSurface.call('heySovra.getState', undefined)).resolves.toMatchObject({
+      ok: true,
+      input: { channel: 'mobile' },
+    });
+
+    // İzin dışı ana yüzey çağrıları saat kanalında reddedilir.
+    await expect(watchSurface.call('conversations.getConversations', undefined)).rejects.toMatchObject({
+      code: 'UNKNOWN_PROCEDURE',
+    });
+
+    // Canlı heySovra.events: normal masaüstü uyanma olayı gizlenir, ancak masaüstü biten görev anonsu saate ulaşır.
+    const live = watchSurface.resolveLive('heySovra.events');
+    expect(live).not.toBeNull();
+    const received: unknown[] = [];
+    await live!.subscribe((u) => received.push(u.delta));
+    expect(callbacks).toHaveLength(1);
+
+    const makeUpdate = (delta: unknown) => ({
+      generation: 1,
+      baseSequence: 1,
+      sequence: 2,
+      timestamp: 1_001,
+      delta,
+    });
+    callbacks[0]!(makeUpdate({ event: { type: 'wake', channel: 'desktop' } }));
+    callbacks[0]!(
+      makeUpdate({
+        event: {
+          type: 'audio',
+          channel: 'desktop',
+          announcement: true,
+          announcementText: 'Görev bitti.',
+        },
+      })
+    );
+    callbacks[0]!(
+      makeUpdate({
+        event: {
+          type: 'reply',
+          channel: 'mobile',
+          announcement: false,
+        },
+      })
+    );
+
+    expect(received).toHaveLength(2);
   });
 });

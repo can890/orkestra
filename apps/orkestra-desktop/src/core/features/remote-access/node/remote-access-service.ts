@@ -10,6 +10,7 @@ import {
   isValidRemoteAddress,
   randomBytes,
   REMOTE_HEY_SOVRA_CHANNEL,
+  REMOTE_HEY_SOVRA_WATCH_CHANNEL,
   REMOTE_NOTIFICATIONS_CHANNEL,
   REMOTE_PROTOCOL_VERSION,
   REMOTE_SECRET_BYTES,
@@ -40,6 +41,7 @@ import {
 import { candidateAddresses, type NetworkInterfaceMap } from './network-addresses';
 import {
   createRemoteHeySovraSurfaceController,
+  createRemoteHeySovraWatchSurfaceController,
   createRemoteNotificationsSurfaceController,
   createRemoteSurfaceController,
 } from './remote-surface';
@@ -201,6 +203,7 @@ export class RemoteAccessService {
   private accountPairing: AccountPairingControl | undefined;
   private notificationsChannel: RemoteChannelController | undefined;
   private heySovraChannel: RemoteChannelController | undefined;
+  private heySovraWatchChannel: RemoteChannelController | undefined;
   private agentActivity: AgentActivityPublisher | undefined;
   private phoneControl: PhoneControlAttachment | undefined;
   /** Arka plan bildirim kanalı açık cihazlar. */
@@ -249,6 +252,7 @@ export class RemoteAccessService {
     this.surface = createRemoteSurfaceController(remoteControllers);
     this.notificationsChannel = this.createNotificationsChannel(remoteControllers);
     this.heySovraChannel = createRemoteHeySovraSurfaceController(remoteControllers);
+    this.heySovraWatchChannel = createRemoteHeySovraWatchSurfaceController(remoteControllers);
     await this.exclusive(async () => {
       const state = await this.load();
       this.agentActivity?.setPublishing(state.publishAgentActivity ?? true);
@@ -597,6 +601,9 @@ export class RemoteAccessService {
     }
     if (this.heySovraChannel) {
       channelControllers[REMOTE_HEY_SOVRA_CHANNEL] = this.heySovraChannel;
+    }
+    if (this.heySovraWatchChannel) {
+      channelControllers[REMOTE_HEY_SOVRA_WATCH_CHANNEL] = this.heySovraWatchChannel;
     }
     const server = createRemoteServer({
       controller: surface,

@@ -39,6 +39,9 @@ contextBridge.exposeInMainWorld('electronAPI', {
     focus: () => {
       ipcRenderer.send('orkestra:hey-sovra-overlay:focus');
     },
+    setIgnoreMouseEvents: (ignore: boolean) => {
+      ipcRenderer.send('orkestra:hey-sovra-overlay:set-ignore-mouse', Boolean(ignore));
+    },
     openMainWindow: () => {
       ipcRenderer.send('orkestra:hey-sovra-overlay:open-main');
     },

@@ -4,36 +4,48 @@ import {
   useLayoutEffect,
   useRef,
   useState,
+  type ChangeEvent,
+  type CSSProperties,
   type MouseEvent,
   type PointerEvent,
 } from 'react';
 import sovraIcon from '@/assets/sovra-icon.png';
 import {
   cancelHeySovraNativeInAppListen,
+  captureHeySovraScreenContext,
   clearHeySovraHistory,
   createReplyAudioPlayer,
   describeHeySovraNativeState,
   EMPTY_HEY_SOVRA_STATE,
+  encodeImageFileToAttachment,
+  executeHeySovraClientAction,
   fetchHeySovraState,
   isHeySovraNativeAvailable,
   isHeySovraNativeInAppListenAvailable,
+  readHeySovraClipboardContext,
   readHeySovraNativeStatus,
   requestHeySovraBatteryExemption,
   requestHeySovraOverlayPermission,
+  resolveHeySovraAgentPermission,
+  resolveHeySovraConfirmation,
   selectHeySovraConversation,
   sendHeySovraMessage,
   sendHeySovraVoiceClip,
   setHeySovraNativeEnabled,
+  setHeySovraPreferredHostId,
   startHeySovraNativeInAppListen,
   startInAppVoiceRecording,
   startNewHeySovraConversation,
   stopHeySovraNativeInAppListen,
+  stopHeySovraNativeSpeaking,
   subscribeHeySovraEvents,
   subscribeHeySovraNativeEvents,
   subscribeHeySovraNativeInAppEvents,
   subscribeHeySovraOpenIntents,
   syncHeySovraNativeHosts,
   updateHeySovraSettings,
+  type HeySovraAttachment,
+  type HeySovraClientAction,
   type HeySovraConnection,
   type HeySovraDispatchPermissionMode,
   type HeySovraNativeStatus,
@@ -202,9 +214,11 @@ function formatRelativeTimeTr(timestamp: number): string {
 type HeySovraAssistantProps = {
   connection: HeySovraConnection;
   hosts: readonly PairingRecord[];
+  activeHostId?: string;
+  activeHostName?: string;
   connected: boolean;
   inChat: boolean;
-  onOpenConversation: (conversationId: string, projectId?: string) => void;
+  onOpenConversation: (conversationId: string, projectId?: string, hostId?: string) => void;
 };
 
 export function HeySovraOrb(props: {
@@ -500,7 +514,8 @@ export function HeySovraOrb(props: {
 }
 
 export function HeySovraAssistant(props: HeySovraAssistantProps) {
-  const { connection, hosts, connected, inChat, onOpenConversation } = props;
+  const { connection, hosts, activeHostId, activeHostName, connected, inChat, onOpenConversation } =
+    props;
   const [open, setOpen] = useState(false);
   const [view, setView] = useState<'chat' | 'history'>('chat');
   const [dispatchConfigOpen, setDispatchConfigOpen] = useState(false);
@@ -509,21 +524,36 @@ export function HeySovraAssistant(props: HeySovraAssistantProps) {
     readHeySovraNativeStatus()
   );
   const [draft, setDraft] = useState('');
+  const [attachments, setAttachments] = useState<HeySovraAttachment[]>([]);
+  const [capturingContext, setCapturingContext] = useState<'screen' | 'clipboard' | 'image' | null>(
+    null
+  );
+  const [resolvingApprovalId, setResolvingApprovalId] = useState<string | null>(null);
+  const [actionNotice, setActionNotice] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [recording, setRecording] = useState(false);
   const [micLevel, setMicLevel] = useState(0);
   const [speaking, setSpeaking] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  const photoInputRef = useRef<HTMLInputElement | null>(null);
+  const executedActionKeysRef = useRef<Set<string>>(new Set());
+
   const recorderRef = useRef<InAppVoiceRecorder | null>(null);
   const playerRef = useRef<ReplyAudioPlayer | null>(null);
   const listEndRef = useRef<HTMLDivElement | null>(null);
-  const lastPlayedIdRef = useRef<string | null>(null);
+  const playedMessageIdsRef = useRef<Set<string>>(new Set());
+  const nativePlayedTurnIdsRef = useRef<Set<string>>(new Set());
+  const autoRelistenTurnsRef = useRef<Set<string>>(new Set());
+  const pendingAutoRelistenTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const startAutoRelistenRef = useRef<() => void>(() => {});
+  const nativeDeviceLockedRef = useRef(false);
   const nativeMicStartTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pendingAudioFallbackRef = useRef<{
     timer: ReturnType<typeof setTimeout>;
     messageId: string;
     fallbackText: string;
+    autoRelisten?: boolean;
   } | null>(null);
   const openRef = useRef(open);
   openRef.current = open;
@@ -537,8 +567,12 @@ export function HeySovraAssistant(props: HeySovraAssistantProps) {
   connectionRef.current = connection;
   const recordingRef = useRef(recording);
   recordingRef.current = recording;
+  const attachmentsRef = useRef<HeySovraAttachment[]>(attachments);
+  attachmentsRef.current = attachments;
   const autoSpeakRef = useRef(state.settings.autoSpeakReplies);
   autoSpeakRef.current = state.settings.autoSpeakReplies;
+  const autoRelistenEnabledRef = useRef(state.settings.autoRelistenOnClarify !== false);
+  autoRelistenEnabledRef.current = state.settings.autoRelistenOnClarify !== false;
   const announceTaskCompletionsRef = useRef(state.settings.announceTaskCompletions);
   announceTaskCompletionsRef.current = state.settings.announceTaskCompletions;
   const nativeRunningRef = useRef(nativeStatus.running);
@@ -565,6 +599,46 @@ export function HeySovraAssistant(props: HeySovraAssistantProps) {
     }
   }, []);
 
+  const clearPendingAutoRelistenTimer = useCallback(() => {
+    if (pendingAutoRelistenTimerRef.current) {
+      clearTimeout(pendingAutoRelistenTimerRef.current);
+      pendingAutoRelistenTimerRef.current = null;
+    }
+  }, []);
+
+  const scheduleAutoRelisten = useCallback(() => {
+    if (!autoRelistenEnabledRef.current) return;
+    if (!openRef.current || !connectedRef.current || busyRef.current || recordingRef.current) return;
+    clearPendingAutoRelistenTimer();
+    pendingAutoRelistenTimerRef.current = setTimeout(() => {
+      pendingAutoRelistenTimerRef.current = null;
+      if (!openRef.current || !connectedRef.current || busyRef.current || recordingRef.current) {
+        return;
+      }
+      startAutoRelistenRef.current();
+    }, 160);
+  }, [clearPendingAutoRelistenTimer]);
+
+  const markMessagePlayed = useCallback((messageId: string | undefined) => {
+    if (!messageId) return;
+    const played = playedMessageIdsRef.current;
+    played.add(messageId);
+    if (played.size > 64) {
+      const oldest = played.values().next().value;
+      if (oldest !== undefined) played.delete(oldest);
+    }
+  }, []);
+
+  const markNativeTurnPlayed = useCallback((turnId: string | undefined) => {
+    if (!turnId) return;
+    const played = nativePlayedTurnIdsRef.current;
+    played.add(turnId);
+    if (played.size > 32) {
+      const oldest = played.values().next().value;
+      if (oldest !== undefined) played.delete(oldest);
+    }
+  }, []);
+
   const playReplyAudioOnce = useCallback(
     (
       messageId: string | undefined,
@@ -573,22 +647,41 @@ export function HeySovraAssistant(props: HeySovraAssistantProps) {
         audioMimeType?: string;
         fallbackText?: string;
         allowWhenClosed?: boolean;
+        autoRelisten?: boolean;
       }
     ) => {
-      if (!autoSpeakRef.current) return;
-      if (messageId && lastPlayedIdRef.current === messageId) return;
+      const wantsRelisten =
+        options.autoRelisten === true ||
+        (Boolean(messageId) && autoRelistenTurnsRef.current.has(messageId!));
+      if (!autoSpeakRef.current) {
+        if (wantsRelisten) {
+          if (messageId) autoRelistenTurnsRef.current.delete(messageId);
+          scheduleAutoRelisten();
+        }
+        return;
+      }
+      if (messageId && playedMessageIdsRef.current.has(messageId)) return;
       if (options.audioBase64) {
         clearPendingAudioFallback();
-        if (messageId) lastPlayedIdRef.current = messageId;
+        markMessagePlayed(messageId);
+        if (messageId) autoRelistenTurnsRef.current.delete(messageId);
         playerRef.current?.play({
+          messageId,
           audioBase64: options.audioBase64,
           audioMimeType: options.audioMimeType,
           fallbackText: options.fallbackText,
+          autoRelisten: wantsRelisten,
         });
         return;
       }
       const fallbackText = options.fallbackText?.trim();
-      if (!fallbackText) return;
+      if (!fallbackText) {
+        if (wantsRelisten) {
+          if (messageId) autoRelistenTurnsRef.current.delete(messageId);
+          scheduleAutoRelisten();
+        }
+        return;
+      }
       // Metin hemen geldiğinde masaüstü ~0.4 sn içinde `type: 'audio'` olayıyla ses yollayacak;
       // hemen yerel TTS'e düşmek yerine kısa bir bekleme penceresiyle gerçek sesi bekle.
       clearPendingAudioFallback();
@@ -597,32 +690,53 @@ export function HeySovraAssistant(props: HeySovraAssistantProps) {
       const timer = setTimeout(() => {
         pendingAudioFallbackRef.current = null;
         if (!autoSpeakRef.current || (!openRef.current && !allowWhenClosed)) return;
-        if (lastPlayedIdRef.current === targetId) return;
-        lastPlayedIdRef.current = targetId;
-        playerRef.current?.play({ fallbackText });
+        if (playedMessageIdsRef.current.has(targetId)) return;
+        markMessagePlayed(targetId);
+        autoRelistenTurnsRef.current.delete(targetId);
+        playerRef.current?.play({
+          messageId: targetId,
+          fallbackText,
+          autoRelisten: wantsRelisten,
+        });
       }, 2_500);
-      pendingAudioFallbackRef.current = { timer, messageId: targetId, fallbackText };
+      pendingAudioFallbackRef.current = {
+        timer,
+        messageId: targetId,
+        fallbackText,
+        autoRelisten: wantsRelisten,
+      };
     },
-    [clearPendingAudioFallback]
+    [clearPendingAudioFallback, markMessagePlayed, scheduleAutoRelisten]
   );
 
-  const closeEndedSession = useCallback((messageId?: string) => {
-    if (messageId) {
-      closingAudioMessageIdRef.current = messageId;
-    }
-    setView('chat');
-    setOpen(false);
-  }, []);
+  const closeEndedSession = useCallback(
+    (messageId?: string) => {
+      if (messageId) {
+        closingAudioMessageIdRef.current = messageId;
+      }
+      clearPendingAutoRelistenTimer();
+      setView('chat');
+      setOpen(false);
+    },
+    [clearPendingAutoRelistenTimer]
+  );
 
   useEffect(() => {
-    const player = createReplyAudioPlayer(setSpeaking);
+    const player = createReplyAudioPlayer(setSpeaking, (info) => {
+      const flagged = info.autoRelisten || autoRelistenTurnsRef.current.has(info.turnKey);
+      autoRelistenTurnsRef.current.delete(info.turnKey);
+      if (!info.stopped && flagged) {
+        scheduleAutoRelisten();
+      }
+    });
     playerRef.current = player;
     return () => {
       clearPendingAudioFallback();
+      clearPendingAutoRelistenTimer();
       player.stop();
       playerRef.current = null;
     };
-  }, [clearPendingAudioFallback]);
+  }, [clearPendingAudioFallback, clearPendingAutoRelistenTimer, scheduleAutoRelisten]);
 
   // Android geri tuşuyla önce geçmişten sohbete dön, sonra çekmeceyi kapat.
   useEffect(() => {
@@ -636,11 +750,17 @@ export function HeySovraAssistant(props: HeySovraAssistantProps) {
     });
   }, [open]);
 
-  // Eşleşmiş bilgisayar listesini Android arka plan Hey Sovra deposuna eşitle.
+  // Eşleşmiş bilgisayar listesini (boş olsa bile — unpair temizliği dahil) Android deposuna eşitle.
   useEffect(() => {
-    if (!isHeySovraNativeAvailable() || hosts.length === 0) return;
+    if (!isHeySovraNativeAvailable()) return;
     syncHeySovraNativeHosts(hosts);
   }, [hosts]);
+
+  // Kullanıcının seçtiği etkin bilgisayarı Android arka plan servisine öncelikli olarak bildir.
+  useEffect(() => {
+    if (!isHeySovraNativeAvailable() || !activeHostId) return;
+    setHeySovraPreferredHostId(activeHostId);
+  }, [activeHostId]);
 
   const loadState = useCallback(async () => {
     if (!connectedRef.current) return;
@@ -671,7 +791,24 @@ export function HeySovraAssistant(props: HeySovraAssistantProps) {
       nativeStateRef.current = nextStatus.state;
       setNativeStatus(nextStatus);
       const rawType = typeof raw['type'] === 'string' ? raw['type'] : '';
-      if (nextStatus.state === 'speaking' || rawType === 'reply') {
+      if (typeof raw['deviceLocked'] === 'boolean') {
+        nativeDeviceLockedRef.current = raw['deviceLocked'];
+      }
+      const nativeMsgId =
+        typeof raw['messageId'] === 'string' && raw['messageId'].trim()
+          ? raw['messageId'].trim()
+          : typeof raw['turnId'] === 'string' && raw['turnId'].trim()
+            ? raw['turnId'].trim()
+            : '';
+      if (
+        (rawType === 'reply' || rawType === 'announcement-played') &&
+        raw['spokenByNative'] !== false &&
+        nativeMsgId
+      ) {
+        markMessagePlayed(nativeMsgId);
+        markNativeTurnPlayed(nativeMsgId);
+      }
+      if (nextStatus.state === 'speaking' || rawType === 'reply' || rawType === 'announcement-played') {
         lastNativeWakeAudioAtRef.current = Date.now();
       }
       if (raw['sessionEnded'] === true) {
@@ -690,7 +827,11 @@ export function HeySovraAssistant(props: HeySovraAssistantProps) {
     });
     const unsubOpen = subscribeHeySovraOpenIntents((detail) => {
       if (detail.conversationId) {
-        onOpenConversationRef.current(detail.conversationId);
+        onOpenConversationRef.current(
+          detail.conversationId,
+          undefined,
+          detail.hostId || undefined
+        );
         return;
       }
       setView('chat');
@@ -702,7 +843,7 @@ export function HeySovraAssistant(props: HeySovraAssistantProps) {
       unsubOpen();
       window.removeEventListener('sovra:resume', handleResume);
     };
-  }, []);
+  }, [markMessagePlayed, markNativeTurnPlayed]);
 
   // Bağlantı koptuğunda yerel `busy` takılı kalmasın.
   useEffect(() => {
@@ -735,14 +876,40 @@ export function HeySovraAssistant(props: HeySovraAssistantProps) {
     return () => clearTimeout(timer);
   }, [nativeStatus.running, nativeStatus.state, busy, state.busy]);
 
+  const runClientActionOnce = useCallback(
+    (action: HeySovraClientAction | null | undefined, dedupeKey?: string) => {
+      if (!action || !isHeySovraNativeAvailable()) return;
+      const key = dedupeKey || `${action.type}:${JSON.stringify(action.params)}`;
+      if (executedActionKeysRef.current.has(key)) return;
+      executedActionKeysRef.current.add(key);
+      if (executedActionKeysRef.current.size > 64) {
+        const oldest = executedActionKeysRef.current.values().next().value;
+        if (oldest !== undefined) {
+          executedActionKeysRef.current.delete(oldest);
+        }
+      }
+      const res = executeHeySovraClientAction(action);
+      if (res.message) {
+        if (res.ok) {
+          setActionNotice(res.message);
+        } else {
+          setError(res.message);
+        }
+      }
+    },
+    []
+  );
+
   const sendCapturedVoiceClip = useCallback(
     async (pcm16Base64: string, sampleRate: number) => {
       if (!connectedRef.current) {
         setError('Masaüstü bağlı değil.');
         return;
       }
+      const pendingAttachments = attachmentsRef.current;
       setBusy(true);
       setError(null);
+      setActionNotice(null);
       try {
         const res = await sendHeySovraVoiceClip(connectionRef.current, {
           pcm16Base64,
@@ -750,31 +917,45 @@ export function HeySovraAssistant(props: HeySovraAssistantProps) {
           mode: 'command',
           source: 'mobile',
           includeAudio: autoSpeakRef.current,
+          ...(pendingAttachments.length > 0 ? { attachments: pendingAttachments } : {}),
         });
         setState(res.state);
         if (!res.state.busy) {
           setNativeStatus(readHeySovraNativeStatus());
         }
+        if (res.clientAction) {
+          runClientActionOnce(res.clientAction, res.replyMessageId);
+        }
         if (!res.transcript.trim() && !res.reply) {
           setError('Sesin tam anlaşılamadı, tekrar dener misin?');
           return;
+        }
+        if (pendingAttachments.length > 0) {
+          attachmentsRef.current = [];
+          setAttachments([]);
         }
         if (autoSpeakRef.current && (res.audioBase64 || res.reply)) {
           const lastAssistant = [...res.state.messages]
             .reverse()
             .find((item) => item.role === 'assistant');
           const messageId = res.replyMessageId || lastAssistant?.id;
+          if (res.autoRelisten && messageId) {
+            autoRelistenTurnsRef.current.add(messageId);
+          }
           playReplyAudioOnce(messageId, {
             audioBase64: res.audioBase64,
             audioMimeType: res.audioMimeType,
             fallbackText: res.reply,
             ...(res.sessionEnded ? { allowWhenClosed: true } : {}),
+            ...(res.autoRelisten ? { autoRelisten: true } : {}),
           });
           if (res.sessionEnded) {
             closeEndedSession(messageId);
           }
         } else if (res.sessionEnded) {
           closeEndedSession(res.replyMessageId);
+        } else if (res.autoRelisten) {
+          scheduleAutoRelisten();
         }
       } catch (err) {
         setError(describeCallError(err));
@@ -782,7 +963,7 @@ export function HeySovraAssistant(props: HeySovraAssistantProps) {
         setBusy(false);
       }
     },
-    [playReplyAudioOnce, closeEndedSession]
+    [playReplyAudioOnce, closeEndedSession, runClientActionOnce, scheduleAutoRelisten]
   );
 
   const sendCapturedVoiceClipRef = useRef(sendCapturedVoiceClip);
@@ -830,6 +1011,7 @@ export function HeySovraAssistant(props: HeySovraAssistantProps) {
     if (open) return;
     setView('chat');
     clearNativeMicStartTimer();
+    clearPendingAutoRelistenTimer();
     if (recorderRef.current) {
       recorderRef.current.cancel();
       recorderRef.current = null;
@@ -841,11 +1023,12 @@ export function HeySovraAssistant(props: HeySovraAssistantProps) {
       setRecording(false);
       setMicLevel(0);
     }
-  }, [open, clearNativeMicStartTimer]);
+  }, [open, clearNativeMicStartTimer, clearPendingAutoRelistenTimer]);
 
   useEffect(() => {
     return () => {
       clearNativeMicStartTimer();
+      clearPendingAutoRelistenTimer();
       if (recorderRef.current) {
         recorderRef.current.cancel();
         recorderRef.current = null;
@@ -854,7 +1037,7 @@ export function HeySovraAssistant(props: HeySovraAssistantProps) {
         cancelHeySovraNativeInAppListen();
       }
     };
-  }, [clearNativeMicStartTimer]);
+  }, [clearNativeMicStartTimer, clearPendingAutoRelistenTimer]);
 
   // Bağlıyken ilk durumu yükle ve canlı heySovra.events akışına abone ol (yalnızca mobil kanal!).
   useEffect(() => {
@@ -866,13 +1049,24 @@ export function HeySovraAssistant(props: HeySovraAssistantProps) {
         if (event.channel && event.channel !== 'mobile') return;
         if (event.type === 'audio') {
           const targetId = event.messageId;
+          const turnKey = event.turnId || targetId || '';
+          const isChunkedStream = event.chunkIndex !== undefined;
+          const chunkDedupeKey =
+            isChunkedStream && turnKey ? `${turnKey}#${event.chunkIndex}` : targetId;
           const audioBase64 = event.audioBase64;
           const audioMimeType = event.audioMimeType;
           const isAnnouncement = event.announcement === true;
           const announcementText = event.announcementText?.trim();
+          const wantsRelisten =
+            event.autoRelisten === true ||
+            (Boolean(turnKey) && autoRelistenTurnsRef.current.has(turnKey)) ||
+            (Boolean(targetId) && autoRelistenTurnsRef.current.has(targetId!));
+          if (wantsRelisten && turnKey) {
+            autoRelistenTurnsRef.current.add(turnKey);
+          }
           if (event.state) {
             setState(event.state);
-          } else if (targetId && audioBase64) {
+          } else if (targetId && audioBase64 && (!isChunkedStream || event.chunkIndex === 0)) {
             setState((prev) => ({
               ...prev,
               messages: prev.messages.map((msg) =>
@@ -887,16 +1081,18 @@ export function HeySovraAssistant(props: HeySovraAssistantProps) {
             }));
           }
           if (isAnnouncement) {
-            const hiddenWithNative =
-              typeof document !== 'undefined' &&
-              document.visibilityState === 'hidden' &&
-              nativeRunningRef.current;
-            if (!announceTaskCompletionsRef.current || hiddenWithNative) return;
-            if (targetId && lastPlayedIdRef.current === targetId) return;
+            const hiddenOrLockedWithNative =
+              nativeRunningRef.current &&
+              (nativeDeviceLockedRef.current ||
+                (typeof document !== 'undefined' && document.visibilityState === 'hidden'));
+            if (!announceTaskCompletionsRef.current || hiddenOrLockedWithNative) return;
+            if (chunkDedupeKey && playedMessageIdsRef.current.has(chunkDedupeKey)) return;
             if (audioBase64 || announcementText) {
               clearPendingAudioFallback();
-              if (targetId) lastPlayedIdRef.current = targetId;
+              markMessagePlayed(chunkDedupeKey);
               playerRef.current?.play({
+                ...(turnKey ? { turnId: turnKey } : {}),
+                ...(targetId ? { messageId: targetId } : {}),
                 ...(audioBase64 ? { audioBase64 } : {}),
                 ...(audioMimeType ? { audioMimeType } : {}),
                 ...(announcementText ? { fallbackText: announcementText } : {}),
@@ -904,9 +1100,17 @@ export function HeySovraAssistant(props: HeySovraAssistantProps) {
             }
             return;
           }
+          const alreadyHandledByNative =
+            (targetId ? nativePlayedTurnIdsRef.current.has(targetId) : false) ||
+            (turnKey ? nativePlayedTurnIdsRef.current.has(turnKey) : false) ||
+            (!isChunkedStream && targetId ? playedMessageIdsRef.current.has(targetId) : false) ||
+            (nativeRunningRef.current &&
+              (nativeDeviceLockedRef.current ||
+                (typeof document !== 'undefined' && document.visibilityState === 'hidden')));
           const nativeHandlingAudio =
+            alreadyHandledByNative ||
             nativeStateRef.current === 'speaking' ||
-            Date.now() - lastNativeWakeAudioAtRef.current < 4_000;
+            (!targetId && !turnKey && Date.now() - lastNativeWakeAudioAtRef.current < 4_000);
           const allowClosedPlayback =
             event.sessionEnded === true ||
             (Boolean(targetId) && closingAudioMessageIdRef.current === targetId);
@@ -916,18 +1120,37 @@ export function HeySovraAssistant(props: HeySovraAssistantProps) {
             (openRef.current || allowClosedPlayback) &&
             !nativeHandlingAudio
           ) {
-            if (targetId && lastPlayedIdRef.current === targetId) return;
+            if (chunkDedupeKey && playedMessageIdsRef.current.has(chunkDedupeKey)) return;
             clearPendingAudioFallback();
-            if (targetId) {
-              lastPlayedIdRef.current = targetId;
+            if (chunkDedupeKey) {
+              markMessagePlayed(chunkDedupeKey);
+            }
+            if (targetId && (!isChunkedStream || event.isFinalChunk === true)) {
+              markMessagePlayed(targetId);
               if (closingAudioMessageIdRef.current === targetId) {
                 closingAudioMessageIdRef.current = null;
               }
             }
-            playerRef.current?.play({
-              audioBase64,
-              audioMimeType,
-            });
+            if (isChunkedStream) {
+              playerRef.current?.enqueueChunk({
+                ...(turnKey ? { turnId: turnKey } : {}),
+                ...(targetId ? { messageId: targetId } : {}),
+                chunkIndex: event.chunkIndex,
+                ...(event.chunkCount !== undefined ? { chunkCount: event.chunkCount } : {}),
+                ...(event.isFinalChunk !== undefined ? { isFinalChunk: event.isFinalChunk } : {}),
+                ...(wantsRelisten ? { autoRelisten: true } : {}),
+                audioBase64,
+                audioMimeType,
+              });
+            } else {
+              playerRef.current?.play({
+                ...(turnKey ? { turnId: turnKey } : {}),
+                ...(targetId ? { messageId: targetId } : {}),
+                ...(wantsRelisten ? { autoRelisten: true } : {}),
+                audioBase64,
+                audioMimeType,
+              });
+            }
           } else if (!audioBase64 && targetId) {
             const pending = pendingAudioFallbackRef.current;
             if (
@@ -938,13 +1161,26 @@ export function HeySovraAssistant(props: HeySovraAssistantProps) {
               !nativeHandlingAudio
             ) {
               clearPendingAudioFallback();
-              if (lastPlayedIdRef.current !== targetId) {
-                lastPlayedIdRef.current = targetId;
+              if (!playedMessageIdsRef.current.has(targetId)) {
+                markMessagePlayed(targetId);
                 if (closingAudioMessageIdRef.current === targetId) {
                   closingAudioMessageIdRef.current = null;
                 }
-                playerRef.current?.play({ fallbackText: pending.fallbackText });
+                playerRef.current?.play({
+                  messageId: targetId,
+                  fallbackText: pending.fallbackText,
+                  autoRelisten: wantsRelisten || pending.autoRelisten === true,
+                });
               }
+            } else if (isChunkedStream && event.isFinalChunk === true && wantsRelisten) {
+              playerRef.current?.enqueueChunk({
+                ...(turnKey ? { turnId: turnKey } : {}),
+                ...(targetId ? { messageId: targetId } : {}),
+                chunkIndex: event.chunkIndex,
+                ...(event.chunkCount !== undefined ? { chunkCount: event.chunkCount } : {}),
+                isFinalChunk: true,
+                autoRelisten: true,
+              });
             }
           }
           return;
@@ -961,10 +1197,22 @@ export function HeySovraAssistant(props: HeySovraAssistantProps) {
         }
         const ended =
           event.sessionEnded === true || event.message?.intent === 'end_conversation';
+        const replyMsgId = event.message?.id || event.messageId;
+        if (event.type === 'reply' && event.autoRelisten === true && !ended) {
+          if (replyMsgId) autoRelistenTurnsRef.current.add(replyMsgId);
+          if (!autoSpeakRef.current && openRef.current) {
+            scheduleAutoRelisten();
+          }
+        }
         const isNativeWakeReply =
           event.message?.source === 'wake-mobile' ||
+          (replyMsgId ? nativePlayedTurnIdsRef.current.has(replyMsgId) : false) ||
+          (replyMsgId ? playedMessageIdsRef.current.has(replyMsgId) : false) ||
+          (nativeRunningRef.current &&
+            (nativeDeviceLockedRef.current ||
+              (typeof document !== 'undefined' && document.visibilityState === 'hidden'))) ||
           nativeStateRef.current === 'speaking' ||
-          Date.now() - lastNativeWakeAudioAtRef.current < 4_000;
+          (!replyMsgId && Date.now() - lastNativeWakeAudioAtRef.current < 4_000);
         if (
           (event.type === 'reply' || event.type === 'task-dispatched') &&
           event.message &&
@@ -978,8 +1226,12 @@ export function HeySovraAssistant(props: HeySovraAssistantProps) {
               audioMimeType: event.message.audioMimeType,
               fallbackText: event.message.text,
               ...(ended ? { allowWhenClosed: true } : {}),
+              ...(event.autoRelisten ? { autoRelisten: true } : {}),
             });
           }
+        }
+        if (event.type === 'reply' && event.clientAction && event.message?.source !== 'wake-mobile') {
+          runClientActionOnce(event.clientAction, event.message?.id || event.messageId);
         }
         if (event.type === 'reply' && ended) {
           closeEndedSession(event.message?.id);
@@ -987,7 +1239,17 @@ export function HeySovraAssistant(props: HeySovraAssistantProps) {
       },
       () => void loadState()
     );
-  }, [connection, connected, loadState, clearPendingAudioFallback, playReplyAudioOnce, closeEndedSession]);
+  }, [
+    connection,
+    connected,
+    loadState,
+    clearPendingAudioFallback,
+    markMessagePlayed,
+    playReplyAudioOnce,
+    closeEndedSession,
+    runClientActionOnce,
+    scheduleAutoRelisten,
+  ]);
 
   useEffect(() => {
     if (!open) return;
@@ -1002,17 +1264,142 @@ export function HeySovraAssistant(props: HeySovraAssistantProps) {
     listEndRef.current?.scrollIntoView?.({ behavior: 'smooth', block: 'end' });
   }, [open, view, state.messages.length, busy]);
 
+  const upsertAttachment = useCallback((nextItem: HeySovraAttachment) => {
+    setAttachments((prev) => [
+      ...prev.filter((item) => item.kind !== nextItem.kind),
+      nextItem,
+    ]);
+  }, []);
+
+  const removeAttachment = useCallback((kind: HeySovraAttachment['kind']) => {
+    setAttachments((prev) => prev.filter((item) => item.kind !== kind));
+  }, []);
+
+  const handleCaptureScreen = useCallback(async () => {
+    if (capturingContext || busy) return;
+    triggerHaptic('light');
+    setError(null);
+    setActionNotice(null);
+    setCapturingContext('screen');
+    try {
+      const res = await captureHeySovraScreenContext(connected ? connection : null);
+      if (res.ok && res.attachment) {
+        upsertAttachment(res.attachment);
+      } else {
+        setError(res.error || 'Ekran görüntüsü alınamadı.');
+      }
+    } finally {
+      setCapturingContext(null);
+    }
+  }, [capturingContext, busy, connected, connection, upsertAttachment]);
+
+  const handleReadClipboard = useCallback(async () => {
+    if (capturingContext || busy) return;
+    triggerHaptic('light');
+    setError(null);
+    setActionNotice(null);
+    setCapturingContext('clipboard');
+    try {
+      const res = await readHeySovraClipboardContext(connected ? connection : null);
+      if (res.ok && res.attachment) {
+        upsertAttachment(res.attachment);
+      } else {
+        setError(res.error || 'Panoda metin bulunamadı.');
+      }
+    } finally {
+      setCapturingContext(null);
+    }
+  }, [capturingContext, busy, connected, connection, upsertAttachment]);
+
+  const handlePhotoSelected = useCallback(
+    async (event: ChangeEvent<HTMLInputElement>) => {
+      const file = event.target.files?.[0];
+      event.target.value = '';
+      if (!file) return;
+      setError(null);
+      setActionNotice(null);
+      setCapturingContext('image');
+      try {
+        const attachment = await encodeImageFileToAttachment(file);
+        upsertAttachment(attachment);
+      } catch {
+        setError('Fotoğraf eklenemedi.');
+      } finally {
+        setCapturingContext(null);
+      }
+    },
+    [upsertAttachment]
+  );
+
+  const handleResolveConfirmation = useCallback(
+    async (id: string, approved: boolean) => {
+      if (!connected || resolvingApprovalId) return;
+      triggerHaptic('medium');
+      setError(null);
+      setActionNotice(null);
+      setResolvingApprovalId(id);
+      try {
+        const next = await resolveHeySovraConfirmation(connection, { id, approved });
+        setState(next);
+        if (approved) {
+          const latestMsg = next.messages[next.messages.length - 1];
+          if (latestMsg?.role === 'assistant' && latestMsg.clientAction) {
+            runClientActionOnce(latestMsg.clientAction, latestMsg.id);
+          }
+        }
+      } catch (err) {
+        setError(describeCallError(err));
+      } finally {
+        setResolvingApprovalId(null);
+      }
+    },
+    [connected, connection, resolvingApprovalId, runClientActionOnce]
+  );
+
+  const handleResolvePermission = useCallback(
+    async (requestId: string, conversationId: string, approved: boolean) => {
+      if (!connected || resolvingApprovalId) return;
+      triggerHaptic('medium');
+      setError(null);
+      setActionNotice(null);
+      setResolvingApprovalId(requestId);
+      try {
+        const next = await resolveHeySovraAgentPermission(connection, {
+          requestId,
+          conversationId,
+          approved,
+        });
+        setState(next);
+      } catch (err) {
+        setError(describeCallError(err));
+      } finally {
+        setResolvingApprovalId(null);
+      }
+    },
+    [connected, connection, resolvingApprovalId]
+  );
+
   const handleSendText = useCallback(async () => {
-    const text = draft.trim();
-    if (!text || busy) return;
+    const rawText = draft.trim();
+    const pendingAttachments = attachments;
+    if ((!rawText && pendingAttachments.length === 0) || busy) return;
     if (!connected) {
       setError('Masaüstü bağlı değil; bağlantı kurulunca tekrar dene.');
       return;
     }
+    const text =
+      rawText ||
+      (pendingAttachments[0]?.kind === 'clipboard'
+        ? 'Panodaki metni incele'
+        : pendingAttachments[0]?.kind === 'image'
+          ? 'Bu fotoğrafı incele'
+          : 'Bu ekranı incele');
     const optimisticId = `optimistic_${Date.now()}`;
     setView('chat');
     setError(null);
+    setActionNotice(null);
     setDraft('');
+    setAttachments([]);
     setBusy(true);
     setState((prev) => ({
       ...prev,
@@ -1033,19 +1420,29 @@ export function HeySovraAssistant(props: HeySovraAssistantProps) {
       const res = await sendHeySovraMessage(connection, {
         text,
         includeAudio: state.settings.autoSpeakReplies,
+        ...(pendingAttachments.length > 0 ? { attachments: pendingAttachments } : {}),
       });
       setState(res.state);
       if (!res.state.busy) {
         setNativeStatus(readHeySovraNativeStatus());
       }
+      if (res.clientAction) {
+        runClientActionOnce(res.clientAction, res.message?.id);
+      }
       const ended = res.sessionEnded === true || res.message?.intent === 'end_conversation';
+      if (res.autoRelisten && !ended && res.message?.id) {
+        autoRelistenTurnsRef.current.add(res.message.id);
+      }
       if (state.settings.autoSpeakReplies && res.message) {
         playReplyAudioOnce(res.message.id, {
           audioBase64: res.message.audioBase64,
           audioMimeType: res.message.audioMimeType,
           fallbackText: res.message.text,
           ...(ended ? { allowWhenClosed: true } : {}),
+          ...(res.autoRelisten && !ended ? { autoRelisten: true } : {}),
         });
+      } else if (res.autoRelisten && !ended) {
+        scheduleAutoRelisten();
       }
       if (ended) {
         closeEndedSession(res.message?.id);
@@ -1055,13 +1452,15 @@ export function HeySovraAssistant(props: HeySovraAssistantProps) {
         ...prev,
         messages: prev.messages.filter((item) => item.id !== optimisticId),
       }));
-      setDraft(text);
+      setDraft(rawText);
+      setAttachments(pendingAttachments);
       setError(describeCallError(err));
     } finally {
       setBusy(false);
     }
   }, [
     draft,
+    attachments,
     busy,
     connected,
     connection,
@@ -1069,9 +1468,12 @@ export function HeySovraAssistant(props: HeySovraAssistantProps) {
     clearPendingAudioFallback,
     playReplyAudioOnce,
     closeEndedSession,
+    runClientActionOnce,
+    scheduleAutoRelisten,
   ]);
 
   const handleToggleMic = useCallback(async () => {
+    clearPendingAutoRelistenTimer();
     const useNativeMic =
       isHeySovraNativeAvailable() && isHeySovraNativeInAppListenAvailable();
 
@@ -1086,8 +1488,10 @@ export function HeySovraAssistant(props: HeySovraAssistantProps) {
         return;
       }
       setError(null);
+      // Söz kesme (Barge-In): Sovra konuşurken mikrofona dokunulunca tüm ses kuyruğunu anında durdur.
       clearPendingAudioFallback();
       playerRef.current?.stop();
+      stopHeySovraNativeSpeaking();
       triggerHaptic('medium');
 
       const started = startHeySovraNativeInAppListen();
@@ -1117,8 +1521,10 @@ export function HeySovraAssistant(props: HeySovraAssistantProps) {
       return;
     }
     setError(null);
+    // Söz kesme (Barge-In): WebView çekmecesinde Sovra konuşurken anında durdur ve yeni komutu yakala.
     clearPendingAudioFallback();
     playerRef.current?.stop();
+    stopHeySovraNativeSpeaking();
     triggerHaptic('medium');
 
     try {
@@ -1150,7 +1556,21 @@ export function HeySovraAssistant(props: HeySovraAssistantProps) {
           : describeCallError(err)
       );
     }
-  }, [recording, busy, connected, clearPendingAudioFallback, clearNativeMicStartTimer, sendCapturedVoiceClip]);
+  }, [
+    recording,
+    busy,
+    connected,
+    clearPendingAudioFallback,
+    clearPendingAutoRelistenTimer,
+    clearNativeMicStartTimer,
+    sendCapturedVoiceClip,
+  ]);
+
+  startAutoRelistenRef.current = () => {
+    if (!recordingRef.current && !busyRef.current && connectedRef.current && openRef.current) {
+      void handleToggleMic();
+    }
+  };
 
   const handleToggleAutoSpeak = useCallback(async () => {
     const next = !state.settings.autoSpeakReplies;
@@ -1324,6 +1744,15 @@ export function HeySovraAssistant(props: HeySovraAssistantProps) {
     .filter(Boolean)
     .join(' · ');
 
+  const displayHostName = (
+    (connected ? activeHostName : '') ||
+    nativeStatus.activeHostName ||
+    activeHostName ||
+    ''
+  )
+    .replace(/\.local$/i, '')
+    .trim();
+
   return (
     <>
       {!open ? (
@@ -1363,6 +1792,11 @@ export function HeySovraAssistant(props: HeySovraAssistantProps) {
                 </span>
                 <h2 className="hey-sovra-title">Hey Sovra</h2>
                 <span className="hey-sovra-badge">{state.modelLabel || 'Hydrogen'}</span>
+                {displayHostName ? (
+                  <span className="hey-sovra-host-badge" title={`Bağlı bilgisayar: ${displayHostName}`}>
+                    {displayHostName}
+                  </span>
+                ) : null}
               </div>
 
               <div className="hey-sovra-header-actions">
@@ -1743,46 +2177,198 @@ export function HeySovraAssistant(props: HeySovraAssistantProps) {
               </div>
             )}
 
+            {actionNotice ? <div className="hey-sovra-notice">{actionNotice}</div> : null}
             {error ? <div className="hey-sovra-error">{error}</div> : null}
 
+            {view === 'chat' &&
+            (state.pendingConfirmation || (state.pendingPermissions?.length ?? 0) > 0) ? (
+              <div className="hey-sovra-approvals">
+                {state.pendingConfirmation ? (
+                  <div className="hey-sovra-approval-card" data-approval-kind="confirmation">
+                    <span className="hey-sovra-approval-badge">Güvenlik Onayı</span>
+                    <p className="hey-sovra-approval-summary">
+                      {state.pendingConfirmation.summary}
+                    </p>
+                    <div className="hey-sovra-approval-actions">
+                      <button
+                        type="button"
+                        className="hey-sovra-approval-btn is-primary"
+                        disabled={
+                          !connected || resolvingApprovalId === state.pendingConfirmation.id
+                        }
+                        onClick={() =>
+                          void handleResolveConfirmation(state.pendingConfirmation!.id, true)
+                        }
+                      >
+                        Onayla
+                      </button>
+                      <button
+                        type="button"
+                        className="hey-sovra-approval-btn"
+                        disabled={
+                          !connected || resolvingApprovalId === state.pendingConfirmation.id
+                        }
+                        onClick={() =>
+                          void handleResolveConfirmation(state.pendingConfirmation!.id, false)
+                        }
+                      >
+                        İptal
+                      </button>
+                    </div>
+                  </div>
+                ) : null}
+
+                {(state.pendingPermissions ?? []).map((perm) => (
+                  <div
+                    key={perm.requestId}
+                    className="hey-sovra-approval-card"
+                    data-approval-kind="permission"
+                  >
+                    <span className="hey-sovra-approval-badge">
+                      {perm.projectName ? `${perm.projectName} · İzin` : 'Ajan İzin İsteği'}
+                    </span>
+                    <p className="hey-sovra-approval-summary">{perm.title}</p>
+                    {perm.detail ? (
+                      <p className="hey-sovra-approval-detail">{perm.detail}</p>
+                    ) : null}
+                    <div className="hey-sovra-approval-actions">
+                      <button
+                        type="button"
+                        className="hey-sovra-approval-btn is-primary"
+                        disabled={!connected || resolvingApprovalId === perm.requestId}
+                        onClick={() =>
+                          void handleResolvePermission(perm.requestId, perm.conversationId, true)
+                        }
+                      >
+                        İzin Ver
+                      </button>
+                      <button
+                        type="button"
+                        className="hey-sovra-approval-btn"
+                        disabled={!connected || resolvingApprovalId === perm.requestId}
+                        onClick={() =>
+                          void handleResolvePermission(perm.requestId, perm.conversationId, false)
+                        }
+                      >
+                        Reddet
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            ) : null}
+
             {view === 'chat' ? (
-              <form
-                className="hey-sovra-composer"
-                onSubmit={(event) => {
-                  event.preventDefault();
-                  void handleSendText();
-                }}
-              >
-                <input
-                  type="text"
-                  className="hey-sovra-input"
-                  value={draft}
-                  placeholder="Hey Sovra'ya yaz veya konuş…"
-                  disabled={busy}
-                  onChange={(event) => setDraft(event.target.value)}
-                />
-                <button
-                  type="button"
-                  className={`hey-sovra-mic-btn${recording ? ' is-recording' : ''}`}
-                  aria-label={recording ? 'Kaydı bitir ve gönder' : 'Sesle konuş'}
-                  style={
-                    recording
-                      ? { transform: `scale(${(1 + micLevel * 0.14).toFixed(2)})` }
-                      : undefined
-                  }
-                  onClick={() => void handleToggleMic()}
+              <>
+                <div className="hey-sovra-context-bar">
+                  <input
+                    ref={photoInputRef}
+                    type="file"
+                    accept="image/*"
+                    capture="environment"
+                    className="hey-sovra-file-input"
+                    aria-label="Fotoğraf seç veya çek"
+                    onChange={(event) => void handlePhotoSelected(event)}
+                  />
+                  <button
+                    type="button"
+                    className="hey-sovra-context-btn"
+                    disabled={busy || capturingContext !== null}
+                    onClick={() => {
+                      triggerHaptic('light');
+                      photoInputRef.current?.click();
+                    }}
+                  >
+                    Fotoğraf
+                  </button>
+                  <button
+                    type="button"
+                    className="hey-sovra-context-btn"
+                    disabled={busy || capturingContext !== null}
+                    onClick={() => void handleCaptureScreen()}
+                  >
+                    {capturingContext === 'screen' ? 'Alınıyor…' : 'Ekran'}
+                  </button>
+                  <button
+                    type="button"
+                    className="hey-sovra-context-btn"
+                    disabled={busy || capturingContext !== null}
+                    onClick={() => void handleReadClipboard()}
+                  >
+                    {capturingContext === 'clipboard' ? 'Okunuyor…' : 'Pano'}
+                  </button>
+
+                  {attachments.map((att) => (
+                    <button
+                      key={att.kind}
+                      type="button"
+                      className="hey-sovra-attachment-chip"
+                      aria-label={`${att.kind} ekini kaldır`}
+                      onClick={() => removeAttachment(att.kind)}
+                    >
+                      {att.kind === 'screenshot'
+                        ? 'Ekran eklendi'
+                        : att.kind === 'clipboard'
+                          ? 'Pano eklendi'
+                          : 'Fotoğraf eklendi'}{' '}
+                      ×
+                    </button>
+                  ))}
+                </div>
+
+                <form
+                  className="hey-sovra-composer"
+                  onSubmit={(event) => {
+                    event.preventDefault();
+                    void handleSendText();
+                  }}
                 >
-                  {recording ? <SquareStopIcon size={18} /> : <MicIcon size={20} />}
-                </button>
-                <button
-                  type="submit"
-                  className="hey-sovra-send-btn"
-                  aria-label="Gönder"
-                  disabled={!draft.trim() || busy}
-                >
-                  <ArrowUpIcon size={18} />
-                </button>
-              </form>
+                  <input
+                    type="text"
+                    className="hey-sovra-input"
+                    value={draft}
+                    placeholder="Hey Sovra'ya yaz veya konuş…"
+                    disabled={busy}
+                    onChange={(event) => {
+                      clearPendingAutoRelistenTimer();
+                      setDraft(event.target.value);
+                    }}
+                  />
+                  <button
+                    type="button"
+                    className={`hey-sovra-mic-btn${recording ? ' is-recording' : ''}${isSpeakingNow && !recording ? ' is-speaking' : ''}`}
+                    aria-label={
+                      recording
+                        ? 'Kaydı bitir ve gönder'
+                        : isSpeakingNow
+                          ? 'Sözünü kes ve konuş'
+                          : 'Sesle konuş'
+                    }
+                    style={
+                      recording
+                        ? ({
+                            '--mic-level': micLevel.toFixed(3),
+                            transform: `scale(${(1 + micLevel * 0.1).toFixed(2)})`,
+                          } as CSSProperties)
+                        : undefined
+                    }
+                    onClick={() => void handleToggleMic()}
+                  >
+                    {recording ? (
+                      <span className="hey-sovra-mic-pulse-ring" aria-hidden="true" />
+                    ) : null}
+                    {recording ? <SquareStopIcon size={18} /> : <MicIcon size={20} />}
+                  </button>
+                  <button
+                    type="submit"
+                    className="hey-sovra-send-btn"
+                    aria-label="Gönder"
+                    disabled={(!draft.trim() && attachments.length === 0) || busy}
+                  >
+                    <ArrowUpIcon size={18} />
+                  </button>
+                </form>
+              </>
             ) : null}
           </section>
         </div>

@@ -6,4 +6,8 @@
     <string name="custom_url_scheme">app.orkestra.mobile</string>
     <string name="phone_control_accessibility_label">Sovra telefon kontrolü</string>
     <string name="phone_control_accessibility_description">Kendi bilgisayarındaki ajanların bu telefonu kullanmasını sağlar: ekran görüntüsü alma, ekrandaki öğeleri okuma, dokunma, kaydırma, yazma ve uygulama açma. Yalnızca Sovra → Ayarlar → \"Telefon kontrolü\" açıkken ve yalnızca eşleşmiş bilgisayarlarından gelen komutlarla çalışır. Kontrol açıkken kalıcı bir bildirim görünür; Durdur ile hemen kapatabilirsin. Parola alanlarına yazmaz, veri toplamaz ve hiçbir yere göndermez.</string>
+    <string name="hey_sovra_tile_label">Hey Sovra</string>
+    <string name="hey_sovra_notification_listener_label">Hey Sovra bildirim okuma</string>
+    <string name="shortcut_hey_sovra_short">Hey Sovra Dinle</string>
+    <string name="shortcut_hey_sovra_long">Hey Sovra ile hemen konuş</string>
 </resources>

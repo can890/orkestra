@@ -106,6 +106,20 @@ const BUILTIN_TECH_PHONETIC_FIXES: ReadonlyArray<readonly [RegExp, string]> = [
   [/(?<![\p{L}\p{N}_])(?:supa\s*base|supabeys)(?=(?:'[\p{L}]+)?(?![\p{L}\p{N}_]))/giu, 'Supabase'],
   [/(?<![\p{L}\p{N}_])(?:postgre\s*sql)(?=(?:'[\p{L}]+)?(?![\p{L}\p{N}_]))/giu, 'PostgreSQL'],
   [/(?<![\p{L}\p{N}_])(?:pull\s+request)(?=(?:'[\p{L}]+)?(?![\p{L}\p{N}_]))/giu, 'Pull Request'],
+  [
+    /(?<![\p{L}\p{N}_])(?:can\s+seller\s+(?:ey\s*ay|ai)|canseller\s*ai|cansellerai)(?=(?:'[\p{L}]+)?(?![\p{L}\p{N}_]))/giu,
+    'Can Seller AI',
+  ],
+  [
+    /(?<![\p{L}\p{N}_])(?:şopify|sopify|şopifay|shopifay)(?=(?:'[\p{L}]+)?(?![\p{L}\p{N}_]))/giu,
+    'Shopify',
+  ],
+  [
+    /(?<![\p{L}\p{N}_])(?:drop\s*nio|dropniyo|drop\s*niyo)(?=(?:'[\p{L}]+)?(?![\p{L}\p{N}_]))/giu,
+    'DropNio',
+  ],
+  [/(?<![\p{L}\p{N}_])(?:huavey|huavei|huawei)(?=(?:'[\p{L}]+)?(?![\p{L}\p{N}_]))/giu, 'Huawei'],
+  [/(?<![\p{L}\p{N}_])(?:tv\s+kontrol)(?=(?:'[\p{L}]+)?(?![\p{L}\p{N}_]))/giu, 'TV Kontrol'],
 ];
 
 export function applyTechPhoneticFixes(text: string): string {
@@ -117,10 +131,33 @@ export function applyTechPhoneticFixes(text: string): string {
   return out;
 }
 
+/** Hey Sovra sesli komutlarında sık anılan proje ve cihaz adları. */
+export const HEY_SOVRA_SPOKEN_PROJECT_ALIASES: readonly string[] = [
+  'Hey Sovra',
+  'Sovra',
+  'Orkestra',
+  'Can Seller AI',
+  'Shopify',
+  'DropNio',
+  'Merce',
+  'TV Kontrol',
+  'Atlas',
+  'Senkro',
+  'Huawei',
+];
+
 /** Anlık Türkçe dikte hotword listesi (kullanıcı sözlüğü + sık kullanılan geliştirici terimleri). */
 export const DEFAULT_TURKISH_STT_HOTWORDS: readonly string[] = [
   'Sovra',
   'Orkestra',
+  'Atlas',
+  'Huawei',
+  'Can Seller AI',
+  'Shopify',
+  'DropNio',
+  'Merce',
+  'TV Kontrol',
+  'Senkro',
   'GitHub',
   'TypeScript',
   'JavaScript',

@@ -23,6 +23,8 @@ export const HEY_SOVRA_OVERLAY_IPC_FOCUS = 'orkestra:hey-sovra-overlay:focus';
 export const HEY_SOVRA_OVERLAY_IPC_OPEN_MAIN = 'orkestra:hey-sovra-overlay:open-main';
 export const HEY_SOVRA_OVERLAY_IPC_OPEN_TASK = 'orkestra:hey-sovra-overlay:open-task';
 export const HEY_SOVRA_OVERLAY_IPC_VISIBILITY = 'orkestra:hey-sovra-overlay:visibility';
+export const HEY_SOVRA_OVERLAY_IPC_SET_IGNORE_MOUSE =
+  'orkestra:hey-sovra-overlay:set-ignore-mouse';
 
 let overlayWindow: BrowserWindow | null = null;
 let overlayVisible = false;
@@ -64,6 +66,25 @@ function isFromOverlayWindow(event: IpcMainEvent): boolean {
   return Boolean(win && !win.isDestroyed() && event.sender.id === win.webContents.id);
 }
 
+function applyIgnoreMouseEvents(win: BrowserWindow | null, ignore: boolean): void {
+  if (!win || win.isDestroyed() || typeof win.setIgnoreMouseEvents !== 'function') return;
+  try {
+    win.setIgnoreMouseEvents(ignore, { forward: true });
+  } catch (error) {
+    log.debug('Hey Sovra overlay setIgnoreMouseEvents failed', { error: String(error) });
+  }
+}
+
+function focusAppForOverlayIfMac(): void {
+  if (process.platform === 'darwin' && typeof app.focus === 'function') {
+    try {
+      app.focus({ steal: true });
+    } catch {
+      // Test veya kısıtlı masaüstü ortamında odak alma yoksayılabilir.
+    }
+  }
+}
+
 function ensureOverlayWindow(): BrowserWindow {
   if (overlayWindow && !overlayWindow.isDestroyed()) {
     return overlayWindow;
@@ -103,6 +124,8 @@ function ensureOverlayWindow(): BrowserWindow {
   if (typeof win.setVisibleOnAllWorkspaces === 'function') {
     win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
   }
+  // Şeffaf üst boşluk alttaki uygulamaların tıklamalarını engellemesin.
+  applyIgnoreMouseEvents(win, true);
 
   const overlayUrl = buildOverlayUrl();
   registerExternalLinkHandlers(win, overlayUrl);
@@ -159,9 +182,11 @@ export function showHeySovraOverlayWindow(options?: { focus?: boolean }): Browse
 
   const win = ensureOverlayWindow();
   positionOverlayWindow(win);
+  applyIgnoreMouseEvents(win, true);
   overlayVisible = true;
 
   if (options?.focus) {
+    focusAppForOverlayIfMac();
     win.show();
     win.focus();
   } else if (typeof win.showInactive === 'function') {
@@ -183,6 +208,7 @@ export function hideHeySovraOverlayWindow(): void {
   overlayVisible = false;
   if (!win || win.isDestroyed()) return;
 
+  applyIgnoreMouseEvents(win, true);
   sendVisibilityToRenderer(win, false);
   if (hideTimer) {
     clearTimeout(hideTimer);
@@ -200,6 +226,7 @@ export function focusHeySovraOverlayWindow(): void {
   const win = overlayWindow;
   if (!win || win.isDestroyed()) return;
   if (overlayVisible) {
+    focusAppForOverlayIfMac();
     win.show();
     win.focus();
   }
@@ -217,6 +244,11 @@ export function registerHeySovraOverlayIpc(): void {
   ipcMain.on(HEY_SOVRA_OVERLAY_IPC_FOCUS, (event) => {
     if (!isFromOverlayWindow(event)) return;
     focusHeySovraOverlayWindow();
+  });
+
+  ipcMain.on(HEY_SOVRA_OVERLAY_IPC_SET_IGNORE_MOUSE, (event, ignore: unknown) => {
+    if (!isFromOverlayWindow(event)) return;
+    applyIgnoreMouseEvents(overlayWindow, Boolean(ignore));
   });
 
   ipcMain.on(HEY_SOVRA_OVERLAY_IPC_OPEN_MAIN, (event) => {

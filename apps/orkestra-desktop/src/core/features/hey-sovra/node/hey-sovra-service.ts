@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { hostname } from 'node:os';
 import { createEventStreamHost } from '@orkestra/wire/live';
 import type { Logger } from '@orkestra/shared/logger';
 import { resolveDefaultPermissionForProvider } from '@core/features/conversations/api/default-permission-mode';
@@ -10,31 +11,59 @@ import {
   heySovraContract,
   type HeySovraChannel,
   type HeySovraChannelInput,
+  type HeySovraClaimWakeInput,
+  type HeySovraClaimWakeOutput,
+  type HeySovraClientAction,
+  type HeySovraContextCaptureOutput,
   type HeySovraConversationSummary,
   type HeySovraDispatchAgentOption,
   type HeySovraDispatchedTask,
   type HeySovraDispatchPermissionMode,
   type HeySovraListeningState,
   type HeySovraMessage,
+  type HeySovraPendingPermission,
   type HeySovraProcessVoiceClipInput,
   type HeySovraProcessVoiceClipOutput,
+  type HeySovraResolveAgentPermissionInput,
+  type HeySovraResolveConfirmationInput,
   type HeySovraSelectConversationInput,
   type HeySovraSendMessageInput,
   type HeySovraSendMessageOutput,
   type HeySovraSetSettingsInput,
   type HeySovraSource,
   type HeySovraState,
+  type HeySovraSuppressDaemonInput,
+  type HeySovraSuppressDaemonOutput,
+  type HeySovraSyncSnapshot,
   type HeySovraTaskAnnouncementScope,
+  type HeySovraTrackedTaskSummary,
+  type HeySovraTranscribePartialInput,
+  type HeySovraTranscribePartialOutput,
   type HeySovraTriggerWakeInput,
   type HeySovraWakeSource,
 } from '@core/features/hey-sovra/api/contract';
 import type { AgentEvent } from '@core/primitives/agents/api';
+import type { GitBranchRef } from '@core/primitives/git/api';
 import type { CreateTaskParams, CreateTaskSuccess, CreateTaskError } from '@core/primitives/tasks/api';
 import type { Result } from '@orkestra/shared';
 import type { AppDb } from '@core/services/app-db/node/db';
 import { AppDbKeyValueStore } from '@core/services/app-db/node/key-value-store';
 import type { Transcription, VoiceError } from '@core/features/voice/api/contract';
+import {
+  applyCustomWords,
+  applyTechPhoneticFixes,
+  buildStreamingHotwords,
+  HEY_SOVRA_SPOKEN_PROJECT_ALIASES,
+} from '@core/features/voice/api/custom-words';
+import { splitSpeechChunks } from '@core/features/voice/api/speech-text';
 import { resolveEffectiveDispatchModel } from './dispatch-agents';
+import {
+  HeySovraCommandHub,
+  type CommandHubConfirmationPayload,
+  type CommandHubPersistedReminder,
+  type CommandHubPorts,
+} from './command-hub';
+import { HeySovraDeviceActions } from './device-actions';
 import {
   buildFallbackTaskCompletionSummary,
   normalizeHydrogenModelId,
@@ -44,13 +73,23 @@ import {
   type HydrogenTrackedTaskContext,
 } from './hydrogen-router';
 import type { MacWakeDaemonStatus } from './mac-wake-daemon';
-import { detectHeySovraCloseCommand, detectHeySovraWake } from './wake-word';
+import {
+  detectConfirmationVoiceReply,
+  detectPermissionVoiceReply,
+  SafetyConfirmationGate,
+} from './safety-gate';
+import { mergeSyncSnapshot, type TekBeyinSyncPort } from './tek-beyin-sync';
+import {
+  detectHeySovraCloseCommand,
+  detectHeySovraInterruptCommand,
+  detectHeySovraWake,
+} from './wake-word';
 
 const MAX_STORED_MESSAGES = 60;
 const MAX_STORED_CONVERSATIONS = 30;
 const MAX_TRACKED_TASKS = 20;
 const RECENT_TASK_CONTEXT_WINDOW_MS = 2 * 60 * 60 * 1000;
-const MAX_RECENT_TASKS_FOR_ROUTER = 3;
+const MAX_RECENT_TASKS_FOR_ROUTER = 5;
 const LATEST_REPLY_READ_TIMEOUT_MS = 1_500;
 const ATLAS_CONTEXT_TIMEOUT_MS = 1_500;
 const DUPLICATE_ANNOUNCEMENT_WINDOW_MS = 5_000;
@@ -61,9 +100,12 @@ const DEFAULT_CONVERSATION_TITLE = 'Yeni konuşma';
 const MAX_REPLY_AUDIO_BYTES = Math.floor(2.5 * 1024 * 1024);
 const STREAM_CHUNK_RAW_BYTES = 160_000;
 const DEFAULT_PROVIDER_ID = 'antigravity';
-const DEFAULT_LISTEN_WATCHDOG_MS = 16_000;
-export const BUSY_WATCHDOG_MS = 35_000;
+const DEFAULT_LISTEN_WATCHDOG_MS = 18_000;
+export const BUSY_WATCHDOG_MS = 40_000;
+export const BUSY_WATCHDOG_ATLAS_MS = 55_000;
+const DEFAULT_WAKE_LEASE_MS = 12_000;
 const PRUNE_SWEEP_INTERVAL_MS = 15 * 60_000;
+const PARTIAL_TRANSCRIBE_TIMEOUT_MS = 3_000;
 
 export function resolveChannelForSource(source?: HeySovraSource): HeySovraChannel {
   return source === 'mobile' || source === 'wake-mobile' ? 'mobile' : 'desktop';
@@ -82,6 +124,9 @@ export type HeySovraPersistedSettings = {
   dispatchModel: string | null;
   dispatchEffort: string | null;
   dispatchPermissionMode: HeySovraDispatchPermissionMode | null;
+  mediaDuckOnWake?: boolean;
+  autoRelistenOnClarify?: boolean;
+  streamingTtsEnabled?: boolean;
   modelId: string;
   lastWakeAt: number | null;
   lastWakeDesktopAt: number | null;
@@ -121,6 +166,9 @@ const DEFAULT_SETTINGS: HeySovraPersistedSettings = {
   dispatchModel: null,
   dispatchEffort: null,
   dispatchPermissionMode: null,
+  mediaDuckOnWake: true,
+  autoRelistenOnClarify: true,
+  streamingTtsEnabled: true,
   modelId: DEFAULT_HEY_SOVRA_MODEL_ID,
   lastWakeAt: null,
   lastWakeDesktopAt: null,
@@ -176,6 +224,18 @@ function normalizePersistedSettings(
     dispatchModel: normalizeOptionalStringSetting(stored?.dispatchModel),
     dispatchEffort: normalizeOptionalStringSetting(stored?.dispatchEffort),
     dispatchPermissionMode: normalizeDispatchPermissionMode(stored?.dispatchPermissionMode),
+    mediaDuckOnWake:
+      typeof stored?.mediaDuckOnWake === 'boolean'
+        ? stored.mediaDuckOnWake
+        : DEFAULT_SETTINGS.mediaDuckOnWake,
+    autoRelistenOnClarify:
+      typeof stored?.autoRelistenOnClarify === 'boolean'
+        ? stored.autoRelistenOnClarify
+        : DEFAULT_SETTINGS.autoRelistenOnClarify,
+    streamingTtsEnabled:
+      typeof stored?.streamingTtsEnabled === 'boolean'
+        ? stored.streamingTtsEnabled
+        : DEFAULT_SETTINGS.streamingTtsEnabled,
     modelId: normalizeHydrogenModelId(stored?.modelId),
     lastWakeAt: legacyLastWake ?? lastWakeDesktopAt ?? lastWakeMobileAt,
     lastWakeDesktopAt,
@@ -227,6 +287,8 @@ export type HeySovraStore = {
   ): Promise<void>;
   getTrackedTasks?(): Promise<HeySovraTrackedTask[]>;
   setTrackedTasks?(tasks: readonly HeySovraTrackedTask[]): Promise<void>;
+  getReminders?(): Promise<CommandHubPersistedReminder[]>;
+  setReminders?(reminders: readonly CommandHubPersistedReminder[]): Promise<void>;
   getSettings(): Promise<HeySovraPersistedSettings>;
   setSettings(settings: HeySovraPersistedSettings): Promise<void>;
 };
@@ -238,6 +300,7 @@ type HeySovraKvSchema = {
   conversationsDesktop: HeySovraPersistedConversation[];
   conversationsMobile: HeySovraPersistedConversation[];
   trackedTasks: HeySovraTrackedTask[];
+  reminders: CommandHubPersistedReminder[];
   settings: Partial<HeySovraPersistedSettings>;
 };
 
@@ -376,6 +439,22 @@ export function createDbHeySovraStore(
         .slice(0, MAX_TRACKED_TASKS);
       await kv.set('trackedTasks', sanitized);
     },
+    async getReminders() {
+      const stored = await kv.get('reminders').catch(() => null);
+      if (!Array.isArray(stored)) return [];
+      return stored.filter(
+        (item): item is CommandHubPersistedReminder =>
+          Boolean(item) &&
+          typeof item === 'object' &&
+          typeof item.id === 'string' &&
+          typeof item.text === 'string' &&
+          typeof item.triggerAt === 'number' &&
+          Number.isFinite(item.triggerAt)
+      );
+    },
+    async setReminders(reminders) {
+      await kv.set('reminders', [...reminders]);
+    },
     async getSettings() {
       const stored = await kv.get('settings').catch(() => null);
       return normalizePersistedSettings(stored);
@@ -429,6 +508,7 @@ export type HeySovraVoicePort = {
     sessionId: string
   ) => Promise<Result<{ text: string; languageCode?: string }, VoiceError>>;
   cancelDictationStream?: (sessionId: string) => Promise<void>;
+  getCustomWords?: () => Promise<readonly string[]>;
   synthesize: (input: { text: string }) => Promise<Result<HeySovraSynthesizedSpeech, VoiceError>>;
 };
 
@@ -444,19 +524,45 @@ export type HeySovraDaemonPort = {
   updateBridgeMeta?(meta: {
     suppressUntilMs?: number;
     hotwords?: readonly string[];
+    mediaDuckOnWake?: boolean;
   }): Promise<void>;
 };
 
 export type HeySovraServiceDeps = {
   readonly store: HeySovraStore;
   readonly router: Pick<HydrogenRouter, 'route' | 'dispose'> &
-    Partial<Pick<HydrogenRouter, 'summarizeTaskCompletion'>>;
+    Partial<Pick<HydrogenRouter, 'summarizeTaskCompletion' | 'resetSession'>>;
   readonly voice: HeySovraVoicePort;
   readonly taskService: HeySovraTaskDispatcher;
   readonly listProjects: () => Promise<readonly HeySovraProjectRecord[]>;
+  readonly ensureFreeChatProject?: () => Promise<HeySovraProjectRecord | null>;
+  readonly commandHubPorts?: CommandHubPorts;
+  readonly deviceActions?: HeySovraDeviceActions;
+  readonly safetyGate?: SafetyConfirmationGate<CommandHubConfirmationPayload>;
+  readonly onReminderNotification?: (reminder: CommandHubPersistedReminder) => void | Promise<void>;
   readonly atlas?: HydrogenAtlasPort;
+  readonly tekBeyinSync?: TekBeyinSyncPort;
+  readonly hostName?: string;
   readonly listDispatchAgents?: () => readonly HeySovraDispatchAgentOption[];
   readonly startDispatchedConversation?: (conversationId: string) => Promise<void>;
+  readonly steerConversation?: (input: {
+    conversationId: string;
+    promptText: string;
+  }) => Promise<{ ok: true } | { ok: false; error: string }>;
+  readonly createLocalProject?: (input: {
+    name: string;
+  }) => Promise<
+    { ok: true; project: HeySovraProjectRecord; created: boolean } | { ok: false; error: string }
+  >;
+  readonly listRecentConversations?: () => Promise<
+    ReadonlyArray<
+      HeySovraConversationMeta & {
+        readonly conversationId: string;
+        readonly updatedAt?: number;
+        readonly status?: 'running' | 'completed' | 'error';
+      }
+    >
+  >;
   readonly resolveDefaultProvider?: () => Promise<string>;
   readonly readConversationLatestReply?: (conversationId: string) => Promise<string | null>;
   readonly resolveConversationMeta?: (
@@ -482,6 +588,8 @@ type ChannelRuntime = {
   activeConversationId: string;
   busy: boolean;
   turnSeq: number;
+  ttsGen: number;
+  userResetAt: number | null;
   listeningState: HeySovraListeningState;
   lastError: string | null;
   chain: Promise<unknown>;
@@ -573,6 +681,8 @@ function createChannelRuntime(
     activeConversationId: initial.id,
     busy: false,
     turnSeq: 0,
+    ttsGen: 0,
+    userResetAt: null,
     listeningState: initialListeningState,
     lastError: null,
     chain: Promise.resolve(),
@@ -661,6 +771,48 @@ function estimateSpeechDurationMs(replyText: string, durationMs?: number): numbe
   return Math.min(20_000, Math.max(3_000, replyText.length * 75 + 1_500));
 }
 
+/**
+ * Proje `baseRef` değerini uzak-takip (`refs/remotes/origin/...`, `origin/...`) anlamını
+ * bozmadan `GitBranchRef` yapısına çevirir; yerel dal yerine uzak takip dalını korur.
+ */
+export function normalizeBaseRefToGitBranchRef(rawBaseRef?: string | null): GitBranchRef | null {
+  const trimmed = rawBaseRef?.trim() ?? '';
+  if (!trimmed) return null;
+
+  if (trimmed.startsWith('refs/remotes/')) {
+    const rest = trimmed.slice('refs/remotes/'.length);
+    const slashIdx = rest.indexOf('/');
+    if (slashIdx > 0 && slashIdx < rest.length - 1) {
+      const remoteName = rest.slice(0, slashIdx).trim();
+      const branch = rest.slice(slashIdx + 1).trim();
+      if (remoteName && branch) {
+        return {
+          type: 'remote',
+          branch,
+          remote: { name: remoteName, url: '' },
+        };
+      }
+    }
+    return null;
+  }
+
+  if (trimmed.startsWith('refs/heads/')) {
+    const branch = trimmed.slice('refs/heads/'.length).trim();
+    return branch ? { type: 'local', branch } : null;
+  }
+
+  const remoteShortMatch = trimmed.match(/^(origin|upstream)\/(.+)$/);
+  if (remoteShortMatch?.[1] && remoteShortMatch[2]) {
+    return {
+      type: 'remote',
+      branch: remoteShortMatch[2].trim(),
+      remote: { name: remoteShortMatch[1], url: '' },
+    };
+  }
+
+  return { type: 'local', branch: trimmed };
+}
+
 export class HeySovraService {
   private eventSubscribersActive = false;
   readonly eventHost = createEventStreamHost(heySovraContract.events, {
@@ -677,6 +829,8 @@ export class HeySovraService {
   private trackedTasks: HeySovraTrackedTask[] = [];
   private readonly recentAnnouncements = new Map<string, number>();
   private readonly agentEventQueues = new Map<string, Promise<void>>();
+  private settingsChain: Promise<unknown> = Promise.resolve();
+  private activeWakeLease: { owner: HeySovraChannel; expiresAt: number } | null = null;
   private hydrated = false;
   private hydratePromise: Promise<void> | null = null;
   private disposed = false;
@@ -690,6 +844,25 @@ export class HeySovraService {
   private lastSyncedHotwordsKey = '';
   private pruneTimer: ReturnType<typeof setInterval> | null = null;
   private dispatchedConversationStarter: ((conversationId: string) => Promise<void>) | null = null;
+  private conversationSteerer:
+    | ((input: {
+        conversationId: string;
+        promptText: string;
+      }) => Promise<{ ok: true } | { ok: false; error: string }>)
+    | null = null;
+  private localProjectCreator:
+    | ((input: {
+        name: string;
+      }) => Promise<
+        | { ok: true; project: HeySovraProjectRecord; created: boolean }
+        | { ok: false; error: string }
+      >)
+    | null = null;
+  private readonly pendingPermissions = new Map<string, HeySovraPendingPermission>();
+  private readonly safetyGate: SafetyConfirmationGate<CommandHubConfirmationPayload>;
+  private readonly deviceActions: HeySovraDeviceActions;
+  private readonly commandHub: HeySovraCommandHub;
+  private runtimeCommandPorts: CommandHubPorts;
 
   constructor(private readonly deps: HeySovraServiceDeps) {
     const initialNow = this.now();
@@ -697,6 +870,25 @@ export class HeySovraService {
       desktop: createChannelRuntime('off', initialNow),
       mobile: createChannelRuntime('idle', initialNow),
     };
+    this.safetyGate =
+      deps.safetyGate ??
+      new SafetyConfirmationGate<CommandHubConfirmationPayload>({
+        now: () => this.now(),
+      });
+    this.deviceActions =
+      deps.deviceActions ??
+      new HeySovraDeviceActions({
+        now: () => this.now(),
+        logger: deps.logger,
+      });
+    this.runtimeCommandPorts = { ...(deps.commandHubPorts ?? {}) };
+    this.commandHub = new HeySovraCommandHub({
+      ports: this.buildCommandHubPortsProxy(),
+      deviceActions: this.deviceActions,
+      safetyGate: this.safetyGate,
+      now: () => this.now(),
+      logger: deps.logger,
+    });
     this.pruneTimer = setInterval(() => {
       void this.sweepExpiredConversations();
     }, PRUNE_SWEEP_INTERVAL_MS);
@@ -711,6 +903,86 @@ export class HeySovraService {
     this.dispatchedConversationStarter = starter;
   }
 
+  /**
+   * Mevcut bir görevin ACP sohbetine sesli/yazılı devam veya geliştirme talimatı gönderir.
+   */
+  setConversationSteerer(
+    steerer: (input: {
+      conversationId: string;
+      promptText: string;
+    }) => Promise<{ ok: true } | { ok: false; error: string }>
+  ): void {
+    this.conversationSteerer = steerer;
+  }
+
+  /**
+   * Sesli komutla sıfırdan yeni yerel proje klasörü + git deposu oluşturup Sovra'ya kaydeder.
+   */
+  setLocalProjectCreator(
+    creator: (input: {
+      name: string;
+    }) => Promise<
+      | { ok: true; project: HeySovraProjectRecord; created: boolean }
+      | { ok: false; error: string }
+    >
+  ): void {
+    this.localProjectCreator = creator;
+  }
+
+  /**
+   * Denetleyiciler (`conversationsController` vb.) açıldıktan sonra canlı sohbet,
+   * yönlendirme, iptal, izin ve Ajan Takımı portlarını geç bağlar.
+   */
+  setCommandHubPorts(ports: Partial<CommandHubPorts>): void {
+    this.runtimeCommandPorts = {
+      ...this.runtimeCommandPorts,
+      ...ports,
+    };
+  }
+
+  private buildCommandHubPortsProxy(): CommandHubPorts {
+    return {
+      listActiveChats: () => this.runtimeCommandPorts.listActiveChats?.() ?? Promise.resolve([]),
+      readChatMessages: (conversationId, limit) =>
+        this.runtimeCommandPorts.readChatMessages?.(conversationId, limit) ?? Promise.resolve([]),
+      steerChat: (conversationId, prompt) =>
+        this.runtimeCommandPorts.steerChat?.(conversationId, prompt) ??
+        Promise.resolve({ ok: false, error: 'Sohbet yönlendirme bağlı değil.' }),
+      cancelChat: (conversationId) =>
+        this.runtimeCommandPorts.cancelChat?.(conversationId) ??
+        Promise.resolve({ ok: false, error: 'Sohbet durdurma bağlı değil.' }),
+      listPendingPermissionsForConversation: (conversationId) =>
+        this.runtimeCommandPorts.listPendingPermissionsForConversation?.(conversationId) ??
+        Promise.resolve([]),
+      resolveAgentPermission: (input) =>
+        this.runtimeCommandPorts.resolveAgentPermission?.(input) ??
+        Promise.resolve({ ok: false, error: 'Ajan izin çözümleme bağlı değil.' }),
+      registerAgentTeam: async (input) => {
+        await this.runtimeCommandPorts.registerAgentTeam?.(input);
+      },
+      createLocalProject: (input) =>
+        this.runtimeCommandPorts.createLocalProject?.(input) ??
+        Promise.resolve({ ok: false, error: 'Yeni proje oluşturma bağlı değil.' }),
+      createAutomation: (input) =>
+        this.runtimeCommandPorts.createAutomation?.(input) ??
+        Promise.resolve({ ok: false, error: 'Otomasyon servisi bağlı değil.' }),
+      getUsageLimits: () => this.runtimeCommandPorts.getUsageLimits?.() ?? Promise.resolve({}),
+      listDispatchAgents: () =>
+        this.runtimeCommandPorts.listDispatchAgents?.() ?? this.deps.listDispatchAgents?.() ?? [],
+      updateSettings: async (patch) => {
+        await this.setSettings(patch);
+      },
+      getReminders: () => this.deps.store.getReminders?.() ?? Promise.resolve([]),
+      setReminders: async (reminders) => {
+        await this.deps.store.setReminders?.(reminders);
+      },
+      onReminderTriggered: (reminder) => this.handleReminderTriggered(reminder),
+      getPendingPermissions: () => this.listPendingPermissions(),
+      resolveLatestPermission: (input) => this.resolveLatestPendingPermissionInternal(input),
+      dispatchFreeChat: (input) => this.dispatchFreeChatTaskInternal(input),
+    };
+  }
+
   private now(): number {
     return (this.deps.now ?? Date.now)();
   }
@@ -719,12 +991,49 @@ export class HeySovraService {
     return this.deps.hotkey ?? DEFAULT_HEY_SOVRA_HOTKEY;
   }
 
+  private get resolvedHostName(): string {
+    const configured = this.deps.hostName?.trim();
+    if (configured) return configured;
+    return process.platform === 'darwin' ? 'Mac' : hostname();
+  }
+
   private get listenWatchdogMs(): number {
     return this.deps.listenWatchdogMs ?? DEFAULT_LISTEN_WATCHDOG_MS;
   }
 
   private get busyWatchdogMs(): number {
-    return this.deps.busyWatchdogMs ?? BUSY_WATCHDOG_MS;
+    if (this.deps.busyWatchdogMs !== undefined) return this.deps.busyWatchdogMs;
+    return this.settings.atlasAccessEnabled && this.deps.atlas
+      ? BUSY_WATCHDOG_ATLAS_MS
+      : BUSY_WATCHDOG_MS;
+  }
+
+  private exclusiveSettings<T>(work: () => Promise<T>): Promise<T> {
+    const next = this.settingsChain.then(work, work);
+    this.settingsChain = next.catch(() => {});
+    return next;
+  }
+
+  private releaseWakeLeaseIfOwner(channel: HeySovraChannel): void {
+    if (this.activeWakeLease?.owner === channel) {
+      this.activeWakeLease = null;
+    }
+  }
+
+  private bumpTtsGeneration(channel: HeySovraChannel): number {
+    const ch = this.channels[channel];
+    ch.ttsGen += 1;
+    return ch.ttsGen;
+  }
+
+  private clearDaemonSuppression(): void {
+    if (this.deps.daemon?.setSuppressUntil) {
+      void this.deps.daemon.setSuppressUntil(0).catch(() => {});
+      return;
+    }
+    if (this.deps.daemon?.updateBridgeMeta) {
+      void this.deps.daemon.updateBridgeMeta({ suppressUntilMs: 0 }).catch(() => {});
+    }
   }
 
   private idleStateFor(channel: HeySovraChannel): HeySovraListeningState {
@@ -969,31 +1278,214 @@ export class HeySovraService {
   }
 
   private async persistTrackedTasks(): Promise<void> {
-    if (!this.deps.store.setTrackedTasks) return;
+    if (this.deps.store.setTrackedTasks) {
+      this.pruneTrackedTasks();
+      await this.deps.store.setTrackedTasks(this.trackedTasks);
+    }
+    this.scheduleTekBeyinSyncWrite();
+  }
+
+  private buildSyncSnapshotUnlocked(): HeySovraSyncSnapshot {
+    const desktopConvs = this.channels.desktop.conversations
+      .filter((c) => c.messages.length > 0)
+      .sort((a, b) => b.updatedAt - a.updatedAt || b.createdAt - a.createdAt)
+      .slice(0, MAX_STORED_CONVERSATIONS)
+      .map((c) => ({
+        ...c,
+        messages: c.messages.slice(-MAX_STORED_MESSAGES).map(stripAudioFields),
+      }));
+    const mobileConvs = this.channels.mobile.conversations
+      .filter((c) => c.messages.length > 0)
+      .sort((a, b) => b.updatedAt - a.updatedAt || b.createdAt - a.createdAt)
+      .slice(0, MAX_STORED_CONVERSATIONS)
+      .map((c) => ({
+        ...c,
+        messages: c.messages.slice(-MAX_STORED_MESSAGES).map(stripAudioFields),
+      }));
+    const latestConvTs = Math.max(
+      desktopConvs[0]?.updatedAt ?? 0,
+      mobileConvs[0]?.updatedAt ?? 0,
+      this.settings.lastWakeDesktopAt ?? 0,
+      this.settings.lastWakeMobileAt ?? 0,
+      this.trackedTasks[0]?.completedAt ?? 0,
+      this.trackedTasks[0]?.dispatchedAt ?? 0
+    );
+    return {
+      version: 1,
+      hostName: this.resolvedHostName,
+      updatedAt: latestConvTs > 0 ? latestConvTs : this.now(),
+      activeConversationIds: {
+        desktop: this.channels.desktop.activeConversationId,
+        mobile: this.channels.mobile.activeConversationId,
+      },
+      conversations: {
+        desktop: desktopConvs,
+        mobile: mobileConvs,
+      },
+      trackedTasks: this.trackedTasks.slice(0, MAX_TRACKED_TASKS).map((t) => ({ ...t })),
+      lastWakeAt: {
+        desktop: this.settings.lastWakeDesktopAt,
+        mobile: this.settings.lastWakeMobileAt,
+      },
+    };
+  }
+
+  private scheduleTekBeyinSyncWrite(): void {
+    const sync = this.deps.tekBeyinSync;
+    if (!sync || this.disposed || !this.hydrated) return;
+    const snapshot = this.buildSyncSnapshotUnlocked();
+    void sync.writeSnapshot(snapshot).catch(() => {});
+  }
+
+  private applyMergedSyncSnapshotUnlocked(merged: HeySovraSyncSnapshot): void {
+    for (const channel of ['desktop', 'mobile'] as const) {
+      const ch = this.channels[channel];
+      const nextConvs = merged.conversations[channel].map((c) => ({
+        ...c,
+        messages: c.messages.slice(-MAX_STORED_MESSAGES).map(stripAudioFields),
+      }));
+      const desiredActiveId = merged.activeConversationIds[channel];
+      if (desiredActiveId && nextConvs.some((c) => c.id === desiredActiveId)) {
+        ch.conversations = nextConvs;
+        ch.activeConversationId = desiredActiveId;
+      } else if (nextConvs.length > 0) {
+        // Eğer aktif boş konuşma varsa koru, yoksa en güncel konuşmayı seç.
+        const currentActive = ch.conversations.find((c) => c.id === ch.activeConversationId);
+        if (currentActive && currentActive.messages.length === 0 && desiredActiveId === currentActive.id) {
+          ch.conversations = [currentActive, ...nextConvs];
+          ch.activeConversationId = currentActive.id;
+        } else {
+          ch.conversations = nextConvs;
+          ch.activeConversationId = nextConvs[0]!.id;
+        }
+      }
+      this.pruneExpiredConversations(channel);
+    }
+
+    this.trackedTasks = merged.trackedTasks.slice(0, MAX_TRACKED_TASKS).map((t) => ({
+      ...t,
+      announcedTurnKey: t.announcedTurnKey ?? null,
+    }));
     this.pruneTrackedTasks();
-    await this.deps.store.setTrackedTasks(this.trackedTasks);
+
+    if (merged.lastWakeAt) {
+      const nextDesktopWake = merged.lastWakeAt.desktop;
+      const nextMobileWake = merged.lastWakeAt.mobile;
+      if (
+        typeof nextDesktopWake === 'number' &&
+        nextDesktopWake > (this.settings.lastWakeDesktopAt ?? 0)
+      ) {
+        this.settings = {
+          ...this.settings,
+          lastWakeDesktopAt: nextDesktopWake,
+          lastWakeAt: Math.max(this.settings.lastWakeAt ?? 0, nextDesktopWake),
+        };
+      }
+      if (
+        typeof nextMobileWake === 'number' &&
+        nextMobileWake > (this.settings.lastWakeMobileAt ?? 0)
+      ) {
+        this.settings = {
+          ...this.settings,
+          lastWakeMobileAt: nextMobileWake,
+          lastWakeAt: Math.max(this.settings.lastWakeAt ?? 0, nextMobileWake),
+        };
+      }
+    }
   }
 
   private async collectRecentTasksForRouter(
     channel: HeySovraChannel,
-    heySovraConversationId: string
+    heySovraConversationId: string,
+    targetConversationId?: string
   ): Promise<HydrogenTrackedTaskContext[]> {
     this.pruneTrackedTasks();
     const now = this.now();
-    const candidates = this.trackedTasks
-      .filter(
-        (task) =>
-          task.channel === channel &&
-          (task.heySovraConversationId === heySovraConversationId ||
-            now - Math.max(task.completedAt ?? 0, task.dispatchedAt) <=
-              RECENT_TASK_CONTEXT_WINDOW_MS)
-      )
-      .sort((a, b) => {
-        const aInConv = a.heySovraConversationId === heySovraConversationId ? 1 : 0;
-        const bInConv = b.heySovraConversationId === heySovraConversationId ? 1 : 0;
-        if (aInConv !== bInConv) return bInConv - aInConv;
-        return Math.max(b.completedAt ?? 0, b.dispatchedAt) - Math.max(a.completedAt ?? 0, a.dispatchedAt);
-      })
+    const cleanTargetId = targetConversationId?.trim() || '';
+
+    type CandidateTask = {
+      conversationId: string;
+      taskId: string;
+      projectId: string;
+      projectName: string;
+      taskTitle: string;
+      status: 'running' | 'completed' | 'error';
+      lastAssistantText: string | null;
+      trackedRef: HeySovraTrackedTask | null;
+      priority: number;
+      ts: number;
+    };
+
+    const byConvId = new Map<string, CandidateTask>();
+
+    for (const task of this.trackedTasks) {
+      const isTarget = Boolean(cleanTargetId && task.conversationId === cleanTargetId);
+      const inSameConv = task.heySovraConversationId === heySovraConversationId;
+      const inSameChannel = task.channel === channel;
+      const ts = Math.max(task.completedAt ?? 0, task.dispatchedAt);
+      const isRecent = now - ts <= RECENT_TASK_CONTEXT_WINDOW_MS;
+      if (!isTarget && !inSameConv && !isRecent) continue;
+
+      const priority = isTarget ? 4 : inSameConv ? 3 : inSameChannel ? 2 : 1;
+      byConvId.set(task.conversationId, {
+        conversationId: task.conversationId,
+        taskId: task.taskId,
+        projectId: task.projectId,
+        projectName: task.projectName,
+        taskTitle: task.taskTitle,
+        status: task.status,
+        lastAssistantText: task.lastAssistantText,
+        trackedRef: task,
+        priority,
+        ts,
+      });
+    }
+
+    if (this.deps.listRecentConversations) {
+      const externalList = await this.deps.listRecentConversations().catch(() => []);
+      for (const ext of externalList) {
+        if (ext.isBackgroundWorker === true) continue;
+        const cid = ext.conversationId?.trim();
+        if (!cid || byConvId.has(cid)) continue;
+        const isTarget = Boolean(cleanTargetId && cid === cleanTargetId);
+        const ts =
+          typeof ext.updatedAt === 'number' && Number.isFinite(ext.updatedAt) ? ext.updatedAt : 0;
+        if (!isTarget && ts > 0 && now - ts > RECENT_TASK_CONTEXT_WINDOW_MS) continue;
+        byConvId.set(cid, {
+          conversationId: cid,
+          taskId: ext.taskId,
+          projectId: ext.projectId,
+          projectName: ext.projectName,
+          taskTitle: ext.taskTitle,
+          status: ext.status ?? 'completed',
+          lastAssistantText: null,
+          trackedRef: null,
+          priority: isTarget ? 4 : 0,
+          ts,
+        });
+      }
+    }
+
+    if (cleanTargetId && !byConvId.has(cleanTargetId) && this.deps.resolveConversationMeta) {
+      const meta = await this.deps.resolveConversationMeta(cleanTargetId).catch(() => null);
+      if (meta && meta.isBackgroundWorker !== true) {
+        byConvId.set(cleanTargetId, {
+          conversationId: cleanTargetId,
+          taskId: meta.taskId,
+          projectId: meta.projectId,
+          projectName: meta.projectName,
+          taskTitle: meta.taskTitle,
+          status: 'completed',
+          lastAssistantText: null,
+          trackedRef: null,
+          priority: 4,
+          ts: now,
+        });
+      }
+    }
+
+    const candidates = [...byConvId.values()]
+      .sort((a, b) => b.priority - a.priority || b.ts - a.ts)
       .slice(0, MAX_RECENT_TASKS_FOR_ROUTER);
 
     if (candidates.length === 0) return [];
@@ -1001,28 +1493,32 @@ export class HeySovraService {
     let updated = false;
     const reader = this.deps.readConversationLatestReply;
     const contexts = await Promise.all(
-      candidates.map(async (task): Promise<HydrogenTrackedTaskContext> => {
-        let latestReply = task.lastAssistantText;
+      candidates.map(async (item): Promise<HydrogenTrackedTaskContext> => {
+        let latestReply = item.lastAssistantText;
         if (reader) {
           const fresh = await withTimeout(
-            reader(task.conversationId),
+            reader(item.conversationId),
             LATEST_REPLY_READ_TIMEOUT_MS,
             null
           );
           if (typeof fresh === 'string' && fresh.trim()) {
             const trimmed = fresh.trim().slice(0, 6_000);
-            if (trimmed !== task.lastAssistantText) {
-              task.lastAssistantText = trimmed;
+            if (item.trackedRef && trimmed !== item.trackedRef.lastAssistantText) {
+              item.trackedRef.lastAssistantText = trimmed;
               updated = true;
             }
             latestReply = trimmed;
           }
         }
         return {
-          projectName: task.projectName,
-          taskTitle: task.taskTitle,
-          status: task.status,
+          conversationId: item.conversationId,
+          taskId: item.taskId,
+          projectId: item.projectId,
+          projectName: item.projectName,
+          taskTitle: item.taskTitle,
+          status: item.status,
           latestReply,
+          ...(cleanTargetId && item.conversationId === cleanTargetId ? { isTarget: true } : {}),
         };
       })
     );
@@ -1053,6 +1549,7 @@ export class HeySovraService {
         active.messages.slice(-MAX_STORED_MESSAGES).map(stripAudioFields)
       );
     }
+    this.scheduleTekBeyinSyncWrite();
   }
 
   private async sweepExpiredConversations(): Promise<void> {
@@ -1103,13 +1600,14 @@ export class HeySovraService {
     if (this.hydrated) return;
     if (!this.hydratePromise) {
       this.hydratePromise = (async () => {
-        const [desktopPruned, mobilePruned, settings, trackedTasks, daemonStatus] =
+        const [desktopPruned, mobilePruned, settings, trackedTasks, daemonStatus, externalSnapshot] =
           await Promise.all([
             this.loadChannelFromStore('desktop'),
             this.loadChannelFromStore('mobile'),
             this.deps.store.getSettings(),
             this.deps.store.getTrackedTasks?.().catch(() => []) ?? Promise.resolve([]),
             this.deps.daemon?.getStatus().catch(() => null) ?? Promise.resolve(null),
+            this.deps.tekBeyinSync?.readSnapshot().catch(() => null) ?? Promise.resolve(null),
           ]);
         this.settings = normalizePersistedSettings(settings);
         this.trackedTasks = Array.isArray(trackedTasks) ? trackedTasks : [];
@@ -1117,15 +1615,27 @@ export class HeySovraService {
         if (daemonStatus) this.daemonStatus = daemonStatus;
         this.channels.desktop.listeningState = this.idleStateFor('desktop');
         this.channels.mobile.listeningState = this.idleStateFor('mobile');
-        if (desktopPruned) {
+
+        if (externalSnapshot) {
+          const merged = mergeSyncSnapshot(this.buildSyncSnapshotUnlocked(), externalSnapshot, {
+            now: this.now(),
+          });
+          this.applyMergedSyncSnapshotUnlocked(merged);
+        }
+
+        if (desktopPruned || externalSnapshot) {
           await this.persistChannelConversations('desktop').catch(() => {});
         }
-        if (mobilePruned) {
+        if (mobilePruned || externalSnapshot) {
           await this.persistChannelConversations('mobile').catch(() => {});
         }
-        if (tasksPruned) {
+        if (tasksPruned || externalSnapshot) {
           await this.persistTrackedTasks().catch(() => {});
         }
+        void this.deps.daemon
+          ?.updateBridgeMeta?.({ mediaDuckOnWake: this.settings.mediaDuckOnWake ?? true })
+          .catch(() => {});
+        await this.commandHub.hydrateReminders();
         this.hydrated = true;
       })();
     }
@@ -1141,30 +1651,33 @@ export class HeySovraService {
     }
   }
 
-  private syncDaemonHotwords(projects: readonly HeySovraProjectRecord[]): void {
+  private syncDaemonHotwords(
+    projects: readonly HeySovraProjectRecord[],
+    customWords: readonly string[] = []
+  ): void {
     const updateMeta = this.deps.daemon?.updateBridgeMeta;
     if (!updateMeta) return;
-    const hotwords = [
-      'Hey Sovra',
-      'Sovra',
-      'Atlas',
+    const hotwords = buildStreamingHotwords([
+      ...customWords,
+      ...HEY_SOVRA_SPOKEN_PROJECT_ALIASES,
       ...projects.map((p) => p.name.trim()).filter((name) => name.length >= 2),
-    ];
+    ]);
     const key = hotwords.join('\u0000');
     if (key === this.lastSyncedHotwordsKey) return;
     this.lastSyncedHotwordsKey = key;
     void updateMeta.call(this.deps.daemon, { hotwords }).catch(() => {});
   }
 
-  private suppressDaemonFor(durationMs: number): void {
+  private suppressDaemonFor(durationMs: number): number {
     const untilMs = this.now() + Math.max(500, durationMs);
     if (this.deps.daemon?.setSuppressUntil) {
       void this.deps.daemon.setSuppressUntil(untilMs).catch(() => {});
-      return;
+      return untilMs;
     }
     if (this.deps.daemon?.updateBridgeMeta) {
       void this.deps.daemon.updateBridgeMeta({ suppressUntilMs: untilMs }).catch(() => {});
     }
+    return untilMs;
   }
 
   private buildState(channel: HeySovraChannel): HeySovraState {
@@ -1180,6 +1693,20 @@ export class HeySovraService {
         updatedAt: c.updatedAt,
         messageCount: c.messages.length,
         lastMessagePreview: deriveMessagePreview(c.messages[c.messages.length - 1]?.text ?? ''),
+      }));
+
+    const trackedTaskSummaries: HeySovraTrackedTaskSummary[] = this.trackedTasks
+      .slice(0, 10)
+      .map((t) => ({
+        conversationId: t.conversationId,
+        taskId: t.taskId,
+        projectId: t.projectId,
+        projectName: t.projectName,
+        taskTitle: t.taskTitle,
+        status: t.status,
+        dispatchedAt: t.dispatchedAt,
+        completedAt: t.completedAt,
+        summaryPreview: deriveMessagePreview(t.lastAssistantText ?? ''),
       }));
 
     return {
@@ -1204,8 +1731,19 @@ export class HeySovraService {
       dispatchEffort: this.settings.dispatchEffort,
       dispatchPermissionMode: this.settings.dispatchPermissionMode,
       dispatchAgents: [...(this.deps.listDispatchAgents?.() ?? [])],
+      trackedTasks: trackedTaskSummaries,
       hotkey: this.hotkey,
+      hostName: this.resolvedHostName,
+      mediaDuckOnWake: this.settings.mediaDuckOnWake ?? true,
+      autoRelistenOnClarify: this.settings.autoRelistenOnClarify ?? true,
+      streamingTtsEnabled: this.settings.streamingTtsEnabled ?? true,
+      pendingConfirmation: this.safetyGate.toContractState(channel),
+      pendingPermissions: this.listPendingPermissions(),
     };
+  }
+
+  private listPendingPermissions(): HeySovraPendingPermission[] {
+    return [...this.pendingPermissions.values()].sort((a, b) => b.createdAt - a.createdAt);
   }
 
   private emitState(channel: HeySovraChannel): void {
@@ -1230,11 +1768,15 @@ export class HeySovraService {
     const channel: HeySovraChannel = input?.channel ?? 'desktop';
     return this.exclusiveForChannel(channel, async () => {
       await this.ensureHydrated();
+      this.bumpTtsGeneration(channel);
       const ch = this.channels[channel];
-      const fresh = createEmptyConversation(this.now());
+      const now = this.now();
+      const fresh = createEmptyConversation(now);
       ch.conversations = [fresh];
       ch.activeConversationId = fresh.id;
+      ch.userResetAt = now;
       ch.lastError = null;
+      this.deps.router.resetSession?.(channel);
       await this.persistChannelConversations(channel);
       if (this.deps.store.setConversations) {
         await this.deps.store.setHistory(channel, []).catch(() => {});
@@ -1249,7 +1791,10 @@ export class HeySovraService {
     const channel: HeySovraChannel = input?.channel ?? 'desktop';
     return this.exclusiveForChannel(channel, async () => {
       await this.ensureHydrated();
+      this.bumpTtsGeneration(channel);
       const changed = this.startFreshConversationUnlocked(channel);
+      this.channels[channel].userResetAt = this.now();
+      this.deps.router.resetSession?.(channel);
       if (changed) {
         await this.persistChannelConversations(channel);
       }
@@ -1288,8 +1833,14 @@ export class HeySovraService {
     const channel: HeySovraChannel = input?.channel ?? 'desktop';
     await this.ensureHydrated();
     const ch = this.channels[channel];
+    this.bumpTtsGeneration(channel);
     this.clearListenWatchdog(channel);
-    if (ch.listeningState === 'listening' || ch.listeningState === 'wake-detected') {
+    this.releaseWakeLeaseIfOwner(channel);
+    if (
+      ch.listeningState === 'listening' ||
+      ch.listeningState === 'wake-detected' ||
+      ch.listeningState === 'speaking'
+    ) {
       ch.listeningState = this.idleStateFor(channel);
     }
     const state = this.buildState(channel);
@@ -1297,9 +1848,92 @@ export class HeySovraService {
     return state;
   }
 
+  async clearError(input?: HeySovraChannelInput): Promise<HeySovraState> {
+    const channel: HeySovraChannel = input?.channel ?? 'desktop';
+    await this.ensureHydrated();
+    const ch = this.channels[channel];
+    ch.lastError = null;
+    if (ch.listeningState === 'error' && !ch.busy) {
+      ch.listeningState = this.idleStateFor(channel);
+    }
+    const state = this.buildState(channel);
+    this.eventHost.emit(undefined, { type: 'state', channel, state });
+    return state;
+  }
+
+  async claimWake(input: HeySovraClaimWakeInput): Promise<HeySovraClaimWakeOutput> {
+    await this.ensureHydrated();
+    const now = this.now();
+    const leaseMs = Math.min(60_000, Math.max(1_000, input.leaseMs ?? DEFAULT_WAKE_LEASE_MS));
+
+    if (this.activeWakeLease && this.activeWakeLease.expiresAt <= now) {
+      this.activeWakeLease = null;
+    }
+
+    if (!this.activeWakeLease || this.activeWakeLease.owner === input.channel) {
+      this.activeWakeLease = {
+        owner: input.channel,
+        expiresAt: now + leaseMs,
+      };
+      if (input.channel === 'mobile') {
+        this.suppressDaemonFor(leaseMs);
+      }
+      return {
+        granted: true,
+        activeOwner: input.channel,
+        retryAfterMs: 0,
+      };
+    }
+
+    return {
+      granted: false,
+      activeOwner: this.activeWakeLease.owner,
+      retryAfterMs: Math.max(0, Math.ceil(this.activeWakeLease.expiresAt - now)),
+    };
+  }
+
+  async suppressDaemon(input: HeySovraSuppressDaemonInput): Promise<HeySovraSuppressDaemonOutput> {
+    await this.ensureHydrated();
+    const clampedMs = Math.min(60_000, Math.max(500, Math.round(input.ms)));
+    const suppressedUntilMs = this.suppressDaemonFor(clampedMs);
+    return { suppressedUntilMs };
+  }
+
+  async getSyncSnapshot(): Promise<HeySovraSyncSnapshot> {
+    await this.ensureHydrated();
+    this.pruneExpiredConversations('desktop');
+    this.pruneExpiredConversations('mobile');
+    this.pruneTrackedTasks();
+    return this.buildSyncSnapshotUnlocked();
+  }
+
+  async mergeSyncSnapshot(incoming: HeySovraSyncSnapshot): Promise<HeySovraSyncSnapshot> {
+    await this.ensureHydrated();
+    return this.exclusiveForChannel('desktop', async () =>
+      this.exclusiveForChannel('mobile', async () => {
+        const local = this.buildSyncSnapshotUnlocked();
+        const merged = mergeSyncSnapshot(local, incoming, { now: this.now() });
+        this.applyMergedSyncSnapshotUnlocked(merged);
+        await Promise.all([
+          this.persistChannelConversations('desktop').catch(() => {}),
+          this.persistChannelConversations('mobile').catch(() => {}),
+          this.persistTrackedTasks().catch(() => {}),
+          this.deps.store.setSettings(this.settings).catch(() => {}),
+        ]);
+        const finalSnapshot = this.buildSyncSnapshotUnlocked();
+        if (this.deps.tekBeyinSync) {
+          await this.deps.tekBeyinSync.writeSnapshot(finalSnapshot).catch(() => {});
+        }
+        this.emitState('desktop');
+        this.emitState('mobile');
+        return finalSnapshot;
+      })
+    );
+  }
+
   async setSettings(input: HeySovraSetSettingsInput): Promise<HeySovraState> {
     const channel: HeySovraChannel = input.channel ?? 'desktop';
-    return this.exclusiveForChannel(channel, async () => {
+    return this.exclusiveSettings(async () => {
       await this.ensureHydrated();
       const next: HeySovraPersistedSettings = { ...this.settings };
       if (typeof input.wakeWordEnabled === 'boolean') {
@@ -1342,6 +1976,18 @@ export class HeySovraService {
             ? null
             : normalizeDispatchPermissionMode(input.dispatchPermissionMode);
       }
+      if (typeof input.mediaDuckOnWake === 'boolean') {
+        next.mediaDuckOnWake = input.mediaDuckOnWake;
+        void this.deps.daemon
+          ?.updateBridgeMeta?.({ mediaDuckOnWake: input.mediaDuckOnWake })
+          .catch(() => {});
+      }
+      if (typeof input.autoRelistenOnClarify === 'boolean') {
+        next.autoRelistenOnClarify = input.autoRelistenOnClarify;
+      }
+      if (typeof input.streamingTtsEnabled === 'boolean') {
+        next.streamingTtsEnabled = input.streamingTtsEnabled;
+      }
       if (typeof input.modelId === 'string' && input.modelId.trim()) {
         next.modelId = normalizeHydrogenModelId(input.modelId);
       }
@@ -1358,14 +2004,20 @@ export class HeySovraService {
       }
 
       this.settings = next;
-      const ch = this.channels[channel];
-      if (channel === 'desktop' && !ch.busy && ch.listeningState !== 'listening' && ch.listeningState !== 'wake-detected') {
+      const desktopCh = this.channels.desktop;
+      if (
+        !desktopCh.busy &&
+        desktopCh.listeningState !== 'listening' &&
+        desktopCh.listeningState !== 'wake-detected'
+      ) {
         this.setListeningState('desktop', this.idleStateFor('desktop'));
       }
       await this.deps.store.setSettings(this.settings);
-      const state = this.buildState(channel);
-      this.eventHost.emit(undefined, { type: 'state', channel, state });
-      return state;
+      const desktopState = this.buildState('desktop');
+      const mobileState = this.buildState('mobile');
+      this.eventHost.emit(undefined, { type: 'state', channel: 'desktop', state: desktopState });
+      this.eventHost.emit(undefined, { type: 'state', channel: 'mobile', state: mobileState });
+      return channel === 'mobile' ? mobileState : desktopState;
     });
   }
 
@@ -1379,7 +2031,9 @@ export class HeySovraService {
 
     // İptal fazında pencereyi öne getirme ve hata gösterme; yalnızca dinlemeyi temizle.
     if (phase === 'cancelled') {
+      this.bumpTtsGeneration(channel);
       this.clearListenWatchdog(channel);
+      this.releaseWakeLeaseIfOwner(channel);
       this.deps.hideOverlayWindow?.();
       const ch = this.channels.desktop;
       if (this.pruneExpiredConversations(channel)) {
@@ -1392,6 +2046,39 @@ export class HeySovraService {
       this.eventHost.emit(undefined, { type: 'state', channel, state });
       return state;
     }
+
+    // Kesme/susturma komutları ("sus", "dur", "durdur", "yeter") konuşmayı kapatmadan yalnızca dinlemeyi/oynatmayı durdurur.
+    if (
+      (phase === 'command' || commandText) &&
+      commandText &&
+      detectHeySovraInterruptCommand(commandText).matched
+    ) {
+      this.bumpTtsGeneration(channel);
+      this.clearDaemonSuppression();
+      this.clearListenWatchdog(channel);
+      this.releaseWakeLeaseIfOwner(channel);
+      const ch = this.channels.desktop;
+      ch.lastError = null;
+      if (!ch.busy) {
+        ch.listeningState = this.idleStateFor(channel);
+      }
+      const state = this.buildState(channel);
+      this.eventHost.emit(undefined, { type: 'state', channel, state });
+      return state;
+    }
+
+    // Cihazlar arası Tek Beyin uyandırma hakemliği: mobil aktif kiralama tutuyorsa arka plan Mac daemon'ı sessiz kalır.
+    if (wakeSource === 'daemon') {
+      const claim = await this.claimWake({ channel: 'desktop', source: wakeSource });
+      if (!claim.granted) {
+        return this.buildState(channel);
+      }
+    } else {
+      await this.claimWake({ channel: 'desktop', source: wakeSource });
+    }
+
+    this.bumpTtsGeneration(channel);
+    this.clearDaemonSuppression();
 
     if ((phase === 'command' || commandText) && commandText && detectHeySovraCloseCommand(commandText).matched) {
       const source: HeySovraSource = wakeSource === 'daemon' ? 'wake-mac' : 'desktop';
@@ -1496,9 +2183,479 @@ export class HeySovraService {
     return this.buildState(channel);
   }
 
+  async resolveConfirmation(input: HeySovraResolveConfirmationInput): Promise<HeySovraState> {
+    const channel: HeySovraChannel = input.channel ?? 'desktop';
+    return this.exclusiveForChannel(channel, async () => {
+      await this.ensureHydrated();
+      const record = this.safetyGate.consume(channel, input.id);
+      if (!record) {
+        const state = this.buildState(channel);
+        this.emitState(channel);
+        return state;
+      }
+
+      const source: HeySovraSource = channel === 'mobile' ? 'mobile' : 'desktop';
+      let replyText = 'Tamam, işlemi iptal ettim.';
+      let clientAction: HeySovraClientAction | undefined;
+      let dispatchedTask: HeySovraDispatchedTask | undefined;
+
+      if (input.approved) {
+        const projects = await this.deps.listProjects().catch(() => []);
+        const execResult = await this.commandHub.executeConfirmedRecord(record, projects);
+        replyText = execResult.summary;
+        clientAction = execResult.clientAction;
+        dispatchedTask = execResult.dispatchedTask;
+      }
+
+      const conv = this.getActiveConversation(channel);
+      const ts = this.now();
+      const assistantMessage: HeySovraMessage = {
+        id: randomUUID(),
+        role: 'assistant',
+        text: replyText,
+        createdAt: ts,
+        source,
+        intent: dispatchedTask ? 'dispatch_project_task' : 'chat',
+        ...(dispatchedTask ? { dispatchedTask } : {}),
+        ...(clientAction ? { clientAction } : {}),
+      };
+      conv.messages = [...conv.messages, assistantMessage].slice(-MAX_STORED_MESSAGES);
+      conv.updatedAt = ts;
+      await this.persistChannelConversations(channel);
+
+      const state = this.buildState(channel);
+      this.eventHost.emit(undefined, {
+        type: dispatchedTask ? 'task-dispatched' : 'reply',
+        channel,
+        state,
+        message: assistantMessage,
+        messageId: assistantMessage.id,
+        turnId: assistantMessage.id,
+        ...(clientAction ? { clientAction } : {}),
+        ...(this.desktopOverlayActive(channel) ? { overlayActive: true } : {}),
+      });
+
+      if (this.autoSpeakFor(channel) && replyText.trim()) {
+        void this.synthesizeAndEmitBackgroundAudio(channel, assistantMessage.id, replyText, {
+          turnId: assistantMessage.id,
+          sessionEnded: false,
+        });
+      }
+
+      return state;
+    });
+  }
+
+  async resolveAgentPermission(input: HeySovraResolveAgentPermissionInput): Promise<HeySovraState> {
+    const channel: HeySovraChannel = input.channel ?? 'desktop';
+    await this.ensureHydrated();
+    const resolved = await this.runtimeCommandPorts.resolveAgentPermission?.({
+      conversationId: input.conversationId,
+      requestId: input.requestId,
+      approved: input.approved,
+    });
+    const exactKey = `${input.conversationId}::${input.requestId}`;
+    this.pendingPermissions.delete(exactKey);
+    if (input.requestId === input.conversationId || resolved?.ok) {
+      for (const [k, entry] of this.pendingPermissions.entries()) {
+        if (entry.conversationId === input.conversationId && entry.requestId === input.requestId) {
+          this.pendingPermissions.delete(k);
+        }
+      }
+    }
+    this.emitState('desktop');
+    this.emitState('mobile');
+    return this.buildState(channel);
+  }
+
+  async captureScreenContext(): Promise<HeySovraContextCaptureOutput> {
+    return this.deviceActions.captureScreenContext();
+  }
+
+  async readClipboardContext(): Promise<HeySovraContextCaptureOutput> {
+    return this.deviceActions.readClipboardContext();
+  }
+
+  handleAgentStatusChange(change: { conversationId: string; status: string }): void {
+    if (this.disposed) return;
+    if (change.status !== 'idle' && change.status !== 'completed' && change.status !== 'error') {
+      return;
+    }
+    if (this.clearPendingPermissionsForConversation(change.conversationId)) {
+      this.emitState('desktop');
+      this.emitState('mobile');
+    }
+  }
+
+  private clearPendingPermissionsForConversation(conversationId: string): boolean {
+    let removed = false;
+    for (const [key, entry] of this.pendingPermissions.entries()) {
+      if (entry.conversationId === conversationId) {
+        this.pendingPermissions.delete(key);
+        removed = true;
+      }
+    }
+    return removed;
+  }
+
+  private async resolveLatestPendingPermissionInternal(input: {
+    channel: HeySovraChannel;
+    approved: boolean;
+    conversationId?: string;
+    requestId?: string;
+  }): Promise<{ ok: boolean; summary: string }> {
+    const pending = this.listPendingPermissions();
+    const target =
+      (input.requestId
+        ? pending.find((p) => p.requestId === input.requestId)
+        : undefined) ??
+      (input.conversationId
+        ? pending.find((p) => p.conversationId === input.conversationId)
+        : undefined) ??
+      pending[0];
+    if (!target) {
+      return { ok: false, summary: 'Şu an onay bekleyen bir ajan izni görünmüyor.' };
+    }
+    await this.resolveAgentPermission({
+      requestId: target.requestId,
+      conversationId: target.conversationId,
+      approved: input.approved,
+      channel: input.channel,
+    });
+    return {
+      ok: true,
+      summary: input.approved
+        ? `Tamam, ${target.projectName} için bekleyen ajan iznini onayladım.`
+        : `Tamam, ${target.projectName} için bekleyen ajan iznini reddettim.`,
+    };
+  }
+
+  private async dispatchFreeChatTaskInternal(input: {
+    title: string;
+    prompt: string;
+    channel: HeySovraChannel;
+    provider?: string;
+    model?: string;
+    effort?: string;
+    permissionMode?: HeySovraDispatchPermissionMode;
+    useAgentTeam?: boolean;
+    teamPresetId?: string;
+  }): Promise<{ ok: true; task: HeySovraDispatchedTask } | { ok: false; error: string }> {
+    const freeProject = (await this.deps.ensureFreeChatProject?.().catch(() => null)) ?? null;
+    if (!freeProject) {
+      return { ok: false, error: 'Serbest sohbet çalışma alanı hazırlanamadı.' };
+    }
+    const provider =
+      input.provider?.trim() ||
+      this.settings.dispatchProvider?.trim() ||
+      (await this.deps.resolveDefaultProvider?.().catch(() => DEFAULT_PROVIDER_ID)) ||
+      DEFAULT_PROVIDER_ID;
+    const availableAgents = this.deps.listDispatchAgents?.() ?? [];
+    const rawModel =
+      input.model?.trim() ||
+      (this.settings.dispatchProvider && this.settings.dispatchProvider !== provider
+        ? null
+        : this.settings.dispatchModel);
+    const { model, effort } = resolveEffectiveDispatchModel(
+      provider,
+      rawModel,
+      input.effort?.trim() || this.settings.dispatchEffort,
+      availableAgents
+    );
+    const permissionMode = input.permissionMode ?? this.settings.dispatchPermissionMode ?? undefined;
+    const permissionDefaults = permissionMode
+      ? resolveDefaultPermissionForProvider(provider, permissionMode)
+      : undefined;
+
+    const dispatched = await this.dispatchTaskToProject({
+      project: freeProject,
+      taskTitle: input.title,
+      agentPrompt: input.prompt,
+      provider,
+      model,
+      effort,
+      modeId: permissionDefaults?.modeId,
+      autoApprove: permissionDefaults?.autoApprove,
+      permissionMode,
+    });
+    if (!dispatched.ok) return dispatched;
+
+    if (input.useAgentTeam) {
+      await this.commandHub.registerAgentTeamForTask({
+        conversationId: dispatched.task.conversationId,
+        projectId: dispatched.task.projectId,
+        taskId: dispatched.task.taskId,
+        conductorProviderId: provider,
+        conductorModel: model ?? null,
+        presetId: input.teamPresetId,
+      });
+    }
+
+    const activeConv = this.getActiveConversation(input.channel);
+    this.upsertTrackedTask({
+      conversationId: dispatched.task.conversationId,
+      taskId: dispatched.task.taskId,
+      projectId: dispatched.task.projectId,
+      projectName: dispatched.task.projectName,
+      taskTitle: dispatched.task.taskTitle,
+      agentPrompt: dispatched.task.agentPrompt,
+      provider: dispatched.task.provider,
+      channel: input.channel,
+      heySovraConversationId: activeConv.id,
+      status: 'running',
+      dispatchedAt: this.now(),
+      completedAt: null,
+      lastAssistantText: null,
+      announcedTurnKey: null,
+    });
+    await this.persistTrackedTasks().catch(() => {});
+    this.kickoffAutonomousConversation(dispatched.task.conversationId);
+    return dispatched;
+  }
+
+  private async handleReminderTriggered(reminder: CommandHubPersistedReminder): Promise<void> {
+    if (this.disposed) return;
+    const channel = reminder.channel;
+    const reminderText = `Hatırlatma: ${reminder.text}`;
+    void Promise.resolve(this.deps.onReminderNotification?.(reminder)).catch(() => {});
+
+    const message = await this.exclusiveForChannel(channel, async () => {
+      const conv = this.getActiveConversation(channel);
+      const ts = this.now();
+      const entry: HeySovraMessage = {
+        id: randomUUID(),
+        role: 'assistant',
+        text: reminderText,
+        createdAt: ts,
+        source: channel === 'mobile' ? 'mobile' : 'desktop',
+        intent: 'status',
+      };
+      conv.messages = [...conv.messages, entry].slice(-MAX_STORED_MESSAGES);
+      conv.updatedAt = ts;
+      await this.persistChannelConversations(channel);
+      const state = this.buildState(channel);
+      this.eventHost.emit(undefined, {
+        type: 'reply',
+        channel,
+        state,
+        message: entry,
+        messageId: entry.id,
+        turnId: `reminder::${reminder.id}`,
+        announcement: true,
+        announcementText: reminderText,
+        ...(this.desktopOverlayActive(channel) ? { overlayActive: true } : {}),
+      });
+      return entry;
+    });
+
+    const synthesized = await this.synthesizeReplyAudio(reminderText);
+    if (!synthesized || this.disposed) return;
+    if (channel === 'desktop') {
+      this.suppressDaemonFor(estimateSpeechDurationMs(reminderText, synthesized.durationMs));
+    }
+    this.eventHost.emit(undefined, {
+      type: 'audio',
+      channel,
+      state: this.buildState(channel),
+      messageId: message.id,
+      turnId: `reminder::${reminder.id}`,
+      ...(typeof synthesized.durationMs === 'number' ? { durationMs: synthesized.durationMs } : {}),
+      audioBase64: synthesized.audioBase64,
+      audioMimeType: synthesized.audioMimeType,
+      announcement: true,
+      announcementText: reminderText,
+      ...(this.desktopOverlayActive(channel) ? { overlayActive: true } : {}),
+    });
+    if (
+      channel === 'desktop' &&
+      !(this.eventSubscribersActive && (this.deps.hasDesktopWindowOpen ? this.deps.hasDesktopWindowOpen() : true)) &&
+      this.deps.playHostAudioFallback
+    ) {
+      await this.deps
+        .playHostAudioFallback(synthesized.bytes, synthesized.audioMimeType)
+        .catch(() => {});
+    }
+  }
+
+  private async synthesizeAndEmitBackgroundAudio(
+    channel: HeySovraChannel,
+    messageId: string,
+    replyText: string,
+    options: {
+      turnId?: string;
+      sessionEnded?: boolean;
+      autoRelisten?: boolean;
+      announcement?: boolean;
+      announcementText?: string;
+    } = {}
+  ): Promise<void> {
+    const cleanText = replyText.trim();
+    if (!cleanText || this.disposed) return;
+
+    const generation = this.bumpTtsGeneration(channel);
+    const chunks =
+      this.settings.streamingTtsEnabled !== false ? splitSpeechChunks(cleanText) : [cleanText];
+    if (chunks.length === 0) return;
+
+    const resolvedTurnId = options.turnId ?? messageId;
+    const chunkCount = chunks.length;
+
+    for (let chunkIndex = 0; chunkIndex < chunkCount; chunkIndex += 1) {
+      if (this.disposed || this.channels[channel].ttsGen !== generation) {
+        return;
+      }
+      const chunkText = chunks[chunkIndex]!;
+      const synthesized = await this.synthesizeReplyAudio(chunkText);
+      if (this.disposed || this.channels[channel].ttsGen !== generation) {
+        return;
+      }
+      if (!synthesized) {
+        if (chunkIndex === 0) return;
+        continue;
+      }
+
+      const isFinalChunk = chunkIndex === chunkCount - 1;
+      if (channel === 'desktop') {
+        const remainingText = chunks.slice(chunkIndex).join(' ');
+        const suppressMs = isFinalChunk
+          ? estimateSpeechDurationMs(chunkText, synthesized.durationMs)
+          : Math.max(
+              estimateSpeechDurationMs(chunkText, synthesized.durationMs),
+              estimateSpeechDurationMs(remainingText)
+            );
+        this.suppressDaemonFor(suppressMs);
+      }
+
+      this.eventHost.emit(undefined, {
+        type: 'audio',
+        channel,
+        state: this.buildState(channel),
+        messageId,
+        turnId: resolvedTurnId,
+        chunkIndex,
+        chunkCount,
+        isFinalChunk,
+        ...(typeof synthesized.durationMs === 'number'
+          ? { durationMs: synthesized.durationMs }
+          : {}),
+        audioBase64: synthesized.audioBase64,
+        audioMimeType: synthesized.audioMimeType,
+        ...(options.sessionEnded ? { sessionEnded: true } : {}),
+        ...(isFinalChunk && options.autoRelisten ? { autoRelisten: true } : {}),
+        ...(options.announcement ? { announcement: true } : {}),
+        ...(options.announcementText ? { announcementText: options.announcementText } : {}),
+        ...(this.desktopOverlayActive(channel) ? { overlayActive: true } : {}),
+      });
+    }
+  }
+
   async sendMessage(input: HeySovraSendMessageInput): Promise<HeySovraSendMessageOutput> {
     const channel = resolveChannelForSource(input.source);
-    return this.exclusiveForChannel(channel, async () => this.sendMessageUnlocked(input));
+    const isVoiceOrigin = input.source === 'wake-mac' || input.source === 'wake-mobile';
+    return this.exclusiveForChannel(channel, async () =>
+      this.sendMessageUnlocked(input, { isVoiceOrigin })
+    );
+  }
+
+  /**
+   * Konuşma sürerken kanal kilidini (`exclusiveForChannel`) asla bloklamadan hızlı ara
+   * transkript üretir. 3 saniyelik sert zaman aşımıyla korunur; hata/iptalde boş metin döner.
+   */
+  async transcribePartial(
+    input: HeySovraTranscribePartialInput
+  ): Promise<HeySovraTranscribePartialOutput> {
+    if (this.disposed) return { text: '' };
+    const chunks = splitPcm16Base64Chunks(input.pcmBase64);
+    if (chunks.length === 0) return { text: '' };
+
+    const sampleRate = input.sampleRate ?? 16000;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), PARTIAL_TRANSCRIBE_TIMEOUT_MS);
+    timer.unref();
+
+    const runStt = async (): Promise<string> => {
+      const stt = this.deps.voice.streamingStt;
+      if (stt) {
+        const started = await stt.startSession({ signal: controller.signal });
+        if (!started.success || controller.signal.aborted || this.disposed) {
+          return '';
+        }
+        const sessionId = started.data.sessionId;
+        try {
+          for (const chunk of chunks) {
+            if (controller.signal.aborted || this.disposed) {
+              await stt.cancelSession(sessionId).catch(() => {});
+              return '';
+            }
+            const pushed = await stt.pushChunk({
+              sessionId,
+              pcm16Base64: chunk,
+              sampleRate,
+              signal: controller.signal,
+            });
+            if (!pushed.success) {
+              await stt.cancelSession(sessionId).catch(() => {});
+              return '';
+            }
+          }
+          if (controller.signal.aborted || this.disposed) {
+            await stt.cancelSession(sessionId).catch(() => {});
+            return '';
+          }
+          const finished = await stt.finishSession(sessionId, controller.signal);
+          if (!finished.success) return '';
+          return applyTechPhoneticFixes(finished.data.text).trim();
+        } catch {
+          await stt.cancelSession(sessionId).catch(() => {});
+          return '';
+        }
+      }
+
+      if (
+        this.deps.voice.startDictationStream &&
+        this.deps.voice.pushDictationChunk &&
+        this.deps.voice.finishDictationStream
+      ) {
+        const started = await this.deps.voice.startDictationStream({ language: 'tr' });
+        if (!started.success || controller.signal.aborted || this.disposed) {
+          return '';
+        }
+        const sessionId = started.data.sessionId;
+        try {
+          for (const chunk of chunks) {
+            if (controller.signal.aborted || this.disposed) {
+              await this.deps.voice.cancelDictationStream?.(sessionId).catch(() => {});
+              return '';
+            }
+            const pushed = await this.deps.voice.pushDictationChunk({
+              sessionId,
+              pcm16Base64: chunk,
+              sampleRate,
+            });
+            if (!pushed.success) {
+              await this.deps.voice.cancelDictationStream?.(sessionId).catch(() => {});
+              return '';
+            }
+          }
+          const finished = await this.deps.voice.finishDictationStream(sessionId);
+          if (!finished.success) return '';
+          return applyTechPhoneticFixes(finished.data.text).trim();
+        } catch {
+          await this.deps.voice.cancelDictationStream?.(sessionId).catch(() => {});
+          return '';
+        }
+      }
+
+      return '';
+    };
+
+    try {
+      const text = await withTimeout(runStt(), PARTIAL_TRANSCRIBE_TIMEOUT_MS, '');
+      return { text };
+    } finally {
+      clearTimeout(timer);
+      controller.abort();
+    }
   }
 
   async processVoiceClip(
@@ -1511,122 +2668,111 @@ export class HeySovraService {
         await this.persistChannelConversations(channel);
       }
 
-      const projects = await this.deps.listProjects().catch(() => []);
-      this.syncDaemonHotwords(projects);
-      const hotwords = [
-        'Hey Sovra',
-        'Sovra',
-        'Atlas',
+      const [projects, customWords] = await Promise.all([
+        this.deps.listProjects().catch(() => []),
+        this.deps.voice.getCustomWords?.().catch(() => []) ?? Promise.resolve([]),
+      ]);
+      this.syncDaemonHotwords(projects, customWords);
+      const hotwords = buildStreamingHotwords([
+        ...customWords,
+        ...HEY_SOVRA_SPOKEN_PROJECT_ALIASES,
         ...projects.map((p) => p.name).filter((name) => name.trim().length >= 2),
-      ];
+      ]);
 
+      const ch = this.channels[channel];
+      const clipToken = ++ch.turnSeq;
+      const clipAbort = new AbortController();
+      let clipWatchdogFired = false;
+      ch.busy = true;
+      ch.lastError = null;
       this.setListeningState(channel, 'listening');
+      this.armBusyWatchdog(channel, () => {
+        if (this.disposed || ch.turnSeq !== clipToken || !ch.busy) return;
+        clipWatchdogFired = true;
+        clipAbort.abort();
+        ch.busy = false;
+        ch.lastError = 'Ses çözümleme süresi aşıldı, tekrar deneyebilirsin.';
+        this.setListeningState(channel, this.idleStateFor(channel));
+        this.emitState(channel);
+      });
       this.emitState(channel);
 
-      const transcript = await this.transcribePcm16Clip(
-        channel,
-        input.pcm16Base64,
-        input.sampleRate ?? 16000,
-        hotwords
-      );
-
-      if (input.mode === 'wake-check') {
-        const wake = detectHeySovraWake(transcript);
-        if (!wake.matched) {
-          this.setListeningState(channel, this.idleStateFor(channel));
+      let transcript = '';
+      let handedOffToSend = false;
+      try {
+        transcript = await this.transcribePcm16Clip(
+          channel,
+          input.pcm16Base64,
+          input.sampleRate ?? 16000,
+          hotwords,
+          customWords,
+          clipAbort.signal
+        );
+        if (clipWatchdogFired || clipAbort.signal.aborted || this.disposed) {
           return {
-            transcript,
+            transcript: '',
             wakeDetected: false,
             commandText: '',
             state: this.buildState(channel),
           };
         }
 
-        const changed = this.ensureConversationForWakeUnlocked(channel);
-        this.touchChannelWake(channel);
-        this.channels[channel].lastError = null;
-        if (changed) {
-          await this.persistChannelConversations(channel);
-        }
-        await this.deps.store.setSettings(this.settings);
+        if (input.mode === 'wake-check') {
+          const wake = detectHeySovraWake(transcript);
+          if (!wake.matched) {
+            ch.busy = false;
+            this.clearBusyWatchdog(channel);
+            this.setListeningState(channel, this.idleStateFor(channel));
+            return {
+              transcript,
+              wakeDetected: false,
+              commandText: '',
+              state: this.buildState(channel),
+            };
+          }
 
-        if (!wake.commandText) {
-          this.setListeningState(channel, 'wake-detected');
-          const state = this.buildState(channel);
-          this.eventHost.emit(undefined, {
-            type: 'wake',
-            channel,
-            state,
-            wakeSource: input.source,
-            autoListen: true,
-            ...(this.desktopOverlayActive(channel) ? { overlayActive: true } : {}),
-          });
-          return {
-            transcript,
-            wakeDetected: true,
-            commandText: '',
-            state,
-          };
-        }
+          // Cihazlar arası Tek Beyin hakemliği: masaüstü aktifse mobil sessizce geri çekilir;
+          // mobile verilirse Mac daemon anında susturulur.
+          const claim = await this.claimWake({ channel, source: input.source });
+          if (!claim.granted) {
+            ch.busy = false;
+            this.clearBusyWatchdog(channel);
+            this.setListeningState(channel, this.idleStateFor(channel));
+            return {
+              transcript,
+              wakeDetected: false,
+              commandText: '',
+              state: this.buildState(channel),
+            };
+          }
 
-        if (!detectHeySovraCloseCommand(wake.commandText).matched) {
-          this.eventHost.emit(undefined, {
-            type: 'wake',
-            channel,
-            state: this.buildState(channel),
-            wakeSource: input.source,
-            autoListen: false,
-            ...(this.desktopOverlayActive(channel) ? { overlayActive: true } : {}),
-          });
-        }
+          if (wake.commandText && detectHeySovraInterruptCommand(wake.commandText).matched) {
+            this.bumpTtsGeneration(channel);
+            ch.busy = false;
+            this.clearBusyWatchdog(channel);
+            this.releaseWakeLeaseIfOwner(channel);
+            this.setListeningState(channel, this.idleStateFor(channel));
+            const state = this.buildState(channel);
+            this.emitState(channel);
+            return {
+              transcript,
+              wakeDetected: true,
+              commandText: wake.commandText,
+              state,
+            };
+          }
 
-        const sent = await this.sendMessageUnlocked({
-          text: wake.commandText,
-          source: input.source,
-          includeAudio: input.includeAudio,
-        });
-        return {
-          transcript,
-          wakeDetected: true,
-          commandText: wake.commandText,
-          reply: sent.message,
-          ...(sent.message.audioBase64 ? { audioBase64: sent.message.audioBase64 } : {}),
-          ...(sent.message.audioMimeType ? { audioMimeType: sent.message.audioMimeType } : {}),
-          ...(sent.sessionEnded ? { sessionEnded: true } : {}),
-          state: sent.state,
-        };
-      }
+          const changed = this.ensureConversationForWakeUnlocked(channel);
+          this.touchChannelWake(channel);
+          this.channels[channel].lastError = null;
+          if (changed) {
+            await this.persistChannelConversations(channel);
+          }
+          await this.deps.store.setSettings(this.settings);
 
-      // mode === 'command'
-      const cleanCommand = transcript.trim();
-      if (!cleanCommand) {
-        this.setListeningState(channel, this.idleStateFor(channel));
-        const state = this.buildState(channel);
-        this.emitState(channel);
-        return {
-          transcript: '',
-          wakeDetected: false,
-          commandText: '',
-          state,
-        };
-      }
-
-      const wake = detectHeySovraWake(cleanCommand);
-      if (wake.matched) {
-        const changed = this.ensureConversationForWakeUnlocked(channel);
-        this.touchChannelWake(channel);
-        this.channels[channel].lastError = null;
-        if (changed) {
-          await this.persistChannelConversations(channel);
-        }
-        await this.deps.store.setSettings(this.settings);
-
-        if (!wake.commandText) {
-          const isBackgroundWake = input.source === 'wake-mac' || input.source === 'wake-mobile';
-          if (isBackgroundWake) {
-            if (channel === 'desktop' && this.deps.showOverlayWindow) {
-              this.deps.showOverlayWindow({ focus: false });
-            }
+          if (!wake.commandText) {
+            ch.busy = false;
+            this.clearBusyWatchdog(channel);
             this.setListeningState(channel, 'wake-detected');
             const state = this.buildState(channel);
             this.eventHost.emit(undefined, {
@@ -1634,13 +2780,162 @@ export class HeySovraService {
               channel,
               state,
               wakeSource: input.source,
-              autoListen: false,
-              ...(input.source === 'wake-mac' ? { daemonCapturing: true } : {}),
-              ...(channel === 'desktop' && this.deps.showOverlayWindow
-                ? { targetSurface: 'overlay' as const }
-                : {}),
+              autoListen: true,
               ...(this.desktopOverlayActive(channel) ? { overlayActive: true } : {}),
             });
+            return {
+              transcript,
+              wakeDetected: true,
+              commandText: '',
+              state,
+            };
+          }
+
+          if (!detectHeySovraCloseCommand(wake.commandText).matched) {
+            this.eventHost.emit(undefined, {
+              type: 'wake',
+              channel,
+              state: this.buildState(channel),
+              wakeSource: input.source,
+              autoListen: false,
+              ...(this.desktopOverlayActive(channel) ? { overlayActive: true } : {}),
+            });
+          }
+
+          this.clearBusyWatchdog(channel);
+          handedOffToSend = true;
+          const sent = await this.sendMessageUnlocked(
+            {
+              text: wake.commandText,
+              source: input.source,
+              includeAudio: input.includeAudio,
+              ...(input.targetConversationId
+                ? { targetConversationId: input.targetConversationId }
+                : {}),
+              ...(input.attachments?.length ? { attachments: input.attachments } : {}),
+            },
+            { isVoiceOrigin: true }
+          );
+          return {
+            transcript,
+            wakeDetected: true,
+            commandText: wake.commandText,
+            reply: sent.message,
+            ...(sent.message.audioBase64 ? { audioBase64: sent.message.audioBase64 } : {}),
+            ...(sent.message.audioMimeType ? { audioMimeType: sent.message.audioMimeType } : {}),
+            ...(sent.sessionEnded ? { sessionEnded: true } : {}),
+            ...(sent.autoRelisten ? { autoRelisten: true } : {}),
+            ...(sent.clientAction ? { clientAction: sent.clientAction } : {}),
+            state: sent.state,
+          };
+        }
+
+        // mode === 'command'
+        const cleanCommand = transcript.trim();
+        if (!cleanCommand) {
+          ch.busy = false;
+          this.clearBusyWatchdog(channel);
+          this.setListeningState(channel, this.idleStateFor(channel));
+          const state = this.buildState(channel);
+          this.emitState(channel);
+          return {
+            transcript: '',
+            wakeDetected: false,
+            commandText: '',
+            state,
+          };
+        }
+
+        if (detectHeySovraInterruptCommand(cleanCommand).matched) {
+          this.bumpTtsGeneration(channel);
+          ch.busy = false;
+          this.clearBusyWatchdog(channel);
+          this.releaseWakeLeaseIfOwner(channel);
+          this.setListeningState(channel, this.idleStateFor(channel));
+          const state = this.buildState(channel);
+          this.emitState(channel);
+          return {
+            transcript: cleanCommand,
+            wakeDetected: false,
+            commandText: cleanCommand,
+            state,
+          };
+        }
+
+        const wake = detectHeySovraWake(cleanCommand);
+        if (wake.matched) {
+          if (channel === 'mobile') {
+            const claim = await this.claimWake({ channel, source: input.source });
+            if (!claim.granted) {
+              ch.busy = false;
+              this.clearBusyWatchdog(channel);
+              this.setListeningState(channel, this.idleStateFor(channel));
+              return {
+                transcript: cleanCommand,
+                wakeDetected: false,
+                commandText: '',
+                state: this.buildState(channel),
+              };
+            }
+          }
+
+          if (wake.commandText && detectHeySovraInterruptCommand(wake.commandText).matched) {
+            this.bumpTtsGeneration(channel);
+            ch.busy = false;
+            this.clearBusyWatchdog(channel);
+            this.releaseWakeLeaseIfOwner(channel);
+            this.setListeningState(channel, this.idleStateFor(channel));
+            const state = this.buildState(channel);
+            this.emitState(channel);
+            return {
+              transcript: cleanCommand,
+              wakeDetected: true,
+              commandText: wake.commandText,
+              state,
+            };
+          }
+
+          const changed = this.ensureConversationForWakeUnlocked(channel);
+          this.touchChannelWake(channel);
+          this.channels[channel].lastError = null;
+          if (changed) {
+            await this.persistChannelConversations(channel);
+          }
+          await this.deps.store.setSettings(this.settings);
+
+          if (!wake.commandText) {
+            ch.busy = false;
+            this.clearBusyWatchdog(channel);
+            const isBackgroundWake = input.source === 'wake-mac' || input.source === 'wake-mobile';
+            if (isBackgroundWake) {
+              if (channel === 'desktop' && this.deps.showOverlayWindow) {
+                this.deps.showOverlayWindow({ focus: false });
+              }
+              this.setListeningState(channel, 'wake-detected');
+              const state = this.buildState(channel);
+              this.eventHost.emit(undefined, {
+                type: 'wake',
+                channel,
+                state,
+                wakeSource: input.source,
+                autoListen: false,
+                ...(input.source === 'wake-mac' ? { daemonCapturing: true } : {}),
+                ...(channel === 'desktop' && this.deps.showOverlayWindow
+                  ? { targetSurface: 'overlay' as const }
+                  : {}),
+                ...(this.desktopOverlayActive(channel) ? { overlayActive: true } : {}),
+              });
+              return {
+                transcript: cleanCommand,
+                wakeDetected: true,
+                commandText: '',
+                state,
+              };
+            }
+
+            this.setListeningState(channel, this.idleStateFor(channel));
+            const state = this.buildState(channel);
+            this.emitState(channel);
             return {
               transcript: cleanCommand,
               wakeDetected: true,
@@ -1649,57 +2944,101 @@ export class HeySovraService {
             };
           }
 
-          this.setListeningState(channel, this.idleStateFor(channel));
-          const state = this.buildState(channel);
-          this.emitState(channel);
+          this.clearBusyWatchdog(channel);
+          handedOffToSend = true;
+          const sent = await this.sendMessageUnlocked(
+            {
+              text: wake.commandText,
+              source: input.source,
+              includeAudio: input.includeAudio,
+              ...(input.targetConversationId
+                ? { targetConversationId: input.targetConversationId }
+                : {}),
+              ...(input.attachments?.length ? { attachments: input.attachments } : {}),
+            },
+            { isVoiceOrigin: true }
+          );
           return {
             transcript: cleanCommand,
             wakeDetected: true,
-            commandText: '',
-            state,
+            commandText: wake.commandText,
+            reply: sent.message,
+            ...(sent.message.audioBase64 ? { audioBase64: sent.message.audioBase64 } : {}),
+            ...(sent.message.audioMimeType ? { audioMimeType: sent.message.audioMimeType } : {}),
+            ...(sent.sessionEnded ? { sessionEnded: true } : {}),
+            ...(sent.autoRelisten ? { autoRelisten: true } : {}),
+            ...(sent.clientAction ? { clientAction: sent.clientAction } : {}),
+            state: sent.state,
           };
         }
 
-        const sent = await this.sendMessageUnlocked({
-          text: wake.commandText,
-          source: input.source,
-          includeAudio: input.includeAudio,
-        });
+        this.clearBusyWatchdog(channel);
+        handedOffToSend = true;
+        const sent = await this.sendMessageUnlocked(
+          {
+            text: cleanCommand,
+            source: input.source,
+            includeAudio: input.includeAudio,
+            ...(input.targetConversationId
+              ? { targetConversationId: input.targetConversationId }
+              : {}),
+            ...(input.attachments?.length ? { attachments: input.attachments } : {}),
+          },
+          { isVoiceOrigin: true }
+        );
         return {
           transcript: cleanCommand,
-          wakeDetected: true,
-          commandText: wake.commandText,
+          wakeDetected: false,
+          commandText: cleanCommand,
           reply: sent.message,
           ...(sent.message.audioBase64 ? { audioBase64: sent.message.audioBase64 } : {}),
           ...(sent.message.audioMimeType ? { audioMimeType: sent.message.audioMimeType } : {}),
           ...(sent.sessionEnded ? { sessionEnded: true } : {}),
+          ...(sent.autoRelisten ? { autoRelisten: true } : {}),
+          ...(sent.clientAction ? { clientAction: sent.clientAction } : {}),
           state: sent.state,
         };
+      } finally {
+        if (!handedOffToSend) {
+          this.clearBusyWatchdog(channel);
+          if (ch.turnSeq === clipToken && ch.busy) {
+            ch.busy = false;
+            this.setListeningState(channel, this.idleStateFor(channel));
+            this.emitState(channel);
+          }
+        }
       }
-
-      const sent = await this.sendMessageUnlocked({
-        text: cleanCommand,
-        source: input.source,
-        includeAudio: input.includeAudio,
-      });
-      return {
-        transcript: cleanCommand,
-        wakeDetected: false,
-        commandText: cleanCommand,
-        reply: sent.message,
-        ...(sent.message.audioBase64 ? { audioBase64: sent.message.audioBase64 } : {}),
-        ...(sent.message.audioMimeType ? { audioMimeType: sent.message.audioMimeType } : {}),
-        ...(sent.sessionEnded ? { sessionEnded: true } : {}),
-        state: sent.state,
-      };
     });
   }
 
   async handleAgentEvent(event: AgentEvent): Promise<void> {
     if (this.disposed) return;
-    if (event.type !== 'stop' && event.type !== 'error') return;
     const convId = event.conversationId?.trim();
     if (!convId) return;
+
+    if (
+      event.type === 'notification' &&
+      (event.payload.notificationType === 'permission_prompt' ||
+        event.payload.notificationType === 'elicitation_dialog')
+    ) {
+      await this.handleAgentPermissionNotification(event);
+      return;
+    }
+
+    if (event.type === 'start') {
+      if (this.clearPendingPermissionsForConversation(convId)) {
+        this.emitState('desktop');
+        this.emitState('mobile');
+      }
+      return;
+    }
+
+    if (event.type !== 'stop' && event.type !== 'error') return;
+
+    if (this.clearPendingPermissionsForConversation(convId)) {
+      this.emitState('desktop');
+      this.emitState('mobile');
+    }
 
     const prev = this.agentEventQueues.get(convId) ?? Promise.resolve();
     const current = prev
@@ -1718,6 +3057,47 @@ export class HeySovraService {
       }
     });
     return current;
+  }
+
+  private async handleAgentPermissionNotification(event: AgentEvent): Promise<void> {
+    await this.ensureHydrated();
+    const convId = event.conversationId.trim();
+    const [meta, liveRequests] = await Promise.all([
+      this.deps.resolveConversationMeta?.(convId).catch(() => null) ?? Promise.resolve(null),
+      this.runtimeCommandPorts.listPendingPermissionsForConversation?.(convId).catch(() => []) ??
+        Promise.resolve([]),
+    ]);
+    const projectName = meta?.projectName?.trim() || 'Proje';
+    const createdAt = event.timestamp || this.now();
+
+    if (liveRequests.length > 0) {
+      for (const req of liveRequests) {
+        const key = `${convId}::${req.requestId}`;
+        const detailText = req.detail?.trim() || event.payload.message?.trim() || '';
+        this.pendingPermissions.set(key, {
+          requestId: req.requestId,
+          conversationId: convId,
+          projectName,
+          title: req.title?.trim() || event.payload.title?.trim() || 'Ajan izin istiyor',
+          ...(detailText ? { detail: detailText.slice(0, 300) } : {}),
+          createdAt,
+        });
+      }
+    } else {
+      const requestId = convId;
+      const key = `${convId}::${requestId}`;
+      this.pendingPermissions.set(key, {
+        requestId,
+        conversationId: convId,
+        projectName,
+        title: event.payload.title?.trim() || 'Ajan izin istiyor',
+        ...(event.payload.message?.trim() ? { detail: event.payload.message.trim().slice(0, 300) } : {}),
+        createdAt,
+      });
+    }
+
+    this.emitState('desktop');
+    this.emitState('mobile');
   }
 
   private async resolveFinalAssistantReply(event: AgentEvent): Promise<string | null> {
@@ -1760,6 +3140,7 @@ export class HeySovraService {
     this.pruneTrackedTasks();
 
     let tracked = this.trackedTasks.find((t) => t.conversationId === event.conversationId);
+    const originatedFromHeySovra = Boolean(tracked);
     if (!tracked) {
       if (!this.settings.announceTaskCompletions || this.settings.taskAnnouncementScope !== 'all') {
         return;
@@ -1776,7 +3157,7 @@ export class HeySovraService {
         agentPrompt: '',
         provider: meta.provider,
         channel: 'desktop',
-        heySovraConversationId: this.getActiveConversation('desktop').id,
+        heySovraConversationId: '',
         status: 'running',
         dispatchedAt: event.timestamp || this.now(),
         completedAt: null,
@@ -1864,7 +3245,8 @@ export class HeySovraService {
 
     const announcementMessage = await this.exclusiveForChannel(targetChannel, async () => {
       this.pruneExpiredConversations(targetChannel);
-      const conv = this.getActiveConversation(targetChannel);
+      const ch = this.channels[targetChannel];
+      const active = this.getActiveConversation(targetChannel);
       const ts = this.now();
       const message: HeySovraMessage = {
         id: randomUUID(),
@@ -1875,20 +3257,35 @@ export class HeySovraService {
         intent: 'status',
         dispatchedTask,
       };
-      conv.messages = [...conv.messages, message].slice(-MAX_STORED_MESSAGES);
-      conv.updatedAt = ts;
-      if (!conv.title || conv.title === DEFAULT_CONVERSATION_TITLE) {
-        conv.title = deriveConversationTitle(tracked.taskTitle || summaryText);
+
+      // Yeni sıfırlanmış veya ilgisiz bir sohbeti arka plan anonslarıyla kirletme.
+      let targetConv: HeySovraPersistedConversation | null = null;
+      if (originatedFromHeySovra && tracked.heySovraConversationId) {
+        targetConv = ch.conversations.find((c) => c.id === tracked.heySovraConversationId) ?? null;
+      } else if (!originatedFromHeySovra && active.messages.length === 0 && ch.userResetAt === null) {
+        targetConv = active;
       }
-      await this.persistChannelConversations(targetChannel);
+
+      if (targetConv) {
+        targetConv.messages = [...targetConv.messages, message].slice(-MAX_STORED_MESSAGES);
+        targetConv.updatedAt = ts;
+        if (!targetConv.title || targetConv.title === DEFAULT_CONVERSATION_TITLE) {
+          targetConv.title = deriveConversationTitle(tracked.taskTitle || summaryText);
+        }
+        await this.persistChannelConversations(targetChannel);
+      }
+
       const state = this.buildState(targetChannel);
       this.eventHost.emit(undefined, {
         type: 'reply',
         channel: targetChannel,
         state,
         message,
+        messageId: message.id,
+        turnId: turnKey,
         announcement: true,
         announcementText: summaryText,
+        dispatchedTask,
         ...(this.desktopOverlayActive(targetChannel) ? { overlayActive: true } : {}),
       });
       return message;
@@ -1899,6 +3296,9 @@ export class HeySovraService {
     const synthesized = await this.synthesizeReplyAudio(summaryText);
     if (!synthesized || this.disposed) return;
 
+    const durationMeta =
+      typeof synthesized.durationMs === 'number' ? { durationMs: synthesized.durationMs } : {};
+
     if (targetChannel === 'desktop') {
       this.suppressDaemonFor(estimateSpeechDurationMs(summaryText, synthesized.durationMs));
       const desktopRendererReady =
@@ -1908,11 +3308,15 @@ export class HeySovraService {
         type: 'audio',
         channel: 'desktop',
         state: this.buildState('desktop'),
+        message: announcementMessage,
         messageId: announcementMessage.id,
+        turnId: turnKey,
+        ...durationMeta,
         audioBase64: synthesized.audioBase64,
         audioMimeType: synthesized.audioMimeType,
         announcement: true,
         announcementText: summaryText,
+        dispatchedTask,
         ...(this.desktopOverlayActive('desktop') ? { overlayActive: true } : {}),
       });
       if (!desktopRendererReady && this.deps.playHostAudioFallback) {
@@ -1927,16 +3331,22 @@ export class HeySovraService {
       type: 'audio',
       channel: 'mobile',
       state: this.buildState('mobile'),
+      message: announcementMessage,
       messageId: announcementMessage.id,
+      turnId: turnKey,
+      ...durationMeta,
       audioBase64: synthesized.audioBase64,
       audioMimeType: synthesized.audioMimeType,
       announcement: true,
       announcementText: summaryText,
+      dispatchedTask,
     });
   }
 
   dispose(): void {
     this.disposed = true;
+    this.bumpTtsGeneration('desktop');
+    this.bumpTtsGeneration('mobile');
     if (this.pruneTimer) {
       clearInterval(this.pruneTimer);
       this.pruneTimer = null;
@@ -1945,6 +3355,7 @@ export class HeySovraService {
     this.clearListenWatchdog('mobile');
     this.clearBusyWatchdog('desktop');
     this.clearBusyWatchdog('mobile');
+    this.commandHub.dispose();
     this.deps.router.dispose();
   }
 
@@ -1966,20 +3377,210 @@ export class HeySovraService {
   }
 
   private async sendMessageUnlocked(
-    input: HeySovraSendMessageInput
+    input: HeySovraSendMessageInput,
+    options?: { isVoiceOrigin?: boolean }
   ): Promise<HeySovraSendMessageOutput> {
     await this.ensureHydrated();
 
     const text = input.text.trim();
     const source: HeySovraSource = input.source ?? 'desktop';
+    const isVoiceOrigin =
+      options?.isVoiceOrigin === true || source === 'wake-mac' || source === 'wake-mobile';
     const channel = resolveChannelForSource(source);
     const ch = this.channels[channel];
+    this.bumpTtsGeneration(channel);
     this.pruneExpiredConversations(channel);
+
+    // Yalın kesme/susturma komutları ("sus", "dur", "durdur", "yeter") konuşmayı arşivlemeden
+    // ve veda okumadan yalnızca dinlemeyi/oynatmayı durdurur.
+    if (detectHeySovraInterruptCommand(text).matched) {
+      this.clearListenWatchdog(channel);
+      this.releaseWakeLeaseIfOwner(channel);
+      ch.lastError = null;
+      if (!ch.busy) {
+        ch.listeningState = this.idleStateFor(channel);
+      }
+      const state = this.buildState(channel);
+      this.eventHost.emit(undefined, { type: 'state', channel, state });
+      return {
+        message: {
+          id: randomUUID(),
+          role: 'assistant',
+          text: '',
+          createdAt: this.now(),
+          source,
+          intent: 'chat',
+        },
+        state,
+      };
+    }
+
+    // Bekleyen güvenlik onayı varsa kullanıcının kısa Türkçe sesli onay/red yanıtını doğrudan işle.
+    const pendingConfirm = this.safetyGate.getPending(channel);
+    if (pendingConfirm) {
+      const voiceConfirmDecision = detectConfirmationVoiceReply(text);
+      if (voiceConfirmDecision) {
+        const consumed = this.safetyGate.consume(channel, pendingConfirm.id);
+        const conv = this.getActiveConversation(channel);
+        const userTimestamp = this.now();
+        this.touchChannelWake(channel, userTimestamp);
+        const userMessage: HeySovraMessage = {
+          id: randomUUID(),
+          role: 'user',
+          text,
+          createdAt: userTimestamp,
+          source,
+        };
+        conv.messages = [...conv.messages, userMessage].slice(-MAX_STORED_MESSAGES);
+        conv.updatedAt = userTimestamp;
+
+        let replyText = 'Tamam, işlemi iptal ettim.';
+        let clientAction: HeySovraClientAction | undefined;
+        let dispatchedTask: HeySovraDispatchedTask | undefined;
+        if (voiceConfirmDecision === 'approve' && consumed) {
+          const projects = await this.deps.listProjects().catch(() => []);
+          const execResult = await this.commandHub.executeConfirmedRecord(consumed, projects);
+          replyText = execResult.summary;
+          clientAction = execResult.clientAction;
+          dispatchedTask = execResult.dispatchedTask;
+        }
+
+        const wantAudio = input.includeAudio ?? this.autoSpeakFor(channel);
+        const needsInlineAudio = input.includeInlineAudio === true || source === 'wake-mobile';
+        let audioBase64: string | undefined;
+        let audioMimeType: string | undefined;
+        if (wantAudio && replyText.trim() && needsInlineAudio) {
+          const synthesized = await this.synthesizeReplyAudio(replyText);
+          if (synthesized) {
+            audioBase64 = synthesized.audioBase64;
+            audioMimeType = synthesized.audioMimeType;
+          }
+        }
+
+        const assistantTimestamp = this.now();
+        const persistedAssistant: HeySovraMessage = {
+          id: randomUUID(),
+          role: 'assistant',
+          text: replyText,
+          createdAt: assistantTimestamp,
+          source,
+          intent: dispatchedTask ? 'dispatch_project_task' : 'chat',
+          ...(dispatchedTask ? { dispatchedTask } : {}),
+          ...(clientAction ? { clientAction } : {}),
+        };
+        conv.messages = [...conv.messages, persistedAssistant].slice(-MAX_STORED_MESSAGES);
+        conv.updatedAt = assistantTimestamp;
+        await this.persistChannelConversations(channel);
+        await this.deps.store.setSettings(this.settings).catch(() => {});
+
+        const liveMessage: HeySovraMessage = {
+          ...persistedAssistant,
+          ...(audioBase64 ? { audioBase64 } : {}),
+          ...(audioMimeType ? { audioMimeType } : {}),
+        };
+        const state = this.buildState(channel);
+        this.eventHost.emit(undefined, {
+          type: dispatchedTask ? 'task-dispatched' : 'reply',
+          channel,
+          state,
+          message: liveMessage,
+          messageId: persistedAssistant.id,
+          turnId: persistedAssistant.id,
+          ...(clientAction ? { clientAction } : {}),
+          ...(this.desktopOverlayActive(channel) ? { overlayActive: true } : {}),
+        });
+        if (wantAudio && replyText.trim() && !needsInlineAudio) {
+          void this.synthesizeAndEmitBackgroundAudio(channel, persistedAssistant.id, replyText, {
+            turnId: persistedAssistant.id,
+            sessionEnded: false,
+          });
+        }
+        return {
+          message: liveMessage,
+          state,
+          ...(clientAction ? { clientAction } : {}),
+        };
+      }
+    }
+
+    // Bekleyen ajan izni varsa kullanıcının kısa "izin ver" / "onayla" / "reddet" yanıtını doğrudan uygula.
+    if (this.pendingPermissions.size > 0) {
+      const voicePermDecision = detectPermissionVoiceReply(text);
+      if (voicePermDecision) {
+        const conv = this.getActiveConversation(channel);
+        const userTimestamp = this.now();
+        this.touchChannelWake(channel, userTimestamp);
+        const userMessage: HeySovraMessage = {
+          id: randomUUID(),
+          role: 'user',
+          text,
+          createdAt: userTimestamp,
+          source,
+        };
+        conv.messages = [...conv.messages, userMessage].slice(-MAX_STORED_MESSAGES);
+        conv.updatedAt = userTimestamp;
+
+        const permResult = await this.resolveLatestPendingPermissionInternal({
+          channel,
+          approved: voicePermDecision === 'approve',
+        });
+        const replyText = permResult.summary;
+        const wantAudio = input.includeAudio ?? this.autoSpeakFor(channel);
+        const needsInlineAudio = input.includeInlineAudio === true || source === 'wake-mobile';
+        let audioBase64: string | undefined;
+        let audioMimeType: string | undefined;
+        if (wantAudio && replyText.trim() && needsInlineAudio) {
+          const synthesized = await this.synthesizeReplyAudio(replyText);
+          if (synthesized) {
+            audioBase64 = synthesized.audioBase64;
+            audioMimeType = synthesized.audioMimeType;
+          }
+        }
+
+        const assistantTimestamp = this.now();
+        const persistedAssistant: HeySovraMessage = {
+          id: randomUUID(),
+          role: 'assistant',
+          text: replyText,
+          createdAt: assistantTimestamp,
+          source,
+          intent: 'chat',
+        };
+        conv.messages = [...conv.messages, persistedAssistant].slice(-MAX_STORED_MESSAGES);
+        conv.updatedAt = assistantTimestamp;
+        await this.persistChannelConversations(channel);
+        await this.deps.store.setSettings(this.settings).catch(() => {});
+
+        const liveMessage: HeySovraMessage = {
+          ...persistedAssistant,
+          ...(audioBase64 ? { audioBase64 } : {}),
+          ...(audioMimeType ? { audioMimeType } : {}),
+        };
+        const state = this.buildState(channel);
+        this.eventHost.emit(undefined, {
+          type: 'reply',
+          channel,
+          state,
+          message: liveMessage,
+          messageId: persistedAssistant.id,
+          turnId: persistedAssistant.id,
+          ...(this.desktopOverlayActive(channel) ? { overlayActive: true } : {}),
+        });
+        if (wantAudio && replyText.trim() && !needsInlineAudio) {
+          void this.synthesizeAndEmitBackgroundAudio(channel, persistedAssistant.id, replyText, {
+            turnId: persistedAssistant.id,
+            sessionEnded: false,
+          });
+        }
+        return { message: liveMessage, state };
+      }
+    }
 
     const conv = this.getActiveConversation(channel);
     const historyBefore = [...conv.messages];
     const userTimestamp = this.now();
     this.touchChannelWake(channel, userTimestamp);
+    ch.userResetAt = null;
 
     const userMessage: HeySovraMessage = {
       id: randomUUID(),
@@ -1997,6 +3598,7 @@ export class HeySovraService {
     this.pruneExpiredConversations(channel);
 
     const turnToken = ++ch.turnSeq;
+    const turnAbort = new AbortController();
     let watchdogFired = false;
     let resolveWatchdog!: () => void;
     const watchdogPromise = new Promise<'watchdog-timeout'>((resolve) => {
@@ -2009,6 +3611,7 @@ export class HeySovraService {
     this.armBusyWatchdog(channel, () => {
       if (this.disposed || ch.turnSeq !== turnToken || !ch.busy) return;
       watchdogFired = true;
+      turnAbort.abort();
       ch.busy = false;
       ch.lastError = 'Yanıt süresi aşıldı, tekrar deneyebilirsin.';
       this.setListeningState(channel, this.idleStateFor(channel));
@@ -2042,16 +3645,29 @@ export class HeySovraService {
         };
       } else {
         const atlasPort = this.settings.atlasAccessEnabled ? this.deps.atlas : undefined;
-        const [loadedProjects, recentTasks, atlasContext] = await Promise.all([
-          this.deps.listProjects().catch(() => []),
-          this.collectRecentTasksForRouter(channel, conv.id).catch(() => []),
-          atlasPort
-            ? withTimeout(atlasPort.getContextSnapshot(), ATLAS_CONTEXT_TIMEOUT_MS, null)
-            : Promise.resolve(null),
-        ]);
+        const [loadedProjects, recentTasks, atlasContext, customWords, preparedAttachments] =
+          await Promise.all([
+            this.deps.listProjects().catch(() => []),
+            this.collectRecentTasksForRouter(channel, conv.id, input.targetConversationId).catch(
+              () => []
+            ),
+            atlasPort
+              ? withTimeout(atlasPort.getContextSnapshot(), ATLAS_CONTEXT_TIMEOUT_MS, null)
+              : Promise.resolve(null),
+            this.deps.voice.getCustomWords?.().catch(() => []) ?? Promise.resolve([]),
+            this.deviceActions.prepareAttachmentsContext(input.attachments).catch(() => ({
+              textBlocks: [],
+              images: [],
+            })),
+          ]);
         projects = loadedProjects;
-        this.syncDaemonHotwords(projects);
+        this.syncDaemonHotwords(projects, customWords);
 
+        if (watchdogFired || turnAbort.signal.aborted || ch.turnSeq !== turnToken || this.disposed) {
+          return this.buildWatchdogTimeoutResult(channel, source);
+        }
+
+        const pendingPermissionsSnapshot = this.listPendingPermissions();
         const routeRace = await raceWithWatchdog(
           this.deps.router.route({
             userText: text,
@@ -2060,42 +3676,274 @@ export class HeySovraService {
             ...(recentTasks.length > 0 ? { recentTasks } : {}),
             ...(atlasContext ? { atlasContext } : {}),
             ...(atlasPort ? { atlas: atlasPort } : {}),
+            actionPort: {
+              execute: (call, ctx) =>
+                this.commandHub.executeAction(call, {
+                  channel: ctx.channel,
+                  userText: ctx.userText,
+                  projects: ctx.projects,
+                }),
+            },
+            channel,
+            ...(preparedAttachments.textBlocks.length > 0
+              ? { attachmentTextBlocks: preparedAttachments.textBlocks }
+              : {}),
+            ...(preparedAttachments.images.length > 0
+              ? { imageAttachments: preparedAttachments.images }
+              : {}),
+            ...(pendingPermissionsSnapshot.length > 0
+              ? { pendingPermissions: pendingPermissionsSnapshot }
+              : {}),
             modelId: this.settings.modelId,
+            scope: channel,
+            signal: turnAbort.signal,
           })
         );
-        if (routeRace.timedOut || watchdogFired || this.disposed) {
+        if (
+          routeRace.timedOut ||
+          watchdogFired ||
+          turnAbort.signal.aborted ||
+          ch.turnSeq !== turnToken ||
+          this.disposed
+        ) {
           return this.buildWatchdogTimeoutResult(channel, source);
         }
         decision = routeRace.value;
       }
 
-      let dispatchedTask: HeySovraDispatchedTask | undefined;
+      let dispatchedTask: HeySovraDispatchedTask | undefined = decision.dispatchedTask;
+      const clientAction: HeySovraClientAction | undefined = decision.clientAction;
       let replyText = decision.reply;
       let finalIntent: HeySovraMessage['intent'] = decision.intent;
 
-      if (decision.intent === 'dispatch_project_task' && decision.projectId) {
+      if (decision.intent === 'steer_task' && decision.conversationId) {
+        const steerer =
+          this.conversationSteerer ??
+          this.deps.steerConversation ??
+          (this.runtimeCommandPorts.steerChat
+            ? (req: { conversationId: string; promptText: string }) =>
+                this.runtimeCommandPorts.steerChat!(req.conversationId, req.promptText)
+            : null);
+        const promptText = decision.agentPrompt?.trim() || text;
+        if (!steerer) {
+          finalIntent = 'clarify';
+          replyText = 'Görev yönlendirme bağlantısı şu an hazır değil, birazdan tekrar dener misin?';
+        } else {
+          const steerRace = await raceWithWatchdog(
+            steerer({
+              conversationId: decision.conversationId,
+              promptText,
+            })
+          );
+          if (
+            steerRace.timedOut ||
+            watchdogFired ||
+            turnAbort.signal.aborted ||
+            ch.turnSeq !== turnToken ||
+            this.disposed
+          ) {
+            return this.buildWatchdogTimeoutResult(channel, source);
+          }
+          const steered = steerRace.value;
+          if (steered.ok) {
+            const existingTracked = this.trackedTasks.find(
+              (t) => t.conversationId === decision.conversationId
+            );
+            const meta =
+              existingTracked ??
+              (this.deps.resolveConversationMeta
+                ? await this.deps
+                    .resolveConversationMeta(decision.conversationId)
+                    .catch(() => null)
+                : null);
+            const projectId = decision.projectId ?? meta?.projectId ?? '';
+            const projectName = decision.projectName ?? meta?.projectName ?? 'Proje';
+            const taskId = existingTracked?.taskId ?? meta?.taskId ?? '';
+            const taskTitle = decision.taskTitle ?? meta?.taskTitle ?? 'Görev';
+            const provider = existingTracked?.provider ?? meta?.provider ?? DEFAULT_PROVIDER_ID;
+
+            dispatchedTask = {
+              projectId,
+              projectName,
+              taskId,
+              conversationId: decision.conversationId,
+              taskTitle,
+              agentPrompt: promptText,
+              provider,
+              actionKind: 'steered',
+            };
+            this.upsertTrackedTask({
+              conversationId: decision.conversationId,
+              taskId,
+              projectId,
+              projectName,
+              taskTitle,
+              agentPrompt: promptText,
+              provider,
+              channel,
+              heySovraConversationId: conv.id,
+              status: 'running',
+              dispatchedAt: this.now(),
+              completedAt: null,
+              lastAssistantText: existingTracked?.lastAssistantText ?? null,
+              announcedTurnKey: null,
+            });
+            await this.persistTrackedTasks().catch(() => {});
+          } else {
+            finalIntent = 'clarify';
+            replyText = `Görevi güncellerken sorun oluştu: ${steered.error}`;
+          }
+        }
+      } else if (decision.intent === 'create_project' && decision.newProjectName) {
+        const creator = this.localProjectCreator ?? this.deps.createLocalProject;
+        if (!creator) {
+          finalIntent = 'clarify';
+          replyText = 'Yeni proje oluşturma servisi şu an hazır değil.';
+        } else {
+          const createRace = await raceWithWatchdog(creator({ name: decision.newProjectName }));
+          if (
+            createRace.timedOut ||
+            watchdogFired ||
+            turnAbort.signal.aborted ||
+            ch.turnSeq !== turnToken ||
+            this.disposed
+          ) {
+            return this.buildWatchdogTimeoutResult(channel, source);
+          }
+          const createdRes = createRace.value;
+          if (!createdRes.ok) {
+            finalIntent = 'clarify';
+            replyText = `${decision.newProjectName} projesini oluştururken sorun yaşadım: ${createdRes.error}`;
+          } else {
+            const targetProject = createdRes.project;
+            this.syncDaemonHotwords([...projects, targetProject]);
+            if (decision.agentPrompt?.trim()) {
+              const provider =
+                decision.provider?.trim() ||
+                input.preferredProvider?.trim() ||
+                this.settings.dispatchProvider?.trim() ||
+                (await this.deps.resolveDefaultProvider?.().catch(() => DEFAULT_PROVIDER_ID)) ||
+                DEFAULT_PROVIDER_ID;
+              const availableAgents = this.deps.listDispatchAgents?.() ?? [];
+              const rawModel =
+                decision.model?.trim() ||
+                (this.settings.dispatchProvider && this.settings.dispatchProvider !== provider
+                  ? null
+                  : this.settings.dispatchModel);
+              const { model, effort } = resolveEffectiveDispatchModel(
+                provider,
+                rawModel,
+                decision.effort?.trim() || this.settings.dispatchEffort,
+                availableAgents
+              );
+              const permissionMode =
+                decision.permissionMode ?? this.settings.dispatchPermissionMode ?? undefined;
+              const permissionDefaults = permissionMode
+                ? resolveDefaultPermissionForProvider(provider, permissionMode)
+                : undefined;
+              const dispatchRace = await raceWithWatchdog(
+                this.dispatchTaskToProject({
+                  project: targetProject,
+                  taskTitle: decision.taskTitle ?? decision.agentPrompt.slice(0, 80),
+                  agentPrompt: decision.agentPrompt,
+                  provider,
+                  model,
+                  effort,
+                  modeId: permissionDefaults?.modeId,
+                  autoApprove: permissionDefaults?.autoApprove,
+                  permissionMode,
+                  signal: turnAbort.signal,
+                })
+              );
+              if (
+                dispatchRace.timedOut ||
+                watchdogFired ||
+                turnAbort.signal.aborted ||
+                ch.turnSeq !== turnToken ||
+                this.disposed
+              ) {
+                return this.buildWatchdogTimeoutResult(channel, source);
+              }
+              const dispatched = dispatchRace.value;
+              if (dispatched.ok) {
+                dispatchedTask = {
+                  ...dispatched.task,
+                  actionKind: 'created_project',
+                };
+                if (decision.useAgentTeam) {
+                  await this.commandHub.registerAgentTeamForTask({
+                    conversationId: dispatched.task.conversationId,
+                    projectId: dispatched.task.projectId,
+                    taskId: dispatched.task.taskId,
+                    conductorProviderId: provider,
+                    conductorModel: model ?? null,
+                    presetId: decision.teamPresetId,
+                  });
+                }
+                this.upsertTrackedTask({
+                  conversationId: dispatched.task.conversationId,
+                  taskId: dispatched.task.taskId,
+                  projectId: dispatched.task.projectId,
+                  projectName: dispatched.task.projectName,
+                  taskTitle: dispatched.task.taskTitle,
+                  agentPrompt: dispatched.task.agentPrompt,
+                  provider: dispatched.task.provider,
+                  channel,
+                  heySovraConversationId: conv.id,
+                  status: 'running',
+                  dispatchedAt: this.now(),
+                  completedAt: null,
+                  lastAssistantText: null,
+                  announcedTurnKey: null,
+                });
+                await this.persistTrackedTasks().catch(() => {});
+                this.kickoffAutonomousConversation(dispatched.task.conversationId);
+              } else {
+                replyText = `${targetProject.name} projesini oluşturdum ancak ilk görevi açarken sorun yaşadım: ${dispatched.error}`;
+              }
+            } else {
+              dispatchedTask = {
+                projectId: targetProject.id,
+                projectName: targetProject.name,
+                taskId: '',
+                conversationId: '',
+                taskTitle: 'Yeni proje hazır',
+                agentPrompt: '',
+                provider: DEFAULT_PROVIDER_ID,
+                actionKind: 'created_project',
+              };
+            }
+          }
+        }
+      } else if (decision.intent === 'dispatch_project_task' && !dispatchedTask && decision.projectId) {
         const targetProject = projects.find((p) => p.id === decision.projectId);
         if (targetProject) {
           const provider =
+            decision.provider?.trim() ||
             input.preferredProvider?.trim() ||
             this.settings.dispatchProvider?.trim() ||
             (await this.deps.resolveDefaultProvider?.().catch(() => DEFAULT_PROVIDER_ID)) ||
             DEFAULT_PROVIDER_ID;
           const availableAgents = this.deps.listDispatchAgents?.() ?? [];
           const rawModel =
-            this.settings.dispatchProvider && this.settings.dispatchProvider !== provider
+            decision.model?.trim() ||
+            (this.settings.dispatchProvider && this.settings.dispatchProvider !== provider
               ? null
-              : this.settings.dispatchModel;
+              : this.settings.dispatchModel);
           const { model, effort } = resolveEffectiveDispatchModel(
             provider,
             rawModel,
-            this.settings.dispatchEffort,
+            decision.effort?.trim() || this.settings.dispatchEffort,
             availableAgents
           );
-          const permissionMode = this.settings.dispatchPermissionMode ?? undefined;
+          const permissionMode =
+            decision.permissionMode ?? this.settings.dispatchPermissionMode ?? undefined;
           const permissionDefaults = permissionMode
             ? resolveDefaultPermissionForProvider(provider, permissionMode)
             : undefined;
+          if (watchdogFired || turnAbort.signal.aborted || ch.turnSeq !== turnToken || this.disposed) {
+            return this.buildWatchdogTimeoutResult(channel, source);
+          }
           const dispatchRace = await raceWithWatchdog(
             this.dispatchTaskToProject({
               project: targetProject,
@@ -2107,14 +3955,31 @@ export class HeySovraService {
               modeId: permissionDefaults?.modeId,
               autoApprove: permissionDefaults?.autoApprove,
               permissionMode,
+              signal: turnAbort.signal,
             })
           );
-          if (dispatchRace.timedOut || watchdogFired || this.disposed) {
+          if (
+            dispatchRace.timedOut ||
+            watchdogFired ||
+            turnAbort.signal.aborted ||
+            ch.turnSeq !== turnToken ||
+            this.disposed
+          ) {
             return this.buildWatchdogTimeoutResult(channel, source);
           }
           const dispatched = dispatchRace.value;
           if (dispatched.ok) {
             dispatchedTask = dispatched.task;
+            if (decision.useAgentTeam) {
+              await this.commandHub.registerAgentTeamForTask({
+                conversationId: dispatched.task.conversationId,
+                projectId: dispatched.task.projectId,
+                taskId: dispatched.task.taskId,
+                conductorProviderId: provider,
+                conductorModel: model ?? null,
+                presetId: decision.teamPresetId,
+              });
+            }
             this.upsertTrackedTask({
               conversationId: dispatched.task.conversationId,
               taskId: dispatched.task.taskId,
@@ -2142,7 +4007,7 @@ export class HeySovraService {
 
       const sessionEnded = finalIntent === 'end_conversation';
       const wantAudio = input.includeAudio ?? this.autoSpeakFor(channel);
-      const needsInlineAudio = source === 'wake-mobile';
+      const needsInlineAudio = input.includeInlineAudio === true || source === 'wake-mobile';
       let audioBase64: string | undefined;
       let audioMimeType: string | undefined;
 
@@ -2150,7 +4015,7 @@ export class HeySovraService {
         this.setListeningState(channel, 'speaking');
         this.emitState(channel);
         const ttsRace = await raceWithWatchdog(this.synthesizeReplyAudio(replyText));
-        if (ttsRace.timedOut || watchdogFired || this.disposed) {
+        if (ttsRace.timedOut || watchdogFired || turnAbort.signal.aborted || this.disposed) {
           return this.buildWatchdogTimeoutResult(channel, source);
         }
         const synthesized = ttsRace.value;
@@ -2169,13 +4034,17 @@ export class HeySovraService {
         source,
         intent: finalIntent,
         ...(dispatchedTask ? { dispatchedTask } : {}),
+        ...(clientAction ? { clientAction } : {}),
       };
 
       conv.messages = [...conv.messages, persistedAssistantMessage].slice(-MAX_STORED_MESSAGES);
       conv.updatedAt = assistantTimestamp;
       if (sessionEnded) {
         this.startFreshConversationUnlocked(channel);
+        this.channels[channel].userResetAt = assistantTimestamp;
+        this.deps.router.resetSession?.(channel);
         this.clearListenWatchdog(channel);
+        this.releaseWakeLeaseIfOwner(channel);
       }
       ch.busy = false;
       this.setListeningState(channel, this.idleStateFor(channel));
@@ -2189,33 +4058,35 @@ export class HeySovraService {
       };
 
       const state = this.buildState(channel);
+      const turnId = persistedAssistantMessage.id;
+      const pendingConfirmation = this.safetyGate.getPending(channel);
+      const autoRelisten = Boolean(
+        this.settings.autoRelistenOnClarify !== false &&
+          isVoiceOrigin &&
+          !sessionEnded &&
+          (finalIntent === 'clarify' || Boolean(pendingConfirmation))
+      );
       this.eventHost.emit(undefined, {
         type: dispatchedTask ? 'task-dispatched' : 'reply',
         channel,
         state,
         message: liveAssistantMessage,
+        messageId: persistedAssistantMessage.id,
+        turnId,
+        ...(dispatchedTask ? { dispatchedTask } : {}),
         ...(sessionEnded ? { sessionEnded: true } : {}),
+        ...(autoRelisten ? { autoRelisten: true } : {}),
+        ...(clientAction ? { clientAction } : {}),
         ...(this.desktopOverlayActive(channel) ? { overlayActive: true } : {}),
       });
 
-      // Etkileşimli masaüstü/mobil çağrılarda metni anında teslim et; TTS arka planda `audio` olayıyla gelir.
+      // Etkileşimli masaüstü/mobil çağrılarda metni anında teslim et; TTS arka planda `audio` olayıyla (cümle cümle) gelir.
       if (wantAudio && replyText.trim() && !needsInlineAudio) {
         const messageId = persistedAssistantMessage.id;
-        void this.synthesizeReplyAudio(replyText).then((synthesized) => {
-          if (!synthesized || this.disposed) return;
-          if (channel === 'desktop') {
-            this.suppressDaemonFor(estimateSpeechDurationMs(replyText, synthesized.durationMs));
-          }
-          this.eventHost.emit(undefined, {
-            type: 'audio',
-            channel,
-            state: this.buildState(channel),
-            messageId,
-            audioBase64: synthesized.audioBase64,
-            audioMimeType: synthesized.audioMimeType,
-            ...(sessionEnded ? { sessionEnded: true } : {}),
-            ...(this.desktopOverlayActive(channel) ? { overlayActive: true } : {}),
-          });
+        void this.synthesizeAndEmitBackgroundAudio(channel, messageId, replyText, {
+          turnId,
+          sessionEnded,
+          autoRelisten,
         });
       }
 
@@ -2223,6 +4094,8 @@ export class HeySovraService {
         message: liveAssistantMessage,
         state,
         ...(sessionEnded ? { sessionEnded: true } : {}),
+        ...(autoRelisten ? { autoRelisten: true } : {}),
+        ...(clientAction ? { clientAction } : {}),
       };
     } catch (error) {
       if (watchdogFired) {
@@ -2299,9 +4172,13 @@ export class HeySovraService {
     modeId?: string;
     autoApprove?: boolean;
     permissionMode?: HeySovraDispatchPermissionMode;
+    signal?: AbortSignal;
   }): Promise<
     { ok: true; task: HeySovraDispatchedTask } | { ok: false; error: string }
   > {
+    if (input.signal?.aborted) {
+      return { ok: false, error: 'Yanıt süresi aşıldı.' };
+    }
     const taskId = randomUUID();
     const conversationId = randomUUID();
 
@@ -2327,17 +4204,29 @@ export class HeySovraService {
     });
 
     const attempts: CreateTaskParams['workspaceConfig'][] = [];
-    const baseBranch = input.project.baseRef?.trim().replace(/^refs\/heads\//, '').replace(/^origin\//, '');
-    if (baseBranch) {
+    const normalizedRef = normalizeBaseRefToGitBranchRef(input.project.baseRef);
+    if (normalizedRef) {
       attempts.push({
         version: '2',
         git: {
           kind: 'create-branch',
           branchName: buildWorktreeBranchName(input.taskTitle),
-          fromBranch: { type: 'local', branch: baseBranch },
+          fromBranch: normalizedRef,
         },
         workspace: { kind: 'new-worktree' },
       });
+      // Uzak takip dalı mevcut değilse yerel aynı isimli dalı yedek dene.
+      if (normalizedRef.type === 'remote') {
+        attempts.push({
+          version: '2',
+          git: {
+            kind: 'create-branch',
+            branchName: buildWorktreeBranchName(input.taskTitle),
+            fromBranch: { type: 'local', branch: normalizedRef.branch },
+          },
+          workspace: { kind: 'new-worktree' },
+        });
+      }
     }
     if (input.project.repositoryWorkspaceId) {
       attempts.push({
@@ -2363,7 +4252,13 @@ export class HeySovraService {
 
     let lastError = 'Görev oluşturulamadı.';
     for (const workspaceConfig of attempts) {
+      if (input.signal?.aborted) {
+        return { ok: false, error: 'Yanıt süresi aşıldı.' };
+      }
       const result = await this.deps.taskService.createTask(makeParams(workspaceConfig));
+      if (input.signal?.aborted) {
+        return { ok: false, error: 'Yanıt süresi aşıldı.' };
+      }
       if (result.success) {
         return {
           ok: true,
@@ -2394,31 +4289,65 @@ export class HeySovraService {
     channel: HeySovraChannel,
     pcm16Base64: string,
     sampleRate: number,
-    hotwords: readonly string[]
+    hotwords: readonly string[],
+    customWords: readonly string[] = [],
+    signal?: AbortSignal
   ): Promise<string> {
     const chunks = splitPcm16Base64Chunks(pcm16Base64);
     if (chunks.length === 0) return '';
 
+    const normalizeTranscript = (raw: string): string =>
+      applyCustomWords(applyTechPhoneticFixes(raw), customWords).trim();
+
+    const extractVoiceError = (error: VoiceError, fallback: string): string =>
+      'message' in error && typeof error.message === 'string' && error.message.trim()
+        ? error.message.trim()
+        : fallback;
+
     const stt = this.deps.voice.streamingStt;
     if (stt) {
-      const started = await stt.startSession({ hotwords });
+      const started = await stt.startSession({ hotwords, ...(signal ? { signal } : {}) });
       if (!started.success) {
-        this.channels[channel].lastError =
-          'message' in started.error ? started.error.message : 'Ses tanıma başlatılamadı.';
+        this.channels[channel].lastError = extractVoiceError(
+          started.error,
+          'Ses tanıma başlatılamadı.'
+        );
         return '';
       }
       const sessionId = started.data.sessionId;
       try {
         for (const chunk of chunks) {
-          const pushed = await stt.pushChunk({ sessionId, pcm16Base64: chunk, sampleRate });
+          if (signal?.aborted) {
+            await stt.cancelSession(sessionId).catch(() => {});
+            return '';
+          }
+          const pushed = await stt.pushChunk({
+            sessionId,
+            pcm16Base64: chunk,
+            sampleRate,
+            ...(signal ? { signal } : {}),
+          });
           if (!pushed.success) {
+            this.channels[channel].lastError = extractVoiceError(
+              pushed.error,
+              'Ses parçası çözümlenemedi.'
+            );
             await stt.cancelSession(sessionId).catch(() => {});
             return '';
           }
         }
-        const finished = await stt.finishSession(sessionId);
-        return finished.success ? finished.data.text.trim() : '';
-      } catch {
+        const finished = await stt.finishSession(sessionId, signal);
+        if (!finished.success) {
+          this.channels[channel].lastError = extractVoiceError(
+            finished.error,
+            'Ses tanıma tamamlanamadı.'
+          );
+          return '';
+        }
+        return normalizeTranscript(finished.data.text);
+      } catch (error) {
+        this.channels[channel].lastError =
+          error instanceof Error ? error.message : 'Ses tanıma sırasında hata oluştu.';
         await stt.cancelSession(sessionId).catch(() => {});
         return '';
       }
@@ -2431,23 +4360,46 @@ export class HeySovraService {
       this.deps.voice.finishDictationStream
     ) {
       const started = await this.deps.voice.startDictationStream({ language: 'tr' });
-      if (!started.success) return '';
+      if (!started.success) {
+        this.channels[channel].lastError = extractVoiceError(
+          started.error,
+          'Ses tanıma başlatılamadı.'
+        );
+        return '';
+      }
       const sessionId = started.data.sessionId;
       try {
         for (const chunk of chunks) {
+          if (signal?.aborted) {
+            await this.deps.voice.cancelDictationStream?.(sessionId).catch(() => {});
+            return '';
+          }
           const pushed = await this.deps.voice.pushDictationChunk({
             sessionId,
             pcm16Base64: chunk,
             sampleRate,
           });
           if (!pushed.success) {
+            this.channels[channel].lastError = extractVoiceError(
+              pushed.error,
+              'Ses parçası çözümlenemedi.'
+            );
             await this.deps.voice.cancelDictationStream?.(sessionId).catch(() => {});
             return '';
           }
         }
         const finished = await this.deps.voice.finishDictationStream(sessionId);
-        return finished.success ? finished.data.text.trim() : '';
-      } catch {
+        if (!finished.success) {
+          this.channels[channel].lastError = extractVoiceError(
+            finished.error,
+            'Ses tanıma tamamlanamadı.'
+          );
+          return '';
+        }
+        return normalizeTranscript(finished.data.text);
+      } catch (error) {
+        this.channels[channel].lastError =
+          error instanceof Error ? error.message : 'Ses tanıma sırasında hata oluştu.';
         await this.deps.voice.cancelDictationStream?.(sessionId).catch(() => {});
         return '';
       }

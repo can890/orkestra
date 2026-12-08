@@ -22,7 +22,7 @@
 .hey-sovra-overlay-card {
   position: relative;
   width: min(528px, 100%);
-  max-height: 382px;
+  max-height: min(460px, calc(100vh - 22px));
   display: flex;
   flex-direction: column;
   border-radius: 24px;
@@ -37,6 +37,7 @@
   backdrop-filter: blur(28px) saturate(145%);
   -webkit-backdrop-filter: blur(28px) saturate(145%);
   color: #f1f5f9;
+  outline: none;
   overflow: hidden;
   pointer-events: auto;
   opacity: 0;
@@ -125,11 +126,33 @@
   min-width: 0;
 }
 
+.hey-sovra-overlay-title-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
 .hey-sovra-overlay-title {
   font-size: 13px;
   font-weight: 600;
   letter-spacing: -0.01em;
   color: rgba(248, 250, 252, 0.96);
+}
+
+.hey-sovra-overlay-host-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(255, 255, 255, 0.11);
+  color: rgba(203, 213, 225, 0.82);
+  font-size: 10px;
+  font-weight: 500;
+  line-height: 1.5;
+  letter-spacing: 0.01em;
+  flex-shrink: 0;
 }
 
 .hey-sovra-overlay-status {
@@ -248,10 +271,48 @@
 
 .hey-sovra-overlay-bars span {
   display: block;
-  width: 3px;
+  width: 2.5px;
   border-radius: 999px;
-  background: linear-gradient(180deg, #7dd3fc 0%, #34d399 100%);
-  transition: height 90ms ease;
+  background: rgba(226, 232, 240, 0.88);
+  transition: height 80ms ease;
+}
+
+.hey-sovra-overlay-live-voice {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  margin: 0 12px 6px;
+  padding: 6px 11px;
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.045);
+  border: 1px solid rgba(255, 255, 255, 0.11);
+  color: rgba(226, 232, 240, 0.92);
+  font-size: 12px;
+  line-height: 1.35;
+}
+
+.hey-sovra-overlay-interim-text {
+  min-width: 0;
+  flex: 1 1 auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: rgba(241, 245, 249, 0.92);
+}
+
+.hey-sovra-overlay-interim-placeholder {
+  color: rgba(148, 163, 184, 0.85);
+}
+
+.hey-sovra-overlay-barge-in-hint {
+  margin-left: 6px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.06);
+  color: rgba(226, 232, 240, 0.84);
+  font-size: 10px;
+  font-weight: 500;
 }
 
 .hey-sovra-overlay-row {
@@ -437,6 +498,18 @@
   box-shadow: 0 0 14px rgba(52, 211, 153, 0.42);
 }
 
+.hey-sovra-overlay-mic-btn[data-barge-in='true'] {
+  background: rgba(241, 245, 249, 0.14);
+  border-color: rgba(241, 245, 249, 0.36);
+  color: #f8fafc;
+  box-shadow: 0 0 0 2px rgba(241, 245, 249, 0.1);
+}
+
+.hey-sovra-overlay-mic-btn[data-barge-in='true']:hover {
+  background: rgba(241, 245, 249, 0.24);
+  border-color: rgba(248, 250, 252, 0.55);
+}
+
 .hey-sovra-overlay-send-btn {
   appearance: none;
   width: 32px;
@@ -460,4 +533,272 @@
 
 .hey-sovra-overlay-send-btn:not(:disabled):hover {
   transform: translateY(-1px);
+}
+
+.hey-sovra-overlay-action-tray {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 0 12px 8px;
+  max-height: 160px;
+  overflow-y: auto;
+}
+
+.hey-sovra-overlay-action-tray::-webkit-scrollbar {
+  width: 4px;
+}
+
+.hey-sovra-overlay-action-tray::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.22);
+  border-radius: 999px;
+}
+
+.hey-sovra-overlay-confirm-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 9px 11px;
+  border-radius: 14px;
+  background: rgba(255, 255, 255, 0.048);
+  border: 1px solid rgba(255, 255, 255, 0.13);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
+}
+
+.hey-sovra-overlay-confirm-body {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.hey-sovra-overlay-confirm-kicker {
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+  color: rgba(148, 163, 184, 0.85);
+}
+
+.hey-sovra-overlay-confirm-summary {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.42;
+  color: rgba(241, 245, 249, 0.94);
+  word-break: break-word;
+}
+
+.hey-sovra-overlay-confirm-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+.hey-sovra-overlay-permissions {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.hey-sovra-overlay-permission-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: 13px;
+  background: rgba(255, 255, 255, 0.042);
+  border: 1px solid rgba(255, 255, 255, 0.11);
+}
+
+.hey-sovra-overlay-permission-meta {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.hey-sovra-overlay-permission-heading {
+  font-size: 11.5px;
+  line-height: 1.35;
+  color: rgba(241, 245, 249, 0.92);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.hey-sovra-overlay-permission-project {
+  font-weight: 600;
+  color: #f8fafc;
+}
+
+.hey-sovra-overlay-permission-sep {
+  color: rgba(148, 163, 184, 0.65);
+}
+
+.hey-sovra-overlay-permission-detail {
+  font-size: 10.5px;
+  line-height: 1.3;
+  color: rgba(148, 163, 184, 0.82);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.hey-sovra-overlay-permission-actions {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+.hey-sovra-overlay-btn-primary {
+  appearance: none;
+  border: 1px solid rgba(248, 250, 252, 0.25);
+  background: rgba(241, 245, 249, 0.92);
+  color: #0f172a;
+  border-radius: 9px;
+  padding: 4px 10px;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  transition:
+    background 140ms ease,
+    opacity 140ms ease;
+}
+
+.hey-sovra-overlay-btn-primary:hover:not(:disabled) {
+  background: #ffffff;
+}
+
+.hey-sovra-overlay-btn-primary:disabled {
+  opacity: 0.42;
+  cursor: default;
+}
+
+.hey-sovra-overlay-btn-ghost {
+  appearance: none;
+  border: 1px solid rgba(255, 255, 255, 0.13);
+  background: rgba(255, 255, 255, 0.055);
+  color: rgba(226, 232, 240, 0.86);
+  border-radius: 9px;
+  padding: 4px 9px;
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+  transition:
+    background 140ms ease,
+    color 140ms ease,
+    opacity 140ms ease;
+}
+
+.hey-sovra-overlay-btn-ghost:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.11);
+  color: #ffffff;
+}
+
+.hey-sovra-overlay-btn-ghost:disabled {
+  opacity: 0.42;
+  cursor: default;
+}
+
+.hey-sovra-overlay-attachments {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 0 12px 6px;
+}
+
+.hey-sovra-overlay-attachment-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 240px;
+  padding: 3px 6px 3px 8px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.065);
+  border: 1px solid rgba(255, 255, 255, 0.13);
+  color: rgba(226, 232, 240, 0.92);
+  font-size: 11px;
+  line-height: 1.3;
+}
+
+.hey-sovra-overlay-attachment-label {
+  font-weight: 500;
+  flex-shrink: 0;
+}
+
+.hey-sovra-overlay-attachment-preview {
+  color: rgba(148, 163, 184, 0.88);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.hey-sovra-overlay-attachment-remove {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  border: none;
+  border-radius: 999px;
+  background: transparent;
+  color: rgba(148, 163, 184, 0.85);
+  cursor: pointer;
+  flex-shrink: 0;
+  transition:
+    background 130ms ease,
+    color 130ms ease;
+}
+
+.hey-sovra-overlay-attachment-remove:hover {
+  background: rgba(255, 255, 255, 0.12);
+  color: #ffffff;
+}
+
+.hey-sovra-overlay-context-btns {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+  padding-bottom: 2px;
+}
+
+.hey-sovra-overlay-context-btn {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border-radius: 999px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: rgba(148, 163, 184, 0.86);
+  cursor: pointer;
+  transition:
+    background 140ms ease,
+    border-color 140ms ease,
+    color 140ms ease,
+    opacity 140ms ease;
+}
+
+.hey-sovra-overlay-context-btn:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.08);
+  color: #f8fafc;
+}
+
+.hey-sovra-overlay-context-btn[data-active='true'] {
+  background: rgba(255, 255, 255, 0.1);
+  border-color: rgba(255, 255, 255, 0.16);
+  color: #f8fafc;
+}
+
+.hey-sovra-overlay-context-btn:disabled {
+  opacity: 0.36;
+  cursor: default;
 }

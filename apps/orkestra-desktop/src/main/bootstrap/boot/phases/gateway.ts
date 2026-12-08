@@ -95,8 +95,10 @@ export function installGateway(
   appScope.add(() => controllers.outsideAgents.dispose());
   runInBackground('outside-agents', () => controllers.outsideAgents.start(controllers.controllers));
 
-  // Hey Sovra yerel uyandırma HTTP köprüsü (yalnızca 127.0.0.1 + 32-bayt gizli jeton).
-  runInBackground('hey-sovra-bridge', () => services.macWakeDaemon.startBridge());
+  // Hey Sovra yerel uyandırma HTTP köprüsü (yalnızca macOS 127.0.0.1 + 32-bayt gizli jeton).
+  if (process.platform === 'darwin') {
+    runInBackground('hey-sovra-bridge', () => services.macWakeDaemon.startBridge());
+  }
 
   runInBackground('account-session', async () => {
     const result = await services.account.initialize();

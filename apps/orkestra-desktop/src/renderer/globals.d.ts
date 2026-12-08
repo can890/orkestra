@@ -9,6 +9,7 @@ declare global {
       heySovraOverlay?: {
         hide: () => void;
         focus: () => void;
+        setIgnoreMouseEvents: (ignore: boolean) => void;
         openMainWindow: () => void;
         openTask: (task: { projectId: string; taskId: string; conversationId: string }) => void;
         onVisibilityChange: (callback: (visible: boolean) => void) => () => void;

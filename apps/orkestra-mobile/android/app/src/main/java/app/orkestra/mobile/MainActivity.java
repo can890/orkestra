@@ -53,6 +53,7 @@ import app.orkestra.mobile.heysovra.HeySovraBridge;
 import app.orkestra.mobile.heysovra.HeySovraWakeService;
 import app.orkestra.mobile.mediaproxy.MediaProxyHost;
 import app.orkestra.mobile.phonecontrol.PhoneControlBridge;
+import app.orkestra.mobile.wearsync.SovraWearCompanion;
 import app.orkestra.mobile.widgets.SovraWidgetStore;
 import com.getcapacitor.Bridge;
 import com.getcapacitor.BridgeActivity;
@@ -64,6 +65,7 @@ import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Locale;
 import java.util.Map;
@@ -118,6 +120,50 @@ public class MainActivity extends BridgeActivity {
     /** WebView `getUserMedia({ audio: true })` izin isteği beklerken tutulur. */
     private volatile PermissionRequest pendingWebAudioPermissionRequest = null;
 
+    private static final class PendingPermissionRequest {
+        final String[] permissions;
+        final int requestCode;
+
+        PendingPermissionRequest(String[] permissions, int requestCode) {
+            this.permissions = permissions;
+            this.requestCode = requestCode;
+        }
+    }
+
+    private final ArrayDeque<PendingPermissionRequest> permissionQueue = new ArrayDeque<>();
+    private boolean permissionDialogInFlight = false;
+
+    /**
+     * İlk açılışta `POST_NOTIFICATIONS` ile `RECORD_AUDIO` izin diyaloglarının çakışıp
+     * boş `grantResults` dönmesini önlemek için tüm çalışma zamanı izinlerini sıraya alır.
+     */
+    public void enqueuePermissionRequest(String[] permissions, int requestCode) {
+        if (permissions == null || permissions.length == 0) return;
+        runOnUiThread(() -> {
+            if (isFinishing() || isDestroyed()) return;
+            if (!permissionDialogInFlight) {
+                permissionDialogInFlight = true;
+                ActivityCompat.requestPermissions(MainActivity.this, permissions, requestCode);
+                return;
+            }
+            for (PendingPermissionRequest queued : permissionQueue) {
+                if (queued.requestCode == requestCode) return;
+            }
+            permissionQueue.addLast(new PendingPermissionRequest(permissions, requestCode));
+        });
+    }
+
+    private void drainNextPermissionRequest() {
+        runOnUiThread(() -> {
+            if (isFinishing() || isDestroyed() || permissionDialogInFlight) return;
+            PendingPermissionRequest next = permissionQueue.pollFirst();
+            if (next != null) {
+                permissionDialogInFlight = true;
+                ActivityCompat.requestPermissions(MainActivity.this, next.permissions, next.requestCode);
+            }
+        });
+    }
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
@@ -150,6 +196,7 @@ public class MainActivity extends BridgeActivity {
         heySovraBridge = new HeySovraBridge(this, () -> getBridge() != null ? getBridge().getWebView() : null);
         heySovraBridge.handleIntent(getIntent());
         HeySovraWakeService.ensureStartedIfEnabled(this);
+        SovraWearCompanion.pushHostsToWatchAsync(this);
         if (bridge != null && webView != null) {
             webView.addJavascriptInterface(new NativeBridge(), "SovraNative");
             webView.addJavascriptInterface(heySovraBridge, "SovraHeySovra");
@@ -195,11 +242,10 @@ public class MainActivity extends BridgeActivity {
                             }
                         });
                     }
-                    runOnUiThread(() -> ActivityCompat.requestPermissions(
-                        MainActivity.this,
+                    enqueuePermissionRequest(
                         new String[]{Manifest.permission.RECORD_AUDIO},
                         REQUEST_WEBVIEW_AUDIO_PERMISSION
-                    ));
+                    );
                 }
             });
             // Android WebView renderer süreci bellek baskısı (LMKD) veya GPU sıfırlamasıyla
@@ -317,6 +363,7 @@ public class MainActivity extends BridgeActivity {
             }
             speechRecognizer = null;
             dictationActive = false;
+            HeySovraWakeService.setDictationActive(false);
         }
         if (tts != null) {
             try {
@@ -327,6 +374,7 @@ public class MainActivity extends BridgeActivity {
             tts = null;
             ttsReady = false;
             ttsInitializing = false;
+            HeySovraWakeService.clearMicSuppression();
         }
         if (heySovraBridge != null) {
             heySovraBridge.destroy();
@@ -367,39 +415,44 @@ public class MainActivity extends BridgeActivity {
             @NonNull String[] permissions,
             @NonNull int[] grantResults
     ) {
-        if (heySovraBridge != null
-                && heySovraBridge.onRequestPermissionsResult(requestCode, permissions, grantResults)) {
-            return;
-        }
-        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
-        if (requestCode == REQUEST_WEBVIEW_AUDIO_PERMISSION) {
-            PermissionRequest pending = pendingWebAudioPermissionRequest;
-            pendingWebAudioPermissionRequest = null;
-            boolean granted = grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED;
-            if (pending != null) {
-                runOnUiThread(() -> {
-                    try {
-                        if (granted) {
-                            pending.grant(new String[]{PermissionRequest.RESOURCE_AUDIO_CAPTURE});
-                        } else {
-                            pending.deny();
+        permissionDialogInFlight = false;
+        try {
+            if (heySovraBridge != null
+                    && heySovraBridge.onRequestPermissionsResult(requestCode, permissions, grantResults)) {
+                return;
+            }
+            super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+            if (requestCode == REQUEST_WEBVIEW_AUDIO_PERMISSION) {
+                PermissionRequest pending = pendingWebAudioPermissionRequest;
+                pendingWebAudioPermissionRequest = null;
+                boolean granted = grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED;
+                if (pending != null) {
+                    runOnUiThread(() -> {
+                        try {
+                            if (granted) {
+                                pending.grant(new String[]{PermissionRequest.RESOURCE_AUDIO_CAPTURE});
+                            } else {
+                                pending.deny();
+                            }
+                        } catch (Throwable ignored) {
                         }
-                    } catch (Throwable ignored) {
-                    }
-                });
+                    });
+                }
+                return;
             }
-            return;
-        }
-        if (requestCode == REQUEST_RECORD_AUDIO) {
-            String lang = pendingDictationLang != null ? pendingDictationLang : "tr-TR";
-            pendingDictationLang = null;
-            boolean granted = grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED;
-            if (granted) {
-                runOnUiThread(() -> beginSpeechListening(lang));
-            } else {
-                emitNativeSttError("Mikrofon izni verilmedi.");
-                emitNativeSttEvent("end", null, null);
+            if (requestCode == REQUEST_RECORD_AUDIO) {
+                String lang = pendingDictationLang != null ? pendingDictationLang : "tr-TR";
+                pendingDictationLang = null;
+                boolean granted = grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED;
+                if (granted) {
+                    runOnUiThread(() -> beginSpeechListening(lang));
+                } else {
+                    emitNativeSttError("Mikrofon izni verilmedi.");
+                    emitNativeSttEvent("end", null, null);
+                }
             }
+        } finally {
+            drainNextPermissionRequest();
         }
     }
 
@@ -481,27 +534,32 @@ public class MainActivity extends BridgeActivity {
                     tts.setOnUtteranceProgressListener(new UtteranceProgressListener() {
                         @Override
                         public void onStart(String utteranceId) {
+                            HeySovraWakeService.suppressMicFor(65_000L);
                             emitNativeTtsEvent("start", utteranceId, null);
                         }
 
                         @Override
                         public void onDone(String utteranceId) {
+                            HeySovraWakeService.clearMicSuppression();
                             emitNativeTtsEvent("done", utteranceId, null);
                         }
 
                         @Override
                         @SuppressWarnings("deprecation")
                         public void onError(String utteranceId) {
+                            HeySovraWakeService.clearMicSuppression();
                             emitNativeTtsEvent("error", utteranceId, "Seslendirme başarısız oldu.");
                         }
 
                         @Override
                         public void onError(String utteranceId, int errorCode) {
+                            HeySovraWakeService.clearMicSuppression();
                             emitNativeTtsEvent("error", utteranceId, "Seslendirme hatası (" + errorCode + ").");
                         }
 
                         @Override
                         public void onStop(String utteranceId, boolean interrupted) {
+                            HeySovraWakeService.clearMicSuppression();
                             emitNativeTtsEvent("done", utteranceId, null);
                         }
                     });
@@ -532,19 +590,23 @@ public class MainActivity extends BridgeActivity {
             float clampedRate = Math.max(0.7f, Math.min(2.2f, Float.isNaN(rate) ? 1.0f : rate));
             tts.setSpeechRate(clampedRate);
             tts.stop();
+            HeySovraWakeService.suppressMicFor(65_000L);
             Bundle params = new Bundle();
             params.putString(TextToSpeech.Engine.KEY_PARAM_UTTERANCE_ID, safeId);
             int res = tts.speak(text != null ? text : "", TextToSpeech.QUEUE_FLUSH, params, safeId);
             if (res == TextToSpeech.ERROR) {
+                HeySovraWakeService.clearMicSuppression();
                 emitNativeTtsEvent("error", safeId, "Seslendirme başlatılamadı.");
             }
         } catch (Throwable err) {
+            HeySovraWakeService.clearMicSuppression();
             Log.w(TAG, "TextToSpeech speak failed", err);
             emitNativeTtsEvent("error", safeId, "Seslendirme sırasında hata oluştu.");
         }
     }
 
     private void stopNativeTtsInternal() {
+        HeySovraWakeService.clearMicSuppression();
         if (tts == null) return;
         try {
             tts.stop();
@@ -588,8 +650,7 @@ public class MainActivity extends BridgeActivity {
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
                 != PackageManager.PERMISSION_GRANTED) {
             pendingDictationLang = safeLang;
-            ActivityCompat.requestPermissions(
-                this,
+            enqueuePermissionRequest(
                 new String[]{Manifest.permission.RECORD_AUDIO},
                 REQUEST_RECORD_AUDIO
             );
@@ -629,6 +690,7 @@ public class MainActivity extends BridgeActivity {
                     @Override
                     public void onError(int error) {
                         dictationActive = false;
+                        HeySovraWakeService.setDictationActive(false);
                         emitNativeSttError(describeSpeechError(error));
                         emitNativeSttEvent("end", null, null);
                     }
@@ -636,6 +698,7 @@ public class MainActivity extends BridgeActivity {
                     @Override
                     public void onResults(Bundle results) {
                         dictationActive = false;
+                        HeySovraWakeService.setDictationActive(false);
                         String best = "";
                         if (results != null) {
                             ArrayList<String> matches = results.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION);
@@ -680,9 +743,11 @@ public class MainActivity extends BridgeActivity {
             intent.putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, false);
             intent.putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1);
             dictationActive = true;
+            HeySovraWakeService.setDictationActive(true);
             speechRecognizer.startListening(intent);
         } catch (Throwable err) {
             dictationActive = false;
+            HeySovraWakeService.setDictationActive(false);
             Log.w(TAG, "SpeechRecognizer start failed", err);
             emitNativeSttError("Ses tanıma başlatılamadı.");
             emitNativeSttEvent("end", null, null);
@@ -690,6 +755,7 @@ public class MainActivity extends BridgeActivity {
     }
 
     private void stopDictationInternal() {
+        HeySovraWakeService.setDictationActive(false);
         if (speechRecognizer == null) return;
         try {
             speechRecognizer.stopListening();
@@ -727,8 +793,7 @@ public class MainActivity extends BridgeActivity {
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
                 != PackageManager.PERMISSION_GRANTED) {
             notificationPermissionAsked = true;
-            ActivityCompat.requestPermissions(
-                this,
+            enqueuePermissionRequest(
                 new String[]{Manifest.permission.POST_NOTIFICATIONS},
                 REQ_POST_NOTIFICATIONS
             );
@@ -1036,6 +1101,11 @@ public class MainActivity extends BridgeActivity {
             runOnUiThread(MainActivity.this::stopNativeTtsInternal);
         }
 
+        @JavascriptInterface
+        public void suppressWakeMicFor(long durationMs) {
+            HeySovraWakeService.suppressMicFor(durationMs);
+        }
+
         /** Arka plan ajan bildirimleri: tercihler + (isteğe bağlı) bilgisayar listesi; durum JSON'u döner. */
         @JavascriptInterface
         public String agentNotifyConfigure(String json) {
@@ -1063,8 +1133,7 @@ public class MainActivity extends BridgeActivity {
                     return;
                 }
                 notificationPermissionAsked = true;
-                ActivityCompat.requestPermissions(
-                    MainActivity.this,
+                enqueuePermissionRequest(
                     new String[]{Manifest.permission.POST_NOTIFICATIONS},
                     REQ_POST_NOTIFICATIONS
                 );

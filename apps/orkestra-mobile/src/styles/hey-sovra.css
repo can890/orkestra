@@ -292,6 +292,26 @@
   border-color: rgba(37, 99, 235, 0.22);
 }
 
+.hey-sovra-host-badge {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(52, 211, 153, 0.14);
+  color: #a7f3d0;
+  border: 1px solid rgba(52, 211, 153, 0.28);
+  white-space: nowrap;
+  max-width: 110px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+[data-theme='light'] .hey-sovra-host-badge {
+  background: rgba(5, 150, 105, 0.1);
+  color: #047857;
+  border-color: rgba(5, 150, 105, 0.24);
+}
+
 .hey-sovra-header-actions {
   display: flex;
   align-items: center;
@@ -812,6 +832,172 @@
   font-size: 12.5px;
 }
 
+.hey-sovra-notice {
+  margin: 0 14px 8px;
+  padding: 8px 12px;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  color: var(--sv-text-2, #d4d8e0);
+  font-size: 12.5px;
+}
+
+[data-theme='light'] .hey-sovra-notice {
+  background: rgba(15, 23, 42, 0.05);
+  border-color: rgba(15, 23, 42, 0.14);
+  color: #1e293b;
+}
+
+/* ── Satır İçi Güvenlik Onayı & Ajan İzin Kartları (Monokrom) ────────────── */
+
+.hey-sovra-approvals {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 0 14px 8px;
+  flex-shrink: 0;
+}
+
+.hey-sovra-approval-card {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 10px 12px;
+  border-radius: 14px;
+  background: var(--sv-surface-2, #1b1e25);
+  border: 1px solid rgba(255, 255, 255, 0.18);
+}
+
+[data-theme='light'] .hey-sovra-approval-card {
+  background: #f8fafc;
+  border-color: rgba(15, 23, 42, 0.18);
+}
+
+.hey-sovra-approval-badge {
+  font-size: 10.5px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--sv-muted, #9aa3b2);
+}
+
+.hey-sovra-approval-summary {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.4;
+  color: var(--sv-text, #f2f3f5);
+}
+
+.hey-sovra-approval-detail {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.38;
+  color: var(--sv-muted, #9aa3b2);
+}
+
+.hey-sovra-approval-actions {
+  display: flex;
+  gap: 8px;
+  margin-top: 4px;
+}
+
+.hey-sovra-approval-btn {
+  flex: 1 1 0;
+  height: 34px;
+  padding: 0 12px;
+  border-radius: 10px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: var(--sv-surface-3, #252932);
+  color: var(--sv-text-2, #d4d8e0);
+  font-size: 12.5px;
+  font-weight: 650;
+  cursor: pointer;
+}
+
+.hey-sovra-approval-btn.is-primary {
+  background: #f1f5f9;
+  border-color: #f1f5f9;
+  color: #0b111d;
+}
+
+[data-theme='light'] .hey-sovra-approval-btn {
+  background: #e2e8f0;
+  border-color: rgba(15, 23, 42, 0.16);
+  color: #1e293b;
+}
+
+[data-theme='light'] .hey-sovra-approval-btn.is-primary {
+  background: #0f172a;
+  border-color: #0f172a;
+  color: #ffffff;
+}
+
+.hey-sovra-approval-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+/* ── Bağlam Çubuğu (Fotoğraf / Ekran / Pano) ──────────────────────────────── */
+
+.hey-sovra-context-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 8px 12px 2px;
+  border-top: 1px solid var(--sv-line, rgba(255, 255, 255, 0.08));
+  background: var(--sv-surface, #15171a);
+  flex-shrink: 0;
+}
+
+.hey-sovra-file-input {
+  display: none;
+}
+
+.hey-sovra-context-btn {
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.15);
+  background: var(--sv-surface-2, #1d2027);
+  color: var(--sv-text-2, #d4d8e0);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.hey-sovra-context-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.hey-sovra-attachment-chip {
+  height: 26px;
+  padding: 0 9px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.28);
+  background: rgba(255, 255, 255, 0.12);
+  color: var(--sv-text, #f8fafc);
+  font-size: 11px;
+  font-weight: 650;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+[data-theme='light'] .hey-sovra-context-btn {
+  background: #f1f5f9;
+  border-color: rgba(15, 23, 42, 0.16);
+  color: #1e293b;
+}
+
+[data-theme='light'] .hey-sovra-attachment-chip {
+  background: rgba(15, 23, 42, 0.09);
+  border-color: rgba(15, 23, 42, 0.24);
+  color: #0f172a;
+}
+
 .hey-sovra-status-chip {
   align-self: flex-start;
   padding: 6px 12px;
@@ -857,6 +1043,7 @@
 }
 
 .hey-sovra-mic-btn {
+  position: relative;
   width: 46px;
   height: 46px;
   flex-shrink: 0;
@@ -876,11 +1063,33 @@
   transition: transform 140ms ease, box-shadow 180ms ease;
 }
 
+.hey-sovra-mic-btn.is-speaking {
+  border-color: rgba(226, 232, 240, 0.42);
+  background: rgba(51, 65, 85, 0.92);
+  color: #f8fafc;
+}
+
 .hey-sovra-mic-btn.is-recording {
   background: rgba(242, 100, 100, 0.24);
   border-color: rgba(242, 100, 100, 0.72);
   color: #fecaca;
-  box-shadow: 0 0 0 5px rgba(242, 100, 100, 0.18);
+  box-shadow: 0 0 0 4px rgba(226, 232, 240, 0.14);
+}
+
+.hey-sovra-mic-pulse-ring {
+  position: absolute;
+  inset: -4px;
+  border-radius: 999px;
+  pointer-events: none;
+  border: 1.5px solid rgba(226, 232, 240, calc(0.24 + var(--mic-level, 0) * 0.56));
+  background: rgba(226, 232, 240, calc(0.05 + var(--mic-level, 0) * 0.14));
+  transform: scale(calc(1 + var(--mic-level, 0) * 0.32));
+  transition: transform 70ms linear, border-color 70ms linear, background-color 70ms linear;
+}
+
+[data-theme='light'] .hey-sovra-mic-pulse-ring {
+  border-color: rgba(15, 23, 42, calc(0.2 + var(--mic-level, 0) * 0.48));
+  background: rgba(15, 23, 42, calc(0.04 + var(--mic-level, 0) * 0.1));
 }
 
 .hey-sovra-send-btn {

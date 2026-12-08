@@ -7,6 +7,7 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.media.AudioRecord;
+import android.media.audiofx.AcousticEchoCanceler;
 import android.net.Uri;
 import android.os.Build;
 import android.os.PowerManager;
@@ -16,10 +17,16 @@ import android.webkit.JavascriptInterface;
 import android.webkit.WebView;
 import androidx.core.app.ActivityCompat;
 import androidx.core.content.ContextCompat;
+import app.orkestra.mobile.MainActivity;
 import app.orkestra.mobile.agentnotify.AgentNotifyStore;
 import app.orkestra.mobile.agentnotify.HostConfig;
+import app.orkestra.mobile.phonecontrol.PhoneControlAccessibilityService;
+import app.orkestra.mobile.wearsync.SovraWearCompanion;
 import java.lang.ref.WeakReference;
+import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import org.json.JSONArray;
@@ -56,6 +63,11 @@ public final class HeySovraBridge {
     private volatile boolean inAppUsingService = false;
     private final AtomicReference<String> pendingOpenJson = new AtomicReference<>(null);
     private final AtomicLong nextOpenToken = new AtomicLong(1);
+    private final ExecutorService contextExecutor = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "heysovra-bridge-ctx");
+        t.setDaemon(true);
+        return t;
+    });
 
     public HeySovraBridge(Activity activity, WebViewProvider webViewProvider) {
         this.activity = activity;
@@ -74,6 +86,7 @@ public final class HeySovraBridge {
             fallbackSpeaker.release();
             fallbackSpeaker = null;
         }
+        contextExecutor.shutdownNow();
     }
 
     /** Bildirimden gelen `ACTION_OPEN_HEY_SOVRA` intent'ini işler. */
@@ -166,10 +179,7 @@ public final class HeySovraBridge {
         }
         if (!hasMicPermission(activity)) {
             pendingEnableAfterPermission = true;
-            activity.runOnUiThread(() -> ActivityCompat.requestPermissions(
-                    activity,
-                    new String[]{Manifest.permission.RECORD_AUDIO},
-                    REQ_RECORD_AUDIO));
+            requestRecordAudioPermission();
             emitStatusUpdate();
             return getStatusJson();
         }
@@ -192,11 +202,116 @@ public final class HeySovraBridge {
     }
 
     @JavascriptInterface
+    public String setHeadsetTriggerEnabled(boolean enabled) {
+        prefs.setHeadsetTriggerEnabled(enabled);
+        HeySovraWakeService.refreshHeadsetTrigger(activity);
+        emitStatusUpdate();
+        return getStatusJson();
+    }
+
+    @JavascriptInterface
+    public String setLocalWakeOnlyEnabled(boolean enabled) {
+        prefs.setLocalWakeOnlyEnabled(enabled);
+        emitStatusUpdate();
+        return getStatusJson();
+    }
+
+    /** Masaüstü/Huawei yönlendiricisinin `clientAction` komutunu yerel Android cihazda yürütür. */
+    @JavascriptInterface
+    public String executeClientAction(String actionJson) {
+        try {
+            if (actionJson == null || actionJson.trim().isEmpty()) {
+                return HeySovraPhoneActions.ActionResult.fail("", "Boş telefon eylemi.").toJson().toString();
+            }
+            JSONObject obj = new JSONObject(actionJson);
+            HeySovraPhoneActions.ClientAction action = HeySovraPhoneActions.ClientAction.fromJson(obj);
+            if (action == null) {
+                return HeySovraPhoneActions.ActionResult.fail("", "Desteklenmeyen telefon eylemi.").toJson().toString();
+            }
+            return HeySovraPhoneActions.execute(activity, action).toJson().toString();
+        } catch (Exception error) {
+            return HeySovraPhoneActions.ActionResult.fail("", "Telefon eylemi yürütülemedi.").toJson().toString();
+        }
+    }
+
+    /** Uygulama içi çekmeceden ekran görüntüsü bağlamı yakalar (`inapp-screen-captured` olayı döner). */
+    @JavascriptInterface
+    public void captureScreenAsync(String requestId) {
+        final String safeId = requestId == null ? "" : requestId.trim();
+        try {
+            contextExecutor.execute(() -> {
+                HeySovraContextCapture.CaptureResult result = HeySovraContextCapture.captureScreen(activity);
+                try {
+                    JSONObject payload = result.toJson();
+                    payload.put("requestId", safeId);
+                    emitInAppEvent("inapp-screen-captured", payload);
+                } catch (Exception ignored) {
+                }
+            });
+        } catch (RuntimeException rejected) {
+            try {
+                JSONObject payload = HeySovraContextCapture.CaptureResult
+                        .failure("Ekran yakalama şu an meşgul.", false)
+                        .toJson();
+                payload.put("requestId", safeId);
+                emitInAppEvent("inapp-screen-captured", payload);
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
+    /** Android panosundaki metni `HeySovraAttachment` JSON biçiminde döner. */
+    @JavascriptInterface
+    public String readClipboardJson() {
+        return HeySovraContextCapture.readClipboard(activity).toJson().toString();
+    }
+
+    @JavascriptInterface
+    public boolean openDefaultAssistantSettings() {
+        activity.runOnUiThread(() -> {
+            try {
+                activity.startActivity(new Intent(Settings.ACTION_VOICE_INPUT_SETTINGS));
+                return;
+            } catch (RuntimeException ignored) {
+            }
+            try {
+                activity.startActivity(new Intent(Settings.ACTION_MANAGE_DEFAULT_APPS_SETTINGS));
+            } catch (RuntimeException ignored) {
+            }
+        });
+        return true;
+    }
+
+    @JavascriptInterface
+    public boolean openNotificationListenerSettings() {
+        activity.runOnUiThread(() -> HeySovraNotificationListener.openSettings(activity));
+        return true;
+    }
+
+    @JavascriptInterface
+    public boolean openAccessibilitySettings() {
+        activity.runOnUiThread(() -> {
+            try {
+                activity.startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS));
+            } catch (RuntimeException ignored) {
+            }
+        });
+        return true;
+    }
+
+    @JavascriptInterface
     public boolean syncHosts(String hostsJson) {
         try {
             List<HostConfig> hosts = AgentNotifyStore.parseHosts(
                     hostsJson != null && !hostsJson.trim().isEmpty() ? new JSONArray(hostsJson) : new JSONArray());
+            if (hosts.isEmpty()) {
+                boolean cleared = prefs.saveHosts(Collections.emptyList());
+                HeySovraWakeService.stop(activity);
+                emitStatusUpdate();
+                return cleared;
+            }
             boolean saved = prefs.saveHosts(hosts);
+            SovraWearCompanion.pushHostsToWatchAsync(activity);
             if (HeySovraWakeService.isHealthy()) {
                 HeySovraWakeService.reloadHosts(activity);
             } else if (prefs.isEnabled() && hasMicPermission(activity)) {
@@ -206,6 +321,19 @@ public final class HeySovraBridge {
         } catch (Exception error) {
             return false;
         }
+    }
+
+    @JavascriptInterface
+    public void setPreferredHostId(String hostId) {
+        prefs.setPreferredHostId(hostId);
+        if (HeySovraWakeService.isHealthy()) {
+            HeySovraWakeService.reloadHosts(activity);
+        }
+    }
+
+    @JavascriptInterface
+    public void suppressMicFor(long durationMs) {
+        HeySovraWakeService.suppressMicFor(durationMs);
     }
 
     @JavascriptInterface
@@ -259,10 +387,7 @@ public final class HeySovraBridge {
     public boolean triggerListen() {
         if (!hasMicPermission(activity)) {
             pendingListenAfterPermission = true;
-            activity.runOnUiThread(() -> ActivityCompat.requestPermissions(
-                    activity,
-                    new String[]{Manifest.permission.RECORD_AUDIO},
-                    REQ_RECORD_AUDIO));
+            requestRecordAudioPermission();
             return false;
         }
         HeySovraWakeService.manualListen(activity);
@@ -278,10 +403,7 @@ public final class HeySovraBridge {
     public String startInAppListen() {
         if (!hasMicPermission(activity)) {
             pendingInAppListenAfterPermission = true;
-            activity.runOnUiThread(() -> ActivityCompat.requestPermissions(
-                    activity,
-                    new String[]{Manifest.permission.RECORD_AUDIO},
-                    REQ_RECORD_AUDIO));
+            requestRecordAudioPermission();
             return buildInAppStartResponse(false, true, "");
         }
         String err = beginInAppListenInternal();
@@ -437,6 +559,7 @@ public final class HeySovraBridge {
             clearStandaloneRef(session);
             return;
         }
+        AcousticEchoCanceler aec = HeySovraAudioUtils.attachHardwareAec(recorder);
         short[] block = new short[HeySovraWakeService.BLOCK_SAMPLES];
         try {
             recorder.startRecording();
@@ -454,6 +577,7 @@ public final class HeySovraBridge {
                 session.callback.onCancelled();
             }
         } finally {
+            HeySovraAudioUtils.releaseHardwareAec(aec);
             try {
                 recorder.stop();
             } catch (Throwable ignored) {
@@ -612,17 +736,35 @@ public final class HeySovraBridge {
             out.put("running", running);
             out.put("hasMicPermission", hasMicPermission(context));
             out.put("hasOverlayPermission", hasOverlayPermission(context));
+            out.put("hasNotificationListenerAccess", HeySovraNotificationListener.isEnabled(context));
+            out.put("hasAccessibilityAccess", PhoneControlAccessibilityService.isEnabled(context));
             out.put("ignoringBatteryOptimizations", isIgnoringBatteryOptimizations(context));
             out.put("speakWhenLocked", prefs.isSpeakWhenLocked());
+            out.put("headsetTriggerEnabled", prefs.isHeadsetTriggerEnabled());
+            out.put("localWakeOnlyEnabled", prefs.isLocalWakeOnlyEnabled());
+            out.put("onDeviceWakeAvailable", HeySovraLocalWakeGate.isOnDeviceSpeechAvailable(context));
+            out.put("pendingOfflineNotesCount", prefs.getPendingOfflineNoteCount());
+            out.put("quickSettingsTileSupported", Build.VERSION.SDK_INT >= Build.VERSION_CODES.N);
             out.put("state", state);
             out.put("lastTranscript", prefs.getLastTranscript());
             out.put("lastReply", prefs.getLastReply());
             out.put("lastError", prefs.getLastError());
             out.put("lastConversationId", prefs.getLastConversationId());
             out.put("lastHostId", prefs.getLastHostId());
+            out.put("activeHostId", HeySovraWakeService.currentHostId());
+            out.put("activeHostName", HeySovraWakeService.currentHostName());
         } catch (Exception ignored) {
         }
         return out;
+    }
+
+    private void requestRecordAudioPermission() {
+        String[] perms = new String[]{Manifest.permission.RECORD_AUDIO};
+        if (activity instanceof MainActivity) {
+            ((MainActivity) activity).enqueuePermissionRequest(perms, REQ_RECORD_AUDIO);
+            return;
+        }
+        activity.runOnUiThread(() -> ActivityCompat.requestPermissions(activity, perms, REQ_RECORD_AUDIO));
     }
 
     public static boolean hasOverlayPermission(Context context) {

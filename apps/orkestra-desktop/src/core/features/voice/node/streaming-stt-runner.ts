@@ -309,6 +309,7 @@ export class StreamingSttRunner implements StreamingSttPort {
     this.idleTimer = setTimeout(() => {
       this.dispose();
     }, IDLE_UNLOAD_MS);
+    this.idleTimer.unref();
   }
 
   private clearIdleUnload(): void {

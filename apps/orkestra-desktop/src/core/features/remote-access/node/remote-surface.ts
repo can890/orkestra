@@ -7,6 +7,13 @@ import {
 } from '@core/features/conversations/api/conversation-loop';
 import { TEAM_EFFORT_LEVELS } from '@core/features/orchestra/api/orchestra-team-blueprint';
 import {
+  HEY_SOVRA_MAX_ATTACHMENT_BASE64_CHARS,
+  HEY_SOVRA_MAX_ATTACHMENT_TEXT_CHARS,
+  HEY_SOVRA_MAX_ATTACHMENTS,
+  heySovraSuppressDaemonInputSchema,
+  heySovraSyncSnapshotSchema,
+} from '@core/features/hey-sovra/api/contract';
+import {
   phoneHelloInputSchema,
   phoneRespondInputSchema,
 } from '@core/features/phone-control/api/contract';
@@ -530,14 +537,60 @@ const heySovraSelectConversationRemoteInput = z
   })
   .strict();
 
+const heySovraRemoteAttachmentSchema = z
+  .object({
+    kind: z.enum(['screenshot', 'image', 'clipboard']),
+    mimeType: z.string().min(1).max(128),
+    dataBase64: z.string().max(HEY_SOVRA_MAX_ATTACHMENT_BASE64_CHARS).optional(),
+    text: z.string().max(HEY_SOVRA_MAX_ATTACHMENT_TEXT_CHARS).optional(),
+    label: z.string().max(200).optional(),
+  })
+  .strict();
+
 const heySovraSendMessageRemoteInput = z
   .object({
     text: z.string().min(1).max(4000),
     source: heySovraRemoteSourceSchema.optional(),
     includeAudio: z.boolean().optional(),
+    includeInlineAudio: z.boolean().optional(),
     preferredProvider: z.string().min(1).max(64).optional(),
+    targetConversationId: z.string().min(1).max(256).optional(),
+    attachments: z.array(heySovraRemoteAttachmentSchema).max(HEY_SOVRA_MAX_ATTACHMENTS).optional(),
   })
   .strict();
+
+const heySovraResolveConfirmationRemoteInput = z
+  .object({
+    id: z.string().min(1).max(128),
+    approved: z.boolean(),
+    channel: z.literal('mobile').optional(),
+  })
+  .strict();
+
+const heySovraResolveAgentPermissionRemoteInput = z
+  .object({
+    requestId: z.string().min(1).max(256),
+    conversationId: z.string().min(1).max(256),
+    approved: z.boolean(),
+    channel: z.literal('mobile').optional(),
+  })
+  .strict();
+
+const heySovraCaptureContextRemoteInput = z.undefined().optional();
+
+const heySovraClaimWakeRemoteInput = z
+  .object({
+    channel: z.literal('mobile').optional(),
+    source: heySovraRemoteSourceSchema.optional(),
+    leaseMs: z.number().int().min(1_000).max(60_000).optional(),
+  })
+  .strict();
+
+const heySovraSuppressDaemonRemoteInput = heySovraSuppressDaemonInputSchema.strict();
+
+const heySovraGetSyncSnapshotRemoteInput = z.undefined().optional();
+
+const heySovraMergeSyncSnapshotRemoteInput = heySovraSyncSnapshotSchema.strict();
 
 const heySovraProcessVoiceClipRemoteInput = z
   .object({
@@ -546,15 +599,27 @@ const heySovraProcessVoiceClipRemoteInput = z
     mode: z.enum(['wake-check', 'command']),
     source: heySovraRemoteSourceSchema,
     includeAudio: z.boolean().optional(),
+    targetConversationId: z.string().min(1).max(256).optional(),
+    attachments: z.array(heySovraRemoteAttachmentSchema).max(HEY_SOVRA_MAX_ATTACHMENTS).optional(),
   })
   .strict();
 
-/** Uzak (mobil) oturum Hey Sovra ayarlarında mobil sesli okuma, biten görev anonsu, Atlas ve görev ajan ayarlarını değiştirebilir. */
+const heySovraTranscribePartialRemoteInput = z
+  .object({
+    pcmBase64: z.string().min(16).max(2_400_000),
+    sampleRate: z.number().int().min(8000).max(48000).optional(),
+    channel: z.literal('mobile').optional(),
+  })
+  .strict();
+
+/** Uzak (mobil) oturum Hey Sovra ayarlarında mobil sesli okuma, biten görev anonsu, Atlas, akıcı ses ve görev ajan ayarlarını değiştirebilir. */
 const heySovraSetSettingsRemoteInput = z
   .object({
     autoSpeakReplies: z.boolean().optional(),
     announceTaskCompletions: z.boolean().optional(),
     atlasAccessEnabled: z.boolean().optional(),
+    autoRelistenOnClarify: z.boolean().optional(),
+    streamingTtsEnabled: z.boolean().optional(),
     dispatchProvider: z.string().min(1).max(64).nullable().optional(),
     dispatchModel: z.string().min(1).max(128).nullable().optional(),
     dispatchEffort: z.string().min(1).max(32).nullable().optional(),
@@ -567,6 +632,8 @@ const heySovraSetSettingsRemoteInput = z
       input.autoSpeakReplies !== undefined ||
       input.announceTaskCompletions !== undefined ||
       input.atlasAccessEnabled !== undefined ||
+      input.autoRelistenOnClarify !== undefined ||
+      input.streamingTtsEnabled !== undefined ||
       input.dispatchProvider !== undefined ||
       input.dispatchModel !== undefined ||
       input.dispatchEffort !== undefined ||
@@ -680,11 +747,21 @@ export const REMOTE_ALLOWED_PROCEDURES: Readonly<Record<string, Guard | null>> =
   'heySovra.getState': guardWith(heySovraMobileChannelInput),
   'heySovra.sendMessage': guardWith(heySovraSendMessageRemoteInput),
   'heySovra.processVoiceClip': guardWith(heySovraProcessVoiceClipRemoteInput),
+  'heySovra.transcribePartial': guardWith(heySovraTranscribePartialRemoteInput),
   'heySovra.clearHistory': guardWith(heySovraMobileChannelInput),
   'heySovra.newConversation': guardWith(heySovraMobileChannelInput),
   'heySovra.selectConversation': guardWith(heySovraSelectConversationRemoteInput),
   'heySovra.cancelListen': guardWith(heySovraMobileChannelInput),
+  'heySovra.clearError': guardWith(heySovraMobileChannelInput),
   'heySovra.setSettings': guardWith(heySovraSetSettingsRemoteInput),
+  'heySovra.claimWake': guardWith(heySovraClaimWakeRemoteInput),
+  'heySovra.suppressDaemon': guardWith(heySovraSuppressDaemonRemoteInput),
+  'heySovra.getSyncSnapshot': guardWith(heySovraGetSyncSnapshotRemoteInput),
+  'heySovra.mergeSyncSnapshot': guardWith(heySovraMergeSyncSnapshotRemoteInput),
+  'heySovra.resolveConfirmation': guardWith(heySovraResolveConfirmationRemoteInput),
+  'heySovra.resolveAgentPermission': guardWith(heySovraResolveAgentPermissionRemoteInput),
+  'heySovra.captureScreenContext': guardWith(heySovraCaptureContextRemoteInput),
+  'heySovra.readClipboardContext': guardWith(heySovraCaptureContextRemoteInput),
 };
 
 /**
@@ -739,9 +816,29 @@ export const REMOTE_NOTIFICATIONS_TOPICS: ReadonlySet<string> = new Set(['agentA
  */
 export const REMOTE_HEY_SOVRA_PROCEDURES: ReadonlySet<string> = new Set([
   'heySovra.processVoiceClip',
+  'heySovra.transcribePartial',
   'heySovra.sendMessage',
+  'heySovra.claimWake',
+  'heySovra.getSyncSnapshot',
+  'heySovra.mergeSyncSnapshot',
+  'heySovra.resolveConfirmation',
+  'heySovra.resolveAgentPermission',
 ]);
 export const REMOTE_HEY_SOVRA_TOPICS: ReadonlySet<string> = new Set<string>();
+
+/**
+ * Akıllı saat (Wear OS / Galaxy Watch) Hey Sovra kanalının (`heySovraWatch`) dar yüzeyi:
+ * Telefonun `heySovra` arka plan servisiyle aynı `deviceId` üzerinden bağlandığında bile `4409`
+ * çakışması yaratmaz; sesli komut, görev durumu sorgusu ve biten görev sesli bildirimlerini sunar.
+ */
+export const REMOTE_HEY_SOVRA_WATCH_PROCEDURES: ReadonlySet<string> = new Set([
+  'heySovra.processVoiceClip',
+  'heySovra.sendMessage',
+  'heySovra.getState',
+  'heySovra.newConversation',
+  'heySovra.setSettings',
+]);
+export const REMOTE_HEY_SOVRA_WATCH_TOPICS: ReadonlySet<string> = new Set(['heySovra.events']);
 
 /**
  * Telefon kontrolü (`phoneControl`, bkz. `agents/architecture/phone-control.md`): YALNIZCA
@@ -785,6 +882,7 @@ function remoteGuardFor(path: string): Guard | null {
 type SurfacePolicy = {
   procedureAllowed(path: string): boolean;
   topicAllowed(topic: string): boolean;
+  forceInlineAudio?: boolean;
 };
 
 const MAIN_POLICY: SurfacePolicy = {
@@ -805,6 +903,13 @@ const NOTIFICATIONS_POLICY: SurfacePolicy = {
 const HEY_SOVRA_POLICY: SurfacePolicy = {
   procedureAllowed: (path) => REMOTE_HEY_SOVRA_PROCEDURES.has(path),
   topicAllowed: (topic) => REMOTE_HEY_SOVRA_TOPICS.has(topicRefId(topic)),
+  forceInlineAudio: true,
+};
+
+const HEY_SOVRA_WATCH_POLICY: SurfacePolicy = {
+  procedureAllowed: (path) => REMOTE_HEY_SOVRA_WATCH_PROCEDURES.has(path),
+  topicAllowed: (topic) => REMOTE_HEY_SOVRA_WATCH_TOPICS.has(topicRefId(topic)),
+  forceInlineAudio: true,
 };
 
 /** `domain.rest` yollarını ilgili alan denetleyicisine yönlendirir (masaüstü gateway'iyle aynı kural). */
@@ -847,6 +952,19 @@ export function createRemoteHeySovraSurfaceController(
   payloadGuard?: RemotePayloadGuardOptions
 ): Controller {
   return createAllowlistController(controllers, HEY_SOVRA_POLICY, payloadGuard);
+}
+
+/**
+ * Wear OS / Galaxy Watch Hey Sovra kanalının (`heySovraWatch`) denetleyicisi.
+ */
+export function createRemoteHeySovraWatchSurfaceController(
+  controllers: Record<string, Controller>,
+  payloadGuard?: RemotePayloadGuardOptions
+): Controller {
+  return createAllowlistController(controllers, HEY_SOVRA_WATCH_POLICY, {
+    ...payloadGuard,
+    allowAllAnnouncements: true,
+  });
 }
 
 function wireImage(image: z.infer<typeof mobileImage>): WireFile {
@@ -995,16 +1113,28 @@ function createAllowlistController(
         path === 'heySovra.getState' ||
         path === 'heySovra.clearHistory' ||
         path === 'heySovra.newConversation' ||
-        path === 'heySovra.cancelListen'
+        path === 'heySovra.cancelListen' ||
+        path === 'heySovra.clearError'
       ) {
         // Uzak istemci `channel` alanını atlasa bile asla masaüstü geçmişini/durumunu sızdırma.
         forwardInput = { channel: 'mobile' };
       } else if (
-        (path === 'heySovra.setSettings' || path === 'heySovra.selectConversation') &&
+        (path === 'heySovra.setSettings' ||
+          path === 'heySovra.selectConversation' ||
+          path === 'heySovra.resolveConfirmation' ||
+          path === 'heySovra.resolveAgentPermission' ||
+          path === 'heySovra.transcribePartial') &&
         input &&
         typeof input === 'object'
       ) {
         forwardInput = { ...(input as Record<string, unknown>), channel: 'mobile' };
+      } else if (path === 'heySovra.claimWake' && input && typeof input === 'object') {
+        const record = input as Record<string, unknown>;
+        forwardInput = {
+          ...record,
+          channel: 'mobile',
+          source: record['source'] === 'wake-mobile' ? 'wake-mobile' : 'mobile',
+        };
       } else if (
         (path === 'heySovra.sendMessage' || path === 'heySovra.processVoiceClip') &&
         input &&
@@ -1014,6 +1144,9 @@ function createAllowlistController(
         forwardInput = {
           ...record,
           source: record['source'] === 'wake-mobile' ? 'wake-mobile' : 'mobile',
+          ...(path === 'heySovra.sendMessage' && policy.forceInlineAudio
+            ? { includeInlineAudio: record['includeInlineAudio'] ?? true }
+            : {}),
         };
       }
       const result = await routed.controller.call(routed.path, forwardInput, meta);

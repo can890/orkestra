@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   detectHeySovraCloseCommand,
+  detectHeySovraInterruptCommand,
   detectHeySovraWake,
   normalizeTurkishWakeText,
 } from './wake-word';
@@ -60,6 +61,9 @@ describe('detectHeySovraWake', () => {
     'Selam sofra kuruldu mu',
     'Buradan sonra devam edelim',
     'Hey, yarın görüşelim',
+    'He sonra bakarız',
+    'he sonra hallederiz',
+    'He sofra hazır mı',
   ])('prevents false positives for %j', (input) => {
     expect(detectHeySovraWake(input)).toEqual({ matched: false, commandText: '' });
   });
@@ -101,7 +105,39 @@ describe('detectHeySovraCloseCommand', () => {
     'Tamam',
     'Teşekkürler',
     "İyi geceler yarın sabah 9'da hatırlat",
+    'sus',
+    'dur',
+    'durdur',
+    'yeter',
   ])('does not trigger false positive for %j', (input) => {
     expect(detectHeySovraCloseCommand(input)).toEqual({ matched: false, reply: '' });
+  });
+});
+
+describe('detectHeySovraInterruptCommand', () => {
+  it.each([
+    'sus',
+    'Sus artık',
+    'Hey Sovra sus',
+    'dur',
+    'durdur',
+    'Tamam dur lütfen',
+    'yeter',
+    'kes',
+    'stop',
+  ])('matches interrupt command %j without closing conversation', (input) => {
+    expect(detectHeySovraInterruptCommand(input).matched).toBe(true);
+    expect(detectHeySovraCloseCommand(input).matched).toBe(false);
+  });
+
+  it.each([
+    '',
+    'konuşmayı kapat',
+    'oturumu bitir',
+    'görüşürüz',
+    'CanSellerAI durdu mu kontrol et',
+    'Bu kadar yeter',
+  ])('does not misclassify %j as interrupt', (input) => {
+    expect(detectHeySovraInterruptCommand(input).matched).toBe(false);
   });
 });

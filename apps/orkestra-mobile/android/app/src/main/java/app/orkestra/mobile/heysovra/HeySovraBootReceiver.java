@@ -48,7 +48,7 @@ public final class HeySovraBootReceiver extends BroadcastReceiver {
         }
     }
 
-    private static void postRestartPrompt(Context context) {
+    static void postRestartPrompt(Context context) {
         if (Build.VERSION.SDK_INT >= 33
                 && ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS)
                         != PackageManager.PERMISSION_GRANTED) {

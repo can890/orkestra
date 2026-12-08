@@ -11,6 +11,7 @@ import android.os.PowerManager;
 import android.provider.Settings;
 import androidx.core.app.NotificationManagerCompat;
 import androidx.core.content.ContextCompat;
+import app.orkestra.mobile.wearsync.SovraWearCompanion;
 import java.util.List;
 import java.util.Map;
 import org.json.JSONObject;
@@ -42,6 +43,7 @@ public final class AgentNotifyBridge {
             if (root.has("hosts")) {
                 List<HostConfig> hosts = AgentNotifyStore.parseHosts(root.optJSONArray("hosts"));
                 store.saveHosts(hosts);
+                SovraWearCompanion.pushHostsToWatchAsync(context);
             }
             if (store.loadHosts().isEmpty()) {
                 AgentActivityService.stop(context);
@@ -134,6 +136,10 @@ public final class AgentNotifyBridge {
 
     public static void setAppVisible(boolean visible) {
         AgentActivityService.appVisible = visible;
+    }
+
+    public static boolean isAppVisible() {
+        return AgentActivityService.appVisible;
     }
 
     /** Bildirime dokunmayla gelen hedef (`{"hostId":…,"conversationId":…}`) ya da {@code null}. */

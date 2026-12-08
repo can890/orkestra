@@ -2,10 +2,12 @@ package app.orkestra.mobile.heysovra;
 
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotSame;
 import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
 
+import android.media.AudioManager;
 import org.junit.Test;
 
 public class HeySovraAudioUtilsTest {
@@ -92,6 +94,68 @@ public class HeySovraAudioUtilsTest {
         assertEquals(0.0, HeySovraAudioUtils.normalizeLevel(35.0, 35.0), 1e-6);
         assertEquals(0.5, HeySovraAudioUtils.normalizeLevel(935.0, 35.0), 1e-6);
         assertEquals(1.0, HeySovraAudioUtils.normalizeLevel(5000.0, 35.0), 1e-6);
+    }
+
+    @Test
+    public void selectsExternalHeadsetMicBeforeBuiltInMicAndDetectsCallModes() {
+        // Kablolu kulaklık Bluetooth ve dahili mikrofondan öncelikli olmalı.
+        assertEquals(
+                HeySovraAudioUtils.DEVICE_TYPE_WIRED_HEADSET,
+                HeySovraAudioUtils.selectPreferredInputDeviceType(new int[] {
+                    HeySovraAudioUtils.DEVICE_TYPE_BUILTIN_MIC,
+                    HeySovraAudioUtils.DEVICE_TYPE_BLUETOOTH_SCO,
+                    HeySovraAudioUtils.DEVICE_TYPE_WIRED_HEADSET
+                }));
+
+        // USB kulaklık Bluetooth ve dahili mikrofondan öncelikli olmalı.
+        assertEquals(
+                HeySovraAudioUtils.DEVICE_TYPE_USB_HEADSET,
+                HeySovraAudioUtils.selectPreferredInputDeviceType(new int[] {
+                    HeySovraAudioUtils.DEVICE_TYPE_BUILTIN_MIC,
+                    HeySovraAudioUtils.DEVICE_TYPE_BLE_HEADSET,
+                    HeySovraAudioUtils.DEVICE_TYPE_USB_HEADSET
+                }));
+
+        // Bluetooth kulaklık (BLE veya SCO) bağlıyken dahili mikrofon ezmemeli.
+        assertEquals(
+                HeySovraAudioUtils.DEVICE_TYPE_BLE_HEADSET,
+                HeySovraAudioUtils.selectPreferredInputDeviceType(new int[] {
+                    HeySovraAudioUtils.DEVICE_TYPE_BUILTIN_MIC,
+                    HeySovraAudioUtils.DEVICE_TYPE_BLE_HEADSET
+                }));
+        assertEquals(
+                HeySovraAudioUtils.DEVICE_TYPE_BLUETOOTH_SCO,
+                HeySovraAudioUtils.selectPreferredInputDeviceType(new int[] {
+                    HeySovraAudioUtils.DEVICE_TYPE_BUILTIN_MIC,
+                    HeySovraAudioUtils.DEVICE_TYPE_BLUETOOTH_SCO
+                }));
+
+        // Harici kulaklık yoksa dahili mikrofon seçilmeli.
+        assertEquals(
+                HeySovraAudioUtils.DEVICE_TYPE_BUILTIN_MIC,
+                HeySovraAudioUtils.selectPreferredInputDeviceType(new int[] {
+                    HeySovraAudioUtils.DEVICE_TYPE_BUILTIN_MIC
+                }));
+
+        // Telefon görüşmesi / VoIP modları doğru algılanmalı.
+        assertTrue(HeySovraAudioUtils.isCallOrVoipMode(AudioManager.MODE_IN_CALL));
+        assertTrue(HeySovraAudioUtils.isCallOrVoipMode(AudioManager.MODE_IN_COMMUNICATION));
+        assertTrue(HeySovraAudioUtils.isCallOrVoipMode(AudioManager.MODE_RINGTONE));
+        assertFalse(HeySovraAudioUtils.isCallOrVoipMode(AudioManager.MODE_NORMAL));
+    }
+
+    @Test
+    public void zeroAllocationLittleEndianEncodingAndAllZeroPcmDetectionWork() {
+        short[] samples = new short[] {1234, -5678, 0, Short.MAX_VALUE};
+        byte[] allocated = HeySovraAudioUtils.shortsToLittleEndianBytes(samples, samples.length);
+        byte[] reused = new byte[samples.length * 2];
+        int written = HeySovraAudioUtils.shortsToLittleEndianBytes(samples, samples.length, reused);
+        assertEquals(8, written);
+        assertArrayEquals(allocated, reused);
+
+        assertTrue(HeySovraAudioUtils.isAllZeroPcm(new short[] {0, 0, 0, 0}, 4));
+        assertTrue(HeySovraAudioUtils.isAllZeroPcm(null, 4));
+        assertFalse(HeySovraAudioUtils.isAllZeroPcm(new short[] {0, 0, 1, 0}, 4));
     }
 
     private static short readLeShort(byte[] bytes, int sampleIndex) {

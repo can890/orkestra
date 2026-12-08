@@ -41,6 +41,32 @@
                 <data android:scheme="app.orkestra.mobile" />
             </intent-filter>
 
+            <meta-data
+                android:name="android.app.shortcuts"
+                android:resource="@xml/shortcuts" />
+
+        </activity>
+
+        <!-- Hey Sovra Dijital Asistan, Hızlı Ayarlar ve Kısayol şeffaf giriş aktivitesi. -->
+        <activity
+            android:name=".heysovra.HeySovraAssistActivity"
+            android:exported="true"
+            android:excludeFromRecents="true"
+            android:launchMode="singleInstance"
+            android:noHistory="true"
+            android:theme="@style/Theme.HeySovraAssist">
+            <intent-filter>
+                <action android:name="android.intent.action.ASSIST" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.VOICE_COMMAND" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="app.orkestra.mobile.heysovra.TRIGGER_LISTEN" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
         </activity>
 
         <!-- QR taraması: Google kod tarayıcı modülü kurulumda arka planda indirilsin. -->
@@ -98,6 +124,42 @@
             android:name=".heysovra.HeySovraWakeService"
             android:exported="false"
             android:foregroundServiceType="microphone" />
+
+        <!-- Wear OS / Galaxy Watch eşleşme senkronizasyonu ve Bluetooth sesli komut rölesi -->
+        <service
+            android:name=".wearsync.SovraWearPhoneListenerService"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="com.google.android.gms.wearable.MESSAGE_RECEIVED" />
+                <data
+                    android:scheme="wear"
+                    android:host="*"
+                    android:pathPrefix="/sovra/watch" />
+            </intent-filter>
+        </service>
+
+        <!-- Hey Sovra: Hızlı Ayarlar (Quick Settings) kutucuğu. -->
+        <service
+            android:name=".heysovra.HeySovraTileService"
+            android:exported="true"
+            android:icon="@drawable/ic_stat_agent"
+            android:label="@string/hey_sovra_tile_label"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+        </service>
+
+        <!-- Hey Sovra: isteğe bağlı bildirim okuma erişimi (yalnızca kullanıcı açtığında). -->
+        <service
+            android:name=".heysovra.HeySovraNotificationListener"
+            android:exported="true"
+            android:label="@string/hey_sovra_notification_listener_label"
+            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+            <intent-filter>
+                <action android:name="android.service.notification.NotificationListenerService" />
+            </intent-filter>
+        </service>
 
         <receiver
             android:name=".heysovra.HeySovraBootReceiver"
@@ -181,6 +243,8 @@
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+    <uses-permission android:name="com.android.alarm.permission.SET_ALARM" />
+    <uses-permission android:name="android.permission.READ_CONTACTS" />
     <uses-permission
         android:name="android.permission.WRITE_EXTERNAL_STORAGE"
         android:maxSdkVersion="28" />

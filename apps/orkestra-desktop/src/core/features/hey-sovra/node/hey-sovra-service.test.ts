@@ -1,15 +1,20 @@
+import { execFileSync } from 'node:child_process';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { err, ok } from '@orkestra/shared';
 import { describe, expect, it, vi } from 'vitest';
 import type { AgentEvent } from '@core/primitives/agents/api';
 import {
   HEY_SOVRA_CONVERSATION_TTL_MS,
   HEY_SOVRA_INACTIVITY_RESET_MS,
+  heySovraProcessVoiceClipInputSchema,
   type HeySovraChannel,
   type HeySovraEvent,
   type HeySovraMessage,
 } from '../api/contract';
 import {
   HeySovraService,
+  normalizeBaseRefToGitBranchRef,
   type HeySovraConversationMeta,
   type HeySovraDaemonPort,
   type HeySovraPersistedConversation,
@@ -23,6 +28,7 @@ import {
 import type {
   HydrogenAtlasPort,
   HydrogenRouteDecision,
+  HydrogenRouter,
   HydrogenTaskCompletionSummaryInput,
   HydrogenTrackedTaskContext,
 } from './hydrogen-router';
@@ -161,6 +167,8 @@ function createFixture(overrides?: {
   initialConversations?: Partial<Record<HeySovraChannel, HeySovraPersistedConversation[]>>;
   initialTrackedTasks?: HeySovraTrackedTask[];
   createTaskImpl?: HeySovraTaskDispatcher['createTask'];
+  finishSessionImpl?: NonNullable<HeySovraVoicePort['streamingStt']>['finishSession'];
+  ttsDurationMs?: number;
 }) {
   const store = createMemoryStore({
     withConversations: overrides?.withConversationsStore,
@@ -182,8 +190,9 @@ function createFixture(overrides?: {
   );
   const startSession = vi.fn(async () => ok({ sessionId: 'stt-1', sampleRate: 16000 }));
   const pushChunk = vi.fn(async () => ok({ text: overrides?.transcript ?? '', isEndpoint: false }));
-  const finishSession = vi.fn(async () =>
-    ok({ text: overrides?.transcript ?? '', languageCode: 'tr' })
+  const finishSession = vi.fn(
+    overrides?.finishSessionImpl ??
+      (async () => ok({ text: overrides?.transcript ?? '', languageCode: 'tr' }))
   );
   const cancelSession = vi.fn(async () => {});
   const synthesize = vi.fn(async () => {
@@ -196,6 +205,7 @@ function createFixture(overrides?: {
     return ok({
       bytes: overrides?.ttsBytes ?? new Uint8Array([1, 2, 3, 4]),
       mimeType: 'audio/wav',
+      ...(overrides?.ttsDurationMs !== undefined ? { durationMs: overrides.ttsDurationMs } : {}),
     });
   });
 
@@ -541,9 +551,11 @@ describe('HeySovraService', () => {
     expect(r1.state.channel).toBe('mobile');
     expect(f1.route).not.toHaveBeenCalled();
     expect(f1.showMainWindow).not.toHaveBeenCalled();
-    expect(f1.startSession).toHaveBeenCalledWith({
-      hotwords: ['Hey Sovra', 'Sovra', 'Atlas', 'cansellerai'],
-    });
+    expect(f1.startSession).toHaveBeenCalledWith(
+      expect.objectContaining({
+        hotwords: expect.arrayContaining(['Hey Sovra', 'Sovra', 'Atlas', 'cansellerai', 'Shopify']),
+      })
+    );
     f1.unsub();
     f1.service.dispose();
 
@@ -1756,6 +1768,960 @@ describe('HeySovraService', () => {
     await f.service.triggerWake({ source: 'daemon', phase: 'cancelled' });
     expect(hideOverlayWindow).toHaveBeenCalledTimes(1);
     expect(overlayVisible).toBe(false);
+
+    f.unsub();
+    f.service.dispose();
+  });
+
+  it('arbitrates cross-device wake leases: mobile claim suppresses Mac daemon and desktop claim blocks mobile', async () => {
+    let now = 1_700_000_000_000;
+    const f = createFixture({ now: () => now });
+
+    // Mobil uyandırma kiralaması alırsa Mac daemon anında susturulur.
+    const mobileClaim = await f.service.claimWake({
+      channel: 'mobile',
+      source: 'wake-mobile',
+      leaseMs: 10_000,
+    });
+    expect(mobileClaim).toEqual({ granted: true, activeOwner: 'mobile', retryAfterMs: 0 });
+    expect(f.daemon.setSuppressUntil).toHaveBeenCalledWith(now + 10_000);
+
+    // Mobil kiralama aktifken Mac daemon uyandırması sessizce bastırılır.
+    await f.service.triggerWake({ source: 'daemon', phase: 'listening', daemonCapturing: true });
+    expect(f.showMainWindow).not.toHaveBeenCalled();
+
+    // Kiralama süresi dolunca desktop kiralama alabilir ve mobil reddedilir.
+    now += 11_000;
+    const desktopClaim = await f.service.claimWake({
+      channel: 'desktop',
+      source: 'daemon',
+      leaseMs: 8_000,
+    });
+    expect(desktopClaim).toEqual({ granted: true, activeOwner: 'desktop', retryAfterMs: 0 });
+
+    const rejectedMobile = await f.service.claimWake({
+      channel: 'mobile',
+      source: 'wake-mobile',
+      leaseMs: 8_000,
+    });
+    expect(rejectedMobile.granted).toBe(false);
+    expect(rejectedMobile.activeOwner).toBe('desktop');
+    expect(rejectedMobile.retryAfterMs).toBeGreaterThan(0);
+
+    // clearError ve suppressDaemon uçları düzgün çalışır.
+    const sup = await f.service.suppressDaemon({ ms: 5_000 });
+    expect(sup.suppressedUntilMs).toBe(now + 5_000);
+    const cleared = await f.service.clearError({ channel: 'desktop' });
+    expect(cleared.lastError).toBeNull();
+    expect(cleared.mediaDuckOnWake).toBe(true);
+    expect(cleared.hostName).toBeTruthy();
+
+    f.unsub();
+    f.service.dispose();
+  });
+
+  it('handles bare interrupt ("sus"/"dur") without archiving conversation or speaking farewell', async () => {
+    const f = createFixture({
+      withConversationsStore: true,
+      decision: { intent: 'chat', reply: 'Selam!' },
+    });
+
+    await f.service.sendMessage({ text: 'Merhaba', source: 'desktop', includeAudio: false });
+    const beforeState = await f.service.getState({ channel: 'desktop' });
+    const convId = beforeState.activeConversationId;
+    expect(beforeState.messages).toHaveLength(2);
+
+    const interrupted = await f.service.sendMessage({
+      text: 'sus',
+      source: 'desktop',
+      includeAudio: true,
+    });
+    expect(interrupted.sessionEnded).toBeUndefined();
+    expect(interrupted.state.activeConversationId).toBe(convId);
+    expect(interrupted.state.messages).toHaveLength(2);
+    expect(f.synthesize).not.toHaveBeenCalled();
+
+    f.unsub();
+    f.service.dispose();
+  });
+
+  it('normalizes remote baseRef cleanly and preserves remote-tracking branch semantics', () => {
+    expect(normalizeBaseRefToGitBranchRef('refs/remotes/origin/main')).toEqual({
+      type: 'remote',
+      branch: 'main',
+      remote: { name: 'origin', url: '' },
+    });
+    expect(normalizeBaseRefToGitBranchRef('origin/develop')).toEqual({
+      type: 'remote',
+      branch: 'develop',
+      remote: { name: 'origin', url: '' },
+    });
+    expect(normalizeBaseRefToGitBranchRef('refs/heads/release/v2')).toEqual({
+      type: 'local',
+      branch: 'release/v2',
+    });
+    expect(normalizeBaseRefToGitBranchRef('main')).toEqual({
+      type: 'local',
+      branch: 'main',
+    });
+    expect(normalizeBaseRefToGitBranchRef('  ')).toBeNull();
+  });
+
+  it('serializes global setSettings calls and broadcasts updated state to both desktop and mobile channels', async () => {
+    const f = createFixture();
+    f.events.length = 0;
+
+    await Promise.all([
+      f.service.setSettings({ channel: 'desktop', atlasAccessEnabled: false }),
+      f.service.setSettings({ channel: 'mobile', announceTaskCompletions: false }),
+    ]);
+
+    const desktopState = await f.service.getState({ channel: 'desktop' });
+    const mobileState = await f.service.getState({ channel: 'mobile' });
+    expect(desktopState.atlasAccessEnabled).toBe(false);
+    expect(desktopState.announceTaskCompletions).toBe(false);
+    expect(mobileState.atlasAccessEnabled).toBe(false);
+    expect(mobileState.announceTaskCompletions).toBe(false);
+    expect(f.events.some((e) => e.type === 'state' && e.channel === 'desktop')).toBe(true);
+    expect(f.events.some((e) => e.type === 'state' && e.channel === 'mobile')).toBe(true);
+
+    f.unsub();
+    f.service.dispose();
+  });
+
+  it('does not pollute an unrelated or newly-reset conversation when taskAnnouncementScope is all, and emits dedup metadata', async () => {
+    const f = createFixture({
+      withConversationsStore: true,
+      ttsDurationMs: 1850,
+      decision: { intent: 'chat', reply: 'Tamamdır.' },
+      resolveConversationMeta: async () => ({
+        projectId: 'proj-can',
+        projectName: 'cansellerai',
+        taskId: 'task-bg',
+        taskTitle: 'Arka plan görevi',
+        provider: 'claude',
+        isBackgroundWorker: false,
+      }),
+    });
+
+    await f.service.setSettings({ taskAnnouncementScope: 'all' });
+    await f.service.sendMessage({ text: 'Bambaşka bir konu', source: 'desktop', includeAudio: false });
+    await f.service.newConversation({ channel: 'desktop' });
+    f.events.length = 0;
+
+    await f.service.handleAgentEvent({
+      type: 'stop',
+      projectId: 'proj-can',
+      taskId: 'task-bg',
+      conversationId: 'conv-bg-1',
+      timestamp: 1_700_000_050_000,
+      payload: { lastAssistantMessage: 'Arka plan işi tamamlandı.' },
+    });
+
+    // Yeni açılmış boş sohbet arka plan anonsuyla kirletilmez.
+    const state = await f.service.getState({ channel: 'desktop' });
+    expect(state.messages).toHaveLength(0);
+
+    const replyEv = f.events.find((e) => e.type === 'reply' && e.announcement === true);
+    const audioEv = f.events.find((e) => e.type === 'audio' && e.announcement === true);
+    expect(replyEv?.messageId).toBeTruthy();
+    expect(replyEv?.turnId).toBeTruthy();
+    expect(audioEv?.messageId).toBe(replyEv?.messageId);
+    expect(audioEv?.turnId).toBe(replyEv?.turnId);
+    expect(typeof audioEv?.durationMs).toBe('number');
+
+    f.unsub();
+    f.service.dispose();
+  });
+
+  it('prevents orphaned task commit after busy watchdog abort and supports includeInlineAudio on mobile sendMessage', async () => {
+    let resolveCreateTask!: () => void;
+    const createTask = vi.fn(
+      async () =>
+        await new Promise<Awaited<ReturnType<HeySovraTaskDispatcher['createTask']>>>((resolve) => {
+          resolveCreateTask = () =>
+            resolve(
+              ok({
+                task: {
+                  id: 'orphan-task',
+                  projectId: 'proj-can',
+                  name: 'Yavaş görev',
+                  status: 'in_progress',
+                  createdAt: '',
+                  updatedAt: '',
+                  statusChangedAt: '',
+                  isPinned: false,
+                  prs: [],
+                  conversations: {},
+                  type: 'task',
+                },
+                initialConversation: {
+                  id: 'orphan-conv',
+                  projectId: 'proj-can',
+                  taskId: 'orphan-task',
+                  title: 'Yavaş görev',
+                  provider: 'antigravity',
+                  providerId: 'antigravity',
+                  type: 'acp' as const,
+                  isInitialConversation: true,
+                  createdAt: '2026-12-08T10:00:00Z',
+                  updatedAt: '2026-12-08T10:00:00Z',
+                  lastInteractedAt: '2026-12-08T10:00:00Z',
+                },
+              })
+            );
+        })
+    );
+    const startDispatchedConversation = vi.fn(async () => {});
+    const f = createFixture({
+      busyWatchdogMs: 30,
+      createTaskImpl: createTask,
+      startDispatchedConversation,
+      decision: {
+        intent: 'dispatch_project_task',
+        reply: 'Başlattım.',
+        projectId: 'proj-can',
+        projectName: 'cansellerai',
+        taskTitle: 'Yavaş görev',
+        agentPrompt: 'Yavaş iş',
+      },
+    });
+
+    const timedOut = await f.service.sendMessage({
+      text: 'Can Seller AI yavaş iş başlat',
+      source: 'desktop',
+      includeAudio: false,
+    });
+    expect(timedOut.message.text).toContain('süresi aşıldı');
+    // Geç çözülen createTask asla takip listesine eklenmez veya otonom başlatılmaz.
+    resolveCreateTask();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(f.store.savedTrackedTasks).toHaveLength(0);
+    expect(startDispatchedConversation).not.toHaveBeenCalled();
+
+    // includeInlineAudio: true ile mobile sendMessage doğrudan inline audioBase64 döner.
+    const fInline = createFixture({
+      decision: { intent: 'chat', reply: 'Inline ses hazır.' },
+    });
+    const inlineRes = await fInline.service.sendMessage({
+      text: 'Selam',
+      source: 'mobile',
+      includeAudio: true,
+      includeInlineAudio: true,
+    });
+    expect(inlineRes.message.audioBase64).toBeTruthy();
+    expect(inlineRes.message.audioMimeType).toBe('audio/wav');
+
+    f.unsub();
+    f.service.dispose();
+    fInline.unsub();
+    fInline.service.dispose();
+  });
+
+  it('surfaces finishSession STT errors into lastError and supports Tek Beyin getSyncSnapshot/mergeSyncSnapshot', async () => {
+    const f = createFixture({
+      finishSessionImpl: vi.fn(async () =>
+        err({ type: 'local_stt_failed' as const, message: 'STT modeli çöktü' })
+      ),
+    });
+
+    const pcm = Buffer.alloc(64).toString('base64');
+    const res = await f.service.processVoiceClip({
+      pcm16Base64: pcm,
+      mode: 'command',
+      source: 'mobile',
+    });
+    expect(res.transcript).toBe('');
+    expect(res.state.lastError).toBe('STT modeli çöktü');
+
+    const localSnap = await f.service.getSyncSnapshot();
+    expect(localSnap.version).toBe(1);
+    const merged = await f.service.mergeSyncSnapshot({
+      version: 1,
+      hostName: 'Huawei',
+      updatedAt: 1_700_000_090_000,
+      activeConversationIds: { desktop: 'conv-h1', mobile: '' },
+      conversations: {
+        desktop: [
+          {
+            id: 'conv-h1',
+            title: 'Huawei oturumu',
+            createdAt: 1_700_000_080_000,
+            updatedAt: 1_700_000_090_000,
+            messages: [
+              {
+                id: 'mh1',
+                role: 'user',
+                text: 'Huawei devam',
+                createdAt: 1_700_000_090_000,
+                source: 'desktop',
+              },
+            ],
+          },
+        ],
+        mobile: [],
+      },
+      trackedTasks: [],
+    });
+    expect(merged.conversations.desktop.some((c) => c.id === 'conv-h1')).toBe(true);
+
+    f.unsub();
+    f.service.dispose();
+  });
+
+  it('supports Wave 2A per-utterance overrides, Agent Team registration, and mediaDuckOnWake daemon sync', async () => {
+    const registerAgentTeam = vi.fn(async () => {});
+    const updateBridgeMeta = vi.fn(async () => {});
+    const store = createMemoryStore({ withConversations: true });
+    const createTask = vi.fn(async () =>
+      ok({
+        task: { id: 'task-team', name: 'Takım Görevi' },
+        initialConversation: { id: 'conv-team' },
+      })
+    ) as unknown as HeySovraTaskDispatcher['createTask'];
+
+    const service = new HeySovraService({
+      store,
+      router: {
+        route: vi.fn(async () => ({
+          intent: 'dispatch_project_task' as const,
+          reply: 'Claude ile plan modunda Ajan Takımını başlattım.',
+          projectId: 'proj-can',
+          projectName: 'cansellerai',
+          taskTitle: 'Takım Görevi',
+          agentPrompt: 'Analiz yap',
+          provider: 'claude',
+          model: 'claude-sonnet-5-5',
+          effort: 'high',
+          permissionMode: 'plan' as const,
+          useAgentTeam: true,
+        })),
+        dispose: vi.fn(),
+      },
+      voice: {
+        synthesize: vi.fn(async () => err({ type: 'local_tts_unavailable' as const, message: 'off' })),
+      },
+      taskService: { createTask },
+      listProjects: async () => PROJECTS,
+      commandHubPorts: { registerAgentTeam },
+      daemon: {
+        getStatus: async () => ({
+          supported: true,
+          installed: true,
+          running: true,
+          plistPath: '/tmp/test.plist',
+          bridgePort: 4321,
+        }),
+        installLaunchAgent: vi.fn(),
+        uninstallLaunchAgent: vi.fn(),
+        updateBridgeMeta,
+      },
+    });
+
+    await service.setSettings({ mediaDuckOnWake: false });
+    expect(updateBridgeMeta).toHaveBeenCalledWith({ mediaDuckOnWake: false });
+
+    const out = await service.sendMessage({
+      text: 'Can SellerAI işini Claude ile plan modunda ajan takımıyla yap',
+      source: 'desktop',
+      includeAudio: false,
+    });
+
+    expect(out.message.dispatchedTask?.provider).toBe('claude');
+    expect(out.message.dispatchedTask?.permissionMode).toBe('plan');
+    expect(registerAgentTeam).toHaveBeenCalledWith(
+      expect.objectContaining({
+        conversationId: 'conv-team',
+        projectId: 'proj-can',
+        taskId: 'task-team',
+      })
+    );
+    // Tek seferlik görev geçersiz kılması kalıcı ayarı bozmaz
+    expect(store.savedSettings.dispatchProvider).toBeNull();
+
+    service.dispose();
+  });
+
+  it('handles Wave 2A safety confirmation gate (voice + button) and pending agent permission approvals', async () => {
+    const cancelChat = vi.fn(async () => ({ ok: true }));
+    const resolveAgentPermissionPort = vi.fn(async () => ({ ok: true }));
+    const store = createMemoryStore({ withConversations: true });
+
+    const route = vi.fn(async (input: Parameters<HydrogenRouter['route']>[0]) => {
+      if (input.actionPort && input.userText.includes('durdur')) {
+        const res = await input.actionPort.execute(
+          { action: 'cancel_chat', args: { projectName: 'cansellerai' } },
+          { channel: input.channel ?? 'desktop', userText: input.userText, projects: input.projects }
+        );
+        return {
+          intent: 'chat' as const,
+          reply: res.summary,
+          ...(res.pendingConfirmation ? { pendingConfirmation: res.pendingConfirmation } : {}),
+        };
+      }
+      return { intent: 'chat' as const, reply: 'Normal yanıt' };
+    });
+
+    const service = new HeySovraService({
+      store,
+      router: { route, dispose: vi.fn() },
+      voice: {
+        synthesize: vi.fn(async () => err({ type: 'local_tts_unavailable' as const, message: 'off' })),
+      },
+      taskService: { createTask: vi.fn() },
+      listProjects: async () => PROJECTS,
+      resolveConversationMeta: async () => ({
+        projectId: 'proj-can',
+        projectName: 'cansellerai',
+        taskId: 'task-1',
+        taskTitle: 'Yama',
+        provider: 'claude',
+      }),
+      commandHubPorts: {
+        listActiveChats: async () => [
+          {
+            id: 'conv-active',
+            projectId: 'proj-can',
+            projectName: 'cansellerai',
+            title: 'Yama',
+            provider: 'claude',
+            status: 'running',
+            updatedAt: Date.now(),
+          },
+        ],
+        cancelChat,
+        listPendingPermissionsForConversation: async () => [
+          {
+            requestId: 'perm-req-1',
+            title: 'git push izni',
+            detail: 'origin/main üzerine gönder',
+            options: [
+              { optionId: 'allow_once', kind: 'allow_once' },
+              { optionId: 'reject_once', kind: 'reject_once' },
+            ],
+          },
+        ],
+        resolveAgentPermission: resolveAgentPermissionPort,
+      },
+    });
+
+    // 1. Riskli komut önce onay bekler, henüz yürütülmez
+    const first = await service.sendMessage({
+      text: 'cansellerai sohbetini durdur',
+      source: 'desktop',
+      includeAudio: false,
+    });
+    expect(first.state.pendingConfirmation?.actionType).toBe('cancel_chat');
+    expect(cancelChat).not.toHaveBeenCalled();
+
+    // 2. Sesli "evet" onayı gelince yürütülür ve pendingConfirmation temizlenir
+    const approved = await service.sendMessage({
+      text: 'Evet onayla',
+      source: 'desktop',
+      includeAudio: false,
+    });
+    expect(cancelChat).toHaveBeenCalledWith('conv-active');
+    expect(approved.state.pendingConfirmation).toBeNull();
+
+    // 3. Ajan izin bildirimi state.pendingPermissions içine düşer ve sesli "izin ver" ile onaylanır
+    await service.handleAgentEvent({
+      type: 'notification',
+      projectId: 'proj-can',
+      taskId: 'task-1',
+      conversationId: 'conv-active',
+      timestamp: Date.now(),
+      payload: { notificationType: 'permission_prompt', title: 'git push izni' },
+    });
+    const stateWithPerm = await service.getState({ channel: 'desktop' });
+    expect(stateWithPerm.pendingPermissions).toHaveLength(1);
+    expect(stateWithPerm.pendingPermissions?.[0]?.requestId).toBe('perm-req-1');
+
+    const voicePermRes = await service.sendMessage({
+      text: 'izin ver',
+      source: 'desktop',
+      includeAudio: false,
+    });
+    expect(resolveAgentPermissionPort).toHaveBeenCalledWith({
+      conversationId: 'conv-active',
+      requestId: 'perm-req-1',
+      approved: true,
+    });
+    expect(voicePermRes.state.pendingPermissions).toEqual([]);
+
+    // 4. Ekran/pano ekleri sendMessage ile yönlendiriciye güvenli şekilde iletilir
+    await service.sendMessage({
+      text: 'Ekrandaki hatayı açıkla',
+      source: 'mobile',
+      includeAudio: false,
+      attachments: [
+        { kind: 'clipboard', mimeType: 'text/plain', text: 'ReferenceError: foo is not defined' },
+      ],
+    });
+    const lastRouteCall = route.mock.calls.at(-1)?.[0];
+    expect(lastRouteCall?.attachmentTextBlocks?.join('\n')).toContain('ReferenceError: foo is not defined');
+
+    service.dispose();
+  });
+
+  it('streams multi-sentence TTS chunks in order (chunk 0 immediately) and aborts remaining chunks on cancelListen or new turn', async () => {
+    const longReply =
+      'İlk cümle hemen okunmaya hazır olmalı ve kullanıcı beklemeden ilk sesi duymalıdır. ' +
+      'İkinci cümle arka planda hazırlanırken akış kesintisiz biçimde sıraya alınmalıdır. ' +
+      'Üçüncü cümle de son parça olarak işaretlenip oynatma bitince akışı tamamlamalıdır.';
+
+    const synthResolvers: Array<() => void> = [];
+    const synthCalls: string[] = [];
+    const store = createMemoryStore();
+    const service = new HeySovraService({
+      store,
+      router: {
+        route: vi.fn(async () => ({ intent: 'chat' as const, reply: longReply })),
+        dispose: vi.fn(),
+      },
+      voice: {
+        synthesize: vi.fn(async ({ text }) => {
+          synthCalls.push(text);
+          await new Promise<void>((resolveFn) => {
+            synthResolvers.push(resolveFn);
+          });
+          return ok({ bytes: new Uint8Array([9, 8, 7]), mimeType: 'audio/wav', durationMs: 800 });
+        }),
+      },
+      taskService: { createTask: vi.fn() },
+      listProjects: async () => PROJECTS,
+    });
+
+    const audioEvents: HeySovraEvent[] = [];
+    const unsub = service.eventHost.resolve(undefined).subscribe((update) => {
+      const event = (update as { delta?: { event?: HeySovraEvent } }).delta?.event;
+      if (event?.type === 'audio') audioEvents.push(event);
+    });
+
+    await service.sendMessage({ text: 'Uzun anlat', source: 'desktop', includeAudio: true });
+
+    // Chunk 0 sentezi hemen başlamış olmalı; çözülünce hemen 0. parça yayınlanır.
+    await vi.waitFor(() => {
+      expect(synthCalls).toHaveLength(1);
+    });
+    synthResolvers.shift()?.();
+
+    await vi.waitFor(() => {
+      expect(audioEvents).toHaveLength(1);
+      expect(synthCalls).toHaveLength(2);
+    });
+    expect(audioEvents[0]?.chunkIndex).toBe(0);
+    expect(audioEvents[0]?.chunkCount).toBeGreaterThanOrEqual(2);
+    expect(audioEvents[0]?.isFinalChunk).toBe(false);
+
+    // 2. parça sentezlenirken cancelListen gelirse kalan parçalar anında iptal edilmeli.
+    await service.cancelListen({ channel: 'desktop' });
+    synthResolvers.shift()?.();
+    await new Promise((r) => setTimeout(r, 30));
+
+    expect(audioEvents).toHaveLength(1);
+    expect(synthCalls).toHaveLength(2);
+
+    // streamingTtsEnabled: false yapılınca tek parça halinde sentezlenir.
+    const updatedState = await service.setSettings({
+      streamingTtsEnabled: false,
+      channel: 'desktop',
+    });
+    expect(updatedState.streamingTtsEnabled).toBe(false);
+    audioEvents.length = 0;
+    synthCalls.length = 0;
+
+    await service.sendMessage({ text: 'Tek parça anlat', source: 'desktop', includeAudio: true });
+    await vi.waitFor(() => {
+      expect(synthCalls).toHaveLength(1);
+    });
+    synthResolvers.shift()?.();
+
+    await vi.waitFor(() => {
+      expect(audioEvents).toHaveLength(1);
+    });
+    expect(audioEvents[0]?.chunkIndex).toBe(0);
+    expect(audioEvents[0]?.chunkCount).toBe(1);
+    expect(audioEvents[0]?.isFinalChunk).toBe(true);
+
+    unsub();
+    service.dispose();
+  });
+
+  it('sets autoRelisten on voice-origin clarify and pendingConfirmation replies, respecting autoRelistenOnClarify setting', async () => {
+    const clarifyReply =
+      'Hangi projede işlem yapmamı istersin? ' +
+      'Birden fazla uygun proje gördüm ve yanlış projede değişiklik yapmamak için adını netleştirmeni bekliyorum. ' +
+      'Lütfen proje adını kısaca söyle.';
+
+    const f = createFixture({
+      transcript: 'testleri çalıştır',
+      decision: { intent: 'clarify', reply: clarifyReply },
+    });
+
+    // 1. Sesli giriş + clarify -> reply, sonuç ve son audio parçasında autoRelisten: true
+    const voiceRes = await f.service.processVoiceClip({
+      pcm16Base64: 'A'.repeat(64),
+      sampleRate: 16000,
+      mode: 'command',
+      source: 'desktop',
+      includeAudio: true,
+    });
+    expect(voiceRes.autoRelisten).toBe(true);
+
+    await vi.waitFor(() => {
+      const audioEvents = f.events.filter((e) => e.type === 'audio');
+      expect(audioEvents.some((e) => e.isFinalChunk === true)).toBe(true);
+    });
+    const audioEvents = f.events.filter((e) => e.type === 'audio');
+    const finalAudio = audioEvents.find((e) => e.isFinalChunk === true);
+    const nonFinalAudio = audioEvents.find((e) => e.isFinalChunk === false);
+    expect(finalAudio?.autoRelisten).toBe(true);
+    if (nonFinalAudio) {
+      expect(nonFinalAudio.autoRelisten).toBeUndefined();
+    }
+    const replyEvent = f.events.find((e) => e.type === 'reply');
+    expect(replyEvent?.autoRelisten).toBe(true);
+
+    // 2. Yazılı giriş + clarify -> autoRelisten kapalı
+    const typedRes = await f.service.sendMessage({
+      text: 'yazılı testleri çalıştır',
+      source: 'desktop',
+      includeAudio: false,
+    });
+    expect(typedRes.autoRelisten).toBeUndefined();
+
+    // 3. autoRelistenOnClarify: false ayarıyla sesli clarify'da bile autoRelisten kapanır
+    const disabledState = await f.service.setSettings({
+      autoRelistenOnClarify: false,
+      channel: 'desktop',
+    });
+    expect(disabledState.autoRelistenOnClarify).toBe(false);
+
+    const voiceDisabled = await f.service.processVoiceClip({
+      pcm16Base64: 'A'.repeat(64),
+      sampleRate: 16000,
+      mode: 'command',
+      source: 'desktop',
+      includeAudio: false,
+    });
+    expect(voiceDisabled.autoRelisten).toBeUndefined();
+
+    f.unsub();
+    f.service.dispose();
+  });
+
+  it('transcribePartial runs out-of-band without blocking exclusiveForChannel and enforces 3s timeout', async () => {
+    let releaseSlowRoute!: () => void;
+    const slowRouteDone = new Promise<void>((resolveFn) => {
+      releaseSlowRoute = resolveFn;
+    });
+
+    const store = createMemoryStore();
+    const cancelSession = vi.fn(async () => {});
+    let hangStt = false;
+    const service = new HeySovraService({
+      store,
+      router: {
+        route: vi.fn(async () => {
+          await slowRouteDone;
+          return { intent: 'chat' as const, reply: 'Tamamlandı.' };
+        }),
+        dispose: vi.fn(),
+      },
+      voice: {
+        streamingStt: {
+          startSession: vi.fn(async () => ok({ sessionId: 'partial-1', sampleRate: 16000 })),
+          pushChunk: vi.fn(async () => ok({ text: '', isEndpoint: false })),
+          finishSession: vi.fn(async (_sid, signal) => {
+            if (hangStt) {
+              return new Promise<never>((_resolve, reject) => {
+                signal?.addEventListener('abort', () => reject(new Error('aborted')));
+              });
+            }
+            return ok({ text: 'orkestra testlerini', languageCode: 'tr' });
+          }),
+          cancelSession,
+        },
+        synthesize: vi.fn(async () => ok({ bytes: new Uint8Array([1, 2]), mimeType: 'audio/wav' })),
+      },
+      taskService: { createTask: vi.fn() },
+      listProjects: async () => PROJECTS,
+    });
+
+    // Yavaş bir sendMessage kanal kilidini tutarken transcribePartial bloklanmadan anında dönmeli.
+    const slowTurn = service.sendMessage({
+      text: 'bekleyen iş',
+      source: 'desktop',
+      includeAudio: false,
+    });
+
+    const partial = await service.transcribePartial({
+      pcmBase64: 'A'.repeat(64),
+      sampleRate: 16000,
+      channel: 'desktop',
+    });
+    expect(partial.text).toBe('orkestra testlerini');
+
+    releaseSlowRoute();
+    await slowTurn;
+
+    // 3 sn zaman aşımı: STT takılırsa 3 saniyede güvenli biçimde boş metin döner, lastError kirletmez.
+    vi.useFakeTimers();
+    try {
+      hangStt = true;
+      const timedOutPromise = service.transcribePartial({
+        pcmBase64: 'A'.repeat(64),
+        sampleRate: 16000,
+        channel: 'desktop',
+      });
+      await vi.advanceTimersByTimeAsync(3_100);
+      const timedOut = await timedOutPromise;
+      expect(timedOut).toEqual({ text: '' });
+      const stateAfter = await service.getState({ channel: 'desktop' });
+      expect(stateAfter.lastError).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+
+    service.dispose();
+  });
+
+  it('wake_daemon.py enforces high-energy barge-in threshold (max(noise_floor*5, 2600)) for >=300ms and strict Hey/Dur Sovra match', () => {
+    const here = dirname(fileURLToPath(import.meta.url));
+    const scriptDir = resolve(here, '../../../../../resources/hey-sovra');
+    const pyCode = [
+      'import sys, json',
+      `sys.path.insert(0, ${JSON.stringify(scriptDir)})`,
+      'import wake_daemon as wd',
+      'assert abs(wd._barge_in_threshold(0.004) - (2600.0 / 32768.0)) < 1e-6',
+      'assert abs(wd._barge_in_threshold(0.025) - (0.025 * 5.0)) < 1e-6',
+      'assert wd.detect_barge_in_wake("Hey Sovra")[0] is True',
+      'assert wd.detect_barge_in_wake("Dur Sovra")[0] is True',
+      'assert wd.detect_barge_in_wake("Hey Sovra hava durumu") == (True, "hava durumu", "hey sovra")',
+      'assert wd.detect_barge_in_wake("ey sonra")[0] is False',
+      'assert wd.detect_barge_in_wake("merhaba sovra")[0] is False',
+      'gate = wd.BargeInGate()',
+      'f = b"\\x00\\x00" * 1600',
+      '# Normal hoparlor yankisi (RMS=0.05 < 0.0793) asla tetiklemez',
+      'for _ in range(10): assert gate.feed(f, 0.05, 0.004) is None',
+      '# Kisa darbe (<300ms, 2 kare) tetiklemez',
+      'assert gate.feed(f, 0.12, 0.004) is None',
+      'assert gate.feed(f, 0.12, 0.004) is None',
+      'for _ in range(6): assert gate.feed(f, 0.01, 0.004) is None',
+      '# >=300ms (3 kare) yuksek enerji + sessizlik -> aday kareleri dondurur',
+      'assert gate.feed(f, 0.14, 0.004) is None',
+      'assert gate.feed(f, 0.15, 0.004) is None',
+      'assert gate.feed(f, 0.16, 0.004) is None',
+      'out = None',
+      'for _ in range(5): out = out or gate.feed(f, 0.01, 0.004)',
+      'assert out is not None and len(out) >= 3',
+      'print(json.dumps({"ok": True, "captured": len(out)}))',
+    ].join('\n');
+
+    const stdout = execFileSync('python3', ['-c', pyCode], { encoding: 'utf8' });
+    const parsed = JSON.parse(stdout.trim()) as { ok: boolean; captured: number };
+    expect(parsed.ok).toBe(true);
+    expect(parsed.captured).toBeGreaterThanOrEqual(3);
+  });
+
+  it('forwards attachments from processVoiceClip across command, wake-in-command and wake-check paths and enforces schema bounds', async () => {
+    const validParsed = heySovraProcessVoiceClipInputSchema.safeParse({
+      pcm16Base64: 'A'.repeat(64),
+      sampleRate: 16000,
+      mode: 'command',
+      source: 'desktop',
+      attachments: [
+        { kind: 'clipboard', mimeType: 'text/plain', text: 'TypeError: boom' },
+      ],
+    });
+    expect(validParsed.success).toBe(true);
+
+    const tooManyParsed = heySovraProcessVoiceClipInputSchema.safeParse({
+      pcm16Base64: 'A'.repeat(64),
+      sampleRate: 16000,
+      mode: 'command',
+      source: 'desktop',
+      attachments: [
+        { kind: 'clipboard', mimeType: 'text/plain', text: '1' },
+        { kind: 'clipboard', mimeType: 'text/plain', text: '2' },
+        { kind: 'clipboard', mimeType: 'text/plain', text: '3' },
+        { kind: 'clipboard', mimeType: 'text/plain', text: '4' },
+      ],
+    });
+    expect(tooManyParsed.success).toBe(false);
+
+    const transcripts = [
+      'Ekrandaki hatayı açıkla',
+      'Hey Sovra panodaki hataya bak',
+      'Hey Sovra şu ekranı özetle',
+    ];
+    let transcriptIdx = 0;
+
+    const routedInputs: Array<{ attachmentTextBlocks?: readonly string[] }> = [];
+    const f = createFixture({
+      finishSessionImpl: async () =>
+        ok({ text: transcripts[transcriptIdx++] ?? '', languageCode: 'tr' }),
+      routeImpl: async (input) => {
+        routedInputs.push(input as { attachmentTextBlocks?: readonly string[] });
+        return { intent: 'chat' as const, reply: 'Ek bağlamı inceledim.' };
+      },
+    });
+
+    // 1. mode: 'command' (normal komut)
+    await f.service.processVoiceClip({
+      pcm16Base64: 'A'.repeat(64),
+      sampleRate: 16000,
+      mode: 'command',
+      source: 'desktop',
+      includeAudio: false,
+      attachments: [
+        { kind: 'clipboard', mimeType: 'text/plain', text: 'CLIP_ERR_COMMAND_1' },
+      ],
+    });
+    expect(routedInputs[0]?.attachmentTextBlocks?.join('\n')).toContain('CLIP_ERR_COMMAND_1');
+
+    // 2. mode: 'command' (uyandırma + komut birlikte)
+    await f.service.processVoiceClip({
+      pcm16Base64: 'A'.repeat(64),
+      sampleRate: 16000,
+      mode: 'command',
+      source: 'desktop',
+      includeAudio: false,
+      attachments: [
+        { kind: 'clipboard', mimeType: 'text/plain', text: 'CLIP_ERR_WAKE_IN_CMD_2' },
+      ],
+    });
+    expect(routedInputs[1]?.attachmentTextBlocks?.join('\n')).toContain('CLIP_ERR_WAKE_IN_CMD_2');
+
+    // 3. mode: 'wake-check' (uyandırma + komut)
+    await f.service.processVoiceClip({
+      pcm16Base64: 'A'.repeat(64),
+      sampleRate: 16000,
+      mode: 'wake-check',
+      source: 'wake-mobile',
+      includeAudio: false,
+      attachments: [
+        { kind: 'clipboard', mimeType: 'text/plain', text: 'CLIP_ERR_WAKE_CHECK_3' },
+      ],
+    });
+    expect(routedInputs[2]?.attachmentTextBlocks?.join('\n')).toContain('CLIP_ERR_WAKE_CHECK_3');
+
+    f.service.dispose();
+  });
+
+  it('steers an existing task via steer_task and re-announces when the follow-up turn finishes', async () => {
+    let clock = 1_700_000_000_000;
+    const steerer = vi.fn(async () => ({ ok: true as const }));
+    const f = createFixture({
+      withConversationsStore: true,
+      now: () => (clock += 1_000),
+      initialTrackedTasks: [
+        {
+          conversationId: 'conv-existing-1',
+          taskId: 'task-existing-1',
+          projectId: 'proj-can',
+          projectName: 'cansellerai',
+          taskTitle: 'Sipariş ekranı',
+          agentPrompt: 'Sipariş ekranını kur.',
+          provider: 'antigravity',
+          channel: 'desktop',
+          heySovraConversationId: 'hs-1',
+          status: 'completed',
+          dispatchedAt: clock - 30_000,
+          completedAt: clock - 10_000,
+          lastAssistantText: 'Sipariş ekranı hazır.',
+          announcedTurnKey: 'conv-existing-1::stop::Sipariş ekranı hazır.',
+        },
+      ],
+      routeImpl: async ({ recentTasks }) => {
+        const target = recentTasks?.find((t) => t.isTarget);
+        expect(target?.conversationId).toBe('conv-existing-1');
+        return {
+          intent: 'steer_task',
+          reply: 'Tamam, sipariş ekranı görevine filtre geliştirmesini ilettim.',
+          conversationId: 'conv-existing-1',
+          projectId: 'proj-can',
+          projectName: 'cansellerai',
+          taskTitle: 'Sipariş ekranı',
+          agentPrompt: 'Sipariş ekranına tarih filtresi de ekle.',
+        };
+      },
+    });
+    f.service.setConversationSteerer(steerer);
+
+    const steered = await f.service.sendMessage({
+      text: 'Buna tarih filtresi de ekle',
+      source: 'wake-mobile',
+      includeAudio: false,
+      targetConversationId: 'conv-existing-1',
+    });
+
+    expect(steerer).toHaveBeenCalledWith({
+      conversationId: 'conv-existing-1',
+      promptText: 'Sipariş ekranına tarih filtresi de ekle.',
+    });
+    expect(steered.message.intent).toBe('steer_task');
+    expect(steered.message.dispatchedTask?.actionKind).toBe('steered');
+    expect(steered.state.trackedTasks?.[0]).toMatchObject({
+      conversationId: 'conv-existing-1',
+      status: 'running',
+    });
+
+    await f.service.handleAgentEvent({
+      type: 'stop',
+      projectId: 'proj-can',
+      taskId: 'task-existing-1',
+      conversationId: 'conv-existing-1',
+      timestamp: clock + 5_000,
+      payload: { lastAssistantMessage: 'Tarih filtresi eklendi ve doğrulandı.' },
+    });
+
+    const audioAnn = f.events.find((e) => e.type === 'audio' && e.announcement === true);
+    expect(audioAnn?.channel).toBe('mobile');
+    expect(audioAnn?.dispatchedTask?.conversationId).toBe('conv-existing-1');
+    expect(audioAnn?.announcementText).toContain('Tarih filtresi eklendi');
+
+    f.unsub();
+    f.service.dispose();
+  });
+
+  it('creates a brand new local project and dispatches its initial autonomous task on create_project', async () => {
+    const projectCreator = vi.fn(async ({ name }: { name: string }) => ({
+      ok: true as const,
+      created: true,
+      project: {
+        id: 'proj-new-watch',
+        name,
+        path: `/Users/selim/projects/${name}`,
+        baseRef: null,
+        repositoryWorkspaceId: 'ws-new-watch',
+      },
+    }));
+    const starter = vi.fn(async () => {});
+    const f = createFixture({
+      withConversationsStore: true,
+      startDispatchedConversation: starter,
+      decision: {
+        intent: 'create_project',
+        reply: 'Tamam, Fatura Takip projesini oluşturup görevi başlattım.',
+        newProjectName: 'Fatura Takip',
+        taskTitle: 'Gelir gider tablosu kur',
+        agentPrompt: 'Basit bir gelir gider takip ekranı hazırla.',
+      },
+    });
+    f.service.setLocalProjectCreator(projectCreator);
+
+    const out = await f.service.sendMessage({
+      text: 'Yeni bir proje başlat adı Fatura Takip olsun, içine gelir gider tablosu kur',
+      source: 'wake-mobile',
+      includeAudio: false,
+    });
+
+    expect(projectCreator).toHaveBeenCalledWith({ name: 'Fatura Takip' });
+    expect(out.message.intent).toBe('create_project');
+    expect(out.message.dispatchedTask?.projectName).toBe('Fatura Takip');
+    expect(out.message.dispatchedTask?.actionKind).toBe('created_project');
+    expect(starter).toHaveBeenCalledTimes(1);
 
     f.unsub();
     f.service.dispose();

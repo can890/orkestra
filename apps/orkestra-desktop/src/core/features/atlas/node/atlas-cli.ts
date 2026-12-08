@@ -107,6 +107,8 @@ export type AtlasCliDeps = {
   resolveExecutable(): Promise<string | null>;
   /** Alt süreç ortamı (kullanıcının kabuk ortamı + genişletilmiş PATH). */
   env(): NodeJS.ProcessEnv;
+  /** Testler için platform geçersiz kılma (varsayılan: `process.platform`). */
+  platform?: NodeJS.Platform;
 };
 
 export type AtlasDetection = {
@@ -160,8 +162,27 @@ export class AtlasCli {
     return { available: true, executable, message: null };
   }
 
-  context(maxChars: number = ATLAS_LIMITS.maxOutputChars): Promise<Result<string, AtlasError>> {
-    return this.read(['baglam', '--cevrimdisi'], { timeoutMs: CONTEXT_TIMEOUT_MS, maxChars });
+  async context(
+    maxChars: number = ATLAS_LIMITS.maxOutputChars
+  ): Promise<Result<string, AtlasError>> {
+    const platform = this.deps.platform ?? process.platform;
+    if (platform === 'linux') {
+      return this.read(['baglam'], { timeoutMs: CONTEXT_TIMEOUT_MS, maxChars });
+    }
+    const offline = await this.read(['baglam', '--cevrimdisi'], {
+      timeoutMs: CONTEXT_TIMEOUT_MS,
+      maxChars,
+    });
+    if (
+      !offline.success &&
+      offline.error.code === 'failed' &&
+      /(?:unrecognized arguments|unknown option|unknown flag|invalid option|bilinmeyen)/i.test(
+        offline.error.message
+      )
+    ) {
+      return this.read(['baglam'], { timeoutMs: CONTEXT_TIMEOUT_MS, maxChars });
+    }
+    return offline;
   }
 
   openItems(): Promise<Result<string, AtlasError>> {

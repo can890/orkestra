@@ -771,6 +771,14 @@
   color: var(--sv-accent-strong);
 }
 
+.set-value.is-warn {
+  color: var(--sv-warn);
+}
+
+.set-value.is-danger {
+  color: var(--sv-danger);
+}
+
 .set-note {
   margin: 8px 6px 0;
   font-size: 12.5px;

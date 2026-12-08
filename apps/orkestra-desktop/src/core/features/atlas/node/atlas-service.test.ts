@@ -319,4 +319,44 @@ describe('AtlasService with a fake atlas CLI', () => {
     expect(gated.success).toBe(false);
     if (!gated.success) expect(gated.error.code).toBe('disabled');
   });
+
+  it('runs atlas baglam without --cevrimdisi on Linux and falls back on unrecognized flag errors', async () => {
+    const linuxCalls: string[][] = [];
+    const linuxCli = new AtlasCli({
+      platform: 'linux',
+      resolveExecutable: async () => '/usr/local/bin/atlas',
+      env: () => ({}),
+      runner: async (_exe, args) => {
+        linuxCalls.push([...args]);
+        return { exitCode: 0, stdout: '# Atlas Linux', stderr: '', timedOut: false, notFound: false };
+      },
+    });
+    const linuxRes = await linuxCli.context();
+    expect(linuxRes.success).toBe(true);
+    expect(linuxCalls).toEqual([['baglam']]);
+
+    const macCalls: string[][] = [];
+    const macCli = new AtlasCli({
+      platform: 'darwin',
+      resolveExecutable: async () => '/usr/local/bin/atlas',
+      env: () => ({}),
+      runner: async (_exe, args) => {
+        macCalls.push([...args]);
+        if (args.includes('--cevrimdisi')) {
+          return {
+            exitCode: 2,
+            stdout: '',
+            stderr: 'error: unrecognized arguments: --cevrimdisi',
+            timedOut: false,
+            notFound: false,
+          };
+        }
+        return { exitCode: 0, stdout: '# Atlas Fallback', stderr: '', timedOut: false, notFound: false };
+      },
+    });
+    const macRes = await macCli.context();
+    expect(macRes.success).toBe(true);
+    if (macRes.success) expect(macRes.data).toContain('Atlas Fallback');
+    expect(macCalls).toEqual([['baglam', '--cevrimdisi'], ['baglam']]);
+  });
 });

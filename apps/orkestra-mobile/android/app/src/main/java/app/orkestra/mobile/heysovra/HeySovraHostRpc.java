@@ -16,9 +16,12 @@ import java.security.GeneralSecurityException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
@@ -26,6 +29,7 @@ import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
@@ -33,7 +37,8 @@ import org.json.JSONObject;
 /**
  * Ekran kapalıyken (WebView kapalı olsa dahi) masaüstüne `channel: "heySovra"` üzerinden
  * kalıcı ve otomatik yeniden bağlanan şifreli RPC istemcisi.
- * `heySovra.processVoiceClip` çağrılarını mevcut `MiniWebSocket` + `RemoteCrypto` el sıkışmasıyla yürütür.
+ * Paralel (Happy-Eyeballs) adres denemesi, bilgisayar başına unsupported/auth soğuması
+ * ve çoklu bilgisayar (Mac ↔ Huawei) hızlı geçişi destekler.
  */
 public final class HeySovraHostRpc {
     private static final String TAG = "HeySovraRpc";
@@ -41,6 +46,9 @@ public final class HeySovraHostRpc {
     public static final String EVENTS_TOPIC = "heySovra.events";
     public static final String PROCESS_VOICE_CLIP_PATH = "heySovra.processVoiceClip";
     public static final String SEND_MESSAGE_PATH = "heySovra.sendMessage";
+    public static final String CLAIM_WAKE_PATH = "heySovra.claimWake";
+    public static final String RESOLVE_CONFIRMATION_PATH = "heySovra.resolveConfirmation";
+    public static final String RESOLVE_AGENT_PERMISSION_PATH = "heySovra.resolveAgentPermission";
     public static final int MAX_PCM_BASE64_LENGTH = 2_400_000;
 
     public static final String STATE_CONNECTED = "connected";
@@ -51,15 +59,19 @@ public final class HeySovraHostRpc {
     private static final String CLIENT_NAME = "Android (Hey Sovra)";
     private static final long PING_INTERVAL_MS = 25_000L;
     private static final int IDLE_TIMEOUT_MS = 70_000;
-    private static final int LAN_CONNECT_TIMEOUT_MS = 2_000;
-    private static final int TUNNEL_CONNECT_TIMEOUT_MS = 12_000;
-    private static final int DISCOVERY_TIMEOUT_MS = 6_000;
+    static final int LAN_CONNECT_TIMEOUT_MS = 2_000;
+    static final int TUNNEL_CONNECT_TIMEOUT_MS = 3_500;
+    static final long TUNNEL_STAGGER_DELAY_MS = 250L;
+    static final long DIAL_RACE_TIMEOUT_MS = 3_800L;
+    private static final int DISCOVERY_TIMEOUT_MS = 3_500;
     private static final int DISCOVERY_MAX_BYTES = 256 * 1024;
     private static final long DISCOVERY_MIN_INTERVAL_MS = 15_000L;
-    private static final long UNSUPPORTED_RETRY_MS = 30 * 60_000L;
+    static final long UNSUPPORTED_RETRY_MS = 30 * 60_000L;
     static final long AUTH_REJECTED_COOLDOWN_MS = 5 * 60_000L;
     private static final long COMMAND_RPC_TIMEOUT_MS = 35_000L;
     private static final long WAKE_CHECK_RPC_TIMEOUT_MS = 15_000L;
+    private static final long CLAIM_WAKE_RPC_TIMEOUT_MS = 1_500L;
+    private static final long LONG_BACKOFF_POWER_SAVE_THRESHOLD_MS = 8_000L;
     private static final long[] BACKOFF_MS = {1_500, 3_000, 8_000, 20_000, 45_000, 90_000};
 
     public interface StatusListener {
@@ -68,6 +80,162 @@ public final class HeySovraHostRpc {
 
     public interface EventListener {
         void onAnnouncementAudio(String messageId, String audioBase64, String audioMimeType, String text);
+
+        default void onAudioChunk(AudioChunkEvent chunk) {}
+
+        default void onReplyAutoRelisten(String messageId, boolean autoRelisten) {}
+
+        default void onApprovalStateChanged(ApprovalStateSnapshot snapshot) {}
+
+        default void onClientAction(HeySovraPhoneActions.ClientAction action) {}
+
+        default void onClientAction(String messageId, HeySovraPhoneActions.ClientAction action) {
+            onClientAction(action);
+        }
+    }
+
+    /** Wave 3 sözleşmesi: akışlı (chunked) TTS ses parçası ve autoRelisten meta verisi. */
+    public static final class AudioChunkEvent {
+        public final String messageId;
+        public final String turnId;
+        public final String audioBase64;
+        public final String audioMimeType;
+        public final String text;
+        public final boolean announcement;
+        public final int chunkIndex;
+        public final int chunkCount;
+        public final boolean isFinalChunk;
+        public final boolean autoRelisten;
+
+        public AudioChunkEvent(
+                String messageId,
+                String turnId,
+                String audioBase64,
+                String audioMimeType,
+                String text,
+                boolean announcement,
+                int chunkIndex,
+                int chunkCount,
+                boolean isFinalChunk,
+                boolean autoRelisten) {
+            this.messageId = messageId == null ? "" : messageId.trim();
+            this.turnId = turnId == null ? "" : turnId.trim();
+            this.audioBase64 = audioBase64 == null ? "" : audioBase64.trim();
+            this.audioMimeType = (audioMimeType == null || audioMimeType.trim().isEmpty())
+                    ? "audio/wav"
+                    : audioMimeType.trim();
+            this.text = text == null ? "" : text.trim();
+            this.announcement = announcement;
+            this.chunkIndex = chunkIndex;
+            this.chunkCount = Math.max(0, chunkCount);
+            this.isFinalChunk = isFinalChunk;
+            this.autoRelisten = autoRelisten;
+        }
+
+        public String effectiveTurnKey() {
+            if (!turnId.isEmpty()) return turnId;
+            if (!messageId.isEmpty()) return messageId;
+            return "default";
+        }
+    }
+
+    /** Wave 2 sözleşmesi: `HeySovraPendingConfirmation`. */
+    public static final class PendingConfirmation {
+        public final String id;
+        public final String actionType;
+        public final String summary;
+        public final long createdAt;
+        public final long expiresAt;
+
+        public PendingConfirmation(
+                String id, String actionType, String summary, long createdAt, long expiresAt) {
+            this.id = id == null ? "" : id.trim();
+            this.actionType = actionType == null ? "" : actionType.trim();
+            this.summary = summary == null ? "" : summary.trim();
+            this.createdAt = createdAt;
+            this.expiresAt = expiresAt;
+        }
+
+        public static PendingConfirmation fromJson(JSONObject obj) {
+            if (obj == null) return null;
+            String id = obj.optString("id", "").trim();
+            String summary = obj.optString("summary", "").trim();
+            if (id.isEmpty() || summary.isEmpty()) return null;
+            return new PendingConfirmation(
+                    id,
+                    obj.optString("actionType", ""),
+                    summary,
+                    obj.optLong("createdAt", 0L),
+                    obj.optLong("expiresAt", 0L));
+        }
+    }
+
+    /** Wave 2 sözleşmesi: `HeySovraPendingPermission`. */
+    public static final class PendingPermission {
+        public final String requestId;
+        public final String conversationId;
+        public final String projectName;
+        public final String title;
+        public final String detail;
+        public final long createdAt;
+
+        public PendingPermission(
+                String requestId,
+                String conversationId,
+                String projectName,
+                String title,
+                String detail,
+                long createdAt) {
+            this.requestId = requestId == null ? "" : requestId.trim();
+            this.conversationId = conversationId == null ? "" : conversationId.trim();
+            this.projectName = projectName == null ? "" : projectName.trim();
+            this.title = title == null ? "" : title.trim();
+            this.detail = detail == null ? "" : detail.trim();
+            this.createdAt = createdAt;
+        }
+
+        public static PendingPermission fromJson(JSONObject obj) {
+            if (obj == null) return null;
+            String requestId = obj.optString("requestId", "").trim();
+            String conversationId = obj.optString("conversationId", "").trim();
+            String title = obj.optString("title", "").trim();
+            if (requestId.isEmpty() || conversationId.isEmpty()) return null;
+            return new PendingPermission(
+                    requestId,
+                    conversationId,
+                    obj.optString("projectName", ""),
+                    title.isEmpty() ? "Ajan izin isteği" : title,
+                    obj.optString("detail", ""),
+                    obj.optLong("createdAt", 0L));
+        }
+    }
+
+    /** `HeySovraState` içindeki bekleyen güvenlik onayı ve ajan izin istekleri özeti. */
+    public static final class ApprovalStateSnapshot {
+        public final PendingConfirmation pendingConfirmation;
+        public final List<PendingPermission> pendingPermissions;
+
+        public ApprovalStateSnapshot(
+                PendingConfirmation pendingConfirmation,
+                List<PendingPermission> pendingPermissions) {
+            this.pendingConfirmation = pendingConfirmation;
+            this.pendingPermissions = pendingPermissions == null
+                    ? Collections.emptyList()
+                    : Collections.unmodifiableList(new ArrayList<>(pendingPermissions));
+        }
+
+        public static ApprovalStateSnapshot empty() {
+            return new ApprovalStateSnapshot(null, Collections.emptyList());
+        }
+
+        public boolean hasAny() {
+            return pendingConfirmation != null || !pendingPermissions.isEmpty();
+        }
+    }
+
+    public interface PowerHintListener {
+        /** Uzun çevrimdışı geri çekilme uykusuna girerken true, uyanırken/bağlanırken false döner. */
+        void onBackoffSleepChanged(boolean sleeping);
     }
 
     interface HostProvider {
@@ -77,6 +245,10 @@ public final class HeySovraHostRpc {
     interface LastConnectedHostStore {
         String getLastConnectedHostId();
         void setLastConnectedHostId(String hostId);
+
+        default String getPreferredHostId() {
+            return "";
+        }
 
         default String getLastGoodAddress(String hostId) {
             return "";
@@ -97,6 +269,36 @@ public final class HeySovraHostRpc {
         }
     }
 
+    static final class DiscoveryResult {
+        final List<String> addresses;
+        final int port;
+
+        DiscoveryResult(List<String> addresses, int port) {
+            this.addresses = addresses == null ? Collections.emptyList() : addresses;
+            this.port = port;
+        }
+
+        static DiscoveryResult empty() {
+            return new DiscoveryResult(Collections.emptyList(), 0);
+        }
+    }
+
+    public static final class ClaimWakeResult {
+        public final boolean granted;
+        public final String owner;
+        public final boolean unsupported;
+
+        ClaimWakeResult(boolean granted, String owner, boolean unsupported) {
+            this.granted = granted;
+            this.owner = owner == null ? "" : owner;
+            this.unsupported = unsupported;
+        }
+
+        static ClaimWakeResult grantedFallback() {
+            return new ClaimWakeResult(true, "", true);
+        }
+    }
+
     public static final class VoiceClipResponse {
         public final boolean ok;
         public final boolean offline;
@@ -107,12 +309,17 @@ public final class HeySovraHostRpc {
         public final boolean wakeDetected;
         public final String commandText;
         public final String reply;
+        public final String replyMessageId;
         public final String audioBase64;
         public final String audioMimeType;
         public final String conversationId;
         public final boolean sessionEnded;
+        public final boolean autoRelisten;
         public final String dispatchedProjectName;
         public final String dispatchedTaskTitle;
+        public final HeySovraPhoneActions.ClientAction clientAction;
+        public final PendingConfirmation pendingConfirmation;
+        public final List<PendingPermission> pendingPermissions;
 
         private VoiceClipResponse(
                 boolean ok,
@@ -124,12 +331,17 @@ public final class HeySovraHostRpc {
                 boolean wakeDetected,
                 String commandText,
                 String reply,
+                String replyMessageId,
                 String audioBase64,
                 String audioMimeType,
                 String conversationId,
                 boolean sessionEnded,
+                boolean autoRelisten,
                 String dispatchedProjectName,
-                String dispatchedTaskTitle) {
+                String dispatchedTaskTitle,
+                HeySovraPhoneActions.ClientAction clientAction,
+                PendingConfirmation pendingConfirmation,
+                List<PendingPermission> pendingPermissions) {
             this.ok = ok;
             this.offline = offline;
             this.unsupported = unsupported;
@@ -139,24 +351,47 @@ public final class HeySovraHostRpc {
             this.wakeDetected = wakeDetected;
             this.commandText = commandText == null ? "" : commandText;
             this.reply = reply == null ? "" : reply;
+            this.replyMessageId = replyMessageId == null ? "" : replyMessageId;
             this.audioBase64 = audioBase64 == null ? "" : audioBase64;
             this.audioMimeType = audioMimeType == null ? "" : audioMimeType;
             this.conversationId = conversationId == null ? "" : conversationId;
             this.sessionEnded = sessionEnded;
+            this.autoRelisten = autoRelisten;
             this.dispatchedProjectName = dispatchedProjectName == null ? "" : dispatchedProjectName;
             this.dispatchedTaskTitle = dispatchedTaskTitle == null ? "" : dispatchedTaskTitle;
+            this.clientAction = clientAction;
+            this.pendingConfirmation = pendingConfirmation;
+            this.pendingPermissions = pendingPermissions == null
+                    ? Collections.emptyList()
+                    : Collections.unmodifiableList(new ArrayList<>(pendingPermissions));
         }
 
         static VoiceClipResponse offline(String message) {
-            return new VoiceClipResponse(false, true, false, message, "", "", false, "", "", "", "", "", false, "", "");
+            return new VoiceClipResponse(
+                    false, true, false, message, "", "", false, "", "", "", "", "", "", false, false, "", "",
+                    null, null, Collections.emptyList());
         }
 
         static VoiceClipResponse unsupported(String message) {
-            return new VoiceClipResponse(false, false, true, message, "", "", false, "", "", "", "", "", false, "", "");
+            return new VoiceClipResponse(
+                    false, false, true, message, "", "", false, "", "", "", "", "", "", false, false, "", "",
+                    null, null, Collections.emptyList());
         }
 
         static VoiceClipResponse failure(String message) {
-            return new VoiceClipResponse(false, false, false, message, "", "", false, "", "", "", "", "", false, "", "");
+            return new VoiceClipResponse(
+                    false, false, false, message, "", "", false, "", "", "", "", "", "", false, false, "", "",
+                    null, null, Collections.emptyList());
+        }
+    }
+
+    private static final class DialWinner {
+        final String address;
+        final ActiveSession session;
+
+        DialWinner(String address, ActiveSession session) {
+            this.address = address;
+            this.session = session;
         }
     }
 
@@ -166,19 +401,22 @@ public final class HeySovraHostRpc {
     private final Object sleepLock = new Object();
     private final Object connectWaitLock = new Object();
     private final Map<String, String> lastGoodAddresses = new ConcurrentHashMap<>();
+    private final Map<String, List<String>> dynamicAddressesByHost = new ConcurrentHashMap<>();
+    private final Map<String, Integer> dynamicPortByHost = new ConcurrentHashMap<>();
+    private final Map<String, String> hostNamesByHost = new ConcurrentHashMap<>();
     private final Map<String, Long> lastDiscoveryByHost = new ConcurrentHashMap<>();
     private final Map<String, Long> authRejectedUntilMs = new ConcurrentHashMap<>();
-    private final ExecutorService eventExecutor = Executors.newSingleThreadExecutor(r -> {
-        Thread t = new Thread(r, "heysovra-event-dispatch");
-        t.setDaemon(true);
-        return t;
-    });
+    private final Map<String, Long> unsupportedUntilMs = new ConcurrentHashMap<>();
 
+    private volatile ExecutorService eventExecutor;
+    private volatile ExecutorService dialExecutor;
     private volatile EventListener eventListener;
+    private volatile PowerHintListener powerHintListener;
     private volatile boolean stopped = false;
     private volatile boolean wakeRequested = false;
     private volatile boolean reloadRequested = false;
     private volatile String lastConnectedHostId = "";
+    private volatile String preferredHostId = "";
     private volatile String connectionState = STATE_OFFLINE;
     private volatile ActiveSession activeSession;
     private Thread loopThread;
@@ -198,6 +436,11 @@ public final class HeySovraHostRpc {
                     @Override
                     public void setLastConnectedHostId(String hostId) {
                         prefs.setLastConnectedHostId(hostId);
+                    }
+
+                    @Override
+                    public String getPreferredHostId() {
+                        return prefs.getPreferredHostId();
                     }
 
                     @Override
@@ -223,13 +466,22 @@ public final class HeySovraHostRpc {
         this.hostProvider = hostProvider;
         this.statusListener = statusListener;
         this.lastConnectedHostStore = lastConnectedHostStore;
-        if (lastConnectedHostStore != null) {
-            try {
-                String saved = lastConnectedHostStore.getLastConnectedHostId();
-                this.lastConnectedHostId = saved == null ? "" : saved;
-            } catch (RuntimeException ignored) {
-                this.lastConnectedHostId = "";
-            }
+        loadStoredHostPreferences();
+    }
+
+    private void loadStoredHostPreferences() {
+        if (lastConnectedHostStore == null) return;
+        try {
+            String saved = lastConnectedHostStore.getLastConnectedHostId();
+            this.lastConnectedHostId = saved == null ? "" : saved;
+        } catch (RuntimeException ignored) {
+            this.lastConnectedHostId = "";
+        }
+        try {
+            String pref = lastConnectedHostStore.getPreferredHostId();
+            this.preferredHostId = pref == null ? "" : pref;
+        } catch (RuntimeException ignored) {
+            this.preferredHostId = "";
         }
     }
 
@@ -237,13 +489,37 @@ public final class HeySovraHostRpc {
         this.eventListener = listener;
     }
 
+    public void setPowerHintListener(PowerHintListener listener) {
+        this.powerHintListener = listener;
+    }
+
     public synchronized void start() {
-        if (loopThread != null) return;
+        if (loopThread != null && loopThread.isAlive() && !stopped) return;
         stopped = false;
         connectionState = STATE_OFFLINE;
-        loopThread = new Thread(this::connectionLoop, "heysovra-host-rpc");
-        loopThread.setDaemon(true);
-        loopThread.start();
+        loadStoredHostPreferences();
+        ensureExecutors();
+        Thread t = new Thread(this::connectionLoop, "heysovra-host-rpc");
+        t.setDaemon(true);
+        loopThread = t;
+        t.start();
+    }
+
+    private void ensureExecutors() {
+        if (eventExecutor == null || eventExecutor.isShutdown()) {
+            eventExecutor = Executors.newSingleThreadExecutor(r -> {
+                Thread t = new Thread(r, "heysovra-event-dispatch");
+                t.setDaemon(true);
+                return t;
+            });
+        }
+        if (dialExecutor == null || dialExecutor.isShutdown()) {
+            dialExecutor = Executors.newCachedThreadPool(r -> {
+                Thread t = new Thread(r, "heysovra-dial");
+                t.setDaemon(true);
+                return t;
+            });
+        }
     }
 
     public boolean isConnected() {
@@ -255,15 +531,44 @@ public final class HeySovraHostRpc {
         return connectionState;
     }
 
+    public String getConnectedHostId() {
+        ActiveSession s = activeSession;
+        return (s != null && !s.closed) ? s.host.hostId : "";
+    }
+
+    public String getConnectedHostName() {
+        ActiveSession s = activeSession;
+        if (s == null || s.closed) return "";
+        String known = hostNamesByHost.get(s.host.hostId);
+        if (known != null && !known.isEmpty()) return known;
+        return s.host.hostName;
+    }
+
     public void reloadHosts() {
         reloadRequested = true;
         authRejectedUntilMs.clear();
+        unsupportedUntilMs.clear();
+        lastGoodAddresses.clear();
+        lastDiscoveryByHost.clear();
+        dynamicAddressesByHost.clear();
+        dynamicPortByHost.clear();
+        loadStoredHostPreferences();
         if (STATE_UNSUPPORTED.equals(connectionState)) {
             connectionState = STATE_OFFLINE;
         }
         ActiveSession current = activeSession;
-        if (current != null && hostProvider.resolveHosts().isEmpty()) {
-            current.closeAsync();
+        if (current != null) {
+            List<HostConfig> hosts = hostProvider.resolveHosts();
+            boolean stillPaired = false;
+            for (HostConfig h : hosts) {
+                if (h != null && current.host.hostId.equals(h.hostId)) {
+                    stillPaired = true;
+                    break;
+                }
+            }
+            if (hosts.isEmpty() || !stillPaired) {
+                current.closeAsync();
+            }
         }
         wakeUp();
     }
@@ -275,14 +580,28 @@ public final class HeySovraHostRpc {
         }
     }
 
-    public void shutdown() {
+    public synchronized void shutdown() {
         stopped = true;
         ActiveSession current = activeSession;
         if (current != null) {
             current.closeAsync();
         }
-        eventExecutor.shutdownNow();
+        ExecutorService evt = eventExecutor;
+        if (evt != null) {
+            evt.shutdownNow();
+            eventExecutor = null;
+        }
+        ExecutorService dial = dialExecutor;
+        if (dial != null) {
+            dial.shutdownNow();
+            dialExecutor = null;
+        }
+        Thread lt = loopThread;
+        loopThread = null;
         wakeUp();
+        if (lt != null && lt.isAlive()) {
+            lt.interrupt();
+        }
         synchronized (connectWaitLock) {
             connectWaitLock.notifyAll();
         }
@@ -295,6 +614,17 @@ public final class HeySovraHostRpc {
             String mode,
             String source,
             boolean includeAudio) {
+        return processVoiceClip(pcm16Base64, sampleRate, mode, source, includeAudio, null);
+    }
+
+    /** `heySovra.processVoiceClip` çağrısını isteğe bağlı ekran/pano/görsel ekleriyle gönderir. */
+    public VoiceClipResponse processVoiceClip(
+            String pcm16Base64,
+            int sampleRate,
+            String mode,
+            String source,
+            boolean includeAudio,
+            List<HeySovraContextCapture.Attachment> attachments) {
         if (pcm16Base64 == null || pcm16Base64.length() < 16) {
             return VoiceClipResponse.failure("Boş ses kaydı");
         }
@@ -314,20 +644,18 @@ public final class HeySovraHostRpc {
             return VoiceClipResponse.offline("Masaüstü çevrimdışı");
         }
         try {
-            JSONObject input = new JSONObject()
-                    .put("pcm16Base64", pcm16Base64)
-                    .put("sampleRate", sampleRate)
-                    .put("mode", mode)
-                    .put("source", source)
-                    .put("includeAudio", includeAudio);
+            JSONObject input = buildProcessVoiceClipInput(
+                    pcm16Base64, sampleRate, mode, source, includeAudio, attachments);
             long timeoutMs = "command".equals(mode) ? COMMAND_RPC_TIMEOUT_MS : WAKE_CHECK_RPC_TIMEOUT_MS;
             JSONObject result = session.call(PROCESS_VOICE_CLIP_PATH, input, timeoutMs);
             VoiceClipResponse parsed = parseVoiceClipResponse(result, session.host.hostId);
             long elapsedMs = System.currentTimeMillis() - startedAt;
+            int attachmentCount = attachments != null ? attachments.size() : 0;
             logI("processVoiceClip done host=" + session.host.hostName
                     + " mode=" + mode
                     + " source=" + source
                     + " b64Len=" + pcm16Base64.length()
+                    + " attachments=" + attachmentCount
                     + " elapsedMs=" + elapsedMs
                     + " ok=" + parsed.ok
                     + " wake=" + parsed.wakeDetected
@@ -353,11 +681,49 @@ public final class HeySovraHostRpc {
         }
     }
 
+    static JSONObject buildProcessVoiceClipInput(
+            String pcm16Base64,
+            int sampleRate,
+            String mode,
+            String source,
+            boolean includeAudio,
+            List<HeySovraContextCapture.Attachment> attachments) throws Exception {
+        JSONObject input = new JSONObject()
+                .put("pcm16Base64", pcm16Base64)
+                .put("sampleRate", sampleRate)
+                .put("mode", mode)
+                .put("source", source)
+                .put("includeAudio", includeAudio);
+        if (attachments != null && !attachments.isEmpty()) {
+            JSONArray arr = new JSONArray();
+            for (HeySovraContextCapture.Attachment att : attachments) {
+                if (att != null) arr.put(att.toJson());
+            }
+            if (arr.length() > 0) {
+                input.put("attachments", arr);
+            }
+        }
+        return input;
+    }
+
     /** Kayan overlay panelinden yazılan metni `heySovra.sendMessage` ile masaüstüne gönderir. */
     public VoiceClipResponse sendMessage(String text, String source, boolean includeAudio) {
+        return sendMessage(text, source, includeAudio, null);
+    }
+
+    /** Kayan overlay panelinden metin ve isteğe bağlı ekran/pano/görsel eklerini gönderir. */
+    public VoiceClipResponse sendMessage(
+            String text,
+            String source,
+            boolean includeAudio,
+            List<HeySovraContextCapture.Attachment> attachments) {
         String cleanText = text == null ? "" : text.trim();
-        if (cleanText.isEmpty()) {
+        boolean hasAttachments = attachments != null && !attachments.isEmpty();
+        if (cleanText.isEmpty() && !hasAttachments) {
             return VoiceClipResponse.failure("Boş mesaj gönderilemez");
+        }
+        if (cleanText.isEmpty()) {
+            cleanText = "Ekteki içeriği incele";
         }
         if (cleanText.length() > 4_000) {
             cleanText = cleanText.substring(0, 4_000);
@@ -375,12 +741,23 @@ public final class HeySovraHostRpc {
                     .put("text", cleanText)
                     .put("source", source != null && !source.isEmpty() ? source : "wake-mobile")
                     .put("includeAudio", includeAudio);
+            if (hasAttachments) {
+                JSONArray arr = new JSONArray();
+                for (HeySovraContextCapture.Attachment att : attachments) {
+                    if (att != null) arr.put(att.toJson());
+                }
+                if (arr.length() > 0) {
+                    input.put("attachments", arr);
+                }
+            }
             JSONObject result = session.call(SEND_MESSAGE_PATH, input, COMMAND_RPC_TIMEOUT_MS);
             VoiceClipResponse parsed = parseSendMessageResponse(result, session.host.hostId, cleanText);
             logI("sendMessage done host=" + session.host.hostName
                     + " elapsedMs=" + (System.currentTimeMillis() - startedAt)
                     + " ok=" + parsed.ok
                     + " replyLen=" + parsed.reply.length()
+                    + " attachments=" + (hasAttachments ? attachments.size() : 0)
+                    + " clientAction=" + (parsed.clientAction != null ? parsed.clientAction.type : "none")
                     + " sessionEnded=" + parsed.sessionEnded
                     + (parsed.error.isEmpty() ? "" : " err=" + parsed.error));
             return parsed;
@@ -394,21 +771,157 @@ public final class HeySovraHostRpc {
         }
     }
 
+    /** Bekleyen güvenlik onayını (`heySovra.resolveConfirmation`) onaylar veya iptal eder. */
+    public VoiceClipResponse resolveConfirmation(String id, boolean approved) {
+        String cleanId = id == null ? "" : id.trim();
+        if (cleanId.isEmpty()) {
+            return VoiceClipResponse.failure("Onay kimliği eksik");
+        }
+        ActiveSession session = waitForSession(6_000L);
+        if (session == null) {
+            if (STATE_UNSUPPORTED.equals(connectionState)) {
+                return VoiceClipResponse.unsupported("Masaüstü Hey Sovra kanalını desteklemiyor");
+            }
+            return VoiceClipResponse.offline("Masaüstü çevrimdışı");
+        }
+        try {
+            JSONObject input = new JSONObject()
+                    .put("id", cleanId)
+                    .put("approved", approved)
+                    .put("channel", "mobile");
+            JSONObject result = session.call(RESOLVE_CONFIRMATION_PATH, input, COMMAND_RPC_TIMEOUT_MS);
+            return parseStateResolutionResponse(result, session.host.hostId);
+        } catch (TimeoutException timeout) {
+            return VoiceClipResponse.failure("Masaüstü zamanında yanıt vermedi");
+        } catch (IOException io) {
+            return VoiceClipResponse.offline("Masaüstü bağlantısı koptu");
+        } catch (Exception error) {
+            String msg = error.getMessage();
+            return VoiceClipResponse.failure(msg != null && !msg.isEmpty() ? msg : "Onay işlemi tamamlanamadı");
+        }
+    }
+
+    /** Bekleyen ajan izin isteğini (`heySovra.resolveAgentPermission`) onaylar veya reddeder. */
+    public VoiceClipResponse resolveAgentPermission(
+            String requestId, String conversationId, boolean approved) {
+        String cleanReqId = requestId == null ? "" : requestId.trim();
+        String cleanConvId = conversationId == null ? "" : conversationId.trim();
+        if (cleanReqId.isEmpty() || cleanConvId.isEmpty()) {
+            return VoiceClipResponse.failure("İzin isteği bilgileri eksik");
+        }
+        ActiveSession session = waitForSession(6_000L);
+        if (session == null) {
+            if (STATE_UNSUPPORTED.equals(connectionState)) {
+                return VoiceClipResponse.unsupported("Masaüstü Hey Sovra kanalını desteklemiyor");
+            }
+            return VoiceClipResponse.offline("Masaüstü çevrimdışı");
+        }
+        try {
+            JSONObject input = new JSONObject()
+                    .put("requestId", cleanReqId)
+                    .put("conversationId", cleanConvId)
+                    .put("approved", approved)
+                    .put("channel", "mobile");
+            JSONObject result = session.call(RESOLVE_AGENT_PERMISSION_PATH, input, COMMAND_RPC_TIMEOUT_MS);
+            return parseStateResolutionResponse(result, session.host.hostId);
+        } catch (TimeoutException timeout) {
+            return VoiceClipResponse.failure("Masaüstü zamanında yanıt vermedi");
+        } catch (IOException io) {
+            return VoiceClipResponse.offline("Masaüstü bağlantısı koptu");
+        } catch (Exception error) {
+            String msg = error.getMessage();
+            return VoiceClipResponse.failure(msg != null && !msg.isEmpty() ? msg : "İzin yanıtı gönderilemedi");
+        }
+    }
+
+    /**
+     * Tek Beyin uyanma hakemliği: oda içinde Mac zaten uyandıysa telefonun sessizce geri çekilmesi
+     * için isteğe bağlı `heySovra.claimWake` çağrısını dener. Eski sunucular (method-not-found)
+     * sessizce tolere edilir ve telefon uyanmaya devam eder.
+     */
+    public ClaimWakeResult claimWake(String channel, String source) {
+        ActiveSession session = activeSession;
+        if (session == null || session.closed) {
+            return ClaimWakeResult.grantedFallback();
+        }
+        try {
+            JSONObject input = new JSONObject()
+                    .put("channel", channel != null && !channel.isEmpty() ? channel : "mobile")
+                    .put("source", source != null && !source.isEmpty() ? source : "wake-mobile");
+            JSONObject result = session.call(CLAIM_WAKE_PATH, input, CLAIM_WAKE_RPC_TIMEOUT_MS);
+            return parseClaimWakeResult(result);
+        } catch (Exception ignored) {
+            // Eski masaüstü sürümleri `heySovra.claimWake` bilmez; mevcut davranışı bozmadan izin ver.
+            return ClaimWakeResult.grantedFallback();
+        }
+    }
+
+    static ClaimWakeResult parseClaimWakeResult(JSONObject raw) {
+        if (raw == null) return ClaimWakeResult.grantedFallback();
+        JSONObject payload = raw;
+        if (raw.has("success") && raw.opt("success") instanceof Boolean) {
+            if (!raw.optBoolean("success")) {
+                return ClaimWakeResult.grantedFallback();
+            }
+            JSONObject data = raw.optJSONObject("data");
+            if (data != null) payload = data;
+        }
+        boolean granted = true;
+        if (payload.has("granted")) {
+            granted = payload.optBoolean("granted", true);
+        } else if (payload.has("claimed")) {
+            granted = payload.optBoolean("claimed", true);
+        } else if (payload.has("allowed")) {
+            granted = payload.optBoolean("allowed", true);
+        }
+        if (payload.optBoolean("suppressed", false)) {
+            granted = false;
+        }
+        String owner = firstNonEmptyString(payload, "activeOwner", "owner", "claimedBy");
+        return new ClaimWakeResult(granted, owner, false);
+    }
+
+    private static String firstNonEmptyString(JSONObject obj, String... keys) {
+        if (obj == null || keys == null) return "";
+        for (String key : keys) {
+            if (obj.isNull(key)) continue;
+            Object val = obj.opt(key);
+            if (val instanceof String) {
+                String trimmed = ((String) val).trim();
+                if (!trimmed.isEmpty()) return trimmed;
+            }
+        }
+        return "";
+    }
+
     private ActiveSession waitForSession(long maxWaitMs) {
         ActiveSession existing = activeSession;
         if (existing != null && !existing.closed) return existing;
-        if (STATE_UNSUPPORTED.equals(connectionState)) return null;
+
+        long now = System.currentTimeMillis();
+        List<HostConfig> currentHosts = hostProvider.resolveHosts();
+        if (STATE_UNSUPPORTED.equals(connectionState)) {
+            if (!reloadRequested && allHostsUnsupported(currentHosts, unsupportedUntilMs, now)) {
+                return null;
+            }
+            connectionState = STATE_OFFLINE;
+        }
+
         wakeUp();
-        long deadline = System.currentTimeMillis() + maxWaitMs;
+        long deadline = now + maxWaitMs;
         synchronized (connectWaitLock) {
             while (!stopped) {
                 ActiveSession s = activeSession;
                 if (s != null && !s.closed) return s;
-                if (STATE_UNSUPPORTED.equals(connectionState)) return null;
+                if (STATE_UNSUPPORTED.equals(connectionState)
+                        && !reloadRequested
+                        && allHostsUnsupported(hostProvider.resolveHosts(), unsupportedUntilMs, System.currentTimeMillis())) {
+                    return null;
+                }
                 long left = deadline - System.currentTimeMillis();
                 if (left <= 0) return null;
                 try {
-                    connectWaitLock.wait(Math.min(left, 500L));
+                    connectWaitLock.wait(Math.min(left, 250L));
                 } catch (InterruptedException ignored) {
                     Thread.currentThread().interrupt();
                     return null;
@@ -420,113 +933,211 @@ public final class HeySovraHostRpc {
 
     private void connectionLoop() {
         int attempt = 0;
-        while (!stopped) {
-            reloadRequested = false;
-            List<HostConfig> hosts = hostProvider.resolveHosts();
-            if (hosts.isEmpty()) {
-                connectionState = STATE_OFFLINE;
-                notifyStatus(false, "", STATE_OFFLINE, "Eşleşmiş bilgisayar bulunamadı");
-                sleep(5_000L);
-                continue;
-            }
-            List<HostConfig> orderedHosts = orderHostsForReconnect(
-                    hosts, lastConnectedHostId, authRejectedUntilMs, System.currentTimeMillis());
-            boolean establishedAny = false;
-            boolean unsupportedAny = false;
-            String unsupportedHostId = "";
-            for (HostConfig host : orderedHosts) {
-                if (stopped || reloadRequested) break;
-                try {
-                    if (tryHost(host)) {
-                        establishedAny = true;
-                        break;
+        try {
+            while (!stopped) {
+                reloadRequested = false;
+                loadStoredHostPreferences();
+                List<HostConfig> hosts = hostProvider.resolveHosts();
+                if (hosts.isEmpty()) {
+                    connectionState = STATE_OFFLINE;
+                    notifyStatus(false, "", STATE_OFFLINE, "Eşleşmiş bilgisayar bulunamadı");
+                    sleepWithPowerHint(5_000L, false);
+                    continue;
+                }
+                long now = System.currentTimeMillis();
+                List<HostConfig> orderedHosts = orderHostsForReconnect(
+                        hosts,
+                        preferredHostId,
+                        lastConnectedHostId,
+                        authRejectedUntilMs,
+                        unsupportedUntilMs,
+                        now);
+                boolean establishedAny = false;
+                String lastUnsupportedHostId = "";
+                for (HostConfig host : orderedHosts) {
+                    if (stopped || reloadRequested) break;
+                    try {
+                        if (tryHost(host)) {
+                            establishedAny = true;
+                            break;
+                        }
+                    } catch (UnsupportedChannelException unsupported) {
+                        unsupportedUntilMs.put(host.hostId, System.currentTimeMillis() + UNSUPPORTED_RETRY_MS);
+                        lastUnsupportedHostId = host.hostId;
+                        logW("Host marked unsupported for " + (UNSUPPORTED_RETRY_MS / 60_000L)
+                                + "m host=" + host.hostName + "; trying next host");
                     }
-                } catch (UnsupportedChannelException unsupported) {
-                    unsupportedAny = true;
-                    unsupportedHostId = host.hostId;
+                }
+                if (stopped) break;
+                if (reloadRequested) {
+                    attempt = 0;
+                    continue;
+                }
+                if (establishedAny) {
+                    attempt = 0;
+                    sleepWithPowerHint(BACKOFF_MS[0], false);
+                    continue;
+                }
+                long afterNow = System.currentTimeMillis();
+                if (allHostsUnsupported(hosts, unsupportedUntilMs, afterNow)) {
+                    connectionState = STATE_UNSUPPORTED;
+                    String targetHostId = !lastUnsupportedHostId.isEmpty()
+                            ? lastUnsupportedHostId
+                            : hosts.get(0).hostId;
+                    notifyStatus(
+                            false,
+                            targetHostId,
+                            STATE_UNSUPPORTED,
+                            "Masaüstü Hey Sovra kanalını desteklemiyor");
+                    synchronized (connectWaitLock) {
+                        connectWaitLock.notifyAll();
+                    }
+                    long sleepMs = earliestUnsupportedExpiryDelayMs(hosts, unsupportedUntilMs, afterNow);
+                    sleepWithPowerHint(sleepMs, true);
+                    continue;
+                }
+                connectionState = STATE_OFFLINE;
+                notifyStatus(false, "", STATE_OFFLINE, "Masaüstü çevrimdışı");
+                long delay = BACKOFF_MS[Math.min(attempt, BACKOFF_MS.length - 1)];
+                attempt++;
+                sleepWithPowerHint(delay, delay >= LONG_BACKOFF_POWER_SAVE_THRESHOLD_MS);
+            }
+            connectionState = STATE_STOPPED;
+            notifyStatus(false, "", STATE_STOPPED, "Durduruldu");
+        } finally {
+            notifyPowerHint(false);
+            synchronized (this) {
+                if (loopThread == Thread.currentThread()) {
+                    loopThread = null;
                 }
             }
-            if (stopped) break;
-            if (establishedAny) {
-                attempt = 0;
-                sleep(BACKOFF_MS[0]);
-                continue;
-            }
-            if (unsupportedAny) {
-                connectionState = STATE_UNSUPPORTED;
-                notifyStatus(
-                        false,
-                        unsupportedHostId,
-                        STATE_UNSUPPORTED,
-                        "Masaüstü Hey Sovra kanalını desteklemiyor");
-                synchronized (connectWaitLock) {
-                    connectWaitLock.notifyAll();
-                }
-                sleep(UNSUPPORTED_RETRY_MS);
-                continue;
-            }
-            connectionState = STATE_OFFLINE;
-            notifyStatus(false, "", STATE_OFFLINE, "Masaüstü çevrimdışı");
-            long delay = BACKOFF_MS[Math.min(attempt, BACKOFF_MS.length - 1)];
-            attempt++;
-            sleep(delay);
         }
-        connectionState = STATE_STOPPED;
-        notifyStatus(false, "", STATE_STOPPED, "Durduruldu");
+    }
+
+    static boolean allHostsUnsupported(
+            List<HostConfig> hosts, Map<String, Long> unsupportedMap, long nowMs) {
+        if (hosts == null || hosts.isEmpty() || unsupportedMap == null || unsupportedMap.isEmpty()) {
+            return false;
+        }
+        int validCount = 0;
+        for (HostConfig host : hosts) {
+            if (host == null) continue;
+            validCount++;
+            Long until = unsupportedMap.get(host.hostId);
+            if (until == null || until <= nowMs) {
+                return false;
+            }
+        }
+        return validCount > 0;
+    }
+
+    private static long earliestUnsupportedExpiryDelayMs(
+            List<HostConfig> hosts, Map<String, Long> unsupportedMap, long nowMs) {
+        long minDelay = UNSUPPORTED_RETRY_MS;
+        for (HostConfig host : hosts) {
+            if (host == null) continue;
+            Long until = unsupportedMap.get(host.hostId);
+            if (until != null && until > nowMs) {
+                minDelay = Math.min(minDelay, until - nowMs);
+            }
+        }
+        return Math.max(1_000L, minDelay);
     }
 
     /**
-     * Son başarılı bağlanılan bilgisayarı her zaman ilk sıraya alır ve kimlik doğrulaması
-     * reddedilmiş bilgisayarları soğuma süresi boyunca atlar.
+     * Mevcut 4 parametreli imza (test uyumluluğu korunur).
      */
     static List<HostConfig> orderHostsForReconnect(
             List<HostConfig> hosts,
             String preferredHostId,
             Map<String, Long> authRejectedUntilMs,
             long nowMs) {
+        return orderHostsForReconnect(hosts, preferredHostId, "", authRejectedUntilMs, null, nowMs);
+    }
+
+    /**
+     * Önce kullanıcının seçtiği etkin bilgisayarı (`preferredHostId`), sonra son başarılı bağlanılan
+     * bilgisayarı (`lastConnectedHostId`) ilk sıraya alır; kimlik reddi veya unsupported soğumasındaki
+     * bilgisayarları soğuma süresi boyunca atlar.
+     */
+    static List<HostConfig> orderHostsForReconnect(
+            List<HostConfig> hosts,
+            String preferredHostId,
+            String lastConnectedHostId,
+            Map<String, Long> authRejectedUntilMs,
+            Map<String, Long> unsupportedUntilMs,
+            long nowMs) {
         if (hosts == null || hosts.isEmpty()) return Collections.emptyList();
         List<HostConfig> eligible = new ArrayList<>(hosts.size());
         for (HostConfig host : hosts) {
             if (host == null) continue;
-            Long blockedUntil = authRejectedUntilMs != null ? authRejectedUntilMs.get(host.hostId) : null;
-            if (blockedUntil != null && blockedUntil > nowMs) {
+            Long authBlocked = authRejectedUntilMs != null ? authRejectedUntilMs.get(host.hostId) : null;
+            if (authBlocked != null && authBlocked > nowMs) {
+                continue;
+            }
+            Long unsupBlocked = unsupportedUntilMs != null ? unsupportedUntilMs.get(host.hostId) : null;
+            if (unsupBlocked != null && unsupBlocked > nowMs) {
                 continue;
             }
             eligible.add(host);
         }
-        if (eligible.size() <= 1 || preferredHostId == null || preferredHostId.isEmpty()) {
+        if (eligible.size() <= 1) {
             return eligible;
         }
         List<HostConfig> ordered = new ArrayList<>(eligible.size());
+        addMatchingHost(ordered, eligible, preferredHostId);
+        addMatchingHost(ordered, eligible, lastConnectedHostId);
         for (HostConfig host : eligible) {
-            if (preferredHostId.equals(host.hostId)) {
-                ordered.add(host);
-            }
-        }
-        for (HostConfig host : eligible) {
-            if (!preferredHostId.equals(host.hostId)) {
+            if (!ordered.contains(host)) {
                 ordered.add(host);
             }
         }
         return ordered;
     }
 
+    private static void addMatchingHost(List<HostConfig> dest, List<HostConfig> source, String hostId) {
+        if (hostId == null || hostId.isEmpty()) return;
+        for (HostConfig host : source) {
+            if (hostId.equals(host.hostId) && !dest.contains(host)) {
+                dest.add(host);
+            }
+        }
+    }
+
     private boolean tryHost(HostConfig host) throws UnsupportedChannelException {
         List<String> candidates = orderedAddresses(host);
-        List<String> tried = new ArrayList<>();
+        Set<String> tried = Collections.newSetFromMap(new ConcurrentHashMap<>());
+        int port = effectivePort(host);
         try {
-            for (String address : candidates) {
-                if (stopped) return false;
-                tried.add(address);
-                if (connectAndRun(host, address)) return true;
+            if (dialAndRunCandidates(host, port, candidates, tried)) {
+                return true;
             }
-            if (stopped) return false;
-            List<String> discovered = discoverAddresses(host);
-            for (String address : discovered) {
-                if (stopped) return false;
-                if (tried.contains(address)) continue;
-                tried.add(address);
-                if (connectAndRun(host, address)) return true;
+            if (stopped || reloadRequested) return false;
+
+            DiscoveryResult discovered = discoverAddresses(host);
+            int discoveredPort = discovered.port > 0 ? discovered.port : port;
+            if (discovered.port > 0) {
+                dynamicPortByHost.put(host.hostId, discovered.port);
+            }
+            if (!discovered.addresses.isEmpty()) {
+                mergeDynamicAddresses(host.hostId, discovered.addresses);
+            }
+            List<String> freshCandidates = new ArrayList<>();
+            boolean portChanged = discoveredPort != port;
+            for (String addr : discovered.addresses) {
+                if (portChanged || !tried.contains(addr)) {
+                    freshCandidates.add(addr);
+                }
+            }
+            if (portChanged) {
+                for (String addr : host.addresses) {
+                    if (!freshCandidates.contains(addr)) {
+                        freshCandidates.add(addr);
+                    }
+                }
+            }
+            if (!freshCandidates.isEmpty()) {
+                return dialAndRunCandidates(host, discoveredPort, freshCandidates, tried);
             }
         } catch (AuthRejectedException rejected) {
             long until = System.currentTimeMillis() + AUTH_REJECTED_COOLDOWN_MS;
@@ -535,6 +1146,189 @@ public final class HeySovraHostRpc {
                     + (AUTH_REJECTED_COOLDOWN_MS / 1000L) + "s");
         }
         return false;
+    }
+
+    private boolean dialAndRunCandidates(
+            HostConfig host, int port, List<String> candidates, Set<String> tried)
+            throws UnsupportedChannelException, AuthRejectedException {
+        if (candidates.isEmpty() || stopped || reloadRequested) return false;
+        DialWinner winner = dialCandidatesParallel(host, port, candidates, tried);
+        if (winner == null) return false;
+        runConnectedSession(host, winner.address, winner.session);
+        return true;
+    }
+
+    /**
+     * Bir bilgisayarın aday adreslerini paralel olarak dener (Happy-Eyeballs):
+     * - Yerel ağ (LAN) adresleri hemen başlar.
+     * - `wss://` tünel adresleri LAN varsa 250 ms gecikmeli başlar (veya tüm LAN denemeleri
+     *   daha erken başarısız olursa anında başlar).
+     * - İlk el sıkışmayı tamamlayan bağlantı kazanır; diğer soketler hemen kapatılır.
+     * - Başarısız olan kalıcı `wss://` quick-tunnel adresi önbellekten düşürülür.
+     */
+    private DialWinner dialCandidatesParallel(
+            HostConfig host, int port, List<String> candidates, Set<String> tried)
+            throws UnsupportedChannelException, AuthRejectedException {
+        List<String> lanCandidates = new ArrayList<>();
+        List<String> tunnelCandidates = new ArrayList<>();
+        for (String addr : candidates) {
+            if (addr == null || addr.isEmpty()) continue;
+            tried.add(addr);
+            if (addr.startsWith("wss://")) {
+                if (!tunnelCandidates.contains(addr)) tunnelCandidates.add(addr);
+            } else {
+                if (!lanCandidates.contains(addr)) lanCandidates.add(addr);
+            }
+        }
+        int total = lanCandidates.size() + tunnelCandidates.size();
+        if (total == 0) return null;
+
+        ExecutorService exec = dialExecutor;
+        if (exec == null || exec.isShutdown()) {
+            ensureExecutors();
+            exec = dialExecutor;
+        }
+
+        AtomicReference<DialWinner> winnerRef = new AtomicReference<>(null);
+        AtomicReference<UnsupportedChannelException> unsupportedRef = new AtomicReference<>(null);
+        AtomicReference<AuthRejectedException> authRejectedRef = new AtomicReference<>(null);
+        Set<String> failedTunnels = Collections.newSetFromMap(new ConcurrentHashMap<>());
+        CountDownLatch lanDoneLatch = new CountDownLatch(lanCandidates.size());
+        CountDownLatch raceDoneLatch = new CountDownLatch(1);
+        AtomicInteger remaining = new AtomicInteger(total);
+
+        List<String> orderedLaunch = new ArrayList<>(total);
+        orderedLaunch.addAll(lanCandidates);
+        orderedLaunch.addAll(tunnelCandidates);
+        boolean hasLan = !lanCandidates.isEmpty();
+
+        for (String address : orderedLaunch) {
+            boolean isTunnel = address.startsWith("wss://");
+            try {
+                exec.execute(() -> {
+                    MiniWebSocket ws = null;
+                    try {
+                        if (isTunnel && hasLan) {
+                            lanDoneLatch.await(TUNNEL_STAGGER_DELAY_MS, TimeUnit.MILLISECONDS);
+                        }
+                        if (stopped || reloadRequested || winnerRef.get() != null
+                                || unsupportedRef.get() != null || authRejectedRef.get() != null) {
+                            return;
+                        }
+                        logI("Connecting host=" + host.hostName + " tunnel=" + isTunnel);
+                        int timeoutMs = isTunnel ? TUNNEL_CONNECT_TIMEOUT_MS : LAN_CONNECT_TIMEOUT_MS;
+                        ws = MiniWebSocket.connect(HostConfig.urlFor(address, port), timeoutMs);
+                        if (stopped || reloadRequested || winnerRef.get() != null) {
+                            ws.close(1000);
+                            return;
+                        }
+                        ActiveSession session = handshake(host, ws);
+                        DialWinner candidateWinner = new DialWinner(address, session);
+                        if (winnerRef.compareAndSet(null, candidateWinner)) {
+                            raceDoneLatch.countDown();
+                        } else {
+                            session.dispose();
+                            ws.close(1000);
+                        }
+                    } catch (UnsupportedChannelException unsupported) {
+                        logW("Handshake rejected host=" + host.hostName + " reason=" + unsupported.getMessage());
+                        if (ws != null) ws.close(1000);
+                        unsupportedRef.compareAndSet(null, unsupported);
+                        raceDoneLatch.countDown();
+                    } catch (AuthRejectedException rejected) {
+                        logW("Handshake auth rejected host=" + host.hostName + " reason=" + rejected.getMessage());
+                        if (ws != null) ws.close(1000);
+                        authRejectedRef.compareAndSet(null, rejected);
+                        raceDoneLatch.countDown();
+                    } catch (Throwable error) {
+                        if (ws != null) ws.close(1000);
+                        if (isTunnel) {
+                            failedTunnels.add(address);
+                        }
+                        logW("Dial failed host=" + host.hostName
+                                + " tunnel=" + isTunnel
+                                + " err=" + error.getClass().getSimpleName() + ": " + error.getMessage());
+                    } finally {
+                        if (!isTunnel) {
+                            lanDoneLatch.countDown();
+                        }
+                        if (remaining.decrementAndGet() <= 0) {
+                            raceDoneLatch.countDown();
+                        }
+                    }
+                });
+            } catch (RuntimeException rejected) {
+                if (!isTunnel) lanDoneLatch.countDown();
+                if (remaining.decrementAndGet() <= 0) raceDoneLatch.countDown();
+            }
+        }
+
+        try {
+            raceDoneLatch.await(DIAL_RACE_TIMEOUT_MS, TimeUnit.MILLISECONDS);
+        } catch (InterruptedException ignored) {
+            Thread.currentThread().interrupt();
+        }
+
+        DialWinner winner = winnerRef.get();
+        if (winner != null) {
+            return winner;
+        }
+
+        // Başarısız olmuş kalıcı `wss://` quick-tunnel adresini önbellekten düşür ki sonsuza dek ilk sırada denenmesin.
+        for (String deadTunnel : failedTunnels) {
+            expireDeadTunnelAddress(host.hostId, deadTunnel);
+        }
+
+        UnsupportedChannelException unsupported = unsupportedRef.get();
+        if (unsupported != null) throw unsupported;
+        AuthRejectedException authRejected = authRejectedRef.get();
+        if (authRejected != null) throw authRejected;
+        return null;
+    }
+
+    private void expireDeadTunnelAddress(String hostId, String deadTunnel) {
+        if (hostId == null || hostId.isEmpty() || deadTunnel == null || !deadTunnel.startsWith("wss://")) {
+            return;
+        }
+        String cached = lastGoodAddresses.get(hostId);
+        if (deadTunnel.equals(cached)) {
+            lastGoodAddresses.remove(hostId, deadTunnel);
+        }
+        if (lastConnectedHostStore != null) {
+            try {
+                String persisted = lastConnectedHostStore.getLastGoodAddress(hostId);
+                if (deadTunnel.equals(persisted)) {
+                    lastConnectedHostStore.setLastGoodAddress(hostId, "");
+                    logI("Expired dead persisted tunnel for hostId=" + hostId);
+                }
+            } catch (RuntimeException ignored) {
+            }
+        }
+    }
+
+    private int effectivePort(HostConfig host) {
+        Integer dynamic = dynamicPortByHost.get(host.hostId);
+        if (dynamic != null && dynamic >= 1 && dynamic <= 65535) {
+            return dynamic;
+        }
+        return host.port;
+    }
+
+    private void mergeDynamicAddresses(String hostId, List<String> incoming) {
+        if (hostId == null || hostId.isEmpty() || incoming == null || incoming.isEmpty()) return;
+        List<String> merged = new ArrayList<>();
+        for (String addr : incoming) {
+            addCandidate(merged, addr);
+        }
+        List<String> existing = dynamicAddressesByHost.get(hostId);
+        if (existing != null) {
+            for (String addr : existing) {
+                addCandidate(merged, addr);
+            }
+        }
+        if (!merged.isEmpty()) {
+            dynamicAddressesByHost.put(hostId, Collections.unmodifiableList(merged));
+        }
     }
 
     private List<String> orderedAddresses(HostConfig host) {
@@ -551,49 +1345,25 @@ public final class HeySovraHostRpc {
             }
         }
         if (lastGood != null && !lastGood.isEmpty()) out.add(lastGood);
+        List<String> dynamic = dynamicAddressesByHost.get(host.hostId);
+        if (dynamic != null) {
+            for (String addr : dynamic) {
+                if (!out.contains(addr)) out.add(addr);
+            }
+        }
         for (String addr : host.addresses) {
             if (!out.contains(addr)) out.add(addr);
         }
         return out;
     }
 
-    private boolean connectAndRun(HostConfig host, String address)
-            throws UnsupportedChannelException, AuthRejectedException {
-        boolean tunnel = address.startsWith("wss://");
-        logI("Connecting host=" + host.hostName + " tunnel=" + tunnel);
-        MiniWebSocket ws;
-        try {
-            ws = MiniWebSocket.connect(
-                    HostConfig.urlFor(address, host.port),
-                    tunnel ? TUNNEL_CONNECT_TIMEOUT_MS : LAN_CONNECT_TIMEOUT_MS);
-        } catch (IOException | RuntimeException error) {
-            logW("Socket connect failed host=" + host.hostName
-                    + " tunnel=" + tunnel
-                    + " err=" + error.getClass().getSimpleName() + ": " + error.getMessage());
-            return false;
-        }
-
-        ActiveSession session;
-        try {
-            session = handshake(host, ws);
-        } catch (UnsupportedChannelException unsupported) {
-            logW("Handshake rejected host=" + host.hostName + " reason=" + unsupported.getMessage());
-            ws.close(1000);
-            throw unsupported;
-        } catch (AuthRejectedException rejected) {
-            logW("Handshake auth rejected host=" + host.hostName);
-            ws.close(1000);
-            throw rejected;
-        } catch (Exception error) {
-            logW("Handshake failed host=" + host.hostName
-                    + " err=" + error.getClass().getSimpleName() + ": " + error.getMessage());
-            ws.close(1000);
-            return false;
-        }
-
-        logI("Handshake OK host=" + host.hostName + " channel=" + CHANNEL);
+    private void runConnectedSession(HostConfig host, String address, ActiveSession session) {
+        String resolvedHostName = hostNamesByHost.getOrDefault(host.hostId, host.hostName);
+        if (resolvedHostName == null || resolvedHostName.isEmpty()) resolvedHostName = host.hostName;
+        logI("Handshake OK host=" + resolvedHostName + " channel=" + CHANNEL);
         lastGoodAddresses.put(host.hostId, address);
         authRejectedUntilMs.remove(host.hostId);
+        unsupportedUntilMs.remove(host.hostId);
         lastConnectedHostId = host.hostId;
         if (lastConnectedHostStore != null) {
             try {
@@ -604,10 +1374,11 @@ public final class HeySovraHostRpc {
         }
         activeSession = session;
         connectionState = STATE_CONNECTED;
+        notifyPowerHint(false);
         synchronized (connectWaitLock) {
             connectWaitLock.notifyAll();
         }
-        notifyStatus(true, host.hostId, STATE_CONNECTED, host.hostName);
+        notifyStatus(true, host.hostId, STATE_CONNECTED, resolvedHostName);
 
         String closeReason = "closed";
         try {
@@ -617,74 +1388,133 @@ public final class HeySovraHostRpc {
         } catch (Exception error) {
             closeReason = error.getClass().getSimpleName() + ": " + error.getMessage();
         } finally {
-            logI("Disconnected host=" + host.hostName + " reason=" + closeReason);
+            logI("Disconnected host=" + resolvedHostName + " reason=" + closeReason);
             activeSession = null;
             session.dispose();
-            ws.close(1000);
+            session.ws.close(1000);
             connectionState = STATE_OFFLINE;
             notifyStatus(false, host.hostId, STATE_OFFLINE, "Masaüstü bağlantısı kesildi");
         }
-        return true;
     }
 
     static boolean isAcceptedWelcomeChannel(JSONObject welcome) {
         return welcome != null && CHANNEL.equals(welcome.optString("channel", ""));
     }
 
-    private ActiveSession handshake(HostConfig host, MiniWebSocket ws)
-            throws IOException, GeneralSecurityException, JSONException, UnsupportedChannelException {
-        byte[] clientNonce = RemoteCrypto.randomBytes(RemoteCrypto.NONCE_BYTES);
-        JSONObject hello = new JSONObject()
-                .put("t", "hello")
-                .put("v", 1)
-                .put("deviceId", host.deviceId)
-                .put("clientNonce", RemoteCrypto.base64UrlEncode(clientNonce));
-        ws.sendText(hello.toString());
-
-        MiniWebSocket.Message challengeMsg = ws.read();
-        if (!challengeMsg.text) throw new IOException("expected challenge");
-        JSONObject challenge = new JSONObject(challengeMsg.asText());
-        if (!"challenge".equals(challenge.optString("t"))) {
-            throw new IOException("bad challenge");
-        }
-        byte[] serverNonce = RemoteCrypto.base64UrlDecode(challenge.optString("serverNonce", ""));
-        if (serverNonce == null || serverNonce.length != RemoteCrypto.NONCE_BYTES) {
-            throw new IOException("bad server nonce");
-        }
-
-        RemoteCrypto.ClientKeys keys = RemoteCrypto.deriveClientKeys(host.secret, clientNonce, serverNonce);
-        RemoteCrypto.Sealer sealer = new RemoteCrypto.Sealer(keys.send, RemoteCrypto.DIRECTION_C2S);
-        RemoteCrypto.Opener opener = new RemoteCrypto.Opener(keys.receive, RemoteCrypto.DIRECTION_S2C);
-
-        JSONObject auth = new JSONObject()
-                .put("t", "auth")
-                .put("v", 1)
-                .put("deviceId", host.deviceId)
-                .put("clientName", CLIENT_NAME)
-                .put("platform", "android")
-                .put("channel", CHANNEL);
-        ws.sendBinary(sealer.seal(auth.toString().getBytes(StandardCharsets.UTF_8)));
-
-        MiniWebSocket.Message welcomeMsg = ws.read();
-        if (welcomeMsg.text) throw new AuthRejectedException("auth rejected");
-        JSONObject welcome = new JSONObject(new String(opener.open(welcomeMsg.data), StandardCharsets.UTF_8));
-        if (!"welcome".equals(welcome.optString("t"))) throw new IOException("bad welcome");
-        if (!isAcceptedWelcomeChannel(welcome)) {
-            ws.close(1000);
-            throw new UnsupportedChannelException("heySovra channel unsupported");
-        }
-        return new ActiveSession(host, ws, sealer, opener);
+    /**
+     * Yalnızca açık kimlik doğrulama reddi kodlarını (`auth-failed`, `unauthorized`, `revoked`)
+     * 5 dakikalık AuthRejectedException olarak sınıflandırır; `RATE_LIMITED` veya geçici hataları değil.
+     */
+    static boolean isExplicitAuthFailureCode(String rawCode) {
+        if (rawCode == null || rawCode.trim().isEmpty()) return false;
+        String normalized = rawCode.trim().toLowerCase(Locale.ROOT).replace('_', '-');
+        return "auth-failed".equals(normalized)
+                || "unauthorized".equals(normalized)
+                || "revoked".equals(normalized);
     }
 
-    private List<String> discoverAddresses(HostConfig host) {
+    private static void throwForHandshakeTextError(String rawText) throws IOException {
+        String code = "";
+        try {
+            JSONObject frame = new JSONObject(rawText);
+            code = frame.optString("code", frame.optString("error", ""));
+        } catch (JSONException ignored) {
+        }
+        if (isExplicitAuthFailureCode(code)) {
+            throw new AuthRejectedException(code);
+        }
+        throw new IOException("server error " + (code.isEmpty() ? "unexpected-text" : code));
+    }
+
+    private ActiveSession handshake(HostConfig host, MiniWebSocket ws)
+            throws IOException, GeneralSecurityException, JSONException, UnsupportedChannelException {
+        try {
+            byte[] clientNonce = RemoteCrypto.randomBytes(RemoteCrypto.NONCE_BYTES);
+            JSONObject hello = new JSONObject()
+                    .put("t", "hello")
+                    .put("v", 1)
+                    .put("deviceId", host.deviceId)
+                    .put("clientNonce", RemoteCrypto.base64UrlEncode(clientNonce));
+            ws.sendText(hello.toString());
+
+            MiniWebSocket.Message challengeMsg = ws.read();
+            if (!challengeMsg.text) throw new IOException("expected challenge");
+            JSONObject challenge = new JSONObject(challengeMsg.asText());
+            if ("error".equals(challenge.optString("t"))) {
+                throwForHandshakeTextError(challengeMsg.asText());
+            }
+            if (!"challenge".equals(challenge.optString("t"))) {
+                throw new IOException("bad challenge");
+            }
+            byte[] serverNonce = RemoteCrypto.base64UrlDecode(challenge.optString("serverNonce", ""));
+            if (serverNonce == null || serverNonce.length != RemoteCrypto.NONCE_BYTES) {
+                throw new IOException("bad server nonce");
+            }
+
+            RemoteCrypto.ClientKeys keys = RemoteCrypto.deriveClientKeys(host.secret, clientNonce, serverNonce);
+            RemoteCrypto.Sealer sealer = new RemoteCrypto.Sealer(keys.send, RemoteCrypto.DIRECTION_C2S);
+            RemoteCrypto.Opener opener = new RemoteCrypto.Opener(keys.receive, RemoteCrypto.DIRECTION_S2C);
+
+            JSONObject auth = new JSONObject()
+                    .put("t", "auth")
+                    .put("v", 1)
+                    .put("deviceId", host.deviceId)
+                    .put("clientName", CLIENT_NAME)
+                    .put("platform", "android")
+                    .put("channel", CHANNEL);
+            ws.sendBinary(sealer.seal(auth.toString().getBytes(StandardCharsets.UTF_8)));
+
+            MiniWebSocket.Message welcomeMsg = ws.read();
+            if (welcomeMsg.text) {
+                throwForHandshakeTextError(welcomeMsg.asText());
+            }
+            JSONObject welcome = new JSONObject(new String(opener.open(welcomeMsg.data), StandardCharsets.UTF_8));
+            if (!"welcome".equals(welcome.optString("t"))) throw new IOException("bad welcome");
+            if (!isAcceptedWelcomeChannel(welcome)) {
+                ws.close(1000);
+                throw new UnsupportedChannelException("heySovra channel unsupported");
+            }
+            applyWelcomeMetadata(host, welcome);
+            return new ActiveSession(host, ws, sealer, opener);
+        } catch (MiniWebSocket.ClosedException closed) {
+            if (closed.code == 4401 || closed.code == 4403) {
+                throw new AuthRejectedException("closed-" + closed.code);
+            }
+            throw closed;
+        }
+    }
+
+    void applyWelcomeMetadata(HostConfig host, JSONObject welcome) {
+        if (host == null || welcome == null) return;
+        String hostName = welcome.optString("hostName", "").trim();
+        if (!hostName.isEmpty()) {
+            hostNamesByHost.put(host.hostId, hostName);
+        }
+        int port = welcome.optInt("port", 0);
+        if (port >= 1 && port <= 65535) {
+            dynamicPortByHost.put(host.hostId, port);
+        }
+        JSONArray rawAddresses = welcome.optJSONArray("addresses");
+        if (rawAddresses != null && rawAddresses.length() > 0) {
+            List<String> updated = new ArrayList<>();
+            for (int i = 0; i < rawAddresses.length() && updated.size() < 6; i++) {
+                addCandidate(updated, rawAddresses.optString(i, ""));
+            }
+            if (!updated.isEmpty()) {
+                mergeDynamicAddresses(host.hostId, updated);
+            }
+        }
+    }
+
+    private DiscoveryResult discoverAddresses(HostConfig host) {
         String discoveryUrl = host.discoveryUrl;
         if (discoveryUrl == null || !discoveryUrl.startsWith("https://")) {
-            return Collections.emptyList();
+            return DiscoveryResult.empty();
         }
         long now = System.currentTimeMillis();
         Long last = lastDiscoveryByHost.get(host.hostId);
         if (last != null && now - last < DISCOVERY_MIN_INTERVAL_MS) {
-            return Collections.emptyList();
+            return DiscoveryResult.empty();
         }
         lastDiscoveryByHost.put(host.hostId, now);
         HttpURLConnection conn = null;
@@ -702,7 +1532,7 @@ public final class HeySovraHostRpc {
             conn.setRequestProperty("Cache-Control", "no-cache");
             conn.setRequestProperty("User-Agent", "Orkestra-Android-HeySovra");
             int status = conn.getResponseCode();
-            if (status < 200 || status >= 300) return Collections.emptyList();
+            if (status < 200 || status >= 300) return DiscoveryResult.empty();
             ByteArrayOutputStream out = new ByteArrayOutputStream();
             try (InputStream in = conn.getInputStream()) {
                 byte[] buf = new byte[4096];
@@ -717,15 +1547,15 @@ public final class HeySovraHostRpc {
             }
             return parseDiscovery(new String(out.toByteArray(), StandardCharsets.UTF_8), host.hostId);
         } catch (IOException | RuntimeException ignored) {
-            return Collections.emptyList();
+            return DiscoveryResult.empty();
         } finally {
             if (conn != null) conn.disconnect();
         }
     }
 
-    private static List<String> parseDiscovery(String body, String hostId) {
+    static DiscoveryResult parseDiscovery(String body, String hostId) {
         if (body == null || body.isEmpty() || hostId == null || hostId.isEmpty()) {
-            return Collections.emptyList();
+            return DiscoveryResult.empty();
         }
         try {
             JSONObject root = new JSONObject(body);
@@ -735,14 +1565,14 @@ public final class HeySovraHostRpc {
                 JSONObject file = files.optJSONObject("sovra-endpoints.json");
                 if (file != null) {
                     String content = file.optString("content", "");
-                    if (content.isEmpty()) return Collections.emptyList();
+                    if (content.isEmpty()) return DiscoveryResult.empty();
                     doc = new JSONObject(content);
                 }
             }
             JSONObject hosts = doc.optJSONObject("hosts");
-            if (hosts == null) return Collections.emptyList();
+            if (hosts == null) return DiscoveryResult.empty();
             JSONObject host = hosts.optJSONObject(hostId);
-            if (host == null) return Collections.emptyList();
+            if (host == null) return DiscoveryResult.empty();
             List<String> out = new ArrayList<>();
             addCandidate(out, host.optString("tunnelUrl", ""));
             JSONArray raw = host.optJSONArray("addresses");
@@ -751,9 +1581,11 @@ public final class HeySovraHostRpc {
                     addCandidate(out, raw.optString(i, ""));
                 }
             }
-            return out;
+            int port = host.optInt("port", 0);
+            if (port < 1 || port > 65535) port = 0;
+            return new DiscoveryResult(out, port);
         } catch (JSONException ignored) {
-            return Collections.emptyList();
+            return DiscoveryResult.empty();
         }
     }
 
@@ -762,6 +1594,28 @@ public final class HeySovraHostRpc {
         String value = raw.trim();
         if (value.isEmpty() || value.startsWith("ws://") || out.contains(value)) return;
         out.add(value);
+    }
+
+    private void sleepWithPowerHint(long ms, boolean allowPowerSave) {
+        if (allowPowerSave) {
+            notifyPowerHint(true);
+        }
+        try {
+            sleep(ms);
+        } finally {
+            if (allowPowerSave) {
+                notifyPowerHint(false);
+            }
+        }
+    }
+
+    private void notifyPowerHint(boolean sleeping) {
+        PowerHintListener listener = this.powerHintListener;
+        if (listener == null) return;
+        try {
+            listener.onBackoffSleepChanged(sleeping);
+        } catch (Throwable ignored) {
+        }
     }
 
     private void sleep(long ms) {
@@ -790,9 +1644,10 @@ public final class HeySovraHostRpc {
 
     private void dispatchAnnouncementAudio(
             String messageId, String audioBase64, String audioMimeType, String text) {
-        if (eventListener == null || stopped || eventExecutor.isShutdown()) return;
+        ExecutorService exec = this.eventExecutor;
+        if (eventListener == null || stopped || exec == null || exec.isShutdown()) return;
         try {
-            eventExecutor.execute(() -> {
+            exec.execute(() -> {
                 if (stopped) return;
                 EventListener listener = this.eventListener;
                 if (listener == null) return;
@@ -800,6 +1655,83 @@ public final class HeySovraHostRpc {
                     listener.onAnnouncementAudio(messageId, audioBase64, audioMimeType, text);
                 } catch (Throwable error) {
                     logW("EventListener.onAnnouncementAudio error: "
+                            + error.getClass().getSimpleName() + ": " + error.getMessage());
+                }
+            });
+        } catch (RuntimeException ignored) {
+        }
+    }
+
+    private void dispatchApprovalStateChanged(ApprovalStateSnapshot snapshot) {
+        ExecutorService exec = this.eventExecutor;
+        if (eventListener == null || snapshot == null || stopped || exec == null || exec.isShutdown()) return;
+        try {
+            exec.execute(() -> {
+                if (stopped) return;
+                EventListener listener = this.eventListener;
+                if (listener == null) return;
+                try {
+                    listener.onApprovalStateChanged(snapshot);
+                } catch (Throwable error) {
+                    logW("EventListener.onApprovalStateChanged error: "
+                            + error.getClass().getSimpleName() + ": " + error.getMessage());
+                }
+            });
+        } catch (RuntimeException ignored) {
+        }
+    }
+
+    private void dispatchAudioChunk(AudioChunkEvent chunk) {
+        ExecutorService exec = this.eventExecutor;
+        if (eventListener == null || chunk == null || stopped || exec == null || exec.isShutdown()) return;
+        try {
+            exec.execute(() -> {
+                if (stopped) return;
+                EventListener listener = this.eventListener;
+                if (listener == null) return;
+                try {
+                    listener.onAudioChunk(chunk);
+                } catch (Throwable error) {
+                    logW("EventListener.onAudioChunk error: "
+                            + error.getClass().getSimpleName() + ": " + error.getMessage());
+                }
+            });
+        } catch (RuntimeException ignored) {
+        }
+    }
+
+    private void dispatchReplyAutoRelisten(String messageId, boolean autoRelisten) {
+        ExecutorService exec = this.eventExecutor;
+        if (eventListener == null || !autoRelisten || stopped || exec == null || exec.isShutdown()) return;
+        try {
+            exec.execute(() -> {
+                if (stopped) return;
+                EventListener listener = this.eventListener;
+                if (listener == null) return;
+                try {
+                    listener.onReplyAutoRelisten(messageId, true);
+                } catch (Throwable error) {
+                    logW("EventListener.onReplyAutoRelisten error: "
+                            + error.getClass().getSimpleName() + ": " + error.getMessage());
+                }
+            });
+        } catch (RuntimeException ignored) {
+        }
+    }
+
+    private void dispatchClientAction(String messageId, HeySovraPhoneActions.ClientAction action) {
+        ExecutorService exec = this.eventExecutor;
+        if (eventListener == null || action == null || stopped || exec == null || exec.isShutdown()) return;
+        String cleanMessageId = messageId == null ? "" : messageId.trim();
+        try {
+            exec.execute(() -> {
+                if (stopped) return;
+                EventListener listener = this.eventListener;
+                if (listener == null) return;
+                try {
+                    listener.onClientAction(cleanMessageId, action);
+                } catch (Throwable error) {
+                    logW("EventListener.onClientAction error: "
                             + error.getClass().getSimpleName() + ": " + error.getMessage());
                 }
             });
@@ -836,12 +1768,16 @@ public final class HeySovraHostRpc {
         String transcript = payload.optString("transcript", "");
         boolean wakeDetected = payload.optBoolean("wakeDetected", false);
         String commandText = payload.optString("commandText", "");
-        // Masaüstü sözleşmesi: `reply` bir `HeySovraMessage` nesnesi ({ text, audioBase64, dispatchedTask, ... })
-        // veya düz metin olabilir; her iki biçimi de eksiksiz çöz.
         JSONObject replyObj = payload.optJSONObject("reply");
         String reply = replyObj != null
                 ? replyObj.optString("text", "")
                 : payload.optString("reply", "");
+        String replyMessageId = replyObj != null
+                ? replyObj.optString("id", "")
+                : "";
+        if (replyMessageId.isEmpty()) {
+            replyMessageId = payload.optString("replyMessageId", payload.optString("messageId", ""));
+        }
         String audioBase64 = payload.optString("audioBase64", "");
         if (audioBase64.isEmpty() && replyObj != null) {
             audioBase64 = replyObj.optString("audioBase64", "");
@@ -856,9 +1792,12 @@ public final class HeySovraHostRpc {
         if (!sessionEnded && replyObj != null) {
             sessionEnded = "end_conversation".equals(replyObj.optString("intent", ""));
         }
+        boolean autoRelisten = extractAutoRelisten(payload, replyObj);
         JSONObject dispatchedObj = extractDispatchedTaskObject(payload, replyObj);
         String dispatchedProjectName = dispatchedObj != null ? dispatchedObj.optString("projectName", "") : "";
         String dispatchedTaskTitle = dispatchedObj != null ? dispatchedObj.optString("taskTitle", "") : "";
+        HeySovraPhoneActions.ClientAction clientAction = extractClientAction(payload, replyObj);
+        ApprovalStateSnapshot approvals = parseApprovalState(payload);
         return new VoiceClipResponse(
                 true,
                 false,
@@ -869,12 +1808,17 @@ public final class HeySovraHostRpc {
                 wakeDetected,
                 commandText,
                 reply,
+                replyMessageId,
                 audioBase64,
                 audioMimeType,
                 conversationId,
                 sessionEnded,
+                autoRelisten,
                 dispatchedProjectName,
-                dispatchedTaskTitle);
+                dispatchedTaskTitle,
+                clientAction,
+                approvals.pendingConfirmation,
+                approvals.pendingPermissions);
     }
 
     static VoiceClipResponse parseSendMessageResponse(JSONObject raw, String hostId, String userText) {
@@ -893,6 +1837,12 @@ public final class HeySovraHostRpc {
         String reply = messageObj != null
                 ? messageObj.optString("text", "")
                 : payload.optString("reply", "");
+        String replyMessageId = messageObj != null
+                ? messageObj.optString("id", "")
+                : "";
+        if (replyMessageId.isEmpty()) {
+            replyMessageId = payload.optString("replyMessageId", payload.optString("messageId", ""));
+        }
         String audioBase64 = messageObj != null
                 ? messageObj.optString("audioBase64", "")
                 : payload.optString("audioBase64", "");
@@ -905,9 +1855,12 @@ public final class HeySovraHostRpc {
         if (!sessionEnded && messageObj != null) {
             sessionEnded = "end_conversation".equals(messageObj.optString("intent", ""));
         }
+        boolean autoRelisten = extractAutoRelisten(payload, messageObj);
         JSONObject dispatchedObj = extractDispatchedTaskObject(payload, messageObj);
         String dispatchedProjectName = dispatchedObj != null ? dispatchedObj.optString("projectName", "") : "";
         String dispatchedTaskTitle = dispatchedObj != null ? dispatchedObj.optString("taskTitle", "") : "";
+        HeySovraPhoneActions.ClientAction clientAction = extractClientAction(payload, messageObj);
+        ApprovalStateSnapshot approvals = parseApprovalState(payload);
         return new VoiceClipResponse(
                 true,
                 false,
@@ -918,12 +1871,160 @@ public final class HeySovraHostRpc {
                 false,
                 userText == null ? "" : userText,
                 reply,
+                replyMessageId,
                 audioBase64,
                 audioMimeType,
                 conversationId,
                 sessionEnded,
+                autoRelisten,
                 dispatchedProjectName,
-                dispatchedTaskTitle);
+                dispatchedTaskTitle,
+                clientAction,
+                approvals.pendingConfirmation,
+                approvals.pendingPermissions);
+    }
+
+    static VoiceClipResponse parseStateResolutionResponse(JSONObject raw, String hostId) {
+        if (raw == null) return VoiceClipResponse.failure("Boş yanıt");
+        JSONObject payload = raw;
+        if (raw.has("success") && raw.opt("success") instanceof Boolean) {
+            if (!raw.optBoolean("success")) {
+                JSONObject err = raw.optJSONObject("error");
+                String msg = err != null ? err.optString("message", "İşlem reddedildi") : "İşlem reddedildi";
+                return VoiceClipResponse.failure(msg);
+            }
+            JSONObject data = raw.optJSONObject("data");
+            if (data != null) payload = data;
+        }
+        ApprovalStateSnapshot approvals = parseApprovalState(payload);
+        String latestAssistantReply = "";
+        String latestAssistantMessageId = "";
+        JSONObject latestAssistantMsg = null;
+        JSONObject stateObj = payload.optJSONObject("state");
+        JSONObject targetState = stateObj != null ? stateObj : payload;
+        JSONArray messages = targetState.optJSONArray("messages");
+        if (messages != null && messages.length() > 0) {
+            JSONObject last = messages.optJSONObject(messages.length() - 1);
+            if (last != null && "assistant".equals(last.optString("role", ""))) {
+                latestAssistantMsg = last;
+                latestAssistantReply = last.optString("text", "");
+                latestAssistantMessageId = last.optString("id", "");
+            }
+        }
+        if (latestAssistantMessageId.isEmpty()) {
+            latestAssistantMessageId = payload.optString("replyMessageId", payload.optString("messageId", ""));
+        }
+        HeySovraPhoneActions.ClientAction clientAction = extractClientAction(payload, latestAssistantMsg);
+        JSONObject dispatchedObj = extractDispatchedTaskObject(payload, latestAssistantMsg);
+        String dispatchedProjectName = dispatchedObj != null ? dispatchedObj.optString("projectName", "") : "";
+        String dispatchedTaskTitle = dispatchedObj != null ? dispatchedObj.optString("taskTitle", "") : "";
+        return new VoiceClipResponse(
+                true,
+                false,
+                false,
+                "",
+                hostId,
+                "",
+                false,
+                "",
+                latestAssistantReply,
+                latestAssistantMessageId,
+                "",
+                "audio/wav",
+                extractConversationId(payload, latestAssistantMsg),
+                false,
+                false,
+                dispatchedProjectName,
+                dispatchedTaskTitle,
+                clientAction,
+                approvals.pendingConfirmation,
+                approvals.pendingPermissions);
+    }
+
+    static boolean extractAutoRelisten(JSONObject payload, JSONObject messageObj) {
+        if (payload != null && payload.optBoolean("autoRelisten", false)) {
+            return true;
+        }
+        if (messageObj != null && messageObj.optBoolean("autoRelisten", false)) {
+            return true;
+        }
+        return false;
+    }
+
+    /** Wave 3 akışlı `audio` olayından `chunkIndex`, `chunkCount`, `isFinalChunk` ve `autoRelisten` çıkarır. */
+    static AudioChunkEvent parseAudioChunkEvent(JSONObject event) {
+        if (event == null || !"audio".equals(event.optString("type", ""))) return null;
+        String messageId = event.optString("messageId", "").trim();
+        String turnId = event.optString("turnId", "").trim();
+        String audioBase64 = event.optString("audioBase64", "").trim();
+        String audioMimeType = event.optString("audioMimeType", "").trim();
+        if (audioMimeType.isEmpty()) audioMimeType = "audio/wav";
+        String text = event.optString("announcementText", event.optString("text", "")).trim();
+        boolean announcement = event.optBoolean("announcement", false);
+        int chunkIndex = event.has("chunkIndex") && !event.isNull("chunkIndex")
+                ? event.optInt("chunkIndex", -1)
+                : -1;
+        int chunkCount = event.has("chunkCount") && !event.isNull("chunkCount")
+                ? Math.max(0, event.optInt("chunkCount", 0))
+                : 0;
+        boolean defaultFinal = chunkIndex < 0
+                || chunkCount <= 1
+                || (chunkIndex + 1 >= chunkCount);
+        boolean isFinalChunk = event.has("isFinalChunk") && !event.isNull("isFinalChunk")
+                ? event.optBoolean("isFinalChunk", defaultFinal)
+                : defaultFinal;
+        boolean autoRelisten = event.optBoolean("autoRelisten", false);
+        if (audioBase64.isEmpty() && text.isEmpty() && !isFinalChunk) {
+            return null;
+        }
+        return new AudioChunkEvent(
+                messageId,
+                turnId,
+                audioBase64,
+                audioMimeType,
+                text,
+                announcement,
+                chunkIndex,
+                chunkCount,
+                isFinalChunk,
+                autoRelisten);
+    }
+
+    static HeySovraPhoneActions.ClientAction extractClientAction(JSONObject payload, JSONObject messageObj) {
+        if (payload != null) {
+            HeySovraPhoneActions.ClientAction direct =
+                    HeySovraPhoneActions.ClientAction.fromJson(payload.optJSONObject("clientAction"));
+            if (direct != null) return direct;
+        }
+        if (messageObj != null) {
+            HeySovraPhoneActions.ClientAction fromMsg =
+                    HeySovraPhoneActions.ClientAction.fromJson(messageObj.optJSONObject("clientAction"));
+            if (fromMsg != null) return fromMsg;
+        }
+        return null;
+    }
+
+    public static ApprovalStateSnapshot parseApprovalState(JSONObject payloadOrState) {
+        if (payloadOrState == null) return ApprovalStateSnapshot.empty();
+        JSONObject stateObj = payloadOrState.optJSONObject("state");
+        JSONObject target = stateObj != null ? stateObj : payloadOrState;
+        PendingConfirmation confirmation = PendingConfirmation.fromJson(
+                target.optJSONObject("pendingConfirmation"));
+        if (confirmation == null && stateObj != null) {
+            confirmation = PendingConfirmation.fromJson(payloadOrState.optJSONObject("pendingConfirmation"));
+        }
+        JSONArray rawPerms = target.optJSONArray("pendingPermissions");
+        if (rawPerms == null && stateObj != null) {
+            rawPerms = payloadOrState.optJSONArray("pendingPermissions");
+        }
+        List<PendingPermission> perms = new ArrayList<>();
+        if (rawPerms != null) {
+            for (int i = 0; i < rawPerms.length(); i++) {
+                PendingPermission parsed = PendingPermission.fromJson(rawPerms.optJSONObject(i));
+                if (parsed != null) perms.add(parsed);
+            }
+        }
+        return new ApprovalStateSnapshot(confirmation, perms);
     }
 
     private static JSONObject extractDispatchedTaskObject(JSONObject payload, JSONObject messageObj) {
@@ -1075,16 +2176,46 @@ public final class HeySovraHostRpc {
                 JSONObject event = delta != null ? delta.optJSONObject("event") : null;
                 if (event == null) event = delta;
                 if (event == null) return;
-                if (!"audio".equals(event.optString("type", ""))) return;
-                if (!"mobile".equals(event.optString("channel", ""))) return;
-                if (!event.optBoolean("announcement", false)) return;
-                String messageId = event.optString("messageId", "");
-                String audioBase64 = event.optString("audioBase64", "");
-                String audioMimeType = event.optString("audioMimeType", "");
-                if (audioMimeType.isEmpty()) audioMimeType = "audio/wav";
-                String announcementText = event.optString("announcementText", "");
-                if (audioBase64.trim().isEmpty() && announcementText.trim().isEmpty()) return;
-                dispatchAnnouncementAudio(messageId, audioBase64, audioMimeType, announcementText);
+                String eventChannel = event.optString("channel", "");
+                if (!eventChannel.isEmpty() && !"mobile".equals(eventChannel)) return;
+                String eventType = event.optString("type", "");
+                if ("state".equals(eventType) || "reply".equals(eventType) || "task-dispatched".equals(eventType)) {
+                    if (event.has("state") || event.has("pendingConfirmation") || event.has("pendingPermissions")) {
+                        dispatchApprovalStateChanged(parseApprovalState(event));
+                    }
+                    JSONObject eventMsgObj = event.optJSONObject("message");
+                    String eventMsgId = eventMsgObj != null
+                            ? eventMsgObj.optString("id", event.optString("messageId", ""))
+                            : event.optString("messageId", "");
+                    HeySovraPhoneActions.ClientAction eventAction =
+                            extractClientAction(event, eventMsgObj);
+                    if (eventAction != null) {
+                        dispatchClientAction(eventMsgId, eventAction);
+                    }
+                    if ("reply".equals(eventType)) {
+                        JSONObject msgObj = event.optJSONObject("message");
+                        if (extractAutoRelisten(event, msgObj)) {
+                            String msgId = msgObj != null
+                                    ? msgObj.optString("id", event.optString("messageId", ""))
+                                    : event.optString("messageId", "");
+                            dispatchReplyAutoRelisten(msgId, true);
+                        }
+                    }
+                }
+                if (!"audio".equals(eventType)) return;
+                if (!"mobile".equals(eventChannel)) return;
+                AudioChunkEvent parsedChunk = parseAudioChunkEvent(event);
+                if (parsedChunk == null) return;
+                if (parsedChunk.announcement) {
+                    if (parsedChunk.audioBase64.isEmpty() && parsedChunk.text.isEmpty()) return;
+                    dispatchAnnouncementAudio(
+                            parsedChunk.messageId,
+                            parsedChunk.audioBase64,
+                            parsedChunk.audioMimeType,
+                            parsedChunk.text);
+                    return;
+                }
+                dispatchAudioChunk(parsedChunk);
             }
         }
 

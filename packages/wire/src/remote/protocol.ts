@@ -29,13 +29,18 @@ export const REMOTE_DIRECTION_S2C = 0x00000002;
  * dar yüzeyli oturumlar açabilir:
  * - `notifications`: telefonun arka plan bildirim ve telefon kontrolü servisi
  * - `heySovra`: telefonun arka plan Hey Sovra uyandırma servisi (yalnızca ses klibi işleme)
+ * - `heySovraWatch`: akıllı saatin (Wear OS / Galaxy Watch) bağımsız Hey Sovra sesli asistan ve görev takip kanalı
  *
  * Kanalı tanımayan eski sunucu alanı yok sayar ve `welcome`'da kanalı geri yansıtmaz; istemci
  * bunu görünce bağlantıyı hemen kapatmalıdır (aksi halde ana oturum `4409` ile düşer).
  */
 export const REMOTE_NOTIFICATIONS_CHANNEL = 'notifications';
 export const REMOTE_HEY_SOVRA_CHANNEL = 'heySovra';
-export type RemoteChannel = typeof REMOTE_NOTIFICATIONS_CHANNEL | typeof REMOTE_HEY_SOVRA_CHANNEL;
+export const REMOTE_HEY_SOVRA_WATCH_CHANNEL = 'heySovraWatch';
+export type RemoteChannel =
+  | typeof REMOTE_NOTIFICATIONS_CHANNEL
+  | typeof REMOTE_HEY_SOVRA_CHANNEL
+  | typeof REMOTE_HEY_SOVRA_WATCH_CHANNEL;
 
 export function isRemoteChannelName(value: unknown): value is string {
   return typeof value === 'string' && /^[a-z][a-zA-Z0-9-]{0,31}$/.test(value);

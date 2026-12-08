@@ -76,10 +76,121 @@ describe('hey-sovra-voice yardımcıları', () => {
     expect(player.getSnapshot().playingMessageId).toBeNull();
   });
 
+  it('parçalı (streaming) ses kuyruğunu chunkIndex sırasıyla kesintisiz oynatır ve stop() tüm kuyruğu anında temizler', async () => {
+    const created: Array<AudioElementLike & { pause: ReturnType<typeof vi.fn> }> = [];
+    const revoked: string[] = [];
+    let urlCounter = 0;
+
+    const player = new HeySovraAudioPlayer({
+      createAudio: () => {
+        const audio = {
+          src: '',
+          onended: null,
+          onerror: null,
+          play: vi.fn(async () => {}),
+          pause: vi.fn(() => {}),
+        };
+        created.push(audio);
+        return audio;
+      },
+      createObjectURL: () => `blob:stream-${++urlCounter}`,
+      revokeObjectURL: (url) => {
+        revoked.push(url);
+      },
+    });
+
+    const snapshots: Array<{ playingMessageId: string | null; autoRelisten?: boolean; isFinal?: boolean }> = [];
+    player.subscribe((snap) => {
+      snapshots.push({
+        playingMessageId: snap.playingMessageId,
+        autoRelisten: snap.completedTurn?.autoRelisten,
+        isFinal: snap.completedTurn?.isFinalChunk,
+      });
+    });
+
+    // Parça 0 hemen başlar; Parça 2 sırasız gelse bile Parça 1 beklenir.
+    await player.enqueueChunk({
+      messageId: 'msg-stream',
+      turnId: 'turn-1',
+      audioBase64: btoa('chunk-0'),
+      chunkIndex: 0,
+      chunkCount: 3,
+      isFinalChunk: false,
+    });
+    await player.enqueueChunk({
+      messageId: 'msg-stream',
+      turnId: 'turn-1',
+      audioBase64: btoa('chunk-2'),
+      chunkIndex: 2,
+      chunkCount: 3,
+      isFinalChunk: true,
+      autoRelisten: true,
+    });
+    await player.enqueueChunk({
+      messageId: 'msg-stream',
+      turnId: 'turn-1',
+      audioBase64: btoa('chunk-1'),
+      chunkIndex: 1,
+      chunkCount: 3,
+      isFinalChunk: false,
+    });
+
+    expect(created).toHaveLength(1);
+    expect(created[0]?.src).toBe('blob:stream-1');
+
+    // Parça 0 bittiğinde kesintisiz Parça 1 başlar (playingMessageId null olmadan).
+    created[0]?.onended?.(new Event('ended'));
+    await Promise.resolve();
+    expect(created).toHaveLength(2);
+    expect(created[1]?.src).toBe('blob:stream-2');
+    expect(player.getSnapshot().playingMessageId).toBe('msg-stream');
+
+    // Parça 1 bittiğinde Parça 2 başlar.
+    created[1]?.onended?.(new Event('ended'));
+    await Promise.resolve();
+    expect(created).toHaveLength(3);
+    expect(created[2]?.src).toBe('blob:stream-3');
+
+    // Son parça bittiğinde autoRelisten ve isFinalChunk ile tamamlanır.
+    created[2]?.onended?.(new Event('ended'));
+    expect(player.getSnapshot().playingMessageId).toBeNull();
+    expect(player.getSnapshot().completedTurn).toEqual({
+      messageId: 'msg-stream',
+      turnId: 'turn-1',
+      isFinalChunk: true,
+      autoRelisten: true,
+      stoppedManually: false,
+    });
+
+    // Yeni kuyrukta stop() bekleyen parçaları anında temizler.
+    await player.enqueueChunk({
+      messageId: 'msg-abort',
+      turnId: 'turn-2',
+      audioBase64: btoa('a-0'),
+      chunkIndex: 0,
+      chunkCount: 2,
+      isFinalChunk: false,
+    });
+    await player.enqueueChunk({
+      messageId: 'msg-abort',
+      turnId: 'turn-2',
+      audioBase64: btoa('a-1'),
+      chunkIndex: 1,
+      chunkCount: 2,
+      isFinalChunk: true,
+      autoRelisten: true,
+    });
+    expect(created).toHaveLength(4);
+    player.stop();
+    expect(player.getSnapshot().playingMessageId).toBeNull();
+    expect(player.getSnapshot().completedTurn).toBeNull();
+    expect(created).toHaveLength(4);
+  });
+
   it('sıkılaştırılmış VAD zaman aşımı varsayılanlarını dışa aktarır', () => {
     expect(DEFAULT_SILENCE_STOP_MS).toBe(1_050);
     expect(DEFAULT_NO_SPEECH_TIMEOUT_MS).toBe(6_000);
-    expect(DEFAULT_MAX_CLIP_MS).toBe(18_000);
+    expect(DEFAULT_MAX_CLIP_MS).toBe(15_000);
     expect(INITIAL_NOISE_FLOOR).toBe(0.005);
   });
 
@@ -252,5 +363,141 @@ describe('HeySovraVoiceRecorder — adaptif VAD zaman aşımı ve elle durdurma'
     const decoded = new Int16Array(bytes.buffer);
     const peak = Math.max(...Array.from(decoded).map((v) => Math.abs(v)));
     expect(peak).toBeGreaterThan(4_000);
+  });
+
+  it('getUserMedia beklenirken cancel() çağrılırsa mikrofon izlerini anında durdurur ve sızıntı bırakmaz', async () => {
+    const stopTrack = vi.fn();
+    let resolveStream!: (stream: { getTracks: () => Array<{ stop: () => void }> }) => void;
+
+    vi.stubGlobal('navigator', {
+      mediaDevices: {
+        getUserMedia: vi.fn(
+          () =>
+            new Promise<{ getTracks: () => Array<{ stop: () => void }> }>((resolve) => {
+              resolveStream = resolve;
+            })
+        ),
+      },
+    });
+    vi.stubGlobal('window', {
+      AudioContext: class {
+        sampleRate = 16_000;
+        state = 'running';
+      },
+    });
+
+    const onComplete = vi.fn();
+    const onError = vi.fn();
+    const recorder = new HeySovraVoiceRecorder();
+    const startPromise = recorder.start({ onComplete, onError });
+
+    // Mikrofon izni çözülmeden kullanıcı iptal ediyor
+    recorder.cancel();
+    resolveStream({ getTracks: () => [{ stop: stopTrack }] });
+
+    const started = await startPromise;
+    expect(started).toBe(false);
+    expect(recorder.isRecording).toBe(false);
+    expect(stopTrack).toHaveBeenCalledTimes(1);
+    expect(onComplete).not.toHaveBeenCalled();
+    expect(onError).not.toHaveBeenCalled();
+  });
+
+  it('AudioContext.resume() beklenirken cancel() çağrılırsa hem ses bağlamını hem mikrofon izlerini kapatır', async () => {
+    const stopTrack = vi.fn();
+    const closeCtx = vi.fn(async () => {});
+    let resolveResume!: () => void;
+
+    class SuspendedAudioContext {
+      sampleRate = 16_000;
+      state = 'suspended';
+      resume = vi.fn(
+        () =>
+          new Promise<void>((resolve) => {
+            resolveResume = resolve;
+          })
+      );
+      close = closeCtx;
+    }
+
+    vi.stubGlobal('navigator', {
+      mediaDevices: {
+        getUserMedia: vi.fn(async () => ({
+          getTracks: () => [{ stop: stopTrack }],
+        })),
+      },
+    });
+    vi.stubGlobal('window', {
+      AudioContext: SuspendedAudioContext,
+    });
+
+    const onComplete = vi.fn();
+    const recorder = new HeySovraVoiceRecorder();
+    const startPromise = recorder.start({ onComplete });
+
+    // getUserMedia mikro görevinin tamamlanıp resume() aşamasına gelmesini bekle
+    await Promise.resolve();
+    await Promise.resolve();
+
+    recorder.cancel();
+    resolveResume();
+
+    const started = await startPromise;
+    expect(started).toBe(false);
+    expect(recorder.isRecording).toBe(false);
+    expect(stopTrack).toHaveBeenCalledTimes(1);
+    expect(closeCtx).toHaveBeenCalledTimes(1);
+    expect(onComplete).not.toHaveBeenCalled();
+  });
+
+  it('konuşma aktifken onLevel (0..1) ve ~1.2sn aralıklı onPartialPcm geri çağrılarını üretir', async () => {
+    vi.useFakeTimers();
+    const { emitSamples } = setupMockAudioEnv();
+
+    const levels: number[] = [];
+    const partials: string[] = [];
+    const onComplete = vi.fn();
+    const recorder = new HeySovraVoiceRecorder();
+
+    await recorder.start({
+      onLevel: (level) => levels.push(level),
+      onPartialPcm: (pcmBase64) => partials.push(pcmBase64),
+      onComplete,
+    });
+
+    // Konuşma seviyesinde örnek üret (~0.12 RMS -> normalize edilmiş > 0.5)
+    const speech = new Float32Array(4096);
+    for (let i = 0; i < speech.length; i += 1) {
+      speech[i] = i % 2 === 0 ? 0.12 : -0.12;
+    }
+
+    emitSamples(speech);
+    expect(levels.at(-1)).toBeGreaterThan(0);
+    expect(levels.at(-1)).toBeLessThanOrEqual(1);
+    expect(partials).toHaveLength(0);
+
+    // 1.2 sn geçmeden ikinci çağrı gelmemeli
+    vi.advanceTimersByTime(600);
+    emitSamples(speech);
+    expect(partials).toHaveLength(0);
+
+    // >= 1.2 sn sonra ilk kısmi PCM gönderilir
+    vi.advanceTimersByTime(700);
+    emitSamples(speech);
+    expect(partials).toHaveLength(1);
+    expect(partials[0]!.length).toBeGreaterThan(16);
+
+    // Hemen 300ms sonra tekrar tetiklenmez (throttle)
+    vi.advanceTimersByTime(300);
+    emitSamples(speech);
+    expect(partials).toHaveLength(1);
+
+    // Bir 1.2 sn daha geçince ikinci kısmi PCM gönderilir
+    vi.advanceTimersByTime(1_000);
+    emitSamples(speech);
+    expect(partials).toHaveLength(2);
+
+    recorder.cancel();
+    expect(levels.at(-1)).toBe(0);
   });
 });

@@ -19,6 +19,7 @@ import {
 } from '@/core/agent-team';
 import { AppSession } from '@/core/app-session';
 import { openConversation } from '@/core/conversation-session';
+import { isHeySovraNativeAvailable, syncHeySovraNativeHosts } from '@/core/hey-sovra';
 import {
   getCachedWorkbenchSync,
   loadCachedWorkbench,
@@ -241,6 +242,12 @@ export function App() {
       window.removeEventListener('sovra:resume', onNativeResume);
     };
   }, [session]);
+
+  useEffect(() => {
+    if (state.phase === 'unpaired' && isHeySovraNativeAvailable()) {
+      syncHeySovraNativeHosts([]);
+    }
+  }, [state.phase]);
 
   if (state.phase === 'loading') {
     return (
@@ -628,8 +635,10 @@ function PairedWorkbench(props: {
       (item) => item.id === launchTarget.conversationId
     );
     if (!conversation) {
-      // Liste yüklendi ama sohbet yok (silinmiş/terminal oturumu): hedefi bırak.
-      if (allConversations.data && !allConversations.loading) setLaunchTarget(null);
+      // Liste yüklendi ve bağlantı kuruluysa ama sohbet yok (silinmiş/terminal oturumu): hedefi bırak.
+      if (status.kind === 'connected' && allConversations.data && !allConversations.loading) {
+        setLaunchTarget(null);
+      }
       return;
     }
     setLaunchTarget(null);
@@ -649,6 +658,7 @@ function PairedWorkbench(props: {
     record.hostId,
     state.hosts,
     session,
+    status.kind,
     allConversations.data,
     allConversations.loading,
     projectList,
@@ -1183,8 +1193,16 @@ function PairedWorkbench(props: {
   );
 
   const handleOpenHeySovraConversation = useCallback(
-    (conversationId: string, projectId?: string) => {
+    (conversationId: string, projectId?: string, hostId?: string) => {
       if (!conversationId) return;
+      if (
+        hostId &&
+        hostId !== record.hostId &&
+        state.hosts.some((host) => host.hostId === hostId)
+      ) {
+        setLaunchTarget({ hostId, conversationId });
+        return;
+      }
       allConversations.reload();
       const conv = conversations.find((c) => c.id === conversationId);
       const resolvedProjectId = projectId ?? conv?.projectId;
@@ -1202,7 +1220,7 @@ function PairedWorkbench(props: {
         workspaceId: project?.repositoryWorkspaceId ?? undefined,
       });
     },
-    [allConversations, conversations, projectList, push, selectedAgentId]
+    [allConversations, conversations, projectList, push, record.hostId, selectedAgentId, state.hosts]
   );
 
   const activeTab: TabId | null =
@@ -1532,6 +1550,8 @@ function PairedWorkbench(props: {
       <HeySovraAssistant
         connection={manager.connection}
         hosts={state.hosts}
+        activeHostId={record.hostId}
+        activeHostName={activeHostName}
         connected={status.kind === 'connected'}
         inChat={route.name === 'chat'}
         onOpenConversation={handleOpenHeySovraConversation}

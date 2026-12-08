@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
-import { randomBytes, timingSafeEqual } from 'node:crypto';
-import { access, chmod, mkdir, unlink, writeFile } from 'node:fs/promises';
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
+import { access, chmod, mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -10,7 +10,9 @@ import type { Logger } from '@orkestra/shared/logger';
 const execFileAsync = promisify(execFile);
 
 export const HEY_SOVRA_LAUNCH_AGENT_LABEL = 'app.sovra.heysovra';
+export const SOVRA_WAKE_DAEMON_HASH_ENV = 'SOVRA_WAKE_DAEMON_HASH';
 const MAX_BRIDGE_BODY_BYTES = 16 * 1024;
+const PYTHON_DEP_CHECK_ARGS = ['-c', 'import sherpa_onnx, numpy'] as const;
 
 export type MacWakeDaemonStatus = {
   readonly supported: boolean;
@@ -33,11 +35,18 @@ export type WakeBridgePayload = {
 export type WakeBridgeMetaUpdate = {
   readonly suppressUntilMs?: number;
   readonly hotwords?: readonly string[];
+  readonly mediaDuckOnWake?: boolean;
 };
 
 export type MacWakeDaemonFs = {
   mkdir: (path: string, options?: { recursive?: boolean; mode?: number }) => Promise<unknown>;
-  writeFile: (path: string, data: string, options?: { encoding?: BufferEncoding; mode?: number }) => Promise<void>;
+  readFile: (path: string, encoding: BufferEncoding) => Promise<string>;
+  writeFile: (
+    path: string,
+    data: string,
+    options?: { encoding?: BufferEncoding; mode?: number }
+  ) => Promise<void>;
+  rename: (oldPath: string, newPath: string) => Promise<void>;
   chmod: (path: string, mode: number) => Promise<void>;
   unlink: (path: string) => Promise<void>;
   exists: (path: string) => Promise<boolean>;
@@ -52,6 +61,7 @@ export type MacWakeDaemonOptions = {
   readonly userDataDir: string;
   readonly resourcesPath?: string;
   readonly appPath?: string;
+  readonly appVersion?: string;
   readonly deepLinkScheme?: string;
   readonly onWake: (payload: WakeBridgePayload) => void | Promise<void>;
   readonly logger?: Pick<Logger, 'info' | 'warn' | 'debug'>;
@@ -65,7 +75,9 @@ export type MacWakeDaemonOptions = {
 
 const defaultFs: MacWakeDaemonFs = {
   mkdir: (p, opts) => mkdir(p, opts),
+  readFile: (p, encoding) => readFile(p, encoding),
   writeFile: (p, data, opts) => writeFile(p, data, opts),
+  rename: (oldPath, newPath) => rename(oldPath, newPath),
   chmod: (p, mode) => chmod(p, mode),
   unlink: (p) => unlink(p),
   exists: async (p) => {
@@ -140,6 +152,13 @@ function buildLaunchAgentPlist(params: {
   ].join('\n');
 }
 
+function extractPlistEnvValue(plistContent: string, key: string): string | null {
+  const escapedKey = key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const pattern = new RegExp(`<key>${escapedKey}</key>\\s*<string>([^<]*)</string>`);
+  const match = plistContent.match(pattern);
+  return match ? match[1] : null;
+}
+
 function constantTimeTokenMatch(expected: string, candidate: string): boolean {
   const a = Buffer.from(expected, 'utf8');
   const b = Buffer.from(candidate, 'utf8');
@@ -163,6 +182,8 @@ export class MacWakeDaemonController {
   private bridgeToken: string | null = null;
   private suppressUntilMs = 0;
   private hotwords: string[] = [];
+  private mediaDuckOnWake = true;
+  private pendingInstallWhenPythonReady = false;
 
   constructor(private readonly options: MacWakeDaemonOptions) {
     this.platform = options.platform ?? process.platform;
@@ -196,12 +217,18 @@ export class MacWakeDaemonController {
     return `${this.domainTarget}/${HEY_SOVRA_LAUNCH_AGENT_LABEL}`;
   }
 
+  private get launchAgentPathEnv(): string {
+    return `${join(this.homeDir, '.local', 'bin')}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin`;
+  }
+
   /**
    * Uygulama açıkken daemon'ın anında uyandırma gönderebilmesi için 127.0.0.1 üzerinde
    * rastgele port ve 32-bayt gizli jeton ile yerel HTTP köprüsü başlatır.
+   * Kurulu LaunchAgent varsa betik/sürüm/Python değişikliğini denetleyip otomatik yeniler.
    */
   async startBridge(): Promise<{ port: number; token: string } | null> {
     if (this.server && this.bridgePort !== null && this.bridgeToken) {
+      await this.reconcileLaunchAgent().catch(() => {});
       return { port: this.bridgePort, token: this.bridgeToken };
     }
 
@@ -229,13 +256,18 @@ export class MacWakeDaemonController {
     this.bridgeToken = token;
 
     await this.persistBridgeFiles();
+    await this.reconcileLaunchAgent().catch((error) => {
+      this.options.logger?.warn('Hey Sovra LaunchAgent sürüm eşitlemesi atlandı', {
+        error: error instanceof Error ? error.message : String(error),
+      });
+    });
 
     return { port: address.port, token };
   }
 
   /**
-   * Yankı bastırma penceresi (`suppressUntilMs`) ve güncel proje anahtar kelimelerini
-   * (`hotwords`) ek port açmadan doğrudan köprü JSON dosyasına yazar.
+   * Yankı bastırma penceresi (`suppressUntilMs`), proje anahtar kelimeleri (`hotwords`) ve
+   * medya kısma tercihini (`mediaDuckOnWake`) ek port açmadan köprü JSON dosyasına yazar.
    */
   async updateBridgeMeta(meta: WakeBridgeMetaUpdate): Promise<void> {
     if (typeof meta.suppressUntilMs === 'number' && Number.isFinite(meta.suppressUntilMs)) {
@@ -250,6 +282,9 @@ export class MacWakeDaemonController {
         ),
       ].slice(0, 64);
       this.hotwords = cleaned;
+    }
+    if (typeof meta.mediaDuckOnWake === 'boolean') {
+      this.mediaDuckOnWake = meta.mediaDuckOnWake;
     }
     if (this.bridgePort === null || !this.bridgeToken) return;
     await this.persistBridgeFiles();
@@ -268,6 +303,7 @@ export class MacWakeDaemonController {
       updatedAt: Date.now(),
       suppressUntilMs: this.suppressUntilMs,
       hotwords: this.hotwords,
+      mediaDuckOnWake: this.mediaDuckOnWake,
     });
     await this.writeBridgeFile(this.primaryBridgePath, payload);
     if (this.secondaryBridgePath !== this.primaryBridgePath) {
@@ -302,6 +338,13 @@ export class MacWakeDaemonController {
       };
     }
 
+    if (this.pendingInstallWhenPythonReady) {
+      const readyPython = await this.resolvePythonPath();
+      if (readyPython) {
+        return this.installLaunchAgent();
+      }
+    }
+
     const installed = await this.fs.exists(this.plistPath);
     if (!installed) {
       return {
@@ -323,6 +366,55 @@ export class MacWakeDaemonController {
     };
   }
 
+  /**
+   * Kurulu LaunchAgent plist'inin içerik karmasını (`wake_daemon.py` + `mic_capture.swift` +
+   * Python yolu + uygulama sürümü) mevcut kaynaklarla karşılaştırır; farklıysa plist'i
+   * güncelleyip servisi yeniden başlatır.
+   */
+  async reconcileLaunchAgent(): Promise<boolean> {
+    if (this.platform !== 'darwin') return false;
+
+    const plistExists = await this.fs.exists(this.plistPath);
+    if (!plistExists && !this.pendingInstallWhenPythonReady) {
+      return false;
+    }
+
+    const scriptPath = await this.resolveWakeDaemonScript();
+    if (!scriptPath) return false;
+
+    const pythonPath = await this.resolvePythonPath();
+    if (!pythonPath) {
+      // venv hâlâ kuruluyorsa mevcut plist'i bozuk bir sistem Python'ı ile ezme.
+      return false;
+    }
+
+    if (!plistExists && this.pendingInstallWhenPythonReady) {
+      const installed = await this.installLaunchAgent();
+      return installed.installed;
+    }
+
+    const expectedHash = await this.computeDaemonContentHash(scriptPath, pythonPath);
+    let existingPlist = '';
+    try {
+      existingPlist = await this.fs.readFile(this.plistPath, 'utf8');
+    } catch {
+      existingPlist = '';
+    }
+    const currentHash = extractPlistEnvValue(existingPlist, SOVRA_WAKE_DAEMON_HASH_ENV);
+
+    if (currentHash === expectedHash) {
+      return false;
+    }
+
+    this.options.logger?.info('Hey Sovra LaunchAgent güncel sürümle eşitleniyor', {
+      previousHash: currentHash ?? 'none',
+      nextHash: expectedHash,
+      pythonPath,
+    });
+    const refreshed = await this.installLaunchAgent();
+    return refreshed.installed;
+  }
+
   async installLaunchAgent(): Promise<MacWakeDaemonStatus> {
     if (this.platform !== 'darwin') {
       return this.getStatus();
@@ -341,10 +433,25 @@ export class MacWakeDaemonController {
     }
 
     const pythonPath = await this.resolvePythonPath();
+    if (!pythonPath) {
+      this.pendingInstallWhenPythonReady = true;
+      return {
+        supported: true,
+        installed: false,
+        running: false,
+        plistPath: this.plistPath,
+        bridgePort: this.bridgePort,
+        reason:
+          'Türkçe ses tanıma ortamı (streaming-stt venv) henüz hazır değil; kurulum bitince otomatik başlatılacak.',
+      };
+    }
+
+    this.pendingInstallWhenPythonReady = false;
     await this.fs.mkdir(dirname(this.plistPath), { recursive: true });
     await this.fs.mkdir(dirname(this.logPath), { recursive: true });
 
     const resolvedResourcesDir = dirname(dirname(scriptPath));
+    const daemonHash = await this.computeDaemonContentHash(scriptPath, pythonPath);
     const plistContent = buildLaunchAgentPlist({
       label: HEY_SOVRA_LAUNCH_AGENT_LABEL,
       pythonPath,
@@ -355,7 +462,8 @@ export class MacWakeDaemonController {
         SOVRA_RESOURCES_DIR: resolvedResourcesDir,
         SOVRA_WAKE_BRIDGE_FILE: this.primaryBridgePath,
         SOVRA_DEEP_LINK_SCHEME: this.options.deepLinkScheme ?? 'orkestra',
-        PATH: '/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin',
+        [SOVRA_WAKE_DAEMON_HASH_ENV]: daemonHash,
+        PATH: this.launchAgentPathEnv,
         PYTHONUNBUFFERED: '1',
       },
     });
@@ -388,6 +496,7 @@ export class MacWakeDaemonController {
       return this.getStatus();
     }
 
+    this.pendingInstallWhenPythonReady = false;
     await this.exec('launchctl', ['bootout', this.serviceTarget]).catch(() => {});
     await this.fs.unlink(this.plistPath).catch(() => {});
     return this.getStatus();
@@ -400,13 +509,41 @@ export class MacWakeDaemonController {
   private async checkLaunchAgentRunning(): Promise<boolean> {
     try {
       const { stdout } = await this.exec('launchctl', ['print', this.serviceTarget]);
+      // Çökme döngüsündeki (spawn scheduled / waiting) servisleri çalışıyor diye raporlama.
+      if (
+        /state\s*=\s*(spawn scheduled|waiting|not running|exited|stopped|xpcproxy)/i.test(stdout)
+      ) {
+        return false;
+      }
       if (/state\s*=\s*running/i.test(stdout)) return true;
-      if (/pid\s*=\s*\d+/i.test(stdout)) return true;
-      // Mock ya da eski launchctl çıktısı boş değilse yüklü/aktif kabul et
-      return stdout.trim().length > 0 && !/state\s*=\s*(not running|exited|stopped)/i.test(stdout);
+      const pidMatch = stdout.match(/\bpid\s*=\s*(\d+)/i);
+      return Boolean(pidMatch && Number(pidMatch[1]) > 0);
     } catch {
       return false;
     }
+  }
+
+  private async computeDaemonContentHash(scriptPath: string, pythonPath: string): Promise<string> {
+    const hash = createHash('sha256');
+    const scriptContent = await this.fs.readFile(scriptPath, 'utf8').catch(() => '');
+    const swiftPath = join(dirname(scriptPath), 'mic_capture.swift');
+    const swiftContent = await this.fs.readFile(swiftPath, 'utf8').catch(() => '');
+
+    hash.update(scriptPath);
+    hash.update('\0');
+    hash.update(pythonPath);
+    hash.update('\0');
+    hash.update(this.options.appVersion ?? '');
+    hash.update('\0');
+    hash.update(this.options.deepLinkScheme ?? 'orkestra');
+    hash.update('\0');
+    hash.update(this.launchAgentPathEnv);
+    hash.update('\0');
+    hash.update(scriptContent);
+    hash.update('\0');
+    hash.update(swiftContent);
+
+    return hash.digest('hex').slice(0, 16);
   }
 
   private async resolveWakeDaemonScript(): Promise<string | null> {
@@ -425,30 +562,53 @@ export class MacWakeDaemonController {
     return null;
   }
 
-  private async resolvePythonPath(): Promise<string> {
-    const candidates = [
+  private async hasRequiredPythonPackages(pythonPath: string): Promise<boolean> {
+    try {
+      await this.exec(pythonPath, PYTHON_DEP_CHECK_ARGS);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  private async resolvePythonPath(): Promise<string | null> {
+    const venvCandidates = [
       this.options.resourcesPath
         ? join(this.options.resourcesPath, 'streaming-stt', 'venv', 'bin', 'python')
         : null,
       join(this.options.userDataDir, 'streaming-stt', 'venv', 'bin', 'python'),
       join(this.homeDir, '.local', 'share', 'orkestra', 'streaming-stt', 'venv', 'bin', 'python'),
+    ].filter((entry): entry is string => Boolean(entry));
+
+    for (const candidate of venvCandidates) {
+      if ((await this.fs.exists(candidate)) && (await this.hasRequiredPythonPackages(candidate))) {
+        return candidate;
+      }
+    }
+
+    const systemCandidates = [
       '/opt/homebrew/bin/python3',
       '/usr/local/bin/python3',
       '/usr/bin/python3',
-    ].filter((entry): entry is string => Boolean(entry));
-
-    for (const candidate of candidates) {
-      if (await this.fs.exists(candidate)) return candidate;
+    ];
+    for (const candidate of systemCandidates) {
+      if ((await this.fs.exists(candidate)) && (await this.hasRequiredPythonPackages(candidate))) {
+        return candidate;
+      }
     }
-    return '/usr/bin/python3';
+
+    return null;
   }
 
   private async writeBridgeFile(filePath: string, payload: string): Promise<void> {
+    const tmpPath = `${filePath}.tmp.${process.pid}.${randomBytes(6).toString('hex')}`;
     try {
       await this.fs.mkdir(dirname(filePath), { recursive: true, mode: 0o700 });
-      await this.fs.writeFile(filePath, payload, { encoding: 'utf8', mode: 0o600 });
-      await this.fs.chmod(filePath, 0o600);
+      await this.fs.writeFile(tmpPath, payload, { encoding: 'utf8', mode: 0o600 });
+      await this.fs.chmod(tmpPath, 0o600);
+      await this.fs.rename(tmpPath, filePath);
     } catch (error) {
+      await this.fs.unlink(tmpPath).catch(() => {});
       this.options.logger?.warn('Hey Sovra köprü dosyası yazılamadı', {
         filePath,
         error: error instanceof Error ? error.message : String(error),

@@ -24,7 +24,8 @@ export function normalizeTurkishWakeText(input: string): string {
     .replace(/\u0307/g, '');
 }
 
-const SHORT_PREFIXES = new Set(['hey', 'ey', 'he']);
+const SHORT_PREFIXES = new Set(['hey', 'ey']);
+const STRICT_SHORT_PREFIXES = new Set(['he']);
 const GREETING_PREFIXES = new Set(['merhaba', 'selam']);
 
 /** Kısa seslenme önekleri (`hey`/`ey`/`he`) ile güvenle kabul edilen fonetik varyasyonlar. */
@@ -93,6 +94,10 @@ function cleanCommandTail(rawTail: string): string {
 
 function isTwoWordWakePair(first: string, second: string): boolean {
   if (SHORT_PREFIXES.has(first) && PHONETIC_SOVRA_TARGETS.has(second)) {
+    return true;
+  }
+  // "he sonra..." günlük Türkçede sık geçtiği için "he" öneki yalnız doğrudan Sovra varyasyonlarıyla eşleşir.
+  if (STRICT_SHORT_PREFIXES.has(first) && GREETING_SOVRA_TARGETS.has(second)) {
     return true;
   }
   if (GREETING_PREFIXES.has(first) && GREETING_SOVRA_TARGETS.has(second)) {
@@ -254,6 +259,66 @@ const FAREWELL_CLOSE_PHRASES = new Set([
   'iyi geceler',
 ]);
 
+export type HeySovraInterruptResult = {
+  matched: boolean;
+  matchedPhrase?: string;
+};
+
+const EXACT_INTERRUPT_PHRASES = new Set([
+  'sus',
+  'sus artık',
+  'susar mısın',
+  'dur',
+  'durdur',
+  'yeter',
+  'kes',
+  'sessiz',
+  'sessiz ol',
+  'stop',
+  'quiet',
+  'be quiet',
+  'shut up',
+]);
+
+/**
+ * Konuşmayı kapatmadan yalnızca anlık sesli yanıtı veya dinlemeyi susturma/durdurma komutlarını
+ * ("sus", "dur", "durdur", "yeter" vb.) algılar.
+ */
+export function detectHeySovraInterruptCommand(transcript: string): HeySovraInterruptResult {
+  const raw = typeof transcript === 'string' ? transcript.trim() : '';
+  if (!raw) {
+    return { matched: false };
+  }
+
+  const wake = detectHeySovraWake(raw);
+  const effectiveText = wake.matched && wake.commandText ? wake.commandText : raw;
+
+  const words = tokenize(effectiveText).map((t) => t.norm);
+  if (words.length === 0) {
+    return { matched: false };
+  }
+
+  const remaining = stripEdgeWrappers(words);
+  if (remaining.length === 0) {
+    return { matched: false };
+  }
+
+  const core = remaining.join(' ');
+  if (EXACT_INTERRUPT_PHRASES.has(core)) {
+    return { matched: true, matchedPhrase: core };
+  }
+
+  const filteredMiddle = remaining.filter((w) => !CLOSE_FILLER_ADVERBS.has(w));
+  if (filteredMiddle.length > 0 && filteredMiddle.length < remaining.length) {
+    const compactCore = filteredMiddle.join(' ');
+    if (EXACT_INTERRUPT_PHRASES.has(compactCore)) {
+      return { matched: true, matchedPhrase: compactCore };
+    }
+  }
+
+  return { matched: false };
+}
+
 const EXACT_CLOSE_PHRASES = new Set([
   'kapat',
   'kapatabilirsin',
@@ -275,10 +340,6 @@ const EXACT_CLOSE_PHRASES = new Set([
   'sonlandıralım',
   'sonlandırıyorum',
   'sonlandırabilirsin',
-  'durdur',
-  'dur',
-  'sus',
-  'yeter',
   'bu kadar',
   'bu kadar yeter',
   'bu kadar yeterli',

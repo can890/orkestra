@@ -699,5 +699,24 @@ describe('VoiceWireController uzak TTS uç noktaları', () => {
         message: 'Ses parçası uzak iletim sınırını aşıyor.',
       })
     );
+
+    // VoiceService.synthesize doğrudan localTts durationMs bilgisini korur.
+    localSynth.mockResolvedValueOnce(
+      ok({
+        bytes: sampleBytes,
+        mimeType: 'audio/wav',
+        voice: 'female_2',
+        emotion: 'sakin' as const,
+        durationMs: 2450,
+      })
+    );
+    const direct = await service.synthesize({ text: 'Süre testi' });
+    expect(direct).toEqual(
+      ok({
+        bytes: sampleBytes,
+        mimeType: 'audio/wav',
+        durationMs: 2450,
+      })
+    );
   });
 });

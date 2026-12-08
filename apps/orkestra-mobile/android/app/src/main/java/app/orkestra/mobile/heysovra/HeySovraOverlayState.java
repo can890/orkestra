@@ -50,11 +50,18 @@ public final class HeySovraOverlayState {
     }
 
     public static final int MAX_MESSAGES = 16;
+    public static final long AUDIO_LEVEL_THROTTLE_MS = 60L;
+    public static final float AUDIO_LEVEL_MIN_DELTA = 0.03f;
 
     private final List<MessageItem> messages = new ArrayList<>();
+    private final List<HeySovraContextCapture.Attachment> attachments = new ArrayList<>();
+    private HeySovraHostRpc.PendingConfirmation pendingConfirmation = null;
+    private final List<HeySovraHostRpc.PendingPermission> pendingPermissions = new ArrayList<>();
     private Phase phase = Phase.IDLE;
     private String errorMessage = "";
+    private String hostName = "";
     private boolean visible = false;
+    private float audioLevel = 0f;
 
     public synchronized boolean isVisible() {
         return visible;
@@ -72,15 +79,113 @@ public final class HeySovraOverlayState {
         return errorMessage;
     }
 
+    public synchronized String getHostName() {
+        return hostName;
+    }
+
+    public synchronized void setHostName(String hostName) {
+        String clean = hostName == null ? "" : hostName.trim();
+        if (clean.endsWith(".local")) {
+            clean = clean.substring(0, clean.length() - ".local".length());
+        }
+        this.hostName = clean;
+    }
+
+    public synchronized float getAudioLevel() {
+        return audioLevel;
+    }
+
+    public synchronized void setAudioLevel(float level) {
+        this.audioLevel = clampAudioLevel(level);
+    }
+
+    public static float clampAudioLevel(float level) {
+        if (Float.isNaN(level) || Float.isInfinite(level) || level <= 0f) return 0f;
+        return Math.min(1f, level);
+    }
+
+    /** Canlı mikrofon nabız halkası için kısma (throttle) denetimi (JUnit test edilebilir). */
+    public static boolean shouldEmitAudioLevel(
+            long nowMs, long lastEmitMs, float prevLevel, float nextLevel) {
+        float clampedPrev = clampAudioLevel(prevLevel);
+        float clampedNext = clampAudioLevel(nextLevel);
+        if (clampedNext == 0f && clampedPrev > 0f) return true;
+        if (nowMs - lastEmitMs < AUDIO_LEVEL_THROTTLE_MS) return false;
+        return Math.abs(clampedNext - clampedPrev) >= AUDIO_LEVEL_MIN_DELTA || clampedNext > 0.05f;
+    }
+
     public synchronized void setPhase(Phase nextPhase, String errorMessage) {
         this.phase = nextPhase == null ? Phase.IDLE : nextPhase;
         this.errorMessage = errorMessage == null ? "" : errorMessage.trim();
+        if (this.phase != Phase.LISTENING) {
+            this.audioLevel = 0f;
+        }
     }
 
     public synchronized void clear() {
         messages.clear();
+        attachments.clear();
+        pendingConfirmation = null;
+        pendingPermissions.clear();
         errorMessage = "";
         phase = Phase.IDLE;
+        audioLevel = 0f;
+    }
+
+    public synchronized void addOrReplaceAttachment(HeySovraContextCapture.Attachment attachment) {
+        if (attachment == null) return;
+        for (int i = attachments.size() - 1; i >= 0; i--) {
+            if (attachment.kind.equals(attachments.get(i).kind)) {
+                attachments.remove(i);
+            }
+        }
+        attachments.add(attachment);
+    }
+
+    public synchronized void removeAttachment(String kind) {
+        if (kind == null) return;
+        for (int i = attachments.size() - 1; i >= 0; i--) {
+            if (kind.equals(attachments.get(i).kind)) {
+                attachments.remove(i);
+            }
+        }
+    }
+
+    public synchronized List<HeySovraContextCapture.Attachment> takeAttachments() {
+        if (attachments.isEmpty()) return Collections.emptyList();
+        List<HeySovraContextCapture.Attachment> copy = new ArrayList<>(attachments);
+        attachments.clear();
+        return copy;
+    }
+
+    public synchronized List<HeySovraContextCapture.Attachment> snapshotAttachments() {
+        return Collections.unmodifiableList(new ArrayList<>(attachments));
+    }
+
+    public synchronized boolean hasAttachments() {
+        return !attachments.isEmpty();
+    }
+
+    public synchronized void setApprovalState(
+            HeySovraHostRpc.PendingConfirmation confirmation,
+            List<HeySovraHostRpc.PendingPermission> permissions) {
+        this.pendingConfirmation = confirmation;
+        this.pendingPermissions.clear();
+        if (permissions != null) {
+            this.pendingPermissions.addAll(permissions);
+        }
+    }
+
+    public synchronized HeySovraHostRpc.PendingConfirmation getPendingConfirmation() {
+        return pendingConfirmation;
+    }
+
+    public synchronized List<HeySovraHostRpc.PendingPermission> snapshotPendingPermissions() {
+        return Collections.unmodifiableList(new ArrayList<>(pendingPermissions));
+    }
+
+    public synchronized boolean hasPendingApprovals() {
+        return pendingConfirmation != null || !pendingPermissions.isEmpty();
     }
 
     public synchronized void appendUserMessage(String text) {
@@ -142,14 +247,34 @@ public final class HeySovraOverlayState {
         }
     }
 
+    /** 3 parametreli geriye dönük uyumlu yardımcı (cihaz kilidi açık varsayılır). */
     public static boolean shouldShowSystemOverlay(
             boolean hasOverlayPermission,
             boolean screenInteractive,
             boolean appInForeground) {
-        return hasOverlayPermission && screenInteractive && !appInForeground;
+        return shouldShowSystemOverlay(hasOverlayPermission, screenInteractive, appInForeground, false);
+    }
+
+    /** Kilit ekranında etkileşimli kayan metin paneli asla gösterilmez (`!deviceLocked`). */
+    public static boolean shouldShowSystemOverlay(
+            boolean hasOverlayPermission,
+            boolean screenInteractive,
+            boolean appInForeground,
+            boolean deviceLocked) {
+        return hasOverlayPermission && screenInteractive && !appInForeground && !deviceLocked;
     }
 
     public static boolean shouldDismissOnOutsideTouch(Phase currentPhase) {
+        return shouldDismissOnOutsideTouch(currentPhase, false);
+    }
+
+    public static boolean shouldDismissOnOutsideTouch(Phase currentPhase, boolean hasPendingApprovals) {
+        if (hasPendingApprovals) return false;
         return currentPhase == Phase.IDLE || currentPhase == Phase.ERROR;
+    }
+
+    /** Pasif aşamalarda pencere odak çalmamalı (`FLAG_NOT_FOCUSABLE`). */
+    public static boolean shouldBeFocusable(boolean userComposing) {
+        return userComposing;
     }
 }

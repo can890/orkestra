@@ -17,6 +17,7 @@ import {
   snapMobileOrbToNearestEdge,
 } from './HeySovraAssistant';
 import type { HeySovraConnection } from '@/core/hey-sovra';
+import { HeySovraSettingsSection, resolveHeySovraStatusBadge } from './HeySovraSettingsSection';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -896,6 +897,1144 @@ describe('HeySovraAssistant announcements and task completion toggle', () => {
       btn?.click();
     });
     expect(reqOverlaySpy).toHaveBeenCalledTimes(1);
+
+    delete (window as unknown as { SovraHeySovra?: unknown }).SovraHeySovra;
+  });
+
+  it('syncs empty hosts on unpair, forwards preferred host & hostId on open, shows host badge, and deduplicates native-spoken messageId', async () => {
+    const syncHosts = vi.fn(() => true);
+    const setPreferredHostId = vi.fn();
+    const onOpenConversation = vi.fn();
+    let pushedEvent: ((update: { delta?: unknown }) => void) | null = null;
+    const playedUrls: string[] = [];
+    const createObjectUrlSpy = vi
+      .spyOn(URL, 'createObjectURL')
+      .mockImplementation(() => `blob:dedup-${playedUrls.length + 1}`);
+    const revokeObjectUrlSpy = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => undefined);
+
+    class FakeAudio {
+      src: string;
+      onended: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      constructor(url: string) {
+        this.src = url;
+      }
+      play() {
+        playedUrls.push(this.src);
+        return Promise.resolve();
+      }
+      pause() {}
+    }
+    vi.stubGlobal('Audio', FakeAudio);
+
+    (window as unknown as { SovraHeySovra?: Record<string, unknown> }).SovraHeySovra = {
+      getStatusJson: () =>
+        JSON.stringify({
+          supported: true,
+          enabled: true,
+          running: true,
+          hasMicPermission: true,
+          hasOverlayPermission: true,
+          ignoringBatteryOptimizations: true,
+          speakWhenLocked: true,
+          state: 'listening',
+          activeHostId: 'huawei-1',
+          activeHostName: 'Huawei',
+        }),
+      syncHosts,
+      setPreferredHostId,
+      consumePendingOpen: () => '',
+    };
+
+    const connection: HeySovraConnection = {
+      call: vi.fn(async () => ({
+        messages: [],
+        settings: {
+          wakeWordEnabled: false,
+          autoSpeakReplies: true,
+          announceTaskCompletions: true,
+          modelId: 'gemini-4-hydrogen-low',
+        },
+        busy: false,
+        conversations: [],
+      })),
+      attach: vi.fn(async (_topic, push) => {
+        pushedEvent = push;
+        return () => undefined;
+      }),
+    };
+
+    activeHost = document.createElement('div');
+    document.body.appendChild(activeHost);
+    activeRoot = createRoot(activeHost);
+
+    // 1) Boş host listesi (unpair) erken return etmeden native syncHosts('[]') çağırmalı.
+    await act(async () => {
+      activeRoot?.render(
+        <HeySovraAssistant
+          connection={connection}
+          hosts={[]}
+          activeHostId="huawei-1"
+          activeHostName="Huawei"
+          connected={true}
+          inChat={false}
+          onOpenConversation={onOpenConversation}
+        />
+      );
+      await Promise.resolve();
+    });
+    expect(syncHosts).toHaveBeenCalledWith('[]');
+    expect(setPreferredHostId).toHaveBeenCalledWith('huawei-1');
+
+    // 2) Çekmece başlığında aktif bilgisayar rozeti ("Huawei") görünmeli.
+    const orb = activeHost.querySelector('button.hey-sovra-orb') as HTMLButtonElement | null;
+    await act(async () => {
+      orb?.click();
+      await Promise.resolve();
+    });
+    const hostBadge = activeHost.querySelector('.hey-sovra-host-badge');
+    expect(hostBadge?.textContent).toBe('Huawei');
+
+    // 3) "Sovra'da Aç" açılış niyeti detail.hostId'yi onOpenConversation'a iletmeli.
+    await act(async () => {
+      window.dispatchEvent(
+        new CustomEvent('sovra:open-hey-sovra', {
+          detail: {
+            open: true,
+            autoStart: false,
+            conversationId: 'conv-huawei-9',
+            hostId: 'huawei-1',
+            token: 99,
+          },
+        })
+      );
+      await Promise.resolve();
+    });
+    expect(onOpenConversation).toHaveBeenCalledWith('conv-huawei-9', undefined, 'huawei-1');
+
+    // 4) Native reply messageId='m-native-7' okuduğunda WebView aynı messageId sesini çift çalmamalı.
+    await act(async () => {
+      window.__sovraHeySovraEvent?.({
+        type: 'reply',
+        supported: true,
+        enabled: true,
+        running: true,
+        state: 'listening',
+        messageId: 'm-native-7',
+        spokenByNative: true,
+        deviceLocked: false,
+      });
+      pushedEvent?.({
+        delta: {
+          event: {
+            type: 'audio',
+            channel: 'mobile',
+            announcement: false,
+            messageId: 'm-native-7',
+            audioBase64: 'UklGRg==',
+            audioMimeType: 'audio/wav',
+          },
+        },
+      });
+      await Promise.resolve();
+    });
+    expect(playedUrls).toHaveLength(0);
+
+    createObjectUrlSpy.mockRestore();
+    revokeObjectUrlSpy.mockRestore();
+    delete (window as unknown as { SovraHeySovra?: unknown }).SovraHeySovra;
+  });
+
+  it('renders HeySovraSettingsSection status tones, overlay permission row, and Xiaomi HyperOS hints', async () => {
+    expect(
+      resolveHeySovraStatusBadge({
+        supported: true,
+        enabled: true,
+        running: false,
+        hasMicPermission: true,
+        ignoringBatteryOptimizations: true,
+        speakWhenLocked: true,
+        state: 'error',
+        lastTranscript: '',
+        lastReply: '',
+        lastError: 'Mikrofon hatası',
+        lastConversationId: '',
+        lastHostId: '',
+      })
+    ).toEqual({ label: 'Hata', toneClass: ' is-danger' });
+
+    expect(
+      resolveHeySovraStatusBadge({
+        supported: true,
+        enabled: true,
+        running: true,
+        hasMicPermission: true,
+        ignoringBatteryOptimizations: true,
+        speakWhenLocked: true,
+        state: 'offline',
+        lastTranscript: '',
+        lastReply: '',
+        lastError: '',
+        lastConversationId: '',
+        lastHostId: '',
+      })
+    ).toEqual({ label: 'Çevrimdışı', toneClass: ' is-warn' });
+
+    expect(
+      resolveHeySovraStatusBadge({
+        supported: true,
+        enabled: true,
+        running: true,
+        hasMicPermission: true,
+        ignoringBatteryOptimizations: true,
+        speakWhenLocked: true,
+        state: 'unsupported',
+        lastTranscript: '',
+        lastReply: '',
+        lastError: '',
+        lastConversationId: '',
+        lastHostId: '',
+      })
+    ).toEqual({ label: 'Güncelleme', toneClass: ' is-warn' });
+
+    const reqOverlaySpy = vi.fn(() => true);
+    (window as unknown as { SovraHeySovra?: Record<string, unknown> }).SovraHeySovra = {
+      getStatusJson: () =>
+        JSON.stringify({
+          supported: true,
+          enabled: true,
+          running: true,
+          hasMicPermission: true,
+          hasOverlayPermission: false,
+          ignoringBatteryOptimizations: true,
+          speakWhenLocked: true,
+          state: 'offline',
+        }),
+      requestOverlayPermission: reqOverlaySpy,
+    };
+
+    activeHost = document.createElement('div');
+    document.body.appendChild(activeHost);
+    activeRoot = createRoot(activeHost);
+
+    await act(async () => {
+      activeRoot?.render(<HeySovraSettingsSection hosts={[]} />);
+      await Promise.resolve();
+    });
+
+    const text = activeHost.textContent ?? '';
+    expect(text).toContain('Diğer uygulamaların üstünde göster');
+    expect(text).toContain('Çevrimdışı');
+    expect(text).toContain('Xiaomi / HyperOS');
+    expect(text).toContain('Otomatik başlatma');
+
+    const grantBtn = Array.from(activeHost.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('İzin ver')
+    ) as HTMLButtonElement | undefined;
+    expect(grantBtn).toBeDefined();
+    await act(async () => {
+      grantBtn?.click();
+    });
+    expect(reqOverlaySpy).toHaveBeenCalledTimes(1);
+
+    delete (window as unknown as { SovraHeySovra?: unknown }).SovraHeySovra;
+  });
+
+  it('renders inline monochrome confirmation/permission cards, attaches screen/clipboard context, and executes clientAction', async () => {
+    const calls: Array<{ path: string; input: unknown }> = [];
+    const executeClientAction = vi.fn(() =>
+      JSON.stringify({ ok: true, actionType: 'set_timer', message: '5 dakika için zamanlayıcı başlatıldı.' })
+    );
+    const readClipboardJson = vi.fn(() =>
+      JSON.stringify({
+        ok: true,
+        attachment: {
+          kind: 'clipboard',
+          mimeType: 'text/plain',
+          text: 'Hata: ECONNREFUSED',
+          label: 'Pano metni',
+        },
+      })
+    );
+    (window as unknown as { SovraHeySovra?: Record<string, unknown> }).SovraHeySovra = {
+      getStatusJson: () =>
+        JSON.stringify({
+          supported: true,
+          enabled: false,
+          running: false,
+          hasMicPermission: true,
+          hasOverlayPermission: true,
+          ignoringBatteryOptimizations: true,
+          speakWhenLocked: true,
+          state: 'off',
+        }),
+      executeClientAction,
+      readClipboardJson,
+      captureScreenAsync: (requestId: string) => {
+        window.dispatchEvent(
+          new CustomEvent('sovra:hey-sovra', {
+            detail: {
+              type: 'inapp-screen-captured',
+              requestId,
+              ok: true,
+              attachment: {
+                kind: 'screenshot',
+                mimeType: 'image/jpeg',
+                dataBase64: 'U0NS',
+                label: 'Ekran görüntüsü',
+              },
+            },
+          })
+        );
+      },
+    };
+
+    const connection: HeySovraConnection = {
+      async call(path, input) {
+        calls.push({ path, input });
+        if (path === 'heySovra.getState') {
+          return {
+            messages: [],
+            conversations: [],
+            settings: { wakeWordEnabled: false, autoSpeakReplies: false, announceTaskCompletions: true },
+            busy: false,
+            pendingConfirmation: {
+              id: 'conf-99',
+              actionType: 'deploy',
+              summary: 'Üretim sunucusuna gönderilsin mi?',
+              createdAt: 100,
+              expiresAt: 200,
+            },
+            pendingPermissions: [
+              {
+                requestId: 'perm-55',
+                conversationId: 'conv-55',
+                projectName: 'Orkestra',
+                title: 'Komut çalıştırma izni',
+                detail: 'git status',
+                createdAt: 110,
+              },
+            ],
+          };
+        }
+        if (path === 'heySovra.resolveConfirmation') {
+          return {
+            messages: [],
+            conversations: [],
+            settings: { wakeWordEnabled: false, autoSpeakReplies: false, announceTaskCompletions: true },
+            busy: false,
+            pendingConfirmation: null,
+            pendingPermissions: [
+              {
+                requestId: 'perm-55',
+                conversationId: 'conv-55',
+                projectName: 'Orkestra',
+                title: 'Komut çalıştırma izni',
+                detail: 'git status',
+                createdAt: 110,
+              },
+            ],
+          };
+        }
+        if (path === 'heySovra.resolveAgentPermission') {
+          return {
+            messages: [],
+            conversations: [],
+            settings: { wakeWordEnabled: false, autoSpeakReplies: false, announceTaskCompletions: true },
+            busy: false,
+            pendingConfirmation: null,
+            pendingPermissions: [],
+          };
+        }
+        if (path === 'heySovra.sendMessage') {
+          return {
+            success: true,
+            data: {
+              message: {
+                id: 'm-timer-1',
+                role: 'assistant',
+                text: 'Zamanlayıcıyı kuruyorum.',
+                createdAt: Date.now(),
+              },
+              clientAction: {
+                type: 'set_timer',
+                params: { minutes: 5 },
+              },
+              state: {
+                messages: [
+                  {
+                    id: 'm-timer-1',
+                    role: 'assistant',
+                    text: 'Zamanlayıcıyı kuruyorum.',
+                    createdAt: Date.now(),
+                  },
+                ],
+                conversations: [],
+                settings: { wakeWordEnabled: false, autoSpeakReplies: false, announceTaskCompletions: true },
+                busy: false,
+                pendingConfirmation: null,
+                pendingPermissions: [],
+              },
+            },
+          };
+        }
+        return {};
+      },
+      async attach() {
+        return () => undefined;
+      },
+    };
+
+    activeHost = document.createElement('div');
+    document.body.appendChild(activeHost);
+    activeRoot = createRoot(activeHost);
+
+    await act(async () => {
+      activeRoot?.render(
+        <HeySovraAssistant
+          connection={connection}
+          hosts={[]}
+          connected
+          inChat={false}
+          onOpenConversation={() => undefined}
+        />
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const orb = activeHost.querySelector('button.hey-sovra-orb') as HTMLButtonElement | null;
+    await act(async () => {
+      orb?.click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    // 1) Güvenlik onayı & ajan izin kartları görünmeli ve RPC ile çözülmeli.
+    expect(activeHost.textContent).toContain('Üretim sunucusuna gönderilsin mi?');
+    expect(activeHost.textContent).toContain('Komut çalıştırma izni');
+
+    const approveBtn = Array.from(activeHost.querySelectorAll('button')).find(
+      (b) => b.textContent?.trim() === 'Onayla'
+    ) as HTMLButtonElement | undefined;
+    expect(approveBtn).toBeDefined();
+    await act(async () => {
+      approveBtn?.click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(calls).toContainEqual({
+      path: 'heySovra.resolveConfirmation',
+      input: { id: 'conf-99', approved: true, channel: 'mobile' },
+    });
+
+    const allowBtn = Array.from(activeHost.querySelectorAll('button')).find(
+      (b) => b.textContent?.trim() === 'İzin Ver'
+    ) as HTMLButtonElement | undefined;
+    expect(allowBtn).toBeDefined();
+    await act(async () => {
+      allowBtn?.click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(calls).toContainEqual({
+      path: 'heySovra.resolveAgentPermission',
+      input: {
+        requestId: 'perm-55',
+        conversationId: 'conv-55',
+        approved: true,
+        channel: 'mobile',
+      },
+    });
+
+    // 2) Fotoğraf input + Ekran + Pano ekleme butonları çalışmalı ve sendMessage'a attachments göndermeli.
+    const fileInput = activeHost.querySelector('input[type="file"]') as HTMLInputElement | null;
+    expect(fileInput).not.toBeNull();
+    expect(fileInput?.getAttribute('accept')).toBe('image/*');
+    expect(fileInput?.getAttribute('capture')).toBe('environment');
+
+    const screenBtn = Array.from(activeHost.querySelectorAll('button.hey-sovra-context-btn')).find(
+      (b) => b.textContent?.trim() === 'Ekran'
+    ) as HTMLButtonElement | undefined;
+    const clipBtn = Array.from(activeHost.querySelectorAll('button.hey-sovra-context-btn')).find(
+      (b) => b.textContent?.trim() === 'Pano'
+    ) as HTMLButtonElement | undefined;
+    expect(screenBtn).toBeDefined();
+    expect(clipBtn).toBeDefined();
+
+    await act(async () => {
+      screenBtn?.click();
+      await Promise.resolve();
+    });
+    await act(async () => {
+      clipBtn?.click();
+      await Promise.resolve();
+    });
+    expect(activeHost.textContent).toContain('Ekran eklendi');
+    expect(activeHost.textContent).toContain('Pano eklendi');
+
+    // Ekler varken metin yazmadan bile gönderilebilmeli ve clientAction otomatik yürütülmeli.
+    const form = activeHost.querySelector('form.hey-sovra-composer') as HTMLFormElement | null;
+    await act(async () => {
+      form?.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const sendCall = calls.find((c) => c.path === 'heySovra.sendMessage');
+    expect(sendCall).toBeDefined();
+    const sendInput = sendCall?.input as { attachments?: unknown[] } | undefined;
+    expect(sendInput?.attachments).toHaveLength(2);
+    expect(executeClientAction).toHaveBeenCalledTimes(1);
+    expect(activeHost.textContent).toContain('5 dakika için zamanlayıcı başlatıldı.');
+
+    delete (window as unknown as { SovraHeySovra?: unknown }).SovraHeySovra;
+  });
+
+  it('exposes Default Assistant, Quick Settings tile, headset trigger, and notification access in Settings', async () => {
+    const openAssistSpy = vi.fn(() => true);
+    const openNotifSpy = vi.fn(() => true);
+    const setHeadsetSpy = vi.fn((enabled: boolean) =>
+      JSON.stringify({
+        supported: true,
+        enabled: true,
+        running: true,
+        hasMicPermission: true,
+        hasOverlayPermission: true,
+        hasNotificationListenerAccess: false,
+        headsetTriggerEnabled: enabled,
+        quickSettingsTileSupported: true,
+        ignoringBatteryOptimizations: true,
+        speakWhenLocked: true,
+        state: 'listening',
+      })
+    );
+    (window as unknown as { SovraHeySovra?: Record<string, unknown> }).SovraHeySovra = {
+      getStatusJson: () =>
+        JSON.stringify({
+          supported: true,
+          enabled: true,
+          running: true,
+          hasMicPermission: true,
+          hasOverlayPermission: true,
+          hasNotificationListenerAccess: false,
+          headsetTriggerEnabled: false,
+          quickSettingsTileSupported: true,
+          ignoringBatteryOptimizations: true,
+          speakWhenLocked: true,
+          state: 'listening',
+        }),
+      openDefaultAssistantSettings: openAssistSpy,
+      openNotificationListenerSettings: openNotifSpy,
+      setHeadsetTriggerEnabled: setHeadsetSpy,
+    };
+
+    activeHost = document.createElement('div');
+    document.body.appendChild(activeHost);
+    activeRoot = createRoot(activeHost);
+
+    await act(async () => {
+      activeRoot?.render(<HeySovraSettingsSection hosts={[]} />);
+      await Promise.resolve();
+    });
+
+    const text = activeHost.textContent ?? '';
+    expect(text).toContain('Varsayılan Asistan olarak ayarla');
+    expect(text).toContain('Hızlı Ayarlar kutucuğu hazır');
+    expect(text).toContain('Kulaklık sesli komut tuşu');
+    expect(text).toContain('Bildirim okuma erişimi');
+    expect(text).toContain('Cihaz içi düşük veri uyanma');
+
+    const assistBtn = Array.from(activeHost.querySelectorAll('button')).find(
+      (b) => b.textContent?.trim() === 'Ayarla'
+    ) as HTMLButtonElement | undefined;
+    await act(async () => {
+      assistBtn?.click();
+    });
+    expect(openAssistSpy).toHaveBeenCalledTimes(1);
+
+    const notifBtn = Array.from(activeHost.querySelectorAll('button')).find(
+      (b) => b.textContent?.trim() === 'İzin ver'
+    ) as HTMLButtonElement | undefined;
+    await act(async () => {
+      notifBtn?.click();
+    });
+    expect(openNotifSpy).toHaveBeenCalledTimes(1);
+
+    delete (window as unknown as { SovraHeySovra?: unknown }).SovraHeySovra;
+  });
+
+  it('supports Wave 3 streaming TTS, auto-relisten, barge-in on mic tap, live audio pulse ring, and local wake toggle', async () => {
+    vi.useFakeTimers();
+    const createdAudios: Array<{
+      paused: boolean;
+      onended: (() => void) | null;
+      onerror: (() => void) | null;
+      play: () => Promise<void>;
+      pause: () => void;
+      src: string;
+    }> = [];
+    class FakeAudio {
+      src: string;
+      paused = false;
+      onended: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      constructor(url: string) {
+        this.src = url;
+        createdAudios.push(this);
+      }
+      play() {
+        return Promise.resolve();
+      }
+      pause() {
+        this.paused = true;
+      }
+    }
+    vi.stubGlobal('Audio', FakeAudio);
+    vi.stubGlobal('URL', {
+      createObjectURL: vi.fn(() => 'blob:stream-test'),
+      revokeObjectURL: vi.fn(),
+    });
+
+    const startInAppListen = vi.fn(() => JSON.stringify({ ok: true }));
+    const stopInAppListen = vi.fn();
+    const cancelInAppListen = vi.fn();
+    const stopSpeaking = vi.fn();
+    const setLocalWakeOnlyEnabled = vi.fn((enabled: boolean) =>
+      JSON.stringify({
+        supported: true,
+        enabled: true,
+        running: true,
+        hasMicPermission: true,
+        hasOverlayPermission: true,
+        ignoringBatteryOptimizations: true,
+        speakWhenLocked: true,
+        localWakeOnlyEnabled: enabled,
+        onDeviceWakeAvailable: true,
+        state: 'listening',
+      })
+    );
+
+    (window as unknown as { SovraHeySovra?: Record<string, unknown> }).SovraHeySovra = {
+      getStatusJson: () =>
+        JSON.stringify({
+          supported: true,
+          enabled: true,
+          running: true,
+          hasMicPermission: true,
+          hasOverlayPermission: true,
+          ignoringBatteryOptimizations: true,
+          speakWhenLocked: true,
+          localWakeOnlyEnabled: false,
+          onDeviceWakeAvailable: true,
+          state: 'listening',
+        }),
+      startInAppListen,
+      stopInAppListen,
+      cancelInAppListen,
+      stopSpeaking,
+      setLocalWakeOnlyEnabled,
+    };
+
+    let pushEvent: ((update: { delta?: unknown }) => void) | null = null;
+    const connection: HeySovraConnection = {
+      async call(path) {
+        if (path === 'heySovra.getState') {
+          return {
+            messages: [],
+            conversations: [],
+            settings: {
+              wakeWordEnabled: true,
+              autoSpeakReplies: true,
+              announceTaskCompletions: true,
+              autoRelistenOnClarify: true,
+              streamingTtsEnabled: true,
+            },
+            busy: false,
+          };
+        }
+        return {};
+      },
+      async attach(_topic, push) {
+        pushEvent = push;
+        return () => undefined;
+      },
+    };
+
+    activeHost = document.createElement('div');
+    document.body.appendChild(activeHost);
+    activeRoot = createRoot(activeHost);
+
+    await act(async () => {
+      activeRoot?.render(
+        <HeySovraAssistant
+          connection={connection}
+          hosts={[]}
+          connected
+          inChat={false}
+          onOpenConversation={() => undefined}
+        />
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const orb = activeHost.querySelector('button.hey-sovra-orb') as HTMLButtonElement | null;
+    await act(async () => {
+      orb?.click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    // 1) Akışlı 2 parçalı TTS: parça 0 hemen başlar, parça 1 bitince autoRelisten otomatik mikrofonu açar.
+    await act(async () => {
+      pushEvent?.({
+        delta: {
+          event: {
+            type: 'audio',
+            channel: 'mobile',
+            messageId: 'm-auto-1',
+            turnId: 'turn-auto-1',
+            chunkIndex: 0,
+            chunkCount: 2,
+            isFinalChunk: false,
+            audioBase64: 'QUFBQQ==',
+          },
+        },
+      });
+      pushEvent?.({
+        delta: {
+          event: {
+            type: 'audio',
+            channel: 'mobile',
+            messageId: 'm-auto-1',
+            turnId: 'turn-auto-1',
+            chunkIndex: 1,
+            chunkCount: 2,
+            isFinalChunk: true,
+            autoRelisten: true,
+            audioBase64: 'QkJCQg==',
+          },
+        },
+      });
+    });
+    expect(createdAudios).toHaveLength(1);
+
+    await act(async () => {
+      createdAudios[0]?.onended?.();
+    });
+    expect(createdAudios).toHaveLength(2);
+
+    await act(async () => {
+      createdAudios[1]?.onended?.();
+      vi.advanceTimersByTime(220);
+      await Promise.resolve();
+    });
+    expect(startInAppListen).toHaveBeenCalledTimes(1);
+
+    // 2) Canlı ses düzeyi nabız halkası (`inapp-started` + `inapp-level`).
+    await act(async () => {
+      window.__sovraHeySovraEvent?.({ type: 'inapp-started' });
+      window.__sovraHeySovraEvent?.({ type: 'inapp-level', level: 0.72 });
+    });
+    const micBtnWhileRecording = activeHost.querySelector(
+      'button.hey-sovra-mic-btn'
+    ) as HTMLButtonElement | null;
+    expect(micBtnWhileRecording?.classList.contains('is-recording')).toBe(true);
+    expect(micBtnWhileRecording?.style.getPropertyValue('--mic-level')).toBe('0.720');
+    expect(activeHost.querySelector('.hey-sovra-mic-pulse-ring')).not.toBeNull();
+
+    // Kaydı iptal edip ikinci bir konuşma sırasında Barge-In (Söz Kesme) testi yap.
+    await act(async () => {
+      window.__sovraHeySovraEvent?.({ type: 'inapp-cancelled' });
+    });
+
+    await act(async () => {
+      pushEvent?.({
+        delta: {
+          event: {
+            type: 'audio',
+            channel: 'mobile',
+            messageId: 'm-barge-2',
+            turnId: 'turn-barge-2',
+            chunkIndex: 0,
+            chunkCount: 2,
+            isFinalChunk: false,
+            audioBase64: 'QUFBQQ==',
+          },
+        },
+      });
+    });
+    expect(createdAudios).toHaveLength(3);
+    const micBtnSpeaking = activeHost.querySelector(
+      'button.hey-sovra-mic-btn'
+    ) as HTMLButtonElement | null;
+    expect(micBtnSpeaking?.getAttribute('aria-label')).toBe('Sözünü kes ve konuş');
+
+    // Konuşma sürerken mikrofona dokununca anında sesi keser ve yeni kayıt başlatır.
+    await act(async () => {
+      micBtnSpeaking?.click();
+      await Promise.resolve();
+    });
+    expect(createdAudios[2]?.paused).toBe(true);
+    expect(stopSpeaking).toHaveBeenCalled();
+    expect(startInAppListen).toHaveBeenCalledTimes(2);
+
+    // 3) Ayarlar kartında "Cihaz içi düşük veri uyanma" anahtarının tıklanması köprüyü çağırır.
+    await act(async () => {
+      activeRoot?.render(<HeySovraSettingsSection hosts={[]} />);
+      await Promise.resolve();
+    });
+    const localWakeRow = Array.from(activeHost.querySelectorAll('button[role="switch"]')).find(
+      (btn) => btn.textContent?.includes('Cihaz içi düşük veri uyanma')
+    ) as HTMLButtonElement | undefined;
+    expect(localWakeRow).toBeDefined();
+    await act(async () => {
+      localWakeRow?.click();
+    });
+    expect(setLocalWakeOnlyEnabled).toHaveBeenCalledWith(true);
+
+    vi.useRealTimers();
+    delete (window as unknown as { SovraHeySovra?: unknown }).SovraHeySovra;
+  });
+
+  it('forwards pending attachments when submitting a voice clip and clears them after successful send', async () => {
+    const calls: Array<{ path: string; input: unknown }> = [];
+    let voiceAttempt = 0;
+
+    (window as unknown as { SovraHeySovra?: Record<string, unknown> }).SovraHeySovra = {
+      getStatusJson: () =>
+        JSON.stringify({
+          supported: true,
+          enabled: true,
+          running: true,
+          hasMicPermission: true,
+          hasOverlayPermission: true,
+          ignoringBatteryOptimizations: true,
+          speakWhenLocked: true,
+          state: 'listening',
+        }),
+      readClipboardJson: () =>
+        JSON.stringify({
+          ok: true,
+          attachment: {
+            kind: 'clipboard',
+            mimeType: 'text/plain',
+            text: 'Stack trace line 12',
+            label: 'Pano metni',
+          },
+        }),
+      captureScreenAsync: (requestId: string) => {
+        window.__sovraHeySovraEvent?.({
+          type: 'inapp-screen-captured',
+          requestId,
+          ok: true,
+          attachment: {
+            kind: 'screenshot',
+            mimeType: 'image/jpeg',
+            dataBase64: 'U0NSRUU=',
+            label: 'Ekran görüntüsü',
+          },
+        });
+      },
+    };
+
+    const connection: HeySovraConnection = {
+      async call(path, input) {
+        calls.push({ path, input });
+        if (path === 'heySovra.getState') {
+          return {
+            messages: [],
+            conversations: [],
+            settings: {
+              wakeWordEnabled: true,
+              autoSpeakReplies: false,
+              announceTaskCompletions: true,
+            },
+            busy: false,
+          };
+        }
+        if (path === 'heySovra.processVoiceClip') {
+          voiceAttempt += 1;
+          if (voiceAttempt === 1) {
+            return {
+              transcript: '',
+              wakeDetected: false,
+              commandText: '',
+              state: { messages: [], conversations: [], settings: { autoSpeakReplies: false } },
+            };
+          }
+          return {
+            transcript: 'Bu ekrandaki hatayı açıkla',
+            wakeDetected: false,
+            commandText: 'Bu ekrandaki hatayı açıkla',
+            reply: {
+              id: 'm-voice-att-1',
+              role: 'assistant',
+              text: 'Ekrandaki hatayı inceledim.',
+              createdAt: 100,
+            },
+            state: {
+              messages: [
+                {
+                  id: 'm-voice-att-1',
+                  role: 'assistant',
+                  text: 'Ekrandaki hatayı inceledim.',
+                  createdAt: 100,
+                },
+              ],
+              conversations: [],
+              settings: { autoSpeakReplies: false },
+            },
+          };
+        }
+        return {};
+      },
+      async attach() {
+        return () => undefined;
+      },
+    };
+
+    activeHost = document.createElement('div');
+    document.body.appendChild(activeHost);
+    activeRoot = createRoot(activeHost);
+
+    await act(async () => {
+      activeRoot?.render(
+        <HeySovraAssistant
+          connection={connection}
+          hosts={[]}
+          connected
+          inChat={false}
+          onOpenConversation={() => undefined}
+        />
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const orb = activeHost.querySelector('button.hey-sovra-orb') as HTMLButtonElement | null;
+    await act(async () => {
+      orb?.click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const screenBtn = Array.from(activeHost.querySelectorAll('button.hey-sovra-context-btn')).find(
+      (b) => b.textContent?.trim() === 'Ekran'
+    ) as HTMLButtonElement | undefined;
+    const clipBtn = Array.from(activeHost.querySelectorAll('button.hey-sovra-context-btn')).find(
+      (b) => b.textContent?.trim() === 'Pano'
+    ) as HTMLButtonElement | undefined;
+    expect(screenBtn).toBeDefined();
+    expect(clipBtn).toBeDefined();
+
+    await act(async () => {
+      screenBtn?.click();
+      await Promise.resolve();
+    });
+    await act(async () => {
+      clipBtn?.click();
+      await Promise.resolve();
+    });
+    expect(activeHost.textContent).toContain('Ekran eklendi');
+    expect(activeHost.textContent).toContain('Pano eklendi');
+
+    // 1) Anlaşılamayan boş ses dönüşünde bekleyen ekler korunur.
+    await act(async () => {
+      window.__sovraHeySovraEvent?.({
+        type: 'inapp-captured',
+        pcm16Base64: 'QUFBQUFBQUFBQUFBQUFBQQ==',
+        sampleRate: 16_000,
+        durationMs: 900,
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    const firstVoiceCall = calls.filter((c) => c.path === 'heySovra.processVoiceClip')[0];
+    expect((firstVoiceCall?.input as { attachments?: unknown[] } | undefined)?.attachments).toHaveLength(2);
+    expect(activeHost.textContent).toContain('Ekran eklendi');
+    expect(activeHost.textContent).toContain('Pano eklendi');
+
+    // 2) Başarılı ses gönderiminde ekler iletilir ve gönderim sonrası temizlenir.
+    await act(async () => {
+      window.__sovraHeySovraEvent?.({
+        type: 'inapp-captured',
+        pcm16Base64: 'QkJCQkJCQkJCQkJCQkJCQg==',
+        sampleRate: 16_000,
+        durationMs: 1_200,
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    const voiceCalls = calls.filter((c) => c.path === 'heySovra.processVoiceClip');
+    expect(voiceCalls).toHaveLength(2);
+    expect((voiceCalls[1]?.input as { attachments?: unknown[] } | undefined)?.attachments).toHaveLength(2);
+    expect(activeHost.textContent).not.toContain('Ekran eklendi');
+    expect(activeHost.textContent).not.toContain('Pano eklendi');
+
+    // 3) Sonraki ses gönderiminde eski ekler tekrar gönderilmez.
+    await act(async () => {
+      window.__sovraHeySovraEvent?.({
+        type: 'inapp-captured',
+        pcm16Base64: 'Q0NDQ0NDQ0NDQ0NDQ0NDQw==',
+        sampleRate: 16_000,
+        durationMs: 1_000,
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    const thirdVoiceCall = calls.filter((c) => c.path === 'heySovra.processVoiceClip')[2];
+    expect((thirdVoiceCall?.input as Record<string, unknown> | undefined)?.['attachments']).toBeUndefined();
+
+    delete (window as unknown as { SovraHeySovra?: unknown }).SovraHeySovra;
+  });
+
+  it('executes confirmed clientAction once after resolveConfirmation(approved=true) without double-firing on matching reply event', async () => {
+    let pushUpdate: ((update: { delta?: unknown }) => void) | null = null;
+    const executeClientAction = vi.fn(() =>
+      JSON.stringify({ ok: true, actionType: 'dial_contact', message: 'Annem aranıyor.' })
+    );
+    (window as unknown as { SovraHeySovra?: Record<string, unknown> }).SovraHeySovra = {
+      getStatusJson: () =>
+        JSON.stringify({
+          supported: true,
+          enabled: false,
+          running: false,
+          hasMicPermission: true,
+          hasOverlayPermission: true,
+          ignoringBatteryOptimizations: true,
+          speakWhenLocked: true,
+          state: 'off',
+        }),
+      executeClientAction,
+    };
+
+    const confirmedMessage = {
+      id: 'm-dial-confirmed-99',
+      role: 'assistant' as const,
+      text: 'Annemi arıyorum.',
+      createdAt: Date.now(),
+      source: 'mobile',
+      clientAction: {
+        type: 'dial_contact' as const,
+        params: { target: 'Annem' },
+      },
+    };
+
+    const connection: HeySovraConnection = {
+      async call(path) {
+        if (path === 'heySovra.getState') {
+          return {
+            messages: [
+              {
+                id: 'm-ask-99',
+                role: 'assistant',
+                text: 'Annemi aramamı onaylıyor musun?',
+                createdAt: Date.now() - 1_000,
+              },
+            ],
+            conversations: [],
+            settings: { wakeWordEnabled: false, autoSpeakReplies: false, announceTaskCompletions: true },
+            busy: false,
+            pendingConfirmation: {
+              id: 'conf-dial-99',
+              actionType: 'dial_contact',
+              summary: 'Annem aransın mı?',
+              createdAt: 100,
+              expiresAt: 60_000,
+            },
+            pendingPermissions: [],
+          };
+        }
+        if (path === 'heySovra.resolveConfirmation') {
+          return {
+            messages: [
+              {
+                id: 'm-ask-99',
+                role: 'assistant',
+                text: 'Annemi aramamı onaylıyor musun?',
+                createdAt: Date.now() - 1_000,
+              },
+              confirmedMessage,
+            ],
+            conversations: [],
+            settings: { wakeWordEnabled: false, autoSpeakReplies: false, announceTaskCompletions: true },
+            busy: false,
+            pendingConfirmation: null,
+            pendingPermissions: [],
+          };
+        }
+        return {};
+      },
+      async attach(_topic, push) {
+        pushUpdate = push;
+        return () => undefined;
+      },
+    };
+
+    activeHost = document.createElement('div');
+    document.body.appendChild(activeHost);
+    activeRoot = createRoot(activeHost);
+
+    await act(async () => {
+      activeRoot?.render(
+        <HeySovraAssistant
+          connection={connection}
+          hosts={[]}
+          connected
+          inChat={false}
+          onOpenConversation={() => undefined}
+        />
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const orb = activeHost.querySelector('button.hey-sovra-orb') as HTMLButtonElement | null;
+    await act(async () => {
+      orb?.click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(activeHost.textContent).toContain('Annem aransın mı?');
+    const approveBtn = Array.from(activeHost.querySelectorAll('button')).find(
+      (b) => b.textContent?.trim() === 'Onayla'
+    ) as HTMLButtonElement | undefined;
+    expect(approveBtn).toBeDefined();
+
+    await act(async () => {
+      approveBtn?.click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    // Onay cevabındaki son assistant mesajının clientAction'ı anında 1 kez yürütülmeli.
+    expect(executeClientAction).toHaveBeenCalledTimes(1);
+    expect(executeClientAction).toHaveBeenCalledWith(
+      JSON.stringify({ type: 'dial_contact', params: { target: 'Annem' } })
+    );
+    expect(activeHost.textContent).toContain('Annem aranıyor.');
+
+    // Sunucudan aynı message.id ile eşzamanlı reply olayı gelse bile ikinci kez yürütülmemeli.
+    await act(async () => {
+      pushUpdate?.({
+        delta: {
+          event: {
+            type: 'reply',
+            channel: 'mobile',
+            messageId: confirmedMessage.id,
+            message: confirmedMessage,
+            clientAction: confirmedMessage.clientAction,
+          },
+        },
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(executeClientAction).toHaveBeenCalledTimes(1);
 
     delete (window as unknown as { SovraHeySovra?: unknown }).SovraHeySovra;
   });

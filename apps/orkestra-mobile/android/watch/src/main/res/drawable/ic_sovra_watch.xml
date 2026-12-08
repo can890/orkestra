@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <!-- Sovra 3 düğümlü <> simgesi -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M12,3.2a2.2,2.2 0,1 1,0 4.4a2.2,2.2 0,0 1,0 -4.4zM5.2,15.6a2.2,2.2 0,1 1,0 4.4a2.2,2.2 0,0 1,0 -4.4zM18.8,15.6a2.2,2.2 0,1 1,0 4.4a2.2,2.2 0,0 1,0 -4.4z" />
+    <path
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="1.7"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M10.2,9.8L7.6,12.2L10.2,14.6M13.8,9.8L16.4,12.2L13.8,14.6" />
+</vector>

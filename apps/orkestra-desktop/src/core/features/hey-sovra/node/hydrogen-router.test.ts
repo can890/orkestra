@@ -102,6 +102,125 @@ describe('parseHydrogenRouterResponse', () => {
     const decision = parseHydrogenRouterResponse(raw, 'bir şeyler yap', PROJECTS);
     expect(decision.intent).toBe('clarify');
     expect(decision.projectId).toBeUndefined();
+    expect(decision.reply).not.toContain('Başlatıyorum');
+    expect(decision.reply).toContain('proje adını');
+  });
+
+  it('never lies with "hemen başlattım" when dispatch_project_task fails to match a project', () => {
+    const raw = JSON.stringify({
+      intent: 'dispatch_project_task',
+      reply: 'Tamam, hemen başlattım!',
+      projectName: 'hayali-proje',
+      agentPrompt: 'Bir şey yap',
+    });
+    const decision = parseHydrogenRouterResponse(raw, 'hayali projede test çalıştır', PROJECTS);
+    expect(decision.intent).toBe('clarify');
+    expect(decision.projectId).toBeUndefined();
+    expect(decision.reply).not.toContain('başlattım');
+    expect(decision.reply).toContain('proje adını');
+  });
+
+  it('does not false-match vocative "Sovra" in userText to Orkestra-ana when project is unknown', () => {
+    const raw = JSON.stringify({
+      intent: 'dispatch_project_task',
+      reply: 'Başlattım.',
+      projectName: 'bilinmeyen-proje',
+      agentPrompt: 'Hata çöz',
+    });
+    const decision = parseHydrogenRouterResponse(
+      raw,
+      'Hey Sovra, bilinmeyen projede hatayı düzelt',
+      PROJECTS
+    );
+    expect(decision.intent).toBe('clarify');
+    expect(decision.projectId).toBeUndefined();
+
+    // Ancak kullanıcı açıkça "Sovra projesinde" derse Orkestra-ana ile eşleşir.
+    const explicit = parseHydrogenRouterResponse(
+      JSON.stringify({
+        intent: 'dispatch_project_task',
+        reply: 'Başlattım.',
+        agentPrompt: 'Test çalıştır',
+      }),
+      'Sovra projesinde test çalıştır',
+      PROJECTS
+    );
+    expect(explicit.intent).toBe('dispatch_project_task');
+    expect(explicit.projectId).toBe('p-ork');
+  });
+
+  it('never speaks raw malformed JSON aloud when extractJsonObject fails', () => {
+    const truncated = '{"intent":"chat","reply":"Merhaba, bunu kontrol ediy';
+    const decision = parseHydrogenRouterResponse(truncated, 'selam', PROJECTS);
+    expect(decision.intent).toBe('chat');
+    expect(decision.reply).not.toContain('{');
+    expect(decision.reply).not.toContain('"intent"');
+  });
+
+  it('returns a clean Turkish Atlas fallback instead of generic reply when atlas_lookup appears on final step', () => {
+    const raw = JSON.stringify({
+      intent: 'atlas_lookup',
+      reply: '',
+      atlasAction: 'search',
+      atlasQuery: 'Prime',
+    });
+    const decision = parseHydrogenRouterResponse(raw, 'Prime durumu ne?', PROJECTS, {
+      atlasLookups: [
+        {
+          request: { action: 'search', query: 'Prime' },
+          result: { ok: true, source: 'atlas ara', content: 'K21 · Prime kargo yaması hazır.' },
+        },
+      ],
+    });
+    expect(decision.intent).toBe('chat');
+    expect(decision.reply).not.toBe('Tamamdır, nasıl yardımcı olabilirim?');
+    expect(decision.reply).toContain('K21');
+  });
+
+  it('includes [Mac] and [Huawei/SSH] tags in router prompt and disambiguates same-name projects by machine', async () => {
+    const dualProjects: HydrogenProjectRef[] = [
+      {
+        id: 'p-can-mac',
+        name: 'cansellerai',
+        path: '/Users/selim/projects/cansellerai',
+        machineType: 'local',
+        hostName: 'Mac',
+      },
+      {
+        id: 'p-can-huawei',
+        name: 'cansellerai',
+        path: '/opt/cansellerai',
+        machineType: 'ssh',
+        hostName: 'Huawei',
+        sshConnectionId: 'ssh-huawei',
+      },
+    ];
+    const ask = vi.fn<HydrogenRunner['ask']>(async () =>
+      JSON.stringify({
+        intent: 'dispatch_project_task',
+        reply: 'Huawei üzerindeki Can Seller AI projesinde başlattım.',
+        projectName: 'cansellerai',
+        taskTitle: 'Logları kontrol et',
+        agentPrompt: 'Son logları kontrol et',
+      })
+    );
+    const router = new HydrogenRouter({ ask, dispose: vi.fn() });
+
+    const huaweiRes = await router.route({
+      userText: "Huawei'deki Can Seller AI loglarına bak",
+      history: [],
+      projects: dualProjects,
+    });
+    expect(ask.mock.calls[0]![0]).toContain('- p-can-mac | cansellerai [Mac]');
+    expect(ask.mock.calls[0]![0]).toContain('- p-can-huawei | cansellerai [Huawei/SSH]');
+    expect(huaweiRes.projectId).toBe('p-can-huawei');
+
+    const macRes = await router.route({
+      userText: "Mac'teki Can Seller AI testlerini koş",
+      history: [],
+      projects: dualProjects,
+    });
+    expect(macRes.projectId).toBe('p-can-mac');
   });
 
   it('handles broken JSON gracefully as chat reply', () => {
@@ -534,5 +653,387 @@ describe('WarmHydrogenRunner', () => {
 
     runner.dispose();
     expect(children[2]!.killed).toBe(true);
+  });
+
+  it('isolates stateful ACP sessions across desktop, mobile, and summary scopes and supports resetSession(scope)', async () => {
+    const children: FakeChildProcess[] = [];
+    const spawnProcess = vi.fn(() => {
+      const child = new FakeChildProcess();
+      children.push(child);
+      attachAcpAutoResponder(child, {
+        sessionId: `sid-${children.length}`,
+        onPrompt: (promptText, id, proc) => {
+          proc.emitJson({
+            jsonrpc: '2.0',
+            method: 'session/update',
+            params: {
+              update: {
+                sessionUpdate: 'agent_message_chunk',
+                content: { type: 'text', text: `echo:${promptText}` },
+              },
+            },
+          });
+          proc.emitJson({ jsonrpc: '2.0', id, result: { stopReason: 'end_turn' } });
+        },
+      });
+      return child as unknown as ChildProcessWithoutNullStreams;
+    });
+
+    const runner = new WarmHydrogenRunner({
+      resolveBinary: () => '/usr/local/bin/agy',
+      spawnProcess,
+      idleTimeoutMs: 60_000,
+    });
+
+    await expect(runner.ask('d1', { scope: 'desktop' })).resolves.toBe('echo:d1');
+    await expect(runner.ask('m1', { scope: 'mobile' })).resolves.toBe('echo:m1');
+    await expect(runner.ask('s1', { scope: 'summary' })).resolves.toBe('echo:s1');
+    expect(spawnProcess).toHaveBeenCalledTimes(3);
+
+    // Aynı scope tekrar çağrıldığında kendi sıcak oturumunu kullanır.
+    await expect(runner.ask('d2', { scope: 'desktop' })).resolves.toBe('echo:d2');
+    expect(spawnProcess).toHaveBeenCalledTimes(3);
+
+    // Sadece desktop sıfırlanınca mobile ve summary süreçleri canlı kalır.
+    runner.resetSession('desktop');
+    expect(children[0]!.killed).toBe(true);
+    expect(children[1]!.killed).toBe(false);
+    expect(children[2]!.killed).toBe(false);
+
+    await expect(runner.ask('d3', { scope: 'desktop' })).resolves.toBe('echo:d3');
+    expect(spawnProcess).toHaveBeenCalledTimes(4);
+
+    runner.dispose();
+  });
+
+  it('unlatches stream-json fallback after cooldown and enforces maxTurnsPerSession in stream-json mode', async () => {
+    let now = 1_000;
+    let acpShouldFail = true;
+    const children: FakeChildProcess[] = [];
+    const spawnArgs: Array<readonly string[]> = [];
+
+    const spawnProcess = vi.fn((_cmd: string, args: readonly string[]) => {
+      const child = new FakeChildProcess();
+      children.push(child);
+      spawnArgs.push(args);
+      if (args.includes('acp')) {
+        attachAcpAutoResponder(child, {
+          failInit: acpShouldFail,
+          onPrompt: (_promptText, id, proc) => {
+            proc.emitJson({
+              jsonrpc: '2.0',
+              method: 'session/update',
+              params: {
+                update: {
+                  sessionUpdate: 'agent_message_chunk',
+                  content: { type: 'text', text: 'acp-recovered' },
+                },
+              },
+            });
+            proc.emitJson({ jsonrpc: '2.0', id, result: { stopReason: 'end_turn' } });
+          },
+        });
+      }
+      return child as unknown as ChildProcessWithoutNullStreams;
+    });
+
+    const runner = new WarmHydrogenRunner({
+      resolveBinary: () => '/usr/local/bin/agy',
+      spawnProcess,
+      idleTimeoutMs: 60_000,
+      maxTurnsPerSession: 2,
+      streamJsonFallbackCooldownMs: 300_000,
+      now: () => now,
+    });
+
+    // 1. tur: ACP başarısız -> stream-json yedeğine düşer.
+    const p1 = runner.ask('q1');
+    await new Promise((r) => setTimeout(r, 15));
+    children[1]!.emitJson({ event: 'result', result: { status: 'SUCCESS', response: 's1' } });
+    await expect(p1).resolves.toBe('s1');
+
+    // 2. tur: aynı stream-json sürecinde maxTurnsPerSession=2 dolunca süreç kapatılır.
+    const p2 = runner.ask('q2');
+    await Promise.resolve();
+    children[1]!.emitJson({ event: 'result', result: { status: 'SUCCESS', response: 's2' } });
+    await expect(p2).resolves.toBe('s2');
+    expect(children[1]!.killed).toBe(true);
+
+    // Cooldown süresi dolduktan sonra ACP yeniden denenir ve kurtarılır.
+    acpShouldFail = false;
+    now += 301_000;
+    await expect(runner.ask('q3')).resolves.toBe('acp-recovered');
+    expect(spawnArgs.at(-1)).toContain('acp');
+
+    runner.dispose();
+  });
+});
+
+describe('HydrogenRouter Wave 2A multi-step action_call & overrides', () => {
+  it('parses per-utterance provider, model, effort, permissionMode and useAgentTeam overrides', () => {
+    const raw = JSON.stringify({
+      intent: 'dispatch_project_task',
+      reply: 'Tamam, Claude ile plan modunda Ajan Takımını başlattım.',
+      projectId: 'p-can',
+      projectName: 'cansellerai',
+      taskTitle: 'Mimari plan çıkar',
+      agentPrompt: 'Prime kargo modülünün mimari planını hazırla.',
+      provider: 'Claude',
+      model: 'claude-sonnet-5-5',
+      effort: 'High',
+      permissionMode: 'plan',
+      useAgentTeam: true,
+      teamPresetId: 'cross-provider-elite',
+    });
+    expect(parseHydrogenRouterResponse(raw, 'Can SellerAI için plan yap', PROJECTS)).toEqual({
+      intent: 'dispatch_project_task',
+      reply: 'Tamam, Claude ile plan modunda Ajan Takımını başlattım.',
+      projectId: 'p-can',
+      projectName: 'cansellerai',
+      taskTitle: 'Mimari plan çıkar',
+      agentPrompt: 'Prime kargo modülünün mimari planını hazırla.',
+      provider: 'claude',
+      model: 'claude-sonnet-5-5',
+      effort: 'high',
+      permissionMode: 'plan',
+      useAgentTeam: true,
+      teamPresetId: 'cross-provider-elite',
+    });
+  });
+
+  it('executes multi-step action_call up to 3 steps and forwards captured screen image to next step', async () => {
+    const ask = vi
+      .fn()
+      .mockResolvedValueOnce(
+        JSON.stringify({
+          intent: 'action_call',
+          reply: '',
+          action: 'capture_screen',
+          args: {},
+        })
+      )
+      .mockResolvedValueOnce(
+        JSON.stringify({
+          intent: 'action_call',
+          reply: '',
+          action: 'list_active_chats',
+          args: {},
+        })
+      )
+      .mockResolvedValueOnce(
+        JSON.stringify({
+          intent: 'chat',
+          reply: 'Ekranda tip hatası görünüyor ve Can SellerAI sohbeti şu an çalışıyor.',
+        })
+      );
+
+    const runner: HydrogenRunner = {
+      ask,
+      dispose: vi.fn(),
+    };
+    const router = new HydrogenRouter(runner);
+    const execute = vi
+      .fn()
+      .mockResolvedValueOnce({
+        ok: true,
+        summary: 'Mac ekran görüntüsü yakalandı.',
+        imageAttachment: {
+          filePath: '/tmp/sovra-hey-attachments/screen.jpg',
+          mimeType: 'image/jpeg',
+          dataBase64: 'AAAA',
+          label: 'Mac ekranı',
+        },
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        summary: 'cansellerai çalışıyor.',
+      });
+
+    const decision = await router.route({
+      userText: 'Ekranıma bak ve aktif sohbetleri söyle',
+      history: [],
+      projects: PROJECTS,
+      actionPort: { execute },
+      channel: 'desktop',
+    });
+
+    expect(execute).toHaveBeenCalledTimes(2);
+    expect(ask).toHaveBeenCalledTimes(3);
+    // 2. ve 3. çağrıda yakalanan ekran görüntüsü modele iletilir
+    expect(ask.mock.calls[1]?.[1]?.images).toEqual([
+      expect.objectContaining({ mimeType: 'image/jpeg', dataBase64: 'AAAA' }),
+    ]);
+    expect(decision).toEqual({
+      intent: 'chat',
+      reply: 'Ekranda tip hatası görünüyor ve Can SellerAI sohbeti şu an çalışıyor.',
+    });
+  });
+
+  it('short-circuits loop immediately when action_call returns stopLoop with pendingConfirmation or clientAction', async () => {
+    const ask = vi.fn().mockResolvedValueOnce(
+      JSON.stringify({
+        intent: 'action_call',
+        reply: '',
+        action: 'phone_action',
+        args: { phoneAction: 'open_app', appName: 'WhatsApp' },
+      })
+    );
+    const router = new HydrogenRouter({ ask, dispose: vi.fn() });
+    const decision = await router.route({
+      userText: 'WhatsApp aç',
+      history: [],
+      projects: PROJECTS,
+      channel: 'mobile',
+      actionPort: {
+        execute: async () => ({
+          ok: true,
+          summary: 'WhatsApp açılıyor.',
+          clientAction: { type: 'open_app', params: { appName: 'WhatsApp' } },
+          stopLoop: true,
+        }),
+      },
+    });
+
+    expect(ask).toHaveBeenCalledTimes(1);
+    expect(decision.clientAction).toEqual({
+      type: 'open_app',
+      params: { appName: 'WhatsApp' },
+    });
+    expect(decision.reply).toBe('WhatsApp açılıyor.');
+  });
+
+  it('documents and executes Wave 3A ecosystem action calls (tv_control, system_cockpit, gmail_triage, atlas_note)', async () => {
+    const ask = vi
+      .fn<HydrogenRunner['ask']>()
+      .mockResolvedValueOnce(
+        JSON.stringify({
+          intent: 'action_call',
+          reply: '',
+          action: 'system_cockpit',
+          args: { target: 'all' },
+        })
+      )
+      .mockResolvedValueOnce(
+        JSON.stringify({
+          intent: 'chat',
+          reply: 'Huawei ayakta, disk yüzde 44 ve DropNio çalışıyor.',
+        })
+      );
+    const execute = vi.fn(async () => ({
+      ok: true,
+      summary: 'Huawei ayakta, disk yüzde 44; DropNio yerelde çalışıyor.',
+    }));
+
+    const router = new HydrogenRouter({ ask, dispose: vi.fn() });
+    const decision = await router.route({
+      userText: 'Sunucu ve sistemler ne durumda?',
+      history: [],
+      projects: [],
+      actionPort: { execute },
+    });
+
+    expect(ask.mock.calls[0]![0]).toContain('tv_control');
+    expect(ask.mock.calls[0]![0]).toContain('system_cockpit');
+    expect(ask.mock.calls[0]![0]).toContain('atlas_ruya_search');
+    expect(ask.mock.calls[0]![0]).toContain('gmail_triage');
+    expect(ask.mock.calls[0]![0]).toContain('media_generate');
+    expect(ask.mock.calls[0]![0]).toContain('hermes_bridge');
+    expect(ask.mock.calls[0]![0]).toContain('Telefon eylemi rehberi (phone_action)');
+    expect(ask.mock.calls[0]![0]).toContain('{operation:"open_app", app}');
+    expect(ask.mock.calls[0]![0]).toContain('{operation:"dial_contact", target, contact?}');
+    expect(ask.mock.calls[0]![0]).toContain('{operation:"device_control", setting, control?, value}');
+    expect(ask.mock.calls[0]![0]).toContain('{operation:"set_alarm", hour, minute?, label?}');
+    expect(ask.mock.calls[0]![0]).toContain('{operation:"set_timer", minutes?, seconds?, label?}');
+    expect(ask.mock.calls[0]![0]).toContain('{operation:"navigate", destination, mode?}');
+    expect(execute).toHaveBeenCalledWith(
+      { action: 'system_cockpit', args: { target: 'all' } },
+      expect.objectContaining({ channel: 'desktop' })
+    );
+    expect(decision.intent).toBe('chat');
+    expect(decision.reply).toContain('Huawei ayakta');
+  });
+});
+
+describe('steer_task and create_project routing', () => {
+  it('parses steer_task against recentTasks by conversationId, isTarget, or project/task name', () => {
+    const recentTasks = [
+      {
+        conversationId: 'conv-dropnio-1',
+        projectId: 'p-shop',
+        projectName: 'shopfy-app',
+        taskTitle: 'Giriş ekranı tasarımı',
+        status: 'completed' as const,
+        latestReply: 'Giriş ekranı tamamlandı.',
+      },
+      {
+        conversationId: 'conv-can-2',
+        projectId: 'p-can',
+        projectName: 'cansellerai',
+        taskTitle: 'Kargo modülü',
+        status: 'running' as const,
+        isTarget: true,
+      },
+    ];
+
+    const byTarget = parseHydrogenRouterResponse(
+      JSON.stringify({
+        intent: 'steer_task',
+        reply: 'Tamam, kargo modülü görevine ekledim.',
+        agentPrompt: 'Buna uluslararası kargo filtresi de ekle.',
+      }),
+      'buna uluslararası kargo filtresi de ekle',
+      PROJECTS,
+      recentTasks
+    );
+    expect(byTarget).toEqual({
+      intent: 'steer_task',
+      reply: 'Tamam, kargo modülü görevine ekledim.',
+      conversationId: 'conv-can-2',
+      projectId: 'p-can',
+      projectName: 'cansellerai',
+      taskTitle: 'Kargo modülü',
+      agentPrompt: 'Buna uluslararası kargo filtresi de ekle.',
+    });
+
+    const byId = parseHydrogenRouterResponse(
+      JSON.stringify({
+        intent: 'steer_task',
+        conversationId: '[id:conv-dropnio-1]',
+        agentPrompt: 'Karanlık mod desteği de ekle.',
+      }),
+      'giriş ekranı görevini geliştir',
+      PROJECTS,
+      recentTasks
+    );
+    expect(byId.intent).toBe('steer_task');
+    expect(byId.conversationId).toBe('conv-dropnio-1');
+    expect(byId.projectName).toBe('shopfy-app');
+  });
+
+  it('parses create_project with and without initial agentPrompt, and clarifies if name is missing', () => {
+    const withTask = parseHydrogenRouterResponse(
+      JSON.stringify({
+        intent: 'create_project',
+        newProjectName: 'Saat Notları',
+        taskTitle: 'Temel not ekranını kur',
+        agentPrompt: 'Sesle not kaydeden basit bir web uygulaması hazırla.',
+      }),
+      'yeni bir proje başlat adı Saat Notları olsun',
+      PROJECTS
+    );
+    expect(withTask).toEqual({
+      intent: 'create_project',
+      reply: 'Tamam, Saat Notları projesini oluşturup ilk görevi hemen başlattım.',
+      newProjectName: 'Saat Notları',
+      taskTitle: 'Temel not ekranını kur',
+      agentPrompt: 'Sesle not kaydeden basit bir web uygulaması hazırla.',
+    });
+
+    const missingName = parseHydrogenRouterResponse(
+      JSON.stringify({ intent: 'create_project', newProjectName: '   ' }),
+      'yeni bir proje başlat',
+      PROJECTS
+    );
+    expect(missingName.intent).toBe('clarify');
   });
 });

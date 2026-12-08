@@ -8,6 +8,9 @@ export const DEFAULT_HEY_SOVRA_MODEL_ID = 'gemini-4-hydrogen-low' as const;
 export const DEFAULT_HEY_SOVRA_HOTKEY = 'CommandOrControl+Shift+S' as const;
 export const HEY_SOVRA_CONVERSATION_TTL_MS = 24 * 60 * 60 * 1000;
 export const HEY_SOVRA_INACTIVITY_RESET_MS = 60 * 60 * 1000;
+export const HEY_SOVRA_MAX_ATTACHMENTS = 3;
+export const HEY_SOVRA_MAX_ATTACHMENT_BASE64_CHARS = 2 * 1024 * 1024;
+export const HEY_SOVRA_MAX_ATTACHMENT_TEXT_CHARS = 24_000;
 export const SUPPORTED_HEY_SOVRA_MODELS = [
   'gemini-4-hydrogen-low',
   'gemini-4-hydrogen-medium',
@@ -71,11 +74,20 @@ export type HeySovraListeningState = z.infer<typeof heySovraListeningStateSchema
 export const heySovraIntentSchema = z.enum([
   'chat',
   'dispatch_project_task',
+  'steer_task',
+  'create_project',
   'status',
   'clarify',
   'end_conversation',
 ]);
 export type HeySovraIntent = z.infer<typeof heySovraIntentSchema>;
+
+export const heySovraTaskActionKindSchema = z.enum([
+  'dispatched',
+  'steered',
+  'created_project',
+]);
+export type HeySovraTaskActionKind = z.infer<typeof heySovraTaskActionKindSchema>;
 
 export const heySovraDispatchedTaskSchema = z.object({
   projectId: z.string(),
@@ -88,8 +100,67 @@ export const heySovraDispatchedTaskSchema = z.object({
   model: z.string().optional(),
   effort: z.string().optional(),
   permissionMode: heySovraDispatchPermissionModeSchema.optional(),
+  actionKind: heySovraTaskActionKindSchema.optional(),
 });
 export type HeySovraDispatchedTask = z.infer<typeof heySovraDispatchedTaskSchema>;
+
+export const heySovraTrackedTaskSummarySchema = z.object({
+  conversationId: z.string(),
+  taskId: z.string(),
+  projectId: z.string(),
+  projectName: z.string(),
+  taskTitle: z.string(),
+  status: z.enum(['running', 'completed', 'error']),
+  dispatchedAt: z.number(),
+  completedAt: z.number().nullable(),
+  summaryPreview: z.string(),
+});
+export type HeySovraTrackedTaskSummary = z.infer<typeof heySovraTrackedTaskSummarySchema>;
+
+export const heySovraAttachmentSchema = z.object({
+  kind: z.enum(['screenshot', 'image', 'clipboard']),
+  mimeType: z.string().min(1).max(128),
+  dataBase64: z.string().max(HEY_SOVRA_MAX_ATTACHMENT_BASE64_CHARS).optional(),
+  text: z.string().max(HEY_SOVRA_MAX_ATTACHMENT_TEXT_CHARS).optional(),
+  label: z.string().max(200).optional(),
+});
+export type HeySovraAttachment = z.infer<typeof heySovraAttachmentSchema>;
+
+export const heySovraPendingConfirmationSchema = z.object({
+  id: z.string(),
+  actionType: z.string(),
+  summary: z.string(),
+  createdAt: z.number(),
+  expiresAt: z.number(),
+});
+export type HeySovraPendingConfirmation = z.infer<typeof heySovraPendingConfirmationSchema>;
+
+export const heySovraPendingPermissionSchema = z.object({
+  requestId: z.string(),
+  conversationId: z.string(),
+  projectName: z.string(),
+  title: z.string(),
+  detail: z.string().optional(),
+  createdAt: z.number(),
+});
+export type HeySovraPendingPermission = z.infer<typeof heySovraPendingPermissionSchema>;
+
+export const heySovraClientActionTypeSchema = z.enum([
+  'open_app',
+  'dial_contact',
+  'set_alarm',
+  'set_timer',
+  'navigate',
+  'device_control',
+  'read_notifications',
+]);
+export type HeySovraClientActionType = z.infer<typeof heySovraClientActionTypeSchema>;
+
+export const heySovraClientActionSchema = z.object({
+  type: heySovraClientActionTypeSchema,
+  params: z.record(z.string(), z.union([z.string(), z.number(), z.boolean()])),
+});
+export type HeySovraClientAction = z.infer<typeof heySovraClientActionSchema>;
 
 export const heySovraMessageSchema = z.object({
   id: z.string(),
@@ -99,6 +170,7 @@ export const heySovraMessageSchema = z.object({
   source: heySovraSourceSchema,
   intent: heySovraIntentSchema.optional(),
   dispatchedTask: heySovraDispatchedTaskSchema.optional(),
+  clientAction: heySovraClientActionSchema.optional(),
   audioBase64: z.string().optional(),
   audioMimeType: z.string().optional(),
 });
@@ -136,7 +208,14 @@ export const heySovraStateSchema = z.object({
   dispatchEffort: z.string().nullable(),
   dispatchPermissionMode: heySovraDispatchPermissionModeSchema.nullable(),
   dispatchAgents: z.array(heySovraDispatchAgentOptionSchema),
+  trackedTasks: z.array(heySovraTrackedTaskSummarySchema).optional(),
   hotkey: z.string(),
+  hostName: z.string().optional(),
+  mediaDuckOnWake: z.boolean().optional(),
+  autoRelistenOnClarify: z.boolean().optional(),
+  streamingTtsEnabled: z.boolean().optional(),
+  pendingConfirmation: heySovraPendingConfirmationSchema.nullable().optional(),
+  pendingPermissions: z.array(heySovraPendingPermissionSchema).optional(),
 });
 export type HeySovraState = z.infer<typeof heySovraStateSchema>;
 
@@ -149,13 +228,21 @@ export const heySovraEventSchema = z.object({
   autoListen: z.boolean().optional(),
   daemonCapturing: z.boolean().optional(),
   messageId: z.string().optional(),
+  turnId: z.string().optional(),
+  durationMs: z.number().nonnegative().optional(),
   audioBase64: z.string().optional(),
   audioMimeType: z.string().optional(),
+  chunkIndex: z.number().int().nonnegative().optional(),
+  chunkCount: z.number().int().positive().optional(),
+  isFinalChunk: z.boolean().optional(),
+  autoRelisten: z.boolean().optional(),
   announcement: z.boolean().optional(),
   announcementText: z.string().optional(),
+  dispatchedTask: heySovraDispatchedTaskSchema.optional(),
   sessionEnded: z.boolean().optional(),
   overlayActive: z.boolean().optional(),
   targetSurface: z.enum(['dock', 'overlay']).optional(),
+  clientAction: heySovraClientActionSchema.nullable().optional(),
 });
 export type HeySovraEvent = z.infer<typeof heySovraEventSchema>;
 
@@ -163,7 +250,10 @@ export const heySovraSendMessageInputSchema = z.object({
   text: z.string().min(1).max(4000),
   source: heySovraSourceSchema.optional(),
   includeAudio: z.boolean().optional(),
+  includeInlineAudio: z.boolean().optional(),
   preferredProvider: z.string().min(1).max(64).optional(),
+  targetConversationId: z.string().min(1).max(256).optional(),
+  attachments: z.array(heySovraAttachmentSchema).max(HEY_SOVRA_MAX_ATTACHMENTS).optional(),
 });
 export type HeySovraSendMessageInput = z.infer<typeof heySovraSendMessageInputSchema>;
 
@@ -171,6 +261,8 @@ export const heySovraSendMessageOutputSchema = z.object({
   message: heySovraMessageSchema,
   state: heySovraStateSchema,
   sessionEnded: z.boolean().optional(),
+  autoRelisten: z.boolean().optional(),
+  clientAction: heySovraClientActionSchema.nullable().optional(),
 });
 export type HeySovraSendMessageOutput = z.infer<typeof heySovraSendMessageOutputSchema>;
 
@@ -180,6 +272,8 @@ export const heySovraProcessVoiceClipInputSchema = z.object({
   mode: z.enum(['wake-check', 'command']),
   source: heySovraSourceSchema,
   includeAudio: z.boolean().optional(),
+  targetConversationId: z.string().min(1).max(256).optional(),
+  attachments: z.array(heySovraAttachmentSchema).max(HEY_SOVRA_MAX_ATTACHMENTS).optional(),
 });
 export type HeySovraProcessVoiceClipInput = z.infer<typeof heySovraProcessVoiceClipInputSchema>;
 
@@ -192,6 +286,8 @@ export const heySovraProcessVoiceClipOutputSchema = z.object({
   audioMimeType: z.string().optional(),
   state: heySovraStateSchema,
   sessionEnded: z.boolean().optional(),
+  autoRelisten: z.boolean().optional(),
+  clientAction: heySovraClientActionSchema.nullable().optional(),
 });
 export type HeySovraProcessVoiceClipOutput = z.infer<typeof heySovraProcessVoiceClipOutputSchema>;
 
@@ -222,6 +318,9 @@ export const heySovraSetSettingsInputSchema = z.object({
   dispatchEffort: z.string().min(1).max(32).nullable().optional(),
   dispatchPermissionMode: heySovraDispatchPermissionModeSchema.nullable().optional(),
   installBackgroundDaemon: z.boolean().optional(),
+  mediaDuckOnWake: z.boolean().optional(),
+  autoRelistenOnClarify: z.boolean().optional(),
+  streamingTtsEnabled: z.boolean().optional(),
   modelId: z.string().min(1).max(128).optional(),
 });
 export type HeySovraSetSettingsInput = z.infer<typeof heySovraSetSettingsInputSchema>;
@@ -236,6 +335,117 @@ export const heySovraTriggerWakeInputSchema = z
   .optional();
 export type HeySovraTriggerWakeInput = z.infer<typeof heySovraTriggerWakeInputSchema>;
 
+export const heySovraSyncConversationSchema = z.object({
+  id: z.string().min(1).max(128),
+  title: z.string().max(120),
+  createdAt: z.number().finite(),
+  updatedAt: z.number().finite(),
+  messages: z.array(heySovraMessageSchema).max(60),
+});
+export type HeySovraSyncConversation = z.infer<typeof heySovraSyncConversationSchema>;
+
+export const heySovraSyncTrackedTaskSchema = z.object({
+  conversationId: z.string().min(1).max(128),
+  taskId: z.string().max(128),
+  projectId: z.string().max(128),
+  projectName: z.string().max(200),
+  taskTitle: z.string().max(200),
+  agentPrompt: z.string().max(4000),
+  provider: z.string().max(64),
+  channel: heySovraChannelSchema,
+  heySovraConversationId: z.string().max(128),
+  status: z.enum(['running', 'completed', 'error']),
+  dispatchedAt: z.number().finite(),
+  completedAt: z.number().finite().nullable(),
+  lastAssistantText: z.string().max(6000).nullable(),
+  announcedTurnKey: z.string().max(400).nullable().optional(),
+});
+export type HeySovraSyncTrackedTask = z.infer<typeof heySovraSyncTrackedTaskSchema>;
+
+export const heySovraSyncSnapshotSchema = z.object({
+  version: z.literal(1),
+  hostName: z.string().min(1).max(128),
+  updatedAt: z.number().finite().nonnegative(),
+  activeConversationIds: z.object({
+    desktop: z.string().max(128),
+    mobile: z.string().max(128),
+  }),
+  conversations: z.object({
+    desktop: z.array(heySovraSyncConversationSchema).max(30),
+    mobile: z.array(heySovraSyncConversationSchema).max(30),
+  }),
+  trackedTasks: z.array(heySovraSyncTrackedTaskSchema).max(20),
+  lastWakeAt: z
+    .object({
+      desktop: z.number().finite().nullable(),
+      mobile: z.number().finite().nullable(),
+    })
+    .optional(),
+});
+export type HeySovraSyncSnapshot = z.infer<typeof heySovraSyncSnapshotSchema>;
+
+export const heySovraClaimWakeInputSchema = z.object({
+  channel: heySovraChannelSchema,
+  source: heySovraWakeSourceSchema,
+  leaseMs: z.number().int().min(1_000).max(60_000).optional(),
+});
+export type HeySovraClaimWakeInput = z.infer<typeof heySovraClaimWakeInputSchema>;
+
+export const heySovraClaimWakeOutputSchema = z.object({
+  granted: z.boolean(),
+  activeOwner: heySovraChannelSchema.nullable(),
+  retryAfterMs: z.number().int().nonnegative(),
+});
+export type HeySovraClaimWakeOutput = z.infer<typeof heySovraClaimWakeOutputSchema>;
+
+export const heySovraSuppressDaemonInputSchema = z.object({
+  ms: z.number().int().min(500).max(60_000),
+});
+export type HeySovraSuppressDaemonInput = z.infer<typeof heySovraSuppressDaemonInputSchema>;
+
+export const heySovraSuppressDaemonOutputSchema = z.object({
+  suppressedUntilMs: z.number().int().nonnegative(),
+});
+export type HeySovraSuppressDaemonOutput = z.infer<typeof heySovraSuppressDaemonOutputSchema>;
+
+export const heySovraResolveConfirmationInputSchema = z.object({
+  id: z.string().min(1).max(128),
+  approved: z.boolean(),
+  channel: heySovraChannelSchema.optional(),
+});
+export type HeySovraResolveConfirmationInput = z.infer<
+  typeof heySovraResolveConfirmationInputSchema
+>;
+
+export const heySovraResolveAgentPermissionInputSchema = z.object({
+  requestId: z.string().min(1).max(256),
+  conversationId: z.string().min(1).max(256),
+  approved: z.boolean(),
+  channel: heySovraChannelSchema.optional(),
+});
+export type HeySovraResolveAgentPermissionInput = z.infer<
+  typeof heySovraResolveAgentPermissionInputSchema
+>;
+
+export const heySovraContextCaptureOutputSchema = z.object({
+  ok: z.boolean(),
+  attachment: heySovraAttachmentSchema.optional(),
+  error: z.string().optional(),
+});
+export type HeySovraContextCaptureOutput = z.infer<typeof heySovraContextCaptureOutputSchema>;
+
+export const heySovraTranscribePartialInputSchema = z.object({
+  pcmBase64: z.string().min(16).max(2_400_000),
+  sampleRate: z.number().int().min(8000).max(48000).optional(),
+  channel: heySovraChannelSchema.optional(),
+});
+export type HeySovraTranscribePartialInput = z.infer<typeof heySovraTranscribePartialInputSchema>;
+
+export const heySovraTranscribePartialOutputSchema = z.object({
+  text: z.string(),
+});
+export type HeySovraTranscribePartialOutput = z.infer<typeof heySovraTranscribePartialOutputSchema>;
+
 export const heySovraContract = defineContract({
   getState: procedure({
     input: heySovraChannelInputSchema,
@@ -248,6 +458,10 @@ export const heySovraContract = defineContract({
   processVoiceClip: procedure({
     input: heySovraProcessVoiceClipInputSchema,
     output: heySovraProcessVoiceClipOutputSchema,
+  }),
+  transcribePartial: procedure({
+    input: heySovraTranscribePartialInputSchema,
+    output: heySovraTranscribePartialOutputSchema,
   }),
   clearHistory: procedure({
     input: heySovraChannelInputSchema,
@@ -265,6 +479,10 @@ export const heySovraContract = defineContract({
     input: heySovraChannelInputSchema,
     output: heySovraStateSchema,
   }),
+  clearError: procedure({
+    input: heySovraChannelInputSchema,
+    output: heySovraStateSchema,
+  }),
   setSettings: procedure({
     input: heySovraSetSettingsInputSchema,
     output: heySovraStateSchema,
@@ -272,6 +490,38 @@ export const heySovraContract = defineContract({
   triggerWake: procedure({
     input: heySovraTriggerWakeInputSchema,
     output: heySovraStateSchema,
+  }),
+  claimWake: procedure({
+    input: heySovraClaimWakeInputSchema,
+    output: heySovraClaimWakeOutputSchema,
+  }),
+  suppressDaemon: procedure({
+    input: heySovraSuppressDaemonInputSchema,
+    output: heySovraSuppressDaemonOutputSchema,
+  }),
+  getSyncSnapshot: procedure({
+    input: z.undefined().optional(),
+    output: heySovraSyncSnapshotSchema,
+  }),
+  mergeSyncSnapshot: procedure({
+    input: heySovraSyncSnapshotSchema,
+    output: heySovraSyncSnapshotSchema,
+  }),
+  resolveConfirmation: procedure({
+    input: heySovraResolveConfirmationInputSchema,
+    output: heySovraStateSchema,
+  }),
+  resolveAgentPermission: procedure({
+    input: heySovraResolveAgentPermissionInputSchema,
+    output: heySovraStateSchema,
+  }),
+  captureScreenContext: procedure({
+    input: z.undefined().optional(),
+    output: heySovraContextCaptureOutputSchema,
+  }),
+  readClipboardContext: procedure({
+    input: z.undefined().optional(),
+    output: heySovraContextCaptureOutputSchema,
   }),
   events: eventStream({
     key: z.void(),

@@ -110,13 +110,14 @@ göndermez ve hiçbir Wire mesajı işlemez.
 
 ### 4.1.1 Yardımcı kanallar (`channel`)
 
-`auth` çerçevesi isteğe bağlı `"channel":"<ad>"` taşıyabilir (`^[a-z][a-zA-Z0-9-]{0,31}$`). İki
+`auth` çerçevesi isteğe bağlı `"channel":"<ad>"` taşıyabilir (`^[a-z][a-zA-Z0-9-]{0,31}$`). Üç
 yardımcı kanal vardır:
 
 - **`notifications`** — telefonun arka plan bildirim ve telefon kontrolü servisi (§4.5).
 - **`heySovra`** — telefonun arka plan Hey Sovra uyandırma servisi (§4.6).
+- **`heySovraWatch`** — akıllı saatin (Wear OS / Galaxy Watch) bağımsız Hey Sovra sesli asistan ve görev takip kanalı (§4.7).
 
-Aynı cihaz, ana oturumunun yanında `notifications` ve `heySovra` kanallarını **eşzamanlı** açık
+Aynı cihaz, ana oturumunun yanında `notifications`, `heySovra` ve `heySovraWatch` kanallarını **eşzamanlı** açık
 tutabilir; bir kanaldaki yeni oturum yalnızca aynı kanalın eski oturumunu `4409` ile kapatır. Kanal
 isteyen istemciyi sunucu `welcome` içinde aynı `"channel"` alanını yansıtarak kabul eder; sunmadığı
 kanal için `PROTOCOL` (`4400`) ile reddeder. Kanalı tanımayan **eski sunucu** alanı yok sayar ve
@@ -209,6 +210,16 @@ kullanır. Bu kanal (`remote-surface.ts` `REMOTE_HEY_SOVRA_*`) yalnızca sıkı 
 Diğer tüm `heySovra.*`, `agentActivity.*`, `phoneControl.*` ve ana yüzey uç noktaları
 `UNKNOWN_PROCEDURE`/`UNKNOWN_TOPIC` ile reddedilir. Cihaz iptali (§8) bu kanalın oturumunu da
 `4403` ile kapatır.
+
+### 4.7 Akıllı saat Hey Sovra kanalı (`heySovraWatch`)
+
+Wear OS akıllı saat uygulaması (ör. Galaxy Watch 8 Classic), telefon üzerinden otomatik eşitlenen
+eşleşme kaydıyla veya kendi eşleşmesiyle bağlandığında telefonun `heySovra` veya `notifications`
+servislerini `4409` ile düşürmemek için `heySovraWatch` yardımcı kanalını kullanır. Bu kanal
+(`remote-surface.ts` `REMOTE_HEY_SOVRA_WATCH_*`) yalnızca `heySovra.processVoiceClip`,
+`heySovra.sendMessage`, `heySovra.getState`, `heySovra.newConversation` ve `heySovra.setSettings`
+yordamlarını ve biten görev bildirimlerini anında saate ulaştıran `heySovra.events` canlı akışını
+açar.
 
 ## 5. Wire konuşması
 
@@ -354,13 +365,23 @@ ve PTY, dosya okuma/yazma, ayar değiştirme, proje/görev oluşturma-silme, MCP
 | `voice.synthesizeRemote` | `{text(1–2000), voiceId?, emotion?}`; masaüstü TTS motoruyla üretilen sesi base64 + `mimeType` olarak döner (ham ses ≤ 2.5 MiB) |
 | `voice.setPreferences` | `{localTtsVoice?, localTtsEmotion?, ttsPlaybackRate?(0.75–2.25), autoSpeakReplies?}`; yalnızca güvenli sesli okuma tercihlerini günceller (STT/sağlayıcı/yol alanları reddedilir) |
 | `heySovra.getState` | `{channel?:"mobile"}?`; Hey Sovra mobil kanal durumu ve geçmişi (ses baytları hariç; uzak çağrıda `channel` her zaman `"mobile"` olarak zorlanır) |
-| `heySovra.sendMessage` | `{text(1..4000), source?, includeAudio?, preferredProvider?}`; Hydrogen yönlendiricisine mesaj gönderir ve gerekirse hedef projede görev açar |
-| `heySovra.processVoiceClip` | `{pcm16Base64(16..2400000), sampleRate?(8000..48000), mode:"wake-check"\|"command", source, includeAudio?}`; yerel Türkçe STT ile uyandırma/komut çözer ve opsiyonel sesli yanıt döner. Arka plan `heySovra` yardımcı kanalında da sıkı şema korumasıyla açık (`notifications` kanalında kapalı) |
+| `heySovra.sendMessage` | `{text(1..4000), source?, includeAudio?, preferredProvider?, targetConversationId?}`; Hydrogen yönlendiricisine mesaj gönderir; soru yanıtlar, hedef projede yeni görev açar, sıfırdan yeni proje başlatır veya mevcut göreve devam/geliştirme talimatı (`steer`) iletir |
+| `heySovra.processVoiceClip` | `{pcm16Base64(16..2400000), sampleRate?(8000..48000), mode:"wake-check"\|"command", source, includeAudio?, targetConversationId?}`; yerel Türkçe STT ile uyandırma/komut çözer ve opsiyonel sesli yanıt döner. Arka plan `heySovra` ve `heySovraWatch` yardımcı kanallarında da sıkı şema korumasıyla açık (`notifications` kanalında kapalı) |
+| `heySovra.transcribePartial` | `{pcmBase64(16..2400000), sampleRate?(8000..48000), channel?:"mobile"}`; konuşma sürerken kanal kilidini bloklamadan hızlı canlı ara transkript (`{text}`) üretir (en çok 3 sn). Arka plan `heySovra` yardımcı kanalında da sıkı şema korumasıyla açık |
 | `heySovra.clearHistory` | `{channel?:"mobile"}?`; yalnızca mobil Hey Sovra mini sohbet geçmişini temizler |
 | `heySovra.newConversation` | `{channel?:"mobile"}?`; mobil kanalda mevcut konuşmayı son 24 saatlik arşivde bırakıp yeni boş konuşma başlatır |
 | `heySovra.selectConversation` | `{conversationId(1..128), channel?:"mobile"}`; mobil kanalda son 24 saatteki kayıtlı bir konuşmaya geçer |
 | `heySovra.cancelListen` | `{channel?:"mobile"}?`; mobil Hey Sovra dinleme durumunu (`listening`/`wake-detected`) temiz biçimde boşta durumuna döndürür |
+| `heySovra.clearError` | `{channel?:"mobile"}?`; mobil Hey Sovra kanalındaki son hata bilgisini temizler |
 | `heySovra.setSettings` | `{autoSpeakReplies?, announceTaskCompletions?, channel?:"mobile"}` (en az bir tercih zorunlu); uzak oturumda yalnızca mobil kanalın sesli okuma ve biten görev anonsu tercihlerini değiştirir (arka plan servisi, görev kapsamı veya model ayarına izin verilmez) |
+| `heySovra.claimWake` | `{channel?:"mobile", source?, leaseMs?}`; cihazlar arası Tek Beyin uyandırma hakemliği (Mac daemon susturma ve çift yanıt engelleme). Arka plan `heySovra` yardımcı kanalında da açık |
+| `heySovra.suppressDaemon` | `{ms(500..60000)}`; Mac yerel uyandırma daemon'ını belirtilen süre boyunca geçici olarak susturur |
+| `heySovra.getSyncSnapshot` | yok; sır ve ses baytı içermeyen Tek Beyin konuşma ve görev eşitleme anlık görüntüsünü döner. Arka plan `heySovra` yardımcı kanalında da açık |
+| `heySovra.mergeSyncSnapshot` | `HeySovraSyncSnapshot`; Mac ve Huawei arasında monoton zaman damgalı LWW Tek Beyin durum birleştirmesi yapar. Arka plan `heySovra` yardımcı kanalında da açık |
+| `heySovra.resolveConfirmation` | `{id, approved, channel?:"mobile"}`; bekleyen güvenlik onayını onaylar veya iptal eder (`channel` her zaman `"mobile"` zorlanır). Arka plan `heySovra` yardımcı kanalında da açık |
+| `heySovra.resolveAgentPermission` | `{requestId, conversationId, approved, channel?:"mobile"}`; bekleyen ajan izin isteğini onaylar veya reddeder (`channel` her zaman `"mobile"` zorlanır). Arka plan `heySovra` yardımcı kanalında da açık |
+| `heySovra.captureScreenContext` | yok; masaüstü ekranından küçültülmüş güvenli ekran görüntüsü eki yakalar |
+| `heySovra.readClipboardContext` | yok; masaüstü panosundaki metin veya görseli güvenli ek olarak okur |
 | `agentActivity.getSnapshot` | Ajan etkinliği snapshot'ı (yalnızca uzak yüzeyde; §4.5). Arka plan `notifications` kanalında da açık |
 | `phoneControl.hello` | **Yalnızca `notifications` kanalında**, oturum başına (§4.5, `phone-control.md` §3.2): `{enabled, accessibility, device?:{model, android, width, height, scale}}` → `{accepted}` |
 | `phoneControl.respond` | **Yalnızca `notifications` kanalında**, oturum başına (§4.5, `phone-control.md` §3.3): `{id, ok:true, text?, image?}` ya da `{id, ok:false, error}`; `text` ≤ 64 KiB, `error` ≤ 2 KiB, `image.data` ≤ 4 MiB base64. Bilinmeyen `id` → `{accepted:false}` |

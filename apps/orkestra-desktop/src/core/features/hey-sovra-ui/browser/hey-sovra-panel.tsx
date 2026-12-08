@@ -3,10 +3,12 @@ import {
   ArrowRight,
   ArrowUp,
   ChevronDown,
+  Clipboard,
   FolderGit2,
   History,
   Megaphone,
   Mic,
+  Monitor,
   Radio,
   RotateCw,
   SlidersHorizontal,
@@ -18,6 +20,7 @@ import {
 } from 'lucide-react';
 import React, { useEffect, useRef, useState } from 'react';
 import { cn } from '@core/primitives/styling/browser/cn';
+import { formatAttachmentChip } from './hey-sovra-attachments';
 import {
   clampNumber,
   HEY_SOVRA_ORB_SIZE,
@@ -27,10 +30,12 @@ import {
   type ViewportSize,
 } from './hey-sovra-orb';
 import type {
+  HeySovraAttachment,
   HeySovraDispatchPermissionMode,
   HeySovraDispatchedTask,
   HeySovraDockPosition,
   HeySovraMessage,
+  HeySovraPendingPermission,
   HeySovraSetSettingsInput,
   HeySovraState,
 } from './types';
@@ -45,21 +50,28 @@ const DISPATCH_PERMISSION_LABELS: Record<HeySovraDispatchPermissionMode, string>
 };
 
 const QUICK_CHIPS = [
-  'Nasılsın, ne yapıyorsun?',
-  'Bir projede yeni görev başlat',
-  'Hangi projelerim var?',
+  'Aktif işler',
+  'Limitlerim',
+  'Ekranıma bak',
+  'Atlas açık konular',
 ] as const;
 
 export type HeySovraPanelProps = {
   state: HeySovraState;
   isRecording: boolean;
   audioLevel: number;
+  interimTranscript?: string;
   playingMessageId: string | null;
   localError: string | null;
   dockPosition: HeySovraDockPosition;
   viewport: ViewportSize;
+  attachments?: HeySovraAttachment[];
+  capturingKind?: 'screenshot' | 'clipboard' | null;
+  resolvingConfirmationId?: string | null;
+  resolvingPermissionIds?: Record<string, boolean>;
   onClose: () => void;
   onSendMessage: (text: string) => void;
+  onDraftChange?: (draft: string) => void;
   onToggleMic: () => void;
   onToggleAutoSpeak: (next: boolean) => void;
   onToggleBackgroundWake: (next: boolean) => void;
@@ -72,6 +84,11 @@ export type HeySovraPanelProps = {
   onStopAudio: () => void;
   onNavigateToTask: (task: HeySovraDispatchedTask) => void;
   onDismissError: () => void;
+  onCaptureScreen?: () => void;
+  onReadClipboard?: () => void;
+  onRemoveAttachment?: (index: number) => void;
+  onResolveConfirmation?: (id: string, approved: boolean) => void;
+  onResolvePermission?: (permission: HeySovraPendingPermission, approved: boolean) => void;
 };
 
 const PANEL_VIEWPORT_PAD = 16;
@@ -259,12 +276,18 @@ export function HeySovraPanel({
   state,
   isRecording,
   audioLevel,
+  interimTranscript = '',
   playingMessageId,
   localError,
   dockPosition,
   viewport,
+  attachments = [],
+  capturingKind = null,
+  resolvingConfirmationId = null,
+  resolvingPermissionIds,
   onClose,
   onSendMessage,
+  onDraftChange,
   onToggleMic,
   onToggleAutoSpeak,
   onToggleBackgroundWake,
@@ -277,6 +300,11 @@ export function HeySovraPanel({
   onStopAudio,
   onNavigateToTask,
   onDismissError,
+  onCaptureScreen,
+  onReadClipboard,
+  onRemoveAttachment,
+  onResolveConfirmation,
+  onResolvePermission,
 }: HeySovraPanelProps) {
   const [draft, setDraft] = useState('');
   const [historyOpen, setHistoryOpen] = useState(false);
@@ -289,6 +317,17 @@ export function HeySovraPanel({
   const isBackgroundActive = state.wakeWordEnabled || state.backgroundDaemonRunning;
   const isAnnounceActive = state.announceTaskCompletions ?? true;
   const isAtlasEnabled = state.atlasAccessEnabled ?? true;
+  const isMediaDuckEnabled = state.mediaDuckOnWake ?? true;
+  const isAutoRelistenEnabled = state.autoRelistenOnClarify ?? true;
+  const isStreamingTtsEnabled = state.streamingTtsEnabled ?? true;
+  const hostLabel = state.hostName?.trim() || 'Mac';
+  const pendingConfirmation = state.pendingConfirmation ?? null;
+  const pendingPermissions = state.pendingPermissions ?? [];
+  const confirmationDisabled =
+    state.busy ||
+    (pendingConfirmation !== null && resolvingConfirmationId === pendingConfirmation.id);
+  const hasScreenAttachment = attachments.some((item) => item.kind === 'screenshot');
+  const hasClipboardAttachment = attachments.some((item) => item.kind === 'clipboard');
   const dispatchAgents = state.dispatchAgents ?? [];
   const selectedAgent =
     dispatchAgents.find((a) => a.id === state.dispatchProvider) ?? null;
@@ -311,7 +350,7 @@ export function HeySovraPanel({
   const isThinking = state.busy || state.listeningState === 'thinking';
   const isLiveOrb = isListening || isSpeaking || isThinking;
   const visibleError = localError || state.lastError;
-  const canSend = draft.trim().length > 0 && !state.busy;
+  const canSend = (draft.trim().length > 0 || attachments.length > 0) && !state.busy;
 
   useEffect(() => {
     if (isListening) {
@@ -335,7 +374,7 @@ export function HeySovraPanel({
 
   const submitDraft = () => {
     const trimmed = draft.trim();
-    if (!trimmed || state.busy) return;
+    if ((!trimmed && attachments.length === 0) || state.busy) return;
     setDraft('');
     setHistoryOpen(false);
     onSendMessage(trimmed);
@@ -371,8 +410,11 @@ export function HeySovraPanel({
               <h2 className="truncate text-[13.5px] font-semibold tracking-[-0.01em] text-foreground">
                 Hey Sovra
               </h2>
-              <span className="shrink-0 rounded-full border border-border/70 bg-muted/75 px-2 py-0.5 text-[10px] font-medium text-muted-foreground">
-                Hydrogen
+              <span
+                data-testid="hey-sovra-panel-host-badge"
+                className="shrink-0 rounded-full border border-border/70 bg-muted/65 px-2 py-0.5 text-[10px] font-medium text-muted-foreground"
+              >
+                {hostLabel}
               </span>
             </div>
           </div>
@@ -581,7 +623,7 @@ export function HeySovraPanel({
             {dispatchConfigOpen && (
               <div
                 data-testid="hey-sovra-dispatch-config-drawer"
-                className="mt-2 space-y-1.5 border-t border-border/50 pt-2"
+                className="mt-2 max-h-36 space-y-1.5 overflow-y-auto border-t border-border/50 pt-2 pr-0.5"
               >
                 <div className="flex items-center justify-between gap-2">
                   <span className="text-[11px] font-medium text-foreground">
@@ -605,6 +647,95 @@ export function HeySovraPanel({
                       className={cn(
                         'pointer-events-none block size-3.5 rounded-full bg-white shadow-xs transition-transform',
                         isAtlasEnabled ? 'translate-x-[18px]' : 'translate-x-[2px]'
+                      )}
+                    />
+                  </button>
+                </div>
+
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] font-medium text-foreground">
+                    Uyanınca sesi/medyayı kıs
+                  </span>
+                  <button
+                    type="button"
+                    role="switch"
+                    data-testid="hey-sovra-media-duck-toggle"
+                    aria-label="Uyanınca sesi/medyayı kıs"
+                    aria-checked={isMediaDuckEnabled}
+                    onClick={() => onUpdateSettings?.({ mediaDuckOnWake: !isMediaDuckEnabled })}
+                    className={cn(
+                      'relative inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-300/60',
+                      isMediaDuckEnabled
+                        ? 'border-sky-300/70 bg-sky-400/80 dark:bg-sky-400/65'
+                        : 'border-border bg-muted'
+                    )}
+                  >
+                    <span
+                      className={cn(
+                        'pointer-events-none block size-3.5 rounded-full bg-white shadow-xs transition-transform',
+                        isMediaDuckEnabled ? 'translate-x-[18px]' : 'translate-x-[2px]'
+                      )}
+                    />
+                  </button>
+                </div>
+
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] font-medium text-foreground">
+                    Soru ve onay sonrası otomatik dinle
+                  </span>
+                  <button
+                    type="button"
+                    role="switch"
+                    data-testid="hey-sovra-auto-relisten-toggle"
+                    aria-label="Soru ve onay sonrası otomatik dinle"
+                    aria-checked={isAutoRelistenEnabled}
+                    onClick={() =>
+                      onUpdateSettings?.({ autoRelistenOnClarify: !isAutoRelistenEnabled })
+                    }
+                    className={cn(
+                      'relative inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-foreground/30',
+                      isAutoRelistenEnabled
+                        ? 'border-foreground/45 bg-foreground/85'
+                        : 'border-border bg-muted'
+                    )}
+                  >
+                    <span
+                      className={cn(
+                        'pointer-events-none block size-3.5 rounded-full shadow-xs transition-transform',
+                        isAutoRelistenEnabled
+                          ? 'translate-x-[18px] bg-background'
+                          : 'translate-x-[2px] bg-foreground/70'
+                      )}
+                    />
+                  </button>
+                </div>
+
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] font-medium text-foreground">
+                    Cümle cümle hızlı seslendirme
+                  </span>
+                  <button
+                    type="button"
+                    role="switch"
+                    data-testid="hey-sovra-streaming-tts-toggle"
+                    aria-label="Cümle cümle hızlı seslendirme"
+                    aria-checked={isStreamingTtsEnabled}
+                    onClick={() =>
+                      onUpdateSettings?.({ streamingTtsEnabled: !isStreamingTtsEnabled })
+                    }
+                    className={cn(
+                      'relative inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-foreground/30',
+                      isStreamingTtsEnabled
+                        ? 'border-foreground/45 bg-foreground/85'
+                        : 'border-border bg-muted'
+                    )}
+                  >
+                    <span
+                      className={cn(
+                        'pointer-events-none block size-3.5 rounded-full shadow-xs transition-transform',
+                        isStreamingTtsEnabled
+                          ? 'translate-x-[18px] bg-background'
+                          : 'translate-x-[2px] bg-foreground/70'
                       )}
                     />
                   </button>
@@ -820,7 +951,7 @@ export function HeySovraPanel({
       ) : (
         <div
           ref={listRef}
-          className="flex min-h-[210px] flex-1 flex-col gap-2.5 overflow-y-auto px-3.5 py-3"
+          className="flex min-h-0 flex-1 flex-col gap-2.5 overflow-y-auto px-3.5 py-3"
         >
         {state.messages.length === 0 ? (
           <div className="my-auto flex flex-col items-center px-2 py-4 text-center">
@@ -833,13 +964,17 @@ export function HeySovraPanel({
               başlatırım.
             </p>
 
-            <div className="mt-4 flex w-full flex-col gap-1.5">
+            <div className="mt-4 grid w-full grid-cols-2 gap-1.5">
               {QUICK_CHIPS.map((chip) => (
                 <button
                   key={chip}
                   type="button"
-                  onClick={() => onSendMessage(chip)}
-                  className="w-full rounded-xl border border-border/75 bg-background/65 px-3 py-2 text-left text-[12px] text-foreground transition-colors hover:border-sky-300/55 hover:bg-muted/70"
+                  disabled={state.busy}
+                  onClick={() => {
+                    if (state.busy) return;
+                    onSendMessage(chip);
+                  }}
+                  className="w-full rounded-xl border border-border/75 bg-background/65 px-2.5 py-2 text-left text-[11.5px] text-foreground transition-colors hover:border-foreground/25 hover:bg-muted/70 disabled:pointer-events-none disabled:opacity-45"
                 >
                   {chip}
                 </button>
@@ -921,24 +1056,32 @@ export function HeySovraPanel({
         {isListening && (
           <div
             data-testid="hey-sovra-listening-banner"
-            className="flex items-center gap-2 self-start rounded-2xl border border-sky-300/45 bg-sky-400/10 px-3 py-1.5 text-[11.5px] text-sky-800 dark:text-sky-200"
+            className="flex max-w-full items-center gap-2 self-start rounded-2xl border border-border/80 bg-muted/70 px-3 py-1.5 text-[11.5px] text-foreground"
           >
-            <span aria-hidden="true" className="flex items-center gap-[2px]">
-              {[0, 1, 2].map((bar) => (
+            <span
+              data-testid="hey-sovra-panel-voice-pulse"
+              aria-hidden="true"
+              className="flex shrink-0 items-center gap-[2.5px] text-foreground/80"
+            >
+              {[0.58, 1, 0.82, 0.5].map((scale, bar) => (
                 <span
                   key={bar}
-                  className="hey-sovra-wave-bar w-[2px] rounded-full bg-current"
+                  className="w-[2.5px] rounded-full bg-current transition-[height] duration-75"
                   style={{
-                    height: `${Math.round((bar === 1 ? 11 : 8) + audioLevel * (bar === 1 ? 8 : 5))}px`,
-                    animationDelay: `${bar * 130}ms`,
+                    height: `${Math.max(5, Math.round((6 + Math.min(1, audioLevel) * 12) * scale))}px`,
                   }}
                 />
               ))}
             </span>
-            <span>
-              {isRecording
-                ? 'Dinliyorum… sessizleşince gönderirim'
-                : 'Dinliyorum… konuşabilirsin'}
+            <span
+              data-testid="hey-sovra-panel-interim-transcript"
+              className="truncate"
+            >
+              {interimTranscript
+                ? interimTranscript
+                : isRecording
+                  ? 'Dinliyorum… sessizleşince gönderirim'
+                  : 'Dinliyorum… konuşabilirsin'}
             </span>
           </div>
         )}
@@ -977,15 +1120,177 @@ export function HeySovraPanel({
         </div>
       )}
 
+      {/* Satır içi güvenlik onayı ve bekleyen ajan izinleri */}
+      {(pendingConfirmation || pendingPermissions.length > 0) && (
+        <div className="hey-sovra-panel-action-tray flex max-h-40 flex-col gap-1.5 overflow-y-auto border-t border-border/60 bg-background/65 px-3 py-2 backdrop-blur-md">
+          {pendingConfirmation && (
+            <div
+              data-testid="hey-sovra-panel-confirmation-card"
+              className="hey-sovra-glass-card flex flex-col gap-2 rounded-xl border border-border/80 bg-card/85 px-2.5 py-2"
+            >
+              <div className="min-w-0">
+                <span className="block text-[9.5px] font-semibold tracking-wider text-muted-foreground uppercase">
+                  Onay gerekiyor
+                </span>
+                <p className="mt-0.5 text-[11.5px] leading-snug text-foreground">
+                  {pendingConfirmation.summary}
+                </p>
+              </div>
+              <div className="flex items-center justify-end gap-1.5">
+                <button
+                  type="button"
+                  data-testid="hey-sovra-panel-confirm-cancel"
+                  disabled={confirmationDisabled}
+                  onClick={() => onResolveConfirmation?.(pendingConfirmation.id, false)}
+                  className="rounded-lg border border-border/80 bg-background/70 px-2.5 py-1 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-muted/80 hover:text-foreground disabled:opacity-45"
+                >
+                  İptal
+                </button>
+                <button
+                  type="button"
+                  data-testid="hey-sovra-panel-confirm-approve"
+                  disabled={confirmationDisabled}
+                  onClick={() => onResolveConfirmation?.(pendingConfirmation.id, true)}
+                  className="rounded-lg bg-foreground px-2.5 py-1 text-[11px] font-semibold text-background transition-opacity hover:opacity-90 disabled:opacity-45"
+                >
+                  Onayla
+                </button>
+              </div>
+            </div>
+          )}
+
+          {pendingPermissions.length > 0 && (
+            <div
+              data-testid="hey-sovra-panel-permissions"
+              className="flex flex-col gap-1.5"
+            >
+              {pendingPermissions.map((permission) => {
+                const isBusyPerm = Boolean(resolvingPermissionIds?.[permission.requestId]);
+                return (
+                  <div
+                    key={permission.requestId}
+                    data-testid="hey-sovra-panel-permission-item"
+                    className="hey-sovra-glass-card flex items-center justify-between gap-2 rounded-xl border border-border/75 bg-card/80 px-2.5 py-1.5"
+                  >
+                    <div className="min-w-0 flex-1">
+                      <p className="truncate text-[11px] text-foreground">
+                        <span className="font-semibold">{permission.projectName}</span>
+                        <span className="text-muted-foreground"> · </span>
+                        <span>{permission.title}</span>
+                      </p>
+                      {permission.detail && (
+                        <p className="truncate text-[10px] text-muted-foreground">
+                          {permission.detail}
+                        </p>
+                      )}
+                    </div>
+                    <div className="flex shrink-0 items-center gap-1">
+                      <button
+                        type="button"
+                        data-testid={`hey-sovra-panel-permission-deny-${permission.requestId}`}
+                        disabled={isBusyPerm}
+                        onClick={() => onResolvePermission?.(permission, false)}
+                        className="rounded-lg border border-border/80 bg-background/70 px-2 py-1 text-[10.5px] font-medium text-muted-foreground transition-colors hover:bg-muted/80 hover:text-foreground disabled:opacity-45"
+                      >
+                        Reddet
+                      </button>
+                      <button
+                        type="button"
+                        data-testid={`hey-sovra-panel-permission-allow-${permission.requestId}`}
+                        disabled={isBusyPerm}
+                        onClick={() => onResolvePermission?.(permission, true)}
+                        className="rounded-lg bg-foreground px-2 py-1 text-[10.5px] font-semibold text-background transition-opacity hover:opacity-90 disabled:opacity-45"
+                      >
+                        İzin Ver
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
+
       {/* Alt giriş ve büyük mikrofon çubuğu */}
       <footer className="border-t border-border/70 bg-background/55 px-3 py-2.5">
-        <div className="flex items-end gap-2">
-          <div className="flex min-h-[40px] flex-1 items-center rounded-2xl border border-border/80 bg-card/85 px-3 py-1.5 focus-within:border-sky-300/65">
+        {attachments.length > 0 && (
+          <div
+            data-testid="hey-sovra-panel-attachments"
+            className="mb-2 flex flex-wrap gap-1.5"
+          >
+            {attachments.map((attachment, index) => {
+              const chip = formatAttachmentChip(attachment);
+              return (
+                <span
+                  key={`${attachment.kind}-${index}`}
+                  data-testid={`hey-sovra-panel-attachment-${attachment.kind}`}
+                  className="inline-flex max-w-[220px] items-center gap-1.5 rounded-full border border-border/80 bg-card/85 py-0.5 pr-1 pl-2 text-[10.5px] text-foreground"
+                >
+                  {attachment.kind === 'clipboard' ? (
+                    <Clipboard className="size-3 shrink-0 text-muted-foreground" />
+                  ) : (
+                    <Monitor className="size-3 shrink-0 text-muted-foreground" />
+                  )}
+                  <span className="shrink-0 font-medium">{chip.title}</span>
+                  {chip.preview && (
+                    <span className="truncate text-muted-foreground">{chip.preview}</span>
+                  )}
+                  <button
+                    type="button"
+                    aria-label={`${chip.title} ekini kaldır`}
+                    onClick={() => onRemoveAttachment?.(index)}
+                    className="flex size-4 shrink-0 items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-muted/80 hover:text-foreground"
+                  >
+                    <X className="size-2.5" />
+                  </button>
+                </span>
+              );
+            })}
+          </div>
+        )}
+
+        <div className="flex items-end gap-1.5">
+          <div className="flex min-h-[40px] flex-1 items-center gap-1 rounded-2xl border border-border/80 bg-card/85 py-1 pr-3 pl-1.5 focus-within:border-sky-300/65">
+            <div className="flex shrink-0 items-center gap-0.5">
+              <button
+                type="button"
+                data-testid="hey-sovra-panel-capture-screen"
+                aria-label="Ekranı Göster"
+                title="Ekranı Göster"
+                disabled={capturingKind !== null || state.busy}
+                onClick={() => onCaptureScreen?.()}
+                className={cn(
+                  'flex size-7 items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-muted/80 hover:text-foreground disabled:opacity-40',
+                  hasScreenAttachment && 'bg-muted text-foreground'
+                )}
+              >
+                <Monitor className="size-3.5" />
+              </button>
+              <button
+                type="button"
+                data-testid="hey-sovra-panel-read-clipboard"
+                aria-label="Panoyu Ekle"
+                title="Panoyu Ekle"
+                disabled={capturingKind !== null || state.busy}
+                onClick={() => onReadClipboard?.()}
+                className={cn(
+                  'flex size-7 items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-muted/80 hover:text-foreground disabled:opacity-40',
+                  hasClipboardAttachment && 'bg-muted text-foreground'
+                )}
+              >
+                <Clipboard className="size-3.5" />
+              </button>
+            </div>
             <textarea
               ref={textareaRef}
               rows={1}
               value={draft}
-              onChange={(event) => setDraft(event.target.value)}
+              onChange={(event) => {
+                const nextVal = event.target.value;
+                setDraft(nextVal);
+                onDraftChange?.(nextVal);
+              }}
               onKeyDown={handleKeyDown}
               placeholder="Bir şey sor ya da bir projeden iş iste…"
               aria-label="Hey Sovra mesaj kutusu"
@@ -993,16 +1298,19 @@ export function HeySovraPanel({
             />
           </div>
 
-          {/* Büyük dokunması keyifli mikrofon tuşu */}
+          {/* Büyük dokunması keyifli mikrofon tuşu (konuşurken anında söz kesmeyi destekler) */}
           <button
             type="button"
             data-testid="hey-sovra-mic-button"
+            data-barge-in={isSpeaking && !isListening ? 'true' : 'false'}
             aria-label={
               isRecording
                 ? 'Kaydı durdur ve gönder'
                 : isListening
                   ? 'Dinlemeyi iptal et'
-                  : 'Sesli konuş'
+                  : isSpeaking
+                    ? 'Sözünü kes / Konuş'
+                    : 'Sesli konuş'
             }
             aria-pressed={isListening}
             title={
@@ -1010,14 +1318,18 @@ export function HeySovraPanel({
                 ? 'Bitir ve gönder'
                 : isListening
                   ? 'Dinlemeyi durdur'
-                  : 'Mikrofonla konuş'
+                  : isSpeaking
+                    ? 'Sözünü kes / Konuş'
+                    : 'Mikrofonla konuş'
             }
             onClick={onToggleMic}
             className={cn(
               'relative flex size-10 shrink-0 items-center justify-center rounded-full border transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-300/60',
               isListening
                 ? 'border-sky-300 bg-sky-400/20 text-sky-700 dark:text-sky-100'
-                : 'border-border/80 bg-card text-foreground hover:border-sky-300/60 hover:bg-muted/70'
+                : isSpeaking
+                  ? 'border-foreground/35 bg-muted text-foreground ring-2 ring-foreground/10 hover:bg-muted/90'
+                  : 'border-border/80 bg-card text-foreground hover:border-sky-300/60 hover:bg-muted/70'
             )}
           >
             {isListening && (

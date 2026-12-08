@@ -100,3 +100,16 @@
 .hey-sovra-orb-dock[data-dragging='true'] .hey-sovra-wave-bar {
   animation: none;
 }
+
+.hey-sovra-panel-action-tray::-webkit-scrollbar {
+  width: 4px;
+}
+
+.hey-sovra-panel-action-tray::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.24);
+  border-radius: 999px;
+}
+
+.hey-sovra-glass-card {
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
+}

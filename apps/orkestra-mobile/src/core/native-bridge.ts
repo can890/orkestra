@@ -22,6 +22,7 @@ type SovraNativeApi = {
   hasNativeTts?: () => boolean;
   speakTts?: (id: string, text: string, rate: number, lang: string) => boolean;
   stopTts?: () => void;
+  suppressWakeMicFor?: (durationMs: number) => void;
 };
 
 export type NativeSttEvent =
@@ -337,6 +338,15 @@ export function stopNativeTts(): void {
     nativeApi()?.stopTts?.();
   } catch {
     // Masaüstü/tarayıcı ortamında sessizce yoksay.
+  }
+}
+
+/** Sesli özet oynarken arka plan Hey Sovra uyanma mikrofonunu bastırır (0 = soğumayla bırak). */
+export function suppressWakeMicFor(durationMs: number): void {
+  try {
+    nativeApi()?.suppressWakeMicFor?.(durationMs);
+  } catch {
+    // Tarayıcı/test ortamında sessizce yoksay.
   }
 }
 
