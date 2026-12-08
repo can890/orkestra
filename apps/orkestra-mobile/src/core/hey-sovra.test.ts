@@ -338,6 +338,61 @@ describe('hey-sovra wire client', () => {
         .announceTaskCompletions
     ).toBe(true);
   });
+
+  it('normalizes dispatchAgents, Atlas setting, and forwards agent/model/effort/permission updates via RPC', async () => {
+    const mock = createMockConnection();
+    const state = normalizeHeySovraState({
+      atlasAccessEnabled: false,
+      dispatchProvider: 'antigravity',
+      dispatchModel: 'gemini-4-neon-high',
+      dispatchEffort: 'high',
+      dispatchPermissionMode: 'bypass',
+      dispatchAgents: [
+        {
+          id: 'antigravity',
+          name: 'Antigravity',
+          models: [{ id: 'gemini-4-neon-high', name: 'Gemini 4 Neon (Yüksek)' }],
+          efforts: [{ id: 'high', name: 'Yüksek' }],
+        },
+      ],
+    });
+    expect(state.settings.atlasAccessEnabled).toBe(false);
+    expect(state.settings.dispatchProvider).toBe('antigravity');
+    expect(state.settings.dispatchModel).toBe('gemini-4-neon-high');
+    expect(state.settings.dispatchEffort).toBe('high');
+    expect(state.settings.dispatchPermissionMode).toBe('bypass');
+    expect(state.dispatchAgents).toHaveLength(1);
+
+    mock.responses.set('heySovra.setSettings', {
+      messages: [],
+      atlasAccessEnabled: true,
+      dispatchProvider: 'claude',
+      dispatchModel: 'claude-sonnet-5-5',
+      dispatchEffort: 'medium',
+      dispatchPermissionMode: 'auto',
+      dispatchAgents: [],
+    });
+    const updated = await updateHeySovraSettings(mock.connection, {
+      atlasAccessEnabled: true,
+      dispatchProvider: 'claude',
+      dispatchModel: 'claude-sonnet-5-5',
+      dispatchEffort: 'medium',
+      dispatchPermissionMode: 'auto',
+    });
+    expect(updated.settings.dispatchProvider).toBe('claude');
+    expect(updated.settings.dispatchPermissionMode).toBe('auto');
+    expect(mock.calls[0]).toEqual({
+      path: 'heySovra.setSettings',
+      input: {
+        atlasAccessEnabled: true,
+        dispatchProvider: 'claude',
+        dispatchModel: 'claude-sonnet-5-5',
+        dispatchEffort: 'medium',
+        dispatchPermissionMode: 'auto',
+        channel: 'mobile',
+      },
+    });
+  });
 });
 
 describe('PCM16 downsampling and encoding', () => {

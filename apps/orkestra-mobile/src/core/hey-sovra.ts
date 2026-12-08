@@ -36,10 +36,29 @@ export type HeySovraMessage = {
   dispatchedTask?: HeySovraDispatchedTask | null;
 };
 
+export type HeySovraDispatchPermissionMode = 'default' | 'acceptEdits' | 'plan' | 'auto' | 'bypass';
+
+export type HeySovraDispatchOption = {
+  id: string;
+  name: string;
+};
+
+export type HeySovraDispatchAgentOption = {
+  id: string;
+  name: string;
+  models: HeySovraDispatchOption[];
+  efforts: HeySovraDispatchOption[];
+};
+
 export type HeySovraSettings = {
   wakeWordEnabled: boolean;
   autoSpeakReplies: boolean;
   announceTaskCompletions: boolean;
+  atlasAccessEnabled: boolean;
+  dispatchProvider: string | null;
+  dispatchModel: string | null;
+  dispatchEffort: string | null;
+  dispatchPermissionMode: HeySovraDispatchPermissionMode | null;
   modelId: string;
 };
 
@@ -59,6 +78,7 @@ export type HeySovraState = {
   modelLabel: string;
   activeConversationId?: string;
   conversations: HeySovraConversationSummary[];
+  dispatchAgents: HeySovraDispatchAgentOption[];
 };
 
 export type HeySovraSendResult = {
@@ -168,11 +188,17 @@ export const EMPTY_HEY_SOVRA_STATE: HeySovraState = {
     wakeWordEnabled: false,
     autoSpeakReplies: true,
     announceTaskCompletions: true,
+    atlasAccessEnabled: true,
+    dispatchProvider: null,
+    dispatchModel: null,
+    dispatchEffort: null,
+    dispatchPermissionMode: null,
     modelId: 'gemini-4-hydrogen-low',
   },
   busy: false,
   modelLabel: 'Hydrogen',
   conversations: [],
+  dispatchAgents: [],
 };
 
 export const UNSUPPORTED_HEY_SOVRA_NATIVE: HeySovraNativeStatus = {
@@ -280,6 +306,56 @@ export function normalizeHeySovraConversationSummary(
   };
 }
 
+function asOptionalNullableString(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  return trimmed ? trimmed : null;
+}
+
+const KNOWN_DISPATCH_PERMISSION_MODES: ReadonlySet<string> = new Set([
+  'default',
+  'acceptEdits',
+  'plan',
+  'auto',
+  'bypass',
+]);
+
+function normalizeDispatchPermissionMode(raw: unknown): HeySovraDispatchPermissionMode | null {
+  if (typeof raw !== 'string') return null;
+  return KNOWN_DISPATCH_PERMISSION_MODES.has(raw) ? (raw as HeySovraDispatchPermissionMode) : null;
+}
+
+function normalizeDispatchOptions(raw: unknown): HeySovraDispatchOption[] {
+  if (!Array.isArray(raw)) return [];
+  const options: HeySovraDispatchOption[] = [];
+  for (const item of raw) {
+    if (!isRecord(item)) continue;
+    const id = asString(item['id']).trim();
+    if (!id) continue;
+    const name = asString(item['name']).trim() || id;
+    options.push({ id, name });
+  }
+  return options;
+}
+
+function normalizeDispatchAgents(raw: unknown): HeySovraDispatchAgentOption[] {
+  if (!Array.isArray(raw)) return [];
+  const agents: HeySovraDispatchAgentOption[] = [];
+  for (const item of raw) {
+    if (!isRecord(item)) continue;
+    const id = asString(item['id']).trim();
+    if (!id) continue;
+    const name = asString(item['name']).trim() || id;
+    agents.push({
+      id,
+      name,
+      models: normalizeDispatchOptions(item['models']),
+      efforts: normalizeDispatchOptions(item['efforts']),
+    });
+  }
+  return agents;
+}
+
 export function normalizeHeySovraState(raw: unknown): HeySovraState {
   if (!isRecord(raw)) return EMPTY_HEY_SOVRA_STATE;
   const rawMessages = Array.isArray(raw['messages']) ? raw['messages'] : [];
@@ -303,12 +379,20 @@ export function normalizeHeySovraState(raw: unknown): HeySovraState {
       wakeWordEnabled: settingsRaw['wakeWordEnabled'] === true,
       autoSpeakReplies: settingsRaw['autoSpeakReplies'] !== false,
       announceTaskCompletions: settingsRaw['announceTaskCompletions'] !== false,
+      atlasAccessEnabled: settingsRaw['atlasAccessEnabled'] !== false,
+      dispatchProvider: asOptionalNullableString(settingsRaw['dispatchProvider']),
+      dispatchModel: asOptionalNullableString(settingsRaw['dispatchModel']),
+      dispatchEffort: asOptionalNullableString(settingsRaw['dispatchEffort']),
+      dispatchPermissionMode: normalizeDispatchPermissionMode(
+        settingsRaw['dispatchPermissionMode']
+      ),
       modelId,
     },
     busy: raw['busy'] === true || raw['status'] === 'thinking',
     modelLabel: modelId.toLowerCase().includes('hydrogen') ? 'Hydrogen' : modelId,
     ...(activeConversationId ? { activeConversationId } : {}),
     conversations,
+    dispatchAgents: normalizeDispatchAgents(raw['dispatchAgents']),
   };
 }
 
@@ -467,9 +551,19 @@ export async function cancelHeySovraListen(connection: HeySovraConnection): Prom
   return normalizeHeySovraState(raw);
 }
 
+export type HeySovraSettingsPatch = {
+  autoSpeakReplies?: boolean;
+  announceTaskCompletions?: boolean;
+  atlasAccessEnabled?: boolean;
+  dispatchProvider?: string | null;
+  dispatchModel?: string | null;
+  dispatchEffort?: string | null;
+  dispatchPermissionMode?: HeySovraDispatchPermissionMode | null;
+};
+
 export async function updateHeySovraSettings(
   connection: HeySovraConnection,
-  settings: { autoSpeakReplies?: boolean; announceTaskCompletions?: boolean }
+  settings: HeySovraSettingsPatch
 ): Promise<HeySovraState> {
   const raw = unwrapResult(
     await connection.call('heySovra.setSettings', { ...settings, channel: 'mobile' })

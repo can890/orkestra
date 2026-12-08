@@ -1238,6 +1238,27 @@ describe('remote surface allowlist', () => {
       })
     ).resolves.toBe('called');
     await expect(
+      surface.call('heySovra.setSettings', {
+        atlasAccessEnabled: false,
+        dispatchProvider: 'antigravity',
+        dispatchModel: 'gemini-4-neon-high',
+        dispatchEffort: 'high',
+        dispatchPermissionMode: 'bypass',
+      })
+    ).resolves.toBe('called');
+    expect(controllers.heySovra!.call).toHaveBeenLastCalledWith(
+      'setSettings',
+      {
+        atlasAccessEnabled: false,
+        dispatchProvider: 'antigravity',
+        dispatchModel: 'gemini-4-neon-high',
+        dispatchEffort: 'high',
+        dispatchPermissionMode: 'bypass',
+        channel: 'mobile',
+      },
+      undefined
+    );
+    await expect(
       surface.call('heySovra.setSettings', { autoSpeakReplies: true, channel: 'desktop' })
     ).rejects.toMatchObject({ code: 'CONTRACT_MISMATCH' });
     await expect(

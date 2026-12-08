@@ -63,6 +63,8 @@ import { createGitHubRepositoryService } from '@core/features/github/node/servic
 import {
   DEFAULT_HEY_SOVRA_HOTKEY,
 } from '@core/features/hey-sovra/api/contract';
+import { listDesktopHeySovraDispatchAgents } from '@core/features/hey-sovra/node/dispatch-agents';
+import { createHeySovraAtlasPort } from '@core/features/hey-sovra/node/hey-sovra-atlas';
 import {
   createDbHeySovraStore,
   HeySovraService,
@@ -1189,6 +1191,8 @@ export async function bootServices(
     },
     taskService,
     listProjects: () => getProjects(db),
+    atlas: createHeySovraAtlasPort(atlas, { logger: log }),
+    listDispatchAgents: () => listDesktopHeySovraDispatchAgents(),
     resolveDefaultProvider: async () => {
       try {
         const [latest] = await db

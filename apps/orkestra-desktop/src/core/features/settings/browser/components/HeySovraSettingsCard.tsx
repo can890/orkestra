@@ -4,6 +4,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   DEFAULT_HEY_SOVRA_STATE,
   getHeySovraClient,
+  type HeySovraDispatchPermissionMode,
   type HeySovraSetSettingsInput,
   type HeySovraState,
   type HeySovraTaskAnnouncementScope,
@@ -18,6 +19,14 @@ const TASK_ANNOUNCEMENT_SCOPE_LABELS: Record<HeySovraTaskAnnouncementScope, stri
   all: 'Tüm ana proje sohbetleri',
 };
 
+const DISPATCH_PERMISSION_LABELS: Record<HeySovraDispatchPermissionMode, string> = {
+  default: 'Manuel onay',
+  acceptEdits: 'Düzenlemeleri onayla',
+  plan: 'Plan',
+  auto: 'Otomatik',
+  bypass: 'İzinleri atla',
+};
+
 function normalizeHeySovraState(incoming?: Partial<HeySovraState> | null): HeySovraState {
   if (!incoming) return DEFAULT_HEY_SOVRA_STATE;
   return {
@@ -27,6 +36,27 @@ function normalizeHeySovraState(incoming?: Partial<HeySovraState> | null): HeySo
       incoming.announceTaskCompletions ?? DEFAULT_HEY_SOVRA_STATE.announceTaskCompletions,
     taskAnnouncementScope:
       incoming.taskAnnouncementScope ?? DEFAULT_HEY_SOVRA_STATE.taskAnnouncementScope,
+    atlasAccessEnabled:
+      incoming.atlasAccessEnabled ?? DEFAULT_HEY_SOVRA_STATE.atlasAccessEnabled,
+    dispatchProvider:
+      incoming.dispatchProvider !== undefined
+        ? incoming.dispatchProvider
+        : DEFAULT_HEY_SOVRA_STATE.dispatchProvider,
+    dispatchModel:
+      incoming.dispatchModel !== undefined
+        ? incoming.dispatchModel
+        : DEFAULT_HEY_SOVRA_STATE.dispatchModel,
+    dispatchEffort:
+      incoming.dispatchEffort !== undefined
+        ? incoming.dispatchEffort
+        : DEFAULT_HEY_SOVRA_STATE.dispatchEffort,
+    dispatchPermissionMode:
+      incoming.dispatchPermissionMode !== undefined
+        ? incoming.dispatchPermissionMode
+        : DEFAULT_HEY_SOVRA_STATE.dispatchPermissionMode,
+    dispatchAgents: Array.isArray(incoming.dispatchAgents)
+      ? incoming.dispatchAgents
+      : DEFAULT_HEY_SOVRA_STATE.dispatchAgents,
   };
 }
 
@@ -127,6 +157,11 @@ export function HeySovraSettingsCard() {
   const controlsDisabled = loading || saving;
   const announceEnabled = state.announceTaskCompletions;
   const isBackgroundActive = state.wakeWordEnabled || state.backgroundDaemonRunning;
+  const dispatchAgents = state.dispatchAgents ?? [];
+  const selectedAgent =
+    dispatchAgents.find((agent) => agent.id === state.dispatchProvider) ?? null;
+  const availableModels = selectedAgent?.models ?? [];
+  const availableEfforts = selectedAgent?.efforts ?? [];
 
   return (
     <SettingsCard>
@@ -219,6 +254,165 @@ export function HeySovraSettingsCard() {
                 );
               }}
             />
+          }
+        />
+
+        <SettingRow
+          title="Atlas hafızasına erişim"
+          description="Hey Sovra sesli ve yazılı yönlendiricisinin Atlas notlarını, açık konuları ve proje geçmişini okuyabilmesini sağlar."
+          control={
+            <Switch
+              data-testid="hey-sovra-settings-atlas-switch"
+              aria-label="Atlas hafızasına erişim"
+              checked={state.atlasAccessEnabled}
+              disabled={controlsDisabled}
+              onCheckedChange={(next) => {
+                void updateSettings({ atlasAccessEnabled: next }, { atlasAccessEnabled: next });
+              }}
+            />
+          }
+        />
+
+        <SettingRow
+          title="Sesli görev ajanı"
+          description="Hey Sovra üzerinden açılan proje görevlerinin doğrudan başlatılacağı yapay zekayı seçin."
+          control={
+            <Select.Root
+              value={state.dispatchProvider ?? '__auto__'}
+              disabled={controlsDisabled}
+              onValueChange={(next) => {
+                const nextProvider = next === '__auto__' ? null : next;
+                void updateSettings(
+                  { dispatchProvider: nextProvider, dispatchModel: null, dispatchEffort: null },
+                  { dispatchProvider: nextProvider, dispatchModel: null, dispatchEffort: null }
+                );
+              }}
+            >
+              <Select.Trigger
+                data-testid="hey-sovra-settings-dispatch-provider-select"
+                className="w-auto min-w-[215px] shrink-0 gap-2 [&>span]:line-clamp-none"
+              >
+                <Select.Value>
+                  {selectedAgent?.name ?? 'Otomatik (son kullanılan)'}
+                </Select.Value>
+              </Select.Trigger>
+              <Select.Content align="end" className="min-w-max">
+                <Select.Item value="__auto__">Otomatik (son kullanılan)</Select.Item>
+                {dispatchAgents.map((agent) => (
+                  <Select.Item key={agent.id} value={agent.id}>
+                    {agent.name}
+                  </Select.Item>
+                ))}
+              </Select.Content>
+            </Select.Root>
+          }
+        />
+
+        {availableModels.length > 0 && (
+          <SettingRow
+            title="Sesli görev modeli"
+            description="Seçilen ajan için kullanılacak modeli belirleyin."
+            control={
+              <Select.Root
+                value={state.dispatchModel ?? '__default__'}
+                disabled={controlsDisabled}
+                onValueChange={(next) => {
+                  const nextModel = next === '__default__' ? null : next;
+                  void updateSettings({ dispatchModel: nextModel }, { dispatchModel: nextModel });
+                }}
+              >
+                <Select.Trigger
+                  data-testid="hey-sovra-settings-dispatch-model-select"
+                  className="w-auto min-w-[215px] shrink-0 gap-2 [&>span]:line-clamp-none"
+                >
+                  <Select.Value>
+                    {availableModels.find((m) => m.id === state.dispatchModel)?.name ??
+                      'Ajan varsayılanı'}
+                  </Select.Value>
+                </Select.Trigger>
+                <Select.Content align="end" className="min-w-max">
+                  <Select.Item value="__default__">Ajan varsayılanı</Select.Item>
+                  {availableModels.map((model) => (
+                    <Select.Item key={model.id} value={model.id}>
+                      {model.name}
+                    </Select.Item>
+                  ))}
+                </Select.Content>
+              </Select.Root>
+            }
+          />
+        )}
+
+        {availableEfforts.length > 0 && (
+          <SettingRow
+            title="Sesli görev eforu"
+            description="Ajanın düşünme derinliğini ve hızını seçin."
+            control={
+              <Select.Root
+                value={state.dispatchEffort ?? '__default__'}
+                disabled={controlsDisabled}
+                onValueChange={(next) => {
+                  const nextEffort = next === '__default__' ? null : next;
+                  void updateSettings({ dispatchEffort: nextEffort }, { dispatchEffort: nextEffort });
+                }}
+              >
+                <Select.Trigger
+                  data-testid="hey-sovra-settings-dispatch-effort-select"
+                  className="w-auto min-w-[215px] shrink-0 gap-2 [&>span]:line-clamp-none"
+                >
+                  <Select.Value>
+                    {availableEfforts.find((e) => e.id === state.dispatchEffort)?.name ??
+                      'Varsayılan'}
+                  </Select.Value>
+                </Select.Trigger>
+                <Select.Content align="end" className="min-w-max">
+                  <Select.Item value="__default__">Varsayılan</Select.Item>
+                  {availableEfforts.map((effort) => (
+                    <Select.Item key={effort.id} value={effort.id}>
+                      {effort.name}
+                    </Select.Item>
+                  ))}
+                </Select.Content>
+              </Select.Root>
+            }
+          />
+        )}
+
+        <SettingRow
+          title="Sesli görev izin modu"
+          description="Sesle açılan görevlerin dosya ve komut onay davranışını seçin."
+          control={
+            <Select.Root
+              value={state.dispatchPermissionMode ?? '__default__'}
+              disabled={controlsDisabled}
+              onValueChange={(next) => {
+                const nextMode =
+                  next === '__default__' ? null : (next as HeySovraDispatchPermissionMode);
+                void updateSettings(
+                  { dispatchPermissionMode: nextMode },
+                  { dispatchPermissionMode: nextMode }
+                );
+              }}
+            >
+              <Select.Trigger
+                data-testid="hey-sovra-settings-dispatch-permission-select"
+                className="w-auto min-w-[215px] shrink-0 gap-2 [&>span]:line-clamp-none"
+              >
+                <Select.Value>
+                  {state.dispatchPermissionMode
+                    ? DISPATCH_PERMISSION_LABELS[state.dispatchPermissionMode]
+                    : 'Uygulama varsayılanı'}
+                </Select.Value>
+              </Select.Trigger>
+              <Select.Content align="end" className="min-w-max">
+                <Select.Item value="__default__">Uygulama varsayılanı</Select.Item>
+                {Object.entries(DISPATCH_PERMISSION_LABELS).map(([id, label]) => (
+                  <Select.Item key={id} value={id}>
+                    {label}
+                  </Select.Item>
+                ))}
+              </Select.Content>
+            </Select.Root>
           }
         />
       </SeparatedList>

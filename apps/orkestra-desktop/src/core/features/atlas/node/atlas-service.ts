@@ -76,18 +76,68 @@ export class AtlasService {
     return (await this.deps.settings()).searchEnabled;
   }
 
-  async search(rawQuery: unknown, rawLimit?: unknown): Promise<Result<string, AtlasError>> {
-    if (!(await this.isSearchEnabled())) return err(disabled('Atlas search is turned off.'));
+  async search(
+    rawQuery: unknown,
+    rawLimit?: unknown,
+    options?: { requireSearchEnabled?: boolean; recordError?: boolean }
+  ): Promise<Result<string, AtlasError>> {
+    const requireSearchEnabled = options?.requireSearchEnabled ?? true;
+    const recordError = options?.recordError ?? true;
+    if (requireSearchEnabled && !(await this.isSearchEnabled())) {
+      return err(disabled('Atlas search is turned off.'));
+    }
     const query = normalizeAtlasQuery(rawQuery);
     if (!query) return err(invalid('Enter a single-line search term (max 200 characters).'));
-    return this.recordFailure(await this.deps.cli.search(query, clampResultLimit(rawLimit)));
+    const result = await this.deps.cli.search(query, clampResultLimit(rawLimit));
+    return recordError ? this.recordFailure(result) : result;
   }
 
-  async projectHistory(projectId: string): Promise<Result<string, AtlasError>> {
-    if (!(await this.isSearchEnabled())) return err(disabled('Atlas search is turned off.'));
+  async projectHistory(
+    projectId: string,
+    options?: { requireSearchEnabled?: boolean; recordError?: boolean; count?: number }
+  ): Promise<Result<string, AtlasError>> {
+    const requireSearchEnabled = options?.requireSearchEnabled ?? true;
+    const recordError = options?.recordError ?? true;
+    if (requireSearchEnabled && !(await this.isSearchEnabled())) {
+      return err(disabled('Atlas search is turned off.'));
+    }
     const name = await this.deps.projectName(projectId);
     if (!name) return err({ code: 'not-found', message: 'Unknown project.' });
-    return this.recordFailure(await this.deps.cli.history(name));
+    const count = clampHistoryCount(options?.count, 10);
+    const result = await this.deps.cli.history(name, count);
+    return recordError ? this.recordFailure(result) : result;
+  }
+
+  async projectHistoryByName(
+    rawProjectName: unknown,
+    rawCount?: unknown,
+    options?: { requireSearchEnabled?: boolean; recordError?: boolean }
+  ): Promise<Result<string, AtlasError>> {
+    const requireSearchEnabled = options?.requireSearchEnabled ?? true;
+    const recordError = options?.recordError ?? true;
+    if (requireSearchEnabled && !(await this.isSearchEnabled())) {
+      return err(disabled('Atlas search is turned off.'));
+    }
+    const name = normalizeAtlasQuery(rawProjectName);
+    if (!name) return err(invalid('Enter a single-line project name (max 200 characters).'));
+    const count = clampHistoryCount(rawCount, 8);
+    const result = await this.deps.cli.history(name, count);
+    return recordError ? this.recordFailure(result) : result;
+  }
+
+  async readContext(options?: { maxChars?: number }): Promise<Result<string, AtlasError>> {
+    return this.deps.cli.context(options?.maxChars);
+  }
+
+  async listOpenItems(): Promise<Result<string, AtlasError>> {
+    return this.deps.cli.openItems();
+  }
+
+  async recentSummary(rawDays?: unknown): Promise<Result<string, AtlasError>> {
+    const parsed =
+      typeof rawDays === 'number' && Number.isFinite(rawDays) ? Math.floor(rawDays) : 7;
+    const days = Math.min(30, Math.max(1, parsed));
+    return this.deps.cli.summary(days);
   }
 
   async conversationState(conversationId: string) {
@@ -242,6 +292,13 @@ function disabled(message: string): AtlasError {
 
 function invalid(message: string): AtlasError {
   return { code: 'invalid-input', message };
+}
+
+function clampHistoryCount(rawCount: unknown, fallback: number): number {
+  const value =
+    typeof rawCount === 'number' && Number.isFinite(rawCount) ? Math.floor(rawCount) : NaN;
+  if (Number.isNaN(value)) return fallback;
+  return Math.min(20, Math.max(1, value));
 }
 
 function isQuietSkip(error: AtlasError): boolean {

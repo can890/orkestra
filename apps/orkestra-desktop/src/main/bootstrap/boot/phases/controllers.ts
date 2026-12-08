@@ -48,8 +48,34 @@ export async function bootControllers(
         return [domain, controller] as const;
       })
     );
+    const controllers = Object.fromEntries(entries);
+    const conversationsController = controllers.conversations;
+    if (conversationsController) {
+      const assertRpcSuccess = (result: unknown, stepName: string) => {
+        if (
+          result &&
+          typeof result === 'object' &&
+          'success' in result &&
+          (result as { success?: unknown }).success === false
+        ) {
+          const detail =
+            'error' in result ? JSON.stringify((result as { error?: unknown }).error) : stepName;
+          throw new Error(`ACP oturumu başlatılamadı (${stepName}): ${detail}`);
+        }
+      };
+      services.heySovra.setDispatchedConversationStarter(async (conversationId) => {
+        const attachResult = await conversationsController.call('acp.attach', { conversationId });
+        assertRpcSuccess(attachResult, 'attach');
+        // attach askıda kayıt oluşturur; loadHistory oturumu gerçekten uyandırıp ilk isteği çalıştırır.
+        const loadResult = await conversationsController.call('acp.loadHistory', {
+          conversationId,
+          limit: 1,
+        });
+        assertRpcSuccess(loadResult, 'loadHistory');
+      });
+    }
     return {
-      controllers: Object.fromEntries(entries),
+      controllers,
       remoteAccess: options.remoteAccess,
       outsideAgents: options.outsideAgents,
       scope,

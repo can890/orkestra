@@ -549,16 +549,28 @@ const heySovraProcessVoiceClipRemoteInput = z
   })
   .strict();
 
-/** Uzak (mobil) oturum Hey Sovra ayarlarında yalnızca mobil sesli okuma ve biten görev anonsu tercihlerini değiştirebilir. */
+/** Uzak (mobil) oturum Hey Sovra ayarlarında mobil sesli okuma, biten görev anonsu, Atlas ve görev ajan ayarlarını değiştirebilir. */
 const heySovraSetSettingsRemoteInput = z
   .object({
     autoSpeakReplies: z.boolean().optional(),
     announceTaskCompletions: z.boolean().optional(),
+    atlasAccessEnabled: z.boolean().optional(),
+    dispatchProvider: z.string().min(1).max(64).nullable().optional(),
+    dispatchModel: z.string().min(1).max(128).nullable().optional(),
+    dispatchEffort: z.string().min(1).max(32).nullable().optional(),
+    dispatchPermissionMode: z.enum(['default', 'acceptEdits', 'plan', 'auto', 'bypass']).nullable().optional(),
     channel: z.literal('mobile').optional(),
   })
   .strict()
   .refine(
-    (input) => input.autoSpeakReplies !== undefined || input.announceTaskCompletions !== undefined
+    (input) =>
+      input.autoSpeakReplies !== undefined ||
+      input.announceTaskCompletions !== undefined ||
+      input.atlasAccessEnabled !== undefined ||
+      input.dispatchProvider !== undefined ||
+      input.dispatchModel !== undefined ||
+      input.dispatchEffort !== undefined ||
+      input.dispatchPermissionMode !== undefined
   );
 function guardWith(schema: z.ZodType): Guard {
   return (input) => {

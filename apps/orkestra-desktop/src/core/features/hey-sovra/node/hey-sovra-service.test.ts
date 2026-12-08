@@ -21,6 +21,7 @@ import {
   type HeySovraVoicePort,
 } from './hey-sovra-service';
 import type {
+  HydrogenAtlasPort,
   HydrogenRouteDecision,
   HydrogenTaskCompletionSummaryInput,
   HydrogenTrackedTaskContext,
@@ -64,6 +65,11 @@ function createMemoryStore(options?: {
       autoSpeakReplies: true,
       announceTaskCompletions: true,
       taskAnnouncementScope: 'hey-sovra',
+      atlasAccessEnabled: true,
+      dispatchProvider: null,
+      dispatchModel: null,
+      dispatchEffort: null,
+      dispatchPermissionMode: null,
       modelId: 'gemini-4-hydrogen-low',
       lastWakeAt: null,
       lastWakeDesktopAt: null,
@@ -124,7 +130,17 @@ function createFixture(overrides?: {
     userText: string;
     history: readonly Pick<HeySovraMessage, 'role' | 'text'>[];
     recentTasks?: readonly HydrogenTrackedTaskContext[];
+    atlasContext?: string | null;
+    atlas?: Pick<HydrogenAtlasPort, 'lookup'>;
   }) => Promise<HydrogenRouteDecision>;
+  atlas?: HydrogenAtlasPort;
+  listDispatchAgents?: () => Array<{
+    id: string;
+    name: string;
+    models: Array<{ id: string; name: string }>;
+    efforts: Array<{ id: string; name: string }>;
+  }>;
+  startDispatchedConversation?: (conversationId: string) => Promise<void>;
   summarizeImpl?: (input: HydrogenTaskCompletionSummaryInput) => Promise<string>;
   readConversationLatestReply?: (conversationId: string) => Promise<string | null>;
   resolveConversationMeta?: (conversationId: string) => Promise<HeySovraConversationMeta | null>;
@@ -258,6 +274,11 @@ function createFixture(overrides?: {
     voice,
     taskService: { createTask },
     listProjects: async () => PROJECTS,
+    ...(overrides?.atlas ? { atlas: overrides.atlas } : {}),
+    ...(overrides?.listDispatchAgents ? { listDispatchAgents: overrides.listDispatchAgents } : {}),
+    ...(overrides?.startDispatchedConversation
+      ? { startDispatchedConversation: overrides.startDispatchedConversation }
+      : {}),
     resolveDefaultProvider: async () => 'antigravity',
     readConversationLatestReply: overrides?.readConversationLatestReply,
     resolveConversationMeta: overrides?.resolveConversationMeta,
@@ -513,7 +534,7 @@ describe('HeySovraService', () => {
     expect(f1.route).not.toHaveBeenCalled();
     expect(f1.showMainWindow).not.toHaveBeenCalled();
     expect(f1.startSession).toHaveBeenCalledWith({
-      hotwords: ['Hey Sovra', 'Sovra', 'cansellerai'],
+      hotwords: ['Hey Sovra', 'Sovra', 'Atlas', 'cansellerai'],
     });
     f1.unsub();
     f1.service.dispose();
@@ -1387,6 +1408,147 @@ describe('HeySovraService', () => {
       'audio/wav'
     );
     expect(f.daemon.setSuppressUntil).toHaveBeenCalledTimes(1);
+
+    f.unsub();
+    f.service.dispose();
+  });
+
+  it('passes Atlas context to router when atlasAccessEnabled is true and skips Atlas when disabled', async () => {
+    const atlas: HydrogenAtlasPort = {
+      getContextSnapshot: vi.fn(async () => '## Odak\n- Orkestra aktif'),
+      lookup: vi.fn(async () => ({ ok: true, source: 'atlas ara', content: 'bulundu' })),
+      invalidateCache: vi.fn(),
+    };
+    const f = createFixture({ atlas });
+
+    await f.service.sendMessage({ text: 'Odakta ne var?', source: 'desktop', includeAudio: false });
+    expect(atlas.getContextSnapshot).toHaveBeenCalledTimes(1);
+    expect(f.route.mock.calls[0]?.[0]).toMatchObject({
+      atlasContext: '## Odak\n- Orkestra aktif',
+      atlas,
+    });
+
+    await f.service.setSettings({ atlasAccessEnabled: false });
+    expect(atlas.invalidateCache).toHaveBeenCalledTimes(1);
+
+    await f.service.sendMessage({ text: 'Selam', source: 'desktop', includeAudio: false });
+    expect(atlas.getContextSnapshot).toHaveBeenCalledTimes(1);
+    expect(f.route.mock.calls[1]?.[0]?.atlasContext).toBeUndefined();
+    expect(f.route.mock.calls[1]?.[0]?.atlas).toBeUndefined();
+
+    f.unsub();
+    f.service.dispose();
+  });
+
+  it('immediately kicks off autonomous conversation execution and applies selected provider, model, effort, and permissionMode', async () => {
+    const startDispatchedConversation = vi.fn(async () => {});
+    const f = createFixture({
+      startDispatchedConversation,
+      listDispatchAgents: () => [
+        {
+          id: 'antigravity',
+          name: 'Antigravity',
+          models: [
+            { id: 'gemini-4-neon-high', name: 'Gemini 4 Neon (Yüksek)' },
+            { id: 'gemini-4-neon-medium', name: 'Gemini 4 Neon (Orta)' },
+          ],
+          efforts: [
+            { id: 'low', name: 'Düşük' },
+            { id: 'medium', name: 'Orta' },
+            { id: 'high', name: 'Yüksek' },
+          ],
+        },
+        {
+          id: 'claude',
+          name: 'Claude Code',
+          models: [{ id: 'claude-sonnet-5-5', name: 'Claude Sonnet 5.5' }],
+          efforts: [{ id: 'high', name: 'Yüksek' }],
+        },
+      ],
+      decision: {
+        intent: 'dispatch_project_task',
+        reply: 'Hemen başlattım.',
+        projectId: 'proj-can',
+        projectName: 'cansellerai',
+        taskTitle: 'Neon ile test',
+        agentPrompt: 'Testleri çalıştır.',
+      },
+    });
+
+    const configured = await f.service.setSettings({
+      dispatchProvider: 'antigravity',
+      dispatchModel: 'gemini-4-neon-high',
+      dispatchEffort: 'medium',
+      dispatchPermissionMode: 'bypass',
+    });
+    expect(configured.dispatchProvider).toBe('antigravity');
+    expect(configured.dispatchModel).toBe('gemini-4-neon-high');
+    expect(configured.dispatchEffort).toBe('medium');
+    expect(configured.dispatchPermissionMode).toBe('bypass');
+    expect(configured.dispatchAgents).toHaveLength(2);
+
+    const dispatched = await f.service.sendMessage({
+      text: 'Can Seller AI testlerini çalıştır',
+      source: 'desktop',
+      includeAudio: false,
+    });
+
+    expect(f.createTask).toHaveBeenCalledTimes(1);
+    const createParams = vi.mocked(f.createTask).mock.calls[0]![0];
+    expect(createParams.taskConfig.initialConversation).toMatchObject({
+      provider: 'antigravity',
+      model: 'gemini-4-neon-medium',
+      effort: 'medium',
+      modeId: 'auto',
+      autoApprove: true,
+    });
+    expect(dispatched.message.dispatchedTask).toMatchObject({
+      provider: 'antigravity',
+      model: 'gemini-4-neon-medium',
+      effort: 'medium',
+      permissionMode: 'bypass',
+    });
+    expect(startDispatchedConversation).toHaveBeenCalledTimes(1);
+    expect(startDispatchedConversation).toHaveBeenCalledWith(
+      dispatched.message.dispatchedTask!.conversationId
+    );
+
+    // Sağlayıcı değiştirilince eski sağlayıcıya ait model otomatik sıfırlanır.
+    const switched = await f.service.setSettings({ dispatchProvider: 'claude' });
+    expect(switched.dispatchProvider).toBe('claude');
+    expect(switched.dispatchModel).toBeNull();
+
+    f.unsub();
+    f.service.dispose();
+  });
+
+  it('marks tracked task as error when autonomous kickoff rejects without failing sendMessage', async () => {
+    const starter = vi.fn(async () => {
+      throw new Error('ACP ağ hatası');
+    });
+    const f = createFixture({
+      decision: {
+        intent: 'dispatch_project_task',
+        reply: 'Başlattım.',
+        projectId: 'proj-can',
+        projectName: 'cansellerai',
+        taskTitle: 'Hata testi',
+        agentPrompt: 'Kontrol et.',
+      },
+    });
+    f.service.setDispatchedConversationStarter(starter);
+
+    const res = await f.service.sendMessage({
+      text: 'Can Seller AI kontrol et',
+      source: 'desktop',
+      includeAudio: false,
+    });
+    expect(res.message.intent).toBe('dispatch_project_task');
+    expect(starter).toHaveBeenCalledTimes(1);
+
+    await new Promise((r) => setTimeout(r, 15));
+    expect(f.store.savedTrackedTasks[0]?.status).toBe('error');
+    expect(f.store.savedTrackedTasks[0]?.lastAssistantText).toContain('ACP ağ hatası');
 
     f.unsub();
     f.service.dispose();

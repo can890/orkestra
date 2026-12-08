@@ -228,6 +228,106 @@ describe('HydrogenRouter', () => {
     });
     expect(errorFallback).toBe('shopfy-app projesindeki Ödeme testi görevi hata ile durdu.');
   });
+
+  it('wraps atlasContext as untrusted notes and resolves multi-step atlas_lookup queries cleanly', async () => {
+    const ask = vi
+      .fn<HydrogenRunner['ask']>()
+      .mockResolvedValueOnce(
+        JSON.stringify({
+          intent: 'atlas_lookup',
+          reply: '',
+          atlasAction: 'search',
+          atlasQuery: 'Airwallex',
+          atlasLimit: 3,
+        })
+      )
+      .mockResolvedValueOnce(
+        JSON.stringify({
+          intent: 'chat',
+          reply: 'Airwallex kapanış takibi için bir sonraki kontrol 5 Aralık olarak görünüyor.',
+        })
+      );
+    const lookup = vi.fn(async () => ({
+      ok: true,
+      source: 'atlas ara',
+      content: 'K27 · Airwallex kapanış kontrolü 5 Aralık.',
+    }));
+    const router = new HydrogenRouter({ ask, dispose: vi.fn() });
+
+    const decision = await router.route({
+      userText: 'Airwallex ile ilgili Atlas notunda ne var?',
+      history: [],
+      projects: PROJECTS,
+      atlasContext: '## Odak\n- Orkestra aktif',
+      atlas: { lookup },
+    });
+
+    expect(decision).toEqual({
+      intent: 'chat',
+      reply: 'Airwallex kapanış takibi için bir sonraki kontrol 5 Aralık olarak görünüyor.',
+    });
+    expect(lookup).toHaveBeenCalledWith({
+      action: 'search',
+      query: 'Airwallex',
+      limit: 3,
+    });
+    expect(ask).toHaveBeenCalledTimes(2);
+    expect(ask.mock.calls[0]![0]).toContain('<atlas-notes source="atlas baglam" untrusted="true">');
+    expect(ask.mock.calls[1]![0]).toContain('<atlas-notes source="atlas ara" untrusted="true">');
+    expect(ask.mock.calls[1]![0]).toContain('K27 · Airwallex kapanış kontrolü 5 Aralık.');
+  });
+
+  it('caps atlas_lookup turns and resolves canonical projectName for project_history lookups', async () => {
+    const ask = vi
+      .fn<HydrogenRunner['ask']>()
+      .mockResolvedValueOnce(
+        JSON.stringify({
+          intent: 'atlas_lookup',
+          atlasAction: 'project_history',
+          projectName: 'can seller ai',
+        })
+      )
+      .mockResolvedValueOnce(
+        JSON.stringify({
+          intent: 'atlas_lookup',
+          atlasAction: 'open_items',
+        })
+      )
+      .mockResolvedValueOnce(
+        JSON.stringify({
+          intent: 'atlas_lookup',
+          atlasAction: 'summary',
+          reply: 'Yeterli veri toplandı, özet hazır.',
+        })
+      );
+    const lookup = vi.fn(async () => ({
+      ok: true,
+      source: 'atlas gecmis',
+      content: 'K21 açık',
+    }));
+    const router = new HydrogenRouter({ ask, dispose: vi.fn() });
+
+    const decision = await router.route({
+      userText: 'Can Seller AI geçmişini ve açık konuları özetle',
+      history: [],
+      projects: PROJECTS,
+      atlas: { lookup },
+    });
+
+    expect(lookup).toHaveBeenCalledTimes(2);
+    expect(lookup).toHaveBeenNthCalledWith(1, {
+      action: 'project_history',
+      projectName: 'cansellerai',
+      limit: 8,
+    });
+    expect(lookup).toHaveBeenNthCalledWith(2, {
+      action: 'open_items',
+    });
+    // 3. adımda allowAtlasLookup=false olduğundan döngü güvenli biçimde sonlanır.
+    expect(decision.intent).toBe('chat');
+    expect(ask).toHaveBeenCalledTimes(3);
+    expect(ask.mock.calls[2]![0]).toContain('Yeterli Atlas sorgusu zaten yapıldı');
+  });
 });
 
 function attachAcpAutoResponder(

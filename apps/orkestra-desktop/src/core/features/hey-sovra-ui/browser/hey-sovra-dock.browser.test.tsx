@@ -117,6 +117,17 @@ const setSettingsSpy = vi.fn(async (patch: HeySovraSetSettingsInput) => {
     autoSpeakReplies: patch.autoSpeakReplies ?? currentState.autoSpeakReplies,
     announceTaskCompletions: patch.announceTaskCompletions ?? currentState.announceTaskCompletions,
     taskAnnouncementScope: patch.taskAnnouncementScope ?? currentState.taskAnnouncementScope,
+    atlasAccessEnabled: patch.atlasAccessEnabled ?? currentState.atlasAccessEnabled,
+    dispatchProvider:
+      patch.dispatchProvider !== undefined ? patch.dispatchProvider : currentState.dispatchProvider,
+    dispatchModel:
+      patch.dispatchModel !== undefined ? patch.dispatchModel : currentState.dispatchModel,
+    dispatchEffort:
+      patch.dispatchEffort !== undefined ? patch.dispatchEffort : currentState.dispatchEffort,
+    dispatchPermissionMode:
+      patch.dispatchPermissionMode !== undefined
+        ? patch.dispatchPermissionMode
+        : currentState.dispatchPermissionMode,
     backgroundDaemonInstalled:
       patch.installBackgroundDaemon ?? currentState.backgroundDaemonInstalled,
     backgroundDaemonRunning: patch.installBackgroundDaemon ?? currentState.backgroundDaemonRunning,
@@ -1079,5 +1090,68 @@ describe('HeySovraDock — yüzen mini küre ve kompakt sohbet paneli', () => {
       expect(fakeAudio.play).toHaveBeenCalledTimes(1);
     });
     expect(screen.container.querySelector('[data-testid="hey-sovra-panel"]')).toBeNull();
+  });
+
+  it('Görev Ajanı & Atlas çekmecesinden Atlas erişimi, ajan, model, efor ve izin modu setSettings ile güncellenir', async () => {
+    currentState = {
+      ...DEFAULT_HEY_SOVRA_STATE,
+      dispatchAgents: [
+        {
+          id: 'antigravity',
+          name: 'Antigravity',
+          models: [
+            { id: 'gemini-4-neon-high', name: 'Gemini 4 Neon (Yüksek)' },
+            { id: 'gemini-pro-orchestrator-neon', name: 'Orchestrator (Neon)' },
+          ],
+          efforts: [
+            { id: 'low', name: 'Düşük' },
+            { id: 'high', name: 'Yüksek' },
+          ],
+        },
+      ],
+    };
+
+    const screen = await render(<HeySovraDock defaultOpen />);
+    await screen.getByTestId('hey-sovra-dispatch-config-toggle').click();
+
+    await vi.waitFor(() => {
+      expect(screen.container.querySelector('[data-testid="hey-sovra-dispatch-config-drawer"]')).not.toBeNull();
+    });
+
+    await screen.getByTestId('hey-sovra-atlas-toggle').click();
+    await vi.waitFor(() => {
+      expect(setSettingsSpy).toHaveBeenCalledWith({
+        atlasAccessEnabled: false,
+        channel: 'desktop',
+      });
+    });
+
+    const providerSelect = screen.container.querySelector(
+      '[data-testid="hey-sovra-dispatch-provider-select"]'
+    ) as HTMLSelectElement;
+    providerSelect.value = 'antigravity';
+    providerSelect.dispatchEvent(new Event('change', { bubbles: true }));
+
+    await vi.waitFor(() => {
+      expect(setSettingsSpy).toHaveBeenCalledWith({
+        dispatchProvider: 'antigravity',
+        dispatchModel: null,
+        dispatchEffort: null,
+        channel: 'desktop',
+      });
+    });
+
+    const modelSelect = screen.container.querySelector(
+      '[data-testid="hey-sovra-dispatch-model-select"]'
+    ) as HTMLSelectElement;
+    modelSelect.value = 'gemini-4-neon-high';
+    modelSelect.dispatchEvent(new Event('change', { bubbles: true }));
+
+    await vi.waitFor(() => {
+      expect(setSettingsSpy).toHaveBeenCalledWith({
+        dispatchModel: 'gemini-4-neon-high',
+        channel: 'desktop',
+      });
+    });
   });
 });

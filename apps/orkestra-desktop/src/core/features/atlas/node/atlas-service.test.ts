@@ -285,4 +285,38 @@ describe('AtlasService with a fake atlas CLI', () => {
     expect(await tools.conversationMcpServers(context)).toEqual([]);
     tools.dispose();
   });
+
+  it('supports read-only context, open items, summary, and search/history bypass for Hey Sovra even when searchEnabled is false', async () => {
+    settings = { ...settings, searchEnabled: false };
+
+    const ctx = await service.readContext();
+    expect(ctx.success).toBe(true);
+    if (ctx.success) expect(ctx.data).toContain('Atlas bağlamı');
+
+    const items = await service.listOpenItems();
+    expect(items.success).toBe(true);
+    if (items.success) expect(items.data).toContain('K21');
+
+    const summary = await service.recentSummary(5);
+    expect(summary.success).toBe(true);
+    if (summary.success) expect(summary.data).toContain('5 günlük özeti');
+
+    const history = await service.projectHistoryByName('Orkestra', 4, {
+      requireSearchEnabled: false,
+      recordError: false,
+    });
+    expect(history.success).toBe(true);
+    if (history.success) expect(history.data).toContain('Geçmiş: Orkestra');
+
+    const directSearch = await service.search('orkestra', 3, {
+      requireSearchEnabled: false,
+      recordError: false,
+    });
+    expect(directSearch.success).toBe(true);
+
+    // Varsayılan çağrılar searchEnabled: false iken hâlâ kapalı kalır.
+    const gated = await service.search('orkestra');
+    expect(gated.success).toBe(false);
+    if (!gated.success) expect(gated.error.code).toBe('disabled');
+  });
 });

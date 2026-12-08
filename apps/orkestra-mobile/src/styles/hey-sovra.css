@@ -460,6 +460,88 @@
   color: #1d4ed8;
 }
 
+/* ── Görev Ajanı, Model, Efor & Atlas Kartı ──────────────────────────────── */
+
+.hey-sovra-config-card {
+  display: flex;
+  flex-direction: column;
+  background: var(--sv-surface-2, #1d1f23);
+  border-bottom: 1px solid var(--sv-line, rgba(255, 255, 255, 0.07));
+  flex-shrink: 0;
+}
+
+.hey-sovra-config-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 14px;
+  border: none;
+  background: transparent;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+  width: 100%;
+}
+
+.hey-sovra-config-summary .hey-sovra-wake-label {
+  font-size: 12.5px;
+}
+
+.hey-sovra-config-chevron {
+  flex-shrink: 0;
+  font-size: 11.5px;
+  font-weight: 600;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--sv-line-strong, rgba(255, 255, 255, 0.14));
+  background: var(--sv-surface-3, #26292e);
+  color: var(--sv-text-2, #c8ccd2);
+}
+
+.hey-sovra-config-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 6px 14px 11px;
+  border-top: 1px solid var(--sv-line, rgba(255, 255, 255, 0.06));
+}
+
+.hey-sovra-config-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.hey-sovra-config-field-label {
+  font-size: 12px;
+  font-weight: 550;
+  color: var(--sv-text-2, #c8ccd2);
+  flex-shrink: 0;
+}
+
+.hey-sovra-config-select {
+  flex: 1 1 auto;
+  max-width: 210px;
+  min-width: 0;
+  height: 32px;
+  padding: 0 10px;
+  border-radius: 10px;
+  border: 1px solid var(--sv-line-strong, rgba(255, 255, 255, 0.14));
+  background: var(--sv-surface-3, #26292e);
+  color: var(--sv-text, #f2f3f5);
+  font-size: 12px;
+  outline: none;
+}
+
+[data-theme='light'] .hey-sovra-config-chevron,
+[data-theme='light'] .hey-sovra-config-select {
+  background: #f1f5f9;
+  border-color: rgba(15, 23, 42, 0.14);
+  color: #0f172a;
+}
+
 /* ── Son 24 Saatlik Geçmiş Görünümü ───────────────────────────────────────── */
 
 .hey-sovra-history {

@@ -19,6 +19,7 @@ import {
   type HeySovraDispatchedTask,
   type HeySovraDockPosition,
   type HeySovraMessage,
+  type HeySovraSetSettingsInput,
   type HeySovraState,
 } from './types';
 
@@ -89,6 +90,22 @@ function mergeIncomingState(prev: HeySovraState, next: HeySovraState): HeySovraS
       next.taskAnnouncementScope ??
       prev.taskAnnouncementScope ??
       DEFAULT_HEY_SOVRA_STATE.taskAnnouncementScope,
+    atlasAccessEnabled:
+      next.atlasAccessEnabled ??
+      prev.atlasAccessEnabled ??
+      DEFAULT_HEY_SOVRA_STATE.atlasAccessEnabled,
+    dispatchProvider:
+      next.dispatchProvider !== undefined ? next.dispatchProvider : prev.dispatchProvider,
+    dispatchModel: next.dispatchModel !== undefined ? next.dispatchModel : prev.dispatchModel,
+    dispatchEffort: next.dispatchEffort !== undefined ? next.dispatchEffort : prev.dispatchEffort,
+    dispatchPermissionMode:
+      next.dispatchPermissionMode !== undefined
+        ? next.dispatchPermissionMode
+        : prev.dispatchPermissionMode,
+    dispatchAgents:
+      Array.isArray(next.dispatchAgents) && next.dispatchAgents.length > 0
+        ? next.dispatchAgents
+        : prev.dispatchAgents,
   };
   if (prev.messages.length === 0 || normalizedNext.messages.length === 0) {
     return normalizedNext;
@@ -391,6 +408,24 @@ export function HeySovraDock({
                       stateRef.current.announceTaskCompletions,
                     taskAnnouncementScope:
                       event.state.taskAnnouncementScope ?? stateRef.current.taskAnnouncementScope,
+                    atlasAccessEnabled:
+                      event.state.atlasAccessEnabled ?? stateRef.current.atlasAccessEnabled,
+                    dispatchProvider:
+                      event.state.dispatchProvider !== undefined
+                        ? event.state.dispatchProvider
+                        : stateRef.current.dispatchProvider,
+                    dispatchModel:
+                      event.state.dispatchModel !== undefined
+                        ? event.state.dispatchModel
+                        : stateRef.current.dispatchModel,
+                    dispatchEffort:
+                      event.state.dispatchEffort !== undefined
+                        ? event.state.dispatchEffort
+                        : stateRef.current.dispatchEffort,
+                    dispatchPermissionMode:
+                      event.state.dispatchPermissionMode !== undefined
+                        ? event.state.dispatchPermissionMode
+                        : stateRef.current.dispatchPermissionMode,
                   };
                 }
                 playReplyAudio(resolvedMessageId, audioBase64, audioMimeType, isAnnouncement);
@@ -562,6 +597,47 @@ export function HeySovraDock({
     }
   }, []);
 
+  const handleUpdateSettings = useCallback(
+    async (patch: Omit<HeySovraSetSettingsInput, 'channel'>) => {
+      setLocalError(null);
+      setState((prev) => {
+        const nextProvider =
+          patch.dispatchProvider !== undefined ? patch.dispatchProvider : prev.dispatchProvider;
+        const providerChanged =
+          patch.dispatchProvider !== undefined && patch.dispatchProvider !== prev.dispatchProvider;
+        const nextModel =
+          patch.dispatchModel !== undefined
+            ? patch.dispatchModel
+            : providerChanged
+              ? null
+              : prev.dispatchModel;
+        return {
+          ...prev,
+          ...(patch.atlasAccessEnabled !== undefined
+            ? { atlasAccessEnabled: patch.atlasAccessEnabled }
+            : {}),
+          dispatchProvider: nextProvider,
+          dispatchModel: nextModel,
+          ...(patch.dispatchEffort !== undefined ? { dispatchEffort: patch.dispatchEffort } : {}),
+          ...(patch.dispatchPermissionMode !== undefined
+            ? { dispatchPermissionMode: patch.dispatchPermissionMode }
+            : {}),
+        };
+      });
+      try {
+        const client = await getHeySovraClient();
+        const updated = await client.setSettings({
+          ...patch,
+          channel: DESKTOP_CHANNEL,
+        });
+        setState((prev) => mergeIncomingState(prev, updated));
+      } catch (error) {
+        setLocalError(error instanceof Error ? error.message : 'Görev veya Atlas ayarı güncellenemedi.');
+      }
+    },
+    []
+  );
+
   const handleClearHistory = useCallback(async () => {
     setLocalError(null);
     playerRef.current?.stop();
@@ -657,6 +733,9 @@ export function HeySovraDock({
           }}
           onToggleAnnounceCompletions={(next) => {
             void handleToggleAnnounceCompletions(next);
+          }}
+          onUpdateSettings={(patch) => {
+            void handleUpdateSettings(patch);
           }}
           onClearHistory={() => {
             void handleClearHistory();

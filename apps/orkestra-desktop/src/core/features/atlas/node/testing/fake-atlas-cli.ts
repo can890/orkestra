@@ -39,6 +39,9 @@ CODE=$(cat "$DIR/exit-code")
 if [ "$CODE" != "0" ]; then echo "simulated failure" >&2; exit "$CODE"; fi
 case "$1" in
   --help) echo "usage: atlas";;
+  baglam) printf '# Atlas bağlamı (test)\\n## Odak\\n- **Orkestra**: masaüstü uygulaması\\n## Açık konular\\n- K21 · Prime kargo yaması\\n## Kartsız kapanan oturumlar\\n- 23:52 kartsız oturum: /Users/selim/secret.jsonl\\n';;
+  konu) printf 'K21 · 2026-11-16 · CanSellerAI Prime kargo\\nK27 · 2026-12-03 · ABD LLC Fesih\\n';;
+  ozet) printf '# Atlas %s günlük özeti\\n- Toplam kart: 12\\n' "$3";;
   ara) cat "$DIR/ara.txt";;
   gecmis) printf 'Geçmiş: %s\\n- açık iş: kart testi\\n' "$5";;
   kart) echo "kart yazıldı";;

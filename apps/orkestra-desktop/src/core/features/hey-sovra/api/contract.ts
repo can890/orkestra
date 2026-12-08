@@ -20,6 +20,29 @@ export type HeySovraChannel = z.infer<typeof heySovraChannelSchema>;
 export const heySovraTaskAnnouncementScopeSchema = z.enum(['hey-sovra', 'all']);
 export type HeySovraTaskAnnouncementScope = z.infer<typeof heySovraTaskAnnouncementScopeSchema>;
 
+export const heySovraDispatchPermissionModeSchema = z.enum([
+  'default',
+  'acceptEdits',
+  'plan',
+  'auto',
+  'bypass',
+]);
+export type HeySovraDispatchPermissionMode = z.infer<typeof heySovraDispatchPermissionModeSchema>;
+
+export const heySovraDispatchOptionSchema = z.object({
+  id: z.string(),
+  name: z.string(),
+});
+export type HeySovraDispatchOption = z.infer<typeof heySovraDispatchOptionSchema>;
+
+export const heySovraDispatchAgentOptionSchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  models: z.array(heySovraDispatchOptionSchema),
+  efforts: z.array(heySovraDispatchOptionSchema),
+});
+export type HeySovraDispatchAgentOption = z.infer<typeof heySovraDispatchAgentOptionSchema>;
+
 export const heySovraSourceSchema = z.enum(['desktop', 'mobile', 'wake-mac', 'wake-mobile']);
 export type HeySovraSource = z.infer<typeof heySovraSourceSchema>;
 
@@ -61,6 +84,9 @@ export const heySovraDispatchedTaskSchema = z.object({
   taskTitle: z.string(),
   agentPrompt: z.string(),
   provider: z.string(),
+  model: z.string().optional(),
+  effort: z.string().optional(),
+  permissionMode: heySovraDispatchPermissionModeSchema.optional(),
 });
 export type HeySovraDispatchedTask = z.infer<typeof heySovraDispatchedTaskSchema>;
 
@@ -103,6 +129,12 @@ export const heySovraStateSchema = z.object({
   autoSpeakReplies: z.boolean(),
   announceTaskCompletions: z.boolean(),
   taskAnnouncementScope: heySovraTaskAnnouncementScopeSchema,
+  atlasAccessEnabled: z.boolean(),
+  dispatchProvider: z.string().nullable(),
+  dispatchModel: z.string().nullable(),
+  dispatchEffort: z.string().nullable(),
+  dispatchPermissionMode: heySovraDispatchPermissionModeSchema.nullable(),
+  dispatchAgents: z.array(heySovraDispatchAgentOptionSchema),
   hotkey: z.string(),
 });
 export type HeySovraState = z.infer<typeof heySovraStateSchema>;
@@ -178,6 +210,11 @@ export const heySovraSetSettingsInputSchema = z.object({
   autoSpeakReplies: z.boolean().optional(),
   announceTaskCompletions: z.boolean().optional(),
   taskAnnouncementScope: heySovraTaskAnnouncementScopeSchema.optional(),
+  atlasAccessEnabled: z.boolean().optional(),
+  dispatchProvider: z.string().min(1).max(64).nullable().optional(),
+  dispatchModel: z.string().min(1).max(128).nullable().optional(),
+  dispatchEffort: z.string().min(1).max(32).nullable().optional(),
+  dispatchPermissionMode: heySovraDispatchPermissionModeSchema.nullable().optional(),
   installBackgroundDaemon: z.boolean().optional(),
   modelId: z.string().min(1).max(128).optional(),
 });

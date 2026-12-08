@@ -2,12 +2,14 @@ import {
   ArrowLeft,
   ArrowRight,
   ArrowUp,
+  ChevronDown,
   FolderGit2,
   History,
   Megaphone,
   Mic,
   Radio,
   RotateCw,
+  SlidersHorizontal,
   Square,
   Trash2,
   Volume2,
@@ -25,12 +27,22 @@ import {
   type ViewportSize,
 } from './hey-sovra-orb';
 import type {
+  HeySovraDispatchPermissionMode,
   HeySovraDispatchedTask,
   HeySovraDockPosition,
   HeySovraMessage,
+  HeySovraSetSettingsInput,
   HeySovraState,
 } from './types';
 import './hey-sovra.css';
+
+const DISPATCH_PERMISSION_LABELS: Record<HeySovraDispatchPermissionMode, string> = {
+  default: 'Manuel onay',
+  acceptEdits: 'Düzenlemeleri onayla',
+  plan: 'Plan',
+  auto: 'Otomatik',
+  bypass: 'İzinleri atla',
+};
 
 const QUICK_CHIPS = [
   'Nasılsın, ne yapıyorsun?',
@@ -52,6 +64,7 @@ export type HeySovraPanelProps = {
   onToggleAutoSpeak: (next: boolean) => void;
   onToggleBackgroundWake: (next: boolean) => void;
   onToggleAnnounceCompletions: (next: boolean) => void;
+  onUpdateSettings?: (patch: Omit<HeySovraSetSettingsInput, 'channel'>) => void;
   onNewConversation: () => void;
   onSelectConversation: (conversationId: string) => void;
   onClearHistory: () => void;
@@ -256,6 +269,7 @@ export function HeySovraPanel({
   onToggleAutoSpeak,
   onToggleBackgroundWake,
   onToggleAnnounceCompletions,
+  onUpdateSettings,
   onNewConversation,
   onSelectConversation,
   onClearHistory,
@@ -266,6 +280,7 @@ export function HeySovraPanel({
 }: HeySovraPanelProps) {
   const [draft, setDraft] = useState('');
   const [historyOpen, setHistoryOpen] = useState(false);
+  const [dispatchConfigOpen, setDispatchConfigOpen] = useState(false);
   const listRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
 
@@ -273,6 +288,21 @@ export function HeySovraPanel({
   const historyCount = conversations.length;
   const isBackgroundActive = state.wakeWordEnabled || state.backgroundDaemonRunning;
   const isAnnounceActive = state.announceTaskCompletions ?? true;
+  const isAtlasEnabled = state.atlasAccessEnabled ?? true;
+  const dispatchAgents = state.dispatchAgents ?? [];
+  const selectedAgent =
+    dispatchAgents.find((a) => a.id === state.dispatchProvider) ?? null;
+  const availableModels = selectedAgent?.models ?? [];
+  const availableEfforts = selectedAgent?.efforts ?? [];
+  const selectedModelName =
+    availableModels.find((m) => m.id === state.dispatchModel)?.name ?? state.dispatchModel;
+  const dispatchSummaryText = [
+    selectedAgent ? selectedAgent.name : 'Otomatik ajan',
+    selectedModelName || null,
+    isAtlasEnabled ? 'Atlas açık' : 'Atlas kapalı',
+  ]
+    .filter(Boolean)
+    .join(' · ');
   const isListening =
     isRecording ||
     state.listeningState === 'listening' ||
@@ -512,6 +542,173 @@ export function HeySovraPanel({
                 )}
               />
             </button>
+          </div>
+
+          <div className="px-2.5 py-1.5">
+            <button
+              type="button"
+              data-testid="hey-sovra-dispatch-config-toggle"
+              aria-expanded={dispatchConfigOpen}
+              onClick={() => setDispatchConfigOpen((prev) => !prev)}
+              className="flex w-full items-center justify-between gap-2 text-left"
+            >
+              <div className="flex min-w-0 items-center gap-2">
+                <SlidersHorizontal
+                  className={cn(
+                    'size-3.5 shrink-0',
+                    state.dispatchProvider || isAtlasEnabled
+                      ? 'text-sky-500 dark:text-sky-300'
+                      : 'text-muted-foreground'
+                  )}
+                />
+                <div className="min-w-0">
+                  <span className="block truncate text-[11.5px] font-medium text-foreground">
+                    Görev Ajanı &amp; Atlas
+                  </span>
+                  <p className="truncate text-[10px] text-muted-foreground">
+                    {dispatchSummaryText}
+                  </p>
+                </div>
+              </div>
+              <ChevronDown
+                className={cn(
+                  'size-3.5 shrink-0 text-muted-foreground transition-transform',
+                  dispatchConfigOpen && 'rotate-180'
+                )}
+              />
+            </button>
+
+            {dispatchConfigOpen && (
+              <div
+                data-testid="hey-sovra-dispatch-config-drawer"
+                className="mt-2 space-y-1.5 border-t border-border/50 pt-2"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] font-medium text-foreground">
+                    Atlas hafıza erişimi
+                  </span>
+                  <button
+                    type="button"
+                    role="switch"
+                    data-testid="hey-sovra-atlas-toggle"
+                    aria-label="Atlas hafıza erişimi"
+                    aria-checked={isAtlasEnabled}
+                    onClick={() => onUpdateSettings?.({ atlasAccessEnabled: !isAtlasEnabled })}
+                    className={cn(
+                      'relative inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-300/60',
+                      isAtlasEnabled
+                        ? 'border-sky-300/70 bg-sky-400/80 dark:bg-sky-400/65'
+                        : 'border-border bg-muted'
+                    )}
+                  >
+                    <span
+                      className={cn(
+                        'pointer-events-none block size-3.5 rounded-full bg-white shadow-xs transition-transform',
+                        isAtlasEnabled ? 'translate-x-[18px]' : 'translate-x-[2px]'
+                      )}
+                    />
+                  </button>
+                </div>
+
+                <label className="flex items-center justify-between gap-2">
+                  <span className="shrink-0 text-[11px] text-muted-foreground">Ajan</span>
+                  <select
+                    data-testid="hey-sovra-dispatch-provider-select"
+                    aria-label="Sesli görev ajanı"
+                    value={state.dispatchProvider ?? ''}
+                    onChange={(event) => {
+                      const nextProvider = event.target.value.trim() || null;
+                      onUpdateSettings?.({
+                        dispatchProvider: nextProvider,
+                        dispatchModel: null,
+                        dispatchEffort: null,
+                      });
+                    }}
+                    className="h-7 max-w-[200px] flex-1 rounded-lg border border-border/70 bg-background px-2 text-[11px] text-foreground outline-none focus:border-sky-400/60"
+                  >
+                    <option value="">Otomatik (son kullanılan)</option>
+                    {dispatchAgents.map((agent) => (
+                      <option key={agent.id} value={agent.id}>
+                        {agent.name}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+
+                {availableModels.length > 0 && (
+                  <label className="flex items-center justify-between gap-2">
+                    <span className="shrink-0 text-[11px] text-muted-foreground">Model</span>
+                    <select
+                      data-testid="hey-sovra-dispatch-model-select"
+                      aria-label="Sesli görev modeli"
+                      value={state.dispatchModel ?? ''}
+                      onChange={(event) => {
+                        onUpdateSettings?.({
+                          dispatchModel: event.target.value.trim() || null,
+                        });
+                      }}
+                      className="h-7 max-w-[200px] flex-1 rounded-lg border border-border/70 bg-background px-2 text-[11px] text-foreground outline-none focus:border-sky-400/60"
+                    >
+                      <option value="">Ajan varsayılanı</option>
+                      {availableModels.map((model) => (
+                        <option key={model.id} value={model.id}>
+                          {model.name}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                )}
+
+                {availableEfforts.length > 0 && (
+                  <label className="flex items-center justify-between gap-2">
+                    <span className="shrink-0 text-[11px] text-muted-foreground">Efor</span>
+                    <select
+                      data-testid="hey-sovra-dispatch-effort-select"
+                      aria-label="Sesli görev eforu"
+                      value={state.dispatchEffort ?? ''}
+                      onChange={(event) => {
+                        onUpdateSettings?.({
+                          dispatchEffort: event.target.value.trim() || null,
+                        });
+                      }}
+                      className="h-7 max-w-[200px] flex-1 rounded-lg border border-border/70 bg-background px-2 text-[11px] text-foreground outline-none focus:border-sky-400/60"
+                    >
+                      <option value="">Varsayılan</option>
+                      {availableEfforts.map((effort) => (
+                        <option key={effort.id} value={effort.id}>
+                          {effort.name}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                )}
+
+                <label className="flex items-center justify-between gap-2">
+                  <span className="shrink-0 text-[11px] text-muted-foreground">İzin modu</span>
+                  <select
+                    data-testid="hey-sovra-dispatch-permission-select"
+                    aria-label="Sesli görev izin modu"
+                    value={state.dispatchPermissionMode ?? ''}
+                    onChange={(event) => {
+                      const val = event.target.value.trim();
+                      onUpdateSettings?.({
+                        dispatchPermissionMode: val
+                          ? (val as HeySovraDispatchPermissionMode)
+                          : null,
+                      });
+                    }}
+                    className="h-7 max-w-[200px] flex-1 rounded-lg border border-border/70 bg-background px-2 text-[11px] text-foreground outline-none focus:border-sky-400/60"
+                  >
+                    <option value="">Uygulama varsayılanı</option>
+                    {Object.entries(DISPATCH_PERMISSION_LABELS).map(([id, label]) => (
+                      <option key={id} value={id}>
+                        {label}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              </div>
+            )}
           </div>
         </div>
       </header>

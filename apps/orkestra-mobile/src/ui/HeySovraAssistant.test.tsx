@@ -556,4 +556,111 @@ describe('HeySovraAssistant announcements and task completion toggle', () => {
     createObjectUrlSpy.mockRestore();
     revokeObjectUrlSpy.mockRestore();
   });
+
+  it('allows selecting task agent, model, effort, permission mode, and Atlas access in mobile drawer', async () => {
+    const calls: Array<{ path: string; input: unknown }> = [];
+    const baseState = {
+      messages: [],
+      wakeWordEnabled: false,
+      autoSpeakReplies: true,
+      announceTaskCompletions: true,
+      atlasAccessEnabled: true,
+      dispatchProvider: null as string | null,
+      dispatchModel: null as string | null,
+      dispatchEffort: null as string | null,
+      dispatchPermissionMode: null as string | null,
+      dispatchAgents: [
+        {
+          id: 'antigravity',
+          name: 'Antigravity',
+          models: [{ id: 'gemini-4-neon-high', name: 'Gemini 4 Neon (Yüksek)' }],
+          efforts: [{ id: 'high', name: 'Yüksek' }],
+        },
+      ],
+      modelId: 'gemini-4-hydrogen-low',
+      busy: false,
+      conversations: [],
+    };
+    const connection: HeySovraConnection = {
+      async call(path, input) {
+        calls.push({ path, input });
+        if (path === 'heySovra.getState') {
+          return { ...baseState };
+        }
+        if (path === 'heySovra.setSettings') {
+          const patch = input as Record<string, unknown>;
+          return { ...baseState, ...patch };
+        }
+        return {};
+      },
+      async attach() {
+        return () => {};
+      },
+    };
+
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    activeRoot = createRoot(host);
+    activeHost = host;
+    await act(async () => {
+      activeRoot?.render(
+        <HeySovraAssistant
+          connection={connection}
+          hosts={[]}
+          connected={true}
+          inChat={false}
+          onOpenConversation={vi.fn()}
+        />
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const orb = host.querySelector('button.hey-sovra-orb') as HTMLButtonElement | null;
+    await act(async () => {
+      orb?.click();
+      await Promise.resolve();
+    });
+
+    const summaryBtn = host.querySelector('button.hey-sovra-config-summary') as HTMLButtonElement | null;
+    expect(summaryBtn).not.toBeNull();
+    await act(async () => {
+      summaryBtn?.click();
+      await Promise.resolve();
+    });
+
+    const atlasSwitch = host.querySelector(
+      'button[aria-label="Atlas hafıza erişimi"]'
+    ) as HTMLButtonElement | null;
+    expect(atlasSwitch).not.toBeNull();
+    await act(async () => {
+      atlasSwitch?.click();
+      await Promise.resolve();
+    });
+    expect(calls).toContainEqual({
+      path: 'heySovra.setSettings',
+      input: { atlasAccessEnabled: false, channel: 'mobile' },
+    });
+
+    const providerSelect = host.querySelector(
+      'select[aria-label="Sesli görev ajanı"]'
+    ) as HTMLSelectElement | null;
+    expect(providerSelect).not.toBeNull();
+    await act(async () => {
+      if (providerSelect) {
+        providerSelect.value = 'antigravity';
+        providerSelect.dispatchEvent(new Event('change', { bubbles: true }));
+      }
+      await Promise.resolve();
+    });
+    expect(calls).toContainEqual({
+      path: 'heySovra.setSettings',
+      input: {
+        dispatchProvider: 'antigravity',
+        dispatchModel: null,
+        dispatchEffort: null,
+        channel: 'mobile',
+      },
+    });
+  });
 });

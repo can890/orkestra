@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { createEventStreamHost } from '@orkestra/wire/live';
 import type { Logger } from '@orkestra/shared/logger';
+import { resolveDefaultPermissionForProvider } from '@core/features/conversations/api/default-permission-mode';
 import {
   DEFAULT_HEY_SOVRA_HOTKEY,
   DEFAULT_HEY_SOVRA_MODEL_ID,
@@ -10,7 +11,9 @@ import {
   type HeySovraChannel,
   type HeySovraChannelInput,
   type HeySovraConversationSummary,
+  type HeySovraDispatchAgentOption,
   type HeySovraDispatchedTask,
+  type HeySovraDispatchPermissionMode,
   type HeySovraListeningState,
   type HeySovraMessage,
   type HeySovraProcessVoiceClipInput,
@@ -31,9 +34,11 @@ import type { Result } from '@orkestra/shared';
 import type { AppDb } from '@core/services/app-db/node/db';
 import { AppDbKeyValueStore } from '@core/services/app-db/node/key-value-store';
 import type { Transcription, VoiceError } from '@core/features/voice/api/contract';
+import { resolveEffectiveDispatchModel } from './dispatch-agents';
 import {
   buildFallbackTaskCompletionSummary,
   normalizeHydrogenModelId,
+  type HydrogenAtlasPort,
   type HydrogenProjectRef,
   type HydrogenRouter,
   type HydrogenTrackedTaskContext,
@@ -47,6 +52,7 @@ const MAX_TRACKED_TASKS = 20;
 const RECENT_TASK_CONTEXT_WINDOW_MS = 2 * 60 * 60 * 1000;
 const MAX_RECENT_TASKS_FOR_ROUTER = 3;
 const LATEST_REPLY_READ_TIMEOUT_MS = 1_500;
+const ATLAS_CONTEXT_TIMEOUT_MS = 1_500;
 const DUPLICATE_ANNOUNCEMENT_WINDOW_MS = 5_000;
 const DEFAULT_REPLY_RETRY_DELAYS_MS: readonly [number, number] = [300, 600];
 const MAX_CONVERSATION_TITLE_CHARS = 48;
@@ -71,11 +77,37 @@ export type HeySovraPersistedSettings = {
   autoSpeakReplies?: boolean;
   announceTaskCompletions: boolean;
   taskAnnouncementScope: HeySovraTaskAnnouncementScope;
+  atlasAccessEnabled: boolean;
+  dispatchProvider: string | null;
+  dispatchModel: string | null;
+  dispatchEffort: string | null;
+  dispatchPermissionMode: HeySovraDispatchPermissionMode | null;
   modelId: string;
   lastWakeAt: number | null;
   lastWakeDesktopAt: number | null;
   lastWakeMobileAt: number | null;
 };
+
+const VALID_DISPATCH_PERMISSION_MODES = new Set<HeySovraDispatchPermissionMode>([
+  'default',
+  'acceptEdits',
+  'plan',
+  'auto',
+  'bypass',
+]);
+
+function normalizeOptionalStringSetting(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  return trimmed ? trimmed : null;
+}
+
+function normalizeDispatchPermissionMode(value: unknown): HeySovraDispatchPermissionMode | null {
+  if (typeof value !== 'string') return null;
+  return VALID_DISPATCH_PERMISSION_MODES.has(value as HeySovraDispatchPermissionMode)
+    ? (value as HeySovraDispatchPermissionMode)
+    : null;
+}
 
 const DEFAULT_SETTINGS: HeySovraPersistedSettings = {
   wakeWordEnabled: false,
@@ -84,6 +116,11 @@ const DEFAULT_SETTINGS: HeySovraPersistedSettings = {
   autoSpeakReplies: true,
   announceTaskCompletions: true,
   taskAnnouncementScope: 'hey-sovra',
+  atlasAccessEnabled: true,
+  dispatchProvider: null,
+  dispatchModel: null,
+  dispatchEffort: null,
+  dispatchPermissionMode: null,
   modelId: DEFAULT_HEY_SOVRA_MODEL_ID,
   lastWakeAt: null,
   lastWakeDesktopAt: null,
@@ -131,6 +168,14 @@ function normalizePersistedSettings(
         : DEFAULT_SETTINGS.announceTaskCompletions,
     taskAnnouncementScope:
       stored?.taskAnnouncementScope === 'all' ? 'all' : DEFAULT_SETTINGS.taskAnnouncementScope,
+    atlasAccessEnabled:
+      typeof stored?.atlasAccessEnabled === 'boolean'
+        ? stored.atlasAccessEnabled
+        : DEFAULT_SETTINGS.atlasAccessEnabled,
+    dispatchProvider: normalizeOptionalStringSetting(stored?.dispatchProvider),
+    dispatchModel: normalizeOptionalStringSetting(stored?.dispatchModel),
+    dispatchEffort: normalizeOptionalStringSetting(stored?.dispatchEffort),
+    dispatchPermissionMode: normalizeDispatchPermissionMode(stored?.dispatchPermissionMode),
     modelId: normalizeHydrogenModelId(stored?.modelId),
     lastWakeAt: legacyLastWake ?? lastWakeDesktopAt ?? lastWakeMobileAt,
     lastWakeDesktopAt,
@@ -409,6 +454,9 @@ export type HeySovraServiceDeps = {
   readonly voice: HeySovraVoicePort;
   readonly taskService: HeySovraTaskDispatcher;
   readonly listProjects: () => Promise<readonly HeySovraProjectRecord[]>;
+  readonly atlas?: HydrogenAtlasPort;
+  readonly listDispatchAgents?: () => readonly HeySovraDispatchAgentOption[];
+  readonly startDispatchedConversation?: (conversationId: string) => Promise<void>;
   readonly resolveDefaultProvider?: () => Promise<string>;
   readonly readConversationLatestReply?: (conversationId: string) => Promise<string | null>;
   readonly resolveConversationMeta?: (
@@ -638,6 +686,7 @@ export class HeySovraService {
   };
   private lastSyncedHotwordsKey = '';
   private pruneTimer: ReturnType<typeof setInterval> | null = null;
+  private dispatchedConversationStarter: ((conversationId: string) => Promise<void>) | null = null;
 
   constructor(private readonly deps: HeySovraServiceDeps) {
     const initialNow = this.now();
@@ -649,6 +698,14 @@ export class HeySovraService {
       void this.sweepExpiredConversations();
     }, PRUNE_SWEEP_INTERVAL_MS);
     this.pruneTimer.unref();
+  }
+
+  /**
+   * Görev oluşturulduktan sonra sohbeti açmaya gerek kalmadan arka planda
+   * ACP oturumunu başlatacak bağlayıcıyı kaydeder.
+   */
+  setDispatchedConversationStarter(starter: (conversationId: string) => Promise<void>): void {
+    this.dispatchedConversationStarter = starter;
   }
 
   private now(): number {
@@ -1087,6 +1144,7 @@ export class HeySovraService {
     const hotwords = [
       'Hey Sovra',
       'Sovra',
+      'Atlas',
       ...projects.map((p) => p.name.trim()).filter((name) => name.length >= 2),
     ];
     const key = hotwords.join('\u0000');
@@ -1137,6 +1195,12 @@ export class HeySovraService {
       autoSpeakReplies: this.autoSpeakFor(channel),
       announceTaskCompletions: this.settings.announceTaskCompletions,
       taskAnnouncementScope: this.settings.taskAnnouncementScope,
+      atlasAccessEnabled: this.settings.atlasAccessEnabled,
+      dispatchProvider: this.settings.dispatchProvider,
+      dispatchModel: this.settings.dispatchModel,
+      dispatchEffort: this.settings.dispatchEffort,
+      dispatchPermissionMode: this.settings.dispatchPermissionMode,
+      dispatchAgents: [...(this.deps.listDispatchAgents?.() ?? [])],
       hotkey: this.hotkey,
     };
   }
@@ -1251,6 +1315,29 @@ export class HeySovraService {
       }
       if (input.taskAnnouncementScope === 'hey-sovra' || input.taskAnnouncementScope === 'all') {
         next.taskAnnouncementScope = input.taskAnnouncementScope;
+      }
+      if (typeof input.atlasAccessEnabled === 'boolean') {
+        next.atlasAccessEnabled = input.atlasAccessEnabled;
+        this.deps.atlas?.invalidateCache?.();
+      }
+      if (input.dispatchProvider !== undefined) {
+        const nextProvider = normalizeOptionalStringSetting(input.dispatchProvider);
+        if (nextProvider !== next.dispatchProvider && input.dispatchModel === undefined) {
+          next.dispatchModel = null;
+        }
+        next.dispatchProvider = nextProvider;
+      }
+      if (input.dispatchModel !== undefined) {
+        next.dispatchModel = normalizeOptionalStringSetting(input.dispatchModel);
+      }
+      if (input.dispatchEffort !== undefined) {
+        next.dispatchEffort = normalizeOptionalStringSetting(input.dispatchEffort);
+      }
+      if (input.dispatchPermissionMode !== undefined) {
+        next.dispatchPermissionMode =
+          input.dispatchPermissionMode === null
+            ? null
+            : normalizeDispatchPermissionMode(input.dispatchPermissionMode);
       }
       if (typeof input.modelId === 'string' && input.modelId.trim()) {
         next.modelId = normalizeHydrogenModelId(input.modelId);
@@ -1401,6 +1488,7 @@ export class HeySovraService {
       const hotwords = [
         'Hey Sovra',
         'Sovra',
+        'Atlas',
         ...projects.map((p) => p.name).filter((name) => name.trim().length >= 2),
       ];
 
@@ -1899,9 +1987,13 @@ export class HeySovraService {
     };
 
     try {
-      const [projects, recentTasks] = await Promise.all([
+      const atlasPort = this.settings.atlasAccessEnabled ? this.deps.atlas : undefined;
+      const [projects, recentTasks, atlasContext] = await Promise.all([
         this.deps.listProjects().catch(() => []),
         this.collectRecentTasksForRouter(channel, conv.id).catch(() => []),
+        atlasPort
+          ? withTimeout(atlasPort.getContextSnapshot(), ATLAS_CONTEXT_TIMEOUT_MS, null)
+          : Promise.resolve(null),
       ]);
       this.syncDaemonHotwords(projects);
 
@@ -1911,6 +2003,8 @@ export class HeySovraService {
           history: historyBefore,
           projects,
           ...(recentTasks.length > 0 ? { recentTasks } : {}),
+          ...(atlasContext ? { atlasContext } : {}),
+          ...(atlasPort ? { atlas: atlasPort } : {}),
           modelId: this.settings.modelId,
         })
       );
@@ -1928,14 +2022,35 @@ export class HeySovraService {
         if (targetProject) {
           const provider =
             input.preferredProvider?.trim() ||
+            this.settings.dispatchProvider?.trim() ||
             (await this.deps.resolveDefaultProvider?.().catch(() => DEFAULT_PROVIDER_ID)) ||
             DEFAULT_PROVIDER_ID;
+          const availableAgents = this.deps.listDispatchAgents?.() ?? [];
+          const rawModel =
+            this.settings.dispatchProvider && this.settings.dispatchProvider !== provider
+              ? null
+              : this.settings.dispatchModel;
+          const { model, effort } = resolveEffectiveDispatchModel(
+            provider,
+            rawModel,
+            this.settings.dispatchEffort,
+            availableAgents
+          );
+          const permissionMode = this.settings.dispatchPermissionMode ?? undefined;
+          const permissionDefaults = permissionMode
+            ? resolveDefaultPermissionForProvider(provider, permissionMode)
+            : undefined;
           const dispatchRace = await raceWithWatchdog(
             this.dispatchTaskToProject({
               project: targetProject,
               taskTitle: decision.taskTitle ?? text.slice(0, 80),
               agentPrompt: decision.agentPrompt ?? text,
               provider,
+              model,
+              effort,
+              modeId: permissionDefaults?.modeId,
+              autoApprove: permissionDefaults?.autoApprove,
+              permissionMode,
             })
           );
           if (dispatchRace.timedOut || watchdogFired || this.disposed) {
@@ -1961,6 +2076,7 @@ export class HeySovraService {
               announcedTurnKey: null,
             });
             await this.persistTrackedTasks().catch(() => {});
+            this.kickoffAutonomousConversation(dispatched.task.conversationId);
           } else {
             finalIntent = 'clarify';
             replyText = `${targetProject.name} projesinde görevi açarken sorun yaşadım: ${dispatched.error}`;
@@ -2080,11 +2196,40 @@ export class HeySovraService {
     }
   }
 
+  private kickoffAutonomousConversation(conversationId: string): void {
+    const starter = this.dispatchedConversationStarter ?? this.deps.startDispatchedConversation;
+    if (!starter || this.disposed) return;
+
+    void starter(conversationId).catch(async (error) => {
+      if (this.disposed) return;
+      const errMsg = error instanceof Error ? error.message : String(error);
+      this.deps.logger?.warn('Hey Sovra otonom sohbet başlatılamadı', {
+        conversationId,
+        error: errMsg,
+      });
+      const tracked = this.trackedTasks.find((t) => t.conversationId === conversationId);
+      if (tracked && tracked.status === 'running') {
+        tracked.status = 'error';
+        tracked.completedAt = this.now();
+        tracked.lastAssistantText = `Otonom ajan başlatılırken sorun oluştu: ${errMsg}`.slice(
+          0,
+          6_000
+        );
+        await this.persistTrackedTasks().catch(() => {});
+      }
+    });
+  }
+
   private async dispatchTaskToProject(input: {
     project: HeySovraProjectRecord;
     taskTitle: string;
     agentPrompt: string;
     provider: string;
+    model?: string;
+    effort?: string;
+    modeId?: string;
+    autoApprove?: boolean;
+    permissionMode?: HeySovraDispatchPermissionMode;
   }): Promise<
     { ok: true; task: HeySovraDispatchedTask } | { ok: false; error: string }
   > {
@@ -2103,6 +2248,10 @@ export class HeySovraService {
           title: input.taskTitle,
           initialPrompt: input.agentPrompt,
           type: 'acp',
+          ...(input.model ? { model: input.model } : {}),
+          ...(input.effort ? { effort: input.effort } : {}),
+          ...(input.modeId ? { modeId: input.modeId } : {}),
+          ...(input.autoApprove !== undefined ? { autoApprove: input.autoApprove } : {}),
         },
       },
       workspaceConfig,
@@ -2157,6 +2306,9 @@ export class HeySovraService {
             taskTitle: result.data.task.name,
             agentPrompt: input.agentPrompt,
             provider: input.provider,
+            ...(input.model ? { model: input.model } : {}),
+            ...(input.effort ? { effort: input.effort } : {}),
+            ...(input.permissionMode ? { permissionMode: input.permissionMode } : {}),
           },
         };
       }

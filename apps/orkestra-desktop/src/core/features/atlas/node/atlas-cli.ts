@@ -123,6 +123,7 @@ export type AtlasCardInput = {
   project?: string;
 };
 
+const CONTEXT_TIMEOUT_MS = 4_000;
 const SEARCH_TIMEOUT_MS = 15_000;
 const WRITE_TIMEOUT_MS = 30_000;
 const DETECT_TIMEOUT_MS = 8_000;
@@ -159,6 +160,20 @@ export class AtlasCli {
     return { available: true, executable, message: null };
   }
 
+  context(maxChars: number = ATLAS_LIMITS.maxOutputChars): Promise<Result<string, AtlasError>> {
+    return this.read(['baglam', '--cevrimdisi'], { timeoutMs: CONTEXT_TIMEOUT_MS, maxChars });
+  }
+
+  openItems(): Promise<Result<string, AtlasError>> {
+    return this.read(['konu', 'liste']);
+  }
+
+  summary(days = 7): Promise<Result<string, AtlasError>> {
+    const parsed = typeof days === 'number' && Number.isFinite(days) ? Math.floor(days) : 7;
+    const clamped = Math.min(30, Math.max(1, parsed));
+    return this.read(['ozet', '--gun', String(clamped)]);
+  }
+
   search(query: string, limit: number): Promise<Result<string, AtlasError>> {
     return this.read(['ara', '--limit', String(limit), '--', query]);
   }
@@ -182,16 +197,19 @@ export class AtlasCli {
     return failure ? err(failure) : ok(undefined);
   }
 
-  private async read(args: string[]): Promise<Result<string, AtlasError>> {
+  private async read(
+    args: string[],
+    options?: { timeoutMs?: number; maxChars?: number }
+  ): Promise<Result<string, AtlasError>> {
     const executable = await this.deps.resolveExecutable();
     if (!executable) return err(cliMissing());
     const result = await this.deps.runner(executable, args, {
-      timeoutMs: SEARCH_TIMEOUT_MS,
+      timeoutMs: options?.timeoutMs ?? SEARCH_TIMEOUT_MS,
       env: this.deps.env(),
     });
     const failure = toFailure(result);
     if (failure) return err(failure);
-    return ok(cleanCliOutput(result.stdout, ATLAS_LIMITS.maxOutputChars));
+    return ok(cleanCliOutput(result.stdout, options?.maxChars ?? ATLAS_LIMITS.maxOutputChars));
   }
 }
 

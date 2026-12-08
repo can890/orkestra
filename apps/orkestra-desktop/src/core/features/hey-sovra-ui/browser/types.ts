@@ -2,6 +2,20 @@ export type HeySovraChannel = 'desktop' | 'mobile';
 
 export type HeySovraTaskAnnouncementScope = 'hey-sovra' | 'all';
 
+export type HeySovraDispatchPermissionMode = 'default' | 'acceptEdits' | 'plan' | 'auto' | 'bypass';
+
+export type HeySovraDispatchOption = {
+  id: string;
+  name: string;
+};
+
+export type HeySovraDispatchAgentOption = {
+  id: string;
+  name: string;
+  models: HeySovraDispatchOption[];
+  efforts: HeySovraDispatchOption[];
+};
+
 export type HeySovraDockEdge = 'right' | 'left' | 'top' | 'bottom';
 
 export type HeySovraDockPosition = {
@@ -30,6 +44,9 @@ export type HeySovraDispatchedTask = {
   taskTitle: string;
   agentPrompt: string;
   provider: string;
+  model?: string;
+  effort?: string;
+  permissionMode?: HeySovraDispatchPermissionMode;
 };
 
 export type HeySovraMessage = {
@@ -69,6 +86,12 @@ export type HeySovraState = {
   autoSpeakReplies: boolean;
   announceTaskCompletions: boolean;
   taskAnnouncementScope: HeySovraTaskAnnouncementScope;
+  atlasAccessEnabled: boolean;
+  dispatchProvider: string | null;
+  dispatchModel: string | null;
+  dispatchEffort: string | null;
+  dispatchPermissionMode: HeySovraDispatchPermissionMode | null;
+  dispatchAgents: HeySovraDispatchAgentOption[];
   hotkey: string;
 };
 
@@ -107,6 +130,11 @@ export type HeySovraSetSettingsInput = {
   autoSpeakReplies?: boolean;
   announceTaskCompletions?: boolean;
   taskAnnouncementScope?: HeySovraTaskAnnouncementScope;
+  atlasAccessEnabled?: boolean;
+  dispatchProvider?: string | null;
+  dispatchModel?: string | null;
+  dispatchEffort?: string | null;
+  dispatchPermissionMode?: HeySovraDispatchPermissionMode | null;
   installBackgroundDaemon?: boolean;
   modelId?: string;
 };
@@ -145,5 +173,11 @@ export const DEFAULT_HEY_SOVRA_STATE: HeySovraState = {
   autoSpeakReplies: true,
   announceTaskCompletions: true,
   taskAnnouncementScope: 'hey-sovra',
+  atlasAccessEnabled: true,
+  dispatchProvider: null,
+  dispatchModel: null,
+  dispatchEffort: null,
+  dispatchPermissionMode: null,
+  dispatchAgents: [],
   hotkey: '⌘⇧S',
 };

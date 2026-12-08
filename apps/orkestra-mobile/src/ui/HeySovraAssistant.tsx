@@ -34,7 +34,9 @@ import {
   syncHeySovraNativeHosts,
   updateHeySovraSettings,
   type HeySovraConnection,
+  type HeySovraDispatchPermissionMode,
   type HeySovraNativeStatus,
+  type HeySovraSettingsPatch,
   type HeySovraState,
   type InAppVoiceRecorder,
   type ReplyAudioPlayer,
@@ -52,6 +54,14 @@ import {
   XIcon,
 } from './icons';
 import { pushOverlayBack } from './overlay-back';
+
+const DISPATCH_PERMISSION_LABELS: Record<HeySovraDispatchPermissionMode, string> = {
+  default: 'Manuel onay',
+  acceptEdits: 'Düzenlemeleri onayla',
+  plan: 'Plan',
+  auto: 'Otomatik',
+  bypass: 'İzinleri atla',
+};
 
 const BUSY_SAFETY_TIMEOUT_MS = 32_000;
 const NATIVE_MIC_START_TIMEOUT_MS = 4_500;
@@ -492,6 +502,7 @@ export function HeySovraAssistant(props: HeySovraAssistantProps) {
   const { connection, hosts, connected, inChat, onOpenConversation } = props;
   const [open, setOpen] = useState(false);
   const [view, setView] = useState<'chat' | 'history'>('chat');
+  const [dispatchConfigOpen, setDispatchConfigOpen] = useState(false);
   const [state, setState] = useState<HeySovraState>(EMPTY_HEY_SOVRA_STATE);
   const [nativeStatus, setNativeStatus] = useState<HeySovraNativeStatus>(() =>
     readHeySovraNativeStatus()
@@ -1092,6 +1103,52 @@ export function HeySovraAssistant(props: HeySovraAssistantProps) {
     }
   }, [connection, connected, state.settings.announceTaskCompletions]);
 
+  const handleUpdateDispatchOrAtlasSettings = useCallback(
+    async (patch: HeySovraSettingsPatch) => {
+      triggerHaptic('light');
+      setState((prev) => {
+        const nextProvider =
+          patch.dispatchProvider !== undefined
+            ? patch.dispatchProvider
+            : prev.settings.dispatchProvider;
+        const providerChanged =
+          patch.dispatchProvider !== undefined &&
+          patch.dispatchProvider !== prev.settings.dispatchProvider;
+        const nextModel =
+          patch.dispatchModel !== undefined
+            ? patch.dispatchModel
+            : providerChanged
+              ? null
+              : prev.settings.dispatchModel;
+        return {
+          ...prev,
+          settings: {
+            ...prev.settings,
+            ...(patch.atlasAccessEnabled !== undefined
+              ? { atlasAccessEnabled: patch.atlasAccessEnabled }
+              : {}),
+            dispatchProvider: nextProvider,
+            dispatchModel: nextModel,
+            ...(patch.dispatchEffort !== undefined
+              ? { dispatchEffort: patch.dispatchEffort }
+              : {}),
+            ...(patch.dispatchPermissionMode !== undefined
+              ? { dispatchPermissionMode: patch.dispatchPermissionMode }
+              : {}),
+          },
+        };
+      });
+      if (!connected) return;
+      try {
+        const updated = await updateHeySovraSettings(connection, patch);
+        setState(updated);
+      } catch {
+        // Yerel seçim korunur.
+      }
+    },
+    [connection, connected]
+  );
+
   const handleNewConversation = useCallback(async () => {
     if (!connected || busy) return;
     triggerHaptic('light');
@@ -1158,6 +1215,21 @@ export function HeySovraAssistant(props: HeySovraAssistantProps) {
     wakeArmed && (nativeStatus.state === 'offline' || nativeStatus.state === 'unsupported');
   const needsBatteryExemption =
     nativeStatus.supported && nativeStatus.enabled && !nativeStatus.ignoringBatteryOptimizations;
+  const dispatchAgents = state.dispatchAgents ?? [];
+  const selectedDispatchAgent =
+    dispatchAgents.find((agent) => agent.id === state.settings.dispatchProvider) ?? null;
+  const availableDispatchModels = selectedDispatchAgent?.models ?? [];
+  const availableDispatchEfforts = selectedDispatchAgent?.efforts ?? [];
+  const selectedDispatchModelName =
+    availableDispatchModels.find((m) => m.id === state.settings.dispatchModel)?.name ??
+    state.settings.dispatchModel;
+  const dispatchSummary = [
+    selectedDispatchAgent ? selectedDispatchAgent.name : 'Otomatik ajan',
+    selectedDispatchModelName || null,
+    state.settings.atlasAccessEnabled ? 'Atlas açık' : 'Atlas kapalı',
+  ]
+    .filter(Boolean)
+    .join(' · ');
 
   return (
     <>
@@ -1299,6 +1371,142 @@ export function HeySovraAssistant(props: HeySovraAssistantProps) {
                   {state.settings.announceTaskCompletions ? 'Açık' : 'Kapalı'}
                 </button>
               </div>
+            </div>
+
+            <div className="hey-sovra-config-card">
+              <button
+                type="button"
+                className="hey-sovra-config-summary"
+                aria-expanded={dispatchConfigOpen}
+                onClick={() => {
+                  triggerHaptic('light');
+                  setDispatchConfigOpen((prev) => !prev);
+                }}
+              >
+                <div className="hey-sovra-wake-meta">
+                  <span className="hey-sovra-wake-label">Görev Ajanı &amp; Atlas</span>
+                  <span className="hey-sovra-wake-sub">{dispatchSummary}</span>
+                </div>
+                <span className="hey-sovra-config-chevron">
+                  {dispatchConfigOpen ? 'Gizle' : 'Seç'}
+                </span>
+              </button>
+
+              {dispatchConfigOpen ? (
+                <div className="hey-sovra-config-body">
+                  <div className="hey-sovra-config-row">
+                    <span className="hey-sovra-config-field-label">Atlas hafıza erişimi</span>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={state.settings.atlasAccessEnabled}
+                      aria-label="Atlas hafıza erişimi"
+                      className={`hey-sovra-toggle-pill${state.settings.atlasAccessEnabled ? ' is-on' : ''}`}
+                      onClick={() =>
+                        void handleUpdateDispatchOrAtlasSettings({
+                          atlasAccessEnabled: !state.settings.atlasAccessEnabled,
+                        })
+                      }
+                    >
+                      {state.settings.atlasAccessEnabled ? 'Açık' : 'Kapalı'}
+                    </button>
+                  </div>
+
+                  <label className="hey-sovra-config-row">
+                    <span className="hey-sovra-config-field-label">Ajan</span>
+                    <select
+                      aria-label="Sesli görev ajanı"
+                      className="hey-sovra-config-select"
+                      value={state.settings.dispatchProvider ?? ''}
+                      onChange={(event) => {
+                        const nextProvider = event.target.value.trim() || null;
+                        void handleUpdateDispatchOrAtlasSettings({
+                          dispatchProvider: nextProvider,
+                          dispatchModel: null,
+                          dispatchEffort: null,
+                        });
+                      }}
+                    >
+                      <option value="">Otomatik (son kullanılan)</option>
+                      {dispatchAgents.map((agent) => (
+                        <option key={agent.id} value={agent.id}>
+                          {agent.name}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+
+                  {availableDispatchModels.length > 0 ? (
+                    <label className="hey-sovra-config-row">
+                      <span className="hey-sovra-config-field-label">Model</span>
+                      <select
+                        aria-label="Sesli görev modeli"
+                        className="hey-sovra-config-select"
+                        value={state.settings.dispatchModel ?? ''}
+                        onChange={(event) => {
+                          void handleUpdateDispatchOrAtlasSettings({
+                            dispatchModel: event.target.value.trim() || null,
+                          });
+                        }}
+                      >
+                        <option value="">Ajan varsayılanı</option>
+                        {availableDispatchModels.map((model) => (
+                          <option key={model.id} value={model.id}>
+                            {model.name}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  ) : null}
+
+                  {availableDispatchEfforts.length > 0 ? (
+                    <label className="hey-sovra-config-row">
+                      <span className="hey-sovra-config-field-label">Efor</span>
+                      <select
+                        aria-label="Sesli görev eforu"
+                        className="hey-sovra-config-select"
+                        value={state.settings.dispatchEffort ?? ''}
+                        onChange={(event) => {
+                          void handleUpdateDispatchOrAtlasSettings({
+                            dispatchEffort: event.target.value.trim() || null,
+                          });
+                        }}
+                      >
+                        <option value="">Varsayılan</option>
+                        {availableDispatchEfforts.map((effort) => (
+                          <option key={effort.id} value={effort.id}>
+                            {effort.name}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  ) : null}
+
+                  <label className="hey-sovra-config-row">
+                    <span className="hey-sovra-config-field-label">İzin modu</span>
+                    <select
+                      aria-label="Sesli görev izin modu"
+                      className="hey-sovra-config-select"
+                      value={state.settings.dispatchPermissionMode ?? ''}
+                      onChange={(event) => {
+                        const val = event.target.value.trim();
+                        void handleUpdateDispatchOrAtlasSettings({
+                          dispatchPermissionMode: val
+                            ? (val as HeySovraDispatchPermissionMode)
+                            : null,
+                        });
+                      }}
+                    >
+                      <option value="">Uygulama varsayılanı</option>
+                      {Object.entries(DISPATCH_PERMISSION_LABELS).map(([id, label]) => (
+                        <option key={id} value={id}>
+                          {label}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                </div>
+              ) : null}
             </div>
 
             {view === 'history' ? (
