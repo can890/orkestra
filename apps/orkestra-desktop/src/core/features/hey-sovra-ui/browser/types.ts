@@ -164,6 +164,8 @@ export type HeySovraEvent = {
   announcement?: boolean;
   announcementText?: string;
   sessionEnded?: boolean;
+  overlayActive?: boolean;
+  targetSurface?: 'dock' | 'overlay';
 };
 
 export const DEFAULT_HEY_SOVRA_STATE: HeySovraState = {

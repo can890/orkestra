@@ -120,6 +120,40 @@ public class HeySovraHostRpcTest {
     }
 
     @Test
+    public void parsesSendMessageResponseWithDispatchedTaskAndSessionEnded() throws Exception {
+        JSONObject raw = new JSONObject()
+                .put("success", true)
+                .put("data", new JSONObject()
+                        .put("sessionEnded", false)
+                        .put("message", new JSONObject()
+                                .put("text", "Orkestra projesinde başlattım.")
+                                .put("intent", "dispatch_project_task")
+                                .put("dispatchedTask", new JSONObject()
+                                        .put("projectName", "Orkestra")
+                                        .put("taskTitle", "Mini asistan")
+                                        .put("conversationId", "conv-overlay-1"))));
+
+        HeySovraHostRpc.VoiceClipResponse res =
+                HeySovraHostRpc.parseSendMessageResponse(raw, "mac-1", "Yeni görev başlat");
+        assertTrue(res.ok);
+        assertFalse(res.sessionEnded);
+        assertEquals("Yeni görev başlat", res.commandText);
+        assertEquals("Orkestra projesinde başlattım.", res.reply);
+        assertEquals("conv-overlay-1", res.conversationId);
+        assertEquals("Orkestra", res.dispatchedProjectName);
+        assertEquals("Mini asistan", res.dispatchedTaskTitle);
+
+        JSONObject endRaw = new JSONObject()
+                .put("message", new JSONObject()
+                        .put("text", "Görüşürüz.")
+                        .put("intent", "end_conversation"));
+        HeySovraHostRpc.VoiceClipResponse endRes =
+                HeySovraHostRpc.parseSendMessageResponse(endRaw, "mac-1", "kapat");
+        assertTrue(endRes.ok);
+        assertTrue(endRes.sessionEnded);
+    }
+
+    @Test
     public void orderHostsForReconnectPrioritizesLastConnectedHostAndSkipsAuthCooldown() {
         byte[] secret = RemoteCrypto.randomBytes(32);
         HostConfig huawei = new HostConfig(

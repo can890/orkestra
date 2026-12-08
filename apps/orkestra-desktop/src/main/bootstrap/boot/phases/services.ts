@@ -214,6 +214,13 @@ import { HostAttachmentRegistry } from '@main/host/host-attachment-registry';
 import { createSystemNotificationSink } from '@main/host/notifications/system-notification-sink';
 import { encryptedAppSecretsStore } from '@main/host/secrets/encrypted-app-secrets-store';
 import { toPlaintextSecretStore } from '@main/host/secrets/plaintext-secret-store';
+import {
+  hideHeySovraOverlayWindow,
+  isHeySovraOverlayVisible,
+  prewarmHeySovraOverlayWindow,
+  registerHeySovraOverlayIpc,
+  showHeySovraOverlayWindow,
+} from '@main/host/hey-sovra-overlay-window';
 import { setTrayHeySovraWakeHandler, setTrayVisible } from '@main/host/tray';
 import { installUpdateNotifications } from '@main/host/updates/update-notifications';
 import {
@@ -1283,10 +1290,14 @@ export async function bootServices(
     },
     daemon: macWakeDaemon,
     showMainWindow,
+    showOverlayWindow: showHeySovraOverlayWindow,
+    hideOverlayWindow: hideHeySovraOverlayWindow,
+    isOverlayWindowVisible: isHeySovraOverlayVisible,
     hotkey: DEFAULT_HEY_SOVRA_HOTKEY,
     logger: log,
   });
   heySovraRef = heySovra;
+  registerHeySovraOverlayIpc();
   const offHeySovraAgentEvents = agentStatusService.on('agent:event', (event) => {
     void heySovra.handleAgentEvent(event);
   });
@@ -1295,6 +1306,7 @@ export async function bootServices(
   // İlk sesli komutta soğuk başlangıç beklemesi olmaması için Hydrogen ACP + Pocket TTS ön ısıtması.
   if (process.env.CI !== 'true' && process.env.NODE_ENV !== 'test') {
     const prewarmTimer = setTimeout(() => {
+      prewarmHeySovraOverlayWindow();
       hydrogenRouter.warmUp();
       voiceRuntime.localTts.warmUp();
       void getProjects(db)
@@ -1324,7 +1336,11 @@ export async function bootServices(
   if (app.isReady()) {
     try {
       heySovraShortcutRegistered = globalShortcut.register(DEFAULT_HEY_SOVRA_HOTKEY, () => {
-        void heySovra.triggerWake({ source: 'shortcut' });
+        if (isHeySovraOverlayVisible()) {
+          hideHeySovraOverlayWindow();
+        } else {
+          void heySovra.triggerWake({ source: 'shortcut' });
+        }
       });
     } catch {
       heySovraShortcutRegistered = false;

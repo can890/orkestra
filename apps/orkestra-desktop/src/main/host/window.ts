@@ -24,6 +24,17 @@ import { telemetryService } from '@main/lib/telemetry';
 import { APP_ORIGIN } from './protocol';
 
 let mainWindow: BrowserWindow | null = null;
+const trustedHostWebContentsIds = new Set<number>();
+
+export function registerTrustedHostWebContents(contents: Electron.WebContents): () => void {
+  const id = contents.id;
+  trustedHostWebContentsIds.add(id);
+  const cleanup = () => {
+    trustedHostWebContentsIds.delete(id);
+  };
+  contents.once('destroyed', cleanup);
+  return cleanup;
+}
 
 export function applyNativeTheme(theme: Theme): void {
   if (process.platform !== 'win32') return;
@@ -112,11 +123,12 @@ export function createMainWindow(): BrowserWindow {
     }
   };
   const hostWebContents = mainWindow.webContents;
+  registerTrustedHostWebContents(hostWebContents);
   hostWebContents.session.setPermissionRequestHandler(
     (webContents, permission, callback, details) => {
       const requestingUrl = details?.requestingUrl || webContents.getURL();
       callback(
-        webContents === hostWebContents &&
+        trustedHostWebContentsIds.has(webContents.id) &&
           allowedRendererPermissions.has(permission) &&
           isRendererOrigin(requestingUrl)
       );
@@ -126,7 +138,7 @@ export function createMainWindow(): BrowserWindow {
     (webContents, permission, requestingOrigin) => {
       const origin = requestingOrigin || webContents?.getURL() || '';
       return (
-        webContents === hostWebContents &&
+        Boolean(webContents && trustedHostWebContentsIds.has(webContents.id)) &&
         allowedRendererPermissions.has(permission) &&
         isRendererOrigin(origin)
       );

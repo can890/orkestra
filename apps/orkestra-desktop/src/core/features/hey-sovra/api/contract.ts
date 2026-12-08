@@ -154,6 +154,8 @@ export const heySovraEventSchema = z.object({
   announcement: z.boolean().optional(),
   announcementText: z.string().optional(),
   sessionEnded: z.boolean().optional(),
+  overlayActive: z.boolean().optional(),
+  targetSurface: z.enum(['dock', 'overlay']).optional(),
 });
 export type HeySovraEvent = z.infer<typeof heySovraEventSchema>;
 

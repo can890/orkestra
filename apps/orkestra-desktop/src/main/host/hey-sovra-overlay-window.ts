@@ -1,0 +1,248 @@
+import { join } from 'node:path';
+import { app, BrowserWindow, ipcMain, screen, type IpcMainEvent } from 'electron';
+import { DEEP_LINK_SCHEME } from '@core/primitives/app-identity/api/app-identity';
+import { isValidDeepLinkId } from '@core/primitives/deep-links/api/deep-link';
+import { isShutdownInProgress, shouldAllowWindowClose, watchWindow } from '@main/bootstrap/shutdown';
+import { deepLinkCoordinator } from '@main/host/deep-link/deep-link-main';
+import { registerExternalLinkHandlers } from '@main/host/externalLinks';
+import {
+  getRendererUrl,
+  registerTrustedHostWebContents,
+  showMainWindow,
+} from '@main/host/window';
+import { log } from '@main/lib/logger';
+
+const OVERLAY_WIDTH = 560;
+const OVERLAY_HEIGHT = 410;
+const OVERLAY_BOTTOM_MARGIN = 8;
+const OVERLAY_HIDE_DELAY_MS = 180;
+
+export const HEY_SOVRA_OVERLAY_SURFACE = 'hey-sovra-overlay';
+export const HEY_SOVRA_OVERLAY_IPC_HIDE = 'orkestra:hey-sovra-overlay:hide';
+export const HEY_SOVRA_OVERLAY_IPC_FOCUS = 'orkestra:hey-sovra-overlay:focus';
+export const HEY_SOVRA_OVERLAY_IPC_OPEN_MAIN = 'orkestra:hey-sovra-overlay:open-main';
+export const HEY_SOVRA_OVERLAY_IPC_OPEN_TASK = 'orkestra:hey-sovra-overlay:open-task';
+export const HEY_SOVRA_OVERLAY_IPC_VISIBILITY = 'orkestra:hey-sovra-overlay:visibility';
+
+let overlayWindow: BrowserWindow | null = null;
+let overlayVisible = false;
+let hideTimer: ReturnType<typeof setTimeout> | null = null;
+let ipcRegistered = false;
+
+function buildOverlayUrl(): string {
+  const base = getRendererUrl();
+  const separator = base.includes('?') ? '&' : '?';
+  return `${base}${separator}surface=${HEY_SOVRA_OVERLAY_SURFACE}`;
+}
+
+function positionOverlayWindow(win: BrowserWindow): void {
+  try {
+    const cursor = screen.getCursorScreenPoint();
+    const display = screen.getDisplayNearestPoint(cursor);
+    const workArea = display?.workArea ?? screen.getPrimaryDisplay().workArea;
+    const width = Math.min(OVERLAY_WIDTH, Math.max(320, workArea.width - 24));
+    const height = Math.min(OVERLAY_HEIGHT, Math.max(260, workArea.height - 24));
+    const x = Math.round(workArea.x + (workArea.width - width) / 2);
+    const y = Math.round(workArea.y + workArea.height - height - OVERLAY_BOTTOM_MARGIN);
+    win.setBounds({ x, y, width, height }, false);
+  } catch (error) {
+    log.debug('Hey Sovra overlay positioning failed', { error: String(error) });
+  }
+}
+
+function sendVisibilityToRenderer(win: BrowserWindow | null, visible: boolean): void {
+  if (!win || win.isDestroyed()) return;
+  try {
+    win.webContents.send(HEY_SOVRA_OVERLAY_IPC_VISIBILITY, visible);
+  } catch {
+    // Renderer hazır değilse `did-finish-load` sonrası güncel görünürlük iletilir.
+  }
+}
+
+function isFromOverlayWindow(event: IpcMainEvent): boolean {
+  const win = overlayWindow;
+  return Boolean(win && !win.isDestroyed() && event.sender.id === win.webContents.id);
+}
+
+function ensureOverlayWindow(): BrowserWindow {
+  if (overlayWindow && !overlayWindow.isDestroyed()) {
+    return overlayWindow;
+  }
+
+  const win = new BrowserWindow({
+    width: OVERLAY_WIDTH,
+    height: OVERLAY_HEIGHT,
+    frame: false,
+    transparent: true,
+    backgroundColor: '#00000000',
+    hasShadow: false,
+    resizable: false,
+    movable: false,
+    minimizable: false,
+    maximizable: false,
+    fullscreenable: false,
+    skipTaskbar: true,
+    show: false,
+    alwaysOnTop: true,
+    acceptFirstMouse: true,
+    webPreferences: {
+      nodeIntegration: false,
+      contextIsolation: true,
+      sandbox: false,
+      webviewTag: false,
+      preload: join(app.getAppPath(), 'out', 'preload', 'index.mjs'),
+    },
+  });
+
+  watchWindow(win);
+  registerTrustedHostWebContents(win.webContents);
+
+  if (typeof win.setAlwaysOnTop === 'function') {
+    win.setAlwaysOnTop(true, 'floating', 1);
+  }
+  if (typeof win.setVisibleOnAllWorkspaces === 'function') {
+    win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+  }
+
+  const overlayUrl = buildOverlayUrl();
+  registerExternalLinkHandlers(win, overlayUrl);
+
+  win.webContents.once('did-finish-load', () => {
+    sendVisibilityToRenderer(win, overlayVisible);
+  });
+
+  win.on('close', (event) => {
+    if (shouldAllowWindowClose()) return;
+    event.preventDefault();
+    if (isShutdownInProgress()) return;
+    hideHeySovraOverlayWindow();
+  });
+
+  win.on('closed', () => {
+    if (hideTimer) {
+      clearTimeout(hideTimer);
+      hideTimer = null;
+    }
+    overlayVisible = false;
+    if (overlayWindow === win) {
+      overlayWindow = null;
+    }
+  });
+
+  void win.loadURL(overlayUrl);
+  overlayWindow = win;
+  return win;
+}
+
+export function getHeySovraOverlayWindowId(): number | null {
+  if (!overlayWindow || overlayWindow.isDestroyed()) return null;
+  return overlayWindow.webContents.id;
+}
+
+export function isHeySovraOverlayVisible(): boolean {
+  return overlayVisible && Boolean(overlayWindow && !overlayWindow.isDestroyed());
+}
+
+export function prewarmHeySovraOverlayWindow(): void {
+  try {
+    ensureOverlayWindow();
+  } catch (error) {
+    log.debug('Hey Sovra overlay prewarm failed', { error: String(error) });
+  }
+}
+
+export function showHeySovraOverlayWindow(options?: { focus?: boolean }): BrowserWindow {
+  if (hideTimer) {
+    clearTimeout(hideTimer);
+    hideTimer = null;
+  }
+
+  const win = ensureOverlayWindow();
+  positionOverlayWindow(win);
+  overlayVisible = true;
+
+  if (options?.focus) {
+    win.show();
+    win.focus();
+  } else if (typeof win.showInactive === 'function') {
+    win.showInactive();
+  } else {
+    win.show();
+  }
+
+  if (typeof win.moveTop === 'function') {
+    win.moveTop();
+  }
+
+  sendVisibilityToRenderer(win, true);
+  return win;
+}
+
+export function hideHeySovraOverlayWindow(): void {
+  const win = overlayWindow;
+  overlayVisible = false;
+  if (!win || win.isDestroyed()) return;
+
+  sendVisibilityToRenderer(win, false);
+  if (hideTimer) {
+    clearTimeout(hideTimer);
+  }
+  hideTimer = setTimeout(() => {
+    hideTimer = null;
+    if (!overlayVisible && overlayWindow && !overlayWindow.isDestroyed()) {
+      overlayWindow.hide();
+    }
+  }, OVERLAY_HIDE_DELAY_MS);
+  hideTimer.unref();
+}
+
+export function focusHeySovraOverlayWindow(): void {
+  const win = overlayWindow;
+  if (!win || win.isDestroyed()) return;
+  if (overlayVisible) {
+    win.show();
+    win.focus();
+  }
+}
+
+export function registerHeySovraOverlayIpc(): void {
+  if (ipcRegistered || typeof ipcMain?.on !== 'function') return;
+  ipcRegistered = true;
+
+  ipcMain.on(HEY_SOVRA_OVERLAY_IPC_HIDE, (event) => {
+    if (!isFromOverlayWindow(event)) return;
+    hideHeySovraOverlayWindow();
+  });
+
+  ipcMain.on(HEY_SOVRA_OVERLAY_IPC_FOCUS, (event) => {
+    if (!isFromOverlayWindow(event)) return;
+    focusHeySovraOverlayWindow();
+  });
+
+  ipcMain.on(HEY_SOVRA_OVERLAY_IPC_OPEN_MAIN, (event) => {
+    if (!isFromOverlayWindow(event)) return;
+    hideHeySovraOverlayWindow();
+    showMainWindow();
+  });
+
+  ipcMain.on(
+    HEY_SOVRA_OVERLAY_IPC_OPEN_TASK,
+    (event, payload: { projectId?: unknown; taskId?: unknown; conversationId?: unknown } | null) => {
+      if (!isFromOverlayWindow(event)) return;
+      hideHeySovraOverlayWindow();
+      showMainWindow();
+
+      const conversationId =
+        typeof payload?.conversationId === 'string' ? payload.conversationId.trim() : '';
+      const taskId = typeof payload?.taskId === 'string' ? payload.taskId.trim() : '';
+
+      if (conversationId && isValidDeepLinkId(conversationId)) {
+        deepLinkCoordinator.handleUrl(`${DEEP_LINK_SCHEME}://conversation/${conversationId}`);
+        return;
+      }
+      if (taskId && isValidDeepLinkId(taskId)) {
+        deepLinkCoordinator.handleUrl(`${DEEP_LINK_SCHEME}://task/${taskId}`);
+      }
+    }
+  );
+}

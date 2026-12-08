@@ -467,6 +467,9 @@ export type HeySovraServiceDeps = {
   readonly replyReadRetryDelaysMs?: readonly [number, number];
   readonly daemon?: HeySovraDaemonPort;
   readonly showMainWindow?: () => void;
+  readonly showOverlayWindow?: (options?: { focus?: boolean }) => void;
+  readonly hideOverlayWindow?: () => void;
+  readonly isOverlayWindowVisible?: () => boolean;
   readonly hotkey?: string;
   readonly listenWatchdogMs?: number;
   readonly busyWatchdogMs?: number;
@@ -1377,6 +1380,7 @@ export class HeySovraService {
     // İptal fazında pencereyi öne getirme ve hata gösterme; yalnızca dinlemeyi temizle.
     if (phase === 'cancelled') {
       this.clearListenWatchdog(channel);
+      this.deps.hideOverlayWindow?.();
       const ch = this.channels.desktop;
       if (this.pruneExpiredConversations(channel)) {
         await this.persistChannelConversations(channel);
@@ -1399,7 +1403,18 @@ export class HeySovraService {
       return result.state;
     }
 
-    this.deps.showMainWindow?.();
+    if (this.deps.showOverlayWindow) {
+      this.deps.showOverlayWindow({
+        focus: wakeSource === 'shortcut' || wakeSource === 'tray',
+      });
+    } else {
+      this.deps.showMainWindow?.();
+    }
+
+    const wakeTargetMeta = {
+      targetSurface: this.deps.showOverlayWindow ? ('overlay' as const) : ('dock' as const),
+      ...(this.desktopOverlayActive(channel) ? { overlayActive: true } : {}),
+    };
 
     if (phase === 'listening') {
       await this.exclusiveForChannel(channel, async () => {
@@ -1418,6 +1433,7 @@ export class HeySovraService {
           wakeSource,
           autoListen: !daemonCapturing,
           daemonCapturing,
+          ...wakeTargetMeta,
         });
       });
       return this.buildState(channel);
@@ -1440,6 +1456,7 @@ export class HeySovraService {
           state: this.buildState(channel),
           wakeSource,
           autoListen: false,
+          ...wakeTargetMeta,
         });
       });
 
@@ -1472,6 +1489,7 @@ export class HeySovraService {
         wakeSource,
         autoListen: true,
         ...(daemonCapturing ? { daemonCapturing: true } : {}),
+        ...wakeTargetMeta,
       });
     });
 
@@ -1541,6 +1559,7 @@ export class HeySovraService {
             state,
             wakeSource: input.source,
             autoListen: true,
+            ...(this.desktopOverlayActive(channel) ? { overlayActive: true } : {}),
           });
           return {
             transcript,
@@ -1557,6 +1576,7 @@ export class HeySovraService {
             state: this.buildState(channel),
             wakeSource: input.source,
             autoListen: false,
+            ...(this.desktopOverlayActive(channel) ? { overlayActive: true } : {}),
           });
         }
 
@@ -1604,6 +1624,9 @@ export class HeySovraService {
         if (!wake.commandText) {
           const isBackgroundWake = input.source === 'wake-mac' || input.source === 'wake-mobile';
           if (isBackgroundWake) {
+            if (channel === 'desktop' && this.deps.showOverlayWindow) {
+              this.deps.showOverlayWindow({ focus: false });
+            }
             this.setListeningState(channel, 'wake-detected');
             const state = this.buildState(channel);
             this.eventHost.emit(undefined, {
@@ -1613,6 +1636,10 @@ export class HeySovraService {
               wakeSource: input.source,
               autoListen: false,
               ...(input.source === 'wake-mac' ? { daemonCapturing: true } : {}),
+              ...(channel === 'desktop' && this.deps.showOverlayWindow
+                ? { targetSurface: 'overlay' as const }
+                : {}),
+              ...(this.desktopOverlayActive(channel) ? { overlayActive: true } : {}),
             });
             return {
               transcript: cleanCommand,
@@ -1862,6 +1889,7 @@ export class HeySovraService {
         message,
         announcement: true,
         announcementText: summaryText,
+        ...(this.desktopOverlayActive(targetChannel) ? { overlayActive: true } : {}),
       });
       return message;
     });
@@ -1885,6 +1913,7 @@ export class HeySovraService {
         audioMimeType: synthesized.audioMimeType,
         announcement: true,
         announcementText: summaryText,
+        ...(this.desktopOverlayActive('desktop') ? { overlayActive: true } : {}),
       });
       if (!desktopRendererReady && this.deps.playHostAudioFallback) {
         await this.deps
@@ -2166,6 +2195,7 @@ export class HeySovraService {
         state,
         message: liveAssistantMessage,
         ...(sessionEnded ? { sessionEnded: true } : {}),
+        ...(this.desktopOverlayActive(channel) ? { overlayActive: true } : {}),
       });
 
       // Etkileşimli masaüstü/mobil çağrılarda metni anında teslim et; TTS arka planda `audio` olayıyla gelir.
@@ -2184,6 +2214,7 @@ export class HeySovraService {
             audioBase64: synthesized.audioBase64,
             audioMimeType: synthesized.audioMimeType,
             ...(sessionEnded ? { sessionEnded: true } : {}),
+            ...(this.desktopOverlayActive(channel) ? { overlayActive: true } : {}),
           });
         });
       }
@@ -2423,6 +2454,10 @@ export class HeySovraService {
     }
 
     return '';
+  }
+
+  private desktopOverlayActive(channel: HeySovraChannel): boolean {
+    return channel === 'desktop' && Boolean(this.deps.isOverlayWindowVisible?.());
   }
 
   private async synthesizeReplyAudio(

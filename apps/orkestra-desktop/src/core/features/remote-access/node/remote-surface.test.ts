@@ -1329,14 +1329,27 @@ describe('remote surface allowlist', () => {
       });
     }
 
-    // Dar heySovra kanalı yalnızca heySovra.processVoiceClip kabul eder; diğer tüm prosedür ve konuları reddeder.
-    expect([...REMOTE_HEY_SOVRA_PROCEDURES]).toEqual(['heySovra.processVoiceClip']);
+    // Dar heySovra kanalı yalnızca heySovra.processVoiceClip ve heySovra.sendMessage kabul eder; diğer tüm prosedür ve konuları reddeder.
+    expect([...REMOTE_HEY_SOVRA_PROCEDURES]).toEqual([
+      'heySovra.processVoiceClip',
+      'heySovra.sendMessage',
+    ]);
     expect([...REMOTE_HEY_SOVRA_TOPICS]).toEqual([]);
     await expect(heySovraSurface.call('heySovra.processVoiceClip', validClip)).resolves.toBe(
       'called'
     );
+    await expect(
+      heySovraSurface.call('heySovra.sendMessage', { text: 'merhaba', source: 'wake-mobile' })
+    ).resolves.toBe('called');
+    expect(controllers.heySovra!.call).toHaveBeenLastCalledWith(
+      'sendMessage',
+      { text: 'merhaba', source: 'wake-mobile' },
+      undefined
+    );
     for (const path of [
-      ...Object.keys(REMOTE_ALLOWED_PROCEDURES).filter((p) => p !== 'heySovra.processVoiceClip'),
+      ...Object.keys(REMOTE_ALLOWED_PROCEDURES).filter(
+        (p) => p !== 'heySovra.processVoiceClip' && p !== 'heySovra.sendMessage'
+      ),
       ...Object.keys(REMOTE_ONLY_PROCEDURES),
       ...Object.keys(REMOTE_PHONE_CONTROL_PROCEDURES),
     ]) {

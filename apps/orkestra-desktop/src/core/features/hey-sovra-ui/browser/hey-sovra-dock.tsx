@@ -446,7 +446,9 @@ export function HeySovraDock({
                         : stateRef.current.dispatchPermissionMode,
                   };
                 }
-                playReplyAudio(resolvedMessageId, audioBase64, audioMimeType, isAnnouncement);
+                if (!event.overlayActive) {
+                  playReplyAudio(resolvedMessageId, audioBase64, audioMimeType, isAnnouncement);
+                }
               } else if (event.state) {
                 setState((prev) => mergeIncomingState(prev, event.state));
               }
@@ -457,6 +459,10 @@ export function HeySovraDock({
               setState((prev) => mergeIncomingState(prev, event.state));
             }
             if (event.type === 'wake') {
+              if (event.targetSurface === 'overlay' || event.overlayActive === true) {
+                setLocalError(null);
+                return;
+              }
               setOpen(true);
               setLocalError(null);
               if (event.autoListen === true && !event.daemonCapturing) {
@@ -466,7 +472,8 @@ export function HeySovraDock({
             }
             if (
               (event.type === 'reply' || event.type === 'task-dispatched') &&
-              event.message?.audioBase64
+              event.message?.audioBase64 &&
+              !event.overlayActive
             ) {
               playReplyAudio(
                 event.message.id,
@@ -474,7 +481,7 @@ export function HeySovraDock({
                 event.message.audioMimeType
               );
             }
-            if (event.type === 'reply' && isSessionEndedReply(event)) {
+            if (event.type === 'reply' && isSessionEndedReply(event) && !event.overlayActive) {
               closePanelRef.current();
             }
           },

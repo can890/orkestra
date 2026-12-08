@@ -19,6 +19,7 @@ import {
   isHeySovraNativeInAppListenAvailable,
   readHeySovraNativeStatus,
   requestHeySovraBatteryExemption,
+  requestHeySovraOverlayPermission,
   selectHeySovraConversation,
   sendHeySovraMessage,
   sendHeySovraVoiceClip,
@@ -1292,6 +1293,11 @@ export function HeySovraAssistant(props: HeySovraAssistantProps) {
     requestHeySovraBatteryExemption();
   }, []);
 
+  const handleRequestOverlayPermission = useCallback(() => {
+    triggerHaptic('light');
+    requestHeySovraOverlayPermission();
+  }, []);
+
   const isListeningNow = recording || (nativeStatus.running && nativeStatus.state === 'wake');
   const isThinkingNow = busy || state.busy || (nativeStatus.running && nativeStatus.state === 'thinking');
   const isSpeakingNow = speaking || (nativeStatus.running && nativeStatus.state === 'speaking');
@@ -1300,6 +1306,8 @@ export function HeySovraAssistant(props: HeySovraAssistantProps) {
     wakeArmed && (nativeStatus.state === 'offline' || nativeStatus.state === 'unsupported');
   const needsBatteryExemption =
     nativeStatus.supported && nativeStatus.enabled && !nativeStatus.ignoringBatteryOptimizations;
+  const needsOverlayPermission =
+    nativeStatus.supported && nativeStatus.enabled && nativeStatus.hasOverlayPermission === false;
   const dispatchAgents = state.dispatchAgents ?? [];
   const selectedDispatchAgent =
     dispatchAgents.find((agent) => agent.id === state.settings.dispatchProvider) ?? null;
@@ -1415,6 +1423,15 @@ export function HeySovraAssistant(props: HeySovraAssistantProps) {
                   </span>
                 </div>
                 <div className="hey-sovra-wake-actions">
+                  {needsOverlayPermission ? (
+                    <button
+                      type="button"
+                      className="hey-sovra-battery-btn"
+                      onClick={handleRequestOverlayPermission}
+                    >
+                      Üstte göster izni
+                    </button>
+                  ) : null}
                   {needsBatteryExemption ? (
                     <button
                       type="button"

@@ -146,6 +146,7 @@ export type HeySovraNativeStatus = {
   enabled: boolean;
   running: boolean;
   hasMicPermission: boolean;
+  hasOverlayPermission?: boolean;
   ignoringBatteryOptimizations: boolean;
   speakWhenLocked: boolean;
   state: HeySovraNativeState;
@@ -170,6 +171,7 @@ type HeySovraNativeBridgeApi = {
   setSpeakWhenLocked?: (enabled: boolean) => string;
   syncHosts?: (hostsJson: string) => boolean;
   requestBatteryOptimizationExemption?: () => boolean;
+  requestOverlayPermission?: () => boolean;
   triggerListen?: () => boolean;
   startInAppListen?: () => string;
   stopInAppListen?: () => void;
@@ -210,6 +212,7 @@ export const UNSUPPORTED_HEY_SOVRA_NATIVE: HeySovraNativeStatus = {
   enabled: false,
   running: false,
   hasMicPermission: false,
+  hasOverlayPermission: true,
   ignoringBatteryOptimizations: true,
   speakWhenLocked: true,
   state: 'off',
@@ -653,6 +656,7 @@ export function parseHeySovraNativeStatus(raw: unknown): HeySovraNativeStatus {
     enabled: parsed['enabled'] === true,
     running: parsed['running'] === true,
     hasMicPermission: parsed['hasMicPermission'] === true,
+    hasOverlayPermission: parsed['hasOverlayPermission'] !== false,
     ignoringBatteryOptimizations: parsed['ignoringBatteryOptimizations'] === true,
     speakWhenLocked: parsed['speakWhenLocked'] !== false,
     state,
@@ -713,6 +717,14 @@ export function setHeySovraSpeakWhenLocked(enabled: boolean): HeySovraNativeStat
 export function requestHeySovraBatteryExemption(): boolean {
   try {
     return nativeBridge()?.requestBatteryOptimizationExemption?.() === true;
+  } catch {
+    return false;
+  }
+}
+
+export function requestHeySovraOverlayPermission(): boolean {
+  try {
+    return nativeBridge()?.requestOverlayPermission?.() === true;
   } catch {
     return false;
   }

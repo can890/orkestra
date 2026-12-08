@@ -7,6 +7,7 @@
     <script>
       (function () {
         try {
+          var isOverlay = window.location.search.indexOf('surface=hey-sovra-overlay') !== -1;
           var raw = localStorage.getItem('orkestra-theme');
           var pref = raw ? JSON.parse(raw) : null;
           var effective =
@@ -21,13 +22,26 @@
           // paint (and the boot splash) match the persisted theme.
           var dark = effective === 'emdark';
           var style = document.documentElement.style;
-          style.backgroundColor = dark ? '#000000' : '#fcfcfc';
+          if (isOverlay) {
+            document.documentElement.classList.add('hey-sovra-overlay-surface');
+            style.backgroundColor = 'transparent';
+          } else {
+            style.backgroundColor = dark ? '#000000' : '#fcfcfc';
+          }
           style.setProperty('--boot-splash-bg', dark ? '#000000' : '#fcfcfc');
           style.setProperty('--boot-splash-fg', dark ? '#f5f5f7' : '#202020');
         } catch (_) {}
       })();
     </script>
     <style>
+      html.hey-sovra-overlay-surface,
+      html.hey-sovra-overlay-surface body {
+        background: transparent !important;
+        overflow: hidden;
+      }
+      html.hey-sovra-overlay-surface #boot-splash {
+        display: none !important;
+      }
       #boot-splash {
         position: fixed;
         inset: 0;

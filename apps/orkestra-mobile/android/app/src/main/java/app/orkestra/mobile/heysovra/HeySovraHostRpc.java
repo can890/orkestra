@@ -40,6 +40,7 @@ public final class HeySovraHostRpc {
     public static final String CHANNEL = "heySovra";
     public static final String EVENTS_TOPIC = "heySovra.events";
     public static final String PROCESS_VOICE_CLIP_PATH = "heySovra.processVoiceClip";
+    public static final String SEND_MESSAGE_PATH = "heySovra.sendMessage";
     public static final int MAX_PCM_BASE64_LENGTH = 2_400_000;
 
     public static final String STATE_CONNECTED = "connected";
@@ -110,6 +111,8 @@ public final class HeySovraHostRpc {
         public final String audioMimeType;
         public final String conversationId;
         public final boolean sessionEnded;
+        public final String dispatchedProjectName;
+        public final String dispatchedTaskTitle;
 
         private VoiceClipResponse(
                 boolean ok,
@@ -124,7 +127,9 @@ public final class HeySovraHostRpc {
                 String audioBase64,
                 String audioMimeType,
                 String conversationId,
-                boolean sessionEnded) {
+                boolean sessionEnded,
+                String dispatchedProjectName,
+                String dispatchedTaskTitle) {
             this.ok = ok;
             this.offline = offline;
             this.unsupported = unsupported;
@@ -138,18 +143,20 @@ public final class HeySovraHostRpc {
             this.audioMimeType = audioMimeType == null ? "" : audioMimeType;
             this.conversationId = conversationId == null ? "" : conversationId;
             this.sessionEnded = sessionEnded;
+            this.dispatchedProjectName = dispatchedProjectName == null ? "" : dispatchedProjectName;
+            this.dispatchedTaskTitle = dispatchedTaskTitle == null ? "" : dispatchedTaskTitle;
         }
 
         static VoiceClipResponse offline(String message) {
-            return new VoiceClipResponse(false, true, false, message, "", "", false, "", "", "", "", "", false);
+            return new VoiceClipResponse(false, true, false, message, "", "", false, "", "", "", "", "", false, "", "");
         }
 
         static VoiceClipResponse unsupported(String message) {
-            return new VoiceClipResponse(false, false, true, message, "", "", false, "", "", "", "", "", false);
+            return new VoiceClipResponse(false, false, true, message, "", "", false, "", "", "", "", "", false, "", "");
         }
 
         static VoiceClipResponse failure(String message) {
-            return new VoiceClipResponse(false, false, false, message, "", "", false, "", "", "", "", "", false);
+            return new VoiceClipResponse(false, false, false, message, "", "", false, "", "", "", "", "", false, "", "");
         }
     }
 
@@ -342,6 +349,47 @@ public final class HeySovraHostRpc {
             String msg = error.getMessage();
             logW("processVoiceClip error host=" + session.host.hostName
                     + " mode=" + mode + " err=" + error.getClass().getSimpleName() + ": " + msg);
+            return VoiceClipResponse.failure(msg != null && !msg.isEmpty() ? msg : "İstek tamamlanamadı");
+        }
+    }
+
+    /** Kayan overlay panelinden yazılan metni `heySovra.sendMessage` ile masaüstüne gönderir. */
+    public VoiceClipResponse sendMessage(String text, String source, boolean includeAudio) {
+        String cleanText = text == null ? "" : text.trim();
+        if (cleanText.isEmpty()) {
+            return VoiceClipResponse.failure("Boş mesaj gönderilemez");
+        }
+        if (cleanText.length() > 4_000) {
+            cleanText = cleanText.substring(0, 4_000);
+        }
+        long startedAt = System.currentTimeMillis();
+        ActiveSession session = waitForSession(6_000L);
+        if (session == null) {
+            if (STATE_UNSUPPORTED.equals(connectionState)) {
+                return VoiceClipResponse.unsupported("Masaüstü Hey Sovra kanalını desteklemiyor");
+            }
+            return VoiceClipResponse.offline("Masaüstü çevrimdışı");
+        }
+        try {
+            JSONObject input = new JSONObject()
+                    .put("text", cleanText)
+                    .put("source", source != null && !source.isEmpty() ? source : "wake-mobile")
+                    .put("includeAudio", includeAudio);
+            JSONObject result = session.call(SEND_MESSAGE_PATH, input, COMMAND_RPC_TIMEOUT_MS);
+            VoiceClipResponse parsed = parseSendMessageResponse(result, session.host.hostId, cleanText);
+            logI("sendMessage done host=" + session.host.hostName
+                    + " elapsedMs=" + (System.currentTimeMillis() - startedAt)
+                    + " ok=" + parsed.ok
+                    + " replyLen=" + parsed.reply.length()
+                    + " sessionEnded=" + parsed.sessionEnded
+                    + (parsed.error.isEmpty() ? "" : " err=" + parsed.error));
+            return parsed;
+        } catch (TimeoutException timeout) {
+            return VoiceClipResponse.failure("Masaüstü zamanında yanıt vermedi");
+        } catch (IOException io) {
+            return VoiceClipResponse.offline("Masaüstü bağlantısı koptu");
+        } catch (Exception error) {
+            String msg = error.getMessage();
             return VoiceClipResponse.failure(msg != null && !msg.isEmpty() ? msg : "İstek tamamlanamadı");
         }
     }
@@ -808,6 +856,9 @@ public final class HeySovraHostRpc {
         if (!sessionEnded && replyObj != null) {
             sessionEnded = "end_conversation".equals(replyObj.optString("intent", ""));
         }
+        JSONObject dispatchedObj = extractDispatchedTaskObject(payload, replyObj);
+        String dispatchedProjectName = dispatchedObj != null ? dispatchedObj.optString("projectName", "") : "";
+        String dispatchedTaskTitle = dispatchedObj != null ? dispatchedObj.optString("taskTitle", "") : "";
         return new VoiceClipResponse(
                 true,
                 false,
@@ -821,7 +872,71 @@ public final class HeySovraHostRpc {
                 audioBase64,
                 audioMimeType,
                 conversationId,
-                sessionEnded);
+                sessionEnded,
+                dispatchedProjectName,
+                dispatchedTaskTitle);
+    }
+
+    static VoiceClipResponse parseSendMessageResponse(JSONObject raw, String hostId, String userText) {
+        if (raw == null) return VoiceClipResponse.failure("Boş yanıt");
+        JSONObject payload = raw;
+        if (raw.has("success") && raw.opt("success") instanceof Boolean) {
+            if (!raw.optBoolean("success")) {
+                JSONObject err = raw.optJSONObject("error");
+                String msg = err != null ? err.optString("message", "İşlem reddedildi") : "İşlem reddedildi";
+                return VoiceClipResponse.failure(msg);
+            }
+            JSONObject data = raw.optJSONObject("data");
+            if (data != null) payload = data;
+        }
+        JSONObject messageObj = payload.optJSONObject("message");
+        String reply = messageObj != null
+                ? messageObj.optString("text", "")
+                : payload.optString("reply", "");
+        String audioBase64 = messageObj != null
+                ? messageObj.optString("audioBase64", "")
+                : payload.optString("audioBase64", "");
+        String audioMimeType = messageObj != null
+                ? messageObj.optString("audioMimeType", "")
+                : payload.optString("audioMimeType", "");
+        if (audioMimeType.isEmpty()) audioMimeType = "audio/wav";
+        String conversationId = extractConversationId(payload, messageObj);
+        boolean sessionEnded = payload.optBoolean("sessionEnded", false);
+        if (!sessionEnded && messageObj != null) {
+            sessionEnded = "end_conversation".equals(messageObj.optString("intent", ""));
+        }
+        JSONObject dispatchedObj = extractDispatchedTaskObject(payload, messageObj);
+        String dispatchedProjectName = dispatchedObj != null ? dispatchedObj.optString("projectName", "") : "";
+        String dispatchedTaskTitle = dispatchedObj != null ? dispatchedObj.optString("taskTitle", "") : "";
+        return new VoiceClipResponse(
+                true,
+                false,
+                false,
+                "",
+                hostId,
+                userText == null ? "" : userText,
+                false,
+                userText == null ? "" : userText,
+                reply,
+                audioBase64,
+                audioMimeType,
+                conversationId,
+                sessionEnded,
+                dispatchedProjectName,
+                dispatchedTaskTitle);
+    }
+
+    private static JSONObject extractDispatchedTaskObject(JSONObject payload, JSONObject messageObj) {
+        if (messageObj != null) {
+            JSONObject fromMsg = messageObj.optJSONObject("dispatchedTask");
+            if (fromMsg != null) return fromMsg;
+            JSONObject fromAction = messageObj.optJSONObject("action");
+            if (fromAction != null) return fromAction;
+        }
+        if (payload != null) {
+            return payload.optJSONObject("dispatchedTask");
+        }
+        return null;
     }
 
     private static String extractConversationId(JSONObject payload, JSONObject replyObj) {

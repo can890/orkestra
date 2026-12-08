@@ -32,4 +32,25 @@ contextBridge.exposeInMainWorld('electronAPI', {
   reportBootUsable: () => {
     ipcRenderer.send('orkestra:boot-usable-workspace');
   },
+  heySovraOverlay: {
+    hide: () => {
+      ipcRenderer.send('orkestra:hey-sovra-overlay:hide');
+    },
+    focus: () => {
+      ipcRenderer.send('orkestra:hey-sovra-overlay:focus');
+    },
+    openMainWindow: () => {
+      ipcRenderer.send('orkestra:hey-sovra-overlay:open-main');
+    },
+    openTask: (task: { projectId: string; taskId: string; conversationId: string }) => {
+      ipcRenderer.send('orkestra:hey-sovra-overlay:open-task', task);
+    },
+    onVisibilityChange: (callback: (visible: boolean) => void) => {
+      const listener = (_event: unknown, visible: boolean) => callback(Boolean(visible));
+      ipcRenderer.on('orkestra:hey-sovra-overlay:visibility', listener);
+      return () => {
+        ipcRenderer.removeListener('orkestra:hey-sovra-overlay:visibility', listener);
+      };
+    },
+  },
 });

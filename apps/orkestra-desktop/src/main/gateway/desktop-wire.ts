@@ -9,6 +9,7 @@ import { ipcMain, MessageChannelMain, type IpcMainInvokeEvent } from 'electron';
 import { DESKTOP_WIRE_CHANNEL } from '@core/manifests/shared/wire-channels';
 import type { ControllersBundle } from '@main/bootstrap/boot/phases/controllers';
 import { appScope } from '@main/bootstrap/core/app-scope';
+import { getHeySovraOverlayWindowId } from '@main/host/hey-sovra-overlay-window';
 import { getMainWindow, getRendererUrl } from '@main/host/window';
 import { log } from '@main/lib/logger';
 import { isTrustedWireSender } from './wire-sender-policy';
@@ -48,6 +49,7 @@ function assertTrustedWireSender(event: IpcMainInvokeEvent): void {
   const trusted = isTrustedWireSender({
     senderId: event.sender.id,
     mainWindowId: mainWindow && !mainWindow.isDestroyed() ? mainWindow.webContents.id : null,
+    overlayWindowId: getHeySovraOverlayWindowId(),
     isMainFrame: frame !== null && frame.parent === null,
     frameUrl: frame?.url ?? '',
     rendererUrl: getRendererUrl(),

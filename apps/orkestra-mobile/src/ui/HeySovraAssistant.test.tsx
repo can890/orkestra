@@ -820,4 +820,83 @@ describe('HeySovraAssistant announcements and task completion toggle', () => {
     addSpy.mockRestore();
     removeSpy.mockRestore();
   });
+
+  it('shows overlay permission button when native wake is enabled without SYSTEM_ALERT_WINDOW', async () => {
+    const reqOverlaySpy = vi.fn(() => true);
+    (window as unknown as { SovraHeySovra?: Record<string, unknown> }).SovraHeySovra = {
+      getStatusJson: () =>
+        JSON.stringify({
+          supported: true,
+          enabled: true,
+          running: true,
+          hasMicPermission: true,
+          hasOverlayPermission: false,
+          ignoringBatteryOptimizations: true,
+          speakWhenLocked: true,
+          state: 'listening',
+          lastTranscript: '',
+          lastReply: '',
+          lastError: '',
+          lastConversationId: '',
+          lastHostId: '',
+        }),
+      requestOverlayPermission: reqOverlaySpy,
+    };
+
+    const connection: HeySovraConnection = {
+      call: vi.fn(async () => ({
+        messages: [],
+        settings: {
+          wakeWordEnabled: false,
+          autoSpeakReplies: true,
+          announceTaskCompletions: true,
+          atlasAccessEnabled: true,
+          dispatchProvider: null,
+          dispatchModel: null,
+          dispatchEffort: null,
+          dispatchPermissionMode: null,
+          modelId: 'gemini-4-hydrogen-low',
+        },
+        busy: false,
+        modelLabel: 'Hydrogen',
+        conversations: [],
+        dispatchAgents: [],
+      })),
+      attach: vi.fn(async () => () => {}),
+    };
+
+    activeHost = document.createElement('div');
+    document.body.appendChild(activeHost);
+    activeRoot = createRoot(activeHost);
+
+    await act(async () => {
+      activeRoot?.render(
+        <HeySovraAssistant
+          connection={connection}
+          hosts={[]}
+          connected={true}
+          inChat={false}
+          onOpenConversation={() => {}}
+        />
+      );
+      await Promise.resolve();
+    });
+
+    const orb = activeHost.querySelector('button.hey-sovra-orb') as HTMLButtonElement | null;
+    await act(async () => {
+      orb?.click();
+      await Promise.resolve();
+    });
+
+    const btn = Array.from(activeHost.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('Üstte göster izni')
+    ) as HTMLButtonElement | undefined;
+    expect(btn).toBeDefined();
+    await act(async () => {
+      btn?.click();
+    });
+    expect(reqOverlaySpy).toHaveBeenCalledTimes(1);
+
+    delete (window as unknown as { SovraHeySovra?: unknown }).SovraHeySovra;
+  });
 });

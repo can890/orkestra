@@ -145,6 +145,9 @@ function createFixture(overrides?: {
   readConversationLatestReply?: (conversationId: string) => Promise<string | null>;
   resolveConversationMeta?: (conversationId: string) => Promise<HeySovraConversationMeta | null>;
   hasDesktopWindowOpen?: () => boolean;
+  showOverlayWindow?: (options?: { focus?: boolean }) => void;
+  hideOverlayWindow?: () => void;
+  isOverlayWindowVisible?: () => boolean;
   playHostAudioFallback?: (audioBytes: Uint8Array, mimeType: string) => Promise<void>;
   subscribeEvents?: boolean;
   transcript?: string;
@@ -287,6 +290,11 @@ function createFixture(overrides?: {
     replyReadRetryDelaysMs: [5, 5],
     daemon,
     showMainWindow,
+    ...(overrides?.showOverlayWindow ? { showOverlayWindow: overrides.showOverlayWindow } : {}),
+    ...(overrides?.hideOverlayWindow ? { hideOverlayWindow: overrides.hideOverlayWindow } : {}),
+    ...(overrides?.isOverlayWindowVisible
+      ? { isOverlayWindowVisible: overrides.isOverlayWindowVisible }
+      : {}),
     listenWatchdogMs: overrides?.listenWatchdogMs,
     busyWatchdogMs: overrides?.busyWatchdogMs,
     now: overrides?.now ?? (() => 1_700_000_000_000),
@@ -1695,6 +1703,59 @@ describe('HeySovraService', () => {
     expect(res.sessionEnded).toBeUndefined();
     expect(res.message.intent).toBe('dispatch_project_task');
     expect(res.state.messages).toHaveLength(2);
+
+    f.unsub();
+    f.service.dispose();
+  });
+
+  it('opens the floating overlay instead of main window when overlay hooks are injected and marks overlayActive', async () => {
+    let overlayVisible = false;
+    const showOverlayWindow = vi.fn(() => {
+      overlayVisible = true;
+    });
+    const hideOverlayWindow = vi.fn(() => {
+      overlayVisible = false;
+    });
+    const f = createFixture({
+      decision: {
+        intent: 'chat',
+        reply: 'Buradayım, seni dinliyorum.',
+      },
+      showOverlayWindow,
+      hideOverlayWindow,
+      isOverlayWindowVisible: () => overlayVisible,
+    });
+
+    await f.service.triggerWake({ source: 'daemon', phase: 'listening', daemonCapturing: true });
+    expect(showOverlayWindow).toHaveBeenCalledWith({ focus: false });
+    expect(f.showMainWindow).not.toHaveBeenCalled();
+    expect(
+      f.events.some(
+        (ev) =>
+          ev.type === 'wake' &&
+          ev.targetSurface === 'overlay' &&
+          ev.overlayActive === true
+      )
+    ).toBe(true);
+
+    const replyOut = await f.service.sendMessage({
+      text: 'Selam',
+      source: 'desktop',
+      includeAudio: false,
+    });
+    expect(replyOut.message.text).toBe('Buradayım, seni dinliyorum.');
+    expect(
+      f.events.some(
+        (ev) =>
+          ev.type === 'reply' &&
+          ev.channel === 'desktop' &&
+          ev.overlayActive === true
+      )
+    ).toBe(true);
+
+    await f.service.triggerWake({ source: 'daemon', phase: 'cancelled' });
+    expect(hideOverlayWindow).toHaveBeenCalledTimes(1);
+    expect(overlayVisible).toBe(false);
 
     f.unsub();
     f.service.dispose();

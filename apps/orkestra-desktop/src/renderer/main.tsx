@@ -61,6 +61,7 @@ import { seedDesktopWire } from '@renderer/lib/runtime/seed-desktop-wire';
 import { seedRendererNavigationHost } from '@renderer/lib/runtime/seed-navigation-host';
 import { initRendererPerfVitals } from '@renderer/utils/perf-vitals';
 import { initNotificationDeliveryListener } from '@root/src/core/services/notifications/browser';
+import { HeySovraOverlayApp } from '@core/features/hey-sovra-ui/browser/hey-sovra-overlay';
 import { App } from './App';
 import { wireNavigationTelemetry } from './lib/stores/navigation-telemetry';
 
@@ -78,7 +79,30 @@ function bootMark(mark: string, extra?: Record<string, unknown>): void {
   lastBootMarkAt = now;
 }
 
+function isHeySovraOverlaySurface(): boolean {
+  try {
+    return new URLSearchParams(window.location.search).get('surface') === 'hey-sovra-overlay';
+  } catch {
+    return false;
+  }
+}
+
+async function bootstrapHeySovraOverlay() {
+  document.documentElement.classList.add('hey-sovra-overlay-surface');
+  seedDesktopWire();
+  dismissBootSplash();
+  ReactDOM.createRoot(document.getElementById('root') as HTMLElement).render(
+    <ErrorBoundary>
+      <HeySovraOverlayApp />
+    </ErrorBoundary>
+  );
+}
+
 async function bootstrap() {
+  if (isHeySovraOverlaySurface()) {
+    await bootstrapHeySovraOverlay();
+    return;
+  }
   bootMark('bootstrap-start');
   // The static splash from index.html is already painted; wire its watchdog
   // escape hatch before anything that could block.

@@ -21,6 +21,44 @@ describe('isTrustedWireSender', () => {
     ).toBe(true);
   });
 
+  it('accepts the Hey Sovra floating overlay window renderer on the same internal origin', () => {
+    expect(
+      isTrustedWireSender({
+        ...trusted,
+        senderId: 42,
+        overlayWindowId: 42,
+        frameUrl: 'app://orkestra/index.html?surface=hey-sovra-overlay',
+      })
+    ).toBe(true);
+    expect(
+      isTrustedWireSender({
+        ...trusted,
+        senderId: 42,
+        mainWindowId: null,
+        overlayWindowId: 42,
+        frameUrl: 'http://localhost:5173/?surface=hey-sovra-overlay',
+        rendererUrl: 'http://localhost:5173/index.html',
+      })
+    ).toBe(true);
+    expect(
+      isTrustedWireSender({
+        ...trusted,
+        senderId: 42,
+        overlayWindowId: 42,
+        isMainFrame: false,
+        frameUrl: 'app://orkestra/index.html?surface=hey-sovra-overlay',
+      })
+    ).toBe(false);
+    expect(
+      isTrustedWireSender({
+        ...trusted,
+        senderId: 42,
+        overlayWindowId: 42,
+        frameUrl: 'https://evil.example/index.html?surface=hey-sovra-overlay',
+      })
+    ).toBe(false);
+  });
+
   it('refuses every other sender', () => {
     // Başka bir pencere / misafir içerik
     expect(isTrustedWireSender({ ...trusted, senderId: 7 })).toBe(false);

@@ -208,6 +208,27 @@ public final class HeySovraBridge {
         }
     }
 
+    @JavascriptInterface
+    public boolean requestOverlayPermission() {
+        activity.runOnUiThread(() -> {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !Settings.canDrawOverlays(activity)) {
+                try {
+                    Intent overlayIntent = new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION)
+                            .setData(Uri.parse("package:" + activity.getPackageName()));
+                    activity.startActivity(overlayIntent);
+                    return;
+                } catch (RuntimeException ignored) {
+                }
+            }
+            try {
+                activity.startActivity(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS)
+                        .setData(Uri.parse("package:" + activity.getPackageName())));
+            } catch (RuntimeException ignored) {
+            }
+        });
+        return true;
+    }
+
     @SuppressLint("BatteryLife")
     @JavascriptInterface
     public boolean requestBatteryOptimizationExemption() {
@@ -590,6 +611,7 @@ public final class HeySovraBridge {
             out.put("enabled", prefs.isEnabled());
             out.put("running", running);
             out.put("hasMicPermission", hasMicPermission(context));
+            out.put("hasOverlayPermission", hasOverlayPermission(context));
             out.put("ignoringBatteryOptimizations", isIgnoringBatteryOptimizations(context));
             out.put("speakWhenLocked", prefs.isSpeakWhenLocked());
             out.put("state", state);
@@ -601,6 +623,11 @@ public final class HeySovraBridge {
         } catch (Exception ignored) {
         }
         return out;
+    }
+
+    public static boolean hasOverlayPermission(Context context) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return true;
+        return context != null && Settings.canDrawOverlays(context);
     }
 
     private static boolean hasMicPermission(Context context) {

@@ -6,6 +6,13 @@ declare global {
       onBootStuck: (callback: (payload: { stuckPhase: string }) => void) => () => void;
       requestBootEscape: (action: 'restart' | 'open-recovery') => Promise<void>;
       reportBootUsable: () => void;
+      heySovraOverlay?: {
+        hide: () => void;
+        focus: () => void;
+        openMainWindow: () => void;
+        openTask: (task: { projectId: string; taskId: string; conversationId: string }) => void;
+        onVisibilityChange: (callback: (visible: boolean) => void) => () => void;
+      };
     };
   }
 }

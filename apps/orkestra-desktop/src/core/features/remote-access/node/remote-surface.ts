@@ -732,12 +732,14 @@ export const REMOTE_NOTIFICATIONS_TOPICS: ReadonlySet<string> = new Set(['agentA
 
 /**
  * Telefonun arka plan Hey Sovra uyandırma servisinin yardımcı kanalı (`heySovra`) yalnızca
- * ses klibi işleme yordamını (`heySovra.processVoiceClip`) görür; canlı konu yoktur.
+ * ses klibi işleme (`heySovra.processVoiceClip`) ve kayan alt panelden yazılı mesaj gönderme
+ * (`heySovra.sendMessage`) yordamlarını görür; canlı konu yoktur.
  * `notifications` kanalından ayrı tutularak aynı cihazda iki arka plan servisinin birbirini
  * `4409` ile düşürmesi engellenir.
  */
 export const REMOTE_HEY_SOVRA_PROCEDURES: ReadonlySet<string> = new Set([
   'heySovra.processVoiceClip',
+  'heySovra.sendMessage',
 ]);
 export const REMOTE_HEY_SOVRA_TOPICS: ReadonlySet<string> = new Set<string>();
 

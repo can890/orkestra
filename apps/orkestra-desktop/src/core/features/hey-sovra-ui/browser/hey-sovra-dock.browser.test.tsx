@@ -1232,4 +1232,44 @@ describe('HeySovraDock — yüzen mini küre ve kompakt sohbet paneli', () => {
       expect(screen.container.querySelector('[data-testid="hey-sovra-panel"]')).toBeNull();
     });
   });
+
+  it('kayan overlay aktifken wake olayında paneli açmaz ve audio olayında çift ses çalmaz', async () => {
+    const audioSpy = {
+      play: vi.fn(async () => {}),
+      stop: vi.fn(),
+      subscribe: () => () => {},
+    } as unknown as HeySovraAudioPlayer;
+
+    const screen = await render(<HeySovraDock audioPlayer={audioSpy} />);
+
+    await vi.waitFor(() => {
+      expect(eventListeners.length).toBe(1);
+    });
+
+    eventListeners[0]?.({
+      type: 'wake',
+      channel: 'desktop',
+      targetSurface: 'overlay',
+      overlayActive: true,
+      autoListen: true,
+      state: {
+        ...currentState,
+        listeningState: 'listening',
+      },
+    });
+
+    eventListeners[0]?.({
+      type: 'audio',
+      channel: 'desktop',
+      overlayActive: true,
+      messageId: 'm-overlay-audio',
+      audioBase64: 'UklGRg==',
+      audioMimeType: 'audio/wav',
+      state: currentState,
+    });
+
+    await new Promise((r) => setTimeout(r, 40));
+    expect(screen.container.querySelector('[data-testid="hey-sovra-panel"]')).toBeNull();
+    expect((audioSpy.play as unknown as ReturnType<typeof vi.fn>)).not.toHaveBeenCalled();
+  });
 });
