@@ -169,6 +169,48 @@ describe('MacWakeDaemonController', () => {
       commandText: 'Can Seller AI testleri çalıştır',
     });
 
+    // İki aşamalı uyandırma fazları (listening / cancelled) doğru ayrıştırılır
+    const listeningRes = await fetch(`http://127.0.0.1:${bridge!.port}/wake`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${bridge!.token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ phase: 'listening', daemonCapturing: true }),
+    });
+    expect(listeningRes.status).toBe(200);
+    expect(onWake).toHaveBeenLastCalledWith({
+      source: 'daemon',
+      phase: 'listening',
+      daemonCapturing: true,
+    });
+
+    const cancelRes = await fetch(`http://127.0.0.1:${bridge!.port}/wake`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${bridge!.token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ phase: 'cancelled' }),
+    });
+    expect(cancelRes.status).toBe(200);
+    expect(onWake).toHaveBeenLastCalledWith({
+      source: 'daemon',
+      phase: 'cancelled',
+    });
+
+    // Yankı bastırma ve proje anahtar kelimeleri köprü JSON dosyalarına yazılır
+    await controller.updateBridgeMeta({
+      suppressUntilMs: 1_700_000_005_000,
+      hotwords: ['Hey Sovra', 'Sovra', 'cansellerai', 'cansellerai', ' '],
+    });
+    const writtenPrimary = JSON.parse(fs.files.get(controller.primaryBridgePath)!.content) as {
+      suppressUntilMs: number;
+      hotwords: string[];
+    };
+    expect(writtenPrimary.suppressUntilMs).toBe(1_700_000_005_000);
+    expect(writtenPrimary.hotwords).toEqual(['Hey Sovra', 'Sovra', 'cansellerai']);
+
     await controller.stopBridge();
     expect(fs.files.has(controller.primaryBridgePath)).toBe(false);
   });

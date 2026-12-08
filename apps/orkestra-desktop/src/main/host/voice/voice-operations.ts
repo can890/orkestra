@@ -54,6 +54,7 @@ export function isSecureStorageAvailable(): boolean {
 export type VoiceRuntimeBundle = {
   readonly voiceOperations: VoiceService;
   readonly streamingStt: StreamingSttRunner;
+  readonly localTts: LocalTtsRunner;
 };
 
 export function createVoiceRuntime(db: AppDb, scope?: Scope): VoiceRuntimeBundle {
@@ -91,7 +92,7 @@ export function createVoiceRuntime(db: AppDb, scope?: Scope): VoiceRuntimeBundle
     localTts,
     logger: log,
   });
-  return { voiceOperations, streamingStt };
+  return { voiceOperations, streamingStt, localTts };
 }
 
 export function createVoiceOperations(db: AppDb, scope?: Scope): VoiceService {

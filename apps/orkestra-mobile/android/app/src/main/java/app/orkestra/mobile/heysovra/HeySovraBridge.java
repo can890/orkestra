@@ -6,10 +6,12 @@ import android.app.Activity;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
+import android.media.AudioRecord;
 import android.net.Uri;
 import android.os.Build;
 import android.os.PowerManager;
 import android.provider.Settings;
+import android.util.Log;
 import android.webkit.JavascriptInterface;
 import android.webkit.WebView;
 import androidx.core.app.ActivityCompat;
@@ -31,6 +33,7 @@ import org.json.JSONObject;
  * - Durum değişikliklerini `window.__sovraHeySovraEvent(...)` üzerinden canlı yayınlar.
  */
 public final class HeySovraBridge {
+    private static final String TAG = "HeySovraBridge";
     public static final int REQ_RECORD_AUDIO = 4209;
 
     public interface WebViewProvider {
@@ -46,6 +49,11 @@ public final class HeySovraBridge {
 
     private volatile boolean pendingEnableAfterPermission = false;
     private volatile boolean pendingListenAfterPermission = false;
+    private volatile boolean pendingInAppListenAfterPermission = false;
+    private final Object standaloneLock = new Object();
+    private Thread standaloneThread = null;
+    private volatile HeySovraWakeService.InAppCaptureSession standaloneSession = null;
+    private volatile boolean inAppUsingService = false;
     private final AtomicReference<String> pendingOpenJson = new AtomicReference<>(null);
     private final AtomicLong nextOpenToken = new AtomicLong(1);
 
@@ -57,6 +65,7 @@ public final class HeySovraBridge {
     }
 
     public void destroy() {
+        cancelInAppListen();
         HeySovraBridge current = activeInstance.get();
         if (current == this) {
             activeInstance = new WeakReference<>(null);
@@ -106,8 +115,10 @@ public final class HeySovraBridge {
 
         boolean wantEnable = pendingEnableAfterPermission;
         boolean wantListen = pendingListenAfterPermission;
+        boolean wantInApp = pendingInAppListenAfterPermission;
         pendingEnableAfterPermission = false;
         pendingListenAfterPermission = false;
+        pendingInAppListenAfterPermission = false;
 
         if (granted) {
             prefs.setLastError("");
@@ -122,9 +133,17 @@ public final class HeySovraBridge {
             if (wantListen) {
                 HeySovraWakeService.manualListen(activity);
             }
+            if (wantInApp) {
+                beginInAppListenInternal();
+            }
         } else {
-            prefs.setEnabled(false);
+            if (wantEnable) {
+                prefs.setEnabled(false);
+            }
             prefs.setLastError("Mikrofon izni verilmedi");
+            if (wantInApp) {
+                emitInAppError("Mikrofon izni verilmedi.");
+            }
         }
         emitStatusUpdate();
         return true;
@@ -227,6 +246,255 @@ public final class HeySovraBridge {
         return true;
     }
 
+    /**
+     * Uygulama içi mikrofon tuşu için yerel Android ses kaydını başlatır.
+     * Arka plan servisi açıksa mevcut açık AudioRecord'u çakışmasız paylaşır; kapalıysa
+     * bağımsız yerel AudioRecord iş parçacığı açar.
+     */
+    @JavascriptInterface
+    public String startInAppListen() {
+        if (!hasMicPermission(activity)) {
+            pendingInAppListenAfterPermission = true;
+            activity.runOnUiThread(() -> ActivityCompat.requestPermissions(
+                    activity,
+                    new String[]{Manifest.permission.RECORD_AUDIO},
+                    REQ_RECORD_AUDIO));
+            return buildInAppStartResponse(false, true, "");
+        }
+        String err = beginInAppListenInternal();
+        if (err != null) {
+            return buildInAppStartResponse(false, false, err);
+        }
+        return buildInAppStartResponse(true, false, "");
+    }
+
+    @JavascriptInterface
+    public void stopInAppListen() {
+        if (inAppUsingService) {
+            HeySovraWakeService.stopInAppCapture();
+        }
+        HeySovraWakeService.InAppCaptureSession session = standaloneSession;
+        if (session != null) {
+            session.stopRequested = true;
+        }
+    }
+
+    @JavascriptInterface
+    public void cancelInAppListen() {
+        pendingInAppListenAfterPermission = false;
+        if (inAppUsingService) {
+            inAppUsingService = false;
+            HeySovraWakeService.cancelInAppCapture();
+        }
+        synchronized (standaloneLock) {
+            HeySovraWakeService.InAppCaptureSession session = standaloneSession;
+            if (session != null) {
+                session.cancelRequested = true;
+                session.stopRequested = true;
+            }
+            if (standaloneThread != null && standaloneThread.isAlive()) {
+                standaloneThread.interrupt();
+            }
+        }
+    }
+
+    private String beginInAppListenInternal() {
+        // Önceki açık oturum varsa temizle.
+        cancelStandaloneOnly();
+        HeySovraWakeService.InAppCaptureCallback callback = new HeySovraWakeService.InAppCaptureCallback() {
+            @Override
+            public void onStarted() {
+                emitInAppEvent("inapp-started", null);
+            }
+
+            @Override
+            public void onLevel(float level) {
+                try {
+                    emitInAppEvent("inapp-level", new JSONObject().put("level", level));
+                } catch (Exception ignored) {
+                }
+            }
+
+            @Override
+            public void onCaptured(String pcm16Base64, int sampleRate, int durationMs) {
+                inAppUsingService = false;
+                try {
+                    emitInAppEvent(
+                            "inapp-captured",
+                            new JSONObject()
+                                    .put("pcm16Base64", pcm16Base64)
+                                    .put("sampleRate", sampleRate)
+                                    .put("durationMs", durationMs));
+                } catch (Exception ignored) {
+                }
+            }
+
+            @Override
+            public void onEmpty() {
+                inAppUsingService = false;
+                try {
+                    emitInAppEvent(
+                            "inapp-empty",
+                            new JSONObject().put("message", "Konuşma algılanamadı, tekrar dene."));
+                } catch (Exception ignored) {
+                }
+            }
+
+            @Override
+            public void onCancelled() {
+                inAppUsingService = false;
+                emitInAppEvent("inapp-cancelled", null);
+            }
+
+            @Override
+            public void onError(String message) {
+                inAppUsingService = false;
+                emitInAppError(message != null && !message.isEmpty() ? message : "Mikrofon erişimi açılamadı.");
+            }
+        };
+
+        if (HeySovraWakeService.isRunning() && HeySovraWakeService.requestInAppCapture(callback)) {
+            inAppUsingService = true;
+            logI("Started in-app listen via shared HeySovraWakeService AudioRecord");
+            return null;
+        }
+
+        inAppUsingService = false;
+        HeySovraWakeService.InAppCaptureSession session = new HeySovraWakeService.InAppCaptureSession(callback);
+        synchronized (standaloneLock) {
+            Thread previousWorker = standaloneThread;
+            standaloneSession = session;
+            Thread worker = new Thread(() -> {
+                if (previousWorker != null && previousWorker.isAlive()) {
+                    try {
+                        previousWorker.join(400L);
+                    } catch (InterruptedException ignored) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
+                if (session.cancelRequested) {
+                    clearStandaloneRef(session);
+                    return;
+                }
+                runStandaloneInAppCapture(session);
+            }, "heysovra-inapp-mic");
+            worker.setPriority(Thread.NORM_PRIORITY + 1);
+            standaloneThread = worker;
+            worker.start();
+        }
+        logI("Started in-app listen via standalone native AudioRecord");
+        return null;
+    }
+
+    private void cancelStandaloneOnly() {
+        synchronized (standaloneLock) {
+            HeySovraWakeService.InAppCaptureSession session = standaloneSession;
+            if (session != null) {
+                session.cancelRequested = true;
+                session.stopRequested = true;
+            }
+            if (standaloneThread != null && standaloneThread.isAlive()) {
+                standaloneThread.interrupt();
+            }
+        }
+    }
+
+    private void runStandaloneInAppCapture(HeySovraWakeService.InAppCaptureSession session) {
+        AudioRecord recorder = HeySovraAudioUtils.openBestAudioRecord(
+                activity.getApplicationContext(),
+                HeySovraWakeService.SAMPLE_RATE,
+                HeySovraWakeService.BLOCK_SAMPLES);
+        if (recorder == null) {
+            logW("Standalone AudioRecord open failed");
+            if (!session.cancelRequested) {
+                session.callback.onError("Mikrofon başlatılamadı.");
+            } else {
+                session.callback.onCancelled();
+            }
+            clearStandaloneRef(session);
+            return;
+        }
+        short[] block = new short[HeySovraWakeService.BLOCK_SAMPLES];
+        try {
+            recorder.startRecording();
+            HeySovraWakeService.runInAppCaptureWithRecorder(
+                    recorder,
+                    block,
+                    HeySovraWakeService.INITIAL_NOISE_FLOOR,
+                    session,
+                    () -> activity.isFinishing() || activity.isDestroyed());
+        } catch (Throwable error) {
+            logW("Standalone in-app capture failed: " + error.getClass().getSimpleName() + ": " + error.getMessage());
+            if (!session.cancelRequested) {
+                session.callback.onError("Mikrofon kaydı kesildi.");
+            } else {
+                session.callback.onCancelled();
+            }
+        } finally {
+            try {
+                recorder.stop();
+            } catch (Throwable ignored) {
+            }
+            try {
+                recorder.release();
+            } catch (Throwable ignored) {
+            }
+            clearStandaloneRef(session);
+        }
+    }
+
+    private void clearStandaloneRef(HeySovraWakeService.InAppCaptureSession session) {
+        synchronized (standaloneLock) {
+            if (standaloneSession == session) {
+                standaloneSession = null;
+            }
+            if (standaloneThread == Thread.currentThread()) {
+                standaloneThread = null;
+            }
+        }
+    }
+
+    private void emitInAppEvent(String type, JSONObject extra) {
+        try {
+            JSONObject payload = extra != null ? extra : new JSONObject();
+            payload.put("type", type);
+            postJsEvent(payload);
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void emitInAppError(String message) {
+        try {
+            emitInAppEvent("inapp-error", new JSONObject().put("error", message));
+        } catch (Exception ignored) {
+        }
+    }
+
+    private static String buildInAppStartResponse(boolean ok, boolean pendingPermission, String error) {
+        try {
+            JSONObject obj = new JSONObject().put("ok", ok);
+            if (pendingPermission) obj.put("pendingPermission", true);
+            if (error != null && !error.isEmpty()) obj.put("error", error);
+            return obj.toString();
+        } catch (Exception ignored) {
+            return ok ? "{\"ok\":true}" : "{\"ok\":false}";
+        }
+    }
+
+    private static void logI(String message) {
+        try {
+            Log.i(TAG, message);
+        } catch (RuntimeException ignored) {
+        }
+    }
+
+    private static void logW(String message) {
+        try {
+            Log.w(TAG, message);
+        } catch (RuntimeException ignored) {
+        }
+    }
+
     @JavascriptInterface
     public boolean speakText(String text) {
         if (text == null || text.trim().isEmpty()) return false;
@@ -291,7 +559,9 @@ public final class HeySovraBridge {
         if (activity.isFinishing() || activity.isDestroyed()) return;
         WebView webView = webViewProvider.getWebView();
         if (webView == null) return;
-        String json = payload.toString();
+        String json = payload.toString()
+                .replace("\u2028", "\\u2028")
+                .replace("\u2029", "\\u2029");
         String script = "(function(){ try { var d = " + json
                 + "; if (typeof window.__sovraHeySovraEvent === 'function') window.__sovraHeySovraEvent(d);"
                 + " window.dispatchEvent(new CustomEvent('sovra:hey-sovra', { detail: d })); } catch(e){} })()";

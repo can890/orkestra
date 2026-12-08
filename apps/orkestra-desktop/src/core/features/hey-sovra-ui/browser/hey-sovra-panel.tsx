@@ -109,9 +109,13 @@ export function HeySovraPanel({
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
 
   const isBackgroundActive = state.wakeWordEnabled || state.backgroundDaemonRunning;
+  const isListening =
+    isRecording ||
+    state.listeningState === 'listening' ||
+    state.listeningState === 'wake-detected';
   const isSpeaking = playingMessageId !== null || state.listeningState === 'speaking';
   const isThinking = state.busy || state.listeningState === 'thinking';
-  const isLiveOrb = isRecording || isSpeaking || isThinking;
+  const isLiveOrb = isListening || isSpeaking || isThinking;
   const visibleError = localError || state.lastError;
   const canSend = draft.trim().length > 0 && !state.busy;
 
@@ -119,7 +123,7 @@ export function HeySovraPanel({
     const container = listRef.current;
     if (!container) return;
     container.scrollTop = container.scrollHeight;
-  }, [state.messages.length, isThinking, isRecording]);
+  }, [state.messages.length, isThinking, isListening]);
 
   useEffect(() => {
     const el = textareaRef.current;
@@ -267,7 +271,7 @@ export function HeySovraPanel({
       >
         {state.messages.length === 0 ? (
           <div className="my-auto flex flex-col items-center px-2 py-4 text-center">
-            <HeySovraMiniGlyph active={isRecording} audioLevel={audioLevel} size="md" />
+            <HeySovraMiniGlyph active={isListening} audioLevel={audioLevel} size="md" />
             <p className="mt-3 text-[13px] font-medium text-foreground">
               Selam! Bir şeye hemen bakalım mı?
             </p>
@@ -361,25 +365,32 @@ export function HeySovraPanel({
           })
         )}
 
-        {isRecording && (
-          <div className="flex items-center gap-2 self-start rounded-2xl border border-sky-300/45 bg-sky-400/10 px-3 py-1.5 text-[11.5px] text-sky-800 dark:text-sky-200">
+        {isListening && (
+          <div
+            data-testid="hey-sovra-listening-banner"
+            className="flex items-center gap-2 self-start rounded-2xl border border-sky-300/45 bg-sky-400/10 px-3 py-1.5 text-[11.5px] text-sky-800 dark:text-sky-200"
+          >
             <span aria-hidden="true" className="flex items-center gap-[2px]">
               {[0, 1, 2].map((bar) => (
                 <span
                   key={bar}
                   className="hey-sovra-wave-bar w-[2px] rounded-full bg-current"
                   style={{
-                    height: `${Math.round(8 + audioLevel * (bar === 1 ? 8 : 5))}px`,
+                    height: `${Math.round((bar === 1 ? 11 : 8) + audioLevel * (bar === 1 ? 8 : 5))}px`,
                     animationDelay: `${bar * 130}ms`,
                   }}
                 />
               ))}
             </span>
-            <span>Dinliyorum… sessizleşince gönderirim</span>
+            <span>
+              {isRecording
+                ? 'Dinliyorum… sessizleşince gönderirim'
+                : 'Dinliyorum… konuşabilirsin'}
+            </span>
           </div>
         )}
 
-        {isThinking && !isRecording && (
+        {isThinking && !isListening && (
           <div className="flex items-center gap-2 self-start rounded-2xl border border-border/65 bg-muted/60 px-3 py-1.5 text-[11.5px] text-muted-foreground">
             <span aria-hidden="true" className="flex items-center gap-1">
               {[0, 1, 2].map((dot) => (
@@ -432,25 +443,37 @@ export function HeySovraPanel({
           <button
             type="button"
             data-testid="hey-sovra-mic-button"
-            aria-label={isRecording ? 'Kaydı durdur ve gönder' : 'Sesli konuş'}
-            aria-pressed={isRecording}
-            title={isRecording ? 'Bitir ve gönder' : 'Mikrofonla konuş'}
+            aria-label={
+              isRecording
+                ? 'Kaydı durdur ve gönder'
+                : isListening
+                  ? 'Dinlemeyi iptal et'
+                  : 'Sesli konuş'
+            }
+            aria-pressed={isListening}
+            title={
+              isRecording
+                ? 'Bitir ve gönder'
+                : isListening
+                  ? 'Dinlemeyi durdur'
+                  : 'Mikrofonla konuş'
+            }
             onClick={onToggleMic}
             className={cn(
               'relative flex size-10 shrink-0 items-center justify-center rounded-full border transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-300/60',
-              isRecording
+              isListening
                 ? 'border-sky-300 bg-sky-400/20 text-sky-700 dark:text-sky-100'
                 : 'border-border/80 bg-card text-foreground hover:border-sky-300/60 hover:bg-muted/70'
             )}
           >
-            {isRecording && (
+            {isListening && (
               <span
                 aria-hidden="true"
                 className="pointer-events-none absolute inset-0 rounded-full border border-sky-300/75 bg-sky-300/15 transition-transform duration-75"
                 style={{ transform: `scale(${1 + Math.min(0.45, audioLevel * 0.55)})` }}
               />
             )}
-            {isRecording ? (
+            {isListening ? (
               <Square className="relative z-10 size-3.5 fill-current" />
             ) : (
               <Mic className="relative z-10 size-4" />

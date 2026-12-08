@@ -1087,7 +1087,7 @@ describe('remote surface allowlist', () => {
   });
 
   it('guards heySovra endpoints strictly across main, heySovra and notifications channels', async () => {
-    const controllers = {
+    const controllers: Record<string, Controller> = {
       ...allDomainSpies(),
       agentActivity: spyController(),
       phoneControl: spyController(),
@@ -1105,7 +1105,39 @@ describe('remote surface allowlist', () => {
     };
 
     await expect(surface.call('heySovra.getState', undefined)).resolves.toBe('called');
+    expect(controllers.heySovra!.call).toHaveBeenLastCalledWith(
+      'getState',
+      { channel: 'mobile' },
+      undefined
+    );
+    await expect(surface.call('heySovra.getState', { channel: 'mobile' })).resolves.toBe('called');
+    await expect(surface.call('heySovra.getState', { channel: 'desktop' })).rejects.toMatchObject({
+      code: 'CONTRACT_MISMATCH',
+    });
+
     await expect(surface.call('heySovra.clearHistory', undefined)).resolves.toBe('called');
+    expect(controllers.heySovra!.call).toHaveBeenLastCalledWith(
+      'clearHistory',
+      { channel: 'mobile' },
+      undefined
+    );
+    await expect(surface.call('heySovra.clearHistory', { channel: 'desktop' })).rejects.toMatchObject(
+      { code: 'CONTRACT_MISMATCH' }
+    );
+
+    await expect(surface.call('heySovra.cancelListen', undefined)).resolves.toBe('called');
+    expect(controllers.heySovra!.call).toHaveBeenLastCalledWith(
+      'cancelListen',
+      { channel: 'mobile' },
+      undefined
+    );
+    await expect(surface.call('heySovra.cancelListen', { channel: 'mobile' })).resolves.toBe(
+      'called'
+    );
+    await expect(surface.call('heySovra.cancelListen', { channel: 'desktop' })).rejects.toMatchObject(
+      { code: 'CONTRACT_MISMATCH' }
+    );
+
     await expect(
       surface.call('heySovra.sendMessage', {
         text: 'Selam Sovra',
@@ -1113,11 +1145,65 @@ describe('remote surface allowlist', () => {
         includeAudio: true,
       })
     ).resolves.toBe('called');
+    // Kaynak alanı belirtilmeyen uzak mesaj çağrısı otomatik olarak `mobile` kanalına yönlenir.
+    await expect(
+      surface.call('heySovra.sendMessage', {
+        text: 'Kaynak boş mesaj',
+      })
+    ).resolves.toBe('called');
+    expect(controllers.heySovra!.call).toHaveBeenLastCalledWith(
+      'sendMessage',
+      { text: 'Kaynak boş mesaj', source: 'mobile' },
+      undefined
+    );
+    // Uzak oturum masaüstü kaynaklarını (`desktop` / `wake-mac`) gönderemez.
+    for (const forbiddenSource of ['desktop', 'wake-mac'] as const) {
+      await expect(
+        surface.call('heySovra.sendMessage', {
+          text: 'Sızma denemesi',
+          source: forbiddenSource,
+        })
+      ).rejects.toMatchObject({ code: 'CONTRACT_MISMATCH' });
+    }
     await expect(surface.call('heySovra.processVoiceClip', validClip)).resolves.toBe('called');
+    expect(controllers.heySovra!.call).toHaveBeenLastCalledWith(
+      'processVoiceClip',
+      { ...validClip, source: 'wake-mobile' },
+      undefined
+    );
     await expect(
       surface.call('heySovra.setSettings', { autoSpeakReplies: false })
     ).resolves.toBe('called');
-    expect(surface.resolveLive('heySovra.events')).not.toBeNull();
+    expect(controllers.heySovra!.call).toHaveBeenLastCalledWith(
+      'setSettings',
+      { autoSpeakReplies: false, channel: 'mobile' },
+      undefined
+    );
+    await expect(
+      surface.call('heySovra.setSettings', { autoSpeakReplies: true, channel: 'mobile' })
+    ).resolves.toBe('called');
+    await expect(
+      surface.call('heySovra.setSettings', { autoSpeakReplies: true, channel: 'desktop' })
+    ).rejects.toMatchObject({ code: 'CONTRACT_MISMATCH' });
+
+    // heySovra.events canlı akışı uzak oturuma yalnızca `mobile` kanal olaylarını geçirir.
+    let rawEventListener: ((update: unknown) => void) | undefined;
+    vi.mocked(controllers.heySovra!.resolveLive).mockReturnValueOnce({
+      snapshot: vi.fn(async () => ({ data: null })),
+      subscribe: vi.fn((cb: (update: unknown) => void) => {
+        rawEventListener = cb;
+        return () => {};
+      }),
+    } as never);
+    const liveHeySovra = surface.resolveLive('heySovra.events');
+    expect(liveHeySovra).not.toBeNull();
+    const receivedRemoteEvents: unknown[] = [];
+    void liveHeySovra!.subscribe((update) => receivedRemoteEvents.push(update));
+    rawEventListener?.({ delta: { event: { type: 'reply', channel: 'desktop' } } });
+    rawEventListener?.({ delta: { event: { type: 'reply', channel: 'mobile' } } });
+    expect(receivedRemoteEvents).toEqual([
+      { delta: { event: { type: 'reply', channel: 'mobile' } } },
+    ]);
 
     // triggerWake yalnızca yerel masaüstü içindir; uzak yüzeyde kapalıdır.
     await expect(surface.call('heySovra.triggerWake', { source: 'desktop' })).rejects.toMatchObject(
@@ -1138,14 +1224,16 @@ describe('remote surface allowlist', () => {
       });
     }
 
-    // Aşırı büyük ses yükü, kısa/boş ses, geçersiz örnekleme hızı ve bilinmeyen alanlar hem ana
-    // yüzeyde hem de dar heySovra yardımcı kanalında sıkı şema korumasıyla reddedilir.
+    // Aşırı büyük ses yükü, kısa/boş ses, geçersiz örnekleme hızı, masaüstü kaynakları ve bilinmeyen alanlar
+    // hem ana yüzeyde hem de dar heySovra yardımcı kanalında sıkı şema korumasıyla reddedilir.
     for (const badClip of [
       { ...validClip, pcm16Base64: 'A'.repeat(2_400_001) },
       { ...validClip, pcm16Base64: 'short' },
       { ...validClip, sampleRate: 96000 },
       { ...validClip, sampleRate: 4000 },
       { ...validClip, mode: 'raw' },
+      { ...validClip, source: 'desktop' },
+      { ...validClip, source: 'wake-mac' },
       { ...validClip, extra: true },
       null,
     ]) {

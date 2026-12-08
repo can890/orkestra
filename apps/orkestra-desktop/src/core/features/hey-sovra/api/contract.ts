@@ -12,6 +12,9 @@ export const SUPPORTED_HEY_SOVRA_MODELS = [
   'gemini-4-hydrogen-high',
 ] as const;
 
+export const heySovraChannelSchema = z.enum(['desktop', 'mobile']);
+export type HeySovraChannel = z.infer<typeof heySovraChannelSchema>;
+
 export const heySovraSourceSchema = z.enum(['desktop', 'mobile', 'wake-mac', 'wake-mobile']);
 export type HeySovraSource = z.infer<typeof heySovraSourceSchema>;
 
@@ -70,6 +73,7 @@ export const heySovraMessageSchema = z.object({
 export type HeySovraMessage = z.infer<typeof heySovraMessageSchema>;
 
 export const heySovraStateSchema = z.object({
+  channel: heySovraChannelSchema,
   messages: z.array(heySovraMessageSchema),
   busy: z.boolean(),
   wakeWordEnabled: z.boolean(),
@@ -85,11 +89,16 @@ export const heySovraStateSchema = z.object({
 export type HeySovraState = z.infer<typeof heySovraStateSchema>;
 
 export const heySovraEventSchema = z.object({
-  type: z.enum(['state', 'wake', 'reply', 'task-dispatched']),
+  type: z.enum(['state', 'wake', 'reply', 'task-dispatched', 'audio']),
+  channel: heySovraChannelSchema,
   state: heySovraStateSchema,
   message: heySovraMessageSchema.optional(),
   wakeSource: heySovraWakeSourceSchema.optional(),
   autoListen: z.boolean().optional(),
+  daemonCapturing: z.boolean().optional(),
+  messageId: z.string().optional(),
+  audioBase64: z.string().optional(),
+  audioMimeType: z.string().optional(),
 });
 export type HeySovraEvent = z.infer<typeof heySovraEventSchema>;
 
@@ -127,7 +136,15 @@ export const heySovraProcessVoiceClipOutputSchema = z.object({
 });
 export type HeySovraProcessVoiceClipOutput = z.infer<typeof heySovraProcessVoiceClipOutputSchema>;
 
+export const heySovraChannelInputSchema = z
+  .object({
+    channel: heySovraChannelSchema.optional(),
+  })
+  .optional();
+export type HeySovraChannelInput = z.infer<typeof heySovraChannelInputSchema>;
+
 export const heySovraSetSettingsInputSchema = z.object({
+  channel: heySovraChannelSchema.optional(),
   wakeWordEnabled: z.boolean().optional(),
   autoSpeakReplies: z.boolean().optional(),
   installBackgroundDaemon: z.boolean().optional(),
@@ -139,13 +156,15 @@ export const heySovraTriggerWakeInputSchema = z
   .object({
     source: z.enum(['desktop', 'tray', 'daemon', 'shortcut']).optional(),
     commandText: z.string().max(4000).optional(),
+    phase: z.enum(['listening', 'command', 'cancelled']).optional(),
+    daemonCapturing: z.boolean().optional(),
   })
   .optional();
 export type HeySovraTriggerWakeInput = z.infer<typeof heySovraTriggerWakeInputSchema>;
 
 export const heySovraContract = defineContract({
   getState: procedure({
-    input: z.undefined().optional(),
+    input: heySovraChannelInputSchema,
     output: heySovraStateSchema,
   }),
   sendMessage: procedure({
@@ -157,7 +176,11 @@ export const heySovraContract = defineContract({
     output: heySovraProcessVoiceClipOutputSchema,
   }),
   clearHistory: procedure({
-    input: z.undefined().optional(),
+    input: heySovraChannelInputSchema,
+    output: heySovraStateSchema,
+  }),
+  cancelListen: procedure({
+    input: heySovraChannelInputSchema,
     output: heySovraStateSchema,
   }),
   setSettings: procedure({

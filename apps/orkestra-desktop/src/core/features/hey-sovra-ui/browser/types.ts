@@ -1,3 +1,5 @@
+export type HeySovraChannel = 'desktop' | 'mobile';
+
 export type HeySovraSource = 'desktop' | 'mobile' | 'wake-mac' | 'wake-mobile';
 
 export type HeySovraIntent = 'chat' | 'dispatch_project_task' | 'status' | 'clarify';
@@ -34,6 +36,7 @@ export type HeySovraMessage = {
 };
 
 export type HeySovraState = {
+  channel?: HeySovraChannel;
   messages: HeySovraMessage[];
   busy: boolean;
   wakeWordEnabled: boolean;
@@ -77,6 +80,7 @@ export type HeySovraProcessVoiceClipOutput = {
 };
 
 export type HeySovraSetSettingsInput = {
+  channel?: HeySovraChannel;
   wakeWordEnabled?: boolean;
   autoSpeakReplies?: boolean;
   installBackgroundDaemon?: boolean;
@@ -88,14 +92,20 @@ export type HeySovraTriggerWakeInput = {
 };
 
 export type HeySovraEvent = {
-  type: 'state' | 'wake' | 'reply' | 'task-dispatched';
+  type: 'state' | 'wake' | 'reply' | 'task-dispatched' | 'audio';
+  channel?: HeySovraChannel;
   state: HeySovraState;
   message?: HeySovraMessage;
   wakeSource?: string;
   autoListen?: boolean;
+  daemonCapturing?: boolean;
+  messageId?: string;
+  audioBase64?: string;
+  audioMimeType?: string;
 };
 
 export const DEFAULT_HEY_SOVRA_STATE: HeySovraState = {
+  channel: 'desktop',
   messages: [],
   busy: false,
   wakeWordEnabled: false,

@@ -1,6 +1,5 @@
 import { WireError, type Controller, type WireFile } from '@orkestra/wire/rpc';
 import { z } from 'zod';
-import { heySovraSourceSchema } from '@core/features/hey-sovra/api/contract';
 import {
   MAX_LOOP_INTERVAL_MS,
   MAX_LOOP_MAX_RUNS,
@@ -515,10 +514,19 @@ function sanitizeRemoteVoicePreferencesResult(result: unknown): unknown {
   };
 }
 
+const heySovraRemoteSourceSchema = z.enum(['mobile', 'wake-mobile']);
+
+const heySovraMobileChannelInput = z
+  .object({
+    channel: z.literal('mobile').optional(),
+  })
+  .strict()
+  .optional();
+
 const heySovraSendMessageRemoteInput = z
   .object({
     text: z.string().min(1).max(4000),
-    source: heySovraSourceSchema.optional(),
+    source: heySovraRemoteSourceSchema.optional(),
     includeAudio: z.boolean().optional(),
     preferredProvider: z.string().min(1).max(64).optional(),
   })
@@ -529,15 +537,16 @@ const heySovraProcessVoiceClipRemoteInput = z
     pcm16Base64: z.string().min(16).max(2_400_000),
     sampleRate: z.number().int().min(8000).max(48000).optional(),
     mode: z.enum(['wake-check', 'command']),
-    source: heySovraSourceSchema,
+    source: heySovraRemoteSourceSchema,
     includeAudio: z.boolean().optional(),
   })
   .strict();
 
-/** Uzak (mobil) oturum Hey Sovra ayarlarında yalnızca sesli yanıt okuma tercihini değiştirebilir. */
+/** Uzak (mobil) oturum Hey Sovra ayarlarında yalnızca mobil sesli yanıt okuma tercihini değiştirebilir. */
 const heySovraSetSettingsRemoteInput = z
   .object({
     autoSpeakReplies: z.boolean(),
+    channel: z.literal('mobile').optional(),
   })
   .strict();
 function guardWith(schema: z.ZodType): Guard {
@@ -644,11 +653,12 @@ export const REMOTE_ALLOWED_PROCEDURES: Readonly<Record<string, Guard | null>> =
   'voice.getRemoteStatus': guardWith(z.undefined()),
   'voice.synthesizeRemote': guardWith(voiceSynthesizeRemoteInput),
   'voice.setPreferences': guardWith(voiceRemotePreferencesInput),
-  // Hey Sovra sesli ve yazılı mini asistan (sıkı şema korumalı; uzak tarafta daemon/model ayarı yok)
-  'heySovra.getState': guardWith(z.undefined().optional()),
+  // Hey Sovra sesli ve yazılı mini asistan (sıkı şema + mobil kanal izolasyonu; uzak tarafta daemon/model ayarı yok)
+  'heySovra.getState': guardWith(heySovraMobileChannelInput),
   'heySovra.sendMessage': guardWith(heySovraSendMessageRemoteInput),
   'heySovra.processVoiceClip': guardWith(heySovraProcessVoiceClipRemoteInput),
-  'heySovra.clearHistory': guardWith(z.undefined().optional()),
+  'heySovra.clearHistory': guardWith(heySovraMobileChannelInput),
+  'heySovra.cancelListen': guardWith(heySovraMobileChannelInput),
   'heySovra.setSettings': guardWith(heySovraSetSettingsRemoteInput),
 };
 
@@ -948,11 +958,32 @@ function createAllowlistController(
           return receipt;
         }
       }
-      const forwardInput =
+      let forwardInput: unknown = input;
+      if (
         (path === 'conversations.workflows.listRuns' || path === 'subagentRouting.preview') &&
         input === undefined
-          ? {}
-          : input;
+      ) {
+        forwardInput = {};
+      } else if (
+        path === 'heySovra.getState' ||
+        path === 'heySovra.clearHistory' ||
+        path === 'heySovra.cancelListen'
+      ) {
+        // Uzak istemci `channel` alanını atlasa bile asla masaüstü geçmişini/durumunu sızdırma.
+        forwardInput = { channel: 'mobile' };
+      } else if (path === 'heySovra.setSettings' && input && typeof input === 'object') {
+        forwardInput = { ...(input as Record<string, unknown>), channel: 'mobile' };
+      } else if (
+        (path === 'heySovra.sendMessage' || path === 'heySovra.processVoiceClip') &&
+        input &&
+        typeof input === 'object'
+      ) {
+        const record = input as Record<string, unknown>;
+        forwardInput = {
+          ...record,
+          source: record['source'] === 'wake-mobile' ? 'wake-mobile' : 'mobile',
+        };
+      }
       const result = await routed.controller.call(routed.path, forwardInput, meta);
       if (path === 'conversations.acp.loadHistory') {
         return sanitizeRemoteHistoryResult(result, payloadGuard);

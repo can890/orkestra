@@ -54,23 +54,44 @@ export type HeySovraSendResult = {
   state: HeySovraState;
 };
 
+export type HeySovraChannel = 'desktop' | 'mobile';
+
 export type HeySovraVoiceClipResult = {
   transcript: string;
   wakeDetected: boolean;
   commandText: string;
   reply?: string;
+  replyMessageId?: string;
   audioBase64?: string;
   audioMimeType?: string;
   state: HeySovraState;
 };
 
 export type HeySovraEvent = {
-  type: 'state' | 'wake' | 'reply' | 'task-dispatched';
+  type: 'state' | 'wake' | 'reply' | 'task-dispatched' | 'audio';
+  channel?: HeySovraChannel;
   state?: HeySovraState;
   message?: HeySovraMessage | null;
+  messageId?: string;
+  audioBase64?: string;
+  audioMimeType?: string;
   wakeSource?: string;
   autoListen?: boolean;
 };
+
+export type HeySovraNativeInAppStartResult = {
+  ok: boolean;
+  pendingPermission?: boolean;
+  error?: string;
+};
+
+export type HeySovraNativeInAppEvent =
+  | { type: 'inapp-started' }
+  | { type: 'inapp-level'; level: number }
+  | { type: 'inapp-captured'; pcm16Base64: string; sampleRate: number; durationMs: number }
+  | { type: 'inapp-empty'; message: string }
+  | { type: 'inapp-cancelled' }
+  | { type: 'inapp-error'; error: string };
 
 export type HeySovraNativeState =
   | 'off'
@@ -112,6 +133,9 @@ type HeySovraNativeBridgeApi = {
   syncHosts?: (hostsJson: string) => boolean;
   requestBatteryOptimizationExemption?: () => boolean;
   triggerListen?: () => boolean;
+  startInAppListen?: () => string;
+  stopInAppListen?: () => void;
+  cancelInAppListen?: () => void;
   speakText?: (text: string) => boolean;
   stopSpeaking?: () => void;
   consumePendingOpen?: () => string;
@@ -241,22 +265,44 @@ export function normalizeHeySovraState(raw: unknown): HeySovraState {
   };
 }
 
+function parseChannel(raw: unknown): HeySovraChannel | undefined {
+  return raw === 'desktop' || raw === 'mobile' ? raw : undefined;
+}
+
 export function normalizeHeySovraEvent(raw: unknown): HeySovraEvent | null {
   if (!isRecord(raw)) return null;
+  const channel = parseChannel(raw['channel']);
   const type = asString(raw['type']);
-  if (type !== 'state' && type !== 'wake' && type !== 'reply' && type !== 'task-dispatched') {
+  if (
+    type !== 'state' &&
+    type !== 'wake' &&
+    type !== 'reply' &&
+    type !== 'task-dispatched' &&
+    type !== 'audio'
+  ) {
     if (Array.isArray(raw['messages'])) {
-      return { type: 'state', state: normalizeHeySovraState(raw) };
+      return {
+        type: 'state',
+        ...(channel ? { channel } : {}),
+        state: normalizeHeySovraState(raw),
+      };
     }
     return null;
   }
   const state = isRecord(raw['state']) ? normalizeHeySovraState(raw['state']) : undefined;
   const message = raw['message'] ? normalizeHeySovraMessage(raw['message']) : undefined;
+  const messageId = asString(raw['messageId']) || message?.id || '';
+  const audioBase64 = asString(raw['audioBase64']) || message?.audioBase64 || '';
+  const audioMimeType = asString(raw['audioMimeType']) || message?.audioMimeType || '';
   const wakeSource = asString(raw['wakeSource']);
   return {
     type,
+    ...(channel ? { channel } : {}),
     ...(state ? { state } : {}),
     ...(message !== undefined ? { message } : {}),
+    ...(messageId ? { messageId } : {}),
+    ...(audioBase64 ? { audioBase64 } : {}),
+    ...(audioMimeType ? { audioMimeType } : {}),
     ...(wakeSource ? { wakeSource } : {}),
     ...(typeof raw['autoListen'] === 'boolean' ? { autoListen: raw['autoListen'] } : {}),
   };
@@ -265,7 +311,7 @@ export function normalizeHeySovraEvent(raw: unknown): HeySovraEvent | null {
 // ── Wire RPC İstemcisi ───────────────────────────────────────────────────────
 
 export async function fetchHeySovraState(connection: HeySovraConnection): Promise<HeySovraState> {
-  const raw = unwrapResult(await connection.call('heySovra.getState', undefined));
+  const raw = unwrapResult(await connection.call('heySovra.getState', { channel: 'mobile' }));
   return normalizeHeySovraState(raw);
 }
 
@@ -329,6 +375,7 @@ export async function sendHeySovraVoiceClip(
   }
   const replyMessage = isRecord(raw['reply']) ? normalizeHeySovraMessage(raw['reply']) : null;
   const reply = replyMessage?.text || asString(raw['reply']);
+  const replyMessageId = replyMessage?.id || asString(raw['messageId']);
   const audioBase64 = asString(raw['audioBase64']) || replyMessage?.audioBase64 || '';
   const audioMimeType = asString(raw['audioMimeType']) || replyMessage?.audioMimeType || '';
   return {
@@ -336,6 +383,7 @@ export async function sendHeySovraVoiceClip(
     wakeDetected: raw['wakeDetected'] === true,
     commandText: asString(raw['commandText']),
     ...(reply ? { reply } : {}),
+    ...(replyMessageId ? { replyMessageId } : {}),
     ...(audioBase64 ? { audioBase64 } : {}),
     ...(audioMimeType ? { audioMimeType } : {}),
     state: normalizeHeySovraState(raw['state']),
@@ -343,15 +391,21 @@ export async function sendHeySovraVoiceClip(
 }
 
 export async function clearHeySovraHistory(connection: HeySovraConnection): Promise<HeySovraState> {
-  const raw = unwrapResult(await connection.call('heySovra.clearHistory', undefined));
+  const raw = unwrapResult(await connection.call('heySovra.clearHistory', { channel: 'mobile' }));
   return normalizeHeySovraState(raw);
+}
+
+export async function cancelHeySovraListen(connection: HeySovraConnection): Promise<void> {
+  await connection.call('heySovra.cancelListen', { channel: 'mobile' });
 }
 
 export async function updateHeySovraSettings(
   connection: HeySovraConnection,
   settings: { autoSpeakReplies?: boolean }
 ): Promise<HeySovraState> {
-  const raw = unwrapResult(await connection.call('heySovra.setSettings', settings));
+  const raw = unwrapResult(
+    await connection.call('heySovra.setSettings', { ...settings, channel: 'mobile' })
+  );
   return normalizeHeySovraState(raw);
 }
 
@@ -497,6 +551,114 @@ export function triggerHeySovraNativeListen(): boolean {
   }
 }
 
+export function isHeySovraNativeInAppListenAvailable(): boolean {
+  return typeof nativeBridge()?.startInAppListen === 'function';
+}
+
+export function startHeySovraNativeInAppListen(): HeySovraNativeInAppStartResult {
+  try {
+    const raw = nativeBridge()?.startInAppListen?.();
+    if (!raw) {
+      return { ok: false, error: 'Yerel mikrofon köprüsü kullanılamıyor.' };
+    }
+    const parsed: unknown = JSON.parse(raw);
+    if (!isRecord(parsed)) {
+      return { ok: false, error: 'Mikrofon başlatılamadı.' };
+    }
+    const error = asString(parsed['error']);
+    return {
+      ok: parsed['ok'] === true,
+      ...(parsed['pendingPermission'] === true ? { pendingPermission: true } : {}),
+      ...(error ? { error } : {}),
+    };
+  } catch {
+    return { ok: false, error: 'Mikrofon başlatılamadı.' };
+  }
+}
+
+export function stopHeySovraNativeInAppListen(): void {
+  try {
+    nativeBridge()?.stopInAppListen?.();
+  } catch {
+    // yoksay
+  }
+}
+
+export function cancelHeySovraNativeInAppListen(): void {
+  try {
+    nativeBridge()?.cancelInAppListen?.();
+  } catch {
+    // yoksay
+  }
+}
+
+export function parseHeySovraNativeInAppEvent(raw: unknown): HeySovraNativeInAppEvent | null {
+  if (!isRecord(raw)) return null;
+  const type = asString(raw['type']);
+  switch (type) {
+    case 'inapp-started':
+      return { type: 'inapp-started' };
+    case 'inapp-level': {
+      const level = asNumber(raw['level'], 0);
+      return { type: 'inapp-level', level: Math.max(0, Math.min(1, level)) };
+    }
+    case 'inapp-captured': {
+      const pcm16Base64 = asString(raw['pcm16Base64']);
+      if (!pcm16Base64) return null;
+      return {
+        type: 'inapp-captured',
+        pcm16Base64,
+        sampleRate: asNumber(raw['sampleRate'], HEY_SOVRA_SAMPLE_RATE),
+        durationMs: asNumber(raw['durationMs'], 0),
+      };
+    }
+    case 'inapp-empty':
+      return {
+        type: 'inapp-empty',
+        message: asString(raw['message'], 'Konuşma algılanamadı, tekrar dene.'),
+      };
+    case 'inapp-cancelled':
+      return { type: 'inapp-cancelled' };
+    case 'inapp-error':
+      return {
+        type: 'inapp-error',
+        error: asString(raw['error'], 'Mikrofon erişimi açılamadı.'),
+      };
+    default:
+      return null;
+  }
+}
+
+export function subscribeHeySovraNativeInAppEvents(
+  listener: (event: HeySovraNativeInAppEvent) => void
+): () => void {
+  if (typeof window === 'undefined') return () => {};
+  let lastPayloadRef: unknown = null;
+  const handle = (payload: unknown): void => {
+    if (!isRecord(payload)) return;
+    if (payload === lastPayloadRef) return;
+    const parsed = parseHeySovraNativeInAppEvent(payload);
+    if (!parsed) return;
+    lastPayloadRef = payload;
+    listener(parsed);
+  };
+  const prev = window.__sovraHeySovraEvent;
+  window.__sovraHeySovraEvent = (payload) => {
+    prev?.(payload);
+    handle(payload);
+  };
+  const onDomEvent = (event: Event): void => {
+    handle((event as CustomEvent).detail);
+  };
+  window.addEventListener('sovra:hey-sovra', onDomEvent);
+  return () => {
+    window.removeEventListener('sovra:hey-sovra', onDomEvent);
+    if (window.__sovraHeySovraEvent) {
+      window.__sovraHeySovraEvent = prev;
+    }
+  };
+}
+
 export function parseHeySovraPendingOpen(raw: unknown): HeySovraPendingOpen | null {
   let parsed: unknown = raw;
   if (typeof raw === 'string') {
@@ -565,8 +727,13 @@ export function subscribeHeySovraNativeEvents(
   listener: (status: HeySovraNativeStatus, raw: Record<string, unknown>) => void
 ): () => void {
   if (typeof window === 'undefined') return () => {};
+  let lastPayloadRef: unknown = null;
   const handle = (payload: unknown): void => {
     if (!isRecord(payload)) return;
+    if (payload === lastPayloadRef) return;
+    const type = asString(payload['type']);
+    if (type.startsWith('inapp-')) return;
+    lastPayloadRef = payload;
     listener(parseHeySovraNativeStatus(payload), payload);
   };
   const prev = window.__sovraHeySovraEvent;
@@ -705,10 +872,12 @@ export function startInAppVoiceRecording(options?: {
     let ctx: AudioContext | null = null;
     let processor: ScriptProcessorNode | null = null;
     let sourceNode: MediaStreamAudioSourceNode | null = null;
+    let silentGain: GainNode | null = null;
     let maxTimer: ReturnType<typeof setTimeout> | null = null;
     const chunks: Int16Array[] = [];
     let totalSamples = 0;
     let heardSpeech = false;
+    let noiseFloor = 0.004;
     let lastSpeechAt = Date.now();
     const startedAt = Date.now();
 
@@ -725,6 +894,14 @@ export function startInAppVoiceRecording(options?: {
           // yoksay
         }
         processor = null;
+      }
+      if (silentGain) {
+        try {
+          silentGain.disconnect();
+        } catch {
+          // yoksay
+        }
+        silentGain = null;
       }
       if (sourceNode) {
         try {
@@ -787,6 +964,8 @@ export function startInAppVoiceRecording(options?: {
         ctx = new AudioCtx();
         sourceNode = ctx.createMediaStreamSource(mediaStream);
         processor = ctx.createScriptProcessor(4096, 1, 1);
+        silentGain = ctx.createGain();
+        silentGain.gain.value = 0;
         const inputRate = ctx.sampleRate || 48_000;
 
         processor.onaudioprocess = (event) => {
@@ -798,7 +977,8 @@ export function startInAppVoiceRecording(options?: {
             sumSq += v * v;
           }
           const rms = Math.sqrt(sumSq / Math.max(1, input.length));
-          const level = Math.min(1, rms * 6.5);
+          const threshold = Math.max(0.008, noiseFloor * 2.8 + 0.004);
+          const level = Math.min(1, Math.max(0, (rms - noiseFloor) / 0.08));
           options?.onLevel?.(level);
 
           const pcm = downsampleToPcm16(input, inputRate, HEY_SOVRA_SAMPLE_RATE);
@@ -806,18 +986,24 @@ export function startInAppVoiceRecording(options?: {
           totalSamples += pcm.length;
 
           const now = Date.now();
-          if (rms > 0.018) {
+          if (rms >= (heardSpeech ? threshold * 0.72 : threshold)) {
             heardSpeech = true;
             lastSpeechAt = now;
-          } else if (heardSpeech && now - lastSpeechAt >= silenceStopMs) {
-            finalize();
-          } else if (!heardSpeech && now - startedAt >= 5_500) {
-            finalize();
+          } else {
+            if (!heardSpeech) {
+              noiseFloor = Math.min(0.04, Math.max(0.001, noiseFloor * 0.94 + rms * 0.06));
+            }
+            if (heardSpeech && now - lastSpeechAt >= silenceStopMs) {
+              finalize();
+            } else if (!heardSpeech && now - startedAt >= 5_500) {
+              finalize();
+            }
           }
         };
 
         sourceNode.connect(processor);
-        processor.connect(ctx.destination);
+        processor.connect(silentGain);
+        silentGain.connect(ctx.destination);
         maxTimer = setTimeout(finalize, maxDurationMs);
       })
       .catch((error: unknown) => {

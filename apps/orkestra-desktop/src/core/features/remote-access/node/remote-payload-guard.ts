@@ -45,6 +45,7 @@ export type RemotePayloadGuardOptions = {
 };
 
 const AGENTS_TOPIC = 'conversations.acp.session.agents';
+const HEY_SOVRA_EVENTS_TOPIC = 'heySovra.events';
 
 const SENSITIVE_REMOTE_LIVE_TOPICS = new Set([
   AGENTS_TOPIC,
@@ -223,6 +224,25 @@ export function wrapLiveSourceForRemote(
   source: LiveSource,
   options: RemotePayloadGuardOptions = {}
 ): LiveSource {
+  const isHeySovraEvents =
+    topic === HEY_SOVRA_EVENTS_TOPIC || topic.startsWith(`${HEY_SOVRA_EVENTS_TOPIC}|`);
+  if (isHeySovraEvents) {
+    // Mobil uzak oturumlara yalnızca `mobile` kanalındaki Hey Sovra olayları iletilir;
+    // masaüstü uyandırma/sohbet/ses olayları telefonla asla karışmaz.
+    return {
+      snapshot: () => source.snapshot(),
+      subscribe(cb, subscribeOptions) {
+        return source.subscribe((update: LiveUpdate) => {
+          const delta = update.delta as { event?: { channel?: unknown } } | undefined;
+          const channel = delta?.event?.channel;
+          if (typeof channel === 'string' && channel !== 'mobile') {
+            return;
+          }
+          cb(update);
+        }, subscribeOptions);
+      },
+    };
+  }
   if (!shouldSanitizeRemoteTopic(topic)) return source;
   const cacheDir = options.cacheDir ?? defaultRemoteMediaCacheDir();
   const maxBytes = options.maxHistoryBytes ?? REMOTE_HISTORY_MAX_BYTES;

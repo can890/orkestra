@@ -30,11 +30,17 @@ FRAME_MS = 100
 FRAME_SAMPLES = int(SAMPLE_RATE * FRAME_MS / 1000)
 FRAME_BYTES = FRAME_SAMPLES * 2  # Int16 mono
 
-VAD_RMS_THRESHOLD = float(os.environ.get("SOVRA_WAKE_RMS_THRESHOLD", "0.015"))
-SILENCE_FRAMES_TO_END = 9   # ~0.9 sn sessizlik -> konuşma bitti
-MAX_SPEECH_FRAMES = 60      # ~6.0 sn üst pencere
-PRE_ROLL_FRAMES = 3         # ~0.3 sn konuşma öncesi tampon
+VAD_MIN_RMS = float(os.environ.get("SOVRA_WAKE_RMS_THRESHOLD", "0.010"))
+INITIAL_NOISE_FLOOR = 0.004
+SILENCE_FRAMES_TO_END = 9       # ~0.9 sn sessizlik -> konuşma bitti
+MAX_SPEECH_FRAMES = 60          # ~6.0 sn üst pencere
+PRE_ROLL_FRAMES = 3             # ~0.3 sn konuşma öncesi tampon
 WAKE_COOLDOWN_SEC = 2.2
+BRIDGE_META_REFRESH_SEC = 0.4
+CHIME_DRAIN_FRAMES = 3          # ~0.30 sn uyandırma sesi yankı boşaltma
+FOLLOWUP_WAIT_FRAMES = 55       # ~5.5 sn takip komutu bekleme
+FOLLOWUP_SILENCE_FRAMES = 9     # ~0.85-0.9 sn sessizlik -> takip komutu bitti
+FOLLOWUP_MAX_FRAMES = 100       # ~10.0 sn takip komutu üst süresi
 
 MODEL_REPO = os.environ.get("SOVRA_STREAMING_STT_MODEL_REPO", "mihuai/turkish-stt-66m-v2")
 DEEP_LINK_SCHEME = os.environ.get("SOVRA_DEEP_LINK_SCHEME", "orkestra").strip() or "orkestra"
@@ -304,9 +310,49 @@ def _candidate_bridge_files() -> list[Path]:
     return deduped
 
 
-def _notify_sovra_wake(command_text: str) -> None:
-    _play_wake_chime()
+def _vad_threshold(noise_floor: float) -> float:
+    return max(VAD_MIN_RMS, noise_floor * 2.5 + 0.006)
 
+
+def _update_noise_floor(noise_floor: float, rms: float) -> float:
+    return min(0.05, max(0.002, noise_floor * 0.94 + rms * 0.06))
+
+
+def _read_bridge_meta(cache: dict[str, object], force: bool = False) -> tuple[float, list[str]]:
+    now = time.monotonic()
+    last_checked = float(cache.get("checked_at", 0.0))
+    if not force and (now - last_checked) < BRIDGE_META_REFRESH_SEC:
+        return float(cache.get("suppress_until_ms", 0.0)), list(cache.get("hotwords", []))
+
+    cache["checked_at"] = now
+    suppress_until_ms = 0.0
+    hotwords: list[str] = []
+
+    for bridge_file in _candidate_bridge_files():
+        if not bridge_file.is_file():
+            continue
+        try:
+            data = json.loads(bridge_file.read_text(encoding="utf-8"))
+            raw_sup = data.get("suppressUntilMs", 0)
+            if isinstance(raw_sup, (int, float)) and raw_sup > 0:
+                suppress_until_ms = float(raw_sup)
+            raw_hw = data.get("hotwords")
+            if isinstance(raw_hw, list):
+                hotwords = [
+                    str(item).strip()
+                    for item in raw_hw
+                    if isinstance(item, str) and len(item.strip()) >= 2
+                ]
+            break
+        except Exception:
+            continue
+
+    cache["suppress_until_ms"] = suppress_until_ms
+    cache["hotwords"] = hotwords
+    return suppress_until_ms, hotwords
+
+
+def _post_bridge_wake(payload: dict[str, object]) -> bool:
     for bridge_file in _candidate_bridge_files():
         if not bridge_file.is_file():
             continue
@@ -316,7 +362,7 @@ def _notify_sovra_wake(command_text: str) -> None:
             token = str(data.get("token", "")).strip()
             if port <= 0 or not token:
                 continue
-            body = json.dumps({"source": "daemon", "commandText": command_text}).encode("utf-8")
+            body = json.dumps(payload).encode("utf-8")
             req = urllib.request.Request(
                 f"http://127.0.0.1:{port}/wake",
                 data=body,
@@ -328,12 +374,16 @@ def _notify_sovra_wake(command_text: str) -> None:
             )
             with urllib.request.urlopen(req, timeout=2.0) as resp:
                 if 200 <= resp.status < 300:
-                    _log(f"Çalışan Sovra uyandırıldı (port={port})")
-                    return
+                    _log(
+                        f"Çalışan Sovra köprüsüne iletildi (port={port}, faz={payload.get('phase')})"
+                    )
+                    return True
         except Exception as exc:
             _log(f"Köprüye ulaşılamadı ({bridge_file.name}): {exc}")
+    return False
 
-    # Sovra kapalıysa derin bağlantı ile otomatik aç ve uyandır.
+
+def _open_deep_link(command_text: str) -> None:
     query = urllib.parse.urlencode(
         {"source": "daemon", **({"command": command_text} if command_text else {})}
     )
@@ -360,6 +410,65 @@ def _notify_sovra_wake(command_text: str) -> None:
                 _log(f"Uygulama açılamadı ({app_path}): {exc}")
 
 
+def _capture_followup_command(
+    audio_proc: subprocess.Popen[bytes],
+    np_mod: object,
+    noise_floor: float,
+) -> tuple[list[bytes], float, bool]:
+    """
+    Açık mikrofon akışından kesintisiz takip komutu yakalar.
+    Dönüş: (yakalanan_kareler, güncel_gürültü_tabanı, akış_sağlıklı_mı)
+    """
+    if audio_proc.stdout is None:
+        return [], noise_floor, False
+
+    # Uyandırma çınlamasının (Pop.aiff) mikrofondaki yankısını boşalt.
+    for _ in range(CHIME_DRAIN_FRAMES):
+        if _STOP:
+            return [], noise_floor, False
+        drained = audio_proc.stdout.read(FRAME_BYTES)
+        if not drained or len(drained) < FRAME_BYTES:
+            return [], noise_floor, False
+
+    pre_roll: collections.deque[bytes] = collections.deque(maxlen=PRE_ROLL_FRAMES)
+    captured: list[bytes] = []
+    started = False
+    wait_frames = 0
+    silent_frames = 0
+
+    while not _STOP:
+        frame = audio_proc.stdout.read(FRAME_BYTES)
+        if not frame or len(frame) < FRAME_BYTES:
+            return captured, noise_floor, False
+
+        rms = _pcm16_rms(frame, np_mod)
+        cmd_threshold = _vad_threshold(noise_floor)
+
+        if not started:
+            pre_roll.append(frame)
+            if rms >= cmd_threshold:
+                started = True
+                silent_frames = 0
+                captured = list(pre_roll)
+            else:
+                noise_floor = _update_noise_floor(noise_floor, rms)
+                wait_frames += 1
+                if wait_frames >= FOLLOWUP_WAIT_FRAMES:
+                    return [], noise_floor, True
+            continue
+
+        captured.append(frame)
+        if rms < cmd_threshold:
+            silent_frames += 1
+        else:
+            silent_frames = 0
+
+        if silent_frames >= FOLLOWUP_SILENCE_FRAMES or len(captured) >= FOLLOWUP_MAX_FRAMES:
+            return captured, noise_floor, True
+
+    return captured, noise_floor, False
+
+
 def _pcm16_rms(frame: bytes, np_mod: object) -> float:
     samples = np_mod.frombuffer(frame, dtype=np_mod.int16).astype(np_mod.float32) / 32768.0
     if samples.size == 0:
@@ -382,6 +491,11 @@ def _decode_utterance(
     samples = np_mod.frombuffer(raw, dtype=np_mod.int16).astype(np_mod.float32) / 32768.0
     if samples.size == 0:
         return ""
+    # Kısık sesle konuşulduğunda Sherpa-ONNX çözümlemesi düşmesin diye yumuşak kazanç uygula.
+    peak = float(np_mod.max(np_mod.abs(samples)))
+    if 0.001 < peak < 0.25:
+        gain = min(6.0, 0.55 / peak)
+        samples = np_mod.clip(samples * gain, -1.0, 1.0)
     stream.accept_waveform(SAMPLE_RATE, samples.tolist())
     # Kuyrukta kalan fonemleri boşaltmak için 0.3 sn sessizlik ekle
     tail = [0.0] * int(SAMPLE_RATE * 0.3)
@@ -409,7 +523,18 @@ def run_daemon() -> int:
         return 2
 
     tokens_map = _load_tokens_map(model_dir / "tokens.txt")
-    hotwords_encoded = _encode_hotwords(tokens_map, ["Hey Sovra", "Sovra"])
+    base_hotwords = ["Hey Sovra", "Sovra"]
+    active_hotwords_key = "\0".join(base_hotwords)
+    hotwords_encoded = _encode_hotwords(tokens_map, base_hotwords)
+
+    def refresh_hotwords(extra_hotwords: list[str]) -> str:
+        nonlocal active_hotwords_key, hotwords_encoded
+        merged = list(dict.fromkeys([*base_hotwords, *extra_hotwords]))
+        key = "\0".join(merged)
+        if key != active_hotwords_key:
+            active_hotwords_key = key
+            hotwords_encoded = _encode_hotwords(tokens_map, merged)
+        return hotwords_encoded
 
     recognizer = sherpa_onnx.OnlineRecognizer.from_transducer(
         tokens=str(model_dir / "tokens.txt"),
@@ -427,6 +552,7 @@ def run_daemon() -> int:
     _log(f"Hey Sovra arka plan dinleyicisi hazır (model={model_dir})")
 
     last_wake_at = 0.0
+    bridge_meta_cache: dict[str, object] = {}
 
     while not _STOP:
         audio_proc = _spawn_audio_stream()
@@ -439,6 +565,7 @@ def run_daemon() -> int:
         speech_frames: list[bytes] = []
         in_speech = False
         silent_frames = 0
+        noise_floor = INITIAL_NOISE_FLOOR
 
         try:
             while not _STOP:
@@ -446,17 +573,33 @@ def run_daemon() -> int:
                 if not frame or len(frame) < FRAME_BYTES:
                     break
 
+                suppress_until_ms, extra_hotwords = _read_bridge_meta(bridge_meta_cache)
+                if extra_hotwords:
+                    refresh_hotwords(extra_hotwords)
+
+                # Sovra kendi yanıtını seslendirirken veya masaüstü kayıt yaparken yankıdan uyanma.
+                if suppress_until_ms > 0 and (time.time() * 1000.0) < suppress_until_ms:
+                    in_speech = False
+                    speech_frames = []
+                    silent_frames = 0
+                    pre_roll.clear()
+                    continue
+
                 rms = _pcm16_rms(frame, np)
+                vad_threshold = _vad_threshold(noise_floor)
+
                 if not in_speech:
                     pre_roll.append(frame)
-                    if rms >= VAD_RMS_THRESHOLD:
+                    if rms >= vad_threshold:
                         in_speech = True
                         silent_frames = 0
                         speech_frames = list(pre_roll)
+                    else:
+                        noise_floor = _update_noise_floor(noise_floor, rms)
                     continue
 
                 speech_frames.append(frame)
-                if rms < VAD_RMS_THRESHOLD:
+                if rms < vad_threshold:
                     silent_frames += 1
                 else:
                     silent_frames = 0
@@ -482,10 +625,74 @@ def run_daemon() -> int:
 
                     matched, command_text, phrase = detect_hey_sovra_wake(transcript)
                     now = time.monotonic()
-                    if matched and (now - last_wake_at) >= WAKE_COOLDOWN_SEC:
-                        last_wake_at = now
-                        _log(f"Uyandırma algılandı ({phrase!r}): {command_text!r}")
-                        _notify_sovra_wake(command_text)
+                    if not (matched and (now - last_wake_at) >= WAKE_COOLDOWN_SEC):
+                        continue
+
+                    last_wake_at = now
+                    _log(f"Uyandırma algılandı ({phrase!r}): {command_text!r}")
+
+                    # Tek nefeste komut geldiyse hemen ilet.
+                    if command_text:
+                        _play_wake_chime()
+                        if not _post_bridge_wake(
+                            {
+                                "source": "daemon",
+                                "phase": "command",
+                                "commandText": command_text,
+                            }
+                        ):
+                            _open_deep_link(command_text)
+                        continue
+
+                    # Yalın "Hey Sovra": iki aşamalı dinleme (aynı açık mikrofon akışından takip komutu).
+                    _play_wake_chime()
+                    bridge_reached = _post_bridge_wake(
+                        {
+                            "source": "daemon",
+                            "phase": "listening",
+                            "daemonCapturing": True,
+                        }
+                    )
+
+                    followup_frames, noise_floor, stream_ok = _capture_followup_command(
+                        audio_proc, np, noise_floor
+                    )
+                    if not stream_ok:
+                        if bridge_reached:
+                            _post_bridge_wake({"source": "daemon", "phase": "cancelled"})
+                        break
+
+                    followup_cmd = ""
+                    if len(followup_frames) >= 4:
+                        _, fresh_hw = _read_bridge_meta(bridge_meta_cache, force=True)
+                        if fresh_hw:
+                            refresh_hotwords(fresh_hw)
+                        try:
+                            followup_raw = _decode_utterance(
+                                recognizer, hotwords_encoded, followup_frames, np
+                            )
+                        except Exception as exc:
+                            _log(f"Takip komutu çözümleme hatası: {exc}")
+                            followup_raw = ""
+                        if followup_raw:
+                            re_matched, re_tail, _ = detect_hey_sovra_wake(followup_raw)
+                            followup_cmd = re_tail if re_matched else followup_raw.strip()
+
+                    last_wake_at = time.monotonic()
+                    if followup_cmd:
+                        _log(f"Takip komutu algılandı: {followup_cmd!r}")
+                        if not _post_bridge_wake(
+                            {
+                                "source": "daemon",
+                                "phase": "command",
+                                "commandText": followup_cmd,
+                            }
+                        ):
+                            _open_deep_link(followup_cmd)
+                    else:
+                        _log("Takip komutu gelmedi, dinleme iptal ediliyor")
+                        if bridge_reached:
+                            _post_bridge_wake({"source": "daemon", "phase": "cancelled"})
         finally:
             try:
                 audio_proc.terminate()

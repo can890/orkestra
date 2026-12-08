@@ -36,6 +36,7 @@ import android.view.View;
 import android.view.Window;
 import android.webkit.JavascriptInterface;
 import android.webkit.MimeTypeMap;
+import android.webkit.PermissionRequest;
 import android.webkit.RenderProcessGoneDetail;
 import android.webkit.WebView;
 import android.widget.Toast;
@@ -54,6 +55,7 @@ import app.orkestra.mobile.phonecontrol.PhoneControlBridge;
 import app.orkestra.mobile.widgets.SovraWidgetStore;
 import com.getcapacitor.Bridge;
 import com.getcapacitor.BridgeActivity;
+import com.getcapacitor.BridgeWebChromeClient;
 import com.getcapacitor.BridgeWebViewClient;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
@@ -75,6 +77,7 @@ public class MainActivity extends BridgeActivity {
     private static final String CHANNEL_DEFAULT = "sovra_updates";
     private static final String CHANNEL_URGENT = "sovra_approvals";
     private static final int REQUEST_RECORD_AUDIO = 4102;
+    private static final int REQUEST_WEBVIEW_AUDIO_PERMISSION = 4103;
     private static final int REQ_POST_NOTIFICATIONS = 4201;
     private static final long RENDER_RECOVERY_WINDOW_MS = 30_000L;
     private static final int MAX_RENDER_RECOVERIES_IN_WINDOW = 3;
@@ -111,6 +114,8 @@ public class MainActivity extends BridgeActivity {
     private volatile boolean dictationActive = false;
     /** Hey Sovra sesli asistan ve kapalı ekran uyanma köprüsü. */
     private HeySovraBridge heySovraBridge;
+    /** WebView `getUserMedia({ audio: true })` izin isteği beklerken tutulur. */
+    private volatile PermissionRequest pendingWebAudioPermissionRequest = null;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -146,6 +151,55 @@ public class MainActivity extends BridgeActivity {
         if (bridge != null && webView != null) {
             webView.addJavascriptInterface(new NativeBridge(), "SovraNative");
             webView.addJavascriptInterface(heySovraBridge, "SovraHeySovra");
+            // WebView içinde `getUserMedia({ audio: true })` çağrıldığında yalnızca Android
+            // RECORD_AUDIO iznini kontrol edip RESOURCE_AUDIO_CAPTURE yetkisini güvenle ver.
+            webView.setWebChromeClient(new BridgeWebChromeClient(bridge) {
+                @Override
+                public void onPermissionRequest(PermissionRequest request) {
+                    if (request == null) return;
+                    String[] resources = request.getResources();
+                    boolean wantsAudio = false;
+                    boolean wantsOther = false;
+                    if (resources != null) {
+                        for (String res : resources) {
+                            if (PermissionRequest.RESOURCE_AUDIO_CAPTURE.equals(res)) {
+                                wantsAudio = true;
+                            } else {
+                                wantsOther = true;
+                            }
+                        }
+                    }
+                    if (!wantsAudio || wantsOther) {
+                        super.onPermissionRequest(request);
+                        return;
+                    }
+                    if (ContextCompat.checkSelfPermission(MainActivity.this, Manifest.permission.RECORD_AUDIO)
+                            == PackageManager.PERMISSION_GRANTED) {
+                        runOnUiThread(() -> {
+                            try {
+                                request.grant(new String[]{PermissionRequest.RESOURCE_AUDIO_CAPTURE});
+                            } catch (Throwable ignored) {
+                            }
+                        });
+                        return;
+                    }
+                    PermissionRequest previous = pendingWebAudioPermissionRequest;
+                    pendingWebAudioPermissionRequest = request;
+                    if (previous != null) {
+                        runOnUiThread(() -> {
+                            try {
+                                previous.deny();
+                            } catch (Throwable ignored) {
+                            }
+                        });
+                    }
+                    runOnUiThread(() -> ActivityCompat.requestPermissions(
+                        MainActivity.this,
+                        new String[]{Manifest.permission.RECORD_AUDIO},
+                        REQUEST_WEBVIEW_AUDIO_PERMISSION
+                    ));
+                }
+            });
             // Android WebView renderer süreci bellek baskısı (LMKD) veya GPU sıfırlamasıyla
             // sonlandırılırsa varsayılan davranış tüm uygulamayı anında öldürür. Burada yakalayıp
             // aktiviteyi güvenle yeniden kurarak uygulamanın kendi kendine kapanmasını önlüyoruz.
@@ -275,6 +329,14 @@ public class MainActivity extends BridgeActivity {
             heySovraBridge.destroy();
             heySovraBridge = null;
         }
+        PermissionRequest pendingAudioReq = pendingWebAudioPermissionRequest;
+        pendingWebAudioPermissionRequest = null;
+        if (pendingAudioReq != null) {
+            try {
+                pendingAudioReq.deny();
+            } catch (Throwable ignored) {
+            }
+        }
         if (mediaProxy != null) {
             try {
                 mediaProxy.close();
@@ -307,6 +369,24 @@ public class MainActivity extends BridgeActivity {
             return;
         }
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode == REQUEST_WEBVIEW_AUDIO_PERMISSION) {
+            PermissionRequest pending = pendingWebAudioPermissionRequest;
+            pendingWebAudioPermissionRequest = null;
+            boolean granted = grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED;
+            if (pending != null) {
+                runOnUiThread(() -> {
+                    try {
+                        if (granted) {
+                            pending.grant(new String[]{PermissionRequest.RESOURCE_AUDIO_CAPTURE});
+                        } else {
+                            pending.deny();
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                });
+            }
+            return;
+        }
         if (requestCode == REQUEST_RECORD_AUDIO) {
             String lang = pendingDictationLang != null ? pendingDictationLang : "tr-TR";
             pendingDictationLang = null;

@@ -59,6 +59,7 @@ export type LocalTtsPort = {
   >;
   install(): Promise<Result<LocalTtsStatus, VoiceError>>;
   ensureInstalledInBackground?(): void;
+  warmUp?(): void;
   dispose(): void;
 };
 
@@ -330,6 +331,7 @@ export class LocalTtsRunner implements LocalTtsPort {
   private installPromise: Promise<Result<LocalTtsStatus, VoiceError>> | null = null;
   private installProgress: string | null = null;
   private autoInstallAttempted = false;
+  private warmUpInFlight = false;
 
   constructor(private readonly options: LocalTtsRunnerOptions = {}) {}
 
@@ -351,6 +353,71 @@ export class LocalTtsRunner implements LocalTtsPort {
       if (status.available && status.modelPath) return;
       void this.install();
     });
+  }
+
+  /**
+   * Pocket TTS kuruluysa işçiyi arka planda tek bir `ping` ile ısıtarak Torch ve
+   * Türkçe ses modelini belleğe önceden yükler; kurulum tetiklemez ve asla hata fırlatmaz.
+   */
+  warmUp(): void {
+    if (this.worker || this.warmUpInFlight) return;
+    if (
+      process.env.CI === 'true' ||
+      process.env.NODE_ENV === 'test' ||
+      process.env.ORKESTRA_SKIP_VOICE_TTS === '1'
+    ) {
+      return;
+    }
+    this.warmUpInFlight = true;
+    void (async () => {
+      try {
+        const status = await this.detect();
+        if (!status.available || !status.pythonPath) return;
+        const pythonPath = status.pythonPath;
+        const modelSource = status.modelPath ?? POCKET_TTS_REPO_ID;
+        await this.runSerialized(async () => {
+          if (this.worker && !this.worker.proc.killed) return;
+          this.clearIdleUnload();
+          try {
+            const proc = await this.ensureWorker(pythonPath, modelSource);
+            const reqId = randomUUID();
+            const payload = JSON.stringify({ id: reqId, action: 'ping' });
+            await new Promise<WorkerResponse>((resolve, reject) => {
+              const timer = setTimeout(() => {
+                this.pending.delete(reqId);
+                reject(new Error('Yerel ses ısıtma zaman aşımına uğradı.'));
+              }, REQUEST_TIMEOUT_MS);
+              timer.unref();
+              this.pending.set(reqId, {
+                resolve: (res) => {
+                  clearTimeout(timer);
+                  resolve(res);
+                },
+                reject: (e) => {
+                  clearTimeout(timer);
+                  reject(e);
+                },
+              });
+              proc.stdin.write(`${payload}\n`, (writeErr) => {
+                if (writeErr) {
+                  clearTimeout(timer);
+                  this.pending.delete(reqId);
+                  reject(writeErr);
+                }
+              });
+            });
+          } finally {
+            this.scheduleIdleUnload();
+          }
+        });
+      } catch (error) {
+        this.options.logger?.warn('Yerel Pocket TTS ön ısıtması atlandı', {
+          error: error instanceof Error ? error.message : String(error),
+        });
+      } finally {
+        this.warmUpInFlight = false;
+      }
+    })();
   }
 
   async detect(opts?: {
@@ -429,6 +496,7 @@ export class LocalTtsRunner implements LocalTtsPort {
     this.idleTimer = setTimeout(() => {
       this.dispose();
     }, IDLE_UNLOAD_MS);
+    this.idleTimer.unref();
   }
 
   private clearIdleUnload(): void {

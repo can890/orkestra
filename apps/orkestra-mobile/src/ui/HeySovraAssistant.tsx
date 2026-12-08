@@ -1,21 +1,25 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  cancelHeySovraNativeInAppListen,
   clearHeySovraHistory,
   createReplyAudioPlayer,
   describeHeySovraNativeState,
   EMPTY_HEY_SOVRA_STATE,
   fetchHeySovraState,
   isHeySovraNativeAvailable,
+  isHeySovraNativeInAppListenAvailable,
   readHeySovraNativeStatus,
   sendHeySovraMessage,
   sendHeySovraVoiceClip,
   setHeySovraNativeEnabled,
+  startHeySovraNativeInAppListen,
   startInAppVoiceRecording,
+  stopHeySovraNativeInAppListen,
   subscribeHeySovraEvents,
   subscribeHeySovraNativeEvents,
+  subscribeHeySovraNativeInAppEvents,
   subscribeHeySovraOpenIntents,
   syncHeySovraNativeHosts,
-  triggerHeySovraNativeListen,
   updateHeySovraSettings,
   type HeySovraConnection,
   type HeySovraNativeStatus,
@@ -121,19 +125,77 @@ export function HeySovraAssistant(props: HeySovraAssistantProps) {
   const recorderRef = useRef<InAppVoiceRecorder | null>(null);
   const playerRef = useRef<ReplyAudioPlayer | null>(null);
   const listEndRef = useRef<HTMLDivElement | null>(null);
+  const lastPlayedIdRef = useRef<string | null>(null);
+  const pendingAudioFallbackRef = useRef<{
+    timer: ReturnType<typeof setTimeout>;
+    messageId: string;
+    fallbackText: string;
+  } | null>(null);
+  const openRef = useRef(open);
+  openRef.current = open;
+  const connectedRef = useRef(connected);
+  connectedRef.current = connected;
+  const connectionRef = useRef(connection);
+  connectionRef.current = connection;
+  const recordingRef = useRef(recording);
+  recordingRef.current = recording;
   const autoSpeakRef = useRef(state.settings.autoSpeakReplies);
   autoSpeakRef.current = state.settings.autoSpeakReplies;
   const onOpenConversationRef = useRef(onOpenConversation);
   onOpenConversationRef.current = onOpenConversation;
 
+  const clearPendingAudioFallback = useCallback(() => {
+    const pending = pendingAudioFallbackRef.current;
+    if (pending) {
+      clearTimeout(pending.timer);
+      pendingAudioFallbackRef.current = null;
+    }
+  }, []);
+
+  const playReplyAudioOnce = useCallback(
+    (
+      messageId: string | undefined,
+      options: { audioBase64?: string; audioMimeType?: string; fallbackText?: string }
+    ) => {
+      if (!autoSpeakRef.current) return;
+      if (messageId && lastPlayedIdRef.current === messageId) return;
+      if (options.audioBase64) {
+        clearPendingAudioFallback();
+        if (messageId) lastPlayedIdRef.current = messageId;
+        playerRef.current?.play({
+          audioBase64: options.audioBase64,
+          audioMimeType: options.audioMimeType,
+          fallbackText: options.fallbackText,
+        });
+        return;
+      }
+      const fallbackText = options.fallbackText?.trim();
+      if (!fallbackText) return;
+      // Metin hemen geldiğinde masaüstü ~0.4 sn içinde `type: 'audio'` olayıyla ses yollayacak;
+      // hemen yerel TTS'e düşmek yerine kısa bir bekleme penceresiyle gerçek sesi bekle.
+      clearPendingAudioFallback();
+      const targetId = messageId || `fallback_${Date.now()}`;
+      const timer = setTimeout(() => {
+        pendingAudioFallbackRef.current = null;
+        if (!autoSpeakRef.current || !openRef.current) return;
+        if (lastPlayedIdRef.current === targetId) return;
+        lastPlayedIdRef.current = targetId;
+        playerRef.current?.play({ fallbackText });
+      }, 2_500);
+      pendingAudioFallbackRef.current = { timer, messageId: targetId, fallbackText };
+    },
+    [clearPendingAudioFallback]
+  );
+
   useEffect(() => {
     const player = createReplyAudioPlayer(setSpeaking);
     playerRef.current = player;
     return () => {
+      clearPendingAudioFallback();
       player.stop();
       playerRef.current = null;
     };
-  }, []);
+  }, [clearPendingAudioFallback]);
 
   // Android geri tuşuyla çekmeceyi kapat.
   useEffect(() => {
@@ -179,28 +241,184 @@ export function HeySovraAssistant(props: HeySovraAssistantProps) {
     }
   }, [connection, connected]);
 
-  // Bağlıyken ilk durumu yükle ve canlı heySovra.events akışına abone ol.
+  const sendCapturedVoiceClip = useCallback(
+    async (pcm16Base64: string, sampleRate: number) => {
+      if (!connectedRef.current) {
+        setError('Masaüstü bağlı değil.');
+        return;
+      }
+      setBusy(true);
+      setError(null);
+      try {
+        const res = await sendHeySovraVoiceClip(connectionRef.current, {
+          pcm16Base64,
+          sampleRate,
+          mode: 'command',
+          source: 'mobile',
+          includeAudio: autoSpeakRef.current,
+        });
+        setState(res.state);
+        if (!res.transcript.trim() && !res.reply) {
+          setError('Sesin tam anlaşılamadı, tekrar dener misin?');
+          return;
+        }
+        if (autoSpeakRef.current && (res.audioBase64 || res.reply)) {
+          const lastAssistant = [...res.state.messages]
+            .reverse()
+            .find((item) => item.role === 'assistant');
+          const messageId = res.replyMessageId || lastAssistant?.id;
+          playReplyAudioOnce(messageId, {
+            audioBase64: res.audioBase64,
+            audioMimeType: res.audioMimeType,
+            fallbackText: res.reply,
+          });
+        }
+      } catch (err) {
+        setError(describeCallError(err));
+      } finally {
+        setBusy(false);
+      }
+    },
+    [playReplyAudioOnce]
+  );
+
+  const sendCapturedVoiceClipRef = useRef(sendCapturedVoiceClip);
+  sendCapturedVoiceClipRef.current = sendCapturedVoiceClip;
+
+  // Android yerel uygulama içi mikrofon olaylarını dinle.
+  useEffect(() => {
+    if (!isHeySovraNativeAvailable()) return;
+    return subscribeHeySovraNativeInAppEvents((event) => {
+      switch (event.type) {
+        case 'inapp-started':
+          setRecording(true);
+          setError(null);
+          setMicLevel(0);
+          break;
+        case 'inapp-level':
+          setMicLevel(event.level);
+          break;
+        case 'inapp-captured':
+          setRecording(false);
+          setMicLevel(0);
+          void sendCapturedVoiceClipRef.current(event.pcm16Base64, event.sampleRate);
+          break;
+        case 'inapp-empty':
+          setRecording(false);
+          setMicLevel(0);
+          setError(event.message || 'Konuşma algılanamadı, tekrar dene.');
+          break;
+        case 'inapp-cancelled':
+          setRecording(false);
+          setMicLevel(0);
+          break;
+        case 'inapp-error':
+          setRecording(false);
+          setMicLevel(0);
+          setError(event.error || 'Mikrofon erişimi açılamadı.');
+          break;
+      }
+    });
+  }, []);
+
+  // Çekmece kapanırken veya bileşen ayrılırken aktif ses kaydını temizce iptal et.
+  useEffect(() => {
+    if (open) return;
+    if (recorderRef.current) {
+      recorderRef.current.cancel();
+      recorderRef.current = null;
+    }
+    if (recordingRef.current && isHeySovraNativeInAppListenAvailable()) {
+      cancelHeySovraNativeInAppListen();
+    }
+    if (recordingRef.current) {
+      setRecording(false);
+      setMicLevel(0);
+    }
+  }, [open]);
+
+  useEffect(() => {
+    return () => {
+      if (recorderRef.current) {
+        recorderRef.current.cancel();
+        recorderRef.current = null;
+      }
+      if (recordingRef.current && isHeySovraNativeInAppListenAvailable()) {
+        cancelHeySovraNativeInAppListen();
+      }
+    };
+  }, []);
+
+  // Bağlıyken ilk durumu yükle ve canlı heySovra.events akışına abone ol (yalnızca mobil kanal!).
   useEffect(() => {
     if (!connected) return;
     void loadState();
     return subscribeHeySovraEvents(
       connection,
       (event) => {
+        if (event.channel && event.channel !== 'mobile') return;
+        if (event.type === 'audio') {
+          const targetId = event.messageId;
+          const audioBase64 = event.audioBase64;
+          const audioMimeType = event.audioMimeType;
+          if (event.state) {
+            setState(event.state);
+          } else if (targetId && audioBase64) {
+            setState((prev) => ({
+              ...prev,
+              messages: prev.messages.map((msg) =>
+                msg.id === targetId
+                  ? {
+                      ...msg,
+                      audioBase64,
+                      ...(audioMimeType ? { audioMimeType } : {}),
+                    }
+                  : msg
+              ),
+            }));
+          }
+          if (audioBase64 && autoSpeakRef.current && openRef.current) {
+            if (targetId && lastPlayedIdRef.current === targetId) return;
+            clearPendingAudioFallback();
+            if (targetId) lastPlayedIdRef.current = targetId;
+            playerRef.current?.play({
+              audioBase64,
+              audioMimeType,
+            });
+          } else if (!audioBase64 && targetId) {
+            const pending = pendingAudioFallbackRef.current;
+            if (pending && pending.messageId === targetId && autoSpeakRef.current && openRef.current) {
+              clearPendingAudioFallback();
+              if (lastPlayedIdRef.current !== targetId) {
+                lastPlayedIdRef.current = targetId;
+                playerRef.current?.play({ fallbackText: pending.fallbackText });
+              }
+            }
+          }
+          return;
+        }
         if (event.state) setState(event.state);
         if (event.type === 'wake' && event.autoListen) {
           setOpen(true);
         }
-        if (event.type === 'reply' && event.message && autoSpeakRef.current && open) {
-          playerRef.current?.play({
-            audioBase64: event.message.audioBase64,
-            audioMimeType: event.message.audioMimeType,
-            fallbackText: event.message.text,
-          });
+        if (
+          (event.type === 'reply' || event.type === 'task-dispatched') &&
+          event.message &&
+          autoSpeakRef.current &&
+          openRef.current
+        ) {
+          if (event.message.audioBase64) {
+            playReplyAudioOnce(event.message.id, {
+              audioBase64: event.message.audioBase64,
+              audioMimeType: event.message.audioMimeType,
+              fallbackText: event.message.text,
+            });
+          }
         }
       },
       () => void loadState()
     );
-  }, [connection, connected, loadState, open]);
+  }, [connection, connected, loadState, clearPendingAudioFallback, playReplyAudioOnce]);
 
   useEffect(() => {
     if (open && connected) {
@@ -223,6 +441,7 @@ export function HeySovraAssistant(props: HeySovraAssistantProps) {
     setError(null);
     setDraft('');
     setBusy(true);
+    clearPendingAudioFallback();
     playerRef.current?.stop();
     try {
       const res = await sendHeySovraMessage(connection, {
@@ -231,7 +450,7 @@ export function HeySovraAssistant(props: HeySovraAssistantProps) {
       });
       setState(res.state);
       if (state.settings.autoSpeakReplies && res.message) {
-        playerRef.current?.play({
+        playReplyAudioOnce(res.message.id, {
           audioBase64: res.message.audioBase64,
           audioMimeType: res.message.audioMimeType,
           fallbackText: res.message.text,
@@ -243,9 +462,44 @@ export function HeySovraAssistant(props: HeySovraAssistantProps) {
     } finally {
       setBusy(false);
     }
-  }, [draft, busy, connected, connection, state.settings.autoSpeakReplies]);
+  }, [
+    draft,
+    busy,
+    connected,
+    connection,
+    state.settings.autoSpeakReplies,
+    clearPendingAudioFallback,
+    playReplyAudioOnce,
+  ]);
 
   const handleToggleMic = useCallback(async () => {
+    const useNativeMic =
+      isHeySovraNativeAvailable() && isHeySovraNativeInAppListenAvailable();
+
+    if (useNativeMic) {
+      if (recording) {
+        stopHeySovraNativeInAppListen();
+        return;
+      }
+      if (busy) return;
+      if (!connected) {
+        setError('Masaüstü bağlı değil.');
+        return;
+      }
+      setError(null);
+      clearPendingAudioFallback();
+      playerRef.current?.stop();
+      triggerHaptic('medium');
+
+      const started = startHeySovraNativeInAppListen();
+      if (started.ok) {
+        setRecording(true);
+      } else if (!started.pendingPermission) {
+        setError(started.error || 'Mikrofon erişimi açılamadı.');
+      }
+      return;
+    }
+
     if (recording && recorderRef.current) {
       recorderRef.current.stop();
       return;
@@ -256,13 +510,14 @@ export function HeySovraAssistant(props: HeySovraAssistantProps) {
       return;
     }
     setError(null);
+    clearPendingAudioFallback();
     playerRef.current?.stop();
     triggerHaptic('medium');
 
     try {
       const rec = startInAppVoiceRecording({
-        maxDurationMs: 10_000,
-        silenceStopMs: 1_250,
+        maxDurationMs: 12_000,
+        silenceStopMs: 1_100,
         onLevel: setMicLevel,
       });
       recorderRef.current = rec;
@@ -271,46 +526,31 @@ export function HeySovraAssistant(props: HeySovraAssistantProps) {
       recorderRef.current = null;
       setRecording(false);
       setMicLevel(0);
-      if (!clip) return;
-
-      setBusy(true);
-      const res = await sendHeySovraVoiceClip(connection, {
-        pcm16Base64: clip.pcm16Base64,
-        sampleRate: clip.sampleRate,
-        mode: 'command',
-        source: 'mobile',
-        includeAudio: state.settings.autoSpeakReplies,
-      });
-      setState(res.state);
-      if (state.settings.autoSpeakReplies && (res.audioBase64 || res.reply)) {
-        playerRef.current?.play({
-          audioBase64: res.audioBase64,
-          audioMimeType: res.audioMimeType,
-          fallbackText: res.reply,
-        });
+      if (!clip) {
+        if (openRef.current) {
+          setError('Konuşma algılanamadı, tekrar dene.');
+        }
+        return;
       }
+      await sendCapturedVoiceClip(clip.pcm16Base64, clip.sampleRate);
     } catch (err) {
       recorderRef.current = null;
       setRecording(false);
       setMicLevel(0);
-      // WebView mikrofon erişimi kapalıysa Android yerel Hey Sovra dinlemesine düş.
-      if (isHeySovraNativeAvailable() && triggerHeySovraNativeListen()) {
-        setNativeStatus(readHeySovraNativeStatus());
-        return;
-      }
       setError(
         err instanceof Error && err.message === 'MIC_UNAVAILABLE'
           ? 'Mikrofon erişimi açılamadı.'
           : describeCallError(err)
       );
-    } finally {
-      setBusy(false);
     }
-  }, [recording, busy, connected, connection, state.settings.autoSpeakReplies]);
+  }, [recording, busy, connected, clearPendingAudioFallback, sendCapturedVoiceClip]);
 
   const handleToggleAutoSpeak = useCallback(async () => {
     const next = !state.settings.autoSpeakReplies;
-    if (!next) playerRef.current?.stop();
+    if (!next) {
+      clearPendingAudioFallback();
+      playerRef.current?.stop();
+    }
     setState((prev) => ({
       ...prev,
       settings: { ...prev.settings, autoSpeakReplies: next },
@@ -322,7 +562,7 @@ export function HeySovraAssistant(props: HeySovraAssistantProps) {
     } catch {
       // Yerel seçim korunur.
     }
-  }, [connection, connected, state.settings.autoSpeakReplies]);
+  }, [connection, connected, state.settings.autoSpeakReplies, clearPendingAudioFallback]);
 
   const handleClear = useCallback(async () => {
     if (!connected || busy) return;
@@ -485,7 +725,9 @@ export function HeySovraAssistant(props: HeySovraAssistantProps) {
               )}
 
               {recording ? (
-                <div className="hey-sovra-status-chip">Dinleniyor… bitince durdur veya bekle</div>
+                <div className="hey-sovra-status-chip">
+                  Dinliyor… konuş, bitince otomatik gönderilir
+                </div>
               ) : isThinkingNow ? (
                 <div className="hey-sovra-status-chip">Hydrogen düşünüyor…</div>
               ) : isSpeakingNow ? (

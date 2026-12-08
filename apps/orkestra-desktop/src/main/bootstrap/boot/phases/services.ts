@@ -1168,6 +1168,8 @@ export async function bootServices(
       void heySovraRef?.triggerWake({
         source: payload.source,
         commandText: payload.commandText,
+        phase: payload.phase,
+        daemonCapturing: payload.daemonCapturing,
       });
     },
     logger: log,
@@ -1200,6 +1202,23 @@ export async function bootServices(
     logger: log,
   });
   heySovraRef = heySovra;
+
+  // İlk sesli komutta soğuk başlangıç beklemesi olmaması için Hydrogen ACP + Pocket TTS ön ısıtması.
+  if (process.env.CI !== 'true' && process.env.NODE_ENV !== 'test') {
+    const prewarmTimer = setTimeout(() => {
+      hydrogenRouter.warmUp();
+      voiceRuntime.localTts.warmUp();
+      void getProjects(db)
+        .then((projects) =>
+          macWakeDaemon.updateBridgeMeta({
+            hotwords: ['Hey Sovra', 'Sovra', ...projects.map((p) => p.name)],
+          })
+        )
+        .catch(() => {});
+    }, 2500);
+    prewarmTimer.unref();
+    appScope.add(() => clearTimeout(prewarmTimer));
+  }
 
   attachHeySovraDeepLinkHandler((link) => {
     void heySovra

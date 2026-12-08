@@ -353,11 +353,12 @@ ve PTY, dosya okuma/yazma, ayar değiştirme, proje/görev oluşturma-silme, MCP
 | `voice.getRemoteStatus` | Temizlenmiş sesli okuma durumu (`effectiveTtsProvider`, `localTts` ses/mod listesi ve güvenli TTS tercihleri; API anahtarı, yerel dosya yolu ve STT/mikrofon alanı yok) |
 | `voice.synthesizeRemote` | `{text(1–2000), voiceId?, emotion?}`; masaüstü TTS motoruyla üretilen sesi base64 + `mimeType` olarak döner (ham ses ≤ 2.5 MiB) |
 | `voice.setPreferences` | `{localTtsVoice?, localTtsEmotion?, ttsPlaybackRate?(0.75–2.25), autoSpeakReplies?}`; yalnızca güvenli sesli okuma tercihlerini günceller (STT/sağlayıcı/yol alanları reddedilir) |
-| `heySovra.getState` | Hey Sovra mini asistan durumu ve geçmişi (ses baytları hariç) |
+| `heySovra.getState` | `{channel?:"mobile"}?`; Hey Sovra mobil kanal durumu ve geçmişi (ses baytları hariç; uzak çağrıda `channel` her zaman `"mobile"` olarak zorlanır) |
 | `heySovra.sendMessage` | `{text(1..4000), source?, includeAudio?, preferredProvider?}`; Hydrogen yönlendiricisine mesaj gönderir ve gerekirse hedef projede görev açar |
 | `heySovra.processVoiceClip` | `{pcm16Base64(16..2400000), sampleRate?(8000..48000), mode:"wake-check"\|"command", source, includeAudio?}`; yerel Türkçe STT ile uyandırma/komut çözer ve opsiyonel sesli yanıt döner. Arka plan `heySovra` yardımcı kanalında da sıkı şema korumasıyla açık (`notifications` kanalında kapalı) |
-| `heySovra.clearHistory` | Hey Sovra mini sohbet geçmişini temizler |
-| `heySovra.setSettings` | `{autoSpeakReplies}`; uzak oturumda yalnızca sesli okuma tercihini değiştirir (arka plan servisi veya model ayarına izin verilmez) |
+| `heySovra.clearHistory` | `{channel?:"mobile"}?`; yalnızca mobil Hey Sovra mini sohbet geçmişini temizler |
+| `heySovra.cancelListen` | `{channel?:"mobile"}?`; mobil Hey Sovra dinleme durumunu (`listening`/`wake-detected`) temiz biçimde boşta durumuna döndürür |
+| `heySovra.setSettings` | `{autoSpeakReplies, channel?:"mobile"}`; uzak oturumda yalnızca mobil kanalın sesli okuma tercihini değiştirir (arka plan servisi veya model ayarına izin verilmez) |
 | `agentActivity.getSnapshot` | Ajan etkinliği snapshot'ı (yalnızca uzak yüzeyde; §4.5). Arka plan `notifications` kanalında da açık |
 | `phoneControl.hello` | **Yalnızca `notifications` kanalında**, oturum başına (§4.5, `phone-control.md` §3.2): `{enabled, accessibility, device?:{model, android, width, height, scale}}` → `{accepted}` |
 | `phoneControl.respond` | **Yalnızca `notifications` kanalında**, oturum başına (§4.5, `phone-control.md` §3.3): `{id, ok:true, text?, image?}` ya da `{id, ok:false, error}`; `text` ≤ 64 KiB, `error` ≤ 2 KiB, `image.data` ≤ 4 MiB base64. Bilinmeyen `id` → `{accepted:false}` |

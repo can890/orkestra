@@ -1,6 +1,7 @@
 package app.orkestra.mobile.heysovra;
 
 import android.content.Context;
+import android.util.Log;
 import app.orkestra.mobile.agentnotify.HostConfig;
 import app.orkestra.mobile.agentnotify.MiniWebSocket;
 import app.orkestra.mobile.agentnotify.RemoteCrypto;
@@ -34,6 +35,7 @@ import org.json.JSONObject;
  * `heySovra.processVoiceClip` çağrılarını mevcut `MiniWebSocket` + `RemoteCrypto` el sıkışmasıyla yürütür.
  */
 public final class HeySovraHostRpc {
+    private static final String TAG = "HeySovraRpc";
     public static final String CHANNEL = "heySovra";
     public static final String PROCESS_VOICE_CLIP_PATH = "heySovra.processVoiceClip";
     public static final int MAX_PCM_BASE64_LENGTH = 2_400_000;
@@ -207,11 +209,16 @@ public final class HeySovraHostRpc {
         if (pcm16Base64.length() > MAX_PCM_BASE64_LENGTH) {
             return VoiceClipResponse.failure("Ses kaydı izin verilen boyut sınırını aştı");
         }
+        long startedAt = System.currentTimeMillis();
         ActiveSession session = waitForSession(6_000L);
         if (session == null) {
+            long elapsedMs = System.currentTimeMillis() - startedAt;
             if (STATE_UNSUPPORTED.equals(connectionState)) {
+                logW("processVoiceClip rejected: unsupported channel mode=" + mode
+                        + " source=" + source + " elapsedMs=" + elapsedMs);
                 return VoiceClipResponse.unsupported("Masaüstü Hey Sovra kanalını desteklemiyor");
             }
+            logW("processVoiceClip offline mode=" + mode + " source=" + source + " elapsedMs=" + elapsedMs);
             return VoiceClipResponse.offline("Masaüstü çevrimdışı");
         }
         try {
@@ -223,13 +230,32 @@ public final class HeySovraHostRpc {
                     .put("includeAudio", includeAudio);
             long timeoutMs = "command".equals(mode) ? 55_000L : 22_000L;
             JSONObject result = session.call(PROCESS_VOICE_CLIP_PATH, input, timeoutMs);
-            return parseVoiceClipResponse(result, session.host.hostId);
+            VoiceClipResponse parsed = parseVoiceClipResponse(result, session.host.hostId);
+            long elapsedMs = System.currentTimeMillis() - startedAt;
+            logI("processVoiceClip done host=" + session.host.hostName
+                    + " mode=" + mode
+                    + " source=" + source
+                    + " b64Len=" + pcm16Base64.length()
+                    + " elapsedMs=" + elapsedMs
+                    + " ok=" + parsed.ok
+                    + " wake=" + parsed.wakeDetected
+                    + " transcriptLen=" + parsed.transcript.length()
+                    + " replyLen=" + parsed.reply.length()
+                    + " audioLen=" + parsed.audioBase64.length()
+                    + (parsed.error.isEmpty() ? "" : " err=" + parsed.error));
+            return parsed;
         } catch (TimeoutException timeout) {
+            logW("processVoiceClip timeout host=" + session.host.hostName
+                    + " mode=" + mode + " elapsedMs=" + (System.currentTimeMillis() - startedAt));
             return VoiceClipResponse.failure("Masaüstü zamanında yanıt vermedi");
         } catch (IOException io) {
+            logW("processVoiceClip IO error host=" + session.host.hostName
+                    + " mode=" + mode + " err=" + io.getClass().getSimpleName() + ": " + io.getMessage());
             return VoiceClipResponse.offline("Masaüstü bağlantısı koptu");
         } catch (Exception error) {
             String msg = error.getMessage();
+            logW("processVoiceClip error host=" + session.host.hostName
+                    + " mode=" + mode + " err=" + error.getClass().getSimpleName() + ": " + msg);
             return VoiceClipResponse.failure(msg != null && !msg.isEmpty() ? msg : "İstek tamamlanamadı");
         }
     }
@@ -344,12 +370,16 @@ public final class HeySovraHostRpc {
 
     private boolean connectAndRun(HostConfig host, String address) throws UnsupportedChannelException {
         boolean tunnel = address.startsWith("wss://");
+        logI("Connecting host=" + host.hostName + " tunnel=" + tunnel);
         MiniWebSocket ws;
         try {
             ws = MiniWebSocket.connect(
                     HostConfig.urlFor(address, host.port),
                     tunnel ? TUNNEL_CONNECT_TIMEOUT_MS : LAN_CONNECT_TIMEOUT_MS);
         } catch (IOException | RuntimeException error) {
+            logW("Socket connect failed host=" + host.hostName
+                    + " tunnel=" + tunnel
+                    + " err=" + error.getClass().getSimpleName() + ": " + error.getMessage());
             return false;
         }
 
@@ -357,13 +387,17 @@ public final class HeySovraHostRpc {
         try {
             session = handshake(host, ws);
         } catch (UnsupportedChannelException unsupported) {
+            logW("Handshake rejected host=" + host.hostName + " reason=" + unsupported.getMessage());
             ws.close(1000);
             throw unsupported;
         } catch (Exception error) {
+            logW("Handshake failed host=" + host.hostName
+                    + " err=" + error.getClass().getSimpleName() + ": " + error.getMessage());
             ws.close(1000);
             return false;
         }
 
+        logI("Handshake OK host=" + host.hostName + " channel=" + CHANNEL);
         lastGoodAddresses.put(host.hostId, address);
         activeSession = session;
         connectionState = STATE_CONNECTED;
@@ -372,13 +406,15 @@ public final class HeySovraHostRpc {
         }
         notifyStatus(true, host.hostId, STATE_CONNECTED, host.hostName);
 
+        String closeReason = "closed";
         try {
             session.runReadLoop();
-        } catch (SocketTimeoutException ignored) {
-            // Boşta zaman aşımı; yeniden bağlan.
-        } catch (Exception ignored) {
-            // Bağlantı koptu.
+        } catch (SocketTimeoutException timeout) {
+            closeReason = "idle-timeout";
+        } catch (Exception error) {
+            closeReason = error.getClass().getSimpleName() + ": " + error.getMessage();
         } finally {
+            logI("Disconnected host=" + host.hostName + " reason=" + closeReason);
             activeSession = null;
             session.dispose();
             ws.close(1000);
@@ -546,6 +582,20 @@ public final class HeySovraHostRpc {
         try {
             statusListener.onConnectionState(connected, hostId, state, detail);
         } catch (Throwable ignored) {
+        }
+    }
+
+    private static void logI(String message) {
+        try {
+            Log.i(TAG, message);
+        } catch (RuntimeException ignored) {
+        }
+    }
+
+    private static void logW(String message) {
+        try {
+            Log.w(TAG, message);
+        } catch (RuntimeException ignored) {
         }
     }
 

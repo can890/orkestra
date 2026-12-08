@@ -21,9 +21,18 @@ export type MacWakeDaemonStatus = {
   readonly reason?: string;
 };
 
+export type WakeBridgePhase = 'listening' | 'command' | 'cancelled';
+
 export type WakeBridgePayload = {
   readonly source: 'daemon';
   readonly commandText?: string;
+  readonly phase?: WakeBridgePhase;
+  readonly daemonCapturing?: boolean;
+};
+
+export type WakeBridgeMetaUpdate = {
+  readonly suppressUntilMs?: number;
+  readonly hotwords?: readonly string[];
 };
 
 export type MacWakeDaemonFs = {
@@ -152,6 +161,8 @@ export class MacWakeDaemonController {
   private server: Server | null = null;
   private bridgePort: number | null = null;
   private bridgeToken: string | null = null;
+  private suppressUntilMs = 0;
+  private hotwords: string[] = [];
 
   constructor(private readonly options: MacWakeDaemonOptions) {
     this.platform = options.platform ?? process.platform;
@@ -217,18 +228,51 @@ export class MacWakeDaemonController {
     this.bridgePort = address.port;
     this.bridgeToken = token;
 
+    await this.persistBridgeFiles();
+
+    return { port: address.port, token };
+  }
+
+  /**
+   * Yankı bastırma penceresi (`suppressUntilMs`) ve güncel proje anahtar kelimelerini
+   * (`hotwords`) ek port açmadan doğrudan köprü JSON dosyasına yazar.
+   */
+  async updateBridgeMeta(meta: WakeBridgeMetaUpdate): Promise<void> {
+    if (typeof meta.suppressUntilMs === 'number' && Number.isFinite(meta.suppressUntilMs)) {
+      this.suppressUntilMs = Math.max(0, Math.round(meta.suppressUntilMs));
+    }
+    if (Array.isArray(meta.hotwords)) {
+      const cleaned = [
+        ...new Set(
+          meta.hotwords
+            .map((entry) => (typeof entry === 'string' ? entry.trim() : ''))
+            .filter((entry) => entry.length >= 2)
+        ),
+      ].slice(0, 64);
+      this.hotwords = cleaned;
+    }
+    if (this.bridgePort === null || !this.bridgeToken) return;
+    await this.persistBridgeFiles();
+  }
+
+  async setSuppressUntil(untilMs: number): Promise<void> {
+    await this.updateBridgeMeta({ suppressUntilMs: untilMs });
+  }
+
+  private async persistBridgeFiles(): Promise<void> {
+    if (this.bridgePort === null || !this.bridgeToken) return;
     const payload = JSON.stringify({
-      port: address.port,
-      token,
+      port: this.bridgePort,
+      token: this.bridgeToken,
       pid: process.pid,
       updatedAt: Date.now(),
+      suppressUntilMs: this.suppressUntilMs,
+      hotwords: this.hotwords,
     });
     await this.writeBridgeFile(this.primaryBridgePath, payload);
     if (this.secondaryBridgePath !== this.primaryBridgePath) {
       await this.writeBridgeFile(this.secondaryBridgePath, payload);
     }
-
-    return { port: address.port, token };
   }
 
   async stopBridge(): Promise<void> {
@@ -455,11 +499,27 @@ export class MacWakeDaemonController {
     }
 
     let commandText: string | undefined;
+    let phase: WakeBridgePhase | undefined;
+    let daemonCapturing: boolean | undefined;
     if (rawBody.trim()) {
       try {
-        const parsed = JSON.parse(rawBody) as { commandText?: unknown };
+        const parsed = JSON.parse(rawBody) as {
+          commandText?: unknown;
+          phase?: unknown;
+          daemonCapturing?: unknown;
+        };
         if (typeof parsed.commandText === 'string' && parsed.commandText.trim()) {
           commandText = parsed.commandText.trim().slice(0, 4000);
+        }
+        if (
+          parsed.phase === 'listening' ||
+          parsed.phase === 'command' ||
+          parsed.phase === 'cancelled'
+        ) {
+          phase = parsed.phase;
+        }
+        if (typeof parsed.daemonCapturing === 'boolean') {
+          daemonCapturing = parsed.daemonCapturing;
         }
       } catch {
         send(400, { ok: false, error: 'invalid_json' });
@@ -468,7 +528,13 @@ export class MacWakeDaemonController {
     }
 
     try {
-      await this.options.onWake({ source: 'daemon', commandText });
+      const wakePayload: WakeBridgePayload = {
+        source: 'daemon',
+        ...(commandText !== undefined ? { commandText } : {}),
+        ...(phase !== undefined ? { phase } : {}),
+        ...(daemonCapturing !== undefined ? { daemonCapturing } : {}),
+      };
+      await this.options.onWake(wakePayload);
       send(200, { ok: true });
     } catch (error) {
       this.options.logger?.warn('Hey Sovra uyandırma köprüsü isteği işlenemedi', {

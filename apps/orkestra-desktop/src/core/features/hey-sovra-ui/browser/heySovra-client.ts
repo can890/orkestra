@@ -14,6 +14,12 @@ import type {
 
 export const heySovraDomain = 'heySovra' as const;
 
+const channelInputSchema = z
+  .object({
+    channel: z.enum(['desktop', 'mobile']).optional(),
+  })
+  .optional();
+
 /**
  * Ortak wire kontratının arayüz tarafı tanımı.
  * Backend dilimiyle doğrudan dosya bağımlılığı kurmadan `heySovra.*` prosedürlerine
@@ -21,7 +27,7 @@ export const heySovraDomain = 'heySovra' as const;
  */
 export const heySovraUiContract = defineContract({
   getState: procedure({
-    input: z.void(),
+    input: channelInputSchema,
     output: z.custom<HeySovraState>(),
   }),
   sendMessage: procedure({
@@ -33,7 +39,11 @@ export const heySovraUiContract = defineContract({
     output: z.custom<HeySovraProcessVoiceClipOutput>(),
   }),
   clearHistory: procedure({
-    input: z.void(),
+    input: channelInputSchema,
+    output: z.custom<HeySovraState>(),
+  }),
+  cancelListen: procedure({
+    input: channelInputSchema,
     output: z.custom<HeySovraState>(),
   }),
   setSettings: procedure({

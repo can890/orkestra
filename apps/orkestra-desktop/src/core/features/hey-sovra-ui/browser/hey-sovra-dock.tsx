@@ -27,6 +27,39 @@ export type HeySovraDockProps = {
   voiceRecorder?: HeySovraVoiceRecorder;
 };
 
+const DESKTOP_CHANNEL = 'desktop' as const;
+
+function mergeIncomingState(prev: HeySovraState, next: HeySovraState): HeySovraState {
+  if (prev.messages.length === 0 || next.messages.length === 0) {
+    return next;
+  }
+  const prevAudioById = new Map<string, { audioBase64: string; audioMimeType?: string }>();
+  for (const message of prev.messages) {
+    if (message.audioBase64) {
+      prevAudioById.set(message.id, {
+        audioBase64: message.audioBase64,
+        audioMimeType: message.audioMimeType,
+      });
+    }
+  }
+  if (prevAudioById.size === 0) return next;
+
+  let changed = false;
+  const mergedMessages = next.messages.map((message) => {
+    if (message.audioBase64) return message;
+    const cached = prevAudioById.get(message.id);
+    if (!cached) return message;
+    changed = true;
+    return {
+      ...message,
+      audioBase64: cached.audioBase64,
+      audioMimeType: cached.audioMimeType ?? message.audioMimeType,
+    };
+  });
+
+  return changed ? { ...next, messages: mergedMessages } : next;
+}
+
 export function HeySovraDock({
   defaultOpen = false,
   onNavigateToTask,
@@ -55,6 +88,14 @@ export function HeySovraDock({
   const stateRef = useRef(state);
   stateRef.current = state;
 
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
   const lastPlayedIdRef = useRef<string | null>(null);
 
   const playReplyAudio = useCallback(
@@ -67,6 +108,26 @@ export function HeySovraDock({
     },
     []
   );
+
+  const cancelBackendListen = useCallback(() => {
+    if (mountedRef.current) {
+      setState((prev) =>
+        prev.listeningState === 'listening' || prev.listeningState === 'wake-detected'
+          ? { ...prev, listeningState: 'idle' }
+          : prev
+      );
+    }
+    void getHeySovraClient()
+      .then((client) => client.cancelListen({ channel: DESKTOP_CHANNEL }))
+      .then((updated) => {
+        if (mountedRef.current && updated) {
+          setState((prev) => mergeIncomingState(prev, updated));
+        }
+      })
+      .catch(() => {
+        // Arka uç erişilemiyorsa yerel durumu idle bırak.
+      });
+  }, []);
 
   const handleVoiceClipComplete = useCallback(
     async (clip: CapturedVoiceClip) => {
@@ -84,7 +145,21 @@ export function HeySovraDock({
           source: 'desktop',
           includeAudio: stateRef.current.autoSpeakReplies,
         });
-        setState(result.state);
+
+        const emptyTranscript = !result.transcript?.trim();
+        const nextState: HeySovraState =
+          emptyTranscript &&
+          (result.state.listeningState === 'listening' ||
+            result.state.listeningState === 'wake-detected' ||
+            result.state.listeningState === 'thinking')
+            ? { ...result.state, busy: false, listeningState: 'idle' }
+            : result.state;
+        setState((prev) => mergeIncomingState(prev, nextState));
+
+        if (emptyTranscript) {
+          setLocalError('Ses duyulmadı, tekrar deneyebilirsin.');
+          return;
+        }
 
         const audioBase64 = result.audioBase64 ?? result.reply?.audioBase64;
         const audioMimeType = result.audioMimeType ?? result.reply?.audioMimeType;
@@ -105,6 +180,13 @@ export function HeySovraDock({
   const startRecording = useCallback(async () => {
     setLocalError(null);
     playerRef.current?.stop();
+    let cancelNotified = false;
+    const notifyCancelOnce = () => {
+      if (cancelNotified) return;
+      cancelNotified = true;
+      cancelBackendListen();
+    };
+
     const started = await recorderRef.current?.start({
       onLevel: (level) => setAudioLevel(level),
       onComplete: (clip) => {
@@ -113,25 +195,52 @@ export function HeySovraDock({
       onCancel: () => {
         setIsRecording(false);
         setAudioLevel(0);
+        notifyCancelOnce();
       },
       onError: (message) => {
         setIsRecording(false);
         setAudioLevel(0);
         setLocalError(message);
+        notifyCancelOnce();
       },
     });
     if (started) {
       setIsRecording(true);
+    } else {
+      setIsRecording(false);
+      setAudioLevel(0);
+      notifyCancelOnce();
     }
-  }, [handleVoiceClipComplete]);
+  }, [cancelBackendListen, handleVoiceClipComplete]);
 
   const handleToggleMic = useCallback(() => {
     if (isRecording || recorderRef.current?.isRecording) {
       recorderRef.current?.stop();
       return;
     }
+    if (
+      stateRef.current.listeningState === 'listening' ||
+      stateRef.current.listeningState === 'wake-detected'
+    ) {
+      cancelBackendListen();
+      return;
+    }
     void startRecording();
-  }, [isRecording, startRecording]);
+  }, [cancelBackendListen, isRecording, startRecording]);
+
+  const handleClosePanel = useCallback(() => {
+    setOpen(false);
+    if (isRecording || recorderRef.current?.isRecording) {
+      recorderRef.current?.cancel();
+      return;
+    }
+    if (
+      stateRef.current.listeningState === 'listening' ||
+      stateRef.current.listeningState === 'wake-detected'
+    ) {
+      cancelBackendListen();
+    }
+  }, [cancelBackendListen, isRecording]);
 
   // Oynatıcı durumunu bileşene bağla.
   useEffect(() => {
@@ -150,9 +259,9 @@ export function HeySovraDock({
     void getHeySovraClient()
       .then(async (client) => {
         try {
-          const initial = await client.getState();
+          const initial = await client.getState({ channel: DESKTOP_CHANNEL });
           if (!disposed && initial) {
-            setState(initial);
+            setState((prev) => mergeIncomingState(prev, initial));
           }
         } catch {
           // Arka uç henüz hazır değilse varsayılan durumla devam et.
@@ -162,14 +271,52 @@ export function HeySovraDock({
 
         const nextUnsubscribe = await client.events.subscribe(undefined, {
           onEvent: (event) => {
+            if (event.channel && event.channel !== DESKTOP_CHANNEL) return;
             if (disposed) return;
+
+            if (event.type === 'audio') {
+              if (event.messageId && event.audioBase64) {
+                const { messageId, audioBase64, audioMimeType } = event;
+                setState((prev) => {
+                  const sourceMessages = event.state?.messages.some((m) => m.id === messageId)
+                    ? event.state.messages
+                    : prev.messages;
+                  const base = event.state
+                    ? mergeIncomingState(prev, { ...event.state, messages: sourceMessages })
+                    : prev;
+                  return {
+                    ...base,
+                    messages: base.messages.map((message) =>
+                      message.id === messageId
+                        ? {
+                            ...message,
+                            audioBase64,
+                            audioMimeType: audioMimeType ?? message.audioMimeType ?? 'audio/wav',
+                          }
+                        : message
+                    ),
+                  };
+                });
+                if (event.state) {
+                  stateRef.current = {
+                    ...stateRef.current,
+                    autoSpeakReplies: event.state.autoSpeakReplies,
+                  };
+                }
+                playReplyAudio(messageId, audioBase64, audioMimeType);
+              } else if (event.state) {
+                setState((prev) => mergeIncomingState(prev, event.state));
+              }
+              return;
+            }
+
             if (event.state) {
-              setState(event.state);
+              setState((prev) => mergeIncomingState(prev, event.state));
             }
             if (event.type === 'wake') {
               setOpen(true);
               setLocalError(null);
-              if (event.autoListen) {
+              if (event.autoListen === true && !event.daemonCapturing) {
                 void startRecording();
               }
               return;
@@ -210,14 +357,18 @@ export function HeySovraDock({
     const onKeyDown = (event: KeyboardEvent) => {
       if ((event.metaKey || event.ctrlKey) && event.shiftKey && event.key.toLowerCase() === 's') {
         event.preventDefault();
-        setOpen((prev) => !prev);
+        if (open) {
+          handleClosePanel();
+        } else {
+          setOpen(true);
+        }
       } else if (event.key === 'Escape' && open) {
-        setOpen(false);
+        handleClosePanel();
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [open]);
+  }, [handleClosePanel, open]);
 
   const handleSendMessage = useCallback(
     async (text: string) => {
@@ -245,7 +396,7 @@ export function HeySovraDock({
           source: 'desktop',
           includeAudio: stateRef.current.autoSpeakReplies,
         });
-        setState(result.state);
+        setState((prev) => mergeIncomingState(prev, result.state));
         if (result.message?.audioBase64) {
           playReplyAudio(
             result.message.id,
@@ -274,8 +425,11 @@ export function HeySovraDock({
     setState((prev) => ({ ...prev, autoSpeakReplies: next }));
     try {
       const client = await getHeySovraClient();
-      const updated = await client.setSettings({ autoSpeakReplies: next });
-      setState(updated);
+      const updated = await client.setSettings({
+        autoSpeakReplies: next,
+        channel: DESKTOP_CHANNEL,
+      });
+      setState((prev) => mergeIncomingState(prev, updated));
     } catch (error) {
       setLocalError(error instanceof Error ? error.message : 'Ses ayarı güncellenemedi.');
     }
@@ -293,8 +447,9 @@ export function HeySovraDock({
       const updated = await client.setSettings({
         wakeWordEnabled: next,
         installBackgroundDaemon: next,
+        channel: DESKTOP_CHANNEL,
       });
-      setState(updated);
+      setState((prev) => mergeIncomingState(prev, updated));
     } catch (error) {
       setLocalError(error instanceof Error ? error.message : 'Arka plan ayarı güncellenemedi.');
     }
@@ -305,7 +460,7 @@ export function HeySovraDock({
     playerRef.current?.stop();
     try {
       const client = await getHeySovraClient();
-      const updated = await client.clearHistory();
+      const updated = await client.clearHistory({ channel: DESKTOP_CHANNEL });
       setState(updated);
     } catch (error) {
       setLocalError(error instanceof Error ? error.message : 'Geçmiş temizlenemedi.');
@@ -354,7 +509,7 @@ export function HeySovraDock({
           playingMessageId={playingMessageId}
           localError={localError}
           offset={offset}
-          onClose={() => setOpen(false)}
+          onClose={handleClosePanel}
           onSendMessage={(text) => {
             void handleSendMessage(text);
           }}
@@ -386,7 +541,13 @@ export function HeySovraDock({
         audioLevel={audioLevel}
         offset={offset}
         onOffsetChange={setOffset}
-        onToggle={() => setOpen((prev) => !prev)}
+        onToggle={() => {
+          if (open) {
+            handleClosePanel();
+          } else {
+            setOpen(true);
+          }
+        }}
       />
     </>
   );

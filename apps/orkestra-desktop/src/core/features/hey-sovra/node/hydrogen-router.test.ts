@@ -112,12 +112,16 @@ describe('parseHydrogenRouterResponse', () => {
 });
 
 describe('HydrogenRouter', () => {
-  it('passes recent 8 messages and project list to injected runner', async () => {
+  it('passes compact recent 6 messages, concise project list, and short spoken Turkish instructions', async () => {
     const ask = vi.fn<HydrogenRunner['ask']>(async () =>
       JSON.stringify({ intent: 'chat', reply: 'Şu an her şey yolunda görünüyor.' })
     );
-    const runner: HydrogenRunner = { ask, dispose: vi.fn() };
+    const warmUp = vi.fn();
+    const runner: HydrogenRunner = { ask, warmUp, dispose: vi.fn() };
     const router = new HydrogenRouter(runner);
+
+    router.warmUp();
+    expect(warmUp).toHaveBeenCalledTimes(1);
 
     const history = Array.from({ length: 12 }, (_, idx) => ({
       role: (idx % 2 === 0 ? 'user' : 'assistant') as 'user' | 'assistant',
@@ -135,19 +139,165 @@ describe('HydrogenRouter', () => {
     expect(ask).toHaveBeenCalledTimes(1);
     const [promptArg, optsArg] = ask.mock.calls[0]!;
     expect(optsArg).toEqual({ modelId: 'gemini-4-hydrogen-medium', timeoutMs: undefined });
-    expect(promptArg).toContain('cansellerai');
+    expect(promptArg).toContain('- p-can | cansellerai');
+    expect(promptArg).toContain('1-2 kısa cümle');
     expect(promptArg).toContain('mesaj-11');
+    expect(promptArg).toContain('mesaj-6');
+    expect(promptArg).not.toContain('mesaj-5');
     expect(promptArg).not.toContain('mesaj-0');
     expect(promptArg).toContain('Naber?');
   });
 });
 
+function attachAcpAutoResponder(
+  child: FakeChildProcess,
+  options?: {
+    sessionId?: string;
+    onPrompt?: (promptText: string, id: number, child: FakeChildProcess) => void;
+    failInit?: boolean;
+  }
+): Array<Record<string, unknown>> {
+  const requests: Array<Record<string, unknown>> = [];
+  child.stdin.on('data', (chunk: Buffer | string) => {
+    for (const line of chunk.toString().split('\n').filter(Boolean)) {
+      const msg = JSON.parse(line) as {
+        id?: number;
+        method?: string;
+        params?: Record<string, unknown>;
+      };
+      requests.push(msg);
+      if (msg.method === 'initialize') {
+        if (options?.failInit) {
+          child.emitJson({
+            jsonrpc: '2.0',
+            id: msg.id,
+            error: { code: -32601, message: 'acp unsupported' },
+          });
+        } else {
+          child.emitJson({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1 } });
+        }
+      } else if (msg.method === 'session/new') {
+        child.emitJson({
+          jsonrpc: '2.0',
+          id: msg.id,
+          result: { sessionId: options?.sessionId ?? 'sid-1' },
+        });
+      } else if (msg.method === 'session/set_config_option') {
+        child.emitJson({ jsonrpc: '2.0', id: msg.id, result: {} });
+      } else if (msg.method === 'session/prompt' && typeof msg.id === 'number') {
+        const promptParts = (msg.params?.prompt as Array<{ text?: string }> | undefined) ?? [];
+        const promptText = promptParts.map((p) => p.text ?? '').join('');
+        options?.onPrompt?.(promptText, msg.id, child);
+      }
+    }
+  });
+  return requests;
+}
+
 describe('WarmHydrogenRunner', () => {
-  it('reuses a warm agy stream-json process across turns and retries once after a crash', async () => {
+  it('uses fast isolated agy acp transport, supports warmUp, reuses session, and rotates cleanly', async () => {
     const children: FakeChildProcess[] = [];
-    const spawnProcess = vi.fn((_cmd: string, _args: readonly string[]) => {
+    const spawnCalls: Array<{
+      cmd: string;
+      args: readonly string[];
+      options: { cwd?: string; env: NodeJS.ProcessEnv };
+    }> = [];
+    const requestsPerChild: Array<Array<Record<string, unknown>>> = [];
+    let replyIndex = 0;
+
+    const spawnProcess = vi.fn(
+      (
+        cmd: string,
+        args: readonly string[],
+        options: { cwd?: string; env: NodeJS.ProcessEnv; stdio: ['pipe', 'pipe', 'pipe'] }
+      ) => {
+        const child = new FakeChildProcess();
+        children.push(child);
+        spawnCalls.push({ cmd, args, options });
+        const reqs = attachAcpAutoResponder(child, {
+          sessionId: `sid-${children.length}`,
+          onPrompt: (_promptText, id, proc) => {
+            replyIndex += 1;
+            proc.emitJson({
+              jsonrpc: '2.0',
+              method: 'session/update',
+              params: {
+                update: {
+                  sessionUpdate: 'agent_message_chunk',
+                  content: { type: 'text', text: `acp-` },
+                },
+              },
+            });
+            proc.emitJson({
+              jsonrpc: '2.0',
+              method: 'session/update',
+              params: {
+                update: {
+                  sessionUpdate: 'agent_message_chunk',
+                  content: `yanit-${replyIndex}`,
+                },
+              },
+            });
+            proc.emitJson({ jsonrpc: '2.0', id, result: { stopReason: 'end_turn' } });
+          },
+        });
+        requestsPerChild.push(reqs);
+        return child as unknown as ChildProcessWithoutNullStreams;
+      }
+    );
+
+    const runner = new WarmHydrogenRunner({
+      resolveBinary: () => '/usr/local/bin/agy',
+      spawnProcess,
+      idleTimeoutMs: 60_000,
+      maxTurnsPerSession: 2,
+    });
+
+    // Ön ısıtma: ilk çağrı gelmeden ACP oturumu kurulur.
+    runner.warmUp();
+    await new Promise((r) => setTimeout(r, 15));
+    expect(spawnProcess).toHaveBeenCalledTimes(1);
+    expect(spawnCalls[0]?.args).toEqual([
+      '--model',
+      'gemini-4-hydrogen-low',
+      '--effort',
+      'low',
+      'acp',
+      '--include-default-customizations=false',
+      '--disable-telemetry',
+    ]);
+    expect(spawnCalls[0]?.options.env.ATLAS_ALT_GOREV).toBe('1');
+    expect(spawnCalls[0]?.options.cwd).toContain('sovra-hey-router');
+    expect(requestsPerChild[0]?.map((r) => r.method)).toEqual([
+      'initialize',
+      'session/new',
+      'session/set_config_option',
+    ]);
+    expect(requestsPerChild[0]?.[1]?.params).toMatchObject({ mcpServers: [] });
+
+    // 1. ve 2. tur: aynı sıcak ACP oturumu kullanılır, yeniden spawn olmaz.
+    await expect(runner.ask('ilk soru')).resolves.toBe('acp-yanit-1');
+    await expect(runner.ask('ikinci soru')).resolves.toBe('acp-yanit-2');
+    expect(spawnProcess).toHaveBeenCalledTimes(1);
+    // maxTurnsPerSession: 2 dolduğu için ilk süreç temiz kapatılmış olmalı.
+    expect(children[0]!.killed).toBe(true);
+
+    // 3. tur: yeni temiz oturum başlatılır.
+    await expect(runner.ask('ucuncu soru')).resolves.toBe('acp-yanit-3');
+    expect(spawnProcess).toHaveBeenCalledTimes(2);
+
+    runner.dispose();
+    expect(children[1]!.killed).toBe(true);
+  });
+
+  it('falls back to warm stream-json when agy acp fails during handshake and retries once after crash', async () => {
+    const children: FakeChildProcess[] = [];
+    const spawnProcess = vi.fn((_cmd: string, args: readonly string[]) => {
       const child = new FakeChildProcess();
       children.push(child);
+      if (args.includes('acp')) {
+        attachAcpAutoResponder(child, { failInit: true });
+      }
       return child as unknown as ChildProcessWithoutNullStreams;
     });
 
@@ -157,34 +307,33 @@ describe('WarmHydrogenRunner', () => {
       idleTimeoutMs: 60_000,
     });
 
-    // 1. tur
+    // 1. tur: önce ACP dener, el sıkışma hatası alınca stream-json yedeğine geçer.
     const firstPromise = runner.ask('ilk soru');
-    await Promise.resolve();
-    expect(spawnProcess).toHaveBeenCalledTimes(1);
-    expect(spawnProcess.mock.calls[0]?.[1]).toContain('--model');
-    expect(spawnProcess.mock.calls[0]?.[1]).toContain('gemini-4-hydrogen-low');
-    expect(spawnProcess.mock.calls[0]?.[1]).toContain('stream-json');
+    await new Promise((r) => setTimeout(r, 15));
+    expect(spawnProcess).toHaveBeenCalledTimes(2);
+    expect(spawnProcess.mock.calls[0]?.[1]).toContain('acp');
+    expect(spawnProcess.mock.calls[1]?.[1]).toContain('stream-json');
 
-    children[0]!.emitJson({ event: 'result', result: { status: 'SUCCESS', response: 'yanit-1' } });
+    children[1]!.emitJson({ event: 'result', result: { status: 'SUCCESS', response: 'yanit-1' } });
     await expect(firstPromise).resolves.toBe('yanit-1');
 
-    // 2. tur: aynı sıcak süreç tekrar kullanılır
+    // 2. tur: aynı sıcak stream-json süreci tekrar kullanılır
     const secondPromise = runner.ask('ikinci soru');
     await Promise.resolve();
-    expect(spawnProcess).toHaveBeenCalledTimes(1);
-    children[0]!.emitJson({ event: 'result', result: { status: 'SUCCESS', response: 'yanit-2' } });
+    expect(spawnProcess).toHaveBeenCalledTimes(2);
+    children[1]!.emitJson({ event: 'result', result: { status: 'SUCCESS', response: 'yanit-2' } });
     await expect(secondPromise).resolves.toBe('yanit-2');
 
-    // 3. tur: süreç çökerse otomatik 1 kez yeniden dener
+    // 3. tur: stream-json süreci çökerse otomatik 1 kez yeniden dener
     const thirdPromise = runner.ask('ucuncu soru');
     await Promise.resolve();
-    children[0]!.emit('close', 1, null);
+    children[1]!.emit('close', 1, null);
     await new Promise((r) => setTimeout(r, 10));
-    expect(spawnProcess).toHaveBeenCalledTimes(2);
-    children[1]!.emitJson({ event: 'result', result: { status: 'SUCCESS', response: 'yanit-3' } });
+    expect(spawnProcess).toHaveBeenCalledTimes(3);
+    children[2]!.emitJson({ event: 'result', result: { status: 'SUCCESS', response: 'yanit-3' } });
     await expect(thirdPromise).resolves.toBe('yanit-3');
 
     runner.dispose();
-    expect(children[1]!.killed).toBe(true);
+    expect(children[2]!.killed).toBe(true);
   });
 });

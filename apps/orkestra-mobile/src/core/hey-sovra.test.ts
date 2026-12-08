@@ -1,5 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  cancelHeySovraListen,
+  cancelHeySovraNativeInAppListen,
   clearHeySovraHistory,
   consumeHeySovraPendingOpen,
   describeHeySovraNativeState,
@@ -7,17 +9,24 @@ import {
   fetchHeySovraState,
   HEY_SOVRA_EVENTS_TOPIC,
   HEY_SOVRA_MAX_PCM_BASE64,
+  isHeySovraNativeInAppListenAvailable,
+  normalizeHeySovraEvent,
   normalizeHeySovraState,
   parseHeySovraNativeStatus,
   pcm16ToBase64,
   sendHeySovraMessage,
   sendHeySovraVoiceClip,
   setHeySovraNativeEnabled,
+  startHeySovraNativeInAppListen,
+  stopHeySovraNativeInAppListen,
   subscribeHeySovraEvents,
+  subscribeHeySovraNativeEvents,
+  subscribeHeySovraNativeInAppEvents,
   subscribeHeySovraOpenIntents,
   updateHeySovraSettings,
   type HeySovraConnection,
   type HeySovraEvent,
+  type HeySovraNativeInAppEvent,
 } from './hey-sovra';
 
 afterEach(() => {
@@ -82,6 +91,10 @@ describe('hey-sovra wire client', () => {
     });
 
     const state = await fetchHeySovraState(mock.connection);
+    expect(mock.calls[0]).toEqual({
+      path: 'heySovra.getState',
+      input: { channel: 'mobile' },
+    });
     expect(state.modelLabel).toBe('Hydrogen');
     expect(state.messages).toHaveLength(1);
     expect(state.messages[0]?.dispatchedTask?.conversationId).toBe('conv-42');
@@ -113,6 +126,10 @@ describe('hey-sovra wire client', () => {
     mock.responses.set('heySovra.clearHistory', { messages: [], settings: {} });
     const cleared = await clearHeySovraHistory(mock.connection);
     expect(cleared.messages).toHaveLength(0);
+    expect(mock.calls[2]).toEqual({
+      path: 'heySovra.clearHistory',
+      input: { channel: 'mobile' },
+    });
 
     mock.responses.set('heySovra.setSettings', {
       messages: [],
@@ -120,6 +137,17 @@ describe('hey-sovra wire client', () => {
     });
     const updated = await updateHeySovraSettings(mock.connection, { autoSpeakReplies: false });
     expect(updated.settings.autoSpeakReplies).toBe(false);
+    expect(mock.calls[3]).toEqual({
+      path: 'heySovra.setSettings',
+      input: { autoSpeakReplies: false, channel: 'mobile' },
+    });
+
+    mock.responses.set('heySovra.cancelListen', { ok: true });
+    await cancelHeySovraListen(mock.connection);
+    expect(mock.calls[4]).toEqual({
+      path: 'heySovra.cancelListen',
+      input: { channel: 'mobile' },
+    });
   });
 
   it('sends voice clips and rejects oversized payloads before hitting wire', async () => {
@@ -169,14 +197,62 @@ describe('hey-sovra wire client', () => {
       delta: {
         event: {
           type: 'reply',
+          channel: 'mobile',
           message: { id: 'm9', role: 'assistant', text: 'Bitti.', createdAt: 123 },
           state: { messages: [{ id: 'm9', role: 'assistant', text: 'Bitti.', createdAt: 123 }] },
         },
       },
     });
-    expect(received).toHaveLength(1);
+    mock.pushUpdate({
+      delta: {
+        event: {
+          type: 'audio',
+          channel: 'mobile',
+          messageId: 'm9',
+          audioBase64: 'UklGRg==',
+          audioMimeType: 'audio/wav',
+        },
+      },
+    });
+    mock.pushUpdate({
+      delta: {
+        event: {
+          type: 'reply',
+          channel: 'desktop',
+          message: { id: 'm-mac', role: 'assistant', text: 'Mac yanıtı', createdAt: 124 },
+        },
+      },
+    });
+
+    expect(received).toHaveLength(3);
     expect(received[0]?.type).toBe('reply');
+    expect(received[0]?.channel).toBe('mobile');
     expect(received[0]?.message?.text).toBe('Bitti.');
+
+    expect(received[1]).toEqual({
+      type: 'audio',
+      channel: 'mobile',
+      messageId: 'm9',
+      audioBase64: 'UklGRg==',
+      audioMimeType: 'audio/wav',
+    });
+
+    expect(received[2]?.channel).toBe('desktop');
+    expect(
+      normalizeHeySovraEvent({
+        type: 'audio',
+        channel: 'mobile',
+        messageId: 'msg-1',
+        audioBase64: 'QUJD',
+        audioMimeType: 'audio/mpeg',
+      })
+    ).toEqual({
+      type: 'audio',
+      channel: 'mobile',
+      messageId: 'msg-1',
+      audioBase64: 'QUJD',
+      audioMimeType: 'audio/mpeg',
+    });
 
     unsubscribe();
     expect(mock.isDetached()).toBe(true);
@@ -366,6 +442,79 @@ describe('Android native Hey Sovra bridge helpers', () => {
     expect(opened).toEqual(['conv-cold']);
 
     unsub();
+    vi.unstubAllGlobals();
+  });
+
+  it('invokes native in-app listen controls and deduplicates dual bridge/DOM events while keeping status intact', () => {
+    const listeners = new Map<string, Set<(event: Event) => void>>();
+    const startInAppListen = vi.fn(() => JSON.stringify({ ok: true }));
+    const stopInAppListen = vi.fn();
+    const cancelInAppListen = vi.fn();
+
+    const win: Record<string, unknown> = {
+      SovraHeySovra: {
+        getStatusJson: () => JSON.stringify({ supported: true, enabled: true, running: true, state: 'listening' }),
+        startInAppListen,
+        stopInAppListen,
+        cancelInAppListen,
+      },
+      addEventListener: (type: string, fn: (event: Event) => void) => {
+        const set = listeners.get(type) ?? new Set();
+        set.add(fn);
+        listeners.set(type, set);
+      },
+      removeEventListener: (type: string, fn: (event: Event) => void) => {
+        listeners.get(type)?.delete(fn);
+      },
+    };
+    vi.stubGlobal('window', win);
+
+    expect(isHeySovraNativeInAppListenAvailable()).toBe(true);
+    expect(startHeySovraNativeInAppListen()).toEqual({ ok: true });
+    stopHeySovraNativeInAppListen();
+    cancelHeySovraNativeInAppListen();
+    expect(startInAppListen).toHaveBeenCalledTimes(1);
+    expect(stopInAppListen).toHaveBeenCalledTimes(1);
+    expect(cancelInAppListen).toHaveBeenCalledTimes(1);
+
+    const statusUpdates: unknown[] = [];
+    const inAppEvents: HeySovraNativeInAppEvent[] = [];
+    const unsubStatus = subscribeHeySovraNativeEvents((s) => statusUpdates.push(s));
+    const unsubInApp = subscribeHeySovraNativeInAppEvents((e) => inAppEvents.push(e));
+
+    // Native postJsEvent hem __sovraHeySovraEvent(d) hem sovra:hey-sovra(d) yayınlar.
+    const emitDual = (detail: Record<string, unknown>) => {
+      const cb = win['__sovraHeySovraEvent'] as ((p: unknown) => void) | undefined;
+      cb?.(detail);
+      for (const fn of listeners.get('sovra:hey-sovra') ?? []) {
+        fn({ detail } as unknown as Event);
+      }
+    };
+
+    emitDual({ type: 'inapp-started' });
+    emitDual({ type: 'inapp-level', level: 0.65 });
+    emitDual({ type: 'inapp-captured', pcm16Base64: 'AAAA', sampleRate: 16_000, durationMs: 1_200 });
+    emitDual({ type: 'inapp-empty', message: 'Konuşma algılanamadı, tekrar dene.' });
+    emitDual({ type: 'inapp-cancelled' });
+    emitDual({ type: 'inapp-error', error: 'Mikrofon izni verilmedi.' });
+
+    // inapp-* olayları status dinleyicisini tetiklememeli ve her biri tam 1 kez gelmeli.
+    expect(statusUpdates).toHaveLength(0);
+    expect(inAppEvents).toEqual([
+      { type: 'inapp-started' },
+      { type: 'inapp-level', level: 0.65 },
+      { type: 'inapp-captured', pcm16Base64: 'AAAA', sampleRate: 16_000, durationMs: 1_200 },
+      { type: 'inapp-empty', message: 'Konuşma algılanamadı, tekrar dene.' },
+      { type: 'inapp-cancelled' },
+      { type: 'inapp-error', error: 'Mikrofon izni verilmedi.' },
+    ]);
+
+    // Normal status olayı yine tek kez gelir.
+    emitDual({ supported: true, enabled: true, running: true, state: 'listening' });
+    expect(statusUpdates).toHaveLength(1);
+
+    unsubInApp();
+    unsubStatus();
     vi.unstubAllGlobals();
   });
 });

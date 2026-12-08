@@ -1,6 +1,6 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
-import { accessSync, constants } from 'node:fs';
-import { homedir } from 'node:os';
+import { accessSync, constants, mkdirSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import type { Logger } from '@orkestra/shared/logger';
@@ -27,6 +27,7 @@ export type HydrogenRouteDecision = {
 
 export type HydrogenRunner = {
   ask(prompt: string, options?: { modelId?: string; timeoutMs?: number }): Promise<string>;
+  warmUp?(): void;
   dispose(): void;
 };
 
@@ -40,6 +41,7 @@ export type WarmHydrogenRunnerOptions = {
   defaultModelId?: string;
   idleTimeoutMs?: number;
   requestTimeoutMs?: number;
+  maxTurnsPerSession?: number;
   cwd?: string;
   resolveBinary?: () => string | null;
   spawnProcess?: SpawnAgyProcess;
@@ -48,7 +50,9 @@ export type WarmHydrogenRunnerOptions = {
 
 const DEFAULT_IDLE_TIMEOUT_MS = 15 * 60_000;
 const DEFAULT_REQUEST_TIMEOUT_MS = 40_000;
+const DEFAULT_MAX_TURNS_PER_SESSION = 20;
 const MAX_LINE_BYTES = 2 * 1024 * 1024;
+const ISOLATED_ROUTER_DIR_NAME = 'sovra-hey-router';
 
 function isExecutable(filePath: string): boolean {
   try {
@@ -84,10 +88,23 @@ export function resolveAgyBinary(): string | null {
 function buildAgyEnv(): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...process.env };
   env.PATH = candidateSearchDirs().join(':');
+  env.ATLAS_ALT_GOREV = '1';
   delete env.CLAUDECODE;
   delete env.CLAUDE_CODE_ENTRYPOINT;
   delete env.CLAUDE_CODE_SSE_PORT;
   return env;
+}
+
+function ensureIsolatedCwd(customCwd?: string): string {
+  if (customCwd) return customCwd;
+  const dir = join(tmpdir(), ISOLATED_ROUTER_DIR_NAME);
+  try {
+    mkdirSync(dir, { recursive: true });
+  } catch {
+    // Dizin oluşturulamasa bile mevcut geçici dizine düş.
+    return tmpdir();
+  }
+  return dir;
 }
 
 export function normalizeHydrogenModelId(modelId?: string): string {
@@ -107,36 +124,81 @@ function effortForModel(modelId: string): 'low' | 'medium' | 'high' {
   return 'low';
 }
 
-type PendingTurn = {
+type PendingStreamTurn = {
   resolve: (value: string) => void;
   reject: (error: Error) => void;
   timer: ReturnType<typeof setTimeout>;
   collectedText: string;
 };
 
-type WarmProcessState = {
+type WarmStreamProcessState = {
   child: ChildProcessWithoutNullStreams;
   modelId: string;
   closed: boolean;
-  pending: PendingTurn | null;
+  pending: PendingStreamTurn | null;
   stderrTail: string;
 };
 
+type PendingAcpRpc = {
+  resolve: (result: unknown) => void;
+  reject: (error: Error) => void;
+  timer: ReturnType<typeof setTimeout>;
+  isPrompt: boolean;
+  collectedText: string;
+};
+
+type WarmAcpProcessState = {
+  child: ChildProcessWithoutNullStreams;
+  modelId: string;
+  cwd: string;
+  sessionId: string | null;
+  ready: boolean;
+  turns: number;
+  closed: boolean;
+  nextRpcId: number;
+  pending: Map<number, PendingAcpRpc>;
+  activePromptId: number | null;
+  stderrTail: string;
+};
+
+function extractAcpChunkText(update: Record<string, unknown>): string {
+  if (update.sessionUpdate !== 'agent_message_chunk') return '';
+  const content = update.content;
+  if (typeof content === 'string') return content;
+  if (content && typeof content === 'object' && !Array.isArray(content)) {
+    const text = (content as { text?: unknown }).text;
+    if (typeof text === 'string') return text;
+  }
+  return '';
+}
+
+function formatJsonRpcError(error: unknown): string {
+  if (typeof error === 'string' && error.trim()) return error.trim();
+  if (error && typeof error === 'object') {
+    const message = (error as { message?: unknown }).message;
+    if (typeof message === 'string' && message.trim()) return message.trim();
+  }
+  return 'Antigravity ACP hatası.';
+}
+
 /**
- * Antigravity CLI (`agy`) sürecini stream-json modunda sıcak (kalıcı) tutar.
- * İlk konuşmadan sonra yeniden başlatma gecikmesi olmadan saniyeler içinde yanıt verir;
- * 15 dk boşta kalınca otomatik kapanır ve beklenmedik hata/zaman aşımında bir kez tazelenir.
+ * Antigravity CLI (`agy`) sürecini birincil olarak hafif `acp` JSON-RPC modunda
+ * (sıfır MCP, izole boş çalışma dizini, ön-ısıtmalı oturum) sıcak tutar; el sıkışma
+ * başarısız olursa otomatik olarak `stream-json` yedeğine geçer.
  */
 export class WarmHydrogenRunner implements HydrogenRunner {
   private readonly defaultModelId: string;
   private readonly idleTimeoutMs: number;
   private readonly requestTimeoutMs: number;
+  private readonly maxTurnsPerSession: number;
   private readonly cwd?: string;
   private readonly resolveBinary: () => string | null;
   private readonly spawnProcess: SpawnAgyProcess;
   private readonly logger?: Pick<Logger, 'info' | 'warn' | 'debug'>;
 
-  private proc: WarmProcessState | null = null;
+  private acpProc: WarmAcpProcessState | null = null;
+  private streamProc: WarmStreamProcessState | null = null;
+  private useStreamJsonFallback = false;
   private idleTimer: ReturnType<typeof setTimeout> | null = null;
   private queue: Promise<unknown> = Promise.resolve();
   private disposed = false;
@@ -145,12 +207,38 @@ export class WarmHydrogenRunner implements HydrogenRunner {
     this.defaultModelId = normalizeHydrogenModelId(options.defaultModelId);
     this.idleTimeoutMs = options.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS;
     this.requestTimeoutMs = options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
+    this.maxTurnsPerSession = Math.max(
+      1,
+      options.maxTurnsPerSession ?? DEFAULT_MAX_TURNS_PER_SESSION
+    );
     this.cwd = options.cwd;
     this.resolveBinary = options.resolveBinary ?? resolveAgyBinary;
     this.spawnProcess =
       options.spawnProcess ??
       ((command, args, spawnOptions) => spawn(command, [...args], spawnOptions));
     this.logger = options.logger;
+  }
+
+  /**
+   * Uygulama açılışında ACP oturumunu arka planda sessizce hazırlar; ilk sesli komutta
+   * soğuk başlangıç gecikmesini ortadan kaldırır.
+   */
+  warmUp(): void {
+    if (this.disposed || this.useStreamJsonFallback) return;
+    if (this.acpProc && !this.acpProc.closed && this.acpProc.ready) return;
+    const job = this.queue.then(async () => {
+      if (this.disposed || this.useStreamJsonFallback) return;
+      try {
+        await this.ensureAcpReady(this.defaultModelId, this.requestTimeoutMs);
+        this.armIdleTimer();
+      } catch (error) {
+        this.terminateAcpProcess('Ön ısıtma tamamlanamadı.');
+        this.logger?.debug('Hey Sovra ACP ön ısıtması atlandı', {
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+    });
+    this.queue = job.catch(() => {});
   }
 
   ask(prompt: string, options?: { modelId?: string; timeoutMs?: number }): Promise<string> {
@@ -164,32 +252,397 @@ export class WarmHydrogenRunner implements HydrogenRunner {
   dispose(): void {
     this.disposed = true;
     this.clearIdleTimer();
-    this.terminateProcess('Hey Sovra oturumu kapatıldı.');
+    this.terminateAcpProcess('Hey Sovra oturumu kapatıldı.');
+    this.terminateStreamProcess('Hey Sovra oturumu kapatıldı.');
   }
 
   private async runWithRetry(prompt: string, modelId: string, timeoutMs: number): Promise<string> {
     if (this.disposed) {
       throw new Error('Hey Sovra yönlendiricisi kapatıldı.');
     }
+
+    if (this.useStreamJsonFallback) {
+      return this.runStreamJsonWithRetry(prompt, modelId, timeoutMs);
+    }
+
+    const binary = this.resolveBinary();
+    if (!binary) {
+      throw new Error('Antigravity CLI (agy) bulunamadı.');
+    }
+
+    let state: WarmAcpProcessState;
     try {
-      return await this.runOnce(prompt, modelId, timeoutMs);
+      state = await this.ensureAcpReady(modelId, timeoutMs);
+    } catch (initError) {
+      if (this.disposed) throw initError;
+      this.logger?.warn('Hey Sovra ACP başlatılamadı, stream-json yedeğine geçiliyor', {
+        modelId,
+        error: initError instanceof Error ? initError.message : String(initError),
+      });
+      this.terminateAcpProcess('ACP yedeğe düşürüldü.');
+      this.useStreamJsonFallback = true;
+      return this.runStreamJsonWithRetry(prompt, modelId, timeoutMs);
+    }
+
+    try {
+      return await this.sendAcpPrompt(state, prompt, timeoutMs);
     } catch (firstError) {
       if (this.disposed) throw firstError;
-      this.logger?.warn('Hey Sovra sıcak agy oturumu hata verdi, bir kez yenileniyor', {
+      this.logger?.warn('Hey Sovra ACP oturumu hata verdi, bir kez yenileniyor', {
         modelId,
         error: firstError instanceof Error ? firstError.message : String(firstError),
       });
-      this.terminateProcess('Sıcak oturum yeniden başlatılıyor.');
-      return await this.runOnce(prompt, modelId, timeoutMs);
+      this.terminateAcpProcess('Sıcak ACP oturumu yeniden başlatılıyor.');
+      try {
+        const fresh = await this.ensureAcpReady(modelId, timeoutMs);
+        return await this.sendAcpPrompt(fresh, prompt, timeoutMs);
+      } catch (retryInitOrPromptError) {
+        if (this.disposed) throw retryInitOrPromptError;
+        // İkinci denemede oturum bile kurulamadıysa stream-json yedeğine düş.
+        if (!this.acpProc || !this.acpProc.ready) {
+          this.terminateAcpProcess('ACP yedeğe düşürüldü.');
+          this.useStreamJsonFallback = true;
+          return this.runStreamJsonWithRetry(prompt, modelId, timeoutMs);
+        }
+        throw retryInitOrPromptError;
+      }
     }
   }
 
-  private ensureProcess(modelId: string): WarmProcessState {
-    if (this.proc && !this.proc.closed && this.proc.modelId === modelId) {
-      return this.proc;
+  private async ensureAcpReady(
+    modelId: string,
+    timeoutMs: number
+  ): Promise<WarmAcpProcessState> {
+    this.clearIdleTimer();
+    if (
+      this.acpProc &&
+      !this.acpProc.closed &&
+      this.acpProc.ready &&
+      this.acpProc.sessionId &&
+      this.acpProc.modelId === modelId &&
+      this.acpProc.turns < this.maxTurnsPerSession
+    ) {
+      return this.acpProc;
     }
-    if (this.proc) {
-      this.terminateProcess('Model değiştiği için sıcak oturum yenileniyor.');
+
+    if (this.acpProc) {
+      this.terminateAcpProcess('ACP oturumu yenileniyor.');
+    }
+
+    const binary = this.resolveBinary();
+    if (!binary) {
+      throw new Error('Antigravity CLI (agy) bulunamadı.');
+    }
+
+    const cwd = ensureIsolatedCwd(this.cwd);
+    const args = [
+      '--model',
+      modelId,
+      '--effort',
+      effortForModel(modelId),
+      'acp',
+      '--include-default-customizations=false',
+      '--disable-telemetry',
+    ];
+
+    const child = this.spawnProcess(binary, args, {
+      cwd,
+      env: buildAgyEnv(),
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+
+    const state: WarmAcpProcessState = {
+      child,
+      modelId,
+      cwd,
+      sessionId: null,
+      ready: false,
+      turns: 0,
+      closed: false,
+      nextRpcId: 1,
+      pending: new Map(),
+      activePromptId: null,
+      stderrTail: '',
+    };
+    this.acpProc = state;
+
+    const rl = createInterface({ input: child.stdout });
+    rl.on('line', (line) => this.handleAcpStdoutLine(state, line));
+
+    child.stderr.on('data', (chunk: Buffer | string) => {
+      const next = state.stderrTail + chunk.toString();
+      state.stderrTail = next.length > 2048 ? next.slice(-2048) : next;
+    });
+
+    child.stdin.on('error', () => {
+      // Süreç kapanırken oluşabilecek EPIPE hatalarını yut.
+    });
+
+    child.on('error', (error) => {
+      state.closed = true;
+      rl.close();
+      if (this.acpProc === state) this.acpProc = null;
+      this.rejectAllAcpPending(state, error instanceof Error ? error : new Error(String(error)));
+    });
+
+    child.on('close', (code, signal) => {
+      state.closed = true;
+      rl.close();
+      if (this.acpProc === state) this.acpProc = null;
+      const suffix = state.stderrTail.trim() ? `: ${state.stderrTail.trim()}` : '';
+      this.rejectAllAcpPending(
+        state,
+        new Error(
+          `Antigravity ACP süreci kapandı (kod=${code ?? 'null'}${signal ? `, sinyal=${signal}` : ''})${suffix}`
+        )
+      );
+    });
+
+    await this.sendAcpRpc(
+      state,
+      'initialize',
+      { protocolVersion: 1, clientCapabilities: {} },
+      timeoutMs,
+      false
+    );
+
+    const created = (await this.sendAcpRpc(
+      state,
+      'session/new',
+      { cwd, mcpServers: [] },
+      timeoutMs,
+      false
+    )) as { sessionId?: unknown } | null;
+
+    const sessionId =
+      created && typeof created.sessionId === 'string' && created.sessionId.trim()
+        ? created.sessionId.trim()
+        : null;
+    if (!sessionId) {
+      throw new Error('Antigravity ACP oturum kimliği döndürmedi.');
+    }
+    state.sessionId = sessionId;
+
+    await this.sendAcpRpc(
+      state,
+      'session/set_config_option',
+      { sessionId, configId: 'model', value: modelId },
+      timeoutMs,
+      false
+    );
+
+    state.ready = true;
+    return state;
+  }
+
+  private async sendAcpPrompt(
+    state: WarmAcpProcessState,
+    prompt: string,
+    timeoutMs: number
+  ): Promise<string> {
+    if (!state.sessionId || state.closed) {
+      throw new Error('Antigravity ACP oturumu hazır değil.');
+    }
+    this.clearIdleTimer();
+    const text = (await this.sendAcpRpc(
+      state,
+      'session/prompt',
+      {
+        sessionId: state.sessionId,
+        prompt: [{ type: 'text', text: prompt }],
+      },
+      timeoutMs,
+      true
+    )) as string;
+    state.turns += 1;
+    if (state.turns >= this.maxTurnsPerSession) {
+      this.terminateAcpProcess('ACP oturumu tur sınırına ulaştı, sonraki soruda tazelenecek.');
+    } else {
+      this.armIdleTimer();
+    }
+    return text.trim();
+  }
+
+  private sendAcpRpc(
+    state: WarmAcpProcessState,
+    method: string,
+    params: Record<string, unknown>,
+    timeoutMs: number,
+    isPrompt: boolean
+  ): Promise<unknown> {
+    if (state.closed) {
+      return Promise.reject(new Error('Antigravity ACP süreci kapalı.'));
+    }
+    const id = state.nextRpcId;
+    state.nextRpcId += 1;
+
+    return new Promise<unknown>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        const entry = state.pending.get(id);
+        if (!entry) return;
+        state.pending.delete(id);
+        if (state.activePromptId === id) state.activePromptId = null;
+        this.terminateAcpProcess('Antigravity ACP yanıt zaman aşımına uğradı.');
+        reject(new Error(`Antigravity ACP (${method}) ${timeoutMs}ms içinde yanıt vermedi.`));
+      }, timeoutMs);
+      timer.unref();
+
+      state.pending.set(id, {
+        resolve,
+        reject,
+        timer,
+        isPrompt,
+        collectedText: '',
+      });
+      if (isPrompt) {
+        state.activePromptId = id;
+      }
+
+      const payload = `${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`;
+      try {
+        state.child.stdin.write(payload, 'utf8', (writeError) => {
+          if (writeError) {
+            const entry = state.pending.get(id);
+            if (!entry) return;
+            state.pending.delete(id);
+            if (state.activePromptId === id) state.activePromptId = null;
+            clearTimeout(timer);
+            reject(writeError);
+          }
+        });
+      } catch (error) {
+        const entry = state.pending.get(id);
+        if (entry) {
+          state.pending.delete(id);
+          if (state.activePromptId === id) state.activePromptId = null;
+          clearTimeout(timer);
+          reject(error instanceof Error ? error : new Error(String(error)));
+        }
+      }
+    });
+  }
+
+  private handleAcpStdoutLine(state: WarmAcpProcessState, line: string): void {
+    const trimmed = line.trim();
+    if (!trimmed) return;
+    if (trimmed.length > MAX_LINE_BYTES) {
+      this.rejectAllAcpPending(state, new Error('Antigravity ACP yanıt satırı çok büyük.'));
+      state.child.kill('SIGTERM');
+      return;
+    }
+
+    let message: Record<string, unknown>;
+    try {
+      message = JSON.parse(trimmed) as Record<string, unknown>;
+    } catch {
+      return;
+    }
+
+    if (message.method === 'session/update') {
+      const activeId = state.activePromptId;
+      if (activeId === null) return;
+      const pendingPrompt = state.pending.get(activeId);
+      if (!pendingPrompt) return;
+      const params = message.params;
+      if (params && typeof params === 'object' && !Array.isArray(params)) {
+        const update = (params as { update?: unknown }).update;
+        if (update && typeof update === 'object' && !Array.isArray(update)) {
+          const chunk = extractAcpChunkText(update as Record<string, unknown>);
+          if (chunk) {
+            pendingPrompt.collectedText += chunk;
+          }
+        }
+      }
+      return;
+    }
+
+    if (typeof message.id === 'number') {
+      const entry = state.pending.get(message.id);
+      if (!entry) return;
+      state.pending.delete(message.id);
+      if (state.activePromptId === message.id) state.activePromptId = null;
+      clearTimeout(entry.timer);
+
+      if (message.error !== undefined && message.error !== null) {
+        entry.reject(new Error(formatJsonRpcError(message.error)));
+        return;
+      }
+
+      if (entry.isPrompt) {
+        const collected = entry.collectedText.trim();
+        if (collected) {
+          entry.resolve(collected);
+          return;
+        }
+        const res = message.result as { text?: unknown; response?: unknown } | undefined;
+        const fallback =
+          typeof res?.text === 'string'
+            ? res.text
+            : typeof res?.response === 'string'
+              ? res.response
+              : '';
+        entry.resolve(fallback.trim());
+        return;
+      }
+
+      entry.resolve(message.result);
+    }
+  }
+
+  private rejectAllAcpPending(state: WarmAcpProcessState, error: Error): void {
+    state.activePromptId = null;
+    for (const [id, entry] of state.pending.entries()) {
+      state.pending.delete(id);
+      clearTimeout(entry.timer);
+      entry.reject(error);
+    }
+  }
+
+  private terminateAcpProcess(reason: string): void {
+    this.clearIdleTimer();
+    const current = this.acpProc;
+    this.acpProc = null;
+    if (!current) return;
+    this.rejectAllAcpPending(current, new Error(reason));
+    if (!current.closed) {
+      current.closed = true;
+      try {
+        current.child.stdin.end();
+      } catch {
+        // yoksay
+      }
+      try {
+        current.child.kill('SIGTERM');
+      } catch {
+        // yoksay
+      }
+    }
+  }
+
+  private async runStreamJsonWithRetry(
+    prompt: string,
+    modelId: string,
+    timeoutMs: number
+  ): Promise<string> {
+    try {
+      return await this.runStreamJsonOnce(prompt, modelId, timeoutMs);
+    } catch (firstError) {
+      if (this.disposed) throw firstError;
+      this.logger?.warn('Hey Sovra sıcak agy stream-json oturumu hata verdi, bir kez yenileniyor', {
+        modelId,
+        error: firstError instanceof Error ? firstError.message : String(firstError),
+      });
+      this.terminateStreamProcess('Sıcak oturum yeniden başlatılıyor.');
+      return await this.runStreamJsonOnce(prompt, modelId, timeoutMs);
+    }
+  }
+
+  private ensureStreamProcess(modelId: string): WarmStreamProcessState {
+    if (this.streamProc && !this.streamProc.closed && this.streamProc.modelId === modelId) {
+      return this.streamProc;
+    }
+    if (this.streamProc) {
+      this.terminateStreamProcess('Model değiştiği için sıcak oturum yenileniyor.');
     }
     const binary = this.resolveBinary();
     if (!binary) {
@@ -207,22 +660,22 @@ export class WarmHydrogenRunner implements HydrogenRunner {
       'stream-json',
     ];
     const child = this.spawnProcess(binary, args, {
-      cwd: this.cwd ?? homedir(),
+      cwd: ensureIsolatedCwd(this.cwd),
       env: buildAgyEnv(),
       stdio: ['pipe', 'pipe', 'pipe'],
     });
 
-    const state: WarmProcessState = {
+    const state: WarmStreamProcessState = {
       child,
       modelId,
       closed: false,
       pending: null,
       stderrTail: '',
     };
-    this.proc = state;
+    this.streamProc = state;
 
     const rl = createInterface({ input: child.stdout });
-    rl.on('line', (line) => this.handleStdoutLine(state, line));
+    rl.on('line', (line) => this.handleStreamStdoutLine(state, line));
 
     child.stderr.on('data', (chunk: Buffer | string) => {
       const next = state.stderrTail + chunk.toString();
@@ -236,16 +689,16 @@ export class WarmHydrogenRunner implements HydrogenRunner {
     child.on('error', (error) => {
       state.closed = true;
       rl.close();
-      if (this.proc === state) this.proc = null;
-      this.rejectPending(state, error instanceof Error ? error : new Error(String(error)));
+      if (this.streamProc === state) this.streamProc = null;
+      this.rejectStreamPending(state, error instanceof Error ? error : new Error(String(error)));
     });
 
     child.on('close', (code, signal) => {
       state.closed = true;
       rl.close();
-      if (this.proc === state) this.proc = null;
+      if (this.streamProc === state) this.streamProc = null;
       const suffix = state.stderrTail.trim() ? `: ${state.stderrTail.trim()}` : '';
-      this.rejectPending(
+      this.rejectStreamPending(
         state,
         new Error(
           `Antigravity süreci kapandı (kod=${code ?? 'null'}${signal ? `, sinyal=${signal}` : ''})${suffix}`
@@ -256,11 +709,11 @@ export class WarmHydrogenRunner implements HydrogenRunner {
     return state;
   }
 
-  private handleStdoutLine(state: WarmProcessState, line: string): void {
+  private handleStreamStdoutLine(state: WarmStreamProcessState, line: string): void {
     const trimmed = line.trim();
     if (!trimmed) return;
     if (trimmed.length > MAX_LINE_BYTES) {
-      this.rejectPending(state, new Error('Antigravity yanıt satırı çok büyük.'));
+      this.rejectStreamPending(state, new Error('Antigravity yanıt satırı çok büyük.'));
       state.child.kill('SIGTERM');
       return;
     }
@@ -320,15 +773,15 @@ export class WarmHydrogenRunner implements HydrogenRunner {
     }
   }
 
-  private runOnce(prompt: string, modelId: string, timeoutMs: number): Promise<string> {
+  private runStreamJsonOnce(prompt: string, modelId: string, timeoutMs: number): Promise<string> {
     this.clearIdleTimer();
-    const state = this.ensureProcess(modelId);
+    const state = this.ensureStreamProcess(modelId);
 
     return new Promise<string>((resolve, reject) => {
       const timer = setTimeout(() => {
         if (state.pending?.timer === timer) {
           state.pending = null;
-          this.terminateProcess('Antigravity yanıt zaman aşımına uğradı.');
+          this.terminateStreamProcess('Antigravity yanıt zaman aşımına uğradı.');
           reject(new Error(`Antigravity yanıtı ${timeoutMs}ms içinde gelmedi.`));
         }
       }, timeoutMs);
@@ -360,7 +813,7 @@ export class WarmHydrogenRunner implements HydrogenRunner {
     });
   }
 
-  private rejectPending(state: WarmProcessState, error: Error): void {
+  private rejectStreamPending(state: WarmStreamProcessState, error: Error): void {
     const pending = state.pending;
     if (!pending) return;
     state.pending = null;
@@ -372,7 +825,8 @@ export class WarmHydrogenRunner implements HydrogenRunner {
     this.clearIdleTimer();
     if (this.disposed || this.idleTimeoutMs <= 0) return;
     this.idleTimer = setTimeout(() => {
-      this.terminateProcess('Boşta kalma süresi doldu.');
+      this.terminateAcpProcess('Boşta kalma süresi doldu.');
+      this.terminateStreamProcess('Boşta kalma süresi doldu.');
     }, this.idleTimeoutMs);
     this.idleTimer.unref();
   }
@@ -384,12 +838,12 @@ export class WarmHydrogenRunner implements HydrogenRunner {
     }
   }
 
-  private terminateProcess(reason: string): void {
+  private terminateStreamProcess(reason: string): void {
     this.clearIdleTimer();
-    const current = this.proc;
-    this.proc = null;
+    const current = this.streamProc;
+    this.streamProc = null;
     if (!current) return;
-    this.rejectPending(current, new Error(reason));
+    this.rejectStreamPending(current, new Error(reason));
     if (!current.closed) {
       current.closed = true;
       try {
@@ -558,50 +1012,36 @@ function buildRouterPrompt(input: {
   history: readonly Pick<HeySovraMessage, 'role' | 'text'>[];
   projects: readonly HydrogenProjectRef[];
 }): string {
-  const recentHistory = input.history.slice(-8);
+  const recentHistory = input.history.slice(-6);
   const historyLines =
     recentHistory.length > 0
       ? recentHistory
-          .map((item) => `${item.role === 'user' ? 'Kullanıcı' : 'Sovra'}: ${item.text}`)
+          .map((item) => `${item.role === 'user' ? 'K' : 'S'}: ${item.text}`)
           .join('\n')
-      : '(Henüz önceki mesaj yok)';
+      : '(Yok)';
 
   const projectLines =
     input.projects.length > 0
-      ? input.projects.map((p) => `- id: "${p.id}" | name: "${p.name}" | path: "${p.path}"`).join('\n')
-      : '(Henüz kayıtlı proje yok)';
+      ? input.projects.map((p) => `- ${p.id} | ${p.name}`).join('\n')
+      : '(Yok)';
 
   return [
-    'Sen "Hey Sovra" mini sesli ve yazılı asistan yönlendiricisisin.',
-    'Görevin kullanıcının mesajını anlayıp YALNIZCA geçerli tek bir JSON nesnesi döndürmektir.',
-    'Hiçbir açıklama, markdown kod bloğu veya fazladan metin ekleme; sadece ham JSON ver.',
+    'Hey Sovra sesli ve yazılı yönlendiricisisin. YALNIZCA tek geçerli ham JSON nesnesi döndür; açıklama veya markdown kod bloğu ekleme.',
+    'Kurallar:',
+    '1. Normal sohbet/soru/selam -> intent:"chat", görev açma.',
+    '2. Belirli projede kod/hata/test/analiz/görev isteği ve hedef proje listede kesin belliyse -> intent:"dispatch_project_task".',
+    '3. Proje görevi istiyor ama hedef proje belirsizse -> intent:"clarify", hangi proje olduğunu kısaca sor.',
+    '4. reply: Kısa, net, doğal konuşma Türkçesi (normal sohbette en fazla 1-2 kısa cümle; markdown, kod bloğu, dosya yolu ve teknik terim yığını yok).',
+    '5. dispatch_project_task için: listedeki gerçek projectId ve projectName, 3-6 kelimelik Türkçe taskTitle, ve ek adım/plan uydurmadan YALNIZCA kullanıcının istediği işi sade ve eksiksiz aktaran agentPrompt.',
+    'JSON: {"intent":"chat"|"dispatch_project_task"|"clarify","reply":"...","projectId?":"...","projectName?":"...","taskTitle?":"...","agentPrompt?":"..."}',
     '',
-    'Karar kuralları:',
-    '1. Kullanıcı normal sohbet ediyor, soru soruyor, fikir danışıyor veya selamlaşıyorsa `intent: "chat"` seç. Yeni görev AÇMA.',
-    '2. Kullanıcı belirli bir projede kod yazılmasını, hata çözülmesini, test çalıştırılmasını, düzenleme/analiz yapılmasını veya bir görev başlatılmasını istiyorsa ve hedef proje listede kesin olarak belli ise `intent: "dispatch_project_task"` seç.',
-    '3. Kullanıcı bir proje görevi istiyor ama hangi projede çalışılacağı belirsizse `intent: "clarify"` seç ve nazikçe hangi projeyi kastettiğini sor.',
-    '4. `reply`: Kullanıcıya söylenecek kısa, samimi, sade günlük Türkçe yanıt. Sesli okunmaya uygun olsun; markdown, kod bloğu, dosya yolu veya teknik terim yığını kullanma.',
-    '5. `agentPrompt` (yalnızca `dispatch_project_task` için): YALNIZCA kullanıcının aktif ajana iletmek istediği işi sade, net ve eksiksiz ifade eden metin yaz. Ekstra adım, yorum, tavsiye veya çözüm planı UYDURMA; sadece kullanıcının dediğini ilet!',
-    '6. `taskTitle` (yalnızca `dispatch_project_task` için): 3-6 kelimelik kısa Türkçe görev başlığı.',
-    '7. `projectId` ve `projectName` (yalnızca `dispatch_project_task` için): Aşağıdaki listedeki gerçek `id` ve `name` değerlerini kullan.',
-    '',
-    'Beklenen JSON biçimi:',
-    '{',
-    '  "intent": "chat" | "dispatch_project_task" | "clarify",',
-    '  "reply": "Kısa günlük Türkçe yanıt",',
-    '  "projectId": "opsiyonel",',
-    '  "projectName": "opsiyonel",',
-    '  "taskTitle": "opsiyonel",',
-    '  "agentPrompt": "opsiyonel"',
-    '}',
-    '',
-    'Mevcut Sovra projeleri:',
+    'Projeler:',
     projectLines,
     '',
-    'Son mini sohbet geçmişi:',
+    'Son geçmiş:',
     historyLines,
     '',
-    `Kullanıcının son mesajı: ${input.userText}`,
+    `Son mesaj: ${input.userText}`,
   ].join('\n');
 }
 
@@ -754,6 +1194,10 @@ export class HydrogenRouter {
       timeoutMs: input.timeoutMs,
     });
     return parseHydrogenRouterResponse(raw, input.userText, input.projects);
+  }
+
+  warmUp(): void {
+    this.runner.warmUp?.();
   }
 
   dispose(): void {

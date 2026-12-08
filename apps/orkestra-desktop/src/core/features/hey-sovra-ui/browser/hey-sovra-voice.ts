@@ -1,10 +1,19 @@
 export const TARGET_SAMPLE_RATE = 16_000 as const;
-export const DEFAULT_SILENCE_STOP_MS = 1_400;
-export const DEFAULT_NO_SPEECH_TIMEOUT_MS = 7_500;
-export const DEFAULT_MAX_CLIP_MS = 25_000;
+export const DEFAULT_SILENCE_STOP_MS = 1_050;
+export const DEFAULT_NO_SPEECH_TIMEOUT_MS = 6_000;
+export const DEFAULT_MAX_CLIP_MS = 18_000;
 export const MIN_CLIP_DURATION_MS = 280;
-const SPEECH_RMS_THRESHOLD = 0.014;
+export const INITIAL_NOISE_FLOOR = 0.005;
+export const MIN_NOISE_FLOOR = 0.002;
+export const MAX_NOISE_FLOOR = 0.045;
+export const NOISE_CALIBRATION_MS = 180;
+const NOISE_FLOOR_EMA_ALPHA = 0.08;
+const MIN_SPEECH_THRESHOLD = 0.01;
 const MIN_SPEECH_HOLD_MS = 120;
+const NORMALIZE_MIN_PEAK = 200;
+const NORMALIZE_MAX_PEAK = 5_000;
+const NORMALIZE_TARGET_PEAK = 13_000;
+const NORMALIZE_MAX_GAIN = 5;
 
 export type AudioElementLike = {
   src: string;
@@ -77,6 +86,43 @@ export function computeRms(samples: Float32Array): number {
     sumSq += value * value;
   }
   return Math.min(1, Math.sqrt(sumSq / samples.length));
+}
+
+/** Ortam gürültü tabanını üstel hareketli ortalama ile [0.002, 0.045] aralığında günceller. */
+export function updateNoiseFloor(currentFloor: number, rms: number): number {
+  const next = currentFloor * (1 - NOISE_FLOOR_EMA_ALPHA) + rms * NOISE_FLOOR_EMA_ALPHA;
+  return Math.max(MIN_NOISE_FLOOR, Math.min(MAX_NOISE_FLOOR, next));
+}
+
+/** Güncel gürültü tabanına göre adaptif konuşma eşiğini hesaplar. */
+export function computeAdaptiveSpeechThreshold(noiseFloor: number): number {
+  const clamped = Math.max(MIN_NOISE_FLOOR, Math.min(MAX_NOISE_FLOOR, noiseFloor));
+  return Math.max(MIN_SPEECH_THRESHOLD, clamped * 2.4 + 0.006);
+}
+
+/**
+ * Kısık mikrofon kayıtlarında tepe genliği 200–5000 aralığındaysa
+ * en fazla 5x yumuşak kazançla ~13000 hedefine yaklaştırır.
+ */
+export function normalizeQuietPcm16(samples: Int16Array): Int16Array {
+  if (samples.length === 0) return samples;
+  let peak = 0;
+  for (let i = 0; i < samples.length; i += 1) {
+    const abs = Math.abs(samples[i] ?? 0);
+    if (abs > peak) peak = abs;
+  }
+  if (peak < NORMALIZE_MIN_PEAK || peak > NORMALIZE_MAX_PEAK) {
+    return samples;
+  }
+  const gain = Math.min(NORMALIZE_MAX_GAIN, NORMALIZE_TARGET_PEAK / peak);
+  if (gain <= 1) return samples;
+
+  const normalized = new Int16Array(samples.length);
+  for (let i = 0; i < samples.length; i += 1) {
+    const scaled = Math.round((samples[i] ?? 0) * gain);
+    normalized[i] = Math.max(-32768, Math.min(32767, scaled));
+  }
+  return normalized;
 }
 
 /** Base64 ses verisini tarayıcıda oynatılabilir Blob nesnesine çevirir. */
@@ -222,6 +268,7 @@ type ActiveRecording = {
   chunks: Int16Array[];
   totalSamples: number;
   startedAt: number;
+  noiseFloor: number;
   speechStartedAt: number | null;
   speechConfirmed: boolean;
   lastSpeechAt: number;
@@ -231,8 +278,8 @@ type ActiveRecording = {
 };
 
 /**
- * WebAudio API ile 16 kHz mono PCM16 kayıt alır, canlı ses düzeyi bildirir
- * ve konuşma sonrası 1.4 sn sessizlikte otomatik durur.
+ * WebAudio API ile 16 kHz mono PCM16 kayıt alır, adaptif gürültü tabanıyla
+ * konuşma algılar ve sessizlikte otomatik durur.
  */
 export class HeySovraVoiceRecorder {
   private active: ActiveRecording | null = null;
@@ -308,6 +355,7 @@ export class HeySovraVoiceRecorder {
       chunks: [],
       totalSamples: 0,
       startedAt: now,
+      noiseFloor: INITIAL_NOISE_FLOOR,
       speechStartedAt: null,
       speechConfirmed: false,
       lastSpeechAt: now,
@@ -339,13 +387,27 @@ export class HeySovraVoiceRecorder {
       recording.options.onLevel?.(normalized);
 
       const sampleNow = Date.now();
-      if (rms >= SPEECH_RMS_THRESHOLD) {
+      const elapsed = sampleNow - recording.startedAt;
+      const isCalibrating = elapsed < NOISE_CALIBRATION_MS;
+      if (isCalibrating) {
+        recording.noiseFloor = updateNoiseFloor(recording.noiseFloor, rms);
+      }
+
+      const speechThreshold = computeAdaptiveSpeechThreshold(recording.noiseFloor);
+      if (rms >= speechThreshold) {
         if (recording.speechStartedAt === null) {
           recording.speechStartedAt = sampleNow;
         } else if (sampleNow - recording.speechStartedAt >= MIN_SPEECH_HOLD_MS) {
           recording.speechConfirmed = true;
         }
         recording.lastSpeechAt = sampleNow;
+      } else {
+        if (!recording.speechConfirmed) {
+          recording.speechStartedAt = null;
+        }
+        if (!isCalibrating) {
+          recording.noiseFloor = updateNoiseFloor(recording.noiseFloor, rms);
+        }
       }
 
       const pcm16 = downsampleToInt16Pcm(channel, audioCtx.sampleRate, TARGET_SAMPLE_RATE);
@@ -391,8 +453,15 @@ export class HeySovraVoiceRecorder {
       return;
     }
 
+    if (reason === 'timeout' && !hadSpeech) {
+      recording.options.onCancel?.();
+      return;
+    }
+
+    const normalized = normalizeQuietPcm16(merged);
+
     recording.options.onComplete({
-      pcm16Base64: int16ToBase64(merged),
+      pcm16Base64: int16ToBase64(normalized),
       sampleRate: TARGET_SAMPLE_RATE,
       durationMs,
       hadSpeech,
