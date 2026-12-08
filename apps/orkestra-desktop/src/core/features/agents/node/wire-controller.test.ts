@@ -86,6 +86,101 @@ describe('createAgentsWireController', () => {
     expect(client).not.toHaveBeenCalled();
   });
 
+  it('returns a sanitized local agent catalog with fallback to plugin metadata', async () => {
+    const list = vi.fn(async () => [
+      {
+        id: 'claude',
+        name: 'Claude Code',
+        status: 'available',
+        command: '/Users/secret/.local/bin/claude',
+        settings: {
+          value: { env: { ANTHROPIC_API_KEY: 'sk-secret' } },
+          defaults: {},
+          overrides: {},
+        },
+        capabilities: {
+          acp: { kind: 'supported' },
+          models: {
+            kind: 'selectable',
+            modelOptions: {
+              'claude-sonnet-5-5': {
+                name: 'Claude Sonnet 5.5',
+                description: 'Balanced',
+                modelFeatures: { intelligence: 9, speed: 8 },
+              },
+            },
+          },
+        },
+      },
+    ]);
+    const listMetadata = vi.fn(async () => [
+      {
+        id: 'claude',
+        name: 'Claude Code',
+        capabilities: { acp: { kind: 'supported' }, models: { kind: 'none' } },
+      },
+      {
+        id: 'codex',
+        name: 'Codex',
+        capabilities: {
+          acp: { kind: 'supported' },
+          models: {
+            kind: 'selectable',
+            modelOptions: { 'gpt-6.2-sol': { name: 'GPT-6.2 Sol' } },
+          },
+        },
+      },
+    ]);
+    const controller = createAgentsWireController({
+      operations: { list, listMetadata } as never,
+      runtimes: { client: async () => ok({ hostDependencies: {} }) } as never,
+    });
+
+    const catalog = await controller.call('listRemoteCatalog', undefined);
+    expect(catalog).toEqual([
+      {
+        id: 'claude',
+        name: 'Claude Code',
+        installed: true,
+        supportsAcp: true,
+        models: [
+          {
+            id: 'claude-sonnet-5-5',
+            name: 'Claude Sonnet 5.5',
+            description: 'Balanced',
+            intelligence: 9,
+            speed: 8,
+          },
+        ],
+      },
+      {
+        id: 'codex',
+        name: 'Codex',
+        installed: false,
+        supportsAcp: true,
+        models: [{ id: 'gpt-6.2-sol', name: 'GPT-6.2 Sol' }],
+      },
+    ]);
+    expect(JSON.stringify(catalog)).not.toContain('sk-secret');
+    expect(JSON.stringify(catalog)).not.toContain('/Users/secret');
+
+    // Yerel tarama başarısız olsa bile eklenti üstverisinden güvenli dönüş yapılır.
+    const fallbackController = createAgentsWireController({
+      operations: { list: vi.fn(async () => Promise.reject(new Error('boom'))), listMetadata } as never,
+      runtimes: { client: async () => ok({ hostDependencies: {} }) } as never,
+    });
+    await expect(fallbackController.call('listRemoteCatalog', undefined)).resolves.toEqual([
+      { id: 'claude', name: 'Claude Code', installed: false, supportsAcp: true, models: [] },
+      {
+        id: 'codex',
+        name: 'Codex',
+        installed: false,
+        supportsAcp: true,
+        models: [{ id: 'gpt-6.2-sol', name: 'GPT-6.2 Sol' }],
+      },
+    ]);
+  });
+
   it('routes login procedures by HostRef', async () => {
     const refreshAuthStatus = vi.fn(async () => ok({ kind: 'unknown' as const }));
     const startLogin = vi.fn(async () => ok(undefined));

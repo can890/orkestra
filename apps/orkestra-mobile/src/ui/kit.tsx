@@ -97,7 +97,7 @@ export function IconButton(
   );
 }
 
-export type TabId = 'home' | 'projects' | 'accounts' | 'settings';
+export type TabId = 'home' | 'pano' | 'projects' | 'accounts' | 'settings';
 
 export function TabBar(props: {
   active: TabId | null;
@@ -105,7 +105,10 @@ export function TabBar(props: {
   onSelect: (id: TabId) => void;
 }) {
   return (
-    <nav className="sv-tabbar" aria-label="Ana gezinme">
+    <nav
+      className={`sv-tabbar${props.items.length >= 5 ? ' is-five' : ''}`}
+      aria-label="Ana gezinme"
+    >
       {props.items.map((item) => {
         const active = props.active === item.id;
         return (

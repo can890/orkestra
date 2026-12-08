@@ -9,9 +9,13 @@ import {
 } from '@/core/inbox';
 import {
   mapConversations,
+  mapProjectMemoryEntry,
+  mapProjectMemoryState,
   mapTasks,
   mapTaskStats,
   type ConversationView,
+  type ProjectMemoryEntryView,
+  type ProjectMemoryStateView,
   type SessionSummaryView,
   type TaskStatView,
   type TaskView,
@@ -19,9 +23,11 @@ import {
 import { triggerHaptic } from '@/core/native-bridge';
 import { getSnooze, type TaskSnoozes } from '@/core/task-snoozes';
 import {
+  MAC_UPDATE_REQUIRED_NOTE,
   REMOTE_TOPICS,
   describeCallError,
   isFreeChatProjectId,
+  isUnsupportedProcedureError,
   topicOf,
   unwrapResult,
   type RemoteApi,
@@ -30,6 +36,7 @@ import { ErrorNote, Loading, providerDisplayName } from '../components';
 import type { CreateMode } from '../CreateModal';
 import { useLive, useQuery } from '../hooks';
 import {
+  BookOpenIcon,
   CheckIcon,
   ChevronDownIcon,
   ClockIcon,
@@ -41,7 +48,7 @@ import {
   SparklesIcon,
   TerminalIcon,
 } from '../icons';
-import { Button, EmptyState, Row, Section, Sheet, TopBar, useScrolled } from '../kit';
+import { Button, EmptyState, IconButton, Row, Section, Sheet, TopBar, useScrolled } from '../kit';
 import { CORE_USAGE_PROVIDERS, ProviderAvatar } from '../ProviderBrand';
 import type { Route } from '../router';
 import { TaskSnoozeSheet } from '../TaskSnoozeSheet';
@@ -120,8 +127,52 @@ export function TasksScreen(props: {
   const [actionsFor, setActionsFor] = useState<TaskRowModel | null>(null);
   const [snoozedOpen, setSnoozedOpen] = useState(false);
   const [closedOpen, setClosedOpen] = useState(false);
+  const [memoryOpen, setMemoryOpen] = useState(false);
+  const [memoryState, setMemoryState] = useState<ProjectMemoryStateView | null>(null);
+  const [memoryLoading, setMemoryLoading] = useState(false);
+  const [memoryError, setMemoryError] = useState<string | null>(null);
+  const [selectedMemory, setSelectedMemory] = useState<ProjectMemoryEntryView | null>(null);
+  const [readingMemoryName, setReadingMemoryName] = useState<string | null>(null);
   const { scrolled, onScroll } = useScrolled();
   const isFree = isFreeChatProjectId(props.projectId);
+
+  async function openProjectMemory(): Promise<void> {
+    setMemoryOpen(true);
+    setSelectedMemory(null);
+    setMemoryError(null);
+    setMemoryLoading(true);
+    try {
+      const raw = unwrapResult(
+        await props.api.call('projectMemory.getState', { projectId: props.projectId })
+      );
+      setMemoryState(mapProjectMemoryState(raw));
+    } catch (cause) {
+      setMemoryError(
+        isUnsupportedProcedureError(cause) ? MAC_UPDATE_REQUIRED_NOTE : describeCallError(cause)
+      );
+    } finally {
+      setMemoryLoading(false);
+    }
+  }
+
+  async function readMemoryEntry(name: string): Promise<void> {
+    if (readingMemoryName) return;
+    triggerHaptic('light');
+    setReadingMemoryName(name);
+    setMemoryError(null);
+    try {
+      const raw = unwrapResult(
+        await props.api.call('projectMemory.read', { projectId: props.projectId, name })
+      );
+      setSelectedMemory(mapProjectMemoryEntry(raw));
+    } catch (cause) {
+      setMemoryError(
+        isUnsupportedProcedureError(cause) ? MAC_UPDATE_REQUIRED_NOTE : describeCallError(cause)
+      );
+    } finally {
+      setReadingMemoryName(null);
+    }
+  }
 
   const tasks = useLive(
     props.api,
@@ -249,6 +300,13 @@ export function TasksScreen(props: {
         scrolled={scrolled}
         title={props.projectName}
         subtitle={subtitle}
+        trailing={
+          !isFree ? (
+            <IconButton label="Proje Hafızası" onClick={() => void openProjectMemory()}>
+              <BookOpenIcon size={20} />
+            </IconButton>
+          ) : null
+        }
       />
       <div className="sv-scroll tk-scroll" onScroll={onScroll}>
         <ErrorNote message={tasks.error ?? props.snoozeError} />
@@ -373,6 +431,61 @@ export function TasksScreen(props: {
           </div>
         </TaskSnoozeSheet>
       ) : null}
+
+      <Sheet
+        open={memoryOpen}
+        onClose={() => {
+          setMemoryOpen(false);
+          setSelectedMemory(null);
+        }}
+        title={selectedMemory ? selectedMemory.name : 'Proje Hafızası'}
+        subtitle={selectedMemory ? selectedMemory.description || props.projectName : props.projectName}
+        headerAction={
+          selectedMemory ? (
+            <Button variant="ghost" size="sm" onClick={() => setSelectedMemory(null)}>
+              Listeye Dön
+            </Button>
+          ) : undefined
+        }
+      >
+        <ErrorNote message={memoryError} />
+        {memoryLoading ? <Loading label="Proje hafızası okunuyor…" /> : null}
+        {selectedMemory ? (
+          <article className="mem-card">
+            <pre className="mem-content">{selectedMemory.content || 'İçerik boş.'}</pre>
+          </article>
+        ) : memoryState ? (
+          memoryState.entries.length === 0 ? (
+            <EmptyState icon={<BookOpenIcon size={30} />} title="Kayıtlı hafıza notu yok">
+              {memoryState.enabled
+                ? 'Ajanlar proje hakkında kalıcı notlar kaydettikçe burada görünür.'
+                : 'Bu proje için ortak proje hafızası masaüstünde kapalı.'}
+            </EmptyState>
+          ) : (
+            <div className="mem-list">
+              {memoryState.entries.map((entry) => (
+                <button
+                  key={entry.name}
+                  type="button"
+                  className="mem-card is-pressable"
+                  disabled={readingMemoryName === entry.name}
+                  onClick={() => void readMemoryEntry(entry.name)}
+                >
+                  <div className="mem-card-head">
+                    <strong>{entry.name}</strong>
+                    {readingMemoryName === entry.name ? (
+                      <span className="spinner xs" aria-hidden="true" />
+                    ) : (
+                      <span>{Math.max(1, Math.round(entry.size / 1024))} KB</span>
+                    )}
+                  </div>
+                  {entry.description ? <p className="mem-card-desc">{entry.description}</p> : null}
+                </button>
+              ))}
+            </div>
+          )
+        ) : null}
+      </Sheet>
     </main>
   );
 }

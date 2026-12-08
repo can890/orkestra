@@ -16,6 +16,23 @@ type SovraNativeApi = {
   finishFileSave?: (transferId: string, mode: string) => boolean;
   finishFilePreview?: (transferId: string, kind: string) => string;
   abortFileSave?: (transferId: string) => void;
+  hasSpeechRecognition?: () => boolean;
+  startDictation?: (lang: string) => boolean;
+  stopDictation?: () => void;
+  hasNativeTts?: () => boolean;
+  speakTts?: (id: string, text: string, rate: number, lang: string) => boolean;
+  stopTts?: () => void;
+};
+
+export type NativeSttEvent =
+  | { type: 'partial' | 'final'; text: string }
+  | { type: 'ready' | 'end' }
+  | { type: 'error'; message: string };
+
+export type NativeTtsEvent = {
+  type: 'start' | 'done' | 'error';
+  id: string;
+  message?: string;
 };
 
 export type NativeFilePreviewResult = {
@@ -175,4 +192,158 @@ export function syncNativeWidgetSnapshot(snapshot: NativeWidgetSnapshot): void {
   } catch {
     // Masaüstü tarayıcıda sessizce yoksay.
   }
+}
+
+type NativeVoiceWindow = Window & {
+  __sovraNativeSttEvent?: (raw: unknown) => void;
+  __sovraNativeTtsEvent?: (raw: unknown) => void;
+};
+
+const sttListeners = new Set<(event: NativeSttEvent) => void>();
+const ttsListeners = new Set<(event: NativeTtsEvent) => void>();
+let voiceCallbacksRegistered = false;
+
+function parseNativePayload(raw: unknown): Record<string, unknown> | null {
+  if (!raw) return null;
+  if (typeof raw === 'string') {
+    try {
+      const parsed = JSON.parse(raw) as unknown;
+      return parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : null;
+    } catch {
+      return null;
+    }
+  }
+  return typeof raw === 'object' ? (raw as Record<string, unknown>) : null;
+}
+
+function normalizeSttEvent(raw: unknown): NativeSttEvent | null {
+  const obj = parseNativePayload(raw);
+  if (!obj) return null;
+  const type = obj.type;
+  if (type === 'ready' || type === 'end') {
+    return { type };
+  }
+  if (type === 'partial' || type === 'final') {
+    return { type, text: typeof obj.text === 'string' ? obj.text : '' };
+  }
+  if (type === 'error') {
+    return {
+      type: 'error',
+      message: typeof obj.message === 'string' && obj.message ? obj.message : 'Ses tanıma hatası.',
+    };
+  }
+  return null;
+}
+
+function normalizeTtsEvent(raw: unknown): NativeTtsEvent | null {
+  const obj = parseNativePayload(raw);
+  if (!obj) return null;
+  const type = obj.type;
+  if (type !== 'start' && type !== 'done' && type !== 'error') return null;
+  const id = typeof obj.id === 'string' ? obj.id : '';
+  const message = typeof obj.message === 'string' ? obj.message : undefined;
+  return message !== undefined ? { type, id, message } : { type, id };
+}
+
+function ensureNativeVoiceCallbacks(): void {
+  if (voiceCallbacksRegistered || typeof window === 'undefined') return;
+  voiceCallbacksRegistered = true;
+  const win = window as NativeVoiceWindow;
+  win.__sovraNativeSttEvent = (raw: unknown) => {
+    const event = normalizeSttEvent(raw);
+    if (!event) return;
+    for (const listener of sttListeners) {
+      try {
+        listener(event);
+      } catch {
+        // Dinleyici hatası diğer aboneleri etkilemesin.
+      }
+    }
+  };
+  win.__sovraNativeTtsEvent = (raw: unknown) => {
+    const event = normalizeTtsEvent(raw);
+    if (!event) return;
+    for (const listener of ttsListeners) {
+      try {
+        listener(event);
+      } catch {
+        // Dinleyici hatası diğer aboneleri etkilemesin.
+      }
+    }
+  };
+}
+
+ensureNativeVoiceCallbacks();
+
+export function hasNativeSpeechRecognition(): boolean {
+  try {
+    const api = nativeApi();
+    return Boolean(api?.hasSpeechRecognition?.());
+  } catch {
+    return false;
+  }
+}
+
+export function startNativeDictation(lang = 'tr-TR'): boolean {
+  try {
+    ensureNativeVoiceCallbacks();
+    const api = nativeApi();
+    if (!api?.startDictation) return false;
+    return Boolean(api.startDictation(lang || 'tr-TR'));
+  } catch {
+    return false;
+  }
+}
+
+export function stopNativeDictation(): void {
+  try {
+    nativeApi()?.stopDictation?.();
+  } catch {
+    // Masaüstü/tarayıcı ortamında sessizce yoksay.
+  }
+}
+
+export function onNativeDictationEvent(listener: (event: NativeSttEvent) => void): () => void {
+  ensureNativeVoiceCallbacks();
+  sttListeners.add(listener);
+  return () => {
+    sttListeners.delete(listener);
+  };
+}
+
+export function hasNativeTts(): boolean {
+  try {
+    const api = nativeApi();
+    return Boolean(api?.hasNativeTts?.());
+  } catch {
+    return false;
+  }
+}
+
+export function speakNativeTts(id: string, text: string, rate = 1.0, lang = 'tr-TR'): boolean {
+  try {
+    ensureNativeVoiceCallbacks();
+    const api = nativeApi();
+    if (!api?.speakTts) return false;
+    const safeRate = Number.isFinite(rate) ? Math.min(2.2, Math.max(0.7, rate)) : 1.0;
+    return Boolean(api.speakTts(id, text, safeRate, lang || 'tr-TR'));
+  } catch {
+    return false;
+  }
+}
+
+export function stopNativeTts(): void {
+  try {
+    nativeApi()?.stopTts?.();
+  } catch {
+    // Masaüstü/tarayıcı ortamında sessizce yoksay.
+  }
+}
+
+export function onNativeTtsEvent(listener: (event: NativeTtsEvent) => void): () => void {
+  ensureNativeVoiceCallbacks();
+  ttsListeners.add(listener);
+  return () => {
+    ttsListeners.delete(listener);
+  };
 }

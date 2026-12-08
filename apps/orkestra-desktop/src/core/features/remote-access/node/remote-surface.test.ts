@@ -117,13 +117,11 @@ const FORBIDDEN_DOMAINS = [
   'pullRequests',
   'remoteAccess',
   'repository',
-  'search',
-  'skills',
+  'secrets',
   'ssh',
   'telemetry',
   'terminals',
   'updates',
-  'voice',
   'workspaceRegistry',
   'workspaces',
   'lifecycleScripts',
@@ -136,11 +134,21 @@ const ALLOWED_DOMAINS = new Set([
   'conversations',
   'mementos',
   'notifications',
+  // Yalnızca salt okunur proje hafızası (`getState`, `read`); yazma/silme kapalıdır.
+  'projectMemory',
   'projects',
+  // Yalnızca genel sohbet mesajı araması (`searchMessages`); dosya içeriği araması kapalıdır.
+  'search',
+  // Yalnızca temizlenmiş kurulu yetenek özeti (`listRemoteInstalled`); kurulum/silme/yol kapalıdır.
+  'skills',
   'sourceControl',
+  // Yalnızca temizlenmiş yönlendirme önizlemesi (`preview`, `snapshotFile` boşaltılır).
+  'subagentRouting',
   'tasks',
   'textGeneration',
   'usageLimits',
+  // Yalnızca güvenli TTS sentezi ve temizlenmiş sesli okuma tercihleri açıktır (anahtar/yol/mikrofon/STT yok).
+  'voice',
 ]);
 
 describe('remote surface allowlist', () => {
@@ -594,6 +602,479 @@ describe('remote surface allowlist', () => {
       'textGeneration.clearApiKey',
       'textGeneration.generateText',
       'textGeneration.getStatus',
+    ]) {
+      await expect(surface.call(blocked, {})).rejects.toMatchObject({
+        code: 'UNKNOWN_PROCEDURE',
+      });
+    }
+  });
+
+  it('guards voice remote TTS endpoints strictly and blocks sensitive voice endpoints', async () => {
+    const controllers = allDomainSpies();
+    const surface = createRemoteSurfaceController(controllers);
+
+    await expect(surface.call('voice.getRemoteStatus', undefined)).resolves.toBe('called');
+    await expect(surface.call('voice.getRemoteStatus', {})).rejects.toMatchObject({
+      code: 'CONTRACT_MISMATCH',
+    });
+
+    await expect(
+      surface.call('voice.synthesizeRemote', {
+        text: 'Merhaba dünya',
+        voiceId: 'female_2',
+        emotion: 'sakin',
+      })
+    ).resolves.toBe('called');
+    await expect(surface.call('voice.synthesizeRemote', { text: 'Kısa yanıt' })).resolves.toBe(
+      'called'
+    );
+    for (const bad of [
+      { text: '' },
+      { text: '   ' },
+      { text: 'a'.repeat(2001) },
+      { text: 'ok', emotion: 'sinirli' },
+      { text: 'ok', voiceId: '' },
+      { text: 'ok', extra: true },
+      {},
+      null,
+    ]) {
+      await expect(surface.call('voice.synthesizeRemote', bad)).rejects.toMatchObject({
+        code: 'CONTRACT_MISMATCH',
+      });
+    }
+
+    await expect(
+      surface.call('voice.setPreferences', {
+        localTtsVoice: 'male_1',
+        localTtsEmotion: 'mutlu',
+        ttsPlaybackRate: 1.25,
+        autoSpeakReplies: true,
+      })
+    ).resolves.toBe('called');
+
+    // Gerçek denetleyici tam VoicePreferences döndürse bile uzak yüzey yalnızca güvenli TTS alanlarını bırakır.
+    vi.mocked(controllers.voice!.call).mockResolvedValueOnce({
+      success: true,
+      data: {
+        localTtsVoice: 'male_1',
+        localTtsEmotion: 'mutlu',
+        ttsPlaybackRate: 1.25,
+        autoSpeakReplies: true,
+        ttsVoiceId: 'JBFqnCBsd6RMkjVDRZzb',
+        ttsVoiceName: 'George',
+        localSttPythonPath: '/Users/secret/venv/bin/python',
+        localTtsPythonPath: '/Users/secret/pocket/bin/python',
+        openAiSttBaseUrl: 'https://private.internal/v1',
+        preferredMicrophoneIds: ['mic-1'],
+      },
+    });
+    const sanitizedPrefs = await surface.call('voice.setPreferences', { localTtsVoice: 'male_1' });
+    expect(sanitizedPrefs).toEqual({
+      success: true,
+      data: {
+        localTtsVoice: 'male_1',
+        localTtsEmotion: 'mutlu',
+        ttsPlaybackRate: 1.25,
+        autoSpeakReplies: true,
+        ttsVoiceId: 'JBFqnCBsd6RMkjVDRZzb',
+        ttsVoiceName: 'George',
+      },
+    });
+    expect(JSON.stringify(sanitizedPrefs)).not.toContain('python');
+    expect(JSON.stringify(sanitizedPrefs)).not.toContain('private.internal');
+
+    for (const bad of [
+      { sttProvider: 'local' },
+      { openaiSttBaseUrl: 'http://127.0.0.1:8080/v1' },
+      { openAiSttBaseUrl: 'http://127.0.0.1:8080/v1' },
+      { ttsProvider: 'elevenlabs' },
+      { ttsModelId: 'eleven_flash_v2_5' },
+      { localTtsPythonPath: '/usr/bin/python3' },
+      { localSttPythonPath: '/usr/bin/python3' },
+      { ttsPlaybackRate: 0.5 },
+      { ttsPlaybackRate: 2.5 },
+      { localTtsEmotion: 'invalid' },
+      null,
+    ]) {
+      await expect(surface.call('voice.setPreferences', bad)).rejects.toMatchObject({
+        code: 'CONTRACT_MISMATCH',
+      });
+    }
+
+    for (const blocked of [
+      'voice.getStatus',
+      'voice.setApiKey',
+      'voice.clearApiKey',
+      'voice.setOpenAiSttApiKey',
+      'voice.clearOpenAiSttApiKey',
+      'voice.transcribe',
+      'voice.synthesize',
+      'voice.installLocalTts',
+      'voice.installStreamingStt',
+      'voice.startDictationStream',
+      'voice.openMicrophoneSettings',
+      'voice.getMicrophoneAccess',
+      'voice.requestMicrophoneAccess',
+    ]) {
+      await expect(surface.call(blocked, {})).rejects.toMatchObject({
+        code: 'UNKNOWN_PROCEDURE',
+      });
+    }
+  });
+
+  it('guards Agent Team (orchestra), strips worktreePath, and forbids allowOffLimits bypass', async () => {
+    const controllers = allDomainSpies();
+    const surface = createRemoteSurfaceController(controllers);
+
+    const validSettings = {
+      conductorProviderId: 'antigravity',
+      conductorModel: 'gemini-4-neon-high',
+      workers: [
+        {
+          providerId: 'antigravity',
+          name: 'Antigravity',
+          models: [
+            {
+              id: 'gemini-4-hydrogen-high',
+              name: 'Gemini 4 Hydrogen',
+              description: 'Fast worker',
+              intelligence: 8,
+              speed: 9,
+            },
+          ],
+        },
+      ],
+      maxParallel: 3,
+      autoApproveWorkers: true,
+      isolateWorktrees: true,
+      routingNotes: 'Keep diffs focused.',
+      teamBlueprint: {
+        enabled: true,
+        presetId: 'gemini-4-trinity',
+        presetName: 'Gemini 4 Üçlü Takım',
+        lead: { providerId: 'antigravity', modelId: 'gemini-4-neon-high', effort: 'high' },
+        worker: { providerId: 'antigravity', modelId: 'gemini-4-hydrogen-high', effort: 'high' },
+        verifier: { providerId: 'antigravity', modelId: 'gemini-4-carbon-high', effort: 'high' },
+        scribe: { providerId: 'antigravity', modelId: 'gemini-4-hydrogen-low', effort: 'low' },
+        offLimitsWall: true,
+        requireUserMergeApproval: true,
+      },
+    };
+
+    await expect(
+      surface.call('conversations.orchestra.register', {
+        conversationId: 'c1',
+        projectId: 'p1',
+        taskId: 't1',
+        settings: validSettings,
+      })
+    ).resolves.toBe('called');
+
+    for (const bad of [
+      {
+        conversationId: 'c1',
+        projectId: 'p1',
+        taskId: 't1',
+        settings: { ...validSettings, maxParallel: 7 },
+      },
+      {
+        conversationId: 'c1',
+        projectId: 'p1',
+        taskId: 't1',
+        settings: { ...validSettings, workers: [] },
+      },
+      {
+        conversationId: 'c1',
+        projectId: 'p1',
+        taskId: 't1',
+        settings: { ...validSettings, extraField: true },
+      },
+    ]) {
+      await expect(surface.call('conversations.orchestra.register', bad)).rejects.toMatchObject({
+        code: 'CONTRACT_MISMATCH',
+      });
+    }
+
+    // conversations.orchestra.get işçi özetlerinden worktreePath yerel yolunu temizler.
+    vi.mocked(controllers.conversations!.call).mockResolvedValueOnce({
+      conversationId: 'c1',
+      settings: validSettings,
+      workers: [
+        {
+          workerId: 'w1',
+          providerId: 'antigravity',
+          agentName: 'Antigravity',
+          model: 'gemini-4-hydrogen-high',
+          title: 'Worker 1',
+          role: 'implementer',
+          createdAt: 1700000000000,
+          worktreePath: '/Users/secret/.orkestra-worktrees/w1',
+          branchName: 'orkestra/worker-1',
+          status: 'running',
+        },
+      ],
+    });
+    const session = (await surface.call('conversations.orchestra.get', {
+      conversationId: 'c1',
+    })) as { workers: Array<Record<string, unknown>> };
+    expect(session.workers).toHaveLength(1);
+    expect(session.workers[0]).not.toHaveProperty('worktreePath');
+    expect(session.workers[0]?.branchName).toBe('orkestra/worker-1');
+    expect(JSON.stringify(session)).not.toContain('/Users/secret');
+
+    await expect(
+      surface.call('conversations.orchestra.board', { conversationId: 'c1' })
+    ).resolves.toBe('called');
+    await expect(
+      surface.call('conversations.orchestra.postBoard', {
+        conversationId: 'c1',
+        author: 'Selim',
+        to: 'worker-1',
+        kind: 'update',
+        text: 'Durum nasıl?',
+      })
+    ).resolves.toBe('called');
+    await expect(
+      surface.call('conversations.orchestra.postBoard', {
+        conversationId: 'c1',
+        text: '   ',
+      })
+    ).rejects.toMatchObject({ code: 'CONTRACT_MISMATCH' });
+
+    await expect(
+      surface.call('conversations.orchestra.cancelWorker', {
+        conversationId: 'c1',
+        workerId: 'w1',
+      })
+    ).resolves.toBe('called');
+
+    // mergeWorker & mergeAllWorkers allowOffLimits parametresini KESİNLİKLE reddeder.
+    await expect(
+      surface.call('conversations.orchestra.mergeWorker', {
+        conversationId: 'c1',
+        workerId: 'w1',
+        cleanup: true,
+      })
+    ).resolves.toBe('called');
+    await expect(
+      surface.call('conversations.orchestra.mergeWorker', {
+        conversationId: 'c1',
+        workerId: 'w1',
+        allowOffLimits: true,
+      })
+    ).rejects.toMatchObject({ code: 'CONTRACT_MISMATCH' });
+
+    await expect(
+      surface.call('conversations.orchestra.mergeAllWorkers', {
+        conversationId: 'c1',
+        cleanup: false,
+      })
+    ).resolves.toBe('called');
+    await expect(
+      surface.call('conversations.orchestra.mergeAllWorkers', {
+        conversationId: 'c1',
+        allowOffLimits: true,
+      })
+    ).rejects.toMatchObject({ code: 'CONTRACT_MISMATCH' });
+
+    // İç bağlam üreten conductorContext uzak yüzeye kapalı kalır.
+    await expect(
+      surface.call('conversations.orchestra.conductorContext', { conversationId: 'c1' })
+    ).rejects.toMatchObject({ code: 'UNKNOWN_PROCEDURE' });
+  });
+
+  it('guards checkpoints, conversation loops, and read/run/cancel workflows strictly', async () => {
+    const controllers = allDomainSpies();
+    const surface = createRemoteSurfaceController(controllers);
+
+    // Checkpoints
+    await expect(
+      surface.call('conversations.checkpoints.list', { conversationId: 'c1' })
+    ).resolves.toBe('called');
+    await expect(
+      surface.call('conversations.checkpoints.preview', { conversationId: 'c1', seq: 2 })
+    ).resolves.toBe('called');
+    await expect(
+      surface.call('conversations.checkpoints.restore', { conversationId: 'c1', seq: 2 })
+    ).resolves.toBe('called');
+    for (const bad of [
+      { conversationId: 'c1', seq: 0 },
+      { conversationId: 'c1', seq: -1 },
+      { conversationId: 'c1', seq: 1.5 },
+      { conversationId: 'c1', seq: 1, extra: true },
+    ]) {
+      await expect(surface.call('conversations.checkpoints.restore', bad)).rejects.toMatchObject({
+        code: 'CONTRACT_MISMATCH',
+      });
+    }
+
+    // Loops
+    await expect(surface.call('conversations.loops.list', { conversationId: 'c1' })).resolves.toBe(
+      'called'
+    );
+    await expect(
+      surface.call('conversations.loops.create', {
+        conversationId: 'c1',
+        kind: 'recurring',
+        intervalMs: 60_000,
+        prompt: 'Durumu kontrol et',
+        maxRuns: 5,
+      })
+    ).resolves.toBe('called');
+    for (const bad of [
+      { conversationId: 'c1', kind: 'recurring', intervalMs: 1_000, prompt: 'Çok sık' },
+      { conversationId: 'c1', kind: 'recurring', intervalMs: 60_000, prompt: 'x'.repeat(4001) },
+      { conversationId: 'c1', kind: 'recurring', intervalMs: 60_000, prompt: 'ok', maxRuns: 101 },
+      { conversationId: 'c1', kind: 'once', intervalMs: 60_000, prompt: '   ' },
+    ]) {
+      await expect(surface.call('conversations.loops.create', bad)).rejects.toMatchObject({
+        code: 'CONTRACT_MISMATCH',
+      });
+    }
+    for (const op of ['pause', 'resume', 'cancel', 'triggerNow']) {
+      await expect(surface.call(`conversations.loops.${op}`, { id: 'loop-1' })).resolves.toBe(
+        'called'
+      );
+      await expect(
+        surface.call(`conversations.loops.${op}`, { id: 'loop-1', extra: true })
+      ).rejects.toMatchObject({ code: 'CONTRACT_MISMATCH' });
+    }
+
+    // Workflows (save & delete kapalı)
+    await expect(surface.call('conversations.workflows.list', undefined)).resolves.toBe('called');
+    await expect(surface.call('conversations.workflows.listRuns', undefined)).resolves.toBe(
+      'called'
+    );
+    expect(controllers.conversations!.call).toHaveBeenLastCalledWith(
+      'workflows.listRuns',
+      {},
+      undefined
+    );
+    await expect(surface.call('conversations.workflows.listRuns', { taskId: 't1' })).resolves.toBe(
+      'called'
+    );
+    await expect(
+      surface.call('conversations.workflows.startRun', {
+        projectId: 'p1',
+        taskId: 't1',
+        workflowId: 'wf-1',
+        input: 'Başlat',
+        autoApprove: false,
+        maxConcurrency: 2,
+        isolateWorktrees: true,
+      })
+    ).resolves.toBe('called');
+    await expect(
+      surface.call('conversations.workflows.startRun', {
+        projectId: 'p1',
+        taskId: 't1',
+        workflowId: 'wf-1',
+        input: 'x'.repeat(10_001),
+        autoApprove: false,
+        maxConcurrency: 2,
+      })
+    ).rejects.toMatchObject({ code: 'CONTRACT_MISMATCH' });
+    await expect(
+      surface.call('conversations.workflows.startRun', {
+        projectId: 'p1',
+        taskId: 't1',
+        workflowId: 'wf-1',
+        input: 'ok',
+        autoApprove: false,
+        maxConcurrency: 5,
+      })
+    ).rejects.toMatchObject({ code: 'CONTRACT_MISMATCH' });
+    await expect(
+      surface.call('conversations.workflows.cancelRun', { runId: 'run-1' })
+    ).resolves.toBe('called');
+
+    for (const blocked of ['conversations.workflows.save', 'conversations.workflows.delete']) {
+      await expect(surface.call(blocked, {})).rejects.toMatchObject({
+        code: 'UNKNOWN_PROCEDURE',
+      });
+    }
+  });
+
+  it('guards catalog, skills, search, projectMemory, and subagentRouting, stripping snapshotFile and blocking mutations', async () => {
+    const controllers = allDomainSpies();
+    const surface = createRemoteSurfaceController(controllers);
+
+    await expect(surface.call('agents.listRemoteCatalog', undefined)).resolves.toBe('called');
+    await expect(surface.call('agents.listRemoteCatalog', { host: 'local' })).rejects.toMatchObject(
+      { code: 'CONTRACT_MISMATCH' }
+    );
+
+    await expect(surface.call('skills.listRemoteInstalled', undefined)).resolves.toBe('called');
+    await expect(surface.call('skills.listRemoteInstalled', {})).rejects.toMatchObject({
+      code: 'CONTRACT_MISMATCH',
+    });
+
+    await expect(
+      surface.call('search.searchMessages', {
+        query: 'checkpoint',
+        projectId: 'p1',
+        limit: 20,
+      })
+    ).resolves.toBe('called');
+    for (const bad of [
+      { query: '' },
+      { query: 'a'.repeat(201) },
+      { query: 'ok', limit: 31 },
+      { query: 'ok', extra: true },
+    ]) {
+      await expect(surface.call('search.searchMessages', bad)).rejects.toMatchObject({
+        code: 'CONTRACT_MISMATCH',
+      });
+    }
+
+    await expect(surface.call('projectMemory.getState', { projectId: 'p1' })).resolves.toBe(
+      'called'
+    );
+    await expect(
+      surface.call('projectMemory.read', { projectId: 'p1', name: 'architecture.md' })
+    ).resolves.toBe('called');
+    await expect(
+      surface.call('projectMemory.read', { projectId: 'p1', name: '' })
+    ).rejects.toMatchObject({ code: 'CONTRACT_MISMATCH' });
+
+    // subagentRouting.preview yerel snapshotFile yolunu boşaltır.
+    vi.mocked(controllers.subagentRouting!.call).mockResolvedValueOnce({
+      enabled: true,
+      rows: [],
+      snapshotFile: '/Users/secret/.local/state/orkestra/routing-snapshot.json',
+      writtenAt: 1700000000000,
+      lastError: null,
+    });
+    const preview = await surface.call('subagentRouting.preview', { refresh: true });
+    expect(preview).toEqual({
+      enabled: true,
+      rows: [],
+      snapshotFile: '',
+      writtenAt: 1700000000000,
+      lastError: null,
+    });
+    expect(JSON.stringify(preview)).not.toContain('/Users/secret');
+
+    await expect(surface.call('subagentRouting.preview', undefined)).resolves.toBe('called');
+    expect(controllers.subagentRouting!.call).toHaveBeenLastCalledWith('preview', {}, undefined);
+    await expect(
+      surface.call('subagentRouting.preview', { refresh: true, extra: 1 })
+    ).rejects.toMatchObject({ code: 'CONTRACT_MISMATCH' });
+
+    for (const blocked of [
+      'projectMemory.write',
+      'projectMemory.remove',
+      'projectMemory.setEnabled',
+      'projectMemory.promptContext',
+      'skills.install',
+      'skills.installBatch',
+      'skills.remove',
+      'skills.create',
+      'skills.syncAgents',
+      'skills.listProject',
+      'search.searchWorkspaceContent.start',
+      'search.searchWorkspaceFiles',
+      'search.searchPaletteEntities',
     ]) {
       await expect(surface.call(blocked, {})).rejects.toMatchObject({
         code: 'UNKNOWN_PROCEDURE',

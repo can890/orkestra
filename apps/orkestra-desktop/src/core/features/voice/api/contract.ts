@@ -234,6 +234,26 @@ export const voiceStatusSchema = z.object({
 });
 export type VoiceStatus = z.infer<typeof voiceStatusSchema>;
 
+/** Uzak (mobil) istemciye dönen temizlenmiş ses durumu; API anahtarı, dosya yolu veya STT bilgisi içermez. */
+export const remoteVoiceStatusSchema = z.object({
+  effectiveTtsProvider: effectiveTtsProviderSchema,
+  localTts: z.object({
+    available: z.boolean(),
+    voices: z.array(z.string()),
+    emotions: z.array(ttsEmotionSchema),
+    installing: z.boolean().optional(),
+  }),
+  preferences: z.object({
+    localTtsVoice: z.string(),
+    localTtsEmotion: ttsEmotionSchema,
+    ttsPlaybackRate: z.number(),
+    autoSpeakReplies: z.boolean(),
+    ttsVoiceId: z.string(),
+    ttsVoiceName: z.string().optional(),
+  }),
+});
+export type RemoteVoiceStatus = z.infer<typeof remoteVoiceStatusSchema>;
+
 export const voiceErrorSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('missing_api_key') }),
   z.object({ type: z.literal('local_stt_unavailable'), message: z.string() }),
@@ -279,9 +299,12 @@ export type MicrophoneAccess = z.infer<typeof microphoneAccessSchema>;
 export const MAX_DICTATION_AUDIO_BYTES = 25 * 1024 * 1024;
 /** Tek bir sesli yanıt için okunacak en fazla karakter (yerel Pocket TTS ile uzun özetlere geniş pay). */
 export const MAX_SPEECH_CHARACTERS = 4000;
+/** Uzak WebSocket çerçeve bütçesini (4 MiB) aşmamak için ham ses parçası üst sınırı (2.5 MiB). */
+export const MAX_REMOTE_TTS_AUDIO_BYTES = 2_621_440;
 
 export const voiceContract = defineContract({
   getStatus: procedure({ input: z.void(), output: voiceStatusSchema }),
+  getRemoteStatus: procedure({ input: z.void(), output: remoteVoiceStatusSchema }),
   setApiKey: fallible({
     input: z.object({ apiKey: z.string().min(1).max(512) }),
     error: voiceErrorSchema,
@@ -386,6 +409,20 @@ export const voiceContract = defineContract({
       text: z.string().min(1).max(MAX_SPEECH_CHARACTERS),
       voiceId: voicePreferencesSchema.shape.ttsVoiceId.optional(),
       emotion: ttsEmotionSchema.optional(),
+    }),
+    error: voiceErrorSchema,
+  }),
+  synthesizeRemote: fallible({
+    input: z
+      .object({
+        text: z.string().trim().min(1).max(2000),
+        voiceId: z.string().min(1).max(64).optional(),
+        emotion: ttsEmotionSchema.optional(),
+      })
+      .strict(),
+    data: z.object({
+      audioBase64: z.string(),
+      mimeType: z.string(),
     }),
     error: voiceErrorSchema,
   }),

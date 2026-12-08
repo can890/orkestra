@@ -295,9 +295,35 @@ ve PTY, dosya okuma/yazma, ayar değiştirme, proje/görev oluşturma-silme, MCP
 | `conversations.handoff.listAll` | Devir/çatal kayıtları ve geçersiz kılınmış sohbet eşlemeleri |
 | `conversations.handoff.put` | `{conversationId, record}`; devir/çatal soy kaydı yazar (gizli/yol alanı yok) |
 | `conversations.handoff.markSuperseded` | `{oldConversationId, newConversationId}`; önceki sohbeti devredilmiş işaretler |
+| `conversations.orchestra.register` | `{conversationId, projectId, taskId, settings}`; Ajan Takımı (Orkestra) oturumunu sıkı şemayla kaydeder (`maxParallel ≤ 6`, sınırlı metin alanları) |
+| `conversations.orchestra.get` | `{conversationId}`; aktif Ajan Takımı oturumunu döner (`workers[].worktreePath` uzak istemcide temizlenir) |
+| `conversations.orchestra.board` | `{conversationId}`; Ajan Takımı ortak mesaj panosunu okur |
+| `conversations.orchestra.postBoard` | `{conversationId, author?, to?, kind?, text(1–4000)}`; ortak mesaj panosuna not ekler |
+| `conversations.orchestra.cancelWorker` | `{conversationId, workerId}`; çalışan Ajan Takımı işçisini durdurur |
+| `conversations.orchestra.mergeWorker` | `{conversationId, workerId, cleanup?}`; izole işçi dalını birleştirir (**`allowOffLimits` kapalıdır**, koruma duvarı aşılamaz) |
+| `conversations.orchestra.mergeAllWorkers` | `{conversationId, cleanup?}`; bekleyen işçi dallarını sırayla birleştirir (**`allowOffLimits` kapalıdır**) |
+| `conversations.checkpoints.list` | `{conversationId}`; sohbetin dosya kontrol noktalarını (geri sarma) listeler |
+| `conversations.checkpoints.preview` | `{conversationId, seq}`; belirtilen kontrol noktasına geri dönmenin önizlemesi |
+| `conversations.checkpoints.restore` | `{conversationId, seq}`; çalışma ağacını belirtilen kontrol noktasına geri sarar |
+| `conversations.loops.list` | `{conversationId}`; sohbete bağlı aktif ve geçmiş zamanlayıcı/döngüleri listeler |
+| `conversations.loops.create` | `{conversationId, kind, intervalMs(15sn–24sa), prompt(1–4000), maxRuns?(1–100)}`; yeni döngü/zamanlayıcı oluşturur |
+| `conversations.loops.pause` | `{id}`; sohbet döngüsünü duraklatır |
+| `conversations.loops.resume` | `{id}`; duraklatılmış sohbet döngüsünü sürdürür |
+| `conversations.loops.cancel` | `{id}`; sohbet döngüsünü iptal eder |
+| `conversations.loops.triggerNow` | `{id}`; sohbet döngüsünü hemen tetikler |
+| `conversations.workflows.list` | Kayıtlı iş akışlarını listeler (salt okunur; `save`/`delete` kapalıdır) |
+| `conversations.workflows.listRuns` | `{taskId?}?`; iş akışı çalıştırmalarını listeler |
+| `conversations.workflows.startRun` | `{projectId, taskId, workflowId, input(≤10000), autoApprove, maxConcurrency(1–4), isolateWorktrees?}`; kayıtlı iş akışını çalıştırır |
+| `conversations.workflows.cancelRun` | `{runId}`; çalışan iş akışını iptal eder |
 | `agents.listMetadata` | Ajan/sağlayıcı listesi (ad, ikon vb.) |
+| `agents.listRemoteCatalog` | Temizlenmiş yerel ajan ve model kataloğu (`id, name, installed, supportsAcp, models[]`; ayar, ortam değişkeni, dosya yolu ve API anahtarı yok) |
 | `agents.accountUsage` | `{host, providerId}` salt okunur kullanım |
 | `usageLimits.get` | `{host, providerIds[], force?}` kullanım limitleri |
+| `skills.listRemoteInstalled` | Yerel hostta kurulu yeteneklerin temizlenmiş özeti (`id, name, description?, group?`; dosya yolu yok, kurulum/silme kapalı) |
+| `search.searchMessages` | `{query(1–200), projectId?, taskId?, limit?(1–30)}`; genel sohbet mesajı araması (çalışma alanı dosya içeriği araması kapalı) |
+| `projectMemory.getState` | `{projectId}`; proje hafızasının etkin durumunu ve girdi özetlerini okur (salt okunur; yazma/silme kapalı) |
+| `projectMemory.read` | `{projectId, name}`; tekil proje hafızası girdisini okur (salt okunur) |
+| `subagentRouting.preview` | `{refresh?}?`; akıllı alt ajan yönlendirme önizleme tablosu (`snapshotFile` yerel yolu uzak istemcide boşaltılır) |
 | `sourceControl.checkout.getChangedFiles` | `{workspaceId, target}` çalışma ağacı / stage değişen dosyalar (salt okunur) |
 | `sourceControl.checkout.getFileHunks` | `{workspaceId, path, scope}` tekil dosya hunk diff parçaları (salt okunur) |
 | `sourceControl.review.list` | `{workspaceId}` bağlı projenin kayıtlı depolarındaki açık PR'lar |
@@ -308,6 +334,9 @@ ve PTY, dosya okuma/yazma, ayar değiştirme, proje/görev oluşturma-silme, MCP
 | `notifications.feed.markAllRead` | Bildirim durumu |
 | `notifications.feed.dismiss` | Bildirim durumu |
 | `textGeneration.generatePromptSuggestions` | `{lastUserText?, lastAssistantText, projectName?, taskName?, activity?}`; son tur bağlamından kısa takip önerileri üretir (salt okunur) |
+| `voice.getRemoteStatus` | Temizlenmiş sesli okuma durumu (`effectiveTtsProvider`, `localTts` ses/mod listesi ve güvenli TTS tercihleri; API anahtarı, yerel dosya yolu ve STT/mikrofon alanı yok) |
+| `voice.synthesizeRemote` | `{text(1–2000), voiceId?, emotion?}`; masaüstü TTS motoruyla üretilen sesi base64 + `mimeType` olarak döner (ham ses ≤ 2.5 MiB) |
+| `voice.setPreferences` | `{localTtsVoice?, localTtsEmotion?, ttsPlaybackRate?(0.75–2.25), autoSpeakReplies?}`; yalnızca güvenli sesli okuma tercihlerini günceller (STT/sağlayıcı/yol alanları reddedilir) |
 | `agentActivity.getSnapshot` | Ajan etkinliği snapshot'ı (yalnızca uzak yüzeyde; §4.5). Arka plan `notifications` kanalında da açık |
 | `phoneControl.hello` | **Yalnızca `notifications` kanalında**, oturum başına (§4.5, `phone-control.md` §3.2): `{enabled, accessibility, device?:{model, android, width, height, scale}}` → `{accepted}` |
 | `phoneControl.respond` | **Yalnızca `notifications` kanalında**, oturum başına (§4.5, `phone-control.md` §3.3): `{id, ok:true, text?, image?}` ya da `{id, ok:false, error}`; `text` ≤ 64 KiB, `error` ≤ 2 KiB, `image.data` ≤ 4 MiB base64. Bilinmeyen `id` → `{accepted:false}` |

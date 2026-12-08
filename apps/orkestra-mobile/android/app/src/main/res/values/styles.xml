@@ -3,28 +3,29 @@
 
     <!-- Base application theme. -->
     <style name="AppTheme" parent="Theme.AppCompat.DayNight.NoActionBar">
-        <item name="colorPrimary">#0B0C0E</item>
-        <item name="colorPrimaryDark">#0B0C0E</item>
-        <item name="colorAccent">#10B981</item>
-        <item name="android:windowBackground">#0B0C0E</item>
-        <item name="android:statusBarColor">#0B0C0E</item>
-        <item name="android:navigationBarColor">#0B0C0E</item>
+        <item name="colorPrimary">#08090C</item>
+        <item name="colorPrimaryDark">#08090C</item>
+        <item name="colorAccent">#6B9BFF</item>
+        <item name="android:windowBackground">#08090C</item>
+        <item name="android:statusBarColor">#08090C</item>
+        <item name="android:navigationBarColor">#08090C</item>
     </style>
 
     <style name="AppTheme.NoActionBar" parent="Theme.AppCompat.DayNight.NoActionBar">
         <item name="windowActionBar">false</item>
         <item name="windowNoTitle">true</item>
-        <item name="android:windowBackground">#0B0C0E</item>
-        <item name="android:statusBarColor">#0B0C0E</item>
-        <item name="android:navigationBarColor">#0B0C0E</item>
+        <item name="colorAccent">#6B9BFF</item>
+        <item name="android:windowBackground">#08090C</item>
+        <item name="android:statusBarColor">#08090C</item>
+        <item name="android:navigationBarColor">#08090C</item>
     </style>
 
     <style name="AppTheme.NoActionBarLaunch" parent="Theme.SplashScreen">
         <item name="android:background">@drawable/splash</item>
-        <item name="android:windowBackground">#0B0C0E</item>
-        <item name="android:statusBarColor">#0B0C0E</item>
-        <item name="android:navigationBarColor">#0B0C0E</item>
-        <item name="windowSplashScreenBackground">#0B0C0E</item>
+        <item name="android:windowBackground">#08090C</item>
+        <item name="android:statusBarColor">#08090C</item>
+        <item name="android:navigationBarColor">#08090C</item>
+        <item name="windowSplashScreenBackground">#08090C</item>
         <item name="postSplashScreenTheme">@style/AppTheme.NoActionBar</item>
     </style>
 </resources>

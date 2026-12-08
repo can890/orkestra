@@ -1,4 +1,4 @@
-import type { HostRef } from '@orkestra/core/primitives/host/api';
+import { LOCAL_HOST_REF, type HostRef } from '@orkestra/core/primitives/host/api';
 import { err, ok, type Result } from '@orkestra/shared';
 import type { LiveModelProvider, LiveSource } from '@orkestra/wire/rpc';
 import { createController, type CallMeta, type Controller } from '@orkestra/wire/rpc';
@@ -23,6 +23,25 @@ export function createSkillsWireController(options: CreateSkillsWireControllerOp
     options.telemetry ?? new SkillTelemetryService({ userDataDir: options.userDataDir });
 
   return createController(skillsContract, {
+    listRemoteInstalled: async () => {
+      try {
+        const runtime = await options.runtimes.client(LOCAL_HOST_REF);
+        if (!runtime.success) return [];
+        const snapshot = await runtime.data.agentConfig.skills.state(undefined, 'list').snapshot();
+        const skills = snapshot?.data;
+        if (!Array.isArray(skills)) return [];
+        return skills
+          .filter((skill) => skill.installed !== false)
+          .map((skill) => ({
+            id: skill.id,
+            name: skill.displayName || skill.frontmatter?.name || skill.id,
+            ...(skill.description ? { description: skill.description } : {}),
+            ...(skill.group ? { group: skill.group } : {}),
+          }));
+      } catch {
+        return [];
+      }
+    },
     installed: createInstalledModelProvider(options.runtimes),
     telemetry: telemetry.asLiveModelProvider(),
     install: async (input, meta) => {

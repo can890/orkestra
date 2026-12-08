@@ -2,6 +2,7 @@ import { err, ok, secret, type Secret } from '@orkestra/shared';
 import { describe, expect, it, vi } from 'vitest';
 import {
   DEFAULT_VOICE_PREFERENCES,
+  MAX_REMOTE_TTS_AUDIO_BYTES,
   type VoicePreferences,
 } from '@core/features/voice/api/contract';
 import type { SecretStore } from '@core/primitives/secrets/api/secret-store';
@@ -12,6 +13,7 @@ import {
   type VoiceFetch,
   type VoiceServiceDeps,
 } from './voice-service';
+import { createVoiceWireController } from './wire-controller';
 
 const API_KEY = 'sk_super_secret_value_1234';
 
@@ -536,5 +538,166 @@ describe('VoiceService anlık Türkçe akışlı dikte (streamingStt)', () => {
     // Kullanıcı İngilizce seçtiğinde otomatik olarak çok dilli sağlayıcıya (ElevenLabs) düşer.
     await service.setPreferences({ sttLanguage: 'en' });
     expect((await service.getStatus()).effectiveSttProvider).toBe('elevenlabs');
+  });
+});
+
+describe('VoiceWireController uzak TTS uç noktaları', () => {
+  it('getRemoteStatus yerel yolları, anahtar durumunu ve STT bilgilerini temizler', async () => {
+    const { service } = setup({
+      apiKey: API_KEY,
+      localTts: {
+        detect: async () => ({
+          available: true,
+          engine: 'pocket-tts-turkish',
+          pythonPath: '/Users/secret/pocket/venv/bin/python',
+          modelPath: '/Users/secret/pocket/model',
+          voices: ['female_2', 'male_1'],
+          emotions: ['sakin', 'neutral', 'mutlu'],
+          installing: false,
+          reason: 'internal-only',
+        }),
+        synthesize: vi.fn(async () =>
+          ok({
+            bytes: new Uint8Array([1, 2, 3]),
+            mimeType: 'audio/wav',
+            voice: 'female_2',
+            emotion: 'sakin' as const,
+            durationMs: 120,
+          })
+        ),
+        test: vi.fn(async () =>
+          ok({
+            engine: 'pocket-tts-turkish' as const,
+            voice: 'female_2',
+            emotion: 'sakin' as const,
+            latencyMs: 100,
+          })
+        ),
+        install: vi.fn(async () =>
+          ok({
+            available: true,
+            engine: 'pocket-tts-turkish' as const,
+            voices: ['female_2'],
+            emotions: ['sakin' as const],
+          })
+        ),
+        dispose: vi.fn(),
+      },
+    });
+    await service.setPreferences({
+      localTtsVoice: 'male_1',
+      localTtsEmotion: 'mutlu',
+      ttsPlaybackRate: 1.5,
+      autoSpeakReplies: true,
+      localTtsPythonPath: '/Users/secret/custom-python',
+      localSttPythonPath: '/Users/secret/stt-python',
+      openAiSttBaseUrl: 'https://private.internal/v1',
+    });
+
+    const controller = createVoiceWireController(service);
+    const remoteStatus = await controller.call('getRemoteStatus', undefined);
+
+    expect(remoteStatus).toEqual({
+      effectiveTtsProvider: 'local-pocket',
+      localTts: {
+        available: true,
+        voices: ['female_2', 'male_1'],
+        emotions: ['sakin', 'neutral', 'mutlu'],
+        installing: false,
+      },
+      preferences: {
+        localTtsVoice: 'male_1',
+        localTtsEmotion: 'mutlu',
+        ttsPlaybackRate: 1.5,
+        autoSpeakReplies: true,
+        ttsVoiceId: DEFAULT_VOICE_PREFERENCES.ttsVoiceId,
+        ttsVoiceName: DEFAULT_VOICE_PREFERENCES.ttsVoiceName,
+      },
+    });
+    const serialized = JSON.stringify(remoteStatus);
+    expect(serialized).not.toContain('pythonPath');
+    expect(serialized).not.toContain('modelPath');
+    expect(serialized).not.toContain('/Users/secret');
+    expect(serialized).not.toContain('hasApiKey');
+    expect(serialized).not.toContain('openAiSttBaseUrl');
+    expect(serialized).not.toContain(API_KEY);
+  });
+
+  it('synthesizeRemote sesi base64 olarak kodlar ve 2.5 MiB sınırını aşan çıktıyı reddeder', async () => {
+    const sampleBytes = new Uint8Array([0x52, 0x49, 0x46, 0x46, 0x01, 0x02]);
+    const localSynth = vi.fn(async () =>
+      ok({
+        bytes: sampleBytes,
+        mimeType: 'audio/wav',
+        voice: 'female_2',
+        emotion: 'sakin' as const,
+        durationMs: 250,
+      })
+    );
+    const { service } = setup({
+      localTts: {
+        detect: async () => ({
+          available: true,
+          engine: 'pocket-tts-turkish',
+          voices: ['female_2'],
+          emotions: ['sakin', 'mutlu'],
+        }),
+        synthesize: localSynth,
+        test: vi.fn(async () =>
+          ok({
+            engine: 'pocket-tts-turkish' as const,
+            voice: 'female_2',
+            emotion: 'sakin' as const,
+            latencyMs: 100,
+          })
+        ),
+        install: vi.fn(async () =>
+          ok({
+            available: true,
+            engine: 'pocket-tts-turkish' as const,
+            voices: ['female_2'],
+            emotions: ['sakin' as const],
+          })
+        ),
+        dispose: vi.fn(),
+      },
+    });
+
+    const controller = createVoiceWireController(service);
+    const result = await controller.call('synthesizeRemote', {
+      text: '  Merhaba Sovra  ',
+      voiceId: 'female_2',
+      emotion: 'mutlu',
+    });
+    expect(result).toEqual(
+      ok({
+        audioBase64: Buffer.from(sampleBytes).toString('base64'),
+        mimeType: 'audio/wav',
+      })
+    );
+    expect(localSynth).toHaveBeenCalledWith(
+      expect.objectContaining({
+        text: 'Merhaba Sovra',
+        voice: 'female_2',
+        emotion: 'mutlu',
+      })
+    );
+
+    localSynth.mockResolvedValueOnce(
+      ok({
+        bytes: new Uint8Array(MAX_REMOTE_TTS_AUDIO_BYTES + 1),
+        mimeType: 'audio/wav',
+        voice: 'female_2',
+        emotion: 'sakin' as const,
+        durationMs: 9000,
+      })
+    );
+    const oversized = await controller.call('synthesizeRemote', { text: 'Çok uzun ses' });
+    expect(oversized).toEqual(
+      err({
+        type: 'local_tts_failed',
+        message: 'Ses parçası uzak iletim sınırını aşıyor.',
+      })
+    );
   });
 });

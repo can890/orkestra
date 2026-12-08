@@ -16,7 +16,7 @@ import {
   installSkillsBatchOutputSchema,
 } from '@orkestra/core/runtimes/agent-config/api';
 import { runtimeResolveErrorSchema } from '@orkestra/core/services/runtime-broker/api';
-import { defineContract, fallible, liveModel, liveState } from '@orkestra/wire/rpc';
+import { defineContract, fallible, liveModel, liveState, procedure } from '@orkestra/wire/rpc';
 import { z } from 'zod';
 
 const hostInputSchema = z.object({ host: hostRefSchema });
@@ -55,9 +55,21 @@ export function createEmptySkillTelemetrySnapshot(lastUpdatedAt = ''): SkillTele
   };
 }
 
+export const remoteSkillSummarySchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  description: z.string().optional(),
+  group: z.string().optional(),
+});
+export type RemoteSkillSummary = z.infer<typeof remoteSkillSummarySchema>;
+
 export const skillsDomain = 'skills' as const;
 
 export const skillsContract = defineContract({
+  listRemoteInstalled: procedure({
+    input: z.void(),
+    output: z.array(remoteSkillSummarySchema),
+  }),
   installed: liveModel({
     key: hostInputSchema,
     states: {

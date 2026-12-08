@@ -24,6 +24,11 @@ import android.os.VibrationEffect;
 import android.os.Vibrator;
 import android.os.VibratorManager;
 import android.provider.MediaStore;
+import android.speech.RecognitionListener;
+import android.speech.RecognizerIntent;
+import android.speech.SpeechRecognizer;
+import android.speech.tts.TextToSpeech;
+import android.speech.tts.UtteranceProgressListener;
 import android.util.Base64;
 import android.util.Log;
 import android.view.HapticFeedbackConstants;
@@ -35,6 +40,7 @@ import android.webkit.RenderProcessGoneDetail;
 import android.webkit.WebView;
 import android.widget.Toast;
 import androidx.activity.OnBackPressedCallback;
+import androidx.annotation.NonNull;
 import androidx.core.app.ActivityCompat;
 import androidx.core.app.NotificationCompat;
 import androidx.core.content.ContextCompat;
@@ -54,6 +60,8 @@ import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.util.ArrayList;
+import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
@@ -61,10 +69,11 @@ import org.json.JSONObject;
 
 public class MainActivity extends BridgeActivity {
     private static final String TAG = "SovraMainActivity";
-    private static final int DARK_BG = Color.parseColor("#0B0C0E");
-    private static final int LIGHT_BG = Color.parseColor("#F3F4F6");
+    private static final int DARK_BG = Color.parseColor("#07080A");
+    private static final int LIGHT_BG = Color.parseColor("#F6F6F7");
     private static final String CHANNEL_DEFAULT = "sovra_updates";
     private static final String CHANNEL_URGENT = "sovra_approvals";
+    private static final int REQUEST_RECORD_AUDIO = 4102;
     private static final int REQ_POST_NOTIFICATIONS = 4201;
     private static final long RENDER_RECOVERY_WINDOW_MS = 30_000L;
     private static final int MAX_RENDER_RECOVERIES_IN_WINDOW = 3;
@@ -90,6 +99,15 @@ public class MainActivity extends BridgeActivity {
     private volatile String pendingLaunchTarget = null;
     /** Sohbet medyası için yerel HTTP vekili (ilk kullanımda başlar). */
     private MediaProxyHost mediaProxy;
+    /** Yerel Android TextToSpeech motoru (Türkçe yedek seslendirme). */
+    private TextToSpeech tts;
+    private volatile boolean ttsReady = false;
+    private volatile boolean ttsInitializing = false;
+    /** Yerel Android SpeechRecognizer (sesle yazma / dikte). */
+    private SpeechRecognizer speechRecognizer;
+    private volatile boolean speechRecognitionAvailable = false;
+    private volatile String pendingDictationLang = null;
+    private volatile boolean dictationActive = false;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -98,6 +116,8 @@ public class MainActivity extends BridgeActivity {
         applySystemBarAppearance(true);
         ensureNotificationChannels();
         requestNotificationPermissionIfNeeded();
+        speechRecognitionAvailable = SpeechRecognizer.isRecognitionAvailable(this);
+        initTextToSpeech();
 
         mediaProxy = new MediaProxyHost(this, new MediaProxyHost.Host() {
             @Override
@@ -225,6 +245,25 @@ public class MainActivity extends BridgeActivity {
     @Override
     public void onDestroy() {
         AgentNotifyBridge.setAppVisible(false);
+        if (speechRecognizer != null) {
+            try {
+                speechRecognizer.cancel();
+                speechRecognizer.destroy();
+            } catch (Throwable ignored) {
+            }
+            speechRecognizer = null;
+            dictationActive = false;
+        }
+        if (tts != null) {
+            try {
+                tts.stop();
+                tts.shutdown();
+            } catch (Throwable ignored) {
+            }
+            tts = null;
+            ttsReady = false;
+            ttsInitializing = false;
+        }
         if (mediaProxy != null) {
             try {
                 mediaProxy.close();
@@ -244,6 +283,320 @@ public class MainActivity extends BridgeActivity {
         }
         activeTransfers.clear();
         super.onDestroy();
+    }
+
+    @Override
+    public void onRequestPermissionsResult(
+            int requestCode,
+            @NonNull String[] permissions,
+            @NonNull int[] grantResults
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode == REQUEST_RECORD_AUDIO) {
+            String lang = pendingDictationLang != null ? pendingDictationLang : "tr-TR";
+            pendingDictationLang = null;
+            boolean granted = grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED;
+            if (granted) {
+                runOnUiThread(() -> beginSpeechListening(lang));
+            } else {
+                emitNativeSttError("Mikrofon izni verilmedi.");
+                emitNativeSttEvent("end", null, null);
+            }
+        }
+    }
+
+    private static Locale resolveLocale(String lang) {
+        if (lang != null && !lang.trim().isEmpty()) {
+            try {
+                Locale parsed = Locale.forLanguageTag(lang.trim().replace('_', '-'));
+                if (parsed != null && parsed.getLanguage() != null && !parsed.getLanguage().isEmpty()) {
+                    return parsed;
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        return new Locale("tr", "TR");
+    }
+
+    private void emitNativeVoiceCallback(String callbackName, JSONObject payload) {
+        if (isFinishing() || isDestroyed()) return;
+        WebView activeWebView = getBridge() != null ? getBridge().getWebView() : null;
+        if (activeWebView == null) return;
+        String quoted = JSONObject.quote(payload.toString())
+            .replace("\u2028", "\\u2028")
+            .replace("\u2029", "\\u2029");
+        String script = "(function(){ try { if (window." + callbackName + ") window."
+            + callbackName + "(" + quoted + "); } catch(e){} })()";
+        activeWebView.post(() -> {
+            if (isFinishing() || isDestroyed()) return;
+            try {
+                activeWebView.evaluateJavascript(script, null);
+            } catch (Throwable ignored) {
+            }
+        });
+    }
+
+    private void emitNativeTtsEvent(String type, String id, String message) {
+        try {
+            JSONObject obj = new JSONObject();
+            obj.put("type", type);
+            obj.put("id", id != null ? id : "");
+            if (message != null && !message.isEmpty()) {
+                obj.put("message", message);
+            }
+            emitNativeVoiceCallback("__sovraNativeTtsEvent", obj);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void emitNativeSttEvent(String type, String text, String message) {
+        try {
+            JSONObject obj = new JSONObject();
+            obj.put("type", type);
+            if (text != null) {
+                obj.put("text", text);
+            }
+            if (message != null && !message.isEmpty()) {
+                obj.put("message", message);
+            }
+            emitNativeVoiceCallback("__sovraNativeSttEvent", obj);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void emitNativeSttError(String message) {
+        emitNativeSttEvent("error", null, message);
+    }
+
+    private void initTextToSpeech() {
+        if (tts != null || ttsInitializing) return;
+        ttsInitializing = true;
+        try {
+            tts = new TextToSpeech(this, status -> {
+                ttsInitializing = false;
+                if (status != TextToSpeech.SUCCESS || tts == null || isFinishing() || isDestroyed()) {
+                    ttsReady = false;
+                    return;
+                }
+                try {
+                    tts.setLanguage(new Locale("tr", "TR"));
+                    tts.setOnUtteranceProgressListener(new UtteranceProgressListener() {
+                        @Override
+                        public void onStart(String utteranceId) {
+                            emitNativeTtsEvent("start", utteranceId, null);
+                        }
+
+                        @Override
+                        public void onDone(String utteranceId) {
+                            emitNativeTtsEvent("done", utteranceId, null);
+                        }
+
+                        @Override
+                        @SuppressWarnings("deprecation")
+                        public void onError(String utteranceId) {
+                            emitNativeTtsEvent("error", utteranceId, "Seslendirme başarısız oldu.");
+                        }
+
+                        @Override
+                        public void onError(String utteranceId, int errorCode) {
+                            emitNativeTtsEvent("error", utteranceId, "Seslendirme hatası (" + errorCode + ").");
+                        }
+
+                        @Override
+                        public void onStop(String utteranceId, boolean interrupted) {
+                            emitNativeTtsEvent("done", utteranceId, null);
+                        }
+                    });
+                    ttsReady = true;
+                } catch (Throwable err) {
+                    Log.w(TAG, "TextToSpeech setup failed", err);
+                    ttsReady = false;
+                }
+            });
+        } catch (Throwable err) {
+            ttsInitializing = false;
+            ttsReady = false;
+            Log.w(TAG, "TextToSpeech init failed", err);
+        }
+    }
+
+    private void speakNativeTtsInternal(String id, String text, float rate, String lang) {
+        String safeId = id != null && !id.isEmpty() ? id : UUID.randomUUID().toString();
+        if (tts == null && !ttsInitializing) {
+            initTextToSpeech();
+        }
+        if (tts == null || !ttsReady) {
+            emitNativeTtsEvent("error", safeId, "Cihaz seslendirme motoru henüz hazır değil.");
+            return;
+        }
+        try {
+            tts.setLanguage(resolveLocale(lang));
+            float clampedRate = Math.max(0.7f, Math.min(2.2f, Float.isNaN(rate) ? 1.0f : rate));
+            tts.setSpeechRate(clampedRate);
+            tts.stop();
+            Bundle params = new Bundle();
+            params.putString(TextToSpeech.Engine.KEY_PARAM_UTTERANCE_ID, safeId);
+            int res = tts.speak(text != null ? text : "", TextToSpeech.QUEUE_FLUSH, params, safeId);
+            if (res == TextToSpeech.ERROR) {
+                emitNativeTtsEvent("error", safeId, "Seslendirme başlatılamadı.");
+            }
+        } catch (Throwable err) {
+            Log.w(TAG, "TextToSpeech speak failed", err);
+            emitNativeTtsEvent("error", safeId, "Seslendirme sırasında hata oluştu.");
+        }
+    }
+
+    private void stopNativeTtsInternal() {
+        if (tts == null) return;
+        try {
+            tts.stop();
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static String describeSpeechError(int error) {
+        switch (error) {
+            case SpeechRecognizer.ERROR_AUDIO:
+                return "Mikrofon sesi alınamadı.";
+            case SpeechRecognizer.ERROR_CLIENT:
+                return "Ses tanıma istemcisinde hata oluştu.";
+            case SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS:
+                return "Mikrofon izni verilmedi.";
+            case SpeechRecognizer.ERROR_NETWORK:
+                return "Ses tanıma ağına ulaşılamadı.";
+            case SpeechRecognizer.ERROR_NETWORK_TIMEOUT:
+                return "Ses tanıma ağı zaman aşımına uğradı.";
+            case SpeechRecognizer.ERROR_NO_MATCH:
+                return "Konuşma algılanamadı.";
+            case SpeechRecognizer.ERROR_RECOGNIZER_BUSY:
+                return "Ses tanıma servisi şu an meşgul.";
+            case SpeechRecognizer.ERROR_SERVER:
+                return "Ses tanıma sunucusu yanıt vermedi.";
+            case SpeechRecognizer.ERROR_SPEECH_TIMEOUT:
+                return "Konuşma duyulmadı.";
+            default:
+                return "Ses tanıma hatası (" + error + ").";
+        }
+    }
+
+    private void startDictationInternal(String lang) {
+        String safeLang = (lang != null && !lang.trim().isEmpty()) ? lang.trim() : "tr-TR";
+        speechRecognitionAvailable = SpeechRecognizer.isRecognitionAvailable(this);
+        if (!speechRecognitionAvailable) {
+            emitNativeSttError("Bu cihazda ses tanıma servisi bulunamadı.");
+            emitNativeSttEvent("end", null, null);
+            return;
+        }
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
+                != PackageManager.PERMISSION_GRANTED) {
+            pendingDictationLang = safeLang;
+            ActivityCompat.requestPermissions(
+                this,
+                new String[]{Manifest.permission.RECORD_AUDIO},
+                REQUEST_RECORD_AUDIO
+            );
+            return;
+        }
+        beginSpeechListening(safeLang);
+    }
+
+    private void beginSpeechListening(String lang) {
+        if (isFinishing() || isDestroyed()) return;
+        try {
+            if (speechRecognizer == null) {
+                speechRecognizer = SpeechRecognizer.createSpeechRecognizer(this);
+                speechRecognizer.setRecognitionListener(new RecognitionListener() {
+                    @Override
+                    public void onReadyForSpeech(Bundle params) {
+                        dictationActive = true;
+                        emitNativeSttEvent("ready", null, null);
+                    }
+
+                    @Override
+                    public void onBeginningOfSpeech() {
+                    }
+
+                    @Override
+                    public void onRmsChanged(float rmsdB) {
+                    }
+
+                    @Override
+                    public void onBufferReceived(byte[] buffer) {
+                    }
+
+                    @Override
+                    public void onEndOfSpeech() {
+                    }
+
+                    @Override
+                    public void onError(int error) {
+                        dictationActive = false;
+                        emitNativeSttError(describeSpeechError(error));
+                        emitNativeSttEvent("end", null, null);
+                    }
+
+                    @Override
+                    public void onResults(Bundle results) {
+                        dictationActive = false;
+                        String best = "";
+                        if (results != null) {
+                            ArrayList<String> matches = results.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION);
+                            if (matches != null && !matches.isEmpty() && matches.get(0) != null) {
+                                best = matches.get(0).trim();
+                            }
+                        }
+                        if (!best.isEmpty()) {
+                            emitNativeSttEvent("final", best, null);
+                        }
+                        emitNativeSttEvent("end", null, null);
+                    }
+
+                    @Override
+                    public void onPartialResults(Bundle partialResults) {
+                        if (partialResults == null) return;
+                        ArrayList<String> matches = partialResults.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION);
+                        if (matches != null && !matches.isEmpty() && matches.get(0) != null) {
+                            String partial = matches.get(0).trim();
+                            if (!partial.isEmpty()) {
+                                emitNativeSttEvent("partial", partial, null);
+                            }
+                        }
+                    }
+
+                    @Override
+                    public void onEvent(int eventType, Bundle params) {
+                    }
+                });
+            } else if (dictationActive) {
+                try {
+                    speechRecognizer.cancel();
+                } catch (Throwable ignored) {
+                }
+            }
+
+            Intent intent = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
+            intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
+            intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE, lang);
+            intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, lang);
+            intent.putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true);
+            intent.putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, false);
+            intent.putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1);
+            dictationActive = true;
+            speechRecognizer.startListening(intent);
+        } catch (Throwable err) {
+            dictationActive = false;
+            Log.w(TAG, "SpeechRecognizer start failed", err);
+            emitNativeSttError("Ses tanıma başlatılamadı.");
+            emitNativeSttEvent("end", null, null);
+        }
+    }
+
+    private void stopDictationInternal() {
+        if (speechRecognizer == null) return;
+        try {
+            speechRecognizer.stopListening();
+        } catch (Throwable ignored) {
+        }
     }
 
     private void ensureNotificationChannels() {
@@ -549,6 +902,40 @@ public class MainActivity extends BridgeActivity {
         @JavascriptInterface
         public void updateWidgets(String json) {
             SovraWidgetStore.saveAndRefresh(MainActivity.this, json);
+        }
+
+        @JavascriptInterface
+        public boolean hasSpeechRecognition() {
+            return speechRecognitionAvailable;
+        }
+
+        @JavascriptInterface
+        public boolean startDictation(String lang) {
+            if (!speechRecognitionAvailable) return false;
+            runOnUiThread(() -> startDictationInternal(lang));
+            return true;
+        }
+
+        @JavascriptInterface
+        public void stopDictation() {
+            runOnUiThread(MainActivity.this::stopDictationInternal);
+        }
+
+        @JavascriptInterface
+        public boolean hasNativeTts() {
+            return ttsReady;
+        }
+
+        @JavascriptInterface
+        public boolean speakTts(String id, String text, double rate, String lang) {
+            if (!ttsReady) return false;
+            runOnUiThread(() -> speakNativeTtsInternal(id, text, (float) rate, lang));
+            return true;
+        }
+
+        @JavascriptInterface
+        public void stopTts() {
+            runOnUiThread(MainActivity.this::stopNativeTtsInternal);
         }
 
         /** Arka plan ajan bildirimleri: tercihler + (isteğe bağlı) bilgisayar listesi; durum JSON'u döner. */

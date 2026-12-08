@@ -21,6 +21,7 @@ import {
   mapTurn,
   mapUsage,
   resolveConversationTitle,
+  stripLeakedPromptPlumbing,
 } from './mappers';
 import { TranscriptStore } from './transcript-store';
 import { foldMobileEntries, formatCompactElapsed, formatTurnFoldDuration } from './turn-fold';
@@ -1126,5 +1127,93 @@ describe('yeni ACP paritesi (elicitations, activity, plan, config, agents, usage
     ]);
     expect(mapped[0]?.title).toBe('Gemini Modelleri');
     expect(mapped[0]?.taskName).toBe('Gemini Modelleri');
+  });
+
+  it('sızan SYSTEM_MESSAGE, orkestra_context ve USER_REQUEST sarmalayıcılarını temizler, boşalan mesajları düşürür', () => {
+    expect(
+      stripLeakedPromptPlumbing(
+        '<USER_REQUEST>\nSelam, testleri çalıştır.\n<orkestra_context>gizli bağlam</orkestra_context>\n</USER_REQUEST>'
+      )
+    ).toBe('Selam, testleri çalıştır.');
+
+    expect(
+      stripLeakedPromptPlumbing(
+        'user\nThe following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as important information to pay attention to.\n\n<SYSTEM_MESSAGE>\n[Message] background task\n</SYSTEM_MESSAGE>'
+      )
+    ).toBe('');
+
+    const entries = mapTurn({
+      id: 't-leak',
+      items: [
+        {
+          kind: 'message',
+          id: 'm-sys',
+          role: 'user',
+          text: 'The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n<SYSTEM_MESSAGE>iç uyarı</SYSTEM_MESSAGE>',
+        },
+        {
+          kind: 'message',
+          id: 'm-user',
+          role: 'user',
+          text: '<USER_REQUEST>Gerçek soru<orkestra_context>sızan bağlam</orkestra_context></USER_REQUEST>',
+        },
+        {
+          kind: 'message',
+          id: 'm-asst',
+          role: 'assistant',
+          text: 'Hazır.<SYSTEM_MESSAGE>kapanmamış blok',
+        },
+      ],
+    });
+    expect(entries).toHaveLength(2);
+    expect(entries[0]).toMatchObject({ kind: 'message', id: 'm-user', text: 'Gerçek soru' });
+    expect(entries[1]).toMatchObject({ kind: 'message', id: 'm-asst', text: 'Hazır.' });
+  });
+
+  it('call_mcp_tool / spawn_agent / orchestra araç çağrılarını okunabilir takım kartına normalleştirir', () => {
+    const entries = mapTurn({
+      id: 't-team',
+      items: [
+        {
+          kind: 'mcp-tool-call',
+          id: 'mc-1',
+          server: 'orkestra-subagents',
+          tool: 'call_mcp_tool',
+          title: 'call_mcp_tool',
+          inputSummary: JSON.stringify({
+            ServerName: 'orchestra',
+            ToolName: 'spawn_agent',
+            Arguments: {
+              role: 'Mobil Tasarımcı',
+              agent: 'codex',
+              task: 'CSS tokenlarını ve kart düzenini yenile',
+            },
+          }),
+          status: 'running',
+        },
+        {
+          kind: 'mcp-tool-call',
+          id: 'mc-2',
+          server: 'orchestra',
+          tool: 'board_post',
+          title: 'board_post',
+          input: { message: 'Bileşen testleri tamamlandı.' },
+          status: 'done',
+        },
+      ],
+    });
+
+    expect(entries[0]).toMatchObject({
+      kind: 'tool',
+      title: 'Ajan: Mobil Tasarımcı',
+      detail: 'CSS tokenlarını ve kart düzenini yenile',
+      badge: 'codex',
+    });
+    expect(entries[1]).toMatchObject({
+      kind: 'tool',
+      title: 'Takım panosuna mesaj',
+      detail: 'Bileşen testleri tamamlandı.',
+      badge: 'Ajan Takımı',
+    });
   });
 });

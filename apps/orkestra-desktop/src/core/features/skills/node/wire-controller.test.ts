@@ -263,6 +263,60 @@ describe('createSkillsWireController', () => {
 
     await lease?.release();
   });
+
+  it('returns sanitized installed skills for remote clients and falls back to [] on error', async () => {
+    const installed = [
+      {
+        id: 'cloud-run-basics',
+        displayName: 'Cloud Run Basics',
+        description: 'Deploy apps to Cloud Run',
+        group: 'cloud',
+        installed: true,
+        localPath: '/Users/secret/.gemini/skills/cloud-run-basics',
+        projectPath: '/Users/secret/project',
+        frontmatter: { name: 'cloud-run-basics', description: 'Deploy apps' },
+      },
+      {
+        id: 'not-installed',
+        displayName: 'Skipped',
+        description: 'Should not appear',
+        installed: false,
+        frontmatter: { name: 'not-installed', description: 'Skipped' },
+      },
+    ];
+    const controller = createSkillsWireController({
+      runtimes: {
+        client: async () =>
+          ok({
+            agentConfig: {
+              skills: {
+                state: () => ({
+                  snapshot: async () => ({ generation: 1, sequence: 1, timestamp: 1, data: installed }),
+                }),
+              },
+            },
+          }),
+      } as never,
+    });
+
+    const result = await controller.call('listRemoteInstalled', undefined);
+    expect(result).toEqual([
+      {
+        id: 'cloud-run-basics',
+        name: 'Cloud Run Basics',
+        description: 'Deploy apps to Cloud Run',
+        group: 'cloud',
+      },
+    ]);
+    expect(JSON.stringify(result)).not.toContain('/Users/secret');
+
+    const failingController = createSkillsWireController({
+      runtimes: {
+        client: async () => err(runtimeHostUnavailable(remoteHost, 'offline')),
+      } as never,
+    });
+    await expect(failingController.call('listRemoteInstalled', undefined)).resolves.toEqual([]);
+  });
 });
 
 function liveSource(data: unknown): LiveSource {

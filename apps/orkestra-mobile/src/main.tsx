@@ -33,8 +33,8 @@ class RootErrorBoundary extends Component<{ children: ReactNode }, ErrorBoundary
       <div
         style={{
           minHeight: '100dvh',
-          background: '#0B0C0E',
-          color: '#F3F4F6',
+          background: '#08090C',
+          color: '#F3F4F7',
           display: 'flex',
           flexDirection: 'column',
           alignItems: 'center',
@@ -49,7 +49,7 @@ class RootErrorBoundary extends Component<{ children: ReactNode }, ErrorBoundary
         <div
           style={{
             fontSize: '13px',
-            color: '#9CA3AF',
+            color: '#868D9C',
             maxWidth: '320px',
             wordBreak: 'break-word',
           }}
@@ -63,9 +63,9 @@ class RootErrorBoundary extends Component<{ children: ReactNode }, ErrorBoundary
             marginTop: '8px',
             padding: '10px 20px',
             borderRadius: '10px',
-            border: 'none',
-            background: '#10B981',
-            color: '#062018',
+            border: '1px solid rgba(255,255,255,0.24)',
+            background: '#272C38',
+            color: '#FFFFFF',
             fontWeight: 600,
             fontSize: '14px',
           }}

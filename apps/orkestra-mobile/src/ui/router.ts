@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 
 export type Route =
   | { name: 'home' }
+  | { name: 'pano' }
   | { name: 'projects' }
   | { name: 'tasks'; projectId: string; projectName: string }
   | {
@@ -23,7 +24,7 @@ export type Route =
       workspaceId?: string;
     }
   | { name: 'accounts' }
-  | { name: 'settings' };
+  | { name: 'settings'; section?: 'voice' };
 
 const HOME: Route = { name: 'home' };
 
@@ -47,10 +48,12 @@ export function isSameRoute(a: Route, b: Route): boolean {
   if (a.name !== b.name) return false;
   switch (a.name) {
     case 'home':
+    case 'pano':
     case 'projects':
     case 'accounts':
-    case 'settings':
       return true;
+    case 'settings':
+      return b.name === 'settings' && a.section === b.section;
     case 'tasks':
       return b.name === 'tasks' && a.projectId === b.projectId;
     case 'conversations':

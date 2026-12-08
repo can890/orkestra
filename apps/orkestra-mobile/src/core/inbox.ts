@@ -15,6 +15,7 @@ import { isFreeChatProjectId } from './wire-client';
  */
 
 export type InboxStatus = 'permission' | 'question' | 'error' | 'working' | 'unread' | 'idle';
+export type InboxStatusFilter = 'all' | 'working' | 'attention' | 'pinned';
 
 export type InboxRow = {
   /** `${projectId|'__free__'}::${taskId|conversationId}` — sabitleme anahtarıyla aynı biçim. */
@@ -48,6 +49,13 @@ export type InboxProjectChip = {
 
 export const FREE_CHAT_FILTER = '__free__';
 
+export type InboxCounts = {
+  all: number;
+  working: number;
+  attention: number;
+  pinned: number;
+};
+
 export type InboxModel = {
   attention: InboxRow[];
   working: InboxRow[];
@@ -55,7 +63,8 @@ export type InboxModel = {
   groups: InboxGroup[];
   snoozed: { row: InboxRow; until: number }[];
   projectChips: InboxProjectChip[];
-  /** Arama/proje süzgecinden sonra görünür satır sayısı (ertelenenler hariç). */
+  counts: InboxCounts;
+  /** Arama/proje/durum süzgecinden sonra görünür satır sayısı (ertelenenler hariç). */
   visibleCount: number;
 };
 
@@ -69,6 +78,8 @@ export type BuildInboxInput = {
   query?: string;
   /** Proje kimliği, `FREE_CHAT_FILTER` ya da süzgeçsiz için `null`. */
   projectFilter?: string | null;
+  /** Hızlı durum süzgeci: tümü, çalışan, bekleyen ya da sabitlenenler. */
+  statusFilter?: InboxStatusFilter;
   providerLabel?: (providerId: string) => string;
   now?: number;
 };
@@ -209,12 +220,32 @@ export function buildInbox(input: BuildInboxInput): InboxModel {
   }
 
   const filter = input.projectFilter ?? null;
-  const visible = active.filter((row) => {
+  const scoped = active.filter((row) => {
     if (filter) {
       const chipId = row.isFreeChat ? FREE_CHAT_FILTER : row.projectId;
       if (chipId !== filter) return false;
     }
     return rowMatches(row, q, providerLabel);
+  });
+
+  const counts: InboxCounts = {
+    all: scoped.length,
+    working: 0,
+    attention: 0,
+    pinned: 0,
+  };
+  for (const row of scoped) {
+    if (isAttentionStatus(row.status)) counts.attention += 1;
+    if (row.status === 'working') counts.working += 1;
+    if (pinnedOrder.has(row.key)) counts.pinned += 1;
+  }
+
+  const statusFilter: InboxStatusFilter = input.statusFilter ?? 'all';
+  const visible = scoped.filter((row) => {
+    if (statusFilter === 'working') return row.status === 'working';
+    if (statusFilter === 'attention') return isAttentionStatus(row.status);
+    if (statusFilter === 'pinned') return pinnedOrder.has(row.key);
+    return true;
   });
 
   const attention: InboxRow[] = [];
@@ -252,6 +283,7 @@ export function buildInbox(input: BuildInboxInput): InboxModel {
     groups,
     snoozed: snoozed.sort((a, b) => a.until - b.until),
     projectChips,
+    counts,
     visibleCount: visible.length,
   };
 }

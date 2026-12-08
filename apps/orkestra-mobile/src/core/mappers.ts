@@ -178,6 +178,166 @@ function isGenericConversationTitle(title: string): boolean {
   return normalized === '' || GENERIC_CONVERSATION_TITLES.has(normalized);
 }
 
+const FENCED_CODE_SPLIT_RE = /(```[\s\S]*?```|~~~[\s\S]*?~~~)/g;
+const SYSTEM_MESSAGE_PREAMBLE_RE =
+  /(?:^|\n)[ \t]*(?:user[ \t]*\n)?The following is a <SYSTEM_MESSAGE>[^\n]*(?:\n[^\n]*attention to\.)?[ \t]*/g;
+const SYSTEM_MESSAGE_BLOCK_RE = /<SYSTEM_MESSAGE>[\s\S]*?(?:<\/SYSTEM_MESSAGE>|$)/g;
+const ORKESTRA_CONTEXT_BLOCK_RE = /<orkestra_context>[\s\S]*?(?:<\/orkestra_context>|$)/g;
+const USER_REQUEST_BLOCK_RE = /<USER_REQUEST>([\s\S]*?)(?:<\/USER_REQUEST>|$)/g;
+
+/**
+ * Sızan iç sistem sarmalayıcılarını (`<SYSTEM_MESSAGE>`, `<orkestra_context>`, `<USER_REQUEST>`)
+ * temizler; çitli kod bloklarının içindeki örneklere dokunmaz (Mac v1.2.120 paritesi).
+ */
+export function stripLeakedPromptPlumbing(rawText: string): string {
+  if (
+    !rawText ||
+    (!rawText.includes('<SYSTEM_MESSAGE>') &&
+      !rawText.includes('<orkestra_context>') &&
+      !rawText.includes('<USER_REQUEST>'))
+  ) {
+    return rawText;
+  }
+
+  const normalized = rawText.replace(/\r\n?/g, '\n');
+  const parts = normalized.split(FENCED_CODE_SPLIT_RE);
+  const cleaned = parts
+    .map((part, index) => {
+      // Tek indeksler çitli kod bloğu eşleşmeleridir; olduğu gibi koru.
+      if (index % 2 === 1) return part;
+      let segment = part;
+      if (segment.includes('<SYSTEM_MESSAGE>')) {
+        segment = segment
+          .replace(SYSTEM_MESSAGE_PREAMBLE_RE, '\n')
+          .replace(SYSTEM_MESSAGE_BLOCK_RE, '');
+      }
+      if (segment.includes('<orkestra_context>')) {
+        segment = segment.replace(ORKESTRA_CONTEXT_BLOCK_RE, '');
+      }
+      if (segment.includes('<USER_REQUEST>')) {
+        segment = segment.replace(USER_REQUEST_BLOCK_RE, '$1');
+      }
+      return segment;
+    })
+    .join('');
+
+  return cleaned.replace(/\n{3,}/g, '\n\n').trim();
+}
+
+function tryParseJsonRecord(raw: string): Record<string, unknown> | null {
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith('{')) return null;
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    return isRecord(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function compactOneLine(text: string | null, max = 140): string | null {
+  if (!text) return null;
+  const clean = text.replace(/\s+/g, ' ').trim();
+  if (!clean) return null;
+  return clean.length > max ? `${clean.slice(0, max - 1).trimEnd()}…` : clean;
+}
+
+function normalizeAgentTeamToolCall(
+  item: Record<string, unknown>,
+  rawTitle: string,
+  rawDetail: string,
+  rawBadge: string | null
+): { title: string; detail: string | null; badge: string | null } | null {
+  const server = str(item['server']);
+  const tool = str(item['tool']);
+  const name = str(item['name']);
+  const inputSummary = str(item['inputSummary']);
+  const inputObj =
+    (isRecord(item['input']) ? item['input'] : null) ??
+    (isRecord(item['args']) ? item['args'] : null) ??
+    (isRecord(item['arguments']) ? item['arguments'] : null) ??
+    tryParseJsonRecord(inputSummary);
+
+  const nestedServer =
+    nonEmptyStr(inputObj?.['ServerName']) ?? nonEmptyStr(inputObj?.['serverName']) ?? server;
+  const nestedTool =
+    nonEmptyStr(inputObj?.['ToolName']) ??
+    nonEmptyStr(inputObj?.['toolName']) ??
+    nonEmptyStr(inputObj?.['tool']) ??
+    tool;
+  const effectiveArgs =
+    (isRecord(inputObj?.['Arguments']) ? inputObj['Arguments'] : null) ??
+    (isRecord(inputObj?.['arguments']) ? inputObj['arguments'] : null) ??
+    inputObj;
+
+  const signature = `${nestedServer} ${nestedTool} ${name} ${rawTitle}`.toLowerCase();
+  const isOrchestraServer = /orchestra|orkestra/.test(nestedServer.toLowerCase());
+  const isSpawn = /\b(?:spawn_agent|run_subagent|invoke_subagent)\b/.test(signature);
+  const isBoardPost = /\bboard_post\b/.test(signature);
+  const isBoardRead = /\bboard_read\b/.test(signature);
+  const isWorkerControl =
+    isOrchestraServer && /\b(?:worker_status|list_workers|cancel_worker|team_status)\b/.test(signature);
+
+  if (!isSpawn && !isBoardPost && !isBoardRead && !isWorkerControl) {
+    return null;
+  }
+
+  if (isSpawn) {
+    const role =
+      nonEmptyStr(effectiveArgs?.['role']) ??
+      nonEmptyStr(effectiveArgs?.['Role']) ??
+      nonEmptyStr(effectiveArgs?.['title']) ??
+      nonEmptyStr(effectiveArgs?.['name']) ??
+      nonEmptyStr(effectiveArgs?.['workerName']);
+    const task =
+      nonEmptyStr(effectiveArgs?.['task']) ??
+      nonEmptyStr(effectiveArgs?.['prompt']) ??
+      nonEmptyStr(effectiveArgs?.['Prompt']) ??
+      nonEmptyStr(effectiveArgs?.['brief']);
+    const provider =
+      nonEmptyStr(effectiveArgs?.['agent']) ??
+      nonEmptyStr(effectiveArgs?.['provider']) ??
+      nonEmptyStr(effectiveArgs?.['model']);
+    const friendlyTitle = role
+      ? `Ajan: ${role}`
+      : rawTitle && !/call_mcp_tool|spawn_agent|run_subagent/i.test(rawTitle)
+        ? rawTitle
+        : 'Alt ajan';
+    const fallbackDetail = rawDetail.trim().startsWith('{') ? null : rawDetail || null;
+    return {
+      title: friendlyTitle,
+      detail: compactOneLine(task ?? fallbackDetail),
+      badge: provider ?? 'Ajan Takımı',
+    };
+  }
+
+  if (isBoardPost) {
+    const msg =
+      nonEmptyStr(effectiveArgs?.['message']) ??
+      nonEmptyStr(effectiveArgs?.['content']) ??
+      nonEmptyStr(effectiveArgs?.['text']);
+    return {
+      title: 'Takım panosuna mesaj',
+      detail: compactOneLine(msg),
+      badge: 'Ajan Takımı',
+    };
+  }
+
+  if (isBoardRead) {
+    return {
+      title: 'Takım panosu okundu',
+      detail: null,
+      badge: 'Ajan Takımı',
+    };
+  }
+
+  return {
+    title: /cancel/i.test(signature) ? 'Takım işçisi durduruldu' : 'Ajan takımı durumu',
+    detail: rawDetail.trim().startsWith('{') ? null : compactOneLine(rawDetail),
+    badge: rawBadge ?? 'Ajan Takımı',
+  };
+}
+
 /**
  * Mac kenar çubuğundaki başlık önceliğini uygular: üst görev adı (`task.name`) anlamlıysa
  * veya sekme başlığı (`conversation.title`) yalnız sağlayıcı/yer tutucu adıysa görev adını döner.
@@ -186,8 +346,8 @@ export function resolveConversationTitle(
   conv: Pick<ConversationView, 'title' | 'taskName'>,
   taskNameOverride?: string | null
 ): string {
-  const taskTitle = (taskNameOverride ?? conv.taskName ?? '').trim();
-  const convTitle = conv.title.trim();
+  const taskTitle = stripLeakedPromptPlumbing(taskNameOverride ?? conv.taskName ?? '').trim();
+  const convTitle = stripLeakedPromptPlumbing(conv.title).trim();
   if (taskTitle && (!isGenericConversationTitle(taskTitle) || isGenericConversationTitle(convTitle))) {
     return taskTitle;
   }
@@ -541,7 +701,8 @@ function mapItem(item: Record<string, unknown>): TranscriptEntry | null {
   switch (item['kind']) {
     case 'message': {
       const role = item['role'] === 'user' ? 'user' : 'assistant';
-      const text = str(item['text']);
+      const rawText = str(item['text']);
+      const text = stripLeakedPromptPlumbing(rawText);
       const promptId = typeof item['promptId'] === 'string' ? item['promptId'] : undefined;
       const createdAt = num(item['createdAt']) ?? undefined;
       const isElicitationAnswer =
@@ -560,6 +721,9 @@ function mapItem(item: Record<string, unknown>): TranscriptEntry | null {
         })
         .filter((a): a is MessageAttachmentView => a !== null);
       const artifacts = mapArtifacts(item['artifacts']);
+      if (rawText.trim() !== '' && text.trim() === '' && rawAtts.length === 0 && artifacts.length === 0) {
+        return null;
+      }
       return {
         kind: 'message',
         id,
@@ -660,12 +824,17 @@ function mapItem(item: Record<string, unknown>): TranscriptEntry | null {
           toolKind === 'execute-tool-call'
             ? mapBackgroundTask(item['backgroundTask'], status)
             : undefined;
+        const rawTitle = str(item['title']) || str(item['name']) || 'Araç çağrısı';
+        const normalizedTeam = normalizeAgentTeamToolCall(item, rawTitle, detail, badge);
+        const finalTitle = normalizedTeam?.title ?? rawTitle;
+        const finalDetail = normalizedTeam ? normalizedTeam.detail : detail || null;
+        const finalBadge = normalizedTeam ? normalizedTeam.badge : badge;
         return {
           kind: 'tool',
           id,
-          title: str(item['title']) || str(item['name']) || 'Araç çağrısı',
+          title: finalTitle,
           status,
-          detail: detail || null,
+          detail: finalDetail,
           toolKind,
           ...(agentId ? { agentId } : {}),
           ...(background !== undefined ? { background } : {}),
@@ -674,7 +843,7 @@ function mapItem(item: Record<string, unknown>): TranscriptEntry | null {
           ...(outputText ? { output: outputText } : {}),
           ...(diff ? { diff } : {}),
           ...(locations.length > 0 ? { locations } : {}),
-          ...(badge ? { badge } : {}),
+          ...(finalBadge ? { badge: finalBadge } : {}),
           ...(artifacts.length > 0 ? { artifacts } : {}),
           children: arr(item['children']).filter(isRecord).map(mapItem).filter(isEntry),
         };
@@ -1589,4 +1758,440 @@ export function queueReasonText(reason: string | undefined, agentName: string): 
     default:
       return null;
   }
+}
+
+// --- Mac Skills, Mesaj Arama, Checkpoints, Döngüler, İş Akışları, Hafıza & Yönlendirme ------
+
+export type RemoteSkillView = {
+  id: string;
+  name: string;
+  description: string;
+  group: string | null;
+};
+
+export function mapRemoteSkills(data: unknown): RemoteSkillView[] {
+  const list = Array.isArray(data)
+    ? data
+    : isRecord(data) && Array.isArray(data['skills'])
+      ? data['skills']
+      : [];
+  const out: RemoteSkillView[] = [];
+  for (const raw of list) {
+    if (!isRecord(raw)) continue;
+    const name = nonEmptyStr(raw['name']) ?? nonEmptyStr(raw['id']);
+    if (!name) continue;
+    out.push({
+      id: nonEmptyStr(raw['id']) ?? name,
+      name,
+      description: str(raw['description']).trim(),
+      group: nonEmptyStr(raw['group']),
+    });
+  }
+  return out;
+}
+
+export type MessageSearchHitView = {
+  conversationId: string;
+  projectId: string;
+  taskId: string;
+  itemId: string;
+  role: string;
+  conversationTitle: string;
+  snippet: string;
+  score: number;
+};
+
+export function mapMessageSearchHits(data: unknown): MessageSearchHitView[] {
+  const list = Array.isArray(data) ? data : [];
+  const out: MessageSearchHitView[] = [];
+  for (const raw of list) {
+    if (!isRecord(raw)) continue;
+    const conversationId = nonEmptyStr(raw['conversationId']);
+    if (!conversationId) continue;
+    out.push({
+      conversationId,
+      projectId: str(raw['projectId']),
+      taskId: str(raw['taskId']),
+      itemId: str(raw['itemId']),
+      role: str(raw['role'], 'assistant'),
+      conversationTitle: stripLeakedPromptPlumbing(str(raw['conversationTitle'])) || 'Sohbet',
+      snippet: stripLeakedPromptPlumbing(str(raw['snippet'])),
+      score: num(raw['score']) ?? 0,
+    });
+  }
+  return out;
+}
+
+export type CheckpointView = {
+  seq: number;
+  hash: string;
+  createdAt: number;
+  kind: string;
+  promptId: string | null;
+  label: string | null;
+};
+
+export function mapCheckpoints(data: unknown): CheckpointView[] {
+  const rawList = Array.isArray(data)
+    ? data
+    : isRecord(data) && Array.isArray(data['checkpoints'])
+      ? data['checkpoints']
+      : [];
+  const out: CheckpointView[] = [];
+  for (const raw of rawList) {
+    if (!isRecord(raw)) continue;
+    const seq = num(raw['seq']);
+    if (seq === null || seq < 1) continue;
+    out.push({
+      seq: Math.round(seq),
+      hash: str(raw['hash']),
+      createdAt: num(raw['createdAt']) ?? 0,
+      kind: str(raw['kind'], 'prompt'),
+      promptId: nonEmptyStr(raw['promptId']),
+      label: nonEmptyStr(raw['label']),
+    });
+  }
+  return out.sort((a, b) => b.seq - a.seq);
+}
+
+export type CheckpointChangeKindView = 'recreate' | 'overwrite' | 'delete';
+
+export type CheckpointChangeView = {
+  path: string;
+  change: CheckpointChangeKindView;
+};
+
+export type CheckpointPreviewView = {
+  seq: number;
+  files: CheckpointChangeView[];
+  recreate: number;
+  overwrite: number;
+  deleteCount: number;
+  truncated: boolean;
+};
+
+export function mapCheckpointPreview(data: unknown, fallbackSeq: number): CheckpointPreviewView {
+  const rec = isRecord(data) ? data : {};
+  const cp = isRecord(rec['checkpoint']) ? rec['checkpoint'] : {};
+  const files: CheckpointChangeView[] = [];
+  for (const raw of arr(rec['files'])) {
+    if (!isRecord(raw)) continue;
+    const path = nonEmptyStr(raw['path']);
+    if (!path) continue;
+    const ch = str(raw['change']);
+    const change: CheckpointChangeKindView =
+      ch === 'recreate' || ch === 'delete' ? ch : 'overwrite';
+    files.push({ path, change });
+  }
+  return {
+    seq: Math.round(num(cp['seq']) ?? fallbackSeq),
+    files,
+    recreate: Math.max(0, Math.round(num(rec['recreate']) ?? 0)),
+    overwrite: Math.max(0, Math.round(num(rec['overwrite']) ?? 0)),
+    deleteCount: Math.max(0, Math.round(num(rec['delete']) ?? 0)),
+    truncated: rec['truncated'] === true,
+  };
+}
+
+export type CheckpointRestoreResultView = {
+  safetySeq: number | null;
+  recreate: number;
+  overwrite: number;
+  deleteCount: number;
+  skipped: string[];
+};
+
+export function mapCheckpointRestoreResult(data: unknown): CheckpointRestoreResultView {
+  const rec = isRecord(data) ? data : {};
+  return {
+    safetySeq: num(rec['safetySeq']),
+    recreate: Math.max(0, Math.round(num(rec['recreate']) ?? 0)),
+    overwrite: Math.max(0, Math.round(num(rec['overwrite']) ?? 0)),
+    deleteCount: Math.max(0, Math.round(num(rec['delete']) ?? 0)),
+    skipped: arr(rec['skipped']).filter((s): s is string => typeof s === 'string'),
+  };
+}
+
+export type ConversationLoopStatusView = 'active' | 'paused' | 'completed' | 'cancelled';
+
+export type ConversationLoopView = {
+  id: string;
+  conversationId: string;
+  kind: 'recurring' | 'once';
+  intervalMs: number;
+  prompt: string;
+  status: ConversationLoopStatusView;
+  createdAt: number;
+  nextRunAt: number | null;
+  lastRunAt: number | null;
+  runCount: number;
+  maxRuns: number;
+  lastResult: 'ok' | 'deferred-busy' | 'error' | null;
+  lastError: string | null;
+};
+
+export function mapConversationLoop(raw: unknown): ConversationLoopView | null {
+  if (!isRecord(raw)) return null;
+  const id = nonEmptyStr(raw['id']);
+  if (!id) return null;
+  const st = str(raw['status']);
+  const status: ConversationLoopStatusView =
+    st === 'paused' || st === 'completed' || st === 'cancelled' ? st : 'active';
+  const lr = str(raw['lastResult']);
+  const lastResult = lr === 'ok' || lr === 'deferred-busy' || lr === 'error' ? lr : null;
+  return {
+    id,
+    conversationId: str(raw['conversationId']),
+    kind: raw['kind'] === 'once' ? 'once' : 'recurring',
+    intervalMs: Math.max(15_000, Math.round(num(raw['intervalMs']) ?? 300_000)),
+    prompt: str(raw['prompt']),
+    status,
+    createdAt: num(raw['createdAt']) ?? 0,
+    nextRunAt: num(raw['nextRunAt']),
+    lastRunAt: num(raw['lastRunAt']),
+    runCount: Math.max(0, Math.round(num(raw['runCount']) ?? 0)),
+    maxRuns: Math.max(1, Math.round(num(raw['maxRuns']) ?? 20)),
+    lastResult,
+    lastError: nonEmptyStr(raw['lastError']),
+  };
+}
+
+export function mapConversationLoops(data: unknown): ConversationLoopView[] {
+  return arr(data)
+    .map(mapConversationLoop)
+    .filter((item): item is ConversationLoopView => item !== null)
+    .sort((a, b) => b.createdAt - a.createdAt);
+}
+
+export type WorkflowStepView = {
+  id: string;
+  agent: string;
+  model: string | null;
+  prompt: string;
+  dependsOn: string[];
+};
+
+export type WorkflowDefinitionView = {
+  id: string;
+  name: string;
+  description: string | null;
+  steps: WorkflowStepView[];
+};
+
+export function mapWorkflowDefinitions(data: unknown): WorkflowDefinitionView[] {
+  const out: WorkflowDefinitionView[] = [];
+  for (const raw of arr(data)) {
+    if (!isRecord(raw)) continue;
+    const id = nonEmptyStr(raw['id']);
+    if (!id) continue;
+    const steps: WorkflowStepView[] = [];
+    for (const s of arr(raw['steps'])) {
+      if (!isRecord(s)) continue;
+      const stepId = nonEmptyStr(s['id']);
+      if (!stepId) continue;
+      steps.push({
+        id: stepId,
+        agent: nonEmptyStr(s['agent']) ?? 'antigravity',
+        model: nonEmptyStr(s['model']),
+        prompt: str(s['prompt']),
+        dependsOn: arr(s['dependsOn']).filter((d): d is string => typeof d === 'string'),
+      });
+    }
+    out.push({
+      id,
+      name: nonEmptyStr(raw['name']) ?? id,
+      description: nonEmptyStr(raw['description']),
+      steps,
+    });
+  }
+  return out;
+}
+
+export type WorkflowRunStepStatusView =
+  | 'pending'
+  | 'running'
+  | 'awaiting-permission'
+  | 'completed'
+  | 'failed'
+  | 'skipped'
+  | 'cancelled';
+
+export type WorkflowRunStepView = {
+  id: string;
+  agent: string;
+  model: string | null;
+  status: WorkflowRunStepStatusView;
+  workerId: string | null;
+  error: string | null;
+};
+
+export type WorkflowRunView = {
+  id: string;
+  workflowId: string;
+  workflowName: string;
+  projectId: string;
+  taskId: string;
+  input: string;
+  status: 'running' | 'completed' | 'failed' | 'cancelled';
+  createdAt: number;
+  finishedAt: number | null;
+  steps: WorkflowRunStepView[];
+};
+
+const VALID_WF_STEP_STATUS = new Set<string>([
+  'pending',
+  'running',
+  'awaiting-permission',
+  'completed',
+  'failed',
+  'skipped',
+  'cancelled',
+]);
+
+export function mapWorkflowRuns(data: unknown): WorkflowRunView[] {
+  const out: WorkflowRunView[] = [];
+  for (const raw of arr(data)) {
+    if (!isRecord(raw)) continue;
+    const id = nonEmptyStr(raw['id']);
+    if (!id) continue;
+    const st = str(raw['status']);
+    const status =
+      st === 'completed' || st === 'failed' || st === 'cancelled' ? st : ('running' as const);
+    const steps: WorkflowRunStepView[] = [];
+    for (const s of arr(raw['steps'])) {
+      if (!isRecord(s)) continue;
+      const stepId = nonEmptyStr(s['id']);
+      if (!stepId) continue;
+      const sst = str(s['status']);
+      steps.push({
+        id: stepId,
+        agent: nonEmptyStr(s['agent']) ?? 'antigravity',
+        model: nonEmptyStr(s['model']),
+        status: VALID_WF_STEP_STATUS.has(sst) ? (sst as WorkflowRunStepStatusView) : 'pending',
+        workerId: nonEmptyStr(s['workerId']),
+        error: nonEmptyStr(s['error']),
+      });
+    }
+    out.push({
+      id,
+      workflowId: str(raw['workflowId']),
+      workflowName: nonEmptyStr(raw['workflowName']) ?? 'İş akışı',
+      projectId: str(raw['projectId']),
+      taskId: str(raw['taskId']),
+      input: str(raw['input']),
+      status,
+      createdAt: num(raw['createdAt']) ?? 0,
+      finishedAt: num(raw['finishedAt']),
+      steps,
+    });
+  }
+  return out.sort((a, b) => b.createdAt - a.createdAt);
+}
+
+export type ProjectMemoryEntrySummaryView = {
+  name: string;
+  description: string;
+  size: number;
+  updatedAt: number;
+};
+
+export type ProjectMemoryStateView = {
+  enabled: boolean;
+  entries: ProjectMemoryEntrySummaryView[];
+};
+
+export type ProjectMemoryEntryView = ProjectMemoryEntrySummaryView & {
+  content: string;
+};
+
+export function mapProjectMemoryState(data: unknown): ProjectMemoryStateView {
+  const rec = isRecord(data) ? data : {};
+  const entries: ProjectMemoryEntrySummaryView[] = [];
+  for (const raw of arr(rec['entries'])) {
+    if (!isRecord(raw)) continue;
+    const name = nonEmptyStr(raw['name']);
+    if (!name) continue;
+    entries.push({
+      name,
+      description: str(raw['description']),
+      size: Math.max(0, Math.round(num(raw['size']) ?? 0)),
+      updatedAt: num(raw['updatedAt']) ?? 0,
+    });
+  }
+  return {
+    enabled: rec['enabled'] === true,
+    entries: entries.sort((a, b) => b.updatedAt - a.updatedAt),
+  };
+}
+
+export function mapProjectMemoryEntry(data: unknown): ProjectMemoryEntryView | null {
+  if (!isRecord(data)) return null;
+  const name = nonEmptyStr(data['name']);
+  if (!name) return null;
+  return {
+    name,
+    description: str(data['description']),
+    size: Math.max(0, Math.round(num(data['size']) ?? 0)),
+    updatedAt: num(data['updatedAt']) ?? 0,
+    content: str(data['content']),
+  };
+}
+
+export type SubagentRoutingRowView = {
+  tierId: string;
+  tierLabel: string;
+  tierEnabled: boolean;
+  provider: string;
+  model: string;
+  effort: string | null;
+  enabled: boolean;
+  state: 'ok' | 'low' | 'exhausted' | 'unknown';
+  remainingPercent: number | null;
+  windowLabel: string | null;
+  resetsAt: string | null;
+  recommended: boolean;
+  scarce: boolean;
+};
+
+export type SubagentRoutingPreviewView = {
+  enabled: boolean;
+  rows: SubagentRoutingRowView[];
+  writtenAt: number | null;
+  lastError: string | null;
+};
+
+export function mapSubagentRoutingPreview(data: unknown): SubagentRoutingPreviewView | null {
+  if (!isRecord(data)) return null;
+  const rows: SubagentRoutingRowView[] = [];
+  for (const raw of arr(data['rows'])) {
+    if (!isRecord(raw)) continue;
+    const tierId = nonEmptyStr(raw['tierId']);
+    const provider = nonEmptyStr(raw['provider']);
+    const model = nonEmptyStr(raw['model']);
+    if (!tierId || !provider || !model) continue;
+    const st = str(raw['state']);
+    const state =
+      st === 'ok' || st === 'low' || st === 'exhausted' ? st : ('unknown' as const);
+    rows.push({
+      tierId,
+      tierLabel: nonEmptyStr(raw['tierLabel']) ?? tierId,
+      tierEnabled: raw['tierEnabled'] !== false,
+      provider,
+      model,
+      effort: nonEmptyStr(raw['effort']),
+      enabled: raw['enabled'] !== false,
+      state,
+      remainingPercent: num(raw['remainingPercent']),
+      windowLabel: nonEmptyStr(raw['windowLabel']),
+      resetsAt: nonEmptyStr(raw['resetsAt']),
+      recommended: raw['recommended'] === true,
+      scarce: raw['scarce'] === true,
+    });
+  }
+  return {
+    enabled: data['enabled'] === true,
+    rows,
+    writtenAt: num(data['writtenAt']),
+    lastError: nonEmptyStr(data['lastError']),
+  };
 }

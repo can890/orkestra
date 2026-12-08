@@ -1,16 +1,31 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  loadAgentTeamPreferences,
+  type RemoteCatalogAgent,
+  type TeamBlueprint,
+} from '@/core/agent-team';
 import type { ConversationView, ProjectView, ProviderUsageView } from '@/core/mappers';
 import { isFreeChatProjectId } from '@/core/wire-client';
+import { AgentTeamConfigView, type AgentTeamDraftState } from './AgentTeamSheet';
 import { providerDisplayName } from './components';
-import { ArrowUpIcon, FolderIcon, SparklesIcon } from './icons';
+import { AgentTeamIcon, ArrowUpIcon, FolderIcon, SparklesIcon } from './icons';
 import { Chip, Sheet } from './kit';
 import { ProviderAvatar, primaryRemainingPercent, quotaTone } from './ProviderBrand';
+
+export type NewChatTeamConfig = {
+  blueprint: TeamBlueprint;
+  maxParallel: number;
+  isolateWorktrees: boolean;
+  autoApproveWorkers: boolean;
+};
 
 export type NewChatRequest = {
   prompt: string;
   providerId: string;
   /** `null`: projesiz serbest sohbet. */
   projectId: string | null;
+  /** Tanımlıysa sohbet Ajan Takımı (Blueprint) modunda kayıtlı başlar. */
+  team?: NewChatTeamConfig;
 };
 
 const PLACE_KEY = 'sovra:new-chat:place';
@@ -24,8 +39,8 @@ function readPlace(): string | null {
 }
 
 /**
- * Yeni sohbet: önce ne istendiği yazılır, sonra ajan ve yer (serbest ya da proje) seçilir.
- * Gönderince görev ilk mesajla birlikte açılır; metin boşsa boş sohbet açılır.
+ * Yeni sohbet: Tek Ajan veya Ajan Takımı (Blueprint) kipinde görev başlatır.
+ * Gönderince görev ilk mesajla birlikte açılır; Ajan Takımı seçiliyse orkestra oturumu anında kaydedilir.
  */
 export function NewChatSheet(props: {
   open: boolean;
@@ -35,16 +50,29 @@ export function NewChatSheet(props: {
   conversations: readonly ConversationView[];
   usage: Record<string, ProviderUsageView>;
   agentNames: Record<string, string>;
+  catalogAgents: readonly RemoteCatalogAgent[];
   /** Projeler ekranından açılınca önceden seçili proje. */
   initialProjectId?: string | null;
+  /** Ana sayfadaki Takım düğmesiyle açıldığında doğrudan Ajan Takımı sekmesinde başlar. */
+  initialMode?: 'single' | 'team';
   busy: boolean;
   error: string | null;
   onClose: () => void;
   onSubmit: (request: NewChatRequest) => void;
 }) {
+  const [mode, setMode] = useState<'single' | 'team'>(props.initialMode ?? 'single');
   const [prompt, setPrompt] = useState('');
   const [providerId, setProviderId] = useState(props.selectedProviderId);
   const [place, setPlace] = useState<string | null>(null);
+  const [teamDraft, setTeamDraft] = useState<AgentTeamDraftState>(() => {
+    const prefs = loadAgentTeamPreferences(props.catalogAgents);
+    return {
+      blueprint: prefs.blueprint,
+      maxParallel: prefs.maxParallel,
+      isolateWorktrees: prefs.isolateWorktrees,
+      autoApproveWorkers: prefs.autoApproveWorkers,
+    };
+  });
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
 
   // Projeleri son kullanılana göre sırala; serbest sohbet her zaman ilk seçenek.
@@ -70,12 +98,27 @@ export function NewChatSheet(props: {
     const opening = props.open && !wasOpen.current;
     wasOpen.current = props.open;
     if (!opening) return;
+    setMode(props.initialMode ?? 'single');
     setProviderId(props.selectedProviderId);
+    const prefs = loadAgentTeamPreferences(props.catalogAgents);
+    setTeamDraft({
+      blueprint: prefs.blueprint,
+      maxParallel: prefs.maxParallel,
+      isolateWorktrees: prefs.isolateWorktrees,
+      autoApproveWorkers: prefs.autoApproveWorkers,
+    });
     const remembered = props.initialProjectId ?? readPlace();
     setPlace(remembered && projects.some((p) => p.id === remembered) ? remembered : null);
     const timer = setTimeout(() => inputRef.current?.focus(), 120);
     return () => clearTimeout(timer);
-  }, [props.open, props.selectedProviderId, props.initialProjectId, projects]);
+  }, [
+    props.open,
+    props.initialMode,
+    props.selectedProviderId,
+    props.initialProjectId,
+    props.catalogAgents,
+    projects,
+  ]);
 
   useEffect(() => {
     const el = inputRef.current;
@@ -86,6 +129,7 @@ export function NewChatSheet(props: {
 
   const selectedProject = projects.find((p) => p.id === place) ?? null;
   const trimmed = prompt.trim();
+  const isTeam = mode === 'team';
 
   function submit(): void {
     if (props.busy) return;
@@ -95,6 +139,20 @@ export function NewChatSheet(props: {
     } catch {
       // yoksay
     }
+    if (isTeam) {
+      props.onSubmit({
+        prompt: trimmed,
+        providerId: teamDraft.blueprint.lead.providerId,
+        projectId: place,
+        team: {
+          blueprint: teamDraft.blueprint,
+          maxParallel: teamDraft.maxParallel,
+          isolateWorktrees: teamDraft.isolateWorktrees,
+          autoApproveWorkers: teamDraft.autoApproveWorkers,
+        },
+      });
+      return;
+    }
     props.onSubmit({ prompt: trimmed, providerId, projectId: place });
   }
 
@@ -102,7 +160,8 @@ export function NewChatSheet(props: {
     <Sheet
       open={props.open}
       onClose={props.onClose}
-      title="Yeni sohbet"
+      size={isTeam ? 'full' : 'auto'}
+      title={isTeam ? 'Yeni Ajan Takımı' : 'Yeni sohbet'}
       className="new-chat-sheet"
       footer={
         <button
@@ -113,25 +172,55 @@ export function NewChatSheet(props: {
         >
           {props.busy ? (
             <span className="spinner xs" aria-hidden="true" />
+          ) : isTeam ? (
+            <AgentTeamIcon size={18} />
           ) : (
             <ArrowUpIcon size={18} />
           )}
           <span>
             {props.busy
               ? 'Başlatılıyor…'
-              : trimmed
-                ? `${providerDisplayName(providerId, props.agentNames)} ile başlat`
-                : 'Boş sohbet aç'}
+              : isTeam
+                ? `${teamDraft.blueprint.presetName} ile başlat`
+                : trimmed
+                  ? `${providerDisplayName(providerId, props.agentNames)} ile başlat`
+                  : 'Boş sohbet aç'}
           </span>
         </button>
       }
     >
+      <div className="pano-seg new-chat-mode-seg" role="tablist" aria-label="Sohbet kipi">
+        <button
+          type="button"
+          role="tab"
+          aria-selected={!isTeam}
+          className={!isTeam ? 'is-active' : ''}
+          onClick={() => setMode('single')}
+        >
+          Tek Ajan
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={isTeam}
+          className={isTeam ? 'is-active' : ''}
+          onClick={() => setMode('team')}
+        >
+          <AgentTeamIcon size={15} />
+          <span>Ajan Takımı</span>
+        </button>
+      </div>
+
       <textarea
         ref={inputRef}
         className="sv-field new-chat-input"
         rows={3}
         value={prompt}
-        placeholder="Ne yaptırmak istersin?"
+        placeholder={
+          isTeam
+            ? 'Takıma verilecek görevi yaz (Şef planlayıp paralel işçilere bölecek)…'
+            : 'Ne yaptırmak istersin?'
+        }
         aria-label="İlk mesaj"
         onChange={(event) => setPrompt(event.target.value)}
       />
@@ -140,28 +229,6 @@ export function NewChatSheet(props: {
           {props.error}
         </div>
       ) : null}
-
-      <p className="sv-label new-chat-label">Ajan</p>
-      <div className="sv-chip-bar new-chat-chips" role="radiogroup" aria-label="Ajan">
-        {props.providers.map((id) => {
-          const remaining = primaryRemainingPercent(props.usage[id]);
-          return (
-            <Chip
-              key={id}
-              selected={providerId === id}
-              onClick={() => setProviderId(id)}
-              leading={<ProviderAvatar providerId={id} size="sm" names={props.agentNames} />}
-              trailing={
-                remaining !== null ? (
-                  <span className={`new-chat-quota is-${quotaTone(remaining)}`}>%{remaining}</span>
-                ) : null
-              }
-            >
-              {providerDisplayName(id, props.agentNames)}
-            </Chip>
-          );
-        })}
-      </div>
 
       <p className="sv-label new-chat-label">Nerede</p>
       <div className="sv-chip-bar new-chat-chips" role="radiogroup" aria-label="Yer">
@@ -188,6 +255,41 @@ export function NewChatSheet(props: {
           ? `${selectedProject.name} klasöründe çalışır; dosyaları okuyup düzenleyebilir.`
           : 'Projeye bağlı olmadan sohbet eder; kod klasörüne dokunmaz.'}
       </p>
+
+      {isTeam ? (
+        <AgentTeamConfigView
+          value={teamDraft}
+          catalogAgents={props.catalogAgents}
+          agentNames={props.agentNames}
+          onChange={setTeamDraft}
+        />
+      ) : (
+        <>
+          <p className="sv-label new-chat-label">Ajan</p>
+          <div className="sv-chip-bar new-chat-chips" role="radiogroup" aria-label="Ajan">
+            {props.providers.map((id) => {
+              const remaining = primaryRemainingPercent(props.usage[id]);
+              return (
+                <Chip
+                  key={id}
+                  selected={providerId === id}
+                  onClick={() => setProviderId(id)}
+                  leading={<ProviderAvatar providerId={id} size="sm" names={props.agentNames} />}
+                  trailing={
+                    remaining !== null ? (
+                      <span className={`new-chat-quota is-${quotaTone(remaining)}`}>
+                        %{remaining}
+                      </span>
+                    ) : null
+                  }
+                >
+                  {providerDisplayName(id, props.agentNames)}
+                </Chip>
+              );
+            })}
+          </div>
+        </>
+      )}
     </Sheet>
   );
 }

@@ -43,11 +43,33 @@ const agentInputSchema = hostInputSchema.extend({ id: z.string() });
 const providerInputSchema = hostInputSchema.extend({ providerId: z.string() });
 const agentsAuthErrorSchema = z.union([agentConfigAuthErrorSchema, runtimeResolveErrorSchema]);
 
+export const remoteAgentCatalogModelSchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  description: z.string().optional(),
+  intelligence: z.number().optional(),
+  speed: z.number().optional(),
+});
+
+export const remoteAgentCatalogItemSchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  installed: z.boolean(),
+  supportsAcp: z.boolean(),
+  models: z.array(remoteAgentCatalogModelSchema),
+});
+export type RemoteAgentCatalogItem = z.infer<typeof remoteAgentCatalogItemSchema>;
+
 export const agentsDomain = 'agents' as const;
 
 export const agentsContract = defineContract({
   // Static plugin-registry metadata (icons, display names); identical on every host.
   listMetadata: procedure({ input: z.void(), output: z.custom<AgentMetadata[]>() }),
+  // Sanitized read-only catalog for remote/mobile clients (no settings, env vars, paths, or keys).
+  listRemoteCatalog: procedure({
+    input: z.void(),
+    output: z.array(remoteAgentCatalogItemSchema),
+  }),
   list: fallible({
     input: hostInputSchema,
     data: z.custom<AgentPayload[]>(),

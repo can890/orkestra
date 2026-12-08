@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import type { ConnectionStatus } from '@/core/connection-state';
 import {
   buildInbox,
@@ -6,12 +6,21 @@ import {
   inboxStatusLabel,
   type InboxRow,
   type InboxStatus,
+  type InboxStatusFilter,
 } from '@/core/inbox';
-import type { ConversationView, ProjectView, SessionSummaryView } from '@/core/mappers';
+import {
+  mapMessageSearchHits,
+  type ConversationView,
+  type MessageSearchHitView,
+  type ProjectView,
+  type SessionSummaryView,
+} from '@/core/mappers';
 import { triggerHaptic } from '@/core/native-bridge';
 import { SNOOZE_DURATIONS, type TaskSnoozes } from '@/core/task-snoozes';
+import { unwrapResult, type RemoteApi } from '@/core/wire-client';
 import { ErrorNote, Loading, providerDisplayName } from '../components';
 import {
+  AgentTeamIcon,
   BellIcon,
   ChevronDownIcon,
   ClockIcon,
@@ -57,6 +66,7 @@ export type HomeOpenTarget = {
 };
 
 export function HomeScreen(props: {
+  api: RemoteApi;
   projects: ProjectView[];
   projectsLoading: boolean;
   projectsError: string | null;
@@ -78,17 +88,50 @@ export function HomeScreen(props: {
   onOpenHostSwitcher: () => void;
   onOpenNotifications: () => void;
   onOpenNewChat: () => void;
+  onOpenNewTeam: () => void;
   onOpenConversation: (target: HomeOpenTarget) => void;
   onOpenProject: (projectId: string, projectName: string) => void;
 }) {
   const [query, setQuery] = useState('');
   const [searchOpen, setSearchOpen] = useState(false);
+  const [messageHits, setMessageHits] = useState<MessageSearchHitView[]>([]);
+  const [searchingMessages, setSearchingMessages] = useState(false);
   const [projectFilter, setProjectFilter] = useState<string | null>(null);
+  const [statusFilter, setStatusFilter] = useState<InboxStatusFilter>('all');
   const [pinned, setPinned] = useState<string[]>(readPinned);
   const [actionsFor, setActionsFor] = useState<InboxRow | null>(null);
   const [snoozedOpen, setSnoozedOpen] = useState(false);
   const [olderLimit, setOlderLimit] = useState(GROUP_PAGE);
   const { scrolled, onScroll } = useScrolled();
+
+  // Mesaj içeriklerinde tam metin arama (300 ms debounce; eski Mac'te sessizce atlar).
+  useEffect(() => {
+    const clean = query.trim();
+    if (clean.length < 2 || props.status.kind !== 'connected') {
+      setMessageHits([]);
+      setSearchingMessages(false);
+      return;
+    }
+    let active = true;
+    setSearchingMessages(true);
+    const timer = setTimeout(() => {
+      void props.api
+        .call('search.searchMessages', { query: clean, limit: 15 })
+        .then((raw) => {
+          if (active) setMessageHits(mapMessageSearchHits(unwrapResult(raw)));
+        })
+        .catch(() => {
+          if (active) setMessageHits([]);
+        })
+        .finally(() => {
+          if (active) setSearchingMessages(false);
+        });
+    }, 300);
+    return () => {
+      active = false;
+      clearTimeout(timer);
+    };
+  }, [query, props.api, props.status.kind]);
 
   const providerLabel = (id: string) => providerDisplayName(id, props.agentNames);
   const inbox = useMemo(
@@ -101,6 +144,7 @@ export function HomeScreen(props: {
         pinnedKeys: pinned,
         query,
         projectFilter,
+        statusFilter,
         providerLabel: (id) => providerDisplayName(id, props.agentNames),
       }),
     [
@@ -112,6 +156,7 @@ export function HomeScreen(props: {
       pinned,
       query,
       projectFilter,
+      statusFilter,
     ]
   );
 
@@ -131,6 +176,34 @@ export function HomeScreen(props: {
       workspaceId: row.workspaceId,
     });
   }
+
+  function openSearchHit(hit: MessageSearchHitView): void {
+    const conv = props.conversations.find((c) => c.id === hit.conversationId);
+    const project = props.projects.find((p) => p.id === (conv?.projectId ?? hit.projectId));
+    props.onOpenConversation({
+      conversation: conv ?? {
+        id: hit.conversationId,
+        taskId: hit.taskId,
+        projectId: hit.projectId,
+        title: hit.conversationTitle,
+        providerId: 'antigravity',
+        chatCapable: true,
+        hasSession: true,
+        lastInteractedAt: null,
+        agentStatus: null,
+      },
+      projectId: conv?.projectId ?? hit.projectId,
+      projectName: project?.name ?? null,
+      taskId: conv?.taskId ?? hit.taskId,
+      taskName: conv?.title ?? hit.conversationTitle,
+      workspaceId: project?.repositoryWorkspaceId ?? null,
+    });
+  }
+
+  const liveRailRows = useMemo(
+    () => [...inbox.attention, ...inbox.working],
+    [inbox.attention, inbox.working]
+  );
 
   function togglePin(row: InboxRow): void {
     triggerHaptic('medium');
@@ -152,7 +225,13 @@ export function HomeScreen(props: {
 
   const loading = (props.conversationsLoading || props.projectsLoading) && inbox.visibleCount === 0;
   const nothingAtAll =
-    !loading && inbox.visibleCount === 0 && inbox.snoozed.length === 0 && !query && !activeFilter;
+    !loading &&
+    inbox.visibleCount === 0 &&
+    inbox.counts.all === 0 &&
+    inbox.snoozed.length === 0 &&
+    !query &&
+    !activeFilter &&
+    statusFilter === 'all';
 
   let renderedOlder = 0;
 
@@ -221,6 +300,81 @@ export function HomeScreen(props: {
           </div>
         ) : null}
 
+        {liveRailRows.length > 0 && !query ? (
+          <div className="home-live-rail" role="region" aria-label="Canlı çalışan ajanlar">
+            {liveRailRows.map((row) => {
+              const isWarn = row.status === 'permission' || row.status === 'question' || row.status === 'error';
+              const statusText = inboxStatusLabel(row.status);
+              return (
+                <button
+                  key={`rail:${row.key}`}
+                  type="button"
+                  className={`home-live-card${isWarn ? ' is-warn' : ''}`}
+                  onClick={() => open(row)}
+                >
+                  <ProviderAvatar
+                    providerId={row.primary.providerId}
+                    size="sm"
+                    names={props.agentNames}
+                  />
+                  <span className="home-live-meta">
+                    <strong>{row.title}</strong>
+                    <span>{statusText || (row.isFreeChat ? 'Serbest' : row.projectName || 'Proje')}</span>
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        ) : null}
+
+        {inbox.counts.all > 0 ? (
+          <div className="home-summary-bar">
+            <div className="sv-chip-bar home-status-chips" role="toolbar" aria-label="Duruma göre süz">
+              <Chip
+                selected={statusFilter === 'all'}
+                onClick={() => setStatusFilter('all')}
+                trailing={<span className="home-stat-pill">{inbox.counts.all}</span>}
+              >
+                Tümü
+              </Chip>
+              <Chip
+                selected={statusFilter === 'working'}
+                tone={inbox.counts.working > 0 ? 'accent' : 'default'}
+                onClick={() =>
+                  setStatusFilter((prev) => (prev === 'working' ? 'all' : 'working'))
+                }
+                leading={
+                  inbox.counts.working > 0 ? (
+                    <span className="sv-status-dot is-working" aria-hidden="true" />
+                  ) : null
+                }
+                trailing={<span className="home-stat-pill">{inbox.counts.working}</span>}
+              >
+                Çalışan
+              </Chip>
+              <Chip
+                selected={statusFilter === 'attention'}
+                tone={inbox.counts.attention > 0 ? 'warn' : 'default'}
+                onClick={() =>
+                  setStatusFilter((prev) => (prev === 'attention' ? 'all' : 'attention'))
+                }
+                trailing={<span className="home-stat-pill">{inbox.counts.attention}</span>}
+              >
+                Bekleyen
+              </Chip>
+              <Chip
+                selected={statusFilter === 'pinned'}
+                onClick={() =>
+                  setStatusFilter((prev) => (prev === 'pinned' ? 'all' : 'pinned'))
+                }
+                trailing={<span className="home-stat-pill">{inbox.counts.pinned}</span>}
+              >
+                Sabitli
+              </Chip>
+            </div>
+          </div>
+        ) : null}
+
         {inbox.projectChips.length > 1 ? (
           <div className="sv-chip-bar home-chips" role="toolbar" aria-label="Projeye göre süz">
             <Chip selected={activeFilter === null} onClick={() => setProjectFilter(null)}>
@@ -259,10 +413,39 @@ export function HomeScreen(props: {
           </EmptyState>
         ) : null}
 
-        {!loading && !nothingAtAll && inbox.visibleCount === 0 ? (
+        {!loading && !nothingAtAll && inbox.visibleCount === 0 && messageHits.length === 0 ? (
           <EmptyState icon={<SearchIcon size={30} />} title="Eşleşen sohbet yok">
-            {query ? `“${query}” için sonuç bulunamadı.` : 'Bu projede açık sohbet yok.'}
+            {query
+              ? `“${query}” için sonuç bulunamadı.`
+              : statusFilter !== 'all'
+                ? 'Bu durumda sohbet bulunmuyor.'
+                : 'Bu projede açık sohbet yok.'}
           </EmptyState>
+        ) : null}
+
+        {query.trim().length >= 2 && (messageHits.length > 0 || searchingMessages) ? (
+          <Section
+            title="Mesajlarda eşleşenler"
+            count={messageHits.length > 0 ? messageHits.length : undefined}
+          >
+            {searchingMessages && messageHits.length === 0 ? (
+              <Loading label="Mesajlar taranıyor…" />
+            ) : (
+              <div className="home-msg-hits">
+                {messageHits.map((hit) => (
+                  <button
+                    key={`${hit.conversationId}:${hit.itemId}`}
+                    type="button"
+                    className="home-msg-hit"
+                    onClick={() => openSearchHit(hit)}
+                  >
+                    <strong className="home-msg-hit-title">{hit.conversationTitle}</strong>
+                    <span className="home-msg-hit-snippet">{hit.snippet}</span>
+                  </button>
+                ))}
+              </div>
+            )}
+          </Section>
         ) : null}
 
         {inbox.attention.length > 0 ? (
@@ -423,20 +606,34 @@ export function HomeScreen(props: {
       </div>
 
       <div className="home-compose-dock">
-        <button
-          type="button"
-          className="home-compose"
-          onClick={() => {
-            triggerHaptic('medium');
-            props.onOpenNewChat();
-          }}
-        >
-          <SparklesIcon size={18} />
-          <span className="home-compose-text">Ne yaptırmak istersin?</span>
-          <span className="home-compose-agent">
-            <ProviderAvatar providerId={props.selectedAgentId} size="sm" names={props.agentNames} />
-          </span>
-        </button>
+        <div className="home-compose-row">
+          <button
+            type="button"
+            className="home-compose"
+            onClick={() => {
+              triggerHaptic('medium');
+              props.onOpenNewChat();
+            }}
+          >
+            <SparklesIcon size={18} />
+            <span className="home-compose-text">Yeni sohbet…</span>
+            <span className="home-compose-agent">
+              <ProviderAvatar providerId={props.selectedAgentId} size="sm" names={props.agentNames} />
+            </span>
+          </button>
+          <button
+            type="button"
+            className="home-team-btn"
+            aria-label="Ajan Takımı başlat"
+            onClick={() => {
+              triggerHaptic('medium');
+              props.onOpenNewTeam();
+            }}
+          >
+            <AgentTeamIcon size={18} />
+            <span>Takım</span>
+          </button>
+        </div>
       </div>
 
       <RowActionsSheet

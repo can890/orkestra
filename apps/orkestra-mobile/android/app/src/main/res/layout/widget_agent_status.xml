@@ -3,7 +3,7 @@
     android:id="@+id/widget_agent_root"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
-    android:background="#121318"
+    android:background="#0B0D12"
     android:orientation="vertical"
     android:padding="14dp">
 
@@ -12,7 +12,7 @@
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
         android:text="Sovra · Ajan Durumu"
-        android:textColor="#9A9CA6"
+        android:textColor="#868D9C"
         android:textSize="11sp" />
 
     <TextView
@@ -21,7 +21,7 @@
         android:layout_height="wrap_content"
         android:layout_marginTop="4dp"
         android:text="Tüm ajanlar boşta"
-        android:textColor="#F4F5F8"
+        android:textColor="#F3F4F7"
         android:textSize="15sp"
         android:textStyle="bold" />
 
@@ -33,6 +33,6 @@
         android:ellipsize="end"
         android:maxLines="2"
         android:text="Sovra'yı açmak için dokunun"
-        android:textColor="#B4B6C2"
+        android:textColor="#C6CBD6"
         android:textSize="12sp" />
 </LinearLayout>

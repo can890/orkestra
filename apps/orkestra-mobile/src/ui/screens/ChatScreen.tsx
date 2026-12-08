@@ -10,6 +10,15 @@ import {
   type ReactNode,
 } from 'react';
 import {
+  buildOrchestraSettings,
+  isWorkerActive,
+  mapOrchestraSession,
+  stageLabel,
+  verifierStatusLabel,
+  type OrchestraSessionView,
+  type RemoteCatalogAgent,
+} from '@/core/agent-team';
+import {
   artifactKind,
   extractArtifactsFromText,
   extractInlineMarkdownArtifacts,
@@ -23,16 +32,19 @@ import {
   type ConversationHandle,
   type PromptPlacement,
 } from '@/core/conversation-session';
+import { conversationStatus, inboxStatusLabel, isAttentionStatus } from '@/core/inbox';
 import { getCachedChatSync, saveCachedChat } from '@/core/local-cache';
 import {
   buildMobileHandoffContext,
   describeHandoffLineage,
   formatTranscriptMarkdown,
+  mapConversationLoops,
   mapSessionAgents,
   mapSessionConfig,
   mapSessionPlan,
   mapSessionUsage,
   mapTasks,
+  mapTaskStats,
   queueReasonText,
   type AccountView,
   type AgentActivityView,
@@ -41,10 +53,14 @@ import {
   type HandoffRecordView,
   type PermissionView,
   type PlanEntryView,
+  type ProjectView,
   type ProviderUsageView,
+  type RemoteSkillView,
   type SessionConfigView,
+  type SessionSummaryView,
   type SessionUsageView,
   type SubagentView,
+  type TaskStatView,
   type TaskView,
   type ToolDiffPreview,
   type TranscriptEntry,
@@ -55,15 +71,31 @@ import {
   updateOutbox,
   type ComposerDraft,
 } from '@/core/mobile-outbox';
-import { syncNativeWidgetSnapshot, triggerHaptic } from '@/core/native-bridge';
+import {
+  hasNativeSpeechRecognition,
+  onNativeDictationEvent,
+  startNativeDictation,
+  stopNativeDictation,
+  syncNativeWidgetSnapshot,
+  triggerHaptic,
+} from '@/core/native-bridge';
 import { foldMobileEntries, formatCompactElapsed } from '@/core/turn-fold';
 import {
+  AUTO_SPEAK_SETTLE_DELAY_MS,
+  formatPlaybackRate,
+  latestSpeakableAssistantText,
+  voiceSpeech,
+} from '@/core/voice-speech';
+import {
+  MAC_UPDATE_REQUIRED_NOTE,
   REMOTE_TOPICS,
   describeCallError,
+  isUnsupportedProcedureError,
   topicOf,
   unwrapResult,
   type RemoteApi,
 } from '@/core/wire-client';
+import { AgentTeamSheet, type AgentTeamDraftState } from '../AgentTeamSheet';
 import {
   extractActiveTurnStartedAt,
   extractMobilePromptSuggestionContext,
@@ -72,40 +104,52 @@ import {
   shouldShowMobileWorkingIndicator,
   stopReasonBannerText,
 } from '../chat-helpers';
+import { CheckpointsSheet } from '../CheckpointsSheet';
 import { ErrorNote, Loading, formatTokens, providerDisplayName } from '../components';
 import { ElicitationCard } from '../ElicitationCard';
 import { useLive } from '../hooks';
 import {
+  AgentTeamIcon,
   AlertCircleIcon,
   ArrowDownIcon,
   ArrowUpIcon,
   CheckIcon,
   ChevronDownIcon,
   ChevronRightIcon,
+  ChevronUpIcon,
   ClockIcon,
   CopyIcon,
+  EyeOffIcon,
   FileCodeIcon,
   GaugeIcon,
   GitBranchIcon,
   GlobeIcon,
+  HeadphonesIcon,
+  HistoryIcon,
   ListChecksIcon,
   MessageSquareIcon,
   MicIcon,
   PaperclipIcon,
+  PauseIcon,
+  PlayIcon,
   PlusIcon,
   RefreshIcon,
+  RepeatIcon,
   RotateCcwIcon,
   SearchIcon,
+  SettingsIcon,
   ShareIcon,
   ShieldAlertIcon,
   SlashIcon,
   SparklesIcon,
   SquareStopIcon,
   TerminalIcon,
+  VolumeIcon,
   WrenchIcon,
   XIcon,
 } from '../icons';
 import { Button, Chip, IconButton, Option, Row, Section, Sheet, StatusDot, TopBar } from '../kit';
+import { LoopsSheet } from '../LoopsSheet';
 import { MarkdownView } from '../MarkdownView';
 import { MediaArtifactStrip } from '../MediaPreview';
 import { MobileDiffSheet } from '../MobileDiffSheet';
@@ -122,6 +166,10 @@ import type { Route } from '../router';
 
 type ActiveModal =
   | 'options'
+  | 'switcher'
+  | 'team'
+  | 'checkpoints'
+  | 'loops'
   | 'attach'
   | 'side-chat'
   | 'subagents'
@@ -133,7 +181,44 @@ type ActiveModal =
   | 'add-tab'
   | null;
 
-const SLASH_COMMANDS: readonly { cmd: string; label: string; text: string }[] = [
+type SlashCommandItem = {
+  cmd: string;
+  label: string;
+  text: string;
+  action?: 'speak' | 'zen' | 'team' | 'loops' | 'checkpoints';
+};
+
+const SLASH_COMMANDS: readonly SlashCommandItem[] = [
+  {
+    cmd: '/takim',
+    label: 'Ajan Takımı panelini aç',
+    text: '/takim',
+    action: 'team',
+  },
+  {
+    cmd: '/dongu',
+    label: 'Otomatik döngüleri aç',
+    text: '/dongu',
+    action: 'loops',
+  },
+  {
+    cmd: '/gerisar',
+    label: 'Zaman yolculuğu (geri sarma) aç',
+    text: '/gerisar',
+    action: 'checkpoints',
+  },
+  {
+    cmd: '/dinle',
+    label: 'Son asistan özetini sesli dinle',
+    text: '/dinle',
+    action: 'speak',
+  },
+  {
+    cmd: '/zen',
+    label: 'Odak kipini aç/kapat (araçları gizle)',
+    text: '/zen',
+    action: 'zen',
+  },
   {
     cmd: '/plan',
     label: 'Önce adım adım plan çıkar',
@@ -179,11 +264,13 @@ const EMPTY_STARTERS: readonly { label: string; prompt: string }[] = [
   { label: 'Hata ayıkla', prompt: 'Son karşılaşılan hatayı inceleyip kök nedenini bulalım: ' },
 ];
 
+type SpeechRecResult = ArrayLike<{ transcript: string }> & { isFinal?: boolean };
+
 type SpeechRecInstance = {
   lang: string;
   interimResults: boolean;
   continuous: boolean;
-  onresult: ((event: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void) | null;
+  onresult: ((event: { resultIndex?: number; results: ArrayLike<SpeechRecResult> }) => void) | null;
   onerror: (() => void) | null;
   onend: (() => void) | null;
   start(): void;
@@ -368,6 +455,11 @@ export function ChatScreen(props: {
   taskName?: string;
   workspaceId?: string;
   siblingConversations: ConversationView[];
+  allConversations?: ConversationView[];
+  projects?: ProjectView[];
+  sessions?: Record<string, SessionSummaryView>;
+  catalogAgents?: RemoteCatalogAgent[];
+  remoteSkills?: RemoteSkillView[];
   agentNames: Record<string, string>;
   accounts: AccountView[];
   providerUsage: Record<string, ProviderUsageView>;
@@ -378,6 +470,7 @@ export function ChatScreen(props: {
   onRefreshHandoffs?: () => void;
   onRefreshUsage?: () => void;
   onRegisterBackHandler?: (handler: (() => boolean) | null) => void;
+  onOpenVoiceSettings?: () => void;
   /** @deprecated Çekmece kaldırıldı; yok sayılır. */
   onOpenMenu?: () => void;
   onSwitchConversation: (route: Route) => void;
@@ -434,6 +527,16 @@ export function ChatScreen(props: {
     props.workspaceId ??
     (props.taskId ? projectTasks.data?.find((t) => t.id === props.taskId)?.workspaceId : null) ??
     undefined;
+  const taskStats = useLive<Record<string, TaskStatView>>(
+    props.api,
+    props.projectId && resolvedWorkspaceId
+      ? topicOf(REMOTE_TOPICS.taskStats, { projectId: props.projectId })
+      : null,
+    mapTaskStats
+  );
+  const workspaceStat = resolvedWorkspaceId
+    ? (taskStats.data?.[resolvedWorkspaceId] ?? null)
+    : null;
 
   const providerLabel = providerDisplayName(props.providerId, props.agentNames);
 
@@ -468,6 +571,11 @@ export function ChatScreen(props: {
       taskName={props.taskName}
       workspaceId={resolvedWorkspaceId}
       siblingConversations={props.siblingConversations}
+      allConversations={props.allConversations ?? props.siblingConversations}
+      projects={props.projects ?? []}
+      sessions={props.sessions ?? {}}
+      catalogAgents={props.catalogAgents ?? []}
+      remoteSkills={props.remoteSkills ?? []}
       agentNames={props.agentNames}
       accounts={props.accounts}
       providerUsage={props.providerUsage}
@@ -479,9 +587,11 @@ export function ChatScreen(props: {
       usage={usage.data}
       plan={plan.data ?? []}
       agents={agents.data ?? []}
+      workspaceStat={workspaceStat}
       onRefreshHandoffs={props.onRefreshHandoffs}
       onRefreshUsage={props.onRefreshUsage}
       onRegisterBackHandler={props.onRegisterBackHandler}
+      onOpenVoiceSettings={props.onOpenVoiceSettings}
       onSwitchConversation={props.onSwitchConversation}
       onRetry={() => setRetryKey((k) => k + 1)}
       back={props.back}
@@ -504,6 +614,11 @@ function ChatView(props: {
   taskName?: string;
   workspaceId?: string;
   siblingConversations: ConversationView[];
+  allConversations: ConversationView[];
+  projects: ProjectView[];
+  sessions: Record<string, SessionSummaryView>;
+  catalogAgents: RemoteCatalogAgent[];
+  remoteSkills: RemoteSkillView[];
   agentNames: Record<string, string>;
   accounts: AccountView[];
   providerUsage: Record<string, ProviderUsageView>;
@@ -515,9 +630,11 @@ function ChatView(props: {
   usage: SessionUsageView | null;
   plan: PlanEntryView[];
   agents: SubagentView[];
+  workspaceStat: TaskStatView | null;
   onRefreshHandoffs?: () => void;
   onRefreshUsage?: () => void;
   onRegisterBackHandler?: (handler: (() => boolean) | null) => void;
+  onOpenVoiceSettings?: () => void;
   onSwitchConversation: (route: Route) => void;
   onRetry: () => void;
   back: () => void;
@@ -578,13 +695,24 @@ function ChatView(props: {
   const [headerScrolled, setHeaderScrolled] = useState(false);
   const [planOpen, setPlanOpen] = useState(false);
   const [activeModal, setActiveModal] = useState<ActiveModal>(null);
+  const [configInitialTab, setConfigInitialTab] = useState<'model' | 'team'>('model');
+  const [orchestraSession, setOrchestraSession] = useState<OrchestraSessionView | null>(null);
+  const [orchestraTick, setOrchestraTick] = useState(0);
+  const [activeLoopsCount, setActiveLoopsCount] = useState(0);
   const [forkOriginItemId, setForkOriginItemId] = useState<string | undefined>(undefined);
   const [handoffTargetProvider, setHandoffTargetProvider] = useState<string | undefined>(undefined);
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
+  const [matchIdx, setMatchIdx] = useState(0);
+  const [zenMode, setZenMode] = useState(false);
   const [slashMenuOpen, setSlashMenuOpen] = useState(false);
   const [slashDismissedDraft, setSlashDismissedDraft] = useState<string | null>(null);
   const [listening, setListening] = useState(false);
+  const [interimDictation, setInterimDictation] = useState('');
+  const [cancellingStripAgentIds, setCancellingStripAgentIds] = useState<Record<string, boolean>>(
+    {}
+  );
+  const [stripNow, setStripNow] = useState(() => Date.now());
   const [optimisticConfig, setOptimisticConfig] = useState<
     Partial<Record<ConfigOptionKey, string>>
   >({});
@@ -598,20 +726,52 @@ function ChatView(props: {
   }>({ signature: null, suggestion: null });
   const [consumedSignature, setConsumedSignature] = useState<string | null>(null);
 
+  const voiceState = useSyncExternalStore(
+    voiceSpeech.subscribe,
+    voiceSpeech.getState,
+    voiceSpeech.getState
+  );
+
   const scroller = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const speechRef = useRef<SpeechRecInstance | null>(null);
+  const nativeSttUnsubRef = useRef<(() => void) | null>(null);
   const stick = useRef(true);
   const pendingScrollAnchorRef = useRef<{ scrollHeight: number; scrollTop: number } | null>(null);
   const fallbackTurnStartRef = useRef<number | null>(null);
   const fetchedSignatureRef = useRef<string | null>(null);
-  const speechAvailable = useMemo(() => getSpeechRecognitionCtor() !== null, []);
+  const prevWorkingForSpeechRef = useRef(false);
+  const seededSpeechConvRef = useRef<string | null>(null);
+  const speechAvailable = useMemo(
+    () => hasNativeSpeechRecognition() || getSpeechRecognitionCtor() !== null,
+    []
+  );
+
+  const stopVoiceDictation = useCallback(() => {
+    if (nativeSttUnsubRef.current) {
+      nativeSttUnsubRef.current();
+      nativeSttUnsubRef.current = null;
+      stopNativeDictation();
+    }
+    if (speechRef.current) {
+      try {
+        speechRef.current.stop();
+      } catch {
+        // yoksay
+      }
+      speechRef.current = null;
+    }
+    setListening(false);
+    setInterimDictation('');
+  }, []);
 
   useEffect(() => {
     setActiveModal(null);
     setForkOriginItemId(undefined);
+    setHandoffTargetProvider(undefined);
     setSearchOpen(false);
     setSearchQuery('');
+    setMatchIdx(0);
     setSlashMenuOpen(false);
     setSlashDismissedDraft(null);
     setOptimisticConfig({});
@@ -620,21 +780,20 @@ function ChatView(props: {
     setDismissedStopReasonKey(null);
     setGhostState({ signature: null, suggestion: null });
     setConsumedSignature(null);
+    setCancellingStripAgentIds({});
     fetchedSignatureRef.current = null;
     pendingScrollAnchorRef.current = null;
     fallbackTurnStartRef.current = null;
-  }, [props.conversationId]);
+    prevWorkingForSpeechRef.current = false;
+    seededSpeechConvRef.current = null;
+    stopVoiceDictation();
+  }, [props.conversationId, stopVoiceDictation]);
 
   useEffect(() => {
     return () => {
-      try {
-        speechRef.current?.stop();
-      } catch {
-        // yoksay
-      }
-      speechRef.current = null;
+      stopVoiceDictation();
     };
-  }, []);
+  }, [stopVoiceDictation]);
 
   // Android geri tuşu: açık modal / arama / slash menüsü varsa önce onu kapat.
   const registerBack = props.onRegisterBackHandler;
@@ -916,51 +1075,223 @@ function ChatView(props: {
     props.conversationId,
   ]);
 
-  function toggleVoiceDictation(): void {
-    if (listening) {
-      try {
-        speechRef.current?.stop();
-      } catch {
-        // yoksay
-      }
-      setListening(false);
+  const latestSummary = useMemo(() => latestSpeakableAssistantText(view.entries), [view.entries]);
+  const latestSummaryRef = useRef(latestSummary);
+  latestSummaryRef.current = latestSummary;
+
+  const activePlayback =
+    voiceState.playback &&
+    voiceState.playback.conversationId === props.conversationId &&
+    !voiceState.playback.isPreview
+      ? voiceState.playback
+      : null;
+
+  const toggleSpeakLatest = useCallback(() => {
+    triggerHaptic('light');
+    if (activePlayback) {
+      if (activePlayback.status === 'loading') voiceSpeech.stop();
+      else voiceSpeech.togglePause();
       return;
     }
+    const summary = latestSummaryRef.current;
+    if (!summary) {
+      setToastMsg({ tone: 'ok', text: 'Bu sohbette henüz seslendirilecek bir özet yok.' });
+      return;
+    }
+    voiceSpeech.markMessageSpoken(props.conversationId, summary.id);
+    void voiceSpeech.speak(props.api, props.conversationId, summary.text, {
+      messageId: summary.id,
+    });
+  }, [activePlayback, props.api, props.conversationId]);
+
+  const toggleSpeakMessage = useCallback(
+    (messageId: string, text: string) => {
+      triggerHaptic('light');
+      if (activePlayback && activePlayback.messageId === messageId) {
+        if (activePlayback.status === 'loading') voiceSpeech.stop();
+        else voiceSpeech.togglePause();
+        return;
+      }
+      voiceSpeech.markMessageSpoken(props.conversationId, messageId);
+      void voiceSpeech.speak(props.api, props.conversationId, text, { messageId });
+    },
+    [activePlayback, props.api, props.conversationId]
+  );
+
+  // Otomatik sesli özet: ilk geçmiş yüklemesinde sessiz kalır; etkin tur bitince 350 ms sonra okur.
+  useEffect(() => {
+    if (
+      view.phase === 'ready' &&
+      !isWorking &&
+      seededSpeechConvRef.current !== props.conversationId
+    ) {
+      seededSpeechConvRef.current = props.conversationId;
+      if (latestSummaryRef.current) {
+        voiceSpeech.markMessageSpoken(props.conversationId, latestSummaryRef.current.id);
+      }
+    }
+  }, [view.phase, isWorking, props.conversationId, latestSummary?.id]);
+
+  useEffect(() => {
+    const wasWorking = prevWorkingForSpeechRef.current;
+    prevWorkingForSpeechRef.current = isWorking;
+    if (!wasWorking || isWorking) return;
+    if (!voiceState.preferences.autoSpeakReplies || session?.lastTurnErrored) return;
+
+    const timer = setTimeout(() => {
+      const summary = latestSummaryRef.current;
+      if (!summary) return;
+      if (voiceSpeech.hasSpokenMessage(props.conversationId, summary.id)) return;
+      voiceSpeech.markMessageSpoken(props.conversationId, summary.id);
+      void voiceSpeech.speak(props.api, props.conversationId, summary.text, {
+        messageId: summary.id,
+      });
+    }, AUTO_SPEAK_SETTLE_DELAY_MS);
+    return () => clearTimeout(timer);
+  }, [
+    isWorking,
+    voiceState.preferences.autoSpeakReplies,
+    session?.lastTurnErrored,
+    props.api,
+    props.conversationId,
+  ]);
+
+  function toggleVoiceDictation(): void {
+    if (listening) {
+      stopVoiceDictation();
+      return;
+    }
+
+    // 1. Öncelik: Android yerel SpeechRecognizer köprüsü
+    if (hasNativeSpeechRecognition()) {
+      nativeSttUnsubRef.current?.();
+      nativeSttUnsubRef.current = onNativeDictationEvent((event) => {
+        if (event.type === 'ready') {
+          setListening(true);
+        } else if (event.type === 'partial') {
+          setInterimDictation(event.text);
+        } else if (event.type === 'final') {
+          const spoken = event.text.trim();
+          setInterimDictation('');
+          if (spoken) {
+            setDraft((prev) => (prev.trim() ? `${prev.trim()} ${spoken}` : spoken));
+            triggerHaptic('success');
+          }
+        } else if (event.type === 'end') {
+          stopVoiceDictation();
+        } else if (event.type === 'error') {
+          stopVoiceDictation();
+          if (event.message) {
+            setToastMsg({ tone: 'err', text: event.message });
+          }
+        }
+      });
+      if (startNativeDictation('tr-TR')) {
+        setListening(true);
+        setInterimDictation('');
+        triggerHaptic('light');
+        return;
+      }
+      nativeSttUnsubRef.current();
+      nativeSttUnsubRef.current = null;
+    }
+
+    // 2. Öncelik: Web SpeechRecognition
     const Ctor = getSpeechRecognitionCtor();
     if (!Ctor) return;
     try {
       const rec = new Ctor();
       rec.lang = 'tr-TR';
-      rec.interimResults = false;
+      rec.interimResults = true;
       rec.continuous = false;
       rec.onresult = (event) => {
-        const parts: string[] = [];
-        for (let i = 0; i < event.results.length; i += 1) {
-          const t = event.results[i]?.[0]?.transcript;
-          if (t) parts.push(t.trim());
+        const finals: string[] = [];
+        const interims: string[] = [];
+        const start = event.resultIndex ?? 0;
+        for (let i = start; i < event.results.length; i += 1) {
+          const res = event.results[i];
+          const t = res?.[0]?.transcript?.trim();
+          if (!t) continue;
+          if (res?.isFinal === false) interims.push(t);
+          else finals.push(t);
         }
-        const spoken = parts.join(' ').trim();
+        setInterimDictation(interims.join(' '));
+        const spoken = finals.join(' ').trim();
         if (spoken) {
           setDraft((prev) => (prev.trim() ? `${prev.trim()} ${spoken}` : spoken));
           triggerHaptic('success');
         }
       };
-      rec.onerror = () => setListening(false);
-      rec.onend = () => setListening(false);
+      rec.onerror = () => stopVoiceDictation();
+      rec.onend = () => stopVoiceDictation();
       speechRef.current = rec;
       setListening(true);
+      setInterimDictation('');
       triggerHaptic('light');
       rec.start();
     } catch {
-      setListening(false);
+      stopVoiceDictation();
     }
   }
 
-  function applySlashCommand(text: string): void {
+  function applySlashCommand(item: SlashCommandItem): void {
     triggerHaptic('light');
-    setDraft(text);
     setSlashMenuOpen(false);
+    setSlashDismissedDraft(null);
+    if (item.action === 'speak') {
+      setDraft('');
+      toggleSpeakLatest();
+      return;
+    }
+    if (item.action === 'zen') {
+      setDraft('');
+      setZenMode((prev) => !prev);
+      return;
+    }
+    if (item.action === 'team') {
+      setDraft('');
+      if (orchestraSession) {
+        setActiveModal('team');
+      } else {
+        setConfigInitialTab('team');
+        setActiveModal('config');
+      }
+      return;
+    }
+    if (item.action === 'loops') {
+      setDraft('');
+      setActiveModal('loops');
+      return;
+    }
+    if (item.action === 'checkpoints') {
+      setDraft('');
+      setActiveModal('checkpoints');
+      return;
+    }
+    setDraft(item.text);
     requestAnimationFrame(() => textareaRef.current?.focus());
+  }
+
+  async function stopStripAgent(agent: SubagentView): Promise<void> {
+    if (!UUID_RE.test(agent.agentId) || cancellingStripAgentIds[agent.agentId]) return;
+    triggerHaptic('warning');
+    setCancellingStripAgentIds((prev) => ({ ...prev, [agent.agentId]: true }));
+    try {
+      unwrapResult(
+        await props.api.call('conversations.acp.cancelSubagent', {
+          conversationId: props.conversationId,
+          runId: agent.agentId,
+        })
+      );
+    } catch (cause) {
+      setToastMsg({ tone: 'err', text: describeCallError(cause) });
+    } finally {
+      setCancellingStripAgentIds((prev) => {
+        const next = { ...prev };
+        delete next[agent.agentId];
+        return next;
+      });
+    }
   }
 
   async function shareTranscriptMarkdown(): Promise<void> {
@@ -983,6 +1314,13 @@ function ChatView(props: {
     () => props.agents.filter((a) => a.status === 'running'),
     [props.agents]
   );
+
+  useEffect(() => {
+    if (runningSubagents.length === 0) return;
+    setStripNow(Date.now());
+    const timer = setInterval(() => setStripNow(Date.now()), 1_000);
+    return () => clearInterval(timer);
+  }, [runningSubagents.length]);
 
   const [expandedFoldIds, setExpandedFoldIds] = useState<Set<string>>(() => new Set());
   useEffect(() => {
@@ -1132,6 +1470,51 @@ function ChatView(props: {
 
   async function send(): Promise<void> {
     if (isClosed) return;
+    // Gönderim anında aktif sesli dikteyi otomatik durdur (Mac v1.2.138 paritesi).
+    if (listening) {
+      stopVoiceDictation();
+    }
+    const trimmed = draft.trim().toLowerCase();
+    if (trimmed === '/dinle' && composer.attachments.length === 0) {
+      setSlashMenuOpen(false);
+      setSlashDismissedDraft(null);
+      setDraft('');
+      toggleSpeakLatest();
+      return;
+    }
+    if (trimmed === '/zen' && composer.attachments.length === 0) {
+      setSlashMenuOpen(false);
+      setSlashDismissedDraft(null);
+      setDraft('');
+      setZenMode((prev) => !prev);
+      return;
+    }
+    if (trimmed === '/takim' && composer.attachments.length === 0) {
+      setSlashMenuOpen(false);
+      setSlashDismissedDraft(null);
+      setDraft('');
+      if (orchestraSession) {
+        setActiveModal('team');
+      } else {
+        setConfigInitialTab('team');
+        setActiveModal('config');
+      }
+      return;
+    }
+    if (trimmed === '/dongu' && composer.attachments.length === 0) {
+      setSlashMenuOpen(false);
+      setSlashDismissedDraft(null);
+      setDraft('');
+      setActiveModal('loops');
+      return;
+    }
+    if (trimmed === '/gerisar' && composer.attachments.length === 0) {
+      setSlashMenuOpen(false);
+      setSlashDismissedDraft(null);
+      setDraft('');
+      setActiveModal('checkpoints');
+      return;
+    }
     // Ajan çalışırken mesaj ya çalışan tura girer (yönlendirebilen ajan) ya da sıraya; tur asla
     // durdurulmaz ve onay sorulmaz.
     const placement: PromptPlacement = workingPlacement(session);
@@ -1288,23 +1671,63 @@ function ChatView(props: {
         (c) => c.id === props.handoffRecord?.sourceConversationId && c.chatCapable
       )
     : undefined;
-  const cleanSearch = searchQuery.trim().toLowerCase();
+  const cleanSearch = searchQuery.trim().toLocaleLowerCase('tr');
   const visibleEntries = useMemo(() => {
-    if (!cleanSearch) return view.entries;
-    return view.entries.filter((entry) => {
-      if (entry.kind === 'message') return entry.text.toLowerCase().includes(cleanSearch);
-      if (entry.kind === 'thinking') return entry.text.toLowerCase().includes(cleanSearch);
-      if (entry.kind === 'plan') return entry.text.toLowerCase().includes(cleanSearch);
-      if (entry.kind === 'tool') {
-        return (
-          entry.title.toLowerCase().includes(cleanSearch) ||
-          (entry.detail?.toLowerCase().includes(cleanSearch) ?? false) ||
-          (entry.output?.toLowerCase().includes(cleanSearch) ?? false)
-        );
+    if (!zenMode) return view.entries;
+    return view.entries.filter((entry) => entry.kind === 'message' || entry.kind === 'notice');
+  }, [view.entries, zenMode]);
+
+  const searchMatchIds = useMemo(() => {
+    if (!cleanSearch) return [];
+    const ids: string[] = [];
+    for (const entry of visibleEntries) {
+      let matched = false;
+      if (entry.kind === 'message') {
+        matched = entry.text.toLocaleLowerCase('tr').includes(cleanSearch);
+      } else if (entry.kind === 'thinking') {
+        matched = entry.text.toLocaleLowerCase('tr').includes(cleanSearch);
+      } else if (entry.kind === 'plan') {
+        matched = entry.text.toLocaleLowerCase('tr').includes(cleanSearch);
+      } else if (entry.kind === 'tool') {
+        matched =
+          entry.title.toLocaleLowerCase('tr').includes(cleanSearch) ||
+          (entry.detail?.toLocaleLowerCase('tr').includes(cleanSearch) ?? false) ||
+          (entry.output?.toLocaleLowerCase('tr').includes(cleanSearch) ?? false);
+      } else {
+        matched = entry.text.toLocaleLowerCase('tr').includes(cleanSearch);
       }
-      return entry.text.toLowerCase().includes(cleanSearch);
-    });
-  }, [view.entries, cleanSearch]);
+      if (matched) ids.push(entry.id);
+    }
+    return ids;
+  }, [visibleEntries, cleanSearch]);
+
+  const searchMatchSet = useMemo(() => new Set(searchMatchIds), [searchMatchIds]);
+  const safeMatchIdx =
+    searchMatchIds.length > 0 ? Math.min(matchIdx, searchMatchIds.length - 1) : 0;
+  const activeMatchId = searchMatchIds[safeMatchIdx] ?? null;
+
+  useEffect(() => {
+    if (!activeMatchId || !scroller.current) return;
+    const escaped = activeMatchId.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+    const node = scroller.current.querySelector<HTMLElement>(`[data-entry-id="${escaped}"]`);
+    if (node) {
+      stick.current = false;
+      node.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }
+  }, [activeMatchId]);
+
+  const jumpSearchMatch = useCallback(
+    (delta: number) => {
+      if (searchMatchIds.length === 0) return;
+      triggerHaptic('light');
+      setMatchIdx((prev) => {
+        const len = searchMatchIds.length;
+        const base = Math.min(prev, len - 1);
+        return (base + delta + len) % len;
+      });
+    },
+    [searchMatchIds.length]
+  );
 
   const foldedRows = useMemo(() => {
     const folded = foldMobileEntries(visibleEntries, {
@@ -1336,8 +1759,168 @@ function ChatView(props: {
     ? `${session?.historyRevision ?? 0}:${view.entries.length}:${session?.lastStopReason}`
     : null;
 
+  // Aktif Ajan Takımı (Orkestra) oturumunu sorgula ve çalışırken/panel açıkken 4 sn'de bir yenile.
+  const orchestraSupportedRef = useRef(true);
+  useEffect(() => {
+    orchestraSupportedRef.current = true;
+    setOrchestraSession(null);
+  }, [props.conversationId]);
+
+  useEffect(() => {
+    if (!orchestraSupportedRef.current) return;
+    let active = true;
+    const fetchOrchestra = () => {
+      void props.api
+        .call('conversations.orchestra.get', { conversationId: props.conversationId })
+        .then((raw) => {
+          if (!active) return;
+          setOrchestraSession(mapOrchestraSession(unwrapResult(raw)));
+        })
+        .catch((cause) => {
+          if (isUnsupportedProcedureError(cause)) {
+            orchestraSupportedRef.current = false;
+          }
+        });
+    };
+    fetchOrchestra();
+    if (!isWorking && activeModal !== 'team') {
+      return () => {
+        active = false;
+      };
+    }
+    const timer = setInterval(fetchOrchestra, 4_000);
+    return () => {
+      active = false;
+      clearInterval(timer);
+    };
+  }, [props.api, props.conversationId, isWorking, activeModal, orchestraTick]);
+
+  // Açılışta bu sohbetteki aktif döngü sayısını sessizce al.
+  useEffect(() => {
+    let active = true;
+    setActiveLoopsCount(0);
+    void props.api
+      .call('conversations.loops.list', { conversationId: props.conversationId })
+      .then((raw) => {
+        if (!active) return;
+        const list = mapConversationLoops(unwrapResult(raw));
+        setActiveLoopsCount(list.filter((l) => l.status === 'active').length);
+      })
+      .catch(() => {
+        // Eski Mac'te sessizce yoksay.
+      });
+    return () => {
+      active = false;
+    };
+  }, [props.api, props.conversationId]);
+
+  const activateTeamInPlace = useCallback(
+    async (draftCfg: AgentTeamDraftState): Promise<boolean> => {
+      if (!props.projectId || !props.taskId) return false;
+      try {
+        const settings = buildOrchestraSettings(draftCfg.blueprint, props.catalogAgents, {
+          maxParallel: draftCfg.maxParallel,
+          isolateWorktrees: draftCfg.isolateWorktrees,
+          autoApproveWorkers: draftCfg.autoApproveWorkers,
+        });
+        unwrapResult(
+          await props.api.call('conversations.orchestra.register', {
+            conversationId: props.conversationId,
+            projectId: props.projectId,
+            taskId: props.taskId,
+            settings,
+          })
+        );
+        setOrchestraTick((v) => v + 1);
+        setToastMsg({ tone: 'ok', text: `${draftCfg.blueprint.presetName} etkinleştirildi.` });
+        return true;
+      } catch (cause) {
+        setToastMsg({
+          tone: 'err',
+          text: isUnsupportedProcedureError(cause)
+            ? MAC_UPDATE_REQUIRED_NOTE
+            : describeCallError(cause),
+        });
+        return false;
+      }
+    },
+    [props.api, props.conversationId, props.projectId, props.taskId, props.catalogAgents]
+  );
+
+  const openNewTabWithTeam = useCallback(
+    async (draftCfg: AgentTeamDraftState): Promise<boolean> => {
+      if (!props.projectId || !props.taskId) return false;
+      const newId = newUuid();
+      const leadProvider = draftCfg.blueprint.lead.providerId;
+      const title = `${draftCfg.blueprint.presetName}`;
+      try {
+        unwrapResult(
+          await props.api.call('conversations.createConversation', {
+            id: newId,
+            projectId: props.projectId,
+            taskId: props.taskId,
+            provider: leadProvider,
+            title,
+            type: 'acp',
+          })
+        );
+        const settings = buildOrchestraSettings(draftCfg.blueprint, props.catalogAgents, {
+          maxParallel: draftCfg.maxParallel,
+          isolateWorktrees: draftCfg.isolateWorktrees,
+          autoApproveWorkers: draftCfg.autoApproveWorkers,
+        });
+        unwrapResult(
+          await props.api.call('conversations.orchestra.register', {
+            conversationId: newId,
+            projectId: props.projectId,
+            taskId: props.taskId,
+            settings,
+          })
+        );
+        props.onRefreshHandoffs?.();
+        props.onSwitchConversation({
+          name: 'chat',
+          conversationId: newId,
+          title,
+          providerId: leadProvider,
+          projectId: props.projectId,
+          projectName: props.projectName,
+          taskId: props.taskId,
+          taskName: props.taskName,
+          workspaceId: props.workspaceId,
+        });
+        return true;
+      } catch (cause) {
+        setToastMsg({
+          tone: 'err',
+          text: isUnsupportedProcedureError(cause)
+            ? MAC_UPDATE_REQUIRED_NOTE
+            : describeCallError(cause),
+        });
+        return false;
+      }
+    },
+    [props]
+  );
+
+  function cyclePermissionMode(): void {
+    const opts = props.config?.modeOptions ?? [];
+    if (opts.length <= 1) {
+      setConfigInitialTab('model');
+      setActiveModal('config');
+      return;
+    }
+    const currentId = optimisticConfig.mode ?? props.config?.currentModeId ?? opts[0]?.id;
+    const idx = opts.findIndex((o) => o.id === currentId);
+    const next = opts[(idx + 1) % opts.length];
+    if (next) {
+      triggerHaptic('light');
+      void handleOptionChange('mode', next.id);
+    }
+  }
+
   const allSlashCommands = useMemo(() => {
-    const providerCmds = (props.config?.availableCommands ?? []).map((cmd) => {
+    const providerCmds: SlashCommandItem[] = (props.config?.availableCommands ?? []).map((cmd) => {
       const normalized = cmd.name.startsWith('/') ? cmd.name : `/${cmd.name}`;
       return {
         cmd: normalized,
@@ -1345,16 +1928,24 @@ function ChatView(props: {
         text: `${normalized} `,
       };
     });
+    const skillCmds: SlashCommandItem[] = props.remoteSkills.map((skill) => {
+      const normalized = skill.name.startsWith('/') ? skill.name : `/${skill.name}`;
+      return {
+        cmd: normalized,
+        label: skill.description || (skill.group ? `Beceri · ${skill.group}` : 'Mac becerisi'),
+        text: `${normalized} `,
+      };
+    });
     const seen = new Set<string>();
-    const merged: Array<{ cmd: string; label: string; text: string }> = [];
-    for (const item of [...providerCmds, ...SLASH_COMMANDS]) {
+    const merged: SlashCommandItem[] = [];
+    for (const item of [...SLASH_COMMANDS, ...providerCmds, ...skillCmds]) {
       const key = item.cmd.toLowerCase();
       if (seen.has(key)) continue;
       seen.add(key);
       merged.push(item);
     }
     return merged;
-  }, [props.config?.availableCommands]);
+  }, [props.config?.availableCommands, props.remoteSkills]);
 
   const matchingSlashCommands = useMemo(() => {
     const trimmed = draft.trim().toLowerCase();
@@ -1438,19 +2029,121 @@ function ChatView(props: {
     </>
   );
 
+  const diffBadgeText = useMemo(() => {
+    const stat = props.workspaceStat;
+    if (!stat) return null;
+    if (stat.files > 0) return String(stat.files);
+    if (stat.additions > 0 || stat.deletions > 0) return `+${stat.additions}`;
+    return null;
+  }, [props.workspaceStat]);
+
+  const diffStatSummary = useMemo(() => {
+    const stat = props.workspaceStat;
+    if (!stat) return 'Değişen dosyalar ve diff';
+    const parts: string[] = [];
+    if (stat.files > 0) parts.push(`${stat.files} dosya`);
+    if (stat.additions > 0 || stat.deletions > 0) {
+      parts.push(`+${stat.additions} -${stat.deletions}`);
+    }
+    return parts.join(' · ') || 'Değişen dosyalar ve diff';
+  }, [props.workspaceStat]);
+
+  const speakerLabel = activePlayback
+    ? activePlayback.status === 'loading'
+      ? 'Ses hazırlanıyor (iptal et)'
+      : activePlayback.status === 'paused'
+        ? 'Sesli okumaya devam et'
+        : 'Sesli okumayı duraklat'
+    : 'Son asistan özetini sesli dinle';
+
+  const switcherChats = useMemo(() => {
+    const projectMap = new Map(props.projects.map((p) => [p.id, p]));
+    const others = props.allConversations.filter(
+      (c) => c.chatCapable && c.id !== props.conversationId
+    );
+    const live: { conv: ConversationView; status: ReturnType<typeof conversationStatus>; projectName?: string }[] = [];
+    const recent: { conv: ConversationView; status: ReturnType<typeof conversationStatus>; projectName?: string }[] = [];
+    for (const conv of others) {
+      const st = conversationStatus(conv, props.sessions[conv.id]);
+      const entry = { conv, status: st, projectName: projectMap.get(conv.projectId)?.name };
+      if (isAttentionStatus(st) || st === 'working') {
+        live.push(entry);
+      } else {
+        recent.push(entry);
+      }
+    }
+    return { live, recent: recent.slice(0, 8) };
+  }, [props.allConversations, props.projects, props.sessions, props.conversationId]);
+
+  const activeTeamWorkerCount = useMemo(
+    () => (orchestraSession ? orchestraSession.workers.filter((w) => isWorkerActive(w.status)).length : 0),
+    [orchestraSession]
+  );
+
+  function switchToAnyConversation(conv: ConversationView): void {
+    triggerHaptic('light');
+    setActiveModal(null);
+    const project = props.projects.find((p) => p.id === conv.projectId);
+    props.onSwitchConversation({
+      name: 'chat',
+      conversationId: conv.id,
+      title: conv.title,
+      providerId: conv.providerId,
+      projectId: conv.projectId,
+      projectName: project?.name,
+      taskId: conv.taskId,
+      taskName: conv.taskName ?? conv.title,
+      workspaceId: project?.repositoryWorkspaceId ?? undefined,
+    });
+  }
+
   return (
     <main className="sv-screen cv-screen">
       <TopBar
-        title={props.title}
+        title={
+          <span className="cv-title-btn-inner">
+            <span>{props.title}</span>
+            <ChevronDownIcon size={15} className="cv-title-chev" />
+          </span>
+        }
         subtitle={headerSubtitle}
         onBack={props.back}
-        onTitleClick={() => setActiveModal('options')}
+        onTitleClick={() => setActiveModal('switcher')}
+        titleLabel="Hızlı sohbet geçişini aç"
         scrolled={headerScrolled}
         trailing={
           <>
+            <IconButton
+              label={speakerLabel}
+              active={Boolean(activePlayback)}
+              disabled={!activePlayback && !latestSummary}
+              onClick={toggleSpeakLatest}
+            >
+              {activePlayback?.status === 'loading' ? (
+                <span className="spinner xs" aria-hidden="true" />
+              ) : activePlayback?.status === 'playing' ? (
+                <PauseIcon size={19} />
+              ) : activePlayback?.status === 'paused' ? (
+                <PlayIcon size={19} />
+              ) : (
+                <VolumeIcon size={20} />
+              )}
+            </IconButton>
             {props.workspaceId ? (
-              <IconButton label="Değişiklikleri incele" onClick={() => setActiveModal('diff')}>
+              <IconButton
+                label={
+                  props.workspaceStat
+                    ? `Değişiklikleri incele (${diffStatSummary})`
+                    : 'Değişiklikleri incele'
+                }
+                onClick={() => setActiveModal('diff')}
+              >
                 <FileCodeIcon size={21} />
+                {diffBadgeText ? (
+                  <span className="cv-diff-badge" aria-hidden="true">
+                    {diffBadgeText}
+                  </span>
+                ) : null}
               </IconButton>
             ) : null}
             <IconButton
@@ -1474,21 +2167,171 @@ function ChatView(props: {
               autoFocus
               placeholder="Bu sohbette ara…"
               aria-label="Bu sohbette ara"
-              onChange={(e) => setSearchQuery(e.target.value)}
+              onChange={(e) => {
+                setSearchQuery(e.target.value);
+                setMatchIdx(0);
+              }}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  jumpSearchMatch(e.shiftKey ? -1 : 1);
+                }
+              }}
             />
             {cleanSearch ? (
-              <span className="cv-search-count">{visibleEntries.length} sonuç</span>
+              <div className="cv-search-nav">
+                <span className="cv-search-count">
+                  {searchMatchIds.length > 0
+                    ? `${safeMatchIdx + 1}/${searchMatchIds.length}`
+                    : '0/0'}
+                </span>
+                <button
+                  type="button"
+                  className="cv-search-btn"
+                  disabled={searchMatchIds.length === 0}
+                  aria-label="Önceki eşleşme"
+                  onClick={() => jumpSearchMatch(-1)}
+                >
+                  <ChevronUpIcon size={16} />
+                </button>
+                <button
+                  type="button"
+                  className="cv-search-btn"
+                  disabled={searchMatchIds.length === 0}
+                  aria-label="Sonraki eşleşme"
+                  onClick={() => jumpSearchMatch(1)}
+                >
+                  <ChevronDownIcon size={16} />
+                </button>
+              </div>
             ) : null}
             <IconButton
               label="Aramayı kapat"
               onClick={() => {
                 setSearchOpen(false);
                 setSearchQuery('');
+                setMatchIdx(0);
               }}
             >
               <XIcon size={18} />
             </IconButton>
           </div>
+        </div>
+      ) : null}
+
+      {orchestraSession ? (
+        <button
+          type="button"
+          className="team-bar"
+          onClick={() => {
+            triggerHaptic('light');
+            setActiveModal('team');
+          }}
+        >
+          <span className="team-bar-icon">
+            <AgentTeamIcon size={16} />
+          </span>
+          <span className="team-bar-main">
+            <strong>{orchestraSession.blueprint?.presetName || 'Ajan Takımı'}</strong>
+            <span>
+              {stageLabel(orchestraSession.teamState?.stage ?? 'planning')} ·{' '}
+              {activeTeamWorkerCount > 0
+                ? `${activeTeamWorkerCount} aktif işçi`
+                : `${orchestraSession.workers.length} işçi`}
+            </span>
+          </span>
+          {orchestraSession.teamState && orchestraSession.teamState.verifierStatus !== 'standby' ? (
+            <span className={`team-bar-badge is-${orchestraSession.teamState.verifierStatus}`}>
+              {verifierStatusLabel(orchestraSession.teamState.verifierStatus)}
+            </span>
+          ) : (
+            <ChevronRightIcon size={16} />
+          )}
+        </button>
+      ) : null}
+
+      {runningSubagents.length > 0 ? (
+        <div className="cv-agents-strip" role="region" aria-label="Çalışan alt ajanlar">
+          {runningSubagents.map((agent) => {
+            const latestAct = agent.activities[agent.activities.length - 1];
+            const actText = latestAct?.title?.trim() || agent.role || 'Çalışıyor…';
+            const canStop = UUID_RE.test(agent.agentId);
+            const stopping = Boolean(cancellingStripAgentIds[agent.agentId]);
+            return (
+              <div
+                key={agent.toolCallId || agent.agentId}
+                className="cv-agent-chip is-running"
+              >
+                <button
+                  type="button"
+                  style={{
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: 6,
+                    minWidth: 0,
+                    padding: 0,
+                    border: 0,
+                    background: 'transparent',
+                    color: 'inherit',
+                    font: 'inherit',
+                  }}
+                  onClick={() => {
+                    triggerHaptic('light');
+                    setActiveModal('subagents');
+                  }}
+                >
+                  <span className="spinner xs" aria-hidden="true" />
+                  <span style={{ flex: 'none' }}>{agent.name}</span>
+                  <span
+                    style={{
+                      opacity: 0.72,
+                      fontWeight: 500,
+                      overflow: 'hidden',
+                      textOverflow: 'ellipsis',
+                    }}
+                  >
+                    {actText}
+                  </span>
+                  <span style={{ flex: 'none', opacity: 0.65, fontVariantNumeric: 'tabular-nums' }}>
+                    {formatElapsed(agent.startedAt, agent.completedAt, stripNow)}
+                  </span>
+                </button>
+                {canStop ? (
+                  <button
+                    type="button"
+                    className="cv-agent-stop"
+                    disabled={stopping}
+                    aria-label={`${agent.name} ajanını durdur`}
+                    title="Alt ajanı durdur"
+                    onClick={() => void stopStripAgent(agent)}
+                  >
+                    {stopping ? (
+                      <span className="spinner xs" aria-hidden="true" />
+                    ) : (
+                      <SquareStopIcon size={12} />
+                    )}
+                  </button>
+                ) : null}
+              </div>
+            );
+          })}
+        </div>
+      ) : null}
+
+      {zenMode ? (
+        <div className="cv-zen-banner" role="status">
+          <EyeOffIcon size={14} />
+          <span>Odak kipi açık · Araçlar ve düşünceler gizli</span>
+          <button
+            type="button"
+            className="cv-link-btn"
+            onClick={() => {
+              triggerHaptic('light');
+              setZenMode(false);
+            }}
+          >
+            Kapat
+          </button>
         </div>
       ) : null}
 
@@ -1626,7 +2469,7 @@ function ChatView(props: {
             </Button>
           ) : null}
 
-          {cleanSearch && visibleEntries.length === 0 ? (
+          {cleanSearch && searchMatchIds.length === 0 ? (
             <p className="cv-notice is-info">"{searchQuery.trim()}" için eşleşen mesaj yok.</p>
           ) : null}
 
@@ -1653,25 +2496,40 @@ function ChatView(props: {
                 <span className="cv-fold-line" aria-hidden="true" />
               </button>
             ) : (
-              <Entry
+              <div
                 key={row.entry.id}
-                api={props.api}
-                conversationId={props.conversationId}
-                entry={row.entry}
-                onReusePrompt={(text) => {
-                  triggerHaptic('light');
-                  setDraft(text);
-                  requestAnimationFrame(() => textareaRef.current?.focus());
-                }}
-                onForkFromHere={
-                  props.projectId && props.taskId
-                    ? (itemId) => {
-                        triggerHaptic('light');
-                        openHandoff(itemId);
-                      }
+                data-entry-id={row.entry.id}
+                className={
+                  searchMatchSet.has(row.entry.id)
+                    ? `cv-match-highlight${activeMatchId === row.entry.id ? ' is-current' : ''}`
                     : undefined
                 }
-              />
+              >
+                <Entry
+                  api={props.api}
+                  conversationId={props.conversationId}
+                  entry={row.entry}
+                  speakingState={
+                    activePlayback && activePlayback.messageId === row.entry.id
+                      ? activePlayback.status
+                      : null
+                  }
+                  onSpeakMessage={toggleSpeakMessage}
+                  onReusePrompt={(text) => {
+                    triggerHaptic('light');
+                    setDraft(text);
+                    requestAnimationFrame(() => textareaRef.current?.focus());
+                  }}
+                  onForkFromHere={
+                    props.projectId && props.taskId
+                      ? (itemId) => {
+                          triggerHaptic('light');
+                          openHandoff(itemId);
+                        }
+                      : undefined
+                  }
+                />
+              </div>
             )
           )}
 
@@ -1940,12 +2798,170 @@ function ChatView(props: {
                 role="option"
                 aria-selected={false}
                 className="cv-slash-item"
-                onClick={() => applySlashCommand(item.text)}
+                onClick={() => applySlashCommand(item)}
               >
                 <span className="cv-slash-cmd">{item.cmd}</span>
                 <span className="cv-slash-label">{item.label}</span>
               </button>
             ))}
+          </div>
+        ) : null}
+
+        {activePlayback ? (
+          <div className="cv-voice-bar" role="region" aria-label="Sesli özet oynatılıyor">
+            <span
+              className={`cv-voice-wave${activePlayback.status === 'playing' ? ' is-playing' : ''}`}
+              aria-hidden="true"
+            >
+              <span />
+              <span />
+              <span />
+            </span>
+            <div className="cv-voice-meta">
+              <span className="cv-voice-title">
+                {activePlayback.status === 'loading'
+                  ? 'Ses hazırlanıyor…'
+                  : activePlayback.engine === 'device-fallback'
+                    ? activePlayback.voiceLabel
+                    : `${activePlayback.voiceLabel} · ${activePlayback.emotionLabel}`}
+              </span>
+              <span className="cv-voice-sub">
+                {activePlayback.totalChunks > 1
+                  ? `${activePlayback.chunkIndex + 1}/${activePlayback.totalChunks}`
+                  : activePlayback.status === 'paused'
+                    ? 'Duraklatıldı'
+                    : activePlayback.engine === 'mac-pocket'
+                      ? 'Pocket TTS'
+                      : activePlayback.engine === 'mac-cloud'
+                        ? 'Bulut Sesi'
+                        : 'Cihaz Sesi'}
+              </span>
+            </div>
+            <button
+              type="button"
+              className="cv-voice-rate"
+              aria-label={`Okuma hızı ${formatPlaybackRate(activePlayback.playbackRate)}, değiştirmek için dokun`}
+              onClick={() => {
+                triggerHaptic('light');
+                voiceSpeech.cyclePlaybackRate(props.api);
+              }}
+            >
+              {formatPlaybackRate(activePlayback.playbackRate)}
+            </button>
+            <div className="cv-voice-actions">
+              <IconButton
+                label={activePlayback.status === 'playing' ? 'Duraklat' : 'Devam et'}
+                disabled={activePlayback.status === 'loading'}
+                onClick={() => voiceSpeech.togglePause()}
+              >
+                {activePlayback.status === 'loading' ? (
+                  <span className="spinner xs" aria-hidden="true" />
+                ) : activePlayback.status === 'playing' ? (
+                  <PauseIcon size={16} />
+                ) : (
+                  <PlayIcon size={16} />
+                )}
+              </IconButton>
+              <IconButton label="Okumayı durdur" onClick={() => voiceSpeech.stop()}>
+                <SquareStopIcon size={15} />
+              </IconButton>
+              {props.onOpenVoiceSettings ? (
+                <IconButton
+                  label="Ses ayarları"
+                  onClick={() => props.onOpenVoiceSettings?.()}
+                >
+                  <SettingsIcon size={16} />
+                </IconButton>
+              ) : null}
+            </div>
+          </div>
+        ) : null}
+
+        {listening ? (
+          <div className="cv-dictation-bar" role="status" aria-live="polite">
+            <span className="cv-dictation-dot" aria-hidden="true" />
+            <span className="cv-dictation-text">
+              {interimDictation || 'Dinleniyor… konuşmaya başla'}
+            </span>
+            <IconButton label="Dikteyi durdur" onClick={stopVoiceDictation}>
+              <XIcon size={16} />
+            </IconButton>
+          </div>
+        ) : null}
+
+        {!isClosed ? (
+          <div className="cv-quick-strip" role="toolbar" aria-label="Hızlı oturum araçları">
+            <button
+              type="button"
+              className="cv-quick-pill"
+              onClick={() => {
+                triggerHaptic('light');
+                setConfigInitialTab('model');
+                setActiveModal('config');
+              }}
+            >
+              <span>{modelChipText}</span>
+            </button>
+            <button
+              type="button"
+              className={`cv-quick-pill is-team${orchestraSession ? ' is-active' : ''}`}
+              onClick={() => {
+                triggerHaptic('light');
+                if (orchestraSession) {
+                  setActiveModal('team');
+                } else {
+                  setConfigInitialTab('team');
+                  setActiveModal('config');
+                }
+              }}
+            >
+              <AgentTeamIcon size={14} />
+              <span>
+                {orchestraSession
+                  ? `Takım · ${stageLabel(orchestraSession.teamState?.stage ?? 'planning')} · ${orchestraSession.workers.length} işçi`
+                  : 'Ajan Takımı'}
+              </span>
+            </button>
+            <button
+              type="button"
+              className="cv-quick-pill"
+              onClick={cyclePermissionMode}
+            >
+              <span>{effectivePermissionModeLabel || 'İzin Modu'}</span>
+            </button>
+            <button
+              type="button"
+              className="cv-quick-pill"
+              onClick={() => {
+                triggerHaptic('light');
+                setActiveModal('checkpoints');
+              }}
+            >
+              <HistoryIcon size={14} />
+              <span>Geri Sar</span>
+            </button>
+            <button
+              type="button"
+              className={`cv-quick-pill${activeLoopsCount > 0 ? ' is-active' : ''}`}
+              onClick={() => {
+                triggerHaptic('light');
+                setActiveModal('loops');
+              }}
+            >
+              <RepeatIcon size={14} />
+              <span>{activeLoopsCount > 0 ? `Döngü (${activeLoopsCount})` : 'Döngü'}</span>
+            </button>
+            <button
+              type="button"
+              className={`cv-quick-pill${zenMode ? ' is-active' : ''}`}
+              onClick={() => {
+                triggerHaptic('light');
+                setZenMode((prev) => !prev);
+              }}
+            >
+              <EyeOffIcon size={14} />
+              <span>Odak</span>
+            </button>
           </div>
         ) : null}
 
@@ -2064,6 +3080,7 @@ function ChatView(props: {
               disabled={isClosed}
               onClick={() => {
                 triggerHaptic('light');
+                setConfigInitialTab('model');
                 setActiveModal('config');
               }}
             >
@@ -2086,6 +3103,24 @@ function ChatView(props: {
               </span>
             ) : null}
             <span className="cv-bar-spacer" />
+            {latestSummary || activePlayback ? (
+              <IconButton
+                label={speakerLabel}
+                className="cv-bar-btn"
+                active={Boolean(activePlayback)}
+                onClick={toggleSpeakLatest}
+              >
+                {activePlayback?.status === 'loading' ? (
+                  <span className="spinner xs" aria-hidden="true" />
+                ) : activePlayback?.status === 'playing' ? (
+                  <PauseIcon size={18} />
+                ) : activePlayback?.status === 'paused' ? (
+                  <PlayIcon size={18} />
+                ) : (
+                  <VolumeIcon size={19} />
+                )}
+              </IconButton>
+            ) : null}
             {speechAvailable ? (
               <IconButton
                 label={listening ? 'Sesle yazmayı durdur' : 'Sesle yaz'}
@@ -2209,7 +3244,32 @@ function ChatView(props: {
                 title="Model ve efor"
                 subtitle={configSummary || props.providerLabel}
                 chevron
-                onClick={() => setActiveModal('config')}
+                onClick={() => {
+                  setConfigInitialTab('model');
+                  setActiveModal('config');
+                }}
+              />
+              <Row
+                leading={
+                  <span className="cv-row-icon">
+                    <AgentTeamIcon size={19} />
+                  </span>
+                }
+                title="Ajan Takımı"
+                subtitle={
+                  orchestraSession
+                    ? `${orchestraSession.blueprint?.presetName || 'Aktif takım'} · ${stageLabel(orchestraSession.teamState?.stage ?? 'planning')}`
+                    : 'Şef, paralel işçiler ve doğrulayıcı ile çalıştır'
+                }
+                chevron
+                onClick={() => {
+                  if (orchestraSession) {
+                    setActiveModal('team');
+                  } else {
+                    setConfigInitialTab('team');
+                    setActiveModal('config');
+                  }
+                }}
               />
               <Row
                 leading={
@@ -2282,6 +3342,44 @@ function ChatView(props: {
                   setSearchOpen(true);
                 }}
               />
+              <Row
+                leading={
+                  <span className="cv-row-icon">
+                    <EyeOffIcon size={19} />
+                  </span>
+                }
+                title="Odak kipi (Zen)"
+                subtitle={
+                  zenMode
+                    ? 'Açık · Araç ve düşünce satırları gizli'
+                    : 'Araç ve düşünce satırlarını gizleyerek sade oku'
+                }
+                trailing={zenMode ? <CheckIcon size={18} className="cv-check" /> : null}
+                onClick={() => {
+                  setZenMode((prev) => !prev);
+                  setActiveModal(null);
+                }}
+              />
+              {props.onOpenVoiceSettings ? (
+                <Row
+                  leading={
+                    <span className="cv-row-icon">
+                      <HeadphonesIcon size={19} />
+                    </span>
+                  }
+                  title="Konuşan yapay zeka"
+                  subtitle={
+                    voiceState.preferences.autoSpeakReplies
+                      ? `Otomatik okuma açık · ${formatPlaybackRate(voiceState.preferences.ttsPlaybackRate)}`
+                      : `Ses, mod ve okuma hızı · ${formatPlaybackRate(voiceState.preferences.ttsPlaybackRate)}`
+                  }
+                  chevron
+                  onClick={() => {
+                    setActiveModal(null);
+                    props.onOpenVoiceSettings?.();
+                  }}
+                />
+              ) : null}
             </div>
           </Section>
 
@@ -2295,7 +3393,7 @@ function ChatView(props: {
                     </span>
                   }
                   title="Değişiklikleri incele"
-                  subtitle="Değişen dosyalar ve diff"
+                  subtitle={diffStatSummary}
                   chevron
                   onClick={() => setActiveModal('diff')}
                 />
@@ -2335,6 +3433,32 @@ function ChatView(props: {
                   onClick={() => setActiveModal('subagents')}
                 />
               ) : null}
+              <Row
+                leading={
+                  <span className="cv-row-icon">
+                    <HistoryIcon size={19} />
+                  </span>
+                }
+                title="Zaman yolculuğu (Geri sar)"
+                subtitle="Önceki dosya anlık görüntülerine dön"
+                chevron
+                onClick={() => setActiveModal('checkpoints')}
+              />
+              <Row
+                leading={
+                  <span className="cv-row-icon">
+                    <RepeatIcon size={19} />
+                  </span>
+                }
+                title="Otomatik döngüler"
+                subtitle={
+                  activeLoopsCount > 0
+                    ? `${activeLoopsCount} aktif döngü çalışıyor`
+                    : 'Belirli aralıklarla otomatik komut çalıştır'
+                }
+                chevron
+                onClick={() => setActiveModal('loops')}
+              />
               <Row
                 leading={
                   <span className="cv-row-icon">
@@ -2482,6 +3606,137 @@ function ChatView(props: {
         />
       ) : null}
 
+      {activeModal === 'switcher' ? (
+        <Sheet open onClose={closeModal} title="Hızlı Sohbet Geçişi" subtitle={props.projectName}>
+          {props.projectId && props.taskId ? (
+            <Section title="Bu görevdeki sekmeler" count={chatTabs.length || undefined}>
+              <div className="sv-list">
+                {chatTabs.map((conv) => {
+                  const active = conv.id === props.conversationId;
+                  return (
+                    <Row
+                      key={conv.id}
+                      className={`cv-switcher-row${active ? ' is-current' : ''}`}
+                      leading={
+                        <ProviderAvatar
+                          providerId={conv.providerId}
+                          size="sm"
+                          names={props.agentNames}
+                        />
+                      }
+                      title={conv.title}
+                      subtitle={
+                        active
+                          ? 'Şu an açık'
+                          : providerDisplayName(conv.providerId, props.agentNames)
+                      }
+                      trailing={active ? <CheckIcon size={17} className="cv-check" /> : null}
+                      onClick={active ? undefined : () => switchToSibling(conv)}
+                    />
+                  );
+                })}
+                <Row
+                  className="cv-switcher-row"
+                  leading={
+                    <span className="cv-row-icon is-accent">
+                      <PlusIcon size={18} />
+                    </span>
+                  }
+                  title="Yeni sekme ekle"
+                  subtitle="Aynı görevde farklı bir ajanla çalış"
+                  onClick={() => setActiveModal('add-tab')}
+                />
+              </div>
+            </Section>
+          ) : null}
+
+          {switcherChats.live.length > 0 ? (
+            <Section title="Çalışan ve Bekleyenler" count={switcherChats.live.length}>
+              <div className="sv-list">
+                {switcherChats.live.map(({ conv, status, projectName }) => (
+                  <Row
+                    key={conv.id}
+                    className="cv-switcher-row"
+                    leading={
+                      <ProviderAvatar
+                        providerId={conv.providerId}
+                        size="sm"
+                        names={props.agentNames}
+                      />
+                    }
+                    title={conv.title}
+                    subtitle={[inboxStatusLabel(status), projectName].filter(Boolean).join(' · ')}
+                    trailing={
+                      <StatusDot status={status === 'working' ? 'working' : 'warn'} />
+                    }
+                    onClick={() => switchToAnyConversation(conv)}
+                  />
+                ))}
+              </div>
+            </Section>
+          ) : null}
+
+          {switcherChats.recent.length > 0 ? (
+            <Section title="Son Sohbetler" count={switcherChats.recent.length}>
+              <div className="sv-list">
+                {switcherChats.recent.map(({ conv, projectName }) => (
+                  <Row
+                    key={conv.id}
+                    className="cv-switcher-row"
+                    leading={
+                      <ProviderAvatar
+                        providerId={conv.providerId}
+                        size="sm"
+                        names={props.agentNames}
+                      />
+                    }
+                    title={conv.title}
+                    subtitle={[
+                      providerDisplayName(conv.providerId, props.agentNames),
+                      projectName,
+                    ]
+                      .filter(Boolean)
+                      .join(' · ')}
+                    onClick={() => switchToAnyConversation(conv)}
+                  />
+                ))}
+              </div>
+            </Section>
+          ) : null}
+        </Sheet>
+      ) : null}
+
+      {activeModal === 'team' && orchestraSession ? (
+        <AgentTeamSheet
+          open
+          api={props.api}
+          conversationId={props.conversationId}
+          projectId={props.projectId}
+          taskId={props.taskId}
+          session={orchestraSession}
+          catalogAgents={props.catalogAgents}
+          agentNames={props.agentNames}
+          onSessionUpdated={() => setOrchestraTick((v) => v + 1)}
+          onClose={closeModal}
+        />
+      ) : null}
+
+      <CheckpointsSheet
+        open={activeModal === 'checkpoints'}
+        api={props.api}
+        conversationId={props.conversationId}
+        onRestored={(summary) => setToastMsg({ tone: 'ok', text: summary })}
+        onClose={closeModal}
+      />
+
+      <LoopsSheet
+        open={activeModal === 'loops'}
+        api={props.api}
+        conversationId={props.conversationId}
+        onLoopsChanged={setActiveLoopsCount}
+        onClose={closeModal}
+      />
+
       {activeModal === 'config' ? (
         <ModelPickerSheet
           activeProviderId={props.providerId}
@@ -2491,10 +3746,15 @@ function ChatView(props: {
           accounts={props.accounts}
           agentNames={props.agentNames}
           providerUsage={props.providerUsage}
+          catalogAgents={props.catalogAgents}
+          orchestraSession={orchestraSession}
+          initialTab={configInitialTab}
           canSwitchProvider={Boolean(props.projectId && props.taskId)}
           isWorking={isWorking}
           onSelectOption={handleOptionChange}
           onHandoffToProvider={(targetPid) => openHandoff(undefined, targetPid)}
+          onActivateTeam={activateTeamInPlace}
+          onOpenNewTabWithTeam={openNewTabWithTeam}
           onOpenNewTabWithProvider={(targetPid) => {
             if (!props.projectId || !props.taskId) return;
             const id = newUuid();
@@ -3735,13 +4995,16 @@ function MetaButton(props: {
   label: string;
   title?: string;
   active?: boolean;
+  className?: string;
   onClick: () => void;
   children: ReactNode;
 }) {
   return (
     <button
       type="button"
-      className={`cv-meta-btn${props.active ? ' is-active' : ''}`}
+      className={`cv-meta-btn${props.active ? ' is-active' : ''}${
+        props.className ? ` ${props.className}` : ''
+      }`}
       aria-label={props.label}
       title={props.title ?? props.label}
       onClick={props.onClick}
@@ -3830,6 +5093,8 @@ function AssistantMessage(props: {
   text: string;
   createdAt?: number;
   artifacts?: ArtifactView[];
+  speakingState?: 'loading' | 'playing' | 'paused' | null;
+  onSpeak?: () => void;
   onForkFromHere?: (itemId: string) => void;
 }) {
   const { copied, copy } = useCopyFlag(props.text);
@@ -3839,6 +5104,7 @@ function AssistantMessage(props: {
       uniqueArtifacts([...(props.artifacts ?? []), ...extractInlineMarkdownArtifacts(props.text)]),
     [props.artifacts, props.text]
   );
+  const isSpeaking = props.speakingState !== null && props.speakingState !== undefined;
 
   return (
     <div className="cv-assistant">
@@ -3859,6 +5125,33 @@ function AssistantMessage(props: {
           >
             {copied ? <CheckIcon size={15} /> : <CopyIcon size={15} />}
           </MetaButton>
+          {props.onSpeak ? (
+            <MetaButton
+              label={
+                props.speakingState === 'loading'
+                  ? 'Ses hazırlanıyor'
+                  : props.speakingState === 'playing'
+                    ? 'Okumayı duraklat'
+                    : props.speakingState === 'paused'
+                      ? 'Okumaya devam et'
+                      : 'Bu yanıtı dinle'
+              }
+              title={isSpeaking ? 'Duraklat / devam et' : 'Dinle'}
+              active={isSpeaking}
+              className={isSpeaking ? 'is-speaking' : undefined}
+              onClick={props.onSpeak}
+            >
+              {props.speakingState === 'loading' ? (
+                <span className="spinner xs" aria-hidden="true" />
+              ) : props.speakingState === 'playing' ? (
+                <PauseIcon size={14} />
+              ) : props.speakingState === 'paused' ? (
+                <PlayIcon size={14} />
+              ) : (
+                <VolumeIcon size={15} />
+              )}
+            </MetaButton>
+          ) : null}
           {props.onForkFromHere ? (
             <MetaButton
               label="Bu yanıttan çatalla"
@@ -3878,6 +5171,8 @@ function Entry(props: {
   api: RemoteApi;
   conversationId: string;
   entry: TranscriptEntry;
+  speakingState?: 'loading' | 'playing' | 'paused' | null;
+  onSpeakMessage?: (id: string, text: string) => void;
   onReusePrompt?: (text: string) => void;
   onForkFromHere?: (itemId: string) => void;
 }) {
@@ -3903,6 +5198,10 @@ function Entry(props: {
           text={entry.text}
           createdAt={entry.createdAt}
           artifacts={entry.artifacts}
+          speakingState={props.speakingState}
+          onSpeak={
+            props.onSpeakMessage ? () => props.onSpeakMessage?.(entry.id, entry.text) : undefined
+          }
           onForkFromHere={props.onForkFromHere}
         />
       );

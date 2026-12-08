@@ -1,5 +1,12 @@
 import { useEffect, useMemo, useState } from 'react';
-import { authLabel, type AccountView, type ProviderUsageView } from '@/core/mappers';
+import {
+  authLabel,
+  mapSubagentRoutingPreview,
+  type AccountView,
+  type ProviderUsageView,
+  type SubagentRoutingPreviewView,
+} from '@/core/mappers';
+import { unwrapResult, type RemoteApi } from '@/core/wire-client';
 import { ErrorNote, Loading, providerDisplayName } from '../components';
 import { GaugeIcon, RefreshIcon } from '../icons';
 import { EmptyState, IconButton, Row, Section, TopBar, useScrolled } from '../kit';
@@ -39,6 +46,8 @@ type Tightest = { name: string; remaining: number; label: string; resetsAt: stri
 
 /** Limitler: sağlayıcı başına her kota penceresi tek ince çubuk; en sıkışık pencere üstte özetlenir. */
 export function AccountsScreen(props: {
+  api: RemoteApi;
+  connected: boolean;
   accounts: AccountView[];
   accountsLoading: boolean;
   accountsError: string | null;
@@ -52,11 +61,30 @@ export function AccountsScreen(props: {
   onOpenMenu?: () => void;
 }) {
   const [now, setNow] = useState(() => Date.now());
+  const [routing, setRouting] = useState<SubagentRoutingPreviewView | null>(null);
   const { scrolled, onScroll } = useScrolled();
   useEffect(() => {
     const timer = setInterval(() => setNow(Date.now()), CLOCK_TICK_MS);
     return () => clearInterval(timer);
   }, []);
+
+  useEffect(() => {
+    if (!props.connected) return;
+    let active = true;
+    void props.api
+      .call('subagentRouting.preview', { refresh: false })
+      .then((raw) => {
+        if (!active) return;
+        setRouting(mapSubagentRoutingPreview(unwrapResult(raw)));
+      })
+      .catch(() => {
+        // Eski Mac'lerde sessizce gizle.
+        if (active) setRouting(null);
+      });
+    return () => {
+      active = false;
+    };
+  }, [props.api, props.connected, props.usage]);
 
   const cards = useMemo<Card[]>(() => {
     const accountMap = new Map(props.accounts.map((a) => [a.providerId, a]));
@@ -161,6 +189,41 @@ export function AccountsScreen(props: {
             <LimitCard key={card.providerId} card={card} now={now} agentNames={props.agentNames} />
           ))}
         </div>
+
+        {routing && routing.enabled && routing.rows.length > 0 ? (
+          <Section title="Akıllı Alt Ajan Yönlendirmesi" className="lim-section">
+            <div className="route-card">
+              {routing.rows
+                .filter((row) => row.recommended || row.enabled)
+                .slice(0, 6)
+                .map((row) => (
+                  <div
+                    key={`${row.tierId}:${row.provider}:${row.model}`}
+                    className={`route-row${row.recommended ? ' is-recommended' : ''}`}
+                  >
+                    <ProviderAvatar
+                      providerId={row.provider}
+                      size="sm"
+                      names={props.agentNames}
+                    />
+                    <div className="route-row-main">
+                      <strong>
+                        {row.tierLabel} · {row.model}
+                      </strong>
+                      <span>
+                        {providerDisplayName(row.provider, props.agentNames)}
+                        {row.effort ? ` · ${row.effort}` : ''}
+                        {row.remainingPercent !== null
+                          ? ` · %${Math.round(row.remainingPercent)} kaldı`
+                          : ''}
+                      </span>
+                    </div>
+                    {row.recommended ? <span className="route-badge">Önerilen</span> : null}
+                  </div>
+                ))}
+            </div>
+          </Section>
+        ) : null}
 
         {connectedNoData.length > 0 ? (
           <Section title="Kota bilgisi yok" className="lim-section">

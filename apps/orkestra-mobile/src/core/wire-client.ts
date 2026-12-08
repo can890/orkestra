@@ -42,8 +42,34 @@ export const REMOTE_PROCEDURES = [
   'conversations.handoff.listAll',
   'conversations.handoff.put',
   'conversations.handoff.markSuperseded',
+  'conversations.orchestra.register',
+  'conversations.orchestra.get',
+  'conversations.orchestra.board',
+  'conversations.orchestra.postBoard',
+  'conversations.orchestra.cancelWorker',
+  'conversations.orchestra.mergeWorker',
+  'conversations.orchestra.mergeAllWorkers',
+  'conversations.checkpoints.list',
+  'conversations.checkpoints.preview',
+  'conversations.checkpoints.restore',
+  'conversations.loops.list',
+  'conversations.loops.create',
+  'conversations.loops.pause',
+  'conversations.loops.resume',
+  'conversations.loops.cancel',
+  'conversations.loops.triggerNow',
+  'conversations.workflows.list',
+  'conversations.workflows.listRuns',
+  'conversations.workflows.startRun',
+  'conversations.workflows.cancelRun',
   'agents.listMetadata',
+  'agents.listRemoteCatalog',
   'agents.accountUsage',
+  'skills.listRemoteInstalled',
+  'search.searchMessages',
+  'projectMemory.getState',
+  'projectMemory.read',
+  'subagentRouting.preview',
   'usageLimits.get',
   'sourceControl.checkout.getChangedFiles',
   'sourceControl.checkout.getFileHunks',
@@ -55,6 +81,9 @@ export const REMOTE_PROCEDURES = [
   'notifications.feed.markAllRead',
   'notifications.feed.dismiss',
   'textGeneration.generatePromptSuggestions',
+  'voice.getRemoteStatus',
+  'voice.synthesizeRemote',
+  'voice.setPreferences',
 ] as const;
 export type RemoteProcedure = (typeof REMOTE_PROCEDURES)[number];
 
@@ -124,13 +153,26 @@ export function unwrapResult(value: unknown): unknown {
   return value;
 }
 
+export const MAC_UPDATE_REQUIRED_NOTE =
+  "Bu özellik için Mac'teki Sovra uygulamasını güncellemen gerekir.";
+
+export function isUnsupportedProcedureError(error: unknown): boolean {
+  if (error instanceof WireError) {
+    return error.code === 'UNKNOWN_PROCEDURE' || error.code === 'UNKNOWN_TOPIC';
+  }
+  if (error instanceof RemoteCallError) {
+    return error.code === 'NOT_ALLOWED';
+  }
+  return false;
+}
+
 export function describeCallError(error: unknown): string {
   if (error instanceof RemoteCallError) return error.message;
   if (error instanceof WireError) {
     switch (error.code) {
       case 'UNKNOWN_PROCEDURE':
       case 'UNKNOWN_TOPIC':
-        return 'Bu işlem uzak erişimde desteklenmiyor.';
+        return MAC_UPDATE_REQUIRED_NOTE;
       case 'CONTRACT_MISMATCH':
         return 'İstek masaüstü tarafından geçersiz bulundu.';
       case 'DISCONNECTED':
@@ -190,6 +232,11 @@ const LONG_REMOTE_PROCEDURES: ReadonlySet<RemoteProcedure> = new Set([
   'conversations.sideChat.send',
   'conversations.acp.attach',
   'conversations.acp.loadHistory',
+  'conversations.orchestra.mergeWorker',
+  'conversations.orchestra.mergeAllWorkers',
+  'conversations.checkpoints.restore',
+  'conversations.workflows.startRun',
+  'voice.synthesizeRemote',
 ]);
 
 const SEND_PROMPT_TIMEOUT_MS = 300_000;

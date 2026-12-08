@@ -8,66 +8,99 @@
 
 :root,
 [data-theme='dark'] {
-  /* Yüzeyler: arka plan → kart → yükseltilmiş → basılı */
-  --sv-bg: #0b0c0e;
-  --sv-bg-elev: rgba(14, 15, 18, 0.86);
-  --sv-surface: #15171a;
-  --sv-surface-2: #1d1f23;
-  --sv-surface-3: #26292e;
-  --sv-overlay: rgba(0, 0, 0, 0.62);
+  /* Yüzeyler: derin obsidyen → kart → ikincil → yükseltilmiş grafit → basılı */
+  --sv-bg: #08090c;
+  --sv-bg-elev: rgba(11, 13, 18, 0.9);
+  --sv-surface: #111318;
+  --sv-surface-2: #181b22;
+  --sv-surface-3: #222631;
+  --sv-surface-4: #2a2f3d;
+  --sv-overlay: rgba(0, 0, 0, 0.72);
 
-  --sv-line: rgba(255, 255, 255, 0.07);
-  --sv-line-strong: rgba(255, 255, 255, 0.13);
+  --sv-line: rgba(255, 255, 255, 0.075);
+  --sv-line-strong: rgba(255, 255, 255, 0.16);
+  --sv-line-bright: rgba(255, 255, 255, 0.28);
 
   /* Metin */
-  --sv-text: #f2f3f5;
-  --sv-text-2: #c8ccd2;
-  --sv-muted: #8b919a;
-  --sv-faint: #5d636c;
+  --sv-text: #f3f4f7;
+  --sv-text-2: #c6cbd6;
+  --sv-muted: #868d9c;
+  --sv-faint: #575d6b;
 
-  /* Vurgu: zümrüt, idareli kullanılır (birincil eylem, seçili durum, canlı iş) */
-  --sv-accent: #10b981;
-  --sv-accent-strong: #34d399;
-  --sv-accent-soft: rgba(16, 185, 129, 0.14);
-  --sv-accent-line: rgba(52, 211, 153, 0.32);
-  --sv-on-accent: #03140d;
+  /* Birincil vurgu ve seçili denetimler: koyu titanyum-grafit dolgu + net beyaz metin */
+  --sv-accent: #272c38;
+  --sv-accent-strong: #f3f4f7;
+  --sv-accent-soft: rgba(255, 255, 255, 0.08);
+  --sv-accent-line: rgba(255, 255, 255, 0.26);
+  --sv-on-accent: #ffffff;
 
-  --sv-warn: #f5b544;
-  --sv-warn-soft: rgba(245, 181, 68, 0.13);
-  --sv-warn-line: rgba(245, 181, 68, 0.32);
-  --sv-danger: #f26464;
-  --sv-danger-soft: rgba(242, 100, 100, 0.13);
-  --sv-danger-line: rgba(242, 100, 100, 0.32);
-  --sv-info: #6aa8ff;
-  --sv-info-soft: rgba(106, 168, 255, 0.13);
+  /* Ölçülü ve seçkin anlamsal renkler */
+  --sv-live: #6b9bff;
+  --sv-live-fill: #3558b8;
+  --sv-live-soft: rgba(107, 155, 255, 0.14);
+  --sv-live-line: rgba(107, 155, 255, 0.34);
 
-  --sv-shadow-sheet: 0 -10px 40px rgba(0, 0, 0, 0.55);
-  --sv-shadow-float: 0 10px 30px rgba(0, 0, 0, 0.5), 0 2px 6px rgba(0, 0, 0, 0.4);
+  --sv-team: #a78bfa;
+  --sv-team-soft: rgba(167, 139, 250, 0.13);
+  --sv-team-line: rgba(167, 139, 250, 0.32);
+
+  --sv-ok: #5eb88a;
+  --sv-ok-soft: rgba(94, 184, 138, 0.12);
+  --sv-ok-line: rgba(94, 184, 138, 0.28);
+  --sv-quota-ok: #cfd4df;
+
+  --sv-warn: #e5a93c;
+  --sv-warn-soft: rgba(229, 169, 60, 0.13);
+  --sv-warn-line: rgba(229, 169, 60, 0.3);
+  --sv-danger: #e55f5f;
+  --sv-danger-soft: rgba(229, 95, 95, 0.13);
+  --sv-danger-line: rgba(229, 95, 95, 0.3);
+  --sv-info: #6b9bff;
+  --sv-info-soft: rgba(107, 155, 255, 0.13);
+
+  --sv-shadow-sheet: 0 -10px 40px rgba(0, 0, 0, 0.65);
+  --sv-shadow-float: 0 12px 32px rgba(0, 0, 0, 0.6), 0 2px 8px rgba(0, 0, 0, 0.45);
 
   color-scheme: dark;
 }
 
 [data-theme='light'] {
-  --sv-bg: #f3f4f6;
-  --sv-bg-elev: rgba(243, 244, 246, 0.88);
+  --sv-bg: #f6f6f7;
+  --sv-bg-elev: rgba(246, 246, 247, 0.9);
   --sv-surface: #ffffff;
   --sv-surface-2: #eceef1;
   --sv-surface-3: #e0e3e8;
-  --sv-overlay: rgba(15, 18, 24, 0.38);
+  --sv-surface-4: #d4d8e0;
+  --sv-overlay: rgba(12, 14, 18, 0.42);
 
   --sv-line: rgba(12, 16, 22, 0.08);
-  --sv-line-strong: rgba(12, 16, 22, 0.15);
+  --sv-line-strong: rgba(12, 16, 22, 0.16);
+  --sv-line-bright: rgba(12, 16, 22, 0.28);
 
-  --sv-text: #101317;
-  --sv-text-2: #2b3037;
-  --sv-muted: #626a75;
-  --sv-faint: #9aa1ab;
+  --sv-text: #101216;
+  --sv-text-2: #2b3038;
+  --sv-muted: #626975;
+  --sv-faint: #989fa9;
 
-  --sv-accent: #059669;
-  --sv-accent-strong: #047857;
-  --sv-accent-soft: rgba(5, 150, 105, 0.1);
-  --sv-accent-line: rgba(5, 150, 105, 0.3);
+  --sv-accent: #181b22;
+  --sv-accent-strong: #000000;
+  --sv-accent-soft: rgba(17, 18, 22, 0.08);
+  --sv-accent-line: rgba(17, 18, 22, 0.22);
   --sv-on-accent: #ffffff;
+
+  --sv-live: #2563eb;
+  --sv-live-fill: #2563eb;
+  --sv-live-soft: rgba(37, 99, 235, 0.11);
+  --sv-live-line: rgba(37, 99, 235, 0.26);
+
+  --sv-team: #7c3aed;
+  --sv-team-soft: rgba(124, 58, 237, 0.1);
+  --sv-team-line: rgba(124, 58, 237, 0.26);
+
+  --sv-ok: #1f8a5b;
+  --sv-ok-soft: rgba(31, 138, 91, 0.1);
+  --sv-ok-line: rgba(31, 138, 91, 0.26);
+  --sv-quota-ok: #1e222a;
 
   --sv-warn: #b7791f;
   --sv-warn-soft: #fdf4e3;
@@ -142,7 +175,7 @@
   --accent-border: var(--sv-accent-line);
   --accent-text: var(--sv-on-accent);
 
-  --ok: var(--sv-accent-strong);
+  --ok: var(--sv-ok);
   --warn: var(--sv-warn);
   --warn-bg: var(--sv-warn-soft);
   --warn-border: var(--sv-warn-line);

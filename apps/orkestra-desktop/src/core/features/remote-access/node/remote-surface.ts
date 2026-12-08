@@ -1,6 +1,12 @@
 import { WireError, type Controller, type WireFile } from '@orkestra/wire/rpc';
 import { z } from 'zod';
 import {
+  MAX_LOOP_INTERVAL_MS,
+  MAX_LOOP_MAX_RUNS,
+  MIN_LOOP_INTERVAL_MS,
+} from '@core/features/conversations/api/conversation-loop';
+import { TEAM_EFFORT_LEVELS } from '@core/features/orchestra/api/orchestra-team-blueprint';
+import {
   phoneHelloInputSchema,
   phoneRespondInputSchema,
 } from '@core/features/phone-control/api/contract';
@@ -279,6 +285,235 @@ const generatePromptSuggestionsInput = z
   })
   .strict();
 
+const voiceRemoteEmotion = z.enum(['sakin', 'neutral', 'mutlu', 'şaşkın', 'üzgün', 'kızgın']);
+const voiceSynthesizeRemoteInput = z
+  .object({
+    text: z.string().trim().min(1).max(2000),
+    voiceId: z.string().min(1).max(64).optional(),
+    emotion: voiceRemoteEmotion.optional(),
+  })
+  .strict();
+const voiceRemotePreferencesInput = z
+  .object({
+    localTtsVoice: z.string().min(1).max(64).optional(),
+    localTtsEmotion: voiceRemoteEmotion.optional(),
+    ttsPlaybackRate: z.number().min(0.75).max(2.25).optional(),
+    autoSpeakReplies: z.boolean().optional(),
+  })
+  .strict();
+
+// Ajan Takımı (Orkestra) sıkı uzak erişim şemaları
+const remoteOrchestraWorkerModelSchema = z
+  .object({
+    id: z.string().min(1).max(256),
+    name: z.string().min(1).max(200),
+    description: z.string().max(1000).optional(),
+    intelligence: z.number().finite().optional(),
+    speed: z.number().finite().optional(),
+  })
+  .strict();
+
+const remoteOrchestraWorkerAgentSchema = z
+  .object({
+    providerId: z.string().min(1).max(64),
+    name: z.string().min(1).max(120),
+    models: z.array(remoteOrchestraWorkerModelSchema).max(100),
+  })
+  .strict();
+
+const remoteTeamRoleSlotSchema = z
+  .object({
+    providerId: z.string().min(1).max(64),
+    modelId: z.string().min(1).max(256),
+    effort: z.enum(TEAM_EFFORT_LEVELS).optional(),
+  })
+  .strict();
+
+const remoteOrchestraTeamBlueprintSchema = z
+  .object({
+    enabled: z.boolean(),
+    presetId: z.string().min(1).max(64),
+    presetName: z.string().min(1).max(120),
+    lead: remoteTeamRoleSlotSchema,
+    worker: remoteTeamRoleSlotSchema,
+    verifier: remoteTeamRoleSlotSchema,
+    scribe: remoteTeamRoleSlotSchema,
+    leadNoCodeEdit: z.boolean().optional(),
+    maxFixRounds: z.number().int().min(1).max(4).optional(),
+    enforceProofGate: z.boolean().optional(),
+    offLimitsWall: z.boolean().optional(),
+    offLimitsPatterns: z.array(z.string().min(1).max(160)).max(24).optional(),
+    lockStablePrefix: z.boolean().optional(),
+    enableScribeLoop: z.boolean().optional(),
+    requireUserMergeApproval: z.boolean().optional(),
+  })
+  .strict();
+
+const remoteOrchestraSettingsSchema = z
+  .object({
+    conductorProviderId: z.string().min(1).max(64),
+    conductorModel: z.string().max(256).nullable(),
+    workers: z.array(remoteOrchestraWorkerAgentSchema).min(1).max(16),
+    maxParallel: z.number().int().min(0).max(6),
+    autoApproveWorkers: z.boolean(),
+    isolateWorktrees: z.boolean().optional(),
+    routingNotes: z.string().max(8000),
+    teamBlueprint: remoteOrchestraTeamBlueprintSchema.optional(),
+  })
+  .strict();
+
+const orchestraRegisterInput = z
+  .object({
+    conversationId: z.string().min(1).max(256),
+    projectId: z.string().min(1).max(256),
+    taskId: z.string().min(1).max(256),
+    settings: remoteOrchestraSettingsSchema,
+  })
+  .strict();
+
+const orchestraPostBoardInput = z
+  .object({
+    conversationId: z.string().min(1).max(256),
+    author: z.string().min(1).max(120).optional(),
+    to: z.string().min(1).max(120).optional(),
+    kind: z.enum(['brief', 'update', 'question', 'result']).optional(),
+    text: z.string().trim().min(1).max(4000),
+  })
+  .strict();
+
+const orchestraCancelWorkerInput = z
+  .object({
+    conversationId: z.string().min(1).max(256),
+    workerId: z.string().min(1).max(256),
+  })
+  .strict();
+
+// allowOffLimits bilerek dışarıda bırakılır (.strict()): uzak istemciler koruma duvarını aşamaz.
+const orchestraMergeWorkerInput = z
+  .object({
+    conversationId: z.string().min(1).max(256),
+    workerId: z.string().min(1).max(256),
+    cleanup: z.boolean().optional(),
+  })
+  .strict();
+
+// allowOffLimits bilerek dışarıda bırakılır (.strict()): uzak istemciler koruma duvarını aşamaz.
+const orchestraMergeAllWorkersInput = z
+  .object({
+    conversationId: z.string().min(1).max(256),
+    cleanup: z.boolean().optional(),
+  })
+  .strict();
+
+// Kontrol noktaları (geri sarma / rewind)
+const checkpointSeqInput = z
+  .object({
+    conversationId: z.string().min(1).max(256),
+    seq: z.number().int().positive(),
+  })
+  .strict();
+
+// Sohbet döngüleri / zamanlayıcıları
+const createLoopRemoteInput = z
+  .object({
+    conversationId: z.string().min(1).max(256),
+    kind: z.enum(['recurring', 'once']),
+    intervalMs: z.number().int().min(MIN_LOOP_INTERVAL_MS).max(MAX_LOOP_INTERVAL_MS),
+    prompt: z.string().trim().min(1).max(4000),
+    maxRuns: z.number().int().min(1).max(MAX_LOOP_MAX_RUNS).optional(),
+  })
+  .strict();
+
+const loopIdInput = z.object({ id: z.string().min(1).max(256) }).strict();
+
+// İş akışları (yalnızca listeleme, çalıştırma ve iptal; save/delete kapalı)
+const workflowListRunsInput = z
+  .object({ taskId: z.string().min(1).max(256).optional() })
+  .strict()
+  .optional();
+
+const startWorkflowRunInput = z
+  .object({
+    projectId: z.string().min(1).max(256),
+    taskId: z.string().min(1).max(256),
+    workflowId: z.string().min(1).max(64),
+    input: z.string().max(10_000),
+    autoApprove: z.boolean(),
+    maxConcurrency: z.number().int().min(1).max(4),
+    isolateWorktrees: z.boolean().optional(),
+  })
+  .strict();
+
+const cancelWorkflowRunInput = z.object({ runId: z.string().min(1).max(256) }).strict();
+
+// Genel mesaj araması, proje hafızası (salt okunur) ve akıllı alt ajan yönlendirme önizlemesi
+const searchMessagesRemoteInput = z
+  .object({
+    query: z.string().trim().min(1).max(200),
+    projectId: z.string().min(1).max(256).optional(),
+    taskId: z.string().min(1).max(256).optional(),
+    limit: z.number().int().min(1).max(30).optional(),
+  })
+  .strict();
+
+const projectMemoryGetStateInput = z.object({ projectId: z.string().min(1).max(256) }).strict();
+
+const projectMemoryReadInput = z
+  .object({
+    projectId: z.string().min(1).max(256),
+    name: z.string().min(1).max(256),
+  })
+  .strict();
+
+const subagentRoutingPreviewInput = z
+  .object({ refresh: z.boolean().optional() })
+  .strict()
+  .optional();
+
+function sanitizeRemoteOrchestraSession(result: unknown): unknown {
+  if (typeof result !== 'object' || result === null || Array.isArray(result)) return result;
+  const record = result as Record<string, unknown>;
+  const workers = record['workers'];
+  if (!Array.isArray(workers)) return result;
+  return {
+    ...record,
+    workers: workers.map((worker) => {
+      if (typeof worker !== 'object' || worker === null || Array.isArray(worker)) return worker;
+      const { worktreePath: _omitted, ...safeWorker } = worker as Record<string, unknown>;
+      return safeWorker;
+    }),
+  };
+}
+
+function sanitizeRemoteSubagentRoutingPreview(result: unknown): unknown {
+  if (typeof result !== 'object' || result === null || Array.isArray(result)) return result;
+  const record = result as Record<string, unknown>;
+  return {
+    ...record,
+    snapshotFile: '',
+  };
+}
+
+function sanitizeRemoteVoicePreferencesResult(result: unknown): unknown {
+  if (typeof result !== 'object' || result === null || Array.isArray(result)) return result;
+  const record = result as Record<string, unknown>;
+  if (record['success'] !== true) return result;
+  const data = record['data'];
+  if (typeof data !== 'object' || data === null || Array.isArray(data)) return result;
+  const prefs = data as Record<string, unknown>;
+  return {
+    ...record,
+    data: {
+      localTtsVoice: prefs['localTtsVoice'],
+      localTtsEmotion: prefs['localTtsEmotion'],
+      ttsPlaybackRate: prefs['ttsPlaybackRate'],
+      autoSpeakReplies: prefs['autoSpeakReplies'],
+      ttsVoiceId: prefs['ttsVoiceId'],
+      ...(prefs['ttsVoiceName'] !== undefined ? { ttsVoiceName: prefs['ttsVoiceName'] } : {}),
+    },
+  };
+}
+
 function guardWith(schema: z.ZodType): Guard {
   return (input) => {
     const parsed = schema.safeParse(input);
@@ -327,10 +562,41 @@ export const REMOTE_ALLOWED_PROCEDURES: Readonly<Record<string, Guard | null>> =
   'conversations.handoff.listAll': null,
   'conversations.handoff.put': guardWith(handoffPutInput),
   'conversations.handoff.markSuperseded': guardWith(handoffMarkSupersededInput),
-  // Ajan listesi, bağlı hesaplar ve kullanım limitleri (salt okunur)
+  // Ajan Takımı (Orkestra)
+  'conversations.orchestra.register': guardWith(orchestraRegisterInput),
+  'conversations.orchestra.get': guardWith(conversationIdInput),
+  'conversations.orchestra.board': guardWith(conversationIdInput),
+  'conversations.orchestra.postBoard': guardWith(orchestraPostBoardInput),
+  'conversations.orchestra.cancelWorker': guardWith(orchestraCancelWorkerInput),
+  'conversations.orchestra.mergeWorker': guardWith(orchestraMergeWorkerInput),
+  'conversations.orchestra.mergeAllWorkers': guardWith(orchestraMergeAllWorkersInput),
+  // Kontrol noktaları (geri sarma)
+  'conversations.checkpoints.list': guardWith(conversationIdInput),
+  'conversations.checkpoints.preview': guardWith(checkpointSeqInput),
+  'conversations.checkpoints.restore': guardWith(checkpointSeqInput),
+  // Sohbet döngüleri / zamanlayıcıları
+  'conversations.loops.list': guardWith(conversationIdInput),
+  'conversations.loops.create': guardWith(createLoopRemoteInput),
+  'conversations.loops.pause': guardWith(loopIdInput),
+  'conversations.loops.resume': guardWith(loopIdInput),
+  'conversations.loops.cancel': guardWith(loopIdInput),
+  'conversations.loops.triggerNow': guardWith(loopIdInput),
+  // İş akışları (okuma, çalıştırma ve iptal; save/delete kapalı)
+  'conversations.workflows.list': guardWith(z.undefined()),
+  'conversations.workflows.listRuns': guardWith(workflowListRunsInput),
+  'conversations.workflows.startRun': guardWith(startWorkflowRunInput),
+  'conversations.workflows.cancelRun': guardWith(cancelWorkflowRunInput),
+  // Ajan listesi, temizlenmiş model kataloğu, bağlı hesaplar ve kullanım limitleri (salt okunur)
   'agents.listMetadata': null,
+  'agents.listRemoteCatalog': guardWith(z.undefined()),
   'agents.accountUsage': null,
   'usageLimits.get': null,
+  // Kurulu yetenekler (temizlenmiş salt okunur özet), genel mesaj araması, proje hafızası ve alt ajan yönlendirme önizlemesi
+  'skills.listRemoteInstalled': guardWith(z.undefined()),
+  'search.searchMessages': guardWith(searchMessagesRemoteInput),
+  'projectMemory.getState': guardWith(projectMemoryGetStateInput),
+  'projectMemory.read': guardWith(projectMemoryReadInput),
+  'subagentRouting.preview': guardWith(subagentRoutingPreviewInput),
   // Git değişen dosyalar ve hunk görünümü (salt okunur)
   'sourceControl.checkout.getChangedFiles': guardWith(changedFilesInput),
   'sourceControl.checkout.getFileHunks': guardWith(fileHunksInput),
@@ -348,6 +614,10 @@ export const REMOTE_ALLOWED_PROCEDURES: Readonly<Record<string, Guard | null>> =
   'notifications.feed.dismiss': null,
   // Bağlam tabanlı takip önerileri (salt okunur)
   'textGeneration.generatePromptSuggestions': guardWith(generatePromptSuggestionsInput),
+  // Sesli okuma (yalnızca güvenli TTS sentezi ve temizlenmiş sesli okuma tercihleri)
+  'voice.getRemoteStatus': guardWith(z.undefined()),
+  'voice.synthesizeRemote': guardWith(voiceSynthesizeRemoteInput),
+  'voice.setPreferences': guardWith(voiceRemotePreferencesInput),
 };
 
 /**
@@ -618,9 +888,23 @@ function createAllowlistController(
           return receipt;
         }
       }
-      const result = await routed.controller.call(routed.path, input, meta);
+      const forwardInput =
+        (path === 'conversations.workflows.listRuns' || path === 'subagentRouting.preview') &&
+        input === undefined
+          ? {}
+          : input;
+      const result = await routed.controller.call(routed.path, forwardInput, meta);
       if (path === 'conversations.acp.loadHistory') {
         return sanitizeRemoteHistoryResult(result, payloadGuard);
+      }
+      if (path === 'voice.setPreferences') {
+        return sanitizeRemoteVoicePreferencesResult(result);
+      }
+      if (path === 'conversations.orchestra.get') {
+        return sanitizeRemoteOrchestraSession(result);
+      }
+      if (path === 'subagentRouting.preview') {
+        return sanitizeRemoteSubagentRoutingPreview(result);
       }
       return result;
     },

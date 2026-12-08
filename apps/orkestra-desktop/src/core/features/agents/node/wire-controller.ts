@@ -1,11 +1,20 @@
-import { sshConnectionIdOf, type HostRef } from '@orkestra/core/primitives/host/api';
+import {
+  LOCAL_HOST_REF,
+  sshConnectionIdOf,
+  type HostRef,
+} from '@orkestra/core/primitives/host/api';
 import type { AgentProviderId } from '@orkestra/plugins/agents/types';
 import { err, ok, type Result } from '@orkestra/shared';
 import type { LiveModelProvider, LiveSource } from '@orkestra/wire/rpc';
 import { createController, type CallMeta, type Controller } from '@orkestra/wire/rpc';
 import type { AgentOperations } from '@core/features/agents/node/controller';
+import {
+  agentSupportsAcp,
+  type AgentMetadata,
+  type AgentPayload,
+} from '@core/primitives/agents/api';
 import { forwardLiveModel } from '@core/services/runtime-clients/node/forward-live-model';
-import { agentsContract } from '../api';
+import { agentsContract, type RemoteAgentCatalogItem } from '../api';
 import {
   throwAgentsRuntimeResolveError,
   type AgentsDependencyId as DependencyId,
@@ -23,6 +32,7 @@ export function createAgentsWireController(options: CreateAgentsWireControllerOp
   const agentOperations = options.operations;
   return createController(agentsContract, {
     listMetadata: () => agentOperations.listMetadata(),
+    listRemoteCatalog: () => buildRemoteAgentCatalog(agentOperations, options.runtimes),
     list: ({ host }) =>
       withHostRuntime(options.runtimes, host, (runtime) =>
         agentOperations.list(sshConnectionIdOf(host), runtime.hostDependencies)
@@ -214,4 +224,73 @@ function toAgentOperationError(error: unknown) {
     message: error instanceof Error ? error.message : String(error),
     output: '',
   };
+}
+
+function toRemoteCatalogItem(
+  agent: Pick<AgentMetadata, 'id' | 'name' | 'capabilities'>,
+  installed: boolean
+): RemoteAgentCatalogItem {
+  const models: RemoteAgentCatalogItem['models'] =
+    agent.capabilities?.models?.kind === 'selectable'
+      ? Object.entries(agent.capabilities.models.modelOptions).map(([id, option]) => ({
+          id,
+          name: option.name,
+          ...(option.description !== undefined ? { description: option.description } : {}),
+          ...(option.modelFeatures?.intelligence !== undefined
+            ? { intelligence: option.modelFeatures.intelligence }
+            : {}),
+          ...(option.modelFeatures?.speed !== undefined
+            ? { speed: option.modelFeatures.speed }
+            : {}),
+        }))
+      : [];
+
+  return {
+    id: agent.id,
+    name: agent.name,
+    installed,
+    supportsAcp: agentSupportsAcp(agent.capabilities),
+    models,
+  };
+}
+
+async function buildRemoteAgentCatalog(
+  operations: AgentOperations,
+  runtimes: AgentsRuntimeBroker
+): Promise<RemoteAgentCatalogItem[]> {
+  let payloads: AgentPayload[] = [];
+  try {
+    const runtime = await runtimes.client(LOCAL_HOST_REF);
+    if (runtime.success && typeof operations.list === 'function') {
+      const listed = await operations.list(
+        sshConnectionIdOf(LOCAL_HOST_REF),
+        runtime.data.hostDependencies
+      );
+      if (Array.isArray(listed)) payloads = listed;
+    }
+  } catch {
+    // Fall back to static plugin metadata if local host probing fails.
+  }
+
+  const byId = new Map<string, RemoteAgentCatalogItem>();
+  for (const payload of payloads) {
+    byId.set(payload.id, toRemoteCatalogItem(payload, payload.status === 'available'));
+  }
+
+  try {
+    if (typeof operations.listMetadata === 'function') {
+      const metadataList = await operations.listMetadata();
+      if (Array.isArray(metadataList)) {
+        for (const meta of metadataList) {
+          if (!byId.has(meta.id)) {
+            byId.set(meta.id, toRemoteCatalogItem(meta, false));
+          }
+        }
+      }
+    }
+  } catch {
+    // Keep already-collected local payloads if metadata listing fails.
+  }
+
+  return [...byId.values()];
 }

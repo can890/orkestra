@@ -12,46 +12,46 @@
 
   :root,
   [data-theme='dark'] {
-    --bg: #000000;
-    --bg-sunken: #050507;
-    --surface: #0b0b0f;
-    --surface-1: #0b0b0f;
-    --surface-2: #121218;
-    --surface-3: #1b1b24;
-    --border: rgba(255, 255, 255, 0.085);
+    --bg: #08090c;
+    --bg-sunken: #050608;
+    --surface: #111318;
+    --surface-1: #111318;
+    --surface-2: #181b22;
+    --surface-3: #222631;
+    --border: rgba(255, 255, 255, 0.075);
     --border-subtle: rgba(255, 255, 255, 0.055);
-    --border-strong: rgba(255, 255, 255, 0.15);
+    --border-strong: rgba(255, 255, 255, 0.16);
 
-    --text: #f3f5f8;
-    --text-body: #d8dce4;
-    --muted: #8e96a6;
-    --passive: #646c7a;
+    --text: #f3f4f7;
+    --text-body: #c6cbd6;
+    --muted: #868d9c;
+    --passive: #575d6b;
 
-    --accent: #059669;
-    --accent-hover: #0ea572;
-    --accent-bright: #2ee6a3;
-    --accent-soft: rgba(16, 185, 129, 0.14);
-    --accent-border: rgba(46, 230, 163, 0.34);
+    --accent: #272c38;
+    --accent-hover: #f3f4f7;
+    --accent-bright: #f3f4f7;
+    --accent-soft: rgba(255, 255, 255, 0.08);
+    --accent-border: rgba(255, 255, 255, 0.26);
     --accent-text: #ffffff;
 
-    --ok: #2ee6a3;
-    --warn: #f0b946;
-    --warn-bg: rgba(240, 185, 70, 0.13);
-    --warn-border: rgba(240, 185, 70, 0.34);
-    --warn-text: #fae096;
+    --ok: #5eb88a;
+    --warn: #e5a93c;
+    --warn-bg: rgba(229, 169, 60, 0.13);
+    --warn-border: rgba(229, 169, 60, 0.3);
+    --warn-text: #f6d58f;
 
-    --danger: #ef5b5b;
-    --danger-bg: rgba(239, 91, 91, 0.14);
-    --danger-border: rgba(239, 91, 91, 0.34);
+    --danger: #e55f5f;
+    --danger-bg: rgba(229, 95, 95, 0.13);
+    --danger-border: rgba(229, 95, 95, 0.3);
     --danger-text: #ffa6a6;
 
-    --info: #60a5fa;
-    --code-bg: #07070b;
-    --code-head: #111117;
+    --info: #6b9bff;
+    --code-bg: #0b0d12;
+    --code-head: #151820;
     --code-text: #e6ebf4;
-    --user-bg: #14141a;
+    --user-bg: #181b22;
     --user-border: rgba(255, 255, 255, 0.09);
-    --dock-bg: rgba(0, 0, 0, 0.92);
+    --dock-bg: rgba(11, 13, 18, 0.9);
     --shadow-lg: 0 20px 46px rgba(0, 0, 0, 0.72);
 
     --safe-top: max(env(safe-area-inset-top, 0px), var(--safe-area-inset-top, 0px));
@@ -60,46 +60,46 @@
   }
 
   [data-theme='light'] {
-    --bg: #f5f7fa;
-    --bg-sunken: #edf0f5;
+    --bg: #f6f6f7;
+    --bg-sunken: #eceef1;
     --surface: #ffffff;
     --surface-1: #ffffff;
-    --surface-2: #eff2f6;
-    --surface-3: #e2e6ee;
-    --border: rgba(15, 23, 42, 0.085);
-    --border-subtle: rgba(15, 23, 42, 0.055);
-    --border-strong: rgba(15, 23, 42, 0.17);
+    --surface-2: #eceef1;
+    --surface-3: #e0e3e8;
+    --border: rgba(12, 16, 22, 0.08);
+    --border-subtle: rgba(12, 16, 22, 0.055);
+    --border-strong: rgba(12, 16, 22, 0.16);
 
-    --text: #0f1218;
-    --text-body: #252b36;
-    --muted: #5a6373;
-    --passive: #858e9e;
+    --text: #101216;
+    --text-body: #2b3038;
+    --muted: #626975;
+    --passive: #989fa9;
 
-    --accent: #047857;
-    --accent-hover: #065f46;
-    --accent-bright: #059669;
-    --accent-soft: rgba(5, 150, 105, 0.1);
-    --accent-border: rgba(5, 150, 105, 0.28);
+    --accent: #111216;
+    --accent-hover: #000000;
+    --accent-bright: #000000;
+    --accent-soft: rgba(17, 18, 22, 0.08);
+    --accent-border: rgba(17, 18, 22, 0.22);
     --accent-text: #ffffff;
 
-    --ok: #059669;
-    --warn: #b47b00;
-    --warn-bg: #fdf5e2;
-    --warn-border: #e8cf91;
+    --ok: #1f8a5b;
+    --warn: #b7791f;
+    --warn-bg: #fdf4e3;
+    --warn-border: #ecd29b;
     --warn-text: #795200;
 
-    --danger: #d13d3d;
-    --danger-bg: #fdeeee;
-    --danger-border: #f4b8b8;
+    --danger: #d03b3b;
+    --danger-bg: #fdeded;
+    --danger-border: #f2b9b9;
     --danger-text: #9d2424;
 
     --info: #2563eb;
     --code-bg: #f4f6f9;
     --code-head: #eaeef4;
     --code-text: #1c2028;
-    --user-bg: #e9eef5;
-    --user-border: rgba(5, 150, 105, 0.2);
-    --dock-bg: rgba(255, 255, 255, 0.9);
+    --user-bg: #eceef1;
+    --user-border: rgba(17, 18, 22, 0.12);
+    --dock-bg: rgba(246, 246, 247, 0.9);
     --shadow-lg: 0 14px 36px rgba(15, 23, 42, 0.12);
     color-scheme: light;
   }
@@ -519,8 +519,8 @@
   }
 
   .brand-antigravity {
-    background: linear-gradient(135deg, rgba(66, 133, 244, 0.2), rgba(16, 185, 129, 0.16));
-    border-color: rgba(86, 157, 255, 0.28);
+    background: linear-gradient(135deg, rgba(122, 167, 255, 0.18), rgba(255, 255, 255, 0.1));
+    border-color: rgba(122, 167, 255, 0.28);
   }
 
   .brand-claude {
@@ -529,8 +529,8 @@
   }
 
   .brand-codex {
-    background: rgba(16, 185, 129, 0.15);
-    border-color: rgba(36, 207, 142, 0.28);
+    background: rgba(255, 255, 255, 0.09);
+    border-color: rgba(255, 255, 255, 0.18);
   }
 
   .brand-kimi {
@@ -568,7 +568,7 @@
   }
 
   .quota-ring-fg.is-ok {
-    stroke: var(--ok);
+    stroke: var(--sv-quota-ok, #e2e5ec);
   }
 
   .quota-ring-fg.is-warn {
@@ -588,7 +588,7 @@
   }
 
   .quota-ring-text.is-ok {
-    color: var(--ok);
+    color: var(--sv-quota-ok, #e2e5ec);
   }
 
   .quota-ring-text.is-warn {
@@ -752,11 +752,11 @@
     justify-content: center;
     background: radial-gradient(
       circle at 50% 50%,
-      rgba(46, 230, 163, 0.18),
-      rgba(18, 21, 28, 0.9) 70%
+      rgba(255, 255, 255, 0.12),
+      rgba(17, 18, 22, 0.94) 70%
     );
-    border: 1px solid rgba(46, 230, 163, 0.25);
-    box-shadow: 0 14px 36px rgba(0, 0, 0, 0.55);
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    box-shadow: 0 14px 36px rgba(0, 0, 0, 0.6);
   }
 
   .brand-mark {
@@ -770,8 +770,8 @@
   }
 
   .wb-icon-badge.is-accent {
-    background: var(--accent-bright);
-    color: #061812;
+    background: var(--sv-live-fill, #3558b8);
+    color: #ffffff;
   }
 
   /* ── Modern Komuta Merkezi Hero Kartı ─────────────────────────────────────── */
@@ -1113,8 +1113,8 @@
   }
 
   .media-file-dl-btn.is-done {
-    color: var(--ok);
-    background: rgba(46, 230, 163, 0.1);
+    color: var(--text);
+    background: var(--accent-soft);
   }
 
   .media-ext-badge.is-pdf {
@@ -1128,8 +1128,8 @@
   }
 
   .media-ext-badge.is-sheet {
-    background: rgba(52, 211, 153, 0.15);
-    color: #34d399;
+    background: rgba(120, 201, 161, 0.14);
+    color: #78c9a1;
   }
 
   .media-ext-badge.is-slide {
@@ -1172,9 +1172,9 @@
   }
 
   .media-image-quick-dl.is-done {
-    background: rgba(16, 185, 129, 0.85);
-    border-color: rgba(167, 243, 208, 0.5);
-    color: #ffffff;
+    background: var(--accent);
+    border-color: var(--accent-border);
+    color: var(--accent-text);
   }
 
   .media-rich-card {
@@ -1505,8 +1505,8 @@
   }
 
   .mp-spinner.is-inverse {
-    border-color: color-mix(in srgb, var(--bg) 30%, transparent);
-    border-top-color: var(--bg);
+    border-color: color-mix(in srgb, var(--accent-text) 30%, transparent);
+    border-top-color: var(--accent-text);
   }
 
   .mp-bar {
@@ -1770,10 +1770,10 @@
     height: 42px;
     padding: 0;
     flex: none;
-    border: 0;
+    border: 1px solid var(--accent-border);
     border-radius: 999px;
-    background: var(--text);
-    color: var(--bg);
+    background: var(--accent);
+    color: var(--accent-text);
     transition:
       transform 0.14s ease,
       opacity 0.14s ease;

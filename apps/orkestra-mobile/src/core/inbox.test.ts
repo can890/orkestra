@@ -181,6 +181,42 @@ describe('buildInbox', () => {
     expect(model.snoozed.map((s) => s.row.primary.id)).toEqual(['a']);
     expect(model.visibleCount).toBe(1);
   });
+
+  it('hızlı durum süzgeçleri (çalışan, bekleyen, sabitli) ve canlı sayaçları doğru hesaplar', () => {
+    const base = {
+      conversations: [
+        conv('perm'),
+        conv('work'),
+        conv('pin'),
+        conv('idle'),
+      ],
+      sessions: {
+        perm: session('perm', { pendingPermissionCount: 1 }),
+        work: session('work', { isGenerating: true }),
+      },
+      projects,
+      pinnedKeys: ['p1::t-pin', 'p1::t-perm'],
+      now: NOW,
+    };
+
+    const all = buildInbox(base);
+    expect(all.counts).toEqual({ all: 4, working: 1, attention: 1, pinned: 2 });
+
+    const onlyWorking = buildInbox({ ...base, statusFilter: 'working' });
+    expect(onlyWorking.visibleCount).toBe(1);
+    expect(onlyWorking.working.map((r) => r.primary.id)).toEqual(['work']);
+    expect(onlyWorking.counts.all).toBe(4);
+
+    const onlyAttention = buildInbox({ ...base, statusFilter: 'attention' });
+    expect(onlyAttention.visibleCount).toBe(1);
+    expect(onlyAttention.attention.map((r) => r.primary.id)).toEqual(['perm']);
+
+    const onlyPinned = buildInbox({ ...base, statusFilter: 'pinned' });
+    expect(onlyPinned.visibleCount).toBe(2);
+    expect([...onlyPinned.attention, ...onlyPinned.pinned].map((r) => r.primary.id).sort()).toEqual(
+      ['perm', 'pin']
+    );
+  });
 });
 
 describe('zaman yardımcıları', () => {

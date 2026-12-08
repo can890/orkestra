@@ -1,21 +1,35 @@
-import { useState, useSyncExternalStore } from 'react';
+import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import type { AppSession } from '@/core/app-session';
 import type { ConnectionManager } from '@/core/connection-manager';
 import { describeStatus } from '@/core/connection-state';
 import { DEFAULT_DISCOVERY_URL } from '@/core/discovery';
+import { triggerHaptic } from '@/core/native-bridge';
 import { isValidAddress } from '@/core/pairing';
 import type { PairingRecord } from '@/core/pairing-store';
 import { getThemeMode, setThemeMode, subscribeTheme, type ThemeMode } from '@/core/theme';
-import { AgentNotificationsSection } from '../AgentNotificationsSection';
+import {
+  POCKET_TTS_EMOTIONS,
+  POCKET_TTS_VOICES,
+  TTS_PLAYBACK_RATES,
+  VOICE_PREVIEW_SENTENCE,
+  formatPlaybackRate,
+  voiceSpeech,
+} from '@/core/voice-speech';
+import type { RemoteApi } from '@/core/wire-client';
+import { AgentNotificationsSection, SwitchRow } from '../AgentNotificationsSection';
 import { ErrorNote, SovraMark } from '../components';
 import { useConnectionStatus } from '../hooks';
 import {
   CheckIcon,
   GlobeIcon,
+  HeadphonesIcon,
   LaptopIcon,
+  PlayIcon,
   PlusIcon,
   RefreshIcon,
   ServerIcon,
+  SquareStopIcon,
+  VolumeIcon,
   XIcon,
 } from '../icons';
 import { Button, Chip, Row, Section, Sheet, TopBar, useScrolled } from '../kit';
@@ -46,15 +60,23 @@ function hostEndpoint(host: PairingRecord): string {
 
 export function SettingsScreen(props: {
   session: AppSession;
+  api?: RemoteApi;
   record: PairingRecord;
   hosts: PairingRecord[];
   manager: ConnectionManager;
+  focusSection?: 'voice';
   onAddHost: () => void;
   /** Eski kenar çubuğu menüsü; artık çizilmez. */
   onOpenMenu?: () => void;
 }) {
   const status = useConnectionStatus(props.manager);
   const theme = useSyncExternalStore(subscribeTheme, getThemeMode, getThemeMode);
+  const voiceState = useSyncExternalStore(
+    voiceSpeech.subscribe,
+    voiceSpeech.getState,
+    voiceSpeech.getState
+  );
+  const voiceSectionRef = useRef<HTMLDivElement>(null);
   const { scrolled, onScroll } = useScrolled();
   const [unpairOpen, setUnpairOpen] = useState(false);
   const [addrOpen, setAddrOpen] = useState(false);
@@ -62,6 +84,45 @@ export function SettingsScreen(props: {
   const [addrError, setAddrError] = useState<string | null>(null);
   const [addrBusy, setAddrBusy] = useState(false);
   const [addrSaved, setAddrSaved] = useState(false);
+
+  useEffect(() => {
+    if (status.kind === 'connected' && props.api) {
+      void voiceSpeech.syncFromHost(props.api);
+    }
+  }, [props.api, status.kind]);
+
+  useEffect(() => {
+    if (props.focusSection !== 'voice') return;
+    const timer = setTimeout(() => {
+      voiceSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }, 80);
+    return () => clearTimeout(timer);
+  }, [props.focusSection]);
+
+  const voiceEngineLabel =
+    voiceState.engineMode === 'mac-pocket'
+      ? 'Mac Pocket TTS Türkçe aktif'
+      : voiceState.engineMode === 'mac-cloud'
+        ? 'Mac Bulut Sesi aktif'
+        : voiceState.engineMode === 'checking'
+          ? 'Ses motoru kontrol ediliyor…'
+          : 'Cihaz Türkçe Sesi (yedek)';
+
+  const previewPlayback = voiceState.playback?.isPreview ? voiceState.playback : null;
+
+  function toggleVoicePreview(voiceId: string): void {
+    triggerHaptic('light');
+    if (previewPlayback && previewPlayback.voiceId === voiceId) {
+      voiceSpeech.stop();
+      return;
+    }
+    void voiceSpeech.speak(props.api ?? null, '__voice-preview__', VOICE_PREVIEW_SENTENCE, {
+      isPreview: true,
+      voiceId,
+      emotion: voiceState.preferences.localTtsEmotion,
+      playbackRate: voiceState.preferences.ttsPlaybackRate,
+    });
+  }
 
   const hasDiscovery = Boolean(props.record.discoveryUrl ?? DEFAULT_DISCOVERY_URL);
   const statusTone = status.kind === 'connected' ? 'ok' : status.kind === 'failed' ? 'err' : 'warn';
@@ -207,6 +268,146 @@ export function SettingsScreen(props: {
               title="Bağlantıyı yenile"
               onClick={() => props.session.refresh()}
             />
+          </div>
+        </Section>
+
+        <Section title="Konuşan Yapay Zeka (Sesli Özet)" className="set-section">
+          <div ref={voiceSectionRef} className="voice-set-card">
+            <div
+              className={`voice-engine-badge${
+                voiceState.engineMode === 'mac-pocket'
+                  ? ' is-live'
+                  : voiceState.engineMode === 'mac-cloud'
+                    ? ' is-cloud'
+                    : ''
+              }`}
+              role="status"
+            >
+              <HeadphonesIcon size={15} />
+              <span>{voiceEngineLabel}</span>
+            </div>
+
+            <div className="sv-list">
+              <SwitchRow
+                checked={voiceState.preferences.autoSpeakReplies}
+                leading={<VolumeIcon size={20} />}
+                label="Yanıt bitince otomatik oku"
+                description="Açıkken tamamlanan her yeni asistan özeti kendiliğinden sesli okunur."
+                onChange={(checked) =>
+                  void voiceSpeech.updatePreferences(props.api ?? null, {
+                    autoSpeakReplies: checked,
+                  })
+                }
+              />
+            </div>
+
+            <p className="sv-label set-sublabel">Türkçe sesler</p>
+            <div className="voice-grid" role="radiogroup" aria-label="Türkçe ses seçimi">
+              {POCKET_TTS_VOICES.map((voice) => {
+                const selected = voiceState.preferences.localTtsVoice === voice.id;
+                const isPreviewing = previewPlayback?.voiceId === voice.id;
+                return (
+                  <div
+                    key={voice.id}
+                    className={`voice-pill${selected ? ' is-selected' : ''}`}
+                  >
+                    <button
+                      type="button"
+                      role="radio"
+                      aria-checked={selected}
+                      style={{
+                        flex: 1,
+                        minWidth: 0,
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: 2,
+                        padding: 0,
+                        border: 0,
+                        background: 'transparent',
+                        color: 'inherit',
+                        textAlign: 'left',
+                      }}
+                      onClick={() => {
+                        triggerHaptic('light');
+                        void voiceSpeech.updatePreferences(props.api ?? null, {
+                          localTtsVoice: voice.id,
+                        });
+                      }}
+                    >
+                      <span style={{ fontSize: 13.5, fontWeight: 650, lineHeight: 1.25 }}>
+                        {voice.name}
+                      </span>
+                      <span
+                        style={{
+                          fontSize: 11.5,
+                          opacity: 0.72,
+                          lineHeight: 1.25,
+                          whiteSpace: 'nowrap',
+                          overflow: 'hidden',
+                          textOverflow: 'ellipsis',
+                        }}
+                      >
+                        {voice.description}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      className={`voice-preview-btn${isPreviewing ? ' is-playing' : ''}`}
+                      aria-label={isPreviewing ? `${voice.name} önizlemeyi durdur` : `${voice.name} sesini önizle`}
+                      title="Önizle"
+                      onClick={() => toggleVoicePreview(voice.id)}
+                    >
+                      {isPreviewing && previewPlayback?.status === 'loading' ? (
+                        <span className="spinner xs" aria-hidden="true" />
+                      ) : isPreviewing ? (
+                        <SquareStopIcon size={14} />
+                      ) : (
+                        <PlayIcon size={14} />
+                      )}
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+
+            <p className="sv-label set-sublabel">Konuşma modu</p>
+            <div className="voice-mood-row" role="radiogroup" aria-label="Konuşma modu">
+              {POCKET_TTS_EMOTIONS.map((mood) => (
+                <Chip
+                  key={mood.id}
+                  selected={voiceState.preferences.localTtsEmotion === mood.id}
+                  onClick={() =>
+                    void voiceSpeech.updatePreferences(props.api ?? null, {
+                      localTtsEmotion: mood.id,
+                    })
+                  }
+                >
+                  {mood.label}
+                </Chip>
+              ))}
+            </div>
+
+            <p className="sv-label set-sublabel">Okuma hızı</p>
+            <div className="voice-rate-row" role="radiogroup" aria-label="Okuma hızı">
+              {TTS_PLAYBACK_RATES.map((rate) => (
+                <Chip
+                  key={rate}
+                  selected={Math.abs(voiceState.preferences.ttsPlaybackRate - rate) < 0.02}
+                  onClick={() =>
+                    void voiceSpeech.updatePreferences(props.api ?? null, {
+                      ttsPlaybackRate: rate,
+                    })
+                  }
+                >
+                  {formatPlaybackRate(rate)}
+                </Chip>
+              ))}
+            </div>
+
+            <ErrorNote message={voiceState.lastError} />
+            <p className="set-note">
+              Seçimler Mac ile eşitlenir; Mac çevrimdışıysa telefon yerleşik Türkçe sesi kullanır.
+            </p>
           </div>
         </Section>
 

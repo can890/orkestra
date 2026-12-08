@@ -11,6 +11,12 @@ import {
 } from '@/core/agent-notifications/native';
 import { agentNotificationPrefs } from '@/core/agent-notifications/preferences';
 import { AgentNotificationSync } from '@/core/agent-notifications/sync';
+import {
+  DEFAULT_REMOTE_CATALOG,
+  buildOrchestraSettings,
+  mapRemoteAgentCatalog,
+  type RemoteCatalogAgent,
+} from '@/core/agent-team';
 import { AppSession } from '@/core/app-session';
 import { openConversation } from '@/core/conversation-session';
 import {
@@ -30,6 +36,7 @@ import {
   mapHistoryPage,
   mapNotifications,
   mapProjects,
+  mapRemoteSkills,
   mapSessionSummaries,
   mapTasks,
   mapUsage,
@@ -40,6 +47,7 @@ import {
   type NotificationView,
   type ProjectView,
   type ProviderUsageView,
+  type RemoteSkillView,
   type SessionSummaryView,
   type TaskView,
 } from '@/core/mappers';
@@ -51,12 +59,15 @@ import { createDeviceSecureStore } from '@/core/secure-store';
 import { getSnooze, useTaskSnoozes } from '@/core/task-snoozes';
 import { initTheme } from '@/core/theme';
 import { TranscriptStore } from '@/core/transcript-store';
+import { voiceSpeech } from '@/core/voice-speech';
 import {
   FREE_CHAT_PROJECT_ID,
   LOCAL_HOST,
+  MAC_UPDATE_REQUIRED_NOTE,
   REMOTE_TOPICS,
   RemoteCallError,
   describeCallError,
+  isUnsupportedProcedureError,
   topicOf,
   unwrapResult,
   type LiveSubscription,
@@ -65,7 +76,13 @@ import {
 import { ConnectionBanner, GlobalPermissionBanner, Loading, SovraMark } from './ui/components';
 import { CreateModal, type CreateMode } from './ui/CreateModal';
 import { useConnectionStatus, useLive, useQuery } from './ui/hooks';
-import { FolderIcon, GaugeIcon, MessageSquareIcon, SettingsIcon } from './ui/icons';
+import {
+  FolderIcon,
+  GaugeIcon,
+  LayoutGridIcon,
+  MessageSquareIcon,
+  SettingsIcon,
+} from './ui/icons';
 import { TabBar, type TabId } from './ui/kit';
 import { NewChatSheet, type NewChatRequest } from './ui/NewChatSheet';
 import { NotificationsSheet } from './ui/NotificationsSheet';
@@ -78,6 +95,7 @@ import { ConversationsScreen, TasksScreen } from './ui/screens/BrowseScreens';
 import { ChatScreen } from './ui/screens/ChatScreen';
 import { HomeScreen } from './ui/screens/HomeScreen';
 import { PairingScreen } from './ui/screens/PairingScreen';
+import { PanoScreen } from './ui/screens/PanoScreen';
 import { ProjectsScreen } from './ui/screens/ProjectsScreen';
 import { SettingsScreen } from './ui/screens/SettingsScreen';
 
@@ -373,12 +391,21 @@ function PairedWorkbench(props: {
     }
   }, [record.hostId]);
 
-  const [newChat, setNewChat] = useState<{ open: boolean; projectId: string | null }>({
+  const [newChat, setNewChat] = useState<{
+    open: boolean;
+    projectId: string | null;
+    mode: 'single' | 'team';
+  }>({
     open: false,
     projectId: null,
+    mode: 'single',
   });
   const [newChatBusy, setNewChatBusy] = useState(false);
   const [newChatError, setNewChatError] = useState<string | null>(null);
+  const [catalogAgents, setCatalogAgents] = useState<RemoteCatalogAgent[]>([
+    ...DEFAULT_REMOTE_CATALOG,
+  ]);
+  const [remoteSkills, setRemoteSkills] = useState<RemoteSkillView[]>([]);
 
   // Android native geri tuşu/hareketi: önce açık katman/alt sayfa, sonra aktif ekran modalı, sonra önceki ekran
   useEffect(() => {
@@ -537,6 +564,35 @@ function PairedWorkbench(props: {
     agentNotifySyncRef.current.sync(agentNotifyPrefs, state.hosts, phoneControlStatus.enabled);
   }, [agentNotifyPrefs, state.hosts, phoneControlStatus.enabled]);
   const nativeAgentAlerts = agentNotifyPrefs.enabled && isAgentNotificationBridgeAvailable();
+
+  // Bağlantı kurulduğunda Mac'teki sesli özet (Pocket TTS), ajan kataloğu ve becerileri eşitle.
+  useEffect(() => {
+    if (status.kind !== 'connected') return;
+    void voiceSpeech.syncFromHost(api);
+    let active = true;
+    void api
+      .call('agents.listRemoteCatalog', undefined)
+      .then((raw) => {
+        if (!active) return;
+        const mapped = mapRemoteAgentCatalog(unwrapResult(raw));
+        if (mapped.length > 0) setCatalogAgents(mapped);
+      })
+      .catch(() => {
+        // Eski Mac'lerde varsayılan katalog kullanılır.
+      });
+    void api
+      .call('skills.listRemoteInstalled', undefined)
+      .then((raw) => {
+        if (!active) return;
+        setRemoteSkills(mapRemoteSkills(unwrapResult(raw)));
+      })
+      .catch(() => {
+        // Eski Mac'lerde sessizce boş bırak.
+      });
+    return () => {
+      active = false;
+    };
+  }, [api, record.hostId, status.kind]);
 
   // Ön planda açık sohbet: yerel servis o sohbetin uyarısını göstermez.
   useEffect(() => {
@@ -748,10 +804,13 @@ function PairedWorkbench(props: {
     };
   }, [api, record.hostId, status.kind, allConversations.data]);
 
-  const openNewChat = useCallback((projectId?: string | null) => {
-    setNewChatError(null);
-    setNewChat({ open: true, projectId: projectId ?? null });
-  }, []);
+  const openNewChat = useCallback(
+    (projectId?: string | null, mode: 'single' | 'team' = 'single') => {
+      setNewChatError(null);
+      setNewChat({ open: true, projectId: projectId ?? null, mode });
+    },
+    []
+  );
 
   /** Projeler ekranlarının "yeni" düğmeleri: görev → yeni sohbet sayfası, proje → proje formu. */
   const openCreate = useCallback(
@@ -817,7 +876,7 @@ function PairedWorkbench(props: {
 
         const projectName = target.name;
         const workspaceId = target.repositoryWorkspaceId ?? undefined;
-        if (!prompt) {
+        if (!prompt && !request.team) {
           const untouched = conversations.find(
             (c) =>
               c.projectId === target.id &&
@@ -845,7 +904,11 @@ function PairedWorkbench(props: {
 
         const taskId = newMobileUuid();
         const conversationId = newMobileUuid();
-        const title = prompt ? titleFromPrompt(prompt) : 'Yeni sohbet';
+        const title = prompt
+          ? titleFromPrompt(prompt)
+          : request.team
+            ? request.team.blueprint.presetName
+            : 'Yeni sohbet';
         unwrapResult(
           await api.call('tasks.createTask', {
             id: taskId,
@@ -858,7 +921,8 @@ function PairedWorkbench(props: {
                 provider: providerId,
                 title,
                 type: 'acp',
-                ...(prompt ? { initialPrompt: prompt } : {}),
+                // Ajan Takımı modunda ilk istemi orkestra kaydından SONRA gönder ki şef bağlamı eklensin.
+                ...(!request.team && prompt ? { initialPrompt: prompt } : {}),
               },
             },
             workspaceConfig: {
@@ -870,6 +934,45 @@ function PairedWorkbench(props: {
             },
           })
         );
+        if (request.team) {
+          const settings = buildOrchestraSettings(request.team.blueprint, catalogAgents, {
+            maxParallel: request.team.maxParallel,
+            isolateWorktrees: request.team.isolateWorktrees,
+            autoApproveWorkers: request.team.autoApproveWorkers,
+          });
+          try {
+            unwrapResult(
+              await api.call('conversations.orchestra.register', {
+                conversationId,
+                projectId: target.id,
+                taskId,
+                settings,
+              })
+            );
+          } catch (regErr) {
+            if (isUnsupportedProcedureError(regErr)) {
+              throw new RemoteCallError(MAC_UPDATE_REQUIRED_NOTE, 'NOT_ALLOWED');
+            }
+            throw regErr;
+          }
+          if (prompt) {
+            try {
+              unwrapResult(
+                await api.call('conversations.acp.attach', { conversationId })
+              );
+              unwrapResult(
+                await api.call('conversations.acp.sendPrompt', {
+                  conversationId,
+                  promptId: newMobileUuid(),
+                  prompt: { text: prompt, mobileDelivery: true },
+                  placement: 'auto',
+                })
+              );
+            } catch {
+              // Sohbet açılınca kullanıcı yeniden gönderebilir.
+            }
+          }
+        }
         handleSelectAgent(providerId);
         allConversations.reload();
         push({
@@ -892,7 +995,7 @@ function PairedWorkbench(props: {
         setNewChatBusy(false);
       }
     },
-    [api, projectList, conversations, handleSelectAgent, allConversations, push]
+    [api, projectList, conversations, catalogAgents, handleSelectAgent, allConversations, push]
   );
 
   const activeChatRoute = useMemo(() => {
@@ -1069,16 +1172,26 @@ function PairedWorkbench(props: {
     allConversations.reload();
   }, [handoffQuery, allConversations]);
 
+  const activeWorkingCount = useMemo(
+    () =>
+      buildActiveWorkList(conversations, sessions).filter(
+        (item) => item.working && item.chatCapable
+      ).length,
+    [conversations, sessions]
+  );
+
   const activeTab: TabId | null =
     route.name === 'home'
       ? 'home'
-      : route.name === 'projects' || route.name === 'tasks' || route.name === 'conversations'
-        ? 'projects'
-        : route.name === 'accounts'
-          ? 'accounts'
-          : route.name === 'settings'
-            ? 'settings'
-            : null;
+      : route.name === 'pano'
+        ? 'pano'
+        : route.name === 'projects' || route.name === 'tasks' || route.name === 'conversations'
+          ? 'projects'
+          : route.name === 'accounts'
+            ? 'accounts'
+            : route.name === 'settings'
+              ? 'settings'
+              : null;
 
   const firstPermItem = pendingPermissionItems[0];
 
@@ -1110,6 +1223,7 @@ function PairedWorkbench(props: {
       <div className="content">
         {route.name === 'home' ? (
           <HomeScreen
+            api={api}
             projects={projectList}
             projectsLoading={projects.loading && projectList.length === 0}
             projectsError={projects.error}
@@ -1126,7 +1240,8 @@ function PairedWorkbench(props: {
             selectedAgentId={selectedAgentId}
             onOpenHostSwitcher={() => setHostSwitcherOpen(true)}
             onOpenNotifications={() => setNotificationsOpen(true)}
-            onOpenNewChat={() => openNewChat(null)}
+            onOpenNewChat={() => openNewChat(null, 'single')}
+            onOpenNewTeam={() => openNewChat(null, 'team')}
             onOpenConversation={(target) =>
               push({
                 name: 'chat',
@@ -1142,6 +1257,32 @@ function PairedWorkbench(props: {
             }
             onOpenProject={(projectId, projectName) =>
               push({ name: 'tasks', projectId, projectName })
+            }
+          />
+        ) : null}
+
+        {route.name === 'pano' ? (
+          <PanoScreen
+            api={api}
+            connected={status.kind === 'connected'}
+            hostName={activeHostName}
+            projects={projectList}
+            conversations={conversations}
+            sessions={sessions}
+            snoozes={snoozes.items}
+            agentNames={agentNames}
+            onOpenConversation={(target) =>
+              push({
+                name: 'chat',
+                conversationId: target.conversation.id,
+                title: target.conversation.title,
+                providerId: target.conversation.providerId,
+                projectId: target.projectId,
+                projectName: target.projectName ?? undefined,
+                taskId: target.taskId,
+                taskName: target.taskName,
+                workspaceId: target.workspaceId ?? undefined,
+              })
             }
           />
         ) : null}
@@ -1207,6 +1348,11 @@ function PairedWorkbench(props: {
             taskName={activeChatRoute.taskName}
             workspaceId={activeChatRoute.workspaceId}
             siblingConversations={siblingConversations}
+            allConversations={conversations}
+            projects={projectList}
+            sessions={sessions}
+            catalogAgents={catalogAgents}
+            remoteSkills={remoteSkills}
             agentNames={agentNames}
             accounts={accountList}
             providerUsage={usage}
@@ -1217,6 +1363,7 @@ function PairedWorkbench(props: {
             onRefreshHandoffs={refreshHandoffsAndConversations}
             onRefreshUsage={() => setUsageTick((v) => v + 1)}
             onRegisterBackHandler={registerChildBackHandler}
+            onOpenVoiceSettings={() => push({ name: 'settings', section: 'voice' })}
             onSwitchConversation={replace}
             back={back}
           />
@@ -1224,6 +1371,8 @@ function PairedWorkbench(props: {
 
         {route.name === 'accounts' ? (
           <AccountsScreen
+            api={api}
+            connected={status.kind === 'connected'}
             accounts={accountList}
             accountsLoading={accounts.loading}
             accountsError={accounts.error}
@@ -1239,9 +1388,11 @@ function PairedWorkbench(props: {
         {route.name === 'settings' ? (
           <SettingsScreen
             session={session}
+            api={api}
             record={record}
             hosts={state.hosts}
             manager={manager}
+            focusSection={route.section}
             onAddHost={() => setAddingHost(true)}
           />
         ) : null}
@@ -1276,6 +1427,13 @@ function PairedWorkbench(props: {
               label: 'Sohbetler',
               icon: <MessageSquareIcon size={22} />,
               dot: activeTab !== 'home' && pendingPermissionItems.length > 0 ? 'warn' : null,
+            },
+            {
+              id: 'pano',
+              label: 'Pano',
+              icon: <LayoutGridIcon size={22} />,
+              dot:
+                pendingPermissionItems.length > 0 || activeWorkingCount > 0 ? 'warn' : null,
             },
             { id: 'projects', label: 'Projeler', icon: <FolderIcon size={22} /> },
             {
@@ -1313,7 +1471,9 @@ function PairedWorkbench(props: {
         conversations={conversations}
         usage={usage}
         agentNames={agentNames}
+        catalogAgents={catalogAgents}
         initialProjectId={newChat.projectId}
+        initialMode={newChat.mode}
         busy={newChatBusy}
         error={newChatError}
         onClose={() => setNewChat((prev) => ({ ...prev, open: false }))}
