@@ -4,6 +4,7 @@ import {
   type HostRef,
 } from '@orkestra/core/primitives/host/api';
 import {
+  adoptMainMachineAsWorkSlot,
   ensureColabQwenReady,
   getColabQwenStatus,
   refreshColabQwenStatus,
@@ -208,6 +209,10 @@ export function createAgentsWireController(options: CreateAgentsWireControllerOp
         machine: input.gpu,
         ...(input.account ? { account: input.account } : {}),
       }).catch(() => undefined);
+      return withWorkSlot(getColabQwenStatus());
+    },
+    colabWorkAdopt: async () => {
+      adoptMainMachineAsWorkSlot();
       return withWorkSlot(getColabQwenStatus());
     },
     colabWorkStop: async () => {

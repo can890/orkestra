@@ -149,6 +149,7 @@ export const colabQwenStatusSchema = z.object({
       active: z.boolean(),
       phase: z.enum(['stopped', 'starting', 'running', 'stopping', 'error']),
       account: z.string().nullable(),
+      session: z.string().optional(),
       machine: colabGpuTierSchema.nullable(),
       stageLabel: z.string(),
       error: z.string().nullable(),
@@ -333,6 +334,10 @@ export const agentsContract = defineContract({
     output: colabQwenStatusSchema,
   }),
   colabWorkStop: procedure({
+    input: z.void(),
+    output: colabQwenStatusSchema,
+  }),
+  colabWorkAdopt: procedure({
     input: z.void(),
     output: colabQwenStatusSchema,
   }),

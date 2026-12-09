@@ -9,11 +9,13 @@ import {
 } from './accounts';
 import { buildColabNewArgs, colabMachineDisplayName } from './machines';
 import {
-  COLAB_QWEN_SESSION,
   getColabComputeConfig,
+  getColabQwenStatus,
   getMainColabAccount,
+  getMainColabSession,
   mainColabBinary,
   parseColabUsage,
+  releaseMainMachineForWork,
   resolveColabBinary,
 } from './runtime';
 import {
@@ -51,22 +53,46 @@ function workBinary(account: string | null): string {
 /** Komutların gideceği makine: çalışma makinesi açıksa o, değilse ana makine. */
 export function resolveColabComputeTarget(session?: string): { colabBin: string; session: string } {
   const explicit = session?.trim();
-  if (explicit && explicit !== COLAB_WORK_SESSION && explicit !== COLAB_QWEN_SESSION) {
+  const mainSession = getMainColabSession();
+  const work = readColabWorkSlotStatus();
+  if (explicit && explicit !== work.session && explicit !== mainSession) {
     return { colabBin: mainColabBinary(), session: explicit };
   }
-  const work = readColabWorkSlotStatus();
-  if (work.active && explicit !== COLAB_QWEN_SESSION) {
-    return { colabBin: workBinary(work.account), session: COLAB_WORK_SESSION };
+  if (work.active && explicit !== mainSession) {
+    return { colabBin: workBinary(work.account), session: work.session };
   }
-  return { colabBin: mainColabBinary(), session: COLAB_QWEN_SESSION };
+  return { colabBin: mainColabBinary(), session: mainSession };
 }
 
-async function stopWorkVm(account: string | null): Promise<void> {
+async function stopWorkVm(account: string | null, session: string): Promise<void> {
   const bin = workBinary(account);
-  await closeColabSshMaster(bin, COLAB_WORK_SESSION).catch(() => undefined);
-  await execFileAsync(bin, ['stop', '-s', COLAB_WORK_SESSION], { timeoutMs: 45_000 }).catch(
-    () => undefined
-  );
+  await closeColabSshMaster(bin, session).catch(() => undefined);
+  await execFileAsync(bin, ['stop', '-s', session], { timeoutMs: 45_000 }).catch(() => undefined);
+}
+
+/**
+ * Açık ana makineyi (yapay zekâ çalışmıyorsa) kapatmadan çalışma alanı yapar. Makine aynen
+ * açık kalır; yapay zekâ için sonra ayrı bir makine açılabilir.
+ */
+export function adoptMainMachineAsWorkSlot(): ColabWorkSlotStatus | null {
+  const current = readColabWorkSlotStatus();
+  if (current.active || current.phase === 'starting') return null;
+  const released = releaseMainMachineForWork();
+  if (!released) return null;
+  const machineName = released.machine ? colabMachineDisplayName(released.machine) : 'Colab';
+  return writeColabWorkSlotStatus({
+    active: true,
+    phase: 'running',
+    account: released.account,
+    session: released.session,
+    machine: released.machine,
+    stageLabel: `${colabAccountLabel(released.account ?? DEFAULT_COLAB_ACCOUNT_ID)} · ${machineName}`,
+    error: null,
+    hardware: released.hardware,
+    guardActive: released.guardActive,
+    startedAt: Date.now(),
+    startBalance: released.startBalance ?? getColabQwenStatus().balanceUnits,
+  });
 }
 
 export function startColabWorkSlot(options: {
@@ -98,7 +124,7 @@ export function startColabWorkSlot(options: {
       // Farklı hesap ya da makine seçildiyse açık olanı kapat.
       if (prev.active && (prev.account !== accountId || prev.machine !== options.machine)) {
         writeColabWorkSlotStatus({ stageLabel: 'Önceki çalışma makinesi kapatılıyor...' });
-        await stopWorkVm(prev.account);
+        await stopWorkVm(prev.account, prev.session);
       }
 
       const bin = workBinary(accountId);
@@ -108,7 +134,8 @@ export function startColabWorkSlot(options: {
         prev.account === accountId &&
         prev.machine === options.machine &&
         sessions.code === 0 &&
-        new RegExp(`\\[${COLAB_WORK_SESSION}\\]`).test(sessions.stdout);
+        new RegExp(`\\[${prev.session}\\]`).test(sessions.stdout);
+      const session = alreadyOpen ? prev.session : COLAB_WORK_SESSION;
 
       if (!alreadyOpen) {
         writeColabWorkSlotStatus({
@@ -116,11 +143,9 @@ export function startColabWorkSlot(options: {
           machine: options.machine,
           stageLabel: `${colabAccountLabel(pick.id)} · ${colabMachineDisplayName(options.machine)} açılıyor...`,
         });
-        const created = await execFileAsync(
-          bin,
-          buildColabNewArgs(COLAB_WORK_SESSION, options.machine),
-          { timeoutMs: 120_000 }
-        );
+        const created = await execFileAsync(bin, buildColabNewArgs(session, options.machine), {
+          timeoutMs: 120_000,
+        });
         if (created.code !== 0) {
           const detail = (created.stderr || created.stdout).trim().split('\n').slice(-2).join(' ');
           throw new Error(
@@ -133,8 +158,8 @@ export function startColabWorkSlot(options: {
 
       const config = getColabComputeConfig();
       const [hardware, guardOk, usage] = await Promise.all([
-        inspectColabHardwareViaSsh(bin, COLAB_WORK_SESSION).catch(() => null),
-        deployColabVmGuardianViaSsh(bin, COLAB_WORK_SESSION, {
+        inspectColabHardwareViaSsh(bin, session).catch(() => null),
+        deployColabVmGuardianViaSsh(bin, session, {
           computeIdleTimeoutMinutes: config.computeIdleTimeoutMinutes,
           aiIdleTimeoutMinutes: config.aiIdleTimeoutMinutes,
           touchComputeActivity: true,
@@ -147,6 +172,7 @@ export function startColabWorkSlot(options: {
         active: true,
         phase: 'running',
         account: accountId,
+        session,
         machine: options.machine,
         stageLabel: `${colabAccountLabel(pick.id)} · ${colabMachineDisplayName(options.machine)}`,
         error: pick.switchedFrom
@@ -175,10 +201,11 @@ export function startColabWorkSlot(options: {
 export async function stopColabWorkSlot(): Promise<ColabWorkSlotStatus> {
   const prev = readColabWorkSlotStatus();
   writeColabWorkSlotStatus({ phase: 'stopping', stageLabel: 'Çalışma makinesi kapatılıyor...' });
-  await stopWorkVm(prev.account);
+  await stopWorkVm(prev.account, prev.session);
   return writeColabWorkSlotStatus({
     active: false,
     phase: 'stopped',
+    session: COLAB_WORK_SESSION,
     stageLabel: 'Çalışma makinesi kapalı',
     error: null,
     hardware: null,
@@ -196,10 +223,11 @@ export async function refreshColabWorkSlot(): Promise<ColabWorkSlotStatus> {
     timeoutMs: 15_000,
   }).catch(() => null);
   if (!res || res.code !== 0) return prev;
-  if (new RegExp(`\\[${COLAB_WORK_SESSION}\\]`).test(res.stdout)) return prev;
+  if (new RegExp(`\\[${prev.session}\\]`).test(res.stdout)) return prev;
   return writeColabWorkSlotStatus({
     active: false,
     phase: 'stopped',
+    session: COLAB_WORK_SESSION,
     stageLabel: 'Çalışma makinesi boşta kaldığı için kapandı',
     hardware: null,
     guardActive: false,

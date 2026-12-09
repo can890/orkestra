@@ -5,6 +5,7 @@ import { basename, dirname, posix } from 'node:path';
 import {
   beginColabComputeJob,
   COLAB_QWEN_SESSION,
+  getMainColabSession,
   endColabComputeJob,
   getColabQwenStatus,
   noteRemoteBackgroundJobStarted,
@@ -193,7 +194,7 @@ function buildPayloadExecution(options: {
 
 async function assertActiveColabSession(colabBin: string, session: string): Promise<void> {
   const status = getColabQwenStatus();
-  if (status.activeSession && session === COLAB_QWEN_SESSION) {
+  if (status.activeSession && session === getMainColabSession()) {
     return;
   }
 
