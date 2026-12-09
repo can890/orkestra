@@ -3,6 +3,7 @@ import {
   buildQwenColabEnv,
   enrichQwenColabUpdate,
   localizeQwenColabOptions,
+  normalizeQwenColabUsageUpdate,
   plugin,
 } from './index';
 import {
@@ -11,6 +12,7 @@ import {
   COLAB_QWEN_UNCENSORED_MODEL_ID,
   isStopMachineIntent,
   parseColabUsage,
+  parseLiveColabSlotUsage,
   patchQwen4ChatTemplate,
   resolveCachedChatTemplate,
   variantFromModelId,
@@ -25,6 +27,8 @@ describe('qwen-colab plugin', () => {
     expect(env.ANTHROPIC_DEFAULT_HAIKU_MODEL).toBe(COLAB_QWEN_UNCENSORED_MODEL_ID);
     expect(env.CLAUDE_CODE_OAUTH_TOKEN).toBe('');
     expect(env.ANTHROPIC_API_KEY).toBe('');
+    expect(env.CLAUDE_CODE_MAX_OUTPUT_TOKENS).toBe('64000');
+    expect(env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE).toBe('58');
   });
 
   it('localizes model options to both Original and Heretic v2 Uncensored Qwen 4', () => {
@@ -81,6 +85,33 @@ describe('qwen-colab plugin', () => {
     expect(resolveCachedChatTemplate({ HOME: '/tmp/test-home' })).toBe(
       '/tmp/test-home/.local/share/sovra-colab-qwen4/qwen4-chat-template.jinja'
     );
+  });
+
+  it('parses live llama-server slot usage and normalizes usage_update against real context window', () => {
+    const slot = parseLiveColabSlotUsage([
+      {
+        n_ctx: 262_144,
+        is_processing: true,
+        n_prompt_tokens: 66_000,
+        n_prompt_tokens_cache: 62_000,
+        next_token: [{ n_decoded: 4_000 }],
+      },
+    ]);
+    expect(slot).toEqual({
+      contextUsed: 70_000,
+      contextSize: 262_144,
+      isProcessing: true,
+    });
+
+    const normalized = normalizeQwenColabUsageUpdate(
+      { sessionUpdate: 'usage_update', used: 66_000, size: 1_000_000 },
+      262_144
+    );
+    expect(normalized).toEqual({
+      sessionUpdate: 'usage_update',
+      used: 66_000,
+      size: 262_144,
+    });
   });
 
   it('exposes expected metadata', () => {

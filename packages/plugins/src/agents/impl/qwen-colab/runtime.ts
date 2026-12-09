@@ -6,6 +6,7 @@ import { dirname, join } from 'node:path';
 export const COLAB_QWEN_SESSION = 'qwen4';
 export const COLAB_QWEN_PORT = 8099;
 export const COLAB_QWEN_BASE_URL = `http://127.0.0.1:${COLAB_QWEN_PORT}`;
+export const COLAB_QWEN_DEFAULT_CONTEXT_WINDOW = 262_144;
 export const COLAB_QWEN_ORIGINAL_MODEL_ID = 'qwen4-original';
 export const COLAB_QWEN_UNCENSORED_MODEL_ID = 'qwen4-uncensored';
 /** Geriye dönük varsayılan model kimliği (orijinal tam güç kodlama). */
@@ -383,6 +384,63 @@ export async function checkLocalQwenServerHealth(timeoutMs = 2000): Promise<bool
     return text.includes('ok');
   } catch {
     return false;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export interface LiveColabSlotUsage {
+  contextUsed: number;
+  contextSize: number;
+  isProcessing: boolean;
+}
+
+export function parseLiveColabSlotUsage(slots: unknown): LiveColabSlotUsage | null {
+  if (!Array.isArray(slots) || slots.length === 0) return null;
+  type RawSlot = {
+    n_ctx?: number;
+    is_processing?: boolean;
+    n_prompt_tokens?: number;
+    n_prompt_tokens_cache?: number;
+    next_token?: Array<{ n_decoded?: number }>;
+  };
+  const typed = slots as RawSlot[];
+  const slot = typed.find((s) => s && s.is_processing) ?? typed[0];
+  const contextSize = typeof slot?.n_ctx === 'number' && slot.n_ctx > 0 ? Math.round(slot.n_ctx) : 0;
+  if (contextSize <= 0) return null;
+
+  const promptTokens = Math.max(
+    typeof slot?.n_prompt_tokens === 'number' && slot.n_prompt_tokens > 0 ? slot.n_prompt_tokens : 0,
+    typeof slot?.n_prompt_tokens_cache === 'number' && slot.n_prompt_tokens_cache > 0
+      ? slot.n_prompt_tokens_cache
+      : 0
+  );
+  const decodedTokens =
+    Array.isArray(slot?.next_token) &&
+    typeof slot.next_token[0]?.n_decoded === 'number' &&
+    slot.next_token[0].n_decoded > 0
+      ? slot.next_token[0].n_decoded
+      : 0;
+
+  return {
+    contextUsed: Math.min(contextSize, Math.max(0, Math.round(promptTokens + decodedTokens))),
+    contextSize,
+    isProcessing: Boolean(slot?.is_processing),
+  };
+}
+
+export async function fetchLiveColabSlotUsage(timeoutMs = 1800): Promise<LiveColabSlotUsage | null> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(`${COLAB_QWEN_BASE_URL}/slots`, {
+      signal: controller.signal,
+    });
+    if (!res.ok) return null;
+    const raw: unknown = await res.json();
+    return parseLiveColabSlotUsage(raw);
+  } catch {
+    return null;
   } finally {
     clearTimeout(timer);
   }
@@ -790,7 +848,7 @@ start_llama_server() {
     -ngl 999 \
     -fa on \
     -ctk q8_0 -ctv q8_0 \
-    -c 131072 \
+    -c ${useCompactQuant ? 131072 : 262144} \
     -np 1 \
     --host 127.0.0.1 --port ${COLAB_QWEN_PORT} \
     --alias ${aliasId} \

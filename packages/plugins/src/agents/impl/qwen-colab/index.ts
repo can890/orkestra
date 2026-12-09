@@ -28,9 +28,11 @@ import { buildClaudeSessionMcp } from '../claude/session-mcp';
 import { buildClaudeTrustBehavior } from '../claude/trust';
 import {
   COLAB_QWEN_BASE_URL,
+  COLAB_QWEN_DEFAULT_CONTEXT_WINDOW,
   COLAB_QWEN_ORIGINAL_MODEL_ID,
   COLAB_QWEN_UNCENSORED_MODEL_ID,
   ensureColabQwenReady,
+  fetchLiveColabSlotUsage,
   getColabQwenStatus,
   isStopMachineIntent,
   resolveColabBinary,
@@ -43,14 +45,14 @@ const models = {
   [COLAB_QWEN_ORIGINAL_MODEL_ID]: {
     name: 'Qwen 4 35B Orijinal (Kodlama)',
     description:
-      'Sıfır hasarlı resmi Qwen 4 35B; en keskin kodlama, en düzgün dil ve 128 bin bağlam (Colab G4/A100).',
-    modelFeatures: { contextWindowSize: 131072, intelligence: 5, speed: 5 },
+      'Sıfır hasarlı resmi Qwen 4 35B; en keskin kodlama, en düzgün dil ve 256 bin bağlam (Colab G4/A100).',
+    modelFeatures: { contextWindowSize: 262144, intelligence: 5, speed: 5 },
   },
   [COLAB_QWEN_UNCENSORED_MODEL_ID]: {
     name: 'Qwen 4 35B Sansürsüz (Heretic v2)',
     description:
-      'Orijinal Qwen 4 üzerine zekâ korumalı cerrahi Heretic v2 yaması (KL 0,055); yüksek zekâ + sansürsüz.',
-    modelFeatures: { contextWindowSize: 131072, intelligence: 4, speed: 5 },
+      'Orijinal Qwen 4 üzerine zekâ korumalı cerrahi Heretic v2 yaması (KL 0,055); yüksek zekâ + sansürsüz + 256 bin bağlam.',
+    modelFeatures: { contextWindowSize: 262144, intelligence: 4, speed: 5 },
   },
 };
 
@@ -80,6 +82,18 @@ export function localizeQwenColabOptions(options: SessionConfigOption[] | null |
   );
 }
 
+export function normalizeQwenColabUsageUpdate<
+  T extends { sessionUpdate: 'usage_update'; used: number; size: number },
+>(update: T, liveContextSize: number): T {
+  const effectiveSize = liveContextSize > 0 ? liveContextSize : COLAB_QWEN_DEFAULT_CONTEXT_WINDOW;
+  const effectiveUsed = Math.max(0, Math.min(effectiveSize, Math.round(update.used || 0)));
+  return {
+    ...update,
+    used: effectiveUsed,
+    size: effectiveSize,
+  };
+}
+
 export function buildQwenColabEnv(
   env: Record<string, string> | undefined
 ): Record<string, string> {
@@ -93,6 +107,8 @@ export function buildQwenColabEnv(
     ANTHROPIC_DEFAULT_SONNET_MODEL: COLAB_QWEN_ORIGINAL_MODEL_ID,
     ANTHROPIC_DEFAULT_HAIKU_MODEL: COLAB_QWEN_UNCENSORED_MODEL_ID,
     ANTHROPIC_MODEL: COLAB_QWEN_ORIGINAL_MODEL_ID,
+    CLAUDE_CODE_MAX_OUTPUT_TOKENS: '64000',
+    CLAUDE_AUTOCOMPACT_PCT_OVERRIDE: '58',
     CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
   };
 }
@@ -212,6 +228,8 @@ export const provider = registerPluginBehavior(plugin, {
     connect(io, toClient) {
       let activeClient: Client | null = null;
       const sessionVariants = new Map<string, ColabQwenVariant>();
+      let liveContextWindowSize = COLAB_QWEN_DEFAULT_CONTEXT_WINDOW;
+      const lastEmittedUsage = new Map<string, { used: number; size: number }>();
 
       const agent = connectStdioAcp(io, (raw) => {
         const client = toClient(raw);
@@ -221,22 +239,58 @@ export const provider = registerPluginBehavior(plugin, {
             if (key === 'sessionUpdate')
               return (params: Parameters<typeof client.sessionUpdate>[0]) => {
                 const update = params.update;
-                return client.sessionUpdate({
-                  ...params,
-                  update:
-                    update.sessionUpdate === 'config_option_update'
-                      ? {
-                          ...update,
-                          configOptions: localizeQwenColabOptions(update.configOptions) ?? [],
-                        }
-                      : update,
-                });
+                if (update.sessionUpdate === 'config_option_update') {
+                  return client.sessionUpdate({
+                    ...params,
+                    update: {
+                      ...update,
+                      configOptions: localizeQwenColabOptions(update.configOptions) ?? [],
+                    },
+                  });
+                }
+                if (update.sessionUpdate === 'usage_update') {
+                  const normalized = normalizeQwenColabUsageUpdate(update, liveContextWindowSize);
+                  lastEmittedUsage.set(params.sessionId, {
+                    used: normalized.used,
+                    size: normalized.size,
+                  });
+                  return client.sessionUpdate({
+                    ...params,
+                    update: normalized,
+                  });
+                }
+                return client.sessionUpdate(params);
               };
             const value = Reflect.get(target, key);
             return typeof value === 'function' ? value.bind(target) : value;
           },
         });
       });
+
+      const syncLiveSlotUsage = async (sessionId: string) => {
+        if (!activeClient) return;
+        const slot = await fetchLiveColabSlotUsage();
+        if (!slot) return;
+        liveContextWindowSize = slot.contextSize;
+        const prev = lastEmittedUsage.get(sessionId);
+        // Aktif çalışma yoksa ve sunucu 0 bildiriyorsa önceki oturumun bilinen kullanımını sıfırlama.
+        const nextUsed =
+          slot.contextUsed > 0 ? slot.contextUsed : (prev?.used ?? 0);
+        if (prev && prev.used === nextUsed && prev.size === slot.contextSize) return;
+        lastEmittedUsage.set(sessionId, { used: nextUsed, size: slot.contextSize });
+        try {
+          await activeClient.sessionUpdate({
+            sessionId,
+            update: {
+              sessionUpdate: 'usage_update',
+              used: nextUsed,
+              size: slot.contextSize,
+            },
+          });
+        } catch {
+          // İstemci kapandıysa sessizce yoksay.
+        }
+      };
 
       const sendTextUpdate = async (
         sessionId: string,
@@ -306,13 +360,27 @@ export const provider = registerPluginBehavior(plugin, {
             );
           }
 
-          return await agent.prompt(p);
+          void syncLiveSlotUsage(p.sessionId);
+          const usagePoll = setInterval(() => {
+            void syncLiveSlotUsage(p.sessionId);
+          }, 3_500);
+
+          try {
+            return await agent.prompt(p);
+          } finally {
+            clearInterval(usagePoll);
+            void syncLiveSlotUsage(p.sessionId);
+          }
         },
         cancel: (p) => agent.cancel(p),
       };
 
       if (agent.loadSession) {
-        wrapped.loadSession = async (p) => map(await agent.loadSession!(p));
+        wrapped.loadSession = async (p) => {
+          const loaded = map(await agent.loadSession!(p));
+          void syncLiveSlotUsage(p.sessionId);
+          return loaded;
+        };
       }
       if (agent.setSessionConfigOption) {
         wrapped.setSessionConfigOption = async (p) => {
@@ -332,6 +400,7 @@ export const provider = registerPluginBehavior(plugin, {
       if (agent.closeSession) {
         wrapped.closeSession = async (p) => {
           sessionVariants.delete(p.sessionId);
+          lastEmittedUsage.delete(p.sessionId);
           return await agent.closeSession!(p);
         };
       }
