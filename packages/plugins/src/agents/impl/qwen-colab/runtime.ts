@@ -198,6 +198,13 @@ export function resolveCachedEngineArchive(
   return join(home, '.local', 'share', 'sovra-colab-qwen4', suffix);
 }
 
+export function resolveCachedHereticLora(
+  env: Record<string, string | undefined> = process.env
+): string {
+  const home = env.HOME || homedir();
+  return join(home, '.local', 'share', 'sovra-colab-qwen4', 'Qwen4-35B-A3B-Uncensored-Heretic-v2-LoRA.gguf');
+}
+
 export function parseColabUsage(output: string): {
   balanceUnits: number | null;
   usageRatePerHour: number | null;
@@ -591,29 +598,33 @@ cmake --build build --config Release --target llama-server -j $(nproc)
 
   const baseDir = '/content/models/qwen4-base';
   const loraDir = '/content/models/qwen4-heretic-v2';
+  const remoteLoraPath = `${loraDir}/${COLAB_QWEN_LORA_FILE}`;
   const downloadScript = `
 set -e
-mkdir -p ${baseDir} ${loraDir}
+mkdir -p ${baseDir} ${loraDir}/lora
 export HF_XET_HIGH_PERFORMANCE=1
-NEED_DL=0
+NEED_BASE=0
 for f in "${modelFiles[0]}" "${modelFiles[1]}" "${modelFiles[2]}"; do
-  if [ ! -f "${baseDir}/$f" ]; then NEED_DL=1; fi
+  if [ ! -f "${baseDir}/$f" ]; then NEED_BASE=1; fi
 done
-if [ "${variant}" = "uncensored" ] && [ ! -f "${loraDir}/${COLAB_QWEN_LORA_FILE}" ]; then
-  NEED_DL=1
-fi
-if [ "$NEED_DL" = "0" ]; then
-  echo "MODEL_ALREADY_PRESENT"
-  exit 0
-fi
-pip install -q -U huggingface_hub 2>/dev/null || true
-python3 - << 'PY'
+if [ "$NEED_BASE" = "1" ]; then
+  pip install -q -U huggingface_hub 2>/dev/null || true
+  python3 - << 'PY'
 from huggingface_hub import hf_hub_download
 for f in ${JSON.stringify(modelFiles)}:
     hf_hub_download(repo_id="${COLAB_QWEN_BASE_REPO}", filename=f, local_dir="${baseDir}")
-if "${variant}" == "uncensored":
-    hf_hub_download(repo_id="${COLAB_QWEN_LORA_REPO}", filename="${COLAB_QWEN_LORA_FILE}", local_dir="${loraDir}")
 PY
+fi
+if [ "${variant}" = "uncensored" ] && [ ! -f "${remoteLoraPath}" ]; then
+  pip install -q -U huggingface_hub 2>/dev/null || true
+  python3 - << 'PY' || echo "LORA_HF_FAILED"
+from huggingface_hub import hf_hub_download
+hf_hub_download(repo_id="${COLAB_QWEN_LORA_REPO}", filename="${COLAB_QWEN_LORA_FILE}", local_dir="${loraDir}")
+PY
+fi
+if [ "${variant}" = "uncensored" ] && [ -f "${remoteLoraPath}" ]; then
+  echo "LORA_PRESENT"
+fi
 `;
 
   const dlRes = await execFileAsync(
@@ -623,6 +634,28 @@ PY
   );
   if (dlRes.code !== 0) {
     throw new Error(`Model indirilemedi: ${(dlRes.stderr || dlRes.stdout).slice(-500)}`);
+  }
+
+  // Sansürsüz yama Hugging Face'ten inemediyse Mac'teki yerel yedekten otomatik yükle.
+  if (variant === 'uncensored' && !dlRes.stdout.includes('LORA_PRESENT')) {
+    const localLora = resolveCachedHereticLora();
+    if (!existsSync(localLora)) {
+      throw new Error(
+        'Sansürsüz Heretic v2 yaması ne Hugging Face üzerinden ne de yerel yedekten bulunamadı.'
+      );
+    }
+    notify({
+      phase: 'downloading_model',
+      stageLabel: 'Sansürsüz Heretic v2 yaması Mac yedeğinden yükleniyor...',
+    });
+    const upLora = await execFileAsync(
+      colabBin,
+      ['upload', '-s', COLAB_QWEN_SESSION, localLora, remoteLoraPath],
+      { timeoutMs: 240_000 }
+    );
+    if (upLora.code !== 0) {
+      throw new Error(`Yerel Heretic v2 yaması yüklenemedi: ${(upLora.stderr || upLora.stdout).trim()}`);
+    }
   }
   checkCancelled();
 
