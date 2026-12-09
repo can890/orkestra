@@ -3,8 +3,13 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import {
+  addColabSshForward,
   buildColabProcessEnv,
   buildColabSshArgs,
+  cancelColabSshForward,
+  closeColabSshMaster,
+  ensureColabSshMaster,
+  subscribeColabSshMasterExit,
   buildVmGuardianScript,
   COLAB_COMPUTE_DIR,
   DEFAULT_AI_IDLE_MINUTES,
@@ -462,6 +467,7 @@ let remoteActiveBackgroundJobs = 0;
 
 const listeners = new Set<StatusListener>();
 let tunnelProcess: ChildProcess | null = null;
+let muxTunnelActive = false;
 let inFlightEnsure: Promise<ColabQwenStatus> | null = null;
 let inFlightComputeStart: Promise<ColabQwenStatus> | null = null;
 let cancelRequested = false;
@@ -739,10 +745,7 @@ export function endColabComputeJob(now = Date.now()): ColabQwenStatus {
   });
 }
 
-export function setRemoteBackgroundJobCount(
-  count: number,
-  now = Date.now()
-): ColabQwenStatus {
+export function setRemoteBackgroundJobCount(count: number, now = Date.now()): ColabQwenStatus {
   getColabQwenStatus();
   remoteActiveBackgroundJobs = Math.max(0, Math.round(count));
   return emitStatus({
@@ -929,7 +932,17 @@ export async function fetchLiveColabSlotUsage(
   }
 }
 
+const COLAB_QWEN_FORWARD_SPEC = `127.0.0.1:${COLAB_QWEN_PORT}:127.0.0.1:${COLAB_QWEN_PORT}`;
+
 function stopLocalTunnel(): void {
+  if (muxTunnelActive) {
+    muxTunnelActive = false;
+    void cancelColabSshForward(
+      resolveColabBinary(),
+      COLAB_QWEN_SESSION,
+      COLAB_QWEN_FORWARD_SPEC
+    ).catch(() => undefined);
+  }
   if (!tunnelProcess) return;
   const proc = tunnelProcess;
   tunnelProcess = null;
@@ -938,6 +951,48 @@ function stopLocalTunnel(): void {
   } catch {
     // Süreç zaten kapanmış olabilir.
   }
+}
+
+function emitTunnelLost(): void {
+  if (currentStatus.phase !== 'running') return;
+  emitStatus({
+    phase: currentStatus.activeSession ? 'compute_only' : 'stopped',
+    aiStatus: 'stopped',
+    stageLabel: currentStatus.activeSession
+      ? 'Colab bağlantısı kesildi (VM açık olabilir)'
+      : 'Colab bağlantısı kesildi',
+    tunnelOpen: false,
+    serverHealthy: false,
+  });
+}
+
+// Tünel ana SSH bağlantısının içinde yaşar; ana bağlantı düşerse tünel de gider.
+subscribeColabSshMasterExit((session) => {
+  if (session !== COLAB_QWEN_SESSION || !muxTunnelActive) return;
+  muxTunnelActive = false;
+  emitTunnelLost();
+});
+
+/**
+ * Yapay zekâ tünelini paylaşılan ana SSH bağlantısına yönlendirme olarak ekler. Colab aynı
+ * anda tek SSH bağlantısına izin verdiği için ayrı bir tünel bağlantısı diğer komutları
+ * (motor yükleme, durum kontrolü) koparıyor ya da 429 ile reddediliyordu.
+ */
+async function openMultiplexedTunnel(colabBin: string): Promise<boolean> {
+  const ready = await ensureColabSshMaster(colabBin, COLAB_QWEN_SESSION).catch(() => false);
+  if (!ready) return false;
+  const forward = await addColabSshForward(colabBin, COLAB_QWEN_SESSION, COLAB_QWEN_FORWARD_SPEC);
+  if (!forward.ok) {
+    throw new Error(`Colab tüneli açılamadı: ${forward.stderr.trim() || 'yönlendirme reddedildi'}`);
+  }
+  muxTunnelActive = true;
+  const deadline = Date.now() + 30_000;
+  while (Date.now() < deadline) {
+    if (await checkLocalQwenServerHealth(1500)) return true;
+    await new Promise((r) => setTimeout(r, 800));
+  }
+  stopLocalTunnel();
+  throw new Error('Colab tüneli üzerinden yapay zekâ sunucusuna ulaşılamadı.');
 }
 
 async function openLocalTunnelAttempt(colabBin: string, force: boolean): Promise<void> {
@@ -984,16 +1039,8 @@ async function openLocalTunnelAttempt(colabBin: string, force: boolean): Promise
         err.sshExitCode = code ?? 1;
         err.sshStderr = stderrBuf;
         reject(err);
-      } else if (currentStatus.phase === 'running') {
-        emitStatus({
-          phase: currentStatus.activeSession ? 'compute_only' : 'stopped',
-          aiStatus: 'stopped',
-          stageLabel: currentStatus.activeSession
-            ? 'Colab bağlantısı kesildi (VM açık olabilir)'
-            : 'Colab bağlantısı kesildi',
-          tunnelOpen: false,
-          serverHealthy: false,
-        });
+      } else {
+        emitTunnelLost();
       }
     });
 
@@ -1032,6 +1079,7 @@ async function openLocalTunnelAttempt(colabBin: string, force: boolean): Promise
 async function openLocalTunnel(colabBin: string): Promise<void> {
   if (await checkLocalQwenServerHealth(1500)) return;
   stopLocalTunnel();
+  if (await openMultiplexedTunnel(colabBin)) return;
   try {
     await openLocalTunnelAttempt(colabBin, false);
   } catch (err) {
@@ -1159,7 +1207,7 @@ export async function refreshColabQwenStatus(
     balanceUnits: parsed?.balanceUnits ?? currentStatus.balanceUnits,
     usageRatePerHour: parsed?.usageRatePerHour ?? currentStatus.usageRatePerHour,
     activeSession,
-    tunnelOpen: Boolean(tunnelProcess) || healthy,
+    tunnelOpen: Boolean(tunnelProcess) || muxTunnelActive || healthy,
     serverHealthy: healthy,
     activeComputeJobs: activeSession ? totalActiveComputeJobs() : 0,
     ...(activeSession && mergedLastComputeActivityAt !== null
@@ -1714,13 +1762,9 @@ export async function stopColabAiEngine(
 
   const colabBin = resolveColabBinary();
   stopLocalTunnel();
-  await runCommand(
-    'pkill',
-    ['-f', `127.0.0.1:${COLAB_QWEN_PORT}:127.0.0.1:${COLAB_QWEN_PORT}`],
-    {
-      timeoutMs: 5_000,
-    }
-  ).catch(() => undefined);
+  await runCommand('pkill', ['-f', `127.0.0.1:${COLAB_QWEN_PORT}:127.0.0.1:${COLAB_QWEN_PORT}`], {
+    timeoutMs: 5_000,
+  }).catch(() => undefined);
 
   // Yalnızca llama-server durdurulur; `colab stop` kesinlikle çağrılmaz.
   // Aynı anda oturumun gerçekten açık olup olmadığını doğrula.
@@ -1991,6 +2035,7 @@ export async function stopColabQwenRuntime(): Promise<ColabQwenStatus> {
     }
   ).catch(() => undefined);
   const colabBin = resolveColabBinary();
+  await closeColabSshMaster(colabBin, COLAB_QWEN_SESSION).catch(() => undefined);
   await execFileAsync(colabBin, ['stop', '--all'], { timeoutMs: 45_000 }).catch(() => undefined);
 
   const usageRes = await execFileAsync(colabBin, ['usage'], { timeoutMs: 15_000 }).catch(() => ({
