@@ -177,8 +177,11 @@ export function setupApplicationMenu(
         { role: 'resetZoom' as const },
         { role: 'zoomIn' as const },
         { role: 'zoomOut' as const },
-        { type: 'separator' as const },
-        { role: 'togglefullscreen' as const },
+        // macOS "Görünüm" menüsüne tam ekran öğesini (🌐F) kendisi ekler; ayrıca eklenince
+        // menüde iki kez "Tam ekran" görünüyordu.
+        ...(process.platform === 'darwin'
+          ? []
+          : [{ type: 'separator' as const }, { role: 'togglefullscreen' as const }]),
       ],
     },
     // Window menu
