@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useState } from 'react';
 import type { RemoteApi } from '@/core/wire-client';
 
+type MobileColabQwenVariant = 'original' | 'uncensored';
+
 interface MobileColabQwenStatus {
   phase:
     | 'stopped'
@@ -12,6 +14,7 @@ interface MobileColabQwenStatus {
     | 'running'
     | 'stopping'
     | 'error';
+  variant: MobileColabQwenVariant;
   stageLabel: string;
   balanceUnits: number | null;
   usageRatePerHour: number | null;
@@ -39,6 +42,7 @@ export function MobileColabQwenBar(props: {
   const { api, providerId } = props;
   const isQwenColab = providerId === 'qwen-colab';
   const [status, setStatus] = useState<MobileColabQwenStatus | null>(null);
+  const [selectedVariant, setSelectedVariant] = useState<MobileColabQwenVariant>('original');
   const [pendingAction, setPendingAction] = useState<'start' | 'stop' | null>(null);
 
   const fetchStatus = useCallback(
@@ -50,6 +54,9 @@ export function MobileColabQwenBar(props: {
         )) as MobileColabQwenStatus | null;
         if (next && typeof next === 'object' && 'phase' in next) {
           setStatus(next);
+          if (next.phase === 'running' || isBusyPhase(next.phase)) {
+            setSelectedVariant(next.variant === 'uncensored' ? 'uncensored' : 'original');
+          }
         }
       } catch {
         // Uzak Mac eski sürümdeyse veya bağlantı kesikse sessizce bekle.
@@ -70,17 +77,23 @@ export function MobileColabQwenBar(props: {
     return () => window.clearInterval(timer);
   }, [fetchStatus, isQwenColab, phase]);
 
-  const handleStart = useCallback(async () => {
-    setPendingAction('start');
-    try {
-      const next = (await api.call('agents.colabQwenStart', undefined)) as MobileColabQwenStatus;
-      if (next && typeof next === 'object' && 'phase' in next) setStatus(next);
-    } catch {
-      // Hata sonraki poll ile yenilenir.
-    } finally {
-      setPendingAction(null);
-    }
-  }, [api]);
+  const handleStart = useCallback(
+    async (variant: MobileColabQwenVariant) => {
+      setSelectedVariant(variant);
+      setPendingAction('start');
+      try {
+        const next = (await api.call('agents.colabQwenStart', {
+          variant,
+        })) as MobileColabQwenStatus;
+        if (next && typeof next === 'object' && 'phase' in next) setStatus(next);
+      } catch {
+        // Hata sonraki poll ile yenilenir.
+      } finally {
+        setPendingAction(null);
+      }
+    },
+    [api]
+  );
 
   const handleStop = useCallback(async () => {
     setPendingAction('stop');
@@ -100,6 +113,8 @@ export function MobileColabQwenBar(props: {
   const running = status.phase === 'running' || status.activeSession;
   const stopping = status.phase === 'stopping';
   const hasError = status.phase === 'error';
+  const otherVariant: MobileColabQwenVariant =
+    status.variant === 'uncensored' ? 'original' : 'uncensored';
 
   const balanceText =
     status.balanceUnits !== null ? `${Math.round(status.balanceUnits)} birim` : null;
@@ -130,32 +145,66 @@ export function MobileColabQwenBar(props: {
               ? status.stageLabel
               : hasError
                 ? status.error || status.stageLabel
-                : 'Colab kapalı · Görev gönderince açılır'}
+                : 'Colab kapalı'}
         </span>
         {(balanceText || rateText) && (
-          <span className="sv-colab-meta">{[balanceText, rateText].filter(Boolean).join(' · ')}</span>
+          <span className="sv-colab-meta">
+            {[balanceText, rateText].filter(Boolean).join(' · ')}
+          </span>
         )}
       </div>
 
-      {running || busy ? (
-        <button
-          type="button"
-          className="sv-colab-btn is-danger"
-          disabled={stopping || pendingAction === 'stop'}
-          onClick={() => void handleStop()}
-        >
-          {busy ? 'İptal / Kapat' : 'Makineyi Kapat'}
-        </button>
-      ) : (
-        <button
-          type="button"
-          className="sv-colab-btn"
-          disabled={stopping || pendingAction === 'start'}
-          onClick={() => void handleStart()}
-        >
-          {hasError ? 'Tekrar Dene' : 'Şimdi Hazırla'}
-        </button>
-      )}
+      <div className="sv-colab-actions">
+        {!running && !busy && !stopping && (
+          <div className="sv-colab-seg">
+            <button
+              type="button"
+              className={`sv-colab-seg-btn${selectedVariant === 'original' ? ' is-active' : ''}`}
+              onClick={() => setSelectedVariant('original')}
+            >
+              Orijinal
+            </button>
+            <button
+              type="button"
+              className={`sv-colab-seg-btn${selectedVariant === 'uncensored' ? ' is-active' : ''}`}
+              onClick={() => setSelectedVariant('uncensored')}
+            >
+              Sansürsüz
+            </button>
+          </div>
+        )}
+
+        {running && !busy && (
+          <button
+            type="button"
+            className="sv-colab-btn"
+            disabled={stopping || pendingAction !== null}
+            onClick={() => void handleStart(otherVariant)}
+          >
+            {otherVariant === 'uncensored' ? 'Sansürsüz' : 'Orijinal'}
+          </button>
+        )}
+
+        {running || busy ? (
+          <button
+            type="button"
+            className="sv-colab-btn is-danger"
+            disabled={stopping || pendingAction === 'stop'}
+            onClick={() => void handleStop()}
+          >
+            {busy ? 'İptal' : 'Kapat'}
+          </button>
+        ) : (
+          <button
+            type="button"
+            className="sv-colab-btn"
+            disabled={stopping || pendingAction === 'start'}
+            onClick={() => void handleStart(selectedVariant)}
+          >
+            {hasError ? 'Tekrar' : 'Başlat'}
+          </button>
+        )}
+      </div>
     </div>
   );
 }

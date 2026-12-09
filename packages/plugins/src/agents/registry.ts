@@ -20,6 +20,7 @@ export {
   subscribeColabQwenStatus,
   type ColabQwenPhase,
   type ColabQwenStatus,
+  type ColabQwenVariant,
 } from './impl/qwen-colab/runtime';
 
 export { asAgentProviderId } from './types';

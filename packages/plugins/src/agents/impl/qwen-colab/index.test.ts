@@ -7,9 +7,11 @@ import {
 } from './index';
 import {
   COLAB_QWEN_BASE_URL,
-  COLAB_QWEN_MODEL_ID,
+  COLAB_QWEN_ORIGINAL_MODEL_ID,
+  COLAB_QWEN_UNCENSORED_MODEL_ID,
   isStopMachineIntent,
   parseColabUsage,
+  variantFromModelId,
 } from './runtime';
 
 describe('qwen-colab plugin', () => {
@@ -17,12 +19,13 @@ describe('qwen-colab plugin', () => {
     const env = buildQwenColabEnv({ HOME: '/tmp/test-home' });
     expect(env.CLAUDE_CONFIG_DIR).toBe('/tmp/test-home/.orkestra/qwen-colab-claude');
     expect(env.ANTHROPIC_BASE_URL).toBe(COLAB_QWEN_BASE_URL);
-    expect(env.ANTHROPIC_MODEL).toBe(COLAB_QWEN_MODEL_ID);
+    expect(env.ANTHROPIC_MODEL).toBe(COLAB_QWEN_ORIGINAL_MODEL_ID);
+    expect(env.ANTHROPIC_DEFAULT_HAIKU_MODEL).toBe(COLAB_QWEN_UNCENSORED_MODEL_ID);
     expect(env.CLAUDE_CODE_OAUTH_TOKEN).toBe('');
     expect(env.ANTHROPIC_API_KEY).toBe('');
   });
 
-  it('localizes model options to Qwen 4 Uncensored', () => {
+  it('localizes model options to both Original and Heretic v2 Uncensored Qwen 4', () => {
     const mapped = localizeQwenColabOptions([
       {
         id: 'model',
@@ -33,8 +36,18 @@ describe('qwen-colab plugin', () => {
         options: [{ value: 'sonnet', name: 'Sonnet' }],
       },
     ]);
-    expect(mapped?.[0]?.type === 'select' && mapped[0].currentValue).toBe(COLAB_QWEN_MODEL_ID);
-    expect(mapped?.[0]?.type === 'select' && mapped[0].options[0]?.name).toContain('Qwen 4');
+    expect(mapped?.[0]?.type === 'select' && mapped[0].currentValue).toBe(
+      COLAB_QWEN_ORIGINAL_MODEL_ID
+    );
+    expect(
+      mapped?.[0]?.type === 'select' &&
+        mapped[0].options.map((o) => ('value' in o ? o.value : ''))
+    ).toEqual([
+      COLAB_QWEN_ORIGINAL_MODEL_ID,
+      COLAB_QWEN_UNCENSORED_MODEL_ID,
+    ]);
+    expect(variantFromModelId(COLAB_QWEN_ORIGINAL_MODEL_ID)).toBe('original');
+    expect(variantFromModelId(COLAB_QWEN_UNCENSORED_MODEL_ID)).toBe('uncensored');
   });
 
   it('parses colab usage output reliably', () => {

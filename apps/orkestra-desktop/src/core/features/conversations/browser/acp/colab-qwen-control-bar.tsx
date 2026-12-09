@@ -1,8 +1,11 @@
 import { useCallback, useEffect, useState } from 'react';
-import { Loader2, Power, Play, RefreshCw } from 'lucide-react';
+import { Loader2, Power, Play, RefreshCw, ArrowLeftRight } from 'lucide-react';
 import { Button } from '@orkestra/ui/react/primitives';
 import { getAgentsClient } from '@core/features/agents/api/browser/client';
-import type { ColabQwenStatusDto } from '@core/features/agents/api/contract';
+import type {
+  ColabQwenStatusDto,
+  ColabQwenVariantDto,
+} from '@core/features/agents/api/contract';
 
 function isBusyPhase(phase: ColabQwenStatusDto['phase']): boolean {
   return (
@@ -16,6 +19,7 @@ function isBusyPhase(phase: ColabQwenStatusDto['phase']): boolean {
 
 export function ColabQwenControlBar({ providerId }: { providerId: string | null | undefined }) {
   const [status, setStatus] = useState<ColabQwenStatusDto | null>(null);
+  const [selectedVariant, setSelectedVariant] = useState<ColabQwenVariantDto>('original');
   const [pendingAction, setPendingAction] = useState<'start' | 'stop' | null>(null);
 
   const isQwenColabChat = providerId === 'qwen-colab';
@@ -25,6 +29,9 @@ export function ColabQwenControlBar({ providerId }: { providerId: string | null 
       const client = await getAgentsClient();
       const next = await client.colabQwenStatus(refresh ? { refresh: true } : undefined);
       setStatus(next);
+      if (next.phase === 'running' || isBusyPhase(next.phase)) {
+        setSelectedVariant(next.variant);
+      }
     } catch {
       // Ağ/bağlantı hatasında sessizce mevcut durumu koru.
     }
@@ -42,11 +49,12 @@ export function ColabQwenControlBar({ providerId }: { providerId: string | null 
     return () => window.clearInterval(timer);
   }, [fetchStatus, isQwenColabChat, phase]);
 
-  const handleStart = useCallback(async () => {
+  const handleStart = useCallback(async (variant: ColabQwenVariantDto) => {
+    setSelectedVariant(variant);
     setPendingAction('start');
     try {
       const client = await getAgentsClient();
-      const next = await client.colabQwenStart();
+      const next = await client.colabQwenStart({ variant });
       setStatus(next);
     } finally {
       setPendingAction(null);
@@ -64,17 +72,15 @@ export function ColabQwenControlBar({ providerId }: { providerId: string | null 
     }
   }, []);
 
-  if (!status) return null;
+  // Yalnızca Qwen 4 (Colab) sohbetinde göster; diğer sağlayıcı sohbetlerinde görünmez.
+  if (!isQwenColabChat || !status) return null;
 
   const busy = isBusyPhase(status.phase);
   const running = status.phase === 'running' || status.activeSession;
   const stopping = status.phase === 'stopping';
   const hasError = status.phase === 'error';
-
-  // Yalnızca Qwen 4 (Colab) sohbetinde göster; diğer sağlayıcı sohbetlerinde görünmez.
-  if (!isQwenColabChat) {
-    return null;
-  }
+  const otherVariant: ColabQwenVariantDto =
+    status.variant === 'uncensored' ? 'original' : 'uncensored';
 
   const balanceLabel =
     status.balanceUnits !== null ? `${Math.round(status.balanceUnits)} birim` : null;
@@ -84,7 +90,7 @@ export function ColabQwenControlBar({ providerId }: { providerId: string | null 
       : null;
 
   return (
-    <div className="mx-3 mb-2 flex items-center justify-between gap-2 rounded-xl border border-white/[0.09] bg-white/[0.03] px-3 py-1.5 text-xs">
+    <div className="mx-3 mb-2 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-white/[0.09] bg-white/[0.03] px-3 py-1.5 text-xs">
       <div className="flex min-w-0 items-center gap-2">
         {busy || stopping || pendingAction !== null ? (
           <Loader2 className="size-3.5 shrink-0 animate-spin text-sky-400" />
@@ -103,7 +109,7 @@ export function ColabQwenControlBar({ providerId }: { providerId: string | null 
               ? status.stageLabel
               : hasError
                 ? status.error || status.stageLabel
-                : 'Colab kapalı · Görev gönderdiğinde otomatik kurulur (~3 dk)'}
+                : 'Colab kapalı · Sürüm seçip başlat'}
         </span>
 
         {(balanceLabel || rateLabel) && (
@@ -114,6 +120,48 @@ export function ColabQwenControlBar({ providerId }: { providerId: string | null 
       </div>
 
       <div className="flex shrink-0 items-center gap-1.5">
+        {!running && !busy && !stopping && (
+          <div className="flex items-center rounded-lg border border-white/10 bg-white/[0.04] p-0.5 text-[11px]">
+            <button
+              type="button"
+              onClick={() => setSelectedVariant('original')}
+              className={`cursor-pointer rounded-md px-2 py-0.5 transition ${
+                selectedVariant === 'original'
+                  ? 'bg-white/15 font-medium text-white'
+                  : 'text-foreground-muted hover:text-foreground'
+              }`}
+            >
+              Orijinal
+            </button>
+            <button
+              type="button"
+              onClick={() => setSelectedVariant('uncensored')}
+              className={`cursor-pointer rounded-md px-2 py-0.5 transition ${
+                selectedVariant === 'uncensored'
+                  ? 'bg-emerald-500/25 font-medium text-emerald-100'
+                  : 'text-foreground-muted hover:text-foreground'
+              }`}
+            >
+              Sansürsüz
+            </button>
+          </div>
+        )}
+
+        {running && !busy && (
+          <Button
+            type="button"
+            size="xs"
+            variant="ghost"
+            disabled={stopping || pendingAction !== null}
+            onClick={() => void handleStart(otherVariant)}
+            title="Makineyi kapatmadan ~10 saniyede diğer Qwen 4 sürümüne geç"
+            className="h-6 gap-1 rounded-lg border border-white/15 bg-white/[0.05] px-2 text-[11px] text-foreground hover:bg-white/[0.12]"
+          >
+            <ArrowLeftRight className="size-3" />
+            {otherVariant === 'uncensored' ? 'Sansürsüze Geç' : 'Orijinale Geç'}
+          </Button>
+        )}
+
         {running || busy ? (
           <Button
             type="button"
@@ -132,11 +180,11 @@ export function ColabQwenControlBar({ providerId }: { providerId: string | null 
             size="xs"
             variant="ghost"
             disabled={stopping || pendingAction === 'start'}
-            onClick={() => void handleStart()}
+            onClick={() => void handleStart(selectedVariant)}
             className="h-6 gap-1 rounded-lg border border-white/15 bg-white/[0.06] px-2 text-[11px] text-foreground hover:bg-white/[0.12]"
           >
             {hasError ? <RefreshCw className="size-3" /> : <Play className="size-3" />}
-            {hasError ? 'Tekrar Dene' : 'Şimdi Hazırla'}
+            {hasError ? 'Tekrar Dene' : 'Başlat'}
           </Button>
         )}
       </div>

@@ -718,7 +718,9 @@ export const REMOTE_ALLOWED_PROCEDURES: Readonly<Record<string, Guard | null>> =
   'agents.colabQwenStatus': guardWith(
     z.object({ refresh: z.boolean().optional() }).strict().optional()
   ),
-  'agents.colabQwenStart': guardWith(z.undefined()),
+  'agents.colabQwenStart': guardWith(
+    z.object({ variant: z.enum(['original', 'uncensored']).optional() }).strict().optional()
+  ),
   'agents.colabQwenStop': guardWith(z.undefined()),
   'usageLimits.get': null,
   // Kurulu yetenekler (temizlenmiş salt okunur özet), genel mesaj araması, proje hafızası ve alt ajan yönlendirme önizlemesi

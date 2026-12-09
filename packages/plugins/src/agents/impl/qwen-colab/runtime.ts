@@ -6,13 +6,35 @@ import { dirname, join } from 'node:path';
 export const COLAB_QWEN_SESSION = 'qwen4';
 export const COLAB_QWEN_PORT = 8099;
 export const COLAB_QWEN_BASE_URL = `http://127.0.0.1:${COLAB_QWEN_PORT}`;
-export const COLAB_QWEN_MODEL_ID = 'qwen4-uncensored';
-export const COLAB_QWEN_MODEL_REPO = 'AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF';
-export const COLAB_QWEN_MODEL_FILES = [
-  'Qwen4-35B-A3B-Uncensored-Q8_0-00001-of-00002.gguf',
-  'Qwen4-35B-A3B-Uncensored-Q8_0-00002-of-00002.gguf',
-  'mmproj-Qwen4-35B-A3B-BF16.gguf',
+export const COLAB_QWEN_ORIGINAL_MODEL_ID = 'qwen4-original';
+export const COLAB_QWEN_UNCENSORED_MODEL_ID = 'qwen4-uncensored';
+/** Geriye dönük varsayılan model kimliği (orijinal tam güç kodlama). */
+export const COLAB_QWEN_MODEL_ID = COLAB_QWEN_ORIGINAL_MODEL_ID;
+export const COLAB_QWEN_BASE_REPO = 'unsloth/Qwen4-35B-A3B-GGUF';
+export const COLAB_QWEN_LORA_REPO = 'OS-Software/Qwen4-35B-A3B-Uncensored-Heretic-v2-GGUF';
+export const COLAB_QWEN_LORA_FILE = 'lora/Qwen4-35B-A3B-Uncensored-Heretic-v2-LoRA.gguf';
+export const COLAB_QWEN_MODEL_FILES_Q8 = [
+  'Q8_0/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf',
+  'Q8_0/Qwen4-35B-A3B-Q8_0-00002-of-00002.gguf',
+  'mmproj-BF16.gguf',
 ] as const;
+export const COLAB_QWEN_MODEL_FILES_Q5 = [
+  'UD-Q5_K_M/Qwen4-35B-A3B-UD-Q5_K_M-00001-of-00002.gguf',
+  'UD-Q5_K_M/Qwen4-35B-A3B-UD-Q5_K_M-00002-of-00002.gguf',
+  'mmproj-BF16.gguf',
+] as const;
+
+export type ColabQwenVariant = 'original' | 'uncensored';
+
+export function variantFromModelId(modelId: string | null | undefined): ColabQwenVariant {
+  return modelId === COLAB_QWEN_UNCENSORED_MODEL_ID || modelId === 'haiku'
+    ? 'uncensored'
+    : 'original';
+}
+
+export function variantDisplayLabel(variant: ColabQwenVariant): string {
+  return variant === 'uncensored' ? 'Sansürsüz (Heretic v2)' : 'Orijinal (Kodlama)';
+}
 
 export type ColabQwenPhase =
   | 'stopped'
@@ -27,6 +49,7 @@ export type ColabQwenPhase =
 
 export interface ColabQwenStatus {
   phase: ColabQwenPhase;
+  variant: ColabQwenVariant;
   stageLabel: string;
   balanceUnits: number | null;
   usageRatePerHour: number | null;
@@ -39,9 +62,15 @@ export interface ColabQwenStatus {
 
 type StatusListener = (status: ColabQwenStatus) => void;
 
+interface PersistedStateFile {
+  ownerPid: number;
+  status: ColabQwenStatus;
+}
+
 let currentStatus: ColabQwenStatus = {
   phase: 'stopped',
-  stageLabel: 'Colab G4 makinesi kapalı',
+  variant: 'original',
+  stageLabel: 'Colab makinesi kapalı',
   balanceUnits: null,
   usageRatePerHour: null,
   activeSession: false,
@@ -55,11 +84,6 @@ const listeners = new Set<StatusListener>();
 let tunnelProcess: ChildProcess | null = null;
 let inFlightEnsure: Promise<ColabQwenStatus> | null = null;
 let cancelRequested = false;
-
-interface PersistedStateFile {
-  ownerPid: number;
-  status: ColabQwenStatus;
-}
 
 function resolveSharedStatePath(env: Record<string, string | undefined> = process.env): string {
   const home = env.HOME || homedir();
@@ -134,7 +158,10 @@ export function getColabQwenStatus(): ColabQwenStatus {
     shared.status.updatedAt > currentStatus.updatedAt
   ) {
     if (!isBusyPhase(shared.status.phase) || isPidAlive(shared.ownerPid)) {
-      currentStatus = shared.status;
+      currentStatus = {
+        ...shared.status,
+        variant: shared.status.variant === 'uncensored' ? 'uncensored' : 'original',
+      };
     }
   }
   return currentStatus;
@@ -215,7 +242,11 @@ function execFileAsync(
       (error, stdout, stderr) => {
         if (error) {
           const exitCode = typeof error.code === 'number' ? error.code : 1;
-          resolve({ stdout: String(stdout ?? ''), stderr: String(stderr ?? error.message), code: exitCode });
+          resolve({
+            stdout: String(stdout ?? ''),
+            stderr: String(stderr ?? error.message),
+            code: exitCode,
+          });
           return;
         }
         resolve({ stdout: String(stdout ?? ''), stderr: String(stderr ?? ''), code: 0 });
@@ -267,7 +298,7 @@ async function openLocalTunnel(colabBin: string): Promise<void> {
       'ssh',
       [
         '-o',
-        `ProxyCommand=${colabBin} ssh --proxy-mode -s ${COLAB_QWEN_SESSION}`,
+        `ProxyCommand=${colabBin} ssh --proxy-mode --force -s ${COLAB_QWEN_SESSION}`,
         '-o',
         'StrictHostKeyChecking=no',
         '-o',
@@ -341,6 +372,7 @@ async function openLocalTunnel(colabBin: string): Promise<void> {
 }
 
 export async function refreshColabQwenStatus(): Promise<ColabQwenStatus> {
+  getColabQwenStatus();
   const colabBin = resolveColabBinary();
   const [healthy, usageRes] = await Promise.all([
     checkLocalQwenServerHealth(1500),
@@ -354,13 +386,7 @@ export async function refreshColabQwenStatus(): Promise<ColabQwenStatus> {
   const parsed = usageRes.code === 0 ? parseColabUsage(usageRes.stdout) : null;
   const activeSession =
     healthy || (parsed?.activeAssignments !== null && (parsed?.activeAssignments ?? 0) > 0);
-  const inProgress =
-    currentStatus.phase === 'starting_vm' ||
-    currentStatus.phase === 'uploading_engine' ||
-    currentStatus.phase === 'downloading_model' ||
-    currentStatus.phase === 'starting_server' ||
-    currentStatus.phase === 'opening_tunnel' ||
-    currentStatus.phase === 'stopping';
+  const inProgress = isBusyPhase(currentStatus.phase);
 
   return emitStatus({
     balanceUnits: parsed?.balanceUnits ?? currentStatus.balanceUnits,
@@ -373,37 +399,46 @@ export async function refreshColabQwenStatus(): Promise<ColabQwenStatus> {
       : healthy
         ? {
             phase: 'running',
-            stageLabel: 'Colab G4 hazır (96 GB)',
+            stageLabel:
+              currentStatus.stageLabel && currentStatus.phase === 'running'
+                ? currentStatus.stageLabel
+                : `Colab Aktif · ${variantDisplayLabel(currentStatus.variant)}`,
             error: null,
           }
         : activeSession
           ? {
               phase: 'stopped',
-              stageLabel: 'Colab makinesi açık, tünel kapalı',
+              stageLabel: 'Colab makinesi açık, bağlantı kapalı',
               error: null,
             }
           : {
               phase: 'stopped',
-              stageLabel: 'Colab G4 makinesi kapalı',
+              stageLabel: 'Colab makinesi kapalı',
               error: null,
             }),
   });
 }
 
-async function runProvisionSequence(onProgress?: StatusListener): Promise<ColabQwenStatus> {
+async function runProvisionSequence(
+  variant: ColabQwenVariant,
+  onProgress?: StatusListener
+): Promise<ColabQwenStatus> {
   cancelRequested = false;
+  const variantLabel = variantDisplayLabel(variant);
   const notify = (patch: Partial<ColabQwenStatus>) => {
-    const next = emitStatus(patch);
+    const next = emitStatus({ variant, ...patch });
     onProgress?.(next);
     return next;
   };
   const checkCancelled = () => {
     if (cancelRequested) {
-      throw new Error('Colab G4 kurulumu kullanıcı tarafından iptal edildi.');
+      throw new Error('Colab kurulumu kullanıcı tarafından iptal edildi.');
     }
   };
 
-  if (await checkLocalQwenServerHealth(1500)) {
+  getColabQwenStatus();
+  const healthyAlready = await checkLocalQwenServerHealth(1500);
+  if (healthyAlready && currentStatus.variant === variant && currentStatus.phase === 'running') {
     return await refreshColabQwenStatus();
   }
 
@@ -416,12 +451,6 @@ async function runProvisionSequence(onProgress?: StatusListener): Promise<ColabQ
       );
     }
   }
-
-  notify({
-    phase: 'starting_vm',
-    stageLabel: 'G4 ekran kartlı Colab makinesi açılıyor (~45 sn)...',
-    error: null,
-  });
 
   // Mevcut qwen4 oturumu açık mı kontrol et; değilse G4 → H100 → A100 sırasıyla dene.
   const sessionsRes = await execFileAsync(colabBin, ['sessions'], { timeoutMs: 25_000 });
@@ -437,10 +466,10 @@ async function runProvisionSequence(onProgress?: StatusListener): Promise<ColabQ
         phase: 'starting_vm',
         stageLabel:
           gpu === 'G4'
-            ? 'G4 ekran kartlı Colab makinesi açılıyor (~45 sn)...'
+            ? `G4 ekran kartı açılıyor (${variantLabel})...`
             : gpu === 'H100'
-              ? 'Colab G4 şu an yoğun, 80 GB H100 ekran kartı deneniyor...'
-              : 'G4 ve H100 yoğun, A100 ekran kartı deneniyor...',
+              ? `G4 yoğun, 80 GB H100 deneniyor (${variantLabel})...`
+              : `G4 ve H100 yoğun, A100 deneniyor (${variantLabel})...`,
         error: null,
       });
       const newRes = await execFileAsync(colabBin, ['new', '-s', COLAB_QWEN_SESSION, '--gpu', gpu], {
@@ -462,13 +491,18 @@ async function runProvisionSequence(onProgress?: StatusListener): Promise<ColabQ
   }
   checkCancelled();
 
+  // Sürüm geçişinde eski yerel SSH tüneli varsa bırak.
+  stopLocalTunnel();
+  await execFileAsync('pkill', ['-f', `127.0.0.1:${COLAB_QWEN_PORT}:127.0.0.1:${COLAB_QWEN_PORT}`], {
+    timeoutMs: 4_000,
+  }).catch(() => undefined);
+
   notify({
     phase: 'uploading_engine',
-    stageLabel: 'Hazır derlenmiş hız motoru makineye yükleniyor...',
+    stageLabel: 'Hazır derlenmiş hız motoru kontrol ediliyor...',
     activeSession: true,
   });
 
-  // Motor VM içinde zaten kurulu mu kontrol et; Blackwell (120) veya A100 (80) için hazır yedeği yükle.
   const checkBin = await execFileAsync(
     colabBin,
     [
@@ -477,22 +511,24 @@ async function runProvisionSequence(onProgress?: StatusListener): Promise<ColabQ
       '-s',
       COLAB_QWEN_SESSION,
       '--',
-      'CAP=$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader | head -n1 | tr -d " ."); VRAM=$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits | head -n1 | tr -d " "); echo "CAP:$CAP VRAM:$VRAM"; test -x /content/llama.cpp/build/bin/llama-server && echo OK',
+      'CAP=$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader | head -n1 | tr -d " ."); VRAM=$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits | head -n1 | tr -d " "); GPU=$(nvidia-smi --query-gpu=name --format=csv,noheader | head -n1); echo "CAP:$CAP VRAM:$VRAM GPU:$GPU"; test -x /content/llama.cpp/build/bin/llama-server && echo OK',
     ],
     { timeoutMs: 30_000 }
   );
   const capMatch = /CAP:(\d+)/.exec(checkBin.stdout);
   const vramMatch = /VRAM:(\d+)/.exec(checkBin.stdout);
+  const gpuName = (/GPU:([^\n]+)/.exec(checkBin.stdout)?.[1] ?? '').trim();
   const cudaArch = capMatch ? capMatch[1] : '120';
   const vramMb = vramMatch ? Number(vramMatch[1]) : 96_000;
   const useCompactQuant = vramMb < 55_000;
-  const modelFiles = useCompactQuant
-    ? ([
-        'Qwen4-35B-A3B-Uncensored-AD-Q5_K_M-00001-of-00002.gguf',
-        'Qwen4-35B-A3B-Uncensored-AD-Q5_K_M-00002-of-00002.gguf',
-        'mmproj-Qwen4-35B-A3B-BF16.gguf',
-      ] as const)
-    : COLAB_QWEN_MODEL_FILES;
+  const modelFiles = useCompactQuant ? COLAB_QWEN_MODEL_FILES_Q5 : COLAB_QWEN_MODEL_FILES_Q8;
+  const gpuShort = /6000|Blackwell/i.test(gpuName)
+    ? 'G4'
+    : /H100/i.test(gpuName)
+      ? 'H100'
+      : /A100/i.test(gpuName)
+        ? 'A100'
+        : 'GPU';
 
   if (!checkBin.stdout.includes('OK')) {
     const cachedArchive = resolveCachedEngineArchive(cudaArch);
@@ -547,24 +583,36 @@ cmake --build build --config Release --target llama-server -j $(nproc)
 
   notify({
     phase: 'downloading_model',
-    stageLabel: 'Sansürsüz Qwen 4 35B modeli indiriliyor (~2 dk)...',
+    stageLabel:
+      variant === 'uncensored'
+        ? 'Orijinal Qwen 4 + Heretic v2 zekâ korumalı yama hazırlanıyor...'
+        : 'Orijinal tam güç Qwen 4 35B modeli hazırlanıyor...',
   });
 
+  const baseDir = '/content/models/qwen4-base';
+  const loraDir = '/content/models/qwen4-heretic-v2';
   const downloadScript = `
 set -e
-mkdir -p /content/models/qwen4-uncensored
-if [ -f /content/models/qwen4-uncensored/${modelFiles[0]} ] && [ -f /content/models/qwen4-uncensored/${modelFiles[1]} ] && [ -f /content/models/qwen4-uncensored/${modelFiles[2]} ]; then
+mkdir -p ${baseDir} ${loraDir}
+export HF_XET_HIGH_PERFORMANCE=1
+NEED_DL=0
+for f in "${modelFiles[0]}" "${modelFiles[1]}" "${modelFiles[2]}"; do
+  if [ ! -f "${baseDir}/$f" ]; then NEED_DL=1; fi
+done
+if [ "${variant}" = "uncensored" ] && [ ! -f "${loraDir}/${COLAB_QWEN_LORA_FILE}" ]; then
+  NEED_DL=1
+fi
+if [ "$NEED_DL" = "0" ]; then
   echo "MODEL_ALREADY_PRESENT"
   exit 0
 fi
-export HF_XET_HIGH_PERFORMANCE=1
 pip install -q -U huggingface_hub 2>/dev/null || true
 python3 - << 'PY'
 from huggingface_hub import hf_hub_download
-repo = "${COLAB_QWEN_MODEL_REPO}"
-files = ${JSON.stringify(modelFiles)}
-for f in files:
-    hf_hub_download(repo_id=repo, filename=f, local_dir="/content/models/qwen4-uncensored")
+for f in ${JSON.stringify(modelFiles)}:
+    hf_hub_download(repo_id="${COLAB_QWEN_BASE_REPO}", filename=f, local_dir="${baseDir}")
+if "${variant}" == "uncensored":
+    hf_hub_download(repo_id="${COLAB_QWEN_LORA_REPO}", filename="${COLAB_QWEN_LORA_FILE}", local_dir="${loraDir}")
 PY
 `;
 
@@ -580,27 +628,27 @@ PY
 
   notify({
     phase: 'starting_server',
-    stageLabel: 'Sansürsüz Qwen 4 ekran kartına yükleniyor (~10 sn)...',
+    stageLabel: `Qwen 4 (${variantLabel}) ekran kartına yükleniyor (~10 sn)...`,
   });
 
+  const loraFlag = variant === 'uncensored' ? `--lora ${loraDir}/${COLAB_QWEN_LORA_FILE}` : '';
+  const aliasId =
+    variant === 'uncensored' ? COLAB_QWEN_UNCENSORED_MODEL_ID : COLAB_QWEN_ORIGINAL_MODEL_ID;
   const launchScript = `
 set -e
-if curl -sf http://127.0.0.1:${COLAB_QWEN_PORT}/health | grep -q ok; then
-  echo "ALREADY_RUNNING"
-  exit 0
-fi
 pkill -x llama-server || true
 sleep 1
 nohup /content/llama.cpp/build/bin/llama-server \
-  -m /content/models/qwen4-uncensored/${modelFiles[0]} \
-  --mmproj /content/models/qwen4-uncensored/${modelFiles[2]} \
+  -m ${baseDir}/${modelFiles[0]} \
+  --mmproj ${baseDir}/${modelFiles[2]} \
+  ${loraFlag} \
   -ngl 999 \
   -fa on \
   -ctk q8_0 -ctv q8_0 \
   -c 131072 \
   -np ${useCompactQuant ? 2 : 4} \
   --host 127.0.0.1 --port ${COLAB_QWEN_PORT} \
-  --alias ${COLAB_QWEN_MODEL_ID} \
+  --alias ${aliasId} \
   --jinja \
   > /content/llama-server.log 2>&1 < /dev/null &
 
@@ -648,7 +696,8 @@ exit 1
 
   return notify({
     phase: 'running',
-    stageLabel: 'Colab G4 hazır (96 GB)',
+    variant,
+    stageLabel: `Colab ${gpuShort} · ${variantLabel}`,
     balanceUnits: parsed?.balanceUnits ?? currentStatus.balanceUnits,
     usageRatePerHour: parsed?.usageRatePerHour ?? 12.35,
     activeSession: true,
@@ -658,7 +707,18 @@ exit 1
   });
 }
 
-export function ensureColabQwenReady(onProgress?: StatusListener): Promise<ColabQwenStatus> {
+export function ensureColabQwenReady(
+  optionsOrProgress?:
+    | StatusListener
+    | { variant?: ColabQwenVariant; onProgress?: StatusListener }
+): Promise<ColabQwenStatus> {
+  const onProgress =
+    typeof optionsOrProgress === 'function' ? optionsOrProgress : optionsOrProgress?.onProgress;
+  const variant: ColabQwenVariant =
+    typeof optionsOrProgress === 'function'
+      ? getColabQwenStatus().variant
+      : (optionsOrProgress?.variant ?? getColabQwenStatus().variant);
+
   if (inFlightEnsure) {
     if (!onProgress) return inFlightEnsure;
     const unsubscribe = subscribeColabQwenStatus(onProgress);
@@ -696,10 +756,10 @@ export function ensureColabQwenReady(onProgress?: StatusListener): Promise<Colab
         }
         await new Promise((r) => setTimeout(r, 1500));
       }
-      if (await checkLocalQwenServerHealth(1500)) {
+      if ((await checkLocalQwenServerHealth(1500)) && currentStatus.variant === variant) {
         return await refreshColabQwenStatus();
       }
-      return await runProvisionSequence(onProgress);
+      return await runProvisionSequence(variant, onProgress);
     })().finally(() => {
       inFlightEnsure = null;
     });
@@ -707,12 +767,12 @@ export function ensureColabQwenReady(onProgress?: StatusListener): Promise<Colab
     return waiter;
   }
 
-  const run = runProvisionSequence(onProgress)
+  const run = runProvisionSequence(variant, onProgress)
     .catch((err) => {
       const message = err instanceof Error ? err.message : String(err);
       emitStatus({
         phase: cancelRequested ? 'stopped' : 'error',
-        stageLabel: cancelRequested ? 'Colab G4 makinesi kapalı' : 'Colab kurulumu başarısız',
+        stageLabel: cancelRequested ? 'Colab makinesi kapalı' : 'Colab kurulumu başarısız',
         error: cancelRequested ? null : message,
         serverHealthy: false,
       });
@@ -730,12 +790,11 @@ export async function stopColabQwenRuntime(): Promise<ColabQwenStatus> {
   cancelRequested = true;
   emitStatus({
     phase: 'stopping',
-    stageLabel: 'Colab G4 makinesi kapatılıyor...',
+    stageLabel: 'Colab makinesi kapatılıyor...',
     error: null,
   });
 
   stopLocalTunnel();
-  // Başka bir süreçten açılmış yerel 8099 SSH tüneli varsa onu da temizle.
   await execFileAsync('pkill', ['-f', `127.0.0.1:${COLAB_QWEN_PORT}:127.0.0.1:${COLAB_QWEN_PORT}`], {
     timeoutMs: 5_000,
   }).catch(() => undefined);
@@ -751,7 +810,7 @@ export async function stopColabQwenRuntime(): Promise<ColabQwenStatus> {
 
   return emitStatus({
     phase: 'stopped',
-    stageLabel: 'Colab G4 makinesi kapalı',
+    stageLabel: 'Colab makinesi kapalı',
     balanceUnits: parsed?.balanceUnits ?? currentStatus.balanceUnits,
     usageRatePerHour: parsed?.usageRatePerHour ?? 0,
     activeSession: (parsed?.activeAssignments ?? 0) > 0,

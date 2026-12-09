@@ -28,28 +28,48 @@ import { buildClaudeSessionMcp } from '../claude/session-mcp';
 import { buildClaudeTrustBehavior } from '../claude/trust';
 import {
   COLAB_QWEN_BASE_URL,
-  COLAB_QWEN_MODEL_ID,
+  COLAB_QWEN_ORIGINAL_MODEL_ID,
+  COLAB_QWEN_UNCENSORED_MODEL_ID,
   ensureColabQwenReady,
+  getColabQwenStatus,
   isStopMachineIntent,
   resolveColabBinary,
   stopColabQwenRuntime,
+  variantFromModelId,
+  type ColabQwenVariant,
 } from './runtime';
 
 const models = {
-  [COLAB_QWEN_MODEL_ID]: {
-    name: 'Qwen 4 35B Sansürsüz (G4)',
+  [COLAB_QWEN_ORIGINAL_MODEL_ID]: {
+    name: 'Qwen 4 35B Orijinal (Kodlama)',
     description:
-      'Google Colab G4 (96 GB) üzerinde çalışan sansürsüz Qwen 4 35B (Q8 kalite, görsel anlama açık, 128 bin bağlam).',
+      'Sıfır hasarlı resmi Qwen 4 35B; en keskin kodlama, en düzgün dil ve 128 bin bağlam (Colab G4/A100).',
+    modelFeatures: { contextWindowSize: 131072, intelligence: 5, speed: 5 },
+  },
+  [COLAB_QWEN_UNCENSORED_MODEL_ID]: {
+    name: 'Qwen 4 35B Sansürsüz (Heretic v2)',
+    description:
+      'Orijinal Qwen 4 üzerine zekâ korumalı cerrahi Heretic v2 yaması (KL 0,055); yüksek zekâ + sansürsüz.',
     modelFeatures: { contextWindowSize: 131072, intelligence: 4, speed: 5 },
   },
 };
+
+function visibleModel(id: string): string {
+  return id === 'haiku' || id === COLAB_QWEN_UNCENSORED_MODEL_ID
+    ? COLAB_QWEN_UNCENSORED_MODEL_ID
+    : COLAB_QWEN_ORIGINAL_MODEL_ID;
+}
+
+function claudeModelAlias(id: string): string {
+  return id === COLAB_QWEN_UNCENSORED_MODEL_ID ? 'haiku' : 'sonnet';
+}
 
 export function localizeQwenColabOptions(options: SessionConfigOption[] | null | undefined) {
   return options?.map((option) =>
     option.category === 'model' && option.type === 'select'
       ? {
           ...option,
-          currentValue: COLAB_QWEN_MODEL_ID,
+          currentValue: visibleModel(option.currentValue),
           options: Object.entries(models).map(([value, model]) => ({
             value,
             name: model.name,
@@ -69,10 +89,10 @@ export function buildQwenColabEnv(
     ANTHROPIC_AUTH_TOKEN: 'colab-local-qwen4',
     ANTHROPIC_API_KEY: '',
     CLAUDE_CODE_OAUTH_TOKEN: '',
-    ANTHROPIC_DEFAULT_OPUS_MODEL: COLAB_QWEN_MODEL_ID,
-    ANTHROPIC_DEFAULT_SONNET_MODEL: COLAB_QWEN_MODEL_ID,
-    ANTHROPIC_DEFAULT_HAIKU_MODEL: COLAB_QWEN_MODEL_ID,
-    ANTHROPIC_MODEL: COLAB_QWEN_MODEL_ID,
+    ANTHROPIC_DEFAULT_OPUS_MODEL: COLAB_QWEN_ORIGINAL_MODEL_ID,
+    ANTHROPIC_DEFAULT_SONNET_MODEL: COLAB_QWEN_ORIGINAL_MODEL_ID,
+    ANTHROPIC_DEFAULT_HAIKU_MODEL: COLAB_QWEN_UNCENSORED_MODEL_ID,
+    ANTHROPIC_MODEL: COLAB_QWEN_ORIGINAL_MODEL_ID,
     CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
   };
 }
@@ -100,7 +120,7 @@ export function buildQwenColabCommand(ctx: CommandContext) {
   return buildStandardCommand(
     {
       ...ctx,
-      model: 'sonnet',
+      model: ctx.model ? claudeModelAlias(ctx.model) : 'sonnet',
     },
     {
       autoApproveFlag: '--dangerously-skip-permissions',
@@ -125,7 +145,7 @@ export const plugin = definePlugin(
     id: 'qwen-colab',
     name: 'Qwen 4 (Colab)',
     description:
-      'Google AI Ultra Colab G4 (96 GB) kredilerinle otomatik açılan sansürsüz Qwen 4 35B kodlama ve sohbet ajanı. İşin bitince tek tıkla kapatabilirsin.',
+      'Google AI Ultra Colab ekran kartında Orijinal (tam güç kodlama) veya Zekâ Korumalı Sansürsüz (Heretic v2) Qwen 4 35B.',
     websiteUrl: 'https://colab.research.google.com',
   },
   {
@@ -191,6 +211,8 @@ export const provider = registerPluginBehavior(plugin, {
     enrich: enrichQwenColabUpdate,
     connect(io, toClient) {
       let activeClient: Client | null = null;
+      const sessionVariants = new Map<string, ColabQwenVariant>();
+
       const agent = connectStdioAcp(io, (raw) => {
         const client = toClient(raw);
         activeClient = client;
@@ -242,18 +264,14 @@ export const provider = registerPluginBehavior(plugin, {
 
       const wrapped: AcpAgentApi = {
         initialize: (p) => agent.initialize(p),
-        newSession: async (p) => {
-          // Kullanıcı Qwen 4 (Colab) oturumu açtığı an arka planda kurulumu ön-ısıt.
-          void ensureColabQwenReady().catch(() => undefined);
-          return map(await agent.newSession(p));
-        },
+        newSession: async (p) => map(await agent.newSession(p)),
         prompt: async (p) => {
           const text = extractPromptText(p.prompt);
           if (isStopMachineIntent(text)) {
             await sendTextUpdate(
               p.sessionId,
               'agent_thought_chunk',
-              'Colab G4 makinesi kapatılıyor...\n'
+              'Colab makinesi kapatılıyor...\n'
             );
             const stopped = await stopColabQwenRuntime();
             const balanceText =
@@ -263,23 +281,28 @@ export const provider = registerPluginBehavior(plugin, {
             await sendTextUpdate(
               p.sessionId,
               'agent_message_chunk',
-              `Colab G4 makinesi kapatıldı ve güvenli bağlantı durduruldu; artık kredinden tüketim yapılmıyor.${balanceText}`
+              `Colab makinesi kapatıldı ve güvenli bağlantı durduruldu; artık kredinden tüketim yapılmıyor.${balanceText}`
             );
             return { stopReason: 'end_turn' };
           }
 
+          const preferredVariant =
+            sessionVariants.get(p.sessionId) ?? getColabQwenStatus().variant;
           let lastLabel = '';
-          await ensureColabQwenReady((status) => {
-            if (status.phase === 'running' || status.stageLabel === lastLabel) return;
-            lastLabel = status.stageLabel;
-            void sendTextUpdate(p.sessionId, 'agent_thought_chunk', `${status.stageLabel}\n`);
+          await ensureColabQwenReady({
+            variant: preferredVariant,
+            onProgress: (status) => {
+              if (status.phase === 'running' || status.stageLabel === lastLabel) return;
+              lastLabel = status.stageLabel;
+              void sendTextUpdate(p.sessionId, 'agent_thought_chunk', `${status.stageLabel}\n`);
+            },
           });
 
           if (lastLabel) {
             await sendTextUpdate(
               p.sessionId,
               'agent_thought_chunk',
-              'Colab G4 hazır, görev başlatılıyor.\n'
+              'Colab makinesi hazır, görev başlatılıyor.\n'
             );
           }
 
@@ -292,17 +315,26 @@ export const provider = registerPluginBehavior(plugin, {
         wrapped.loadSession = async (p) => map(await agent.loadSession!(p));
       }
       if (agent.setSessionConfigOption) {
-        wrapped.setSessionConfigOption = async (p) =>
-          map(
+        wrapped.setSessionConfigOption = async (p) => {
+          if (typeof p.value === 'string' && p.configId === 'model') {
+            sessionVariants.set(p.sessionId, variantFromModelId(p.value));
+          }
+          return map(
             await agent.setSessionConfigOption!(
               typeof p.value === 'string' && p.configId === 'model'
-                ? { ...p, value: 'sonnet' }
+                ? { ...p, value: claudeModelAlias(p.value) }
                 : p
             )
           );
+        };
       }
       if (agent.setSessionMode) wrapped.setSessionMode = (p) => agent.setSessionMode!(p);
-      if (agent.closeSession) wrapped.closeSession = (p) => agent.closeSession!(p);
+      if (agent.closeSession) {
+        wrapped.closeSession = async (p) => {
+          sessionVariants.delete(p.sessionId);
+          return await agent.closeSession!(p);
+        };
+      }
       if (agent.extMethod) {
         wrapped.extMethod = (method, params) => agent.extMethod!(method, params);
       }

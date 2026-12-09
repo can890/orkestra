@@ -72,8 +72,12 @@ export const colabQwenPhaseSchema = z.enum([
   'error',
 ]);
 
+export const colabQwenVariantSchema = z.enum(['original', 'uncensored']);
+export type ColabQwenVariantDto = z.infer<typeof colabQwenVariantSchema>;
+
 export const colabQwenStatusSchema = z.object({
   phase: colabQwenPhaseSchema,
+  variant: colabQwenVariantSchema,
   stageLabel: z.string(),
   balanceUnits: z.number().nullable(),
   usageRatePerHour: z.number().nullable(),
@@ -223,7 +227,7 @@ export const agentsContract = defineContract({
     output: colabQwenStatusSchema,
   }),
   colabQwenStart: procedure({
-    input: z.void(),
+    input: z.object({ variant: colabQwenVariantSchema.optional() }).optional(),
     output: colabQwenStatusSchema,
   }),
   colabQwenStop: procedure({

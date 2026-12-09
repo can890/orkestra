@@ -164,8 +164,8 @@ export function createAgentsWireController(options: CreateAgentsWireControllerOp
       ),
     colabQwenStatus: async (input) =>
       input?.refresh ? await refreshColabQwenStatus() : getColabQwenStatus(),
-    colabQwenStart: async () => {
-      void ensureColabQwenReady().catch(() => undefined);
+    colabQwenStart: async (input) => {
+      void ensureColabQwenReady({ variant: input?.variant }).catch(() => undefined);
       return getColabQwenStatus();
     },
     colabQwenStop: async () => await stopColabQwenRuntime(),
