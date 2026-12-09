@@ -555,149 +555,457 @@
     color: #6ee7b7;
   }
 
-  .sv-colab-bar {
+  .sv-colab-chip {
+    flex: 0 1 auto;
+    min-width: 0;
+    max-width: 96px;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    height: 36px;
+    padding: 0 9px;
+    border-radius: var(--sv-r-full, 999px);
+    border: 1px solid var(--sv-line-strong);
+    background: transparent;
+    color: var(--sv-text-2);
+    font-size: 12px;
+    font-weight: 600;
+    white-space: nowrap;
+    cursor: pointer;
+    transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
+  }
+
+  .sv-colab-chip:active {
+    background: var(--sv-surface-2);
+  }
+
+  .sv-colab-chip.is-active {
+    border-color: var(--sv-ok-line);
+    background: var(--sv-ok-soft);
+    color: color-mix(in srgb, var(--sv-ok) 85%, var(--sv-text));
+  }
+
+  .sv-colab-chip.is-busy {
+    border-color: var(--sv-live-line);
+    background: var(--sv-live-soft);
+    color: color-mix(in srgb, var(--sv-live) 85%, var(--sv-text));
+  }
+
+  .sv-colab-chip.is-error {
+    border-color: var(--sv-danger-line);
+    background: var(--sv-danger-soft);
+    color: color-mix(in srgb, var(--sv-danger) 85%, var(--sv-text));
+  }
+
+  .sv-colab-chip-label {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    line-height: 1;
+  }
+
+  .sv-colab-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 999px;
+    flex: none;
+    background: var(--sv-faint);
+  }
+
+  .sv-colab-dot.is-running {
+    background: var(--sv-ok);
+    box-shadow: 0 0 8px color-mix(in srgb, var(--sv-ok) 65%, transparent);
+  }
+
+  .sv-colab-dot.is-busy {
+    width: 10px;
+    height: 10px;
+    background: transparent;
+    border: 1.5px solid var(--sv-live-line);
+    border-top-color: var(--sv-live);
+    animation: spin 0.8s linear infinite;
+  }
+
+  .sv-colab-dot.is-error {
+    background: var(--sv-danger);
+  }
+
+  .sv-colab-sheet-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 95;
     display: flex;
-    flex-wrap: wrap;
+    flex-direction: column;
+    justify-content: flex-end;
+    background: var(--sv-overlay);
+    backdrop-filter: blur(6px);
+    -webkit-backdrop-filter: blur(6px);
+    animation: sv-fade 160ms ease;
+  }
+
+  .sv-colab-sheet {
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    width: 100%;
+    max-width: 480px;
+    max-height: calc(100% - var(--safe-top, 0px) - 40px);
+    margin: 0 auto;
+    padding: 0 16px calc(18px + var(--safe-bottom, 0px));
+    border-radius: var(--sv-r-xl, 22px) var(--sv-r-xl, 22px) 0 0;
+    border-top: 1px solid var(--sv-line-strong);
+    background: var(--sv-surface);
+    box-shadow: var(--sv-shadow-sheet);
+    color: var(--sv-text);
+    animation: sv-sheet-in 220ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .sv-colab-sheet-handle {
+    flex: none;
+    width: 36px;
+    height: 4px;
+    margin: 10px auto 12px;
+    border-radius: 999px;
+    background: var(--sv-line-strong);
+  }
+
+  .sv-colab-sheet-head {
+    flex: none;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    margin-bottom: 12px;
+  }
+
+  .sv-colab-sheet-title-wrap {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+  }
+
+  .sv-colab-sheet-title {
+    font-size: 14.5px;
+    font-weight: 700;
+    color: var(--sv-text);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .sv-colab-sheet-head-right {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex: none;
+  }
+
+  .sv-colab-close {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 28px;
+    height: 28px;
+    border-radius: 999px;
+    border: 1px solid var(--sv-line-strong);
+    background: var(--sv-surface-2);
+    color: var(--sv-text-2);
+    font-size: 17px;
+    line-height: 1;
+    cursor: pointer;
+  }
+
+  .sv-colab-sheet-body {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .sv-colab-stack {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .sv-colab-telemetry {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 10px 12px;
+    border-radius: 12px;
+    border: 1px solid var(--sv-line);
+    background: var(--sv-surface-2);
+    font-size: 12px;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .sv-colab-telemetry-row {
+    display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 8px;
-    margin: 0 12px 8px;
-    padding: 7px 10px;
-    border-radius: 12px;
-    border: 1px solid rgba(255, 255, 255, 0.1);
-    background: rgba(255, 255, 255, 0.04);
-    font-size: 12px;
+    flex-wrap: wrap;
   }
 
-  .sv-colab-actions {
+  .sv-colab-telemetry-strong {
+    font-weight: 600;
+    color: var(--sv-text);
+  }
+
+  .sv-colab-telemetry-muted {
+    color: var(--sv-muted);
+  }
+
+  .sv-colab-card {
     display: flex;
-    flex-wrap: wrap;
+    flex-direction: column;
+    gap: 10px;
+    padding: 11px 12px;
+    border-radius: 12px;
+    border: 1px solid var(--sv-line);
+    background: var(--sv-surface-2);
+  }
+
+  .sv-colab-card-head {
+    display: flex;
     align-items: center;
-    gap: 6px;
-    flex: none;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .sv-colab-card-title {
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--sv-text);
+  }
+
+  .sv-colab-card-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .sv-colab-badge {
+    font-size: 11px;
+    font-weight: 600;
+    padding: 2px 8px;
+    border-radius: 999px;
+    border: 1px solid var(--sv-line-strong);
+    background: var(--sv-surface-3);
+    color: var(--sv-muted);
+  }
+
+  .sv-colab-badge.is-running {
+    border-color: var(--sv-ok-line);
+    background: var(--sv-ok-soft);
+    color: color-mix(in srgb, var(--sv-ok) 85%, var(--sv-text));
+  }
+
+  .sv-colab-badge.is-busy {
+    border-color: var(--sv-live-line);
+    background: var(--sv-live-soft);
+    color: color-mix(in srgb, var(--sv-live) 85%, var(--sv-text));
+  }
+
+  .sv-colab-badge.is-warn {
+    border-color: var(--sv-warn-line);
+    background: var(--sv-warn-soft);
+    color: color-mix(in srgb, var(--sv-warn) 85%, var(--sv-text));
+  }
+
+  .sv-colab-badge.is-error {
+    border-color: var(--sv-danger-line);
+    background: var(--sv-danger-soft);
+    color: color-mix(in srgb, var(--sv-danger) 85%, var(--sv-text));
+  }
+
+  .sv-colab-notice {
+    padding: 9px 11px;
+    border-radius: 10px;
+    font-size: 12px;
+    line-height: 1.4;
+  }
+
+  .sv-colab-notice.is-info {
+    border: 1px solid var(--sv-live-line);
+    background: var(--sv-live-soft);
+    color: color-mix(in srgb, var(--sv-live) 85%, var(--sv-text));
+  }
+
+  .sv-colab-notice.is-error {
+    border: 1px solid var(--sv-danger-line);
+    background: var(--sv-danger-soft);
+    color: color-mix(in srgb, var(--sv-danger) 85%, var(--sv-text));
   }
 
   .sv-colab-seg {
     display: inline-flex;
     align-items: center;
-    padding: 2px;
-    border-radius: 8px;
-    border: 1px solid rgba(255, 255, 255, 0.12);
-    background: rgba(255, 255, 255, 0.04);
+    padding: 3px;
+    border-radius: 10px;
+    border: 1px solid var(--sv-line);
+    background: var(--sv-surface);
+  }
+
+  .sv-colab-seg.is-grow {
+    flex: 1;
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+  }
+
+  .sv-colab-seg.is-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    width: 100%;
   }
 
   .sv-colab-seg-btn {
     border: none;
     background: transparent;
-    color: var(--text-3, #9ca3af);
-    font-size: 11px;
-    padding: 3px 8px;
-    border-radius: 6px;
+    color: var(--sv-muted);
+    font-size: 12px;
+    font-weight: 500;
+    padding: 6px 10px;
+    border-radius: 7px;
     cursor: pointer;
   }
 
   .sv-colab-seg-btn.is-active {
-    background: rgba(255, 255, 255, 0.16);
-    color: #fff;
+    background: var(--sv-accent);
+    color: var(--sv-on-accent);
     font-weight: 600;
   }
 
-  .sv-colab-bar-left {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 6px;
-    min-width: 0;
+  .sv-colab-seg-btn.is-active.is-emerald {
+    background: var(--sv-ok-soft);
+    color: color-mix(in srgb, var(--sv-ok) 85%, var(--sv-text));
+    box-shadow: inset 0 0 0 1px var(--sv-ok-line);
   }
 
-  .sv-colab-dot {
-    width: 8px;
-    height: 8px;
-    border-radius: 999px;
-    flex: none;
-    background: rgba(255, 255, 255, 0.35);
-  }
-
-  .sv-colab-dot.is-running {
-    background: #34d399;
-    box-shadow: 0 0 8px rgba(52, 211, 153, 0.65);
-  }
-
-  .sv-colab-dot.is-compute {
-    background: #38bdf8;
-    box-shadow: 0 0 8px rgba(56, 189, 248, 0.65);
-  }
-
-  .sv-colab-dot.is-busy {
-    background: #38bdf8;
-    animation: pulse 1.2s ease-in-out infinite;
-  }
-
-  .sv-colab-dot.is-error {
-    background: #fb7185;
-  }
-
-  .sv-colab-label {
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-    color: var(--text-1, #f3f4f6);
+  .sv-colab-seg-btn:disabled {
+    opacity: 0.5;
   }
 
   .sv-colab-meta {
     flex: none;
     font-size: 11px;
-    color: var(--text-3, #9ca3af);
-    background: rgba(255, 255, 255, 0.06);
-    padding: 2px 6px;
+    color: var(--sv-muted);
+    background: var(--sv-surface-2);
+    border: 1px solid var(--sv-line);
+    padding: 3px 7px;
     border-radius: 6px;
+    font-variant-numeric: tabular-nums;
   }
 
   .sv-colab-meta.is-jobs {
-    border: 1px solid rgba(56, 189, 248, 0.3);
-    background: rgba(14, 165, 233, 0.16);
-    color: #bae6fd;
+    border: 1px solid var(--sv-live-line);
+    background: var(--sv-live-soft);
+    color: color-mix(in srgb, var(--sv-live) 85%, var(--sv-text));
     font-weight: 600;
+  }
+
+  .sv-colab-btn-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
   }
 
   .sv-colab-btn {
     flex: none;
-    border-radius: 8px;
-    padding: 4px 10px;
-    font-size: 11px;
+    border-radius: 10px;
+    padding: 9px 12px;
+    font-size: 12.5px;
     font-weight: 600;
     cursor: pointer;
-    border: 1px solid rgba(255, 255, 255, 0.16);
-    background: rgba(255, 255, 255, 0.08);
-    color: #f3f4f6;
+    border: 1px solid var(--sv-line-strong);
+    background: var(--sv-surface-3);
+    color: var(--sv-text);
+    text-align: center;
   }
 
-  .sv-colab-btn.is-active {
-    border-color: rgba(52, 211, 153, 0.35);
-    background: rgba(16, 185, 129, 0.16);
-    color: #a7f3d0;
+  .sv-colab-btn.is-full {
+    width: 100%;
   }
 
-  .sv-colab-btn.is-compute {
-    border-color: rgba(56, 189, 248, 0.35);
-    background: rgba(14, 165, 233, 0.14);
-    color: #bae6fd;
+  .sv-colab-btn.is-grow {
+    flex: 1;
+  }
+
+  .sv-colab-btn.is-primary {
+    border-color: var(--sv-ok-line);
+    background: var(--sv-ok-soft);
+    color: color-mix(in srgb, var(--sv-ok) 85%, var(--sv-text));
   }
 
   .sv-colab-btn.is-warn {
-    border-color: rgba(251, 191, 36, 0.35);
-    background: rgba(245, 158, 11, 0.14);
-    color: #fde68a;
+    border-color: var(--sv-warn-line);
+    background: var(--sv-warn-soft);
+    color: color-mix(in srgb, var(--sv-warn) 85%, var(--sv-text));
   }
 
   .sv-colab-btn.is-danger {
-    border-color: rgba(251, 113, 133, 0.35);
-    background: rgba(244, 63, 94, 0.14);
-    color: #fecdd3;
+    border-color: var(--sv-danger-line);
+    background: var(--sv-danger-soft);
+    color: color-mix(in srgb, var(--sv-danger) 85%, var(--sv-text));
   }
 
   .sv-colab-btn:disabled {
+    opacity: 0.5;
+  }
+
+  .sv-colab-toggle {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    width: 100%;
+    padding: 10px 12px;
+    border-radius: 12px;
+    border: 1px solid var(--sv-line);
+    background: var(--sv-surface-2);
+    color: var(--sv-text);
+    font-size: 12.5px;
+    font-weight: 500;
+    text-align: left;
+    cursor: pointer;
+  }
+
+  .sv-colab-toggle:disabled {
     opacity: 0.55;
+  }
+
+  .sv-colab-toggle-label {
+    min-width: 0;
+  }
+
+  .sv-colab-toggle-pill {
+    flex: none;
+    padding: 3px 9px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 600;
+    border: 1px solid var(--sv-line-strong);
+    background: var(--sv-surface-3);
+    color: var(--sv-muted);
+  }
+
+  .sv-colab-toggle-pill.is-on {
+    border-color: var(--sv-ok-line);
+    background: var(--sv-ok-soft);
+    color: color-mix(in srgb, var(--sv-ok) 85%, var(--sv-text));
+  }
+
+  .sv-colab-footer-note {
+    text-align: center;
+    font-size: 11px;
+    color: var(--sv-muted);
   }
 
   /* ── Dairesel Kota Halkası ve Mini Limit Şeridi ───────────────────────────── */

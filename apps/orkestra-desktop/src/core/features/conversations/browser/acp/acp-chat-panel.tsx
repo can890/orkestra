@@ -2510,7 +2510,6 @@ const ComposerForStore = observer(function ComposerForStore({
             setContextPopoverOpen(true);
           }}
         />
-        <ColabQwenControlBar providerId={providerId} />
         <OrchestraSwarmPanel conversationId={store.conversationId} refreshKey={teamRefreshTick} />
         <HarnessAutomationsBanners
           postEditFailures={harness.postEditFailures}
@@ -2795,6 +2794,7 @@ const ComposerForStore = observer(function ComposerForStore({
                   onRestore={stash.restore}
                   onDelete={stash.remove}
                 />
+                <ColabQwenControlBar providerId={providerId} />
                 <ContextBreakdownPopover
                   store={store}
                   extraDirCount={extraDirs.length}

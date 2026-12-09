@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import type { RemoteApi } from '@/core/wire-client';
+import { pushOverlayBack } from '../overlay-back';
 
 type MobileColabQwenVariant = 'original' | 'uncensored';
 type MobileColabAiStatus = 'stopped' | 'starting' | 'running' | 'stopping' | 'error';
@@ -66,11 +68,25 @@ function isBusyPhase(phase: MobileColabQwenStatus['phase']): boolean {
   );
 }
 
-function formatVramText(hardware: MobileColabHardwareInfo | null | undefined): string | null {
-  if (!hardware || hardware.vramTotalMb === null || hardware.vramTotalMb <= 0) return null;
-  const totalGb = Math.round(hardware.vramTotalMb / 1024);
-  const usedGb = hardware.vramUsedMb !== null ? Math.round(hardware.vramUsedMb / 1024) : 0;
-  return `${usedGb}/${totalGb} GB`;
+function formatGpuVramText(hardware: MobileColabHardwareInfo | null | undefined): string | null {
+  if (!hardware) return null;
+  const gpuLabel = hardware.gpuName || hardware.gpuShort;
+  let vramPart: string | null = null;
+  if (hardware.vramTotalMb !== null && hardware.vramTotalMb > 0) {
+    const totalGb = Math.round(hardware.vramTotalMb / 1024);
+    const usedGb = hardware.vramUsedMb !== null ? Math.round(hardware.vramUsedMb / 1024) : 0;
+    vramPart = `${usedGb}/${totalGb} GB`;
+  }
+  const combined = [gpuLabel, vramPart].filter(Boolean).join(' · ');
+  return combined || null;
+}
+
+function formatCpuRamText(hardware: MobileColabHardwareInfo | null | undefined): string | null {
+  if (!hardware) return null;
+  const cpuPart = hardware.cpuCores !== null ? `${hardware.cpuCores} çekirdek` : null;
+  const ramPart = hardware.ramGb !== null ? `${Math.round(hardware.ramGb)} GB` : null;
+  const combined = [cpuPart, ramPart].filter(Boolean).join(' · ');
+  return combined || null;
 }
 
 function formatCountdownText(seconds: number | null | undefined, prefix: string): string | null {
@@ -85,6 +101,7 @@ export function MobileColabQwenBar(props: {
 }) {
   const { api, providerId } = props;
   const isQwenColab = providerId === 'qwen-colab';
+  const [sheetOpen, setSheetOpen] = useState(false);
   const [status, setStatus] = useState<MobileColabQwenStatus | null>(null);
   const [selectedVariant, setSelectedVariant] = useState<MobileColabQwenVariant>('original');
   const [pendingAction, setPendingAction] = useState<PendingMobileColabAction | null>(null);
@@ -112,9 +129,8 @@ export function MobileColabQwenBar(props: {
     const serverVariantChanged = prevServerVariant !== null && prevServerVariant !== nextVariant;
 
     if (
-      aiIsRunning ||
       serverVariantChanged ||
-      (!userPinnedVariantRef.current && prevServerVariant === null)
+      (!userPinnedVariantRef.current && (aiIsRunning || prevServerVariant === null))
     ) {
       userPinnedVariantRef.current = false;
       setSelectedVariant(nextVariant);
@@ -148,25 +164,55 @@ export function MobileColabQwenBar(props: {
   const activeSession = status?.activeSession ?? false;
   const isColabActive = Boolean(
     status &&
-      (activeSession ||
-        phase === 'running' ||
-        phase === 'compute_only' ||
-        (phase !== undefined && isBusyPhase(phase)) ||
-        phase === 'stopping')
+    (activeSession ||
+      phase === 'running' ||
+      phase === 'compute_only' ||
+      (phase !== undefined && isBusyPhase(phase)) ||
+      phase === 'stopping')
   );
 
   useEffect(() => {
     void fetchStatus(isQwenColab);
+  }, [fetchStatus, isQwenColab]);
+
+  useEffect(() => {
     const fastPoll =
       (phase !== undefined && isBusyPhase(phase)) ||
+      phase === 'stopping' ||
       aiStatus === 'starting' ||
       aiStatus === 'stopping';
-    const intervalMs = fastPoll ? 2500 : isQwenColab || isColabActive ? 6000 : 12000;
+    const intervalMs = fastPoll ? 2000 : sheetOpen || isColabActive ? 5000 : 15000;
     const timer = window.setInterval(() => {
       void fetchStatus(false);
     }, intervalMs);
     return () => window.clearInterval(timer);
-  }, [aiStatus, fetchStatus, isColabActive, isQwenColab, phase]);
+  }, [aiStatus, fetchStatus, isColabActive, phase, sheetOpen]);
+
+  useEffect(() => {
+    if (!sheetOpen) return;
+    return pushOverlayBack(() => setSheetOpen(false));
+  }, [sheetOpen]);
+
+  useEffect(() => {
+    if (!sheetOpen) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setSheetOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [sheetOpen]);
+
+  const handleToggleSheet = useCallback(() => {
+    setSheetOpen((prev) => {
+      const next = !prev;
+      if (next) {
+        void fetchStatus(true);
+      }
+      return next;
+    });
+  }, [fetchStatus]);
 
   const handleStart = useCallback(
     async (variant: MobileColabQwenVariant) => {
@@ -192,10 +238,7 @@ export function MobileColabQwenBar(props: {
   const handleComputeStart = useCallback(async () => {
     setPendingAction('compute_start');
     try {
-      const next = (await api.call(
-        'agents.colabComputeStart',
-        undefined
-      )) as MobileColabQwenStatus;
+      const next = (await api.call('agents.colabComputeStart', undefined)) as MobileColabQwenStatus;
       if (next && typeof next === 'object' && 'phase' in next) applyServerStatus(next);
     } catch {
       // Hata sonraki poll ile yenilenir.
@@ -207,10 +250,7 @@ export function MobileColabQwenBar(props: {
   const handleStop = useCallback(async () => {
     setPendingAction('stop');
     try {
-      const next = (await api.call(
-        'agents.colabQwenStop',
-        undefined
-      )) as MobileColabQwenStatus;
+      const next = (await api.call('agents.colabQwenStop', undefined)) as MobileColabQwenStatus;
       if (next && typeof next === 'object' && 'phase' in next) applyServerStatus(next);
     } catch {
       // Hata sonraki poll ile yenilenir.
@@ -267,197 +307,359 @@ export function MobileColabQwenBar(props: {
     }
   }, [api, applyServerStatus, status]);
 
-  if (!status) return null;
-  if (!isQwenColab && !isColabActive) return null;
+  const supportsComputeControls = status ? status.aiStatus !== undefined : true;
+  const busy = status ? isBusyPhase(status.phase) : false;
+  const stopping = status?.phase === 'stopping';
+  const aiStarting = status?.aiStatus === 'starting';
+  const aiStopping = status?.aiStatus === 'stopping';
+  const vmActive = Boolean(
+    status &&
+    (status.activeSession || status.phase === 'running' || status.phase === 'compute_only')
+  );
+  const computeOnly = Boolean(
+    status && (status.phase === 'compute_only' || (vmActive && status.aiStatus === 'stopped'))
+  );
+  const aiRunning = Boolean(
+    status && (status.aiStatus ? status.aiStatus === 'running' : status.phase === 'running')
+  );
+  const hasError = status?.phase === 'error';
+  const isTransitioning = busy || stopping || aiStarting || aiStopping || pendingAction !== null;
 
-  const supportsComputeControls = status.aiStatus !== undefined;
-  const busy = isBusyPhase(status.phase);
-  const stopping = status.phase === 'stopping';
-  const aiStarting = status.aiStatus === 'starting';
-  const aiStopping = status.aiStatus === 'stopping';
-  const vmActive =
-    status.activeSession || status.phase === 'running' || status.phase === 'compute_only';
-  const computeOnly =
-    status.phase === 'compute_only' || (vmActive && status.aiStatus === 'stopped');
-  const aiRunning = status.aiStatus
-    ? status.aiStatus === 'running'
-    : status.phase === 'running';
-  const hasError = status.phase === 'error';
+  const gpuShort = status?.hardware?.gpuShort || null;
+  const currentVariant: MobileColabQwenVariant =
+    status?.variant === 'uncensored' ? 'uncensored' : 'original';
   const otherVariant: MobileColabQwenVariant =
-    status.variant === 'uncensored' ? 'original' : 'uncensored';
+    currentVariant === 'uncensored' ? 'original' : 'uncensored';
+  const variantLabel = currentVariant === 'uncensored' ? 'Sansürsüz' : 'Orijinal';
 
-  const gpuShort = status.hardware?.gpuShort || 'G4';
-  const variantLabel = status.variant === 'uncensored' ? 'Sansürsüz' : 'Orijinal';
+  const chipLabel = isTransitioning
+    ? 'Colab…'
+    : vmActive
+      ? `Colab${gpuShort ? ` ${gpuShort}` : ''}${aiRunning ? ' · AI' : ''}`
+      : 'Colab';
 
-  const statusText =
-    busy || stopping || aiStarting || aiStopping
-      ? status.stageLabel ||
-        (aiStarting
-          ? 'AI başlatılıyor...'
-          : aiStopping
-            ? 'AI durduruluyor...'
-            : 'Colab hazırlanıyor...')
-      : vmActive && computeOnly
-        ? `Colab ${gpuShort} · Saf İşlem Gücü`
+  const headerTitle = isTransitioning
+    ? status?.stageLabel ||
+      (aiStarting
+        ? 'AI başlatılıyor…'
+        : aiStopping
+          ? 'AI durduruluyor…'
+          : stopping
+            ? 'Colab kapatılıyor…'
+            : 'Colab hazırlanıyor…')
+    : vmActive && computeOnly
+      ? `Colab${gpuShort ? ` ${gpuShort}` : ''} · Saf İşlem Gücü`
+      : vmActive && aiRunning
+        ? `Colab${gpuShort ? ` ${gpuShort}` : ''} · AI Aktif`
         : vmActive
-          ? status.stageLabel || `Colab ${gpuShort} · ${variantLabel}`
+          ? `Colab${gpuShort ? ` ${gpuShort}` : ''} · Aktif`
           : hasError
-            ? status.error || status.stageLabel
-            : status.autoStopNotice || 'Colab kapalı';
+            ? 'Colab Hatası'
+            : 'Colab Kapalı';
 
   const balanceText =
-    status.balanceUnits !== null ? `${Math.round(status.balanceUnits)} birim` : null;
+    status && status.balanceUnits !== null ? `${Math.round(status.balanceUnits)} birim` : null;
   const rateText =
-    vmActive && status.usageRatePerHour !== null && status.usageRatePerHour > 0
+    vmActive && status && status.usageRatePerHour !== null && status.usageRatePerHour > 0
       ? `${status.usageRatePerHour.toFixed(1)}/sa`
       : null;
   const balanceAndRate = [balanceText, rateText].filter(Boolean).join(' · ');
-  const vramText = vmActive ? formatVramText(status.hardware) : null;
+
+  const gpuVramText = vmActive ? formatGpuVramText(status?.hardware) : null;
+  const cpuRamText = vmActive ? formatCpuRamText(status?.hardware) : null;
   const countdownText = vmActive
     ? computeOnly
-      ? formatCountdownText(status.computeIdleRemainingSec, 'Kapanışa')
+      ? formatCountdownText(status?.computeIdleRemainingSec, 'Kapanışa')
       : aiRunning
-        ? formatCountdownText(status.aiIdleRemainingSec, 'AI')
+        ? formatCountdownText(status?.aiIdleRemainingSec, 'AI')
         : null
     : null;
-  const activeJobsText =
-    vmActive && typeof status.activeComputeJobs === 'number' && status.activeComputeJobs > 0
-      ? `${status.activeComputeJobs} iş`
-      : null;
+  const activeJobsCount =
+    vmActive && typeof status?.activeComputeJobs === 'number' ? status.activeComputeJobs : 0;
+  const autoOffloadEnabled = status?.autoOffloadEnabled ?? true;
+  const computeTimeoutMins = status?.computeIdleTimeoutMinutes ?? 30;
+  const aiTimeoutMins = status?.aiIdleTimeoutMinutes ?? 60;
+  const hasVariantDiff = aiRunning && selectedVariant !== currentVariant;
 
-  const autoOffloadEnabled = status.autoOffloadEnabled ?? true;
-  const isTransitioning = busy || stopping || aiStarting || aiStopping || pendingAction !== null;
-  const showVariantSelector =
-    !busy &&
-    !stopping &&
-    (!vmActive || (supportsComputeControls && !aiRunning && !aiStarting && !aiStopping));
+  const dotStateClass = isTransitioning
+    ? 'is-busy'
+    : vmActive
+      ? 'is-running'
+      : hasError
+        ? 'is-error'
+        : '';
 
-  return (
-    <div className="sv-colab-bar" role="status">
-      <div className="sv-colab-bar-left">
-        <span
-          className={`sv-colab-dot ${
-            isTransitioning
-              ? 'is-busy'
-              : vmActive && computeOnly
-                ? 'is-compute'
-                : vmActive
-                  ? 'is-running'
-                  : hasError
-                    ? 'is-error'
-                    : ''
-          }`}
-          aria-hidden="true"
-        />
-        <span className="sv-colab-label">{statusText}</span>
-        {balanceAndRate && <span className="sv-colab-meta">{balanceAndRate}</span>}
-        {vramText && <span className="sv-colab-meta">{vramText}</span>}
-        {countdownText && <span className="sv-colab-meta">{countdownText}</span>}
-        {activeJobsText && <span className="sv-colab-meta is-jobs">{activeJobsText}</span>}
-      </div>
+  const chipStateClass = isTransitioning
+    ? 'is-busy'
+    : vmActive
+      ? 'is-active'
+      : hasError
+        ? 'is-error'
+        : '';
 
-      <div className="sv-colab-actions">
-        {showVariantSelector && (
-          <div className="sv-colab-seg">
+  const aiBadge = aiStarting
+    ? { label: 'Başlatılıyor…', stateClass: 'is-busy' }
+    : aiStopping
+      ? { label: 'Durduruluyor…', stateClass: 'is-warn' }
+      : aiRunning
+        ? { label: `Aktif · ${variantLabel}`, stateClass: 'is-running' }
+        : status?.aiStatus === 'error'
+          ? { label: 'Hata', stateClass: 'is-error' }
+          : { label: 'Kapalı · VRAM boş', stateClass: '' };
+
+  const handleSwitchVariant = (targetVariant: MobileColabQwenVariant) => {
+    if (supportsComputeControls) {
+      void handleAiStart(targetVariant);
+    } else {
+      void handleStart(targetVariant);
+    }
+  };
+
+  const sheetNode = sheetOpen ? (
+    <div
+      className="sv-colab-sheet-backdrop"
+      role="presentation"
+      onClick={(event) => {
+        if (event.target === event.currentTarget) {
+          setSheetOpen(false);
+        }
+      }}
+    >
+      <div
+        className="sv-colab-sheet"
+        role="dialog"
+        aria-modal="true"
+        aria-label="Google Colab kontrol paneli"
+      >
+        <div className="sv-colab-sheet-handle" aria-hidden="true" />
+
+        <div className="sv-colab-sheet-head">
+          <div className="sv-colab-sheet-title-wrap">
+            <span className={`sv-colab-dot ${dotStateClass}`} aria-hidden="true" />
+            <div className="sv-colab-sheet-title">{headerTitle}</div>
+          </div>
+          <div className="sv-colab-sheet-head-right">
+            {balanceAndRate && <span className="sv-colab-meta">{balanceAndRate}</span>}
             <button
               type="button"
-              className={`sv-colab-seg-btn${selectedVariant === 'original' ? ' is-active' : ''}`}
-              onClick={() => handleSelectVariant('original')}
+              className="sv-colab-close"
+              aria-label="Kapat"
+              onClick={() => setSheetOpen(false)}
             >
-              Orijinal
-            </button>
-            <button
-              type="button"
-              className={`sv-colab-seg-btn${selectedVariant === 'uncensored' ? ' is-active' : ''}`}
-              onClick={() => handleSelectVariant('uncensored')}
-            >
-              Sansürsüz
+              ×
             </button>
           </div>
-        )}
+        </div>
 
-        {supportsComputeControls && vmActive && !busy && !stopping && (
-          <button
-            type="button"
-            className={`sv-colab-btn${autoOffloadEnabled ? ' is-active' : ''}`}
-            disabled={pendingAction !== null}
-            onClick={() => void handleToggleAutoOffload()}
-          >
-            {autoOffloadEnabled ? 'Oto: Açık' : 'Oto: Kapalı'}
-          </button>
-        )}
-
-        {supportsComputeControls && vmActive && !busy && !stopping && aiRunning && (
-          <button
-            type="button"
-            className="sv-colab-btn is-warn"
-            disabled={aiStopping || pendingAction !== null}
-            onClick={() => void handleAiStop()}
-          >
-            AI Durdur
-          </button>
-        )}
-
-        {supportsComputeControls &&
-          vmActive &&
-          !busy &&
-          !stopping &&
-          !aiRunning &&
-          !aiStarting &&
-          !aiStopping && (
-            <button
-              type="button"
-              className="sv-colab-btn is-active"
-              disabled={pendingAction !== null}
-              onClick={() => void handleAiStart(selectedVariant)}
-            >
-              AI Başlat
-            </button>
+        <div className="sv-colab-sheet-body">
+          {hasError && (status?.error || status?.stageLabel) && (
+            <div className="sv-colab-notice is-error">{status?.error || status?.stageLabel}</div>
           )}
 
-        {vmActive && !busy && !stopping && aiRunning && (
-          <button
-            type="button"
-            className="sv-colab-btn"
-            disabled={aiStopping || pendingAction !== null}
-            onClick={() => void handleStart(otherVariant)}
-          >
-            {otherVariant === 'uncensored' ? 'Sansürsüz' : 'Orijinal'}
-          </button>
-        )}
+          {!vmActive && !busy && !stopping && status?.autoStopNotice && (
+            <div className="sv-colab-notice is-info">{status.autoStopNotice}</div>
+          )}
 
-        {vmActive || busy ? (
-          <button
-            type="button"
-            className="sv-colab-btn is-danger"
-            disabled={stopping || pendingAction === 'stop'}
-            onClick={() => void handleStop()}
-          >
-            {busy ? 'İptal' : 'Kapat'}
-          </button>
-        ) : (
-          <>
-            {supportsComputeControls && (
+          {vmActive && (gpuVramText || cpuRamText || countdownText || activeJobsCount > 0) && (
+            <div className="sv-colab-telemetry">
+              {(gpuVramText || cpuRamText) && (
+                <div className="sv-colab-telemetry-row">
+                  {gpuVramText && <span className="sv-colab-telemetry-strong">{gpuVramText}</span>}
+                  {cpuRamText && <span className="sv-colab-telemetry-muted">{cpuRamText}</span>}
+                </div>
+              )}
+              {(countdownText || activeJobsCount > 0) && (
+                <div className="sv-colab-telemetry-row">
+                  {countdownText ? (
+                    <span className="sv-colab-telemetry-muted">{countdownText}</span>
+                  ) : (
+                    <span />
+                  )}
+                  {activeJobsCount > 0 && (
+                    <span className="sv-colab-meta is-jobs">{activeJobsCount} aktif iş</span>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+
+          {busy || stopping ? (
+            <div className="sv-colab-stack">
+              <div className="sv-colab-notice is-info">
+                {status?.stageLabel ||
+                  (stopping ? 'Makine kapatılıyor…' : 'Colab makinesi hazırlanıyor…')}
+              </div>
               <button
                 type="button"
-                className="sv-colab-btn is-compute"
-                disabled={stopping || pendingAction !== null}
-                onClick={() => void handleComputeStart()}
+                className="sv-colab-btn is-danger is-full"
+                disabled={stopping || pendingAction === 'stop'}
+                onClick={() => void handleStop()}
               >
-                İşlem Gücü
+                İptal Et / Kapat
               </button>
-            )}
-            <button
-              type="button"
-              className="sv-colab-btn"
-              disabled={stopping || pendingAction !== null}
-              onClick={() => void handleStart(selectedVariant)}
-            >
-              {hasError ? 'Tekrar' : 'Başlat'}
-            </button>
-          </>
-        )}
+            </div>
+          ) : !vmActive ? (
+            <div className="sv-colab-stack">
+              {supportsComputeControls && (
+                <button
+                  type="button"
+                  className="sv-colab-btn is-primary is-full"
+                  disabled={pendingAction !== null}
+                  onClick={() => void handleComputeStart()}
+                >
+                  {pendingAction === 'compute_start' ? 'Colab Açılıyor…' : 'Colab Aç (İşlem Gücü)'}
+                </button>
+              )}
+
+              <div className="sv-colab-card">
+                <div className="sv-colab-card-row">
+                  <div className="sv-colab-seg is-grow">
+                    <button
+                      type="button"
+                      disabled={pendingAction !== null}
+                      className={`sv-colab-seg-btn${selectedVariant === 'original' ? ' is-active' : ''}`}
+                      onClick={() => handleSelectVariant('original')}
+                    >
+                      Orijinal
+                    </button>
+                    <button
+                      type="button"
+                      disabled={pendingAction !== null}
+                      className={`sv-colab-seg-btn${selectedVariant === 'uncensored' ? ' is-active is-emerald' : ''}`}
+                      onClick={() => handleSelectVariant('uncensored')}
+                    >
+                      Sansürsüz
+                    </button>
+                  </div>
+
+                  <button
+                    type="button"
+                    className="sv-colab-btn"
+                    disabled={pendingAction !== null}
+                    onClick={() => void handleStart(selectedVariant)}
+                  >
+                    {hasError ? 'Tekrar Dene' : 'Colab + AI Aç'}
+                  </button>
+                </div>
+              </div>
+
+              <div className="sv-colab-footer-note">
+                Otomatik kapanma: {computeTimeoutMins} dk işlem · {aiTimeoutMins} dk AI
+              </div>
+            </div>
+          ) : (
+            <div className="sv-colab-stack">
+              <div className="sv-colab-card">
+                <div className="sv-colab-card-head">
+                  <span className="sv-colab-card-title">Yapay Zekâ (Qwen 4)</span>
+                  <span className={`sv-colab-badge ${aiBadge.stateClass}`}>{aiBadge.label}</span>
+                </div>
+
+                <div className="sv-colab-seg is-grid">
+                  <button
+                    type="button"
+                    disabled={aiStarting || aiStopping || pendingAction !== null}
+                    className={`sv-colab-seg-btn${selectedVariant === 'original' ? ' is-active' : ''}`}
+                    onClick={() => handleSelectVariant('original')}
+                  >
+                    Orijinal
+                  </button>
+                  <button
+                    type="button"
+                    disabled={aiStarting || aiStopping || pendingAction !== null}
+                    className={`sv-colab-seg-btn${selectedVariant === 'uncensored' ? ' is-active is-emerald' : ''}`}
+                    onClick={() => handleSelectVariant('uncensored')}
+                  >
+                    Sansürsüz
+                  </button>
+                </div>
+
+                {aiStarting || aiStopping ? (
+                  <div className="sv-colab-notice is-info">
+                    {aiStarting ? 'Qwen 4 başlatılıyor…' : 'Qwen 4 durduruluyor…'}
+                  </div>
+                ) : aiRunning ? (
+                  <div className="sv-colab-btn-row">
+                    {supportsComputeControls && (
+                      <button
+                        type="button"
+                        className="sv-colab-btn is-warn is-grow"
+                        disabled={pendingAction !== null}
+                        onClick={() => void handleAiStop()}
+                      >
+                        AI&apos;ı Durdur
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="sv-colab-btn is-grow"
+                      disabled={pendingAction !== null}
+                      onClick={() =>
+                        handleSwitchVariant(hasVariantDiff ? selectedVariant : otherVariant)
+                      }
+                    >
+                      {hasVariantDiff
+                        ? 'Sürüme Geç'
+                        : otherVariant === 'uncensored'
+                          ? 'Sansürsüze Geç'
+                          : 'Orijinale Geç'}
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    className="sv-colab-btn is-primary is-full"
+                    disabled={pendingAction !== null}
+                    onClick={() => handleSwitchVariant(selectedVariant)}
+                  >
+                    AI&apos;ı Aktif Et
+                  </button>
+                )}
+              </div>
+
+              {supportsComputeControls && (
+                <button
+                  type="button"
+                  className="sv-colab-toggle"
+                  disabled={pendingAction !== null}
+                  onClick={() => void handleToggleAutoOffload()}
+                >
+                  <span className="sv-colab-toggle-label">Ağır işleri Colab&apos;a yönlendir</span>
+                  <span className={`sv-colab-toggle-pill${autoOffloadEnabled ? ' is-on' : ''}`}>
+                    {autoOffloadEnabled ? 'Açık' : 'Kapalı'}
+                  </span>
+                </button>
+              )}
+
+              <button
+                type="button"
+                className="sv-colab-btn is-danger is-full"
+                disabled={pendingAction !== null}
+                onClick={() => void handleStop()}
+              >
+                Makineyi Kapat
+              </button>
+            </div>
+          )}
+        </div>
       </div>
     </div>
+  ) : null;
+
+  return (
+    <>
+      <button
+        type="button"
+        className={`sv-colab-chip${chipStateClass ? ` ${chipStateClass}` : ''}`}
+        aria-label={`Google Colab durumu: ${headerTitle}`}
+        aria-expanded={sheetOpen}
+        aria-haspopup="dialog"
+        onClick={handleToggleSheet}
+      >
+        <span className={`sv-colab-dot ${dotStateClass}`} aria-hidden="true" />
+        <span className="sv-colab-chip-label">{chipLabel}</span>
+      </button>
+      {sheetNode && typeof document !== 'undefined' ? createPortal(sheetNode, document.body) : null}
+    </>
   );
 }

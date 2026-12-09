@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { Button, Popover } from '@orkestra/ui/react/primitives';
 import {
   ArrowLeftRight,
   Cpu,
@@ -7,9 +7,10 @@ import {
   Play,
   Power,
   RefreshCw,
+  Sparkles,
   Zap,
 } from 'lucide-react';
-import { Button } from '@orkestra/ui/react/primitives';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { getAgentsClient } from '@core/features/agents/api/browser/client';
 import type {
   ColabHardwareInfoDto,
@@ -29,11 +30,25 @@ function isBusyPhase(phase: ColabQwenStatusDto['phase']): boolean {
   );
 }
 
-function formatVramLabel(hardware: ColabHardwareInfoDto | null | undefined): string | null {
-  if (!hardware || hardware.vramTotalMb === null || hardware.vramTotalMb <= 0) return null;
-  const totalGb = Math.round(hardware.vramTotalMb / 1024);
-  const usedGb = hardware.vramUsedMb !== null ? Math.round(hardware.vramUsedMb / 1024) : 0;
-  return `${usedGb}/${totalGb} GB VRAM`;
+function formatGpuVramLine(hardware: ColabHardwareInfoDto | null | undefined): string | null {
+  if (!hardware) return null;
+  const gpuLabel = hardware.gpuName || hardware.gpuShort;
+  let vramPart: string | null = null;
+  if (hardware.vramTotalMb !== null && hardware.vramTotalMb > 0) {
+    const totalGb = Math.round(hardware.vramTotalMb / 1024);
+    const usedGb = hardware.vramUsedMb !== null ? Math.round(hardware.vramUsedMb / 1024) : 0;
+    vramPart = `${usedGb}/${totalGb} GB`;
+  }
+  const combined = [gpuLabel, vramPart].filter(Boolean).join(' · ');
+  return combined || null;
+}
+
+function formatCpuRamLine(hardware: ColabHardwareInfoDto | null | undefined): string | null {
+  if (!hardware) return null;
+  const cpuPart = hardware.cpuCores !== null ? `${hardware.cpuCores} çekirdek` : null;
+  const ramPart = hardware.ramGb !== null ? `${Math.round(hardware.ramGb)} GB` : null;
+  const combined = [cpuPart, ramPart].filter(Boolean).join(' · ');
+  return combined || null;
 }
 
 function formatCountdownLabel(seconds: number | null | undefined, prefix: string): string | null {
@@ -43,6 +58,7 @@ function formatCountdownLabel(seconds: number | null | undefined, prefix: string
 }
 
 export function ColabQwenControlBar({ providerId }: { providerId: string | null | undefined }) {
+  const [open, setOpen] = useState(false);
   const [status, setStatus] = useState<ColabQwenStatusDto | null>(null);
   const [selectedVariant, setSelectedVariant] = useState<ColabQwenVariantDto>('original');
   const [pendingAction, setPendingAction] = useState<PendingColabAction | null>(null);
@@ -73,9 +89,8 @@ export function ColabQwenControlBar({ providerId }: { providerId: string | null 
     const serverVariantChanged = prevServerVariant !== null && prevServerVariant !== nextVariant;
 
     if (
-      aiIsRunning ||
       serverVariantChanged ||
-      (!userPinnedVariantRef.current && prevServerVariant === null)
+      (!userPinnedVariantRef.current && (aiIsRunning || prevServerVariant === null))
     ) {
       userPinnedVariantRef.current = false;
       setSelectedVariant(nextVariant);
@@ -105,25 +120,39 @@ export function ColabQwenControlBar({ providerId }: { providerId: string | null 
   const activeSession = status?.activeSession ?? false;
   const isColabActive = Boolean(
     status &&
-      (activeSession ||
-        phase === 'running' ||
-        phase === 'compute_only' ||
-        (phase !== undefined && isBusyPhase(phase)) ||
-        phase === 'stopping')
+    (activeSession ||
+      phase === 'running' ||
+      phase === 'compute_only' ||
+      (phase !== undefined && isBusyPhase(phase)) ||
+      phase === 'stopping')
   );
 
   useEffect(() => {
     void fetchStatus(isQwenColabChat);
+  }, [fetchStatus, isQwenColabChat]);
+
+  useEffect(() => {
     const fastPoll =
       (phase !== undefined && isBusyPhase(phase)) ||
+      phase === 'stopping' ||
       aiStatus === 'starting' ||
       aiStatus === 'stopping';
-    const intervalMs = fastPoll ? 2000 : isQwenColabChat || isColabActive ? 5000 : 12000;
+    const intervalMs = fastPoll ? 2000 : open || isColabActive ? 5000 : 15000;
     const timer = window.setInterval(() => {
       void fetchStatus(false);
     }, intervalMs);
     return () => window.clearInterval(timer);
-  }, [aiStatus, fetchStatus, isColabActive, isQwenColabChat, phase]);
+  }, [aiStatus, fetchStatus, isColabActive, open, phase]);
+
+  const handleOpenChange = useCallback(
+    (nextOpen: boolean) => {
+      setOpen(nextOpen);
+      if (nextOpen) {
+        void fetchStatus(true);
+      }
+    },
+    [fetchStatus]
+  );
 
   const handleStart = useCallback(
     async (variant: ColabQwenVariantDto) => {
@@ -134,11 +163,14 @@ export function ColabQwenControlBar({ providerId }: { providerId: string | null 
         const next = await client.colabQwenStart({ variant });
         userPinnedVariantRef.current = false;
         applyServerStatus(next);
+      } catch (error) {
+        console.warn('[ColabQwenControlBar] colabQwenStart failed:', error);
+        void fetchStatus(true);
       } finally {
         setPendingAction(null);
       }
     },
-    [applyServerStatus]
+    [applyServerStatus, fetchStatus]
   );
 
   const handleComputeStart = useCallback(async () => {
@@ -147,10 +179,13 @@ export function ColabQwenControlBar({ providerId }: { providerId: string | null 
       const client = await getAgentsClient();
       const next = await client.colabComputeStart(undefined);
       applyServerStatus(next);
+    } catch (error) {
+      console.warn('[ColabQwenControlBar] colabComputeStart failed:', error);
+      void fetchStatus(true);
     } finally {
       setPendingAction(null);
     }
-  }, [applyServerStatus]);
+  }, [applyServerStatus, fetchStatus]);
 
   const handleStop = useCallback(async () => {
     setPendingAction('stop');
@@ -158,10 +193,13 @@ export function ColabQwenControlBar({ providerId }: { providerId: string | null 
       const client = await getAgentsClient();
       const next = await client.colabQwenStop();
       applyServerStatus(next);
+    } catch (error) {
+      console.warn('[ColabQwenControlBar] colabQwenStop failed:', error);
+      void fetchStatus(true);
     } finally {
       setPendingAction(null);
     }
-  }, [applyServerStatus]);
+  }, [applyServerStatus, fetchStatus]);
 
   const handleAiStop = useCallback(async () => {
     setPendingAction('ai_stop');
@@ -169,10 +207,13 @@ export function ColabQwenControlBar({ providerId }: { providerId: string | null 
       const client = await getAgentsClient();
       const next = await client.colabAiStop();
       applyServerStatus(next);
+    } catch (error) {
+      console.warn('[ColabQwenControlBar] colabAiStop failed:', error);
+      void fetchStatus(true);
     } finally {
       setPendingAction(null);
     }
-  }, [applyServerStatus]);
+  }, [applyServerStatus, fetchStatus]);
 
   const handleAiStart = useCallback(
     async (variant: ColabQwenVariantDto) => {
@@ -183,11 +224,14 @@ export function ColabQwenControlBar({ providerId }: { providerId: string | null 
         const next = await client.colabAiStart({ variant });
         userPinnedVariantRef.current = false;
         applyServerStatus(next);
+      } catch (error) {
+        console.warn('[ColabQwenControlBar] colabAiStart failed:', error);
+        void fetchStatus(true);
       } finally {
         setPendingAction(null);
       }
     },
-    [applyServerStatus]
+    [applyServerStatus, fetchStatus]
   );
 
   const handleToggleAutoOffload = useCallback(async () => {
@@ -199,245 +243,485 @@ export function ColabQwenControlBar({ providerId }: { providerId: string | null 
         autoOffloadEnabled: !status.autoOffloadEnabled,
       });
       applyServerStatus(next);
+    } catch (error) {
+      console.warn('[ColabQwenControlBar] colabComputeConfig failed:', error);
+      void fetchStatus(true);
     } finally {
       setPendingAction(null);
     }
-  }, [applyServerStatus, status]);
+  }, [applyServerStatus, fetchStatus, status]);
 
-  if (!status) return null;
-  // Qwen 4 sohbetinde her zaman görünür; diğer sohbetlerde yalnızca Colab aktifken görünür.
-  if (!isQwenColabChat && !isColabActive) return null;
+  const busy = status ? isBusyPhase(status.phase) : false;
+  const stopping = status?.phase === 'stopping';
+  const aiStarting = status?.aiStatus === 'starting';
+  const aiStopping = status?.aiStatus === 'stopping';
+  const vmActive = Boolean(
+    status &&
+    (status.activeSession || status.phase === 'running' || status.phase === 'compute_only')
+  );
+  const computeOnly = Boolean(
+    status && (status.phase === 'compute_only' || (vmActive && status.aiStatus === 'stopped'))
+  );
+  const aiRunning = Boolean(
+    status &&
+    (status.aiStatus === 'running' || (status.phase === 'running' && status.aiStatus !== 'stopped'))
+  );
+  const hasError = status?.phase === 'error';
+  const isTransitioning = busy || stopping || aiStarting || aiStopping || pendingAction !== null;
 
-  const busy = isBusyPhase(status.phase);
-  const stopping = status.phase === 'stopping';
-  const aiStarting = status.aiStatus === 'starting';
-  const aiStopping = status.aiStatus === 'stopping';
-  const vmActive =
-    status.activeSession || status.phase === 'running' || status.phase === 'compute_only';
-  const computeOnly =
-    status.phase === 'compute_only' || (vmActive && status.aiStatus === 'stopped');
-  const aiRunning =
-    status.aiStatus === 'running' || (status.phase === 'running' && status.aiStatus !== 'stopped');
-  const hasError = status.phase === 'error';
+  const gpuShort = status?.hardware?.gpuShort || null;
+  const currentVariant: ColabQwenVariantDto =
+    status?.variant === 'uncensored' ? 'uncensored' : 'original';
   const otherVariant: ColabQwenVariantDto =
-    status.variant === 'uncensored' ? 'original' : 'uncensored';
-
-  const gpuShort = status.hardware?.gpuShort || 'G4';
-  const variantLabel = status.variant === 'uncensored' ? 'Sansürsüz' : 'Orijinal';
-
-  const statusText =
-    busy || stopping || aiStarting || aiStopping
-      ? status.stageLabel ||
-        (aiStarting
-          ? 'Yapay zekâ başlatılıyor...'
-          : aiStopping
-            ? 'Yapay zekâ durduruluyor...'
-            : 'Colab hazırlanıyor...')
-      : vmActive && computeOnly
-        ? `Colab ${gpuShort} · Saf İşlem Gücü (AI Durduruldu)`
-        : vmActive
-          ? status.stageLabel || `Colab ${gpuShort} · ${variantLabel}`
-          : hasError
-            ? status.error || status.stageLabel
-            : status.autoStopNotice || 'Colab kapalı · Sürüm seçip başlat';
+    currentVariant === 'uncensored' ? 'original' : 'uncensored';
+  const variantLabel = currentVariant === 'uncensored' ? 'Sansürsüz' : 'Orijinal';
 
   const balanceLabel =
-    status.balanceUnits !== null ? `${Math.round(status.balanceUnits)} birim` : null;
+    status && status.balanceUnits !== null ? `${Math.round(status.balanceUnits)} birim` : null;
   const rateLabel =
-    vmActive && status.usageRatePerHour !== null && status.usageRatePerHour > 0
+    vmActive && status && status.usageRatePerHour !== null && status.usageRatePerHour > 0
       ? `${status.usageRatePerHour.toFixed(1)}/sa`
       : null;
   const balanceAndRate = [balanceLabel, rateLabel].filter(Boolean).join(' · ');
-  const vramLabel = vmActive ? formatVramLabel(status.hardware) : null;
+
+  const gpuVramLine = vmActive ? formatGpuVramLine(status?.hardware) : null;
+  const cpuRamLine = vmActive ? formatCpuRamLine(status?.hardware) : null;
   const countdownLabel = vmActive
     ? computeOnly
-      ? formatCountdownLabel(status.computeIdleRemainingSec, 'Kapanışa')
+      ? formatCountdownLabel(status?.computeIdleRemainingSec, 'Kapanışa')
       : aiRunning
-        ? formatCountdownLabel(status.aiIdleRemainingSec, 'AI')
+        ? formatCountdownLabel(status?.aiIdleRemainingSec, 'AI')
         : null
     : null;
-  const activeJobsLabel =
-    vmActive && status.activeComputeJobs > 0 ? `${status.activeComputeJobs} aktif iş` : null;
+  const activeJobsCount = vmActive && status ? status.activeComputeJobs : 0;
+  const computeTimeoutMins = status?.computeIdleTimeoutMinutes ?? 30;
+  const aiTimeoutMins = status?.aiIdleTimeoutMinutes ?? 60;
 
-  const isTransitioning = busy || stopping || aiStarting || aiStopping || pendingAction !== null;
-  const showVariantSelector =
-    !busy && !stopping && (!vmActive || (!aiRunning && !aiStarting && !aiStopping));
+  const triggerLabel = isTransitioning
+    ? 'Colab…'
+    : vmActive
+      ? `Colab${gpuShort ? ` ${gpuShort}` : ''}${aiRunning ? ' · AI' : ''}`
+      : 'Colab';
+
+  const headerTitle = isTransitioning
+    ? status?.stageLabel ||
+      (aiStarting
+        ? 'AI başlatılıyor…'
+        : aiStopping
+          ? 'AI durduruluyor…'
+          : stopping
+            ? 'Colab kapatılıyor…'
+            : 'Colab hazırlanıyor…')
+    : vmActive && computeOnly
+      ? `Colab${gpuShort ? ` ${gpuShort}` : ''} · Saf İşlem Gücü`
+      : vmActive && aiRunning
+        ? `Colab${gpuShort ? ` ${gpuShort}` : ''} · AI Aktif`
+        : vmActive
+          ? `Colab${gpuShort ? ` ${gpuShort}` : ''} · Aktif`
+          : hasError
+            ? 'Colab Hatası'
+            : 'Colab Kapalı';
+
+  const tooltipSummary = [
+    headerTitle,
+    gpuVramLine,
+    vmActive ? (aiRunning ? `Qwen 4: ${variantLabel}` : 'AI kapalı · VRAM boş') : null,
+    countdownLabel,
+    balanceAndRate || null,
+  ]
+    .filter(Boolean)
+    .join(' · ');
+
+  const triggerClassName = isTransitioning
+    ? 'inline-flex h-6 cursor-pointer items-center gap-1.5 rounded-md border border-sky-500/35 bg-sky-500/12 px-2 text-[11px] font-medium whitespace-nowrap text-sky-700 transition-colors hover:bg-sky-500/20 emdark:border-sky-400/25 emdark:text-sky-300'
+    : vmActive
+      ? 'inline-flex h-6 cursor-pointer items-center gap-1.5 rounded-md border border-emerald-500/35 bg-emerald-500/12 px-2 text-[11px] font-medium whitespace-nowrap text-emerald-700 transition-colors hover:bg-emerald-500/20 emdark:border-emerald-400/30 emdark:text-emerald-200'
+      : hasError
+        ? 'inline-flex h-6 cursor-pointer items-center gap-1.5 rounded-md px-2 text-[11px] font-medium whitespace-nowrap text-rose-700 transition-colors hover:bg-rose-500/12 emdark:text-rose-300'
+        : 'inline-flex h-6 cursor-pointer items-center gap-1.5 rounded-md px-2 text-[11px] font-medium whitespace-nowrap text-foreground-passive transition-colors hover:bg-foreground/[0.08] hover:text-foreground';
+
+  const aiBadge = aiStarting
+    ? {
+        label: 'Başlatılıyor…',
+        className: 'border-sky-500/35 bg-sky-500/15 text-sky-700 emdark:border-sky-400/30 emdark:text-sky-200',
+      }
+    : aiStopping
+      ? {
+          label: 'Durduruluyor…',
+          className:
+            'border-amber-500/35 bg-amber-500/15 text-amber-800 emdark:border-amber-400/30 emdark:text-amber-200',
+        }
+      : aiRunning
+        ? {
+            label: `Aktif · ${variantLabel}`,
+            className:
+              'border-emerald-500/35 bg-emerald-500/15 text-emerald-700 emdark:border-emerald-400/30 emdark:text-emerald-200',
+          }
+        : status?.aiStatus === 'error'
+          ? {
+              label: 'Hata',
+              className:
+                'border-rose-500/35 bg-rose-500/15 text-rose-700 emdark:border-rose-400/30 emdark:text-rose-200',
+            }
+          : {
+              label: 'Kapalı · VRAM boş',
+              className: 'border-foreground/10 bg-foreground/[0.05] text-foreground-muted',
+            };
+
+  const hasVariantDiff = aiRunning && selectedVariant !== currentVariant;
 
   return (
-    <div className="mx-3 mb-2 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-white/[0.09] bg-white/[0.03] px-3 py-1.5 text-xs">
-      <div className="flex min-w-0 flex-wrap items-center gap-1.5">
-        {isTransitioning ? (
-          <Loader2 className="size-3.5 shrink-0 animate-spin text-sky-400" />
-        ) : vmActive && computeOnly ? (
-          <span className="size-2 shrink-0 rounded-full bg-sky-400 shadow-[0_0_8px_rgba(56,189,248,0.65)]" />
-        ) : vmActive ? (
-          <span className="size-2 shrink-0 rounded-full bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.65)]" />
-        ) : hasError ? (
-          <span className="size-2 shrink-0 rounded-full bg-rose-400" />
-        ) : (
-          <span className="size-2 shrink-0 rounded-full bg-white/30" />
-        )}
+    <Popover.Root open={open} onOpenChange={handleOpenChange}>
+      <Popover.Trigger
+        render={
+          <button
+            type="button"
+            className={triggerClassName}
+            aria-label={`Google Colab durumu: ${headerTitle}`}
+            title={tooltipSummary || 'Google Colab kontrolü'}
+          >
+            {isTransitioning ? (
+              <Loader2 className="size-3 shrink-0 animate-spin" aria-hidden="true" />
+            ) : vmActive ? (
+              <span
+                className="size-1.5 shrink-0 rounded-full bg-emerald-500 shadow-[0_0_6px_rgba(16,185,129,0.7)] emdark:bg-emerald-400"
+                aria-hidden="true"
+              />
+            ) : hasError ? (
+              <span
+                className="size-1.5 shrink-0 rounded-full bg-rose-500 emdark:bg-rose-400"
+                aria-hidden="true"
+              />
+            ) : (
+              <Cpu className="size-3.5 shrink-0" aria-hidden="true" />
+            )}
+            <span>{triggerLabel}</span>
+          </button>
+        }
+      />
 
-        <span className="truncate text-foreground/90">{statusText}</span>
+      <Popover.Content
+        side="top"
+        align="end"
+        className="flex w-[330px] max-w-[90vw] flex-col gap-2.5 p-3 text-xs"
+      >
+        {/* Başlık ve bakiye/hız rozeti */}
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex min-w-0 items-center gap-1.5 font-semibold text-foreground">
+            {isTransitioning ? (
+              <Loader2
+                className="size-3.5 shrink-0 animate-spin text-sky-600 emdark:text-sky-400"
+                aria-hidden="true"
+              />
+            ) : vmActive ? (
+              <span
+                className="size-2 shrink-0 rounded-full bg-emerald-500 shadow-[0_0_8px_rgba(16,185,129,0.65)] emdark:bg-emerald-400"
+                aria-hidden="true"
+              />
+            ) : hasError ? (
+              <span
+                className="size-2 shrink-0 rounded-full bg-rose-500 emdark:bg-rose-400"
+                aria-hidden="true"
+              />
+            ) : (
+              <span
+                className="size-2 shrink-0 rounded-full bg-foreground/30"
+                aria-hidden="true"
+              />
+            )}
+            <span className="truncate">{headerTitle}</span>
+          </div>
 
-        {balanceAndRate && (
-          <span className="hidden shrink-0 rounded-md bg-white/[0.06] px-1.5 py-0.5 text-[11px] text-foreground-muted sm:inline-block">
-            {balanceAndRate}
-          </span>
-        )}
+          {balanceAndRate && (
+            <span className="shrink-0 rounded-md bg-foreground/[0.06] px-1.5 py-0.5 text-[10.5px] text-foreground-muted tabular-nums">
+              {balanceAndRate}
+            </span>
+          )}
+        </div>
 
-        {vramLabel && (
-          <span className="hidden shrink-0 rounded-md bg-white/[0.06] px-1.5 py-0.5 text-[11px] text-foreground-muted md:inline-block">
-            {vramLabel}
-          </span>
-        )}
-
-        {countdownLabel && (
-          <span className="shrink-0 rounded-md bg-white/[0.06] px-1.5 py-0.5 text-[11px] text-foreground-muted">
-            {countdownLabel}
-          </span>
-        )}
-
-        {activeJobsLabel && (
-          <span className="shrink-0 rounded-md border border-sky-400/25 bg-sky-500/15 px-1.5 py-0.5 text-[11px] font-medium text-sky-200">
-            {activeJobsLabel}
-          </span>
-        )}
-      </div>
-
-      <div className="flex shrink-0 flex-wrap items-center gap-1.5">
-        {showVariantSelector && (
-          <div className="flex items-center rounded-lg border border-white/10 bg-white/[0.04] p-0.5 text-[11px]">
-            <button
-              type="button"
-              onClick={() => handleSelectVariant('original')}
-              className={`cursor-pointer rounded-md px-2 py-0.5 transition ${
-                selectedVariant === 'original'
-                  ? 'bg-white/15 font-medium text-white'
-                  : 'text-foreground-muted hover:text-foreground'
-              }`}
-            >
-              Orijinal
-            </button>
-            <button
-              type="button"
-              onClick={() => handleSelectVariant('uncensored')}
-              className={`cursor-pointer rounded-md px-2 py-0.5 transition ${
-                selectedVariant === 'uncensored'
-                  ? 'bg-emerald-500/25 font-medium text-emerald-100'
-                  : 'text-foreground-muted hover:text-foreground'
-              }`}
-            >
-              Sansürsüz
-            </button>
+        {/* Hata mesajı */}
+        {hasError && (status?.error || status?.stageLabel) && (
+          <div className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-2.5 py-2 text-[11px] text-rose-700 emdark:border-rose-400/25 emdark:text-rose-200">
+            {status?.error || status?.stageLabel}
           </div>
         )}
 
-        {vmActive && !busy && !stopping && (
-          <Button
-            type="button"
-            size="xs"
-            variant="ghost"
-            disabled={pendingAction !== null}
-            onClick={() => void handleToggleAutoOffload()}
-            title="Ağır işlem gücü görevlerini aktif Colab makinesine otomatik yönlendir"
-            className={`h-6 gap-1 rounded-lg border px-2 text-[11px] ${
-              status.autoOffloadEnabled
-                ? 'border-emerald-400/25 bg-emerald-500/10 text-emerald-200 hover:bg-emerald-500/20'
-                : 'border-white/15 bg-white/[0.04] text-foreground-muted hover:bg-white/[0.1] hover:text-foreground'
-            }`}
-          >
-            <Zap className="size-3" />
-            {status.autoOffloadEnabled ? 'Oto Yönlendir: Açık' : 'Oto Yönlendir: Kapalı'}
-          </Button>
+        {/* Otomatik kapanma bildirimi */}
+        {!vmActive && !busy && !stopping && status?.autoStopNotice && (
+          <div className="rounded-lg border border-sky-500/25 bg-sky-500/10 px-2.5 py-1.5 text-[11px] text-sky-700 emdark:border-sky-400/20 emdark:text-sky-200">
+            {status.autoStopNotice}
+          </div>
         )}
 
-        {vmActive && !busy && !stopping && aiRunning && (
-          <>
+        {/* Canlı telemetri (makine açıkken) */}
+        {vmActive && (gpuVramLine || cpuRamLine || countdownLabel || activeJobsCount > 0) && (
+          <div className="flex flex-col gap-1.5 rounded-lg border border-foreground/10 bg-foreground/[0.04] px-2.5 py-2">
+            {(gpuVramLine || cpuRamLine) && (
+              <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1 text-[11px]">
+                {gpuVramLine && (
+                  <span className="font-medium text-foreground/90 tabular-nums">{gpuVramLine}</span>
+                )}
+                {cpuRamLine && (
+                  <span className="text-foreground-muted tabular-nums">{cpuRamLine}</span>
+                )}
+              </div>
+            )}
+            {(countdownLabel || activeJobsCount > 0) && (
+              <div className="flex flex-wrap items-center justify-between gap-1.5 text-[11px]">
+                {countdownLabel ? (
+                  <span className="text-foreground-muted tabular-nums">{countdownLabel}</span>
+                ) : (
+                  <span />
+                )}
+                {activeJobsCount > 0 && (
+                  <span className="rounded-md border border-sky-500/30 bg-sky-500/15 px-1.5 py-0.5 text-[10.5px] font-medium text-sky-700 tabular-nums emdark:border-sky-400/25 emdark:text-sky-200">
+                    {activeJobsCount} aktif iş
+                  </span>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* MEŞGUL / GEÇİŞ DURUMU */}
+        {busy || stopping ? (
+          <div className="flex flex-col gap-2">
+            <div className="flex items-center gap-2 rounded-lg border border-sky-500/25 bg-sky-500/10 px-2.5 py-2 text-[11px] text-sky-700 emdark:border-sky-400/20 emdark:text-sky-200">
+              <Loader2 className="size-3.5 shrink-0 animate-spin" aria-hidden="true" />
+              <span className="truncate">
+                {status?.stageLabel ||
+                  (stopping ? 'Makine kapatılıyor…' : 'Colab makinesi hazırlanıyor…')}
+              </span>
+            </div>
             <Button
               type="button"
               size="xs"
               variant="ghost"
-              disabled={aiStopping || pendingAction !== null}
-              onClick={() => void handleAiStop()}
-              title="Makineyi kapatmadan Qwen 4 sunucusunu durdur ve tüm ekran kartı belleğini işlem gücüne aç"
-              className="h-6 gap-1 rounded-lg border border-amber-400/25 bg-amber-500/10 px-2 text-[11px] text-amber-200 hover:bg-amber-500/20 hover:text-white"
+              disabled={stopping || pendingAction === 'stop'}
+              onClick={() => void handleStop()}
+              className="h-7 w-full justify-center gap-1.5 rounded-lg border border-rose-500/30 bg-rose-500/10 text-[11px] font-medium text-rose-700 hover:bg-rose-500/20 hover:text-rose-800 emdark:border-rose-400/25 emdark:text-rose-200 emdark:hover:text-rose-100"
             >
-              <Pause className="size-3" />
-              AI Durdur
+              <Power className="size-3.5" aria-hidden="true" />
+              İptal Et / Kapat
             </Button>
-
+          </div>
+        ) : !vmActive ? (
+          /* KAPALI DURUM */
+          <div className="flex flex-col gap-2">
             <Button
               type="button"
               size="xs"
               variant="ghost"
-              disabled={aiStopping || pendingAction !== null}
-              onClick={() => void handleStart(otherVariant)}
-              title="Makineyi kapatmadan ~10 saniyede diğer Qwen 4 sürümüne geç"
-              className="h-6 gap-1 rounded-lg border border-white/15 bg-white/[0.05] px-2 text-[11px] text-foreground hover:bg-white/[0.12]"
-            >
-              <ArrowLeftRight className="size-3" />
-              {otherVariant === 'uncensored' ? 'Sansürsüze Geç' : 'Orijinale Geç'}
-            </Button>
-          </>
-        )}
-
-        {vmActive && !busy && !stopping && !aiRunning && !aiStarting && !aiStopping && (
-          <Button
-            type="button"
-            size="xs"
-            variant="ghost"
-            disabled={pendingAction !== null}
-            onClick={() => void handleAiStart(selectedVariant)}
-            title="Açık Colab makinesinde Qwen 4 yapay zekâ motorunu yeniden başlat"
-            className="h-6 gap-1 rounded-lg border border-emerald-400/25 bg-emerald-500/15 px-2 text-[11px] text-emerald-100 hover:bg-emerald-500/25 hover:text-white"
-          >
-            <Play className="size-3" />
-            AI Başlat
-          </Button>
-        )}
-
-        {vmActive || busy ? (
-          <Button
-            type="button"
-            size="xs"
-            variant="ghost"
-            disabled={stopping || pendingAction === 'stop'}
-            onClick={() => void handleStop()}
-            className="h-6 gap-1 rounded-lg border border-rose-400/25 bg-rose-500/10 px-2 text-[11px] text-rose-200 hover:bg-rose-500/20 hover:text-white"
-          >
-            <Power className="size-3" />
-            {busy ? 'İptal Et / Kapat' : 'Makineyi Kapat'}
-          </Button>
-        ) : (
-          <>
-            <Button
-              type="button"
-              size="xs"
-              variant="ghost"
-              disabled={stopping || pendingAction !== null}
+              disabled={pendingAction !== null}
               onClick={() => void handleComputeStart()}
-              title="Yapay zekâ modelini yüklemeden yalnızca GPU işlem gücü için Colab makinesini aç"
-              className="h-6 gap-1 rounded-lg border border-sky-400/25 bg-sky-500/10 px-2 text-[11px] text-sky-200 hover:bg-sky-500/20 hover:text-white"
+              className="h-8 w-full justify-center gap-1.5 rounded-lg border border-emerald-500/35 bg-emerald-500/15 text-[11.5px] font-semibold text-emerald-700 hover:bg-emerald-500/25 hover:text-emerald-800 emdark:border-emerald-400/30 emdark:text-emerald-200 emdark:hover:text-emerald-100"
             >
-              <Cpu className="size-3" />
-              Sadece İşlem Gücü
+              {pendingAction === 'compute_start' ? (
+                <Loader2 className="size-3.5 animate-spin" aria-hidden="true" />
+              ) : (
+                <Cpu className="size-3.5" aria-hidden="true" />
+              )}
+              Colab Aç (İşlem Gücü)
             </Button>
 
+            <div className="flex items-center justify-between gap-2 rounded-lg border border-foreground/10 bg-foreground/[0.04] p-1.5">
+              <div className="flex items-center rounded-md border border-foreground/10 bg-foreground/[0.05] p-0.5 text-[11px]">
+                <button
+                  type="button"
+                  disabled={pendingAction !== null}
+                  onClick={() => handleSelectVariant('original')}
+                  className={`cursor-pointer rounded px-2 py-0.5 transition ${
+                    selectedVariant === 'original'
+                      ? 'bg-background font-medium text-foreground shadow-xs emdark:bg-foreground/15'
+                      : 'text-foreground-muted hover:text-foreground'
+                  }`}
+                >
+                  Orijinal
+                </button>
+                <button
+                  type="button"
+                  disabled={pendingAction !== null}
+                  onClick={() => handleSelectVariant('uncensored')}
+                  className={`cursor-pointer rounded px-2 py-0.5 transition ${
+                    selectedVariant === 'uncensored'
+                      ? 'bg-emerald-500/15 font-medium text-emerald-700 shadow-xs emdark:bg-emerald-500/25 emdark:text-emerald-200'
+                      : 'text-foreground-muted hover:text-foreground'
+                  }`}
+                >
+                  Sansürsüz
+                </button>
+              </div>
+
+              <Button
+                type="button"
+                size="xs"
+                variant="ghost"
+                disabled={pendingAction !== null}
+                onClick={() => void handleStart(selectedVariant)}
+                className="h-6.5 shrink-0 gap-1 rounded-md border border-foreground/15 bg-foreground/[0.06] px-2 text-[11px] font-medium text-foreground hover:bg-foreground/[0.12]"
+              >
+                {pendingAction === 'start' ? (
+                  <Loader2 className="size-3 animate-spin" aria-hidden="true" />
+                ) : hasError ? (
+                  <RefreshCw className="size-3" aria-hidden="true" />
+                ) : (
+                  <Play className="size-3" aria-hidden="true" />
+                )}
+                {hasError ? 'Tekrar Dene' : 'Colab + AI Aç'}
+              </Button>
+            </div>
+
+            <div className="text-center text-[10.5px] text-foreground-muted">
+              Otomatik kapanma: {computeTimeoutMins} dk işlem · {aiTimeoutMins} dk AI
+            </div>
+          </div>
+        ) : (
+          /* AKTİF DURUM */
+          <div className="flex flex-col gap-2">
+            {/* Yapay Zekâ (Qwen 4) kartı */}
+            <div className="flex flex-col gap-2 rounded-lg border border-foreground/10 bg-foreground/[0.04] p-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 font-medium text-foreground">
+                  <Sparkles
+                    className="size-3.5 text-emerald-600 emdark:text-emerald-300"
+                    aria-hidden="true"
+                  />
+                  <span>Yapay Zekâ (Qwen 4)</span>
+                </div>
+                <span
+                  className={`rounded-md border px-1.5 py-0.5 text-[10px] font-medium ${aiBadge.className}`}
+                >
+                  {aiBadge.label}
+                </span>
+              </div>
+
+              {/* Orijinal / Sansürsüz seçici */}
+              <div className="grid grid-cols-2 rounded-md border border-foreground/10 bg-foreground/[0.05] p-0.5 text-[11px]">
+                <button
+                  type="button"
+                  disabled={aiStarting || aiStopping || pendingAction !== null}
+                  onClick={() => handleSelectVariant('original')}
+                  className={`cursor-pointer rounded py-1 text-center transition disabled:cursor-default disabled:opacity-50 ${
+                    selectedVariant === 'original'
+                      ? 'bg-background font-medium text-foreground shadow-xs emdark:bg-foreground/15'
+                      : 'text-foreground-muted hover:text-foreground'
+                  }`}
+                >
+                  Orijinal
+                </button>
+                <button
+                  type="button"
+                  disabled={aiStarting || aiStopping || pendingAction !== null}
+                  onClick={() => handleSelectVariant('uncensored')}
+                  className={`cursor-pointer rounded py-1 text-center transition disabled:cursor-default disabled:opacity-50 ${
+                    selectedVariant === 'uncensored'
+                      ? 'bg-emerald-500/15 font-medium text-emerald-700 shadow-xs emdark:bg-emerald-500/25 emdark:text-emerald-200'
+                      : 'text-foreground-muted hover:text-foreground'
+                  }`}
+                >
+                  Sansürsüz
+                </button>
+              </div>
+
+              {/* AI eylem düğmeleri */}
+              {aiStarting || aiStopping ? (
+                <div className="flex items-center justify-center gap-1.5 rounded-md border border-sky-500/25 bg-sky-500/10 py-1.5 text-[11px] text-sky-700 emdark:border-sky-400/20 emdark:text-sky-200">
+                  <Loader2 className="size-3 animate-spin" aria-hidden="true" />
+                  <span>{aiStarting ? 'Qwen 4 başlatılıyor…' : 'Qwen 4 durduruluyor…'}</span>
+                </div>
+              ) : aiRunning ? (
+                <div className="flex items-center gap-1.5">
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="ghost"
+                    disabled={pendingAction !== null}
+                    onClick={() => void handleAiStop()}
+                    title="Makineyi kapatmadan Qwen 4 sunucusunu durdur ve VRAM'i serbest bırak"
+                    className="h-7 flex-1 justify-center gap-1 rounded-md border border-amber-500/35 bg-amber-500/12 text-[11px] font-medium text-amber-800 hover:bg-amber-500/20 hover:text-amber-900 emdark:border-amber-400/25 emdark:text-amber-200 emdark:hover:text-amber-100"
+                  >
+                    <Pause className="size-3" aria-hidden="true" />
+                    AI&apos;ı Durdur
+                  </Button>
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="ghost"
+                    disabled={pendingAction !== null}
+                    onClick={() =>
+                      void handleAiStart(hasVariantDiff ? selectedVariant : otherVariant)
+                    }
+                    title="Makineyi kapatmadan diğer Qwen 4 sürümüne geç"
+                    className="h-7 flex-1 justify-center gap-1 rounded-md border border-foreground/15 bg-foreground/[0.06] text-[11px] font-medium text-foreground hover:bg-foreground/[0.12]"
+                  >
+                    <ArrowLeftRight className="size-3" aria-hidden="true" />
+                    {hasVariantDiff
+                      ? 'Sürüme Geç'
+                      : otherVariant === 'uncensored'
+                        ? 'Sansürsüze Geç'
+                        : 'Orijinale Geç'}
+                  </Button>
+                </div>
+              ) : (
+                <Button
+                  type="button"
+                  size="xs"
+                  variant="ghost"
+                  disabled={pendingAction !== null}
+                  onClick={() => void handleAiStart(selectedVariant)}
+                  title="Açık Colab makinesinde Qwen 4 yapay zekâ motorunu başlat"
+                  className="h-7 w-full justify-center gap-1.5 rounded-md border border-emerald-500/35 bg-emerald-500/15 text-[11px] font-semibold text-emerald-700 hover:bg-emerald-500/25 hover:text-emerald-800 emdark:border-emerald-400/30 emdark:text-emerald-200 emdark:hover:text-emerald-100"
+                >
+                  <Play className="size-3" aria-hidden="true" />
+                  AI&apos;ı Aktif Et
+                </Button>
+              )}
+            </div>
+
+            {/* Oto yönlendirme satırı */}
+            <button
+              type="button"
+              disabled={pendingAction !== null}
+              onClick={() => void handleToggleAutoOffload()}
+              className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg border border-foreground/10 bg-foreground/[0.04] px-2.5 py-2 text-left transition-colors hover:bg-foreground/[0.08] disabled:cursor-default disabled:opacity-50"
+            >
+              <span className="flex items-center gap-1.5 text-[11px] text-foreground/90">
+                <Zap
+                  className={`size-3.5 shrink-0 ${
+                    status?.autoOffloadEnabled
+                      ? 'text-emerald-600 emdark:text-emerald-400'
+                      : 'text-foreground-muted'
+                  }`}
+                  aria-hidden="true"
+                />
+                <span>Ağır işleri Colab&apos;a yönlendir</span>
+              </span>
+              <span
+                className={`shrink-0 rounded-full border px-2 py-0.5 text-[10px] font-semibold ${
+                  status?.autoOffloadEnabled
+                    ? 'border-emerald-500/35 bg-emerald-500/15 text-emerald-700 emdark:border-emerald-400/30 emdark:text-emerald-200'
+                    : 'border-foreground/10 bg-foreground/[0.05] text-foreground-muted'
+                }`}
+              >
+                {status?.autoOffloadEnabled ? 'Açık' : 'Kapalı'}
+              </span>
+            </button>
+
+            {/* Makineyi Kapat */}
             <Button
               type="button"
               size="xs"
               variant="ghost"
-              disabled={stopping || pendingAction !== null}
-              onClick={() => void handleStart(selectedVariant)}
-              className="h-6 gap-1 rounded-lg border border-white/15 bg-white/[0.06] px-2 text-[11px] text-foreground hover:bg-white/[0.12]"
+              disabled={pendingAction !== null}
+              onClick={() => void handleStop()}
+              className="h-7 w-full justify-center gap-1.5 rounded-lg border border-rose-500/30 bg-rose-500/10 text-[11px] font-medium text-rose-700 hover:bg-rose-500/20 hover:text-rose-800 emdark:border-rose-400/25 emdark:text-rose-200 emdark:hover:text-rose-100"
             >
-              {hasError ? <RefreshCw className="size-3" /> : <Play className="size-3" />}
-              {hasError ? 'Tekrar Dene' : 'Başlat'}
+              <Power className="size-3.5" aria-hidden="true" />
+              Makineyi Kapat
             </Button>
-          </>
+          </div>
         )}
-      </div>
-    </div>
+      </Popover.Content>
+    </Popover.Root>
   );
 }

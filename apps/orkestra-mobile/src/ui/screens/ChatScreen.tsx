@@ -2966,8 +2966,6 @@ function ChatView(props: {
           </div>
         ) : null}
 
-        <MobileColabQwenBar api={props.api} providerId={props.providerId} />
-
         <div
           className={`cv-composer${isClosed ? ' is-closed' : ''}${listening ? ' is-listening' : ''}`}
         >
@@ -3090,6 +3088,7 @@ function ChatView(props: {
               <span className="cv-model-chip-label">{modelChipText}</span>
               <ChevronDownIcon size={14} className="cv-model-chip-chev" />
             </button>
+            <MobileColabQwenBar api={props.api} providerId={props.providerId} />
             {contextWarn && props.usage ? (
               <button
                 type="button"
