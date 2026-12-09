@@ -175,6 +175,7 @@ function createFixture(overrides?: {
   createTaskImpl?: HeySovraTaskDispatcher['createTask'];
   finishSessionImpl?: NonNullable<HeySovraVoicePort['streamingStt']>['finishSession'];
   ttsDurationMs?: number;
+  prewarmVoice?: () => void;
 }) {
   const store = createMemoryStore({
     withConversations: overrides?.withConversationsStore,
@@ -316,6 +317,7 @@ function createFixture(overrides?: {
       : {}),
     listenWatchdogMs: overrides?.listenWatchdogMs,
     busyWatchdogMs: overrides?.busyWatchdogMs,
+    ...(overrides?.prewarmVoice ? { prewarmVoice: overrides.prewarmVoice } : {}),
     now: overrides?.now ?? (() => 1_700_000_000_000),
   });
 
@@ -954,6 +956,14 @@ describe('HeySovraService', () => {
     expect(recovered.message.text).toBe('Kurtarıldı: Şimdi dene');
 
     f.unsub();
+    f.service.dispose();
+  });
+
+  it('warms dictation and speech engines the moment a phone or watch hears "Hey Sovra"', async () => {
+    const prewarmVoice = vi.fn();
+    const f = createFixture({ prewarmVoice });
+    await f.service.claimWake({ channel: 'mobile', source: 'wake-mobile', device: 'watch', score: 20 });
+    expect(prewarmVoice).toHaveBeenCalledTimes(1);
     f.service.dispose();
   });
 

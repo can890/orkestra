@@ -1294,6 +1294,10 @@ export async function bootServices(
   const heySovra = new HeySovraService({
     store: createDbHeySovraStore(db, log),
     router: hydrogenRouter,
+    prewarmVoice: () => {
+      voiceRuntime.localTts.warmUp();
+      voiceRuntime.streamingStt.warmUp();
+    },
     voice: {
       streamingStt: voiceRuntime.streamingStt,
       getCustomWords: () =>
@@ -1693,19 +1697,22 @@ export async function bootServices(
   });
 
   // İlk sesli komutta soğuk başlangıç beklemesi olmaması için Hydrogen ACP (desktop + mobile) + Pocket TTS ön ısıtması.
-  // Huawei/başsız (SOVRA_HEADLESS=1) modda açılış RAM tüketimini korumak için ön ısıtma ve overlay atlanır.
+  // Huawei/başsız (SOVRA_HEADLESS=1) modda yalnızca overlay penceresi ve masaüstü yönlendiricisi atlanır.
   if (process.env.CI !== 'true' && process.env.NODE_ENV !== 'test') {
     let mobilePrewarmTimer: ReturnType<typeof setTimeout> | null = null;
     const prewarmTimer = setTimeout(() => {
       if (!isHeadless) {
         prewarmHeySovraOverlayWindow();
         hydrogenRouter.warmUp('desktop');
-        voiceRuntime.localTts.warmUp();
-        mobilePrewarmTimer = setTimeout(() => {
-          hydrogenRouter.warmUp('mobile');
-        }, 1_500);
-        mobilePrewarmTimer.unref();
       }
+      // Başsız Huawei telefon/saat komutlarına yedek ana bilgisayar olarak cevap verir: soğuk
+      // dikte (~4 sn) + seslendirme (~10 sn) yüklemesi ilk komutu 15-20 sn geciktiriyordu.
+      voiceRuntime.localTts.warmUp();
+      voiceRuntime.streamingStt.warmUp();
+      mobilePrewarmTimer = setTimeout(() => {
+        hydrogenRouter.warmUp('mobile');
+      }, 1_500);
+      mobilePrewarmTimer.unref();
       if (process.platform === 'darwin') {
         void Promise.all([
           getProjects(db),

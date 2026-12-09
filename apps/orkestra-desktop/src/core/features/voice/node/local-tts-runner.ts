@@ -22,7 +22,9 @@ const execFileAsync = promisify(execFile);
 
 const POCKET_TTS_REPO_ID = 'wite-tech/pocket-tts-turkish';
 const DETECT_CACHE_TTL_MS = 30_000;
-const IDLE_UNLOAD_MS = 10 * 60_000;
+// Sesli asistanda soğuk model yükleme (Mac ~3 sn, Huawei ~10 sn) her cevabı geciktiriyordu;
+// motor uzun süre bellekte tutulur (~500 MB).
+const IDLE_UNLOAD_MS = 6 * 60 * 60_000;
 const REQUEST_TIMEOUT_MS = 90_000;
 const AUDIO_CACHE_LIMIT = 80;
 
@@ -360,7 +362,12 @@ export class LocalTtsRunner implements LocalTtsPort {
    * Türkçe ses modelini belleğe önceden yükler; kurulum tetiklemez ve asla hata fırlatmaz.
    */
   warmUp(): void {
-    if (this.worker || this.warmUpInFlight) return;
+    if (this.worker && !this.worker.proc.killed) {
+      // Zaten sıcak: boşta kapanma sayacını tazele.
+      this.scheduleIdleUnload();
+      return;
+    }
+    if (this.warmUpInFlight) return;
     if (
       process.env.CI === 'true' ||
       process.env.NODE_ENV === 'test' ||

@@ -19,7 +19,8 @@ const execFileAsync = promisify(execFile);
 export const STREAMING_STT_MODEL_REPO = 'mihuai/turkish-stt-66m-v2';
 export const STREAMING_STT_MODEL_SIZE_MB = 71;
 const DETECT_CACHE_TTL_MS = 30_000;
-const IDLE_UNLOAD_MS = 10 * 60_000;
+// Telefon/saat komutlarında soğuk dikte motoru (Huawei ~4 sn) gecikme yaratıyordu; uzun süre sıcak tutulur.
+const IDLE_UNLOAD_MS = 6 * 60 * 60_000;
 const REQUEST_TIMEOUT_MS = 45_000;
 const CHUNK_TIMEOUT_MS = 15_000;
 
@@ -211,6 +212,7 @@ export class StreamingSttRunner implements StreamingSttPort {
   >();
   private queue: Promise<void> = Promise.resolve();
   private idleTimer: ReturnType<typeof setTimeout> | null = null;
+  private warmUpInFlight = false;
   private installPromise: Promise<Result<StreamingSttStatus, VoiceError>> | null = null;
   private installProgress: string | null = null;
   private autoInstallAttempted = false;
@@ -644,6 +646,37 @@ export class StreamingSttRunner implements StreamingSttPort {
     } catch {
       // İptal hatası sessizce yutulur
     }
+  }
+
+  /**
+   * Dikte motoru kuruluysa işçiyi tek bir `ping` ile arka planda ısıtır; zaten sıcaksa boşta
+   * kapanma sayacını tazeler. Kurulum tetiklemez, asla hata fırlatmaz.
+   */
+  warmUp(): void {
+    if (
+      process.env.CI === 'true' ||
+      process.env.NODE_ENV === 'test' ||
+      this.warmUpInFlight
+    ) {
+      return;
+    }
+    const proc = this.worker?.proc;
+    if (proc && !proc.killed && proc.exitCode === null && proc.signalCode === null) {
+      this.scheduleIdleUnload();
+      return;
+    }
+    this.warmUpInFlight = true;
+    void (async () => {
+      try {
+        const status = await this.detect();
+        if (!status.available || !status.pythonPath || !status.modelPath) return;
+        await this.sendWorkerCommand(status.pythonPath, status.modelPath, { action: 'ping' });
+      } catch {
+        // Isıtma en iyi çaba ile yapılır.
+      } finally {
+        this.warmUpInFlight = false;
+      }
+    })();
   }
 
   async test(): Promise<

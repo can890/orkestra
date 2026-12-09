@@ -637,6 +637,8 @@ export type HeySovraServiceDeps = {
   readonly hotkey?: string;
   readonly listenWatchdogMs?: number;
   readonly busyWatchdogMs?: number;
+  /** "Hey Sovra" duyulunca dikte ve seslendirme motorlarını arka planda ısıtır (soğuk yükleme gecikmesi olmasın). */
+  readonly prewarmVoice?: () => void;
   readonly now?: () => number;
   readonly logger?: Pick<Logger, 'info' | 'warn' | 'debug'>;
 };
@@ -2911,6 +2913,11 @@ export class HeySovraService {
     } catch {
       // Isıtma en iyi çabadır.
     }
+    try {
+      this.deps.prewarmVoice?.();
+    } catch {
+      // Isıtma en iyi çabadır.
+    }
   }
 
   /**
@@ -3018,6 +3025,8 @@ export class HeySovraService {
     input: HeySovraProcessVoiceClipInput
   ): Promise<HeySovraProcessVoiceClipOutput> {
     const channel = resolveChannelForSource(input.source);
+    // Ses çözümlenirken yönlendirici ve seslendirme motoru paralel ısınsın.
+    this.warmRouter(channel);
     return this.exclusiveForChannel(channel, async () => {
       await this.ensureHydrated();
       if (this.pruneExpiredConversations(channel)) {
