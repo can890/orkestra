@@ -476,6 +476,91 @@ public final class HeySovraHostRpc {
         loadStoredHostPreferences();
     }
 
+    // --- Yedek bilgisayardan (Huawei) ana bilgisayara (Mac) geri dönüş ---
+
+    private static final long PRIMARY_PROBE_INTERVAL_MS = 45_000L;
+    private static final int PRIMARY_PROBE_TIMEOUT_MS = 1_500;
+    private Thread primaryProbeThread;
+
+    /** Ana bilgisayar: kullanıcının seçtiği, yoksa adı Mac olan, yoksa listedeki ilk bilgisayar. */
+    static HostConfig pickPrimaryHost(List<HostConfig> hosts, String preferredHostId) {
+        if (hosts == null || hosts.isEmpty()) return null;
+        if (preferredHostId != null && !preferredHostId.isEmpty()) {
+            for (HostConfig h : hosts) {
+                if (h != null && preferredHostId.equals(h.hostId)) return h;
+            }
+        }
+        for (HostConfig h : hosts) {
+            String name = h == null || h.hostName == null ? "" : h.hostName.toLowerCase(java.util.Locale.ROOT);
+            if (name.contains("mac")) return h;
+        }
+        return hosts.get(0);
+    }
+
+    private synchronized void ensurePrimaryProbe() {
+        if (primaryProbeThread != null && primaryProbeThread.isAlive()) return;
+        Thread t = new Thread(this::primaryProbeLoop, "heysovra-primary-probe");
+        t.setDaemon(true);
+        t.setPriority(Thread.MIN_PRIORITY);
+        primaryProbeThread = t;
+        t.start();
+    }
+
+    /**
+     * Yedek bilgisayara bağlıyken ana bilgisayarın geri gelip gelmediğini düzenli yoklar; ulaşılabilir
+     * ve o an süren bir istek yoksa oturumu kapatıp ana bilgisayara yeniden bağlanır.
+     */
+    private void primaryProbeLoop() {
+        while (!stopped) {
+            try {
+                Thread.sleep(PRIMARY_PROBE_INTERVAL_MS);
+            } catch (InterruptedException ignored) {
+                Thread.currentThread().interrupt();
+                return;
+            }
+            ActiveSession session = activeSession;
+            if (session == null || session.closed) continue;
+            List<HostConfig> hosts;
+            try {
+                hosts = hostProvider.resolveHosts();
+            } catch (RuntimeException error) {
+                continue;
+            }
+            if (hosts == null || hosts.size() < 2) continue;
+            HostConfig primary = pickPrimaryHost(hosts, preferredHostId);
+            if (primary == null || primary.hostId.equals(session.host.hostId)) continue;
+            if (!session.pending.isEmpty()) continue;
+            if (!isPrimaryReachable(primary)) continue;
+            logI("Primary host reachable again; switching back host=" + primary.hostName
+                    + " from=" + session.host.hostName);
+            lastConnectedHostId = primary.hostId;
+            if (lastConnectedHostStore != null) {
+                try {
+                    lastConnectedHostStore.setLastConnectedHostId(primary.hostId);
+                } catch (RuntimeException ignored) {
+                }
+            }
+            try {
+                session.ws.close(1000);
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    private boolean isPrimaryReachable(HostConfig primary) {
+        int port = effectivePort(primary);
+        for (String addr : orderedAddresses(primary)) {
+            if (addr == null || addr.isEmpty() || addr.contains("://")) continue;
+            try (java.net.Socket socket = new java.net.Socket()) {
+                socket.connect(new java.net.InetSocketAddress(addr, port), PRIMARY_PROBE_TIMEOUT_MS);
+                return true;
+            } catch (IOException ignored) {
+                // Bir sonraki adresi dene.
+            }
+        }
+        return false;
+    }
+
     private void loadStoredHostPreferences() {
         if (lastConnectedHostStore == null) return;
         try {
@@ -865,6 +950,11 @@ public final class HeySovraHostRpc {
     }
 
     public ClaimWakeResult claimWake(String channel, String source) {
+        return claimWake(channel, source, "", Double.NaN);
+    }
+
+    /** Cihaz hakemliğiyle: aynı uyanmayı saat de duyduysa sesi en net duyan cihaz kazanır. */
+    public ClaimWakeResult claimWake(String channel, String source, String device, double score) {
         ActiveSession session = activeSession;
         if (session == null || session.closed) {
             return ClaimWakeResult.grantedFallback();
@@ -873,6 +963,10 @@ public final class HeySovraHostRpc {
             JSONObject input = new JSONObject()
                     .put("channel", channel != null && !channel.isEmpty() ? channel : "mobile")
                     .put("source", source != null && !source.isEmpty() ? source : "wake-mobile");
+            if (device != null && !device.isEmpty()) {
+                input.put("device", device);
+                if (!Double.isNaN(score)) input.put("score", Math.max(-60.0, Math.min(120.0, score)));
+            }
             JSONObject result = session.call(CLAIM_WAKE_PATH, input, CLAIM_WAKE_RPC_TIMEOUT_MS);
             return parseClaimWakeResult(result);
         } catch (Exception ignored) {
@@ -1398,6 +1492,7 @@ public final class HeySovraHostRpc {
             }
         }
         activeSession = session;
+        ensurePrimaryProbe();
         connectionState = STATE_CONNECTED;
         notifyPowerHint(false);
         synchronized (connectWaitLock) {

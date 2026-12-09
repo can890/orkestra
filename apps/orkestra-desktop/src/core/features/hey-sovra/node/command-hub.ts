@@ -589,6 +589,8 @@ export class HeySovraCommandHub {
 
   /** En son TV kumanda eylemi zamanı (TV modu: sonraki kısa komutlar TV'ye gider). */
   lastTvActionAt = 0;
+  /** Numarası sorulan kanal adı ve geçerlilik süresi. */
+  pendingTvChannel: { name: string; until: number } | null = null;
 
   /** Öğrenilmiş TV kanal adları (hızlı yol "ATV'yi aç" gibi komutları tanısın diye). */
   async listTvChannelNames(): Promise<string[]> {
@@ -911,6 +913,13 @@ export class HeySovraCommandHub {
           ...(level !== undefined ? { level } : {}),
           ...(repeat !== undefined ? { repeat } : {}),
         });
+        const needsNumber = res.data?.['needsChannelNumber'];
+        this.pendingTvChannel =
+          typeof needsNumber === 'string' && needsNumber
+            ? { name: needsNumber, until: Date.now() + 90_000 }
+            : action === 'channel' || action === 'channel_number'
+              ? null
+              : this.pendingTvChannel;
         return { ok: res.ok, summary: res.summary, ...(res.data ? { data: res.data } : {}), stopLoop: true };
       }
       case 'system_cockpit': {

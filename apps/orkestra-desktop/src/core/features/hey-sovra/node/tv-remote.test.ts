@@ -55,3 +55,16 @@ describe('sesli TV kumandası (LLM yok)', () => {
     expect(tv('ATV 7', { tvMode: true })?.args).toEqual({ action: 'channel', query: 'atv', level: 7 });
   });
 });
+
+describe('kanal adı öğrenme akışı', () => {
+  it('TV bağlamında uygulama olmayan "X aç" kanal sayılır, sorulan numara tek sözcükle cevaplanır', () => {
+    expect(tv("TV'den TRT1 aç")?.args).toEqual({ action: 'channel', query: 'trt1' });
+    expect(tv('TRT 1 aç', { tvMode: true })?.args).toEqual({ action: 'channel', query: 'trt 1' });
+    const answer = (userText: string) =>
+      matchFastPath({ userText, channel: 'mobile', tvMode: true, tvPendingChannel: 'trt1' });
+    expect(answer('1')).toEqual({ kind: 'action_call', actionCall: { action: 'tv_control', args: { action: 'channel', query: 'trt1', level: 1 } } });
+    expect(answer('birinci kanal')).toEqual({ kind: 'action_call', actionCall: { action: 'tv_control', args: { action: 'channel', query: 'trt1', level: 1 } } });
+    expect(answer('5. kanalda')).toEqual({ kind: 'action_call', actionCall: { action: 'tv_control', args: { action: 'channel', query: 'trt1', level: 5 } } });
+    expect(tv("Netflix'i aç", { tvMode: true })?.args).toEqual({ action: 'open_app', app: 'Netflix' });
+  });
+});

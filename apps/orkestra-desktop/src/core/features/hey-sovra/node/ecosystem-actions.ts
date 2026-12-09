@@ -1291,7 +1291,7 @@ export class HeySovraEcosystemActions {
     }
     return {
       ok: false,
-      summary: `${rawName.trim().toUpperCase()} kaçıncı kanalda? Mesela "${rawName.trim()} 5" de, öğreneyim.`,
+      summary: `${rawName.trim().toUpperCase()} kaçıncı kanalda? Numarasını söyle, öğreneyim.`,
       data: { needsChannelNumber: name },
     };
   }

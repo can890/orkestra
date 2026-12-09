@@ -118,6 +118,12 @@ export const BUSY_WATCHDOG_ATLAS_MS = 55_000;
 export const VOICE_TURN_WATCHDOG_MS = 26_000;
 /** Son TV komutundan sonra kısa komutların ("durdur", "aşağı") TV'ye gittiği süre. */
 export const TV_REMOTE_MODE_MS = 4 * 60_000;
+/** Telefon ve saat aynı uyanmayı bildirdiğinde istekleri toplama penceresi. */
+export const MOBILE_ARBITRATION_WINDOW_MS = 450;
+/** Kazanan cihazın "konuşulan cihaz" sayıldığı süre. */
+export const MOBILE_DEVICE_LEASE_MS = 20_000;
+/** Öteki cihazın devralması için gereken ek netlik (dB). */
+export const MOBILE_DEVICE_TAKEOVER_DB = 6;
 const DEFAULT_WAKE_LEASE_MS = 12_000;
 const PRUNE_SWEEP_INTERVAL_MS = 15 * 60_000;
 const PARTIAL_TRANSCRIBE_TIMEOUT_MS = 3_000;
@@ -2095,6 +2101,12 @@ export class HeySovraService {
     await this.ensureHydrated();
     // "Hey Sovra" duyulduğu an (kullanıcı komutu söylerken) yönlendiriciyi ısıt.
     this.warmRouter(input.channel);
+    if (input.channel === 'mobile' && input.device) {
+      const deviceGranted = await this.arbitrateMobileDevice(input.device, input.score ?? 0);
+      if (!deviceGranted) {
+        return { granted: false, activeOwner: 'mobile', retryAfterMs: 3_000 };
+      }
+    }
     const now = this.now();
     const leaseMs = Math.min(60_000, Math.max(1_000, input.leaseMs ?? DEFAULT_WAKE_LEASE_MS));
 
@@ -2122,6 +2134,53 @@ export class HeySovraService {
       activeOwner: this.activeWakeLease.owner,
       retryAfterMs: Math.max(0, Math.ceil(this.activeWakeLease.expiresAt - now)),
     };
+  }
+
+  // --- Telefon / saat arasında cihaz hakemliği ---
+
+  private mobileArbitration: {
+    readonly candidates: Array<{ device: 'phone' | 'watch'; score: number; resolve: (granted: boolean) => void }>;
+  } | null = null;
+  private mobileDeviceLease: { device: 'phone' | 'watch'; score: number; until: number } | null = null;
+
+  /**
+   * Aynı "Hey Sovra"yı hem telefon hem saat duyduğunda yalnız birinin cevap vermesini sağlar:
+   * ilk istekten sonra kısa bir pencere boyunca gelen istekler toplanır, sesi en net duyan
+   * (gürültüye oranı en yüksek) cihaz kazanır. Kazanan kısa süre "konuşulan cihaz" sayılır;
+   * öteki cihaz bu sürede ancak belirgin biçimde daha net duyarsa devralır.
+   */
+  private arbitrateMobileDevice(device: 'phone' | 'watch', score: number): Promise<boolean> {
+    const now = Date.now();
+    const lease = this.mobileDeviceLease;
+    if (!this.mobileArbitration && lease && lease.until > now) {
+      if (lease.device === device) {
+        lease.until = now + MOBILE_DEVICE_LEASE_MS;
+        return Promise.resolve(true);
+      }
+      if (score < lease.score + MOBILE_DEVICE_TAKEOVER_DB) return Promise.resolve(false);
+    }
+    return new Promise<boolean>((resolve) => {
+      if (!this.mobileArbitration) {
+        this.mobileArbitration = { candidates: [] };
+        const timer = setTimeout(() => {
+          const round = this.mobileArbitration;
+          this.mobileArbitration = null;
+          if (!round || round.candidates.length === 0) return;
+          let winner = round.candidates[0]!;
+          for (const c of round.candidates) if (c.score > winner.score) winner = c;
+          this.mobileDeviceLease = { device: winner.device, score: winner.score, until: Date.now() + MOBILE_DEVICE_LEASE_MS };
+          if (round.candidates.length > 1) {
+            this.deps.logger?.info('Hey Sovra cihaz hakemliği', {
+              winner: winner.device,
+              scores: round.candidates.map((c) => `${c.device}:${c.score.toFixed(1)}`).join(','),
+            });
+          }
+          for (const c of round.candidates) c.resolve(c === winner);
+        }, MOBILE_ARBITRATION_WINDOW_MS);
+        timer.unref?.();
+      }
+      this.mobileArbitration.candidates.push({ device, score, resolve });
+    });
   }
 
   async suppressDaemon(input: HeySovraSuppressDaemonInput): Promise<HeySovraSuppressDaemonOutput> {
@@ -4014,6 +4073,9 @@ export class HeySovraService {
           now: () => this.now(),
           tvMode: Date.now() - this.commandHub.lastTvActionAt < TV_REMOTE_MODE_MS,
           tvChannelNames,
+          ...(this.commandHub.pendingTvChannel && this.commandHub.pendingTvChannel.until > Date.now()
+            ? { tvPendingChannel: this.commandHub.pendingTvChannel.name }
+            : {}),
         });
 
         if (fastMatch?.kind === 'instant_reply') {

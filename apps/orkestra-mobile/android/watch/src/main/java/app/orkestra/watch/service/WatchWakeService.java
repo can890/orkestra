@@ -139,6 +139,32 @@ public final class WatchWakeService extends Service {
             });
     private final java.util.concurrent.atomic.AtomicInteger watchTurnGen =
             new java.util.concurrent.atomic.AtomicInteger(0);
+    /** Cihaz hakemliği (saat / telefon): bu oturumun uyanma isteği ve netliği. */
+    private volatile Future<Boolean> activeClaim;
+    private volatile double lastWakeScoreDb = 0.0;
+
+    private static double wakeScoreDb(double peakRms, double noiseFloor) {
+        return 20.0 * Math.log10(Math.max(peakRms, 1.0) / Math.max(noiseFloor, 10.0));
+    }
+
+    private void startWatchClaim(double scoreDb) {
+        try {
+            activeClaim = wakeCheckExecutor.submit(() -> hostRpc.claimWake(scoreDb));
+        } catch (RuntimeException ignored) {
+            activeClaim = null;
+        }
+    }
+
+    /** Hakemlik sonucunu (en çok 1.5 sn) bekler; kaybedildiyse {@code false}. */
+    private boolean awaitWatchClaim() {
+        Future<Boolean> claim = activeClaim;
+        if (claim == null) return true;
+        try {
+            return claim.get(1_500L, TimeUnit.MILLISECONDS);
+        } catch (Throwable ignored) {
+            return true;
+        }
+    }
 
     private boolean inForeground = false;
     private volatile boolean stopRequested = false;
@@ -628,6 +654,8 @@ public final class WatchWakeService extends Service {
                             String targetTitle = pendingTargetTaskTitle;
                             kws.reset();
                             SovraLocalStt localManual = SovraLocalStt.getIfReady();
+                            // Elle başlatılan dinleme: cihaz hakemliği gerekmez.
+                            activeClaim = null;
                             if (localManual != null) {
                                 runLocalCommandSession(
                                         recorder, block, noiseFloor, localManual, null, targetConv, targetTitle, true);
@@ -686,6 +714,7 @@ public final class WatchWakeService extends Service {
                                         rms, noiseFloor, threshold, hostDisplayName, hostConnected));
                             }
                             kws.push(block, read);
+                            if ((kws.session != null || rms >= threshold) && rms > kws.peakRms) kws.peakRms = rms;
                             if (kws.session == null) {
                                 if (rms < threshold) {
                                     noiseFloor = WatchAudioUtils.updateNoiseFloor(noiseFloor, rms);
@@ -711,6 +740,7 @@ public final class WatchWakeService extends Service {
                                 if (wakeMatch.matched) {
                                     Log.i(TAG, "Local streaming wake detected blocks=" + kws.blocks
                                             + " textLen=" + heard.length());
+                                    lastWakeScoreDb = wakeScoreDb(kws.peakRms, noiseFloor);
                                     SovraLocalStt.Session wakeSession = kws.detachSession();
                                     kws.reset();
                                     inSpeech = false;
@@ -725,6 +755,8 @@ public final class WatchWakeService extends Service {
                                 if (kws.blocks <= KWS_NEAR_MISS_MAX_BLOCKS
                                         && WakeWordMatcher.isIsolatedNearMissWake(heard)) {
                                     Log.i(TAG, "Local near-miss wake accepted blocks=" + kws.blocks);
+                                    lastWakeScoreDb = wakeScoreDb(kws.peakRms, noiseFloor);
+                                    startWatchClaim(lastWakeScoreDb);
                                     kws.reset();
                                     inSpeech = false;
                                     speechBuf.reset();
@@ -964,6 +996,7 @@ public final class WatchWakeService extends Service {
                 double rms = WatchAudioUtils.computeRms(block, read);
                 double threshold = WatchAudioUtils.adaptiveThreshold(floor, MIN_SPEECH_RMS);
                 kws.push(block, read);
+                if ((kws.session != null || rms >= threshold) && rms > kws.peakRms) kws.peakRms = rms;
                 if (kws.session == null) {
                     if (rms < threshold) {
                         floor = WatchAudioUtils.updateNoiseFloor(floor, rms);
@@ -988,6 +1021,7 @@ public final class WatchWakeService extends Service {
                     if (WakeWordMatcher.matchStreaming(heard).matched) {
                         Log.i(TAG, "Barge-in: Hey Sovra heard while thinking/speaking");
                         abandonWatchVoiceTurn();
+                        startWatchClaim(wakeScoreDb(kws.peakRms, floor));
                         wakeScreenBright(14_000L);
                         currentTranscript = "";
                         publishPhase(WatchSessionHub.Phase.LISTENING, "Seni dinliyorum…");
@@ -1019,6 +1053,7 @@ public final class WatchWakeService extends Service {
         int blocks = 0;
         int silence = 0;
         String lastText = "";
+        double peakRms = 0.0;
 
         void push(short[] block, int count) {
             int n = Math.min(count, BLOCK_SAMPLES);
@@ -1049,6 +1084,7 @@ public final class WatchWakeService extends Service {
             blocks = 0;
             silence = 0;
             lastText = "";
+            peakRms = 0.0;
         }
 
         void reset() {
@@ -1102,15 +1138,10 @@ public final class WatchWakeService extends Service {
         ensureWakeLockHeld();
         cancelCurrentCaptureRequested = false;
         finishCurrentCaptureRequested = false;
-        Future<Boolean> claimFuture = null;
         if (wakeSession != null) {
             wakeScreenBright(14_000L);
             bringWatchUiToFront("Hey Sovra", true);
-            try {
-                claimFuture = wakeCheckExecutor.submit(() -> hostRpc.claimWake());
-            } catch (RuntimeException ignored) {
-                claimFuture = null;
-            }
+            startWatchClaim(lastWakeScoreDb);
         }
 
         String convId = targetConvId == null ? "" : targetConvId;
@@ -1138,6 +1169,12 @@ public final class WatchWakeService extends Service {
                     text = continueLocalWakeUtterance(recorder, block, noiseFloor, local, first, phase, label);
                 } else {
                     if (turn == 0 && playChime) {
+                        if (activeClaim != null && !awaitWatchClaim()) {
+                            // Yarım duyulan "Hey Sovra"yı telefon daha net duydu: saat çekilir.
+                            activeClaim = null;
+                            publishIdlePhase("");
+                            return;
+                        }
                         speaker.playWakeChimeBlocking();
                         drainRecorder(recorder, block, 180L);
                     } else if (turn > 0) {
@@ -1165,15 +1202,11 @@ public final class WatchWakeService extends Service {
                     }
                     break;
                 }
-                if (claimFuture != null) {
-                    boolean granted = true;
-                    try {
-                        granted = claimFuture.get(1_500L, TimeUnit.MILLISECONDS);
-                    } catch (Throwable ignored) {
-                    }
-                    claimFuture = null;
+                if (activeClaim != null) {
+                    boolean granted = awaitWatchClaim();
+                    activeClaim = null;
                     if (!granted) {
-                        Log.i(TAG, "Local wake suppressed by Tek Beyin arbitration");
+                        Log.i(TAG, "Local wake yielded to another device (phone or Mac)");
                         currentTranscript = "";
                         break;
                     }
@@ -1295,6 +1328,12 @@ public final class WatchWakeService extends Service {
         }
         finishCurrentCaptureRequested = false;
         Log.i(TAG, "Local bare wake; listening for the command live");
+        if (activeClaim != null && !awaitWatchClaim()) {
+            // Telefon daha net duydu: saat sessizce çekilir.
+            Log.i(TAG, "Bare wake yielded to another device");
+            activeClaim = null;
+            return null;
+        }
         speaker.playWakeChimeBlocking();
         drainRecorder(recorder, block, 180L);
         if (isLocalCaptureAborted()) return null;

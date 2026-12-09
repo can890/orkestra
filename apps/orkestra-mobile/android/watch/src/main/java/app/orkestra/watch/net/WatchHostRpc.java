@@ -349,10 +349,17 @@ public final class WatchHostRpc {
     }
 
     public boolean claimWake() {
+        return claimWake(Double.NaN);
+    }
+
+    /** Cihaz hakemliğiyle: aynı uyanmayı telefon da duyduysa sesi en net duyan cihaz kazanır. */
+    public boolean claimWake(double scoreDb) {
         try {
             JSONObject input = new JSONObject()
                     .put("channel", "mobile")
-                    .put("source", "wake-mobile");
+                    .put("source", "wake-mobile")
+                    .put("device", "watch");
+            if (!Double.isNaN(scoreDb)) input.put("score", Math.max(-60.0, Math.min(120.0, scoreDb)));
             CallOutcome outcome = callWithPhoneFallback(CLAIM_WAKE_PATH, input, 1_500L, 400L);
             if (!outcome.ok || outcome.result == null) return true;
             JSONObject payload = outcome.result;

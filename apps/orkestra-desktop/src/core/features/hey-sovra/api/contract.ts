@@ -402,6 +402,10 @@ export const heySovraClaimWakeInputSchema = z.object({
   channel: heySovraChannelSchema,
   source: heySovraWakeSourceSchema,
   leaseMs: z.number().int().min(1_000).max(60_000).optional(),
+  /** Aynı kanaldaki cihaz (telefon / saat): aynı "Hey Sovra"yı en net duyan cevap verir. */
+  device: z.enum(['phone', 'watch']).optional(),
+  /** Uyanma sesinin gürültüye oranı (dB); yüksek olan cihaz kazanır. */
+  score: z.number().min(-60).max(120).optional(),
 });
 export type HeySovraClaimWakeInput = z.infer<typeof heySovraClaimWakeInputSchema>;
 

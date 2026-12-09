@@ -583,6 +583,8 @@ const heySovraClaimWakeRemoteInput = z
     channel: z.literal('mobile').optional(),
     source: heySovraRemoteSourceSchema.optional(),
     leaseMs: z.number().int().min(1_000).max(60_000).optional(),
+    device: z.enum(['phone', 'watch']).optional(),
+    score: z.number().min(-60).max(120).optional(),
   })
   .strict();
 

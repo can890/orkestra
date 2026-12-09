@@ -957,6 +957,31 @@ describe('HeySovraService', () => {
     f.service.dispose();
   });
 
+  it('lets only the device that heard "Hey Sovra" most clearly answer (phone vs watch)', async () => {
+    const f = createFixture({});
+    const [phone, watch] = await Promise.all([
+      f.service.claimWake({ channel: 'mobile', source: 'wake-mobile', device: 'phone', score: 12 }),
+      f.service.claimWake({ channel: 'mobile', source: 'wake-mobile', device: 'watch', score: 24 }),
+    ]);
+    expect(watch.granted).toBe(true);
+    expect(phone.granted).toBe(false);
+
+    // Kazanan saat konuşulan cihaz; telefon belirgin biçimde daha net duymadıkça devralamaz.
+    const phoneLater = await f.service.claimWake({ channel: 'mobile', source: 'wake-mobile', device: 'phone', score: 26 });
+    expect(phoneLater.granted).toBe(false);
+    const watchAgain = await f.service.claimWake({ channel: 'mobile', source: 'wake-mobile', device: 'watch', score: 10 });
+    expect(watchAgain.granted).toBe(true);
+    const phoneTakeover = await f.service.claimWake({ channel: 'mobile', source: 'wake-mobile', device: 'phone', score: 40 });
+    expect(phoneTakeover.granted).toBe(true);
+
+    // Cihaz bilgisi göndermeyen eski istemciler eskisi gibi izin alır.
+    const legacy = await f.service.claimWake({ channel: 'mobile', source: 'wake-mobile' });
+    expect(legacy.granted).toBe(true);
+
+    f.unsub();
+    f.service.dispose();
+  });
+
   it('cuts a stalled voice turn immediately when a new voice command or cancelListen arrives', async () => {
     let hang = true;
     const f = createFixture({

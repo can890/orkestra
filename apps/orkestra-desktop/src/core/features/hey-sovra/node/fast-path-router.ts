@@ -14,6 +14,8 @@ export type FastPathMatchInput = {
   readonly tvMode?: boolean;
   /** Öğrenilmiş TV kanal adları ("atv", "show tv"…). */
   readonly tvChannelNames?: readonly string[];
+  /** Numarası sorulan kanal adı (kullanıcı yalnız "1" / "birinci kanal" diyerek cevaplar). */
+  readonly tvPendingChannel?: string;
 };
 
 export type FastPathMatch =
@@ -465,7 +467,8 @@ function tvCall(action: string, extra: Record<string, unknown> = {}): CommandHub
 export function matchTvRemote(
   rawCmd: string,
   tvMode: boolean,
-  channelNames: readonly string[] = []
+  channelNames: readonly string[] = [],
+  pendingChannel = ''
 ): CommandHubActionCall | null {
   const words = rawCmd.split(' ').filter(Boolean);
   let explicitTv = false;
@@ -487,6 +490,16 @@ export function matchTvRemote(
     .trim();
   const tv = explicitTv || tvMode;
   if (!cmd) return null;
+
+  // Numarası sorulan kanala cevap: "1", "birinci kanal", "5. kanal", "kanal 12".
+  if (pendingChannel) {
+    const answer =
+      cmd.match(/^(\d{1,4})\s*(?:\.|nci|inci|uncu)?(?:\s*kanal\w*)?(?:\s+(?:da|de|ta|te))?$/) ??
+      cmd.match(/^kanal\w*\s+(\d{1,4})$/);
+    const word = cmd.match(/^([a-z]+)(?:\s+kanal\w*)?$/);
+    const level = answer?.[1] ? Number(answer[1]) : word?.[1] ? TR_NUMBER_WORDS[word[1]] : undefined;
+    if (level) return tvCall('channel', { query: pendingChannel, level });
+  }
 
   // Kanal: yalnız TV'ye özgü, TV modu olmasa da geçerli.
   const numberedChannel =
@@ -584,6 +597,10 @@ export function matchTvRemote(
   if (appOpen?.[1]) {
     const mapping = resolveTvAppTarget(appOpen[1]);
     if (mapping && appOpen[1].split(' ').length <= 4) return tvCall('open_app', { app: mapping.displayName });
+    // TV'de uygulama olmayan "X aç" kanal adıdır ("TRT 1 aç"); bilinmiyorsa numarası sorulur.
+    if (appOpen[1].split(' ').length <= 3 && !/^(?:ses|tv|televizyon|youtube|spotify|video|sarki)/.test(appOpen[1])) {
+      return tvCall('channel', { query: appOpen[1] });
+    }
   }
   return null;
 }
@@ -633,7 +650,12 @@ export function matchFastPath(input: FastPathMatchInput): FastPathMatch | null {
   if (!cmd) return null;
 
   // Sesli TV kumandası (TV modu / kanal / açık TV ifadeleri) LLM'siz anında çalışır.
-  const tvRemoteCall = matchTvRemote(cmd, input.tvMode === true, input.tvChannelNames ?? []);
+  const tvRemoteCall = matchTvRemote(
+    cmd,
+    input.tvMode === true,
+    input.tvChannelNames ?? [],
+    input.tvPendingChannel ?? ''
+  );
   if (tvRemoteCall) {
     return { kind: 'action_call', actionCall: tvRemoteCall };
   }
