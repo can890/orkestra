@@ -12,6 +12,7 @@ import {
   LOCAL_HOST_REF,
   type HostRef,
 } from '@orkestra/core/primitives/host/api';
+import { startColabWatchdog } from '@orkestra/plugins/agents';
 import { integrationPluginRegistry } from '@orkestra/plugins/integrations';
 import { err, ok } from '@orkestra/shared';
 import { runWithTimeout } from '@orkestra/shared/scheduling';
@@ -311,6 +312,7 @@ export type ServicesBundle = {
   readonly taskService: TaskService;
   readonly taskSessions: TaskSessionManager;
   readonly t3AgentTools: AgentToolsServices['t3AgentTools'];
+  readonly colabComputeAgentTools: AgentToolsServices['colabComputeAgentTools'];
   readonly workspacePlacement: WorkspacePlacementResolver;
   readonly conversationSync: ConversationSyncService;
   readonly desktopApps: DesktopAppsService;
@@ -513,6 +515,7 @@ export async function bootServices(
     openComputerPermissionSettings,
     widgetAgentTools,
     t3AgentTools,
+    colabComputeAgentTools,
     phoneAgentTools,
   } = createAgentToolsServices({
     scope: appScope,
@@ -561,6 +564,7 @@ export async function bootServices(
     atlasAgentTools,
     mediaProviders,
     t3AgentTools,
+    colabComputeAgentTools,
   ];
   // Widget'lar yalnızca ACP transcript'inde çizilir; TUI (PTY) konuşmalarına eklenmez.
   // Telefon kontrolü de yalnızca ACP sohbetlerine eklenir (phone-control.md §1).
@@ -707,6 +711,23 @@ export async function bootServices(
     },
     logger: log,
     createSystemSink: createSystemNotificationSink,
+  });
+  const stopColabWatchdog = startColabWatchdog({
+    onAutoStop: ({ kind, reason }) => {
+      const isAiStop = kind === 'stop_ai';
+      notificationService.publish({
+        kind: isAiStop ? 'colab-ai-auto-stop' : 'colab-vm-auto-stop',
+        groupKey: `colab-auto-stop:${isAiStop ? 'ai' : 'vm'}`,
+        title: isAiStop ? 'Colab Yapay Zekâ Durduruldu' : 'Google Colab Otomatik Kapatıldı',
+        body: reason,
+        target: { kind: 'none' },
+        source: { kind: 'app' },
+        sound: 'needs_attention',
+      });
+    },
+  });
+  appScope.add(() => {
+    stopColabWatchdog();
   });
   const legacyAccountImports = new LegacyAccountImports(db, plaintextSecrets, log);
   const legacyIntegrationAccounts = new LegacyIntegrationAccountsMigration(
@@ -1818,6 +1839,7 @@ export async function bootServices(
     textGeneration,
     taskSessions: taskSessionManager,
     t3AgentTools,
+    colabComputeAgentTools,
     workspacePlacement,
     conversationSync,
     desktopApps,

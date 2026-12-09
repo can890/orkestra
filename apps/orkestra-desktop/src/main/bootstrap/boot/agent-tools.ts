@@ -2,6 +2,7 @@ import { join, posix } from 'node:path';
 import type { Scope } from '@orkestra/shared/concurrency';
 import type { Logger } from '@orkestra/shared/logger';
 import { app, desktopCapturer, shell, systemPreferences } from 'electron';
+import { ColabComputeAgentTools } from '@core/features/agent-extensions/node/colab-compute-agent-tools';
 import type { PeerChatActions } from '@core/features/agent-extensions/node/peer-chat-actions';
 import type { ProjectChatActions } from '@core/features/agent-extensions/node/project-chat-actions';
 import { T3AgentTools } from '@core/features/agent-extensions/node/t3-agent-tools';
@@ -56,6 +57,8 @@ export type AgentToolsServices = {
   readonly widgetAgentTools: WidgetAgentTools;
   /** Gizli değer istemi, worktree durumu ve PR/CI araçlarını sunan "orkestra-extras" MCP sunucusu. */
   readonly t3AgentTools: T3AgentTools;
+  /** Her konuşmaya Google Colab uzak işlem gücü ve yapay zekâ kontrolünü sunan "orkestra-colab" MCP sunucusu. */
+  readonly colabComputeAgentTools: ColabComputeAgentTools;
   /**
    * "orkestra-phone" MCP sunucusu: yalnızca yerel ACP sohbetlerine ve en az bir eşleşmiş telefon
    * kontrolü açık bildirmişse eklenir (bkz. `agents/architecture/phone-control.md`).
@@ -176,6 +179,10 @@ export function createAgentToolsServices(deps: {
     projectChatActions: deps.projectChatActions,
     peerChatActions: deps.peerChatActions,
   });
+  const colabComputeAgentTools = new ColabComputeAgentTools({
+    tools: agentTools,
+    logger: deps.logger,
+  });
   const phoneAgentTools = new PhoneAgentTools({
     tools: agentTools,
     hub: deps.phoneControl,
@@ -183,6 +190,7 @@ export function createAgentToolsServices(deps: {
   });
   deps.scope.add(async () => {
     phoneAgentTools.dispose();
+    colabComputeAgentTools.dispose();
     t3AgentTools.dispose();
     widgetAgentTools.dispose();
     computerAgentTools.dispose();
@@ -203,6 +211,7 @@ export function createAgentToolsServices(deps: {
     computerPermissions,
     widgetAgentTools,
     t3AgentTools,
+    colabComputeAgentTools,
     phoneAgentTools,
   };
 }

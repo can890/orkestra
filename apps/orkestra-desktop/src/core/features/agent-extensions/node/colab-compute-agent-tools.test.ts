@@ -1,0 +1,471 @@
+import { hostRef, LOCAL_HOST_REF } from '@orkestra/core/primitives/host/api';
+import { noopLogger } from '@orkestra/shared/logger';
+import { describe, expect, it, vi } from 'vitest';
+
+vi.mock('@orkestra/plugins/agents', () => ({
+  getColabQwenStatus: vi.fn(),
+  refreshColabQwenStatus: vi.fn(),
+  ensureColabQwenReady: vi.fn(),
+  stopColabQwenRuntime: vi.fn(),
+  stopColabAiEngine: vi.fn(),
+  startColabAiEngine: vi.fn(),
+  startColabComputeVm: vi.fn(),
+  updateColabComputeConfig: vi.fn(),
+  execOnColab: vi.fn(),
+  startColabJob: vi.fn(),
+  getColabJobStatus: vi.fn(),
+  stopColabJob: vi.fn(),
+  uploadToColab: vi.fn(),
+  downloadFromColab: vi.fn(),
+}));
+
+import {
+  COLAB_MCP_SERVER_NAME,
+  COLAB_TOOLS_SERVER_ID,
+  ColabComputeAgentTools,
+  type ColabComputeActions,
+} from './colab-compute-agent-tools';
+
+type BridgeHandler = (
+  conversationId: string,
+  method: string,
+  params: Record<string, unknown>
+) => Promise<unknown>;
+
+type ToolCallOutput = {
+  content: Array<{ type: string; text: string }>;
+  isError?: boolean;
+};
+
+const EXPECTED_TOOL_NAMES = [
+  'colab_status',
+  'colab_exec',
+  'colab_job_start',
+  'colab_job_status',
+  'colab_job_stop',
+  'colab_upload',
+  'colab_download',
+  'colab_ai_control',
+  'colab_machine_control',
+];
+
+function makeSampleStatus(overrides: Record<string, unknown> = {}) {
+  return {
+    phase: 'running',
+    variant: 'original',
+    stageLabel: 'Colab G4 · Orijinal',
+    balanceUnits: 2388,
+    usageRatePerHour: 12.4,
+    activeSession: true,
+    tunnelOpen: true,
+    serverHealthy: true,
+    error: null,
+    updatedAt: 1_700_000_000_000,
+    aiStatus: 'running',
+    autoOffloadEnabled: true,
+    computeIdleTimeoutMinutes: 30,
+    aiIdleTimeoutMinutes: 60,
+    lastComputeActivityAt: 1_700_000_000_000,
+    lastAiActivityAt: 1_700_000_000_000,
+    computeIdleRemainingSec: 1800,
+    aiIdleRemainingSec: 3120,
+    activeComputeJobs: 0,
+    hardware: {
+      gpuName: 'NVIDIA RTX PRO 6000',
+      gpuShort: 'G4',
+      vramTotalMb: 98304,
+      vramUsedMb: 41984,
+      gpuUtilPct: 14,
+      cpuCores: 12,
+      ramGb: 85,
+    },
+    vmGuardActive: true,
+    autoStopNotice: null,
+    ...overrides,
+  };
+}
+
+function createHarness(actionOverrides: Partial<ColabComputeActions> = {}) {
+  let registeredHandler: BridgeHandler | undefined;
+  let registeredAuthenticate: ((token: string) => string | null) | undefined;
+  const unregister = vi.fn();
+
+  const toolsHost = {
+    register: vi.fn(
+      (spec: {
+        id: string;
+        authenticate: (token: string) => string | null;
+        handle: BridgeHandler;
+      }) => {
+        registeredHandler = spec.handle;
+        registeredAuthenticate = spec.authenticate;
+        return unregister;
+      }
+    ),
+    bridgeServer: vi.fn(
+      async (opts: { name: string; host: unknown; token: string; serverId: string }) => ({
+        name: opts.name,
+        command: 'node',
+        args: ['bridge.mjs'],
+        env: { TOKEN: opts.token },
+      })
+    ),
+  };
+
+  const actions: ColabComputeActions = {
+    getColabQwenStatus: vi.fn(() => makeSampleStatus()) as ColabComputeActions['getColabQwenStatus'],
+    refreshColabQwenStatus: vi.fn(async () =>
+      makeSampleStatus({ balanceUnits: 2380 })
+    ) as ColabComputeActions['refreshColabQwenStatus'],
+    ensureColabQwenReady: vi.fn(async (opts) =>
+      makeSampleStatus({ variant: opts?.variant ?? 'original' })
+    ) as ColabComputeActions['ensureColabQwenReady'],
+    stopColabQwenRuntime: vi.fn(async () =>
+      makeSampleStatus({
+        phase: 'stopped',
+        activeSession: false,
+        aiStatus: 'stopped',
+        tunnelOpen: false,
+        serverHealthy: false,
+      })
+    ) as ColabComputeActions['stopColabQwenRuntime'],
+    stopColabAiEngine: vi.fn(async () =>
+      makeSampleStatus({ phase: 'compute_only', aiStatus: 'stopped', serverHealthy: false })
+    ) as ColabComputeActions['stopColabAiEngine'],
+    startColabAiEngine: vi.fn(async (opts) =>
+      makeSampleStatus({
+        phase: 'running',
+        aiStatus: 'running',
+        variant: opts?.variant ?? 'original',
+      })
+    ) as ColabComputeActions['startColabAiEngine'],
+    startColabComputeVm: vi.fn(async () =>
+      makeSampleStatus({ phase: 'compute_only', aiStatus: 'stopped', serverHealthy: false })
+    ) as ColabComputeActions['startColabComputeVm'],
+    updateColabComputeConfig: vi.fn((patch) =>
+      makeSampleStatus({ ...patch })
+    ) as ColabComputeActions['updateColabComputeConfig'],
+    execOnColab: vi.fn(async () => ({ exitCode: 0, stdout: 'ok\n', stderr: '' })),
+    startColabJob: vi.fn(async () => ({ jobId: 'job-42', status: 'running' })),
+    getColabJobStatus: vi.fn(async () => ({
+      jobs: [{ jobId: 'job-42', status: 'running', tail: 'step 1/10' }],
+    })),
+    stopColabJob: vi.fn(async (jobId) => ({ jobId, stopped: true })),
+    uploadToColab: vi.fn(async () => ({ remotePath: '/content/data.tar', bytes: 1024 })),
+    downloadFromColab: vi.fn(async () => ({ localPath: '/tmp/out.mp4', bytes: 2048 })),
+    ...actionOverrides,
+  };
+
+  const service = new ColabComputeAgentTools({
+    tools: toolsHost as never,
+    logger: noopLogger,
+    actions,
+  });
+
+  const callTool = async (
+    conversationId: string,
+    name: string,
+    args: Record<string, unknown> = {}
+  ): Promise<ToolCallOutput> =>
+    (await registeredHandler!(conversationId, 'call', {
+      name,
+      arguments: args,
+    })) as ToolCallOutput;
+
+  return {
+    service,
+    toolsHost,
+    actions,
+    unregister,
+    describe: (conversationId: string) =>
+      registeredHandler!(conversationId, 'describe', {}) as Promise<{
+        name: string;
+        instructions: string;
+        tools: Array<{ name: string }>;
+      }>,
+    authenticate: (token: string) => registeredAuthenticate!(token),
+    callTool,
+  };
+}
+
+describe('ColabComputeAgentTools', () => {
+  it('registers orkestra-colab and exposes all 9 tools for both local and remote SSH conversations', async () => {
+    const { service, toolsHost, unregister, describe: describeServer, authenticate } = createHarness();
+
+    expect(toolsHost.register).toHaveBeenCalledWith(
+      expect.objectContaining({ id: COLAB_TOOLS_SERVER_ID })
+    );
+
+    const localServers = await service.conversationMcpServers({
+      conversationId: 'conv-local',
+      projectId: 'proj-1',
+      taskId: 'task-1',
+      workspaceId: 'ws-1',
+      host: LOCAL_HOST_REF,
+      workspacePath: '/Users/test/repo',
+    });
+    expect(localServers).toHaveLength(1);
+    expect(localServers[0]!.name).toBe(COLAB_MCP_SERVER_NAME);
+    expect(authenticate(localServers[0]!.env!.TOKEN!)).toBe('conv-local');
+
+    const remoteServers = await service.conversationMcpServers({
+      conversationId: 'conv-remote',
+      projectId: 'proj-2',
+      taskId: 'task-2',
+      workspaceId: 'ws-2',
+      host: hostRef('remote', 'huawei-ssh'),
+      workspacePath: '/home/selim/project',
+    });
+    expect(remoteServers).toHaveLength(1);
+    expect(remoteServers[0]!.name).toBe(COLAB_MCP_SERVER_NAME);
+    expect(authenticate(remoteServers[0]!.env!.TOKEN!)).toBe('conv-remote');
+
+    for (const convId of ['conv-local', 'conv-remote']) {
+      const desc = await describeServer(convId);
+      expect(desc.name).toBe(COLAB_MCP_SERVER_NAME);
+      expect(desc.tools.map((t) => t.name)).toEqual(EXPECTED_TOOL_NAMES);
+      expect(desc.instructions).toContain('colab_exec');
+      expect(desc.instructions).toContain('colab_ai_control');
+      expect(desc.instructions).toContain('30 minutes');
+      expect(desc.instructions).toContain('60 minutes');
+    }
+
+    service.dispose();
+    expect(unregister).toHaveBeenCalledTimes(1);
+  });
+
+  it('handles colab_status for both cached and live refresh reads', async () => {
+    const { service, actions, callTool } = createHarness();
+
+    const cached = await callTool('conv-1', 'colab_status', {});
+    expect(cached.isError).toBeUndefined();
+    expect(actions.getColabQwenStatus).toHaveBeenCalledTimes(1);
+    expect(actions.refreshColabQwenStatus).not.toHaveBeenCalled();
+    expect(JSON.parse(cached.content[0]!.text)).toMatchObject({ balanceUnits: 2388 });
+
+    const live = await callTool('conv-1', 'colab_status', { refresh: true });
+    expect(live.isError).toBeUndefined();
+    expect(actions.refreshColabQwenStatus).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(live.content[0]!.text)).toMatchObject({ balanceUnits: 2380 });
+
+    service.dispose();
+  });
+
+  it('validates and delegates colab_exec', async () => {
+    const { service, actions, callTool } = createHarness();
+
+    const missing = await callTool('conv-1', 'colab_exec', {});
+    expect(missing.isError).toBe(true);
+    expect(actions.execOnColab).not.toHaveBeenCalled();
+
+    const badMode = await callTool('conv-1', 'colab_exec', {
+      command: 'nvidia-smi',
+      mode: 'ruby',
+    });
+    expect(badMode.isError).toBe(true);
+
+    const badEnv = await callTool('conv-1', 'colab_exec', {
+      command: 'nvidia-smi',
+      env: { NUM: 123 },
+    });
+    expect(badEnv.isError).toBe(true);
+
+    const res = await callTool('conv-1', 'colab_exec', {
+      script: 'import torch\nprint(torch.cuda.is_available())',
+      mode: 'python',
+      cwd: '/content/work',
+      env: { CUDA_VISIBLE_DEVICES: '0' },
+      timeout_seconds: 120,
+    });
+    expect(res.isError).toBeUndefined();
+    expect(actions.execOnColab).toHaveBeenCalledWith({
+      script: 'import torch\nprint(torch.cuda.is_available())',
+      mode: 'python',
+      cwd: '/content/work',
+      env: { CUDA_VISIBLE_DEVICES: '0' },
+      timeoutSec: 120,
+    });
+    expect(JSON.parse(res.content[0]!.text)).toMatchObject({ exitCode: 0, stdout: 'ok\n' });
+
+    service.dispose();
+  });
+
+  it('handles colab_job_start, colab_job_status, and colab_job_stop', async () => {
+    const { service, actions, callTool } = createHarness();
+
+    const missingStart = await callTool('conv-1', 'colab_job_start', { label: 'empty' });
+    expect(missingStart.isError).toBe(true);
+
+    const started = await callTool('conv-1', 'colab_job_start', {
+      command: 'python train.py',
+      mode: 'shell',
+      cwd: '/content/train',
+      env: { EPOCHS: '5' },
+      label: 'train-run',
+    });
+    expect(started.isError).toBeUndefined();
+    expect(actions.startColabJob).toHaveBeenCalledWith({
+      command: 'python train.py',
+      mode: 'shell',
+      cwd: '/content/train',
+      env: { EPOCHS: '5' },
+      label: 'train-run',
+    });
+
+    const statusOne = await callTool('conv-1', 'colab_job_status', {
+      job_id: 'job-42',
+      tail_lines: 50,
+    });
+    expect(statusOne.isError).toBeUndefined();
+    expect(actions.getColabJobStatus).toHaveBeenCalledWith({ jobId: 'job-42', tailLines: 50 });
+
+    const statusAll = await callTool('conv-1', 'colab_job_status', {});
+    expect(statusAll.isError).toBeUndefined();
+    expect(actions.getColabJobStatus).toHaveBeenCalledWith({});
+
+    const badStop = await callTool('conv-1', 'colab_job_stop', { job_id: '' });
+    expect(badStop.isError).toBe(true);
+
+    const stopped = await callTool('conv-1', 'colab_job_stop', { job_id: 'job-42' });
+    expect(stopped.isError).toBeUndefined();
+    expect(actions.stopColabJob).toHaveBeenCalledWith('job-42');
+
+    service.dispose();
+  });
+
+  it('handles colab_upload and colab_download with validation', async () => {
+    const { service, actions, callTool } = createHarness();
+
+    expect((await callTool('conv-1', 'colab_upload', {})).isError).toBe(true);
+    expect((await callTool('conv-1', 'colab_download', { remote_path: '/content/a' })).isError).toBe(
+      true
+    );
+
+    const up = await callTool('conv-1', 'colab_upload', {
+      local_path: '/tmp/data.tar',
+      remote_path: '/content/data.tar',
+      timeout_seconds: 90,
+    });
+    expect(up.isError).toBeUndefined();
+    expect(actions.uploadToColab).toHaveBeenCalledWith({
+      localPath: '/tmp/data.tar',
+      remotePath: '/content/data.tar',
+      timeoutSec: 90,
+    });
+
+    const down = await callTool('conv-1', 'colab_download', {
+      remote_path: '/content/out.mp4',
+      local_path: '/tmp/out.mp4',
+      timeout_seconds: 180,
+    });
+    expect(down.isError).toBeUndefined();
+    expect(actions.downloadFromColab).toHaveBeenCalledWith({
+      remotePath: '/content/out.mp4',
+      localPath: '/tmp/out.mp4',
+      timeoutSec: 180,
+    });
+
+    service.dispose();
+  });
+
+  it('handles colab_ai_control for stop, start, and switch', async () => {
+    const { service, actions, callTool } = createHarness();
+
+    const stopped = await callTool('conv-1', 'colab_ai_control', { action: 'stop' });
+    expect(stopped.isError).toBeUndefined();
+    expect(actions.stopColabAiEngine).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(stopped.content[0]!.text)).toMatchObject({
+      phase: 'compute_only',
+      aiStatus: 'stopped',
+    });
+
+    const started = await callTool('conv-1', 'colab_ai_control', {
+      action: 'start',
+      variant: 'uncensored',
+    });
+    expect(started.isError).toBeUndefined();
+    expect(actions.startColabAiEngine).toHaveBeenCalledWith({ variant: 'uncensored' });
+
+    // Switch without explicit variant flips from current ('original' -> 'uncensored').
+    const flipped = await callTool('conv-1', 'colab_ai_control', { action: 'switch' });
+    expect(flipped.isError).toBeUndefined();
+    expect(actions.startColabAiEngine).toHaveBeenLastCalledWith({ variant: 'uncensored' });
+
+    const invalid = await callTool('conv-1', 'colab_ai_control', { action: 'restart' });
+    expect(invalid.isError).toBe(true);
+
+    service.dispose();
+  });
+
+  it('handles colab_machine_control for start (with/without AI), stop, and configure', async () => {
+    const { service, actions, callTool } = createHarness();
+
+    const startCompute = await callTool('conv-1', 'colab_machine_control', {
+      action: 'start',
+      with_ai: false,
+      gpu: 'G4',
+    });
+    expect(startCompute.isError).toBeUndefined();
+    expect(actions.startColabComputeVm).toHaveBeenCalledWith({ gpu: 'G4' });
+
+    const startWithAi = await callTool('conv-1', 'colab_machine_control', {
+      action: 'start',
+      with_ai: true,
+      variant: 'uncensored',
+      gpu: 'A100',
+    });
+    expect(startWithAi.isError).toBeUndefined();
+    expect(actions.ensureColabQwenReady).toHaveBeenCalledWith({
+      variant: 'uncensored',
+      gpu: 'A100',
+    });
+
+    const stopped = await callTool('conv-1', 'colab_machine_control', { action: 'stop' });
+    expect(stopped.isError).toBeUndefined();
+    expect(actions.stopColabQwenRuntime).toHaveBeenCalledTimes(1);
+
+    const configured = await callTool('conv-1', 'colab_machine_control', {
+      action: 'configure',
+      auto_offload: false,
+      compute_idle_minutes: 45,
+      ai_idle_minutes: 90,
+    });
+    expect(configured.isError).toBeUndefined();
+    expect(actions.updateColabComputeConfig).toHaveBeenCalledWith({
+      autoOffloadEnabled: false,
+      computeIdleTimeoutMinutes: 45,
+      aiIdleTimeoutMinutes: 90,
+    });
+
+    const emptyConfig = await callTool('conv-1', 'colab_machine_control', {
+      action: 'configure',
+    });
+    expect(emptyConfig.isError).toBe(true);
+
+    const outOfRange = await callTool('conv-1', 'colab_machine_control', {
+      action: 'configure',
+      compute_idle_minutes: 999,
+    });
+    expect(outOfRange.isError).toBe(true);
+
+    service.dispose();
+  });
+
+  it('returns structured errors for unknown tools or rejected actions', async () => {
+    const { service, callTool } = createHarness({
+      execOnColab: vi.fn(async () => {
+        throw new Error('Colab VM is not running');
+      }),
+    });
+
+    const unknown = await callTool('conv-1', 'colab_nonexistent', {});
+    expect(unknown.isError).toBe(true);
+    expect(unknown.content[0]!.text).toContain('Unknown tool');
+
+    const failed = await callTool('conv-1', 'colab_exec', { command: 'ls' });
+    expect(failed.isError).toBe(true);
+    expect(failed.content[0]!.text).toContain('Colab VM is not running');
+
+    service.dispose();
+  });
+});

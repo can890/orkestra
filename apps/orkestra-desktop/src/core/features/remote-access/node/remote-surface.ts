@@ -726,6 +726,25 @@ export const REMOTE_ALLOWED_PROCEDURES: Readonly<Record<string, Guard | null>> =
     z.object({ variant: z.enum(['original', 'uncensored']).optional() }).strict().optional()
   ),
   'agents.colabQwenStop': guardWith(z.undefined()),
+  'agents.colabAiStop': guardWith(z.undefined()),
+  'agents.colabAiStart': guardWith(
+    z.object({ variant: z.enum(['original', 'uncensored']).optional() }).strict().optional()
+  ),
+  'agents.colabComputeStart': guardWith(
+    z
+      .object({ gpu: z.enum(['G4', 'H100', 'A100', 'L4', 'T4', 'CPU']).optional() })
+      .strict()
+      .optional()
+  ),
+  'agents.colabComputeConfig': guardWith(
+    z
+      .object({
+        autoOffloadEnabled: z.boolean().optional(),
+        computeIdleTimeoutMinutes: z.number().int().min(5).max(240).optional(),
+        aiIdleTimeoutMinutes: z.number().int().min(5).max(120).optional(),
+      })
+      .strict()
+  ),
   'usageLimits.get': null,
   // Kurulu yetenekler (temizlenmiş salt okunur özet), genel mesaj araması, proje hafızası ve alt ajan yönlendirme önizlemesi
   'skills.listRemoteInstalled': guardWith(z.undefined()),

@@ -1,0 +1,789 @@
+import { execFile, spawn } from 'node:child_process';
+import { createReadStream } from 'node:fs';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+
+export type ColabGpuTier = 'G4' | 'H100' | 'A100' | 'L4' | 'T4' | 'CPU';
+
+export interface ColabHardwareInfo {
+  gpuName: string | null;
+  gpuShort: string | null;
+  vramTotalMb: number | null;
+  vramUsedMb: number | null;
+  gpuUtilPct: number | null;
+  cpuCores: number | null;
+  ramGb: number | null;
+}
+
+export interface ColabComputeConfig {
+  autoOffloadEnabled: boolean;
+  computeIdleTimeoutMinutes: number;
+  aiIdleTimeoutMinutes: number;
+}
+
+export const DEFAULT_COMPUTE_IDLE_MINUTES = 30;
+export const DEFAULT_AI_IDLE_MINUTES = 60;
+export const MIN_COMPUTE_IDLE_MINUTES = 5;
+export const MAX_COMPUTE_IDLE_MINUTES = 240;
+export const MIN_AI_IDLE_MINUTES = 5;
+export const MAX_AI_IDLE_MINUTES = 120;
+
+export const COLAB_COMPUTE_DIR = '/content/.sovra-compute';
+export const COLAB_COMPUTE_JOBS_DIR = `${COLAB_COMPUTE_DIR}/jobs`;
+export const COLAB_GUARD_SCRIPT_PATH = '/content/.sovra-colab-guard.py';
+
+const VALID_COLAB_SESSION_RE = /^[A-Za-z0-9._-]+$/;
+
+export interface RemoteComputeActivity {
+  activeJobs: number;
+  lastActivityAt: number | null;
+}
+
+export function assertValidColabSessionName(session: string): string {
+  if (typeof session !== 'string' || !VALID_COLAB_SESSION_RE.test(session)) {
+    throw new Error(
+      `Geçersiz Colab oturum adı: ${JSON.stringify(session)} (yalnızca harf, rakam, ".", "_" ve "-" kullanılabilir)`
+    );
+  }
+  return session;
+}
+
+export function shellQuote(value: string): string {
+  return `'${value.replace(/'/g, `'\\''`)}'`;
+}
+
+export function buildColabProcessEnv(
+  env: Record<string, string | undefined> = process.env
+): NodeJS.ProcessEnv {
+  const home = env.HOME || homedir();
+  return {
+    ...env,
+    PATH: `${join(home, '.local', 'bin')}:/opt/homebrew/bin:/usr/local/bin:${env.PATH ?? ''}`,
+  };
+}
+
+export function buildColabSshArgs(
+  colabBin: string,
+  session: string,
+  extraArgs: string[] = []
+): string[] {
+  const validSession = assertValidColabSessionName(session);
+  return [
+    '-o',
+    `ProxyCommand=${shellQuote(colabBin)} ssh --proxy-mode --force -s ${shellQuote(validSession)}`,
+    '-o',
+    'StrictHostKeyChecking=no',
+    '-o',
+    'UserKnownHostsFile=/dev/null',
+    '-o',
+    'ServerAliveInterval=30',
+    ...extraArgs,
+  ];
+}
+
+export function execFileAsync(
+  file: string,
+  args: string[],
+  options: { timeoutMs?: number; input?: string } = {}
+): Promise<{ stdout: string; stderr: string; code: number }> {
+  return new Promise((resolve, reject) => {
+    const child = execFile(
+      file,
+      args,
+      {
+        timeout: options.timeoutMs ?? 120_000,
+        maxBuffer: 16 * 1024 * 1024,
+        env: buildColabProcessEnv(),
+      },
+      (error, stdout, stderr) => {
+        if (error) {
+          const exitCode = typeof error.code === 'number' ? error.code : 1;
+          resolve({
+            stdout: String(stdout ?? ''),
+            stderr: String(stderr ?? error.message),
+            code: exitCode,
+          });
+          return;
+        }
+        resolve({ stdout: String(stdout ?? ''), stderr: String(stderr ?? ''), code: 0 });
+      }
+    );
+    if (options.input !== undefined && child.stdin) {
+      child.stdin.write(options.input);
+      child.stdin.end();
+    }
+    child.on('error', reject);
+  });
+}
+
+export function streamLocalFileOverSsh(
+  colabBin: string,
+  session: string,
+  localFilePath: string,
+  remoteCommand: string,
+  timeoutMs = 180_000
+): Promise<{ stdout: string; stderr: string; code: number; bytesTransferred: number }> {
+  return new Promise((resolve, reject) => {
+    let stdout = '';
+    let stderr = '';
+    let settled = false;
+    let bytesTransferred = 0;
+
+    const child = spawn(
+      'ssh',
+      [...buildColabSshArgs(colabBin, session), 'root@colab', remoteCommand],
+      {
+        stdio: ['pipe', 'pipe', 'pipe'],
+        env: buildColabProcessEnv(),
+      }
+    );
+
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      try {
+        child.kill('SIGTERM');
+      } catch {
+        // Süreç kapanmış olabilir.
+      }
+      resolve({
+        stdout,
+        stderr: `${stderr}\nSSH dosya aktarımı zaman aşımına uğradı.`,
+        code: 1,
+        bytesTransferred,
+      });
+    }, timeoutMs);
+
+    child.stdout.on('data', (chunk: Buffer) => {
+      stdout += chunk.toString('utf8');
+    });
+    child.stderr.on('data', (chunk: Buffer) => {
+      stderr += chunk.toString('utf8');
+    });
+    child.on('error', (err) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(err);
+    });
+    child.on('close', (code) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve({ stdout, stderr, code: code ?? 1, bytesTransferred });
+    });
+
+    const stream = createReadStream(localFilePath);
+    stream.on('data', (chunk: string | Buffer) => {
+      bytesTransferred += Buffer.byteLength(chunk);
+    });
+    stream.on('error', (err) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try {
+        child.kill('SIGTERM');
+      } catch {
+        // Süreç kapanmış olabilir.
+      }
+      reject(err);
+    });
+    if (child.stdin) {
+      child.stdin.on('error', () => {
+        // Uzak taraf bağlantıyı erken kapattıysa close olayı sonucu bildirir.
+      });
+      stream.pipe(child.stdin);
+    }
+  });
+}
+
+export function deriveGpuShort(gpuName: string | null): string | null {
+  if (!gpuName) return null;
+  const trimmed = gpuName.trim();
+  if (!trimmed) return null;
+  if (/6000|Blackwell|\bG4\b/i.test(trimmed)) return 'G4';
+  if (/H100/i.test(trimmed)) return 'H100';
+  if (/A100/i.test(trimmed)) return 'A100';
+  if (/\bL4\b/i.test(trimmed)) return 'L4';
+  if (/\bT4\b/i.test(trimmed)) return 'T4';
+  return 'GPU';
+}
+
+function parseOptionalNumber(raw: string | undefined): number | null {
+  if (!raw) return null;
+  const cleaned = raw.replace(/[^0-9.-]/g, '').trim();
+  if (!cleaned) return null;
+  const num = Number(cleaned);
+  return Number.isFinite(num) ? num : null;
+}
+
+export function parseColabHardwareOutput(output: string): ColabHardwareInfo | null {
+  const trimmed = output.trim();
+  if (!trimmed) return null;
+
+  let gpuName: string | null = null;
+  let vramTotalMb: number | null = null;
+  let vramUsedMb: number | null = null;
+  let gpuUtilPct: number | null = null;
+  let cpuCores: number | null = null;
+  let ramBytes: number | null = null;
+
+  const lines = trimmed.split(/\r?\n/);
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line) continue;
+
+    if (line.startsWith('GPU:')) {
+      const payload = line.slice(4).trim();
+      if (payload) {
+        const parts = payload.split(',').map((part) => part.trim());
+        if (parts[0]) gpuName = parts[0];
+        vramTotalMb = parseOptionalNumber(parts[1]);
+        vramUsedMb = parseOptionalNumber(parts[2]);
+        gpuUtilPct = parseOptionalNumber(parts[3]);
+      }
+      continue;
+    }
+
+    if (line.startsWith('CPU:')) {
+      const cores = parseOptionalNumber(line.slice(4));
+      if (cores !== null && cores > 0) cpuCores = Math.round(cores);
+      continue;
+    }
+
+    if (line.startsWith('RAM:')) {
+      const bytes = parseOptionalNumber(line.slice(4));
+      if (bytes !== null && bytes > 0) ramBytes = bytes;
+      continue;
+    }
+
+    // Ham free -b çıktısı: "Mem:   188978561024  ..."
+    const memMatch = /^Mem:\s+(\d+)/.exec(line);
+    if (memMatch) {
+      const bytes = Number(memMatch[1]);
+      if (Number.isFinite(bytes) && bytes > 0) ramBytes = bytes;
+      continue;
+    }
+
+    // Ham nvidia-smi CSV satırı: "NVIDIA RTX PRO 6000 Blackwell Server Edition, 97887, 12450, 18"
+    if (gpuName === null && line.includes(',')) {
+      const parts = line.split(',').map((part) => part.trim());
+      if (parts.length >= 2 && /[A-Za-z]/.test(parts[0] ?? '')) {
+        const maybeTotal = parseOptionalNumber(parts[1]);
+        if (maybeTotal !== null && maybeTotal > 0) {
+          gpuName = parts[0] ?? null;
+          vramTotalMb = maybeTotal;
+          vramUsedMb = parseOptionalNumber(parts[2]);
+          gpuUtilPct = parseOptionalNumber(parts[3]);
+          continue;
+        }
+      }
+    }
+
+    // Ham nproc satırı (yalnızca tek pozitif tam sayı)
+    if (cpuCores === null && /^\d+$/.test(line)) {
+      const cores = Number(line);
+      if (Number.isFinite(cores) && cores > 0 && cores <= 1024) {
+        cpuCores = cores;
+      }
+    }
+  }
+
+  const ramGb = ramBytes !== null ? Math.round((ramBytes / (1024 * 1024 * 1024)) * 10) / 10 : null;
+  const gpuShort = gpuName ? deriveGpuShort(gpuName) : cpuCores !== null ? 'CPU' : null;
+
+  if (
+    gpuName === null &&
+    vramTotalMb === null &&
+    vramUsedMb === null &&
+    gpuUtilPct === null &&
+    cpuCores === null &&
+    ramGb === null
+  ) {
+    return null;
+  }
+
+  return {
+    gpuName,
+    gpuShort,
+    vramTotalMb: vramTotalMb !== null ? Math.round(vramTotalMb) : null,
+    vramUsedMb: vramUsedMb !== null ? Math.round(vramUsedMb) : null,
+    gpuUtilPct: gpuUtilPct !== null ? Math.round(gpuUtilPct) : null,
+    cpuCores,
+    ramGb,
+  };
+}
+
+export function parseRemoteComputeActivityOutput(stdout: string): RemoteComputeActivity | null {
+  const trimmed = stdout.trim();
+  if (!trimmed) return null;
+
+  let activeJobs: number | null = null;
+  let lastActivityAt: number | null = null;
+
+  for (const rawLine of trimmed.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+
+    if (line.startsWith('ACTIVE_JOBS:')) {
+      const parsed = parseOptionalNumber(line.slice('ACTIVE_JOBS:'.length));
+      if (parsed !== null && parsed >= 0) {
+        activeJobs = Math.round(parsed);
+      }
+      continue;
+    }
+
+    if (line.startsWith('LAST_ACTIVITY:')) {
+      const parsed = parseOptionalNumber(line.slice('LAST_ACTIVITY:'.length));
+      if (parsed !== null) {
+        if (parsed > 1_000_000_000_000) {
+          lastActivityAt = Math.round(parsed);
+        } else if (parsed > 1_000_000_000) {
+          lastActivityAt = Math.round(parsed * 1000);
+        }
+      }
+    }
+  }
+
+  if (activeJobs === null) return null;
+  return { activeJobs, lastActivityAt };
+}
+
+export async function inspectRemoteComputeActivityViaSsh(
+  colabBin: string,
+  session: string,
+  timeoutMs = 12_000
+): Promise<RemoteComputeActivity | null> {
+  const validSession = assertValidColabSessionName(session);
+  const probeCmd = [
+    'COUNT=0',
+    `for f in ${COLAB_COMPUTE_JOBS_DIR}/*.pid; do [ -f "$f" ] || continue; PID=$(tr -dc '0-9' < "$f" 2>/dev/null || true); if [ -n "$PID" ] && kill -0 "$PID" 2>/dev/null; then STATE=$(sed 's/.*) //' "/proc/$PID/stat" 2>/dev/null | awk '{print $1}' || true); if [ "$STATE" != "Z" ]; then COUNT=$((COUNT + 1)); fi; fi; done`,
+    `LAST=$([ -f ${COLAB_COMPUTE_DIR}/last_activity ] && head -n1 ${COLAB_COMPUTE_DIR}/last_activity 2>/dev/null | tr -dc '0-9.' || true)`,
+    'printf "ACTIVE_JOBS:%s\\nLAST_ACTIVITY:%s\\n" "$COUNT" "$LAST"',
+  ].join('; ');
+
+  try {
+    const res = await execFileAsync(
+      colabBin,
+      ['ssh', '--force', '-s', validSession, '--', probeCmd],
+      { timeoutMs }
+    );
+    if (res.code !== 0) return null;
+    return parseRemoteComputeActivityOutput(res.stdout);
+  } catch {
+    return null;
+  }
+}
+
+export async function inspectColabHardwareViaSsh(
+  colabBin: string,
+  session: string
+): Promise<ColabHardwareInfo | null> {
+  const validSession = assertValidColabSessionName(session);
+  const probeCmd = [
+    'GPU_LINE=$(nvidia-smi --query-gpu=name,memory.total,memory.used,utilization.gpu --format=csv,noheader,nounits 2>/dev/null | head -n1 || true)',
+    'CPU_CORES=$(nproc 2>/dev/null || true)',
+    "RAM_BYTES=$(free -b 2>/dev/null | awk '/^Mem:/ {print $2}' || true)",
+    'printf "GPU:%s\\nCPU:%s\\nRAM:%s\\n" "$GPU_LINE" "$CPU_CORES" "$RAM_BYTES"',
+  ].join('; ');
+
+  try {
+    const res = await execFileAsync(
+      colabBin,
+      ['ssh', '--force', '-s', validSession, '--', probeCmd],
+      {
+        timeoutMs: 15_000,
+      }
+    );
+    if (res.code !== 0) return null;
+    return parseColabHardwareOutput(res.stdout);
+  } catch {
+    return null;
+  }
+}
+
+export function buildVmGuardianScript(): string {
+  return `#!/usr/bin/env python3
+"""Sovra Colab dual-layer idle guardian daemon."""
+
+import json
+import os
+import subprocess
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+BASE_DIR = Path("${COLAB_COMPUTE_DIR}")
+JOBS_DIR = BASE_DIR / "jobs"
+CONFIG_PATH = BASE_DIR / "config.json"
+LAST_ACTIVITY_PATH = BASE_DIR / "last_activity"
+LAST_AI_ACTIVITY_PATH = BASE_DIR / "last_ai_activity"
+GUARD_PID_PATH = BASE_DIR / "guard.pid"
+SLOTS_URL = "http://127.0.0.1:8099/slots"
+CHECK_INTERVAL_SEC = 30
+DEFAULT_COMPUTE_IDLE_MINUTES = ${DEFAULT_COMPUTE_IDLE_MINUTES}
+DEFAULT_AI_IDLE_MINUTES = ${DEFAULT_AI_IDLE_MINUTES}
+
+
+def log(msg: str) -> None:
+    ts = time.strftime("%Y-%m-%d %H:%M:%S")
+    print(f"[sovra-guard {ts}] {msg}", flush=True)
+
+
+def clamp_int(value: object, default: int, low: int, high: int) -> int:
+    try:
+        parsed = int(round(float(value)))  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return default
+    return max(low, min(high, parsed))
+
+
+def read_config() -> tuple[int, int]:
+    compute_min = DEFAULT_COMPUTE_IDLE_MINUTES
+    ai_min = DEFAULT_AI_IDLE_MINUTES
+    try:
+        if CONFIG_PATH.exists():
+            raw = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                compute_min = clamp_int(
+                    raw.get("compute_idle_minutes"),
+                    DEFAULT_COMPUTE_IDLE_MINUTES,
+                    ${MIN_COMPUTE_IDLE_MINUTES},
+                    ${MAX_COMPUTE_IDLE_MINUTES},
+                )
+                ai_min = clamp_int(
+                    raw.get("ai_idle_minutes"),
+                    DEFAULT_AI_IDLE_MINUTES,
+                    ${MIN_AI_IDLE_MINUTES},
+                    ${MAX_AI_IDLE_MINUTES},
+                )
+    except Exception as exc:
+        log(f"config read error: {exc}")
+    return compute_min, ai_min
+
+
+def read_tbe_runtime_addr() -> str | None:
+    direct = os.environ.get("TBE_RUNTIME_ADDR", "").strip()
+    if direct:
+        return direct
+    try:
+        raw = Path("/proc/1/environ").read_bytes()
+        for entry in raw.split(b"\\x00"):
+            if entry.startswith(b"TBE_RUNTIME_ADDR="):
+                value = entry.split(b"=", 1)[1].decode("utf-8", errors="ignore").strip()
+                if value:
+                    return value
+    except Exception as exc:
+        log(f"/proc/1/environ read error: {exc}")
+    return None
+
+
+def read_timestamp(path: Path, fallback: float) -> float:
+    try:
+        if path.exists():
+            text = path.read_text(encoding="utf-8").strip()
+            if text:
+                val = float(text.splitlines()[0].strip())
+                if val > 1_000_000_000:
+                    return val
+            return path.stat().st_mtime
+    except Exception:
+        pass
+    return fallback
+
+
+def write_timestamp(path: Path, ts: float) -> None:
+    try:
+        BASE_DIR.mkdir(parents=True, exist_ok=True)
+        path.write_text(f"{int(ts)}\\n", encoding="utf-8")
+    except Exception:
+        pass
+
+
+def is_pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    stat_path = Path(f"/proc/{pid}/stat")
+    try:
+        if stat_path.exists():
+            stat_text = stat_path.read_text(encoding="utf-8", errors="ignore")
+            rparen = stat_text.rfind(")")
+            if rparen != -1:
+                fields = stat_text[rparen + 2 :].split()
+                if fields and fields[0] == "Z":
+                    return False
+    except Exception:
+        pass
+    return True
+
+
+def count_active_jobs(now: float) -> int:
+    if not JOBS_DIR.exists():
+        return 0
+    active = 0
+    for pid_file in JOBS_DIR.glob("*.pid"):
+        try:
+            pid = int(pid_file.read_text(encoding="utf-8").strip())
+        except Exception:
+            continue
+        if is_pid_alive(pid):
+            active += 1
+        elif pid_file.name.startswith("exec-"):
+            try:
+                if now - pid_file.stat().st_mtime > 5:
+                    pid_file.unlink(missing_ok=True)
+            except Exception:
+                pass
+    return active
+
+
+def check_llama_server(
+    prev_signature: list[tuple[int, int, int]] | None,
+) -> tuple[bool, bool, list[tuple[int, int, int]] | None]:
+    res = subprocess.run(
+        ["pgrep", "-x", "llama-server"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=False,
+    )
+    if res.returncode != 0:
+        return False, False, None
+
+    try:
+        with urllib.request.urlopen(SLOTS_URL, timeout=2.5) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+        if not isinstance(payload, list):
+            return True, False, prev_signature
+        is_processing = False
+        signature: list[tuple[int, int, int]] = []
+        for slot in payload:
+            if not isinstance(slot, dict):
+                continue
+            if slot.get("is_processing"):
+                is_processing = True
+            prompt_tokens = int(slot.get("n_prompt_tokens") or 0)
+            cache_tokens = int(slot.get("n_prompt_tokens_cache") or 0)
+            next_tok = slot.get("next_token")
+            decoded = 0
+            if isinstance(next_tok, list) and next_tok and isinstance(next_tok[0], dict):
+                decoded = int(next_tok[0].get("n_decoded") or 0)
+            signature.append((prompt_tokens, cache_tokens, decoded))
+        changed = prev_signature is not None and signature != prev_signature
+        return True, (is_processing or changed), signature
+    except Exception:
+        return True, False, prev_signature
+
+
+def stop_llama_server() -> None:
+    subprocess.run(["pkill", "-x", "llama-server"], check=False)
+
+
+def unassign_colab_vm() -> bool:
+    addr = read_tbe_runtime_addr()
+    if addr:
+        base = addr if addr.startswith(("http://", "https://")) else f"http://{addr}"
+        url = f"{base.rstrip('/')}/unassign"
+        req = urllib.request.Request(url, data=b"", method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                log(f"POST {url} -> HTTP {resp.status}")
+                if 200 <= resp.status < 300:
+                    return True
+        except urllib.error.URLError as exc:
+            log(f"POST {url} failed: {exc}")
+        except Exception as exc:
+            log(f"POST {url} error: {exc}")
+
+    try:
+        from google.colab import runtime as colab_runtime  # type: ignore[import-not-found]
+
+        colab_runtime.unassign()
+        log("fallback google.colab.runtime.unassign() called")
+        return True
+    except Exception as exc:
+        log(f"fallback google.colab.runtime.unassign() failed: {exc}")
+        return False
+
+
+def main() -> None:
+    BASE_DIR.mkdir(parents=True, exist_ok=True)
+    JOBS_DIR.mkdir(parents=True, exist_ok=True)
+    GUARD_PID_PATH.write_text(f"{os.getpid()}\\n", encoding="utf-8")
+
+    boot_ts = time.time()
+    if not LAST_ACTIVITY_PATH.exists():
+        write_timestamp(LAST_ACTIVITY_PATH, boot_ts)
+
+    prev_ai_running = False
+    prev_signature: list[tuple[int, int, int]] | None = None
+    log("guardian started")
+
+    while True:
+        now = time.time()
+        compute_idle_min, ai_idle_min = read_config()
+        active_jobs = count_active_jobs(now)
+        if active_jobs > 0:
+            write_timestamp(LAST_ACTIVITY_PATH, now)
+
+        ai_running, ai_busy, prev_signature = check_llama_server(prev_signature)
+        if ai_running and not prev_ai_running and not LAST_AI_ACTIVITY_PATH.exists():
+            write_timestamp(LAST_AI_ACTIVITY_PATH, now)
+        prev_ai_running = ai_running
+
+        if ai_busy:
+            write_timestamp(LAST_AI_ACTIVITY_PATH, now)
+            write_timestamp(LAST_ACTIVITY_PATH, now)
+
+        last_compute = read_timestamp(LAST_ACTIVITY_PATH, boot_ts)
+        last_ai = read_timestamp(LAST_AI_ACTIVITY_PATH, boot_ts)
+        compute_limit = compute_idle_min * 60.0
+        ai_limit = ai_idle_min * 60.0
+        compute_elapsed = 0.0 if active_jobs > 0 else max(0.0, now - last_compute)
+
+        action = "none"
+        if not ai_running:
+            if active_jobs == 0 and compute_elapsed >= compute_limit:
+                action = "stop_vm"
+        else:
+            ai_elapsed = 0.0 if ai_busy else max(0.0, now - last_ai)
+            if not ai_busy and ai_elapsed >= ai_limit:
+                if active_jobs == 0 and compute_elapsed >= compute_limit:
+                    action = "stop_vm"
+                else:
+                    action = "stop_ai"
+
+        if action == "stop_ai":
+            log(f"AI idle limit ({ai_idle_min}m) reached while compute active; stopping llama-server")
+            stop_llama_server()
+            try:
+                LAST_AI_ACTIVITY_PATH.unlink()
+            except FileNotFoundError:
+                pass
+            except Exception as exc:
+                log(f"failed to clear last_ai_activity: {exc}")
+            prev_ai_running = False
+            prev_signature = None
+        elif action == "stop_vm":
+            log(
+                f"Idle limit reached (ai_running={ai_running}, compute_idle={compute_idle_min}m, ai_idle={ai_idle_min}m); unassigning VM"
+            )
+            if unassign_colab_vm():
+                log("VM unassign request succeeded; guardian exiting")
+                break
+            log("VM unassign request failed; will retry on next check tick")
+
+        time.sleep(CHECK_INTERVAL_SEC)
+
+
+if __name__ == "__main__":
+    main()
+`;
+}
+
+export async function pushColabVmGuardianConfigViaSsh(
+  colabBin: string,
+  session: string,
+  config: { computeIdleTimeoutMinutes: number; aiIdleTimeoutMinutes: number }
+): Promise<boolean> {
+  const payload = JSON.stringify(
+    {
+      compute_idle_minutes: config.computeIdleTimeoutMinutes,
+      ai_idle_minutes: config.aiIdleTimeoutMinutes,
+    },
+    null,
+    2
+  );
+  const script = `set -e
+mkdir -p ${COLAB_COMPUTE_JOBS_DIR}
+cat <<'__SOVRA_CFG__' > ${COLAB_COMPUTE_DIR}/config.json.tmp
+${payload}
+__SOVRA_CFG__
+mv ${COLAB_COMPUTE_DIR}/config.json.tmp ${COLAB_COMPUTE_DIR}/config.json
+`;
+  const validSession = assertValidColabSessionName(session);
+  try {
+    const res = await execFileAsync(colabBin, ['ssh', '--force', '-s', validSession, '--', 'bash'], {
+      timeoutMs: 15_000,
+      input: script,
+    });
+    return res.code === 0;
+  } catch {
+    return false;
+  }
+}
+
+export async function deployColabVmGuardianViaSsh(
+  colabBin: string,
+  session: string,
+  config: {
+    computeIdleTimeoutMinutes: number;
+    aiIdleTimeoutMinutes: number;
+    touchComputeActivity?: boolean;
+    touchAiActivity?: boolean;
+  }
+): Promise<boolean> {
+  const guardSource = buildVmGuardianScript();
+  const cfgPayload = JSON.stringify(
+    {
+      compute_idle_minutes: config.computeIdleTimeoutMinutes,
+      ai_idle_minutes: config.aiIdleTimeoutMinutes,
+    },
+    null,
+    2
+  );
+
+  const touchLines: string[] = [];
+  if (config.touchComputeActivity) {
+    touchLines.push(`date +%s > ${COLAB_COMPUTE_DIR}/last_activity`);
+  } else {
+    touchLines.push(
+      `[ -f ${COLAB_COMPUTE_DIR}/last_activity ] || date +%s > ${COLAB_COMPUTE_DIR}/last_activity`
+    );
+  }
+  if (config.touchAiActivity) {
+    touchLines.push(`date +%s > ${COLAB_COMPUTE_DIR}/last_ai_activity`);
+  }
+
+  const deployScript = `set -e
+mkdir -p ${COLAB_COMPUTE_JOBS_DIR}
+cat <<'__SOVRA_CFG__' > ${COLAB_COMPUTE_DIR}/config.json.tmp
+${cfgPayload}
+__SOVRA_CFG__
+mv ${COLAB_COMPUTE_DIR}/config.json.tmp ${COLAB_COMPUTE_DIR}/config.json
+cat <<'__SOVRA_GUARD_PY__' > ${COLAB_GUARD_SCRIPT_PATH}
+${guardSource}
+__SOVRA_GUARD_PY__
+chmod +x ${COLAB_GUARD_SCRIPT_PATH}
+${touchLines.join('\n')}
+if [ -f ${COLAB_COMPUTE_DIR}/guard.pid ]; then
+  OLD_PID=$(cat ${COLAB_COMPUTE_DIR}/guard.pid 2>/dev/null || true)
+  if [ -n "$OLD_PID" ] && kill -0 "$OLD_PID" 2>/dev/null; then
+    kill "$OLD_PID" 2>/dev/null || true
+    sleep 0.3
+  fi
+fi
+pkill -f "${COLAB_GUARD_SCRIPT_PATH}" 2>/dev/null || true
+nohup python3 ${COLAB_GUARD_SCRIPT_PATH} >> ${COLAB_COMPUTE_DIR}/guard.log 2>&1 < /dev/null &
+echo "GUARD_OK"
+`;
+
+  const validSession = assertValidColabSessionName(session);
+  try {
+    const res = await execFileAsync(colabBin, ['ssh', '--force', '-s', validSession, '--', 'bash'], {
+      timeoutMs: 25_000,
+      input: deployScript,
+    });
+    return res.code === 0 && res.stdout.includes('GUARD_OK');
+  } catch {
+    return false;
+  }
+}

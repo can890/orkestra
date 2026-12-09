@@ -571,6 +571,7 @@
 
   .sv-colab-actions {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     gap: 6px;
     flex: none;
@@ -603,8 +604,9 @@
 
   .sv-colab-bar-left {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
-    gap: 8px;
+    gap: 6px;
     min-width: 0;
   }
 
@@ -619,6 +621,11 @@
   .sv-colab-dot.is-running {
     background: #34d399;
     box-shadow: 0 0 8px rgba(52, 211, 153, 0.65);
+  }
+
+  .sv-colab-dot.is-compute {
+    background: #38bdf8;
+    box-shadow: 0 0 8px rgba(56, 189, 248, 0.65);
   }
 
   .sv-colab-dot.is-busy {
@@ -646,6 +653,13 @@
     border-radius: 6px;
   }
 
+  .sv-colab-meta.is-jobs {
+    border: 1px solid rgba(56, 189, 248, 0.3);
+    background: rgba(14, 165, 233, 0.16);
+    color: #bae6fd;
+    font-weight: 600;
+  }
+
   .sv-colab-btn {
     flex: none;
     border-radius: 8px;
@@ -656,6 +670,24 @@
     border: 1px solid rgba(255, 255, 255, 0.16);
     background: rgba(255, 255, 255, 0.08);
     color: #f3f4f6;
+  }
+
+  .sv-colab-btn.is-active {
+    border-color: rgba(52, 211, 153, 0.35);
+    background: rgba(16, 185, 129, 0.16);
+    color: #a7f3d0;
+  }
+
+  .sv-colab-btn.is-compute {
+    border-color: rgba(56, 189, 248, 0.35);
+    background: rgba(14, 165, 233, 0.14);
+    color: #bae6fd;
+  }
+
+  .sv-colab-btn.is-warn {
+    border-color: rgba(251, 191, 36, 0.35);
+    background: rgba(245, 158, 11, 0.14);
+    color: #fde68a;
   }
 
   .sv-colab-btn.is-danger {

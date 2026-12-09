@@ -34,8 +34,11 @@ import {
   ensureColabQwenReady,
   fetchLiveColabSlotUsage,
   getColabQwenStatus,
+  isStopAiEngineIntent,
   isStopMachineIntent,
+  recordColabAiActivity,
   resolveColabBinary,
+  stopColabAiEngine,
   stopColabQwenRuntime,
   variantFromModelId,
   type ColabQwenVariant,
@@ -94,9 +97,7 @@ export function normalizeQwenColabUsageUpdate<
   };
 }
 
-export function buildQwenColabEnv(
-  env: Record<string, string> | undefined
-): Record<string, string> {
+export function buildQwenColabEnv(env: Record<string, string> | undefined): Record<string, string> {
   return {
     CLAUDE_CONFIG_DIR: join(env?.HOME || homedir(), '.orkestra', 'qwen-colab-claude'),
     ANTHROPIC_BASE_URL: COLAB_QWEN_BASE_URL,
@@ -271,11 +272,13 @@ export const provider = registerPluginBehavior(plugin, {
         if (!activeClient) return;
         const slot = await fetchLiveColabSlotUsage();
         if (!slot) return;
+        if (slot.isProcessing) {
+          recordColabAiActivity();
+        }
         liveContextWindowSize = slot.contextSize;
         const prev = lastEmittedUsage.get(sessionId);
         // Aktif çalışma yoksa ve sunucu 0 bildiriyorsa önceki oturumun bilinen kullanımını sıfırlama.
-        const nextUsed =
-          slot.contextUsed > 0 ? slot.contextUsed : (prev?.used ?? 0);
+        const nextUsed = slot.contextUsed > 0 ? slot.contextUsed : (prev?.used ?? 0);
         if (prev && prev.used === nextUsed && prev.size === slot.contextSize) return;
         lastEmittedUsage.set(sessionId, { used: nextUsed, size: slot.contextSize });
         try {
@@ -321,6 +324,21 @@ export const provider = registerPluginBehavior(plugin, {
         newSession: async (p) => map(await agent.newSession(p)),
         prompt: async (p) => {
           const text = extractPromptText(p.prompt);
+          if (isStopAiEngineIntent(text)) {
+            await sendTextUpdate(
+              p.sessionId,
+              'agent_thought_chunk',
+              'Colab yapay zekâ motoru durduruluyor (makine açık kalıyor)...\n'
+            );
+            const paused = await stopColabAiEngine();
+            const gpuLabel = paused.hardware?.gpuShort ? ` (${paused.hardware.gpuShort})` : '';
+            await sendTextUpdate(
+              p.sessionId,
+              'agent_message_chunk',
+              `Yalnızca Colab üzerindeki yapay zekâ motoru durduruldu ve ekran kartı belleği boşaltıldı. Colab makinesi${gpuLabel} işlem gücü görevleri için açık kalmaya devam ediyor.`
+            );
+            return { stopReason: 'end_turn' };
+          }
           if (isStopMachineIntent(text)) {
             await sendTextUpdate(
               p.sessionId,
@@ -340,8 +358,7 @@ export const provider = registerPluginBehavior(plugin, {
             return { stopReason: 'end_turn' };
           }
 
-          const preferredVariant =
-            sessionVariants.get(p.sessionId) ?? getColabQwenStatus().variant;
+          const preferredVariant = sessionVariants.get(p.sessionId) ?? getColabQwenStatus().variant;
           let lastLabel = '';
           await ensureColabQwenReady({
             variant: preferredVariant,
@@ -351,6 +368,7 @@ export const provider = registerPluginBehavior(plugin, {
               void sendTextUpdate(p.sessionId, 'agent_thought_chunk', `${status.stageLabel}\n`);
             },
           });
+          recordColabAiActivity();
 
           if (lastLabel) {
             await sendTextUpdate(
@@ -369,6 +387,7 @@ export const provider = registerPluginBehavior(plugin, {
             return await agent.prompt(p);
           } finally {
             clearInterval(usagePoll);
+            recordColabAiActivity();
             void syncLiveSlotUsage(p.sessionId);
           }
         },

@@ -1,0 +1,768 @@
+/**
+ * ColabComputeAgentTools — Global Colab compute offload MCP server (`orkestra-colab`).
+ *
+ * Exposes 9 compute & runtime control tools to every local and remote (SSH) ACP/PTY
+ * conversation through `AgentToolsBridgeHost`, so any AI provider (Claude, Codex,
+ * Gemini, Antigravity, Kimi, Qwen 4, etc.) can offload GPU/CPU workloads to the
+ * user's active Google Colab VM, transfer files, pause/resume the Qwen 4 AI server
+ * independently to free VRAM, and configure idle auto-shutdown protection.
+ */
+
+import { randomBytes } from 'node:crypto';
+import {
+  downloadFromColab,
+  ensureColabQwenReady,
+  execOnColab,
+  getColabJobStatus,
+  getColabQwenStatus,
+  refreshColabQwenStatus,
+  startColabAiEngine,
+  startColabComputeVm,
+  startColabJob,
+  stopColabAiEngine,
+  stopColabJob,
+  stopColabQwenRuntime,
+  updateColabComputeConfig,
+  uploadToColab,
+  type ColabComputeConfig,
+  type ColabGpuTier,
+  type ColabQwenStatus,
+  type ColabQwenVariant,
+} from '@orkestra/plugins/agents';
+import type { Logger } from '@orkestra/shared/logger';
+import type {
+  AgentToolCallResult,
+  AgentToolsMcpServer,
+  ConversationMcpServerProvider,
+  ConversationToolContext,
+} from '@core/services/agent-tools/api/agent-tools';
+import { AGENT_TOOLS_BRIDGE_ENV } from '@core/services/agent-tools/node/agent-tools-bridge';
+import type { AgentToolsBridgeHost } from '@core/services/agent-tools/node/agent-tools-host';
+
+export const COLAB_MCP_SERVER_NAME = 'orkestra-colab';
+export const COLAB_TOOLS_SERVER_ID = 'colab-compute';
+
+const VALID_VARIANTS: ReadonlySet<ColabQwenVariant> = new Set(['original', 'uncensored']);
+const VALID_GPU_TIERS: ReadonlySet<ColabGpuTier> = new Set([
+  'G4',
+  'H100',
+  'A100',
+  'L4',
+  'T4',
+  'CPU',
+]);
+
+const COLAB_COMPUTE_INSTRUCTIONS = [
+  'Google Colab remote GPU/CPU compute offload and lifecycle tools (`orkestra-colab`).',
+  '- Whenever a Google Colab VM is active (`activeSession: true`, whether in `running` or `compute_only` phase), compute-intensive jobs (PyTorch/CUDA/ML training or inference, Whisper transcription, ffmpeg/video/audio rendering, heavy Python data crunching, large builds, or benchmarks) MUST be offloaded to Colab via `colab_exec`, `colab_job_start`, `colab_upload`, and `colab_download` instead of running locally.',
+  '- Use `colab_status` to check VM phase, GPU/VRAM telemetry, credit balance, active jobs, and idle countdown timers.',
+  '- Use `colab_exec` for bounded synchronous shell or Python commands, and `colab_job_start` / `colab_job_status` / `colab_job_stop` for long-running background jobs.',
+  '- Use `colab_upload` and `colab_download` to transfer datasets, scripts, checkpoints, or rendered outputs between the host and Colab.',
+  '- Use `colab_ai_control(action="stop")` to pause the Qwen 4 AI model (`llama-server`) independently and free full GPU VRAM for pure compute jobs without shutting down the VM; resume anytime with `colab_ai_control(action="start")` or switch editions with `action="switch"`.',
+  '- Idle auto-shutdown protects Colab compute credits (default: 30 minutes idle for pure compute VM, 60 minutes idle for the AI engine). Adjust thresholds or toggle auto-offload via `colab_machine_control(action="configure")`, or start/stop the VM via `colab_machine_control`.',
+].join('\n');
+
+const COLAB_COMPUTE_TOOLS = [
+  {
+    name: 'colab_status',
+    description:
+      'Inspect the current Google Colab VM state, Qwen 4 AI engine status, GPU/VRAM/CPU/RAM hardware telemetry, credit balance, active compute jobs, auto-offload setting, and idle shutdown countdowns.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        refresh: {
+          type: 'boolean',
+          description:
+            'Set true to force a live refresh from the Google Colab CLI and remote VM telemetry (default: false).',
+        },
+      },
+      additionalProperties: false,
+    },
+    annotations: { title: 'Colab status & telemetry', readOnlyHint: true, openWorldHint: false },
+  },
+  {
+    name: 'colab_exec',
+    description:
+      'Run a synchronous shell command or Python script on the active Google Colab VM and return stdout, stderr, and exit code. Provide either "command" or "script".',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        command: {
+          type: 'string',
+          description: 'Shell command or one-liner to execute on the Colab VM.',
+        },
+        script: {
+          type: 'string',
+          description: 'Multi-line shell or Python script body to execute on the Colab VM.',
+        },
+        mode: {
+          type: 'string',
+          enum: ['shell', 'python'],
+          description: 'Execution interpreter: "shell" (default) or "python".',
+        },
+        cwd: {
+          type: 'string',
+          description: 'Optional working directory on the Colab VM (e.g. "/content").',
+        },
+        env: {
+          type: 'object',
+          additionalProperties: { type: 'string' },
+          description: 'Optional string environment variables to inject into the remote command.',
+        },
+        timeout_seconds: {
+          type: 'number',
+          description: 'Optional timeout in seconds before aborting the command.',
+        },
+      },
+      additionalProperties: false,
+    },
+    annotations: { title: 'Execute on Colab VM', readOnlyHint: false, openWorldHint: true },
+  },
+  {
+    name: 'colab_job_start',
+    description:
+      'Launch a long-running background shell or Python compute job on the active Google Colab VM and return its job ID immediately. Keeps the VM idle watchdog alive while running.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        command: {
+          type: 'string',
+          description: 'Shell command to launch as a background job on Colab.',
+        },
+        script: {
+          type: 'string',
+          description: 'Multi-line shell or Python script to run in the background on Colab.',
+        },
+        mode: {
+          type: 'string',
+          enum: ['shell', 'python'],
+          description: 'Execution interpreter: "shell" (default) or "python".',
+        },
+        cwd: {
+          type: 'string',
+          description: 'Optional working directory on the Colab VM.',
+        },
+        env: {
+          type: 'object',
+          additionalProperties: { type: 'string' },
+          description: 'Optional string environment variables for the job.',
+        },
+        label: {
+          type: 'string',
+          description: 'Short human-readable label for tracking the job (e.g. "whisper-render").',
+        },
+      },
+      additionalProperties: false,
+    },
+    annotations: { title: 'Start Colab background job', readOnlyHint: false, openWorldHint: true },
+  },
+  {
+    name: 'colab_job_status',
+    description:
+      'Check status, exit code, and recent log tail of one Colab background job (by job_id) or list all tracked jobs when job_id is omitted.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        job_id: {
+          type: 'string',
+          description: 'Optional Colab job ID. Omit to list all tracked jobs.',
+        },
+        tail_lines: {
+          type: 'number',
+          description: 'Optional number of recent log lines to return.',
+        },
+      },
+      additionalProperties: false,
+    },
+    annotations: { title: 'Colab job status', readOnlyHint: true, openWorldHint: false },
+  },
+  {
+    name: 'colab_job_stop',
+    description: 'Terminate a running background job on the Google Colab VM by job_id.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        job_id: {
+          type: 'string',
+          description: 'Colab background job ID to terminate.',
+        },
+      },
+      required: ['job_id'],
+      additionalProperties: false,
+    },
+    annotations: { title: 'Stop Colab background job', readOnlyHint: false, openWorldHint: false },
+  },
+  {
+    name: 'colab_upload',
+    description:
+      'Upload a local file or directory from the host machine to the active Google Colab VM.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        local_path: {
+          type: 'string',
+          description: 'Absolute path to the local file or directory to upload.',
+        },
+        remote_path: {
+          type: 'string',
+          description: 'Optional destination path on the Colab VM (defaults to /content/...).',
+        },
+        timeout_seconds: {
+          type: 'number',
+          description: 'Optional transfer timeout in seconds.',
+        },
+      },
+      required: ['local_path'],
+      additionalProperties: false,
+    },
+    annotations: { title: 'Upload file to Colab', readOnlyHint: false, openWorldHint: false },
+  },
+  {
+    name: 'colab_download',
+    description:
+      'Download a file or directory from the active Google Colab VM back to the host machine.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        remote_path: {
+          type: 'string',
+          description: 'Source path on the Colab VM to download.',
+        },
+        local_path: {
+          type: 'string',
+          description: 'Destination path on the host machine.',
+        },
+        timeout_seconds: {
+          type: 'number',
+          description: 'Optional transfer timeout in seconds.',
+        },
+      },
+      required: ['remote_path', 'local_path'],
+      additionalProperties: false,
+    },
+    annotations: { title: 'Download file from Colab', readOnlyHint: false, openWorldHint: false },
+  },
+  {
+    name: 'colab_ai_control',
+    description:
+      'Control the Qwen 4 AI engine (`llama-server`) independently from the Colab VM: stop it to free full GPU VRAM for pure compute jobs, start it again, or switch between "original" and "uncensored" variants.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: {
+          type: 'string',
+          enum: ['stop', 'start', 'switch'],
+          description:
+            '"stop" pauses llama-server while keeping the VM alive; "start" brings Qwen 4 back up; "switch" restarts with the other or requested variant.',
+        },
+        variant: {
+          type: 'string',
+          enum: ['original', 'uncensored'],
+          description: 'Optional Qwen 4 model edition for "start" or "switch".',
+        },
+      },
+      required: ['action'],
+      additionalProperties: false,
+    },
+    annotations: { title: 'Control Colab AI engine', readOnlyHint: false, openWorldHint: false },
+  },
+  {
+    name: 'colab_machine_control',
+    description:
+      'Start or shut down the Google Colab VM, or configure auto-offload and idle auto-shutdown credit protection timeouts.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: {
+          type: 'string',
+          enum: ['start', 'stop', 'configure'],
+          description:
+            '"start" boots the Colab VM (pure compute by default, or with Qwen 4 AI when with_ai=true); "stop" terminates the VM to stop billing; "configure" updates auto-offload and idle timeout settings.',
+        },
+        with_ai: {
+          type: 'boolean',
+          description:
+            'For action="start": set true to also load the Qwen 4 AI engine; false (default unless variant is provided) boots pure compute GPU/CPU mode.',
+        },
+        variant: {
+          type: 'string',
+          enum: ['original', 'uncensored'],
+          description: 'Optional Qwen 4 variant when starting with AI.',
+        },
+        gpu: {
+          type: 'string',
+          enum: ['G4', 'H100', 'A100', 'L4', 'T4', 'CPU'],
+          description: 'Optional Colab accelerator tier when starting the VM.',
+        },
+        auto_offload: {
+          type: 'boolean',
+          description: 'For action="configure": enable or disable automatic compute offloading.',
+        },
+        compute_idle_minutes: {
+          type: 'number',
+          description:
+            'For action="configure": idle shutdown timeout in minutes (5–240) for pure compute VM.',
+        },
+        ai_idle_minutes: {
+          type: 'number',
+          description:
+            'For action="configure": idle stop timeout in minutes (5–120) for the Qwen 4 AI engine.',
+        },
+      },
+      required: ['action'],
+      additionalProperties: false,
+    },
+    annotations: {
+      title: 'Control Colab VM & config',
+      readOnlyHint: false,
+      openWorldHint: false,
+    },
+  },
+] as const;
+
+export type ColabComputeActions = {
+  getColabQwenStatus: () => ColabQwenStatus | Promise<ColabQwenStatus>;
+  refreshColabQwenStatus: () => Promise<ColabQwenStatus>;
+  ensureColabQwenReady: (opts?: {
+    variant?: ColabQwenVariant;
+    gpu?: ColabGpuTier;
+  }) => Promise<ColabQwenStatus>;
+  stopColabQwenRuntime: () => Promise<ColabQwenStatus>;
+  stopColabAiEngine: () => Promise<ColabQwenStatus>;
+  startColabAiEngine: (opts?: { variant?: ColabQwenVariant }) => Promise<ColabQwenStatus>;
+  startColabComputeVm: (opts?: { gpu?: ColabGpuTier }) => Promise<ColabQwenStatus>;
+  updateColabComputeConfig: (
+    patch: Partial<ColabComputeConfig>
+  ) => ColabQwenStatus | Promise<ColabQwenStatus>;
+  execOnColab: (opts: {
+    command?: string;
+    script?: string;
+    mode?: 'shell' | 'python';
+    cwd?: string;
+    env?: Record<string, string>;
+    timeoutSec?: number;
+  }) => Promise<unknown>;
+  startColabJob: (opts: {
+    command?: string;
+    script?: string;
+    mode?: 'shell' | 'python';
+    cwd?: string;
+    env?: Record<string, string>;
+    label?: string;
+  }) => Promise<unknown>;
+  getColabJobStatus: (opts?: { jobId?: string; tailLines?: number }) => Promise<unknown>;
+  stopColabJob: (jobId: string) => Promise<unknown>;
+  uploadToColab: (opts: {
+    localPath: string;
+    remotePath?: string;
+    timeoutSec?: number;
+  }) => Promise<unknown>;
+  downloadFromColab: (opts: {
+    remotePath: string;
+    localPath: string;
+    timeoutSec?: number;
+  }) => Promise<unknown>;
+};
+
+const DEFAULT_COLAB_ACTIONS: ColabComputeActions = {
+  getColabQwenStatus,
+  refreshColabQwenStatus,
+  ensureColabQwenReady,
+  stopColabQwenRuntime,
+  stopColabAiEngine,
+  startColabAiEngine,
+  startColabComputeVm,
+  updateColabComputeConfig,
+  execOnColab,
+  startColabJob,
+  getColabJobStatus,
+  stopColabJob,
+  uploadToColab,
+  downloadFromColab,
+};
+
+export type ColabComputeAgentToolsDeps = {
+  tools: AgentToolsBridgeHost;
+  logger: Logger;
+  actions?: Partial<ColabComputeActions>;
+};
+
+export class ColabComputeAgentTools implements ConversationMcpServerProvider {
+  private readonly tokens = new Map<string, string>();
+  private readonly convByToken = new Map<string, string>();
+  private readonly actions: ColabComputeActions;
+  private readonly unregister: () => void;
+
+  constructor(private readonly deps: ColabComputeAgentToolsDeps) {
+    this.actions = { ...DEFAULT_COLAB_ACTIONS, ...deps.actions };
+    this.unregister = deps.tools.register({
+      id: COLAB_TOOLS_SERVER_ID,
+      authenticate: (token) => this.convByToken.get(token) ?? null,
+      handle: (conversationId, method, params) => this.handle(conversationId, method, params),
+    });
+  }
+
+  async conversationMcpServers(context: ConversationToolContext): Promise<AgentToolsMcpServer[]> {
+    const server = await this.deps.tools.bridgeServer({
+      name: COLAB_MCP_SERVER_NAME,
+      host: context.host,
+      token: this.tokenFor(context.conversationId),
+      env: AGENT_TOOLS_BRIDGE_ENV,
+      serverId: COLAB_TOOLS_SERVER_ID,
+    });
+    return server ? [server] : [];
+  }
+
+  dispose(): void {
+    this.unregister();
+    this.tokens.clear();
+    this.convByToken.clear();
+  }
+
+  private tokenFor(conversationId: string): string {
+    let token = this.tokens.get(conversationId);
+    if (!token) {
+      token = randomBytes(32).toString('hex');
+      this.tokens.set(conversationId, token);
+    }
+    this.convByToken.set(token, conversationId);
+    return token;
+  }
+
+  private async handle(
+    conversationId: string,
+    method: string,
+    params: Record<string, unknown>
+  ): Promise<unknown> {
+    if (method === 'describe') {
+      return {
+        name: COLAB_MCP_SERVER_NAME,
+        instructions: COLAB_COMPUTE_INSTRUCTIONS,
+        tools: COLAB_COMPUTE_TOOLS,
+      };
+    }
+    if (method !== 'call') throw new Error(`Unknown method: ${method}`);
+
+    const name = typeof params.name === 'string' ? params.name : '';
+    const args =
+      typeof params.arguments === 'object' && params.arguments !== null
+        ? (params.arguments as Record<string, unknown>)
+        : {};
+
+    this.deps.logger.debug('Orkestra Colab aracı çağrıldı', { conversationId, tool: name });
+
+    try {
+      switch (name) {
+        case 'colab_status':
+          return await this.runStatus(args);
+        case 'colab_exec':
+          return await this.runExec(args);
+        case 'colab_job_start':
+          return await this.runJobStart(args);
+        case 'colab_job_status':
+          return await this.runJobStatus(args);
+        case 'colab_job_stop':
+          return await this.runJobStop(args);
+        case 'colab_upload':
+          return await this.runUpload(args);
+        case 'colab_download':
+          return await this.runDownload(args);
+        case 'colab_ai_control':
+          return await this.runAiControl(args);
+        case 'colab_machine_control':
+          return await this.runMachineControl(args);
+        default:
+          return failure(`Unknown tool: ${name}`);
+      }
+    } catch (error) {
+      return failure(error instanceof Error ? error.message : String(error));
+    }
+  }
+
+  private async runStatus(args: Record<string, unknown>): Promise<AgentToolCallResult> {
+    const refresh = args.refresh === true;
+    const status = refresh
+      ? await this.actions.refreshColabQwenStatus()
+      : await this.actions.getColabQwenStatus();
+    return jsonText(status);
+  }
+
+  private async runExec(args: Record<string, unknown>): Promise<AgentToolCallResult> {
+    const command = readOptionalNonEmptyString(args.command);
+    const script = readOptionalRawNonEmptyString(args.script);
+    if (!command && !script) {
+      return failure('Either "command" or "script" must be a non-empty string.');
+    }
+    const modeResult = readOptionalMode(args.mode);
+    if (modeResult.error) return failure(modeResult.error);
+    const envResult = readOptionalEnv(args.env);
+    if (envResult.error) return failure(envResult.error);
+    const timeoutResult = readOptionalPositiveNumber(args.timeout_seconds, 'timeout_seconds');
+    if (timeoutResult.error) return failure(timeoutResult.error);
+
+    const cwd = readOptionalNonEmptyString(args.cwd);
+    const result = await this.actions.execOnColab({
+      ...(command !== undefined ? { command } : {}),
+      ...(script !== undefined ? { script } : {}),
+      ...(modeResult.value !== undefined ? { mode: modeResult.value } : {}),
+      ...(cwd !== undefined ? { cwd } : {}),
+      ...(envResult.value !== undefined ? { env: envResult.value } : {}),
+      ...(timeoutResult.value !== undefined ? { timeoutSec: timeoutResult.value } : {}),
+    });
+    return jsonText(result);
+  }
+
+  private async runJobStart(args: Record<string, unknown>): Promise<AgentToolCallResult> {
+    const command = readOptionalNonEmptyString(args.command);
+    const script = readOptionalRawNonEmptyString(args.script);
+    if (!command && !script) {
+      return failure('Either "command" or "script" must be a non-empty string.');
+    }
+    const modeResult = readOptionalMode(args.mode);
+    if (modeResult.error) return failure(modeResult.error);
+    const envResult = readOptionalEnv(args.env);
+    if (envResult.error) return failure(envResult.error);
+
+    const cwd = readOptionalNonEmptyString(args.cwd);
+    const label = readOptionalNonEmptyString(args.label);
+    const result = await this.actions.startColabJob({
+      ...(command !== undefined ? { command } : {}),
+      ...(script !== undefined ? { script } : {}),
+      ...(modeResult.value !== undefined ? { mode: modeResult.value } : {}),
+      ...(cwd !== undefined ? { cwd } : {}),
+      ...(envResult.value !== undefined ? { env: envResult.value } : {}),
+      ...(label !== undefined ? { label } : {}),
+    });
+    return jsonText(result);
+  }
+
+  private async runJobStatus(args: Record<string, unknown>): Promise<AgentToolCallResult> {
+    const jobId = readOptionalNonEmptyString(args.job_id);
+    const tailResult = readOptionalPositiveInt(args.tail_lines, 'tail_lines');
+    if (tailResult.error) return failure(tailResult.error);
+    const result = await this.actions.getColabJobStatus({
+      ...(jobId !== undefined ? { jobId } : {}),
+      ...(tailResult.value !== undefined ? { tailLines: tailResult.value } : {}),
+    });
+    return jsonText(result);
+  }
+
+  private async runJobStop(args: Record<string, unknown>): Promise<AgentToolCallResult> {
+    const jobId = readOptionalNonEmptyString(args.job_id);
+    if (!jobId) {
+      return failure('Parameter "job_id" must be a non-empty string.');
+    }
+    const result = await this.actions.stopColabJob(jobId);
+    return jsonText(result);
+  }
+
+  private async runUpload(args: Record<string, unknown>): Promise<AgentToolCallResult> {
+    const localPath = readOptionalNonEmptyString(args.local_path);
+    if (!localPath) {
+      return failure('Parameter "local_path" must be a non-empty path.');
+    }
+    const remotePath = readOptionalNonEmptyString(args.remote_path);
+    const timeoutResult = readOptionalPositiveNumber(args.timeout_seconds, 'timeout_seconds');
+    if (timeoutResult.error) return failure(timeoutResult.error);
+
+    const result = await this.actions.uploadToColab({
+      localPath,
+      ...(remotePath !== undefined ? { remotePath } : {}),
+      ...(timeoutResult.value !== undefined ? { timeoutSec: timeoutResult.value } : {}),
+    });
+    return jsonText(result);
+  }
+
+  private async runDownload(args: Record<string, unknown>): Promise<AgentToolCallResult> {
+    const remotePath = readOptionalNonEmptyString(args.remote_path);
+    if (!remotePath) {
+      return failure('Parameter "remote_path" must be a non-empty path.');
+    }
+    const localPath = readOptionalNonEmptyString(args.local_path);
+    if (!localPath) {
+      return failure('Parameter "local_path" must be a non-empty path.');
+    }
+    const timeoutResult = readOptionalPositiveNumber(args.timeout_seconds, 'timeout_seconds');
+    if (timeoutResult.error) return failure(timeoutResult.error);
+
+    const result = await this.actions.downloadFromColab({
+      remotePath,
+      localPath,
+      ...(timeoutResult.value !== undefined ? { timeoutSec: timeoutResult.value } : {}),
+    });
+    return jsonText(result);
+  }
+
+  private async runAiControl(args: Record<string, unknown>): Promise<AgentToolCallResult> {
+    const action = args.action;
+    if (action !== 'stop' && action !== 'start' && action !== 'switch') {
+      return failure('Parameter "action" must be one of "stop", "start", or "switch".');
+    }
+    const variantResult = readOptionalVariant(args.variant);
+    if (variantResult.error) return failure(variantResult.error);
+
+    if (action === 'stop') {
+      const status = await this.actions.stopColabAiEngine();
+      return jsonText(status);
+    }
+
+    if (action === 'start') {
+      const status = await this.actions.startColabAiEngine(
+        variantResult.value !== undefined ? { variant: variantResult.value } : undefined
+      );
+      return jsonText(status);
+    }
+
+    let targetVariant = variantResult.value;
+    if (!targetVariant) {
+      const current = await this.actions.getColabQwenStatus();
+      targetVariant = current.variant === 'uncensored' ? 'original' : 'uncensored';
+    }
+    const status = await this.actions.startColabAiEngine({ variant: targetVariant });
+    return jsonText(status);
+  }
+
+  private async runMachineControl(args: Record<string, unknown>): Promise<AgentToolCallResult> {
+    const action = args.action;
+    if (action !== 'start' && action !== 'stop' && action !== 'configure') {
+      return failure('Parameter "action" must be one of "start", "stop", or "configure".');
+    }
+
+    if (action === 'stop') {
+      const status = await this.actions.stopColabQwenRuntime();
+      return jsonText(status);
+    }
+
+    if (action === 'start') {
+      const variantResult = readOptionalVariant(args.variant);
+      if (variantResult.error) return failure(variantResult.error);
+      const gpuResult = readOptionalGpu(args.gpu);
+      if (gpuResult.error) return failure(gpuResult.error);
+      if (args.with_ai !== undefined && typeof args.with_ai !== 'boolean') {
+        return failure('Parameter "with_ai" must be a boolean.');
+      }
+      const withAi =
+        typeof args.with_ai === 'boolean' ? args.with_ai : variantResult.value !== undefined;
+      if (withAi) {
+        const status = await this.actions.ensureColabQwenReady({
+          ...(variantResult.value !== undefined ? { variant: variantResult.value } : {}),
+          ...(gpuResult.value !== undefined ? { gpu: gpuResult.value } : {}),
+        });
+        return jsonText(status);
+      }
+      const status = await this.actions.startColabComputeVm(
+        gpuResult.value !== undefined ? { gpu: gpuResult.value } : undefined
+      );
+      return jsonText(status);
+    }
+
+    const patch: Partial<ColabComputeConfig> = {};
+    if (args.auto_offload !== undefined) {
+      if (typeof args.auto_offload !== 'boolean') {
+        return failure('Parameter "auto_offload" must be a boolean.');
+      }
+      patch.autoOffloadEnabled = args.auto_offload;
+    }
+    if (args.compute_idle_minutes !== undefined) {
+      const minutes = args.compute_idle_minutes;
+      if (typeof minutes !== 'number' || !Number.isInteger(minutes) || minutes < 5 || minutes > 240) {
+        return failure('Parameter "compute_idle_minutes" must be an integer between 5 and 240.');
+      }
+      patch.computeIdleTimeoutMinutes = minutes;
+    }
+    if (args.ai_idle_minutes !== undefined) {
+      const minutes = args.ai_idle_minutes;
+      if (typeof minutes !== 'number' || !Number.isInteger(minutes) || minutes < 5 || minutes > 120) {
+        return failure('Parameter "ai_idle_minutes" must be an integer between 5 and 120.');
+      }
+      patch.aiIdleTimeoutMinutes = minutes;
+    }
+    if (Object.keys(patch).length === 0) {
+      return failure(
+        'Provide at least one configuration field: "auto_offload", "compute_idle_minutes", or "ai_idle_minutes".'
+      );
+    }
+    const status = await this.actions.updateColabComputeConfig(patch);
+    return jsonText(status);
+  }
+}
+
+function readOptionalNonEmptyString(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+function readOptionalRawNonEmptyString(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  return value.trim().length > 0 ? value : undefined;
+}
+
+function readOptionalMode(value: unknown): { value?: 'shell' | 'python'; error?: string } {
+  if (value === undefined) return {};
+  if (value === 'shell' || value === 'python') return { value };
+  return { error: 'Parameter "mode" must be "shell" or "python".' };
+}
+
+function readOptionalVariant(value: unknown): { value?: ColabQwenVariant; error?: string } {
+  if (value === undefined) return {};
+  if (typeof value === 'string' && VALID_VARIANTS.has(value as ColabQwenVariant)) {
+    return { value: value as ColabQwenVariant };
+  }
+  return { error: 'Parameter "variant" must be "original" or "uncensored".' };
+}
+
+function readOptionalGpu(value: unknown): { value?: ColabGpuTier; error?: string } {
+  if (value === undefined) return {};
+  if (typeof value === 'string' && VALID_GPU_TIERS.has(value as ColabGpuTier)) {
+    return { value: value as ColabGpuTier };
+  }
+  return { error: 'Parameter "gpu" must be one of G4, H100, A100, L4, T4, or CPU.' };
+}
+
+function readOptionalPositiveNumber(
+  value: unknown,
+  field: string
+): { value?: number; error?: string } {
+  if (value === undefined) return {};
+  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) {
+    return { error: `Parameter "${field}" must be a positive number.` };
+  }
+  return { value };
+}
+
+function readOptionalPositiveInt(
+  value: unknown,
+  field: string
+): { value?: number; error?: string } {
+  if (value === undefined) return {};
+  if (typeof value !== 'number' || !Number.isInteger(value) || value <= 0) {
+    return { error: `Parameter "${field}" must be a positive integer.` };
+  }
+  return { value };
+}
+
+function readOptionalEnv(
+  value: unknown
+): { value?: Record<string, string>; error?: string } {
+  if (value === undefined) return {};
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    return { error: 'Parameter "env" must be an object of string key-value pairs.' };
+  }
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+    if (typeof v !== 'string') {
+      return { error: `Environment variable "${k}" must have a string value.` };
+    }
+    out[k] = v;
+  }
+  return { value: out };
+}
+
+function jsonText(value: unknown): AgentToolCallResult {
+  return { content: [{ type: 'text', text: JSON.stringify(value, null, 2) }] };
+}
+
+function failure(message: string): AgentToolCallResult {
+  return { content: [{ type: 'text', text: message }], isError: true };
+}

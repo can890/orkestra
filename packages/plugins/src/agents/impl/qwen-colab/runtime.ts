@@ -1,7 +1,39 @@
-import { spawn, execFile, type ChildProcess } from 'node:child_process';
-import { createReadStream, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { spawn, type ChildProcess } from 'node:child_process';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
+import {
+  buildColabProcessEnv,
+  buildColabSshArgs,
+  buildVmGuardianScript,
+  COLAB_COMPUTE_DIR,
+  DEFAULT_AI_IDLE_MINUTES,
+  DEFAULT_COMPUTE_IDLE_MINUTES,
+  deployColabVmGuardianViaSsh,
+  deriveGpuShort,
+  execFileAsync,
+  inspectColabHardwareViaSsh,
+  inspectRemoteComputeActivityViaSsh,
+  MAX_AI_IDLE_MINUTES,
+  MAX_COMPUTE_IDLE_MINUTES,
+  MIN_AI_IDLE_MINUTES,
+  MIN_COMPUTE_IDLE_MINUTES,
+  pushColabVmGuardianConfigViaSsh,
+  streamLocalFileOverSsh,
+  type ColabComputeConfig,
+  type ColabGpuTier,
+  type ColabHardwareInfo,
+  type RemoteComputeActivity,
+} from './ssh';
+
+export {
+  buildVmGuardianScript,
+  DEFAULT_AI_IDLE_MINUTES,
+  DEFAULT_COMPUTE_IDLE_MINUTES,
+  type ColabComputeConfig,
+  type ColabGpuTier,
+  type ColabHardwareInfo,
+};
 
 export const COLAB_QWEN_SESSION = 'qwen4';
 export const COLAB_QWEN_PORT = 8099;
@@ -42,6 +74,8 @@ export function variantDisplayLabel(variant: ColabQwenVariant): string {
   return variant === 'uncensored' ? 'Sansürsüz (Heretic v2)' : 'Orijinal (Kodlama)';
 }
 
+export type ColabAiStatus = 'stopped' | 'starting' | 'running' | 'stopping' | 'error';
+
 export type ColabQwenPhase =
   | 'stopped'
   | 'starting_vm'
@@ -50,6 +84,7 @@ export type ColabQwenPhase =
   | 'starting_server'
   | 'opening_tunnel'
   | 'running'
+  | 'compute_only'
   | 'stopping'
   | 'error';
 
@@ -64,37 +99,370 @@ export interface ColabQwenStatus {
   serverHealthy: boolean;
   error: string | null;
   updatedAt: number;
+  aiStatus: ColabAiStatus;
+  autoOffloadEnabled: boolean;
+  computeIdleTimeoutMinutes: number;
+  aiIdleTimeoutMinutes: number;
+  lastComputeActivityAt: number | null;
+  lastAiActivityAt: number | null;
+  computeIdleRemainingSec: number | null;
+  aiIdleRemainingSec: number | null;
+  activeComputeJobs: number;
+  hardware: ColabHardwareInfo | null;
+  vmGuardActive: boolean;
+  autoStopNotice: string | null;
+}
+
+export interface ColabIdlePolicyInput {
+  now: number;
+  activeSession: boolean;
+  aiRunning: boolean;
+  aiBusy: boolean;
+  activeComputeJobs: number;
+  lastComputeActivityAt: number | null;
+  lastAiActivityAt: number | null;
+  computeIdleTimeoutMinutes: number;
+  aiIdleTimeoutMinutes: number;
+}
+
+export type ColabIdleAction = 'none' | 'stop_ai' | 'stop_vm';
+
+export interface ColabIdleEvaluation {
+  action: ColabIdleAction;
+  reason: string | null;
+  computeIdleRemainingSec: number | null;
+  aiIdleRemainingSec: number | null;
+}
+
+export interface ColabWatchdogDeps {
+  refreshStatus: () => Promise<ColabQwenStatus>;
+  inspectRemoteActivity: (
+    colabBin: string,
+    session: string,
+    timeoutMs?: number
+  ) => Promise<RemoteComputeActivity | null>;
+  fetchSlotUsage: (timeoutMs?: number) => Promise<LiveColabSlotUsage | null>;
+  ensureGuardian: (options?: {
+    touchComputeActivity?: boolean;
+    touchAiActivity?: boolean;
+  }) => Promise<boolean>;
+  stopAiEngine: () => Promise<ColabQwenStatus>;
+  stopVm: () => Promise<ColabQwenStatus>;
+  now: () => number;
+}
+
+export interface ColabWatchdogOptions {
+  intervalMs?: number;
+  refreshEveryTicks?: number;
+  onAutoStop?: (event: { kind: 'stop_ai' | 'stop_vm'; reason: string }) => void;
+  deps?: Partial<ColabWatchdogDeps>;
+}
+
+export interface RefreshColabStatusDeps {
+  checkHealth: (timeoutMs?: number) => Promise<boolean>;
+  runUsage: (colabBin: string) => Promise<{ stdout: string; stderr: string; code: number }>;
+  inspectRemoteActivity: (
+    colabBin: string,
+    session: string,
+    timeoutMs?: number
+  ) => Promise<RemoteComputeActivity | null>;
+  now: () => number;
+}
+
+export interface RefreshColabStatusOptions {
+  skipRemoteActivityProbe?: boolean;
+  deps?: Partial<RefreshColabStatusDeps>;
+}
+
+export interface StopColabAiEngineDeps {
+  runCommand: (
+    file: string,
+    args: string[],
+    options?: { timeoutMs?: number; input?: string }
+  ) => Promise<{ stdout: string; stderr: string; code: number }>;
+  inspectHardware: (colabBin: string, session: string) => Promise<ColabHardwareInfo | null>;
+  deployGuardian: (
+    colabBin: string,
+    session: string,
+    config: {
+      computeIdleTimeoutMinutes: number;
+      aiIdleTimeoutMinutes: number;
+      touchComputeActivity?: boolean;
+      touchAiActivity?: boolean;
+    }
+  ) => Promise<boolean>;
+  inspectRemoteActivity: (
+    colabBin: string,
+    session: string,
+    timeoutMs?: number
+  ) => Promise<RemoteComputeActivity | null>;
+  now: () => number;
+}
+
+export interface StopColabAiEngineOptions {
+  deps?: Partial<StopColabAiEngineDeps>;
 }
 
 type StatusListener = (status: ColabQwenStatus) => void;
 
 interface PersistedStateFile {
   ownerPid: number;
-  status: ColabQwenStatus;
+  status: Partial<ColabQwenStatus>;
 }
 
-let currentStatus: ColabQwenStatus = {
-  phase: 'stopped',
-  variant: 'original',
-  stageLabel: 'Colab makinesi kapalı',
-  balanceUnits: null,
-  usageRatePerHour: null,
-  activeSession: false,
-  tunnelOpen: false,
-  serverHealthy: false,
-  error: null,
-  updatedAt: Date.now(),
+const DEFAULT_CONFIG: ColabComputeConfig = {
+  autoOffloadEnabled: true,
+  computeIdleTimeoutMinutes: DEFAULT_COMPUTE_IDLE_MINUTES,
+  aiIdleTimeoutMinutes: DEFAULT_AI_IDLE_MINUTES,
 };
+
+function clampInt(value: unknown, fallback: number, min: number, max: number): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return fallback;
+  return Math.max(min, Math.min(max, Math.round(value)));
+}
+
+function normalizeComputeConfig(
+  raw: Partial<ColabComputeConfig> | null | undefined,
+  base: ColabComputeConfig = DEFAULT_CONFIG
+): ColabComputeConfig {
+  return {
+    autoOffloadEnabled:
+      typeof raw?.autoOffloadEnabled === 'boolean'
+        ? raw.autoOffloadEnabled
+        : base.autoOffloadEnabled,
+    computeIdleTimeoutMinutes: clampInt(
+      raw?.computeIdleTimeoutMinutes,
+      base.computeIdleTimeoutMinutes,
+      MIN_COMPUTE_IDLE_MINUTES,
+      MAX_COMPUTE_IDLE_MINUTES
+    ),
+    aiIdleTimeoutMinutes: clampInt(
+      raw?.aiIdleTimeoutMinutes,
+      base.aiIdleTimeoutMinutes,
+      MIN_AI_IDLE_MINUTES,
+      MAX_AI_IDLE_MINUTES
+    ),
+  };
+}
+
+export function resolveSharedStatePath(
+  env: Record<string, string | undefined> = process.env
+): string {
+  const override = env.SOVRA_COLAB_STATE_FILE?.trim();
+  if (override) return override;
+  const home = env.HOME || homedir();
+  return join(home, '.local', 'share', 'sovra-colab-qwen4', 'runtime-state.json');
+}
+
+export function resolveColabConfigPath(
+  env: Record<string, string | undefined> = process.env
+): string {
+  return join(dirname(resolveSharedStatePath(env)), 'config.json');
+}
+
+function readComputeConfigFromDisk(
+  env: Record<string, string | undefined> = process.env
+): ColabComputeConfig {
+  try {
+    const file = resolveColabConfigPath(env);
+    if (!existsSync(file)) return { ...DEFAULT_CONFIG };
+    const parsed = JSON.parse(readFileSync(file, 'utf8')) as Partial<ColabComputeConfig>;
+    return normalizeComputeConfig(parsed, DEFAULT_CONFIG);
+  } catch {
+    return { ...DEFAULT_CONFIG };
+  }
+}
+
+function writeComputeConfigToDisk(
+  config: ColabComputeConfig,
+  env: Record<string, string | undefined> = process.env
+): void {
+  try {
+    const file = resolveColabConfigPath(env);
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, `${JSON.stringify(config, null, 2)}\n`, 'utf8');
+  } catch {
+    // Diske yazılamazsa bellek içi ayarlarla devam et.
+  }
+}
+
+function inferAiStatus(
+  phase: ColabQwenPhase,
+  explicit: unknown,
+  serverHealthy: boolean
+): ColabAiStatus {
+  if (
+    explicit === 'stopped' ||
+    explicit === 'starting' ||
+    explicit === 'running' ||
+    explicit === 'stopping' ||
+    explicit === 'error'
+  ) {
+    return explicit;
+  }
+  if (phase === 'running' || serverHealthy) return 'running';
+  if (
+    phase === 'uploading_engine' ||
+    phase === 'downloading_model' ||
+    phase === 'starting_server' ||
+    phase === 'opening_tunnel'
+  ) {
+    return 'starting';
+  }
+  if (phase === 'stopping') return 'stopping';
+  if (phase === 'error') return 'error';
+  return 'stopped';
+}
+
+function normalizePhase(raw: unknown): ColabQwenPhase {
+  switch (raw) {
+    case 'stopped':
+    case 'starting_vm':
+    case 'uploading_engine':
+    case 'downloading_model':
+    case 'starting_server':
+    case 'opening_tunnel':
+    case 'running':
+    case 'compute_only':
+    case 'stopping':
+    case 'error':
+      return raw;
+    default:
+      return 'stopped';
+  }
+}
+
+function normalizeHardware(raw: unknown): ColabHardwareInfo | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const obj = raw as Partial<ColabHardwareInfo>;
+  return {
+    gpuName: typeof obj.gpuName === 'string' ? obj.gpuName : null,
+    gpuShort: typeof obj.gpuShort === 'string' ? obj.gpuShort : null,
+    vramTotalMb:
+      typeof obj.vramTotalMb === 'number' && Number.isFinite(obj.vramTotalMb)
+        ? obj.vramTotalMb
+        : null,
+    vramUsedMb:
+      typeof obj.vramUsedMb === 'number' && Number.isFinite(obj.vramUsedMb) ? obj.vramUsedMb : null,
+    gpuUtilPct:
+      typeof obj.gpuUtilPct === 'number' && Number.isFinite(obj.gpuUtilPct) ? obj.gpuUtilPct : null,
+    cpuCores:
+      typeof obj.cpuCores === 'number' && Number.isFinite(obj.cpuCores) ? obj.cpuCores : null,
+    ramGb: typeof obj.ramGb === 'number' && Number.isFinite(obj.ramGb) ? obj.ramGb : null,
+  };
+}
+
+function createDefaultStatus(config: ColabComputeConfig): ColabQwenStatus {
+  return {
+    phase: 'stopped',
+    variant: 'original',
+    stageLabel: 'Colab makinesi kapalı',
+    balanceUnits: null,
+    usageRatePerHour: null,
+    activeSession: false,
+    tunnelOpen: false,
+    serverHealthy: false,
+    error: null,
+    updatedAt: Date.now(),
+    aiStatus: 'stopped',
+    autoOffloadEnabled: config.autoOffloadEnabled,
+    computeIdleTimeoutMinutes: config.computeIdleTimeoutMinutes,
+    aiIdleTimeoutMinutes: config.aiIdleTimeoutMinutes,
+    lastComputeActivityAt: null,
+    lastAiActivityAt: null,
+    computeIdleRemainingSec: null,
+    aiIdleRemainingSec: null,
+    activeComputeJobs: 0,
+    hardware: null,
+    vmGuardActive: false,
+    autoStopNotice: null,
+  };
+}
+
+function hydrateStatus(
+  raw: Partial<ColabQwenStatus> | null | undefined,
+  config: ColabComputeConfig
+): ColabQwenStatus {
+  const base = createDefaultStatus(config);
+  if (!raw) return base;
+  const phase = normalizePhase(raw.phase);
+  const serverHealthy = Boolean(raw.serverHealthy);
+  const mergedConfig = normalizeComputeConfig(
+    {
+      autoOffloadEnabled:
+        typeof raw.autoOffloadEnabled === 'boolean' ? raw.autoOffloadEnabled : undefined,
+      computeIdleTimeoutMinutes:
+        typeof raw.computeIdleTimeoutMinutes === 'number'
+          ? raw.computeIdleTimeoutMinutes
+          : undefined,
+      aiIdleTimeoutMinutes:
+        typeof raw.aiIdleTimeoutMinutes === 'number' ? raw.aiIdleTimeoutMinutes : undefined,
+    },
+    config
+  );
+  return {
+    phase,
+    variant: raw.variant === 'uncensored' ? 'uncensored' : 'original',
+    stageLabel: typeof raw.stageLabel === 'string' ? raw.stageLabel : base.stageLabel,
+    balanceUnits:
+      typeof raw.balanceUnits === 'number' && Number.isFinite(raw.balanceUnits)
+        ? raw.balanceUnits
+        : null,
+    usageRatePerHour:
+      typeof raw.usageRatePerHour === 'number' && Number.isFinite(raw.usageRatePerHour)
+        ? raw.usageRatePerHour
+        : null,
+    activeSession: Boolean(raw.activeSession),
+    tunnelOpen: Boolean(raw.tunnelOpen),
+    serverHealthy,
+    error: typeof raw.error === 'string' ? raw.error : null,
+    updatedAt:
+      typeof raw.updatedAt === 'number' && Number.isFinite(raw.updatedAt)
+        ? raw.updatedAt
+        : Date.now(),
+    aiStatus: inferAiStatus(phase, raw.aiStatus, serverHealthy),
+    autoOffloadEnabled: mergedConfig.autoOffloadEnabled,
+    computeIdleTimeoutMinutes: mergedConfig.computeIdleTimeoutMinutes,
+    aiIdleTimeoutMinutes: mergedConfig.aiIdleTimeoutMinutes,
+    lastComputeActivityAt:
+      typeof raw.lastComputeActivityAt === 'number' && Number.isFinite(raw.lastComputeActivityAt)
+        ? raw.lastComputeActivityAt
+        : null,
+    lastAiActivityAt:
+      typeof raw.lastAiActivityAt === 'number' && Number.isFinite(raw.lastAiActivityAt)
+        ? raw.lastAiActivityAt
+        : null,
+    computeIdleRemainingSec:
+      typeof raw.computeIdleRemainingSec === 'number' &&
+      Number.isFinite(raw.computeIdleRemainingSec)
+        ? raw.computeIdleRemainingSec
+        : null,
+    aiIdleRemainingSec:
+      typeof raw.aiIdleRemainingSec === 'number' && Number.isFinite(raw.aiIdleRemainingSec)
+        ? raw.aiIdleRemainingSec
+        : null,
+    activeComputeJobs:
+      typeof raw.activeComputeJobs === 'number' &&
+      Number.isFinite(raw.activeComputeJobs) &&
+      raw.activeComputeJobs > 0
+        ? Math.round(raw.activeComputeJobs)
+        : 0,
+    hardware: normalizeHardware(raw.hardware),
+    vmGuardActive: Boolean(raw.vmGuardActive),
+    autoStopNotice: typeof raw.autoStopNotice === 'string' ? raw.autoStopNotice : null,
+  };
+}
+
+let activeStatePath = resolveSharedStatePath();
+let currentStatus: ColabQwenStatus = createDefaultStatus(readComputeConfigFromDisk());
+let inFlightLocalComputeOps = 0;
+let remoteActiveBackgroundJobs = 0;
 
 const listeners = new Set<StatusListener>();
 let tunnelProcess: ChildProcess | null = null;
 let inFlightEnsure: Promise<ColabQwenStatus> | null = null;
+let inFlightComputeStart: Promise<ColabQwenStatus> | null = null;
 let cancelRequested = false;
-
-function resolveSharedStatePath(env: Record<string, string | undefined> = process.env): string {
-  const home = env.HOME || homedir();
-  return join(home, '.local', 'share', 'sovra-colab-qwen4', 'runtime-state.json');
-}
 
 function isPidAlive(pid: number): boolean {
   if (!Number.isInteger(pid) || pid <= 0) return false;
@@ -117,13 +485,17 @@ function isBusyPhase(phase: ColabQwenPhase): boolean {
   );
 }
 
-function readSharedState(): PersistedStateFile | null {
+function readSharedState(): { ownerPid: number; status: ColabQwenStatus } | null {
   try {
     const file = resolveSharedStatePath();
     if (!existsSync(file)) return null;
     const parsed = JSON.parse(readFileSync(file, 'utf8')) as PersistedStateFile;
     if (!parsed || typeof parsed.ownerPid !== 'number' || !parsed.status) return null;
-    return parsed;
+    const config = readComputeConfigFromDisk();
+    return {
+      ownerPid: parsed.ownerPid,
+      status: hydrateStatus(parsed.status, config),
+    };
   } catch {
     return null;
   }
@@ -139,12 +511,120 @@ function writeSharedState(status: ColabQwenStatus): void {
   }
 }
 
+function syncForStatePathChange(): void {
+  const nextPath = resolveSharedStatePath();
+  if (nextPath === activeStatePath) return;
+  activeStatePath = nextPath;
+  const config = readComputeConfigFromDisk();
+  const shared = readSharedState();
+  inFlightLocalComputeOps = 0;
+  remoteActiveBackgroundJobs = shared ? shared.status.activeComputeJobs : 0;
+  currentStatus = shared ? shared.status : createDefaultStatus(config);
+}
+
+export function evaluateColabIdlePolicy(input: ColabIdlePolicyInput): ColabIdleEvaluation {
+  if (!input.activeSession) {
+    return {
+      action: 'none',
+      reason: null,
+      computeIdleRemainingSec: null,
+      aiIdleRemainingSec: null,
+    };
+  }
+
+  const computeElapsed =
+    input.activeComputeJobs > 0
+      ? 0
+      : Math.max(0, input.now - (input.lastComputeActivityAt ?? input.now));
+  const computeLimitMs = input.computeIdleTimeoutMinutes * 60_000;
+  const computeIdleRemainingSec = Math.max(0, Math.ceil((computeLimitMs - computeElapsed) / 1000));
+
+  if (!input.aiRunning) {
+    if (input.activeComputeJobs === 0 && computeElapsed >= computeLimitMs) {
+      return {
+        action: 'stop_vm',
+        reason: `Colab işlem gücünde ${input.computeIdleTimeoutMinutes} dakikadır hareket olmadığı için makine kredini korumak üzere otomatik kapatıldı.`,
+        computeIdleRemainingSec: 0,
+        aiIdleRemainingSec: null,
+      };
+    }
+    return {
+      action: 'none',
+      reason: null,
+      computeIdleRemainingSec,
+      aiIdleRemainingSec: null,
+    };
+  }
+
+  const aiElapsed = input.aiBusy
+    ? 0
+    : Math.max(0, input.now - (input.lastAiActivityAt ?? input.now));
+  const aiLimitMs = input.aiIdleTimeoutMinutes * 60_000;
+  const aiIdleRemainingSec = Math.max(0, Math.ceil((aiLimitMs - aiElapsed) / 1000));
+
+  if (!input.aiBusy && aiElapsed >= aiLimitMs) {
+    if (input.activeComputeJobs === 0 && computeElapsed >= computeLimitMs) {
+      return {
+        action: 'stop_vm',
+        reason: `Colab üzerindeki yapay zekâ ${input.aiIdleTimeoutMinutes} dakikadır boşta kaldığı için makine kredini korumak üzere otomatik kapatıldı.`,
+        computeIdleRemainingSec,
+        aiIdleRemainingSec: 0,
+      };
+    }
+    return {
+      action: 'stop_ai',
+      reason: `Colab üzerindeki yapay zekâ ${input.aiIdleTimeoutMinutes} dakikadır kullanılmadığı için VRAM boşaltılmak üzere durduruldu; aktif işlem gücü korunuyor.`,
+      computeIdleRemainingSec,
+      aiIdleRemainingSec: 0,
+    };
+  }
+
+  return {
+    action: 'none',
+    reason: null,
+    computeIdleRemainingSec,
+    aiIdleRemainingSec,
+  };
+}
+
+function computeRemainingFields(
+  status: ColabQwenStatus,
+  now = Date.now(),
+  aiBusy = false
+): Pick<ColabQwenStatus, 'computeIdleRemainingSec' | 'aiIdleRemainingSec'> {
+  const aiRunning =
+    status.aiStatus === 'running' || status.serverHealthy || status.phase === 'running';
+  const evaluated = evaluateColabIdlePolicy({
+    now,
+    activeSession: status.activeSession,
+    aiRunning,
+    aiBusy,
+    activeComputeJobs: status.activeComputeJobs,
+    lastComputeActivityAt: status.lastComputeActivityAt,
+    lastAiActivityAt: status.lastAiActivityAt,
+    computeIdleTimeoutMinutes: status.computeIdleTimeoutMinutes,
+    aiIdleTimeoutMinutes: status.aiIdleTimeoutMinutes,
+  });
+  return {
+    computeIdleRemainingSec: evaluated.computeIdleRemainingSec,
+    aiIdleRemainingSec: evaluated.aiIdleRemainingSec,
+  };
+}
+
 function emitStatus(patch: Partial<ColabQwenStatus>): ColabQwenStatus {
-  currentStatus = {
+  syncForStatePathChange();
+  const now = Date.now();
+  const merged: ColabQwenStatus = {
     ...currentStatus,
     ...patch,
-    updatedAt: Date.now(),
+    updatedAt: now,
   };
+  if (patch.computeIdleRemainingSec === undefined && patch.aiIdleRemainingSec === undefined) {
+    const remaining = computeRemainingFields(merged, now);
+    merged.computeIdleRemainingSec = remaining.computeIdleRemainingSec;
+    merged.aiIdleRemainingSec = remaining.aiIdleRemainingSec;
+  }
+  currentStatus = merged;
   writeSharedState(currentStatus);
   for (const listener of listeners) {
     try {
@@ -156,7 +636,14 @@ function emitStatus(patch: Partial<ColabQwenStatus>): ColabQwenStatus {
   return currentStatus;
 }
 
+export function getColabComputeConfig(): ColabComputeConfig {
+  syncForStatePathChange();
+  return readComputeConfigFromDisk();
+}
+
 export function getColabQwenStatus(): ColabQwenStatus {
+  syncForStatePathChange();
+  const diskConfig = readComputeConfigFromDisk();
   const shared = readSharedState();
   if (
     shared &&
@@ -168,7 +655,20 @@ export function getColabQwenStatus(): ColabQwenStatus {
         ...shared.status,
         variant: shared.status.variant === 'uncensored' ? 'uncensored' : 'original',
       };
+      remoteActiveBackgroundJobs = Math.max(
+        0,
+        shared.status.activeComputeJobs - inFlightLocalComputeOps
+      );
     }
+  }
+  // Disk üzerindeki config.json başka bir süreçte değiştiyse yansıt.
+  if (existsSync(resolveColabConfigPath())) {
+    currentStatus = {
+      ...currentStatus,
+      autoOffloadEnabled: diskConfig.autoOffloadEnabled,
+      computeIdleTimeoutMinutes: diskConfig.computeIdleTimeoutMinutes,
+      aiIdleTimeoutMinutes: diskConfig.aiIdleTimeoutMinutes,
+    };
   }
   return currentStatus;
 }
@@ -178,6 +678,90 @@ export function subscribeColabQwenStatus(listener: StatusListener): () => void {
   return () => {
     listeners.delete(listener);
   };
+}
+
+export function recordColabAiActivity(now = Date.now()): ColabQwenStatus {
+  getColabQwenStatus();
+  return emitStatus({
+    lastAiActivityAt: now,
+    lastComputeActivityAt: now,
+    autoStopNotice: null,
+  });
+}
+
+export function recordColabComputeActivity(now = Date.now()): ColabQwenStatus {
+  getColabQwenStatus();
+  return emitStatus({
+    lastComputeActivityAt: now,
+  });
+}
+
+function totalActiveComputeJobs(): number {
+  return inFlightLocalComputeOps + remoteActiveBackgroundJobs;
+}
+
+function applyRemoteActivityProbe(
+  activity: RemoteComputeActivity | null,
+  now: number
+): ColabQwenStatus {
+  if (!activity) {
+    return currentStatus;
+  }
+  remoteActiveBackgroundJobs = Math.max(0, Math.round(activity.activeJobs));
+  const mergedLastCompute = Math.max(
+    currentStatus.lastComputeActivityAt ?? 0,
+    activity.lastActivityAt ?? 0,
+    remoteActiveBackgroundJobs > 0 ? now : 0
+  );
+  return emitStatus({
+    activeComputeJobs: totalActiveComputeJobs(),
+    ...(mergedLastCompute > 0 ? { lastComputeActivityAt: mergedLastCompute } : {}),
+  });
+}
+
+export function beginColabComputeJob(now = Date.now()): ColabQwenStatus {
+  getColabQwenStatus();
+  inFlightLocalComputeOps += 1;
+  return emitStatus({
+    activeComputeJobs: totalActiveComputeJobs(),
+    lastComputeActivityAt: Math.max(currentStatus.lastComputeActivityAt ?? 0, now),
+  });
+}
+
+export function endColabComputeJob(now = Date.now()): ColabQwenStatus {
+  getColabQwenStatus();
+  inFlightLocalComputeOps = Math.max(0, inFlightLocalComputeOps - 1);
+  return emitStatus({
+    activeComputeJobs: totalActiveComputeJobs(),
+    lastComputeActivityAt: Math.max(currentStatus.lastComputeActivityAt ?? 0, now),
+  });
+}
+
+export function setRemoteBackgroundJobCount(
+  count: number,
+  now = Date.now()
+): ColabQwenStatus {
+  getColabQwenStatus();
+  remoteActiveBackgroundJobs = Math.max(0, Math.round(count));
+  return emitStatus({
+    activeComputeJobs: totalActiveComputeJobs(),
+    ...(remoteActiveBackgroundJobs > 0
+      ? { lastComputeActivityAt: Math.max(currentStatus.lastComputeActivityAt ?? 0, now) }
+      : {}),
+  });
+}
+
+export function noteRemoteBackgroundJobStarted(now = Date.now()): ColabQwenStatus {
+  getColabQwenStatus();
+  remoteActiveBackgroundJobs = Math.max(1, remoteActiveBackgroundJobs + 1);
+  return emitStatus({
+    activeComputeJobs: totalActiveComputeJobs(),
+    lastComputeActivityAt: Math.max(currentStatus.lastComputeActivityAt ?? 0, now),
+  });
+}
+
+export function syncActiveComputeJobsCount(count: number, now = Date.now()): ColabQwenStatus {
+  return setRemoteBackgroundJobCount(count, now);
 }
 
 export function resolveColabBinary(env: Record<string, string | undefined> = process.env): string {
@@ -208,7 +792,13 @@ export function resolveCachedHereticLora(
   env: Record<string, string | undefined> = process.env
 ): string {
   const home = env.HOME || homedir();
-  return join(home, '.local', 'share', 'sovra-colab-qwen4', 'Qwen4-35B-A3B-Uncensored-Heretic-v2-LoRA.gguf');
+  return join(
+    home,
+    '.local',
+    'share',
+    'sovra-colab-qwen4',
+    'Qwen4-35B-A3B-Uncensored-Heretic-v2-LoRA.gguf'
+  );
 }
 
 export function resolveCachedChatTemplate(
@@ -249,127 +839,13 @@ export function isStopMachineIntent(text: string): boolean {
   return STOP_INTENT_RE.test(trimmed);
 }
 
-function execFileAsync(
-  file: string,
-  args: string[],
-  options: { timeoutMs?: number; input?: string } = {}
-): Promise<{ stdout: string; stderr: string; code: number }> {
-  return new Promise((resolve, reject) => {
-    const child = execFile(
-      file,
-      args,
-      {
-        timeout: options.timeoutMs ?? 120_000,
-        maxBuffer: 16 * 1024 * 1024,
-        env: {
-          ...process.env,
-          PATH: `${join(homedir(), '.local', 'bin')}:/opt/homebrew/bin:/usr/local/bin:${process.env.PATH ?? ''}`,
-        },
-      },
-      (error, stdout, stderr) => {
-        if (error) {
-          const exitCode = typeof error.code === 'number' ? error.code : 1;
-          resolve({
-            stdout: String(stdout ?? ''),
-            stderr: String(stderr ?? error.message),
-            code: exitCode,
-          });
-          return;
-        }
-        resolve({ stdout: String(stdout ?? ''), stderr: String(stderr ?? ''), code: 0 });
-      }
-    );
-    if (options.input !== undefined && child.stdin) {
-      child.stdin.write(options.input);
-      child.stdin.end();
-    }
-    child.on('error', reject);
-  });
-}
+const STOP_AI_INTENT_RE =
+  /^\s*(?:\/(?:ai|qwen)[-_\s]?(?:durdur|kapat)|\/stop[-_\s]?(?:ai|qwen)|(?:(?:sadece|yalnızca)\s+)?(?:colab(?:'?(?:daki|taki|üzerindeki))?\s+)?(?:(?:sansürsüz\s+)?(?:yapay\s+zek[aâ](?:'?[yıiuü]|yı|yi|y[ıi])?(?:\s+motor(?:u|unu))?|model(?:i|ini)?|ai(?:'?(?:y[ıi]|[ıi]))?(?:\s+motor(?:u|unu))?|qwen(?:\s*4)?(?:'?(?:[ıiuü]|y[ıiuü]))?(?:\s+motor(?:u|unu))?)|sansürsüz(?:ü|u)?)\s+(?:durdur|kapat|sonlandır|kapa)(?:\s+(?:lütfen|artık|kanka|şimdi|hadi|(?:makine|vm)\s+açık\s+kalsın))*[.!?]*)\s*$/i;
 
-function streamLocalFileOverSsh(
-  colabBin: string,
-  localFilePath: string,
-  remoteCommand: string,
-  timeoutMs = 180_000
-): Promise<{ stdout: string; stderr: string; code: number }> {
-  return new Promise((resolve, reject) => {
-    let stdout = '';
-    let stderr = '';
-    let settled = false;
-
-    const child = spawn(
-      'ssh',
-      [
-        '-o',
-        `ProxyCommand=${colabBin} ssh --proxy-mode --force -s ${COLAB_QWEN_SESSION}`,
-        '-o',
-        'StrictHostKeyChecking=no',
-        '-o',
-        'UserKnownHostsFile=/dev/null',
-        '-o',
-        'ServerAliveInterval=30',
-        'root@colab',
-        remoteCommand,
-      ],
-      {
-        stdio: ['pipe', 'pipe', 'pipe'],
-        env: {
-          ...process.env,
-          PATH: `${join(homedir(), '.local', 'bin')}:/opt/homebrew/bin:/usr/local/bin:${process.env.PATH ?? ''}`,
-        },
-      }
-    );
-
-    const timer = setTimeout(() => {
-      if (settled) return;
-      settled = true;
-      try {
-        child.kill('SIGTERM');
-      } catch {
-        // Süreç kapanmış olabilir.
-      }
-      resolve({ stdout, stderr: `${stderr}\nSSH dosya aktarımı zaman aşımına uğradı.`, code: 1 });
-    }, timeoutMs);
-
-    child.stdout.on('data', (chunk: Buffer) => {
-      stdout += chunk.toString('utf8');
-    });
-    child.stderr.on('data', (chunk: Buffer) => {
-      stderr += chunk.toString('utf8');
-    });
-    child.on('error', (err) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      reject(err);
-    });
-    child.on('close', (code) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      resolve({ stdout, stderr, code: code ?? 1 });
-    });
-
-    const stream = createReadStream(localFilePath);
-    stream.on('error', (err) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      try {
-        child.kill('SIGTERM');
-      } catch {
-        // Süreç kapanmış olabilir.
-      }
-      reject(err);
-    });
-    if (child.stdin) {
-      child.stdin.on('error', () => {
-        // Uzak taraf bağlantıyı erken kapattıysa close olayı sonucu bildirir.
-      });
-      stream.pipe(child.stdin);
-    }
-  });
+export function isStopAiEngineIntent(text: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed || trimmed.length > 100) return false;
+  return STOP_AI_INTENT_RE.test(trimmed);
 }
 
 export async function checkLocalQwenServerHealth(timeoutMs = 2000): Promise<boolean> {
@@ -406,11 +882,14 @@ export function parseLiveColabSlotUsage(slots: unknown): LiveColabSlotUsage | nu
   };
   const typed = slots as RawSlot[];
   const slot = typed.find((s) => s && s.is_processing) ?? typed[0];
-  const contextSize = typeof slot?.n_ctx === 'number' && slot.n_ctx > 0 ? Math.round(slot.n_ctx) : 0;
+  const contextSize =
+    typeof slot?.n_ctx === 'number' && slot.n_ctx > 0 ? Math.round(slot.n_ctx) : 0;
   if (contextSize <= 0) return null;
 
   const promptTokens = Math.max(
-    typeof slot?.n_prompt_tokens === 'number' && slot.n_prompt_tokens > 0 ? slot.n_prompt_tokens : 0,
+    typeof slot?.n_prompt_tokens === 'number' && slot.n_prompt_tokens > 0
+      ? slot.n_prompt_tokens
+      : 0,
     typeof slot?.n_prompt_tokens_cache === 'number' && slot.n_prompt_tokens_cache > 0
       ? slot.n_prompt_tokens_cache
       : 0
@@ -429,7 +908,9 @@ export function parseLiveColabSlotUsage(slots: unknown): LiveColabSlotUsage | nu
   };
 }
 
-export async function fetchLiveColabSlotUsage(timeoutMs = 1800): Promise<LiveColabSlotUsage | null> {
+export async function fetchLiveColabSlotUsage(
+  timeoutMs = 1800
+): Promise<LiveColabSlotUsage | null> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
@@ -466,27 +947,18 @@ async function openLocalTunnel(colabBin: string): Promise<void> {
     const proc = spawn(
       'ssh',
       [
-        '-o',
-        `ProxyCommand=${colabBin} ssh --proxy-mode --force -s ${COLAB_QWEN_SESSION}`,
-        '-o',
-        'StrictHostKeyChecking=no',
-        '-o',
-        'UserKnownHostsFile=/dev/null',
-        '-o',
-        'ServerAliveInterval=30',
-        '-o',
-        'ExitOnForwardFailure=yes',
-        '-N',
-        '-L',
-        `127.0.0.1:${COLAB_QWEN_PORT}:127.0.0.1:${COLAB_QWEN_PORT}`,
+        ...buildColabSshArgs(colabBin, COLAB_QWEN_SESSION, [
+          '-o',
+          'ExitOnForwardFailure=yes',
+          '-N',
+          '-L',
+          `127.0.0.1:${COLAB_QWEN_PORT}:127.0.0.1:${COLAB_QWEN_PORT}`,
+        ]),
         'root@colab',
       ],
       {
         stdio: ['ignore', 'pipe', 'pipe'],
-        env: {
-          ...process.env,
-          PATH: `${join(homedir(), '.local', 'bin')}:/opt/homebrew/bin:/usr/local/bin:${process.env.PATH ?? ''}`,
-        },
+        env: buildColabProcessEnv(),
       }
     );
     tunnelProcess = proc;
@@ -505,8 +977,11 @@ async function openLocalTunnel(colabBin: string): Promise<void> {
         reject(new Error(`Colab SSH tüneli kapandı (kod ${code ?? 'null'}): ${stderrBuf.trim()}`));
       } else if (currentStatus.phase === 'running') {
         emitStatus({
-          phase: 'stopped',
-          stageLabel: 'Colab bağlantısı kesildi',
+          phase: currentStatus.activeSession ? 'compute_only' : 'stopped',
+          aiStatus: 'stopped',
+          stageLabel: currentStatus.activeSession
+            ? 'Colab bağlantısı kesildi (VM açık olabilir)'
+            : 'Colab bağlantısı kesildi',
           tunnelOpen: false,
           serverHealthy: false,
         });
@@ -540,22 +1015,108 @@ async function openLocalTunnel(colabBin: string): Promise<void> {
   });
 }
 
-export async function refreshColabQwenStatus(): Promise<ColabQwenStatus> {
+async function ensureColabCliAvailable(colabBin: string): Promise<void> {
+  if (colabBin !== 'colab') return;
+  const check = await execFileAsync('which', ['colab'], { timeoutMs: 5000 });
+  if (check.code !== 0) {
+    throw new Error(
+      'Google Colab CLI kurulu değil. Önce terminalde "uv tool install google-colab-cli" çalıştırın.'
+    );
+  }
+}
+
+export async function ensureColabVmGuardian(options?: {
+  touchComputeActivity?: boolean;
+  touchAiActivity?: boolean;
+}): Promise<boolean> {
+  const status = getColabQwenStatus();
+  const colabBin = resolveColabBinary();
+  const ok = await deployColabVmGuardianViaSsh(colabBin, COLAB_QWEN_SESSION, {
+    computeIdleTimeoutMinutes: status.computeIdleTimeoutMinutes,
+    aiIdleTimeoutMinutes: status.aiIdleTimeoutMinutes,
+    touchComputeActivity: options?.touchComputeActivity,
+    touchAiActivity: options?.touchAiActivity,
+  });
+  if (ok !== currentStatus.vmGuardActive) {
+    emitStatus({ vmGuardActive: ok });
+  }
+  return ok;
+}
+
+export async function updateColabComputeConfig(
+  patch: Partial<ColabComputeConfig>
+): Promise<ColabQwenStatus> {
+  const current = getColabQwenStatus();
+  const existingConfig = readComputeConfigFromDisk();
+  const nextConfig = normalizeComputeConfig(patch, existingConfig);
+  writeComputeConfigToDisk(nextConfig);
+
+  const nextStatus = emitStatus({
+    autoOffloadEnabled: nextConfig.autoOffloadEnabled,
+    computeIdleTimeoutMinutes: nextConfig.computeIdleTimeoutMinutes,
+    aiIdleTimeoutMinutes: nextConfig.aiIdleTimeoutMinutes,
+  });
+
+  if (current.activeSession) {
+    const colabBin = resolveColabBinary();
+    const pushed = await pushColabVmGuardianConfigViaSsh(colabBin, COLAB_QWEN_SESSION, {
+      computeIdleTimeoutMinutes: nextConfig.computeIdleTimeoutMinutes,
+      aiIdleTimeoutMinutes: nextConfig.aiIdleTimeoutMinutes,
+    }).catch(() => false);
+    if (pushed && !nextStatus.vmGuardActive) {
+      return emitStatus({ vmGuardActive: true });
+    }
+  }
+
+  return nextStatus;
+}
+
+export async function refreshColabQwenStatus(
+  options: RefreshColabStatusOptions = {}
+): Promise<ColabQwenStatus> {
   getColabQwenStatus();
   const colabBin = resolveColabBinary();
-  const [healthy, usageRes] = await Promise.all([
-    checkLocalQwenServerHealth(1500),
-    execFileAsync(colabBin, ['usage'], { timeoutMs: 12_000 }).catch(() => ({
-      stdout: '',
-      stderr: '',
-      code: 1,
-    })),
-  ]);
+  const checkHealth = options.deps?.checkHealth ?? checkLocalQwenServerHealth;
+  const runUsage =
+    options.deps?.runUsage ??
+    ((bin: string) =>
+      execFileAsync(bin, ['usage'], { timeoutMs: 12_000 }).catch(() => ({
+        stdout: '',
+        stderr: '',
+        code: 1,
+      })));
+  const inspectRemoteActivity =
+    options.deps?.inspectRemoteActivity ?? inspectRemoteComputeActivityViaSsh;
+  const getNow = options.deps?.now ?? Date.now;
+
+  const [healthy, usageRes] = await Promise.all([checkHealth(1500), runUsage(colabBin)]);
 
   const parsed = usageRes.code === 0 ? parseColabUsage(usageRes.stdout) : null;
   const activeSession =
     healthy || (parsed?.activeAssignments !== null && (parsed?.activeAssignments ?? 0) > 0);
   const inProgress = isBusyPhase(currentStatus.phase);
+  const gpuShort = currentStatus.hardware?.gpuShort;
+  const now = getNow();
+
+  let remoteActivity: RemoteComputeActivity | null = null;
+  if (activeSession && !options.skipRemoteActivityProbe) {
+    remoteActivity = await inspectRemoteActivity(colabBin, COLAB_QWEN_SESSION, 12_000).catch(
+      () => null
+    );
+    if (remoteActivity !== null) {
+      remoteActiveBackgroundJobs = Math.max(0, Math.round(remoteActivity.activeJobs));
+    }
+  } else if (!activeSession) {
+    remoteActiveBackgroundJobs = 0;
+  }
+
+  const mergedLastComputeActivityAt = activeSession
+    ? Math.max(
+        currentStatus.lastComputeActivityAt ?? 0,
+        remoteActivity?.lastActivityAt ?? 0,
+        remoteActiveBackgroundJobs > 0 ? now : 0
+      ) || now
+    : null;
 
   return emitStatus({
     balanceUnits: parsed?.balanceUnits ?? currentStatus.balanceUnits,
@@ -563,26 +1124,44 @@ export async function refreshColabQwenStatus(): Promise<ColabQwenStatus> {
     activeSession,
     tunnelOpen: Boolean(tunnelProcess) || healthy,
     serverHealthy: healthy,
+    activeComputeJobs: activeSession ? totalActiveComputeJobs() : 0,
+    ...(activeSession && mergedLastComputeActivityAt !== null
+      ? { lastComputeActivityAt: mergedLastComputeActivityAt }
+      : {}),
     ...(inProgress
       ? {}
       : healthy
         ? {
             phase: 'running',
+            aiStatus: 'running',
             stageLabel:
               currentStatus.stageLabel && currentStatus.phase === 'running'
                 ? currentStatus.stageLabel
-                : `Colab Aktif · ${variantDisplayLabel(currentStatus.variant)}`,
+                : `Colab${gpuShort ? ` ${gpuShort}` : ''} · ${variantDisplayLabel(currentStatus.variant)}`,
+            lastComputeActivityAt: mergedLastComputeActivityAt ?? now,
+            lastAiActivityAt: currentStatus.lastAiActivityAt ?? now,
             error: null,
           }
         : activeSession
           ? {
-              phase: 'stopped',
-              stageLabel: 'Colab makinesi açık, bağlantı kapalı',
+              phase: 'compute_only',
+              aiStatus: 'stopped',
+              stageLabel:
+                currentStatus.phase === 'compute_only' && currentStatus.stageLabel
+                  ? currentStatus.stageLabel
+                  : `Colab${gpuShort ? ` ${gpuShort}` : ''} · Saf İşlem Gücü`,
+              lastComputeActivityAt: mergedLastComputeActivityAt ?? now,
               error: null,
             }
           : {
               phase: 'stopped',
+              aiStatus: 'stopped',
               stageLabel: 'Colab makinesi kapalı',
+              hardware: null,
+              vmGuardActive: false,
+              activeComputeJobs: 0,
+              lastComputeActivityAt: null,
+              lastAiActivityAt: null,
               error: null,
             }),
   });
@@ -590,7 +1169,8 @@ export async function refreshColabQwenStatus(): Promise<ColabQwenStatus> {
 
 async function runProvisionSequence(
   variant: ColabQwenVariant,
-  onProgress?: StatusListener
+  onProgress?: StatusListener,
+  preferredGpu?: ColabGpuTier
 ): Promise<ColabQwenStatus> {
   cancelRequested = false;
   const variantLabel = variantDisplayLabel(variant);
@@ -608,18 +1188,15 @@ async function runProvisionSequence(
   getColabQwenStatus();
   const healthyAlready = await checkLocalQwenServerHealth(1500);
   if (healthyAlready && currentStatus.variant === variant && currentStatus.phase === 'running') {
-    return await refreshColabQwenStatus();
+    const refreshed = await refreshColabQwenStatus();
+    if (!refreshed.vmGuardActive) {
+      void ensureColabVmGuardian({ touchComputeActivity: true, touchAiActivity: true });
+    }
+    return recordColabAiActivity();
   }
 
   const colabBin = resolveColabBinary();
-  if (colabBin === 'colab') {
-    const check = await execFileAsync('which', ['colab'], { timeoutMs: 5000 });
-    if (check.code !== 0) {
-      throw new Error(
-        'Google Colab CLI kurulu değil. Önce terminalde "uv tool install google-colab-cli" çalıştırın.'
-      );
-    }
-  }
+  await ensureColabCliAvailable(colabBin);
 
   // Mevcut qwen4 oturumu açık mı kontrol et; değilse G4 → H100 → A100 sırasıyla dene.
   const sessionsRes = await execFileAsync(colabBin, ['sessions'], { timeoutMs: 25_000 });
@@ -629,19 +1206,28 @@ async function runProvisionSequence(
   if (!hasSession) {
     let opened = false;
     let lastErr = '';
-    for (const gpu of ['G4', 'H100', 'A100'] as const) {
+    const gpuOrder: ColabGpuTier[] = preferredGpu ? [preferredGpu] : ['G4', 'H100', 'A100'];
+    for (const gpu of gpuOrder) {
       checkCancelled();
       notify({
         phase: 'starting_vm',
+        aiStatus: 'starting',
+        autoStopNotice: null,
         stageLabel:
-          gpu === 'G4'
-            ? `G4 ekran kartı açılıyor (${variantLabel})...`
-            : gpu === 'H100'
-              ? `G4 yoğun, 80 GB H100 deneniyor (${variantLabel})...`
-              : `G4 ve H100 yoğun, A100 deneniyor (${variantLabel})...`,
+          gpu === 'CPU'
+            ? `Colab CPU açılıyor (${variantLabel})...`
+            : gpu === 'G4'
+              ? `G4 ekran kartı açılıyor (${variantLabel})...`
+              : gpu === 'H100'
+                ? `80 GB H100 ekran kartı deneniyor (${variantLabel})...`
+                : `${gpu} ekran kartı deneniyor (${variantLabel})...`,
         error: null,
       });
-      const newRes = await execFileAsync(colabBin, ['new', '-s', COLAB_QWEN_SESSION, '--gpu', gpu], {
+      const newArgs =
+        gpu === 'CPU'
+          ? ['new', '-s', COLAB_QWEN_SESSION]
+          : ['new', '-s', COLAB_QWEN_SESSION, '--gpu', gpu];
+      const newRes = await execFileAsync(colabBin, newArgs, {
         timeoutMs: 85_000,
       });
       if (newRes.code === 0) {
@@ -662,12 +1248,18 @@ async function runProvisionSequence(
 
   // Sürüm geçişinde eski yerel SSH tüneli varsa bırak.
   stopLocalTunnel();
-  await execFileAsync('pkill', ['-f', `127.0.0.1:${COLAB_QWEN_PORT}:127.0.0.1:${COLAB_QWEN_PORT}`], {
-    timeoutMs: 4_000,
-  }).catch(() => undefined);
+  await execFileAsync(
+    'pkill',
+    ['-f', `127.0.0.1:${COLAB_QWEN_PORT}:127.0.0.1:${COLAB_QWEN_PORT}`],
+    {
+      timeoutMs: 4_000,
+    }
+  ).catch(() => undefined);
 
   notify({
     phase: 'uploading_engine',
+    aiStatus: 'starting',
+    autoStopNotice: null,
     stageLabel: 'Hazır derlenmiş hız motoru kontrol ediliyor...',
     activeSession: true,
   });
@@ -691,19 +1283,14 @@ async function runProvisionSequence(
   const vramMb = vramMatch ? Number(vramMatch[1]) : 96_000;
   const useCompactQuant = vramMb < 55_000;
   const modelFiles = useCompactQuant ? COLAB_QWEN_MODEL_FILES_Q5 : COLAB_QWEN_MODEL_FILES_Q8;
-  const gpuShort = /6000|Blackwell/i.test(gpuName)
-    ? 'G4'
-    : /H100/i.test(gpuName)
-      ? 'H100'
-      : /A100/i.test(gpuName)
-        ? 'A100'
-        : 'GPU';
+  const gpuShort = deriveGpuShort(gpuName) ?? 'GPU';
 
   if (!checkBin.stdout.includes('OK')) {
     const cachedArchive = resolveCachedEngineArchive(cudaArch);
     if ((cudaArch === '120' || cudaArch === '80') && existsSync(cachedArchive)) {
       const upRes = await streamLocalFileOverSsh(
         colabBin,
+        COLAB_QWEN_SESSION,
         cachedArchive,
         'mkdir -p /content/llama.cpp/build && tar -xzf - -C /content/llama.cpp/build',
         180_000
@@ -714,6 +1301,7 @@ async function runProvisionSequence(
     } else {
       notify({
         phase: 'uploading_engine',
+        aiStatus: 'starting',
         stageLabel: 'Motor bu ekran kartına özel derleniyor (~2 dk)...',
       });
       const buildScript = `
@@ -738,6 +1326,7 @@ cmake --build build --config Release --target llama-server -j $(nproc)
 
   notify({
     phase: 'downloading_model',
+    aiStatus: 'starting',
     stageLabel:
       variant === 'uncensored'
         ? 'Orijinal Qwen 4 + Heretic v2 zekâ korumalı yama hazırlanıyor...'
@@ -794,16 +1383,20 @@ fi
     }
     notify({
       phase: 'downloading_model',
+      aiStatus: 'starting',
       stageLabel: 'Sansürsüz Heretic v2 yaması Mac yedeğinden yükleniyor...',
     });
     const upLora = await streamLocalFileOverSsh(
       colabBin,
+      COLAB_QWEN_SESSION,
       localLora,
       `mkdir -p ${loraDir}/lora && cat > ${remoteLoraPath}`,
       240_000
     );
     if (upLora.code !== 0) {
-      throw new Error(`Yerel Heretic v2 yaması yüklenemedi: ${(upLora.stderr || upLora.stdout).trim()}`);
+      throw new Error(
+        `Yerel Heretic v2 yaması yüklenemedi: ${(upLora.stderr || upLora.stdout).trim()}`
+      );
     }
   }
   checkCancelled();
@@ -813,6 +1406,7 @@ fi
   if (existsSync(localTemplate)) {
     const tplRes = await streamLocalFileOverSsh(
       colabBin,
+      COLAB_QWEN_SESSION,
       localTemplate,
       `mkdir -p /content/models && cat > ${COLAB_QWEN_REMOTE_TEMPLATE_PATH}`,
       45_000
@@ -825,6 +1419,7 @@ fi
 
   notify({
     phase: 'starting_server',
+    aiStatus: 'starting',
     stageLabel: `Qwen 4 (${variantLabel}) ekran kartına yükleniyor (~10 sn)...`,
   });
 
@@ -904,28 +1499,46 @@ echo "READY"
 
   notify({
     phase: 'opening_tunnel',
+    aiStatus: 'starting',
     stageLabel: 'Güvenli tünel bilgisayarına bağlanıyor...',
   });
 
   await openLocalTunnel(colabBin);
   checkCancelled();
 
-  const usageRes = await execFileAsync(colabBin, ['usage'], { timeoutMs: 15_000 }).catch(() => ({
-    stdout: '',
-    stderr: '',
-    code: 1,
-  }));
+  const [usageRes, hardware, guardOk] = await Promise.all([
+    execFileAsync(colabBin, ['usage'], { timeoutMs: 15_000 }).catch(() => ({
+      stdout: '',
+      stderr: '',
+      code: 1,
+    })),
+    inspectColabHardwareViaSsh(colabBin, COLAB_QWEN_SESSION),
+    deployColabVmGuardianViaSsh(colabBin, COLAB_QWEN_SESSION, {
+      computeIdleTimeoutMinutes: currentStatus.computeIdleTimeoutMinutes,
+      aiIdleTimeoutMinutes: currentStatus.aiIdleTimeoutMinutes,
+      touchComputeActivity: true,
+      touchAiActivity: true,
+    }),
+  ]);
   const parsed = usageRes.code === 0 ? parseColabUsage(usageRes.stdout) : null;
+  const now = Date.now();
+  const effectiveGpuShort = hardware?.gpuShort ?? gpuShort;
 
   return notify({
     phase: 'running',
+    aiStatus: 'running',
     variant,
-    stageLabel: `Colab ${gpuShort} · ${variantLabel}`,
+    stageLabel: `Colab ${effectiveGpuShort} · ${variantLabel}`,
     balanceUnits: parsed?.balanceUnits ?? currentStatus.balanceUnits,
     usageRatePerHour: parsed?.usageRatePerHour ?? 12.35,
     activeSession: true,
     tunnelOpen: true,
     serverHealthy: true,
+    hardware: hardware ?? currentStatus.hardware,
+    vmGuardActive: guardOk,
+    lastComputeActivityAt: now,
+    lastAiActivityAt: now,
+    autoStopNotice: null,
     error: null,
   });
 }
@@ -933,7 +1546,7 @@ echo "READY"
 export function ensureColabQwenReady(
   optionsOrProgress?:
     | StatusListener
-    | { variant?: ColabQwenVariant; onProgress?: StatusListener }
+    | { variant?: ColabQwenVariant; gpu?: ColabGpuTier; onProgress?: StatusListener }
 ): Promise<ColabQwenStatus> {
   const onProgress =
     typeof optionsOrProgress === 'function' ? optionsOrProgress : optionsOrProgress?.onProgress;
@@ -941,6 +1554,8 @@ export function ensureColabQwenReady(
     typeof optionsOrProgress === 'function'
       ? getColabQwenStatus().variant
       : (optionsOrProgress?.variant ?? getColabQwenStatus().variant);
+  const preferredGpu: ColabGpuTier | undefined =
+    typeof optionsOrProgress === 'function' ? undefined : optionsOrProgress?.gpu;
 
   if (inFlightEnsure) {
     if (!onProgress) return inFlightEnsure;
@@ -982,7 +1597,7 @@ export function ensureColabQwenReady(
       if ((await checkLocalQwenServerHealth(1500)) && currentStatus.variant === variant) {
         return await refreshColabQwenStatus();
       }
-      return await runProvisionSequence(variant, onProgress);
+      return await runProvisionSequence(variant, onProgress, preferredGpu);
     })().finally(() => {
       inFlightEnsure = null;
     });
@@ -990,11 +1605,12 @@ export function ensureColabQwenReady(
     return waiter;
   }
 
-  const run = runProvisionSequence(variant, onProgress)
+  const run = runProvisionSequence(variant, onProgress, preferredGpu)
     .catch((err) => {
       const message = err instanceof Error ? err.message : String(err);
       emitStatus({
         phase: cancelRequested ? 'stopped' : 'error',
+        aiStatus: cancelRequested ? 'stopped' : 'error',
         stageLabel: cancelRequested ? 'Colab makinesi kapalı' : 'Colab kurulumu başarısız',
         error: cancelRequested ? null : message,
         serverHealthy: false,
@@ -1009,18 +1625,341 @@ export function ensureColabQwenReady(
   return run;
 }
 
+export async function startColabAiEngine(options?: {
+  variant?: ColabQwenVariant;
+  onProgress?: StatusListener;
+}): Promise<ColabQwenStatus> {
+  const prev = getColabQwenStatus();
+  const targetVariant: ColabQwenVariant = options?.variant ?? prev.variant;
+  const alreadyRunningSameVariant =
+    prev.phase === 'running' &&
+    prev.aiStatus === 'running' &&
+    prev.serverHealthy &&
+    prev.variant === targetVariant;
+
+  if (!inFlightEnsure && !alreadyRunningSameVariant) {
+    const startingStatus = emitStatus({
+      variant: targetVariant,
+      phase: 'starting_server',
+      aiStatus: 'starting',
+      stageLabel: `Qwen 4 (${variantDisplayLabel(targetVariant)}) başlatılıyor...`,
+      autoStopNotice: null,
+      error: null,
+    });
+    options?.onProgress?.(startingStatus);
+  }
+
+  const ready = await ensureColabQwenReady(options);
+  const now = Date.now();
+  if (!ready.vmGuardActive) {
+    await ensureColabVmGuardian({ touchComputeActivity: true, touchAiActivity: true });
+  }
+  return emitStatus({
+    aiStatus: 'running',
+    lastAiActivityAt: now,
+    lastComputeActivityAt: now,
+    autoStopNotice: null,
+  });
+}
+
+export async function stopColabAiEngine(
+  options: StopColabAiEngineOptions = {}
+): Promise<ColabQwenStatus> {
+  const prev = getColabQwenStatus();
+  const runCommand = options.deps?.runCommand ?? execFileAsync;
+  const inspectHardware = options.deps?.inspectHardware ?? inspectColabHardwareViaSsh;
+  const deployGuardian = options.deps?.deployGuardian ?? deployColabVmGuardianViaSsh;
+  const inspectRemoteActivity =
+    options.deps?.inspectRemoteActivity ?? inspectRemoteComputeActivityViaSsh;
+  const getNow = options.deps?.now ?? Date.now;
+
+  emitStatus({
+    aiStatus: 'stopping',
+    stageLabel: 'Colab yapay zekâ motoru durduruluyor (VM açık kalıyor)...',
+    error: null,
+  });
+
+  const colabBin = resolveColabBinary();
+  stopLocalTunnel();
+  await runCommand(
+    'pkill',
+    ['-f', `127.0.0.1:${COLAB_QWEN_PORT}:127.0.0.1:${COLAB_QWEN_PORT}`],
+    {
+      timeoutMs: 5_000,
+    }
+  ).catch(() => undefined);
+
+  // Yalnızca llama-server durdurulur; `colab stop` kesinlikle çağrılmaz.
+  // Aynı anda oturumun gerçekten açık olup olmadığını doğrula.
+  const [usageRes, sessionsRes, pkillRes] = await Promise.all([
+    runCommand(colabBin, ['usage'], { timeoutMs: 12_000 }).catch(() => ({
+      stdout: '',
+      stderr: '',
+      code: 1,
+    })),
+    runCommand(colabBin, ['sessions'], { timeoutMs: 12_000 }).catch(() => ({
+      stdout: '',
+      stderr: '',
+      code: 1,
+    })),
+    runCommand(
+      colabBin,
+      [
+        'ssh',
+        '--force',
+        '-s',
+        COLAB_QWEN_SESSION,
+        '--',
+        `pkill -x llama-server || true; rm -f ${COLAB_COMPUTE_DIR}/last_ai_activity`,
+      ],
+      { timeoutMs: 20_000 }
+    ).catch(() => ({
+      stdout: '',
+      stderr: '',
+      code: 1,
+    })),
+  ]);
+
+  const parsedUsage = usageRes.code === 0 ? parseColabUsage(usageRes.stdout) : null;
+  const hasActiveAssignment = (parsedUsage?.activeAssignments ?? 0) > 0;
+  const hasNamedSession =
+    sessionsRes.code === 0 && new RegExp(`\\b${COLAB_QWEN_SESSION}\\b`).test(sessionsRes.stdout);
+  const sshPkillSucceeded = pkillRes.code === 0;
+  const hasActiveSession = hasActiveAssignment || hasNamedSession || sshPkillSucceeded;
+
+  if (!hasActiveSession) {
+    remoteActiveBackgroundJobs = 0;
+    return emitStatus({
+      phase: 'stopped',
+      aiStatus: 'stopped',
+      stageLabel: 'Colab makinesi kapalı',
+      balanceUnits: parsedUsage?.balanceUnits ?? prev.balanceUnits,
+      usageRatePerHour: parsedUsage?.usageRatePerHour ?? 0,
+      activeSession: false,
+      tunnelOpen: false,
+      serverHealthy: false,
+      hardware: null,
+      vmGuardActive: false,
+      activeComputeJobs: 0,
+      lastComputeActivityAt: null,
+      lastAiActivityAt: null,
+      computeIdleRemainingSec: null,
+      aiIdleRemainingSec: null,
+      error: null,
+    });
+  }
+
+  const [hardware, guardOk, remoteActivity] = await Promise.all([
+    inspectHardware(colabBin, COLAB_QWEN_SESSION).catch(() => null),
+    deployGuardian(colabBin, COLAB_QWEN_SESSION, {
+      computeIdleTimeoutMinutes: prev.computeIdleTimeoutMinutes,
+      aiIdleTimeoutMinutes: prev.aiIdleTimeoutMinutes,
+      touchComputeActivity: false,
+      touchAiActivity: false,
+    }).catch(() => false),
+    inspectRemoteActivity(colabBin, COLAB_QWEN_SESSION, 12_000).catch(() => null),
+  ]);
+
+  if (remoteActivity !== null) {
+    remoteActiveBackgroundJobs = Math.max(0, Math.round(remoteActivity.activeJobs));
+  }
+
+  const effectiveHardware = hardware ?? prev.hardware;
+  const gpuShort = effectiveHardware?.gpuShort;
+  const labelPrefix = gpuShort ? `Colab ${gpuShort}` : 'Colab';
+  const now = getNow();
+  const mergedLastCompute =
+    Math.max(
+      prev.lastComputeActivityAt ?? 0,
+      remoteActivity?.lastActivityAt ?? 0,
+      remoteActiveBackgroundJobs > 0 ? now : 0
+    ) || now;
+
+  return emitStatus({
+    phase: 'compute_only',
+    aiStatus: 'stopped',
+    stageLabel: `${labelPrefix} · Saf İşlem Gücü (AI Durduruldu)`,
+    balanceUnits: parsedUsage?.balanceUnits ?? prev.balanceUnits,
+    usageRatePerHour: parsedUsage?.usageRatePerHour ?? prev.usageRatePerHour,
+    activeSession: true,
+    tunnelOpen: false,
+    serverHealthy: false,
+    hardware: effectiveHardware,
+    vmGuardActive: guardOk || prev.vmGuardActive,
+    activeComputeJobs: totalActiveComputeJobs(),
+    lastComputeActivityAt: mergedLastCompute,
+    lastAiActivityAt: null,
+    error: null,
+  });
+}
+
+export function startColabComputeVm(options?: {
+  gpu?: ColabGpuTier;
+  onProgress?: StatusListener;
+}): Promise<ColabQwenStatus> {
+  if (inFlightComputeStart) {
+    if (!options?.onProgress) return inFlightComputeStart;
+    const unsubscribe = subscribeColabQwenStatus(options.onProgress);
+    return inFlightComputeStart.finally(unsubscribe);
+  }
+
+  const run = (async (): Promise<ColabQwenStatus> => {
+    cancelRequested = false;
+    const notify = (patch: Partial<ColabQwenStatus>) => {
+      const next = emitStatus(patch);
+      options?.onProgress?.(next);
+      return next;
+    };
+
+    const prev = getColabQwenStatus();
+    notify({
+      phase: 'starting_vm',
+      aiStatus: prev.aiStatus === 'running' ? 'running' : 'stopped',
+      autoStopNotice: null,
+      stageLabel: options?.gpu
+        ? options.gpu === 'CPU'
+          ? 'Colab CPU işlem makinesi başlatılıyor...'
+          : `Colab ${options.gpu} işlem gücü başlatılıyor...`
+        : 'Colab işlem gücü başlatılıyor...',
+      error: null,
+    });
+    const colabBin = resolveColabBinary();
+    await ensureColabCliAvailable(colabBin);
+
+    const sessionsRes = await execFileAsync(colabBin, ['sessions'], { timeoutMs: 25_000 });
+    const hasSession =
+      sessionsRes.code === 0 && new RegExp(`\\b${COLAB_QWEN_SESSION}\\b`).test(sessionsRes.stdout);
+
+    if (!hasSession) {
+      const tiers: ColabGpuTier[] = options?.gpu
+        ? [options.gpu]
+        : ['G4', 'H100', 'A100', 'L4', 'T4'];
+      let opened = false;
+      let lastErr = '';
+      for (const tier of tiers) {
+        if (cancelRequested) {
+          throw new Error('Colab işlem gücü kurulumu kullanıcı tarafından iptal edildi.');
+        }
+        notify({
+          phase: 'starting_vm',
+          aiStatus: 'stopped',
+          autoStopNotice: null,
+          stageLabel:
+            tier === 'CPU'
+              ? 'Colab CPU işlem makinesi açılıyor...'
+              : `Colab ${tier} işlem gücü açılıyor...`,
+          error: null,
+        });
+        const args =
+          tier === 'CPU'
+            ? ['new', '-s', COLAB_QWEN_SESSION]
+            : ['new', '-s', COLAB_QWEN_SESSION, '--gpu', tier];
+        const newRes = await execFileAsync(colabBin, args, { timeoutMs: 85_000 });
+        if (newRes.code === 0) {
+          opened = true;
+          break;
+        }
+        lastErr = (newRes.stderr || newRes.stdout).trim();
+      }
+      if (!opened) {
+        throw new Error(
+          /503|Service Unavailable|timed out|SIGTERM/i.test(lastErr) || !lastErr
+            ? 'Google Colab sunucularında anlık yoğunluk (503) var; birkaç dakika sonra yeniden deneyebilirsiniz.'
+            : `Colab işlem makinesi açılamadı: ${lastErr}`
+        );
+      }
+    }
+
+    const [hardware, guardOk, usageRes, healthy] = await Promise.all([
+      inspectColabHardwareViaSsh(colabBin, COLAB_QWEN_SESSION),
+      deployColabVmGuardianViaSsh(colabBin, COLAB_QWEN_SESSION, {
+        computeIdleTimeoutMinutes: currentStatus.computeIdleTimeoutMinutes,
+        aiIdleTimeoutMinutes: currentStatus.aiIdleTimeoutMinutes,
+        touchComputeActivity: true,
+        touchAiActivity: false,
+      }),
+      execFileAsync(colabBin, ['usage'], { timeoutMs: 15_000 }).catch(() => ({
+        stdout: '',
+        stderr: '',
+        code: 1,
+      })),
+      checkLocalQwenServerHealth(1500),
+    ]);
+
+    const parsed = usageRes.code === 0 ? parseColabUsage(usageRes.stdout) : null;
+    const gpuShort = hardware?.gpuShort ?? options?.gpu ?? 'GPU';
+    const now = Date.now();
+
+    if (healthy) {
+      return notify({
+        phase: 'running',
+        aiStatus: 'running',
+        stageLabel: `Colab ${gpuShort} · ${variantDisplayLabel(currentStatus.variant)}`,
+        balanceUnits: parsed?.balanceUnits ?? currentStatus.balanceUnits,
+        usageRatePerHour: parsed?.usageRatePerHour ?? currentStatus.usageRatePerHour,
+        activeSession: true,
+        tunnelOpen: true,
+        serverHealthy: true,
+        hardware: hardware ?? currentStatus.hardware,
+        vmGuardActive: guardOk,
+        lastComputeActivityAt: now,
+        lastAiActivityAt: currentStatus.lastAiActivityAt ?? now,
+        autoStopNotice: null,
+        error: null,
+      });
+    }
+
+    return notify({
+      phase: 'compute_only',
+      aiStatus: 'stopped',
+      stageLabel: `Colab ${gpuShort} · Saf İşlem Gücü`,
+      balanceUnits: parsed?.balanceUnits ?? currentStatus.balanceUnits,
+      usageRatePerHour: parsed?.usageRatePerHour ?? currentStatus.usageRatePerHour,
+      activeSession: true,
+      tunnelOpen: false,
+      serverHealthy: false,
+      hardware: hardware ?? currentStatus.hardware,
+      vmGuardActive: guardOk,
+      lastComputeActivityAt: now,
+      autoStopNotice: null,
+      error: null,
+    });
+  })()
+    .catch((err) => {
+      const message = err instanceof Error ? err.message : String(err);
+      emitStatus({
+        phase: cancelRequested ? 'stopped' : 'error',
+        aiStatus: 'stopped',
+        stageLabel: cancelRequested ? 'Colab makinesi kapalı' : 'Colab işlem gücü açılamadı',
+        error: cancelRequested ? null : message,
+      });
+      throw err;
+    })
+    .finally(() => {
+      inFlightComputeStart = null;
+    });
+
+  inFlightComputeStart = run;
+  return run;
+}
+
 export async function stopColabQwenRuntime(): Promise<ColabQwenStatus> {
   cancelRequested = true;
   emitStatus({
     phase: 'stopping',
+    aiStatus: currentStatus.aiStatus === 'running' ? 'stopping' : 'stopped',
     stageLabel: 'Colab makinesi kapatılıyor...',
     error: null,
   });
 
   stopLocalTunnel();
-  await execFileAsync('pkill', ['-f', `127.0.0.1:${COLAB_QWEN_PORT}:127.0.0.1:${COLAB_QWEN_PORT}`], {
-    timeoutMs: 5_000,
-  }).catch(() => undefined);
+  await execFileAsync(
+    'pkill',
+    ['-f', `127.0.0.1:${COLAB_QWEN_PORT}:127.0.0.1:${COLAB_QWEN_PORT}`],
+    {
+      timeoutMs: 5_000,
+    }
+  ).catch(() => undefined);
   const colabBin = resolveColabBinary();
   await execFileAsync(colabBin, ['stop', '--all'], { timeoutMs: 45_000 }).catch(() => undefined);
 
@@ -1030,15 +1969,179 @@ export async function stopColabQwenRuntime(): Promise<ColabQwenStatus> {
     code: 1,
   }));
   const parsed = usageRes.code === 0 ? parseColabUsage(usageRes.stdout) : null;
+  const stillActive = (parsed?.activeAssignments ?? 0) > 0;
+  if (!stillActive) {
+    remoteActiveBackgroundJobs = 0;
+    inFlightLocalComputeOps = 0;
+  }
 
   return emitStatus({
-    phase: 'stopped',
-    stageLabel: 'Colab makinesi kapalı',
+    phase: stillActive ? 'compute_only' : 'stopped',
+    aiStatus: 'stopped',
+    stageLabel: stillActive ? 'Colab makinesi hâlâ açık görünüyor' : 'Colab makinesi kapalı',
     balanceUnits: parsed?.balanceUnits ?? currentStatus.balanceUnits,
     usageRatePerHour: parsed?.usageRatePerHour ?? 0,
-    activeSession: (parsed?.activeAssignments ?? 0) > 0,
+    activeSession: stillActive,
     tunnelOpen: false,
     serverHealthy: false,
+    hardware: stillActive ? currentStatus.hardware : null,
+    vmGuardActive: false,
+    activeComputeJobs: stillActive ? totalActiveComputeJobs() : 0,
+    lastComputeActivityAt: stillActive ? currentStatus.lastComputeActivityAt : null,
+    lastAiActivityAt: null,
     error: null,
   });
+}
+
+export function startColabWatchdog(options: ColabWatchdogOptions = {}): () => void {
+  const intervalMs = Math.max(1_000, options.intervalMs ?? 30_000);
+  const refreshEveryTicks = Math.max(1, options.refreshEveryTicks ?? 4);
+  const refreshStatus =
+    options.deps?.refreshStatus ??
+    (() => refreshColabQwenStatus({ skipRemoteActivityProbe: true }));
+  const inspectRemoteActivity =
+    options.deps?.inspectRemoteActivity ?? inspectRemoteComputeActivityViaSsh;
+  const fetchSlotUsage = options.deps?.fetchSlotUsage ?? fetchLiveColabSlotUsage;
+  const ensureGuardian = options.deps?.ensureGuardian ?? ensureColabVmGuardian;
+  const stopAiEngine = options.deps?.stopAiEngine ?? (() => stopColabAiEngine());
+  const stopVm = options.deps?.stopVm ?? stopColabQwenRuntime;
+  const getNow = options.deps?.now ?? Date.now;
+
+  let stopped = false;
+  let tickRunning = false;
+  let tickCount = 0;
+  let lastGuardDeployAttemptAt = 0;
+
+  const tick = async () => {
+    if (stopped || tickRunning) return;
+    tickRunning = true;
+    try {
+      let status = getColabQwenStatus();
+      if (!status.activeSession || isBusyPhase(status.phase)) return;
+
+      tickCount += 1;
+      if (tickCount % refreshEveryTicks === 0) {
+        status = await refreshStatus().catch(() => status);
+        if (stopped || !status.activeSession || isBusyPhase(status.phase)) return;
+      }
+
+      const now = getNow();
+      const colabBin = resolveColabBinary();
+
+      // Aktif oturumda uzak arka plan işlerini ve gerçek son hareket zamanını SSH ile doğrula.
+      // Sorgu geçici olarak başarısız olursa bilinen çalışan işleri sıfırlama.
+      const remoteActivity = await inspectRemoteActivity(
+        colabBin,
+        COLAB_QWEN_SESSION,
+        12_000
+      ).catch(() => null);
+      if (stopped) return;
+      if (remoteActivity !== null) {
+        status = applyRemoteActivityProbe(remoteActivity, now);
+      }
+
+      const aiRunning =
+        status.aiStatus === 'running' || status.serverHealthy || status.phase === 'running';
+      let aiBusy = false;
+
+      if (aiRunning) {
+        const slot = await fetchSlotUsage(1500);
+        if (slot?.isProcessing) {
+          aiBusy = true;
+          status = recordColabAiActivity(now);
+        }
+      }
+
+      if (!status.vmGuardActive && now - lastGuardDeployAttemptAt > 5 * 60_000) {
+        lastGuardDeployAttemptAt = now;
+        await ensureGuardian({
+          touchComputeActivity: false,
+          touchAiActivity: false,
+        }).catch(() => false);
+        status = getColabQwenStatus();
+      }
+
+      let evaluation = evaluateColabIdlePolicy({
+        now,
+        activeSession: status.activeSession,
+        aiRunning,
+        aiBusy,
+        activeComputeJobs: status.activeComputeJobs,
+        lastComputeActivityAt: status.lastComputeActivityAt ?? status.updatedAt,
+        lastAiActivityAt: status.lastAiActivityAt ?? status.updatedAt,
+        computeIdleTimeoutMinutes: status.computeIdleTimeoutMinutes,
+        aiIdleTimeoutMinutes: status.aiIdleTimeoutMinutes,
+      });
+
+      if (evaluation.action === 'stop_ai' && evaluation.reason) {
+        await stopAiEngine();
+        emitStatus({ autoStopNotice: evaluation.reason });
+        options.onAutoStop?.({ kind: 'stop_ai', reason: evaluation.reason });
+        return;
+      }
+
+      if (evaluation.action === 'stop_vm' && evaluation.reason) {
+        // stop_vm öncesi uzak aktivite sorgusu başarısız olduysa son bir kez daha doğrula.
+        if (remoteActivity === null) {
+          const retryActivity = await inspectRemoteActivity(
+            colabBin,
+            COLAB_QWEN_SESSION,
+            12_000
+          ).catch(() => null);
+          if (stopped) return;
+          if (retryActivity !== null) {
+            const retryNow = getNow();
+            status = applyRemoteActivityProbe(retryActivity, retryNow);
+            evaluation = evaluateColabIdlePolicy({
+              now: retryNow,
+              activeSession: status.activeSession,
+              aiRunning,
+              aiBusy,
+              activeComputeJobs: status.activeComputeJobs,
+              lastComputeActivityAt: status.lastComputeActivityAt ?? status.updatedAt,
+              lastAiActivityAt: status.lastAiActivityAt ?? status.updatedAt,
+              computeIdleTimeoutMinutes: status.computeIdleTimeoutMinutes,
+              aiIdleTimeoutMinutes: status.aiIdleTimeoutMinutes,
+            });
+            if (evaluation.action === 'stop_ai' && evaluation.reason) {
+              await stopAiEngine();
+              emitStatus({ autoStopNotice: evaluation.reason });
+              options.onAutoStop?.({ kind: 'stop_ai', reason: evaluation.reason });
+              return;
+            }
+            if (evaluation.action !== 'stop_vm' || !evaluation.reason) {
+              return;
+            }
+          }
+        }
+
+        await stopVm();
+        emitStatus({ autoStopNotice: evaluation.reason });
+        options.onAutoStop?.({ kind: 'stop_vm', reason: evaluation.reason });
+        return;
+      }
+
+      if (
+        status.computeIdleRemainingSec !== evaluation.computeIdleRemainingSec ||
+        status.aiIdleRemainingSec !== evaluation.aiIdleRemainingSec
+      ) {
+        emitStatus({
+          computeIdleRemainingSec: evaluation.computeIdleRemainingSec,
+          aiIdleRemainingSec: evaluation.aiIdleRemainingSec,
+        });
+      }
+    } finally {
+      tickRunning = false;
+    }
+  };
+
+  const timer = setInterval(() => {
+    void tick();
+  }, intervalMs);
+  timer.unref?.();
+
+  return () => {
+    stopped = true;
+    clearInterval(timer);
+  };
 }

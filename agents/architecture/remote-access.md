@@ -347,6 +347,10 @@ ve PTY, dosya okuma/yazma, ayar değiştirme, proje/görev oluşturma-silme, MCP
 | `agents.colabQwenStatus` | Yerel Colab Qwen 4 çalışma durumu, kredi bakiyesi ve saatlik tüketim bilgisi (`refresh?: boolean`) |
 | `agents.colabQwenStart` | Colab Qwen 4 ekran kartı makinesini arka planda başlatır ve anlık durumu döndürür |
 | `agents.colabQwenStop` | Açık Colab Qwen 4 makinesini ve yerel tüneli hemen durdurup güncel bakiyeyi döndürür |
+| `agents.colabAiStop` | Colab sanal makinesini açık tutarak yalnızca yapay zekâ model sunucusunu durdurur ve VRAM'i boşaltır |
+| `agents.colabAiStart` | Açık Colab makinesinde yapay zekâ model sunucusunu yeniden başlatır (`{variant?:"original"\|"uncensored"}?`) |
+| `agents.colabComputeStart` | Yapay zekâ sunucusu olmadan saf işlem gücü (compute-only) Colab makinesi başlatır (`{gpu?:"G4"\|"H100"\|"A100"\|"L4"\|"T4"\|"CPU"}?`) |
+| `agents.colabComputeConfig` | Otomatik iş aktarma ve boşta kalma sürelerini günceller (`{autoOffloadEnabled?, computeIdleTimeoutMinutes?(5–240), aiIdleTimeoutMinutes?(5–120)}`) |
 | `agents.accountUsage` | `{host, providerId}` salt okunur kullanım |
 | `usageLimits.get` | `{host, providerIds[], force?}` kullanım limitleri |
 | `skills.listRemoteInstalled` | Yerel hostta kurulu yeteneklerin temizlenmiş özeti (`id, name, description?, group?`; dosya yolu yok, kurulum/silme kapalı) |

@@ -7,7 +7,11 @@ import {
   ensureColabQwenReady,
   getColabQwenStatus,
   refreshColabQwenStatus,
+  startColabAiEngine,
+  startColabComputeVm,
+  stopColabAiEngine,
   stopColabQwenRuntime,
+  updateColabComputeConfig,
 } from '@orkestra/plugins/agents';
 import type { AgentProviderId } from '@orkestra/plugins/agents/types';
 import { err, ok, type Result } from '@orkestra/shared';
@@ -169,6 +173,16 @@ export function createAgentsWireController(options: CreateAgentsWireControllerOp
       return getColabQwenStatus();
     },
     colabQwenStop: async () => await stopColabQwenRuntime(),
+    colabAiStop: async () => await stopColabAiEngine(),
+    colabAiStart: async (input) => {
+      void startColabAiEngine({ variant: input?.variant }).catch(() => undefined);
+      return getColabQwenStatus();
+    },
+    colabComputeStart: async (input) => {
+      void startColabComputeVm({ gpu: input?.gpu }).catch(() => undefined);
+      return getColabQwenStatus();
+    },
+    colabComputeConfig: async (input) => await updateColabComputeConfig(input),
   });
 }
 

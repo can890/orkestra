@@ -68,12 +68,30 @@ export const colabQwenPhaseSchema = z.enum([
   'starting_server',
   'opening_tunnel',
   'running',
+  'compute_only',
   'stopping',
   'error',
 ]);
 
 export const colabQwenVariantSchema = z.enum(['original', 'uncensored']);
 export type ColabQwenVariantDto = z.infer<typeof colabQwenVariantSchema>;
+
+export const colabAiStatusSchema = z.enum(['stopped', 'starting', 'running', 'stopping', 'error']);
+export type ColabAiStatusDto = z.infer<typeof colabAiStatusSchema>;
+
+export const colabGpuTierSchema = z.enum(['G4', 'H100', 'A100', 'L4', 'T4', 'CPU']);
+export type ColabGpuTierDto = z.infer<typeof colabGpuTierSchema>;
+
+export const colabHardwareInfoSchema = z.object({
+  gpuName: z.string().nullable(),
+  gpuShort: z.string().nullable(),
+  vramTotalMb: z.number().nullable(),
+  vramUsedMb: z.number().nullable(),
+  gpuUtilPct: z.number().nullable(),
+  cpuCores: z.number().nullable(),
+  ramGb: z.number().nullable(),
+});
+export type ColabHardwareInfoDto = z.infer<typeof colabHardwareInfoSchema>;
 
 export const colabQwenStatusSchema = z.object({
   phase: colabQwenPhaseSchema,
@@ -86,6 +104,18 @@ export const colabQwenStatusSchema = z.object({
   serverHealthy: z.boolean(),
   error: z.string().nullable(),
   updatedAt: z.number(),
+  aiStatus: colabAiStatusSchema,
+  autoOffloadEnabled: z.boolean(),
+  computeIdleTimeoutMinutes: z.number(),
+  aiIdleTimeoutMinutes: z.number(),
+  lastComputeActivityAt: z.number().nullable(),
+  lastAiActivityAt: z.number().nullable(),
+  computeIdleRemainingSec: z.number().nullable(),
+  aiIdleRemainingSec: z.number().nullable(),
+  activeComputeJobs: z.number(),
+  hardware: colabHardwareInfoSchema.nullable(),
+  vmGuardActive: z.boolean(),
+  autoStopNotice: z.string().nullable(),
 });
 export type ColabQwenStatusDto = z.infer<typeof colabQwenStatusSchema>;
 
@@ -232,6 +262,26 @@ export const agentsContract = defineContract({
   }),
   colabQwenStop: procedure({
     input: z.void(),
+    output: colabQwenStatusSchema,
+  }),
+  colabAiStop: procedure({
+    input: z.void(),
+    output: colabQwenStatusSchema,
+  }),
+  colabAiStart: procedure({
+    input: z.object({ variant: colabQwenVariantSchema.optional() }).optional(),
+    output: colabQwenStatusSchema,
+  }),
+  colabComputeStart: procedure({
+    input: z.object({ gpu: colabGpuTierSchema.optional() }).optional(),
+    output: colabQwenStatusSchema,
+  }),
+  colabComputeConfig: procedure({
+    input: z.object({
+      autoOffloadEnabled: z.boolean().optional(),
+      computeIdleTimeoutMinutes: z.number().int().min(5).max(240).optional(),
+      aiIdleTimeoutMinutes: z.number().int().min(5).max(120).optional(),
+    }),
     output: colabQwenStatusSchema,
   }),
 });

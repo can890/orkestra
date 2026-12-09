@@ -1,0 +1,298 @@
+import { existsSync, readFileSync, statSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+
+const DEFAULT_COMPUTE_IDLE_TIMEOUT_MINUTES = 30;
+const DEFAULT_AI_IDLE_TIMEOUT_MINUTES = 60;
+const INACTIVE_PHASES = new Set(['stopped', 'stopping', 'error']);
+const SLASH_COMMAND_RE = /^\s*\/[a-z][\w-]*(?:\s|$)/i;
+
+export type ColabComputeHardware = {
+  gpuShort: string | null;
+  gpuName: string | null;
+  vramTotalMb: number | null;
+  vramUsedMb: number | null;
+  cpuCores: number | null;
+  ramGb: number | null;
+};
+
+export type ColabComputePolicySnapshot = {
+  ownerPid: number | null;
+  active: boolean;
+  activeSession: boolean;
+  phase: string;
+  aiStatus: string;
+  variant: string | null;
+  autoOffloadEnabled: boolean;
+  computeIdleTimeoutMinutes: number;
+  aiIdleTimeoutMinutes: number;
+  hardware: ColabComputeHardware | null;
+  stageLabel: string | null;
+  updatedAt: number | null;
+};
+
+type RawColabHardware = {
+  gpuShort?: unknown;
+  gpuName?: unknown;
+  vramTotalMb?: unknown;
+  vramUsedMb?: unknown;
+  cpuCores?: unknown;
+  ramGb?: unknown;
+};
+
+type RawColabStatus = {
+  activeSession?: unknown;
+  phase?: unknown;
+  aiStatus?: unknown;
+  variant?: unknown;
+  autoOffloadEnabled?: unknown;
+  computeIdleTimeoutMinutes?: unknown;
+  aiIdleTimeoutMinutes?: unknown;
+  hardware?: unknown;
+  stageLabel?: unknown;
+  updatedAt?: unknown;
+};
+
+type RawColabRuntimeState = {
+  ownerPid?: unknown;
+  status?: unknown;
+};
+
+let cachedSnapshot: {
+  path: string;
+  mtimeMs: number;
+  size: number;
+  snapshot: ColabComputePolicySnapshot | null;
+} | null = null;
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function readOptionalString(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+function readOptionalFiniteNumber(value: unknown): number | null {
+  return typeof value === 'number' && Number.isFinite(value) ? value : null;
+}
+
+function readPositiveNumber(value: unknown, fallback: number): number {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : fallback;
+}
+
+function parseHardware(raw: unknown): ColabComputeHardware | null {
+  if (!isRecord(raw)) return null;
+  const hw = raw as RawColabHardware;
+  const gpuShort = readOptionalString(hw.gpuShort);
+  const gpuName = readOptionalString(hw.gpuName);
+  const vramTotalMb = readOptionalFiniteNumber(hw.vramTotalMb);
+  const vramUsedMb = readOptionalFiniteNumber(hw.vramUsedMb);
+  const cpuCores = readOptionalFiniteNumber(hw.cpuCores);
+  const ramGb = readOptionalFiniteNumber(hw.ramGb);
+  if (
+    gpuShort === null &&
+    gpuName === null &&
+    vramTotalMb === null &&
+    vramUsedMb === null &&
+    cpuCores === null &&
+    ramGb === null
+  ) {
+    return null;
+  }
+  return { gpuShort, gpuName, vramTotalMb, vramUsedMb, cpuCores, ramGb };
+}
+
+function formatGigabytes(mb: number): string {
+  const gb = mb / 1024;
+  return Number.isInteger(gb) ? `${gb} GB` : `${gb.toFixed(1)} GB`;
+}
+
+function formatHardwareSummary(hardware: ColabComputeHardware | null): string | null {
+  if (!hardware) return null;
+  const parts: string[] = [];
+
+  if (hardware.gpuShort && hardware.gpuName) {
+    if (hardware.gpuShort.toLowerCase() === hardware.gpuName.toLowerCase()) {
+      parts.push(`GPU: ${hardware.gpuShort}`);
+    } else {
+      parts.push(`GPU: ${hardware.gpuShort} (${hardware.gpuName})`);
+    }
+  } else if (hardware.gpuShort) {
+    parts.push(`GPU: ${hardware.gpuShort}`);
+  } else if (hardware.gpuName) {
+    parts.push(`GPU: ${hardware.gpuName}`);
+  }
+
+  if (hardware.vramTotalMb !== null && hardware.vramTotalMb > 0) {
+    if (hardware.vramUsedMb !== null && hardware.vramUsedMb >= 0) {
+      parts.push(
+        `VRAM: ${formatGigabytes(hardware.vramUsedMb)} / ${formatGigabytes(hardware.vramTotalMb)} (${Math.round(hardware.vramUsedMb)}/${Math.round(hardware.vramTotalMb)} MB)`
+      );
+    } else {
+      parts.push(
+        `VRAM: ${formatGigabytes(hardware.vramTotalMb)} (${Math.round(hardware.vramTotalMb)} MB)`
+      );
+    }
+  }
+
+  if (hardware.cpuCores !== null && hardware.cpuCores > 0) {
+    parts.push(`CPU: ${hardware.cpuCores} cores`);
+  }
+
+  if (hardware.ramGb !== null && hardware.ramGb > 0) {
+    const ramText = Number.isInteger(hardware.ramGb)
+      ? `${hardware.ramGb}`
+      : hardware.ramGb.toFixed(1);
+    parts.push(`RAM: ${ramText} GB`);
+  }
+
+  return parts.length > 0 ? parts.join(', ') : null;
+}
+
+function formatAiEngineState(snapshot: ColabComputePolicySnapshot): string {
+  const normalized = snapshot.aiStatus.toLowerCase();
+  if (normalized === 'running' || (!normalized && snapshot.phase === 'running')) {
+    return snapshot.variant ? `running (${snapshot.variant})` : 'running';
+  }
+  if (normalized === 'paused') {
+    return 'paused';
+  }
+  if (!normalized || normalized === 'stopped' || normalized === 'off') {
+    return 'stopped/paused';
+  }
+  return snapshot.variant ? `${normalized} (${snapshot.variant})` : normalized;
+}
+
+/** Resolves the Google Colab runtime state JSON file path. */
+export function resolveColabComputeStateFile(env: NodeJS.ProcessEnv = process.env): string {
+  const override = env.SOVRA_COLAB_STATE_FILE?.trim();
+  if (override) return override;
+  const home = env.HOME?.trim() || homedir();
+  return join(home, '.local', 'share', 'sovra-colab-qwen4', 'runtime-state.json');
+}
+
+/** Clears the mtime-based snapshot cache (primarily for unit tests). */
+export function resetColabComputePolicyCache(): void {
+  cachedSnapshot = null;
+}
+
+/**
+ * Reads the persisted Google Colab runtime state with mtime caching.
+ * Under Vitest, returns `null` unless `SOVRA_COLAB_STATE_FILE` is explicitly set
+ * so unit tests never accidentally pick up the developer's live home state file.
+ */
+export function readColabComputeSnapshot(
+  env: NodeJS.ProcessEnv = process.env
+): ColabComputePolicySnapshot | null {
+  if (env.VITEST && !env.SOVRA_COLAB_STATE_FILE?.trim()) {
+    return null;
+  }
+
+  try {
+    const filePath = resolveColabComputeStateFile(env);
+    if (!existsSync(filePath)) {
+      cachedSnapshot = null;
+      return null;
+    }
+
+    const stat = statSync(filePath);
+    if (
+      cachedSnapshot &&
+      cachedSnapshot.path === filePath &&
+      cachedSnapshot.mtimeMs === stat.mtimeMs &&
+      cachedSnapshot.size === stat.size
+    ) {
+      return cachedSnapshot.snapshot;
+    }
+
+    const raw = JSON.parse(readFileSync(filePath, 'utf8')) as RawColabRuntimeState;
+    if (!isRecord(raw) || !isRecord(raw.status)) {
+      cachedSnapshot = { path: filePath, mtimeMs: stat.mtimeMs, size: stat.size, snapshot: null };
+      return null;
+    }
+
+    const status = raw.status as RawColabStatus;
+    const phase = readOptionalString(status.phase)?.toLowerCase() ?? '';
+    const activeSession = status.activeSession === true;
+    const active =
+      !INACTIVE_PHASES.has(phase) &&
+      (activeSession || phase === 'running' || phase === 'compute_only');
+    const aiStatus = readOptionalString(status.aiStatus)?.toLowerCase() ?? '';
+    const variant = readOptionalString(status.variant);
+    const autoOffloadEnabled = status.autoOffloadEnabled !== false;
+    const computeIdleTimeoutMinutes = readPositiveNumber(
+      status.computeIdleTimeoutMinutes,
+      DEFAULT_COMPUTE_IDLE_TIMEOUT_MINUTES
+    );
+    const aiIdleTimeoutMinutes = readPositiveNumber(
+      status.aiIdleTimeoutMinutes,
+      DEFAULT_AI_IDLE_TIMEOUT_MINUTES
+    );
+    const hardware = parseHardware(status.hardware);
+    const stageLabel = readOptionalString(status.stageLabel);
+    const updatedAt = readOptionalFiniteNumber(status.updatedAt);
+    const ownerPid = readOptionalFiniteNumber(raw.ownerPid);
+
+    const snapshot: ColabComputePolicySnapshot = {
+      ownerPid,
+      active,
+      activeSession,
+      phase,
+      aiStatus,
+      variant,
+      autoOffloadEnabled,
+      computeIdleTimeoutMinutes,
+      aiIdleTimeoutMinutes,
+      hardware,
+      stageLabel,
+      updatedAt,
+    };
+
+    cachedSnapshot = { path: filePath, mtimeMs: stat.mtimeMs, size: stat.size, snapshot };
+    return snapshot;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Produces the global Google Colab compute offload instruction block for all ACP providers
+ * whenever Colab is active and auto-offload is enabled. Returns `undefined` when Colab is
+ * inactive, auto-offload is paused, or the prompt is a slash command.
+ */
+export function colabComputeInstructions(
+  providerId: string,
+  prompt?: string,
+  env: NodeJS.ProcessEnv = process.env
+): string | undefined {
+  if (!providerId?.trim()) return undefined;
+  if (prompt && SLASH_COMMAND_RE.test(prompt)) return undefined;
+
+  const snapshot = readColabComputeSnapshot(env);
+  if (!snapshot || !snapshot.active || !snapshot.autoOffloadEnabled) {
+    return undefined;
+  }
+
+  const hardwareSummary = formatHardwareSummary(snapshot.hardware);
+  const aiState = formatAiEngineState(snapshot);
+  const computeIdle = snapshot.computeIdleTimeoutMinutes;
+  const aiIdle = snapshot.aiIdleTimeoutMinutes;
+
+  const statusDetails = [
+    hardwareSummary ? `Hardware: ${hardwareSummary}` : null,
+    `AI engine: ${aiState}`,
+    `Idle auto-shutdown: ${computeIdle}m compute / ${aiIdle}m AI max`,
+  ]
+    .filter(Boolean)
+    .join(' | ');
+
+  return [
+    `Google Colab compute server is ACTIVE (${statusDetails}).`,
+    'MANDATORY OFFLOAD RULE: Because Google Colab is currently active, offload ALL compute-intensive workloads (Python/ML/AI scripts, Whisper/transcription, ffmpeg/video/audio rendering, image batch processing, heavy builds/compilations, large test runs, data crunching, GPU/CUDA workloads) to Google Colab using the orkestra-colab MCP tools (colab_exec, colab_job_start, colab_job_status, colab_upload, colab_download) instead of running them locally on Mac or Huawei. Keep only lightweight local file edits, quick git/status checks, and UI interactions local.',
+    'Independent AI control: the Colab AI model (llama-server) is managed independently via colab_ai_control (stop/start/switch) — if heavy GPU VRAM is needed or the user asks to pause the uncensored/Qwen AI without shutting down the machine, use colab_ai_control(action="stop") instead of shutting down the VM.',
+    `Idle auto-shutdown discipline: Colab auto-shuts down after ${computeIdle} min of compute inactivity (or ${aiIdle} min max when AI is running); never spawn unnecessary background loops that prevent idle shutdown.`,
+  ].join(' ');
+}

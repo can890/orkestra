@@ -60,6 +60,7 @@ import type {
   SessionPromptResult,
 } from './cell-deps';
 import { CodexSubagentWatcher } from './codex-subagent-watcher';
+import { colabComputeInstructions } from './colab-compute-policy';
 import { ElicitationBroker } from './elicitation-broker';
 import { formatElicitationTranscriptSummary } from './elicitation-summary';
 import { antigravityLiveProgressInstructions } from './live-progress-policy';
@@ -1022,13 +1023,19 @@ export class SessionCell {
       this.deps.providerId,
       prompt.text
     );
+    const colabComputePolicy = colabComputeInstructions(this.deps.providerId, prompt.text);
     const liveProgressWithPeer = liveProgressPolicy
       ? [liveProgressPolicy, peerChatPolicy].filter(Boolean).join(' ')
       : undefined;
     const nativeOrPeer = liveProgressPolicy
       ? nativePolicy
       : [nativePolicy, peerChatPolicy].filter(Boolean).join(' ');
-    const hiddenContext = [prompt.hiddenContext, nativeOrPeer, liveProgressWithPeer]
+    const hiddenContext = [
+      prompt.hiddenContext,
+      nativeOrPeer,
+      liveProgressWithPeer,
+      colabComputePolicy,
+    ]
       .filter(Boolean)
       .join('\n\n');
     const attachments = prompt.attachments?.map((attachment, index) => ({

@@ -15,3 +15,17 @@ Compact, durable engineering invariants — keep additions concise and non-dupli
 3. **Multimodal Voice Path Attachment Parity**
    - Voice submission (`processVoiceClip`) must mirror `sendMessage` for bounded `attachments` forwarding across every layer: shared contract, remote-surface guard, backend service, and both Desktop and Mobile clients.
    - Clear pending attachments on the client only after confirmed send success, never before.
+
+## Colab Compute Offload & Dual-Layer Watchdog
+
+1. **Remote Background Jobs vs Local Watchdog**
+   - Separate in-flight local RPC counters from live remote background PIDs so detached remote jobs remain visible after RPC return.
+   - Re-probe live remote PIDs and remote last-activity immediately before triggering idle VM shutdown, preserving known counts across transient SSH probe failures.
+
+2. **Verify Session Liveness Before Emitting Active State**
+   - Sub-service stop operations (e.g., stopping `llama-server` without stopping the VM) must verify an active remote session before emitting `compute_only` / `activeSession: true`.
+   - VM-side shutdown loops must exit only on confirmed unassign success.
+
+3. **Test-Isolated Shared State Readers & Remote Surface Parity**
+   - Any synchronous state-file reader injected into `SessionCell` hidden context must skip default home paths under `VITEST` unless an explicit env-var override is set.
+   - Any new `remote-surface.ts` procedure must be mirrored simultaneously in mobile `wire-client.ts` and `agents/architecture/remote-access.md`.

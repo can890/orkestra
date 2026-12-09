@@ -1,0 +1,759 @@
+import { execFileSync } from 'node:child_process';
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import * as agentsRegistry from '../../registry';
+import {
+  assertValidColabSessionName,
+  buildVmGuardianScript,
+  parseColabHardwareOutput,
+  parseRemoteComputeActivityOutput,
+} from './compute';
+import {
+  beginColabComputeJob,
+  DEFAULT_AI_IDLE_MINUTES,
+  DEFAULT_COMPUTE_IDLE_MINUTES,
+  endColabComputeJob,
+  evaluateColabIdlePolicy,
+  getColabComputeConfig,
+  getColabQwenStatus,
+  isStopAiEngineIntent,
+  isStopMachineIntent,
+  noteRemoteBackgroundJobStarted,
+  recordColabAiActivity,
+  recordColabComputeActivity,
+  refreshColabQwenStatus,
+  resolveColabConfigPath,
+  resolveSharedStatePath,
+  setRemoteBackgroundJobCount,
+  startColabAiEngine,
+  startColabComputeVm,
+  startColabWatchdog,
+  stopColabAiEngine,
+  updateColabComputeConfig,
+} from './runtime';
+import { buildColabSshArgs } from './ssh';
+
+const MIN = 60_000;
+const tempDirs: string[] = [];
+const originalStateEnv = process.env.SOVRA_COLAB_STATE_FILE;
+const originalColabCliEnv = process.env.COLAB_CLI_PATH;
+
+function createIsolatedStateFile(): string {
+  const dir = mkdtempSync(join(tmpdir(), 'sovra-colab-test-'));
+  tempDirs.push(dir);
+  const statePath = join(dir, 'runtime-state.json');
+  process.env.SOVRA_COLAB_STATE_FILE = statePath;
+  return statePath;
+}
+
+function createFailingDummyColabCli(): string {
+  const dir = mkdtempSync(join(tmpdir(), 'sovra-colab-cli-'));
+  tempDirs.push(dir);
+  const binPath = join(dir, 'fake-colab');
+  writeFileSync(binPath, '#!/bin/sh\nexit 1\n', 'utf8');
+  chmodSync(binPath, 0o755);
+  process.env.COLAB_CLI_PATH = binPath;
+  return binPath;
+}
+
+afterEach(() => {
+  vi.useRealTimers();
+  if (originalStateEnv === undefined) {
+    delete process.env.SOVRA_COLAB_STATE_FILE;
+  } else {
+    process.env.SOVRA_COLAB_STATE_FILE = originalStateEnv;
+  }
+  if (originalColabCliEnv === undefined) {
+    delete process.env.COLAB_CLI_PATH;
+  } else {
+    process.env.COLAB_CLI_PATH = originalColabCliEnv;
+  }
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir) {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+describe('evaluateColabIdlePolicy', () => {
+  const baseNow = 1_700_000_000_000;
+
+  it('returns none with null countdowns when VM is stopped', () => {
+    const result = evaluateColabIdlePolicy({
+      now: baseNow,
+      activeSession: false,
+      aiRunning: false,
+      aiBusy: false,
+      activeComputeJobs: 0,
+      lastComputeActivityAt: baseNow - 90 * MIN,
+      lastAiActivityAt: baseNow - 90 * MIN,
+      computeIdleTimeoutMinutes: 30,
+      aiIdleTimeoutMinutes: 60,
+    });
+    expect(result).toEqual({
+      action: 'none',
+      reason: null,
+      computeIdleRemainingSec: null,
+      aiIdleRemainingSec: null,
+    });
+  });
+
+  it('keeps compute-only VM alive under 30 min idle', () => {
+    const result = evaluateColabIdlePolicy({
+      now: baseNow,
+      activeSession: true,
+      aiRunning: false,
+      aiBusy: false,
+      activeComputeJobs: 0,
+      lastComputeActivityAt: baseNow - 12 * MIN,
+      lastAiActivityAt: null,
+      computeIdleTimeoutMinutes: 30,
+      aiIdleTimeoutMinutes: 60,
+    });
+    expect(result.action).toBe('none');
+    expect(result.reason).toBeNull();
+    expect(result.computeIdleRemainingSec).toBe(18 * 60);
+    expect(result.aiIdleRemainingSec).toBeNull();
+  });
+
+  it('stops compute-only VM at or above 30 min idle', () => {
+    const result = evaluateColabIdlePolicy({
+      now: baseNow,
+      activeSession: true,
+      aiRunning: false,
+      aiBusy: false,
+      activeComputeJobs: 0,
+      lastComputeActivityAt: baseNow - 30 * MIN,
+      lastAiActivityAt: null,
+      computeIdleTimeoutMinutes: 30,
+      aiIdleTimeoutMinutes: 60,
+    });
+    expect(result.action).toBe('stop_vm');
+    expect(result.reason).toContain('30 dakikadır');
+    expect(result.computeIdleRemainingSec).toBe(0);
+    expect(result.aiIdleRemainingSec).toBeNull();
+  });
+
+  it('keeps compute-only VM alive while an active compute job is running', () => {
+    const result = evaluateColabIdlePolicy({
+      now: baseNow,
+      activeSession: true,
+      aiRunning: false,
+      aiBusy: false,
+      activeComputeJobs: 2,
+      lastComputeActivityAt: baseNow - 45 * MIN,
+      lastAiActivityAt: null,
+      computeIdleTimeoutMinutes: 30,
+      aiIdleTimeoutMinutes: 60,
+    });
+    expect(result.action).toBe('none');
+    expect(result.computeIdleRemainingSec).toBe(30 * 60);
+    expect(result.aiIdleRemainingSec).toBeNull();
+  });
+
+  it('keeps AI running under 60 min idle', () => {
+    const result = evaluateColabIdlePolicy({
+      now: baseNow,
+      activeSession: true,
+      aiRunning: true,
+      aiBusy: false,
+      activeComputeJobs: 0,
+      lastComputeActivityAt: baseNow - 40 * MIN,
+      lastAiActivityAt: baseNow - 40 * MIN,
+      computeIdleTimeoutMinutes: 30,
+      aiIdleTimeoutMinutes: 60,
+    });
+    expect(result.action).toBe('none');
+    expect(result.computeIdleRemainingSec).toBe(0);
+    expect(result.aiIdleRemainingSec).toBe(20 * 60);
+  });
+
+  it('keeps AI running at 65 min if slot is actively processing', () => {
+    const result = evaluateColabIdlePolicy({
+      now: baseNow,
+      activeSession: true,
+      aiRunning: true,
+      aiBusy: true,
+      activeComputeJobs: 0,
+      lastComputeActivityAt: baseNow - 65 * MIN,
+      lastAiActivityAt: baseNow - 65 * MIN,
+      computeIdleTimeoutMinutes: 30,
+      aiIdleTimeoutMinutes: 60,
+    });
+    expect(result.action).toBe('none');
+    expect(result.aiIdleRemainingSec).toBe(60 * 60);
+  });
+
+  it('stops entire VM when AI idle >= 60 min and no recent compute activity', () => {
+    const result = evaluateColabIdlePolicy({
+      now: baseNow,
+      activeSession: true,
+      aiRunning: true,
+      aiBusy: false,
+      activeComputeJobs: 0,
+      lastComputeActivityAt: baseNow - 60 * MIN,
+      lastAiActivityAt: baseNow - 60 * MIN,
+      computeIdleTimeoutMinutes: 30,
+      aiIdleTimeoutMinutes: 60,
+    });
+    expect(result.action).toBe('stop_vm');
+    expect(result.reason).toContain('60 dakikadır boşta');
+    expect(result.aiIdleRemainingSec).toBe(0);
+  });
+
+  it('stops ONLY AI engine when AI idle >= 60 min while a compute job is active', () => {
+    const result = evaluateColabIdlePolicy({
+      now: baseNow,
+      activeSession: true,
+      aiRunning: true,
+      aiBusy: false,
+      activeComputeJobs: 1,
+      lastComputeActivityAt: baseNow - 65 * MIN,
+      lastAiActivityAt: baseNow - 65 * MIN,
+      computeIdleTimeoutMinutes: 30,
+      aiIdleTimeoutMinutes: 60,
+    });
+    expect(result.action).toBe('stop_ai');
+    expect(result.reason).toContain('VRAM boşaltılmak');
+    expect(result.aiIdleRemainingSec).toBe(0);
+    expect(result.computeIdleRemainingSec).toBe(30 * 60);
+  });
+
+  it('stops ONLY AI engine when AI idle >= 60 min while compute activity was recent', () => {
+    const result = evaluateColabIdlePolicy({
+      now: baseNow,
+      activeSession: true,
+      aiRunning: true,
+      aiBusy: false,
+      activeComputeJobs: 0,
+      lastComputeActivityAt: baseNow - 10 * MIN,
+      lastAiActivityAt: baseNow - 61 * MIN,
+      computeIdleTimeoutMinutes: 30,
+      aiIdleTimeoutMinutes: 60,
+    });
+    expect(result.action).toBe('stop_ai');
+    expect(result.computeIdleRemainingSec).toBe(20 * 60);
+    expect(result.aiIdleRemainingSec).toBe(0);
+  });
+
+  it('respects custom compute and AI idle timeouts', () => {
+    const stopVmRes = evaluateColabIdlePolicy({
+      now: baseNow,
+      activeSession: true,
+      aiRunning: false,
+      aiBusy: false,
+      activeComputeJobs: 0,
+      lastComputeActivityAt: baseNow - 15 * MIN,
+      lastAiActivityAt: null,
+      computeIdleTimeoutMinutes: 15,
+      aiIdleTimeoutMinutes: 45,
+    });
+    expect(stopVmRes.action).toBe('stop_vm');
+
+    const stopAiRes = evaluateColabIdlePolicy({
+      now: baseNow,
+      activeSession: true,
+      aiRunning: true,
+      aiBusy: false,
+      activeComputeJobs: 0,
+      lastComputeActivityAt: baseNow - 5 * MIN,
+      lastAiActivityAt: baseNow - 45 * MIN,
+      computeIdleTimeoutMinutes: 15,
+      aiIdleTimeoutMinutes: 45,
+    });
+    expect(stopAiRes.action).toBe('stop_ai');
+    expect(stopAiRes.computeIdleRemainingSec).toBe(10 * 60);
+  });
+});
+
+describe('isStopAiEngineIntent', () => {
+  it('matches natural Turkish and slash stop-AI intents', () => {
+    expect(isStopAiEngineIntent('/ai-durdur')).toBe(true);
+    expect(isStopAiEngineIntent('/qwen-durdur')).toBe(true);
+    expect(isStopAiEngineIntent('yapay zekayı durdur')).toBe(true);
+    expect(isStopAiEngineIntent('sansürsüz modeli durdur')).toBe(true);
+    expect(isStopAiEngineIntent("qwen'i durdur")).toBe(true);
+    expect(isStopAiEngineIntent('ai durdur')).toBe(true);
+    expect(isStopAiEngineIntent('Sadece yapay zekayı durdur lütfen')).toBe(true);
+    expect(isStopAiEngineIntent("Colab'daki Qwen'i kapat")).toBe(true);
+  });
+
+  it('avoids false positives on machine-stop or normal coding prompts', () => {
+    expect(isStopAiEngineIntent('makineyi kapat')).toBe(false);
+    expect(isStopMachineIntent('makineyi kapat')).toBe(true);
+    expect(isStopAiEngineIntent('/colab-kapat')).toBe(false);
+    expect(isStopAiEngineIntent('Bu dosyadaki yapay zeka durdurma kodunu incele')).toBe(false);
+    expect(isStopAiEngineIntent("qwen'i durdurmak için hangi endpoint kullanılıyor?")).toBe(false);
+    expect(isStopAiEngineIntent('')).toBe(false);
+  });
+});
+
+describe('parseColabHardwareOutput', () => {
+  it('parses labeled nvidia-smi + nproc + free output accurately', () => {
+    const sample = [
+      'GPU:NVIDIA RTX PRO 6000 Blackwell Server Edition, 97887, 12450, 18',
+      'CPU:12',
+      'RAM:188978561024',
+    ].join('\n');
+    expect(parseColabHardwareOutput(sample)).toEqual({
+      gpuName: 'NVIDIA RTX PRO 6000 Blackwell Server Edition',
+      gpuShort: 'G4',
+      vramTotalMb: 97887,
+      vramUsedMb: 12450,
+      gpuUtilPct: 18,
+      cpuCores: 12,
+      ramGb: 176,
+    });
+  });
+
+  it('parses raw nvidia-smi, nproc, and free -b output', () => {
+    const sample = [
+      'NVIDIA H100 80GB HBM3, 81559, 41200, 64',
+      '26',
+      '               total        used        free      shared  buff/cache   available',
+      'Mem:    179851567104  1234567890 100000000000    12345678 60000000000 160000000000',
+    ].join('\n');
+    expect(parseColabHardwareOutput(sample)).toEqual({
+      gpuName: 'NVIDIA H100 80GB HBM3',
+      gpuShort: 'H100',
+      vramTotalMb: 81559,
+      vramUsedMb: 41200,
+      gpuUtilPct: 64,
+      cpuCores: 26,
+      ramGb: 167.5,
+    });
+  });
+
+  it('parses CPU-only output and returns null for empty input', () => {
+    expect(parseColabHardwareOutput('GPU:\nCPU:8\nRAM:54760833024\n')).toEqual({
+      gpuName: null,
+      gpuShort: 'CPU',
+      vramTotalMb: null,
+      vramUsedMb: null,
+      gpuUtilPct: null,
+      cpuCores: 8,
+      ramGb: 51,
+    });
+    expect(parseColabHardwareOutput('   ')).toBeNull();
+  });
+});
+
+describe('buildVmGuardianScript', () => {
+  it('generates valid Python 3 syntax with required Colab unassign, retry, AI-activity cleanup & dual-idle markers', () => {
+    const script = buildVmGuardianScript();
+    expect(script).toContain('/proc/1/environ');
+    expect(script).toContain('TBE_RUNTIME_ADDR');
+    expect(script).toContain('/unassign');
+    expect(script).toContain('llama-server');
+    expect(script).toContain('compute_idle_minutes');
+    expect(script).toContain('ai_idle_minutes');
+    expect(script).toContain('google.colab');
+
+    // Retries on failed unassign_colab_vm() instead of breaking unconditionally
+    expect(script).toContain('if unassign_colab_vm():');
+    expect(script).not.toMatch(/\n\s+unassign_colab_vm\(\)\n\s+break/);
+
+    // Clears stale last_ai_activity on stop_ai
+    expect(script).toContain('LAST_AI_ACTIVITY_PATH.unlink()');
+    expect(script).toContain('FileNotFoundError');
+
+    const dir = mkdtempSync(join(tmpdir(), 'sovra-guard-py-'));
+    tempDirs.push(dir);
+    const pyFile = join(dir, 'sovra-colab-guard.py');
+    writeFileSync(pyFile, script, 'utf8');
+    execFileSync('python3', ['-m', 'py_compile', pyFile], { stdio: 'pipe' });
+    execFileSync(
+      'python3',
+      ['-c', 'import sys; compile(open(sys.argv[1], encoding="utf-8").read(), sys.argv[1], "exec")', pyFile],
+      { stdio: 'pipe' }
+    );
+  });
+});
+
+describe('assertValidColabSessionName and buildColabSshArgs quoting', () => {
+  it('accepts valid session names and quotes colabBin with spaces plus session inside ProxyCommand', () => {
+    expect(assertValidColabSessionName('qwen4')).toBe('qwen4');
+    expect(assertValidColabSessionName('colab_job-1.2')).toBe('colab_job-1.2');
+
+    const args = buildColabSshArgs('/Users/selim/My Tools/colab', 'qwen4');
+    const proxyOpt = args.find((arg) => arg.startsWith('ProxyCommand='));
+    expect(proxyOpt).toBe(
+      "ProxyCommand='/Users/selim/My Tools/colab' ssh --proxy-mode --force -s 'qwen4'"
+    );
+  });
+
+  it('rejects shell metacharacters and whitespace in session names', () => {
+    const invalidSessions = [
+      'qwen4;rm -rf /',
+      'qwen4 && whoami',
+      '$(id)',
+      'qwen4`uname`',
+      'qwen 4',
+      '',
+      'qwen4/../../etc',
+    ];
+    for (const bad of invalidSessions) {
+      expect(() => assertValidColabSessionName(bad)).toThrow(/Geçersiz Colab oturum adı/);
+      expect(() => buildColabSshArgs('/usr/local/bin/colab', bad)).toThrow(
+        /Geçersiz Colab oturum adı/
+      );
+    }
+  });
+});
+
+describe('parseRemoteComputeActivityOutput', () => {
+  it('parses alive remote job count and epoch seconds into milliseconds', () => {
+    expect(
+      parseRemoteComputeActivityOutput('ACTIVE_JOBS:3\nLAST_ACTIVITY:1700000123\n')
+    ).toEqual({
+      activeJobs: 3,
+      lastActivityAt: 1_700_000_123_000,
+    });
+  });
+
+  it('handles zero jobs and missing timestamp cleanly', () => {
+    expect(parseRemoteComputeActivityOutput('ACTIVE_JOBS:0\nLAST_ACTIVITY:\n')).toEqual({
+      activeJobs: 0,
+      lastActivityAt: null,
+    });
+  });
+
+  it('returns null for empty or invalid output without ACTIVE_JOBS marker', () => {
+    expect(parseRemoteComputeActivityOutput('')).toBeNull();
+    expect(parseRemoteComputeActivityOutput('ssh: connection refused')).toBeNull();
+  });
+});
+
+describe('stopColabAiEngine on closed vs active VM', () => {
+  it('stays stopped with activeSession=false when no VM session exists', async () => {
+    createIsolatedStateFile();
+
+    const status = await stopColabAiEngine({
+      deps: {
+        runCommand: vi.fn(async (_file: string, args: string[]) => {
+          if (args[0] === 'usage') {
+            return {
+              stdout: 'Current balance: 1500.00 compute units\nUsage rate: 0.00/hr\nActive assignments: 0\n',
+              stderr: '',
+              code: 0,
+            };
+          }
+          if (args[0] === 'sessions') {
+            return { stdout: 'No active sessions.\n', stderr: '', code: 0 };
+          }
+          if (args[0] === 'ssh') {
+            return { stdout: '', stderr: 'session qwen4 not found', code: 1 };
+          }
+          return { stdout: '', stderr: '', code: 0 };
+        }),
+        inspectHardware: vi.fn(async () => null),
+        deployGuardian: vi.fn(async () => false),
+        inspectRemoteActivity: vi.fn(async () => null),
+      },
+    });
+
+    expect(status.phase).toBe('stopped');
+    expect(status.aiStatus).toBe('stopped');
+    expect(status.activeSession).toBe(false);
+    expect(status.tunnelOpen).toBe(false);
+    expect(status.serverHealthy).toBe(false);
+    expect(status.stageLabel).toBe('Colab makinesi kapalı');
+    expect(status.computeIdleRemainingSec).toBeNull();
+    expect(status.aiIdleRemainingSec).toBeNull();
+  });
+
+  it('transitions to compute_only when an active VM session exists', async () => {
+    createIsolatedStateFile();
+
+    const status = await stopColabAiEngine({
+      deps: {
+        runCommand: vi.fn(async (_file: string, args: string[]) => {
+          if (args[0] === 'usage') {
+            return {
+              stdout: 'Current balance: 1500.00 compute units\nUsage rate: 12.35/hr\nActive assignments: 1\n',
+              stderr: '',
+              code: 0,
+            };
+          }
+          if (args[0] === 'sessions') {
+            return { stdout: 'qwen4  G4  running\n', stderr: '', code: 0 };
+          }
+          return { stdout: '', stderr: '', code: 0 };
+        }),
+        inspectHardware: vi.fn(async () => ({
+          gpuName: 'NVIDIA RTX PRO 6000 Blackwell Server Edition',
+          gpuShort: 'G4',
+          vramTotalMb: 97887,
+          vramUsedMb: 1200,
+          gpuUtilPct: 5,
+          cpuCores: 12,
+          ramGb: 176,
+        })),
+        deployGuardian: vi.fn(async () => true),
+        inspectRemoteActivity: vi.fn(async () => ({
+          activeJobs: 1,
+          lastActivityAt: 1_700_000_500_000,
+        })),
+        now: () => 1_700_000_600_000,
+      },
+    });
+
+    expect(status.phase).toBe('compute_only');
+    expect(status.aiStatus).toBe('stopped');
+    expect(status.activeSession).toBe(true);
+    expect(status.tunnelOpen).toBe(false);
+    expect(status.serverHealthy).toBe(false);
+    expect(status.activeComputeJobs).toBe(1);
+    expect(status.vmGuardActive).toBe(true);
+  });
+});
+
+describe('remote background job tracking and host watchdog re-evaluation', () => {
+  it('separates in-flight local compute ops from remote background jobs', () => {
+    createIsolatedStateFile();
+    const t0 = 1_700_000_000_000;
+
+    expect(beginColabComputeJob(t0).activeComputeJobs).toBe(1);
+    expect(noteRemoteBackgroundJobStarted(t0 + 1000).activeComputeJobs).toBe(2);
+    expect(endColabComputeJob(t0 + 2000).activeComputeJobs).toBe(1);
+    expect(setRemoteBackgroundJobCount(0, t0 + 3000).activeComputeJobs).toBe(0);
+  });
+
+  it('prevents premature stop_vm during active remote jobs, preserves state on transient probe failure, and triggers stop_vm once remote jobs drop to 0', async () => {
+    vi.useFakeTimers();
+    createIsolatedStateFile();
+
+    let fakeNow = 1_700_000_000_000;
+    const stopVmMock = vi.fn(async () => getColabQwenStatus());
+    const stopAiMock = vi.fn(async () => getColabQwenStatus());
+    const onAutoStop = vi.fn();
+
+    // Seed active compute-only VM with initial activity at fakeNow
+    await refreshColabQwenStatus({
+      deps: {
+        checkHealth: async () => false,
+        runUsage: async () => ({
+          stdout: 'Current balance: 1200\nUsage rate: 12.35/hr\nActive assignments: 1\n',
+          stderr: '',
+          code: 0,
+        }),
+        inspectRemoteActivity: async () => ({
+          activeJobs: 1,
+          lastActivityAt: fakeNow,
+        }),
+        now: () => fakeNow,
+      },
+    });
+    expect(getColabQwenStatus().activeSession).toBe(true);
+    expect(getColabQwenStatus().activeComputeJobs).toBe(1);
+
+    let probeResult: { activeJobs: number; lastActivityAt: number | null } | null = {
+      activeJobs: 1,
+      lastActivityAt: fakeNow,
+    };
+    const inspectRemoteActivity = vi.fn(async () => probeResult);
+
+    const stopWatchdog = startColabWatchdog({
+      intervalMs: 1_000,
+      refreshEveryTicks: 100,
+      onAutoStop,
+      deps: {
+        inspectRemoteActivity,
+        fetchSlotUsage: async () => null,
+        ensureGuardian: async () => true,
+        stopAiEngine: stopAiMock,
+        stopVm: stopVmMock,
+        now: () => fakeNow,
+      },
+    });
+
+    try {
+      // 1) 45 min later: remote training job is STILL running -> MUST NOT stop VM
+      fakeNow += 45 * MIN;
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(inspectRemoteActivity).toHaveBeenCalledTimes(1);
+      expect(stopVmMock).not.toHaveBeenCalled();
+      expect(getColabQwenStatus().activeComputeJobs).toBe(1);
+
+      // 2) 40 min later: SSH probe transiently fails/times out -> MUST NOT falsely zero out known job
+      fakeNow += 40 * MIN;
+      probeResult = null;
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(stopVmMock).not.toHaveBeenCalled();
+      expect(getColabQwenStatus().activeComputeJobs).toBe(1);
+
+      // 3) Remote job finishes (activeJobs -> 0, lastActivityAt = fakeNow) -> activeComputeJobs drops to 0, still fresh so no stop yet
+      probeResult = { activeJobs: 0, lastActivityAt: fakeNow };
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(getColabQwenStatus().activeComputeJobs).toBe(0);
+      expect(stopVmMock).not.toHaveBeenCalled();
+
+      // 4) 31 min after job finished with 0 active jobs -> watchdog cleanly triggers stop_vm
+      fakeNow += 31 * MIN;
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(stopVmMock).toHaveBeenCalledTimes(1);
+      expect(onAutoStop).toHaveBeenCalledWith(
+        expect.objectContaining({ kind: 'stop_vm' })
+      );
+    } finally {
+      stopWatchdog();
+    }
+  });
+});
+
+describe('immediate starting state on startColabComputeVm and startColabAiEngine', () => {
+  it('immediately emits starting_vm before slow async CLI calls in startColabComputeVm', async () => {
+    createIsolatedStateFile();
+    createFailingDummyColabCli();
+
+    const promise = startColabComputeVm({ gpu: 'G4' });
+    const immediate = getColabQwenStatus();
+    expect(immediate.phase).toBe('starting_vm');
+
+    await expect(promise).rejects.toThrow();
+  });
+
+  it('immediately emits starting_server and aiStatus=starting before slow async CLI calls in startColabAiEngine', async () => {
+    createIsolatedStateFile();
+    createFailingDummyColabCli();
+
+    const promise = startColabAiEngine({ variant: 'original' });
+    const immediate = getColabQwenStatus();
+    expect(immediate.phase).toBe('starting_server');
+    expect(immediate.aiStatus).toBe('starting');
+
+    await expect(promise).rejects.toThrow();
+  });
+});
+
+describe('config persistence, clamping, and legacy state hydration', () => {
+  it('hydrates older state files missing new fields safely', () => {
+    const stateFile = createIsolatedStateFile();
+    const legacyState = {
+      ownerPid: 999_999,
+      status: {
+        phase: 'running',
+        variant: 'uncensored',
+        stageLabel: 'Colab G4 · Sansürsüz',
+        balanceUnits: 1200,
+        usageRatePerHour: 12.35,
+        activeSession: true,
+        tunnelOpen: true,
+        serverHealthy: true,
+        error: null,
+        updatedAt: Date.now() + 10_000,
+      },
+    };
+    writeFileSync(stateFile, JSON.stringify(legacyState), 'utf8');
+
+    expect(resolveSharedStatePath()).toBe(stateFile);
+    expect(resolveColabConfigPath()).toBe(join(join(stateFile, '..'), 'config.json'));
+
+    const status = getColabQwenStatus();
+    expect(status.phase).toBe('running');
+    expect(status.aiStatus).toBe('running');
+    expect(status.autoOffloadEnabled).toBe(true);
+    expect(status.computeIdleTimeoutMinutes).toBe(DEFAULT_COMPUTE_IDLE_MINUTES);
+    expect(status.aiIdleTimeoutMinutes).toBe(DEFAULT_AI_IDLE_MINUTES);
+    expect(status.activeComputeJobs).toBe(0);
+    expect(status.hardware).toBeNull();
+    expect(status.vmGuardActive).toBe(false);
+    expect(status.autoStopNotice).toBeNull();
+  });
+
+  it('clamps and persists compute config via updateColabComputeConfig', async () => {
+    createIsolatedStateFile();
+    const updated = await updateColabComputeConfig({
+      autoOffloadEnabled: false,
+      computeIdleTimeoutMinutes: 999,
+      aiIdleTimeoutMinutes: 1,
+    });
+
+    expect(updated.autoOffloadEnabled).toBe(false);
+    expect(updated.computeIdleTimeoutMinutes).toBe(240);
+    expect(updated.aiIdleTimeoutMinutes).toBe(5);
+
+    const configPath = resolveColabConfigPath();
+    expect(existsSync(configPath)).toBe(true);
+    const persisted = JSON.parse(readFileSync(configPath, 'utf8'));
+    expect(persisted).toEqual({
+      autoOffloadEnabled: false,
+      computeIdleTimeoutMinutes: 240,
+      aiIdleTimeoutMinutes: 5,
+    });
+    expect(getColabComputeConfig()).toEqual(persisted);
+
+    const lowClamped = await updateColabComputeConfig({
+      computeIdleTimeoutMinutes: 2,
+      aiIdleTimeoutMinutes: 500,
+    });
+    expect(lowClamped.computeIdleTimeoutMinutes).toBe(5);
+    expect(lowClamped.aiIdleTimeoutMinutes).toBe(120);
+  });
+
+  it('tracks compute jobs and activity timestamps cleanly', () => {
+    createIsolatedStateFile();
+    const t1 = 1_700_000_100_000;
+    const s1 = beginColabComputeJob(t1);
+    expect(s1.activeComputeJobs).toBe(1);
+    expect(s1.lastComputeActivityAt).toBe(t1);
+
+    const s2 = endColabComputeJob(t1 + 5000);
+    expect(s2.activeComputeJobs).toBe(0);
+    expect(s2.lastComputeActivityAt).toBe(t1 + 5000);
+
+    const s3 = recordColabAiActivity(t1 + 9000);
+    expect(s3.lastAiActivityAt).toBe(t1 + 9000);
+    expect(s3.lastComputeActivityAt).toBe(t1 + 9000);
+
+    const s4 = recordColabComputeActivity(t1 + 12_000);
+    expect(s4.lastComputeActivityAt).toBe(t1 + 12_000);
+    expect(s4.lastAiActivityAt).toBe(t1 + 9000);
+  });
+});
+
+describe('registry exports', () => {
+  it('re-exports all Colab runtime, watchdog, and compute APIs', () => {
+    const expectedFns = [
+      'ensureColabQwenReady',
+      'getColabQwenStatus',
+      'refreshColabQwenStatus',
+      'stopColabQwenRuntime',
+      'subscribeColabQwenStatus',
+      'isStopMachineIntent',
+      'isStopAiEngineIntent',
+      'stopColabAiEngine',
+      'startColabAiEngine',
+      'startColabComputeVm',
+      'updateColabComputeConfig',
+      'getColabComputeConfig',
+      'evaluateColabIdlePolicy',
+      'startColabWatchdog',
+      'ensureColabVmGuardian',
+      'buildVmGuardianScript',
+      'resolveSharedStatePath',
+      'resolveColabConfigPath',
+      'recordColabAiActivity',
+      'recordColabComputeActivity',
+      'beginColabComputeJob',
+      'endColabComputeJob',
+      'execOnColab',
+      'startColabJob',
+      'getColabJobStatus',
+      'stopColabJob',
+      'uploadToColab',
+      'downloadFromColab',
+      'inspectColabHardware',
+      'parseColabHardwareOutput',
+    ] as const;
+
+    for (const key of expectedFns) {
+      expect(typeof agentsRegistry[key]).toBe('function');
+    }
+    expect(agentsRegistry.DEFAULT_COMPUTE_IDLE_MINUTES).toBe(30);
+    expect(agentsRegistry.DEFAULT_AI_IDLE_MINUTES).toBe(60);
+  });
+});
