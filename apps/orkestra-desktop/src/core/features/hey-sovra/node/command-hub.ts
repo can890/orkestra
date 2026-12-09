@@ -16,11 +16,15 @@ import {
   type TeamCandidateAgent,
 } from '@core/features/orchestra/api/orchestra-team-blueprint';
 import type { ProviderUsage } from '@core/features/usage-limits/api/usage-limits';
-import type {
-  HeySovraDeviceActions,
-  MacMediaVolumeAction,
-  PersistedImageAttachment,
-  PhoneActionRequest,
+import {
+  HUAWEI_GUI_ENV,
+  HUAWEI_SSH_HOST,
+  normalizeComputerTarget,
+  type ComputerTarget,
+  type HeySovraDeviceActions,
+  type MacMediaVolumeAction,
+  type PersistedImageAttachment,
+  type PhoneActionRequest,
 } from './device-actions';
 import {
   HeySovraEcosystemActions,
@@ -80,7 +84,9 @@ export type CommandHubActionName =
   | 'calendar_today'
   | 'drive_find'
   | 'media_generate'
-  | 'hermes_bridge';
+  | 'hermes_bridge'
+  | 'youtube_play'
+  | 'computer_task';
 
 export const COMMAND_HUB_ACTION_NAMES: ReadonlySet<CommandHubActionName> = new Set([
   'list_active_chats',
@@ -115,6 +121,8 @@ export const COMMAND_HUB_ACTION_NAMES: ReadonlySet<CommandHubActionName> = new S
   'drive_find',
   'media_generate',
   'hermes_bridge',
+  'youtube_play',
+  'computer_task',
 ]);
 
 export type CommandHubChatSummary = {
@@ -271,6 +279,65 @@ function foldText(raw: string): string {
     .replace(/[^a-z0-9\s]+/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
+}
+
+const DESTRUCTIVE_COMPUTER_GOAL_RE =
+  /\b(sil|silin|sile|kaldir|bosalt|formatla|format at|satin al|ode|odeme|para gonder|havale|eft|mesaj gonder|mail gonder|e posta gonder|eposta gonder|mail at|tweet|paylas|yeniden baslat|kapat bilgisayari|bilgisayari kapat|rm|sudo|delete|remove|uninstall|purchase|buy)\b/;
+
+function foldGoal(raw: string): string {
+  return raw
+    .replace(/İ/g, 'i')
+    .replace(/I/g, 'i')
+    .toLocaleLowerCase('tr-TR')
+    .replace(/ı/g, 'i')
+    .replace(/ç/g, 'c')
+    .replace(/ğ/g, 'g')
+    .replace(/ö/g, 'o')
+    .replace(/ş/g, 's')
+    .replace(/ü/g, 'u')
+    .replace(/[^a-z0-9\s]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+/** Silme, satın alma, mesaj gönderme gibi geri alınamaz bilgisayar görevleri sesli onay ister. */
+export function isDestructiveComputerGoal(goal: string): boolean {
+  return DESTRUCTIVE_COMPUTER_GOAL_RE.test(foldGoal(goal));
+}
+
+/** Sesli bilgisayar görevi için ajana verilen kısa, eylem odaklı yönerge. */
+export function buildComputerTaskPrompt(target: ComputerTarget, goal: string): string {
+  const common = [
+    `Kullanıcının sesli komutu: "${goal}"`,
+    '',
+    'Bu bir sesli asistan görevi: soru sorma, plan anlatma, hemen yap ve olabildiğince hızlı bitir.',
+    'Kullanıcının dosyalarını silme, satın alma yapma, mesaj/e-posta gönderme gibi geri alınamaz işler yapma.',
+    'İş bitince yalnızca tek kısa Türkçe cümleyle ne yaptığını yaz (sesli okunacak).',
+  ];
+  if (target === 'mac') {
+    return [
+      "Sen kullanıcının Mac bilgisayarını yöneten bir operatörsün; görev Mac'in kendi ekranında yapılacak.",
+      ...common,
+      '',
+      'Nasıl yapılır:',
+      '- Uygulama açmak için kabukta `open -a "Uygulama Adı"` kullan (ör. `open -a YaSel`, `open -a "Google Chrome"`).',
+      '- Uygulamanın içindeki adımlar (menü, kütüphane, arama, film/video seçme, oynatma, tam ekran) için orkestra-computer araçlarını kullan: önce screenshot al, sonra click / type_text / key ile ilerle ve her adımdan sonra yeni screenshot ile doğrula.',
+      '- Web işleri (YouTube, site açma, arama) için orkestra-chrome araçlarını tercih et; YouTube videosunu tam ekran yapmak için oynatıcıdayken "f" tuşuna bas.',
+      '- Tam ekran: video oynatıcılarda genelde "f" tuşu veya çift tıklama, pencereler için Control+Command+F.',
+      '- Ekran kontrolü izni yoksa bunu tek cümleyle söyle ve dur.',
+    ].join('\n');
+  }
+  return [
+    "Sen kullanıcının evdeki Huawei Linux bilgisayarını (Ubuntu, GNOME Wayland masaüstü) yöneten bir operatörsün.",
+    ...common,
+    '',
+    'Nasıl yapılır:',
+    `- Huawei'ye \`ssh ${HUAWEI_SSH_HOST}\` ile bağlan (Mac'ten parolasız çalışır). Zaten Huawei üzerindeysen komutları doğrudan çalıştır.`,
+    `- Masaüstünde pencere/uygulama açacak her komuttan önce şu ortamı ver: \`${HUAWEI_GUI_ENV}\` ve uygulamayı \`nohup ... >/dev/null 2>&1 &\` ile arka planda başlat.`,
+    '- Uygulama açmak için `gtk-launch <masaüstü-dosyası>` (ör. `gtk-launch firefox`) veya doğrudan komutu kullan; web için `firefox --new-window <adres>`, tam ekran web için Firefox kapalıyken `firefox --kiosk <adres>`.',
+    '- Dosya, servis, betik ve terminal işlerini doğrudan kabukta yap; sunucudaki çalışan servisleri durdurma.',
+    '- Wayland oturumunda fare/klavye otomasyonu yoktur; tıklama gerektiren bir adımı yapamıyorsan en yakın komut satırı yolunu kullan ve bunu söyle.',
+  ].join('\n');
 }
 
 function readStringArg(args: Record<string, unknown>, ...keys: string[]): string {
@@ -636,6 +703,15 @@ export class HeySovraCommandHub {
         return this.handleGetUsageLimits();
       case 'update_voice_setting':
         return this.handleUpdateVoiceSetting(call.args, context.channel);
+      case 'youtube_play': {
+        const query = readStringArg(call.args, 'query', 'video', 'search', 'title', 'text');
+        const target = normalizeComputerTarget(readStringArg(call.args, 'target', 'device', 'host'));
+        const fullscreen = readBooleanArg(call.args, 'fullscreen', 'fullScreen') === true;
+        const res = await this.deps.deviceActions.youtubePlay({ query, target, fullscreen });
+        return { ok: res.ok, summary: res.summary, ...(res.data ? { data: res.data } : {}), stopLoop: true };
+      }
+      case 'computer_task':
+        return this.handleComputerTask(call.args, context);
       case 'mac_open_app': {
         const appName = readStringArg(call.args, 'appName', 'app', 'name');
         const res = await this.deps.deviceActions.macOpenApp(appName);
@@ -924,6 +1000,10 @@ export class HeySovraCommandHub {
         return 'media_generate_credit';
       }
     }
+    if (call.action === 'computer_task') {
+      const goal = readStringArg(call.args, 'goal', 'task', 'text', 'prompt', 'agentPrompt');
+      if (isDestructiveComputerGoal(goal)) return 'mac_shell_action';
+    }
     if (call.action === 'hermes_bridge') {
       const rawMode = readStringArg(call.args, 'mode', 'action', 'subAction').toLowerCase();
       if (rawMode === 'forward_note' || rawMode === 'forward' || rawMode === 'send') {
@@ -1117,6 +1197,55 @@ export class HeySovraCommandHub {
     return {
       ok: result.ok,
       summary: result.summary,
+      stopLoop: true,
+    };
+  }
+
+  /**
+   * "Mac'te / Huawei'de şunu yap" sesli komutu: ekranı görüp tıklayabilen (orkestra-computer +
+   * Chrome köprüsü) ya da Huawei'ye SSH ile bağlanan bir ajan görevini izin sormadan başlatır.
+   * Bitince izlenen görev duyurusuyla sonucu sesli bildirir.
+   */
+  private async handleComputerTask(
+    args: Record<string, unknown>,
+    context: CommandHubExecutionContext
+  ): Promise<CommandHubExecutionResult> {
+    if (!this.deps.ports.dispatchFreeChat) {
+      return { ok: false, summary: 'Bilgisayar görevi başlatma şu an kullanılamıyor.', stopLoop: true };
+    }
+    const goal = (readStringArg(args, 'goal', 'task', 'text', 'prompt', 'agentPrompt') || context.userText)
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (!goal) {
+      return { ok: false, summary: 'Bilgisayarda ne yapmamı istersin?', stopLoop: true };
+    }
+    const target = normalizeComputerTarget(readStringArg(args, 'target', 'device', 'host'));
+    if (target === 'mac' && !this.deps.deviceActions.isMacHost()) {
+      return {
+        ok: false,
+        summary: "Mac'i şu an bu bilgisayardan yönetemiyorum; telefonun Mac'e bağlıyken tekrar söyle.",
+        stopLoop: true,
+      };
+    }
+    const label = target === 'mac' ? 'Mac' : 'Huawei';
+    const dispatched = await this.deps.ports.dispatchFreeChat({
+      title: `${label}: ${goal.slice(0, 56)}`,
+      prompt: buildComputerTaskPrompt(target, goal),
+      channel: context.channel,
+      // Sesli komutta kimse izin düğmesine basamaz; riskli hedefler zaten güvenlik kapısından geçer.
+      permissionMode: 'bypass',
+    });
+    if (!dispatched.ok) {
+      return {
+        ok: false,
+        summary: `${label} görevini başlatamadım: ${dispatched.error}`,
+        stopLoop: true,
+      };
+    }
+    return {
+      ok: true,
+      summary: `Tamam, ${target === 'mac' ? "Mac'te" : "Huawei'de"} hallediyorum. Bitince haber veririm.`,
+      dispatchedTask: dispatched.task,
       stopLoop: true,
     };
   }

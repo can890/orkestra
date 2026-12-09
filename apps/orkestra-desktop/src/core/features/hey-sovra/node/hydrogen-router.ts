@@ -205,6 +205,8 @@ export const DIRECT_REPLY_ACTIONS: ReadonlySet<CommandHubActionName> = new Set([
   'list_active_chats',
   'media_generate',
   'hermes_bridge',
+  'youtube_play',
+  'computer_task',
 ]);
 
 const PHONE_INSPECT_SUBACTIONS = new Set(['screenshot', 'ui_tree', 'list_apps']);
@@ -1799,8 +1801,9 @@ function buildRouterPrompt(input: {
 
   if (input.allowActionCall) {
     rules.push(
-      '10. Araç/ekosistem ara adımı: {"intent":"action_call","reply":"","action":"list_active_chats"|"read_chat"|"steer_chat"|"cancel_chat"|"resolve_permission"|"dispatch_free_chat"|"create_project"|"schedule_reminder"|"create_automation"|"get_usage_limits"|"update_voice_setting"|"mac_open_app"|"mac_open_url"|"mac_media_volume"|"mac_clipboard_read"|"capture_screen"|"chrome_tabs"|"chrome_open"|"phone_action"|"web_lookup"|"atlas_note"|"atlas_add_open_item"|"atlas_close_open_item"|"atlas_handoff_status"|"atlas_ruya_search"|"tv_control"|"system_cockpit"|"gmail_triage"|"calendar_today"|"drive_find"|"media_generate"|"hermes_bridge","args":{...},"requiresConfirmation?":boolean}.',
+      '10. Araç/ekosistem ara adımı: {"intent":"action_call","reply":"","action":"list_active_chats"|"read_chat"|"steer_chat"|"cancel_chat"|"resolve_permission"|"dispatch_free_chat"|"create_project"|"schedule_reminder"|"create_automation"|"get_usage_limits"|"update_voice_setting"|"mac_open_app"|"mac_open_url"|"mac_media_volume"|"mac_clipboard_read"|"capture_screen"|"chrome_tabs"|"chrome_open"|"phone_action"|"web_lookup"|"atlas_note"|"atlas_add_open_item"|"atlas_close_open_item"|"atlas_handoff_status"|"atlas_ruya_search"|"tv_control"|"system_cockpit"|"gmail_triage"|"calendar_today"|"drive_find"|"media_generate"|"hermes_bridge"|"youtube_play"|"computer_task","args":{...},"requiresConfirmation?":boolean}.',
       '11. Ekosistem: tv_control({action,app?}), system_cockpit({target:"all"|"huawei"|"cansellerai"|"dropnio"|"merce"|"hermes"}), atlas_note({text,target?,tag?}), atlas_add_open_item({text}), atlas_close_open_item({id,result?}), atlas_handoff_status({mode,summary?,target?}), atlas_ruya_search({query,project?,provider?}), gmail_triage({query?,limit?}), calendar_today({}), drive_find({query}), media_generate({kind:"image"|"music"|"video",prompt,aspect?,title?,instrumental?}), hermes_bridge({mode:"status"|"forward_note",text?}).',
+      '12b. Bilgisayar kontrolü (Mac veya Huawei): youtube_play({query,target:"mac"|"huawei",fullscreen?:boolean}) — "YouTube\'dan/YouTube\'da X\'i aç/oynat" gibi tek video isteklerinde kullan; query yalnızca aranacak video/şarkı adıdır, "tam ekran" denirse fullscreen:true. computer_task({target:"mac"|"huawei",goal}) — bir uygulamanın içinde birden çok adım gerektiren her bilgisayar işi için kullan (ör. "Mac\'te YaSel\'i aç, kütüphaneden X filmini aç, tam ekran yap", "Huawei\'de şu klasörü aç / şu betiği çalıştır"); goal kullanıcının isteğinin eksiksiz, net Türkçe hâlidir. Hedef: "Mac\'ten/Mac\'te" → mac, "Huawei\'den/Huawei\'de/sunucuda" → huawei, hedef söylenmediyse mac. Tek bir Mac uygulamasını açmak için mac_open_app, tek bir siteyi açmak için mac_open_url yeterlidir; TV için tv_control kullan. Bu eylemlerde kullanıcıya soru sorma, hemen çalıştır.',
       '12. Telefon eylemi rehberi (phone_action): {operation:"open_app", app} | {operation:"dial_contact", target, contact?} | {operation:"set_alarm", hour, minute?, label?} | {operation:"set_timer", minutes?, seconds?, label?} | {operation:"navigate", destination, mode?} | {operation:"device_control", setting, control?, value} | {operation:"read_notifications"} | {operation:"screenshot"|"list_apps"|"ui_tree"}.'
     );
   } else if (actionResults.length > 0) {

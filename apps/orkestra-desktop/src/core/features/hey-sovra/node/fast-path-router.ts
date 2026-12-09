@@ -273,6 +273,85 @@ function matchMobileAppOrClockAction(cmd: string): CommandHubActionCall | null {
  * Belirsiz, proje görevi içeren, ekli veya çok adımlı cümlelerde `null` döner
  * ve işi doğrudan Hydrogen yönlendiricisine bırakır.
  */
+const YOUTUBE_WORD_RE = /^(?:youtube|yutub|yutup|youtub)$/;
+const YOUTUBE_SUFFIX_WORDS = new Set(['a', 'ya', 'da', 'de', 'dan', 'den', 'u', 'yu', 'i', 'yi', 'ta', 'tan']);
+const YOUTUBE_LEAD_FILLERS = new Set([
+  'git', 'gir', 'girip', 'ac', 'acip', 've', 'oradan', 'ordan', 'orada', 'orda', 'sonra', 'bir', 'bi',
+  'lutfen', 'hemen', 'icinden', 'uzerinden',
+]);
+const YOUTUBE_TRAIL_VERBS = new Set(['ac', 'oynat', 'baslat', 'cal', 'izlet', 'izle', 'goster', 'acar', 'misin']);
+const YOUTUBE_TRAIL_NOUNS = new Set([
+  'videosunu', 'videoyu', 'videosu', 'video', 'sarkisini', 'sarkiyi', 'sarkisi', 'klibini', 'klibi',
+  'parcasini', 'parcayi', 'fragmanini', 'fragmani', 'filmini', 'bolumunu', 'ilk', 'lutfen',
+]);
+const APOSTROPHE_SUFFIX_WORDS = new Set([
+  'a', 'e', 'ya', 'ye', 'da', 'de', 'ta', 'te', 'dan', 'den', 'tan', 'ten', 'u', 'yu', 'i', 'yi', 'nin', 'in',
+]);
+const COMPUTER_TARGET_WORD_RE =
+  /^(?:mac|macte|macten|macde|macden|macta|mactan|macbook|macbookta|macbooktan|huawei|huaweide|huaweiden|huaweiye|huaweida|huaweidan|huavei|huaveide|huaveiden|bilgisayarda|bilgisayardan)$/;
+
+/**
+ * "Mac'ten git YouTube'a gir, Tarkan Kuzu Kuzu'yu aç, tam ekran yap" gibi tek videolu YouTube
+ * isteklerini LLM'e gitmeden yakalar. Hedef söylenmezse Mac.
+ */
+export function matchYoutubePlay(cmd: string): CommandHubActionCall | null {
+  const words = cmd.split(' ').filter(Boolean);
+  const ytIndex = words.findIndex((w) => YOUTUBE_WORD_RE.test(w));
+  if (ytIndex < 0) return null;
+  // TV'deki YouTube uygulaması tv_control'e aittir.
+  if (words.some((w) => /^(?:tv|tvde|tvden|televizyon\w*)$/.test(w))) return null;
+
+  let target: 'mac' | 'huawei' = 'mac';
+  const fullscreen = /\btam\s*ekran/.test(cmd);
+  const rest: string[] = [];
+  for (let i = 0; i < words.length; i++) {
+    const w = words[i] as string;
+    if (COMPUTER_TARGET_WORD_RE.test(w)) {
+      if (w.startsWith('hua')) target = 'huawei';
+      // "Mac'ten" / "Huawei'den" kesme işaretinden ayrılmış eki de at.
+      if (APOSTROPHE_SUFFIX_WORDS.has(words[i + 1] ?? '')) i++;
+      continue;
+    }
+    if (i === ytIndex) continue;
+    // "youtube a / youtube dan" gibi ayrılmış ek parçası
+    if (i === ytIndex + 1 && YOUTUBE_SUFFIX_WORDS.has(w)) continue;
+    rest.push(w);
+  }
+  // "tam ekran (yap|olsun|ac)" ifadesini at
+  let text = rest.join(' ').replace(/\btam\s*ekran(?:\s+(?:yap|olsun|ac|et))?\b/g, ' ');
+  // "ve", "sonra" gibi bağlaçlarla bölünmüş ilk eylem cümlesini (ör. "youtube a gir ve") temizle
+  let tokens = text.split(' ').filter(Boolean);
+  while (tokens.length > 0 && YOUTUBE_LEAD_FILLERS.has(tokens[0] as string)) tokens.shift();
+  let hadPlayVerb = false;
+  while (tokens.length > 0) {
+    const last = tokens[tokens.length - 1] as string;
+    if (YOUTUBE_TRAIL_VERBS.has(last)) {
+      hadPlayVerb = true;
+      tokens.pop();
+      continue;
+    }
+    if (YOUTUBE_TRAIL_NOUNS.has(last) || YOUTUBE_LEAD_FILLERS.has(last)) {
+      tokens.pop();
+      continue;
+    }
+    break;
+  }
+  // Yalnız "... aç / oynat / başlat" ile biten açma istekleri (ör. "YouTube ne zaman kuruldu" değil).
+  if (!hadPlayVerb) return null;
+  // "Kuzu Kuzu'yu" gibi sondaki kesme eki parçalarını sorgudan at.
+  while (tokens.length > 1 && APOSTROPHE_SUFFIX_WORDS.has(tokens[tokens.length - 1] as string)) tokens.pop();
+  // Ortada kalan "ve ac" / "sonra oynat" kalıplarını da temizle.
+  tokens = tokens.filter((t, idx) => !(YOUTUBE_LEAD_FILLERS.has(t) && (idx === 0 || idx === tokens.length - 1)));
+  // Arama sorgusundan sonra gelen ikinci cümleyi (ör. "... ac ve ses ac") reddetme: yalnız tek istek.
+  text = tokens.join(' ').trim();
+  if (!text || tokens.length > 10) return null;
+  if (tokens.some((t) => YOUTUBE_TRAIL_VERBS.has(t) && t !== 'cal')) return null;
+  return {
+    action: 'youtube_play',
+    args: { query: text, target, ...(fullscreen ? { fullscreen: true } : {}) },
+  };
+}
+
 export function matchFastPath(input: FastPathMatchInput): FastPathMatch | null {
   const raw = input.userText.trim();
   if (!raw) return null;
@@ -316,6 +395,12 @@ export function matchFastPath(input: FastPathMatchInput): FastPathMatch | null {
 
   const cmd = stripVocativePrefix(foldedFull);
   if (!cmd) return null;
+
+  // YouTube'da tek video açma ("git", "ve" gibi sözcükler içerse de) LLM'siz anında çalışır.
+  const youtubeCall = matchYoutubePlay(cmd);
+  if (youtubeCall) {
+    return { kind: 'action_call', actionCall: youtubeCall };
+  }
 
   // Proje/kodlama işi veya çok adımlı bağlaç içeren cümleleri Hydrogen'e bırak.
   if (PROJECT_OR_TASK_GUARD_RE.test(cmd) || MULTI_PART_CONNECTOR_RE.test(cmd)) {

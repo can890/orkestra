@@ -208,6 +208,42 @@ function foldAscii(raw: string): string {
     .trim();
 }
 
+/** Sesli bilgisayar kontrolünde hedef makine: kullanıcının Mac'i veya evdeki Huawei Linux bilgisayarı. */
+export type ComputerTarget = 'mac' | 'huawei';
+
+/** Mac'teki `~/.ssh/config` içinde tanımlı Huawei SSH takma adı. */
+export const HUAWEI_SSH_HOST = 'huawei';
+
+/** Huawei'deki etkin GNOME (Wayland) masaüstü oturumuna komut göndermek için gereken ortam. */
+export const HUAWEI_GUI_ENV =
+  'export XDG_RUNTIME_DIR=/run/user/1000 WAYLAND_DISPLAY=wayland-0 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus;';
+
+const YOUTUBE_VIDEO_ID_RE = /"videoId":"([A-Za-z0-9_-]{11})"/;
+const SHELL_SAFE_URL_RE = /^https:\/\/[A-Za-z0-9:/?=&%._~+-]+$/;
+
+/** "Huawei'den", "huaweide", "linux", "sunucuda" gibi ifadeleri hedefe çevirir; aksi halde Mac. */
+export function normalizeComputerTarget(raw: string): ComputerTarget {
+  const folded = foldAscii(raw);
+  if (/(huawei|huavei|hauwei|huawey|linux|sunucu|server)/.test(folded)) return 'huawei';
+  return 'mac';
+}
+
+/** YouTube arama sonuç sayfasındaki ilk video kimliğini çıkarır (API anahtarı gerekmez). */
+export function parseFirstYoutubeVideoId(html: string): string | null {
+  const match = YOUTUBE_VIDEO_ID_RE.exec(html);
+  return match?.[1] ?? null;
+}
+
+/** Kabuğa tek tırnak içinde güvenle verilebilecek https adresi mi? */
+export function isShellSafeHttpsUrl(url: string): boolean {
+  return SHELL_SAFE_URL_RE.test(url) && url.length <= 512;
+}
+
+/** `encodeURIComponent` tek tırnak ve parantezleri kodlamaz; kabuk için onları da kodlar. */
+function encodeQueryStrict(value: string): string {
+  return encodeURIComponent(value).replace(/[!'()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
+}
+
 /**
  * macOS uygulama adını doğrular ve Türkçe takma adları gerçek uygulama adlarına çevirir.
  * Yol ayırıcı, `..`, baştaki `-` veya kabuk meta karakteri taşıyan adlar reddedilir.
@@ -498,6 +534,155 @@ export class HeySovraDeviceActions {
       return {
         ok: false,
         error: `Pano okunamadı: ${error instanceof Error ? error.message : String(error)}`,
+      };
+    }
+  }
+
+  /** Bu Sovra örneği macOS üzerinde mi çalışıyor (Mac ekranı doğrudan yönetilebilir mi)? */
+  isMacHost(): boolean {
+    return this.platform === 'darwin';
+  }
+
+  /** YouTube'da aramayı yapıp ilk videonun izleme adresini bulur; bulunamazsa `null`. */
+  async findYoutubeVideo(query: string): Promise<{ videoId: string; url: string } | null> {
+    const q = query.replace(/\s+/g, ' ').trim();
+    if (!q) return null;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), WEB_LOOKUP_TIMEOUT_MS);
+    try {
+      const res = await this.fetchFn(
+        `https://www.youtube.com/results?search_query=${encodeQueryStrict(q)}&hl=tr&gl=TR`,
+        {
+          signal: controller.signal,
+          headers: {
+            'User-Agent':
+              'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36',
+            'Accept-Language': 'tr-TR,tr;q=0.9,en;q=0.8',
+          },
+        }
+      );
+      if (!res.ok) return null;
+      const videoId = parseFirstYoutubeVideoId(await res.text());
+      return videoId ? { videoId, url: `https://www.youtube.com/watch?v=${videoId}` } : null;
+    } catch {
+      return null;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  /**
+   * "YouTube'dan X'i aç" komutu: ilk videoyu bulur ve hedef makinede açar (Mac'te Chrome,
+   * Huawei'de Firefox). İstenirse oynatıcıyı tam ekrana alır.
+   */
+  async youtubePlay(input: {
+    query: string;
+    target: ComputerTarget;
+    fullscreen?: boolean;
+  }): Promise<DeviceActionResult> {
+    const query = input.query.replace(/\s+/g, ' ').trim();
+    if (!query) {
+      return { ok: false, summary: "YouTube'da hangi videoyu açayım?" };
+    }
+    const fullscreen = input.fullscreen === true;
+    const video = await this.findYoutubeVideo(query);
+    const url = video
+      ? `${video.url}&autoplay=1`
+      : `https://www.youtube.com/results?search_query=${encodeQueryStrict(query)}`;
+    const label = video ? `"${query}" videosunu` : `"${query}" için YouTube aramasını`;
+
+    if (input.target === 'huawei') {
+      if (!isShellSafeHttpsUrl(url)) {
+        return { ok: false, summary: 'Bu video adresini Huawei’de güvenle açamadım.' };
+      }
+      const kiosk = fullscreen ? 'firefox --kiosk' : 'firefox --new-window';
+      const script =
+        `${HUAWEI_GUI_ENV} ` +
+        `if pgrep -x firefox >/dev/null 2>&1; then nohup firefox --new-window '${url}' >/dev/null 2>&1 & ` +
+        `else nohup ${kiosk} '${url}' >/dev/null 2>&1 & fi; sleep 1; echo ok`;
+      const ran = await this.runOnHuawei(script, 20_000);
+      if (!ran.ok) return { ok: false, summary: ran.summary };
+      return {
+        ok: true,
+        summary: `${label} Huawei'nin ekranında açtım.`,
+        data: { url, target: 'huawei', ...(video ? { videoId: video.videoId } : {}) },
+      };
+    }
+
+    if (this.platform !== 'darwin') {
+      return {
+        ok: false,
+        summary: "Mac'i şu an bu bilgisayardan yönetemiyorum; telefonun Mac'e bağlıyken tekrar söyle.",
+      };
+    }
+    const opened = await this.chromeOpen(url);
+    if (!opened.ok) return opened;
+    let fullscreenDone = false;
+    if (video && fullscreen) {
+      fullscreenDone = await this.macVideoFullscreen();
+    }
+    return {
+      ok: true,
+      summary: `${label} Mac'te açtım${fullscreenDone ? ' ve tam ekran yaptım' : ''}.`,
+      data: { url, target: 'mac', ...(video ? { videoId: video.videoId } : {}) },
+    };
+  }
+
+  /** Mac'te öndeki Chrome sekmesindeki YouTube oynatıcısını "f" tuşuyla tam ekrana alır. */
+  private async macVideoFullscreen(): Promise<boolean> {
+    await new Promise((resolve) => setTimeout(resolve, 3_000));
+    if (this.deps.chromeBridge) {
+      try {
+        const status = await this.deps.chromeBridge.getStatus();
+        if (status.enabled && status.connected) {
+          const res = await this.deps.chromeBridge.runTool('press_key', { key: 'f' });
+          if (!res.isError) return true;
+        }
+      } catch {
+        // AppleScript yedeğine düş.
+      }
+    }
+    try {
+      await this.execFile(
+        'osascript',
+        [
+          '-e',
+          'tell application "Google Chrome" to activate',
+          '-e',
+          'delay 0.4',
+          '-e',
+          'tell application "System Events" to keystroke "f"',
+        ],
+        { timeout: 6_000 }
+      );
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Huawei'de kabuk betiği çalıştırır: Sovra zaten Huawei'de (Linux) çalışıyorsa yerelde,
+   * Mac'te çalışıyorsa SSH ile. Betik çağıran tarafından doğrulanmış sabit parçalardan oluşur.
+   */
+  async runOnHuawei(
+    script: string,
+    timeoutMs = 20_000
+  ): Promise<{ ok: boolean; summary: string; stdout?: string }> {
+    try {
+      const { stdout } =
+        this.platform === 'linux'
+          ? await this.execFile('bash', ['-lc', script], { timeout: timeoutMs })
+          : await this.execFile(
+              'ssh',
+              ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=8', HUAWEI_SSH_HOST, script],
+              { timeout: timeoutMs }
+            );
+      return { ok: true, summary: 'ok', stdout };
+    } catch (error) {
+      return {
+        ok: false,
+        summary: `Huawei'ye ulaşamadım: ${error instanceof Error ? error.message.split('\n')[0] : String(error)}`,
       };
     }
   }
