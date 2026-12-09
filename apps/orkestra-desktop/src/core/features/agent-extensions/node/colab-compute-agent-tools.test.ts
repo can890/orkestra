@@ -90,6 +90,7 @@ function makeSampleStatus(overrides: Record<string, unknown> = {}) {
     measuredRatesPerHour: {},
     sessionStartBalance: null,
     account: null,
+    session: null,
     accounts: [],
     ...overrides,
   };

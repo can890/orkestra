@@ -17,6 +17,8 @@ export interface ColabWorkSlotStatus {
   active: boolean;
   phase: ColabWorkSlotPhase;
   account: string | null;
+  /** Çalışma makinesinin Colab oturum adı (yeni açılırsa sovra-is; devralındıysa eski adı). */
+  session: string;
   machine: ColabGpuTier | null;
   stageLabel: string;
   error: string | null;
@@ -41,6 +43,7 @@ export function defaultColabWorkSlotStatus(): ColabWorkSlotStatus {
     active: false,
     phase: 'stopped',
     account: null,
+    session: COLAB_WORK_SESSION,
     machine: null,
     stageLabel: 'Çalışma makinesi kapalı',
     error: null,
@@ -57,7 +60,11 @@ export function readColabWorkSlotStatus(): ColabWorkSlotStatus {
     const file = resolveColabWorkSlotPath();
     if (!existsSync(file)) return defaultColabWorkSlotStatus();
     const raw = JSON.parse(readFileSync(file, 'utf8')) as Partial<ColabWorkSlotStatus>;
-    return { ...defaultColabWorkSlotStatus(), ...raw, active: raw.active === true };
+    const session =
+      typeof raw.session === 'string' && /^[A-Za-z0-9._-]+$/.test(raw.session)
+        ? raw.session
+        : COLAB_WORK_SESSION;
+    return { ...defaultColabWorkSlotStatus(), ...raw, session, active: raw.active === true };
   } catch {
     return defaultColabWorkSlotStatus();
   }

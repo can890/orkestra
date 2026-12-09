@@ -77,6 +77,7 @@ export {
 } from './impl/qwen-colab/accounts';
 
 export {
+  adoptMainMachineAsWorkSlot,
   COLAB_WORK_SESSION,
   getColabWorkSlotStatus,
   refreshColabWorkSlot,

@@ -63,6 +63,8 @@ export {
 };
 
 export const COLAB_QWEN_SESSION = 'qwen4';
+/** Açık makine çalışma alanına devredilince yeni yapay zekâ makinesi bu adla açılır. */
+export const COLAB_ALT_MAIN_SESSION = 'sovra-ai';
 export const COLAB_QWEN_PORT = 8099;
 export const COLAB_QWEN_BASE_URL = `http://127.0.0.1:${COLAB_QWEN_PORT}`;
 export const COLAB_QWEN_DEFAULT_CONTEXT_WINDOW = 262_144;
@@ -146,6 +148,8 @@ export interface ColabQwenStatus {
   sessionStartBalance: number | null;
   /** Ana (AI / ortak) makinenin açıldığı Colab hesabı; null = ana hesap. */
   account: string | null;
+  /** Ana makinenin Colab oturum adı; null = qwen4. Açık makine çalışma alanına devredilince değişir. */
+  session: string | null;
   /** Bağlı Colab hesapları ve bakiyeleri (yenilemede güncellenir). */
   accounts: ColabAccountInfo[];
 }
@@ -418,6 +422,7 @@ function createDefaultStatus(config: ColabComputeConfig): ColabQwenStatus {
     measuredRatesPerHour: readMeasuredRatesFromDisk(),
     sessionStartBalance: null,
     account: null,
+    session: null,
     accounts: [],
   };
 }
@@ -556,6 +561,8 @@ function hydrateStatus(
         ? raw.sessionStartBalance
         : null,
     account: typeof raw.account === 'string' && raw.account ? raw.account : null,
+    session:
+      typeof raw.session === 'string' && /^[A-Za-z0-9._-]+$/.test(raw.session) ? raw.session : null,
     accounts: Array.isArray(raw.accounts) ? (raw.accounts as ColabAccountInfo[]) : [],
   };
 }
@@ -869,6 +876,60 @@ export function syncActiveComputeJobsCount(count: number, now = Date.now()): Col
   return setRemoteBackgroundJobCount(count, now);
 }
 
+function mainSession(): string {
+  return currentStatus.session ?? COLAB_QWEN_SESSION;
+}
+
+export function getMainColabSession(): string {
+  return mainSession();
+}
+
+/**
+ * Açık ana makineyi kapatmadan çalışma alanına devreder: makine olduğu gibi açık kalır, ana
+ * (yapay zekâ) taraf boşalır ve bir sonraki makinesini başka bir oturum adıyla açar.
+ * Yapay zekâ çalışıyorsa ya da makine hazırlanıyorsa devredilmez (null).
+ */
+export function releaseMainMachineForWork(): {
+  account: string | null;
+  machine: ColabGpuTier | null;
+  session: string;
+  hardware: ColabHardwareInfo | null;
+  guardActive: boolean;
+  startBalance: number | null;
+} | null {
+  const status = getColabQwenStatus();
+  const aiRunning = status.aiStatus === 'running' || status.serverHealthy;
+  if (!status.activeSession || aiRunning || isBusyPhase(status.phase)) return null;
+  const released = {
+    account: status.account,
+    machine: status.machine,
+    session: mainSession(),
+    hardware: status.hardware,
+    guardActive: status.vmGuardActive,
+    startBalance: status.sessionStartBalance,
+  };
+  stopLocalTunnel();
+  emitStatus({
+    session: released.session === COLAB_QWEN_SESSION ? COLAB_ALT_MAIN_SESSION : COLAB_QWEN_SESSION,
+    phase: 'stopped',
+    aiStatus: 'stopped',
+    stageLabel: 'Yapay zekâ makinesi kapalı',
+    activeSession: false,
+    tunnelOpen: false,
+    serverHealthy: false,
+    hardware: null,
+    vmGuardActive: false,
+    machine: null,
+    sessionStartBalance: null,
+    activeComputeJobs: 0,
+    lastComputeActivityAt: null,
+    lastAiActivityAt: null,
+    autoStopNotice: null,
+    error: null,
+  });
+  return released;
+}
+
 /** Ana (AI / ortak) makinenin hesabına ait Colab CLI komutu. */
 export function mainColabBinary(): string {
   return resolveColabAccountBinary(currentStatus.account, resolveColabBinary());
@@ -899,8 +960,8 @@ async function prepareMainAccount(requested?: string | null): Promise<void> {
     });
     const oldBin = mainColabBinary();
     stopLocalTunnel();
-    await closeColabSshMaster(oldBin, COLAB_QWEN_SESSION).catch(() => undefined);
-    await execFileAsync(oldBin, ['stop', '-s', COLAB_QWEN_SESSION], { timeoutMs: 45_000 }).catch(
+    await closeColabSshMaster(oldBin, mainSession()).catch(() => undefined);
+    await execFileAsync(oldBin, ['stop', '-s', mainSession()], { timeoutMs: 45_000 }).catch(
       () => undefined
     );
     emitStatus({
@@ -1093,11 +1154,9 @@ const COLAB_QWEN_FORWARD_SPEC = `127.0.0.1:${COLAB_QWEN_PORT}:127.0.0.1:${COLAB_
 function stopLocalTunnel(): void {
   if (muxTunnelActive) {
     muxTunnelActive = false;
-    void cancelColabSshForward(
-      mainColabBinary(),
-      COLAB_QWEN_SESSION,
-      COLAB_QWEN_FORWARD_SPEC
-    ).catch(() => undefined);
+    void cancelColabSshForward(mainColabBinary(), mainSession(), COLAB_QWEN_FORWARD_SPEC).catch(
+      () => undefined
+    );
   }
   if (!tunnelProcess) return;
   const proc = tunnelProcess;
@@ -1124,7 +1183,7 @@ function emitTunnelLost(): void {
 
 // Tünel ana SSH bağlantısının içinde yaşar; ana bağlantı düşerse tünel de gider.
 subscribeColabSshMasterExit((session) => {
-  if (session !== COLAB_QWEN_SESSION || !muxTunnelActive) return;
+  if (session !== mainSession() || !muxTunnelActive) return;
   muxTunnelActive = false;
   emitTunnelLost();
 });
@@ -1135,9 +1194,9 @@ subscribeColabSshMasterExit((session) => {
  * (motor yükleme, durum kontrolü) koparıyor ya da 429 ile reddediliyordu.
  */
 async function openMultiplexedTunnel(colabBin: string): Promise<boolean> {
-  const ready = await ensureColabSshMaster(colabBin, COLAB_QWEN_SESSION).catch(() => false);
+  const ready = await ensureColabSshMaster(colabBin, mainSession()).catch(() => false);
   if (!ready) return false;
-  const forward = await addColabSshForward(colabBin, COLAB_QWEN_SESSION, COLAB_QWEN_FORWARD_SPEC);
+  const forward = await addColabSshForward(colabBin, mainSession(), COLAB_QWEN_FORWARD_SPEC);
   if (!forward.ok) {
     throw new Error(`Colab tüneli açılamadı: ${forward.stderr.trim() || 'yönlendirme reddedildi'}`);
   }
@@ -1159,7 +1218,7 @@ async function openLocalTunnelAttempt(colabBin: string, force: boolean): Promise
       [
         ...buildColabSshArgs(
           colabBin,
-          COLAB_QWEN_SESSION,
+          mainSession(),
           [
             '-o',
             'ExitOnForwardFailure=yes',
@@ -1272,7 +1331,7 @@ export async function ensureColabVmGuardian(options?: {
 }): Promise<boolean> {
   const status = getColabQwenStatus();
   const colabBin = mainColabBinary();
-  const ok = await deployColabVmGuardianViaSsh(colabBin, COLAB_QWEN_SESSION, {
+  const ok = await deployColabVmGuardianViaSsh(colabBin, mainSession(), {
     computeIdleTimeoutMinutes: status.computeIdleTimeoutMinutes,
     aiIdleTimeoutMinutes: status.aiIdleTimeoutMinutes,
     touchComputeActivity: options?.touchComputeActivity,
@@ -1300,7 +1359,7 @@ export async function updateColabComputeConfig(
 
   if (current.activeSession) {
     const colabBin = mainColabBinary();
-    const pushed = await pushColabVmGuardianConfigViaSsh(colabBin, COLAB_QWEN_SESSION, {
+    const pushed = await pushColabVmGuardianConfigViaSsh(colabBin, mainSession(), {
       computeIdleTimeoutMinutes: nextConfig.computeIdleTimeoutMinutes,
       aiIdleTimeoutMinutes: nextConfig.aiIdleTimeoutMinutes,
     }).catch(() => false);
@@ -1368,7 +1427,7 @@ export async function refreshColabQwenStatus(
     if (runSessions) {
       const listed = await runSessions(colabBin);
       activeSession =
-        listed.code === 0 ? new RegExp(`\\[${COLAB_QWEN_SESSION}\\]`).test(listed.stdout) : false;
+        listed.code === 0 ? new RegExp(`\\[${mainSession()}\\]`).test(listed.stdout) : false;
     } else {
       activeSession = (parsed?.activeAssignments ?? 0) > 1;
     }
@@ -1377,7 +1436,7 @@ export async function refreshColabQwenStatus(
   if (activeSession && machine === null && runSessions) {
     const sessionsRes = await runSessions(colabBin);
     if (sessionsRes.code === 0) {
-      machine = parseColabSessionMachine(sessionsRes.stdout, COLAB_QWEN_SESSION);
+      machine = parseColabSessionMachine(sessionsRes.stdout, mainSession());
     }
   }
   const learnedRates = activeSession
@@ -1390,9 +1449,7 @@ export async function refreshColabQwenStatus(
 
   let remoteActivity: RemoteComputeActivity | null = null;
   if (activeSession && !options.skipRemoteActivityProbe) {
-    remoteActivity = await inspectRemoteActivity(colabBin, COLAB_QWEN_SESSION, 12_000).catch(
-      () => null
-    );
+    remoteActivity = await inspectRemoteActivity(colabBin, mainSession(), 12_000).catch(() => null);
     if (remoteActivity !== null) {
       remoteActiveBackgroundJobs = Math.max(0, Math.round(remoteActivity.activeJobs));
     }
@@ -1497,9 +1554,9 @@ async function runProvisionSequence(
   // Mevcut qwen4 oturumu açık mı kontrol et; değilse G4 → H100 → A100 sırasıyla dene.
   const sessionsRes = await execFileAsync(colabBin, ['sessions'], { timeoutMs: 25_000 });
   const hasSession =
-    sessionsRes.code === 0 && new RegExp(`\\b${COLAB_QWEN_SESSION}\\b`).test(sessionsRes.stdout);
+    sessionsRes.code === 0 && new RegExp(`\\b${mainSession()}\\b`).test(sessionsRes.stdout);
   let provisionMachine: ColabGpuTier | null = hasSession
-    ? parseColabSessionMachine(sessionsRes.stdout, COLAB_QWEN_SESSION)
+    ? parseColabSessionMachine(sessionsRes.stdout, mainSession())
     : null;
 
   if (hasSession && !isAiCapableColabMachine(provisionMachine)) {
@@ -1528,7 +1585,7 @@ async function runProvisionSequence(
                 : `${gpu} ekran kartı deneniyor (${variantLabel})...`,
         error: null,
       });
-      const newRes = await execFileAsync(colabBin, buildColabNewArgs(COLAB_QWEN_SESSION, gpu), {
+      const newRes = await execFileAsync(colabBin, buildColabNewArgs(mainSession(), gpu), {
         timeoutMs: 85_000,
       });
       if (newRes.code === 0) {
@@ -1568,7 +1625,7 @@ async function runProvisionSequence(
 
   const checkBin = await runColabSshCommand(
     colabBin,
-    COLAB_QWEN_SESSION,
+    mainSession(),
     [
       'CAP=$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader | head -n1 | tr -d " ."); VRAM=$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits | head -n1 | tr -d " "); GPU=$(nvidia-smi --query-gpu=name --format=csv,noheader | head -n1); echo "CAP:$CAP VRAM:$VRAM GPU:$GPU"; test -x /content/llama.cpp/build/bin/llama-server && echo OK',
     ],
@@ -1588,7 +1645,7 @@ async function runProvisionSequence(
     if ((cudaArch === '120' || cudaArch === '80') && existsSync(cachedArchive)) {
       const upRes = await streamLocalFileOverSsh(
         colabBin,
-        COLAB_QWEN_SESSION,
+        mainSession(),
         cachedArchive,
         'mkdir -p /content/llama.cpp/build && tar -xzf - -C /content/llama.cpp/build',
         180_000
@@ -1610,7 +1667,7 @@ cd llama.cpp
 cmake -B build -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=${cudaArch} -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF
 cmake --build build --config Release --target llama-server -j $(nproc)
 `;
-      const buildRes = await runColabSshCommand(colabBin, COLAB_QWEN_SESSION, ['bash'], {
+      const buildRes = await runColabSshCommand(colabBin, mainSession(), ['bash'], {
         timeoutMs: 900_000,
         input: buildScript,
       });
@@ -1661,7 +1718,7 @@ if [ "${variant}" = "uncensored" ] && [ -f "${remoteLoraPath}" ]; then
 fi
 `;
 
-  const dlRes = await runColabSshCommand(colabBin, COLAB_QWEN_SESSION, ['bash'], {
+  const dlRes = await runColabSshCommand(colabBin, mainSession(), ['bash'], {
     timeoutMs: 600_000,
     input: downloadScript,
   });
@@ -1684,7 +1741,7 @@ fi
     });
     const upLora = await streamLocalFileOverSsh(
       colabBin,
-      COLAB_QWEN_SESSION,
+      mainSession(),
       localLora,
       `mkdir -p ${loraDir}/lora && cat > ${remoteLoraPath}`,
       240_000
@@ -1702,7 +1759,7 @@ fi
   if (existsSync(localTemplate)) {
     const tplRes = await streamLocalFileOverSsh(
       colabBin,
-      COLAB_QWEN_SESSION,
+      mainSession(),
       localTemplate,
       `mkdir -p /content/models && cat > ${COLAB_QWEN_REMOTE_TEMPLATE_PATH}`,
       45_000
@@ -1781,7 +1838,7 @@ fi
 echo "READY"
 `;
 
-  const launchRes = await runColabSshCommand(colabBin, COLAB_QWEN_SESSION, ['bash'], {
+  const launchRes = await runColabSshCommand(colabBin, mainSession(), ['bash'], {
     timeoutMs: 180_000,
     input: launchScript,
   });
@@ -1808,8 +1865,8 @@ echo "READY"
       code: 1,
     })),
     (async () => {
-      const hw = await inspectColabHardwareViaSsh(colabBin, COLAB_QWEN_SESSION);
-      const ok = await deployColabVmGuardianViaSsh(colabBin, COLAB_QWEN_SESSION, {
+      const hw = await inspectColabHardwareViaSsh(colabBin, mainSession());
+      const ok = await deployColabVmGuardianViaSsh(colabBin, mainSession(), {
         computeIdleTimeoutMinutes: currentStatus.computeIdleTimeoutMinutes,
         aiIdleTimeoutMinutes: currentStatus.aiIdleTimeoutMinutes,
         touchComputeActivity: true,
@@ -2014,7 +2071,7 @@ export async function stopColabAiEngine(
     })),
     runColabSshCommand(
       colabBin,
-      COLAB_QWEN_SESSION,
+      mainSession(),
       [`pkill -x llama-server || true; rm -f ${COLAB_COMPUTE_DIR}/last_ai_activity`],
       { timeoutMs: 20_000, runCommand }
     ).catch(() => ({
@@ -2027,7 +2084,7 @@ export async function stopColabAiEngine(
   const parsedUsage = usageRes.code === 0 ? parseColabUsage(usageRes.stdout) : null;
   const hasActiveAssignment = (parsedUsage?.activeAssignments ?? 0) > 0;
   const hasNamedSession =
-    sessionsRes.code === 0 && new RegExp(`\\b${COLAB_QWEN_SESSION}\\b`).test(sessionsRes.stdout);
+    sessionsRes.code === 0 && new RegExp(`\\b${mainSession()}\\b`).test(sessionsRes.stdout);
   const sshPkillSucceeded = pkillRes.code === 0;
   const hasActiveSession = hasActiveAssignment || hasNamedSession || sshPkillSucceeded;
 
@@ -2056,14 +2113,14 @@ export async function stopColabAiEngine(
   }
 
   const [hardware, guardOk, remoteActivity] = await Promise.all([
-    inspectHardware(colabBin, COLAB_QWEN_SESSION).catch(() => null),
-    deployGuardian(colabBin, COLAB_QWEN_SESSION, {
+    inspectHardware(colabBin, mainSession()).catch(() => null),
+    deployGuardian(colabBin, mainSession(), {
       computeIdleTimeoutMinutes: prev.computeIdleTimeoutMinutes,
       aiIdleTimeoutMinutes: prev.aiIdleTimeoutMinutes,
       touchComputeActivity: false,
       touchAiActivity: false,
     }).catch(() => false),
-    inspectRemoteActivity(colabBin, COLAB_QWEN_SESSION, 12_000).catch(() => null),
+    inspectRemoteActivity(colabBin, mainSession(), 12_000).catch(() => null),
   ]);
 
   if (remoteActivity !== null) {
@@ -2134,9 +2191,9 @@ export function startColabComputeVm(options?: {
 
     const sessionsRes = await execFileAsync(colabBin, ['sessions'], { timeoutMs: 25_000 });
     let hasSession =
-      sessionsRes.code === 0 && new RegExp(`\\b${COLAB_QWEN_SESSION}\\b`).test(sessionsRes.stdout);
+      sessionsRes.code === 0 && new RegExp(`\\b${mainSession()}\\b`).test(sessionsRes.stdout);
     let openedMachine: ColabGpuTier | null = hasSession
-      ? parseColabSessionMachine(sessionsRes.stdout, COLAB_QWEN_SESSION)
+      ? parseColabSessionMachine(sessionsRes.stdout, mainSession())
       : null;
 
     // Başka bir makine açıkken farklı makine seçildiyse: açık olanı kapatıp seçileni aç.
@@ -2148,8 +2205,8 @@ export function startColabComputeVm(options?: {
         error: null,
       });
       stopLocalTunnel();
-      await closeColabSshMaster(colabBin, COLAB_QWEN_SESSION).catch(() => undefined);
-      await execFileAsync(colabBin, ['stop', '-s', COLAB_QWEN_SESSION], {
+      await closeColabSshMaster(colabBin, mainSession()).catch(() => undefined);
+      await execFileAsync(colabBin, ['stop', '-s', mainSession()], {
         timeoutMs: 45_000,
       }).catch(() => undefined);
       remoteActiveBackgroundJobs = 0;
@@ -2183,7 +2240,7 @@ export function startColabComputeVm(options?: {
           stageLabel: `Colab ${colabMachineDisplayName(tier)} açılıyor...`,
           error: null,
         });
-        const newRes = await execFileAsync(colabBin, buildColabNewArgs(COLAB_QWEN_SESSION, tier), {
+        const newRes = await execFileAsync(colabBin, buildColabNewArgs(mainSession(), tier), {
           timeoutMs: 85_000,
         });
         if (newRes.code === 0) {
@@ -2204,8 +2261,8 @@ export function startColabComputeVm(options?: {
 
     const [{ hardware, guardOk }, usageRes, healthy] = await Promise.all([
       (async () => {
-        const hw = await inspectColabHardwareViaSsh(colabBin, COLAB_QWEN_SESSION);
-        const ok = await deployColabVmGuardianViaSsh(colabBin, COLAB_QWEN_SESSION, {
+        const hw = await inspectColabHardwareViaSsh(colabBin, mainSession());
+        const ok = await deployColabVmGuardianViaSsh(colabBin, mainSession(), {
           computeIdleTimeoutMinutes: currentStatus.computeIdleTimeoutMinutes,
           aiIdleTimeoutMinutes: currentStatus.aiIdleTimeoutMinutes,
           touchComputeActivity: true,
@@ -2313,9 +2370,9 @@ export async function stopColabQwenRuntime(): Promise<ColabQwenStatus> {
     }
   ).catch(() => undefined);
   const colabBin = mainColabBinary();
-  await closeColabSshMaster(colabBin, COLAB_QWEN_SESSION).catch(() => undefined);
+  await closeColabSshMaster(colabBin, mainSession()).catch(() => undefined);
   // Yalnız bu makineyi kapat: aynı hesapta ayrı çalışma makinesi açık olabilir.
-  await execFileAsync(colabBin, ['stop', '-s', COLAB_QWEN_SESSION], { timeoutMs: 45_000 }).catch(
+  await execFileAsync(colabBin, ['stop', '-s', mainSession()], { timeoutMs: 45_000 }).catch(
     () => undefined
   );
 
@@ -2388,11 +2445,9 @@ export function startColabWatchdog(options: ColabWatchdogOptions = {}): () => vo
 
       // Aktif oturumda uzak arka plan işlerini ve gerçek son hareket zamanını SSH ile doğrula.
       // Sorgu geçici olarak başarısız olursa bilinen çalışan işleri sıfırlama.
-      const remoteActivity = await inspectRemoteActivity(
-        colabBin,
-        COLAB_QWEN_SESSION,
-        12_000
-      ).catch(() => null);
+      const remoteActivity = await inspectRemoteActivity(colabBin, mainSession(), 12_000).catch(
+        () => null
+      );
       if (stopped) return;
       if (remoteActivity !== null) {
         status = applyRemoteActivityProbe(remoteActivity, now);
@@ -2441,11 +2496,9 @@ export function startColabWatchdog(options: ColabWatchdogOptions = {}): () => vo
       if (evaluation.action === 'stop_vm' && evaluation.reason) {
         // stop_vm öncesi uzak aktivite sorgusu başarısız olduysa son bir kez daha doğrula.
         if (remoteActivity === null) {
-          const retryActivity = await inspectRemoteActivity(
-            colabBin,
-            COLAB_QWEN_SESSION,
-            12_000
-          ).catch(() => null);
+          const retryActivity = await inspectRemoteActivity(colabBin, mainSession(), 12_000).catch(
+            () => null
+          );
           if (stopped) return;
           if (retryActivity !== null) {
             const retryNow = getNow();

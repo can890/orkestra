@@ -130,11 +130,16 @@ export function isColabSshMultiplexSupported(
 
 export function resolveColabSshControlPath(
   session: string,
-  env: Record<string, string | undefined> = process.env
+  env: Record<string, string | undefined> = process.env,
+  colabBin?: string
 ): string {
   const validSession = assertValidColabSessionName(session);
   const home = env.HOME || homedir();
-  return join(home, '.local', 'share', 'sovra-colab-qwen4', `mux-${validSession}.sock`);
+  // Ek hesapların sarmalayıcısı .../accounts/<hesap>/colab; aynı oturum adı iki hesapta
+  // açılırsa bağlantıları karışmasın diye hesap adı sokete eklenir.
+  const account = colabBin ? /\/accounts\/([a-z0-9_-]+)\/colab$/.exec(colabBin)?.[1] : undefined;
+  const suffix = account ? `-${account}` : '';
+  return join(home, '.local', 'share', 'sovra-colab-qwen4', `mux-${validSession}${suffix}.sock`);
 }
 
 export function buildColabMuxSshArgs(
@@ -149,7 +154,7 @@ export function buildColabMuxSshArgs(
     session,
     [
       '-o',
-      `ControlPath=${resolveColabSshControlPath(session, env)}`,
+      `ControlPath=${resolveColabSshControlPath(session, env, colabBin)}`,
       '-o',
       'ControlMaster=no',
       '-o',
@@ -191,7 +196,7 @@ async function startColabSshMasterAttempt(
   colabBin: string,
   session: string
 ): Promise<{ ok: boolean; stderr: string }> {
-  const controlPath = resolveColabSshControlPath(session);
+  const controlPath = resolveColabSshControlPath(session, process.env, colabBin);
   mkdirSync(dirname(controlPath), { recursive: true });
   // Yaşamayan ana bağlantıdan kalan soket yeni ana bağlantıyı mux'sız başlatır; temizle.
   rmSync(controlPath, { force: true });
@@ -237,8 +242,8 @@ async function startColabSshMasterAttempt(
   let exited = false;
   proc.on('exit', () => {
     exited = true;
-    if (ownedMasters.get(session)?.proc === proc) {
-      ownedMasters.delete(session);
+    if (ownedMasters.get(controlPath)?.proc === proc) {
+      ownedMasters.delete(controlPath);
       for (const listener of masterExitListeners) {
         try {
           listener(session);
@@ -255,7 +260,7 @@ async function startColabSshMasterAttempt(
   const deadline = Date.now() + COLAB_MUX_READY_TIMEOUT_MS;
   while (!exited && Date.now() < deadline) {
     if (existsSync(controlPath) && (await isColabSshMasterAlive(colabBin, session))) {
-      ownedMasters.set(session, { proc, controlPath });
+      ownedMasters.set(controlPath, { proc, controlPath });
       return { ok: true, stderr: '' };
     }
     await new Promise((resolve) => setTimeout(resolve, 400));
@@ -277,7 +282,8 @@ async function startColabSshMasterAttempt(
 export async function ensureColabSshMaster(colabBin: string, session: string): Promise<boolean> {
   if (!isColabSshMultiplexSupported()) return false;
   const validSession = assertValidColabSessionName(session);
-  const pending = inFlightMasterStarts.get(validSession);
+  const key = resolveColabSshControlPath(validSession, process.env, colabBin);
+  const pending = inFlightMasterStarts.get(key);
   if (pending) return await pending;
 
   const start = (async () => {
@@ -292,9 +298,9 @@ export async function ensureColabSshMaster(colabBin: string, session: string): P
     const second = await startColabSshMasterAttempt(colabBin, validSession);
     return second.ok;
   })().finally(() => {
-    inFlightMasterStarts.delete(validSession);
+    inFlightMasterStarts.delete(key);
   });
-  inFlightMasterStarts.set(validSession, start);
+  inFlightMasterStarts.set(key, start);
   return await start;
 }
 
@@ -306,9 +312,10 @@ export async function closeColabSshMaster(colabBin: string, session: string): Pr
     [...buildColabMuxSshArgs(colabBin, validSession, ['-O', 'exit']), 'root@colab'],
     { timeoutMs: 5_000 }
   ).catch(() => undefined);
-  const owned = ownedMasters.get(validSession);
+  const key = resolveColabSshControlPath(validSession, process.env, colabBin);
+  const owned = ownedMasters.get(key);
   if (owned) {
-    ownedMasters.delete(validSession);
+    ownedMasters.delete(key);
     try {
       owned.proc.kill('SIGTERM');
     } catch {

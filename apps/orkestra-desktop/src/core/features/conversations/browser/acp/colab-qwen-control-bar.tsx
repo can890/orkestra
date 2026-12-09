@@ -390,15 +390,39 @@ export function ColabQwenControlBar({ providerId }: { providerId: string | null 
     }
   }, [applyServerStatus, fetchStatus]);
 
-  const handleLayoutChange = useCallback((next: 'shared' | 'split') => {
-    setLayout(next);
-    setConfirmMachine(null);
+  const handleWorkAdopt = useCallback(async () => {
+    setPendingAction('work');
     try {
-      window.localStorage.setItem(COLAB_LAYOUT_STORAGE_KEY, next);
-    } catch {
-      // Tarayıcı depolaması kapalıysa yalnız bu oturumda geçerli.
+      const client = await getAgentsClient();
+      applyServerStatus(await client.colabWorkAdopt());
+    } catch (error) {
+      console.warn('[ColabQwenControlBar] colabWorkAdopt failed:', error);
+      void fetchStatus(true);
+    } finally {
+      setPendingAction(null);
     }
-  }, []);
+  }, [applyServerStatus, fetchStatus]);
+
+  const handleLayoutChange = useCallback(
+    (next: 'shared' | 'split') => {
+      setLayout(next);
+      setConfirmMachine(null);
+      try {
+        window.localStorage.setItem(COLAB_LAYOUT_STORAGE_KEY, next);
+      } catch {
+        // Tarayıcı depolaması kapalıysa yalnız bu oturumda geçerli.
+      }
+      // Ayrı düzene geçerken AI çalışmayan açık makine çalışma alanı olur (kapanmaz).
+      const aiOn =
+        status?.aiStatus === 'running' ||
+        status?.aiStatus === 'starting' ||
+        Boolean(status?.serverHealthy);
+      if (next === 'split' && status?.activeSession && !aiOn && !status.workSlot?.active) {
+        void handleWorkAdopt();
+      }
+    },
+    [handleWorkAdopt, status]
+  );
 
   const handleStop = useCallback(async () => {
     setPendingAction('stop');
@@ -714,6 +738,17 @@ export function ColabQwenControlBar({ providerId }: { providerId: string | null 
             {rateOf(machineId)}
           </span>
         ) : null}
+        {!isWork && active && !working && !aiRunning && !workActive && (
+          <button
+            type="button"
+            disabled={pendingAction !== null}
+            onClick={() => void handleWorkAdopt()}
+            title="Bu makineyi kapatmadan çalışma alanı yap; yapay zekâ için sonra ayrı makine açarsın"
+            className="shrink-0 cursor-pointer rounded px-1.5 py-0.5 text-[10.5px] text-foreground-muted hover:bg-foreground/[0.08] hover:text-foreground disabled:opacity-50"
+          >
+            Çalışma alanı yap
+          </button>
+        )}
         {isWork && active && !working && (
           <button
             type="button"
