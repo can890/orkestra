@@ -131,6 +131,9 @@ public final class WatchMainActivity extends Activity implements WatchSessionHub
     /** "Hey Sovra" ile kendiliğinden açıldıysa konuşma bitince saat kadranına döner. */
     public static final String EXTRA_OPENED_BY_WAKE = "app.orkestra.watch.OPENED_BY_WAKE";
     private static final long AUTO_CLOSE_DELAY_MS = 2_500L;
+    /** Saat "Hey Sovra"yı başka cihaza (Mac/telefon) bıraktığında ayarlanır: pencere beklemeden kapanır. */
+    public static volatile long wakeYieldedAtMs = 0L;
+    private static final long YIELD_CLOSE_WINDOW_MS = 4_000L;
     private boolean openedByWake = false;
     private boolean sawLivePhase = false;
     private final Runnable autoCloseRunnable = () -> {
@@ -166,9 +169,12 @@ public final class WatchMainActivity extends Activity implements WatchSessionHub
             return;
         }
         getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-        if (openedByWake && sawLivePhase) {
+        // Pencere geç açılıp konuşmayı hiç canlı görmemiş olabilir (saat sırayı başka cihaza
+        // bıraktı): yine de kapan. Canlı faz gelirse kapanma iptal edilir.
+        if (openedByWake) {
+            boolean yielded = System.currentTimeMillis() - wakeYieldedAtMs < YIELD_CLOSE_WINDOW_MS;
             liveCaretHandler.removeCallbacks(autoCloseRunnable);
-            liveCaretHandler.postDelayed(autoCloseRunnable, AUTO_CLOSE_DELAY_MS);
+            liveCaretHandler.postDelayed(autoCloseRunnable, yielded ? 150L : AUTO_CLOSE_DELAY_MS);
         }
     }
 

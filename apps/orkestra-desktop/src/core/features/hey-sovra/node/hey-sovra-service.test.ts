@@ -2572,6 +2572,32 @@ describe('HeySovraService', () => {
     f.service.dispose();
   });
 
+  it('keeps the Mac voice conversation going: relistens after any voice reply, not after typed ones', async () => {
+    const f = createFixture({
+      transcript: 'naber',
+      decision: { intent: 'chat', reply: 'İyiyim kanka, sen nasılsın?' },
+    });
+
+    const voiceRes = await f.service.processVoiceClip({
+      pcm16Base64: 'A'.repeat(64),
+      sampleRate: 16000,
+      mode: 'command',
+      source: 'desktop',
+      includeAudio: false,
+    });
+    expect(voiceRes.autoRelisten).toBe(true);
+
+    const typedRes = await f.service.sendMessage({
+      text: 'yazılı naber',
+      source: 'desktop',
+      includeAudio: false,
+    });
+    expect(typedRes.autoRelisten).toBeUndefined();
+
+    f.unsub();
+    f.service.dispose();
+  });
+
   it('transcribePartial runs out-of-band without blocking exclusiveForChannel and enforces 3s timeout', async () => {
     let releaseSlowRoute!: () => void;
     const slowRouteDone = new Promise<void>((resolveFn) => {

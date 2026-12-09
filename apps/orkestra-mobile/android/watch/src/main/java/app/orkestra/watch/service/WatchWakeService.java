@@ -1210,6 +1210,7 @@ public final class WatchWakeService extends Service {
                         if (activeClaim != null && !awaitWatchClaim()) {
                             // Yarım duyulan "Hey Sovra"yı telefon daha net duydu: saat çekilir.
                             activeClaim = null;
+                            WatchMainActivity.wakeYieldedAtMs = System.currentTimeMillis();
                             publishIdlePhase("");
                             return;
                         }
@@ -1245,6 +1246,7 @@ public final class WatchWakeService extends Service {
                     activeClaim = null;
                     if (!granted) {
                         Log.i(TAG, "Local wake yielded to another device (phone or Mac)");
+                        WatchMainActivity.wakeYieldedAtMs = System.currentTimeMillis();
                         currentTranscript = "";
                         break;
                     }
@@ -1369,6 +1371,7 @@ public final class WatchWakeService extends Service {
         if (activeClaim != null && !awaitWatchClaim()) {
             // Telefon daha net duydu: saat sessizce çekilir.
             Log.i(TAG, "Bare wake yielded to another device");
+            WatchMainActivity.wakeYieldedAtMs = System.currentTimeMillis();
             activeClaim = null;
             return null;
         }

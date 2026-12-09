@@ -12,8 +12,8 @@ android {
         minSdkVersion 30
         targetSdkVersion rootProject.ext.targetSdkVersion
         // Saat kendi kendini güncellediği için sürüm kodu yayın betiğinden (-PsovraWatchVersionCode) gelir.
-        versionCode((project.findProperty('sovraWatchVersionCode') ?: '201871').toString().toInteger())
-        versionName((project.findProperty('sovraWatchVersionName') ?: '1.2.187').toString())
+        versionCode((project.findProperty('sovraWatchVersionCode') ?: '201931').toString().toInteger())
+        versionName((project.findProperty('sovraWatchVersionName') ?: '1.2.193').toString())
     }
 
     packaging {

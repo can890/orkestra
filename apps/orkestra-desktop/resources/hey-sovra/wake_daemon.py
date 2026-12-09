@@ -567,6 +567,30 @@ def _vad_threshold(noise_floor: float) -> float:
     return max(VAD_MIN_RMS, noise_floor * 2.5 + 0.006)
 
 
+def _followup_threshold(noise_floor: float, wake_peak_rms: float = 0.0) -> float:
+    """Takip komutu başlangıç eşiği.
+
+    Ortamda TV/müzik varsa gürültü tabanı yükselir ve 2.5x taban eşiği kullanıcının sesini
+    aşamaz; komut hiç başlamaz ve "takip komutu gelmedi" olur. Kullanıcı az önce "Hey Sovra"yı
+    belli bir seviyede söyledi: eşik o seviyenin %30'unu geçmez (ama taban + %25'in altına inmez).
+    """
+    base = _vad_threshold(noise_floor)
+    if wake_peak_rms <= 0.0:
+        return base
+    capped = max(VAD_MIN_RMS, noise_floor * 1.25, wake_peak_rms * 0.30)
+    return min(base, capped)
+
+
+def _peak_rms(frames: list[bytes], np_mod: object) -> float:
+    peak = 0.0
+    for frame in frames:
+        try:
+            peak = max(peak, _pcm16_rms(frame, np_mod))
+        except Exception:
+            continue
+    return peak
+
+
 def _barge_in_threshold(noise_floor: float) -> float:
     """
     Bastırma (`suppressUntilMs`) sırasında yüksek enerjili söz kesme RMS eşiği.
@@ -764,6 +788,8 @@ def _capture_followup_command(
     noise_floor: float,
     bridge_meta_cache: dict[str, object],
     ignore_suppress_until_ms: float = 0.0,
+    wake_peak_rms: float = 0.0,
+    drain_chime: bool = True,
 ) -> tuple[list[bytes], float, bool]:
     """
     Açık mikrofon akışından kesintisiz takip komutu yakalar.
@@ -773,8 +799,20 @@ def _capture_followup_command(
     if audio_proc.stdout is None:
         return [], noise_floor, False
 
+    stats = {"max_rms": 0.0, "suppressed": 0, "short": 0}
+
+    def _give_up() -> tuple[list[bytes], float, bool]:
+        _log(
+            "Takip bekleme bitti: en yüksek ses={:.4f} eşik={:.4f} taban={:.4f} "
+            "bastırılan kare={} kısa ses={}".format(
+                stats["max_rms"], _followup_threshold(noise_floor, wake_peak_rms), noise_floor,
+                stats["suppressed"], stats["short"],
+            )
+        )
+        return [], noise_floor, True
+
     # Uyandırma çınlamasının (Pop.aiff) mikrofondaki yankısını tamamen boşalt (~450-500 ms).
-    for _ in range(CHIME_DRAIN_FRAMES):
+    for _ in range(CHIME_DRAIN_FRAMES if drain_chime else 0):
         if _STOP:
             return [], noise_floor, False
         drained = _read_audio_frame(audio_proc, FRAME_BYTES)
@@ -806,13 +844,15 @@ def _capture_followup_command(
             candidate_frames = 0
             silent_frames = 0
             pre_roll.clear()
+            stats["suppressed"] += 1
             wait_frames += 1
             if wait_frames >= FOLLOWUP_WAIT_FRAMES:
-                return [], noise_floor, True
+                return _give_up()
             continue
 
         rms = _pcm16_rms(frame, np_mod)
-        cmd_threshold = _vad_threshold(noise_floor)
+        stats["max_rms"] = max(stats["max_rms"], rms)
+        cmd_threshold = _followup_threshold(noise_floor, wake_peak_rms)
 
         if not started:
             pre_roll.append(frame)
@@ -826,7 +866,7 @@ def _capture_followup_command(
                 noise_floor = _update_noise_floor(noise_floor, rms)
                 wait_frames += 1
                 if wait_frames >= FOLLOWUP_WAIT_FRAMES:
-                    return [], noise_floor, True
+                    return _give_up()
             continue
 
         captured.append(frame)
@@ -841,6 +881,7 @@ def _capture_followup_command(
             if voiced_frames < FOLLOWUP_MIN_VOICED_FRAMES:
                 # 3 sesli kareden kısa pop/çıt yankısını at ve kalan 6.5 sn penceresinde beklemeyi sürdür.
                 wait_frames += candidate_frames
+                stats["short"] += 1
                 captured = []
                 started = False
                 voiced_frames = 0
@@ -848,7 +889,7 @@ def _capture_followup_command(
                 silent_frames = 0
                 pre_roll.clear()
                 if wait_frames >= FOLLOWUP_WAIT_FRAMES:
-                    return [], noise_floor, True
+                    return _give_up()
                 continue
             return captured, noise_floor, True
 
@@ -1189,9 +1230,41 @@ def run_daemon() -> int:
                         if not bridge_reached:
                             _open_deep_link(phase="listening")
 
-                        followup_frames, noise_floor, stream_ok = _capture_followup_command(
-                            audio_proc, np, noise_floor, bridge_meta_cache
-                        )
+                        # Komut yazıya dökülemezse (boş çözüm ya da yalnız tekrar "Hey Sovra")
+                        # hemen vazgeçme: bir kez daha dinle.
+                        wake_peak = _peak_rms(captured, np)
+                        followup_cmd = ""
+                        stream_ok = True
+                        for attempt in range(2):
+                            followup_frames, noise_floor, stream_ok = _capture_followup_command(
+                                audio_proc,
+                                np,
+                                noise_floor,
+                                bridge_meta_cache,
+                                wake_peak_rms=wake_peak,
+                                drain_chime=(attempt == 0),
+                            )
+                            if not stream_ok or len(followup_frames) < 4:
+                                break
+                            _, fresh_hw, _ = _read_bridge_meta(bridge_meta_cache, force=True)
+                            if fresh_hw:
+                                refresh_hotwords(fresh_hw)
+                            try:
+                                followup_raw = _decode_utterance(
+                                    recognizer, hotwords_encoded, followup_frames, np
+                                )
+                            except Exception as exc:
+                                _log(f"Takip komutu çözümleme hatası: {exc}")
+                                followup_raw = ""
+                            if followup_raw:
+                                re_matched, re_tail, _ = detect_hey_sovra_wake(followup_raw)
+                                followup_cmd = re_tail if re_matched else followup_raw.strip()
+                            if followup_cmd:
+                                break
+                            _log(
+                                f"Takip sesi anlaşılamadı ({len(followup_frames)} kare, "
+                                f"çözüm={followup_raw!r}); yeniden dinleniyor"
+                            )
                     finally:
                         _restore_macos_media(duck_state)
 
@@ -1199,22 +1272,6 @@ def run_daemon() -> int:
                         if bridge_reached:
                             _post_bridge_wake({"source": "daemon", "phase": "cancelled"})
                         break
-
-                    followup_cmd = ""
-                    if len(followup_frames) >= 4:
-                        _, fresh_hw, _ = _read_bridge_meta(bridge_meta_cache, force=True)
-                        if fresh_hw:
-                            refresh_hotwords(fresh_hw)
-                        try:
-                            followup_raw = _decode_utterance(
-                                recognizer, hotwords_encoded, followup_frames, np
-                            )
-                        except Exception as exc:
-                            _log(f"Takip komutu çözümleme hatası: {exc}")
-                            followup_raw = ""
-                        if followup_raw:
-                            re_matched, re_tail, _ = detect_hey_sovra_wake(followup_raw)
-                            followup_cmd = re_tail if re_matched else followup_raw.strip()
 
                     last_wake_at = time.monotonic()
                     if followup_cmd:

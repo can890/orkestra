@@ -4793,11 +4793,16 @@ export class HeySovraService {
       const state = this.buildState(channel);
       const turnId = persistedAssistantMessage.id;
       const pendingConfirmation = this.safetyGate.getPending(channel);
+      // Mac'te sesli konuşma sohbet gibi sürer: her sesli cevaptan sonra (saat gibi) bir tur daha
+      // dinlenir; kullanıcı konuşmazsa balon kendiliğinden kapanır.
+      const desktopConversationMode =
+        channel === 'desktop' && this.settings.autoRelistenOnClarify !== false;
       const autoRelisten = Boolean(
         isVoiceOrigin &&
           !sessionEnded &&
-          ((this.settings.autoRelistenOnClarify !== false &&
-            (finalIntent === 'clarify' || Boolean(pendingConfirmation))) ||
+          (desktopConversationMode ||
+            (this.settings.autoRelistenOnClarify !== false &&
+              (finalIntent === 'clarify' || Boolean(pendingConfirmation))) ||
             tvRemoteTurn)
       );
       this.eventHost.emit(undefined, {
