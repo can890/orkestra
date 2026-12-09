@@ -4,6 +4,7 @@ import android.util.Log;
 import app.orkestra.mobile.agentnotify.HostConfig;
 import app.orkestra.mobile.agentnotify.MiniWebSocket;
 import app.orkestra.mobile.agentnotify.RemoteCrypto;
+import app.orkestra.mobile.heysovra.HeySovraHostRpc;
 import app.orkestra.mobile.heysovra.HeySovraPrefs;
 import com.google.android.gms.tasks.Tasks;
 import com.google.android.gms.wearable.MessageEvent;
@@ -72,34 +73,36 @@ public final class SovraWearPhoneListenerService extends WearableListenerService
 
     private JSONObject executeOneShotWatchRpc(List<HostConfig> hosts, String rpcPath, JSONObject input)
             throws Exception {
-        HeySovraPrefs prefs = new HeySovraPrefs(this);
-        String preferredHostId = prefs.getLastConnectedHostId();
-        HostConfig primary = hosts.get(0);
-        for (HostConfig h : hosts) {
-            if (h != null && h.hostId.equals(preferredHostId)) {
-                primary = h;
-                break;
-            }
-        }
-
+        // Saatin sesli komutu her zaman önce Mac'e gider; Huawei vb. yalnızca Mac'e hiç bağlanılamazsa denenir.
         Exception lastErr = null;
-        for (String address : primary.addresses) {
-            for (String channel : new String[]{WATCH_CHANNEL, LEGACY_CHANNEL}) {
-                MiniWebSocket ws = null;
-                try {
-                    boolean tunnel = address.startsWith("wss://");
-                    ws = MiniWebSocket.connect(
-                            HostConfig.urlFor(address, primary.port),
-                            tunnel ? 10_000 : 2_200);
-                    return handshakeAndCall(primary, ws, channel, rpcPath, input);
-                } catch (UnsupportedWatchChannelException unsupported) {
-                    // Eski sunucu: bir sonraki kanalı dene
-                } catch (Exception err) {
-                    lastErr = err;
-                } finally {
-                    if (ws != null) ws.close(1000);
+        for (HostConfig host : HeySovraHostRpc.orderMacFirst(hosts)) {
+            boolean reachedHost = false;
+            for (String address : host.addresses) {
+                for (String channel : new String[]{WATCH_CHANNEL, LEGACY_CHANNEL}) {
+                    MiniWebSocket ws = null;
+                    try {
+                        boolean tunnel = address.startsWith("wss://");
+                        try {
+                            ws = MiniWebSocket.connect(
+                                    HostConfig.urlFor(address, host.port),
+                                    tunnel ? 10_000 : 2_200);
+                        } catch (Exception connectErr) {
+                            lastErr = connectErr;
+                            break; // Bu adrese bağlanılamadı: sonraki adrese geç.
+                        }
+                        reachedHost = true;
+                        return handshakeAndCall(host, ws, channel, rpcPath, input);
+                    } catch (UnsupportedWatchChannelException unsupported) {
+                        // Eski sunucu: bir sonraki kanalı dene
+                    } catch (Exception err) {
+                        lastErr = err;
+                    } finally {
+                        if (ws != null) ws.close(1000);
+                    }
                 }
             }
+            // Komut bu bilgisayara ulaştıysa başka bilgisayarda tekrar çalıştırma (çift komut olmasın).
+            if (reachedHost && lastErr != null) throw lastErr;
         }
         throw lastErr != null ? lastErr : new IOException("Bilgisayar çevrimdışı");
     }

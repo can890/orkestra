@@ -478,23 +478,40 @@ public final class HeySovraHostRpc {
 
     // --- Yedek bilgisayardan (Huawei) ana bilgisayara (Mac) geri dönüş ---
 
-    private static final long PRIMARY_PROBE_INTERVAL_MS = 45_000L;
+    private static final long PRIMARY_PROBE_INTERVAL_MS = 15_000L;
     private static final int PRIMARY_PROBE_TIMEOUT_MS = 1_500;
+    private static final int PRIMARY_TUNNEL_PROBE_TIMEOUT_MS = 3_000;
     private Thread primaryProbeThread;
 
-    /** Ana bilgisayar: kullanıcının seçtiği, yoksa adı Mac olan, yoksa listedeki ilk bilgisayar. */
-    static HostConfig pickPrimaryHost(List<HostConfig> hosts, String preferredHostId) {
+    /**
+     * Ana bilgisayar her zaman adı Mac olan bilgisayardır (yoksa listedeki ilk). Sesli asistan için
+     * kullanıcı seçimi yoktur: Huawei yalnızca Mac'e ulaşılamadığında yedek olarak kullanılır.
+     */
+    static HostConfig pickPrimaryHost(List<HostConfig> hosts, String ignoredPreferredHostId) {
         if (hosts == null || hosts.isEmpty()) return null;
-        if (preferredHostId != null && !preferredHostId.isEmpty()) {
-            for (HostConfig h : hosts) {
-                if (h != null && preferredHostId.equals(h.hostId)) return h;
-            }
-        }
         for (HostConfig h : hosts) {
-            String name = h == null || h.hostName == null ? "" : h.hostName.toLowerCase(java.util.Locale.ROOT);
-            if (name.contains("mac")) return h;
+            if (isMacHost(h)) return h;
         }
         return hosts.get(0);
+    }
+
+    static boolean isMacHost(HostConfig host) {
+        return host != null
+                && host.hostName != null
+                && host.hostName.toLowerCase(java.util.Locale.ROOT).contains("mac");
+    }
+
+    /** Mac'leri öne alır, diğer bilgisayarların sırasını korur. */
+    public static List<HostConfig> orderMacFirst(List<HostConfig> hosts) {
+        List<HostConfig> out = new ArrayList<>();
+        if (hosts == null) return out;
+        for (HostConfig h : hosts) {
+            if (isMacHost(h)) out.add(h);
+        }
+        for (HostConfig h : hosts) {
+            if (h != null && !out.contains(h)) out.add(h);
+        }
+        return out;
     }
 
     private synchronized void ensurePrimaryProbe() {
@@ -550,7 +567,25 @@ public final class HeySovraHostRpc {
     private boolean isPrimaryReachable(HostConfig primary) {
         int port = effectivePort(primary);
         for (String addr : orderedAddresses(primary)) {
-            if (addr == null || addr.isEmpty() || addr.contains("://")) continue;
+            if (addr == null || addr.isEmpty()) continue;
+            if (addr.startsWith("wss://")) {
+                // Tünel: Cloudflare her zaman bağlantı kabul eder; Mac'in gerçekten ayakta olduğunu
+                // HTTP yanıtıyla anla (Mac kapalıysa tünel 5xx döner).
+                try {
+                    URL url = new URL("https://" + addr.substring("wss://".length()).split("/")[0] + "/");
+                    HttpURLConnection conn = (HttpURLConnection) url.openConnection();
+                    conn.setConnectTimeout(PRIMARY_TUNNEL_PROBE_TIMEOUT_MS);
+                    conn.setReadTimeout(PRIMARY_TUNNEL_PROBE_TIMEOUT_MS);
+                    conn.setRequestMethod("HEAD");
+                    int code = conn.getResponseCode();
+                    conn.disconnect();
+                    if (code > 0 && code < 500) return true;
+                } catch (IOException | RuntimeException ignored) {
+                    // Bir sonraki adresi dene.
+                }
+                continue;
+            }
+            if (addr.contains("://")) continue;
             try (java.net.Socket socket = new java.net.Socket()) {
                 socket.connect(new java.net.InetSocketAddress(addr, port), PRIMARY_PROBE_TIMEOUT_MS);
                 return true;
@@ -1175,8 +1210,7 @@ public final class HeySovraHostRpc {
     }
 
     /**
-     * Önce kullanıcının seçtiği etkin bilgisayarı (`preferredHostId`), sonra son başarılı bağlanılan
-     * bilgisayarı (`lastConnectedHostId`) ilk sıraya alır; kimlik reddi veya unsupported soğumasındaki
+     * Önce Mac'i, sonra son başarılı bağlanılan bilgisayarı (`lastConnectedHostId`) sıraya alır; kimlik reddi veya unsupported soğumasındaki
      * bilgisayarları soğuma süresi boyunca atlar.
      */
     static List<HostConfig> orderHostsForReconnect(
@@ -1203,9 +1237,13 @@ public final class HeySovraHostRpc {
         if (eligible.size() <= 1) {
             return eligible;
         }
+        // Sesli asistan her zaman önce Mac'i dener; seçili/son bağlanılan bilgisayar Mac'in önüne geçemez.
         List<HostConfig> ordered = new ArrayList<>(eligible.size());
-        addMatchingHost(ordered, eligible, preferredHostId);
+        for (HostConfig host : eligible) {
+            if (isMacHost(host)) ordered.add(host);
+        }
         addMatchingHost(ordered, eligible, lastConnectedHostId);
+        addMatchingHost(ordered, eligible, preferredHostId);
         for (HostConfig host : eligible) {
             if (!ordered.contains(host)) {
                 ordered.add(host);

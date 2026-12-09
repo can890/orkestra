@@ -34,7 +34,6 @@ import androidx.core.app.ActivityCompat;
 import androidx.core.content.ContextCompat;
 import androidx.core.view.ViewConfigurationCompat;
 import app.orkestra.watch.model.WatchTaskItem;
-import app.orkestra.watch.net.HostConfig;
 import app.orkestra.watch.net.WatchHostRpc;
 import app.orkestra.watch.net.WatchWearBridge;
 import app.orkestra.watch.service.WatchSessionHub;
@@ -91,7 +90,6 @@ public final class WatchMainActivity extends Activity implements WatchSessionHub
 
     // Sayfa 2: Kontrol & Bağlantı Katmanı
     private ScrollView controlsScrollView;
-    private TextView switchHostBtn;
     private TextView wakeToggleBtn;
     private TextView speakToggleBtn;
     private TextView volumeBtn;
@@ -618,28 +616,7 @@ public final class WatchMainActivity extends Activity implements WatchSessionHub
         connStatusText.setPadding(0, 0, 0, dp(8));
         box.addView(connStatusText);
 
-        switchHostBtn = createActionPill("Bilgisayar Değiştir ↻", Color.argb(210, 30, 58, 138));
-        switchHostBtn.setOnClickListener(v -> {
-            List<HostConfig> hosts = prefs.loadHosts();
-            if (hosts.size() > 1) {
-                String currentId = prefs.getLastHostId();
-                int nextIdx = 0;
-                for (int i = 0; i < hosts.size(); i++) {
-                    if (hosts.get(i).hostId.equals(currentId)) {
-                        nextIdx = (i + 1) % hosts.size();
-                        break;
-                    }
-                }
-                HostConfig nextHost = hosts.get(nextIdx);
-                prefs.setLastHostId(nextHost.hostId);
-                prefs.setLastHostName(nextHost.hostName);
-                WatchWakeService.reloadHosts(this);
-                refreshControlButtons();
-                rootLayout.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
-                switchToPage(0, true);
-            }
-        });
-        box.addView(switchHostBtn);
+        // Bilgisayar seçimi yok: sesli asistan her zaman önce Mac'i, ulaşılamazsa Huawei'yi kullanır.
 
         wakeToggleBtn = createActionPill("Hey Sovra: Açık", Color.argb(200, 15, 23, 42));
         wakeToggleBtn.setOnClickListener(v -> {
@@ -707,26 +684,13 @@ public final class WatchMainActivity extends Activity implements WatchSessionHub
         speakToggleBtn.setText(speakOn ? "Sesli Yanıt & Özet: Açık" : "Sesli Yanıt & Özet: Sessiz");
         syncPhoneBtn.setText("Telefondan Eşitle");
 
-        List<HostConfig> hosts = prefs.loadHosts();
-        int hostCount = hosts.size();
-        if (switchHostBtn != null) {
-            if (hostCount > 1) {
-                switchHostBtn.setVisibility(View.VISIBLE);
-                String activeName = prefs.getLastHostName().isEmpty()
-                        ? hosts.get(0).hostName
-                        : prefs.getLastHostName();
-                switchHostBtn.setText("Bilgisayar: " + activeName + " ↻");
-            } else {
-                switchHostBtn.setVisibility(View.GONE);
-            }
-        }
         String mode = latestSnapshot != null ? latestSnapshot.connectionMode : "";
         String connDesc;
         if (WatchHostRpc.CONN_WIFI_DIRECT.equals(mode)) {
             connDesc = "Doğrudan Ağ Bağlı · " + prefs.getLastHostName();
         } else if (WatchHostRpc.CONN_PHONE_RELAY.equals(mode)) {
             connDesc = "Telefon Bluetooth Köprüsü Aktif";
-        } else if (hostCount > 0) {
+        } else if (!prefs.loadHosts().isEmpty()) {
             connDesc = "Eşleşmiş (" + prefs.getLastHostName() + ") · Bekleniyor";
         } else {
             connDesc = "Eşleşme bekleniyor (Sovra Mobile açık olmalı)";

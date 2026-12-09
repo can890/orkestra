@@ -226,6 +226,7 @@ public final class WatchHostRpc {
         loopThread = new Thread(this::connectionLoop, "sovra-watch-rpc");
         loopThread.setDaemon(true);
         loopThread.start();
+        ensurePrimaryProbe();
     }
 
     public boolean isConnected() {
@@ -563,28 +564,92 @@ public final class WatchHostRpc {
         if (eligible.size() <= 1) {
             return eligible;
         }
-        if (preferredHostId == null || preferredHostId.isEmpty()) {
-            List<HostConfig> macFirst = new ArrayList<>(eligible.size());
-            for (HostConfig h : eligible) {
-                if (h.hostName != null && h.hostName.toLowerCase().contains("mac")) {
-                    macFirst.add(h);
-                }
-            }
-            for (HostConfig h : eligible) {
-                if (!macFirst.contains(h)) {
-                    macFirst.add(h);
-                }
-            }
-            return macFirst;
-        }
-        List<HostConfig> out = new ArrayList<>(eligible.size());
+        // Sesli asistan her zaman önce Mac'i kullanır; Huawei vb. yalnızca Mac'e ulaşılamazsa denenir.
+        // Son bağlanılan bilgisayar sırayı değiştirmez (aksi halde bir kez Huawei'ye düşen saat orada kalıyordu).
+        List<HostConfig> macFirst = new ArrayList<>(eligible.size());
         for (HostConfig h : eligible) {
-            if (preferredHostId.equals(h.hostId)) out.add(h);
+            if (isMacHost(h)) macFirst.add(h);
         }
         for (HostConfig h : eligible) {
-            if (!preferredHostId.equals(h.hostId)) out.add(h);
+            if (!macFirst.contains(h)) macFirst.add(h);
         }
-        return out;
+        return macFirst;
+    }
+
+    static boolean isMacHost(HostConfig host) {
+        return host != null
+                && host.hostName != null
+                && host.hostName.toLowerCase(java.util.Locale.ROOT).contains("mac");
+    }
+
+    // --- Yedek bilgisayardan (Huawei) Mac'e geri dönüş ---
+    private static final long PRIMARY_PROBE_INTERVAL_MS = 15_000L;
+    private static final int PRIMARY_LAN_PROBE_TIMEOUT_MS = 1_200;
+    private static final int PRIMARY_TUNNEL_PROBE_TIMEOUT_MS = 3_000;
+    private Thread primaryProbeThread;
+
+    private synchronized void ensurePrimaryProbe() {
+        if (primaryProbeThread != null && primaryProbeThread.isAlive()) return;
+        Thread t = new Thread(this::primaryProbeLoop, "sovra-watch-primary-probe");
+        t.setDaemon(true);
+        t.setPriority(Thread.MIN_PRIORITY);
+        primaryProbeThread = t;
+        t.start();
+    }
+
+    /** Mac dışındaki bir bilgisayara bağlıyken Mac'i düzenli yoklar; ulaşılır ve boştaysa Mac'e geri döner. */
+    private void primaryProbeLoop() {
+        while (!stopped) {
+            try {
+                Thread.sleep(PRIMARY_PROBE_INTERVAL_MS);
+            } catch (InterruptedException ignored) {
+                Thread.currentThread().interrupt();
+                return;
+            }
+            ActiveSession session = activeSession;
+            if (session == null || session.closed || isMacHost(session.host)) continue;
+            if (!session.pending.isEmpty()) continue;
+            HostConfig mac = null;
+            for (HostConfig h : hostProvider.resolveHosts()) {
+                if (isMacHost(h)) {
+                    mac = h;
+                    break;
+                }
+            }
+            if (mac == null || !isHostReachable(mac)) continue;
+            if (!session.pending.isEmpty() || session != activeSession) continue;
+            Log.i(TAG, "Mac reachable again; switching back from " + session.host.hostName);
+            session.closeAsync();
+        }
+    }
+
+    private boolean isHostReachable(HostConfig host) {
+        for (String addr : orderedAddresses(host)) {
+            if (stopped) return false;
+            try {
+                if (addr.startsWith("wss://")) {
+                    URL url = new URL("https://" + addr.substring("wss://".length()).split("/")[0] + "/");
+                    HttpURLConnection conn = (HttpURLConnection) url.openConnection();
+                    conn.setConnectTimeout(PRIMARY_TUNNEL_PROBE_TIMEOUT_MS);
+                    conn.setReadTimeout(PRIMARY_TUNNEL_PROBE_TIMEOUT_MS);
+                    conn.setRequestMethod("HEAD");
+                    int code = conn.getResponseCode();
+                    conn.disconnect();
+                    // Tünel ayakta ama Mac kapalıysa Cloudflare 5xx döner.
+                    if (code > 0 && code < 500) return true;
+                    continue;
+                }
+                try (java.net.Socket socket = new java.net.Socket()) {
+                    socket.connect(
+                            new java.net.InetSocketAddress(addr, host.port),
+                            PRIMARY_LAN_PROBE_TIMEOUT_MS);
+                    return true;
+                }
+            } catch (Exception ignored) {
+                // Bu adres ulaşılamaz; sonrakini dene.
+            }
+        }
+        return false;
     }
 
     private boolean tryHost(HostConfig host) {

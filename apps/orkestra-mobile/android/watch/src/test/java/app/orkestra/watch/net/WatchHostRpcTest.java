@@ -83,4 +83,25 @@ public class WatchHostRpcTest {
         assertEquals(54321, cfg.port);
         assertEquals("ws://192.168.1.25:54321/orkestra-remote/v1", HostConfig.urlFor(cfg.addresses.get(0), cfg.port));
     }
+
+    @Test
+    public void alwaysTriesMacFirstEvenWhenLastHostWasHuawei() {
+        byte[] secret = RemoteCrypto.randomBytes(32);
+        HostConfig huawei = new HostConfig("huawei-1", "Huawei",
+                java.util.Collections.singletonList("10.0.0.1"), 4721, "dev-1", secret, null);
+        HostConfig mac = new HostConfig("mac-1", "Selim-MacBook-Air",
+                java.util.Collections.singletonList("10.0.0.2"), 4721, "dev-2", secret, null);
+        java.util.List<HostConfig> ordered = WatchHostRpc.orderHosts(
+                java.util.Arrays.asList(huawei, mac), "huawei-1", new java.util.HashMap<>(), 1_000L);
+        assertEquals("mac-1", ordered.get(0).hostId);
+        assertEquals("huawei-1", ordered.get(1).hostId);
+
+        // Mac kimlik soğumasındaysa yedek olarak Huawei kullanılır.
+        java.util.Map<String, Long> cooldown = new java.util.HashMap<>();
+        cooldown.put("mac-1", 5_000L);
+        java.util.List<HostConfig> fallback = WatchHostRpc.orderHosts(
+                java.util.Arrays.asList(huawei, mac), "", cooldown, 1_000L);
+        assertEquals(1, fallback.size());
+        assertEquals("huawei-1", fallback.get(0).hostId);
+    }
 }

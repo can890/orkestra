@@ -174,6 +174,23 @@ public class HeySovraHostRpcTest {
     }
 
     @Test
+    public void macAlwaysWinsOverSelectedOrLastConnectedHuawei() {
+        byte[] secret = RemoteCrypto.randomBytes(32);
+        HostConfig huawei = new HostConfig(
+                "huawei-1", "Huawei", Collections.singletonList("10.0.0.1"), 4721, "dev-1", secret);
+        HostConfig mac = new HostConfig(
+                "mac-1", "Selim-MacBook-Air", Collections.singletonList("10.0.0.2"), 4721, "dev-2", secret);
+        List<HostConfig> all = Arrays.asList(huawei, mac);
+
+        List<HostConfig> ordered = HeySovraHostRpc.orderHostsForReconnect(
+                all, "huawei-1", "huawei-1", Collections.emptyMap(), Collections.emptyMap(), 1_000L);
+        assertEquals("mac-1", ordered.get(0).hostId);
+        assertEquals("huawei-1", ordered.get(1).hostId);
+        assertEquals("mac-1", HeySovraHostRpc.pickPrimaryHost(all, "huawei-1").hostId);
+        assertEquals("mac-1", HeySovraHostRpc.orderMacFirst(all).get(0).hostId);
+    }
+
+    @Test
     public void orderHostsForReconnectPrioritizesLastConnectedHostAndSkipsAuthCooldown() {
         byte[] secret = RemoteCrypto.randomBytes(32);
         HostConfig huawei = new HostConfig(
@@ -222,14 +239,15 @@ public class HeySovraHostRpcTest {
                         new MockHandshakeServer(secret, "heySovra", receivedAuthChannel, false, null)) {
             HostConfig badHost = new HostConfig(
                     "huawei-stale",
-                    "Huawei Stale",
+                    // Adı Mac olduğu için önce denenir; kimliği reddedilince yedeğe geçilmeli.
+                    "Mac Mini Stale",
                     Collections.singletonList("127.0.0.1"),
                     badHostServer.port(),
                     "dev-stale",
                     secret);
             HostConfig goodHost = new HostConfig(
                     "mac-air",
-                    "MacBook Air",
+                    "Yedek Bilgisayar",
                     Collections.singletonList("127.0.0.1"),
                     goodHostServer.port(),
                     "dev-mac",
