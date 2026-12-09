@@ -3323,9 +3323,10 @@ describe('HeySovraService "yalnızca benim sesim"', () => {
       }),
       verifySpeaker: vi.fn(async () => ({ checked: true, verified: false, score: 0.2 })),
     };
+    const router = { route: vi.fn(), dispose: vi.fn() };
     const service = new HeySovraService({
       store: createMemoryStore(),
-      router: { route: vi.fn(), dispose: vi.fn() } as never,
+      router: router as never,
       voice: {
         synthesize: vi.fn(async () => err({ type: 'local_tts_unavailable' as const, message: 'off' })),
       },
@@ -3333,7 +3334,7 @@ describe('HeySovraService "yalnızca benim sesim"', () => {
       listProjects: async () => PROJECTS,
       daemon: daemon as never,
     });
-    return { service, daemon };
+    return { service, daemon, router };
   }
 
   it('ses parmak izi yokken kilit açılamaz ve doğrulama her sesi geçirir', async () => {
@@ -3366,6 +3367,73 @@ describe('HeySovraService "yalnızca benim sesim"', () => {
       expect.any(Buffer),
       SPEAKER_LOCK_THRESHOLDS.strict
     );
+    service.dispose();
+  });
+
+  it('telefon/saat uyanma sesi sahibin değilse hakemliğe girmez, sahibinse kilit bilgisini döner', async () => {
+    const { service, daemon } = createSpeakerService({ enrolled: true });
+    await service.setSettings({ speakerLockEnabled: true });
+    const pcm = 'AAAAAAAAAAAAAAAAAAAAAA==';
+
+    const rejected = await service.claimWake({
+      channel: 'mobile',
+      source: 'wake-mobile',
+      device: 'phone',
+      score: 30,
+      pcm16Base64: pcm,
+    });
+    expect(rejected).toMatchObject({ granted: false, speakerRejected: true, speakerLockEnabled: true });
+
+    daemon.verifySpeaker.mockResolvedValueOnce({ checked: true, verified: true, score: 0.7 });
+    const granted = await service.claimWake({
+      channel: 'mobile',
+      source: 'wake-mobile',
+      pcm16Base64: pcm,
+    });
+    expect(granted).toMatchObject({ granted: true, speakerLockEnabled: true });
+    expect(granted.speakerRejected).toBeUndefined();
+    service.dispose();
+  });
+
+  it('kilit kapalıyken telefonun sesi kontrol edilmez ve kilit bilgisi dönmez', async () => {
+    const { service, daemon } = createSpeakerService({ enrolled: true });
+    const out = await service.claimWake({
+      channel: 'mobile',
+      source: 'wake-mobile',
+      pcm16Base64: 'AAAAAAAAAAAAAAAAAAAAAA==',
+    });
+    expect(out.granted).toBe(true);
+    expect(out.speakerLockEnabled).toBeUndefined();
+    expect(daemon.verifySpeaker).not.toHaveBeenCalled();
+    service.dispose();
+  });
+
+  it('cihazda yazıya çevrilen komut sahibin sesi değilse cevap üretmez', async () => {
+    const { service, router } = createSpeakerService({ enrolled: true });
+    await service.setSettings({ speakerLockEnabled: true });
+    const out = await service.sendMessage({
+      text: 'televizyonu kapat',
+      source: 'wake-mobile',
+      device: 'phone',
+      voicePcm16Base64: 'AAAAAAAAAAAAAAAAAAAAAA==',
+    });
+    expect(out.speakerRejected).toBe(true);
+    expect(out.message.text).toBe('');
+    expect(router.route).not.toHaveBeenCalled();
+    expect(out.state.messages.some((m) => m.text === 'televizyonu kapat')).toBe(false);
+    service.dispose();
+  });
+
+  it('telefondan gelen ses klibi sahibin değilse çözümlenmez', async () => {
+    const { service } = createSpeakerService({ enrolled: true });
+    await service.setSettings({ speakerLockEnabled: true });
+    const out = await service.processVoiceClip({
+      pcm16Base64: 'AAAAAAAAAAAAAAAAAAAAAA==',
+      mode: 'command',
+      source: 'wake-mobile',
+      device: 'watch',
+    });
+    expect(out).toMatchObject({ transcript: '', wakeDetected: false, speakerRejected: true });
     service.dispose();
   });
 

@@ -187,7 +187,7 @@ function SpeakerLockSection({
         title="Yalnızca benim sesime cevap ver"
         description={
           enrolled
-            ? 'Açıkken Sovra TV, radyo veya başka birinin sesine tepki vermez; yalnız senin "Hey Sovra"na ve komutlarına cevap verir.'
+            ? 'Açıkken Mac, telefon ve saat TV, radyo veya başka birinin sesine tepki vermez; yalnız senin "Hey Sovra"na ve komutlarına cevap verir.'
             : 'Önce aşağıdan sesini bir kez tanıt; sonra Sovra yalnız senin sesine cevap verir.'
         }
         control={
@@ -205,7 +205,7 @@ function SpeakerLockSection({
 
       <SettingRow
         title={enrolled ? 'Sesimi yeniden tanıt' : 'Sesimi tanıt'}
-        description="Sessiz bir ortamda, her zamanki gibi konuşarak 15 saniye boyunca ekrandaki cümleleri oku. Ses kaydı yalnız bu Mac'te kalır."
+        description="Sessiz bir ortamda, her zamanki gibi konuşarak 15 saniye boyunca ekrandaki cümleleri oku. Ses parmak izi bu Mac'te kalır; telefon ve saat sesi kontrol için Mac'e sorar."
         control={
           <div className="flex shrink-0 items-center gap-2">
             {enrolled && phase === 'idle' && (
