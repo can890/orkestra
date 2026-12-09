@@ -69,6 +69,15 @@ export {
   type ColabUploadOptions,
 } from './impl/qwen-colab/compute';
 
+export {
+  resolveColabProjectDir,
+  runProjectOnColab,
+  syncProjectToColab,
+  type ColabProjectRunOptions,
+  type ColabProjectRunResult,
+  type ColabProjectSyncResult,
+} from './impl/qwen-colab/project-sync';
+
 export { asAgentProviderId } from './types';
 export type { AgentProviderId } from './types';
 export * from './custom-acp/schema';

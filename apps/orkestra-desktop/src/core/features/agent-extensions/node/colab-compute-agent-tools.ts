@@ -16,6 +16,7 @@ import {
   getColabJobStatus,
   getColabQwenStatus,
   refreshColabQwenStatus,
+  runProjectOnColab,
   startColabAiEngine,
   startColabComputeVm,
   startColabJob,
@@ -59,13 +60,14 @@ const ALL_GPU_TIERS: readonly ColabGpuTier[] = [
 const VALID_GPU_TIERS: ReadonlySet<ColabGpuTier> = new Set(ALL_GPU_TIERS);
 
 const COLAB_COMPUTE_INSTRUCTIONS = [
-  'Google Colab remote GPU/CPU compute offload and lifecycle tools (`orkestra-colab`).',
-  '- Whenever a Google Colab VM is active (`activeSession: true`, whether in `running` or `compute_only` phase), compute-intensive jobs (PyTorch/CUDA/ML training or inference, Whisper transcription, ffmpeg/video/audio rendering, heavy Python data crunching, large builds, or benchmarks) MUST be offloaded to Colab via `colab_exec`, `colab_job_start`, `colab_upload`, and `colab_download` instead of running locally.',
-  '- Use `colab_status` to check VM phase, GPU/VRAM telemetry, credit balance, active jobs, and idle countdown timers.',
-  '- Use `colab_exec` for bounded synchronous shell or Python commands, and `colab_job_start` / `colab_job_status` / `colab_job_stop` for long-running background jobs.',
-  '- Use `colab_upload` and `colab_download` to transfer datasets, scripts, checkpoints, or rendered outputs between the host and Colab.',
-  '- Use `colab_ai_control(action="stop")` to pause the Qwen 4 AI model (`llama-server`) independently and free full GPU VRAM for pure compute jobs without shutting down the VM; resume anytime with `colab_ai_control(action="start")` or switch editions with `action="switch"`.',
-  '- Idle auto-shutdown protects Colab compute credits (default: 30 minutes idle for pure compute VM, 60 minutes idle for the AI engine). Adjust thresholds or toggle auto-offload via `colab_machine_control(action="configure")`, or start/stop the VM via `colab_machine_control`.',
+  'Google Colab remote compute tools (`orkestra-colab`).',
+  '- COLAB-FIRST RULE: whenever a Colab VM is active (`activeSession: true`, `running` or `compute_only`), this machine (Mac or Huawei) must not do the work. Run EVERY shell command on Colab — tests, type checks, linters, formatters, builds, package installs, scripts, dev servers, benchmarks, codebase searches, media/ML jobs — via `colab_project_run` (syncs your project folder first) or `colab_exec` / `colab_job_start` for non-project work.',
+  '- Locally only: editing/reading files with your normal file tools, tiny git status/diff/log/commit, and steps that physically need this machine (macOS code signing/packaging, opening apps, USB/phone/device access, keychain/secrets). Never run a command locally just because it is small.',
+  '- `colab_project_run` uploads only changed files and never sends git-ignored folders (node_modules, build output); install dependencies on Colab inside the project copy (they persist until the VM stops). Bring outputs back with its `download` option or `colab_download`.',
+  '- If a Colab tool fails, retry once; if it still fails, tell the user before running anything locally.',
+  '- Use `colab_status` for VM phase, GPU/VRAM telemetry, credit balance, active jobs and idle countdowns; `colab_job_status` / `colab_job_stop` for background jobs.',
+  '- Use `colab_ai_control(action="stop")` to pause the Qwen 4 AI model (`llama-server`) independently and free GPU VRAM without shutting down the VM; resume with `action="start"` or switch editions with `action="switch"`.',
+  '- Idle auto-shutdown protects Colab credits (default: 30 minutes idle for the compute VM, 60 minutes idle for the AI engine). Adjust or toggle auto-offload via `colab_machine_control(action="configure")`, or start/stop/switch machines via `colab_machine_control`.',
 ].join('\n');
 
 const COLAB_COMPUTE_TOOLS = [
@@ -85,6 +87,57 @@ const COLAB_COMPUTE_TOOLS = [
       additionalProperties: false,
     },
     annotations: { title: 'Colab status & telemetry', readOnlyHint: true, openWorldHint: false },
+  },
+  {
+    name: 'colab_project_run',
+    description:
+      'Sync your working project folder to the active Colab VM (only changed files; git-ignored folders such as node_modules are never sent and dependencies installed on Colab persist) and run a shell command inside the Colab copy. While Colab is active use this for EVERY command: tests, type checks, linters, formatters, builds, package installs, scripts, dev servers, benchmarks and searches over the codebase. Edit files with your normal editing tools, then call this; edits are synced before each run. Use "download" to bring generated files back to this machine.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        local_dir: {
+          type: 'string',
+          description:
+            'Absolute path of the project / worktree folder you are working in on this machine (your current working directory).',
+        },
+        command: {
+          type: 'string',
+          description:
+            'Shell command to run inside the synced project copy on Colab (bash, cwd = project root).',
+        },
+        timeout_seconds: {
+          type: 'number',
+          description: 'Optional timeout for foreground runs (default 300).',
+        },
+        background: {
+          type: 'boolean',
+          description:
+            'Run as a background Colab job instead (returns a job_id; poll with colab_job_status).',
+        },
+        label: {
+          type: 'string',
+          description: 'Optional short label for background jobs.',
+        },
+        download: {
+          type: 'array',
+          items: { type: 'string' },
+          description:
+            'Optional project-relative files or folders to copy back to this machine after a foreground run (e.g. build outputs, reports).',
+        },
+        env: {
+          type: 'object',
+          additionalProperties: { type: 'string' },
+          description: 'Optional environment variables for the command.',
+        },
+      },
+      required: ['local_dir', 'command'],
+      additionalProperties: false,
+    },
+    annotations: {
+      title: 'Run in project on Colab',
+      readOnlyHint: false,
+      openWorldHint: false,
+    },
   },
   {
     name: 'colab_exec',
@@ -341,6 +394,7 @@ export type ColabComputeActions = {
   updateColabComputeConfig: (
     patch: Partial<ColabComputeConfig>
   ) => ColabQwenStatus | Promise<ColabQwenStatus>;
+  runProjectOnColab: typeof runProjectOnColab;
   execOnColab: (opts: {
     command?: string;
     script?: string;
@@ -381,6 +435,7 @@ const DEFAULT_COLAB_ACTIONS: ColabComputeActions = {
   startColabComputeVm,
   updateColabComputeConfig,
   execOnColab,
+  runProjectOnColab,
   startColabJob,
   getColabJobStatus,
   stopColabJob,
@@ -462,6 +517,8 @@ export class ColabComputeAgentTools implements ConversationMcpServerProvider {
       switch (name) {
         case 'colab_status':
           return await this.runStatus(args);
+        case 'colab_project_run':
+          return await this.runProject(args);
         case 'colab_exec':
           return await this.runExec(args);
         case 'colab_job_start':
@@ -492,6 +549,36 @@ export class ColabComputeAgentTools implements ConversationMcpServerProvider {
       ? await this.actions.refreshColabQwenStatus()
       : await this.actions.getColabQwenStatus();
     return jsonText(status);
+  }
+
+  private async runProject(args: Record<string, unknown>): Promise<AgentToolCallResult> {
+    const localDir = readOptionalNonEmptyString(args.local_dir);
+    if (!localDir) return failure('Parameter "local_dir" must be the absolute project path.');
+    const command = readOptionalNonEmptyString(args.command);
+    if (!command) return failure('Parameter "command" must be a non-empty string.');
+    const envResult = readOptionalEnv(args.env);
+    if (envResult.error) return failure(envResult.error);
+    const timeoutResult = readOptionalPositiveNumber(args.timeout_seconds, 'timeout_seconds');
+    if (timeoutResult.error) return failure(timeoutResult.error);
+    const download = args.download;
+    if (
+      download !== undefined &&
+      (!Array.isArray(download) ||
+        !download.every((entry) => typeof entry === 'string' && entry.trim().length > 0))
+    ) {
+      return failure('Parameter "download" must be an array of project-relative paths.');
+    }
+    const label = readOptionalNonEmptyString(args.label);
+    const result = await this.actions.runProjectOnColab({
+      localDir,
+      command,
+      ...(args.background === true ? { background: true } : {}),
+      ...(label !== undefined ? { label } : {}),
+      ...(Array.isArray(download) ? { download: download as string[] } : {}),
+      ...(envResult.value !== undefined ? { env: envResult.value } : {}),
+      ...(timeoutResult.value !== undefined ? { timeoutSec: timeoutResult.value } : {}),
+    });
+    return jsonText(result);
   }
 
   private async runExec(args: Record<string, unknown>): Promise<AgentToolCallResult> {
