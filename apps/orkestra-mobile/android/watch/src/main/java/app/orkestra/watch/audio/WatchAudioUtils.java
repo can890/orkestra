@@ -9,18 +9,18 @@ import android.media.MediaRecorder;
 import android.util.Log;
 
 /**
- * Akıllı saat mikrofon yakalama, uyarlamalı VAD, kısık konuşma kazanç dengeleme ve
- * canlı ses seviyesi normalleştirme yardımcıları.
+ * Akıllı saat mikrofon yakalama, gürültüye kilitlenmeyen uyarlamalı VAD, kısık konuşma kazanç
+ * dengeleme ve canlı ses seviyesi normalleştirme yardımcıları.
  */
 public final class WatchAudioUtils {
     private static final String TAG = "SovraWatchAudio";
 
-    static final double MIN_NOISE_FLOOR = 12.0;
-    static final double MAX_NOISE_FLOOR = 320.0;
+    public static final double MIN_NOISE_FLOOR = 14.0;
+    public static final double MAX_NOISE_FLOOR = 950.0;
     static final int NORMALIZE_MIN_PEAK = 160;
-    static final int NORMALIZE_MAX_PEAK = 6_500;
-    static final double NORMALIZE_TARGET_PEAK = 14_000.0;
-    static final double NORMALIZE_MAX_GAIN = 8.0;
+    static final int NORMALIZE_MAX_PEAK = 8_500;
+    static final double NORMALIZE_TARGET_PEAK = 16_000.0;
+    static final double NORMALIZE_MAX_GAIN = 9.0;
 
     private WatchAudioUtils() {}
 
@@ -37,11 +37,22 @@ public final class WatchAudioUtils {
     }
 
     public static double adaptiveThreshold(double noiseFloor, double minSpeechRms) {
-        return Math.max(minSpeechRms, noiseFloor * 2.35 + 42.0);
+        return Math.max(minSpeechRms, noiseFloor * 1.95 + 48.0);
     }
 
     public static double updateNoiseFloor(double currentFloor, double rms) {
-        return Math.min(MAX_NOISE_FLOOR, Math.max(MIN_NOISE_FLOOR, currentFloor * 0.94 + rms * 0.06));
+        double alpha = rms < currentFloor ? 0.12 : 0.06;
+        double next = currentFloor * (1.0 - alpha) + rms * alpha;
+        return Math.min(MAX_NOISE_FLOOR, Math.max(MIN_NOISE_FLOOR, next));
+    }
+
+    /**
+     * Sürekli ortam sesi (TV, klima, dış ortam) nedeniyle VAD tabanı düşükte kilitlendiğinde
+     * tabanı gözlenen kararlı ortalama RMS seviyesine hızla yaklaştırır.
+     */
+    public static double recalibrateAmbientFloor(double currentFloor, double observedAmbientRms) {
+        double blended = currentFloor * 0.30 + observedAmbientRms * 0.70;
+        return Math.min(MAX_NOISE_FLOOR, Math.max(MIN_NOISE_FLOOR, blended));
     }
 
     public static byte[] normalizeQuietPcm16(byte[] pcmBytes) {
@@ -94,7 +105,7 @@ public final class WatchAudioUtils {
     public static AudioRecord openBestAudioRecord(Context context, int sampleRate, int blockSamples) {
         int minBuf = AudioRecord.getMinBufferSize(
                 sampleRate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
-        int bufSize = Math.max(minBuf * 2, blockSamples * 2 * 4);
+        int bufSize = Math.max(minBuf * 2, blockSamples * 2 * 6);
         int[] sources = {MediaRecorder.AudioSource.VOICE_RECOGNITION, MediaRecorder.AudioSource.MIC};
         for (int source : sources) {
             try {
@@ -120,11 +131,9 @@ public final class WatchAudioUtils {
         if (context == null) return;
         try {
             AudioManager am = (AudioManager) context.getSystemService(Context.AUDIO_SERVICE);
-            if (am == null || am.isBluetoothScoOn()) return;
-            AudioDeviceInfo[] inputs = am.getDevices(AudioManager.GET_DEVICES_INPUTS);
-            if (inputs == null) return;
-            for (AudioDeviceInfo dev : inputs) {
-                if (dev != null && dev.getType() == AudioDeviceInfo.TYPE_BUILTIN_MIC) {
+            if (am == null) return;
+            for (AudioDeviceInfo dev : am.getDevices(AudioManager.GET_DEVICES_INPUTS)) {
+                if (dev.getType() == AudioDeviceInfo.TYPE_BUILTIN_MIC) {
                     rec.setPreferredDevice(dev);
                     return;
                 }
@@ -136,7 +145,7 @@ public final class WatchAudioUtils {
     private static void logW(String msg) {
         try {
             Log.w(TAG, msg);
-        } catch (RuntimeException ignored) {
+        } catch (Throwable ignored) {
         }
     }
 }

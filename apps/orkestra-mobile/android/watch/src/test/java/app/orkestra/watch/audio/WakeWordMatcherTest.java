@@ -21,6 +21,19 @@ public class WakeWordMatcherTest {
         assertTrue(bare.matched);
         assertEquals("", bare.commandText);
 
+        WakeWordMatcher.MatchResult wristVariant1 = WakeWordMatcher.match("hey sovvra DropNio projesine bak");
+        assertTrue(wristVariant1.matched);
+        assertEquals("DropNio projesine bak", wristVariant1.commandText);
+
+        WakeWordMatcher.MatchResult wristVariant2 = WakeWordMatcher.match("he sonra");
+        assertTrue(wristVariant2.matched);
+        assertEquals("", wristVariant2.commandText);
+
+        WakeWordMatcher.MatchResult withBackgroundWords =
+                WakeWordMatcher.match("açık televizyon sesi hey sovra saat kaç");
+        assertTrue(withBackgroundWords.matched);
+        assertEquals("saat kaç", withBackgroundWords.commandText);
+
         WakeWordMatcher.MatchResult nonWake = WakeWordMatcher.match("yarın sonra bakarız");
         assertFalse(nonWake.matched);
     }

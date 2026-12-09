@@ -73,6 +73,7 @@ public final class WatchMainActivity extends Activity implements WatchSessionHub
     private TextView switchHostBtn;
     private TextView wakeToggleBtn;
     private TextView speakToggleBtn;
+    private TextView volumeBtn;
     private TextView syncPhoneBtn;
     private TextView connStatusText;
 
@@ -138,6 +139,10 @@ public final class WatchMainActivity extends Activity implements WatchSessionHub
         }
 
         String targetConv = intent.getStringExtra(WatchWakeService.EXTRA_TARGET_CONV_ID);
+        if (intent.getBooleanExtra("voiceSelfTest", false)) {
+            WatchWakeService.requestVoiceSelfTest(this);
+            return;
+        }
         String targetTitle = intent.getStringExtra(WatchWakeService.EXTRA_TARGET_TASK_TITLE);
         if (targetConv != null && !targetConv.isEmpty()) {
             pendingTargetConvId = targetConv;
@@ -627,6 +632,13 @@ public final class WatchMainActivity extends Activity implements WatchSessionHub
             rootLayout.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
         });
         box.addView(speakToggleBtn);
+
+        volumeBtn = createActionPill("Hoparlör Sesi Artır / Test", Color.argb(200, 30, 41, 59));
+        volumeBtn.setOnClickListener(v -> {
+            WatchWakeService.requestCycleVolume(this);
+            rootLayout.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
+        });
+        box.addView(volumeBtn);
 
         TextView newConvBtn = createActionPill("Yeni Konuşma Başlat", Color.argb(200, 23, 37, 84));
         newConvBtn.setOnClickListener(v -> {
