@@ -12,6 +12,7 @@ vi.mock('@orkestra/plugins/agents', () => ({
   startColabComputeVm: vi.fn(),
   updateColabComputeConfig: vi.fn(),
   execOnColab: vi.fn(),
+  runProjectOnColab: vi.fn(),
   startColabJob: vi.fn(),
   getColabJobStatus: vi.fn(),
   stopColabJob: vi.fn(),
@@ -39,6 +40,7 @@ type ToolCallOutput = {
 
 const EXPECTED_TOOL_NAMES = [
   'colab_status',
+  'colab_project_run',
   'colab_exec',
   'colab_job_start',
   'colab_job_status',
@@ -116,7 +118,9 @@ function createHarness(actionOverrides: Partial<ColabComputeActions> = {}) {
   };
 
   const actions: ColabComputeActions = {
-    getColabQwenStatus: vi.fn(() => makeSampleStatus()) as ColabComputeActions['getColabQwenStatus'],
+    getColabQwenStatus: vi.fn(() =>
+      makeSampleStatus()
+    ) as ColabComputeActions['getColabQwenStatus'],
     refreshColabQwenStatus: vi.fn(async () =>
       makeSampleStatus({ balanceUnits: 2380 })
     ) as ColabComputeActions['refreshColabQwenStatus'],
@@ -149,6 +153,10 @@ function createHarness(actionOverrides: Partial<ColabComputeActions> = {}) {
       makeSampleStatus({ ...patch })
     ) as ColabComputeActions['updateColabComputeConfig'],
     execOnColab: vi.fn(async () => ({ exitCode: 0, stdout: 'ok\n', stderr: '' })),
+    runProjectOnColab: vi.fn(async () => ({
+      sync: { remoteDir: '/content/projects/app-1234abcd', uploadedFiles: 3 },
+      result: { exitCode: 0, stdout: 'tests ok\n', stderr: '' },
+    })) as unknown as ColabComputeActions['runProjectOnColab'],
     startColabJob: vi.fn(async () => ({ jobId: 'job-42', status: 'running' })),
     getColabJobStatus: vi.fn(async () => ({
       jobs: [{ jobId: 'job-42', status: 'running', tail: 'step 1/10' }],
@@ -193,7 +201,13 @@ function createHarness(actionOverrides: Partial<ColabComputeActions> = {}) {
 
 describe('ColabComputeAgentTools', () => {
   it('registers orkestra-colab and exposes all 9 tools for both local and remote SSH conversations', async () => {
-    const { service, toolsHost, unregister, describe: describeServer, authenticate } = createHarness();
+    const {
+      service,
+      toolsHost,
+      unregister,
+      describe: describeServer,
+      authenticate,
+    } = createHarness();
 
     expect(toolsHost.register).toHaveBeenCalledWith(
       expect.objectContaining({ id: COLAB_TOOLS_SERVER_ID })
@@ -228,6 +242,7 @@ describe('ColabComputeAgentTools', () => {
       expect(desc.name).toBe(COLAB_MCP_SERVER_NAME);
       expect(desc.tools.map((t) => t.name)).toEqual(EXPECTED_TOOL_NAMES);
       expect(desc.instructions).toContain('colab_exec');
+      expect(desc.instructions).toContain('colab_project_run');
       expect(desc.instructions).toContain('colab_ai_control');
       expect(desc.instructions).toContain('30 minutes');
       expect(desc.instructions).toContain('60 minutes');
@@ -250,6 +265,41 @@ describe('ColabComputeAgentTools', () => {
     expect(live.isError).toBeUndefined();
     expect(actions.refreshColabQwenStatus).toHaveBeenCalledTimes(1);
     expect(JSON.parse(live.content[0]!.text)).toMatchObject({ balanceUnits: 2380 });
+
+    service.dispose();
+  });
+
+  it('validates and delegates colab_project_run', async () => {
+    const { service, actions, callTool } = createHarness();
+
+    const missingDir = await callTool('conv-1', 'colab_project_run', { command: 'pnpm test' });
+    expect(missingDir.isError).toBe(true);
+    const missingCmd = await callTool('conv-1', 'colab_project_run', { local_dir: '/repo' });
+    expect(missingCmd.isError).toBe(true);
+    const badDownload = await callTool('conv-1', 'colab_project_run', {
+      local_dir: '/repo',
+      command: 'make',
+      download: 'dist',
+    });
+    expect(badDownload.isError).toBe(true);
+    expect(actions.runProjectOnColab).not.toHaveBeenCalled();
+
+    const res = await callTool('conv-1', 'colab_project_run', {
+      local_dir: '/repo',
+      command: 'pnpm test',
+      timeout_seconds: 120,
+      download: ['coverage'],
+    });
+    expect(res.isError).toBeUndefined();
+    expect(actions.runProjectOnColab).toHaveBeenCalledWith({
+      localDir: '/repo',
+      command: 'pnpm test',
+      download: ['coverage'],
+      timeoutSec: 120,
+    });
+    expect(JSON.parse(res.content[0]!.text)).toMatchObject({
+      sync: { remoteDir: '/content/projects/app-1234abcd' },
+    });
 
     service.dispose();
   });
@@ -340,9 +390,9 @@ describe('ColabComputeAgentTools', () => {
     const { service, actions, callTool } = createHarness();
 
     expect((await callTool('conv-1', 'colab_upload', {})).isError).toBe(true);
-    expect((await callTool('conv-1', 'colab_download', { remote_path: '/content/a' })).isError).toBe(
-      true
-    );
+    expect(
+      (await callTool('conv-1', 'colab_download', { remote_path: '/content/a' })).isError
+    ).toBe(true);
 
     const up = await callTool('conv-1', 'colab_upload', {
       local_path: '/tmp/data.tar',

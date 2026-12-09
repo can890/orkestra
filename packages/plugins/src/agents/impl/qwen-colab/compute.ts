@@ -366,7 +366,7 @@ export async function getColabJobStatus(
 from pathlib import Path
 
 jobs_dir = Path(${JSON.stringify(COLAB_COMPUTE_JOBS_DIR)})
-target_id = ${JSON.stringify(targetJobId)}
+target_id = ${targetJobId === null ? 'None' : JSON.stringify(targetJobId)}
 tail_lines = ${tailLines}
 
 def is_alive(pid: int) -> bool:
