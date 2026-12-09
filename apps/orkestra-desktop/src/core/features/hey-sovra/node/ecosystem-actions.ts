@@ -361,8 +361,8 @@ const TV_APP_CATALOG: readonly TvAppCatalogEntry[] = [
 
 const TV_KEYCODE_MAP: Readonly<Record<TvKeyAction, { keycode: string; labelTr: string; repeat?: number }>> = {
   power_off: { keycode: 'KEYCODE_SLEEP', labelTr: 'Kapattım.' },
-  volume_up: { keycode: 'KEYCODE_VOLUME_UP', labelTr: 'Sesi açtım.', repeat: 5 },
-  volume_down: { keycode: 'KEYCODE_VOLUME_DOWN', labelTr: 'Kıstım.', repeat: 5 },
+  volume_up: { keycode: 'KEYCODE_VOLUME_UP', labelTr: 'Sesi açtım.', repeat: 10 },
+  volume_down: { keycode: 'KEYCODE_VOLUME_DOWN', labelTr: 'Kıstım.', repeat: 10 },
   mute: { keycode: 'KEYCODE_VOLUME_MUTE', labelTr: 'Sesi kapattım.' },
   play_pause: { keycode: 'KEYCODE_MEDIA_PLAY_PAUSE', labelTr: 'Tamam.' },
   play: { keycode: 'KEYCODE_MEDIA_PLAY', labelTr: 'Devam.' },

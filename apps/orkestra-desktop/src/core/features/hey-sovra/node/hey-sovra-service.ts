@@ -117,13 +117,6 @@ export const BUSY_WATCHDOG_ATLAS_MS = 55_000;
  */
 export const VOICE_TURN_WATCHDOG_MS = 26_000;
 /** Son TV komutundan sonra kısa komutların ("durdur", "aşağı") TV'ye gittiği süre. */
-/** Sonucu sesli okunmayan saf kumanda tuşları (anında yeni komut dinlenir). */
-const QUIET_TV_REMOTE_ACTIONS: ReadonlySet<string> = new Set([
-  'up', 'down', 'left', 'right', 'ok', 'back', 'home', 'menu',
-  'volume_up', 'volume_down', 'volume_set', 'mute', 'unmute',
-  'play', 'pause', 'play_pause', 'stop', 'next', 'previous', 'fast_forward', 'rewind',
-  'channel_up', 'channel_down',
-]);
 export const TV_REMOTE_MODE_MS = 4 * 60_000;
 /** Telefon ve saat aynı uyanmayı bildirdiğinde istekleri toplama penceresi. */
 export const MOBILE_ARBITRATION_WINDOW_MS = 450;
@@ -4068,7 +4061,7 @@ export class HeySovraService {
         | undefined;
 
       let tvRemoteTurn = false;
-      let tvRemoteQuiet = false;
+      const tvRemoteQuiet = false;
       const closeMatch = detectHeySovraCloseCommand(text);
       let decision: Awaited<ReturnType<HeySovraServiceDeps['router']['route']>>;
       let projects: readonly HeySovraProjectRecord[] = [];
@@ -4134,13 +4127,8 @@ export class HeySovraService {
           if (isTvCall) {
             // Kumanda modu: cevap sonrası hemen yeni komut dinlenir.
             tvRemoteTurn = true;
-            // Yalnızca kumanda tuşları (yön, ses, oynat/durdur) sessizdir; aç/kapat, uygulama,
-            // kanal, arama gibi komutların sonucu sesli söylenir — yoksa kullanıcı saatte hiçbir
-            // tepki duymadan yeniden dinlemeye geçildiğini sanıyordu ("cevap vermiyor").
-            tvRemoteQuiet =
-              execRes.ok &&
-              call.action === 'tv_control' &&
-              QUIET_TV_REMOTE_ACTIONS.has(String(call.args['action'] ?? ''));
+            // Her TV komutunun sonucu sesli söylenir (kısa: "Açtım", "Sesi açtım"); sessiz
+            // kumanda modu saatte "cevap vermiyor, yeniden dinliyor" izlenimi veriyordu.
           }
           decision = {
             intent: execRes.dispatchedTask ? 'dispatch_project_task' : 'chat',
