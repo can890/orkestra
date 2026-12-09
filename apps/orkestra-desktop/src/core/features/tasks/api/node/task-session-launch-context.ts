@@ -92,7 +92,7 @@ export class TaskSessionLaunchContextResolver {
     const runtime = await this.dependencies.runtimes.client(identity.host);
     if (!runtime.success) return runtime;
 
-    const [effective, tmux, projectConfig] = await Promise.all([
+    const [effective, tmux, initialProjectConfig] = await Promise.all([
       resolveProjectEffectiveSettings({
         settings: project.data.settings,
         repoFacts: project.data.repoFacts,
@@ -100,6 +100,24 @@ export class TaskSessionLaunchContextResolver {
       project.data.settings.resolveTmux(),
       runtime.data.workspaceRegistry.getProjectConfig({ workspaceId: identity.workspaceId }),
     ]);
+    let projectConfig = initialProjectConfig;
+    if (
+      !projectConfig.success &&
+      identity.path &&
+      typeof runtime.data.workspaceRegistry.createWorkspace === 'function'
+    ) {
+      // Paylaşılan uzak/headless workspace-server kayıt defterinde aynı dizin farklı bir
+      // workspaceId ile kayıtlıysa (veya henüz kaydedilmemişse) kanonik kaydı eşleştirip yeniden dene.
+      const ensured = await runtime.data.workspaceRegistry.createWorkspace({
+        workspaceId: identity.workspaceId,
+        path: identity.path,
+      });
+      if (ensured.success) {
+        projectConfig = await runtime.data.workspaceRegistry.getProjectConfig({
+          workspaceId: ensured.data.id,
+        });
+      }
+    }
     if (!projectConfig.success) {
       return err({
         type: 'missing-workspace',

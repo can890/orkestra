@@ -2566,7 +2566,7 @@ export class HeySovraService {
       announcedTurnKey: null,
     });
     await this.persistTrackedTasks().catch(() => {});
-    this.kickoffAutonomousConversation(dispatched.task.conversationId);
+    this.kickoffAutonomousConversation(dispatched.task.conversationId, dispatched.task.taskId);
     return dispatched;
   }
 

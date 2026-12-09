@@ -1398,7 +1398,13 @@ async function resolveConversationRuntimeTarget(
     throw new Error(`Conversation '${conversationId}' has no task link`);
   }
 
-  const identity = row.workspaceId ? await workspaceIdentity.resolve(row.workspaceId) : null;
+  let identity = row.workspaceId ? await workspaceIdentity.resolve(row.workspaceId) : null;
+  if (!identity?.path && row.type === 'acp' && provisionTaskWorkspace) {
+    await provisionTaskWorkspace(row.taskId);
+    if (row.workspaceId) {
+      identity = await workspaceIdentity.resolve(row.workspaceId);
+    }
+  }
   const acpConfig = row.config?.type === 'acp' ? row.config : undefined;
   const initialQueue =
     row.sessionId === null
