@@ -83,4 +83,16 @@ public class WakeWordMatcherTest {
                     WakeWordMatcher.matchStreaming(sample).matched);
         }
     }
+
+    @Test
+    public void isolatedNearMissAcceptsHalfHeardWakeOnlyWhenShort() {
+        String[] positives = {"Ey son", "En son", "Sonra", "Hey son", "e sonra", "Sovra", "Ey sonra."};
+        for (String sample : positives) {
+            assertTrue("Expected near-miss wake for: " + sample, WakeWordMatcher.isIsolatedNearMissWake(sample));
+        }
+        String[] negatives = {"", "E", "Evet", "sonra gel", "en son ne oldu", "Bugün markete gittim", "Ne oldu"};
+        for (String sample : negatives) {
+            assertFalse("Expected NO near-miss wake for: " + sample, WakeWordMatcher.isIsolatedNearMissWake(sample));
+        }
+    }
 }

@@ -168,7 +168,8 @@ export type WarmHydrogenRunnerOptions = {
   logger?: Pick<Logger, 'info' | 'warn' | 'debug'>;
 };
 
-const DEFAULT_IDLE_TIMEOUT_MS = 15 * 60_000;
+// Sesli asistan "Hey Sovra" sonrası soğuk açılışa (10-20 sn) düşmesin diye uzun süre sıcak tutulur.
+const DEFAULT_IDLE_TIMEOUT_MS = 6 * 60 * 60_000;
 export const DEFAULT_REQUEST_TIMEOUT_MS = 18_000;
 const DEFAULT_MAX_TURNS_PER_SESSION = 20;
 const DEFAULT_STREAM_JSON_FALLBACK_COOLDOWN_MS = 5 * 60_000;
@@ -579,7 +580,11 @@ export class WarmHydrogenRunner implements HydrogenRunner {
   warmUp(scope: HydrogenRunnerScope = 'desktop'): void {
     if (this.disposed || this.isStreamJsonFallbackActive()) return;
     const scopeState = this.getScopeState(scope);
-    if (scopeState.acpProc && !scopeState.acpProc.closed && scopeState.acpProc.ready) return;
+    const current = scopeState.acpProc;
+    if (current && !current.closed && current.ready && current.turns < this.maxTurnsPerSession) {
+      this.armIdleTimer(scopeState);
+      return;
+    }
     const job = scopeState.queue.then(async () => {
       if (this.disposed || this.isStreamJsonFallbackActive()) return;
       try {
@@ -634,6 +639,13 @@ export class WarmHydrogenRunner implements HydrogenRunner {
       this.runWithRetry(scopeState, prompt, modelId, timeoutMs, signal, images, onChunk)
     );
     scopeState.queue = job.catch(() => {});
+    // Oturum tur sınırına geldiyse bir sonraki komutu beklemeden arka planda yenile.
+    void job
+      .then(() => {
+        const proc = scopeState.acpProc;
+        if (proc && proc.turns >= this.maxTurnsPerSession) this.warmUp(scope);
+      })
+      .catch(() => {});
     return job;
   }
 

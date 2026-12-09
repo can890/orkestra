@@ -106,6 +106,8 @@ public final class HeySovraWakeService extends Service {
     private static final int KWS_ROLL_BLOCKS = 15; // yuvarlarken son 1.5 sn yeniden beslenir
     static final int LOCAL_CMD_SILENCE_BLOCKS = 7; // 700 ms sessizlikte komut biter
     static final int LOCAL_BARE_WAKE_SILENCE_BLOCKS = 4; // "Hey Sovra" sonrası 400 ms sessizlik
+    /** Yarım duyulan "Hey Sovra" için ifade (ön tampon + bitiş sessizliği dahil) en çok 2.6 sn. */
+    static final int KWS_NEAR_MISS_MAX_BLOCKS = 26;
     private static final int LOCAL_CLAIM_PENDING = 0;
     private static final int LOCAL_CLAIM_GRANTED = 1;
     private static final int LOCAL_CLAIM_DENIED = 2;
@@ -192,6 +194,14 @@ public final class HeySovraWakeService extends Service {
     private volatile boolean localCaptureFinishRequested = false;
     private volatile int localClaimState = LOCAL_CLAIM_GRANTED;
     private final AtomicInteger localClaimGen = new AtomicInteger(0);
+    /** Yerel sesli tur kuşağı: söz kesmede artar, eski turun geç gelen cevabı yok sayılır. */
+    private final AtomicInteger localTurnGen = new AtomicInteger(0);
+    /** Cevap bekleme / seslendirme ayrı iş parçacığında; ses döngüsü bu sırada "Hey Sovra"yı dinler. */
+    private final ExecutorService voiceTurnExecutor = Executors.newCachedThreadPool(r -> {
+        Thread t = new Thread(r, "heysovra-voice-turn");
+        t.setDaemon(true);
+        return t;
+    });
     private volatile boolean pendingBareWakeLiveDictation = false;
     private final ExecutorService overlayRpcExecutor = Executors.newSingleThreadExecutor(r -> {
         Thread t = new Thread(r, "heysovra-overlay-rpc");
@@ -1258,6 +1268,20 @@ public final class HeySovraWakeService extends Service {
                                 }
                             }
                             if (kws.silence >= KWS_END_SILENCE_BLOCKS) {
+                                if (kws.blocks <= KWS_NEAR_MISS_MAX_BLOCKS
+                                        && WakeWordMatcher.isIsolatedNearMissWake(heard)) {
+                                    // "Ey son", "En son", "Sonra": kısa ve tek başına → yarım duyulan Hey Sovra.
+                                    logI("Local near-miss wake accepted text=" + clip(heard, 32)
+                                            + " blocks=" + kws.blocks);
+                                    kws.reset();
+                                    inSpeech = false;
+                                    speechBuf.reset();
+                                    preRollHead = 0;
+                                    preRollCount = 0;
+                                    runLocalSttConversation(recorder, block, noiseFloor, local, null, true);
+                                    if (stopRequested) break;
+                                    continue;
+                                }
                                 if (!heard.isEmpty()) {
                                     logI("Local KWS heard (no wake) text=" + clip(heard, 48));
                                 }
@@ -2102,10 +2126,11 @@ public final class HeySovraWakeService extends Service {
 
         boolean oneShotRelistenPending = false;
         try {
+            boolean bargeInPending = false;
             for (int turn = 0; turn <= MAX_FOLLOWUP_TURNS; turn++) {
                 if (isLocalSessionAborted(sessionDismissSeq)) return;
                 if (turn > 0) {
-                    if (!prefs.isEnabled() && !oneShotRelistenPending) return;
+                    if (!prefs.isEnabled() && !oneShotRelistenPending && !bargeInPending) return;
                     setStatus(HeySovraPrefs.STATUS_WAKE, "");
                     if (activeOverlaySession && overlayController != null) {
                         overlayController.cancelScheduledAutoDismiss();
@@ -2117,8 +2142,9 @@ public final class HeySovraWakeService extends Service {
                 bargeInInterrupted = false;
                 streamingReplyAutoRelisten = false;
 
+                bargeInPending = false;
                 String text;
-                if (turn == 0 && wakeSession != null) {
+                if (wakeSession != null) {
                     SovraLocalStt.Session first = wakeSession;
                     wakeSession = null;
                     text = continueLocalWakeUtterance(recorder, block, noiseFloor, local, first, sessionDismissSeq);
@@ -2161,9 +2187,22 @@ public final class HeySovraWakeService extends Service {
                     overlayController.setAudioLevel(0f);
                     overlayController.setLivePartialTranscript("");
                 }
-                TextTurnOutcome outcome = sendRecognizedTextTurn(text, sessionDismissSeq);
-                if (outcome == TextTurnOutcome.END) return;
-                oneShotRelistenPending = outcome == TextTurnOutcome.ONE_SHOT_RELISTEN;
+                VoiceTurnResult result =
+                        runVoiceTurnWithBargeIn(recorder, block, noiseFloor, local, text, sessionDismissSeq);
+                if (result.bargeInSession != null) {
+                    // Düşünürken / konuşurken "Hey Sovra": eski iş bitti, yeni komutu canlı dinle.
+                    wakeSession = result.bargeInSession;
+                    bargeInPending = true;
+                    if (activeOverlaySession && overlayController != null) {
+                        overlayController.cancelScheduledAutoDismiss();
+                        overlayController.setLivePartialTranscript("");
+                        overlayController.setPhase(HeySovraOverlayState.Phase.LISTENING, "");
+                    }
+                    if (turn > 0) turn--;
+                    continue;
+                }
+                if (result.outcome == TextTurnOutcome.END) return;
+                oneShotRelistenPending = result.outcome == TextTurnOutcome.ONE_SHOT_RELISTEN;
                 drainRecorder(recorder, block, ECHO_COOLDOWN_MS);
             }
         } finally {
@@ -2188,6 +2227,126 @@ public final class HeySovraWakeService extends Service {
                     main.post(() -> shutdownSelfIfGen(cmdGen));
                 }
             }
+        }
+    }
+
+    private static final class VoiceTurnResult {
+        final TextTurnOutcome outcome;
+        final SovraLocalStt.Session bargeInSession;
+
+        VoiceTurnResult(TextTurnOutcome outcome, SovraLocalStt.Session bargeInSession) {
+            this.outcome = outcome;
+            this.bargeInSession = bargeInSession;
+        }
+    }
+
+    /** Süren sesli turu bırakır: seslendirmeyi susturur ve masaüstündeki düşünmeyi iptal eder. */
+    private void abandonVoiceTurn() {
+        localTurnGen.incrementAndGet();
+        bargeInInterrupted = true;
+        if (speaker != null) speaker.stopCurrent();
+        HeySovraHostRpc rpc = hostRpc;
+        if (rpc != null) {
+            try {
+                wakeCheckExecutor.execute(rpc::cancelListen);
+            } catch (RuntimeException ignored) {
+            }
+        }
+    }
+
+    /**
+     * Metni masaüstüne gönderip cevabı ayrı iş parçacığında bekler/seslendirir; bu sürede ses
+     * döngüsü mikrofonu yerel akışlı tanımayla dinlemeye devam eder. "Hey Sovra" duyulursa
+     * (düşünürken veya konuşurken) eski tur anında bırakılır ve uyanma akışı geri döner.
+     */
+    private VoiceTurnResult runVoiceTurnWithBargeIn(
+            AudioRecord recorder,
+            short[] block,
+            double noiseFloor,
+            SovraLocalStt local,
+            String text,
+            int sessionDismissSeq) {
+        final int gen = localTurnGen.incrementAndGet();
+        java.util.concurrent.Future<TextTurnOutcome> future;
+        try {
+            future = voiceTurnExecutor.submit(() -> sendRecognizedTextTurn(text, sessionDismissSeq, gen));
+        } catch (RuntimeException rejected) {
+            return new VoiceTurnResult(sendRecognizedTextTurn(text, sessionDismissSeq, gen), null);
+        }
+        LocalKwsState kws = new LocalKwsState();
+        double floor = noiseFloor;
+        int emptyReads = 0;
+        try {
+            while (true) {
+                if (future.isDone()) {
+                    try {
+                        return new VoiceTurnResult(future.get(), null);
+                    } catch (Exception error) {
+                        logW("Voice turn failed: " + error.getMessage());
+                        return new VoiceTurnResult(TextTurnOutcome.END, null);
+                    }
+                }
+                if (stopRequested
+                        || activeInAppSession != null
+                        || overlayDismissSeq.get() != sessionDismissSeq
+                        || overlayTypedInterrupt
+                        || shouldYieldMicrophoneNow()) {
+                    // Kullanıcı paneli kapattı / mikrofona bastı: düşünmeyi de durdur.
+                    abandonVoiceTurn();
+                    return new VoiceTurnResult(TextTurnOutcome.END, null);
+                }
+                int read = recorder.read(block, 0, block.length);
+                if (read <= 0) {
+                    if (read < 0 || ++emptyReads > 50) {
+                        try {
+                            return new VoiceTurnResult(future.get(), null);
+                        } catch (Exception error) {
+                            return new VoiceTurnResult(TextTurnOutcome.END, null);
+                        }
+                    }
+                    continue;
+                }
+                double rms = HeySovraAudioUtils.computeRms(block, read);
+                double threshold = HeySovraAudioUtils.adaptiveThreshold(floor, MIN_SPEECH_RMS);
+                kws.push(block, read);
+                if (kws.session == null) {
+                    if (rms < threshold) {
+                        floor = HeySovraAudioUtils.updateNoiseFloor(floor, rms);
+                        continue;
+                    }
+                    kws.session = local.newSession();
+                    kws.feedRecent(kws.session, KWS_PRE_ROLL_BLOCKS + 1);
+                    kws.blocks = 1;
+                    kws.silence = 0;
+                } else {
+                    kws.session.accept(block, read);
+                    kws.blocks++;
+                    if (rms >= threshold * 0.72) {
+                        kws.silence = 0;
+                    } else {
+                        kws.silence++;
+                    }
+                }
+                String heard = kws.session.text();
+                if (!heard.equals(kws.lastText)) {
+                    kws.lastText = heard;
+                    if (WakeWordMatcher.matchStreaming(heard).matched) {
+                        logI("Barge-in: Hey Sovra heard while thinking/speaking text=" + clip(heard, 48));
+                        abandonVoiceTurn();
+                        return new VoiceTurnResult(TextTurnOutcome.END, kws.detachSession());
+                    }
+                }
+                if (kws.silence >= KWS_END_SILENCE_BLOCKS) {
+                    kws.endSession();
+                } else if (kws.blocks >= KWS_MAX_BLOCKS) {
+                    kws.endSession();
+                    kws.session = local.newSession();
+                    kws.feedRecent(kws.session, KWS_ROLL_BLOCKS);
+                    kws.blocks = KWS_ROLL_BLOCKS;
+                }
+            }
+        } finally {
+            kws.reset();
         }
     }
 
@@ -2358,6 +2517,11 @@ public final class HeySovraWakeService extends Service {
      * yanıtı panele yazar ve seslendirir; devam dinlemesi gerekip gerekmediğini döndürür.
      */
     private TextTurnOutcome sendRecognizedTextTurn(String recognizedText, int sessionDismissSeq) {
+        return sendRecognizedTextTurn(recognizedText, sessionDismissSeq, -1);
+    }
+
+    /** {@code turnGen >= 0} ise söz kesmeyle eskiyen turun cevabı sessizce bırakılır. */
+    private TextTurnOutcome sendRecognizedTextTurn(String recognizedText, int sessionDismissSeq, int turnGen) {
         prefs.setLastTranscript(recognizedText);
         List<HeySovraContextCapture.Attachment> pendingAttachments =
                 (activeOverlaySession && overlayController != null)
@@ -2382,6 +2546,10 @@ public final class HeySovraWakeService extends Service {
                 + " text=" + clip(recognizedText, 64)
                 + " replyLen=" + response.reply.length());
 
+        if (turnGen >= 0 && localTurnGen.get() != turnGen) {
+            logI("Dropping stale voice turn reply after barge-in");
+            return TextTurnOutcome.END;
+        }
         if (stopRequested
                 || activeInAppSession != null
                 || overlayDismissSeq.get() != sessionDismissSeq
@@ -3181,6 +3349,7 @@ public final class HeySovraWakeService extends Service {
             int expectedDismissSeq,
             boolean keepOverlayForOneShot) {
         ensureWakeLockHeld();
+        final int deliverGen = localTurnGen.get();
         if (!response.transcript.isEmpty()) prefs.setLastTranscript(response.transcript);
         if (!response.reply.isEmpty()) prefs.setLastReply(response.reply);
         prefs.setLastError("");
@@ -3266,6 +3435,10 @@ public final class HeySovraWakeService extends Service {
             }
         }
 
+        if (localTurnGen.get() != deliverGen) {
+            // Konuşurken "Hey Sovra" ile söz kesildi: paneli yeni dinleme turuna bırak.
+            return;
+        }
         if (allowOverlay && expectedDismissSeq == overlayDismissSeq.get()) {
             if (sessionEnded && !hasPendingApprovals) {
                 activeOverlaySession = false;
@@ -4203,6 +4376,7 @@ public final class HeySovraWakeService extends Service {
         cancelPendingInAppSession();
         overlayRpcExecutor.shutdownNow();
         wakeCheckExecutor.shutdownNow();
+        voiceTurnExecutor.shutdownNow();
         if (overlayController != null) {
             overlayController.dismissImmediate();
             overlayController = null;

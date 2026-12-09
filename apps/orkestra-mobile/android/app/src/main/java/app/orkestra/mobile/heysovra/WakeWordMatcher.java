@@ -177,6 +177,33 @@ public final class WakeWordMatcher {
         return MatchResult.noMatch();
     }
 
+    /** Tek başına, kısa söylenip STT'nin "Hey Sovra"yı yarım duyduğu başlangıç sözcükleri. */
+    private static final Set<String> NEAR_MISS_HEADS = new HashSet<>(Arrays.asList(
+            "hey", "ey", "he", "hay", "hei", "hee", "e", "en", "ay", "hi", "a"));
+    private static final Set<String> NEAR_MISS_SINGLE = new HashSet<>(Arrays.asList(
+            "sovra", "sonra", "sofra", "savra", "sorva", "sevra", "sobra", "suvra", "sovram",
+            "heysovra", "eysovra", "heysonra", "eysonra", "heyson", "eyson", "heysofra"));
+
+    /**
+     * Cihaz içi akışlı tanımada kısa ve tek başına söylenen bir ifadenin (ör. "Ey son", "En son",
+     * "Sonra") yarım duyulmuş "Hey Sovra" olup olmadığını söyler. Yalnız konuşmanın tamamı en
+     * fazla iki sözcükse kullanılır; çağıran ayrıca ifadenin kısa ve sessizlikle çevrili
+     * olduğunu doğrular.
+     */
+    public static boolean isIsolatedNearMissWake(String transcript) {
+        if (transcript == null) return false;
+        List<Token> tokens = tokenize(transcript.trim());
+        if (tokens.isEmpty() || tokens.size() > 2) return false;
+        if (tokens.size() == 1) {
+            String only = tokens.get(0).norm;
+            return NEAR_MISS_SINGLE.contains(only) || isSovraToken(only);
+        }
+        String first = tokens.get(0).norm;
+        String second = tokens.get(1).norm;
+        if (!NEAR_MISS_HEADS.contains(first)) return false;
+        return second.startsWith("so") && second.length() >= 3 && second.length() <= 6;
+    }
+
     /** Cümle ortasında belirsiz "sonra / sofra" varyantlarını kabul eden güçlü hitap ön ekleri. */
     private static final Set<String> STREAM_STRONG_PREFIXES = new HashSet<>(Arrays.asList(
             "hey", "hay", "hei", "hee"));

@@ -109,6 +109,12 @@ const DEFAULT_PROVIDER_ID = 'antigravity';
 const DEFAULT_LISTEN_WATCHDOG_MS = 18_000;
 export const BUSY_WATCHDOG_MS = 40_000;
 export const BUSY_WATCHDOG_ATLAS_MS = 55_000;
+/**
+ * Telefon / saat sesli turları için üst süre: istemcilerin RPC zaman aşımından (30 sn) kısa
+ * tutulur; takılan bir tur istemcide "zaman aşımı" hatası yerine düzgün bir cevapla biter ve
+ * sıradaki komutları bekletmez.
+ */
+export const VOICE_TURN_WATCHDOG_MS = 26_000;
 const DEFAULT_WAKE_LEASE_MS = 12_000;
 const PRUNE_SWEEP_INTERVAL_MS = 15 * 60_000;
 const PARTIAL_TRANSCRIBE_TIMEOUT_MS = 3_000;
@@ -604,6 +610,8 @@ type ChannelRuntime = {
   chain: Promise<unknown>;
   listenWatchdog: ReturnType<typeof setTimeout> | null;
   busyWatchdog: ReturnType<typeof setTimeout> | null;
+  /** Süren turu anında iptal eder (yeni sesli komut, "Hey Sovra" söz kesme veya durdur). */
+  preemptTurn: (() => void) | null;
 };
 
 function deriveConversationTitle(text: string): string {
@@ -697,6 +705,7 @@ function createChannelRuntime(
     chain: Promise.resolve(),
     listenWatchdog: null,
     busyWatchdog: null,
+    preemptTurn: null,
   };
 }
 
@@ -1124,14 +1133,15 @@ export class HeySovraService {
     }
   }
 
-  private armBusyWatchdog(channel: HeySovraChannel, onTimeout: () => void): void {
+  private armBusyWatchdog(channel: HeySovraChannel, onTimeout: () => void, overrideMs?: number): void {
     this.clearBusyWatchdog(channel);
-    if (this.disposed || this.busyWatchdogMs <= 0) return;
+    const ms = overrideMs ?? this.busyWatchdogMs;
+    if (this.disposed || ms <= 0) return;
     const ch = this.channels[channel];
     ch.busyWatchdog = setTimeout(() => {
       ch.busyWatchdog = null;
       onTimeout();
-    }, this.busyWatchdogMs);
+    }, ms);
     ch.busyWatchdog.unref();
   }
 
@@ -1989,6 +1999,7 @@ export class HeySovraService {
     const channel: HeySovraChannel = input?.channel ?? 'desktop';
     await this.ensureHydrated();
     const ch = this.channels[channel];
+    this.preemptActiveTurn(channel);
     this.bumpTtsGeneration(channel);
     this.clearListenWatchdog(channel);
     this.releaseWakeLeaseIfOwner(channel);
@@ -2019,6 +2030,8 @@ export class HeySovraService {
 
   async claimWake(input: HeySovraClaimWakeInput): Promise<HeySovraClaimWakeOutput> {
     await this.ensureHydrated();
+    // "Hey Sovra" duyulduğu an (kullanıcı komutu söylerken) yönlendiriciyi ısıt.
+    this.warmRouter(input.channel);
     const now = this.now();
     const leaseMs = Math.min(60_000, Math.max(1_000, input.leaseMs ?? DEFAULT_WAKE_LEASE_MS));
 
@@ -2744,9 +2757,35 @@ export class HeySovraService {
   async sendMessage(input: HeySovraSendMessageInput): Promise<HeySovraSendMessageOutput> {
     const channel = resolveChannelForSource(input.source);
     const isVoiceOrigin = input.source === 'wake-mac' || input.source === 'wake-mobile';
+    if (isVoiceOrigin) {
+      // Yeni sesli komut, takılan/eski turu beklemez: süren tur anında iptal edilir.
+      this.preemptActiveTurn(channel);
+      this.warmRouter(channel);
+    }
     return this.exclusiveForChannel(channel, async () =>
       this.sendMessageUnlocked(input, { isVoiceOrigin })
     );
+  }
+
+  /** Kanalda süren yanıt turunu (düşünme / araç / seslendirme) hemen bitirir. */
+  private preemptActiveTurn(channel: HeySovraChannel): void {
+    const ch = this.channels[channel];
+    const preempt = ch.preemptTurn;
+    if (preempt && ch.busy) {
+      this.deps.logger?.info('Hey Sovra süren turu yeni komut için kesti', { channel });
+      preempt();
+    }
+  }
+
+  /** Sesli asistan yönlendiricisini (Hydrogen) soğuk açılışa düşmeden hazır tutar. */
+  private warmRouter(channel: HeySovraChannel): void {
+    try {
+      (this.deps.router as { warmUp?: (scope?: 'desktop' | 'mobile') => void }).warmUp?.(
+        channel === 'mobile' ? 'mobile' : 'desktop'
+      );
+    } catch {
+      // Isıtma en iyi çabadır.
+    }
   }
 
   /**
@@ -3800,16 +3839,32 @@ export class HeySovraService {
     ch.busy = true;
     ch.lastError = null;
     this.setListeningState(channel, 'thinking');
-    this.armBusyWatchdog(channel, () => {
+    const voiceTurnFromDevice = source === 'wake-mobile' || source === 'mobile';
+    this.armBusyWatchdog(
+      channel,
+      () => {
+        if (this.disposed || ch.turnSeq !== turnToken || !ch.busy) return;
+        watchdogFired = true;
+        turnAbort.abort();
+        ch.busy = false;
+        ch.lastError = 'Yanıt süresi aşıldı, tekrar deneyebilirsin.';
+        this.setListeningState(channel, this.idleStateFor(channel));
+        this.emitState(channel);
+        resolveWatchdog();
+      },
+      voiceTurnFromDevice ? Math.min(VOICE_TURN_WATCHDOG_MS, this.busyWatchdogMs) : undefined
+    );
+    ch.preemptTurn = () => {
       if (this.disposed || ch.turnSeq !== turnToken || !ch.busy) return;
       watchdogFired = true;
       turnAbort.abort();
       ch.busy = false;
-      ch.lastError = 'Yanıt süresi aşıldı, tekrar deneyebilirsin.';
+      this.clearBusyWatchdog(channel);
+      this.bumpTtsGeneration(channel);
       this.setListeningState(channel, this.idleStateFor(channel));
       this.emitState(channel);
       resolveWatchdog();
-    });
+    };
 
     this.emitState(channel);
     const prePersistPromise = Promise.all([

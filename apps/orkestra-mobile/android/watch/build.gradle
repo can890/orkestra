@@ -11,8 +11,8 @@ android {
         applicationId "app.orkestra.mobile"
         minSdkVersion 30
         targetSdkVersion rootProject.ext.targetSdkVersion
-        versionCode 200167
-        versionName "1.2.167"
+        versionCode 200170
+        versionName "1.2.170"
     }
 
     packaging {

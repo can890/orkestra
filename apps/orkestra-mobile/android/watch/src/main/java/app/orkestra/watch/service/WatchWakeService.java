@@ -107,6 +107,7 @@ public final class WatchWakeService extends Service {
     private static final int KWS_ROLL_BLOCKS = 15; // yuvarlarken son 1.5 sn yeniden beslenir
     private static final int LOCAL_CMD_SILENCE_BLOCKS = 8; // 800 ms sessizlikte komut biter
     private static final int LOCAL_BARE_WAKE_SILENCE_BLOCKS = 4; // "Hey Sovra" sonrası 400 ms
+    private static final int KWS_NEAR_MISS_MAX_BLOCKS = 26; // yarım duyulan Hey Sovra en çok 2.6 sn
 
     private static final double MIN_SPEECH_RMS = 110.0;
     private static final double INITIAL_NOISE_FLOOR = 34.0;
@@ -129,6 +130,15 @@ public final class WatchWakeService extends Service {
                 t.setDaemon(true);
                 return t;
             });
+    /** Cevap bekleme / seslendirme ayrı iş parçacığında; ses döngüsü bu sırada "Hey Sovra"yı dinler. */
+    private final ExecutorService voiceTurnExecutor =
+            Executors.newCachedThreadPool(r -> {
+                Thread t = new Thread(r, "sovra-watch-voice-turn");
+                t.setDaemon(true);
+                return t;
+            });
+    private final java.util.concurrent.atomic.AtomicInteger watchTurnGen =
+            new java.util.concurrent.atomic.AtomicInteger(0);
 
     private boolean inForeground = false;
     private volatile boolean stopRequested = false;
@@ -710,6 +720,18 @@ public final class WatchWakeService extends Service {
                                 }
                             }
                             if (kws.silence >= KWS_END_SILENCE_BLOCKS) {
+                                if (kws.blocks <= KWS_NEAR_MISS_MAX_BLOCKS
+                                        && WakeWordMatcher.isIsolatedNearMissWake(heard)) {
+                                    Log.i(TAG, "Local near-miss wake accepted blocks=" + kws.blocks);
+                                    kws.reset();
+                                    inSpeech = false;
+                                    speechBuf.reset();
+                                    preRoll.clear();
+                                    wakeScreenBright(14_000L);
+                                    bringWatchUiToFront("Hey Sovra", true);
+                                    runLocalCommandSession(recorder, block, noiseFloor, local, null, "", "", true);
+                                    continue;
+                                }
                                 kws.endSession();
                             } else if (kws.blocks >= KWS_MAX_BLOCKS) {
                                 kws.endSession();
@@ -880,6 +902,111 @@ public final class WatchWakeService extends Service {
         }
     }
 
+    private static final class BargeInWait {
+        final boolean aborted;
+        final SovraLocalStt.Session bargeInSession;
+
+        BargeInWait(boolean aborted, SovraLocalStt.Session bargeInSession) {
+            this.aborted = aborted;
+            this.bargeInSession = bargeInSession;
+        }
+    }
+
+    /** Süren sesli turu bırakır: seslendirmeyi susturur ve masaüstündeki düşünmeyi iptal eder. */
+    private void abandonWatchVoiceTurn() {
+        watchTurnGen.incrementAndGet();
+        if (speaker != null) speaker.stopCurrent();
+        WatchHostRpc rpc = hostRpc;
+        if (rpc != null) {
+            try {
+                wakeCheckExecutor.execute(rpc::cancelListen);
+            } catch (RuntimeException ignored) {
+            }
+        }
+    }
+
+    /**
+     * Cevap beklenirken veya seslendirilirken mikrofonu yerel akışlı tanımayla dinler: "Hey Sovra"
+     * duyulursa eski tur bırakılır ve uyanma akışı döner; iptal / yeni dinleme isteğinde düşünme
+     * de durdurulur.
+     */
+    private BargeInWait awaitWithBargeIn(
+            AudioRecord recorder,
+            short[] block,
+            double noiseFloor,
+            SovraLocalStt local,
+            java.util.function.BooleanSupplier done) {
+        LocalKwsState kws = new LocalKwsState();
+        double floor = noiseFloor;
+        int emptyReads = 0;
+        try {
+            while (!done.getAsBoolean()) {
+                if (stopRequested || cancelCurrentCaptureRequested || manualListenRequested) {
+                    abandonWatchVoiceTurn();
+                    cancelCurrentCaptureRequested = false;
+                    publishIdlePhase("");
+                    return new BargeInWait(true, null);
+                }
+                int read = recorder.read(block, 0, block.length);
+                if (read <= 0) {
+                    if (read < 0 || ++emptyReads > 50) {
+                        try {
+                            Thread.sleep(50L);
+                        } catch (InterruptedException ignored) {
+                            Thread.currentThread().interrupt();
+                            return new BargeInWait(true, null);
+                        }
+                    }
+                    continue;
+                }
+                double rms = WatchAudioUtils.computeRms(block, read);
+                double threshold = WatchAudioUtils.adaptiveThreshold(floor, MIN_SPEECH_RMS);
+                kws.push(block, read);
+                if (kws.session == null) {
+                    if (rms < threshold) {
+                        floor = WatchAudioUtils.updateNoiseFloor(floor, rms);
+                        continue;
+                    }
+                    kws.session = local.newSession();
+                    kws.feedRecent(kws.session, KWS_PRE_ROLL_BLOCKS + 1);
+                    kws.blocks = 1;
+                    kws.silence = 0;
+                } else {
+                    kws.session.accept(block, read);
+                    kws.blocks++;
+                    if (rms >= threshold * 0.72) {
+                        kws.silence = 0;
+                    } else {
+                        kws.silence++;
+                    }
+                }
+                String heard = kws.session.text();
+                if (!heard.equals(kws.lastText)) {
+                    kws.lastText = heard;
+                    if (WakeWordMatcher.matchStreaming(heard).matched) {
+                        Log.i(TAG, "Barge-in: Hey Sovra heard while thinking/speaking");
+                        abandonWatchVoiceTurn();
+                        wakeScreenBright(14_000L);
+                        currentTranscript = "";
+                        publishPhase(WatchSessionHub.Phase.LISTENING, "Seni dinliyorum…");
+                        return new BargeInWait(false, kws.detachSession());
+                    }
+                }
+                if (kws.silence >= KWS_END_SILENCE_BLOCKS) {
+                    kws.endSession();
+                } else if (kws.blocks >= KWS_MAX_BLOCKS) {
+                    kws.endSession();
+                    kws.session = local.newSession();
+                    kws.feedRecent(kws.session, KWS_ROLL_BLOCKS);
+                    kws.blocks = KWS_ROLL_BLOCKS;
+                }
+            }
+            return new BargeInWait(false, null);
+        } finally {
+            kws.reset();
+        }
+    }
+
     /** Akışlı uyanma için konuşma öncesi geri sarma tamponu ve etkin tanıma oturumu. */
     private static final class LocalKwsState {
         final short[][] ring = new short[KWS_RING_BLOCKS][BLOCK_SAMPLES];
@@ -1003,7 +1130,7 @@ public final class WatchWakeService extends Service {
                 publishPhase(phase, label);
 
                 String text;
-                if (turn == 0 && wakeSession != null) {
+                if (wakeSession != null) {
                     SovraLocalStt.Session first = wakeSession;
                     wakeSession = null;
                     text = continueLocalWakeUtterance(recorder, block, noiseFloor, local, first, phase, label);
@@ -1052,9 +1179,25 @@ public final class WatchWakeService extends Service {
 
                 currentTranscript = text;
                 publishPhase(WatchSessionHub.Phase.THINKING, "Düşünüyor…");
-                WatchHostRpc.VoiceResponse resp =
-                        hostRpc.sendMessage(text, prefs.isSpeakRepliesEnabled(), convId);
-                if (stopRequested || manualListenRequested) return;
+                final String sendText = text;
+                final String sendConv = convId;
+                final int gen = watchTurnGen.incrementAndGet();
+                Future<WatchHostRpc.VoiceResponse> respFuture = voiceTurnExecutor.submit(
+                        () -> hostRpc.sendMessage(sendText, prefs.isSpeakRepliesEnabled(), sendConv));
+                BargeInWait waited = awaitWithBargeIn(recorder, block, noiseFloor, local, respFuture::isDone);
+                if (waited.aborted) return;
+                if (waited.bargeInSession != null) {
+                    wakeSession = waited.bargeInSession;
+                    if (turn > 0) turn--;
+                    continue;
+                }
+                WatchHostRpc.VoiceResponse resp;
+                try {
+                    resp = respFuture.get();
+                } catch (Exception error) {
+                    resp = WatchHostRpc.VoiceResponse.failure("Yanıt alınamadı");
+                }
+                if (stopRequested || manualListenRequested || watchTurnGen.get() != gen) return;
                 if (!resp.ok) {
                     publishPhase(
                             resp.offline ? WatchSessionHub.Phase.OFFLINE : WatchSessionHub.Phase.ERROR,
@@ -1064,7 +1207,16 @@ public final class WatchWakeService extends Service {
                     }
                     return;
                 }
-                deliverAssistantResponse(resp, text);
+                final WatchHostRpc.VoiceResponse finalResp = resp;
+                Future<?> speakFuture = voiceTurnExecutor.submit(() -> {
+                    if (watchTurnGen.get() == gen) deliverAssistantResponse(finalResp, sendText);
+                });
+                waited = awaitWithBargeIn(recorder, block, noiseFloor, local, speakFuture::isDone);
+                if (waited.aborted) return;
+                if (waited.bargeInSession != null) {
+                    wakeSession = waited.bargeInSession;
+                    continue;
+                }
                 if (!resp.conversationId.isEmpty()) {
                     convId = resp.conversationId;
                     if (!resp.dispatchedTaskTitle.isEmpty()) taskTitle = resp.dispatchedTaskTitle;
@@ -1858,6 +2010,7 @@ public final class WatchWakeService extends Service {
         stopRequested = true;
         running = false;
         wakeCheckExecutor.shutdownNow();
+        voiceTurnExecutor.shutdownNow();
         if (speaker != null) speaker.stopCurrent();
         if (hostRpc != null) hostRpc.shutdown();
         if (screenWakeLock != null && screenWakeLock.isHeld()) {
@@ -1882,6 +2035,7 @@ public final class WatchWakeService extends Service {
         stopRequested = true;
         running = false;
         wakeCheckExecutor.shutdownNow();
+        voiceTurnExecutor.shutdownNow();
         if (networkCallback != null) {
             try {
                 ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);

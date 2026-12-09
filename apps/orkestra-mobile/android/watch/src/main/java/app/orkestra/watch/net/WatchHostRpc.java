@@ -46,6 +46,7 @@ public final class WatchHostRpc {
     public static final String GET_STATE_PATH = "heySovra.getState";
     public static final String NEW_CONVERSATION_PATH = "heySovra.newConversation";
     public static final String CLAIM_WAKE_PATH = "heySovra.claimWake";
+    public static final String CANCEL_LISTEN_PATH = "heySovra.cancelListen";
     public static final int MAX_PCM_BASE64_LENGTH = 2_400_000;
 
     public static final String CONN_WIFI_DIRECT = "connected";
@@ -62,7 +63,8 @@ public final class WatchHostRpc {
     private static final int DISCOVERY_MAX_BYTES = 256 * 1024;
     private static final long DISCOVERY_MIN_INTERVAL_MS = 15_000L;
     static final long AUTH_REJECTED_COOLDOWN_MS = 5 * 60_000L;
-    private static final long COMMAND_RPC_TIMEOUT_MS = 38_000L;
+    // Masaüstü sesli tur üst süresi 26 sn; saat ondan biraz uzun bekler.
+    private static final long COMMAND_RPC_TIMEOUT_MS = 30_000L;
     private static final long WAKE_CHECK_RPC_TIMEOUT_MS = 16_000L;
     private static final long STATE_RPC_TIMEOUT_MS = 10_000L;
     private static final long[] BACKOFF_MS = {2_000, 4_000, 10_000, 25_000, 60_000};
@@ -333,6 +335,15 @@ public final class WatchHostRpc {
      * Tek Beyin uyanma hakemliği: saatte yerelde yakalanan "Hey Sovra" için Mac daemon'ı ile
      * aynı anda yanıt vermemek adına masaüstüne sorar. Bağlantı yoksa / eski masaüstünde izin verir.
      */
+    /** Masaüstünde süren sesli turu anında iptal eder (söz kesme / durdur). */
+    public void cancelListen() {
+        try {
+            callWithPhoneFallback(CANCEL_LISTEN_PATH, new JSONObject().put("channel", "mobile"), 1_500L, 200L);
+        } catch (Exception ignored) {
+            // En iyi çaba.
+        }
+    }
+
     public boolean claimWake() {
         try {
             JSONObject input = new JSONObject()

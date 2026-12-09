@@ -948,6 +948,44 @@ describe('HeySovraService', () => {
     f.service.dispose();
   });
 
+  it('cuts a stalled voice turn immediately when a new voice command or cancelListen arrives', async () => {
+    let hang = true;
+    const f = createFixture({
+      busyWatchdogMs: 60_000,
+      routeImpl: async ({ userText }) => {
+        if (hang && userText.startsWith('Takıl')) {
+          return new Promise<HydrogenRouteDecision>(() => {
+            // Bilerek asılı kalan düşünme
+          });
+        }
+        return { intent: 'chat', reply: `Yanıt: ${userText}` };
+      },
+    });
+
+    const stalled = f.service.sendMessage({ text: 'Takıl kal', source: 'wake-mobile', includeAudio: false });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    const started = Date.now();
+    const fresh = await f.service.sendMessage({
+      text: 'Yeni komut',
+      source: 'wake-mobile',
+      includeAudio: false,
+    });
+    expect(Date.now() - started).toBeLessThan(2_000);
+    expect(fresh.message.text).toBe('Yanıt: Yeni komut');
+    const old = await stalled;
+    expect(old.state.busy).toBe(false);
+
+    const stalled2 = f.service.sendMessage({ text: 'Takıl yine', source: 'wake-mobile', includeAudio: false });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    await f.service.cancelListen({ channel: 'mobile' });
+    const cancelled = await stalled2;
+    expect(cancelled.state.busy).toBe(false);
+    hang = false;
+
+    f.unsub();
+    f.service.dispose();
+  });
+
   it('handles bare Hey Sovra in command mode without invoking router/TTS and respects 1-hour reset rule', async () => {
     let clock = 1_700_000_000_000;
     const pcm = Buffer.alloc(640).toString('base64');

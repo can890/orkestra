@@ -10,6 +10,12 @@ import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.text.SpannableStringBuilder;
+import android.text.Spanned;
+import android.text.style.ForegroundColorSpan;
+import android.text.style.StyleSpan;
 import android.text.TextUtils;
 import android.util.TypedValue;
 import android.view.Gravity;
@@ -62,6 +68,21 @@ public final class WatchMainActivity extends Activity implements WatchSessionHub
     private ScrollView captionScrollView;
     private TextView transcriptView;
     private TextView replyView;
+    /** Konuşurken kelime kelime akan canlı yazı (son kelime vurgulu, yanıp sönen imleç). */
+    private TextView liveTextView;
+    private String liveText = "";
+    private boolean liveCaretOn = true;
+    private final Handler liveCaretHandler = new Handler(Looper.getMainLooper());
+    private final Runnable liveCaretBlink = new Runnable() {
+        @Override
+        public void run() {
+            liveCaretOn = !liveCaretOn;
+            if (liveTextView != null && liveTextView.getVisibility() == View.VISIBLE) {
+                renderLiveText(liveText, false);
+                liveCaretHandler.postDelayed(this, 480L);
+            }
+        }
+    };
     private TextView bezelHintView;
 
     // Sayfa 1: Görevler Katmanı
@@ -123,6 +144,7 @@ public final class WatchMainActivity extends Activity implements WatchSessionHub
 
     @Override
     protected void onStop() {
+        liveCaretHandler.removeCallbacks(liveCaretBlink);
         WatchSessionHub.removeListener(this);
         super.onStop();
     }
@@ -428,6 +450,16 @@ public final class WatchMainActivity extends Activity implements WatchSessionHub
         transcriptView.setMaxLines(2);
         transcriptView.setEllipsize(TextUtils.TruncateAt.END);
         captionBox.addView(transcriptView);
+
+        liveTextView = new TextView(this);
+        liveTextView.setGravity(Gravity.CENTER);
+        liveTextView.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        liveTextView.setLineSpacing(0f, 1.05f);
+        liveTextView.setMaxLines(3);
+        liveTextView.setPadding(dp(6), 0, dp(6), 0);
+        liveTextView.setShadowLayer(dp(6), 0f, 0f, Color.argb(110, 56, 189, 248));
+        liveTextView.setVisibility(View.GONE);
+        captionBox.addView(liveTextView);
 
         replyView = new TextView(this);
         replyView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
@@ -744,10 +776,26 @@ public final class WatchMainActivity extends Activity implements WatchSessionHub
         }
 
         if (liveDictation) {
-            // Canlı yazı: söylenenler kelime kelime büyük satırda; uzayınca en yeni kelimeler görünür kalır.
-            String live = snapshot.transcript;
-            if (live.length() > 90) live = "…" + live.substring(live.length() - 89);
-            replyView.setText(live);
+            // Canlı yazı: söylenenler kelime kelime büyük puntoyla akar; son kelime vurgulanır.
+            replyView.setVisibility(View.GONE);
+            boolean wasHidden = liveTextView.getVisibility() != View.VISIBLE;
+            liveTextView.setVisibility(View.VISIBLE);
+            boolean grew = !snapshot.transcript.equals(liveText);
+            liveText = snapshot.transcript;
+            renderLiveText(liveText, grew);
+            if (wasHidden) {
+                liveCaretHandler.removeCallbacks(liveCaretBlink);
+                liveCaretHandler.postDelayed(liveCaretBlink, 480L);
+            }
+            captionScrollView.post(() -> captionScrollView.fullScroll(View.FOCUS_DOWN));
+        } else if (liveTextView.getVisibility() == View.VISIBLE) {
+            liveTextView.setVisibility(View.GONE);
+            liveCaretHandler.removeCallbacks(liveCaretBlink);
+            liveText = "";
+        }
+        if (!liveDictation) replyView.setVisibility(View.VISIBLE);
+        if (liveDictation) {
+            // Canlı yazı yukarıda çizildi.
         } else if (!snapshot.reply.isEmpty()) {
             replyView.setText(snapshot.reply);
         } else if (snapshot.phase == WatchSessionHub.Phase.LISTENING
@@ -781,5 +829,46 @@ public final class WatchMainActivity extends Activity implements WatchSessionHub
 
     private int dp(float value) {
         return Math.round(value * getResources().getDisplayMetrics().density);
+    }
+
+    /** Canlı yazıyı çizer: önceki kelimeler beyaz, son kelime turkuaz ve kalın, sonda imleç. */
+    private void renderLiveText(String raw, boolean grew) {
+        if (liveTextView == null) return;
+        String live = raw == null ? "" : raw.trim().replaceAll("\\s+", " ");
+        if (live.length() > 72) {
+            String tail = live.substring(live.length() - 72);
+            int cut = tail.indexOf(' ');
+            live = "…" + (cut > 0 && cut < 20 ? tail.substring(cut + 1) : tail);
+        }
+        float sp = live.length() <= 16 ? 18f : live.length() <= 32 ? 15.5f : live.length() <= 52 ? 13.5f : 12.5f;
+        liveTextView.setTextSize(TypedValue.COMPLEX_UNIT_SP, sp);
+
+        int accent = Color.rgb(56, 189, 248);
+        SpannableStringBuilder sb = new SpannableStringBuilder();
+        int lastSpace = live.lastIndexOf(' ');
+        String head = lastSpace >= 0 ? live.substring(0, lastSpace + 1) : "";
+        String last = lastSpace >= 0 ? live.substring(lastSpace + 1) : live;
+        sb.append(head);
+        sb.setSpan(new ForegroundColorSpan(Color.rgb(226, 232, 240)), 0, sb.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        int s0 = sb.length();
+        sb.append(last);
+        sb.setSpan(new ForegroundColorSpan(accent), s0, sb.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        sb.setSpan(new StyleSpan(Typeface.BOLD), s0, sb.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        int c0 = sb.length();
+        sb.append(" ▍");
+        sb.setSpan(
+                new ForegroundColorSpan(liveCaretOn ? accent : Color.argb(40, 56, 189, 248)),
+                c0,
+                sb.length(),
+                Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        liveTextView.setText(sb);
+        if (grew) {
+            // Yeni kelime gelince yumuşak bir parlama.
+            liveTextView.animate().cancel();
+            liveTextView.setAlpha(0.55f);
+            liveTextView.setScaleX(0.97f);
+            liveTextView.setScaleY(0.97f);
+            liveTextView.animate().alpha(1f).scaleX(1f).scaleY(1f).setDuration(160L).start();
+        }
     }
 }

@@ -47,6 +47,7 @@ public final class HeySovraHostRpc {
     public static final String PROCESS_VOICE_CLIP_PATH = "heySovra.processVoiceClip";
     public static final String SEND_MESSAGE_PATH = "heySovra.sendMessage";
     public static final String CLAIM_WAKE_PATH = "heySovra.claimWake";
+    public static final String CANCEL_LISTEN_PATH = "heySovra.cancelListen";
     public static final String RESOLVE_CONFIRMATION_PATH = "heySovra.resolveConfirmation";
     public static final String RESOLVE_AGENT_PERMISSION_PATH = "heySovra.resolveAgentPermission";
     public static final int MAX_PCM_BASE64_LENGTH = 2_400_000;
@@ -68,7 +69,9 @@ public final class HeySovraHostRpc {
     private static final long DISCOVERY_MIN_INTERVAL_MS = 15_000L;
     static final long UNSUPPORTED_RETRY_MS = 30 * 60_000L;
     static final long AUTH_REJECTED_COOLDOWN_MS = 5 * 60_000L;
-    private static final long COMMAND_RPC_TIMEOUT_MS = 35_000L;
+    // Masaüstü sesli tur üst süresi 26 sn; istemci ondan biraz uzun bekler ki takılan tur
+    // "zaman aşımı" hatası yerine masaüstünün düzgün cevabıyla bitsin.
+    private static final long COMMAND_RPC_TIMEOUT_MS = 30_000L;
     private static final long WAKE_CHECK_RPC_TIMEOUT_MS = 15_000L;
     private static final long CLAIM_WAKE_RPC_TIMEOUT_MS = 1_500L;
     private static final long LONG_BACKOFF_POWER_SAVE_THRESHOLD_MS = 8_000L;
@@ -841,6 +844,20 @@ public final class HeySovraHostRpc {
      * için isteğe bağlı `heySovra.claimWake` çağrısını dener. Eski sunucular (method-not-found)
      * sessizce tolere edilir ve telefon uyanmaya devam eder.
      */
+    /**
+     * Masaüstünde süren sesli turu (düşünme / araç / seslendirme) anında iptal eder; "Hey Sovra"
+     * söz kesmesinde ve kullanıcı durdurduğunda çağrılır. Ağ hatası sessizce yutulur.
+     */
+    public void cancelListen() {
+        ActiveSession session = activeSession;
+        if (session == null || session.closed) return;
+        try {
+            session.call(CANCEL_LISTEN_PATH, new JSONObject().put("channel", "mobile"), CLAIM_WAKE_RPC_TIMEOUT_MS);
+        } catch (Exception ignored) {
+            // Eski masaüstü veya kopuk bağlantı: istemci tarafındaki iptal yine geçerli.
+        }
+    }
+
     public ClaimWakeResult claimWake(String channel, String source) {
         ActiveSession session = activeSession;
         if (session == null || session.closed) {
