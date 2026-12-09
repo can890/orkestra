@@ -21,6 +21,10 @@ export const heySovraChannelSchema = z.enum(['desktop', 'mobile']);
 export type HeySovraChannel = z.infer<typeof heySovraChannelSchema>;
 
 export const heySovraTaskAnnouncementScopeSchema = z.enum(['hey-sovra', 'all']);
+
+/** Ses parmak izi sıkılığı: gevşek (az reddeder), normal, sıkı (TV'yi en iyi eler). */
+export const heySovraSpeakerLockStrictnessSchema = z.enum(['loose', 'normal', 'strict']);
+export type HeySovraSpeakerLockStrictness = z.infer<typeof heySovraSpeakerLockStrictnessSchema>;
 export type HeySovraTaskAnnouncementScope = z.infer<typeof heySovraTaskAnnouncementScopeSchema>;
 
 export const heySovraTaskAnnouncementModeSchema = z.enum([
@@ -222,6 +226,11 @@ export const heySovraStateSchema = z.object({
   mediaDuckOnWake: z.boolean().optional(),
   autoRelistenOnClarify: z.boolean().optional(),
   streamingTtsEnabled: z.boolean().optional(),
+  /** "Yalnızca benim sesim": Mac yalnız kayıtlı ses parmak izine benzeyen sese cevap verir. */
+  speakerLockEnabled: z.boolean().optional(),
+  speakerLockStrictness: heySovraSpeakerLockStrictnessSchema.optional(),
+  /** Bu Mac'te kayıtlı bir ses parmak izi var mı. */
+  speakerEnrolled: z.boolean().optional(),
   pendingConfirmation: heySovraPendingConfirmationSchema.nullable().optional(),
   pendingPermissions: z.array(heySovraPendingPermissionSchema).optional(),
 });
@@ -339,6 +348,8 @@ export const heySovraSetSettingsInputSchema = z.object({
   mediaDuckOnWake: z.boolean().optional(),
   autoRelistenOnClarify: z.boolean().optional(),
   streamingTtsEnabled: z.boolean().optional(),
+  speakerLockEnabled: z.boolean().optional(),
+  speakerLockStrictness: heySovraSpeakerLockStrictnessSchema.optional(),
   modelId: z.string().min(1).max(128).optional(),
 });
 export type HeySovraSetSettingsInput = z.infer<typeof heySovraSetSettingsInputSchema>;
@@ -421,6 +432,34 @@ export const heySovraClaimWakeOutputSchema = z.object({
   retryAfterMs: z.number().int().nonnegative(),
 });
 export type HeySovraClaimWakeOutput = z.infer<typeof heySovraClaimWakeOutputSchema>;
+
+export const heySovraEnrollSpeakerInputSchema = z
+  .object({
+    seconds: z.number().int().min(8).max(40).optional(),
+  })
+  .optional();
+export type HeySovraEnrollSpeakerInput = z.infer<typeof heySovraEnrollSpeakerInputSchema>;
+
+export const heySovraEnrollSpeakerOutputSchema = z.object({
+  ok: z.boolean(),
+  error: z.string().optional(),
+  state: heySovraStateSchema,
+});
+export type HeySovraEnrollSpeakerOutput = z.infer<typeof heySovraEnrollSpeakerOutputSchema>;
+
+export const heySovraVerifySpeakerInputSchema = z.object({
+  pcm16Base64: z.string().min(16).max(2_400_000),
+  sampleRate: z.number().int().min(8000).max(48000).optional(),
+});
+export type HeySovraVerifySpeakerInput = z.infer<typeof heySovraVerifySpeakerInputSchema>;
+
+export const heySovraVerifySpeakerOutputSchema = z.object({
+  /** Kapı kapalıysa ya da kontrol yapılamadıysa her zaman true döner (asistan susmasın). */
+  verified: z.boolean(),
+  checked: z.boolean(),
+  score: z.number().nullable(),
+});
+export type HeySovraVerifySpeakerOutput = z.infer<typeof heySovraVerifySpeakerOutputSchema>;
 
 export const heySovraSuppressDaemonInputSchema = z.object({
   ms: z.number().int().min(500).max(60_000),
@@ -522,6 +561,18 @@ export const heySovraContract = defineContract({
   suppressDaemon: procedure({
     input: heySovraSuppressDaemonInputSchema,
     output: heySovraSuppressDaemonOutputSchema,
+  }),
+  enrollSpeaker: procedure({
+    input: heySovraEnrollSpeakerInputSchema,
+    output: heySovraEnrollSpeakerOutputSchema,
+  }),
+  clearSpeakerProfile: procedure({
+    input: z.undefined().optional(),
+    output: heySovraStateSchema,
+  }),
+  verifySpeaker: procedure({
+    input: heySovraVerifySpeakerInputSchema,
+    output: heySovraVerifySpeakerOutputSchema,
   }),
   getSyncSnapshot: procedure({
     input: z.undefined().optional(),

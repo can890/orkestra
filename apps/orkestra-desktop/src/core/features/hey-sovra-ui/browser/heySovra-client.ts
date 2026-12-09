@@ -82,6 +82,29 @@ export const heySovraUiContract = defineContract({
     input: z.custom<HeySovraSetSettingsInput>(),
     output: z.custom<HeySovraState>(),
   }),
+  enrollSpeaker: procedure({
+    input: z.object({ seconds: z.number().int().min(8).max(40).optional() }).optional(),
+    output: z.object({
+      ok: z.boolean(),
+      error: z.string().optional(),
+      state: z.custom<HeySovraState>(),
+    }),
+  }),
+  clearSpeakerProfile: procedure({
+    input: z.undefined().optional(),
+    output: z.custom<HeySovraState>(),
+  }),
+  verifySpeaker: procedure({
+    input: z.object({
+      pcm16Base64: z.string(),
+      sampleRate: z.number().int().optional(),
+    }),
+    output: z.object({
+      verified: z.boolean(),
+      checked: z.boolean(),
+      score: z.number().nullable(),
+    }),
+  }),
   triggerWake: procedure({
     input: z.custom<HeySovraTriggerWakeInput>(),
     output: z.custom<HeySovraState>(),

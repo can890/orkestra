@@ -391,4 +391,113 @@ describe('MacWakeDaemonController', () => {
     await controller.stopBridge();
     expect(fs.files.has(controller.primaryBridgePath)).toBe(false);
   });
+
+  describe('"yalnızca benim sesim" (ses parmak izi)', () => {
+    const scriptPath = '/app/resources/hey-sovra/wake_daemon.py';
+    const gatePath = '/app/resources/hey-sovra/speaker_gate.py';
+    const pythonPath = '/tmp/userData/streaming-stt/venv/bin/python';
+
+    function makeController(
+      runner: ReturnType<typeof vi.fn>,
+      files: Record<string, string> = { [scriptPath]: '# d', [gatePath]: '# g', [pythonPath]: '#' }
+    ) {
+      const fs = createMemoryFs(files);
+      const controller = new MacWakeDaemonController({
+        userDataDir: '/tmp/userData',
+        resourcesPath: '/app/resources',
+        homeDir: '/Users/tester',
+        uid: 501,
+        platform: 'darwin',
+        onWake: vi.fn(),
+        fs,
+        exec: vi.fn(async () => ({ stdout: '', stderr: '' })),
+        speakerGateRunner: runner as never,
+      });
+      return { controller, fs };
+    }
+
+    it('verifySpeaker PCM sesi betiğe stdin ile verir ve eşik altını reddeder', async () => {
+      const runner = vi.fn(async () => '{"ok": true, "verified": false, "score": 0.12}\n');
+      const { controller } = makeController(runner);
+      const pcm = Buffer.from([1, 2, 3, 4]);
+      const result = await controller.verifySpeaker(pcm, 0.36);
+      expect(result).toEqual({ checked: true, verified: false, score: 0.12 });
+      expect(runner).toHaveBeenCalledWith(
+        pythonPath,
+        [gatePath, 'verify', '--threshold', '0.360'],
+        expect.objectContaining({
+          stdin: pcm,
+          env: expect.objectContaining({ SOVRA_USER_DATA_DIR: '/tmp/userData' }),
+        })
+      );
+    });
+
+    it('verifySpeaker betik hata verirse ya da yoksa sesi engellemez', async () => {
+      const failing = vi.fn(async () => {
+        throw new Error('boom');
+      });
+      const { controller } = makeController(failing);
+      expect(await controller.verifySpeaker(Buffer.from([1, 2]), 0.36)).toEqual({
+        checked: false,
+        verified: true,
+        score: null,
+      });
+
+      const runner = vi.fn(async () => '{"ok": true, "verified": false, "score": 0.1}');
+      const { controller: noGate } = makeController(runner, {
+        [scriptPath]: '# d',
+        [pythonPath]: '#',
+      });
+      expect(await noGate.verifySpeaker(Buffer.from([1, 2]), 0.36)).toMatchObject({
+        checked: false,
+        verified: true,
+      });
+      expect(runner).not.toHaveBeenCalled();
+    });
+
+    it('enrollSpeaker önce modeli hazırlar, kayıt sırasında servisi duraklatır ve sonra açar', async () => {
+      const runner = vi.fn(async (_py: string, args: readonly string[]) => {
+        if (args[1] === 'ensure-model') return '{"ok": true}';
+        if (args[1] === 'enroll') return '{"ok": true, "enrolled": true, "voicedSeconds": 11.2}';
+        return '{}';
+      });
+      const { controller } = makeController(runner);
+      const metaSpy = vi.spyOn(controller, 'updateBridgeMeta');
+      const result = await controller.enrollSpeaker(15);
+      expect(result).toEqual({ ok: true, enrolled: true, voicedSeconds: 11.2 });
+      expect(runner.mock.calls.map((call) => call[1][1])).toEqual(['ensure-model', 'enroll']);
+      expect(runner.mock.calls[1][1]).toEqual([gatePath, 'enroll', '--seconds', '15']);
+      expect(metaSpy.mock.calls[0][0].pauseUntilMs).toBeGreaterThan(Date.now());
+      expect(metaSpy.mock.calls.at(-1)?.[0]).toEqual({ pauseUntilMs: 0 });
+    });
+
+    it('enrollSpeaker betiğin hata mesajını kullanıcıya iletir', async () => {
+      const runner = vi.fn(async (_py: string, args: readonly string[]) =>
+        args[1] === 'ensure-model'
+          ? '{"ok": true}'
+          : '{"ok": false, "error": "Yeterince konuşma duyulmadı (2.0 sn)."}'
+      );
+      const { controller } = makeController(runner);
+      expect(await controller.enrollSpeaker(15)).toEqual({
+        ok: false,
+        enrolled: false,
+        error: 'Yeterince konuşma duyulmadı (2.0 sn).',
+      });
+    });
+
+    it('köprü dosyasına ses kilidi ve eşiğini yazar', async () => {
+      const { controller, fs } = makeController(vi.fn());
+      await controller.startBridge();
+      await controller.updateBridgeMeta({ speakerLockEnabled: true, speakerLockThreshold: 0.46 });
+      const written = JSON.parse(fs.files.get(controller.primaryBridgePath)!.content) as {
+        speakerLockEnabled: boolean;
+        speakerLockThreshold: number;
+        pauseUntilMs?: number;
+      };
+      expect(written.speakerLockEnabled).toBe(true);
+      expect(written.speakerLockThreshold).toBe(0.46);
+      expect(written.pauseUntilMs).toBeUndefined();
+      await controller.stopBridge();
+    });
+  });
 });
