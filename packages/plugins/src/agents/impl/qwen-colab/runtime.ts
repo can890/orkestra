@@ -570,7 +570,9 @@ function hydrateStatus(
 }
 
 let activeStatePath = resolveSharedStatePath();
-let currentStatus: ColabQwenStatus = createDefaultStatus(readComputeConfigFromDisk());
+// Uygulama yeniden açıldığında son durumu (hangi hesapta, hangi oturumda, hangi makinede)
+// diskten al; aksi halde ikinci hesaptaki AI makinesi unutulup yanlış makine gösterilir.
+let currentStatus: ColabQwenStatus = loadInitialColabStatus();
 let inFlightLocalComputeOps = 0;
 let remoteActiveBackgroundJobs = 0;
 
@@ -580,6 +582,26 @@ let muxTunnelActive = false;
 let inFlightEnsure: Promise<ColabQwenStatus> | null = null;
 let inFlightComputeStart: Promise<ColabQwenStatus> | null = null;
 let cancelRequested = false;
+
+function loadInitialColabStatus(): ColabQwenStatus {
+  const config = readComputeConfigFromDisk();
+  const shared = readSharedState();
+  if (!shared) return createDefaultStatus(config);
+  const status = shared.status;
+  // Önceki süreç bir kurulumun ortasında kapandıysa yarım kalan "hazırlanıyor" durumunu sabitle;
+  // ilk yenileme gerçek durumu zaten doğrular.
+  if (isBusyPhase(status.phase) && !isPidAlive(shared.ownerPid)) {
+    const aiRunning = status.aiStatus === 'running';
+    return {
+      ...status,
+      phase: status.activeSession ? (aiRunning ? 'running' : 'compute_only') : 'stopped',
+      aiStatus: aiRunning ? 'running' : 'stopped',
+      stageLabel: status.activeSession ? 'Colab makinesi açık' : 'Colab makinesi kapalı',
+      error: null,
+    };
+  }
+  return status;
+}
 
 function isPidAlive(pid: number): boolean {
   if (!Number.isInteger(pid) || pid <= 0) return false;
