@@ -1,6 +1,6 @@
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 
 const DEFAULT_COMPUTE_IDLE_TIMEOUT_MINUTES = 30;
 const DEFAULT_AI_IDLE_TIMEOUT_MINUTES = 60;
@@ -174,6 +174,34 @@ export function resolveColabComputeStateFile(env: NodeJS.ProcessEnv = process.en
   return join(home, '.local', 'share', 'sovra-colab-qwen4', 'runtime-state.json');
 }
 
+/**
+ * Ayrı çalışma alanı makinesi açık mı? (Yapay zekâ makinesi kapalıyken de Colab kuralı
+ * geçerli olmalı.) Dosya ana durum dosyasının yanındaki work-slot.json'dur.
+ */
+export function readColabWorkSlotActive(env: NodeJS.ProcessEnv = process.env): {
+  active: boolean;
+  machine: string | null;
+} {
+  if (
+    env.VITEST &&
+    !env.SOVRA_COLAB_STATE_FILE?.trim() &&
+    !env.SOVRA_COLAB_WORK_STATE_FILE?.trim()
+  ) {
+    return { active: false, machine: null };
+  }
+  try {
+    const filePath =
+      env.SOVRA_COLAB_WORK_STATE_FILE?.trim() ||
+      join(dirname(resolveColabComputeStateFile(env)), 'work-slot.json');
+    if (!existsSync(filePath)) return { active: false, machine: null };
+    const raw = JSON.parse(readFileSync(filePath, 'utf8')) as unknown;
+    if (!isRecord(raw) || raw.active !== true) return { active: false, machine: null };
+    return { active: true, machine: readOptionalString(raw.machine) ?? null };
+  } catch {
+    return { active: false, machine: null };
+  }
+}
+
 /** Clears the mtime-based snapshot cache (primarily for unit tests). */
 export function resetColabComputePolicyCache(): void {
   cachedSnapshot = null;
@@ -272,16 +300,22 @@ export function colabComputeInstructions(
   if (prompt && SLASH_COMMAND_RE.test(prompt)) return undefined;
 
   const snapshot = readColabComputeSnapshot(env);
-  if (!snapshot || !snapshot.active || !snapshot.autoOffloadEnabled) {
+  const work = readColabWorkSlotActive(env);
+  if (snapshot && !snapshot.autoOffloadEnabled) return undefined;
+  if (!work.active && (!snapshot || !snapshot.active)) {
     return undefined;
   }
 
-  const hardwareSummary = formatHardwareSummary(snapshot.hardware);
-  const aiState = formatAiEngineState(snapshot);
-  const computeIdle = snapshot.computeIdleTimeoutMinutes;
-  const aiIdle = snapshot.aiIdleTimeoutMinutes;
+  const mainActive = Boolean(snapshot?.active);
+  const hardwareSummary = mainActive && snapshot ? formatHardwareSummary(snapshot.hardware) : null;
+  const aiState = mainActive && snapshot ? formatAiEngineState(snapshot) : 'stopped';
+  const computeIdle = snapshot?.computeIdleTimeoutMinutes ?? DEFAULT_COMPUTE_IDLE_TIMEOUT_MINUTES;
+  const aiIdle = snapshot?.aiIdleTimeoutMinutes ?? DEFAULT_AI_IDLE_TIMEOUT_MINUTES;
 
   const statusDetails = [
+    work.active
+      ? `Separate work machine: ${work.machine ?? 'active'} (commands are routed there automatically)`
+      : null,
     hardwareSummary ? `Hardware: ${hardwareSummary}` : null,
     `AI engine: ${aiState}`,
     `Idle auto-shutdown: ${computeIdle}m compute / ${aiIdle}m AI max`,

@@ -10,7 +10,6 @@ import {
   type ColabJobInfo,
   type ColabTransferResult,
 } from './compute';
-import { COLAB_QWEN_SESSION, resolveColabBinary } from './runtime';
 import {
   assertValidColabSessionName,
   buildColabProcessEnv,
@@ -19,6 +18,7 @@ import {
   runColabSshCommand,
   shellQuote,
 } from './ssh';
+import { resolveColabComputeTarget } from './work-slot';
 
 /**
  * Colab açıkken yapay zekâların komutlarını (test, derleme, kurulum, betik, arama) Mac/Huawei
@@ -193,9 +193,12 @@ function streamFilesToColab(
   })();
 }
 
-async function syncProjectOnce(localDir: string, session: string): Promise<ColabProjectSyncResult> {
+async function syncProjectOnce(
+  localDir: string,
+  session: string,
+  colabBin: string
+): Promise<ColabProjectSyncResult> {
   const startedAt = Date.now();
-  const colabBin = resolveColabBinary();
   const remoteDir = resolveColabProjectDir(localDir);
 
   const tokenRes = await runColabSshCommand(colabBin, session, [
@@ -285,9 +288,12 @@ export async function syncProjectToColab(options: {
       `Klasör bu bilgisayarda bulunamadı: ${localDir}. Proje başka bir makinedeyse colab_upload kullanın.`
     );
   }
-  const session = assertValidColabSessionName(options.session?.trim() || COLAB_QWEN_SESSION);
+  const target = resolveColabComputeTarget(options.session);
+  const session = assertValidColabSessionName(target.session);
   const prev = syncQueues.get(localDir) ?? Promise.resolve();
-  const run = prev.catch(() => undefined).then(() => syncProjectOnce(localDir, session));
+  const run = prev
+    .catch(() => undefined)
+    .then(() => syncProjectOnce(localDir, session, target.colabBin));
   syncQueues.set(localDir, run);
   try {
     return await run;

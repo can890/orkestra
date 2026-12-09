@@ -7,8 +7,14 @@ import {
   ensureColabQwenReady,
   getColabQwenStatus,
   refreshColabQwenStatus,
+  getColabWorkSlotStatus,
+  refreshColabWorkSlot,
   startColabAiEngine,
   startColabComputeVm,
+  startColabWorkSlot,
+  stopColabWorkSlot,
+  type ColabQwenStatus,
+  type ColabWorkSlotStatus,
   stopColabAiEngine,
   stopColabQwenRuntime,
   updateColabComputeConfig,
@@ -166,23 +172,49 @@ export function createAgentsWireController(options: CreateAgentsWireControllerOp
       resolveRuntimeSource(options.runtimes, host, (runtime) =>
         runtime.agentConfig.loginOutput.handle({ providerId }).asLiveSource()
       ),
-    colabQwenStatus: async (input) =>
-      input?.refresh ? await refreshColabQwenStatus() : getColabQwenStatus(),
-    colabQwenStart: async (input) => {
-      void ensureColabQwenReady({ variant: input?.variant }).catch(() => undefined);
-      return getColabQwenStatus();
+    colabQwenStatus: async (input) => {
+      if (input?.refresh) {
+        const [status] = await Promise.all([
+          refreshColabQwenStatus(),
+          refreshColabWorkSlot().catch(() => null),
+        ]);
+        return withWorkSlot(status);
+      }
+      return withWorkSlot(getColabQwenStatus());
     },
-    colabQwenStop: async () => await stopColabQwenRuntime(),
-    colabAiStop: async () => await stopColabAiEngine(),
+    colabQwenStart: async (input) => {
+      void ensureColabQwenReady({
+        ...(input?.variant ? { variant: input.variant } : {}),
+        ...(input?.gpu ? { gpu: input.gpu } : {}),
+        ...(input?.account ? { account: input.account } : {}),
+      }).catch(() => undefined);
+      return withWorkSlot(getColabQwenStatus());
+    },
+    colabQwenStop: async () => withWorkSlot(await stopColabQwenRuntime()),
+    colabAiStop: async () => withWorkSlot(await stopColabAiEngine()),
     colabAiStart: async (input) => {
       void startColabAiEngine({ variant: input?.variant }).catch(() => undefined);
-      return getColabQwenStatus();
+      return withWorkSlot(getColabQwenStatus());
     },
     colabComputeStart: async (input) => {
-      void startColabComputeVm({ gpu: input?.gpu }).catch(() => undefined);
-      return getColabQwenStatus();
+      void startColabComputeVm({
+        ...(input?.gpu ? { gpu: input.gpu } : {}),
+        ...(input?.account ? { account: input.account } : {}),
+      }).catch(() => undefined);
+      return withWorkSlot(getColabQwenStatus());
     },
-    colabComputeConfig: async (input) => await updateColabComputeConfig(input),
+    colabWorkStart: async (input) => {
+      void startColabWorkSlot({
+        machine: input.gpu,
+        ...(input.account ? { account: input.account } : {}),
+      }).catch(() => undefined);
+      return withWorkSlot(getColabQwenStatus());
+    },
+    colabWorkStop: async () => {
+      await stopColabWorkSlot();
+      return withWorkSlot(getColabQwenStatus());
+    },
+    colabComputeConfig: async (input) => withWorkSlot(await updateColabComputeConfig(input)),
   });
 }
 
@@ -320,4 +352,11 @@ async function buildRemoteAgentCatalog(
   }
 
   return [...byId.values()];
+}
+
+/** Ana makine durumuna ayrı çalışma makinesinin durumunu ekler. */
+function withWorkSlot(
+  status: ColabQwenStatus
+): ColabQwenStatus & { workSlot: ColabWorkSlotStatus } {
+  return { ...status, workSlot: getColabWorkSlotStatus() };
 }

@@ -20,7 +20,16 @@ import type {
   ColabQwenVariantDto,
 } from '@core/features/agents/api/contract';
 
-type PendingColabAction = 'start' | 'compute_start' | 'stop' | 'ai_stop' | 'ai_start' | 'config';
+type PendingColabAction =
+  | 'start'
+  | 'compute_start'
+  | 'stop'
+  | 'ai_stop'
+  | 'ai_start'
+  | 'config'
+  | 'work';
+
+const COLAB_LAYOUT_STORAGE_KEY = 'sovra.colab.layout';
 
 interface ColabMachineOption {
   id: ColabGpuTierDto;
@@ -199,7 +208,17 @@ export function ColabQwenControlBar({ providerId }: { providerId: string | null 
   const [selectedVariant, setSelectedVariant] = useState<ColabQwenVariantDto>('original');
   const [pendingAction, setPendingAction] = useState<PendingColabAction | null>(null);
   // Açık makineden farklı birine geçmek iki tık ister: ilk tık onay sorar.
-  const [confirmMachine, setConfirmMachine] = useState<ColabGpuTierDto | null>(null);
+  const [confirmMachine, setConfirmMachine] = useState<string | null>(null);
+  // Düzen: tek makine (AI + çalışma aynı yerde) ya da ayrı makineler.
+  const [layout, setLayout] = useState<'shared' | 'split'>(() => {
+    try {
+      return window.localStorage.getItem(COLAB_LAYOUT_STORAGE_KEY) === 'split' ? 'split' : 'shared';
+    } catch {
+      return 'shared';
+    }
+  });
+  const [mainAccountPick, setMainAccountPick] = useState<string | null>(null);
+  const [workAccountPick, setWorkAccountPick] = useState<string | null>(null);
   const lastServerVariantRef = useRef<ColabQwenVariantDto | null>(null);
   const userPinnedVariantRef = useRef(false);
 
@@ -262,8 +281,10 @@ export function ColabQwenControlBar({ providerId }: { providerId: string | null 
       phase === 'running' ||
       phase === 'compute_only' ||
       (phase !== undefined && isBusyPhase(phase)) ||
-      phase === 'stopping')
+      phase === 'stopping' ||
+      status.workSlot?.active)
   );
+  const workSlotPhase = status?.workSlot?.phase;
 
   useEffect(() => {
     void fetchStatus(isQwenColabChat);
@@ -274,13 +295,15 @@ export function ColabQwenControlBar({ providerId }: { providerId: string | null 
       (phase !== undefined && isBusyPhase(phase)) ||
       phase === 'stopping' ||
       aiStatus === 'starting' ||
-      aiStatus === 'stopping';
+      aiStatus === 'stopping' ||
+      workSlotPhase === 'starting' ||
+      workSlotPhase === 'stopping';
     const intervalMs = fastPoll ? 2000 : open || isColabActive ? 5000 : 15000;
     const timer = window.setInterval(() => {
       void fetchStatus(false);
     }, intervalMs);
     return () => window.clearInterval(timer);
-  }, [aiStatus, fetchStatus, isColabActive, open, phase]);
+  }, [aiStatus, fetchStatus, isColabActive, open, phase, workSlotPhase]);
 
   const handleOpenChange = useCallback(
     (nextOpen: boolean) => {
@@ -294,12 +317,12 @@ export function ColabQwenControlBar({ providerId }: { providerId: string | null 
   );
 
   const handleStart = useCallback(
-    async (variant: ColabQwenVariantDto) => {
+    async (variant: ColabQwenVariantDto, account?: string) => {
       setSelectedVariant(variant);
       setPendingAction('start');
       try {
         const client = await getAgentsClient();
-        const next = await client.colabQwenStart({ variant });
+        const next = await client.colabQwenStart({ variant, ...(account ? { account } : {}) });
         userPinnedVariantRef.current = false;
         applyServerStatus(next);
       } catch (error) {
@@ -313,12 +336,16 @@ export function ColabQwenControlBar({ providerId }: { providerId: string | null 
   );
 
   const handleComputeStart = useCallback(
-    async (machine?: ColabGpuTierDto) => {
+    async (machine?: ColabGpuTierDto, account?: string) => {
       setPendingAction('compute_start');
       setConfirmMachine(null);
       try {
         const client = await getAgentsClient();
-        const next = await client.colabComputeStart(machine ? { gpu: machine } : undefined);
+        const next = await client.colabComputeStart(
+          machine || account
+            ? { ...(machine ? { gpu: machine } : {}), ...(account ? { account } : {}) }
+            : undefined
+        );
         applyServerStatus(next);
       } catch (error) {
         console.warn('[ColabQwenControlBar] colabComputeStart failed:', error);
@@ -329,6 +356,47 @@ export function ColabQwenControlBar({ providerId }: { providerId: string | null 
     },
     [applyServerStatus, fetchStatus]
   );
+
+  const handleWorkStart = useCallback(
+    async (machine: ColabGpuTierDto, account?: string) => {
+      setPendingAction('work');
+      setConfirmMachine(null);
+      try {
+        const client = await getAgentsClient();
+        const next = await client.colabWorkStart({ gpu: machine, ...(account ? { account } : {}) });
+        applyServerStatus(next);
+      } catch (error) {
+        console.warn('[ColabQwenControlBar] colabWorkStart failed:', error);
+        void fetchStatus(true);
+      } finally {
+        setPendingAction(null);
+      }
+    },
+    [applyServerStatus, fetchStatus]
+  );
+
+  const handleWorkStop = useCallback(async () => {
+    setPendingAction('work');
+    try {
+      const client = await getAgentsClient();
+      applyServerStatus(await client.colabWorkStop());
+    } catch (error) {
+      console.warn('[ColabQwenControlBar] colabWorkStop failed:', error);
+      void fetchStatus(true);
+    } finally {
+      setPendingAction(null);
+    }
+  }, [applyServerStatus, fetchStatus]);
+
+  const handleLayoutChange = useCallback((next: 'shared' | 'split') => {
+    setLayout(next);
+    setConfirmMachine(null);
+    try {
+      window.localStorage.setItem(COLAB_LAYOUT_STORAGE_KEY, next);
+    } catch {
+      // Tarayıcı depolaması kapalıysa yalnız bu oturumda geçerli.
+    }
+  }, []);
 
   const handleStop = useCallback(async () => {
     setPendingAction('stop');
@@ -427,14 +495,54 @@ export function ColabQwenControlBar({ providerId }: { providerId: string | null 
       ? Math.max(0, status.sessionStartBalance - status.balanceUnits)
       : null;
 
-  const handleMachineClick = (machine: ColabMachineOption) => {
-    if (pendingAction !== null || busy || stopping) return;
-    if (vmActive && currentMachine === machine.id) return;
-    if (vmActive && confirmMachine !== machine.id) {
-      setConfirmMachine(machine.id);
+  const accounts =
+    status?.accounts && status.accounts.length > 0
+      ? status.accounts
+      : [
+          {
+            id: 'ana',
+            label: 'Ana hesap',
+            balanceUnits: status?.balanceUnits ?? null,
+            usageRatePerHour: status?.usageRatePerHour ?? null,
+            activeAssignments: null,
+            error: null,
+          },
+        ];
+  const multiAccount = accounts.length > 1;
+  const workSlot = status?.workSlot ?? null;
+  const workActive = Boolean(workSlot?.active);
+  const workBusy = workSlot?.phase === 'starting' || workSlot?.phase === 'stopping';
+  const effectiveLayout: 'shared' | 'split' = workActive || workBusy ? 'split' : layout;
+  const mainAccount = mainAccountPick ?? status?.account ?? 'ana';
+  const workAccount = workAccountPick ?? workSlot?.account ?? 'ana';
+  const workMachine = workActive ? (workSlot?.machine ?? null) : null;
+  const totalRate = accounts.reduce((sum, a) => sum + (a.usageRatePerHour ?? 0), 0);
+
+  const handleMachineClick = (machine: ColabMachineOption, scope: 'main' | 'work') => {
+    if (pendingAction !== null) return;
+    if (scope === 'work') {
+      if (workBusy) return;
+      if (workActive && workMachine === machine.id && (workSlot?.account ?? 'ana') === workAccount) {
+        return;
+      }
+      const key = `work:${machine.id}`;
+      if (workActive && confirmMachine !== key) {
+        setConfirmMachine(key);
+        return;
+      }
+      void handleWorkStart(machine.id, workAccount);
       return;
     }
-    void handleComputeStart(machine.id);
+    if (busy || stopping) return;
+    if (vmActive && currentMachine === machine.id && (status?.account ?? 'ana') === mainAccount) {
+      return;
+    }
+    const key = `main:${machine.id}`;
+    if (vmActive && confirmMachine !== key) {
+      setConfirmMachine(key);
+      return;
+    }
+    void handleComputeStart(machine.id, mainAccount);
   };
   const currentVariant: ColabQwenVariantDto =
     status?.variant === 'uncensored' ? 'uncensored' : 'original';
@@ -442,12 +550,20 @@ export function ColabQwenControlBar({ providerId }: { providerId: string | null 
     currentVariant === 'uncensored' ? 'original' : 'uncensored';
   const variantLabel = currentVariant === 'uncensored' ? 'Sansürsüz' : 'Orijinal';
 
-  const balanceLabel =
-    status && status.balanceUnits !== null ? `Bakiye ${formatUnits(status.balanceUnits)}` : null;
-  const rateLabel =
-    vmActive && status && status.usageRatePerHour !== null && status.usageRatePerHour > 0
-      ? `${formatUnits(status.usageRatePerHour)} birim/sa`
+  const balanceLabel = multiAccount
+    ? accounts
+        .map((a) =>
+          a.balanceUnits !== null
+            ? `${a.label.replace(' hesap', '')} ${formatUnits(a.balanceUnits)}`
+            : null
+        )
+        .filter(Boolean)
+        .join(' · ') || null
+    : status && status.balanceUnits !== null
+      ? `Bakiye ${formatUnits(status.balanceUnits)}`
       : null;
+  const rateLabel =
+    (vmActive || workActive) && totalRate > 0 ? `${formatUnits(totalRate)} birim/sa` : null;
   const balanceAndRate = [rateLabel, balanceLabel].filter(Boolean).join(' · ');
 
   const gpuVramLine = vmActive ? formatGpuVramLine(status?.hardware) : null;
@@ -463,11 +579,14 @@ export function ColabQwenControlBar({ providerId }: { providerId: string | null 
   const computeTimeoutMins = status?.computeIdleTimeoutMinutes ?? 30;
   const aiTimeoutMins = status?.aiIdleTimeoutMinutes ?? 60;
 
-  const triggerLabel = isTransitioning
-    ? 'Colab…'
-    : vmActive
-      ? `${gpuShort ?? 'Colab'}${aiRunning ? ' · AI' : ''}`
-      : 'Colab';
+  const mainTriggerPart = vmActive ? `${gpuShort ?? 'Colab'}${aiRunning ? ' · AI' : ''}` : null;
+  const workTriggerPart = workActive ? machineShortName(workMachine) : null;
+  const triggerLabel =
+    isTransitioning || workBusy
+      ? 'Colab…'
+      : workTriggerPart && mainTriggerPart
+        ? `${workTriggerPart} + ${mainTriggerPart}`
+        : (workTriggerPart ?? mainTriggerPart ?? 'Colab');
 
   const headerTitle = isTransitioning
     ? status?.stageLabel ||
@@ -527,6 +646,118 @@ export function ColabQwenControlBar({ providerId }: { providerId: string | null 
             };
 
   const hasVariantDiff = aiRunning && selectedVariant !== currentVariant;
+
+  const renderAccountPicker = (value: string, onChange: (id: string) => void) => (
+    <div className="flex rounded-md border border-foreground/10 bg-foreground/[0.05] p-0.5 text-[10.5px]">
+      {accounts.map((account) => (
+        <button
+          key={account.id}
+          type="button"
+          disabled={pendingAction !== null}
+          onClick={() => onChange(account.id)}
+          title={account.error ?? undefined}
+          className={`flex flex-1 cursor-pointer items-center justify-center gap-1 rounded px-1.5 py-0.5 transition disabled:cursor-default disabled:opacity-50 ${
+            value === account.id
+              ? 'bg-background font-medium text-foreground shadow-xs emdark:bg-foreground/15'
+              : 'text-foreground-muted hover:text-foreground'
+          }`}
+        >
+          <span className="truncate">{account.label}</span>
+          {account.balanceUnits !== null && (
+            <span className="text-foreground-muted tabular-nums">
+              {formatUnits(account.balanceUnits)}
+            </span>
+          )}
+        </button>
+      ))}
+    </div>
+  );
+
+  const renderMachineList = (
+    scope: 'main' | 'work',
+    machines: readonly ColabMachineOption[],
+    currentId: ColabGpuTierDto | null
+  ) => {
+    const currentOption = currentId
+      ? (COLAB_MACHINES.find((m) => m.id === currentId) ?? null)
+      : null;
+    const scopeAccount = scope === 'work' ? workAccount : mainAccount;
+    const openAccount =
+      scope === 'work' ? (workSlot?.account ?? 'ana') : (status?.account ?? 'ana');
+    const sameAccount = scopeAccount === openAccount;
+    const groups = (['gpu', 'tpu', 'cpu'] as const).filter((group) =>
+      machines.some((m) => m.group === group)
+    );
+    return (
+      <div className="flex max-h-[200px] flex-col overflow-y-auto rounded-lg border border-foreground/10">
+        {groups.map((group) => (
+          <div key={group} className="flex flex-col">
+            <div className="bg-foreground/[0.03] px-2.5 py-1 text-[10px] tracking-wide text-foreground-muted uppercase">
+              {MACHINE_GROUP_LABELS[group]}
+            </div>
+            {machines
+              .filter((m) => m.group === group)
+              .map((machine) => {
+                const isCurrent = sameAccount && currentId === machine.id;
+                const isConfirming = confirmMachine === `${scope}:${machine.id}`;
+                const measured = measuredRates[machine.id];
+                const rateText =
+                  measured !== undefined
+                    ? formatUnits(measured)
+                    : `≈${formatUnits(machine.approxRate)}`;
+                const pendingHere =
+                  isConfirming &&
+                  (scope === 'work' ? pendingAction === 'work' : pendingAction === 'compute_start');
+                return (
+                  <button
+                    key={machine.id}
+                    type="button"
+                    disabled={pendingAction !== null}
+                    onClick={() => handleMachineClick(machine, scope)}
+                    title={
+                      measured !== undefined
+                        ? 'Bu hesapta ölçülen saatlik tüketim'
+                        : 'Yaklaşık saatlik tüketim (Google resmi fiyat yayımlamıyor)'
+                    }
+                    className={`flex w-full cursor-pointer items-center gap-2 px-2.5 py-1.5 text-left transition-colors disabled:cursor-default disabled:opacity-60 ${
+                      isCurrent
+                        ? 'bg-foreground/[0.07]'
+                        : isConfirming
+                          ? 'bg-amber-500/10'
+                          : 'hover:bg-foreground/[0.05]'
+                    }`}
+                  >
+                    <span className="flex size-3.5 shrink-0 items-center justify-center">
+                      {pendingHere ? (
+                        <Loader2 className="size-3 animate-spin" aria-hidden="true" />
+                      ) : isCurrent ? (
+                        <Check className="size-3.5 text-foreground" aria-hidden="true" />
+                      ) : null}
+                    </span>
+                    <span className="flex min-w-0 flex-1 flex-col">
+                      <span className="flex items-center gap-1.5 text-[11.5px] text-foreground">
+                        <span className="truncate">{machine.name}</span>
+                        {machine.aiCapable && (
+                          <span className="text-[9.5px] text-foreground-muted">AI</span>
+                        )}
+                      </span>
+                      <span className="truncate text-[10px] text-foreground-muted">
+                        {isConfirming
+                          ? `${currentOption?.name ?? 'Açık makine'} kapanıp bu açılacak · onay için tekrar tıkla`
+                          : machine.spec}
+                      </span>
+                    </span>
+                    <span className="shrink-0 text-[11px] text-foreground-muted tabular-nums">
+                      {rateText}
+                    </span>
+                  </button>
+                );
+              })}
+          </div>
+        ))}
+      </div>
+    );
+  };
 
   return (
     <Popover.Root open={open} onOpenChange={handleOpenChange}>
@@ -642,75 +873,79 @@ export function ColabQwenControlBar({ providerId }: { providerId: string | null 
           </div>
         )}
 
-        {/* Makine seçimi: tıklayınca o makine açılır (açık makine varsa onaydan sonra değişir) */}
+        {/* Düzen: tek makine ya da ayrı çalışma / yapay zekâ makineleri */}
+        <div className="grid grid-cols-2 rounded-md border border-foreground/10 bg-foreground/[0.05] p-0.5 text-[11px]">
+          {(['shared', 'split'] as const).map((mode) => (
+            <button
+              key={mode}
+              type="button"
+              disabled={pendingAction !== null || (mode === 'shared' && (workActive || workBusy))}
+              onClick={() => handleLayoutChange(mode)}
+              title={
+                mode === 'shared'
+                  ? 'Çalışma alanı ve yapay zekâ aynı makinede'
+                  : 'Çalışma alanı ve yapay zekâ ayrı makinelerde (aynı ya da farklı hesapta)'
+              }
+              className={`cursor-pointer rounded py-1 text-center transition disabled:cursor-default disabled:opacity-50 ${
+                effectiveLayout === mode
+                  ? 'bg-background font-medium text-foreground shadow-xs emdark:bg-foreground/15'
+                  : 'text-foreground-muted hover:text-foreground'
+              }`}
+            >
+              {mode === 'shared' ? 'Tek makine' : 'Ayrı makineler'}
+            </button>
+          ))}
+        </div>
+
+        {/* Ayrı düzende çalışma alanı makinesi */}
+        {effectiveLayout === 'split' && (
+          <div className="flex flex-col gap-1.5">
+            <div className="flex items-center justify-between text-[11px] font-medium text-foreground">
+              <span>Çalışma alanı</span>
+              {workActive && workSlot && (
+                <button
+                  type="button"
+                  disabled={pendingAction !== null || workBusy}
+                  onClick={() => void handleWorkStop()}
+                  className="cursor-pointer text-[10.5px] text-foreground-muted hover:text-foreground disabled:opacity-50"
+                >
+                  Kapat
+                </button>
+              )}
+            </div>
+            {(workBusy || workSlot?.error) && (
+              <div className="flex items-center gap-1.5 text-[10.5px] text-foreground-muted">
+                {workBusy && <Loader2 className="size-3 animate-spin" aria-hidden="true" />}
+                <span className="truncate">{workBusy ? workSlot?.stageLabel : workSlot?.error}</span>
+              </div>
+            )}
+            {multiAccount &&
+              renderAccountPicker(workAccount, (id) => {
+                setWorkAccountPick(id);
+                setConfirmMachine(null);
+              })}
+            {renderMachineList('work', COLAB_MACHINES, workMachine)}
+          </div>
+        )}
+
+        {/* Ana makine (tek düzende her şey, ayrı düzende yapay zekâ) */}
         {!busy && !stopping && (
-          <div className="flex flex-col gap-1">
-            <div className="flex items-center justify-between text-[10.5px] text-foreground-muted">
-              <span>{vmActive ? 'Makine' : 'Açmak için makine seç'}</span>
-              <span>saatlik birim</span>
-            </div>
-            <div className="flex max-h-[232px] flex-col overflow-y-auto rounded-lg border border-foreground/10">
-              {(['gpu', 'tpu', 'cpu'] as const).map((group) => (
-                <div key={group} className="flex flex-col">
-                  <div className="bg-foreground/[0.03] px-2.5 py-1 text-[10px] tracking-wide text-foreground-muted uppercase">
-                    {MACHINE_GROUP_LABELS[group]}
-                  </div>
-                  {COLAB_MACHINES.filter((m) => m.group === group).map((machine) => {
-                    const isCurrent = currentMachine === machine.id;
-                    const isConfirming = confirmMachine === machine.id;
-                    const measured = measuredRates[machine.id];
-                    const rateText =
-                      measured !== undefined
-                        ? formatUnits(measured)
-                        : `≈${formatUnits(machine.approxRate)}`;
-                    return (
-                      <button
-                        key={machine.id}
-                        type="button"
-                        disabled={pendingAction !== null}
-                        onClick={() => handleMachineClick(machine)}
-                        title={
-                          measured !== undefined
-                            ? 'Bu hesapta ölçülen saatlik tüketim'
-                            : 'Yaklaşık saatlik tüketim (Google resmi fiyat yayımlamıyor)'
-                        }
-                        className={`flex w-full cursor-pointer items-center gap-2 px-2.5 py-1.5 text-left transition-colors disabled:cursor-default disabled:opacity-60 ${
-                          isCurrent
-                            ? 'bg-foreground/[0.07]'
-                            : isConfirming
-                              ? 'bg-amber-500/10'
-                              : 'hover:bg-foreground/[0.05]'
-                        }`}
-                      >
-                        <span className="flex size-3.5 shrink-0 items-center justify-center">
-                          {pendingAction === 'compute_start' && isConfirming ? (
-                            <Loader2 className="size-3 animate-spin" aria-hidden="true" />
-                          ) : isCurrent ? (
-                            <Check className="size-3.5 text-foreground" aria-hidden="true" />
-                          ) : null}
-                        </span>
-                        <span className="flex min-w-0 flex-1 flex-col">
-                          <span className="flex items-center gap-1.5 text-[11.5px] text-foreground">
-                            <span className="truncate">{machine.name}</span>
-                            {machine.aiCapable && (
-                              <span className="text-[9.5px] text-foreground-muted">AI</span>
-                            )}
-                          </span>
-                          <span className="truncate text-[10px] text-foreground-muted">
-                            {isConfirming
-                              ? `${currentMachineOption?.name ?? 'Açık makine'} kapanıp bu açılacak · onay için tekrar tıkla`
-                              : machine.spec}
-                          </span>
-                        </span>
-                        <span className="shrink-0 text-[11px] text-foreground-muted tabular-nums">
-                          {rateText}
-                        </span>
-                      </button>
-                    );
-                  })}
-                </div>
-              ))}
-            </div>
+          <div className="flex flex-col gap-1.5">
+            {effectiveLayout === 'split' && (
+              <div className="text-[11px] font-medium text-foreground">Yapay zekâ makinesi</div>
+            )}
+            {multiAccount &&
+              renderAccountPicker(mainAccount, (id) => {
+                setMainAccountPick(id);
+                setConfirmMachine(null);
+              })}
+            {renderMachineList(
+              'main',
+              effectiveLayout === 'split'
+                ? COLAB_MACHINES.filter((m) => m.aiCapable)
+                : COLAB_MACHINES,
+              currentMachine
+            )}
           </div>
         )}
 
@@ -772,7 +1007,7 @@ export function ColabQwenControlBar({ providerId }: { providerId: string | null 
                 size="xs"
                 variant="ghost"
                 disabled={pendingAction !== null}
-                onClick={() => void handleStart(selectedVariant)}
+                onClick={() => void handleStart(selectedVariant, mainAccount)}
                 className="h-6.5 shrink-0 gap-1 rounded-md border border-foreground/15 bg-foreground/[0.06] px-2 text-[11px] font-medium text-foreground hover:bg-foreground/[0.12]"
               >
                 {pendingAction === 'start' ? (

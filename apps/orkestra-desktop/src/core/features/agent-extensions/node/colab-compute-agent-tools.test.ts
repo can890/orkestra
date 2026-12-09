@@ -14,6 +14,9 @@ vi.mock('@orkestra/plugins/agents', () => ({
   execOnColab: vi.fn(),
   runProjectOnColab: vi.fn(),
   startColabJob: vi.fn(),
+  startColabWorkSlot: vi.fn(),
+  stopColabWorkSlot: vi.fn(),
+  getColabWorkSlotStatus: vi.fn(),
   getColabJobStatus: vi.fn(),
   stopColabJob: vi.fn(),
   uploadToColab: vi.fn(),
@@ -86,6 +89,8 @@ function makeSampleStatus(overrides: Record<string, unknown> = {}) {
     machine: null,
     measuredRatesPerHour: {},
     sessionStartBalance: null,
+    account: null,
+    accounts: [],
     ...overrides,
   };
 }
@@ -158,6 +163,13 @@ function createHarness(actionOverrides: Partial<ColabComputeActions> = {}) {
       result: { exitCode: 0, stdout: 'tests ok\n', stderr: '' },
     })) as unknown as ColabComputeActions['runProjectOnColab'],
     startColabJob: vi.fn(async () => ({ jobId: 'job-42', status: 'running' })),
+    startColabWorkSlot: vi.fn(async (opts: { machine: string; account?: string }) => ({
+      active: true,
+      machine: opts.machine,
+      account: opts.account ?? null,
+    })),
+    stopColabWorkSlot: vi.fn(async () => ({ active: false })),
+    getColabWorkSlotStatus: vi.fn(() => ({ active: false, machine: null })),
     getColabJobStatus: vi.fn(async () => ({
       jobs: [{ jobId: 'job-42', status: 'running', tail: 'step 1/10' }],
     })),

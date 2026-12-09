@@ -70,6 +70,23 @@ export {
 } from './impl/qwen-colab/compute';
 
 export {
+  colabAccountLabel,
+  listColabAccountIds,
+  readAllColabAccounts,
+  type ColabAccountInfo,
+} from './impl/qwen-colab/accounts';
+
+export {
+  COLAB_WORK_SESSION,
+  getColabWorkSlotStatus,
+  refreshColabWorkSlot,
+  resolveColabComputeTarget,
+  startColabWorkSlot,
+  stopColabWorkSlot,
+  type ColabWorkSlotStatus,
+} from './impl/qwen-colab/work-slot';
+
+export {
   resolveColabProjectDir,
   runProjectOnColab,
   syncProjectToColab,

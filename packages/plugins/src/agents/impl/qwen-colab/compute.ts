@@ -9,7 +9,6 @@ import {
   getColabQwenStatus,
   noteRemoteBackgroundJobStarted,
   recordColabComputeActivity,
-  resolveColabBinary,
   setRemoteBackgroundJobCount,
 } from './runtime';
 import {
@@ -30,6 +29,7 @@ import {
   type ColabHardwareInfo,
   type RemoteComputeActivity,
 } from './ssh';
+import { resolveColabComputeTarget } from './work-slot';
 
 export {
   assertValidColabSessionName,
@@ -212,17 +212,18 @@ async function assertActiveColabSession(colabBin: string, session: string): Prom
 export async function inspectColabHardware(
   session: string = COLAB_QWEN_SESSION
 ): Promise<ColabHardwareInfo | null> {
-  const validSession = assertValidColabSessionName(session);
-  const colabBin = resolveColabBinary();
-  return await inspectColabHardwareViaSsh(colabBin, validSession);
+  const target = resolveColabComputeTarget(session);
+  const validSession = assertValidColabSessionName(target.session);
+  return await inspectColabHardwareViaSsh(target.colabBin, validSession);
 }
 
 export async function execOnColab(options: ColabExecOptions): Promise<ColabExecResult> {
-  const session = assertValidColabSessionName(options.session?.trim() || COLAB_QWEN_SESSION);
+  const target = resolveColabComputeTarget(options.session);
+  const session = assertValidColabSessionName(target.session);
   const cwd = options.cwd?.trim() || '/content';
   const payload = buildPayloadExecution(options);
   const envExports = buildEnvExports(options.env);
-  const colabBin = resolveColabBinary();
+  const colabBin = target.colabBin;
 
   await assertActiveColabSession(colabBin, session);
 
@@ -265,13 +266,14 @@ ${payload}
 }
 
 export async function startColabJob(options: ColabJobStartOptions): Promise<ColabJobInfo> {
-  const session = assertValidColabSessionName(options.session?.trim() || COLAB_QWEN_SESSION);
+  const target = resolveColabComputeTarget(options.session);
+  const session = assertValidColabSessionName(target.session);
   const cwd = options.cwd?.trim() || '/content';
   const jobId = options.jobId ? validateJobId(options.jobId) : generateId('job');
   const name = options.label?.trim() || options.name?.trim() || jobId;
   const payload = buildPayloadExecution(options);
   const envExports = buildEnvExports(options.env);
-  const colabBin = resolveColabBinary();
+  const colabBin = target.colabBin;
 
   await assertActiveColabSession(colabBin, session);
 
@@ -355,10 +357,11 @@ echo "SOVRA_JOB_PID:$JOB_PID"
 export async function getColabJobStatus(
   options: { jobId?: string; tailLines?: number; session?: string } = {}
 ): Promise<ColabJobStatusResult> {
-  const session = assertValidColabSessionName(options.session?.trim() || COLAB_QWEN_SESSION);
+  const target = resolveColabComputeTarget(options.session);
+  const session = assertValidColabSessionName(target.session);
   const targetJobId = options.jobId ? validateJobId(options.jobId) : null;
   const tailLines = Math.max(1, Math.min(500, Math.round(options.tailLines ?? 50)));
-  const colabBin = resolveColabBinary();
+  const colabBin = target.colabBin;
 
   await assertActiveColabSession(colabBin, session);
 
@@ -514,8 +517,9 @@ export async function stopColabJob(
   options: { session?: string } = {}
 ): Promise<{ stopped: boolean; jobId: string; message: string }> {
   const safeId = validateJobId(jobId);
-  const session = assertValidColabSessionName(options.session?.trim() || COLAB_QWEN_SESSION);
-  const colabBin = resolveColabBinary();
+  const target = resolveColabComputeTarget(options.session);
+  const session = assertValidColabSessionName(target.session);
+  const colabBin = target.colabBin;
 
   await assertActiveColabSession(colabBin, session);
 
@@ -679,7 +683,8 @@ async function streamDirectoryUploadOverSsh(
 }
 
 export async function uploadToColab(options: ColabUploadOptions): Promise<ColabTransferResult> {
-  const session = assertValidColabSessionName(options.session?.trim() || COLAB_QWEN_SESSION);
+  const target = resolveColabComputeTarget(options.session);
+  const session = assertValidColabSessionName(target.session);
   const localPath = options.localPath;
   if (!existsSync(localPath)) {
     throw new Error(`Yüklenecek yerel yol bulunamadı: ${localPath}`);
@@ -689,7 +694,7 @@ export async function uploadToColab(options: ColabUploadOptions): Promise<ColabT
   const isDirectory = stat.isDirectory();
   const remotePath = options.remotePath?.trim() || `/content/work/${basename(localPath)}`;
   const timeoutMs = Math.max(10_000, Math.round((options.timeoutSec ?? 300) * 1000));
-  const colabBin = resolveColabBinary();
+  const colabBin = target.colabBin;
 
   await assertActiveColabSession(colabBin, session);
 
@@ -923,11 +928,12 @@ async function streamDirectoryDownloadFromSsh(
 export async function downloadFromColab(
   options: ColabDownloadOptions
 ): Promise<ColabTransferResult> {
-  const session = assertValidColabSessionName(options.session?.trim() || COLAB_QWEN_SESSION);
+  const target = resolveColabComputeTarget(options.session);
+  const session = assertValidColabSessionName(target.session);
   const remotePath = options.remotePath.trim();
   const localPath = options.localPath;
   const timeoutMs = Math.max(10_000, Math.round((options.timeoutSec ?? 300) * 1000));
-  const colabBin = resolveColabBinary();
+  const colabBin = target.colabBin;
 
   await assertActiveColabSession(colabBin, session);
 

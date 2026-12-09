@@ -3,6 +3,16 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import {
+  DEFAULT_COLAB_ACCOUNT_ID,
+  colabAccountLabel,
+  isKnownColabAccount,
+  listColabAccountIds,
+  pickColabAccount,
+  readAllColabAccounts,
+  resolveColabAccountBinary,
+  type ColabAccountInfo,
+} from './accounts';
+import {
   buildColabNewArgs,
   colabMachineDisplayName,
   isAiCapableColabMachine,
@@ -39,6 +49,7 @@ import {
   type ColabHardwareInfo,
   type RemoteComputeActivity,
 } from './ssh';
+import { readColabWorkSlotStatus } from './work-slot-state';
 
 export { COLAB_MACHINE_IDS, colabMachineDisplayName, isAiCapableColabMachine } from './machines';
 
@@ -133,6 +144,10 @@ export interface ColabQwenStatus {
   measuredRatesPerHour: Partial<Record<ColabGpuTier, number>>;
   /** Oturum açıldığında görülen bakiye; harcanan = bu - güncel bakiye. */
   sessionStartBalance: number | null;
+  /** Ana (AI / ortak) makinenin açıldığı Colab hesabı; null = ana hesap. */
+  account: string | null;
+  /** Bağlı Colab hesapları ve bakiyeleri (yenilemede güncellenir). */
+  accounts: ColabAccountInfo[];
 }
 
 export interface ColabIdlePolicyInput {
@@ -402,6 +417,8 @@ function createDefaultStatus(config: ColabComputeConfig): ColabQwenStatus {
     machine: null,
     measuredRatesPerHour: readMeasuredRatesFromDisk(),
     sessionStartBalance: null,
+    account: null,
+    accounts: [],
   };
 }
 
@@ -538,6 +555,8 @@ function hydrateStatus(
       typeof raw.sessionStartBalance === 'number' && Number.isFinite(raw.sessionStartBalance)
         ? raw.sessionStartBalance
         : null,
+    account: typeof raw.account === 'string' && raw.account ? raw.account : null,
+    accounts: Array.isArray(raw.accounts) ? (raw.accounts as ColabAccountInfo[]) : [],
   };
 }
 
@@ -850,6 +869,62 @@ export function syncActiveComputeJobsCount(count: number, now = Date.now()): Col
   return setRemoteBackgroundJobCount(count, now);
 }
 
+/** Ana (AI / ortak) makinenin hesabına ait Colab CLI komutu. */
+export function mainColabBinary(): string {
+  return resolveColabAccountBinary(currentStatus.account, resolveColabBinary());
+}
+
+export function getMainColabAccount(): string {
+  return currentStatus.account ?? DEFAULT_COLAB_ACCOUNT_ID;
+}
+
+/**
+ * Ana makine açılmadan önce hesabı belirler: istenen hesapta bakiye yoksa yedek hesaba geçer.
+ * Makine başka bir hesapta açıksa önce onu kapatır.
+ */
+async function prepareMainAccount(requested?: string | null): Promise<void> {
+  const ids = listColabAccountIds();
+  const current = getMainColabAccount();
+  const wanted = requested && isKnownColabAccount(requested) ? requested : current;
+  if (ids.length <= 1 && wanted === DEFAULT_COLAB_ACCOUNT_ID) {
+    if (currentStatus.account !== null) emitStatus({ account: null });
+    return;
+  }
+  const accounts = await readAllColabAccounts(resolveColabBinary());
+  const pick = pickColabAccount(wanted, accounts);
+  if (currentStatus.activeSession && pick.id !== current) {
+    emitStatus({
+      phase: 'starting_vm',
+      stageLabel: `${colabAccountLabel(current)} makinesi kapatılıyor, ${colabAccountLabel(pick.id)} kullanılacak...`,
+    });
+    const oldBin = mainColabBinary();
+    stopLocalTunnel();
+    await closeColabSshMaster(oldBin, COLAB_QWEN_SESSION).catch(() => undefined);
+    await execFileAsync(oldBin, ['stop', '-s', COLAB_QWEN_SESSION], { timeoutMs: 45_000 }).catch(
+      () => undefined
+    );
+    emitStatus({
+      activeSession: false,
+      tunnelOpen: false,
+      serverHealthy: false,
+      hardware: null,
+      vmGuardActive: false,
+      machine: null,
+      sessionStartBalance: null,
+      aiStatus: 'stopped',
+    });
+  }
+  emitStatus({
+    account: pick.id === DEFAULT_COLAB_ACCOUNT_ID ? null : pick.id,
+    accounts,
+    ...(pick.switchedFrom
+      ? {
+          autoStopNotice: `${colabAccountLabel(pick.switchedFrom)} bakiyesi bitti; ${colabAccountLabel(pick.id)} kullanılıyor.`,
+        }
+      : {}),
+  });
+}
+
 export function resolveColabBinary(env: Record<string, string | undefined> = process.env): string {
   const home = env.HOME || homedir();
   const candidates = [
@@ -1019,7 +1094,7 @@ function stopLocalTunnel(): void {
   if (muxTunnelActive) {
     muxTunnelActive = false;
     void cancelColabSshForward(
-      resolveColabBinary(),
+      mainColabBinary(),
       COLAB_QWEN_SESSION,
       COLAB_QWEN_FORWARD_SPEC
     ).catch(() => undefined);
@@ -1196,7 +1271,7 @@ export async function ensureColabVmGuardian(options?: {
   touchAiActivity?: boolean;
 }): Promise<boolean> {
   const status = getColabQwenStatus();
-  const colabBin = resolveColabBinary();
+  const colabBin = mainColabBinary();
   const ok = await deployColabVmGuardianViaSsh(colabBin, COLAB_QWEN_SESSION, {
     computeIdleTimeoutMinutes: status.computeIdleTimeoutMinutes,
     aiIdleTimeoutMinutes: status.aiIdleTimeoutMinutes,
@@ -1224,7 +1299,7 @@ export async function updateColabComputeConfig(
   });
 
   if (current.activeSession) {
-    const colabBin = resolveColabBinary();
+    const colabBin = mainColabBinary();
     const pushed = await pushColabVmGuardianConfigViaSsh(colabBin, COLAB_QWEN_SESSION, {
       computeIdleTimeoutMinutes: nextConfig.computeIdleTimeoutMinutes,
       aiIdleTimeoutMinutes: nextConfig.aiIdleTimeoutMinutes,
@@ -1241,7 +1316,7 @@ export async function refreshColabQwenStatus(
   options: RefreshColabStatusOptions = {}
 ): Promise<ColabQwenStatus> {
   getColabQwenStatus();
-  const colabBin = resolveColabBinary();
+  const colabBin = mainColabBinary();
   const checkHealth = options.deps?.checkHealth ?? checkLocalQwenServerHealth;
   const runUsage =
     options.deps?.runUsage ??
@@ -1255,10 +1330,15 @@ export async function refreshColabQwenStatus(
     options.deps?.inspectRemoteActivity ?? inspectRemoteComputeActivityViaSsh;
   const getNow = options.deps?.now ?? Date.now;
 
-  const [healthy, usageRes] = await Promise.all([checkHealth(1500), runUsage(colabBin)]);
+  const readAccounts = options.deps ? null : () => readAllColabAccounts(resolveColabBinary());
+  const [healthy, usageRes, accountsInfo] = await Promise.all([
+    checkHealth(1500),
+    runUsage(colabBin),
+    readAccounts ? readAccounts().catch(() => null) : Promise.resolve(null),
+  ]);
 
   const parsed = usageRes.code === 0 ? parseColabUsage(usageRes.stdout) : null;
-  const activeSession =
+  let activeSession =
     healthy || (parsed?.activeAssignments !== null && (parsed?.activeAssignments ?? 0) > 0);
   const inProgress = isBusyPhase(currentStatus.phase);
   const gpuShort = currentStatus.hardware?.gpuShort;
@@ -1276,6 +1356,24 @@ export async function refreshColabQwenStatus(
             stderr: '',
             code: 1,
           })));
+  // Aynı hesapta ayrı çalışma makinesi açıksa "açık makine var" bilgisi ana makineye ait
+  // olmayabilir; ana oturumun gerçekten listede olup olmadığına bak.
+  const workSlot = readColabWorkSlotStatus();
+  if (
+    !healthy &&
+    activeSession &&
+    workSlot.active &&
+    (workSlot.account ?? DEFAULT_COLAB_ACCOUNT_ID) === getMainColabAccount()
+  ) {
+    if (runSessions) {
+      const listed = await runSessions(colabBin);
+      activeSession =
+        listed.code === 0 ? new RegExp(`\\[${COLAB_QWEN_SESSION}\\]`).test(listed.stdout) : false;
+    } else {
+      activeSession = (parsed?.activeAssignments ?? 0) > 1;
+    }
+    if (!activeSession) machine = null;
+  }
   if (activeSession && machine === null && runSessions) {
     const sessionsRes = await runSessions(colabBin);
     if (sessionsRes.code === 0) {
@@ -1316,6 +1414,7 @@ export async function refreshColabQwenStatus(
     activeSession,
     machine,
     sessionStartBalance,
+    ...(accountsInfo ? { accounts: accountsInfo } : {}),
     ...(learnedRates ? { measuredRatesPerHour: learnedRates } : {}),
     tunnelOpen: Boolean(tunnelProcess) || muxTunnelActive || healthy,
     serverHealthy: healthy,
@@ -1365,9 +1464,11 @@ export async function refreshColabQwenStatus(
 async function runProvisionSequence(
   variant: ColabQwenVariant,
   onProgress?: StatusListener,
-  preferredGpu?: ColabGpuTier
+  preferredGpu?: ColabGpuTier,
+  requestedAccount?: string
 ): Promise<ColabQwenStatus> {
   cancelRequested = false;
+  await prepareMainAccount(requestedAccount);
   const variantLabel = variantDisplayLabel(variant);
   const notify = (patch: Partial<ColabQwenStatus>) => {
     const next = emitStatus({ variant, ...patch });
@@ -1390,7 +1491,7 @@ async function runProvisionSequence(
     return recordColabAiActivity();
   }
 
-  const colabBin = resolveColabBinary();
+  const colabBin = mainColabBinary();
   await ensureColabCliAvailable(colabBin);
 
   // Mevcut qwen4 oturumu açık mı kontrol et; değilse G4 → H100 → A100 sırasıyla dene.
@@ -1752,7 +1853,12 @@ echo "READY"
 export function ensureColabQwenReady(
   optionsOrProgress?:
     | StatusListener
-    | { variant?: ColabQwenVariant; gpu?: ColabGpuTier; onProgress?: StatusListener }
+    | {
+        variant?: ColabQwenVariant;
+        gpu?: ColabGpuTier;
+        account?: string;
+        onProgress?: StatusListener;
+      }
 ): Promise<ColabQwenStatus> {
   const onProgress =
     typeof optionsOrProgress === 'function' ? optionsOrProgress : optionsOrProgress?.onProgress;
@@ -1762,6 +1868,8 @@ export function ensureColabQwenReady(
       : (optionsOrProgress?.variant ?? getColabQwenStatus().variant);
   const preferredGpu: ColabGpuTier | undefined =
     typeof optionsOrProgress === 'function' ? undefined : optionsOrProgress?.gpu;
+  const requestedAccount: string | undefined =
+    typeof optionsOrProgress === 'function' ? undefined : optionsOrProgress?.account;
 
   if (inFlightEnsure) {
     if (!onProgress) return inFlightEnsure;
@@ -1803,7 +1911,7 @@ export function ensureColabQwenReady(
       if ((await checkLocalQwenServerHealth(1500)) && currentStatus.variant === variant) {
         return await refreshColabQwenStatus();
       }
-      return await runProvisionSequence(variant, onProgress, preferredGpu);
+      return await runProvisionSequence(variant, onProgress, preferredGpu, requestedAccount);
     })().finally(() => {
       inFlightEnsure = null;
     });
@@ -1811,7 +1919,7 @@ export function ensureColabQwenReady(
     return waiter;
   }
 
-  const run = runProvisionSequence(variant, onProgress, preferredGpu)
+  const run = runProvisionSequence(variant, onProgress, preferredGpu, requestedAccount)
     .catch((err) => {
       const message = err instanceof Error ? err.message : String(err);
       emitStatus({
@@ -1885,7 +1993,7 @@ export async function stopColabAiEngine(
     error: null,
   });
 
-  const colabBin = resolveColabBinary();
+  const colabBin = mainColabBinary();
   stopLocalTunnel();
   await runCommand('pkill', ['-f', `127.0.0.1:${COLAB_QWEN_PORT}:127.0.0.1:${COLAB_QWEN_PORT}`], {
     timeoutMs: 5_000,
@@ -1993,6 +2101,7 @@ export async function stopColabAiEngine(
 
 export function startColabComputeVm(options?: {
   gpu?: ColabGpuTier;
+  account?: string;
   onProgress?: StatusListener;
 }): Promise<ColabQwenStatus> {
   if (inFlightComputeStart) {
@@ -2019,7 +2128,8 @@ export function startColabComputeVm(options?: {
         : 'Colab işlem gücü başlatılıyor...',
       error: null,
     });
-    const colabBin = resolveColabBinary();
+    await prepareMainAccount(options?.account);
+    const colabBin = mainColabBinary();
     await ensureColabCliAvailable(colabBin);
 
     const sessionsRes = await execFileAsync(colabBin, ['sessions'], { timeoutMs: 25_000 });
@@ -2202,9 +2312,12 @@ export async function stopColabQwenRuntime(): Promise<ColabQwenStatus> {
       timeoutMs: 5_000,
     }
   ).catch(() => undefined);
-  const colabBin = resolveColabBinary();
+  const colabBin = mainColabBinary();
   await closeColabSshMaster(colabBin, COLAB_QWEN_SESSION).catch(() => undefined);
-  await execFileAsync(colabBin, ['stop', '--all'], { timeoutMs: 45_000 }).catch(() => undefined);
+  // Yalnız bu makineyi kapat: aynı hesapta ayrı çalışma makinesi açık olabilir.
+  await execFileAsync(colabBin, ['stop', '-s', COLAB_QWEN_SESSION], { timeoutMs: 45_000 }).catch(
+    () => undefined
+  );
 
   const usageRes = await execFileAsync(colabBin, ['usage'], { timeoutMs: 15_000 }).catch(() => ({
     stdout: '',
@@ -2271,7 +2384,7 @@ export function startColabWatchdog(options: ColabWatchdogOptions = {}): () => vo
       }
 
       const now = getNow();
-      const colabBin = resolveColabBinary();
+      const colabBin = mainColabBinary();
 
       // Aktif oturumda uzak arka plan işlerini ve gerçek son hareket zamanını SSH ile doğrula.
       // Sorgu geçici olarak başarısız olursa bilinen çalışan işleri sıfırlama.

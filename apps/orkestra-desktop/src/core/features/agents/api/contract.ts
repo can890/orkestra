@@ -131,6 +131,35 @@ export const colabQwenStatusSchema = z.object({
   machine: colabGpuTierSchema.nullable().optional(),
   measuredRatesPerHour: z.record(z.string(), z.number()).optional(),
   sessionStartBalance: z.number().nullable().optional(),
+  account: z.string().nullable().optional(),
+  accounts: z
+    .array(
+      z.object({
+        id: z.string(),
+        label: z.string(),
+        balanceUnits: z.number().nullable(),
+        usageRatePerHour: z.number().nullable(),
+        activeAssignments: z.number().nullable(),
+        error: z.string().nullable(),
+      })
+    )
+    .optional(),
+  workSlot: z
+    .object({
+      active: z.boolean(),
+      phase: z.enum(['stopped', 'starting', 'running', 'stopping', 'error']),
+      account: z.string().nullable(),
+      machine: colabGpuTierSchema.nullable(),
+      stageLabel: z.string(),
+      error: z.string().nullable(),
+      hardware: colabHardwareInfoSchema.nullable(),
+      guardActive: z.boolean(),
+      startedAt: z.number().nullable(),
+      startBalance: z.number().nullable(),
+      updatedAt: z.number(),
+    })
+    .nullable()
+    .optional(),
 });
 export type ColabQwenStatusDto = z.infer<typeof colabQwenStatusSchema>;
 
@@ -272,7 +301,13 @@ export const agentsContract = defineContract({
     output: colabQwenStatusSchema,
   }),
   colabQwenStart: procedure({
-    input: z.object({ variant: colabQwenVariantSchema.optional() }).optional(),
+    input: z
+      .object({
+        variant: colabQwenVariantSchema.optional(),
+        gpu: colabGpuTierSchema.optional(),
+        account: z.string().max(32).optional(),
+      })
+      .optional(),
     output: colabQwenStatusSchema,
   }),
   colabQwenStop: procedure({
@@ -288,7 +323,17 @@ export const agentsContract = defineContract({
     output: colabQwenStatusSchema,
   }),
   colabComputeStart: procedure({
-    input: z.object({ gpu: colabGpuTierSchema.optional() }).optional(),
+    input: z
+      .object({ gpu: colabGpuTierSchema.optional(), account: z.string().max(32).optional() })
+      .optional(),
+    output: colabQwenStatusSchema,
+  }),
+  colabWorkStart: procedure({
+    input: z.object({ gpu: colabGpuTierSchema, account: z.string().max(32).optional() }),
+    output: colabQwenStatusSchema,
+  }),
+  colabWorkStop: procedure({
+    input: z.void(),
     output: colabQwenStatusSchema,
   }),
   colabComputeConfig: procedure({

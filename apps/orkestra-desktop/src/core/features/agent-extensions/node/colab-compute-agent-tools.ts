@@ -19,7 +19,10 @@ import {
   runProjectOnColab,
   startColabAiEngine,
   startColabComputeVm,
+  getColabWorkSlotStatus,
   startColabJob,
+  startColabWorkSlot,
+  stopColabWorkSlot,
   stopColabAiEngine,
   stopColabJob,
   stopColabQwenRuntime,
@@ -334,9 +337,9 @@ const COLAB_COMPUTE_TOOLS = [
       properties: {
         action: {
           type: 'string',
-          enum: ['start', 'stop', 'configure'],
+          enum: ['start', 'stop', 'configure', 'start_work', 'stop_work'],
           description:
-            '"start" boots the Colab VM (pure compute by default, or with Qwen 4 AI when with_ai=true); "stop" terminates the VM to stop billing; "configure" updates auto-offload and idle timeout settings.',
+            '"start"/"stop" control the main (AI-capable) Colab machine; "start_work"/"stop_work" open or close a separate work machine that receives all commands while the AI machine stays independent; "configure" changes idle limits and auto-offload.',
         },
         with_ai: {
           type: 'boolean',
@@ -353,6 +356,11 @@ const COLAB_COMPUTE_TOOLS = [
           enum: [...ALL_GPU_TIERS],
           description:
             'Optional Colab machine when starting the VM: CPU / CPU_HM (high RAM), T4 / T4_HM, L4, A100 / A100_HM, H100, G4 (RTX PRO 6000, 96 GB), V5E1 / V6E1 (TPU). Choosing a different machine while one is open shuts the open one down and opens the chosen one. Qwen 4 AI only runs on G4, H100 and A100.',
+        },
+        account: {
+          type: 'string',
+          description:
+            'Optional Colab account id for start / start_work (e.g. "ana", "ikinci"; see colab_status accounts). If that account has no balance left the other account is used automatically.',
         },
         auto_offload: {
           type: 'boolean',
@@ -386,11 +394,15 @@ export type ColabComputeActions = {
   ensureColabQwenReady: (opts?: {
     variant?: ColabQwenVariant;
     gpu?: ColabGpuTier;
+    account?: string;
   }) => Promise<ColabQwenStatus>;
   stopColabQwenRuntime: () => Promise<ColabQwenStatus>;
   stopColabAiEngine: () => Promise<ColabQwenStatus>;
   startColabAiEngine: (opts?: { variant?: ColabQwenVariant }) => Promise<ColabQwenStatus>;
-  startColabComputeVm: (opts?: { gpu?: ColabGpuTier }) => Promise<ColabQwenStatus>;
+  startColabComputeVm: (opts?: { gpu?: ColabGpuTier; account?: string }) => Promise<ColabQwenStatus>;
+  startColabWorkSlot: (opts: { machine: ColabGpuTier; account?: string }) => Promise<unknown>;
+  stopColabWorkSlot: () => Promise<unknown>;
+  getColabWorkSlotStatus: () => unknown;
   updateColabComputeConfig: (
     patch: Partial<ColabComputeConfig>
   ) => ColabQwenStatus | Promise<ColabQwenStatus>;
@@ -433,6 +445,9 @@ const DEFAULT_COLAB_ACTIONS: ColabComputeActions = {
   stopColabAiEngine,
   startColabAiEngine,
   startColabComputeVm,
+  startColabWorkSlot,
+  stopColabWorkSlot,
+  getColabWorkSlotStatus,
   updateColabComputeConfig,
   execOnColab,
   runProjectOnColab,
@@ -548,7 +563,7 @@ export class ColabComputeAgentTools implements ConversationMcpServerProvider {
     const status = refresh
       ? await this.actions.refreshColabQwenStatus()
       : await this.actions.getColabQwenStatus();
-    return jsonText(status);
+    return jsonText({ ...status, workSlot: this.actions.getColabWorkSlotStatus() });
   }
 
   private async runProject(args: Record<string, unknown>): Promise<AgentToolCallResult> {
@@ -718,8 +733,34 @@ export class ColabComputeAgentTools implements ConversationMcpServerProvider {
 
   private async runMachineControl(args: Record<string, unknown>): Promise<AgentToolCallResult> {
     const action = args.action;
-    if (action !== 'start' && action !== 'stop' && action !== 'configure') {
-      return failure('Parameter "action" must be one of "start", "stop", or "configure".');
+    if (
+      action !== 'start' &&
+      action !== 'stop' &&
+      action !== 'configure' &&
+      action !== 'start_work' &&
+      action !== 'stop_work'
+    ) {
+      return failure(
+        'Parameter "action" must be one of "start", "stop", "configure", "start_work" or "stop_work".'
+      );
+    }
+    if (args.account !== undefined && (typeof args.account !== 'string' || !args.account.trim())) {
+      return failure('Parameter "account" must be a non-empty account id.');
+    }
+    const account = typeof args.account === 'string' ? args.account.trim() : undefined;
+
+    if (action === 'stop_work') {
+      return jsonText(await this.actions.stopColabWorkSlot());
+    }
+
+    if (action === 'start_work') {
+      const gpuResult = readOptionalGpu(args.gpu);
+      if (gpuResult.error) return failure(gpuResult.error);
+      const status = await this.actions.startColabWorkSlot({
+        machine: gpuResult.value ?? 'CPU_HM',
+        ...(account ? { account } : {}),
+      });
+      return jsonText(status);
     }
 
     if (action === 'stop') {
@@ -741,11 +782,17 @@ export class ColabComputeAgentTools implements ConversationMcpServerProvider {
         const status = await this.actions.ensureColabQwenReady({
           ...(variantResult.value !== undefined ? { variant: variantResult.value } : {}),
           ...(gpuResult.value !== undefined ? { gpu: gpuResult.value } : {}),
+          ...(account ? { account } : {}),
         });
         return jsonText(status);
       }
       const status = await this.actions.startColabComputeVm(
-        gpuResult.value !== undefined ? { gpu: gpuResult.value } : undefined
+        gpuResult.value !== undefined || account
+          ? {
+              ...(gpuResult.value !== undefined ? { gpu: gpuResult.value } : {}),
+              ...(account ? { account } : {}),
+            }
+          : undefined
       );
       return jsonText(status);
     }
