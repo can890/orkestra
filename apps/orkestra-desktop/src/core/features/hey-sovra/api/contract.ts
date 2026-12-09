@@ -265,6 +265,8 @@ export const heySovraSendMessageInputSchema = z.object({
   preferredProvider: z.string().min(1).max(64).optional(),
   targetConversationId: z.string().min(1).max(256).optional(),
   attachments: z.array(heySovraAttachmentSchema).max(HEY_SOVRA_MAX_ATTACHMENTS).optional(),
+  /** Komutu gönderen cihaz (uzak bağlantı katmanı doldurur); sırası olmayan cihaz susturulur. */
+  device: z.enum(['phone', 'watch']).optional(),
 });
 export type HeySovraSendMessageInput = z.infer<typeof heySovraSendMessageInputSchema>;
 
@@ -287,6 +289,8 @@ export const heySovraProcessVoiceClipInputSchema = z.object({
   includeAudio: z.boolean().optional(),
   targetConversationId: z.string().min(1).max(256).optional(),
   attachments: z.array(heySovraAttachmentSchema).max(HEY_SOVRA_MAX_ATTACHMENTS).optional(),
+  /** Sesi gönderen cihaz (uzak bağlantı katmanı doldurur); sırası olmayan cihaz susturulur. */
+  device: z.enum(['phone', 'watch']).optional(),
 });
 export type HeySovraProcessVoiceClipInput = z.infer<typeof heySovraProcessVoiceClipInputSchema>;
 

@@ -917,6 +917,8 @@ type SurfacePolicy = {
   procedureAllowed(path: string): boolean;
   topicAllowed(topic: string): boolean;
   forceInlineAudio?: boolean;
+  /** Bu kanalı kullanan cihaz; Hey Sovra komutlarına eklenir (cihazlar arası hakemlik). */
+  device?: 'phone' | 'watch';
 };
 
 const MAIN_POLICY: SurfacePolicy = {
@@ -938,12 +940,14 @@ const HEY_SOVRA_POLICY: SurfacePolicy = {
   procedureAllowed: (path) => REMOTE_HEY_SOVRA_PROCEDURES.has(path),
   topicAllowed: (topic) => REMOTE_HEY_SOVRA_TOPICS.has(topicRefId(topic)),
   forceInlineAudio: true,
+  device: 'phone',
 };
 
 const HEY_SOVRA_WATCH_POLICY: SurfacePolicy = {
   procedureAllowed: (path) => REMOTE_HEY_SOVRA_WATCH_PROCEDURES.has(path),
   topicAllowed: (topic) => REMOTE_HEY_SOVRA_WATCH_TOPICS.has(topicRefId(topic)),
   forceInlineAudio: true,
+  device: 'watch',
 };
 
 /** `domain.rest` yollarını ilgili alan denetleyicisine yönlendirir (masaüstü gateway'iyle aynı kural). */
@@ -1178,6 +1182,7 @@ function createAllowlistController(
         forwardInput = {
           ...record,
           source: record['source'] === 'wake-mobile' ? 'wake-mobile' : 'mobile',
+          ...(policy.device ? { device: policy.device } : {}),
           ...(path === 'heySovra.sendMessage' && policy.forceInlineAudio
             ? { includeInlineAudio: record['includeInlineAudio'] ?? true }
             : {}),

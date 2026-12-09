@@ -1455,7 +1455,7 @@ describe('remote surface allowlist', () => {
     ).resolves.toBe('called');
     expect(controllers.heySovra!.call).toHaveBeenLastCalledWith(
       'sendMessage',
-      { text: 'merhaba', source: 'wake-mobile', includeInlineAudio: true },
+      { text: 'merhaba', source: 'wake-mobile', device: 'phone', includeInlineAudio: true },
       undefined
     );
 

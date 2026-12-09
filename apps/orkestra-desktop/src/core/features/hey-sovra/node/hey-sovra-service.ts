@@ -127,6 +127,35 @@ export const MOBILE_ARBITRATION_WINDOW_MS = 900;
 export const MAC_DEFAULT_WAKE_SCORE_DB = 12;
 /** Kazanan cihazın "konuşulan cihaz" sayıldığı süre. */
 export const MOBILE_DEVICE_LEASE_MS = 20_000;
+/** Bir cevabın başka cihazdan yankı olarak dönebileceği süre. */
+const ECHO_WINDOW_MS = 30_000;
+/** Bir cihaz sırayı aldıktan sonra bu süre içinde başka cihaz devralamaz (aynı "Hey Sovra"ya çift cevap olmasın). */
+export const WAKE_TAKEOVER_GRACE_MS = 8_000;
+
+function echoWords(text: string): string[] {
+  return text
+    .toLocaleLowerCase('tr-TR')
+    .replace(/[^\p{L}\p{N}\s]+/gu, ' ')
+    .split(/\s+/)
+    .filter((w) => w.length >= 2);
+}
+
+/** İki kelime dizisinin aynı sırada geçen en uzun ortak parçasının uzunluğu. */
+function longestCommonWordRun(a: readonly string[], b: readonly string[]): number {
+  let best = 0;
+  const prev = new Array<number>(b.length + 1).fill(0);
+  for (let i = 1; i <= a.length; i += 1) {
+    let diagonal = 0;
+    for (let j = 1; j <= b.length; j += 1) {
+      const above = prev[j] ?? 0;
+      const value = a[i - 1] === b[j - 1] ? diagonal + 1 : 0;
+      diagonal = above;
+      prev[j] = value;
+      if (value > best) best = value;
+    }
+  }
+  return best;
+}
 type WakeDevice = 'mac' | 'phone' | 'watch';
 /** Öteki cihazın devralması için gereken ek netlik (dB). */
 export const MOBILE_DEVICE_TAKEOVER_DB = 6;
@@ -2177,7 +2206,14 @@ export class HeySovraService {
   private wakeArbitration: {
     readonly candidates: Array<{ device: WakeDevice; score: number; resolve: (granted: boolean) => void }>;
   } | null = null;
-  private wakeDeviceLease: { device: WakeDevice; score: number; until: number } | null = null;
+  private wakeDeviceLease: { device: WakeDevice; score: number; until: number; grantedAt: number } | null = null;
+
+  /** Sırası olmayan cihazdan (telefon/saat) gelen sesli komut mu? */
+  private isForeignDeviceDuringLease(device: 'phone' | 'watch' | undefined): boolean {
+    if (!device) return false;
+    const lease = this.wakeDeviceLease;
+    return Boolean(lease && lease.until > Date.now() && lease.device !== device);
+  }
 
   /**
    * Aynı "Hey Sovra"yı birden fazla cihaz (Mac, telefon, saat) duyduğunda yalnız birinin cevap
@@ -2191,8 +2227,12 @@ export class HeySovraService {
     if (!this.wakeArbitration && lease && lease.until > now) {
       if (lease.device === device) {
         lease.until = now + MOBILE_DEVICE_LEASE_MS;
+        lease.grantedAt = now;
         return Promise.resolve(true);
       }
+      // Sırayı alan cihaz henüz cevap veriyor: geç duyan cihaz ne kadar net duysa da devralamaz,
+      // yoksa ikisi birden konuşuyordu.
+      if (now - lease.grantedAt < WAKE_TAKEOVER_GRACE_MS) return Promise.resolve(false);
       if (score < lease.score + MOBILE_DEVICE_TAKEOVER_DB) return Promise.resolve(false);
     }
     return new Promise<boolean>((resolve) => {
@@ -2204,7 +2244,12 @@ export class HeySovraService {
           if (!round || round.candidates.length === 0) return;
           let winner = round.candidates[0]!;
           for (const c of round.candidates) if (c.score > winner.score) winner = c;
-          this.wakeDeviceLease = { device: winner.device, score: winner.score, until: Date.now() + MOBILE_DEVICE_LEASE_MS };
+          this.wakeDeviceLease = {
+            device: winner.device,
+            score: winner.score,
+            until: Date.now() + MOBILE_DEVICE_LEASE_MS,
+            grantedAt: Date.now(),
+          };
           if (round.candidates.length > 1) {
             this.deps.logger?.info('Hey Sovra cihaz hakemliği', {
               winner: winner.device,
@@ -3106,6 +3151,20 @@ export class HeySovraService {
     input: HeySovraProcessVoiceClipInput
   ): Promise<HeySovraProcessVoiceClipOutput> {
     const channel = resolveChannelForSource(input.source);
+    // Sırayı başka cihaz (ör. saat) aldıysa bu cihazın (ör. telefon) sesi hiç işlenmez:
+    // aksi halde iki cihaz birden cevap veriyor ve birbirini duyup konuşuyordu.
+    if (this.isForeignDeviceDuringLease(input.device)) {
+      this.deps.logger?.info('Hey Sovra: sırası olmayan cihazın sesi yok sayıldı', {
+        device: input.device,
+        mode: input.mode,
+      });
+      return {
+        transcript: '',
+        wakeDetected: false,
+        commandText: '',
+        state: this.buildState(channel),
+      };
+    }
     // Ses çözümlenirken yönlendirici ve seslendirme motoru paralel ısınsın.
     this.warmRouter(channel);
     return this.exclusiveForChannel(channel, async () => {
@@ -3856,6 +3915,25 @@ export class HeySovraService {
     };
   }
 
+  /**
+   * Gelen sesli komut, son 30 sn içinde bu kanalda verilmiş bir cevabın yankısı mı?
+   * Ölçüt: aynı sırada en az 4 kelimelik ortak parça ve bu parça komutun en az %40'ı.
+   * Kısa gerçek komutlar ("televizyonun sesini aç") bu ölçüte takılmaz.
+   */
+  private isEchoOfRecentReply(channel: HeySovraChannel, text: string): boolean {
+    const userWords = echoWords(text);
+    if (userWords.length < 4) return false;
+    const cutoff = this.now() - ECHO_WINDOW_MS;
+    const recentReplies = this.getActiveConversation(channel)
+      .messages.filter((m) => m.role === 'assistant' && m.createdAt >= cutoff && m.text.trim())
+      .slice(-3);
+    for (const reply of recentReplies) {
+      const run = longestCommonWordRun(userWords, echoWords(reply.text));
+      if (run >= 4 && run / userWords.length >= 0.4) return true;
+    }
+    return false;
+  }
+
   private async sendMessageUnlocked(
     input: HeySovraSendMessageInput,
     options?: { isVoiceOrigin?: boolean }
@@ -3868,6 +3946,31 @@ export class HeySovraService {
       options?.isVoiceOrigin === true || source === 'wake-mac' || source === 'wake-mobile';
     const channel = resolveChannelForSource(source);
     const ch = this.channels[channel];
+
+    // Yankı koruması: bir cihazın sesli okuduğu cevabı başka bir cihaz (saat/telefon/Mac)
+    // duyup yeni komut sanınca cihazlar "kendi aralarında konuşuyordu". Son cevabın aynısı
+    // komut olarak geri gelirse sessizce yok say (sesli okuma yok, yeni dinleme yok).
+    const foreignDevice = isVoiceOrigin && this.isForeignDeviceDuringLease(input.device);
+    if (foreignDevice || (isVoiceOrigin && this.isEchoOfRecentReply(channel, text))) {
+      this.deps.logger?.info(
+        foreignDevice
+          ? 'Hey Sovra: sırası olmayan cihazın komutu yok sayıldı'
+          : 'Hey Sovra: önceki cevabın yankısı yok sayıldı',
+        { channel, device: input.device }
+      );
+      return {
+        message: {
+          id: randomUUID(),
+          role: 'assistant',
+          text: '',
+          createdAt: this.now(),
+          source,
+          intent: 'chat',
+        },
+        state: this.buildState(channel),
+      };
+    }
+
     this.bumpTtsGeneration(channel);
     this.pruneExpiredConversations(channel);
 

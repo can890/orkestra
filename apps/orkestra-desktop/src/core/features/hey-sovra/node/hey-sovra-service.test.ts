@@ -981,12 +981,49 @@ describe('HeySovraService', () => {
     expect(phoneLater.granted).toBe(false);
     const watchAgain = await f.service.claimWake({ channel: 'mobile', source: 'wake-mobile', device: 'watch', score: 10 });
     expect(watchAgain.granted).toBe(true);
+    // Saat henüz cevap verirken (8 sn) telefon ne kadar net duysa da devralamaz: çift cevap olmaz.
+    const phoneTooEarly = await f.service.claimWake({ channel: 'mobile', source: 'wake-mobile', device: 'phone', score: 40 });
+    expect(phoneTooEarly.granted).toBe(false);
+    // Sırası olmayan telefonun sesi ve komutu işlenmez.
+    const ignoredClip = await f.service.processVoiceClip({
+      pcm16Base64: Buffer.alloc(3200).toString('base64'),
+      mode: 'command',
+      source: 'wake-mobile',
+      device: 'phone',
+    });
+    expect(ignoredClip.commandText).toBe('');
+    const ignoredMsg = await f.service.sendMessage({ text: 'televizyonu aç', source: 'wake-mobile', device: 'phone' });
+    expect(ignoredMsg.message.text).toBe('');
+    // Bekleme geçince belirgin daha net duyan telefon yeni bir "Hey Sovra"da devralabilir.
+    (f.service as unknown as { wakeDeviceLease: { grantedAt: number } }).wakeDeviceLease.grantedAt -= 9_000;
     const phoneTakeover = await f.service.claimWake({ channel: 'mobile', source: 'wake-mobile', device: 'phone', score: 40 });
     expect(phoneTakeover.granted).toBe(true);
 
     // Cihaz bilgisi göndermeyen eski istemciler eskisi gibi izin alır.
     const legacy = await f.service.claimWake({ channel: 'mobile', source: 'wake-mobile' });
     expect(legacy.granted).toBe(true);
+
+    f.unsub();
+    f.service.dispose();
+  });
+
+  it('ignores a spoken reply that another device heard and sent back as a command (echo loop)', async () => {
+    const f = createFixture({ decision: { intent: 'chat', reply: 'Buradayım kanka, seni dinliyorum. Ne yapmak istersin, söylemen yeterli.' } });
+    const first = await f.service.sendMessage({ text: 'bugün bana ne önerirsin', source: 'wake-mobile' });
+    expect(first.message.text).toContain('Buradayım');
+    const routeCalls = f.route.mock.calls.length;
+
+    // Öbür cihaz bu cevabı duyup komut olarak gönderdi: sessizce yok sayılır, yeni cevap yok.
+    const echo = await f.service.sendMessage({
+      text: 'Oradayım kanka. Seni dinliyorum. Ne yapmak istersiniz? Söylemen yeterli.',
+      source: 'wake-mobile',
+    });
+    expect(echo.message.text).toBe('');
+    expect(f.route.mock.calls.length).toBe(routeCalls);
+
+    // Kısa gerçek komut (cevapla birkaç kelime ortak olsa da) normal işlenir.
+    const real = await f.service.sendMessage({ text: 'seni dinliyorum dedin ya hadi YouTube aç', source: 'wake-mobile' });
+    expect(real.message.text).not.toBe('');
 
     f.unsub();
     f.service.dispose();
@@ -1015,7 +1052,8 @@ describe('HeySovraService', () => {
     });
     expect(macLateCommand.granted).toBe(false);
 
-    // Kullanıcı Mac'e yakından seslenirse (belirgin daha net) Mac devralır.
+    // Saatin turu bittikten sonra kullanıcı Mac'e yakından seslenirse (belirgin daha net) Mac devralır.
+    (f.service as unknown as { wakeDeviceLease: { grantedAt: number } }).wakeDeviceLease.grantedAt -= 9_000;
     const macClose = await f.service.handleDaemonWake({
       source: 'daemon',
       phase: 'listening',
