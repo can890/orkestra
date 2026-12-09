@@ -2,6 +2,7 @@ import { Button, Popover } from '@orkestra/ui/react/primitives';
 import {
   ArrowLeftRight,
   Check,
+  ChevronDown,
   Cpu,
   Loader2,
   Pause,
@@ -218,6 +219,7 @@ export function ColabQwenControlBar({ providerId }: { providerId: string | null 
     }
   });
   const [mainAccountPick, setMainAccountPick] = useState<string | null>(null);
+  const [expandedRole, setExpandedRole] = useState<'work' | 'main' | null>(null);
   const [workAccountPick, setWorkAccountPick] = useState<string | null>(null);
   const lastServerVariantRef = useRef<ColabQwenVariantDto | null>(null);
   const userPinnedVariantRef = useRef(false);
@@ -522,7 +524,11 @@ export function ColabQwenControlBar({ providerId }: { providerId: string | null 
     if (pendingAction !== null) return;
     if (scope === 'work') {
       if (workBusy) return;
-      if (workActive && workMachine === machine.id && (workSlot?.account ?? 'ana') === workAccount) {
+      if (
+        workActive &&
+        workMachine === machine.id &&
+        (workSlot?.account ?? 'ana') === workAccount
+      ) {
         return;
       }
       const key = `work:${machine.id}`;
@@ -530,6 +536,7 @@ export function ColabQwenControlBar({ providerId }: { providerId: string | null 
         setConfirmMachine(key);
         return;
       }
+      setExpandedRole(null);
       void handleWorkStart(machine.id, workAccount);
       return;
     }
@@ -542,6 +549,7 @@ export function ColabQwenControlBar({ providerId }: { providerId: string | null 
       setConfirmMachine(key);
       return;
     }
+    setExpandedRole(null);
     void handleComputeStart(machine.id, mainAccount);
   };
   const currentVariant: ColabQwenVariantDto =
@@ -647,6 +655,103 @@ export function ColabQwenControlBar({ providerId }: { providerId: string | null 
 
   const hasVariantDiff = aiRunning && selectedVariant !== currentVariant;
 
+  const accountLabelOf = (id: string | null | undefined) =>
+    accounts.find((a) => a.id === (id ?? 'ana'))?.label ?? (id ? id : 'Ana hesap');
+  const machineNameOf = (id: ColabGpuTierDto | null | undefined) =>
+    (id ? COLAB_MACHINES.find((m) => m.id === id)?.name : null) ?? null;
+  const rateOf = (id: ColabGpuTierDto | null | undefined) => {
+    if (!id) return null;
+    const measured = measuredRates[id];
+    if (measured !== undefined) return `${formatUnits(measured)}/sa`;
+    const option = COLAB_MACHINES.find((m) => m.id === id);
+    return option ? `≈${formatUnits(option.approxRate)}/sa` : null;
+  };
+
+  const renderRoleRow = (role: 'work' | 'main') => {
+    const isWork = role === 'work';
+    const active = isWork ? workActive : vmActive;
+    const working = isWork ? workBusy : busy || stopping;
+    const machineId = isWork ? workMachine : currentMachine;
+    const account = isWork ? workSlot?.account : status?.account;
+    const detail = working
+      ? (isWork ? workSlot?.stageLabel : status?.stageLabel) || 'Hazırlanıyor…'
+      : active
+        ? `${multiAccount ? `${accountLabelOf(account)} · ` : ''}${machineNameOf(machineId) ?? 'Açık'}${
+            !isWork && aiRunning ? ' · AI açık' : ''
+          }`
+        : isWork && workSlot?.error
+          ? workSlot.error
+          : 'Kapalı · seçmek için tıkla';
+    const expanded = expandedRole === role;
+    return (
+      <div className="flex items-center gap-2 px-2.5 py-2">
+        <button
+          type="button"
+          onClick={() => {
+            setExpandedRole(expanded ? null : role);
+            setConfirmMachine(null);
+          }}
+          className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 text-left"
+        >
+          <span
+            className={`size-1.5 shrink-0 rounded-full ${active ? 'bg-foreground/70' : 'bg-foreground/25'}`}
+            aria-hidden="true"
+          />
+          <span className="flex min-w-0 flex-col">
+            <span className="text-[11.5px] font-medium text-foreground">
+              {isWork ? 'Çalışma alanı' : 'Yapay zekâ'}
+            </span>
+            <span className="truncate text-[10.5px] text-foreground-muted">{detail}</span>
+          </span>
+        </button>
+        {working ? (
+          <Loader2
+            className="size-3.5 shrink-0 animate-spin text-foreground-muted"
+            aria-hidden="true"
+          />
+        ) : active ? (
+          <span className="shrink-0 text-[10.5px] text-foreground-muted tabular-nums">
+            {rateOf(machineId)}
+          </span>
+        ) : null}
+        {isWork && active && !working && (
+          <button
+            type="button"
+            disabled={pendingAction !== null}
+            onClick={() => void handleWorkStop()}
+            title="Çalışma makinesini kapat"
+            className="shrink-0 cursor-pointer rounded p-0.5 text-foreground-muted hover:bg-foreground/[0.08] hover:text-foreground disabled:opacity-50"
+          >
+            <Power className="size-3" aria-hidden="true" />
+          </button>
+        )}
+        <ChevronDown
+          className={`size-3.5 shrink-0 text-foreground-muted transition-transform ${expanded ? 'rotate-180' : ''}`}
+          aria-hidden="true"
+        />
+      </div>
+    );
+  };
+
+  const renderRolePicker = (role: 'work' | 'main') => (
+    <div className="flex flex-col gap-1.5 bg-foreground/[0.02] pt-0.5">
+      {multiAccount && (
+        <div className="px-2">
+          {renderAccountPicker(role === 'work' ? workAccount : mainAccount, (id) => {
+            if (role === 'work') setWorkAccountPick(id);
+            else setMainAccountPick(id);
+            setConfirmMachine(null);
+          })}
+        </div>
+      )}
+      {renderMachineList(
+        role,
+        role === 'work' ? COLAB_MACHINES : COLAB_MACHINES.filter((m) => m.aiCapable),
+        role === 'work' ? workMachine : currentMachine
+      )}
+    </div>
+  );
+
   const renderAccountPicker = (value: string, onChange: (id: string) => void) => (
     <div className="flex rounded-md border border-foreground/10 bg-foreground/[0.05] p-0.5 text-[10.5px]">
       {accounts.map((account) => (
@@ -689,7 +794,13 @@ export function ColabQwenControlBar({ providerId }: { providerId: string | null 
       machines.some((m) => m.group === group)
     );
     return (
-      <div className="flex max-h-[200px] flex-col overflow-y-auto rounded-lg border border-foreground/10">
+      <div
+        className={`flex flex-col overflow-y-auto ${
+          effectiveLayout === 'split'
+            ? 'max-h-[150px] border-t border-foreground/10'
+            : 'max-h-[200px] rounded-lg border border-foreground/10'
+        }`}
+      >
         {groups.map((group) => (
           <div key={group} className="flex flex-col">
             <div className="bg-foreground/[0.03] px-2.5 py-1 text-[10px] tracking-wide text-foreground-muted uppercase">
@@ -743,7 +854,9 @@ export function ColabQwenControlBar({ providerId }: { providerId: string | null 
                       </span>
                       <span className="truncate text-[10px] text-foreground-muted">
                         {isConfirming
-                          ? `${currentOption?.name ?? 'Açık makine'} kapanıp bu açılacak · onay için tekrar tıkla`
+                          ? sameAccount
+                            ? `${currentOption?.name ?? 'Açık makine'} kapanacak, bu açılacak · onaylamak için tekrar tıkla`
+                            : `${accountLabelOf(openAccount)} · ${currentOption?.name ?? 'açık makine'} kapanacak, ${accountLabelOf(scopeAccount)} · ${machine.name} açılacak · onay için tekrar tıkla`
                           : machine.spec}
                       </span>
                     </span>
@@ -897,56 +1010,27 @@ export function ColabQwenControlBar({ providerId }: { providerId: string | null 
           ))}
         </div>
 
-        {/* Ayrı düzende çalışma alanı makinesi */}
-        {effectiveLayout === 'split' && (
-          <div className="flex flex-col gap-1.5">
-            <div className="flex items-center justify-between text-[11px] font-medium text-foreground">
-              <span>Çalışma alanı</span>
-              {workActive && workSlot && (
-                <button
-                  type="button"
-                  disabled={pendingAction !== null || workBusy}
-                  onClick={() => void handleWorkStop()}
-                  className="cursor-pointer text-[10.5px] text-foreground-muted hover:text-foreground disabled:opacity-50"
-                >
-                  Kapat
-                </button>
-              )}
+        {/* Ayrı düzen: iki kısa satır; tıklanan satırın seçimi açılır */}
+        {effectiveLayout === 'split' ? (
+          <div className="flex flex-col overflow-hidden rounded-lg border border-foreground/10">
+            {renderRoleRow('work')}
+            {expandedRole === 'work' && renderRolePicker('work')}
+            <div className="border-t border-foreground/10" />
+            {renderRoleRow('main')}
+            {expandedRole === 'main' && renderRolePicker('main')}
+          </div>
+        ) : (
+          !busy &&
+          !stopping && (
+            <div className="flex flex-col gap-1.5">
+              {multiAccount &&
+                renderAccountPicker(mainAccount, (id) => {
+                  setMainAccountPick(id);
+                  setConfirmMachine(null);
+                })}
+              {renderMachineList('main', COLAB_MACHINES, currentMachine)}
             </div>
-            {(workBusy || workSlot?.error) && (
-              <div className="flex items-center gap-1.5 text-[10.5px] text-foreground-muted">
-                {workBusy && <Loader2 className="size-3 animate-spin" aria-hidden="true" />}
-                <span className="truncate">{workBusy ? workSlot?.stageLabel : workSlot?.error}</span>
-              </div>
-            )}
-            {multiAccount &&
-              renderAccountPicker(workAccount, (id) => {
-                setWorkAccountPick(id);
-                setConfirmMachine(null);
-              })}
-            {renderMachineList('work', COLAB_MACHINES, workMachine)}
-          </div>
-        )}
-
-        {/* Ana makine (tek düzende her şey, ayrı düzende yapay zekâ) */}
-        {!busy && !stopping && (
-          <div className="flex flex-col gap-1.5">
-            {effectiveLayout === 'split' && (
-              <div className="text-[11px] font-medium text-foreground">Yapay zekâ makinesi</div>
-            )}
-            {multiAccount &&
-              renderAccountPicker(mainAccount, (id) => {
-                setMainAccountPick(id);
-                setConfirmMachine(null);
-              })}
-            {renderMachineList(
-              'main',
-              effectiveLayout === 'split'
-                ? COLAB_MACHINES.filter((m) => m.aiCapable)
-                : COLAB_MACHINES,
-              currentMachine
-            )}
-          </div>
+          )
         )}
 
         {/* MEŞGUL / GEÇİŞ DURUMU */}
