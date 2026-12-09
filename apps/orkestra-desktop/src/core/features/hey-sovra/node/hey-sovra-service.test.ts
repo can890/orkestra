@@ -1594,7 +1594,8 @@ describe('HeySovraService', () => {
     });
     expect(startDispatchedConversation).toHaveBeenCalledTimes(1);
     expect(startDispatchedConversation).toHaveBeenCalledWith(
-      dispatched.message.dispatchedTask!.conversationId
+      dispatched.message.dispatchedTask!.conversationId,
+      dispatched.message.dispatchedTask!.taskId
     );
 
     // Sağlayıcı değiştirilince eski sağlayıcıya ait model otomatik sıfırlanır.
@@ -1629,6 +1630,10 @@ describe('HeySovraService', () => {
     });
     expect(res.message.intent).toBe('dispatch_project_task');
     expect(starter).toHaveBeenCalledTimes(1);
+    expect(starter).toHaveBeenCalledWith(
+      res.message.dispatchedTask?.conversationId,
+      res.message.dispatchedTask?.taskId
+    );
 
     await new Promise((r) => setTimeout(r, 15));
     expect(f.store.savedTrackedTasks[0]?.status).toBe('error');
@@ -2723,6 +2728,10 @@ describe('HeySovraService', () => {
     expect(out.message.dispatchedTask?.projectName).toBe('Fatura Takip');
     expect(out.message.dispatchedTask?.actionKind).toBe('created_project');
     expect(starter).toHaveBeenCalledTimes(1);
+    expect(starter).toHaveBeenCalledWith(
+      out.message.dispatchedTask?.conversationId,
+      out.message.dispatchedTask?.taskId
+    );
 
     f.unsub();
     f.service.dispose();

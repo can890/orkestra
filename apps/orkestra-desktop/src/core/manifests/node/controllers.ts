@@ -653,6 +653,7 @@ export const desktopNodeControllers = {
       search,
       sessionLaunchContexts,
       ssh,
+      taskService,
       taskSessions,
       telemetry,
       textGeneration,
@@ -695,6 +696,16 @@ export const desktopNodeControllers = {
         },
         generateTaskTitle: (prompt) => textGeneration.generateTaskTitle(prompt),
         sessionLaunchContexts,
+        provisionTaskWorkspace: async (taskId) => {
+          const provisioned = await taskService.provisionWorkspace(taskId);
+          if (!provisioned.success) {
+            const detail =
+              'message' in provisioned.error && typeof provisioned.error.message === 'string'
+                ? `${provisioned.error.type}: ${provisioned.error.message}`
+                : provisioned.error.type;
+            throw new Error(`Could not provision task workspace: ${detail}`);
+          }
+        },
         runtimes,
         taskSessions,
         telemetry,

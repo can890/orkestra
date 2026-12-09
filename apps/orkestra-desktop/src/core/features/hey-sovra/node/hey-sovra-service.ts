@@ -550,7 +550,10 @@ export type HeySovraServiceDeps = {
   readonly tekBeyinSync?: TekBeyinSyncPort;
   readonly hostName?: string;
   readonly listDispatchAgents?: () => readonly HeySovraDispatchAgentOption[];
-  readonly startDispatchedConversation?: (conversationId: string) => Promise<void>;
+  readonly startDispatchedConversation?: (
+    conversationId: string,
+    taskId?: string
+  ) => Promise<void>;
   readonly steerConversation?: (input: {
     conversationId: string;
     promptText: string;
@@ -885,7 +888,9 @@ export class HeySovraService {
   };
   private lastSyncedHotwordsKey = '';
   private pruneTimer: ReturnType<typeof setInterval> | null = null;
-  private dispatchedConversationStarter: ((conversationId: string) => Promise<void>) | null = null;
+  private dispatchedConversationStarter:
+    | ((conversationId: string, taskId?: string) => Promise<void>)
+    | null = null;
   private conversationSteerer:
     | ((input: {
         conversationId: string;
@@ -948,7 +953,9 @@ export class HeySovraService {
    * Görev oluşturulduktan sonra sohbeti açmaya gerek kalmadan arka planda
    * ACP oturumunu başlatacak bağlayıcıyı kaydeder.
    */
-  setDispatchedConversationStarter(starter: (conversationId: string) => Promise<void>): void {
+  setDispatchedConversationStarter(
+    starter: (conversationId: string, taskId?: string) => Promise<void>
+  ): void {
     this.dispatchedConversationStarter = starter;
   }
 
@@ -4176,7 +4183,10 @@ export class HeySovraService {
                   announcedTurnKey: null,
                 });
                 await this.persistTrackedTasks().catch(() => {});
-                this.kickoffAutonomousConversation(dispatched.task.conversationId);
+                this.kickoffAutonomousConversation(
+                  dispatched.task.conversationId,
+                  dispatched.task.taskId
+                );
               } else {
                 replyText = `${targetProject.name} projesini oluşturdum ancak ilk görevi açarken sorun yaşadım: ${dispatched.error}`;
               }
@@ -4276,7 +4286,10 @@ export class HeySovraService {
               announcedTurnKey: null,
             });
             await this.persistTrackedTasks().catch(() => {});
-            this.kickoffAutonomousConversation(dispatched.task.conversationId);
+            this.kickoffAutonomousConversation(
+              dispatched.task.conversationId,
+              dispatched.task.taskId
+            );
           } else {
             finalIntent = 'clarify';
             replyText = `${targetProject.name} projesinde görevi açarken sorun yaşadım: ${dispatched.error}`;
@@ -4418,11 +4431,11 @@ export class HeySovraService {
     }
   }
 
-  private kickoffAutonomousConversation(conversationId: string): void {
+  private kickoffAutonomousConversation(conversationId: string, taskId?: string): void {
     const starter = this.dispatchedConversationStarter ?? this.deps.startDispatchedConversation;
     if (!starter || this.disposed) return;
 
-    void starter(conversationId).catch(async (error) => {
+    void starter(conversationId, taskId).catch(async (error) => {
       if (this.disposed) return;
       const errMsg = error instanceof Error ? error.message : String(error);
       this.deps.logger?.warn('Hey Sovra otonom sohbet başlatılamadı', {
