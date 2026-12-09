@@ -1,9 +1,28 @@
-import { execFile, spawn } from 'node:child_process';
-import { createReadStream } from 'node:fs';
+import { execFile, spawn, type ChildProcess } from 'node:child_process';
+import {
+  closeSync,
+  createReadStream,
+  existsSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  rmSync,
+} from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 
-export type ColabGpuTier = 'G4' | 'H100' | 'A100' | 'L4' | 'T4' | 'CPU';
+export type ColabGpuTier =
+  | 'G4'
+  | 'H100'
+  | 'A100'
+  | 'A100_HM'
+  | 'L4'
+  | 'T4'
+  | 'T4_HM'
+  | 'CPU'
+  | 'CPU_HM'
+  | 'V5E1'
+  | 'V6E1';
 
 export interface ColabHardwareInfo {
   gpuName: string | null;
@@ -66,13 +85,16 @@ export function buildColabSshArgs(
   colabBin: string,
   session: string,
   extraArgs: string[] = [],
-  options?: { force?: boolean }
+  options?: { force?: boolean; cmdMode?: boolean }
 ): string[] {
   const validSession = assertValidColabSessionName(session);
   const forceFlag = options?.force === true ? ' --force' : '';
+  // Komut modu, `colab ssh -s X -- CMD` ile aynı köprüdür: oturum yoksa YENİ MAKİNE AÇMAZ
+  // (düz --proxy-mode -s X eksik oturumu kendiliğinden oluşturup kredi harcar).
+  const modeFlag = options?.cmdMode === true ? ' --colab-internal-mode cmd' : '';
   return [
     '-o',
-    `ProxyCommand=${shellQuote(colabBin)} ssh --proxy-mode${forceFlag} -s ${shellQuote(validSession)}`,
+    `ProxyCommand=${shellQuote(colabBin)} ssh --proxy-mode${forceFlag} -s ${shellQuote(validSession)}${modeFlag}`,
     '-o',
     'StrictHostKeyChecking=no',
     '-o',
@@ -81,6 +103,292 @@ export function buildColabSshArgs(
     'ServerAliveInterval=30',
     ...extraArgs,
   ];
+}
+
+// Colab bir çalışma zamanına aynı anda yalnızca TEK SSH bağlantısına izin verir: ikinci
+// `colab ssh` ya öncekini koparır ya da HTTP 429 ile reddedilir. Bu yüzden tüm komutlar,
+// dosya aktarımları ve yapay zekâ tüneli tek bir OpenSSH ana bağlantısı (ControlMaster)
+// içinde kanal olarak taşınır. Soket yolu sabit olduğu için diğer Sovra süreçleri de aynı
+// ana bağlantıyı paylaşır.
+const COLAB_MUX_REMOTE_PREFIX = 'cd /content 2>/dev/null || true;';
+const COLAB_MUX_READY_TIMEOUT_MS = 45_000;
+
+interface ColabSshMasterHandle {
+  proc: ChildProcess;
+  controlPath: string;
+}
+
+const ownedMasters = new Map<string, ColabSshMasterHandle>();
+const inFlightMasterStarts = new Map<string, Promise<boolean>>();
+const masterExitListeners = new Set<(session: string) => void>();
+
+export function isColabSshMultiplexSupported(
+  platform: NodeJS.Platform = process.platform
+): boolean {
+  return platform !== 'win32' && process.env.SOVRA_COLAB_SSH_MUX !== '0';
+}
+
+export function resolveColabSshControlPath(
+  session: string,
+  env: Record<string, string | undefined> = process.env
+): string {
+  const validSession = assertValidColabSessionName(session);
+  const home = env.HOME || homedir();
+  return join(home, '.local', 'share', 'sovra-colab-qwen4', `mux-${validSession}.sock`);
+}
+
+export function buildColabMuxSshArgs(
+  colabBin: string,
+  session: string,
+  extraArgs: string[] = [],
+  env: Record<string, string | undefined> = process.env
+): string[] {
+  // Ana bağlantı yoksa istemci doğrudan bağlanır; komut modu eksik oturumu açmasın diye şart.
+  return buildColabSshArgs(
+    colabBin,
+    session,
+    [
+      '-o',
+      `ControlPath=${resolveColabSshControlPath(session, env)}`,
+      '-o',
+      'ControlMaster=no',
+      '-o',
+      'LogLevel=ERROR',
+      ...extraArgs,
+    ],
+    { cmdMode: true }
+  );
+}
+
+/** Uzak komutu Colab'ın varsayılan çalışma klasöründe (/content) başlatır. */
+export function wrapColabMuxRemoteCommand(command: string): string {
+  return `${COLAB_MUX_REMOTE_PREFIX} ${command}`;
+}
+
+export function subscribeColabSshMasterExit(listener: (session: string) => void): () => void {
+  masterExitListeners.add(listener);
+  return () => masterExitListeners.delete(listener);
+}
+
+async function isColabSshMasterAlive(colabBin: string, session: string): Promise<boolean> {
+  const res = await execFileAsync(
+    'ssh',
+    [...buildColabMuxSshArgs(colabBin, session, ['-O', 'check']), 'root@colab'],
+    { timeoutMs: 5_000 }
+  ).catch(() => ({ code: 1, stdout: '', stderr: '' }));
+  return res.code === 0;
+}
+
+function readMasterLog(logPath: string): string {
+  try {
+    return readFileSync(logPath, 'utf8').trim().slice(-2000);
+  } catch {
+    return '';
+  }
+}
+
+async function startColabSshMasterAttempt(
+  colabBin: string,
+  session: string
+): Promise<{ ok: boolean; stderr: string }> {
+  const controlPath = resolveColabSshControlPath(session);
+  mkdirSync(dirname(controlPath), { recursive: true });
+  // Yaşamayan ana bağlantıdan kalan soket yeni ana bağlantıyı mux'sız başlatır; temizle.
+  rmSync(controlPath, { force: true });
+  const logPath = `${controlPath}.log`;
+  const logFd = openSync(logPath, 'w');
+
+  let proc: ChildProcess;
+  try {
+    proc = spawn(
+      'ssh',
+      [
+        ...buildColabSshArgs(
+          colabBin,
+          session,
+          [
+            '-M',
+            '-N',
+            '-o',
+            `ControlPath=${controlPath}`,
+            '-o',
+            'ControlPersist=no',
+            '-o',
+            'ServerAliveCountMax=4',
+            '-o',
+            'LogLevel=ERROR',
+          ],
+          { cmdMode: true }
+        ),
+        'root@colab',
+      ],
+      {
+        // Kalıcı süreç: stdout/stderr boruya bağlanırsa uygulama kapanınca SIGPIPE alabilir.
+        stdio: ['ignore', 'ignore', logFd],
+        env: buildColabProcessEnv(),
+        detached: true,
+      }
+    );
+  } finally {
+    closeSync(logFd);
+  }
+  proc.unref();
+
+  let exited = false;
+  proc.on('exit', () => {
+    exited = true;
+    if (ownedMasters.get(session)?.proc === proc) {
+      ownedMasters.delete(session);
+      for (const listener of masterExitListeners) {
+        try {
+          listener(session);
+        } catch {
+          // Dinleyici hatası ana bağlantı yönetimini bozmamalı.
+        }
+      }
+    }
+  });
+  proc.on('error', () => {
+    exited = true;
+  });
+
+  const deadline = Date.now() + COLAB_MUX_READY_TIMEOUT_MS;
+  while (!exited && Date.now() < deadline) {
+    if (existsSync(controlPath) && (await isColabSshMasterAlive(colabBin, session))) {
+      ownedMasters.set(session, { proc, controlPath });
+      return { ok: true, stderr: '' };
+    }
+    await new Promise((resolve) => setTimeout(resolve, 400));
+  }
+  if (!exited) {
+    try {
+      proc.kill('SIGTERM');
+    } catch {
+      // Süreç kapanmış olabilir.
+    }
+  }
+  return { ok: false, stderr: readMasterLog(logPath) || 'Colab SSH ana bağlantısı kurulamadı.' };
+}
+
+/**
+ * Oturum için paylaşılan SSH ana bağlantısını hazırlar. Başka bir Sovra süreci kurmuşsa onu
+ * kullanır; geçici bir bağlantı hatasında bir kez yeniden dener.
+ */
+export async function ensureColabSshMaster(colabBin: string, session: string): Promise<boolean> {
+  if (!isColabSshMultiplexSupported()) return false;
+  const validSession = assertValidColabSessionName(session);
+  const pending = inFlightMasterStarts.get(validSession);
+  if (pending) return await pending;
+
+  const start = (async () => {
+    if (await isColabSshMasterAlive(colabBin, validSession)) return true;
+    const first = await startColabSshMasterAttempt(colabBin, validSession);
+    if (first.ok) return true;
+    if (!isRetryableColabSshTransportError({ code: 1, stdout: '', stderr: first.stderr })) {
+      return false;
+    }
+    // Aynı anda başka bir Sovra süreci kurmuş olabilir; yeniden kurmadan önce tekrar bak.
+    if (await isColabSshMasterAlive(colabBin, validSession)) return true;
+    const second = await startColabSshMasterAttempt(colabBin, validSession);
+    return second.ok;
+  })().finally(() => {
+    inFlightMasterStarts.delete(validSession);
+  });
+  inFlightMasterStarts.set(validSession, start);
+  return await start;
+}
+
+/** Ana bağlantıyı (ve içindeki tüm kanalları/tünelleri) kapatır; VM kapatılırken kullanılır. */
+export async function closeColabSshMaster(colabBin: string, session: string): Promise<void> {
+  const validSession = assertValidColabSessionName(session);
+  await execFileAsync(
+    'ssh',
+    [...buildColabMuxSshArgs(colabBin, validSession, ['-O', 'exit']), 'root@colab'],
+    { timeoutMs: 5_000 }
+  ).catch(() => undefined);
+  const owned = ownedMasters.get(validSession);
+  if (owned) {
+    ownedMasters.delete(validSession);
+    try {
+      owned.proc.kill('SIGTERM');
+    } catch {
+      // Süreç kapanmış olabilir.
+    }
+  }
+}
+
+/** Ana bağlantı hazırsa onun üzerinden, değilse doğrudan bağlanan ssh argümanlarını döndürür. */
+export async function resolveColabSshTransport(
+  colabBin: string,
+  session: string,
+  remoteCommand: string,
+  extraArgs: string[] = []
+): Promise<{ args: string[]; multiplexed: boolean }> {
+  const multiplexed = await ensureColabSshMaster(colabBin, session).catch(() => false);
+  if (multiplexed) {
+    return {
+      args: [
+        ...buildColabMuxSshArgs(colabBin, session, extraArgs),
+        'root@colab',
+        wrapColabMuxRemoteCommand(remoteCommand),
+      ],
+      multiplexed: true,
+    };
+  }
+  return {
+    args: [
+      ...buildColabSshArgs(colabBin, session, extraArgs, { cmdMode: true }),
+      'root@colab',
+      wrapColabMuxRemoteCommand(remoteCommand),
+    ],
+    multiplexed: false,
+  };
+}
+
+/** Ana bağlantı içinde yerel porttan Colab'a yönlendirme açar (yapay zekâ tüneli). */
+export async function addColabSshForward(
+  colabBin: string,
+  session: string,
+  forwardSpec: string
+): Promise<{ ok: boolean; stderr: string }> {
+  // Önceki oturumdan kalmış aynı yönlendirme varsa "address already in use" vermesin.
+  await execFileAsync(
+    'ssh',
+    [...buildColabMuxSshArgs(colabBin, session, ['-O', 'cancel', '-L', forwardSpec]), 'root@colab'],
+    { timeoutMs: 5_000 }
+  ).catch(() => undefined);
+  const res = await execFileAsync(
+    'ssh',
+    [
+      ...buildColabMuxSshArgs(colabBin, session, [
+        '-o',
+        'ExitOnForwardFailure=yes',
+        '-O',
+        'forward',
+        '-L',
+        forwardSpec,
+      ]),
+      'root@colab',
+    ],
+    { timeoutMs: 10_000 }
+  ).catch((err: unknown) => ({
+    code: 1,
+    stdout: '',
+    stderr: err instanceof Error ? err.message : String(err),
+  }));
+  return { ok: res.code === 0, stderr: res.stderr };
+}
+
+export async function cancelColabSshForward(
+  colabBin: string,
+  session: string,
+  forwardSpec: string
+): Promise<void> {
+  await execFileAsync(
+    'ssh',
+    [...buildColabMuxSshArgs(colabBin, session, ['-O', 'cancel', '-L', forwardSpec]), 'root@colab'],
+    { timeoutMs: 5_000 }
+  ).catch(() => undefined);
 }
 
 const NON_RETRYABLE_COLAB_SSH_ERROR_RE =
@@ -113,6 +421,10 @@ export async function runColabSshCommand(
     input?: string;
     allowForceFallback?: boolean;
     runCommand?: typeof execFileAsync;
+    /** Varsayılan: gerçek çalıştırmada açık, enjekte edilmiş runCommand ile (testler) kapalı. */
+    useMultiplex?: boolean;
+    ensureMaster?: (colabBin: string, session: string) => Promise<boolean>;
+    isMasterAlive?: (colabBin: string, session: string) => Promise<boolean>;
   } = {}
 ): Promise<{ stdout: string; stderr: string; code: number }> {
   const validSession = assertValidColabSessionName(session);
@@ -121,6 +433,29 @@ export async function runColabSshCommand(
     ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
     ...(options.input !== undefined ? { input: options.input } : {}),
   };
+
+  if (options.useMultiplex ?? options.runCommand === undefined) {
+    const ensureMaster = options.ensureMaster ?? ensureColabSshMaster;
+    const isMasterAlive = options.isMasterAlive ?? isColabSshMasterAlive;
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const ready = await ensureMaster(colabBin, validSession).catch(() => false);
+      if (!ready) break;
+      const res = await runCommand(
+        'ssh',
+        [
+          ...buildColabMuxSshArgs(colabBin, validSession),
+          'root@colab',
+          COLAB_MUX_REMOTE_PREFIX,
+          // colab ssh ile aynı: tek argüman kabuk satırı, birden çoksa birebir argv.
+          remoteArgs.length === 1 ? (remoteArgs[0] ?? '') : remoteArgs.map(shellQuote).join(' '),
+        ],
+        execOptions
+      );
+      // 255 ssh/mux hatasıdır; ana bağlantı düştüyse bir kez yeniden kurup tekrar dene.
+      if (res.code !== 255 || attempt === 1) return res;
+      if (await isMasterAlive(colabBin, validSession)) return res;
+    }
+  }
 
   const initialRes = await runCommand(
     colabBin,
@@ -202,27 +537,49 @@ export function execFileAsync(
   });
 }
 
-export function streamLocalFileOverSsh(
+export async function streamLocalFileOverSsh(
   colabBin: string,
   session: string,
   localFilePath: string,
   remoteCommand: string,
   timeoutMs = 180_000
 ): Promise<{ stdout: string; stderr: string; code: number; bytesTransferred: number }> {
-  return new Promise((resolve, reject) => {
+  const first = await streamLocalFileOverSshOnce(
+    colabBin,
+    session,
+    localFilePath,
+    remoteCommand,
+    timeoutMs
+  );
+  // Aktarım başka bir bağlantıyla çakıştıysa (429 / kopma) ana bağlantıyı tazeleyip bir kez dene.
+  if (first.code === 0 || !isRetryableColabSshTransportError(first)) return first;
+  return await streamLocalFileOverSshOnce(
+    colabBin,
+    session,
+    localFilePath,
+    remoteCommand,
+    timeoutMs
+  );
+}
+
+async function streamLocalFileOverSshOnce(
+  colabBin: string,
+  session: string,
+  localFilePath: string,
+  remoteCommand: string,
+  timeoutMs: number
+): Promise<{ stdout: string; stderr: string; code: number; bytesTransferred: number }> {
+  const transport = await resolveColabSshTransport(colabBin, session, remoteCommand);
+  return await new Promise((resolve, reject) => {
     let stdout = '';
     let stderr = '';
     let settled = false;
     let bytesTransferred = 0;
 
-    const child = spawn(
-      'ssh',
-      [...buildColabSshArgs(colabBin, session), 'root@colab', remoteCommand],
-      {
-        stdio: ['pipe', 'pipe', 'pipe'],
-        env: buildColabProcessEnv(),
-      }
-    );
+    const child = spawn('ssh', transport.args, {
+      stdio: ['pipe', 'pipe', 'pipe'],
+      env: buildColabProcessEnv(),
+    });
 
     const timer = setTimeout(() => {
       if (settled) return;

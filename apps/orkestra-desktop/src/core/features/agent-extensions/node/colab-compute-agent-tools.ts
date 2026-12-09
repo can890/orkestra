@@ -43,14 +43,20 @@ export const COLAB_MCP_SERVER_NAME = 'orkestra-colab';
 export const COLAB_TOOLS_SERVER_ID = 'colab-compute';
 
 const VALID_VARIANTS: ReadonlySet<ColabQwenVariant> = new Set(['original', 'uncensored']);
-const VALID_GPU_TIERS: ReadonlySet<ColabGpuTier> = new Set([
+const ALL_GPU_TIERS: readonly ColabGpuTier[] = [
   'G4',
   'H100',
   'A100',
+  'A100_HM',
   'L4',
   'T4',
+  'T4_HM',
   'CPU',
-]);
+  'CPU_HM',
+  'V5E1',
+  'V6E1',
+];
+const VALID_GPU_TIERS: ReadonlySet<ColabGpuTier> = new Set(ALL_GPU_TIERS);
 
 const COLAB_COMPUTE_INSTRUCTIONS = [
   'Google Colab remote GPU/CPU compute offload and lifecycle tools (`orkestra-colab`).',
@@ -291,8 +297,9 @@ const COLAB_COMPUTE_TOOLS = [
         },
         gpu: {
           type: 'string',
-          enum: ['G4', 'H100', 'A100', 'L4', 'T4', 'CPU'],
-          description: 'Optional Colab accelerator tier when starting the VM.',
+          enum: [...ALL_GPU_TIERS],
+          description:
+            'Optional Colab machine when starting the VM: CPU / CPU_HM (high RAM), T4 / T4_HM, L4, A100 / A100_HM, H100, G4 (RTX PRO 6000, 96 GB), V5E1 / V6E1 (TPU). Choosing a different machine while one is open shuts the open one down and opens the chosen one. Qwen 4 AI only runs on G4, H100 and A100.',
         },
         auto_offload: {
           type: 'boolean',
@@ -665,14 +672,24 @@ export class ColabComputeAgentTools implements ConversationMcpServerProvider {
     }
     if (args.compute_idle_minutes !== undefined) {
       const minutes = args.compute_idle_minutes;
-      if (typeof minutes !== 'number' || !Number.isInteger(minutes) || minutes < 5 || minutes > 240) {
+      if (
+        typeof minutes !== 'number' ||
+        !Number.isInteger(minutes) ||
+        minutes < 5 ||
+        minutes > 240
+      ) {
         return failure('Parameter "compute_idle_minutes" must be an integer between 5 and 240.');
       }
       patch.computeIdleTimeoutMinutes = minutes;
     }
     if (args.ai_idle_minutes !== undefined) {
       const minutes = args.ai_idle_minutes;
-      if (typeof minutes !== 'number' || !Number.isInteger(minutes) || minutes < 5 || minutes > 120) {
+      if (
+        typeof minutes !== 'number' ||
+        !Number.isInteger(minutes) ||
+        minutes < 5 ||
+        minutes > 120
+      ) {
         return failure('Parameter "ai_idle_minutes" must be an integer between 5 and 120.');
       }
       patch.aiIdleTimeoutMinutes = minutes;
@@ -717,7 +734,7 @@ function readOptionalGpu(value: unknown): { value?: ColabGpuTier; error?: string
   if (typeof value === 'string' && VALID_GPU_TIERS.has(value as ColabGpuTier)) {
     return { value: value as ColabGpuTier };
   }
-  return { error: 'Parameter "gpu" must be one of G4, H100, A100, L4, T4, or CPU.' };
+  return { error: `Parameter "gpu" must be one of ${ALL_GPU_TIERS.join(', ')}.` };
 }
 
 function readOptionalPositiveNumber(
@@ -742,9 +759,7 @@ function readOptionalPositiveInt(
   return { value };
 }
 
-function readOptionalEnv(
-  value: unknown
-): { value?: Record<string, string>; error?: string } {
+function readOptionalEnv(value: unknown): { value?: Record<string, string>; error?: string } {
   if (value === undefined) return {};
   if (typeof value !== 'object' || value === null || Array.isArray(value)) {
     return { error: 'Parameter "env" must be an object of string key-value pairs.' };

@@ -15,7 +15,6 @@ import {
 import {
   assertValidColabSessionName,
   buildColabProcessEnv,
-  buildColabSshArgs,
   buildVmGuardianScript,
   COLAB_COMPUTE_DIR,
   COLAB_COMPUTE_JOBS_DIR,
@@ -24,6 +23,7 @@ import {
   inspectRemoteComputeActivityViaSsh,
   parseColabHardwareOutput,
   parseRemoteComputeActivityOutput,
+  resolveColabSshTransport,
   runColabSshCommand,
   shellQuote,
   streamLocalFileOverSsh,
@@ -589,14 +589,16 @@ count_remaining
   };
 }
 
-function streamDirectoryUploadOverSsh(
+async function streamDirectoryUploadOverSsh(
   colabBin: string,
   session: string,
   localDir: string,
   remoteDir: string,
   timeoutMs: number
 ): Promise<{ bytesTransferred: number; code: number; stderr: string }> {
-  return new Promise((resolve, reject) => {
+  const remoteCmd = `mkdir -p ${shellQuote(remoteDir)} ${COLAB_COMPUTE_DIR} && tar -xzf - -C ${shellQuote(remoteDir)} && date +%s > ${COLAB_COMPUTE_DIR}/last_activity`;
+  const transport = await resolveColabSshTransport(colabBin, session, remoteCmd);
+  return await new Promise((resolve, reject) => {
     let settled = false;
     let stderr = '';
     let bytesTransferred = 0;
@@ -605,15 +607,10 @@ function streamDirectoryUploadOverSsh(
       stdio: ['ignore', 'pipe', 'pipe'],
       env: buildColabProcessEnv(),
     });
-    const remoteCmd = `mkdir -p ${shellQuote(remoteDir)} ${COLAB_COMPUTE_DIR} && tar -xzf - -C ${shellQuote(remoteDir)} && date +%s > ${COLAB_COMPUTE_DIR}/last_activity`;
-    const sshProc = spawn(
-      'ssh',
-      [...buildColabSshArgs(colabBin, session), 'root@colab', remoteCmd],
-      {
-        stdio: ['pipe', 'pipe', 'pipe'],
-        env: buildColabProcessEnv(),
-      }
-    );
+    const sshProc = spawn('ssh', transport.args, {
+      stdio: ['pipe', 'pipe', 'pipe'],
+      env: buildColabProcessEnv(),
+    });
 
     const finish = (code: number) => {
       if (settled) return;
@@ -739,29 +736,26 @@ export async function uploadToColab(options: ColabUploadOptions): Promise<ColabT
   }
 }
 
-function streamFileDownloadFromSsh(
+async function streamFileDownloadFromSsh(
   colabBin: string,
   session: string,
   remotePath: string,
   localPath: string,
   timeoutMs: number
 ): Promise<{ bytesTransferred: number; code: number; stderr: string }> {
-  return new Promise((resolve, reject) => {
+  const remoteCmd = `mkdir -p ${COLAB_COMPUTE_DIR} && date +%s > ${COLAB_COMPUTE_DIR}/last_activity && cat ${shellQuote(remotePath)}`;
+  const transport = await resolveColabSshTransport(colabBin, session, remoteCmd);
+  return await new Promise((resolve, reject) => {
     let settled = false;
     let stderr = '';
     let bytesTransferred = 0;
 
     mkdirSync(dirname(localPath), { recursive: true });
     const outStream = createWriteStream(localPath);
-    const remoteCmd = `mkdir -p ${COLAB_COMPUTE_DIR} && date +%s > ${COLAB_COMPUTE_DIR}/last_activity && cat ${shellQuote(remotePath)}`;
-    const sshProc = spawn(
-      'ssh',
-      [...buildColabSshArgs(colabBin, session), 'root@colab', remoteCmd],
-      {
-        stdio: ['ignore', 'pipe', 'pipe'],
-        env: buildColabProcessEnv(),
-      }
-    );
+    const sshProc = spawn('ssh', transport.args, {
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env: buildColabProcessEnv(),
+    });
 
     const timer = setTimeout(() => {
       if (settled) return;
@@ -826,28 +820,25 @@ function streamFileDownloadFromSsh(
   });
 }
 
-function streamDirectoryDownloadFromSsh(
+async function streamDirectoryDownloadFromSsh(
   colabBin: string,
   session: string,
   remoteDir: string,
   localDir: string,
   timeoutMs: number
 ): Promise<{ bytesTransferred: number; code: number; stderr: string }> {
-  return new Promise((resolve, reject) => {
+  const remoteCmd = `mkdir -p ${COLAB_COMPUTE_DIR} && date +%s > ${COLAB_COMPUTE_DIR}/last_activity && tar -czf - -C ${shellQuote(remoteDir)} .`;
+  const transport = await resolveColabSshTransport(colabBin, session, remoteCmd);
+  return await new Promise((resolve, reject) => {
     let settled = false;
     let stderr = '';
     let bytesTransferred = 0;
 
     mkdirSync(localDir, { recursive: true });
-    const remoteCmd = `mkdir -p ${COLAB_COMPUTE_DIR} && date +%s > ${COLAB_COMPUTE_DIR}/last_activity && tar -czf - -C ${shellQuote(remoteDir)} .`;
-    const sshProc = spawn(
-      'ssh',
-      [...buildColabSshArgs(colabBin, session), 'root@colab', remoteCmd],
-      {
-        stdio: ['ignore', 'pipe', 'pipe'],
-        env: buildColabProcessEnv(),
-      }
-    );
+    const sshProc = spawn('ssh', transport.args, {
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env: buildColabProcessEnv(),
+    });
     const tarProc = spawn('tar', ['-xzf', '-', '-C', localDir], {
       stdio: ['pipe', 'ignore', 'pipe'],
       env: buildColabProcessEnv(),

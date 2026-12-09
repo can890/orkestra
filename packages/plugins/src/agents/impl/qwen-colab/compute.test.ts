@@ -34,9 +34,12 @@ import {
   updateColabComputeConfig,
 } from './runtime';
 import {
+  buildColabMuxSshArgs,
   buildColabSshArgs,
   isRetryableColabSshTransportError,
+  resolveColabSshControlPath,
   runColabSshCommand,
+  wrapColabMuxRemoteCommand,
 } from './ssh';
 
 const MIN = 60_000;
@@ -371,7 +374,11 @@ describe('buildVmGuardianScript', () => {
     execFileSync('python3', ['-m', 'py_compile', pyFile], { stdio: 'pipe' });
     execFileSync(
       'python3',
-      ['-c', 'import sys; compile(open(sys.argv[1], encoding="utf-8").read(), sys.argv[1], "exec")', pyFile],
+      [
+        '-c',
+        'import sys; compile(open(sys.argv[1], encoding="utf-8").read(), sys.argv[1], "exec")',
+        pyFile,
+      ],
       { stdio: 'pipe' }
     );
   });
@@ -433,8 +440,16 @@ describe('isRetryableColabSshTransportError and runColabSshCommand', () => {
 
     const retryableSamples = [
       { code: 1, stdout: '', stderr: 'HTTP 429 Too Many Requests' },
-      { code: 255, stdout: '', stderr: 'kex_exchange_identification: Connection closed by remote host' },
-      { code: 255, stdout: '', stderr: 'ssh_exchange_identification: read: Connection reset by peer' },
+      {
+        code: 255,
+        stdout: '',
+        stderr: 'kex_exchange_identification: Connection closed by remote host',
+      },
+      {
+        code: 255,
+        stdout: '',
+        stderr: 'ssh_exchange_identification: read: Connection reset by peer',
+      },
       { code: 255, stdout: '', stderr: 'ssh: connect to host colab: Connection refused' },
       { code: 255, stdout: '', stderr: 'client_loop: send disconnect: Broken pipe' },
       { code: 1, stdout: '', stderr: 'Error: ssh session qwen4 already active' },
@@ -452,7 +467,11 @@ describe('isRetryableColabSshTransportError and runColabSshCommand', () => {
       { code: 1, stdout: '', stderr: 'ProxyCommand failed: 404 session not found' },
       { code: 1, stdout: '', stderr: 'HTTP 401 Unauthorized' },
       { code: 1, stdout: '', stderr: 'HTTP 403 Forbidden' },
-      { code: 1, stdout: '', stderr: 'Traceback (most recent call last):\nZeroDivisionError: division by zero' },
+      {
+        code: 1,
+        stdout: '',
+        stderr: 'Traceback (most recent call last):\nZeroDivisionError: division by zero',
+      },
       { code: 2, stdout: 'syntax error near unexpected token', stderr: '' },
     ];
     for (const sample of nonRetryableSamples) {
@@ -611,9 +630,7 @@ describe('isRetryableColabSshTransportError and runColabSshCommand', () => {
 
 describe('parseRemoteComputeActivityOutput', () => {
   it('parses alive remote job count and epoch seconds into milliseconds', () => {
-    expect(
-      parseRemoteComputeActivityOutput('ACTIVE_JOBS:3\nLAST_ACTIVITY:1700000123\n')
-    ).toEqual({
+    expect(parseRemoteComputeActivityOutput('ACTIVE_JOBS:3\nLAST_ACTIVITY:1700000123\n')).toEqual({
       activeJobs: 3,
       lastActivityAt: 1_700_000_123_000,
     });
@@ -641,7 +658,8 @@ describe('stopColabAiEngine on closed vs active VM', () => {
         runCommand: vi.fn(async (_file: string, args: string[]) => {
           if (args[0] === 'usage') {
             return {
-              stdout: 'Current balance: 1500.00 compute units\nUsage rate: 0.00/hr\nActive assignments: 0\n',
+              stdout:
+                'Current balance: 1500.00 compute units\nUsage rate: 0.00/hr\nActive assignments: 0\n',
               stderr: '',
               code: 0,
             };
@@ -678,7 +696,8 @@ describe('stopColabAiEngine on closed vs active VM', () => {
         runCommand: vi.fn(async (_file: string, args: string[]) => {
           if (args[0] === 'usage') {
             return {
-              stdout: 'Current balance: 1500.00 compute units\nUsage rate: 12.35/hr\nActive assignments: 1\n',
+              stdout:
+                'Current balance: 1500.00 compute units\nUsage rate: 12.35/hr\nActive assignments: 1\n',
               stderr: '',
               code: 0,
             };
@@ -800,9 +819,7 @@ describe('remote background job tracking and host watchdog re-evaluation', () =>
       fakeNow += 31 * MIN;
       await vi.advanceTimersByTimeAsync(1_000);
       expect(stopVmMock).toHaveBeenCalledTimes(1);
-      expect(onAutoStop).toHaveBeenCalledWith(
-        expect.objectContaining({ kind: 'stop_vm' })
-      );
+      expect(onAutoStop).toHaveBeenCalledWith(expect.objectContaining({ kind: 'stop_vm' }));
     } finally {
       stopWatchdog();
     }
@@ -960,5 +977,109 @@ describe('registry exports', () => {
     }
     expect(agentsRegistry.DEFAULT_COMPUTE_IDLE_MINUTES).toBe(30);
     expect(agentsRegistry.DEFAULT_AI_IDLE_MINUTES).toBe(60);
+  });
+});
+
+describe('shared Colab SSH master (multiplexing)', () => {
+  const env = { HOME: '/Users/tester' };
+
+  it('places the control socket under the Sovra Colab state dir and rejects bad sessions', () => {
+    expect(resolveColabSshControlPath('qwen4', env)).toBe(
+      '/Users/tester/.local/share/sovra-colab-qwen4/mux-qwen4.sock'
+    );
+    expect(() => resolveColabSshControlPath('qwen4; rm -rf /', env)).toThrow(
+      /Geçersiz Colab oturum adı/
+    );
+  });
+
+  it('builds client args that reuse the master and never open a second connection by themselves', () => {
+    const args = buildColabMuxSshArgs('/usr/local/bin/colab', 'qwen4', ['-O', 'check'], env);
+    expect(args).toContain(
+      'ControlPath=/Users/tester/.local/share/sovra-colab-qwen4/mux-qwen4.sock'
+    );
+    expect(args).toContain('ControlMaster=no');
+    expect(args.join(' ')).not.toContain('--force');
+    expect(args.join(' ')).toContain('--colab-internal-mode cmd');
+    expect(args.slice(-2)).toEqual(['-O', 'check']);
+  });
+
+  it('uses the cmd bridge for the master so a missing session is never auto-created', () => {
+    const masterArgs = buildColabSshArgs('/usr/local/bin/colab', 'qwen4', ['-M', '-N'], {
+      cmdMode: true,
+    });
+    expect(masterArgs[1]).toBe(
+      "ProxyCommand='/usr/local/bin/colab' ssh --proxy-mode -s 'qwen4' --colab-internal-mode cmd"
+    );
+  });
+
+  it('starts remote commands in /content like colab ssh does', () => {
+    expect(wrapColabMuxRemoteCommand('ls')).toBe('cd /content 2>/dev/null || true; ls');
+  });
+
+  it('runs commands over the shared master instead of a new colab ssh connection', async () => {
+    const runCommand = vi.fn(async () => ({ stdout: 'ok\n', stderr: '', code: 0 }));
+    const ensureMaster = vi.fn(async () => true);
+
+    const res = await runColabSshCommand('/usr/local/bin/colab', 'qwen4', ['bash'], {
+      input: 'echo ok',
+      runCommand,
+      useMultiplex: true,
+      ensureMaster,
+    });
+
+    expect(res.code).toBe(0);
+    expect(ensureMaster).toHaveBeenCalledWith('/usr/local/bin/colab', 'qwen4');
+    expect(runCommand).toHaveBeenCalledTimes(1);
+    const [bin, args] = runCommand.mock.calls[0] as unknown as [string, string[]];
+    expect(bin).toBe('ssh');
+    expect(args).toContain('ControlMaster=no');
+    expect(args.slice(-3)).toEqual(['root@colab', 'cd /content 2>/dev/null || true;', 'bash']);
+  });
+
+  it('re-establishes the master once when the mux client fails because the master died', async () => {
+    const runCommand = vi
+      .fn()
+      .mockResolvedValueOnce({ stdout: '', stderr: 'mux_client_request_session: read', code: 255 })
+      .mockResolvedValueOnce({ stdout: 'second\n', stderr: '', code: 0 });
+    const ensureMaster = vi.fn(async () => true);
+    const isMasterAlive = vi.fn(async () => false);
+
+    const res = await runColabSshCommand('/usr/local/bin/colab', 'qwen4', ['echo hi'], {
+      runCommand,
+      useMultiplex: true,
+      ensureMaster,
+      isMasterAlive,
+    });
+
+    expect(res).toEqual({ stdout: 'second\n', stderr: '', code: 0 });
+    expect(ensureMaster).toHaveBeenCalledTimes(2);
+    expect(runCommand).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not retry a remote command that itself exited 255 while the master is alive', async () => {
+    const runCommand = vi.fn(async () => ({ stdout: '', stderr: '', code: 255 }));
+    const res = await runColabSshCommand('/usr/local/bin/colab', 'qwen4', ['exit 255'], {
+      runCommand,
+      useMultiplex: true,
+      ensureMaster: async () => true,
+      isMasterAlive: async () => true,
+    });
+    expect(res.code).toBe(255);
+    expect(runCommand).toHaveBeenCalledTimes(1);
+  });
+
+  it('falls back to plain colab ssh when the shared master cannot be established', async () => {
+    const runCommand = vi.fn(async () => ({ stdout: 'legacy\n', stderr: '', code: 0 }));
+    const res = await runColabSshCommand('/usr/local/bin/colab', 'qwen4', ['echo legacy'], {
+      runCommand,
+      useMultiplex: true,
+      ensureMaster: async () => false,
+    });
+    expect(res.stdout).toBe('legacy\n');
+    expect(runCommand).toHaveBeenCalledWith(
+      '/usr/local/bin/colab',
+      ['ssh', '-s', 'qwen4', '--', 'echo legacy'],
+      {}
+    );
   });
 });

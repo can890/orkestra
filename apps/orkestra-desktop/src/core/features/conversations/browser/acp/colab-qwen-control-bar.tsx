@@ -1,6 +1,7 @@
 import { Button, Popover } from '@orkestra/ui/react/primitives';
 import {
   ArrowLeftRight,
+  Check,
   Cpu,
   Loader2,
   Pause,
@@ -13,12 +14,147 @@ import {
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { getAgentsClient } from '@core/features/agents/api/browser/client';
 import type {
+  ColabGpuTierDto,
   ColabHardwareInfoDto,
   ColabQwenStatusDto,
   ColabQwenVariantDto,
 } from '@core/features/agents/api/contract';
 
 type PendingColabAction = 'start' | 'compute_start' | 'stop' | 'ai_stop' | 'ai_start' | 'config';
+
+interface ColabMachineOption {
+  id: ColabGpuTierDto;
+  name: string;
+  spec: string;
+  /** Topluluk ölçümlerinden yaklaşık saatlik birim; hesapta ölçülen değer varsa o gösterilir. */
+  approxRate: number;
+  aiCapable: boolean;
+  group: 'gpu' | 'tpu' | 'cpu';
+}
+
+// Google saatlik fiyat yayımlamıyor; değerler yaklaşık. Makine bir kez açılınca Google'ın
+// bildirdiği gerçek tüketim kaydedilir ve listede "≈" olmadan o gösterilir.
+const COLAB_MACHINES: readonly ColabMachineOption[] = [
+  {
+    id: 'G4',
+    name: 'G4 · RTX PRO 6000',
+    spec: '96 GB ekran belleği',
+    approxRate: 12.35,
+    aiCapable: true,
+    group: 'gpu',
+  },
+  {
+    id: 'H100',
+    name: 'H100',
+    spec: '80 GB ekran belleği',
+    approxRate: 18,
+    aiCapable: true,
+    group: 'gpu',
+  },
+  {
+    id: 'A100',
+    name: 'A100',
+    spec: '40 GB ekran belleği',
+    approxRate: 5.4,
+    aiCapable: true,
+    group: 'gpu',
+  },
+  {
+    id: 'A100_HM',
+    name: 'A100 · Yüksek RAM',
+    spec: '40 GB ekran belleği · fazla RAM',
+    approxRate: 5.6,
+    aiCapable: true,
+    group: 'gpu',
+  },
+  {
+    id: 'L4',
+    name: 'L4',
+    spec: '24 GB ekran belleği',
+    approxRate: 1.7,
+    aiCapable: false,
+    group: 'gpu',
+  },
+  {
+    id: 'T4',
+    name: 'T4',
+    spec: '16 GB ekran belleği',
+    approxRate: 1.2,
+    aiCapable: false,
+    group: 'gpu',
+  },
+  {
+    id: 'T4_HM',
+    name: 'T4 · Yüksek RAM',
+    spec: '16 GB ekran belleği · fazla RAM',
+    approxRate: 1.3,
+    aiCapable: false,
+    group: 'gpu',
+  },
+  {
+    id: 'V6E1',
+    name: 'TPU v6e',
+    spec: 'Google TPU',
+    approxRate: 4.1,
+    aiCapable: false,
+    group: 'tpu',
+  },
+  {
+    id: 'V5E1',
+    name: 'TPU v5e',
+    spec: 'Google TPU',
+    approxRate: 2.9,
+    aiCapable: false,
+    group: 'tpu',
+  },
+  {
+    id: 'CPU_HM',
+    name: 'CPU · Yüksek RAM',
+    spec: 'Ekran kartsız · fazla RAM',
+    approxRate: 0.14,
+    aiCapable: false,
+    group: 'cpu',
+  },
+  {
+    id: 'CPU',
+    name: 'CPU',
+    spec: 'Ekran kartsız',
+    approxRate: 0.08,
+    aiCapable: false,
+    group: 'cpu',
+  },
+];
+
+const MACHINE_GROUP_LABELS: Record<ColabMachineOption['group'], string> = {
+  gpu: 'Ekran kartlı (GPU)',
+  tpu: 'TPU',
+  cpu: 'İşlemci (CPU)',
+};
+
+function machineShortName(id: ColabGpuTierDto | null | undefined): string | null {
+  if (!id) return null;
+  switch (id) {
+    case 'A100_HM':
+      return 'A100+';
+    case 'T4_HM':
+      return 'T4+';
+    case 'CPU_HM':
+      return 'CPU+';
+    case 'V5E1':
+      return 'TPU v5e';
+    case 'V6E1':
+      return 'TPU v6e';
+    default:
+      return id;
+  }
+}
+
+function formatUnits(value: number): string {
+  return value.toLocaleString('tr-TR', {
+    minimumFractionDigits: value < 1 ? 2 : 1,
+    maximumFractionDigits: 2,
+  });
+}
 
 function isBusyPhase(phase: ColabQwenStatusDto['phase']): boolean {
   return (
@@ -62,6 +198,8 @@ export function ColabQwenControlBar({ providerId }: { providerId: string | null 
   const [status, setStatus] = useState<ColabQwenStatusDto | null>(null);
   const [selectedVariant, setSelectedVariant] = useState<ColabQwenVariantDto>('original');
   const [pendingAction, setPendingAction] = useState<PendingColabAction | null>(null);
+  // Açık makineden farklı birine geçmek iki tık ister: ilk tık onay sorar.
+  const [confirmMachine, setConfirmMachine] = useState<ColabGpuTierDto | null>(null);
   const lastServerVariantRef = useRef<ColabQwenVariantDto | null>(null);
   const userPinnedVariantRef = useRef(false);
 
@@ -147,6 +285,7 @@ export function ColabQwenControlBar({ providerId }: { providerId: string | null 
   const handleOpenChange = useCallback(
     (nextOpen: boolean) => {
       setOpen(nextOpen);
+      setConfirmMachine(null);
       if (nextOpen) {
         void fetchStatus(true);
       }
@@ -173,19 +312,23 @@ export function ColabQwenControlBar({ providerId }: { providerId: string | null 
     [applyServerStatus, fetchStatus]
   );
 
-  const handleComputeStart = useCallback(async () => {
-    setPendingAction('compute_start');
-    try {
-      const client = await getAgentsClient();
-      const next = await client.colabComputeStart(undefined);
-      applyServerStatus(next);
-    } catch (error) {
-      console.warn('[ColabQwenControlBar] colabComputeStart failed:', error);
-      void fetchStatus(true);
-    } finally {
-      setPendingAction(null);
-    }
-  }, [applyServerStatus, fetchStatus]);
+  const handleComputeStart = useCallback(
+    async (machine?: ColabGpuTierDto) => {
+      setPendingAction('compute_start');
+      setConfirmMachine(null);
+      try {
+        const client = await getAgentsClient();
+        const next = await client.colabComputeStart(machine ? { gpu: machine } : undefined);
+        applyServerStatus(next);
+      } catch (error) {
+        console.warn('[ColabQwenControlBar] colabComputeStart failed:', error);
+        void fetchStatus(true);
+      } finally {
+        setPendingAction(null);
+      }
+    },
+    [applyServerStatus, fetchStatus]
+  );
 
   const handleStop = useCallback(async () => {
     setPendingAction('stop');
@@ -269,7 +412,30 @@ export function ColabQwenControlBar({ providerId }: { providerId: string | null 
   const hasError = status?.phase === 'error';
   const isTransitioning = busy || stopping || aiStarting || aiStopping || pendingAction !== null;
 
-  const gpuShort = status?.hardware?.gpuShort || null;
+  const currentMachine = vmActive ? (status?.machine ?? null) : null;
+  const currentMachineOption = currentMachine
+    ? (COLAB_MACHINES.find((m) => m.id === currentMachine) ?? null)
+    : null;
+  const machineAiCapable = currentMachineOption ? currentMachineOption.aiCapable : true;
+  const gpuShort = machineShortName(currentMachine) || status?.hardware?.gpuShort || null;
+  const measuredRates = status?.measuredRatesPerHour ?? {};
+  const sessionSpent =
+    vmActive &&
+    status?.sessionStartBalance !== null &&
+    status?.sessionStartBalance !== undefined &&
+    status.balanceUnits !== null
+      ? Math.max(0, status.sessionStartBalance - status.balanceUnits)
+      : null;
+
+  const handleMachineClick = (machine: ColabMachineOption) => {
+    if (pendingAction !== null || busy || stopping) return;
+    if (vmActive && currentMachine === machine.id) return;
+    if (vmActive && confirmMachine !== machine.id) {
+      setConfirmMachine(machine.id);
+      return;
+    }
+    void handleComputeStart(machine.id);
+  };
   const currentVariant: ColabQwenVariantDto =
     status?.variant === 'uncensored' ? 'uncensored' : 'original';
   const otherVariant: ColabQwenVariantDto =
@@ -277,12 +443,12 @@ export function ColabQwenControlBar({ providerId }: { providerId: string | null 
   const variantLabel = currentVariant === 'uncensored' ? 'Sansürsüz' : 'Orijinal';
 
   const balanceLabel =
-    status && status.balanceUnits !== null ? `${Math.round(status.balanceUnits)} birim` : null;
+    status && status.balanceUnits !== null ? `Bakiye ${formatUnits(status.balanceUnits)}` : null;
   const rateLabel =
     vmActive && status && status.usageRatePerHour !== null && status.usageRatePerHour > 0
-      ? `${status.usageRatePerHour.toFixed(1)}/sa`
+      ? `${formatUnits(status.usageRatePerHour)} birim/sa`
       : null;
-  const balanceAndRate = [balanceLabel, rateLabel].filter(Boolean).join(' · ');
+  const balanceAndRate = [rateLabel, balanceLabel].filter(Boolean).join(' · ');
 
   const gpuVramLine = vmActive ? formatGpuVramLine(status?.hardware) : null;
   const cpuRamLine = vmActive ? formatCpuRamLine(status?.hardware) : null;
@@ -300,7 +466,7 @@ export function ColabQwenControlBar({ providerId }: { providerId: string | null 
   const triggerLabel = isTransitioning
     ? 'Colab…'
     : vmActive
-      ? `Colab${gpuShort ? ` ${gpuShort}` : ''}${aiRunning ? ' · AI' : ''}`
+      ? `${gpuShort ?? 'Colab'}${aiRunning ? ' · AI' : ''}`
       : 'Colab';
 
   const headerTitle = isTransitioning
@@ -332,18 +498,11 @@ export function ColabQwenControlBar({ providerId }: { providerId: string | null 
     .filter(Boolean)
     .join(' · ');
 
-  const triggerClassName = isTransitioning
-    ? 'inline-flex h-6 cursor-pointer items-center gap-1.5 rounded-md border border-sky-500/35 bg-sky-500/12 px-2 text-[11px] font-medium whitespace-nowrap text-sky-700 transition-colors hover:bg-sky-500/20 emdark:border-sky-400/25 emdark:text-sky-300'
-    : vmActive
-      ? 'inline-flex h-6 cursor-pointer items-center gap-1.5 rounded-md border border-emerald-500/35 bg-emerald-500/12 px-2 text-[11px] font-medium whitespace-nowrap text-emerald-700 transition-colors hover:bg-emerald-500/20 emdark:border-emerald-400/30 emdark:text-emerald-200'
-      : hasError
-        ? 'inline-flex h-6 cursor-pointer items-center gap-1.5 rounded-md px-2 text-[11px] font-medium whitespace-nowrap text-rose-700 transition-colors hover:bg-rose-500/12 emdark:text-rose-300'
-        : 'inline-flex h-6 cursor-pointer items-center gap-1.5 rounded-md px-2 text-[11px] font-medium whitespace-nowrap text-foreground-passive transition-colors hover:bg-foreground/[0.08] hover:text-foreground';
-
   const aiBadge = aiStarting
     ? {
         label: 'Başlatılıyor…',
-        className: 'border-sky-500/35 bg-sky-500/15 text-sky-700 emdark:border-sky-400/30 emdark:text-sky-200',
+        className:
+          'border-sky-500/35 bg-sky-500/15 text-sky-700 emdark:border-sky-400/30 emdark:text-sky-200',
       }
     : aiStopping
       ? {
@@ -354,8 +513,7 @@ export function ColabQwenControlBar({ providerId }: { providerId: string | null 
       : aiRunning
         ? {
             label: `Aktif · ${variantLabel}`,
-            className:
-              'border-emerald-500/35 bg-emerald-500/15 text-emerald-700 emdark:border-emerald-400/30 emdark:text-emerald-200',
+            className: 'border-foreground/15 bg-foreground/[0.08] text-foreground',
           }
         : status?.aiStatus === 'error'
           ? {
@@ -374,29 +532,26 @@ export function ColabQwenControlBar({ providerId }: { providerId: string | null 
     <Popover.Root open={open} onOpenChange={handleOpenChange}>
       <Popover.Trigger
         render={
-          <button
+          <Button
             type="button"
-            className={triggerClassName}
-            aria-label={`Google Colab durumu: ${headerTitle}`}
-            title={tooltipSummary || 'Google Colab kontrolü'}
+            variant="ghost"
+            size="xs"
+            aria-label={`Google Colab: ${headerTitle}`}
+            title={tooltipSummary || 'Google Colab'}
           >
             {isTransitioning ? (
-              <Loader2 className="size-3 shrink-0 animate-spin" aria-hidden="true" />
-            ) : vmActive ? (
-              <span
-                className="size-1.5 shrink-0 rounded-full bg-emerald-500 shadow-[0_0_6px_rgba(16,185,129,0.7)] emdark:bg-emerald-400"
-                aria-hidden="true"
-              />
-            ) : hasError ? (
-              <span
-                className="size-1.5 shrink-0 rounded-full bg-rose-500 emdark:bg-rose-400"
-                aria-hidden="true"
-              />
+              <Loader2 className="size-3.5 animate-spin" aria-hidden="true" />
             ) : (
-              <Cpu className="size-3.5 shrink-0" aria-hidden="true" />
+              <Cpu className="size-3.5" aria-hidden="true" />
             )}
-            <span>{triggerLabel}</span>
-          </button>
+            <span
+              className={`text-[10.5px] whitespace-nowrap ${
+                hasError ? 'text-rose-400' : 'text-foreground-muted'
+              }`}
+            >
+              {triggerLabel}
+            </span>
+          </Button>
         }
       />
 
@@ -414,30 +569,34 @@ export function ColabQwenControlBar({ providerId }: { providerId: string | null 
                 aria-hidden="true"
               />
             ) : vmActive ? (
-              <span
-                className="size-2 shrink-0 rounded-full bg-emerald-500 shadow-[0_0_8px_rgba(16,185,129,0.65)] emdark:bg-emerald-400"
-                aria-hidden="true"
-              />
+              <span className="size-2 shrink-0 rounded-full bg-foreground/70" aria-hidden="true" />
             ) : hasError ? (
               <span
                 className="size-2 shrink-0 rounded-full bg-rose-500 emdark:bg-rose-400"
                 aria-hidden="true"
               />
             ) : (
-              <span
-                className="size-2 shrink-0 rounded-full bg-foreground/30"
-                aria-hidden="true"
-              />
+              <span className="size-2 shrink-0 rounded-full bg-foreground/30" aria-hidden="true" />
             )}
             <span className="truncate">{headerTitle}</span>
           </div>
 
-          {balanceAndRate && (
-            <span className="shrink-0 rounded-md bg-foreground/[0.06] px-1.5 py-0.5 text-[10.5px] text-foreground-muted tabular-nums">
-              {balanceAndRate}
+          {rateLabel && (
+            <span className="shrink-0 text-[11px] font-medium text-foreground tabular-nums">
+              {rateLabel}
             </span>
           )}
         </div>
+
+        {/* Harcama satırı: bu oturumda harcanan ve kalan bakiye */}
+        {(sessionSpent !== null || balanceLabel) && (
+          <div className="-mt-1 flex items-center justify-between gap-2 text-[10.5px] text-foreground-muted tabular-nums">
+            <span>
+              {sessionSpent !== null ? `Bu oturumda ${formatUnits(sessionSpent)} birim` : ''}
+            </span>
+            {balanceLabel && <span>{balanceLabel}</span>}
+          </div>
+        )}
 
         {/* Hata mesajı */}
         {hasError && (status?.error || status?.stageLabel) && (
@@ -483,6 +642,78 @@ export function ColabQwenControlBar({ providerId }: { providerId: string | null 
           </div>
         )}
 
+        {/* Makine seçimi: tıklayınca o makine açılır (açık makine varsa onaydan sonra değişir) */}
+        {!busy && !stopping && (
+          <div className="flex flex-col gap-1">
+            <div className="flex items-center justify-between text-[10.5px] text-foreground-muted">
+              <span>{vmActive ? 'Makine' : 'Açmak için makine seç'}</span>
+              <span>saatlik birim</span>
+            </div>
+            <div className="flex max-h-[232px] flex-col overflow-y-auto rounded-lg border border-foreground/10">
+              {(['gpu', 'tpu', 'cpu'] as const).map((group) => (
+                <div key={group} className="flex flex-col">
+                  <div className="bg-foreground/[0.03] px-2.5 py-1 text-[10px] tracking-wide text-foreground-muted uppercase">
+                    {MACHINE_GROUP_LABELS[group]}
+                  </div>
+                  {COLAB_MACHINES.filter((m) => m.group === group).map((machine) => {
+                    const isCurrent = currentMachine === machine.id;
+                    const isConfirming = confirmMachine === machine.id;
+                    const measured = measuredRates[machine.id];
+                    const rateText =
+                      measured !== undefined
+                        ? formatUnits(measured)
+                        : `≈${formatUnits(machine.approxRate)}`;
+                    return (
+                      <button
+                        key={machine.id}
+                        type="button"
+                        disabled={pendingAction !== null}
+                        onClick={() => handleMachineClick(machine)}
+                        title={
+                          measured !== undefined
+                            ? 'Bu hesapta ölçülen saatlik tüketim'
+                            : 'Yaklaşık saatlik tüketim (Google resmi fiyat yayımlamıyor)'
+                        }
+                        className={`flex w-full cursor-pointer items-center gap-2 px-2.5 py-1.5 text-left transition-colors disabled:cursor-default disabled:opacity-60 ${
+                          isCurrent
+                            ? 'bg-foreground/[0.07]'
+                            : isConfirming
+                              ? 'bg-amber-500/10'
+                              : 'hover:bg-foreground/[0.05]'
+                        }`}
+                      >
+                        <span className="flex size-3.5 shrink-0 items-center justify-center">
+                          {pendingAction === 'compute_start' && isConfirming ? (
+                            <Loader2 className="size-3 animate-spin" aria-hidden="true" />
+                          ) : isCurrent ? (
+                            <Check className="size-3.5 text-foreground" aria-hidden="true" />
+                          ) : null}
+                        </span>
+                        <span className="flex min-w-0 flex-1 flex-col">
+                          <span className="flex items-center gap-1.5 text-[11.5px] text-foreground">
+                            <span className="truncate">{machine.name}</span>
+                            {machine.aiCapable && (
+                              <span className="text-[9.5px] text-foreground-muted">AI</span>
+                            )}
+                          </span>
+                          <span className="truncate text-[10px] text-foreground-muted">
+                            {isConfirming
+                              ? `${currentMachineOption?.name ?? 'Açık makine'} kapanıp bu açılacak · onay için tekrar tıkla`
+                              : machine.spec}
+                          </span>
+                        </span>
+                        <span className="shrink-0 text-[11px] text-foreground-muted tabular-nums">
+                          {rateText}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
         {/* MEŞGUL / GEÇİŞ DURUMU */}
         {busy || stopping ? (
           <div className="flex flex-col gap-2">
@@ -508,22 +739,6 @@ export function ColabQwenControlBar({ providerId }: { providerId: string | null 
         ) : !vmActive ? (
           /* KAPALI DURUM */
           <div className="flex flex-col gap-2">
-            <Button
-              type="button"
-              size="xs"
-              variant="ghost"
-              disabled={pendingAction !== null}
-              onClick={() => void handleComputeStart()}
-              className="h-8 w-full justify-center gap-1.5 rounded-lg border border-emerald-500/35 bg-emerald-500/15 text-[11.5px] font-semibold text-emerald-700 hover:bg-emerald-500/25 hover:text-emerald-800 emdark:border-emerald-400/30 emdark:text-emerald-200 emdark:hover:text-emerald-100"
-            >
-              {pendingAction === 'compute_start' ? (
-                <Loader2 className="size-3.5 animate-spin" aria-hidden="true" />
-              ) : (
-                <Cpu className="size-3.5" aria-hidden="true" />
-              )}
-              Colab Aç (İşlem Gücü)
-            </Button>
-
             <div className="flex items-center justify-between gap-2 rounded-lg border border-foreground/10 bg-foreground/[0.04] p-1.5">
               <div className="flex items-center rounded-md border border-foreground/10 bg-foreground/[0.05] p-0.5 text-[11px]">
                 <button
@@ -544,7 +759,7 @@ export function ColabQwenControlBar({ providerId }: { providerId: string | null 
                   onClick={() => handleSelectVariant('uncensored')}
                   className={`cursor-pointer rounded px-2 py-0.5 transition ${
                     selectedVariant === 'uncensored'
-                      ? 'bg-emerald-500/15 font-medium text-emerald-700 shadow-xs emdark:bg-emerald-500/25 emdark:text-emerald-200'
+                      ? 'bg-background font-medium text-foreground shadow-xs emdark:bg-foreground/15'
                       : 'text-foreground-muted hover:text-foreground'
                   }`}
                 >
@@ -582,10 +797,7 @@ export function ColabQwenControlBar({ providerId }: { providerId: string | null 
             <div className="flex flex-col gap-2 rounded-lg border border-foreground/10 bg-foreground/[0.04] p-2.5">
               <div className="flex items-center justify-between gap-2">
                 <div className="flex items-center gap-1.5 font-medium text-foreground">
-                  <Sparkles
-                    className="size-3.5 text-emerald-600 emdark:text-emerald-300"
-                    aria-hidden="true"
-                  />
+                  <Sparkles className="size-3.5 text-foreground-muted" aria-hidden="true" />
                   <span>Yapay Zekâ (Qwen 4)</span>
                 </div>
                 <span
@@ -615,7 +827,7 @@ export function ColabQwenControlBar({ providerId }: { providerId: string | null 
                   onClick={() => handleSelectVariant('uncensored')}
                   className={`cursor-pointer rounded py-1 text-center transition disabled:cursor-default disabled:opacity-50 ${
                     selectedVariant === 'uncensored'
-                      ? 'bg-emerald-500/15 font-medium text-emerald-700 shadow-xs emdark:bg-emerald-500/25 emdark:text-emerald-200'
+                      ? 'bg-background font-medium text-foreground shadow-xs emdark:bg-foreground/15'
                       : 'text-foreground-muted hover:text-foreground'
                   }`}
                 >
@@ -667,13 +879,13 @@ export function ColabQwenControlBar({ providerId }: { providerId: string | null 
                   type="button"
                   size="xs"
                   variant="ghost"
-                  disabled={pendingAction !== null}
+                  disabled={pendingAction !== null || !machineAiCapable}
                   onClick={() => void handleAiStart(selectedVariant)}
                   title="Açık Colab makinesinde Qwen 4 yapay zekâ motorunu başlat"
-                  className="h-7 w-full justify-center gap-1.5 rounded-md border border-emerald-500/35 bg-emerald-500/15 text-[11px] font-semibold text-emerald-700 hover:bg-emerald-500/25 hover:text-emerald-800 emdark:border-emerald-400/30 emdark:text-emerald-200 emdark:hover:text-emerald-100"
+                  className="h-7 w-full justify-center gap-1.5 rounded-md border border-foreground/15 bg-foreground/[0.06] text-[11px] font-medium text-foreground hover:bg-foreground/[0.12] disabled:opacity-60"
                 >
                   <Play className="size-3" aria-hidden="true" />
-                  AI&apos;ı Aktif Et
+                  {machineAiCapable ? "AI'ı Aktif Et" : 'Bu makinede AI çalışmaz'}
                 </Button>
               )}
             </div>
@@ -688,9 +900,7 @@ export function ColabQwenControlBar({ providerId }: { providerId: string | null 
               <span className="flex items-center gap-1.5 text-[11px] text-foreground/90">
                 <Zap
                   className={`size-3.5 shrink-0 ${
-                    status?.autoOffloadEnabled
-                      ? 'text-emerald-600 emdark:text-emerald-400'
-                      : 'text-foreground-muted'
+                    status?.autoOffloadEnabled ? 'text-foreground' : 'text-foreground-muted'
                   }`}
                   aria-hidden="true"
                 />
@@ -699,7 +909,7 @@ export function ColabQwenControlBar({ providerId }: { providerId: string | null 
               <span
                 className={`shrink-0 rounded-full border px-2 py-0.5 text-[10px] font-semibold ${
                   status?.autoOffloadEnabled
-                    ? 'border-emerald-500/35 bg-emerald-500/15 text-emerald-700 emdark:border-emerald-400/30 emdark:text-emerald-200'
+                    ? 'border-foreground/15 bg-foreground/[0.08] text-foreground'
                     : 'border-foreground/10 bg-foreground/[0.05] text-foreground-muted'
                 }`}
               >

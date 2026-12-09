@@ -3,8 +3,20 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import {
+  buildColabNewArgs,
+  colabMachineDisplayName,
+  isAiCapableColabMachine,
+  isColabMachineId,
+  parseColabSessionMachine,
+} from './machines';
+import {
+  addColabSshForward,
   buildColabProcessEnv,
   buildColabSshArgs,
+  cancelColabSshForward,
+  closeColabSshMaster,
+  ensureColabSshMaster,
+  subscribeColabSshMasterExit,
   buildVmGuardianScript,
   COLAB_COMPUTE_DIR,
   DEFAULT_AI_IDLE_MINUTES,
@@ -27,6 +39,8 @@ import {
   type ColabHardwareInfo,
   type RemoteComputeActivity,
 } from './ssh';
+
+export { COLAB_MACHINE_IDS, colabMachineDisplayName, isAiCapableColabMachine } from './machines';
 
 export {
   buildVmGuardianScript,
@@ -113,6 +127,12 @@ export interface ColabQwenStatus {
   hardware: ColabHardwareInfo | null;
   vmGuardActive: boolean;
   autoStopNotice: string | null;
+  /** Açık oturumun makine türü (bilinmiyorsa null). */
+  machine: ColabGpuTier | null;
+  /** Bu hesapta Google'ın bildirdiği gerçek saatlik tüketim (makine türüne göre öğrenilir). */
+  measuredRatesPerHour: Partial<Record<ColabGpuTier, number>>;
+  /** Oturum açıldığında görülen bakiye; harcanan = bu - güncel bakiye. */
+  sessionStartBalance: number | null;
 }
 
 export interface ColabIdlePolicyInput {
@@ -163,6 +183,7 @@ export interface ColabWatchdogOptions {
 export interface RefreshColabStatusDeps {
   checkHealth: (timeoutMs?: number) => Promise<boolean>;
   runUsage: (colabBin: string) => Promise<{ stdout: string; stderr: string; code: number }>;
+  runSessions: (colabBin: string) => Promise<{ stdout: string; stderr: string; code: number }>;
   inspectRemoteActivity: (
     colabBin: string,
     session: string,
@@ -378,7 +399,63 @@ function createDefaultStatus(config: ColabComputeConfig): ColabQwenStatus {
     hardware: null,
     vmGuardActive: false,
     autoStopNotice: null,
+    machine: null,
+    measuredRatesPerHour: readMeasuredRatesFromDisk(),
+    sessionStartBalance: null,
   };
+}
+
+export function resolveColabMachineRatesPath(
+  env: Record<string, string | undefined> = process.env
+): string {
+  return join(dirname(resolveSharedStatePath(env)), 'machine-rates.json');
+}
+
+function normalizeMeasuredRates(raw: unknown): Partial<Record<ColabGpuTier, number>> {
+  const out: Partial<Record<ColabGpuTier, number>> = {};
+  if (!raw || typeof raw !== 'object') return out;
+  for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
+    if (isColabMachineId(key) && typeof value === 'number' && Number.isFinite(value) && value > 0) {
+      out[key] = Math.round(value * 100) / 100;
+    }
+  }
+  return out;
+}
+
+function readMeasuredRatesFromDisk(): Partial<Record<ColabGpuTier, number>> {
+  try {
+    const file = resolveColabMachineRatesPath();
+    if (!existsSync(file)) return {};
+    return normalizeMeasuredRates(JSON.parse(readFileSync(file, 'utf8')));
+  } catch {
+    return {};
+  }
+}
+
+/**
+ * Tek makine açıkken Google'ın bildirdiği saatlik tüketimi o makine türü için kaydeder;
+ * makine listesindeki fiyatlar böylece tahmin yerine gerçek değeri gösterir.
+ */
+function learnMachineRate(
+  machine: ColabGpuTier | null,
+  activeAssignments: number | null | undefined,
+  ratePerHour: number | null | undefined
+): Partial<Record<ColabGpuTier, number>> | null {
+  if (!machine || activeAssignments !== 1) return null;
+  if (typeof ratePerHour !== 'number' || !Number.isFinite(ratePerHour) || ratePerHour <= 0) {
+    return null;
+  }
+  const rounded = Math.round(ratePerHour * 100) / 100;
+  if (currentStatus.measuredRatesPerHour[machine] === rounded) return null;
+  const next = { ...currentStatus.measuredRatesPerHour, [machine]: rounded };
+  try {
+    const file = resolveColabMachineRatesPath();
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, `${JSON.stringify(next, null, 2)}\n`, 'utf8');
+  } catch {
+    // Diske yazılamazsa yalnız bellekte tut.
+  }
+  return next;
 }
 
 function hydrateStatus(
@@ -452,6 +529,15 @@ function hydrateStatus(
     hardware: normalizeHardware(raw.hardware),
     vmGuardActive: Boolean(raw.vmGuardActive),
     autoStopNotice: typeof raw.autoStopNotice === 'string' ? raw.autoStopNotice : null,
+    machine: isColabMachineId(raw.machine) ? raw.machine : null,
+    measuredRatesPerHour: {
+      ...base.measuredRatesPerHour,
+      ...normalizeMeasuredRates(raw.measuredRatesPerHour),
+    },
+    sessionStartBalance:
+      typeof raw.sessionStartBalance === 'number' && Number.isFinite(raw.sessionStartBalance)
+        ? raw.sessionStartBalance
+        : null,
   };
 }
 
@@ -462,6 +548,7 @@ let remoteActiveBackgroundJobs = 0;
 
 const listeners = new Set<StatusListener>();
 let tunnelProcess: ChildProcess | null = null;
+let muxTunnelActive = false;
 let inFlightEnsure: Promise<ColabQwenStatus> | null = null;
 let inFlightComputeStart: Promise<ColabQwenStatus> | null = null;
 let cancelRequested = false;
@@ -739,10 +826,7 @@ export function endColabComputeJob(now = Date.now()): ColabQwenStatus {
   });
 }
 
-export function setRemoteBackgroundJobCount(
-  count: number,
-  now = Date.now()
-): ColabQwenStatus {
+export function setRemoteBackgroundJobCount(count: number, now = Date.now()): ColabQwenStatus {
   getColabQwenStatus();
   remoteActiveBackgroundJobs = Math.max(0, Math.round(count));
   return emitStatus({
@@ -929,7 +1013,17 @@ export async function fetchLiveColabSlotUsage(
   }
 }
 
+const COLAB_QWEN_FORWARD_SPEC = `127.0.0.1:${COLAB_QWEN_PORT}:127.0.0.1:${COLAB_QWEN_PORT}`;
+
 function stopLocalTunnel(): void {
+  if (muxTunnelActive) {
+    muxTunnelActive = false;
+    void cancelColabSshForward(
+      resolveColabBinary(),
+      COLAB_QWEN_SESSION,
+      COLAB_QWEN_FORWARD_SPEC
+    ).catch(() => undefined);
+  }
   if (!tunnelProcess) return;
   const proc = tunnelProcess;
   tunnelProcess = null;
@@ -938,6 +1032,48 @@ function stopLocalTunnel(): void {
   } catch {
     // Süreç zaten kapanmış olabilir.
   }
+}
+
+function emitTunnelLost(): void {
+  if (currentStatus.phase !== 'running') return;
+  emitStatus({
+    phase: currentStatus.activeSession ? 'compute_only' : 'stopped',
+    aiStatus: 'stopped',
+    stageLabel: currentStatus.activeSession
+      ? 'Colab bağlantısı kesildi (VM açık olabilir)'
+      : 'Colab bağlantısı kesildi',
+    tunnelOpen: false,
+    serverHealthy: false,
+  });
+}
+
+// Tünel ana SSH bağlantısının içinde yaşar; ana bağlantı düşerse tünel de gider.
+subscribeColabSshMasterExit((session) => {
+  if (session !== COLAB_QWEN_SESSION || !muxTunnelActive) return;
+  muxTunnelActive = false;
+  emitTunnelLost();
+});
+
+/**
+ * Yapay zekâ tünelini paylaşılan ana SSH bağlantısına yönlendirme olarak ekler. Colab aynı
+ * anda tek SSH bağlantısına izin verdiği için ayrı bir tünel bağlantısı diğer komutları
+ * (motor yükleme, durum kontrolü) koparıyor ya da 429 ile reddediliyordu.
+ */
+async function openMultiplexedTunnel(colabBin: string): Promise<boolean> {
+  const ready = await ensureColabSshMaster(colabBin, COLAB_QWEN_SESSION).catch(() => false);
+  if (!ready) return false;
+  const forward = await addColabSshForward(colabBin, COLAB_QWEN_SESSION, COLAB_QWEN_FORWARD_SPEC);
+  if (!forward.ok) {
+    throw new Error(`Colab tüneli açılamadı: ${forward.stderr.trim() || 'yönlendirme reddedildi'}`);
+  }
+  muxTunnelActive = true;
+  const deadline = Date.now() + 30_000;
+  while (Date.now() < deadline) {
+    if (await checkLocalQwenServerHealth(1500)) return true;
+    await new Promise((r) => setTimeout(r, 800));
+  }
+  stopLocalTunnel();
+  throw new Error('Colab tüneli üzerinden yapay zekâ sunucusuna ulaşılamadı.');
 }
 
 async function openLocalTunnelAttempt(colabBin: string, force: boolean): Promise<void> {
@@ -984,16 +1120,8 @@ async function openLocalTunnelAttempt(colabBin: string, force: boolean): Promise
         err.sshExitCode = code ?? 1;
         err.sshStderr = stderrBuf;
         reject(err);
-      } else if (currentStatus.phase === 'running') {
-        emitStatus({
-          phase: currentStatus.activeSession ? 'compute_only' : 'stopped',
-          aiStatus: 'stopped',
-          stageLabel: currentStatus.activeSession
-            ? 'Colab bağlantısı kesildi (VM açık olabilir)'
-            : 'Colab bağlantısı kesildi',
-          tunnelOpen: false,
-          serverHealthy: false,
-        });
+      } else {
+        emitTunnelLost();
       }
     });
 
@@ -1032,6 +1160,7 @@ async function openLocalTunnelAttempt(colabBin: string, force: boolean): Promise
 async function openLocalTunnel(colabBin: string): Promise<void> {
   if (await checkLocalQwenServerHealth(1500)) return;
   stopLocalTunnel();
+  if (await openMultiplexedTunnel(colabBin)) return;
   try {
     await openLocalTunnelAttempt(colabBin, false);
   } catch (err) {
@@ -1135,6 +1264,32 @@ export async function refreshColabQwenStatus(
   const gpuShort = currentStatus.hardware?.gpuShort;
   const now = getNow();
 
+  // Açık oturumun makine türünü bir kez öğren (uygulama yeniden açıldıysa ya da elle açıldıysa).
+  let machine = activeSession ? currentStatus.machine : null;
+  const runSessions =
+    options.deps?.runSessions ??
+    (options.deps
+      ? null
+      : (bin: string) =>
+          execFileAsync(bin, ['sessions'], { timeoutMs: 12_000 }).catch(() => ({
+            stdout: '',
+            stderr: '',
+            code: 1,
+          })));
+  if (activeSession && machine === null && runSessions) {
+    const sessionsRes = await runSessions(colabBin);
+    if (sessionsRes.code === 0) {
+      machine = parseColabSessionMachine(sessionsRes.stdout, COLAB_QWEN_SESSION);
+    }
+  }
+  const learnedRates = activeSession
+    ? learnMachineRate(machine, parsed?.activeAssignments, parsed?.usageRatePerHour)
+    : null;
+  const freshBalance = parsed?.balanceUnits ?? null;
+  const sessionStartBalance = activeSession
+    ? (currentStatus.sessionStartBalance ?? freshBalance ?? currentStatus.balanceUnits)
+    : null;
+
   let remoteActivity: RemoteComputeActivity | null = null;
   if (activeSession && !options.skipRemoteActivityProbe) {
     remoteActivity = await inspectRemoteActivity(colabBin, COLAB_QWEN_SESSION, 12_000).catch(
@@ -1159,7 +1314,10 @@ export async function refreshColabQwenStatus(
     balanceUnits: parsed?.balanceUnits ?? currentStatus.balanceUnits,
     usageRatePerHour: parsed?.usageRatePerHour ?? currentStatus.usageRatePerHour,
     activeSession,
-    tunnelOpen: Boolean(tunnelProcess) || healthy,
+    machine,
+    sessionStartBalance,
+    ...(learnedRates ? { measuredRatesPerHour: learnedRates } : {}),
+    tunnelOpen: Boolean(tunnelProcess) || muxTunnelActive || healthy,
     serverHealthy: healthy,
     activeComputeJobs: activeSession ? totalActiveComputeJobs() : 0,
     ...(activeSession && mergedLastComputeActivityAt !== null
@@ -1239,6 +1397,15 @@ async function runProvisionSequence(
   const sessionsRes = await execFileAsync(colabBin, ['sessions'], { timeoutMs: 25_000 });
   const hasSession =
     sessionsRes.code === 0 && new RegExp(`\\b${COLAB_QWEN_SESSION}\\b`).test(sessionsRes.stdout);
+  let provisionMachine: ColabGpuTier | null = hasSession
+    ? parseColabSessionMachine(sessionsRes.stdout, COLAB_QWEN_SESSION)
+    : null;
+
+  if (hasSession && !isAiCapableColabMachine(provisionMachine)) {
+    throw new Error(
+      `${provisionMachine ? colabMachineDisplayName(provisionMachine) : 'Bu'} makinesinde yapay zekâ çalışmaz (yeterli ekran kartı belleği yok). Colab menüsünden G4, H100 veya A100 seçin.`
+    );
+  }
 
   if (!hasSession) {
     let opened = false;
@@ -1260,15 +1427,12 @@ async function runProvisionSequence(
                 : `${gpu} ekran kartı deneniyor (${variantLabel})...`,
         error: null,
       });
-      const newArgs =
-        gpu === 'CPU'
-          ? ['new', '-s', COLAB_QWEN_SESSION]
-          : ['new', '-s', COLAB_QWEN_SESSION, '--gpu', gpu];
-      const newRes = await execFileAsync(colabBin, newArgs, {
+      const newRes = await execFileAsync(colabBin, buildColabNewArgs(COLAB_QWEN_SESSION, gpu), {
         timeoutMs: 85_000,
       });
       if (newRes.code === 0) {
         opened = true;
+        provisionMachine = gpu;
         break;
       }
       lastErr = (newRes.stderr || newRes.stdout).trim();
@@ -1557,10 +1721,19 @@ echo "READY"
   const now = Date.now();
   const effectiveGpuShort = hardware?.gpuShort ?? gpuShort;
 
+  const learnedRates = learnMachineRate(
+    provisionMachine,
+    parsed?.activeAssignments,
+    parsed?.usageRatePerHour
+  );
   return notify({
     phase: 'running',
     aiStatus: 'running',
     variant,
+    machine: provisionMachine,
+    sessionStartBalance:
+      currentStatus.sessionStartBalance ?? parsed?.balanceUnits ?? currentStatus.balanceUnits,
+    ...(learnedRates ? { measuredRatesPerHour: learnedRates } : {}),
     stageLabel: `Colab ${effectiveGpuShort} · ${variantLabel}`,
     balanceUnits: parsed?.balanceUnits ?? currentStatus.balanceUnits,
     usageRatePerHour: parsed?.usageRatePerHour ?? 12.35,
@@ -1714,13 +1887,9 @@ export async function stopColabAiEngine(
 
   const colabBin = resolveColabBinary();
   stopLocalTunnel();
-  await runCommand(
-    'pkill',
-    ['-f', `127.0.0.1:${COLAB_QWEN_PORT}:127.0.0.1:${COLAB_QWEN_PORT}`],
-    {
-      timeoutMs: 5_000,
-    }
-  ).catch(() => undefined);
+  await runCommand('pkill', ['-f', `127.0.0.1:${COLAB_QWEN_PORT}:127.0.0.1:${COLAB_QWEN_PORT}`], {
+    timeoutMs: 5_000,
+  }).catch(() => undefined);
 
   // Yalnızca llama-server durdurulur; `colab stop` kesinlikle çağrılmaz.
   // Aynı anda oturumun gerçekten açık olup olmadığını doğrula.
@@ -1763,6 +1932,8 @@ export async function stopColabAiEngine(
       balanceUnits: parsedUsage?.balanceUnits ?? prev.balanceUnits,
       usageRatePerHour: parsedUsage?.usageRatePerHour ?? 0,
       activeSession: false,
+      machine: null,
+      sessionStartBalance: null,
       tunnelOpen: false,
       serverHealthy: false,
       hardware: null,
@@ -1844,9 +2015,7 @@ export function startColabComputeVm(options?: {
       aiStatus: prev.aiStatus === 'running' ? 'running' : 'stopped',
       autoStopNotice: null,
       stageLabel: options?.gpu
-        ? options.gpu === 'CPU'
-          ? 'Colab CPU işlem makinesi başlatılıyor...'
-          : `Colab ${options.gpu} işlem gücü başlatılıyor...`
+        ? `Colab ${colabMachineDisplayName(options.gpu)} başlatılıyor...`
         : 'Colab işlem gücü başlatılıyor...',
       error: null,
     });
@@ -1854,8 +2023,38 @@ export function startColabComputeVm(options?: {
     await ensureColabCliAvailable(colabBin);
 
     const sessionsRes = await execFileAsync(colabBin, ['sessions'], { timeoutMs: 25_000 });
-    const hasSession =
+    let hasSession =
       sessionsRes.code === 0 && new RegExp(`\\b${COLAB_QWEN_SESSION}\\b`).test(sessionsRes.stdout);
+    let openedMachine: ColabGpuTier | null = hasSession
+      ? parseColabSessionMachine(sessionsRes.stdout, COLAB_QWEN_SESSION)
+      : null;
+
+    // Başka bir makine açıkken farklı makine seçildiyse: açık olanı kapatıp seçileni aç.
+    if (hasSession && options?.gpu && openedMachine !== options.gpu) {
+      notify({
+        phase: 'starting_vm',
+        aiStatus: 'stopped',
+        stageLabel: `${openedMachine ? colabMachineDisplayName(openedMachine) : 'Açık makine'} kapatılıyor, ${colabMachineDisplayName(options.gpu)} açılacak...`,
+        error: null,
+      });
+      stopLocalTunnel();
+      await closeColabSshMaster(colabBin, COLAB_QWEN_SESSION).catch(() => undefined);
+      await execFileAsync(colabBin, ['stop', '-s', COLAB_QWEN_SESSION], {
+        timeoutMs: 45_000,
+      }).catch(() => undefined);
+      remoteActiveBackgroundJobs = 0;
+      emitStatus({
+        tunnelOpen: false,
+        serverHealthy: false,
+        hardware: null,
+        vmGuardActive: false,
+        machine: null,
+        sessionStartBalance: null,
+        lastAiActivityAt: null,
+      });
+      hasSession = false;
+      openedMachine = null;
+    }
 
     if (!hasSession) {
       const tiers: ColabGpuTier[] = options?.gpu
@@ -1871,19 +2070,15 @@ export function startColabComputeVm(options?: {
           phase: 'starting_vm',
           aiStatus: 'stopped',
           autoStopNotice: null,
-          stageLabel:
-            tier === 'CPU'
-              ? 'Colab CPU işlem makinesi açılıyor...'
-              : `Colab ${tier} işlem gücü açılıyor...`,
+          stageLabel: `Colab ${colabMachineDisplayName(tier)} açılıyor...`,
           error: null,
         });
-        const args =
-          tier === 'CPU'
-            ? ['new', '-s', COLAB_QWEN_SESSION]
-            : ['new', '-s', COLAB_QWEN_SESSION, '--gpu', tier];
-        const newRes = await execFileAsync(colabBin, args, { timeoutMs: 85_000 });
+        const newRes = await execFileAsync(colabBin, buildColabNewArgs(COLAB_QWEN_SESSION, tier), {
+          timeoutMs: 85_000,
+        });
         if (newRes.code === 0) {
           opened = true;
+          openedMachine = tier;
           break;
         }
         lastErr = (newRes.stderr || newRes.stdout).trim();
@@ -1917,11 +2112,27 @@ export function startColabComputeVm(options?: {
     ]);
 
     const parsed = usageRes.code === 0 ? parseColabUsage(usageRes.stdout) : null;
-    const gpuShort = hardware?.gpuShort ?? options?.gpu ?? 'GPU';
+    const machineLabel = openedMachine ? colabMachineDisplayName(openedMachine) : null;
+    const gpuShort =
+      machineLabel ??
+      hardware?.gpuShort ??
+      (options?.gpu ? colabMachineDisplayName(options.gpu) : 'GPU');
     const now = Date.now();
+    const learnedRates = learnMachineRate(
+      openedMachine,
+      parsed?.activeAssignments,
+      parsed?.usageRatePerHour
+    );
+    const machineFields: Partial<ColabQwenStatus> = {
+      machine: openedMachine,
+      sessionStartBalance:
+        currentStatus.sessionStartBalance ?? parsed?.balanceUnits ?? currentStatus.balanceUnits,
+      ...(learnedRates ? { measuredRatesPerHour: learnedRates } : {}),
+    };
 
     if (healthy) {
       return notify({
+        ...machineFields,
         phase: 'running',
         aiStatus: 'running',
         stageLabel: `Colab ${gpuShort} · ${variantDisplayLabel(currentStatus.variant)}`,
@@ -1940,6 +2151,7 @@ export function startColabComputeVm(options?: {
     }
 
     return notify({
+      ...machineFields,
       phase: 'compute_only',
       aiStatus: 'stopped',
       stageLabel: `Colab ${gpuShort} · Saf İşlem Gücü`,
@@ -1991,6 +2203,7 @@ export async function stopColabQwenRuntime(): Promise<ColabQwenStatus> {
     }
   ).catch(() => undefined);
   const colabBin = resolveColabBinary();
+  await closeColabSshMaster(colabBin, COLAB_QWEN_SESSION).catch(() => undefined);
   await execFileAsync(colabBin, ['stop', '--all'], { timeoutMs: 45_000 }).catch(() => undefined);
 
   const usageRes = await execFileAsync(colabBin, ['usage'], { timeoutMs: 15_000 }).catch(() => ({
@@ -2015,6 +2228,8 @@ export async function stopColabQwenRuntime(): Promise<ColabQwenStatus> {
     tunnelOpen: false,
     serverHealthy: false,
     hardware: stillActive ? currentStatus.hardware : null,
+    machine: stillActive ? currentStatus.machine : null,
+    sessionStartBalance: stillActive ? currentStatus.sessionStartBalance : null,
     vmGuardActive: false,
     activeComputeJobs: stillActive ? totalActiveComputeJobs() : 0,
     lastComputeActivityAt: stillActive ? currentStatus.lastComputeActivityAt : null,
