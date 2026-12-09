@@ -228,7 +228,8 @@ describe('remote surface allowlist', () => {
       /attachments/,
       /startLogin|sendLoginInput|loginOutput|cancelLogin|markUrlHandled/,
       // deleteQueuedPrompt yalnızca henüz gönderilmemiş sıradaki bir mesajı kaldırır.
-      /\.(delete(?!QueuedPrompt$)|install|update|uninstall|rename|setStatus|archive)/,
+      // tasks.deleteTask: tek sohbet silme; uzak yüzey seçenekleri zorlar (worktree ve dal korunur).
+      /\.(delete(?!QueuedPrompt$|Task$)|install|update|uninstall|rename|setStatus|archive)/,
       /exportRawAcpLog|exportAcpTranscript|terminate|switchView/,
       /getSettings|updateSettings|resolveInstallation/,
       /commit|push|pull|publish|stage|unstage|revert|applyHunk|mergeLocalBranch|renameCurrentBranch/i,
@@ -1087,6 +1088,35 @@ describe('remote surface allowlist', () => {
         code: 'UNKNOWN_PROCEDURE',
       });
     }
+  });
+
+  it('telefondan sohbet silmede kod klasörünü ve dalı her zaman korur', async () => {
+    const controllers: Record<string, Controller> = { ...allDomainSpies() };
+    const surface = createRemoteSurfaceController(controllers);
+    await expect(
+      surface.call('tasks.deleteTask', { projectId: 'p1', taskId: 't1' })
+    ).resolves.toBe('called');
+    expect(controllers.tasks!.call).toHaveBeenLastCalledWith(
+      'deleteTask',
+      {
+        projectId: 'p1',
+        taskId: 't1',
+        options: { deleteConversations: true, deleteWorktree: false, deleteBranch: false },
+      },
+      undefined
+    );
+    // Telefon seçenek gönderemez (ör. worktree/dal silme).
+    await expect(
+      surface.call('tasks.deleteTask', {
+        projectId: 'p1',
+        taskId: 't1',
+        options: { deleteWorktree: true },
+      })
+    ).rejects.toMatchObject({ code: 'CONTRACT_MISMATCH' });
+    // Toplu silme telefona açık değil.
+    await expect(
+      surface.call('tasks.deleteTasks', { projectId: 'p1', taskIds: ['t1'] })
+    ).rejects.toMatchObject({ code: 'UNKNOWN_PROCEDURE' });
   });
 
   it('guards heySovra endpoints strictly across main, heySovra and notifications channels', async () => {

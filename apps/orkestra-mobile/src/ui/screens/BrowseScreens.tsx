@@ -4,7 +4,6 @@ import {
   compactTime,
   conversationStatus,
   inboxStatusLabel,
-  isAttentionStatus,
   type InboxStatus,
 } from '@/core/inbox';
 import {
@@ -21,6 +20,7 @@ import {
   type TaskView,
 } from '@/core/mappers';
 import { triggerHaptic } from '@/core/native-bridge';
+import { DeleteChatRow } from '../DeleteChatRow';
 import { getSnooze, type TaskSnoozes } from '@/core/task-snoozes';
 import {
   MAC_UPDATE_REQUIRED_NOTE,
@@ -44,7 +44,6 @@ import {
   MessageSquareIcon,
   PinIcon,
   PlusIcon,
-  ShieldAlertIcon,
   SparklesIcon,
   TerminalIcon,
 } from '../icons';
@@ -220,20 +219,17 @@ export function TasksScreen(props: {
     });
     const byRecent = (a: TaskRowModel, b: TaskRowModel) =>
       Number(b.task.pinned) - Number(a.task.pinned) || b.lastAt - a.lastAt;
-    const attention: TaskRowModel[] = [];
     const working: TaskRowModel[] = [];
     const open: TaskRowModel[] = [];
     const snoozed: TaskRowModel[] = [];
     const closed: TaskRowModel[] = [];
     for (const row of rows) {
       if (row.snoozedUntil) snoozed.push(row);
-      else if (isAttentionStatus(row.status)) attention.push(row);
       else if (row.status === 'working') working.push(row);
       else if (row.closed) closed.push(row);
       else open.push(row);
     }
     return {
-      attention: attention.sort(byRecent),
       working: working.sort(byRecent),
       open: open.sort(byRecent),
       snoozed: snoozed.sort(byRecent),
@@ -275,11 +271,11 @@ export function TasksScreen(props: {
     });
   }
 
-  const renderRow = (row: TaskRowModel, attention = false) => (
+  const renderRow = (row: TaskRowModel) => (
     <TaskRow
       key={row.task.id}
       row={row}
-      attention={attention}
+      attention={false}
       onOpen={() => openTask(row)}
       onActions={() => setActionsFor(row)}
     />
@@ -319,20 +315,6 @@ export function TasksScreen(props: {
           </EmptyState>
         ) : null}
 
-        {groups.attention.length > 0 ? (
-          <Section
-            title={
-              <>
-                <ShieldAlertIcon size={15} /> Seni bekliyor
-              </>
-            }
-            count={groups.attention.length}
-            tone="warn"
-          >
-            <div className="home-attention">{groups.attention.map((r) => renderRow(r, true))}</div>
-          </Section>
-        ) : null}
-
         {groups.working.length > 0 ? (
           <Section
             title={
@@ -350,7 +332,7 @@ export function TasksScreen(props: {
         {groups.open.length > 0 ? (
           <Section
             title={
-              groups.attention.length > 0 || groups.working.length > 0
+              groups.working.length > 0
                 ? 'Diğer sohbetler'
                 : 'Sohbetler'
             }
@@ -426,6 +408,19 @@ export function TasksScreen(props: {
                 const row = actionsFor;
                 setActionsFor(null);
                 openTask(row);
+              }}
+            />
+            <DeleteChatRow
+              key={actionsFor.task.id}
+              conversationCount={actionsFor.convs.length}
+              onDelete={async () => {
+                const row = actionsFor;
+                await props.api.call('tasks.deleteTask', {
+                  projectId: row.task.projectId,
+                  taskId: row.task.id,
+                });
+                // Görev listesi canlı akıştan kendiliğinden güncellenir.
+                setActionsFor(null);
               }}
             />
           </div>

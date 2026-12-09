@@ -285,7 +285,11 @@ export function PanoScreen(props: {
     }
   }
 
-  const liveTotal = inbox.attention.length + inbox.working.length;
+  // Yalnız şu an gerçekten onay/yanıt bekleyen ajanlar (eski hata kayıtları burada görünmez).
+  const awaiting = [...inbox.pinned, ...inbox.groups.flatMap((g) => g.rows)].filter(
+    (row) => row.status === 'permission' || row.status === 'question'
+  );
+  const liveTotal = awaiting.length + inbox.working.length;
 
   return (
     <main className="sv-screen pano-screen">
@@ -339,24 +343,24 @@ export function PanoScreen(props: {
 
         {segment === 'agents' ? (
           <>
-            {inbox.attention.length === 0 && inbox.working.length === 0 && recentFinished.length === 0 ? (
+            {awaiting.length === 0 && inbox.working.length === 0 && recentFinished.length === 0 ? (
               <EmptyState icon={<LayoutGridIcon size={32} />} title="Şu an aktif ajan yok">
                 Bir sohbet veya Ajan Takımı başlattığında tüm onaylar, çalışan ajanlar ve hızlı kontroller burada toplanır.
               </EmptyState>
             ) : null}
 
-            {inbox.attention.length > 0 ? (
+            {awaiting.length > 0 ? (
               <Section
                 title={
                   <>
                     <ShieldAlertIcon size={15} /> Onay ve Yanıt Bekleyenler
                   </>
                 }
-                count={inbox.attention.length}
+                count={awaiting.length}
                 tone="warn"
               >
                 <div className="pano-stack">
-                  {inbox.attention.map((row) => (
+                  {awaiting.map((row) => (
                     <PanoAgentCard
                       key={row.key}
                       api={props.api}

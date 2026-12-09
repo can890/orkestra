@@ -122,6 +122,17 @@ const createProjectInput = z
     initGitRepository: z.boolean().optional(),
   })
   .strict();
+/**
+ * Telefondan sohbet (görev) silme. Seçenek kabul edilmez: uzak yüzey her zaman yalnız sohbet
+ * kayıtlarını siler; görevin çalışma klasörü (worktree) ve dalı telefondan asla silinmez.
+ */
+const deleteTaskRemoteInput = z
+  .object({
+    projectId: z.string().min(1).max(256),
+    taskId: z.string().min(1).max(256),
+  })
+  .strict();
+
 const createTaskInput = z
   .object({
     id: z.string().uuid(),
@@ -663,6 +674,7 @@ export const REMOTE_ALLOWED_PROCEDURES: Readonly<Record<string, Guard | null>> =
   'projects.createProject': guardWith(createProjectInput),
   'projects.ensureFreeChatProject': null,
   'tasks.createTask': guardWith(createTaskInput),
+  'tasks.deleteTask': guardWith(deleteTaskRemoteInput),
   'mementos.getSidebarSnoozes': guardWith(z.undefined()),
   'mementos.patchSidebarSnooze': guardWith(sidebarSnoozeInput),
   // Sohbet listeleri ve yeni ACP sohbeti başlatma
@@ -1169,6 +1181,13 @@ function createAllowlistController(
         typeof input === 'object'
       ) {
         forwardInput = { ...(input as Record<string, unknown>), channel: 'mobile' };
+      } else if (path === 'tasks.deleteTask' && input && typeof input === 'object') {
+        const record = input as Record<string, unknown>;
+        forwardInput = {
+          projectId: record['projectId'],
+          taskId: record['taskId'],
+          options: { deleteConversations: true, deleteWorktree: false, deleteBranch: false },
+        };
       } else if (path === 'heySovra.claimWake' && input && typeof input === 'object') {
         const record = input as Record<string, unknown>;
         forwardInput = {
