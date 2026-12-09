@@ -33,7 +33,11 @@ import {
   stopColabAiEngine,
   updateColabComputeConfig,
 } from './runtime';
-import { buildColabSshArgs } from './ssh';
+import {
+  buildColabSshArgs,
+  isRetryableColabSshTransportError,
+  runColabSshCommand,
+} from './ssh';
 
 const MIN = 60_000;
 const tempDirs: string[] = [];
@@ -374,15 +378,32 @@ describe('buildVmGuardianScript', () => {
 });
 
 describe('assertValidColabSessionName and buildColabSshArgs quoting', () => {
-  it('accepts valid session names and quotes colabBin with spaces plus session inside ProxyCommand', () => {
+  it('accepts valid session names, omits --force by default, and includes --force only when requested', () => {
     expect(assertValidColabSessionName('qwen4')).toBe('qwen4');
     expect(assertValidColabSessionName('colab_job-1.2')).toBe('colab_job-1.2');
 
-    const args = buildColabSshArgs('/Users/selim/My Tools/colab', 'qwen4');
-    const proxyOpt = args.find((arg) => arg.startsWith('ProxyCommand='));
-    expect(proxyOpt).toBe(
+    const defaultArgs = buildColabSshArgs('/Users/selim/My Tools/colab', 'qwen4');
+    const defaultProxyOpt = defaultArgs.find((arg) => arg.startsWith('ProxyCommand='));
+    expect(defaultProxyOpt).toBe(
+      "ProxyCommand='/Users/selim/My Tools/colab' ssh --proxy-mode -s 'qwen4'"
+    );
+    expect(defaultProxyOpt).not.toContain('--force');
+
+    const explicitNoForceArgs = buildColabSshArgs('/Users/selim/My Tools/colab', 'qwen4', [], {
+      force: false,
+    });
+    expect(explicitNoForceArgs.find((arg) => arg.startsWith('ProxyCommand='))).toBe(
+      "ProxyCommand='/Users/selim/My Tools/colab' ssh --proxy-mode -s 'qwen4'"
+    );
+
+    const forceArgs = buildColabSshArgs('/Users/selim/My Tools/colab', 'qwen4', ['-N'], {
+      force: true,
+    });
+    const forceProxyOpt = forceArgs.find((arg) => arg.startsWith('ProxyCommand='));
+    expect(forceProxyOpt).toBe(
       "ProxyCommand='/Users/selim/My Tools/colab' ssh --proxy-mode --force -s 'qwen4'"
     );
+    expect(forceArgs).toContain('-N');
   });
 
   it('rejects shell metacharacters and whitespace in session names', () => {
@@ -401,6 +422,190 @@ describe('assertValidColabSessionName and buildColabSshArgs quoting', () => {
         /Geçersiz Colab oturum adı/
       );
     }
+  });
+});
+
+describe('isRetryableColabSshTransportError and runColabSshCommand', () => {
+  it('classifies retryable SSH transport/daemon errors vs non-retryable runtime/script failures accurately', () => {
+    expect(
+      isRetryableColabSshTransportError({ code: 0, stdout: 'Connection refused', stderr: '' })
+    ).toBe(false);
+
+    const retryableSamples = [
+      { code: 1, stdout: '', stderr: 'HTTP 429 Too Many Requests' },
+      { code: 255, stdout: '', stderr: 'kex_exchange_identification: Connection closed by remote host' },
+      { code: 255, stdout: '', stderr: 'ssh_exchange_identification: read: Connection reset by peer' },
+      { code: 255, stdout: '', stderr: 'ssh: connect to host colab: Connection refused' },
+      { code: 255, stdout: '', stderr: 'client_loop: send disconnect: Broken pipe' },
+      { code: 1, stdout: '', stderr: 'Error: ssh session qwen4 already active' },
+      { code: 1, stdout: '', stderr: 'stale ssh daemon detected' },
+      { code: 255, stdout: '', stderr: 'ssh: Could not resolve hostname colab' },
+      { code: 255, stdout: '', stderr: 'ProxyCommand exited with status 1' },
+    ];
+    for (const sample of retryableSamples) {
+      expect(isRetryableColabSshTransportError(sample)).toBe(true);
+    }
+
+    const nonRetryableSamples = [
+      { code: 1, stdout: '', stderr: 'HTTP 404: endpoint not found' },
+      { code: 1, stdout: '', stderr: 'session qwen4 not found' },
+      { code: 1, stdout: '', stderr: 'ProxyCommand failed: 404 session not found' },
+      { code: 1, stdout: '', stderr: 'HTTP 401 Unauthorized' },
+      { code: 1, stdout: '', stderr: 'HTTP 403 Forbidden' },
+      { code: 1, stdout: '', stderr: 'Traceback (most recent call last):\nZeroDivisionError: division by zero' },
+      { code: 2, stdout: 'syntax error near unexpected token', stderr: '' },
+    ];
+    for (const sample of nonRetryableSamples) {
+      expect(isRetryableColabSshTransportError(sample)).toBe(false);
+    }
+  });
+
+  it('runs colab ssh without --force on the default happy path', async () => {
+    const runCommand = vi.fn(async () => ({ stdout: 'hello\n', stderr: '', code: 0 }));
+
+    const res = await runColabSshCommand('/usr/local/bin/colab', 'qwen4', ['echo hello'], {
+      timeoutMs: 12_000,
+      input: 'stdin-data',
+      runCommand,
+    });
+
+    expect(res).toEqual({ stdout: 'hello\n', stderr: '', code: 0 });
+    expect(runCommand).toHaveBeenCalledTimes(1);
+    expect(runCommand).toHaveBeenCalledWith(
+      '/usr/local/bin/colab',
+      ['ssh', '-s', 'qwen4', '--', 'echo hello'],
+      { timeoutMs: 12_000, input: 'stdin-data' }
+    );
+  });
+
+  it('does NOT retry with --force on normal remote script failure or missing/404 runtime', async () => {
+    const scriptFailRunner = vi.fn(async (_file: string, _args: string[]) => ({
+      stdout: '',
+      stderr: 'ValueError: invalid input',
+      code: 1,
+    }));
+    const scriptFailRes = await runColabSshCommand('/usr/local/bin/colab', 'qwen4', ['bash'], {
+      input: 'exit 1',
+      runCommand: scriptFailRunner,
+    });
+    expect(scriptFailRes.code).toBe(1);
+    expect(scriptFailRunner).toHaveBeenCalledTimes(1);
+    expect(scriptFailRunner.mock.calls[0]?.[1]).toEqual(['ssh', '-s', 'qwen4', '--', 'bash']);
+
+    const missingRuntimeRunner = vi.fn(async (_file: string, _args: string[]) => ({
+      stdout: '',
+      stderr: '404 endpoint not found: session qwen4 not found',
+      code: 1,
+    }));
+    const missingRuntimeRes = await runColabSshCommand('/usr/local/bin/colab', 'qwen4', ['bash'], {
+      runCommand: missingRuntimeRunner,
+    });
+    expect(missingRuntimeRes.code).toBe(1);
+    expect(missingRuntimeRunner).toHaveBeenCalledTimes(1);
+    expect(missingRuntimeRunner.mock.calls[0]?.[1]).toEqual(['ssh', '-s', 'qwen4', '--', 'bash']);
+  });
+
+  it('retries ONCE with --force on retryable SSH transport error and returns recovered output', async () => {
+    const runCommand = vi
+      .fn()
+      .mockResolvedValueOnce({
+        stdout: '',
+        stderr: 'kex_exchange_identification: Connection closed by remote host',
+        code: 255,
+      })
+      .mockResolvedValueOnce({
+        stdout: 'RECOVERED_OK\n',
+        stderr: '',
+        code: 0,
+      });
+
+    const res = await runColabSshCommand('/usr/local/bin/colab', 'qwen4', ['bash'], {
+      timeoutMs: 20_000,
+      input: 'echo RECOVERED_OK',
+      runCommand,
+    });
+
+    expect(res).toEqual({ stdout: 'RECOVERED_OK\n', stderr: '', code: 0 });
+    expect(runCommand).toHaveBeenCalledTimes(2);
+    expect(runCommand).toHaveBeenNthCalledWith(
+      1,
+      '/usr/local/bin/colab',
+      ['ssh', '-s', 'qwen4', '--', 'bash'],
+      { timeoutMs: 20_000, input: 'echo RECOVERED_OK' }
+    );
+    expect(runCommand).toHaveBeenNthCalledWith(
+      2,
+      '/usr/local/bin/colab',
+      ['ssh', '--force', '-s', 'qwen4', '--', 'bash'],
+      { timeoutMs: 20_000, input: 'echo RECOVERED_OK' }
+    );
+  });
+
+  it('respects allowForceFallback: false even on retryable transport errors', async () => {
+    const runCommand = vi.fn(async () => ({
+      stdout: '',
+      stderr: 'ssh: connect to host colab: Connection refused',
+      code: 255,
+    }));
+
+    const res = await runColabSshCommand('/usr/local/bin/colab', 'qwen4', ['echo hi'], {
+      allowForceFallback: false,
+      runCommand,
+    });
+
+    expect(res.code).toBe(255);
+    expect(runCommand).toHaveBeenCalledTimes(1);
+  });
+
+  it('coalesces concurrent --force recoveries per session so simultaneous failures do not kill each other', async () => {
+    let releaseForceCall!: () => void;
+    const forceBarrier = new Promise<void>((resolve) => {
+      releaseForceCall = resolve;
+    });
+    let initialAttempts = 0;
+    let releaseInitialFailures!: () => void;
+    const bothInitialFailed = new Promise<void>((resolve) => {
+      releaseInitialFailures = resolve;
+    });
+    const recordedCalls: string[][] = [];
+
+    const runCommand = vi.fn(async (_file: string, args: string[]) => {
+      recordedCalls.push([...args]);
+      const isForce = args.includes('--force');
+      const cmd = args[args.length - 1] ?? '';
+
+      if (isForce) {
+        await forceBarrier;
+        return { stdout: `FORCE_OK:${cmd}`, stderr: '', code: 0 };
+      }
+
+      if (initialAttempts < 2) {
+        initialAttempts += 1;
+        if (initialAttempts === 2) {
+          releaseInitialFailures();
+        }
+        await bothInitialFailed;
+        return { stdout: '', stderr: 'HTTP 429 Too Many Requests', code: 1 };
+      }
+
+      return { stdout: `RECOVERED_NON_FORCE:${cmd}`, stderr: '', code: 0 };
+    });
+
+    const p1 = runColabSshCommand('/usr/local/bin/colab', 'qwen4', ['cmd-1'], { runCommand });
+    const p2 = runColabSshCommand('/usr/local/bin/colab', 'qwen4', ['cmd-2'], { runCommand });
+
+    // Let both initial calls fail and enter recovery before releasing the single --force call.
+    await bothInitialFailed;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    releaseForceCall();
+
+    const [r1, r2] = await Promise.all([p1, p2]);
+    expect(r1).toEqual({ stdout: 'FORCE_OK:cmd-1', stderr: '', code: 0 });
+    expect(r2).toEqual({ stdout: 'RECOVERED_NON_FORCE:cmd-2', stderr: '', code: 0 });
+
+    const forceCalls = recordedCalls.filter((args) => args.includes('--force'));
+    expect(forceCalls).toHaveLength(1);
+    expect(recordedCalls).toHaveLength(4);
   });
 });
 

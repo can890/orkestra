@@ -24,6 +24,7 @@ import {
   inspectRemoteComputeActivityViaSsh,
   parseColabHardwareOutput,
   parseRemoteComputeActivityOutput,
+  runColabSshCommand,
   shellQuote,
   streamLocalFileOverSsh,
   type ColabHardwareInfo,
@@ -246,7 +247,7 @@ ${payload}
 
   beginColabComputeJob();
   try {
-    const res = await execFileAsync(colabBin, ['ssh', '--force', '-s', session, '--', 'bash'], {
+    const res = await runColabSshCommand(colabBin, session, ['bash'], {
       timeoutMs,
       input: remoteScript,
     });
@@ -326,7 +327,7 @@ echo "$JOB_PID" > ${shellQuote(pidPath)}
 echo "SOVRA_JOB_PID:$JOB_PID"
 `;
 
-  const res = await execFileAsync(colabBin, ['ssh', '--force', '-s', session, '--', 'bash'], {
+  const res = await runColabSshCommand(colabBin, session, ['bash'], {
     timeoutMs: 30_000,
     input: launchScript,
   });
@@ -481,7 +482,7 @@ results.sort(key=lambda x: x.get("startedAt") or 0, reverse=True)
 print(json.dumps({"jobs": results, "activeCount": active_count}))
 `;
 
-  const res = await execFileAsync(colabBin, ['ssh', '--force', '-s', session, '--', 'python3 -'], {
+  const res = await runColabSshCommand(colabBin, session, ['python3 -'], {
     timeoutMs: 25_000,
     input: inspectPy,
   });
@@ -564,7 +565,7 @@ echo "STOPPED:$JOB_PID"
 count_remaining
 `;
 
-  const res = await execFileAsync(colabBin, ['ssh', '--force', '-s', session, '--', 'bash'], {
+  const res = await runColabSshCommand(colabBin, session, ['bash'], {
     timeoutMs: 20_000,
     input: stopScript,
   });
@@ -943,11 +944,9 @@ export async function downloadFromColab(
   beginColabComputeJob();
   try {
     const probeCmd = `if [ -d ${shellQuote(remotePath)} ]; then echo "DIR"; elif [ -f ${shellQuote(remotePath)} ]; then echo "FILE"; else echo "MISSING"; fi`;
-    const probeRes = await execFileAsync(
-      colabBin,
-      ['ssh', '--force', '-s', session, '--', probeCmd],
-      { timeoutMs: 20_000 }
-    );
+    const probeRes = await runColabSshCommand(colabBin, session, [probeCmd], {
+      timeoutMs: 20_000,
+    });
     const kind = probeRes.stdout.trim();
     if (kind === 'MISSING' || probeRes.code !== 0) {
       throw new Error(`Colab üzerinde indirilecek yol bulunamadı: ${remotePath}`);

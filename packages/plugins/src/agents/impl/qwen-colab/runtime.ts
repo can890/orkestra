@@ -14,11 +14,13 @@ import {
   execFileAsync,
   inspectColabHardwareViaSsh,
   inspectRemoteComputeActivityViaSsh,
+  isRetryableColabSshTransportError,
   MAX_AI_IDLE_MINUTES,
   MAX_COMPUTE_IDLE_MINUTES,
   MIN_AI_IDLE_MINUTES,
   MIN_COMPUTE_IDLE_MINUTES,
   pushColabVmGuardianConfigViaSsh,
+  runColabSshCommand,
   streamLocalFileOverSsh,
   type ColabComputeConfig,
   type ColabGpuTier,
@@ -938,22 +940,24 @@ function stopLocalTunnel(): void {
   }
 }
 
-async function openLocalTunnel(colabBin: string): Promise<void> {
-  if (await checkLocalQwenServerHealth(1500)) return;
-  stopLocalTunnel();
-
+async function openLocalTunnelAttempt(colabBin: string, force: boolean): Promise<void> {
   await new Promise<void>((resolve, reject) => {
     let settled = false;
     const proc = spawn(
       'ssh',
       [
-        ...buildColabSshArgs(colabBin, COLAB_QWEN_SESSION, [
-          '-o',
-          'ExitOnForwardFailure=yes',
-          '-N',
-          '-L',
-          `127.0.0.1:${COLAB_QWEN_PORT}:127.0.0.1:${COLAB_QWEN_PORT}`,
-        ]),
+        ...buildColabSshArgs(
+          colabBin,
+          COLAB_QWEN_SESSION,
+          [
+            '-o',
+            'ExitOnForwardFailure=yes',
+            '-N',
+            '-L',
+            `127.0.0.1:${COLAB_QWEN_PORT}:127.0.0.1:${COLAB_QWEN_PORT}`,
+          ],
+          { force }
+        ),
         'root@colab',
       ],
       {
@@ -974,7 +978,12 @@ async function openLocalTunnel(colabBin: string): Promise<void> {
       }
       if (!settled) {
         settled = true;
-        reject(new Error(`Colab SSH tüneli kapandı (kod ${code ?? 'null'}): ${stderrBuf.trim()}`));
+        const err = new Error(
+          `Colab SSH tüneli kapandı (kod ${code ?? 'null'}): ${stderrBuf.trim()}`
+        ) as Error & { sshExitCode?: number; sshStderr?: string };
+        err.sshExitCode = code ?? 1;
+        err.sshStderr = stderrBuf;
+        reject(err);
       } else if (currentStatus.phase === 'running') {
         emitStatus({
           phase: currentStatus.activeSession ? 'compute_only' : 'stopped',
@@ -1008,11 +1017,39 @@ async function openLocalTunnel(colabBin: string): Promise<void> {
       if (!settled) {
         settled = true;
         stopLocalTunnel();
-        reject(new Error(`Colab tüneli üzerinden sunucuya ulaşılamadı: ${stderrBuf.trim()}`));
+        const err = new Error(
+          `Colab tüneli üzerinden sunucuya ulaşılamadı: ${stderrBuf.trim()}`
+        ) as Error & { sshExitCode?: number; sshStderr?: string };
+        err.sshExitCode = 1;
+        err.sshStderr = stderrBuf;
+        reject(err);
       }
     };
     void poll();
   });
+}
+
+async function openLocalTunnel(colabBin: string): Promise<void> {
+  if (await checkLocalQwenServerHealth(1500)) return;
+  stopLocalTunnel();
+  try {
+    await openLocalTunnelAttempt(colabBin, false);
+  } catch (err) {
+    const typed = err as Error & { sshExitCode?: number; sshStderr?: string };
+    if (
+      typeof typed.sshStderr === 'string' &&
+      isRetryableColabSshTransportError({
+        code: typed.sshExitCode ?? 1,
+        stdout: '',
+        stderr: typed.sshStderr,
+      })
+    ) {
+      stopLocalTunnel();
+      await openLocalTunnelAttempt(colabBin, true);
+      return;
+    }
+    throw err;
+  }
 }
 
 async function ensureColabCliAvailable(colabBin: string): Promise<void> {
@@ -1264,14 +1301,10 @@ async function runProvisionSequence(
     activeSession: true,
   });
 
-  const checkBin = await execFileAsync(
+  const checkBin = await runColabSshCommand(
     colabBin,
+    COLAB_QWEN_SESSION,
     [
-      'ssh',
-      '--force',
-      '-s',
-      COLAB_QWEN_SESSION,
-      '--',
       'CAP=$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader | head -n1 | tr -d " ."); VRAM=$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits | head -n1 | tr -d " "); GPU=$(nvidia-smi --query-gpu=name --format=csv,noheader | head -n1); echo "CAP:$CAP VRAM:$VRAM GPU:$GPU"; test -x /content/llama.cpp/build/bin/llama-server && echo OK',
     ],
     { timeoutMs: 30_000 }
@@ -1312,11 +1345,10 @@ cd llama.cpp
 cmake -B build -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=${cudaArch} -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF
 cmake --build build --config Release --target llama-server -j $(nproc)
 `;
-      const buildRes = await execFileAsync(
-        colabBin,
-        ['ssh', '--force', '-s', COLAB_QWEN_SESSION, '--', 'bash'],
-        { timeoutMs: 900_000, input: buildScript }
-      );
+      const buildRes = await runColabSshCommand(colabBin, COLAB_QWEN_SESSION, ['bash'], {
+        timeoutMs: 900_000,
+        input: buildScript,
+      });
       if (buildRes.code !== 0) {
         throw new Error(`Motor derlenemedi: ${(buildRes.stderr || buildRes.stdout).slice(-500)}`);
       }
@@ -1364,11 +1396,10 @@ if [ "${variant}" = "uncensored" ] && [ -f "${remoteLoraPath}" ]; then
 fi
 `;
 
-  const dlRes = await execFileAsync(
-    colabBin,
-    ['ssh', '--force', '-s', COLAB_QWEN_SESSION, '--', 'bash'],
-    { timeoutMs: 600_000, input: downloadScript }
-  );
+  const dlRes = await runColabSshCommand(colabBin, COLAB_QWEN_SESSION, ['bash'], {
+    timeoutMs: 600_000,
+    input: downloadScript,
+  });
   if (dlRes.code !== 0) {
     throw new Error(`Model indirilemedi: ${(dlRes.stderr || dlRes.stdout).slice(-500)}`);
   }
@@ -1485,11 +1516,10 @@ fi
 echo "READY"
 `;
 
-  const launchRes = await execFileAsync(
-    colabBin,
-    ['ssh', '--force', '-s', COLAB_QWEN_SESSION, '--', 'bash'],
-    { timeoutMs: 180_000, input: launchScript }
-  );
+  const launchRes = await runColabSshCommand(colabBin, COLAB_QWEN_SESSION, ['bash'], {
+    timeoutMs: 180_000,
+    input: launchScript,
+  });
   if (launchRes.code !== 0) {
     throw new Error(
       `Qwen 4 sunucusu başlatılamadı: ${(launchRes.stderr || launchRes.stdout).slice(-500)}`
@@ -1506,19 +1536,22 @@ echo "READY"
   await openLocalTunnel(colabBin);
   checkCancelled();
 
-  const [usageRes, hardware, guardOk] = await Promise.all([
+  const [usageRes, { hardware, guardOk }] = await Promise.all([
     execFileAsync(colabBin, ['usage'], { timeoutMs: 15_000 }).catch(() => ({
       stdout: '',
       stderr: '',
       code: 1,
     })),
-    inspectColabHardwareViaSsh(colabBin, COLAB_QWEN_SESSION),
-    deployColabVmGuardianViaSsh(colabBin, COLAB_QWEN_SESSION, {
-      computeIdleTimeoutMinutes: currentStatus.computeIdleTimeoutMinutes,
-      aiIdleTimeoutMinutes: currentStatus.aiIdleTimeoutMinutes,
-      touchComputeActivity: true,
-      touchAiActivity: true,
-    }),
+    (async () => {
+      const hw = await inspectColabHardwareViaSsh(colabBin, COLAB_QWEN_SESSION);
+      const ok = await deployColabVmGuardianViaSsh(colabBin, COLAB_QWEN_SESSION, {
+        computeIdleTimeoutMinutes: currentStatus.computeIdleTimeoutMinutes,
+        aiIdleTimeoutMinutes: currentStatus.aiIdleTimeoutMinutes,
+        touchComputeActivity: true,
+        touchAiActivity: true,
+      });
+      return { hardware: hw, guardOk: ok };
+    })(),
   ]);
   const parsed = usageRes.code === 0 ? parseColabUsage(usageRes.stdout) : null;
   const now = Date.now();
@@ -1702,17 +1735,11 @@ export async function stopColabAiEngine(
       stderr: '',
       code: 1,
     })),
-    runCommand(
+    runColabSshCommand(
       colabBin,
-      [
-        'ssh',
-        '--force',
-        '-s',
-        COLAB_QWEN_SESSION,
-        '--',
-        `pkill -x llama-server || true; rm -f ${COLAB_COMPUTE_DIR}/last_ai_activity`,
-      ],
-      { timeoutMs: 20_000 }
+      COLAB_QWEN_SESSION,
+      [`pkill -x llama-server || true; rm -f ${COLAB_COMPUTE_DIR}/last_ai_activity`],
+      { timeoutMs: 20_000, runCommand }
     ).catch(() => ({
       stdout: '',
       stderr: '',
@@ -1870,14 +1897,17 @@ export function startColabComputeVm(options?: {
       }
     }
 
-    const [hardware, guardOk, usageRes, healthy] = await Promise.all([
-      inspectColabHardwareViaSsh(colabBin, COLAB_QWEN_SESSION),
-      deployColabVmGuardianViaSsh(colabBin, COLAB_QWEN_SESSION, {
-        computeIdleTimeoutMinutes: currentStatus.computeIdleTimeoutMinutes,
-        aiIdleTimeoutMinutes: currentStatus.aiIdleTimeoutMinutes,
-        touchComputeActivity: true,
-        touchAiActivity: false,
-      }),
+    const [{ hardware, guardOk }, usageRes, healthy] = await Promise.all([
+      (async () => {
+        const hw = await inspectColabHardwareViaSsh(colabBin, COLAB_QWEN_SESSION);
+        const ok = await deployColabVmGuardianViaSsh(colabBin, COLAB_QWEN_SESSION, {
+          computeIdleTimeoutMinutes: currentStatus.computeIdleTimeoutMinutes,
+          aiIdleTimeoutMinutes: currentStatus.aiIdleTimeoutMinutes,
+          touchComputeActivity: true,
+          touchAiActivity: false,
+        });
+        return { hardware: hw, guardOk: ok };
+      })(),
       execFileAsync(colabBin, ['usage'], { timeoutMs: 15_000 }).catch(() => ({
         stdout: '',
         stderr: '',

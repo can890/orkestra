@@ -65,12 +65,14 @@ export function buildColabProcessEnv(
 export function buildColabSshArgs(
   colabBin: string,
   session: string,
-  extraArgs: string[] = []
+  extraArgs: string[] = [],
+  options?: { force?: boolean }
 ): string[] {
   const validSession = assertValidColabSessionName(session);
+  const forceFlag = options?.force === true ? ' --force' : '';
   return [
     '-o',
-    `ProxyCommand=${shellQuote(colabBin)} ssh --proxy-mode --force -s ${shellQuote(validSession)}`,
+    `ProxyCommand=${shellQuote(colabBin)} ssh --proxy-mode${forceFlag} -s ${shellQuote(validSession)}`,
     '-o',
     'StrictHostKeyChecking=no',
     '-o',
@@ -79,6 +81,90 @@ export function buildColabSshArgs(
     'ServerAliveInterval=30',
     ...extraArgs,
   ];
+}
+
+const NON_RETRYABLE_COLAB_SSH_ERROR_RE =
+  /\b(?:404|401|403)\b|endpoint not found|session\b[^\n]*\bnot found|not found|unauthorized|forbidden|authentication required|invalid credentials|no active sessions?/i;
+
+const RETRYABLE_COLAB_SSH_TRANSPORT_ERROR_RE =
+  /\b429\b|too many|kex_exchange_identification|ssh_exchange_identification|connection refused|connection reset|connection closed|broken pipe|ssh session[^\n]*already|stale ssh|could not resolve|proxycommand|banner exchange|connection timed out|client_loop:\s*send disconnect/i;
+
+const inFlightForceRecoveryBySession = new Map<string, Promise<void>>();
+
+export function isRetryableColabSshTransportError(res: {
+  code: number;
+  stdout: string;
+  stderr: string;
+}): boolean {
+  if (res.code === 0) return false;
+  const combined = `${res.stderr ?? ''}\n${res.stdout ?? ''}`;
+  if (NON_RETRYABLE_COLAB_SSH_ERROR_RE.test(combined)) {
+    return false;
+  }
+  return RETRYABLE_COLAB_SSH_TRANSPORT_ERROR_RE.test(combined);
+}
+
+export async function runColabSshCommand(
+  colabBin: string,
+  session: string,
+  remoteArgs: string[],
+  options: {
+    timeoutMs?: number;
+    input?: string;
+    allowForceFallback?: boolean;
+    runCommand?: typeof execFileAsync;
+  } = {}
+): Promise<{ stdout: string; stderr: string; code: number }> {
+  const validSession = assertValidColabSessionName(session);
+  const runCommand = options.runCommand ?? execFileAsync;
+  const execOptions = {
+    ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+    ...(options.input !== undefined ? { input: options.input } : {}),
+  };
+
+  const initialRes = await runCommand(
+    colabBin,
+    ['ssh', '-s', validSession, '--', ...remoteArgs],
+    execOptions
+  );
+
+  if (
+    initialRes.code === 0 ||
+    options.allowForceFallback === false ||
+    !isRetryableColabSshTransportError(initialRes)
+  ) {
+    return initialRes;
+  }
+
+  // Eşzamanlı başarısızlıklarda ikinci bir --force çağrısının yeni kurtarılan sshd'yi öldürmesini önle.
+  const activeForceRecovery = inFlightForceRecoveryBySession.get(validSession);
+  if (activeForceRecovery) {
+    await activeForceRecovery;
+    return await runCommand(
+      colabBin,
+      ['ssh', '-s', validSession, '--', ...remoteArgs],
+      execOptions
+    );
+  }
+
+  let releaseRecovery!: () => void;
+  const recoveryGuard = new Promise<void>((resolve) => {
+    releaseRecovery = resolve;
+  });
+  inFlightForceRecoveryBySession.set(validSession, recoveryGuard);
+
+  try {
+    return await runCommand(
+      colabBin,
+      ['ssh', '--force', '-s', validSession, '--', ...remoteArgs],
+      execOptions
+    );
+  } finally {
+    if (inFlightForceRecoveryBySession.get(validSession) === recoveryGuard) {
+      inFlightForceRecoveryBySession.delete(validSession);
+    }
+    releaseRecovery();
+  }
 }
 
 export function execFileAsync(
@@ -363,11 +449,7 @@ export async function inspectRemoteComputeActivityViaSsh(
   ].join('; ');
 
   try {
-    const res = await execFileAsync(
-      colabBin,
-      ['ssh', '--force', '-s', validSession, '--', probeCmd],
-      { timeoutMs }
-    );
+    const res = await runColabSshCommand(colabBin, validSession, [probeCmd], { timeoutMs });
     if (res.code !== 0) return null;
     return parseRemoteComputeActivityOutput(res.stdout);
   } catch {
@@ -388,13 +470,9 @@ export async function inspectColabHardwareViaSsh(
   ].join('; ');
 
   try {
-    const res = await execFileAsync(
-      colabBin,
-      ['ssh', '--force', '-s', validSession, '--', probeCmd],
-      {
-        timeoutMs: 15_000,
-      }
-    );
+    const res = await runColabSshCommand(colabBin, validSession, [probeCmd], {
+      timeoutMs: 15_000,
+    });
     if (res.code !== 0) return null;
     return parseColabHardwareOutput(res.stdout);
   } catch {
@@ -711,7 +789,7 @@ mv ${COLAB_COMPUTE_DIR}/config.json.tmp ${COLAB_COMPUTE_DIR}/config.json
 `;
   const validSession = assertValidColabSessionName(session);
   try {
-    const res = await execFileAsync(colabBin, ['ssh', '--force', '-s', validSession, '--', 'bash'], {
+    const res = await runColabSshCommand(colabBin, validSession, ['bash'], {
       timeoutMs: 15_000,
       input: script,
     });
@@ -778,7 +856,7 @@ echo "GUARD_OK"
 
   const validSession = assertValidColabSessionName(session);
   try {
-    const res = await execFileAsync(colabBin, ['ssh', '--force', '-s', validSession, '--', 'bash'], {
+    const res = await runColabSshCommand(colabBin, validSession, ['bash'], {
       timeoutMs: 25_000,
       input: deployScript,
     });
