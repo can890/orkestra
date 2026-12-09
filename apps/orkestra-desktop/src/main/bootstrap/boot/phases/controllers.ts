@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { Scope } from '@orkestra/shared/concurrency';
 import { encodeTopic, type Controller } from '@orkestra/wire/rpc';
+import { eq } from 'drizzle-orm';
 import type {
   CommandHubChatMessage,
   CommandHubChatSummary,
@@ -13,6 +14,7 @@ import {
   type DesktopControllerContext,
 } from '@core/manifests/node/controllers';
 import { desktopDomainContracts } from '@core/manifests/shared/domain-contracts';
+import { conversations } from '@core/services/app-db/node/schema';
 import type { DesktopRuntimes } from '@main/gateway/desktop-runtimes';
 import { appScope } from '../../core/app-scope';
 import { createDesktopWireOptions } from '../wiring';
@@ -69,7 +71,30 @@ export async function bootControllers(
           throw new Error(`ACP oturumu başlatılamadı (${stepName}): ${detail}`);
         }
       };
-      services.heySovra.setDispatchedConversationStarter(async (conversationId) => {
+      const ensureTaskWorkspaceReady = async (conversationId: string, knownTaskId?: string) => {
+        let taskId = knownTaskId?.trim() || '';
+        if (!taskId) {
+          const [row] = await database.db
+            .select({ taskId: conversations.taskId })
+            .from(conversations)
+            .where(eq(conversations.id, conversationId))
+            .limit(1);
+          taskId = row?.taskId?.trim() || '';
+        }
+        if (!taskId) return;
+        const provisioned = await services.taskService.provisionWorkspace(taskId);
+        if (!provisioned.success) {
+          const errDetail =
+            'message' in provisioned.error && typeof provisioned.error.message === 'string'
+              ? `${provisioned.error.type}: ${provisioned.error.message}`
+              : provisioned.error.type;
+          throw new Error(`Çalışma alanı hazırlanamadı (${errDetail})`);
+        }
+      };
+      services.heySovra.setDispatchedConversationStarter(async (conversationId, taskId) => {
+        // Yeni oluşturulan görevlerde worktree/çalışma alanı arka planda hazırlanmadan
+        // acp.attach çağrılırsa `missing-workspace` hatası oluşur; önce idempotent hazırlığı bekle.
+        await ensureTaskWorkspaceReady(conversationId, taskId);
         const attachResult = await conversationsController.call('acp.attach', { conversationId });
         assertRpcSuccess(attachResult, 'attach');
         // attach askıda kayıt oluşturur; loadHistory oturumu gerçekten uyandırıp ilk isteği çalıştırır.
@@ -81,6 +106,7 @@ export async function bootControllers(
       });
       services.heySovra.setConversationSteerer(async ({ conversationId, promptText }) => {
         try {
+          await ensureTaskWorkspaceReady(conversationId);
           const attachResult = await conversationsController.call('acp.attach', { conversationId });
           assertRpcSuccess(attachResult, 'attach');
           await conversationsController

@@ -172,6 +172,8 @@ export type CreateConversationsWireControllerOptions = Readonly<{
   sideChat?: SideChatPort;
   generateTaskTitle?: (prompt: string) => Promise<string | null>;
   sessionLaunchContexts: Pick<TaskSessionLaunchContextResolver, 'resolve'>;
+  /** Çalışma alanı henüz hazırlanmamış görevlerde (ör. mobil/saat/Hey Sovra) otomatik hazırlık tetikler. */
+  provisionTaskWorkspace?: (taskId: string) => Promise<void>;
   logger: Logger;
   projects: Pick<ProjectAttachmentManager, 'requireAttached'>;
   telemetry: TelemetryService;
@@ -236,7 +238,8 @@ export function createConversationsWireController(
         options.workspaceIdentity,
         options.db,
         options.getProviderEnv,
-        options.sessionLaunchContexts
+        options.sessionLaunchContexts,
+        options.provisionTaskWorkspace
       ));
   let orchestra: OrchestraService | null = null;
   let workflows: WorkflowService | null = null;
@@ -1368,7 +1371,8 @@ async function resolveConversationRuntimeTarget(
   workspaceIdentity: WorkspaceIdentityResolver,
   db: AppDb,
   getProviderEnv: ((providerId: string) => Promise<Record<string, string> | undefined>) | undefined,
-  sessionLaunchContexts: Pick<TaskSessionLaunchContextResolver, 'resolve'>
+  sessionLaunchContexts: Pick<TaskSessionLaunchContextResolver, 'resolve'>,
+  provisionTaskWorkspace?: (taskId: string) => Promise<void>
 ): Promise<ConversationRuntimeTarget> {
   const [row] = await db
     .select({
@@ -1394,7 +1398,13 @@ async function resolveConversationRuntimeTarget(
     throw new Error(`Conversation '${conversationId}' has no task link`);
   }
 
-  const identity = row.workspaceId ? await workspaceIdentity.resolve(row.workspaceId) : null;
+  let identity = row.workspaceId ? await workspaceIdentity.resolve(row.workspaceId) : null;
+  if (!identity?.path && row.type === 'acp' && provisionTaskWorkspace) {
+    await provisionTaskWorkspace(row.taskId);
+    if (row.workspaceId) {
+      identity = await workspaceIdentity.resolve(row.workspaceId);
+    }
+  }
   const acpConfig = row.config?.type === 'acp' ? row.config : undefined;
   const initialQueue =
     row.sessionId === null
@@ -1411,7 +1421,7 @@ async function resolveConversationRuntimeTarget(
       : workspacePath;
   // Resolve the ACP agent environment in main from provider and project/task settings. The
   // renderer supplies only a conversation id and cannot inject spawn variables.
-  const [providerEnv, launchContext] = await Promise.all([
+  const [providerEnv, initialLaunchContext] = await Promise.all([
     row.providerId && getProviderEnv ? getProviderEnv(row.providerId) : undefined,
     row.type === 'acp' && workspacePath
       ? sessionLaunchContexts.resolve({
@@ -1421,6 +1431,21 @@ async function resolveConversationRuntimeTarget(
         })
       : undefined,
   ]);
+  let launchContext = initialLaunchContext;
+  if (
+    launchContext &&
+    !launchContext.success &&
+    launchContext.error.type === 'missing-workspace' &&
+    provisionTaskWorkspace
+  ) {
+    // Mobil/saat veya arka plan Hey Sovra yeni worktree oluşturduysa ilk bağlanmada otomatik hazırla.
+    await provisionTaskWorkspace(row.taskId);
+    launchContext = await sessionLaunchContexts.resolve({
+      projectId: row.projectId,
+      taskId: row.taskId,
+      ...(row.workspaceId ? { workspaceId: row.workspaceId } : {}),
+    });
+  }
   if (launchContext && !launchContext.success) {
     throw new Error(`Could not resolve task session launch context: ${launchContext.error.type}`);
   }

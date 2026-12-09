@@ -243,13 +243,17 @@ export async function prepareCreateTask(
         message: 'The project repository workspace was not found.',
       });
     }
-    const preservePatterns = await resolveProjectPreservePatterns(project, repositoryWorkspaceId);
-    if (preservePatterns === null) {
+    const resolvedRepoConfig = await resolveProjectPreservePatternsWithCanonicalId(
+      project,
+      repositoryWorkspaceId
+    );
+    if (!resolvedRepoConfig) {
       return err({
         type: 'provision-failed',
         message: 'The project configuration could not be resolved.',
       });
     }
+    const { preservePatterns, canonicalRepositoryWorkspaceId } = resolvedRepoConfig;
 
     const isRemote = project.host.type === 'remote';
     const location = isRemote ? 'remote' : 'local';
@@ -309,7 +313,7 @@ export async function prepareCreateTask(
     };
     registryCreate = {
       host: project.host,
-      repositoryWorkspaceId,
+      repositoryWorkspaceId: canonicalRepositoryWorkspaceId,
       repositoryPath: project.repoPath,
       workspaceId,
       branch: gitPlan.branch,
@@ -439,14 +443,47 @@ export async function prepareCreateTask(
   });
 }
 
-export async function resolveProjectPreservePatterns(
-  project: Pick<ProjectProvider, 'workspaceRegistry'>,
+async function resolveProjectPreservePatternsWithCanonicalId(
+  project: Pick<ProjectProvider, 'workspaceRegistry'> & Partial<Pick<ProjectProvider, 'repoPath'>>,
   repositoryWorkspaceId: string
-): Promise<string[] | null> {
-  const config = await project.workspaceRegistry.getProjectConfig({
+): Promise<{ preservePatterns: string[]; canonicalRepositoryWorkspaceId: string } | null> {
+  let config = await project.workspaceRegistry.getProjectConfig({
     workspaceId: repositoryWorkspaceId,
   });
-  return config.success ? config.data.resolved.preservePatterns.value : null;
+  let canonicalRepositoryWorkspaceId = repositoryWorkspaceId;
+  if (
+    !config.success &&
+    project.repoPath &&
+    typeof project.workspaceRegistry.createWorkspace === 'function'
+  ) {
+    const ensured = await project.workspaceRegistry.createWorkspace({
+      workspaceId: repositoryWorkspaceId,
+      path: project.repoPath,
+    });
+    if (ensured.success) {
+      canonicalRepositoryWorkspaceId = ensured.data.id;
+      config = await project.workspaceRegistry.getProjectConfig({
+        workspaceId: canonicalRepositoryWorkspaceId,
+      });
+    }
+  }
+  return config.success
+    ? {
+        preservePatterns: config.data.resolved.preservePatterns.value,
+        canonicalRepositoryWorkspaceId,
+      }
+    : null;
+}
+
+export async function resolveProjectPreservePatterns(
+  project: Pick<ProjectProvider, 'workspaceRegistry'> & Partial<Pick<ProjectProvider, 'repoPath'>>,
+  repositoryWorkspaceId: string
+): Promise<string[] | null> {
+  const resolved = await resolveProjectPreservePatternsWithCanonicalId(
+    project,
+    repositoryWorkspaceId
+  );
+  return resolved ? resolved.preservePatterns : null;
 }
 
 /**

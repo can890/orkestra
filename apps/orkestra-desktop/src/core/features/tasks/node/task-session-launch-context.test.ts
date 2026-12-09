@@ -157,6 +157,101 @@ describe('TaskSessionLaunchContextResolver', () => {
     });
     expect(requireAttached).not.toHaveBeenCalled();
   });
+
+  it('reconciles a mismatched host registry workspace id via createWorkspace before failing', async () => {
+    const identity = {
+      workspaceId: 'local-stale-ws',
+      projectId: 'project-1',
+      host: { type: 'local', id: 'local' } as const,
+      path: '/home/selim/projects/cansellerai',
+    };
+    const getProjectConfig = vi.fn(async ({ workspaceId }: { workspaceId: string }) => {
+      if (workspaceId === 'canonical-host-ws') {
+        return ok({
+          resolved: {
+            shellSetup: { value: 'export CAN=1', from: 'team' as const },
+            env: { value: { FOO: 'bar' }, from: 'personal' as const },
+          },
+        });
+      }
+      return {
+        success: false as const,
+        error: { type: 'workspace-not-found' as const, workspaceId },
+      };
+    });
+    const createWorkspace = vi.fn(async () =>
+      ok({
+        id: 'canonical-host-ws',
+        path: identity.path,
+      })
+    );
+    const settings = {
+      resolveTmux: vi.fn(async () => ({
+        value: false,
+        provenance: { kind: 'set' as const },
+      })),
+      getStoredGitSettings: vi.fn(async () => ({
+        defaultBranch: { remote: null, branch: 'main' },
+      })),
+      getPlacementContext: vi.fn(async () => ({
+        hostWorktreeRoot: null,
+        builtInWorktreeRoot: '/tmp/worktrees',
+        homeDirectory: '/tmp',
+        hostTmux: null,
+        appDefaultTmux: false,
+      })),
+    };
+    const repoFacts = {
+      get: vi.fn(async () => ({ remotes: [], localBranches: ['main'] })),
+    };
+    const resolver = new TaskSessionLaunchContextResolver({
+      db: {
+        select: vi.fn(() =>
+          selecting({
+            id: 'task-1',
+            projectId: 'project-1',
+            workspaceId: 'local-stale-ws',
+            name: 'Son durumu kontrol et',
+          })
+        ),
+      } as never,
+      projects: {
+        requireAttached: vi.fn(() =>
+          ok({
+            repoPath: identity.path,
+            settings,
+            repoFacts,
+          } as never)
+        ),
+      },
+      runtimes: {
+        client: vi.fn(async () =>
+          ok({ workspaceRegistry: { getProjectConfig, createWorkspace } } as never)
+        ),
+      },
+      workspaceIdentity: { resolve: vi.fn(async () => identity) },
+    });
+
+    const result = await resolver.resolve({
+      projectId: 'project-1',
+      taskId: 'task-1',
+      workspaceId: 'local-stale-ws',
+    });
+
+    expect(createWorkspace).toHaveBeenCalledWith({
+      workspaceId: 'local-stale-ws',
+      path: identity.path,
+    });
+    expect(getProjectConfig).toHaveBeenNthCalledWith(1, { workspaceId: 'local-stale-ws' });
+    expect(getProjectConfig).toHaveBeenNthCalledWith(2, { workspaceId: 'canonical-host-ws' });
+    expect(result).toMatchObject({
+      success: true,
+      data: {
+        shellSetup: 'export CAN=1',
+        env: { FOO: 'bar' },
+      },
+    });
+  });
 });
 
 function selecting<T>(row: T) {

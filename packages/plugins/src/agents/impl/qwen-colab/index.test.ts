@@ -11,6 +11,8 @@ import {
   COLAB_QWEN_UNCENSORED_MODEL_ID,
   isStopMachineIntent,
   parseColabUsage,
+  patchQwen4ChatTemplate,
+  resolveCachedChatTemplate,
   variantFromModelId,
 } from './runtime';
 
@@ -67,6 +69,18 @@ describe('qwen-colab plugin', () => {
     expect(isStopMachineIntent('/colab-kapat')).toBe(true);
     expect(isStopMachineIntent('gpu kapat')).toBe(true);
     expect(isStopMachineIntent('Bu dosyadaki sunucu kapatma fonksiyonunu düzelt')).toBe(false);
+  });
+
+  it('patches Qwen 4 chat template so tool_reference content blocks never trigger 500 errors', () => {
+    const sample =
+      "{%- else -%}{{- raise_exception('Unexpected content part type ' ~ item.get('type') ~ '. Supported types are text, image, image_url, video, video_url, audio and audio_url.') -}}{%- endif -%}";
+    const patched = patchQwen4ChatTemplate(sample);
+    expect(patched).not.toContain('raise_exception');
+    expect(patched).toContain("item.get('type') == 'tool_reference'");
+    expect(patchQwen4ChatTemplate(patched)).toBe(patched);
+    expect(resolveCachedChatTemplate({ HOME: '/tmp/test-home' })).toBe(
+      '/tmp/test-home/.local/share/sovra-colab-qwen4/qwen4-chat-template.jinja'
+    );
   });
 
   it('exposes expected metadata', () => {

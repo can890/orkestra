@@ -15,19 +15,20 @@ public final class WakeWordMatcher {
     private static final Locale TR = new Locale("tr", "TR");
 
     private static final Set<String> WAKE_PREFIXES = new HashSet<>(Arrays.asList(
-            "hey", "ey", "he", "hay", "hei", "hee", "merhaba", "selam", "alo"));
+            "hey", "ey", "he", "hay", "hei", "hee", "hi", "merhaba", "selam", "alo"));
 
     private static final Set<String> SOVRA_VARIANTS = new HashSet<>(Arrays.asList(
-            "sovra", "sonra", "sofra", "sorva", "savra", "sora", "sobra", "sevra",
+            "sovra", "sovvra", "sovram", "sonra", "sofra", "sorva", "savra", "sora", "sobra", "sevra",
             "sovre", "sopra", "sovro", "sovri", "sohra", "suvra", "zovra", "sabra",
-            "sova", "sovran", "sovray", "sofraya", "sovraya"));
+            "sova", "sovran", "sovray", "sofraya", "sovraya", "sahra", "semra", "soma",
+            "sonradan", "sofrada", "sofradan"));
 
     private static final Set<String> LEAD_IN_FILLERS = new HashSet<>(Arrays.asList(
             "ya", "yahu", "sey", "ee", "eee", "aa", "aaa", "hmm", "hm", "bi", "bir",
             "tamam", "peki", "simdi", "bak", "dinle", "lutfen"));
 
     private static final Set<String> AMBIGUOUS_SOVRA_TOKENS = new HashSet<>(Arrays.asList(
-            "sonra", "sofra", "sora", "sofraya"));
+            "sonra", "sofra", "sora", "sofraya", "sahra", "semra", "soma", "sonradan", "sofrada", "sofradan"));
 
     private static final int MAX_PREFIX_LEAD_WORDS = 2;
 
@@ -137,20 +138,28 @@ public final class WakeWordMatcher {
         }
 
         for (int i = 0; i + 1 < tokens.size(); i++) {
-            if (!isAllowedStartPosition(trimmed, tokens, i)) continue;
             Token first = tokens.get(i);
             Token second = tokens.get(i + 1);
             if (!WAKE_PREFIXES.contains(first.norm)) continue;
             if (!isSovraToken(second.norm)) continue;
-            if (AMBIGUOUS_SOVRA_TOKENS.contains(second.norm) && isGreetingPrefix(first.norm)) {
+            if (AMBIGUOUS_SOVRA_TOKENS.contains(second.norm)
+                    && (isGreetingPrefix(first.norm) || "e".equals(first.norm))) {
                 continue;
             }
-            if ("he".equals(first.norm) && "sonra".equals(second.norm)) {
+            if (!isAllowedStartPosition(trimmed, tokens, i) && AMBIGUOUS_SOVRA_TOKENS.contains(second.norm)
+                    && !"hey".equals(first.norm) && !"ey".equals(first.norm)) {
                 continue;
             }
             String matchedPhrase = trimmed.substring(first.start, second.end);
             String command = extractCommandAfter(trimmed, second.end);
             return MatchResult.matched(matchedPhrase, command);
+        }
+
+        // Cümle başında doğrudan "Sovra, <komut>" veya tek başına net "Sovra"
+        Token head = tokens.get(0);
+        if ("sovra".equals(head.norm) || "sovvra".equals(head.norm) || "sovram".equals(head.norm)) {
+            String command = extractCommandAfter(trimmed, head.end);
+            return MatchResult.matched(head.raw, command);
         }
         return MatchResult.noMatch();
     }
@@ -266,11 +275,15 @@ public final class WakeWordMatcher {
 
     private static boolean isJoinedWakeToken(String norm) {
         return "heysovra".equals(norm)
+                || "heysovvra".equals(norm)
                 || "eysovra".equals(norm)
+                || "hesovra".equals(norm)
                 || "heysonra".equals(norm)
                 || "heysofra".equals(norm)
                 || "heysorva".equals(norm)
-                || "haysovra".equals(norm);
+                || "haysovra".equals(norm)
+                || "sovra".equals(norm)
+                || "sovvra".equals(norm);
     }
 
     static boolean isSovraToken(String norm) {

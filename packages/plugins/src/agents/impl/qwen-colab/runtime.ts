@@ -1,5 +1,5 @@
 import { spawn, execFile, type ChildProcess } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { createReadStream, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 
@@ -13,6 +13,11 @@ export const COLAB_QWEN_MODEL_ID = COLAB_QWEN_ORIGINAL_MODEL_ID;
 export const COLAB_QWEN_BASE_REPO = 'unsloth/Qwen4-35B-A3B-GGUF';
 export const COLAB_QWEN_LORA_REPO = 'OS-Software/Qwen4-35B-A3B-Uncensored-Heretic-v2-GGUF';
 export const COLAB_QWEN_LORA_FILE = 'lora/Qwen4-35B-A3B-Uncensored-Heretic-v2-LoRA.gguf';
+export const COLAB_QWEN_REMOTE_TEMPLATE_PATH = '/content/models/qwen4-chat-template.jinja';
+const QWEN4_UNEXPECTED_PART_RAISE =
+  "{{- raise_exception('Unexpected content part type ' ~ item.get('type') ~ '. Supported types are text, image, image_url, video, video_url, audio and audio_url.') -}}";
+const QWEN4_SAFE_PART_FALLBACK =
+  "{%- if item is mapping and item.get('type') == 'tool_reference' -%}{{- '[tool_reference: ' ~ (item.get('tool_name') or item.get('name') or (item | tojson)) ~ ']' -}}{%- elif item is mapping and item.get('text') -%}{{- item.get('text') -}}{%- else -%}{{- item | tojson -}}{%- endif -%}";
 export const COLAB_QWEN_MODEL_FILES_Q8 = [
   'Q8_0/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf',
   'Q8_0/Qwen4-35B-A3B-Q8_0-00002-of-00002.gguf',
@@ -205,6 +210,20 @@ export function resolveCachedHereticLora(
   return join(home, '.local', 'share', 'sovra-colab-qwen4', 'Qwen4-35B-A3B-Uncensored-Heretic-v2-LoRA.gguf');
 }
 
+export function resolveCachedChatTemplate(
+  env: Record<string, string | undefined> = process.env
+): string {
+  const home = env.HOME || homedir();
+  return join(home, '.local', 'share', 'sovra-colab-qwen4', 'qwen4-chat-template.jinja');
+}
+
+export function patchQwen4ChatTemplate(template: string): string {
+  if (!template.includes(QWEN4_UNEXPECTED_PART_RAISE)) {
+    return template;
+  }
+  return template.replace(QWEN4_UNEXPECTED_PART_RAISE, QWEN4_SAFE_PART_FALLBACK);
+}
+
 export function parseColabUsage(output: string): {
   balanceUnits: number | null;
   usageRatePerHour: number | null;
@@ -264,6 +283,91 @@ function execFileAsync(
       child.stdin.end();
     }
     child.on('error', reject);
+  });
+}
+
+function streamLocalFileOverSsh(
+  colabBin: string,
+  localFilePath: string,
+  remoteCommand: string,
+  timeoutMs = 180_000
+): Promise<{ stdout: string; stderr: string; code: number }> {
+  return new Promise((resolve, reject) => {
+    let stdout = '';
+    let stderr = '';
+    let settled = false;
+
+    const child = spawn(
+      'ssh',
+      [
+        '-o',
+        `ProxyCommand=${colabBin} ssh --proxy-mode --force -s ${COLAB_QWEN_SESSION}`,
+        '-o',
+        'StrictHostKeyChecking=no',
+        '-o',
+        'UserKnownHostsFile=/dev/null',
+        '-o',
+        'ServerAliveInterval=30',
+        'root@colab',
+        remoteCommand,
+      ],
+      {
+        stdio: ['pipe', 'pipe', 'pipe'],
+        env: {
+          ...process.env,
+          PATH: `${join(homedir(), '.local', 'bin')}:/opt/homebrew/bin:/usr/local/bin:${process.env.PATH ?? ''}`,
+        },
+      }
+    );
+
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      try {
+        child.kill('SIGTERM');
+      } catch {
+        // Süreç kapanmış olabilir.
+      }
+      resolve({ stdout, stderr: `${stderr}\nSSH dosya aktarımı zaman aşımına uğradı.`, code: 1 });
+    }, timeoutMs);
+
+    child.stdout.on('data', (chunk: Buffer) => {
+      stdout += chunk.toString('utf8');
+    });
+    child.stderr.on('data', (chunk: Buffer) => {
+      stderr += chunk.toString('utf8');
+    });
+    child.on('error', (err) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(err);
+    });
+    child.on('close', (code) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve({ stdout, stderr, code: code ?? 1 });
+    });
+
+    const stream = createReadStream(localFilePath);
+    stream.on('error', (err) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try {
+        child.kill('SIGTERM');
+      } catch {
+        // Süreç kapanmış olabilir.
+      }
+      reject(err);
+    });
+    if (child.stdin) {
+      child.stdin.on('error', () => {
+        // Uzak taraf bağlantıyı erken kapattıysa close olayı sonucu bildirir.
+      });
+      stream.pipe(child.stdin);
+    }
   });
 }
 
@@ -540,28 +644,14 @@ async function runProvisionSequence(
   if (!checkBin.stdout.includes('OK')) {
     const cachedArchive = resolveCachedEngineArchive(cudaArch);
     if ((cudaArch === '120' || cudaArch === '80') && existsSync(cachedArchive)) {
-      const upRes = await execFileAsync(
+      const upRes = await streamLocalFileOverSsh(
         colabBin,
-        ['upload', '-s', COLAB_QWEN_SESSION, cachedArchive, '/tmp/llama-engine.tar.gz'],
-        { timeoutMs: 180_000 }
+        cachedArchive,
+        'mkdir -p /content/llama.cpp/build && tar -xzf - -C /content/llama.cpp/build',
+        180_000
       );
       if (upRes.code !== 0) {
         throw new Error(`Hazır motor yüklenemedi: ${(upRes.stderr || upRes.stdout).trim()}`);
-      }
-      const extractRes = await execFileAsync(
-        colabBin,
-        [
-          'ssh',
-          '--force',
-          '-s',
-          COLAB_QWEN_SESSION,
-          '--',
-          'mkdir -p /content/llama.cpp/build && tar -xzf /tmp/llama-engine.tar.gz -C /content/llama.cpp/build && rm -f /tmp/llama-engine.tar.gz',
-        ],
-        { timeoutMs: 60_000 }
-      );
-      if (extractRes.code !== 0) {
-        throw new Error(`Motor arşivi açılamadı: ${(extractRes.stderr || extractRes.stdout).trim()}`);
       }
     } else {
       notify({
@@ -648,13 +738,29 @@ fi
       phase: 'downloading_model',
       stageLabel: 'Sansürsüz Heretic v2 yaması Mac yedeğinden yükleniyor...',
     });
-    const upLora = await execFileAsync(
+    const upLora = await streamLocalFileOverSsh(
       colabBin,
-      ['upload', '-s', COLAB_QWEN_SESSION, localLora, remoteLoraPath],
-      { timeoutMs: 240_000 }
+      localLora,
+      `mkdir -p ${loraDir}/lora && cat > ${remoteLoraPath}`,
+      240_000
     );
     if (upLora.code !== 0) {
       throw new Error(`Yerel Heretic v2 yaması yüklenemedi: ${(upLora.stderr || upLora.stdout).trim()}`);
+    }
+  }
+  checkCancelled();
+
+  // Claude Code tool_reference bloklarında 500 hatasını önleyen uyumlu Qwen 4 sohbet şablonunu yükle.
+  const localTemplate = resolveCachedChatTemplate();
+  if (existsSync(localTemplate)) {
+    const tplRes = await streamLocalFileOverSsh(
+      colabBin,
+      localTemplate,
+      `mkdir -p /content/models && cat > ${COLAB_QWEN_REMOTE_TEMPLATE_PATH}`,
+      45_000
+    );
+    if (tplRes.code !== 0) {
+      // Şablon yüklenemezse uzak sunucu başlangıçta kendini otomatik yamayacak.
     }
   }
   checkCancelled();
@@ -669,35 +775,61 @@ fi
     variant === 'uncensored' ? COLAB_QWEN_UNCENSORED_MODEL_ID : COLAB_QWEN_ORIGINAL_MODEL_ID;
   const launchScript = `
 set -e
-pkill -x llama-server || true
-sleep 1
-nohup /content/llama.cpp/build/bin/llama-server \
-  -m ${baseDir}/${modelFiles[0]} \
-  --mmproj ${baseDir}/${modelFiles[2]} \
-  ${loraFlag} \
-  -ngl 999 \
-  -fa on \
-  -ctk q8_0 -ctv q8_0 \
-  -c 131072 \
-  -np ${useCompactQuant ? 2 : 4} \
-  --host 127.0.0.1 --port ${COLAB_QWEN_PORT} \
-  --alias ${aliasId} \
-  --jinja \
-  > /content/llama-server.log 2>&1 < /dev/null &
+start_llama_server() {
+  local tpl_flag=""
+  if [ -s "${COLAB_QWEN_REMOTE_TEMPLATE_PATH}" ]; then
+    tpl_flag="--chat-template-file ${COLAB_QWEN_REMOTE_TEMPLATE_PATH}"
+  fi
+  pkill -x llama-server || true
+  sleep 1
+  nohup /content/llama.cpp/build/bin/llama-server \
+    -m ${baseDir}/${modelFiles[0]} \
+    --mmproj ${baseDir}/${modelFiles[2]} \
+    ${loraFlag} \
+    $tpl_flag \
+    -ngl 999 \
+    -fa on \
+    -ctk q8_0 -ctv q8_0 \
+    -c 131072 \
+    -np ${useCompactQuant ? 2 : 4} \
+    --host 127.0.0.1 --port ${COLAB_QWEN_PORT} \
+    --alias ${aliasId} \
+    --jinja \
+    > /content/llama-server.log 2>&1 < /dev/null &
 
-for i in $(seq 1 60); do
-  if curl -sf http://127.0.0.1:${COLAB_QWEN_PORT}/health | grep -q ok; then
-    echo "READY"
-    exit 0
+  for i in $(seq 1 60); do
+    if curl -sf http://127.0.0.1:${COLAB_QWEN_PORT}/health | grep -q ok; then
+      return 0
+    fi
+    if ! pgrep -x llama-server >/dev/null; then
+      tail -n 30 /content/llama-server.log
+      return 1
+    fi
+    sleep 2
+  done
+  echo "SERVER_START_TIMEOUT"
+  return 1
+}
+
+start_llama_server
+
+# Yerel şablon yedeği yoksa sunucunun kendi GGUF şablonunu tool_reference uyumlu yamala ve yenile.
+if [ ! -s "${COLAB_QWEN_REMOTE_TEMPLATE_PATH}" ]; then
+  python3 - << 'PYPATCH'
+import json, urllib.request
+data = json.loads(urllib.request.urlopen("http://127.0.0.1:${COLAB_QWEN_PORT}/props", timeout=10).read().decode("utf-8"))
+tpl = data.get("chat_template", "")
+old = ${JSON.stringify(QWEN4_UNEXPECTED_PART_RAISE)}
+new = ${JSON.stringify(QWEN4_SAFE_PART_FALLBACK)}
+if old in tpl:
+    open("${COLAB_QWEN_REMOTE_TEMPLATE_PATH}", "w").write(tpl.replace(old, new, 1))
+PYPATCH
+  if [ -s "${COLAB_QWEN_REMOTE_TEMPLATE_PATH}" ]; then
+    start_llama_server
   fi
-  if ! pgrep -x llama-server >/dev/null; then
-    tail -n 30 /content/llama-server.log
-    exit 1
-  fi
-  sleep 2
-done
-echo "SERVER_START_TIMEOUT"
-exit 1
+fi
+
+echo "READY"
 `;
 
   const launchRes = await execFileAsync(

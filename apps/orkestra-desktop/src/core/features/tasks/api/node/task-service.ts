@@ -351,13 +351,25 @@ export class TaskService implements Hookable<TaskLifecycleHooks> {
     });
   }
 
-  /** Activates one already-registered Workspace; unknown identity is an invariant failure. */
+  /** Activates one already-registered Workspace; reconciles canonical host registry IDs on path match. */
   private async activateOnRegistry(
-    registry: Pick<HostRuntimesClient['workspaceRegistry'], 'activateWorkspace'>,
+    registry: Pick<HostRuntimesClient['workspaceRegistry'], 'activateWorkspace'> &
+      Partial<Pick<HostRuntimesClient['workspaceRegistry'], 'createWorkspace'>>,
     workspaceId: string,
-    _workspacePath: string
+    workspacePath: string
   ): Promise<Result<void, ProvisionWorkspaceError>> {
-    const activated = await registry.activateWorkspace({ workspaceId });
+    let activated = await registry.activateWorkspace({ workspaceId });
+    if (
+      !activated.success &&
+      activated.error.type === 'workspace-not-found' &&
+      workspacePath &&
+      typeof registry.createWorkspace === 'function'
+    ) {
+      const ensured = await registry.createWorkspace({ workspaceId, path: workspacePath });
+      if (ensured.success) {
+        activated = await registry.activateWorkspace({ workspaceId: ensured.data.id });
+      }
+    }
     if (activated.success) return ok(undefined);
     if (activated.error.type === 'workspace-missing') {
       return err({ type: 'missing-workspace' });
