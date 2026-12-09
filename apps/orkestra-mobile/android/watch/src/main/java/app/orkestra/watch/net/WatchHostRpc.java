@@ -45,6 +45,7 @@ public final class WatchHostRpc {
     public static final String SEND_MESSAGE_PATH = "heySovra.sendMessage";
     public static final String GET_STATE_PATH = "heySovra.getState";
     public static final String NEW_CONVERSATION_PATH = "heySovra.newConversation";
+    public static final String CLAIM_WAKE_PATH = "heySovra.claimWake";
     public static final int MAX_PCM_BASE64_LENGTH = 2_400_000;
 
     public static final String CONN_WIFI_DIRECT = "connected";
@@ -325,6 +326,29 @@ public final class WatchHostRpc {
         } catch (Exception error) {
             String msg = error.getMessage();
             return VoiceResponse.failure(msg != null && !msg.isEmpty() ? msg : "İstek tamamlanamadı");
+        }
+    }
+
+    /**
+     * Tek Beyin uyanma hakemliği: saatte yerelde yakalanan "Hey Sovra" için Mac daemon'ı ile
+     * aynı anda yanıt vermemek adına masaüstüne sorar. Bağlantı yoksa / eski masaüstünde izin verir.
+     */
+    public boolean claimWake() {
+        try {
+            JSONObject input = new JSONObject()
+                    .put("channel", "mobile")
+                    .put("source", "wake-mobile");
+            CallOutcome outcome = callWithPhoneFallback(CLAIM_WAKE_PATH, input, 1_500L, 400L);
+            if (!outcome.ok || outcome.result == null) return true;
+            JSONObject payload = outcome.result;
+            if (payload.has("success") && payload.opt("success") instanceof Boolean) {
+                if (!payload.optBoolean("success")) return true;
+                JSONObject data = payload.optJSONObject("data");
+                if (data != null) payload = data;
+            }
+            return payload.optBoolean("granted", true);
+        } catch (Exception ignored) {
+            return true;
         }
     }
 

@@ -1,0 +1,43 @@
+// Cihaz içi akışlı Türkçe konuşma tanıma (sherpa-onnx) Android AAR'ı.
+// Depoya ~40 MB ikili koymamak için sabit sürüm + SHA-256 doğrulamasıyla ilk derlemede indirilir
+// (dosya .gitignore'daki *.aar kuralıyla takip dışı kalır).
+def sherpaVersion = '2.0.3'
+def sherpaName = "sherpa-onnx-static-link-onnxruntime-${sherpaVersion}.aar"
+def sherpaSha256 = '7744a3a8f08f017d59c2d8ed8d9b700345561f5abe9f4e06dc6eaef3a0b977b4'
+def sherpaFile = rootProject.file("third_party/sherpa-onnx/${sherpaName}")
+
+def sha256Of = { File f ->
+    def md = java.security.MessageDigest.getInstance('SHA-256')
+    f.withInputStream { input ->
+        byte[] buf = new byte[1 << 16]
+        int n
+        while ((n = input.read(buf)) > 0) {
+            md.update(buf, 0, n)
+        }
+    }
+    md.digest().collect { String.format('%02x', it) }.join('')
+}
+
+if (!sherpaFile.exists() || sha256Of(sherpaFile) != sherpaSha256) {
+    sherpaFile.parentFile.mkdirs()
+    def url = "https://github.com/k2-fsa/sherpa-onnx/releases/download/v${sherpaVersion}/${sherpaName}"
+    logger.lifecycle("sherpa-onnx indiriliyor: ${url}")
+    def tmp = new File(sherpaFile.path + '.part')
+    new URL(url).withInputStream { input -> tmp.withOutputStream { it << input } }
+    def actual = sha256Of(tmp)
+    if (actual != sherpaSha256) {
+        tmp.delete()
+        throw new GradleException("sherpa-onnx SHA-256 uyuşmuyor: ${actual}")
+    }
+    if (!tmp.renameTo(sherpaFile)) {
+        throw new GradleException("sherpa-onnx AAR taşınamadı: ${sherpaFile}")
+    }
+}
+
+ext.sherpaOnnxAar = sherpaFile
+// Gerçek telefon/saat için yalnızca ARM kütüphaneleri paketlenir (x86 emülatör kopyaları ~60 MB).
+ext.sherpaOnnxJniExcludes = [
+    'lib/x86/libsherpa-onnx-jni.so',
+    'lib/x86/libonnxruntime.so',
+    'lib/x86_64/libsherpa-onnx-jni.so',
+]

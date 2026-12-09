@@ -733,14 +733,22 @@ public final class WatchMainActivity extends Activity implements WatchSessionHub
             badgePillView.setVisibility(View.GONE);
         }
 
-        if (!snapshot.transcript.isEmpty()) {
+        boolean listeningPhase = snapshot.phase == WatchSessionHub.Phase.LISTENING
+                || snapshot.phase == WatchSessionHub.Phase.FOLLOWUP_LISTEN;
+        boolean liveDictation = listeningPhase && !snapshot.transcript.isEmpty();
+        if (!snapshot.transcript.isEmpty() && !liveDictation) {
             transcriptView.setText("“" + snapshot.transcript + "”");
             transcriptView.setVisibility(View.VISIBLE);
         } else {
             transcriptView.setVisibility(View.GONE);
         }
 
-        if (!snapshot.reply.isEmpty()) {
+        if (liveDictation) {
+            // Canlı yazı: söylenenler kelime kelime büyük satırda; uzayınca en yeni kelimeler görünür kalır.
+            String live = snapshot.transcript;
+            if (live.length() > 90) live = "…" + live.substring(live.length() - 89);
+            replyView.setText(live);
+        } else if (!snapshot.reply.isEmpty()) {
             replyView.setText(snapshot.reply);
         } else if (snapshot.phase == WatchSessionHub.Phase.LISTENING
                 || snapshot.phase == WatchSessionHub.Phase.FOLLOWUP_LISTEN) {

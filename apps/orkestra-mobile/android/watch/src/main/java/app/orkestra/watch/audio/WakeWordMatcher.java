@@ -164,6 +164,47 @@ public final class WakeWordMatcher {
         return MatchResult.noMatch();
     }
 
+    /** Cümle ortasında belirsiz "sonra / sofra" varyantlarını kabul eden güçlü hitap ön ekleri. */
+    private static final Set<String> STREAM_STRONG_PREFIXES = new HashSet<>(Arrays.asList(
+            "hey", "hay", "hei", "hee"));
+
+    /**
+     * Cihaz içi akışlı tanıma için uyanma eşleştirici. Önce standart {@link #match} denenir;
+     * eşleşmezse kesintisiz konuşma (TV / ortam sesi) içinde araya noktalama girdikten sonra
+     * söylenen "..., hey Sovra, ..." hitabını da yakalar. Belirsiz "sonra / sofra" varyantları
+     * cümle ortasında yalnızca "hey / hay" ön ekiyle ve araya noktalama girdiyse kabul edilir.
+     */
+    public static MatchResult matchStreaming(String transcript) {
+        MatchResult direct = match(transcript);
+        if (direct.matched || transcript == null) return direct;
+        String trimmed = transcript.trim();
+        List<Token> tokens = tokenize(trimmed);
+        for (int i = 1; i < tokens.size(); i++) {
+            Token first = tokens.get(i);
+            String before = trimmed.substring(tokens.get(i - 1).end, first.start);
+            boolean punctuated = before.indexOf(',') >= 0
+                    || before.indexOf('.') >= 0
+                    || before.indexOf('!') >= 0
+                    || before.indexOf('?') >= 0
+                    || before.indexOf(';') >= 0
+                    || before.indexOf(':') >= 0;
+            if (isJoinedWakeToken(first.norm)) {
+                return MatchResult.matched(first.raw, extractCommandAfter(trimmed, first.end));
+            }
+            if (i + 1 >= tokens.size()) break;
+            Token second = tokens.get(i + 1);
+            if (!WAKE_PREFIXES.contains(first.norm) || !isSovraToken(second.norm)) continue;
+            if (AMBIGUOUS_SOVRA_TOKENS.contains(second.norm)) {
+                if (!punctuated || !STREAM_STRONG_PREFIXES.contains(first.norm)) continue;
+            } else if (!punctuated && !STREAM_STRONG_PREFIXES.contains(first.norm)) {
+                continue;
+            }
+            String matchedPhrase = trimmed.substring(first.start, second.end);
+            return MatchResult.matched(matchedPhrase, extractCommandAfter(trimmed, second.end));
+        }
+        return MatchResult.noMatch();
+    }
+
     public static boolean isCloseCommand(String transcript) {
         if (transcript == null) return false;
         String trimmed = transcript.trim();

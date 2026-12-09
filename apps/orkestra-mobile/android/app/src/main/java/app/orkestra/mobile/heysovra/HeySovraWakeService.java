@@ -98,6 +98,18 @@ public final class HeySovraWakeService extends Service {
     static final int ZERO_PCM_WARN_BLOCKS = 100; // 10.0 sn kesintisiz sıfır PCM
     static final long ONE_SHOT_OVERLAY_KEEPALIVE_MS = 8_000L;
 
+    // Cihaz içi akışlı Türkçe tanıma (sherpa-onnx) ile anlık uyanma ve canlı komut yazısı
+    private static final int KWS_RING_BLOCKS = 20; // 2.0 sn geri sarma tamponu
+    private static final int KWS_PRE_ROLL_BLOCKS = 4; // 400 ms konuşma öncesi
+    private static final int KWS_END_SILENCE_BLOCKS = 6; // 600 ms sessizlikte cümleyi kapat
+    private static final int KWS_MAX_BLOCKS = 80; // 8.0 sn'de akışı yuvarla (TV / sürekli konuşma)
+    private static final int KWS_ROLL_BLOCKS = 15; // yuvarlarken son 1.5 sn yeniden beslenir
+    static final int LOCAL_CMD_SILENCE_BLOCKS = 7; // 700 ms sessizlikte komut biter
+    static final int LOCAL_BARE_WAKE_SILENCE_BLOCKS = 4; // "Hey Sovra" sonrası 400 ms sessizlik
+    private static final int LOCAL_CLAIM_PENDING = 0;
+    private static final int LOCAL_CLAIM_GRANTED = 1;
+    private static final int LOCAL_CLAIM_DENIED = 2;
+
     public static final double MIN_SPEECH_RMS = 115.0;
     public static final double INITIAL_NOISE_FLOOR = 35.0;
     private static final long ECHO_COOLDOWN_MS = 380L;
@@ -176,6 +188,10 @@ public final class HeySovraWakeService extends Service {
     private HeySovraLiveDictation serviceLiveDictation;
     private volatile java.util.concurrent.CountDownLatch activeDictationLatch = null;
     private volatile boolean forceAudioRecordFallbackOnce = false;
+    private volatile boolean localUtteranceCapturing = false;
+    private volatile boolean localCaptureFinishRequested = false;
+    private volatile int localClaimState = LOCAL_CLAIM_GRANTED;
+    private final AtomicInteger localClaimGen = new AtomicInteger(0);
     private volatile boolean pendingBareWakeLiveDictation = false;
     private final ExecutorService overlayRpcExecutor = Executors.newSingleThreadExecutor(r -> {
         Thread t = new Thread(r, "heysovra-overlay-rpc");
@@ -597,6 +613,11 @@ public final class HeySovraWakeService extends Service {
                     serviceLiveDictation.stop();
                     return;
                 }
+                if (localUtteranceCapturing) {
+                    // Yerel canlı yazım sürerken dokunulursa cümleyi hemen bitirip gönder.
+                    localCaptureFinishRequested = true;
+                    return;
+                }
                 overlayDismissSeq.incrementAndGet();
                 overlayController.cancelScheduledAutoDismiss();
                 activeOverlaySession = true;
@@ -795,6 +816,11 @@ public final class HeySovraWakeService extends Service {
         acquireWakeLock();
         hostRpc.start();
         syncHeadsetMediaSession();
+        SovraLocalStt.ensurePrepared(this);
+        if ((getApplicationInfo().flags & android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
+            // Geliştirici sürümü: harici uygulama klasöründeki debug/*.wav dosyalarını yerel tanımaya besle.
+            SovraLocalStt.runDebugWavFilesAsync(this);
+        }
 
         if (listenTrigger) {
             manualListenRequested = true;
@@ -899,7 +925,10 @@ public final class HeySovraWakeService extends Service {
 
                 // Ekran açık ve kilitli değilken manuel dinleme / Hızlı Ayarlar / Asistan tetiğinde
                 // AudioRecord açıp kapatmadan doğrudan canlı Türkçe SpeechRecognizer başlat!
-                if (manualListenRequested && !forceAudioRecordFallbackOnce && shouldUseLiveDictationNow()) {
+                if (manualListenRequested
+                        && !forceAudioRecordFallbackOnce
+                        && SovraLocalStt.getIfReady() == null
+                        && shouldUseLiveDictationNow()) {
                     manualListenRequested = false;
                     pendingWakeResult.set(null);
                     int cmdGen = activeSessionGen;
@@ -983,6 +1012,8 @@ public final class HeySovraWakeService extends Service {
 
                 AcousticEchoCanceler hardwareAec = HeySovraAudioUtils.attachHardwareAec(recorder);
                 boolean runOverlayLiveDictationAfterRelease = false;
+                LocalKwsState kws = new LocalKwsState();
+                SovraLocalStt.ensurePrepared(this);
                 try {
                     synchronized (MIC_RELEASE_LOCK) {
                         audioRecordHeld = true;
@@ -996,6 +1027,7 @@ public final class HeySovraWakeService extends Service {
                         InAppCaptureSession inApp = activeInAppSession;
                         if (inApp != null) {
                             pendingWakeResult.set(null);
+                            kws.reset();
                             inSpeech = false;
                             speechBlocks = 0;
                             silenceBlocks = 0;
@@ -1055,6 +1087,24 @@ public final class HeySovraWakeService extends Service {
                         }
 
                         // 5. Manuel tek seferlik dinleme isteği
+                        SovraLocalStt localForManual = manualListenRequested ? SovraLocalStt.getIfReady() : null;
+                        if (localForManual != null) {
+                            // Yerel akışlı tanıma hazır: mikrofonu bırakmadan anında canlı yazıya geç.
+                            manualListenRequested = false;
+                            forceAudioRecordFallbackOnce = false;
+                            pendingWakeResult.set(null);
+                            kws.reset();
+                            inSpeech = false;
+                            speechBlocks = 0;
+                            silenceBlocks = 0;
+                            peakSpeechRms = 0.0;
+                            speechBuf.reset();
+                            preRollHead = 0;
+                            preRollCount = 0;
+                            runLocalSttConversation(recorder, block, noiseFloor, localForManual, null, true);
+                            if (stopRequested) break;
+                            continue;
+                        }
                         if (manualListenRequested) {
                             if (!forceAudioRecordFallbackOnce && shouldUseLiveDictationNow()) {
                                 // AudioRecord'u temizce bırakıp hemen canlı SpeechRecognizer'a geç.
@@ -1144,6 +1194,7 @@ public final class HeySovraWakeService extends Service {
                         if (nowMs < suppressMicUntilMs
                                 || nowMs < globalSuppressMicUntilMs
                                 || overlayReplyInProgress) {
+                            kws.reset();
                             inSpeech = false;
                             speechBlocks = 0;
                             silenceBlocks = 0;
@@ -1157,6 +1208,68 @@ public final class HeySovraWakeService extends Service {
                         double rms = HeySovraAudioUtils.computeRms(block, read);
                         double threshold = HeySovraAudioUtils.adaptiveThreshold(noiseFloor, MIN_SPEECH_RMS);
                         int byteLen = HeySovraAudioUtils.shortsToLittleEndianBytes(block, read, frameBuf);
+
+                        SovraLocalStt local = SovraLocalStt.getIfReady();
+                        if (local != null) {
+                            // Cihaz içi akışlı uyanma: 5 sn'lik klip + sunucu turu yok, "Hey Sovra"
+                            // söylendiği blokta yakalanır; konuşma arasında hiçbir ses düşmez.
+                            idleBlockCounter++;
+                            if (idleBlockCounter == 1 || idleBlockCounter % (RMS_LOG_INTERVAL_BLOCKS * 6) == 0) {
+                                logI(String.format(
+                                        java.util.Locale.US,
+                                        "Local KWS idle block=%d rms=%.1f noiseFloor=%.1f threshold=%.1f connected=%b",
+                                        idleBlockCounter, rms, noiseFloor, threshold, desktopConnected));
+                            }
+                            kws.push(block, read);
+                            if (kws.session == null) {
+                                if (rms < threshold) {
+                                    noiseFloor = HeySovraAudioUtils.updateNoiseFloor(noiseFloor, rms);
+                                    continue;
+                                }
+                                kws.session = local.newSession();
+                                kws.feedRecent(kws.session, KWS_PRE_ROLL_BLOCKS + 1);
+                                kws.blocks = 1;
+                                kws.silence = 0;
+                            } else {
+                                kws.session.accept(block, read);
+                                kws.blocks++;
+                                if (rms >= threshold * 0.72) {
+                                    kws.silence = 0;
+                                } else {
+                                    kws.silence++;
+                                }
+                            }
+                            String heard = kws.session.text();
+                            if (!heard.equals(kws.lastText)) {
+                                kws.lastText = heard;
+                                WakeWordMatcher.MatchResult wakeMatch = WakeWordMatcher.matchStreaming(heard);
+                                if (wakeMatch.matched) {
+                                    logI("Local streaming wake detected blocks=" + kws.blocks
+                                            + " text=" + clip(heard, 64));
+                                    SovraLocalStt.Session wakeSession = kws.detachSession();
+                                    kws.reset();
+                                    inSpeech = false;
+                                    speechBuf.reset();
+                                    preRollHead = 0;
+                                    preRollCount = 0;
+                                    runLocalSttConversation(recorder, block, noiseFloor, local, wakeSession, false);
+                                    if (stopRequested) break;
+                                    continue;
+                                }
+                            }
+                            if (kws.silence >= KWS_END_SILENCE_BLOCKS) {
+                                if (!heard.isEmpty()) {
+                                    logI("Local KWS heard (no wake) text=" + clip(heard, 48));
+                                }
+                                kws.endSession();
+                            } else if (kws.blocks >= KWS_MAX_BLOCKS) {
+                                kws.endSession();
+                                kws.session = local.newSession();
+                                kws.feedRecent(kws.session, KWS_ROLL_BLOCKS);
+                                kws.blocks = KWS_ROLL_BLOCKS;
+                            }
+                            continue;
+                        }
 
                         if (!inSpeech) {
                             idleBlockCounter++;
@@ -1265,6 +1378,7 @@ public final class HeySovraWakeService extends Service {
                         }
                     }
                 } finally {
+                    kws.reset();
                     HeySovraAudioUtils.releaseHardwareAec(hardwareAec);
                     try {
                         recorder.stop();
@@ -1822,6 +1936,524 @@ public final class HeySovraWakeService extends Service {
         runManualOrFollowupCommand(recorder, scratchBlock, frameBuf, noiseFloor, true);
     }
 
+    /** Akışlı uyanma için konuşma öncesi geri sarma tamponu ve etkin tanıma oturumu. */
+    private static final class LocalKwsState {
+        final short[][] ring = new short[KWS_RING_BLOCKS][BLOCK_SAMPLES];
+        final int[] ringLens = new int[KWS_RING_BLOCKS];
+        int ringHead = 0;
+        int ringCount = 0;
+        SovraLocalStt.Session session;
+        int blocks = 0;
+        int silence = 0;
+        String lastText = "";
+
+        void push(short[] block, int count) {
+            int n = Math.min(count, BLOCK_SAMPLES);
+            System.arraycopy(block, 0, ring[ringHead], 0, n);
+            ringLens[ringHead] = n;
+            ringHead = (ringHead + 1) % KWS_RING_BLOCKS;
+            if (ringCount < KWS_RING_BLOCKS) ringCount++;
+        }
+
+        /** Tampondaki son {@code count} bloğu (geçerli blok dahil) oturuma sırayla besler. */
+        void feedRecent(SovraLocalStt.Session target, int count) {
+            int c = Math.min(count, ringCount);
+            int start = (ringHead - c + KWS_RING_BLOCKS) % KWS_RING_BLOCKS;
+            for (int i = 0; i < c; i++) {
+                int slot = (start + i) % KWS_RING_BLOCKS;
+                target.accept(ring[slot], ringLens[slot]);
+            }
+        }
+
+        SovraLocalStt.Session detachSession() {
+            SovraLocalStt.Session s = session;
+            session = null;
+            return s;
+        }
+
+        void endSession() {
+            if (session != null) session.release();
+            session = null;
+            blocks = 0;
+            silence = 0;
+            lastText = "";
+        }
+
+        void reset() {
+            endSession();
+            ringHead = 0;
+            ringCount = 0;
+        }
+    }
+
+    /** Uyanma sözcüğünü ve öncesindeki konuşmayı atıp yalnızca komut kısmını döndürür. */
+    static String localCommandPart(String text) {
+        String clean = text == null ? "" : text.trim();
+        if (clean.isEmpty()) return "";
+        WakeWordMatcher.MatchResult m = WakeWordMatcher.matchStreaming(clean);
+        String cmd = m.matched ? m.commandText : clean;
+        return hasSpokenWords(cmd) ? cmd.trim() : "";
+    }
+
+    static boolean hasSpokenWords(String text) {
+        if (text == null) return false;
+        for (int i = 0; i < text.length(); i++) {
+            if (Character.isLetterOrDigit(text.charAt(i))) return true;
+        }
+        return false;
+    }
+
+    private boolean isLocalSessionAborted(int expectedDismissSeq) {
+        return stopRequested
+                || activeInAppSession != null
+                || overlayDismissSeq.get() != expectedDismissSeq
+                || overlayTypedInterrupt
+                || overlayReplyInProgress
+                || shouldYieldMicrophoneNow()
+                || localClaimState == LOCAL_CLAIM_DENIED;
+    }
+
+    private String showLocalPartial(String text, String lastShown) {
+        String value = text == null ? "" : text;
+        if (!value.equals(lastShown) && activeOverlaySession && overlayController != null) {
+            overlayController.setLivePartialTranscript(value);
+        }
+        return value;
+    }
+
+    private void showLocalLevel(double rms, double floor) {
+        if (activeOverlaySession && overlayController != null) {
+            overlayController.setAudioLevel((float) HeySovraAudioUtils.normalizeLevel(rms, floor));
+        }
+    }
+
+    private void playChimeAndDrain(AudioRecord recorder, short[] block) {
+        speaker.playWakeChimeBlocking();
+        drainRecorder(recorder, block, CHIME_ECHO_DRAIN_MS);
+    }
+
+    /** Tek Beyin hakemliği sonucunu (en çok 1.5 sn) bekler; reddedildiyse {@code false}. */
+    private boolean awaitLocalClaim() {
+        long deadline = System.currentTimeMillis() + 1_500L;
+        while (localClaimState == LOCAL_CLAIM_PENDING && System.currentTimeMillis() < deadline) {
+            try {
+                Thread.sleep(25L);
+            } catch (InterruptedException ignored) {
+                Thread.currentThread().interrupt();
+                return false;
+            }
+        }
+        return localClaimState != LOCAL_CLAIM_DENIED;
+    }
+
+    /**
+     * Cihaz içi akışlı tanımayla uyandırılan (veya elle başlatılan) sesli oturum: komut kelime kelime
+     * panele yazılır, sessizlikte kesinleşir ve masaüstüne düz metin olarak gider. Mikrofon hiç
+     * bırakılmadığı için uyanma ile dinleme arasında ses kaybı ve tanıyıcı açılış gecikmesi olmaz.
+     */
+    private void runLocalSttConversation(
+            AudioRecord recorder,
+            short[] block,
+            double noiseFloor,
+            SovraLocalStt local,
+            SovraLocalStt.Session wakeSession,
+            boolean playChime) {
+        ensureWakeLockHeld();
+        int cmdGen = activeSessionGen;
+        int sessionDismissSeq = overlayDismissSeq.get();
+        overlayTypedInterrupt = false;
+        bargeInInterrupted = false;
+        streamingReplyAutoRelisten = false;
+        pendingWakeResult.set(null);
+        cancelPendingOneShotShutdown();
+
+        final int claimGen = localClaimGen.incrementAndGet();
+        if (wakeSession != null && desktopConnected && hostRpc != null) {
+            // Hakemlik ağ turu mikrofonu bekletmesin: arka planda sorulur, metin gönderilmeden önce okunur.
+            localClaimState = LOCAL_CLAIM_PENDING;
+            try {
+                wakeCheckExecutor.execute(() -> {
+                    HeySovraHostRpc.ClaimWakeResult claim = hostRpc.claimWake("mobile", "wake-mobile");
+                    if (!claim.granted) {
+                        logI("Wake suppressed by Tek Beyin arbitration (owner=" + claim.owner + ")");
+                    }
+                    // Geç dönen eski bir hakemlik cevabı sonraki oturumu etkilemesin.
+                    if (localClaimGen.get() == claimGen) {
+                        localClaimState = claim.granted ? LOCAL_CLAIM_GRANTED : LOCAL_CLAIM_DENIED;
+                    }
+                });
+            } catch (RuntimeException rejected) {
+                localClaimState = LOCAL_CLAIM_GRANTED;
+            }
+        } else {
+            localClaimState = LOCAL_CLAIM_GRANTED;
+        }
+
+        setStatus(HeySovraPrefs.STATUS_WAKE, "");
+        if (shouldShowOverlayNow()) {
+            boolean reset = !activeOverlaySession
+                    || (overlayController != null && !overlayController.isShowingOrPending());
+            activeOverlaySession = true;
+            overlayController.setActiveHostName(activeHostName);
+            overlayController.showListeningSession(reset);
+            overlayController.setLivePartialTranscript("");
+            overlayController.setPhase(HeySovraOverlayState.Phase.LISTENING, "");
+        }
+
+        boolean oneShotRelistenPending = false;
+        try {
+            for (int turn = 0; turn <= MAX_FOLLOWUP_TURNS; turn++) {
+                if (isLocalSessionAborted(sessionDismissSeq)) return;
+                if (turn > 0) {
+                    if (!prefs.isEnabled() && !oneShotRelistenPending) return;
+                    setStatus(HeySovraPrefs.STATUS_WAKE, "");
+                    if (activeOverlaySession && overlayController != null) {
+                        overlayController.cancelScheduledAutoDismiss();
+                        overlayController.setLivePartialTranscript("");
+                        overlayController.setPhase(HeySovraOverlayState.Phase.LISTENING, "");
+                    }
+                }
+                oneShotRelistenPending = false;
+                bargeInInterrupted = false;
+                streamingReplyAutoRelisten = false;
+
+                String text;
+                if (turn == 0 && wakeSession != null) {
+                    SovraLocalStt.Session first = wakeSession;
+                    wakeSession = null;
+                    text = continueLocalWakeUtterance(recorder, block, noiseFloor, local, first, sessionDismissSeq);
+                } else {
+                    if (turn == 0 && playChime) {
+                        playChimeAndDrain(recorder, block);
+                    }
+                    text = captureLocalUtterance(
+                            recorder,
+                            block,
+                            noiseFloor,
+                            local,
+                            sessionDismissSeq,
+                            turn == 0 ? CMD_START_WAIT_BLOCKS : FOLLOWUP_START_WAIT_BLOCKS);
+                }
+                if (text == null || isLocalSessionAborted(sessionDismissSeq)) {
+                    if (localClaimState == LOCAL_CLAIM_DENIED) dismissLocalOverlayQuietly();
+                    return;
+                }
+                if (text.isEmpty()) {
+                    logI("Local STT turn empty (turn=" + turn + ")");
+                    if (activeOverlaySession && overlayController != null) {
+                        overlayController.setPhase(HeySovraOverlayState.Phase.IDLE, "");
+                        if (!overlayController.isUserComposingText()) {
+                            overlayController.scheduleAutoDismiss(2_800L);
+                            activeOverlaySession = false;
+                        }
+                    }
+                    if (prefs.isEnabled()) {
+                        setStatus(desktopConnected ? HeySovraPrefs.STATUS_LISTENING : HeySovraPrefs.STATUS_OFFLINE, "");
+                    }
+                    return;
+                }
+                if (!awaitLocalClaim()) {
+                    dismissLocalOverlayQuietly();
+                    return;
+                }
+                logI("Local STT final text (turn=" + turn + ") " + clip(text, 64));
+                if (activeOverlaySession && overlayController != null) {
+                    overlayController.setAudioLevel(0f);
+                    overlayController.setLivePartialTranscript("");
+                }
+                TextTurnOutcome outcome = sendRecognizedTextTurn(text, sessionDismissSeq);
+                if (outcome == TextTurnOutcome.END) return;
+                oneShotRelistenPending = outcome == TextTurnOutcome.ONE_SHOT_RELISTEN;
+                drainRecorder(recorder, block, ECHO_COOLDOWN_MS);
+            }
+        } finally {
+            if (wakeSession != null) wakeSession.release();
+            localUtteranceCapturing = false;
+            localCaptureFinishRequested = false;
+            localClaimGen.incrementAndGet();
+            localClaimState = LOCAL_CLAIM_GRANTED;
+            if (overlayController != null) {
+                overlayController.setAudioLevel(0f);
+                overlayController.setLivePartialTranscript("");
+            }
+            if (shouldStopAfterOneShotCommand(prefs.isEnabled(), manualListenRequested)
+                    && activeSessionGen == cmdGen) {
+                boolean overlayShowing = activeOverlaySession
+                        || (overlayController != null && overlayController.isShowingOrPending());
+                long keepaliveMs = oneShotShutdownDelayMs(overlayShowing);
+                if (keepaliveMs > 0L) {
+                    scheduleOneShotShutdown(cmdGen, keepaliveMs);
+                } else {
+                    stopRequested = true;
+                    main.post(() -> shutdownSelfIfGen(cmdGen));
+                }
+            }
+        }
+    }
+
+    private void dismissLocalOverlayQuietly() {
+        if (activeOverlaySession && overlayController != null) {
+            overlayController.setLivePartialTranscript("");
+            overlayController.setPhase(HeySovraOverlayState.Phase.IDLE, "");
+            overlayController.scheduleAutoDismiss(150L);
+            activeOverlaySession = false;
+        }
+        if (prefs.isEnabled()) {
+            setStatus(desktopConnected ? HeySovraPrefs.STATUS_LISTENING : HeySovraPrefs.STATUS_OFFLINE, "");
+        }
+    }
+
+    /**
+     * Uyanma sözcüğünü yakalayan akışı kesmeden sürdürür: "Hey Sovra, ..." tek nefeste söylendiyse
+     * komut anında yazılmaya devam eder; yalnızca "Hey Sovra" denip susulduysa ton çalınır ve
+     * komut taze bir akışla dinlenir. İptalde {@code null}, komut yoksa boş metin döner.
+     */
+    private String continueLocalWakeUtterance(
+            AudioRecord recorder,
+            short[] block,
+            double noiseFloor,
+            SovraLocalStt local,
+            SovraLocalStt.Session session,
+            int seq) {
+        localUtteranceCapturing = true;
+        localCaptureFinishRequested = false;
+        double floor = noiseFloor;
+        int silence = 0;
+        int blocks = 0;
+        int emptyReads = 0;
+        String cmd = localCommandPart(session.text());
+        boolean commandStarted = !cmd.isEmpty();
+        String lastShown = showLocalPartial(cmd, null);
+        try {
+            while (true) {
+                if (isLocalSessionAborted(seq)) return null;
+                int read = recorder.read(block, 0, block.length);
+                if (read <= 0) {
+                    if (read < 0 || ++emptyReads > 50) return null;
+                    continue;
+                }
+                double rms = HeySovraAudioUtils.computeRms(block, read);
+                double threshold = HeySovraAudioUtils.adaptiveThreshold(floor, MIN_SPEECH_RMS * 0.9);
+                showLocalLevel(rms, floor);
+                session.accept(block, read);
+                blocks++;
+                if (rms >= threshold * 0.72) {
+                    silence = 0;
+                } else {
+                    silence++;
+                }
+                cmd = localCommandPart(session.text());
+                if (!cmd.isEmpty()) commandStarted = true;
+                lastShown = showLocalPartial(cmd, lastShown);
+                boolean finishNow = localCaptureFinishRequested;
+                if (commandStarted
+                        && (finishNow
+                                || silence >= LOCAL_CMD_SILENCE_BLOCKS
+                                || (silence >= 3 && session.isEndpoint())
+                                || blocks >= CMD_MAX_BLOCKS)) {
+                    String fin = localCommandPart(session.finish());
+                    if (fin.isEmpty()) fin = cmd;
+                    showLocalPartial(fin, lastShown);
+                    return fin;
+                }
+                if (!commandStarted
+                        && (finishNow || silence >= LOCAL_BARE_WAKE_SILENCE_BLOCKS || blocks >= CMD_MAX_BLOCKS)) {
+                    break;
+                }
+            }
+        } finally {
+            session.release();
+            localUtteranceCapturing = false;
+        }
+        logI("Local bare wake; listening for the command live");
+        if (localClaimState == LOCAL_CLAIM_PENDING) awaitLocalClaim();
+        if (isLocalSessionAborted(seq)) return null;
+        playChimeAndDrain(recorder, block);
+        if (isLocalSessionAborted(seq)) return null;
+        return captureLocalUtterance(recorder, block, noiseFloor, local, seq, CMD_START_WAIT_BLOCKS);
+    }
+
+    /**
+     * Yeni bir akışla tek bir sözlü komutu canlı yazıya döker; konuşma başlamazsa boş metin,
+     * iptalde {@code null} döner.
+     */
+    private String captureLocalUtterance(
+            AudioRecord recorder,
+            short[] block,
+            double noiseFloor,
+            SovraLocalStt local,
+            int seq,
+            int startWaitBlocks) {
+        SovraLocalStt.Session session = local.newSession();
+        localUtteranceCapturing = true;
+        localCaptureFinishRequested = false;
+        double floor = noiseFloor;
+        boolean started = false;
+        int waitBlocks = 0;
+        int silence = 0;
+        int blocks = 0;
+        int emptyReads = 0;
+        String lastShown = null;
+        try {
+            while (true) {
+                if (isLocalSessionAborted(seq)) return null;
+                int read = recorder.read(block, 0, block.length);
+                if (read <= 0) {
+                    if (read < 0 || ++emptyReads > 50) return null;
+                    continue;
+                }
+                double rms = HeySovraAudioUtils.computeRms(block, read);
+                double threshold = HeySovraAudioUtils.adaptiveThreshold(floor, MIN_SPEECH_RMS * 0.9);
+                showLocalLevel(rms, floor);
+                session.accept(block, read);
+                String cmd = localCommandPart(session.text());
+                boolean meaningful = !cmd.isEmpty();
+                lastShown = showLocalPartial(cmd, lastShown);
+                if (!started) {
+                    waitBlocks++;
+                    if (rms >= threshold || meaningful) {
+                        started = true;
+                        silence = 0;
+                    } else {
+                        floor = HeySovraAudioUtils.updateNoiseFloor(floor, rms);
+                        if (waitBlocks >= startWaitBlocks || localCaptureFinishRequested) return "";
+                    }
+                    continue;
+                }
+                blocks++;
+                if (rms >= threshold * 0.72) {
+                    silence = 0;
+                } else {
+                    silence++;
+                }
+                if (localCaptureFinishRequested
+                        || blocks >= CMD_MAX_BLOCKS
+                        || (meaningful
+                                && (silence >= LOCAL_CMD_SILENCE_BLOCKS
+                                        || (silence >= 3 && session.isEndpoint())))) {
+                    String fin = localCommandPart(session.finish());
+                    if (fin.isEmpty()) fin = cmd;
+                    showLocalPartial(fin, lastShown);
+                    return fin;
+                }
+                if (!meaningful && silence >= 10) {
+                    // Öksürük / tıkırtı: metin çıkmadıysa komut beklemeye geri dön.
+                    started = false;
+                }
+            }
+        } finally {
+            session.release();
+            localUtteranceCapturing = false;
+        }
+    }
+
+    private enum TextTurnOutcome {
+        END,
+        FOLLOWUP,
+        ONE_SHOT_RELISTEN
+    }
+
+    /**
+     * Tanınan komut metnini masaüstüne düz metin olarak gönderir (ses yükleme / uzak STT yok),
+     * yanıtı panele yazar ve seslendirir; devam dinlemesi gerekip gerekmediğini döndürür.
+     */
+    private TextTurnOutcome sendRecognizedTextTurn(String recognizedText, int sessionDismissSeq) {
+        prefs.setLastTranscript(recognizedText);
+        List<HeySovraContextCapture.Attachment> pendingAttachments =
+                (activeOverlaySession && overlayController != null)
+                        ? overlayController.takePendingAttachments()
+                        : Collections.emptyList();
+        if (activeOverlaySession && overlayController != null) {
+            overlayController.appendUserMessage(recognizedText);
+            overlayController.setPhase(HeySovraOverlayState.Phase.THINKING, "");
+        }
+        setStatus(HeySovraPrefs.STATUS_THINKING, "");
+
+        if (!desktopConnected && tryHandleOfflineFallback(recognizedText, sessionDismissSeq)) {
+            return TextTurnOutcome.END;
+        }
+
+        HeySovraHostRpc.VoiceClipResponse response = hostRpc.sendMessage(
+                recognizedText, "wake-mobile", true, pendingAttachments);
+
+        logI("Text turn sendMessage result ok=" + response.ok
+                + " offline=" + response.offline
+                + " unsupported=" + response.unsupported
+                + " text=" + clip(recognizedText, 64)
+                + " replyLen=" + response.reply.length());
+
+        if (stopRequested
+                || activeInAppSession != null
+                || overlayDismissSeq.get() != sessionDismissSeq
+                || overlayTypedInterrupt
+                || overlayReplyInProgress) {
+            return TextTurnOutcome.END;
+        }
+        if (response.unsupported) {
+            if (activeOverlaySession && overlayController != null) {
+                overlayController.setPhase(HeySovraOverlayState.Phase.ERROR, response.error);
+                overlayController.scheduleAutoDismiss(3_000L);
+                activeOverlaySession = false;
+            }
+            setStatus(HeySovraPrefs.STATUS_UNSUPPORTED, response.error);
+            return TextTurnOutcome.END;
+        }
+        if (response.offline) {
+            if (tryHandleOfflineFallback(recognizedText, sessionDismissSeq)) {
+                return TextTurnOutcome.END;
+            }
+            if (activeOverlaySession && overlayController != null) {
+                overlayController.setPhase(
+                        HeySovraOverlayState.Phase.ERROR, "Bilgisayarına şu an ulaşılamıyor.");
+                overlayController.scheduleAutoDismiss(3_000L);
+                activeOverlaySession = false;
+            }
+            setStatus(HeySovraPrefs.STATUS_OFFLINE, response.error);
+            speakIfAllowed("", "Bilgisayarına şu an ulaşılamıyor.");
+            return TextTurnOutcome.END;
+        }
+        if (!response.ok) {
+            if (activeOverlaySession && overlayController != null) {
+                overlayController.setPhase(HeySovraOverlayState.Phase.ERROR, response.error);
+                overlayController.scheduleAutoDismiss(3_000L);
+                activeOverlaySession = false;
+            }
+            setStatus(HeySovraPrefs.STATUS_ERROR, response.error);
+            return TextTurnOutcome.END;
+        }
+
+        if (!response.reply.isEmpty() || !response.audioBase64.isEmpty()) {
+            boolean effectiveAutoRelisten = response.autoRelisten || streamingReplyAutoRelisten;
+            boolean allowFollowup = shouldAutoRelisten(
+                    prefs.isEnabled(), response.sessionEnded, effectiveAutoRelisten, recognizedText);
+            boolean isOneShot = !prefs.isEnabled();
+            deliverReply(
+                    response,
+                    !allowFollowup,
+                    response.sessionEnded || (!allowFollowup && !isOneShot),
+                    sessionDismissSeq,
+                    isOneShot);
+            if (!allowFollowup || bargeInInterrupted) {
+                return TextTurnOutcome.END;
+            }
+            return (effectiveAutoRelisten && !prefs.isEnabled())
+                    ? TextTurnOutcome.ONE_SHOT_RELISTEN
+                    : TextTurnOutcome.FOLLOWUP;
+        } else {
+            if (activeOverlaySession && overlayController != null) {
+                overlayController.setPhase(HeySovraOverlayState.Phase.IDLE, "");
+                if (!overlayController.isUserComposingText()) {
+                    overlayController.scheduleAutoDismiss(2_800L);
+                    activeOverlaySession = false;
+                }
+            }
+            if (prefs.isEnabled()) {
+                setStatus(desktopConnected ? HeySovraPrefs.STATUS_LISTENING : HeySovraPrefs.STATUS_OFFLINE, "");
+            }
+            return TextTurnOutcome.END;
+        }
+    }
+
     private static final class LiveDictationOutcome {
         final String finalText;
         final boolean fallbackToAudioRecord;
@@ -1959,98 +2591,11 @@ public final class HeySovraWakeService extends Service {
                     return;
                 }
 
-                prefs.setLastTranscript(recognizedText);
-                List<HeySovraContextCapture.Attachment> pendingAttachments =
-                        (activeOverlaySession && overlayController != null)
-                                ? overlayController.takePendingAttachments()
-                                : Collections.emptyList();
-                if (activeOverlaySession && overlayController != null) {
-                    overlayController.appendUserMessage(recognizedText);
-                    overlayController.setPhase(HeySovraOverlayState.Phase.THINKING, "");
-                }
-                setStatus(HeySovraPrefs.STATUS_THINKING, "");
-
-                if (!desktopConnected && tryHandleOfflineFallback(recognizedText, sessionDismissSeq)) {
+                TextTurnOutcome sent = sendRecognizedTextTurn(recognizedText, sessionDismissSeq);
+                if (sent == TextTurnOutcome.END) {
                     return;
                 }
-
-                HeySovraHostRpc.VoiceClipResponse response = hostRpc.sendMessage(
-                        recognizedText, "wake-mobile", true, pendingAttachments);
-
-                logI("Live dictation sendMessage result ok=" + response.ok
-                        + " offline=" + response.offline
-                        + " unsupported=" + response.unsupported
-                        + " text=" + clip(recognizedText, 64)
-                        + " replyLen=" + response.reply.length());
-
-                if (stopRequested
-                        || activeInAppSession != null
-                        || overlayDismissSeq.get() != sessionDismissSeq
-                        || overlayTypedInterrupt
-                        || overlayReplyInProgress) {
-                    return;
-                }
-                if (response.unsupported) {
-                    if (activeOverlaySession && overlayController != null) {
-                        overlayController.setPhase(HeySovraOverlayState.Phase.ERROR, response.error);
-                        overlayController.scheduleAutoDismiss(3_000L);
-                        activeOverlaySession = false;
-                    }
-                    setStatus(HeySovraPrefs.STATUS_UNSUPPORTED, response.error);
-                    return;
-                }
-                if (response.offline) {
-                    if (tryHandleOfflineFallback(recognizedText, sessionDismissSeq)) {
-                        return;
-                    }
-                    if (activeOverlaySession && overlayController != null) {
-                        overlayController.setPhase(
-                                HeySovraOverlayState.Phase.ERROR, "Bilgisayarına şu an ulaşılamıyor.");
-                        overlayController.scheduleAutoDismiss(3_000L);
-                        activeOverlaySession = false;
-                    }
-                    setStatus(HeySovraPrefs.STATUS_OFFLINE, response.error);
-                    speakIfAllowed("", "Bilgisayarına şu an ulaşılamıyor.");
-                    return;
-                }
-                if (!response.ok) {
-                    if (activeOverlaySession && overlayController != null) {
-                        overlayController.setPhase(HeySovraOverlayState.Phase.ERROR, response.error);
-                        overlayController.scheduleAutoDismiss(3_000L);
-                        activeOverlaySession = false;
-                    }
-                    setStatus(HeySovraPrefs.STATUS_ERROR, response.error);
-                    return;
-                }
-
-                if (!response.reply.isEmpty() || !response.audioBase64.isEmpty()) {
-                    boolean effectiveAutoRelisten = response.autoRelisten || streamingReplyAutoRelisten;
-                    boolean allowFollowup = shouldAutoRelisten(
-                            prefs.isEnabled(), response.sessionEnded, effectiveAutoRelisten, recognizedText);
-                    boolean isOneShot = !prefs.isEnabled();
-                    deliverReply(
-                            response,
-                            !allowFollowup,
-                            response.sessionEnded || (!allowFollowup && !isOneShot),
-                            sessionDismissSeq,
-                            isOneShot);
-                    if (!allowFollowup || bargeInInterrupted) {
-                        return;
-                    }
-                    oneShotRelistenPending = effectiveAutoRelisten && !prefs.isEnabled();
-                } else {
-                    if (activeOverlaySession && overlayController != null) {
-                        overlayController.setPhase(HeySovraOverlayState.Phase.IDLE, "");
-                        if (!overlayController.isUserComposingText()) {
-                            overlayController.scheduleAutoDismiss(2_800L);
-                            activeOverlaySession = false;
-                        }
-                    }
-                    if (prefs.isEnabled()) {
-                        setStatus(desktopConnected ? HeySovraPrefs.STATUS_LISTENING : HeySovraPrefs.STATUS_OFFLINE, "");
-                    }
-                    return;
-                }
+                oneShotRelistenPending = sent == TextTurnOutcome.ONE_SHOT_RELISTEN;
             }
         } finally {
             if (overlayController != null) {

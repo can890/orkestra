@@ -115,4 +115,44 @@ public class WakeWordMatcherTest {
             assertFalse("Expected NO close match for: " + sample, WakeWordMatcher.isCloseCommand(sample));
         }
     }
+
+    @Test
+    public void matchStreamingCatchesWakeAfterPunctuationInContinuousSpeech() {
+        WakeWordMatcher.MatchResult r =
+                WakeWordMatcher.matchStreaming("Bugün markete gidip ekmek aldım, hey, sonra! Saat kaç?");
+        assertTrue(r.matched);
+        assertEquals("Saat kaç?", r.commandText);
+
+        WakeWordMatcher.MatchResult strong =
+                WakeWordMatcher.matchStreaming("TV açıktı hey Sovra yarın hava nasıl");
+        assertTrue(strong.matched);
+        assertEquals("yarın hava nasıl", strong.commandText);
+    }
+
+    @Test
+    public void matchStreamingKeepsStandardMatchesAndCommand() {
+        WakeWordMatcher.MatchResult r =
+                WakeWordMatcher.matchStreaming("Hey, sonra, yarın sabah yedide beni uyandır.");
+        assertTrue(r.matched);
+        assertEquals("yarın sabah yedide beni uyandır.", r.commandText);
+
+        WakeWordMatcher.MatchResult bare = WakeWordMatcher.matchStreaming("Hey, sonra,");
+        assertTrue(bare.matched);
+        assertEquals("", bare.commandText);
+    }
+
+    @Test
+    public void matchStreamingRejectsAmbiguousMidSentencePhrases() {
+        String[] negatives = {
+            "eve gelince ey sonra ne yaptın",
+            "ondan hey sonra gideriz",
+            "yemekten sonra sofraya otururuz",
+            "he sonra görüşürüz",
+            "bugün hava çok güzel"
+        };
+        for (String sample : negatives) {
+            assertFalse("Expected NO streaming wake for: " + sample,
+                    WakeWordMatcher.matchStreaming(sample).matched);
+        }
+    }
 }
