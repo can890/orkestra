@@ -11,7 +11,18 @@ import {
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 
-export type ColabGpuTier = 'G4' | 'H100' | 'A100' | 'L4' | 'T4' | 'CPU';
+export type ColabGpuTier =
+  | 'G4'
+  | 'H100'
+  | 'A100'
+  | 'A100_HM'
+  | 'L4'
+  | 'T4'
+  | 'T4_HM'
+  | 'CPU'
+  | 'CPU_HM'
+  | 'V5E1'
+  | 'V6E1';
 
 export interface ColabHardwareInfo {
   gpuName: string | null;

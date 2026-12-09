@@ -81,6 +81,9 @@ function makeSampleStatus(overrides: Record<string, unknown> = {}) {
     },
     vmGuardActive: true,
     autoStopNotice: null,
+    machine: null,
+    measuredRatesPerHour: {},
+    sessionStartBalance: null,
     ...overrides,
   };
 }

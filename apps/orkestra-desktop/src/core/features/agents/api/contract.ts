@@ -79,7 +79,19 @@ export type ColabQwenVariantDto = z.infer<typeof colabQwenVariantSchema>;
 export const colabAiStatusSchema = z.enum(['stopped', 'starting', 'running', 'stopping', 'error']);
 export type ColabAiStatusDto = z.infer<typeof colabAiStatusSchema>;
 
-export const colabGpuTierSchema = z.enum(['G4', 'H100', 'A100', 'L4', 'T4', 'CPU']);
+export const colabGpuTierSchema = z.enum([
+  'G4',
+  'H100',
+  'A100',
+  'A100_HM',
+  'L4',
+  'T4',
+  'T4_HM',
+  'CPU',
+  'CPU_HM',
+  'V5E1',
+  'V6E1',
+]);
 export type ColabGpuTierDto = z.infer<typeof colabGpuTierSchema>;
 
 export const colabHardwareInfoSchema = z.object({
@@ -116,6 +128,9 @@ export const colabQwenStatusSchema = z.object({
   hardware: colabHardwareInfoSchema.nullable(),
   vmGuardActive: z.boolean(),
   autoStopNotice: z.string().nullable(),
+  machine: colabGpuTierSchema.nullable().optional(),
+  measuredRatesPerHour: z.record(z.string(), z.number()).optional(),
+  sessionStartBalance: z.number().nullable().optional(),
 });
 export type ColabQwenStatusDto = z.infer<typeof colabQwenStatusSchema>;
 
