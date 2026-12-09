@@ -817,7 +817,8 @@ export const REMOTE_NOTIFICATIONS_TOPICS: ReadonlySet<string> = new Set(['agentA
 /**
  * Telefonun arka plan Hey Sovra uyandırma servisinin yardımcı kanalı (`heySovra`) yalnızca
  * ses klibi işleme (`heySovra.processVoiceClip`) ve kayan alt panelden yazılı mesaj gönderme
- * (`heySovra.sendMessage`) yordamlarını görür; canlı konu yoktur.
+ * (`heySovra.sendMessage`) yordamlarını görür; tek canlı konusu `heySovra.events` akışıdır
+ * (yalnızca `mobile` kanal olayları: akan yanıt metni, ilk cümle ses parçaları ve anonslar).
  * `notifications` kanalından ayrı tutularak aynı cihazda iki arka plan servisinin birbirini
  * `4409` ile düşürmesi engellenir.
  */
@@ -831,7 +832,7 @@ export const REMOTE_HEY_SOVRA_PROCEDURES: ReadonlySet<string> = new Set([
   'heySovra.resolveConfirmation',
   'heySovra.resolveAgentPermission',
 ]);
-export const REMOTE_HEY_SOVRA_TOPICS: ReadonlySet<string> = new Set<string>();
+export const REMOTE_HEY_SOVRA_TOPICS: ReadonlySet<string> = new Set(['heySovra.events']);
 
 /**
  * Akıllı saat (Wear OS / Galaxy Watch) Hey Sovra kanalının (`heySovraWatch`) dar yüzeyi:
@@ -841,6 +842,7 @@ export const REMOTE_HEY_SOVRA_TOPICS: ReadonlySet<string> = new Set<string>();
 export const REMOTE_HEY_SOVRA_WATCH_PROCEDURES: ReadonlySet<string> = new Set([
   'heySovra.processVoiceClip',
   'heySovra.sendMessage',
+  'heySovra.claimWake',
   'heySovra.getState',
   'heySovra.newConversation',
   'heySovra.setSettings',

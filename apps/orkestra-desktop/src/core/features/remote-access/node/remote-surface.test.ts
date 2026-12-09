@@ -1347,7 +1347,8 @@ describe('remote surface allowlist', () => {
       'heySovra.resolveConfirmation',
       'heySovra.resolveAgentPermission',
     ]);
-    expect([...REMOTE_HEY_SOVRA_TOPICS]).toEqual([]);
+    // Telefonun arka plan servisi akan yanıt / ilk cümle sesi / anonslar için yalnız `heySovra.events` dinler.
+    expect([...REMOTE_HEY_SOVRA_TOPICS]).toEqual(['heySovra.events']);
     await expect(heySovraSurface.call('heySovra.processVoiceClip', validClip)).resolves.toBe(
       'called'
     );
@@ -1561,7 +1562,7 @@ describe('remote surface allowlist', () => {
       ...REMOTE_ALLOWED_TOPICS,
       ...REMOTE_ONLY_TOPICS,
       ...REMOTE_PHONE_CONTROL_TOPICS,
-    ]) {
+    ].filter((t) => !REMOTE_HEY_SOVRA_TOPICS.has(t))) {
       expect(heySovraSurface.resolveLive(topic), topic).toBeNull();
       expect(heySovraSurface.acquireLive(topic), topic).toBeNull();
     }
@@ -1760,6 +1761,7 @@ describe('smartwatch heySovraWatch channel surface', () => {
     expect([...REMOTE_HEY_SOVRA_WATCH_PROCEDURES]).toEqual([
       'heySovra.processVoiceClip',
       'heySovra.sendMessage',
+      'heySovra.claimWake',
       'heySovra.getState',
       'heySovra.newConversation',
       'heySovra.setSettings',
