@@ -112,7 +112,8 @@ public final class WatchMainActivity extends Activity implements WatchSessionHub
             setShowWhenLocked(true);
             setTurnScreenOn(true);
         }
-        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        // Ekranı yalnız canlı konuşma sırasında açık tut (bkz. updateScreenAndAutoClose); eskiden
+        // her zaman açık tutuluyordu ve konuşma bitse de saatin ekranı hiç kapanmıyordu.
 
         prefs = new WatchPrefs(this);
         buildCircularUi();
@@ -125,6 +126,50 @@ public final class WatchMainActivity extends Activity implements WatchSessionHub
         super.onNewIntent(intent);
         setIntent(intent);
         handleLaunchIntent(intent);
+    }
+
+    /** "Hey Sovra" ile kendiliğinden açıldıysa konuşma bitince saat kadranına döner. */
+    public static final String EXTRA_OPENED_BY_WAKE = "app.orkestra.watch.OPENED_BY_WAKE";
+    private static final long AUTO_CLOSE_DELAY_MS = 2_500L;
+    private boolean openedByWake = false;
+    private boolean sawLivePhase = false;
+    private final Runnable autoCloseRunnable = () -> {
+        if (!openedByWake || isFinishing()) return;
+        WatchSessionHub.Snapshot s = latestSnapshot;
+        if (s != null && isLivePhase(s.phase)) return;
+        openedByWake = false;
+        sawLivePhase = false;
+        finish();
+    };
+
+    private static boolean isLivePhase(WatchSessionHub.Phase phase) {
+        return phase == WatchSessionHub.Phase.LISTENING
+                || phase == WatchSessionHub.Phase.FOLLOWUP_LISTEN
+                || phase == WatchSessionHub.Phase.THINKING
+                || phase == WatchSessionHub.Phase.SPEAKING;
+    }
+
+    @Override
+    public void onUserInteraction() {
+        super.onUserInteraction();
+        // Kullanıcı ekranla ilgileniyor: kendiliğinden kapanma iptal (ekran normal zaman aşımıyla söner).
+        openedByWake = false;
+        liveCaretHandler.removeCallbacks(autoCloseRunnable);
+    }
+
+    private void updateScreenAndAutoClose(WatchSessionHub.Phase phase) {
+        boolean live = isLivePhase(phase);
+        if (live) {
+            getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+            sawLivePhase = true;
+            liveCaretHandler.removeCallbacks(autoCloseRunnable);
+            return;
+        }
+        getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        if (openedByWake && sawLivePhase) {
+            liveCaretHandler.removeCallbacks(autoCloseRunnable);
+            liveCaretHandler.postDelayed(autoCloseRunnable, AUTO_CLOSE_DELAY_MS);
+        }
     }
 
     @Override
@@ -149,6 +194,10 @@ public final class WatchMainActivity extends Activity implements WatchSessionHub
 
     private void handleLaunchIntent(Intent intent) {
         if (intent == null) return;
+        if (intent.getBooleanExtra(EXTRA_OPENED_BY_WAKE, false)) {
+            openedByWake = true;
+            sawLivePhase = false;
+        }
         String action = intent.getAction();
         Uri data = intent.getData();
         if (data != null && "sovra-watch".equals(data.getScheme())) {
@@ -717,6 +766,7 @@ public final class WatchMainActivity extends Activity implements WatchSessionHub
     @Override
     public void onSnapshotChanged(WatchSessionHub.Snapshot snapshot) {
         this.latestSnapshot = snapshot;
+        updateScreenAndAutoClose(snapshot.phase);
         orbView.setPhase(snapshot.phase);
         orbView.setAudioLevel(snapshot.audioLevel);
 

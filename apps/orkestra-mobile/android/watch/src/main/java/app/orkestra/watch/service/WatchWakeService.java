@@ -745,6 +745,7 @@ public final class WatchWakeService extends Service {
                             // ulaşmaz: son 10 sn'nin yarısından fazlasında model çalıştıysa ortam sayılır.
                             if (noteModelActive(rms)) {
                                 double windowMean = ambientWindowMeanRms();
+                                rememberBaseFloor(noiseFloor);
                                 noiseFloor = WatchAudioUtils.absorbContinuousAmbient(noiseFloor, windowMean);
                                 long holdMs = startAmbientHold(noiseFloor);
                                 Log.i(TAG, String.format(
@@ -764,7 +765,7 @@ public final class WatchWakeService extends Service {
                                     resetAmbientWindow();
                                     Log.i(TAG, "Local streaming wake detected blocks=" + kws.blocks
                                             + " textLen=" + heard.length());
-                                    lastWakeScoreDb = wakeScoreDb(kws.peakRms, noiseFloor);
+                                    lastWakeScoreDb = wakeScoreDb(kws.peakRms, scoringFloor(noiseFloor));
                                     SovraLocalStt.Session wakeSession = kws.detachSession();
                                     kws.reset();
                                     inSpeech = false;
@@ -779,7 +780,7 @@ public final class WatchWakeService extends Service {
                                 if (kws.blocks <= KWS_NEAR_MISS_MAX_BLOCKS
                                         && WakeWordMatcher.isIsolatedNearMissWake(heard)) {
                                     Log.i(TAG, "Local near-miss wake accepted blocks=" + kws.blocks);
-                                    lastWakeScoreDb = wakeScoreDb(kws.peakRms, noiseFloor);
+                                    lastWakeScoreDb = wakeScoreDb(kws.peakRms, scoringFloor(noiseFloor));
                                     startWatchClaim(lastWakeScoreDb);
                                     kws.reset();
                                     inSpeech = false;
@@ -796,6 +797,7 @@ public final class WatchWakeService extends Service {
                                 // Modeli durdur ve eşiği bu seviyeye çek; yoksa model hiç durmadan
                                 // çalışıp saatin pilini bitiriyordu.
                                 double meanRms = kws.rmsBlocks > 0 ? kws.rmsSum / kws.rmsBlocks : rms;
+                                rememberBaseFloor(noiseFloor);
                                 noiseFloor = WatchAudioUtils.absorbContinuousAmbient(noiseFloor, meanRms);
                                 long holdMs = startAmbientHold(noiseFloor);
                                 resetAmbientWindow();
@@ -1053,7 +1055,7 @@ public final class WatchWakeService extends Service {
                     if (WakeWordMatcher.matchStreaming(heard).matched) {
                         Log.i(TAG, "Barge-in: Hey Sovra heard while thinking/speaking");
                         abandonWatchVoiceTurn();
-                        startWatchClaim(wakeScoreDb(kws.peakRms, floor));
+                        startWatchClaim(wakeScoreDb(kws.peakRms, scoringFloor(floor)));
                         wakeScreenBright(14_000L);
                         currentTranscript = "";
                         publishPhase(WatchSessionHub.Phase.LISTENING, "Seni dinliyorum…");
@@ -1900,7 +1902,8 @@ public final class WatchWakeService extends Service {
         Intent open = new Intent(this, WatchMainActivity.class)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK
                         | Intent.FLAG_ACTIVITY_SINGLE_TOP
-                        | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+                        | Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                .putExtra(WatchMainActivity.EXTRA_OPENED_BY_WAKE, true);
         boolean canOverlay = Settings.canDrawOverlays(this);
         try {
             startActivity(open);
@@ -2034,6 +2037,13 @@ public final class WatchWakeService extends Service {
     }
 
     private void publishPhase(WatchSessionHub.Phase phase, String statusLine) {
+        if (phase == WatchSessionHub.Phase.STANDBY && screenWakeLock != null && screenWakeLock.isHeld()) {
+            // Konuşma bitti: ekranı uyandırma kilidini hemen bırak (zaman aşımını beklemeden).
+            try {
+                screenWakeLock.release();
+            } catch (RuntimeException ignored) {
+            }
+        }
         WatchSessionHub.publishSnapshot(new WatchSessionHub.Snapshot(
                 phase,
                 running,
@@ -2088,6 +2098,21 @@ public final class WatchWakeService extends Service {
         ambientWindowRmsSum = 0.0;
     }
 
+    // Ortam sesiyle (TV) yükseltilmiş taban, telefonla saat arasındaki "kim daha net duydu"
+    // puanını da düşürüp sırayı hep telefona veriyordu: puan, ortamdan önceki tabanla hesaplanır.
+    private double ambientBaseFloor = 0.0;
+
+    private double scoringFloor(double floor) {
+        double f = Math.min(floor, WatchAudioUtils.MAX_NOISE_FLOOR);
+        if (ambientBaseFloor > 0.0) f = Math.min(f, ambientBaseFloor);
+        return f;
+    }
+
+    /** Ortam bekletmesi başlamadan önceki taban (puanlama için) kaydedilir. */
+    private void rememberBaseFloor(double floorBeforeAbsorb) {
+        if (ambientBaseFloor <= 0.0) ambientBaseFloor = Math.min(floorBeforeAbsorb, WatchAudioUtils.MAX_NOISE_FLOOR);
+    }
+
     private long startAmbientHold(double floor) {
         ambientStrikes = Math.min(ambientStrikes + 1, 8);
         long holdMs = Math.min(AMBIENT_HOLD_MAX_MS, AMBIENT_HOLD_BASE_MS << (ambientStrikes - 1));
@@ -2098,6 +2123,7 @@ public final class WatchWakeService extends Service {
     }
 
     private void clearAmbientHold() {
+        ambientBaseFloor = 0.0;
         ambientHoldFloor = 0.0;
         ambientHoldUntilMs = 0L;
         ambientStrikes = 0;
