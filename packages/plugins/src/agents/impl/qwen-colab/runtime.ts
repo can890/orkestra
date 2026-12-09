@@ -791,7 +791,7 @@ start_llama_server() {
     -fa on \
     -ctk q8_0 -ctv q8_0 \
     -c 131072 \
-    -np ${useCompactQuant ? 2 : 4} \
+    -np 1 \
     --host 127.0.0.1 --port ${COLAB_QWEN_PORT} \
     --alias ${aliasId} \
     --jinja \
