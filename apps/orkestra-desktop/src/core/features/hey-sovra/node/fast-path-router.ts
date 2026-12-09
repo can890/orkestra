@@ -586,6 +586,21 @@ export function matchTvRemote(
   if (/^(?:kaynak|giris\s+kaynagi|kaynak\s+degistir|hdmi)$/.test(cmd)) return tvCall('input_source');
   if (/^(?:uyu|uyku\s+moduna\s+gec|kapan)$/.test(cmd)) return tvCall('power_off');
   if (/^(?:ac|uyan)$/.test(cmd) && explicitTv) return tvCall('power_on');
+  // Ekranı görme: "ekranda ne var", "şimdi değil'e bas", "devam et yazısına tıkla".
+  if (
+    /^(?:ekran(?:da|inda)?\s+(?:ne(?:ler)?\s+(?:var|yaziyor|goruyorsun|oluyor))|ne\s+goruyorsun|ekran(?:i|a)\s+(?:anlat|oku|bak))/.test(
+      cmd
+    )
+  ) {
+    return tvCall('screen_describe');
+  }
+  const screenPhrase = kept.join(' ').trim();
+  if (
+    /\s(?:bas|tikla|sec|secer\s+misin|basar\s+misin|tiklar\s+misin|uzerine\s+gel|ustune\s+gel)$/.test(cmd) &&
+    screenPhrase.split(' ').length >= 2
+  ) {
+    return tvCall('screen', { query: screenPhrase });
+  }
   // Arama.
   const search = cmd.match(/^(?:ara|bul)\s+(.{2,60})$/) ?? cmd.match(/^(.{2,60}?)\s+(?:ara|arat|bul)$/);
   if (search?.[1]) return tvCall('search', { query: search[1] });
@@ -601,6 +616,10 @@ export function matchTvRemote(
     if (appOpen[1].split(' ').length <= 3 && !/^(?:ses|tv|televizyon|youtube|spotify|video|sarki)/.test(appOpen[1])) {
       return tvCall('channel', { query: appOpen[1] });
     }
+  }
+  // Uygulama içinde gezinme ("S Sport'ta canlı yayını aç", "oradan ikinci bölüme gir"): ekrana bakarak yap.
+  if (/\s(?:ac|gir|git|gec|oynat|izle|baslat|sec)$/.test(cmd) && screenPhrase.split(' ').length >= 2) {
+    return tvCall('screen', { query: screenPhrase });
   }
   return null;
 }

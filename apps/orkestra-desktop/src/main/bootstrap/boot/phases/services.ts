@@ -16,7 +16,17 @@ import { integrationPluginRegistry } from '@orkestra/plugins/integrations';
 import { err, ok } from '@orkestra/shared';
 import { runWithTimeout } from '@orkestra/shared/scheduling';
 import { peek } from '@orkestra/wire/state';
-import { app, BrowserWindow, clipboard, globalShortcut, net, powerMonitor, shell, systemPreferences } from 'electron';
+import {
+  app,
+  BrowserWindow,
+  clipboard,
+  globalShortcut,
+  nativeImage,
+  net,
+  powerMonitor,
+  shell,
+  systemPreferences,
+} from 'electron';
 import { and, desc, eq } from 'drizzle-orm';
 import { providerTokenRegistry } from '@core/features/account/api/node/provider-token-registry';
 import { AccountAuthServerClient } from '@core/features/account/node/services/account-auth-server-client';
@@ -1182,9 +1192,8 @@ export async function bootServices(
 
   // Paylaşımlı ses katmanı + Hey Sovra mini asistan + macOS arka plan uyandırma servisi.
   const voiceRuntime = createVoiceRuntime(db, appScope);
-  const hydrogenRouter = new HydrogenRouter(
-    new WarmHydrogenRunner({ logger: log })
-  );
+  const hydrogenRunner = new WarmHydrogenRunner({ logger: log });
+  const hydrogenRouter = new HydrogenRouter(hydrogenRunner);
   let heySovraRef: HeySovraService | null = null;
   const macWakeDaemon = new MacWakeDaemonController({
     userDataDir: app.getPath('userData'),
@@ -1225,6 +1234,18 @@ export async function bootServices(
       heySovraRef ? (await heySovraRef.getState({ channel: 'desktop' })).atlasAccessEnabled : true,
     fetchFn: (input, init) =>
       net.fetch(typeof input === 'string' ? input : input.toString(), init),
+    // TV ekranını görme: ayrı, sıcak tutulan bir model oturumu (yeni sohbet açmaz).
+    tvVision: {
+      ask: (prompt, image) =>
+        hydrogenRunner.ask(prompt, { images: [image], scope: 'vision', timeoutMs: 14_000 }),
+      warmUp: () => hydrogenRunner.warmUp('vision'),
+    },
+    shrinkScreenshot: (png) => {
+      const img = nativeImage.createFromBuffer(png);
+      if (img.isEmpty()) return null;
+      const small = img.getSize().width > 1024 ? img.resize({ width: 960, quality: 'good' }) : img;
+      return { mimeType: 'image/jpeg', dataBase64: small.toJPEG(72).toString('base64') };
+    },
     logger: log,
   });
   attachEcosystemActions(heySovraDeviceActions, heySovraEcosystemActions);

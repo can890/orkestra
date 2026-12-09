@@ -65,6 +65,8 @@ export type TvControlAction =
   | 'channel'
   | 'channel_number'
   | 'search'
+  | 'screen'
+  | 'screen_describe'
   | TvKeyAction;
 
 export const TV_CONTROL_ACTIONS: ReadonlySet<TvControlAction> = new Set<TvControlAction>([
@@ -80,6 +82,8 @@ export const TV_CONTROL_ACTIONS: ReadonlySet<TvControlAction> = new Set<TvContro
   'channel',
   'channel_number',
   'search',
+  'screen',
+  'screen_describe',
   'power_off',
   'volume_up',
   'volume_down',
@@ -160,6 +164,13 @@ export type EcosystemActionsDeps = {
   readonly sleep?: (ms: number) => Promise<void>;
   /** Öğrenilen TV kanal adı → numara eşleşmelerinin saklandığı dosya. */
   readonly tvChannelStorePath?: string;
+  /** TV ekran görüntüsünü görüp karar veren dil modeli (yeni sohbet açmadan). */
+  readonly tvVision?: {
+    ask(prompt: string, image: { mimeType: string; dataBase64: string }): Promise<string>;
+    warmUp?(): void;
+  };
+  /** Ekran görüntüsünü modele göndermeden önce küçültür (PNG → JPEG ~960 px). */
+  readonly shrinkScreenshot?: (png: Buffer) => { mimeType: string; dataBase64: string } | null;
   readonly dropnioUrl?: string;
   readonly merceHealthUrl?: string;
   readonly canselleraiHealthUrl?: string;
@@ -402,6 +413,215 @@ function findCatalogEntry(rawApp: string): TvAppCatalogEntry | null {
     }
   }
   return best?.entry ?? null;
+}
+
+export type TvUiNode = {
+  readonly label: string;
+  readonly norm: string;
+  readonly x1: number;
+  readonly y1: number;
+  readonly x2: number;
+  readonly y2: number;
+  readonly focused: boolean;
+  readonly focusable: boolean;
+};
+
+const TV_VISION_KEYS: Readonly<Record<string, string>> = {
+  up: 'KEYCODE_DPAD_UP',
+  down: 'KEYCODE_DPAD_DOWN',
+  left: 'KEYCODE_DPAD_LEFT',
+  right: 'KEYCODE_DPAD_RIGHT',
+  ok: 'KEYCODE_DPAD_CENTER',
+  enter: 'KEYCODE_DPAD_CENTER',
+  back: 'KEYCODE_BACK',
+  home: 'KEYCODE_HOME',
+  play_pause: 'KEYCODE_MEDIA_PLAY_PAUSE',
+};
+
+function normLabel(raw: string): string {
+  return foldAscii(raw)
+    .replace(/&amp;/g, '&')
+    .replace(/[^a-z0-9 ]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+/**
+ * uiautomator XML'inden yazılı / odaklanabilir düğümleri çıkarır. Adı olmayan seçilebilir
+ * kutular (S Sport'taki kanal kartları gibi) içlerindeki yazılarla adlandırılır.
+ */
+export function parseTvUiNodes(xml: string): TvUiNode[] {
+  type Raw = { label: string; bounds: number[]; focused: boolean; focusable: boolean; texts: string[] };
+  const out: Raw[] = [];
+  const stack: Raw[] = [];
+  for (const m of xml.matchAll(/<node ([^>]*?)(\/?)>|<\/node>/g)) {
+    if (m[0] === '</node>') {
+      stack.pop();
+      continue;
+    }
+    const attrs = m[1] ?? '';
+    const get = (name: string) => new RegExp(`\\b${name}="([^"]*)"`).exec(attrs)?.[1] ?? '';
+    const b = /\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]/.exec(get('bounds'));
+    const label = decodeXml(get('text') || get('content-desc')).trim();
+    const raw: Raw = {
+      label,
+      bounds: b ? [Number(b[1]), Number(b[2]), Number(b[3]), Number(b[4])] : [],
+      focused: get('focused') === 'true',
+      focusable: get('focusable') === 'true' || get('clickable') === 'true',
+      texts: [],
+    };
+    if (label) for (const parent of stack) if (parent.texts.length < 4) parent.texts.push(label);
+    out.push(raw);
+    if (m[2] !== '/') stack.push(raw);
+  }
+  const nodes: TvUiNode[] = [];
+  for (const r of out) {
+    if (r.bounds.length !== 4) continue;
+    // Ekranı ya da bir satırı kaplayan kaplar ad almaz (yanlışlıkla "zaten oradayım" sanılmasın).
+    const [bx1, by1, bx2, by2] = r.bounds as [number, number, number, number];
+    const isCard = Math.abs(bx2 - bx1) < 1400 && Math.abs(by2 - by1) < 800;
+    const label = r.label || ((r.focusable || r.focused) && isCard ? r.texts.join(' · ') : '');
+    if (!label && !r.focused) continue;
+    // Bazı uygulamalar ters sınır bildirir ("[128,918][510,845]"): köşeleri sırala.
+    const [ax, ay, bx, by] = r.bounds as [number, number, number, number];
+    const [x1, x2] = ax <= bx ? [ax, bx] : [bx, ax];
+    const [y1, y2] = ay <= by ? [ay, by] : [by, ay];
+    if (x2 === x1 || y2 === y1) continue;
+    nodes.push({ label, norm: normLabel(label), x1, y1, x2, y2, focused: r.focused, focusable: r.focusable });
+  }
+  return nodes;
+}
+
+function decodeXml(raw: string): string {
+  return raw
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;|&#39;/g, "'")
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&amp;/g, '&');
+}
+
+const SCREEN_VERB_RE =
+  /\b(?:bas|basar misin|tikla|tiklar misin|sec|seciver|gir|git|gel|ac|acar misin|oynat|baslat|izle|getir|gec)\b/g;
+const SCREEN_FILLER_RE =
+  /\b(?:ekrandaki|ekranda|ekrani|ekraninda|oradaki|orada|oradan|oraya|buradaki|burada|buraya|buradan|su|sunu|suna|bu|bunu|buna|yazisina|yazisi|yazan|yazili|butonuna|butonu|dugmesine|dugmesi|uzerine|ustune|kismina|kismi|lutfen|kanka|hemen|tv|tvde|televizyonda)\b/g;
+
+/** "Şimdi değil'e bas" → "simdi degil"; "devam et yazısına bas" → "devam et". */
+export function extractScreenTarget(goal: string): string {
+  const quoted = /["“'‘]([^"”'’]{2,40})["”'’]/.exec(goal)?.[1];
+  const base = normLabel(quoted ?? goal);
+  return base
+    .replace(SCREEN_VERB_RE, ' ')
+    .replace(SCREEN_FILLER_RE, ' ')
+    .replace(/\b(?:e|a|ye|ya|i|u|yi|yu|ni|nu|na|ne|da|de|ta|te|in|un|nin|nun|dan|den|tan|ten)\b/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function wantsActivation(goal: string): boolean {
+  return !/\b(?:uzerine gel|ustune gel|odaklan|isaretle|getir uzerine)\b/.test(normLabel(goal));
+}
+
+/** Hedef yazıya en iyi uyan ekran öğesi (içerme ve sözcük örtüşmesiyle). */
+export function findTvNode(nodes: readonly TvUiNode[], target: string): TvUiNode | null {
+  const t = normLabel(target);
+  if (!t) return null;
+  const tWords = t.split(' ').filter((w) => w.length >= 2);
+  let best: { node: TvUiNode; score: number } | null = null;
+  for (const n of nodes) {
+    if (!n.norm) continue;
+    let score = 0;
+    if (n.norm === t) score = 100;
+    else if (n.norm.startsWith(t) || n.norm.includes(` ${t}`) || n.norm.includes(t)) score = 80 - Math.min(30, n.norm.length - t.length);
+    else if (t.includes(n.norm) && n.norm.length >= 3) score = 50 + Math.min(25, n.norm.length);
+    else {
+      const nWords = new Set(n.norm.split(' '));
+      // Türkçe ekler için önek eşleşmesi ("aramaya" → "arama"); tek harfli sözcükler sayılmaz.
+      let hit = 0;
+      let matchedLen = 0;
+      for (const w of tWords) {
+        let best = nWords.has(w) ? w.length : 0;
+        for (const x of nWords) {
+          if (x.length >= 3 && w.length >= 3 && (x.startsWith(w) || w.startsWith(x))) {
+            best = Math.max(best, Math.min(x.length, w.length));
+          }
+        }
+        if (best > 0) {
+          hit++;
+          matchedLen += best;
+        }
+      }
+      // Daha uzun eşleşme kazanır ("cumartesiye" → Cuma değil Cumartesi).
+      if (tWords.length > 0 && hit / tWords.length >= 0.5) score = 40 + hit * 5 + Math.min(25, matchedLen);
+    }
+    if (score > 0 && n.focusable) score += 5;
+    if (score > 0 && (!best || score > best.score)) best = { node: n, score };
+  }
+  return best && best.score >= 40 ? best.node : null;
+}
+
+const KNOWN_CHANNEL_HINT_RE =
+  /^(?:trt|atv|show|star|kanal ?d|fox|now|tv ?8|teve ?2|beyaz|tv100|haber|halk|sozcu|cnn|ntv|a ?haber|a ?spor|tlc|dmax|360|kanal ?7|ulke|tgrt|bloomberg|ekotürk|cine|minika|cartoon)\b|\d/;
+
+function looksLikeChannelName(target: string): boolean {
+  const t = normLabel(target);
+  return t.length >= 2 && t.split(' ').length <= 3 && KNOWN_CHANNEL_HINT_RE.test(t);
+}
+
+type TvKeyPlan = Array<[string, number]>;
+
+/** Odaklı öğeden hedefe gitmek için gereken ok tuşlarını satır/sütun sayarak çıkarır. */
+export function planTvFocusMoves(nodes: readonly TvUiNode[], current: TvUiNode, target: TvUiNode): TvKeyPlan {
+  // Yan menü şeritleri ve ekranı kaplayan kaplar satır sayımını bozar.
+  const focusables = nodes.filter(
+    (n) => (n.focusable || n.focused) && n.y2 - n.y1 <= 700 && n.x2 - n.x1 <= 1400
+  );
+  // Satırları dikey merkezlerine göre kümele.
+  const bands: number[] = [];
+  for (const y of focusables.map(centerY).sort((a, b) => a - b)) {
+    const last = bands[bands.length - 1];
+    if (last === undefined || y - last > 40) bands.push(y);
+  }
+  const bandOf = (n: TvUiNode) => {
+    const y = centerY(n);
+    let best = 0;
+    bands.forEach((b, i) => {
+      if (Math.abs(b - y) < Math.abs((bands[best] ?? 0) - y)) best = i;
+    });
+    return best;
+  };
+  const plan: TvKeyPlan = [];
+  const rowDelta = bandOf(target) - bandOf(current);
+  if (rowDelta !== 0 && Math.abs(centerY(target) - centerY(current)) > 40) {
+    plan.push([rowDelta > 0 ? 'KEYCODE_DPAD_DOWN' : 'KEYCODE_DPAD_UP', Math.min(6, Math.abs(rowDelta))]);
+    // Satır değişince yataydaki yer belirsizleşir: doğrulamadan sonra sütun ayarlanır.
+    return plan;
+  }
+  const row = focusables
+    .filter((n) => Math.abs(centerY(n) - centerY(target)) <= 40 || Math.abs(centerY(n) - centerY(current)) <= 40)
+    .sort((a, b) => centerX(a) - centerX(b));
+  const idx = (n: TvUiNode) => row.findIndex((r) => containsCenter(r, n) || containsCenter(n, r));
+  const from = idx(current);
+  const to = idx(target);
+  const colDelta =
+    from >= 0 && to >= 0 ? to - from : Math.round((centerX(target) - centerX(current)) / Math.max(60, current.x2 - current.x1));
+  if (colDelta !== 0) plan.push([colDelta > 0 ? 'KEYCODE_DPAD_RIGHT' : 'KEYCODE_DPAD_LEFT', Math.min(12, Math.abs(colDelta))]);
+  else if (Math.abs(centerY(target) - centerY(current)) > 10) {
+    plan.push([centerY(target) > centerY(current) ? 'KEYCODE_DPAD_DOWN' : 'KEYCODE_DPAD_UP', 1]);
+  }
+  return plan;
+}
+
+function centerX(n: TvUiNode): number {
+  return (n.x1 + n.x2) / 2;
+}
+function centerY(n: TvUiNode): number {
+  return (n.y1 + n.y2) / 2;
+}
+function containsCenter(outer: TvUiNode, inner: TvUiNode): boolean {
+  const cx = centerX(inner);
+  const cy = centerY(inner);
+  return cx >= outer.x1 && cx <= outer.x2 && cy >= outer.y1 && cy <= outer.y2;
 }
 
 /** Türkçe/İngilizce uygulama adlarını Android TV paket adlarıyla eşler (TV'deki kurulu listeye bakmadan). */
@@ -890,6 +1110,10 @@ export class HeySovraEcosystemActions {
         return this.tvTuneNamedChannel(request.query ?? request.app ?? '', request.level);
       case 'search':
         return this.tvGlobalSearch(request.query ?? request.text ?? '');
+      case 'screen':
+        return this.tvScreenCommand(request.query ?? request.text ?? '');
+      case 'screen_describe':
+        return this.tvDescribeScreen();
       case 'volume_up': {
         // Ses kapalıyken "sesi aç" önce sesi geri açar.
         await this.ensureTvAwake();
@@ -1289,6 +1513,15 @@ export class HeySovraEcosystemActions {
       const tuned = await this.tvTuneNumber(number);
       return tuned.ok ? { ...tuned, summary: `${rawName.trim().toUpperCase()} açtım.` } : tuned;
     }
+    // Kanala benzemeyen ad ("House'u aç") büyük olasılıkla ekranda duran bir içeriktir.
+    if (!looksLikeChannelName(name)) {
+      const nodes = await this.readTvUi();
+      const match = nodes ? findTvNode(nodes, name) : null;
+      if (match && (await this.navigateTvFocusTo(match, nodes))) {
+        await this.tvKey('KEYCODE_DPAD_CENTER');
+        return { ok: true, summary: 'Tamam.', data: { via: 'ui', target: match.label } };
+      }
+    }
     return {
       ok: false,
       summary: `${rawName.trim().toUpperCase()} kaçıncı kanalda? Numarasını söyle, öğreneyim.`,
@@ -1312,6 +1545,196 @@ export class HeySovraEcosystemActions {
     return res?.ok && !/Error:/i.test(res.stdout)
       ? { ok: true, summary: `Aradım: ${rawQuery.trim()}.`, data: { via: 'adb', query } }
       : { ok: false, summary: 'Arama açılamadı.' };
+  }
+
+  // --- TV ekranını görüp kumandayla yönlendirme ---
+
+  /** TV arayüz ağacını (uiautomator) okur: yazılar, konumlar ve odaklanmış öğe. */
+  private async readTvUi(): Promise<TvUiNode[] | null> {
+    const res = await this.tvAdb(
+      ['shell', 'uiautomator dump /sdcard/sovra-ui.xml >/dev/null 2>&1; cat /sdcard/sovra-ui.xml'],
+      9_000
+    );
+    if (!res?.ok || !res.stdout.includes('<node')) return null;
+    return parseTvUiNodes(res.stdout);
+  }
+
+  private async captureTvScreen(): Promise<{ mimeType: string; dataBase64: string } | null> {
+    const adbBin = this.resolveBinary('adb');
+    if (!adbBin) return null;
+    const res = await this.execFile(adbBin, ['-s', this.tvAdbTarget, 'exec-out', 'screencap -p | base64'], {
+      timeoutMs: 9_000,
+      maxBuffer: 16 * 1024 * 1024,
+    });
+    if (!res.ok || res.stdout.length < 1_000) return null;
+    const png = Buffer.from(res.stdout.replace(/\s+/g, ''), 'base64');
+    const shrunk = this.deps.shrinkScreenshot?.(png);
+    return shrunk ?? { mimeType: 'image/png', dataBase64: png.toString('base64') };
+  }
+
+  private async pressTvKeys(keys: readonly string[]): Promise<void> {
+    const codes = keys
+      .map((k) => TV_VISION_KEYS[k.trim().toLowerCase()])
+      .filter((c): c is string => Boolean(c))
+      .slice(0, 12);
+    if (codes.length > 0) await this.tvAdb(['shell', 'input', 'keyevent', ...codes]);
+  }
+
+  /**
+   * "Şimdi değil'e bas", "S Sport'a gir", "House'u aç" gibi ekran komutları: önce ekrandaki
+   * yazıları okuyup seçimi oklarla hedefe götürür (hızlı, yapay zekâsız); ekranda yazı
+   * yoksa/eşleşmezse ekran görüntüsünü modele gösterip basılacak tuşları ondan alır.
+   */
+  private async tvScreenCommand(rawGoal: string): Promise<EcosystemActionResult> {
+    const goal = rawGoal.replace(/\s+/g, ' ').trim();
+    if (!goal) return { ok: false, summary: 'Ne yapayım?' };
+    await this.ensureTvAwake();
+    this.deps.tvVision?.warmUp?.();
+    const target = extractScreenTarget(goal);
+    // "Buraya tıkla / bunu seç": hedef söylenmedi, seçili öğeye basılır.
+    if (!target && wantsActivation(goal)) {
+      await this.tvKey('KEYCODE_DPAD_CENTER');
+      return { ok: true, summary: 'Tamam.', data: { via: 'ok' } };
+    }
+    // Yazı ağacı yetmezse beklememek için ekran görüntüsünü aynı anda al.
+    const shotPromise = this.deps.tvVision ? this.captureTvScreen().catch(() => null) : null;
+    const nodes = await this.readTvUi();
+    const match = nodes && target ? findTvNode(nodes, target) : null;
+    if (match) {
+      {
+        const reached = await this.navigateTvFocusTo(match, nodes);
+        if (reached) {
+          if (wantsActivation(goal)) await this.tvKey('KEYCODE_DPAD_CENTER');
+          return { ok: true, summary: 'Tamam.', data: { via: 'ui', target: match.label } };
+        }
+      }
+    }
+    // Ekranda hiç yoksa kanal olabilir ("TRT 1 aç").
+    if (!match && target && looksLikeChannelName(target)) {
+      return this.tvTuneNamedChannel(target);
+    }
+    return this.tvVisionCommand(goal, nodes, shotPromise);
+  }
+
+  /**
+   * Odağı ok tuşlarıyla hedef öğeye taşır; ulaşınca true. Ekranı okumak ~2,5 sn sürdüğü
+   * için adımları tek tek değil, satır/sütun sayarak toplu basar ve sonra bir kez doğrular.
+   * Satırlar kaydıkça hedefin yeri değiştiğinden her okumada hedefi adıyla yeniden bulur.
+   */
+  private async navigateTvFocusTo(initial: TvUiNode, firstNodes?: TvUiNode[] | null): Promise<boolean> {
+    let nodes = firstNodes ?? (await this.readTvUi());
+    let lastFocusKey = '';
+    let lastWasHorizontal = false;
+    for (let round = 0; round < 3 && nodes; round++) {
+      // Hedefi birebir adıyla yeniden bul (bulanık eşleşme kayan şeritte komşu kartı seçebilir).
+      const target = round === 0 ? initial : nodes.find((n) => n.norm === initial.norm) ?? null;
+      const current = nodes.find((n) => n.focused);
+      if (!current) return false;
+      const focusKey = `${current.label}|${current.x1},${current.y1},${current.x2},${current.y2}`;
+      if (!target) {
+        // Yalnız yatay kaydırdık ve hedef kart kayboldu: kayan şeritte odaklanınca büyüyüp
+        // önizlemeye dönüştü (S Sport kanal şeridi gibi); hedef artık odaktadır.
+        return lastWasHorizontal;
+      }
+      if (containsCenter(current, target) || containsCenter(target, current)) return true;
+      if (focusKey === lastFocusKey && !lastWasHorizontal) return false;
+      lastFocusKey = focusKey;
+      const plan = planTvFocusMoves(nodes, current, target);
+      if (plan.length === 0) return false;
+      for (const [key, count] of plan) await this.tvKey(key, count);
+      lastWasHorizontal = plan.every(([key]) => key === 'KEYCODE_DPAD_LEFT' || key === 'KEYCODE_DPAD_RIGHT');
+      await this.tvSleep(250);
+      nodes = await this.readTvUi();
+    }
+    return false;
+  }
+
+  /** Ekran görüntüsüyle modelden tuş dizisi alır; en çok iki tur. */
+  private async tvVisionCommand(
+    goal: string,
+    firstNodes: TvUiNode[] | null,
+    firstShot?: Promise<{ mimeType: string; dataBase64: string } | null> | null
+  ): Promise<EcosystemActionResult> {
+    const vision = this.deps.tvVision;
+    if (!vision) return { ok: false, summary: 'Ekranı şu an göremiyorum.' };
+    let nodes = firstNodes;
+    let lastSay = '';
+    const startedAt = Date.now();
+    for (let round = 0; round < 2; round++) {
+      // Sesli tur 26 sn ile sınırlı: ikinci bakış ancak süre kaldıysa.
+      if (round > 0 && Date.now() - startedAt > 9_000) break;
+      const shot = (round === 0 && firstShot ? await firstShot : null) ?? (await this.captureTvScreen());
+      if (!shot) return { ok: false, summary: 'Ekran görüntüsü alınamadı.' };
+      const focused = nodes?.find((n) => n.focused)?.label ?? '';
+      const visible = (nodes ?? [])
+        .filter((n) => n.label)
+        .slice(0, 40)
+        .map((n) => `${n.focused ? '[SEÇİLİ] ' : ''}${n.label} @${centerX(n)},${centerY(n)}`)
+        .join('\n');
+      const prompt = [
+        'Sen evdeki Android TV (Google TV) için sesli kumandasın. Ekte TV ekranının görüntüsü var (1920x1080).',
+        'Seçili (odaklı) öğe genelde beyaz çerçeveli, büyütülmüş veya parlak görünür.',
+        focused ? `Seçili öğe: ${focused}` : '',
+        visible ? `Ekranda okunan yazılar (konumlarıyla):\n${visible}` : '',
+        `Kullanıcının isteği: "${goal}"`,
+        'Bu isteği yapmak için basılacak kumanda tuşlarını sırayla ver. Kullanılabilir tuşlar: up, down, left, right, ok, back, home, play_pause.',
+        'Sadece şu JSON\'u döndür: {"target":"basılacak öğenin ekranda okunan adı (listede varsa birebir)","keys":["right","ok"],"say":"en fazla 4 kelime Türkçe","done":true}',
+        'Hedef yukarıdaki yazı listesinde varsa target alanını doldurman yeterli, keys boş kalabilir; yoksa target boş, keys dolu olsun.',
+        'done=false yalnız tuşlardan sonra ekranı yeniden görmen gerekiyorsa. İstek ekranda yapılamıyorsa keys boş ve say kısa açıklama olsun.',
+      ]
+        .filter(Boolean)
+        .join('\n');
+      let reply: { target?: unknown; keys?: unknown; say?: unknown; done?: unknown } = {};
+      try {
+        const raw = await vision.ask(prompt, shot);
+        const json = raw.slice(raw.indexOf('{'), raw.lastIndexOf('}') + 1);
+        reply = JSON.parse(json) as typeof reply;
+      } catch {
+        return { ok: false, summary: 'Ekranı anlayamadım.' };
+      }
+      const keys = Array.isArray(reply.keys) ? reply.keys.map(String) : [];
+      lastSay = typeof reply.say === 'string' ? reply.say.trim().slice(0, 60) : '';
+      // Model ekrandaki bir yazıyı işaret ettiyse oraya hesaplanan yolla git (tuş saymaktan güvenilir).
+      const named = typeof reply.target === 'string' && nodes ? findTvNode(nodes, reply.target) : null;
+      if (named && (await this.navigateTvFocusTo(named, nodes))) {
+        if (wantsActivation(goal)) await this.tvKey('KEYCODE_DPAD_CENTER');
+        return { ok: true, summary: lastSay || 'Tamam.', data: { via: 'vision-ui', target: named.label } };
+      }
+      if (keys.length === 0) return { ok: false, summary: lastSay || 'Ekranda bulamadım.' };
+      await this.pressTvKeys(keys);
+      if (reply.done !== false) break;
+      await this.tvSleep(900);
+      nodes = await this.readTvUi();
+    }
+    return { ok: true, summary: lastSay || 'Tamam.', data: { via: 'vision' } };
+  }
+
+  /** "Ekranda ne var?" — ekranı kısaca anlatır. */
+  private async tvDescribeScreen(): Promise<EcosystemActionResult> {
+    await this.ensureTvAwake();
+    const nodes = await this.readTvUi();
+    const vision = this.deps.tvVision;
+    const shot = vision ? await this.captureTvScreen() : null;
+    if (vision && shot) {
+      try {
+        const raw = await vision.ask(
+          'Ekte evdeki TV ekranının görüntüsü var. Hangi uygulamada olduğunu, seçili öğeyi ve ekranda öne çıkanı en fazla iki kısa Türkçe cümleyle anlat. Sadece cümleleri yaz.',
+          shot
+        );
+        const text = raw.replace(/\s+/g, ' ').trim().slice(0, 240);
+        if (text) return { ok: true, summary: text, data: { via: 'vision' } };
+      } catch {
+        // Yazı ağacına düş.
+      }
+    }
+    const focused = nodes?.find((n) => n.focused && n.label)?.label;
+    const labels = (nodes ?? []).filter((n) => n.label).slice(0, 6).map((n) => n.label);
+    if (!labels.length) return { ok: false, summary: 'Ekranı okuyamadım.' };
+    return {
+      ok: true,
+      summary: `${focused ? `Seçili: ${focused}. ` : ''}Ekranda: ${labels.join(', ')}.`,
+      data: { via: 'ui' },
+    };
   }
 
   /** Eski köprü yolunun ve sağlık denetiminin kullandığı basit ADB çağrısı. */

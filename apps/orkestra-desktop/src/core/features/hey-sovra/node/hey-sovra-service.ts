@@ -4118,7 +4118,8 @@ export class HeySovraService {
           if (isTvCall) {
             // Kumanda modu: başarılıysa sesli okuma yok, hemen yeni komut dinlenir.
             tvRemoteTurn = true;
-            tvRemoteQuiet = execRes.ok;
+            // "Ekranda ne var?" cevabı sesli okunur; kumanda tuşları sessizdir.
+            tvRemoteQuiet = execRes.ok && call.args['action'] !== 'screen_describe';
           }
           decision = {
             intent: execRes.dispatchedTask ? 'dispatch_project_task' : 'chat',
