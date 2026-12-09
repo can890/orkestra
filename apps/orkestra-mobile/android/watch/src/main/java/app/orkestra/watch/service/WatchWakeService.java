@@ -720,6 +720,11 @@ public final class WatchWakeService extends Service {
                                     noiseFloor = WatchAudioUtils.updateNoiseFloor(noiseFloor, rms);
                                     continue;
                                 }
+                                // Düşük pil + ekran kapalı: uyanma modelini hiç çalıştırma (bilek
+                                // kaldırılınca ekran açılır ve "Hey Sovra" yine çalışır).
+                                if (isLowBatterySaverActive()) {
+                                    continue;
+                                }
                                 kws.session = local.newSession();
                                 kws.feedRecent(kws.session, KWS_PRE_ROLL_BLOCKS + 1);
                                 kws.blocks = 1;
@@ -733,6 +738,8 @@ public final class WatchWakeService extends Service {
                                     kws.silence++;
                                 }
                             }
+                            kws.rmsSum += rms;
+                            kws.rmsBlocks++;
                             String heard = kws.session.text();
                             if (!heard.equals(kws.lastText)) {
                                 kws.lastText = heard;
@@ -768,10 +775,16 @@ public final class WatchWakeService extends Service {
                                 }
                                 kws.endSession();
                             } else if (kws.blocks >= KWS_MAX_BLOCKS) {
+                                // 8 sn aralıksız ses ve "Hey Sovra" yok: TV/müzik gibi ortam sesi.
+                                // Modeli durdur ve eşiği bu seviyeye çek; yoksa model hiç durmadan
+                                // çalışıp saatin pilini bitiriyordu.
+                                double meanRms = kws.rmsBlocks > 0 ? kws.rmsSum / kws.rmsBlocks : rms;
+                                noiseFloor = WatchAudioUtils.absorbContinuousAmbient(noiseFloor, meanRms);
+                                Log.i(TAG, String.format(
+                                        Locale.US,
+                                        "Continuous ambient sound; wake model paused meanRms=%.1f floor=%.1f",
+                                        meanRms, noiseFloor));
                                 kws.endSession();
-                                kws.session = local.newSession();
-                                kws.feedRecent(kws.session, KWS_ROLL_BLOCKS);
-                                kws.blocks = KWS_ROLL_BLOCKS;
                             }
                             continue;
                         }
@@ -1054,6 +1067,8 @@ public final class WatchWakeService extends Service {
         int silence = 0;
         String lastText = "";
         double peakRms = 0.0;
+        double rmsSum = 0.0;
+        int rmsBlocks = 0;
 
         void push(short[] block, int count) {
             int n = Math.min(count, BLOCK_SAMPLES);
@@ -1085,6 +1100,8 @@ public final class WatchWakeService extends Service {
             silence = 0;
             lastText = "";
             peakRms = 0.0;
+            rmsSum = 0.0;
+            rmsBlocks = 0;
         }
 
         void reset() {
@@ -2011,6 +2028,40 @@ public final class WatchWakeService extends Service {
                 pendingTargetTaskTitle,
                 0f,
                 cachedTasks));
+    }
+
+    private static final int LOW_BATTERY_PERCENT = 20;
+    private static final long BATTERY_CHECK_INTERVAL_MS = 60_000L;
+    private long lastBatteryCheckMs = 0L;
+    private boolean lowBatteryNotCharging = false;
+
+    /**
+     * Pil %20 altında ve şarjda değilken ekran kapalıysa uyanma modelini çalıştırmaz.
+     * Pil durumu dakikada bir okunur (ses döngüsü her 100 ms'de çağırır).
+     */
+    private boolean isLowBatterySaverActive() {
+        long now = System.currentTimeMillis();
+        if (now - lastBatteryCheckMs >= BATTERY_CHECK_INTERVAL_MS) {
+            lastBatteryCheckMs = now;
+            try {
+                android.os.BatteryManager bm =
+                        (android.os.BatteryManager) getSystemService(Context.BATTERY_SERVICE);
+                int level = bm != null
+                        ? bm.getIntProperty(android.os.BatteryManager.BATTERY_PROPERTY_CAPACITY)
+                        : 100;
+                boolean charging = bm != null && bm.isCharging();
+                boolean next = level > 0 && level <= LOW_BATTERY_PERCENT && !charging;
+                if (next != lowBatteryNotCharging) {
+                    Log.i(TAG, "Low battery saver " + (next ? "on" : "off") + " level=" + level);
+                }
+                lowBatteryNotCharging = next;
+            } catch (RuntimeException ignored) {
+                lowBatteryNotCharging = false;
+            }
+        }
+        if (!lowBatteryNotCharging) return false;
+        PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+        return pm != null && !pm.isInteractive();
     }
 
     private void acquireWakeLock() {

@@ -17,6 +17,8 @@ public final class WatchAudioUtils {
 
     public static final double MIN_NOISE_FLOOR = 14.0;
     public static final double MAX_NOISE_FLOOR = 950.0;
+    /** Sürekli TV/müzik sesi için taban üst sınırı (konuşma eşiği ≈ 2 × taban). */
+    public static final double MAX_AMBIENT_FLOOR = 2_600.0;
     static final int NORMALIZE_MIN_PEAK = 160;
     static final int NORMALIZE_MAX_PEAK = 8_500;
     static final double NORMALIZE_TARGET_PEAK = 16_000.0;
@@ -43,13 +45,25 @@ public final class WatchAudioUtils {
     public static double updateNoiseFloor(double currentFloor, double rms) {
         double alpha = rms < currentFloor ? 0.12 : 0.06;
         double next = currentFloor * (1.0 - alpha) + rms * alpha;
-        return Math.min(MAX_NOISE_FLOOR, Math.max(MIN_NOISE_FLOOR, next));
+        // Sürekli ortam sesiyle yükselmiş taban (TV/müzik) yavaşça izlenir; 950'de kesilirse
+        // eşik ani düşer ve uyanma modeli yine aralıksız çalışırdı.
+        double cap = currentFloor > MAX_NOISE_FLOOR ? MAX_AMBIENT_FLOOR : MAX_NOISE_FLOOR;
+        return Math.min(cap, Math.max(MIN_NOISE_FLOOR, next));
     }
 
     /**
      * Sürekli ortam sesi (TV, klima, dış ortam) nedeniyle VAD tabanı düşükte kilitlendiğinde
      * tabanı gözlenen kararlı ortalama RMS seviyesine hızla yaklaştırır.
      */
+    /**
+     * Cihaz içi uyanma modeli 8 sn boyunca "Hey Sovra" duymadan sürekli ses işlediyse o ses
+     * ortam gürültüsüdür: tabanı ortalamaya çeker ki model aralıksız çalışıp pili bitirmesin.
+     */
+    public static double absorbContinuousAmbient(double currentFloor, double meanRms) {
+        double blended = currentFloor * 0.25 + meanRms * 0.75;
+        return Math.min(MAX_AMBIENT_FLOOR, Math.max(currentFloor, Math.max(MIN_NOISE_FLOOR, blended)));
+    }
+
     public static double recalibrateAmbientFloor(double currentFloor, double observedAmbientRms) {
         double blended = currentFloor * 0.30 + observedAmbientRms * 0.70;
         return Math.min(MAX_NOISE_FLOOR, Math.max(MIN_NOISE_FLOOR, blended));
