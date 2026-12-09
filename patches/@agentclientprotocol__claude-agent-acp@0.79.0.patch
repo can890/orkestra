@@ -1,5 +1,5 @@
 diff --git a/dist/acp-agent.js b/dist/acp-agent.js
-index 212de03..8e1cddb 100644
+index 212de03f7c4d8117348f76f47987a24d0d97c395..846cb92a42de8e2167ad033d5a30b9956dc25e9f 100644
 --- a/dist/acp-agent.js
 +++ b/dist/acp-agent.js
 @@ -62,7 +62,15 @@ const ZERO_USAGE = Object.freeze({
@@ -40,7 +40,137 @@ index 212de03..8e1cddb 100644
          // Mark before the push and in the same synchronous section as the in-flight
          // check: the interrupt can have the CLI finalizing the aborted cycle by the
          // time the consumer next runs, and an unmarked result would settle the turn
-@@ -7822,6 +7835,20 @@ function commonPrefixLength(a, b) {
+@@ -4176,65 +4189,15 @@ export class ClaudeAcpAgent {
+                         }
+                         let content;
+                         if (message.type === "assistant" && message.parent_tool_use_id === null) {
+-                            // Top-level assistant message: each text/thinking block may have
+-                            // already been streamed live as deltas. Diff each against what
+-                            // streamed (`streamedBlocks`, in document order) and forward only
+-                            // the un-streamed remainder — nothing if it streamed in full (the
+-                            // common case), the whole block if it never streamed (a
+-                            // non-streaming gateway), or just the tail if the stream was cut
+-                            // short mid-block. `streamPos` walks the streamed blocks in step
+-                            // with the assembled text/thinking blocks; tool_use and other
+-                            // blocks pass through untouched (their own `toolUseCache` collapses
+-                            // the streamed/assembled pair) without advancing it.
+-                            const blocks = message.message.content;
+-                            const kept = [];
+-                            let streamPos = 0;
+-                            for (const item of blocks) {
+-                                if (item.type !== "text" && item.type !== "thinking") {
+-                                    kept.push(item);
+-                                    continue;
+-                                }
+-                                const full = item.type === "text" ? item.text : item.thinking;
+-                                // Empty assembled blocks carry nothing (some gateways emit an
+-                                // empty `thinking` block before the real text) — drop them.
+-                                if (full.length === 0) {
+-                                    continue;
+-                                }
+-                                // A streamed block of the same type whose accumulated text is a
+-                                // prefix of this one was already (at least partly) delivered as
+-                                // chunks; consume it and forward only what's left. A non-empty
+-                                // streamed text is required so an empty/aborted streamed block
+-                                // doesn't swallow the assembled copy.
+-                                const streamed = streamedBlocks[streamPos];
+-                                if (streamed &&
+-                                    streamed.type === item.type &&
+-                                    streamed.text.length > 0 &&
+-                                    full.startsWith(streamed.text)) {
+-                                    streamPos++;
+-                                    const remainder = full.slice(streamed.text.length);
+-                                    if (remainder.length === 0) {
+-                                        continue;
+-                                    }
+-                                    // Overwrite in place with just the un-streamed tail (the
+-                                    // assembled message isn't read again after this) so the block
+-                                    // keeps its exact SDK type.
+-                                    if (item.type === "text") {
+-                                        item.text = remainder;
+-                                    }
+-                                    else {
+-                                        item.thinking = remainder;
+-                                    }
+-                                    kept.push(item);
+-                                    continue;
+-                                }
+-                                // Not matched: never streamed (or the stream diverged from the
+-                                // assembled text) — forward the block in full.
+-                                kept.push(item);
+-                            }
+-                            content = kept;
+-                            // Consumed: reset so the next message's blocks accumulate fresh and
+-                            // the record stays bounded to the in-flight message.
+-                            streamedBlocks.length = 0;
++                            // Top-level assistant message: diff each text/thinking block
++                            // against the live-streamed blocks of the same API message and
++                            // splice only matched entries so split per-block assistant events
++                            // (e.g. thinking then text from llama-server) don't wipe their
++                            // siblings and re-emit already-streamed replies.
++                            const sameStreamedMessage = !currentStreamMessageId ||
++                                !message.message.id ||
++                                message.message.id === currentStreamMessageId;
++                            content = dedupeStreamedAssistantBlocks(message.message.content, streamedBlocks, sameStreamedMessage);
+                         }
+                         else if (message.type === "assistant" &&
+                             !(session.forwardSubagentText || supportsSubagentTranscript(this.clientCapabilities))) {
+@@ -7819,9 +7782,75 @@ function commonPrefixLength(a, b) {
+  *  `result.modelUsage` (and cached) within one turn. We do NOT consult the
+  *  SDK's `getContextUsage` to close that gap: before the first prompt turn it
+  *  can take tens of seconds (issues #886/#880, see `contextWindowCache`). */
++/** Orkestra patch: deduplicate top-level assistant content blocks against the
++ *  live-streamed blocks of the same API message without wiping unconsumed
++ *  siblings. Gateways like llama-server stream thinking (block 0) and text
++ *  (block 1) before emitting both `content_block_stop` events at the end, so
++ *  Claude Code emits separate `assistant` SDK messages per block sharing the
++ *  same `message.id`. Splicing only each matched entry preserves subsequent
++ *  blocks for their own `assistant` event instead of re-emitting the entire
++ *  reply as a duplicate. */
++function dedupeStreamedAssistantBlocks(blocks, streamedBlocks, sameStreamedMessage) {
++    if (!sameStreamedMessage) {
++        streamedBlocks.length = 0;
++    }
++    const kept = [];
++    for (const item of blocks) {
++        if (item.type !== "text" && item.type !== "thinking") {
++            kept.push(item);
++            continue;
++        }
++        const full = item.type === "text" ? item.text : item.thinking;
++        if (full.length === 0) {
++            continue;
++        }
++        let matchedIdx = -1;
++        for (let i = 0; i < streamedBlocks.length; i++) {
++            const candidate = streamedBlocks[i];
++            if (candidate &&
++                candidate.type === item.type &&
++                candidate.text.length > 0 &&
++                full.startsWith(candidate.text)) {
++                matchedIdx = i;
++                break;
++            }
++        }
++        if (matchedIdx !== -1) {
++            const [streamed] = streamedBlocks.splice(matchedIdx, 1);
++            const remainder = full.slice(streamed.text.length);
++            if (remainder.length === 0) {
++                continue;
++            }
++            if (item.type === "text") {
++                item.text = remainder;
++            }
++            else {
++                item.thinking = remainder;
++            }
++            kept.push(item);
++            continue;
++        }
++        kept.push(item);
++    }
++    return kept;
++}
  function inferContextWindowFromModel(...texts) {
      if (texts.some((text) => text != null && /\b1m\b/i.test(text)))
          return 1_000_000;
