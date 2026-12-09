@@ -298,6 +298,7 @@ ve PTY, dosya okuma/yazma, ayar değiştirme, proje/görev oluşturma-silme, MCP
 | `projects.createProject` | `{type:"local", name, path, initGitRepository?}`; yeni yerel proje başlatır |
 | `projects.ensureFreeChatProject` | Projesiz serbest sohbetler için dahili çalışma alanını hazırlar |
 | `tasks.createTask` | `{id(uuid), projectId, taskConfig(ACP), workspaceConfig}`; yeni görev ve ilk ACP sohbetini başlatır |
+| `tasks.deleteTask` | `{projectId, taskId}`; telefondan sohbeti siler. Uzak yüzey seçenekleri zorlar: yalnız sohbet kayıtları silinir, worktree ve dal korunur |
 | `mementos.getSidebarSnoozes` | yok | Etkin görev ertelemelerini listeler |
 | `mementos.patchSidebarSnooze` | sıkı | Bir görevi 30 dakika, 2 saat veya 24 saat erteler ya da erken uyandırır |
 | `conversations.getConversations` | Tüm sohbetler |

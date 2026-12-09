@@ -18,6 +18,7 @@ export const REMOTE_PROCEDURES = [
   'projects.createProject',
   'projects.ensureFreeChatProject',
   'tasks.createTask',
+  'tasks.deleteTask',
   'mementos.getSidebarSnoozes',
   'mementos.patchSidebarSnooze',
   'conversations.getConversations',

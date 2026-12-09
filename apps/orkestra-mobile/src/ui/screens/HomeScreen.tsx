@@ -16,6 +16,7 @@ import {
   type SessionSummaryView,
 } from '@/core/mappers';
 import { triggerHaptic } from '@/core/native-bridge';
+import { DeleteChatRow } from '../DeleteChatRow';
 import { SNOOZE_DURATIONS, type TaskSnoozes } from '@/core/task-snoozes';
 import { unwrapResult, type RemoteApi } from '@/core/wire-client';
 import { ErrorNote, Loading, providerDisplayName } from '../components';
@@ -28,7 +29,6 @@ import {
   MessageSquareIcon,
   PinIcon,
   SearchIcon,
-  ShieldAlertIcon,
   SparklesIcon,
   XIcon,
 } from '../icons';
@@ -200,10 +200,7 @@ export function HomeScreen(props: {
     });
   }
 
-  const liveRailRows = useMemo(
-    () => [...inbox.attention, ...inbox.working],
-    [inbox.attention, inbox.working]
-  );
+  const liveRailRows = inbox.working;
 
   function togglePin(row: InboxRow): void {
     triggerHaptic('medium');
@@ -353,16 +350,6 @@ export function HomeScreen(props: {
                 Çalışan
               </Chip>
               <Chip
-                selected={statusFilter === 'attention'}
-                tone={inbox.counts.attention > 0 ? 'warn' : 'default'}
-                onClick={() =>
-                  setStatusFilter((prev) => (prev === 'attention' ? 'all' : 'attention'))
-                }
-                trailing={<span className="home-stat-pill">{inbox.counts.attention}</span>}
-              >
-                Bekleyen
-              </Chip>
-              <Chip
                 selected={statusFilter === 'pinned'}
                 onClick={() =>
                   setStatusFilter((prev) => (prev === 'pinned' ? 'all' : 'pinned'))
@@ -445,33 +432,6 @@ export function HomeScreen(props: {
                 ))}
               </div>
             )}
-          </Section>
-        ) : null}
-
-        {inbox.attention.length > 0 ? (
-          <Section
-            title={
-              <>
-                <ShieldAlertIcon size={15} /> Seni bekliyor
-              </>
-            }
-            count={inbox.attention.length}
-            tone="warn"
-          >
-            <div className="home-attention">
-              {inbox.attention.map((row) => (
-                <InboxRowView
-                  key={row.key}
-                  row={row}
-                  attention
-                  pinned={pinned.includes(row.key)}
-                  providerLabel={providerLabel}
-                  agentNames={props.agentNames}
-                  onOpen={() => open(row)}
-                  onActions={() => setActionsFor(row)}
-                />
-              ))}
-            </div>
           </Section>
         ) : null}
 
@@ -661,6 +621,16 @@ export function HomeScreen(props: {
             props.onOpenProject(row.projectId, row.projectName);
           }
         }}
+        onDelete={async () => {
+          const row = actionsFor;
+          if (!row?.taskId) return;
+          await props.api.call('tasks.deleteTask', {
+            projectId: row.projectId,
+            taskId: row.taskId,
+          });
+          setPinned((prev) => prev.filter((key) => key !== row.key));
+          setActionsFor(null);
+        }}
       />
     </main>
   );
@@ -747,6 +717,7 @@ function RowActionsSheet(props: {
   onTogglePin: () => void;
   onSnooze: (durationMs: number) => void;
   onOpenProject: () => void;
+  onDelete: () => Promise<void>;
 }) {
   const row = props.row;
   return (
@@ -800,6 +771,13 @@ function RowActionsSheet(props: {
                     <span>{option.label}</span>
                   </button>
                 ))}
+              </div>
+              <div className="sv-list home-actions-danger">
+                <DeleteChatRow
+                  key={row.key}
+                  conversationCount={row.conversationCount}
+                  onDelete={props.onDelete}
+                />
               </div>
             </>
           ) : null}

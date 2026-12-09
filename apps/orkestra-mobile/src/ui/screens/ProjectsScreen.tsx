@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react';
-import { compactTime, conversationStatus, isAttentionStatus } from '@/core/inbox';
+import { compactTime, conversationStatus } from '@/core/inbox';
 import type { ConversationView, ProjectView, SessionSummaryView } from '@/core/mappers';
 import { isFreeChatProjectId } from '@/core/wire-client';
 import { ErrorNote, Loading } from '../components';
@@ -25,9 +25,9 @@ export function compactPath(fullPath: string): string {
   return fullPath.replace(/^\/Users\/[^/]+/, '~').replace(/^\/home\/[^/]+/, '~');
 }
 
-type ProjectStat = { chats: number; working: number; attention: number; lastAt: number };
+type ProjectStat = { chats: number; working: number; lastAt: number };
 
-const EMPTY_STAT: ProjectStat = { chats: 0, working: 0, attention: 0, lastAt: 0 };
+const EMPTY_STAT: ProjectStat = { chats: 0, working: 0, lastAt: 0 };
 
 export function ProjectsScreen(props: {
   projects: ProjectView[];
@@ -52,8 +52,7 @@ export function ProjectsScreen(props: {
       const cur = map.get(c.projectId) ?? { ...EMPTY_STAT };
       if (c.chatCapable) cur.chats += 1;
       const status = conversationStatus(c, props.sessions[c.id]);
-      if (isAttentionStatus(status)) cur.attention += 1;
-      else if (status === 'working') cur.working += 1;
+      if (status === 'working') cur.working += 1;
       const at = c.lastInteractedAt ? Date.parse(c.lastInteractedAt) : 0;
       if (Number.isFinite(at) && at > cur.lastAt) cur.lastAt = at;
       map.set(c.projectId, cur);
@@ -69,7 +68,7 @@ export function ProjectsScreen(props: {
     [props.projects]
   );
 
-  // Sıra: seni bekleyen → çalışan → son kullanılan → ada göre.
+  // Sıra: çalışan → son kullanılan → ada göre.
   const filtered = useMemo(() => {
     const base = !q
       ? visibleProjects
@@ -80,7 +79,6 @@ export function ProjectsScreen(props: {
     return base.slice().sort((a, b) => {
       const sa = statsByProject.get(a.id) ?? EMPTY_STAT;
       const sb = statsByProject.get(b.id) ?? EMPTY_STAT;
-      if (sa.attention !== sb.attention) return sb.attention - sa.attention;
       if (sa.working !== sb.working) return sb.working - sa.working;
       if (sa.lastAt !== sb.lastAt) return sb.lastAt - sa.lastAt;
       return a.name.localeCompare(b.name, 'tr');
@@ -182,15 +180,13 @@ export function ProjectsScreen(props: {
                 <Row
                   key={project.id}
                   className="pj-row"
-                  ariaLabel={`${project.name}${stat.attention ? ', seni bekliyor' : stat.working ? ', çalışıyor' : ''}`}
+                  ariaLabel={`${project.name}${stat.working ? ', çalışıyor' : ''}`}
                   onClick={() => openProject(project)}
                   onLongPress={() => setActionsFor(project)}
                   leading={
                     <span className={`pj-tile${project.remote ? ' is-remote' : ''}`}>
                       {project.remote ? <ServerIcon size={19} /> : <FolderIcon size={19} />}
-                      {stat.attention > 0 ? (
-                        <span className="pj-tile-dot is-warn" aria-hidden="true" />
-                      ) : stat.working > 0 ? (
+                      {stat.working > 0 ? (
                         <span className="pj-tile-dot is-working" aria-hidden="true" />
                       ) : null}
                     </span>
@@ -256,9 +252,6 @@ export function ProjectsScreen(props: {
 
 function ProjectTrailing(props: { stat: ProjectStat }) {
   const { stat } = props;
-  if (stat.attention > 0) {
-    return <span className="pj-badge is-warn">{stat.attention} bekliyor</span>;
-  }
   if (stat.working > 0) {
     return (
       <span className="pj-badge is-working">

@@ -10,12 +10,13 @@ import { isFreeChatProjectId } from './wire-client';
 
 /**
  * Ana ekran gelen kutusu: sohbetleri görev bazında tek satıra indirir, her satıra tek bir durum
- * verir ve satırları "seni bekleyen → çalışan → sabitlenen → tarih grupları" sırasıyla dağıtır.
+ * verir ve satırları "çalışan → sabitlenen → tarih grupları" sırasıyla dağıtır. Ayrı bir
+ * "Seni bekliyor" bölümü yok: onay/soru/hata bekleyen sohbetler kendi yerinde rozetle görünür.
  * Her satır yalnızca bir bölümde görünür. React'ten bağımsızdır; `inbox.test.ts` ile sınanır.
  */
 
 export type InboxStatus = 'permission' | 'question' | 'error' | 'working' | 'unread' | 'idle';
-export type InboxStatusFilter = 'all' | 'working' | 'attention' | 'pinned';
+export type InboxStatusFilter = 'all' | 'working' | 'pinned';
 
 export type InboxRow = {
   /** `${projectId|'__free__'}::${taskId|conversationId}` — sabitleme anahtarıyla aynı biçim. */
@@ -52,12 +53,10 @@ export const FREE_CHAT_FILTER = '__free__';
 export type InboxCounts = {
   all: number;
   working: number;
-  attention: number;
   pinned: number;
 };
 
 export type InboxModel = {
-  attention: InboxRow[];
   working: InboxRow[];
   pinned: InboxRow[];
   groups: InboxGroup[];
@@ -231,11 +230,9 @@ export function buildInbox(input: BuildInboxInput): InboxModel {
   const counts: InboxCounts = {
     all: scoped.length,
     working: 0,
-    attention: 0,
     pinned: 0,
   };
   for (const row of scoped) {
-    if (isAttentionStatus(row.status)) counts.attention += 1;
     if (row.status === 'working') counts.working += 1;
     if (pinnedOrder.has(row.key)) counts.pinned += 1;
   }
@@ -243,18 +240,15 @@ export function buildInbox(input: BuildInboxInput): InboxModel {
   const statusFilter: InboxStatusFilter = input.statusFilter ?? 'all';
   const visible = scoped.filter((row) => {
     if (statusFilter === 'working') return row.status === 'working';
-    if (statusFilter === 'attention') return isAttentionStatus(row.status);
     if (statusFilter === 'pinned') return pinnedOrder.has(row.key);
     return true;
   });
 
-  const attention: InboxRow[] = [];
   const working: InboxRow[] = [];
   const pinned: InboxRow[] = [];
   const grouped = new Map<InboxGroupId, InboxRow[]>();
   for (const row of visible) {
-    if (isAttentionStatus(row.status)) attention.push(row);
-    else if (row.status === 'working') working.push(row);
+    if (row.status === 'working') working.push(row);
     else if (pinnedOrder.has(row.key)) pinned.push(row);
     else {
       const id = inboxGroupFor(row.lastAt, now);
@@ -265,7 +259,6 @@ export function buildInbox(input: BuildInboxInput): InboxModel {
   }
 
   const byRecent = (a: InboxRow, b: InboxRow) => b.lastAt - a.lastAt;
-  attention.sort((a, b) => STATUS_RANK[b.status] - STATUS_RANK[a.status] || byRecent(a, b));
   working.sort(byRecent);
   pinned.sort((a, b) => (pinnedOrder.get(a.key) ?? 0) - (pinnedOrder.get(b.key) ?? 0));
   const groups: InboxGroup[] = (['today', 'yesterday', 'week', 'older'] as const)
@@ -277,7 +270,6 @@ export function buildInbox(input: BuildInboxInput): InboxModel {
     .map(({ lastAt: _lastAt, ...chip }) => chip);
 
   return {
-    attention,
     working,
     pinned,
     groups,
