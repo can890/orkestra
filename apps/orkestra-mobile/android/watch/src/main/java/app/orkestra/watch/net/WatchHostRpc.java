@@ -236,7 +236,10 @@ public final class WatchHostRpc {
         reloadRequested = true;
         authRejectedUntilMs.clear();
         ActiveSession current = activeSession;
-        if (current != null && hostProvider.resolveHosts().isEmpty()) {
+        String preferredId = prefs != null ? prefs.getLastHostId() : "";
+        if (current != null
+                && (hostProvider.resolveHosts().isEmpty()
+                        || (!preferredId.isEmpty() && !preferredId.equals(current.host.hostId)))) {
             current.closeAsync();
         }
         wakeUp();
@@ -511,8 +514,22 @@ public final class WatchHostRpc {
             if (until != null && until > nowMs) continue;
             eligible.add(h);
         }
-        if (eligible.size() <= 1 || preferredHostId == null || preferredHostId.isEmpty()) {
+        if (eligible.size() <= 1) {
             return eligible;
+        }
+        if (preferredHostId == null || preferredHostId.isEmpty()) {
+            List<HostConfig> macFirst = new ArrayList<>(eligible.size());
+            for (HostConfig h : eligible) {
+                if (h.hostName != null && h.hostName.toLowerCase().contains("mac")) {
+                    macFirst.add(h);
+                }
+            }
+            for (HostConfig h : eligible) {
+                if (!macFirst.contains(h)) {
+                    macFirst.add(h);
+                }
+            }
+            return macFirst;
         }
         List<HostConfig> out = new ArrayList<>(eligible.size());
         for (HostConfig h : eligible) {
