@@ -357,6 +357,8 @@ public final class WatchWakeService extends Service {
         });
 
         registerNetworkCallback();
+        registerUpdateTriggers();
+        app.orkestra.watch.update.WatchSelfUpdater.maybeCheckAsync(this, false);
     }
 
     @Override
@@ -1991,6 +1993,31 @@ public final class WatchWakeService extends Service {
         }
     }
 
+    /** Ekran her açıldığında (en çok 3 saatte bir ağa çıkarak) güncellemeyi denetler / kurar. */
+    private android.content.BroadcastReceiver updateScreenReceiver;
+
+    private void registerUpdateTriggers() {
+        if (updateScreenReceiver != null) return;
+        updateScreenReceiver = new android.content.BroadcastReceiver() {
+            @Override
+            public void onReceive(Context context, Intent intent) {
+                app.orkestra.watch.update.WatchSelfUpdater.maybeCheckAsync(context, false);
+            }
+        };
+        android.content.IntentFilter filter = new android.content.IntentFilter();
+        filter.addAction(Intent.ACTION_SCREEN_ON);
+        filter.addAction(Intent.ACTION_POWER_CONNECTED);
+        try {
+            if (Build.VERSION.SDK_INT >= 33) {
+                registerReceiver(updateScreenReceiver, filter, Context.RECEIVER_NOT_EXPORTED);
+            } else {
+                registerReceiver(updateScreenReceiver, filter);
+            }
+        } catch (RuntimeException ignored) {
+            updateScreenReceiver = null;
+        }
+    }
+
     private void registerNetworkCallback() {
         try {
             ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
@@ -2034,6 +2061,13 @@ public final class WatchWakeService extends Service {
     public void onDestroy() {
         stopRequested = true;
         running = false;
+        if (updateScreenReceiver != null) {
+            try {
+                unregisterReceiver(updateScreenReceiver);
+            } catch (RuntimeException ignored) {
+            }
+            updateScreenReceiver = null;
+        }
         wakeCheckExecutor.shutdownNow();
         voiceTurnExecutor.shutdownNow();
         if (networkCallback != null) {

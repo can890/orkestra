@@ -11,8 +11,9 @@ android {
         applicationId "app.orkestra.mobile"
         minSdkVersion 30
         targetSdkVersion rootProject.ext.targetSdkVersion
-        versionCode 200170
-        versionName "1.2.170"
+        // Saat kendi kendini güncellediği için sürüm kodu yayın betiğinden (-PsovraWatchVersionCode) gelir.
+        versionCode((project.findProperty('sovraWatchVersionCode') ?: '201711').toString().toInteger())
+        versionName((project.findProperty('sovraWatchVersionName') ?: '1.2.171').toString())
     }
 
     packaging {
