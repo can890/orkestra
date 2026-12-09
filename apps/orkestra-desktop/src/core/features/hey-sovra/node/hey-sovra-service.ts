@@ -60,7 +60,9 @@ import { splitSpeechChunks } from '@core/features/voice/api/speech-text';
 import { resolveEffectiveDispatchModel } from './dispatch-agents';
 import {
   HeySovraCommandHub,
+  type CommandHubActionCall,
   type CommandHubConfirmationPayload,
+  type CommandHubExecutionResult,
   type CommandHubPersistedReminder,
   type CommandHubPorts,
 } from './command-hub';
@@ -4101,15 +4103,31 @@ export class HeySovraService {
             intent: 'chat',
             reply: permResult.summary,
           };
-        } else if (fastMatch?.kind === 'action_call') {
+        } else if (fastMatch?.kind === 'action_call' || fastMatch?.kind === 'action_calls') {
           const cachedProjects = this.cachedProjects?.value ?? [];
-          const execRace = await raceWithWatchdog(
-            this.commandHub.executeAction(fastMatch.actionCall, {
-              channel,
-              userText: text,
-              projects: cachedProjects,
-            })
-          );
+          const calls =
+            fastMatch.kind === 'action_calls' ? fastMatch.actionCalls : [fastMatch.actionCall];
+          // Birden fazla komut sırayla çalışır; onay/istemci eylemi/görev doğuran komutta durulur.
+          const runAll = async () => {
+            const results: Array<{
+              call: CommandHubActionCall;
+              res: CommandHubExecutionResult;
+            }> = [];
+            for (const call of calls) {
+              if (turnAbort.signal.aborted) break;
+              const res = await this.commandHub.executeAction(call, {
+                channel,
+                userText: text,
+                projects: cachedProjects,
+              });
+              results.push({ call, res });
+              if (res.pendingConfirmation || res.clientAction || res.dispatchedTask || res.stopLoop) {
+                break;
+              }
+            }
+            return results;
+          };
+          const execRace = await raceWithWatchdog(runAll());
           if (
             execRace.timedOut ||
             watchdogFired ||
@@ -4119,25 +4137,26 @@ export class HeySovraService {
           ) {
             return this.buildWatchdogTimeoutResult(channel, source);
           }
-          const execRes = execRace.value;
-          const call = fastMatch.actionCall;
-          const isTvCall =
-            call.action === 'tv_control' ||
-            (call.action === 'youtube_play' && /tv|televizyon/i.test(String(call.args['target'] ?? '')));
+          const results = execRace.value;
+          const last = results[results.length - 1]?.res;
+          const isTvCall = results.some(
+            ({ call }) =>
+              call.action === 'tv_control' ||
+              (call.action === 'youtube_play' &&
+                /tv|televizyon/i.test(String(call.args['target'] ?? '')))
+          );
           if (isTvCall) {
-            // Kumanda modu: cevap sonrası hemen yeni komut dinlenir.
+            // Kumanda modu: cevap sonrası hemen yeni komut dinlenir. Her TV komutunun sonucu
+            // sesli söylenir; sessiz kumanda modu saatte "cevap vermiyor" izlenimi veriyordu.
             tvRemoteTurn = true;
-            // Her TV komutunun sonucu sesli söylenir (kısa: "Açtım", "Sesi açtım"); sessiz
-            // kumanda modu saatte "cevap vermiyor, yeniden dinliyor" izlenimi veriyordu.
           }
+          const replyParts = results.map(({ res }) => res.summary.trim()).filter(Boolean);
           decision = {
-            intent: execRes.dispatchedTask ? 'dispatch_project_task' : 'chat',
-            reply: execRes.summary,
-            ...(execRes.clientAction ? { clientAction: execRes.clientAction } : {}),
-            ...(execRes.dispatchedTask ? { dispatchedTask: execRes.dispatchedTask } : {}),
-            ...(execRes.pendingConfirmation
-              ? { pendingConfirmation: execRes.pendingConfirmation }
-              : {}),
+            intent: last?.dispatchedTask ? 'dispatch_project_task' : 'chat',
+            reply: replyParts.join(' ') || 'Tamam.',
+            ...(last?.clientAction ? { clientAction: last.clientAction } : {}),
+            ...(last?.dispatchedTask ? { dispatchedTask: last.dispatchedTask } : {}),
+            ...(last?.pendingConfirmation ? { pendingConfirmation: last.pendingConfirmation } : {}),
           };
         } else {
           const atlasPort = this.settings.atlasAccessEnabled ? this.deps.atlas : undefined;

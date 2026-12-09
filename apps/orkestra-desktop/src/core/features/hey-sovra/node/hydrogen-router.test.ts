@@ -1133,6 +1133,37 @@ describe('Speed F1: streaming reply JSON extraction, direct-reply action skip, a
     expect(readRes.reply).toBe('Son sohbette testlerin geçtiği yazıyor.');
   });
 
+  it('runs every action of a multi-request turn in order and answers with all results in one LLM call', async () => {
+    const ask = vi.fn<HydrogenRunner['ask']>().mockResolvedValueOnce(
+      JSON.stringify({
+        intent: 'action_call',
+        reply: '',
+        actions: [
+          { action: 'tv_control', args: { action: 'play' } },
+          { action: 'tv_control', args: { action: 'volume_up' } },
+        ],
+      })
+    );
+    const executed: string[] = [];
+    const router = new HydrogenRouter({ ask, dispose: vi.fn() });
+    const res = await router.route({
+      userText: 'Şu an video devam etmiyor. Videoyu devam ettir. Biraz da sesini yükselt',
+      history: [],
+      projects: [],
+      actionPort: {
+        execute: async (call) => {
+          const what = String(call.args['action']);
+          executed.push(what);
+          return { ok: true, summary: what === 'play' ? 'Devam.' : 'Sesi açtım.' };
+        },
+      },
+    });
+    expect(executed).toEqual(['play', 'volume_up']);
+    expect(ask).toHaveBeenCalledTimes(1);
+    expect(res).toEqual({ intent: 'chat', reply: 'Devam. Sesi açtım.' });
+    expect(ask.mock.calls[0]![0]).toContain('"actions":[');
+  });
+
   it('streams onReplyDelta chunks for chat replies and suppresses deltas for action_call', async () => {
     const deltas: Array<{ intent: string | null; replyText: string }> = [];
     const ask = vi.fn<HydrogenRunner['ask']>(async (_prompt, opts) => {

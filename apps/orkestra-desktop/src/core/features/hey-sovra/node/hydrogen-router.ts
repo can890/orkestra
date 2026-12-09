@@ -130,6 +130,8 @@ export type HydrogenRouterStepDecision =
   | {
       readonly intent: 'action_call';
       readonly actionCall: CommandHubActionCall;
+      /** Aynı cümledeki tüm komutlar (ilki `actionCall`); sırayla çalıştırılır. */
+      readonly actionCalls?: readonly CommandHubActionCall[];
     };
 
 export type HydrogenRunner = {
@@ -2056,6 +2058,7 @@ function buildRouterPrompt(input: {
   if (input.allowActionCall) {
     rules.push(
       '10. Araç/ekosistem ara adımı: {"intent":"action_call","reply":"","action":"list_active_chats"|"read_chat"|"steer_chat"|"cancel_chat"|"resolve_permission"|"dispatch_free_chat"|"create_project"|"schedule_reminder"|"create_automation"|"get_usage_limits"|"update_voice_setting"|"mac_open_app"|"mac_open_url"|"mac_media_volume"|"mac_clipboard_read"|"capture_screen"|"chrome_tabs"|"chrome_open"|"phone_action"|"web_lookup"|"atlas_note"|"atlas_add_open_item"|"atlas_close_open_item"|"atlas_handoff_status"|"atlas_ruya_search"|"tv_control"|"system_cockpit"|"gmail_triage"|"calendar_today"|"drive_find"|"media_generate"|"hermes_bridge"|"youtube_play"|"computer_task","args":{...},"requiresConfirmation?":boolean}.',
+      '10b. Kullanıcı aynı cümlede birden fazla iş isterse ("videoyu devam ettir, sesi de aç") HEPSİNİ tek adımda sırayla ver: {"intent":"action_call","reply":"","actions":[{"action":"tv_control","args":{"action":"play"}},{"action":"tv_control","args":{"action":"volume_up"}}]}. Hiçbir isteği atlama.',
       '11. Ekosistem: tv_control({action:"power_on"|"power_off"|"open_app"|"youtube_play"|"music_play"|"volume_up"|"volume_down"|"volume_set"|"mute"|"unmute"|"play_pause"|"play"|"pause"|"stop"|"next"|"previous"|"fast_forward"|"rewind"|"home"|"back"|"up"|"down"|"left"|"right"|"ok"|"menu"|"channel_up"|"channel_down"|"input_source"|"type_text"|"list_apps"|"channel"|"channel_number"|"search"|"screen"|"screen_describe"|"health",app?,query?,level?,repeat?,text?}), system_cockpit({target:"all"|"huawei"|"cansellerai"|"dropnio"|"merce"|"hermes"}), atlas_note({text,target?,tag?}), atlas_add_open_item({text}), atlas_close_open_item({id,result?}), atlas_handoff_status({mode,summary?,target?}), atlas_ruya_search({query,project?,provider?}), gmail_triage({query?,limit?}), calendar_today({}), drive_find({query}), media_generate({kind:"image"|"music"|"video",prompt,aspect?,title?,instrumental?}), hermes_bridge({mode:"status"|"forward_note",text?}).',
       '11b. Televizyon (TV, televizyon): "TV\'yi aç/kapat" → power_on/power_off; "TV\'de YouTube\'dan X aç" → tv_control({action:"youtube_play",query:"X"}); "TV\'de Spotify\'dan X çal/aç" → tv_control({action:"music_play",app:"spotify",query:"X"}); "TV\'de X şarkısını çal" (uygulama söylenmezse) → music_play (YouTube Music); "TV\'de Netflix/Exxen/TOD/beIN/S Sport/TV+/Disney/Prime/canlı TV aç" → open_app({app}); "sesi 20 yap" → volume_set({level:20}); "sesi kapat/sustur" → mute, "sesi aç" (seviye söylenmezse) → unmute; "sesi biraz aç" → volume_up (repeat ile kademe); "duraklat/devam/sonraki/önceki/ileri sar" → pause/play/next/previous/fast_forward; "kanal değiştir" → channel_up; kumanda yön tuşları → up/down/left/right/ok/back/home; "TV\'de neler var" → list_apps. "normal/canlı TV\'ye geç" → open_app({app:"canlı tv"}); "5. kanalı aç" → channel_number({level:5}); "ATV\'yi aç" → channel({query:"ATV"}); "ATV 5" (kanal öğretme) → channel({query:"ATV",level:5}); bir dizi/film/içerik bulmak → search({query}); TV ekranındaki bir yazıya/düğmeye basmak ya da uygulama içinde gezinmek ("şimdi değil\'e bas", "devam et yazısına tıkla", "S Sport\'ta canlı yayını aç", "ikinci bölümü seç") → screen({query:"kullanıcının cümlesi"}); "TV\'de/ekranda ne var?" → screen_describe. TV için ASLA computer_task, dispatch_free_chat veya yeni sohbet kullanma; her şeyi tek bir tv_control eylemiyle anında yap. TV cevabını en fazla 3 kelime tut. TV için soru sorma, hemen çalıştır.',
       '12b. Bilgisayar kontrolü (Mac veya Huawei): youtube_play({query,target:"mac"|"huawei",fullscreen?:boolean}) — "YouTube\'dan/YouTube\'da X\'i aç/oynat" gibi tek video isteklerinde kullan; query yalnızca aranacak video/şarkı adıdır, "tam ekran" denirse fullscreen:true. computer_task({target:"mac"|"huawei",goal}) — bir uygulamanın içinde birden çok adım gerektiren her bilgisayar işi için kullan (ör. "Mac\'te YaSel\'i aç, kütüphaneden X filmini aç, tam ekran yap", "Huawei\'de şu klasörü aç / şu betiği çalıştır"); goal kullanıcının isteğinin eksiksiz, net Türkçe hâlidir. Hedef: "Mac\'ten/Mac\'te" → mac, "Huawei\'den/Huawei\'de/sunucuda" → huawei, hedef söylenmediyse mac. Tek bir Mac uygulamasını açmak için mac_open_app, tek bir siteyi açmak için mac_open_url yeterlidir; TV için tv_control kullan. Bu eylemlerde kullanıcıya soru sorma, hemen çalıştır.',
@@ -2081,7 +2084,7 @@ function buildRouterPrompt(input: {
     extraFields.push('"atlasAction?":"..."', '"atlasQuery?":"..."');
   }
   if (input.allowActionCall) {
-    extraFields.push('"action?":"..."', '"args?":{}', '"requiresConfirmation?":false');
+    extraFields.push('"action?":"..."', '"args?":{}', '"actions?":[{"action":"...","args":{}}]', '"requiresConfirmation?":false');
   }
   extraFields.push(
     '"provider?":"..."',
@@ -2277,6 +2280,35 @@ export function parseHydrogenRouterStep(
     options?.allowAtlasLookup || options?.allowActionCall ? extractJsonObject(rawResponse) : null;
 
   if (options?.allowActionCall && parsed && parsed.intent === 'action_call') {
+    // Birden fazla istek: {"intent":"action_call","actions":[{"action":..,"args":{..}},..]}
+    if (Array.isArray(parsed.actions)) {
+      const calls: CommandHubActionCall[] = [];
+      for (const item of parsed.actions.slice(0, 5)) {
+        if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+        const entry = item as Record<string, unknown>;
+        const name = typeof entry.action === 'string' ? entry.action.trim() : '';
+        if (!COMMAND_HUB_ACTION_NAMES.has(name as CommandHubActionName)) continue;
+        const args =
+          entry.args && typeof entry.args === 'object' && !Array.isArray(entry.args)
+            ? (entry.args as Record<string, unknown>)
+            : {};
+        calls.push({
+          action: name as CommandHubActionName,
+          args,
+          ...(typeof entry.requiresConfirmation === 'boolean'
+            ? { requiresConfirmation: entry.requiresConfirmation }
+            : {}),
+        });
+      }
+      const first = calls[0];
+      if (first) {
+        return {
+          intent: 'action_call',
+          actionCall: first,
+          ...(calls.length > 1 ? { actionCalls: calls } : {}),
+        };
+      }
+    }
     const rawAction = typeof parsed.action === 'string' ? parsed.action.trim() : '';
     if (COMMAND_HUB_ACTION_NAMES.has(rawAction as CommandHubActionName)) {
       const rawArgs =
@@ -2793,36 +2825,56 @@ export class HydrogenRouter {
         if (input.signal?.aborted) {
           throw new Error('Hey Sovra isteği iptal edildi.');
         }
-        let actionResult: CommandHubExecutionResult;
-        try {
-          actionResult = await input.actionPort.execute(decision.actionCall, {
-            channel: input.channel ?? (input.scope === 'mobile' ? 'mobile' : 'desktop'),
-            userText: input.userText,
-            projects: input.projects,
-          });
-        } catch {
-          actionResult = {
-            ok: false,
-            summary: 'Komut yürütülürken beklenmeyen bir sorun oluştu.',
-          };
+        const callsThisStep = decision.actionCalls ?? [decision.actionCall];
+        const stepResults: CommandHubExecutionResult[] = [];
+        for (const call of callsThisStep) {
+          if (input.signal?.aborted) {
+            throw new Error('Hey Sovra isteği iptal edildi.');
+          }
+          let result: CommandHubExecutionResult;
+          try {
+            result = await input.actionPort.execute(call, {
+              channel: input.channel ?? (input.scope === 'mobile' ? 'mobile' : 'desktop'),
+              userText: input.userText,
+              projects: input.projects,
+            });
+          } catch {
+            result = {
+              ok: false,
+              summary: 'Komut yürütülürken beklenmeyen bir sorun oluştu.',
+            };
+          }
+          actionResults.push({ call, result });
+          stepResults.push(result);
+          if (result.imageAttachment) {
+            activeImages.push({
+              mimeType: result.imageAttachment.mimeType,
+              dataBase64: result.imageAttachment.dataBase64,
+              filePath: result.imageAttachment.filePath,
+              label: result.imageAttachment.label,
+            });
+          }
+          if (result.stopLoop || result.pendingConfirmation || result.clientAction || result.dispatchedTask) {
+            break;
+          }
         }
-        actionResults.push({ call: decision.actionCall, result: actionResult });
-
-        if (actionResult.imageAttachment) {
-          activeImages.push({
-            mimeType: actionResult.imageAttachment.mimeType,
-            dataBase64: actionResult.imageAttachment.dataBase64,
-            filePath: actionResult.imageAttachment.filePath,
-            label: actionResult.imageAttachment.label,
-          });
-        }
+        const lastResult = stepResults[stepResults.length - 1] as CommandHubExecutionResult;
+        // Çoklu komutta cevap, her komutun kısa sonucunun birleşimidir ("Devam. Sesi açtım.").
+        const actionResult: CommandHubExecutionResult =
+          stepResults.length > 1
+            ? {
+                ...lastResult,
+                ok: stepResults.every((r) => r.ok),
+                summary: stepResults.map((r) => r.summary.trim()).filter(Boolean).join(' '),
+              }
+            : lastResult;
 
         const directSelfSufficient =
-          actionResults.length === 1 &&
+          actionResults.length === stepResults.length &&
           activeImages.length === 0 &&
           actionResult.ok === true &&
           actionResult.summary.trim().length > 0 &&
-          isDirectReplyActionCall(decision.actionCall);
+          callsThisStep.slice(0, stepResults.length).every((call) => isDirectReplyActionCall(call));
 
         if (actionResult.stopLoop || directSelfSufficient) {
           return {

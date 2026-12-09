@@ -16,8 +16,8 @@ describe('sesli TV kumandası (LLM yok)', () => {
     const m = { tvMode: true };
     expect(tv('Durdur', m)?.args).toEqual({ action: 'pause' });
     expect(tv('devam et', m)?.args).toEqual({ action: 'play' });
-    expect(tv('sesi biraz aç', m)?.args).toEqual({ action: 'volume_up', repeat: 3 });
-    expect(tv('sesi çok kıs', m)?.args).toEqual({ action: 'volume_down', repeat: 10 });
+    expect(tv('sesi biraz aç', m)?.args).toEqual({ action: 'volume_up', repeat: 5 });
+    expect(tv('sesi çok kıs', m)?.args).toEqual({ action: 'volume_down', repeat: 20 });
     expect(tv('sesi 20 yap', m)?.args).toEqual({ action: 'volume_set', level: 20 });
     expect(tv('sustur', m)?.args).toEqual({ action: 'mute' });
     expect(tv('aşağı', m)?.args).toEqual({ action: 'down' });
@@ -37,7 +37,7 @@ describe('sesli TV kumandası (LLM yok)', () => {
   it('TV modu yokken yalnız TV anılınca veya kanal sözcüklerinde devreye girer', () => {
     expect(tv('durdur')).toBeNull();
     expect(tv('aşağı')).toBeNull();
-    expect(tv("Televizyonun sesini biraz aç")?.args).toEqual({ action: 'volume_up', repeat: 3 });
+    expect(tv("Televizyonun sesini biraz aç")?.args).toEqual({ action: 'volume_up', repeat: 5 });
     expect(tv("TV'yi durdur")?.args).toEqual({ action: 'pause' });
     expect(tv('5. kanalı aç')?.args).toEqual({ action: 'channel_number', level: 5 });
     expect(tv('kanal 12')?.args).toEqual({ action: 'channel_number', level: 12 });

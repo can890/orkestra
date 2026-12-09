@@ -111,7 +111,7 @@ describe('fast-path-router (zero-LLM instant Turkish matcher)', () => {
     });
     expect(matchFastPath({ userText: 'TV sesini kıs', channel: 'desktop' })).toEqual({
       kind: 'action_call',
-      actionCall: { action: 'tv_control', args: { action: 'volume_down', repeat: 3 } },
+      actionCall: { action: 'tv_control', args: { action: 'volume_down', repeat: 10 } },
     });
     expect(matchFastPath({ userText: "TV'yi duraklat", channel: 'desktop' })).toEqual({
       kind: 'action_call',
@@ -180,7 +180,7 @@ describe('fast-path-router (zero-LLM instant Turkish matcher)', () => {
     });
   });
 
-  it('skips fast-path when attachments, targetConversationId, project phrasing, or multi-part requests are present', () => {
+  it('skips fast-path when attachments, targetConversationId or project phrasing are present', () => {
     expect(
       matchFastPath({ userText: 'saat kaç', channel: 'desktop', hasAttachments: true })
     ).toBeNull();
@@ -203,12 +203,22 @@ describe('fast-path-router (zero-LLM instant Turkish matcher)', () => {
         channel: 'desktop',
       })
     ).toBeNull();
+    // İki tanınan komut artık birlikte ve sırayla çalışır.
     expect(
       matchFastPath({
         userText: "TV'yi aç ve feneri kapat",
         channel: 'mobile',
       })
-    ).toBeNull();
+    ).toEqual({
+      kind: 'action_calls',
+      actionCalls: [
+        { action: 'tv_control', args: { action: 'power_on' } },
+        {
+          action: 'phone_action',
+          args: { operation: 'device_control', setting: 'flashlight', value: 'off' },
+        },
+      ],
+    });
   });
   it('answers everyday small talk with vocatives instantly without the LLM', () => {
     const reply = (userText: string) => matchFastPath({ userText, channel: 'mobile' });
@@ -257,6 +267,44 @@ describe('fast-path-router (zero-LLM instant Turkish matcher)', () => {
     expect(matchFastPath({ userText: "TV'nin sesini biraz açsana", channel: 'mobile' })).toEqual({
       kind: 'action_call',
       actionCall: { action: 'tv_control', args: { action: 'volume_up' } },
+    });
+  });
+  it('splits one sentence into several remote commands and runs them all', () => {
+    expect(
+      matchFastPath({
+        userText: 'Videoyu devam ettir, biraz da sesini yükselt',
+        channel: 'mobile',
+        tvMode: true,
+      })
+    ).toEqual({
+      kind: 'action_calls',
+      actionCalls: [
+        { action: 'tv_control', args: { action: 'play' } },
+        { action: 'tv_control', args: { action: 'volume_up', repeat: 5 } },
+      ],
+    });
+    // TV'den ilk parçada bahsedilince sonraki parçalar da TV'ye gider.
+    const both = matchFastPath({ userText: 'Televizyonu aç ve sesini yükselt', channel: 'mobile' });
+    expect(both?.kind).toBe('action_calls');
+    if (both?.kind === 'action_calls') {
+      expect(both.actionCalls.map((c) => c.args['action'])).toEqual(['power_on', 'volume_up']);
+    }
+  });
+
+  it('leaves mixed statements and requests to the router instead of dropping a part', () => {
+    expect(
+      matchFastPath({
+        userText: 'Şu an video devam etmiyor. Videoyu devam ettir. Biraz da sesini yükselt',
+        channel: 'mobile',
+        tvMode: true,
+      })
+    ).toBeNull();
+  });
+
+  it('turns TV volume up by noticeable steps', () => {
+    expect(matchFastPath({ userText: 'Televizyonun sesini yükselt', channel: 'mobile' })).toEqual({
+      kind: 'action_call',
+      actionCall: { action: 'tv_control', args: { action: 'volume_up', repeat: 10 } },
     });
   });
 });

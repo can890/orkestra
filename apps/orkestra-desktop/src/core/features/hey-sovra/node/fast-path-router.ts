@@ -30,6 +30,11 @@ export type FastPathMatch =
       readonly actionCall: CommandHubActionCall;
     }
   | {
+      /** Aynı cümlede birden fazla komut ("videoyu devam ettir, biraz da sesini aç"): sırayla çalışır. */
+      readonly kind: 'action_calls';
+      readonly actionCalls: readonly CommandHubActionCall[];
+    }
+  | {
       readonly kind: 'permission_decision';
       readonly approved: boolean;
     };
@@ -501,7 +506,7 @@ const TR_NUMBER_WORDS: Readonly<Record<string, number>> = {
 };
 const TV_REMOTE_FILLERS = new Set([
   'biraz', 'lutfen', 'hemen', 'bi', 'kanka', 'su', 'simdi', 'ya', 'hadi', 'bakalim', 'bakayim',
-  'televizyonun', 'tvnin', 'nin',
+  'televizyonun', 'tvnin', 'nin', 'da', 'de', 'videoyu', 'videonun',
 ]);
 
 function parseCount(text: string): number | undefined {
@@ -603,7 +608,12 @@ export function matchTvRemote(
   const volSet = cmd.match(/^ses(?:i|ini)?\s+(\d{1,3})\s*(?:e|a|ye|ya)?(?:\s+(?:yap|ayarla|olsun|getir|cek|indir|cikar))?$/);
   if (volSet?.[1]) return tvCall('volume_set', { level: Number(volSet[1]) });
   if (/(?:^|\s)(?:sustur|sessize\s+al|ses(?:i|ini)?\s+(?:kapat|kes))$/.test(cmd)) return tvCall('mute');
-  const volumeSteps = /\bcok\b/.test(rawCmd) ? 10 : /\bdaha\b/.test(rawCmd) ? 5 : 3;
+  // TV ses ölçeği 0-100, tuş başı 1 birim: kademeler fark edilir olmalı.
+  const volumeSteps = /\bcok\b/.test(rawCmd)
+    ? 20
+    : /\b(?:biraz|bi|az|azicik)\b/.test(rawCmd)
+      ? 5
+      : 10;
   if (/^(?:ses(?:i|ini)?\s+(?:(?:geri|daha|cok|bir|az)\s+)*(?:ac|yukselt|arttir|artir|yukari)|sessizden\s+cikar)$/.test(cmd)) {
     return tvCall('volume_up', { repeat: volumeSteps });
   }
@@ -685,6 +695,63 @@ export function matchFastPath(input: FastPathMatchInput): FastPathMatch | null {
   if (!raw) return null;
   if (input.hasAttachments) return null;
   if (input.targetConversationId?.trim()) return null;
+
+  const multi = matchMultipleCommands(input, raw);
+  if (multi) return multi;
+  return matchSingleFastPath(input, raw);
+}
+
+const CLAUSE_CONNECTOR_RE = /\s+(?:ve|sonra|ardindan|daha\s+sonra|bir\s+de|bide|ayrica|hem\s+de|ondan\s+sonra)\s+/g;
+
+/** Cümleyi noktalama ve bağlaçlardan komut parçalarına böler (en çok 4 parça). */
+export function splitCommandClauses(raw: string): string[] {
+  const parts: string[] = [];
+  for (const piece of raw.split(/[.!?;,]+/)) {
+    const folded = foldTurkish(piece);
+    if (!folded) continue;
+    for (const clause of ` ${folded} `.split(CLAUSE_CONNECTOR_RE)) {
+      const trimmed = clause.trim();
+      if (trimmed) parts.push(trimmed);
+    }
+  }
+  return parts;
+}
+
+/**
+ * "Videoyu devam ettir, biraz da sesini yükselt" gibi birden fazla komutu LLM'siz çözer.
+ * Yalnızca HER parça tek başına bir eylem olarak tanınırsa eşleşir; aksi halde (ör. araya
+ * "video devam etmiyor" gibi bir cümle girerse) yönlendiriciye bırakılır.
+ */
+function matchMultipleCommands(input: FastPathMatchInput, raw: string): FastPathMatch | null {
+  const clauses = splitCommandClauses(raw);
+  if (clauses.length < 2 || clauses.length > 4) return null;
+  const calls: CommandHubActionCall[] = [];
+  let tvMode = input.tvMode === true;
+  for (const clause of clauses) {
+    const match = matchSingleFastPath({ ...input, tvMode }, clause);
+    if (match?.kind !== 'action_call') return null;
+    calls.push(match.actionCall);
+    // "TV'de YouTube'u aç ve sesi aç": ilk TV komutundan sonra kalan parçalar da TV'ye gider.
+    if (match.actionCall.action === 'tv_control') tvMode = true;
+  }
+  // Kanal komutu canlı yayına kendisi geçer: önündeki "canlı TV'ye geç" adımı gereksizdir.
+  const tvAction = (call: CommandHubActionCall) =>
+    call.action === 'tv_control' ? String(call.args['action'] ?? '') : '';
+  const merged = calls.filter(
+    (call, index) =>
+      !(
+        tvAction(call) === 'open_app' &&
+        /canli tv|canlı tv/i.test(String(call.args['app'] ?? '')) &&
+        calls.slice(index + 1).some((next) => /^channel/.test(tvAction(next)))
+      )
+  );
+  const first = merged[0];
+  if (!first) return null;
+  if (merged.length === 1) return { kind: 'action_call', actionCall: first };
+  return { kind: 'action_calls', actionCalls: merged };
+}
+
+function matchSingleFastPath(input: FastPathMatchInput, raw: string): FastPathMatch | null {
 
   // 1. Bekleyen ajan izni varsa kısa "izin ver / onayla / reddet" yanıtını anında yakala.
   if ((input.pendingPermissionsCount ?? 0) > 0) {
