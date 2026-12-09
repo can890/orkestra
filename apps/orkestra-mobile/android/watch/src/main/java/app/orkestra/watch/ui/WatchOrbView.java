@@ -75,7 +75,16 @@ public final class WatchOrbView extends View {
 
     public void setAudioLevel(float level) {
         this.targetLevel = Math.max(0f, Math.min(1f, level));
-        postInvalidateOnAnimation();
+        // Beklemede ortam sesi (TV/müzik) küreyi 60 FPS çizdirip pili bitiriyordu: yalnız canlı fazlarda çiz.
+        if (isLivePhase()) postInvalidateOnAnimation();
+    }
+
+    private boolean isLivePhase() {
+        return phase == WatchSessionHub.Phase.LISTENING
+                || phase == WatchSessionHub.Phase.FOLLOWUP_LISTEN
+                || phase == WatchSessionHub.Phase.THINKING
+                || phase == WatchSessionHub.Phase.SPEAKING
+                || phase == WatchSessionHub.Phase.TASK_DONE;
     }
 
     public void setActivePage(int page, int count, boolean showOrb) {
@@ -256,16 +265,14 @@ public final class WatchOrbView extends View {
             drawSovraEmblem(canvas, orbCx, orbCy, coreR * 0.50f, accentPrimary);
         }
 
-        // Canlı fazlarda 60 FPS akıcı animasyon döngüsünü sürdür; beklemede pil korumak için yavaşlat
-        if (phase == WatchSessionHub.Phase.LISTENING
-                || phase == WatchSessionHub.Phase.FOLLOWUP_LISTEN
-                || phase == WatchSessionHub.Phase.THINKING
-                || phase == WatchSessionHub.Phase.SPEAKING
-                || phase == WatchSessionHub.Phase.TASK_DONE
-                || smoothLevel > 0.02f) {
+        // Canlı fazlarda 60 FPS akıcı animasyon; beklemede küre sabit durur (yalnız durum
+        // değişince çizilir), sürekli yeniden çizim pili gereksiz yere tüketiyordu.
+        if (isLivePhase()) {
             postInvalidateOnAnimation();
-        } else {
-            postInvalidateDelayed(90L);
+        } else if (smoothLevel > 0.02f) {
+            // Canlı fazdan çıkışta ses halkasını yumuşakça söndür, sonra dur.
+            targetLevel = 0f;
+            postInvalidateOnAnimation();
         }
     }
 

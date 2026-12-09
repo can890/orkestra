@@ -306,8 +306,9 @@ public final class SovraLocalStt {
 
     static int recommendedThreads() {
         // Saat çekirdekleri yavaş: 4+ çekirdekte iki iş parçacığı gerçek zamanın altında kalmayı sağlar.
-        int cores = Runtime.getRuntime().availableProcessors();
-        return cores >= 4 ? 2 : 1;
+        // Tek iş parçacığı: ONNX'in yardımcı iş parçacıkları her 100 ms'lik çözümleme arasında meşgul
+        // bekleyip (spin) çekirdekleri boşuna dolduruyordu; ölçümde Sovra saatte ~%200 CPU yiyordu.
+        return 1;
     }
 
     static Map<String, Integer> loadTokens(File tokensFile) throws IOException {

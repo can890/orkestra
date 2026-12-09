@@ -718,6 +718,7 @@ public final class WatchWakeService extends Service {
                             if (kws.session == null) {
                                 if (rms < threshold) {
                                     noiseFloor = WatchAudioUtils.updateNoiseFloor(noiseFloor, rms);
+                                    noiseFloor = applyAmbientHold(noiseFloor, rms);
                                     continue;
                                 }
                                 // Düşük pil + ekran kapalı: uyanma modelini hiç çalıştırma (bilek
@@ -740,11 +741,27 @@ public final class WatchWakeService extends Service {
                             }
                             kws.rmsSum += rms;
                             kws.rmsBlocks++;
+                            // Kısa aralıklarla açılıp kapanan oturumlar (TV konuşması) 8 sn'ye hiç
+                            // ulaşmaz: son 10 sn'nin yarısından fazlasında model çalıştıysa ortam sayılır.
+                            if (noteModelActive(rms)) {
+                                double windowMean = ambientWindowMeanRms();
+                                noiseFloor = WatchAudioUtils.absorbContinuousAmbient(noiseFloor, windowMean);
+                                long holdMs = startAmbientHold(noiseFloor);
+                                Log.i(TAG, String.format(
+                                        Locale.US,
+                                        "Busy wake model; ambient paused meanRms=%.1f floor=%.1f hold=%ds",
+                                        windowMean, noiseFloor, holdMs / 1000));
+                                resetAmbientWindow();
+                                kws.endSession();
+                                continue;
+                            }
                             String heard = kws.session.text();
                             if (!heard.equals(kws.lastText)) {
                                 kws.lastText = heard;
                                 WakeWordMatcher.MatchResult wakeMatch = WakeWordMatcher.matchStreaming(heard);
                                 if (wakeMatch.matched) {
+                                    clearAmbientHold();
+                                    resetAmbientWindow();
                                     Log.i(TAG, "Local streaming wake detected blocks=" + kws.blocks
                                             + " textLen=" + heard.length());
                                     lastWakeScoreDb = wakeScoreDb(kws.peakRms, noiseFloor);
@@ -780,10 +797,12 @@ public final class WatchWakeService extends Service {
                                 // çalışıp saatin pilini bitiriyordu.
                                 double meanRms = kws.rmsBlocks > 0 ? kws.rmsSum / kws.rmsBlocks : rms;
                                 noiseFloor = WatchAudioUtils.absorbContinuousAmbient(noiseFloor, meanRms);
+                                long holdMs = startAmbientHold(noiseFloor);
+                                resetAmbientWindow();
                                 Log.i(TAG, String.format(
                                         Locale.US,
-                                        "Continuous ambient sound; wake model paused meanRms=%.1f floor=%.1f",
-                                        meanRms, noiseFloor));
+                                        "Continuous ambient sound; wake model paused meanRms=%.1f floor=%.1f hold=%ds",
+                                        meanRms, noiseFloor, holdMs / 1000));
                                 kws.endSession();
                             }
                             continue;
@@ -2028,6 +2047,80 @@ public final class WatchWakeService extends Service {
                 pendingTargetTaskTitle,
                 0f,
                 cachedTasks));
+    }
+
+    // Sürekli ortam sesi (TV/müzik) algılanınca yükseltilmiş eşik bir süre korunur; aksi halde
+    // ses anlık düştüğünde eşik saniyeler içinde iner ve uyanma modeli yine durmadan çalışırdı.
+    private static final long AMBIENT_HOLD_BASE_MS = 30_000L;
+    private static final long AMBIENT_HOLD_MAX_MS = 5 * 60_000L;
+    private static final int AMBIENT_QUIET_RELEASE_BLOCKS = 30; // 3 sn gerçek sessizlik
+    private double ambientHoldFloor = 0.0;
+    private long ambientHoldUntilMs = 0L;
+    private int ambientStrikes = 0;
+    private int ambientQuietBlocks = 0;
+
+    private static final long AMBIENT_WINDOW_MS = 10_000L;
+    private static final int AMBIENT_WINDOW_ACTIVE_BLOCKS = 50; // 10 sn'de 5 sn model çalışması
+    private long ambientWindowStartMs = 0L;
+    private int ambientWindowActiveBlocks = 0;
+    private double ambientWindowRmsSum = 0.0;
+
+    /** Model çalıştığı her blokta çağrılır; pencerede eşik aşıldıysa true döner. */
+    private boolean noteModelActive(double rms) {
+        long now = System.currentTimeMillis();
+        if (now - ambientWindowStartMs > AMBIENT_WINDOW_MS) {
+            ambientWindowStartMs = now;
+            ambientWindowActiveBlocks = 0;
+            ambientWindowRmsSum = 0.0;
+        }
+        ambientWindowActiveBlocks++;
+        ambientWindowRmsSum += rms;
+        return ambientWindowActiveBlocks >= AMBIENT_WINDOW_ACTIVE_BLOCKS;
+    }
+
+    private double ambientWindowMeanRms() {
+        return ambientWindowActiveBlocks > 0 ? ambientWindowRmsSum / ambientWindowActiveBlocks : 0.0;
+    }
+
+    private void resetAmbientWindow() {
+        ambientWindowStartMs = System.currentTimeMillis();
+        ambientWindowActiveBlocks = 0;
+        ambientWindowRmsSum = 0.0;
+    }
+
+    private long startAmbientHold(double floor) {
+        ambientStrikes = Math.min(ambientStrikes + 1, 8);
+        long holdMs = Math.min(AMBIENT_HOLD_MAX_MS, AMBIENT_HOLD_BASE_MS << (ambientStrikes - 1));
+        ambientHoldFloor = Math.max(ambientHoldFloor, floor);
+        ambientHoldUntilMs = System.currentTimeMillis() + holdMs;
+        ambientQuietBlocks = 0;
+        return holdMs;
+    }
+
+    private void clearAmbientHold() {
+        ambientHoldFloor = 0.0;
+        ambientHoldUntilMs = 0L;
+        ambientStrikes = 0;
+        ambientQuietBlocks = 0;
+    }
+
+    /** Bekleme süresince tabanı ortam seviyesinde tutar; 3 sn gerçek sessizlikte bırakır. */
+    private double applyAmbientHold(double floor, double rms) {
+        if (ambientHoldFloor <= 0.0) return floor;
+        if (rms < ambientHoldFloor * 0.4) {
+            if (++ambientQuietBlocks >= AMBIENT_QUIET_RELEASE_BLOCKS) {
+                clearAmbientHold();
+                return floor;
+            }
+        } else {
+            ambientQuietBlocks = 0;
+        }
+        if (System.currentTimeMillis() >= ambientHoldUntilMs) {
+            // Süre doldu: tabanı serbest bırak ama ses sürerse bir sonraki duraklatma daha uzun sürer.
+            ambientHoldFloor = 0.0;
+            return floor;
+        }
+        return Math.max(floor, ambientHoldFloor);
     }
 
     private static final int LOW_BATTERY_PERCENT = 20;
