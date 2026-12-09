@@ -220,6 +220,8 @@ export function ColabQwenControlBar({ providerId }: { providerId: string | null 
   });
   const [mainAccountPick, setMainAccountPick] = useState<string | null>(null);
   const [expandedRole, setExpandedRole] = useState<'work' | 'main' | null>(null);
+  // Makine kapatma iki adımlı: ilk basış onay sorar.
+  const [confirmStopRole, setConfirmStopRole] = useState<'work' | 'main' | null>(null);
   const [workAccountPick, setWorkAccountPick] = useState<string | null>(null);
   const lastServerVariantRef = useRef<ColabQwenVariantDto | null>(null);
   const userPinnedVariantRef = useRef(false);
@@ -749,13 +751,15 @@ export function ColabQwenControlBar({ providerId }: { providerId: string | null 
             Çalışma alanı yap
           </button>
         )}
-        {isWork && active && !working && (
+        {active && !working && (
           <button
             type="button"
             disabled={pendingAction !== null}
-            onClick={() => void handleWorkStop()}
-            title="Çalışma makinesini kapat"
-            className="shrink-0 cursor-pointer rounded p-0.5 text-foreground-muted hover:bg-foreground/[0.08] hover:text-foreground disabled:opacity-50"
+            onClick={() => setConfirmStopRole(confirmStopRole === role ? null : role)}
+            title={isWork ? 'Çalışma makinesini kapat' : 'Yapay zekâ makinesini kapat'}
+            className={`shrink-0 cursor-pointer rounded p-0.5 hover:bg-foreground/[0.08] hover:text-foreground disabled:opacity-50 ${
+              confirmStopRole === role ? 'text-rose-400' : 'text-foreground-muted'
+            }`}
           >
             <Power className="size-3" aria-hidden="true" />
           </button>
@@ -764,6 +768,40 @@ export function ColabQwenControlBar({ providerId }: { providerId: string | null 
           className={`size-3.5 shrink-0 text-foreground-muted transition-transform ${expanded ? 'rotate-180' : ''}`}
           aria-hidden="true"
         />
+      </div>
+    );
+  };
+
+  const renderStopConfirm = (role: 'work' | 'main') => {
+    if (confirmStopRole !== role) return null;
+    const isWork = role === 'work';
+    const account = isWork ? workSlot?.account : status?.account;
+    const machineId = isWork ? workMachine : currentMachine;
+    const what = `${multiAccount ? `${accountLabelOf(account)} · ` : ''}${machineNameOf(machineId) ?? 'makine'}`;
+    return (
+      <div className="flex items-center gap-2 border-t border-foreground/10 bg-rose-500/[0.06] px-2.5 py-1.5">
+        <span className="min-w-0 flex-1 text-[10.5px] text-foreground">
+          {what} kapatılsın mı?{!isWork && aiRunning ? ' Yapay zekâ da kapanır.' : ''}
+        </span>
+        <button
+          type="button"
+          disabled={pendingAction !== null}
+          onClick={() => setConfirmStopRole(null)}
+          className="shrink-0 cursor-pointer rounded px-1.5 py-0.5 text-[10.5px] text-foreground-muted hover:bg-foreground/[0.08] hover:text-foreground"
+        >
+          Vazgeç
+        </button>
+        <button
+          type="button"
+          disabled={pendingAction !== null}
+          onClick={() => {
+            setConfirmStopRole(null);
+            void (isWork ? handleWorkStop() : handleStop());
+          }}
+          className="shrink-0 cursor-pointer rounded border border-rose-500/30 bg-rose-500/10 px-1.5 py-0.5 text-[10.5px] font-medium text-rose-600 hover:bg-rose-500/20 emdark:text-rose-300"
+        >
+          Eminim, kapat
+        </button>
       </div>
     );
   };
@@ -1049,9 +1087,11 @@ export function ColabQwenControlBar({ providerId }: { providerId: string | null 
         {effectiveLayout === 'split' ? (
           <div className="flex flex-col overflow-hidden rounded-lg border border-foreground/10">
             {renderRoleRow('work')}
+            {renderStopConfirm('work')}
             {expandedRole === 'work' && renderRolePicker('work')}
             <div className="border-t border-foreground/10" />
             {renderRoleRow('main')}
+            {renderStopConfirm('main')}
             {expandedRole === 'main' && renderRolePicker('main')}
           </div>
         ) : (
