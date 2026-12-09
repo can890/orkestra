@@ -358,6 +358,7 @@ describe('hey-sovra wire client', () => {
 
   it('defaults announceTaskCompletions to true and preserves explicit boolean values', () => {
     expect(normalizeHeySovraState({}).settings.announceTaskCompletions).toBe(true);
+    expect(normalizeHeySovraState({}).settings.taskAnnouncementMode).toBe('voice-and-notification');
     expect(
       normalizeHeySovraState({ settings: { announceTaskCompletions: false } }).settings
         .announceTaskCompletions
@@ -366,6 +367,10 @@ describe('hey-sovra wire client', () => {
       normalizeHeySovraState({ settings: { announceTaskCompletions: true } }).settings
         .announceTaskCompletions
     ).toBe(true);
+    expect(
+      normalizeHeySovraState({ settings: { taskAnnouncementMode: 'notification' } }).settings
+        .taskAnnouncementMode
+    ).toBe('notification');
   });
 
   it('normalizes dispatchAgents, Atlas setting, and forwards agent/model/effort/permission updates via RPC', async () => {

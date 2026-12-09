@@ -503,4 +503,57 @@ describe('HeySovraCommandHub', () => {
     const confirmedForward = await hub.executeConfirmedRecord(fwdRec, []);
     expect(confirmedForward.ok).toBe(true);
   });
+
+  it('tracks steered chats via onChatSteered and updates taskAnnouncementMode via voice settings', async () => {
+    const steerChat = vi.fn(async () => ({ ok: true }));
+    const onChatSteered = vi.fn(async () => {});
+    const updateSettings = vi.fn(async () => {});
+    const hub = new HeySovraCommandHub({
+      ports: {
+        listActiveChats: async () => [
+          {
+            id: 'conv-steer-1',
+            taskId: 'task-steer-1',
+            projectId: 'proj-1',
+            projectName: 'Orkestra',
+            title: 'Bildirim görevi',
+            provider: 'antigravity',
+            status: 'completed',
+            updatedAt: Date.now(),
+          },
+        ],
+        steerChat,
+        onChatSteered,
+        updateSettings,
+      },
+      deviceActions: new HeySovraDeviceActions(),
+      safetyGate: new SafetyConfirmationGate(),
+    });
+
+    const steerRes = await hub.executeAction(
+      { action: 'steer_chat', args: { query: 'Orkestra', prompt: 'Testleri de ekle' } },
+      { channel: 'desktop', userText: 'Orkestra sohbetine testleri de ekle de', projects: [] }
+    );
+    expect(steerRes.ok).toBe(true);
+    expect(steerChat).toHaveBeenCalledWith('conv-steer-1', 'Testleri de ekle');
+    expect(onChatSteered).toHaveBeenCalledWith(
+      expect.objectContaining({
+        conversationId: 'conv-steer-1',
+        taskId: 'task-steer-1',
+        projectId: 'proj-1',
+        channel: 'desktop',
+      })
+    );
+
+    const modeRes = await hub.executeAction(
+      { action: 'update_voice_setting', args: { taskAnnouncementMode: 'bildirim' } },
+      { channel: 'desktop', userText: 'Biten görevleri sadece bildirimle haber ver', projects: [] }
+    );
+    expect(modeRes.ok).toBe(true);
+    expect(updateSettings).toHaveBeenCalledWith({
+      channel: 'desktop',
+      announceTaskCompletions: true,
+      taskAnnouncementMode: 'notification',
+    });
+  });
 });

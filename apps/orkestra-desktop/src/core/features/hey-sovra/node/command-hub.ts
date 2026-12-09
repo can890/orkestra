@@ -129,6 +129,7 @@ export const COMMAND_HUB_ACTION_NAMES: ReadonlySet<CommandHubActionName> = new S
 
 export type CommandHubChatSummary = {
   readonly id: string;
+  readonly taskId?: string;
   readonly projectId: string;
   readonly projectName: string;
   readonly title: string;
@@ -218,6 +219,16 @@ export type CommandHubPorts = {
   }) => Promise<
     { ok: true; task: HeySovraDispatchedTask } | { ok: false; error: string }
   >;
+  readonly onChatSteered?: (input: {
+    conversationId: string;
+    taskId?: string;
+    projectId: string;
+    projectName: string;
+    taskTitle: string;
+    provider: string;
+    prompt: string;
+    channel: HeySovraChannel;
+  }) => void | Promise<void>;
   readonly registerAgentTeam?: (input: {
     conversationId: string;
     projectId: string;
@@ -703,7 +714,7 @@ export class HeySovraCommandHub {
       case 'read_chat':
         return this.handleReadChat(call.args);
       case 'steer_chat':
-        return this.handleSteerChat(call.args);
+        return this.handleSteerChat(call.args, context.channel);
       case 'cancel_chat':
         return this.handleCancelChat(call.args);
       case 'resolve_permission':
@@ -1137,7 +1148,10 @@ export class HeySovraCommandHub {
     };
   }
 
-  private async handleSteerChat(args: Record<string, unknown>): Promise<CommandHubExecutionResult> {
+  private async handleSteerChat(
+    args: Record<string, unknown>,
+    channel: HeySovraChannel
+  ): Promise<CommandHubExecutionResult> {
     if (!this.deps.ports.listActiveChats || !this.deps.ports.steerChat) {
       return { ok: false, summary: 'Sohbet yönlendirme şu an kullanılamıyor.' };
     }
@@ -1160,6 +1174,18 @@ export class HeySovraCommandHub {
         stopLoop: true,
       };
     }
+    await Promise.resolve(
+      this.deps.ports.onChatSteered?.({
+        conversationId: matched.id,
+        ...(matched.taskId ? { taskId: matched.taskId } : {}),
+        projectId: matched.projectId,
+        projectName: matched.projectName,
+        taskTitle: matched.title,
+        provider: matched.provider,
+        prompt,
+        channel,
+      })
+    ).catch(() => {});
     return {
       ok: true,
       summary: `${matched.projectName} projesindeki "${matched.title}" sohbetine yönlendirmeni ilettim.`,
@@ -1504,6 +1530,38 @@ export class HeySovraCommandHub {
     if (announceTasks !== undefined) {
       patch.announceTaskCompletions = announceTasks;
       changes.push(announceTasks ? 'biten görev anonsları açıldı' : 'biten görev anonsları kapatıldı');
+    }
+    const rawAnnounceMode = readStringArg(args, 'taskAnnouncementMode', 'announcementMode', 'notifyMode')
+      .toLowerCase()
+      .replace(/\s+/g, '-');
+    if (rawAnnounceMode) {
+      if (
+        rawAnnounceMode === 'voice-and-notification' ||
+        rawAnnounceMode === 'both' ||
+        rawAnnounceMode === 'ikisi' ||
+        rawAnnounceMode === 'sesli-ve-bildirim'
+      ) {
+        patch.taskAnnouncementMode = 'voice-and-notification';
+        patch.announceTaskCompletions = true;
+        changes.push('biten görevler hem sesli hem bildirimle haber verilecek');
+      } else if (
+        rawAnnounceMode === 'voice' ||
+        rawAnnounceMode === 'sesli' ||
+        rawAnnounceMode === 'audio'
+      ) {
+        patch.taskAnnouncementMode = 'voice';
+        patch.announceTaskCompletions = true;
+        changes.push('biten görevler yalnızca sesli haber verilecek');
+      } else if (
+        rawAnnounceMode === 'notification' ||
+        rawAnnounceMode === 'bildirim' ||
+        rawAnnounceMode === 'silent' ||
+        rawAnnounceMode === 'sessiz'
+      ) {
+        patch.taskAnnouncementMode = 'notification';
+        patch.announceTaskCompletions = true;
+        changes.push('biten görevler yalnızca bildirimle haber verilecek');
+      }
     }
     const atlasAccess = readBooleanArg(args, 'atlasAccessEnabled', 'atlasAccess');
     if (atlasAccess !== undefined) {

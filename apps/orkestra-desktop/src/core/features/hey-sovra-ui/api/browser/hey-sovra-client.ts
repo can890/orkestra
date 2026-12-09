@@ -15,6 +15,7 @@ export {
   type HeySovraResolveConfirmationInput,
   type HeySovraSetSettingsInput,
   type HeySovraState,
+  type HeySovraTaskAnnouncementMode,
   type HeySovraTaskAnnouncementScope,
   type HeySovraTranscribePartialInput,
   type HeySovraTranscribePartialOutput,

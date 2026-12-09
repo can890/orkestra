@@ -22,6 +22,7 @@ import {
   type HeySovraPersistedSettings,
   type HeySovraProjectRecord,
   type HeySovraStore,
+  type HeySovraTaskCompletionNotification,
   type HeySovraTaskDispatcher,
   type HeySovraTrackedTask,
   type HeySovraVoicePort,
@@ -71,6 +72,7 @@ function createMemoryStore(options?: {
       autoSpeakMobile: true,
       autoSpeakReplies: true,
       announceTaskCompletions: true,
+      taskAnnouncementMode: 'voice-and-notification',
       taskAnnouncementScope: 'hey-sovra',
       atlasAccessEnabled: true,
       dispatchProvider: null,
@@ -156,6 +158,9 @@ function createFixture(overrides?: {
   hideOverlayWindow?: () => void;
   isOverlayWindowVisible?: () => boolean;
   playHostAudioFallback?: (audioBytes: Uint8Array, mimeType: string) => Promise<void>;
+  onTaskCompletionNotification?: (
+    notification: HeySovraTaskCompletionNotification
+  ) => void | Promise<void>;
   subscribeEvents?: boolean;
   transcript?: string;
   ttsBytes?: Uint8Array;
@@ -282,6 +287,8 @@ function createFixture(overrides?: {
   const showMainWindow = vi.fn();
   const playHostAudioFallback =
     overrides?.playHostAudioFallback ?? vi.fn(async () => {});
+  const onTaskCompletionNotification =
+    overrides?.onTaskCompletionNotification ?? vi.fn(async () => {});
   const service = new HeySovraService({
     store,
     router: { route, summarizeTaskCompletion, dispose: vi.fn() },
@@ -293,6 +300,7 @@ function createFixture(overrides?: {
     ...(overrides?.startDispatchedConversation
       ? { startDispatchedConversation: overrides.startDispatchedConversation }
       : {}),
+    onTaskCompletionNotification,
     resolveDefaultProvider: async () => 'antigravity',
     readConversationLatestReply: overrides?.readConversationLatestReply,
     resolveConversationMeta: overrides?.resolveConversationMeta,
@@ -327,6 +335,7 @@ function createFixture(overrides?: {
     route,
     summarizeTaskCompletion,
     playHostAudioFallback,
+    onTaskCompletionNotification,
     startSession,
     pushChunk,
     finishSession,
@@ -2961,6 +2970,189 @@ describe('HeySovraService', () => {
     });
     expect(seenAtlasContexts[1]).toContain('Hiz optimizasyonu');
     expect(atlasCalls).toBe(1);
+
+    f.unsub();
+    f.service.dispose();
+  });
+
+  it('delivers proactive task completion via voice-and-notification, notification-only, and TTS-failure fallback', async () => {
+    let clock = 1_700_000_000_000;
+    const f = createFixture({
+      withConversationsStore: true,
+      now: () => clock,
+      decision: {
+        intent: 'dispatch_project_task',
+        reply: 'Tamam, Can Seller AI projesinde başlattım.',
+        projectId: 'proj-can',
+        projectName: 'cansellerai',
+        taskTitle: 'Sipariş kontrolü',
+        agentPrompt: 'Siparişleri kontrol et.',
+      },
+    });
+
+    // 1) Varsayılan mod (voice-and-notification): hem sesli anons hem proaktif bildirim gider.
+    const first = await f.service.sendMessage({
+      text: 'Can Seller AI sipariş kontrolünü başlat',
+      source: 'desktop',
+      includeAudio: false,
+    });
+    const firstConvId = first.message.dispatchedTask!.conversationId;
+    clock += 5_000;
+    await f.service.handleAgentEvent({
+      type: 'stop',
+      projectId: 'proj-can',
+      taskId: first.message.dispatchedTask!.taskId,
+      conversationId: firstConvId,
+      timestamp: clock,
+      payload: { lastAssistantMessage: 'Tüm siparişler temiz.' },
+    });
+
+    expect(f.synthesize).toHaveBeenCalledTimes(1);
+    expect(f.onTaskCompletionNotification).toHaveBeenCalledTimes(1);
+    expect(f.onTaskCompletionNotification).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        conversationId: firstConvId,
+        outcome: 'completed',
+        deliveryMode: 'voice-and-notification',
+        voiceDelivered: true,
+      })
+    );
+    const firstReplyEv = f.events.find((e) => e.type === 'reply' && e.announcement === true);
+    expect(firstReplyEv?.taskStatus).toBe('completed');
+
+    // 2) Yalnızca bildirim modu (notification): TTS hiç çağrılmaz, bildirim voiceDelivered:false ile gider.
+    await f.service.setSettings({ taskAnnouncementMode: 'notification' });
+    const second = await f.service.sendMessage({
+      text: 'İkinci kontrolü başlat',
+      source: 'desktop',
+      includeAudio: false,
+    });
+    const secondConvId = second.message.dispatchedTask!.conversationId;
+    clock += 5_000;
+    await f.service.handleAgentEvent({
+      type: 'stop',
+      projectId: 'proj-can',
+      taskId: second.message.dispatchedTask!.taskId,
+      conversationId: secondConvId,
+      timestamp: clock,
+      payload: { lastAssistantMessage: 'İkinci kontrol bitti.' },
+    });
+
+    expect(f.synthesize).toHaveBeenCalledTimes(1);
+    expect(f.onTaskCompletionNotification).toHaveBeenCalledTimes(2);
+    expect(f.onTaskCompletionNotification).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        conversationId: secondConvId,
+        outcome: 'completed',
+        deliveryMode: 'notification',
+        voiceDelivered: false,
+      })
+    );
+    expect(
+      f.events.filter((e) => e.type === 'audio' && e.announcement === true)
+    ).toHaveLength(1);
+
+    // 3) Yalnızca sesli mod (voice): TTS başarılıysa bildirim gönderilmez.
+    await f.service.setSettings({ taskAnnouncementMode: 'voice' });
+    const third = await f.service.sendMessage({
+      text: 'Üçüncü kontrolü başlat',
+      source: 'desktop',
+      includeAudio: false,
+    });
+    const thirdConvId = third.message.dispatchedTask!.conversationId;
+    clock += 5_000;
+    await f.service.handleAgentEvent({
+      type: 'stop',
+      projectId: 'proj-can',
+      taskId: third.message.dispatchedTask!.taskId,
+      conversationId: thirdConvId,
+      timestamp: clock,
+      payload: { lastAssistantMessage: 'Üçüncü kontrol bitti.' },
+    });
+
+    expect(f.synthesize).toHaveBeenCalledTimes(2);
+    expect(f.onTaskCompletionNotification).toHaveBeenCalledTimes(2);
+
+    f.unsub();
+    f.service.dispose();
+
+    // 4) Yalnızca sesli modda TTS başarısız olursa otomatik proaktif bildirim yedeği devreye girer.
+    const fFallback = createFixture({
+      withConversationsStore: true,
+      ttsFails: true,
+      decision: {
+        intent: 'dispatch_project_task',
+        reply: 'Tamam, başlattım.',
+        projectId: 'proj-can',
+        projectName: 'cansellerai',
+        taskTitle: 'TTS yedek testi',
+        agentPrompt: 'Test et.',
+      },
+    });
+    await fFallback.service.setSettings({ taskAnnouncementMode: 'voice' });
+    const fourth = await fFallback.service.sendMessage({
+      text: 'TTS yedek testini başlat',
+      source: 'desktop',
+      includeAudio: false,
+    });
+    await fFallback.service.handleAgentEvent({
+      type: 'error',
+      projectId: 'proj-can',
+      taskId: fourth.message.dispatchedTask!.taskId,
+      conversationId: fourth.message.dispatchedTask!.conversationId,
+      timestamp: clock + 10_000,
+      payload: { message: 'Bağlantı koptu.' },
+    });
+
+    expect(fFallback.onTaskCompletionNotification).toHaveBeenCalledTimes(1);
+    expect(fFallback.onTaskCompletionNotification).toHaveBeenCalledWith(
+      expect.objectContaining({
+        conversationId: fourth.message.dispatchedTask!.conversationId,
+        outcome: 'error',
+        deliveryMode: 'voice',
+        voiceDelivered: false,
+      })
+    );
+
+    fFallback.unsub();
+    fFallback.service.dispose();
+  });
+
+  it('proactively notifies the user when autonomous task kickoff fails immediately', async () => {
+    const f = createFixture({
+      withConversationsStore: true,
+      decision: {
+        intent: 'dispatch_project_task',
+        reply: 'Tamam, başlattım.',
+        projectId: 'proj-can',
+        projectName: 'cansellerai',
+        taskTitle: 'Başlatma hatası testi',
+        agentPrompt: 'Çalıştır.',
+      },
+      startDispatchedConversation: vi.fn(async () => {
+        throw new Error('ACP bağlantısı reddedildi');
+      }),
+    });
+
+    const dispatched = await f.service.sendMessage({
+      text: 'Başlatma hatası testini çalıştır',
+      source: 'desktop',
+      includeAudio: false,
+    });
+
+    await vi.waitFor(() => {
+      expect(f.onTaskCompletionNotification).toHaveBeenCalledTimes(1);
+    });
+    expect(f.onTaskCompletionNotification).toHaveBeenCalledWith(
+      expect.objectContaining({
+        conversationId: dispatched.message.dispatchedTask!.conversationId,
+        outcome: 'error',
+      })
+    );
+    const errReply = f.events.find(
+      (e) => e.type === 'reply' && e.announcement === true && e.taskStatus === 'error'
+    );
+    expect(errReply?.announcementText).toContain('ACP bağlantısı reddedildi');
 
     f.unsub();
     f.service.dispose();

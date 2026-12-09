@@ -23,6 +23,13 @@ export type HeySovraChannel = z.infer<typeof heySovraChannelSchema>;
 export const heySovraTaskAnnouncementScopeSchema = z.enum(['hey-sovra', 'all']);
 export type HeySovraTaskAnnouncementScope = z.infer<typeof heySovraTaskAnnouncementScopeSchema>;
 
+export const heySovraTaskAnnouncementModeSchema = z.enum([
+  'voice-and-notification',
+  'voice',
+  'notification',
+]);
+export type HeySovraTaskAnnouncementMode = z.infer<typeof heySovraTaskAnnouncementModeSchema>;
+
 export const heySovraDispatchPermissionModeSchema = z.enum([
   'default',
   'acceptEdits',
@@ -201,6 +208,7 @@ export const heySovraStateSchema = z.object({
   modelId: z.string(),
   autoSpeakReplies: z.boolean(),
   announceTaskCompletions: z.boolean(),
+  taskAnnouncementMode: heySovraTaskAnnouncementModeSchema.optional(),
   taskAnnouncementScope: heySovraTaskAnnouncementScopeSchema,
   atlasAccessEnabled: z.boolean(),
   dispatchProvider: z.string().nullable(),
@@ -239,6 +247,7 @@ export const heySovraEventSchema = z.object({
   autoRelisten: z.boolean().optional(),
   announcement: z.boolean().optional(),
   announcementText: z.string().optional(),
+  taskStatus: z.enum(['completed', 'error']).optional(),
   dispatchedTask: heySovraDispatchedTaskSchema.optional(),
   sessionEnded: z.boolean().optional(),
   overlayActive: z.boolean().optional(),
@@ -312,6 +321,7 @@ export const heySovraSetSettingsInputSchema = z.object({
   wakeWordEnabled: z.boolean().optional(),
   autoSpeakReplies: z.boolean().optional(),
   announceTaskCompletions: z.boolean().optional(),
+  taskAnnouncementMode: heySovraTaskAnnouncementModeSchema.optional(),
   taskAnnouncementScope: heySovraTaskAnnouncementScopeSchema.optional(),
   atlasAccessEnabled: z.boolean().optional(),
   dispatchProvider: z.string().min(1).max(64).nullable().optional(),

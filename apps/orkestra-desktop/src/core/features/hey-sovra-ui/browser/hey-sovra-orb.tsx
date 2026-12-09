@@ -111,6 +111,7 @@ export type HeySovraOrbProps = {
   isSpeaking: boolean;
   isBusy: boolean;
   wakeActive: boolean;
+  hasUnreadAnnouncement?: boolean;
   hotkey: string;
   audioLevel: number;
   dockPosition: HeySovraDockPosition;
@@ -334,6 +335,7 @@ export function HeySovraOrb({
   isSpeaking,
   isBusy,
   wakeActive,
+  hasUnreadAnnouncement = false,
   hotkey,
   audioLevel,
   dockPosition,
@@ -765,6 +767,22 @@ export function HeySovraOrb({
                   )}
                 />
                 <span className="relative inline-flex size-2 rounded-full border border-card bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.9)]" />
+              </span>
+            )}
+
+            {hasUnreadAnnouncement && !open && (
+              <span
+                data-testid="hey-sovra-unread-dot"
+                aria-label="Tamamlanan görev bildirimi var"
+                className="pointer-events-none absolute -top-0.5 -left-0.5 z-20 flex size-3 items-center justify-center"
+              >
+                <span
+                  className={cn(
+                    'absolute inline-flex size-full rounded-full bg-sky-400/65',
+                    !dragging && 'animate-ping'
+                  )}
+                />
+                <span className="relative inline-flex size-2 rounded-full border border-card bg-sky-400 shadow-[0_0_8px_rgba(56,189,248,0.95)]" />
               </span>
             )}
           </button>

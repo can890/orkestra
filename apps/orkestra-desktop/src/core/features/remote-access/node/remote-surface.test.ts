@@ -1237,6 +1237,7 @@ describe('remote surface allowlist', () => {
       surface.call('heySovra.setSettings', {
         autoSpeakReplies: true,
         announceTaskCompletions: true,
+        taskAnnouncementMode: 'notification',
         channel: 'mobile',
       })
     ).resolves.toBe('called');

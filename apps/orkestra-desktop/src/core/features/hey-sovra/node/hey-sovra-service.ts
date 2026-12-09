@@ -35,6 +35,7 @@ import {
   type HeySovraSuppressDaemonInput,
   type HeySovraSuppressDaemonOutput,
   type HeySovraSyncSnapshot,
+  type HeySovraTaskAnnouncementMode,
   type HeySovraTaskAnnouncementScope,
   type HeySovraTrackedTaskSummary,
   type HeySovraTranscribePartialInput,
@@ -130,6 +131,7 @@ export type HeySovraPersistedSettings = {
   /** Eski kayıtlarla uyumluluk için tutulur (`autoSpeakDesktop` ile aynıdır). */
   autoSpeakReplies?: boolean;
   announceTaskCompletions: boolean;
+  taskAnnouncementMode: HeySovraTaskAnnouncementMode;
   taskAnnouncementScope: HeySovraTaskAnnouncementScope;
   atlasAccessEnabled: boolean;
   dispatchProvider: string | null;
@@ -166,12 +168,26 @@ function normalizeDispatchPermissionMode(value: unknown): HeySovraDispatchPermis
     : null;
 }
 
+const VALID_TASK_ANNOUNCEMENT_MODES = new Set<HeySovraTaskAnnouncementMode>([
+  'voice-and-notification',
+  'voice',
+  'notification',
+]);
+
+function normalizeTaskAnnouncementMode(value: unknown): HeySovraTaskAnnouncementMode {
+  if (typeof value === 'string' && VALID_TASK_ANNOUNCEMENT_MODES.has(value as HeySovraTaskAnnouncementMode)) {
+    return value as HeySovraTaskAnnouncementMode;
+  }
+  return 'voice-and-notification';
+}
+
 const DEFAULT_SETTINGS: HeySovraPersistedSettings = {
   wakeWordEnabled: false,
   autoSpeakDesktop: true,
   autoSpeakMobile: true,
   autoSpeakReplies: true,
   announceTaskCompletions: true,
+  taskAnnouncementMode: 'voice-and-notification',
   taskAnnouncementScope: 'hey-sovra',
   atlasAccessEnabled: true,
   dispatchProvider: null,
@@ -226,6 +242,7 @@ function normalizePersistedSettings(
       typeof stored?.announceTaskCompletions === 'boolean'
         ? stored.announceTaskCompletions
         : DEFAULT_SETTINGS.announceTaskCompletions,
+    taskAnnouncementMode: normalizeTaskAnnouncementMode(stored?.taskAnnouncementMode),
     taskAnnouncementScope:
       stored?.taskAnnouncementScope === 'all' ? 'all' : DEFAULT_SETTINGS.taskAnnouncementScope,
     atlasAccessEnabled:
@@ -540,6 +557,21 @@ export type HeySovraDaemonPort = {
   }): Promise<void>;
 };
 
+export type HeySovraTaskCompletionNotification = {
+  readonly id: string;
+  readonly turnKey: string;
+  readonly conversationId: string;
+  readonly taskId: string;
+  readonly projectId: string;
+  readonly projectName: string;
+  readonly taskTitle: string;
+  readonly summaryText: string;
+  readonly outcome: 'completed' | 'error';
+  readonly channel: HeySovraChannel;
+  readonly deliveryMode: HeySovraTaskAnnouncementMode;
+  readonly voiceDelivered: boolean;
+};
+
 export type HeySovraServiceDeps = {
   readonly store: HeySovraStore;
   readonly router: Pick<HydrogenRouter, 'route' | 'dispose'> &
@@ -552,6 +584,9 @@ export type HeySovraServiceDeps = {
   readonly deviceActions?: HeySovraDeviceActions;
   readonly safetyGate?: SafetyConfirmationGate<CommandHubConfirmationPayload>;
   readonly onReminderNotification?: (reminder: CommandHubPersistedReminder) => void | Promise<void>;
+  readonly onTaskCompletionNotification?: (
+    notification: HeySovraTaskCompletionNotification
+  ) => void | Promise<void>;
   readonly atlas?: HydrogenAtlasPort;
   readonly tekBeyinSync?: TekBeyinSyncPort;
   readonly hostName?: string;
@@ -1045,6 +1080,31 @@ export class HeySovraService {
       getPendingPermissions: () => this.listPendingPermissions(),
       resolveLatestPermission: (input) => this.resolveLatestPendingPermissionInternal(input),
       dispatchFreeChat: (input) => this.dispatchFreeChatTaskInternal(input),
+      onChatSteered: async (input) => {
+        const existing = this.trackedTasks.find((t) => t.conversationId === input.conversationId);
+        const resolvedMeta =
+          !input.taskId && !existing?.taskId && this.deps.resolveConversationMeta
+            ? await this.deps.resolveConversationMeta(input.conversationId).catch(() => null)
+            : null;
+        const activeConv = this.getActiveConversation(input.channel);
+        this.upsertTrackedTask({
+          conversationId: input.conversationId,
+          taskId: input.taskId || existing?.taskId || resolvedMeta?.taskId || '',
+          projectId: input.projectId || existing?.projectId || resolvedMeta?.projectId || '',
+          projectName: input.projectName || existing?.projectName || resolvedMeta?.projectName || 'Proje',
+          taskTitle: input.taskTitle || existing?.taskTitle || resolvedMeta?.taskTitle || 'Görev',
+          agentPrompt: input.prompt,
+          provider: input.provider || existing?.provider || resolvedMeta?.provider || DEFAULT_PROVIDER_ID,
+          channel: input.channel,
+          heySovraConversationId: activeConv.id,
+          status: 'running',
+          dispatchedAt: this.now(),
+          completedAt: null,
+          lastAssistantText: existing?.lastAssistantText ?? null,
+          announcedTurnKey: null,
+        });
+        await this.persistTrackedTasks().catch(() => {});
+      },
     };
   }
 
@@ -1890,6 +1950,7 @@ export class HeySovraService {
       modelId: this.settings.modelId,
       autoSpeakReplies: this.autoSpeakFor(channel),
       announceTaskCompletions: this.settings.announceTaskCompletions,
+      taskAnnouncementMode: this.settings.taskAnnouncementMode,
       taskAnnouncementScope: this.settings.taskAnnouncementScope,
       atlasAccessEnabled: this.settings.atlasAccessEnabled,
       dispatchProvider: this.settings.dispatchProvider,
@@ -2118,6 +2179,9 @@ export class HeySovraService {
       }
       if (typeof input.announceTaskCompletions === 'boolean') {
         next.announceTaskCompletions = input.announceTaskCompletions;
+      }
+      if (input.taskAnnouncementMode !== undefined) {
+        next.taskAnnouncementMode = normalizeTaskAnnouncementMode(input.taskAnnouncementMode);
       }
       if (input.taskAnnouncementScope === 'hey-sovra' || input.taskAnnouncementScope === 'all') {
         next.taskAnnouncementScope = input.taskAnnouncementScope;
@@ -3516,6 +3580,7 @@ export class HeySovraService {
         turnId: turnKey,
         announcement: true,
         announcementText: summaryText,
+        taskStatus: outcome,
         dispatchedTask,
         ...(this.desktopOverlayActive(targetChannel) ? { overlayActive: true } : {}),
       });
@@ -3524,54 +3589,87 @@ export class HeySovraService {
 
     if (this.disposed) return;
 
-    const synthesized = await this.synthesizeReplyAudio(summaryText);
-    if (!synthesized || this.disposed) return;
+    const deliveryMode = this.settings.taskAnnouncementMode;
+    const wantsVoice =
+      deliveryMode === 'voice' || deliveryMode === 'voice-and-notification';
+    const wantsNotification =
+      deliveryMode === 'notification' || deliveryMode === 'voice-and-notification';
+    let voiceDelivered = false;
 
-    const durationMeta =
-      typeof synthesized.durationMs === 'number' ? { durationMs: synthesized.durationMs } : {};
+    if (wantsVoice) {
+      const synthesized = await this.synthesizeReplyAudio(summaryText);
+      if (this.disposed) return;
 
-    if (targetChannel === 'desktop') {
-      this.suppressDaemonFor(estimateSpeechDurationMs(summaryText, synthesized.durationMs));
-      const desktopRendererReady =
-        this.eventSubscribersActive &&
-        (this.deps.hasDesktopWindowOpen ? this.deps.hasDesktopWindowOpen() : true);
-      this.eventHost.emit(undefined, {
-        type: 'audio',
-        channel: 'desktop',
-        state: this.buildState('desktop'),
-        message: announcementMessage,
-        messageId: announcementMessage.id,
-        turnId: turnKey,
-        ...durationMeta,
-        audioBase64: synthesized.audioBase64,
-        audioMimeType: synthesized.audioMimeType,
-        announcement: true,
-        announcementText: summaryText,
-        dispatchedTask,
-        ...(this.desktopOverlayActive('desktop') ? { overlayActive: true } : {}),
-      });
-      if (!desktopRendererReady && this.deps.playHostAudioFallback) {
-        await this.deps
-          .playHostAudioFallback(synthesized.bytes, synthesized.audioMimeType)
-          .catch(() => {});
+      if (synthesized) {
+        voiceDelivered = true;
+        const durationMeta =
+          typeof synthesized.durationMs === 'number' ? { durationMs: synthesized.durationMs } : {};
+
+        if (targetChannel === 'desktop') {
+          this.suppressDaemonFor(estimateSpeechDurationMs(summaryText, synthesized.durationMs));
+          const desktopRendererReady =
+            this.eventSubscribersActive &&
+            (this.deps.hasDesktopWindowOpen ? this.deps.hasDesktopWindowOpen() : true);
+          this.eventHost.emit(undefined, {
+            type: 'audio',
+            channel: 'desktop',
+            state: this.buildState('desktop'),
+            message: announcementMessage,
+            messageId: announcementMessage.id,
+            turnId: turnKey,
+            ...durationMeta,
+            audioBase64: synthesized.audioBase64,
+            audioMimeType: synthesized.audioMimeType,
+            announcement: true,
+            announcementText: summaryText,
+            taskStatus: outcome,
+            dispatchedTask,
+            ...(this.desktopOverlayActive('desktop') ? { overlayActive: true } : {}),
+          });
+          if (!desktopRendererReady && this.deps.playHostAudioFallback) {
+            await this.deps
+              .playHostAudioFallback(synthesized.bytes, synthesized.audioMimeType)
+              .catch(() => {});
+          }
+        } else {
+          this.eventHost.emit(undefined, {
+            type: 'audio',
+            channel: 'mobile',
+            state: this.buildState('mobile'),
+            message: announcementMessage,
+            messageId: announcementMessage.id,
+            turnId: turnKey,
+            ...durationMeta,
+            audioBase64: synthesized.audioBase64,
+            audioMimeType: synthesized.audioMimeType,
+            announcement: true,
+            announcementText: summaryText,
+            taskStatus: outcome,
+            dispatchedTask,
+          });
+        }
       }
-      return;
     }
 
-    this.eventHost.emit(undefined, {
-      type: 'audio',
-      channel: 'mobile',
-      state: this.buildState('mobile'),
-      message: announcementMessage,
-      messageId: announcementMessage.id,
-      turnId: turnKey,
-      ...durationMeta,
-      audioBase64: synthesized.audioBase64,
-      audioMimeType: synthesized.audioMimeType,
-      announcement: true,
-      announcementText: summaryText,
-      dispatchedTask,
-    });
+    // Bildirim modu seçiliyse veya ses üretimi başarısız olduysa proaktif bildirim yedeğini gönder.
+    if ((wantsNotification || !voiceDelivered) && this.deps.onTaskCompletionNotification) {
+      await Promise.resolve(
+        this.deps.onTaskCompletionNotification({
+          id: announcementMessage.id,
+          turnKey,
+          conversationId: tracked.conversationId,
+          taskId: tracked.taskId,
+          projectId: tracked.projectId,
+          projectName: tracked.projectName,
+          taskTitle: tracked.taskTitle,
+          summaryText,
+          outcome,
+          channel: targetChannel,
+          deliveryMode,
+          voiceDelivered,
+        })
+      ).catch(() => {});
+    }
   }
 
   dispose(): void {
@@ -4499,13 +4597,21 @@ export class HeySovraService {
       });
       const tracked = this.trackedTasks.find((t) => t.conversationId === conversationId);
       if (tracked && tracked.status === 'running') {
-        tracked.status = 'error';
-        tracked.completedAt = this.now();
-        tracked.lastAssistantText = `Otonom ajan başlatılırken sorun oluştu: ${errMsg}`.slice(
-          0,
-          6_000
-        );
-        await this.persistTrackedTasks().catch(() => {});
+        const failureMessage = `Otonom ajan başlatılırken sorun oluştu: ${errMsg}`.slice(0, 6_000);
+        await this.handleAgentEvent({
+          type: 'error',
+          projectId: tracked.projectId,
+          taskId: tracked.taskId,
+          conversationId,
+          providerId: tracked.provider,
+          timestamp: this.now(),
+          payload: { message: failureMessage },
+        }).catch(async () => {
+          tracked.status = 'error';
+          tracked.completedAt = this.now();
+          tracked.lastAssistantText = failureMessage;
+          await this.persistTrackedTasks().catch(() => {});
+        });
       }
     });
   }

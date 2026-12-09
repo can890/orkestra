@@ -617,6 +617,7 @@ const heySovraSetSettingsRemoteInput = z
   .object({
     autoSpeakReplies: z.boolean().optional(),
     announceTaskCompletions: z.boolean().optional(),
+    taskAnnouncementMode: z.enum(['voice-and-notification', 'voice', 'notification']).optional(),
     atlasAccessEnabled: z.boolean().optional(),
     autoRelistenOnClarify: z.boolean().optional(),
     streamingTtsEnabled: z.boolean().optional(),
@@ -631,6 +632,7 @@ const heySovraSetSettingsRemoteInput = z
     (input) =>
       input.autoSpeakReplies !== undefined ||
       input.announceTaskCompletions !== undefined ||
+      input.taskAnnouncementMode !== undefined ||
       input.atlasAccessEnabled !== undefined ||
       input.autoRelistenOnClarify !== undefined ||
       input.streamingTtsEnabled !== undefined ||

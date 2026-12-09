@@ -7,6 +7,7 @@ import {
   type HeySovraDispatchPermissionMode,
   type HeySovraSetSettingsInput,
   type HeySovraState,
+  type HeySovraTaskAnnouncementMode,
   type HeySovraTaskAnnouncementScope,
 } from '@core/features/hey-sovra-ui/api/browser/hey-sovra-client';
 import { cn } from '@core/primitives/styling/browser/cn';
@@ -17,6 +18,12 @@ const DESKTOP_CHANNEL = 'desktop' as const;
 const TASK_ANNOUNCEMENT_SCOPE_LABELS: Record<HeySovraTaskAnnouncementScope, string> = {
   'hey-sovra': 'Yalnızca Hey Sovra görevleri',
   all: 'Tüm ana proje sohbetleri',
+};
+
+const TASK_ANNOUNCEMENT_MODE_LABELS: Record<HeySovraTaskAnnouncementMode, string> = {
+  'voice-and-notification': 'Sesli ve bildirim',
+  voice: 'Yalnızca sesli',
+  notification: 'Yalnızca bildirim',
 };
 
 const DISPATCH_PERMISSION_LABELS: Record<HeySovraDispatchPermissionMode, string> = {
@@ -34,6 +41,8 @@ function normalizeHeySovraState(incoming?: Partial<HeySovraState> | null): HeySo
     ...incoming,
     announceTaskCompletions:
       incoming.announceTaskCompletions ?? DEFAULT_HEY_SOVRA_STATE.announceTaskCompletions,
+    taskAnnouncementMode:
+      incoming.taskAnnouncementMode ?? DEFAULT_HEY_SOVRA_STATE.taskAnnouncementMode,
     taskAnnouncementScope:
       incoming.taskAnnouncementScope ?? DEFAULT_HEY_SOVRA_STATE.taskAnnouncementScope,
     atlasAccessEnabled:
@@ -172,8 +181,8 @@ export function HeySovraSettingsCard() {
     <SettingsCard>
       <SeparatedList gap="0.75rem" direction="column">
         <SettingRow
-          title="Biten görev cevaplarını otomatik söyle"
-          description="Cevap tamamen bittiğinde sonucu özetleyip otomatik olarak sesli söyler."
+          title="Biten görevleri proaktif haber ver"
+          description="Arka plan görevi bittiğinde sonucu özetleyip sesli veya bildirimle otomatik haber verir."
           control={
             <Switch
               data-testid="hey-sovra-settings-announce-switch"
@@ -192,8 +201,47 @@ export function HeySovraSettingsCard() {
 
         <div className={cn(!announceEnabled && 'pointer-events-none opacity-45')}>
           <SettingRow
-            title="Otomatik söyleme kapsamı"
-            description="Hangi sohbetlerde biten cevapların sesli okunacağını seçin."
+            title="Haber verme yöntemi"
+            description="Görev tamamlandığında sesli duyuru, bildirim veya her ikisini birden seçin."
+            control={
+              <Select.Root
+                value={state.taskAnnouncementMode ?? 'voice-and-notification'}
+                disabled={controlsDisabled || !announceEnabled}
+                onValueChange={(next) => {
+                  if (
+                    next === 'voice-and-notification' ||
+                    next === 'voice' ||
+                    next === 'notification'
+                  ) {
+                    void updateSettings(
+                      { taskAnnouncementMode: next },
+                      { taskAnnouncementMode: next }
+                    );
+                  }
+                }}
+              >
+                <Select.Trigger
+                  data-testid="hey-sovra-settings-mode-select"
+                  className="w-auto min-w-[215px] shrink-0 gap-2 [&>span]:line-clamp-none"
+                >
+                  <Select.Value>
+                    {TASK_ANNOUNCEMENT_MODE_LABELS[state.taskAnnouncementMode ?? 'voice-and-notification']}
+                  </Select.Value>
+                </Select.Trigger>
+                <Select.Content align="end" className="min-w-max">
+                  <Select.Item value="voice-and-notification">Sesli ve bildirim</Select.Item>
+                  <Select.Item value="voice">Yalnızca sesli</Select.Item>
+                  <Select.Item value="notification">Yalnızca bildirim</Select.Item>
+                </Select.Content>
+              </Select.Root>
+            }
+          />
+        </div>
+
+        <div className={cn(!announceEnabled && 'pointer-events-none opacity-45')}>
+          <SettingRow
+            title="Otomatik haber verme kapsamı"
+            description="Hangi sohbetlerde biten görevlerin otomatik haber verileceğini seçin."
             control={
               <Select.Root
                 value={state.taskAnnouncementScope}

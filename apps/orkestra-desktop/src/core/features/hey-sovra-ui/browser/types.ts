@@ -2,6 +2,8 @@ export type HeySovraChannel = 'desktop' | 'mobile';
 
 export type HeySovraTaskAnnouncementScope = 'hey-sovra' | 'all';
 
+export type HeySovraTaskAnnouncementMode = 'voice-and-notification' | 'voice' | 'notification';
+
 export type HeySovraDispatchPermissionMode = 'default' | 'acceptEdits' | 'plan' | 'auto' | 'bypass';
 
 export type HeySovraDispatchOption = {
@@ -151,6 +153,7 @@ export type HeySovraState = {
   modelId: string;
   autoSpeakReplies: boolean;
   announceTaskCompletions: boolean;
+  taskAnnouncementMode?: HeySovraTaskAnnouncementMode;
   taskAnnouncementScope: HeySovraTaskAnnouncementScope;
   atlasAccessEnabled: boolean;
   dispatchProvider: string | null;
@@ -222,6 +225,7 @@ export type HeySovraSetSettingsInput = {
   wakeWordEnabled?: boolean;
   autoSpeakReplies?: boolean;
   announceTaskCompletions?: boolean;
+  taskAnnouncementMode?: HeySovraTaskAnnouncementMode;
   taskAnnouncementScope?: HeySovraTaskAnnouncementScope;
   atlasAccessEnabled?: boolean;
   dispatchProvider?: string | null;
@@ -258,6 +262,8 @@ export type HeySovraEvent = {
   autoRelisten?: boolean;
   announcement?: boolean;
   announcementText?: string;
+  taskStatus?: 'completed' | 'error';
+  dispatchedTask?: HeySovraDispatchedTask;
   sessionEnded?: boolean;
   conversationEnded?: boolean;
   overlayActive?: boolean;
@@ -279,6 +285,7 @@ export const DEFAULT_HEY_SOVRA_STATE: HeySovraState = {
   modelId: 'hydrogen',
   autoSpeakReplies: true,
   announceTaskCompletions: true,
+  taskAnnouncementMode: 'voice-and-notification',
   taskAnnouncementScope: 'hey-sovra',
   atlasAccessEnabled: true,
   dispatchProvider: null,

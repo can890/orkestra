@@ -123,6 +123,7 @@ const setSettingsSpy = vi.fn(async (patch: HeySovraSetSettingsInput) => {
     wakeWordEnabled: patch.wakeWordEnabled ?? currentState.wakeWordEnabled,
     autoSpeakReplies: patch.autoSpeakReplies ?? currentState.autoSpeakReplies,
     announceTaskCompletions: patch.announceTaskCompletions ?? currentState.announceTaskCompletions,
+    taskAnnouncementMode: patch.taskAnnouncementMode ?? currentState.taskAnnouncementMode,
     taskAnnouncementScope: patch.taskAnnouncementScope ?? currentState.taskAnnouncementScope,
     atlasAccessEnabled: patch.atlasAccessEnabled ?? currentState.atlasAccessEnabled,
     dispatchProvider:
@@ -1771,6 +1772,76 @@ describe('HeySovraDock — yüzen mini küre ve kompakt sohbet paneli', () => {
         screen.container.querySelector('[data-testid="hey-sovra-panel-streaming-reply"]')
       ).toBeNull();
       expect(screen.container.textContent).toContain('gayet rahat görünüyor.');
+    });
+  });
+
+  it('panel kapalıyken biten görev anonsunda proaktif bildirim kartı ve okunmamış noktası gösterir, Görevi aç ile yönlendirir', async () => {
+    const onNavigateToTask = vi.fn();
+    const screen = await render(<HeySovraDock onNavigateToTask={onNavigateToTask} />);
+
+    await vi.waitFor(() => {
+      expect(eventListeners.length).toBe(1);
+    });
+
+    eventListeners[0]?.({
+      type: 'reply',
+      channel: 'desktop',
+      messageId: 'proactive-msg-1',
+      announcement: true,
+      announcementText: 'Can Seller AI sipariş testleri tamamlandı, 18 test geçti.',
+      taskStatus: 'completed',
+      dispatchedTask: {
+        projectId: 'proj-can',
+        projectName: 'Can Seller AI',
+        taskId: 'task-42',
+        conversationId: 'conv-42',
+        taskTitle: 'Sipariş testleri',
+        agentPrompt: 'Testleri çalıştır',
+        provider: 'antigravity',
+      },
+      state: {
+        ...currentState,
+      },
+    });
+
+    await vi.waitFor(() => {
+      expect(
+        screen.container.querySelector('[data-testid="hey-sovra-proactive-toast"]')
+      ).not.toBeNull();
+      expect(
+        screen.container.querySelector('[data-testid="hey-sovra-unread-dot"]')
+      ).not.toBeNull();
+    });
+
+    expect(
+      screen.container.querySelector('[data-testid="hey-sovra-proactive-toast"]')?.textContent
+    ).toContain('18 test geçti');
+
+    await screen.getByTestId('hey-sovra-proactive-toast-open-task').click();
+
+    expect(onNavigateToTask).toHaveBeenCalledWith(
+      expect.objectContaining({
+        projectId: 'proj-can',
+        taskId: 'task-42',
+        conversationId: 'conv-42',
+      })
+    );
+    await vi.waitFor(() => {
+      expect(
+        screen.container.querySelector('[data-testid="hey-sovra-proactive-toast"]')
+      ).toBeNull();
+    });
+  });
+
+  it('paneldeki haber verme yöntemi butonları taskAnnouncementMode ayarını günceller', async () => {
+    const screen = await render(<HeySovraDock defaultOpen />);
+    await screen.getByTestId('hey-sovra-announce-mode-notification').click();
+
+    await vi.waitFor(() => {
+      expect(setSettingsSpy).toHaveBeenCalledWith({
+        taskAnnouncementMode: 'notification',
+        channel: 'desktop',
+      });
     });
   });
 });

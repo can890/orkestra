@@ -28,11 +28,16 @@ export const defaultRoutingPolicy: RoutingPolicy = (notification, context) => {
     return { system: false, sound: false };
   }
 
+  const isTaskCompletionSound =
+    (notification.kind === 'agent-complete' && notification.sound === 'task_complete') ||
+    ((notification.kind === 'hey-sovra-task-complete' ||
+      notification.kind === 'hey-sovra-task-error') &&
+      notification.sound !== null);
+
   return {
     system: context.settings.osNotifications && !context.appFocused,
     sound:
-      notification.kind === 'agent-complete' &&
-      notification.sound === 'task_complete' &&
+      isTaskCompletionSound &&
       context.settings.sound &&
       (context.settings.soundFocusMode === 'always' || !context.appFocused),
   };

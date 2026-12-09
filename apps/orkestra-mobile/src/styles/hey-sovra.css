@@ -1180,3 +1180,114 @@
     opacity: 1;
   }
 }
+
+.hey-sovra-announce-modes {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+  margin: -4px 14px 10px;
+}
+
+.hey-sovra-mode-pill {
+  height: 30px;
+  border-radius: 999px;
+  border: 1px solid var(--sv-line, rgba(255, 255, 255, 0.14));
+  background: var(--sv-surface-2, rgba(255, 255, 255, 0.04));
+  color: var(--sv-text-2, #b8bfcc);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.hey-sovra-mode-pill.is-active {
+  border-color: var(--sv-live-line, rgba(107, 155, 255, 0.45));
+  background: var(--sv-live-soft, rgba(107, 155, 255, 0.16));
+  color: var(--sv-text, #f3f4f7);
+}
+
+.hey-sovra-proactive-toast {
+  position: fixed;
+  left: 14px;
+  right: 14px;
+  bottom: calc(82px + env(safe-area-inset-bottom, 0px));
+  z-index: 65;
+  padding: 12px 14px;
+  border-radius: 16px;
+  background: var(--sv-surface-2, #1b1e25);
+  border: 1px solid var(--sv-ok-line, rgba(94, 184, 138, 0.36));
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.36);
+  animation: hey-sovra-slide-up 200ms ease-out;
+}
+
+.hey-sovra-proactive-toast.is-error {
+  border-color: var(--sv-danger-line, rgba(242, 100, 100, 0.42));
+}
+
+.hey-sovra-proactive-toast-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.hey-sovra-proactive-toast-title {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--sv-text, #f3f4f7);
+}
+
+.hey-sovra-proactive-toast-close {
+  border: none;
+  background: transparent;
+  color: var(--sv-muted, #9aa3b2);
+  font-size: 18px;
+  line-height: 1;
+  cursor: pointer;
+  padding: 2px 4px;
+}
+
+.hey-sovra-proactive-toast-meta {
+  margin-top: 3px;
+  font-size: 11px;
+  color: var(--sv-muted, #9aa3b2);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.hey-sovra-proactive-toast-text {
+  margin: 6px 0 0;
+  font-size: 13px;
+  line-height: 1.4;
+  color: var(--sv-text, #f2f3f5);
+}
+
+.hey-sovra-proactive-toast-actions {
+  margin-top: 10px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.hey-sovra-proactive-toast-cta {
+  height: 30px;
+  padding: 0 12px;
+  border-radius: 999px;
+  border: none;
+  background: var(--sv-accent, #ffffff);
+  color: var(--sv-on-accent, #0f172a);
+  font-size: 12px;
+  font-weight: 650;
+  cursor: pointer;
+}
+
+.hey-sovra-proactive-toast-secondary {
+  height: 30px;
+  padding: 0 10px;
+  border-radius: 999px;
+  border: 1px solid var(--sv-line, rgba(255, 255, 255, 0.16));
+  background: transparent;
+  color: var(--sv-text-2, #d4d8e0);
+  font-size: 12px;
+  cursor: pointer;
+}

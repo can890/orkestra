@@ -129,4 +129,42 @@ describe('defaultRoutingPolicy', () => {
       )
     ).toEqual({ system: false, sound: false });
   });
+
+  it('routes Hey Sovra proactive task completion and error notifications cleanly', () => {
+    // Sesli duyuru kapalıysa (sound: task_complete) bildirim sesi çalar; odak dışındaysa OS bildirimi de çıkar.
+    expect(
+      defaultRoutingPolicy(
+        {
+          ...baseNotification,
+          kind: 'hey-sovra-task-complete',
+          sound: 'task_complete',
+        },
+        { appFocused: false, settings }
+      )
+    ).toEqual({ system: true, sound: true });
+
+    // Sesli duyuru zaten çalındıysa (sound: null) çift ses çıkmaması için bildirim sesi susturulur.
+    expect(
+      defaultRoutingPolicy(
+        {
+          ...baseNotification,
+          kind: 'hey-sovra-task-complete',
+          sound: null,
+        },
+        { appFocused: false, settings }
+      )
+    ).toEqual({ system: true, sound: false });
+
+    // Görev hatasında da (hey-sovra-task-error) ses ve OS bildirimi yönlendirilir.
+    expect(
+      defaultRoutingPolicy(
+        {
+          ...baseNotification,
+          kind: 'hey-sovra-task-error',
+          sound: 'needs_attention',
+        },
+        { appFocused: true, settings }
+      )
+    ).toEqual({ system: false, sound: true });
+  });
 });

@@ -1506,6 +1506,40 @@ export async function bootServices(
         dedupeKey: `hey-sovra-reminder:${reminder.id}`,
       });
     },
+    onTaskCompletionNotification: (notification) => {
+      const hasTaskTarget = Boolean(notification.projectId && notification.taskId);
+      const isError = notification.outcome === 'error';
+      notificationService.publish({
+        kind: isError ? 'hey-sovra-task-error' : 'hey-sovra-task-complete',
+        groupKey: `conversation:${notification.conversationId}`,
+        title: isError
+          ? `Hey Sovra · Sorun: ${notification.projectName}`
+          : `Hey Sovra · Tamamlandı: ${notification.projectName}`,
+        body: notification.summaryText,
+        target: hasTaskTarget
+          ? {
+              kind: 'task',
+              projectId: notification.projectId,
+              taskId: notification.taskId,
+              conversationId: notification.conversationId,
+            }
+          : { kind: 'none' },
+        source: hasTaskTarget
+          ? {
+              kind: 'conversation',
+              projectId: notification.projectId,
+              taskId: notification.taskId,
+              conversationId: notification.conversationId,
+            }
+          : { kind: 'app' },
+        sound: notification.voiceDelivered
+          ? null
+          : isError
+            ? 'needs_attention'
+            : 'task_complete',
+        dedupeKey: `hey-sovra-task:${notification.turnKey}`,
+      });
+    },
     atlas: heySovraAtlasPort,
     tekBeyinSync: createTekBeyinSyncStore({
       userDataDir: app.getPath('userData'),

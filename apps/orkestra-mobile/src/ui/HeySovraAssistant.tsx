@@ -51,6 +51,7 @@ import {
   type HeySovraNativeStatus,
   type HeySovraSettingsPatch,
   type HeySovraState,
+  type HeySovraTaskAnnouncementMode,
   type InAppVoiceRecorder,
   type ReplyAudioPlayer,
 } from '@/core/hey-sovra';
@@ -517,6 +518,14 @@ export function HeySovraAssistant(props: HeySovraAssistantProps) {
   const { connection, hosts, activeHostId, activeHostName, connected, inChat, onOpenConversation } =
     props;
   const [open, setOpen] = useState(false);
+  const [proactiveNotice, setProactiveNotice] = useState<{
+    id: string;
+    text: string;
+    outcome: 'completed' | 'error';
+    projectName?: string;
+    taskTitle?: string;
+    conversationId?: string;
+  } | null>(null);
   const [view, setView] = useState<'chat' | 'history'>('chat');
   const [dispatchConfigOpen, setDispatchConfigOpen] = useState(false);
   const [state, setState] = useState<HeySovraState>(EMPTY_HEY_SOVRA_STATE);
@@ -1325,6 +1334,21 @@ export function HeySovraAssistant(props: HeySovraAssistantProps) {
         if (event.type === 'reply' || event.type === 'task-dispatched') {
           setStreamingReply(null);
         }
+        if (event.type === 'reply' && event.announcement === true && announceTaskCompletionsRef.current) {
+          const summaryText =
+            event.announcementText?.trim() || event.message?.text?.trim() || '';
+          if (summaryText && !openRef.current) {
+            const task = event.dispatchedTask ?? event.message?.dispatchedTask;
+            setProactiveNotice({
+              id: `${event.messageId || event.message?.id || 'announce'}-${Date.now()}`,
+              text: summaryText,
+              outcome: event.taskStatus === 'error' ? 'error' : 'completed',
+              ...(task?.projectName ? { projectName: task.projectName } : {}),
+              ...(task?.taskTitle ? { taskTitle: task.taskTitle } : {}),
+              ...(task?.conversationId ? { conversationId: task.conversationId } : {}),
+            });
+          }
+        }
         if (event.state) {
           setState(event.state);
           if (!event.state.busy) {
@@ -1643,6 +1667,20 @@ export function HeySovraAssistant(props: HeySovraAssistantProps) {
     }
   }, [connection, connected, state.settings.autoSpeakReplies, clearPendingAudioFallback]);
 
+  useEffect(() => {
+    if (open) {
+      setProactiveNotice(null);
+    }
+  }, [open]);
+
+  useEffect(() => {
+    if (!proactiveNotice) return;
+    const timer = setTimeout(() => {
+      setProactiveNotice((current) => (current?.id === proactiveNotice.id ? null : current));
+    }, 10_000);
+    return () => clearTimeout(timer);
+  }, [proactiveNotice]);
+
   const handleToggleAnnounceTaskCompletions = useCallback(async () => {
     triggerHaptic('light');
     const next = !state.settings.announceTaskCompletions;
@@ -1660,6 +1698,26 @@ export function HeySovraAssistant(props: HeySovraAssistantProps) {
       // Yerel seçim korunur.
     }
   }, [connection, connected, state.settings.announceTaskCompletions]);
+
+  const handleSelectTaskAnnouncementMode = useCallback(
+    async (mode: HeySovraTaskAnnouncementMode) => {
+      triggerHaptic('light');
+      setState((prev) => ({
+        ...prev,
+        settings: { ...prev.settings, taskAnnouncementMode: mode },
+      }));
+      if (!connected) return;
+      try {
+        const updated = await updateHeySovraSettings(connection, {
+          taskAnnouncementMode: mode,
+        });
+        setState(updated);
+      } catch {
+        // Yerel seçim korunur.
+      }
+    },
+    [connection, connected]
+  );
 
   const handleUpdateDispatchOrAtlasSettings = useCallback(
     async (patch: HeySovraSettingsPatch) => {
@@ -1943,10 +2001,14 @@ export function HeySovraAssistant(props: HeySovraAssistantProps) {
 
             <div className="hey-sovra-announce-bar">
               <div className="hey-sovra-wake-meta">
-                <span className="hey-sovra-wake-label">Biten cevapları otomatik söyle</span>
+                <span className="hey-sovra-wake-label">Biten görevleri haber ver</span>
                 <span className="hey-sovra-wake-sub">
                   {state.settings.announceTaskCompletions
-                    ? 'Ajan işi bitince kısa özet sesli okunur'
+                    ? state.settings.taskAnnouncementMode === 'notification'
+                      ? 'Görev bitince sessiz bildirimle haber verir'
+                      : state.settings.taskAnnouncementMode === 'voice'
+                        ? 'Ajan işi bitince kısa özet sesli okunur'
+                        : 'Görev bitince sesli ve bildirimle haber verir'
                     : 'Kapalı · yalnız bildirim gelir'}
                 </span>
               </div>
@@ -1963,6 +2025,37 @@ export function HeySovraAssistant(props: HeySovraAssistantProps) {
                 </button>
               </div>
             </div>
+
+            {state.settings.announceTaskCompletions ? (
+              <div
+                className="hey-sovra-announce-modes"
+                role="radiogroup"
+                aria-label="Haber verme yöntemi"
+              >
+                {(
+                  [
+                    { id: 'voice-and-notification', label: 'Ses + Bildirim' },
+                    { id: 'voice', label: 'Sesli' },
+                    { id: 'notification', label: 'Bildirim' },
+                  ] as const
+                ).map((option) => {
+                  const active =
+                    (state.settings.taskAnnouncementMode ?? 'voice-and-notification') === option.id;
+                  return (
+                    <button
+                      key={option.id}
+                      type="button"
+                      role="radio"
+                      aria-checked={active}
+                      className={`hey-sovra-mode-pill${active ? ' is-active' : ''}`}
+                      onClick={() => void handleSelectTaskAnnouncementMode(option.id)}
+                    >
+                      {option.label}
+                    </button>
+                  );
+                })}
+              </div>
+            ) : null}
 
             <div className="hey-sovra-config-card">
               <button
@@ -2447,6 +2540,65 @@ export function HeySovraAssistant(props: HeySovraAssistantProps) {
             ) : null}
           </section>
         </div>
+      ) : null}
+
+      {!open && proactiveNotice ? (
+        <aside
+          className={`hey-sovra-proactive-toast${proactiveNotice.outcome === 'error' ? ' is-error' : ''}`}
+          role="status"
+          aria-live="polite"
+        >
+          <div className="hey-sovra-proactive-toast-head">
+            <span className="hey-sovra-proactive-toast-title">
+              {proactiveNotice.outcome === 'error'
+                ? 'Hey Sovra · Görevde sorun'
+                : 'Hey Sovra · Görev tamamlandı'}
+            </span>
+            <button
+              type="button"
+              className="hey-sovra-proactive-toast-close"
+              aria-label="Bildirimi kapat"
+              onClick={() => setProactiveNotice(null)}
+            >
+              ×
+            </button>
+          </div>
+          {proactiveNotice.projectName ? (
+            <div className="hey-sovra-proactive-toast-meta">
+              {proactiveNotice.projectName}
+              {proactiveNotice.taskTitle ? ` · ${proactiveNotice.taskTitle}` : ''}
+            </div>
+          ) : null}
+          <p className="hey-sovra-proactive-toast-text">{proactiveNotice.text}</p>
+          <div className="hey-sovra-proactive-toast-actions">
+            {proactiveNotice.conversationId && onOpenConversationRef.current ? (
+              <button
+                type="button"
+                className="hey-sovra-proactive-toast-cta"
+                onClick={() => {
+                  const targetConvId = proactiveNotice.conversationId;
+                  setProactiveNotice(null);
+                  if (targetConvId) {
+                    onOpenConversationRef.current?.(targetConvId);
+                  }
+                }}
+              >
+                Görevi aç
+              </button>
+            ) : null}
+            <button
+              type="button"
+              className="hey-sovra-proactive-toast-secondary"
+              onClick={() => {
+                setProactiveNotice(null);
+                setView('chat');
+                setOpen(true);
+              }}
+            >
+              Hey Sovra’yı aç
+            </button>
+          </div>
+        </aside>
       ) : null}
     </>
   );

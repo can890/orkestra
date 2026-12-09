@@ -52,10 +52,13 @@ export type HeySovraDispatchAgentOption = {
   efforts: HeySovraDispatchOption[];
 };
 
+export type HeySovraTaskAnnouncementMode = 'voice-and-notification' | 'voice' | 'notification';
+
 export type HeySovraSettings = {
   wakeWordEnabled: boolean;
   autoSpeakReplies: boolean;
   announceTaskCompletions: boolean;
+  taskAnnouncementMode?: HeySovraTaskAnnouncementMode;
   atlasAccessEnabled: boolean;
   autoRelistenOnClarify?: boolean;
   streamingTtsEnabled?: boolean;
@@ -185,6 +188,8 @@ export type HeySovraEvent = {
   audioMimeType?: string;
   announcement?: boolean;
   announcementText?: string;
+  taskStatus?: 'completed' | 'error';
+  dispatchedTask?: HeySovraDispatchedTask;
   wakeSource?: string;
   autoListen?: boolean;
   sessionEnded?: boolean;
@@ -289,6 +294,7 @@ export const EMPTY_HEY_SOVRA_STATE: HeySovraState = {
     wakeWordEnabled: false,
     autoSpeakReplies: true,
     announceTaskCompletions: true,
+    taskAnnouncementMode: 'voice-and-notification',
     atlasAccessEnabled: true,
     autoRelistenOnClarify: true,
     streamingTtsEnabled: true,
@@ -567,12 +573,20 @@ export function normalizeHeySovraState(raw: unknown): HeySovraState {
   const modelId = asString(settingsRaw['modelId'], 'gemini-4-hydrogen-low');
   const pendingConfirmation = normalizeHeySovraPendingConfirmation(raw['pendingConfirmation']);
   const pendingPermissions = normalizeHeySovraPendingPermissions(raw['pendingPermissions']);
+  const rawTaskAnnouncementMode = settingsRaw['taskAnnouncementMode'];
+  const taskAnnouncementMode: HeySovraTaskAnnouncementMode =
+    rawTaskAnnouncementMode === 'voice' ||
+    rawTaskAnnouncementMode === 'notification' ||
+    rawTaskAnnouncementMode === 'voice-and-notification'
+      ? rawTaskAnnouncementMode
+      : 'voice-and-notification';
   return {
     messages,
     settings: {
       wakeWordEnabled: settingsRaw['wakeWordEnabled'] === true,
       autoSpeakReplies: settingsRaw['autoSpeakReplies'] !== false,
       announceTaskCompletions: settingsRaw['announceTaskCompletions'] !== false,
+      taskAnnouncementMode,
       atlasAccessEnabled: settingsRaw['atlasAccessEnabled'] !== false,
       autoRelistenOnClarify: settingsRaw['autoRelistenOnClarify'] !== false,
       streamingTtsEnabled: settingsRaw['streamingTtsEnabled'] !== false,
@@ -647,6 +661,13 @@ export function normalizeHeySovraEvent(raw: unknown): HeySovraEvent | null {
   const audioBase64 = asString(raw['audioBase64']) || message?.audioBase64 || '';
   const audioMimeType = asString(raw['audioMimeType']) || message?.audioMimeType || '';
   const announcementText = asString(raw['announcementText']).trim();
+  const rawTaskStatus = raw['taskStatus'];
+  const taskStatus =
+    rawTaskStatus === 'completed' || rawTaskStatus === 'error' ? rawTaskStatus : undefined;
+  const dispatchedTask = isRecord(raw['dispatchedTask'])
+    ? normalizeHeySovraMessage({ id: 'tmp', role: 'assistant', text: '', dispatchedTask: raw['dispatchedTask'] })
+        ?.dispatchedTask
+    : undefined;
   const wakeSource = asString(raw['wakeSource']);
   const sessionEnded = raw['sessionEnded'] === true || message?.intent === 'end_conversation';
   const clientAction = normalizeHeySovraClientAction(
@@ -670,6 +691,8 @@ export function normalizeHeySovraEvent(raw: unknown): HeySovraEvent | null {
     ...(audioMimeType ? { audioMimeType } : {}),
     ...(typeof raw['announcement'] === 'boolean' ? { announcement: raw['announcement'] } : {}),
     ...(announcementText ? { announcementText } : {}),
+    ...(taskStatus ? { taskStatus } : {}),
+    ...(dispatchedTask ? { dispatchedTask } : {}),
     ...(wakeSource ? { wakeSource } : {}),
     ...(typeof raw['autoListen'] === 'boolean' ? { autoListen: raw['autoListen'] } : {}),
     ...(sessionEnded ? { sessionEnded: true } : {}),
@@ -871,6 +894,7 @@ export async function claimHeySovraWake(
 export type HeySovraSettingsPatch = {
   autoSpeakReplies?: boolean;
   announceTaskCompletions?: boolean;
+  taskAnnouncementMode?: HeySovraTaskAnnouncementMode;
   atlasAccessEnabled?: boolean;
   autoRelistenOnClarify?: boolean;
   streamingTtsEnabled?: boolean;

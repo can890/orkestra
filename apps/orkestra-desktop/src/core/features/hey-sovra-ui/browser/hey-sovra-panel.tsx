@@ -318,6 +318,7 @@ export function HeySovraPanel({
   const historyCount = conversations.length;
   const isBackgroundActive = state.wakeWordEnabled || state.backgroundDaemonRunning;
   const isAnnounceActive = state.announceTaskCompletions ?? true;
+  const announcementMode = state.taskAnnouncementMode ?? 'voice-and-notification';
   const isAtlasEnabled = state.atlasAccessEnabled ?? true;
   const isMediaDuckEnabled = state.mediaDuckOnWake ?? true;
   const isAutoRelistenEnabled = state.autoRelistenOnClarify ?? true;
@@ -543,49 +544,93 @@ export function HeySovraPanel({
             </button>
           </div>
 
-          <div className="flex items-center justify-between gap-2 px-2.5 py-1.5">
-            <div className="flex min-w-0 items-center gap-2">
-              <Megaphone
-                className={cn(
-                  'size-3.5 shrink-0',
-                  isAnnounceActive ? 'text-sky-500 dark:text-sky-300' : 'text-muted-foreground'
-                )}
-              />
-              <div className="min-w-0">
-                <span className="block truncate text-[11.5px] font-medium text-foreground">
-                  Biten cevapları otomatik söyle
-                </span>
-                <p className="truncate text-[10px] text-muted-foreground">
-                  {isAnnounceActive
-                    ? state.taskAnnouncementScope === 'all'
-                      ? 'Tüm ana sohbetlerde sesli özetler'
-                      : 'Görev bitince özeti sesli söyler'
-                    : 'Biten cevap duyurusu kapalı'}
-                </p>
+          <div className="px-2.5 py-1.5">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex min-w-0 items-center gap-2">
+                <Megaphone
+                  className={cn(
+                    'size-3.5 shrink-0',
+                    isAnnounceActive ? 'text-sky-500 dark:text-sky-300' : 'text-muted-foreground'
+                  )}
+                />
+                <div className="min-w-0">
+                  <span className="block truncate text-[11.5px] font-medium text-foreground">
+                    Biten görevleri haber ver
+                  </span>
+                  <p className="truncate text-[10px] text-muted-foreground">
+                    {isAnnounceActive
+                      ? announcementMode === 'notification'
+                        ? 'Görev bitince sessiz bildirimle haber verir'
+                        : announcementMode === 'voice'
+                          ? state.taskAnnouncementScope === 'all'
+                            ? 'Tüm ana sohbetlerde sesli özetler'
+                            : 'Görev bitince özeti sesli söyler'
+                          : state.taskAnnouncementScope === 'all'
+                            ? 'Tüm ana sohbetlerde sesli ve bildirimle'
+                            : 'Görev bitince sesli ve bildirimle haber verir'
+                      : 'Biten görev bildirimi kapalı'}
+                  </p>
+                </div>
               </div>
+
+              <button
+                type="button"
+                role="switch"
+                data-testid="hey-sovra-announce-toggle"
+                aria-label="Biten cevapları otomatik söyle"
+                aria-checked={isAnnounceActive}
+                onClick={() => onToggleAnnounceCompletions(!isAnnounceActive)}
+                className={cn(
+                  'relative inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-300/60',
+                  isAnnounceActive
+                    ? 'border-sky-300/70 bg-sky-400/80 dark:bg-sky-400/65'
+                    : 'border-border bg-muted'
+                )}
+              >
+                <span
+                  className={cn(
+                    'pointer-events-none block size-3.5 rounded-full bg-white shadow-xs transition-transform',
+                    isAnnounceActive ? 'translate-x-[18px]' : 'translate-x-[2px]'
+                  )}
+                />
+              </button>
             </div>
 
-            <button
-              type="button"
-              role="switch"
-              data-testid="hey-sovra-announce-toggle"
-              aria-label="Biten cevapları otomatik söyle"
-              aria-checked={isAnnounceActive}
-              onClick={() => onToggleAnnounceCompletions(!isAnnounceActive)}
-              className={cn(
-                'relative inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-300/60',
-                isAnnounceActive
-                  ? 'border-sky-300/70 bg-sky-400/80 dark:bg-sky-400/65'
-                  : 'border-border bg-muted'
-              )}
-            >
-              <span
-                className={cn(
-                  'pointer-events-none block size-3.5 rounded-full bg-white shadow-xs transition-transform',
-                  isAnnounceActive ? 'translate-x-[18px]' : 'translate-x-[2px]'
-                )}
-              />
-            </button>
+            {isAnnounceActive && (
+              <div
+                role="radiogroup"
+                aria-label="Haber verme yöntemi"
+                className="mt-1.5 grid grid-cols-3 gap-1"
+              >
+                {(
+                  [
+                    { id: 'voice-and-notification', label: 'Ses + Bildirim' },
+                    { id: 'voice', label: 'Sesli' },
+                    { id: 'notification', label: 'Bildirim' },
+                  ] as const
+                ).map((option) => {
+                  const active = announcementMode === option.id;
+                  return (
+                    <button
+                      key={option.id}
+                      type="button"
+                      role="radio"
+                      aria-checked={active}
+                      data-testid={`hey-sovra-announce-mode-${option.id}`}
+                      onClick={() => onUpdateSettings?.({ taskAnnouncementMode: option.id })}
+                      className={cn(
+                        'cursor-pointer rounded-md border px-1.5 py-1 text-[10px] font-medium transition-colors',
+                        active
+                          ? 'border-sky-400/70 bg-sky-400/15 text-sky-700 dark:text-sky-200'
+                          : 'border-border/70 bg-background/60 text-muted-foreground hover:text-foreground'
+                      )}
+                    >
+                      {option.label}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
           </div>
 
           <div className="px-2.5 py-1.5">

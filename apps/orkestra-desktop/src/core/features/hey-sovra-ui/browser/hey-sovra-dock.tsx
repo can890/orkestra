@@ -1,3 +1,4 @@
+import { ArrowUpRight, CheckCircle2, AlertCircle, Volume2, Square, X } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { taskViewDef } from '@core/features/tasks/contributions/views';
 import { getVoiceClient } from '@core/features/voice/api/browser/client';
@@ -73,6 +74,17 @@ const DESKTOP_CHANNEL = 'desktop' as const;
 const DOCK_POSITION_STORAGE_KEY = 'hey-sovra-dock-position-v2';
 const MAX_TRACKED_AUDIO_KEYS = 64;
 const AUTO_RELISTEN_ECHO_GUARD_MS = 250;
+const PROACTIVE_TOAST_AUTO_DISMISS_MS = 12_000;
+
+type ProactiveAnnouncementToast = {
+  id: string;
+  messageId: string;
+  text: string;
+  outcome: 'completed' | 'error';
+  dispatchedTask?: HeySovraDispatchedTask;
+  audioBase64?: string;
+  audioMimeType?: string;
+};
 
 function isEditableElement(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false;
@@ -186,6 +198,10 @@ function mergeIncomingState(prev: HeySovraState, next: HeySovraState): HeySovraS
       next.announceTaskCompletions ??
       prev.announceTaskCompletions ??
       DEFAULT_HEY_SOVRA_STATE.announceTaskCompletions,
+    taskAnnouncementMode:
+      next.taskAnnouncementMode ??
+      prev.taskAnnouncementMode ??
+      DEFAULT_HEY_SOVRA_STATE.taskAnnouncementMode,
     taskAnnouncementScope:
       next.taskAnnouncementScope ??
       prev.taskAnnouncementScope ??
@@ -270,6 +286,9 @@ export function HeySovraDock({
   );
   const [playingMessageId, setPlayingMessageId] = useState<string | null>(null);
   const [localError, setLocalError] = useState<string | null>(null);
+  const [proactiveToast, setProactiveToast] = useState<ProactiveAnnouncementToast | null>(null);
+  const [hasUnreadAnnouncement, setHasUnreadAnnouncement] = useState(false);
+  const [toastHovered, setToastHovered] = useState(false);
   const [attachments, setAttachments] = useState<HeySovraAttachment[]>([]);
   const [capturingKind, setCapturingKind] = useState<'screenshot' | 'clipboard' | null>(null);
   const [resolvingConfirmationId, setResolvingConfirmationId] = useState<string | null>(null);
@@ -877,6 +896,9 @@ export function HeySovraDock({
                     announceTaskCompletions:
                       event.state.announceTaskCompletions ??
                       stateRef.current.announceTaskCompletions,
+                    taskAnnouncementMode:
+                      event.state.taskAnnouncementMode ??
+                      stateRef.current.taskAnnouncementMode,
                     taskAnnouncementScope:
                       event.state.taskAnnouncementScope ?? stateRef.current.taskAnnouncementScope,
                     atlasAccessEnabled:
@@ -902,6 +924,13 @@ export function HeySovraDock({
                         ? event.state.dispatchPermissionMode
                         : stateRef.current.dispatchPermissionMode,
                   };
+                }
+                if (isAnnouncement) {
+                  setProactiveToast((prev) =>
+                    prev && prev.messageId === resolvedMessageId
+                      ? { ...prev, audioBase64, audioMimeType }
+                      : prev
+                  );
                 }
                 if (!event.overlayActive) {
                   playReplyAudio(
@@ -931,6 +960,28 @@ export function HeySovraDock({
             }
             if (event.type === 'reply' || event.type === 'task-dispatched') {
               setStreamingReply(null);
+            }
+            if (event.type === 'reply' && event.announcement === true) {
+              const summaryText =
+                event.announcementText?.trim() || event.message?.text?.trim() || '';
+              if (summaryText && !openRef.current) {
+                const msgId = event.messageId ?? event.message?.id ?? `announcement-${Date.now()}`;
+                const task = event.dispatchedTask ?? event.message?.dispatchedTask;
+                setProactiveToast({
+                  id: `${msgId}-${Date.now()}`,
+                  messageId: msgId,
+                  text: summaryText,
+                  outcome: event.taskStatus === 'error' ? 'error' : 'completed',
+                  ...(task ? { dispatchedTask: task } : {}),
+                  ...(event.message?.audioBase64
+                    ? {
+                        audioBase64: event.message.audioBase64,
+                        audioMimeType: event.message.audioMimeType,
+                      }
+                    : {}),
+                });
+                setHasUnreadAnnouncement(true);
+              }
             }
             if (event.type === 'wake') {
               setStreamingReply(null);
@@ -1291,6 +1342,15 @@ export function HeySovraDock({
               : prev.dispatchModel;
         return {
           ...prev,
+          ...(patch.announceTaskCompletions !== undefined
+            ? { announceTaskCompletions: patch.announceTaskCompletions }
+            : {}),
+          ...(patch.taskAnnouncementMode !== undefined
+            ? { taskAnnouncementMode: patch.taskAnnouncementMode }
+            : {}),
+          ...(patch.taskAnnouncementScope !== undefined
+            ? { taskAnnouncementScope: patch.taskAnnouncementScope }
+            : {}),
           ...(patch.atlasAccessEnabled !== undefined
             ? { atlasAccessEnabled: patch.atlasAccessEnabled }
             : {}),
@@ -1404,8 +1464,25 @@ export function HeySovraDock({
     playerRef.current?.stop();
   }, []);
 
+  useEffect(() => {
+    if (open) {
+      setProactiveToast(null);
+      setHasUnreadAnnouncement(false);
+    }
+  }, [open]);
+
+  useEffect(() => {
+    if (!proactiveToast || toastHovered) return;
+    const timer = setTimeout(() => {
+      setProactiveToast((current) => (current?.id === proactiveToast.id ? null : current));
+    }, PROACTIVE_TOAST_AUTO_DISMISS_MS);
+    return () => clearTimeout(timer);
+  }, [proactiveToast, toastHovered]);
+
   const handleNavigateToTask = useCallback(
     (task: HeySovraDispatchedTask) => {
+      setProactiveToast(null);
+      setHasUnreadAnnouncement(false);
       if (onNavigateToTask) {
         onNavigateToTask(task);
       } else {
@@ -1497,6 +1574,120 @@ export function HeySovraDock({
         />
       )}
 
+      {!open && proactiveToast && (
+        <aside
+          data-testid="hey-sovra-proactive-toast"
+          role="status"
+          aria-live="polite"
+          onMouseEnter={() => setToastHovered(true)}
+          onMouseLeave={() => setToastHovered(false)}
+          style={{
+            position: 'fixed',
+            right: dockPosition.edge === 'left' ? undefined : 20,
+            left: dockPosition.edge === 'left' ? 20 : undefined,
+            bottom: 84,
+            zIndex: 55,
+          }}
+          className="hey-sovra-panel-enter w-[320px] max-w-[calc(100vw-32px)] rounded-2xl border border-border/80 bg-card/95 p-3 shadow-[0_14px_38px_rgba(15,23,42,0.28)] backdrop-blur-xl"
+        >
+          <div className="flex items-start justify-between gap-2">
+            <div className="flex min-w-0 items-center gap-1.5">
+              {proactiveToast.outcome === 'error' ? (
+                <AlertCircle className="size-3.5 shrink-0 text-amber-500" />
+              ) : (
+                <CheckCircle2 className="size-3.5 shrink-0 text-emerald-500" />
+              )}
+              <span className="truncate text-[11px] font-semibold tracking-tight text-foreground">
+                {proactiveToast.outcome === 'error'
+                  ? 'Hey Sovra · Görevde sorun'
+                  : 'Hey Sovra · Görev tamamlandı'}
+              </span>
+            </div>
+            <button
+              type="button"
+              data-testid="hey-sovra-proactive-toast-dismiss"
+              aria-label="Bildirimi kapat"
+              onClick={() => setProactiveToast(null)}
+              className="cursor-pointer rounded-md p-0.5 text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+            >
+              <X className="size-3.5" />
+            </button>
+          </div>
+
+          {proactiveToast.dispatchedTask && (
+            <p className="mt-1 truncate text-[10.5px] font-medium text-muted-foreground">
+              {proactiveToast.dispatchedTask.projectName}
+              {proactiveToast.dispatchedTask.taskTitle
+                ? ` · ${proactiveToast.dispatchedTask.taskTitle}`
+                : ''}
+            </p>
+          )}
+
+          <p className="mt-1.5 line-clamp-3 text-[12px] leading-snug text-foreground/95">
+            {proactiveToast.text}
+          </p>
+
+          <div className="mt-2.5 flex items-center gap-1.5">
+            {proactiveToast.dispatchedTask?.projectId && proactiveToast.dispatchedTask?.taskId && (
+              <button
+                type="button"
+                data-testid="hey-sovra-proactive-toast-open-task"
+                onClick={() => handleNavigateToTask(proactiveToast.dispatchedTask!)}
+                className="inline-flex cursor-pointer items-center gap-1 rounded-lg bg-foreground px-2.5 py-1 text-[11px] font-medium text-background transition-opacity hover:opacity-90"
+              >
+                <span>Görevi aç</span>
+                <ArrowUpRight className="size-3" />
+              </button>
+            )}
+
+            {proactiveToast.audioBase64 && (
+              <button
+                type="button"
+                data-testid="hey-sovra-proactive-toast-audio"
+                onClick={() => {
+                  if (playingMessageId === proactiveToast.messageId) {
+                    handleStopAudio();
+                  } else {
+                    playReplyAudio(
+                      proactiveToast.messageId,
+                      proactiveToast.audioBase64,
+                      proactiveToast.audioMimeType,
+                      true
+                    );
+                  }
+                }}
+                className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-border/80 bg-background/70 px-2 py-1 text-[11px] font-medium text-foreground transition-colors hover:bg-muted"
+              >
+                {playingMessageId === proactiveToast.messageId ? (
+                  <>
+                    <Square className="size-3" />
+                    <span>Durdur</span>
+                  </>
+                ) : (
+                  <>
+                    <Volume2 className="size-3" />
+                    <span>Dinle</span>
+                  </>
+                )}
+              </button>
+            )}
+
+            <button
+              type="button"
+              data-testid="hey-sovra-proactive-toast-open-panel"
+              onClick={() => {
+                setProactiveToast(null);
+                setHasUnreadAnnouncement(false);
+                setOpen(true);
+              }}
+              className="ml-auto cursor-pointer rounded-lg px-2 py-1 text-[11px] text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+            >
+              Sohbeti aç
+            </button>
+          </div>
+        </aside>
+      )}
+
       <HeySovraOrb
         open={open}
         listeningState={state.listeningState}
@@ -1504,6 +1695,7 @@ export function HeySovraDock({
         isSpeaking={isSpeaking}
         isBusy={state.busy}
         wakeActive={wakeActive}
+        hasUnreadAnnouncement={hasUnreadAnnouncement}
         hotkey={state.hotkey}
         audioLevel={audioLevel}
         dockPosition={dockPosition}
