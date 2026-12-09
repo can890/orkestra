@@ -1222,13 +1222,17 @@ export async function bootServices(
     appPath: app.getAppPath(),
     appVersion: app.getVersion(),
     deepLinkScheme: DEEP_LINK_SCHEME,
-    onWake: (payload) => {
-      void heySovraRef?.triggerWake({
+    onWake: async (payload) => {
+      if (!heySovraRef) return true;
+      // Hakemlik sonucu Mac uyandırma servisine döner: kaybederse "duydum" sesi ve dinleme olmaz.
+      const res = await heySovraRef.handleDaemonWake({
         source: payload.source,
         commandText: payload.commandText,
         phase: payload.phase,
         daemonCapturing: payload.daemonCapturing,
+        ...(payload.score !== undefined ? { score: payload.score } : {}),
       });
+      return res.granted;
     },
     logger: log,
   });

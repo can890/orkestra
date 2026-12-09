@@ -345,6 +345,8 @@ export const heySovraTriggerWakeInputSchema = z
     commandText: z.string().max(4000).optional(),
     phase: z.enum(['listening', 'command', 'cancelled']).optional(),
     daemonCapturing: z.boolean().optional(),
+    /** Mac uyandırma servisinin ölçtüğü sinyal/gürültü oranı (dB); cihazlar arası hakemlikte kullanılır. */
+    score: z.number().min(-60).max(120).optional(),
   })
   .optional();
 export type HeySovraTriggerWakeInput = z.infer<typeof heySovraTriggerWakeInputSchema>;
@@ -402,8 +404,8 @@ export const heySovraClaimWakeInputSchema = z.object({
   channel: heySovraChannelSchema,
   source: heySovraWakeSourceSchema,
   leaseMs: z.number().int().min(1_000).max(60_000).optional(),
-  /** Aynı kanaldaki cihaz (telefon / saat): aynı "Hey Sovra"yı en net duyan cevap verir. */
-  device: z.enum(['phone', 'watch']).optional(),
+  /** Uyanmayı duyan cihaz (Mac / telefon / saat): aynı "Hey Sovra"yı en net duyan cevap verir. */
+  device: z.enum(['mac', 'phone', 'watch']).optional(),
   /** Uyanma sesinin gürültüye oranı (dB); yüksek olan cihaz kazanır. */
   score: z.number().min(-60).max(120).optional(),
 });

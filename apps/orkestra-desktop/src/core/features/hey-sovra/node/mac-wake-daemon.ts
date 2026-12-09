@@ -30,6 +30,8 @@ export type WakeBridgePayload = {
   readonly commandText?: string;
   readonly phase?: WakeBridgePhase;
   readonly daemonCapturing?: boolean;
+  /** Uyanma sesinin gürültüye oranı (dB); Mac/telefon/saat hakemliğinde kullanılır. */
+  readonly score?: number;
 };
 
 export type WakeBridgeMetaUpdate = {
@@ -63,7 +65,8 @@ export type MacWakeDaemonOptions = {
   readonly appPath?: string;
   readonly appVersion?: string;
   readonly deepLinkScheme?: string;
-  readonly onWake: (payload: WakeBridgePayload) => void | Promise<void>;
+  /** `false` dönerse Mac uyanmayı başka cihaza bırakır (servis sessiz kalır). */
+  readonly onWake: (payload: WakeBridgePayload) => void | boolean | Promise<void | boolean>;
   readonly logger?: Pick<Logger, 'info' | 'warn' | 'debug'>;
   /** Testler için platform/ortam enjeksiyonu. */
   readonly platform?: NodeJS.Platform;
@@ -661,12 +664,14 @@ export class MacWakeDaemonController {
     let commandText: string | undefined;
     let phase: WakeBridgePhase | undefined;
     let daemonCapturing: boolean | undefined;
+    let score: number | undefined;
     if (rawBody.trim()) {
       try {
         const parsed = JSON.parse(rawBody) as {
           commandText?: unknown;
           phase?: unknown;
           daemonCapturing?: unknown;
+          score?: unknown;
         };
         if (typeof parsed.commandText === 'string' && parsed.commandText.trim()) {
           commandText = parsed.commandText.trim().slice(0, 4000);
@@ -681,6 +686,9 @@ export class MacWakeDaemonController {
         if (typeof parsed.daemonCapturing === 'boolean') {
           daemonCapturing = parsed.daemonCapturing;
         }
+        if (typeof parsed.score === 'number' && Number.isFinite(parsed.score)) {
+          score = Math.max(-60, Math.min(120, parsed.score));
+        }
       } catch {
         send(400, { ok: false, error: 'invalid_json' });
         return;
@@ -693,9 +701,10 @@ export class MacWakeDaemonController {
         ...(commandText !== undefined ? { commandText } : {}),
         ...(phase !== undefined ? { phase } : {}),
         ...(daemonCapturing !== undefined ? { daemonCapturing } : {}),
+        ...(score !== undefined ? { score } : {}),
       };
-      await this.options.onWake(wakePayload);
-      send(200, { ok: true });
+      const result = await this.options.onWake(wakePayload);
+      send(200, { ok: true, granted: result !== false });
     } catch (error) {
       this.options.logger?.warn('Hey Sovra uyandırma köprüsü isteği işlenemedi', {
         error: error instanceof Error ? error.message : String(error),

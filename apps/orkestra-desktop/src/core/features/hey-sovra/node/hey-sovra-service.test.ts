@@ -992,6 +992,42 @@ describe('HeySovraService', () => {
     f.service.dispose();
   });
 
+  it('lets only one of Mac, phone and watch answer when all three hear the same "Hey Sovra"', async () => {
+    const f = createFixture({});
+    // Üçü de aynı anda duydu: saat bilekte en net duyan.
+    const [mac, phone, watch] = await Promise.all([
+      f.service.handleDaemonWake({ source: 'daemon', phase: 'listening', daemonCapturing: true, score: 14 }),
+      f.service.claimWake({ channel: 'mobile', source: 'wake-mobile', device: 'phone', score: 10 }),
+      f.service.claimWake({ channel: 'mobile', source: 'wake-mobile', device: 'watch', score: 28 }),
+    ]);
+    expect(watch.granted).toBe(true);
+    expect(phone.granted).toBe(false);
+    expect(mac.granted).toBe(false);
+    // Mac kaybettiği için dinlemeye geçmez.
+    expect((await f.service.getState({ channel: 'desktop' })).listeningState).not.toBe('listening');
+
+    // Mac'in aynı tur içindeki geç komutu da sessiz kalır.
+    const macLateCommand = await f.service.handleDaemonWake({
+      source: 'daemon',
+      phase: 'command',
+      commandText: 'televizyonu aç',
+      score: 15,
+    });
+    expect(macLateCommand.granted).toBe(false);
+
+    // Kullanıcı Mac'e yakından seslenirse (belirgin daha net) Mac devralır.
+    const macClose = await f.service.handleDaemonWake({
+      source: 'daemon',
+      phase: 'listening',
+      daemonCapturing: true,
+      score: 40,
+    });
+    expect(macClose.granted).toBe(true);
+
+    f.unsub();
+    f.service.dispose();
+  });
+
   it('cuts a stalled voice turn immediately when a new voice command or cancelListen arrives', async () => {
     let hang = true;
     const f = createFixture({

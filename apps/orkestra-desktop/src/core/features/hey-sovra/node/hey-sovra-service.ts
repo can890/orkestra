@@ -121,9 +121,13 @@ export const VOICE_TURN_WATCHDOG_MS = 26_000;
 /** Son TV komutundan sonra kısa komutların ("durdur", "aşağı") TV'ye gittiği süre. */
 export const TV_REMOTE_MODE_MS = 4 * 60_000;
 /** Telefon ve saat aynı uyanmayı bildirdiğinde istekleri toplama penceresi. */
-export const MOBILE_ARBITRATION_WINDOW_MS = 450;
+// Mac yerel olarak, telefon/saat ağ üzerinden bildirir: hepsinin aynı tura girmesi için pencere.
+export const MOBILE_ARBITRATION_WINDOW_MS = 900;
+/** Eski Mac uyandırma servisi puan göndermezse kullanılan orta düzey puan (dB). */
+export const MAC_DEFAULT_WAKE_SCORE_DB = 12;
 /** Kazanan cihazın "konuşulan cihaz" sayıldığı süre. */
 export const MOBILE_DEVICE_LEASE_MS = 20_000;
+type WakeDevice = 'mac' | 'phone' | 'watch';
 /** Öteki cihazın devralması için gereken ek netlik (dB). */
 export const MOBILE_DEVICE_TAKEOVER_DB = 6;
 const DEFAULT_WAKE_LEASE_MS = 12_000;
@@ -2105,14 +2109,42 @@ export class HeySovraService {
     await this.ensureHydrated();
     // "Hey Sovra" duyulduğu an (kullanıcı komutu söylerken) yönlendiriciyi ısıt.
     this.warmRouter(input.channel);
-    if (input.channel === 'mobile' && input.device) {
-      const deviceGranted = await this.arbitrateMobileDevice(input.device, input.score ?? 0);
-      if (!deviceGranted) {
-        return { granted: false, activeOwner: 'mobile', retryAfterMs: 3_000 };
+    const leaseMs = Math.min(60_000, Math.max(1_000, input.leaseMs ?? DEFAULT_WAKE_LEASE_MS));
+    if (input.device) {
+      // Cihaz bilgisi göndermeyen (eski) bir istemci başka kanalda kiralama tuttuysa ona saygı duy.
+      const legacyLease = this.activeWakeLease;
+      const deviceLeaseActive = Boolean(this.wakeDeviceLease && this.wakeDeviceLease.until > Date.now());
+      if (
+        legacyLease &&
+        legacyLease.expiresAt > this.now() &&
+        legacyLease.owner !== input.channel &&
+        !deviceLeaseActive &&
+        !this.wakeArbitration
+      ) {
+        return {
+          granted: false,
+          activeOwner: legacyLease.owner,
+          retryAfterMs: Math.max(0, Math.ceil(legacyLease.expiresAt - this.now())),
+        };
       }
+      // Mac, telefon ve saat aynı "Hey Sovra"yı duyduysa yalnız en net duyan cevap verir.
+      const deviceGranted = await this.arbitrateWakeDevice(input.device, input.score ?? 0);
+      if (!deviceGranted) {
+        const owner = this.wakeDeviceLease?.device;
+        return {
+          granted: false,
+          activeOwner: owner ? (owner === 'mac' ? 'desktop' : 'mobile') : input.channel,
+          retryAfterMs: 3_000,
+        };
+      }
+      // Hakemliği kazanan, kanaldan bağımsız olarak uyanma kiralamasını alır.
+      this.activeWakeLease = { owner: input.channel, expiresAt: this.now() + leaseMs };
+      if (input.channel === 'mobile') {
+        this.suppressDaemonFor(leaseMs);
+      }
+      return { granted: true, activeOwner: input.channel, retryAfterMs: 0 };
     }
     const now = this.now();
-    const leaseMs = Math.min(60_000, Math.max(1_000, input.leaseMs ?? DEFAULT_WAKE_LEASE_MS));
 
     if (this.activeWakeLease && this.activeWakeLease.expiresAt <= now) {
       this.activeWakeLease = null;
@@ -2140,23 +2172,23 @@ export class HeySovraService {
     };
   }
 
-  // --- Telefon / saat arasında cihaz hakemliği ---
+  // --- Mac / telefon / saat arasında cihaz hakemliği ---
 
-  private mobileArbitration: {
-    readonly candidates: Array<{ device: 'phone' | 'watch'; score: number; resolve: (granted: boolean) => void }>;
+  private wakeArbitration: {
+    readonly candidates: Array<{ device: WakeDevice; score: number; resolve: (granted: boolean) => void }>;
   } | null = null;
-  private mobileDeviceLease: { device: 'phone' | 'watch'; score: number; until: number } | null = null;
+  private wakeDeviceLease: { device: WakeDevice; score: number; until: number } | null = null;
 
   /**
-   * Aynı "Hey Sovra"yı hem telefon hem saat duyduğunda yalnız birinin cevap vermesini sağlar:
-   * ilk istekten sonra kısa bir pencere boyunca gelen istekler toplanır, sesi en net duyan
-   * (gürültüye oranı en yüksek) cihaz kazanır. Kazanan kısa süre "konuşulan cihaz" sayılır;
-   * öteki cihaz bu sürede ancak belirgin biçimde daha net duyarsa devralır.
+   * Aynı "Hey Sovra"yı birden fazla cihaz (Mac, telefon, saat) duyduğunda yalnız birinin cevap
+   * vermesini sağlar: ilk istekten sonra kısa bir pencere boyunca gelen istekler toplanır, sesi en
+   * net duyan (gürültüye oranı en yüksek) cihaz kazanır. Kazanan kısa süre "konuşulan cihaz" sayılır;
+   * öteki cihazlar bu sürede ancak belirgin biçimde daha net duyarsa devralır.
    */
-  private arbitrateMobileDevice(device: 'phone' | 'watch', score: number): Promise<boolean> {
+  private arbitrateWakeDevice(device: WakeDevice, score: number): Promise<boolean> {
     const now = Date.now();
-    const lease = this.mobileDeviceLease;
-    if (!this.mobileArbitration && lease && lease.until > now) {
+    const lease = this.wakeDeviceLease;
+    if (!this.wakeArbitration && lease && lease.until > now) {
       if (lease.device === device) {
         lease.until = now + MOBILE_DEVICE_LEASE_MS;
         return Promise.resolve(true);
@@ -2164,15 +2196,15 @@ export class HeySovraService {
       if (score < lease.score + MOBILE_DEVICE_TAKEOVER_DB) return Promise.resolve(false);
     }
     return new Promise<boolean>((resolve) => {
-      if (!this.mobileArbitration) {
-        this.mobileArbitration = { candidates: [] };
+      if (!this.wakeArbitration) {
+        this.wakeArbitration = { candidates: [] };
         const timer = setTimeout(() => {
-          const round = this.mobileArbitration;
-          this.mobileArbitration = null;
+          const round = this.wakeArbitration;
+          this.wakeArbitration = null;
           if (!round || round.candidates.length === 0) return;
           let winner = round.candidates[0]!;
           for (const c of round.candidates) if (c.score > winner.score) winner = c;
-          this.mobileDeviceLease = { device: winner.device, score: winner.score, until: Date.now() + MOBILE_DEVICE_LEASE_MS };
+          this.wakeDeviceLease = { device: winner.device, score: winner.score, until: Date.now() + MOBILE_DEVICE_LEASE_MS };
           if (round.candidates.length > 1) {
             this.deps.logger?.info('Hey Sovra cihaz hakemliği', {
               winner: winner.device,
@@ -2183,8 +2215,45 @@ export class HeySovraService {
         }, MOBILE_ARBITRATION_WINDOW_MS);
         timer.unref?.();
       }
-      this.mobileArbitration.candidates.push({ device, score, resolve });
+      // Aynı cihaz turda iki kez bildirirse (ör. Mac dinleme + komut) en yüksek puanı tek aday sayılır.
+      const existing = this.wakeArbitration.candidates.find((c) => c.device === device);
+      if (existing) {
+        existing.score = Math.max(existing.score, score);
+        const previous = existing.resolve;
+        existing.resolve = (granted) => {
+          previous(granted);
+          resolve(granted);
+        };
+        return;
+      }
+      this.wakeArbitration.candidates.push({ device, score, resolve });
     });
+  }
+
+  /**
+   * Mac uyandırma servisinden gelen bildirim: önce hakemlik beklenir (kaybederse Mac sessiz kalır,
+   * "duydum" sesi ve dinleme ekranı açılmaz), kazanırsa uyanma arka planda işlenir.
+   */
+  async handleDaemonWake(input: NonNullable<HeySovraTriggerWakeInput>): Promise<{ granted: boolean }> {
+    await this.ensureHydrated();
+    const commandText = input.commandText?.trim() ?? '';
+    const isInterrupt = Boolean(commandText) && detectHeySovraInterruptCommand(commandText).matched;
+    if (input.phase !== 'cancelled' && !isInterrupt) {
+      const claim = await this.claimWake({
+        channel: 'desktop',
+        source: 'daemon',
+        device: 'mac',
+        score: input.score ?? MAC_DEFAULT_WAKE_SCORE_DB,
+      });
+      if (!claim.granted) {
+        this.deps.logger?.info('Hey Sovra: Mac uyanmayı başka cihaza bıraktı', {
+          owner: claim.activeOwner,
+        });
+        return { granted: false };
+      }
+    }
+    void this.triggerWake(input, { claimed: true }).catch(() => {});
+    return { granted: true };
   }
 
   async suppressDaemon(input: HeySovraSuppressDaemonInput): Promise<HeySovraSuppressDaemonOutput> {
@@ -2320,7 +2389,10 @@ export class HeySovraService {
     });
   }
 
-  async triggerWake(input?: HeySovraTriggerWakeInput): Promise<HeySovraState> {
+  async triggerWake(
+    input?: HeySovraTriggerWakeInput,
+    options?: { claimed?: boolean }
+  ): Promise<HeySovraState> {
     await this.ensureHydrated();
     const channel: HeySovraChannel = 'desktop';
     const wakeSource: HeySovraWakeSource = input?.source ?? 'desktop';
@@ -2367,8 +2439,15 @@ export class HeySovraService {
     }
 
     // Cihazlar arası Tek Beyin uyandırma hakemliği: mobil aktif kiralama tutuyorsa arka plan Mac daemon'ı sessiz kalır.
-    if (wakeSource === 'daemon') {
-      const claim = await this.claimWake({ channel: 'desktop', source: wakeSource });
+    if (options?.claimed) {
+      // Hakemlik handleDaemonWake'te kazanıldı.
+    } else if (wakeSource === 'daemon') {
+      const claim = await this.claimWake({
+        channel: 'desktop',
+        source: wakeSource,
+        device: 'mac',
+        score: input?.score ?? MAC_DEFAULT_WAKE_SCORE_DB,
+      });
       if (!claim.granted) {
         return this.buildState(channel);
       }

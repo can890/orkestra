@@ -675,6 +675,16 @@ def _read_bridge_meta(
 
 
 def _post_bridge_wake(payload: dict[str, object]) -> bool:
+    reached, _granted = _post_bridge_wake_ex(payload)
+    return reached
+
+
+def _post_bridge_wake_ex(payload: dict[str, object]) -> tuple[bool, bool]:
+    """Uyanmayı iletir; (köprüye ulaşıldı mı, bu cihaz cevap vermeli mi) döner.
+
+    Mac, telefon ve saat aynı "Hey Sovra"yı duyduysa Sovra yalnız en net duyana izin verir;
+    `granted` false ise Mac sessiz kalır (ses çalmaz, dinlemez).
+    """
     for bridge_file in _candidate_bridge_files():
         if not bridge_file.is_file():
             continue
@@ -694,15 +704,34 @@ def _post_bridge_wake(payload: dict[str, object]) -> bool:
                     "Authorization": f"Bearer {token}",
                 },
             )
-            with urllib.request.urlopen(req, timeout=2.0) as resp:
+            with urllib.request.urlopen(req, timeout=3.0) as resp:
                 if 200 <= resp.status < 300:
+                    granted = True
+                    try:
+                        reply = json.loads(resp.read().decode("utf-8") or "{}")
+                        if isinstance(reply, dict) and reply.get("granted") is False:
+                            granted = False
+                    except Exception:
+                        granted = True
                     _log(
-                        f"Çalışan Sovra köprüsüne iletildi (port={port}, faz={payload.get('phase')})"
+                        f"Çalışan Sovra köprüsüne iletildi (port={port}, faz={payload.get('phase')}, "
+                        f"izin={'evet' if granted else 'başka cihaz'})"
                     )
-                    return True
+                    return True, granted
         except Exception as exc:
             _log(f"Köprüye ulaşılamadı ({bridge_file.name}): {exc}")
-    return False
+    return False, True
+
+
+def _wake_score_db(frames: list[bytes], noise_floor: float, np_mod: object) -> float:
+    """Uyanma cümlesinin tepe sesinin ortam gürültüsüne oranı (dB); cihazlar arası hakemlik puanı."""
+    peak = 0.0
+    for frame in frames:
+        try:
+            peak = max(peak, _pcm16_rms(frame, np_mod))
+        except Exception:
+            continue
+    return round(20.0 * math.log10(max(peak, 1e-6) / max(noise_floor, 1e-4)), 1)
 
 
 def _open_deep_link(command_text: str = "", phase: str | None = None) -> None:
@@ -1114,36 +1143,49 @@ def run_daemon() -> int:
                         continue
 
                     last_wake_at = now
-                    _log(f"Uyandırma algılandı ({phrase!r}): {command_text!r}")
+                    wake_score = _wake_score_db(captured, noise_floor, np)
+                    _log(f"Uyandırma algılandı ({phrase!r}, puan={wake_score}): {command_text!r}")
 
-                    # Tek nefeste komut geldiyse hemen ilet.
+                    # Tek nefeste komut geldiyse hemen ilet (önce hangi cihazın cevap vereceği sorulur).
                     if command_text:
-                        _play_wake_chime()
-                        if not _post_bridge_wake(
+                        reached, granted = _post_bridge_wake_ex(
                             {
                                 "source": "daemon",
                                 "phase": "command",
                                 "commandText": command_text,
+                                "score": wake_score,
                             }
-                        ):
+                        )
+                        if not reached:
+                            _play_wake_chime()
                             _open_deep_link(command_text)
+                        elif granted:
+                            _play_wake_chime()
+                        else:
+                            _log("Başka cihaz daha net duydu; Mac sessiz kaldı")
                         continue
 
-                    # Yalın "Hey Sovra": iki aşamalı dinleme (aynı açık mikrofon akışından takip komutu).
+                    # Yalın "Hey Sovra": önce hangi cihazın cevap vereceği sorulur; Mac kaybettiyse
+                    # ses çalmaz, medyayı kısmaz ve dinlemez (telefon/saat cevap veriyor).
+                    bridge_reached, wake_granted = _post_bridge_wake_ex(
+                        {
+                            "source": "daemon",
+                            "phase": "listening",
+                            "daemonCapturing": True,
+                            "score": wake_score,
+                        }
+                    )
+                    if bridge_reached and not wake_granted:
+                        _log("Başka cihaz daha net duydu; Mac dinlemeye geçmedi")
+                        continue
+
+                    # İki aşamalı dinleme (aynı açık mikrofon akışından takip komutu).
                     _, _, fresh_duck = _read_bridge_meta(bridge_meta_cache, force=True)
                     duck_state: dict[str, int | bool] | None = None
-                    bridge_reached = False
                     try:
                         if fresh_duck:
                             duck_state = _duck_macos_media()
                         _play_wake_chime()
-                        bridge_reached = _post_bridge_wake(
-                            {
-                                "source": "daemon",
-                                "phase": "listening",
-                                "daemonCapturing": True,
-                            }
-                        )
                         if not bridge_reached:
                             _open_deep_link(phase="listening")
 
