@@ -1,8 +1,8 @@
 import { execFile } from 'node:child_process';
 import { accessSync, constants } from 'node:fs';
-import { mkdir } from 'node:fs/promises';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import type { Logger } from '@orkestra/shared/logger';
 import type { HeySovraAtlasPort } from './hey-sovra-atlas';
 
@@ -62,6 +62,9 @@ export type TvControlAction =
   | 'type_text'
   | 'list_apps'
   | 'unmute'
+  | 'channel'
+  | 'channel_number'
+  | 'search'
   | TvKeyAction;
 
 export const TV_CONTROL_ACTIONS: ReadonlySet<TvControlAction> = new Set<TvControlAction>([
@@ -74,6 +77,9 @@ export const TV_CONTROL_ACTIONS: ReadonlySet<TvControlAction> = new Set<TvContro
   'type_text',
   'list_apps',
   'unmute',
+  'channel',
+  'channel_number',
+  'search',
   'power_off',
   'volume_up',
   'volume_down',
@@ -152,6 +158,8 @@ export type EcosystemActionsDeps = {
   readonly tvAdbTarget?: string;
   /** Testlerde bekleme süresini kısaltmak için enjekte edilebilir. */
   readonly sleep?: (ms: number) => Promise<void>;
+  /** Öğrenilen TV kanal adı → numara eşleşmelerinin saklandığı dosya. */
+  readonly tvChannelStorePath?: string;
   readonly dropnioUrl?: string;
   readonly merceHealthUrl?: string;
   readonly canselleraiHealthUrl?: string;
@@ -293,7 +301,19 @@ const TV_APP_CATALOG: readonly TvAppCatalogEntry[] = [
   {
     displayName: 'Canlı TV',
     canonicalKey: 'live_tv',
-    aliases: ['canli tv', 'canli yayin', 'tv kanallari', 'kanallar', 'televizyon kanallari', 'anten', 'uydu'],
+    aliases: [
+      'canli tv',
+      'canli yayin',
+      'normal tv',
+      'tv modu',
+      'televizyon modu',
+      'normal televizyon',
+      'tv kanallari',
+      'kanallar',
+      'televizyon kanallari',
+      'anten',
+      'uydu',
+    ],
     packages: ['com.tcl.tv'],
   },
   {
@@ -329,29 +349,29 @@ const TV_APP_CATALOG: readonly TvAppCatalogEntry[] = [
 ];
 
 const TV_KEYCODE_MAP: Readonly<Record<TvKeyAction, { keycode: string; labelTr: string; repeat?: number }>> = {
-  power_off: { keycode: 'KEYCODE_SLEEP', labelTr: 'Televizyonu kapattım.' },
-  volume_up: { keycode: 'KEYCODE_VOLUME_UP', labelTr: 'Televizyonun sesini açtım.', repeat: 5 },
-  volume_down: { keycode: 'KEYCODE_VOLUME_DOWN', labelTr: 'Televizyonun sesini kıstım.', repeat: 5 },
-  mute: { keycode: 'KEYCODE_VOLUME_MUTE', labelTr: 'Televizyonun sesini kapattım.' },
-  play_pause: { keycode: 'KEYCODE_MEDIA_PLAY_PAUSE', labelTr: 'Televizyonda oynat/duraklat yaptım.' },
-  play: { keycode: 'KEYCODE_MEDIA_PLAY', labelTr: 'Televizyonda oynatmayı sürdürdüm.' },
-  pause: { keycode: 'KEYCODE_MEDIA_PAUSE', labelTr: 'Televizyonda duraklattım.' },
-  stop: { keycode: 'KEYCODE_MEDIA_STOP', labelTr: 'Televizyonda oynatmayı durdurdum.' },
-  next: { keycode: 'KEYCODE_MEDIA_NEXT', labelTr: 'Televizyonda sonrakine geçtim.' },
-  previous: { keycode: 'KEYCODE_MEDIA_PREVIOUS', labelTr: 'Televizyonda öncekine döndüm.' },
-  fast_forward: { keycode: 'KEYCODE_MEDIA_FAST_FORWARD', labelTr: 'Televizyonda ileri sardım.' },
-  rewind: { keycode: 'KEYCODE_MEDIA_REWIND', labelTr: 'Televizyonda geri sardım.' },
-  home: { keycode: 'KEYCODE_HOME', labelTr: 'Televizyon ana ekranına döndüm.' },
-  back: { keycode: 'KEYCODE_BACK', labelTr: 'Televizyonda geri tuşuna bastım.' },
-  up: { keycode: 'KEYCODE_DPAD_UP', labelTr: 'Yukarı gittim.' },
-  down: { keycode: 'KEYCODE_DPAD_DOWN', labelTr: 'Aşağı gittim.' },
-  left: { keycode: 'KEYCODE_DPAD_LEFT', labelTr: 'Sola gittim.' },
-  right: { keycode: 'KEYCODE_DPAD_RIGHT', labelTr: 'Sağa gittim.' },
-  ok: { keycode: 'KEYCODE_DPAD_CENTER', labelTr: 'Seçtim.' },
-  menu: { keycode: 'KEYCODE_MENU', labelTr: 'Menüyü açtım.' },
-  channel_up: { keycode: 'KEYCODE_CHANNEL_UP', labelTr: 'Sonraki kanala geçtim.' },
-  channel_down: { keycode: 'KEYCODE_CHANNEL_DOWN', labelTr: 'Önceki kanala geçtim.' },
-  input_source: { keycode: 'KEYCODE_TV_INPUT', labelTr: 'Giriş kaynağı menüsünü açtım.' },
+  power_off: { keycode: 'KEYCODE_SLEEP', labelTr: 'Kapattım.' },
+  volume_up: { keycode: 'KEYCODE_VOLUME_UP', labelTr: 'Sesi açtım.', repeat: 5 },
+  volume_down: { keycode: 'KEYCODE_VOLUME_DOWN', labelTr: 'Kıstım.', repeat: 5 },
+  mute: { keycode: 'KEYCODE_VOLUME_MUTE', labelTr: 'Sesi kapattım.' },
+  play_pause: { keycode: 'KEYCODE_MEDIA_PLAY_PAUSE', labelTr: 'Tamam.' },
+  play: { keycode: 'KEYCODE_MEDIA_PLAY', labelTr: 'Devam.' },
+  pause: { keycode: 'KEYCODE_MEDIA_PAUSE', labelTr: 'Durdurdum.' },
+  stop: { keycode: 'KEYCODE_MEDIA_STOP', labelTr: 'Durdurdum.' },
+  next: { keycode: 'KEYCODE_MEDIA_NEXT', labelTr: 'Sonraki.' },
+  previous: { keycode: 'KEYCODE_MEDIA_PREVIOUS', labelTr: 'Önceki.' },
+  fast_forward: { keycode: 'KEYCODE_MEDIA_FAST_FORWARD', labelTr: 'İleri sardım.' },
+  rewind: { keycode: 'KEYCODE_MEDIA_REWIND', labelTr: 'Geri sardım.' },
+  home: { keycode: 'KEYCODE_HOME', labelTr: 'Ana ekran.' },
+  back: { keycode: 'KEYCODE_BACK', labelTr: 'Geri.' },
+  up: { keycode: 'KEYCODE_DPAD_UP', labelTr: 'Yukarı.' },
+  down: { keycode: 'KEYCODE_DPAD_DOWN', labelTr: 'Aşağı.' },
+  left: { keycode: 'KEYCODE_DPAD_LEFT', labelTr: 'Sol.' },
+  right: { keycode: 'KEYCODE_DPAD_RIGHT', labelTr: 'Sağ.' },
+  ok: { keycode: 'KEYCODE_DPAD_CENTER', labelTr: 'Tamam.' },
+  menu: { keycode: 'KEYCODE_MENU', labelTr: 'Menü.' },
+  channel_up: { keycode: 'KEYCODE_CHANNEL_UP', labelTr: 'Sonraki kanal.' },
+  channel_down: { keycode: 'KEYCODE_CHANNEL_DOWN', labelTr: 'Önceki kanal.' },
+  input_source: { keycode: 'KEYCODE_TV_INPUT', labelTr: 'Kaynak menüsü.' },
 };
 
 /** "Netflix'i", "YouTube uygulamasını aç" gibi söyleyişlerden yalın uygulama adını çıkarır. */
@@ -842,7 +862,7 @@ export class HeySovraEcosystemActions {
         if (!wasAwake) await this.tvKey('KEYCODE_WAKEUP');
         return {
           ok: true,
-          summary: wasAwake ? 'Televizyon zaten açık.' : 'Televizyonu açtım.',
+          summary: wasAwake ? 'Zaten açık.' : 'Açtım.',
           data: { via: 'adb', action: 'power_on' },
         };
       }
@@ -864,6 +884,22 @@ export class HeySovraEcosystemActions {
       case 'mute':
       case 'unmute':
         return this.tvSetMuted(request.action === 'mute');
+      case 'channel_number':
+        return this.tvTuneNumber(request.level ?? Number(request.query ?? NaN));
+      case 'channel':
+        return this.tvTuneNamedChannel(request.query ?? request.app ?? '', request.level);
+      case 'search':
+        return this.tvGlobalSearch(request.query ?? request.text ?? '');
+      case 'volume_up': {
+        // Ses kapalıyken "sesi aç" önce sesi geri açar.
+        await this.ensureTvAwake();
+        const dump = await this.tvAdb(['shell', 'dumpsys audio | grep -A1 "^- STREAM_MUSIC"']);
+        if (/Muted: true/.test(dump?.stdout ?? '')) {
+          await this.tvKey('KEYCODE_VOLUME_UP');
+          await this.tvKey('KEYCODE_VOLUME_DOWN');
+        }
+        break;
+      }
       default:
         break;
     }
@@ -994,7 +1030,7 @@ export class HeySovraEcosystemActions {
     }
     return {
       ok: true,
-      summary: `Televizyonda ${app.displayName} açılıyor.`,
+      summary: `${app.displayName} açıldı.`,
       data: { via: 'adb', package: app.packageName },
     };
   }
@@ -1071,9 +1107,7 @@ export class HeySovraEcosystemActions {
     return {
       ok: true,
       summary:
-        state === 'PLAYING'
-          ? `Televizyonda ${appName}'da "${query}" oynatılıyor.`
-          : `Televizyonda ${appName}'da "${query}" açtım; birkaç saniye içinde başlaması gerekiyor.`,
+        state === 'PLAYING' ? `Açtım: ${query}.` : `Açılıyor: ${query}.`,
       data: { via: 'adb', package: pkg, videoId, playing: state === 'PLAYING' },
     };
   }
@@ -1096,7 +1130,7 @@ export class HeySovraEcosystemActions {
     }
     return {
       ok: true,
-      summary: `Televizyonda Spotify'da "${query}" aramasını açtım.`,
+      summary: `Spotify'da aradım: ${query}.`,
       data: { via: 'adb', package: 'com.spotify.tv.android', query },
     };
   }
@@ -1118,7 +1152,7 @@ export class HeySovraEcosystemActions {
     }
     return {
       ok: true,
-      summary: `Televizyonun sesini ${target} yaptım.`,
+      summary: `Ses ${target}.`,
       data: { via: 'adb', from: current, to: target },
     };
   }
@@ -1138,13 +1172,7 @@ export class HeySovraEcosystemActions {
     }
     return {
       ok: true,
-      summary: mute
-        ? muted
-          ? 'Televizyonun sesi zaten kapalı.'
-          : 'Televizyonun sesini kapattım.'
-        : muted
-          ? 'Televizyonun sesini açtım.'
-          : 'Televizyonun sesi zaten açık.',
+      summary: mute ? 'Sesi kapattım.' : 'Sesi açtım.',
       data: { via: 'adb', muted: mute },
     };
   }
@@ -1172,6 +1200,118 @@ export class HeySovraEcosystemActions {
       summary: `Televizyonda şunlar var: ${[...new Set(names)].join(', ')}.`,
       data: { packages: installed },
     };
+  }
+
+  // --- Kanal, arama ve öğrenilen kanal adları ---
+
+  private tvChannelMapCache: Record<string, number> | null = null;
+
+  private get tvChannelStorePath(): string {
+    return this.deps.tvChannelStorePath ?? join(homedir(), '.sovra', 'tv-kanallar.json');
+  }
+
+  private async loadTvChannelMap(): Promise<Record<string, number>> {
+    if (this.tvChannelMapCache) return this.tvChannelMapCache;
+    try {
+      const raw = JSON.parse(await readFile(this.tvChannelStorePath, 'utf8')) as Record<string, unknown>;
+      const map: Record<string, number> = {};
+      for (const [k, v] of Object.entries(raw)) {
+        if (typeof v === 'number' && Number.isInteger(v) && v > 0 && v < 10_000) map[k] = v;
+      }
+      this.tvChannelMapCache = map;
+    } catch {
+      this.tvChannelMapCache = {};
+    }
+    return this.tvChannelMapCache;
+  }
+
+  private async saveTvChannel(name: string, number: number): Promise<void> {
+    const map = { ...(await this.loadTvChannelMap()), [name]: number };
+    this.tvChannelMapCache = map;
+    try {
+      await mkdir(dirname(this.tvChannelStorePath), { recursive: true });
+      await writeFile(this.tvChannelStorePath, JSON.stringify(map, null, 2), 'utf8');
+    } catch {
+      // Kalıcı yazılamazsa oturum boyunca bellekte kalır.
+    }
+  }
+
+  /** Hızlı yolun bilinen kanal adlarını tanıması için öğrenilmiş adlar. */
+  async listTvChannelNames(): Promise<string[]> {
+    return Object.keys(await this.loadTvChannelMap());
+  }
+
+  private async isLiveTvForeground(): Promise<boolean> {
+    const res = await this.tvAdb(['shell', 'dumpsys activity activities | grep topResumedActivity']);
+    return Boolean(res?.ok && /com\.tcl\.tv\//.test(res.stdout));
+  }
+
+  /** Canlı TV'yi öne getirip kanal numarasını kumanda rakamlarıyla girer. */
+  private async tvTuneNumber(rawNumber: number): Promise<EcosystemActionResult> {
+    const number = Math.round(rawNumber);
+    if (!Number.isFinite(number) || number <= 0 || number > 9_999) {
+      return { ok: false, summary: 'Kaçıncı kanal?' };
+    }
+    await this.ensureTvAwake();
+    if (!(await this.isLiveTvForeground())) {
+      const opened = await this.tvOpenApp('canlı tv');
+      if (!opened.ok) return opened;
+      await this.tvSleep(2_500);
+    }
+    const digits = String(number)
+      .split('')
+      .map((d) => `KEYCODE_${d}`);
+    const res = await this.tvAdb(['shell', 'input', 'keyevent', ...digits]);
+    return res?.ok
+      ? { ok: true, summary: `Kanal ${number}.`, data: { via: 'adb', channel: number } }
+      : { ok: false, summary: 'Kanal değiştirilemedi.' };
+  }
+
+  /**
+   * Kanalı adıyla açar ("ATV"). TCL kanal listesi dışarıya kapalı olduğundan numara bir kez
+   * öğrenilir ("ATV 5") ve saklanır; sonra yalnız adı söylemek yeter.
+   */
+  private async tvTuneNamedChannel(rawName: string, learnNumber?: number): Promise<EcosystemActionResult> {
+    const name = foldAscii(rawName)
+      .replace(/\b(kanali|kanalini|kanal|kanalina|kanalinda|hd|yi|i|u|yu|ni|nu|ac|acar misin)\b/g, ' ')
+      .replace(/[^a-z0-9 ]/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (!name) return { ok: false, summary: 'Hangi kanal?' };
+    if (learnNumber !== undefined && Number.isFinite(learnNumber) && learnNumber > 0) {
+      await this.saveTvChannel(name, Math.round(learnNumber));
+      const tuned = await this.tvTuneNumber(learnNumber);
+      return tuned.ok ? { ...tuned, summary: `${rawName.trim().toUpperCase()} kaydedildi, açtım.` } : tuned;
+    }
+    const map = await this.loadTvChannelMap();
+    const number = map[name] ?? Object.entries(map).find(([k]) => k.replace(/\s+/g, '') === name.replace(/\s+/g, ''))?.[1];
+    if (number) {
+      const tuned = await this.tvTuneNumber(number);
+      return tuned.ok ? { ...tuned, summary: `${rawName.trim().toUpperCase()} açtım.` } : tuned;
+    }
+    return {
+      ok: false,
+      summary: `${rawName.trim().toUpperCase()} kaçıncı kanalda? Mesela "${rawName.trim()} 5" de, öğreneyim.`,
+      data: { needsChannelNumber: name },
+    };
+  }
+
+  /** Google TV'nin genel aramasını (tüm uygulamalarda) sorguyla açar. */
+  private async tvGlobalSearch(rawQuery: string): Promise<EcosystemActionResult> {
+    const query = foldAscii(rawQuery)
+      .replace(/[^a-z0-9 ]/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 80);
+    if (!query) return { ok: false, summary: 'Ne arayayım?' };
+    await this.ensureTvAwake();
+    const res = await this.tvAdb([
+      'shell',
+      `am start -a android.search.action.GLOBAL_SEARCH --es query '${query}'`,
+    ]);
+    return res?.ok && !/Error:/i.test(res.stdout)
+      ? { ok: true, summary: `Aradım: ${rawQuery.trim()}.`, data: { via: 'adb', query } }
+      : { ok: false, summary: 'Arama açılamadı.' };
   }
 
   /** Eski köprü yolunun ve sağlık denetiminin kullandığı basit ADB çağrısı. */

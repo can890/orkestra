@@ -111,11 +111,11 @@ describe('fast-path-router (zero-LLM instant Turkish matcher)', () => {
     });
     expect(matchFastPath({ userText: 'TV sesini kıs', channel: 'desktop' })).toEqual({
       kind: 'action_call',
-      actionCall: { action: 'tv_control', args: { action: 'volume_down' } },
+      actionCall: { action: 'tv_control', args: { action: 'volume_down', repeat: 3 } },
     });
     expect(matchFastPath({ userText: "TV'yi duraklat", channel: 'desktop' })).toEqual({
       kind: 'action_call',
-      actionCall: { action: 'tv_control', args: { action: 'play_pause' } },
+      actionCall: { action: 'tv_control', args: { action: 'pause' } },
     });
   });
 

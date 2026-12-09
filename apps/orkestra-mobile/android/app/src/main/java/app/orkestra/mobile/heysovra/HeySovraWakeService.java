@@ -196,6 +196,8 @@ public final class HeySovraWakeService extends Service {
     private final AtomicInteger localClaimGen = new AtomicInteger(0);
     /** Yerel sesli tur kuşağı: söz kesmede artar, eski turun geç gelen cevabı yok sayılır. */
     private final AtomicInteger localTurnGen = new AtomicInteger(0);
+    /** Son cevap TV kumanda turuysa sonraki komut için daha uzun beklenir. */
+    private volatile boolean lastReplyRemoteMode = false;
     /** Cevap bekleme / seslendirme ayrı iş parçacığında; ses döngüsü bu sırada "Hey Sovra"yı dinler. */
     private final ExecutorService voiceTurnExecutor = Executors.newCachedThreadPool(r -> {
         Thread t = new Thread(r, "heysovra-voice-turn");
@@ -2158,7 +2160,9 @@ public final class HeySovraWakeService extends Service {
                             noiseFloor,
                             local,
                             sessionDismissSeq,
-                            turn == 0 ? CMD_START_WAIT_BLOCKS : FOLLOWUP_START_WAIT_BLOCKS);
+                            turn == 0
+                                    ? CMD_START_WAIT_BLOCKS
+                                    : (lastReplyRemoteMode ? 90 : FOLLOWUP_START_WAIT_BLOCKS));
                 }
                 if (text == null || isLocalSessionAborted(sessionDismissSeq)) {
                     if (localClaimState == LOCAL_CLAIM_DENIED) dismissLocalOverlayQuietly();
@@ -3356,7 +3360,13 @@ public final class HeySovraWakeService extends Service {
         prefs.setLastConversation(response.hostId, response.conversationId);
 
         boolean willSpeakNatively = shouldSpeakNow()
+                && !response.remoteMode
                 && (!response.audioBase64.isEmpty() || !response.reply.isEmpty());
+        lastReplyRemoteMode = response.remoteMode;
+        if (response.remoteMode && speaker != null) {
+            // TV kumanda turu: sesli okuma yok, kısa titreşimle onay.
+            speaker.vibrateTick();
+        }
 
         HeySovraPhoneActions.ActionResult clientActionResult = null;
         if (response.clientAction != null && claimClientActionExecution(response.replyMessageId)) {
@@ -3419,7 +3429,11 @@ public final class HeySovraWakeService extends Service {
             overlayController.setPhase(HeySovraOverlayState.Phase.SPEAKING, "");
         }
 
-        if (willSpeakNatively || (shouldSpeakNow() && !effectiveReplyText.isEmpty() && response.reply.isEmpty())) {
+        if (willSpeakNatively
+                || (!response.remoteMode
+                        && shouldSpeakNow()
+                        && !effectiveReplyText.isEmpty()
+                        && response.reply.isEmpty())) {
             String turnKey = !response.replyMessageId.isEmpty() ? response.replyMessageId : activeStreamingTurnKey;
             if (speaker != null && !turnKey.isEmpty() && speaker.hasActiveStreamFor(turnKey)) {
                 ensureWakeLockHeld();

@@ -587,6 +587,14 @@ export class HeySovraCommandHub {
     return this.ecosystem;
   }
 
+  /** En son TV kumanda eylemi zamanı (TV modu: sonraki kısa komutlar TV'ye gider). */
+  lastTvActionAt = 0;
+
+  /** Öğrenilmiş TV kanal adları (hızlı yol "ATV'yi aç" gibi komutları tanısın diye). */
+  async listTvChannelNames(): Promise<string[]> {
+    return this.ecosystem.listTvChannelNames().catch(() => []);
+  }
+
   get safetyGate(): SafetyConfirmationGate<CommandHubConfirmationPayload> {
     return this.deps.safetyGate;
   }
@@ -736,6 +744,7 @@ export class HeySovraCommandHub {
         const target = normalizeComputerTarget(readStringArg(call.args, 'target', 'device', 'host'));
         const fullscreen = readBooleanArg(call.args, 'fullscreen', 'fullScreen') === true;
         if (target === 'tv') {
+          this.lastTvActionAt = Date.now();
           const tvRes = await this.ecosystem.tvControl({ action: 'youtube_play', query });
           return { ok: tvRes.ok, summary: tvRes.summary, ...(tvRes.data ? { data: tvRes.data } : {}), stopLoop: true };
         }
@@ -884,6 +893,7 @@ export class HeySovraCommandHub {
         return { ok: res.ok, summary: res.summary, ...(res.data ? { data: res.data } : {}) };
       }
       case 'tv_control': {
+        this.lastTvActionAt = Date.now();
         const rawAction = readStringArg(call.args, 'tvAction', 'action', 'command', 'mode') || 'health';
         const action: TvControlAction = TV_CONTROL_ACTIONS.has(rawAction as TvControlAction)
           ? (rawAction as TvControlAction)
@@ -1263,6 +1273,12 @@ export class HeySovraCommandHub {
       return { ok: false, summary: 'Bilgisayarda ne yapmamı istersin?', stopLoop: true };
     }
     const target = normalizeComputerTarget(readStringArg(args, 'target', 'device', 'host'));
+    if (target === 'tv') {
+      // TV için asla yeni sohbet/ajan açılmaz: kumanda gibi anında Google TV araması yapılır.
+      this.lastTvActionAt = Date.now();
+      const res = await this.ecosystem.tvControl({ action: 'search', query: goal });
+      return { ok: res.ok, summary: res.summary, ...(res.data ? { data: res.data } : {}), stopLoop: true };
+    }
     if (target === 'mac' && !this.deps.deviceActions.isMacHost()) {
       return {
         ok: false,
@@ -1270,7 +1286,7 @@ export class HeySovraCommandHub {
         stopLoop: true,
       };
     }
-    const label = target === 'mac' ? 'Mac' : target === 'tv' ? 'TV' : 'Huawei';
+    const label = target === 'mac' ? 'Mac' : 'Huawei';
     const dispatched = await this.deps.ports.dispatchFreeChat({
       title: `${label}: ${goal.slice(0, 56)}`,
       prompt: buildComputerTaskPrompt(target, goal),
@@ -1287,7 +1303,7 @@ export class HeySovraCommandHub {
     }
     return {
       ok: true,
-      summary: `Tamam, ${target === 'mac' ? "Mac'te" : target === 'tv' ? "TV'de" : "Huawei'de"} hallediyorum. Bitince haber veririm.`,
+      summary: `Tamam, ${target === 'mac' ? "Mac'te" : "Huawei'de"} hallediyorum. Bitince haber veririm.`,
       dispatchedTask: dispatched.task,
       stopLoop: true,
     };

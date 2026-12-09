@@ -1686,6 +1686,12 @@ public final class WatchWakeService extends Service {
         }
         prefs.setLastError("");
 
+        if (resp.remoteMode) {
+            // TV kumanda turu: okumadan kısa titreşimle onayla, hemen sonraki komutu dinle.
+            speaker.vibrateTick();
+            publishPhase(WatchSessionHub.Phase.STANDBY, resp.reply);
+            return;
+        }
         if (prefs.isSpeakRepliesEnabled() && (!resp.audioBase64.isEmpty() || !resp.reply.isEmpty())) {
             publishPhase(WatchSessionHub.Phase.SPEAKING, "Yanıtlıyor…");
             speakBlocking(resp.audioBase64, resp.audioMimeType, resp.reply);

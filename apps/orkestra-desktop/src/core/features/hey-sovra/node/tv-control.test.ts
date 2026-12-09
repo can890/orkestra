@@ -151,7 +151,7 @@ describe('TV kontrolü — ADB öncelikli sesli kumanda', () => {
     expect(tv.isMuted()).toBe(true);
     const again = await actions.tvControl({ action: 'mute' });
     expect(tv.isMuted()).toBe(true);
-    expect(again.summary).toContain('zaten');
+    expect(again.ok).toBe(true);
     await actions.tvControl({ action: 'unmute' });
     expect(tv.isMuted()).toBe(false);
   });

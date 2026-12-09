@@ -245,6 +245,7 @@ export const heySovraEventSchema = z.object({
   chunkCount: z.number().int().positive().optional(),
   isFinalChunk: z.boolean().optional(),
   autoRelisten: z.boolean().optional(),
+  remoteMode: z.boolean().optional(),
   announcement: z.boolean().optional(),
   announcementText: z.string().optional(),
   taskStatus: z.enum(['completed', 'error']).optional(),
@@ -272,6 +273,8 @@ export const heySovraSendMessageOutputSchema = z.object({
   state: heySovraStateSchema,
   sessionEnded: z.boolean().optional(),
   autoRelisten: z.boolean().optional(),
+  /** TV kumanda turu: sesli okuma yok, istemci kısa titreşimle onaylayıp hemen dinler. */
+  remoteMode: z.boolean().optional(),
   clientAction: heySovraClientActionSchema.nullable().optional(),
 });
 export type HeySovraSendMessageOutput = z.infer<typeof heySovraSendMessageOutputSchema>;

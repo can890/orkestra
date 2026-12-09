@@ -10,6 +10,10 @@ export type FastPathMatchInput = {
   readonly targetConversationId?: string;
   readonly pendingPermissionsCount?: number;
   readonly now?: () => number;
+  /** Son birkaç dakikada TV'ye komut verildiyse kısa komutlar ("durdur", "aşağı") TV'ye gider. */
+  readonly tvMode?: boolean;
+  /** Öğrenilmiş TV kanal adları ("atv", "show tv"…). */
+  readonly tvChannelNames?: readonly string[];
 };
 
 export type FastPathMatch =
@@ -432,6 +436,158 @@ export function matchTvMediaPlay(cmd: string): CommandHubActionCall | null {
   return null;
 }
 
+const TR_NUMBER_WORDS: Readonly<Record<string, number>> = {
+  bir: 1, iki: 2, uc: 3, dort: 4, bes: 5, alti: 6, yedi: 7, sekiz: 8, dokuz: 9, on: 10,
+  birinci: 1, ikinci: 2, ucuncu: 3, dorduncu: 4, besinci: 5, altinci: 6, yedinci: 7,
+  sekizinci: 8, dokuzuncu: 9, onuncu: 10,
+};
+const TV_REMOTE_FILLERS = new Set([
+  'biraz', 'lutfen', 'hemen', 'bi', 'kanka', 'su', 'simdi', 'ya', 'hadi', 'bakalim', 'bakayim',
+  'televizyonun', 'tvnin', 'nin',
+]);
+
+function parseCount(text: string): number | undefined {
+  const m = text.match(/\b(\d{1,2}|bir|iki|uc|dort|bes|alti|yedi|sekiz|dokuz|on)\s+(?:kere|kez|defa|adim|tane)\b/);
+  if (!m?.[1]) return undefined;
+  const n = /^\d+$/.test(m[1]) ? Number(m[1]) : TR_NUMBER_WORDS[m[1]];
+  return n && n > 0 && n <= 30 ? n : undefined;
+}
+
+function tvCall(action: string, extra: Record<string, unknown> = {}): CommandHubActionCall {
+  return { action: 'tv_control', args: { action, ...extra } };
+}
+
+/**
+ * Sesli TV kumandası: LLM'e gitmeden kumanda tuşlarına karşılık gelen Türkçe komutları
+ * çözer. TV açıkça anılmadıysa yalnız TV modundayken (son TV komutundan sonra) ya da kanal
+ * gibi yalnız TV'ye özgü sözcüklerde devreye girer.
+ */
+export function matchTvRemote(
+  rawCmd: string,
+  tvMode: boolean,
+  channelNames: readonly string[] = []
+): CommandHubActionCall | null {
+  const words = rawCmd.split(' ').filter(Boolean);
+  let explicitTv = false;
+  const kept: string[] = [];
+  for (let i = 0; i < words.length; i++) {
+    const w = words[i] as string;
+    if (TV_WORD_RE.test(w) || w === 'televizyonun' || w === 'tvnin') {
+      explicitTv = true;
+      if (APOSTROPHE_SUFFIX_WORDS.has(words[i + 1] ?? '')) i++;
+      continue;
+    }
+    kept.push(w);
+  }
+  // "Tamam" tek başına "seç" tuşudur; cümle başındaysa ("tamam durdur") dolgu sözcüğüdür.
+  const cmd = kept
+    .filter((w) => !TV_REMOTE_FILLERS.has(w))
+    .join(' ')
+    .replace(/^tamam\s+(?=\S)/, '')
+    .trim();
+  const tv = explicitTv || tvMode;
+  if (!cmd) return null;
+
+  // Kanal: yalnız TV'ye özgü, TV modu olmasa da geçerli.
+  const numberedChannel =
+    cmd.match(/^(\d{1,4})\s*(?:nci|inci|uncu|uncu|\.)?\s*kanal(?:i|a|in|ini|ina)?(?:\s+(?:ac|gec|gecir|koy|getir))?$/) ??
+    cmd.match(/^kanal(?:i|a)?\s+(\d{1,4})(?:\s+(?:ac|yap|gec|getir))?$/);
+  if (numberedChannel?.[1]) return tvCall('channel_number', { level: Number(numberedChannel[1]) });
+  const wordChannel = cmd.match(/^([a-z]+)\s+kanal(?:i|a|ini|ina)?(?:\s+(?:ac|gec|koy|getir))?$/);
+  if (wordChannel?.[1] && TR_NUMBER_WORDS[wordChannel[1]]) {
+    return tvCall('channel_number', { level: TR_NUMBER_WORDS[wordChannel[1]] });
+  }
+  if (/^(?:kanal(?:i)?\s+(?:degistir|yukari|ileri|sonraki|atla|gec)|sonraki\s+kanal(?:a)?(?:\s+gec)?|kanal\s+ileri)$/.test(cmd)) {
+    return tvCall('channel_up');
+  }
+  if (/^(?:kanal(?:i)?\s+(?:asagi|geri|onceki)|onceki\s+kanal(?:a)?(?:\s+(?:gec|don))?)$/.test(cmd)) {
+    return tvCall('channel_down');
+  }
+  // "ATV 5" / "ATV kanalı 5" / "ATV 5. kanalda" → kanalı öğren ve aç.
+  const learn = cmd.match(/^([a-z][a-z0-9 ]{1,18}?)\s+(?:kanali\s+)?(\d{1,4})\s*(?:\.|nci|inci|uncu)?(?:\s+kanal(?:da|dir|dadir)?)?$/);
+  if (learn?.[1] && learn[2] && (explicitTv || tvMode || /kanal/.test(cmd)) && !/^ses/.test(learn[1])) {
+    return tvCall('channel', { query: learn[1].trim(), level: Number(learn[2]) });
+  }
+  // Öğrenilmiş kanal adı ("ATV'yi aç", "canlı TV'ye geç ATV'yi aç").
+  for (const name of [...channelNames].sort((a, b) => b.length - a.length)) {
+    const re = new RegExp(`(?:^|\\s)${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?:\\s+(?:yi|i|u|yu|ye|ya|kanali|kanalini|kanalina))?(?:\\s|$)`);
+    // Kanal adı "TV" içerebilir ("show tv"): adı ham cümlede ara.
+    if (re.test(rawCmd) && /(?:ac|gec|koy|getir|izle|kanal)/.test(rawCmd) && rawCmd.split(' ').length <= 9) {
+      return tvCall('channel', { query: name });
+    }
+  }
+  const namedUnknown = cmd.match(/^(?:(?:canli|normal)\s+(?:tv|yayin)\w*\s+(?:gec\w*|ac)\s+)?([a-z][a-z0-9]{1,10}(?:\s+[a-z0-9]{1,8})?)\s+kanal(?:i|ini|ina)\s+(?:ac|gec|koy|getir)$/);
+  if (namedUnknown?.[1]) return tvCall('channel', { query: namedUnknown[1] });
+
+  if (!tv) return null;
+
+  // Canlı / normal TV yayını.
+  const rawNoFill = words.filter((w) => !TV_REMOTE_FILLERS.has(w)).join(' ');
+  if (
+    /^(?:(?:normal|canli)\s+(?:tv|yayin|televizyon)\w*(?:\s+(?:ye|ya|e|a))?|tv\s+modu\w*|kanallar\w*)(?:\s+(?:gec|ac|don|gel)\w*)?$/.test(
+      rawNoFill
+    )
+  ) {
+    return tvCall('open_app', { app: 'canlı tv' });
+  }
+  // Ses.
+  const volSet = cmd.match(/^ses(?:i|ini)?\s+(\d{1,3})\s*(?:e|a|ye|ya)?(?:\s+(?:yap|ayarla|olsun|getir|cek|indir|cikar))?$/);
+  if (volSet?.[1]) return tvCall('volume_set', { level: Number(volSet[1]) });
+  if (/(?:^|\s)(?:sustur|sessize\s+al|ses(?:i|ini)?\s+(?:kapat|kes))$/.test(cmd)) return tvCall('mute');
+  const volumeSteps = /\bcok\b/.test(rawCmd) ? 10 : /\bdaha\b/.test(rawCmd) ? 5 : 3;
+  if (/^(?:ses(?:i|ini)?\s+(?:(?:geri|daha|cok|bir|az)\s+)*(?:ac|yukselt|arttir|artir|yukari)|sessizden\s+cikar)$/.test(cmd)) {
+    return tvCall('volume_up', { repeat: volumeSteps });
+  }
+  if (/^ses(?:i|ini)?\s+(?:(?:daha|cok|bir|az)\s+)*(?:kis|azalt|dusur|asagi|indir)$/.test(cmd)) {
+    return tvCall('volume_down', { repeat: volumeSteps });
+  }
+  // Oynatma.
+  if (/^(?:durdur|duraklat|dur|beklet|stop|pause)(?:\s+(?:videoyu|filmi|diziyi|muzigi|sarkiyi|yayini|onu))?$/.test(cmd)) {
+    return tvCall('pause');
+  }
+  if (/^(?:devam(?:\s+et(?:tir)?)?|oynat|baslat|play|kaldigi\s+yerden\s+devam\s+et)$/.test(cmd)) return tvCall('play');
+  if (/^ileri\s+sar$/.test(cmd)) return tvCall('fast_forward');
+  if (/^geri\s+sar$/.test(cmd)) return tvCall('rewind');
+  if (/^(?:sonraki|siradaki|sonrakine\s+gec|sonraki\s+(?:sarki|bolum|video|parca)(?:ya|ye)?(?:\s+gec)?)$/.test(cmd)) {
+    return tvCall('next');
+  }
+  if (/^(?:onceki|oncekine\s+(?:don|gec)|onceki\s+(?:sarki|bolum|video|parca)(?:ya|ye)?(?:\s+(?:don|gec))?)$/.test(cmd)) {
+    return tvCall('previous');
+  }
+  // Yön tuşları (ör. "iki kere aşağı", "aşağı aşağı").
+  const dirWords = cmd.replace(/\b(?:\d{1,2}|bir|iki|uc|dort|bes|alti|yedi|sekiz|dokuz|on)\s+(?:kere|kez|defa|adim|tane)\b/, '').trim();
+  const dirMatch = dirWords.match(/^((?:(?:yukari|asagi|saga|sag|sola|sol)\s*)+)(?:\s+(?:git|gel|in|cik|kay|bas))?$/);
+  if (dirMatch?.[1]) {
+    const tokens = dirMatch[1].trim().split(/\s+/);
+    const first = tokens[0] as string;
+    if (tokens.every((t) => t === first)) {
+      const action = first.startsWith('yuk') ? 'up' : first.startsWith('asa') ? 'down' : first.startsWith('sag') ? 'right' : 'left';
+      const repeat = parseCount(cmd) ?? tokens.length;
+      return tvCall(action, repeat > 1 ? { repeat } : {});
+    }
+  }
+  if (/^(?:tamam|sec|onayla|gir|ok|enter|bunu\s+ac|onu\s+ac|ac\s+onu|bas)$/.test(cmd)) return tvCall('ok');
+  if (/^(?:geri(?:\s+(?:don|git|gel|bas))?|cik|bir\s+onceki\s+ekran)$/.test(cmd)) return tvCall('back');
+  if (/^(?:ana\s*(?:ekran|sayfa)\w*(?:\s+(?:don|git|gec))?|home)$/.test(cmd)) return tvCall('home');
+  if (/^menu(?:yu|\s+ac)?(?:\s+ac)?$/.test(cmd)) return tvCall('menu');
+  if (/^(?:kaynak|giris\s+kaynagi|kaynak\s+degistir|hdmi)$/.test(cmd)) return tvCall('input_source');
+  if (/^(?:uyu|uyku\s+moduna\s+gec|kapan)$/.test(cmd)) return tvCall('power_off');
+  if (/^(?:ac|uyan)$/.test(cmd) && explicitTv) return tvCall('power_on');
+  // Arama.
+  const search = cmd.match(/^(?:ara|bul)\s+(.{2,60})$/) ?? cmd.match(/^(.{2,60}?)\s+(?:ara|arat|bul)$/);
+  if (search?.[1]) return tvCall('search', { query: search[1] });
+  // YouTube / Spotify / şarkı ("YouTube'dan X aç") uygulama açmadan önce denenir.
+  const media = matchTvMediaPlay(`tv de ${cmd}`);
+  if (media) return media;
+  // Uygulama (TV modunda TV'deki uygulama).
+  const appOpen = cmd.match(/^(.+?)\s+(?:ac|baslat|calistir|gir|aç)$/);
+  if (appOpen?.[1]) {
+    const mapping = resolveTvAppTarget(appOpen[1]);
+    if (mapping && appOpen[1].split(' ').length <= 4) return tvCall('open_app', { app: mapping.displayName });
+  }
+  return null;
+}
+
 export function matchFastPath(input: FastPathMatchInput): FastPathMatch | null {
   const raw = input.userText.trim();
   if (!raw) return null;
@@ -475,6 +631,12 @@ export function matchFastPath(input: FastPathMatchInput): FastPathMatch | null {
 
   const cmd = stripVocativePrefix(foldedFull);
   if (!cmd) return null;
+
+  // Sesli TV kumandası (TV modu / kanal / açık TV ifadeleri) LLM'siz anında çalışır.
+  const tvRemoteCall = matchTvRemote(cmd, input.tvMode === true, input.tvChannelNames ?? []);
+  if (tvRemoteCall) {
+    return { kind: 'action_call', actionCall: tvRemoteCall };
+  }
 
   // TV'de YouTube / Spotify / şarkı isteği LLM'siz anında çalışır.
   const tvMediaCall = matchTvMediaPlay(cmd);

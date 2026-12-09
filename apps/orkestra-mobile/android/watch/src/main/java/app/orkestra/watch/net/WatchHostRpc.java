@@ -115,6 +115,8 @@ public final class WatchHostRpc {
         public final String audioMimeType;
         public final String conversationId;
         public final boolean sessionEnded;
+        /** TV kumanda turu: cevap sesli okunmaz, kısa titreşimle onaylanır. */
+        public boolean remoteMode = false;
         public final String dispatchedProjectName;
         public final String dispatchedTaskTitle;
         public final String actionKind; // "dispatched" | "steered" | "created_project" | ""
@@ -323,6 +325,8 @@ public final class WatchHostRpc {
                         : VoiceResponse.failure(outcome.error);
             }
             VoiceResponse parsed = parseSendMessageResponse(outcome.result, outcome.hostId, clean);
+            JSONObject remotePayload = unwrapResultData(outcome.result);
+            parsed.remoteMode = remotePayload != null && remotePayload.optBoolean("remoteMode", false);
             persistTrackedTasksIfPresent(parsed.trackedTasks);
             return parsed;
         } catch (Exception error) {

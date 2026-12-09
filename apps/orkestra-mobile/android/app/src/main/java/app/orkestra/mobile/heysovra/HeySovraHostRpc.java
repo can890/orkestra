@@ -320,6 +320,8 @@ public final class HeySovraHostRpc {
         public final String conversationId;
         public final boolean sessionEnded;
         public final boolean autoRelisten;
+        /** TV kumanda turu: cevap sesli okunmaz, kısa titreşimle onaylanıp hemen dinlenir. */
+        public boolean remoteMode = false;
         public final String dispatchedProjectName;
         public final String dispatchedTaskTitle;
         public final HeySovraPhoneActions.ClientAction clientAction;
@@ -757,6 +759,10 @@ public final class HeySovraHostRpc {
             }
             JSONObject result = session.call(SEND_MESSAGE_PATH, input, COMMAND_RPC_TIMEOUT_MS);
             VoiceClipResponse parsed = parseSendMessageResponse(result, session.host.hostId, cleanText);
+            JSONObject remotePayload = result != null && result.optJSONObject("data") != null
+                    ? result.optJSONObject("data")
+                    : result;
+            parsed.remoteMode = remotePayload != null && remotePayload.optBoolean("remoteMode", false);
             logI("sendMessage done host=" + session.host.hostName
                     + " elapsedMs=" + (System.currentTimeMillis() - startedAt)
                     + " ok=" + parsed.ok

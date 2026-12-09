@@ -116,6 +116,8 @@ export const BUSY_WATCHDOG_ATLAS_MS = 55_000;
  * sıradaki komutları bekletmez.
  */
 export const VOICE_TURN_WATCHDOG_MS = 26_000;
+/** Son TV komutundan sonra kısa komutların ("durdur", "aşağı") TV'ye gittiği süre. */
+export const TV_REMOTE_MODE_MS = 4 * 60_000;
 const DEFAULT_WAKE_LEASE_MS = 12_000;
 const PRUNE_SWEEP_INTERVAL_MS = 15 * 60_000;
 const PARTIAL_TRANSCRIBE_TIMEOUT_MS = 3_000;
@@ -3990,6 +3992,8 @@ export class HeySovraService {
         | { text: string; promise: Promise<SynthesizedAudioPayload | null> }
         | undefined;
 
+      let tvRemoteTurn = false;
+      let tvRemoteQuiet = false;
       const closeMatch = detectHeySovraCloseCommand(text);
       let decision: Awaited<ReturnType<HeySovraServiceDeps['router']['route']>>;
       let projects: readonly HeySovraProjectRecord[] = [];
@@ -4000,6 +4004,7 @@ export class HeySovraService {
           reply: closeMatch.reply,
         };
       } else {
+        const tvChannelNames = await this.commandHub.listTvChannelNames().catch(() => []);
         const fastMatch = matchFastPath({
           userText: text,
           channel,
@@ -4007,6 +4012,8 @@ export class HeySovraService {
           targetConversationId: input.targetConversationId,
           pendingPermissionsCount: this.pendingPermissions.size,
           now: () => this.now(),
+          tvMode: Date.now() - this.commandHub.lastTvActionAt < TV_REMOTE_MODE_MS,
+          tvChannelNames,
         });
 
         if (fastMatch?.kind === 'instant_reply') {
@@ -4042,6 +4049,15 @@ export class HeySovraService {
             return this.buildWatchdogTimeoutResult(channel, source);
           }
           const execRes = execRace.value;
+          const call = fastMatch.actionCall;
+          const isTvCall =
+            call.action === 'tv_control' ||
+            (call.action === 'youtube_play' && /tv|televizyon/i.test(String(call.args['target'] ?? '')));
+          if (isTvCall) {
+            // Kumanda modu: başarılıysa sesli okuma yok, hemen yeni komut dinlenir.
+            tvRemoteTurn = true;
+            tvRemoteQuiet = execRes.ok;
+          }
           decision = {
             intent: execRes.dispatchedTask ? 'dispatch_project_task' : 'chat',
             reply: execRes.summary,
@@ -4454,7 +4470,7 @@ export class HeySovraService {
       let audioBase64: string | undefined;
       let audioMimeType: string | undefined;
 
-      if (wantAudio && replyText.trim() && needsInlineAudio) {
+      if (wantAudio && !tvRemoteQuiet && replyText.trim() && needsInlineAudio) {
         this.setListeningState(channel, 'speaking');
         this.emitState(channel);
         const ttsRace = await raceWithWatchdog(this.synthesizeReplyAudio(replyText));
@@ -4505,10 +4521,11 @@ export class HeySovraService {
       const turnId = persistedAssistantMessage.id;
       const pendingConfirmation = this.safetyGate.getPending(channel);
       const autoRelisten = Boolean(
-        this.settings.autoRelistenOnClarify !== false &&
-          isVoiceOrigin &&
+        isVoiceOrigin &&
           !sessionEnded &&
-          (finalIntent === 'clarify' || Boolean(pendingConfirmation))
+          ((this.settings.autoRelistenOnClarify !== false &&
+            (finalIntent === 'clarify' || Boolean(pendingConfirmation))) ||
+            tvRemoteTurn)
       );
       this.eventHost.emit(undefined, {
         type: dispatchedTask ? 'task-dispatched' : 'reply',
@@ -4520,12 +4537,13 @@ export class HeySovraService {
         ...(dispatchedTask ? { dispatchedTask } : {}),
         ...(sessionEnded ? { sessionEnded: true } : {}),
         ...(autoRelisten ? { autoRelisten: true } : {}),
+        ...(tvRemoteQuiet ? { remoteMode: true } : {}),
         ...(clientAction ? { clientAction } : {}),
         ...(this.desktopOverlayActive(channel) ? { overlayActive: true } : {}),
       });
 
       // Etkileşimli masaüstü/mobil çağrılarda metni anında teslim et; TTS arka planda `audio` olayıyla (cümle cümle) gelir.
-      if (wantAudio && replyText.trim() && !needsInlineAudio) {
+      if (wantAudio && !tvRemoteQuiet && replyText.trim() && !needsInlineAudio) {
         const messageId = persistedAssistantMessage.id;
         void this.synthesizeAndEmitBackgroundAudio(channel, messageId, replyText, {
           turnId,
@@ -4540,6 +4558,7 @@ export class HeySovraService {
         state,
         ...(sessionEnded ? { sessionEnded: true } : {}),
         ...(autoRelisten ? { autoRelisten: true } : {}),
+        ...(tvRemoteQuiet ? { remoteMode: true } : {}),
         ...(clientAction ? { clientAction } : {}),
       };
     } catch (error) {
