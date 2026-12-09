@@ -1209,3 +1209,151 @@ describe('Speed F1: streaming reply JSON extraction, direct-reply action skip, a
     expect(atlasPrompt).not.toContain('A'.repeat(1_300));
   });
 });
+
+describe('WarmHydrogenRunner latency guards', () => {
+  type Req = { id?: number; method?: string; params?: Record<string, unknown> };
+
+  function spawnWithResponder(
+    onPrompt: (req: Req, child: FakeChildProcess, promptIndex: number) => void
+  ) {
+    const children: FakeChildProcess[] = [];
+    const requests: Req[] = [];
+    let sessionCounter = 0;
+    let promptCounter = 0;
+    const spawnProcess = vi.fn(() => {
+      const child = new FakeChildProcess();
+      children.push(child);
+      child.stdin.on('data', (chunk: Buffer | string) => {
+        for (const line of chunk.toString().split('\n').filter(Boolean)) {
+          const msg = JSON.parse(line) as Req;
+          requests.push(msg);
+          if (msg.method === 'initialize') {
+            child.emitJson({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1 } });
+          } else if (msg.method === 'session/new') {
+            sessionCounter += 1;
+            child.emitJson({ jsonrpc: '2.0', id: msg.id, result: { sessionId: `s${sessionCounter}` } });
+          } else if (msg.method === 'session/set_config_option') {
+            child.emitJson({ jsonrpc: '2.0', id: msg.id, result: {} });
+          } else if (msg.method === 'session/prompt') {
+            promptCounter += 1;
+            onPrompt(msg, child, promptCounter);
+          }
+        }
+      });
+      return child as unknown as ChildProcessWithoutNullStreams;
+    });
+    return { children, requests, spawnProcess };
+  }
+
+  const say = (child: FakeChildProcess, req: Req, text: string) => {
+    child.emitJson({
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: {
+        sessionId: req.params?.sessionId,
+        update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } },
+      },
+    });
+    child.emitJson({ jsonrpc: '2.0', id: req.id, result: { stopReason: 'end_turn' } });
+  };
+
+  it('runs every question in a fresh ACP session of the same warm process', async () => {
+    const { requests, spawnProcess } = spawnWithResponder((req, child, n) => say(child, req, `cevap-${n}`));
+    const runner = new WarmHydrogenRunner({
+      resolveBinary: () => '/usr/local/bin/agy',
+      spawnProcess,
+      hedgeDelayMs: 0,
+    });
+    await expect(runner.ask('bir')).resolves.toBe('cevap-1');
+    await expect(runner.ask('iki')).resolves.toBe('cevap-2');
+    await expect(runner.ask('üç')).resolves.toBe('cevap-3');
+    expect(spawnProcess).toHaveBeenCalledTimes(1);
+    const promptSessions = requests
+      .filter((r) => r.method === 'session/prompt')
+      .map((r) => r.params?.sessionId);
+    expect(new Set(promptSessions).size).toBe(3);
+    runner.dispose();
+  });
+
+  it('fires a hedged second attempt when the first stays silent and cancels the loser without killing the process', async () => {
+    const { children, requests, spawnProcess } = spawnWithResponder((req, child, n) => {
+      // 1. deneme hiç konuşmaz (Gemini kuyruğunda takıldı); 2. deneme hemen cevaplar.
+      if (n === 2) say(child, req, '{"intent":"chat","reply":"Hızlı cevap"}');
+    });
+    const runner = new WarmHydrogenRunner({
+      resolveBinary: () => '/usr/local/bin/agy',
+      spawnProcess,
+      hedgeDelayMs: 20,
+    });
+    const chunks: string[] = [];
+    const started = Date.now();
+    const reply = await runner.ask('naber', {
+      scope: 'mobile',
+      onChunk: (chunk) => chunks.push(chunk),
+    });
+    expect(reply).toBe('{"intent":"chat","reply":"Hızlı cevap"}');
+    expect(Date.now() - started).toBeLessThan(1_000);
+    expect(chunks).toEqual(['{"intent":"chat","reply":"Hızlı cevap"}']);
+    const prompts = requests.filter((r) => r.method === 'session/prompt');
+    expect(prompts).toHaveLength(2);
+    const cancels = requests.filter((r) => r.method === 'session/cancel');
+    expect(cancels.map((r) => r.params?.sessionId)).toEqual([prompts[0]!.params?.sessionId]);
+    expect(children[0]!.killed).toBe(false);
+    expect(spawnProcess).toHaveBeenCalledTimes(1);
+    runner.dispose();
+  });
+
+  it('does not hedge background scopes like summary', async () => {
+    const { requests, spawnProcess } = spawnWithResponder((req, child) => {
+      setTimeout(() => say(child, req, 'özet'), 60);
+    });
+    const runner = new WarmHydrogenRunner({
+      resolveBinary: () => '/usr/local/bin/agy',
+      spawnProcess,
+      hedgeDelayMs: 10,
+    });
+    await expect(runner.ask('özetle', { scope: 'summary' })).resolves.toBe('özet');
+    expect(requests.filter((r) => r.method === 'session/prompt')).toHaveLength(1);
+    runner.dispose();
+  });
+
+  it('cancels only the session on user abort so the next command stays warm', async () => {
+    const { children, requests, spawnProcess } = spawnWithResponder((req, child, n) => {
+      if (n >= 2) say(child, req, 'yeni cevap');
+    });
+    const runner = new WarmHydrogenRunner({
+      resolveBinary: () => '/usr/local/bin/agy',
+      spawnProcess,
+      hedgeDelayMs: 0,
+    });
+    const controller = new AbortController();
+    const first = runner.ask('uzun soru', { signal: controller.signal });
+    await new Promise((r) => setTimeout(r, 15));
+    controller.abort();
+    await expect(first).rejects.toThrow('iptal');
+    expect(children[0]!.killed).toBe(false);
+    expect(requests.some((r) => r.method === 'session/cancel')).toBe(true);
+
+    await expect(runner.ask('yeni soru')).resolves.toBe('yeni cevap');
+    expect(spawnProcess).toHaveBeenCalledTimes(1);
+    runner.dispose();
+  });
+
+  it('re-warms right after resetSession so the next wake does not cold start', async () => {
+    const { children, spawnProcess } = spawnWithResponder((req, child) => say(child, req, 'ok'));
+    const runner = new WarmHydrogenRunner({
+      resolveBinary: () => '/usr/local/bin/agy',
+      spawnProcess,
+      hedgeDelayMs: 0,
+    });
+    await runner.ask('selam', { scope: 'mobile' });
+    runner.resetSession('mobile');
+    expect(children[0]!.killed).toBe(true);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(spawnProcess).toHaveBeenCalledTimes(2);
+    await expect(runner.ask('tekrar', { scope: 'mobile' })).resolves.toBe('ok');
+    expect(spawnProcess).toHaveBeenCalledTimes(2);
+    runner.dispose();
+  });
+});
+

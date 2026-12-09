@@ -4080,7 +4080,7 @@ export class HeySovraService {
 
         if (fastMatch?.kind === 'instant_reply') {
           decision = {
-            intent: 'chat',
+            intent: fastMatch.intent,
             reply: fastMatch.reply,
           };
         } else if (fastMatch?.kind === 'permission_decision') {

@@ -210,4 +210,53 @@ describe('fast-path-router (zero-LLM instant Turkish matcher)', () => {
       })
     ).toBeNull();
   });
+  it('answers everyday small talk with vocatives instantly without the LLM', () => {
+    const reply = (userText: string) => matchFastPath({ userText, channel: 'mobile' });
+    for (const text of [
+      "N'aber kanka?",
+      'Nasılsın kardeş?',
+      'Ne yapıyorsun kanka?',
+      'selam sovra nasılsın',
+      'Hey Sovra, naber?',
+    ]) {
+      expect(reply(text)).toMatchObject({ kind: 'instant_reply', intent: 'chat' });
+    }
+    expect(reply('Adamsın lan kanka.')).toEqual({
+      kind: 'instant_reply',
+      intent: 'chat',
+      reply: 'Eyvallah kanka, her zaman.',
+    });
+    expect(reply('Selamünaleyküm')).toMatchObject({ reply: 'Aleykümselam kanka! Ne yapalım?' });
+  });
+
+  it('treats a bare vocative or presence check as "I am listening" and asks to relisten', () => {
+    for (const text of ['Kardeş,', 'Sonra', 'hey sonra.', 'Sovra?', 'Orada mısın kanka?']) {
+      expect(matchFastPath({ userText: text, channel: 'mobile' })).toMatchObject({
+        kind: 'instant_reply',
+        intent: 'clarify',
+      });
+    }
+  });
+
+  it('does not swallow real requests that merely start with small talk words', () => {
+    for (const text of [
+      'selam televizyonu aç',
+      'kanka bana biraz benimle alakalı bilgiler versene',
+      'nasılsın diye sor annemi ara',
+      'teşekkürler şimdi cansellerai projesine bak',
+    ]) {
+      const match = matchFastPath({ userText: text, channel: 'mobile' });
+      expect(match?.kind === 'instant_reply' && match.reply.includes('kanka')).toBe(false);
+    }
+  });
+  it('maps casual TV volume phrasings straight to the remote', () => {
+    expect(matchFastPath({ userText: 'Televizyon sesini biraz kıssana.', channel: 'mobile' })).toEqual({
+      kind: 'action_call',
+      actionCall: { action: 'tv_control', args: { action: 'volume_down' } },
+    });
+    expect(matchFastPath({ userText: "TV'nin sesini biraz açsana", channel: 'mobile' })).toEqual({
+      kind: 'action_call',
+      actionCall: { action: 'tv_control', args: { action: 'volume_up' } },
+    });
+  });
 });

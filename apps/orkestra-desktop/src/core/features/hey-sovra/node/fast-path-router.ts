@@ -22,7 +22,8 @@ export type FastPathMatch =
   | {
       readonly kind: 'instant_reply';
       readonly reply: string;
-      readonly intent: 'chat';
+      /** `clarify`: yalın hitapta ("kanka", "Sovra") cevap sonrası mikrofon yeniden açılır. */
+      readonly intent: 'chat' | 'clarify';
     }
   | {
       readonly kind: 'action_call';
@@ -106,34 +107,81 @@ function formatCurrentDateTr(timestampMs: number): string {
   return `Bugün ${formatted}.`;
 }
 
-function matchSimpleGreeting(foldedFull: string): string | null {
-  const normalized = foldedFull.replace(/\s+sovra$/, '').trim();
-  switch (normalized) {
-    case 'merhaba':
-    case 'selam':
-    case 'selamlar':
-    case 'merhabalar':
-    case 'hey':
-      return 'Selam! Nasıl yardımcı olabilirim?';
-    case 'gunaydin':
-      return 'Günaydın! Bugün neye bakalım?';
-    case 'iyi aksamlar':
-      return 'İyi akşamlar! Nasıl yardımcı olabilirim?';
-    case 'iyi geceler':
-      return 'İyi geceler! Bir şey gerekiyorsa buradayım.';
-    case 'nasilsin':
-    case 'ne haber':
-    case 'naber':
-    case 'iyi misin':
-    case 'selam nasilsin':
-    case 'merhaba nasilsin':
-    case 'selam ne haber':
-    case 'merhaba ne haber':
-    case 'selam naber':
-      return 'İyiyim, hazırım! Sen nasılsın, neye bakalım?';
-    default:
-      return null;
+// Cümlenin başına/sonuna eklenen hitap ve dolgu sözcükleri ("kanka", "kardeşim", "lan", "Sovra").
+// "sonra" ve "sovran" uyandırma kelimesinin sık yanlış duyulan hâlleridir.
+const VOCATIVE_WORDS = new Set([
+  'hey', 'ey', 'he', 'sovra', 'sonra', 'sovran', 'kanka', 'kankam', 'kanki', 'kardes', 'kardesim',
+  'abi', 'abim', 'lan', 'ya', 'yaa', 'be', 'dostum', 'reis', 'moruk', 'aga', 'canim', 'hocam',
+  'birader', 'kuzum', 'bak', 'baksana',
+]);
+
+const GREETING_WORDS_RE = /^(?:merhaba|merhabalar|selam|selamlar|slm|selamun aleykum|selamunaleykum|sa|gunaydin|iyi aksamlar|iyi geceler|tunaydin)$/;
+
+const HOW_ARE_YOU_RE =
+  /^(?:nasilsin|nasilsiniz|naber|n aber|nbr|ne haber|ne var ne yok|iyi misin|nasil gidiyor|keyifler nasil|keyfin nasil|naptin|napiyorsun|n apiyorsun|napiyon|n apiyon|ne yapiyorsun|ne yapiyon|ne yapiyosun|ne ile mesgulsun|nasil gidiyor isler|isler nasil)$/;
+
+const THANKS_RE =
+  /^(?:sagol|sag ol|sagolasin|sag olasin|tesekkurler|tesekkur ederim|cok tesekkurler|cok sagol|eyvallah|adamsin|helal|helal olsun|harikasin|supersin|super|cok iyi|eline saglik|ellerine saglik|aferin|bravo|tamamdir sagol|tamam sagol)$/;
+
+const PRESENCE_RE =
+  /^(?:orda misin|orada misin|burda misin|burada misin|dinliyor musun|beni duyuyor musun|duyuyor musun|uyanik misin|bekliyor musun)$/;
+
+function stripVocatives(folded: string): { core: string; stripped: boolean } {
+  const words = folded.split(' ').filter(Boolean);
+  let start = 0;
+  let end = words.length;
+  while (start < end && VOCATIVE_WORDS.has(words[start]!)) start += 1;
+  while (end > start && VOCATIVE_WORDS.has(words[end - 1]!)) end -= 1;
+  return { core: words.slice(start, end).join(' '), stripped: start > 0 || end < words.length };
+}
+
+/**
+ * Selam, hal hatır, teşekkür ve yalın hitap gibi kısa sohbetleri yapay zekâya hiç gitmeden
+ * (0 ms) yanıtlar. Yalnızca cümlenin tamamı bu kalıplardan oluşuyorsa eşleşir.
+ */
+function matchSmallTalk(foldedFull: string): { reply: string; intent: 'chat' | 'clarify' } | null {
+  if (foldedFull.split(' ').length > 8) return null;
+  const { core } = stripVocatives(foldedFull);
+
+  // Yalın hitap: "Kanka", "Sovra", "Hey sonra", "Kardeş," → dinlediğini söyle ve mikrofonu yeniden aç.
+  if (!core) {
+    return { reply: 'Efendim kanka, dinliyorum.', intent: 'clarify' };
   }
+  if (PRESENCE_RE.test(core)) {
+    return { reply: 'Buradayım kanka, dinliyorum.', intent: 'clarify' };
+  }
+
+  // "Selam", "selam nasılsın", "günaydın kanka ne yapıyorsun"
+  const greetingMatch = core.match(
+    /^(merhaba|merhabalar|selam|selamlar|slm|selamun aleykum|selamunaleykum|sa|gunaydin|iyi aksamlar|iyi geceler|tunaydin)(?:\s+(.+))?$/
+  );
+  const greetingWord = greetingMatch?.[1] ?? null;
+  const rest = greetingMatch ? stripVocatives(greetingMatch[2] ?? '').core : core;
+
+  if (rest && HOW_ARE_YOU_RE.test(rest)) {
+    if (greetingWord === 'gunaydin') return { reply: 'Günaydın kanka, iyiyim! Sen nasılsın?', intent: 'chat' };
+    return { reply: 'İyidir kanka, buradayım. Sen nasılsın, ne yapalım?', intent: 'chat' };
+  }
+  if (!rest && greetingWord && GREETING_WORDS_RE.test(greetingWord)) {
+    switch (greetingWord) {
+      case 'gunaydin':
+        return { reply: 'Günaydın kanka! Bugün neye bakalım?', intent: 'chat' };
+      case 'iyi aksamlar':
+        return { reply: 'İyi akşamlar kanka! Ne yapalım?', intent: 'chat' };
+      case 'iyi geceler':
+        return { reply: 'İyi geceler kanka! Bir şey lazım olursa buradayım.', intent: 'chat' };
+      case 'selamun aleykum':
+      case 'selamunaleykum':
+      case 'sa':
+        return { reply: 'Aleykümselam kanka! Ne yapalım?', intent: 'chat' };
+      default:
+        return { reply: 'Selam kanka! Ne yapalım?', intent: 'chat' };
+    }
+  }
+  if (!greetingWord && THANKS_RE.test(core)) {
+    return { reply: 'Eyvallah kanka, her zaman.', intent: 'chat' };
+  }
+  return null;
 }
 
 function matchTvAction(cmd: string): CommandHubActionCall | null {
@@ -143,10 +191,18 @@ function matchTvAction(cmd: string): CommandHubActionCall | null {
   if (/^(?:tv(?:\s*yi)?|tvyi|televizyonu)\s+kapat$/.test(cmd)) {
     return { action: 'tv_control', args: { action: 'power_off' } };
   }
-  if (/^(?:tv(?:\s*nin)?|televizyon(?:un)?)\s+ses(?:ini|i)\s+(?:ac|yukselt|arttir|artir)$/.test(cmd)) {
+  if (
+    /^(?:tv(?:\s*nin)?|televizyon(?:un)?)\s+ses(?:ini|i)\s+(?:biraz\s+|bi\s+|azicik\s+)?(?:ac|acsana|acar\s+misin|yukselt|yukseltsene|arttir|artir|arttirsana|artirsana)$/.test(
+      cmd
+    )
+  ) {
     return { action: 'tv_control', args: { action: 'volume_up' } };
   }
-  if (/^(?:tv(?:\s*nin)?|televizyon(?:un)?)\s+ses(?:ini|i)\s+(?:kis|azalt|dusur)$/.test(cmd)) {
+  if (
+    /^(?:tv(?:\s*nin)?|televizyon(?:un)?)\s+ses(?:ini|i)\s+(?:biraz\s+|bi\s+|azicik\s+)?(?:kis|kissana|kisar\s+misin|azalt|azaltsana|dusur|dusursene)$/.test(
+      cmd
+    )
+  ) {
     return { action: 'tv_control', args: { action: 'volume_down' } };
   }
   if (
@@ -659,10 +715,10 @@ export function matchFastPath(input: FastPathMatchInput): FastPathMatch | null {
   const foldedFull = foldTurkish(raw);
   if (!foldedFull) return null;
 
-  // 3. Kısa yalın selamlaşmalar ("merhaba", "selam", "günaydın", "iyi akşamlar", "nasılsın" vb.)
-  const greetingReply = matchSimpleGreeting(foldedFull);
-  if (greetingReply) {
-    return { kind: 'instant_reply', intent: 'chat', reply: greetingReply };
+  // 3. Kısa sohbet: selam, hal hatır, teşekkür, yalın hitap ("N'aber kanka?", "Adamsın lan", "Sovra?")
+  const smallTalk = matchSmallTalk(foldedFull);
+  if (smallTalk) {
+    return { kind: 'instant_reply', intent: smallTalk.intent, reply: smallTalk.reply };
   }
 
   const cmd = stripVocativePrefix(foldedFull);
