@@ -432,6 +432,18 @@ describe('MacWakeDaemonController', () => {
       );
     });
 
+    it('verifySpeaker çok kısa (karar verilemeyen) sesi engellemez', async () => {
+      const runner = vi.fn(
+        async () => '{"ok": true, "verified": false, "score": null, "reason": "too-short"}'
+      );
+      const { controller } = makeController(runner);
+      expect(await controller.verifySpeaker(Buffer.from([1, 2]), 0.36)).toEqual({
+        checked: false,
+        verified: true,
+        score: null,
+      });
+    });
+
     it('verifySpeaker betik hata verirse ya da yoksa sesi engellemez', async () => {
       const failing = vi.fn(async () => {
         throw new Error('boom');

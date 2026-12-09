@@ -51,6 +51,14 @@ public final class HeySovraHostRpc {
     public static final String RESOLVE_CONFIRMATION_PATH = "heySovra.resolveConfirmation";
     public static final String RESOLVE_AGENT_PERMISSION_PATH = "heySovra.resolveAgentPermission";
     public static final int MAX_PCM_BASE64_LENGTH = 2_400_000;
+    /** Sahip-ses doğrulaması: 16 kHz mono PCM16 örnekleme hızı. */
+    public static final int SPEAKER_PCM_SAMPLE_RATE = 16_000;
+    /** claimWake'e eklenen uyanma sesi üst sınırı (≈3 sn). */
+    public static final int MAX_WAKE_VOICE_PCM_BYTES = SPEAKER_PCM_SAMPLE_RATE * 2 * 3;
+    /** sendMessage'a eklenen komut sesi üst sınırı (≈12 sn). */
+    public static final int MAX_COMMAND_VOICE_PCM_BYTES = SPEAKER_PCM_SAMPLE_RATE * 2 * 12;
+    /** Doğrulamaya yetmeyecek kadar kısa (≈200 ms altı) ses eklenmez. */
+    static final int MIN_SPEAKER_PCM_BYTES = SPEAKER_PCM_SAMPLE_RATE * 2 / 5;
 
     public static final String STATE_CONNECTED = "connected";
     public static final String STATE_OFFLINE = "offline";
@@ -74,6 +82,9 @@ public final class HeySovraHostRpc {
     private static final long COMMAND_RPC_TIMEOUT_MS = 30_000L;
     private static final long WAKE_CHECK_RPC_TIMEOUT_MS = 15_000L;
     private static final long CLAIM_WAKE_RPC_TIMEOUT_MS = 1_500L;
+    // Uyanma sesi eklenince masaüstü ses izini de doğrular; yükleme + doğrulama için biraz pay.
+    // Süre aşılırsa eskisi gibi izin verilir (fail-open).
+    private static final long CLAIM_WAKE_WITH_VOICE_RPC_TIMEOUT_MS = 2_500L;
     private static final long LONG_BACKOFF_POWER_SAVE_THRESHOLD_MS = 8_000L;
     private static final long[] BACKOFF_MS = {1_500, 3_000, 8_000, 20_000, 45_000, 90_000};
 
@@ -292,11 +303,26 @@ public final class HeySovraHostRpc {
         public final boolean granted;
         public final String owner;
         public final boolean unsupported;
+        /** Masaüstünde "yalnız benim sesim" kilidi açık ve kayıtlı ses izi var. */
+        public final boolean speakerLockEnabled;
+        /** Uyanma sesi sahibin sesi değil; masaüstü bu uyanmayı reddetti. */
+        public final boolean speakerRejected;
 
         ClaimWakeResult(boolean granted, String owner, boolean unsupported) {
+            this(granted, owner, unsupported, false, false);
+        }
+
+        ClaimWakeResult(
+                boolean granted,
+                String owner,
+                boolean unsupported,
+                boolean speakerLockEnabled,
+                boolean speakerRejected) {
             this.granted = granted;
             this.owner = owner == null ? "" : owner;
             this.unsupported = unsupported;
+            this.speakerLockEnabled = speakerLockEnabled;
+            this.speakerRejected = speakerRejected;
         }
 
         static ClaimWakeResult grantedFallback() {
@@ -322,6 +348,8 @@ public final class HeySovraHostRpc {
         public final boolean autoRelisten;
         /** TV kumanda turu: cevap sesli okunmaz, kısa titreşimle onaylanıp hemen dinlenir. */
         public boolean remoteMode = false;
+        /** Ses sahibin sesi değil: masaüstü cevap üretmedi; istemci sessizce dinlemeye döner. */
+        public boolean speakerRejected = false;
         public final String dispatchedProjectName;
         public final String dispatchedTaskTitle;
         public final HeySovraPhoneActions.ClientAction clientAction;
@@ -790,6 +818,7 @@ public final class HeySovraHostRpc {
                     + " replyLen=" + parsed.reply.length()
                     + " audioLen=" + parsed.audioBase64.length()
                     + " sessionEnded=" + parsed.sessionEnded
+                    + (parsed.speakerRejected ? " speakerRejected=true" : "")
                     + (parsed.error.isEmpty() ? "" : " err=" + parsed.error));
             return parsed;
         } catch (TimeoutException timeout) {
@@ -844,6 +873,19 @@ public final class HeySovraHostRpc {
             String source,
             boolean includeAudio,
             List<HeySovraContextCapture.Attachment> attachments) {
+        return sendMessage(text, source, includeAudio, attachments, null);
+    }
+
+    /**
+     * Sesli komut metnini, sahip-ses kilidi açıksa komutun ham sesiyle (16 kHz mono PCM16 LE)
+     * birlikte gönderir. Masaüstü sesi doğrular; eski sürümler `voicePcm16Base64` alanını yok sayar.
+     */
+    public VoiceClipResponse sendMessage(
+            String text,
+            String source,
+            boolean includeAudio,
+            List<HeySovraContextCapture.Attachment> attachments,
+            byte[] voicePcm) {
         String cleanText = text == null ? "" : text.trim();
         boolean hasAttachments = attachments != null && !attachments.isEmpty();
         if (cleanText.isEmpty() && !hasAttachments) {
@@ -877,6 +919,10 @@ public final class HeySovraHostRpc {
                     input.put("attachments", arr);
                 }
             }
+            String voiceB64 = encodeSpeakerPcm(voicePcm, MAX_COMMAND_VOICE_PCM_BYTES);
+            if (voiceB64 != null) {
+                input.put("voicePcm16Base64", voiceB64);
+            }
             JSONObject result = session.call(SEND_MESSAGE_PATH, input, COMMAND_RPC_TIMEOUT_MS);
             VoiceClipResponse parsed = parseSendMessageResponse(result, session.host.hostId, cleanText);
             JSONObject remotePayload = result != null && result.optJSONObject("data") != null
@@ -890,6 +936,8 @@ public final class HeySovraHostRpc {
                     + " attachments=" + (hasAttachments ? attachments.size() : 0)
                     + " clientAction=" + (parsed.clientAction != null ? parsed.clientAction.type : "none")
                     + " sessionEnded=" + parsed.sessionEnded
+                    + (voiceB64 != null ? " voiceB64Len=" + voiceB64.length() : "")
+                    + (parsed.speakerRejected ? " speakerRejected=true" : "")
                     + (parsed.error.isEmpty() ? "" : " err=" + parsed.error));
             return parsed;
         } catch (TimeoutException timeout) {
@@ -990,6 +1038,15 @@ public final class HeySovraHostRpc {
 
     /** Cihaz hakemliğiyle: aynı uyanmayı saat de duyduysa sesi en net duyan cihaz kazanır. */
     public ClaimWakeResult claimWake(String channel, String source, String device, double score) {
+        return claimWake(channel, source, device, score, null);
+    }
+
+    /**
+     * Uyanma sesini (16 kHz mono PCM16 LE, son ≈3 sn) da ekleyerek hakemlik ister; masaüstü
+     * sahip-ses kilidi açıksa sesi doğrular. Eski sürümler `pcm16Base64` alanını yok sayar.
+     */
+    public ClaimWakeResult claimWake(
+            String channel, String source, String device, double score, byte[] wakePcm) {
         ActiveSession session = activeSession;
         if (session == null || session.closed) {
             return ClaimWakeResult.grantedFallback();
@@ -1002,8 +1059,18 @@ public final class HeySovraHostRpc {
                 input.put("device", device);
                 if (!Double.isNaN(score)) input.put("score", Math.max(-60.0, Math.min(120.0, score)));
             }
-            JSONObject result = session.call(CLAIM_WAKE_PATH, input, CLAIM_WAKE_RPC_TIMEOUT_MS);
-            return parseClaimWakeResult(result);
+            String wakeB64 = encodeSpeakerPcm(wakePcm, MAX_WAKE_VOICE_PCM_BYTES);
+            if (wakeB64 != null) {
+                input.put("pcm16Base64", wakeB64).put("sampleRate", SPEAKER_PCM_SAMPLE_RATE);
+            }
+            JSONObject result = session.call(CLAIM_WAKE_PATH, input,
+                    wakeB64 != null ? CLAIM_WAKE_WITH_VOICE_RPC_TIMEOUT_MS : CLAIM_WAKE_RPC_TIMEOUT_MS);
+            ClaimWakeResult parsed = parseClaimWakeResult(result);
+            if (parsed.speakerRejected) {
+                logI("claimWake speaker rejected source=" + source
+                        + " voiceB64Len=" + (wakeB64 != null ? wakeB64.length() : 0));
+            }
+            return parsed;
         } catch (Exception ignored) {
             // Eski masaüstü sürümleri `heySovra.claimWake` bilmez; mevcut davranışı bozmadan izin ver.
             return ClaimWakeResult.grantedFallback();
@@ -1032,7 +1099,38 @@ public final class HeySovraHostRpc {
             granted = false;
         }
         String owner = firstNonEmptyString(payload, "activeOwner", "owner", "claimedBy");
-        return new ClaimWakeResult(granted, owner, false);
+        boolean speakerRejected = payload.optBoolean("speakerRejected", false);
+        if (speakerRejected) granted = false;
+        boolean speakerLockEnabled = payload.optBoolean("speakerLockEnabled", false);
+        return new ClaimWakeResult(granted, owner, false, speakerLockEnabled, speakerRejected);
+    }
+
+    /**
+     * Sahip-ses doğrulaması için PCM16 LE sesi kırpar: en yeni `maxBytes` kadarını tutar (çift
+     * bayta hizalı). Çok kısa ya da boş ses için null döner (ses eklenmez).
+     */
+    static byte[] trimSpeakerPcm(byte[] pcm, int maxBytes) {
+        if (pcm == null || maxBytes <= 0) return null;
+        int len = pcm.length & ~1;
+        if (len < MIN_SPEAKER_PCM_BYTES) return null;
+        int keep = Math.min(len, maxBytes & ~1);
+        if (keep == pcm.length) return pcm;
+        byte[] out = new byte[keep];
+        System.arraycopy(pcm, len - keep, out, 0, keep);
+        return out;
+    }
+
+    /** Kırpılmış sesi base64 (NO_WRAP) yapar; sınırı aşarsa veya ses yoksa null (eklenmez). */
+    private static String encodeSpeakerPcm(byte[] pcm, int maxBytes) {
+        byte[] trimmed = trimSpeakerPcm(pcm, maxBytes);
+        if (trimmed == null) return null;
+        try {
+            String b64 = android.util.Base64.encodeToString(trimmed, android.util.Base64.NO_WRAP);
+            if (b64 == null || b64.isEmpty() || b64.length() > MAX_PCM_BASE64_LENGTH) return null;
+            return b64;
+        } catch (RuntimeException ignored) {
+            return null;
+        }
     }
 
     private static String firstNonEmptyString(JSONObject obj, String... keys) {
@@ -1978,7 +2076,7 @@ public final class HeySovraHostRpc {
         String dispatchedTaskTitle = dispatchedObj != null ? dispatchedObj.optString("taskTitle", "") : "";
         HeySovraPhoneActions.ClientAction clientAction = extractClientAction(payload, replyObj);
         ApprovalStateSnapshot approvals = parseApprovalState(payload);
-        return new VoiceClipResponse(
+        VoiceClipResponse parsed = new VoiceClipResponse(
                 true,
                 false,
                 false,
@@ -1999,6 +2097,9 @@ public final class HeySovraHostRpc {
                 clientAction,
                 approvals.pendingConfirmation,
                 approvals.pendingPermissions);
+        // Sahip-ses kilidi: masaüstü sesi reddettiyse transcript boş gelir; mevcut boş akış yeterli.
+        parsed.speakerRejected = payload.optBoolean("speakerRejected", false);
+        return parsed;
     }
 
     static VoiceClipResponse parseSendMessageResponse(JSONObject raw, String hostId, String userText) {
@@ -2041,7 +2142,7 @@ public final class HeySovraHostRpc {
         String dispatchedTaskTitle = dispatchedObj != null ? dispatchedObj.optString("taskTitle", "") : "";
         HeySovraPhoneActions.ClientAction clientAction = extractClientAction(payload, messageObj);
         ApprovalStateSnapshot approvals = parseApprovalState(payload);
-        return new VoiceClipResponse(
+        VoiceClipResponse parsed = new VoiceClipResponse(
                 true,
                 false,
                 false,
@@ -2062,6 +2163,9 @@ public final class HeySovraHostRpc {
                 clientAction,
                 approvals.pendingConfirmation,
                 approvals.pendingPermissions);
+        // Sahip-ses kilidi: ses sahibin değilse mesaj metni boş, ses yok; istemci sessizce dinlemeye döner.
+        parsed.speakerRejected = payload.optBoolean("speakerRejected", false);
+        return parsed;
     }
 
     static VoiceClipResponse parseStateResolutionResponse(JSONObject raw, String hostId) {
