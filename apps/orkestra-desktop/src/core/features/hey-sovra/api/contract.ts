@@ -276,6 +276,8 @@ export const heySovraSendMessageInputSchema = z.object({
   attachments: z.array(heySovraAttachmentSchema).max(HEY_SOVRA_MAX_ATTACHMENTS).optional(),
   /** Komutu gönderen cihaz (uzak bağlantı katmanı doldurur); sırası olmayan cihaz susturulur. */
   device: z.enum(['phone', 'watch']).optional(),
+  /** Cihazda yazıya çevrilen sesli komutun kaydı (16 kHz mono PCM16); ses kilidi kontrolü için. */
+  voicePcm16Base64: z.string().min(16).max(2_400_000).optional(),
 });
 export type HeySovraSendMessageInput = z.infer<typeof heySovraSendMessageInputSchema>;
 
@@ -287,6 +289,8 @@ export const heySovraSendMessageOutputSchema = z.object({
   /** TV kumanda turu: sesli okuma yok, istemci kısa titreşimle onaylayıp hemen dinler. */
   remoteMode: z.boolean().optional(),
   clientAction: heySovraClientActionSchema.nullable().optional(),
+  /** Komut sesi kayıtlı sahibin sesine benzemedi; cevap verilmedi, istemci sessizce dinlemeye döner. */
+  speakerRejected: z.boolean().optional(),
 });
 export type HeySovraSendMessageOutput = z.infer<typeof heySovraSendMessageOutputSchema>;
 
@@ -314,6 +318,8 @@ export const heySovraProcessVoiceClipOutputSchema = z.object({
   sessionEnded: z.boolean().optional(),
   autoRelisten: z.boolean().optional(),
   clientAction: heySovraClientActionSchema.nullable().optional(),
+  /** Ses kayıtlı sahibin sesine benzemedi; hiç işlenmedi. */
+  speakerRejected: z.boolean().optional(),
 });
 export type HeySovraProcessVoiceClipOutput = z.infer<typeof heySovraProcessVoiceClipOutputSchema>;
 
@@ -423,6 +429,9 @@ export const heySovraClaimWakeInputSchema = z.object({
   device: z.enum(['mac', 'phone', 'watch']).optional(),
   /** Uyanma sesinin gürültüye oranı (dB); yüksek olan cihaz kazanır. */
   score: z.number().min(-60).max(120).optional(),
+  /** Uyanma sözünün kısa kaydı (16 kHz mono PCM16): "yalnızca benim sesim" kontrolü için. */
+  pcm16Base64: z.string().min(16).max(400_000).optional(),
+  sampleRate: z.number().int().min(8000).max(48000).optional(),
 });
 export type HeySovraClaimWakeInput = z.infer<typeof heySovraClaimWakeInputSchema>;
 
@@ -430,6 +439,10 @@ export const heySovraClaimWakeOutputSchema = z.object({
   granted: z.boolean(),
   activeOwner: heySovraChannelSchema.nullable(),
   retryAfterMs: z.number().int().nonnegative(),
+  /** Ses kilidi açık ve ses parmak izi var: cihaz komut sesini de göndermeli. */
+  speakerLockEnabled: z.boolean().optional(),
+  /** Uyanma sesi kayıtlı sahibin sesine benzemedi (TV / başka biri). */
+  speakerRejected: z.boolean().optional(),
 });
 export type HeySovraClaimWakeOutput = z.infer<typeof heySovraClaimWakeOutputSchema>;
 

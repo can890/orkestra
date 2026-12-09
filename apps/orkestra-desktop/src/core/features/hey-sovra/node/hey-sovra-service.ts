@@ -2182,6 +2182,22 @@ export class HeySovraService {
 
   async claimWake(input: HeySovraClaimWakeInput): Promise<HeySovraClaimWakeOutput> {
     await this.ensureHydrated();
+    // Telefon/saat uyanma sesini de gönderdiyse önce kimin söylediğine bak: TV ya da başka biri
+    // hakemliğe hiç girmez (gerçek sahibin cihazını da engellemesin).
+    if (await this.isForeignSpeaker(input.pcm16Base64, input.sampleRate, `uyanma (${input.device ?? input.channel})`)) {
+      return {
+        granted: false,
+        activeOwner: null,
+        retryAfterMs: 0,
+        speakerLockEnabled: true,
+        speakerRejected: true,
+      };
+    }
+    const output = await this.claimWakeUnchecked(input);
+    return this.speakerLockActive() ? { ...output, speakerLockEnabled: true } : output;
+  }
+
+  private async claimWakeUnchecked(input: HeySovraClaimWakeInput): Promise<HeySovraClaimWakeOutput> {
     // "Hey Sovra" duyulduğu an (kullanıcı komutu söylerken) yönlendiriciyi ısıt.
     this.warmRouter(input.channel);
     const leaseMs = Math.min(60_000, Math.max(1_000, input.leaseMs ?? DEFAULT_WAKE_LEASE_MS));
@@ -2384,6 +2400,35 @@ export class HeySovraService {
     await this.deps.daemon?.clearSpeakerProfile?.().catch(() => {});
     this.speakerEnrolled = false;
     return this.setSettings({ channel: 'desktop', speakerLockEnabled: false });
+  }
+
+  /** Ses kilidi açık ve kayıtlı ses parmak izi var mı. */
+  private speakerLockActive(): boolean {
+    return this.settings.speakerLockEnabled === true && this.speakerEnrolled;
+  }
+
+  /**
+   * Sesin kayıtlı sahibe ait OLMADIĞI kesinse true döner. Kilit kapalıysa, ses yoksa ya da
+   * kontrol yapılamazsa (eski kurulum, hata) false: asistan yanlışlıkla susmasın.
+   */
+  private async isForeignSpeaker(
+    pcm16Base64: string | undefined,
+    sampleRate: number | undefined,
+    label: string
+  ): Promise<boolean> {
+    if (!pcm16Base64 || !this.speakerLockActive()) return false;
+    const result = await this.verifySpeaker({
+      pcm16Base64,
+      ...(sampleRate !== undefined ? { sampleRate } : {}),
+    }).catch(() => null);
+    if (result?.checked && !result.verified) {
+      this.deps.logger?.info('Hey Sovra: sahibin sesi değil, yok sayıldı', {
+        where: label,
+        score: result.score,
+      });
+      return true;
+    }
+    return false;
   }
 
   /**
@@ -3132,6 +3177,23 @@ export class HeySovraService {
 
   async sendMessage(input: HeySovraSendMessageInput): Promise<HeySovraSendMessageOutput> {
     const channel = resolveChannelForSource(input.source);
+    // Cihazda yazıya çevrilen sesli komut sahibin sesine benzemiyorsa süren turu bile kesme.
+    if (input.voicePcm16Base64) {
+      await this.ensureHydrated();
+      if (await this.isForeignSpeaker(input.voicePcm16Base64, 16_000, `komut (${input.device ?? channel})`)) {
+        return {
+          message: {
+            id: `speaker-rejected-${randomUUID()}`,
+            role: 'assistant',
+            text: '',
+            createdAt: this.now(),
+            source: input.source ?? 'mobile',
+          },
+          state: this.buildState(channel),
+          speakerRejected: true,
+        };
+      }
+    }
     const isVoiceOrigin = input.source === 'wake-mac' || input.source === 'wake-mobile';
     if (isVoiceOrigin) {
       // Yeni sesli komut, takılan/eski turu beklemez: süren tur anında iptal edilir.
@@ -3274,6 +3336,25 @@ export class HeySovraService {
     input: HeySovraProcessVoiceClipInput
   ): Promise<HeySovraProcessVoiceClipOutput> {
     const channel = resolveChannelForSource(input.source);
+    // Telefon/saatten gelen ses sahibin sesine benzemiyorsa (TV / başka biri) hiç işlenmez.
+    if (input.device || input.source === 'wake-mobile') {
+      await this.ensureHydrated();
+      if (
+        await this.isForeignSpeaker(
+          input.pcm16Base64,
+          input.sampleRate,
+          `${input.mode} (${input.device ?? 'mobil'})`
+        )
+      ) {
+        return {
+          transcript: '',
+          wakeDetected: false,
+          commandText: '',
+          state: this.buildState(channel),
+          speakerRejected: true,
+        };
+      }
+    }
     // Sırayı başka cihaz (ör. saat) aldıysa bu cihazın (ör. telefon) sesi hiç işlenmez:
     // aksi halde iki cihaz birden cevap veriyor ve birbirini duyup konuşuyordu.
     if (this.isForeignDeviceDuringLease(input.device)) {

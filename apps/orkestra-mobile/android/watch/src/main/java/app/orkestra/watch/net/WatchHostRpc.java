@@ -48,6 +48,14 @@ public final class WatchHostRpc {
     public static final String CLAIM_WAKE_PATH = "heySovra.claimWake";
     public static final String CANCEL_LISTEN_PATH = "heySovra.cancelListen";
     public static final int MAX_PCM_BASE64_LENGTH = 2_400_000;
+    /** Sahip-ses doğrulaması: 16 kHz mono PCM16 örnekleme hızı. */
+    public static final int SPEAKER_PCM_SAMPLE_RATE = 16_000;
+    /** claimWake'e eklenen uyanma sesi üst sınırı (≈3 sn). */
+    public static final int MAX_WAKE_VOICE_PCM_BYTES = SPEAKER_PCM_SAMPLE_RATE * 2 * 3;
+    /** sendMessage'a eklenen komut sesi üst sınırı (≈12 sn). */
+    public static final int MAX_COMMAND_VOICE_PCM_BYTES = SPEAKER_PCM_SAMPLE_RATE * 2 * 12;
+    /** Doğrulamaya yetmeyecek kadar kısa (≈200 ms altı) ses eklenmez. */
+    static final int MIN_SPEAKER_PCM_BYTES = SPEAKER_PCM_SAMPLE_RATE * 2 / 5;
 
     public static final String CONN_WIFI_DIRECT = "connected";
     public static final String CONN_PHONE_RELAY = "phone_relay";
@@ -117,6 +125,8 @@ public final class WatchHostRpc {
         public final boolean sessionEnded;
         /** TV kumanda turu: cevap sesli okunmaz, kısa titreşimle onaylanır. */
         public boolean remoteMode = false;
+        /** Ses sahibin sesi değil: masaüstü cevap üretmedi; saat sessizce beklemeye döner. */
+        public boolean speakerRejected = false;
         public final String dispatchedProjectName;
         public final String dispatchedTaskTitle;
         public final String actionKind; // "dispatched" | "steered" | "created_project" | ""
@@ -200,6 +210,8 @@ public final class WatchHostRpc {
     private volatile boolean reloadRequested = false;
     private volatile String connectionMode = CONN_OFFLINE;
     private volatile ActiveSession activeSession;
+    /** Son claimWake yanıtındaki sahip-ses kilidi durumu (yanıt yoksa kapalı). */
+    private volatile boolean lastClaimSpeakerLockEnabled = false;
     private Thread loopThread;
 
     public WatchHostRpc(Context context, StatusListener statusListener) {
@@ -299,6 +311,7 @@ public final class WatchHostRpc {
                         : VoiceResponse.failure(outcome.error);
             }
             VoiceResponse parsed = parseVoiceClipResponse(outcome.result, outcome.hostId);
+            if (parsed.speakerRejected) Log.i(TAG, "processVoiceClip speaker rejected mode=" + mode);
             persistTrackedTasksIfPresent(parsed.trackedTasks);
             return parsed;
         } catch (Exception error) {
@@ -308,6 +321,15 @@ public final class WatchHostRpc {
     }
 
     public VoiceResponse sendMessage(String text, boolean includeAudio, String targetConversationId) {
+        return sendMessage(text, includeAudio, targetConversationId, null);
+    }
+
+    /**
+     * Sesli komut metnini, sahip-ses kilidi açıksa komutun ham sesiyle (16 kHz mono PCM16 LE)
+     * birlikte gönderir. Eski masaüstü sürümleri `voicePcm16Base64` alanını yok sayar.
+     */
+    public VoiceResponse sendMessage(
+            String text, boolean includeAudio, String targetConversationId, byte[] voicePcm) {
         String clean = text == null ? "" : text.trim();
         if (clean.isEmpty()) return VoiceResponse.failure("Boş mesaj");
         if (clean.length() > 4_000) clean = clean.substring(0, 4_000);
@@ -319,6 +341,8 @@ public final class WatchHostRpc {
             if (targetConversationId != null && !targetConversationId.trim().isEmpty()) {
                 input.put("targetConversationId", targetConversationId.trim());
             }
+            String voiceB64 = encodeSpeakerPcm(voicePcm, MAX_COMMAND_VOICE_PCM_BYTES);
+            if (voiceB64 != null) input.put("voicePcm16Base64", voiceB64);
             CallOutcome outcome = callWithPhoneFallback(SEND_MESSAGE_PATH, input, COMMAND_RPC_TIMEOUT_MS, 4_000L);
             if (!outcome.ok) {
                 return outcome.offline
@@ -328,6 +352,10 @@ public final class WatchHostRpc {
             VoiceResponse parsed = parseSendMessageResponse(outcome.result, outcome.hostId, clean);
             JSONObject remotePayload = unwrapResultData(outcome.result);
             parsed.remoteMode = remotePayload != null && remotePayload.optBoolean("remoteMode", false);
+            if (parsed.speakerRejected) {
+                Log.i(TAG, "sendMessage speaker rejected voiceB64Len="
+                        + (voiceB64 != null ? voiceB64.length() : 0));
+            }
             persistTrackedTasksIfPresent(parsed.trackedTasks);
             return parsed;
         } catch (Exception error) {
@@ -355,13 +383,29 @@ public final class WatchHostRpc {
 
     /** Cihaz hakemliğiyle: aynı uyanmayı telefon da duyduysa sesi en net duyan cihaz kazanır. */
     public boolean claimWake(double scoreDb) {
+        return claimWake(scoreDb, null);
+    }
+
+    /**
+     * Uyanma sesini (16 kHz mono PCM16 LE, son ≈3 sn) de ekleyerek hakemlik ister. Yanıttaki
+     * sahip-ses kilidi bilgisi {@link #isLastClaimSpeakerLockEnabled()} ile okunur. Bağlantı yok /
+     * eski masaüstü / süre aşımı: eskisi gibi izin verilir ve kilit kapalı sayılır (fail-open).
+     */
+    public boolean claimWake(double scoreDb, byte[] wakePcm) {
+        lastClaimSpeakerLockEnabled = false;
         try {
             JSONObject input = new JSONObject()
                     .put("channel", "mobile")
                     .put("source", "wake-mobile")
                     .put("device", "watch");
             if (!Double.isNaN(scoreDb)) input.put("score", Math.max(-60.0, Math.min(120.0, scoreDb)));
-            CallOutcome outcome = callWithPhoneFallback(CLAIM_WAKE_PATH, input, 1_500L, 400L);
+            String wakeB64 = encodeSpeakerPcm(wakePcm, MAX_WAKE_VOICE_PCM_BYTES);
+            if (wakeB64 != null) {
+                input.put("pcm16Base64", wakeB64).put("sampleRate", SPEAKER_PCM_SAMPLE_RATE);
+            }
+            // Ses eklenince masaüstü ses izini de doğrular; yükleme + doğrulama için biraz pay.
+            CallOutcome outcome = callWithPhoneFallback(
+                    CLAIM_WAKE_PATH, input, wakeB64 != null ? 2_500L : 1_500L, 400L);
             if (!outcome.ok || outcome.result == null) return true;
             JSONObject payload = outcome.result;
             if (payload.has("success") && payload.opt("success") instanceof Boolean) {
@@ -369,10 +413,43 @@ public final class WatchHostRpc {
                 JSONObject data = payload.optJSONObject("data");
                 if (data != null) payload = data;
             }
+            lastClaimSpeakerLockEnabled = payload.optBoolean("speakerLockEnabled", false);
+            if (payload.optBoolean("speakerRejected", false)) {
+                Log.i(TAG, "claimWake speaker rejected (not the owner's voice)");
+                return false;
+            }
             return payload.optBoolean("granted", true);
         } catch (Exception ignored) {
             return true;
         }
+    }
+
+    /** Son claimWake yanıtında masaüstü sahip-ses kilidinin açık olduğunu söyledi mi. */
+    public boolean isLastClaimSpeakerLockEnabled() {
+        return lastClaimSpeakerLockEnabled;
+    }
+
+    /**
+     * Sahip-ses doğrulaması için PCM16 LE sesi kırpar: en yeni `maxBytes` kadarını tutar (çift
+     * bayta hizalı). Çok kısa ya da boş ses için null döner (ses eklenmez).
+     */
+    static byte[] trimSpeakerPcm(byte[] pcm, int maxBytes) {
+        if (pcm == null || maxBytes <= 0) return null;
+        int len = pcm.length & ~1;
+        if (len < MIN_SPEAKER_PCM_BYTES) return null;
+        int keep = Math.min(len, maxBytes & ~1);
+        if (keep == pcm.length) return pcm;
+        byte[] out = new byte[keep];
+        System.arraycopy(pcm, len - keep, out, 0, keep);
+        return out;
+    }
+
+    /** Kırpılmış sesi base64 yapar (satır kırmasız); sınırı aşarsa veya ses yoksa null. */
+    static String encodeSpeakerPcm(byte[] pcm, int maxBytes) {
+        byte[] trimmed = trimSpeakerPcm(pcm, maxBytes);
+        if (trimmed == null) return null;
+        String b64 = java.util.Base64.getEncoder().encodeToString(trimmed);
+        return b64.length() > MAX_PCM_BASE64_LENGTH ? null : b64;
     }
 
     public List<WatchTaskItem> refreshTrackedTasks() {
@@ -965,7 +1042,7 @@ public final class WatchHostRpc {
         String taskTitle = dispatched != null ? dispatched.optString("taskTitle", "") : "";
         String actionKind = dispatched != null ? dispatched.optString("actionKind", "dispatched") : "";
         List<WatchTaskItem> tracked = extractTrackedTasksFromStateContainer(payload);
-        return new VoiceResponse(
+        VoiceResponse parsed = new VoiceResponse(
                 true,
                 false,
                 "",
@@ -982,6 +1059,9 @@ public final class WatchHostRpc {
                 taskTitle,
                 actionKind,
                 tracked);
+        // Sahip-ses kilidi: masaüstü sesi reddettiyse transcript boş gelir; mevcut boş akış yeterli.
+        parsed.speakerRejected = payload.optBoolean("speakerRejected", false);
+        return parsed;
     }
 
     public static VoiceResponse parseSendMessageResponse(JSONObject raw, String hostId, String userText) {
@@ -1003,7 +1083,7 @@ public final class WatchHostRpc {
         String taskTitle = dispatched != null ? dispatched.optString("taskTitle", "") : "";
         String actionKind = dispatched != null ? dispatched.optString("actionKind", "dispatched") : "";
         List<WatchTaskItem> tracked = extractTrackedTasksFromStateContainer(payload);
-        return new VoiceResponse(
+        VoiceResponse parsed = new VoiceResponse(
                 true,
                 false,
                 "",
@@ -1020,6 +1100,9 @@ public final class WatchHostRpc {
                 taskTitle,
                 actionKind,
                 tracked);
+        // Sahip-ses kilidi: ses sahibin değilse mesaj metni boş, ses yok; saat sessizce beklemeye döner.
+        parsed.speakerRejected = payload.optBoolean("speakerRejected", false);
+        return parsed;
     }
 
     private static JSONObject unwrapResultData(JSONObject raw) {

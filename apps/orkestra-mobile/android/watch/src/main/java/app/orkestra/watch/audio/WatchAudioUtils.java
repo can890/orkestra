@@ -116,6 +116,52 @@ public final class WatchAudioUtils {
         return out;
     }
 
+    /**
+     * Halka tampondaki en yeni {@code count} bloğu (eskiden yeniye) little-endian PCM16 bayta
+     * çevirir (sahip-ses doğrulaması için uyanma sesi). Boşsa {@code null} döner.
+     */
+    public static byte[] ringTailToPcm16(
+            short[][] ring, int[] ringLens, int ringHead, int ringCount, int count) {
+        if (ring == null || ringLens == null || ring.length == 0) return null;
+        int size = ring.length;
+        int c = Math.min(Math.min(count, ringCount), size);
+        if (c <= 0) return null;
+        int start = ((ringHead - c) % size + size) % size;
+        int total = 0;
+        for (int i = 0; i < c; i++) {
+            int slot = (start + i) % size;
+            total += Math.max(0, Math.min(ringLens[slot], ring[slot].length));
+        }
+        if (total <= 0) return null;
+        byte[] out = new byte[total * 2];
+        int off = 0;
+        for (int i = 0; i < c; i++) {
+            int slot = (start + i) % size;
+            int n = Math.max(0, Math.min(ringLens[slot], ring[slot].length));
+            for (int j = 0; j < n; j++) {
+                short s = ring[slot][j];
+                out[off++] = (byte) (s & 0xff);
+                out[off++] = (byte) ((s >>> 8) & 0xff);
+            }
+        }
+        return out;
+    }
+
+    /** Komut sesini sahip-ses doğrulaması için en çok {@code maxBytes} kadar biriktirir. */
+    public static void appendCappedPcm(
+            java.io.ByteArrayOutputStream out, short[] block, int count, int maxBytes) {
+        if (out == null || block == null || count <= 0) return;
+        int n = Math.min(count, block.length);
+        int room = (maxBytes - out.size()) / 2;
+        if (room <= 0) return;
+        n = Math.min(n, room);
+        for (int i = 0; i < n; i++) {
+            short s = block[i];
+            out.write(s & 0xff);
+            out.write((s >>> 8) & 0xff);
+        }
+    }
+
     public static AudioRecord openBestAudioRecord(Context context, int sampleRate, int blockSamples) {
         int minBuf = AudioRecord.getMinBufferSize(
                 sampleRate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);

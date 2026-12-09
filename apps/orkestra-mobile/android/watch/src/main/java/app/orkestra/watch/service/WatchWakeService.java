@@ -142,14 +142,27 @@ public final class WatchWakeService extends Service {
     /** Cihaz hakemliği (saat / telefon): bu oturumun uyanma isteği ve netliği. */
     private volatile Future<Boolean> activeClaim;
     private volatile double lastWakeScoreDb = 0.0;
+    /** Sahip-ses kilidi: son uyanmanın ham sesi (PCM16 LE); hakemlik isteğine bir kez eklenir. */
+    private volatile byte[] lastWakePcm = null;
+    /** Son hakemlik yanıtı masaüstünde sahip-ses kilidinin açık olduğunu söyledi mi. */
+    private volatile boolean sessionSpeakerLock = false;
+    /** Son yerel komutun ham sesi (≤12 sn); kilit açıksa sendMessage'a eklenir. */
+    private volatile byte[] lastUtterancePcm = null;
 
     private static double wakeScoreDb(double peakRms, double noiseFloor) {
         return 20.0 * Math.log10(Math.max(peakRms, 1.0) / Math.max(noiseFloor, 10.0));
     }
 
     private void startWatchClaim(double scoreDb) {
+        // Uyanma sesi yalnız bu hakemlik isteğine eklenir (al ve temizle).
+        final byte[] wakePcm = lastWakePcm;
+        lastWakePcm = null;
         try {
-            activeClaim = wakeCheckExecutor.submit(() -> hostRpc.claimWake(scoreDb));
+            activeClaim = wakeCheckExecutor.submit(() -> {
+                boolean granted = hostRpc.claimWake(scoreDb, wakePcm);
+                sessionSpeakerLock = hostRpc.isLastClaimSpeakerLockEnabled();
+                return granted;
+            });
         } catch (RuntimeException ignored) {
             activeClaim = null;
         }
@@ -766,6 +779,7 @@ public final class WatchWakeService extends Service {
                                     Log.i(TAG, "Local streaming wake detected blocks=" + kws.blocks
                                             + " textLen=" + heard.length());
                                     lastWakeScoreDb = wakeScoreDb(kws.peakRms, scoringFloor(noiseFloor));
+                                    lastWakePcm = kws.recentPcm(kws.blocks + KWS_PRE_ROLL_BLOCKS + 1);
                                     SovraLocalStt.Session wakeSession = kws.detachSession();
                                     kws.reset();
                                     inSpeech = false;
@@ -781,6 +795,7 @@ public final class WatchWakeService extends Service {
                                         && WakeWordMatcher.isIsolatedNearMissWake(heard)) {
                                     Log.i(TAG, "Local near-miss wake accepted blocks=" + kws.blocks);
                                     lastWakeScoreDb = wakeScoreDb(kws.peakRms, scoringFloor(noiseFloor));
+                                    lastWakePcm = kws.recentPcm(kws.blocks + KWS_PRE_ROLL_BLOCKS + 1);
                                     startWatchClaim(lastWakeScoreDb);
                                     kws.reset();
                                     inSpeech = false;
@@ -1055,6 +1070,7 @@ public final class WatchWakeService extends Service {
                     if (WakeWordMatcher.matchStreaming(heard).matched) {
                         Log.i(TAG, "Barge-in: Hey Sovra heard while thinking/speaking");
                         abandonWatchVoiceTurn();
+                        lastWakePcm = kws.recentPcm(kws.blocks + KWS_PRE_ROLL_BLOCKS + 1);
                         startWatchClaim(wakeScoreDb(kws.peakRms, scoringFloor(floor)));
                         wakeScreenBright(14_000L);
                         currentTranscript = "";
@@ -1106,6 +1122,11 @@ public final class WatchWakeService extends Service {
                 int slot = (start + i) % KWS_RING_BLOCKS;
                 target.accept(ring[slot], ringLens[slot]);
             }
+        }
+
+        /** Tampondaki son {@code count} bloğu sahip-ses doğrulaması için PCM16 LE bayt olarak döner. */
+        byte[] recentPcm(int count) {
+            return WatchAudioUtils.ringTailToPcm16(ring, ringLens, ringHead, ringCount, count);
         }
 
         SovraLocalStt.Session detachSession() {
@@ -1180,7 +1201,12 @@ public final class WatchWakeService extends Service {
             wakeScreenBright(14_000L);
             bringWatchUiToFront("Hey Sovra", true);
             startWatchClaim(lastWakeScoreDb);
+        } else if (activeClaim == null) {
+            // Elle başlatılan dinleme: hakemlik yok, sahip-ses doğrulaması da gerekmez.
+            sessionSpeakerLock = false;
+            lastWakePcm = null;
         }
+        lastUtterancePcm = null;
 
         String convId = targetConvId == null ? "" : targetConvId;
         String taskTitle = targetTaskTitle == null ? "" : targetTaskTitle;
@@ -1257,8 +1283,11 @@ public final class WatchWakeService extends Service {
                 final String sendText = text;
                 final String sendConv = convId;
                 final int gen = watchTurnGen.incrementAndGet();
+                // Sahip-ses kilidi açıksa komutun ham sesi de gider (al ve temizle).
+                final byte[] sendVoice = sessionSpeakerLock ? lastUtterancePcm : null;
+                lastUtterancePcm = null;
                 Future<WatchHostRpc.VoiceResponse> respFuture = voiceTurnExecutor.submit(
-                        () -> hostRpc.sendMessage(sendText, prefs.isSpeakRepliesEnabled(), sendConv));
+                        () -> hostRpc.sendMessage(sendText, prefs.isSpeakRepliesEnabled(), sendConv, sendVoice));
                 BargeInWait waited = awaitWithBargeIn(recorder, block, noiseFloor, local, respFuture::isDone);
                 if (waited.aborted) return;
                 if (waited.bargeInSession != null) {
@@ -1273,6 +1302,12 @@ public final class WatchWakeService extends Service {
                     resp = WatchHostRpc.VoiceResponse.failure("Yanıt alınamadı");
                 }
                 if (stopRequested || manualListenRequested || watchTurnGen.get() != gen) return;
+                if (resp.speakerRejected) {
+                    // Konuşan sahip değil (TV / başka biri): hata ve seslendirme olmadan beklemeye dön.
+                    Log.i(TAG, "Voice turn ignored: speaker rejected by desktop");
+                    currentTranscript = "";
+                    break;
+                }
                 if (!resp.ok) {
                     publishPhase(
                             resp.offline ? WatchSessionHub.Phase.OFFLINE : WatchSessionHub.Phase.ERROR,
@@ -1325,6 +1360,9 @@ public final class WatchWakeService extends Service {
         String cmd = localCommandPart(session.text());
         boolean commandStarted = !cmd.isEmpty();
         String lastShown = publishLocalPartial(cmd, null, phase, label);
+        lastUtterancePcm = null;
+        // Sahip-ses doğrulaması için komut sesi: yalnız etkin konuşmada tampon kopyası (≤12 sn).
+        java.io.ByteArrayOutputStream voicePcm = new java.io.ByteArrayOutputStream(64 * 1024);
         try {
             while (true) {
                 if (isLocalCaptureAborted()) return null;
@@ -1337,6 +1375,7 @@ public final class WatchWakeService extends Service {
                 double threshold = WatchAudioUtils.adaptiveThreshold(floor, MIN_SPEECH_RMS * 0.90);
                 WatchSessionHub.publishAudioLevel(WatchAudioUtils.normalizeLevel(rms, floor));
                 session.accept(block, read);
+                WatchAudioUtils.appendCappedPcm(voicePcm, block, read, WatchHostRpc.MAX_COMMAND_VOICE_PCM_BYTES);
                 blocks++;
                 if (rms >= threshold * 0.72) {
                     silence = 0;
@@ -1356,6 +1395,7 @@ public final class WatchWakeService extends Service {
                     if (fin.isEmpty()) fin = cmd;
                     publishLocalPartial(fin, lastShown, phase, label);
                     finishCurrentCaptureRequested = false;
+                    lastUtterancePcm = fin.isEmpty() ? null : voicePcm.toByteArray();
                     return fin;
                 }
                 if (!commandStarted
@@ -1398,6 +1438,9 @@ public final class WatchWakeService extends Service {
         int blocks = 0;
         int emptyReads = 0;
         String lastShown = null;
+        lastUtterancePcm = null;
+        // Sahip-ses doğrulaması için komut sesi: yalnız etkin konuşmada tampon kopyası (≤12 sn).
+        java.io.ByteArrayOutputStream voicePcm = new java.io.ByteArrayOutputStream(64 * 1024);
         try {
             while (true) {
                 if (isLocalCaptureAborted()) return null;
@@ -1410,6 +1453,7 @@ public final class WatchWakeService extends Service {
                 double threshold = WatchAudioUtils.adaptiveThreshold(floor, MIN_SPEECH_RMS * 0.90);
                 WatchSessionHub.publishAudioLevel(WatchAudioUtils.normalizeLevel(rms, floor));
                 session.accept(block, read);
+                WatchAudioUtils.appendCappedPcm(voicePcm, block, read, WatchHostRpc.MAX_COMMAND_VOICE_PCM_BYTES);
                 String cmd = localCommandPart(session.text());
                 boolean meaningful = !cmd.isEmpty();
                 lastShown = publishLocalPartial(cmd, lastShown, phase, label);
@@ -1419,6 +1463,8 @@ public final class WatchWakeService extends Service {
                         started = true;
                         silence = 0;
                     } else {
+                        // Konuşma başlamadan önceki sessizlik doğrulama sesine katılmaz.
+                        voicePcm.reset();
                         floor = WatchAudioUtils.updateNoiseFloor(floor, rms);
                         if (waitBlocks >= startWaitBlocks || finishCurrentCaptureRequested) {
                             finishCurrentCaptureRequested = false;
@@ -1442,6 +1488,7 @@ public final class WatchWakeService extends Service {
                     if (fin.isEmpty()) fin = cmd;
                     publishLocalPartial(fin, lastShown, phase, label);
                     finishCurrentCaptureRequested = false;
+                    lastUtterancePcm = fin.isEmpty() ? null : voicePcm.toByteArray();
                     return fin;
                 }
                 if (!meaningful && silence >= 10) {

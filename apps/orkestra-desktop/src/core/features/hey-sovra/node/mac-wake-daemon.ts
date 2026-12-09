@@ -875,6 +875,11 @@ export class MacWakeDaemonController {
       if (!result || result.ok !== true) {
         return { checked: false, verified: true, score: null };
       }
+      // Çok kısa ses (ör. "saat kaç"): karar verilemez; reddetmek yerine geçir. Uyanma anı
+      // ayrıca kontrol edildiği için TV'nin tek başına komut vermesi yine engellenir.
+      if (typeof result.score !== 'number') {
+        return { checked: false, verified: true, score: null };
+      }
       return {
         checked: true,
         verified: result.verified === true,

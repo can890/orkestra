@@ -556,6 +556,7 @@ const heySovraSendMessageRemoteInput = z
     preferredProvider: z.string().min(1).max(64).optional(),
     targetConversationId: z.string().min(1).max(256).optional(),
     attachments: z.array(heySovraRemoteAttachmentSchema).max(HEY_SOVRA_MAX_ATTACHMENTS).optional(),
+    voicePcm16Base64: z.string().min(16).max(2_400_000).optional(),
   })
   .strict();
 
@@ -585,6 +586,8 @@ const heySovraClaimWakeRemoteInput = z
     leaseMs: z.number().int().min(1_000).max(60_000).optional(),
     device: z.enum(['phone', 'watch']).optional(),
     score: z.number().min(-60).max(120).optional(),
+    pcm16Base64: z.string().min(16).max(400_000).optional(),
+    sampleRate: z.number().int().min(8000).max(48000).optional(),
   })
   .strict();
 
