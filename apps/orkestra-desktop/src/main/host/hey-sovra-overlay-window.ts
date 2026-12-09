@@ -106,6 +106,9 @@ function ensureOverlayWindow(): BrowserWindow {
     show: false,
     alwaysOnTop: true,
     acceptFirstMouse: true,
+    // macOS: NSPanel diğer uygulamaların tam ekran alanlarında da süzülür ve uygulamayı
+    // etkinleştirmez; böylece işlem türünü değiştirmeye gerek kalmaz (aşağıya bakın).
+    ...(process.platform === 'darwin' ? { type: 'panel' as const } : {}),
     webPreferences: {
       nodeIntegration: false,
       contextIsolation: true,
@@ -122,7 +125,10 @@ function ensureOverlayWindow(): BrowserWindow {
     win.setAlwaysOnTop(true, 'floating', 1);
   }
   if (typeof win.setVisibleOnAllWorkspaces === 'function') {
-    win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+    // skipTransformProcessType: aksi halde Electron her çağrıda uygulamayı bir anlığına
+    // UIElement'e çevirip geri alır; bu Sovra ana penceresinin tam ekrana geçmesini ve tam
+    // ekrandayken macOS menü çubuğunun çalışmasını bozuyordu.
+    win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true, skipTransformProcessType: true });
   }
   // Şeffaf üst boşluk alttaki uygulamaların tıklamalarını engellemesin.
   applyIgnoreMouseEvents(win, true);

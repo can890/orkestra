@@ -473,10 +473,29 @@ export class MacWakeDaemonController {
 
     await this.fs.writeFile(this.plistPath, plistContent, { encoding: 'utf8', mode: 0o644 });
 
-    // Önce varsa eski örneği sessizce kaldır, sonra yeniden başlat.
+    // Önce varsa eski örneği sessizce kaldır, sonra yeniden başlat. `bootout` eşzamansızdır:
+    // servis tamamen kalkmadan `bootstrap` "5: Input/output error" ile düşer ve dinleyici
+    // kurulumdan sonra hiç açılmıyordu. Bu yüzden kalkmasını bekle ve birkaç kez dene.
     await this.exec('launchctl', ['bootout', this.serviceTarget]).catch(() => {});
+    await this.waitForServiceGone();
     try {
-      await this.exec('launchctl', ['bootstrap', this.domainTarget, this.plistPath]);
+      let lastError: unknown = null;
+      for (let attempt = 0; attempt < 4; attempt += 1) {
+        try {
+          await this.exec('launchctl', ['bootstrap', this.domainTarget, this.plistPath]);
+          lastError = null;
+          break;
+        } catch (bootstrapError) {
+          lastError = bootstrapError;
+          // Hâlâ yüklüyse (ör. başka bir süreç zaten başlattıysa) yeniden başlatmak yeterli.
+          if (await this.isServiceLoaded()) {
+            lastError = null;
+            break;
+          }
+          await new Promise((resolve) => setTimeout(resolve, 500 * (attempt + 1)));
+        }
+      }
+      if (lastError) throw lastError;
       await this.exec('launchctl', ['kickstart', '-k', this.serviceTarget]).catch(() => {});
     } catch (error) {
       const reason = error instanceof Error ? error.message : String(error);
@@ -492,6 +511,23 @@ export class MacWakeDaemonController {
     }
 
     return this.getStatus();
+  }
+
+  private async isServiceLoaded(): Promise<boolean> {
+    try {
+      await this.exec('launchctl', ['print', this.serviceTarget]);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /** `bootout` sonrası servis launchd'den tamamen kalkana kadar (en çok ~3 sn) bekler. */
+  private async waitForServiceGone(): Promise<void> {
+    for (let i = 0; i < 15; i += 1) {
+      if (!(await this.isServiceLoaded())) return;
+      await new Promise((resolve) => setTimeout(resolve, 200));
+    }
   }
 
   async uninstallLaunchAgent(): Promise<MacWakeDaemonStatus> {

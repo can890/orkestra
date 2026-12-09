@@ -191,8 +191,15 @@ describe('MacWakeDaemonController', () => {
       [venvPython]: '# venv python',
     });
 
+    // Gerçek launchd gibi: bootout servisi kaldırır, bootstrap yeniden yükler.
+    let loaded = true;
     const exec = vi.fn(async (_cmd: string, args: readonly string[]) => {
-      if (args[0] === 'print') return { stdout: 'state = running\npid = 5150\n', stderr: '' };
+      if (args[0] === 'bootout') loaded = false;
+      if (args[0] === 'bootstrap') loaded = true;
+      if (args[0] === 'print') {
+        if (!loaded) throw new Error('Could not find service');
+        return { stdout: 'state = running\npid = 5150\n', stderr: '' };
+      }
       return { stdout: '', stderr: '' };
     });
 

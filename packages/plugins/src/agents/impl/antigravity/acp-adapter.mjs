@@ -1581,7 +1581,15 @@ export class AntigravityBridge {
     let adoptedFromTui = false;
     try {
       s = JSON.parse(await readFile(join(this.directory, p.sessionId + '.json'), 'utf8'));
-      if (s.cwd !== p.cwd) throw new Error('Oturum başka bir çalışma klasörüne ait.');
+      if (s.cwd !== p.cwd) {
+        // Sovra konuşmayı geçici bir çalışma klasöründe başlatıp sonra proje klasöründe
+        // açabiliyor; eskiden oturum reddediliyor ve sohbet bağlamı kayboluyordu. Oturum
+        // kimliği Sovra'nın kendi konuşmasına ait olduğundan geçerli yeni klasörü benimse.
+        if (!isAbsolute(p.cwd) || !(await stat(p.cwd).catch(() => null))?.isDirectory())
+          throw new Error('Oturum başka bir çalışma klasörüne ait.');
+        s.cwd = p.cwd;
+        await this.save(p.sessionId, s);
+      }
     } catch (error) {
       if (error?.code !== 'ENOENT') throw error;
       // Terminalde başlatılan yerel agy oturumu: köprü dosyası henüz yoksa brain kaydını doğrula.

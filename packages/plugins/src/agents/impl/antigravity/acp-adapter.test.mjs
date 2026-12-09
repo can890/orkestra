@@ -154,6 +154,16 @@ test('resume preserves the native session but resets permission bypass', async (
   await assert.rejects(b.loadSession({ sessionId: '../escape', cwd: directory }), /Geçersiz/);
   await assert.rejects(b.loadSession({ sessionId, cwd: '/wrong' }), /başka/);
 });
+test('resume adopts a new existing working folder instead of losing the conversation', async (t) => {
+  const { b, sessionId, directory } = await setup(t, []);
+  const moved = await mkdtemp(join(tmpdir(), 'agy-moved-'));
+  t.after(() => rm(moved, { recursive: true, force: true }));
+  await b.loadSession({ sessionId, cwd: moved });
+  assert.equal(b.session(sessionId).cwd, moved);
+  // Yeni klasör kalıcı kaydedilir: bir sonraki açılış da sorunsuz olur.
+  await b.loadSession({ sessionId, cwd: moved });
+  assert.notEqual(moved, directory);
+});
 test('unknown models and overlapping turns are rejected', async (t) => {
   const { b, sessionId } = await setup(t, null);
   await assert.rejects(
