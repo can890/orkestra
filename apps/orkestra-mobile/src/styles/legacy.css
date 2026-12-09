@@ -549,6 +549,92 @@
     color: #7dd3fc;
   }
 
+  .brand-qwen-colab {
+    background: rgba(52, 211, 153, 0.16);
+    border-color: rgba(52, 211, 153, 0.34);
+    color: #6ee7b7;
+  }
+
+  .sv-colab-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin: 0 12px 8px;
+    padding: 7px 10px;
+    border-radius: 12px;
+    border: 1px solid rgba(255, 255, 255, 0.1);
+    background: rgba(255, 255, 255, 0.04);
+    font-size: 12px;
+  }
+
+  .sv-colab-bar-left {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+  }
+
+  .sv-colab-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 999px;
+    flex: none;
+    background: rgba(255, 255, 255, 0.35);
+  }
+
+  .sv-colab-dot.is-running {
+    background: #34d399;
+    box-shadow: 0 0 8px rgba(52, 211, 153, 0.65);
+  }
+
+  .sv-colab-dot.is-busy {
+    background: #38bdf8;
+    animation: pulse 1.2s ease-in-out infinite;
+  }
+
+  .sv-colab-dot.is-error {
+    background: #fb7185;
+  }
+
+  .sv-colab-label {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: var(--text-1, #f3f4f6);
+  }
+
+  .sv-colab-meta {
+    flex: none;
+    font-size: 11px;
+    color: var(--text-3, #9ca3af);
+    background: rgba(255, 255, 255, 0.06);
+    padding: 2px 6px;
+    border-radius: 6px;
+  }
+
+  .sv-colab-btn {
+    flex: none;
+    border-radius: 8px;
+    padding: 4px 10px;
+    font-size: 11px;
+    font-weight: 600;
+    cursor: pointer;
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    background: rgba(255, 255, 255, 0.08);
+    color: #f3f4f6;
+  }
+
+  .sv-colab-btn.is-danger {
+    border-color: rgba(251, 113, 133, 0.35);
+    background: rgba(244, 63, 94, 0.14);
+    color: #fecdd3;
+  }
+
+  .sv-colab-btn:disabled {
+    opacity: 0.55;
+  }
+
   /* ── Dairesel Kota Halkası ve Mini Limit Şeridi ───────────────────────────── */
 
   .quota-ring {

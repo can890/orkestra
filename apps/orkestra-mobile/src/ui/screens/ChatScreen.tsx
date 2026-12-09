@@ -34,6 +34,7 @@ import {
 } from '@/core/conversation-session';
 import { conversationStatus, inboxStatusLabel, isAttentionStatus } from '@/core/inbox';
 import { getCachedChatSync, saveCachedChat } from '@/core/local-cache';
+import { MobileColabQwenBar } from './ColabQwenBar';
 import {
   buildMobileHandoffContext,
   describeHandoffLineage,
@@ -2964,6 +2965,8 @@ function ChatView(props: {
             </button>
           </div>
         ) : null}
+
+        <MobileColabQwenBar api={props.api} providerId={props.providerId} />
 
         <div
           className={`cv-composer${isClosed ? ' is-closed' : ''}${listening ? ' is-listening' : ''}`}

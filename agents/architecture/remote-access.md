@@ -344,6 +344,9 @@ ve PTY, dosya okuma/yazma, ayar değiştirme, proje/görev oluşturma-silme, MCP
 | `conversations.workflows.cancelRun` | `{runId}`; çalışan iş akışını iptal eder |
 | `agents.listMetadata` | Ajan/sağlayıcı listesi (ad, ikon vb.) |
 | `agents.listRemoteCatalog` | Temizlenmiş yerel ajan ve model kataloğu (`id, name, installed, supportsAcp, models[]`; ayar, ortam değişkeni, dosya yolu ve API anahtarı yok) |
+| `agents.colabQwenStatus` | Yerel Colab Qwen 4 çalışma durumu, kredi bakiyesi ve saatlik tüketim bilgisi (`refresh?: boolean`) |
+| `agents.colabQwenStart` | Colab Qwen 4 ekran kartı makinesini arka planda başlatır ve anlık durumu döndürür |
+| `agents.colabQwenStop` | Açık Colab Qwen 4 makinesini ve yerel tüneli hemen durdurup güncel bakiyeyi döndürür |
 | `agents.accountUsage` | `{host, providerId}` salt okunur kullanım |
 | `usageLimits.get` | `{host, providerIds[], force?}` kullanım limitleri |
 | `skills.listRemoteInstalled` | Yerel hostta kurulu yeteneklerin temizlenmiş özeti (`id, name, description?, group?`; dosya yolu yok, kurulum/silme kapalı) |

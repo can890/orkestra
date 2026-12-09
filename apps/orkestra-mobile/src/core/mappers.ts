@@ -165,6 +165,8 @@ const GENERIC_CONVERSATION_TITLES = new Set([
   'grok',
   'kimi',
   'glm',
+  'qwen-colab',
+  'qwen 4 (colab)',
   'opencode',
   'orkestra',
   'orchestra',

@@ -245,6 +245,8 @@ export function providerDisplayName(providerId: string, names?: Record<string, s
       return 'Grok';
     case 'glm':
       return 'GLM';
+    case 'qwen-colab':
+      return 'Qwen 4 (Colab)';
     case 'opencode':
       return 'OpenCode';
     case 'cursor':

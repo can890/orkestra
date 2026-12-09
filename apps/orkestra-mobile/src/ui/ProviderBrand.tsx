@@ -33,6 +33,7 @@ const BRANDS: Record<string, BrandMeta> = {
   grok: { logo: xaiLogo, invertInDark: true, tone: 'brand-grok', short: 'GK' },
   cursor: { logo: cursorLogo, invertInDark: true, tone: 'brand-cursor', short: 'CR' },
   glm: { tone: 'brand-glm', short: 'ZM' },
+  'qwen-colab': { tone: 'brand-qwen-colab', short: 'Q4' },
   gemini: { tone: 'brand-antigravity', short: 'GM' },
 };
 

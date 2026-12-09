@@ -119,6 +119,7 @@ const QUICK_CHAT_PROVIDERS = [
   'kimi',
   'glm',
   'grok',
+  'qwen-colab',
 ] as const;
 
 /** İlk mesajdan kısa görev başlığı: ilk satır, en çok 48 karakter. */

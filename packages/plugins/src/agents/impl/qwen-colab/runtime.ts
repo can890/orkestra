@@ -163,10 +163,12 @@ export function resolveColabBinary(env: Record<string, string | undefined> = pro
 }
 
 export function resolveCachedEngineArchive(
+  cudaArch: string = '120',
   env: Record<string, string | undefined> = process.env
 ): string {
   const home = env.HOME || homedir();
-  return join(home, '.local', 'share', 'sovra-colab-qwen4', 'llama-sm120.tar.gz');
+  const suffix = cudaArch === '80' ? 'llama-sm80.tar.gz' : 'llama-sm120.tar.gz';
+  return join(home, '.local', 'share', 'sovra-colab-qwen4', suffix);
 }
 
 export function parseColabUsage(output: string): {
@@ -421,7 +423,7 @@ async function runProvisionSequence(onProgress?: StatusListener): Promise<ColabQ
     error: null,
   });
 
-  // Mevcut qwen4 oturumu açık mı kontrol et; değilse G4 (yoğunlukta H100) oluştur.
+  // Mevcut qwen4 oturumu açık mı kontrol et; değilse G4 → H100 → A100 sırasıyla dene.
   const sessionsRes = await execFileAsync(colabBin, ['sessions'], { timeoutMs: 25_000 });
   const hasSession =
     sessionsRes.code === 0 && new RegExp(`\\b${COLAB_QWEN_SESSION}\\b`).test(sessionsRes.stdout);
@@ -429,14 +431,16 @@ async function runProvisionSequence(onProgress?: StatusListener): Promise<ColabQ
   if (!hasSession) {
     let opened = false;
     let lastErr = '';
-    for (const gpu of ['G4', 'H100'] as const) {
+    for (const gpu of ['G4', 'H100', 'A100'] as const) {
       checkCancelled();
       notify({
         phase: 'starting_vm',
         stageLabel:
           gpu === 'G4'
             ? 'G4 ekran kartlı Colab makinesi açılıyor (~45 sn)...'
-            : 'Colab G4 şu an yoğun, 80 GB H100 ekran kartı deneniyor...',
+            : gpu === 'H100'
+              ? 'Colab G4 şu an yoğun, 80 GB H100 ekran kartı deneniyor...'
+              : 'G4 ve H100 yoğun, A100 ekran kartı deneniyor...',
         error: null,
       });
       const newRes = await execFileAsync(colabBin, ['new', '-s', COLAB_QWEN_SESSION, '--gpu', gpu], {
@@ -464,7 +468,7 @@ async function runProvisionSequence(onProgress?: StatusListener): Promise<ColabQ
     activeSession: true,
   });
 
-  // Motor VM içinde zaten kurulu mu kontrol et; Blackwell (12.0) ise hazır yedeği yükle, değilse derle.
+  // Motor VM içinde zaten kurulu mu kontrol et; Blackwell (120) veya A100 (80) için hazır yedeği yükle.
   const checkBin = await execFileAsync(
     colabBin,
     [
@@ -473,19 +477,29 @@ async function runProvisionSequence(onProgress?: StatusListener): Promise<ColabQ
       '-s',
       COLAB_QWEN_SESSION,
       '--',
-      'CAP=$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader | head -n1 | tr -d " ."); echo "CAP:$CAP"; test -x /content/llama.cpp/build/bin/llama-server && echo OK',
+      'CAP=$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader | head -n1 | tr -d " ."); VRAM=$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits | head -n1 | tr -d " "); echo "CAP:$CAP VRAM:$VRAM"; test -x /content/llama.cpp/build/bin/llama-server && echo OK',
     ],
     { timeoutMs: 30_000 }
   );
   const capMatch = /CAP:(\d+)/.exec(checkBin.stdout);
+  const vramMatch = /VRAM:(\d+)/.exec(checkBin.stdout);
   const cudaArch = capMatch ? capMatch[1] : '120';
+  const vramMb = vramMatch ? Number(vramMatch[1]) : 96_000;
+  const useCompactQuant = vramMb < 55_000;
+  const modelFiles = useCompactQuant
+    ? ([
+        'Qwen4-35B-A3B-Uncensored-AD-Q5_K_M-00001-of-00002.gguf',
+        'Qwen4-35B-A3B-Uncensored-AD-Q5_K_M-00002-of-00002.gguf',
+        'mmproj-Qwen4-35B-A3B-BF16.gguf',
+      ] as const)
+    : COLAB_QWEN_MODEL_FILES;
 
   if (!checkBin.stdout.includes('OK')) {
-    const cachedArchive = resolveCachedEngineArchive();
-    if (cudaArch === '120' && existsSync(cachedArchive)) {
+    const cachedArchive = resolveCachedEngineArchive(cudaArch);
+    if ((cudaArch === '120' || cudaArch === '80') && existsSync(cachedArchive)) {
       const upRes = await execFileAsync(
         colabBin,
-        ['upload', '-s', COLAB_QWEN_SESSION, cachedArchive, '/tmp/llama-sm120.tar.gz'],
+        ['upload', '-s', COLAB_QWEN_SESSION, cachedArchive, '/tmp/llama-engine.tar.gz'],
         { timeoutMs: 180_000 }
       );
       if (upRes.code !== 0) {
@@ -499,7 +513,7 @@ async function runProvisionSequence(onProgress?: StatusListener): Promise<ColabQ
           '-s',
           COLAB_QWEN_SESSION,
           '--',
-          'mkdir -p /content/llama.cpp/build && tar -xzf /tmp/llama-sm120.tar.gz -C /content/llama.cpp/build && rm -f /tmp/llama-sm120.tar.gz',
+          'mkdir -p /content/llama.cpp/build && tar -xzf /tmp/llama-engine.tar.gz -C /content/llama.cpp/build && rm -f /tmp/llama-engine.tar.gz',
         ],
         { timeoutMs: 60_000 }
       );
@@ -517,12 +531,12 @@ cd /content
 if [ ! -d llama.cpp ]; then git clone --depth 1 https://github.com/ggml-org/llama.cpp.git; fi
 cd llama.cpp
 cmake -B build -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=${cudaArch} -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF
-cmake --build build --config Release --target llama-server -j 48
+cmake --build build --config Release --target llama-server -j $(nproc)
 `;
       const buildRes = await execFileAsync(
         colabBin,
         ['ssh', '--force', '-s', COLAB_QWEN_SESSION, '--', 'bash'],
-        { timeoutMs: 600_000, input: buildScript }
+        { timeoutMs: 900_000, input: buildScript }
       );
       if (buildRes.code !== 0) {
         throw new Error(`Motor derlenemedi: ${(buildRes.stderr || buildRes.stdout).slice(-500)}`);
@@ -539,16 +553,16 @@ cmake --build build --config Release --target llama-server -j 48
   const downloadScript = `
 set -e
 mkdir -p /content/models/qwen4-uncensored
-if [ -f /content/models/qwen4-uncensored/${COLAB_QWEN_MODEL_FILES[0]} ] && [ -f /content/models/qwen4-uncensored/${COLAB_QWEN_MODEL_FILES[1]} ] && [ -f /content/models/qwen4-uncensored/${COLAB_QWEN_MODEL_FILES[2]} ]; then
+if [ -f /content/models/qwen4-uncensored/${modelFiles[0]} ] && [ -f /content/models/qwen4-uncensored/${modelFiles[1]} ] && [ -f /content/models/qwen4-uncensored/${modelFiles[2]} ]; then
   echo "MODEL_ALREADY_PRESENT"
   exit 0
 fi
-export HF_HUB_ENABLE_HF_TRANSFER=1
-pip install -q -U huggingface_hub hf_transfer 2>/dev/null || true
+export HF_XET_HIGH_PERFORMANCE=1
+pip install -q -U huggingface_hub 2>/dev/null || true
 python3 - << 'PY'
 from huggingface_hub import hf_hub_download
 repo = "${COLAB_QWEN_MODEL_REPO}"
-files = ${JSON.stringify(COLAB_QWEN_MODEL_FILES)}
+files = ${JSON.stringify(modelFiles)}
 for f in files:
     hf_hub_download(repo_id=repo, filename=f, local_dir="/content/models/qwen4-uncensored")
 PY
@@ -578,13 +592,13 @@ fi
 pkill -x llama-server || true
 sleep 1
 nohup /content/llama.cpp/build/bin/llama-server \
-  -m /content/models/qwen4-uncensored/${COLAB_QWEN_MODEL_FILES[0]} \
-  --mmproj /content/models/qwen4-uncensored/${COLAB_QWEN_MODEL_FILES[2]} \
+  -m /content/models/qwen4-uncensored/${modelFiles[0]} \
+  --mmproj /content/models/qwen4-uncensored/${modelFiles[2]} \
   -ngl 999 \
   -fa on \
   -ctk q8_0 -ctv q8_0 \
   -c 131072 \
-  -np 4 \
+  -np ${useCompactQuant ? 2 : 4} \
   --host 127.0.0.1 --port ${COLAB_QWEN_PORT} \
   --alias ${COLAB_QWEN_MODEL_ID} \
   --jinja \
@@ -721,10 +735,12 @@ export async function stopColabQwenRuntime(): Promise<ColabQwenStatus> {
   });
 
   stopLocalTunnel();
+  // Başka bir süreçten açılmış yerel 8099 SSH tüneli varsa onu da temizle.
+  await execFileAsync('pkill', ['-f', `127.0.0.1:${COLAB_QWEN_PORT}:127.0.0.1:${COLAB_QWEN_PORT}`], {
+    timeoutMs: 5_000,
+  }).catch(() => undefined);
   const colabBin = resolveColabBinary();
-  await execFileAsync(colabBin, ['stop', '-s', COLAB_QWEN_SESSION], { timeoutMs: 45_000 }).catch(
-    () => undefined
-  );
+  await execFileAsync(colabBin, ['stop', '--all'], { timeoutMs: 45_000 }).catch(() => undefined);
 
   const usageRes = await execFileAsync(colabBin, ['usage'], { timeoutMs: 15_000 }).catch(() => ({
     stdout: '',

@@ -33,7 +33,8 @@ export function ColabQwenControlBar({ providerId }: { providerId: string | null 
   const phase = status?.phase;
 
   useEffect(() => {
-    void fetchStatus(isQwenColabChat);
+    if (!isQwenColabChat) return;
+    void fetchStatus(true);
     const intervalMs = phase && isBusyPhase(phase) ? 2000 : 5000;
     const timer = window.setInterval(() => {
       void fetchStatus(false);
@@ -70,8 +71,8 @@ export function ColabQwenControlBar({ providerId }: { providerId: string | null 
   const stopping = status.phase === 'stopping';
   const hasError = status.phase === 'error';
 
-  // Başka bir yapay zeka sohbetindeyken yalnızca Colab makinesi açık/kuruluyorken göster.
-  if (!isQwenColabChat && !busy && !running && !stopping) {
+  // Yalnızca Qwen 4 (Colab) sohbetinde göster; diğer sağlayıcı sohbetlerinde görünmez.
+  if (!isQwenColabChat) {
     return null;
   }
 
@@ -97,12 +98,12 @@ export function ColabQwenControlBar({ providerId }: { providerId: string | null 
 
         <span className="truncate text-foreground/90">
           {running
-            ? 'Colab G4 Aktif'
+            ? status.stageLabel || 'Colab Aktif'
             : busy || stopping
               ? status.stageLabel
               : hasError
                 ? status.error || status.stageLabel
-                : 'Colab G4 kapalı · Görev gönderdiğinde otomatik kurulur (~3 dk)'}
+                : 'Colab kapalı · Görev gönderdiğinde otomatik kurulur (~3 dk)'}
         </span>
 
         {(balanceLabel || rateLabel) && (
