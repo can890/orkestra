@@ -52,9 +52,9 @@ describe('resolveTvAppTarget', () => {
     );
     expect(resolveTvAppTarget('Disney+')?.packageName).toBe('com.disney.disneyplus');
     expect(resolveTvAppTarget('Spotify')?.packageName).toBe('com.spotify.tv.android');
-    expect(resolveTvAppTarget('Exxen')?.packageName).toBe('com.exxen.android.tv');
-    expect(resolveTvAppTarget('TOD TV')?.packageName).toBe('com.digiturk.tod.tv');
-    expect(resolveTvAppTarget('beIN Connect')?.packageName).toBe('com.digiturk.beinconnect.tv');
+    expect(resolveTvAppTarget('Exxen')?.packageName).toBe('com.exxen.android');
+    expect(resolveTvAppTarget('TOD TV')?.packageName).toBe('com.beonetv.tod');
+    expect(resolveTvAppTarget('beIN Connect')?.packageName).toBe('com.digiturk.iq.mobil');
     expect(resolveTvAppTarget('bilinmeyen-uygulama')).toBeNull();
   });
 });
@@ -150,12 +150,13 @@ describe('HeySovraEcosystemActions — TV Kontrol', () => {
     const actions = new HeySovraEcosystemActions({
       fetchFn,
       execFile,
+      sleep: async () => {},
       resolveBinary: (name) => (name === 'adb' ? '/opt/homebrew/bin/adb' : null),
     });
 
     const health = await actions.tvControl({ action: 'health' });
     expect(health.ok).toBe(true);
-    expect(health.summary).toContain('ADB');
+    expect(health.data?.adb).toBe(true);
 
     const app = await actions.tvControl({ action: 'open_app', app: 'Netflix' });
     expect(app.ok).toBe(true);
@@ -173,7 +174,7 @@ describe('HeySovraEcosystemActions — TV Kontrol', () => {
         'android.intent.category.LEANBACK_LAUNCHER',
         '1',
       ],
-      expect.objectContaining({ timeoutMs: 2_500 })
+      expect.any(Object)
     );
 
     const offlineActions = new HeySovraEcosystemActions({

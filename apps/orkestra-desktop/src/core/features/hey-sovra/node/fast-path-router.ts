@@ -1,5 +1,6 @@
 import type { HeySovraChannel } from '@core/features/hey-sovra/api/contract';
 import type { CommandHubActionCall } from './command-hub';
+import { resolveTvAppTarget } from './ecosystem-actions';
 import { detectPermissionVoiceReply } from './safety-gate';
 
 export type FastPathMatchInput = {
@@ -152,13 +153,17 @@ function matchTvAction(cmd: string): CommandHubActionCall | null {
     return { action: 'tv_control', args: { action: 'play_pause' } };
   }
 
-  const tvAppMatch = cmd.match(/^(?:tv\s*de|tvde|televizyonda)\s+(.+?)\s+ac$/);
+  const tvAppMatch = cmd.match(/^(?:tv\s*de|tvde|televizyonda)\s+(.+?)\s+(?:ac|baslat|calistir)$/);
   if (tvAppMatch?.[1]) {
     const appQuery = tvAppMatch[1].trim();
     for (const [pattern, canonical] of TV_APP_ALIASES) {
       if (pattern.test(appQuery)) {
         return { action: 'tv_control', args: { action: 'open_app', app: canonical } };
       }
+    }
+    const mapping = resolveTvAppTarget(appQuery);
+    if (mapping && appQuery.split(' ').length <= 4) {
+      return { action: 'tv_control', args: { action: 'open_app', app: mapping.displayName } };
     }
   }
   return null;
@@ -352,6 +357,81 @@ export function matchYoutubePlay(cmd: string): CommandHubActionCall | null {
   };
 }
 
+const TV_WORD_RE = /^(?:tv|tvde|tvden|tvyi|tvye|televizyon|televizyonda|televizyondan|televizyonu|televizyona)$/;
+const TV_MEDIA_PLAY_VERBS = new Set(['ac', 'oynat', 'baslat', 'cal', 'izlet', 'dinlet', 'goster', 'koy']);
+
+/**
+ * "TV'de YouTube'dan X'i aç", "TV'de Spotify'dan X çal", "TV'de Tarkan şarkısı çal" gibi
+ * televizyon medya isteklerini LLM'e gitmeden tv_control eylemine çevirir.
+ */
+export function matchTvMediaPlay(cmd: string): CommandHubActionCall | null {
+  const words = cmd.split(' ').filter(Boolean);
+  if (!words.some((w) => TV_WORD_RE.test(w))) return null;
+  let app: 'youtube' | 'youtube_music' | 'spotify' | null = null;
+  const rest: string[] = [];
+  for (let i = 0; i < words.length; i++) {
+    const w = words[i] as string;
+    const next = words[i + 1] ?? '';
+    if (TV_WORD_RE.test(w)) {
+      if (APOSTROPHE_SUFFIX_WORDS.has(next)) i++;
+      continue;
+    }
+    if (YOUTUBE_WORD_RE.test(w)) {
+      if (/^(?:music|muzik|muzigi|musik)$/.test(next)) {
+        app = 'youtube_music';
+        i++;
+        if (APOSTROPHE_SUFFIX_WORDS.has(words[i + 1] ?? '')) i++;
+      } else {
+        app = app ?? 'youtube';
+        if (APOSTROPHE_SUFFIX_WORDS.has(next)) i++;
+      }
+      continue;
+    }
+    if (/^(?:spotify|spotifay|spotfy|spoti)(?:den|dan|de|da|ten|tan|te|ta)?$/.test(w)) {
+      app = 'spotify';
+      if (APOSTROPHE_SUFFIX_WORDS.has(next)) i++;
+      continue;
+    }
+    rest.push(w);
+  }
+  const tokens = rest;
+  while (tokens.length > 0 && YOUTUBE_LEAD_FILLERS.has(tokens[0] as string)) tokens.shift();
+  let verb = '';
+  let musicNoun = false;
+  while (tokens.length > 0) {
+    const last = tokens[tokens.length - 1] as string;
+    if (TV_MEDIA_PLAY_VERBS.has(last) || YOUTUBE_TRAIL_VERBS.has(last)) {
+      verb = verb || last;
+      tokens.pop();
+      continue;
+    }
+    if (/^(?:sarkisini|sarkiyi|sarkisi|sarki|sarkilarini|muzik|muzigi|parcasini|albumunu|calma)$/.test(last)) {
+      musicNoun = true;
+      tokens.pop();
+      continue;
+    }
+    if (YOUTUBE_TRAIL_NOUNS.has(last) || YOUTUBE_LEAD_FILLERS.has(last)) {
+      tokens.pop();
+      continue;
+    }
+    break;
+  }
+  while (tokens.length > 1 && APOSTROPHE_SUFFIX_WORDS.has(tokens[tokens.length - 1] as string)) tokens.pop();
+  const query = tokens.join(' ').trim();
+  if (!verb || !query || tokens.length > 10) return null;
+  if (tokens.some((t) => TV_MEDIA_PLAY_VERBS.has(t))) return null;
+  if (app === 'youtube') {
+    return { action: 'tv_control', args: { action: 'youtube_play', query } };
+  }
+  if (app === 'spotify') {
+    return { action: 'tv_control', args: { action: 'music_play', app: 'spotify', query } };
+  }
+  if (app === 'youtube_music' || musicNoun || verb === 'cal' || verb === 'dinlet') {
+    return { action: 'tv_control', args: { action: 'music_play', app: 'youtube music', query } };
+  }
+  return null;
+}
+
 export function matchFastPath(input: FastPathMatchInput): FastPathMatch | null {
   const raw = input.userText.trim();
   if (!raw) return null;
@@ -395,6 +475,12 @@ export function matchFastPath(input: FastPathMatchInput): FastPathMatch | null {
 
   const cmd = stripVocativePrefix(foldedFull);
   if (!cmd) return null;
+
+  // TV'de YouTube / Spotify / şarkı isteği LLM'siz anında çalışır.
+  const tvMediaCall = matchTvMediaPlay(cmd);
+  if (tvMediaCall) {
+    return { kind: 'action_call', actionCall: tvMediaCall };
+  }
 
   // YouTube'da tek video açma ("git", "ve" gibi sözcükler içerse de) LLM'siz anında çalışır.
   const youtubeCall = matchYoutubePlay(cmd);

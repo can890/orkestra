@@ -27,21 +27,89 @@ export type EcosystemActionResult = {
   readonly data?: Record<string, unknown>;
 };
 
-export type TvControlAction =
-  | 'health'
-  | 'power_on'
+export type TvKeyAction =
   | 'power_off'
-  | 'open_app'
   | 'volume_up'
   | 'volume_down'
   | 'mute'
   | 'play_pause'
+  | 'play'
+  | 'pause'
+  | 'stop'
+  | 'next'
+  | 'previous'
+  | 'fast_forward'
+  | 'rewind'
   | 'home'
-  | 'back';
+  | 'back'
+  | 'up'
+  | 'down'
+  | 'left'
+  | 'right'
+  | 'ok'
+  | 'menu'
+  | 'channel_up'
+  | 'channel_down'
+  | 'input_source';
+
+export type TvControlAction =
+  | 'health'
+  | 'power_on'
+  | 'open_app'
+  | 'youtube_play'
+  | 'music_play'
+  | 'volume_set'
+  | 'type_text'
+  | 'list_apps'
+  | 'unmute'
+  | TvKeyAction;
+
+export const TV_CONTROL_ACTIONS: ReadonlySet<TvControlAction> = new Set<TvControlAction>([
+  'health',
+  'power_on',
+  'open_app',
+  'youtube_play',
+  'music_play',
+  'volume_set',
+  'type_text',
+  'list_apps',
+  'unmute',
+  'power_off',
+  'volume_up',
+  'volume_down',
+  'mute',
+  'play_pause',
+  'play',
+  'pause',
+  'stop',
+  'next',
+  'previous',
+  'fast_forward',
+  'rewind',
+  'home',
+  'back',
+  'up',
+  'down',
+  'left',
+  'right',
+  'ok',
+  'menu',
+  'channel_up',
+  'channel_down',
+  'input_source',
+]);
 
 export type TvControlRequest = {
   readonly action: TvControlAction;
   readonly app?: string;
+  /** youtube_play / music_play için aranacak video, şarkı veya sanatçı. */
+  readonly query?: string;
+  /** volume_set için 0-100 hedef seviye. */
+  readonly level?: number;
+  /** Tuş eylemlerinde kaç kez basılacağı (ör. "sesi 10 kademe aç"). */
+  readonly repeat?: number;
+  /** type_text için yazılacak metin. */
+  readonly text?: string;
 };
 
 export type SystemCockpitTarget = 'all' | 'huawei' | 'cansellerai' | 'dropnio' | 'merce' | 'hermes';
@@ -82,6 +150,8 @@ export type EcosystemActionsDeps = {
   readonly tvKopruUrl?: string;
   readonly tvBekciUrl?: string;
   readonly tvAdbTarget?: string;
+  /** Testlerde bekleme süresini kısaltmak için enjekte edilebilir. */
+  readonly sleep?: (ms: number) => Promise<void>;
   readonly dropnioUrl?: string;
   readonly merceHealthUrl?: string;
   readonly canselleraiHealthUrl?: string;
@@ -100,6 +170,7 @@ export const DEFAULT_DROPNIO_URL = 'http://127.0.0.1:5100/';
 const DEFAULT_HUAWEI_SSH_HOST = 'huawei';
 
 const TV_TIMEOUT_MS = 2_500;
+const TV_ADB_TIMEOUT_MS = 6_000;
 const COCKPIT_HTTP_TIMEOUT_MS = 2_000;
 const COCKPIT_SSH_TIMEOUT_MS = 3_000;
 const GMAIL_TIMEOUT_MS = 8_000;
@@ -136,100 +207,227 @@ type TvAppMapping = {
   readonly packageName: string;
 };
 
-const TV_APP_MAPPINGS: Readonly<Record<string, TvAppMapping>> = {
-  youtube: {
-    displayName: 'YouTube',
-    canonicalKey: 'youtube',
-    packageName: 'com.google.android.youtube.tv',
-  },
-  yt: {
-    displayName: 'YouTube',
-    canonicalKey: 'youtube',
-    packageName: 'com.google.android.youtube.tv',
-  },
-  netflix: {
-    displayName: 'Netflix',
-    canonicalKey: 'netflix',
-    packageName: 'com.netflix.ninja',
-  },
-  prime: {
-    displayName: 'Prime Video',
-    canonicalKey: 'prime',
-    packageName: 'com.amazon.amazonvideo.livingroom',
-  },
-  'prime video': {
-    displayName: 'Prime Video',
-    canonicalKey: 'prime',
-    packageName: 'com.amazon.amazonvideo.livingroom',
-  },
-  'amazon prime': {
-    displayName: 'Prime Video',
-    canonicalKey: 'prime',
-    packageName: 'com.amazon.amazonvideo.livingroom',
-  },
-  disney: {
-    displayName: 'Disney+',
-    canonicalKey: 'disney',
-    packageName: 'com.disney.disneyplus',
-  },
-  'disney+': {
-    displayName: 'Disney+',
-    canonicalKey: 'disney',
-    packageName: 'com.disney.disneyplus',
-  },
-  'disney plus': {
-    displayName: 'Disney+',
-    canonicalKey: 'disney',
-    packageName: 'com.disney.disneyplus',
-  },
-  spotify: {
-    displayName: 'Spotify',
-    canonicalKey: 'spotify',
-    packageName: 'com.spotify.tv.android',
-  },
-  exxen: {
-    displayName: 'Exxen',
-    canonicalKey: 'exxen',
-    packageName: 'com.exxen.android.tv',
-  },
-  tod: {
-    displayName: 'TOD',
-    canonicalKey: 'tod',
-    packageName: 'com.digiturk.tod.tv',
-  },
-  'tod tv': {
-    displayName: 'TOD',
-    canonicalKey: 'tod',
-    packageName: 'com.digiturk.tod.tv',
-  },
-  bein: {
-    displayName: 'beIN CONNECT',
-    canonicalKey: 'bein',
-    packageName: 'com.digiturk.beinconnect.tv',
-  },
-  'bein connect': {
-    displayName: 'beIN CONNECT',
-    canonicalKey: 'bein',
-    packageName: 'com.digiturk.beinconnect.tv',
-  },
-  'bein sports': {
-    displayName: 'beIN CONNECT',
-    canonicalKey: 'bein',
-    packageName: 'com.digiturk.beinconnect.tv',
-  },
+type TvAppCatalogEntry = {
+  readonly displayName: string;
+  readonly canonicalKey: string;
+  /** ASCII'ye katlanmış Türkçe/İngilizce söyleyiş biçimleri. */
+  readonly aliases: readonly string[];
+  /** Öncelik sırasıyla aday paketler (TV'de kurulu olan ilk aday açılır). */
+  readonly packages: readonly string[];
 };
 
-const TV_KEYCODE_MAP: Readonly<
-  Record<Exclude<TvControlAction, 'health' | 'power_on' | 'open_app'>, { keycode: string; labelTr: string }>
-> = {
-  power_off: { keycode: 'KEYCODE_SLEEP', labelTr: 'Televizyon uyku moduna alındı.' },
-  volume_up: { keycode: 'KEYCODE_VOLUME_UP', labelTr: 'Televizyon sesi yükseltildi.' },
-  volume_down: { keycode: 'KEYCODE_VOLUME_DOWN', labelTr: 'Televizyon sesi kısıldı.' },
-  mute: { keycode: 'KEYCODE_VOLUME_MUTE', labelTr: 'Televizyon sessize alındı veya sesi açıldı.' },
-  play_pause: { keycode: 'KEYCODE_MEDIA_PLAY_PAUSE', labelTr: 'Televizyonda oynatma durumu değiştirildi.' },
-  home: { keycode: 'KEYCODE_HOME', labelTr: 'Televizyon ana ekranına dönüldü.' },
-  back: { keycode: 'KEYCODE_BACK', labelTr: 'Televizyonda geri tuşuna basıldı.' },
+/** Evdeki TCL Google TV'de (Android 14) doğrulanmış paket adlarıyla uygulama kataloğu. */
+const TV_APP_CATALOG: readonly TvAppCatalogEntry[] = [
+  {
+    displayName: 'YouTube Music',
+    canonicalKey: 'youtube_music',
+    aliases: ['youtube music', 'youtube muzik', 'yt music', 'youtube musik', 'youtube muzigi'],
+    packages: ['com.google.android.youtube.tvmusic'],
+  },
+  {
+    displayName: 'YouTube',
+    canonicalKey: 'youtube',
+    aliases: ['youtube', 'yt', 'yutub', 'yutup', 'youtub'],
+    packages: ['com.google.android.youtube.tv'],
+  },
+  {
+    displayName: 'Netflix',
+    canonicalKey: 'netflix',
+    aliases: ['netflix', 'netfliks', 'netflik'],
+    packages: ['com.netflix.ninja'],
+  },
+  {
+    displayName: 'Prime Video',
+    canonicalKey: 'prime',
+    aliases: ['prime video', 'amazon prime', 'prime', 'amazon'],
+    packages: ['com.amazon.amazonvideo.livingroom'],
+  },
+  {
+    displayName: 'Disney+',
+    canonicalKey: 'disney',
+    aliases: ['disney plus', 'disney+', 'disney', 'dizni'],
+    packages: ['com.disney.disneyplus'],
+  },
+  {
+    displayName: 'Spotify',
+    canonicalKey: 'spotify',
+    aliases: ['spotify', 'spotifay', 'spotfy', 'spoti'],
+    packages: ['com.spotify.tv.android'],
+  },
+  {
+    displayName: 'Exxen',
+    canonicalKey: 'exxen',
+    aliases: ['exxen', 'eksen', 'exen'],
+    packages: ['com.exxen.android', 'com.exxen.android.tv'],
+  },
+  {
+    displayName: 'TOD',
+    canonicalKey: 'tod',
+    aliases: ['tod tv', 'tod'],
+    packages: ['com.beonetv.tod', 'com.digiturk.tod.tv'],
+  },
+  {
+    displayName: 'beIN CONNECT',
+    canonicalKey: 'bein',
+    aliases: ['bein connect', 'bein sports', 'bein', 'digiturk', 'bein konnekt'],
+    packages: ['com.digiturk.iq.mobil', 'com.digiturk.beinconnect.tv'],
+  },
+  {
+    displayName: 'S Sport Plus',
+    canonicalKey: 'ssport',
+    aliases: ['s sport plus', 's sport', 'ssport', 'es sport', 'sspor'],
+    packages: ['com.ssportplus.dice'],
+  },
+  {
+    displayName: 'TV+',
+    canonicalKey: 'tvplus',
+    aliases: ['tv plus', 'tv+', 'tvplus', 'turkcell tv', 'turkcell'],
+    packages: ['com.turkcell.ott'],
+  },
+  {
+    displayName: 'iQIYI',
+    canonicalKey: 'iqiyi',
+    aliases: ['iqiyi', 'ikiyi', 'aykiyi'],
+    packages: ['com.iqiyi.i18n.tv'],
+  },
+  {
+    displayName: 'Canlı TV',
+    canonicalKey: 'live_tv',
+    aliases: ['canli tv', 'canli yayin', 'tv kanallari', 'kanallar', 'televizyon kanallari', 'anten', 'uydu'],
+    packages: ['com.tcl.tv'],
+  },
+  {
+    displayName: 'Medya Merkezi',
+    canonicalKey: 'media',
+    aliases: ['medya merkezi', 'medya', 'usb', 'flas bellek', 'galeri'],
+    packages: ['com.tcl.ui_mediaCenter', 'com.tcl.gallery'],
+  },
+  {
+    displayName: 'Play Store',
+    canonicalKey: 'play_store',
+    aliases: ['play store', 'google play', 'play market', 'market'],
+    packages: ['com.android.vending'],
+  },
+  {
+    displayName: 'Ayarlar',
+    canonicalKey: 'settings',
+    aliases: ['ayarlar', 'ayar', 'settings'],
+    packages: ['com.android.tv.settings'],
+  },
+  {
+    displayName: 'Senkro',
+    canonicalKey: 'senkro',
+    aliases: ['senkro'],
+    packages: ['com.senkro.mobile'],
+  },
+  {
+    displayName: 'TV Bekçi',
+    canonicalKey: 'tv_bekci',
+    aliases: ['tv bekci', 'bekci'],
+    packages: ['com.selim.tvkontrol.bekci'],
+  },
+];
+
+const TV_KEYCODE_MAP: Readonly<Record<TvKeyAction, { keycode: string; labelTr: string; repeat?: number }>> = {
+  power_off: { keycode: 'KEYCODE_SLEEP', labelTr: 'Televizyonu kapattım.' },
+  volume_up: { keycode: 'KEYCODE_VOLUME_UP', labelTr: 'Televizyonun sesini açtım.', repeat: 5 },
+  volume_down: { keycode: 'KEYCODE_VOLUME_DOWN', labelTr: 'Televizyonun sesini kıstım.', repeat: 5 },
+  mute: { keycode: 'KEYCODE_VOLUME_MUTE', labelTr: 'Televizyonun sesini kapattım.' },
+  play_pause: { keycode: 'KEYCODE_MEDIA_PLAY_PAUSE', labelTr: 'Televizyonda oynat/duraklat yaptım.' },
+  play: { keycode: 'KEYCODE_MEDIA_PLAY', labelTr: 'Televizyonda oynatmayı sürdürdüm.' },
+  pause: { keycode: 'KEYCODE_MEDIA_PAUSE', labelTr: 'Televizyonda duraklattım.' },
+  stop: { keycode: 'KEYCODE_MEDIA_STOP', labelTr: 'Televizyonda oynatmayı durdurdum.' },
+  next: { keycode: 'KEYCODE_MEDIA_NEXT', labelTr: 'Televizyonda sonrakine geçtim.' },
+  previous: { keycode: 'KEYCODE_MEDIA_PREVIOUS', labelTr: 'Televizyonda öncekine döndüm.' },
+  fast_forward: { keycode: 'KEYCODE_MEDIA_FAST_FORWARD', labelTr: 'Televizyonda ileri sardım.' },
+  rewind: { keycode: 'KEYCODE_MEDIA_REWIND', labelTr: 'Televizyonda geri sardım.' },
+  home: { keycode: 'KEYCODE_HOME', labelTr: 'Televizyon ana ekranına döndüm.' },
+  back: { keycode: 'KEYCODE_BACK', labelTr: 'Televizyonda geri tuşuna bastım.' },
+  up: { keycode: 'KEYCODE_DPAD_UP', labelTr: 'Yukarı gittim.' },
+  down: { keycode: 'KEYCODE_DPAD_DOWN', labelTr: 'Aşağı gittim.' },
+  left: { keycode: 'KEYCODE_DPAD_LEFT', labelTr: 'Sola gittim.' },
+  right: { keycode: 'KEYCODE_DPAD_RIGHT', labelTr: 'Sağa gittim.' },
+  ok: { keycode: 'KEYCODE_DPAD_CENTER', labelTr: 'Seçtim.' },
+  menu: { keycode: 'KEYCODE_MENU', labelTr: 'Menüyü açtım.' },
+  channel_up: { keycode: 'KEYCODE_CHANNEL_UP', labelTr: 'Sonraki kanala geçtim.' },
+  channel_down: { keycode: 'KEYCODE_CHANNEL_DOWN', labelTr: 'Önceki kanala geçtim.' },
+  input_source: { keycode: 'KEYCODE_TV_INPUT', labelTr: 'Giriş kaynağı menüsünü açtım.' },
 };
+
+/** "Netflix'i", "YouTube uygulamasını aç" gibi söyleyişlerden yalın uygulama adını çıkarır. */
+function cleanTvAppName(rawApp: string): string {
+  return foldAscii(rawApp)
+    .replace(/['’`]/g, ' ')
+    .replace(/[^a-z0-9+\s]/g, ' ')
+    .replace(/\b(uygulamasini|uygulamasi|uygulama|app|programini|programi|ac|acar misin|baslat|calistir|tvde|tv de|televizyonda)\b/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .replace(/\s+(i|u|yi|yu|ı|ni|nu|a|e|ya|ye)$/, '')
+    .trim();
+}
+
+function findCatalogEntry(rawApp: string): TvAppCatalogEntry | null {
+  const name = cleanTvAppName(rawApp);
+  if (!name) return null;
+  for (const entry of TV_APP_CATALOG) {
+    if (entry.aliases.includes(name)) return entry;
+  }
+  // En uzun eşleşen takma ad kazanır ("youtube music" > "youtube").
+  let best: { entry: TvAppCatalogEntry; len: number } | null = null;
+  for (const entry of TV_APP_CATALOG) {
+    for (const alias of entry.aliases) {
+      if (alias.length < 3) continue;
+      const hit = name === alias || name.startsWith(`${alias} `) || name.includes(` ${alias}`) || name.startsWith(alias);
+      if (hit && (!best || alias.length > best.len)) best = { entry, len: alias.length };
+    }
+  }
+  return best?.entry ?? null;
+}
+
+/** Türkçe/İngilizce uygulama adlarını Android TV paket adlarıyla eşler (TV'deki kurulu listeye bakmadan). */
+export function resolveTvAppTarget(rawApp: string): TvAppMapping | null {
+  const entry = findCatalogEntry(rawApp);
+  if (!entry) return null;
+  return {
+    displayName: entry.displayName,
+    canonicalKey: entry.canonicalKey,
+    packageName: entry.packages[0] as string,
+  };
+}
+
+/**
+ * `dumpsys media_session` çıktısında verilen paketin oturum durumunu döndürür
+ * (PLAYING, PAUSED, BUFFERING, NONE…); oturum yoksa `null`.
+ */
+export function readTvMediaSessionState(dump: string, packageName: string): string | null {
+  const marker = `package=${packageName}`;
+  const idx = dump.indexOf(marker);
+  if (idx < 0) return null;
+  const nextIdx = dump.indexOf('package=', idx + marker.length);
+  const block = dump.slice(idx, nextIdx > idx ? nextIdx : idx + 2_000);
+  const match = /state=PlaybackState \{state=([A-Z_]+)/.exec(block);
+  return match?.[1] ?? null;
+}
+
+/** `input text` için güvenli ASCII metin (boşluklar %s); Türkçe harfler katlanır. */
+export function toTvInputText(raw: string): string {
+  return foldAscii(raw)
+    .replace(/[^a-z0-9 .,@_-]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 120)
+    .replace(/ /g, '%s');
+}
+
+const TV_SHELL_SAFE_URL_RE = /^(?:https:\/\/|spotify:)[A-Za-z0-9:/?=&%._~+-]+$/;
+const TV_YOUTUBE_VIDEO_ID_RE = /"videoId":"([A-Za-z0-9_-]{11})"/;
+
+function encodeStrict(value: string): string {
+  return encodeURIComponent(value).replace(
+    /[!'()*]/g,
+    (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`
+  );
+}
 
 function foldAscii(raw: string): string {
   return raw
@@ -288,6 +486,7 @@ function defaultResolveBinary(name: string): string | null {
       '/usr/local/bin',
       '/usr/bin',
       join(home, 'Library', 'Android', 'sdk', 'platform-tools'),
+      join(home, 'Android', 'Sdk', 'platform-tools'),
     ]),
   ];
   for (const dir of dirs) {
@@ -349,17 +548,6 @@ async function fetchWithTimeout(
   }
 }
 
-/** Türkçe/İngilizce uygulama adlarını Android TV paket adlarıyla eşler. */
-export function resolveTvAppTarget(rawApp: string): TvAppMapping | null {
-  const folded = foldAscii(rawApp);
-  if (!folded) return null;
-  const direct = TV_APP_MAPPINGS[folded];
-  if (direct) return direct;
-  for (const [alias, mapping] of Object.entries(TV_APP_MAPPINGS)) {
-    if (folded.includes(alias)) return mapping;
-  }
-  return null;
-}
 
 type HuaweiVitalsSnapshot = {
   readonly reachable: boolean;
@@ -615,9 +803,386 @@ export class HeySovraEcosystemActions {
     };
   }
 
-  // 2. TV KONTROL SESLİ KUMANDA (tv-kopru -> TV Bekçi -> yerel ADB)
+  // 2. TV KONTROL SESLİ KUMANDA (doğrudan ADB -> tv-kopru / TV Bekçi yedeği)
 
+  /**
+   * Evdeki Google TV'yi sesle yönetir. Önce kablosuz ADB (en hızlı ve tam yetenekli yol;
+   * bağlantı düşmüşse kendini yeniden bağlar, TV uyuyorsa önce uyandırır); ADB yoksa
+   * tv-kopru / TV Bekçi HTTP köprülerine düşer.
+   */
   async tvControl(request: TvControlRequest): Promise<EcosystemActionResult> {
+    if (request.action === 'health') {
+      const adbOk = await this.isTvAdbReachable();
+      if (adbOk) {
+        const awake = await this.readTvAwake();
+        return {
+          ok: true,
+          summary: awake
+            ? 'Televizyon açık ve komut göndermeye hazır.'
+            : 'Televizyon uyku modunda ama bağlı; "televizyonu aç" dersen uyandırırım.',
+          data: { adb: true, awake },
+        };
+      }
+      return this.tvControlViaBridges(request);
+    }
+
+    if (!(await this.isTvAdbReachable())) {
+      if (['power_on', 'open_app', 'power_off', 'volume_up', 'volume_down', 'mute', 'play_pause', 'home', 'back'].includes(request.action)) {
+        return this.tvControlViaBridges(request);
+      }
+      return {
+        ok: false,
+        summary: 'Televizyona şu an ulaşılamıyor; TV prize takılı ve aynı ağdayken tekrar dene.',
+      };
+    }
+
+    switch (request.action) {
+      case 'power_on': {
+        const wasAwake = await this.readTvAwake();
+        if (!wasAwake) await this.tvKey('KEYCODE_WAKEUP');
+        return {
+          ok: true,
+          summary: wasAwake ? 'Televizyon zaten açık.' : 'Televizyonu açtım.',
+          data: { via: 'adb', action: 'power_on' },
+        };
+      }
+      case 'open_app':
+        return this.tvOpenApp(request.app ?? '');
+      case 'youtube_play':
+        return this.tvYoutubePlay(request.query ?? '', false);
+      case 'music_play': {
+        const appName = cleanTvAppName(request.app ?? '');
+        if (/spotif|spoti/.test(appName)) return this.tvSpotifySearch(request.query ?? '');
+        return this.tvYoutubePlay(request.query ?? '', true);
+      }
+      case 'volume_set':
+        return this.tvVolumeSet(request.level);
+      case 'type_text':
+        return this.tvTypeText(request.text ?? request.query ?? '');
+      case 'list_apps':
+        return this.tvListApps();
+      case 'mute':
+      case 'unmute':
+        return this.tvSetMuted(request.action === 'mute');
+      default:
+        break;
+    }
+
+    const keySpec = TV_KEYCODE_MAP[request.action as TvKeyAction];
+    if (!keySpec) {
+      return { ok: false, summary: 'Bu televizyon komutunu anlayamadım.' };
+    }
+    if (request.action !== 'power_off') await this.ensureTvAwake();
+    const repeat = Math.max(1, Math.min(30, Math.round(request.repeat ?? keySpec.repeat ?? 1)));
+    const ok = await this.tvKey(keySpec.keycode, repeat);
+    return ok
+      ? { ok: true, summary: keySpec.labelTr, data: { via: 'adb', keycode: keySpec.keycode, repeat } }
+      : { ok: false, summary: 'Televizyona komut gönderilemedi; birazdan tekrar dene.' };
+  }
+
+  private tvSleep(ms: number): Promise<void> {
+    return this.deps.sleep ? this.deps.sleep(ms) : new Promise((resolve) => setTimeout(resolve, ms));
+  }
+
+  /** `adb -s <TV> ...` çalıştırır; bağlantı düşmüşse bir kez `adb connect` ile toparlar. */
+  private async tvAdb(args: readonly string[], timeoutMs = TV_ADB_TIMEOUT_MS): Promise<EcosystemExecResult | null> {
+    const adbBin = this.resolveBinary('adb');
+    if (!adbBin || !this.tvAdbTarget) return null;
+    const run = () => this.execFile(adbBin, ['-s', this.tvAdbTarget, ...args], { timeoutMs });
+    let res = await run();
+    if (
+      !res.ok &&
+      /not found|offline|unauthori|no devices|closed|refused|cannot connect|failed to connect|protocol fault|device .* not/i.test(
+        `${res.stderr} ${res.stdout}`
+      )
+    ) {
+      await this.execFile(adbBin, ['connect', this.tvAdbTarget], { timeoutMs: 5_000 });
+      res = await run();
+    }
+    return res;
+  }
+
+  private async isTvAdbReachable(): Promise<boolean> {
+    const res = await this.tvAdb(['get-state'], TV_TIMEOUT_MS);
+    return Boolean(res?.ok && res.stdout.trim() === 'device');
+  }
+
+  private async readTvAwake(): Promise<boolean> {
+    const res = await this.tvAdb(['shell', 'dumpsys power | grep mWakefulness=']);
+    return Boolean(res?.ok && /mWakefulness=Awake/.test(res.stdout));
+  }
+
+  /** TV uykudaysa uyandırır ve arayüzün gelmesini bekler. */
+  private async ensureTvAwake(): Promise<void> {
+    if (await this.readTvAwake()) return;
+    await this.tvKey('KEYCODE_WAKEUP');
+    await this.tvSleep(2_500);
+  }
+
+  private async tvKey(keycode: string, repeat = 1): Promise<boolean> {
+    const keys = Array.from({ length: Math.max(1, repeat) }, () => keycode);
+    const res = await this.tvAdb(['shell', 'input', 'keyevent', ...keys]);
+    return Boolean(res?.ok);
+  }
+
+  /** TV'de başlatılabilir (Leanback/launcher) uygulama paketleri; 10 dk önbelleklenir. */
+  private tvPackagesCache: { at: number; packages: string[] } | null = null;
+
+  private async listTvLaunchablePackages(): Promise<string[]> {
+    if (this.tvPackagesCache && this.now() - this.tvPackagesCache.at < 10 * 60_000) {
+      return this.tvPackagesCache.packages;
+    }
+    const res = await this.tvAdb(
+      ['shell', 'cmd package query-activities --brief -a android.intent.action.MAIN -c android.intent.category.LEANBACK_LAUNCHER'],
+      6_000
+    );
+    const packages = res?.ok
+      ? [
+          ...new Set(
+            res.stdout
+              .split('\n')
+              .map((line) => line.trim())
+              .filter((line) => line.includes('/'))
+              .map((line) => line.split('/')[0] as string)
+              .filter((pkg) => /^[A-Za-z0-9._]+$/.test(pkg))
+          ),
+        ]
+      : [];
+    if (packages.length > 0) this.tvPackagesCache = { at: this.now(), packages };
+    return packages;
+  }
+
+  /** Uygulama adını TV'de kurulu pakete çözer: önce katalog, sonra paket adında bulanık arama. */
+  private async resolveInstalledTvApp(
+    rawApp: string
+  ): Promise<{ displayName: string; packageName: string } | null> {
+    const installed = await this.listTvLaunchablePackages();
+    const entry = findCatalogEntry(rawApp);
+    if (entry) {
+      const pkg = entry.packages.find((candidate) => installed.includes(candidate)) ?? entry.packages[0];
+      return pkg ? { displayName: entry.displayName, packageName: pkg } : null;
+    }
+    const name = cleanTvAppName(rawApp).replace(/\s+/g, '');
+    if (name.length < 3) return null;
+    const hit = installed.find((pkg) => pkg.toLowerCase().replace(/[._]/g, '').includes(name));
+    return hit ? { displayName: cleanTvAppName(rawApp), packageName: hit } : null;
+  }
+
+  private async tvOpenApp(rawApp: string): Promise<EcosystemActionResult> {
+    const app = await this.resolveInstalledTvApp(rawApp);
+    if (!app) {
+      return {
+        ok: false,
+        summary: `Televizyonda "${rawApp.trim() || 'bu'}" adında bir uygulama bulamadım.`,
+      };
+    }
+    await this.ensureTvAwake();
+    let res = await this.tvAdb([
+      'shell',
+      'monkey',
+      '-p',
+      app.packageName,
+      '-c',
+      'android.intent.category.LEANBACK_LAUNCHER',
+      '1',
+    ]);
+    if (!res?.ok || /No activities found|monkey aborted/i.test(res.stdout)) {
+      res = await this.tvAdb(['shell', 'monkey', '-p', app.packageName, '-c', 'android.intent.category.LAUNCHER', '1']);
+    }
+    if (!res?.ok || /No activities found|monkey aborted/i.test(res.stdout)) {
+      return { ok: false, summary: `Televizyonda ${app.displayName} açılamadı.` };
+    }
+    return {
+      ok: true,
+      summary: `Televizyonda ${app.displayName} açılıyor.`,
+      data: { via: 'adb', package: app.packageName },
+    };
+  }
+
+  /** YouTube arama sonuç sayfasından ilk video kimliğini bulur (API anahtarı gerekmez). */
+  private async findYoutubeVideoId(query: string): Promise<string | null> {
+    const res = await fetchWithTimeout(
+      this.fetchFn,
+      `https://www.youtube.com/results?search_query=${encodeStrict(query)}&hl=tr&gl=TR`,
+      {
+        method: 'GET',
+        headers: {
+          'User-Agent':
+            'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36',
+          'Accept-Language': 'tr-TR,tr;q=0.9,en;q=0.8',
+        },
+      },
+      6_000
+    );
+    if (!res?.ok) return null;
+    return TV_YOUTUBE_VIDEO_ID_RE.exec(res.text)?.[1] ?? null;
+  }
+
+  private async readTvSessionState(packageName: string): Promise<string | null> {
+    const res = await this.tvAdb(['shell', 'dumpsys media_session']);
+    return res?.ok ? readTvMediaSessionState(res.stdout, packageName) : null;
+  }
+
+  private async waitForTvPlayback(packageName: string, maxMs: number): Promise<string | null> {
+    let state: string | null = null;
+    for (let waited = 0; waited <= maxMs; waited += 1_000) {
+      state = await this.readTvSessionState(packageName);
+      if (state === 'PLAYING') return state;
+      await this.tvSleep(1_000);
+    }
+    return state;
+  }
+
+  /** YouTube / YouTube Music'te ilk sonucu doğrudan tam ekran oynatır. */
+  private async tvYoutubePlay(rawQuery: string, music: boolean): Promise<EcosystemActionResult> {
+    const query = rawQuery.replace(/\s+/g, ' ').trim();
+    const appName = music ? 'YouTube Music' : 'YouTube';
+    if (!query) {
+      return this.tvOpenApp(appName);
+    }
+    const pkg = music ? 'com.google.android.youtube.tvmusic' : 'com.google.android.youtube.tv';
+    const videoId = await this.findYoutubeVideoId(query);
+    const url = videoId
+      ? music
+        ? `https://music.youtube.com/watch?v=${videoId}`
+        : `https://www.youtube.com/watch?v=${videoId}`
+      : `https://www.youtube.com/results?search_query=${encodeStrict(query)}`;
+    if (!TV_SHELL_SAFE_URL_RE.test(url)) {
+      return { ok: false, summary: `${appName} bağlantısı güvenli biçimde oluşturulamadı.` };
+    }
+    await this.ensureTvAwake();
+    const start = await this.tvAdb(['shell', `am start -a android.intent.action.VIEW -d '${url}' ${pkg}`]);
+    if (!start?.ok || /Error:/i.test(start.stdout)) {
+      return { ok: false, summary: `Televizyonda ${appName} açılamadı.` };
+    }
+    if (!videoId) {
+      return {
+        ok: true,
+        summary: `Televizyonda ${appName}'da "${query}" aramasını açtım.`,
+        data: { via: 'adb', package: pkg, query },
+      };
+    }
+    let state = await this.waitForTvPlayback(pkg, 7_000);
+    if (state !== 'PLAYING' && (state === null || state === 'NONE' || state === 'STOPPED')) {
+      // Soğuk açılışta "Kim izliyor?" profil ekranı çıkar: seçili hesabı onayla.
+      await this.tvKey('KEYCODE_DPAD_CENTER');
+      state = await this.waitForTvPlayback(pkg, 8_000);
+    }
+    return {
+      ok: true,
+      summary:
+        state === 'PLAYING'
+          ? `Televizyonda ${appName}'da "${query}" oynatılıyor.`
+          : `Televizyonda ${appName}'da "${query}" açtım; birkaç saniye içinde başlaması gerekiyor.`,
+      data: { via: 'adb', package: pkg, videoId, playing: state === 'PLAYING' },
+    };
+  }
+
+  /** Spotify'da aramayı açar (şarkı kimliği Spotify geliştirici anahtarı olmadan alınamıyor). */
+  private async tvSpotifySearch(rawQuery: string): Promise<EcosystemActionResult> {
+    const query = rawQuery.replace(/\s+/g, ' ').trim();
+    if (!query) return this.tvOpenApp('Spotify');
+    const uri = `spotify:search:${encodeStrict(query)}`;
+    if (!TV_SHELL_SAFE_URL_RE.test(uri)) {
+      return { ok: false, summary: 'Spotify araması güvenli biçimde oluşturulamadı.' };
+    }
+    await this.ensureTvAwake();
+    const start = await this.tvAdb([
+      'shell',
+      `am start -a android.intent.action.VIEW -d '${uri}' com.spotify.tv.android`,
+    ]);
+    if (!start?.ok || /Error:/i.test(start.stdout)) {
+      return { ok: false, summary: 'Televizyonda Spotify açılamadı.' };
+    }
+    return {
+      ok: true,
+      summary: `Televizyonda Spotify'da "${query}" aramasını açtım.`,
+      data: { via: 'adb', package: 'com.spotify.tv.android', query },
+    };
+  }
+
+  private async tvVolumeSet(rawLevel: number | undefined): Promise<EcosystemActionResult> {
+    if (rawLevel === undefined || !Number.isFinite(rawLevel)) {
+      return { ok: false, summary: 'Televizyonun sesini kaça ayarlayayım?' };
+    }
+    const target = Math.max(0, Math.min(100, Math.round(rawLevel)));
+    await this.ensureTvAwake();
+    const cur = await this.tvAdb(['shell', 'cmd media_session volume --stream 3 --get']);
+    const current = Number(/volume is (\d+)/.exec(cur?.stdout ?? '')?.[1] ?? NaN);
+    if (!Number.isFinite(current)) {
+      return { ok: false, summary: 'Televizyonun şu anki ses seviyesini okuyamadım.' };
+    }
+    const diff = target - current;
+    if (diff !== 0) {
+      await this.tvKey(diff > 0 ? 'KEYCODE_VOLUME_UP' : 'KEYCODE_VOLUME_DOWN', Math.min(60, Math.abs(diff)));
+    }
+    return {
+      ok: true,
+      summary: `Televizyonun sesini ${target} yaptım.`,
+      data: { via: 'adb', from: current, to: target },
+    };
+  }
+
+  /**
+   * Sessiz tuşu durum değiştirdiği için önce TV'nin gerçek sessiz durumu okunur. Sesi açmak için
+   * ses aç + kıs tuşları kullanılır (bazı TCL modellerinde ikinci sessiz tuşu işlenmiyor).
+   */
+  private async tvSetMuted(mute: boolean): Promise<EcosystemActionResult> {
+    await this.ensureTvAwake();
+    const dump = await this.tvAdb(['shell', 'dumpsys audio | grep -A1 "^- STREAM_MUSIC"']);
+    const muted = /Muted: true/.test(dump?.stdout ?? '');
+    if (mute && !muted) await this.tvKey('KEYCODE_VOLUME_MUTE');
+    if (!mute && muted) {
+      await this.tvKey('KEYCODE_VOLUME_UP');
+      await this.tvKey('KEYCODE_VOLUME_DOWN');
+    }
+    return {
+      ok: true,
+      summary: mute
+        ? muted
+          ? 'Televizyonun sesi zaten kapalı.'
+          : 'Televizyonun sesini kapattım.'
+        : muted
+          ? 'Televizyonun sesini açtım.'
+          : 'Televizyonun sesi zaten açık.',
+      data: { via: 'adb', muted: mute },
+    };
+  }
+
+  private async tvTypeText(raw: string): Promise<EcosystemActionResult> {
+    const text = toTvInputText(raw);
+    if (!text) return { ok: false, summary: 'Televizyona ne yazayım?' };
+    await this.ensureTvAwake();
+    const res = await this.tvAdb(['shell', 'input', 'text', text]);
+    return res?.ok
+      ? { ok: true, summary: 'Televizyondaki alana yazdım.', data: { via: 'adb' } }
+      : { ok: false, summary: 'Televizyona yazı gönderilemedi.' };
+  }
+
+  private async tvListApps(): Promise<EcosystemActionResult> {
+    const installed = await this.listTvLaunchablePackages();
+    if (installed.length === 0) {
+      return { ok: false, summary: 'Televizyondaki uygulama listesini alamadım.' };
+    }
+    const names = installed
+      .map((pkg) => TV_APP_CATALOG.find((entry) => entry.packages.includes(pkg))?.displayName)
+      .filter((name): name is string => Boolean(name));
+    return {
+      ok: true,
+      summary: `Televizyonda şunlar var: ${[...new Set(names)].join(', ')}.`,
+      data: { packages: installed },
+    };
+  }
+
+  /** Eski köprü yolunun ve sağlık denetiminin kullandığı basit ADB çağrısı. */
+  private async runTvAdb(subArgs: readonly string[]): Promise<boolean> {
+    const res = await this.tvAdb(subArgs);
+    return Boolean(res?.ok);
+  }
+
+
+  /** ADB'ye ulaşılamadığında tv-kopru / TV Bekçi HTTP köprüleriyle temel komutlar. */
+  private async tvControlViaBridges(request: TvControlRequest): Promise<EcosystemActionResult> {
     if (request.action === 'health') {
       return this.tvHealthProbe();
     }
@@ -726,7 +1291,13 @@ export class HeySovraEcosystemActions {
       };
     }
 
-    const keySpec = TV_KEYCODE_MAP[request.action];
+    if (!(request.action in TV_KEYCODE_MAP)) {
+      return {
+        ok: false,
+        summary: 'Televizyona şu an ulaşılamıyor; TV açık ve aynı ağa bağlı olduğunda tekrar deneyebilirsin.',
+      };
+    }
+    const keySpec = TV_KEYCODE_MAP[request.action as TvKeyAction];
     if (this.tvKopruUrl) {
       const res = await fetchWithTimeout(
         this.fetchFn,
@@ -816,14 +1387,7 @@ export class HeySovraEcosystemActions {
     };
   }
 
-  private async runTvAdb(subArgs: readonly string[]): Promise<boolean> {
-    const adbBin = this.resolveBinary('adb');
-    if (!adbBin || !this.tvAdbTarget) return false;
-    const res = await this.execFile(adbBin, ['-s', this.tvAdbTarget, ...subArgs], {
-      timeoutMs: TV_TIMEOUT_MS,
-    });
-    return res.ok;
-  }
+
 
   // 3. CANLI İŞ & HUAWEI SUNUCU KOKPİTİ (YALNIZCA SALT OKUNUR)
 

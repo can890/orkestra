@@ -209,7 +209,7 @@ function foldAscii(raw: string): string {
 }
 
 /** Sesli bilgisayar kontrolünde hedef makine: kullanıcının Mac'i veya evdeki Huawei Linux bilgisayarı. */
-export type ComputerTarget = 'mac' | 'huawei';
+export type ComputerTarget = 'mac' | 'huawei' | 'tv';
 
 /** Mac'teki `~/.ssh/config` içinde tanımlı Huawei SSH takma adı. */
 export const HUAWEI_SSH_HOST = 'huawei';
@@ -225,6 +225,7 @@ const SHELL_SAFE_URL_RE = /^https:\/\/[A-Za-z0-9:/?=&%._~+-]+$/;
 export function normalizeComputerTarget(raw: string): ComputerTarget {
   const folded = foldAscii(raw);
   if (/(huawei|huavei|hauwei|huawey|linux|sunucu|server)/.test(folded)) return 'huawei';
+  if (/\b(tv|televizyon\w*|tvde|tvden|tvyi)\b/.test(folded)) return 'tv';
   return 'mac';
 }
 

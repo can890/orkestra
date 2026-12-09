@@ -27,9 +27,11 @@ import {
   type PhoneActionRequest,
 } from './device-actions';
 import {
+  DEFAULT_TV_ADB_TARGET,
   HeySovraEcosystemActions,
   type MediaGenerateKind,
   type SystemCockpitTarget,
+  TV_CONTROL_ACTIONS,
   type TvControlAction,
 } from './ecosystem-actions';
 import {
@@ -314,6 +316,21 @@ export function buildComputerTaskPrompt(target: ComputerTarget, goal: string): s
     'Kullanıcının dosyalarını silme, satın alma yapma, mesaj/e-posta gönderme gibi geri alınamaz işler yapma.',
     'İş bitince yalnızca tek kısa Türkçe cümleyle ne yaptığını yaz (sesli okunacak).',
   ];
+  if (target === 'tv') {
+    return [
+      'Sen kullanıcının evdeki TCL Google TV televizyonunu (Android 14) kumanda eden bir operatörsün.',
+      ...common,
+      '',
+      'Nasıl yapılır:',
+      `- TV'ye kablosuz ADB ile bağlısın: her komutu \`adb -s ${DEFAULT_TV_ADB_TARGET} ...\` ile çalıştır; bağlantı yoksa önce \`adb connect ${DEFAULT_TV_ADB_TARGET}\`.`,
+      "- TV uyuyorsa önce `shell input keyevent KEYCODE_WAKEUP`.",
+      '- Ekranı görmek için `exec-out screencap -p > /tmp/sovra-tv.png` al ve görüntüyü oku; her adımdan sonra yeniden bak.',
+      '- Gezinme: `shell input keyevent KEYCODE_DPAD_UP|DOWN|LEFT|RIGHT|DPAD_CENTER|BACK|HOME`; medya: KEYCODE_MEDIA_PLAY_PAUSE / NEXT / PREVIOUS; ses: KEYCODE_VOLUME_UP / DOWN / MUTE.',
+      "- Uygulama açma: `shell monkey -p <paket> -c android.intent.category.LEANBACK_LAUNCHER 1` (YouTube com.google.android.youtube.tv, YouTube Music com.google.android.youtube.tvmusic, Netflix com.netflix.ninja, Prime com.amazon.amazonvideo.livingroom, Disney+ com.disney.disneyplus, Spotify com.spotify.tv.android, Exxen com.exxen.android, TOD com.beonetv.tod, beIN com.digiturk.iq.mobil, S Sport com.ssportplus.dice, TV+ com.turkcell.ott, canlı TV com.tcl.tv).",
+      "- YouTube videosu için `shell am start -a android.intent.action.VIEW -d 'https://www.youtube.com/watch?v=<id>' com.google.android.youtube.tv`; \"Kim izliyor\" ekranı çıkarsa DPAD_CENTER.",
+      '- Arama kutusuna yazı: `shell input text <metin>` (boşluk yerine %s, yalnız ASCII).',
+    ].join('\n');
+  }
   if (target === 'mac') {
     return [
       "Sen kullanıcının Mac bilgisayarını yöneten bir operatörsün; görev Mac'in kendi ekranında yapılacak.",
@@ -707,6 +724,10 @@ export class HeySovraCommandHub {
         const query = readStringArg(call.args, 'query', 'video', 'search', 'title', 'text');
         const target = normalizeComputerTarget(readStringArg(call.args, 'target', 'device', 'host'));
         const fullscreen = readBooleanArg(call.args, 'fullscreen', 'fullScreen') === true;
+        if (target === 'tv') {
+          const tvRes = await this.ecosystem.tvControl({ action: 'youtube_play', query });
+          return { ok: tvRes.ok, summary: tvRes.summary, ...(tvRes.data ? { data: tvRes.data } : {}), stopLoop: true };
+        }
         const res = await this.deps.deviceActions.youtubePlay({ query, target, fullscreen });
         return { ok: res.ok, summary: res.summary, ...(res.data ? { data: res.data } : {}), stopLoop: true };
       }
@@ -853,25 +874,21 @@ export class HeySovraCommandHub {
       }
       case 'tv_control': {
         const rawAction = readStringArg(call.args, 'tvAction', 'action', 'command', 'mode') || 'health';
-        const validTvActions: ReadonlySet<TvControlAction> = new Set([
-          'health',
-          'power_on',
-          'power_off',
-          'open_app',
-          'volume_up',
-          'volume_down',
-          'mute',
-          'play_pause',
-          'home',
-          'back',
-        ]);
-        const action: TvControlAction = validTvActions.has(rawAction as TvControlAction)
+        const action: TvControlAction = TV_CONTROL_ACTIONS.has(rawAction as TvControlAction)
           ? (rawAction as TvControlAction)
           : 'health';
         const app = readStringArg(call.args, 'app', 'appName', 'name') || undefined;
+        const query = readStringArg(call.args, 'query', 'search', 'video', 'song', 'title') || undefined;
+        const text = readStringArg(call.args, 'text', 'value') || undefined;
+        const level = readNumberArg(call.args, 'level', 'volume', 'percent');
+        const repeat = readNumberArg(call.args, 'repeat', 'times', 'count', 'steps');
         const res = await this.ecosystem.tvControl({
           action,
           ...(app ? { app } : {}),
+          ...(query ? { query } : {}),
+          ...(text ? { text } : {}),
+          ...(level !== undefined ? { level } : {}),
+          ...(repeat !== undefined ? { repeat } : {}),
         });
         return { ok: res.ok, summary: res.summary, ...(res.data ? { data: res.data } : {}), stopLoop: true };
       }
@@ -1227,7 +1244,7 @@ export class HeySovraCommandHub {
         stopLoop: true,
       };
     }
-    const label = target === 'mac' ? 'Mac' : 'Huawei';
+    const label = target === 'mac' ? 'Mac' : target === 'tv' ? 'TV' : 'Huawei';
     const dispatched = await this.deps.ports.dispatchFreeChat({
       title: `${label}: ${goal.slice(0, 56)}`,
       prompt: buildComputerTaskPrompt(target, goal),
@@ -1244,7 +1261,7 @@ export class HeySovraCommandHub {
     }
     return {
       ok: true,
-      summary: `Tamam, ${target === 'mac' ? "Mac'te" : "Huawei'de"} hallediyorum. Bitince haber veririm.`,
+      summary: `Tamam, ${target === 'mac' ? "Mac'te" : target === 'tv' ? "TV'de" : "Huawei'de"} hallediyorum. Bitince haber veririm.`,
       dispatchedTask: dispatched.task,
       stopLoop: true,
     };
