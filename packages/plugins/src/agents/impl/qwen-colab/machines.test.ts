@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  describeColabNewFailure,
   buildColabNewArgs,
   COLAB_MACHINE_IDS,
   isAiCapableColabMachine,
@@ -63,5 +64,28 @@ describe('Colab machine catalogue', () => {
     expect(isAiCapableColabMachine('V6E1')).toBe(false);
     expect(isAiCapableColabMachine('CPU')).toBe(false);
     expect(isAiCapableColabMachine(null)).toBe(true);
+  });
+
+  it('turns colab new failures into a clear reason', () => {
+    const busy = describeColabNewFailure(
+      {
+        stdout: "[colab] Creating session 'sovra-ai'...",
+        stderr:
+          '[colab] Backend returned HTTP 503 while allocating G4. If this is a newly entitled...',
+      },
+      'G4',
+      'İkinci hesap'
+    );
+    expect(busy).toContain('İkinci hesap için şu an G4 vermiyor');
+    const timedOut = describeColabNewFailure(
+      { stdout: "[colab] Creating session 'qwen4'...", stderr: '' },
+      'H100'
+    );
+    expect(timedOut).toContain('4 dakika içinde veremedi');
+    const other = describeColabNewFailure(
+      { stdout: "[colab] Creating session 'x'...", stderr: '[colab] Unknown accelerator ZZ' },
+      'T4'
+    );
+    expect(other).toBe('T4 açılamadı: Unknown accelerator ZZ');
   });
 });

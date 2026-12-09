@@ -13,6 +13,8 @@ import {
   type ColabAccountInfo,
 } from './accounts';
 import {
+  COLAB_NEW_TIMEOUT_MS,
+  describeColabNewFailure,
   buildColabNewArgs,
   colabMachineDisplayName,
   isAiCapableColabMachine,
@@ -1586,20 +1588,20 @@ async function runProvisionSequence(
         error: null,
       });
       const newRes = await execFileAsync(colabBin, buildColabNewArgs(mainSession(), gpu), {
-        timeoutMs: 85_000,
+        timeoutMs: COLAB_NEW_TIMEOUT_MS,
       });
       if (newRes.code === 0) {
         opened = true;
         provisionMachine = gpu;
         break;
       }
-      lastErr = (newRes.stderr || newRes.stdout).trim();
+      lastErr = describeColabNewFailure(newRes, gpu, colabAccountLabel(getMainColabAccount()));
     }
     if (!opened) {
       throw new Error(
-        /503|Service Unavailable|timed out|SIGTERM/i.test(lastErr) || !lastErr
-          ? 'Google Colab sunucularında anlık yoğunluk (503) var; birkaç dakika sonra Tekrar Dene ile yeniden başlatabilirsiniz.'
-          : `Colab ekran kartı açılamadı: ${lastErr}`
+        gpuOrder.length > 1
+          ? `Yapay zekâ için uygun ekran kartı açılamadı (${gpuOrder.map((g) => colabMachineDisplayName(g)).join(', ')} denendi). ${lastErr}`
+          : lastErr
       );
     }
   }
@@ -2241,21 +2243,17 @@ export function startColabComputeVm(options?: {
           error: null,
         });
         const newRes = await execFileAsync(colabBin, buildColabNewArgs(mainSession(), tier), {
-          timeoutMs: 85_000,
+          timeoutMs: COLAB_NEW_TIMEOUT_MS,
         });
         if (newRes.code === 0) {
           opened = true;
           openedMachine = tier;
           break;
         }
-        lastErr = (newRes.stderr || newRes.stdout).trim();
+        lastErr = describeColabNewFailure(newRes, tier, colabAccountLabel(getMainColabAccount()));
       }
       if (!opened) {
-        throw new Error(
-          /503|Service Unavailable|timed out|SIGTERM/i.test(lastErr) || !lastErr
-            ? 'Google Colab sunucularında anlık yoğunluk (503) var; birkaç dakika sonra yeniden deneyebilirsiniz.'
-            : `Colab işlem makinesi açılamadı: ${lastErr}`
-        );
+        throw new Error(lastErr);
       }
     }
 

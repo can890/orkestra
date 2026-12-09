@@ -7,7 +7,12 @@ import {
   readAllColabAccounts,
   resolveColabAccountBinary,
 } from './accounts';
-import { buildColabNewArgs, colabMachineDisplayName } from './machines';
+import {
+  buildColabNewArgs,
+  COLAB_NEW_TIMEOUT_MS,
+  colabMachineDisplayName,
+  describeColabNewFailure,
+} from './machines';
 import {
   getColabComputeConfig,
   getColabQwenStatus,
@@ -144,14 +149,11 @@ export function startColabWorkSlot(options: {
           stageLabel: `${colabAccountLabel(pick.id)} · ${colabMachineDisplayName(options.machine)} açılıyor...`,
         });
         const created = await execFileAsync(bin, buildColabNewArgs(session, options.machine), {
-          timeoutMs: 120_000,
+          timeoutMs: COLAB_NEW_TIMEOUT_MS,
         });
         if (created.code !== 0) {
-          const detail = (created.stderr || created.stdout).trim().split('\n').slice(-2).join(' ');
           throw new Error(
-            /503|Service Unavailable|timed out|SIGTERM/i.test(detail) || !detail
-              ? `${colabMachineDisplayName(options.machine)} şu an Google'da boşta değil; biraz sonra ya da başka bir makineyle deneyin.`
-              : `Çalışma makinesi açılamadı: ${detail}`
+            describeColabNewFailure(created, options.machine, colabAccountLabel(pick.id))
           );
         }
       }

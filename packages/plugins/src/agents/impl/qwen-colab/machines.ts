@@ -95,3 +95,35 @@ export function parseColabSessionMachine(stdout: string, session: string): Colab
   }
   return base;
 }
+
+/** Google bazen makineyi 3 dakikaya yakın bir sürede veriyor ya da reddediyor. */
+export const COLAB_NEW_TIMEOUT_MS = 240_000;
+
+/**
+ * `colab new` başarısız olduğunda kullanıcıya anlaşılır bir sebep üretir. Google'ın 503'ü
+ * "bu hesap için şu an bu makine yok" demektir (yoğunluk ya da plan); çıktıda yalnız
+ * "Creating session" varsa Google süre içinde cevap vermemiştir.
+ */
+export function describeColabNewFailure(
+  res: { stdout: string; stderr: string },
+  machine: ColabGpuTier | null,
+  accountLabel?: string
+): string {
+  const name = machine ? colabMachineDisplayName(machine) : 'Makine';
+  const who = accountLabel ? `${accountLabel} için ` : '';
+  const text = `${res.stderr}\n${res.stdout}`;
+  if (/HTTP 503|Service Unavailable|while allocating/i.test(text)) {
+    return `Google ${who}şu an ${name} vermiyor (yoğunluk ya da bu hesabın planında yok). Başka bir makine seçin ya da biraz sonra tekrar deneyin.`;
+  }
+  if (/insufficient (compute|balance)|out of compute units|not enough compute units/i.test(text)) {
+    return `${who}${name} açılamadı: hesabın Colab bakiyesi yetersiz görünüyor.`;
+  }
+  const lines = text
+    .split('\n')
+    .map((line) => line.replace(/^\[colab\]\s*/, '').trim())
+    .filter((line) => line && !/^Creating session/i.test(line));
+  if (lines.length === 0) {
+    return `Google ${who}${name} makinesini 4 dakika içinde veremedi (yoğunluk). Biraz sonra ya da başka bir makineyle deneyin.`;
+  }
+  return `${name} açılamadı: ${lines.slice(-2).join(' ')}`;
+}
