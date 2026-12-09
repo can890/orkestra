@@ -1079,7 +1079,9 @@ export class HeySovraEcosystemActions {
     switch (request.action) {
       case 'power_on': {
         const wasAwake = await this.readTvAwake();
-        if (!wasAwake) await this.tvKey('KEYCODE_WAKEUP');
+        // TCL "ekransız mod"dan dönüşte Android uyanık görünse de panel kapalı kalabiliyor;
+        // uyandırma tuşu zararsız olduğu için her durumda gönderilir.
+        await this.tvKey('KEYCODE_WAKEUP');
         return {
           ok: true,
           summary: wasAwake ? 'Zaten açık.' : 'Açtım.',
