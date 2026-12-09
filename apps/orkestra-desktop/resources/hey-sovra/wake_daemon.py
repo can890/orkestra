@@ -670,6 +670,9 @@ def _read_bridge_meta(
     suppress_until_ms = 0.0
     hotwords: list[str] = []
     media_duck_on_wake = True
+    speaker_lock_enabled = False
+    speaker_lock_threshold = 0.0
+    pause_until_ms = 0.0
 
     for bridge_file in _candidate_bridge_files():
         if not bridge_file.is_file():
@@ -688,6 +691,14 @@ def _read_bridge_meta(
                 ]
             if data.get("mediaDuckOnWake") is False:
                 media_duck_on_wake = False
+            if data.get("speakerLockEnabled") is True:
+                speaker_lock_enabled = True
+            raw_thr = data.get("speakerLockThreshold")
+            if isinstance(raw_thr, (int, float)) and 0.0 < raw_thr < 1.0:
+                speaker_lock_threshold = float(raw_thr)
+            raw_pause = data.get("pauseUntilMs", 0)
+            if isinstance(raw_pause, (int, float)) and raw_pause > 0:
+                pause_until_ms = float(raw_pause)
             break
         except Exception:
             continue
@@ -695,7 +706,70 @@ def _read_bridge_meta(
     cache["suppress_until_ms"] = suppress_until_ms
     cache["hotwords"] = hotwords
     cache["media_duck_on_wake"] = media_duck_on_wake
+    cache["speaker_lock_enabled"] = speaker_lock_enabled
+    cache["speaker_lock_threshold"] = speaker_lock_threshold
+    cache["pause_until_ms"] = pause_until_ms
     return suppress_until_ms, hotwords, media_duck_on_wake
+
+
+class SpeakerLock:
+    """"Yalnızca benim sesim" kapısı: duyulan konuşma kayıtlı ses parmak izine benzemiyorsa reddeder.
+
+    Kapalıyken, model/profil yokken veya beklenmedik bir hata olursa asla engellemez (asistan
+    sessizce ölmesin); yalnız açık ve profil hazırken eşik altını yok sayar.
+    """
+
+    def __init__(self) -> None:
+        self._gate: object | None = None
+        self._load_failed_at = 0.0
+        self._warned_missing = False
+
+    def _ensure_gate(self) -> object | None:
+        if self._gate is not None:
+            return self._gate
+        if self._load_failed_at and (time.monotonic() - self._load_failed_at) < 60.0:
+            return None
+        try:
+            import speaker_gate  # aynı klasördeki modül
+
+            self._gate = speaker_gate.SpeakerGate()
+            _log("Ses parmak izi kapısı yüklendi")
+        except Exception as exc:
+            self._load_failed_at = time.monotonic()
+            if not self._warned_missing:
+                _log(f"Ses parmak izi kapısı yüklenemedi, herkese açık dinleniyor: {exc}")
+                self._warned_missing = True
+            return None
+        return self._gate
+
+    def check(self, frames: list[bytes], cache: dict[str, object], label: str) -> bool:
+        if not bool(cache.get("speaker_lock_enabled", False)):
+            return True
+        gate = self._ensure_gate()
+        if gate is None:
+            return True
+        try:
+            if not gate.reload_profile():  # type: ignore[attr-defined]
+                if not self._warned_missing:
+                    _log("Ses parmak izi kaydı yok; herkese açık dinleniyor")
+                    self._warned_missing = True
+                return True
+            self._warned_missing = False
+            threshold = float(cache.get("speaker_lock_threshold", 0.0) or 0.0)
+            if threshold <= 0.0:
+                import speaker_gate
+
+                threshold = speaker_gate.DEFAULT_THRESHOLD
+            score = gate.score_frames(frames)  # type: ignore[attr-defined]
+        except Exception as exc:
+            _log(f"Ses parmak izi ölçülemedi ({label}): {exc}")
+            return True
+        if score is not None and score >= threshold:
+            _log(f"Ses tanındı ({label}, benzerlik={score:.2f} eşik={threshold:.2f})")
+            return True
+        shown = "çok kısa" if score is None else f"{score:.2f}"
+        _log(f"Ses tanınmadı, yok sayıldı ({label}, benzerlik={shown} eşik={threshold:.2f})")
+        return False
 
 
 def _post_bridge_wake(payload: dict[str, object]) -> bool:
@@ -985,6 +1059,7 @@ def run_daemon() -> int:
 
     last_wake_at = 0.0
     bridge_meta_cache: dict[str, object] = {}
+    speaker_lock = SpeakerLock()
 
     while not _STOP:
         audio_proc = _spawn_audio_stream()
@@ -1016,6 +1091,15 @@ def run_daemon() -> int:
                 rms = _pcm16_rms(frame, np)
                 now_ms = time.time() * 1000.0
 
+                # Ses tanıtma kaydı sürerken hiçbir şeye tepki verme (kullanıcı "Hey Sovra" diyor).
+                if now_ms < float(bridge_meta_cache.get("pause_until_ms", 0.0) or 0.0):
+                    in_speech = False
+                    speech_frames = []
+                    silent_frames = 0
+                    pre_roll.clear()
+                    barge_in_gate.reset()
+                    continue
+
                 # Sovra kendi yanıtını seslendirirken normal yankıyı yoksay; yalnızca yüksek enerjili
                 # yakın-mikrofon "Hey Sovra" / "Dur Sovra" söz kesmesine izin ver.
                 if (
@@ -1029,6 +1113,8 @@ def run_daemon() -> int:
                     pre_roll.clear()
                     barge_candidate = barge_in_gate.feed(frame, rms, noise_floor)
                     if not barge_candidate:
+                        continue
+                    if not speaker_lock.check(barge_candidate, bridge_meta_cache, "söz kesme"):
                         continue
 
                     try:
@@ -1108,6 +1194,10 @@ def run_daemon() -> int:
                         break
 
                     followup_cmd = ""
+                    if len(followup_frames) >= 4 and not speaker_lock.check(
+                        followup_frames, bridge_meta_cache, "söz kesme takip"
+                    ):
+                        followup_frames = []
                     if len(followup_frames) >= 4:
                         _, fresh_hw, _ = _read_bridge_meta(bridge_meta_cache, force=True)
                         if fresh_hw:
@@ -1182,6 +1272,8 @@ def run_daemon() -> int:
                     now = time.monotonic()
                     if not (matched and (now - last_wake_at) >= WAKE_COOLDOWN_SEC):
                         continue
+                    if not speaker_lock.check(captured, bridge_meta_cache, f"uyandırma {phrase!r}"):
+                        continue
 
                     last_wake_at = now
                     wake_score = _wake_score_db(captured, noise_floor, np)
@@ -1235,7 +1327,9 @@ def run_daemon() -> int:
                         wake_peak = _peak_rms(captured, np)
                         followup_cmd = ""
                         stream_ok = True
-                        for attempt in range(2):
+                        # Ses kilidi açıkken TV/başka biri pencereyi doldurabilir; bir tur fazla dinle.
+                        attempts = 3 if bridge_meta_cache.get("speaker_lock_enabled") else 2
+                        for attempt in range(attempts):
                             followup_frames, noise_floor, stream_ok = _capture_followup_command(
                                 audio_proc,
                                 np,
@@ -1246,6 +1340,10 @@ def run_daemon() -> int:
                             )
                             if not stream_ok or len(followup_frames) < 4:
                                 break
+                            if not speaker_lock.check(
+                                followup_frames, bridge_meta_cache, "takip komutu"
+                            ):
+                                continue
                             _, fresh_hw, _ = _read_bridge_meta(bridge_meta_cache, force=True)
                             if fresh_hw:
                                 refresh_hotwords(fresh_hw)

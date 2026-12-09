@@ -1,11 +1,12 @@
 import { SettingsCard } from '@orkestra/ui/react/patterns';
-import { Select, SeparatedList, Switch } from '@orkestra/ui/react/primitives';
+import { Button, Select, SeparatedList, Switch } from '@orkestra/ui/react/primitives';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   DEFAULT_HEY_SOVRA_STATE,
   getHeySovraClient,
   type HeySovraDispatchPermissionMode,
   type HeySovraSetSettingsInput,
+  type HeySovraSpeakerLockStrictness,
   type HeySovraState,
   type HeySovraTaskAnnouncementMode,
   type HeySovraTaskAnnouncementScope,
@@ -25,6 +26,22 @@ const TASK_ANNOUNCEMENT_MODE_LABELS: Record<HeySovraTaskAnnouncementMode, string
   voice: 'Yalnızca sesli',
   notification: 'Yalnızca bildirim',
 };
+
+const SPEAKER_LOCK_STRICTNESS_LABELS: Record<HeySovraSpeakerLockStrictness, string> = {
+  loose: 'Gevşek (seni nadiren kaçırır)',
+  normal: 'Normal',
+  strict: 'Sıkı (TV ve başkalarını en iyi eler)',
+};
+
+/** Ses tanıtırken okunacak metin: "Hey Sovra" + farklı seslerden oluşan doğal cümleler. */
+const SPEAKER_ENROLL_SCRIPT = [
+  'Hey Sovra, bugün hava nasıl olacak?',
+  'Hey Sovra, televizyonun sesini biraz kıs.',
+  'Akşam yemeğinden sonra projeye kaldığım yerden devam edeceğim.',
+  'Hey Sovra, yarın sabah dokuzda beni uyandır.',
+  'Bu benim sesim; sadece bana cevap ver.',
+];
+const SPEAKER_ENROLL_SECONDS = 15;
 
 const DISPATCH_PERMISSION_LABELS: Record<HeySovraDispatchPermissionMode, string> = {
   default: 'Manuel onay',
@@ -71,7 +88,231 @@ function normalizeHeySovraState(incoming?: Partial<HeySovraState> | null): HeySo
       incoming.autoRelistenOnClarify ?? DEFAULT_HEY_SOVRA_STATE.autoRelistenOnClarify,
     streamingTtsEnabled:
       incoming.streamingTtsEnabled ?? DEFAULT_HEY_SOVRA_STATE.streamingTtsEnabled,
+    speakerLockEnabled: incoming.speakerLockEnabled ?? DEFAULT_HEY_SOVRA_STATE.speakerLockEnabled,
+    speakerLockStrictness:
+      incoming.speakerLockStrictness ?? DEFAULT_HEY_SOVRA_STATE.speakerLockStrictness,
+    speakerEnrolled: incoming.speakerEnrolled ?? DEFAULT_HEY_SOVRA_STATE.speakerEnrolled,
   };
+}
+
+type SpeakerEnrollPhase = 'idle' | 'ready' | 'recording' | 'processing';
+
+function SpeakerLockSection({
+  state,
+  disabled,
+  onStateChange,
+  updateSettings,
+}: {
+  state: HeySovraState;
+  disabled: boolean;
+  onStateChange: (next: HeySovraState) => void;
+  updateSettings: (
+    patch: Omit<HeySovraSetSettingsInput, 'channel'>,
+    optimistic?: Partial<HeySovraState>
+  ) => Promise<void>;
+}) {
+  const [phase, setPhase] = useState<SpeakerEnrollPhase>('idle');
+  const [secondsLeft, setSecondsLeft] = useState(SPEAKER_ENROLL_SECONDS);
+  const [message, setMessage] = useState<{ tone: 'ok' | 'error'; text: string } | null>(null);
+  const timerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+
+  useEffect(
+    () => () => {
+      if (timerRef.current) clearInterval(timerRef.current);
+    },
+    []
+  );
+
+  const enrolled = state.speakerEnrolled === true;
+  const lockOn = enrolled && state.speakerLockEnabled === true;
+  const busy = phase === 'recording' || phase === 'processing';
+
+  const startEnroll = useCallback(async () => {
+    setMessage(null);
+    setPhase('recording');
+    setSecondsLeft(SPEAKER_ENROLL_SECONDS);
+    if (timerRef.current) clearInterval(timerRef.current);
+    timerRef.current = setInterval(() => {
+      setSecondsLeft((prev) => {
+        if (prev <= 1) {
+          if (timerRef.current) clearInterval(timerRef.current);
+          timerRef.current = null;
+          setPhase((current) => (current === 'recording' ? 'processing' : current));
+          return 0;
+        }
+        return prev - 1;
+      });
+    }, 1000);
+    try {
+      const client = await getHeySovraClient();
+      const result = await client.enrollSpeaker({ seconds: SPEAKER_ENROLL_SECONDS });
+      if (result.state) onStateChange(result.state);
+      if (result.ok) {
+        setMessage({
+          tone: 'ok',
+          text: 'Sesin kaydedildi. Artık Sovra yalnızca senin sesine cevap verecek.',
+        });
+        setPhase('idle');
+      } else {
+        setMessage({ tone: 'error', text: result.error ?? 'Ses tanıtılamadı, tekrar dene.' });
+        setPhase('ready');
+      }
+    } catch (error) {
+      setMessage({
+        tone: 'error',
+        text: error instanceof Error ? error.message : 'Ses tanıtılamadı, tekrar dene.',
+      });
+      setPhase('ready');
+    } finally {
+      if (timerRef.current) clearInterval(timerRef.current);
+      timerRef.current = null;
+    }
+  }, [onStateChange]);
+
+  const clearProfile = useCallback(async () => {
+    setMessage(null);
+    try {
+      const client = await getHeySovraClient();
+      const next = await client.clearSpeakerProfile(undefined);
+      if (next) onStateChange(next);
+      setMessage({ tone: 'ok', text: 'Ses kaydı silindi; Sovra yeniden herkese cevap verir.' });
+    } catch {
+      setMessage({ tone: 'error', text: 'Ses kaydı silinemedi.' });
+    }
+  }, [onStateChange]);
+
+  return (
+    <>
+      <SettingRow
+        title="Yalnızca benim sesime cevap ver"
+        description={
+          enrolled
+            ? 'Açıkken Sovra TV, radyo veya başka birinin sesine tepki vermez; yalnız senin "Hey Sovra"na ve komutlarına cevap verir.'
+            : 'Önce aşağıdan sesini bir kez tanıt; sonra Sovra yalnız senin sesine cevap verir.'
+        }
+        control={
+          <Switch
+            data-testid="hey-sovra-settings-speaker-lock-switch"
+            aria-label="Yalnızca benim sesime cevap ver"
+            checked={lockOn}
+            disabled={disabled || !enrolled || busy}
+            onCheckedChange={(next) => {
+              void updateSettings({ speakerLockEnabled: next }, { speakerLockEnabled: next });
+            }}
+          />
+        }
+      />
+
+      <SettingRow
+        title={enrolled ? 'Sesimi yeniden tanıt' : 'Sesimi tanıt'}
+        description="Sessiz bir ortamda, her zamanki gibi konuşarak 15 saniye boyunca ekrandaki cümleleri oku. Ses kaydı yalnız bu Mac'te kalır."
+        control={
+          <div className="flex shrink-0 items-center gap-2">
+            {enrolled && phase === 'idle' && (
+              <Button
+                variant="ghost"
+                size="sm"
+                data-testid="hey-sovra-settings-speaker-clear"
+                disabled={disabled || busy}
+                onClick={() => void clearProfile()}
+              >
+                Kaydı sil
+              </Button>
+            )}
+            <Button
+              variant="secondary"
+              size="sm"
+              data-testid="hey-sovra-settings-speaker-enroll"
+              disabled={disabled || busy}
+              onClick={() => {
+                if (phase === 'ready') {
+                  void startEnroll();
+                } else {
+                  setMessage(null);
+                  setPhase('ready');
+                }
+              }}
+            >
+              {phase === 'ready'
+                ? 'Kaydı başlat'
+                : phase === 'recording'
+                  ? `Dinliyorum… ${secondsLeft}`
+                  : phase === 'processing'
+                    ? 'İşleniyor…'
+                    : enrolled
+                      ? 'Yeniden tanıt'
+                      : 'Sesimi tanıt'}
+            </Button>
+          </div>
+        }
+      />
+
+      {(phase === 'ready' || phase === 'recording') && (
+        <div
+          data-testid="hey-sovra-settings-speaker-script"
+          className="rounded-md border border-border bg-muted/40 px-3 py-2 text-sm leading-relaxed"
+        >
+          <p className="mb-1 text-xs text-muted-foreground">
+            {phase === 'ready'
+              ? '"Kaydı başlat"a basınca bu cümleleri sırayla, normal sesinle oku:'
+              : 'Okumaya devam et…'}
+          </p>
+          {SPEAKER_ENROLL_SCRIPT.map((line) => (
+            <p key={line}>{line}</p>
+          ))}
+        </div>
+      )}
+
+      {message && (
+        <p
+          data-testid="hey-sovra-settings-speaker-message"
+          className={cn(
+            'text-sm',
+            message.tone === 'error' ? 'text-destructive' : 'text-muted-foreground'
+          )}
+        >
+          {message.text}
+        </p>
+      )}
+
+      {enrolled && (
+        <div className={cn(!lockOn && 'pointer-events-none opacity-45')}>
+          <SettingRow
+            title="Ses tanıma sıkılığı"
+            description="Seni bazen duymuyorsa gevşet; TV hâlâ araya giriyorsa sıkılaştır."
+            control={
+              <Select.Root
+                value={state.speakerLockStrictness ?? 'normal'}
+                disabled={disabled || !lockOn}
+                onValueChange={(next) => {
+                  if (next === 'loose' || next === 'normal' || next === 'strict') {
+                    void updateSettings(
+                      { speakerLockStrictness: next },
+                      { speakerLockStrictness: next }
+                    );
+                  }
+                }}
+              >
+                <Select.Trigger
+                  data-testid="hey-sovra-settings-speaker-strictness-select"
+                  className="w-auto min-w-[215px] shrink-0 gap-2 [&>span]:line-clamp-none"
+                >
+                  <Select.Value>
+                    {SPEAKER_LOCK_STRICTNESS_LABELS[state.speakerLockStrictness ?? 'normal']}
+                  </Select.Value>
+                </Select.Trigger>
+                <Select.Content align="end" className="min-w-max">
+                  <Select.Item value="loose">{SPEAKER_LOCK_STRICTNESS_LABELS.loose}</Select.Item>
+                  <Select.Item value="normal">{SPEAKER_LOCK_STRICTNESS_LABELS.normal}</Select.Item>
+                  <Select.Item value="strict">{SPEAKER_LOCK_STRICTNESS_LABELS.strict}</Select.Item>
+                </Select.Content>
+              </Select.Root>
+            }
+          />
+        </div>
+      )}
+    </>
+  );
 }
 
 export function HeySovraSettingsCard() {
@@ -308,6 +549,13 @@ export function HeySovraSettingsCard() {
               }}
             />
           }
+        />
+
+        <SpeakerLockSection
+          state={state}
+          disabled={controlsDisabled}
+          onStateChange={(next) => setState(normalizeHeySovraState(next))}
+          updateSettings={updateSettings}
         />
 
         <SettingRow

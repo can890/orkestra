@@ -1,4 +1,4 @@
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { access, chmod, mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
@@ -38,7 +38,41 @@ export type WakeBridgeMetaUpdate = {
   readonly suppressUntilMs?: number;
   readonly hotwords?: readonly string[];
   readonly mediaDuckOnWake?: boolean;
+  /** "Yalnızca benim sesim": açıkken servis kayıtlı ses parmak izine benzemeyen sesleri yok sayar. */
+  readonly speakerLockEnabled?: boolean;
+  /** Ses parmak izi benzerlik eşiği (0-1). */
+  readonly speakerLockThreshold?: number;
+  /** Bu ana kadar servis hiçbir sese tepki vermez (ses tanıtma kaydı sırasında). */
+  readonly pauseUntilMs?: number;
 };
+
+export type SpeakerProfileStatus = {
+  readonly available: boolean;
+  readonly enrolled: boolean;
+  readonly createdAt: number | null;
+  readonly reason?: string;
+};
+
+export type SpeakerEnrollResult = {
+  readonly ok: boolean;
+  readonly enrolled: boolean;
+  readonly error?: string;
+  readonly voicedSeconds?: number;
+};
+
+export type SpeakerVerifyResult = {
+  /** Ses parmak izi kontrolü yapılabildi mi (profil/model/ortam hazır mı). */
+  readonly checked: boolean;
+  readonly verified: boolean;
+  readonly score: number | null;
+};
+
+/** Speaker gate betiğini çalıştırır; testlerde değiştirilebilir. */
+export type SpeakerGateRunner = (
+  pythonPath: string,
+  args: readonly string[],
+  options: { env: Record<string, string>; stdin?: Buffer; timeoutMs: number }
+) => Promise<string>;
 
 export type MacWakeDaemonFs = {
   mkdir: (path: string, options?: { recursive?: boolean; mode?: number }) => Promise<unknown>;
@@ -74,6 +108,7 @@ export type MacWakeDaemonOptions = {
   readonly uid?: number;
   readonly fs?: MacWakeDaemonFs;
   readonly exec?: MacWakeDaemonExec;
+  readonly speakerGateRunner?: SpeakerGateRunner;
 };
 
 const defaultFs: MacWakeDaemonFs = {
@@ -97,6 +132,53 @@ const defaultExec: MacWakeDaemonExec = async (file, args) => {
   const result = await execFileAsync(file, [...args], { timeout: 10_000 });
   return { stdout: String(result.stdout ?? ''), stderr: String(result.stderr ?? '') };
 };
+
+const defaultSpeakerGateRunner: SpeakerGateRunner = (pythonPath, args, options) =>
+  new Promise((resolve, reject) => {
+    const child = spawn(pythonPath, [...args], {
+      env: { ...process.env, ...options.env },
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    let stdout = '';
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      child.kill('SIGKILL');
+      reject(new Error('Ses parmak izi işlemi zaman aşımına uğradı.'));
+    }, options.timeoutMs);
+    child.stdout.on('data', (chunk: Buffer) => {
+      stdout += chunk.toString('utf8');
+    });
+    child.stderr.on('data', () => {});
+    child.on('error', (error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(error);
+    });
+    child.on('close', () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(stdout);
+    });
+    child.stdin.on('error', () => {});
+    child.stdin.end(options.stdin ?? Buffer.alloc(0));
+  });
+
+function parseLastJsonLine(stdout: string): Record<string, unknown> | null {
+  const lines = stdout.split('\n').map((line) => line.trim()).filter(Boolean);
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    try {
+      const parsed = JSON.parse(lines[i]) as unknown;
+      if (parsed && typeof parsed === 'object') return parsed as Record<string, unknown>;
+    } catch {
+      // JSON olmayan satırı geç
+    }
+  }
+  return null;
+}
 
 function escapeXml(value: string): string {
   return value
@@ -186,6 +268,9 @@ export class MacWakeDaemonController {
   private suppressUntilMs = 0;
   private hotwords: string[] = [];
   private mediaDuckOnWake = true;
+  private speakerLockEnabled = false;
+  private speakerLockThreshold = 0;
+  private pauseUntilMs = 0;
   private pendingInstallWhenPythonReady = false;
 
   constructor(private readonly options: MacWakeDaemonOptions) {
@@ -289,6 +374,20 @@ export class MacWakeDaemonController {
     if (typeof meta.mediaDuckOnWake === 'boolean') {
       this.mediaDuckOnWake = meta.mediaDuckOnWake;
     }
+    if (typeof meta.speakerLockEnabled === 'boolean') {
+      this.speakerLockEnabled = meta.speakerLockEnabled;
+    }
+    if (
+      typeof meta.speakerLockThreshold === 'number' &&
+      Number.isFinite(meta.speakerLockThreshold) &&
+      meta.speakerLockThreshold > 0 &&
+      meta.speakerLockThreshold < 1
+    ) {
+      this.speakerLockThreshold = meta.speakerLockThreshold;
+    }
+    if (typeof meta.pauseUntilMs === 'number' && Number.isFinite(meta.pauseUntilMs)) {
+      this.pauseUntilMs = Math.max(0, Math.round(meta.pauseUntilMs));
+    }
     if (this.bridgePort === null || !this.bridgeToken) return;
     await this.persistBridgeFiles();
   }
@@ -307,6 +406,9 @@ export class MacWakeDaemonController {
       suppressUntilMs: this.suppressUntilMs,
       hotwords: this.hotwords,
       mediaDuckOnWake: this.mediaDuckOnWake,
+      speakerLockEnabled: this.speakerLockEnabled,
+      ...(this.speakerLockThreshold > 0 ? { speakerLockThreshold: this.speakerLockThreshold } : {}),
+      ...(this.pauseUntilMs > 0 ? { pauseUntilMs: this.pauseUntilMs } : {}),
     });
     await this.writeBridgeFile(this.primaryBridgePath, payload);
     if (this.secondaryBridgePath !== this.primaryBridgePath) {
@@ -567,6 +669,9 @@ export class MacWakeDaemonController {
     const scriptContent = await this.fs.readFile(scriptPath, 'utf8').catch(() => '');
     const swiftPath = join(dirname(scriptPath), 'mic_capture.swift');
     const swiftContent = await this.fs.readFile(swiftPath, 'utf8').catch(() => '');
+    const speakerGateContent = await this.fs
+      .readFile(join(dirname(scriptPath), 'speaker_gate.py'), 'utf8')
+      .catch(() => '');
 
     hash.update(scriptPath);
     hash.update('\0');
@@ -581,6 +686,10 @@ export class MacWakeDaemonController {
     hash.update(scriptContent);
     hash.update('\0');
     hash.update(swiftContent);
+    if (speakerGateContent) {
+      hash.update('\0');
+      hash.update(speakerGateContent);
+    }
 
     return hash.digest('hex').slice(0, 16);
   }
@@ -637,6 +746,143 @@ export class MacWakeDaemonController {
     }
 
     return null;
+  }
+
+  // --- "Yalnızca benim sesim" (ses parmak izi) ------------------------------------------
+
+  private async resolveSpeakerGate(): Promise<{ pythonPath: string; scriptPath: string } | null> {
+    if (this.platform !== 'darwin') return null;
+    const daemonScript = await this.resolveWakeDaemonScript();
+    if (!daemonScript) return null;
+    const scriptPath = join(dirname(daemonScript), 'speaker_gate.py');
+    if (!(await this.fs.exists(scriptPath))) return null;
+    const pythonPath = await this.resolvePythonPath();
+    if (!pythonPath) return null;
+    return { pythonPath, scriptPath };
+  }
+
+  private async runSpeakerGate(
+    args: readonly string[],
+    options: { stdin?: Buffer; timeoutMs: number }
+  ): Promise<Record<string, unknown> | null> {
+    const runtime = await this.resolveSpeakerGate();
+    if (!runtime) return null;
+    const runner = this.options.speakerGateRunner ?? defaultSpeakerGateRunner;
+    const stdout = await runner(runtime.pythonPath, [runtime.scriptPath, ...args], {
+      env: { SOVRA_USER_DATA_DIR: this.options.userDataDir, PYTHONUNBUFFERED: '1' },
+      ...(options.stdin ? { stdin: options.stdin } : {}),
+      timeoutMs: options.timeoutMs,
+    });
+    return parseLastJsonLine(stdout);
+  }
+
+  async getSpeakerProfileStatus(): Promise<SpeakerProfileStatus> {
+    try {
+      const result = await this.runSpeakerGate(['status'], { timeoutMs: 15_000 });
+      if (!result) {
+        return {
+          available: false,
+          enrolled: false,
+          createdAt: null,
+          reason: 'Ses tanıma ortamı henüz hazır değil.',
+        };
+      }
+      return {
+        available: true,
+        enrolled: result.enrolled === true,
+        createdAt: typeof result.createdAt === 'number' ? result.createdAt : null,
+      };
+    } catch (error) {
+      return {
+        available: false,
+        enrolled: false,
+        createdAt: null,
+        reason: error instanceof Error ? error.message : String(error),
+      };
+    }
+  }
+
+  /**
+   * Kullanıcının sesini `seconds` boyunca kaydedip ses parmak izi çıkarır. Kayıt sürerken
+   * arka plan servisi hiçbir sese tepki vermez (kullanıcı "Hey Sovra" da diyecek).
+   */
+  async enrollSpeaker(seconds: number): Promise<SpeakerEnrollResult> {
+    const clamped = Math.min(40, Math.max(8, Math.round(seconds)));
+    // Model ilk seferde indirilir (~28 MB); kayıt ondan sonra başlar.
+    try {
+      const model = await this.runSpeakerGate(['ensure-model'], { timeoutMs: 180_000 });
+      if (!model) {
+        return { ok: false, enrolled: false, error: 'Ses tanıma ortamı henüz hazır değil.' };
+      }
+      if (model.ok !== true) {
+        return {
+          ok: false,
+          enrolled: false,
+          error: typeof model.error === 'string' ? model.error : 'Konuşmacı modeli indirilemedi.',
+        };
+      }
+    } catch (error) {
+      return {
+        ok: false,
+        enrolled: false,
+        error: error instanceof Error ? error.message : String(error),
+      };
+    }
+    await this.updateBridgeMeta({ pauseUntilMs: Date.now() + (clamped + 8) * 1000 }).catch(
+      () => {}
+    );
+    try {
+      const result = await this.runSpeakerGate(['enroll', '--seconds', String(clamped)], {
+        timeoutMs: (clamped + 60) * 1000,
+      });
+      if (!result) {
+        return { ok: false, enrolled: false, error: 'Ses tanıma ortamı henüz hazır değil.' };
+      }
+      if (result.ok !== true) {
+        return {
+          ok: false,
+          enrolled: false,
+          error: typeof result.error === 'string' ? result.error : 'Ses tanıtılamadı.',
+        };
+      }
+      return {
+        ok: true,
+        enrolled: true,
+        ...(typeof result.voicedSeconds === 'number' ? { voicedSeconds: result.voicedSeconds } : {}),
+      };
+    } catch (error) {
+      return {
+        ok: false,
+        enrolled: false,
+        error: error instanceof Error ? error.message : String(error),
+      };
+    } finally {
+      await this.updateBridgeMeta({ pauseUntilMs: 0 }).catch(() => {});
+    }
+  }
+
+  async clearSpeakerProfile(): Promise<void> {
+    await this.runSpeakerGate(['clear'], { timeoutMs: 15_000 }).catch(() => null);
+  }
+
+  /** 16 kHz mono PCM16 sesin kayıtlı kullanıcıya ait olup olmadığını ölçer. */
+  async verifySpeaker(pcm16: Buffer, threshold: number): Promise<SpeakerVerifyResult> {
+    try {
+      const result = await this.runSpeakerGate(['verify', '--threshold', threshold.toFixed(3)], {
+        stdin: pcm16,
+        timeoutMs: 15_000,
+      });
+      if (!result || result.ok !== true) {
+        return { checked: false, verified: true, score: null };
+      }
+      return {
+        checked: true,
+        verified: result.verified === true,
+        score: typeof result.score === 'number' ? result.score : null,
+      };
+    } catch {
+      return { checked: false, verified: true, score: null };
+    }
   }
 
   private async writeBridgeFile(filePath: string, payload: string): Promise<void> {

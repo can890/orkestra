@@ -14,6 +14,7 @@ import {
 } from '../api/contract';
 import {
   HeySovraService,
+  SPEAKER_LOCK_THRESHOLDS,
   extractFirstCompleteSentence,
   normalizeBaseRefToGitBranchRef,
   type HeySovraConversationMeta,
@@ -3293,3 +3294,92 @@ describe('HeySovraService', () => {
     f.service.dispose();
   });
 });
+
+describe('HeySovraService "yalnızca benim sesim"', () => {
+  function createSpeakerService(options?: { enrolled?: boolean }) {
+    let enrolled = options?.enrolled ?? false;
+    const daemon = {
+      getStatus: vi.fn(async () => ({
+        supported: true,
+        installed: true,
+        running: true,
+        plistPath: '/tmp/test.plist',
+        bridgePort: 4321,
+      })),
+      installLaunchAgent: vi.fn(),
+      uninstallLaunchAgent: vi.fn(),
+      updateBridgeMeta: vi.fn(async () => {}),
+      getSpeakerProfileStatus: vi.fn(async () => ({
+        available: true,
+        enrolled,
+        createdAt: enrolled ? 1 : null,
+      })),
+      enrollSpeaker: vi.fn(async () => {
+        enrolled = true;
+        return { ok: true, enrolled: true };
+      }),
+      clearSpeakerProfile: vi.fn(async () => {
+        enrolled = false;
+      }),
+      verifySpeaker: vi.fn(async () => ({ checked: true, verified: false, score: 0.2 })),
+    };
+    const service = new HeySovraService({
+      store: createMemoryStore(),
+      router: { route: vi.fn(), dispose: vi.fn() } as never,
+      voice: {
+        synthesize: vi.fn(async () => err({ type: 'local_tts_unavailable' as const, message: 'off' })),
+      },
+      taskService: { createTask: vi.fn() as never },
+      listProjects: async () => PROJECTS,
+      daemon: daemon as never,
+    });
+    return { service, daemon };
+  }
+
+  it('ses parmak izi yokken kilit açılamaz ve doğrulama her sesi geçirir', async () => {
+    const { service, daemon } = createSpeakerService();
+    const state = await service.setSettings({ speakerLockEnabled: true });
+    expect(state.speakerLockEnabled).toBe(false);
+    expect(state.speakerEnrolled).toBe(false);
+    const result = await service.verifySpeaker({ pcm16Base64: 'AAAAAAAAAAAAAAAAAAAAAA==' });
+    expect(result).toEqual({ verified: true, checked: false, score: null });
+    expect(daemon.verifySpeaker).not.toHaveBeenCalled();
+    service.dispose();
+  });
+
+  it('sesi tanıtınca kilidi açar, servise eşik gönderir ve yabancı sesi reddeder', async () => {
+    const { service, daemon } = createSpeakerService();
+    const enrolled = await service.enrollSpeaker({ seconds: 15 });
+    expect(enrolled.ok).toBe(true);
+    expect(enrolled.state.speakerEnrolled).toBe(true);
+    expect(enrolled.state.speakerLockEnabled).toBe(true);
+    expect(daemon.enrollSpeaker).toHaveBeenCalledWith(15);
+    expect(daemon.updateBridgeMeta).toHaveBeenCalledWith({
+      speakerLockEnabled: true,
+      speakerLockThreshold: SPEAKER_LOCK_THRESHOLDS.normal,
+    });
+
+    await service.setSettings({ speakerLockStrictness: 'strict' });
+    const result = await service.verifySpeaker({ pcm16Base64: 'AAAAAAAAAAAAAAAAAAAAAA==' });
+    expect(result).toEqual({ checked: true, verified: false, score: 0.2 });
+    expect(daemon.verifySpeaker).toHaveBeenCalledWith(
+      expect.any(Buffer),
+      SPEAKER_LOCK_THRESHOLDS.strict
+    );
+    service.dispose();
+  });
+
+  it('ses kaydı silinince kilit kapanır', async () => {
+    const { service, daemon } = createSpeakerService({ enrolled: true });
+    await service.setSettings({ speakerLockEnabled: true });
+    const state = await service.clearSpeakerProfile();
+    expect(daemon.clearSpeakerProfile).toHaveBeenCalled();
+    expect(state.speakerEnrolled).toBe(false);
+    expect(state.speakerLockEnabled).toBe(false);
+    expect(daemon.updateBridgeMeta).toHaveBeenLastCalledWith(
+      expect.objectContaining({ speakerLockEnabled: false })
+    );
+    service.dispose();
+  });
+});
+

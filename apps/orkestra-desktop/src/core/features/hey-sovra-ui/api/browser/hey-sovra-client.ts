@@ -14,6 +14,7 @@ export {
   type HeySovraResolveAgentPermissionInput,
   type HeySovraResolveConfirmationInput,
   type HeySovraSetSettingsInput,
+  type HeySovraSpeakerLockStrictness,
   type HeySovraState,
   type HeySovraTaskAnnouncementMode,
   type HeySovraTaskAnnouncementScope,

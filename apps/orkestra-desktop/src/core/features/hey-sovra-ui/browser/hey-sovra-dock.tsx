@@ -23,6 +23,7 @@ import {
   type StreamingDictationClient,
 } from './hey-sovra-voice';
 import { getHeySovraClient } from './heySovra-client';
+import { FOREIGN_VOICE_NOTICE, isForeignVoiceClip } from './speaker-lock-check';
 import {
   DEFAULT_HEY_SOVRA_STATE,
   type HeySovraAttachment,
@@ -436,7 +437,7 @@ export function HeySovraDock({
   }, []);
 
   const handleVoiceClipComplete = useCallback(
-    async (clip: CapturedVoiceClip) => {
+    async (clip: CapturedVoiceClip, meta?: { fromAutoRelisten?: boolean }) => {
       recordingSessionRef.current += 1;
       partialInFlightRef.current = false;
       setInterimTranscript('');
@@ -446,6 +447,16 @@ export function HeySovraDock({
       setLocalError(null);
       clearAutoRelisten();
       userTypingRef.current = false;
+
+      // Cevaptan sonra kendiliğinden açılan mikrofona TV/başka biri konuştuysa cevap verme.
+      if (meta?.fromAutoRelisten && (await isForeignVoiceClip(clip, stateRef.current))) {
+        if (mountedRef.current) {
+          setState((prev) => ({ ...prev, busy: false, listeningState: 'idle' }));
+          setLocalError(FOREIGN_VOICE_NOTICE);
+        }
+        cancelBackendListen();
+        return;
+      }
 
       const attachedItems = attachmentsRef.current;
       const liveText = clip.liveTranscript?.trim() ?? '';
@@ -589,10 +600,13 @@ export function HeySovraDock({
         );
       }
     },
-    [clearAutoRelisten, playReplyAudio]
+    [cancelBackendListen, clearAutoRelisten, playReplyAudio]
   );
 
-  const startRecording = useCallback(async () => {
+  const startRecording = useCallback(async (options?: { fromAutoRelisten?: boolean }) => {
+    // Düğmeye doğrudan bağlandığında ilk argüman tıklama olayıdır; yalnız açık bayrağa güven.
+    const fromAutoRelisten =
+      typeof options === 'object' && options !== null && options.fromAutoRelisten === true;
     setLocalError(null);
     clearAutoRelisten();
     playerRef.current?.stop();
@@ -665,7 +679,7 @@ export function HeySovraDock({
           });
       },
       onComplete: (clip) => {
-        void handleVoiceClipComplete(clip);
+        void handleVoiceClipComplete(clip, { fromAutoRelisten });
       },
       onCancel: () => {
         recordingSessionRef.current += 1;
@@ -728,7 +742,7 @@ export function HeySovraDock({
         return;
       }
       pendingAutoRelistenRef.current = false;
-      void startRecording();
+      void startRecording({ fromAutoRelisten: true });
     }, AUTO_RELISTEN_ECHO_GUARD_MS);
   }, [startRecording]);
 

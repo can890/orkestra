@@ -1,6 +1,7 @@
 export type HeySovraChannel = 'desktop' | 'mobile';
 
 export type HeySovraTaskAnnouncementScope = 'hey-sovra' | 'all';
+export type HeySovraSpeakerLockStrictness = 'loose' | 'normal' | 'strict';
 
 export type HeySovraTaskAnnouncementMode = 'voice-and-notification' | 'voice' | 'notification';
 
@@ -166,6 +167,10 @@ export type HeySovraState = {
   mediaDuckOnWake?: boolean;
   autoRelistenOnClarify?: boolean;
   streamingTtsEnabled?: boolean;
+  /** "Yalnızca benim sesim": yalnız kayıtlı ses parmak izine benzeyen sese cevap verilir. */
+  speakerLockEnabled?: boolean;
+  speakerLockStrictness?: HeySovraSpeakerLockStrictness;
+  speakerEnrolled?: boolean;
   pendingConfirmation?: HeySovraPendingConfirmation | null;
   pendingPermissions?: HeySovraPendingPermission[];
 };
@@ -236,6 +241,8 @@ export type HeySovraSetSettingsInput = {
   mediaDuckOnWake?: boolean;
   autoRelistenOnClarify?: boolean;
   streamingTtsEnabled?: boolean;
+  speakerLockEnabled?: boolean;
+  speakerLockStrictness?: HeySovraSpeakerLockStrictness;
   modelId?: string;
 };
 
@@ -297,6 +304,9 @@ export const DEFAULT_HEY_SOVRA_STATE: HeySovraState = {
   mediaDuckOnWake: true,
   autoRelistenOnClarify: true,
   streamingTtsEnabled: true,
+  speakerLockEnabled: false,
+  speakerLockStrictness: 'normal',
+  speakerEnrolled: false,
   pendingConfirmation: null,
   pendingPermissions: [],
 };

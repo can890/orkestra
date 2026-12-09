@@ -19,6 +19,8 @@ import {
   type HeySovraDispatchAgentOption,
   type HeySovraDispatchedTask,
   type HeySovraDispatchPermissionMode,
+  type HeySovraEnrollSpeakerInput,
+  type HeySovraEnrollSpeakerOutput,
   type HeySovraListeningState,
   type HeySovraMessage,
   type HeySovraPendingPermission,
@@ -31,6 +33,7 @@ import {
   type HeySovraSendMessageOutput,
   type HeySovraSetSettingsInput,
   type HeySovraSource,
+  type HeySovraSpeakerLockStrictness,
   type HeySovraState,
   type HeySovraSuppressDaemonInput,
   type HeySovraSuppressDaemonOutput,
@@ -41,6 +44,8 @@ import {
   type HeySovraTranscribePartialInput,
   type HeySovraTranscribePartialOutput,
   type HeySovraTriggerWakeInput,
+  type HeySovraVerifySpeakerInput,
+  type HeySovraVerifySpeakerOutput,
   type HeySovraWakeSource,
 } from '@core/features/hey-sovra/api/contract';
 import type { AgentEvent } from '@core/primitives/agents/api';
@@ -76,7 +81,13 @@ import {
   type HydrogenRouter,
   type HydrogenTrackedTaskContext,
 } from './hydrogen-router';
-import type { MacWakeDaemonStatus } from './mac-wake-daemon';
+import type {
+  MacWakeDaemonStatus,
+  SpeakerEnrollResult,
+  SpeakerProfileStatus,
+  SpeakerVerifyResult,
+  WakeBridgeMetaUpdate,
+} from './mac-wake-daemon';
 import {
   detectConfirmationVoiceReply,
   detectPermissionVoiceReply,
@@ -184,6 +195,9 @@ export type HeySovraPersistedSettings = {
   mediaDuckOnWake?: boolean;
   autoRelistenOnClarify?: boolean;
   streamingTtsEnabled?: boolean;
+  /** "Yalnızca benim sesim" (ses parmak izi kilidi). */
+  speakerLockEnabled?: boolean;
+  speakerLockStrictness?: HeySovraSpeakerLockStrictness;
   modelId: string;
   lastWakeAt: number | null;
   lastWakeDesktopAt: number | null;
@@ -224,6 +238,17 @@ function normalizeTaskAnnouncementMode(value: unknown): HeySovraTaskAnnouncement
   return 'voice-and-notification';
 }
 
+/** Ses parmak izi benzerlik eşikleri (speaker_gate.py ile aynı). */
+export const SPEAKER_LOCK_THRESHOLDS: Record<HeySovraSpeakerLockStrictness, number> = {
+  loose: 0.28,
+  normal: 0.36,
+  strict: 0.46,
+};
+
+function normalizeSpeakerLockStrictness(value: unknown): HeySovraSpeakerLockStrictness {
+  return value === 'loose' || value === 'strict' ? value : 'normal';
+}
+
 const DEFAULT_SETTINGS: HeySovraPersistedSettings = {
   wakeWordEnabled: false,
   autoSpeakDesktop: true,
@@ -240,6 +265,8 @@ const DEFAULT_SETTINGS: HeySovraPersistedSettings = {
   mediaDuckOnWake: true,
   autoRelistenOnClarify: true,
   streamingTtsEnabled: true,
+  speakerLockEnabled: false,
+  speakerLockStrictness: 'normal',
   modelId: DEFAULT_HEY_SOVRA_MODEL_ID,
   lastWakeAt: null,
   lastWakeDesktopAt: null,
@@ -308,6 +335,8 @@ function normalizePersistedSettings(
       typeof stored?.streamingTtsEnabled === 'boolean'
         ? stored.streamingTtsEnabled
         : DEFAULT_SETTINGS.streamingTtsEnabled,
+    speakerLockEnabled: stored?.speakerLockEnabled === true,
+    speakerLockStrictness: normalizeSpeakerLockStrictness(stored?.speakerLockStrictness),
     modelId: normalizeHydrogenModelId(stored?.modelId),
     lastWakeAt: legacyLastWake ?? lastWakeDesktopAt ?? lastWakeMobileAt,
     lastWakeDesktopAt,
@@ -593,11 +622,11 @@ export type HeySovraDaemonPort = {
   installLaunchAgent(): Promise<MacWakeDaemonStatus>;
   uninstallLaunchAgent(): Promise<MacWakeDaemonStatus>;
   setSuppressUntil?(untilMs: number): Promise<void>;
-  updateBridgeMeta?(meta: {
-    suppressUntilMs?: number;
-    hotwords?: readonly string[];
-    mediaDuckOnWake?: boolean;
-  }): Promise<void>;
+  updateBridgeMeta?(meta: WakeBridgeMetaUpdate): Promise<void>;
+  getSpeakerProfileStatus?(): Promise<SpeakerProfileStatus>;
+  enrollSpeaker?(seconds: number): Promise<SpeakerEnrollResult>;
+  clearSpeakerProfile?(): Promise<void>;
+  verifySpeaker?(pcm16: Buffer, threshold: number): Promise<SpeakerVerifyResult>;
 };
 
 export type HeySovraTaskCompletionNotification = {
@@ -976,6 +1005,7 @@ export class HeySovraService {
     bridgePort: null,
   };
   private lastSyncedHotwordsKey = '';
+  private speakerEnrolled = false;
   private pruneTimer: ReturnType<typeof setInterval> | null = null;
   private dispatchedConversationStarter:
     | ((conversationId: string, taskId?: string) => Promise<void>)
@@ -1771,19 +1801,29 @@ export class HeySovraService {
     if (this.hydrated) return;
     if (!this.hydratePromise) {
       this.hydratePromise = (async () => {
-        const [desktopPruned, mobilePruned, settings, trackedTasks, daemonStatus, externalSnapshot] =
-          await Promise.all([
+        const [
+          desktopPruned,
+          mobilePruned,
+          settings,
+          trackedTasks,
+          daemonStatus,
+          externalSnapshot,
+          speakerStatus,
+        ] = await Promise.all([
             this.loadChannelFromStore('desktop'),
             this.loadChannelFromStore('mobile'),
             this.deps.store.getSettings(),
             this.deps.store.getTrackedTasks?.().catch(() => []) ?? Promise.resolve([]),
             this.deps.daemon?.getStatus().catch(() => null) ?? Promise.resolve(null),
             this.deps.tekBeyinSync?.readSnapshot().catch(() => null) ?? Promise.resolve(null),
+            this.deps.daemon?.getSpeakerProfileStatus?.().catch(() => null) ??
+              Promise.resolve(null),
           ]);
         this.settings = normalizePersistedSettings(settings);
         this.trackedTasks = Array.isArray(trackedTasks) ? trackedTasks : [];
         const tasksPruned = this.pruneTrackedTasks();
         if (daemonStatus) this.daemonStatus = daemonStatus;
+        this.speakerEnrolled = speakerStatus?.enrolled === true;
         this.channels.desktop.listeningState = this.idleStateFor('desktop');
         this.channels.mobile.listeningState = this.idleStateFor('mobile');
 
@@ -1804,7 +1844,10 @@ export class HeySovraService {
           await this.persistTrackedTasks().catch(() => {});
         }
         void this.deps.daemon
-          ?.updateBridgeMeta?.({ mediaDuckOnWake: this.settings.mediaDuckOnWake ?? true })
+          ?.updateBridgeMeta?.({
+            mediaDuckOnWake: this.settings.mediaDuckOnWake ?? true,
+            ...this.speakerLockBridgeMeta(),
+          })
           .catch(() => {});
         await this.commandHub.hydrateReminders();
         this.hydrated = true;
@@ -2009,6 +2052,9 @@ export class HeySovraService {
       mediaDuckOnWake: this.settings.mediaDuckOnWake ?? true,
       autoRelistenOnClarify: this.settings.autoRelistenOnClarify ?? true,
       streamingTtsEnabled: this.settings.streamingTtsEnabled ?? true,
+      speakerLockEnabled: this.settings.speakerLockEnabled === true,
+      speakerLockStrictness: this.settings.speakerLockStrictness ?? 'normal',
+      speakerEnrolled: this.speakerEnrolled,
       pendingConfirmation: this.safetyGate.toContractState(channel),
       pendingPermissions: this.listPendingPermissions(),
     };
@@ -2301,6 +2347,70 @@ export class HeySovraService {
     return { granted: true };
   }
 
+  private speakerLockBridgeMeta(): WakeBridgeMetaUpdate {
+    const strictness = this.settings.speakerLockStrictness ?? 'normal';
+    return {
+      speakerLockEnabled: this.settings.speakerLockEnabled === true && this.speakerEnrolled,
+      speakerLockThreshold: SPEAKER_LOCK_THRESHOLDS[strictness],
+    };
+  }
+
+  /** Kullanıcının sesini kaydedip ses parmak izi çıkarır; başarılıysa kilidi açar. */
+  async enrollSpeaker(input?: HeySovraEnrollSpeakerInput): Promise<HeySovraEnrollSpeakerOutput> {
+    await this.ensureHydrated();
+    const daemon = this.deps.daemon;
+    if (!daemon?.enrollSpeaker) {
+      return {
+        ok: false,
+        error: 'Ses tanıtma yalnızca Mac uygulamasında kullanılabilir.',
+        state: this.buildState('desktop'),
+      };
+    }
+    const result = await daemon.enrollSpeaker(input?.seconds ?? 15);
+    if (!result.ok) {
+      return {
+        ok: false,
+        ...(result.error ? { error: result.error } : {}),
+        state: this.buildState('desktop'),
+      };
+    }
+    this.speakerEnrolled = true;
+    const state = await this.setSettings({ channel: 'desktop', speakerLockEnabled: true });
+    return { ok: true, state };
+  }
+
+  async clearSpeakerProfile(): Promise<HeySovraState> {
+    await this.ensureHydrated();
+    await this.deps.daemon?.clearSpeakerProfile?.().catch(() => {});
+    this.speakerEnrolled = false;
+    return this.setSettings({ channel: 'desktop', speakerLockEnabled: false });
+  }
+
+  /**
+   * Uygulama içinden açılan mikrofonla (ör. cevaptan sonra otomatik dinleme) yakalanan sesin
+   * kullanıcıya ait olup olmadığını söyler. Kilit kapalıysa ya da ölçülemezse her zaman geçer.
+   */
+  async verifySpeaker(input: HeySovraVerifySpeakerInput): Promise<HeySovraVerifySpeakerOutput> {
+    await this.ensureHydrated();
+    const daemon = this.deps.daemon;
+    if (this.settings.speakerLockEnabled !== true || !this.speakerEnrolled || !daemon?.verifySpeaker) {
+      return { verified: true, checked: false, score: null };
+    }
+    const sampleRate = input.sampleRate ?? 16_000;
+    if (sampleRate !== 16_000) {
+      return { verified: true, checked: false, score: null };
+    }
+    const pcm = Buffer.from(input.pcm16Base64, 'base64');
+    const strictness = this.settings.speakerLockStrictness ?? 'normal';
+    const result = await daemon.verifySpeaker(pcm, SPEAKER_LOCK_THRESHOLDS[strictness]);
+    if (result.checked && !result.verified) {
+      this.deps.logger?.info?.('Hey Sovra: ses tanınmadı, komut yok sayıldı', {
+        score: result.score,
+      });
+    }
+    return result;
+  }
+
   async suppressDaemon(input: HeySovraSuppressDaemonInput): Promise<HeySovraSuppressDaemonOutput> {
     await this.ensureHydrated();
     const clampedMs = Math.min(60_000, Math.max(500, Math.round(input.ms)));
@@ -2401,6 +2511,16 @@ export class HeySovraService {
       if (typeof input.streamingTtsEnabled === 'boolean') {
         next.streamingTtsEnabled = input.streamingTtsEnabled;
       }
+      let speakerLockChanged = false;
+      if (typeof input.speakerLockEnabled === 'boolean') {
+        // Ses parmak izi yokken kilit açılamaz (aksi hâlde hiçbir şeyi filtrelemez).
+        next.speakerLockEnabled = input.speakerLockEnabled && this.speakerEnrolled;
+        speakerLockChanged = true;
+      }
+      if (input.speakerLockStrictness !== undefined) {
+        next.speakerLockStrictness = normalizeSpeakerLockStrictness(input.speakerLockStrictness);
+        speakerLockChanged = true;
+      }
       if (typeof input.modelId === 'string' && input.modelId.trim()) {
         next.modelId = normalizeHydrogenModelId(input.modelId);
       }
@@ -2417,6 +2537,9 @@ export class HeySovraService {
       }
 
       this.settings = next;
+      if (speakerLockChanged) {
+        void this.deps.daemon?.updateBridgeMeta?.(this.speakerLockBridgeMeta()).catch(() => {});
+      }
       const desktopCh = this.channels.desktop;
       if (
         !desktopCh.busy &&
