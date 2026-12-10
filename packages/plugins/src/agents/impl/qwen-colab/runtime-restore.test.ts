@@ -67,17 +67,18 @@ describe('Colab state after an app restart', () => {
 describe('Colab AI model families', () => {
   it('maps DeepSeek and Qwen model ids to family and variant', async () => {
     const runtime = await import('./runtime');
-    expect(runtime.familyFromModelId('deepseek-v4-flash')).toBe('deepseek');
-    expect(runtime.familyFromModelId('deepseek-v4-flash-uncensored')).toBe('deepseek');
+    // 1.2.214-215 sohbetlerindeki 'deepseek-v4-flash' V4.1 olarak kalır (kendiliğinden V4'e geçmez).
+    expect(runtime.familyFromModelId('deepseek-v4-flash')).toBe('deepseek41');
+    expect(runtime.familyFromModelId('deepseek-v4-flash-uncensored')).toBe('deepseek41');
+    expect(runtime.familyFromModelId('deepseek-v4-0731')).toBe('deepseek');
+    expect(runtime.familyFromModelId('deepseek-v4-0731-uncensored')).toBe('deepseek');
     expect(runtime.familyFromModelId('qwen4-original')).toBe('qwen');
+    expect(runtime.variantFromModelId('deepseek-v4-0731-uncensored')).toBe('uncensored');
     expect(runtime.variantFromModelId('deepseek-v4-flash-uncensored')).toBe('uncensored');
-    expect(runtime.aiModelId('deepseek', 'original')).toBe('deepseek-v4-flash');
+    expect(runtime.aiModelId('deepseek', 'original')).toBe('deepseek-v4-0731');
+    expect(runtime.aiModelId('deepseek41', 'uncensored')).toBe('deepseek-v4-flash-uncensored');
     expect(runtime.aiModelId('qwen', 'uncensored')).toBe('qwen4-uncensored');
     expect(runtime.familyVariantLabel('deepseek', 'uncensored')).toBe('DeepSeek V4 · Sansürsüz');
-    expect(runtime.familyFromModelId('deepseek-v4.1-flash-coder')).toBe('deepseek41');
-    expect(runtime.familyFromModelId('deepseek-v4.1-flash-coder-uncensored')).toBe('deepseek41');
-    expect(runtime.variantFromModelId('deepseek-v4.1-flash-coder-uncensored')).toBe('uncensored');
-    expect(runtime.aiModelId('deepseek41', 'uncensored')).toBe('deepseek-v4.1-flash-coder-uncensored');
     expect(runtime.familyVariantLabel('deepseek41', 'original')).toBe('DeepSeek V4.1 · Orijinal');
     expect(runtime.isDeepSeekFamily('deepseek41')).toBe(true);
     expect(runtime.isDeepSeekFamily('qwen')).toBe(false);

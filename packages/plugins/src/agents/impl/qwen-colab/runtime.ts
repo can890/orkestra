@@ -127,8 +127,10 @@ interface DeepSeekSpec {
 const DS4_SPEC: DeepSeekSpec = {
   family: 'deepseek',
   label: 'DeepSeek V4',
-  originalId: 'deepseek-v4-flash',
-  uncensoredId: 'deepseek-v4-flash-uncensored',
+  // 1.2.214-215'te 'deepseek-v4-flash' kimliği V4.1 için kullanıldı; o sohbetler kendiliğinden
+  // V4'e geçmesin diye V4 ayrı kimlik alır.
+  originalId: 'deepseek-v4-0731',
+  uncensoredId: 'deepseek-v4-0731-uncensored',
   repo: 'unsloth/DeepSeek-V4-Flash-0731-GGUF',
   quantDir: 'UD-Q4_K_XL',
   shardPrefix: 'DeepSeek-V4-Flash-0731-UD-Q4_K_XL',
@@ -150,8 +152,8 @@ const DS4_SPEC: DeepSeekSpec = {
 const DS41_SPEC: DeepSeekSpec = {
   family: 'deepseek41',
   label: 'DeepSeek V4.1',
-  originalId: 'deepseek-v4.1-flash-coder',
-  uncensoredId: 'deepseek-v4.1-flash-coder-uncensored',
+  originalId: 'deepseek-v4-flash',
+  uncensoredId: 'deepseek-v4-flash-uncensored',
   repo: 'ISTA-DASLab/DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder-GGUF',
   quantDir: 'IQ2_XXS',
   shardPrefix: 'DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder-IQ2_XXS',
@@ -1266,6 +1268,16 @@ export async function checkLocalQwenServerHealth(timeoutMs = 2000): Promise<bool
   }
 }
 
+/**
+ * Sunucu uzun bir talimatı okurken /health geç cevap verebiliyor; tek kısa denemeyle "çöktü"
+ * sanıp bağlantıyı koparmak ve yeniden kurmak çalışan işi yarıda kesiyordu. İkinci, daha
+ * sabırlı bir deneme yapılır.
+ */
+export async function isLocalAiServerResponsive(): Promise<boolean> {
+  if (await checkLocalQwenServerHealth(2000)) return true;
+  return await checkLocalQwenServerHealth(10_000);
+}
+
 export interface LiveColabSlotUsage {
   contextUsed: number;
   contextSize: number;
@@ -1885,13 +1897,11 @@ pgrep -f ds41-preheat.sh >/dev/null || nohup bash /content/ds41-preheat.sh > /co
   echo "LORA_COUNT:$N"
 }
 if curl -sf ${baseUrl}/v1/models 2>/dev/null | grep -q '"${spec.serverAlias}"'; then
-  OUT=$(set_edition)
-  echo "$OUT"
-  # Yamasız eski sunucuda Orijinal zaten doğru; Sansürsüz için yamalı yeniden başlat.
-  if echo "$OUT" | grep -q EDITION_SET || [ "${variant}" = "original" ]; then
+  # Aynı model zaten çalışıyor: asla yeniden başlatma (uzun bir işi yarıda keser). Sürüm
+  # (Orijinal/Sansürsüz) ara katman tarafından her istekte ayrıca seçilir.
+  set_edition >/dev/null 2>&1 || true
 ${preheat}
-    echo READY; exit 0
-  fi
+  echo READY; exit 0
 fi
 pkill -x llama-server || true
 sleep 2
@@ -2197,13 +2207,15 @@ async function runProvisionSequence(
   };
 
   getColabQwenStatus();
-  const healthyAlready = await checkLocalQwenServerHealth(1500);
+  const healthyAlready = await isLocalAiServerResponsive();
   if (
     healthyAlready &&
-    currentStatus.variant === variant &&
+    // DeepSeek'te sürüm istek başına seçilir; sürüm farkı için kurulum yapılmaz.
+    (currentStatus.variant === variant || isDeepSeekFamily(family)) &&
     currentStatus.family === family &&
     currentStatus.phase === 'running'
   ) {
+    if (currentStatus.variant !== variant) emitStatus({ variant });
     const refreshed = await refreshColabQwenStatus();
     if (!refreshed.vmGuardActive) {
       void ensureColabVmGuardian({ touchComputeActivity: true, touchAiActivity: true });
@@ -2397,7 +2409,7 @@ export function ensureColabQwenReady(
           currentStatus = latest.status;
           onProgress?.(latest.status);
         }
-        if (latest.status.phase === 'running' && (await checkLocalQwenServerHealth(1500))) {
+        if (latest.status.phase === 'running' && (await isLocalAiServerResponsive())) {
           return latest.status;
         }
         if (latest.status.phase === 'error') {
@@ -2409,8 +2421,8 @@ export function ensureColabQwenReady(
         await new Promise((r) => setTimeout(r, 1500));
       }
       if (
-        (await checkLocalQwenServerHealth(1500)) &&
-        currentStatus.variant === variant &&
+        (await isLocalAiServerResponsive()) &&
+        (currentStatus.variant === variant || isDeepSeekFamily(family)) &&
         currentStatus.family === family
       ) {
         return await refreshColabQwenStatus();
