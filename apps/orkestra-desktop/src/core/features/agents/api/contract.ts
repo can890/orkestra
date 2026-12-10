@@ -341,6 +341,10 @@ export const agentsContract = defineContract({
     input: z.void(),
     output: colabQwenStatusSchema,
   }),
+  colabWorkToMain: procedure({
+    input: z.void(),
+    output: colabQwenStatusSchema,
+  }),
   colabComputeConfig: procedure({
     input: z.object({
       autoOffloadEnabled: z.boolean().optional(),

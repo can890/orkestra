@@ -22,6 +22,7 @@ import {
   parseColabUsage,
   releaseMainMachineForWork,
   resolveColabBinary,
+  takeOverMachineAsMain,
 } from './runtime';
 import {
   closeColabSshMaster,
@@ -198,6 +199,36 @@ export function startColabWorkSlot(options: {
   });
   inFlightWorkStart = run;
   return run;
+}
+
+/**
+ * "Tek makine"ye dönüş: yapay zekâ tarafında makine yokken çalışma alanındaki makine kapanmadan
+ * tek makine olur (komutlar ve yapay zekâ ikisi de onu kullanır).
+ */
+export function returnWorkMachineToMain(): boolean {
+  const work = readColabWorkSlotStatus();
+  if (!work.active) return false;
+  const taken = takeOverMachineAsMain({
+    account: work.account,
+    session: work.session,
+    machine: work.machine,
+    hardware: work.hardware,
+    guardActive: work.guardActive,
+    startBalance: work.startBalance,
+  });
+  if (!taken) return false;
+  writeColabWorkSlotStatus({
+    active: false,
+    phase: 'stopped',
+    session: COLAB_WORK_SESSION,
+    stageLabel: 'Çalışma makinesi kapalı',
+    error: null,
+    hardware: null,
+    guardActive: false,
+    startedAt: null,
+    startBalance: null,
+  });
+  return true;
 }
 
 export async function stopColabWorkSlot(): Promise<ColabWorkSlotStatus> {

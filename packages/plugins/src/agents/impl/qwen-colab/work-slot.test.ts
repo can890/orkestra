@@ -8,6 +8,7 @@ import {
   adoptMainMachineAsWorkSlot,
   getColabWorkSlotStatus,
   resolveColabComputeTarget,
+  returnWorkMachineToMain,
 } from './work-slot';
 
 const saved = {
@@ -64,6 +65,13 @@ describe('work machine adoption', () => {
     expect(getColabWorkSlotStatus().active).toBe(true);
     // İkinci kez devretme bir şey yapmaz.
     expect(adoptMainMachineAsWorkSlot()).toBeNull();
+
+    // "Tek makine"ye dönüş: aynı makine kapanmadan yeniden ana makine olur.
+    expect(returnWorkMachineToMain()).toBe(true);
+    expect(getColabWorkSlotStatus().active).toBe(false);
+    expect(getColabQwenStatus()).toMatchObject({ activeSession: true, machine: 'G4' });
+    expect(getMainColabSession()).toBe('qwen4');
+    expect(resolveColabComputeTarget().session).toBe('qwen4');
   });
 
   it('does not take the machine away while the AI is running on it', () => {

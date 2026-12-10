@@ -82,6 +82,7 @@ export {
   getColabWorkSlotStatus,
   refreshColabWorkSlot,
   resolveColabComputeTarget,
+  returnWorkMachineToMain,
   startColabWorkSlot,
   stopColabWorkSlot,
   type ColabWorkSlotStatus,

@@ -10,6 +10,7 @@ import {
   refreshColabQwenStatus,
   getColabWorkSlotStatus,
   refreshColabWorkSlot,
+  returnWorkMachineToMain,
   startColabAiEngine,
   startColabComputeVm,
   startColabWorkSlot,
@@ -209,6 +210,10 @@ export function createAgentsWireController(options: CreateAgentsWireControllerOp
         machine: input.gpu,
         ...(input.account ? { account: input.account } : {}),
       }).catch(() => undefined);
+      return withWorkSlot(getColabQwenStatus());
+    },
+    colabWorkToMain: async () => {
+      returnWorkMachineToMain();
       return withWorkSlot(getColabQwenStatus());
     },
     colabWorkAdopt: async () => {

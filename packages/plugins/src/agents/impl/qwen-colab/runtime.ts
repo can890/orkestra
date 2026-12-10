@@ -954,6 +954,40 @@ export function releaseMainMachineForWork(): {
   return released;
 }
 
+/**
+ * Çalışma alanındaki açık makineyi (kapatmadan) tek/ana makine olarak devralır. Ana tarafta
+ * açık bir makine varken devralmaz (false).
+ */
+export function takeOverMachineAsMain(machine: {
+  account: string | null;
+  session: string;
+  machine: ColabGpuTier | null;
+  hardware: ColabHardwareInfo | null;
+  guardActive: boolean;
+  startBalance: number | null;
+}): boolean {
+  const status = getColabQwenStatus();
+  if (status.activeSession || isBusyPhase(status.phase)) return false;
+  const label = machine.machine ? colabMachineDisplayName(machine.machine) : null;
+  emitStatus({
+    account: machine.account,
+    session: machine.session,
+    machine: machine.machine,
+    hardware: machine.hardware,
+    vmGuardActive: machine.guardActive,
+    sessionStartBalance: machine.startBalance,
+    activeSession: true,
+    phase: 'compute_only',
+    aiStatus: 'stopped',
+    serverHealthy: false,
+    tunnelOpen: false,
+    stageLabel: `Colab${label ? ` ${label}` : ''} · Saf İşlem Gücü`,
+    lastComputeActivityAt: Date.now(),
+    error: null,
+  });
+  return true;
+}
+
 /** Ana (AI / ortak) makinenin hesabına ait Colab CLI komutu. */
 export function mainColabBinary(): string {
   return resolveColabAccountBinary(currentStatus.account, resolveColabBinary());

@@ -222,6 +222,8 @@ export function ColabQwenControlBar({ providerId }: { providerId: string | null 
   const [expandedRole, setExpandedRole] = useState<'work' | 'main' | null>(null);
   // Makine kapatma iki adımlı: ilk basış onay sorar.
   const [confirmStopRole, setConfirmStopRole] = useState<'work' | 'main' | null>(null);
+  // İki makine açıkken "Tek makine"ye geçiş onayı.
+  const [confirmShared, setConfirmShared] = useState(false);
   const [workAccountPick, setWorkAccountPick] = useState<string | null>(null);
   const lastServerVariantRef = useRef<ColabQwenVariantDto | null>(null);
   const userPinnedVariantRef = useRef(false);
@@ -405,8 +407,48 @@ export function ColabQwenControlBar({ providerId }: { providerId: string | null 
     }
   }, [applyServerStatus, fetchStatus]);
 
+  const persistLayout = useCallback((next: 'shared' | 'split') => {
+    setLayout(next);
+    try {
+      window.localStorage.setItem(COLAB_LAYOUT_STORAGE_KEY, next);
+    } catch {
+      // Tarayıcı depolaması kapalıysa yalnız bu oturumda geçerli.
+    }
+  }, []);
+
+  const handleSharedFromSplit = useCallback(
+    async (closeWork: boolean) => {
+      setConfirmShared(false);
+      setPendingAction('work');
+      try {
+        const client = await getAgentsClient();
+        // Yapay zekâ makinesi açıksa çalışma makinesi kapanır; değilse çalışma makinesi
+        // kapanmadan tek makine olur.
+        const next = closeWork ? await client.colabWorkStop() : await client.colabWorkToMain();
+        applyServerStatus(next);
+        persistLayout('shared');
+      } catch (error) {
+        console.warn('[ColabQwenControlBar] shared layout switch failed:', error);
+        void fetchStatus(true);
+      } finally {
+        setPendingAction(null);
+      }
+    },
+    [applyServerStatus, fetchStatus, persistLayout]
+  );
+
   const handleLayoutChange = useCallback(
     (next: 'shared' | 'split') => {
+      setConfirmShared(false);
+      if (next === 'shared' && status?.workSlot?.active) {
+        if (status.activeSession) {
+          // İki makine açık: hangisinin kapanacağını söyleyip onay iste.
+          setConfirmShared(true);
+        } else {
+          void handleSharedFromSplit(false);
+        }
+        return;
+      }
       setLayout(next);
       setConfirmMachine(null);
       try {
@@ -423,7 +465,7 @@ export function ColabQwenControlBar({ providerId }: { providerId: string | null 
         void handleWorkAdopt();
       }
     },
-    [handleWorkAdopt, status]
+    [handleSharedFromSplit, handleWorkAdopt, status]
   );
 
   const handleStop = useCallback(async () => {
@@ -1065,7 +1107,7 @@ export function ColabQwenControlBar({ providerId }: { providerId: string | null 
             <button
               key={mode}
               type="button"
-              disabled={pendingAction !== null || (mode === 'shared' && (workActive || workBusy))}
+              disabled={pendingAction !== null || (mode === 'shared' && workBusy)}
               onClick={() => handleLayoutChange(mode)}
               title={
                 mode === 'shared'
@@ -1082,6 +1124,35 @@ export function ColabQwenControlBar({ providerId }: { providerId: string | null 
             </button>
           ))}
         </div>
+
+        {confirmShared && (
+          <div className="flex flex-col gap-1.5 rounded-lg border border-rose-500/25 bg-rose-500/[0.06] px-2.5 py-2 text-[10.5px] text-foreground">
+            <span>
+              Tek makineye geçmek için çalışma alanı (
+              {`${multiAccount ? `${accountLabelOf(workSlot?.account)} · ` : ''}${machineNameOf(workMachine) ?? 'makine'}`}
+              ) kapanacak; bundan sonra her iş yapay zekâ makinesinde (
+              {`${multiAccount ? `${accountLabelOf(status?.account)} · ` : ''}${machineNameOf(currentMachine) ?? 'makine'}`}
+              ) yapılacak.
+            </span>
+            <div className="flex justify-end gap-1.5">
+              <button
+                type="button"
+                onClick={() => setConfirmShared(false)}
+                className="cursor-pointer rounded px-1.5 py-0.5 text-foreground-muted hover:bg-foreground/[0.08] hover:text-foreground"
+              >
+                Vazgeç
+              </button>
+              <button
+                type="button"
+                disabled={pendingAction !== null}
+                onClick={() => void handleSharedFromSplit(true)}
+                className="cursor-pointer rounded border border-rose-500/30 bg-rose-500/10 px-1.5 py-0.5 font-medium text-rose-600 hover:bg-rose-500/20 emdark:text-rose-300"
+              >
+                Eminim, geç
+              </button>
+            </div>
+          </div>
+        )}
 
         {/* Ayrı düzen: iki kısa satır; tıklanan satırın seçimi açılır */}
         {effectiveLayout === 'split' ? (
