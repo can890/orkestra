@@ -1,25 +1,35 @@
 import { describe, expect, it } from 'vitest';
 import type {
+  MediaStudioGalleryItemDto,
   MediaStudioPresetSpecDto,
   MediaStudioStatusDto,
 } from '@core/features/media-studio/api/model';
 import {
+  actualDurationSec,
   assessPresetReadiness,
-  extractSourceRepoLabel,
+  closestAspectId,
+  createInitialDraft,
+  effectiveCfg,
+  effectiveSteps,
   fileBaseName,
-  FLUX2_RESOLUTION_PRESETS,
   formatBytes,
   formatDuration,
   formatGb,
+  formatSeconds,
+  framesFor,
+  groupGalleryByDay,
+  IMAGE_ASPECTS,
   isDownloadActive,
   isGenerationActive,
   isVideoMode,
   modeDisplayLabel,
-  pickDefaultPreset,
-  presetsForMode,
-  resolutionPresetsForMode,
-  WAN22_DURATION_PRESETS,
-  WAN22_RESOLUTION_PRESETS,
+  pickDefaultImagePreset,
+  pickDefaultVideoTier,
+  resolveDimensions,
+  resolveMode,
+  resolvePresetId,
+  VIDEO_ASPECTS,
+  videoTierOfPreset,
 } from './studio-helpers';
 
 const SAMPLE_PRESETS: MediaStudioPresetSpecDto[] = [
@@ -150,58 +160,157 @@ function makeStatus(overrides: Partial<MediaStudioStatusDto> = {}): MediaStudioS
   };
 }
 
-describe('studio-helpers', () => {
-  describe('resolution and duration presets', () => {
-    it('returns FLUX.2 presets for image modes and Wan 2.2 presets for video modes', () => {
-      expect(isVideoMode('flux2_txt2img')).toBe(false);
-      expect(isVideoMode('flux2_edit')).toBe(false);
-      expect(isVideoMode('wan22_t2v')).toBe(true);
-      expect(isVideoMode('wan22_i2v')).toBe(true);
-      expect(isVideoMode('wan22_flf2v')).toBe(true);
-      expect(isVideoMode('wan22_ti2v_5b')).toBe(true);
+function makeItem(
+  id: string,
+  createdAt: number,
+  kind: 'image' | 'video' = 'image'
+): MediaStudioGalleryItemDto {
+  return {
+    id,
+    kind,
+    filePath: `/tmp/${id}.png`,
+    fileName: `${id}.png`,
+    mimeType: 'image/png',
+    sizeBytes: 1024,
+    width: 1024,
+    height: 1024,
+    durationSec: null,
+    fps: null,
+    mode: kind === 'video' ? 'wan22_t2v' : 'flux2_txt2img',
+    presetId: kind === 'video' ? 'wan22-t2v-14b-fp16' : 'flux2-dev-fp8',
+    prompt: id,
+    negativePrompt: null,
+    seed: 1,
+    steps: 20,
+    cfg: 4,
+    useFastLora: false,
+    createdAt,
+  };
+}
 
-      expect(resolutionPresetsForMode('flux2_txt2img')).toEqual(FLUX2_RESOLUTION_PRESETS);
-      expect(resolutionPresetsForMode('wan22_i2v')).toEqual(WAN22_RESOLUTION_PRESETS);
-      expect(FLUX2_RESOLUTION_PRESETS.map((r) => `${r.width}x${r.height}`)).toEqual([
-        '1024x1024',
-        '1344x768',
-        '768x1344',
-        '1152x896',
-        '896x1152',
-      ]);
-      expect(WAN22_DURATION_PRESETS.map((d) => d.frames)).toEqual([49, 81, 113]);
+describe('studio-helpers', () => {
+  describe('mode and preset resolution', () => {
+    it('derives the ComfyUI mode from kind, attachments and video tier', () => {
+      const image = createInitialDraft('image');
+      expect(resolveMode(image)).toBe('flux2_txt2img');
+      expect(resolveMode({ ...image, referenceImagePaths: ['/a.png'] })).toBe('flux2_edit');
+
+      const video = createInitialDraft('video');
+      expect(resolveMode(video)).toBe('wan22_t2v');
+      expect(resolveMode({ ...video, startImagePath: '/a.png' })).toBe('wan22_i2v');
+      expect(resolveMode({ ...video, startImagePath: '/a.png', endImagePath: '/b.png' })).toBe(
+        'wan22_flf2v'
+      );
+      expect(resolveMode({ ...video, videoTier: 'fast', startImagePath: '/a.png' })).toBe(
+        'wan22_ti2v_5b'
+      );
+      expect(resolveMode({ ...video, videoTier: 'fast' })).toBe('wan22_ti2v_5b');
+    });
+
+    it('maps video tiers to text or image presets', () => {
+      const video = createInitialDraft('video');
+      expect(resolvePresetId(video)).toBe('wan22-t2v-14b-fp16');
+      expect(resolvePresetId({ ...video, startImagePath: '/a.png' })).toBe('wan22-i2v-14b-fp16');
+      expect(resolvePresetId({ ...video, videoTier: 'balanced' })).toBe('wan22-t2v-14b-fp8');
+      expect(resolvePresetId({ ...video, videoTier: 'balanced', startImagePath: '/a.png' })).toBe(
+        'wan22-i2v-14b-fp8'
+      );
+      expect(resolvePresetId({ ...video, videoTier: 'fast', startImagePath: '/a.png' })).toBe(
+        'wan22-ti2v-5b-fp16'
+      );
+      expect(
+        resolvePresetId({ ...createInitialDraft('image'), imagePresetId: 'flux2-klein-4b' })
+      ).toBe('flux2-klein-4b');
+      expect(videoTierOfPreset('wan22-i2v-14b-fp8')).toBe('balanced');
+      expect(videoTierOfPreset('wan22-ti2v-5b-fp16')).toBe('fast');
+      expect(videoTierOfPreset('flux2-dev-fp8')).toBeNull();
+    });
+
+    it('picks installed defaults before recommended ones', () => {
+      expect(pickDefaultImagePreset(SAMPLE_PRESETS, [])).toBe('flux2-dev-fp8');
+      expect(pickDefaultImagePreset(SAMPLE_PRESETS, ['flux2-dev-bf16'])).toBe('flux2-dev-bf16');
+      expect(pickDefaultImagePreset(SAMPLE_PRESETS, ['flux2-dev-bf16', 'flux2-dev-fp8'])).toBe(
+        'flux2-dev-fp8'
+      );
+      expect(pickDefaultVideoTier([])).toBe('full');
+      expect(pickDefaultVideoTier(['wan22-ti2v-5b-fp16'])).toBe('fast');
+      expect(pickDefaultVideoTier(['wan22-i2v-14b-fp8', 'wan22-ti2v-5b-fp16'])).toBe('balanced');
+      expect(pickDefaultVideoTier(['wan22-t2v-14b-fp16', 'wan22-ti2v-5b-fp16'])).toBe('full');
+    });
+
+    it('uses preset defaults unless the user overrides steps or guidance', () => {
+      const preset = SAMPLE_PRESETS[0]!;
+      const draft = createInitialDraft('image');
+      expect(effectiveSteps(draft, preset)).toBe(28);
+      expect(effectiveCfg(draft, preset)).toBe(3.5);
+      expect(effectiveSteps({ ...draft, useFastLora: true }, preset)).toBe(8);
+      expect(effectiveCfg({ ...draft, useFastLora: true }, preset)).toBe(2.5);
+      expect(effectiveSteps({ ...draft, useFastLora: true, stepsOverride: 12 }, preset)).toBe(12);
+      expect(effectiveCfg({ ...draft, cfgOverride: 6 }, preset)).toBe(6);
+      // Hızlı mod desteklemeyen modelde hızlı anahtarı etkisizdir.
+      expect(effectiveSteps({ ...draft, useFastLora: true }, SAMPLE_PRESETS[3]!)).toBe(24);
     });
   });
 
-  describe('presetsForMode & pickDefaultPreset', () => {
-    it('filters presets supporting the requested mode', () => {
-      expect(presetsForMode(SAMPLE_PRESETS, 'flux2_edit').map((p) => p.id)).toEqual([
-        'flux2-dev-fp8',
-        'flux2-dev-bf16',
-      ]);
-      expect(presetsForMode(SAMPLE_PRESETS, 'wan22_flf2v').map((p) => p.id)).toEqual([
-        'wan22-i2v-14b-fp16',
-      ]);
-      expect(presetsForMode(SAMPLE_PRESETS, 'wan22_t2v')).toEqual([]);
+  describe('dimensions and durations', () => {
+    it('resolves image and video dimensions from aspect and quality', () => {
+      const image = createInitialDraft('image');
+      expect(resolveDimensions(image)).toEqual({ width: 1024, height: 1024 });
+      expect(resolveDimensions({ ...image, imageAspect: '9:16' })).toEqual({
+        width: 768,
+        height: 1344,
+      });
+      const video = createInitialDraft('video');
+      expect(resolveDimensions(video)).toEqual({ width: 1280, height: 720 });
+      expect(resolveDimensions({ ...video, videoAspect: '9:16', videoQuality: '480p' })).toEqual({
+        width: 480,
+        height: 832,
+      });
+      expect(resolveDimensions({ ...video, videoAspect: 'bilinmeyen' })).toEqual({
+        width: 1280,
+        height: 720,
+      });
     });
 
-    it('prefers installed preset, then recommended preset, then first matching', () => {
-      expect(
-        pickDefaultPreset(SAMPLE_PRESETS, 'flux2_txt2img', ['flux2-dev-bf16'])?.id
-      ).toBe('flux2-dev-bf16');
+    it('keeps Wan frame counts on the 4n+1 grid within limits', () => {
+      expect(framesFor(3, 16)).toBe(49);
+      expect(framesFor(5, 16)).toBe(81);
+      expect(framesFor(7, 16)).toBe(113);
+      expect(framesFor(5, 24)).toBe(121);
+      expect(framesFor(7, 24)).toBe(161);
+      expect(framesFor(0.5, 16)).toBe(17);
+      for (const frames of [framesFor(3, 24), framesFor(5, 24), framesFor(7, 24)]) {
+        expect((frames - 1) % 4).toBe(0);
+      }
+      expect(actualDurationSec(5, 16)).toBe(5);
+      expect(actualDurationSec(7, 24)).toBeCloseTo(6.67, 1);
+      expect(formatSeconds(5)).toBe('5 sn');
+      expect(formatSeconds(6.666)).toBe('6,7 sn');
+    });
 
-      expect(
-        pickDefaultPreset(SAMPLE_PRESETS, 'flux2_txt2img', [
-          'flux2-dev-bf16',
-          'flux2-dev-fp8',
-        ])?.id
-      ).toBe('flux2-dev-fp8');
+    it('finds the closest aspect for an existing output', () => {
+      expect(closestAspectId(1344, 768, IMAGE_ASPECTS)).toBe('16:9');
+      expect(closestAspectId(900, 1200, IMAGE_ASPECTS)).toBe('3:4');
+      expect(closestAspectId(1024, 1024, VIDEO_ASPECTS)).toBe('1:1');
+      expect(closestAspectId(768, 1344, VIDEO_ASPECTS)).toBe('9:16');
+      expect(closestAspectId(null, null, VIDEO_ASPECTS)).toBe('16:9');
+    });
+  });
 
-      expect(pickDefaultPreset(SAMPLE_PRESETS, 'flux2_txt2img', [])?.id).toBe('flux2-dev-fp8');
-      expect(pickDefaultPreset(SAMPLE_PRESETS, 'wan22_ti2v_5b', [])?.id).toBe(
-        'wan22-ti2v-5b-fp16'
+  describe('gallery grouping', () => {
+    it('groups newest first by day with Turkish labels', () => {
+      const now = new Date(2026, 11, 11, 15, 0, 0).getTime();
+      const groups = groupGalleryByDay(
+        [
+          makeItem('dun', new Date(2026, 11, 10, 22, 0).getTime()),
+          makeItem('bugun-eski', new Date(2026, 11, 11, 9, 0).getTime()),
+          makeItem('bugun-yeni', new Date(2026, 11, 11, 14, 0).getTime(), 'video'),
+          makeItem('eski', new Date(2026, 10, 2, 12, 0).getTime()),
+        ],
+        now
       );
-      expect(pickDefaultPreset(SAMPLE_PRESETS, 'wan22_t2v', [])).toBeNull();
+      expect(groups.map((group) => group.label)).toEqual(['Bugün', 'Dün', '2 Kasım']);
+      expect(groups[0]!.items.map((item) => item.id)).toEqual(['bugun-yeni', 'bugun-eski']);
     });
   });
 
@@ -218,36 +327,36 @@ describe('studio-helpers', () => {
     it('detects when chat AI occupies VRAM and recommends pausing AI', () => {
       const status = makeStatus({
         vramTotalMb: 97_887,
-        vramUsedMb: 76_000, // ~21.4 GB free < 48 GB required
+        vramUsedMb: 76_000,
         aiRunningOnTarget: true,
       });
       const readiness = assessPresetReadiness(SAMPLE_PRESETS[2]!, status);
       expect(readiness.needsAiPause).toBe(true);
-      expect(readiness.vramWarning).toContain('duraklat');
+      expect(readiness.vramWarning).toContain('Sohbet modeli');
     });
 
-    it('warns when total GPU VRAM is too small even without chat AI', () => {
+    it('warns when total GPU memory is too small even without chat AI', () => {
       const status = makeStatus({
         vramTotalMb: 24 * 1024,
         vramUsedMb: 1 * 1024,
         aiRunningOnTarget: false,
       });
-      const readiness = assessPresetReadiness(SAMPLE_PRESETS[1]!, status); // needs 64 GB
+      const readiness = assessPresetReadiness(SAMPLE_PRESETS[1]!, status);
       expect(readiness.needsAiPause).toBe(false);
       expect(readiness.vramWarning).toContain('24 GB');
-      expect(readiness.vramWarning).toContain('FP8');
+      expect(readiness.vramWarning).toContain('hafif');
     });
 
     it('warns on low disk space only when model is not yet installed', () => {
       const lowDiskNotInstalled = assessPresetReadiness(
-        SAMPLE_PRESETS[1]!, // 68 GB, not installed
+        SAMPLE_PRESETS[1]!,
         makeStatus({ diskFreeGb: 20 })
       );
       expect(lowDiskNotInstalled.installed).toBe(false);
-      expect(lowDiskNotInstalled.diskWarning).toContain('Yetersiz disk');
+      expect(lowDiskNotInstalled.diskWarning).toContain('Diskte yer yok');
 
       const lowDiskInstalled = assessPresetReadiness(
-        SAMPLE_PRESETS[0]!, // installed
+        SAMPLE_PRESETS[0]!,
         makeStatus({ diskFreeGb: 10 })
       );
       expect(lowDiskInstalled.installed).toBe(true);
@@ -255,8 +364,8 @@ describe('studio-helpers', () => {
     });
   });
 
-  describe('formatting and metadata helpers', () => {
-    it('formats GB, bytes, durations, and source repos cleanly', () => {
+  describe('formatting helpers', () => {
+    it('formats sizes, durations and labels cleanly', () => {
       expect(formatGb(96)).toBe('96 GB');
       expect(formatGb(12.46)).toBe('12.5 GB');
       expect(formatGb(145.6)).toBe('146 GB');
@@ -268,56 +377,33 @@ describe('studio-helpers', () => {
 
       expect(formatDuration(42_000)).toBe('42 sn');
       expect(formatDuration(135_000)).toBe('2 dk 15 sn');
-      expect(formatDuration(120_000)).toBe('2 dk');
       expect(formatDuration(3_900_000)).toBe('1 sa 5 dk');
       expect(formatDuration(null)).toBe('—');
 
-      expect(extractSourceRepoLabel(SAMPLE_PRESETS[0]!)).toBe('Comfy-Org/flux2-dev');
-      expect(extractSourceRepoLabel(SAMPLE_PRESETS[2]!)).toBe('Wan-Video/Wan2.2');
-      expect(extractSourceRepoLabel(SAMPLE_PRESETS[3]!)).toBeNull();
-
       expect(fileBaseName('/Users/selim/Pictures/hero.png')).toBe('hero.png');
-      expect(modeDisplayLabel('wan22_flf2v')).toBe('İlk–Son Kare (FLF2V)');
+      expect(modeDisplayLabel('wan22_flf2v')).toBe('İlk ve son kareden video');
+      expect(isVideoMode('wan22_ti2v_5b')).toBe(true);
+      expect(isVideoMode('flux2_edit')).toBe(false);
     });
 
     it('detects active generation and download job states', () => {
-      expect(
-        isGenerationActive({
-          jobId: '1',
-          promptId: null,
-          mode: 'flux2_txt2img',
-          presetId: 'flux2-dev-fp8',
-          prompt: 'test',
-          status: 'running',
-          progressPct: 40,
-          step: 4,
-          totalSteps: 10,
-          stageLabel: 'Üretiliyor',
-          error: null,
-          output: null,
-          startedAt: 0,
-          finishedAt: null,
-        })
-      ).toBe(true);
-      expect(
-        isGenerationActive({
-          jobId: '1',
-          promptId: null,
-          mode: 'flux2_txt2img',
-          presetId: 'flux2-dev-fp8',
-          prompt: 'test',
-          status: 'completed',
-          progressPct: 100,
-          step: 10,
-          totalSteps: 10,
-          stageLabel: 'Tamamlandı',
-          error: null,
-          output: null,
-          startedAt: 0,
-          finishedAt: 10,
-        })
-      ).toBe(false);
-
+      const job = {
+        jobId: '1',
+        promptId: null,
+        mode: 'flux2_txt2img' as const,
+        presetId: 'flux2-dev-fp8' as const,
+        prompt: 'test',
+        progressPct: 40,
+        step: 4,
+        totalSteps: 10,
+        stageLabel: 'Üretiliyor',
+        error: null,
+        output: null,
+        startedAt: 0,
+        finishedAt: null,
+      };
+      expect(isGenerationActive({ ...job, status: 'running' })).toBe(true);
+      expect(isGenerationActive({ ...job, status: 'completed' })).toBe(false);
       expect(
         isDownloadActive({
           jobId: 'd1',

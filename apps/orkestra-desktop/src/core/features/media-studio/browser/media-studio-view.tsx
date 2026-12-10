@@ -1,4 +1,3 @@
-import { Badge } from '@orkestra/ui/react/primitives';
 import { Sparkles } from 'lucide-react';
 import { type ReactNode } from 'react';
 import { mediaStudioViewDef } from '@core/features/media-studio/contributions/views';
@@ -12,15 +11,10 @@ export function MediaStudioViewWrapper({ children }: { children: ReactNode }) {
 
 function MediaStudioBreadcrumb() {
   return (
-    <nav aria-label="Breadcrumb" className="flex items-center gap-2 px-2">
-      <Sparkles className="size-3.5 text-foreground-muted" />
-      <span className="rounded-sm px-0.5 py-0.5 text-sm font-medium text-foreground">
-        Medya Stüdyosu
-      </span>
-      <Badge variant="outline" tone="neutral" className="text-[11px] font-normal">
-        FLUX.2 · Wan 2.2 · Colab
-      </Badge>
-    </nav>
+    <div className="flex items-center gap-1.5 px-2 text-xs font-medium text-foreground">
+      <Sparkles className="size-3.5 text-foreground-passive" />
+      <span>Medya Stüdyosu</span>
+    </div>
   );
 }
 
