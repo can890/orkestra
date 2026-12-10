@@ -69,6 +69,7 @@ export interface MediaStudioDownloadPresetInput {
 export interface MediaStudioDeletePresetInput {
   presetId: MediaStudioPresetIdDto;
   workspace?: string;
+  keepFilesFor?: MediaStudioPresetIdDto[];
 }
 
 export interface MediaStudioDownloadCustomLoraInput {

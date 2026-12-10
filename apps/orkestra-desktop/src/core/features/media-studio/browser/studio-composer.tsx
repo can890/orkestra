@@ -41,7 +41,10 @@ import {
   isGenerationActive,
   MAX_LORAS,
   MAX_REFERENCE_IMAGES,
+  type ModelSwapPlan,
+  planModelSwap,
   presetDisplay,
+  presetTitles,
   randomSeed,
   resolveDimensions,
   resolveMode,
@@ -77,6 +80,8 @@ export interface StudioComposerProps {
   onDownloadPreset: (presetId: MediaStudioPresetIdDto, includeFastLora: boolean) => void;
   onPauseAi: () => void;
   onOpenModels: () => void;
+  /** Önce `remove` modellerini siler, sonra `target` modelini indirir. */
+  onSwapModel: (target: MediaStudioPresetIdDto, remove: MediaStudioPresetIdDto[]) => void;
 }
 
 // ── Küçük yapı taşları ──────────────────────────────────────────────────────
@@ -219,6 +224,51 @@ function EmptySlot({ caption, onClick }: { caption: string; onClick: () => void 
   );
 }
 
+function SwapConfirm({
+  plan,
+  sizeGb,
+  blockedReason,
+  onCancel,
+  onConfirm,
+}: {
+  plan: ModelSwapPlan;
+  sizeGb: number | null;
+  blockedReason: string | null;
+  onCancel: () => void;
+  onConfirm: () => void;
+}) {
+  if (!plan.download) return null;
+  const newName = presetDisplay(plan.download).title;
+  const size = sizeGb !== null ? ` (${formatGb(sizeGb)})` : '';
+  return (
+    <div className="mx-1 mt-0.5 mb-1.5 rounded-lg border border-border bg-background px-3 py-2.5">
+      <p className="text-xs leading-snug text-foreground">
+        {plan.remove.length > 0 ? (
+          <>
+            Önce <span className="font-medium">{presetTitles(plan.remove)}</span> diskten silinecek,
+            sonra <span className="font-medium">{newName}</span> indirilecek{size}.
+          </>
+        ) : (
+          <>
+            <span className="font-medium">{newName}</span> Colab makinesine indirilecek{size}.
+          </>
+        )}
+      </p>
+      {blockedReason ? (
+        <p className="mt-1 text-[11px] leading-snug text-foreground-warning">{blockedReason}</p>
+      ) : null}
+      <div className="mt-2 flex justify-end gap-1.5">
+        <Button size="xs" variant="ghost" onClick={onCancel}>
+          Vazgeç
+        </Button>
+        <Button size="xs" variant="primary" disabled={Boolean(blockedReason)} onClick={onConfirm}>
+          {plan.remove.length > 0 ? 'Değiştir' : 'İndir'}
+        </Button>
+      </div>
+    </div>
+  );
+}
+
 // ── Üst bilgi bandı ─────────────────────────────────────────────────────────
 
 type NoticeTone = 'neutral' | 'info' | 'warning' | 'error';
@@ -303,8 +353,10 @@ export function StudioComposer({
   onDownloadPreset,
   onPauseAi,
   onOpenModels,
+  onSwapModel,
 }: StudioComposerProps) {
   const [modelOpen, setModelOpen] = useState(false);
+  const [swapKey, setSwapKey] = useState<string | null>(null);
   const [shapeOpen, setShapeOpen] = useState(false);
 
   const isVideo = draft.kind === 'video';
@@ -319,6 +371,23 @@ export function StudioComposer({
   const downloading = isDownloadActive(activeDownload);
   const downloadingThis = downloading && activeDownload?.presetId === presetId;
   const installedSet = new Set(status?.installedPresets ?? []);
+  const allPresets = catalog?.presets ?? [];
+  const installedList = status?.installedPresets ?? [];
+  const currentTier = videoTierInfo(draft.videoTier);
+  // Aynı video kademesinin diğer sürümü (yazıdan/görselden) silinmez.
+  const keepForCurrent: MediaStudioPresetIdDto[] = isVideo
+    ? [currentTier.textPreset, currentTier.imagePreset]
+    : [];
+
+  // Bilgi bandından model değiştirme: menüyü açıp ilgili satırın onayını gösterir.
+  const openSwapConfirm = (key: string, plan: ModelSwapPlan, apply: () => void) => {
+    if (plan.download === null) {
+      apply();
+      return;
+    }
+    setSwapKey(key);
+    setModelOpen(true);
+  };
 
   const hasPrompt = draft.prompt.trim().length > 0;
   const missingImage = mode === 'flux2_edit' && draft.referenceImagePaths.length === 0;
@@ -347,6 +416,11 @@ export function StudioComposer({
   };
 
   // ── Bilgi bandı önceliği ──
+  const missingPlan =
+    preset && !readiness.installed
+      ? planModelSwap(allPresets, installedList, preset.id, keepForCurrent)
+      : null;
+
   let notice: ComposerNotice | null = null;
   if (status) {
     if (status.phase === 'bootstrapping' || busyAction === 'bootstrap') {
@@ -355,6 +429,14 @@ export function StudioComposer({
         tone: 'info',
         icon: <Loader2 className="size-3.5 animate-spin" />,
         text: status.stageLabel || 'Stüdyo hazırlanıyor…',
+        progressPct: null,
+      };
+    } else if (busyAction === 'swap') {
+      notice = {
+        key: 'swap',
+        tone: 'info',
+        icon: <Loader2 className="size-3.5 animate-spin" />,
+        text: 'Model değiştiriliyor: önce eski model siliniyor, ardından yenisi inecek…',
         progressPct: null,
       };
     } else if (!engineReady) {
@@ -407,18 +489,31 @@ export function StudioComposer({
               text: readiness.diskWarning,
               action: { label: 'Modeller', onClick: onOpenModels },
             }
-          : {
-              key: 'missing',
-              tone: 'neutral',
-              icon: <Download className="size-3.5" />,
-              text: `${name} bu makinede yok. Bir kez indirmen yeterli (${formatGb(preset.totalSizeGb)}).`,
-              action: {
-                label: downloading ? 'Başka indirme sürüyor' : 'İndir',
-                icon: <Download className="size-3" />,
-                disabled: downloading || busyAction === 'download',
-                onClick: () => onDownloadPreset(preset.id, preset.supportsFastLora),
-              },
-            };
+          : missingPlan && missingPlan.remove.length > 0
+            ? {
+                key: 'missing-swap',
+                tone: 'neutral',
+                icon: <Download className="size-3.5" />,
+                text: `${name} bu makinede yok. Önce ${presetTitles(missingPlan.remove)} silinip bu model indirilecek (${formatGb(preset.totalSizeGb)}).`,
+                action: {
+                  label: downloading ? 'Başka indirme sürüyor' : 'Değiştir',
+                  icon: <Download className="size-3" />,
+                  disabled: downloading || busyAction === 'download' || busyAction === 'swap',
+                  onClick: () => onSwapModel(preset.id, missingPlan.remove),
+                },
+              }
+            : {
+                key: 'missing',
+                tone: 'neutral',
+                icon: <Download className="size-3.5" />,
+                text: `${name} bu makinede yok. Bir kez indirmen yeterli (${formatGb(preset.totalSizeGb)}).`,
+                action: {
+                  label: downloading ? 'Başka indirme sürüyor' : 'İndir',
+                  icon: <Download className="size-3" />,
+                  disabled: downloading || busyAction === 'download' || busyAction === 'swap',
+                  onClick: () => onDownloadPreset(preset.id, preset.supportsFastLora),
+                },
+              };
     } else if (readiness.needsAiPause) {
       notice = {
         key: 'ai',
@@ -442,7 +537,18 @@ export function StudioComposer({
           ? {
               action: {
                 label: 'Dengeli modele geç',
-                onClick: () => onChangeVideoTier('balanced'),
+                onClick: () => {
+                  const balanced = videoTierInfo('balanced');
+                  const target = draft.startImagePath ? balanced.imagePreset : balanced.textPreset;
+                  openSwapConfirm(
+                    'balanced',
+                    planModelSwap(allPresets, installedList, target, [
+                      balanced.textPreset,
+                      balanced.imagePreset,
+                    ]),
+                    () => onChangeVideoTier('balanced')
+                  );
+                },
               },
             }
           : !isVideo && draft.imagePresetId === 'flux2-dev-bf16'
@@ -450,11 +556,16 @@ export function StudioComposer({
                 action: {
                   label: 'FLUX.2 Dev’e geç',
                   onClick: () =>
-                    onUpdateDraft({
-                      imagePresetId: 'flux2-dev-fp8',
-                      stepsOverride: null,
-                      cfgOverride: null,
-                    }),
+                    openSwapConfirm(
+                      'flux2-dev-fp8',
+                      planModelSwap(allPresets, installedList, 'flux2-dev-fp8'),
+                      () =>
+                        onUpdateDraft({
+                          imagePresetId: 'flux2-dev-fp8',
+                          stepsOverride: null,
+                          cfgOverride: null,
+                        })
+                    ),
                 },
               }
             : {}),
@@ -524,6 +635,35 @@ export function StudioComposer({
   const dims = resolveDimensions(draft);
   const imagePresets = (catalog?.presets ?? []).filter((item) => item.family === 'flux2');
   const presetSize = (id: MediaStudioPresetIdDto) => findPreset(catalog, id)?.totalSizeGb ?? null;
+  const machineAvailable = Boolean(
+    status && (engineReady || status.workspaceId || status.workspaces.length > 0)
+  );
+  const swapBlockedReason = !machineAvailable
+    ? 'Önce stüdyoyu başlat; model Colab makinesine iner.'
+    : generating
+      ? 'Üretim sürerken model değiştirilemez.'
+      : downloading || busyAction === 'swap'
+        ? 'Süren indirme bitince değiştirebilirsin.'
+        : null;
+
+  // Kurulu modele geçiş anında olur; kurulu değilse önce onay istenir.
+  const chooseModel = (key: string, plan: ModelSwapPlan, apply: () => void) => {
+    if (plan.download === null) {
+      apply();
+      setSwapKey(null);
+      setModelOpen(false);
+      return;
+    }
+    setSwapKey((prev) => (prev === key ? null : key));
+  };
+
+  const confirmSwap = (plan: ModelSwapPlan, apply: () => void) => {
+    if (!plan.download || swapBlockedReason) return;
+    apply();
+    onSwapModel(plan.download, plan.remove);
+    setSwapKey(null);
+    setModelOpen(false);
+  };
 
   const steps = effectiveSteps(draft, preset);
   const cfg = effectiveCfg(draft, preset);
@@ -650,7 +790,13 @@ export function StudioComposer({
             </div>
 
             {/* Model */}
-            <Popover.Root open={modelOpen} onOpenChange={setModelOpen}>
+            <Popover.Root
+              open={modelOpen}
+              onOpenChange={(open) => {
+                setModelOpen(open);
+                if (!open) setSwapKey(null);
+              }}
+            >
               <Popover.Trigger
                 render={
                   <button type="button" className={pillClass} title="Model seç">
@@ -669,48 +815,70 @@ export function StudioComposer({
                         tier.tier !== 'fast' && draft.startImagePath
                           ? tier.imagePreset
                           : tier.textPreset;
+                      const plan = planModelSwap(allPresets, installedList, target, [
+                        tier.textPreset,
+                        tier.imagePreset,
+                      ]);
+                      const apply = () => onChangeVideoTier(tier.tier);
                       return (
-                        <MenuRow
-                          key={tier.tier}
-                          selected={draft.videoTier === tier.tier}
-                          title={tier.title}
-                          subtitle={tier.subtitle}
-                          trailing={
-                            <InstallHint
-                              installed={installedSet.has(target)}
-                              sizeGb={presetSize(target)}
+                        <div key={tier.tier}>
+                          <MenuRow
+                            selected={draft.videoTier === tier.tier}
+                            title={tier.title}
+                            subtitle={tier.subtitle}
+                            trailing={
+                              <InstallHint
+                                installed={installedSet.has(target)}
+                                sizeGb={presetSize(target)}
+                              />
+                            }
+                            onClick={() => chooseModel(tier.tier, plan, apply)}
+                          />
+                          {swapKey === tier.tier && plan.download ? (
+                            <SwapConfirm
+                              plan={plan}
+                              sizeGb={presetSize(plan.download)}
+                              blockedReason={swapBlockedReason}
+                              onCancel={() => setSwapKey(null)}
+                              onConfirm={() => confirmSwap(plan, apply)}
                             />
-                          }
-                          onClick={() => {
-                            onChangeVideoTier(tier.tier);
-                            setModelOpen(false);
-                          }}
-                        />
+                          ) : null}
+                        </div>
                       );
                     })
                   : imagePresets.map((item) => {
                       const display = presetDisplay(item.id);
+                      const plan = planModelSwap(allPresets, installedList, item.id);
+                      const apply = () =>
+                        onUpdateDraft({
+                          imagePresetId: item.id,
+                          stepsOverride: null,
+                          cfgOverride: null,
+                        });
                       return (
-                        <MenuRow
-                          key={item.id}
-                          selected={draft.imagePresetId === item.id}
-                          title={display.title}
-                          subtitle={display.subtitle}
-                          trailing={
-                            <InstallHint
-                              installed={installedSet.has(item.id)}
+                        <div key={item.id}>
+                          <MenuRow
+                            selected={draft.imagePresetId === item.id}
+                            title={display.title}
+                            subtitle={display.subtitle}
+                            trailing={
+                              <InstallHint
+                                installed={installedSet.has(item.id)}
+                                sizeGb={item.totalSizeGb}
+                              />
+                            }
+                            onClick={() => chooseModel(item.id, plan, apply)}
+                          />
+                          {swapKey === item.id && plan.download ? (
+                            <SwapConfirm
+                              plan={plan}
                               sizeGb={item.totalSizeGb}
+                              blockedReason={swapBlockedReason}
+                              onCancel={() => setSwapKey(null)}
+                              onConfirm={() => confirmSwap(plan, apply)}
                             />
-                          }
-                          onClick={() => {
-                            onUpdateDraft({
-                              imagePresetId: item.id,
-                              stepsOverride: null,
-                              cfgOverride: null,
-                            });
-                            setModelOpen(false);
-                          }}
-                        />
+                          ) : null}
+                        </div>
                       );
                     })}
                 <div className="mt-1 border-t border-border pt-1">

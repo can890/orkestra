@@ -35,7 +35,7 @@ import {
   isFastLoraInstalled,
   isModelFileInstalled,
   isPresetInstalled,
-  modelFileRelativePath,
+  planPresetFileDeletion,
   presetRequiredDiskGb,
   type MediaStudioMode,
   type MediaStudioModelSubdir,
@@ -1278,6 +1278,8 @@ export class ColabMediaStudioManager {
 
   async deletePreset(options: {
     presetId: MediaStudioPresetId;
+    /** Bu paketlerin dosyaları (ör. ardından indirilecek model) silinmez. */
+    keepFilesFor?: readonly MediaStudioPresetId[];
     workspace?: string;
   }): Promise<{ deletedFiles: string[]; keptSharedFiles: string[] }> {
     const preset = getMediaStudioPreset(options.presetId);
@@ -1291,27 +1293,11 @@ export class ColabMediaStudioManager {
 
     const inspect = await this.inspectRemote(target);
     const installedFiles = inspect?.installedFiles ?? [];
-
-    const sharedByOtherInstalled = new Set<string>();
-    for (const other of MEDIA_STUDIO_PRESETS) {
-      if (other.id === preset.id) continue;
-      if (!isPresetInstalled(other, installedFiles)) continue;
-      for (const file of other.files) {
-        sharedByOtherInstalled.add(modelFileRelativePath(file));
-      }
-    }
-
-    const toDelete: string[] = [];
-    const keptSharedFiles: string[] = [];
-    for (const file of preset.files) {
-      const rel = modelFileRelativePath(file);
-      if (!isModelFileInstalled(file, installedFiles)) continue;
-      if (sharedByOtherInstalled.has(rel)) {
-        keptSharedFiles.push(rel);
-      } else {
-        toDelete.push(rel);
-      }
-    }
+    const { toDelete, keptSharedFiles } = planPresetFileDeletion(
+      preset,
+      installedFiles,
+      options.keepFilesFor ?? []
+    );
 
     if (toDelete.length > 0) {
       const rmArgs = toDelete
@@ -1756,6 +1742,7 @@ export function downloadMediaStudioPreset(
 export function deleteMediaStudioPreset(options: {
   presetId: MediaStudioPresetId;
   workspace?: string;
+  keepFilesFor?: readonly MediaStudioPresetId[];
 }): Promise<{ deletedFiles: string[]; keptSharedFiles: string[] }> {
   return mediaStudioManager.deletePreset(options);
 }

@@ -310,6 +310,42 @@ export function pickDefaultVideoTier(installed: readonly MediaStudioPresetIdDto[
   return ready?.tier ?? 'full';
 }
 
+// ── Model değiştirme ────────────────────────────────────────────────────────
+
+export interface ModelSwapPlan {
+  /** İndirilecek model; zaten kuruluysa null (yalnızca seçim değişir). */
+  download: MediaStudioPresetIdDto | null;
+  /** İndirmeden önce silinecek, aynı türdeki (görsel/video) kurulu modeller. */
+  remove: MediaStudioPresetIdDto[];
+}
+
+/**
+ * Model menüsünde başka bir model seçildiğinde yapılacakları planlar: yeni model
+ * kurulu değilse önce aynı türdeki eski modeller silinir, sonra yenisi indirilir.
+ * `keep` içindeki modeller (ör. aynı video kademesinin diğer sürümü) korunur.
+ */
+export function planModelSwap(
+  presets: readonly MediaStudioPresetSpecDto[],
+  installed: readonly MediaStudioPresetIdDto[],
+  target: MediaStudioPresetIdDto,
+  keep: readonly MediaStudioPresetIdDto[] = []
+): ModelSwapPlan {
+  const installedSet = new Set(installed);
+  if (installedSet.has(target)) return { download: null, remove: [] };
+  const family = presets.find((preset) => preset.id === target)?.family;
+  const keepSet = new Set<MediaStudioPresetIdDto>([target, ...keep]);
+  const remove = presets
+    .filter(
+      (preset) => preset.family === family && installedSet.has(preset.id) && !keepSet.has(preset.id)
+    )
+    .map((preset) => preset.id);
+  return { download: target, remove };
+}
+
+export function presetTitles(ids: readonly MediaStudioPresetIdDto[]): string {
+  return [...new Set(ids.map((id) => presetDisplay(id).title))].join(', ');
+}
+
 // ── Hazırlık denetimi ───────────────────────────────────────────────────────
 
 export interface PresetReadiness {

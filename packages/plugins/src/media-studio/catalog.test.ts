@@ -6,6 +6,7 @@ import {
   isFastLoraInstalled,
   isPresetInstalled,
   modelFileRelativePath,
+  planPresetFileDeletion,
   presetRequiredDiskGb,
   recommendPresetForHardware,
 } from './catalog';
@@ -81,5 +82,33 @@ describe('media-studio catalog', () => {
     ];
     expect(isFastLoraInstalled(wanT2v, onlyHighLora)).toBe(false);
     expect(isFastLoraInstalled(wanT2v, bothLoras)).toBe(true);
+  });
+  it('plans preset deletion while keeping files shared with installed or incoming presets', () => {
+    const t2v = getMediaStudioPreset('wan22-t2v-14b-fp16')!;
+    const i2v = getMediaStudioPreset('wan22-i2v-14b-fp16')!;
+    const t2vFiles = t2v.files.map((file) => modelFileRelativePath(file));
+    const i2vFiles = new Set(i2v.files.map((file) => modelFileRelativePath(file)));
+    const shared = t2vFiles.filter((rel) => i2vFiles.has(rel));
+    expect(shared.length).toBeGreaterThan(0);
+
+    // Yalnızca silinecek paket kurulu: tüm dosyaları silinir.
+    const alone = planPresetFileDeletion(t2v, t2vFiles);
+    expect(alone.toDelete.sort()).toEqual([...t2vFiles].sort());
+    expect(alone.keptSharedFiles).toEqual([]);
+
+    // Ardından indirilecek paketin ortak dosyaları korunur.
+    const keepIncoming = planPresetFileDeletion(t2v, t2vFiles, ['wan22-i2v-14b-fp16']);
+    expect(keepIncoming.keptSharedFiles.sort()).toEqual([...shared].sort());
+    expect(keepIncoming.toDelete.some((rel) => i2vFiles.has(rel))).toBe(false);
+    expect(keepIncoming.toDelete.length + keepIncoming.keptSharedFiles.length).toBe(
+      t2vFiles.length
+    );
+
+    // Kurulu başka paketin kullandığı dosyalar da korunur.
+    const bothInstalled = planPresetFileDeletion(t2v, [...t2vFiles, ...i2vFiles]);
+    expect(bothInstalled.keptSharedFiles.sort()).toEqual([...shared].sort());
+
+    // Diskte olmayan dosyalar listeye girmez.
+    expect(planPresetFileDeletion(t2v, [])).toEqual({ toDelete: [], keptSharedFiles: [] });
   });
 });

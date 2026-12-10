@@ -63,6 +63,8 @@ export const mediaStudioContract = defineContract({
     input: z.object({
       presetId: mediaStudioPresetIdSchema,
       workspace: z.string().optional(),
+      /** Ardından indirilecek modelle ortak dosyalar silinmez. */
+      keepFilesFor: z.array(mediaStudioPresetIdSchema).max(9).optional(),
     }),
     output: mediaStudioStatusSchema,
   }),

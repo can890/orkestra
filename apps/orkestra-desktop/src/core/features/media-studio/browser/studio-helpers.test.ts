@@ -25,6 +25,8 @@ import {
   modeDisplayLabel,
   pickDefaultImagePreset,
   pickDefaultVideoTier,
+  planModelSwap,
+  presetTitles,
   resolveDimensions,
   resolveMode,
   resolvePresetId,
@@ -249,6 +251,39 @@ describe('studio-helpers', () => {
       expect(effectiveCfg({ ...draft, cfgOverride: 6 }, preset)).toBe(6);
       // Hızlı mod desteklemeyen modelde hızlı anahtarı etkisizdir.
       expect(effectiveSteps({ ...draft, useFastLora: true }, SAMPLE_PRESETS[3]!)).toBe(24);
+    });
+  });
+
+  describe('model swap planning', () => {
+    it('only switches when the chosen model is already installed', () => {
+      expect(
+        planModelSwap(SAMPLE_PRESETS, ['flux2-dev-fp8', 'flux2-dev-bf16'], 'flux2-dev-bf16')
+      ).toEqual({ download: null, remove: [] });
+    });
+
+    it('removes installed models of the same kind before downloading the new one', () => {
+      const installed = ['flux2-dev-fp8', 'wan22-i2v-14b-fp16'] as const;
+      expect(planModelSwap(SAMPLE_PRESETS, installed, 'flux2-dev-bf16')).toEqual({
+        download: 'flux2-dev-bf16',
+        remove: ['flux2-dev-fp8'],
+      });
+      expect(planModelSwap(SAMPLE_PRESETS, installed, 'wan22-ti2v-5b-fp16')).toEqual({
+        download: 'wan22-ti2v-5b-fp16',
+        remove: ['wan22-i2v-14b-fp16'],
+      });
+      // Aynı kademenin diğer sürümü korunur.
+      expect(
+        planModelSwap(SAMPLE_PRESETS, installed, 'wan22-ti2v-5b-fp16', ['wan22-i2v-14b-fp16'])
+      ).toEqual({ download: 'wan22-ti2v-5b-fp16', remove: [] });
+      expect(planModelSwap(SAMPLE_PRESETS, [], 'flux2-dev-bf16')).toEqual({
+        download: 'flux2-dev-bf16',
+        remove: [],
+      });
+    });
+
+    it('lists unique friendly names for removed models', () => {
+      expect(presetTitles(['wan22-t2v-14b-fp16', 'wan22-i2v-14b-fp16'])).toBe('Wan 2.2 Tam Kalite');
+      expect(presetTitles(['flux2-dev-fp8', 'flux2-klein-4b'])).toBe('FLUX.2 Dev, FLUX.2 Klein 4B');
     });
   });
 

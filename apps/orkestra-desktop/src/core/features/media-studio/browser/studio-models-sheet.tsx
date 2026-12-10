@@ -60,7 +60,8 @@ function ModelRow({
   const downloadingThis = anyDownloading && download?.presetId === preset.id;
   const pct = downloadingThis ? clampPct(download?.progressPct) : null;
   const fastSize = preset.fastLoraFiles?.reduce((sum, file) => sum + file.sizeGb, 0) ?? 0;
-  const downloadDisabled = anyDownloading || busyAction === 'download' || !engineReady;
+  const downloadDisabled =
+    anyDownloading || busyAction === 'download' || busyAction === 'swap' || !engineReady;
 
   return (
     <div className="group rounded-xl px-3 py-2.5 transition-colors hover:bg-foreground/[0.03]">

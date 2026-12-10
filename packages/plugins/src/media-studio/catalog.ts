@@ -652,6 +652,41 @@ export function isPresetInstalled(
   return requiredFiles.every((file) => isModelFileInstalled(file, installed));
 }
 
+/**
+ * Bir paketi silerken hangi dosyaların gerçekten silineceğini hesaplar.
+ * Kurulu başka bir paketin ya da `keepFilesFor` ile korunan (ör. hemen ardından
+ * indirilecek) bir paketin de kullandığı ortak dosyalar diskte bırakılır.
+ */
+export function planPresetFileDeletion(
+  preset: MediaStudioPresetSpec,
+  installedFiles: Iterable<string>,
+  keepFilesFor: readonly (MediaStudioPresetId | string)[] = []
+): { toDelete: string[]; keptSharedFiles: string[] } {
+  const installed = buildInstalledSet(installedFiles);
+  const keepIds = new Set<string>(keepFilesFor);
+  const protectedFiles = new Set<string>();
+  for (const other of MEDIA_STUDIO_PRESETS) {
+    if (other.id === preset.id) continue;
+    if (!keepIds.has(other.id) && !isPresetInstalled(other, installed)) continue;
+    for (const file of other.files) {
+      protectedFiles.add(modelFileRelativePath(file));
+    }
+  }
+
+  const toDelete: string[] = [];
+  const keptSharedFiles: string[] = [];
+  for (const file of preset.files) {
+    if (!isModelFileInstalled(file, installed)) continue;
+    const rel = modelFileRelativePath(file);
+    if (protectedFiles.has(rel)) {
+      keptSharedFiles.push(rel);
+    } else {
+      toDelete.push(rel);
+    }
+  }
+  return { toDelete, keptSharedFiles };
+}
+
 export function isFastLoraInstalled(
   preset: MediaStudioPresetSpec,
   installedFiles: Iterable<string>

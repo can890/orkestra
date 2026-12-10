@@ -25,6 +25,8 @@ import {
   MAX_REFERENCE_IMAGES,
   pickDefaultImagePreset,
   pickDefaultVideoTier,
+  presetDisplay,
+  presetTitles,
   resolveDimensions,
   resolveMode,
   resolvePresetId,
@@ -315,6 +317,33 @@ export function MediaStudioPage() {
       },
       'Model silinemedi'
     );
+
+  // Model menüsünden değiştirme: önce aynı türdeki eski modeller silinir, sonra yenisi iner.
+  const handleSwapModel = (target: MediaStudioPresetIdDto, remove: MediaStudioPresetIdDto[]) => {
+    const preset = findPreset(catalog, target);
+    const newName = presetDisplay(target).title;
+    void runAction(
+      'swap',
+      async () => {
+        const client = await getMediaStudioClient();
+        for (const presetId of remove) {
+          handleStatusUpdate(
+            await client.deletePreset({ presetId, keepFilesFor: [target], ...workspaceArg })
+          );
+        }
+        await client.downloadPreset({
+          presetId: target,
+          includeFastLora: preset?.supportsFastLora ?? true,
+          ...workspaceArg,
+        });
+        toast.success(remove.length > 0 ? `${presetTitles(remove)} silindi` : 'İndirme başladı', {
+          description: `${newName} indiriliyor`,
+        });
+        await fetchStatus(true);
+      },
+      'Model değiştirilemedi'
+    );
+  };
 
   const handleDownloadCustomLora = (url: string, fileName?: string) =>
     void runAction(
@@ -644,6 +673,7 @@ export function MediaStudioPage() {
               onDownloadPreset={handleDownloadPreset}
               onPauseAi={() => handleToggleAi('pause')}
               onOpenModels={() => setModelsOpen(true)}
+              onSwapModel={handleSwapModel}
             />
           </div>
         </div>

@@ -204,6 +204,15 @@ describe('MediaStudioService', () => {
     await service.deletePreset({ presetId: 'flux2-dev-fp8' });
     expect(engine.deletePreset).toHaveBeenCalledWith({ presetId: 'flux2-dev-fp8' });
 
+    await service.deletePreset({
+      presetId: 'flux2-dev-fp8',
+      keepFilesFor: ['flux2-klein-9b-uncensored'],
+    });
+    expect(engine.deletePreset).toHaveBeenLastCalledWith({
+      presetId: 'flux2-dev-fp8',
+      keepFilesFor: ['flux2-klein-9b-uncensored'],
+    });
+
     await service.downloadCustomLora({
       url: 'https://huggingface.co/org/repo/resolve/main/style.safetensors',
       fileName: 'style.safetensors',
