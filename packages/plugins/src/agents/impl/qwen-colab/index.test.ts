@@ -6,8 +6,8 @@ import {
   normalizeQwenColabUsageUpdate,
   plugin,
 } from './index';
+import { COLAB_AI_GATEWAY_URL } from './gateway';
 import {
-  COLAB_QWEN_BASE_URL,
   COLAB_QWEN_ORIGINAL_MODEL_ID,
   COLAB_QWEN_UNCENSORED_MODEL_ID,
   isStopMachineIntent,
@@ -22,7 +22,7 @@ describe('qwen-colab plugin', () => {
   it('registers isolated Claude config pointing to local Colab tunnel', () => {
     const env = buildQwenColabEnv({ HOME: '/tmp/test-home' });
     expect(env.CLAUDE_CONFIG_DIR).toBe('/tmp/test-home/.orkestra/qwen-colab-claude');
-    expect(env.ANTHROPIC_BASE_URL).toBe(COLAB_QWEN_BASE_URL);
+    expect(env.ANTHROPIC_BASE_URL).toBe(COLAB_AI_GATEWAY_URL);
     expect(env.ANTHROPIC_MODEL).toBe(COLAB_QWEN_ORIGINAL_MODEL_ID);
     expect(env.ANTHROPIC_DEFAULT_HAIKU_MODEL).toBe(COLAB_QWEN_UNCENSORED_MODEL_ID);
     expect(env.CLAUDE_CODE_OAUTH_TOKEN).toBe('');

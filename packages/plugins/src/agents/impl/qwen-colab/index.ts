@@ -26,9 +26,11 @@ import { claudeAdapter } from '../claude/adapter';
 import { buildClaudeHookConfig } from '../claude/hooks';
 import { buildClaudeSessionMcp } from '../claude/session-mcp';
 import { buildClaudeTrustBehavior } from '../claude/trust';
+import { COLAB_AI_GATEWAY_URL, ensureColabAiGateway } from './gateway';
 import {
   COLAB_QWEN_BASE_URL,
   COLAB_QWEN_DEFAULT_CONTEXT_WINDOW,
+  COLAB_QWEN_PORT,
   COLAB_DS4_ORIGINAL_MODEL_ID,
   COLAB_DS4_UNCENSORED_MODEL_ID,
   COLAB_QWEN_ORIGINAL_MODEL_ID,
@@ -122,10 +124,42 @@ export function normalizeQwenColabUsageUpdate<
   };
 }
 
+const VISION_CACHE_MS = 30_000;
+let visionCache: { at: number; vision: boolean | null } = { at: 0, vision: null };
+
+/** Yüklü modelin görsel okuyup okuyamadığı (llama-server /props); bilinmiyorsa null. */
+async function upstreamSupportsVision(): Promise<boolean | null> {
+  if (Date.now() - visionCache.at < VISION_CACHE_MS) return visionCache.vision;
+  let vision: boolean | null = null;
+  try {
+    const res = await fetch(`${COLAB_QWEN_BASE_URL}/props`, { signal: AbortSignal.timeout(1500) });
+    if (res.ok) {
+      const props = (await res.json()) as { modalities?: { vision?: unknown } };
+      if (typeof props.modalities?.vision === 'boolean') vision = props.modalities.vision;
+    }
+  } catch {
+    vision = null;
+  }
+  visionCache = { at: Date.now(), vision };
+  return vision;
+}
+
+/** DeepSeek görsel okuyamaz; diğer modellerde sunucunun kendi bildirdiğine bakılır. */
+export async function shouldStripColabImages(requestedModel: string | undefined): Promise<boolean> {
+  if (getColabQwenStatus().family === 'deepseek') return true;
+  if (requestedModel && familyFromModelId(requestedModel) === 'deepseek') return true;
+  return (await upstreamSupportsVision()) === false;
+}
+
 export function buildQwenColabEnv(env: Record<string, string> | undefined): Record<string, string> {
+  // Görselleri görsel okuyamayan modellerden ayıklayan yerel ara katman (bkz. gateway.ts).
+  ensureColabAiGateway({
+    upstreamPort: COLAB_QWEN_PORT,
+    shouldStripImages: shouldStripColabImages,
+  });
   return {
     CLAUDE_CONFIG_DIR: join(env?.HOME || homedir(), '.orkestra', 'qwen-colab-claude'),
-    ANTHROPIC_BASE_URL: COLAB_QWEN_BASE_URL,
+    ANTHROPIC_BASE_URL: COLAB_AI_GATEWAY_URL,
     ANTHROPIC_AUTH_TOKEN: 'colab-local-qwen4',
     ANTHROPIC_API_KEY: '',
     CLAUDE_CODE_OAUTH_TOKEN: '',
