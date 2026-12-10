@@ -74,7 +74,7 @@ export const colabQwenPhaseSchema = z.enum([
 ]);
 
 export const colabQwenVariantSchema = z.enum(['original', 'uncensored']);
-export const colabAiFamilySchema = z.enum(['qwen', 'deepseek']);
+export const colabAiFamilySchema = z.enum(['qwen', 'deepseek', 'deepseek41']);
 export type ColabAiFamilyDto = z.infer<typeof colabAiFamilySchema>;
 export type ColabQwenVariantDto = z.infer<typeof colabQwenVariantSchema>;
 

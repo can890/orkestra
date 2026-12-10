@@ -53,6 +53,8 @@ describe('qwen-colab plugin', () => {
       COLAB_QWEN_UNCENSORED_MODEL_ID,
       'deepseek-v4-flash',
       'deepseek-v4-flash-uncensored',
+      'deepseek-v4.1-flash-coder',
+      'deepseek-v4.1-flash-coder-uncensored',
     ]);
     expect(variantFromModelId(COLAB_QWEN_ORIGINAL_MODEL_ID)).toBe('original');
     expect(variantFromModelId(COLAB_QWEN_UNCENSORED_MODEL_ID)).toBe('uncensored');

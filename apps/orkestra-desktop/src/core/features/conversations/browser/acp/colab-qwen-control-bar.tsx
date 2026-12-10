@@ -336,7 +336,7 @@ export function ColabQwenControlBar({ providerId }: { providerId: string | null 
           ...(account ? { account } : {}),
           ...(family ? { family } : {}),
           // DeepSeek yalnız G4'e sığar.
-          ...(family === 'deepseek' ? { gpu: 'G4' as const } : {}),
+          ...(family === 'deepseek' || family === 'deepseek41' ? { gpu: 'G4' as const } : {}),
         });
         userPinnedVariantRef.current = false;
         applyServerStatus(next);
@@ -631,11 +631,12 @@ export function ColabQwenControlBar({ providerId }: { providerId: string | null 
   };
   const currentVariant: ColabQwenVariantDto =
     status?.variant === 'uncensored' ? 'uncensored' : 'original';
-  const currentFamily: ColabAiFamilyDto = status?.family === 'deepseek' ? 'deepseek' : 'qwen';
+  const currentFamily: ColabAiFamilyDto =
+    status?.family === 'deepseek' || status?.family === 'deepseek41' ? status.family : 'qwen';
   const chosenFamily: ColabAiFamilyDto = selectedFamily ?? currentFamily;
   const familyName = (family: ColabAiFamilyDto) =>
-    family === 'deepseek' ? 'DeepSeek V4.1' : 'Qwen 4';
-  // DeepSeek V4.1 ancak G4'ün belleğine sığar.
+    family === 'deepseek41' ? 'DeepSeek V4.1' : family === 'deepseek' ? 'DeepSeek V4' : 'Qwen 4';
+  // DeepSeek modelleri ancak G4'ün belleğine sığar.
   const deepseekFits = !vmActive || currentMachine === null || currentMachine === 'G4';
   const otherVariant: ColabQwenVariantDto =
     currentVariant === 'uncensored' ? 'original' : 'uncensored';
@@ -884,9 +885,9 @@ export function ColabQwenControlBar({ providerId }: { providerId: string | null 
   );
 
   const renderFamilyPicker = () => (
-    <div className="grid grid-cols-2 rounded-md border border-foreground/10 bg-foreground/[0.05] p-0.5 text-[11px]">
-      {(['qwen', 'deepseek'] as const).map((family) => {
-        const blocked = family === 'deepseek' && !deepseekFits;
+    <div className="grid grid-cols-3 rounded-md border border-foreground/10 bg-foreground/[0.05] p-0.5 text-[11px]">
+      {(['qwen', 'deepseek', 'deepseek41'] as const).map((family) => {
+        const blocked = family !== 'qwen' && !deepseekFits;
         return (
           <button
             key={family}
@@ -895,10 +896,12 @@ export function ColabQwenControlBar({ providerId }: { providerId: string | null 
             onClick={() => setSelectedFamily(family)}
             title={
               blocked
-                ? 'DeepSeek V4.1 yalnız G4 makinesinde çalışır'
-                : family === 'deepseek'
-                  ? 'DeepSeek V4.1 Coder: kodlamada en güçlü, görsel okur, ilk açılışı ~15 dk sürer (yalnız G4)'
-                  : 'Qwen 4 35B: hızlı açılır (~3 dk), G4/H100/A100'
+                ? `${familyName(family)} yalnız G4 makinesinde çalışır`
+                : family === 'deepseek41'
+                  ? 'DeepSeek V4.1 Coder: kodlamada en güçlü, görsel okur, Türkçesi zayıf; ilk açılışı ~15 dk (yalnız G4). Seçince önceki modelin dosyaları silinir.'
+                  : family === 'deepseek'
+                    ? 'DeepSeek V4 Flash: Türkçesi iyi, kodlamada güçlü; ilk açılışı ~18 dk (yalnız G4). Seçince önceki modelin dosyaları silinir.'
+                    : 'Qwen 4 35B: hızlı açılır (~3 dk), G4/H100/A100. Seçince önceki modelin dosyaları silinir.'
             }
             className={`cursor-pointer rounded py-1 text-center transition disabled:cursor-default disabled:opacity-50 ${
               chosenFamily === family

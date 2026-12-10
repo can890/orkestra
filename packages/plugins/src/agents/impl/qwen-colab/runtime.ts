@@ -96,54 +96,121 @@ export const COLAB_QWEN_MODEL_FILES_Q5 = [
 export type ColabQwenVariant = 'original' | 'uncensored';
 
 /** Colab'da çalışan yapay zekâ modeli ailesi. */
-export type ColabAiFamily = 'qwen' | 'deepseek';
+export type ColabAiFamily = 'qwen' | 'deepseek' | 'deepseek41';
 
-export const COLAB_DS4_ORIGINAL_MODEL_ID = 'deepseek-v4-flash';
-export const COLAB_DS4_UNCENSORED_MODEL_ID = 'deepseek-v4-flash-uncensored';
+/** Bir DeepSeek modelinin Colab'da kurulumu için gereken her şey. */
+interface DeepSeekSpec {
+  family: 'deepseek' | 'deepseek41';
+  label: string;
+  originalId: string;
+  uncensoredId: string;
+  repo: string;
+  quantDir: string;
+  /** Gövde parçalarının ortak adı (…-0000N-of-0000M.gguf). */
+  shardPrefix: string;
+  shardCount: number;
+  /** Ayrı inen Engram dosyası; varsa gövdenin son parçası olarak bağlanır. */
+  engramFile: string | null;
+  mmprojFile: string | null;
+  loraRepo: string;
+  loraFile: string;
+  remoteDir: string;
+  /** Sunucunun bildirdiği ad; başka modelin sunucusu bununla eşleşmez, yeniden başlatılır. */
+  serverAlias: string;
+  sizeLabel: string;
+  downloadMinutes: number;
+  loadMinutes: number;
+}
+
+// DeepSeek V4 Flash 0731 (284B MoE, 13B aktif), unsloth UD-Q4_K_XL 155 GB; sığmayan uzmanlar
+// RAM'de (--fit). Türkçesi iyi, görsel okumaz (görseller ara katmanda ayıklanır).
+const DS4_SPEC: DeepSeekSpec = {
+  family: 'deepseek',
+  label: 'DeepSeek V4',
+  originalId: 'deepseek-v4-flash',
+  uncensoredId: 'deepseek-v4-flash-uncensored',
+  repo: 'unsloth/DeepSeek-V4-Flash-0731-GGUF',
+  quantDir: 'UD-Q4_K_XL',
+  shardPrefix: 'DeepSeek-V4-Flash-0731-UD-Q4_K_XL',
+  shardCount: 5,
+  engramFile: null,
+  mmprojFile: null,
+  loraRepo: 'MorinoNushi/DeepSeek-V4-Flash-0731-heretic-abliterated-v2-GGUF-lora',
+  loraFile: 'ds4-flash-heretic-f4-t273-lora-r2.gguf',
+  remoteDir: '/content/models/ds4',
+  serverAlias: 'deepseek-v4-flash',
+  sizeLabel: '155 GB',
+  downloadMinutes: 8,
+  loadMinutes: 10,
+};
+
 // DeepSeek V4.1 Flash 1017, IST-DASLab GSQ-RCO Coder: uzmanların yarısı (kodlama, araç
-// kullanımı, uzun bağlam ve görsel dışı olanlar) budanmış, kalanı ~2 bit. Ana gövde 72 GB
-// (ekran kartına tamamen sığar); Engram arama tabloları (110 GB) diskte eşlenir ve token
-// başına bir satır okunur. Model id'leri eski sohbetler bozulmasın diye aynı kaldı.
-export const COLAB_DS4_BASE_REPO = 'ISTA-DASLab/DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder-GGUF';
-export const COLAB_DS4_QUANT_DIR = 'IQ2_XXS';
-const DS4_SHARD_PREFIX = 'DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder-IQ2_XXS';
-const DS4_ENGRAM_FILE = 'DeepSeek-V4.1-Flash-Engram-IQ4_NL.gguf';
-const DS4_MMPROJ_FILE = 'mmproj-DeepSeek-V4.1-Flash-1017-BF16.gguf';
-export const COLAB_DS4_LORA_REPO = 'SaturnHeaven/DeepSeek-V4.1-Flash-1017-heretic-lora-GGUF';
-export const COLAB_DS4_LORA_FILE = 'DeepSeek-V4.1-Flash-1017-heretic-lora.gguf';
-/** Sunucunun bildirdiği ad; eski V4 sunucusu bu adla eşleşmediği için yeniden başlatılır. */
-const DS4_SERVER_ALIAS = 'deepseek-v4.1-flash-coder';
+// kullanımı, uzun bağlam ve görsel dışı olanlar) budanmış, kalanı ~2 bit. Gövde 72 GB (ekran
+// kartına tamamen sığar); Engram arama tabloları (110 GB) bellekte tutulur, görsel okur.
+const DS41_SPEC: DeepSeekSpec = {
+  family: 'deepseek41',
+  label: 'DeepSeek V4.1',
+  originalId: 'deepseek-v4.1-flash-coder',
+  uncensoredId: 'deepseek-v4.1-flash-coder-uncensored',
+  repo: 'ISTA-DASLab/DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder-GGUF',
+  quantDir: 'IQ2_XXS',
+  shardPrefix: 'DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder-IQ2_XXS',
+  shardCount: 6,
+  engramFile: 'DeepSeek-V4.1-Flash-Engram-IQ4_NL.gguf',
+  mmprojFile: 'mmproj-DeepSeek-V4.1-Flash-1017-BF16.gguf',
+  loraRepo: 'SaturnHeaven/DeepSeek-V4.1-Flash-1017-heretic-lora-GGUF',
+  loraFile: 'DeepSeek-V4.1-Flash-1017-heretic-lora.gguf',
+  remoteDir: '/content/models/ds41',
+  serverAlias: 'deepseek-v4.1-flash-coder',
+  sizeLabel: '183 GB',
+  downloadMinutes: 10,
+  loadMinutes: 3,
+};
+
+const DEEPSEEK_SPECS: readonly DeepSeekSpec[] = [DS4_SPEC, DS41_SPEC];
+
+function deepSeekSpec(family: ColabAiFamily): DeepSeekSpec | null {
+  return DEEPSEEK_SPECS.find((spec) => spec.family === family) ?? null;
+}
+
+export function isDeepSeekFamily(family: ColabAiFamily | null | undefined): boolean {
+  return family === 'deepseek' || family === 'deepseek41';
+}
+
+export const COLAB_DS4_ORIGINAL_MODEL_ID = DS4_SPEC.originalId;
+export const COLAB_DS4_UNCENSORED_MODEL_ID = DS4_SPEC.uncensoredId;
+export const COLAB_DS41_ORIGINAL_MODEL_ID = DS41_SPEC.originalId;
+export const COLAB_DS41_UNCENSORED_MODEL_ID = DS41_SPEC.uncensoredId;
 export const COLAB_DS4_CONTEXT_WINDOW = 131_072;
-/** 72 GB'lık gövde + bağlam belleği G4'ün 96 GB ekran belleğine sığar; Engram RAM/diskte. */
+/** DeepSeek modelleri ancak G4'ün 96 GB ekran belleği + ~177 GB RAM'ine sığar. */
 const DS4_MIN_VRAM_MB = 90_000;
 const DS4_MIN_RAM_GB = 160;
-const DS4_REMOTE_DIR = '/content/models/ds41';
-/** Eski DeepSeek V4 dosyaları (155 GB); V4.1 inerken yer açmak için silinir. */
-const DS4_LEGACY_DIR = '/content/models/ds4';
+const QWEN_BASE_DIR = '/content/models/qwen4-base';
+const QWEN_LORA_DIR = '/content/models/qwen4-heretic-v2';
 const DS4_ENGINE_DIR = '/content/llama-ds4';
 
 export function familyFromModelId(modelId: string | null | undefined): ColabAiFamily {
-  return modelId === COLAB_DS4_ORIGINAL_MODEL_ID || modelId === COLAB_DS4_UNCENSORED_MODEL_ID
-    ? 'deepseek'
-    : 'qwen';
+  const spec = DEEPSEEK_SPECS.find((s) => modelId === s.originalId || modelId === s.uncensoredId);
+  return spec?.family ?? 'qwen';
 }
 
 export function aiModelId(family: ColabAiFamily, variant: ColabQwenVariant): string {
-  if (family === 'deepseek') {
-    return variant === 'uncensored' ? COLAB_DS4_UNCENSORED_MODEL_ID : COLAB_DS4_ORIGINAL_MODEL_ID;
-  }
+  const spec = deepSeekSpec(family);
+  if (spec) return variant === 'uncensored' ? spec.uncensoredId : spec.originalId;
   return variant === 'uncensored' ? COLAB_QWEN_UNCENSORED_MODEL_ID : COLAB_QWEN_ORIGINAL_MODEL_ID;
 }
 
 export function familyVariantLabel(family: ColabAiFamily, variant: ColabQwenVariant): string {
-  return family === 'deepseek'
-    ? `DeepSeek V4.1 · ${variant === 'uncensored' ? 'Sansürsüz' : 'Orijinal'}`
+  const spec = deepSeekSpec(family);
+  return spec
+    ? `${spec.label} · ${variant === 'uncensored' ? 'Sansürsüz' : 'Orijinal'}`
     : variantDisplayLabel(variant);
 }
 
 export function variantFromModelId(modelId: string | null | undefined): ColabQwenVariant {
   return modelId === COLAB_QWEN_UNCENSORED_MODEL_ID ||
     modelId === COLAB_DS4_UNCENSORED_MODEL_ID ||
+    modelId === COLAB_DS41_UNCENSORED_MODEL_ID ||
     modelId === 'haiku'
     ? 'uncensored'
     : 'original';
@@ -617,7 +684,7 @@ function hydrateStatus(
     session:
       typeof raw.session === 'string' && /^[A-Za-z0-9._-]+$/.test(raw.session) ? raw.session : null,
     accounts: Array.isArray(raw.accounts) ? (raw.accounts as ColabAccountInfo[]) : [],
-    family: raw.family === 'deepseek' ? 'deepseek' : 'qwen',
+    family: raw.family === 'deepseek' || raw.family === 'deepseek41' ? raw.family : 'qwen',
   };
 }
 
@@ -1641,15 +1708,18 @@ export function resolveCachedDeepSeekEngineArchive(
 }
 
 /**
- * DeepSeek V4.1 Flash Coder'ı (72 GB gövde + 110 GB Engram + görsel modülü) hazırlayıp sunucuyu
- * başlatır. Gövde ekran kartında, Engram tabloları diskte eşlenmiş durur. Yalnız G4'te çalışır.
+ * Seçilen DeepSeek modelini (V4 ya da V4.1) hazırlayıp sunucuyu başlatır. Başka bir model
+ * (Qwen ya da öbür DeepSeek) seçildiğinde onun dosyaları silinir; disk iki büyük modeli birden
+ * tutmaz. Sansürsüz yama hep takılı yüklenir, sürüm istek başına seçilir. Yalnız G4'te çalışır.
  */
 async function launchDeepSeekOnColab(
   colabBin: string,
+  family: ColabAiFamily,
   variant: ColabQwenVariant,
   notify: ProvisionNotify,
   checkCancelled: () => void
 ): Promise<string> {
+  const spec = deepSeekSpec(family) ?? DS41_SPEC;
   notify({
     phase: 'uploading_engine',
     aiStatus: 'starting',
@@ -1670,7 +1740,7 @@ async function launchDeepSeekOnColab(
   const gpuName = (/GPU:([^\n]+)/.exec(probe.stdout)?.[1] ?? '').trim();
   if (vramMb < DS4_MIN_VRAM_MB || ramGb < DS4_MIN_RAM_GB) {
     throw new Error(
-      'DeepSeek V4.1 yalnız G4 makinesinde çalışır (96 GB ekran belleği ve yaklaşık 177 GB RAM gerekir). Yapay zekâ makinesi olarak G4 seçin.'
+      `${spec.label} yalnız G4 makinesinde çalışır (96 GB ekran belleği ve yaklaşık 177 GB RAM gerekir). Yapay zekâ makinesi olarak G4 seçin.`
     );
   }
 
@@ -1714,51 +1784,60 @@ test -x build/bin/llama-server && echo BUILD_OK
   }
   checkCancelled();
 
+  const quantDir = `${spec.remoteDir}/${spec.quantDir}`;
+  const pad = (n: number) => String(n).padStart(5, '0');
+  const total = pad(spec.shardCount);
+  const shardName = (n: number) => `${spec.shardPrefix}-${pad(n)}-of-${total}.gguf`;
+  const bodyShards = spec.engramFile ? spec.shardCount - 1 : spec.shardCount;
+  const firstShard = `${quantDir}/${shardName(1)}`;
+  const otherDirs = [
+    ...DEEPSEEK_SPECS.filter((other) => other.family !== spec.family).map((o) => o.remoteDir),
+    QWEN_BASE_DIR,
+    QWEN_LORA_DIR,
+  ].join(' ');
+  const patterns = [
+    `${spec.quantDir}/*`,
+    ...(spec.engramFile ? ['*Engram*'] : []),
+    ...(spec.mmprojFile ? ['mmproj-*'] : []),
+  ];
+  const presentCheck = [
+    ...Array.from({ length: bodyShards }, (_, i) => `[ -f ${quantDir}/${shardName(i + 1)} ]`),
+    ...(spec.engramFile ? [`[ -f ${spec.remoteDir}/${spec.engramFile} ]`] : []),
+    ...(spec.mmprojFile ? [`[ -f ${spec.remoteDir}/${spec.mmprojFile} ]`] : []),
+  ].join(' && ');
+
   notify({
     phase: 'downloading_model',
     aiStatus: 'starting',
-    stageLabel:
-      variant === 'uncensored'
-        ? 'DeepSeek V4.1 Coder (183 GB) + sansürsüz Heretic yaması indiriliyor (~10 dk)...'
-        : 'DeepSeek V4.1 Coder (183 GB) indiriliyor (~10 dk)...',
+    stageLabel: `${spec.label} hazırlanıyor (gerekirse ${spec.sizeLabel} iner, ~${spec.downloadMinutes} dk)...`,
   });
-  const quantDir = `${DS4_REMOTE_DIR}/${COLAB_DS4_QUANT_DIR}`;
   const download = await runColabSshCommand(colabBin, mainSession(), ['bash'], {
     timeoutMs: 2_400_000,
     input: `set -e
+# Başka model seçildi: önceki modelin dosyaları silinir (gerektiğinde yeniden iner).
+rm -rf ${otherDirs}
 mkdir -p ${quantDir}
-COUNT=$(ls ${quantDir}/${DS4_SHARD_PREFIX}-0000[1-5]-of-00006.gguf 2>/dev/null | wc -l)
-if [ "$COUNT" -lt 5 ] || [ ! -f ${DS4_REMOTE_DIR}/${DS4_ENGRAM_FILE} ] || [ ! -f ${DS4_REMOTE_DIR}/${DS4_MMPROJ_FILE} ]; then
-  # Yer açmak için eski V4 ve Qwen dosyalarını sil (Qwen gerektiğinde yeniden iner).
-  rm -rf ${DS4_LEGACY_DIR}
-  AVAIL=$(df -BG --output=avail /content | tail -1 | tr -dc 0-9)
-  if [ "$AVAIL" -lt 190 ]; then rm -rf /content/models/qwen4-base /content/models/qwen4-heretic-v2; fi
+if ! { ${presentCheck}; }; then
   export HF_XET_HIGH_PERFORMANCE=1
   pip install -q -U huggingface_hub hf_xet >/dev/null 2>&1 || true
   python3 - <<'PY'
 from huggingface_hub import snapshot_download
-snapshot_download("${COLAB_DS4_BASE_REPO}", allow_patterns=["${COLAB_DS4_QUANT_DIR}/*", "*Engram*", "mmproj-*"], local_dir="${DS4_REMOTE_DIR}")
+snapshot_download("${spec.repo}", allow_patterns=${JSON.stringify(patterns)}, local_dir="${spec.remoteDir}")
 PY
 fi
-# Engram dosyası gövdenin 6. parçasıdır; llama.cpp 2-6. parçaları aynı klasörden açar.
-ln -sf ../${DS4_ENGRAM_FILE} ${quantDir}/${DS4_SHARD_PREFIX}-00006-of-00006.gguf
-# Yama (0,2 GB) her zaman iner: Orijinal/Sansürsüz geçişi yeniden yükleme olmadan yapılır.
-if [ ! -f ${DS4_REMOTE_DIR}/${COLAB_DS4_LORA_FILE} ]; then
+${spec.engramFile ? `# Engram dosyası gövdenin son parçasıdır; llama.cpp diğer parçaları aynı klasörden açar.\nln -sf ../${spec.engramFile} ${quantDir}/${shardName(spec.shardCount)}\n` : ''}# Yama küçüktür ve her zaman iner: Orijinal/Sansürsüz geçişi yeniden yükleme olmadan yapılır.
+if [ ! -f ${spec.remoteDir}/${spec.loraFile} ]; then
   python3 - <<'PY'
 from huggingface_hub import hf_hub_download
-hf_hub_download("${COLAB_DS4_LORA_REPO}", "${COLAB_DS4_LORA_FILE}", local_dir="${DS4_REMOTE_DIR}")
+hf_hub_download("${spec.loraRepo}", "${spec.loraFile}", local_dir="${spec.remoteDir}")
 PY
 fi
-ls ${quantDir}/${DS4_SHARD_PREFIX}-00001-of-00006.gguf | head -1
+ls ${firstShard}
 `,
   });
-  const firstShard = download.stdout
-    .split('\n')
-    .map((line) => line.trim())
-    .find((line) => line.endsWith('.gguf'));
-  if (download.code !== 0 || !firstShard) {
+  if (download.code !== 0 || !download.stdout.includes(firstShard)) {
     throw new Error(
-      `DeepSeek modeli indirilemedi: ${(download.stderr || download.stdout).slice(-400)}`
+      `${spec.label} indirilemedi: ${(download.stderr || download.stdout).slice(-400)}`
     );
   }
   checkCancelled();
@@ -1766,27 +1845,36 @@ ls ${quantDir}/${DS4_SHARD_PREFIX}-00001-of-00006.gguf | head -1
   notify({
     phase: 'starting_server',
     aiStatus: 'starting',
-    stageLabel: `${familyVariantLabel('deepseek', variant)} hazırlanıyor (ilk yükleme ~10 dk, sürüm geçişi birkaç saniye)...`,
+    stageLabel: `${familyVariantLabel(spec.family, variant)} hazırlanıyor (ilk yükleme ~${spec.loadMinutes} dk, sürüm geçişi anında)...`,
   });
-  // Yama her zaman takılı ama kapalı yüklenir; sürüm (Orijinal/Sansürsüz) yalnız yamanın
-  // gücüyle değişir, model yeniden yüklenmez. Görsel modülü (mmproj) ekran görüntülerini okur.
+  // Yama her zaman takılı ama kapalı yüklenir; hangi sürümün kullanılacağını ara katman her
+  // istekte ayrıca söyler. Sunucunun istem önbelleği (--cache-ram) iki sürümü de sıcak tutar.
   const loraScale = variant === 'uncensored' ? '1.0' : '0.0';
   const baseUrl = `http://127.0.0.1:${COLAB_QWEN_PORT}`;
-  // Engram tabloları her token için diskten okunur; tamamı bellekte değilse okuma saniyede
-  // ~60 tokena düşüyor (ekran kartı boş bekler). Gövde zaten ekran kartında olduğu için
-  // onun disk önbelleğini bırakıp Engram'ı baştan sona okuyarak belleğe alırız.
-  const preheat = `cat > /content/ds41-preheat.sh <<'PREHEAT'
+  // V4.1'in Engram tabloları her token için okunur; tamamı bellekte değilse okuma saniyede
+  // ~60 tokena düşüyor. Gövde ekran kartında olduğu için onun disk önbelleği bırakılır ve
+  // Engram baştan sona okunarak belleğe alınır.
+  const preheat = spec.engramFile
+    ? `cat > /content/ds41-preheat.sh <<'PREHEAT'
 python3 - <<'PY'
 import glob, os
-for f in glob.glob("${quantDir}/${DS4_SHARD_PREFIX}-0000[1-5]-of-00006.gguf") + ["${DS4_REMOTE_DIR}/${DS4_MMPROJ_FILE}"]:
+for f in glob.glob("${quantDir}/${spec.shardPrefix}-*.gguf") + glob.glob("${spec.remoteDir}/mmproj-*.gguf"):
+    if os.path.islink(f):
+        continue
     try:
         fd = os.open(f, os.O_RDONLY); os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED); os.close(fd)
     except OSError:
         pass
 PY
-dd if=${DS4_REMOTE_DIR}/${DS4_ENGRAM_FILE} of=/dev/null bs=64M 2>&1 | tail -1
+dd if=${spec.remoteDir}/${spec.engramFile} of=/dev/null bs=64M 2>&1 | tail -1
 PREHEAT
-pgrep -f ds41-preheat.sh >/dev/null || nohup bash /content/ds41-preheat.sh > /content/ds41-preheat.log 2>&1 < /dev/null &`;
+pgrep -f ds41-preheat.sh >/dev/null || nohup bash /content/ds41-preheat.sh > /content/ds41-preheat.log 2>&1 < /dev/null &`
+    : ':';
+  const extraFlags = [
+    spec.mmprojFile ? `--mmproj ${spec.remoteDir}/${spec.mmprojFile}` : '',
+  ]
+    .filter(Boolean)
+    .join(' ');
   const launch = await runColabSshCommand(colabBin, mainSession(), ['bash'], {
     timeoutMs: 1_200_000,
     input: `set_edition() {
@@ -1796,7 +1884,7 @@ pgrep -f ds41-preheat.sh >/dev/null || nohup bash /content/ds41-preheat.sh > /co
   fi
   echo "LORA_COUNT:$N"
 }
-if curl -sf ${baseUrl}/v1/models 2>/dev/null | grep -q '"${DS4_SERVER_ALIAS}"'; then
+if curl -sf ${baseUrl}/v1/models 2>/dev/null | grep -q '"${spec.serverAlias}"'; then
   OUT=$(set_edition)
   echo "$OUT"
   # Yamasız eski sunucuda Orijinal zaten doğru; Sansürsüz için yamalı yeniden başlat.
@@ -1809,14 +1897,13 @@ pkill -x llama-server || true
 sleep 2
 nohup ${DS4_ENGINE_DIR}/build/bin/llama-server \\
   -m ${firstShard} \\
-  --lora ${DS4_REMOTE_DIR}/${COLAB_DS4_LORA_FILE} --lora-init-without-apply \\
-  --mmproj ${DS4_REMOTE_DIR}/${DS4_MMPROJ_FILE} \\
+  --lora ${spec.remoteDir}/${spec.loraFile} --lora-init-without-apply ${extraFlags} \\
   --fit on -fa on -b 4096 -ub 4096 \\
   --cache-ram 16384 \\
   -c ${COLAB_DS4_CONTEXT_WINDOW} \\
   -np 1 \\
   --host 127.0.0.1 --port ${COLAB_QWEN_PORT} \\
-  --alias ${DS4_SERVER_ALIAS} \\
+  --alias ${spec.serverAlias} \\
   --jinja \\
   > /content/llama-server.log 2>&1 < /dev/null &
 for i in $(seq 1 360); do
@@ -1834,7 +1921,7 @@ exit 1
   });
   if (launch.code !== 0 || !launch.stdout.includes('READY')) {
     throw new Error(
-      `DeepSeek sunucusu başlatılamadı: ${(launch.stderr || launch.stdout).slice(-500)}`
+      `${spec.label} sunucusu başlatılamadı: ${(launch.stderr || launch.stdout).slice(-500)}`
     );
   }
   checkCancelled();
@@ -1921,8 +2008,8 @@ cmake --build build --config Release --target llama-server -j $(nproc)
         : 'Orijinal tam güç Qwen 4 35B modeli hazırlanıyor...',
   });
 
-  const baseDir = '/content/models/qwen4-base';
-  const loraDir = '/content/models/qwen4-heretic-v2';
+  const baseDir = QWEN_BASE_DIR;
+  const loraDir = QWEN_LORA_DIR;
   const remoteLoraPath = `${loraDir}/${COLAB_QWEN_LORA_FILE}`;
   const downloadScript = `
 set -e
@@ -1932,11 +2019,9 @@ NEED_BASE=0
 for f in "${modelFiles[0]}" "${modelFiles[1]}" "${modelFiles[2]}"; do
   if [ ! -f "${baseDir}/$f" ]; then NEED_BASE=1; fi
 done
+# Başka model seçildi: önceki modelin (DeepSeek) dosyaları silinir, gerekirse yeniden iner.
+rm -rf ${DEEPSEEK_SPECS.map((spec) => spec.remoteDir).join(' ')}
 if [ "$NEED_BASE" = "1" ]; then
-  # DeepSeek dosyaları diski doldurduysa Qwen için yer aç (DeepSeek gerektiğinde yeniden iner).
-  rm -rf ${DS4_LEGACY_DIR}
-  AVAIL=$(df -BG --output=avail /content | tail -1 | tr -dc 0-9)
-  if [ "$AVAIL" -lt 65 ]; then rm -rf ${DS4_REMOTE_DIR}; fi
   pip install -q -U huggingface_hub 2>/dev/null || true
   python3 - << 'PY'
 from huggingface_hub import hf_hub_download
@@ -2148,7 +2233,7 @@ async function runProvisionSequence(
     let lastErr = '';
     const gpuOrder: ColabGpuTier[] = preferredGpu
       ? [preferredGpu]
-      : family === 'deepseek'
+      : isDeepSeekFamily(family)
         ? ['G4']
         : ['G4', 'H100', 'A100'];
     for (const gpu of gpuOrder) {
@@ -2198,8 +2283,8 @@ async function runProvisionSequence(
   ).catch(() => undefined);
 
   const gpuShort =
-    family === 'deepseek'
-      ? await launchDeepSeekOnColab(colabBin, variant, notify, checkCancelled)
+    isDeepSeekFamily(family)
+      ? await launchDeepSeekOnColab(colabBin, family, variant, notify, checkCancelled)
       : await launchQwenOnColab(colabBin, variant, variantLabel, notify, checkCancelled);
 
   notify({
