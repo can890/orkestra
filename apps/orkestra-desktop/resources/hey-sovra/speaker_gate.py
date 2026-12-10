@@ -2,7 +2,7 @@
 """
 Sovra "yalnızca benim sesim" konuşmacı doğrulaması (ses parmak izi).
 
-- sherpa-onnx `SpeakerEmbeddingExtractor` + 3D-Speaker CAM++ (~28 MB, 16 kHz, ~20 ms/çağrı) kullanır.
+- sherpa-onnx `SpeakerEmbeddingExtractor` + WeSpeaker ResNet34-LM (~25 MB, 16 kHz, ~15 ms/çağrı) kullanır.
 - Kullanıcı bir kez ~15 sn konuşarak sesini tanıtır; ses parmak izi
   `<userData>/hey-sovra/voiceprint.json` dosyasına yazılır (yalnız bu Mac'te kalır).
 - Uyandırma servisi ve uygulama, duyduğu konuşmanın bu parmak izine ne kadar benzediğini
@@ -34,23 +34,24 @@ from pathlib import Path
 SAMPLE_RATE = 16000
 FRAME_SAMPLES = 1600  # 100 ms
 
-MODEL_NAME = "3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx"
+MODEL_NAME = "wespeaker_en_voxceleb_resnet34_LM.onnx"
 MODEL_URL = (
     "https://github.com/k2-fsa/sherpa-onnx/releases/download/"
     f"speaker-recongition-models/{MODEL_NAME}"
 )
-MODEL_SHA256 = "53cab20ba8f2eb2f6e2d89ecc18e88ef3222169b61b4419cbc13666744a4574b"
+MODEL_SHA256 = "ce2c5db3fb2c438f1d58de35577c951bc27ea0d41ef74968de4a480a1a59e39b"
 
-VOICEPRINT_VERSION = 1
+VOICEPRINT_VERSION = 2
 # Karar için gereken en az sesli konuşma süresi; kısa "Hey Sovra" ~0.5-0.9 sn sürer.
 MIN_VOICED_SEC = 0.4
 # Tanıtma: en az bu kadar sesli konuşma ve en az bu kadar örnek parçası.
 ENROLL_MIN_VOICED_SEC = 6.0
 ENROLL_CHUNK_SEC = 2.0
+ENROLL_STRIDE_SEC = 1.0
 ENROLL_MIN_CHUNKS = 3
 
 # Sıkılık seviyelerinin varsayılan eşikleri (uygulama ayarı bunlardan birini gönderir).
-THRESHOLDS = {"loose": 0.28, "normal": 0.36, "strict": 0.46}
+THRESHOLDS = {"loose": 0.30, "normal": 0.37, "strict": 0.44}
 DEFAULT_THRESHOLD = THRESHOLDS["normal"]
 
 
@@ -122,18 +123,20 @@ def _normalize(vec):  # type: ignore[no-untyped-def]
 def voiced_samples(samples, np_mod):  # type: ignore[no-untyped-def]
     """Sessiz/gürültü tabanındaki 100 ms kareleri atar; yalnız konuşulan kısmı döner.
 
-    Sessiz kısımlar ses parmak izini bulanıklaştırıyor (kısa "Hey Sovra" puanı 0.13'e kadar
-    düşebiliyordu); en yüksek seviyenin %25'inden zayıf kareler atılır.
+    Tek bir anlık yüksek ses (peak) tüm normal konuşma karelerini silmesin diye 90. yüzdelik
+    ve gürültü tabanı (15. yüzdelik) birlikte kullanılır.
     """
     n = len(samples) // FRAME_SAMPLES
     if n == 0:
         return samples[:0]
     frames = samples[: n * FRAME_SAMPLES].reshape(n, FRAME_SAMPLES)
     rms = np_mod.sqrt(np_mod.mean(frames * frames, axis=1))
-    peak = float(rms.max())
-    if peak <= 0:
+    if float(rms.max()) <= 0:
         return samples[:0]
-    keep = rms >= max(0.006, peak * 0.25)
+    noise = float(np_mod.percentile(rms, 15))
+    p90 = float(np_mod.percentile(rms, 90))
+    thr = max(0.006, min(noise * 2.2, p90 * 0.45), p90 * 0.22)
+    keep = rms >= thr
     return frames[keep].reshape(-1)
 
 
@@ -170,6 +173,11 @@ class SpeakerGate:
         self._profile_mtime = mtime
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
+            if data.get("model") != MODEL_NAME:
+                _log(f"Ses parmak izi eski modelle alınmış ({data.get('model')}); yeniden tanıtma gerekli")
+                self.centroid = None
+                self.samples = None
+                return False
             embeddings = [_normalize(e) for e in data.get("embeddings", [])]
             if not embeddings:
                 raise ValueError("boş profil")
@@ -202,9 +210,7 @@ class SpeakerGate:
             return None
         emb = self.embed(voiced)
         by_centroid = float(emb @ self.centroid)
-        sims = self.np.sort(self.samples @ emb)[::-1]
-        top = float(sims[: min(3, len(sims))].mean())
-        return round(max(by_centroid, top), 3)
+        return round(by_centroid, 3)
 
     def score_pcm16(self, pcm: bytes) -> float | None:
         samples = self.np.frombuffer(pcm, dtype=self.np.int16).astype(self.np.float32) / 32768.0
@@ -224,8 +230,9 @@ def build_voiceprint(samples, extractor_gate: SpeakerGate) -> dict:  # type: ign
             f"Yeterince konuşma duyulmadı ({voiced_sec:.1f} sn). Biraz daha uzun ve net konuşup tekrar dene."
         )
     chunk = int(ENROLL_CHUNK_SEC * SAMPLE_RATE)
+    stride = int(ENROLL_STRIDE_SEC * SAMPLE_RATE)
     embeddings = []
-    for start in range(0, len(voiced) - chunk + 1, chunk):
+    for start in range(0, len(voiced) - chunk + 1, stride):
         embeddings.append(extractor_gate.embed(voiced[start : start + chunk]))
     if len(embeddings) < ENROLL_MIN_CHUNKS:
         raise ValueError("Kayıt çok kısa kaldı; tekrar dene.")
@@ -301,6 +308,8 @@ def _profile_summary() -> dict:
         return {"enrolled": False}
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
+        if data.get("model") != MODEL_NAME:
+            return {"enrolled": False}
         return {
             "enrolled": bool(data.get("embeddings")),
             "createdAt": data.get("createdAt"),
