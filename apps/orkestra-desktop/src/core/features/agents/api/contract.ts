@@ -74,6 +74,8 @@ export const colabQwenPhaseSchema = z.enum([
 ]);
 
 export const colabQwenVariantSchema = z.enum(['original', 'uncensored']);
+export const colabAiFamilySchema = z.enum(['qwen', 'deepseek']);
+export type ColabAiFamilyDto = z.infer<typeof colabAiFamilySchema>;
 export type ColabQwenVariantDto = z.infer<typeof colabQwenVariantSchema>;
 
 export const colabAiStatusSchema = z.enum(['stopped', 'starting', 'running', 'stopping', 'error']);
@@ -132,6 +134,7 @@ export const colabQwenStatusSchema = z.object({
   measuredRatesPerHour: z.record(z.string(), z.number()).optional(),
   sessionStartBalance: z.number().nullable().optional(),
   account: z.string().nullable().optional(),
+  family: colabAiFamilySchema.optional(),
   accounts: z
     .array(
       z.object({
@@ -305,6 +308,7 @@ export const agentsContract = defineContract({
     input: z
       .object({
         variant: colabQwenVariantSchema.optional(),
+        family: colabAiFamilySchema.optional(),
         gpu: colabGpuTierSchema.optional(),
         account: z.string().max(32).optional(),
       })
@@ -320,7 +324,12 @@ export const agentsContract = defineContract({
     output: colabQwenStatusSchema,
   }),
   colabAiStart: procedure({
-    input: z.object({ variant: colabQwenVariantSchema.optional() }).optional(),
+    input: z
+      .object({
+        variant: colabQwenVariantSchema.optional(),
+        family: colabAiFamilySchema.optional(),
+      })
+      .optional(),
     output: colabQwenStatusSchema,
   }),
   colabComputeStart: procedure({

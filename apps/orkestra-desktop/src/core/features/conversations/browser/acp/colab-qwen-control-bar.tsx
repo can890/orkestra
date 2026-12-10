@@ -15,6 +15,7 @@ import {
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { getAgentsClient } from '@core/features/agents/api/browser/client';
 import type {
+  ColabAiFamilyDto,
   ColabGpuTierDto,
   ColabHardwareInfoDto,
   ColabQwenStatusDto,
@@ -207,6 +208,8 @@ export function ColabQwenControlBar({ providerId }: { providerId: string | null 
   const [open, setOpen] = useState(false);
   const [status, setStatus] = useState<ColabQwenStatusDto | null>(null);
   const [selectedVariant, setSelectedVariant] = useState<ColabQwenVariantDto>('original');
+  // Yapay zekâ modeli ailesi: Qwen 4 ya da DeepSeek V4 (yalnız G4).
+  const [selectedFamily, setSelectedFamily] = useState<ColabAiFamilyDto | null>(null);
   const [pendingAction, setPendingAction] = useState<PendingColabAction | null>(null);
   // Açık makineden farklı birine geçmek iki tık ister: ilk tık onay sorar.
   const [confirmMachine, setConfirmMachine] = useState<string | null>(null);
@@ -323,12 +326,18 @@ export function ColabQwenControlBar({ providerId }: { providerId: string | null 
   );
 
   const handleStart = useCallback(
-    async (variant: ColabQwenVariantDto, account?: string) => {
+    async (variant: ColabQwenVariantDto, account?: string, family?: ColabAiFamilyDto) => {
       setSelectedVariant(variant);
       setPendingAction('start');
       try {
         const client = await getAgentsClient();
-        const next = await client.colabQwenStart({ variant, ...(account ? { account } : {}) });
+        const next = await client.colabQwenStart({
+          variant,
+          ...(account ? { account } : {}),
+          ...(family ? { family } : {}),
+          // DeepSeek yalnız G4'e sığar.
+          ...(family === 'deepseek' ? { gpu: 'G4' as const } : {}),
+        });
         userPinnedVariantRef.current = false;
         applyServerStatus(next);
       } catch (error) {
@@ -497,12 +506,12 @@ export function ColabQwenControlBar({ providerId }: { providerId: string | null 
   }, [applyServerStatus, fetchStatus]);
 
   const handleAiStart = useCallback(
-    async (variant: ColabQwenVariantDto) => {
+    async (variant: ColabQwenVariantDto, family?: ColabAiFamilyDto) => {
       setSelectedVariant(variant);
       setPendingAction('ai_start');
       try {
         const client = await getAgentsClient();
-        const next = await client.colabAiStart({ variant });
+        const next = await client.colabAiStart({ variant, ...(family ? { family } : {}) });
         userPinnedVariantRef.current = false;
         applyServerStatus(next);
       } catch (error) {
@@ -622,6 +631,12 @@ export function ColabQwenControlBar({ providerId }: { providerId: string | null 
   };
   const currentVariant: ColabQwenVariantDto =
     status?.variant === 'uncensored' ? 'uncensored' : 'original';
+  const currentFamily: ColabAiFamilyDto = status?.family === 'deepseek' ? 'deepseek' : 'qwen';
+  const chosenFamily: ColabAiFamilyDto = selectedFamily ?? currentFamily;
+  const familyName = (family: ColabAiFamilyDto) =>
+    family === 'deepseek' ? 'DeepSeek V4' : 'Qwen 4';
+  // DeepSeek V4 Flash ancak G4'ün belleğine sığar.
+  const deepseekFits = !vmActive || currentMachine === null || currentMachine === 'G4';
   const otherVariant: ColabQwenVariantDto =
     currentVariant === 'uncensored' ? 'original' : 'uncensored';
   const variantLabel = currentVariant === 'uncensored' ? 'Sansürsüz' : 'Orijinal';
@@ -721,7 +736,8 @@ export function ColabQwenControlBar({ providerId }: { providerId: string | null 
               className: 'border-foreground/10 bg-foreground/[0.05] text-foreground-muted',
             };
 
-  const hasVariantDiff = aiRunning && selectedVariant !== currentVariant;
+  const hasVariantDiff =
+    aiRunning && (selectedVariant !== currentVariant || chosenFamily !== currentFamily);
 
   const accountLabelOf = (id: string | null | undefined) =>
     accounts.find((a) => a.id === (id ?? 'ana'))?.label ?? (id ? id : 'Ana hesap');
@@ -864,6 +880,36 @@ export function ColabQwenControlBar({ providerId }: { providerId: string | null 
         role === 'work' ? COLAB_MACHINES : COLAB_MACHINES.filter((m) => m.aiCapable),
         role === 'work' ? workMachine : currentMachine
       )}
+    </div>
+  );
+
+  const renderFamilyPicker = () => (
+    <div className="grid grid-cols-2 rounded-md border border-foreground/10 bg-foreground/[0.05] p-0.5 text-[11px]">
+      {(['qwen', 'deepseek'] as const).map((family) => {
+        const blocked = family === 'deepseek' && !deepseekFits;
+        return (
+          <button
+            key={family}
+            type="button"
+            disabled={aiStarting || aiStopping || pendingAction !== null || blocked}
+            onClick={() => setSelectedFamily(family)}
+            title={
+              blocked
+                ? 'DeepSeek V4 yalnız G4 makinesinde çalışır'
+                : family === 'deepseek'
+                  ? 'DeepSeek V4 Flash: kodlamada daha güçlü, ilk açılışı ~10 dk sürer (yalnız G4)'
+                  : 'Qwen 4 35B: hızlı açılır (~3 dk), G4/H100/A100'
+            }
+            className={`cursor-pointer rounded py-1 text-center transition disabled:cursor-default disabled:opacity-50 ${
+              chosenFamily === family
+                ? 'bg-background font-medium text-foreground shadow-xs emdark:bg-foreground/15'
+                : 'text-foreground-muted hover:text-foreground'
+            }`}
+          >
+            {familyName(family)}
+          </button>
+        );
+      })}
     </div>
   );
 
@@ -1204,6 +1250,7 @@ export function ColabQwenControlBar({ providerId }: { providerId: string | null 
         ) : !vmActive ? (
           /* KAPALI DURUM */
           <div className="flex flex-col gap-2">
+            {renderFamilyPicker()}
             <div className="flex items-center justify-between gap-2 rounded-lg border border-foreground/10 bg-foreground/[0.04] p-1.5">
               <div className="flex items-center rounded-md border border-foreground/10 bg-foreground/[0.05] p-0.5 text-[11px]">
                 <button
@@ -1237,7 +1284,7 @@ export function ColabQwenControlBar({ providerId }: { providerId: string | null 
                 size="xs"
                 variant="ghost"
                 disabled={pendingAction !== null}
-                onClick={() => void handleStart(selectedVariant, mainAccount)}
+                onClick={() => void handleStart(selectedVariant, mainAccount, chosenFamily)}
                 className="h-6.5 shrink-0 gap-1 rounded-md border border-foreground/15 bg-foreground/[0.06] px-2 text-[11px] font-medium text-foreground hover:bg-foreground/[0.12]"
               >
                 {pendingAction === 'start' ? (
@@ -1263,7 +1310,7 @@ export function ColabQwenControlBar({ providerId }: { providerId: string | null 
               <div className="flex items-center justify-between gap-2">
                 <div className="flex items-center gap-1.5 font-medium text-foreground">
                   <Sparkles className="size-3.5 text-foreground-muted" aria-hidden="true" />
-                  <span>Yapay Zekâ (Qwen 4)</span>
+                  <span>Yapay Zekâ ({familyName(aiRunning ? currentFamily : chosenFamily)})</span>
                 </div>
                 <span
                   className={`rounded-md border px-1.5 py-0.5 text-[10px] font-medium ${aiBadge.className}`}
@@ -1271,6 +1318,9 @@ export function ColabQwenControlBar({ providerId }: { providerId: string | null 
                   {aiBadge.label}
                 </span>
               </div>
+
+              {/* Qwen 4 / DeepSeek V4 seçici */}
+              {renderFamilyPicker()}
 
               {/* Orijinal / Sansürsüz seçici */}
               <div className="grid grid-cols-2 rounded-md border border-foreground/10 bg-foreground/[0.05] p-0.5 text-[11px]">
@@ -1304,7 +1354,11 @@ export function ColabQwenControlBar({ providerId }: { providerId: string | null 
               {aiStarting || aiStopping ? (
                 <div className="flex items-center justify-center gap-1.5 rounded-md border border-sky-500/25 bg-sky-500/10 py-1.5 text-[11px] text-sky-700 emdark:border-sky-400/20 emdark:text-sky-200">
                   <Loader2 className="size-3 animate-spin" aria-hidden="true" />
-                  <span>{aiStarting ? 'Qwen 4 başlatılıyor…' : 'Qwen 4 durduruluyor…'}</span>
+                  <span>
+                    {aiStarting
+                      ? `${familyName(currentFamily)} başlatılıyor…`
+                      : `${familyName(currentFamily)} durduruluyor…`}
+                  </span>
                 </div>
               ) : aiRunning ? (
                 <div className="flex items-center gap-1.5">
@@ -1326,9 +1380,11 @@ export function ColabQwenControlBar({ providerId }: { providerId: string | null 
                     variant="ghost"
                     disabled={pendingAction !== null}
                     onClick={() =>
-                      void handleAiStart(hasVariantDiff ? selectedVariant : otherVariant)
+                      void (hasVariantDiff
+                        ? handleAiStart(selectedVariant, chosenFamily)
+                        : handleAiStart(otherVariant, currentFamily))
                     }
-                    title="Makineyi kapatmadan diğer Qwen 4 sürümüne geç"
+                    title="Makineyi kapatmadan seçili modele / sürüme geç"
                     className="h-7 flex-1 justify-center gap-1 rounded-md border border-foreground/15 bg-foreground/[0.06] text-[11px] font-medium text-foreground hover:bg-foreground/[0.12]"
                   >
                     <ArrowLeftRight className="size-3" aria-hidden="true" />
@@ -1345,8 +1401,8 @@ export function ColabQwenControlBar({ providerId }: { providerId: string | null 
                   size="xs"
                   variant="ghost"
                   disabled={pendingAction !== null || !machineAiCapable}
-                  onClick={() => void handleAiStart(selectedVariant)}
-                  title="Açık Colab makinesinde Qwen 4 yapay zekâ motorunu başlat"
+                  onClick={() => void handleAiStart(selectedVariant, chosenFamily)}
+                  title={`Açık Colab makinesinde ${familyName(chosenFamily)} yapay zekâsını başlat`}
                   className="h-7 w-full justify-center gap-1.5 rounded-md border border-foreground/15 bg-foreground/[0.06] text-[11px] font-medium text-foreground hover:bg-foreground/[0.12] disabled:opacity-60"
                 >
                   <Play className="size-3" aria-hidden="true" />

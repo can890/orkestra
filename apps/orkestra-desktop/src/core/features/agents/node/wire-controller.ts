@@ -187,6 +187,7 @@ export function createAgentsWireController(options: CreateAgentsWireControllerOp
     colabQwenStart: async (input) => {
       void ensureColabQwenReady({
         ...(input?.variant ? { variant: input.variant } : {}),
+        ...(input?.family ? { family: input.family } : {}),
         ...(input?.gpu ? { gpu: input.gpu } : {}),
         ...(input?.account ? { account: input.account } : {}),
       }).catch(() => undefined);
@@ -195,7 +196,10 @@ export function createAgentsWireController(options: CreateAgentsWireControllerOp
     colabQwenStop: async () => withFreshAccounts(await stopColabQwenRuntime()),
     colabAiStop: async () => withWorkSlot(await stopColabAiEngine()),
     colabAiStart: async (input) => {
-      void startColabAiEngine({ variant: input?.variant }).catch(() => undefined);
+      void startColabAiEngine({
+        ...(input?.variant ? { variant: input.variant } : {}),
+        ...(input?.family ? { family: input.family } : {}),
+      }).catch(() => undefined);
       return withWorkSlot(getColabQwenStatus());
     },
     colabComputeStart: async (input) => {

@@ -95,8 +95,46 @@ export const COLAB_QWEN_MODEL_FILES_Q5 = [
 
 export type ColabQwenVariant = 'original' | 'uncensored';
 
+/** Colab'da çalışan yapay zekâ modeli ailesi. */
+export type ColabAiFamily = 'qwen' | 'deepseek';
+
+export const COLAB_DS4_ORIGINAL_MODEL_ID = 'deepseek-v4-flash';
+export const COLAB_DS4_UNCENSORED_MODEL_ID = 'deepseek-v4-flash-uncensored';
+export const COLAB_DS4_BASE_REPO = 'unsloth/DeepSeek-V4-Flash-0731-GGUF';
+export const COLAB_DS4_QUANT_DIR = 'UD-Q4_K_XL';
+export const COLAB_DS4_LORA_REPO =
+  'MorinoNushi/DeepSeek-V4-Flash-0731-heretic-abliterated-v2-GGUF-lora';
+export const COLAB_DS4_LORA_FILE = 'ds4-flash-heretic-f4-t273-lora-r2.gguf';
+export const COLAB_DS4_CONTEXT_WINDOW = 131_072;
+/** DeepSeek V4 Flash (155 GB) ancak G4'ün 96 GB ekran belleği + ~177 GB RAM'ine sığar. */
+const DS4_MIN_VRAM_MB = 90_000;
+const DS4_MIN_RAM_GB = 160;
+const DS4_REMOTE_DIR = '/content/models/ds4';
+const DS4_ENGINE_DIR = '/content/llama-ds4';
+
+export function familyFromModelId(modelId: string | null | undefined): ColabAiFamily {
+  return modelId === COLAB_DS4_ORIGINAL_MODEL_ID || modelId === COLAB_DS4_UNCENSORED_MODEL_ID
+    ? 'deepseek'
+    : 'qwen';
+}
+
+export function aiModelId(family: ColabAiFamily, variant: ColabQwenVariant): string {
+  if (family === 'deepseek') {
+    return variant === 'uncensored' ? COLAB_DS4_UNCENSORED_MODEL_ID : COLAB_DS4_ORIGINAL_MODEL_ID;
+  }
+  return variant === 'uncensored' ? COLAB_QWEN_UNCENSORED_MODEL_ID : COLAB_QWEN_ORIGINAL_MODEL_ID;
+}
+
+export function familyVariantLabel(family: ColabAiFamily, variant: ColabQwenVariant): string {
+  return family === 'deepseek'
+    ? `DeepSeek V4 · ${variant === 'uncensored' ? 'Sansürsüz' : 'Orijinal'}`
+    : variantDisplayLabel(variant);
+}
+
 export function variantFromModelId(modelId: string | null | undefined): ColabQwenVariant {
-  return modelId === COLAB_QWEN_UNCENSORED_MODEL_ID || modelId === 'haiku'
+  return modelId === COLAB_QWEN_UNCENSORED_MODEL_ID ||
+    modelId === COLAB_DS4_UNCENSORED_MODEL_ID ||
+    modelId === 'haiku'
     ? 'uncensored'
     : 'original';
 }
@@ -154,6 +192,8 @@ export interface ColabQwenStatus {
   session: string | null;
   /** Bağlı Colab hesapları ve bakiyeleri (yenilemede güncellenir). */
   accounts: ColabAccountInfo[];
+  /** Çalışan / kurulan yapay zekâ modeli ailesi. */
+  family: ColabAiFamily;
 }
 
 export interface ColabIdlePolicyInput {
@@ -426,6 +466,7 @@ function createDefaultStatus(config: ColabComputeConfig): ColabQwenStatus {
     account: null,
     session: null,
     accounts: [],
+    family: 'qwen',
   };
 }
 
@@ -566,6 +607,7 @@ function hydrateStatus(
     session:
       typeof raw.session === 'string' && /^[A-Za-z0-9._-]+$/.test(raw.session) ? raw.session : null,
     accounts: Array.isArray(raw.accounts) ? (raw.accounts as ColabAccountInfo[]) : [],
+    family: raw.family === 'deepseek' ? 'deepseek' : 'qwen',
   };
 }
 
@@ -1578,103 +1620,184 @@ export async function refreshColabQwenStatus(
   });
 }
 
-async function runProvisionSequence(
+type ProvisionNotify = (patch: Partial<ColabQwenStatus>) => ColabQwenStatus;
+
+/** DeepSeek V4 için derlenmiş güncel llama.cpp motorunun Mac'teki önbelleği. */
+export function resolveCachedDeepSeekEngineArchive(
+  env: Record<string, string | undefined> = process.env
+): string {
+  const home = env.HOME || homedir();
+  return join(home, '.local', 'share', 'sovra-colab-qwen4', 'llama-ds4-sm120.tar.gz');
+}
+
+/**
+ * DeepSeek V4 Flash'ı (284B MoE, 13B aktif, 155 GB) hazırlayıp sunucuyu başlatır. Uzmanların
+ * sığmayan kısmı RAM'de tutulur (llama.cpp --fit). Yalnız G4'te (96 GB + ~177 GB RAM) çalışır.
+ */
+async function launchDeepSeekOnColab(
+  colabBin: string,
   variant: ColabQwenVariant,
-  onProgress?: StatusListener,
-  preferredGpu?: ColabGpuTier,
-  requestedAccount?: string
-): Promise<ColabQwenStatus> {
-  cancelRequested = false;
-  await prepareMainAccount(requestedAccount);
-  const variantLabel = variantDisplayLabel(variant);
-  const notify = (patch: Partial<ColabQwenStatus>) => {
-    const next = emitStatus({ variant, ...patch });
-    onProgress?.(next);
-    return next;
-  };
-  const checkCancelled = () => {
-    if (cancelRequested) {
-      throw new Error('Colab kurulumu kullanıcı tarafından iptal edildi.');
-    }
-  };
-
-  getColabQwenStatus();
-  const healthyAlready = await checkLocalQwenServerHealth(1500);
-  if (healthyAlready && currentStatus.variant === variant && currentStatus.phase === 'running') {
-    const refreshed = await refreshColabQwenStatus();
-    if (!refreshed.vmGuardActive) {
-      void ensureColabVmGuardian({ touchComputeActivity: true, touchAiActivity: true });
-    }
-    return recordColabAiActivity();
-  }
-
-  const colabBin = mainColabBinary();
-  await ensureColabCliAvailable(colabBin);
-
-  // Mevcut qwen4 oturumu açık mı kontrol et; değilse G4 → H100 → A100 sırasıyla dene.
-  const sessionsRes = await execFileAsync(colabBin, ['sessions'], { timeoutMs: 25_000 });
-  const hasSession =
-    sessionsRes.code === 0 && new RegExp(`\\b${mainSession()}\\b`).test(sessionsRes.stdout);
-  let provisionMachine: ColabGpuTier | null = hasSession
-    ? parseColabSessionMachine(sessionsRes.stdout, mainSession())
-    : null;
-
-  if (hasSession && !isAiCapableColabMachine(provisionMachine)) {
+  notify: ProvisionNotify,
+  checkCancelled: () => void
+): Promise<string> {
+  notify({
+    phase: 'uploading_engine',
+    aiStatus: 'starting',
+    autoStopNotice: null,
+    stageLabel: 'DeepSeek motoru kontrol ediliyor...',
+    activeSession: true,
+  });
+  const probe = await runColabSshCommand(
+    colabBin,
+    mainSession(),
+    [
+      `VRAM=$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits | head -n1 | tr -d " "); RAM=$(free -g | awk '/^Mem:/ {print $2}'); GPU=$(nvidia-smi --query-gpu=name --format=csv,noheader | head -n1); echo "VRAM:$VRAM RAM:$RAM GPU:$GPU"; test -x ${DS4_ENGINE_DIR}/build/bin/llama-server && echo ENGINE_OK`,
+    ],
+    { timeoutMs: 30_000 }
+  );
+  const vramMb = Number(/VRAM:(\d+)/.exec(probe.stdout)?.[1] ?? 0);
+  const ramGb = Number(/RAM:(\d+)/.exec(probe.stdout)?.[1] ?? 0);
+  const gpuName = (/GPU:([^\n]+)/.exec(probe.stdout)?.[1] ?? '').trim();
+  if (vramMb < DS4_MIN_VRAM_MB || ramGb < DS4_MIN_RAM_GB) {
     throw new Error(
-      `${provisionMachine ? colabMachineDisplayName(provisionMachine) : 'Bu'} makinesinde yapay zekâ çalışmaz (yeterli ekran kartı belleği yok). Colab menüsünden G4, H100 veya A100 seçin.`
+      'DeepSeek V4 yalnız G4 makinesinde çalışır (96 GB ekran belleği ve yaklaşık 177 GB RAM gerekir). Yapay zekâ makinesi olarak G4 seçin.'
     );
   }
 
-  if (!hasSession) {
-    let opened = false;
-    let lastErr = '';
-    const gpuOrder: ColabGpuTier[] = preferredGpu ? [preferredGpu] : ['G4', 'H100', 'A100'];
-    for (const gpu of gpuOrder) {
-      checkCancelled();
-      notify({
-        phase: 'starting_vm',
-        aiStatus: 'starting',
-        autoStopNotice: null,
-        stageLabel:
-          gpu === 'CPU'
-            ? `Colab CPU açılıyor (${variantLabel})...`
-            : gpu === 'G4'
-              ? `G4 ekran kartı açılıyor (${variantLabel})...`
-              : gpu === 'H100'
-                ? `80 GB H100 ekran kartı deneniyor (${variantLabel})...`
-                : `${gpu} ekran kartı deneniyor (${variantLabel})...`,
-        error: null,
-      });
-      const newRes = await execFileAsync(colabBin, buildColabNewArgs(mainSession(), gpu), {
-        timeoutMs: COLAB_NEW_TIMEOUT_MS,
-      });
-      if (newRes.code === 0) {
-        opened = true;
-        provisionMachine = gpu;
-        break;
-      }
-      lastErr = describeColabNewFailure(newRes, gpu, colabAccountLabel(getMainColabAccount()));
-    }
-    if (!opened) {
-      throw new Error(
-        gpuOrder.length > 1
-          ? `Yapay zekâ için uygun ekran kartı açılamadı (${gpuOrder.map((g) => colabMachineDisplayName(g)).join(', ')} denendi). ${lastErr}`
-          : lastErr
+  if (!probe.stdout.includes('ENGINE_OK')) {
+    const cached = resolveCachedDeepSeekEngineArchive();
+    if (existsSync(cached)) {
+      notify({ phase: 'uploading_engine', stageLabel: 'DeepSeek motoru yükleniyor...' });
+      const up = await streamLocalFileOverSsh(
+        colabBin,
+        mainSession(),
+        cached,
+        `mkdir -p ${DS4_ENGINE_DIR}/build/bin && tar -xzf - -C ${DS4_ENGINE_DIR}/build/bin`,
+        300_000
       );
+      if (up.code !== 0) {
+        throw new Error(`DeepSeek motoru yüklenemedi: ${(up.stderr || up.stdout).trim()}`);
+      }
+    } else {
+      notify({
+        phase: 'uploading_engine',
+        stageLabel: 'DeepSeek motoru bu makinede derleniyor (~4 dk)...',
+      });
+      const build = await runColabSshCommand(colabBin, mainSession(), ['bash'], {
+        timeoutMs: 1_200_000,
+        input: `set -e
+cd /content
+rm -rf ${DS4_ENGINE_DIR}
+git clone --depth 1 https://github.com/ggml-org/llama.cpp.git ${DS4_ENGINE_DIR} >/dev/null 2>&1
+cd ${DS4_ENGINE_DIR}
+cmake -B build -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=120 -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_CURL=OFF >/dev/null
+cmake --build build --config Release --target llama-server -j $(nproc) >/dev/null
+test -x build/bin/llama-server && echo BUILD_OK
+`,
+      });
+      if (build.code !== 0 || !build.stdout.includes('BUILD_OK')) {
+        throw new Error(
+          `DeepSeek motoru derlenemedi: ${(build.stderr || build.stdout).slice(-400)}`
+        );
+      }
     }
   }
   checkCancelled();
 
-  // Sürüm geçişinde eski yerel SSH tüneli varsa bırak.
-  stopLocalTunnel();
-  await execFileAsync(
-    'pkill',
-    ['-f', `127.0.0.1:${COLAB_QWEN_PORT}:127.0.0.1:${COLAB_QWEN_PORT}`],
-    {
-      timeoutMs: 4_000,
-    }
-  ).catch(() => undefined);
+  notify({
+    phase: 'downloading_model',
+    aiStatus: 'starting',
+    stageLabel:
+      variant === 'uncensored'
+        ? 'DeepSeek V4 Flash (155 GB) + sansürsüz Heretic yaması indiriliyor (~8 dk)...'
+        : 'DeepSeek V4 Flash (155 GB) indiriliyor (~8 dk)...',
+  });
+  const quantDir = `${DS4_REMOTE_DIR}/${COLAB_DS4_QUANT_DIR}`;
+  const download = await runColabSshCommand(colabBin, mainSession(), ['bash'], {
+    timeoutMs: 2_400_000,
+    input: `set -e
+mkdir -p ${quantDir}
+COUNT=$(ls ${quantDir}/*.gguf 2>/dev/null | wc -l)
+if [ "$COUNT" -lt 5 ]; then
+  # Yer açmak için Qwen dosyalarını sil (Qwen gerektiğinde yeniden iner).
+  AVAIL=$(df -BG --output=avail /content | tail -1 | tr -dc 0-9)
+  if [ "$AVAIL" -lt 165 ]; then rm -rf /content/models/qwen4-base /content/models/qwen4-heretic-v2; fi
+  export HF_XET_HIGH_PERFORMANCE=1
+  pip install -q -U huggingface_hub hf_xet >/dev/null 2>&1 || true
+  python3 - <<'PY'
+from huggingface_hub import snapshot_download
+snapshot_download("${COLAB_DS4_BASE_REPO}", allow_patterns=["${COLAB_DS4_QUANT_DIR}/*"], local_dir="${DS4_REMOTE_DIR}")
+PY
+fi
+if [ "${variant}" = "uncensored" ] && [ ! -f ${DS4_REMOTE_DIR}/${COLAB_DS4_LORA_FILE} ]; then
+  python3 - <<'PY'
+from huggingface_hub import hf_hub_download
+hf_hub_download("${COLAB_DS4_LORA_REPO}", "${COLAB_DS4_LORA_FILE}", local_dir="${DS4_REMOTE_DIR}")
+PY
+fi
+ls ${quantDir}/*00001-of-*.gguf | head -1
+`,
+  });
+  const firstShard = download.stdout
+    .split('\n')
+    .map((line) => line.trim())
+    .find((line) => line.endsWith('.gguf'));
+  if (download.code !== 0 || !firstShard) {
+    throw new Error(
+      `DeepSeek modeli indirilemedi: ${(download.stderr || download.stdout).slice(-400)}`
+    );
+  }
+  checkCancelled();
 
+  notify({
+    phase: 'starting_server',
+    aiStatus: 'starting',
+    stageLabel: `${familyVariantLabel('deepseek', variant)} belleğe yükleniyor (~10 dk)...`,
+  });
+  const loraFlag =
+    variant === 'uncensored' ? `--lora ${DS4_REMOTE_DIR}/${COLAB_DS4_LORA_FILE}` : '';
+  const launch = await runColabSshCommand(colabBin, mainSession(), ['bash'], {
+    timeoutMs: 1_200_000,
+    input: `# Aynı DeepSeek sürümü zaten yüklüyse 10 dakikalık yeniden yüklemeyi atla.
+if curl -sf http://127.0.0.1:${COLAB_QWEN_PORT}/v1/models 2>/dev/null | grep -q '"${aiModelId('deepseek', variant)}"'; then echo READY; exit 0; fi
+pkill -x llama-server || true
+sleep 2
+nohup ${DS4_ENGINE_DIR}/build/bin/llama-server \\
+  -m ${firstShard} \\
+  ${loraFlag} \\
+  --fit on -fa on -b 4096 -ub 4096 \\
+  -c ${COLAB_DS4_CONTEXT_WINDOW} \\
+  -np 1 \\
+  --host 127.0.0.1 --port ${COLAB_QWEN_PORT} \\
+  --alias ${aiModelId('deepseek', variant)} \\
+  --jinja \\
+  > /content/llama-server.log 2>&1 < /dev/null &
+for i in $(seq 1 360); do
+  if curl -sf http://127.0.0.1:${COLAB_QWEN_PORT}/health | grep -q ok; then echo READY; exit 0; fi
+  if ! pgrep -x llama-server >/dev/null; then tail -n 30 /content/llama-server.log; exit 1; fi
+  sleep 3
+done
+echo SERVER_START_TIMEOUT
+exit 1
+`,
+  });
+  if (launch.code !== 0 || !launch.stdout.includes('READY')) {
+    throw new Error(
+      `DeepSeek sunucusu başlatılamadı: ${(launch.stderr || launch.stdout).slice(-500)}`
+    );
+  }
+  checkCancelled();
+  return deriveGpuShort(gpuName) ?? 'G4';
+}
+
+/** Qwen 4 motorunu ve modelini hazırlayıp sunucuyu başlatır; ekran kartı kısa adını döner. */
+async function launchQwenOnColab(
+  colabBin: string,
+  variant: ColabQwenVariant,
+  variantLabel: string,
+  notify: ProvisionNotify,
+  checkCancelled: () => void
+): Promise<string> {
   notify({
     phase: 'uploading_engine',
     aiStatus: 'starting',
@@ -1759,6 +1882,9 @@ for f in "${modelFiles[0]}" "${modelFiles[1]}" "${modelFiles[2]}"; do
   if [ ! -f "${baseDir}/$f" ]; then NEED_BASE=1; fi
 done
 if [ "$NEED_BASE" = "1" ]; then
+  # DeepSeek dosyaları diski doldurduysa Qwen için yer aç (DeepSeek gerektiğinde yeniden iner).
+  AVAIL=$(df -BG --output=avail /content | tail -1 | tr -dc 0-9)
+  if [ "$AVAIL" -lt 45 ]; then rm -rf ${DS4_REMOTE_DIR}; fi
   pip install -q -U huggingface_hub 2>/dev/null || true
   python3 - << 'PY'
 from huggingface_hub import hf_hub_download
@@ -1909,6 +2035,121 @@ echo "READY"
   }
   checkCancelled();
 
+  return gpuShort;
+}
+
+async function runProvisionSequence(
+  variant: ColabQwenVariant,
+  onProgress?: StatusListener,
+  preferredGpu?: ColabGpuTier,
+  requestedAccount?: string,
+  family: ColabAiFamily = 'qwen'
+): Promise<ColabQwenStatus> {
+  cancelRequested = false;
+  await prepareMainAccount(requestedAccount);
+  const variantLabel = familyVariantLabel(family, variant);
+  const notify = (patch: Partial<ColabQwenStatus>) => {
+    const next = emitStatus({ variant, family, ...patch });
+    onProgress?.(next);
+    return next;
+  };
+  const checkCancelled = () => {
+    if (cancelRequested) {
+      throw new Error('Colab kurulumu kullanıcı tarafından iptal edildi.');
+    }
+  };
+
+  getColabQwenStatus();
+  const healthyAlready = await checkLocalQwenServerHealth(1500);
+  if (
+    healthyAlready &&
+    currentStatus.variant === variant &&
+    currentStatus.family === family &&
+    currentStatus.phase === 'running'
+  ) {
+    const refreshed = await refreshColabQwenStatus();
+    if (!refreshed.vmGuardActive) {
+      void ensureColabVmGuardian({ touchComputeActivity: true, touchAiActivity: true });
+    }
+    return recordColabAiActivity();
+  }
+
+  const colabBin = mainColabBinary();
+  await ensureColabCliAvailable(colabBin);
+
+  // Mevcut qwen4 oturumu açık mı kontrol et; değilse G4 → H100 → A100 sırasıyla dene.
+  const sessionsRes = await execFileAsync(colabBin, ['sessions'], { timeoutMs: 25_000 });
+  const hasSession =
+    sessionsRes.code === 0 && new RegExp(`\\b${mainSession()}\\b`).test(sessionsRes.stdout);
+  let provisionMachine: ColabGpuTier | null = hasSession
+    ? parseColabSessionMachine(sessionsRes.stdout, mainSession())
+    : null;
+
+  if (hasSession && !isAiCapableColabMachine(provisionMachine)) {
+    throw new Error(
+      `${provisionMachine ? colabMachineDisplayName(provisionMachine) : 'Bu'} makinesinde yapay zekâ çalışmaz (yeterli ekran kartı belleği yok). Colab menüsünden G4, H100 veya A100 seçin.`
+    );
+  }
+
+  if (!hasSession) {
+    let opened = false;
+    let lastErr = '';
+    const gpuOrder: ColabGpuTier[] = preferredGpu
+      ? [preferredGpu]
+      : family === 'deepseek'
+        ? ['G4']
+        : ['G4', 'H100', 'A100'];
+    for (const gpu of gpuOrder) {
+      checkCancelled();
+      notify({
+        phase: 'starting_vm',
+        aiStatus: 'starting',
+        autoStopNotice: null,
+        stageLabel:
+          gpu === 'CPU'
+            ? `Colab CPU açılıyor (${variantLabel})...`
+            : gpu === 'G4'
+              ? `G4 ekran kartı açılıyor (${variantLabel})...`
+              : gpu === 'H100'
+                ? `80 GB H100 ekran kartı deneniyor (${variantLabel})...`
+                : `${gpu} ekran kartı deneniyor (${variantLabel})...`,
+        error: null,
+      });
+      const newRes = await execFileAsync(colabBin, buildColabNewArgs(mainSession(), gpu), {
+        timeoutMs: COLAB_NEW_TIMEOUT_MS,
+      });
+      if (newRes.code === 0) {
+        opened = true;
+        provisionMachine = gpu;
+        break;
+      }
+      lastErr = describeColabNewFailure(newRes, gpu, colabAccountLabel(getMainColabAccount()));
+    }
+    if (!opened) {
+      throw new Error(
+        gpuOrder.length > 1
+          ? `Yapay zekâ için uygun ekran kartı açılamadı (${gpuOrder.map((g) => colabMachineDisplayName(g)).join(', ')} denendi). ${lastErr}`
+          : lastErr
+      );
+    }
+  }
+  checkCancelled();
+
+  // Sürüm geçişinde eski yerel SSH tüneli varsa bırak.
+  stopLocalTunnel();
+  await execFileAsync(
+    'pkill',
+    ['-f', `127.0.0.1:${COLAB_QWEN_PORT}:127.0.0.1:${COLAB_QWEN_PORT}`],
+    {
+      timeoutMs: 4_000,
+    }
+  ).catch(() => undefined);
+
+  const gpuShort =
+    family === 'deepseek'
+      ? await launchDeepSeekOnColab(colabBin, variant, notify, checkCancelled)
+      : await launchQwenOnColab(colabBin, variant, variantLabel, notify, checkCancelled);
+
   notify({
     phase: 'opening_tunnel',
     aiStatus: 'starting',
@@ -1974,6 +2215,7 @@ export function ensureColabQwenReady(
         variant?: ColabQwenVariant;
         gpu?: ColabGpuTier;
         account?: string;
+        family?: ColabAiFamily;
         onProgress?: StatusListener;
       }
 ): Promise<ColabQwenStatus> {
@@ -1987,6 +2229,10 @@ export function ensureColabQwenReady(
     typeof optionsOrProgress === 'function' ? undefined : optionsOrProgress?.gpu;
   const requestedAccount: string | undefined =
     typeof optionsOrProgress === 'function' ? undefined : optionsOrProgress?.account;
+  const family: ColabAiFamily =
+    typeof optionsOrProgress === 'function'
+      ? getColabQwenStatus().family
+      : (optionsOrProgress?.family ?? getColabQwenStatus().family);
 
   if (inFlightEnsure) {
     if (!onProgress) return inFlightEnsure;
@@ -2025,10 +2271,20 @@ export function ensureColabQwenReady(
         }
         await new Promise((r) => setTimeout(r, 1500));
       }
-      if ((await checkLocalQwenServerHealth(1500)) && currentStatus.variant === variant) {
+      if (
+        (await checkLocalQwenServerHealth(1500)) &&
+        currentStatus.variant === variant &&
+        currentStatus.family === family
+      ) {
         return await refreshColabQwenStatus();
       }
-      return await runProvisionSequence(variant, onProgress, preferredGpu, requestedAccount);
+      return await runProvisionSequence(
+        variant,
+        onProgress,
+        preferredGpu,
+        requestedAccount,
+        family
+      );
     })().finally(() => {
       inFlightEnsure = null;
     });
@@ -2036,7 +2292,7 @@ export function ensureColabQwenReady(
     return waiter;
   }
 
-  const run = runProvisionSequence(variant, onProgress, preferredGpu, requestedAccount)
+  const run = runProvisionSequence(variant, onProgress, preferredGpu, requestedAccount, family)
     .catch((err) => {
       const message = err instanceof Error ? err.message : String(err);
       emitStatus({
@@ -2058,29 +2314,33 @@ export function ensureColabQwenReady(
 
 export async function startColabAiEngine(options?: {
   variant?: ColabQwenVariant;
+  family?: ColabAiFamily;
   onProgress?: StatusListener;
 }): Promise<ColabQwenStatus> {
   const prev = getColabQwenStatus();
   const targetVariant: ColabQwenVariant = options?.variant ?? prev.variant;
+  const targetFamily: ColabAiFamily = options?.family ?? prev.family;
   const alreadyRunningSameVariant =
     prev.phase === 'running' &&
     prev.aiStatus === 'running' &&
     prev.serverHealthy &&
-    prev.variant === targetVariant;
+    prev.variant === targetVariant &&
+    prev.family === targetFamily;
 
   if (!inFlightEnsure && !alreadyRunningSameVariant) {
     const startingStatus = emitStatus({
       variant: targetVariant,
+      family: targetFamily,
       phase: 'starting_server',
       aiStatus: 'starting',
-      stageLabel: `Qwen 4 (${variantDisplayLabel(targetVariant)}) başlatılıyor...`,
+      stageLabel: `${familyVariantLabel(targetFamily, targetVariant)} başlatılıyor...`,
       autoStopNotice: null,
       error: null,
     });
     options?.onProgress?.(startingStatus);
   }
 
-  const ready = await ensureColabQwenReady(options);
+  const ready = await ensureColabQwenReady({ ...options, family: targetFamily });
   const now = Date.now();
   if (!ready.vmGuardActive) {
     await ensureColabVmGuardian({ touchComputeActivity: true, touchAiActivity: true });

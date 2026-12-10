@@ -29,8 +29,13 @@ import { buildClaudeTrustBehavior } from '../claude/trust';
 import {
   COLAB_QWEN_BASE_URL,
   COLAB_QWEN_DEFAULT_CONTEXT_WINDOW,
+  COLAB_DS4_ORIGINAL_MODEL_ID,
+  COLAB_DS4_UNCENSORED_MODEL_ID,
   COLAB_QWEN_ORIGINAL_MODEL_ID,
   COLAB_QWEN_UNCENSORED_MODEL_ID,
+  aiModelId,
+  familyFromModelId,
+  type ColabAiFamily,
   ensureColabQwenReady,
   fetchLiveColabSlotUsage,
   getColabQwenStatus,
@@ -57,15 +62,35 @@ const models = {
       'Orijinal Qwen 4 üzerine zekâ korumalı cerrahi Heretic v2 yaması (KL 0,055); yüksek zekâ + sansürsüz + 256 bin bağlam.',
     modelFeatures: { contextWindowSize: 262144, intelligence: 4, speed: 5 },
   },
+  [COLAB_DS4_ORIGINAL_MODEL_ID]: {
+    name: 'DeepSeek V4 Flash Orijinal (Kodlama)',
+    description:
+      "284B MoE (13B aktif) resmi DeepSeek V4 Flash; kodlamada Qwen 4'ten güçlü, 128 bin bağlam. Yalnız Colab G4; ilk açılış ~10 dk.",
+    modelFeatures: { contextWindowSize: 131072, intelligence: 5, speed: 3 },
+  },
+  [COLAB_DS4_UNCENSORED_MODEL_ID]: {
+    name: 'DeepSeek V4 Flash Sansürsüz (Heretic v2)',
+    description:
+      'DeepSeek V4 Flash üzerine Heretic v2 sansürsüz yaması; güçlü kodlama + sansürsüz, 128 bin bağlam. Yalnız Colab G4.',
+    modelFeatures: { contextWindowSize: 131072, intelligence: 5, speed: 3 },
+  },
 };
 
 function visibleModel(id: string): string {
-  return id === 'haiku' || id === COLAB_QWEN_UNCENSORED_MODEL_ID
-    ? COLAB_QWEN_UNCENSORED_MODEL_ID
-    : COLAB_QWEN_ORIGINAL_MODEL_ID;
+  if (id in models) return id;
+  // Claude Code yalnız takma adları bilir: sonnet = Qwen Orijinal, haiku = sansürsüz,
+  // opus = DeepSeek. Sunucu istenen adı değil yüklü modeli kullandığı için hangi ailenin
+  // çalıştığına durumdan bakılır.
+  const status = getColabQwenStatus();
+  if (id === 'opus' || status.family === 'deepseek') {
+    return aiModelId('deepseek', id === 'haiku' ? 'uncensored' : status.variant);
+  }
+  return id === 'haiku' ? COLAB_QWEN_UNCENSORED_MODEL_ID : COLAB_QWEN_ORIGINAL_MODEL_ID;
 }
 
 function claudeModelAlias(id: string): string {
+  if (familyFromModelId(id) === 'deepseek')
+    return id === COLAB_DS4_UNCENSORED_MODEL_ID ? 'haiku' : 'opus';
   return id === COLAB_QWEN_UNCENSORED_MODEL_ID ? 'haiku' : 'sonnet';
 }
 
@@ -104,7 +129,7 @@ export function buildQwenColabEnv(env: Record<string, string> | undefined): Reco
     ANTHROPIC_AUTH_TOKEN: 'colab-local-qwen4',
     ANTHROPIC_API_KEY: '',
     CLAUDE_CODE_OAUTH_TOKEN: '',
-    ANTHROPIC_DEFAULT_OPUS_MODEL: COLAB_QWEN_ORIGINAL_MODEL_ID,
+    ANTHROPIC_DEFAULT_OPUS_MODEL: COLAB_DS4_ORIGINAL_MODEL_ID,
     ANTHROPIC_DEFAULT_SONNET_MODEL: COLAB_QWEN_ORIGINAL_MODEL_ID,
     ANTHROPIC_DEFAULT_HAIKU_MODEL: COLAB_QWEN_UNCENSORED_MODEL_ID,
     ANTHROPIC_MODEL: COLAB_QWEN_ORIGINAL_MODEL_ID,
@@ -229,6 +254,7 @@ export const provider = registerPluginBehavior(plugin, {
     connect(io, toClient) {
       let activeClient: Client | null = null;
       const sessionVariants = new Map<string, ColabQwenVariant>();
+      const sessionFamilies = new Map<string, ColabAiFamily>();
       let liveContextWindowSize = COLAB_QWEN_DEFAULT_CONTEXT_WINDOW;
       const lastEmittedUsage = new Map<string, { used: number; size: number }>();
 
@@ -359,9 +385,11 @@ export const provider = registerPluginBehavior(plugin, {
           }
 
           const preferredVariant = sessionVariants.get(p.sessionId) ?? getColabQwenStatus().variant;
+          const preferredFamily = sessionFamilies.get(p.sessionId) ?? getColabQwenStatus().family;
           let lastLabel = '';
           await ensureColabQwenReady({
             variant: preferredVariant,
+            family: preferredFamily,
             onProgress: (status) => {
               if (status.phase === 'running' || status.stageLabel === lastLabel) return;
               lastLabel = status.stageLabel;
@@ -405,6 +433,7 @@ export const provider = registerPluginBehavior(plugin, {
         wrapped.setSessionConfigOption = async (p) => {
           if (typeof p.value === 'string' && p.configId === 'model') {
             sessionVariants.set(p.sessionId, variantFromModelId(p.value));
+            sessionFamilies.set(p.sessionId, familyFromModelId(p.value));
           }
           return map(
             await agent.setSessionConfigOption!(
@@ -419,6 +448,7 @@ export const provider = registerPluginBehavior(plugin, {
       if (agent.closeSession) {
         wrapped.closeSession = async (p) => {
           sessionVariants.delete(p.sessionId);
+          sessionFamilies.delete(p.sessionId);
           lastEmittedUsage.delete(p.sessionId);
           return await agent.closeSession!(p);
         };

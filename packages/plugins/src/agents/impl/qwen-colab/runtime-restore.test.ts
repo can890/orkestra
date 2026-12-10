@@ -63,3 +63,16 @@ describe('Colab state after an app restart', () => {
     });
   });
 });
+
+describe('Colab AI model families', () => {
+  it('maps DeepSeek and Qwen model ids to family and variant', async () => {
+    const runtime = await import('./runtime');
+    expect(runtime.familyFromModelId('deepseek-v4-flash')).toBe('deepseek');
+    expect(runtime.familyFromModelId('deepseek-v4-flash-uncensored')).toBe('deepseek');
+    expect(runtime.familyFromModelId('qwen4-original')).toBe('qwen');
+    expect(runtime.variantFromModelId('deepseek-v4-flash-uncensored')).toBe('uncensored');
+    expect(runtime.aiModelId('deepseek', 'original')).toBe('deepseek-v4-flash');
+    expect(runtime.aiModelId('qwen', 'uncensored')).toBe('qwen4-uncensored');
+    expect(runtime.familyVariantLabel('deepseek', 'uncensored')).toBe('DeepSeek V4 · Sansürsüz');
+  });
+});
