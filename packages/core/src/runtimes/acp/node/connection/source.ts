@@ -37,6 +37,8 @@ export interface AcpConnectionEntry extends AcpConnectionContext {
   supportsImages?: boolean;
   supportsSteering?: boolean;
   mcpCapabilities: Required<Pick<McpCapabilities, 'http' | 'sse'>>;
+  /** Local OS pid of the agent process; absent when the process runs elsewhere. */
+  pid?: number;
 }
 
 export type PooledAcpProcess = AcpConnectionEntry;
@@ -175,6 +177,7 @@ async function provisionAcpConnection(
     supportsImages: connection.data.supportsImages,
     supportsSteering: connection.data.supportsSteering,
     mcpCapabilities: connection.data.mcpCapabilities,
+    ...(connection.data.pid !== undefined ? { pid: connection.data.pid } : {}),
   };
 }
 

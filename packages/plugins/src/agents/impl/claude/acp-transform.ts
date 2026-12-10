@@ -155,9 +155,35 @@ export function enrichClaudeUpdate(update: NormalizedEvent, raw: SessionUpdate):
     };
   }
 
-  if (!parentPatch.parentToolCallId && outputPatch.outputText === undefined)
+  const keepAwake = keepAwakeOf(toolName, raw);
+  const keepAwakePatch = keepAwake ? { keepAwake } : {};
+  if (!parentPatch.parentToolCallId && outputPatch.outputText === undefined && !keepAwake)
     return normalizedUpdate;
-  return { ...normalizedUpdate, ...parentPatch, ...outputPatch };
+  return { ...normalizedUpdate, ...parentPatch, ...outputPatch, ...keepAwakePatch };
+}
+
+/** Planlanan uyanmadan sonra ajanın yanıtı başlatması için bırakılan pay. */
+const KEEP_AWAKE_GRACE_MS = 2 * 60_000;
+
+/**
+ * Claude'un süreç bırakmadan kendini ileride uyandıran araçları (`/loop` → `ScheduleWakeup`,
+ * oturum içi `CronCreate`). Oturum erken uyutulursa bu planlar Claude süreciyle birlikte kaybolur.
+ */
+export function keepAwakeOf(
+  toolName: string,
+  raw: SessionUpdate
+): { ms: number | null } | undefined {
+  const input = (raw as { rawInput?: unknown }).rawInput;
+  if (!input || typeof input !== 'object') return undefined;
+  if (toolName === 'ScheduleWakeup') {
+    const record = input as { stop?: unknown; delaySeconds?: unknown };
+    if (record.stop === true) return { ms: 0 };
+    if (typeof record.delaySeconds !== 'number' || !Number.isFinite(record.delaySeconds))
+      return undefined;
+    return { ms: Math.max(0, record.delaySeconds) * 1000 + KEEP_AWAKE_GRACE_MS };
+  }
+  if (toolName === 'CronCreate') return { ms: null };
+  return undefined;
 }
 
 type ClaudeMeta = {

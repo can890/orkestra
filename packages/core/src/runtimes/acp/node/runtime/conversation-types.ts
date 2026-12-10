@@ -27,6 +27,8 @@ export interface SessionRecord {
   resolvedConfiguration: ConfigOverrides;
   processKey: string;
   processGeneration: number;
+  /** Local OS pid of the agent process hosting this session; absent for remote hosts. */
+  agentPid?: number;
   connectionLeaseState: ConnectionLeaseState;
   cell: SessionCell;
   mcpServers: SessionMcpServer[];

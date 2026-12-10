@@ -4,7 +4,7 @@ import type { ProvidedWireComponentRequirements } from '@orkestra/wire/worker';
 import type { WireComponentWorkerCreateOptions } from '@orkestra/wire/worker';
 import type { z } from 'zod';
 import type { CLIAgentPluginProvider } from '#services/agent-plugins/api/plugins';
-import { SESSION_IDLE_MS } from '#services/session-lifecycle/api';
+import { QUIET_SESSION_IDLE_MS, SESSION_IDLE_MS } from '#services/session-lifecycle/api';
 import { type acpComponentConfigSchema, createAcpComponent } from './component';
 
 /**
@@ -30,7 +30,8 @@ export type AcpWorkerSpecInput = {
 
 /**
  * Spawn spec for the ACP session runtime worker. Sessions idle out after
- * SESSION_IDLE_MS without output; idle agent connections are reclaimed after
+ * SESSION_IDLE_MS without output, or QUIET_SESSION_IDLE_MS when the runtime verified nothing
+ * would die with the agent process; idle agent connections are reclaimed after
  * ACP_CONNECTION_IDLE_TTL_MS. The plugin registry is injected by the embedding
  * app so core stays plugin-free.
  */
@@ -50,7 +51,11 @@ export function acpWorkerSpec(
       config: {
         intentsFilePath: input.intentsFilePath,
         lifecycle: {
-          session: { kind: 'idle-after', outputMs: SESSION_IDLE_MS },
+          session: {
+            kind: 'idle-after',
+            outputMs: SESSION_IDLE_MS,
+            quietMs: QUIET_SESSION_IDLE_MS,
+          },
           connectionIdleTtlMs: ACP_CONNECTION_IDLE_TTL_MS,
         },
       },

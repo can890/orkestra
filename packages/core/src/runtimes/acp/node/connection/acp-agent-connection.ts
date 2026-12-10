@@ -39,6 +39,8 @@ export interface AcpAgentConnection {
   /** `_meta.steering.supported === true` in the initialize response; never inferred from provider. */
   supportsSteering?: boolean;
   mcpCapabilities: Required<Pick<McpCapabilities, 'http' | 'sse'>>;
+  /** Local OS pid of the agent process; absent when the process runs elsewhere. */
+  pid?: number;
 }
 
 /**
@@ -156,6 +158,7 @@ export async function createAcpAgentConnection(
       mcpCapabilities,
       supportsImages: initialized.agentCapabilities?.promptCapabilities?.image === true,
       supportsSteering: readSteeringSupport(initialized),
+      ...(typeof handle.pid === 'number' ? { pid: handle.pid } : {}),
     });
   } catch (e) {
     logger.error('createAcpAgentConnection: initialize failed', {

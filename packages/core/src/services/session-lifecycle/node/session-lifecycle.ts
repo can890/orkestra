@@ -54,14 +54,16 @@ function compileIdlePolicy(config: IdlePolicyConfig): IdlePolicy {
     case 'idle-after':
       return (judgment, activity, now, startedAt) => {
         if (judgment.busy) return { action: 'keep' };
-        const inputMs = config.inputMs ?? config.outputMs;
+        const quietMs = judgment.quiet === true ? config.quietMs : undefined;
+        const outputMs = quietMs ?? config.outputMs;
+        const inputMs = quietMs ?? config.inputMs ?? config.outputMs;
         // A session that has seen no input/output yet is idle since it started, not "forever":
         // otherwise a freshly opened conversation is reaped by the very next sweep (≤ one sweep
         // interval after it started) and reopened as soon as it is viewed again.
         const lastInputAt = activity.lastInputAt ?? startedAt;
         const lastOutputAt = activity.lastOutputAt ?? startedAt;
         const inputIdle = lastInputAt === null || now - lastInputAt > inputMs;
-        const outputIdle = lastOutputAt === null || now - lastOutputAt > config.outputMs;
+        const outputIdle = lastOutputAt === null || now - lastOutputAt > outputMs;
         return inputIdle && outputIdle
           ? { action: 'deactivate', reason: 'idle' }
           : { action: 'keep' };

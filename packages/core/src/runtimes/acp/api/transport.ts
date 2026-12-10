@@ -38,6 +38,11 @@ export interface AcpProcessHandle {
   readonly stderr?: Readable;
   /** Exit code if the process has already exited, null otherwise. */
   readonly exitCode: number | null;
+  /**
+   * OS pid of a process on this machine; absent for remote/PTY channels. Lets the runtime
+   * inspect the agent's process tree (e.g. background shells) before idling it out.
+   */
+  readonly pid?: number;
   /** Register a callback to be called when the process exits. */
   onExit(cb: (code: number | null) => void): void;
   /** Register a callback to be called if the process emits an error. */

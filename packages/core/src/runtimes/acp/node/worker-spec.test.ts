@@ -1,7 +1,7 @@
 import { createPluginRegistry } from '@orkestra/shared/plugins';
 import { describe, expect, it } from 'vitest';
 import type { CLIAgentPluginProvider } from '#services/agent-plugins/api/plugins';
-import { SESSION_IDLE_MS } from '#services/session-lifecycle/api';
+import { QUIET_SESSION_IDLE_MS, SESSION_IDLE_MS } from '#services/session-lifecycle/api';
 import { ACP_CONNECTION_IDLE_TTL_MS, acpWorkerSpec, type AcpWorkerSpecInput } from './worker-spec';
 
 describe('acpWorkerSpec', () => {
@@ -23,11 +23,16 @@ describe('acpWorkerSpec', () => {
     expect(component.configSchema.parse(options.config)).toEqual({
       intentsFilePath: '/data/acp-intents.json',
       lifecycle: {
-        session: { kind: 'idle-after', outputMs: SESSION_IDLE_MS },
+        session: {
+          kind: 'idle-after',
+          outputMs: SESSION_IDLE_MS,
+          quietMs: QUIET_SESSION_IDLE_MS,
+        },
         connectionIdleTtlMs: ACP_CONNECTION_IDLE_TTL_MS,
       },
     });
     expect(SESSION_IDLE_MS).toBe(60 * 60_000);
+    expect(QUIET_SESSION_IDLE_MS).toBe(15 * 60_000);
     expect(ACP_CONNECTION_IDLE_TTL_MS).toBe(120_000);
   });
 });

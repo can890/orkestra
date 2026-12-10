@@ -49,6 +49,10 @@ class ChildProcessHandle implements AcpProcessHandle {
     return this.child.exitCode;
   }
 
+  get pid() {
+    return this.child.pid;
+  }
+
   onExit(cb: (code: number | null) => void): void {
     this.child.on('exit', (code) => cb(code));
   }

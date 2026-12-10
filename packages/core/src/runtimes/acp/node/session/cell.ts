@@ -143,6 +143,11 @@ export class SessionCell {
   private turnActivity: { turnStartedAt: number; lastActivityAt: number } | null = null;
   /** Tool rows the provider marked as running background tasks (see `activity.backgroundTasks`). */
   private readonly runningBackgroundTools = new Set<string>();
+  /**
+   * Ajanın süreç bırakmadan kendini uyandıracağı en geç an (epoch ms; `Infinity` oturum bitene
+   * dek). Bkz. `NormalizedKeepAwake` ve `hasPendingSelfWork`.
+   */
+  private keepAwakeUntil = 0;
   private promptDispatchedValue = false;
   private activityPublishedAt = 0;
   private readonly effectDriver: MachineEffectDriver<Effect>;
@@ -370,6 +375,7 @@ export class SessionCell {
     }
     this.trackBackgroundTask(event);
     this.trackBackgroundToolRow(event);
+    this.trackKeepAwake(event);
     if (idleTranscriptEvent) this.scheduleQuiesce();
     this.emitTranscriptChanged();
     this.recordProviderActivity();
@@ -1213,6 +1219,31 @@ export class SessionCell {
       this.runningBackgroundTools.add(event.toolCallId);
     }
     if (this.runningBackgroundTools.size !== before) this.deps.callbacks?.onSessionStateChanged?.();
+  }
+
+  /**
+   * Boşta uyutma kararı için: tur bittiği hâlde ajan süreci içinde süren ya da planlanmış iş var
+   * mı? Kuyrukta kalan alt ajanlar (Codex'in kopuk ajanları dahil) ve `ScheduleWakeup` /
+   * `CronCreate` planları süreç ölürse sessizce kaybolur; böyle oturumlar kısa pencereyle
+   * uyutulmaz.
+   */
+  hasPendingSelfWork(now: number = this.now()): boolean {
+    if (this.keepAwakeUntil > now) return true;
+    return this.transcript.agents.some((agent) => agent.status === 'running');
+  }
+
+  private trackKeepAwake(event: NormalizedEvent): void {
+    if (event.kind !== 'tool_call' && event.kind !== 'tool_update') return;
+    const keepAwake = event.keepAwake;
+    if (!keepAwake) return;
+    // Geçmiş yeniden oynatılırken gelen planlar ölmüş bir sürece aitti; yeniden kurulmazlar.
+    if (this.machine.sessionState().lifecycle === 'replaying') return;
+    if (keepAwake.ms === 0) {
+      this.keepAwakeUntil = 0;
+      return;
+    }
+    const until = keepAwake.ms === null ? Number.POSITIVE_INFINITY : this.now() + keepAwake.ms;
+    this.keepAwakeUntil = Math.max(this.keepAwakeUntil, until);
   }
 
   private trackCodexSubagent(event: Extract<NormalizedEvent, { kind: 'subagent' }>): void {
