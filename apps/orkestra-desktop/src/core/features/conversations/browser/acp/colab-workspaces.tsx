@@ -293,6 +293,8 @@ export function ColabWorkspaceList({
       : failed
         ? (slot.error ?? 'Açılamadı')
         : [
+            // Hesap adı başlıktan buraya indi; başlıkta kartın tam adı görünsün.
+            multiAccount ? accountLabel(slot.account) : null,
             isDefault ? 'Komutlar buraya gider' : 'Yedek alan',
             running > 0 ? `${running} iş çalışıyor` : null,
           ]
@@ -317,13 +319,15 @@ export function ColabWorkspaceList({
               aria-hidden="true"
             />
             <span className="flex min-w-0 flex-col">
-              <span className="flex items-center gap-1 text-[11.5px] font-medium text-foreground">
-                <span className="truncate">
-                  Çalışma alanı {index + 1} · {slotTitle(slot)}
-                </span>
+              {/* Uzun adlar üç noktayla kesilmez, gerekirse alt satıra geçer. */}
+              <span
+                className="text-[11.5px] leading-snug font-medium break-words text-foreground"
+                title={`Çalışma alanı ${index + 1} · ${slotTitle(slot)}`}
+              >
+                Çalışma alanı {index + 1} · {machineName(slot.machine)}
               </span>
               <span
-                className={`truncate text-[10.5px] ${failed ? 'text-rose-500 emdark:text-rose-300' : 'text-foreground-muted'}`}
+                className={`line-clamp-2 text-[10.5px] leading-snug break-words ${failed ? 'text-rose-500 emdark:text-rose-300' : 'text-foreground-muted'}`}
                 title={detail}
               >
                 {detail}
