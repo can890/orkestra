@@ -7,6 +7,7 @@ import type { AgentPluginHost, ResolvedAcpProvider } from '#services/agent-plugi
 import type { ConversationLifecycleReporter } from '#services/conversation-reports/node';
 import type { SessionIntentStore } from '#services/session-intents/api';
 import type { IdlePolicyConfig } from '#services/session-lifecycle/api';
+import type { QuietAgentProbe } from './quiet-agent-probe';
 
 export type AcpStartInput = AcpStartInputWire;
 
@@ -32,6 +33,11 @@ export interface AcpRuntimeDeps {
     sweepIntervalMs?: number;
     connectionIdleTtlMs?: number;
     activationDrainTimeoutMs?: number;
+    /**
+     * Finds which local agent processes are quiet (see `QuietAgentProbe`); only sessions it
+     * confirms can use `idle-after.quietMs`. Defaults to a local `ps` probe.
+     */
+    quietAgentProbe?: QuietAgentProbe;
   };
   logger: Logger;
 }

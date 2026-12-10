@@ -437,6 +437,7 @@ export class SessionMaterializer {
       resolvedConfiguration: {},
       processKey: connection.key,
       processGeneration: connection.generation,
+      ...(connection.pid !== undefined ? { agentPid: connection.pid } : {}),
       connectionLeaseState,
       cell,
       mcpServers: [],

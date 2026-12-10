@@ -534,3 +534,37 @@ describe('parseTaskNotification', () => {
     });
   });
 });
+
+// ── keepAwake ─────────────────────────────────────────────────────────────────
+
+describe('enrichClaudeUpdate keepAwake', () => {
+  function rawTool(toolName: string, rawInput: Record<string, unknown>): SessionUpdate {
+    return { ...makeRaw({ claudeCode: { toolName } }), rawInput } as SessionUpdate;
+  }
+
+  it('keeps the session awake until a scheduled wakeup fires (plus grace)', () => {
+    const result = enrichClaudeUpdate(
+      makeToolCall(),
+      rawTool('ScheduleWakeup', { delaySeconds: 1200, prompt: 'x', reason: 'y' })
+    );
+    expect(result).toMatchObject({ keepAwake: { ms: 1200_000 + 120_000 } });
+  });
+
+  it('clears the hold when the loop stops', () => {
+    const result = enrichClaudeUpdate(makeToolUpdate(), rawTool('ScheduleWakeup', { stop: true }));
+    expect(result).toMatchObject({ keepAwake: { ms: 0 } });
+  });
+
+  it('keeps a session with an in-session cron awake indefinitely', () => {
+    const result = enrichClaudeUpdate(
+      makeToolCall(),
+      rawTool('CronCreate', { cron: '*/5 * * * *' })
+    );
+    expect(result).toMatchObject({ keepAwake: { ms: null } });
+  });
+
+  it('adds nothing for ordinary tools', () => {
+    const event = makeToolCall();
+    expect(enrichClaudeUpdate(event, rawTool('Bash', { command: 'ls' }))).toBe(event);
+  });
+});

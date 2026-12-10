@@ -71,6 +71,7 @@ import type {
   ConfigOverrides,
   SessionRecord,
 } from './conversation-types';
+import { createLocalQuietAgentProbe, type QuietAgentProbe } from './quiet-agent-probe';
 import { legacyRetainedIntentSchema, persistedIntentV1Schema } from './session-intent-schemas';
 import { SessionMaterializer } from './session-materializer';
 import { routeOwnerId, SessionRouter } from './session-router';
@@ -78,6 +79,8 @@ import { SessionsListProjector, type SuspendedIntentListEntry } from './sessions
 import type { AcpRuntimeDeps, AcpStartInput, SendPromptInput } from './types';
 
 const DEFAULT_ACTIVATION_DRAIN_TIMEOUT_MS = 5_000;
+/** A process scan older than this (a missed or slow sweep) no longer proves a session quiet. */
+const QUIET_SCAN_MAX_AGE_MS = 90_000;
 
 export type AcpWakeFailure = {
   kind: 'wake-failed';
@@ -129,6 +132,9 @@ export class SessionManager {
   >();
   private readonly settledPromptReceipts = new Set<string>();
   private readonly suspendedIntents = new Map<string, SuspendedIntentEntry>();
+  private readonly quietAgentProbe: QuietAgentProbe;
+  /** Last sweep's quiet agent pids; trusted only while fresh (see `QUIET_SCAN_MAX_AGE_MS`). */
+  private quietScan: { at: number; pids: ReadonlySet<number> } | null = null;
   private readonly clock: Clock;
   private readonly lifecycle: ConversationSessionLifecycle;
   private readonly listProjector: SessionsListProjector;
@@ -141,6 +147,7 @@ export class SessionManager {
     private readonly ports: { fs: FsPort; terminals: TerminalPort }
   ) {
     this.clock = deps.clock ?? systemClock;
+    this.quietAgentProbe = deps.lifecycle?.quietAgentProbe ?? createLocalQuietAgentProbe();
     this.router = new SessionRouter(
       {
         onSessionUpdate: (conversationId, connection, params, event) =>
@@ -186,6 +193,7 @@ export class SessionManager {
       clock: this.clock,
       idlePolicy: deps.lifecycle?.session,
       sweepIntervalMs: deps.lifecycle?.sweepIntervalMs,
+      beforeSweep: () => this.scanQuietAgents(),
       entries: () => this.runningConversationIds(),
       snapshot: (conversationId) => this.lifecycleSnapshot(conversationId),
       syncListEntry: (conversationId, activity) =>
@@ -846,14 +854,44 @@ export class SessionManager {
     const record = this.readyRecord(conversationId);
     if (!record) return null;
     const state = record.cell.sessionState;
-    return {
-      running: true,
-      busy:
-        state.isGenerating ||
-        state.pendingPermissions.length > 0 ||
-        state.queuedPrompts.length > 0 ||
-        state.backgroundAgentCount > 0,
-    };
+    const busy =
+      state.isGenerating ||
+      state.pendingPermissions.length > 0 ||
+      state.queuedPrompts.length > 0 ||
+      state.backgroundAgentCount > 0;
+    return { running: true, busy, quiet: !busy && this.isQuiet(record) };
+  }
+
+  /**
+   * A session may take the short idle window only when nothing would die with its agent process:
+   * the last sweep saw no shell under it and the agent has no pending self-work.
+   */
+  private isQuiet(record: SessionRecord): boolean {
+    const scan = this.quietScan;
+    if (record.agentPid === undefined || !scan) return false;
+    const now = this.clock.now();
+    if (now - scan.at > QUIET_SCAN_MAX_AGE_MS) return false;
+    return scan.pids.has(record.agentPid) && !record.cell.hasPendingSelfWork(now);
+  }
+
+  private async scanQuietAgents(): Promise<void> {
+    const pids: number[] = [];
+    for (const conversationId of this.runningConversationIds()) {
+      const pid = this.readyRecord(conversationId)?.agentPid;
+      if (pid !== undefined) pids.push(pid);
+    }
+    if (pids.length === 0) {
+      this.quietScan = null;
+      return;
+    }
+    const at = this.clock.now();
+    try {
+      const quiet = await this.quietAgentProbe(pids);
+      this.quietScan = quiet ? { at, pids: quiet } : null;
+    } catch (error) {
+      this.quietScan = null;
+      this.deps.logger.debug('SessionManager: quiet agent probe failed', { error: String(error) });
+    }
   }
 
   private createHandle(

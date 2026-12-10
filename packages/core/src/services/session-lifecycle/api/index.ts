@@ -19,6 +19,12 @@ export const idlePolicyConfigSchema = z.discriminatedUnion('kind', [
     kind: z.literal('idle-after'),
     outputMs: z.number().int().positive(),
     inputMs: z.number().int().positive().optional(),
+    /**
+     * Shorter window for sessions the runtime verified as quiet (`judgment.quiet`): no
+     * background shell, sub-agent or scheduled self-wake that dying with the process would lose.
+     * Unverified sessions keep `outputMs`/`inputMs`.
+     */
+    quietMs: z.number().int().positive().optional(),
   }),
   z.object({ kind: z.literal('until-complete') }),
   z.object({ kind: z.literal('always') }),
@@ -31,6 +37,13 @@ export type IdlePolicyConfig = z.infer<typeof idlePolicyConfigSchema>;
  * TUI sessions opt out: silence does not mean their process can be discarded.
  */
 export const SESSION_IDLE_MS = 60 * 60_000;
+
+/**
+ * Idle window for ACP sessions verified as quiet. A suspended session resumes transparently on
+ * the next prompt, while a live one keeps its agent CLI and every per-session MCP server
+ * resident (~1 GB each), so quiet sessions are released much sooner than SESSION_IDLE_MS.
+ */
+export const QUIET_SESSION_IDLE_MS = 15 * 60_000;
 
 /**
  * The activity tracker keeps at most one output timestamp per throttle window.
@@ -58,6 +71,11 @@ export type DeactivationCause = string;
 export interface SessionSnapshotJudgment {
   running: boolean;
   busy: boolean;
+  /**
+   * The runtime verified nothing outlives the turn inside the agent process (background shells,
+   * sub-agents, scheduled self-wakes); `idle-after.quietMs` applies. Absent/false = unknown.
+   */
+  quiet?: boolean;
 }
 
 export interface ReconcileOptions<TResume, TCtx> {

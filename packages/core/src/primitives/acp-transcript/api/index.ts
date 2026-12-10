@@ -3,6 +3,7 @@ export type {
   EnrichHook,
   NormalizedDiff,
   NormalizedEvent,
+  NormalizedKeepAwake,
   NormalizedSubagentActivity,
   NormalizedSubagentStatusPatch,
   NormalizedToolLocation,

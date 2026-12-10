@@ -67,6 +67,14 @@ export type NormalizedSubagentActivity = {
   timestamp?: number;
 };
 
+/**
+ * Araç, ajanın kendi içinde süreç bırakmadan ileride kendiliğinden uyanmasını planladı (ör. Claude
+ * `ScheduleWakeup`, `CronCreate`). Boştaki oturumu erken uyutmak bu planı sessizce siler; bu yüzden
+ * oturum o süre boyunca kısa uyutma penceresine giremez. `ms: null` oturum bitene dek, `ms: 0`
+ * önceki planı kaldırır.
+ */
+export type NormalizedKeepAwake = { ms: number | null };
+
 export type NormalizedEvent =
   | { kind: 'mcp_startup_failure'; server: string; error: string }
   | {
@@ -105,6 +113,8 @@ export type NormalizedEvent =
       mcpCall?: TranscriptMcpCallPatch;
       /** Sağlayıcı bu aracı arka plan görevi olarak bildirdi (`_meta.orkestra.backgroundTask`). */
       backgroundTask?: true;
+      /** Bkz. `NormalizedKeepAwake`. */
+      keepAwake?: NormalizedKeepAwake;
       /** Alt ajan satırı turundan uzun yaşar ve durumu sonra da bildirilir (`_meta.orkestra.detached`). */
       detached?: true;
       /** Sağlayıcı satırın akıbetini bilmiyor (`_meta.orkestra.statusUnknown`). */
@@ -215,6 +225,8 @@ export type NormalizedEvent =
       mcpCall?: TranscriptMcpCallPatch;
       /** Sağlayıcı bu aracı arka plan görevi olarak bildirdi (`_meta.orkestra.backgroundTask`). */
       backgroundTask?: true;
+      /** Bkz. `NormalizedKeepAwake`. */
+      keepAwake?: NormalizedKeepAwake;
       /** Alt ajan satırı turundan uzun yaşar ve durumu sonra da bildirilir (`_meta.orkestra.detached`). */
       detached?: true;
       /** Sağlayıcı satırın akıbetini bilmiyor (`_meta.orkestra.statusUnknown`). */

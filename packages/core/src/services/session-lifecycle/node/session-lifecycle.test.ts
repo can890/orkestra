@@ -155,6 +155,58 @@ describe('createSessionLifecycle', () => {
       expect(harness.deactivations).toEqual([{ key: 's1', cause: 'idle' }]);
     });
 
+    it('uses the quiet window only for sessions the runtime verified as quiet', async () => {
+      const clock = createManualClock(0);
+      const harness = makeHarness();
+      const lifecycle = createSessionLifecycle({
+        ...baseOptions(harness),
+        clock,
+        idlePolicy: { kind: 'idle-after', outputMs: 10_000, quietMs: 1_000 },
+        sweepIntervalMs: 500,
+      });
+      harness.keys.add('quiet');
+      harness.keys.add('unknown');
+      harness.judgments.set('quiet', { running: true, busy: false, quiet: true });
+      harness.judgments.set('unknown', { running: true, busy: false });
+      lifecycle.recordOutput('quiet');
+      lifecycle.recordOutput('unknown');
+
+      // The harness keeps deactivated keys listed, so a key may be deactivated on every sweep.
+      const deactivatedKeys = () => new Set(harness.deactivations.map(({ key }) => key));
+      // One sweep per step: the next sweep is scheduled only after the previous one settles.
+      const advanceSweeps = async (count: number) => {
+        for (let i = 0; i < count; i += 1) await clock.advanceBy(500);
+      };
+
+      await advanceSweeps(3); // t = 1.5 s
+      expect(deactivatedKeys()).toEqual(new Set(['quiet']));
+
+      await advanceSweeps(16); // t = 9.5 s
+      expect(deactivatedKeys()).toEqual(new Set(['quiet']));
+
+      await advanceSweeps(3); // t = 11 s
+      expect(deactivatedKeys()).toEqual(new Set(['quiet', 'unknown']));
+      lifecycle.dispose();
+    });
+
+    it('never applies the quiet window to a busy session', async () => {
+      const clock = createManualClock(0);
+      const harness = makeHarness();
+      const lifecycle = createSessionLifecycle({
+        ...baseOptions(harness),
+        clock,
+        idlePolicy: { kind: 'idle-after', outputMs: 10_000, quietMs: 1_000 },
+        sweepIntervalMs: 500,
+      });
+      harness.keys.add('s1');
+      harness.judgments.set('s1', { running: true, busy: true, quiet: true });
+      lifecycle.recordOutput('s1');
+
+      await clock.advanceBy(20_000);
+      expect(harness.deactivations).toEqual([]);
+      lifecycle.dispose();
+    });
+
     it('skips entries whose snapshot is null (not sweepable)', async () => {
       const clock = createManualClock(0);
       const harness = makeHarness();
