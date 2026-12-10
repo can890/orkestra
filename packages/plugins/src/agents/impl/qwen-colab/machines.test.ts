@@ -5,6 +5,8 @@ import {
   COLAB_MACHINE_IDS,
   isAiCapableColabMachine,
   parseColabSessionMachine,
+  createColabSessionWhenAvailable,
+  isColabCapacityFailure,
 } from './machines';
 
 describe('Colab machine catalogue', () => {
@@ -87,5 +89,108 @@ describe('Colab machine catalogue', () => {
       'T4'
     );
     expect(other).toBe('T4 açılamadı: Unknown accelerator ZZ');
+  });
+});
+
+describe('createColabSessionWhenAvailable', () => {
+  const busy = { code: 1, stdout: '', stderr: '[colab] Backend returned HTTP 503 while allocating G4.' };
+  const ok = { code: 0, stdout: '[colab] Session READY.', stderr: '' };
+
+  it('keeps asking until Google has a card, reporting each attempt', async () => {
+    const answers = [busy, busy, ok];
+    const labels: string[] = [];
+    let clock = 0;
+    const res = await createColabSessionWhenAvailable({
+      bin: 'colab',
+      session: 'sovra-is',
+      machines: ['G4'],
+      run: async () => {
+        clock += 200_000;
+        return answers.shift()!;
+      },
+      sleep: async (ms) => {
+        clock += ms;
+      },
+      now: () => clock,
+      onAttempt: ({ label }) => labels.push(label),
+    });
+    expect(res).toEqual({ ok: true, machine: 'G4', attempts: 3 });
+    expect(labels[0]).toBe('G4 isteniyor...');
+    expect(labels[2]).toMatch(/G4 için sırada · 3\. deneme · \d+ dk/);
+  });
+
+  it('tries every machine in order each round', async () => {
+    const seen: string[] = [];
+    const res = await createColabSessionWhenAvailable({
+      bin: 'colab',
+      session: 'qwen4',
+      machines: ['G4', 'H100'],
+      run: async (_bin, args) => {
+        seen.push(args[args.indexOf('--gpu') + 1] ?? '');
+        return seen.length === 3 ? ok : busy;
+      },
+      sleep: async () => undefined,
+    });
+    expect(seen).toEqual(['G4', 'H100', 'G4']);
+    expect(res.ok && res.machine).toBe('G4');
+  });
+
+  it('stops right away on errors that waiting cannot fix', async () => {
+    let calls = 0;
+    const res = await createColabSessionWhenAvailable({
+      bin: 'colab',
+      session: 'qwen4',
+      machines: ['G4'],
+      run: async () => {
+        calls += 1;
+        return { code: 1, stdout: '', stderr: 'Error: insufficient compute units' };
+      },
+      sleep: async () => undefined,
+    });
+    expect(calls).toBe(1);
+    expect(res.ok).toBe(false);
+  });
+
+  it('can be cancelled while waiting and gives up after the maximum wait', async () => {
+    const abort = new AbortController();
+    const cancelled = await createColabSessionWhenAvailable({
+      bin: 'colab',
+      session: 'qwen4',
+      machines: ['G4'],
+      signal: abort.signal,
+      run: async () => {
+        abort.abort();
+        return busy;
+      },
+      sleep: async () => undefined,
+    });
+    expect(cancelled).toMatchObject({ ok: false, cancelled: true });
+
+    let clock = 0;
+    const gaveUp = await createColabSessionWhenAvailable({
+      bin: 'colab',
+      session: 'qwen4',
+      machines: ['G4'],
+      maxWaitMs: 600_000,
+      run: async () => {
+        clock += 200_000;
+        return busy;
+      },
+      sleep: async (ms) => {
+        clock += ms;
+      },
+      now: () => clock,
+    });
+    expect(gaveUp).toMatchObject({ ok: false, cancelled: false });
+    expect(!gaveUp.ok && gaveUp.error).toContain('bulunamadı');
+  });
+});
+
+describe('isColabCapacityFailure', () => {
+  it('waits only when Google said there is no card or did not answer in time', () => {
+    expect(isColabCapacityFailure({ code: 1, stdout: '', stderr: 'HTTP 503 while allocating G4' })).toBe(true);
+    expect(isColabCapacityFailure({ code: 1, stdout: '', stderr: "[colab] Creating session 'x'..." })).toBe(true);
+    expect(isColabCapacityFailure({ code: 1, stdout: '', stderr: '' })).toBe(false);
+    expect(isColabCapacityFailure({ code: 1, stdout: '', stderr: 'not enough compute units' })).toBe(false);
   });
 });

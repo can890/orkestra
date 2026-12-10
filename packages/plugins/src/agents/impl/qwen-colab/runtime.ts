@@ -13,9 +13,7 @@ import {
   type ColabAccountInfo,
 } from './accounts';
 import {
-  COLAB_NEW_TIMEOUT_MS,
-  describeColabNewFailure,
-  buildColabNewArgs,
+  createColabSessionWhenAvailable,
   colabMachineDisplayName,
   isAiCapableColabMachine,
   isColabMachineId,
@@ -733,6 +731,38 @@ let muxTunnelActive = false;
 let inFlightEnsure: Promise<ColabQwenStatus> | null = null;
 let inFlightComputeStart: Promise<ColabQwenStatus> | null = null;
 let cancelRequested = false;
+/** Makine sırada beklenirken "kapat" ile o an süren isteği de kesmek için. */
+let vmQueueAbort: AbortController | null = null;
+
+async function openMainVmWhenAvailable(
+  colabBin: string,
+  machines: ColabGpuTier[],
+  onLabel: (label: string) => void
+): Promise<ColabGpuTier> {
+  const abort = new AbortController();
+  vmQueueAbort = abort;
+  try {
+    const res = await createColabSessionWhenAvailable({
+      bin: colabBin,
+      session: mainSession(),
+      machines,
+      accountLabel: colabAccountLabel(getMainColabAccount()),
+      signal: abort.signal,
+      onAttempt: ({ label }) => onLabel(label),
+    });
+    if (res.ok) return res.machine;
+    if (res.cancelled) {
+      // İptal anında Google makineyi vermiş olabilir: açık kalmasın.
+      await execFileAsync(colabBin, ['stop', '-s', mainSession()], { timeoutMs: 45_000 }).catch(
+        () => undefined
+      );
+      throw new Error('Colab kurulumu kullanıcı tarafından iptal edildi.');
+    }
+    throw new Error(res.error);
+  } finally {
+    if (vmQueueAbort === abort) vmQueueAbort = null;
+  }
+}
 
 function loadInitialColabStatus(): ColabQwenStatus {
   const config = readComputeConfigFromDisk();
@@ -2290,46 +2320,23 @@ async function runProvisionSequence(
   }
 
   if (!hasSession) {
-    let opened = false;
-    let lastErr = '';
     const gpuOrder: ColabGpuTier[] = preferredGpu
       ? [preferredGpu]
       : isDeepSeekFamily(family)
         ? ['G4']
         : ['G4', 'H100', 'A100'];
-    for (const gpu of gpuOrder) {
-      checkCancelled();
+    checkCancelled();
+    // Google büyük kartlar için sıra tutmaz: kart çıkana ya da kullanıcı durdurana kadar
+    // sırayla tekrar istenir (reddedilen istekler bakiyeden düşmez).
+    provisionMachine = await openMainVmWhenAvailable(colabBin, gpuOrder, (label) =>
       notify({
         phase: 'starting_vm',
         aiStatus: 'starting',
         autoStopNotice: null,
-        stageLabel:
-          gpu === 'CPU'
-            ? `Colab CPU açılıyor (${variantLabel})...`
-            : gpu === 'G4'
-              ? `G4 ekran kartı açılıyor (${variantLabel})...`
-              : gpu === 'H100'
-                ? `80 GB H100 ekran kartı deneniyor (${variantLabel})...`
-                : `${gpu} ekran kartı deneniyor (${variantLabel})...`,
+        stageLabel: `${label} (${variantLabel})`,
         error: null,
-      });
-      const newRes = await execFileAsync(colabBin, buildColabNewArgs(mainSession(), gpu), {
-        timeoutMs: COLAB_NEW_TIMEOUT_MS,
-      });
-      if (newRes.code === 0) {
-        opened = true;
-        provisionMachine = gpu;
-        break;
-      }
-      lastErr = describeColabNewFailure(newRes, gpu, colabAccountLabel(getMainColabAccount()));
-    }
-    if (!opened) {
-      throw new Error(
-        gpuOrder.length > 1
-          ? `Yapay zekâ için uygun ekran kartı açılamadı (${gpuOrder.map((g) => colabMachineDisplayName(g)).join(', ')} denendi). ${lastErr}`
-          : lastErr
-      );
-    }
+      })
+    );
   }
   checkCancelled();
 
@@ -2745,32 +2752,18 @@ export function startColabComputeVm(options?: {
       const tiers: ColabGpuTier[] = options?.gpu
         ? [options.gpu]
         : ['G4', 'H100', 'A100', 'L4', 'T4'];
-      let opened = false;
-      let lastErr = '';
-      for (const tier of tiers) {
-        if (cancelRequested) {
-          throw new Error('Colab işlem gücü kurulumu kullanıcı tarafından iptal edildi.');
-        }
+      if (cancelRequested) {
+        throw new Error('Colab işlem gücü kurulumu kullanıcı tarafından iptal edildi.');
+      }
+      openedMachine = await openMainVmWhenAvailable(colabBin, tiers, (label) =>
         notify({
           phase: 'starting_vm',
           aiStatus: 'stopped',
           autoStopNotice: null,
-          stageLabel: `Colab ${colabMachineDisplayName(tier)} açılıyor...`,
+          stageLabel: `Colab · ${label}`,
           error: null,
-        });
-        const newRes = await execFileAsync(colabBin, buildColabNewArgs(mainSession(), tier), {
-          timeoutMs: COLAB_NEW_TIMEOUT_MS,
-        });
-        if (newRes.code === 0) {
-          opened = true;
-          openedMachine = tier;
-          break;
-        }
-        lastErr = describeColabNewFailure(newRes, tier, colabAccountLabel(getMainColabAccount()));
-      }
-      if (!opened) {
-        throw new Error(lastErr);
-      }
+        })
+      );
     }
 
     const [{ hardware, guardOk }, usageRes, healthy] = await Promise.all([
@@ -2868,6 +2861,7 @@ export function startColabComputeVm(options?: {
 
 export async function stopColabQwenRuntime(): Promise<ColabQwenStatus> {
   cancelRequested = true;
+  vmQueueAbort?.abort();
   emitStatus({
     phase: 'stopping',
     aiStatus: currentStatus.aiStatus === 'running' ? 'stopping' : 'stopped',

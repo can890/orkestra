@@ -1207,11 +1207,25 @@ export function ColabQwenControlBar({ providerId }: { providerId: string | null 
               {aiStarting || aiStopping ? (
                 <div className="flex items-center justify-center gap-1.5 rounded-md border border-sky-500/25 bg-sky-500/10 py-1.5 text-[11px] text-sky-700 emdark:border-sky-400/20 emdark:text-sky-200">
                   <Loader2 className="size-3 animate-spin" aria-hidden="true" />
-                  <span>
+                  <span className="min-w-0 truncate" title={status?.stageLabel ?? undefined}>
                     {aiStarting
-                      ? `${familyName(currentFamily)} başlatılıyor…`
+                      ? status?.phase === 'starting_vm' && status.stageLabel
+                        ? status.stageLabel
+                        : `${familyName(currentFamily)} başlatılıyor…`
                       : `${familyName(currentFamily)} durduruluyor…`}
                   </span>
+                  {aiStarting && status?.phase === 'starting_vm' && (
+                    // Google kart vermeyince makine sırada beklenir; buradan durdurulur.
+                    <button
+                      type="button"
+                      disabled={pendingAction !== null}
+                      onClick={() => void handleStop()}
+                      title="Beklemeyi durdur"
+                      className="shrink-0 cursor-pointer rounded px-1 text-[10.5px] underline-offset-2 hover:underline disabled:opacity-50"
+                    >
+                      Durdur
+                    </button>
+                  )}
                 </div>
               ) : aiRunning ? (
                 <div className="flex items-center gap-1.5">

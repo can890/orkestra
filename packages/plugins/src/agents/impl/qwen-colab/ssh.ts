@@ -516,7 +516,7 @@ export async function runColabSshCommand(
 export function execFileAsync(
   file: string,
   args: string[],
-  options: { timeoutMs?: number; input?: string } = {}
+  options: { timeoutMs?: number; input?: string; signal?: AbortSignal } = {}
 ): Promise<{ stdout: string; stderr: string; code: number }> {
   return new Promise((resolve, reject) => {
     const child = execFile(
@@ -526,6 +526,7 @@ export function execFileAsync(
         timeout: options.timeoutMs ?? 120_000,
         maxBuffer: 16 * 1024 * 1024,
         env: buildColabProcessEnv(),
+        ...(options.signal ? { signal: options.signal } : {}),
       },
       (error, stdout, stderr) => {
         if (error) {

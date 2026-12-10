@@ -1,4 +1,4 @@
-import { assertValidColabSessionName, type ColabGpuTier } from './ssh';
+import { assertValidColabSessionName, execFileAsync, type ColabGpuTier } from './ssh';
 
 /** Colab'ın açabildiği tüm makine türleri (`colab new --help`, CLI 0.8.x). */
 export const COLAB_MACHINE_IDS: readonly ColabGpuTier[] = [
@@ -126,4 +126,132 @@ export function describeColabNewFailure(
     return `Google ${who}${name} makinesini 4 dakika içinde veremedi (yoğunluk). Biraz sonra ya da başka bir makineyle deneyin.`;
   }
   return `${name} açılamadı: ${lines.slice(-2).join(' ')}`;
+}
+
+type ColabRunResult = { stdout: string; stderr: string; code: number };
+
+/**
+ * Google'ın "şu an bu kart yok" cevabı mı? Google büyük kartlar (G4, H100) için sıra tutmaz:
+ * makine istenince ~3 dakika boşta kart arar, bulamazsa 503 ile reddeder. Bu durumda tekrar
+ * istemek doğrudur; bakiye, giriş ya da ad hataları ise tekrar denenmez.
+ */
+export function isColabCapacityFailure(res: ColabRunResult): boolean {
+  const text = `${res.stderr}\n${res.stdout}`;
+  if (/insufficient (compute|balance)|out of compute units|not enough compute units/i.test(text)) {
+    return false;
+  }
+  if (/HTTP 503|Service Unavailable|while allocating|capacity|ETIMEDOUT|timed out/i.test(text)) {
+    return true;
+  }
+  // Çıktıda yalnız "Creating session" kaldıysa Google süre içinde cevap vermedi. Hiç çıktı
+  // yoksa istek Google'a gitmemiştir (CLI çöktü): beklemek düzeltmez.
+  if (!/Creating session/i.test(text)) return false;
+  const meaningful = text
+    .split('\n')
+    .map((line) => line.replace(/^\[colab\]\s*/, '').trim())
+    .filter((line) => line && !/^Creating session/i.test(line));
+  return meaningful.length === 0;
+}
+
+/** Sıra beklerken gösterilecek kısa metin: "G4 sırada · 3. deneme · 9 dk". */
+export function formatColabQueueLabel(
+  machines: readonly ColabGpuTier[],
+  attempt: number,
+  waitedMs: number
+): string {
+  const names = machines.map((m) => colabMachineDisplayName(m)).join(' / ');
+  const minutes = Math.floor(waitedMs / 60_000);
+  const waited = minutes < 1 ? 'az önce başladı' : `${minutes} dk`;
+  return attempt <= 1
+    ? `${names} isteniyor...`
+    : `${names} için sırada · ${attempt}. deneme · ${waited}`;
+}
+
+export const COLAB_QUEUE_PAUSE_MS = 20_000;
+/** Kart bu kadar süre boyunca hiç çıkmazsa bekleme bırakılır (kullanıcı yeniden başlatabilir). */
+export const COLAB_QUEUE_MAX_WAIT_MS = 3 * 60 * 60_000;
+
+export type ColabQueueResult =
+  | { ok: true; machine: ColabGpuTier; attempts: number }
+  | { ok: false; cancelled: boolean; error: string; attempts: number };
+
+/**
+ * Makineyi açılana kadar ister: sırayla her kart denenir, hiçbiri yoksa kısa bir aradan sonra
+ * baştan başlanır. Kullanıcı durdurursa (signal) o an süren istek de kesilir. Yalnız Google'ın
+ * "kart yok" cevabında beklenir; başka hatada hemen döner.
+ */
+export async function createColabSessionWhenAvailable(options: {
+  bin: string;
+  session: string;
+  machines: readonly ColabGpuTier[];
+  accountLabel?: string;
+  signal?: AbortSignal;
+  onAttempt?: (info: { machine: ColabGpuTier; attempt: number; waitedMs: number; label: string }) => void;
+  run?: (bin: string, args: string[], opts: { timeoutMs: number; signal?: AbortSignal }) => Promise<ColabRunResult>;
+  sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
+  now?: () => number;
+  pauseMs?: number;
+  maxWaitMs?: number;
+}): Promise<ColabQueueResult> {
+  const run = options.run ?? ((bin, args, opts) => execFileAsync(bin, args, opts));
+  const now = options.now ?? Date.now;
+  const sleep =
+    options.sleep ??
+    ((ms: number, signal?: AbortSignal) =>
+      new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, ms);
+        signal?.addEventListener(
+          'abort',
+          () => {
+            clearTimeout(timer);
+            resolve();
+          },
+          { once: true }
+        );
+      }));
+  const pauseMs = options.pauseMs ?? COLAB_QUEUE_PAUSE_MS;
+  const maxWaitMs = options.maxWaitMs ?? COLAB_QUEUE_MAX_WAIT_MS;
+  const started = now();
+  let attempt = 0;
+  let lastError = '';
+  const cancelled = (): ColabQueueResult => ({
+    ok: false,
+    cancelled: true,
+    error: 'Makine bekleme sırası durduruldu.',
+    attempts: attempt,
+  });
+
+  for (;;) {
+    for (const machine of options.machines) {
+      if (options.signal?.aborted) return cancelled();
+      attempt += 1;
+      const waitedMs = now() - started;
+      options.onAttempt?.({
+        machine,
+        attempt,
+        waitedMs,
+        label: formatColabQueueLabel(options.machines, attempt, waitedMs),
+      });
+      const res = await run(options.bin, buildColabNewArgs(options.session, machine), {
+        timeoutMs: COLAB_NEW_TIMEOUT_MS,
+        ...(options.signal ? { signal: options.signal } : {}),
+      });
+      if (options.signal?.aborted) return cancelled();
+      if (res.code === 0) return { ok: true, machine, attempts: attempt };
+      lastError = describeColabNewFailure(res, machine, options.accountLabel);
+      if (!isColabCapacityFailure(res)) {
+        return { ok: false, cancelled: false, error: lastError, attempts: attempt };
+      }
+    }
+    if (now() - started >= maxWaitMs) {
+      const hours = Math.round(maxWaitMs / 3_600_000);
+      return {
+        ok: false,
+        cancelled: false,
+        error: `${options.machines.map((m) => colabMachineDisplayName(m)).join(' / ')} ${hours} saat boyunca bulunamadı (${attempt} deneme). ${lastError}`,
+        attempts: attempt,
+      };
+    }
+    await sleep(pauseMs, options.signal);
+  }
 }

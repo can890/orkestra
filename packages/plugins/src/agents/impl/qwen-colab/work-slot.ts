@@ -8,10 +8,9 @@ import {
   resolveColabAccountBinary,
 } from './accounts';
 import {
-  buildColabNewArgs,
   COLAB_NEW_TIMEOUT_MS,
   colabMachineDisplayName,
-  describeColabNewFailure,
+  createColabSessionWhenAvailable,
 } from './machines';
 import {
   getColabComputeConfig,
@@ -56,6 +55,8 @@ import {
 export { COLAB_WORK_SESSION, MAX_COLAB_WORK_SLOTS, type ColabWorkSlotStatus };
 
 const inFlightWorkStarts = new Map<string, Promise<ColabWorkSlotStatus>>();
+/** Sırada bekleyen açılışları durdurmak için (kapat tuşu). */
+const workStartAborts = new Map<string, AbortController>();
 
 /**
  * `colab new` en fazla 4 dakika bekler; makine bilgisi ve koruma kurulumu da eklenince bir
@@ -299,13 +300,30 @@ export function startColabWorkSlot(options: StartColabWorkSlotOptions): Promise<
           },
           slotId
         );
-        const created = await execFileAsync(bin, buildColabNewArgs(session, options.machine), {
-          timeoutMs: COLAB_NEW_TIMEOUT_MS,
-        });
-        if (created.code !== 0) {
-          throw new Error(
-            describeColabNewFailure(created, options.machine, colabAccountLabel(pick.id))
-          );
+        // Google büyük kartlar için sıra tutmaz; kart çıkana (ya da kullanıcı durdurana)
+        // kadar biz tekrar isteriz. Reddedilen istekler bakiyeden düşmez.
+        const abort = new AbortController();
+        workStartAborts.set(slotId, abort);
+        const who = colabAccountLabel(pick.id);
+        const created = await createColabSessionWhenAvailable({
+          bin,
+          session,
+          machines: [options.machine],
+          accountLabel: who,
+          signal: abort.signal,
+          onAttempt: ({ label }) => {
+            writeColabWorkSlotStatus({ stageLabel: `${who} · ${label}` }, slotId);
+          },
+        }).finally(() => workStartAborts.delete(slotId));
+        if (!created.ok) {
+          if (created.cancelled) {
+            // İptal anında Google makineyi vermiş olabilir: açık kalmasın.
+            await execFileAsync(bin, ['stop', '-s', session], { timeoutMs: 45_000 }).catch(
+              () => undefined
+            );
+            return markSlotStopped(slotId, 'Çalışma makinesi bekleme sırası durduruldu');
+          }
+          throw new Error(created.error);
         }
       }
 
@@ -397,6 +415,12 @@ function markSlotStopped(id: string, stageLabel: string): ColabWorkSlotStatus {
 /** Bir çalışma alanını kapatır (verilmezse varsayılan alan). İş taşıma için bkz. workspace-jobs. */
 export async function stopColabWorkSlot(slotId?: string): Promise<ColabWorkSlotStatus> {
   const prev = slotId ? readColabWorkSlotStatus(slotId) : getColabWorkSlotStatus();
+  const waiting = workStartAborts.get(prev.id);
+  if (waiting) {
+    // Sırada bekleyen açılış: isteği kes; açılış kendi kapanışını yapar.
+    waiting.abort();
+    return (await inFlightWorkStarts.get(prev.id)) ?? readColabWorkSlotStatus(prev.id);
+  }
   writeColabWorkSlotStatus(
     { phase: 'stopping', stageLabel: 'Çalışma makinesi kapatılıyor...' },
     prev.id

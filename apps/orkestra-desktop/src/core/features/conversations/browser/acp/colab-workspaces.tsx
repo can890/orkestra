@@ -355,6 +355,17 @@ export function ColabWorkspaceList({
               <Star className={`size-3 ${isDefault ? 'fill-current' : ''}`} aria-hidden="true" />
             </button>
           )}
+          {slot.phase === 'starting' && !slot.active && pending !== `close:${id}` && (
+            // Google kart vermeyince açılış sırada bekler; buradan durdurulur.
+            <button
+              type="button"
+              onClick={() => void confirmClose(slot, false)}
+              title="Beklemeyi durdur"
+              className="shrink-0 cursor-pointer rounded p-0.5 text-foreground-muted hover:bg-foreground/[0.08] hover:text-foreground"
+            >
+              <X className="size-3" aria-hidden="true" />
+            </button>
+          )}
           {failed && !working && (
             <>
               <button
