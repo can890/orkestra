@@ -92,6 +92,7 @@ function makeSampleStatus(overrides: Record<string, unknown> = {}) {
     account: null,
     session: null,
     accounts: [],
+    family: 'qwen',
     ...overrides,
   };
 }
