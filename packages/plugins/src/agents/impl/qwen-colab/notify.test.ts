@@ -1,3 +1,4 @@
+import './test-home';
 import { describe, expect, it } from 'vitest';
 import { resolveTelegramSender } from './notify';
 
