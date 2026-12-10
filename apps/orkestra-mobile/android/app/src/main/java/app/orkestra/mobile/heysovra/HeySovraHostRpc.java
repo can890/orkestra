@@ -47,6 +47,7 @@ public final class HeySovraHostRpc {
     public static final String PROCESS_VOICE_CLIP_PATH = "heySovra.processVoiceClip";
     public static final String SEND_MESSAGE_PATH = "heySovra.sendMessage";
     public static final String CLAIM_WAKE_PATH = "heySovra.claimWake";
+    public static final String VERIFY_SPEAKER_PATH = "heySovra.verifySpeaker";
     public static final String CANCEL_LISTEN_PATH = "heySovra.cancelListen";
     public static final String RESOLVE_CONFIRMATION_PATH = "heySovra.resolveConfirmation";
     public static final String RESOLVE_AGENT_PERMISSION_PATH = "heySovra.resolveAgentPermission";
@@ -1074,6 +1075,39 @@ public final class HeySovraHostRpc {
         } catch (Exception ignored) {
             // Eski masaüstü sürümleri `heySovra.claimWake` bilmez; mevcut davranışı bozmadan izin ver.
             return ClaimWakeResult.grantedFallback();
+        }
+    }
+
+    /**
+     * 16 kHz mono PCM16 LE konuşma parçasının kayıtlı sahibe ait olup olmadığını masaüstüne sorar.
+     * Kesin yabancı sesse {@code false}, sahibin sesi ya da karar verilemiyorsa {@code true} döner.
+     */
+    public boolean verifySpeaker(byte[] pcm) {
+        ActiveSession session = activeSession;
+        if (session == null || session.closed) return true;
+        try {
+            String voiceB64 = encodeSpeakerPcm(pcm, MAX_WAKE_VOICE_PCM_BYTES);
+            if (voiceB64 == null) return true;
+            JSONObject input = new JSONObject()
+                    .put("pcm16Base64", voiceB64)
+                    .put("sampleRate", SPEAKER_PCM_SAMPLE_RATE);
+            JSONObject raw = session.call(VERIFY_SPEAKER_PATH, input, 2_000L);
+            if (raw == null) return true;
+            JSONObject payload = raw;
+            if (raw.has("success") && raw.opt("success") instanceof Boolean) {
+                if (!raw.optBoolean("success")) return true;
+                JSONObject data = raw.optJSONObject("data");
+                if (data != null) payload = data;
+            }
+            boolean checked = payload.optBoolean("checked", false);
+            boolean verified = payload.optBoolean("verified", true);
+            if (checked && !verified) {
+                logI("verifySpeaker rejected (not the owner's voice)");
+                return false;
+            }
+            return true;
+        } catch (Exception ignored) {
+            return true;
         }
     }
 

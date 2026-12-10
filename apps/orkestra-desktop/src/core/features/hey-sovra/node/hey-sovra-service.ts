@@ -240,9 +240,9 @@ function normalizeTaskAnnouncementMode(value: unknown): HeySovraTaskAnnouncement
 
 /** Ses parmak izi benzerlik eşikleri (speaker_gate.py ile aynı). */
 export const SPEAKER_LOCK_THRESHOLDS: Record<HeySovraSpeakerLockStrictness, number> = {
-  loose: 0.28,
-  normal: 0.36,
-  strict: 0.46,
+  loose: 0.3,
+  normal: 0.37,
+  strict: 0.44,
 };
 
 function normalizeSpeakerLockStrictness(value: unknown): HeySovraSpeakerLockStrictness {

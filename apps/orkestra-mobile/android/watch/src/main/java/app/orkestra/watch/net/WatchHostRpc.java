@@ -46,6 +46,7 @@ public final class WatchHostRpc {
     public static final String GET_STATE_PATH = "heySovra.getState";
     public static final String NEW_CONVERSATION_PATH = "heySovra.newConversation";
     public static final String CLAIM_WAKE_PATH = "heySovra.claimWake";
+    public static final String VERIFY_SPEAKER_PATH = "heySovra.verifySpeaker";
     public static final String CANCEL_LISTEN_PATH = "heySovra.cancelListen";
     public static final int MAX_PCM_BASE64_LENGTH = 2_400_000;
     /** Sahip-ses doğrulaması: 16 kHz mono PCM16 örnekleme hızı. */
@@ -427,6 +428,37 @@ public final class WatchHostRpc {
     /** Son claimWake yanıtında masaüstü sahip-ses kilidinin açık olduğunu söyledi mi. */
     public boolean isLastClaimSpeakerLockEnabled() {
         return lastClaimSpeakerLockEnabled;
+    }
+
+    /**
+     * 16 kHz mono PCM16 LE konuşma parçasının kayıtlı sahibe ait olup olmadığını masaüstüne sorar.
+     * Kesin yabancı sesse {@code false}, sahibin sesi ya da karar verilemiyorsa {@code true} döner.
+     */
+    public boolean verifySpeaker(byte[] pcm) {
+        try {
+            String voiceB64 = encodeSpeakerPcm(pcm, MAX_WAKE_VOICE_PCM_BYTES);
+            if (voiceB64 == null) return true;
+            JSONObject input = new JSONObject()
+                    .put("pcm16Base64", voiceB64)
+                    .put("sampleRate", SPEAKER_PCM_SAMPLE_RATE);
+            CallOutcome outcome = callWithPhoneFallback(VERIFY_SPEAKER_PATH, input, 2_000L, 400L);
+            if (!outcome.ok || outcome.result == null) return true;
+            JSONObject payload = outcome.result;
+            if (payload.has("success") && payload.opt("success") instanceof Boolean) {
+                if (!payload.optBoolean("success")) return true;
+                JSONObject data = payload.optJSONObject("data");
+                if (data != null) payload = data;
+            }
+            boolean checked = payload.optBoolean("checked", false);
+            boolean verified = payload.optBoolean("verified", true);
+            if (checked && !verified) {
+                Log.i(TAG, "verifySpeaker rejected (not the owner's voice)");
+                return false;
+            }
+            return true;
+        } catch (Exception ignored) {
+            return true;
+        }
     }
 
     /**
