@@ -1035,6 +1035,8 @@ async function prepareMainAccount(requested?: string | null): Promise<void> {
   }
   emitStatus({
     account: pick.id === DEFAULT_COLAB_ACCOUNT_ID ? null : pick.id,
+    // Harcama başka hesabın başlangıç bakiyesiyle hesaplanmasın.
+    ...(pick.id !== current ? { sessionStartBalance: null } : {}),
     accounts,
     ...(pick.switchedFrom
       ? {

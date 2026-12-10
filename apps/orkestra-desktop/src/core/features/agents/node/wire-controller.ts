@@ -192,7 +192,7 @@ export function createAgentsWireController(options: CreateAgentsWireControllerOp
       }).catch(() => undefined);
       return withWorkSlot(getColabQwenStatus());
     },
-    colabQwenStop: async () => withWorkSlot(await stopColabQwenRuntime()),
+    colabQwenStop: async () => withFreshAccounts(await stopColabQwenRuntime()),
     colabAiStop: async () => withWorkSlot(await stopColabAiEngine()),
     colabAiStart: async (input) => {
       void startColabAiEngine({ variant: input?.variant }).catch(() => undefined);
@@ -214,7 +214,7 @@ export function createAgentsWireController(options: CreateAgentsWireControllerOp
     },
     colabWorkToMain: async () => {
       returnWorkMachineToMain();
-      return withWorkSlot(getColabQwenStatus());
+      return withFreshAccounts(getColabQwenStatus());
     },
     colabWorkAdopt: async () => {
       adoptMainMachineAsWorkSlot();
@@ -222,7 +222,7 @@ export function createAgentsWireController(options: CreateAgentsWireControllerOp
     },
     colabWorkStop: async () => {
       await stopColabWorkSlot();
-      return withWorkSlot(getColabQwenStatus());
+      return withFreshAccounts(getColabQwenStatus());
     },
     colabComputeConfig: async (input) => withWorkSlot(await updateColabComputeConfig(input)),
   });
@@ -369,4 +369,15 @@ function withWorkSlot(
   status: ColabQwenStatus
 ): ColabQwenStatus & { workSlot: ColabWorkSlotStatus } {
   return { ...status, workSlot: getColabWorkSlotStatus() };
+}
+
+/**
+ * Makine kapatıldıktan sonra hesapların saatlik tüketimini hemen tazele; yoksa panel bir süre
+ * kapanan makinenin tüketimini de toplamda gösterir.
+ */
+async function withFreshAccounts(
+  status: ColabQwenStatus
+): Promise<ColabQwenStatus & { workSlot: ColabWorkSlotStatus }> {
+  const refreshed = await refreshColabQwenStatus().catch(() => status);
+  return withWorkSlot(refreshed);
 }
