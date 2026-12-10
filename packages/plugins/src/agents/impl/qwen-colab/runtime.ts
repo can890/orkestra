@@ -1729,7 +1729,8 @@ from huggingface_hub import snapshot_download
 snapshot_download("${COLAB_DS4_BASE_REPO}", allow_patterns=["${COLAB_DS4_QUANT_DIR}/*"], local_dir="${DS4_REMOTE_DIR}")
 PY
 fi
-if [ "${variant}" = "uncensored" ] && [ ! -f ${DS4_REMOTE_DIR}/${COLAB_DS4_LORA_FILE} ]; then
+# Yama (0,2 GB) her zaman iner: Orijinal/Sansürsüz geçişi yeniden yükleme olmadan yapılır.
+if [ ! -f ${DS4_REMOTE_DIR}/${COLAB_DS4_LORA_FILE} ]; then
   python3 - <<'PY'
 from huggingface_hub import hf_hub_download
 hf_hub_download("${COLAB_DS4_LORA_REPO}", "${COLAB_DS4_LORA_FILE}", local_dir="${DS4_REMOTE_DIR}")
@@ -1752,28 +1753,41 @@ ls ${quantDir}/*00001-of-*.gguf | head -1
   notify({
     phase: 'starting_server',
     aiStatus: 'starting',
-    stageLabel: `${familyVariantLabel('deepseek', variant)} belleğe yükleniyor (~10 dk)...`,
+    stageLabel: `${familyVariantLabel('deepseek', variant)} hazırlanıyor (ilk yükleme ~10 dk, sürüm geçişi birkaç saniye)...`,
   });
-  const loraFlag =
-    variant === 'uncensored' ? `--lora ${DS4_REMOTE_DIR}/${COLAB_DS4_LORA_FILE}` : '';
+  // Yama her zaman takılı ama kapalı yüklenir; sürüm (Orijinal/Sansürsüz) yalnız yamanın
+  // gücüyle değişir, 155 GB'lık model yeniden yüklenmez.
+  const loraScale = variant === 'uncensored' ? '1.0' : '0.0';
+  const baseUrl = `http://127.0.0.1:${COLAB_QWEN_PORT}`;
   const launch = await runColabSshCommand(colabBin, mainSession(), ['bash'], {
     timeoutMs: 1_200_000,
-    input: `# Aynı DeepSeek sürümü zaten yüklüyse 10 dakikalık yeniden yüklemeyi atla.
-if curl -sf http://127.0.0.1:${COLAB_QWEN_PORT}/v1/models 2>/dev/null | grep -q '"${aiModelId('deepseek', variant)}"'; then echo READY; exit 0; fi
+    input: `set_edition() {
+  N=$(curl -sf ${baseUrl}/lora-adapters 2>/dev/null | python3 -c 'import sys,json; print(len(json.load(sys.stdin)))' 2>/dev/null || echo 0)
+  if [ "$N" -gt 0 ]; then
+    curl -sf -X POST ${baseUrl}/lora-adapters -H 'content-type: application/json' -d '[{"id":0,"scale":${loraScale}}]' >/dev/null && echo EDITION_SET
+  fi
+  echo "LORA_COUNT:$N"
+}
+if curl -sf ${baseUrl}/v1/models 2>/dev/null | grep -q '"${COLAB_DS4_ORIGINAL_MODEL_ID}"'; then
+  OUT=$(set_edition)
+  echo "$OUT"
+  # Yamasız eski sunucuda Orijinal zaten doğru; Sansürsüz için yamalı yeniden başlat.
+  if echo "$OUT" | grep -q EDITION_SET || [ "${variant}" = "original" ]; then echo READY; exit 0; fi
+fi
 pkill -x llama-server || true
 sleep 2
 nohup ${DS4_ENGINE_DIR}/build/bin/llama-server \\
   -m ${firstShard} \\
-  ${loraFlag} \\
+  --lora ${DS4_REMOTE_DIR}/${COLAB_DS4_LORA_FILE} --lora-init-without-apply \\
   --fit on -fa on -b 4096 -ub 4096 \\
   -c ${COLAB_DS4_CONTEXT_WINDOW} \\
   -np 1 \\
   --host 127.0.0.1 --port ${COLAB_QWEN_PORT} \\
-  --alias ${aiModelId('deepseek', variant)} \\
+  --alias ${COLAB_DS4_ORIGINAL_MODEL_ID} \\
   --jinja \\
   > /content/llama-server.log 2>&1 < /dev/null &
 for i in $(seq 1 360); do
-  if curl -sf http://127.0.0.1:${COLAB_QWEN_PORT}/health | grep -q ok; then echo READY; exit 0; fi
+  if curl -sf ${baseUrl}/health | grep -q ok; then set_edition; echo READY; exit 0; fi
   if ! pgrep -x llama-server >/dev/null; then tail -n 30 /content/llama-server.log; exit 1; fi
   sleep 3
 done
