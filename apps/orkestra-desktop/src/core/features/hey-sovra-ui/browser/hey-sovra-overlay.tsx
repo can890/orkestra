@@ -26,7 +26,7 @@ import {
   type StreamingDictationClient,
 } from './hey-sovra-voice';
 import { getHeySovraClient } from './heySovra-client';
-import { FOREIGN_VOICE_NOTICE, isForeignVoiceClip } from './speaker-lock-check';
+import { isForeignVoiceClip } from './speaker-lock-check';
 import {
   DEFAULT_HEY_SOVRA_STATE,
   type HeySovraAttachment,
@@ -285,6 +285,7 @@ export function HeySovraOverlayApp({
   const autoCloseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pendingAutoRelistenRef = useRef(false);
   const autoRelistenTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const foreignVoiceSkipsRef = useRef(0);
   const recordingSessionRef = useRef(0);
   const partialInFlightRef = useRef(false);
   const lastIgnoreMouseRef = useRef<boolean | null>(null);
@@ -528,15 +529,22 @@ export function HeySovraOverlayApp({
       pendingAutoCloseRef.current = false;
       userTypingRef.current = false;
 
-      // Cevaptan sonra kendiliğinden açılan mikrofona TV/başka biri konuştuysa cevap verme.
+      // Cevaptan sonra kendiliğinden açılan mikrofona TV/başka biri konuştuysa ekrana yazmadan
+      // sessizce yok say ve kullanıcıyı dinlemeye devam et (en fazla 3 kez).
       if (meta?.fromAutoRelisten && (await isForeignVoiceClip(clip, stateRef.current))) {
+        foreignVoiceSkipsRef.current += 1;
+        if (mountedRef.current && foreignVoiceSkipsRef.current <= 3 && !userTypingRef.current) {
+          scheduleAutoRelistenRef.current();
+          return;
+        }
+        foreignVoiceSkipsRef.current = 0;
         if (mountedRef.current) {
           setState((prev) => ({ ...prev, busy: false, listeningState: 'idle' }));
-          setLocalError(FOREIGN_VOICE_NOTICE);
         }
         cancelBackendListen();
         return;
       }
+      foreignVoiceSkipsRef.current = 0;
 
       const attachedItems = attachmentsRef.current;
       const liveText = clip.liveTranscript?.trim() ?? '';
@@ -693,6 +701,13 @@ export function HeySovraOverlayApp({
     // Düğmeye doğrudan bağlandığında ilk argüman tıklama olayıdır; yalnız açık bayrağa güven.
     const fromAutoRelisten =
       typeof options === 'object' && options !== null && options.fromAutoRelisten === true;
+    const hideLiveUntilVerified =
+      fromAutoRelisten &&
+      stateRef.current.speakerLockEnabled === true &&
+      stateRef.current.speakerEnrolled === true;
+    if (!fromAutoRelisten) {
+      foreignVoiceSkipsRef.current = 0;
+    }
     setLocalError(null);
     setDismissedBackendError(null);
     clearAutoCloseTimer();
@@ -735,11 +750,17 @@ export function HeySovraOverlayApp({
       streamingClient,
       onLevel: (level) => setAudioLevel(level),
       onLiveTranscript: (liveText) => {
-        if (mountedRef.current && recordingSessionRef.current === sessionId && liveText.trim()) {
+        if (
+          !hideLiveUntilVerified &&
+          mountedRef.current &&
+          recordingSessionRef.current === sessionId &&
+          liveText.trim()
+        ) {
           setInterimTranscript(liveText.trim());
         }
       },
       onPartialPcm: (pcmBase64) => {
+        if (hideLiveUntilVerified) return;
         if (partialInFlightRef.current || recordingSessionRef.current !== sessionId) return;
         partialInFlightRef.current = true;
         void getHeySovraClient()
