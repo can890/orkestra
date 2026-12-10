@@ -20,6 +20,15 @@ const NORMALIZE_MIN_PEAK = 200;
 const NORMALIZE_MAX_PEAK = 5_000;
 const NORMALIZE_TARGET_PEAK = 13_000;
 const NORMALIZE_MAX_GAIN = 5;
+const SPEAKER_EARLY_CHECK_MIN_SAMPLES = 12_800; // ~0.8 sn @ 16 kHz
+const SPEAKER_EARLY_CHECK_MAX_SAMPLES = 48_000; // 3 sn @ 16 kHz
+const SPEAKER_TRAILING_WINDOW_SAMPLES = 16_000; // ~1.0 sn @ 16 kHz
+const SPEAKER_TRAILING_STEP_SAMPLES = 9_600; // ~0.6 sn @ 16 kHz
+const SPEAKER_UNKNOWN_RETRY_SAMPLES = 6_400; // ~0.4 sn @ 16 kHz
+const SPEAKER_OWNER_CUTOFF_MARGIN_SAMPLES = 3_200; // ~200 ms @ 16 kHz
+const SPEAKER_TRAILING_FOREIGN_CUTOFF_HITS = 2;
+const SPEAKER_MAX_FOREIGN_RESETS = 8;
+const SPEAKER_FOREIGN_TIMEOUT_FLOOR_MS = 9_000;
 
 export type AudioElementLike = {
   src: string;
@@ -170,6 +179,33 @@ function concatInt16Chunks(chunks: Int16Array[], totalSamples: number): Int16Arr
     offset += chunk.length;
   }
   return merged;
+}
+
+function sliceInt16Chunks(
+  chunks: Int16Array[],
+  totalSamples: number,
+  startSample: number,
+  endSample: number = totalSamples
+): Int16Array {
+  const clampedStart = Math.max(0, Math.min(totalSamples, startSample));
+  const clampedEnd = Math.max(clampedStart, Math.min(totalSamples, endSample));
+  const length = clampedEnd - clampedStart;
+  if (length <= 0) return new Int16Array(0);
+  const out = new Int16Array(length);
+  let cursor = 0;
+  let written = 0;
+  for (const chunk of chunks) {
+    const chunkEnd = cursor + chunk.length;
+    if (chunkEnd > clampedStart && cursor < clampedEnd) {
+      const from = Math.max(0, clampedStart - cursor);
+      const to = Math.min(chunk.length, clampedEnd - cursor);
+      out.set(chunk.subarray(from, to), written);
+      written += to - from;
+    }
+    cursor = chunkEnd;
+    if (cursor >= clampedEnd) break;
+  }
+  return out;
 }
 
 type QueuedAudioChunk = {
@@ -422,6 +458,11 @@ export type VoiceRecorderOptions = {
   partialIntervalMs?: number;
   streamingClient?: StreamingDictationClient | null;
   language?: string;
+  verifySpeakerChunk?: (
+    pcm16Base64: string,
+    sampleRate: number
+  ) => Promise<'owner' | 'foreign' | 'unknown'>;
+  onSpeakerStateChange?: (state: 'pending' | 'owner' | 'foreign') => void;
   onLevel?: (normalizedLevel: number) => void;
   onLiveTranscript?: (text: string) => void;
   onPartialPcm?: (pcmBase64: string) => void;
@@ -460,6 +501,16 @@ type ActiveRecording = {
   checkTimer: ReturnType<typeof setInterval>;
   stopped: boolean;
   streaming: ActiveStreamingDictation | null;
+  streamingRestartGen: number;
+  speakerState: 'pending' | 'owner';
+  speakerCheckInFlight: boolean;
+  speechStartSample: number;
+  lastSpeakerCheckSamples: number;
+  lastOwnerSamples: number;
+  lastOwnerLiveText: string;
+  trailingForeignHits: number;
+  foreignResets: number;
+  lastRms: number;
   options: VoiceRecorderOptions;
 };
 
@@ -633,6 +684,16 @@ export class HeySovraVoiceRecorder {
       lastPartialSamples: 0,
       stopped: false,
       streaming: streamingState,
+      streamingRestartGen: 0,
+      speakerState: 'pending',
+      speakerCheckInFlight: false,
+      speechStartSample: 0,
+      lastSpeakerCheckSamples: 0,
+      lastOwnerSamples: 0,
+      lastOwnerLiveText: '',
+      trailingForeignHits: 0,
+      foreignResets: 0,
+      lastRms: 0,
       options,
       checkTimer: setInterval(() => {
         if (recording.stopped) return;
@@ -646,7 +707,11 @@ export class HeySovraVoiceRecorder {
           this.finalize(recording, 'silence');
           return;
         }
-        if (!recording.speechConfirmed && elapsed >= noSpeechTimeoutMs) {
+        const effectiveNoSpeechTimeoutMs =
+          options.verifySpeakerChunk && recording.foreignResets > 0
+            ? Math.max(noSpeechTimeoutMs, SPEAKER_FOREIGN_TIMEOUT_FLOOR_MS)
+            : noSpeechTimeoutMs;
+        if (!recording.speechConfirmed && elapsed >= effectiveNoSpeechTimeoutMs) {
           this.finalize(recording, 'timeout');
         }
       }, 100),
@@ -656,6 +721,7 @@ export class HeySovraVoiceRecorder {
       if (recording.stopped) return;
       const channel = event.inputBuffer.getChannelData(0);
       const rms = computeRms(channel);
+      recording.lastRms = rms;
       const normalized = Math.min(1, rms * 5.2);
       recording.options.onLevel?.(normalized);
 
@@ -670,6 +736,7 @@ export class HeySovraVoiceRecorder {
       if (rms >= speechThreshold) {
         if (recording.speechStartedAt === null) {
           recording.speechStartedAt = sampleNow;
+          recording.speechStartSample = recording.totalSamples;
         } else if (sampleNow - recording.speechStartedAt >= MIN_SPEECH_HOLD_MS) {
           recording.speechConfirmed = true;
         }
@@ -685,22 +752,35 @@ export class HeySovraVoiceRecorder {
 
       const targetSr = recording.streaming?.sampleRate ?? TARGET_SAMPLE_RATE;
       const pcm16 = downsampleToInt16Pcm(channel, audioCtx.sampleRate, targetSr);
+      let liveStreamActive = false;
       if (pcm16.length > 0) {
         recording.chunks.push(pcm16);
         recording.totalSamples += pcm16.length;
 
         const liveStream = recording.streaming;
         if (liveStream && !liveStream.failed) {
+          liveStreamActive = true;
           liveStream.pcmQueue.push(pcm16);
           liveStream.queuedSamples += pcm16.length;
           if (liveStream.queuedSamples >= STREAM_DICTATION_CHUNK_SAMPLES && !liveStream.inFlight) {
             void this.drainStreamingQueue(recording, liveStream, false);
           }
-          return;
         }
       }
 
+      if (recording.options.verifySpeakerChunk) {
+        this.maybeCheckSpeaker(recording, targetSr);
+      }
+
+      if (liveStreamActive) {
+        return;
+      }
+
+      const speakerAllowsPartial =
+        !recording.options.verifySpeakerChunk ||
+        (recording.speakerState === 'owner' && recording.trailingForeignHits === 0);
       if (
+        speakerAllowsPartial &&
         recording.options.onPartialPcm &&
         (recording.speechConfirmed || recording.speechStartedAt !== null) &&
         recording.totalSamples > recording.lastPartialSamples &&
@@ -802,8 +882,14 @@ export class HeySovraVoiceRecorder {
               recording.speechConfirmed = true;
               recording.lastSpeechAt = Date.now();
             }
-            if (!recording.stopped) {
+            const canEmitLive =
+              !recording.options.verifySpeakerChunk ||
+              (recording.speakerState === 'owner' && recording.trailingForeignHits === 0);
+            if (!recording.stopped && canEmitLive) {
               recording.options.onLiveTranscript?.(cleaned);
+            }
+            if (!recording.stopped && recording.options.verifySpeakerChunk) {
+              this.maybeCheckSpeaker(recording, streaming.sampleRate);
             }
           }
         }
@@ -821,6 +907,236 @@ export class HeySovraVoiceRecorder {
 
     streaming.inFlight = work;
     return work;
+  }
+
+  private maybeCheckSpeaker(recording: ActiveRecording, targetSr: number): void {
+    const verifySpeakerChunk = recording.options.verifySpeakerChunk;
+    if (!verifySpeakerChunk || recording.stopped || recording.speakerCheckInFlight) return;
+
+    if (recording.speakerState === 'pending') {
+      const hasSpeechSignal =
+        recording.speechConfirmed || Boolean(recording.streaming?.lastLiveText);
+      if (!hasSpeechSignal) return;
+      const speechSamples = recording.totalSamples - recording.speechStartSample;
+      if (speechSamples < SPEAKER_EARLY_CHECK_MIN_SAMPLES) return;
+      if (
+        recording.lastSpeakerCheckSamples > 0 &&
+        recording.totalSamples - recording.lastSpeakerCheckSamples < SPEAKER_UNKNOWN_RETRY_SAMPLES
+      ) {
+        return;
+      }
+
+      const endSample = recording.totalSamples;
+      const startSample = Math.max(
+        recording.speechStartSample,
+        endSample - SPEAKER_EARLY_CHECK_MAX_SAMPLES
+      );
+      const sampleSlice = sliceInt16Chunks(
+        recording.chunks,
+        recording.totalSamples,
+        startSample,
+        endSample
+      );
+      if (sampleSlice.length === 0) return;
+      const pcm16Base64 = int16ToBase64(normalizeQuietPcm16(sampleSlice));
+
+      recording.speakerCheckInFlight = true;
+      void verifySpeakerChunk(pcm16Base64, targetSr)
+        .catch(() => 'unknown' as const)
+        .then((verdict) => {
+          recording.speakerCheckInFlight = false;
+          if (recording.stopped || this.active !== recording) return;
+
+          if (verdict === 'owner') {
+            recording.speakerState = 'owner';
+            recording.lastOwnerSamples = recording.totalSamples;
+            recording.lastOwnerLiveText = recording.streaming?.lastLiveText ?? '';
+            recording.lastSpeakerCheckSamples = recording.totalSamples;
+            recording.trailingForeignHits = 0;
+            recording.options.onSpeakerStateChange?.('owner');
+            if (recording.lastOwnerLiveText) {
+              recording.options.onLiveTranscript?.(recording.lastOwnerLiveText);
+            }
+            return;
+          }
+
+          if (verdict === 'foreign') {
+            recording.options.onSpeakerStateChange?.('foreign');
+            recording.foreignResets += 1;
+            const noSpeechTimeoutMs =
+              recording.options.noSpeechTimeoutMs ?? DEFAULT_NO_SPEECH_TIMEOUT_MS;
+            const elapsed = Date.now() - recording.startedAt;
+            if (
+              elapsed > Math.max(noSpeechTimeoutMs + 3_000, SPEAKER_FOREIGN_TIMEOUT_FLOOR_MS) ||
+              recording.foreignResets >= SPEAKER_MAX_FOREIGN_RESETS
+            ) {
+              this.cancel();
+              return;
+            }
+            this.resetAfterForeignVoice(recording);
+            return;
+          }
+
+          recording.lastSpeakerCheckSamples = recording.totalSamples;
+        });
+      return;
+    }
+
+    // speakerState === 'owner': arka plandaki TV/başka konuşma devraldığında erken kesim kontrolü.
+    if (recording.totalSamples < SPEAKER_TRAILING_WINDOW_SAMPLES) return;
+    if (recording.totalSamples - recording.lastSpeakerCheckSamples < SPEAKER_TRAILING_STEP_SAMPLES) {
+      return;
+    }
+
+    const trailingSlice = sliceInt16Chunks(
+      recording.chunks,
+      recording.totalSamples,
+      recording.totalSamples - SPEAKER_TRAILING_WINDOW_SAMPLES,
+      recording.totalSamples
+    );
+    if (trailingSlice.length === 0) return;
+    const pcm16Base64 = int16ToBase64(normalizeQuietPcm16(trailingSlice));
+
+    recording.speakerCheckInFlight = true;
+    void verifySpeakerChunk(pcm16Base64, targetSr)
+      .catch(() => 'unknown' as const)
+      .then((verdict) => {
+        recording.speakerCheckInFlight = false;
+        if (recording.stopped || this.active !== recording) return;
+
+        recording.lastSpeakerCheckSamples = recording.totalSamples;
+        if (verdict === 'owner') {
+          recording.lastOwnerSamples = recording.totalSamples;
+          recording.lastOwnerLiveText =
+            recording.streaming?.lastLiveText ?? recording.lastOwnerLiveText;
+          recording.trailingForeignHits = 0;
+          return;
+        }
+
+        if (verdict === 'foreign') {
+          recording.trailingForeignHits += 1;
+          if (recording.trailingForeignHits >= SPEAKER_TRAILING_FOREIGN_CUTOFF_HITS) {
+            this.finalizeWithOwnerTrim(recording, 'silence');
+          }
+        }
+      });
+  }
+
+  private resetAfterForeignVoice(recording: ActiveRecording): void {
+    recording.chunks = [];
+    recording.totalSamples = 0;
+    recording.speechConfirmed = false;
+    recording.speechStartedAt = null;
+    recording.speechStartSample = 0;
+    recording.lastPartialSamples = 0;
+    recording.lastSpeakerCheckSamples = 0;
+    recording.lastOwnerSamples = 0;
+    recording.lastOwnerLiveText = '';
+    recording.trailingForeignHits = 0;
+    recording.noiseFloor = Math.min(
+      MAX_NOISE_FLOOR,
+      Math.max(recording.noiseFloor, recording.lastRms * 0.72)
+    );
+
+    const oldStream = recording.streaming;
+    if (oldStream) {
+      oldStream.failed = true;
+      oldStream.abort.abort();
+      void oldStream.client
+        .cancelDictationStream({ sessionId: oldStream.sessionId })
+        .catch(() => {});
+      recording.streaming = null;
+    }
+
+    const streamingClient = recording.options.streamingClient ?? null;
+    if (!streamingClient) return;
+
+    const restartGen = ++recording.streamingRestartGen;
+    const nextAbort = new AbortController();
+    void streamingClient
+      .startDictationStream(
+        { language: recording.options.language ?? 'tr' },
+        { signal: nextAbort.signal, timeoutMs: 8_000 }
+      )
+      .then((res) => {
+        if (
+          recording.stopped ||
+          this.active !== recording ||
+          recording.streamingRestartGen !== restartGen
+        ) {
+          if (res?.success) {
+            void streamingClient
+              .cancelDictationStream({ sessionId: res.data.sessionId })
+              .catch(() => {});
+          }
+          return;
+        }
+        if (!res?.success) return;
+
+        const freshStream: ActiveStreamingDictation = {
+          client: streamingClient,
+          sessionId: res.data.sessionId,
+          sampleRate: res.data.sampleRate || TARGET_SAMPLE_RATE,
+          abort: nextAbort,
+          pcmQueue: [],
+          queuedSamples: 0,
+          inFlight: null,
+          lastLiveText: '',
+          failed: false,
+        };
+        if (recording.totalSamples > 0 && recording.chunks.length > 0) {
+          for (const chunk of recording.chunks) {
+            freshStream.pcmQueue.push(chunk);
+            freshStream.queuedSamples += chunk.length;
+          }
+        }
+        recording.streaming = freshStream;
+        if (freshStream.queuedSamples >= STREAM_DICTATION_CHUNK_SAMPLES) {
+          void this.drainStreamingQueue(recording, freshStream, false);
+        }
+      })
+      .catch(() => {});
+  }
+
+  private finalizeWithOwnerTrim(
+    recording: ActiveRecording,
+    reason: CapturedVoiceClip['reason']
+  ): void {
+    if (recording.stopped) return;
+    recording.stopped = true;
+    const durationMs = Date.now() - recording.startedAt;
+    const merged = concatInt16Chunks(recording.chunks, recording.totalSamples);
+    const trimEnd = Math.min(
+      merged.length,
+      recording.lastOwnerSamples + SPEAKER_OWNER_CUTOFF_MARGIN_SAMPLES
+    );
+    const ownerSlice = trimEnd > 0 ? merged.subarray(0, trimEnd) : merged;
+    const streaming = recording.streaming;
+    if (streaming) {
+      streaming.failed = true;
+      streaming.abort.abort();
+      void streaming.client
+        .cancelDictationStream({ sessionId: streaming.sessionId })
+        .catch(() => {});
+    }
+    this.cleanup(recording);
+    recording.options.onLevel?.(0);
+
+    if (ownerSlice.length === 0) {
+      recording.options.onCancel?.();
+      return;
+    }
+
+    const normalized = normalizeQuietPcm16(ownerSlice);
+    const ownerLiveText = recording.lastOwnerLiveText.trim();
+    recording.options.onComplete({
+      pcm16Base64: int16ToBase64(normalized),
+      sampleRate: TARGET_SAMPLE_RATE,
+      durationMs,
+      hadSpeech: true,
+      reason,
+      ...(ownerLiveText ? { liveTranscript: ownerLiveText } : {}),
+    });
   }
 
   private async finalizeStreaming(
@@ -851,8 +1167,9 @@ export class HeySovraVoiceRecorder {
         const cleaned =
           cleanDictationText(rawFinal, { removeFillerWords: true }) || rawFinal;
         if (cleaned) {
+          const normalized = normalizeQuietPcm16(merged);
           recording.options.onComplete({
-            pcm16Base64: '',
+            pcm16Base64: int16ToBase64(normalized),
             sampleRate: TARGET_SAMPLE_RATE,
             durationMs,
             hadSpeech: true,
@@ -887,6 +1204,16 @@ export class HeySovraVoiceRecorder {
 
   private finalize(recording: ActiveRecording, reason: CapturedVoiceClip['reason']): void {
     if (recording.stopped) return;
+    if (
+      reason === 'timeout' &&
+      recording.options.verifySpeakerChunk &&
+      recording.speakerState === 'owner' &&
+      recording.trailingForeignHits >= 1 &&
+      recording.lastOwnerSamples > 0
+    ) {
+      this.finalizeWithOwnerTrim(recording, 'timeout');
+      return;
+    }
     recording.stopped = true;
     const durationMs = Date.now() - recording.startedAt;
     const merged = concatInt16Chunks(recording.chunks, recording.totalSamples);
@@ -936,6 +1263,7 @@ export class HeySovraVoiceRecorder {
   }
 
   private cleanup(recording: ActiveRecording): void {
+    recording.streamingRestartGen += 1;
     clearInterval(recording.checkTimer);
     try {
       recording.processorNode.onaudioprocess = null;

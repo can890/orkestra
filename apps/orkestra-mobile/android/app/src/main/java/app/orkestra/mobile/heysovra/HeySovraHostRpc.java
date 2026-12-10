@@ -1092,23 +1092,36 @@ public final class HeySovraHostRpc {
                     .put("pcm16Base64", voiceB64)
                     .put("sampleRate", SPEAKER_PCM_SAMPLE_RATE);
             JSONObject raw = session.call(VERIFY_SPEAKER_PATH, input, 2_000L);
-            if (raw == null) return true;
-            JSONObject payload = raw;
-            if (raw.has("success") && raw.opt("success") instanceof Boolean) {
-                if (!raw.optBoolean("success")) return true;
-                JSONObject data = raw.optJSONObject("data");
-                if (data != null) payload = data;
-            }
-            boolean checked = payload.optBoolean("checked", false);
-            boolean verified = payload.optBoolean("verified", true);
-            if (checked && !verified) {
+            boolean owner = parseVerifySpeakerResult(raw);
+            if (!owner) {
                 logI("verifySpeaker rejected (not the owner's voice)");
-                return false;
             }
+            return owner;
+        } catch (TimeoutException timeout) {
+            logW("verifySpeaker timeout (fail-open)");
             return true;
-        } catch (Exception ignored) {
+        } catch (Exception error) {
+            logW("verifySpeaker error (fail-open): "
+                    + error.getClass().getSimpleName() + ": " + error.getMessage());
             return true;
         }
+    }
+
+    /**
+     * {@code heySovra.verifySpeaker} yanıtını ayrıştırır: kesin yabancı sesse ({@code checked && !verified})
+     * {@code false}, sahibin sesi ya da karar verilemiyorsa {@code true} döner (fail-open).
+     */
+    static boolean parseVerifySpeakerResult(JSONObject raw) {
+        if (raw == null) return true;
+        JSONObject payload = raw;
+        if (raw.has("success") && raw.opt("success") instanceof Boolean) {
+            if (!raw.optBoolean("success")) return true;
+            JSONObject data = raw.optJSONObject("data");
+            if (data != null) payload = data;
+        }
+        boolean checked = payload.optBoolean("checked", false);
+        boolean verified = payload.optBoolean("verified", true);
+        return !(checked && !verified);
     }
 
     static ClaimWakeResult parseClaimWakeResult(JSONObject raw) {

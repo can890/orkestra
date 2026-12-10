@@ -142,4 +142,122 @@ public class HeySovraSpeakerLockTest {
         assertEquals(10, out.size());
         assertArrayEquals(new byte[] {1, 0, 2, 0, 3, 0, 4, 0, 1, 0}, out.toByteArray());
     }
+
+    @Test
+    public void tailAndHeadPcmSliceAlignEvenAndHandleBounds() {
+        assertEquals(0, HeySovraWakeService.tailPcmSlice(null, 16).length);
+        assertEquals(0, HeySovraWakeService.tailPcmSlice(new byte[0], 16).length);
+        assertEquals(0, HeySovraWakeService.tailPcmSlice(new byte[8], 0).length);
+        assertEquals(0, HeySovraWakeService.tailPcmSlice(new byte[8], -4).length);
+        assertEquals(0, HeySovraWakeService.tailPcmSlice(new byte[8], 1).length);
+
+        assertEquals(0, HeySovraWakeService.headPcmSlice(null, 16).length);
+        assertEquals(0, HeySovraWakeService.headPcmSlice(new byte[0], 16).length);
+        assertEquals(0, HeySovraWakeService.headPcmSlice(new byte[8], 0).length);
+        assertEquals(0, HeySovraWakeService.headPcmSlice(new byte[8], 1).length);
+
+        byte[] even = {1, 2, 3, 4, 5, 6, 7, 8};
+        assertSame(even, HeySovraWakeService.tailPcmSlice(even, 16));
+        assertSame(even, HeySovraWakeService.headPcmSlice(even, 16));
+        assertArrayEquals(new byte[] {5, 6, 7, 8}, HeySovraWakeService.tailPcmSlice(even, 4));
+        assertArrayEquals(new byte[] {5, 6, 7, 8}, HeySovraWakeService.tailPcmSlice(even, 5));
+        assertArrayEquals(new byte[] {1, 2, 3, 4}, HeySovraWakeService.headPcmSlice(even, 4));
+        assertArrayEquals(new byte[] {1, 2, 3, 4}, HeySovraWakeService.headPcmSlice(even, 5));
+
+        // Tek uzunluklu PCM dizisi: son yarım örnek (9) kırpılır, çift bayt hizası korunur.
+        byte[] odd = {1, 2, 3, 4, 5, 6, 7, 8, 9};
+        assertArrayEquals(new byte[] {1, 2, 3, 4, 5, 6, 7, 8}, HeySovraWakeService.tailPcmSlice(odd, 16));
+        assertArrayEquals(new byte[] {5, 6, 7, 8}, HeySovraWakeService.tailPcmSlice(odd, 4));
+        assertArrayEquals(new byte[] {1, 2, 3, 4, 5, 6, 7, 8}, HeySovraWakeService.headPcmSlice(odd, 16));
+        assertArrayEquals(new byte[] {1, 2, 3, 4}, HeySovraWakeService.headPcmSlice(odd, 4));
+    }
+
+    @Test
+    public void trailingSpeakerTrackerCutsOffAfterTwoConsecutiveForeignHitsAndTrimsPcm() {
+        HeySovraWakeService.TrailingSpeakerTracker tracker = new HeySovraWakeService.TrailingSpeakerTracker();
+        assertFalse(tracker.shouldTriggerTrailingCheck(64_000, false));
+
+        tracker.onOwnerVerified("ışıkları", 24_000);
+        assertFalse(tracker.shouldTriggerTrailingCheck(30_000, false));
+        assertFalse(tracker.shouldTriggerTrailingCheck(40_000, true));
+        assertTrue(tracker.shouldTriggerTrailingCheck(40_000, false));
+
+        // Sahip konuşmaya devam ediyor -> kontrol noktası ve metin ilerler.
+        assertFalse(tracker.onTrailingResult(true, "ışıkları kapat", 48_000));
+        assertEquals("ışıkları kapat", tracker.lastOwnerText);
+        assertEquals(48_000, tracker.lastOwnerPcmLen);
+        assertFalse(tracker.hasTrailingForeign());
+
+        // Sonraki adım gelmeden yeni kontrol tetiklenmez.
+        assertFalse(tracker.shouldTriggerTrailingCheck(60_000, false));
+        assertTrue(tracker.shouldTriggerTrailingCheck(64_000, false));
+
+        // 1. yabancı pencere (TV): henüz kesmez ama hasTrailingForeign true olur.
+        assertFalse(tracker.onTrailingResult(false, "ışıkları kapat son dakika", 64_000));
+        assertTrue(tracker.hasTrailingForeign());
+        assertEquals("ışıkları kapat", tracker.lastOwnerText);
+        assertEquals(48_000, tracker.lastOwnerPcmLen);
+
+        // 2. ardışık yabancı pencere: hemen keser, sahip metnini ve kırpılmış PCM'i korur.
+        assertFalse(tracker.shouldTriggerTrailingCheck(70_000, false));
+        assertTrue(tracker.shouldTriggerTrailingCheck(80_000, false));
+        assertTrue(tracker.onTrailingResult(false, "ışıkları kapat son dakika haberleri", 80_000));
+        assertEquals("ışıkları kapat", tracker.lastOwnerText);
+
+        byte[] fullPcm = new byte[120_000];
+        for (int i = 0; i < fullPcm.length; i++) fullPcm[i] = (byte) (i % 127);
+        byte[] trimmed = tracker.trimmedOwnerPcm(fullPcm);
+        assertEquals(48_000 + HeySovraWakeService.TrailingSpeakerTracker.OWNER_TAIL_MARGIN_BYTES, trimmed.length);
+        assertEquals(fullPcm[0], trimmed[0]);
+        assertEquals(fullPcm[trimmed.length - 1], trimmed[trimmed.length - 1]);
+    }
+
+    @Test
+    public void trailingSpeakerTrackerResetsForeignStreakWhenOwnerResumes() {
+        HeySovraWakeService.TrailingSpeakerTracker tracker = new HeySovraWakeService.TrailingSpeakerTracker();
+        tracker.onOwnerVerified("yarın hava", 24_000);
+
+        // Kısa TV araya girmesi (1 yabancı vuruş): kesilmez.
+        assertFalse(tracker.onTrailingResult(false, "yarın hava reklam", 40_000));
+        assertTrue(tracker.hasTrailingForeign());
+        assertEquals(1, tracker.trailingForeignHits);
+
+        // Sahip devam ediyor: yabancı sayacı sıfırlanır.
+        assertFalse(tracker.onTrailingResult(true, "yarın hava nasıl olacak", 56_000));
+        assertFalse(tracker.hasTrailingForeign());
+        assertEquals(0, tracker.trailingForeignHits);
+        assertEquals("yarın hava nasıl olacak", tracker.lastOwnerText);
+        assertEquals(56_000, tracker.lastOwnerPcmLen);
+
+        // Tekrar tek bir yabancı vuruş yine kesmemeli.
+        assertFalse(tracker.onTrailingResult(false, "yarın hava nasıl olacak tv", 72_000));
+        assertEquals(1, tracker.trailingForeignHits);
+
+        tracker.reset();
+        assertFalse(tracker.ownerVerified);
+        assertEquals("", tracker.lastOwnerText);
+        assertEquals(0, tracker.trailingForeignHits);
+    }
+
+    @Test
+    public void verifySpeakerResultParsingRespectsCheckedAndFailOpen() throws Exception {
+        JSONObject rejectedWrapped = new JSONObject()
+                .put("success", true)
+                .put("data", new JSONObject().put("checked", true).put("verified", false));
+        assertFalse(HeySovraHostRpc.parseVerifySpeakerResult(rejectedWrapped));
+
+        JSONObject rejectedFlat = new JSONObject().put("checked", true).put("verified", false);
+        assertFalse(HeySovraHostRpc.parseVerifySpeakerResult(rejectedFlat));
+
+        JSONObject verified = new JSONObject()
+                .put("success", true)
+                .put("data", new JSONObject().put("checked", true).put("verified", true));
+        assertTrue(HeySovraHostRpc.parseVerifySpeakerResult(verified));
+
+        // checked=false veya hata yanıtı fail-open olmalı (asistan kilitlenmez).
+        JSONObject unchecked = new JSONObject().put("checked", false).put("verified", false);
+        assertTrue(HeySovraHostRpc.parseVerifySpeakerResult(unchecked));
+        assertTrue(HeySovraHostRpc.parseVerifySpeakerResult(new JSONObject().put("success", false)));
+        assertTrue(HeySovraHostRpc.parseVerifySpeakerResult(null));
+    }
 }

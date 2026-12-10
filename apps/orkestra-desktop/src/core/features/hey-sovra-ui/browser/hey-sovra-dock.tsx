@@ -23,7 +23,7 @@ import {
   type StreamingDictationClient,
 } from './hey-sovra-voice';
 import { getHeySovraClient } from './heySovra-client';
-import { isForeignVoiceClip } from './speaker-lock-check';
+import { checkSpeakerPcm, isForeignVoiceClip } from './speaker-lock-check';
 import {
   DEFAULT_HEY_SOVRA_STATE,
   type HeySovraAttachment,
@@ -438,7 +438,10 @@ export function HeySovraDock({
   }, []);
 
   const handleVoiceClipComplete = useCallback(
-    async (clip: CapturedVoiceClip, meta?: { fromAutoRelisten?: boolean }) => {
+    async (
+      clip: CapturedVoiceClip,
+      meta?: { fromAutoRelisten?: boolean; fromVoiceWake?: boolean }
+    ) => {
       recordingSessionRef.current += 1;
       partialInFlightRef.current = false;
       setInterimTranscript('');
@@ -449,13 +452,17 @@ export function HeySovraDock({
       clearAutoRelisten();
       userTypingRef.current = false;
 
-      // Cevaptan sonra kendiliğinden açılan mikrofona TV/başka biri konuştuysa ekrana yazmadan
-      // sessizce yok say ve kullanıcıyı dinlemeye devam et (en fazla 3 kez).
-      if (meta?.fromAutoRelisten && (await isForeignVoiceClip(clip, stateRef.current))) {
-        foreignVoiceSkipsRef.current += 1;
-        if (mountedRef.current && foreignVoiceSkipsRef.current <= 3 && !userTypingRef.current) {
-          scheduleAutoRelistenRef.current();
-          return;
+      // Cevaptan sonra kendiliğinden açılan veya sesli uyandırmayla başlayan mikrofona
+      // TV/başka biri konuştuysa ekrana yazmadan sessizce yok say; otomatik yeniden dinlemede
+      // kullanıcıyı dinlemeye devam et (en fazla 3 kez).
+      const enforceSpeakerLock = Boolean(meta?.fromAutoRelisten || meta?.fromVoiceWake);
+      if (enforceSpeakerLock && (await isForeignVoiceClip(clip, stateRef.current))) {
+        if (meta?.fromAutoRelisten) {
+          foreignVoiceSkipsRef.current += 1;
+          if (mountedRef.current && foreignVoiceSkipsRef.current <= 3 && !userTypingRef.current) {
+            scheduleAutoRelistenRef.current();
+            return;
+          }
         }
         foreignVoiceSkipsRef.current = 0;
         if (mountedRef.current) {
@@ -611,126 +618,140 @@ export function HeySovraDock({
     [cancelBackendListen, clearAutoRelisten, playReplyAudio]
   );
 
-  const startRecording = useCallback(async (options?: { fromAutoRelisten?: boolean }) => {
-    // Düğmeye doğrudan bağlandığında ilk argüman tıklama olayıdır; yalnız açık bayrağa güven.
-    const fromAutoRelisten =
-      typeof options === 'object' && options !== null && options.fromAutoRelisten === true;
-    const hideLiveUntilVerified =
-      fromAutoRelisten &&
-      stateRef.current.speakerLockEnabled === true &&
-      stateRef.current.speakerEnrolled === true;
-    if (!fromAutoRelisten) {
-      foreignVoiceSkipsRef.current = 0;
-    }
-    setLocalError(null);
-    clearAutoRelisten();
-    playerRef.current?.stop();
+  const startRecording = useCallback(
+    async (options?: { fromAutoRelisten?: boolean; fromVoiceWake?: boolean }) => {
+      // Düğmeye doğrudan bağlandığında ilk argüman tıklama olayıdır; yalnız açık bayrağa güven.
+      const fromAutoRelisten =
+        typeof options === 'object' && options !== null && options.fromAutoRelisten === true;
+      const fromVoiceWake =
+        typeof options === 'object' && options !== null && options.fromVoiceWake === true;
+      const enforceSpeakerLock =
+        (fromAutoRelisten || fromVoiceWake) &&
+        stateRef.current.speakerLockEnabled === true &&
+        stateRef.current.speakerEnrolled === true;
+      if (!fromAutoRelisten) {
+        foreignVoiceSkipsRef.current = 0;
+      }
+      setLocalError(null);
+      clearAutoRelisten();
+      playerRef.current?.stop();
 
-    const sessionId = ++recordingSessionRef.current;
-    partialInFlightRef.current = false;
-    setInterimTranscript('');
-
-    // Elle mikrofon açılırken arka plan uyandırma servisinin çift tetiklenmesini bastır.
-    void getHeySovraClient()
-      .then((client) => {
-        const extras = client as unknown as OptionalClientExtras;
-        if (typeof extras.suppressDaemon === 'function') {
-          return extras.suppressDaemon({ ms: DEFAULT_MAX_CLIP_MS + 1_500 });
-        }
-        return undefined;
-      })
-      .catch(() => {});
-
-    let cancelNotified = false;
-    const notifyCancelOnce = () => {
-      if (cancelNotified) return;
-      cancelNotified = true;
-      cancelBackendListen();
-    };
-
-    const streamingClient =
-      injectedStreamingClient !== undefined
-        ? injectedStreamingClient
-        : await resolveOptionalStreamingDictationClient();
-
-    if (recordingSessionRef.current !== sessionId || !mountedRef.current) {
-      return;
-    }
-
-    const started = await recorderRef.current?.start({
-      streamingClient,
-      onLevel: (level) => setAudioLevel(level),
-      onLiveTranscript: (liveText) => {
-        if (
-          !hideLiveUntilVerified &&
-          mountedRef.current &&
-          recordingSessionRef.current === sessionId &&
-          liveText.trim()
-        ) {
-          setInterimTranscript(liveText.trim());
-        }
-      },
-      onPartialPcm: (pcmBase64) => {
-        if (hideLiveUntilVerified) return;
-        if (partialInFlightRef.current || recordingSessionRef.current !== sessionId) return;
-        partialInFlightRef.current = true;
-        void getHeySovraClient()
-          .then((client) => {
-            const extras = client as unknown as OptionalClientExtras;
-            if (typeof extras.transcribePartial !== 'function') return undefined;
-            return extras.transcribePartial({
-              pcmBase64,
-              sampleRate: TARGET_SAMPLE_RATE,
-              channel: DESKTOP_CHANNEL,
-            });
-          })
-          .then((partial) => {
-            if (
-              mountedRef.current &&
-              recordingSessionRef.current === sessionId &&
-              isRecordingRef.current &&
-              partial?.text?.trim()
-            ) {
-              setInterimTranscript(partial.text.trim());
-            }
-          })
-          .catch(() => {})
-          .finally(() => {
-            partialInFlightRef.current = false;
-          });
-      },
-      onComplete: (clip) => {
-        void handleVoiceClipComplete(clip, { fromAutoRelisten });
-      },
-      onCancel: () => {
-        recordingSessionRef.current += 1;
-        partialInFlightRef.current = false;
-        setInterimTranscript('');
-        setIsRecording(false);
-        setAudioLevel(0);
-        notifyCancelOnce();
-      },
-      onError: (message) => {
-        recordingSessionRef.current += 1;
-        partialInFlightRef.current = false;
-        setInterimTranscript('');
-        setIsRecording(false);
-        setAudioLevel(0);
-        setLocalError(message);
-        notifyCancelOnce();
-      },
-    });
-    if (started) {
-      setIsRecording(true);
-    } else {
-      recordingSessionRef.current += 1;
+      const sessionId = ++recordingSessionRef.current;
       partialInFlightRef.current = false;
       setInterimTranscript('');
-      setIsRecording(false);
-      setAudioLevel(0);
-      notifyCancelOnce();
-    }
-  }, [cancelBackendListen, clearAutoRelisten, handleVoiceClipComplete, injectedStreamingClient]);
+
+      // Elle mikrofon açılırken arka plan uyandırma servisinin çift tetiklenmesini bastır.
+      void getHeySovraClient()
+        .then((client) => {
+          const extras = client as unknown as OptionalClientExtras;
+          if (typeof extras.suppressDaemon === 'function') {
+            return extras.suppressDaemon({ ms: DEFAULT_MAX_CLIP_MS + 1_500 });
+          }
+          return undefined;
+        })
+        .catch(() => {});
+
+      let cancelNotified = false;
+      const notifyCancelOnce = () => {
+        if (cancelNotified) return;
+        cancelNotified = true;
+        cancelBackendListen();
+      };
+
+      const streamingClient =
+        injectedStreamingClient !== undefined
+          ? injectedStreamingClient
+          : await resolveOptionalStreamingDictationClient();
+
+      if (recordingSessionRef.current !== sessionId || !mountedRef.current) {
+        return;
+      }
+
+      const started = await recorderRef.current?.start({
+        streamingClient,
+        ...(enforceSpeakerLock
+          ? {
+              verifySpeakerChunk: (pcm16Base64: string, sampleRate: number) =>
+                checkSpeakerPcm(pcm16Base64, sampleRate, stateRef.current),
+              onSpeakerStateChange: (speakerState: 'pending' | 'owner' | 'foreign') => {
+                if (
+                  speakerState === 'foreign' &&
+                  mountedRef.current &&
+                  recordingSessionRef.current === sessionId
+                ) {
+                  setInterimTranscript('');
+                }
+              },
+            }
+          : {}),
+        onLevel: (level) => setAudioLevel(level),
+        onLiveTranscript: (liveText) => {
+          if (mountedRef.current && recordingSessionRef.current === sessionId && liveText.trim()) {
+            setInterimTranscript(liveText.trim());
+          }
+        },
+        onPartialPcm: (pcmBase64) => {
+          if (partialInFlightRef.current || recordingSessionRef.current !== sessionId) return;
+          partialInFlightRef.current = true;
+          void getHeySovraClient()
+            .then((client) => {
+              const extras = client as unknown as OptionalClientExtras;
+              if (typeof extras.transcribePartial !== 'function') return undefined;
+              return extras.transcribePartial({
+                pcmBase64,
+                sampleRate: TARGET_SAMPLE_RATE,
+                channel: DESKTOP_CHANNEL,
+              });
+            })
+            .then((partial) => {
+              if (
+                mountedRef.current &&
+                recordingSessionRef.current === sessionId &&
+                isRecordingRef.current &&
+                partial?.text?.trim()
+              ) {
+                setInterimTranscript(partial.text.trim());
+              }
+            })
+            .catch(() => {})
+            .finally(() => {
+              partialInFlightRef.current = false;
+            });
+        },
+        onComplete: (clip) => {
+          void handleVoiceClipComplete(clip, { fromAutoRelisten, fromVoiceWake });
+        },
+        onCancel: () => {
+          recordingSessionRef.current += 1;
+          partialInFlightRef.current = false;
+          setInterimTranscript('');
+          setIsRecording(false);
+          setAudioLevel(0);
+          notifyCancelOnce();
+        },
+        onError: (message) => {
+          recordingSessionRef.current += 1;
+          partialInFlightRef.current = false;
+          setInterimTranscript('');
+          setIsRecording(false);
+          setAudioLevel(0);
+          setLocalError(message);
+          notifyCancelOnce();
+        },
+      });
+      if (started) {
+        setIsRecording(true);
+      } else {
+        recordingSessionRef.current += 1;
+        partialInFlightRef.current = false;
+        setInterimTranscript('');
+        setIsRecording(false);
+        setAudioLevel(0);
+        notifyCancelOnce();
+      }
+    },
+    [cancelBackendListen, clearAutoRelisten, handleVoiceClipComplete, injectedStreamingClient]
+  );
 
   const scheduleAutoRelisten = useCallback(() => {
     if (autoRelistenTimerRef.current) {
@@ -991,6 +1012,7 @@ export function HeySovraDock({
 
             if (event.state) {
               const incomingState = event.state;
+              stateRef.current = mergeIncomingState(stateRef.current, incomingState);
               setState((prev) => mergeIncomingState(prev, incomingState));
             }
             if (event.type === 'reply' || event.type === 'task-dispatched') {
@@ -1029,7 +1051,9 @@ export function HeySovraDock({
               setOpen(true);
               setLocalError(null);
               if (event.autoListen === true && !event.daemonCapturing) {
-                void startRecording();
+                void startRecording({
+                  fromVoiceWake: event.wakeSource === 'daemon' || event.wakeSource === 'wake-mac',
+                });
               }
               return;
             }
