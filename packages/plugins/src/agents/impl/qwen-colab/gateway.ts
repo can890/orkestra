@@ -60,6 +60,14 @@ export interface ColabAiGatewayOptions {
   upstreamPort: number;
   /** Yüklü model görsel okuyamıyorsa true; görseller bu durumda ayıklanır. */
   shouldStripImages: (requestedModel: string | undefined) => boolean | Promise<boolean>;
+  /**
+   * İsteğe eklenecek alanlar (ör. llama-server'ın istek başına `lora` ayarı). Böylece her
+   * sohbet kendi sürümüyle (Orijinal/Sansürsüz) çalışır ve sunucunun istem önbelleği her
+   * sürümün okuduğu talimatı ayrı saklar; sürümler arasında gidip gelmek baştan okuma gerektirmez.
+   */
+  extraFields?: (
+    requestedModel: string | undefined
+  ) => Record<string, unknown> | null | Promise<Record<string, unknown> | null>;
   port?: number;
 }
 
@@ -95,16 +103,34 @@ async function prepareBody(
   } catch {
     return raw;
   }
-  const model = isObject(parsed) && typeof parsed.model === 'string' ? parsed.model : undefined;
+  if (!isObject(parsed)) return raw;
+  const model = typeof parsed.model === 'string' ? parsed.model : undefined;
+  let changed = false;
+  let body: Json = parsed;
   let strip = false;
   try {
     strip = await options.shouldStripImages(model);
   } catch {
     strip = false;
   }
-  if (!strip) return raw;
-  const result = stripImagesFromRequestBody(parsed);
-  return result.removed > 0 ? Buffer.from(JSON.stringify(result.body), 'utf8') : raw;
+  if (strip) {
+    const result = stripImagesFromRequestBody(body);
+    if (result.removed > 0) {
+      body = result.body as Json;
+      changed = true;
+    }
+  }
+  let extra: Record<string, unknown> | null = null;
+  try {
+    extra = options.extraFields ? await options.extraFields(model) : null;
+  } catch {
+    extra = null;
+  }
+  if (extra && Object.keys(extra).length > 0 && Array.isArray(body.messages)) {
+    body = { ...body, ...extra };
+    changed = true;
+  }
+  return changed ? Buffer.from(JSON.stringify(body), 'utf8') : raw;
 }
 
 export function createColabAiGatewayServer(options: ColabAiGatewayOptions): http.Server {

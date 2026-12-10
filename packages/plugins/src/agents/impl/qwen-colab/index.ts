@@ -155,11 +155,26 @@ export async function shouldStripColabImages(requestedModel: string | undefined)
   return Boolean(requestedModel && familyFromModelId(requestedModel) === 'deepseek');
 }
 
+/**
+ * DeepSeek'te sansürsüz yama sunucuda hep yüklü durur; hangi sürümün kullanılacağı her istekte
+ * ayrıca söylenir (sohbette seçilen model adından). Sunucu her sürümün okuduğu talimatı
+ * kendi istem önbelleğinde ayrı tuttuğu için geçişte baştan okuma yapılmaz ve aynı anda biri
+ * Orijinal biri Sansürsüz iki sohbet birbirini bozmaz.
+ */
+export function colabRequestExtraFields(
+  requestedModel: string | undefined
+): Record<string, unknown> | null {
+  if (getColabQwenStatus().family !== 'deepseek' || !requestedModel) return null;
+  const scale = variantFromModelId(requestedModel) === 'uncensored' ? 1 : 0;
+  return { lora: [{ id: 0, scale }] };
+}
+
 export function buildQwenColabEnv(env: Record<string, string> | undefined): Record<string, string> {
   // Görselleri görsel okuyamayan modellerden ayıklayan yerel ara katman (bkz. gateway.ts).
   ensureColabAiGateway({
     upstreamPort: COLAB_QWEN_PORT,
     shouldStripImages: shouldStripColabImages,
+    extraFields: colabRequestExtraFields,
   });
   return {
     CLAUDE_CONFIG_DIR: join(env?.HOME || homedir(), '.orkestra', 'qwen-colab-claude'),

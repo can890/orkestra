@@ -112,6 +112,34 @@ describe('createColabAiGatewayServer', () => {
     expect(received[0]).toBe(body);
   });
 
+  it('adds per-request fields such as the LoRA edition', async () => {
+    const received: string[] = [];
+    const upstream = http.createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on('data', (c: Buffer) => chunks.push(c));
+      req.on('end', () => {
+        received.push(Buffer.concat(chunks).toString('utf8'));
+        res.end('{}');
+      });
+    });
+    const upstreamPort = await listen(upstream);
+    const gatewayPort = await listen(
+      createColabAiGatewayServer({
+        upstreamPort,
+        shouldStripImages: () => false,
+        extraFields: (model) => ({ lora: [{ id: 0, scale: model === 'unc' ? 1 : 0 }] }),
+      })
+    );
+    await (
+      await fetch(`http://127.0.0.1:${gatewayPort}/v1/messages`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ model: 'unc', messages: [{ role: 'user', content: 'hi' }] }),
+      })
+    ).text();
+    expect(JSON.parse(received[0] ?? '{}').lora).toEqual([{ id: 0, scale: 1 }]);
+  });
+
   it('answers with an Anthropic-style error when the tunnel is down', async () => {
     const closed = http.createServer();
     const deadPort = await listen(closed);

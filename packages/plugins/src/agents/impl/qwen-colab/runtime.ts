@@ -1772,6 +1772,21 @@ ls ${quantDir}/${DS4_SHARD_PREFIX}-00001-of-00006.gguf | head -1
   // gücüyle değişir, model yeniden yüklenmez. Görsel modülü (mmproj) ekran görüntülerini okur.
   const loraScale = variant === 'uncensored' ? '1.0' : '0.0';
   const baseUrl = `http://127.0.0.1:${COLAB_QWEN_PORT}`;
+  // Engram tabloları her token için diskten okunur; tamamı bellekte değilse okuma saniyede
+  // ~60 tokena düşüyor (ekran kartı boş bekler). Gövde zaten ekran kartında olduğu için
+  // onun disk önbelleğini bırakıp Engram'ı baştan sona okuyarak belleğe alırız.
+  const preheat = `cat > /content/ds41-preheat.sh <<'PREHEAT'
+python3 - <<'PY'
+import glob, os
+for f in glob.glob("${quantDir}/${DS4_SHARD_PREFIX}-0000[1-5]-of-00006.gguf") + ["${DS4_REMOTE_DIR}/${DS4_MMPROJ_FILE}"]:
+    try:
+        fd = os.open(f, os.O_RDONLY); os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED); os.close(fd)
+    except OSError:
+        pass
+PY
+dd if=${DS4_REMOTE_DIR}/${DS4_ENGRAM_FILE} of=/dev/null bs=64M 2>&1 | tail -1
+PREHEAT
+pgrep -f ds41-preheat.sh >/dev/null || nohup bash /content/ds41-preheat.sh > /content/ds41-preheat.log 2>&1 < /dev/null &`;
   const launch = await runColabSshCommand(colabBin, mainSession(), ['bash'], {
     timeoutMs: 1_200_000,
     input: `set_edition() {
@@ -1785,7 +1800,10 @@ if curl -sf ${baseUrl}/v1/models 2>/dev/null | grep -q '"${DS4_SERVER_ALIAS}"'; 
   OUT=$(set_edition)
   echo "$OUT"
   # Yamasız eski sunucuda Orijinal zaten doğru; Sansürsüz için yamalı yeniden başlat.
-  if echo "$OUT" | grep -q EDITION_SET || [ "${variant}" = "original" ]; then echo READY; exit 0; fi
+  if echo "$OUT" | grep -q EDITION_SET || [ "${variant}" = "original" ]; then
+${preheat}
+    echo READY; exit 0
+  fi
 fi
 pkill -x llama-server || true
 sleep 2
@@ -1794,6 +1812,7 @@ nohup ${DS4_ENGINE_DIR}/build/bin/llama-server \\
   --lora ${DS4_REMOTE_DIR}/${COLAB_DS4_LORA_FILE} --lora-init-without-apply \\
   --mmproj ${DS4_REMOTE_DIR}/${DS4_MMPROJ_FILE} \\
   --fit on -fa on -b 4096 -ub 4096 \\
+  --cache-ram 16384 \\
   -c ${COLAB_DS4_CONTEXT_WINDOW} \\
   -np 1 \\
   --host 127.0.0.1 --port ${COLAB_QWEN_PORT} \\
@@ -1801,7 +1820,11 @@ nohup ${DS4_ENGINE_DIR}/build/bin/llama-server \\
   --jinja \\
   > /content/llama-server.log 2>&1 < /dev/null &
 for i in $(seq 1 360); do
-  if curl -sf ${baseUrl}/health | grep -q ok; then set_edition; echo READY; exit 0; fi
+  if curl -sf ${baseUrl}/health | grep -q ok; then
+    set_edition
+${preheat}
+    echo READY; exit 0
+  fi
   if ! pgrep -x llama-server >/dev/null; then tail -n 30 /content/llama-server.log; exit 1; fi
   sleep 3
 done
