@@ -801,6 +801,12 @@ public final class WatchWakeService extends Service {
                                     inSpeech = false;
                                     speechBuf.reset();
                                     preRoll.clear();
+                                    if (!awaitWatchClaim()) {
+                                        Log.i(TAG, "Near-miss wake rejected before opening watch UI");
+                                        activeClaim = null;
+                                        continue;
+                                    }
+                                    activeClaim = null;
                                     wakeScreenBright(14_000L);
                                     bringWatchUiToFront("Hey Sovra", true);
                                     runLocalCommandSession(recorder, block, noiseFloor, local, null, "", "", true);
@@ -1198,9 +1204,17 @@ public final class WatchWakeService extends Service {
         cancelCurrentCaptureRequested = false;
         finishCurrentCaptureRequested = false;
         if (wakeSession != null) {
+            startWatchClaim(lastWakeScoreDb);
+            if (!awaitWatchClaim()) {
+                Log.i(TAG, "Local wake rejected before opening watch UI");
+                activeClaim = null;
+                wakeSession.release();
+                WatchMainActivity.wakeYieldedAtMs = System.currentTimeMillis();
+                return;
+            }
+            activeClaim = null;
             wakeScreenBright(14_000L);
             bringWatchUiToFront("Hey Sovra", true);
-            startWatchClaim(lastWakeScoreDb);
         } else if (activeClaim == null) {
             // Elle başlatılan dinleme: hakemlik yok, sahip-ses doğrulaması da gerekmez.
             sessionSpeakerLock = false;

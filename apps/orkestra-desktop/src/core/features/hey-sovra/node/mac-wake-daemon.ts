@@ -751,11 +751,27 @@ export class MacWakeDaemonController {
   // --- "Yalnızca benim sesim" (ses parmak izi) ------------------------------------------
 
   private async resolveSpeakerGate(): Promise<{ pythonPath: string; scriptPath: string } | null> {
-    if (this.platform !== 'darwin') return null;
+    if (this.platform !== 'darwin' && this.platform !== 'linux') return null;
     const daemonScript = await this.resolveWakeDaemonScript();
-    if (!daemonScript) return null;
-    const scriptPath = join(dirname(daemonScript), 'speaker_gate.py');
-    if (!(await this.fs.exists(scriptPath))) return null;
+    const candidates = [
+      daemonScript ? join(dirname(daemonScript), 'speaker_gate.py') : null,
+      this.options.resourcesPath
+        ? join(this.options.resourcesPath, 'hey-sovra', 'speaker_gate.py')
+        : null,
+      this.options.appPath
+        ? join(this.options.appPath, 'resources', 'hey-sovra', 'speaker_gate.py')
+        : null,
+      join(this.options.userDataDir, 'hey-sovra', 'speaker_gate.py'),
+    ].filter((entry): entry is string => Boolean(entry));
+
+    let scriptPath: string | null = null;
+    for (const candidate of candidates) {
+      if (await this.fs.exists(candidate)) {
+        scriptPath = candidate;
+        break;
+      }
+    }
+    if (!scriptPath) return null;
     const pythonPath = await this.resolvePythonPath();
     if (!pythonPath) return null;
     return { pythonPath, scriptPath };
@@ -807,6 +823,9 @@ export class MacWakeDaemonController {
    * arka plan servisi hiçbir sese tepki vermez (kullanıcı "Hey Sovra" da diyecek).
    */
   async enrollSpeaker(seconds: number): Promise<SpeakerEnrollResult> {
+    if (this.platform !== 'darwin') {
+      return { ok: false, enrolled: false, error: 'Ses tanıtma yalnızca Mac üzerinde yapılır.' };
+    }
     const clamped = Math.min(40, Math.max(8, Math.round(seconds)));
     // Model ilk seferde indirilir (~28 MB); kayıt ondan sonra başlar.
     try {
