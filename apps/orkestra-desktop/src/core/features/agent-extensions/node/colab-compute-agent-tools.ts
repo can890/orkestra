@@ -462,7 +462,22 @@ export type ColabComputeAgentToolsDeps = {
   tools: AgentToolsBridgeHost;
   logger: Logger;
   actions?: Partial<ColabComputeActions>;
+  /** Aracı çağıran sohbetin sağlayıcısı (ör. 'qwen-colab'); bilinmiyorsa null. */
+  resolveConversationProvider?: (conversationId: string) => Promise<string | null>;
 };
+
+/** Colab'daki yapay zekâ modelinde (llama-server) çalışan sağlayıcı. */
+const COLAB_AI_PROVIDER_ID = 'qwen-colab';
+
+export const COLAB_SELF_STOP_REFUSAL =
+  'Refused: this conversation itself runs on the Colab AI model (llama-server). Stopping or switching the AI engine or the Colab machine would shut down your own model mid-task and the chat would fail with an API error. Keep the AI running; run compute jobs alongside it. If the user explicitly wants the AI or the machine stopped, tell them to do it from the Colab panel or from another chat.';
+
+/** Colab modelinde çalışan bir ajanın kendi motorunu/makinesini kapatacak çağrısı mı? */
+function isSelfStoppingCall(name: string, args: Record<string, unknown>): boolean {
+  if (name === 'colab_ai_control') return args.action === 'stop' || args.action === 'switch';
+  if (name === 'colab_machine_control') return args.action === 'stop';
+  return false;
+}
 
 export class ColabComputeAgentTools implements ConversationMcpServerProvider {
   private readonly tokens = new Map<string, string>();
@@ -529,6 +544,14 @@ export class ColabComputeAgentTools implements ConversationMcpServerProvider {
     this.deps.logger.debug('Orkestra Colab aracı çağrıldı', { conversationId, tool: name });
 
     try {
+      if (isSelfStoppingCall(name, args) && (await this.runsOnColabAi(conversationId))) {
+        this.deps.logger.warn('Colab modelindeki sohbetin kendi motorunu kapatması engellendi', {
+          conversationId,
+          tool: name,
+          action: args.action,
+        });
+        return failure(COLAB_SELF_STOP_REFUSAL);
+      }
       switch (name) {
         case 'colab_status':
           return await this.runStatus(args);
@@ -700,6 +723,16 @@ export class ColabComputeAgentTools implements ConversationMcpServerProvider {
       ...(timeoutResult.value !== undefined ? { timeoutSec: timeoutResult.value } : {}),
     });
     return jsonText(result);
+  }
+
+  private async runsOnColabAi(conversationId: string): Promise<boolean> {
+    if (!this.deps.resolveConversationProvider) return false;
+    try {
+      const provider = await this.deps.resolveConversationProvider(conversationId);
+      return provider?.trim() === COLAB_AI_PROVIDER_ID;
+    } catch {
+      return false;
+    }
   }
 
   private async runAiControl(args: Record<string, unknown>): Promise<AgentToolCallResult> {

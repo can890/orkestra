@@ -3,6 +3,7 @@ import type { AddressInfo } from 'node:net';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   COLAB_IMAGE_PLACEHOLDER,
+  COLAB_THINKING_BUDGET_MESSAGE,
   createColabAiGatewayServer,
   stripImagesFromRequestBody,
 } from './gateway';
@@ -137,7 +138,105 @@ describe('createColabAiGatewayServer', () => {
         body: JSON.stringify({ model: 'unc', messages: [{ role: 'user', content: 'hi' }] }),
       })
     ).text();
-    expect(JSON.parse(received[0] ?? '{}').lora).toEqual([{ id: 0, scale: 1 }]);
+    // llama-server /v1/messages gövdesinde yalnız extra_params içindeki llama.cpp ayarlarını okur.
+    expect(JSON.parse(received[0] ?? '{}').extra_params.lora).toEqual([{ id: 0, scale: 1 }]);
+  });
+
+  async function captureUpstream() {
+    const received: string[] = [];
+    const upstream = http.createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on('data', (c: Buffer) => chunks.push(c));
+      req.on('end', () => {
+        received.push(Buffer.concat(chunks).toString('utf8'));
+        res.end('{}');
+      });
+    });
+    return { received, upstreamPort: await listen(upstream) };
+  }
+
+  it('caps the thinking budget, keeping a smaller client budget', async () => {
+    const { received, upstreamPort } = await captureUpstream();
+    const gatewayPort = await listen(
+      createColabAiGatewayServer({
+        upstreamPort,
+        shouldStripImages: () => false,
+        maxThinkingTokens: () => 2048,
+      })
+    );
+    const post = (path: string, body: unknown) =>
+      fetch(`http://127.0.0.1:${gatewayPort}${path}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(body),
+      }).then((r) => r.text());
+    const messages = [{ role: 'user', content: 'selam' }];
+    await post('/v1/messages?beta=true', {
+      model: 'm',
+      messages,
+      thinking: { type: 'enabled', budget_tokens: 31999 },
+    });
+    await post('/v1/messages', { model: 'm', messages, thinking: { type: 'enabled', budget_tokens: 500 } });
+    await post('/v1/messages', { model: 'm', messages });
+    await post('/v1/chat/completions', { model: 'm', messages });
+    await post('/v1/messages', { model: 'm', messages, thinking: { type: 'disabled' } });
+
+    const [big, small, none, openai, disabled] = received.map((r) => JSON.parse(r));
+    expect(big.thinking.budget_tokens).toBe(2048);
+    expect(big.extra_params.thinking_budget_tokens).toBe(2048);
+    expect(big.extra_params.reasoning_budget_message).toBe(COLAB_THINKING_BUDGET_MESSAGE);
+    expect(small.extra_params.thinking_budget_tokens).toBe(500);
+    expect(none.extra_params.thinking_budget_tokens).toBe(2048);
+    expect(openai.thinking_budget_tokens).toBe(2048);
+    expect(disabled.extra_params).toBeUndefined();
+  });
+
+  it('recovers a stopped engine once and retries the request', async () => {
+    const closed = http.createServer();
+    const deadPort = await listen(closed);
+    await new Promise((r) => closed.close(() => r(null)));
+    servers.splice(servers.indexOf(closed), 1);
+
+    let recoverCalls = 0;
+    let revived: http.Server | null = null;
+    const gatewayPort = await listen(
+      createColabAiGatewayServer({
+        upstreamPort: deadPort,
+        shouldStripImages: () => false,
+        recover: async () => {
+          recoverCalls += 1;
+          // Motor aynı porttan geri gelir.
+          revived = http.createServer((_req, res) => res.end('geri geldi'));
+          servers.push(revived);
+          await new Promise<void>((resolve) => revived!.listen(deadPort, '127.0.0.1', () => resolve()));
+          return true;
+        },
+      })
+    );
+    const res = await fetch(`http://127.0.0.1:${gatewayPort}/v1/messages`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'm', messages: [{ role: 'user', content: 'hi' }] }),
+    });
+    expect(res.status).toBe(200);
+    expect(await res.text()).toBe('geri geldi');
+    expect(recoverCalls).toBe(1);
+  });
+
+  it('answers 502 when recovery fails', async () => {
+    const closed = http.createServer();
+    const deadPort = await listen(closed);
+    await new Promise((r) => closed.close(() => r(null)));
+    servers.splice(servers.indexOf(closed), 1);
+    const gatewayPort = await listen(
+      createColabAiGatewayServer({
+        upstreamPort: deadPort,
+        shouldStripImages: () => false,
+        recover: async () => false,
+      })
+    );
+    const res = await fetch(`http://127.0.0.1:${gatewayPort}/health`);
+    expect(res.status).toBe(502);
   });
 
   it('answers with an Anthropic-style error when the tunnel is down', async () => {

@@ -6,6 +6,8 @@ const DEFAULT_COMPUTE_IDLE_TIMEOUT_MINUTES = 30;
 const DEFAULT_AI_IDLE_TIMEOUT_MINUTES = 60;
 const INACTIVE_PHASES = new Set(['stopped', 'stopping', 'error']);
 const SLASH_COMMAND_RE = /^\s*\/[a-z][\w-]*(?:\s|$)/i;
+/** Colab'daki yapay zekâ modelinde (llama-server) çalışan ajan; motoru kapatırsa kendini kapatır. */
+const COLAB_AI_PROVIDER_ID = 'qwen-colab';
 
 export type ColabComputeHardware = {
   gpuShort: string | null;
@@ -326,7 +328,9 @@ export function colabComputeInstructions(
   return [
     `Google Colab compute server is ACTIVE (${statusDetails}).`,
     'MANDATORY OFFLOAD RULE (COLAB-FIRST): Because Google Colab is currently active, this machine (Mac or Huawei) must not do the work. Run EVERY shell command on Colab — tests, type checks, linters, formatters, builds, package installs, scripts, dev servers, benchmarks, codebase searches (grep/rg/find), media and ML jobs — using the orkestra-colab MCP tools: colab_project_run (syncs your current project folder to Colab, pass your working directory as local_dir, then runs the command there), colab_exec / colab_job_start / colab_job_status for non-project work, colab_upload / colab_download for files. Locally you may only edit and read files with your normal file tools, run tiny git status/diff/log/commit commands, and do steps that physically require this machine (macOS code signing/packaging, opening apps, USB/phone/device access, keychain/secrets). Never run a command locally just because it is small. If a Colab tool fails twice, tell the user before running anything locally.',
-    'Independent AI control: the Colab AI model (llama-server) is managed independently via colab_ai_control (stop/start/switch) — if heavy GPU VRAM is needed or the user asks to pause the uncensored/Qwen AI without shutting down the machine, use colab_ai_control(action="stop") instead of shutting down the VM.',
+    providerId.trim() === COLAB_AI_PROVIDER_ID
+      ? 'SELF-PRESERVATION: you yourself are running on the Colab AI model (llama-server) of this very VM. NEVER call colab_ai_control (stop/switch) or colab_machine_control (stop/start/switch); doing so shuts down your own model mid-task and the conversation dies with an API error. Do not stop the AI to free GPU VRAM; run compute jobs alongside it.'
+      : 'Independent AI control: the Colab AI model (llama-server) is managed independently via colab_ai_control (stop/start/switch) — if heavy GPU VRAM is needed or the user asks to pause the uncensored/Qwen AI without shutting down the machine, use colab_ai_control(action="stop") instead of shutting down the VM.',
     `Idle auto-shutdown discipline: Colab auto-shuts down after ${computeIdle} min of compute inactivity (or ${aiIdle} min max when AI is running); never spawn unnecessary background loops that prevent idle shutdown.`,
   ].join(' ');
 }

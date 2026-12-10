@@ -97,7 +97,10 @@ function makeSampleStatus(overrides: Record<string, unknown> = {}) {
   };
 }
 
-function createHarness(actionOverrides: Partial<ColabComputeActions> = {}) {
+function createHarness(
+  actionOverrides: Partial<ColabComputeActions> = {},
+  providers: Record<string, string> = {}
+) {
   let registeredHandler: BridgeHandler | undefined;
   let registeredAuthenticate: ((token: string) => string | null) | undefined;
   const unregister = vi.fn();
@@ -185,6 +188,7 @@ function createHarness(actionOverrides: Partial<ColabComputeActions> = {}) {
     tools: toolsHost as never,
     logger: noopLogger,
     actions,
+    resolveConversationProvider: async (conversationId) => providers[conversationId] ?? null,
   });
 
   const callTool = async (
@@ -460,6 +464,36 @@ describe('ColabComputeAgentTools', () => {
 
     const invalid = await callTool('conv-1', 'colab_ai_control', { action: 'restart' });
     expect(invalid.isError).toBe(true);
+
+    service.dispose();
+  });
+
+  it('refuses to let a chat running on the Colab AI model stop its own engine or machine', async () => {
+    const { service, actions, callTool } = createHarness({}, { 'ds-chat': 'qwen-colab' });
+
+    for (const [tool, action] of [
+      ['colab_ai_control', 'stop'],
+      ['colab_ai_control', 'switch'],
+      ['colab_machine_control', 'stop'],
+    ] as const) {
+      const refused = await callTool('ds-chat', tool, { action });
+      expect(refused.isError).toBe(true);
+      expect(refused.content[0]!.text).toContain('runs on the Colab AI model');
+    }
+    expect(actions.stopColabAiEngine).not.toHaveBeenCalled();
+    expect(actions.startColabAiEngine).not.toHaveBeenCalled();
+    expect(actions.stopColabQwenRuntime).not.toHaveBeenCalled();
+
+    // Motoru açmak ve iş çalıştırmak serbest.
+    const started = await callTool('ds-chat', 'colab_ai_control', { action: 'start' });
+    expect(started.isError).toBeUndefined();
+    const exec = await callTool('ds-chat', 'colab_exec', { command: 'nvidia-smi' });
+    expect(exec.isError).toBeUndefined();
+
+    // Başka sağlayıcıdaki sohbet motoru durdurabilir.
+    const other = await callTool('claude-chat', 'colab_ai_control', { action: 'stop' });
+    expect(other.isError).toBeUndefined();
+    expect(actions.stopColabAiEngine).toHaveBeenCalledTimes(1);
 
     service.dispose();
   });

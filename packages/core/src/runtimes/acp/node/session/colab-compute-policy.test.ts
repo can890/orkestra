@@ -198,6 +198,26 @@ describe('colabComputePolicy', () => {
     }
   });
 
+  it('tells agents running on the Colab AI model never to stop their own engine', () => {
+    const dir = createTempDir();
+    const stateFile = join(dir, 'runtime-state.json');
+    const env: NodeJS.ProcessEnv = { VITEST: 'true', SOVRA_COLAB_STATE_FILE: stateFile };
+    writeStateFile(
+      stateFile,
+      makeActiveState({ activeSession: true, phase: 'running', aiStatus: 'running' })
+    );
+    resetColabComputePolicyCache();
+
+    const self = colabComputeInstructions('qwen-colab', 'Render the video', env);
+    expect(self).toContain('SELF-PRESERVATION');
+    expect(self).toContain('NEVER call colab_ai_control');
+    expect(self).not.toContain('use colab_ai_control(action="stop")');
+
+    const other = colabComputeInstructions('claude', 'Render the video', env);
+    expect(other).toContain('use colab_ai_control(action="stop")');
+    expect(other).not.toContain('SELF-PRESERVATION');
+  });
+
   it('reflects hardware summary, AI engine state, and custom idle timeouts in instructions', () => {
     const dir = createTempDir();
     const stateFile = join(dir, 'runtime-state.json');

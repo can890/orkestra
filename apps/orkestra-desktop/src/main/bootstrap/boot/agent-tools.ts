@@ -179,9 +179,17 @@ export function createAgentToolsServices(deps: {
     projectChatActions: deps.projectChatActions,
     peerChatActions: deps.peerChatActions,
   });
+  const peerChatActions = deps.peerChatActions;
   const colabComputeAgentTools = new ColabComputeAgentTools({
     tools: agentTools,
     logger: deps.logger,
+    // Colab modelinde çalışan sohbetin kendi motorunu kapatmasını engellemek için.
+    ...(peerChatActions?.getConversationProvider
+      ? {
+          resolveConversationProvider: (conversationId: string) =>
+            peerChatActions.getConversationProvider?.(conversationId) ?? Promise.resolve(null),
+        }
+      : {}),
   });
   const phoneAgentTools = new PhoneAgentTools({
     tools: agentTools,

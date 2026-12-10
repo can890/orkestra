@@ -169,12 +169,53 @@ export function colabRequestExtraFields(
   return { lora: [{ id: 0, scale }] };
 }
 
+/**
+ * DeepSeek'in düşünme bölümü için üst sınır (token, ~30 sn). Küçültülmüş V4.1 özellikle
+ * Türkçe sorularda düşünürken kendini tekrar eden döngüye girip cevaba hiç geçmiyordu.
+ */
+export const COLAB_DS_MAX_THINKING_TOKENS = 2048;
+
+export function colabMaxThinkingTokens(requestedModel: string | undefined): number | null {
+  const family = getColabQwenStatus().family;
+  if (family === 'deepseek') return COLAB_DS_MAX_THINKING_TOKENS;
+  return requestedModel && familyFromModelId(requestedModel) === 'deepseek'
+    ? COLAB_DS_MAX_THINKING_TOKENS
+    : null;
+}
+
+let aiRecovery: Promise<boolean> | null = null;
+
+/**
+ * Görev ortasında yapay zekâ motoru durursa (ör. ajan kendi motorunu kapattıysa ya da tünel
+ * düştüyse) ara katman isteği bekletip motoru aynı model/sürümle geri açar. Makine kapalıysa
+ * kullanıcıya sormadan yeni makine açıp kredi harcamamak için vazgeçer.
+ */
+export function recoverColabAiEngine(): Promise<boolean> {
+  if (aiRecovery) return aiRecovery;
+  aiRecovery = (async () => {
+    const status = getColabQwenStatus();
+    if (!status.activeSession) return false;
+    try {
+      const ready = await ensureColabQwenReady({ variant: status.variant, family: status.family });
+      if (ready.serverHealthy) recordColabAiActivity();
+      return ready.serverHealthy;
+    } catch {
+      return false;
+    }
+  })().finally(() => {
+    aiRecovery = null;
+  });
+  return aiRecovery;
+}
+
 export function buildQwenColabEnv(env: Record<string, string> | undefined): Record<string, string> {
   // Görselleri görsel okuyamayan modellerden ayıklayan yerel ara katman (bkz. gateway.ts).
   ensureColabAiGateway({
     upstreamPort: COLAB_QWEN_PORT,
     shouldStripImages: shouldStripColabImages,
     extraFields: colabRequestExtraFields,
+    maxThinkingTokens: colabMaxThinkingTokens,
+    recover: recoverColabAiEngine,
   });
   return {
     CLAUDE_CONFIG_DIR: join(env?.HOME || homedir(), '.orkestra', 'qwen-colab-claude'),

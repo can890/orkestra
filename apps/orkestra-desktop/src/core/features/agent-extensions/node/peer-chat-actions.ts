@@ -154,6 +154,8 @@ export type PeerChatActions = {
   sendChatMessage(
     input: SendPeerChatMessageInput
   ): Promise<Result<SendPeerChatMessageSuccess, string>>;
+  /** Sohbetin sağlayıcısı (ör. 'claude', 'qwen-colab'); sohbet bulunamazsa null. */
+  getConversationProvider?(conversationId: string): Promise<string | null>;
 };
 
 export type PeerChatActionsDeps = {
@@ -570,6 +572,11 @@ export function createPeerChatActions(deps: PeerChatActionsDeps): PeerChatAction
   }
 
   return {
+    async getConversationProvider(conversationId) {
+      const conversations = await deps.getConversations();
+      const record = conversations.find((conv) => conv.id === conversationId);
+      return record?.providerId?.trim() || null;
+    },
     async listChats(input) {
       const { conversations, projectNameById } = await loadSnapshot();
       const query = input.query?.trim().toLowerCase();

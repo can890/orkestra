@@ -9,6 +9,9 @@ import http from 'node:http';
  * yüklü model görsel okuyamıyorsa görselleri kısa bir metin notuyla değiştirir; diğer her
  * şeyi (akış dahil) olduğu gibi iletir. Görsel destekli modellerde (Qwen + mmproj) istek
  * hiç değiştirilmez.
+ *
+ * Ayrıca: düşünme bölümüne üst sınır koyar (model düşünürken döngüye girip cevaba hiç
+ * geçmesin) ve motor görev ortasında durursa onu geri açıp isteği bir kez yeniden gönderir.
  */
 
 export const COLAB_AI_GATEWAY_PORT = 8097;
@@ -68,8 +71,26 @@ export interface ColabAiGatewayOptions {
   extraFields?: (
     requestedModel: string | undefined
   ) => Record<string, unknown> | null | Promise<Record<string, unknown> | null>;
+  /**
+   * Düşünme (thinking) bölümü için üst sınır (token). Zayıf/küçültülmüş modeller düşünürken
+   * kendini tekrar eden döngüye girip hiç cevaba geçmeyebiliyor; ekranda yalnız "düşünüyor"
+   * kalıyordu. Sınır dolunca sunucu düşünmeyi kapatıp cevaba geçirir. null: sınır yok.
+   */
+  maxThinkingTokens?: (requestedModel: string | undefined) => number | null;
+  /**
+   * Yukarı akışa hiç bağlanılamadığında (motor durmuş, tünel düşmüş) çağrılır. true dönerse
+   * istek bir kez yeniden gönderilir; böylece görev ortasında motor kapansa da sohbet ölmez.
+   */
+  recover?: (requestedModel: string | undefined) => Promise<boolean>;
   port?: number;
 }
+
+/** Sınır dolduğunda modele düşünmeyi bırakıp cevaba geçmesini söyleyen not. */
+export const COLAB_THINKING_BUDGET_MESSAGE =
+  '\n\nYeterince düşündüm; şimdi doğrudan kullanıcının dilinde cevap veriyorum.\n';
+
+const UNREACHABLE_MESSAGE =
+  'Colab yapay zekâ sunucusuna ulaşılamadı (tünel kapalı ya da model yükleniyor).';
 
 function sendGatewayError(res: http.ServerResponse, status: number, message: string): void {
   if (res.headersSent) {
@@ -90,21 +111,52 @@ async function readBody(req: http.IncomingMessage): Promise<Buffer> {
   return Buffer.concat(chunks);
 }
 
+/**
+ * llama-server Anthropic gövdesini (/v1/messages) OpenAI biçimine çevirirken yalnız bilinen
+ * alanları taşır; `lora`, `thinking_budget_tokens` gibi llama.cpp ayarları üst seviyede
+ * sessizce düşer. Bu ayarlar orada `extra_params` içinde gönderilmelidir.
+ */
+function isAnthropicMessagesPath(url: string | undefined): boolean {
+  return /^\/v1\/messages(?:[/?]|$)/.test(url ?? '') && !/^\/v1\/messages\/count_tokens/.test(url ?? '');
+}
+
+/** İstenen sınırı ve istemcinin (Claude Code) kendi bütçesini birlikte uygular. */
+function capThinking(body: Json, limit: number, anthropic: boolean): Json {
+  const thinking = isObject(body.thinking) ? body.thinking : null;
+  if (thinking && thinking.type === 'disabled') return body;
+  const asked =
+    thinking && typeof thinking.budget_tokens === 'number' && thinking.budget_tokens > 0
+      ? thinking.budget_tokens
+      : null;
+  const budget = asked === null ? limit : Math.min(asked, limit);
+  const fields = {
+    thinking_budget_tokens: budget,
+    reasoning_budget_message: COLAB_THINKING_BUDGET_MESSAGE,
+  };
+  if (!anthropic) return { ...body, ...fields };
+  const next: Json = { ...body, extra_params: { ...(isObject(body.extra_params) ? body.extra_params : {}), ...fields } };
+  if (thinking && thinking.type === 'enabled') {
+    next.thinking = { ...thinking, budget_tokens: budget };
+  }
+  return next;
+}
+
 async function prepareBody(
   req: http.IncomingMessage,
   raw: Buffer,
   options: ColabAiGatewayOptions
-): Promise<Buffer> {
+): Promise<{ body: Buffer; model: string | undefined }> {
   const contentType = String(req.headers['content-type'] ?? '');
-  if (raw.length === 0 || !contentType.includes('json')) return raw;
+  if (raw.length === 0 || !contentType.includes('json')) return { body: raw, model: undefined };
   let parsed: unknown;
   try {
     parsed = JSON.parse(raw.toString('utf8'));
   } catch {
-    return raw;
+    return { body: raw, model: undefined };
   }
-  if (!isObject(parsed)) return raw;
+  if (!isObject(parsed)) return { body: raw, model: undefined };
   const model = typeof parsed.model === 'string' ? parsed.model : undefined;
+  const anthropic = isAnthropicMessagesPath(req.url);
   let changed = false;
   let body: Json = parsed;
   let strip = false;
@@ -127,19 +179,35 @@ async function prepareBody(
     extra = null;
   }
   if (extra && Object.keys(extra).length > 0 && Array.isArray(body.messages)) {
-    body = { ...body, ...extra };
+    body = anthropic
+      ? {
+          ...body,
+          extra_params: { ...(isObject(body.extra_params) ? body.extra_params : {}), ...extra },
+        }
+      : { ...body, ...extra };
     changed = true;
   }
-  return changed ? Buffer.from(JSON.stringify(body), 'utf8') : raw;
+  let thinkingLimit: number | null = null;
+  try {
+    thinkingLimit = options.maxThinkingTokens ? options.maxThinkingTokens(model) : null;
+  } catch {
+    thinkingLimit = null;
+  }
+  if (thinkingLimit !== null && thinkingLimit > 0 && Array.isArray(body.messages)) {
+    body = capThinking(body, thinkingLimit, anthropic);
+    changed = true;
+  }
+  return { body: changed ? Buffer.from(JSON.stringify(body), 'utf8') : raw, model };
 }
 
 export function createColabAiGatewayServer(options: ColabAiGatewayOptions): http.Server {
   const server = http.createServer((req, res) => {
     void (async () => {
       let body: Buffer;
+      let model: string | undefined;
       try {
         const raw = await readBody(req);
-        body = await prepareBody(req, raw, options);
+        ({ body, model } = await prepareBody(req, raw, options));
       } catch {
         sendGatewayError(res, 400, 'İstek okunamadı.');
         return;
@@ -150,31 +218,50 @@ export function createColabAiGatewayServer(options: ColabAiGatewayOptions): http
       if (body.length > 0 || req.method === 'POST' || req.method === 'PUT') {
         headers['content-length'] = String(body.length);
       }
-      const upstream = http.request(
-        {
-          host: '127.0.0.1',
-          port: options.upstreamPort,
-          method: req.method,
-          path: req.url,
-          headers,
-        },
-        (upRes) => {
-          res.writeHead(upRes.statusCode ?? 502, upRes.headers);
-          upRes.pipe(res);
-        }
-      );
-      upstream.on('error', () => {
-        sendGatewayError(
-          res,
-          502,
-          'Colab yapay zekâ sunucusuna ulaşılamadı (tünel kapalı ya da model yükleniyor).'
-        );
-      });
+      let clientGone = false;
+      let active: http.ClientRequest | null = null;
       // İstemci (Claude Code) isteği iptal ederse üretimi de kes.
       res.on('close', () => {
-        if (!res.writableFinished) upstream.destroy();
+        if (res.writableFinished) return;
+        clientGone = true;
+        active?.destroy();
       });
-      upstream.end(body);
+      const send = (attempt: number): void => {
+        let responded = false;
+        const upstream = http.request(
+          {
+            host: '127.0.0.1',
+            port: options.upstreamPort,
+            method: req.method,
+            path: req.url,
+            headers,
+          },
+          (upRes) => {
+            responded = true;
+            res.writeHead(upRes.statusCode ?? 502, upRes.headers);
+            upRes.pipe(res);
+          }
+        );
+        active = upstream;
+        upstream.on('error', () => {
+          if (clientGone) return;
+          // Yanıt hiç başlamadıysa motor durmuş ya da tünel düşmüş olabilir: bir kez kurtar.
+          if (!responded && attempt === 0 && options.recover) {
+            void options
+              .recover(model)
+              .catch(() => false)
+              .then((ok) => {
+                if (clientGone) return;
+                if (ok) send(1);
+                else sendGatewayError(res, 502, UNREACHABLE_MESSAGE);
+              });
+            return;
+          }
+          sendGatewayError(res, 502, UNREACHABLE_MESSAGE);
+        });
+        upstream.end(body);
+      };
+      send(0);
     })();
   });
   // Uzun akışlı yanıtlar (dakikalarca süren üretim) zaman aşımına düşmesin.
