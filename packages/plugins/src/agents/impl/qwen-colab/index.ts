@@ -33,6 +33,9 @@ import {
   COLAB_QWEN_PORT,
   COLAB_DS4_ORIGINAL_MODEL_ID,
   COLAB_DS4_UNCENSORED_MODEL_ID,
+  COLAB_DS41_ORIGINAL_MODEL_ID,
+  COLAB_DS41_UNCENSORED_MODEL_ID,
+  isDeepSeekFamily,
   COLAB_QWEN_ORIGINAL_MODEL_ID,
   COLAB_QWEN_UNCENSORED_MODEL_ID,
   aiModelId,
@@ -65,15 +68,27 @@ const models = {
     modelFeatures: { contextWindowSize: 262144, intelligence: 4, speed: 5 },
   },
   [COLAB_DS4_ORIGINAL_MODEL_ID]: {
-    name: 'DeepSeek V4.1 Flash Coder Orijinal',
+    name: 'DeepSeek V4 Flash Orijinal (Kodlama)',
     description:
-      "DeepSeek V4.1 Flash'ın kodlamaya ayrılmış sıkıştırılmış sürümü (IST-DASLab GSQ-RCO Coder); zor ajan işlerinde V4'ten belirgin güçlü, görsel okur, 128 bin bağlam. Yalnız Colab G4; ilk açılış ~15 dk.",
+      "284B MoE (13B aktif) resmi DeepSeek V4 Flash; Türkçesi iyi, kodlamada Qwen 4'ten güçlü, 128 bin bağlam. Yalnız Colab G4; ilk açılış ~18 dk (155 GB iner). Seçince başka modelin dosyaları silinir.",
     modelFeatures: { contextWindowSize: 131072, intelligence: 5, speed: 3 },
   },
   [COLAB_DS4_UNCENSORED_MODEL_ID]: {
+    name: 'DeepSeek V4 Flash Sansürsüz (Heretic v2)',
+    description:
+      'DeepSeek V4 Flash üzerine Heretic v2 sansürsüz yaması; Orijinalle anında geçiş, 128 bin bağlam. Yalnız Colab G4.',
+    modelFeatures: { contextWindowSize: 131072, intelligence: 5, speed: 3 },
+  },
+  [COLAB_DS41_ORIGINAL_MODEL_ID]: {
+    name: 'DeepSeek V4.1 Flash Coder Orijinal',
+    description:
+      "DeepSeek V4.1 Flash'ın kodlamaya ayrılmış sıkıştırılmış sürümü (GSQ-RCO Coder); zor kod işlerinde en güçlüsü, görsel okur, 128 bin bağlam. Türkçesi zayıf. Yalnız Colab G4; ilk açılış ~15 dk (183 GB iner).",
+    modelFeatures: { contextWindowSize: 131072, intelligence: 5, speed: 3 },
+  },
+  [COLAB_DS41_UNCENSORED_MODEL_ID]: {
     name: 'DeepSeek V4.1 Flash Coder Sansürsüz (Heretic)',
     description:
-      'DeepSeek V4.1 Flash Coder üzerine Heretic sansürsüz yaması; güçlü kodlama + sansürsüz, görsel okur, 128 bin bağlam. Orijinalle anında geçiş. Yalnız Colab G4.',
+      'DeepSeek V4.1 Flash Coder üzerine Heretic sansürsüz yaması; görsel okur, Orijinalle anında geçiş, 128 bin bağlam. Yalnız Colab G4.',
     modelFeatures: { contextWindowSize: 131072, intelligence: 5, speed: 3 },
   },
 };
@@ -84,15 +99,16 @@ function visibleModel(id: string): string {
   // opus = DeepSeek. Sunucu istenen adı değil yüklü modeli kullandığı için hangi ailenin
   // çalıştığına durumdan bakılır.
   const status = getColabQwenStatus();
-  if (id === 'opus' || status.family === 'deepseek') {
-    return aiModelId('deepseek', id === 'haiku' ? 'uncensored' : status.variant);
+  if (isDeepSeekFamily(status.family)) {
+    return aiModelId(status.family, id === 'haiku' ? 'uncensored' : status.variant);
   }
+  if (id === 'opus') return COLAB_DS4_ORIGINAL_MODEL_ID;
   return id === 'haiku' ? COLAB_QWEN_UNCENSORED_MODEL_ID : COLAB_QWEN_ORIGINAL_MODEL_ID;
 }
 
 function claudeModelAlias(id: string): string {
-  if (familyFromModelId(id) === 'deepseek')
-    return id === COLAB_DS4_UNCENSORED_MODEL_ID ? 'haiku' : 'opus';
+  if (isDeepSeekFamily(familyFromModelId(id)))
+    return variantFromModelId(id) === 'uncensored' ? 'haiku' : 'opus';
   return id === COLAB_QWEN_UNCENSORED_MODEL_ID ? 'haiku' : 'sonnet';
 }
 
@@ -151,8 +167,8 @@ async function upstreamSupportsVision(): Promise<boolean | null> {
 export async function shouldStripColabImages(requestedModel: string | undefined): Promise<boolean> {
   const vision = await upstreamSupportsVision();
   if (vision !== null) return !vision;
-  if (getColabQwenStatus().family === 'deepseek') return true;
-  return Boolean(requestedModel && familyFromModelId(requestedModel) === 'deepseek');
+  if (isDeepSeekFamily(getColabQwenStatus().family)) return true;
+  return Boolean(requestedModel && isDeepSeekFamily(familyFromModelId(requestedModel)));
 }
 
 /**
@@ -164,7 +180,7 @@ export async function shouldStripColabImages(requestedModel: string | undefined)
 export function colabRequestExtraFields(
   requestedModel: string | undefined
 ): Record<string, unknown> | null {
-  if (getColabQwenStatus().family !== 'deepseek' || !requestedModel) return null;
+  if (!isDeepSeekFamily(getColabQwenStatus().family) || !requestedModel) return null;
   const scale = variantFromModelId(requestedModel) === 'uncensored' ? 1 : 0;
   return { lora: [{ id: 0, scale }] };
 }

@@ -51,6 +51,8 @@ describe('qwen-colab plugin', () => {
     ).toEqual([
       COLAB_QWEN_ORIGINAL_MODEL_ID,
       COLAB_QWEN_UNCENSORED_MODEL_ID,
+      'deepseek-v4-0731',
+      'deepseek-v4-0731-uncensored',
       'deepseek-v4-flash',
       'deepseek-v4-flash-uncensored',
     ]);
