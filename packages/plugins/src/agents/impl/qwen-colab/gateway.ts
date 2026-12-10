@@ -19,8 +19,10 @@ import http from 'node:http';
 export const COLAB_AI_GATEWAY_PORT = 8097;
 export const COLAB_AI_GATEWAY_URL = `http://127.0.0.1:${COLAB_AI_GATEWAY_PORT}`;
 
+// Görsel ayıklanan modeller (DeepSeek) yalnız İngilizce konuşur; not da İngilizce olmalı ki
+// modeli Türkçeye çekmesin.
 export const COLAB_IMAGE_PLACEHOLDER =
-  '[Burada bir görsel vardı ama şu an çalışan yapay zekâ modeli görselleri göremiyor; görsel atlandı. Görselin içeriği önemliyse kullanıcıdan ne gösterdiğini yazmasını iste.]';
+  '[An image was here, but the running AI model cannot see images, so it was skipped. If its content matters, ask the user to describe what it shows.]';
 
 const IMAGE_BLOCK_TYPES = new Set(['image', 'image_url', 'input_image']);
 
@@ -80,6 +82,12 @@ export interface ColabAiGatewayOptions {
    */
   maxThinkingTokens?: (requestedModel: string | undefined) => number | null;
   /**
+   * Sistem talimatının sonuna eklenecek kural (ör. DeepSeek'in yalnız İngilizce konuşması).
+   * Sona eklenir ki diğer dil talimatlarını geçersiz kılsın; sabit olduğu için sunucunun istem
+   * önbelleğini bozmaz. null: ekleme yok.
+   */
+  systemInstruction?: (requestedModel: string | undefined) => string | null;
+  /**
    * Yukarı akışa hiç bağlanılamadığında (motor durmuş, tünel düşmüş) çağrılır. true dönerse
    * istek bir kez yeniden gönderilir; böylece görev ortasında motor kapansa da sohbet ölmez.
    */
@@ -89,7 +97,7 @@ export interface ColabAiGatewayOptions {
 
 /** Sınır dolduğunda modele düşünmeyi bırakıp cevaba geçmesini söyleyen not. */
 export const COLAB_THINKING_BUDGET_MESSAGE =
-  '\n\nYeterince düşündüm; şimdi doğrudan kullanıcının dilinde cevap veriyorum.\n';
+  '\n\nI have thought enough; now I will answer directly, in English.\n';
 
 const UNREACHABLE_MESSAGE =
   'Colab yapay zekâ sunucusuna ulaşılamadı (tünel kapalı ya da model yükleniyor).';
@@ -178,6 +186,24 @@ function capThinking(body: Json, limit: number, anthropic: boolean): Json {
   return next;
 }
 
+/** Anthropic `system` alanının ya da OpenAI sistem mesajının sonuna talimat ekler. */
+export function appendSystemInstruction(body: Json, text: string, anthropic: boolean): Json {
+  if (anthropic) {
+    const system = body.system;
+    if (typeof system === 'string' && system.length > 0) {
+      return { ...body, system: `${system}\n\n${text}` };
+    }
+    if (Array.isArray(system)) return { ...body, system: [...system, { type: 'text', text }] };
+    return { ...body, system: text };
+  }
+  if (!Array.isArray(body.messages)) return body;
+  const [first, ...rest] = body.messages;
+  if (isObject(first) && first.role === 'system' && typeof first.content === 'string') {
+    return { ...body, messages: [{ ...first, content: `${first.content}\n\n${text}` }, ...rest] };
+  }
+  return { ...body, messages: [{ role: 'system', content: text }, ...body.messages] };
+}
+
 async function prepareBody(
   req: http.IncomingMessage,
   raw: Buffer,
@@ -232,6 +258,16 @@ async function prepareBody(
   }
   if (thinkingLimit !== null && thinkingLimit > 0 && Array.isArray(body.messages)) {
     body = capThinking(body, thinkingLimit, anthropic);
+    changed = true;
+  }
+  let instruction: string | null = null;
+  try {
+    instruction = options.systemInstruction ? options.systemInstruction(model) : null;
+  } catch {
+    instruction = null;
+  }
+  if (instruction && Array.isArray(body.messages)) {
+    body = appendSystemInstruction(body, instruction, anthropic);
     changed = true;
   }
   return { body: changed ? Buffer.from(JSON.stringify(body), 'utf8') : raw, model };

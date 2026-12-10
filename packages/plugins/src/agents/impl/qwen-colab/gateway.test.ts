@@ -6,6 +6,7 @@ import {
   COLAB_IMAGE_PLACEHOLDER,
   COLAB_THINKING_BUDGET_MESSAGE,
   createColabAiGatewayServer,
+  appendSystemInstruction,
   stripImagesFromRequestBody,
   toAnthropicContextError,
 } from './gateway';
@@ -78,6 +79,39 @@ describe('toAnthropicContextError', () => {
   it('leaves other errors alone', () => {
     expect(toAnthropicContextError('{"error":{"message":"bad","type":"invalid_request_error"}}')).toBeNull();
     expect(toAnthropicContextError('not json')).toBeNull();
+  });
+});
+
+describe('appendSystemInstruction', () => {
+  const RULE = 'English only.';
+  it('appends to an Anthropic system string or block list, or creates one', () => {
+    expect(appendSystemInstruction({ system: 'base', messages: [] }, RULE, true).system).toBe(
+      'base\n\nEnglish only.'
+    );
+    expect(
+      appendSystemInstruction({ system: [{ type: 'text', text: 'base' }], messages: [] }, RULE, true).system
+    ).toEqual([
+      { type: 'text', text: 'base' },
+      { type: 'text', text: RULE },
+    ]);
+    expect(appendSystemInstruction({ messages: [] }, RULE, true).system).toBe(RULE);
+  });
+
+  it('appends to the OpenAI system message or adds one first', () => {
+    const withSystem = appendSystemInstruction(
+      { messages: [{ role: 'system', content: 'base' }, { role: 'user', content: 'hi' }] },
+      RULE,
+      false
+    );
+    expect(withSystem.messages).toEqual([
+      { role: 'system', content: 'base\n\nEnglish only.' },
+      { role: 'user', content: 'hi' },
+    ]);
+    const without = appendSystemInstruction({ messages: [{ role: 'user', content: 'hi' }] }, RULE, false);
+    expect(without.messages).toEqual([
+      { role: 'system', content: RULE },
+      { role: 'user', content: 'hi' },
+    ]);
   });
 });
 
@@ -313,5 +347,35 @@ describe('createColabAiGatewayServer', () => {
     const openai = await call('/v1/chat/completions', 'ctx');
     expect(openai.status).toBe(400);
     expect(await openai.text()).toBe(LLAMA_CONTEXT_ERROR);
+  });
+
+  it('adds the system instruction only when the option returns one', async () => {
+    const received: string[] = [];
+    const upstreamPort = await listen(
+      http.createServer(async (req, res) => {
+        const chunks: Buffer[] = [];
+        for await (const c of req) chunks.push(c as Buffer);
+        received.push(Buffer.concat(chunks).toString('utf8'));
+        res.end('{}');
+      })
+    );
+    const gatewayPort = await listen(
+      createColabAiGatewayServer({
+        upstreamPort,
+        shouldStripImages: () => false,
+        systemInstruction: (model) => (model === 'ds' ? 'English only.' : null),
+      })
+    );
+    const post = (model: string) =>
+      fetch(`http://127.0.0.1:${gatewayPort}/v1/messages`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ model, system: 'base', messages: [{ role: 'user', content: 'selam' }] }),
+      });
+    await post('ds');
+    await post('qwen');
+    const [ds, qwen] = received.map((r) => JSON.parse(r));
+    expect(ds.system).toBe('base\n\nEnglish only.');
+    expect(qwen.system).toBe('base');
   });
 });

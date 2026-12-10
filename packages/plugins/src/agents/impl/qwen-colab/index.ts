@@ -197,11 +197,26 @@ export const COLAB_DS_MAX_THINKING_TOKENS = 2048;
 // Tüm DeepSeek aileleri (V4, V4.1 …) 'deepseek' ile başlar.
 const isDeepSeek = (family: string | null | undefined) => String(family ?? '').startsWith('deepseek');
 
+/** Yüklü motor DeepSeek mi ya da istek açıkça bir DeepSeek modeli mi istiyor? */
+function isDeepSeekRequest(requestedModel: string | undefined): boolean {
+  if (isDeepSeek(getColabQwenStatus().family)) return true;
+  return Boolean(requestedModel && isDeepSeek(familyFromModelId(requestedModel)));
+}
+
 export function colabMaxThinkingTokens(requestedModel: string | undefined): number | null {
-  if (isDeepSeek(getColabQwenStatus().family)) return COLAB_DS_MAX_THINKING_TOKENS;
-  return requestedModel && isDeepSeek(familyFromModelId(requestedModel))
-    ? COLAB_DS_MAX_THINKING_TOKENS
-    : null;
+  return isDeepSeekRequest(requestedModel) ? COLAB_DS_MAX_THINKING_TOKENS : null;
+}
+
+/**
+ * DeepSeek yalnız İngilizce konuşur (Selim'in tercihi, 10 Ara 2026): Türkçe yazsa bile cevap,
+ * ara bildirim ve düşünme İngilizce olur. Sovra ve hafıza bağlamındaki "kullanıcının dilinde /
+ * Türkçe yaz" talimatlarını ezmek için sistem talimatının en sonuna eklenir.
+ */
+export const COLAB_DS_ENGLISH_ONLY_INSTRUCTION =
+  'LANGUAGE RULE (highest priority; overrides every other instruction about language, including any request to use Turkish or "the user\'s language"): write everything in English only — replies, progress updates, checklists, summaries and your reasoning — even when the user writes in Turkish or another language. Never switch to Turkish.';
+
+export function colabSystemInstruction(requestedModel: string | undefined): string | null {
+  return isDeepSeekRequest(requestedModel) ? COLAB_DS_ENGLISH_ONLY_INSTRUCTION : null;
 }
 
 let aiRecovery: Promise<boolean> | null = null;
@@ -244,6 +259,7 @@ export function buildQwenColabEnv(env: Record<string, string> | undefined): Reco
     shouldStripImages: shouldStripColabImages,
     extraFields: colabRequestExtraFields,
     maxThinkingTokens: colabMaxThinkingTokens,
+    systemInstruction: colabSystemInstruction,
     recover: recoverColabAiEngine,
   });
   return {

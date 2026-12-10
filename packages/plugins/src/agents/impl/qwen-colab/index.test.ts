@@ -1,7 +1,9 @@
 import './test-home';
 import { describe, expect, it } from 'vitest';
 import {
+  COLAB_DS_ENGLISH_ONLY_INSTRUCTION,
   buildQwenColabEnv,
+  colabSystemInstruction,
   enrichQwenColabUpdate,
   localizeQwenColabOptions,
   normalizeQwenColabUsageUpdate,
@@ -9,6 +11,7 @@ import {
 } from './index';
 import { COLAB_AI_GATEWAY_URL } from './gateway';
 import {
+  COLAB_DS41_ORIGINAL_MODEL_ID,
   COLAB_QWEN_ORIGINAL_MODEL_ID,
   COLAB_QWEN_UNCENSORED_MODEL_ID,
   isStopMachineIntent,
@@ -32,6 +35,12 @@ describe('qwen-colab plugin', () => {
     // Claude Code Colab modellerini 1M pencereli sanmasın: özet gerçek 131k sınırından önce.
     expect(env.CLAUDE_CODE_AUTO_COMPACT_WINDOW).toBe('131072');
     expect(env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE).toBe('85');
+  });
+
+  it('tells DeepSeek to answer only in English but leaves Qwen alone', () => {
+    expect(colabSystemInstruction(COLAB_DS41_ORIGINAL_MODEL_ID)).toBe(COLAB_DS_ENGLISH_ONLY_INSTRUCTION);
+    expect(COLAB_DS_ENGLISH_ONLY_INSTRUCTION).toMatch(/English only/);
+    expect(colabSystemInstruction(COLAB_QWEN_ORIGINAL_MODEL_ID)).toBeNull();
   });
 
   it('localizes model options to both Original and Heretic v2 Uncensored Qwen 4', () => {
