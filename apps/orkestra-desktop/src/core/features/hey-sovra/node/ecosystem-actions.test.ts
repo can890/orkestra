@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
   HeySovraEcosystemActions,
+  parseArpIpForMac,
   resolveTvAppTarget,
   type EcosystemExecFile,
 } from './ecosystem-actions';
@@ -165,7 +166,7 @@ describe('HeySovraEcosystemActions — TV Kontrol', () => {
       '/opt/homebrew/bin/adb',
       [
         '-s',
-        '192.168.1.172:5555',
+        '192.168.1.169:5555',
         'shell',
         'monkey',
         '-p',
@@ -185,11 +186,71 @@ describe('HeySovraEcosystemActions — TV Kontrol', () => {
         stderr: 'offline',
         exitCode: 1,
       })),
+      discoverTvIp: async () => null,
+      sendTvWol: async () => false,
       resolveBinary: () => '/opt/homebrew/bin/adb',
     });
     const failed = await offlineActions.tvControl({ action: 'mute' });
     expect(failed.ok).toBe(false);
     expect(failed.summary).toContain('ulaşılamıyor');
+  });
+
+  it('auto-discovers updated TV IP on DHCP change and falls back to local WoL for power_on', async () => {
+    expect(
+      parseArpIpForMac(
+        'oturma-odasi-tv-2.hgw.local (192.168.1.169) at 44:f:b4:f5:ff:4b on en0 ifscope [ethernet]\n',
+        '44:0f:b4:f5:ff:4b'
+      )
+    ).toBe('192.168.1.169');
+
+    const fetchFn = vi.fn<typeof fetch>(async () => {
+      throw new Error('ECONNREFUSED');
+    });
+    const execFile = vi.fn<EcosystemExecFile>(async (_file, args) => {
+      if (args[0] === 'connect') {
+        return { ok: args[1] === '192.168.1.169:5555', stdout: 'connected', stderr: '', exitCode: 0 };
+      }
+      if (args[0] === '-s' && args[1] === '192.168.1.169:5555') {
+        return { ok: true, stdout: 'device\n', stderr: '', exitCode: 0 };
+      }
+      return { ok: false, stdout: '', stderr: 'device offline', exitCode: 1 };
+    });
+
+    const autoActions = new HeySovraEcosystemActions({
+      fetchFn,
+      execFile,
+      tvAdbTarget: '192.168.1.172:5555',
+      discoverTvIp: async () => '192.168.1.169',
+      resolveBinary: (name) => (name === 'adb' ? '/opt/homebrew/bin/adb' : null),
+    });
+
+    const health = await autoActions.tvControl({ action: 'health' });
+    expect(health.ok).toBe(true);
+    expect(health.data?.adb).toBe(true);
+    expect(execFile).toHaveBeenCalledWith(
+      '/opt/homebrew/bin/adb',
+      ['-s', '192.168.1.169:5555', 'get-state'],
+      expect.any(Object)
+    );
+
+    const sendTvWol = vi.fn(async () => true);
+    const wolActions = new HeySovraEcosystemActions({
+      fetchFn,
+      execFile: vi.fn<EcosystemExecFile>(async () => ({
+        ok: false,
+        stdout: '',
+        stderr: 'Connection refused',
+        exitCode: 1,
+      })),
+      discoverTvIp: async () => null,
+      sendTvWol,
+      resolveBinary: (name) => (name === 'adb' ? '/opt/homebrew/bin/adb' : null),
+    });
+
+    const wake = await wolActions.tvControl({ action: 'power_on' });
+    expect(wake.ok).toBe(true);
+    expect(wake.data?.via).toBe('wol');
+    expect(sendTvWol).toHaveBeenCalledWith('44:0f:b4:f5:ff:4b', expect.arrayContaining(['192.168.1.255']));
   });
 });
 

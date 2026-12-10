@@ -1,4 +1,6 @@
 import { execFile } from 'node:child_process';
+import { createSocket } from 'node:dgram';
+import { lookup as dnsLookup } from 'node:dns/promises';
 import { accessSync, constants } from 'node:fs';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
@@ -160,6 +162,14 @@ export type EcosystemActionsDeps = {
   readonly tvKopruUrl?: string;
   readonly tvBekciUrl?: string;
   readonly tvAdbTarget?: string;
+  /** Ev ağındaki TV'nin yerel DNS adı (DHCP IP değişiminde otomatik bulma için). */
+  readonly tvHostname?: string;
+  /** TV'nin MAC adresi (ARP keşfi ve yerel Wake-on-LAN uyandırması için). */
+  readonly tvMac?: string;
+  /** Testlerde deterministik TV IP keşfi enjekte etmek için. */
+  readonly discoverTvIp?: () => Promise<string | null>;
+  /** Testlerde deterministik Wake-on-LAN gönderici enjekte etmek için. */
+  readonly sendTvWol?: (mac: string, broadcastIps: readonly string[]) => Promise<boolean>;
   /** Testlerde bekleme süresini kısaltmak için enjekte edilebilir. */
   readonly sleep?: (ms: number) => Promise<void>;
   /** Öğrenilen TV kanal adı → numara eşleşmelerinin saklandığı dosya. */
@@ -183,8 +193,10 @@ export type EcosystemActionsDeps = {
 };
 
 export const DEFAULT_TV_KOPRU_URL = 'http://127.0.0.1:18765';
-export const DEFAULT_TV_BEKCI_URL = 'http://192.168.1.172:9093';
-export const DEFAULT_TV_ADB_TARGET = '192.168.1.172:5555';
+export const DEFAULT_TV_HOSTNAME = 'oturma-odasi-tv-2.hgw.local';
+export const DEFAULT_TV_MAC = '44:0f:b4:f5:ff:4b';
+export const DEFAULT_TV_BEKCI_URL = 'http://192.168.1.169:9093';
+export const DEFAULT_TV_ADB_TARGET = '192.168.1.169:5555';
 export const DEFAULT_DROPNIO_URL = 'http://127.0.0.1:5100/';
 const DEFAULT_HUAWEI_SSH_HOST = 'huawei';
 
@@ -875,6 +887,99 @@ function formatServiceDisplayName(unit: string): string {
   }
 }
 
+const TV_DISCOVER_COOLDOWN_MS = 15_000;
+
+/** MAC adresini 6 baytlık Buffer'a çevirir; macOS `arp -a` tek haneli baytlarını (ör. `44:f:...`) da kabul eder. */
+function parseMacBytes(raw: string): Buffer | null {
+  const parts = raw.trim().toLowerCase().split(/[:-]/);
+  if (parts.length !== 6) return null;
+  const bytes = Buffer.alloc(6);
+  for (let i = 0; i < 6; i++) {
+    const part = parts[i];
+    if (!part || !/^[0-9a-f]{1,2}$/.test(part)) return null;
+    bytes[i] = Number.parseInt(part, 16);
+  }
+  return bytes;
+}
+
+function normalizeMacHex(raw: string): string | null {
+  const bytes = parseMacBytes(raw);
+  return bytes ? bytes.toString('hex') : null;
+}
+
+/** `arp -a` çıktısından hedef MAC adresine ait IPv4 adresini ayıklar. */
+export function parseArpIpForMac(arpOutput: string, targetMac: string): string | null {
+  const wanted = normalizeMacHex(targetMac);
+  if (!wanted) return null;
+  for (const line of arpOutput.split(/\r?\n/)) {
+    const ipMatch = /\((\d{1,3}(?:\.\d{1,3}){3})\)\s+at\s+([0-9a-fA-F:]{7,17})/.exec(line);
+    if (!ipMatch?.[1] || !ipMatch[2]) continue;
+    if (normalizeMacHex(ipMatch[2]) === wanted) {
+      return ipMatch[1];
+    }
+  }
+  return null;
+}
+
+function extractHostAndPort(target: string, fallbackPort = 5555): { host: string; port: number } {
+  const trimmed = target.trim();
+  const colonIdx = trimmed.lastIndexOf(':');
+  if (colonIdx > 0) {
+    const port = Number.parseInt(trimmed.slice(colonIdx + 1), 10);
+    if (Number.isFinite(port) && port > 0 && port <= 65535) {
+      return { host: trimmed.slice(0, colonIdx), port };
+    }
+  }
+  return { host: trimmed, port: fallbackPort };
+}
+
+function subnetBroadcastForIp(ip: string): string | null {
+  const m = /^(\d{1,3}\.\d{1,3}\.\d{1,3})\.\d{1,3}$/.exec(ip.trim());
+  return m?.[1] ? `${m[1]}.255` : null;
+}
+
+/** Yerel ağda standart UDP Wake-on-LAN (magic packet) gönderir. */
+async function defaultSendTvWol(mac: string, broadcastIps: readonly string[]): Promise<boolean> {
+  const macBytes = parseMacBytes(mac);
+  if (!macBytes) return false;
+  const packet = Buffer.alloc(6 + 16 * 6);
+  packet.fill(0xff, 0, 6);
+  for (let i = 0; i < 16; i++) {
+    macBytes.copy(packet, 6 + i * 6);
+  }
+  const targets = [...new Set(['255.255.255.255', ...broadcastIps.filter(Boolean)])];
+  return new Promise<boolean>((resolve) => {
+    const socket = createSocket('udp4');
+    let sentAny = false;
+    let pending = targets.length * 2;
+    const finish = () => {
+      try {
+        socket.close();
+      } catch {
+        // yoksay
+      }
+      resolve(sentAny);
+    };
+    socket.on('error', () => finish());
+    socket.bind(0, () => {
+      try {
+        socket.setBroadcast(true);
+      } catch {
+        // bazı ortamlarda broadcast ayarı hata verebilir; yine de dene
+      }
+      for (const host of targets) {
+        for (const port of [9, 7]) {
+          socket.send(packet, 0, packet.length, port, host, (err) => {
+            if (!err) sentAny = true;
+            pending--;
+            if (pending <= 0) finish();
+          });
+        }
+      }
+    });
+  });
+}
+
 function parseGmailSearchLines(stdout: string, maxItems: number): string[] {
   const lines = stdout
     .split(/\r?\n/)
@@ -900,8 +1005,12 @@ export class HeySovraEcosystemActions {
   private readonly now: () => number;
   private readonly ensureDir: (dir: string) => Promise<void>;
   private readonly tvKopruUrl: string | null;
-  private readonly tvBekciUrl: string | null;
-  private readonly tvAdbTarget: string;
+  private tvBekciUrl: string | null;
+  private tvAdbTarget: string;
+  private readonly tvHostname: string;
+  private readonly tvMac: string;
+  private readonly sendTvWolFn: (mac: string, broadcastIps: readonly string[]) => Promise<boolean>;
+  private lastTvDiscoverAt = 0;
   private readonly dropnioUrl: string | null;
   private readonly merceHealthUrl: string | null;
   private readonly canselleraiHealthUrl: string | null;
@@ -930,6 +1039,12 @@ export class HeySovraEcosystemActions {
       deps.tvAdbTarget ?? process.env.TV_ADB_TARGET ?? DEFAULT_TV_ADB_TARGET,
       64
     );
+    this.tvHostname = sanitizeSingleLine(
+      deps.tvHostname ?? process.env.TV_HOSTNAME ?? DEFAULT_TV_HOSTNAME,
+      128
+    );
+    this.tvMac = sanitizeSingleLine(deps.tvMac ?? process.env.TV_MAC ?? DEFAULT_TV_MAC, 32);
+    this.sendTvWolFn = deps.sendTvWol ?? defaultSendTvWol;
     this.dropnioUrl = isSafeHttpEndpoint(
       deps.dropnioUrl ?? process.env.DROPNIO_HEALTH_URL ?? DEFAULT_DROPNIO_URL
     );
@@ -1146,7 +1261,48 @@ export class HeySovraEcosystemActions {
     return this.deps.sleep ? this.deps.sleep(ms) : new Promise((resolve) => setTimeout(resolve, ms));
   }
 
-  /** `adb -s <TV> ...` çalıştırır; bağlantı düşmüşse bir kez `adb connect` ile toparlar. */
+  /** DHCP IP değişiminde yerel DNS adı veya ARP/MAC eşleşmesiyle güncel TV IP'sini bulur. */
+  private async discoverTvIp(): Promise<string | null> {
+    if (this.deps.discoverTvIp) {
+      return this.deps.discoverTvIp().catch(() => null);
+    }
+    if (this.tvHostname) {
+      try {
+        const looked = await dnsLookup(this.tvHostname, { family: 4 });
+        if (looked?.address) return looked.address;
+      } catch {
+        // yerel DNS çözümlenemediyse ARP tablosuna düş
+      }
+    }
+    if (this.tvMac) {
+      const arpBin = this.resolveBinary('arp') ?? '/usr/sbin/arp';
+      const arpRes = await this.execFile(arpBin, ['-a'], { timeoutMs: 2_000 }).catch(() => null);
+      if (arpRes?.ok) {
+        const ip = parseArpIpForMac(arpRes.stdout, this.tvMac);
+        if (ip) return ip;
+      }
+    }
+    return null;
+  }
+
+  private async maybeRefreshTvTarget(): Promise<boolean> {
+    const now = this.now();
+    if (now - this.lastTvDiscoverAt < TV_DISCOVER_COOLDOWN_MS) return false;
+    this.lastTvDiscoverAt = now;
+    const discovered = await this.discoverTvIp();
+    if (!discovered) return false;
+    const { host, port } = extractHostAndPort(this.tvAdbTarget, 5555);
+    if (discovered === host) return false;
+    this.tvAdbTarget = `${discovered}:${port}`;
+    this.tvBekciUrl = isSafeHttpEndpoint(`http://${discovered}:9093`) ?? this.tvBekciUrl;
+    this.deps.logger?.info('TV adresi yerel ağda otomatik güncellendi', {
+      previousHost: host,
+      tvAdbTarget: this.tvAdbTarget,
+    });
+    return true;
+  }
+
+  /** `adb -s <TV> ...` çalıştırır; bağlantı düşmüşse önce yeniden bağlanır, olmazsa yerel ağda yeni TV IP'sini arar. */
   private async tvAdb(args: readonly string[], timeoutMs = TV_ADB_TIMEOUT_MS): Promise<EcosystemExecResult | null> {
     const adbBin = this.resolveBinary('adb');
     if (!adbBin || !this.tvAdbTarget) return null;
@@ -1160,6 +1316,10 @@ export class HeySovraEcosystemActions {
     ) {
       await this.execFile(adbBin, ['connect', this.tvAdbTarget], { timeoutMs: 5_000 });
       res = await run();
+      if (!res.ok && (await this.maybeRefreshTvTarget())) {
+        await this.execFile(adbBin, ['connect', this.tvAdbTarget], { timeoutMs: 5_000 });
+        res = await run();
+      }
     }
     return res;
   }
@@ -1775,6 +1935,21 @@ export class HeySovraEcosystemActions {
           summary: 'Televizyonu uyandırma komutu gönderdim.',
           data: { via: 'adb', action: 'power_on' },
         };
+      }
+      if (this.tvMac) {
+        const { host } = extractHostAndPort(this.tvAdbTarget, 5555);
+        const subnetBcast = subnetBroadcastForIp(host);
+        const wolOk = await this.sendTvWolFn(
+          this.tvMac,
+          [subnetBcast ?? '', host].filter(Boolean)
+        ).catch(() => false);
+        if (wolOk) {
+          return {
+            ok: true,
+            summary: 'Televizyona yerel ağdan uyandırma sinyali gönderdim; birkaç saniye içinde açılacaktır.',
+            data: { via: 'wol', action: 'power_on', mac: this.tvMac },
+          };
+        }
       }
       return {
         ok: false,
