@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { automationsViewDef } from '@core/features/automations/contributions/views';
+import { mediaStudioViewDef } from '@core/features/media-studio/contributions/views';
 import { projectViewDef } from '@core/features/projects/contributions/views';
 import { settingsViewDef } from '@core/features/settings/contributions/views';
 import { taskViewDef } from '@core/features/tasks/contributions/views';
@@ -13,6 +14,7 @@ describe('viewCatalog', () => {
       'automations',
       'board',
       'desktop-apps',
+      'media-studio',
       'project',
       'task',
       'settings',
@@ -27,6 +29,8 @@ describe('viewCatalog', () => {
     expect(automationsViewDef.safeRef({})).toBeDefined();
     expect(settingsViewDef.safeRef(undefined)).toBeDefined();
     expect(settingsViewDef.safeRef({})).toBeDefined();
+    expect(mediaStudioViewDef.safeRef(undefined)).toBeDefined();
+    expect(mediaStudioViewDef.safeRef({})).toBeDefined();
   });
 
   it('validates optional view params against their declared literals', () => {
@@ -64,6 +68,7 @@ describe('viewCatalog', () => {
       home: 'home_viewed',
       automations: 'automations_viewed',
       'desktop-apps': 'desktop_apps_viewed',
+      'media-studio': 'media_studio_viewed',
       project: 'project_viewed',
       task: 'task_viewed',
       settings: 'settings_viewed',

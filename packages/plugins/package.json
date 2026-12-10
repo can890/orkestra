@@ -40,6 +40,11 @@
       "types": "./dist/issues.d.mts",
       "default": "./dist/issues.mjs"
     },
+    "./media-studio": {
+      "development": "./src/media-studio/index.ts",
+      "types": "./dist/media-studio.d.mts",
+      "default": "./dist/media-studio.mjs"
+    },
     "./agents/antigravity-acp": "./src/agents/impl/antigravity/acp-adapter.mjs",
     "./media/elevenlabs-mcp": "./src/media/elevenlabs/mcp-bridge.mjs",
     "./media/higgsfield-mcp": "./src/media/higgsfield/mcp-bridge.ts",

@@ -3,6 +3,7 @@ import { useLayoutEffect, type ReactNode } from 'react';
 import { atlasWindowCommandImpls } from '@core/features/atlas/contributions/browser/atlas-window-commands';
 import { boardViewDef } from '@core/features/board/contributions/views';
 import { desktopAppsViewDef } from '@core/features/desktop-apps/contributions/views';
+import { mediaStudioViewDef } from '@core/features/media-studio/contributions/views';
 import { captureDevPerfTrace } from '@core/features/dev-perf/api/browser/capture-trace';
 import { projectViewDef } from '@core/features/projects/contributions/views';
 import { toggleAppTheme } from '@core/features/settings/api/browser/theme-toggle';
@@ -123,6 +124,9 @@ export function WindowScope({ children }: { readonly children: ReactNode }) {
     }),
     'desktopApps.open': () => ({
       execute: () => navigate(desktopAppsViewDef()),
+    }),
+    'mediaStudio.open': () => ({
+      execute: () => navigate(mediaStudioViewDef()),
     }),
     'devPerf.processPanel': () => ({
       execute: () => {

@@ -21,6 +21,7 @@ import {
   app,
   BrowserWindow,
   clipboard,
+  dialog,
   globalShortcut,
   nativeImage,
   net,
@@ -120,6 +121,7 @@ import {
   MediaProvidersService,
   nodeMediaCliRunner,
 } from '@core/features/media-providers/node/media-providers-service';
+import { MediaStudioService } from '@core/features/media-studio/node/media-studio-service';
 import { createKvPhoneControlStore } from '@core/features/phone-control/node/kv-persistence';
 import { PhoneControlHub } from '@core/features/phone-control/node/phone-control-hub';
 import { previewServerService } from '@core/features/preview-servers/api/node/preview-server-service-instance';
@@ -272,6 +274,8 @@ export type ServicesBundle = {
   readonly atlas: AtlasService;
   /** Higgsfield ve Flow medya CLI'ları (varsayılan kapalı). */
   readonly mediaProviders: MediaProvidersService;
+  /** FLUX.2 ve Wan 2.2 yerel Colab Medya Stüdyosu servisi. */
+  readonly mediaStudio: MediaStudioService;
   readonly computerAgentTools: AgentToolsServices['computerAgentTools'];
   readonly computerUse: AgentToolsServices['computerUse'];
   readonly computerPermissions: AgentToolsServices['computerPermissions'];
@@ -551,6 +555,22 @@ export async function bootServices(
     env: () => getUserShellEnv(),
     adapterPath: resolveDesktopAdapterPath,
     nodeExecutable: process.execPath,
+  });
+  const mediaStudio = new MediaStudioService({
+    pickImage: async () => {
+      const win = getMainWindow();
+      const options = {
+        properties: ['openFile' as const],
+        filters: [{ name: 'Görseller', extensions: ['png', 'jpg', 'jpeg', 'webp'] }],
+      };
+      const result = win
+        ? await dialog.showOpenDialog(win, options)
+        : await dialog.showOpenDialog(options);
+      if (result.canceled || result.filePaths.length === 0) return null;
+      return result.filePaths[0] ?? null;
+    },
+    showItemInFolder: (filePath) => shell.showItemInFolder(filePath),
+    openExternal: (url) => shell.openExternal(url),
   });
   appScope.add(() => atlasAgentTools.dispose());
   // Chrome köprüsü varsayılan kapalıdır; yalnızca açık ve uzantı bağlıyken araç sunar.
@@ -1814,6 +1834,7 @@ export async function bootServices(
     projectMemory,
     atlas,
     mediaProviders,
+    mediaStudio,
     computerAgentTools,
     computerUse,
     computerPermissions,

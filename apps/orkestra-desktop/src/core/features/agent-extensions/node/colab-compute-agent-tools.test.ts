@@ -29,6 +29,11 @@ vi.mock('@orkestra/plugins/agents', () => ({
   setDefaultColabWorkSlot: vi.fn(),
 }));
 
+vi.mock('@orkestra/plugins/media-studio', () => ({
+  getMediaStudioStatus: vi.fn(),
+  startMediaStudioGeneration: vi.fn(),
+}));
+
 import {
   COLAB_MCP_SERVER_NAME,
   COLAB_TOOLS_SERVER_ID,
@@ -58,6 +63,8 @@ const EXPECTED_TOOL_NAMES = [
   'colab_download',
   'colab_ai_control',
   'colab_machine_control',
+  'colab_studio_status',
+  'colab_studio_generate',
 ];
 
 function makeSampleStatus(overrides: Record<string, unknown> = {}) {
@@ -212,6 +219,19 @@ function createHarness(
     listColabWorkspaceJobs: vi.fn(async () => [
       { workspaceId: 'sovra-is', label: 'L4', jobs: [{ jobId: 'job-1', name: 'render' }] },
     ]),
+    getMediaStudioStatus: vi.fn(async () => ({
+      phase: 'ready',
+      comfyRunning: true,
+      comfyVersion: 'v0.48.0',
+      installedPresetIds: ['flux2-dev-fp8'],
+      freeDiskGb: 160,
+    })),
+    startMediaStudioGeneration: vi.fn(async (req) => ({
+      id: 'studio-job-1',
+      mode: req.mode,
+      presetId: req.presetId,
+      status: 'queued',
+    })),
     ...actionOverrides,
   };
 
@@ -643,6 +663,94 @@ describe('ColabComputeAgentTools', () => {
     const failed = await callTool('conv-1', 'colab_exec', { command: 'ls' });
     expect(failed.isError).toBe(true);
     expect(failed.content[0]!.text).toContain('Colab VM is not running');
+
+    service.dispose();
+  });
+
+  it('handles colab_studio_status and colab_studio_generate with validation', async () => {
+    const { service, actions, callTool } = createHarness();
+
+    const statusRes = await callTool('conv-1', 'colab_studio_status', {
+      workspace: 'sovra-is',
+      refresh: true,
+    });
+    expect(statusRes.isError).toBeUndefined();
+    expect(actions.getMediaStudioStatus).toHaveBeenCalledWith({
+      workspace: 'sovra-is',
+      refresh: true,
+    });
+    expect(JSON.parse(statusRes.content[0]!.text)).toMatchObject({
+      phase: 'ready',
+      comfyVersion: 'v0.48.0',
+    });
+
+    const badMode = await callTool('conv-1', 'colab_studio_generate', {
+      mode: 'unknown_mode',
+      preset_id: 'flux2-dev-fp8',
+      prompt: 'test',
+    });
+    expect(badMode.isError).toBe(true);
+
+    const badPreset = await callTool('conv-1', 'colab_studio_generate', {
+      mode: 'flux2_txt2img',
+      preset_id: 'bad-preset',
+      prompt: 'test',
+    });
+    expect(badPreset.isError).toBe(true);
+
+    const emptyPrompt = await callTool('conv-1', 'colab_studio_generate', {
+      mode: 'flux2_txt2img',
+      preset_id: 'flux2-dev-fp8',
+      prompt: '   ',
+    });
+    expect(emptyPrompt.isError).toBe(true);
+
+    const tooManyRefs = await callTool('conv-1', 'colab_studio_generate', {
+      mode: 'flux2_edit',
+      preset_id: 'flux2-dev-fp8',
+      prompt: 'edit',
+      reference_image_paths: ['/a.png', '/b.png', '/c.png', '/d.png', '/e.png'],
+    });
+    expect(tooManyRefs.isError).toBe(true);
+
+    const genRes = await callTool('conv-1', 'colab_studio_generate', {
+      mode: 'wan22_i2v',
+      preset_id: 'wan22-i2v-14b-fp16',
+      prompt: 'slow pan over sunlit Bosphorus',
+      negative_prompt: 'blurry',
+      width: 1280,
+      height: 720,
+      steps: 4,
+      cfg: 1,
+      seed: 12345,
+      use_fast_lora: true,
+      frames: 81,
+      fps: 16,
+      start_image_path: '/tmp/start.png',
+      workspace: 'main',
+    });
+    expect(genRes.isError).toBeUndefined();
+    expect(actions.startMediaStudioGeneration).toHaveBeenCalledWith({
+      mode: 'wan22_i2v',
+      presetId: 'wan22-i2v-14b-fp16',
+      prompt: 'slow pan over sunlit Bosphorus',
+      negativePrompt: 'blurry',
+      width: 1280,
+      height: 720,
+      steps: 4,
+      cfg: 1,
+      seed: 12345,
+      useFastLora: true,
+      frames: 81,
+      fps: 16,
+      startImagePath: '/tmp/start.png',
+      workspace: 'main',
+    });
+    expect(JSON.parse(genRes.content[0]!.text)).toMatchObject({
+      id: 'studio-job-1',
+      mode: 'wan22_i2v',
+      presetId: 'wan22-i2v-14b-fp16',
+    });
 
     service.dispose();
   });

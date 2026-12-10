@@ -36,6 +36,7 @@ import {
   mediaProvidersContract,
   mediaProvidersDomain,
 } from '@core/features/media-providers/api/contract';
+import { mediaStudioContract, mediaStudioDomain } from '@core/features/media-studio/api';
 import {
   outsideAgentsContract,
   outsideAgentsDomain,
@@ -125,6 +126,7 @@ export const desktopDomainContracts = {
   [projectMemoryDomain]: projectMemoryContract,
   [atlasDomain]: atlasContract,
   [mediaProvidersDomain]: mediaProvidersContract,
+  [mediaStudioDomain]: mediaStudioContract,
   [subagentRoutingDomain]: subagentRoutingContract,
   [projectRepositoriesDomain]: projectRepositoriesContract,
   [projectSettingsDomain]: projectSettingsContract,

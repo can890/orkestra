@@ -9,6 +9,7 @@ import { editorBrowserContributions } from '@core/features/editor/contributions/
 import { integrationsBrowserContributions } from '@core/features/integrations/contributions/browser';
 import { libraryBrowserContributions } from '@core/features/library/contributions/browser';
 import { machinesBrowserContributions } from '@core/features/machines/contributions/browser';
+import { mediaStudioBrowserContributions } from '@core/features/media-studio/contributions/browser';
 import { orchestraWorkflowBrowserContributions } from '@core/features/orchestra/contributions/browser';
 import { projectsBrowserContributions } from '@core/features/projects/contributions/browser';
 import { settingsBrowserContributions } from '@core/features/settings/contributions/browser';
@@ -23,6 +24,7 @@ export const featureViewRuntimes = [
   ...automationsBrowserContributions.views,
   ...boardBrowserContributions.views,
   ...desktopAppsBrowserContributions.views,
+  ...mediaStudioBrowserContributions.views,
   ...projectsBrowserContributions.views,
   ...settingsBrowserContributions.views,
   ...tasksBrowserContributions.views,

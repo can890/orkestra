@@ -91,6 +91,7 @@ export function createDesktopWireOptions(
     projectMemory: services.projectMemory,
     atlas: services.atlas,
     mediaProviders: services.mediaProviders,
+    mediaStudio: services.mediaStudio,
     db: database.db,
     desktopApps: services.desktopApps,
     devPerfOperations: createDevPerfOperations(runtimes),
