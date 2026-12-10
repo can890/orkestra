@@ -13,12 +13,14 @@ Komut satırı (uygulama tarafından çağrılır, yanıtlar tek satır JSON):
   speaker_gate.py ensure-model
   speaker_gate.py enroll --seconds 15 [--mic-bin <mic-capture>]
   speaker_gate.py verify --threshold 0.40 < ham_pcm16_16khz_mono
+  speaker_gate.py serve
   speaker_gate.py clear
 """
 
 from __future__ import annotations
 
 import argparse
+import base64
 import hashlib
 import json
 import math
@@ -219,6 +221,163 @@ class SpeakerGate:
     def score_frames(self, frames: list[bytes]) -> float | None:
         return self.score_pcm16(b"".join(frames))
 
+    def score_trailing(self, frames: list[bytes], window_frames: int = 10) -> float | None:
+        """Yalnızca son `window_frames` karelik kuyruk penceresini puanlar."""
+        if not frames or window_frames <= 0:
+            return None
+        return self.score_frames(frames[-window_frames:])
+
+    def score_segments(
+        self,
+        samples,  # type: ignore[no-untyped-def]
+        win_sec: float = 1.0,
+        stride_sec: float = 0.4,
+    ) -> list[tuple[float, float, float | None]]:
+        """Klibi örtüşen pencerelere böler ve her pencereyi bağımsız sesli-kare süzgeciyle puanlar."""
+        total = len(samples)
+        if total == 0:
+            return []
+        win_samples = max(FRAME_SAMPLES, int(round(win_sec * SAMPLE_RATE)))
+        stride_samples = max(FRAME_SAMPLES, int(round(stride_sec * SAMPLE_RATE)))
+        min_samples = int(MIN_VOICED_SEC * SAMPLE_RATE)
+
+        if total <= win_samples:
+            return [(0.0, round(total / SAMPLE_RATE, 3), self.score_samples(samples))]
+
+        results: list[tuple[float, float, float | None]] = []
+        last_start = -1
+        start = 0
+        while start < total:
+            end = min(total, start + win_samples)
+            if (end - start) < min_samples:
+                break
+            score = self.score_samples(samples[start:end])
+            results.append((round(start / SAMPLE_RATE, 3), round(end / SAMPLE_RATE, 3), score))
+            last_start = start
+            if end >= total:
+                break
+            start += stride_samples
+
+        # Kuyruktaki son tam pencere kapsanmadıysa son `win_samples` aralığını ayrıca ölç.
+        if results and results[-1][1] < round(total / SAMPLE_RATE, 3):
+            tail_start = max(0, total - win_samples)
+            if tail_start != last_start:
+                score = self.score_samples(samples[tail_start:total])
+                results.append(
+                    (round(tail_start / SAMPLE_RATE, 3), round(total / SAMPLE_RATE, 3), score)
+                )
+
+        return results
+
+    def filter_owner_frames(
+        self,
+        frames: list[bytes],
+        threshold: float,
+        frame_ms: int = 100,
+        win_sec: float = 1.0,
+        stride_sec: float = 0.4,
+    ) -> tuple[list[bytes], bool, float | None]:
+        """Klipteki yalnız kayıtlı kullanıcıya ait kareleri ayıklar; TV/yabancı kuyrukları keser.
+
+        Dönüş: (ayıklanan_kareler, kullanıcı_var_mı, en_iyi_benzerlik_puanı)
+        """
+        if not frames:
+            return [], False, None
+        if self.centroid is None or self.samples is None:
+            return list(frames), False, None
+
+        frame_sec = max(0.01, frame_ms / 1000.0)
+        total_sec = len(frames) * frame_sec
+        if total_sec < 1.4:
+            score = self.score_frames(frames)
+            if score is not None and score >= threshold:
+                return list(frames), True, score
+            if score is None:
+                return list(frames), False, None
+            return [], False, score
+
+        pcm = b"".join(frames)
+        samples = self.np.frombuffer(pcm, dtype=self.np.int16).astype(self.np.float32) / 32768.0
+        segments = self.score_segments(samples, win_sec=win_sec, stride_sec=stride_sec)
+        scored = [(s, e, sc) for s, e, sc in segments if sc is not None]
+        owner_windows = [(s, e, sc) for s, e, sc in scored if sc >= threshold]
+        foreign_windows = [(s, e, sc) for s, e, sc in scored if sc < threshold]
+        best_score = max((sc for _, _, sc in scored), default=None)
+
+        if not owner_windows:
+            whole_score = self.score_samples(samples)
+            if whole_score is not None and whole_score >= threshold:
+                return list(frames), True, whole_score
+            if whole_score is not None and (best_score is None or whole_score > best_score):
+                best_score = whole_score
+            return [], False, best_score
+
+        n_frames = len(frames)
+        owner_cnt = [0] * n_frames
+        strong_foreign_cnt = [0] * n_frames
+        strong_foreign_cutoff = threshold - 0.05
+
+        for idx in range(n_frames):
+            tm = (idx + 0.5) * frame_sec
+            for s, e, _ in owner_windows:
+                if s <= tm <= e:
+                    owner_cnt[idx] += 1
+            for s, e, sc in foreign_windows:
+                if sc < strong_foreign_cutoff and s <= tm <= e:
+                    strong_foreign_cnt[idx] += 1
+
+        keep = [owner_cnt[i] > 0 for i in range(n_frames)]
+
+        # İki kullanıcı bölgesi arasındaki kısa (<0.8 sn) duraksamaları köprüle.
+        max_gap_frames = max(1, int(round(0.8 / frame_sec)))
+        kept_indices = [i for i, flag in enumerate(keep) if flag]
+        for prev_i, next_i in zip(kept_indices, kept_indices[1:]):
+            gap = next_i - prev_i - 1
+            if 0 < gap < max_gap_frames:
+                for j in range(prev_i + 1, next_i):
+                    keep[j] = True
+
+        # Baş ve sondaki açıkça yabancı/TV pencerelerinin baskın olduğu sınır karelerini kırp.
+        min_keep_strict = min(n_frames, max(1, int(round(MIN_VOICED_SEC / frame_sec))))
+        min_keep_tied = min(n_frames, max(min_keep_strict, int(round(0.8 / frame_sec))))
+        kept_count = sum(keep)
+
+        def _should_trim_edge(idx: int) -> bool:
+            if strong_foreign_cnt[idx] > owner_cnt[idx] and kept_count > min_keep_strict:
+                return True
+            if (
+                strong_foreign_cnt[idx] > 0
+                and strong_foreign_cnt[idx] >= owner_cnt[idx]
+                and kept_count > min_keep_tied
+            ):
+                return True
+            return False
+
+        start_idx = 0
+        while start_idx < n_frames and not keep[start_idx]:
+            start_idx += 1
+        while start_idx < n_frames and keep[start_idx] and _should_trim_edge(start_idx):
+            keep[start_idx] = False
+            kept_count -= 1
+            start_idx += 1
+
+        end_idx = n_frames - 1
+        while end_idx >= 0 and not keep[end_idx]:
+            end_idx -= 1
+        while end_idx >= 0 and keep[end_idx] and _should_trim_edge(end_idx):
+            keep[end_idx] = False
+            kept_count -= 1
+            end_idx -= 1
+
+        filtered = [frames[i] for i in range(n_frames) if keep[i]]
+        best_owner_score = max(sc for _, _, sc in owner_windows)
+        if not filtered:
+            top_s, top_e, _ = max(owner_windows, key=lambda item: item[2])
+            s_i = max(0, int(top_s / frame_sec))
+            e_i = min(n_frames, max(s_i + 1, int(math.ceil(top_e / frame_sec))))
+            filtered = list(frames[s_i:e_i])
+        return filtered, True, best_owner_score
+
 
 def build_voiceprint(samples, extractor_gate: SpeakerGate) -> dict:  # type: ignore[no-untyped-def]
     """Tanıtma kaydından ses parmak izi üretir; yetersizse ValueError fırlatır."""
@@ -319,12 +478,89 @@ def _profile_summary() -> dict:
         return {"enrolled": False}
 
 
+def serve_loop(gate: SpeakerGate, stdin=None, stdout=None) -> int:  # type: ignore[no-untyped-def]
+    """Satır tabanlı JSON (NDJSON) kalıcı doğrulama işçisi döngüsü."""
+    in_stream = sys.stdin if stdin is None else stdin
+    out_stream = sys.stdout if stdout is None else stdout
+
+    def emit(obj: dict) -> None:
+        out_stream.write(json.dumps(obj, ensure_ascii=False) + "\n")
+        out_stream.flush()
+
+    while True:
+        raw_line = in_stream.readline()
+        if not raw_line:
+            break
+        line = raw_line.strip()
+        if not line:
+            continue
+        try:
+            req = json.loads(line)
+        except Exception:
+            emit({"ok": False, "error": "Geçersiz JSON isteği."})
+            continue
+        if not isinstance(req, dict):
+            emit({"ok": False, "error": "Geçersiz istek biçimi."})
+            continue
+
+        cmd = req.get("cmd")
+        if cmd == "ping":
+            emit({"ok": True})
+            continue
+
+        if cmd == "verify":
+            raw_thr = req.get("threshold", DEFAULT_THRESHOLD)
+            try:
+                threshold = float(raw_thr)
+                if not math.isfinite(threshold):
+                    threshold = DEFAULT_THRESHOLD
+            except Exception:
+                threshold = DEFAULT_THRESHOLD
+
+            if not gate.reload_profile():
+                emit({"ok": False, "error": "Ses parmak izi yok."})
+                continue
+
+            b64 = req.get("pcm16Base64")
+            if not isinstance(b64, str):
+                emit({"ok": False, "error": "Geçersiz ses verisi."})
+                continue
+            try:
+                pcm = base64.b64decode(b64)
+            except Exception:
+                emit({"ok": False, "error": "Ses verisi çözülemedi."})
+                continue
+
+            try:
+                score = gate.score_pcm16(pcm)
+            except Exception as exc:
+                emit({"ok": False, "error": str(exc)})
+                continue
+
+            verified = score is not None and score >= threshold
+            emit(
+                {
+                    "ok": True,
+                    "verified": verified,
+                    "score": score,
+                    "threshold": threshold,
+                    **({} if score is not None else {"reason": "too-short"}),
+                }
+            )
+            continue
+
+        emit({"ok": False, "error": f"Bilinmeyen komut: {cmd}"})
+
+    return 0
+
+
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(prog="speaker_gate")
     sub = parser.add_subparsers(dest="cmd", required=True)
     sub.add_parser("status")
     sub.add_parser("ensure-model")
     sub.add_parser("clear")
+    sub.add_parser("serve")
     p_enroll = sub.add_parser("enroll")
     p_enroll.add_argument("--seconds", type=float, default=15.0)
     p_enroll.add_argument("--mic-bin", default="")
@@ -409,6 +645,14 @@ def main(argv: list[str]) -> int:
             }
         )
         return 0
+
+    if args.cmd == "serve":
+        try:
+            gate = SpeakerGate()
+        except Exception as exc:
+            _emit({"ok": False, "error": str(exc)})
+            return 1
+        return serve_loop(gate)
 
     return 2
 

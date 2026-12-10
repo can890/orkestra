@@ -1,3 +1,8 @@
+import { execFileSync } from 'node:child_process';
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { describe, expect, it, vi } from 'vitest';
 import {
   HEY_SOVRA_LAUNCH_AGENT_LABEL,
@@ -510,6 +515,586 @@ describe('MacWakeDaemonController', () => {
       expect(written.speakerLockThreshold).toBe(0.46);
       expect(written.pauseUntilMs).toBeUndefined();
       await controller.stopBridge();
+    });
+  });
+
+  describe('TV arka plan ses filtresi ve kalıcı ses kapısı işçisi', () => {
+    const here = dirname(fileURLToPath(import.meta.url));
+    const scriptDir = resolve(here, '../../../../../resources/hey-sovra');
+
+    it('speaker_gate.py filter_owner_frames TV kuyruğunu, başlangıç/bitiş TV sesini keser ve saf TV klibini reddeder', () => {
+      const pyCode = [
+        'import io, json, math, sys, base64',
+        'import numpy as np',
+        `sys.path.insert(0, ${JSON.stringify(scriptDir)})`,
+        'import speaker_gate as sg',
+        '',
+        'def make_frames(freq_hz, amp, count):',
+        '    out = []',
+        '    for idx in range(count):',
+        '        t = (np.arange(sg.FRAME_SAMPLES, dtype=np.float32) + idx * sg.FRAME_SAMPLES) / sg.SAMPLE_RATE',
+        '        sig = np.sin(2.0 * math.pi * freq_hz * t) * amp',
+        '        pcm = np.clip(sig * 32767.0, -32768, 32767).astype(np.int16).tobytes()',
+        '        out.append(pcm)',
+        '    return out',
+        '',
+        'class FakeGate(sg.SpeakerGate):',
+        '    def __init__(self):',
+        '        self.np = np',
+        '        self.centroid = np.array([1.0, 0.0], dtype=np.float32)',
+        '        self.samples = np.array([[1.0, 0.0]], dtype=np.float32)',
+        '        self.enrolled_flag = True',
+        '    def reload_profile(self):',
+        '        return self.enrolled_flag',
+        '    def embed(self, samples):',
+        '        spec = np.abs(np.fft.rfft(samples))',
+        '        freqs = np.fft.rfftfreq(len(samples), 1.0 / sg.SAMPLE_RATE)',
+        '        owner_e = float(spec[(freqs >= 150) & (freqs <= 350)].sum())',
+        '        tv_e = float(spec[(freqs >= 900) & (freqs <= 1600)].sum())',
+        '        return sg._normalize(np.array([owner_e + 1e-6, tv_e + 1e-6], dtype=np.float32))',
+        '',
+        'gate = FakeGate()',
+        '# 1. Yüksek sesli "Hey Sovra" (0.8 sn) + daha kısık TV kuyruğu (3.2 sn)',
+        'owner_wake = make_frames(220.0, 0.40, 8)',
+        'tv_tail = make_frames(1200.0, 0.08, 32)',
+        'wake_plus_tv = owner_wake + tv_tail',
+        'filtered_wake, has_owner, best_sc = gate.filter_owner_frames(wake_plus_tv, 0.37)',
+        'assert has_owner is True',
+        'assert best_sc is not None and best_sc >= 0.37',
+        'assert 6 <= len(filtered_wake) <= 14, f"unexpected wake len {len(filtered_wake)}"',
+        'assert gate.score_trailing(wake_plus_tv, 10) < 0.2',
+        '',
+        '# 2. Başta TV (2.0 sn) + ortada kullanıcı (1.6 sn) + sonda TV (2.0 sn)',
+        'lead_tv = make_frames(1200.0, 0.12, 20)',
+        'mid_owner = make_frames(220.0, 0.25, 16)',
+        'end_tv = make_frames(1200.0, 0.12, 20)',
+        'sandwich = lead_tv + mid_owner + end_tv',
+        'filtered_mid, mid_ok, _ = gate.filter_owner_frames(sandwich, 0.37)',
+        'assert mid_ok is True',
+        'assert 12 <= len(filtered_mid) <= 22, f"unexpected mid len {len(filtered_mid)}"',
+        'assert gate.score_frames(filtered_mid) >= 0.7',
+        '',
+        '# 3. Saf TV klibi reddedilir',
+        'pure_tv = make_frames(1200.0, 0.15, 30)',
+        'filtered_tv, tv_ok, tv_sc = gate.filter_owner_frames(pure_tv, 0.37)',
+        'assert tv_ok is False',
+        'assert filtered_tv == []',
+        'assert tv_sc is not None and tv_sc < 0.37',
+        '',
+        '# 4. serve_loop NDJSON protokolü (ping, owner verify, tv verify, too-short, bad json, EOF)',
+        'owner_b64 = base64.b64encode(b"".join(make_frames(220.0, 0.25, 10))).decode("ascii")',
+        'tv_b64 = base64.b64encode(b"".join(make_frames(1200.0, 0.20, 10))).decode("ascii")',
+        'short_b64 = base64.b64encode(b"\\x00\\x00" * 100).decode("ascii")',
+        'req_lines = "\\n".join([',
+        '    json.dumps({"cmd": "ping"}),',
+        '    json.dumps({"cmd": "verify", "threshold": 0.37, "pcm16Base64": owner_b64}),',
+        '    json.dumps({"cmd": "verify", "threshold": 0.37, "pcm16Base64": tv_b64}),',
+        '    json.dumps({"cmd": "verify", "threshold": 0.37, "pcm16Base64": short_b64}),',
+        '    "not-valid-json",',
+        ']) + "\\n"',
+        'out_buf = io.StringIO()',
+        'rc = sg.serve_loop(gate, stdin=io.StringIO(req_lines), stdout=out_buf)',
+        'assert rc == 0',
+        'replies = [json.loads(line) for line in out_buf.getvalue().splitlines() if line.strip()]',
+        'assert len(replies) == 5',
+        'assert replies[0] == {"ok": True}',
+        'assert replies[1]["ok"] is True and replies[1]["verified"] is True and replies[1]["score"] >= 0.8',
+        'assert replies[2]["ok"] is True and replies[2]["verified"] is False and replies[2]["score"] < 0.2',
+        'assert replies[3]["ok"] is True and replies[3]["verified"] is False and replies[3]["score"] is None and replies[3]["reason"] == "too-short"',
+        'assert replies[4]["ok"] is False',
+        'print(json.dumps({"ok": True, "wakeLen": len(filtered_wake), "midLen": len(filtered_mid)}))',
+      ].join('\n');
+
+      const stdout = execFileSync('python3', ['-c', pyCode], { encoding: 'utf8' });
+      const parsed = JSON.parse(stdout.trim()) as { ok: boolean; wakeLen: number; midLen: number };
+      expect(parsed.ok).toBe(true);
+      expect(parsed.wakeLen).toBeLessThanOrEqual(14);
+      expect(parsed.midLen).toBeLessThanOrEqual(22);
+    });
+
+    it('wake_daemon.py _capture_followup_command başlangıç TV sesini atlar, kullanıcıyı yakalar ve sonda TV başlayınca hemen keser', () => {
+      const pyCode = [
+        'import json, math, os, sys, threading, time',
+        'import numpy as np',
+        `sys.path.insert(0, ${JSON.stringify(scriptDir)})`,
+        'import speaker_gate as sg',
+        'import wake_daemon as wd',
+        '',
+        'def make_frames(freq_hz, amp, count):',
+        '    out = []',
+        '    for idx in range(count):',
+        '        t = (np.arange(wd.FRAME_SAMPLES, dtype=np.float32) + idx * wd.FRAME_SAMPLES) / wd.SAMPLE_RATE',
+        '        sig = np.sin(2.0 * math.pi * freq_hz * t) * amp',
+        '        pcm = np.clip(sig * 32767.0, -32768, 32767).astype(np.int16).tobytes()',
+        '        out.append(pcm)',
+        '    return out',
+        '',
+        'class FakeGate(sg.SpeakerGate):',
+        '    def __init__(self):',
+        '        self.np = np',
+        '        self.centroid = np.array([1.0, 0.0], dtype=np.float32)',
+        '        self.samples = np.array([[1.0, 0.0]], dtype=np.float32)',
+        '    def reload_profile(self):',
+        '        return True',
+        '    def embed(self, samples):',
+        '        spec = np.abs(np.fft.rfft(samples))',
+        '        freqs = np.fft.rfftfreq(len(samples), 1.0 / sg.SAMPLE_RATE)',
+        '        owner_e = float(spec[(freqs >= 150) & (freqs <= 350)].sum())',
+        '        tv_e = float(spec[(freqs >= 900) & (freqs <= 1600)].sum())',
+        '        return sg._normalize(np.array([owner_e + 1e-6, tv_e + 1e-6], dtype=np.float32))',
+        '',
+        'gate = FakeGate()',
+        'lock = wd.SpeakerLock()',
+        'lock._gate = gate',
+        'cache = {',
+        '    "checked_at": time.monotonic() + 3600.0,',
+        '    "suppress_until_ms": 0.0,',
+        '    "hotwords": [],',
+        '    "media_duck_on_wake": False,',
+        '    "speaker_lock_enabled": True,',
+        '    "speaker_lock_threshold": 0.37,',
+        '}',
+        '',
+        '# 1. Takip yakalama: 12 kare TV + 16 kare kullanıcı + 40 kare kesintisiz TV (sessizlik yok!)',
+        'frames = make_frames(1200.0, 0.06, 12) + make_frames(220.0, 0.18, 16) + make_frames(1200.0, 0.06, 40)',
+        'r_fd, w_fd = os.pipe()',
+        'def feed():',
+        '    try:',
+        '        for fr in frames:',
+        '            os.write(w_fd, fr)',
+        '    except BrokenPipeError:',
+        '        pass',
+        '    finally:',
+        '        os.close(w_fd)',
+        't = threading.Thread(target=feed, daemon=True)',
+        't.start()',
+        'class FakeProc:',
+        '    def __init__(self, fd):',
+        '        self.stdout = os.fdopen(fd, "rb", buffering=0)',
+        'proc = FakeProc(r_fd)',
+        'try:',
+        '    captured, _floor, ok = wd._capture_followup_command(',
+        '        proc, np, 0.004, cache, wake_peak_rms=0.22, drain_chime=False, speaker_lock=lock',
+        '    )',
+        'finally:',
+        '    proc.stdout.close()',
+        '    t.join(timeout=2.0)',
+        'assert ok is True',
+        'assert 10 <= len(captured) <= 30, f"expected early cutoff, got {len(captured)}"',
+        'filtered, has_owner = lock.filter_owner_frames(captured, cache, "test-takip")',
+        'assert has_owner is True',
+        'assert gate.score_frames(filtered) >= 0.7',
+        '',
+        '# 2. Uyandırma temizliği: Hey Sovra (0.8 sn) + TV kuyruğu (3.2 sn) -> TV komutu silinip yalın uyandırma olur',
+        'wake_frames = make_frames(220.0, 0.40, 8) + make_frames(1200.0, 0.08, 32)',
+        'decoded_lengths = []',
+        'def fake_decode(frs):',
+        '    decoded_lengths.append(len(frs))',
+        '    return "Hey Sovra" if len(frs) <= 14 else "Hey Sovra Türkçenin sosyal medya hesaplarından duyurduk"',
+        'w_ok, clean_frs, clean_cmd, clean_phrase = wd._verify_and_clean_wake(',
+        '    wake_frames, "hey sovra", "Türkçenin sosyal medya hesaplarından duyurduk", lock, cache, fake_decode',
+        ')',
+        'assert w_ok is True',
+        'assert clean_cmd == ""',
+        'assert len(clean_frs) <= 14',
+        'assert decoded_lengths and decoded_lengths[-1] <= 14',
+        '',
+        '# 3. Kayan uyandırma: 56 kare sürekli TV (uyandırma yok) -> tampon 15 kareye yuvarlanır',
+        'tv_56 = make_frames(1200.0, 0.08, 56)',
+        'hit, _cap, _cmd, _phr, rolled, new_floor = wd._check_rolling_wake(',
+        '    tv_56, 0.004, 0.0, 10.0, np, lambda _f: "haber bülteni devam ediyor"',
+        ')',
+        'assert hit is False',
+        'assert len(rolled) == 15',
+        'assert new_floor > 0.004',
+        'print(json.dumps({"ok": True, "captured": len(captured), "filtered": len(filtered)}))',
+      ].join('\n');
+
+      const stdout = execFileSync('python3', ['-c', pyCode], { encoding: 'utf8' });
+      const parsed = JSON.parse(stdout.trim()) as {
+        ok: boolean;
+        captured: number;
+        filtered: number;
+      };
+      expect(parsed.ok).toBe(true);
+      expect(parsed.captured).toBeLessThanOrEqual(30);
+      expect(parsed.filtered).toBeGreaterThanOrEqual(8);
+    });
+
+    it('MacWakeDaemonController kalıcı serve işçisini yeniden kullanır, çökmede tekil doğrulamaya düşer ve dispose ile kapatır', async () => {
+      const tmp = await mkdtemp(join(tmpdir(), 'mac-wake-worker-'));
+      try {
+        const resDir = join(tmp, 'resources');
+        const heyDir = join(resDir, 'hey-sovra');
+        const binDir = join(resDir, 'streaming-stt', 'venv', 'bin');
+        const userDataDir = join(tmp, 'userData');
+        const logPath = join(userDataDir, 'worker-events.log');
+        await mkdir(heyDir, { recursive: true });
+        await mkdir(binDir, { recursive: true });
+        await mkdir(userDataDir, { recursive: true });
+
+        const pyShim = join(binDir, 'python');
+        await writeFile(pyShim, '#!/bin/sh\nexec python3 "$@"\n', 'utf8');
+        await chmod(pyShim, 0o755);
+
+        const fakeGateScript = join(heyDir, 'speaker_gate.py');
+        await writeFile(
+          fakeGateScript,
+          [
+            'import base64, json, os, sys, time',
+            'log_path = os.path.join(os.environ["SOVRA_USER_DATA_DIR"], "worker-events.log")',
+            'def log(entry):',
+            '    with open(log_path, "a", encoding="utf-8") as fh:',
+            '        fh.write(json.dumps(entry) + "\\n")',
+            'cmd = sys.argv[1] if len(sys.argv) > 1 else ""',
+            'if cmd == "serve":',
+            '    log({"event": "serve_start", "pid": os.getpid()})',
+            '    while True:',
+            '        line = sys.stdin.readline()',
+            '        if not line:',
+            '            break',
+            '        req = json.loads(line)',
+            '        raw = base64.b64decode(req.get("pcm16Base64", ""))',
+            '        if raw == b"CRASH":',
+            '            log({"event": "serve_crash", "pid": os.getpid()})',
+            '            sys.exit(2)',
+            '        if raw == b"HANG":',
+            '            time.sleep(2.0)',
+            '            continue',
+            '        thr = float(req.get("threshold", 0.37))',
+            '        score = 0.62 if raw == b"OWNER" else 0.14',
+            '        sys.stdout.write(json.dumps({"ok": True, "verified": score >= thr, "score": score, "threshold": thr}) + "\\n")',
+            '        sys.stdout.flush()',
+            '    log({"event": "serve_eof", "pid": os.getpid()})',
+            'elif cmd == "verify":',
+            '    raw = sys.stdin.buffer.read()',
+            '    log({"event": "oneshot_verify", "pid": os.getpid(), "len": len(raw)})',
+            '    sys.stdout.write(json.dumps({"ok": True, "verified": True, "score": 0.55}) + "\\n")',
+            '    sys.stdout.flush()',
+          ].join('\n'),
+          'utf8'
+        );
+
+        const controller = new MacWakeDaemonController({
+          userDataDir,
+          resourcesPath: resDir,
+          homeDir: tmp,
+          platform: 'darwin',
+          onWake: vi.fn(),
+          exec: vi.fn(async () => ({ stdout: '', stderr: '' })),
+          speakerWorkerTimeoutMs: 250,
+        });
+
+        try {
+          // 1. Paralel çağrılar tek kalıcı işçi üzerinden sıralı ve hatasız geçer
+          const [r1, r2] = await Promise.all([
+            controller.verifySpeaker(Buffer.from('OWNER'), 0.37),
+            controller.verifySpeaker(Buffer.from('TV'), 0.37),
+          ]);
+          expect(r1).toEqual({ checked: true, verified: true, score: 0.62 });
+          expect(r2).toEqual({ checked: true, verified: false, score: 0.14 });
+
+          const eventsAfterReuse = (await readFile(logPath, 'utf8'))
+            .trim()
+            .split('\n')
+            .map((line) => JSON.parse(line) as { event: string; pid: number });
+          const serveStarts = eventsAfterReuse.filter((e) => e.event === 'serve_start');
+          expect(serveStarts).toHaveLength(1);
+          const firstPid = serveStarts[0]!.pid;
+
+          // 2. İşçi çökerse tekil doğrulamaya düşer ve sonucu yine döner
+          const rCrash = await controller.verifySpeaker(Buffer.from('CRASH'), 0.37);
+          expect(rCrash).toEqual({ checked: true, verified: true, score: 0.55 });
+
+          // 3. Yeni çağrıda kalıcı işçi yeniden başlar; zaman aşımında öldürülüp tekil doğrulamaya düşer
+          const rHang = await controller.verifySpeaker(Buffer.from('HANG'), 0.37);
+          expect(rHang).toEqual({ checked: true, verified: true, score: 0.55 });
+
+          // 4. Tekrar sağlıklı çağrı -> yeni kalıcı işçi ayakta; dispose() işçiyi temizce kapatır
+          const rAgain = await controller.verifySpeaker(Buffer.from('OWNER'), 0.37);
+          expect(rAgain).toEqual({ checked: true, verified: true, score: 0.62 });
+
+          const beforeDispose = (await readFile(logPath, 'utf8'))
+            .trim()
+            .split('\n')
+            .map((line) => JSON.parse(line) as { event: string; pid: number });
+          const lastServePid = beforeDispose.filter((e) => e.event === 'serve_start').at(-1)!.pid;
+          expect(lastServePid).not.toBe(firstPid);
+          expect(beforeDispose.filter((e) => e.event === 'oneshot_verify')).toHaveLength(2);
+
+          await controller.dispose();
+
+          // İşçinin gerçekten kapandığını doğrula (sinyal 0 -> ESRCH beklenir)
+          let stillAlive = true;
+          for (let i = 0; i < 20; i += 1) {
+            try {
+              process.kill(lastServePid, 0);
+              await new Promise((resolveDelay) => setTimeout(resolveDelay, 50));
+            } catch {
+              stillAlive = false;
+              break;
+            }
+          }
+          expect(stillAlive).toBe(false);
+        } finally {
+          await controller.dispose();
+        }
+      } finally {
+        await rm(tmp, { recursive: true, force: true });
+      }
+    });
+
+    it('RollingWakeTracker 5 sn tek nefeslik komutu kesmez/yuvarlamaz; yüksek sesli TV kuyruğu ve kısık TV enerji düşüşünde erken keser', () => {
+      const pyCode = [
+        'import json, math, sys, time',
+        'import numpy as np',
+        `sys.path.insert(0, ${JSON.stringify(scriptDir)})`,
+        'import speaker_gate as sg',
+        'import wake_daemon as wd',
+        '',
+        'def make_frames(freq_hz, amp, count):',
+        '    out = []',
+        '    for idx in range(count):',
+        '        t = (np.arange(wd.FRAME_SAMPLES, dtype=np.float32) + idx * wd.FRAME_SAMPLES) / wd.SAMPLE_RATE',
+        '        sig = np.sin(2.0 * math.pi * freq_hz * t) * amp',
+        '        pcm = np.clip(sig * 32767.0, -32768, 32767).astype(np.int16).tobytes()',
+        '        out.append(pcm)',
+        '    return out',
+        '',
+        'class FakeGate(sg.SpeakerGate):',
+        '    def __init__(self):',
+        '        self.np = np',
+        '        self.centroid = np.array([1.0, 0.0], dtype=np.float32)',
+        '        self.samples = np.array([[1.0, 0.0]], dtype=np.float32)',
+        '    def reload_profile(self):',
+        '        return True',
+        '    def embed(self, samples):',
+        '        spec = np.abs(np.fft.rfft(samples))',
+        '        freqs = np.fft.rfftfreq(len(samples), 1.0 / sg.SAMPLE_RATE)',
+        '        owner_e = float(spec[(freqs >= 150) & (freqs <= 350)].sum())',
+        '        tv_e = float(spec[(freqs >= 900) & (freqs <= 1600)].sum())',
+        '        return sg._normalize(np.array([owner_e + 1e-6, tv_e + 1e-6], dtype=np.float32))',
+        '',
+        'gate = FakeGate()',
+        'lock = wd.SpeakerLock()',
+        'lock._gate = gate',
+        'cache_on = {',
+        '    "checked_at": time.monotonic() + 3600.0,',
+        '    "speaker_lock_enabled": True,',
+        '    "speaker_lock_threshold": 0.37,',
+        '}',
+        'cache_off = {',
+        '    "checked_at": time.monotonic() + 3600.0,',
+        '    "speaker_lock_enabled": False,',
+        '}',
+        '',
+        '# 1. 5 saniyelik (50 kare) tek nefeslik uzun komut hem kilit kapalı hem açıkken 28. karede kesilmez, 50. karede yuvarlanmaz',
+        'for lock_enabled, cache in ((False, cache_off), (True, cache_on)):',
+        '    tracker = wd.RollingWakeTracker()',
+        '    owner_50 = make_frames(220.0, 0.25, 50)',
+        '    buf = []',
+        '    noise_floor = 0.004',
+        '    def decode_long(frs):',
+        '        if len(frs) >= 50:',
+        '            return "Hey Sovra bugünkü bütün toplantı notlarını özetle ve e-posta taslağı hazırla"',
+        '        return "Hey Sovra bugünkü bütün"',
+        '    for idx, fr in enumerate(owner_50, start=1):',
+        '        buf.append(fr)',
+        '        rms = wd._pcm16_rms(fr, np)',
+        '        hit, _cap, _cmd, _phr, buf, noise_floor = tracker.step(',
+        '            buf, rms, noise_floor, 0.0, 10.0, np, decode_long,',
+        '            speaker_lock=lock if lock_enabled else None,',
+        '            bridge_meta_cache=cache,',
+        '        )',
+        '        assert hit is False, f"unexpected early cut at frame {idx} (lock={lock_enabled})"',
+        '        if idx == 28:',
+        '            assert tracker.armed is True',
+        '    assert len(buf) == 50, f"expected 50 preserved frames, got {len(buf)} (lock={lock_enabled})"',
+        '    full_text = decode_long(buf)',
+        '    matched, cmd, _phr = wd.detect_hey_sovra_wake(full_text)',
+        '    assert matched is True and "e-posta taslağı hazırla" in cmd',
+        '    tracker.reset()',
+        '    assert tracker.armed is False',
+        '',
+        '# 2. "Hey Sovra" + hemen arkadan yüksek sesli TV -> 2 ardışık yabancı kuyrukla erken kesilir ve yalın uyandırmaya temizlenir',
+        'tracker_tv = wd.RollingWakeTracker()',
+        'wake_plus_loud_tv = make_frames(220.0, 0.30, 8) + make_frames(1200.0, 0.30, 32)',
+        'buf = []',
+        'noise_floor = 0.004',
+        'cut_at = None',
+        'cut_frames = []',
+        'cut_cmd = ""',
+        'cut_phrase = ""',
+        'def decode_wake_tv(frs):',
+        '    return "Hey Sovra" if len(frs) <= 14 else "Hey Sovra son dakika haberleri başlıyor"',
+        'for idx, fr in enumerate(wake_plus_loud_tv, start=1):',
+        '    buf.append(fr)',
+        '    rms = wd._pcm16_rms(fr, np)',
+        '    hit, cap, cmd, phr, buf, noise_floor = tracker_tv.step(',
+        '        buf, rms, noise_floor, 0.0, 10.0, np, decode_wake_tv,',
+        '        speaker_lock=lock, bridge_meta_cache=cache_on,',
+        '    )',
+        '    if idx == 28:',
+        '        assert hit is False and tracker_tv.armed is True and tracker_tv.foreign_tail_hits == 1',
+        '    if hit:',
+        '        cut_at = idx',
+        '        cut_frames = cap',
+        '        cut_cmd = cmd',
+        '        cut_phrase = phr',
+        '        break',
+        'assert cut_at == 33, f"expected foreign tail cut at frame 33, got {cut_at}"',
+        'assert tracker_tv.armed is False',
+        'w_ok, clean_frs, clean_cmd, _clean_phr = wd._verify_and_clean_wake(',
+        '    cut_frames, cut_phrase, cut_cmd, lock, cache_on, decode_wake_tv',
+        ')',
+        'assert w_ok is True and clean_cmd == "" and len(clean_frs) <= 14',
+        '',
+        '# 3. "Hey Sovra saat kaç" + daha kısık sürekli TV (< peak*0.42 6+ kare, VAD üstü) -> erken kesim + tam komut korunur',
+        'tracker_drop = wd.RollingWakeTracker()',
+        'owner_cmd = make_frames(220.0, 0.30, 28)',
+        'quieter_tv = make_frames(1200.0, 0.07, 12)',
+        'buf = []',
+        'noise_floor = 0.004',
+        'drop_cut_at = None',
+        'drop_cap = []',
+        'drop_cmd = ""',
+        'def decode_cmd_drop(frs):',
+        '    return "Hey Sovra saat kaç"',
+        'for idx, fr in enumerate(owner_cmd + quieter_tv, start=1):',
+        '    buf.append(fr)',
+        '    rms = wd._pcm16_rms(fr, np)',
+        '    assert rms >= wd._vad_threshold(noise_floor)',
+        '    hit, cap, cmd, _phr, buf, noise_floor = tracker_drop.step(',
+        '        buf, rms, noise_floor, 0.0, 10.0, np, decode_cmd_drop,',
+        '        speaker_lock=None, bridge_meta_cache=cache_off,',
+        '    )',
+        '    if idx == 28:',
+        '        assert hit is False and tracker_drop.armed is True',
+        '    if hit:',
+        '        drop_cut_at = idx',
+        '        drop_cap = cap',
+        '        drop_cmd = cmd',
+        '        break',
+        'assert drop_cut_at == 34, f"expected energy drop cut at frame 34, got {drop_cut_at}"',
+        'assert len(drop_cap) == 30, f"expected 4 low-energy tail frames trimmed (30), got {len(drop_cap)}"',
+        'assert drop_cmd == "saat kaç"',
+        'assert tracker_drop.armed is False',
+        'print(json.dumps({"ok": True, "tvCut": cut_at, "dropCut": drop_cut_at, "dropLen": len(drop_cap)}))',
+      ].join('\n');
+
+      const stdout = execFileSync('python3', ['-c', pyCode], { encoding: 'utf8' });
+      const parsed = JSON.parse(stdout.trim()) as {
+        ok: boolean;
+        tvCut: number;
+        dropCut: number;
+        dropLen: number;
+      };
+      expect(parsed).toEqual({ ok: true, tvCut: 33, dropCut: 34, dropLen: 30 });
+    });
+
+    it('MacWakeDaemonController kalıcı işçi ayaktayken python paket kontrolünü önbellekten kullanır ve çökme sonrası yeniler', async () => {
+      const tmp = await mkdtemp(join(tmpdir(), 'mac-wake-cache-'));
+      try {
+        const resDir = join(tmp, 'resources');
+        const heyDir = join(resDir, 'hey-sovra');
+        const binDir = join(resDir, 'streaming-stt', 'venv', 'bin');
+        const userDataDir = join(tmp, 'userData');
+        await mkdir(heyDir, { recursive: true });
+        await mkdir(binDir, { recursive: true });
+        await mkdir(userDataDir, { recursive: true });
+
+        const pyShim = join(binDir, 'python');
+        await writeFile(pyShim, '#!/bin/sh\nexec python3 "$@"\n', 'utf8');
+        await chmod(pyShim, 0o755);
+
+        const fakeGateScript = join(heyDir, 'speaker_gate.py');
+        await writeFile(
+          fakeGateScript,
+          [
+            'import base64, json, sys',
+            'cmd = sys.argv[1] if len(sys.argv) > 1 else ""',
+            'if cmd == "serve":',
+            '    while True:',
+            '        line = sys.stdin.readline()',
+            '        if not line:',
+            '            break',
+            '        req = json.loads(line)',
+            '        raw = base64.b64decode(req.get("pcm16Base64", ""))',
+            '        if raw == b"CRASH":',
+            '            sys.exit(2)',
+            '        thr = float(req.get("threshold", 0.37))',
+            '        score = 0.65 if raw == b"OWNER" else 0.10',
+            '        sys.stdout.write(json.dumps({"ok": True, "verified": score >= thr, "score": score, "threshold": thr}) + "\\n")',
+            '        sys.stdout.flush()',
+            'elif cmd == "verify":',
+            '    sys.stdin.buffer.read()',
+            '    sys.stdout.write(json.dumps({"ok": True, "verified": True, "score": 0.58}) + "\\n")',
+            '    sys.stdout.flush()',
+          ].join('\n'),
+          'utf8'
+        );
+
+        const exec = vi.fn(async () => ({ stdout: '', stderr: '' }));
+        const controller = new MacWakeDaemonController({
+          userDataDir,
+          resourcesPath: resDir,
+          homeDir: tmp,
+          platform: 'darwin',
+          onWake: vi.fn(),
+          exec,
+          speakerWorkerTimeoutMs: 500,
+        });
+
+        try {
+          // Ardışık 3 verifySpeaker çağrısında python bağımlılık kontrolü (exec) yalnızca 1 kez yapılır
+          expect(await controller.verifySpeaker(Buffer.from('OWNER'), 0.37)).toEqual({
+            checked: true,
+            verified: true,
+            score: 0.65,
+          });
+          expect(exec).toHaveBeenCalledTimes(1);
+
+          expect(await controller.verifySpeaker(Buffer.from('TV'), 0.37)).toEqual({
+            checked: true,
+            verified: false,
+            score: 0.1,
+          });
+          expect(exec).toHaveBeenCalledTimes(1);
+
+          expect(await controller.verifySpeaker(Buffer.from('OWNER'), 0.37)).toEqual({
+            checked: true,
+            verified: true,
+            score: 0.65,
+          });
+          expect(exec).toHaveBeenCalledTimes(1);
+
+          // İşçi çökünce önbellek temizlenir ve tekil yedek için çalışma zamanı yeniden çözümlenir
+          expect(await controller.verifySpeaker(Buffer.from('CRASH'), 0.37)).toEqual({
+            checked: true,
+            verified: true,
+            score: 0.58,
+          });
+          expect(exec.mock.calls.length).toBeGreaterThanOrEqual(2);
+          const countAfterCrash = exec.mock.calls.length;
+
+          // Yeniden önbelleğe alınan çalışma zamanı sonraki kalıcı işçi çağrısında tekrar exec tetiklemez
+          expect(await controller.verifySpeaker(Buffer.from('OWNER'), 0.37)).toEqual({
+            checked: true,
+            verified: true,
+            score: 0.65,
+          });
+          expect(await controller.verifySpeaker(Buffer.from('TV'), 0.37)).toEqual({
+            checked: true,
+            verified: false,
+            score: 0.1,
+          });
+          expect(exec.mock.calls.length).toBe(countAfterCrash);
+        } finally {
+          await controller.dispose();
+        }
+      } finally {
+        await rm(tmp, { recursive: true, force: true });
+      }
     });
   });
 });

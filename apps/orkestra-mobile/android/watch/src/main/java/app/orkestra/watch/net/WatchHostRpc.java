@@ -442,23 +442,38 @@ public final class WatchHostRpc {
                     .put("pcm16Base64", voiceB64)
                     .put("sampleRate", SPEAKER_PCM_SAMPLE_RATE);
             CallOutcome outcome = callWithPhoneFallback(VERIFY_SPEAKER_PATH, input, 2_000L, 400L);
-            if (!outcome.ok || outcome.result == null) return true;
-            JSONObject payload = outcome.result;
-            if (payload.has("success") && payload.opt("success") instanceof Boolean) {
-                if (!payload.optBoolean("success")) return true;
-                JSONObject data = payload.optJSONObject("data");
-                if (data != null) payload = data;
+            if (!outcome.ok || outcome.result == null) {
+                Log.w(TAG, "verifySpeaker RPC unsuccessful (fail-open, offline=" + outcome.offline
+                        + "): " + outcome.error);
+                return true;
             }
-            boolean checked = payload.optBoolean("checked", false);
-            boolean verified = payload.optBoolean("verified", true);
-            if (checked && !verified) {
+            boolean owner = parseVerifySpeakerResult(outcome.result);
+            if (!owner) {
                 Log.i(TAG, "verifySpeaker rejected (not the owner's voice)");
-                return false;
             }
-            return true;
-        } catch (Exception ignored) {
+            return owner;
+        } catch (Exception error) {
+            Log.w(TAG, "verifySpeaker error (fail-open): "
+                    + error.getClass().getSimpleName() + ": " + error.getMessage());
             return true;
         }
+    }
+
+    /**
+     * {@code heySovra.verifySpeaker} yanıtını ayrıştırır: kesin yabancı sesse ({@code checked && !verified})
+     * {@code false}, sahibin sesi ya da karar verilemiyorsa {@code true} döner (fail-open).
+     */
+    static boolean parseVerifySpeakerResult(JSONObject raw) {
+        if (raw == null) return true;
+        JSONObject payload = raw;
+        if (raw.has("success") && raw.opt("success") instanceof Boolean) {
+            if (!raw.optBoolean("success")) return true;
+            JSONObject data = raw.optJSONObject("data");
+            if (data != null) payload = data;
+        }
+        boolean checked = payload.optBoolean("checked", false);
+        boolean verified = payload.optBoolean("verified", true);
+        return !(checked && !verified);
     }
 
     /**

@@ -1,4 +1,4 @@
-import { execFile, spawn } from 'node:child_process';
+import { type ChildProcessWithoutNullStreams, execFile, spawn } from 'node:child_process';
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { access, chmod, mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
@@ -13,6 +13,20 @@ export const HEY_SOVRA_LAUNCH_AGENT_LABEL = 'app.sovra.heysovra';
 export const SOVRA_WAKE_DAEMON_HASH_ENV = 'SOVRA_WAKE_DAEMON_HASH';
 const MAX_BRIDGE_BODY_BYTES = 16 * 1024;
 const PYTHON_DEP_CHECK_ARGS = ['-c', 'import sherpa_onnx, numpy'] as const;
+const SPEAKER_WORKER_TIMEOUT_MS = 5_000;
+
+type SpeakerWorkerPending = {
+  resolve: (line: string) => void;
+  reject: (error: Error) => void;
+  timer: ReturnType<typeof setTimeout>;
+};
+
+type SpeakerWorkerHandle = {
+  readonly proc: ChildProcessWithoutNullStreams;
+  readonly key: string;
+  buffer: string;
+  pending: SpeakerWorkerPending | null;
+};
 
 export type MacWakeDaemonStatus = {
   readonly supported: boolean;
@@ -109,6 +123,7 @@ export type MacWakeDaemonOptions = {
   readonly fs?: MacWakeDaemonFs;
   readonly exec?: MacWakeDaemonExec;
   readonly speakerGateRunner?: SpeakerGateRunner;
+  readonly speakerWorkerTimeoutMs?: number;
 };
 
 const defaultFs: MacWakeDaemonFs = {
@@ -272,6 +287,13 @@ export class MacWakeDaemonController {
   private speakerLockThreshold = 0;
   private pauseUntilMs = 0;
   private pendingInstallWhenPythonReady = false;
+  private speakerWorker: SpeakerWorkerHandle | null = null;
+  private speakerWorkerQueue: Promise<void> = Promise.resolve();
+  private cachedSpeakerGateRuntime: { pythonPath: string; scriptPath: string } | null = null;
+  private speakerGateResolvePromise: Promise<{ pythonPath: string; scriptPath: string } | null> | null =
+    null;
+  private speakerGateRuntimeGen = 0;
+  private disposed = false;
 
   constructor(private readonly options: MacWakeDaemonOptions) {
     this.platform = options.platform ?? process.platform;
@@ -644,6 +666,9 @@ export class MacWakeDaemonController {
   }
 
   async dispose(): Promise<void> {
+    this.disposed = true;
+    this.invalidateSpeakerGateRuntimeCache();
+    this.killSpeakerWorker('Denetleyici kapatıldı.');
     await this.stopBridge();
   }
 
@@ -750,31 +775,227 @@ export class MacWakeDaemonController {
 
   // --- "Yalnızca benim sesim" (ses parmak izi) ------------------------------------------
 
-  private async resolveSpeakerGate(): Promise<{ pythonPath: string; scriptPath: string } | null> {
-    if (this.platform !== 'darwin' && this.platform !== 'linux') return null;
-    const daemonScript = await this.resolveWakeDaemonScript();
-    const candidates = [
-      daemonScript ? join(dirname(daemonScript), 'speaker_gate.py') : null,
-      this.options.resourcesPath
-        ? join(this.options.resourcesPath, 'hey-sovra', 'speaker_gate.py')
-        : null,
-      this.options.appPath
-        ? join(this.options.appPath, 'resources', 'hey-sovra', 'speaker_gate.py')
-        : null,
-      join(this.options.userDataDir, 'hey-sovra', 'speaker_gate.py'),
-    ].filter((entry): entry is string => Boolean(entry));
+  private invalidateSpeakerGateRuntimeCache(): void {
+    this.speakerGateRuntimeGen += 1;
+    this.cachedSpeakerGateRuntime = null;
+    this.speakerGateResolvePromise = null;
+  }
 
-    let scriptPath: string | null = null;
-    for (const candidate of candidates) {
-      if (await this.fs.exists(candidate)) {
-        scriptPath = candidate;
-        break;
+  private async resolveSpeakerGate(): Promise<{ pythonPath: string; scriptPath: string } | null> {
+    if (this.cachedSpeakerGateRuntime) {
+      return this.cachedSpeakerGateRuntime;
+    }
+    if (this.speakerGateResolvePromise) {
+      return this.speakerGateResolvePromise;
+    }
+
+    const gen = this.speakerGateRuntimeGen;
+    const resolveTask = async (): Promise<{ pythonPath: string; scriptPath: string } | null> => {
+      if (this.platform !== 'darwin' && this.platform !== 'linux') return null;
+      const daemonScript = await this.resolveWakeDaemonScript();
+      const candidates = [
+        daemonScript ? join(dirname(daemonScript), 'speaker_gate.py') : null,
+        this.options.resourcesPath
+          ? join(this.options.resourcesPath, 'hey-sovra', 'speaker_gate.py')
+          : null,
+        this.options.appPath
+          ? join(this.options.appPath, 'resources', 'hey-sovra', 'speaker_gate.py')
+          : null,
+        join(this.options.userDataDir, 'hey-sovra', 'speaker_gate.py'),
+      ].filter((entry): entry is string => Boolean(entry));
+
+      let scriptPath: string | null = null;
+      for (const candidate of candidates) {
+        if (await this.fs.exists(candidate)) {
+          scriptPath = candidate;
+          break;
+        }
+      }
+      if (!scriptPath) return null;
+      const pythonPath = await this.resolvePythonPath();
+      if (!pythonPath) return null;
+      return { pythonPath, scriptPath };
+    };
+
+    const pending = resolveTask();
+    this.speakerGateResolvePromise = pending;
+    try {
+      const resolved = await pending;
+      if (resolved && !this.disposed && this.speakerGateRuntimeGen === gen) {
+        this.cachedSpeakerGateRuntime = resolved;
+      }
+      return resolved;
+    } finally {
+      if (this.speakerGateResolvePromise === pending) {
+        this.speakerGateResolvePromise = null;
       }
     }
-    if (!scriptPath) return null;
-    const pythonPath = await this.resolvePythonPath();
-    if (!pythonPath) return null;
-    return { pythonPath, scriptPath };
+  }
+
+  private killSpeakerWorker(reason = 'Ses parmak izi işçisi kapatıldı.'): void {
+    const worker = this.speakerWorker;
+    this.speakerWorker = null;
+    if (!worker) return;
+
+    if (worker.pending) {
+      const pending = worker.pending;
+      worker.pending = null;
+      clearTimeout(pending.timer);
+      pending.reject(new Error(reason));
+    }
+
+    try {
+      worker.proc.stdin.end();
+    } catch {
+      // stdin zaten kapalı
+    }
+
+    const proc = worker.proc;
+    if (!proc.killed && proc.exitCode === null) {
+      try {
+        proc.kill('SIGTERM');
+      } catch {
+        return;
+      }
+      const forceTimer = setTimeout(() => {
+        if (!proc.killed && proc.exitCode === null) {
+          try {
+            proc.kill('SIGKILL');
+          } catch {
+            // süreç zaten kapanmış
+          }
+        }
+      }, 500);
+      forceTimer.unref();
+    }
+  }
+
+  private ensureSpeakerWorker(runtime: {
+    pythonPath: string;
+    scriptPath: string;
+  }): SpeakerWorkerHandle {
+    const key = `${runtime.pythonPath}\0${runtime.scriptPath}\0${this.options.userDataDir}`;
+    if (
+      this.speakerWorker &&
+      this.speakerWorker.key === key &&
+      !this.speakerWorker.proc.killed &&
+      this.speakerWorker.proc.exitCode === null
+    ) {
+      return this.speakerWorker;
+    }
+
+    this.killSpeakerWorker('Ses parmak izi işçisi yenileniyor.');
+
+    const proc = spawn(runtime.pythonPath, [runtime.scriptPath, 'serve'], {
+      env: {
+        ...process.env,
+        SOVRA_USER_DATA_DIR: this.options.userDataDir,
+        PYTHONUNBUFFERED: '1',
+      },
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+
+    const worker: SpeakerWorkerHandle = {
+      proc,
+      key,
+      buffer: '',
+      pending: null,
+    };
+    this.speakerWorker = worker;
+
+    proc.stdout.on('data', (chunk: Buffer) => {
+      worker.buffer += chunk.toString('utf8');
+      while (true) {
+        const nlIdx = worker.buffer.indexOf('\n');
+        if (nlIdx === -1) break;
+        const line = worker.buffer.slice(0, nlIdx).trim();
+        worker.buffer = worker.buffer.slice(nlIdx + 1);
+        if (!line) continue;
+        if (worker.pending) {
+          const pending = worker.pending;
+          worker.pending = null;
+          clearTimeout(pending.timer);
+          pending.resolve(line);
+        }
+      }
+    });
+    proc.stderr.on('data', () => {});
+    proc.stdin.on('error', () => {});
+    proc.on('error', (error) => {
+      this.invalidateSpeakerGateRuntimeCache();
+      if (this.speakerWorker === worker) {
+        this.killSpeakerWorker(error.message);
+      } else if (worker.pending) {
+        const pending = worker.pending;
+        worker.pending = null;
+        clearTimeout(pending.timer);
+        pending.reject(error);
+      }
+    });
+    proc.on('close', () => {
+      if (this.speakerWorker === worker) {
+        this.invalidateSpeakerGateRuntimeCache();
+        this.killSpeakerWorker('Ses parmak izi işçisi beklenmedik biçimde kapandı.');
+      } else if (worker.pending) {
+        this.invalidateSpeakerGateRuntimeCache();
+        const pending = worker.pending;
+        worker.pending = null;
+        clearTimeout(pending.timer);
+        pending.reject(new Error('Ses parmak izi işçisi beklenmedik biçimde kapandı.'));
+      }
+    });
+
+    return worker;
+  }
+
+  private requestSpeakerWorker(
+    runtime: { pythonPath: string; scriptPath: string },
+    payload: Record<string, unknown>,
+    timeoutMs: number
+  ): Promise<Record<string, unknown>> {
+    const run = async (): Promise<Record<string, unknown>> => {
+      if (this.disposed) {
+        throw new Error('Denetleyici kapatıldı.');
+      }
+      const worker = this.ensureSpeakerWorker(runtime);
+      const line = await new Promise<string>((resolve, reject) => {
+        const timer = setTimeout(() => {
+          this.invalidateSpeakerGateRuntimeCache();
+          if (this.speakerWorker === worker) {
+            this.killSpeakerWorker('Ses parmak izi işçisi zaman aşımına uğradı.');
+          } else if (worker.pending) {
+            const pending = worker.pending;
+            worker.pending = null;
+            pending.reject(new Error('Ses parmak izi işçisi zaman aşımına uğradı.'));
+          }
+        }, timeoutMs);
+        worker.pending = { resolve, reject, timer };
+        try {
+          worker.proc.stdin.write(`${JSON.stringify(payload)}\n`);
+        } catch (error) {
+          const err = error instanceof Error ? error : new Error(String(error));
+          if (this.speakerWorker === worker) {
+            this.killSpeakerWorker(err.message);
+          } else {
+            clearTimeout(timer);
+            worker.pending = null;
+            reject(err);
+          }
+        }
+      });
+      const parsed = parseLastJsonLine(line);
+      if (!parsed) {
+        throw new Error('Ses parmak izi işçisi geçersiz yanıt döndü.');
+      }
+      return parsed;
+    };
+
+    const resultPromise = this.speakerWorkerQueue.then(run, run);
+    this.speakerWorkerQueue = resultPromise.then(
+      () => undefined,
+      () => undefined
+    );
+    return resultPromise;
   }
 
   private async runSpeakerGate(
@@ -881,16 +1102,62 @@ export class MacWakeDaemonController {
   }
 
   async clearSpeakerProfile(): Promise<void> {
+    this.killSpeakerWorker('Ses parmak izi temizlendi.');
     await this.runSpeakerGate(['clear'], { timeoutMs: 15_000 }).catch(() => null);
   }
 
   /** 16 kHz mono PCM16 sesin kayıtlı kullanıcıya ait olup olmadığını ölçer. */
   async verifySpeaker(pcm16: Buffer, threshold: number): Promise<SpeakerVerifyResult> {
+    if (this.disposed) {
+      return { checked: false, verified: true, score: null };
+    }
     try {
-      const result = await this.runSpeakerGate(['verify', '--threshold', threshold.toFixed(3)], {
-        stdin: pcm16,
-        timeoutMs: 15_000,
-      });
+      let result: Record<string, unknown> | null = null;
+      if (this.options.speakerGateRunner) {
+        result = await this.runSpeakerGate(['verify', '--threshold', threshold.toFixed(3)], {
+          stdin: pcm16,
+          timeoutMs: 15_000,
+        });
+      } else {
+        const runtime =
+          this.speakerWorker &&
+          !this.speakerWorker.proc.killed &&
+          this.speakerWorker.proc.exitCode === null &&
+          this.cachedSpeakerGateRuntime
+            ? this.cachedSpeakerGateRuntime
+            : await this.resolveSpeakerGate();
+        if (!runtime) {
+          return { checked: false, verified: true, score: null };
+        }
+        const workerTimeoutMs = this.options.speakerWorkerTimeoutMs ?? SPEAKER_WORKER_TIMEOUT_MS;
+        try {
+          result = await this.requestSpeakerWorker(
+            runtime,
+            {
+              cmd: 'verify',
+              threshold: Number(threshold.toFixed(3)),
+              pcm16Base64: pcm16.toString('base64'),
+            },
+            workerTimeoutMs
+          );
+        } catch (workerError) {
+          this.invalidateSpeakerGateRuntimeCache();
+          this.killSpeakerWorker(
+            workerError instanceof Error ? workerError.message : String(workerError)
+          );
+          if (this.disposed) {
+            return { checked: false, verified: true, score: null };
+          }
+          this.options.logger?.debug(
+            'Kalıcı ses parmak izi işçisi yanıt veremedi, tekil doğrulamaya geçiliyor',
+            { error: workerError instanceof Error ? workerError.message : String(workerError) }
+          );
+          result = await this.runSpeakerGate(['verify', '--threshold', threshold.toFixed(3)], {
+            stdin: pcm16,
+            timeoutMs: 15_000,
+          });
+        }
+      }
       if (!result || result.ok !== true) {
         return { checked: false, verified: true, score: null };
       }
@@ -902,7 +1169,7 @@ export class MacWakeDaemonController {
       return {
         checked: true,
         verified: result.verified === true,
-        score: typeof result.score === 'number' ? result.score : null,
+        score: result.score,
       };
     } catch {
       return { checked: false, verified: true, score: null };

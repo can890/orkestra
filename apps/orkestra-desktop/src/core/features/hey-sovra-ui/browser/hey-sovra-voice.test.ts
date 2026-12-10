@@ -20,6 +20,20 @@ import {
   type AudioElementLike,
   type StreamingDictationClient,
 } from './hey-sovra-voice';
+import { checkSpeakerPcm, isForeignVoiceClip } from './speaker-lock-check';
+
+const mockVerifySpeaker = vi.fn<
+  (input: {
+    pcm16Base64: string;
+    sampleRate?: number;
+  }) => Promise<{ verified: boolean; checked: boolean; score: number | null }>
+>();
+
+vi.mock('./heySovra-client', () => ({
+  getHeySovraClient: vi.fn(async () => ({
+    verifySpeaker: mockVerifySpeaker,
+  })),
+}));
 
 describe('hey-sovra-voice yardımcıları', () => {
   it('48 kHz Float32 sesi 16 kHz Int16 PCM dizisine indirger ve base64 üretir', () => {
@@ -581,7 +595,7 @@ describe('HeySovraVoiceRecorder — adaptif VAD zaman aşımı ve elle durdurma'
     expect(pushDictationChunk).toHaveBeenCalledTimes(2);
     expect(liveTexts).toEqual(['saat kaç', 'saat kaç oldu']);
 
-    // 580ms sessizlik sonrası otomatik finalize olur ve liveTranscript ile döner (pcm16Base64: '')
+    // 580ms sessizlik sonrası otomatik finalize olur; konuşmacı doğrulaması için gerçek PCM16 her zaman dolar
     vi.advanceTimersByTime(650);
     await Promise.resolve();
     await Promise.resolve();
@@ -592,12 +606,13 @@ describe('HeySovraVoiceRecorder — adaptif VAD zaman aşımı ve elle durdurma'
       expect.any(Object)
     );
     expect(onComplete).toHaveBeenCalledTimes(1);
-    expect(onComplete.mock.calls[0]?.[0]).toMatchObject({
-      pcm16Base64: '',
+    const clip = onComplete.mock.calls[0]?.[0];
+    expect(clip).toMatchObject({
       liveTranscript: 'saat kaç oldu',
       hadSpeech: true,
       reason: 'silence',
     });
+    expect(clip?.pcm16Base64.length).toBeGreaterThan(16);
   });
 
   it('startDictationStream başarısız olursa otomatik olarak toplu PCM16 yedeğine düşer', async () => {
@@ -626,5 +641,256 @@ describe('HeySovraVoiceRecorder — adaptif VAD zaman aşımı ve elle durdurma'
     expect(onComplete).toHaveBeenCalledTimes(1);
     expect(onComplete.mock.calls[0]?.[0]?.liveTranscript).toBeUndefined();
     expect(onComplete.mock.calls[0]?.[0]?.pcm16Base64.length).toBeGreaterThan(16);
+  });
+
+  it('verifySpeakerChunk varken pending aşamasında canlı metni gizler, foreign gelince mikrofonu kapatmadan tamponu ve akışı sıfırlar, ardından owner sesini gösterir', async () => {
+    vi.useFakeTimers();
+    const { emitSamples, stopTrack } = setupMockAudioEnv();
+
+    let streamSeq = 0;
+    const startDictationStream = vi.fn(async () => {
+      streamSeq += 1;
+      return {
+        success: true as const,
+        data: { sessionId: `stream-${streamSeq}`, sampleRate: 16_000 },
+      };
+    });
+    const pushDictationChunk = vi.fn(async (input: { sessionId: string }) => ({
+      success: true as const,
+      data: {
+        text: input.sessionId === 'stream-1' ? 'televizyon haberi' : 'bugün hava nasıl',
+        isEndpoint: false,
+      },
+    }));
+    const finishDictationStream = vi.fn(async (input: { sessionId: string }) => ({
+      success: true as const,
+      data: {
+        text: input.sessionId === 'stream-1' ? 'televizyon haberi' : 'bugün hava nasıl',
+      },
+    }));
+    const cancelDictationStream = vi.fn(async () => {});
+
+    const streamingClient: StreamingDictationClient = {
+      startDictationStream,
+      pushDictationChunk,
+      finishDictationStream,
+      cancelDictationStream,
+    };
+
+    const verdicts: Array<'foreign' | 'owner'> = ['foreign', 'owner'];
+    const verifySpeakerChunk = vi.fn(async () => verdicts.shift() ?? 'owner');
+    const speakerStates: Array<'pending' | 'owner' | 'foreign'> = [];
+    const liveTexts: string[] = [];
+    const onComplete = vi.fn();
+    const recorder = new HeySovraVoiceRecorder();
+
+    await recorder.start({
+      streamingClient,
+      verifySpeakerChunk,
+      onSpeakerStateChange: (state) => speakerStates.push(state),
+      onLiveTranscript: (text) => liveTexts.push(text),
+      onComplete,
+    });
+
+    const speech = new Float32Array(4096);
+    for (let i = 0; i < speech.length; i += 1) {
+      speech[i] = i % 2 === 0 ? 0.14 : -0.14;
+    }
+
+    // 4 x 4096 = 16384 örnek (> 12800 erken kontrol eşiği) -> TV sesi foreign döner
+    for (let i = 0; i < 4; i += 1) {
+      emitSamples(speech);
+      vi.advanceTimersByTime(120);
+      await Promise.resolve();
+      await Promise.resolve();
+    }
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // Pending sırasında TV metni hiç ekrana çıkmamalı, mikrofon kapatılmadan yeni akış açılmalı
+    expect(verifySpeakerChunk).toHaveBeenCalledTimes(1);
+    expect(speakerStates).toEqual(['foreign']);
+    expect(liveTexts).toEqual([]);
+    expect(recorder.isRecording).toBe(true);
+    expect(stopTrack).not.toHaveBeenCalled();
+    expect(cancelDictationStream).toHaveBeenCalledWith({ sessionId: 'stream-1' });
+    expect(startDictationStream).toHaveBeenCalledTimes(2);
+
+    // Şimdi kullanıcı konuşuyor (4 x 4096 = 16384 örnek -> owner doğrulanır)
+    for (let i = 0; i < 4; i += 1) {
+      emitSamples(speech);
+      vi.advanceTimersByTime(120);
+      await Promise.resolve();
+      await Promise.resolve();
+    }
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(verifySpeakerChunk).toHaveBeenCalledTimes(2);
+    expect(speakerStates).toEqual(['foreign', 'owner']);
+    expect(liveTexts).toEqual(['bugün hava nasıl']);
+
+    // Sessizlikte sadece kullanıcının sözü + gerçek PCM16 ile tamamlanır
+    vi.advanceTimersByTime(650);
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(onComplete).toHaveBeenCalledTimes(1);
+    const clip = onComplete.mock.calls[0]?.[0];
+    expect(clip).toMatchObject({
+      liveTranscript: 'bugün hava nasıl',
+      hadSpeech: true,
+      reason: 'silence',
+    });
+    expect(clip?.pcm16Base64.length).toBeGreaterThan(16);
+  });
+
+  it('owner doğrulandıktan sonra arkadan TV devam ederse 2 ardışık foreign tespitinde kaydı anında keser, PCM verisini kırpar ve TV kelimelerini çıkarır', async () => {
+    vi.useFakeTimers();
+    const { emitSamples } = setupMockAudioEnv();
+
+    let pushIndex = 0;
+    const startDictationStream = vi.fn(async () => ({
+      success: true as const,
+      data: { sessionId: 'stream-owner', sampleRate: 16_000 },
+    }));
+    const pushDictationChunk = vi.fn(async () => {
+      pushIndex += 1;
+      const text =
+        pushIndex <= 4
+          ? 'hava durumu nasıl'
+          : 'hava durumu nasıl akşam haberleri başladı';
+      return {
+        success: true as const,
+        data: { text, isEndpoint: false },
+      };
+    });
+    const finishDictationStream = vi.fn(async () => ({
+      success: true as const,
+      data: { text: 'hava durumu nasıl akşam haberleri başladı' },
+    }));
+    const cancelDictationStream = vi.fn(async () => {});
+
+    const streamingClient: StreamingDictationClient = {
+      startDictationStream,
+      pushDictationChunk,
+      finishDictationStream,
+      cancelDictationStream,
+    };
+
+    // 1. erken kontrol -> owner; 2. ve 3. kuyruk kontrolleri -> foreign (TV devraldı)
+    const verdicts: Array<'owner' | 'foreign'> = ['owner', 'foreign', 'foreign'];
+    const verifySpeakerChunk = vi.fn(async () => verdicts.shift() ?? 'foreign');
+    const liveTexts: string[] = [];
+    const onComplete = vi.fn();
+    const recorder = new HeySovraVoiceRecorder();
+
+    await recorder.start({
+      streamingClient,
+      verifySpeakerChunk,
+      onLiveTranscript: (text) => liveTexts.push(text),
+      onComplete,
+    });
+
+    const speech = new Float32Array(4096);
+    for (let i = 0; i < speech.length; i += 1) {
+      speech[i] = i % 2 === 0 ? 0.14 : -0.14;
+    }
+
+    // 4 x 4096 = 16384 örnek -> owner doğrulanır (lastOwnerSamples = 16384, lastOwnerLiveText = 'hava durumu nasıl')
+    for (let i = 0; i < 4; i += 1) {
+      emitSamples(speech);
+      vi.advanceTimersByTime(120);
+      await Promise.resolve();
+      await Promise.resolve();
+    }
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(verifySpeakerChunk).toHaveBeenCalledTimes(1);
+    expect(liveTexts).toEqual(['hava durumu nasıl']);
+
+    // Sürekli TV sesi geliyor (hiç sessizlik yok): 3 x 4096 = +12288 örnek -> 1. kuyruk kontrolü (foreign)
+    for (let i = 0; i < 3; i += 1) {
+      emitSamples(speech);
+      vi.advanceTimersByTime(120);
+      await Promise.resolve();
+      await Promise.resolve();
+    }
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(verifySpeakerChunk).toHaveBeenCalledTimes(2);
+    expect(onComplete).not.toHaveBeenCalled();
+
+    // 3 x 4096 = +12288 örnek daha (toplam 40960 örnek) -> 2. ardışık foreign -> anında kesim
+    for (let i = 0; i < 3; i += 1) {
+      emitSamples(speech);
+      vi.advanceTimersByTime(120);
+      await Promise.resolve();
+      await Promise.resolve();
+    }
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(verifySpeakerChunk).toHaveBeenCalledTimes(3);
+    expect(recorder.isRecording).toBe(false);
+    expect(cancelDictationStream).toHaveBeenCalledWith({ sessionId: 'stream-owner' });
+    expect(finishDictationStream).not.toHaveBeenCalled();
+    expect(onComplete).toHaveBeenCalledTimes(1);
+
+    const clip = onComplete.mock.calls[0]?.[0];
+    expect(clip).toMatchObject({
+      liveTranscript: 'hava durumu nasıl',
+      hadSpeech: true,
+      reason: 'silence',
+    });
+
+    // Kırpılan PCM toplam 40960 örnek yerine lastOwnerSamples + 3200 (~19584 örnek) ile sınırlı olmalı
+    const decodedBytes = atob(clip.pcm16Base64).length;
+    const decodedSamples = decodedBytes / 2;
+    expect(decodedSamples).toBeLessThanOrEqual(16_384 + 3_200);
+    expect(decodedSamples).toBeGreaterThanOrEqual(16_384);
+  });
+});
+
+describe('speaker-lock-check yardımcıları', () => {
+  afterEach(() => {
+    mockVerifySpeaker.mockReset();
+  });
+
+  it('boş veya 16 karakterden kısa base64 verisinde RPC çağırmadan unknown / false döner', async () => {
+    const enabledState = { speakerLockEnabled: true, speakerEnrolled: true };
+
+    expect(await checkSpeakerPcm('', 16_000, enabledState)).toBe('unknown');
+    expect(await checkSpeakerPcm('short-b64', 16_000, enabledState)).toBe('unknown');
+    expect(
+      await isForeignVoiceClip({ pcm16Base64: '', sampleRate: 16_000 }, enabledState)
+    ).toBe(false);
+    expect(mockVerifySpeaker).not.toHaveBeenCalled();
+  });
+
+  it('kilit açık ve kayıtlıyken verifySpeaker yanıtını owner / foreign / unknown olarak eşler', async () => {
+    const enabledState = { speakerLockEnabled: true, speakerEnrolled: true };
+    const validPcm = 'A'.repeat(32);
+
+    mockVerifySpeaker.mockResolvedValueOnce({ checked: true, verified: true, score: 0.91 });
+    expect(await checkSpeakerPcm(validPcm, 16_000, enabledState)).toBe('owner');
+
+    mockVerifySpeaker.mockResolvedValueOnce({ checked: true, verified: false, score: 0.21 });
+    expect(await checkSpeakerPcm(validPcm, 16_000, enabledState)).toBe('foreign');
+
+    mockVerifySpeaker.mockResolvedValueOnce({ checked: true, verified: false, score: 0.19 });
+    expect(
+      await isForeignVoiceClip({ pcm16Base64: validPcm, sampleRate: 16_000 }, enabledState)
+    ).toBe(true);
+
+    mockVerifySpeaker.mockResolvedValueOnce({ checked: false, verified: true, score: null });
+    expect(await checkSpeakerPcm(validPcm, 16_000, enabledState)).toBe('unknown');
+
+    expect(
+      await checkSpeakerPcm(validPcm, 16_000, { speakerLockEnabled: false, speakerEnrolled: true })
+    ).toBe('unknown');
   });
 });

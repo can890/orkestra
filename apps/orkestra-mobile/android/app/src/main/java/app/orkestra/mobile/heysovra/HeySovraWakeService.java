@@ -2095,6 +2095,99 @@ public final class HeySovraWakeService extends Service {
         }
     }
 
+    /** PCM16 LE tamponunun en yeni {@code maxBytes} baytını (çift bayta hizalı) döndürür. */
+    static byte[] tailPcmSlice(byte[] pcm, int maxBytes) {
+        if (pcm == null || pcm.length == 0 || maxBytes <= 0) return new byte[0];
+        int len = pcm.length & ~1;
+        int keep = Math.min(len, maxBytes & ~1);
+        if (keep <= 0) return new byte[0];
+        if (keep == pcm.length) return pcm;
+        byte[] out = new byte[keep];
+        System.arraycopy(pcm, len - keep, out, 0, keep);
+        return out;
+    }
+
+    /** PCM16 LE tamponunun en eski {@code maxBytes} baytını (çift bayta hizalı) döndürür. */
+    static byte[] headPcmSlice(byte[] pcm, int maxBytes) {
+        if (pcm == null || pcm.length == 0 || maxBytes <= 0) return new byte[0];
+        int len = pcm.length & ~1;
+        int keep = Math.min(len, maxBytes & ~1);
+        if (keep <= 0) return new byte[0];
+        if (keep == pcm.length) return pcm;
+        byte[] out = new byte[keep];
+        System.arraycopy(pcm, 0, out, 0, keep);
+        return out;
+    }
+
+    /**
+     * Sahip konuşması doğrulandıktan sonra arka plandaki TV/yabancı sese geçişi kayan pencerelerle
+     * izler; arka arkaya iki pencerede yabancı ses görülürse sahibin son doğrulanmış metnine ve
+     * kırpılmış PCM aralığına dönmek için kesme sinyali üretir.
+     */
+    static final class TrailingSpeakerTracker {
+        static final int EARLY_VERIFY_BYTES = 24_000; // ≈0.75 sn (16 kHz mono PCM16)
+        static final int MIN_END_VERIFY_BYTES = 12_800; // ≈0.40 sn
+        static final int TRAILING_WINDOW_BYTES = 32_000; // ≈1.0 sn
+        static final int TRAILING_STEP_BYTES = 16_000; // ≈0.5 sn
+        static final int TRAILING_FOREIGN_CUTOFF_HITS = 2;
+        static final int OWNER_TAIL_MARGIN_BYTES = 6_400; // ≈0.2 sn
+
+        boolean ownerVerified;
+        String lastOwnerText = "";
+        int lastOwnerPcmLen;
+        int lastTrailingCheckBytes;
+        int trailingForeignHits;
+
+        void reset() {
+            ownerVerified = false;
+            lastOwnerText = "";
+            lastOwnerPcmLen = 0;
+            lastTrailingCheckBytes = 0;
+            trailingForeignHits = 0;
+        }
+
+        void onOwnerVerified(String currentText, int currentPcmBytes) {
+            ownerVerified = true;
+            lastOwnerText = currentText == null ? "" : currentText.trim();
+            lastOwnerPcmLen = Math.max(0, currentPcmBytes);
+            lastTrailingCheckBytes = Math.max(0, currentPcmBytes);
+            trailingForeignHits = 0;
+        }
+
+        boolean shouldTriggerTrailingCheck(int currentPcmBytes, boolean checkInFlight) {
+            return ownerVerified
+                    && !checkInFlight
+                    && currentPcmBytes >= TRAILING_WINDOW_BYTES
+                    && (currentPcmBytes - lastTrailingCheckBytes) >= TRAILING_STEP_BYTES;
+        }
+
+        boolean onTrailingResult(boolean isOwner, String currentText, int currentPcmBytes) {
+            int safeBytes = Math.max(0, currentPcmBytes);
+            lastTrailingCheckBytes = safeBytes;
+            if (isOwner) {
+                String clean = currentText == null ? "" : currentText.trim();
+                if (!clean.isEmpty() || lastOwnerText.isEmpty()) {
+                    lastOwnerText = clean;
+                }
+                lastOwnerPcmLen = safeBytes;
+                trailingForeignHits = 0;
+                return false;
+            }
+            trailingForeignHits++;
+            return trailingForeignHits >= TRAILING_FOREIGN_CUTOFF_HITS && !lastOwnerText.isEmpty();
+        }
+
+        boolean hasTrailingForeign() {
+            return trailingForeignHits > 0;
+        }
+
+        byte[] trimmedOwnerPcm(byte[] fullPcm) {
+            if (fullPcm == null || fullPcm.length == 0) return new byte[0];
+            int maxBytes = Math.min(fullPcm.length, lastOwnerPcmLen + OWNER_TAIL_MARGIN_BYTES);
+            return headPcmSlice(fullPcm, maxBytes);
+        }
+    }
+
     /** Uyanma sesinin gürültüye oranı (dB). */
     static double wakeScoreDb(double peakRms, double noiseFloor) {
         return 20.0 * Math.log10(Math.max(peakRms, 1.0) / Math.max(noiseFloor, 10.0));
@@ -2240,6 +2333,7 @@ public final class HeySovraWakeService extends Service {
         }
 
         boolean oneShotRelistenPending = false;
+        int foreignTurnSkips = 0;
         try {
             boolean bargeInPending = false;
             for (int turn = 0; turn <= MAX_FOLLOWUP_TURNS; turn++) {
@@ -2322,6 +2416,18 @@ public final class HeySovraWakeService extends Service {
                     }
                     if (turn > 0) turn--;
                     continue;
+                }
+                if (result.outcome == TextTurnOutcome.SPEAKER_REJECTED) {
+                    if (++foreignTurnSkips <= 3) {
+                        if (turn > 0) turn--;
+                        if (activeOverlaySession && overlayController != null) {
+                            overlayController.setLivePartialTranscript("");
+                            overlayController.setPhase(HeySovraOverlayState.Phase.LISTENING, "");
+                        }
+                        continue;
+                    }
+                    dismissLocalOverlayQuietly();
+                    return;
                 }
                 if (result.outcome == TextTurnOutcome.END) return;
                 oneShotRelistenPending = result.outcome == TextTurnOutcome.ONE_SHOT_RELISTEN;
@@ -2508,13 +2614,24 @@ public final class HeySovraWakeService extends Service {
         int emptyReads = 0;
         String cmd = localCommandPart(session.text());
         boolean commandStarted = !cmd.isEmpty();
-        String lastShown = showLocalPartial(cmd, null);
+        boolean lockActive = (localClaimState != LOCAL_CLAIM_PENDING) && sessionSpeakerLock;
+        int speakerState = lockActive ? 0 : 1; // 0=bekliyor, 1=sahip
+        java.util.concurrent.Future<Boolean> speakerVerifyFuture = null;
+        boolean trailingCheckPending = false;
+        TrailingSpeakerTracker tracker = new TrailingSpeakerTracker();
+        boolean canShowInitial = (localClaimState != LOCAL_CLAIM_PENDING) && (!lockActive || speakerState == 1);
+        String lastShown = canShowInitial ? showLocalPartial(cmd, null) : null;
         lastUtterancePcm = null;
         // Sahip-ses doğrulaması için komut sesi (yalnız etkin konuşma sırasında, ≤12 sn).
         ByteArrayOutputStream voicePcm = new ByteArrayOutputStream(64 * 1024);
         try {
             while (true) {
                 if (isLocalSessionAborted(seq)) return null;
+                if (!lockActive && localClaimState == LOCAL_CLAIM_GRANTED && sessionSpeakerLock) {
+                    lockActive = true;
+                    speakerState = 0;
+                    tracker.reset();
+                }
                 int read = recorder.read(block, 0, block.length);
                 if (read <= 0) {
                     if (read < 0 || ++emptyReads > 50) return null;
@@ -2533,17 +2650,132 @@ public final class HeySovraWakeService extends Service {
                 }
                 cmd = localCommandPart(session.text());
                 if (!cmd.isEmpty()) commandStarted = true;
-                lastShown = showLocalPartial(cmd, lastShown);
+
+                if (speakerVerifyFuture != null && speakerVerifyFuture.isDone()) {
+                    boolean owner = true;
+                    try {
+                        owner = Boolean.TRUE.equals(speakerVerifyFuture.get());
+                    } catch (Throwable ignored) {
+                        owner = true;
+                    }
+                    speakerVerifyFuture = null;
+                    if (speakerState == 0) {
+                        trailingCheckPending = false;
+                        if (!owner) {
+                            logI("Post-wake audio rejected as foreign speaker; falling back to bare wake");
+                            showLocalPartial("", lastShown);
+                            commandStarted = false;
+                            break;
+                        }
+                        speakerState = 1;
+                        tracker.onOwnerVerified(cmd, voicePcm.size());
+                        lastShown = showLocalPartial(cmd, lastShown);
+                    } else if (speakerState == 1 && trailingCheckPending) {
+                        trailingCheckPending = false;
+                        if (tracker.onTrailingResult(owner, cmd, voicePcm.size())) {
+                            logI("Post-wake trailing audio switched to foreign speaker; returning owner utterance");
+                            String ownerText = tracker.lastOwnerText;
+                            showLocalPartial(ownerText, lastShown);
+                            localCaptureFinishRequested = false;
+                            lastUtterancePcm = tracker.trimmedOwnerPcm(voicePcm.toByteArray());
+                            return ownerText;
+                        }
+                        if (!owner && tracker.lastOwnerText.isEmpty()) {
+                            logI("Post-wake trailing audio foreign before owner words; falling back to bare wake");
+                            showLocalPartial("", lastShown);
+                            commandStarted = false;
+                            break;
+                        }
+                    } else {
+                        trailingCheckPending = false;
+                    }
+                }
+
+                boolean canShowPartial = (localClaimState != LOCAL_CLAIM_PENDING)
+                        && (!lockActive || (speakerState == 1 && !tracker.hasTrailingForeign()));
+                if (canShowPartial) {
+                    lastShown = showLocalPartial(cmd, lastShown);
+                }
+
+                if (lockActive
+                        && speakerState == 0
+                        && speakerVerifyFuture == null
+                        && voicePcm.size() >= TrailingSpeakerTracker.EARLY_VERIFY_BYTES) {
+                    final byte[] snap = tailPcmSlice(voicePcm.toByteArray(), 96_000);
+                    try {
+                        speakerVerifyFuture = wakeCheckExecutor.submit(() -> hostRpc.verifySpeaker(snap));
+                        trailingCheckPending = false;
+                    } catch (RuntimeException ignored) {
+                        speakerState = 1;
+                        tracker.onOwnerVerified(cmd, voicePcm.size());
+                    }
+                } else if (lockActive
+                        && speakerState == 1
+                        && tracker.shouldTriggerTrailingCheck(voicePcm.size(), speakerVerifyFuture != null)) {
+                    final byte[] tail = tailPcmSlice(
+                            voicePcm.toByteArray(), TrailingSpeakerTracker.TRAILING_WINDOW_BYTES);
+                    try {
+                        speakerVerifyFuture = wakeCheckExecutor.submit(() -> hostRpc.verifySpeaker(tail));
+                        trailingCheckPending = true;
+                    } catch (RuntimeException ignored) {
+                        trailingCheckPending = false;
+                    }
+                }
+
                 boolean finishNow = localCaptureFinishRequested;
                 if (commandStarted
                         && (finishNow
                                 || silence >= LOCAL_CMD_SILENCE_BLOCKS
                                 || (silence >= 3 && session.isEndpoint())
                                 || blocks >= CMD_MAX_BLOCKS)) {
+                    if (localClaimState == LOCAL_CLAIM_PENDING) {
+                        if (!awaitLocalClaim() || isLocalSessionAborted(seq)) {
+                            return null;
+                        }
+                        if (!lockActive && sessionSpeakerLock) {
+                            lockActive = true;
+                            speakerState = 0;
+                            tracker.reset();
+                        }
+                    }
+                    byte[] capturedPcm = voicePcm.toByteArray();
+                    if (lockActive && speakerState == 0) {
+                        boolean owner = true;
+                        if (speakerVerifyFuture != null) {
+                            try {
+                                owner = Boolean.TRUE.equals(
+                                        speakerVerifyFuture.get(1_500L, java.util.concurrent.TimeUnit.MILLISECONDS));
+                            } catch (Throwable ignored) {
+                                owner = true;
+                            }
+                            speakerVerifyFuture = null;
+                            trailingCheckPending = false;
+                        } else if (capturedPcm.length >= TrailingSpeakerTracker.MIN_END_VERIFY_BYTES) {
+                            owner = hostRpc.verifySpeaker(tailPcmSlice(capturedPcm, 96_000));
+                        }
+                        if (!owner) {
+                            logI("Finished post-wake utterance rejected as foreign speaker; falling back to bare wake");
+                            showLocalPartial("", lastShown);
+                            commandStarted = false;
+                            break;
+                        }
+                        speakerState = 1;
+                    }
+                    if (lockActive
+                            && speakerState == 1
+                            && tracker.hasTrailingForeign()
+                            && !tracker.lastOwnerText.isEmpty()) {
+                        String ownerText = tracker.lastOwnerText;
+                        showLocalPartial(ownerText, lastShown);
+                        localCaptureFinishRequested = false;
+                        lastUtterancePcm = tracker.trimmedOwnerPcm(capturedPcm);
+                        return ownerText;
+                    }
                     String fin = localCommandPart(session.finish());
                     if (fin.isEmpty()) fin = cmd;
                     showLocalPartial(fin, lastShown);
-                    lastUtterancePcm = fin.isEmpty() ? null : voicePcm.toByteArray();
+                    localCaptureFinishRequested = false;
+                    lastUtterancePcm = fin.isEmpty() ? null : capturedPcm;
                     return fin;
                 }
                 if (!commandStarted
@@ -2552,6 +2784,7 @@ public final class HeySovraWakeService extends Service {
                 }
             }
         } finally {
+            if (speakerVerifyFuture != null) speakerVerifyFuture.cancel(true);
             session.release();
             localUtteranceCapturing = false;
         }
@@ -2590,9 +2823,11 @@ public final class HeySovraWakeService extends Service {
         final boolean lockActive = sessionSpeakerLock;
         int speakerState = lockActive ? 0 : 1; // 0=bekliyor, 1=sahip, -1=yabancı
         java.util.concurrent.Future<Boolean> speakerVerifyFuture = null;
+        boolean trailingCheckPending = false;
+        TrailingSpeakerTracker tracker = new TrailingSpeakerTracker();
         int foreignSkips = 0;
-        final int EARLY_VERIFY_BYTES = 24_000; // ≈0.75 sn (16 kHz mono PCM16)
-        final int MIN_END_VERIFY_BYTES = 12_800; // ≈0.40 sn
+        final long foreignWaitDeadlineMs =
+                System.currentTimeMillis() + Math.max(9_000L, startWaitBlocks * 100L + 3_500L);
         // Sahip-ses doğrulaması için komut sesi (yalnız etkin konuşma sırasında, ≤12 sn).
         ByteArrayOutputStream voicePcm = new ByteArrayOutputStream(64 * 1024);
         try {
@@ -2611,7 +2846,7 @@ public final class HeySovraWakeService extends Service {
                 String cmd = localCommandPart(session.text());
                 boolean meaningful = !cmd.isEmpty();
 
-                if (speakerState == 0 && speakerVerifyFuture != null && speakerVerifyFuture.isDone()) {
+                if (speakerVerifyFuture != null && speakerVerifyFuture.isDone()) {
                     boolean owner = true;
                     try {
                         owner = Boolean.TRUE.equals(speakerVerifyFuture.get());
@@ -2619,14 +2854,38 @@ public final class HeySovraWakeService extends Service {
                         owner = true;
                     }
                     speakerVerifyFuture = null;
-                    speakerState = owner ? 1 : -1;
-                    if (!owner) {
-                        logI("Live utterance rejected as foreign speaker; hiding transcript and continuing");
-                        lastShown = showLocalPartial("", lastShown);
+                    if (speakerState == 0) {
+                        trailingCheckPending = false;
+                        speakerState = owner ? 1 : -1;
+                        if (owner) {
+                            tracker.onOwnerVerified(cmd, voicePcm.size());
+                            lastShown = showLocalPartial(cmd, lastShown);
+                        } else {
+                            logI("Live utterance rejected as foreign speaker; hiding transcript and continuing");
+                            lastShown = showLocalPartial("", lastShown);
+                        }
+                    } else if (speakerState == 1 && trailingCheckPending) {
+                        trailingCheckPending = false;
+                        if (tracker.onTrailingResult(owner, cmd, voicePcm.size())) {
+                            logI("Trailing audio switched to foreign speaker; returning owner utterance");
+                            String ownerText = tracker.lastOwnerText;
+                            showLocalPartial(ownerText, lastShown);
+                            localCaptureFinishRequested = false;
+                            lastUtterancePcm = tracker.trimmedOwnerPcm(voicePcm.toByteArray());
+                            return ownerText;
+                        }
+                        if (!owner && tracker.lastOwnerText.isEmpty()) {
+                            logI("Trailing audio foreign before owner words; treating as foreign speaker");
+                            speakerState = -1;
+                            tracker.reset();
+                            lastShown = showLocalPartial("", lastShown);
+                        }
+                    } else {
+                        trailingCheckPending = false;
                     }
                 }
 
-                if (speakerState == 1) {
+                if (speakerState == 1 && !tracker.hasTrailingForeign()) {
                     lastShown = showLocalPartial(cmd, lastShown);
                 }
                 if (!started) {
@@ -2638,7 +2897,10 @@ public final class HeySovraWakeService extends Service {
                         // Konuşma başlamadan önceki sessizlik doğrulama sesine katılmaz.
                         voicePcm.reset();
                         floor = HeySovraAudioUtils.updateNoiseFloor(floor, rms);
-                        if (waitBlocks >= startWaitBlocks || localCaptureFinishRequested) return "";
+                        if (waitBlocks >= startWaitBlocks || localCaptureFinishRequested) {
+                            localCaptureFinishRequested = false;
+                            return "";
+                        }
                     }
                     continue;
                 }
@@ -2649,28 +2911,54 @@ public final class HeySovraWakeService extends Service {
                     silence++;
                 }
 
-                if (lockActive && speakerState == 0 && speakerVerifyFuture == null && voicePcm.size() >= EARLY_VERIFY_BYTES) {
-                    final byte[] snap = voicePcm.toByteArray();
+                if (lockActive
+                        && speakerState == 0
+                        && speakerVerifyFuture == null
+                        && voicePcm.size() >= TrailingSpeakerTracker.EARLY_VERIFY_BYTES) {
+                    final byte[] snap = tailPcmSlice(voicePcm.toByteArray(), 96_000);
                     try {
                         speakerVerifyFuture = wakeCheckExecutor.submit(() -> hostRpc.verifySpeaker(snap));
+                        trailingCheckPending = false;
                     } catch (RuntimeException ignored) {
                         speakerState = 1;
+                        tracker.onOwnerVerified(cmd, voicePcm.size());
+                    }
+                } else if (lockActive
+                        && speakerState == 1
+                        && tracker.shouldTriggerTrailingCheck(voicePcm.size(), speakerVerifyFuture != null)) {
+                    final byte[] tail = tailPcmSlice(
+                            voicePcm.toByteArray(), TrailingSpeakerTracker.TRAILING_WINDOW_BYTES);
+                    try {
+                        speakerVerifyFuture = wakeCheckExecutor.submit(() -> hostRpc.verifySpeaker(tail));
+                        trailingCheckPending = true;
+                    } catch (RuntimeException ignored) {
+                        trailingCheckPending = false;
                     }
                 }
 
                 if (speakerState == -1) {
-                    if (silence >= 4 || blocks >= 25 || localCaptureFinishRequested) {
+                    boolean finishRequested = localCaptureFinishRequested;
+                    if (silence >= 2 || blocks >= 12 || finishRequested) {
+                        if (speakerVerifyFuture != null) {
+                            speakerVerifyFuture.cancel(true);
+                            speakerVerifyFuture = null;
+                        }
+                        trailingCheckPending = false;
+                        tracker.reset();
                         session.release();
                         session = local.newSession();
                         voicePcm.reset();
+                        floor = Math.min(600.0, Math.max(floor, rms * 0.72));
                         started = false;
                         silence = 0;
                         blocks = 0;
                         waitBlocks = 0;
                         speakerState = 0;
-                        speakerVerifyFuture = null;
                         lastShown = null;
-                        if (++foreignSkips >= 4 || localCaptureFinishRequested) {
+                        if (finishRequested
+                                || ++foreignSkips >= 10
+                                || System.currentTimeMillis() >= foreignWaitDeadlineMs) {
+                            localCaptureFinishRequested = false;
                             return "";
                         }
                     }
@@ -2693,31 +2981,49 @@ public final class HeySovraWakeService extends Service {
                                 owner = true;
                             }
                             speakerVerifyFuture = null;
-                        } else if (capturedPcm.length >= MIN_END_VERIFY_BYTES) {
-                            owner = hostRpc.verifySpeaker(capturedPcm);
+                            trailingCheckPending = false;
+                        } else if (capturedPcm.length >= TrailingSpeakerTracker.MIN_END_VERIFY_BYTES) {
+                            owner = hostRpc.verifySpeaker(tailPcmSlice(capturedPcm, 96_000));
                         }
                         if (!owner) {
                             logI("Finished utterance rejected as foreign speaker; staying in listening mode");
+                            tracker.reset();
+                            trailingCheckPending = false;
                             session.release();
                             session = local.newSession();
                             voicePcm.reset();
+                            floor = Math.min(600.0, Math.max(floor, rms * 0.72));
                             started = false;
                             silence = 0;
                             blocks = 0;
                             waitBlocks = 0;
                             speakerState = 0;
                             lastShown = null;
+                            boolean finishRequested = localCaptureFinishRequested;
                             localCaptureFinishRequested = false;
-                            if (++foreignSkips >= 4) {
+                            if (finishRequested
+                                    || ++foreignSkips >= 10
+                                    || System.currentTimeMillis() >= foreignWaitDeadlineMs) {
                                 return "";
                             }
                             continue;
                         }
                         speakerState = 1;
                     }
+                    if (lockActive
+                            && speakerState == 1
+                            && tracker.hasTrailingForeign()
+                            && !tracker.lastOwnerText.isEmpty()) {
+                        String ownerText = tracker.lastOwnerText;
+                        showLocalPartial(ownerText, lastShown);
+                        localCaptureFinishRequested = false;
+                        lastUtterancePcm = tracker.trimmedOwnerPcm(capturedPcm);
+                        return ownerText;
+                    }
                     String fin = localCommandPart(session.finish());
                     if (fin.isEmpty()) fin = cmd;
                     showLocalPartial(fin, lastShown);
+                    localCaptureFinishRequested = false;
                     lastUtterancePcm = fin.isEmpty() ? null : capturedPcm;
                     return fin;
                 }
@@ -2727,6 +3033,8 @@ public final class HeySovraWakeService extends Service {
                     voicePcm.reset();
                     if (lockActive) {
                         speakerState = 0;
+                        trailingCheckPending = false;
+                        tracker.reset();
                         if (speakerVerifyFuture != null) {
                             speakerVerifyFuture.cancel(true);
                             speakerVerifyFuture = null;
@@ -2744,7 +3052,8 @@ public final class HeySovraWakeService extends Service {
     private enum TextTurnOutcome {
         END,
         FOLLOWUP,
-        ONE_SHOT_RELISTEN
+        ONE_SHOT_RELISTEN,
+        SPEAKER_REJECTED
     }
 
     /**
@@ -2793,11 +3102,9 @@ public final class HeySovraWakeService extends Service {
             return TextTurnOutcome.END;
         }
         if (response.speakerRejected) {
-            // Konuşan sahip değil (TV / başka biri): hata göstermeden, seslendirmeden dinlemeye dön.
+            // Konuşan sahip değil (TV / başka biri): paneli kapatmadan üst döngünün sessizce yeniden dinlemesini sağla.
             logI("Voice turn ignored: speaker rejected by desktop");
-            dismissLocalOverlayQuietly();
-            if (prefs.isEnabled()) setStatus(HeySovraPrefs.STATUS_LISTENING, "");
-            return TextTurnOutcome.END;
+            return TextTurnOutcome.SPEAKER_REJECTED;
         }
         if (stopRequested
                 || activeInAppSession != null
@@ -3009,6 +3316,10 @@ public final class HeySovraWakeService extends Service {
                 }
 
                 TextTurnOutcome sent = sendRecognizedTextTurn(recognizedText, sessionDismissSeq);
+                if (sent == TextTurnOutcome.SPEAKER_REJECTED) {
+                    dismissLocalOverlayQuietly();
+                    return;
+                }
                 if (sent == TextTurnOutcome.END) {
                     return;
                 }

@@ -30,6 +30,18 @@ Compact, durable engineering invariants — keep additions concise and non-dupli
    - Any synchronous state-file reader injected into `SessionCell` hidden context must skip default home paths under `VITEST` unless an explicit env-var override is set.
    - Any new `remote-surface.ts` procedure must be mirrored simultaneously in mobile `wire-client.ts` and `agents/architecture/remote-access.md`.
 
+## Hey Sovra TV Sesi Filtreleme & Konuşmacı Kilidi
+
+1. **Streaming Dikte Sonunda PCM16 Tamponunu Koru**
+   - `hey-sovra-voice.ts` içinde `finalizeStreaming` boş `pcm16Base64` gönderdiğinde konuşmacı kilidi (`isForeignVoiceClip`) otomatik tekrar dinlemede sessizce devre dışı kalır ve arka plan TV sesi komut olarak geçer; ses tamponu mutlaka korunmalıdır.
+
+2. **Kayan Uyandırma Taramasında Aktif Tek Nefeslik Komutu Kesme**
+   - Sürekli arka plan TV gürültüsüne karşı eklenen kayan pencere uyandırma kontrolü (`wake_daemon.py`), uyandırma eşleştiğinde hemen kesip göndermek yerine tamponu kilitlemeli (50. kare yuvarlamasını durdurmalı); erken kesimi yalnızca yakın-mikrofon enerji düşüşü (`>= 6` kare tepe enerjinin `%42` altı) veya konuşmacı kilidinde 2 ardışık yabancı kuyruk doğrulamasıyla tetiklemelidir.
+
+3. **Kalıcı Arka Plan İşçisi Köprülerinde Çalışma Zamanı Çözümlemesini Önbelleğe Al**
+   - Canlı 500–600 ms ses doğrulama çağrıları kalıcı `serve` işçisini kullansa bile her çağrıda `resolvePythonPath()` / `import` yoklaması yeni Python süreci doğurur; çalışma zamanı yolu kuşak sayacıyla (`speakerGateRuntimeGen`) yarış-güvenli önbelleğe alınıp yalnızca işçi hatası, kapanma, zaman aşımı veya `dispose()` anında geçersiz kılınmalıdır.
+   - TypeScript'te kendi tanımlayıcısına referans veren `pending` söz kalıplarındaki `TS2454` riskine karşı her düzeltme turunda `typecheck` koşulmalıdır.
+
 ## Sovra Media Studio (FLUX.2 + Wan 2.2 on Colab ComfyUI v0.48.0)
 
 1. **Colab Blackwell ComfyUI Pip Installs**
