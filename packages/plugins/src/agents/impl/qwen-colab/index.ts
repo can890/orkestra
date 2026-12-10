@@ -65,15 +65,15 @@ const models = {
     modelFeatures: { contextWindowSize: 262144, intelligence: 4, speed: 5 },
   },
   [COLAB_DS4_ORIGINAL_MODEL_ID]: {
-    name: 'DeepSeek V4 Flash Orijinal (Kodlama)',
+    name: 'DeepSeek V4.1 Flash Coder Orijinal',
     description:
-      "284B MoE (13B aktif) resmi DeepSeek V4 Flash; kodlamada Qwen 4'ten güçlü, 128 bin bağlam. Yalnız Colab G4; ilk açılış ~10 dk.",
+      "DeepSeek V4.1 Flash'ın kodlamaya ayrılmış sıkıştırılmış sürümü (IST-DASLab GSQ-RCO Coder); zor ajan işlerinde V4'ten belirgin güçlü, görsel okur, 128 bin bağlam. Yalnız Colab G4; ilk açılış ~15 dk.",
     modelFeatures: { contextWindowSize: 131072, intelligence: 5, speed: 3 },
   },
   [COLAB_DS4_UNCENSORED_MODEL_ID]: {
-    name: 'DeepSeek V4 Flash Sansürsüz (Heretic v2)',
+    name: 'DeepSeek V4.1 Flash Coder Sansürsüz (Heretic)',
     description:
-      'DeepSeek V4 Flash üzerine Heretic v2 sansürsüz yaması; güçlü kodlama + sansürsüz, 128 bin bağlam. Yalnız Colab G4.',
+      'DeepSeek V4.1 Flash Coder üzerine Heretic sansürsüz yaması; güçlü kodlama + sansürsüz, görsel okur, 128 bin bağlam. Orijinalle anında geçiş. Yalnız Colab G4.',
     modelFeatures: { contextWindowSize: 131072, intelligence: 5, speed: 3 },
   },
 };
@@ -144,11 +144,15 @@ async function upstreamSupportsVision(): Promise<boolean | null> {
   return vision;
 }
 
-/** DeepSeek görsel okuyamaz; diğer modellerde sunucunun kendi bildirdiğine bakılır. */
+/**
+ * Sunucu görsel okuyamadığını bildiriyorsa görseller ayıklanır. Bilgi alınamazsa (eski motor)
+ * DeepSeek için görsel modülü olmadığı varsayılır.
+ */
 export async function shouldStripColabImages(requestedModel: string | undefined): Promise<boolean> {
+  const vision = await upstreamSupportsVision();
+  if (vision !== null) return !vision;
   if (getColabQwenStatus().family === 'deepseek') return true;
-  if (requestedModel && familyFromModelId(requestedModel) === 'deepseek') return true;
-  return (await upstreamSupportsVision()) === false;
+  return Boolean(requestedModel && familyFromModelId(requestedModel) === 'deepseek');
 }
 
 export function buildQwenColabEnv(env: Record<string, string> | undefined): Record<string, string> {

@@ -73,6 +73,6 @@ describe('Colab AI model families', () => {
     expect(runtime.variantFromModelId('deepseek-v4-flash-uncensored')).toBe('uncensored');
     expect(runtime.aiModelId('deepseek', 'original')).toBe('deepseek-v4-flash');
     expect(runtime.aiModelId('qwen', 'uncensored')).toBe('qwen4-uncensored');
-    expect(runtime.familyVariantLabel('deepseek', 'uncensored')).toBe('DeepSeek V4 · Sansürsüz');
+    expect(runtime.familyVariantLabel('deepseek', 'uncensored')).toBe('DeepSeek V4.1 · Sansürsüz');
   });
 });

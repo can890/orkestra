@@ -100,16 +100,26 @@ export type ColabAiFamily = 'qwen' | 'deepseek';
 
 export const COLAB_DS4_ORIGINAL_MODEL_ID = 'deepseek-v4-flash';
 export const COLAB_DS4_UNCENSORED_MODEL_ID = 'deepseek-v4-flash-uncensored';
-export const COLAB_DS4_BASE_REPO = 'unsloth/DeepSeek-V4-Flash-0731-GGUF';
-export const COLAB_DS4_QUANT_DIR = 'UD-Q4_K_XL';
-export const COLAB_DS4_LORA_REPO =
-  'MorinoNushi/DeepSeek-V4-Flash-0731-heretic-abliterated-v2-GGUF-lora';
-export const COLAB_DS4_LORA_FILE = 'ds4-flash-heretic-f4-t273-lora-r2.gguf';
+// DeepSeek V4.1 Flash 1017, IST-DASLab GSQ-RCO Coder: uzmanların yarısı (kodlama, araç
+// kullanımı, uzun bağlam ve görsel dışı olanlar) budanmış, kalanı ~2 bit. Ana gövde 72 GB
+// (ekran kartına tamamen sığar); Engram arama tabloları (110 GB) diskte eşlenir ve token
+// başına bir satır okunur. Model id'leri eski sohbetler bozulmasın diye aynı kaldı.
+export const COLAB_DS4_BASE_REPO = 'ISTA-DASLab/DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder-GGUF';
+export const COLAB_DS4_QUANT_DIR = 'IQ2_XXS';
+const DS4_SHARD_PREFIX = 'DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder-IQ2_XXS';
+const DS4_ENGRAM_FILE = 'DeepSeek-V4.1-Flash-Engram-IQ4_NL.gguf';
+const DS4_MMPROJ_FILE = 'mmproj-DeepSeek-V4.1-Flash-1017-BF16.gguf';
+export const COLAB_DS4_LORA_REPO = 'SaturnHeaven/DeepSeek-V4.1-Flash-1017-heretic-lora-GGUF';
+export const COLAB_DS4_LORA_FILE = 'DeepSeek-V4.1-Flash-1017-heretic-lora.gguf';
+/** Sunucunun bildirdiği ad; eski V4 sunucusu bu adla eşleşmediği için yeniden başlatılır. */
+const DS4_SERVER_ALIAS = 'deepseek-v4.1-flash-coder';
 export const COLAB_DS4_CONTEXT_WINDOW = 131_072;
-/** DeepSeek V4 Flash (155 GB) ancak G4'ün 96 GB ekran belleği + ~177 GB RAM'ine sığar. */
+/** 72 GB'lık gövde + bağlam belleği G4'ün 96 GB ekran belleğine sığar; Engram RAM/diskte. */
 const DS4_MIN_VRAM_MB = 90_000;
 const DS4_MIN_RAM_GB = 160;
-const DS4_REMOTE_DIR = '/content/models/ds4';
+const DS4_REMOTE_DIR = '/content/models/ds41';
+/** Eski DeepSeek V4 dosyaları (155 GB); V4.1 inerken yer açmak için silinir. */
+const DS4_LEGACY_DIR = '/content/models/ds4';
 const DS4_ENGINE_DIR = '/content/llama-ds4';
 
 export function familyFromModelId(modelId: string | null | undefined): ColabAiFamily {
@@ -127,7 +137,7 @@ export function aiModelId(family: ColabAiFamily, variant: ColabQwenVariant): str
 
 export function familyVariantLabel(family: ColabAiFamily, variant: ColabQwenVariant): string {
   return family === 'deepseek'
-    ? `DeepSeek V4 · ${variant === 'uncensored' ? 'Sansürsüz' : 'Orijinal'}`
+    ? `DeepSeek V4.1 · ${variant === 'uncensored' ? 'Sansürsüz' : 'Orijinal'}`
     : variantDisplayLabel(variant);
 }
 
@@ -1622,7 +1632,7 @@ export async function refreshColabQwenStatus(
 
 type ProvisionNotify = (patch: Partial<ColabQwenStatus>) => ColabQwenStatus;
 
-/** DeepSeek V4 için derlenmiş güncel llama.cpp motorunun Mac'teki önbelleği. */
+/** DeepSeek V4.1 için derlenmiş güncel llama.cpp motorunun (deepseek41 + Engram) Mac'teki önbelleği. */
 export function resolveCachedDeepSeekEngineArchive(
   env: Record<string, string | undefined> = process.env
 ): string {
@@ -1631,8 +1641,8 @@ export function resolveCachedDeepSeekEngineArchive(
 }
 
 /**
- * DeepSeek V4 Flash'ı (284B MoE, 13B aktif, 155 GB) hazırlayıp sunucuyu başlatır. Uzmanların
- * sığmayan kısmı RAM'de tutulur (llama.cpp --fit). Yalnız G4'te (96 GB + ~177 GB RAM) çalışır.
+ * DeepSeek V4.1 Flash Coder'ı (72 GB gövde + 110 GB Engram + görsel modülü) hazırlayıp sunucuyu
+ * başlatır. Gövde ekran kartında, Engram tabloları diskte eşlenmiş durur. Yalnız G4'te çalışır.
  */
 async function launchDeepSeekOnColab(
   colabBin: string,
@@ -1660,7 +1670,7 @@ async function launchDeepSeekOnColab(
   const gpuName = (/GPU:([^\n]+)/.exec(probe.stdout)?.[1] ?? '').trim();
   if (vramMb < DS4_MIN_VRAM_MB || ramGb < DS4_MIN_RAM_GB) {
     throw new Error(
-      'DeepSeek V4 yalnız G4 makinesinde çalışır (96 GB ekran belleği ve yaklaşık 177 GB RAM gerekir). Yapay zekâ makinesi olarak G4 seçin.'
+      'DeepSeek V4.1 yalnız G4 makinesinde çalışır (96 GB ekran belleği ve yaklaşık 177 GB RAM gerekir). Yapay zekâ makinesi olarak G4 seçin.'
     );
   }
 
@@ -1709,26 +1719,29 @@ test -x build/bin/llama-server && echo BUILD_OK
     aiStatus: 'starting',
     stageLabel:
       variant === 'uncensored'
-        ? 'DeepSeek V4 Flash (155 GB) + sansürsüz Heretic yaması indiriliyor (~8 dk)...'
-        : 'DeepSeek V4 Flash (155 GB) indiriliyor (~8 dk)...',
+        ? 'DeepSeek V4.1 Coder (183 GB) + sansürsüz Heretic yaması indiriliyor (~10 dk)...'
+        : 'DeepSeek V4.1 Coder (183 GB) indiriliyor (~10 dk)...',
   });
   const quantDir = `${DS4_REMOTE_DIR}/${COLAB_DS4_QUANT_DIR}`;
   const download = await runColabSshCommand(colabBin, mainSession(), ['bash'], {
     timeoutMs: 2_400_000,
     input: `set -e
 mkdir -p ${quantDir}
-COUNT=$(ls ${quantDir}/*.gguf 2>/dev/null | wc -l)
-if [ "$COUNT" -lt 5 ]; then
-  # Yer açmak için Qwen dosyalarını sil (Qwen gerektiğinde yeniden iner).
+COUNT=$(ls ${quantDir}/${DS4_SHARD_PREFIX}-0000[1-5]-of-00006.gguf 2>/dev/null | wc -l)
+if [ "$COUNT" -lt 5 ] || [ ! -f ${DS4_REMOTE_DIR}/${DS4_ENGRAM_FILE} ] || [ ! -f ${DS4_REMOTE_DIR}/${DS4_MMPROJ_FILE} ]; then
+  # Yer açmak için eski V4 ve Qwen dosyalarını sil (Qwen gerektiğinde yeniden iner).
+  rm -rf ${DS4_LEGACY_DIR}
   AVAIL=$(df -BG --output=avail /content | tail -1 | tr -dc 0-9)
-  if [ "$AVAIL" -lt 165 ]; then rm -rf /content/models/qwen4-base /content/models/qwen4-heretic-v2; fi
+  if [ "$AVAIL" -lt 190 ]; then rm -rf /content/models/qwen4-base /content/models/qwen4-heretic-v2; fi
   export HF_XET_HIGH_PERFORMANCE=1
   pip install -q -U huggingface_hub hf_xet >/dev/null 2>&1 || true
   python3 - <<'PY'
 from huggingface_hub import snapshot_download
-snapshot_download("${COLAB_DS4_BASE_REPO}", allow_patterns=["${COLAB_DS4_QUANT_DIR}/*"], local_dir="${DS4_REMOTE_DIR}")
+snapshot_download("${COLAB_DS4_BASE_REPO}", allow_patterns=["${COLAB_DS4_QUANT_DIR}/*", "*Engram*", "mmproj-*"], local_dir="${DS4_REMOTE_DIR}")
 PY
 fi
+# Engram dosyası gövdenin 6. parçasıdır; llama.cpp 2-6. parçaları aynı klasörden açar.
+ln -sf ../${DS4_ENGRAM_FILE} ${quantDir}/${DS4_SHARD_PREFIX}-00006-of-00006.gguf
 # Yama (0,2 GB) her zaman iner: Orijinal/Sansürsüz geçişi yeniden yükleme olmadan yapılır.
 if [ ! -f ${DS4_REMOTE_DIR}/${COLAB_DS4_LORA_FILE} ]; then
   python3 - <<'PY'
@@ -1736,7 +1749,7 @@ from huggingface_hub import hf_hub_download
 hf_hub_download("${COLAB_DS4_LORA_REPO}", "${COLAB_DS4_LORA_FILE}", local_dir="${DS4_REMOTE_DIR}")
 PY
 fi
-ls ${quantDir}/*00001-of-*.gguf | head -1
+ls ${quantDir}/${DS4_SHARD_PREFIX}-00001-of-00006.gguf | head -1
 `,
   });
   const firstShard = download.stdout
@@ -1756,7 +1769,7 @@ ls ${quantDir}/*00001-of-*.gguf | head -1
     stageLabel: `${familyVariantLabel('deepseek', variant)} hazırlanıyor (ilk yükleme ~10 dk, sürüm geçişi birkaç saniye)...`,
   });
   // Yama her zaman takılı ama kapalı yüklenir; sürüm (Orijinal/Sansürsüz) yalnız yamanın
-  // gücüyle değişir, 155 GB'lık model yeniden yüklenmez.
+  // gücüyle değişir, model yeniden yüklenmez. Görsel modülü (mmproj) ekran görüntülerini okur.
   const loraScale = variant === 'uncensored' ? '1.0' : '0.0';
   const baseUrl = `http://127.0.0.1:${COLAB_QWEN_PORT}`;
   const launch = await runColabSshCommand(colabBin, mainSession(), ['bash'], {
@@ -1768,7 +1781,7 @@ ls ${quantDir}/*00001-of-*.gguf | head -1
   fi
   echo "LORA_COUNT:$N"
 }
-if curl -sf ${baseUrl}/v1/models 2>/dev/null | grep -q '"${COLAB_DS4_ORIGINAL_MODEL_ID}"'; then
+if curl -sf ${baseUrl}/v1/models 2>/dev/null | grep -q '"${DS4_SERVER_ALIAS}"'; then
   OUT=$(set_edition)
   echo "$OUT"
   # Yamasız eski sunucuda Orijinal zaten doğru; Sansürsüz için yamalı yeniden başlat.
@@ -1779,11 +1792,12 @@ sleep 2
 nohup ${DS4_ENGINE_DIR}/build/bin/llama-server \\
   -m ${firstShard} \\
   --lora ${DS4_REMOTE_DIR}/${COLAB_DS4_LORA_FILE} --lora-init-without-apply \\
+  --mmproj ${DS4_REMOTE_DIR}/${DS4_MMPROJ_FILE} \\
   --fit on -fa on -b 4096 -ub 4096 \\
   -c ${COLAB_DS4_CONTEXT_WINDOW} \\
   -np 1 \\
   --host 127.0.0.1 --port ${COLAB_QWEN_PORT} \\
-  --alias ${COLAB_DS4_ORIGINAL_MODEL_ID} \\
+  --alias ${DS4_SERVER_ALIAS} \\
   --jinja \\
   > /content/llama-server.log 2>&1 < /dev/null &
 for i in $(seq 1 360); do
@@ -1897,8 +1911,9 @@ for f in "${modelFiles[0]}" "${modelFiles[1]}" "${modelFiles[2]}"; do
 done
 if [ "$NEED_BASE" = "1" ]; then
   # DeepSeek dosyaları diski doldurduysa Qwen için yer aç (DeepSeek gerektiğinde yeniden iner).
+  rm -rf ${DS4_LEGACY_DIR}
   AVAIL=$(df -BG --output=avail /content | tail -1 | tr -dc 0-9)
-  if [ "$AVAIL" -lt 45 ]; then rm -rf ${DS4_REMOTE_DIR}; fi
+  if [ "$AVAIL" -lt 65 ]; then rm -rf ${DS4_REMOTE_DIR}; fi
   pip install -q -U huggingface_hub 2>/dev/null || true
   python3 - << 'PY'
 from huggingface_hub import hf_hub_download

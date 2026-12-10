@@ -208,7 +208,7 @@ export function ColabQwenControlBar({ providerId }: { providerId: string | null 
   const [open, setOpen] = useState(false);
   const [status, setStatus] = useState<ColabQwenStatusDto | null>(null);
   const [selectedVariant, setSelectedVariant] = useState<ColabQwenVariantDto>('original');
-  // Yapay zekâ modeli ailesi: Qwen 4 ya da DeepSeek V4 (yalnız G4).
+  // Yapay zekâ modeli ailesi: Qwen 4 ya da DeepSeek V4.1 (yalnız G4).
   const [selectedFamily, setSelectedFamily] = useState<ColabAiFamilyDto | null>(null);
   const [pendingAction, setPendingAction] = useState<PendingColabAction | null>(null);
   // Açık makineden farklı birine geçmek iki tık ister: ilk tık onay sorar.
@@ -634,8 +634,8 @@ export function ColabQwenControlBar({ providerId }: { providerId: string | null 
   const currentFamily: ColabAiFamilyDto = status?.family === 'deepseek' ? 'deepseek' : 'qwen';
   const chosenFamily: ColabAiFamilyDto = selectedFamily ?? currentFamily;
   const familyName = (family: ColabAiFamilyDto) =>
-    family === 'deepseek' ? 'DeepSeek V4' : 'Qwen 4';
-  // DeepSeek V4 Flash ancak G4'ün belleğine sığar.
+    family === 'deepseek' ? 'DeepSeek V4.1' : 'Qwen 4';
+  // DeepSeek V4.1 ancak G4'ün belleğine sığar.
   const deepseekFits = !vmActive || currentMachine === null || currentMachine === 'G4';
   const otherVariant: ColabQwenVariantDto =
     currentVariant === 'uncensored' ? 'original' : 'uncensored';
@@ -895,9 +895,9 @@ export function ColabQwenControlBar({ providerId }: { providerId: string | null 
             onClick={() => setSelectedFamily(family)}
             title={
               blocked
-                ? 'DeepSeek V4 yalnız G4 makinesinde çalışır'
+                ? 'DeepSeek V4.1 yalnız G4 makinesinde çalışır'
                 : family === 'deepseek'
-                  ? 'DeepSeek V4 Flash: kodlamada daha güçlü, ilk açılışı ~10 dk sürer (yalnız G4)'
+                  ? 'DeepSeek V4.1 Coder: kodlamada en güçlü, görsel okur, ilk açılışı ~15 dk sürer (yalnız G4)'
                   : 'Qwen 4 35B: hızlı açılır (~3 dk), G4/H100/A100'
             }
             className={`cursor-pointer rounded py-1 text-center transition disabled:cursor-default disabled:opacity-50 ${
@@ -1319,7 +1319,7 @@ export function ColabQwenControlBar({ providerId }: { providerId: string | null 
                 </span>
               </div>
 
-              {/* Qwen 4 / DeepSeek V4 seçici */}
+              {/* Qwen 4 / DeepSeek V4.1 seçici */}
               {renderFamilyPicker()}
 
               {/* Orijinal / Sansürsüz seçici */}
