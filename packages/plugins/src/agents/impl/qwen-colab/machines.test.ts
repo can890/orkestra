@@ -194,3 +194,39 @@ describe('isColabCapacityFailure', () => {
     expect(isColabCapacityFailure({ code: 1, stdout: '', stderr: 'not enough compute units' })).toBe(false);
   });
 });
+
+describe('queue notifications', () => {
+  const busy = { code: 1, stdout: '', stderr: 'HTTP 503 while allocating' };
+  const ok = { code: 0, stdout: '', stderr: '' };
+
+  it('notifies only when the machine came after waiting in the queue', async () => {
+    const sent: string[] = [];
+    await createColabSessionWhenAvailable({
+      bin: 'colab',
+      session: 'qwen4',
+      machines: ['G4'],
+      purpose: 'Çalışma alanı',
+      accountLabel: 'İkinci hesap',
+      notify: (t) => sent.push(t),
+      run: async () => ok,
+      sleep: async () => undefined,
+    });
+    expect(sent).toEqual([]);
+
+    const answers = [busy, ok];
+    await createColabSessionWhenAvailable({
+      bin: 'colab',
+      session: 'qwen4',
+      machines: ['G4'],
+      purpose: 'Çalışma alanı',
+      accountLabel: 'İkinci hesap',
+      notify: (t) => sent.push(t),
+      run: async () => answers.shift()!,
+      sleep: async () => undefined,
+    });
+    expect(sent).toHaveLength(1);
+    expect(sent[0]).toContain('G4 açıldı');
+    expect(sent[0]).toContain('İkinci hesap');
+    expect(sent[0]).toContain('2. denemede');
+  });
+});

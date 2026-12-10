@@ -185,6 +185,10 @@ export async function createColabSessionWhenAvailable(options: {
   session: string;
   machines: readonly ColabGpuTier[];
   accountLabel?: string;
+  /** Bildirimde görünecek ad (ör. "Çalışma alanı 2", "Yapay zekâ makinesi"). */
+  purpose?: string;
+  /** Sırada beklendikten sonra makine açılınca ya da bekleme bırakılınca çağrılır (Telegram). */
+  notify?: (text: string) => void;
   signal?: AbortSignal;
   onAttempt?: (info: { machine: ColabGpuTier; attempt: number; waitedMs: number; label: string }) => void;
   run?: (bin: string, args: string[], opts: { timeoutMs: number; signal?: AbortSignal }) => Promise<ColabRunResult>;
@@ -237,7 +241,16 @@ export async function createColabSessionWhenAvailable(options: {
         ...(options.signal ? { signal: options.signal } : {}),
       });
       if (options.signal?.aborted) return cancelled();
-      if (res.code === 0) return { ok: true, machine, attempts: attempt };
+      if (res.code === 0) {
+        // Hemen açıldıysa kullanıcı zaten başındadır; yalnız sırada beklendiyse haber ver.
+        if (attempt > 1) {
+          const minutes = Math.max(1, Math.round((now() - started) / 60_000));
+          options.notify?.(
+            `✅ Colab ${colabMachineDisplayName(machine)} açıldı${options.purpose ? ` · ${options.purpose}` : ''}${options.accountLabel ? ` · ${options.accountLabel}` : ''} · ${attempt}. denemede, ${minutes} dk beklendi.`
+          );
+        }
+        return { ok: true, machine, attempts: attempt };
+      }
       lastError = describeColabNewFailure(res, machine, options.accountLabel);
       if (!isColabCapacityFailure(res)) {
         return { ok: false, cancelled: false, error: lastError, attempts: attempt };
@@ -245,6 +258,9 @@ export async function createColabSessionWhenAvailable(options: {
     }
     if (now() - started >= maxWaitMs) {
       const hours = Math.round(maxWaitMs / 3_600_000);
+      options.notify?.(
+        `⚠️ Colab ${options.machines.map((m) => colabMachineDisplayName(m)).join(' / ')} ${hours} saat boyunca bulunamadı${options.purpose ? ` · ${options.purpose}` : ''}${options.accountLabel ? ` · ${options.accountLabel}` : ''}. Sıra bırakıldı; panelden yeniden deneyebilirsin.`
+      );
       return {
         ok: false,
         cancelled: false,

@@ -19,6 +19,7 @@ import {
   isColabMachineId,
   parseColabSessionMachine,
 } from './machines';
+import { sendColabTelegram } from './notify';
 import {
   addColabSshForward,
   buildColabProcessEnv,
@@ -737,7 +738,8 @@ let vmQueueAbort: AbortController | null = null;
 async function openMainVmWhenAvailable(
   colabBin: string,
   machines: ColabGpuTier[],
-  onLabel: (label: string) => void
+  onLabel: (label: string) => void,
+  purpose = 'Yapay zekâ makinesi'
 ): Promise<ColabGpuTier> {
   const abort = new AbortController();
   vmQueueAbort = abort;
@@ -747,6 +749,8 @@ async function openMainVmWhenAvailable(
       session: mainSession(),
       machines,
       accountLabel: colabAccountLabel(getMainColabAccount()),
+      purpose,
+      notify: (text) => void sendColabTelegram(text),
       signal: abort.signal,
       onAttempt: ({ label }) => onLabel(label),
     });
@@ -2755,14 +2759,18 @@ export function startColabComputeVm(options?: {
       if (cancelRequested) {
         throw new Error('Colab işlem gücü kurulumu kullanıcı tarafından iptal edildi.');
       }
-      openedMachine = await openMainVmWhenAvailable(colabBin, tiers, (label) =>
-        notify({
-          phase: 'starting_vm',
-          aiStatus: 'stopped',
-          autoStopNotice: null,
-          stageLabel: `Colab · ${label}`,
-          error: null,
-        })
+      openedMachine = await openMainVmWhenAvailable(
+        colabBin,
+        tiers,
+        (label) =>
+          notify({
+            phase: 'starting_vm',
+            aiStatus: 'stopped',
+            autoStopNotice: null,
+            stageLabel: `Colab · ${label}`,
+            error: null,
+          }),
+        'Ana makine'
       );
     }
 

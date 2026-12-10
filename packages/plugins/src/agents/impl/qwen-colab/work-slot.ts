@@ -12,6 +12,7 @@ import {
   colabMachineDisplayName,
   createColabSessionWhenAvailable,
 } from './machines';
+import { sendColabTelegram } from './notify';
 import {
   getColabComputeConfig,
   getColabQwenStatus,
@@ -310,6 +311,8 @@ export function startColabWorkSlot(options: StartColabWorkSlotOptions): Promise<
           session,
           machines: [options.machine],
           accountLabel: who,
+          purpose: 'Çalışma alanı',
+          notify: (text) => void sendColabTelegram(text),
           signal: abort.signal,
           onAttempt: ({ label }) => {
             writeColabWorkSlotStatus({ stageLabel: `${who} · ${label}` }, slotId);
