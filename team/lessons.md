@@ -29,3 +29,16 @@ Compact, durable engineering invariants — keep additions concise and non-dupli
 3. **Test-Isolated Shared State Readers & Remote Surface Parity**
    - Any synchronous state-file reader injected into `SessionCell` hidden context must skip default home paths under `VITEST` unless an explicit env-var override is set.
    - Any new `remote-surface.ts` procedure must be mirrored simultaneously in mobile `wire-client.ts` and `agents/architecture/remote-access.md`.
+
+## Sovra Media Studio (FLUX.2 + Wan 2.2 on Colab ComfyUI v0.48.0)
+
+1. **Colab Blackwell ComfyUI Pip Installs**
+   - Never use `pip install --no-deps` for ComfyUI on Colab (drops transitive deps like `trampoline`, `kornia_rs`, `comfyui-workflow-templates-*`).
+   - Pin installed `torch`, `torchvision`, `torchaudio`, and `triton` via `importlib.metadata.version` into a constraints file, filter `torch|torchvision|torchaudio|xformers|triton` out of `requirements.txt`, order `safe_reqs + extra_pkgs`, and run `pip install -q -c <constraints> -r <safe_reqs>` (`check=True`).
+
+2. **Multi-Workspace Colab SSH Port Forwards**
+   - Any service sharing a fixed local forwarded port across Colab workspaces (`main` vs work slots) must key both status caches and tunnel health probes by `(colabBin, session)` and re-point the forward whenever the target workspace changes.
+
+3. **Wan 2.2 5B Spatial Alignment & Status Adapter Terminal States**
+   - `Wan22ImageToVideoLatent` (`wan22_ti2v_5b`) requires width and height divisible by `32` (`step=32`, unlike `16` for 14B/FLUX.2).
+   - Service-to-UI status adapters must surface terminal `recentJobs[0]` / `downloads[0]` (`completed`/`failed`) states when `activeJob` is cleared so UI gallery auto-refresh and error toasts fire reliably.

@@ -91,6 +91,8 @@ import { createMcpAppsWireController } from '@core/features/mcp-apps/node/wire-c
 import { createMcpWireController } from '@core/features/mcp/node/wire-controller';
 import type { MediaProvidersService } from '@core/features/media-providers/node/media-providers-service';
 import { createMediaProvidersWireController } from '@core/features/media-providers/node/wire-controller';
+import type { MediaStudioService } from '@core/features/media-studio/node/media-studio-service';
+import { createMediaStudioWireController } from '@core/features/media-studio/node/wire-controller';
 import type { OutsideAgentsService } from '@core/features/outside-agents/node/outside-agents-service';
 import { createOutsideAgentsWireController } from '@core/features/outside-agents/node/wire-controller';
 import { createPluginPacksWireController } from '@core/features/plugin-packs/node/wire-controller';
@@ -244,6 +246,8 @@ export type DesktopControllerContext = {
   readonly atlas: AtlasService;
   /** Higgsfield ve Flow medya CLI'larının durumu. */
   readonly mediaProviders: MediaProvidersService;
+  /** FLUX.2 ve Wan 2.2 yerel Colab Medya Stüdyosu servisi. */
+  readonly mediaStudio: MediaStudioService;
   readonly promptLibrary: PromptLibraryService;
   readonly projects: ProjectAttachmentManager;
   readonly projectSettings: ProjectSettingsService;
@@ -410,6 +414,9 @@ export const desktopNodeControllers = {
   },
   mediaProviders: {
     create: ({ mediaProviders }) => createMediaProvidersWireController(mediaProviders),
+  },
+  mediaStudio: {
+    create: ({ mediaStudio }) => createMediaStudioWireController(mediaStudio),
   },
   projectRepositories: {
     create: ({ runtimes, workspaceIdentity }) =>

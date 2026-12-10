@@ -16,6 +16,7 @@ const mainConfig = {
     'integrations/github': 'src/integrations/impl/github/types.ts',
     'integrations/forge': 'src/integrations/forge.ts',
     issues: 'src/issues/index.ts',
+    'media-studio': 'src/media-studio/index.ts',
   },
   format: ['esm'],
   dts: true,

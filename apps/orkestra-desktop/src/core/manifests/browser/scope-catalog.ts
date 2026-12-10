@@ -4,6 +4,7 @@ import { conversationComposerScope } from '@core/features/conversations/contribu
 import { DESKTOP_APPS_COMMAND_DEFS } from '@core/features/desktop-apps/contributions/commands';
 import { DEV_PERF_COMMAND_DEFS } from '@core/features/dev-perf/contributions/commands';
 import { fileTreeScope } from '@core/features/editor/contributions/scopes';
+import { MEDIA_STUDIO_COMMAND_DEFS } from '@core/features/media-studio/contributions/commands';
 import { settingsScope } from '@core/features/settings/contributions/scopes';
 import { taskListScope, taskViewScope } from '@core/features/tasks/contributions/scopes';
 import {
@@ -22,6 +23,7 @@ export const windowScope = defineWindowScope([
   ...BOARD_COMMAND_DEFS,
   ...WORKFLOWS_COMMAND_DEFS,
   ...DESKTOP_APPS_COMMAND_DEFS,
+  ...MEDIA_STUDIO_COMMAND_DEFS,
   ...ATLAS_COMMAND_DEFS,
 ]);
 

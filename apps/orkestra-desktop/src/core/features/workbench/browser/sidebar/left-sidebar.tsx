@@ -1,6 +1,7 @@
 import { automationsViewDef } from '@core/features/automations/contributions/views';
 import { boardViewDef } from '@core/features/board/contributions/views';
 import { desktopAppsViewDef } from '@core/features/desktop-apps/contributions/views';
+import { mediaStudioViewDef } from '@core/features/media-studio/contributions/views';
 import { settingsViewDef } from '@core/features/settings/contributions/views';
 import { UsageLimitsIndicator } from '@core/features/usage-limits/contributions/browser/usage-limits-indicator';
 import { workflowsViewDef } from '@core/features/workflows/contributions/views';
@@ -16,6 +17,7 @@ import { Tooltip } from '@orkestra/ui/react/primitives';
 import {
   AppWindow,
   Clock,
+  Film,
   FolderInput,
   LayoutGrid,
   Settings,
@@ -91,7 +93,7 @@ export const LeftSidebar: React.FC = observer(function LeftSidebar() {
         </SidebarContent>
         <SidebarUndoNotice />
         <SidebarFooter className="px-1.5 py-2">
-          <SidebarMenu className="grid w-full grid-cols-9 items-center gap-0.5">
+          <SidebarMenu className="grid w-full grid-cols-10 items-center gap-0.5">
             <div className="flex min-w-0 items-center justify-center">
               <Tooltip.Root>
                 <Tooltip.Trigger
@@ -130,6 +132,24 @@ export const LeftSidebar: React.FC = observer(function LeftSidebar() {
                   }
                 />
                 <Tooltip.Content side="top">Yetenek Stüdyosu (Canlı Kontrol Odası)</Tooltip.Content>
+              </Tooltip.Root>
+            </div>
+
+            <div className="flex min-w-0 items-center justify-center">
+              <Tooltip.Root>
+                <Tooltip.Trigger
+                  render={
+                    <SidebarMenuButton
+                      isActive={isCurrentView(currentView, 'media-studio')}
+                      onClick={() => navigate(mediaStudioViewDef())}
+                      aria-label="Medya Stüdyosu"
+                      className="size-7 shrink-0 justify-center px-0 py-0"
+                    >
+                      <Film className="size-4 shrink-0" />
+                    </SidebarMenuButton>
+                  }
+                />
+                <Tooltip.Content side="top">Medya Stüdyosu (FLUX.2 & Wan 2.2)</Tooltip.Content>
               </Tooltip.Root>
             </div>
 

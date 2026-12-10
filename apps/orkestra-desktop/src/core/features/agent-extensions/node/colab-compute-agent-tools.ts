@@ -39,6 +39,13 @@ import {
   type ColabQwenStatus,
   type ColabQwenVariant,
 } from '@orkestra/plugins/agents';
+import {
+  getMediaStudioStatus,
+  startMediaStudioGeneration,
+  type MediaStudioGenerateRequest,
+  type MediaStudioMode,
+  type MediaStudioPresetId,
+} from '@orkestra/plugins/media-studio';
 import type { Logger } from '@orkestra/shared/logger';
 import type {
   AgentToolCallResult,
@@ -68,6 +75,29 @@ const ALL_GPU_TIERS: readonly ColabGpuTier[] = [
 ];
 const VALID_GPU_TIERS: ReadonlySet<ColabGpuTier> = new Set(ALL_GPU_TIERS);
 
+const ALL_STUDIO_MODES: readonly MediaStudioMode[] = [
+  'flux2_txt2img',
+  'flux2_edit',
+  'wan22_t2v',
+  'wan22_i2v',
+  'wan22_flf2v',
+  'wan22_ti2v_5b',
+];
+const VALID_STUDIO_MODES: ReadonlySet<MediaStudioMode> = new Set(ALL_STUDIO_MODES);
+
+const ALL_STUDIO_PRESET_IDS: readonly MediaStudioPresetId[] = [
+  'flux2-dev-fp8',
+  'flux2-dev-bf16',
+  'flux2-klein-9b-uncensored',
+  'flux2-klein-4b',
+  'wan22-t2v-14b-fp16',
+  'wan22-t2v-14b-fp8',
+  'wan22-i2v-14b-fp16',
+  'wan22-i2v-14b-fp8',
+  'wan22-ti2v-5b-fp16',
+];
+const VALID_STUDIO_PRESET_IDS: ReadonlySet<MediaStudioPresetId> = new Set(ALL_STUDIO_PRESET_IDS);
+
 const COLAB_COMPUTE_INSTRUCTIONS = [
   'Google Colab remote compute tools (`orkestra-colab`).',
   '- COLAB-FIRST RULE: whenever a Colab VM is active (`activeSession: true`, `running` or `compute_only`), this machine (Mac or Huawei) must not do the work. Run EVERY shell command on Colab — tests, type checks, linters, formatters, builds, package installs, scripts, dev servers, benchmarks, codebase searches, media/ML jobs — via `colab_project_run` (syncs your project folder first) or `colab_exec` / `colab_job_start` for non-project work.',
@@ -79,6 +109,7 @@ const COLAB_COMPUTE_INSTRUCTIONS = [
   '- Several separate work machines ("workspaces") can be open at once (e.g. an L4 and an A100). Commands go to the default workspace automatically; pass `workspace` (its id like "sovra-is-2", its machine name like "A100", or "main" for the AI machine) to run on a specific one. `colab_status` lists them in `workSlots`; `colab_job_status` with `workspace: "all"` shows which job runs where.',
   '- Open another workspace with `colab_machine_control(action="start_work", gpu=..., add_workspace=true)`; close one with `action="stop_work", workspace=..., move_jobs_to=...` (running jobs restart from the beginning on the target workspace).',
   '- Idle auto-shutdown protects Colab credits (default: 2 hours idle for compute machines and 2 hours for the AI engine, adjustable up to 12 hours). Adjust or toggle auto-offload via `colab_machine_control(action="configure")`, or start/stop/switch machines via `colab_machine_control`.',
+  '- Use `colab_studio_status` to inspect Colab Media Studio (ComfyUI health, installed FLUX.2 & Wan 2.2 presets, VRAM/disk, active jobs) and `colab_studio_generate` to launch FLUX.2 image or Wan 2.2 video generations on Colab.',
 ].join('\n');
 
 const WORKSPACE_PROPERTY = {
@@ -96,6 +127,8 @@ const WORKSPACE_AWARE_TOOLS: ReadonlySet<string> = new Set([
   'colab_job_stop',
   'colab_upload',
   'colab_download',
+  'colab_studio_status',
+  'colab_studio_generate',
 ]);
 
 const BASE_COLAB_COMPUTE_TOOLS = [
@@ -426,6 +459,108 @@ const BASE_COLAB_COMPUTE_TOOLS = [
       openWorldHint: false,
     },
   },
+  {
+    name: 'colab_studio_status',
+    description:
+      'Inspect Colab Media Studio status: ComfyUI server health and version, installed FLUX.2 and Wan 2.2 presets, VRAM/disk headroom, and active download or generation jobs.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        refresh: {
+          type: 'boolean',
+          description:
+            'Set true to force a live remote probe of ComfyUI, installed models, VRAM, and disk (default: false).',
+        },
+      },
+      additionalProperties: false,
+    },
+    annotations: {
+      title: 'Colab Media Studio status',
+      readOnlyHint: true,
+      openWorldHint: false,
+    },
+  },
+  {
+    name: 'colab_studio_generate',
+    description:
+      'Start a FLUX.2 image or Wan 2.2 video generation job on Colab Media Studio (ComfyUI) and return the generation job info.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        mode: {
+          type: 'string',
+          enum: [...ALL_STUDIO_MODES],
+          description:
+            'Generation mode: flux2_txt2img, flux2_edit, wan22_t2v, wan22_i2v, wan22_flf2v, or wan22_ti2v_5b.',
+        },
+        preset_id: {
+          type: 'string',
+          enum: [...ALL_STUDIO_PRESET_IDS],
+          description: 'Installed FLUX.2 or Wan 2.2 model preset id.',
+        },
+        prompt: {
+          type: 'string',
+          description: 'Positive text prompt describing the image or video to generate.',
+        },
+        negative_prompt: {
+          type: 'string',
+          description: 'Optional negative prompt (especially useful for Wan 2.2 video modes).',
+        },
+        width: {
+          type: 'number',
+          description: 'Optional output width in pixels (256–2048).',
+        },
+        height: {
+          type: 'number',
+          description: 'Optional output height in pixels (256–2048).',
+        },
+        steps: {
+          type: 'number',
+          description: 'Optional sampling step count (1–100).',
+        },
+        cfg: {
+          type: 'number',
+          description: 'Optional CFG / guidance scale (0.5–20).',
+        },
+        seed: {
+          type: 'number',
+          description: 'Optional deterministic integer seed.',
+        },
+        use_fast_lora: {
+          type: 'boolean',
+          description: 'Set true to use Turbo / LightX2V fast LoRA when installed.',
+        },
+        frames: {
+          type: 'number',
+          description: 'Optional video frame count for Wan 2.2 modes (17–161).',
+        },
+        fps: {
+          type: 'number',
+          description: 'Optional video frame rate for Wan 2.2 modes (8–60).',
+        },
+        start_image_path: {
+          type: 'string',
+          description: 'Optional local path to the starting frame image (for I2V / FLF2V / TI2V).',
+        },
+        end_image_path: {
+          type: 'string',
+          description: 'Optional local path to the ending frame image (for FLF2V).',
+        },
+        reference_image_paths: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Optional array of up to 4 local reference image paths (for flux2_edit).',
+        },
+      },
+      required: ['mode', 'preset_id', 'prompt'],
+      additionalProperties: false,
+    },
+    annotations: {
+      title: 'Generate media on Colab Studio',
+      readOnlyHint: false,
+      openWorldHint: false,
+    },
+  },
 ] as const;
 
 const COLAB_COMPUTE_TOOLS = BASE_COLAB_COMPUTE_TOOLS.map((tool) =>
@@ -509,6 +644,8 @@ export type ColabComputeActions = {
     timeoutSec?: number;
     session?: string;
   }) => Promise<unknown>;
+  getMediaStudioStatus: (opts?: { workspace?: string; refresh?: boolean }) => Promise<unknown>;
+  startMediaStudioGeneration: (request: MediaStudioGenerateRequest) => Promise<unknown>;
 };
 
 const DEFAULT_COLAB_ACTIONS: ColabComputeActions = {
@@ -536,6 +673,8 @@ const DEFAULT_COLAB_ACTIONS: ColabComputeActions = {
   stopColabJob,
   uploadToColab,
   downloadFromColab,
+  getMediaStudioStatus,
+  startMediaStudioGeneration,
 };
 
 export type ColabComputeAgentToolsDeps = {
@@ -653,6 +792,10 @@ export class ColabComputeAgentTools implements ConversationMcpServerProvider {
           return await this.runAiControl(args);
         case 'colab_machine_control':
           return await this.runMachineControl(args);
+        case 'colab_studio_status':
+          return await this.runStudioStatus(args);
+        case 'colab_studio_generate':
+          return await this.runStudioGenerate(args);
         default:
           return failure(`Unknown tool: ${name}`);
       }
@@ -1028,6 +1171,98 @@ export class ColabComputeAgentTools implements ConversationMcpServerProvider {
     const status = await this.actions.updateColabComputeConfig(patch);
     return jsonText(status);
   }
+
+  private async runStudioStatus(args: Record<string, unknown>): Promise<AgentToolCallResult> {
+    if (args.refresh !== undefined && typeof args.refresh !== 'boolean') {
+      return failure('Parameter "refresh" must be a boolean.');
+    }
+    const workspace = readOptionalNonEmptyString(args.workspace);
+    const status = await this.actions.getMediaStudioStatus({
+      ...(workspace !== undefined ? { workspace } : {}),
+      ...(args.refresh === true ? { refresh: true } : {}),
+    });
+    return jsonText(status);
+  }
+
+  private async runStudioGenerate(args: Record<string, unknown>): Promise<AgentToolCallResult> {
+    const mode = args.mode;
+    if (typeof mode !== 'string' || !VALID_STUDIO_MODES.has(mode as MediaStudioMode)) {
+      return failure(`Parameter "mode" must be one of ${ALL_STUDIO_MODES.join(', ')}.`);
+    }
+    const presetId = args.preset_id;
+    if (
+      typeof presetId !== 'string' ||
+      !VALID_STUDIO_PRESET_IDS.has(presetId as MediaStudioPresetId)
+    ) {
+      return failure(
+        `Parameter "preset_id" must be one of ${ALL_STUDIO_PRESET_IDS.join(', ')}.`
+      );
+    }
+    const prompt = readOptionalNonEmptyString(args.prompt);
+    if (!prompt) {
+      return failure('Parameter "prompt" must be a non-empty string.');
+    }
+
+    const width = readOptionalIntInRange(args.width, 'width', 256, 2048);
+    if (width.error) return failure(width.error);
+    const height = readOptionalIntInRange(args.height, 'height', 256, 2048);
+    if (height.error) return failure(height.error);
+    const steps = readOptionalIntInRange(args.steps, 'steps', 1, 100);
+    if (steps.error) return failure(steps.error);
+    const cfg = readOptionalNumberInRange(args.cfg, 'cfg', 0.5, 20);
+    if (cfg.error) return failure(cfg.error);
+    const seed = readOptionalInt(args.seed, 'seed');
+    if (seed.error) return failure(seed.error);
+    const frames = readOptionalIntInRange(args.frames, 'frames', 17, 161);
+    if (frames.error) return failure(frames.error);
+    const fps = readOptionalIntInRange(args.fps, 'fps', 8, 60);
+    if (fps.error) return failure(fps.error);
+
+    if (args.use_fast_lora !== undefined && typeof args.use_fast_lora !== 'boolean') {
+      return failure('Parameter "use_fast_lora" must be a boolean.');
+    }
+
+    let referenceImagePaths: string[] | undefined;
+    if (args.reference_image_paths !== undefined) {
+      if (
+        !Array.isArray(args.reference_image_paths) ||
+        args.reference_image_paths.length > 4 ||
+        !args.reference_image_paths.every(
+          (entry) => typeof entry === 'string' && entry.trim().length > 0
+        )
+      ) {
+        return failure(
+          'Parameter "reference_image_paths" must be an array of up to 4 non-empty image paths.'
+        );
+      }
+      referenceImagePaths = args.reference_image_paths.map((entry) => entry.trim());
+    }
+
+    const negativePrompt = readOptionalNonEmptyString(args.negative_prompt);
+    const startImagePath = readOptionalNonEmptyString(args.start_image_path);
+    const endImagePath = readOptionalNonEmptyString(args.end_image_path);
+    const workspace = readOptionalNonEmptyString(args.workspace);
+
+    const job = await this.actions.startMediaStudioGeneration({
+      mode: mode as MediaStudioMode,
+      presetId: presetId as MediaStudioPresetId,
+      prompt,
+      ...(negativePrompt !== undefined ? { negativePrompt } : {}),
+      ...(width.value !== undefined ? { width: width.value } : {}),
+      ...(height.value !== undefined ? { height: height.value } : {}),
+      ...(steps.value !== undefined ? { steps: steps.value } : {}),
+      ...(cfg.value !== undefined ? { cfg: cfg.value } : {}),
+      ...(seed.value !== undefined ? { seed: seed.value } : {}),
+      ...(typeof args.use_fast_lora === 'boolean' ? { useFastLora: args.use_fast_lora } : {}),
+      ...(frames.value !== undefined ? { frames: frames.value } : {}),
+      ...(fps.value !== undefined ? { fps: fps.value } : {}),
+      ...(startImagePath !== undefined ? { startImagePath } : {}),
+      ...(endImagePath !== undefined ? { endImagePath } : {}),
+      ...(referenceImagePaths !== undefined ? { referenceImagePaths } : {}),
+      ...(workspace !== undefined ? { workspace } : {}),
+    });
+    return jsonText(job);
+  }
 }
 
 function readOptionalNonEmptyString(value: unknown): string | undefined {
@@ -1081,6 +1316,40 @@ function readOptionalPositiveInt(
   if (value === undefined) return {};
   if (typeof value !== 'number' || !Number.isInteger(value) || value <= 0) {
     return { error: `Parameter "${field}" must be a positive integer.` };
+  }
+  return { value };
+}
+
+function readOptionalInt(value: unknown, field: string): { value?: number; error?: string } {
+  if (value === undefined) return {};
+  if (typeof value !== 'number' || !Number.isInteger(value)) {
+    return { error: `Parameter "${field}" must be an integer.` };
+  }
+  return { value };
+}
+
+function readOptionalIntInRange(
+  value: unknown,
+  field: string,
+  min: number,
+  max: number
+): { value?: number; error?: string } {
+  if (value === undefined) return {};
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < min || value > max) {
+    return { error: `Parameter "${field}" must be an integer between ${min} and ${max}.` };
+  }
+  return { value };
+}
+
+function readOptionalNumberInRange(
+  value: unknown,
+  field: string,
+  min: number,
+  max: number
+): { value?: number; error?: string } {
+  if (value === undefined) return {};
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < min || value > max) {
+    return { error: `Parameter "${field}" must be a number between ${min} and ${max}.` };
   }
   return { value };
 }

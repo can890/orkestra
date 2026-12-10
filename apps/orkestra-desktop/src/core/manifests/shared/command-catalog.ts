@@ -4,6 +4,7 @@ import { CONVERSATION_COMPOSER_COMMAND_DEFS } from '@core/features/conversations
 import { DESKTOP_APPS_COMMAND_DEFS } from '@core/features/desktop-apps/contributions/commands';
 import { DEV_PERF_COMMAND_DEFS } from '@core/features/dev-perf/contributions/commands';
 import { EDITOR_FILE_TREE_COMMAND_DEFS } from '@core/features/editor/contributions/commands';
+import { MEDIA_STUDIO_COMMAND_DEFS } from '@core/features/media-studio/contributions/commands';
 import { SETTINGS_COMMAND_DEFS } from '@core/features/settings/contributions/commands';
 import {
   TASK_COMMAND_DEFS,
@@ -23,6 +24,7 @@ export const COMMAND_CATALOG = defineCommandCatalog([
   ...TASK_LIST_COMMAND_DEFS,
   ...WORKFLOWS_COMMAND_DEFS,
   ...DESKTOP_APPS_COMMAND_DEFS,
+  ...MEDIA_STUDIO_COMMAND_DEFS,
   ...CONVERSATION_COMPOSER_COMMAND_DEFS,
   ...ATLAS_COMMAND_DEFS,
 ] as const);
