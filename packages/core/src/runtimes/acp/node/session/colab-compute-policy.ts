@@ -2,8 +2,8 @@ import { existsSync, readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 
-const DEFAULT_COMPUTE_IDLE_TIMEOUT_MINUTES = 30;
-const DEFAULT_AI_IDLE_TIMEOUT_MINUTES = 60;
+const DEFAULT_COMPUTE_IDLE_TIMEOUT_MINUTES = 120;
+const DEFAULT_AI_IDLE_TIMEOUT_MINUTES = 120;
 const INACTIVE_PHASES = new Set(['stopped', 'stopping', 'error']);
 const SLASH_COMMAND_RE = /^\s*\/[a-z][\w-]*(?:\s|$)/i;
 /** Colab'daki yapay zekâ modelinde (llama-server) çalışan ajan; motoru kapatırsa kendini kapatır. */
@@ -180,28 +180,68 @@ export function resolveColabComputeStateFile(env: NodeJS.ProcessEnv = process.en
  * Ayrı çalışma alanı makinesi açık mı? (Yapay zekâ makinesi kapalıyken de Colab kuralı
  * geçerli olmalı.) Dosya ana durum dosyasının yanındaki work-slot.json'dur.
  */
+export interface ColabWorkspaceSummary {
+  id: string;
+  machine: string | null;
+  isDefault: boolean;
+}
+
+/**
+ * Açık çalışma alanlarını okur (v2: birden fazla alan; v1: tek alan). `machine` geriye dönük
+ * uyumluluk için varsayılan alanın makinesidir.
+ */
 export function readColabWorkSlotActive(env: NodeJS.ProcessEnv = process.env): {
   active: boolean;
   machine: string | null;
+  workspaces: ColabWorkspaceSummary[];
 } {
+  const none = { active: false, machine: null, workspaces: [] };
   if (
     env.VITEST &&
     !env.SOVRA_COLAB_STATE_FILE?.trim() &&
     !env.SOVRA_COLAB_WORK_STATE_FILE?.trim()
   ) {
-    return { active: false, machine: null };
+    return none;
   }
   try {
     const filePath =
       env.SOVRA_COLAB_WORK_STATE_FILE?.trim() ||
       join(dirname(resolveColabComputeStateFile(env)), 'work-slot.json');
-    if (!existsSync(filePath)) return { active: false, machine: null };
+    if (!existsSync(filePath)) return none;
     const raw = JSON.parse(readFileSync(filePath, 'utf8')) as unknown;
-    if (!isRecord(raw) || raw.active !== true) return { active: false, machine: null };
-    return { active: true, machine: readOptionalString(raw.machine) ?? null };
+    if (!isRecord(raw)) return none;
+    const slots = Array.isArray(raw.slots) ? raw.slots.filter(isRecord) : [raw];
+    const open = slots.filter((slot) => slot.active === true);
+    if (open.length === 0) return none;
+    const idOf = (slot: Record<string, unknown>) =>
+      readOptionalString(slot.id) ?? readOptionalString(slot.session) ?? 'sovra-is';
+    const wantedDefault = readOptionalString(raw.defaultId);
+    const defaultId = open.some((slot) => idOf(slot) === wantedDefault)
+      ? wantedDefault
+      : idOf(open[0]!);
+    const workspaces = open.map((slot) => ({
+      id: idOf(slot),
+      machine: readOptionalString(slot.machine) ?? null,
+      isDefault: idOf(slot) === defaultId,
+    }));
+    return {
+      active: true,
+      machine: workspaces.find((w) => w.isDefault)?.machine ?? null,
+      workspaces,
+    };
   } catch {
-    return { active: false, machine: null };
+    return none;
   }
+}
+
+function describeWorkspaces(workspaces: ColabWorkspaceSummary[]): string {
+  if (workspaces.length <= 1) {
+    return `Separate work machine: ${workspaces[0]?.machine ?? 'active'} (commands are routed there automatically)`;
+  }
+  const list = workspaces
+    .map((w) => `${w.machine ?? 'Colab'} [workspace "${w.id}"${w.isDefault ? ', default' : ''}]`)
+    .join(', ');
+  return `Separate work machines: ${list} (commands go to the default one; pass workspace="<id or machine>" to pick another)`;
 }
 
 /** Clears the mtime-based snapshot cache (primarily for unit tests). */
@@ -315,9 +355,7 @@ export function colabComputeInstructions(
   const aiIdle = snapshot?.aiIdleTimeoutMinutes ?? DEFAULT_AI_IDLE_TIMEOUT_MINUTES;
 
   const statusDetails = [
-    work.active
-      ? `Separate work machine: ${work.machine ?? 'active'} (commands are routed there automatically)`
-      : null,
+    work.active ? describeWorkspaces(work.workspaces) : null,
     hardwareSummary ? `Hardware: ${hardwareSummary}` : null,
     `AI engine: ${aiState}`,
     `Idle auto-shutdown: ${computeIdle}m compute / ${aiIdle}m AI max`,

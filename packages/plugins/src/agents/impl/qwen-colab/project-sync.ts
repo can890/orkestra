@@ -335,6 +335,7 @@ export async function runProjectOnColab(
     const job = await startColabJob({
       command: options.command,
       cwd: sync.remoteDir,
+      localDir: sync.localDir,
       ...(options.env ? { env: options.env } : {}),
       ...(options.label ? { label: options.label } : {}),
       ...(options.session ? { session: options.session } : {}),

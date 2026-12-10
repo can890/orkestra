@@ -107,6 +107,46 @@ export const colabHardwareInfoSchema = z.object({
 });
 export type ColabHardwareInfoDto = z.infer<typeof colabHardwareInfoSchema>;
 
+export const colabWorkSlotSchema = z.object({
+  id: z.string().optional(),
+  active: z.boolean(),
+  phase: z.enum(['stopped', 'starting', 'running', 'stopping', 'error']),
+  account: z.string().nullable(),
+  session: z.string().optional(),
+  machine: colabGpuTierSchema.nullable(),
+  stageLabel: z.string(),
+  error: z.string().nullable(),
+  hardware: colabHardwareInfoSchema.nullable(),
+  guardActive: z.boolean(),
+  startedAt: z.number().nullable(),
+  startBalance: z.number().nullable(),
+  updatedAt: z.number(),
+});
+export type ColabWorkSlotDto = z.infer<typeof colabWorkSlotSchema>;
+
+export const colabWorkspaceJobsSchema = z.array(
+  z.object({
+    workspaceId: z.string(),
+    label: z.string(),
+    isDefault: z.boolean(),
+    isMain: z.boolean(),
+    error: z.string().nullable(),
+    jobs: z.array(
+      z.object({
+        jobId: z.string(),
+        name: z.string(),
+        status: z.enum(['running', 'completed', 'failed']),
+        startedAt: z.number().nullable(),
+        finishedAt: z.number().nullable(),
+        exitCode: z.number().nullable(),
+        movedFrom: z.string().nullable(),
+        movable: z.boolean(),
+      })
+    ),
+  })
+);
+export type ColabWorkspaceJobsDto = z.infer<typeof colabWorkspaceJobsSchema>;
+
 export const colabQwenStatusSchema = z.object({
   phase: colabQwenPhaseSchema,
   variant: colabQwenVariantSchema,
@@ -147,23 +187,12 @@ export const colabQwenStatusSchema = z.object({
       })
     )
     .optional(),
-  workSlot: z
-    .object({
-      active: z.boolean(),
-      phase: z.enum(['stopped', 'starting', 'running', 'stopping', 'error']),
-      account: z.string().nullable(),
-      session: z.string().optional(),
-      machine: colabGpuTierSchema.nullable(),
-      stageLabel: z.string(),
-      error: z.string().nullable(),
-      hardware: colabHardwareInfoSchema.nullable(),
-      guardActive: z.boolean(),
-      startedAt: z.number().nullable(),
-      startBalance: z.number().nullable(),
-      updatedAt: z.number(),
-    })
-    .nullable()
-    .optional(),
+  /** Varsayılan çalışma alanı (eski tek alanlı istemciler için). */
+  workSlot: colabWorkSlotSchema.nullable().optional(),
+  /** Açık, açılan ya da hata veren tüm çalışma alanları. */
+  workSlots: z.array(colabWorkSlotSchema).optional(),
+  /** Komutların kendiliğinden gittiği alan. */
+  defaultWorkSlotId: z.string().nullable().optional(),
 });
 export type ColabQwenStatusDto = z.infer<typeof colabQwenStatusSchema>;
 
@@ -339,8 +368,40 @@ export const agentsContract = defineContract({
     output: colabQwenStatusSchema,
   }),
   colabWorkStart: procedure({
-    input: z.object({ gpu: colabGpuTierSchema, account: z.string().max(32).optional() }),
+    input: z.object({
+      gpu: colabGpuTierSchema,
+      account: z.string().max(32).optional(),
+      /** Bu alanı (yeniden) aç. */
+      slotId: z.string().max(64).optional(),
+      /** Açık alanlara dokunmadan yeni alan ekle. */
+      add: z.boolean().optional(),
+    }),
     output: colabQwenStatusSchema,
+  }),
+  /** Bir çalışma alanını kapatır; istenirse çalışan işleri önce başka alana taşır. */
+  colabWorkClose: procedure({
+    input: z.object({
+      slotId: z.string().max(64),
+      moveJobsTo: z.string().max(64).nullable().optional(),
+    }),
+    output: z.object({
+      status: colabQwenStatusSchema,
+      moved: z.array(z.object({ jobId: z.string(), name: z.string() })),
+      failed: z.array(z.object({ jobId: z.string(), name: z.string(), reason: z.string() })),
+      movedTo: z.string().nullable(),
+    }),
+  }),
+  colabWorkSetDefault: procedure({
+    input: z.object({ slotId: z.string().max(64) }),
+    output: colabQwenStatusSchema,
+  }),
+  colabWorkDismiss: procedure({
+    input: z.object({ slotId: z.string().max(64) }),
+    output: colabQwenStatusSchema,
+  }),
+  colabWorkspaceJobs: procedure({
+    input: z.void(),
+    output: colabWorkspaceJobsSchema,
   }),
   colabWorkStop: procedure({
     input: z.void(),
@@ -357,8 +418,8 @@ export const agentsContract = defineContract({
   colabComputeConfig: procedure({
     input: z.object({
       autoOffloadEnabled: z.boolean().optional(),
-      computeIdleTimeoutMinutes: z.number().int().min(5).max(240).optional(),
-      aiIdleTimeoutMinutes: z.number().int().min(5).max(120).optional(),
+      computeIdleTimeoutMinutes: z.number().int().min(5).max(720).optional(),
+      aiIdleTimeoutMinutes: z.number().int().min(5).max(720).optional(),
     }),
     output: colabQwenStatusSchema,
   }),

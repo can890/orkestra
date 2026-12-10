@@ -4,20 +4,28 @@ import { dirname, join } from 'node:path';
 import type { ColabGpuTier, ColabHardwareInfo } from './ssh';
 
 /**
- * Ayrı "çalışma alanı" makinesinin durumu. Yapay zekâ makinesinden bağımsızdır; ayrı bir
- * Colab oturumunda (aynı ya da farklı hesapta) açılır. Dosya diğer Sovra süreçleri ve
- * Colab kuralını ekleyen çekirdek tarafından da okunur.
+ * Ayrı "çalışma alanı" makinelerinin durumu. Yapay zekâ makinesinden bağımsızdırlar; her biri
+ * ayrı bir Colab oturumunda (aynı ya da farklı hesapta) açılır ve aynı anda birden fazlası
+ * açık olabilir. Dosya diğer Sovra süreçleri ve Colab kuralını ekleyen çekirdek tarafından da
+ * okunur.
+ *
+ * Dosya biçimi (v2): `{ version: 2, defaultId, slots: [...] }`. Eski okuyucular bozulmasın
+ * diye varsayılan alanın alanları üst seviyeye de yazılır (`active`, `machine`, ...).
  */
 
+/** İlk çalışma alanının oturum adı; sonrakiler sovra-is-2, sovra-is-3 ... olur. */
 export const COLAB_WORK_SESSION = 'sovra-is';
+export const MAX_COLAB_WORK_SLOTS = 6;
 
 export type ColabWorkSlotPhase = 'stopped' | 'starting' | 'running' | 'stopping' | 'error';
 
 export interface ColabWorkSlotStatus {
+  /** Alanın kimliği; Colab oturum adıyla aynıdır. */
+  id: string;
   active: boolean;
   phase: ColabWorkSlotPhase;
   account: string | null;
-  /** Çalışma makinesinin Colab oturum adı (yeni açılırsa sovra-is; devralındıysa eski adı). */
+  /** Çalışma makinesinin Colab oturum adı (yeni açılırsa sovra-is…; devralındıysa eski adı). */
   session: string;
   machine: ColabGpuTier | null;
   stageLabel: string;
@@ -29,6 +37,14 @@ export interface ColabWorkSlotStatus {
   updatedAt: number;
 }
 
+export interface ColabWorkSlotsState {
+  /** Komutların kendiliğinden gittiği alan; null ise ilk açık alan. */
+  defaultId: string | null;
+  slots: ColabWorkSlotStatus[];
+}
+
+const VALID_SESSION_RE = /^[A-Za-z0-9._-]+$/;
+
 export function resolveColabWorkSlotPath(
   env: Record<string, string | undefined> = process.env
 ): string {
@@ -38,12 +54,13 @@ export function resolveColabWorkSlotPath(
   return join(home, '.local', 'share', 'sovra-colab-qwen4', 'work-slot.json');
 }
 
-export function defaultColabWorkSlotStatus(): ColabWorkSlotStatus {
+export function defaultColabWorkSlotStatus(id: string = COLAB_WORK_SESSION): ColabWorkSlotStatus {
   return {
+    id,
     active: false,
     phase: 'stopped',
     account: null,
-    session: COLAB_WORK_SESSION,
+    session: id,
     machine: null,
     stageLabel: 'Çalışma makinesi kapalı',
     error: null,
@@ -55,35 +72,134 @@ export function defaultColabWorkSlotStatus(): ColabWorkSlotStatus {
   };
 }
 
-export function readColabWorkSlotStatus(): ColabWorkSlotStatus {
+function normalizeSlot(raw: unknown): ColabWorkSlotStatus | null {
+  if (typeof raw !== 'object' || raw === null) return null;
+  const r = raw as Partial<ColabWorkSlotStatus>;
+  const session =
+    typeof r.session === 'string' && VALID_SESSION_RE.test(r.session) ? r.session : null;
+  const id = typeof r.id === 'string' && VALID_SESSION_RE.test(r.id) ? r.id : session;
+  if (!id) return null;
+  return {
+    ...defaultColabWorkSlotStatus(id),
+    ...r,
+    id,
+    session: session ?? id,
+    active: r.active === true,
+  };
+}
+
+/** Kayıttaki tüm alanlar (kapalı olanlar dahil) ve varsayılan alan. */
+export function readColabWorkSlots(): ColabWorkSlotsState {
   try {
     const file = resolveColabWorkSlotPath();
-    if (!existsSync(file)) return defaultColabWorkSlotStatus();
-    const raw = JSON.parse(readFileSync(file, 'utf8')) as Partial<ColabWorkSlotStatus>;
-    const session =
-      typeof raw.session === 'string' && /^[A-Za-z0-9._-]+$/.test(raw.session)
-        ? raw.session
-        : COLAB_WORK_SESSION;
-    return { ...defaultColabWorkSlotStatus(), ...raw, session, active: raw.active === true };
+    if (!existsSync(file)) return { defaultId: null, slots: [] };
+    const raw = JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>;
+    if (Array.isArray(raw.slots)) {
+      const slots = raw.slots
+        .map(normalizeSlot)
+        .filter((s): s is ColabWorkSlotStatus => s !== null);
+      const defaultId =
+        typeof raw.defaultId === 'string' && slots.some((s) => s.id === raw.defaultId)
+          ? raw.defaultId
+          : null;
+      return { defaultId, slots };
+    }
+    // v1: tek çalışma makinesi.
+    const legacy = normalizeSlot({ ...raw, id: raw.session ?? COLAB_WORK_SESSION });
+    return { defaultId: legacy ? legacy.id : null, slots: legacy ? [legacy] : [] };
   } catch {
-    return defaultColabWorkSlotStatus();
+    return { defaultId: null, slots: [] };
   }
 }
 
-export function writeColabWorkSlotStatus(patch: Partial<ColabWorkSlotStatus>): ColabWorkSlotStatus {
-  const next: ColabWorkSlotStatus = {
-    ...readColabWorkSlotStatus(),
-    ...patch,
-    updatedAt: Date.now(),
-  };
+/** Komutların gittiği alan: seçili varsayılan açıksa o, değilse ilk açık (ya da açılan) alan. */
+export function pickDefaultWorkSlot(state: ColabWorkSlotsState): ColabWorkSlotStatus | null {
+  const chosen = state.defaultId ? state.slots.find((s) => s.id === state.defaultId) : undefined;
+  if (chosen && (chosen.active || chosen.phase === 'starting' || chosen.phase === 'stopping')) {
+    return chosen;
+  }
+  return (
+    state.slots.find((s) => s.active) ??
+    state.slots.find((s) => s.phase === 'starting' || s.phase === 'stopping') ??
+    chosen ??
+    state.slots[0] ??
+    null
+  );
+}
+
+/**
+ * Varsayılan alanın durumu (tek alanlı eski arayüz, mobil uygulama ve yapay zekâ makinesiyle
+ * ilgili kontroller için). Hiç alan yoksa kapalı bir kayıt döner.
+ */
+export function readColabWorkSlotStatus(id?: string): ColabWorkSlotStatus {
+  const state = readColabWorkSlots();
+  if (id) return state.slots.find((s) => s.id === id) ?? defaultColabWorkSlotStatus(id);
+  return pickDefaultWorkSlot(state) ?? defaultColabWorkSlotStatus();
+}
+
+export function writeColabWorkSlots(state: ColabWorkSlotsState): ColabWorkSlotsState {
+  // Kapalı ve hatasız alanlar listede tutulmaz; ilk alan (sovra-is) eski okuyucular için kalır.
+  const slots = state.slots.filter(
+    (s) => s.active || s.phase !== 'stopped' || s.id === COLAB_WORK_SESSION
+  );
+  const defaultId =
+    state.defaultId && slots.some((s) => s.id === state.defaultId) ? state.defaultId : null;
+  const next: ColabWorkSlotsState = { defaultId, slots };
+  const primary = pickDefaultWorkSlot(next) ?? defaultColabWorkSlotStatus();
   try {
     const file = resolveColabWorkSlotPath();
     mkdirSync(dirname(file), { recursive: true });
     const tmp = `${file}.${process.pid}.tmp`;
-    writeFileSync(tmp, `${JSON.stringify(next, null, 2)}\n`, 'utf8');
+    writeFileSync(
+      tmp,
+      `${JSON.stringify({ ...primary, version: 2, defaultId, slots }, null, 2)}\n`,
+      'utf8'
+    );
     renameSync(tmp, file);
   } catch {
     // Yazılamazsa yalnız dönüş değeriyle devam et.
   }
   return next;
+}
+
+/** Tek bir alanı günceller (yoksa ekler). `id` verilmezse varsayılan alan güncellenir. */
+export function writeColabWorkSlotStatus(
+  patch: Partial<ColabWorkSlotStatus>,
+  id?: string
+): ColabWorkSlotStatus {
+  const state = readColabWorkSlots();
+  const targetId =
+    id ?? patch.id ?? pickDefaultWorkSlot(state)?.id ?? COLAB_WORK_SESSION;
+  const prev = state.slots.find((s) => s.id === targetId) ?? defaultColabWorkSlotStatus(targetId);
+  const next: ColabWorkSlotStatus = {
+    ...prev,
+    ...patch,
+    id: targetId,
+    updatedAt: Date.now(),
+  };
+  const slots = state.slots.some((s) => s.id === targetId)
+    ? state.slots.map((s) => (s.id === targetId ? next : s))
+    : [...state.slots, next];
+  writeColabWorkSlots({ defaultId: state.defaultId, slots });
+  return next;
+}
+
+export function setDefaultColabWorkSlotId(id: string | null): ColabWorkSlotsState {
+  const state = readColabWorkSlots();
+  return writeColabWorkSlots({ ...state, defaultId: id });
+}
+
+/** Yeni bir alan için kullanılmayan oturum adı (sovra-is, sovra-is-2, ...). */
+export function nextColabWorkSlotId(state: ColabWorkSlotsState = readColabWorkSlots()): string {
+  const used = new Set(
+    state.slots
+      .filter((s) => s.active || s.phase === 'starting' || s.phase === 'stopping')
+      .map((s) => s.id)
+  );
+  if (!used.has(COLAB_WORK_SESSION)) return COLAB_WORK_SESSION;
+  for (let n = 2; n < 100; n += 1) {
+    const id = `${COLAB_WORK_SESSION}-${n}`;
+    if (!used.has(id)) return id;
+  }
+  return `${COLAB_WORK_SESSION}-${Date.now()}`;
 }

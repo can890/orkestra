@@ -40,12 +40,16 @@ export interface ColabComputeConfig {
   aiIdleTimeoutMinutes: number;
 }
 
-export const DEFAULT_COMPUTE_IDLE_MINUTES = 30;
-export const DEFAULT_AI_IDLE_MINUTES = 60;
+/** Boşta kalınca kapanma süreleri (dakika); kullanıcı arayüzden değiştirebilir. */
+export const DEFAULT_COMPUTE_IDLE_MINUTES = 120;
+export const DEFAULT_AI_IDLE_MINUTES = 120;
 export const MIN_COMPUTE_IDLE_MINUTES = 5;
-export const MAX_COMPUTE_IDLE_MINUTES = 240;
+export const MAX_COMPUTE_IDLE_MINUTES = 720;
 export const MIN_AI_IDLE_MINUTES = 5;
-export const MAX_AI_IDLE_MINUTES = 120;
+export const MAX_AI_IDLE_MINUTES = 720;
+/** Önceki sürümlerin varsayılanları; bunlar elle seçilmemişti, yeni varsayılana taşınır. */
+export const LEGACY_DEFAULT_COMPUTE_IDLE_MINUTES = 30;
+export const LEGACY_DEFAULT_AI_IDLE_MINUTES = 60;
 
 export const COLAB_COMPUTE_DIR = '/content/.sovra-compute';
 export const COLAB_COMPUTE_JOBS_DIR = `${COLAB_COMPUTE_DIR}/jobs`;

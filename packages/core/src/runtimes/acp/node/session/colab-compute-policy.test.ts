@@ -9,6 +9,7 @@ import { SessionCell } from './cell';
 import {
   colabComputeInstructions,
   readColabComputeSnapshot,
+  readColabWorkSlotActive,
   resetColabComputePolicyCache,
   resolveColabComputeStateFile,
 } from './colab-compute-policy';
@@ -269,7 +270,7 @@ describe('colabComputePolicy', () => {
     expect(stoppedAiGuidance).toContain('colab_ai_control(action="stop")');
   });
 
-  it('defaults idle timeouts to 30 min compute and 60 min AI max when omitted from the state file', () => {
+  it('defaults idle timeouts to 2 hours for compute and AI when omitted from the state file', () => {
     const dir = createTempDir();
     const stateFile = join(dir, 'runtime-state.json');
     const env: NodeJS.ProcessEnv = { VITEST: 'true', SOVRA_COLAB_STATE_FILE: stateFile };
@@ -287,13 +288,57 @@ describe('colabComputePolicy', () => {
     });
 
     const snapshot = readColabComputeSnapshot(env);
-    expect(snapshot?.computeIdleTimeoutMinutes).toBe(30);
-    expect(snapshot?.aiIdleTimeoutMinutes).toBe(60);
+    expect(snapshot?.computeIdleTimeoutMinutes).toBe(120);
+    expect(snapshot?.aiIdleTimeoutMinutes).toBe(120);
 
     const guidance = colabComputeInstructions('claude', 'Run training script', env);
-    expect(guidance).toContain('30m compute / 60m AI max');
-    expect(guidance).toContain('30 min of compute inactivity');
-    expect(guidance).toContain('60 min max when AI is running');
+    expect(guidance).toContain('120m compute / 120m AI max');
+    expect(guidance).toContain('120 min of compute inactivity');
+    expect(guidance).toContain('120 min max when AI is running');
+  });
+
+  it('lists every open workspace and marks the default one', () => {
+    const dir = createTempDir();
+    const stateFile = join(dir, 'runtime-state.json');
+    const workFile = join(dir, 'work-slot.json');
+    const env: NodeJS.ProcessEnv = {
+      VITEST: 'true',
+      SOVRA_COLAB_STATE_FILE: stateFile,
+      SOVRA_COLAB_WORK_STATE_FILE: workFile,
+    };
+    writeFileSync(
+      workFile,
+      JSON.stringify({
+        version: 2,
+        active: true,
+        machine: 'A100',
+        defaultId: 'sovra-is-2',
+        slots: [
+          { id: 'sovra-is', session: 'sovra-is', active: true, machine: 'L4' },
+          { id: 'sovra-is-2', session: 'sovra-is-2', active: true, machine: 'A100' },
+          { id: 'sovra-is-3', session: 'sovra-is-3', active: false, machine: 'H100' },
+        ],
+      })
+    );
+    resetColabComputePolicyCache();
+
+    const work = readColabWorkSlotActive(env);
+    expect(work.active).toBe(true);
+    expect(work.machine).toBe('A100');
+    expect(work.workspaces.map((w) => w.id)).toEqual(['sovra-is', 'sovra-is-2']);
+
+    const guidance = colabComputeInstructions('claude', 'Train the model', env);
+    expect(guidance).toContain('Separate work machines: L4 [workspace "sovra-is"]');
+    expect(guidance).toContain('A100 [workspace "sovra-is-2", default]');
+    expect(guidance).not.toContain('H100');
+
+    // v1 (tek alan) dosyası da okunur.
+    writeFileSync(workFile, JSON.stringify({ active: true, machine: 'L4', session: 'sovra-is' }));
+    const legacy = readColabWorkSlotActive(env);
+    expect(legacy.workspaces).toEqual([{ id: 'sovra-is', machine: 'L4', isDefault: true }]);
+    expect(colabComputeInstructions('claude', 'Train', env)).toContain(
+      'Separate work machine: L4 (commands are routed there automatically)'
+    );
   });
 
   it('updates cached snapshot when the state file changes on disk', () => {

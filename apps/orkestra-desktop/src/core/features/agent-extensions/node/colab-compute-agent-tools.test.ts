@@ -21,6 +21,12 @@ vi.mock('@orkestra/plugins/agents', () => ({
   stopColabJob: vi.fn(),
   uploadToColab: vi.fn(),
   downloadFromColab: vi.fn(),
+  closeColabWorkspace: vi.fn(),
+  getDefaultColabWorkSlotId: vi.fn(),
+  listColabWorkSlots: vi.fn(),
+  listColabWorkspaceJobs: vi.fn(),
+  resolveColabWorkspaceRef: vi.fn(),
+  setDefaultColabWorkSlot: vi.fn(),
 }));
 
 import {
@@ -96,6 +102,11 @@ function makeSampleStatus(overrides: Record<string, unknown> = {}) {
     ...overrides,
   };
 }
+
+const WORK_SLOTS = [
+  { id: 'sovra-is', session: 'sovra-is', active: true, machine: 'L4' },
+  { id: 'sovra-is-2', session: 'sovra-is-2', active: true, machine: 'A100' },
+];
 
 function createHarness(
   actionOverrides: Partial<ColabComputeActions> = {},
@@ -181,6 +192,26 @@ function createHarness(
     stopColabJob: vi.fn(async (jobId) => ({ jobId, stopped: true })),
     uploadToColab: vi.fn(async () => ({ remotePath: '/content/data.tar', bytes: 1024 })),
     downloadFromColab: vi.fn(async () => ({ localPath: '/tmp/out.mp4', bytes: 2048 })),
+    listColabWorkSlots: vi.fn(() => WORK_SLOTS),
+    getDefaultColabWorkSlotId: vi.fn(() => 'sovra-is'),
+    resolveColabWorkspaceRef: vi.fn((ref: string | null | undefined) => {
+      const wanted = ref?.trim().toLowerCase();
+      if (wanted === 'main') return { kind: 'main' as const, session: 'qwen4' };
+      const slot = WORK_SLOTS.find(
+        (s) => s.id === ref || s.machine.toLowerCase() === wanted
+      );
+      return slot ? { kind: 'work' as const, slot: slot as never } : null;
+    }) as unknown as ColabComputeActions['resolveColabWorkspaceRef'],
+    setDefaultColabWorkSlot: vi.fn(() => null),
+    closeColabWorkspace: vi.fn(async (slotId: string, options?: { moveJobsTo?: string | null }) => ({
+      slotId,
+      movedTo: options?.moveJobsTo ?? null,
+      moved: [],
+      failed: [],
+    })),
+    listColabWorkspaceJobs: vi.fn(async () => [
+      { workspaceId: 'sovra-is', label: 'L4', jobs: [{ jobId: 'job-1', name: 'render' }] },
+    ]),
     ...actionOverrides,
   };
 
@@ -262,8 +293,8 @@ describe('ColabComputeAgentTools', () => {
       expect(desc.instructions).toContain('colab_exec');
       expect(desc.instructions).toContain('colab_project_run');
       expect(desc.instructions).toContain('colab_ai_control');
-      expect(desc.instructions).toContain('30 minutes');
-      expect(desc.instructions).toContain('60 minutes');
+      expect(desc.instructions).toContain('2 hours');
+      expect(desc.instructions).toContain('up to 12 hours');
     }
 
     service.dispose();
@@ -494,6 +525,52 @@ describe('ColabComputeAgentTools', () => {
     const other = await callTool('claude-chat', 'colab_ai_control', { action: 'stop' });
     expect(other.isError).toBeUndefined();
     expect(actions.stopColabAiEngine).toHaveBeenCalledTimes(1);
+
+    service.dispose();
+  });
+
+  it('runs commands on the requested workspace and manages several workspaces', async () => {
+    const { service, actions, callTool } = createHarness();
+
+    await callTool('conv-1', 'colab_exec', { command: 'nvidia-smi', workspace: 'A100' });
+    expect(actions.execOnColab).toHaveBeenLastCalledWith(
+      expect.objectContaining({ session: 'sovra-is-2' })
+    );
+    await callTool('conv-1', 'colab_job_start', { command: 'train', workspace: 'sovra-is' });
+    expect(actions.startColabJob).toHaveBeenLastCalledWith(
+      expect.objectContaining({ session: 'sovra-is' })
+    );
+    const unknown = await callTool('conv-1', 'colab_exec', { command: 'ls', workspace: 'H100' });
+    expect(unknown.isError).toBe(true);
+    expect(unknown.content[0]!.text).toContain('sovra-is, sovra-is-2');
+
+    const all = await callTool('conv-1', 'colab_job_status', { workspace: 'all' });
+    expect(JSON.parse(all.content[0]!.text)[0].jobs[0].name).toBe('render');
+
+    await callTool('conv-1', 'colab_machine_control', {
+      action: 'start_work',
+      gpu: 'A100',
+      add_workspace: true,
+    });
+    expect(actions.startColabWorkSlot).toHaveBeenLastCalledWith({ machine: 'A100', add: true });
+
+    await callTool('conv-1', 'colab_machine_control', {
+      action: 'stop_work',
+      workspace: 'L4',
+      move_jobs_to: 'A100',
+    });
+    expect(actions.closeColabWorkspace).toHaveBeenLastCalledWith('sovra-is', {
+      moveJobsTo: 'A100',
+    });
+
+    await callTool('conv-1', 'colab_machine_control', {
+      action: 'set_default_work',
+      workspace: 'A100',
+    });
+    expect(actions.setDefaultColabWorkSlot).toHaveBeenLastCalledWith('sovra-is-2');
+
+    const status = await callTool('conv-1', 'colab_status');
+    expect(JSON.parse(status.content[0]!.text).workSlots).toHaveLength(2);
 
     service.dispose();
   });

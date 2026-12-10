@@ -30,6 +30,7 @@ import {
   type ColabHardwareInfo,
   type RemoteComputeActivity,
 } from './ssh';
+import { findColabJobRecord, recordColabJob } from './job-registry';
 import { resolveColabComputeTarget } from './work-slot';
 
 export {
@@ -72,6 +73,8 @@ export interface ColabJobStartOptions {
   label?: string;
   jobId?: string;
   session?: string;
+  /** İş colab_project_run ile başladıysa yerel proje klasörü (başka alana taşımak için). */
+  localDir?: string;
 }
 
 export interface ColabJobInfo {
@@ -294,6 +297,7 @@ export async function startColabJob(options: ColabJobStartOptions): Promise<Cola
       cwd,
       startedAt,
       logPath,
+      ...(options.localDir ? { localDir: options.localDir } : {}),
     },
     null,
     2
@@ -342,6 +346,21 @@ echo "SOVRA_JOB_PID:$JOB_PID"
   const pidMatch = /SOVRA_JOB_PID:(\d+)/.exec(res.stdout);
   const pid = pidMatch ? Number(pidMatch[1]) : null;
   noteRemoteBackgroundJobStarted();
+  recordColabJob({
+    jobId,
+    name,
+    session,
+    startedAt,
+    spec: {
+      cwd,
+      ...(options.command !== undefined ? { command: options.command } : {}),
+      ...(options.python !== undefined ? { python: options.python } : {}),
+      ...(options.script !== undefined ? { script: options.script } : {}),
+      ...(options.mode ? { mode: options.mode } : {}),
+      ...(options.env ? { env: options.env } : {}),
+      ...(options.localDir ? { localDir: options.localDir } : {}),
+    },
+  });
 
   return {
     jobId,
@@ -358,7 +377,10 @@ echo "SOVRA_JOB_PID:$JOB_PID"
 export async function getColabJobStatus(
   options: { jobId?: string; tailLines?: number; session?: string } = {}
 ): Promise<ColabJobStatusResult> {
-  const target = resolveColabComputeTarget(options.session);
+  // Kimliği verilen iş başka bir çalışma alanındaysa oraya sor.
+  const recorded =
+    !options.session && options.jobId ? findColabJobRecord(options.jobId.trim()) : null;
+  const target = resolveColabComputeTarget(options.session ?? recorded?.session);
   const session = assertValidColabSessionName(target.session);
   const targetJobId = options.jobId ? validateJobId(options.jobId) : null;
   const tailLines = Math.max(1, Math.min(500, Math.round(options.tailLines ?? 50)));
@@ -504,7 +526,8 @@ print(json.dumps({"jobs": results, "activeCount": active_count}))
   const jobs = Array.isArray(parsed.jobs) ? parsed.jobs : [];
   const activeCount = typeof parsed.activeCount === 'number' ? parsed.activeCount : 0;
 
-  setRemoteBackgroundJobCount(activeCount);
+  // Ana makinenin sayacı yalnız ana makinenin işleriyle güncellenir.
+  if (session === getMainColabSession()) setRemoteBackgroundJobCount(activeCount);
 
   return {
     job: targetJobId ? (jobs[0] ?? null) : null,
@@ -518,7 +541,8 @@ export async function stopColabJob(
   options: { session?: string } = {}
 ): Promise<{ stopped: boolean; jobId: string; message: string }> {
   const safeId = validateJobId(jobId);
-  const target = resolveColabComputeTarget(options.session);
+  const recorded = options.session ? null : findColabJobRecord(safeId);
+  const target = resolveColabComputeTarget(options.session ?? recorded?.session);
   const session = assertValidColabSessionName(target.session);
   const colabBin = target.colabBin;
 

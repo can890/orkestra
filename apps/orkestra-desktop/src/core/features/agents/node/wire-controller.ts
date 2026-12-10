@@ -5,11 +5,17 @@ import {
 } from '@orkestra/core/primitives/host/api';
 import {
   adoptMainMachineAsWorkSlot,
+  closeColabWorkspace,
+  dismissColabWorkSlot,
+  getDefaultColabWorkSlotId,
+  listColabWorkSlots,
+  listColabWorkspaceJobs,
+  setDefaultColabWorkSlot,
   ensureColabQwenReady,
   getColabQwenStatus,
   refreshColabQwenStatus,
   getColabWorkSlotStatus,
-  refreshColabWorkSlot,
+  refreshColabWorkSlots,
   returnWorkMachineToMain,
   startColabAiEngine,
   startColabComputeVm,
@@ -178,7 +184,7 @@ export function createAgentsWireController(options: CreateAgentsWireControllerOp
       if (input?.refresh) {
         const [status] = await Promise.all([
           refreshColabQwenStatus(),
-          refreshColabWorkSlot().catch(() => null),
+          refreshColabWorkSlots().catch(() => null),
         ]);
         return withWorkSlot(status);
       }
@@ -213,9 +219,33 @@ export function createAgentsWireController(options: CreateAgentsWireControllerOp
       void startColabWorkSlot({
         machine: input.gpu,
         ...(input.account ? { account: input.account } : {}),
+        ...(input.slotId ? { slotId: input.slotId } : {}),
+        ...(input.add ? { add: true } : {}),
       }).catch(() => undefined);
+      // Açılış arka planda sürer; yeni alanın "açılıyor" satırı hemen görünsün.
+      await new Promise((resolve) => setTimeout(resolve, 50));
       return withWorkSlot(getColabQwenStatus());
     },
+    colabWorkClose: async (input) => {
+      const res = await closeColabWorkspace(input.slotId, {
+        ...(input.moveJobsTo ? { moveJobsTo: input.moveJobsTo } : {}),
+      });
+      return {
+        status: await withFreshAccounts(getColabQwenStatus()),
+        moved: res.moved,
+        failed: res.failed,
+        movedTo: res.movedTo,
+      };
+    },
+    colabWorkSetDefault: async (input) => {
+      setDefaultColabWorkSlot(input.slotId);
+      return withWorkSlot(getColabQwenStatus());
+    },
+    colabWorkDismiss: async (input) => {
+      dismissColabWorkSlot(input.slotId);
+      return withWorkSlot(getColabQwenStatus());
+    },
+    colabWorkspaceJobs: async () => listColabWorkspaceJobs(),
     colabWorkToMain: async () => {
       returnWorkMachineToMain();
       return withFreshAccounts(getColabQwenStatus());
@@ -369,10 +399,19 @@ async function buildRemoteAgentCatalog(
 }
 
 /** Ana makine durumuna ayrı çalışma makinesinin durumunu ekler. */
-function withWorkSlot(
-  status: ColabQwenStatus
-): ColabQwenStatus & { workSlot: ColabWorkSlotStatus } {
-  return { ...status, workSlot: getColabWorkSlotStatus() };
+type ColabStatusWithWork = ColabQwenStatus & {
+  workSlot: ColabWorkSlotStatus;
+  workSlots: ColabWorkSlotStatus[];
+  defaultWorkSlotId: string | null;
+};
+
+function withWorkSlot(status: ColabQwenStatus): ColabStatusWithWork {
+  return {
+    ...status,
+    workSlot: getColabWorkSlotStatus(),
+    workSlots: listColabWorkSlots(),
+    defaultWorkSlotId: getDefaultColabWorkSlotId(),
+  };
 }
 
 /**
@@ -381,7 +420,7 @@ function withWorkSlot(
  */
 async function withFreshAccounts(
   status: ColabQwenStatus
-): Promise<ColabQwenStatus & { workSlot: ColabWorkSlotStatus }> {
+): Promise<ColabStatusWithWork> {
   const refreshed = await refreshColabQwenStatus().catch(() => status);
   return withWorkSlot(refreshed);
 }

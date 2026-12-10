@@ -20,6 +20,12 @@ import {
   startColabAiEngine,
   startColabComputeVm,
   getColabWorkSlotStatus,
+  closeColabWorkspace,
+  getDefaultColabWorkSlotId,
+  listColabWorkSlots,
+  listColabWorkspaceJobs,
+  resolveColabWorkspaceRef,
+  setDefaultColabWorkSlot,
   startColabJob,
   startColabWorkSlot,
   stopColabWorkSlot,
@@ -70,10 +76,29 @@ const COLAB_COMPUTE_INSTRUCTIONS = [
   '- If a Colab tool fails, retry once; if it still fails, tell the user before running anything locally.',
   '- Use `colab_status` for VM phase, GPU/VRAM telemetry, credit balance, active jobs and idle countdowns; `colab_job_status` / `colab_job_stop` for background jobs.',
   '- Use `colab_ai_control(action="stop")` to pause the Qwen 4 AI model (`llama-server`) independently and free GPU VRAM without shutting down the VM; resume with `action="start"` or switch editions with `action="switch"`.',
-  '- Idle auto-shutdown protects Colab credits (default: 30 minutes idle for the compute VM, 60 minutes idle for the AI engine). Adjust or toggle auto-offload via `colab_machine_control(action="configure")`, or start/stop/switch machines via `colab_machine_control`.',
+  '- Several separate work machines ("workspaces") can be open at once (e.g. an L4 and an A100). Commands go to the default workspace automatically; pass `workspace` (its id like "sovra-is-2", its machine name like "A100", or "main" for the AI machine) to run on a specific one. `colab_status` lists them in `workSlots`; `colab_job_status` with `workspace: "all"` shows which job runs where.',
+  '- Open another workspace with `colab_machine_control(action="start_work", gpu=..., add_workspace=true)`; close one with `action="stop_work", workspace=..., move_jobs_to=...` (running jobs restart from the beginning on the target workspace).',
+  '- Idle auto-shutdown protects Colab credits (default: 2 hours idle for compute machines and 2 hours for the AI engine, adjustable up to 12 hours). Adjust or toggle auto-offload via `colab_machine_control(action="configure")`, or start/stop/switch machines via `colab_machine_control`.',
 ].join('\n');
 
-const COLAB_COMPUTE_TOOLS = [
+const WORKSPACE_PROPERTY = {
+  type: 'string',
+  description:
+    'Optional workspace to run on: workspace id (e.g. "sovra-is-2"), machine name (e.g. "A100", "L4") or "main" for the AI machine. Omit to use the default workspace.',
+} as const;
+
+/** Komut çalıştıran araçlara isteğe bağlı "workspace" alanı eklenir. */
+const WORKSPACE_AWARE_TOOLS: ReadonlySet<string> = new Set([
+  'colab_project_run',
+  'colab_exec',
+  'colab_job_start',
+  'colab_job_status',
+  'colab_job_stop',
+  'colab_upload',
+  'colab_download',
+]);
+
+const BASE_COLAB_COMPUTE_TOOLS = [
   {
     name: 'colab_status',
     description:
@@ -337,9 +362,9 @@ const COLAB_COMPUTE_TOOLS = [
       properties: {
         action: {
           type: 'string',
-          enum: ['start', 'stop', 'configure', 'start_work', 'stop_work'],
+          enum: ['start', 'stop', 'configure', 'start_work', 'stop_work', 'set_default_work'],
           description:
-            '"start"/"stop" control the main (AI-capable) Colab machine; "start_work"/"stop_work" open or close a separate work machine that receives all commands while the AI machine stays independent; "configure" changes idle limits and auto-offload.',
+            '"start"/"stop" control the main (AI-capable) Colab machine; "start_work"/"stop_work" open or close a separate work machine (workspace) that receives commands while the AI machine stays independent; several workspaces can be open at once; "set_default_work" picks which workspace receives commands by default; "configure" changes idle limits and auto-offload.',
         },
         with_ai: {
           type: 'boolean',
@@ -362,6 +387,21 @@ const COLAB_COMPUTE_TOOLS = [
           description:
             'Optional Colab account id for start / start_work (e.g. "ana", "ikinci"; see colab_status accounts). If that account has no balance left the other account is used automatically.',
         },
+        add_workspace: {
+          type: 'boolean',
+          description:
+            'For action="start_work": open an additional workspace instead of replacing the default one.',
+        },
+        workspace: {
+          type: 'string',
+          description:
+            'For "start_work" (restart that workspace with the given gpu), "stop_work" (which workspace to close; default: the default workspace) and "set_default_work": workspace id or machine name.',
+        },
+        move_jobs_to: {
+          type: 'string',
+          description:
+            'For action="stop_work": move the running jobs of the closing workspace to this workspace (id, machine name or "main") before closing. They restart from the beginning there.',
+        },
         auto_offload: {
           type: 'boolean',
           description: 'For action="configure": enable or disable automatic compute offloading.',
@@ -369,12 +409,12 @@ const COLAB_COMPUTE_TOOLS = [
         compute_idle_minutes: {
           type: 'number',
           description:
-            'For action="configure": idle shutdown timeout in minutes (5–240) for pure compute VM.',
+            'For action="configure": idle shutdown timeout in minutes (5–720) for compute machines (default 120).',
         },
         ai_idle_minutes: {
           type: 'number',
           description:
-            'For action="configure": idle stop timeout in minutes (5–120) for the Qwen 4 AI engine.',
+            'For action="configure": idle stop timeout in minutes (5–720) for the AI engine (default 120).',
         },
       },
       required: ['action'],
@@ -388,6 +428,18 @@ const COLAB_COMPUTE_TOOLS = [
   },
 ] as const;
 
+const COLAB_COMPUTE_TOOLS = BASE_COLAB_COMPUTE_TOOLS.map((tool) =>
+  WORKSPACE_AWARE_TOOLS.has(tool.name)
+    ? {
+        ...tool,
+        inputSchema: {
+          ...tool.inputSchema,
+          properties: { ...tool.inputSchema.properties, workspace: WORKSPACE_PROPERTY },
+        },
+      }
+    : tool
+);
+
 export type ColabComputeActions = {
   getColabQwenStatus: () => ColabQwenStatus | Promise<ColabQwenStatus>;
   refreshColabQwenStatus: () => Promise<ColabQwenStatus>;
@@ -400,9 +452,23 @@ export type ColabComputeActions = {
   stopColabAiEngine: () => Promise<ColabQwenStatus>;
   startColabAiEngine: (opts?: { variant?: ColabQwenVariant }) => Promise<ColabQwenStatus>;
   startColabComputeVm: (opts?: { gpu?: ColabGpuTier; account?: string }) => Promise<ColabQwenStatus>;
-  startColabWorkSlot: (opts: { machine: ColabGpuTier; account?: string }) => Promise<unknown>;
-  stopColabWorkSlot: () => Promise<unknown>;
+  startColabWorkSlot: (opts: {
+    machine: ColabGpuTier;
+    account?: string;
+    slotId?: string;
+    add?: boolean;
+  }) => Promise<unknown>;
+  stopColabWorkSlot: (slotId?: string) => Promise<unknown>;
   getColabWorkSlotStatus: () => unknown;
+  listColabWorkSlots: () => ReadonlyArray<{ id: string; session: string; active: boolean }>;
+  getDefaultColabWorkSlotId: () => string | null;
+  resolveColabWorkspaceRef: typeof resolveColabWorkspaceRef;
+  setDefaultColabWorkSlot: (id: string) => unknown;
+  closeColabWorkspace: (
+    slotId: string,
+    options?: { moveJobsTo?: string | null }
+  ) => Promise<unknown>;
+  listColabWorkspaceJobs: () => Promise<unknown>;
   updateColabComputeConfig: (
     patch: Partial<ColabComputeConfig>
   ) => ColabQwenStatus | Promise<ColabQwenStatus>;
@@ -414,6 +480,7 @@ export type ColabComputeActions = {
     cwd?: string;
     env?: Record<string, string>;
     timeoutSec?: number;
+    session?: string;
   }) => Promise<unknown>;
   startColabJob: (opts: {
     command?: string;
@@ -422,18 +489,25 @@ export type ColabComputeActions = {
     cwd?: string;
     env?: Record<string, string>;
     label?: string;
+    session?: string;
   }) => Promise<unknown>;
-  getColabJobStatus: (opts?: { jobId?: string; tailLines?: number }) => Promise<unknown>;
-  stopColabJob: (jobId: string) => Promise<unknown>;
+  getColabJobStatus: (opts?: {
+    jobId?: string;
+    tailLines?: number;
+    session?: string;
+  }) => Promise<unknown>;
+  stopColabJob: (jobId: string, opts?: { session?: string }) => Promise<unknown>;
   uploadToColab: (opts: {
     localPath: string;
     remotePath?: string;
     timeoutSec?: number;
+    session?: string;
   }) => Promise<unknown>;
   downloadFromColab: (opts: {
     remotePath: string;
     localPath: string;
     timeoutSec?: number;
+    session?: string;
   }) => Promise<unknown>;
 };
 
@@ -448,6 +522,12 @@ const DEFAULT_COLAB_ACTIONS: ColabComputeActions = {
   startColabWorkSlot,
   stopColabWorkSlot,
   getColabWorkSlotStatus,
+  listColabWorkSlots,
+  getDefaultColabWorkSlotId,
+  resolveColabWorkspaceRef,
+  setDefaultColabWorkSlot,
+  closeColabWorkspace,
+  listColabWorkspaceJobs,
   updateColabComputeConfig,
   execOnColab,
   runProjectOnColab,
@@ -586,7 +666,28 @@ export class ColabComputeAgentTools implements ConversationMcpServerProvider {
     const status = refresh
       ? await this.actions.refreshColabQwenStatus()
       : await this.actions.getColabQwenStatus();
-    return jsonText({ ...status, workSlot: this.actions.getColabWorkSlotStatus() });
+    return jsonText({
+      ...status,
+      workSlot: this.actions.getColabWorkSlotStatus(),
+      workSlots: this.actions.listColabWorkSlots(),
+      defaultWorkSlotId: this.actions.getDefaultColabWorkSlotId(),
+    });
+  }
+
+  /** "workspace" alanını oturum adına çevirir; verilmediyse varsayılan alan kullanılır. */
+  private readWorkspace(args: Record<string, unknown>): { session?: string; error?: string } {
+    const wanted = readOptionalNonEmptyString(args.workspace);
+    if (wanted === undefined) return {};
+    const ref = this.actions.resolveColabWorkspaceRef(wanted);
+    if (ref?.kind === 'work') return { session: ref.slot.session };
+    if (ref?.kind === 'main') return { session: ref.session };
+    const open = this.actions
+      .listColabWorkSlots()
+      .filter((slot) => slot.active)
+      .map((slot) => slot.id);
+    return {
+      error: `No open workspace matches "${wanted}". Open workspaces: ${open.length > 0 ? open.join(', ') : 'none'} (or "main" for the AI machine when it is running).`,
+    };
   }
 
   private async runProject(args: Record<string, unknown>): Promise<AgentToolCallResult> {
@@ -607,9 +708,12 @@ export class ColabComputeAgentTools implements ConversationMcpServerProvider {
       return failure('Parameter "download" must be an array of project-relative paths.');
     }
     const label = readOptionalNonEmptyString(args.label);
+    const workspace = this.readWorkspace(args);
+    if (workspace.error) return failure(workspace.error);
     const result = await this.actions.runProjectOnColab({
       localDir,
       command,
+      ...(workspace.session ? { session: workspace.session } : {}),
       ...(args.background === true ? { background: true } : {}),
       ...(label !== undefined ? { label } : {}),
       ...(Array.isArray(download) ? { download: download as string[] } : {}),
@@ -633,7 +737,10 @@ export class ColabComputeAgentTools implements ConversationMcpServerProvider {
     if (timeoutResult.error) return failure(timeoutResult.error);
 
     const cwd = readOptionalNonEmptyString(args.cwd);
+    const workspace = this.readWorkspace(args);
+    if (workspace.error) return failure(workspace.error);
     const result = await this.actions.execOnColab({
+      ...(workspace.session ? { session: workspace.session } : {}),
       ...(command !== undefined ? { command } : {}),
       ...(script !== undefined ? { script } : {}),
       ...(modeResult.value !== undefined ? { mode: modeResult.value } : {}),
@@ -657,7 +764,10 @@ export class ColabComputeAgentTools implements ConversationMcpServerProvider {
 
     const cwd = readOptionalNonEmptyString(args.cwd);
     const label = readOptionalNonEmptyString(args.label);
+    const workspace = this.readWorkspace(args);
+    if (workspace.error) return failure(workspace.error);
     const result = await this.actions.startColabJob({
+      ...(workspace.session ? { session: workspace.session } : {}),
       ...(command !== undefined ? { command } : {}),
       ...(script !== undefined ? { script } : {}),
       ...(modeResult.value !== undefined ? { mode: modeResult.value } : {}),
@@ -672,7 +782,13 @@ export class ColabComputeAgentTools implements ConversationMcpServerProvider {
     const jobId = readOptionalNonEmptyString(args.job_id);
     const tailResult = readOptionalPositiveInt(args.tail_lines, 'tail_lines');
     if (tailResult.error) return failure(tailResult.error);
+    if (readOptionalNonEmptyString(args.workspace)?.toLowerCase() === 'all') {
+      return jsonText(await this.actions.listColabWorkspaceJobs());
+    }
+    const workspace = this.readWorkspace(args);
+    if (workspace.error) return failure(workspace.error);
     const result = await this.actions.getColabJobStatus({
+      ...(workspace.session ? { session: workspace.session } : {}),
       ...(jobId !== undefined ? { jobId } : {}),
       ...(tailResult.value !== undefined ? { tailLines: tailResult.value } : {}),
     });
@@ -684,7 +800,11 @@ export class ColabComputeAgentTools implements ConversationMcpServerProvider {
     if (!jobId) {
       return failure('Parameter "job_id" must be a non-empty string.');
     }
-    const result = await this.actions.stopColabJob(jobId);
+    const workspace = this.readWorkspace(args);
+    if (workspace.error) return failure(workspace.error);
+    const result = workspace.session
+      ? await this.actions.stopColabJob(jobId, { session: workspace.session })
+      : await this.actions.stopColabJob(jobId);
     return jsonText(result);
   }
 
@@ -697,8 +817,11 @@ export class ColabComputeAgentTools implements ConversationMcpServerProvider {
     const timeoutResult = readOptionalPositiveNumber(args.timeout_seconds, 'timeout_seconds');
     if (timeoutResult.error) return failure(timeoutResult.error);
 
+    const workspace = this.readWorkspace(args);
+    if (workspace.error) return failure(workspace.error);
     const result = await this.actions.uploadToColab({
       localPath,
+      ...(workspace.session ? { session: workspace.session } : {}),
       ...(remotePath !== undefined ? { remotePath } : {}),
       ...(timeoutResult.value !== undefined ? { timeoutSec: timeoutResult.value } : {}),
     });
@@ -717,9 +840,12 @@ export class ColabComputeAgentTools implements ConversationMcpServerProvider {
     const timeoutResult = readOptionalPositiveNumber(args.timeout_seconds, 'timeout_seconds');
     if (timeoutResult.error) return failure(timeoutResult.error);
 
+    const workspace = this.readWorkspace(args);
+    if (workspace.error) return failure(workspace.error);
     const result = await this.actions.downloadFromColab({
       remotePath,
       localPath,
+      ...(workspace.session ? { session: workspace.session } : {}),
       ...(timeoutResult.value !== undefined ? { timeoutSec: timeoutResult.value } : {}),
     });
     return jsonText(result);
@@ -771,10 +897,11 @@ export class ColabComputeAgentTools implements ConversationMcpServerProvider {
       action !== 'stop' &&
       action !== 'configure' &&
       action !== 'start_work' &&
-      action !== 'stop_work'
+      action !== 'stop_work' &&
+      action !== 'set_default_work'
     ) {
       return failure(
-        'Parameter "action" must be one of "start", "stop", "configure", "start_work" or "stop_work".'
+        'Parameter "action" must be one of "start", "stop", "configure", "start_work", "stop_work" or "set_default_work".'
       );
     }
     if (args.account !== undefined && (typeof args.account !== 'string' || !args.account.trim())) {
@@ -782,16 +909,48 @@ export class ColabComputeAgentTools implements ConversationMcpServerProvider {
     }
     const account = typeof args.account === 'string' ? args.account.trim() : undefined;
 
+    const workspaceName = readOptionalNonEmptyString(args.workspace);
+    const workspaceRef = workspaceName
+      ? this.actions.resolveColabWorkspaceRef(workspaceName)
+      : null;
+    if (workspaceName && workspaceRef?.kind !== 'work' && action !== 'start_work') {
+      return failure(`No open workspace matches "${workspaceName}".`);
+    }
+
+    if (action === 'set_default_work') {
+      if (workspaceRef?.kind !== 'work') {
+        return failure('Parameter "workspace" must name an open workspace.');
+      }
+      this.actions.setDefaultColabWorkSlot(workspaceRef.slot.id);
+      return jsonText({
+        defaultWorkSlotId: workspaceRef.slot.id,
+        workSlots: this.actions.listColabWorkSlots(),
+      });
+    }
+
     if (action === 'stop_work') {
-      return jsonText(await this.actions.stopColabWorkSlot());
+      const slotId =
+        workspaceRef?.kind === 'work'
+          ? workspaceRef.slot.id
+          : (this.actions.getDefaultColabWorkSlotId() ?? undefined);
+      if (!slotId) return failure('No work machine (workspace) is open.');
+      const moveJobsTo = readOptionalNonEmptyString(args.move_jobs_to);
+      return jsonText(
+        await this.actions.closeColabWorkspace(slotId, moveJobsTo ? { moveJobsTo } : {})
+      );
     }
 
     if (action === 'start_work') {
       const gpuResult = readOptionalGpu(args.gpu);
       if (gpuResult.error) return failure(gpuResult.error);
+      if (args.add_workspace !== undefined && typeof args.add_workspace !== 'boolean') {
+        return failure('Parameter "add_workspace" must be a boolean.');
+      }
       const status = await this.actions.startColabWorkSlot({
         machine: gpuResult.value ?? 'CPU_HM',
         ...(account ? { account } : {}),
+        ...(workspaceRef?.kind === 'work' ? { slotId: workspaceRef.slot.id } : {}),
+        ...(args.add_workspace === true && workspaceRef?.kind !== 'work' ? { add: true } : {}),
       });
       return jsonText(status);
     }
@@ -843,9 +1002,9 @@ export class ColabComputeAgentTools implements ConversationMcpServerProvider {
         typeof minutes !== 'number' ||
         !Number.isInteger(minutes) ||
         minutes < 5 ||
-        minutes > 240
+        minutes > 720
       ) {
-        return failure('Parameter "compute_idle_minutes" must be an integer between 5 and 240.');
+        return failure('Parameter "compute_idle_minutes" must be an integer between 5 and 720.');
       }
       patch.computeIdleTimeoutMinutes = minutes;
     }
@@ -855,9 +1014,9 @@ export class ColabComputeAgentTools implements ConversationMcpServerProvider {
         typeof minutes !== 'number' ||
         !Number.isInteger(minutes) ||
         minutes < 5 ||
-        minutes > 120
+        minutes > 720
       ) {
-        return failure('Parameter "ai_idle_minutes" must be an integer between 5 and 120.');
+        return failure('Parameter "ai_idle_minutes" must be an integer between 5 and 720.');
       }
       patch.aiIdleTimeoutMinutes = minutes;
     }

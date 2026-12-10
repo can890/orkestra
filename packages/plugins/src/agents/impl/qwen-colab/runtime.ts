@@ -39,6 +39,8 @@ import {
   inspectColabHardwareViaSsh,
   inspectRemoteComputeActivityViaSsh,
   isRetryableColabSshTransportError,
+  LEGACY_DEFAULT_AI_IDLE_MINUTES,
+  LEGACY_DEFAULT_COMPUTE_IDLE_MINUTES,
   MAX_AI_IDLE_MINUTES,
   MAX_COMPUTE_IDLE_MINUTES,
   MIN_AI_IDLE_MINUTES,
@@ -51,7 +53,7 @@ import {
   type ColabHardwareInfo,
   type RemoteComputeActivity,
 } from './ssh';
-import { readColabWorkSlotStatus } from './work-slot-state';
+import { readColabWorkSlots } from './work-slot-state';
 
 export { COLAB_MACHINE_IDS, colabMachineDisplayName, isAiCapableColabMachine } from './machines';
 
@@ -429,11 +431,35 @@ function readComputeConfigFromDisk(
   try {
     const file = resolveColabConfigPath(env);
     if (!existsSync(file)) return { ...DEFAULT_CONFIG };
-    const parsed = JSON.parse(readFileSync(file, 'utf8')) as Partial<ColabComputeConfig>;
-    return normalizeComputeConfig(parsed, DEFAULT_CONFIG);
+    const parsed = JSON.parse(readFileSync(file, 'utf8')) as Partial<ColabComputeConfig> & {
+      idleDefaultsVersion?: number;
+    };
+    return normalizeComputeConfig(migrateIdleDefaults(parsed), DEFAULT_CONFIG);
   } catch {
     return { ...DEFAULT_CONFIG };
   }
+}
+
+/** Kayıtlı ayarların sürümü; 2'den itibaren boşta kapanma varsayılanı 2 saattir. */
+const IDLE_DEFAULTS_VERSION = 2;
+
+/**
+ * Eski sürümlerin varsayılanları (30 dk işlem / 60 dk AI) kullanıcı seçimi değildi; bunlar
+ * yeni varsayılana (2 saat) taşınır. Kullanıcının elle seçtiği başka değerler korunur.
+ */
+export function migrateIdleDefaults(
+  raw: Partial<ColabComputeConfig> & { idleDefaultsVersion?: number }
+): Partial<ColabComputeConfig> {
+  const { idleDefaultsVersion, ...config } = raw;
+  if ((idleDefaultsVersion ?? 1) >= IDLE_DEFAULTS_VERSION) return config;
+  const next = { ...config };
+  if (next.computeIdleTimeoutMinutes === LEGACY_DEFAULT_COMPUTE_IDLE_MINUTES) {
+    delete next.computeIdleTimeoutMinutes;
+  }
+  if (next.aiIdleTimeoutMinutes === LEGACY_DEFAULT_AI_IDLE_MINUTES) {
+    delete next.aiIdleTimeoutMinutes;
+  }
+  return next;
 }
 
 function writeComputeConfigToDisk(
@@ -443,7 +469,11 @@ function writeComputeConfigToDisk(
   try {
     const file = resolveColabConfigPath(env);
     mkdirSync(dirname(file), { recursive: true });
-    writeFileSync(file, `${JSON.stringify(config, null, 2)}\n`, 'utf8');
+    writeFileSync(
+      file,
+      `${JSON.stringify({ ...config, idleDefaultsVersion: IDLE_DEFAULTS_VERSION }, null, 2)}\n`,
+      'utf8'
+    );
   } catch {
     // Diske yazılamazsa bellek içi ayarlarla devam et.
   }
@@ -1548,15 +1578,32 @@ export async function updateColabComputeConfig(
     aiIdleTimeoutMinutes: nextConfig.aiIdleTimeoutMinutes,
   });
 
+  const idle = {
+    computeIdleTimeoutMinutes: nextConfig.computeIdleTimeoutMinutes,
+    aiIdleTimeoutMinutes: nextConfig.aiIdleTimeoutMinutes,
+  };
+  // Açık çalışma alanlarının bekçileri de yeni süreleri hemen kullansın.
+  const workPushes = readColabWorkSlots()
+    .slots.filter((slot) => slot.active && slot.session !== mainSession())
+    .map((slot) =>
+      pushColabVmGuardianConfigViaSsh(
+        resolveColabAccountBinary(slot.account, resolveColabBinary()),
+        slot.session,
+        idle
+      ).catch(() => false)
+    );
+
   if (current.activeSession) {
     const colabBin = mainColabBinary();
-    const pushed = await pushColabVmGuardianConfigViaSsh(colabBin, mainSession(), {
-      computeIdleTimeoutMinutes: nextConfig.computeIdleTimeoutMinutes,
-      aiIdleTimeoutMinutes: nextConfig.aiIdleTimeoutMinutes,
-    }).catch(() => false);
+    const [pushed] = await Promise.all([
+      pushColabVmGuardianConfigViaSsh(colabBin, mainSession(), idle).catch(() => false),
+      ...workPushes,
+    ]);
     if (pushed && !nextStatus.vmGuardActive) {
       return emitStatus({ vmGuardActive: true });
     }
+  } else {
+    await Promise.all(workPushes);
   }
 
   return nextStatus;
@@ -1608,19 +1655,21 @@ export async function refreshColabQwenStatus(
           })));
   // Aynı hesapta ayrı çalışma makinesi açıksa "açık makine var" bilgisi ana makineye ait
   // olmayabilir; ana oturumun gerçekten listede olup olmadığına bak.
-  const workSlot = readColabWorkSlotStatus();
-  if (
-    !healthy &&
-    activeSession &&
-    workSlot.active &&
-    (workSlot.account ?? DEFAULT_COLAB_ACCOUNT_ID) === getMainColabAccount()
-  ) {
+  const workOnMainAccount = readColabWorkSlots().slots.some(
+    (slot) =>
+      slot.active && (slot.account ?? DEFAULT_COLAB_ACCOUNT_ID) === getMainColabAccount()
+  );
+  if (!healthy && activeSession && workOnMainAccount) {
     if (runSessions) {
       const listed = await runSessions(colabBin);
       activeSession =
         listed.code === 0 ? new RegExp(`\\[${mainSession()}\\]`).test(listed.stdout) : false;
     } else {
-      activeSession = (parsed?.activeAssignments ?? 0) > 1;
+      const workCount = readColabWorkSlots().slots.filter(
+        (slot) =>
+          slot.active && (slot.account ?? DEFAULT_COLAB_ACCOUNT_ID) === getMainColabAccount()
+      ).length;
+      activeSession = (parsed?.activeAssignments ?? 0) > workCount;
     }
     if (!activeSession) machine = null;
   }

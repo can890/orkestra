@@ -29,24 +29,33 @@ import {
   deployColabVmGuardianViaSsh,
   execFileAsync,
   inspectColabHardwareViaSsh,
+  pushColabVmGuardianConfigViaSsh,
   type ColabGpuTier,
 } from './ssh';
 import {
   COLAB_WORK_SESSION,
+  MAX_COLAB_WORK_SLOTS,
+  nextColabWorkSlotId,
+  pickDefaultWorkSlot,
+  readColabWorkSlots,
   readColabWorkSlotStatus,
+  setDefaultColabWorkSlotId,
+  writeColabWorkSlots,
   writeColabWorkSlotStatus,
+  type ColabWorkSlotsState,
   type ColabWorkSlotStatus,
 } from './work-slot-state';
 
 /**
- * Ayrı çalışma alanı makinesi: yapay zekâ makinesinden bağımsız, ayrı bir Colab oturumu
- * (aynı ya da farklı hesapta). Açıkken yapay zekâların komutları (colab_project_run,
- * colab_exec, işler) buraya gider; kapalıyken ana makine kullanılır.
+ * Ayrı çalışma alanı makineleri: yapay zekâ makinesinden bağımsız, her biri ayrı bir Colab
+ * oturumu (aynı ya da farklı hesapta). Aynı anda birden fazlası açık olabilir. Komutlar
+ * (colab_project_run, colab_exec, işler) varsayılan alana gider; istenirse belirli bir alan
+ * seçilebilir. Hiç alan açık değilken ana makine kullanılır.
  */
 
-export { COLAB_WORK_SESSION, type ColabWorkSlotStatus };
+export { COLAB_WORK_SESSION, MAX_COLAB_WORK_SLOTS, type ColabWorkSlotStatus };
 
-let inFlightWorkStart: Promise<ColabWorkSlotStatus> | null = null;
+const inFlightWorkStarts = new Map<string, Promise<ColabWorkSlotStatus>>();
 
 /**
  * `colab new` en fazla 4 dakika bekler; makine bilgisi ve koruma kurulumu da eklenince bir
@@ -58,44 +67,116 @@ export const STALE_WORK_START_MS = COLAB_NEW_TIMEOUT_MS + 120_000;
 export function settleStaleWorkStart(
   status: ColabWorkSlotStatus,
   now: number = Date.now(),
-  startInFlight: boolean = inFlightWorkStart !== null
+  startInFlight: boolean = inFlightWorkStarts.has(status.id)
 ): ColabWorkSlotStatus {
   if (status.phase !== 'starting' || startInFlight) return status;
   if (now - status.updatedAt < STALE_WORK_START_MS) return status;
   const machine = status.machine ? colabMachineDisplayName(status.machine) : 'Makine';
   const who = colabAccountLabel(status.account ?? DEFAULT_COLAB_ACCOUNT_ID);
-  return writeColabWorkSlotStatus({
-    active: false,
-    phase: 'error',
-    stageLabel: 'Çalışma makinesi açılamadı',
-    error: `${machine} bulunamadı: ${who} için açılış zamanında tamamlanmadı. Tekrar deneyebilir ya da başka makine seçebilirsin.`,
-    hardware: null,
-    guardActive: false,
-    startedAt: null,
-    startBalance: null,
-  });
+  return writeColabWorkSlotStatus(
+    {
+      active: false,
+      phase: 'error',
+      stageLabel: 'Çalışma makinesi açılamadı',
+      error: `${machine} bulunamadı: ${who} için açılış zamanında tamamlanmadı. Tekrar deneyebilir ya da başka makine seçebilirsin.`,
+      hardware: null,
+      guardActive: false,
+      startedAt: null,
+      startBalance: null,
+    },
+    status.id
+  );
 }
 
-/** Arayüz ve araçlar için çalışma makinesi durumu (asılı kalmış açılışı düzelterek). */
+/** Tüm çalışma alanları (asılı kalmış açılışlar düzeltilmiş) ve varsayılan alan. */
+export function getColabWorkSlotsState(): ColabWorkSlotsState {
+  const state = readColabWorkSlots();
+  return { ...state, slots: state.slots.map((slot) => settleStaleWorkStart(slot)) };
+}
+
+/** Açık, açılan ya da hata veren çalışma alanları (arayüz ve araçlar için). */
+export function listColabWorkSlots(): ColabWorkSlotStatus[] {
+  return getColabWorkSlotsState().slots.filter(
+    (s) => s.active || s.phase === 'starting' || s.phase === 'stopping' || s.phase === 'error'
+  );
+}
+
+/** Varsayılan alanın durumu (tek alanlı eski arayüz ve mobil uygulama için). */
 export function getColabWorkSlotStatus(): ColabWorkSlotStatus {
-  return settleStaleWorkStart(readColabWorkSlotStatus());
+  const state = getColabWorkSlotsState();
+  return pickDefaultWorkSlot(state) ?? readColabWorkSlotStatus();
+}
+
+export function getDefaultColabWorkSlotId(): string | null {
+  const state = readColabWorkSlots();
+  const slot = pickDefaultWorkSlot(state);
+  return slot?.active ? slot.id : null;
+}
+
+export function setDefaultColabWorkSlot(id: string): ColabWorkSlotStatus | null {
+  const state = readColabWorkSlots();
+  const slot = state.slots.find((s) => s.id === id && s.active);
+  if (!slot) return null;
+  setDefaultColabWorkSlotId(id);
+  return slot;
+}
+
+/** Alanın kısa adı: "İkinci hesap · A100". */
+export function colabWorkSlotLabel(slot: ColabWorkSlotStatus): string {
+  const machine = slot.machine ? colabMachineDisplayName(slot.machine) : 'Colab';
+  return listColabAccountIds().length > 1
+    ? `${colabAccountLabel(slot.account ?? DEFAULT_COLAB_ACCOUNT_ID)} · ${machine}`
+    : machine;
 }
 
 function workBinary(account: string | null): string {
   return resolveColabAccountBinary(account, resolveColabBinary());
 }
 
-/** Komutların gideceği makine: çalışma makinesi açıksa o, değilse ana makine. */
+export type ColabWorkspaceRef =
+  | { kind: 'work'; slot: ColabWorkSlotStatus }
+  | { kind: 'main'; session: string }
+  | null;
+
+/**
+ * Araçların verdiği alan adını çözer: alan kimliği (sovra-is-2), makine adı ("A100", "L4"),
+ * ya da yapay zekâ makinesi ("main", "ai"). Bulunamazsa null.
+ */
+export function resolveColabWorkspaceRef(ref: string | null | undefined): ColabWorkspaceRef {
+  const wanted = ref?.trim();
+  if (!wanted) return null;
+  const lower = wanted.toLowerCase();
+  const mainSession = getMainColabSession();
+  if (lower === 'main' || lower === 'ai' || lower === 'ana' || wanted === mainSession) {
+    return getColabQwenStatus().activeSession ? { kind: 'main', session: mainSession } : null;
+  }
+  const active = readColabWorkSlots().slots.filter((s) => s.active);
+  const byId = active.find((s) => s.id === wanted);
+  if (byId) return { kind: 'work', slot: byId };
+  const byMachine = active.filter((s) => (s.machine ?? '').toLowerCase() === lower);
+  if (byMachine.length > 0) {
+    const preferred = getDefaultColabWorkSlotId();
+    return { kind: 'work', slot: byMachine.find((s) => s.id === preferred) ?? byMachine[0]! };
+  }
+  return null;
+}
+
+/**
+ * Komutların gideceği makine: belirli bir alan istendiyse o, değilse varsayılan çalışma alanı,
+ * hiç alan açık değilse ana makine.
+ */
 export function resolveColabComputeTarget(session?: string): { colabBin: string; session: string } {
   const explicit = session?.trim();
   const mainSession = getMainColabSession();
-  const work = readColabWorkSlotStatus();
-  if (explicit && explicit !== work.session && explicit !== mainSession) {
+  const state = readColabWorkSlots();
+  if (explicit) {
+    if (explicit === mainSession) return { colabBin: mainColabBinary(), session: mainSession };
+    const slot = state.slots.find((s) => s.session === explicit || s.id === explicit);
+    if (slot) return { colabBin: workBinary(slot.account), session: slot.session };
     return { colabBin: mainColabBinary(), session: explicit };
   }
-  if (work.active && explicit !== mainSession) {
-    return { colabBin: workBinary(work.account), session: work.session };
-  }
+  const work = pickDefaultWorkSlot(state);
+  if (work?.active) return { colabBin: workBinary(work.account), session: work.session };
   return { colabBin: mainColabBinary(), session: mainSession };
 }
 
@@ -110,42 +191,77 @@ async function stopWorkVm(account: string | null, session: string): Promise<void
  * açık kalır; yapay zekâ için sonra ayrı bir makine açılabilir.
  */
 export function adoptMainMachineAsWorkSlot(): ColabWorkSlotStatus | null {
-  const current = readColabWorkSlotStatus();
-  if (current.active || current.phase === 'starting') return null;
+  if (listColabWorkSlots().some((s) => s.active || s.phase === 'starting')) return null;
   const released = releaseMainMachineForWork();
   if (!released) return null;
   const machineName = released.machine ? colabMachineDisplayName(released.machine) : 'Colab';
-  return writeColabWorkSlotStatus({
-    active: true,
-    phase: 'running',
-    account: released.account,
-    session: released.session,
-    machine: released.machine,
-    stageLabel: `${colabAccountLabel(released.account ?? DEFAULT_COLAB_ACCOUNT_ID)} · ${machineName}`,
-    error: null,
-    hardware: released.hardware,
-    guardActive: released.guardActive,
-    startedAt: Date.now(),
-    startBalance: released.startBalance ?? getColabQwenStatus().balanceUnits,
-  });
+  return writeColabWorkSlotStatus(
+    {
+      active: true,
+      phase: 'running',
+      account: released.account,
+      session: released.session,
+      machine: released.machine,
+      stageLabel: `${colabAccountLabel(released.account ?? DEFAULT_COLAB_ACCOUNT_ID)} · ${machineName}`,
+      error: null,
+      hardware: released.hardware,
+      guardActive: released.guardActive,
+      startedAt: Date.now(),
+      startBalance: released.startBalance ?? getColabQwenStatus().balanceUnits,
+    },
+    released.session
+  );
 }
 
-export function startColabWorkSlot(options: {
+export interface StartColabWorkSlotOptions {
   machine: ColabGpuTier;
   account?: string;
-}): Promise<ColabWorkSlotStatus> {
-  if (inFlightWorkStart) return inFlightWorkStart;
+  /** Bu alanı (yeniden) aç; makine ya da hesap farklıysa önceki makine kapanır. */
+  slotId?: string;
+  /** Açık alanlara dokunmadan yeni bir alan ekle. */
+  add?: boolean;
+}
+
+export function startColabWorkSlot(options: StartColabWorkSlotOptions): Promise<ColabWorkSlotStatus> {
+  const state = readColabWorkSlots();
+  const openCount = state.slots.filter((s) => s.active || s.phase === 'starting').length;
+  const slotId =
+    options.slotId?.trim() ||
+    (options.add ? nextColabWorkSlotId(state) : (pickDefaultWorkSlot(state)?.id ?? COLAB_WORK_SESSION));
+  const existing = inFlightWorkStarts.get(slotId);
+  if (existing) return existing;
+  const isNewSlot = !state.slots.some(
+    (s) => s.id === slotId && (s.active || s.phase === 'starting')
+  );
+  if (isNewSlot && openCount >= MAX_COLAB_WORK_SLOTS) {
+    return Promise.resolve(
+      writeColabWorkSlotStatus(
+        {
+          active: false,
+          phase: 'error',
+          stageLabel: 'Çalışma alanı açılamadı',
+          error: `En fazla ${MAX_COLAB_WORK_SLOTS} çalışma alanı aynı anda açık olabilir; önce birini kapat.`,
+        },
+        slotId
+      )
+    );
+  }
+
   const run = (async (): Promise<ColabWorkSlotStatus> => {
-    const prev = readColabWorkSlotStatus();
+    const prev = readColabWorkSlotStatus(slotId);
     const requested =
       options.account && isKnownColabAccount(options.account)
         ? options.account
         : (prev.account ?? DEFAULT_COLAB_ACCOUNT_ID);
-    writeColabWorkSlotStatus({
-      phase: 'starting',
-      stageLabel: `Çalışma makinesi (${colabMachineDisplayName(options.machine)}) açılıyor...`,
-      error: null,
-    });
+    writeColabWorkSlotStatus(
+      {
+        phase: 'starting',
+        machine: options.machine,
+        stageLabel: `Çalışma makinesi (${colabMachineDisplayName(options.machine)}) açılıyor...`,
+        error: null,
+      },
+      slotId
+    );
 
     try {
       const accounts =
@@ -156,9 +272,9 @@ export function startColabWorkSlot(options: {
           : { id: requested, switchedFrom: null };
       const accountId = pick.id === DEFAULT_COLAB_ACCOUNT_ID ? null : pick.id;
 
-      // Farklı hesap ya da makine seçildiyse açık olanı kapat.
+      // Bu alanda farklı hesap ya da makine seçildiyse açık olanı kapat.
       if (prev.active && (prev.account !== accountId || prev.machine !== options.machine)) {
-        writeColabWorkSlotStatus({ stageLabel: 'Önceki çalışma makinesi kapatılıyor...' });
+        writeColabWorkSlotStatus({ stageLabel: 'Önceki çalışma makinesi kapatılıyor...' }, slotId);
         await stopWorkVm(prev.account, prev.session);
       }
 
@@ -170,14 +286,19 @@ export function startColabWorkSlot(options: {
         prev.machine === options.machine &&
         sessions.code === 0 &&
         new RegExp(`\\[${prev.session}\\]`).test(sessions.stdout);
-      const session = alreadyOpen ? prev.session : COLAB_WORK_SESSION;
+      // Devralınan ana makine kapandıysa yeni açılış alanın kendi adıyla yapılır.
+      const session = alreadyOpen ? prev.session : slotId;
 
       if (!alreadyOpen) {
-        writeColabWorkSlotStatus({
-          account: accountId,
-          machine: options.machine,
-          stageLabel: `${colabAccountLabel(pick.id)} · ${colabMachineDisplayName(options.machine)} açılıyor...`,
-        });
+        writeColabWorkSlotStatus(
+          {
+            account: accountId,
+            machine: options.machine,
+            session,
+            stageLabel: `${colabAccountLabel(pick.id)} · ${colabMachineDisplayName(options.machine)} açılıyor...`,
+          },
+          slotId
+        );
         const created = await execFileAsync(bin, buildColabNewArgs(session, options.machine), {
           timeoutMs: COLAB_NEW_TIMEOUT_MS,
         });
@@ -200,33 +321,39 @@ export function startColabWorkSlot(options: {
         execFileAsync(bin, ['usage'], { timeoutMs: 15_000 }).catch(() => null),
       ]);
       const balance = usage && usage.code === 0 ? parseColabUsage(usage.stdout).balanceUnits : null;
-      return writeColabWorkSlotStatus({
-        active: true,
-        phase: 'running',
-        account: accountId,
-        session,
-        machine: options.machine,
-        stageLabel: `${colabAccountLabel(pick.id)} · ${colabMachineDisplayName(options.machine)}`,
-        error: pick.switchedFrom
-          ? `${colabAccountLabel(pick.switchedFrom)} bakiyesi bitti; ${colabAccountLabel(pick.id)} kullanılıyor.`
-          : null,
-        hardware,
-        guardActive: guardOk,
-        startedAt: alreadyOpen ? prev.startedAt : Date.now(),
-        startBalance: alreadyOpen ? prev.startBalance : balance,
-      });
+      return writeColabWorkSlotStatus(
+        {
+          active: true,
+          phase: 'running',
+          account: accountId,
+          session,
+          machine: options.machine,
+          stageLabel: `${colabAccountLabel(pick.id)} · ${colabMachineDisplayName(options.machine)}`,
+          error: pick.switchedFrom
+            ? `${colabAccountLabel(pick.switchedFrom)} bakiyesi bitti; ${colabAccountLabel(pick.id)} kullanılıyor.`
+            : null,
+          hardware,
+          guardActive: guardOk,
+          startedAt: alreadyOpen ? prev.startedAt : Date.now(),
+          startBalance: alreadyOpen ? prev.startBalance : balance,
+        },
+        slotId
+      );
     } catch (error) {
-      return writeColabWorkSlotStatus({
-        active: false,
-        phase: 'error',
-        stageLabel: 'Çalışma makinesi açılamadı',
-        error: error instanceof Error ? error.message : String(error),
-      });
+      return writeColabWorkSlotStatus(
+        {
+          active: false,
+          phase: 'error',
+          stageLabel: 'Çalışma makinesi açılamadı',
+          error: error instanceof Error ? error.message : String(error),
+        },
+        slotId
+      );
     }
   })().finally(() => {
-    inFlightWorkStart = null;
+    inFlightWorkStarts.delete(slotId);
   });
-  inFlightWorkStart = run;
+  inFlightWorkStarts.set(slotId, run);
   return run;
 }
 
@@ -234,8 +361,8 @@ export function startColabWorkSlot(options: {
  * "Tek makine"ye dönüş: yapay zekâ tarafında makine yokken çalışma alanındaki makine kapanmadan
  * tek makine olur (komutlar ve yapay zekâ ikisi de onu kullanır).
  */
-export function returnWorkMachineToMain(): boolean {
-  const work = readColabWorkSlotStatus();
+export function returnWorkMachineToMain(slotId?: string): boolean {
+  const work = slotId ? readColabWorkSlotStatus(slotId) : getColabWorkSlotStatus();
   if (!work.active) return false;
   const taken = takeOverMachineAsMain({
     account: work.account,
@@ -246,60 +373,95 @@ export function returnWorkMachineToMain(): boolean {
     startBalance: work.startBalance,
   });
   if (!taken) return false;
-  writeColabWorkSlotStatus({
-    active: false,
-    phase: 'stopped',
-    session: COLAB_WORK_SESSION,
-    stageLabel: 'Çalışma makinesi kapalı',
-    error: null,
-    hardware: null,
-    guardActive: false,
-    startedAt: null,
-    startBalance: null,
-  });
+  markSlotStopped(work.id, 'Çalışma makinesi kapalı');
   return true;
 }
 
-export async function stopColabWorkSlot(): Promise<ColabWorkSlotStatus> {
-  const prev = readColabWorkSlotStatus();
-  writeColabWorkSlotStatus({ phase: 'stopping', stageLabel: 'Çalışma makinesi kapatılıyor...' });
-  await stopWorkVm(prev.account, prev.session);
-  return writeColabWorkSlotStatus({
-    active: false,
-    phase: 'stopped',
-    session: COLAB_WORK_SESSION,
-    stageLabel: 'Çalışma makinesi kapalı',
-    error: null,
-    hardware: null,
-    guardActive: false,
-    startedAt: null,
-    startBalance: null,
-  });
+function markSlotStopped(id: string, stageLabel: string): ColabWorkSlotStatus {
+  return writeColabWorkSlotStatus(
+    {
+      active: false,
+      phase: 'stopped',
+      session: id,
+      stageLabel,
+      error: null,
+      hardware: null,
+      guardActive: false,
+      startedAt: null,
+      startBalance: null,
+    },
+    id
+  );
 }
 
-/** Makine Colab tarafında (boşta kalma koruması, süre sınırı) kapandıysa durumu düzeltir. */
+/** Bir çalışma alanını kapatır (verilmezse varsayılan alan). İş taşıma için bkz. workspace-jobs. */
+export async function stopColabWorkSlot(slotId?: string): Promise<ColabWorkSlotStatus> {
+  const prev = slotId ? readColabWorkSlotStatus(slotId) : getColabWorkSlotStatus();
+  writeColabWorkSlotStatus(
+    { phase: 'stopping', stageLabel: 'Çalışma makinesi kapatılıyor...' },
+    prev.id
+  );
+  if (prev.active || prev.phase === 'starting') await stopWorkVm(prev.account, prev.session);
+  return markSlotStopped(prev.id, 'Çalışma makinesi kapalı');
+}
+
+/** Hata veren (açılamamış) bir alanı listeden kaldırır. */
+export function dismissColabWorkSlot(slotId: string): void {
+  const slot = readColabWorkSlotStatus(slotId);
+  if (slot.active || slot.phase === 'starting' || slot.phase === 'stopping') return;
+  markSlotStopped(slotId, 'Çalışma makinesi kapalı');
+}
+
+/** Makineler Colab tarafında (boşta kalma koruması, süre sınırı) kapandıysa durumu düzeltir. */
+export async function refreshColabWorkSlots(): Promise<ColabWorkSlotStatus[]> {
+  const active = listColabWorkSlots().filter((s) => s.active);
+  const byAccount = new Map<string | null, ColabWorkSlotStatus[]>();
+  for (const slot of active) {
+    byAccount.set(slot.account, [...(byAccount.get(slot.account) ?? []), slot]);
+  }
+  await Promise.all(
+    [...byAccount.entries()].map(async ([account, slots]) => {
+      const res = await execFileAsync(workBinary(account), ['sessions'], {
+        timeoutMs: 15_000,
+      }).catch(() => null);
+      if (!res || res.code !== 0) return;
+      for (const slot of slots) {
+        if (!new RegExp(`\\[${slot.session}\\]`).test(res.stdout)) {
+          markSlotStopped(slot.id, 'Çalışma makinesi boşta kaldığı için kapandı');
+        }
+      }
+    })
+  );
+  return listColabWorkSlots();
+}
+
+/** Eski tek alanlı çağrılar için: tüm alanları tazeler, varsayılanı döndürür. */
 export async function refreshColabWorkSlot(): Promise<ColabWorkSlotStatus> {
-  const prev = getColabWorkSlotStatus();
-  if (!prev.active) return prev;
-  const res = await execFileAsync(workBinary(prev.account), ['sessions'], {
-    timeoutMs: 15_000,
-  }).catch(() => null);
-  if (!res || res.code !== 0) return prev;
-  if (new RegExp(`\\[${prev.session}\\]`).test(res.stdout)) return prev;
-  return writeColabWorkSlotStatus({
-    active: false,
-    phase: 'stopped',
-    session: COLAB_WORK_SESSION,
-    stageLabel: 'Çalışma makinesi boşta kaldığı için kapandı',
-    hardware: null,
-    guardActive: false,
-    startedAt: null,
-    startBalance: null,
-  });
+  await refreshColabWorkSlots();
+  return getColabWorkSlotStatus();
 }
 
-/** Ana makinenin hesabı ile çalışma makinesinin hesabı aynı mı (arayüz için). */
-export function isWorkSlotOnMainAccount(): boolean {
-  const work = readColabWorkSlotStatus();
-  return work.active && (work.account ?? DEFAULT_COLAB_ACCOUNT_ID) === getMainColabAccount();
+/** Otomatik kapanma ayarı değişince tüm açık çalışma alanlarına yeni süreleri gönderir. */
+export async function pushIdleConfigToWorkSlots(config: {
+  computeIdleTimeoutMinutes: number;
+  aiIdleTimeoutMinutes: number;
+}): Promise<void> {
+  await Promise.all(
+    listColabWorkSlots()
+      .filter((s) => s.active)
+      .map((s) =>
+        pushColabVmGuardianConfigViaSsh(workBinary(s.account), s.session, config).catch(
+          () => false
+        )
+      )
+  );
 }
+
+/** Ana makinenin hesabı ile varsayılan çalışma makinesinin hesabı aynı mı (arayüz için). */
+export function isWorkSlotOnMainAccount(): boolean {
+  return listColabWorkSlots().some(
+    (s) => s.active && (s.account ?? DEFAULT_COLAB_ACCOUNT_ID) === getMainColabAccount()
+  );
+}
+
+export { writeColabWorkSlots };

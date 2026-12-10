@@ -79,14 +79,34 @@ export {
 export {
   adoptMainMachineAsWorkSlot,
   COLAB_WORK_SESSION,
+  colabWorkSlotLabel,
+  dismissColabWorkSlot,
+  getColabWorkSlotsState,
   getColabWorkSlotStatus,
+  getDefaultColabWorkSlotId,
+  listColabWorkSlots,
+  MAX_COLAB_WORK_SLOTS,
   refreshColabWorkSlot,
+  refreshColabWorkSlots,
   resolveColabComputeTarget,
+  resolveColabWorkspaceRef,
   returnWorkMachineToMain,
+  setDefaultColabWorkSlot,
   startColabWorkSlot,
   stopColabWorkSlot,
   type ColabWorkSlotStatus,
+  type StartColabWorkSlotOptions,
 } from './impl/qwen-colab/work-slot';
+
+export {
+  closeColabWorkspace,
+  listColabWorkspaceJobs,
+  moveColabJobs,
+  type CloseColabWorkspaceResult,
+  type ColabWorkspaceJob,
+  type ColabWorkspaceJobs,
+  type MoveColabJobsResult,
+} from './impl/qwen-colab/workspace-jobs';
 
 export {
   resolveColabProjectDir,

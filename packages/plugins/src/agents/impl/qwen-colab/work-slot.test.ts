@@ -5,14 +5,31 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { getColabQwenStatus, getMainColabSession } from './runtime';
 import { resolveColabSshControlPath } from './ssh';
 import {
+  findColabJobRecord,
+  markColabJobMoved,
+  readColabJobRecords,
+  recordColabJob,
+} from './job-registry';
+import { migrateIdleDefaults } from './runtime';
+import {
   adoptMainMachineAsWorkSlot,
+  dismissColabWorkSlot,
   getColabWorkSlotStatus,
+  getDefaultColabWorkSlotId,
+  listColabWorkSlots,
   resolveColabComputeTarget,
+  resolveColabWorkspaceRef,
   returnWorkMachineToMain,
+  setDefaultColabWorkSlot,
   settleStaleWorkStart,
   STALE_WORK_START_MS,
 } from './work-slot';
-import { writeColabWorkSlotStatus } from './work-slot-state';
+import {
+  nextColabWorkSlotId,
+  readColabWorkSlots,
+  resolveColabWorkSlotPath,
+  writeColabWorkSlotStatus,
+} from './work-slot-state';
 
 const saved = {
   state: process.env.SOVRA_COLAB_STATE_FILE,
@@ -124,5 +141,109 @@ describe('stuck work machine start', () => {
     expect(settled.active).toBe(false);
     expect(settled.error).toContain('G4 bulunamadı');
     expect(getColabWorkSlotStatus().phase).toBe('error');
+  });
+});
+
+function openSlot(id: string, machine: 'L4' | 'A100' | 'G4', account: string | null = null) {
+  return writeColabWorkSlotStatus(
+    { active: true, phase: 'running', session: id, machine, account, stageLabel: machine },
+    id
+  );
+}
+
+describe('several workspaces at once', () => {
+  it('reads the old single-machine file as one workspace', () => {
+    isolate({ phase: 'stopped' });
+    writeFileSync(
+      resolveColabWorkSlotPath(),
+      JSON.stringify({ active: true, phase: 'running', session: 'sovra-is', machine: 'L4' })
+    );
+    const state = readColabWorkSlots();
+    expect(state.slots).toHaveLength(1);
+    expect(state.slots[0]).toMatchObject({ id: 'sovra-is', machine: 'L4', active: true });
+    expect(resolveColabComputeTarget().session).toBe('sovra-is');
+  });
+
+  it('routes commands to the default workspace and to a named one on request', () => {
+    isolate({ phase: 'stopped' });
+    openSlot('sovra-is', 'L4');
+    expect(nextColabWorkSlotId()).toBe('sovra-is-2');
+    openSlot('sovra-is-2', 'A100');
+    expect(listColabWorkSlots().map((s) => s.id)).toEqual(['sovra-is', 'sovra-is-2']);
+
+    // Varsayılan seçilmemişken ilk açık alan.
+    expect(getDefaultColabWorkSlotId()).toBe('sovra-is');
+    expect(resolveColabComputeTarget().session).toBe('sovra-is');
+    // İstenen alan kimliğiyle ya da makine adıyla.
+    expect(resolveColabComputeTarget('sovra-is-2').session).toBe('sovra-is-2');
+    const ref = resolveColabWorkspaceRef('a100');
+    expect(ref?.kind === 'work' && ref.slot.id).toBe('sovra-is-2');
+    expect(resolveColabWorkspaceRef('H100')).toBeNull();
+
+    // Varsayılanı değiştir.
+    expect(setDefaultColabWorkSlot('sovra-is-2')?.id).toBe('sovra-is-2');
+    expect(resolveColabComputeTarget().session).toBe('sovra-is-2');
+    expect(getColabWorkSlotStatus().machine).toBe('A100');
+
+    // Varsayılan alan kapanınca komutlar açık kalan alana gider; kapanan ek alan listeden düşer.
+    writeColabWorkSlotStatus({ active: false, phase: 'stopped' }, 'sovra-is-2');
+    expect(listColabWorkSlots().map((s) => s.id)).toEqual(['sovra-is']);
+    expect(resolveColabComputeTarget().session).toBe('sovra-is');
+
+    // Hepsi kapanınca ana makineye döner.
+    writeColabWorkSlotStatus({ active: false, phase: 'stopped' }, 'sovra-is');
+    expect(resolveColabComputeTarget().session).toBe(getMainColabSession());
+  });
+
+  it('lets a failed start be dismissed', () => {
+    isolate({ phase: 'stopped' });
+    openSlot('sovra-is', 'L4');
+    writeColabWorkSlotStatus(
+      { active: false, phase: 'error', machine: 'A100', error: 'Kota yok' },
+      'sovra-is-2'
+    );
+    expect(listColabWorkSlots().map((s) => s.phase)).toEqual(['running', 'error']);
+    dismissColabWorkSlot('sovra-is-2');
+    expect(listColabWorkSlots().map((s) => s.id)).toEqual(['sovra-is']);
+  });
+});
+
+describe('job registry', () => {
+  it('remembers where each job runs and how to restart it', () => {
+    isolate({ phase: 'stopped' });
+    recordColabJob({
+      jobId: 'job-1',
+      name: 'render',
+      session: 'sovra-is',
+      startedAt: Date.now(),
+      spec: { cwd: '/content/projects/app-1', command: 'python render.py', localDir: '/tmp/app' },
+    });
+    expect(findColabJobRecord('job-1')?.session).toBe('sovra-is');
+    markColabJobMoved('job-1', 'sovra-is-2');
+    expect(findColabJobRecord('job-1')).toMatchObject({
+      session: 'sovra-is-2',
+      movedFrom: 'sovra-is',
+      spec: { command: 'python render.py' },
+    });
+    expect(readColabJobRecords()).toHaveLength(1);
+  });
+});
+
+describe('idle defaults', () => {
+  it('moves untouched old defaults to the new 2-hour default but keeps user choices', () => {
+    expect(migrateIdleDefaults({ computeIdleTimeoutMinutes: 30, aiIdleTimeoutMinutes: 60 })).toEqual(
+      {}
+    );
+    expect(migrateIdleDefaults({ computeIdleTimeoutMinutes: 45, aiIdleTimeoutMinutes: 60 })).toEqual(
+      { computeIdleTimeoutMinutes: 45 }
+    );
+    // Yeni sürümde kaydedilen 30 dk kullanıcının seçimidir.
+    expect(
+      migrateIdleDefaults({
+        computeIdleTimeoutMinutes: 30,
+        aiIdleTimeoutMinutes: 60,
+        idleDefaultsVersion: 2,
+      })
+    ).toEqual({ computeIdleTimeoutMinutes: 30, aiIdleTimeoutMinutes: 60 });
   });
 });

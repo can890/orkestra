@@ -815,8 +815,9 @@ describe('remote background job tracking and host watchdog re-evaluation', () =>
       expect(getColabQwenStatus().activeComputeJobs).toBe(0);
       expect(stopVmMock).not.toHaveBeenCalled();
 
-      // 4) 31 min after job finished with 0 active jobs -> watchdog cleanly triggers stop_vm
-      fakeNow += 31 * MIN;
+      // 4) 121 min (default idle limit is 2 hours) after job finished with 0 active jobs ->
+      //    watchdog cleanly triggers stop_vm
+      fakeNow += 121 * MIN;
       await vi.advanceTimersByTimeAsync(1_000);
       expect(stopVmMock).toHaveBeenCalledTimes(1);
       expect(onAutoStop).toHaveBeenCalledWith(expect.objectContaining({ kind: 'stop_vm' }));
@@ -895,7 +896,7 @@ describe('config persistence, clamping, and legacy state hydration', () => {
     });
 
     expect(updated.autoOffloadEnabled).toBe(false);
-    expect(updated.computeIdleTimeoutMinutes).toBe(240);
+    expect(updated.computeIdleTimeoutMinutes).toBe(720);
     expect(updated.aiIdleTimeoutMinutes).toBe(5);
 
     const configPath = resolveColabConfigPath();
@@ -903,17 +904,22 @@ describe('config persistence, clamping, and legacy state hydration', () => {
     const persisted = JSON.parse(readFileSync(configPath, 'utf8'));
     expect(persisted).toEqual({
       autoOffloadEnabled: false,
-      computeIdleTimeoutMinutes: 240,
+      computeIdleTimeoutMinutes: 720,
+      aiIdleTimeoutMinutes: 5,
+      idleDefaultsVersion: 2,
+    });
+    expect(getColabComputeConfig()).toEqual({
+      autoOffloadEnabled: false,
+      computeIdleTimeoutMinutes: 720,
       aiIdleTimeoutMinutes: 5,
     });
-    expect(getColabComputeConfig()).toEqual(persisted);
 
     const lowClamped = await updateColabComputeConfig({
       computeIdleTimeoutMinutes: 2,
-      aiIdleTimeoutMinutes: 500,
+      aiIdleTimeoutMinutes: 5000,
     });
     expect(lowClamped.computeIdleTimeoutMinutes).toBe(5);
-    expect(lowClamped.aiIdleTimeoutMinutes).toBe(120);
+    expect(lowClamped.aiIdleTimeoutMinutes).toBe(720);
   });
 
   it('tracks compute jobs and activity timestamps cleanly', () => {
@@ -975,8 +981,8 @@ describe('registry exports', () => {
     for (const key of expectedFns) {
       expect(typeof agentsRegistry[key]).toBe('function');
     }
-    expect(agentsRegistry.DEFAULT_COMPUTE_IDLE_MINUTES).toBe(30);
-    expect(agentsRegistry.DEFAULT_AI_IDLE_MINUTES).toBe(60);
+    expect(agentsRegistry.DEFAULT_COMPUTE_IDLE_MINUTES).toBe(120);
+    expect(agentsRegistry.DEFAULT_AI_IDLE_MINUTES).toBe(120);
   });
 });
 
