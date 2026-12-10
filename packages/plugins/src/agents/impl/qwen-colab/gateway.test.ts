@@ -7,6 +7,7 @@ import {
   COLAB_THINKING_BUDGET_MESSAGE,
   createColabAiGatewayServer,
   stripImagesFromRequestBody,
+  toAnthropicContextError,
 } from './gateway';
 
 const IMAGE = { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'AAAA' } };
@@ -48,6 +49,35 @@ describe('stripImagesFromRequestBody', () => {
     const result = stripImagesFromRequestBody(plain);
     expect(result.removed).toBe(0);
     expect(result.body).toBe(plain);
+  });
+});
+
+const LLAMA_CONTEXT_ERROR = JSON.stringify({
+  error: {
+    code: 400,
+    message:
+      'request (131230 tokens) exceeds the available context size (131072 tokens), try increasing it',
+    type: 'exceed_context_size_error',
+    n_prompt_tokens: 131230,
+    n_ctx: 131072,
+  },
+});
+
+describe('toAnthropicContextError', () => {
+  it('turns the llama-server context overflow into the Anthropic prompt-too-long error', () => {
+    const out = JSON.parse(toAnthropicContextError(LLAMA_CONTEXT_ERROR) ?? 'null');
+    expect(out).toEqual({
+      type: 'error',
+      error: {
+        type: 'invalid_request_error',
+        message: 'prompt is too long: 131230 tokens > 131072 maximum',
+      },
+    });
+  });
+
+  it('leaves other errors alone', () => {
+    expect(toAnthropicContextError('{"error":{"message":"bad","type":"invalid_request_error"}}')).toBeNull();
+    expect(toAnthropicContextError('not json')).toBeNull();
   });
 });
 
@@ -252,5 +282,36 @@ describe('createColabAiGatewayServer', () => {
     expect(res.status).toBe(502);
     const json = (await res.json()) as { type: string };
     expect(json.type).toBe('error');
+  });
+
+  it('rewrites context overflow on /v1/messages but passes other 400s through', async () => {
+    const upstreamPort = await listen(
+      http.createServer((req, res) => {
+        const body = req.headers['x-case'] === 'ctx' ? LLAMA_CONTEXT_ERROR : '{"error":{"message":"baska"}}';
+        res.writeHead(400, { 'content-type': 'application/json; charset=utf-8' });
+        res.end(body);
+      })
+    );
+    const gatewayPort = await listen(
+      createColabAiGatewayServer({ upstreamPort, shouldStripImages: () => false })
+    );
+    const call = (path: string, kind: string) =>
+      fetch(`http://127.0.0.1:${gatewayPort}${path}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-case': kind },
+        body: JSON.stringify({ model: 'm', stream: true, messages: [{ role: 'user', content: 'hi' }] }),
+      });
+    const ctx = await call('/v1/messages', 'ctx');
+    expect(ctx.status).toBe(400);
+    expect(((await ctx.json()) as { error: { message: string } }).error.message).toBe(
+      'prompt is too long: 131230 tokens > 131072 maximum'
+    );
+    const other = await call('/v1/messages', 'other');
+    expect(other.status).toBe(400);
+    expect(await other.text()).toBe('{"error":{"message":"baska"}}');
+    // OpenAI yolunda Anthropic biçimine çevrilmez.
+    const openai = await call('/v1/chat/completions', 'ctx');
+    expect(openai.status).toBe(400);
+    expect(await openai.text()).toBe(LLAMA_CONTEXT_ERROR);
   });
 });

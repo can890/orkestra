@@ -809,6 +809,11 @@ function isBusyPhase(phase: ColabQwenPhase): boolean {
   );
 }
 
+/** Makine/model şu an açılıyor mu (kapanma hariç)? Açılırken gelen istekler beklemeli. */
+export function isColabAiStartingPhase(phase: ColabQwenPhase): boolean {
+  return isBusyPhase(phase) && phase !== 'stopping';
+}
+
 function readSharedState(): { ownerPid: number; status: ColabQwenStatus } | null {
   try {
     const file = resolveSharedStatePath();
@@ -1949,6 +1954,9 @@ ls ${firstShard}
   // V4.1'in Engram tabloları her token için okunur; tamamı bellekte değilse okuma saniyede
   // ~60 tokena düşüyor. Gövde ekran kartında olduğu için onun disk önbelleği bırakılır ve
   // Engram baştan sona okunarak belleğe alınır.
+  // Süslü parantez şart: `a || b &` tüm listeyi arkaplana atar ve o alt kabuk SSH oturumunun
+  // çıktısını tuttuğu için başlatma komutu ısıtma bitene kadar (~5 dk) dönmüyordu; tünel de
+  // ancak o zaman açıldığından model hazırken sohbetler 502 alıyordu.
   const preheat = spec.engramFile
     ? `cat > /content/ds41-preheat.sh <<'PREHEAT'
 python3 - <<'PY'
@@ -1963,7 +1971,7 @@ for f in glob.glob("${quantDir}/${spec.shardPrefix}-*.gguf") + glob.glob("${spec
 PY
 dd if=${spec.remoteDir}/${spec.engramFile} of=/dev/null bs=64M 2>&1 | tail -1
 PREHEAT
-pgrep -f ds41-preheat.sh >/dev/null || nohup bash /content/ds41-preheat.sh > /content/ds41-preheat.log 2>&1 < /dev/null &`
+pgrep -f ds41-preheat.sh >/dev/null || { nohup bash /content/ds41-preheat.sh > /content/ds41-preheat.log 2>&1 < /dev/null & }`
     : ':';
   const extraFlags = [
     spec.mmprojFile ? `--mmproj ${spec.remoteDir}/${spec.mmprojFile}` : '',
@@ -2519,6 +2527,25 @@ export function ensureColabQwenReady(
 
   inFlightEnsure = run;
   return run;
+}
+
+/**
+ * Şu an süren bir makine/model açılışı varsa onun bitmesini bekleyen sözü döndürür; yoksa
+ * null. Kendisi yeni makine açmaz (kredi harcamaz), yalnız var olan açılışa katılır.
+ */
+export function joinColabAiStartup(): Promise<ColabQwenStatus> | null {
+  if (inFlightEnsure) return inFlightEnsure;
+  const shared = readSharedState();
+  if (
+    shared &&
+    shared.ownerPid !== process.pid &&
+    isColabAiStartingPhase(shared.status.phase) &&
+    isPidAlive(shared.ownerPid) &&
+    Date.now() - shared.status.updatedAt < 10 * 60_000
+  ) {
+    return ensureColabQwenReady({ variant: shared.status.variant, family: shared.status.family });
+  }
+  return null;
 }
 
 export async function startColabAiEngine(options?: {

@@ -31,10 +31,13 @@ import {
   COLAB_QWEN_BASE_URL,
   COLAB_QWEN_DEFAULT_CONTEXT_WINDOW,
   COLAB_QWEN_PORT,
+  COLAB_DS4_CONTEXT_WINDOW,
   COLAB_DS4_ORIGINAL_MODEL_ID,
   COLAB_DS4_UNCENSORED_MODEL_ID,
   COLAB_DS41_ORIGINAL_MODEL_ID,
   COLAB_DS41_UNCENSORED_MODEL_ID,
+  isColabAiStartingPhase,
+  joinColabAiStartup,
   isDeepSeekFamily,
   COLAB_QWEN_ORIGINAL_MODEL_ID,
   COLAB_QWEN_UNCENSORED_MODEL_ID,
@@ -205,16 +208,24 @@ let aiRecovery: Promise<boolean> | null = null;
 
 /**
  * Görev ortasında yapay zekâ motoru durursa (ör. ajan kendi motorunu kapattıysa ya da tünel
- * düştüyse) ara katman isteği bekletip motoru aynı model/sürümle geri açar. Makine kapalıysa
- * kullanıcıya sormadan yeni makine açıp kredi harcamamak için vazgeçer.
+ * düştüyse) ara katman isteği bekletip motoru aynı model/sürümle geri açar. Motor hâlâ
+ * açılıyorsa (ör. DeepSeek ilk yükleme; tünel henüz yok) isteği 502 ile düşürmek yerine o
+ * açılışın bitmesini bekler. Makine kapalıysa kullanıcıya sormadan yeni makine açıp kredi
+ * harcamamak için vazgeçer.
  */
 export function recoverColabAiEngine(): Promise<boolean> {
   if (aiRecovery) return aiRecovery;
   aiRecovery = (async () => {
     const status = getColabQwenStatus();
-    if (!status.activeSession) return false;
     try {
-      const ready = await ensureColabQwenReady({ variant: status.variant, family: status.family });
+      let ready: Awaited<ReturnType<typeof ensureColabQwenReady>>;
+      if (status.activeSession) {
+        ready = await ensureColabQwenReady({ variant: status.variant, family: status.family });
+      } else {
+        const startup = isColabAiStartingPhase(status.phase) ? joinColabAiStartup() : null;
+        if (!startup) return false;
+        ready = await startup;
+      }
       if (ready.serverHealthy) recordColabAiActivity();
       return ready.serverHealthy;
     } catch {
@@ -246,7 +257,12 @@ export function buildQwenColabEnv(env: Record<string, string> | undefined): Reco
     ANTHROPIC_DEFAULT_HAIKU_MODEL: COLAB_QWEN_UNCENSORED_MODEL_ID,
     ANTHROPIC_MODEL: COLAB_QWEN_ORIGINAL_MODEL_ID,
     CLAUDE_CODE_MAX_OUTPUT_TOKENS: '64000',
-    CLAUDE_AUTOCOMPACT_PCT_OVERRIDE: '58',
+    // Claude Code Colab modellerini tanımaz ve pencereyi çok büyük (1M) sanar; yalnız yüzde
+    // vermek özeti 131k sınırı aşıldıktan sonraya bırakıyordu ("exceeds the available context
+    // size"). Pencere en küçük Colab modelinin gerçek sınırına (DeepSeek: 131072) sabitlenir;
+    // özet ~94k'de (131072 - 20k çıktı payı, %85) başlar ve bir sonraki tura yer kalır.
+    CLAUDE_CODE_AUTO_COMPACT_WINDOW: String(COLAB_DS4_CONTEXT_WINDOW),
+    CLAUDE_AUTOCOMPACT_PCT_OVERRIDE: '85',
     CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
   };
 }

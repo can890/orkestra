@@ -11,7 +11,9 @@ import http from 'node:http';
  * hiç değiştirilmez.
  *
  * Ayrıca: düşünme bölümüne üst sınır koyar (model düşünürken döngüye girip cevaba hiç
- * geçmesin) ve motor görev ortasında durursa onu geri açıp isteği bir kez yeniden gönderir.
+ * geçmesin), motor görev ortasında durursa ya da hâlâ açılıyorsa hazır olmasını bekleyip
+ * isteği bir kez yeniden gönderir ve bağlam taşmasını Claude Code'un otomatik özetlediği
+ * "prompt is too long" hatasına çevirir.
  */
 
 export const COLAB_AI_GATEWAY_PORT = 8097;
@@ -93,17 +95,52 @@ const UNREACHABLE_MESSAGE =
   'Colab yapay zekâ sunucusuna ulaşılamadı (tünel kapalı ya da model yükleniyor).';
 
 function sendGatewayError(res: http.ServerResponse, status: number, message: string): void {
+  sendGatewayJson(res, status, JSON.stringify({ type: 'error', error: { type: 'api_error', message } }));
+}
+
+function sendGatewayJson(res: http.ServerResponse, status: number, payload: string): void {
   if (res.headersSent) {
     res.destroy();
     return;
   }
-  const payload = JSON.stringify({ type: 'error', error: { type: 'api_error', message } });
   res.writeHead(status, {
     'content-type': 'application/json',
     'content-length': Buffer.byteLength(payload),
   });
   res.end(payload);
 }
+
+/**
+ * llama-server bağlam sınırını aşan isteği kendi biçimiyle reddeder ("request (N tokens) exceeds
+ * the available context size (M tokens)"). Claude Code bu metni tanımadığı için sohbet "İstek
+ * işlenirken bir hata oluştu" ile ölüyordu. Anthropic'in "prompt is too long: N tokens > M
+ * maximum" hatasına çevrilince Claude Code sohbeti kendiliğinden özetleyip yeniden dener.
+ */
+export function toAnthropicContextError(raw: string): string | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  const error = isObject(parsed) && isObject(parsed.error) ? parsed.error : null;
+  if (!error) return null;
+  const message = typeof error.message === 'string' ? error.message : '';
+  const match = /\((\d+) tokens\) exceeds the available context size \((\d+) tokens\)/.exec(message);
+  if (error.type !== 'exceed_context_size_error' && !match) return null;
+  const actual = typeof error.n_prompt_tokens === 'number' ? error.n_prompt_tokens : Number(match?.[1]);
+  const limit = typeof error.n_ctx === 'number' ? error.n_ctx : Number(match?.[2]);
+  if (!Number.isFinite(actual) || !Number.isFinite(limit)) return null;
+  return JSON.stringify({
+    type: 'error',
+    error: {
+      type: 'invalid_request_error',
+      message: `prompt is too long: ${actual} tokens > ${limit} maximum`,
+    },
+  });
+}
+
+const MAX_ERROR_BODY_BYTES = 256 * 1024;
 
 async function readBody(req: http.IncomingMessage): Promise<Buffer> {
   const chunks: Buffer[] = [];
@@ -238,7 +275,33 @@ export function createColabAiGatewayServer(options: ColabAiGatewayOptions): http
           },
           (upRes) => {
             responded = true;
-            res.writeHead(upRes.statusCode ?? 502, upRes.headers);
+            const status = upRes.statusCode ?? 502;
+            const isJson = String(upRes.headers['content-type'] ?? '').includes('json');
+            if (status === 400 && isJson && isAnthropicMessagesPath(req.url)) {
+              // Hata gövdesi küçüktür; bağlam taşmasıysa Claude Code'un anlayacağı biçime çevir.
+              const chunks: Buffer[] = [];
+              let size = 0;
+              upRes.on('data', (chunk: Buffer) => {
+                size += chunk.length;
+                if (size <= MAX_ERROR_BODY_BYTES) chunks.push(chunk);
+              });
+              upRes.on('end', () => {
+                const raw = Buffer.concat(chunks);
+                const translated = size <= MAX_ERROR_BODY_BYTES ? toAnthropicContextError(raw.toString('utf8')) : null;
+                if (translated) {
+                  sendGatewayJson(res, 400, translated);
+                  return;
+                }
+                const headers = { ...upRes.headers };
+                delete headers['transfer-encoding'];
+                headers['content-length'] = String(raw.length);
+                res.writeHead(status, headers);
+                res.end(raw);
+              });
+              upRes.on('error', () => res.destroy());
+              return;
+            }
+            res.writeHead(status, upRes.headers);
             upRes.pipe(res);
           }
         );

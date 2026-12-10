@@ -29,7 +29,9 @@ describe('qwen-colab plugin', () => {
     expect(env.CLAUDE_CODE_OAUTH_TOKEN).toBe('');
     expect(env.ANTHROPIC_API_KEY).toBe('');
     expect(env.CLAUDE_CODE_MAX_OUTPUT_TOKENS).toBe('64000');
-    expect(env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE).toBe('58');
+    // Claude Code Colab modellerini 1M pencereli sanmasın: özet gerçek 131k sınırından önce.
+    expect(env.CLAUDE_CODE_AUTO_COMPACT_WINDOW).toBe('131072');
+    expect(env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE).toBe('85');
   });
 
   it('localizes model options to both Original and Heretic v2 Uncensored Qwen 4', () => {
