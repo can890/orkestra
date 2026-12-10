@@ -175,10 +175,12 @@ export function colabRequestExtraFields(
  */
 export const COLAB_DS_MAX_THINKING_TOKENS = 2048;
 
+// Tüm DeepSeek aileleri (V4, V4.1 …) 'deepseek' ile başlar.
+const isDeepSeek = (family: string | null | undefined) => String(family ?? '').startsWith('deepseek');
+
 export function colabMaxThinkingTokens(requestedModel: string | undefined): number | null {
-  const family = getColabQwenStatus().family;
-  if (family === 'deepseek') return COLAB_DS_MAX_THINKING_TOKENS;
-  return requestedModel && familyFromModelId(requestedModel) === 'deepseek'
+  if (isDeepSeek(getColabQwenStatus().family)) return COLAB_DS_MAX_THINKING_TOKENS;
+  return requestedModel && isDeepSeek(familyFromModelId(requestedModel))
     ? COLAB_DS_MAX_THINKING_TOKENS
     : null;
 }
