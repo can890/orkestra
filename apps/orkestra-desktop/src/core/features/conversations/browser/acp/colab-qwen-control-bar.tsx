@@ -533,9 +533,12 @@ export function ColabQwenControlBar({ providerId }: { providerId: string | null 
         ? `Colab${gpuShort ? ` ${gpuShort}` : ''} · AI Aktif`
         : vmActive
           ? `Colab${gpuShort ? ` ${gpuShort}` : ''} · Aktif`
-          : hasError
-            ? 'Colab Hatası'
-            : 'Colab Kapalı';
+          : workActive
+            ? // Yapay zekâ makinesi kapalı ama çalışma alanları açık: Colab kapalı değildir.
+              `Colab Açık · ${workTriggerPart} ${activeWorkSlots.length > 1 ? 'çalışma alanları' : 'çalışma alanı'}`
+            : hasError
+              ? 'Colab Hatası'
+              : 'Colab Kapalı';
 
   const tooltipSummary = [
     headerTitle,
@@ -905,7 +908,7 @@ export function ColabQwenControlBar({ providerId }: { providerId: string | null 
                 className="size-3.5 shrink-0 animate-spin text-sky-600 emdark:text-sky-400"
                 aria-hidden="true"
               />
-            ) : vmActive ? (
+            ) : vmActive || workActive ? (
               <span className="size-2 shrink-0 rounded-full bg-foreground/70" aria-hidden="true" />
             ) : hasError ? (
               <span
