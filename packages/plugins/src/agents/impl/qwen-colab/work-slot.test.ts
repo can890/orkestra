@@ -9,7 +9,10 @@ import {
   getColabWorkSlotStatus,
   resolveColabComputeTarget,
   returnWorkMachineToMain,
+  settleStaleWorkStart,
+  STALE_WORK_START_MS,
 } from './work-slot';
+import { writeColabWorkSlotStatus } from './work-slot-state';
 
 const saved = {
   state: process.env.SOVRA_COLAB_STATE_FILE,
@@ -98,5 +101,28 @@ describe('work machine adoption', () => {
         '/Users/t/.local/share/sovra-colab-qwen4/accounts/ikinci/colab'
       )
     ).toBe('/Users/t/.local/share/sovra-colab-qwen4/mux-qwen4-ikinci.sock');
+  });
+});
+
+describe('stuck work machine start', () => {
+  it('turns a start that never finished into a clear "not found" error', () => {
+    isolate({ phase: 'stopped' });
+    const stuck = writeColabWorkSlotStatus({
+      phase: 'starting',
+      account: 'ikinci',
+      machine: 'G4',
+      stageLabel: 'İkinci hesap · G4 açılıyor...',
+    });
+    // Süre dolmadan dokunmaz.
+    expect(settleStaleWorkStart(stuck, stuck.updatedAt + 60_000, false).phase).toBe('starting');
+    // Bu süreçte sürerken de dokunmaz.
+    expect(
+      settleStaleWorkStart(stuck, stuck.updatedAt + STALE_WORK_START_MS + 1, true).phase
+    ).toBe('starting');
+    const settled = settleStaleWorkStart(stuck, stuck.updatedAt + STALE_WORK_START_MS + 1, false);
+    expect(settled.phase).toBe('error');
+    expect(settled.active).toBe(false);
+    expect(settled.error).toContain('G4 bulunamadı');
+    expect(getColabWorkSlotStatus().phase).toBe('error');
   });
 });

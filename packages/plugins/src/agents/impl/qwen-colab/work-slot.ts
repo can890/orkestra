@@ -44,13 +44,42 @@ import {
  * colab_exec, işler) buraya gider; kapalıyken ana makine kullanılır.
  */
 
-export {
-  COLAB_WORK_SESSION,
-  readColabWorkSlotStatus as getColabWorkSlotStatus,
-  type ColabWorkSlotStatus,
-};
+export { COLAB_WORK_SESSION, type ColabWorkSlotStatus };
 
 let inFlightWorkStart: Promise<ColabWorkSlotStatus> | null = null;
+
+/**
+ * `colab new` en fazla 4 dakika bekler; makine bilgisi ve koruma kurulumu da eklenince bir
+ * açılış 6 dakikayı geçmez. Bu süreyi aşan ve bu süreçte sürmeyen bir "açılıyor" durumu
+ * (ör. uygulama açılış sırasında yeniden başladıysa) sonsuza dek asılı kalmasın.
+ */
+export const STALE_WORK_START_MS = COLAB_NEW_TIMEOUT_MS + 120_000;
+
+export function settleStaleWorkStart(
+  status: ColabWorkSlotStatus,
+  now: number = Date.now(),
+  startInFlight: boolean = inFlightWorkStart !== null
+): ColabWorkSlotStatus {
+  if (status.phase !== 'starting' || startInFlight) return status;
+  if (now - status.updatedAt < STALE_WORK_START_MS) return status;
+  const machine = status.machine ? colabMachineDisplayName(status.machine) : 'Makine';
+  const who = colabAccountLabel(status.account ?? DEFAULT_COLAB_ACCOUNT_ID);
+  return writeColabWorkSlotStatus({
+    active: false,
+    phase: 'error',
+    stageLabel: 'Çalışma makinesi açılamadı',
+    error: `${machine} bulunamadı: ${who} için açılış zamanında tamamlanmadı. Tekrar deneyebilir ya da başka makine seçebilirsin.`,
+    hardware: null,
+    guardActive: false,
+    startedAt: null,
+    startBalance: null,
+  });
+}
+
+/** Arayüz ve araçlar için çalışma makinesi durumu (asılı kalmış açılışı düzelterek). */
+export function getColabWorkSlotStatus(): ColabWorkSlotStatus {
+  return settleStaleWorkStart(readColabWorkSlotStatus());
+}
 
 function workBinary(account: string | null): string {
   return resolveColabAccountBinary(account, resolveColabBinary());
@@ -250,7 +279,7 @@ export async function stopColabWorkSlot(): Promise<ColabWorkSlotStatus> {
 
 /** Makine Colab tarafında (boşta kalma koruması, süre sınırı) kapandıysa durumu düzeltir. */
 export async function refreshColabWorkSlot(): Promise<ColabWorkSlotStatus> {
-  const prev = readColabWorkSlotStatus();
+  const prev = getColabWorkSlotStatus();
   if (!prev.active) return prev;
   const res = await execFileAsync(workBinary(prev.account), ['sessions'], {
     timeoutMs: 15_000,
