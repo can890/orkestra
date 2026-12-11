@@ -1,11 +1,11 @@
-import { colabMachineDisplayName } from './machines';
 import { getColabJobStatus, startColabJob, type ColabJobDetail } from './compute';
 import { findColabJobRecord, markColabJobMoved } from './job-registry';
+import { colabMachineDisplayName } from './machines';
 import { syncProjectToColab } from './project-sync';
 import { getColabQwenStatus, getMainColabSession } from './runtime';
 import {
   colabWorkSlotLabel,
-  getDefaultColabWorkSlotId,
+  getPrimaryColabWorkspaceId,
   listColabWorkSlots,
   resolveColabWorkspaceRef,
   stopColabWorkSlot,
@@ -85,7 +85,7 @@ async function jobsOf(session: string): Promise<{ jobs: ColabJobDetail[]; error:
 /** Açık her alandaki son işler (çalışanlar ve son 6 saatte bitenler). */
 export async function listColabWorkspaceJobs(): Promise<ColabWorkspaceJobs[]> {
   const now = Date.now();
-  const defaultId = getDefaultColabWorkSlotId();
+  const primaryId = getPrimaryColabWorkspaceId();
   const slots = listColabWorkSlots().filter((s) => s.active);
   const main = getColabQwenStatus();
   const targets: Array<{ id: string; session: string; label: string; isMain: boolean }> = slots.map(
@@ -105,7 +105,7 @@ export async function listColabWorkspaceJobs(): Promise<ColabWorkspaceJobs[]> {
       return {
         workspaceId: t.id,
         label: t.label,
-        isDefault: t.isMain ? slots.length === 0 : t.id === defaultId,
+        isDefault: t.id === primaryId,
         isMain: t.isMain,
         jobs: filterRecent(jobs, now).map(toWorkspaceJob),
         error,
@@ -195,7 +195,11 @@ export async function closeColabWorkspace(
   if (slot?.active && options.moveJobsTo) {
     const target = resolveColabWorkspaceRef(options.moveJobsTo);
     const toSession =
-      target?.kind === 'work' ? target.slot.session : target?.kind === 'main' ? target.session : null;
+      target?.kind === 'work'
+        ? target.slot.session
+        : target?.kind === 'main'
+          ? target.session
+          : null;
     if (!toSession || toSession === slot.session) {
       throw new Error('İşlerin taşınacağı açık bir çalışma alanı bulunamadı.');
     }

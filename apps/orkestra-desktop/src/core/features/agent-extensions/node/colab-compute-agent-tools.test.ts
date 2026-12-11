@@ -23,6 +23,7 @@ vi.mock('@orkestra/plugins/agents', () => ({
   downloadFromColab: vi.fn(),
   closeColabWorkspace: vi.fn(),
   getDefaultColabWorkSlotId: vi.fn(),
+  getPrimaryColabWorkspaceId: vi.fn(),
   listColabWorkSlots: vi.fn(),
   listColabWorkspaceJobs: vi.fn(),
   resolveColabWorkspaceRef: vi.fn(),
@@ -229,18 +230,18 @@ function createHarness(
     resolveColabWorkspaceRef: vi.fn((ref: string | null | undefined) => {
       const wanted = ref?.trim().toLowerCase();
       if (wanted === 'main') return { kind: 'main' as const, session: 'qwen4' };
-      const slot = WORK_SLOTS.find(
-        (s) => s.id === ref || s.machine.toLowerCase() === wanted
-      );
+      const slot = WORK_SLOTS.find((s) => s.id === ref || s.machine.toLowerCase() === wanted);
       return slot ? { kind: 'work' as const, slot: slot as never } : null;
     }) as unknown as ColabComputeActions['resolveColabWorkspaceRef'],
     setDefaultColabWorkSlot: vi.fn(() => null),
-    closeColabWorkspace: vi.fn(async (slotId: string, options?: { moveJobsTo?: string | null }) => ({
-      slotId,
-      movedTo: options?.moveJobsTo ?? null,
-      moved: [],
-      failed: [],
-    })),
+    closeColabWorkspace: vi.fn(
+      async (slotId: string, options?: { moveJobsTo?: string | null }) => ({
+        slotId,
+        movedTo: options?.moveJobsTo ?? null,
+        moved: [],
+        failed: [],
+      })
+    ),
     listColabWorkspaceJobs: vi.fn(async () => [
       { workspaceId: 'sovra-is', label: 'L4', jobs: [{ jobId: 'job-1', name: 'render' }] },
     ]),
@@ -717,6 +718,15 @@ describe('ColabComputeAgentTools', () => {
       workspace: 'A100',
     });
     expect(actions.setDefaultColabWorkSlot).toHaveBeenLastCalledWith('sovra-is-2');
+
+    // Yapay zekâ makinesi ortak kullanılıp birincil yapılabilir.
+    const shared = await callTool('conv-1', 'colab_machine_control', {
+      action: 'set_default_work',
+      workspace: 'main',
+    });
+    expect(shared.isError).toBeUndefined();
+    expect(actions.setDefaultColabWorkSlot).toHaveBeenLastCalledWith('main');
+    expect(JSON.parse(shared.content[0]!.text).defaultWorkSlotId).toBe('main');
 
     const status = await callTool('conv-1', 'colab_status');
     expect(JSON.parse(status.content[0]!.text).workSlots).toHaveLength(2);

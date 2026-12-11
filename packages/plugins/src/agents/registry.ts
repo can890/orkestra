@@ -82,12 +82,15 @@ export {
 
 export {
   adoptMainMachineAsWorkSlot,
+  COLAB_MAIN_WORKSPACE_ID,
   COLAB_WORK_SESSION,
   colabWorkSlotLabel,
   dismissColabWorkSlot,
   getColabWorkSlotsState,
   getColabWorkSlotStatus,
   getDefaultColabWorkSlotId,
+  getPrimaryColabWorkspaceId,
+  isMainSharedAsWork,
   listColabWorkSlots,
   MAX_COLAB_WORK_SLOTS,
   refreshColabWorkSlot,
@@ -96,8 +99,10 @@ export {
   resolveColabWorkspaceRef,
   returnWorkMachineToMain,
   setDefaultColabWorkSlot,
+  setMainSharedAsWork,
   startColabWorkSlot,
   stopColabWorkSlot,
+  type AdoptMainMachineOptions,
   type ColabWorkSlotStatus,
   type StartColabWorkSlotOptions,
 } from './impl/qwen-colab/work-slot';

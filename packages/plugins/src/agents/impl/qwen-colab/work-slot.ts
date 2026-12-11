@@ -18,10 +18,12 @@ import {
   getColabQwenStatus,
   getMainColabAccount,
   getMainColabSession,
+  isMainAiInUse,
   mainColabBinary,
   parseColabUsage,
   releaseMainMachineForWork,
   resolveColabBinary,
+  stopMainAiForWork,
   takeOverMachineAsMain,
 } from './runtime';
 import {
@@ -34,6 +36,7 @@ import {
 } from './ssh';
 import { startColabToolbox } from './toolbox';
 import {
+  COLAB_MAIN_WORKSPACE_ID,
   COLAB_WORK_SESSION,
   MAX_COLAB_WORK_SLOTS,
   nextColabWorkSlotId,
@@ -54,7 +57,12 @@ import {
  * seçilebilir. Hiç alan açık değilken ana makine kullanılır.
  */
 
-export { COLAB_WORK_SESSION, MAX_COLAB_WORK_SLOTS, type ColabWorkSlotStatus };
+export {
+  COLAB_MAIN_WORKSPACE_ID,
+  COLAB_WORK_SESSION,
+  MAX_COLAB_WORK_SLOTS,
+  type ColabWorkSlotStatus,
+};
 
 const inFlightWorkStarts = new Map<string, Promise<ColabWorkSlotStatus>>();
 /** Sırada bekleyen açılışları durdurmak için (kapat tuşu). */
@@ -116,12 +124,64 @@ export function getDefaultColabWorkSlotId(): string | null {
   return slot?.active ? slot.id : null;
 }
 
-export function setDefaultColabWorkSlot(id: string): ColabWorkSlotStatus | null {
+/** Yapay zekâ makinesi açık ve aynı zamanda çalışma alanı olarak da kullanılıyor mu (ortak). */
+export function isMainSharedAsWork(state: ColabWorkSlotsState = readColabWorkSlots()): boolean {
+  return state.mainShared === true && getColabQwenStatus().activeSession;
+}
+
+/** Ortak kullanılan yapay zekâ makinesi birincil seçilmiş mi (komutlar ona gider). */
+function isMainPrimary(state: ColabWorkSlotsState): boolean {
+  return state.defaultId === COLAB_MAIN_WORKSPACE_ID && isMainSharedAsWork(state);
+}
+
+/**
+ * Komutların kendiliğinden gittiği yerin kimliği (birincil alan): bir çalışma alanı, ortak
+ * kullanılan yapay zekâ makinesi (`main`), ya da hiç çalışma alanı yokken açık ana makine.
+ */
+export function getPrimaryColabWorkspaceId(): string | null {
+  const state = readColabWorkSlots();
+  const mainActive = getColabQwenStatus().activeSession;
+  if (isMainPrimary(state)) return COLAB_MAIN_WORKSPACE_ID;
+  const slot = pickDefaultWorkSlot(state);
+  if (slot?.active) return slot.id;
+  return mainActive ? COLAB_MAIN_WORKSPACE_ID : null;
+}
+
+/**
+ * Birincil alanı seçer. `main` verilirse yapay zekâ makinesi ortak kullanıma alınır ve birincil
+ * olur. Alan açık değilse false.
+ */
+export function setDefaultColabWorkSlot(id: string): boolean {
+  if (id === COLAB_MAIN_WORKSPACE_ID) {
+    if (!setMainSharedAsWork(true)) return false;
+    setDefaultColabWorkSlotId(COLAB_MAIN_WORKSPACE_ID);
+    return true;
+  }
   const state = readColabWorkSlots();
   const slot = state.slots.find((s) => s.id === id && s.active);
-  if (!slot) return null;
+  if (!slot) return false;
   setDefaultColabWorkSlotId(id);
-  return slot;
+  return true;
+}
+
+/**
+ * Yapay zekâ makinesini aynı zamanda çalışma alanı olarak kullan (ortak) ya da ortaklığı kaldır.
+ * Ortak kullanım açılınca makineye araç kutusu kurulur; yapay zekâ çalışmaya devam eder.
+ */
+export function setMainSharedAsWork(shared: boolean): boolean {
+  const state = readColabWorkSlots();
+  if (!shared) {
+    writeColabWorkSlots({
+      ...state,
+      mainShared: false,
+      defaultId: state.defaultId === COLAB_MAIN_WORKSPACE_ID ? null : state.defaultId,
+    });
+    return true;
+  }
+  if (!getColabQwenStatus().activeSession) return false;
+  if (state.mainShared !== true) writeColabWorkSlots({ ...state, mainShared: true });
+  startColabToolbox(mainColabBinary(), getMainColabSession());
+  return true;
 }
 
 /** Alanın kısa adı: "İkinci hesap · A100". */
@@ -178,6 +238,7 @@ export function resolveColabComputeTarget(session?: string): { colabBin: string;
     if (slot) return { colabBin: workBinary(slot.account), session: slot.session };
     return { colabBin: mainColabBinary(), session: explicit };
   }
+  if (isMainPrimary(state)) return { colabBin: mainColabBinary(), session: mainSession };
   const work = pickDefaultWorkSlot(state);
   if (work?.active) return { colabBin: workBinary(work.account), session: work.session };
   return { colabBin: mainColabBinary(), session: mainSession };
@@ -189,18 +250,52 @@ async function stopWorkVm(account: string | null, session: string): Promise<void
   await execFileAsync(bin, ['stop', '-s', session], { timeoutMs: 45_000 }).catch(() => undefined);
 }
 
+export interface AdoptMainMachineOptions {
+  /**
+   * Makinede yapay zekâ (sohbet modeli ya da Medya Stüdyosu) çalışıyorsa önce durdur; VRAM
+   * boşalır. Verilmezse ve yapay zekâ çalışıyorsa çevrilmez (kullanıcıya sorulmalı).
+   */
+  stopAi?: boolean;
+}
+
 /**
- * Açık ana makineyi (yapay zekâ çalışmıyorsa) kapatmadan çalışma alanı yapar. Makine aynen
- * açık kalır; yapay zekâ için sonra ayrı bir makine açılabilir.
+ * Açık yapay zekâ makinesini kapatmadan çalışma alanına çevirir. Makine aynen açık kalır;
+ * yapay zekâ için sonra ayrı bir makine açılabilir. Başka çalışma alanları açıkken de olur.
+ * Çevrilemezse açıklamalı bir hata fırlatır.
  */
-export function adoptMainMachineAsWorkSlot(): ColabWorkSlotStatus | null {
-  if (listColabWorkSlots().some((s) => s.active || s.phase === 'starting')) return null;
-  const released = releaseMainMachineForWork();
-  if (!released) return null;
+export async function adoptMainMachineAsWorkSlot(
+  options: AdoptMainMachineOptions = {}
+): Promise<ColabWorkSlotStatus> {
+  const before = readColabWorkSlots();
+  const open = before.slots.filter((s) => s.active || s.phase === 'starting');
+  if (open.length >= MAX_COLAB_WORK_SLOTS) {
+    throw new Error(
+      `En fazla ${MAX_COLAB_WORK_SLOTS} çalışma alanı aynı anda açık olabilir; önce birini kapat.`
+    );
+  }
+  if (!getColabQwenStatus().activeSession) {
+    throw new Error('Yapay zekâ makinesi kapalı; çalışma alanına çevrilecek makine yok.');
+  }
+  if (isMainAiInUse()) {
+    if (!options.stopAi) {
+      throw new Error(
+        'Bu makinede yapay zekâ çalışıyor. Çalışma alanına çevirmek için önce yapay zekâ kapatılmalı.'
+      );
+    }
+    await stopMainAiForWork();
+  }
+  const released = releaseMainMachineForWork({ avoidSessions: open.map((s) => s.session) });
+  if (!released) {
+    throw new Error(
+      getColabQwenStatus().activeSession
+        ? 'Yapay zekâ makinesi şu an hazırlanıyor ya da yapay zekâ kapanmadı; biraz sonra yeniden dene.'
+        : 'Yapay zekâ makinesi kapandı; çalışma alanına çevrilemedi.'
+    );
+  }
   const machineName = released.machine ? colabMachineDisplayName(released.machine) : 'Colab';
   // Yapay zekâ makinesine araç kurulmaz; çalışma alanına çevrildiği an kurulum başlar.
   startColabToolbox(workBinary(released.account), released.session);
-  return writeColabWorkSlotStatus(
+  const slot = writeColabWorkSlotStatus(
     {
       active: true,
       phase: 'running',
@@ -216,6 +311,14 @@ export function adoptMainMachineAsWorkSlot(): ColabWorkSlotStatus | null {
     },
     released.session
   );
+  // Ortak kullanım bu makine için bitti; birincil oysa çalışma alanı olarak da birincil kalır.
+  const after = readColabWorkSlots();
+  writeColabWorkSlots({
+    ...after,
+    mainShared: false,
+    defaultId: before.defaultId === COLAB_MAIN_WORKSPACE_ID ? slot.id : after.defaultId,
+  });
+  return slot;
 }
 
 export interface StartColabWorkSlotOptions {
@@ -227,12 +330,16 @@ export interface StartColabWorkSlotOptions {
   add?: boolean;
 }
 
-export function startColabWorkSlot(options: StartColabWorkSlotOptions): Promise<ColabWorkSlotStatus> {
+export function startColabWorkSlot(
+  options: StartColabWorkSlotOptions
+): Promise<ColabWorkSlotStatus> {
   const state = readColabWorkSlots();
   const openCount = state.slots.filter((s) => s.active || s.phase === 'starting').length;
   const slotId =
     options.slotId?.trim() ||
-    (options.add ? nextColabWorkSlotId(state) : (pickDefaultWorkSlot(state)?.id ?? COLAB_WORK_SESSION));
+    (options.add
+      ? nextColabWorkSlotId(state)
+      : (pickDefaultWorkSlot(state)?.id ?? COLAB_WORK_SESSION));
   const existing = inFlightWorkStarts.get(slotId);
   if (existing) return existing;
   const isNewSlot = !state.slots.some(
@@ -483,9 +590,7 @@ export async function pushIdleConfigToWorkSlots(config: {
     listColabWorkSlots()
       .filter((s) => s.active)
       .map((s) =>
-        pushColabVmGuardianConfigViaSsh(workBinary(s.account), s.session, config).catch(
-          () => false
-        )
+        pushColabVmGuardianConfigViaSsh(workBinary(s.account), s.session, config).catch(() => false)
       )
   );
 }

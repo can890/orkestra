@@ -53,7 +53,7 @@ import {
   type ColabHardwareInfo,
   type RemoteComputeActivity,
 } from './ssh';
-import { readColabWorkSlots } from './work-slot-state';
+import { clearMainSharedWork, readColabWorkSlots } from './work-slot-state';
 
 export { COLAB_MACHINE_IDS, colabMachineDisplayName, isAiCapableColabMachine } from './machines';
 
@@ -963,6 +963,10 @@ function emitStatus(patch: Partial<ColabQwenStatus>): ColabQwenStatus {
   if (!merged.activeSession && merged.mainRole === 'media') {
     merged.mainRole = 'ai';
   }
+  // Makine kapanınca (ya da çalışma alanına devredilince) ortak kullanım da biter.
+  if (currentStatus.activeSession && !merged.activeSession) {
+    clearMainSharedWork();
+  }
   if (patch.computeIdleRemainingSec === undefined && patch.aiIdleRemainingSec === undefined) {
     const remaining = computeRemainingFields(merged, now);
     merged.computeIdleRemainingSec = remaining.computeIdleRemainingSec;
@@ -1113,12 +1117,64 @@ export function getMainColabSession(): string {
   return mainSession();
 }
 
+/** Ana makine için kullanılmayan oturum adı: qwen4, sovra-ai, sovra-ai-2, ... */
+export function nextFreeMainSession(used: readonly string[]): string {
+  const taken = new Set(used);
+  const candidates = [COLAB_QWEN_SESSION, COLAB_ALT_MAIN_SESSION];
+  for (let n = 2; n < 50; n += 1) candidates.push(`${COLAB_ALT_MAIN_SESSION}-${n}`);
+  return candidates.find((name) => !taken.has(name)) ?? `${COLAB_ALT_MAIN_SESSION}-${Date.now()}`;
+}
+
+/**
+ * Ana makinede yapay zekâ (sohbet modeli ya da Medya Stüdyosu) çalışıyor ve VRAM kullanıyor mu.
+ * Makine çalışma alanına çevrilmeden önce kullanıcıya sorulur.
+ */
+export function isMainAiInUse(status: ColabQwenStatus = getColabQwenStatus()): boolean {
+  if (!status.activeSession) return false;
+  return (
+    status.aiStatus === 'running' ||
+    status.aiStatus === 'starting' ||
+    status.serverHealthy ||
+    status.mainRole === 'media'
+  );
+}
+
+/** Medya Stüdyosu'nu (ComfyUI) dosyalarını silmeden durduran betik; VRAM boşalır. */
+export function buildMediaStudioStopScript(): string {
+  return [
+    'if [ -f /content/comfyui.pid ]; then kill "$(cat /content/comfyui.pid)" 2>/dev/null || true; rm -f /content/comfyui.pid; fi',
+    'pkill -f "ComfyUI/main.py" 2>/dev/null || true',
+    'echo MEDIA_STUDIO_STOPPED',
+  ].join('; ');
+}
+
+/**
+ * Ana makinedeki yapay zekâyı makineyi kapatmadan durdurur (dosyalar silinmez, VRAM boşalır).
+ * Makine çalışma alanına çevrilirken kullanılır.
+ */
+export async function stopMainAiForWork(): Promise<ColabQwenStatus> {
+  const status = getColabQwenStatus();
+  if (!status.activeSession) return status;
+  if (status.aiStatus === 'running' || status.serverHealthy || status.tunnelOpen) {
+    await stopColabAiEngine();
+  }
+  if (status.mainRole === 'media') {
+    await runColabSshCommand(mainColabBinary(), mainSession(), [buildMediaStudioStopScript()], {
+      timeoutMs: 30_000,
+    }).catch(() => undefined);
+  }
+  return getColabQwenStatus();
+}
+
 /**
  * Açık ana makineyi kapatmadan çalışma alanına devreder: makine olduğu gibi açık kalır, ana
  * (yapay zekâ) taraf boşalır ve bir sonraki makinesini başka bir oturum adıyla açar.
  * Yapay zekâ çalışıyorsa ya da makine hazırlanıyorsa devredilmez (null).
+ *
+ * `avoidSessions`: açık çalışma alanlarının oturum adları; ana tarafın bir sonraki makinesi
+ * bunlarla çakışmayan bir adla açılır (daha önce devredilmiş bir makine hâlâ açık olabilir).
  */
-export function releaseMainMachineForWork(): {
+export function releaseMainMachineForWork(options: { avoidSessions?: readonly string[] } = {}): {
   account: string | null;
   machine: ColabGpuTier | null;
   session: string;
@@ -1139,7 +1195,7 @@ export function releaseMainMachineForWork(): {
   };
   stopLocalTunnel();
   emitStatus({
-    session: released.session === COLAB_QWEN_SESSION ? COLAB_ALT_MAIN_SESSION : COLAB_QWEN_SESSION,
+    session: nextFreeMainSession([released.session, ...(options.avoidSessions ?? [])]),
     phase: 'stopped',
     aiStatus: 'stopped',
     stageLabel: 'Yapay zekâ makinesi kapalı',
@@ -1710,8 +1766,7 @@ export async function refreshColabQwenStatus(
   // Aynı hesapta ayrı çalışma makinesi açıksa "açık makine var" bilgisi ana makineye ait
   // olmayabilir; ana oturumun gerçekten listede olup olmadığına bak.
   const workOnMainAccount = readColabWorkSlots().slots.some(
-    (slot) =>
-      slot.active && (slot.account ?? DEFAULT_COLAB_ACCOUNT_ID) === getMainColabAccount()
+    (slot) => slot.active && (slot.account ?? DEFAULT_COLAB_ACCOUNT_ID) === getMainColabAccount()
   );
   if (!healthy && activeSession && workOnMainAccount) {
     if (runSessions) {
@@ -1988,9 +2043,7 @@ dd if=${spec.remoteDir}/${spec.engramFile} of=/dev/null bs=64M 2>&1 | tail -1
 PREHEAT
 pgrep -f ds41-preheat.sh >/dev/null || { nohup bash /content/ds41-preheat.sh > /content/ds41-preheat.log 2>&1 < /dev/null & }`
     : ':';
-  const extraFlags = [
-    spec.mmprojFile ? `--mmproj ${spec.remoteDir}/${spec.mmprojFile}` : '',
-  ]
+  const extraFlags = [spec.mmprojFile ? `--mmproj ${spec.remoteDir}/${spec.mmprojFile}` : '']
     .filter(Boolean)
     .join(' ');
   const launch = await runColabSshCommand(colabBin, mainSession(), ['bash'], {
@@ -2392,10 +2445,9 @@ async function runProvisionSequence(
   }
   checkCancelled();
 
-  const gpuShort =
-    isDeepSeekFamily(family)
-      ? await launchDeepSeekOnColab(colabBin, family, variant, notify, checkCancelled)
-      : await launchQwenOnColab(colabBin, variant, variantLabel, notify, checkCancelled);
+  const gpuShort = isDeepSeekFamily(family)
+    ? await launchDeepSeekOnColab(colabBin, family, variant, notify, checkCancelled)
+    : await launchQwenOnColab(colabBin, variant, variantLabel, notify, checkCancelled);
 
   notify({
     phase: 'opening_tunnel',

@@ -216,14 +216,24 @@ export function readColabWorkSlotActive(env: NodeJS.ProcessEnv = process.env): {
     const idOf = (slot: Record<string, unknown>) =>
       readOptionalString(slot.id) ?? readOptionalString(slot.session) ?? 'sovra-is';
     const wantedDefault = readOptionalString(raw.defaultId);
-    const defaultId = open.some((slot) => idOf(slot) === wantedDefault)
-      ? wantedDefault
-      : idOf(open[0]!);
-    const workspaces = open.map((slot) => ({
-      id: idOf(slot),
-      machine: readOptionalString(slot.machine) ?? null,
-      isDefault: idOf(slot) === defaultId,
-    }));
+    // Yapay zekâ makinesi ortak kullanılıyor ve birincil seçildiyse komutlar ona gider.
+    const mainPrimary =
+      raw.mainShared === true &&
+      wantedDefault === 'main' &&
+      readColabComputeSnapshot(env)?.activeSession === true;
+    const defaultId = mainPrimary
+      ? 'main'
+      : open.some((slot) => idOf(slot) === wantedDefault)
+        ? wantedDefault
+        : idOf(open[0]!);
+    const workspaces = [
+      ...(mainPrimary ? [{ id: 'main', machine: 'AI machine (shared)', isDefault: true }] : []),
+      ...open.map((slot) => ({
+        id: idOf(slot),
+        machine: readOptionalString(slot.machine) ?? null,
+        isDefault: idOf(slot) === defaultId,
+      })),
+    ];
     return {
       active: true,
       machine: workspaces.find((w) => w.isDefault)?.machine ?? null,

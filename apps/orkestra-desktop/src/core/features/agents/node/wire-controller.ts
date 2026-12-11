@@ -7,10 +7,12 @@ import {
   adoptMainMachineAsWorkSlot,
   closeColabWorkspace,
   dismissColabWorkSlot,
-  getDefaultColabWorkSlotId,
+  getPrimaryColabWorkspaceId,
+  isMainSharedAsWork,
   listColabWorkSlots,
   listColabWorkspaceJobs,
   setDefaultColabWorkSlot,
+  setMainSharedAsWork,
   ensureColabQwenReady,
   getColabQwenStatus,
   refreshColabQwenStatus,
@@ -259,8 +261,14 @@ export function createAgentsWireController(options: CreateAgentsWireControllerOp
       await assignMainMachineToMedia(preset ? { presetId: preset.id } : {});
       return withWorkSlot(getColabQwenStatus());
     },
-    colabWorkAdopt: async () => {
-      adoptMainMachineAsWorkSlot();
+    colabWorkAdopt: async (input) => {
+      await adoptMainMachineAsWorkSlot({ stopAi: input?.stopAi === true });
+      return withWorkSlot(getColabQwenStatus());
+    },
+    colabWorkShareMain: async (input) => {
+      if (!setMainSharedAsWork(input.shared)) {
+        throw new Error('Yapay zekâ makinesi kapalı; ortak kullanılamaz.');
+      }
       return withWorkSlot(getColabQwenStatus());
     },
     colabWorkStop: async () => {
@@ -412,6 +420,7 @@ type ColabStatusWithWork = ColabQwenStatus & {
   workSlot: ColabWorkSlotStatus;
   workSlots: ColabWorkSlotStatus[];
   defaultWorkSlotId: string | null;
+  mainSharedAsWork: boolean;
 };
 
 function withWorkSlot(status: ColabQwenStatus): ColabStatusWithWork {
@@ -419,7 +428,8 @@ function withWorkSlot(status: ColabQwenStatus): ColabStatusWithWork {
     ...status,
     workSlot: getColabWorkSlotStatus(),
     workSlots: listColabWorkSlots(),
-    defaultWorkSlotId: getDefaultColabWorkSlotId(),
+    defaultWorkSlotId: getPrimaryColabWorkspaceId(),
+    mainSharedAsWork: isMainSharedAsWork(),
   };
 }
 
@@ -427,9 +437,7 @@ function withWorkSlot(status: ColabQwenStatus): ColabStatusWithWork {
  * Makine kapatıldıktan sonra hesapların saatlik tüketimini hemen tazele; yoksa panel bir süre
  * kapanan makinenin tüketimini de toplamda gösterir.
  */
-async function withFreshAccounts(
-  status: ColabQwenStatus
-): Promise<ColabStatusWithWork> {
+async function withFreshAccounts(status: ColabQwenStatus): Promise<ColabStatusWithWork> {
   const refreshed = await refreshColabQwenStatus().catch(() => status);
   return withWorkSlot(refreshed);
 }

@@ -26,6 +26,7 @@ import {
   getColabWorkSlotStatus,
   closeColabWorkspace,
   getDefaultColabWorkSlotId,
+  getPrimaryColabWorkspaceId,
   listColabWorkSlots,
   listColabWorkspaceJobs,
   resolveColabWorkspaceRef,
@@ -441,7 +442,7 @@ const BASE_COLAB_COMPUTE_TOOLS = [
         workspace: {
           type: 'string',
           description:
-            'For "start_work" (restart that workspace with the given gpu), "stop_work" (which workspace to close; default: the default workspace) and "set_default_work": workspace id or machine name.',
+            'For "start_work" (restart that workspace with the given gpu), "stop_work" (which workspace to close; default: the default workspace) and "set_default_work": workspace id or machine name ("main" with "set_default_work" also uses the AI machine as a shared workspace).',
         },
         move_jobs_to: {
           type: 'string',
@@ -599,7 +600,10 @@ export type ColabComputeActions = {
   stopColabQwenRuntime: () => Promise<ColabQwenStatus>;
   stopColabAiEngine: () => Promise<ColabQwenStatus>;
   startColabAiEngine: (opts?: { variant?: ColabQwenVariant }) => Promise<ColabQwenStatus>;
-  startColabComputeVm: (opts?: { gpu?: ColabGpuTier; account?: string }) => Promise<ColabQwenStatus>;
+  startColabComputeVm: (opts?: {
+    gpu?: ColabGpuTier;
+    account?: string;
+  }) => Promise<ColabQwenStatus>;
   startColabWorkSlot: (opts: {
     machine: ColabGpuTier;
     account?: string;
@@ -610,6 +614,8 @@ export type ColabComputeActions = {
   getColabWorkSlotStatus: () => unknown;
   listColabWorkSlots: () => ReadonlyArray<{ id: string; session: string; active: boolean }>;
   getDefaultColabWorkSlotId: () => string | null;
+  /** Komutların gittiği birincil alan (çalışma alanı ya da ortak yapay zekâ makinesi `main`). */
+  getPrimaryColabWorkspaceId?: () => string | null;
   resolveColabWorkspaceRef: typeof resolveColabWorkspaceRef;
   setDefaultColabWorkSlot: (id: string) => unknown;
   closeColabWorkspace: (
@@ -690,6 +696,7 @@ const DEFAULT_COLAB_ACTIONS: ColabComputeActions = {
   getColabWorkSlotStatus,
   listColabWorkSlots,
   getDefaultColabWorkSlotId,
+  getPrimaryColabWorkspaceId,
   resolveColabWorkspaceRef,
   setDefaultColabWorkSlot,
   closeColabWorkspace,
@@ -890,7 +897,8 @@ export class ColabComputeAgentTools implements ConversationMcpServerProvider {
       ...status,
       workSlot: this.actions.getColabWorkSlotStatus(),
       workSlots: this.actions.listColabWorkSlots(),
-      defaultWorkSlotId: this.actions.getDefaultColabWorkSlotId(),
+      defaultWorkSlotId:
+        this.actions.getPrimaryColabWorkspaceId?.() ?? this.actions.getDefaultColabWorkSlotId(),
     });
   }
 
@@ -1175,11 +1183,20 @@ export class ColabComputeAgentTools implements ConversationMcpServerProvider {
     const workspaceRef = workspaceName
       ? this.actions.resolveColabWorkspaceRef(workspaceName)
       : null;
-    if (workspaceName && workspaceRef?.kind !== 'work' && action !== 'start_work') {
+    const sharesMain = action === 'set_default_work' && workspaceRef?.kind === 'main';
+    if (workspaceName && workspaceRef?.kind !== 'work' && !sharesMain && action !== 'start_work') {
       return failure(`No open workspace matches "${workspaceName}".`);
     }
 
     if (action === 'set_default_work') {
+      if (sharesMain) {
+        // Yapay zekâ makinesi ortak kullanılır ve birincil olur; yapay zekâ çalışmaya devam eder.
+        this.actions.setDefaultColabWorkSlot('main');
+        return jsonText({
+          defaultWorkSlotId: 'main',
+          workSlots: this.actions.listColabWorkSlots(),
+        });
+      }
       if (workspaceRef?.kind !== 'work') {
         return failure('Parameter "workspace" must name an open workspace.');
       }
@@ -1317,9 +1334,7 @@ export class ColabComputeAgentTools implements ConversationMcpServerProvider {
       typeof presetId !== 'string' ||
       !VALID_STUDIO_PRESET_IDS.has(presetId as MediaStudioPresetId)
     ) {
-      return failure(
-        `Parameter "preset_id" must be one of ${ALL_STUDIO_PRESET_IDS.join(', ')}.`
-      );
+      return failure(`Parameter "preset_id" must be one of ${ALL_STUDIO_PRESET_IDS.join(', ')}.`);
     }
     const prompt = readOptionalNonEmptyString(args.prompt);
     if (!prompt) {

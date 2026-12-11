@@ -193,8 +193,13 @@ export const colabQwenStatusSchema = z.object({
   workSlot: colabWorkSlotSchema.nullable().optional(),
   /** Açık, açılan ya da hata veren tüm çalışma alanları. */
   workSlots: z.array(colabWorkSlotSchema).optional(),
-  /** Komutların kendiliğinden gittiği alan. */
+  /**
+   * Komutların kendiliğinden gittiği alan (birincil): çalışma alanı kimliği ya da yapay zekâ
+   * makinesi için `main`.
+   */
   defaultWorkSlotId: z.string().nullable().optional(),
+  /** Yapay zekâ makinesi aynı zamanda çalışma alanı olarak da kullanılıyor (ortak). */
+  mainSharedAsWork: z.boolean().optional(),
 });
 export type ColabQwenStatusDto = z.infer<typeof colabQwenStatusSchema>;
 
@@ -409,8 +414,17 @@ export const agentsContract = defineContract({
     input: z.void(),
     output: colabQwenStatusSchema,
   }),
+  /**
+   * Yapay zekâ makinesini kapatmadan çalışma alanına çevirir. Üzerinde yapay zekâ çalışıyorsa
+   * `stopAi` ile önce durdurulur (VRAM boşalır); verilmezse çevrilmez ve hata döner.
+   */
   colabWorkAdopt: procedure({
-    input: z.void(),
+    input: z.object({ stopAi: z.boolean().optional() }).optional(),
+    output: colabQwenStatusSchema,
+  }),
+  /** Yapay zekâ makinesini aynı zamanda çalışma alanı olarak kullan (ortak) ya da bırak. */
+  colabWorkShareMain: procedure({
+    input: z.object({ shared: z.boolean() }),
     output: colabQwenStatusSchema,
   }),
   colabWorkToMain: procedure({

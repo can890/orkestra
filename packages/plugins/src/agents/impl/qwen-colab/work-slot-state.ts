@@ -16,6 +16,8 @@ import type { ColabGpuTier, ColabHardwareInfo } from './ssh';
 /** İlk çalışma alanının oturum adı; sonrakiler sovra-is-2, sovra-is-3 ... olur. */
 export const COLAB_WORK_SESSION = 'sovra-is';
 export const MAX_COLAB_WORK_SLOTS = 6;
+/** Yapay zekâ makinesinin çalışma alanı kimliği (ortak kullanımda birincil seçilebilir). */
+export const COLAB_MAIN_WORKSPACE_ID = 'main';
 
 export type ColabWorkSlotPhase = 'stopped' | 'starting' | 'running' | 'stopping' | 'error';
 
@@ -38,9 +40,25 @@ export interface ColabWorkSlotStatus {
 }
 
 export interface ColabWorkSlotsState {
-  /** Komutların kendiliğinden gittiği alan; null ise ilk açık alan. */
+  /**
+   * Komutların kendiliğinden gittiği alan; null ise ilk açık alan. Yapay zekâ makinesi ortak
+   * kullanılıyorsa `main` de olabilir.
+   */
   defaultId: string | null;
   slots: ColabWorkSlotStatus[];
+  /** Yapay zekâ makinesi aynı zamanda çalışma alanı olarak da kullanılıyor (ortak kullanım). */
+  mainShared?: boolean;
+}
+
+/** Varsayılan alan geçerli mi: açık listede olmalı ya da ortak kullanılan yapay zekâ makinesi. */
+function validDefaultId(
+  id: unknown,
+  slots: readonly ColabWorkSlotStatus[],
+  mainShared: boolean
+): string | null {
+  if (typeof id !== 'string') return null;
+  if (id === COLAB_MAIN_WORKSPACE_ID) return mainShared ? id : null;
+  return slots.some((s) => s.id === id) ? id : null;
 }
 
 const VALID_SESSION_RE = /^[A-Za-z0-9._-]+$/;
@@ -98,11 +116,9 @@ export function readColabWorkSlots(): ColabWorkSlotsState {
       const slots = raw.slots
         .map(normalizeSlot)
         .filter((s): s is ColabWorkSlotStatus => s !== null);
-      const defaultId =
-        typeof raw.defaultId === 'string' && slots.some((s) => s.id === raw.defaultId)
-          ? raw.defaultId
-          : null;
-      return { defaultId, slots };
+      const mainShared = raw.mainShared === true;
+      const defaultId = validDefaultId(raw.defaultId, slots, mainShared);
+      return { defaultId, slots, mainShared };
     }
     // v1: tek çalışma makinesi.
     const legacy = normalizeSlot({ ...raw, id: raw.session ?? COLAB_WORK_SESSION });
@@ -142,9 +158,9 @@ export function writeColabWorkSlots(state: ColabWorkSlotsState): ColabWorkSlotsS
   const slots = state.slots.filter(
     (s) => s.active || s.phase !== 'stopped' || s.id === COLAB_WORK_SESSION
   );
-  const defaultId =
-    state.defaultId && slots.some((s) => s.id === state.defaultId) ? state.defaultId : null;
-  const next: ColabWorkSlotsState = { defaultId, slots };
+  const mainShared = state.mainShared === true;
+  const defaultId = validDefaultId(state.defaultId, slots, mainShared);
+  const next: ColabWorkSlotsState = { defaultId, slots, mainShared };
   const primary = pickDefaultWorkSlot(next) ?? defaultColabWorkSlotStatus();
   try {
     const file = resolveColabWorkSlotPath();
@@ -152,7 +168,7 @@ export function writeColabWorkSlots(state: ColabWorkSlotsState): ColabWorkSlotsS
     const tmp = `${file}.${process.pid}.tmp`;
     writeFileSync(
       tmp,
-      `${JSON.stringify({ ...primary, version: 2, defaultId, slots }, null, 2)}\n`,
+      `${JSON.stringify({ ...primary, version: 2, defaultId, mainShared, slots }, null, 2)}\n`,
       'utf8'
     );
     renameSync(tmp, file);
@@ -168,8 +184,7 @@ export function writeColabWorkSlotStatus(
   id?: string
 ): ColabWorkSlotStatus {
   const state = readColabWorkSlots();
-  const targetId =
-    id ?? patch.id ?? pickDefaultWorkSlot(state)?.id ?? COLAB_WORK_SESSION;
+  const targetId = id ?? patch.id ?? pickDefaultWorkSlot(state)?.id ?? COLAB_WORK_SESSION;
   const prev = state.slots.find((s) => s.id === targetId) ?? defaultColabWorkSlotStatus(targetId);
   const next: ColabWorkSlotStatus = {
     ...prev,
@@ -180,8 +195,24 @@ export function writeColabWorkSlotStatus(
   const slots = state.slots.some((s) => s.id === targetId)
     ? state.slots.map((s) => (s.id === targetId ? next : s))
     : [...state.slots, next];
-  writeColabWorkSlots({ defaultId: state.defaultId, slots });
+  writeColabWorkSlots({ ...state, slots });
   return next;
+}
+
+/**
+ * Yapay zekâ makinesi kapanınca ortak kullanım biter: yeniden açılan makine yalnız yapay zekâ
+ * için açılır, komutlar sessizce ona dönmez. (Testler gerçek kaydı değiştirmesin diye Vitest
+ * altında yalnız kayıt yolu açıkça verilmişse çalışır.)
+ */
+export function clearMainSharedWork(env: Record<string, string | undefined> = process.env): void {
+  if (env.VITEST && !env.SOVRA_COLAB_WORK_STATE_FILE?.trim()) return;
+  const state = readColabWorkSlots();
+  if (state.mainShared !== true && state.defaultId !== COLAB_MAIN_WORKSPACE_ID) return;
+  writeColabWorkSlots({
+    ...state,
+    mainShared: false,
+    defaultId: state.defaultId === COLAB_MAIN_WORKSPACE_ID ? null : state.defaultId,
+  });
 }
 
 export function setDefaultColabWorkSlotId(id: string | null): ColabWorkSlotsState {

@@ -3,7 +3,8 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { getColabQwenStatus, getMainColabSession } from './runtime';
+import { getColabQwenStatus, getMainColabSession, stopMainAiForWork } from './runtime';
+import type * as Runtime from './runtime';
 import { startColabToolbox } from './toolbox';
 import type * as Toolbox from './toolbox';
 
@@ -11,6 +12,11 @@ import type * as Toolbox from './toolbox';
 vi.mock('./toolbox', async (importOriginal) => ({
   ...(await importOriginal<typeof Toolbox>()),
   startColabToolbox: vi.fn(),
+}));
+// Yapay zekâyı durdurmak Colab'a bağlanır; testte yalnız çağrıldığı izlenir.
+vi.mock('./runtime', async (importOriginal) => ({
+  ...(await importOriginal<typeof Runtime>()),
+  stopMainAiForWork: vi.fn(),
 }));
 import {
   findColabJobRecord,
@@ -25,11 +31,14 @@ import {
   dismissColabWorkSlot,
   getColabWorkSlotStatus,
   getDefaultColabWorkSlotId,
+  getPrimaryColabWorkspaceId,
+  isMainSharedAsWork,
   listColabWorkSlots,
   resolveColabComputeTarget,
   resolveColabWorkspaceRef,
   returnWorkMachineToMain,
   setDefaultColabWorkSlot,
+  setMainSharedAsWork,
   settleStaleWorkStart,
   STALE_WORK_START_MS,
 } from './work-slot';
@@ -57,7 +66,7 @@ afterEach(() => {
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
 
-function isolate(mainStatus: Record<string, unknown>) {
+function isolate(mainStatus: Record<string, unknown>, workFile?: string) {
   const dir = mkdtempSync(join(tmpdir(), 'sovra-work-slot-'));
   dirs.push(dir);
   const statePath = join(dir, 'runtime-state.json');
@@ -66,26 +75,29 @@ function isolate(mainStatus: Record<string, unknown>) {
     JSON.stringify({ ownerPid: process.pid, status: { updatedAt: Date.now(), ...mainStatus } })
   );
   process.env.SOVRA_COLAB_STATE_FILE = statePath;
-  process.env.SOVRA_COLAB_WORK_STATE_FILE = join(dir, 'work-slot.json');
+  process.env.SOVRA_COLAB_WORK_STATE_FILE = workFile ?? join(dir, 'work-slot.json');
 }
 
+const IDLE_G4 = {
+  phase: 'compute_only',
+  aiStatus: 'stopped',
+  activeSession: true,
+  serverHealthy: false,
+  machine: 'G4',
+  account: null,
+  vmGuardActive: true,
+  sessionStartBalance: 2350,
+};
+const AI_ON_G4 = { ...IDLE_G4, phase: 'running', aiStatus: 'running', serverHealthy: true };
+
 describe('work machine adoption', () => {
-  it('keeps the open machine running and moves it from the AI role to the work role', () => {
-    isolate({
-      phase: 'compute_only',
-      aiStatus: 'stopped',
-      activeSession: true,
-      serverHealthy: false,
-      machine: 'G4',
-      account: null,
-      vmGuardActive: true,
-      sessionStartBalance: 2350,
-    });
+  it('keeps the open machine running and moves it from the AI role to the work role', async () => {
+    isolate(IDLE_G4);
     expect(getColabQwenStatus().activeSession).toBe(true);
     expect(getMainColabSession()).toBe('qwen4');
 
     vi.mocked(startColabToolbox).mockClear();
-    const work = adoptMainMachineAsWorkSlot();
+    const work = await adoptMainMachineAsWorkSlot();
     expect(work).toMatchObject({ active: true, session: 'qwen4', machine: 'G4', account: null });
     // Yapay zekâ makinesi çalışma alanına çevrilince araç kurulumu o makinede başlar.
     expect(startColabToolbox).toHaveBeenCalledTimes(1);
@@ -96,8 +108,8 @@ describe('work machine adoption', () => {
     // Komutlar artık devredilen makineye gider.
     expect(resolveColabComputeTarget().session).toBe('qwen4');
     expect(getColabWorkSlotStatus().active).toBe(true);
-    // İkinci kez devretme bir şey yapmaz.
-    expect(adoptMainMachineAsWorkSlot()).toBeNull();
+    // İkinci kez devretme bir şey yapmaz; neden açıkça söylenir.
+    await expect(adoptMainMachineAsWorkSlot()).rejects.toThrow('Yapay zekâ makinesi kapalı');
 
     // "Tek makine"ye dönüş: aynı makine kapanmadan yeniden ana makine olur.
     expect(returnWorkMachineToMain()).toBe(true);
@@ -107,19 +119,40 @@ describe('work machine adoption', () => {
     expect(resolveColabComputeTarget().session).toBe('qwen4');
   });
 
-  it('does not take the machine away while the AI is running on it', () => {
-    isolate({
-      phase: 'running',
-      aiStatus: 'running',
-      activeSession: true,
-      serverHealthy: true,
-      machine: 'G4',
-    });
+  it('does not take the machine away while the AI is running on it unless asked to stop it', async () => {
+    isolate(AI_ON_G4);
     vi.mocked(startColabToolbox).mockClear();
-    expect(adoptMainMachineAsWorkSlot()).toBeNull();
+    vi.mocked(stopMainAiForWork).mockClear();
+    await expect(adoptMainMachineAsWorkSlot()).rejects.toThrow('yapay zekâ çalışıyor');
+    expect(stopMainAiForWork).not.toHaveBeenCalled();
     expect(getColabQwenStatus().activeSession).toBe(true);
     // Yalnız yapay zekâ olarak kalan makineye araç kurulmaz.
     expect(startColabToolbox).not.toHaveBeenCalled();
+  });
+
+  it('stops the AI first when the user agrees, then converts the machine', async () => {
+    isolate(AI_ON_G4);
+    const workFile = process.env.SOVRA_COLAB_WORK_STATE_FILE;
+    // Durdurma sonrası Colab'ın bildireceği durum: makine açık, yapay zekâ kapalı.
+    vi.mocked(stopMainAiForWork).mockImplementationOnce(async () => {
+      isolate(IDLE_G4, workFile);
+      return getColabQwenStatus();
+    });
+    const work = await adoptMainMachineAsWorkSlot({ stopAi: true });
+    expect(stopMainAiForWork).toHaveBeenCalledTimes(1);
+    expect(work).toMatchObject({ active: true, session: 'qwen4', machine: 'G4' });
+    expect(getColabQwenStatus().activeSession).toBe(false);
+  });
+
+  it('converts the AI machine even while other workspaces are open, without name clashes', async () => {
+    isolate(IDLE_G4);
+    // Daha önce devredilmiş bir makine "sovra-ai" adıyla hâlâ çalışma alanı.
+    openSlot('sovra-ai', 'L4');
+    const work = await adoptMainMachineAsWorkSlot();
+    expect(work.session).toBe('qwen4');
+    expect(listColabWorkSlots().map((s) => s.id)).toEqual(['sovra-ai', 'qwen4']);
+    // Yapay zekânın bir sonraki makinesi açık alanlarla çakışmayan bir ad alır.
+    expect(getMainColabSession()).toBe('sovra-ai-2');
   });
 
   it('keeps SSH sockets of different accounts apart', () => {
@@ -197,7 +230,7 @@ describe('several workspaces at once', () => {
     expect(resolveColabWorkspaceRef('H100')).toBeNull();
 
     // Varsayılanı değiştir.
-    expect(setDefaultColabWorkSlot('sovra-is-2')?.id).toBe('sovra-is-2');
+    expect(setDefaultColabWorkSlot('sovra-is-2')).toBe(true);
     expect(resolveColabComputeTarget().session).toBe('sovra-is-2');
     expect(getColabWorkSlotStatus().machine).toBe('A100');
 
@@ -221,6 +254,52 @@ describe('several workspaces at once', () => {
     expect(listColabWorkSlots().map((s) => s.phase)).toEqual(['running', 'error']);
     dismissColabWorkSlot('sovra-is-2');
     expect(listColabWorkSlots().map((s) => s.id)).toEqual(['sovra-is']);
+  });
+});
+
+describe('shared AI machine', () => {
+  it('lets the AI machine also act as a workspace and be chosen as primary', () => {
+    isolate(AI_ON_G4);
+    openSlot('sovra-is', 'L4');
+    vi.mocked(startColabToolbox).mockClear();
+
+    expect(getPrimaryColabWorkspaceId()).toBe('sovra-is');
+    expect(setMainSharedAsWork(true)).toBe(true);
+    expect(isMainSharedAsWork()).toBe(true);
+    // Ortak kullanıma alınan makineye araçlar kurulur; yapay zekâ açık kalır.
+    expect(vi.mocked(startColabToolbox).mock.calls[0]![1]).toBe('qwen4');
+    expect(getColabQwenStatus().aiStatus).toBe('running');
+    // Ortak olması tek başına komutları oraya çevirmez; birincil seçilince gider.
+    expect(resolveColabComputeTarget().session).toBe('sovra-is');
+    expect(setDefaultColabWorkSlot('main')).toBe(true);
+    expect(getPrimaryColabWorkspaceId()).toBe('main');
+    expect(resolveColabComputeTarget().session).toBe('qwen4');
+    // Çalışma alanını birincil yapınca komutlar geri döner.
+    expect(setDefaultColabWorkSlot('sovra-is')).toBe(true);
+    expect(resolveColabComputeTarget().session).toBe('sovra-is');
+
+    // Ortaklık kalkınca birincil yapay zekâ makinesiyse ilk alana döner.
+    setDefaultColabWorkSlot('main');
+    expect(setMainSharedAsWork(false)).toBe(true);
+    expect(isMainSharedAsWork()).toBe(false);
+    expect(getPrimaryColabWorkspaceId()).toBe('sovra-is');
+    expect(resolveColabComputeTarget().session).toBe('sovra-is');
+  });
+
+  it('keeps the primary choice when the shared machine is converted fully', async () => {
+    isolate(IDLE_G4);
+    openSlot('sovra-is', 'L4');
+    setDefaultColabWorkSlot('main');
+    const work = await adoptMainMachineAsWorkSlot();
+    expect(readColabWorkSlots().mainShared).toBe(false);
+    expect(getPrimaryColabWorkspaceId()).toBe(work.id);
+    expect(resolveColabComputeTarget().session).toBe('qwen4');
+  });
+
+  it('cannot share a machine that is not open', () => {
+    isolate({ phase: 'stopped' });
+    expect(setMainSharedAsWork(true)).toBe(false);
+    expect(setDefaultColabWorkSlot('main')).toBe(false);
   });
 });
 

@@ -1,4 +1,4 @@
-import { Check, ChevronDown, Loader2, Plus, Power, RefreshCw, Star, X } from 'lucide-react';
+import { Check, ChevronDown, Loader2, Plus, Power, RefreshCw, X } from 'lucide-react';
 import { useCallback, useEffect, useState } from 'react';
 import { getAgentsClient } from '@core/features/agents/api/browser/client';
 import type {
@@ -30,7 +30,12 @@ interface WorkspaceListProps {
   /** Yapay zekâ makinesi açık ve işleri alabilir mi (taşıma hedefi olarak). */
   mainAvailable: boolean;
   mainLabel: string;
+  /** Yapay zekâ makinesi aynı zamanda çalışma alanı (ortak kullanım). */
+  mainShared: boolean;
 }
+
+/** Yapay zekâ makinesinin alan kimliği (ortak kullanımda birincil seçilebilir). */
+const MAIN_WORKSPACE_ID = 'main';
 
 const JOBS_POLL_MS = 10_000;
 
@@ -66,9 +71,11 @@ export function ColabWorkspaceList({
   onRefresh,
   mainAvailable,
   mainLabel,
+  mainShared,
 }: WorkspaceListProps) {
   const slots = workSlotsOf(status);
   const defaultId = status.defaultWorkSlotId ?? slots.find((s) => s.active)?.id ?? null;
+  const showMainRow = mainShared && mainAvailable;
   const multiAccount = accounts.length > 1;
   const [pending, setPending] = useState<string | null>(null);
   const [expanded, setExpanded] = useState<string | null>(null);
@@ -178,7 +185,10 @@ export function ColabWorkspaceList({
     }
   };
 
-  const startSlot = (machine: ColabMachineOption, options: { slotId?: string; add?: boolean; account: string }) => {
+  const startSlot = (
+    machine: ColabMachineOption,
+    options: { slotId?: string; add?: boolean; account: string }
+  ) => {
     setAdding(false);
     setReplaceConfirm(null);
     setExpanded(null);
@@ -230,7 +240,9 @@ export function ColabWorkspaceList({
                 }`}
               >
                 <span className="flex size-3.5 shrink-0 items-center justify-center">
-                  {isCurrent ? <Check className="size-3.5 text-foreground" aria-hidden="true" /> : null}
+                  {isCurrent ? (
+                    <Check className="size-3.5 text-foreground" aria-hidden="true" />
+                  ) : null}
                 </span>
                 <span className="flex min-w-0 flex-1 flex-col">
                   <span className="truncate text-[11.5px] text-foreground">{machine.name}</span>
@@ -279,7 +291,8 @@ export function ColabWorkspaceList({
 
   const renderSlot = (slot: ColabWorkSlotDto, index: number) => {
     const id = slotIdOf(slot);
-    const working = slot.phase === 'starting' || slot.phase === 'stopping' || pending === `close:${id}`;
+    const working =
+      slot.phase === 'starting' || slot.phase === 'stopping' || pending === `close:${id}`;
     const failed = slot.phase === 'error' && !slot.active;
     const isDefault = slot.active && id === defaultId;
     const running = runningCount(id);
@@ -287,16 +300,21 @@ export function ColabWorkspaceList({
     const rate = slot.machine ? measured[slot.machine] : undefined;
     const option = slot.machine ? COLAB_MACHINES.find((m) => m.id === slot.machine) : undefined;
     const rateText =
-      rate !== undefined ? `${formatUnits(rate)}/sa` : option ? `≈${formatUnits(option.approxRate)}/sa` : null;
+      rate !== undefined
+        ? `${formatUnits(rate)}/sa`
+        : option
+          ? `≈${formatUnits(option.approxRate)}/sa`
+          : null;
     const detail = working
       ? slot.stageLabel || 'Hazırlanıyor…'
       : failed
         ? (slot.error ?? 'Açılamadı')
         : [
+            isDefault ? 'Birincil · komutlar buraya gider' : 'İkincil · seçilince kullanılır',
             // Hesap adı başlıktan buraya indi; başlıkta kartın tam adı görünsün.
             multiAccount ? accountLabel(slot.account) : null,
-            isDefault ? 'Komutlar buraya gider' : 'Yedek alan',
             running > 0 ? `${running} iş çalışıyor` : null,
+            rateText,
           ]
             .filter(Boolean)
             .join(' · ');
@@ -335,41 +353,25 @@ export function ColabWorkspaceList({
             </span>
           </button>
           {working ? (
-            <Loader2 className="size-3.5 shrink-0 animate-spin text-foreground-muted" aria-hidden="true" />
-          ) : slot.active && rateText ? (
-            <span className="shrink-0 text-[10.5px] text-foreground-muted tabular-nums">{rateText}</span>
+            <Loader2
+              className="size-3.5 shrink-0 animate-spin text-foreground-muted"
+              aria-hidden="true"
+            />
           ) : null}
-          {slot.active && !working && (
-            <button
-              type="button"
-              disabled={isLocked || isDefault}
-              onClick={() =>
-                void run(`default:${id}`, async () => {
-                  const client = await getAgentsClient();
-                  return client.colabWorkSetDefault({ slotId: id });
-                })
-              }
-              title={isDefault ? 'Varsayılan alan: komutlar buraya gider' : 'Varsayılan alan yap'}
-              className={`shrink-0 cursor-pointer rounded p-0.5 disabled:cursor-default ${
-                isDefault
-                  ? 'text-amber-500'
-                  : 'text-foreground-muted hover:bg-foreground/[0.08] hover:text-foreground'
-              }`}
-            >
-              <Star className={`size-3 ${isDefault ? 'fill-current' : ''}`} aria-hidden="true" />
-            </button>
-          )}
-          {slot.phase === 'starting' && !slot.active && pending !== `close:${id}` && (
-            // Google kart vermeyince açılış sırada bekler; buradan durdurulur.
-            <button
-              type="button"
-              onClick={() => void confirmClose(slot, false)}
-              title="Beklemeyi durdur"
-              className="shrink-0 cursor-pointer rounded p-0.5 text-foreground-muted hover:bg-foreground/[0.08] hover:text-foreground"
-            >
-              <X className="size-3" aria-hidden="true" />
-            </button>
-          )}
+          {slot.active && !working && renderPrimaryToggle(id, isDefault)}
+          {slot.phase === 'starting' &&
+            !slot.active &&
+            pending !== `close:${id}` && (
+              // Google kart vermeyince açılış sırada bekler; buradan durdurulur.
+              <button
+                type="button"
+                onClick={() => void confirmClose(slot, false)}
+                title="Beklemeyi durdur"
+                className="shrink-0 cursor-pointer rounded p-0.5 text-foreground-muted hover:bg-foreground/[0.08] hover:text-foreground"
+              >
+                <X className="size-3" aria-hidden="true" />
+              </button>
+            )}
           {failed && !working && (
             <>
               <button
@@ -487,7 +489,10 @@ export function ColabWorkspaceList({
                     <span className="min-w-0 flex-1 truncate text-foreground" title={job.jobId}>
                       {job.name}
                       {job.movedFrom ? (
-                        <span className="text-foreground-muted"> · {job.movedFrom} alanından taşındı</span>
+                        <span className="text-foreground-muted">
+                          {' '}
+                          · {job.movedFrom} alanından taşındı
+                        </span>
                       ) : null}
                     </span>
                     <span
@@ -519,20 +524,108 @@ export function ColabWorkspaceList({
     );
   };
 
+  /** Birincil alan rozeti ya da ikincil alanı birincil yapan düğme. */
+  const renderPrimaryToggle = (id: string, isPrimary: boolean) =>
+    isPrimary ? (
+      <span
+        title="Komutlar kendiliğinden bu alana gider"
+        className="shrink-0 rounded-full border border-foreground/20 bg-foreground/[0.1] px-1.5 py-px text-[9.5px] font-medium text-foreground"
+      >
+        Birincil
+      </span>
+    ) : (
+      <button
+        type="button"
+        disabled={isLocked}
+        onClick={() =>
+          void run(`default:${id}`, async () => {
+            const client = await getAgentsClient();
+            return client.colabWorkSetDefault({ slotId: id });
+          })
+        }
+        title="Komutlar bundan sonra kendiliğinden bu alana gitsin"
+        className="shrink-0 cursor-pointer rounded-full border border-foreground/15 px-1.5 py-px text-[9.5px] text-foreground-muted hover:bg-foreground/[0.08] hover:text-foreground disabled:cursor-default disabled:opacity-50"
+      >
+        {pending === `default:${id}` ? (
+          <Loader2 className="size-2.5 animate-spin" aria-hidden="true" />
+        ) : (
+          'Birincil yap'
+        )}
+      </button>
+    );
+
+  /** Ortak kullanılan yapay zekâ makinesi: çalışma alanı listesinde de görünür. */
+  const renderMainRow = () => {
+    const isPrimary = defaultId === MAIN_WORKSPACE_ID;
+    const running = runningCount(MAIN_WORKSPACE_ID);
+    const detail = [
+      isPrimary ? 'Birincil · komutlar buraya gider' : 'İkincil · seçilince kullanılır',
+      'yapay zekâ ile ortak',
+      running > 0 ? `${running} iş çalışıyor` : null,
+    ]
+      .filter(Boolean)
+      .join(' · ');
+    return (
+      <div key={MAIN_WORKSPACE_ID} className="flex items-center gap-2 px-2.5 py-2">
+        <span className="size-1.5 shrink-0 rounded-full bg-foreground/70" aria-hidden="true" />
+        <span className="flex min-w-0 flex-1 flex-col">
+          <span className="text-[11.5px] leading-snug font-medium break-words text-foreground">
+            {mainLabel}
+          </span>
+          <span className="line-clamp-2 text-[10.5px] leading-snug break-words text-foreground-muted">
+            {detail}
+          </span>
+        </span>
+        {renderPrimaryToggle(MAIN_WORKSPACE_ID, isPrimary)}
+        <button
+          type="button"
+          disabled={isLocked}
+          onClick={() =>
+            void run('share:off', async () => {
+              const client = await getAgentsClient();
+              return client.colabWorkShareMain({ shared: false });
+            })
+          }
+          title="Ortak kullanımı bırak: makine yalnız yapay zekâ için kalır (kapanmaz)"
+          className="shrink-0 cursor-pointer rounded p-0.5 text-foreground-muted hover:bg-foreground/[0.08] hover:text-foreground disabled:opacity-50"
+        >
+          {pending === 'share:off' ? (
+            <Loader2 className="size-3 animate-spin" aria-hidden="true" />
+          ) : (
+            <X className="size-3" aria-hidden="true" />
+          )}
+        </button>
+      </div>
+    );
+  };
+
   const allJobs = jobs.flatMap((w) =>
     w.jobs.filter((j) => j.status === 'running').map((j) => ({ ...j, where: w.label }))
   );
 
   return (
     <div className="flex flex-col gap-1.5">
+      <div className="flex items-center justify-between gap-2 px-0.5 text-[10px] tracking-wide text-foreground-muted uppercase">
+        <span>Çalışma alanları</span>
+        <span className="tracking-normal normal-case">Komutlar birincile gider</span>
+      </div>
       <div className="flex flex-col overflow-hidden rounded-lg border border-foreground/10">
-        {slots.length === 0 && !adding && (
+        {slots.length === 0 && !showMainRow && !adding && (
           <div className="px-2.5 py-2 text-[10.5px] text-foreground-muted">
-            Çalışma alanı kapalı · komutlar yapay zekâ makinesinde çalışır
+            Çalışma alanı yok · komutlar yapay zekâ makinesinde çalışır
           </div>
         )}
         {slots.map(renderSlot)}
-        <div className={slots.length > 0 || adding ? 'border-t border-foreground/10' : ''}>
+        {showMainRow && (
+          <div className={slots.length > 0 ? 'border-t border-foreground/10' : ''}>
+            {renderMainRow()}
+          </div>
+        )}
+        <div
+          className={
+            slots.length > 0 || showMainRow || adding ? 'border-t border-foreground/10' : ''
+          }
+        >
           <button
             type="button"
             disabled={isLocked && !adding}
@@ -582,7 +675,10 @@ export function ColabWorkspaceList({
             Çalışan işler
           </span>
           {allJobs.map((job) => (
-            <div key={`${job.where}:${job.jobId}`} className="flex items-center gap-1.5 text-[10.5px]">
+            <div
+              key={`${job.where}:${job.jobId}`}
+              className="flex items-center gap-1.5 text-[10.5px]"
+            >
               <span className="min-w-0 flex-1 truncate text-foreground" title={job.jobId}>
                 {job.name}
               </span>
