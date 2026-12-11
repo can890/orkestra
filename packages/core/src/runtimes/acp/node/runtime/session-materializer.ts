@@ -889,18 +889,50 @@ async function readActiveLazyMcpHub(): Promise<LazyHubDiscovery | null> {
 
 type StdioAcpServer = Extract<AcpMcpServer, { command: string }>;
 
+function isRelativePathToken(token: string): boolean {
+  const normalized = token.trim().replace(/\\/g, '/');
+  if (!normalized) return false;
+  return (
+    normalized === '.' ||
+    normalized === '..' ||
+    normalized.startsWith('./') ||
+    normalized.startsWith('../')
+  );
+}
+
+function hasRelativePathArg(args: readonly string[]): boolean {
+  return args.some((arg) => {
+    if (isRelativePathToken(arg)) return true;
+    const eqIdx = arg.indexOf('=');
+    if (eqIdx > 0) {
+      return isRelativePathToken(arg.slice(eqIdx + 1));
+    }
+    return false;
+  });
+}
+
 function isGlobalHomeScopedMcpServer(server: StdioAcpServer): boolean {
+  if (server.name === 'orkestra-subagents') return false;
   if (HEAVY_STDIO_NAMES.has(server.name) || server.name.startsWith('data-agent-kit')) {
     return true;
   }
-  return server.args.some((arg) => {
-    const normalized = arg.replace(/\\/g, '/');
-    return (
-      normalized.includes('connections/') ||
-      normalized.includes('plugin-packs/external') ||
-      normalized.includes('workspace-mcp')
-    );
-  });
+  if (
+    server.args.some((arg) => {
+      const normalized = arg.replace(/\\/g, '/');
+      return (
+        normalized.includes('connections/') ||
+        normalized.includes('plugin-packs/external') ||
+        normalized.includes('workspace-mcp')
+      );
+    })
+  ) {
+    return true;
+  }
+  const cmdBase = basename(server.command).toLowerCase().replace(/\.exe$/, '');
+  if (cmdBase === 'uvx' && server.args.length > 0 && !hasRelativePathArg(server.args)) {
+    return true;
+  }
+  return false;
 }
 
 function isHeavyLocalStdioMcpServer(server: AcpMcpServer): server is StdioAcpServer {

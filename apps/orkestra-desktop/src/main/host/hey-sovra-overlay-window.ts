@@ -16,7 +16,7 @@ const OVERLAY_WIDTH = 560;
 const OVERLAY_HEIGHT = 410;
 const OVERLAY_BOTTOM_MARGIN = 8;
 const OVERLAY_HIDE_DELAY_MS = 180;
-export const OVERLAY_IDLE_DESTROY_MS = 5 * 60_000;
+export const OVERLAY_IDLE_DESTROY_MS = 60_000;
 
 export const HEY_SOVRA_OVERLAY_SURFACE = 'hey-sovra-overlay';
 export const HEY_SOVRA_OVERLAY_IPC_HIDE = 'orkestra:hey-sovra-overlay:hide';

@@ -758,7 +758,7 @@ describe('WarmHydrogenRunner', () => {
     runner.dispose();
   });
 
-  it('creates an isolated zero-MCP --gemini-dir with symlinks to existing auth/runtime entries and uses 20m desktop idle timeout', () => {
+  it('creates an isolated zero-MCP --gemini-dir with symlinks to existing auth/runtime entries and uses 3m desktop idle timeout', () => {
     const root = mkdtempSync(join(tmpdir(), 'sovra-gemini-dir-test-'));
     try {
       const fakeHomeGemini = join(root, 'home-gemini');
@@ -784,9 +784,9 @@ describe('WarmHydrogenRunner', () => {
       expect(lstatSync(join(isolatedDir, 'settings.json')).isSymbolicLink()).toBe(true);
       expect(lstatSync(join(isolatedDir, 'state.json')).isSymbolicLink()).toBe(true);
 
-      // Desktop varsayılanı 20 dk, yalnızca SOVRA_HEADLESS=1 için 6 saat.
+      // Desktop varsayılanı 3 dk, yalnızca SOVRA_HEADLESS=1 için 6 saat.
       expect(resolveDefaultHydrogenIdleTimeoutMs({})).toBe(DESKTOP_IDLE_TIMEOUT_MS);
-      expect(DESKTOP_IDLE_TIMEOUT_MS).toBe(20 * 60_000);
+      expect(DESKTOP_IDLE_TIMEOUT_MS).toBe(3 * 60_000);
       expect(resolveDefaultHydrogenIdleTimeoutMs({ SOVRA_HEADLESS: '1' })).toBe(
         HEADLESS_IDLE_TIMEOUT_MS
       );

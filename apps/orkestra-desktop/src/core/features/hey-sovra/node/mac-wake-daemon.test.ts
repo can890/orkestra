@@ -5,9 +5,12 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it, vi } from 'vitest';
 import {
+  DESKTOP_SPEAKER_GATE_IDLE_UNLOAD_MS,
+  HEADLESS_SPEAKER_GATE_IDLE_UNLOAD_MS,
   HEY_SOVRA_LAUNCH_AGENT_LABEL,
   MacWakeDaemonController,
   SOVRA_WAKE_DAEMON_HASH_ENV,
+  resolveSpeakerGateIdleUnloadMs,
   type MacWakeDaemonFs,
 } from './mac-wake-daemon';
 
@@ -1089,6 +1092,136 @@ describe('MacWakeDaemonController', () => {
             score: 0.1,
           });
           expect(exec.mock.calls.length).toBe(countAfterCrash);
+        } finally {
+          await controller.dispose();
+        }
+      } finally {
+        await rm(tmp, { recursive: true, force: true });
+      }
+    });
+
+    it('ses parmak izi işçisi masaüstünde 90 sn, SOVRA_HEADLESS=1 iken 6 saat boşta bekleme süresi kullanır', () => {
+      expect(resolveSpeakerGateIdleUnloadMs({})).toBe(DESKTOP_SPEAKER_GATE_IDLE_UNLOAD_MS);
+      expect(DESKTOP_SPEAKER_GATE_IDLE_UNLOAD_MS).toBe(90_000);
+      expect(resolveSpeakerGateIdleUnloadMs({ SOVRA_HEADLESS: '1' })).toBe(
+        HEADLESS_SPEAKER_GATE_IDLE_UNLOAD_MS
+      );
+      expect(HEADLESS_SPEAKER_GATE_IDLE_UNLOAD_MS).toBe(6 * 60 * 60_000);
+    });
+
+    it('MacWakeDaemonController ses parmak izi işçisini boşta kalınca otomatik kapatır ve yeni istekte temizce yeniden başlatır', async () => {
+      const tmp = await mkdtemp(join(tmpdir(), 'mac-wake-idle-'));
+      try {
+        const resDir = join(tmp, 'resources');
+        const heyDir = join(resDir, 'hey-sovra');
+        const binDir = join(resDir, 'streaming-stt', 'venv', 'bin');
+        const userDataDir = join(tmp, 'userData');
+        const logPath = join(userDataDir, 'worker-events.log');
+        await mkdir(heyDir, { recursive: true });
+        await mkdir(binDir, { recursive: true });
+        await mkdir(userDataDir, { recursive: true });
+
+        const pyShim = join(binDir, 'python');
+        await writeFile(pyShim, '#!/bin/sh\nexec python3 "$@"\n', 'utf8');
+        await chmod(pyShim, 0o755);
+
+        const fakeGateScript = join(heyDir, 'speaker_gate.py');
+        await writeFile(
+          fakeGateScript,
+          [
+            'import base64, json, os, sys',
+            'log_path = os.path.join(os.environ["SOVRA_USER_DATA_DIR"], "worker-events.log")',
+            'def log(entry):',
+            '    with open(log_path, "a", encoding="utf-8") as fh:',
+            '        fh.write(json.dumps(entry) + "\\n")',
+            'cmd = sys.argv[1] if len(sys.argv) > 1 else ""',
+            'if cmd == "serve":',
+            '    log({"event": "serve_start", "pid": os.getpid()})',
+            '    while True:',
+            '        line = sys.stdin.readline()',
+            '        if not line:',
+            '            break',
+            '        req = json.loads(line)',
+            '        raw = base64.b64decode(req.get("pcm16Base64", ""))',
+            '        thr = float(req.get("threshold", 0.37))',
+            '        score = 0.62 if raw == b"OWNER" else 0.14',
+            '        sys.stdout.write(json.dumps({"ok": True, "verified": score >= thr, "score": score, "threshold": thr}) + "\\n")',
+            '        sys.stdout.flush()',
+            '    log({"event": "serve_eof", "pid": os.getpid()})',
+            'elif cmd == "verify":',
+            '    sys.stdin.buffer.read()',
+            '    log({"event": "oneshot_verify", "pid": os.getpid()})',
+            '    sys.stdout.write(json.dumps({"ok": True, "verified": True, "score": 0.55}) + "\\n")',
+            '    sys.stdout.flush()',
+          ].join('\n'),
+          'utf8'
+        );
+
+        const exec = vi.fn(async () => ({ stdout: '', stderr: '' }));
+        const controller = new MacWakeDaemonController({
+          userDataDir,
+          resourcesPath: resDir,
+          homeDir: tmp,
+          platform: 'darwin',
+          onWake: vi.fn(),
+          exec,
+          speakerWorkerTimeoutMs: 500,
+          speakerWorkerIdleUnloadMs: 120,
+        });
+
+        try {
+          const r1 = await controller.verifySpeaker(Buffer.from('OWNER'), 0.37);
+          expect(r1).toEqual({ checked: true, verified: true, score: 0.62 });
+
+          const events1 = (await readFile(logPath, 'utf8'))
+            .trim()
+            .split('\n')
+            .map((line) => JSON.parse(line) as { event: string; pid: number });
+          const firstStarts = events1.filter((e) => e.event === 'serve_start');
+          expect(firstStarts).toHaveLength(1);
+          const firstPid = firstStarts[0]!.pid;
+
+          // Boşta süre (120 ms) dolunca ilk işçi kendiliğinden kapanmalı.
+          let firstAlive = true;
+          for (let i = 0; i < 40; i += 1) {
+            try {
+              process.kill(firstPid, 0);
+              await new Promise((resolveDelay) => setTimeout(resolveDelay, 40));
+            } catch {
+              firstAlive = false;
+              break;
+            }
+          }
+          expect(firstAlive).toBe(false);
+
+          // Yeni doğrulama isteğinde tekil yedeğe düşmeden taze kalıcı işçi başlatılmalı.
+          const r2 = await controller.verifySpeaker(Buffer.from('TV'), 0.37);
+          expect(r2).toEqual({ checked: true, verified: false, score: 0.14 });
+
+          const events2 = (await readFile(logPath, 'utf8'))
+            .trim()
+            .split('\n')
+            .map((line) => JSON.parse(line) as { event: string; pid: number });
+          const allStarts = events2.filter((e) => e.event === 'serve_start');
+          expect(allStarts).toHaveLength(2);
+          const secondPid = allStarts[1]!.pid;
+          expect(secondPid).not.toBe(firstPid);
+          expect(events2.filter((e) => e.event === 'oneshot_verify')).toHaveLength(0);
+          // Çalışma zamanı önbelleği korunduğu için python paket kontrolü tekrar edilmez.
+          expect(exec).toHaveBeenCalledTimes(1);
+
+          await controller.dispose();
+          let secondAlive = true;
+          for (let i = 0; i < 30; i += 1) {
+            try {
+              process.kill(secondPid, 0);
+              await new Promise((resolveDelay) => setTimeout(resolveDelay, 40));
+            } catch {
+              secondAlive = false;
+              break;
+            }
+          }
+          expect(secondAlive).toBe(false);
         } finally {
           await controller.dispose();
         }

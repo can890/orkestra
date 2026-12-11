@@ -732,14 +732,14 @@ describe('VoiceWireController uzak TTS uç noktaları', () => {
 });
 
 describe('Ses işçileri boşta kapatma süreleri (bellek optimizasyonu)', () => {
-  it('masaüstünde Pocket TTS 10 dk, Streaming STT 3 dk; yalnız SOVRA_HEADLESS=1 iken 6 saat olur', () => {
+  it('masaüstünde Pocket TTS 90 sn, Streaming STT 90 sn; yalnız SOVRA_HEADLESS=1 iken 6 saat olur', () => {
     expect(resolveLocalTtsIdleUnloadMs({})).toBe(DESKTOP_TTS_IDLE_UNLOAD_MS);
-    expect(DESKTOP_TTS_IDLE_UNLOAD_MS).toBe(10 * 60_000);
+    expect(DESKTOP_TTS_IDLE_UNLOAD_MS).toBe(90_000);
     expect(resolveLocalTtsIdleUnloadMs({ SOVRA_HEADLESS: '1' })).toBe(HEADLESS_TTS_IDLE_UNLOAD_MS);
     expect(HEADLESS_TTS_IDLE_UNLOAD_MS).toBe(6 * 60 * 60_000);
 
     expect(resolveStreamingSttIdleUnloadMs({})).toBe(DESKTOP_STREAMING_STT_IDLE_UNLOAD_MS);
-    expect(DESKTOP_STREAMING_STT_IDLE_UNLOAD_MS).toBe(3 * 60_000);
+    expect(DESKTOP_STREAMING_STT_IDLE_UNLOAD_MS).toBe(90_000);
     expect(resolveStreamingSttIdleUnloadMs({ SOVRA_HEADLESS: '1' })).toBe(
       HEADLESS_STREAMING_STT_IDLE_UNLOAD_MS
     );

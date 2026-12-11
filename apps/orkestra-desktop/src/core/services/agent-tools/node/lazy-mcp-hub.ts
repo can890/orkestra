@@ -3,16 +3,42 @@ import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { homedir, tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { delimiter, join } from 'node:path';
 import type { Logger } from '@orkestra/shared/logger';
 
-const DEFAULT_IDLE_UNLOAD_MS = 10 * 60_000;
+const DEFAULT_IDLE_UNLOAD_MS = 2 * 60_000;
+const DEFAULT_WARM_CACHE_UNLOAD_MS = 5_000;
 const HANDSHAKE_TIMEOUT_MS = 120_000;
 const CALL_TIMEOUT_MS = 15 * 60_000;
 const KILL_GRACE_MS = 2_000;
 const MAX_BODY_BYTES = 4 * 1024 * 1024;
 export const MAX_REGISTRY_ENTRIES = 64;
 export const MAX_DISK_CACHE_FILES = 64;
+
+const NOISY_GLOBAL_ENV_KEYS = new Set([
+  'PWD',
+  'OLDPWD',
+  'SHLVL',
+  '_',
+  'TERM',
+  'TERM_PROGRAM',
+  'TERM_PROGRAM_VERSION',
+  'TERM_SESSION_ID',
+  'TMPDIR',
+  'XPC_FLAGS',
+  'XPC_SERVICE_NAME',
+  '__CF_USER_TEXT_ENCODING',
+  '__CFBundleIdentifier',
+  'SECURITYSESSIONID',
+  'LaunchInstanceID',
+  'ELECTRON_RUN_AS_NODE',
+  'ORKESTRA_CONVERSATION_ID',
+  'ORKESTRA_TOOLS_TOKEN',
+  'ORKESTRA_ORCHESTRA_TOKEN',
+  'ORKESTRA_COLAB_TOKEN',
+  'ORKESTRA_SUBAGENTS_COLAB_MCP',
+  'ORKESTRA_INSIDE_LAZY_HUB',
+]);
 
 const EPHEMERAL_SCHEMA_ENV_KEYS = new Set([
   'ORKESTRA_SUBAGENTS_PARENT_CONFIG',
@@ -28,6 +54,7 @@ export type LazyStdioMcpHubOptions = {
   stateDir: string;
   baseUrl: string;
   idleUnloadMs?: number;
+  warmCacheUnloadMs?: number;
   logger: Logger;
   token?: string;
 };
@@ -71,6 +98,7 @@ type LazyEntry = {
   child: RunningChild | null;
   starting: Promise<RunningChild> | null;
   inFlight: number;
+  usedForCall: boolean;
   idleTimer: ReturnType<typeof setTimeout> | null;
   lastUsedAt: number;
   lastUsedSeq: number;
@@ -106,9 +134,37 @@ function normalizeSchemaArg(arg: string): string {
   return arg;
 }
 
+function normalizePathEnv(value: string): string {
+  const seen = new Set<string>();
+  const segments: string[] = [];
+  for (const raw of value.split(delimiter)) {
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    const stripped = trimmed.replace(/[\\/]+$/, '');
+    const normalized = stripped || trimmed[0]!;
+    if (seen.has(normalized)) continue;
+    seen.add(normalized);
+    segments.push(normalized);
+  }
+  return segments.join(delimiter);
+}
+
+function isNoisyGlobalEnvKey(key: string): boolean {
+  return NOISY_GLOBAL_ENV_KEYS.has(key) || key.startsWith('VSCODE_');
+}
+
 export function computeLazyMcpKey(reg: LazyMcpServerRegistration): string {
+  const isGlobal = !reg.cwd?.trim();
   const sortedEnv = Object.entries(reg.env ?? {})
-    .filter((entry): entry is [string, string] => typeof entry[1] === 'string')
+    .filter((entry): entry is [string, string] => {
+      if (typeof entry[1] !== 'string') return false;
+      if (isGlobal && isNoisyGlobalEnvKey(entry[0])) return false;
+      return true;
+    })
+    .map(([key, value]): [string, string] => [
+      key,
+      isGlobal && key === 'PATH' ? normalizePathEnv(value) : value,
+    ])
     .sort(([a], [b]) => a.localeCompare(b));
   const canonical = JSON.stringify({
     name: reg.name,
@@ -153,7 +209,9 @@ export function computeLazyMcpSchemaCacheKey(reg: LazyMcpServerRegistration): st
  * - İlk `tools/call` (veya önbellek ıskası) geldiğinde her anahtar için tüm ajanlar arasında
  *   yalnızca TEK bir alt süreç başlatılır; eşzamanlı çağrılar yeniden yazılan JSON-RPC kimlikleriyle
  *   çoğullanır.
- * - Aktif çağrı bittikten sonra `idleUnloadMs` (varsayılan 10 dk) dolunca alt süreç kapatılır.
+ * - Yalnızca şema ısındırma (`initialize` / `tools/list`) için açılan alt süreçler `warmCacheUnloadMs`
+ *   (varsayılan 5 sn) sonra, gerçek araç çağrısı gören alt süreçler ise `idleUnloadMs` (varsayılan 2 dk)
+ *   dolunca süreç grubuyla birlikte kapatılır.
  */
 export class LazyStdioMcpHub {
   readonly baseUrl: string;
@@ -161,6 +219,7 @@ export class LazyStdioMcpHub {
   readonly discoveryFilePath: string;
   private readonly cacheDir: string;
   private readonly idleUnloadMs: number;
+  private readonly warmCacheUnloadMs: number;
   private readonly entries = new Map<string, LazyEntry>();
   private readonly schemaCache = new Map<string, CachedSchema>();
   private useSeq = 0;
@@ -172,6 +231,10 @@ export class LazyStdioMcpHub {
     this.discoveryFilePath = join(options.stateDir, 'lazy-mcp-hub.json');
     this.cacheDir = join(options.stateDir, 'lazy-mcp-cache');
     this.idleUnloadMs = Math.max(50, options.idleUnloadMs ?? DEFAULT_IDLE_UNLOAD_MS);
+    this.warmCacheUnloadMs = Math.min(
+      this.idleUnloadMs,
+      Math.max(20, options.warmCacheUnloadMs ?? DEFAULT_WARM_CACHE_UNLOAD_MS)
+    );
   }
 
   async writeDiscoveryFile(): Promise<void> {
@@ -232,6 +295,7 @@ export class LazyStdioMcpHub {
         child: null,
         starting: null,
         inFlight: 0,
+        usedForCall: false,
         idleTimer: null,
         lastUsedAt: now,
         lastUsedSeq: ++this.useSeq,
@@ -606,9 +670,11 @@ export class LazyStdioMcpHub {
     timeoutMs: number
   ): Promise<{ result?: unknown; error?: { code: number; message: string; data?: unknown } }> {
     this.clearIdleTimer(entry);
+    entry.usedForCall = true;
     entry.inFlight += 1;
     try {
       const child = await this.ensureChild(entry);
+      entry.usedForCall = true;
       return await this.sendChildRpc(child, method, params, timeoutMs);
     } finally {
       entry.inFlight = Math.max(0, entry.inFlight - 1);
@@ -641,8 +707,9 @@ export class LazyStdioMcpHub {
     const reg = entry.registration;
     const proc = spawn(reg.command, reg.args, {
       cwd: reg.cwd || homedir(),
-      env: { ...process.env, ...(reg.env ?? {}) },
+      env: { ...process.env, ...(reg.env ?? {}), ORKESTRA_INSIDE_LAZY_HUB: '1' },
       stdio: ['pipe', 'pipe', 'pipe'],
+      detached: process.platform !== 'win32',
       windowsHide: true,
     });
     const child: RunningChild = {
@@ -685,7 +752,12 @@ export class LazyStdioMcpHub {
         clearTimeout(child.killTimer);
         child.killTimer = null;
       }
-      if (entry.child === child) entry.child = null;
+      if (entry.child === child) {
+        entry.child = null;
+        entry.usedForCall = false;
+      } else if (!entry.child && entry.inFlight === 0) {
+        entry.usedForCall = false;
+      }
       for (const pending of child.pending.values()) {
         clearTimeout(pending.timer);
         pending.reject(reason);
@@ -807,19 +879,26 @@ export class LazyStdioMcpHub {
   private scheduleIdleUnload(entry: LazyEntry): void {
     this.clearIdleTimer(entry);
     if (this.disposed || entry.inFlight > 0 || !entry.child || entry.child.closed) return;
+    const delayMs = entry.usedForCall ? this.idleUnloadMs : this.warmCacheUnloadMs;
     entry.idleTimer = setTimeout(() => {
       entry.idleTimer = null;
       if (entry.inFlight > 0 || !entry.child || entry.child.closed) return;
       this.options.logger.debug('LazyStdioMcpHub: boşta kalan MCP süreci uyutuluyor', {
         name: entry.registration.name,
+        usedForCall: entry.usedForCall,
       });
       this.terminateChild(entry, entry.child, new Error('Idle MCP server unloaded.'));
-    }, this.idleUnloadMs);
+    }, delayMs);
     entry.idleTimer.unref();
   }
 
   private terminateChild(entry: LazyEntry, child: RunningChild, reason: Error): void {
-    if (entry.child === child) entry.child = null;
+    if (entry.child === child) {
+      entry.child = null;
+      entry.usedForCall = false;
+    } else if (!entry.child && entry.inFlight === 0) {
+      entry.usedForCall = false;
+    }
     if (child.closed) return;
     child.closed = true;
     for (const pending of child.pending.values()) {
@@ -835,20 +914,28 @@ export class LazyStdioMcpHub {
     } catch {
       /* ignore */
     }
-    try {
-      child.process.kill('SIGTERM');
-    } catch {
-      /* ignore */
-    }
+    killProcessTree(child.process, 'SIGTERM');
     child.killTimer = setTimeout(() => {
       child.killTimer = null;
-      try {
-        child.process.kill('SIGKILL');
-      } catch {
-        /* ignore */
-      }
+      killProcessTree(child.process, 'SIGKILL');
     }, KILL_GRACE_MS);
     child.killTimer.unref();
+  }
+}
+
+function killProcessTree(proc: ChildProcessWithoutNullStreams, signal: NodeJS.Signals): void {
+  if (process.platform !== 'win32' && typeof proc.pid === 'number' && proc.pid > 0) {
+    try {
+      process.kill(-proc.pid, signal);
+      return;
+    } catch {
+      /* Süreç grubu yoksa tekil sürece doğrudan sinyal gönder. */
+    }
+  }
+  try {
+    proc.kill(signal);
+  } catch {
+    /* ignore */
   }
 }
 

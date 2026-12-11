@@ -14,6 +14,16 @@ export const SOVRA_WAKE_DAEMON_HASH_ENV = 'SOVRA_WAKE_DAEMON_HASH';
 const MAX_BRIDGE_BODY_BYTES = 16 * 1024;
 const PYTHON_DEP_CHECK_ARGS = ['-c', 'import sherpa_onnx, numpy'] as const;
 const SPEAKER_WORKER_TIMEOUT_MS = 5_000;
+// Masaüstünde ses parmak izi işçisi (speaker_gate.py serve) 90 sn boşta kalınca kapatılır;
+// yalnız yavaş Huawei sunucusunda (SOVRA_HEADLESS=1) 6 saat sıcak tutulur.
+export const DESKTOP_SPEAKER_GATE_IDLE_UNLOAD_MS = 90_000;
+export const HEADLESS_SPEAKER_GATE_IDLE_UNLOAD_MS = 6 * 60 * 60_000;
+
+export function resolveSpeakerGateIdleUnloadMs(env: NodeJS.ProcessEnv = process.env): number {
+  return env.SOVRA_HEADLESS === '1'
+    ? HEADLESS_SPEAKER_GATE_IDLE_UNLOAD_MS
+    : DESKTOP_SPEAKER_GATE_IDLE_UNLOAD_MS;
+}
 
 type SpeakerWorkerPending = {
   resolve: (line: string) => void;
@@ -124,6 +134,7 @@ export type MacWakeDaemonOptions = {
   readonly exec?: MacWakeDaemonExec;
   readonly speakerGateRunner?: SpeakerGateRunner;
   readonly speakerWorkerTimeoutMs?: number;
+  readonly speakerWorkerIdleUnloadMs?: number;
 };
 
 const defaultFs: MacWakeDaemonFs = {
@@ -288,6 +299,7 @@ export class MacWakeDaemonController {
   private pauseUntilMs = 0;
   private pendingInstallWhenPythonReady = false;
   private speakerWorker: SpeakerWorkerHandle | null = null;
+  private speakerWorkerIdleTimer: ReturnType<typeof setTimeout> | null = null;
   private speakerWorkerQueue: Promise<void> = Promise.resolve();
   private cachedSpeakerGateRuntime: { pythonPath: string; scriptPath: string } | null = null;
   private speakerGateResolvePromise: Promise<{ pythonPath: string; scriptPath: string } | null> | null =
@@ -667,6 +679,7 @@ export class MacWakeDaemonController {
 
   async dispose(): Promise<void> {
     this.disposed = true;
+    this.clearSpeakerWorkerIdleTimer();
     this.invalidateSpeakerGateRuntimeCache();
     this.killSpeakerWorker('Denetleyici kapatıldı.');
     await this.stopBridge();
@@ -832,7 +845,29 @@ export class MacWakeDaemonController {
     }
   }
 
+  private clearSpeakerWorkerIdleTimer(): void {
+    if (this.speakerWorkerIdleTimer) {
+      clearTimeout(this.speakerWorkerIdleTimer);
+      this.speakerWorkerIdleTimer = null;
+    }
+  }
+
+  private scheduleSpeakerWorkerIdleUnload(): void {
+    this.clearSpeakerWorkerIdleTimer();
+    if (this.disposed || !this.speakerWorker) return;
+    const delayMs = this.options.speakerWorkerIdleUnloadMs ?? resolveSpeakerGateIdleUnloadMs();
+    if (delayMs <= 0) return;
+    this.speakerWorkerIdleTimer = setTimeout(() => {
+      this.speakerWorkerIdleTimer = null;
+      if (this.speakerWorker && !this.speakerWorker.pending) {
+        this.killSpeakerWorker('Ses parmak izi işçisi boşta uyutuldu.');
+      }
+    }, delayMs);
+    this.speakerWorkerIdleTimer.unref();
+  }
+
   private killSpeakerWorker(reason = 'Ses parmak izi işçisi kapatıldı.'): void {
+    this.clearSpeakerWorkerIdleTimer();
     const worker = this.speakerWorker;
     this.speakerWorker = null;
     if (!worker) return;
@@ -957,37 +992,44 @@ export class MacWakeDaemonController {
       if (this.disposed) {
         throw new Error('Denetleyici kapatıldı.');
       }
-      const worker = this.ensureSpeakerWorker(runtime);
-      const line = await new Promise<string>((resolve, reject) => {
-        const timer = setTimeout(() => {
-          this.invalidateSpeakerGateRuntimeCache();
-          if (this.speakerWorker === worker) {
-            this.killSpeakerWorker('Ses parmak izi işçisi zaman aşımına uğradı.');
-          } else if (worker.pending) {
-            const pending = worker.pending;
-            worker.pending = null;
-            pending.reject(new Error('Ses parmak izi işçisi zaman aşımına uğradı.'));
+      this.clearSpeakerWorkerIdleTimer();
+      try {
+        const worker = this.ensureSpeakerWorker(runtime);
+        const line = await new Promise<string>((resolve, reject) => {
+          const timer = setTimeout(() => {
+            this.invalidateSpeakerGateRuntimeCache();
+            if (this.speakerWorker === worker) {
+              this.killSpeakerWorker('Ses parmak izi işçisi zaman aşımına uğradı.');
+            } else if (worker.pending) {
+              const pending = worker.pending;
+              worker.pending = null;
+              pending.reject(new Error('Ses parmak izi işçisi zaman aşımına uğradı.'));
+            }
+          }, timeoutMs);
+          worker.pending = { resolve, reject, timer };
+          try {
+            worker.proc.stdin.write(`${JSON.stringify(payload)}\n`);
+          } catch (error) {
+            const err = error instanceof Error ? error : new Error(String(error));
+            if (this.speakerWorker === worker) {
+              this.killSpeakerWorker(err.message);
+            } else {
+              clearTimeout(timer);
+              worker.pending = null;
+              reject(err);
+            }
           }
-        }, timeoutMs);
-        worker.pending = { resolve, reject, timer };
-        try {
-          worker.proc.stdin.write(`${JSON.stringify(payload)}\n`);
-        } catch (error) {
-          const err = error instanceof Error ? error : new Error(String(error));
-          if (this.speakerWorker === worker) {
-            this.killSpeakerWorker(err.message);
-          } else {
-            clearTimeout(timer);
-            worker.pending = null;
-            reject(err);
-          }
+        });
+        const parsed = parseLastJsonLine(line);
+        if (!parsed) {
+          throw new Error('Ses parmak izi işçisi geçersiz yanıt döndü.');
         }
-      });
-      const parsed = parseLastJsonLine(line);
-      if (!parsed) {
-        throw new Error('Ses parmak izi işçisi geçersiz yanıt döndü.');
+        return parsed;
+      } finally {
+        if (!this.disposed) {
+          this.scheduleSpeakerWorkerIdleUnload();
+        }
       }
-      return parsed;
     };
 
     const resultPromise = this.speakerWorkerQueue.then(run, run);

@@ -22,7 +22,7 @@ import {
 } from './browser-webview-types';
 
 const WEBVIEW_ALLOW_POPUPS_ATTRIBUTE = 'true' as unknown as boolean;
-const IDLE_SLEEP_MS = 20 * 60_000;
+export const DEFAULT_WEBVIEW_IDLE_SLEEP_MS = 10 * 60_000;
 const IDLE_CHECK_INTERVAL_MS = 60_000;
 
 /**
@@ -288,7 +288,7 @@ const BrowserWebviewEntry = observer(function BrowserWebviewEntry({
         lastActiveAtRef.current = Date.now();
         return;
       }
-      if (Date.now() - lastActiveAtRef.current >= IDLE_SLEEP_MS) {
+      if (Date.now() - lastActiveAtRef.current >= DEFAULT_WEBVIEW_IDLE_SLEEP_MS) {
         sleepingRef.current = true;
         setSleeping(true);
       }

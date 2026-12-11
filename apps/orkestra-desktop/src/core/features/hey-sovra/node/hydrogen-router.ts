@@ -188,9 +188,9 @@ export type WarmHydrogenRunnerOptions = {
   logger?: Pick<Logger, 'info' | 'warn' | 'debug'>;
 };
 
-// Masaüstünde boşta bellek tutmamak için 20 dk sonra kapanır; yalnız yavaş Huawei sunucusunda
+// Masaüstünde boşta bellek tutmamak için 3 dk sonra kapanır; yalnız yavaş Huawei sunucusunda
 // (SOVRA_HEADLESS=1) 6 saat sıcak tutulur.
-export const DESKTOP_IDLE_TIMEOUT_MS = 20 * 60_000;
+export const DESKTOP_IDLE_TIMEOUT_MS = 3 * 60_000;
 export const HEADLESS_IDLE_TIMEOUT_MS = 6 * 60 * 60_000;
 
 export function resolveDefaultHydrogenIdleTimeoutMs(

@@ -20,18 +20,27 @@ const baseDir = dirname(sessionPath);
 const cachePath = join(baseDir, 'tools-cache.json');
 const serverName = config.server_name || 'google_' + client.tool;
 const childArgs = ['workspace-mcp==2.0.0', '--transport', 'stdio', '--tools', client.tool];
-const childEnv = {
-  ...process.env,
-  PATH: [join(homedir(), '.local', 'bin'), '/opt/homebrew/bin', '/usr/local/bin', process.env.PATH ?? ''].join(delimiter),
+const credentialsDir = join(baseDir, 'google-credentials');
+const hubGoogleEnv = {
+  PATH: [join(homedir(), '.local', 'bin'), '/opt/homebrew/bin', '/usr/local/bin', '/usr/bin', '/bin'].join(delimiter),
   GOOGLE_OAUTH_CLIENT_ID: config.client_id,
   GOOGLE_OAUTH_CLIENT_SECRET: client.client_secret,
   USER_GOOGLE_EMAIL: client.email,
-  WORKSPACE_MCP_CREDENTIALS_DIR: join(baseDir, 'google-credentials'),
-  GOOGLE_MCP_CREDENTIALS_DIR: join(baseDir, 'google-credentials'),
+  WORKSPACE_MCP_CREDENTIALS_DIR: credentialsDir,
+  GOOGLE_MCP_CREDENTIALS_DIR: credentialsDir,
+};
+const childEnv = {
+  ...process.env,
+  ...hubGoogleEnv,
+  PATH: [join(homedir(), '.local', 'bin'), '/opt/homebrew/bin', '/usr/local/bin', process.env.PATH ?? ''].join(delimiter),
 };
 delete childEnv.ELECTRON_RUN_AS_NODE;
 
-const IDLE_UNLOAD_MS = Number(process.env.ORKESTRA_GOOGLE_BRIDGE_IDLE_MS) || 10 * 60 * 1000;
+const IDLE_UNLOAD_MS = Number(process.env.ORKESTRA_GOOGLE_BRIDGE_IDLE_MS) || 2 * 60 * 1000;
+const WARM_CACHE_UNLOAD_MS = Math.min(
+  IDLE_UNLOAD_MS,
+  Math.max(20, Number(process.env.ORKESTRA_GOOGLE_BRIDGE_WARM_IDLE_MS) || 5000)
+);
 const HANDSHAKE_TIMEOUT_MS = 120 * 1000;
 const CALL_TIMEOUT_MS = 15 * 60 * 1000;
 
@@ -71,6 +80,7 @@ function resolveOrkestraStateDir() {
 }
 
 async function resolveHubEndpoint() {
+  if (process.env.ORKESTRA_INSIDE_LAZY_HUB === '1') return null;
   if (hubEndpoint) return hubEndpoint;
   if (hubResolvePromise) return hubResolvePromise;
   hubResolvePromise = (async () => {
@@ -103,7 +113,7 @@ async function resolveHubEndpoint() {
           name: serverName,
           command: 'uvx',
           args: childArgs,
-          env: childEnv,
+          env: hubGoogleEnv,
         }),
         signal: AbortSignal.timeout(2000),
       });
@@ -148,6 +158,7 @@ async function forwardToHub(message) {
 let childState = null;
 let childStarting = null;
 let inFlight = 0;
+let usedForCall = false;
 let idleTimer = null;
 
 function clearIdle() {
@@ -157,9 +168,21 @@ function clearIdle() {
   }
 }
 
+function killProcessTree(proc, signal) {
+  if (process.platform !== 'win32' && typeof proc.pid === 'number' && proc.pid > 0) {
+    try {
+      process.kill(-proc.pid, signal);
+      return;
+    } catch {}
+  }
+  try { proc.kill(signal); } catch {}
+}
+
 function killChild(reason) {
+  clearIdle();
   const current = childState;
   childState = null;
+  usedForCall = false;
   if (!current || current.closed) return;
   current.closed = true;
   for (const item of current.pending.values()) {
@@ -168,9 +191,9 @@ function killChild(reason) {
   }
   current.pending.clear();
   try { current.proc.stdin.end(); } catch {}
-  try { current.proc.kill('SIGTERM'); } catch {}
+  killProcessTree(current.proc, 'SIGTERM');
   const t = setTimeout(() => {
-    try { current.proc.kill('SIGKILL'); } catch {}
+    killProcessTree(current.proc, 'SIGKILL');
   }, 2000);
   t.unref();
 }
@@ -178,10 +201,11 @@ function killChild(reason) {
 function scheduleIdle() {
   clearIdle();
   if (inFlight > 0 || !childState || childState.closed) return;
+  const delayMs = usedForCall ? IDLE_UNLOAD_MS : WARM_CACHE_UNLOAD_MS;
   idleTimer = setTimeout(() => {
     idleTimer = null;
     if (inFlight === 0) killChild(new Error('Idle Google Workspace bridge unloaded.'));
-  }, IDLE_UNLOAD_MS);
+  }, delayMs);
   idleTimer.unref();
 }
 
@@ -213,6 +237,7 @@ async function ensureChild() {
     const proc = spawn('uvx', childArgs, {
       stdio: ['pipe', 'pipe', 'pipe'],
       env: childEnv,
+      detached: process.platform !== 'win32',
       windowsHide: true,
     });
     const state = { proc, pending: new Map(), nextId: 0, buffer: '', closed: false };
@@ -239,7 +264,12 @@ async function ensureChild() {
     const finish = (err) => {
       if (state.closed) return;
       state.closed = true;
-      if (childState === state) childState = null;
+      if (childState === state) {
+        childState = null;
+        usedForCall = false;
+      } else if (!childState && inFlight === 0) {
+        usedForCall = false;
+      }
       for (const item of state.pending.values()) {
         clearTimeout(item.timer);
         item.reject(err);
@@ -349,9 +379,11 @@ async function handleMessage(message) {
     }
 
     clearIdle();
+    usedForCall = true;
     inFlight += 1;
     try {
       const state = await ensureChild();
+      usedForCall = true;
       const reply = await sendChildRpc(state, method, params, CALL_TIMEOUT_MS);
       if (reply.error) {
         send({ jsonrpc: '2.0', id, error: reply.error });

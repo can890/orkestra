@@ -68,3 +68,9 @@ Compact, durable engineering invariants — keep additions concise and non-dupli
 3. **Isolate Secondary Electron Windows & Keep Renderer Caches Lazy/Bounded**
    - Loading main `index.html` in lightweight overlays (e.g., `hey-sovra-overlay`) loads the full React bundle, Monaco, and eager module-level IndexedDB dumps (~358 MB); give overlays a dedicated MPA entry (`hey-sovra-overlay.html`) and keep Monaco/transcript caches lazy and LRU-bounded.
    - Honor `ORKESTRA_STATE_DIR` / `XDG_STATE_HOME` before `~/.local/state/orkestra` in discovery helpers so unit tests never touch a live desktop hub.
+
+4. **Process-Group Kill & Fast Warm-Cache Unload for `uvx`/Stdio Hubs**
+   - Wrappers like `uvx` spawn heavy Python grandchildren (`workspace-mcp`, `google-cloud-db-context-engineering`). Always spawn hub children with `detached: true` on POSIX and terminate `-proc.pid` (`SIGTERM` -> `SIGKILL`) to prevent orphan grandchildren; also unload cache-warm-only spawns (`initialize`/`tools/list` with `usedForCall === false`) within 5s instead of holding hundreds of MB for minutes, and pass `ORKESTRA_INSIDE_LAZY_HUB=1` so bridged scripts never recurse back into the hub.
+
+5. **Deduplicate Global MCP Registrations & Add Idle Timers to All Helper Daemons**
+   - Strip noisy inherited shell/session env vars (`PWD`, `SHLVL`, `TMPDIR`, tokens) and normalize `PATH` when keying global (`!cwd`) hub servers, classify remote `uvx` packages without relative paths as global home-scoped, and ensure every long-lived helper (including `speaker_gate.py serve`) has a desktop idle unload timer (`90s`) with transparent respawn.

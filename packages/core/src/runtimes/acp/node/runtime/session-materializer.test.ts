@@ -552,6 +552,20 @@ describe('SessionMaterializer', () => {
               enabled: true,
             },
             {
+              name: 'google-cloud-db-context-engineering',
+              transport: 'stdio' as const,
+              command: 'uvx',
+              args: ['google-cloud-db-context-engineering@0.7.2'],
+              enabled: true,
+            },
+            {
+              name: 'local-uvx-tool',
+              transport: 'stdio' as const,
+              command: 'uvx',
+              args: ['--from', './local-mcp', 'serve'],
+              enabled: true,
+            },
+            {
               name: 'local-project-tool',
               transport: 'stdio' as const,
               command: 'node',
@@ -601,6 +615,20 @@ describe('SessionMaterializer', () => {
               enabled: true,
             },
             {
+              name: 'google-cloud-db-context-engineering',
+              transport: 'stdio' as const,
+              command: 'uvx',
+              args: ['google-cloud-db-context-engineering@0.7.2'],
+              enabled: true,
+            },
+            {
+              name: 'local-uvx-tool',
+              transport: 'stdio' as const,
+              command: 'uvx',
+              args: ['--from', './local-mcp', 'serve'],
+              enabled: true,
+            },
+            {
               name: 'local-project-tool',
               transport: 'stdio' as const,
               command: 'node',
@@ -631,6 +659,18 @@ describe('SessionMaterializer', () => {
         const dakReg = registrations.find((r) => r.name === 'data-agent-kit-bq');
         expect(dakReg).toBeDefined();
         expect(dakReg!.cwd).toBeUndefined();
+
+        const dbContextRegs = registrations.filter(
+          (r) => r.name === 'google-cloud-db-context-engineering'
+        );
+        expect(dbContextRegs).toHaveLength(2);
+        expect(dbContextRegs[0]!.cwd).toBeUndefined();
+        expect(dbContextRegs[1]!.cwd).toBeUndefined();
+
+        const localUvxRegs = registrations.filter((r) => r.name === 'local-uvx-tool');
+        expect(localUvxRegs).toHaveLength(2);
+        expect(localUvxRegs[0]!.cwd).toBe('/workspace/project-a');
+        expect(localUvxRegs[1]!.cwd).toBe('/workspace/project-b');
 
         const localRegs = registrations.filter((r) => r.name === 'local-project-tool');
         expect(localRegs).toHaveLength(2);

@@ -183,13 +183,15 @@ describe('hey-sovra-overlay-window', () => {
     expect(getHeySovraOverlayWindowId()).toBe(mockHost.createdWindows[0]!.webContents.id);
   });
 
-  it('destroys hidden overlay after OVERLAY_IDLE_DESTROY_MS and cancels destroy when reshown in time', () => {
+  it('destroys hidden overlay after OVERLAY_IDLE_DESTROY_MS (60s) and cancels destroy when reshown in time', () => {
+    expect(OVERLAY_IDLE_DESTROY_MS).toBe(60_000);
+
     showHeySovraOverlayWindow();
     const firstWin = mockHost.createdWindows[0]!;
 
-    // Gizle -> 4 dk sonra tekrar göster -> pencere yok edilmemeli ve yeniden kullanılmalı.
+    // Gizle -> 50 sn sonra tekrar göster -> pencere yok edilmemeli ve yeniden kullanılmalı.
     hideHeySovraOverlayWindow();
-    vi.advanceTimersByTime(OVERLAY_IDLE_DESTROY_MS - 60_000);
+    vi.advanceTimersByTime(OVERLAY_IDLE_DESTROY_MS - 10_000);
     expect(firstWin.isDestroyed()).toBe(false);
     expect(firstWin.hide).toHaveBeenCalledTimes(1);
 
@@ -198,7 +200,7 @@ describe('hey-sovra-overlay-window', () => {
     expect(firstWin.isDestroyed()).toBe(false);
     expect(mockHost.createdWindows).toHaveLength(1);
 
-    // Şimdi gizle ve 5 dk bekle -> pencere bellek iadesi için yok edilmeli.
+    // Şimdi gizle ve 60 sn bekle -> pencere bellek iadesi için yok edilmeli.
     hideHeySovraOverlayWindow();
     vi.advanceTimersByTime(OVERLAY_IDLE_DESTROY_MS);
     expect(firstWin.isDestroyed()).toBe(true);

@@ -22,9 +22,9 @@ const execFileAsync = promisify(execFile);
 
 const POCKET_TTS_REPO_ID = 'wite-tech/pocket-tts-turkish';
 const DETECT_CACHE_TTL_MS = 30_000;
-// Masaüstünde (~700 MB RAM) 10 dk boşta kalınca kapatılır; uyanma anında paralel ısınır.
+// Masaüstünde (~1 GB RAM) 90 sn boşta kalınca kapatılır; uyanma anında paralel ısınır.
 // Yalnız yavaş Huawei sunucusunda (SOVRA_HEADLESS=1) 6 saat sıcak tutulur.
-export const DESKTOP_TTS_IDLE_UNLOAD_MS = 10 * 60_000;
+export const DESKTOP_TTS_IDLE_UNLOAD_MS = 90_000;
 export const HEADLESS_TTS_IDLE_UNLOAD_MS = 6 * 60 * 60_000;
 
 export function resolveLocalTtsIdleUnloadMs(env: NodeJS.ProcessEnv = process.env): number {

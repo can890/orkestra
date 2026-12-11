@@ -19,9 +19,9 @@ const execFileAsync = promisify(execFile);
 export const STREAMING_STT_MODEL_REPO = 'mihuai/turkish-stt-66m-v2';
 export const STREAMING_STT_MODEL_SIZE_MB = 71;
 const DETECT_CACHE_TTL_MS = 30_000;
-// Masaüstünde wake_daemon zaten Sherpa-ONNX tuttuğu için ikinci işçi 3 dk boşta kalınca kapatılır.
+// Masaüstünde wake_daemon zaten Sherpa-ONNX tuttuğu için ikinci işçi 90 sn boşta kalınca kapatılır.
 // Yalnız yavaş Huawei sunucusunda (SOVRA_HEADLESS=1) 6 saat sıcak tutulur.
-export const DESKTOP_STREAMING_STT_IDLE_UNLOAD_MS = 3 * 60_000;
+export const DESKTOP_STREAMING_STT_IDLE_UNLOAD_MS = 90_000;
 export const HEADLESS_STREAMING_STT_IDLE_UNLOAD_MS = 6 * 60 * 60_000;
 
 export function resolveStreamingSttIdleUnloadMs(env: NodeJS.ProcessEnv = process.env): number {
