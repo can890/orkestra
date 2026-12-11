@@ -431,7 +431,7 @@ function arr(value: unknown): unknown[] {
 export function baseModelFamily(modelId: string): string {
   return modelId
     .toLowerCase()
-    .replace(/-(low|medium|high|xhigh|max|ultra)$/i, '')
+    .replace(/-(low|medium|high|xhigh|max|ultra|persistent)$/i, '')
     .trim();
 }
 
@@ -572,8 +572,8 @@ export function estimateBlueprintSavingsPct(blueprint: TeamBlueprint): number {
     blueprint.lead.effort !== 'max' &&
     blueprint.worker.effort !== 'xhigh' &&
     blueprint.worker.effort !== 'max' &&
-    !/(xhigh|max|ultra)$/i.test(blueprint.lead.modelId) &&
-    !/(xhigh|max|ultra)$/i.test(blueprint.worker.modelId);
+    !/(xhigh|max|ultra|persistent)$/i.test(blueprint.lead.modelId) &&
+    !/(xhigh|max|ultra|persistent)$/i.test(blueprint.worker.modelId);
   const workerIsCheaperTier =
     FAST_CHEAP_RE.test(blueprint.worker.modelId) ||
     (EXPENSIVE_TIER_RE.test(blueprint.lead.modelId) &&

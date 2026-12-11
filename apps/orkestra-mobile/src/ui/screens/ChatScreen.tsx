@@ -1625,10 +1625,8 @@ function ChatView(props: {
 
   const effectiveEffortLabel = useMemo(() => {
     if (optimisticConfig.effort) {
-      return (
-        props.config?.efforts.find((o) => o.id === optimisticConfig.effort)?.name ??
-        formatEffortLabel(optimisticConfig.effort)
-      );
+      const matched = props.config?.efforts.find((o) => o.id === optimisticConfig.effort)?.name;
+      return formatEffortLabel(matched ?? optimisticConfig.effort);
     }
     return props.config?.effortLabel ? formatEffortLabel(props.config.effortLabel) : null;
   }, [optimisticConfig.effort, props.config]);
