@@ -109,7 +109,7 @@ function colabChildPreamble(hasTools) {
   return [
     '[Sovra] Google Colab compute is ACTIVE. Do not run heavy commands on this machine: tests, type checks, linters, builds, package installs, dev servers, benchmarks, large codebase searches, ffmpeg/whisper/render and other media or ML jobs.',
     hasTools
-      ? 'Run them on Colab with the orkestra-colab MCP tools: colab_project_run (pass your working directory as local_dir; it syncs the folder and runs the command there), colab_exec / colab_job_start for other work, colab_upload / colab_download for files.'
+      ? 'Run them on Colab with the orkestra-colab MCP tools: colab_project_run (pass your working directory as local_dir; it syncs the folder and runs the command there), colab_exec / colab_job_start for other work, colab_upload / colab_download for files. Fire independent commands in parallel in the same turn instead of queuing them sequentially, and use background: true (or colab_job_start) for commands over ~90s.'
       : 'You do not have the Colab tools in this run: do not run such commands yourself; finish the rest of the task and list in your final answer exactly which commands still need to run (the parent agent runs them on Colab).',
     'Reading and editing files and tiny git commands are fine locally.',
   ].join(' ');

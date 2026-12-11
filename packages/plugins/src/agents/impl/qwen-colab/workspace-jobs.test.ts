@@ -142,6 +142,34 @@ describe('workspace jobs', () => {
     expect(listColabWorkSlots().map((s) => s.id)).toEqual(['sovra-is-2']);
   });
 
+  it('deduplicates shared project syncs and moves multiple running jobs in parallel', async () => {
+    recordColabJob({
+      jobId: 'job-1',
+      name: 'tests',
+      session: 'sovra-is',
+      startedAt: Date.now(),
+      spec: { cwd: '/content/projects/app', command: 'pnpm test', localDir: '/tmp/app' },
+    });
+    recordColabJob({
+      jobId: 'job-2',
+      name: 'typecheck',
+      session: 'sovra-is',
+      startedAt: Date.now(),
+      spec: { cwd: '/content/projects/app', command: 'pnpm typecheck', localDir: '/tmp/app' },
+    });
+    remote.jobs.set('sovra-is', [
+      { jobId: 'job-1', name: 'tests', status: 'running' },
+      { jobId: 'job-2', name: 'typecheck', status: 'running' },
+    ]);
+
+    const res = await closeColabWorkspace('sovra-is', { moveJobsTo: 'A100' });
+    expect(res.moved.map((j) => j.jobId).sort()).toEqual(['job-1', 'job-2']);
+    expect(res.failed).toEqual([]);
+    // Aynı proje klasörü iki iş için yalnız bir kez eşitlenir.
+    expect(remote.synced).toEqual([{ localDir: '/tmp/app', session: 'sovra-is-2' }]);
+    expect(remote.started).toHaveLength(2);
+  });
+
   it('refuses to move jobs to a workspace that is not open', async () => {
     await expect(closeColabWorkspace('sovra-is', { moveJobsTo: 'H100' })).rejects.toThrow(
       'açık bir çalışma alanı bulunamadı'

@@ -1,4 +1,4 @@
-import { runColabSshCommand } from './ssh';
+import { buildRaiseColabSshdMaxSessionsSnippet, runColabSshCommand } from './ssh';
 
 /**
  * Colab araç kutusu, iki aşamada:
@@ -11,7 +11,7 @@ import { runColabSshCommand } from './ssh';
  */
 
 /** Betik değişince artırılır; makinedeki eski işaret yeni kurulumu engellemez. */
-export const COLAB_TOOLBOX_VERSION = 2;
+export const COLAB_TOOLBOX_VERSION = 3;
 /** Ek paket betiği değişince artırılır. */
 export const COLAB_TOOLBOX_EXTRAS_VERSION = 1;
 export const COLAB_TOOLBOX_DIR = '/content/.sovra-toolbox';
@@ -193,9 +193,12 @@ flock 9
 log() { echo "[sovra-toolbox] $*"; }
 export DEBIAN_FRONTEND=noninteractive
 start=$(date +%s)
-log "apt paketleri"
-apt-get update -qq >/dev/null 2>&1 || true
-apt-get install -y -qq --no-install-recommends ripgrep fd-find jq ffmpeg melt sox git-lfs rsync zip unzip xz-utils >/dev/null 2>&1 || log "apt kısmen başarısız"
+${buildRaiseColabSshdMaxSessionsSnippet(COLAB_TOOLBOX_DIR)}
+if ! (command -v rg >/dev/null 2>&1 && command -v fd >/dev/null 2>&1 && command -v jq >/dev/null 2>&1 && command -v ffmpeg >/dev/null 2>&1 && command -v melt >/dev/null 2>&1 && command -v sox >/dev/null 2>&1 && command -v git-lfs >/dev/null 2>&1 && command -v rsync >/dev/null 2>&1); then
+  log "apt paketleri"
+  apt-get update -qq >/dev/null 2>&1 || true
+  apt-get install -y -qq --no-install-recommends ripgrep fd-find jq ffmpeg melt sox git-lfs rsync zip unzip xz-utils >/dev/null 2>&1 || log "apt kısmen başarısız"
+fi
 command -v fd >/dev/null 2>&1 || { command -v fdfind >/dev/null 2>&1 && ln -sf "$(command -v fdfind)" /usr/local/bin/fd; }
 if ! node -v 2>/dev/null | grep -q '^v24\\.'; then
   log "node ${TOOLBOX_NODE_VERSION}"
@@ -233,15 +236,17 @@ exec node "$REAL" "$@"
 WRAP
   chmod +x /usr/local/bin/pnpm
 fi
-log "python araçları"
-# Sistem Python'u (Colab'ın torch'u, Medya Stüdyosu'nun ComfyUI'ı) ortaktır: kurulu hiçbir paketin
-# sürümü değişmesin diye mevcut sürümler kısıt olarak verilir. Olmazsa araçlar ayrı ortama kurulur.
-pip freeze 2>/dev/null | grep '==' > "$DIR/pip-constraints.txt"
-if ! pip install -q -c "$DIR/pip-constraints.txt" faster-whisper auto-editor yt-dlp >/dev/null 2>&1; then
-  log "python araçları ayrı ortama kuruluyor"
-  for tool in auto-editor yt-dlp whisper-ctranslate2; do
-    UV_TOOL_BIN_DIR=/usr/local/bin uv tool install -q "$tool" >/dev/null 2>&1 || log "$tool kurulamadı"
-  done
+if ! (python3 -c 'import faster_whisper' >/dev/null 2>&1 && command -v auto-editor >/dev/null 2>&1 && command -v yt-dlp >/dev/null 2>&1); then
+  log "python araçları"
+  # Sistem Python'u (Colab'ın torch'u, Medya Stüdyosu'nun ComfyUI'ı) ortaktır: kurulu hiçbir paketin
+  # sürümü değişmesin diye mevcut sürümler kısıt olarak verilir. Olmazsa araçlar ayrı ortama kurulur.
+  pip freeze 2>/dev/null | grep '==' > "$DIR/pip-constraints.txt"
+  if ! pip install -q -c "$DIR/pip-constraints.txt" faster-whisper auto-editor yt-dlp >/dev/null 2>&1; then
+    log "python araçları ayrı ortama kuruluyor"
+    for tool in auto-editor yt-dlp whisper-ctranslate2; do
+      UV_TOOL_BIN_DIR=/usr/local/bin uv tool install -q "$tool" >/dev/null 2>&1 || log "$tool kurulamadı"
+    done
+  fi
 fi
 # Ek paket betiği, ortam dosyası ve bekleme komutu.
 cat > "$DIR/env.sh" <<'SOVRA_ENV_EOF'

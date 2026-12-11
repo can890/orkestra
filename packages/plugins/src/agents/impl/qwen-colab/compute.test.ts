@@ -6,10 +6,12 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import * as agentsRegistry from '../../registry';
 import {
+  assertActiveColabSession,
   assertValidColabSessionName,
   buildVmGuardianScript,
   parseColabHardwareOutput,
   parseRemoteComputeActivityOutput,
+  resetActiveColabSessionCache,
 } from './compute';
 import {
   beginColabComputeJob,
@@ -37,11 +39,15 @@ import {
 import {
   buildColabMuxSshArgs,
   buildColabSshArgs,
+  buildRaiseColabSshdMaxSessionsSnippet,
+  COLAB_SSHD_MAX_SESSIONS,
+  isColabSshMuxSessionLimitError,
   isRetryableColabSshTransportError,
   resolveColabSshControlPath,
   runColabSshCommand,
   wrapColabMuxRemoteCommand,
 } from './ssh';
+import { writeColabWorkSlotStatus } from './work-slot-state';
 
 const MIN = 60_000;
 const tempDirs: string[] = [];
@@ -1126,5 +1132,102 @@ describe('shared Colab SSH master (multiplexing)', () => {
       ['ssh', '-s', 'qwen4', '--', 'echo legacy'],
       {}
     );
+  });
+
+  it('detects mux MaxSessions overflow and retries cleanly without killing the master', async () => {
+    expect(
+      isColabSshMuxSessionLimitError({
+        code: 255,
+        stdout: '',
+        stderr: 'mux_client_request_session: session request failed: Session open refused by peer',
+      })
+    ).toBe(true);
+    expect(isColabSshMuxSessionLimitError({ code: 255, stdout: '', stderr: '' })).toBe(false);
+    expect(
+      isColabSshMuxSessionLimitError({
+        code: 1,
+        stdout: '',
+        stderr: 'Session open refused by peer',
+      })
+    ).toBe(false);
+
+    const runCommand = vi
+      .fn()
+      .mockResolvedValueOnce({
+        stdout: '',
+        stderr: 'mux_client_request_session: session request failed: Session open refused by peer',
+        code: 255,
+      })
+      .mockResolvedValueOnce({ stdout: 'parallel-ok\n', stderr: '', code: 0 });
+    const ensureMaster = vi.fn(async () => true);
+    const isMasterAlive = vi.fn(async () => true);
+    const sleep = vi.fn(async () => undefined);
+
+    const res = await runColabSshCommand('/usr/local/bin/colab', 'sovra-is', ['echo ok'], {
+      runCommand,
+      useMultiplex: true,
+      ensureMaster,
+      isMasterAlive,
+      sleep,
+    });
+
+    expect(res).toEqual({ stdout: 'parallel-ok\n', stderr: '', code: 0 });
+    expect(runCommand).toHaveBeenCalledTimes(2);
+    expect(sleep).toHaveBeenCalledTimes(1);
+    expect(isMasterAlive).not.toHaveBeenCalled();
+
+    const snippet = buildRaiseColabSshdMaxSessionsSnippet('/content/.sovra-compute');
+    expect(snippet).toContain(`MaxSessions ${COLAB_SSHD_MAX_SESSIONS}`);
+    expect(snippet).toContain('sshd -t');
+    expect(snippet).toContain('kill -HUP');
+  });
+});
+
+describe('assertActiveColabSession work-slot fast path and probe coalescing', () => {
+  const originalWorkEnv = process.env.SOVRA_COLAB_WORK_STATE_FILE;
+
+  afterEach(() => {
+    resetActiveColabSessionCache();
+    if (originalWorkEnv === undefined) delete process.env.SOVRA_COLAB_WORK_STATE_FILE;
+    else process.env.SOVRA_COLAB_WORK_STATE_FILE = originalWorkEnv;
+  });
+
+  it('skips colab sessions CLI when the target work slot is active in local state', async () => {
+    const stateFile = createIsolatedStateFile();
+    process.env.SOVRA_COLAB_WORK_STATE_FILE = join(stateFile, '..', 'work-slot.json');
+    writeColabWorkSlotStatus(
+      { active: true, phase: 'running', session: 'sovra-is', machine: 'T4_HM' },
+      'sovra-is'
+    );
+
+    const runSessions = vi.fn(async () => ({ stdout: '[sovra-is]\n', stderr: '', code: 0 }));
+    await assertActiveColabSession('colab', 'sovra-is', { runSessions });
+    expect(runSessions).not.toHaveBeenCalled();
+  });
+
+  it('coalesces parallel colab sessions probes and caches verified sessions briefly', async () => {
+    const stateFile = createIsolatedStateFile();
+    process.env.SOVRA_COLAB_WORK_STATE_FILE = join(stateFile, '..', 'work-slot.json');
+    let clock = 1_700_000_000_000;
+    let release!: () => void;
+    const gate = new Promise<void>((r) => {
+      release = r;
+    });
+    const runSessions = vi.fn(async () => {
+      await gate;
+      return { stdout: '[custom-vm] Hardware: L4\n', stderr: '', code: 0 };
+    });
+
+    const p1 = assertActiveColabSession('colab', 'custom-vm', { runSessions, now: () => clock });
+    const p2 = assertActiveColabSession('colab', 'custom-vm', { runSessions, now: () => clock });
+    const p3 = assertActiveColabSession('colab', 'custom-vm', { runSessions, now: () => clock });
+    release();
+    await Promise.all([p1, p2, p3]);
+    expect(runSessions).toHaveBeenCalledTimes(1);
+
+    // Önbellek süresi içinde ikinci sorgu tekrar CLI çağırmaz.
+    clock += 5_000;
+    await assertActiveColabSession('colab', 'custom-vm', { runSessions, now: () => clock });
+    expect(runSessions).toHaveBeenCalledTimes(1);
   });
 });

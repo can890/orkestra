@@ -18,7 +18,10 @@ import path from 'node:path';
 const SOFT_MODE = process.argv.includes('--soft');
 const FORCE = process.argv.includes('--force');
 
-if (!FORCE && (process.env.CI === 'true' || process.env.CI === '1')) {
+if (
+  !FORCE &&
+  (process.env.CI === 'true' || process.env.CI === '1' || process.env.SOVRA_COLAB === '1')
+) {
   process.exit(0);
 }
 

@@ -62,7 +62,17 @@ if (process.platform === 'darwin') {
   }
 }
 
-if (process.env.CI || process.env.ORKESTRA_SKIP_ELECTRON_REBUILD === '1') {
+// Headless Colab Linux ortamında Electron GUI ikilisi ve yerel masaüstü ses modelleri
+// kullanılmaz; sistem-Node test bağımlılıkları (yukarıdaki tooling/node-deps) yeterlidir.
+const isHeadlessColab =
+  process.env.SOVRA_COLAB === '1' ||
+  (process.platform === 'linux' && existsSync('/content/.sovra-compute'));
+
+if (
+  process.env.CI ||
+  process.env.ORKESTRA_SKIP_ELECTRON_REBUILD === '1' ||
+  (isHeadlessColab && process.env.ORKESTRA_FORCE_POSTINSTALL !== '1')
+) {
   process.exit(0);
 }
 

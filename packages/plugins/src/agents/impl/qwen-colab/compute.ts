@@ -32,10 +32,11 @@ import {
 } from './ssh';
 import { findColabJobRecord, recordColabJob } from './job-registry';
 import { COLAB_TOOLBOX_ENV_FILE } from './toolbox';
+import { resolveColabComputeTarget } from './work-slot';
+import { readColabWorkSlots } from './work-slot-state';
 
 /** Araç kutusunun kurduğu dillerin ve Android araçlarının yollarını komuta tanıtır. */
 const TOOLBOX_ENV_SOURCE = `[ -f ${COLAB_TOOLBOX_ENV_FILE} ] && . ${COLAB_TOOLBOX_ENV_FILE}`;
-import { resolveColabComputeTarget } from './work-slot';
 
 export {
   assertValidColabSessionName,
@@ -199,22 +200,83 @@ function buildPayloadExecution(options: {
   );
 }
 
-async function assertActiveColabSession(colabBin: string, session: string): Promise<void> {
+const ACTIVE_SESSION_CACHE_MS = 15_000;
+const verifiedSessionsUntil = new Map<string, number>();
+const inFlightSessionProbes = new Map<
+  string,
+  Promise<{ stdout: string; stderr: string; code: number }>
+>();
+
+/** Testler için aktif oturum önbelleğini temizler. */
+export function resetActiveColabSessionCache(): void {
+  verifiedSessionsUntil.clear();
+  inFlightSessionProbes.clear();
+}
+
+export async function assertActiveColabSession(
+  colabBin: string,
+  session: string,
+  options: {
+    runSessions?: (
+      bin: string,
+      args: string[],
+      opts?: { timeoutMs?: number }
+    ) => Promise<{ stdout: string; stderr: string; code: number }>;
+    now?: () => number;
+  } = {}
+): Promise<void> {
   const status = getColabQwenStatus();
   if (status.activeSession && session === getMainColabSession()) {
     return;
   }
 
-  const sessionsRes = await execFileAsync(colabBin, ['sessions'], { timeoutMs: 15_000 }).catch(
-    () => ({ stdout: '', stderr: '', code: 1 })
-  );
+  // Açık çalışma alanı makineleri zaten yerel durum dosyasında kayıtlıdır; her komutta
+  // Google Colab API'sine ek `colab sessions` sorgusu atıp eşzamanlı çağrıları yavaşlatma.
+  const workSlots = readColabWorkSlots();
+  if (
+    workSlots.slots.some(
+      (slot) => slot.active && (slot.session === session || slot.id === session)
+    )
+  ) {
+    return;
+  }
+
+  const now = options.now ?? Date.now;
+  const cacheKey = `${colabBin}\u0000${session}`;
+  const cachedUntil = verifiedSessionsUntil.get(cacheKey) ?? 0;
+  if (now() < cachedUntil) {
+    return;
+  }
+
+  const runSessions = options.runSessions ?? execFileAsync;
+  let probe = inFlightSessionProbes.get(colabBin);
+  if (!probe) {
+    probe = runSessions(colabBin, ['sessions'], { timeoutMs: 15_000 })
+      .catch(() => ({ stdout: '', stderr: '', code: 1 }))
+      .finally(() => {
+        if (inFlightSessionProbes.get(colabBin) === probe) {
+          inFlightSessionProbes.delete(colabBin);
+        }
+      });
+    inFlightSessionProbes.set(colabBin, probe);
+  }
+  const sessionsRes = await probe;
+  if (sessionsRes.code === 0) {
+    const expiresAt = now() + ACTIVE_SESSION_CACHE_MS;
+    for (const match of sessionsRes.stdout.matchAll(/\[([A-Za-z0-9._-]+)\]/g)) {
+      const liveSession = match[1];
+      if (liveSession) verifiedSessionsUntil.set(`${colabBin}\u0000${liveSession}`, expiresAt);
+    }
+  }
   const escaped = session.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   const live = sessionsRes.code === 0 && new RegExp(`\\b${escaped}\\b`).test(sessionsRes.stdout);
   if (!live) {
+    verifiedSessionsUntil.delete(cacheKey);
     throw new Error(
       'Aktif bir Google Colab makinesi bulunamadı. Önce Colab işlem gücünü veya Qwen 4 makinesini başlatın.'
     );
   }
+  verifiedSessionsUntil.set(cacheKey, now() + ACTIVE_SESSION_CACHE_MS);
 }
 
 export async function inspectColabHardware(
@@ -250,6 +312,7 @@ cleanup() {
 }
 trap cleanup EXIT
 ${TOOLBOX_ENV_SOURCE}
+export SOVRA_COLAB=1
 ${envExports}
 cd ${shellQuote(cwd)}
 ${payload}
@@ -313,6 +376,7 @@ set +e
 mkdir -p ${COLAB_COMPUTE_JOBS_DIR}
 date +%s > ${COLAB_COMPUTE_DIR}/last_activity
 ${TOOLBOX_ENV_SOURCE}
+export SOVRA_COLAB=1
 ${envExports}
 cd ${shellQuote(cwd)}
 ${payload}

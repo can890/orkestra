@@ -347,6 +347,10 @@ export type ColabComputeInstructionOptions = {
   remote?: boolean;
 };
 
+/** Colab'da bağımsız komutların sıraya girmeden paralel çalıştırılması kuralı. */
+export const COLAB_PARALLEL_EXECUTION_RULE =
+  'PARALLEL EXECUTION (NO QUEUING): Colab runs multiple commands and jobs concurrently over multiplexed channels — do NOT queue unrelated steps behind each other or chain independent checks with `&&` in one long blocking call. Fire independent `colab_project_run` / `colab_exec` calls in parallel in the same turn (e.g. separate package tests, type checks, linters, searches, or renders). For any command expected to take longer than ~90 seconds (full builds, fresh installs, long renders/training), launch it with `background: true` (or `colab_job_start`) so it never hits the MCP timeout while you run other work concurrently, then inspect with `colab_job_status`. When multiple Colab workspaces are open, split heavy concurrent tasks across them using `workspace`.';
+
 /** Colab açıkken her sohbete eklenen, ortam ayrıntısı içermeyen ek kurallar. */
 export const COLAB_TOOLBOX_AND_DELEGATION_RULES =
   'Colab work machines get a base toolbox automatically when they open (an AI-only machine only once commands are sent to it): (Node 24 + pnpm, ripgrep, fd, jq, ffmpeg, melt, sox, git-lfs, faster-whisper with CUDA, auto-editor, yt-dlp), then within ~5 minutes in the background everything else: Blender 5 (GPU), Android SDK + JDK 17/21, Flutter, Go, Rust, Bun, Deno, headless Chromium (Playwright), LibreOffice, pandoc, ImageMagick, Tesseract OCR (tur), PostgreSQL, Redis, mediainfo, exiftool, mkvtoolnix, rclone, aria2, Xvfb and fonts; their paths (ANDROID_HOME etc.) are set in Colab commands. If one is not found yet, run `sovra-hazir <pack>` (yardimci, ofis, tarayici, diller, veritabani, blender, android, flutter; `sovra-hazir` alone shows status): it waits until the pack is ready. Media and video work goes to Colab too, even when a skill or script says "local": ffmpeg/melt renders, auto-editor cuts, transcription (faster-whisper instead of mlx-whisper), Blender/Python scripts — upload the inputs, run there, download the results. Sub-agents you start (run_subagent, codex exec, claude -p, Agent/Task tools) do not see this rule on their own: say in their prompt that Colab is active and that heavy commands must go through the Colab tools or be left to you.';
@@ -394,6 +398,7 @@ export function colabComputeInstructions(
   return [
     `Google Colab compute server is ACTIVE (${statusDetails}).`,
     'MANDATORY OFFLOAD RULE (COLAB-FIRST): Because Google Colab is currently active, this machine (Mac or Huawei) must not do the work. Run EVERY shell command on Colab — tests, type checks, linters, formatters, builds, package installs, scripts, dev servers, benchmarks, codebase searches (grep/rg/find), media and ML jobs — using the orkestra-colab MCP tools: colab_project_run (syncs your current project folder to Colab, pass your working directory as local_dir, then runs the command there), colab_exec / colab_job_start / colab_job_status for non-project work, colab_upload / colab_download for files. Locally you may only edit and read files with your normal file tools, run tiny git status/diff/log/commit commands, and do steps that physically require this machine (macOS code signing/packaging, opening apps, USB/phone/device access, keychain/secrets). Never run a command locally just because it is small. If a Colab tool fails twice, tell the user before running anything locally.',
+    COLAB_PARALLEL_EXECUTION_RULE,
     options.remote ? COLAB_REMOTE_MACHINE_RULE : null,
     COLAB_TOOLBOX_AND_DELEGATION_RULES,
     providerId.trim() === COLAB_AI_PROVIDER_ID

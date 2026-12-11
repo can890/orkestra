@@ -32,6 +32,9 @@ describe('Colab toolbox', () => {
     expect(COLAB_TOOLBOX_SCRIPT).toContain('install|i|add|update|up)');
     expect(COLAB_TOOLBOX_SCRIPT).toContain(`REAL="$(cat ${COLAB_TOOLBOX_DIR}/pnpm-real)"`);
     expect(COLAB_TOOLBOX_SCRIPT).toContain('case "${1:-}" in');
+    // Eşzamanlı çoklu komutlarda MaxSessions 10 tavanına takılmaması için sshd sınırı artırılır.
+    expect(COLAB_TOOLBOX_SCRIPT).toContain('MaxSessions 100');
+    expect(COLAB_TOOLBOX_SCRIPT).toContain('sshd -t');
     const check = spawnSync('bash', ['-n'], { input: COLAB_TOOLBOX_SCRIPT });
     expect(check.status, check.stderr.toString()).toBe(0);
   });

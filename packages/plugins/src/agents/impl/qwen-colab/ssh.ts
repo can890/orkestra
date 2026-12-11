@@ -126,6 +126,9 @@ export function buildColabSshArgs(
 // ana bağlantıyı paylaşır.
 const COLAB_MUX_REMOTE_PREFIX = 'cd /content 2>/dev/null || true;';
 const COLAB_MUX_READY_TIMEOUT_MS = 45_000;
+const COLAB_MUX_ALIVE_CACHE_MS = 1_500;
+const COLAB_MUX_SESSION_LIMIT_BACKOFF_MS = [150, 300, 500, 800, 1200, 1500] as const;
+export const COLAB_SSHD_MAX_SESSIONS = 100;
 
 interface ColabSshMasterHandle {
   proc: ChildProcess;
@@ -134,6 +137,7 @@ interface ColabSshMasterHandle {
 
 const ownedMasters = new Map<string, ColabSshMasterHandle>();
 const inFlightMasterStarts = new Map<string, Promise<boolean>>();
+const masterAliveUntil = new Map<string, number>();
 const masterExitListeners = new Set<(session: string) => void>();
 
 export function isColabSshMultiplexSupported(
@@ -189,13 +193,29 @@ export function subscribeColabSshMasterExit(listener: (session: string) => void)
   return () => masterExitListeners.delete(listener);
 }
 
-async function isColabSshMasterAlive(colabBin: string, session: string): Promise<boolean> {
+async function isColabSshMasterAlive(
+  colabBin: string,
+  session: string,
+  options: { skipCache?: boolean } = {}
+): Promise<boolean> {
+  const controlPath = resolveColabSshControlPath(session, process.env, colabBin);
+  if (!options.skipCache) {
+    const cachedUntil = masterAliveUntil.get(controlPath) ?? 0;
+    if (Date.now() < cachedUntil && existsSync(controlPath)) {
+      return true;
+    }
+  }
   const res = await execFileAsync(
     'ssh',
     [...buildColabMuxSshArgs(colabBin, session, ['-O', 'check']), 'root@colab'],
     { timeoutMs: 5_000 }
   ).catch(() => ({ code: 1, stdout: '', stderr: '' }));
-  return res.code === 0;
+  if (res.code === 0) {
+    masterAliveUntil.set(controlPath, Date.now() + COLAB_MUX_ALIVE_CACHE_MS);
+    return true;
+  }
+  masterAliveUntil.delete(controlPath);
+  return false;
 }
 
 function readMasterLog(logPath: string): string {
@@ -256,6 +276,7 @@ async function startColabSshMasterAttempt(
   let exited = false;
   proc.on('exit', () => {
     exited = true;
+    masterAliveUntil.delete(controlPath);
     if (ownedMasters.get(controlPath)?.proc === proc) {
       ownedMasters.delete(controlPath);
       for (const listener of masterExitListeners) {
@@ -273,7 +294,10 @@ async function startColabSshMasterAttempt(
 
   const deadline = Date.now() + COLAB_MUX_READY_TIMEOUT_MS;
   while (!exited && Date.now() < deadline) {
-    if (existsSync(controlPath) && (await isColabSshMasterAlive(colabBin, session))) {
+    if (
+      existsSync(controlPath) &&
+      (await isColabSshMasterAlive(colabBin, session, { skipCache: true }))
+    ) {
       ownedMasters.set(controlPath, { proc, controlPath });
       return { ok: true, stderr: '' };
     }
@@ -321,12 +345,13 @@ export async function ensureColabSshMaster(colabBin: string, session: string): P
 /** Ana bağlantıyı (ve içindeki tüm kanalları/tünelleri) kapatır; VM kapatılırken kullanılır. */
 export async function closeColabSshMaster(colabBin: string, session: string): Promise<void> {
   const validSession = assertValidColabSessionName(session);
+  const key = resolveColabSshControlPath(validSession, process.env, colabBin);
+  masterAliveUntil.delete(key);
   await execFileAsync(
     'ssh',
     [...buildColabMuxSshArgs(colabBin, validSession, ['-O', 'exit']), 'root@colab'],
     { timeoutMs: 5_000 }
   ).catch(() => undefined);
-  const key = resolveColabSshControlPath(validSession, process.env, colabBin);
   const owned = ownedMasters.get(key);
   if (owned) {
     ownedMasters.delete(key);
@@ -418,7 +443,45 @@ const NON_RETRYABLE_COLAB_SSH_ERROR_RE =
 const RETRYABLE_COLAB_SSH_TRANSPORT_ERROR_RE =
   /\b429\b|too many|kex_exchange_identification|ssh_exchange_identification|connection refused|connection reset|connection closed|broken pipe|ssh session[^\n]*already|stale ssh|could not resolve|proxycommand|banner exchange|connection timed out|client_loop:\s*send disconnect/i;
 
+const MUX_SESSION_LIMIT_ERROR_RE =
+  /session open refused by peer|maxsessions|mux_client_request_session:\s*session request failed|channel open failed/i;
+
 const inFlightForceRecoveryBySession = new Map<string, Promise<void>>();
+
+/**
+ * Tek SSH ana bağlantısındaki (ControlMaster) anlık kanal tavanı (varsayılan MaxSessions=10)
+ * eşzamanlı komut patlamasında geçici olarak doldu mu? Bu durumda bağlantı koparılmaz, kısa
+ * aralıkla yeniden denenir.
+ */
+export function isColabSshMuxSessionLimitError(res: {
+  code: number;
+  stdout: string;
+  stderr: string;
+}): boolean {
+  if (res.code !== 255) return false;
+  return MUX_SESSION_LIMIT_ERROR_RE.test(`${res.stderr ?? ''}\n${res.stdout ?? ''}`);
+}
+
+/**
+ * Colab sshd'nin tek ana bağlantı üstündeki paralel oturum sınırını (varsayılan 10) güvenli
+ * biçimde 100'e çıkarır; yapılandırma `sshd -t` ile doğrulanmazsa yedeğe döner, aktif oturumları
+ * koparmadan yalnız dinleyiciye SIGHUP yollar.
+ */
+export function buildRaiseColabSshdMaxSessionsSnippet(backupDir: string): string {
+  return [
+    `if [ -f /etc/ssh/sshd_config ] && ! grep -qE '^[[:space:]]*MaxSessions[[:space:]]+${COLAB_SSHD_MAX_SESSIONS}\\b' /etc/ssh/sshd_config; then`,
+    `  cp -f /etc/ssh/sshd_config ${shellQuote(`${backupDir}/sshd_config.bak`)} 2>/dev/null || true`,
+    `  sed -i '/^[[:space:]]*MaxSessions[[:space:]]/d' /etc/ssh/sshd_config 2>/dev/null || true`,
+    `  printf '\\nMaxSessions ${COLAB_SSHD_MAX_SESSIONS}\\n' >> /etc/ssh/sshd_config 2>/dev/null || true`,
+    '  if sshd -t 2>/dev/null; then',
+    "    SSHD_LISTEN_PID=$(pgrep -f '/usr/sbin/sshd -D' 2>/dev/null | head -n1 || true)",
+    '    [ -n "$SSHD_LISTEN_PID" ] && kill -HUP "$SSHD_LISTEN_PID" 2>/dev/null || true',
+    `  elif [ -f ${shellQuote(`${backupDir}/sshd_config.bak`)} ]; then`,
+    `    cp -f ${shellQuote(`${backupDir}/sshd_config.bak`)} /etc/ssh/sshd_config 2>/dev/null || true`,
+    '  fi',
+    'fi',
+  ].join('\n');
+}
 
 export function isRetryableColabSshTransportError(res: {
   code: number;
@@ -446,10 +509,12 @@ export async function runColabSshCommand(
     useMultiplex?: boolean;
     ensureMaster?: (colabBin: string, session: string) => Promise<boolean>;
     isMasterAlive?: (colabBin: string, session: string) => Promise<boolean>;
+    sleep?: (ms: number) => Promise<void>;
   } = {}
 ): Promise<{ stdout: string; stderr: string; code: number }> {
   const validSession = assertValidColabSessionName(session);
   const runCommand = options.runCommand ?? execFileAsync;
+  const sleep = options.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
   const execOptions = {
     ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
     ...(options.input !== undefined ? { input: options.input } : {}),
@@ -457,8 +522,14 @@ export async function runColabSshCommand(
 
   if (options.useMultiplex ?? options.runCommand === undefined) {
     const ensureMaster = options.ensureMaster ?? ensureColabSshMaster;
-    const isMasterAlive = options.isMasterAlive ?? isColabSshMasterAlive;
-    for (let attempt = 0; attempt < 2; attempt += 1) {
+    const isMasterAlive =
+      options.isMasterAlive ??
+      ((bin: string, sess: string) => isColabSshMasterAlive(bin, sess, { skipCache: true }));
+    const controlPath = resolveColabSshControlPath(validSession, process.env, colabBin);
+    let reconnectAttempted = false;
+    let muxLimitRetries = 0;
+
+    for (;;) {
       const ready = await ensureMaster(colabBin, validSession).catch(() => false);
       if (!ready) break;
       const res = await runCommand(
@@ -472,9 +543,24 @@ export async function runColabSshCommand(
         ],
         execOptions
       );
+      if (res.code !== 255) return res;
+
+      // Paralel komut patlamasında MaxSessions sınırı dolduysa ana bağlantıyı öldürmeden kısa bekle.
+      if (
+        isColabSshMuxSessionLimitError(res) &&
+        muxLimitRetries < COLAB_MUX_SESSION_LIMIT_BACKOFF_MS.length
+      ) {
+        const delayMs = COLAB_MUX_SESSION_LIMIT_BACKOFF_MS[muxLimitRetries]!;
+        muxLimitRetries += 1;
+        await sleep(delayMs);
+        continue;
+      }
+
       // 255 ssh/mux hatasıdır; ana bağlantı düştüyse bir kez yeniden kurup tekrar dene.
-      if (res.code !== 255 || attempt === 1) return res;
+      if (reconnectAttempted) return res;
+      masterAliveUntil.delete(controlPath);
       if (await isMasterAlive(colabBin, validSession)) return res;
+      reconnectAttempted = true;
     }
   }
 
@@ -573,8 +659,16 @@ export async function streamLocalFileOverSsh(
     remoteCommand,
     timeoutMs
   );
-  // Aktarım başka bir bağlantıyla çakıştıysa (429 / kopma) ana bağlantıyı tazeleyip bir kez dene.
-  if (first.code === 0 || !isRetryableColabSshTransportError(first)) return first;
+  // Aktarım başka bir bağlantıyla çakıştıysa (429 / kopma / kanal doluluğu) kısa bekleme sonrası dene.
+  if (
+    first.code === 0 ||
+    (!isRetryableColabSshTransportError(first) && !isColabSshMuxSessionLimitError(first))
+  ) {
+    return first;
+  }
+  if (isColabSshMuxSessionLimitError(first)) {
+    await new Promise((resolve) => setTimeout(resolve, 350));
+  }
   return await streamLocalFileOverSshOnce(
     colabBin,
     session,
@@ -1291,6 +1385,7 @@ export async function deployColabVmGuardianViaSsh(
 
   const deployScript = `set -e
 mkdir -p ${COLAB_COMPUTE_JOBS_DIR}
+${buildRaiseColabSshdMaxSessionsSnippet(COLAB_COMPUTE_DIR)}
 cat <<'__SOVRA_CFG__' > ${COLAB_COMPUTE_DIR}/config.json.tmp
 ${cfgPayload}
 __SOVRA_CFG__

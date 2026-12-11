@@ -134,8 +134,12 @@ export async function moveColabJobs(
     result.failed.push({ jobId: '*', name: 'İş listesi', reason: error });
     return result;
   }
-  const syncedDirs = new Set<string>();
-  for (const job of jobs.filter((j) => j.status === 'running')) {
+  const runningJobs = jobs.filter((j) => j.status === 'running');
+  const movable: Array<{
+    job: ColabJobDetail;
+    record: NonNullable<ReturnType<typeof findColabJobRecord>>;
+  }> = [];
+  for (const job of runningJobs) {
     const record = findColabJobRecord(job.jobId);
     if (!record) {
       result.failed.push({
@@ -145,34 +149,63 @@ export async function moveColabJobs(
       });
       continue;
     }
-    try {
-      const { spec } = record;
-      if (spec.localDir && !syncedDirs.has(spec.localDir)) {
-        await syncProjectToColab({ localDir: spec.localDir, session: toSession });
-        syncedDirs.add(spec.localDir);
-      }
-      await startColabJob({
-        jobId: job.jobId,
-        label: record.name,
-        session: toSession,
-        cwd: spec.cwd,
-        ...(spec.command !== undefined ? { command: spec.command } : {}),
-        ...(spec.python !== undefined ? { python: spec.python } : {}),
-        ...(spec.script !== undefined ? { script: spec.script } : {}),
-        ...(spec.mode ? { mode: spec.mode } : {}),
-        ...(spec.env ? { env: spec.env } : {}),
-        ...(spec.localDir ? { localDir: spec.localDir } : {}),
-      });
-      markColabJobMoved(job.jobId, toSession);
-      result.moved.push({ jobId: job.jobId, name: job.name });
-    } catch (err) {
-      result.failed.push({
-        jobId: job.jobId,
-        name: job.name,
-        reason: err instanceof Error ? err.message : String(err),
-      });
-    }
+    movable.push({ job, record });
   }
+
+  // Farklı proje klasörlerini hedef makineye paralel eşitle, ardından tüm işleri aynı anda başlat.
+  const uniqueDirs = Array.from(
+    new Set(
+      movable
+        .map(({ record }) => record.spec.localDir)
+        .filter((dir): dir is string => Boolean(dir))
+    )
+  );
+  const syncErrors = new Map<string, string>();
+  await Promise.all(
+    uniqueDirs.map(async (localDir) => {
+      try {
+        await syncProjectToColab({ localDir, session: toSession });
+      } catch (err) {
+        syncErrors.set(localDir, err instanceof Error ? err.message : String(err));
+      }
+    })
+  );
+
+  await Promise.all(
+    movable.map(async ({ job, record }) => {
+      const { spec } = record;
+      if (spec.localDir && syncErrors.has(spec.localDir)) {
+        result.failed.push({
+          jobId: job.jobId,
+          name: job.name,
+          reason: syncErrors.get(spec.localDir)!,
+        });
+        return;
+      }
+      try {
+        await startColabJob({
+          jobId: job.jobId,
+          label: record.name,
+          session: toSession,
+          cwd: spec.cwd,
+          ...(spec.command !== undefined ? { command: spec.command } : {}),
+          ...(spec.python !== undefined ? { python: spec.python } : {}),
+          ...(spec.script !== undefined ? { script: spec.script } : {}),
+          ...(spec.mode ? { mode: spec.mode } : {}),
+          ...(spec.env ? { env: spec.env } : {}),
+          ...(spec.localDir ? { localDir: spec.localDir } : {}),
+        });
+        markColabJobMoved(job.jobId, toSession);
+        result.moved.push({ jobId: job.jobId, name: job.name });
+      } catch (err) {
+        result.failed.push({
+          jobId: job.jobId,
+          name: job.name,
+          reason: err instanceof Error ? err.message : String(err),
+        });
+      }
+    })
+  );
   return result;
 }
 

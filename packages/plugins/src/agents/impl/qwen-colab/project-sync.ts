@@ -36,15 +36,39 @@ const SYNC_TOKEN_FILE = '.sovra-sync-token';
 const MAX_SYNC_BYTES = 2 * 1024 * 1024 * 1024;
 const DELETE_BATCH = 400;
 const REMOTE_LIST_MAX_BYTES = 256 * 1024 * 1024;
+/** Yakın zamanda doğrulanmış eşitlemede dosya değişikliği yoksa ek SSH kontrolünü atla. */
+const SYNC_TOKEN_FRESH_MS = 3_000;
 
 interface ProjectSyncState {
   token: string;
   /** göreli yol -> "boyut:değişiklikZamanı" */
   files: Map<string, string>;
+  verifiedAt: number;
 }
 
 const syncStates = new Map<string, ProjectSyncState>();
-const syncQueues = new Map<string, Promise<unknown>>();
+const activeSyncs = new Map<string, Promise<ColabProjectSyncResult>>();
+const pendingFollowerSyncs = new Map<string, Promise<ColabProjectSyncResult>>();
+
+/** Testler için proje eşitleme önbelleğini ve kuyruklarını temizler. */
+export function resetProjectSyncState(): void {
+  syncStates.clear();
+  activeSyncs.clear();
+  pendingFollowerSyncs.clear();
+}
+
+export interface ProjectSyncDeps {
+  runSsh?: typeof runColabSshCommand;
+  uploadFiles?: (
+    colabBin: string,
+    session: string,
+    source: SyncSource,
+    files: string[]
+  ) => Promise<{ code: number; stderr: string }>;
+  resolveTarget?: typeof resolveColabComputeTarget;
+  resolveSource?: (localDir: string, host?: ColabRemoteProjectHost) => Promise<SyncSource>;
+  now?: () => number;
+}
 
 export interface ColabProjectSyncResult {
   localDir: string;
@@ -347,21 +371,64 @@ async function streamFilesToColab(
 async function syncProjectOnce(
   source: SyncSource,
   session: string,
-  colabBin: string
+  colabBin: string,
+  stateKey: string,
+  deps: ProjectSyncDeps = {}
 ): Promise<ColabProjectSyncResult> {
-  const startedAt = Date.now();
+  const now = deps.now ?? Date.now;
+  const runSsh = deps.runSsh ?? runColabSshCommand;
+  const uploadFiles = deps.uploadFiles ?? streamFilesToColab;
+  const startedAt = now();
   const remoteDir = source.remoteDir;
 
-  const tokenRes = await runColabSshCommand(colabBin, session, [
-    `cat ${shellQuote(`${remoteDir}/${SYNC_TOKEN_FILE}`)} 2>/dev/null || true`,
-  ]);
-  if (tokenRes.code !== 0) {
-    throw new Error(
-      `Colab'a ulaşılamadı: ${(tokenRes.stderr || tokenRes.stdout).trim() || 'bağlantı hatası'}`
-    );
+  const readRemoteToken = async (): Promise<string> => {
+    const tokenRes = await runSsh(colabBin, session, [
+      `cat ${shellQuote(`${remoteDir}/${SYNC_TOKEN_FILE}`)} 2>/dev/null || true`,
+    ]);
+    if (tokenRes.code !== 0) {
+      throw new Error(
+        `Colab'a ulaşılamadı: ${(tokenRes.stderr || tokenRes.stdout).trim() || 'bağlantı hatası'}`
+      );
+    }
+    return tokenRes.stdout.trim();
+  };
+
+  const previous = syncStates.get(stateKey);
+  const tokenFresh = Boolean(previous && now() - previous.verifiedAt < SYNC_TOKEN_FRESH_MS);
+
+  let listed: Array<{ rel: string; sig: string; size: number }>;
+  let remoteToken: string;
+
+  if (tokenFresh && previous) {
+    // Kısa süre önce bu makinede doğrulanan proje için dosya değişikliği yoksa SSH turunu atla.
+    listed = await source.list();
+    let hasLocalDiff = false;
+    const seen = new Set<string>();
+    for (const info of listed) {
+      seen.add(info.rel);
+      if (previous.files.get(info.rel) !== info.sig) {
+        hasLocalDiff = true;
+        break;
+      }
+    }
+    if (!hasLocalDiff && seen.size === previous.files.size) {
+      return {
+        localDir: source.dir,
+        remoteDir,
+        fullSync: false,
+        uploadedFiles: 0,
+        deletedFiles: 0,
+        uploadedBytes: 0,
+        durationMs: now() - startedAt,
+        ...(source.hostLabel ? { host: source.hostLabel } : {}),
+      };
+    }
+    remoteToken = await readRemoteToken();
+  } else {
+    // Uzak belirteç kontrolü ile yerel dosya taramasını paralel yap.
+    [remoteToken, listed] = await Promise.all([readRemoteToken(), source.list()]);
   }
-  const remoteToken = tokenRes.stdout.trim();
-  const previous = syncStates.get(source.key);
+
   // Makine değiştiyse ya da ilk kez eşitleniyorsa her şeyi gönder.
   const fullSync = !previous || !remoteToken || previous.token !== remoteToken;
   const prevFiles = fullSync ? new Map<string, string>() : previous.files;
@@ -369,7 +436,7 @@ async function syncProjectOnce(
   const current = new Map<string, string>();
   const changed: string[] = [];
   let uploadBytes = 0;
-  for (const info of await source.list()) {
+  for (const info of listed) {
     current.set(info.rel, info.sig);
     if (prevFiles.get(info.rel) !== info.sig) {
       changed.push(info.rel);
@@ -384,7 +451,7 @@ async function syncProjectOnce(
   const deleted = fullSync ? [] : [...prevFiles.keys()].filter((rel) => !current.has(rel));
 
   if (changed.length > 0) {
-    const up = await streamFilesToColab(colabBin, session, source, changed);
+    const up = await uploadFiles(colabBin, session, source, changed);
     if (up.code !== 0) {
       throw new Error(`Proje Colab'a gönderilemedi: ${up.stderr.trim().slice(-600)}`);
     }
@@ -402,7 +469,7 @@ async function syncProjectOnce(
   }
   if (fullSync) tailScript.push(`printf '%s' ${shellQuote(token)} > ${SYNC_TOKEN_FILE}`);
   if (deleted.length > 0 || fullSync) {
-    const tailRes = await runColabSshCommand(colabBin, session, ['bash'], {
+    const tailRes = await runSsh(colabBin, session, ['bash'], {
       input: `${tailScript.join('\n')}\n`,
       timeoutMs: 60_000,
     });
@@ -411,7 +478,8 @@ async function syncProjectOnce(
     }
   }
 
-  syncStates.set(source.key, { token, files: current });
+  const finishedAt = now();
+  syncStates.set(stateKey, { token, files: current, verifiedAt: finishedAt });
   return {
     localDir: source.dir,
     remoteDir,
@@ -419,7 +487,7 @@ async function syncProjectOnce(
     uploadedFiles: changed.length,
     deletedFiles: deleted.length,
     uploadedBytes: uploadBytes,
-    durationMs: Date.now() - startedAt,
+    durationMs: finishedAt - startedAt,
     ...(source.hostLabel ? { host: source.hostLabel } : {}),
   };
 }
@@ -448,26 +516,56 @@ async function resolveSyncSource(
   return localSyncSource(dir);
 }
 
-/** Projeyi Colab'a eşitler; aynı klasör için eşitlemeler sırayla yapılır. */
+/**
+ * Projeyi Colab'a eşitler. Farklı çalışma alanlarına eşitlemeler tamamen paralel yürür; aynı
+ * çalışma alanına aynı anda gelen birden çok çağrı tek bir ortak doğrulama adımında birleşir
+ * (N çağrı arka arkaya sıraya girmez).
+ */
 export async function syncProjectToColab(options: {
   localDir: string;
   session?: string;
   /** Proje bu Mac'te değilse bulunduğu makine. */
   host?: ColabRemoteProjectHost;
+  deps?: ProjectSyncDeps;
 }): Promise<ColabProjectSyncResult> {
-  const source = await resolveSyncSource(options.localDir, options.host);
-  const target = resolveColabComputeTarget(options.session);
+  const deps = options.deps ?? {};
+  const resolveSource = deps.resolveSource ?? resolveSyncSource;
+  const resolveTarget = deps.resolveTarget ?? resolveColabComputeTarget;
+  const source = await resolveSource(options.localDir, options.host);
+  const target = resolveTarget(options.session);
   const session = assertValidColabSessionName(target.session);
-  const prev = syncQueues.get(source.key) ?? Promise.resolve();
-  const run = prev
-    .catch(() => undefined)
-    .then(() => syncProjectOnce(source, session, target.colabBin));
-  syncQueues.set(source.key, run);
-  try {
-    return await run;
-  } finally {
-    if (syncQueues.get(source.key) === run) syncQueues.delete(source.key);
+  const stateKey = `${target.colabBin}\u0000${session}\u0000${source.key}`;
+
+  const running = activeSyncs.get(stateKey);
+  if (!running) {
+    const task = syncProjectOnce(source, session, target.colabBin, stateKey, deps).finally(() => {
+      if (activeSyncs.get(stateKey) === task) activeSyncs.delete(stateKey);
+    });
+    activeSyncs.set(stateKey, task);
+    return await task;
   }
+
+  const existingFollower = pendingFollowerSyncs.get(stateKey);
+  if (existingFollower) {
+    return await existingFollower;
+  }
+
+  const follower: Promise<ColabProjectSyncResult> = running
+    .catch(() => undefined)
+    .then(() => {
+      if (pendingFollowerSyncs.get(stateKey) === follower) {
+        pendingFollowerSyncs.delete(stateKey);
+      }
+      return syncProjectOnce(source, session, target.colabBin, stateKey, deps);
+    })
+    .finally(() => {
+      if (activeSyncs.get(stateKey) === follower) activeSyncs.delete(stateKey);
+      if (pendingFollowerSyncs.get(stateKey) === follower) pendingFollowerSyncs.delete(stateKey);
+    });
+  // activeSyncs hemen follower'a devredilir; eşzamanlı çağrılar arasında boşluk kalmaz.
+  activeSyncs.set(stateKey, follower);
+  pendingFollowerSyncs.set(stateKey, follower);
+  return await follower;
 }
 
 /**
@@ -564,34 +662,34 @@ export async function runProjectOnColab(
   });
 
   if (downloads.length === 0) return { sync, result };
-  const fetched: NonNullable<ColabProjectRunResult['downloads']> = [];
-  for (const rel of downloads) {
-    try {
-      if (options.host) {
-        const res = await downloadProjectPathToHost(
-          options.host,
-          options.session,
-          sync.remoteDir,
-          sync.localDir,
-          rel
-        );
-        fetched.push({ path: rel, ...res });
-        continue;
+  const fetched: NonNullable<ColabProjectRunResult['downloads']> = await Promise.all(
+    downloads.map(async (rel) => {
+      try {
+        if (options.host) {
+          const res = await downloadProjectPathToHost(
+            options.host,
+            options.session,
+            sync.remoteDir,
+            sync.localDir,
+            rel
+          );
+          return { path: rel, ...res };
+        }
+        const res = await downloadFromColab({
+          remotePath: `${sync.remoteDir}/${rel}`,
+          localPath: join(sync.localDir, rel),
+          ...(options.session ? { session: options.session } : {}),
+        });
+        return { path: rel, ...res, ok: res.ok };
+      } catch (error) {
+        return {
+          path: rel,
+          ok: false,
+          error: error instanceof Error ? error.message : String(error),
+        };
       }
-      const res = await downloadFromColab({
-        remotePath: `${sync.remoteDir}/${rel}`,
-        localPath: join(sync.localDir, rel),
-        ...(options.session ? { session: options.session } : {}),
-      });
-      fetched.push({ path: rel, ...res, ok: res.ok });
-    } catch (error) {
-      fetched.push({
-        path: rel,
-        ok: false,
-        error: error instanceof Error ? error.message : String(error),
-      });
-    }
-  }
+    })
+  );
   return { sync, result, downloads: fetched };
 }
 

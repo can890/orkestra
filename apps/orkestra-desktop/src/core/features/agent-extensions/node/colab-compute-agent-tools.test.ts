@@ -339,6 +339,7 @@ describe('ColabComputeAgentTools', () => {
       expect(desc.tools.map((t) => t.name)).toEqual(EXPECTED_TOOL_NAMES);
       expect(desc.instructions).toContain('colab_exec');
       expect(desc.instructions).toContain('colab_project_run');
+      expect(desc.instructions).toContain('PARALLEL EXECUTION (NO QUEUING)');
       expect(desc.instructions).toContain('colab_ai_control');
       expect(desc.instructions).toContain('2 hours');
       expect(desc.instructions).toContain('up to 12 hours');
