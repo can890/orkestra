@@ -144,13 +144,20 @@ public final class WatchWakeService extends Service {
     private volatile double lastWakeScoreDb = 0.0;
     /** Sahip-ses kilidi: son uyanmanın ham sesi (PCM16 LE); hakemlik isteğine bir kez eklenir. */
     private volatile byte[] lastWakePcm = null;
-    /** Son hakemlik yanıtı masaüstünde sahip-ses kilidinin açık olduğunu söyledi mi. */
+    /** Sahip-ses kilidi: son hakemlik yanıtı masaüstünde kilidin açık olduğunu söyledi mi. */
     private volatile boolean sessionSpeakerLock = false;
+    /** Mevcut oturum sesli uyanmayla mı başlatıldı (elle dokunmada kilit aranmaz). */
+    private volatile boolean voiceTriggeredSession = false;
     /** Son yerel komutun ham sesi (≤12 sn); kilit açıksa sendMessage'a eklenir. */
     private volatile byte[] lastUtterancePcm = null;
 
     private static double wakeScoreDb(double peakRms, double noiseFloor) {
         return 20.0 * Math.log10(Math.max(peakRms, 1.0) / Math.max(noiseFloor, 10.0));
+    }
+
+    private boolean isSpeakerLockActiveForVoice() {
+        return sessionSpeakerLock
+                || (voiceTriggeredSession && prefs != null && prefs.isSpeakerLockEnabled());
     }
 
     private void startWatchClaim(double scoreDb) {
@@ -160,7 +167,12 @@ public final class WatchWakeService extends Service {
         try {
             activeClaim = wakeCheckExecutor.submit(() -> {
                 boolean granted = hostRpc.claimWake(scoreDb, wakePcm);
-                sessionSpeakerLock = hostRpc.isLastClaimSpeakerLockEnabled();
+                if (hostRpc.wasLastClaimResolved()) {
+                    sessionSpeakerLock = hostRpc.isLastClaimSpeakerLockEnabled();
+                    if (prefs != null) prefs.setSpeakerLockEnabled(sessionSpeakerLock);
+                } else if (prefs != null) {
+                    sessionSpeakerLock = prefs.isSpeakerLockEnabled();
+                }
                 return granted;
             });
         } catch (RuntimeException ignored) {
@@ -671,7 +683,7 @@ public final class WatchWakeService extends Service {
                             activeClaim = null;
                             if (localManual != null) {
                                 runLocalCommandSession(
-                                        recorder, block, noiseFloor, localManual, null, targetConv, targetTitle, true);
+                                        recorder, block, noiseFloor, localManual, null, targetConv, targetTitle, true, true);
                             } else {
                                 runCommandSession(recorder, block, noiseFloor, true, targetConv, targetTitle, null);
                             }
@@ -786,7 +798,7 @@ public final class WatchWakeService extends Service {
                                     speechBuf.reset();
                                     preRoll.clear();
                                     runLocalCommandSession(
-                                            recorder, block, noiseFloor, local, wakeSession, "", "", false);
+                                            recorder, block, noiseFloor, local, wakeSession, "", "", false, false);
                                     continue;
                                 }
                             }
@@ -809,7 +821,8 @@ public final class WatchWakeService extends Service {
                                     activeClaim = null;
                                     wakeScreenBright(14_000L);
                                     bringWatchUiToFront("Hey Sovra", true);
-                                    runLocalCommandSession(recorder, block, noiseFloor, local, null, "", "", true);
+                                    runLocalCommandSession(
+                                            recorder, block, noiseFloor, local, null, "", "", true, false);
                                     continue;
                                 }
                                 kws.endSession();
@@ -1074,10 +1087,18 @@ public final class WatchWakeService extends Service {
                 if (!heard.equals(kws.lastText)) {
                     kws.lastText = heard;
                     if (WakeWordMatcher.matchStreaming(heard).matched) {
-                        Log.i(TAG, "Barge-in: Hey Sovra heard while thinking/speaking");
-                        abandonWatchVoiceTurn();
                         lastWakePcm = kws.recentPcm(kws.blocks + KWS_PRE_ROLL_BLOCKS + 1);
                         startWatchClaim(wakeScoreDb(kws.peakRms, scoringFloor(floor)));
+                        boolean granted = awaitWatchClaim();
+                        activeClaim = null;
+                        if (!granted) {
+                            // TV/yabancı ses veya başka cihaz kazandı: saat UI'ını açmadan/bozmadan sessizce iptal et.
+                            Log.i(TAG, "Barge-in wake rejected by speaker lock / arbitration; keeping current turn");
+                            kws.endSession();
+                            continue;
+                        }
+                        Log.i(TAG, "Barge-in: Hey Sovra heard while thinking/speaking");
+                        abandonWatchVoiceTurn();
                         wakeScreenBright(14_000L);
                         currentTranscript = "";
                         publishPhase(WatchSessionHub.Phase.LISTENING, "Seni dinliyorum…");
@@ -1308,26 +1329,33 @@ public final class WatchWakeService extends Service {
             SovraLocalStt.Session wakeSession,
             String targetConvId,
             String targetTaskTitle,
-            boolean playChime) {
+            boolean playChime,
+            boolean manualTrigger) {
         ensureWakeLockHeld();
         cancelCurrentCaptureRequested = false;
         finishCurrentCaptureRequested = false;
+        voiceTriggeredSession = !manualTrigger;
         if (wakeSession != null) {
+            sessionSpeakerLock = prefs != null && prefs.isSpeakerLockEnabled();
             startWatchClaim(lastWakeScoreDb);
             if (!awaitWatchClaim()) {
                 Log.i(TAG, "Local wake rejected before opening watch UI");
                 activeClaim = null;
                 wakeSession.release();
                 WatchMainActivity.wakeYieldedAtMs = System.currentTimeMillis();
+                voiceTriggeredSession = false;
                 return;
             }
             activeClaim = null;
             wakeScreenBright(14_000L);
             bringWatchUiToFront("Hey Sovra", true);
-        } else if (activeClaim == null) {
+        } else if (manualTrigger) {
             // Elle başlatılan dinleme: hakemlik yok, sahip-ses doğrulaması da gerekmez.
             sessionSpeakerLock = false;
             lastWakePcm = null;
+        } else {
+            // Sesli near-miss uyanma: masaüstünden bilinen konuşmacı kilidini anında koru.
+            sessionSpeakerLock = sessionSpeakerLock || (prefs != null && prefs.isSpeakerLockEnabled());
         }
         lastUtterancePcm = null;
 
@@ -1408,7 +1436,7 @@ public final class WatchWakeService extends Service {
                 final String sendConv = convId;
                 final int gen = watchTurnGen.incrementAndGet();
                 // Sahip-ses kilidi açıksa komutun ham sesi de gider (al ve temizle).
-                final byte[] sendVoice = sessionSpeakerLock ? lastUtterancePcm : null;
+                final byte[] sendVoice = isSpeakerLockActiveForVoice() ? lastUtterancePcm : null;
                 lastUtterancePcm = null;
                 Future<WatchHostRpc.VoiceResponse> respFuture = voiceTurnExecutor.submit(
                         () -> hostRpc.sendMessage(sendText, prefs.isSpeakRepliesEnabled(), sendConv, sendVoice));
@@ -1463,6 +1491,7 @@ public final class WatchWakeService extends Service {
             }
         } finally {
             if (wakeSession != null) wakeSession.release();
+            voiceTriggeredSession = false;
             finishCurrentCaptureRequested = false;
             WatchSessionHub.publishAudioLevel(0f);
         }
@@ -1487,7 +1516,7 @@ public final class WatchWakeService extends Service {
         int emptyReads = 0;
         String cmd = localCommandPart(session.text());
         boolean commandStarted = !cmd.isEmpty();
-        boolean lockActive = sessionSpeakerLock;
+        boolean lockActive = isSpeakerLockActiveForVoice();
         int speakerState = lockActive ? 0 : 1; // 0=bekliyor, 1=sahip
         Future<Boolean> speakerVerifyFuture = null;
         boolean trailingCheckPending = false;
@@ -1501,7 +1530,7 @@ public final class WatchWakeService extends Service {
         try {
             while (true) {
                 if (isLocalCaptureAborted()) return null;
-                if (!lockActive && sessionSpeakerLock) {
+                if (!lockActive && isSpeakerLockActiveForVoice()) {
                     lockActive = true;
                     speakerState = 0;
                     tracker.reset();
@@ -1602,7 +1631,7 @@ public final class WatchWakeService extends Service {
                                 || blocks >= CMD_MAX_BLOCKS)) {
                     byte[] capturedPcm = voicePcm.toByteArray();
                     if (lockActive && speakerState == 0) {
-                        boolean owner = true;
+                        boolean owner = false;
                         if (speakerVerifyFuture != null) {
                             try {
                                 owner = Boolean.TRUE.equals(
@@ -1614,9 +1643,13 @@ public final class WatchWakeService extends Service {
                             trailingCheckPending = false;
                         } else if (capturedPcm.length >= TrailingSpeakerTracker.MIN_END_VERIFY_BYTES) {
                             owner = hostRpc.verifySpeaker(tailPcmSlice(capturedPcm, 96_000));
+                        } else {
+                            Log.i(TAG, "Post-wake utterance too short to verify (<0.4s, bytes="
+                                    + capturedPcm.length + "); rejecting under speaker lock");
+                            owner = false;
                         }
                         if (!owner) {
-                            Log.i(TAG, "Finished post-wake utterance rejected as foreign speaker; falling back to bare wake");
+                            Log.i(TAG, "Finished post-wake utterance rejected as foreign/unverified speaker; falling back to bare wake");
                             publishLocalPartial("", lastShown, phase, label);
                             commandStarted = false;
                             break;
@@ -1684,7 +1717,7 @@ public final class WatchWakeService extends Service {
         lastUtterancePcm = null;
         // Sahip-ses kilidi açıkken: ses sahibinki diye doğrulanana kadar ekrana hiçbir yazı basılmaz;
         // yabancı ses gelirse sessizce atlanıp sahip dinlenmeye devam edilir.
-        final boolean lockActive = sessionSpeakerLock;
+        final boolean lockActive = isSpeakerLockActiveForVoice();
         int speakerState = lockActive ? 0 : 1; // 0=bekliyor, 1=sahip, -1=yabancı
         Future<Boolean> speakerVerifyFuture = null;
         boolean trailingCheckPending = false;
@@ -1840,7 +1873,7 @@ public final class WatchWakeService extends Service {
                     byte[] capturedPcm = voicePcm.toByteArray();
                     // Konuşma kısa sürdüyse veya erken doğrulama bitmediyse ekrana yazmadan önce doğrula.
                     if (lockActive && speakerState == 0) {
-                        boolean owner = true;
+                        boolean owner = false;
                         if (speakerVerifyFuture != null) {
                             try {
                                 owner = Boolean.TRUE.equals(
@@ -1852,9 +1885,13 @@ public final class WatchWakeService extends Service {
                             trailingCheckPending = false;
                         } else if (capturedPcm.length >= TrailingSpeakerTracker.MIN_END_VERIFY_BYTES) {
                             owner = hostRpc.verifySpeaker(tailPcmSlice(capturedPcm, 96_000));
+                        } else {
+                            Log.i(TAG, "Finished utterance too short to verify (<0.4s, bytes="
+                                    + capturedPcm.length + "); rejecting under speaker lock");
+                            owner = false;
                         }
                         if (!owner) {
-                            Log.i(TAG, "Finished utterance rejected as foreign speaker; staying in listening mode");
+                            Log.i(TAG, "Finished utterance rejected as foreign/unverified speaker; staying in listening mode");
                             tracker.reset();
                             trailingCheckPending = false;
                             session.release();

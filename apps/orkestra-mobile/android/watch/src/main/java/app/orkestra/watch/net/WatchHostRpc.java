@@ -393,6 +393,7 @@ public final class WatchHostRpc {
      * eski masaüstü / süre aşımı: eskisi gibi izin verilir ve kilit kapalı sayılır (fail-open).
      */
     public boolean claimWake(double scoreDb, byte[] wakePcm) {
+        lastClaimResolved = false;
         lastClaimSpeakerLockEnabled = false;
         try {
             JSONObject input = new JSONObject()
@@ -414,7 +415,11 @@ public final class WatchHostRpc {
                 JSONObject data = payload.optJSONObject("data");
                 if (data != null) payload = data;
             }
+            lastClaimResolved = true;
             lastClaimSpeakerLockEnabled = payload.optBoolean("speakerLockEnabled", false);
+            if (prefs != null) {
+                prefs.setSpeakerLockEnabled(lastClaimSpeakerLockEnabled);
+            }
             if (payload.optBoolean("speakerRejected", false)) {
                 Log.i(TAG, "claimWake speaker rejected (not the owner's voice)");
                 return false;
@@ -423,6 +428,13 @@ public final class WatchHostRpc {
         } catch (Exception ignored) {
             return true;
         }
+    }
+
+    private volatile boolean lastClaimResolved = false;
+
+    /** Son claimWake çağrısının masaüstünden gerçek bir yanıt alıp almadığını döndürür. */
+    public boolean wasLastClaimResolved() {
+        return lastClaimResolved;
     }
 
     /** Son claimWake yanıtında masaüstü sahip-ses kilidinin açık olduğunu söyledi mi. */

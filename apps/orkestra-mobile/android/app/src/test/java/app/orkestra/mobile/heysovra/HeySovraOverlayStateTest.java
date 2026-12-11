@@ -171,4 +171,41 @@ public class HeySovraOverlayStateTest {
         state.setPhase(HeySovraOverlayState.Phase.ERROR, "Bağlantı koptu");
         assertFalse(state.hasStreamingReply());
     }
+
+    @Test
+    public void selectsCompactSiriCapsuleInitiallyAndExpandsOnMessagesApprovalsOrTyping() {
+        HeySovraOverlayState state = new HeySovraOverlayState();
+        state.setPhase(HeySovraOverlayState.Phase.LISTENING, "");
+        assertTrue(state.isCompactCapsulePreferred(false));
+
+        // Canlı kısmi konuşma hâlâ kapsül içinde akar.
+        state.setLivePartialTranscript("Bugün hava nasıl");
+        assertTrue(state.isCompactCapsulePreferred(false));
+
+        // Kullanıcı klavyeye bastığında genişlemiş cam karta geçer.
+        assertFalse(state.isCompactCapsulePreferred(true));
+
+        // Akışlı yanıt geldiğinde otomatik genişler.
+        state.setStreamingReplyDelta("turn-1", "Güneşli");
+        assertFalse(state.isCompactCapsulePreferred(false));
+        state.clearStreamingReply();
+        assertTrue(state.isCompactCapsulePreferred(false));
+
+        // Hata aşamasında kullanıcıya net göstermek için genişler.
+        state.setPhase(HeySovraOverlayState.Phase.ERROR, "Masaüstü çevrimdışı");
+        assertFalse(state.isCompactCapsulePreferred(false));
+        state.setPhase(HeySovraOverlayState.Phase.LISTENING, "");
+        assertTrue(state.isCompactCapsulePreferred(false));
+
+        // Ek veya onay geldiğinde genişler.
+        state.addOrReplaceAttachment(new HeySovraContextCapture.Attachment(
+                "clipboard", "text/plain", "", "Log satırı", "Pano"));
+        assertFalse(state.isCompactCapsulePreferred(false));
+        state.takeAttachments();
+        assertTrue(state.isCompactCapsulePreferred(false));
+
+        // Mesaj eklendiğinde genişler.
+        state.appendUserMessage("Merhaba");
+        assertFalse(state.isCompactCapsulePreferred(false));
+    }
 }
