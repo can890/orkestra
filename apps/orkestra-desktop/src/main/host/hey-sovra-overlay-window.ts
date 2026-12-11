@@ -12,9 +12,11 @@ import {
 } from '@main/host/window';
 import { log } from '@main/lib/logger';
 
-const OVERLAY_WIDTH = 560;
-const OVERLAY_HEIGHT = 410;
-const OVERLAY_BOTTOM_MARGIN = 8;
+export const OVERLAY_WIDTH = 420;
+export const OVERLAY_HEIGHT = 520;
+export const OVERLAY_RIGHT_MARGIN = 18;
+export const OVERLAY_TOP_MARGIN = 14;
+const OVERLAY_WORKAREA_EDGE_PADDING = 8;
 const OVERLAY_HIDE_DELAY_MS = 180;
 export const OVERLAY_IDLE_DESTROY_MS = 60_000;
 
@@ -26,6 +28,9 @@ export const HEY_SOVRA_OVERLAY_IPC_OPEN_TASK = 'orkestra:hey-sovra-overlay:open-
 export const HEY_SOVRA_OVERLAY_IPC_VISIBILITY = 'orkestra:hey-sovra-overlay:visibility';
 export const HEY_SOVRA_OVERLAY_IPC_SET_IGNORE_MOUSE =
   'orkestra:hey-sovra-overlay:set-ignore-mouse';
+export const HEY_SOVRA_OVERLAY_IPC_MOVE_BY = 'orkestra:hey-sovra-overlay:move-by';
+
+type OverlayBounds = { x: number; y: number; width: number; height: number };
 
 let overlayWindow: BrowserWindow | null = null;
 let overlayVisible = false;
@@ -33,6 +38,9 @@ let hideTimer: ReturnType<typeof setTimeout> | null = null;
 let idleDestroyTimer: ReturnType<typeof setTimeout> | null = null;
 let allowDestroy = false;
 let ipcRegistered = false;
+/** Kullanıcının sürükleyerek bıraktığı özel konum oturum boyunca hatırlanır. */
+let customPosition: { x: number; y: number } | null = null;
+let lastKnownBounds: OverlayBounds | null = null;
 
 function clearHideTimer(): void {
   if (hideTimer) {
@@ -56,6 +64,11 @@ function scheduleIdleDestroyTimer(): void {
     destroyHeySovraOverlayWindow();
   }, OVERLAY_IDLE_DESTROY_MS);
   idleDestroyTimer.unref?.();
+}
+
+export function resetHeySovraOverlayCustomPosition(): void {
+  customPosition = null;
+  lastKnownBounds = null;
 }
 
 export function destroyHeySovraOverlayWindow(): void {
@@ -96,18 +109,95 @@ export function buildOverlayUrl(baseUrl = getRendererUrl()): string {
   }
 }
 
+function clampPositionToWorkArea(
+  x: number,
+  y: number,
+  width: number,
+  height: number,
+  workArea: { x: number; y: number; width: number; height: number }
+): { x: number; y: number } {
+  const minX = workArea.x + OVERLAY_WORKAREA_EDGE_PADDING;
+  const maxX = workArea.x + workArea.width - width - OVERLAY_WORKAREA_EDGE_PADDING;
+  const minY = workArea.y + OVERLAY_WORKAREA_EDGE_PADDING;
+  const maxY = workArea.y + workArea.height - height - OVERLAY_WORKAREA_EDGE_PADDING;
+
+  const clampedX = maxX < minX ? workArea.x : Math.round(Math.min(maxX, Math.max(minX, x)));
+  const clampedY = maxY < minY ? workArea.y : Math.round(Math.min(maxY, Math.max(minY, y)));
+  return { x: clampedX, y: clampedY };
+}
+
 function positionOverlayWindow(win: BrowserWindow): void {
   try {
-    const cursor = screen.getCursorScreenPoint();
-    const display = screen.getDisplayNearestPoint(cursor);
+    const anchorPoint = customPosition ?? screen.getCursorScreenPoint();
+    const display = screen.getDisplayNearestPoint(anchorPoint);
     const workArea = display?.workArea ?? screen.getPrimaryDisplay().workArea;
     const width = Math.min(OVERLAY_WIDTH, Math.max(320, workArea.width - 24));
     const height = Math.min(OVERLAY_HEIGHT, Math.max(260, workArea.height - 24));
-    const x = Math.round(workArea.x + (workArea.width - width) / 2);
-    const y = Math.round(workArea.y + workArea.height - height - OVERLAY_BOTTOM_MARGIN);
-    win.setBounds({ x, y, width, height }, false);
+
+    if (customPosition) {
+      const clamped = clampPositionToWorkArea(
+        customPosition.x,
+        customPosition.y,
+        width,
+        height,
+        workArea
+      );
+      customPosition = clamped;
+      lastKnownBounds = { x: clamped.x, y: clamped.y, width, height };
+      win.setBounds(lastKnownBounds, false);
+      return;
+    }
+
+    // Varsayılan konum: macOS Siri'nin gerçek yeri olan aktif ekranın sağ üst köşesi.
+    const x = Math.round(workArea.x + workArea.width - width - OVERLAY_RIGHT_MARGIN);
+    const y = Math.round(workArea.y + OVERLAY_TOP_MARGIN);
+    lastKnownBounds = { x, y, width, height };
+    win.setBounds(lastKnownBounds, false);
   } catch (error) {
     log.debug('Hey Sovra overlay positioning failed', { error: String(error) });
+  }
+}
+
+export function moveHeySovraOverlayWindowBy(dx: number, dy: number): void {
+  const win = overlayWindow;
+  if (!win || win.isDestroyed()) return;
+  if (!Number.isFinite(dx) || !Number.isFinite(dy) || (dx === 0 && dy === 0)) return;
+
+  try {
+    const current: OverlayBounds =
+      typeof win.getBounds === 'function'
+        ? win.getBounds()
+        : (lastKnownBounds ?? { x: 0, y: 0, width: OVERLAY_WIDTH, height: OVERLAY_HEIGHT });
+    const targetX = current.x + dx;
+    const targetY = current.y + dy;
+    const targetCenter = {
+      x: Math.round(targetX + current.width / 2),
+      y: Math.round(targetY + current.height / 2),
+    };
+    const display = screen.getDisplayNearestPoint(targetCenter);
+    const workArea = display?.workArea ?? screen.getPrimaryDisplay().workArea;
+    const clamped = clampPositionToWorkArea(
+      targetX,
+      targetY,
+      current.width,
+      current.height,
+      workArea
+    );
+    customPosition = clamped;
+    lastKnownBounds = {
+      x: clamped.x,
+      y: clamped.y,
+      width: current.width,
+      height: current.height,
+    };
+
+    if (typeof win.setPosition === 'function') {
+      win.setPosition(clamped.x, clamped.y, false);
+    } else {
+      win.setBounds(lastKnownBounds, false);
+    }
+  } catch (error) {
+    log.debug('Hey Sovra overlay moveBy failed', { error: String(error) });
   }
 }
 
@@ -157,7 +247,7 @@ function ensureOverlayWindow(): BrowserWindow {
     backgroundColor: '#00000000',
     hasShadow: false,
     resizable: false,
-    movable: false,
+    movable: true,
     minimizable: false,
     maximizable: false,
     fullscreenable: false,
@@ -189,7 +279,7 @@ function ensureOverlayWindow(): BrowserWindow {
     // ekrandayken macOS menü çubuğunun çalışmasını bozuyordu.
     win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true, skipTransformProcessType: true });
   }
-  // Şeffaf üst boşluk alttaki uygulamaların tıklamalarını engellemesin.
+  // Şeffaf boş alan alttaki uygulamaların tıklamalarını engellemesin.
   applyIgnoreMouseEvents(win, true);
 
   const overlayUrl = buildOverlayUrl();
@@ -309,6 +399,17 @@ export function registerHeySovraOverlayIpc(): void {
     if (!isFromOverlayWindow(event)) return;
     applyIgnoreMouseEvents(overlayWindow, Boolean(ignore));
   });
+
+  ipcMain.on(
+    HEY_SOVRA_OVERLAY_IPC_MOVE_BY,
+    (event, delta: { dx?: unknown; dy?: unknown } | null) => {
+      if (!isFromOverlayWindow(event)) return;
+      const dx = typeof delta?.dx === 'number' && Number.isFinite(delta.dx) ? delta.dx : 0;
+      const dy = typeof delta?.dy === 'number' && Number.isFinite(delta.dy) ? delta.dy : 0;
+      if (dx === 0 && dy === 0) return;
+      moveHeySovraOverlayWindowBy(dx, dy);
+    }
+  );
 
   ipcMain.on(HEY_SOVRA_OVERLAY_IPC_OPEN_MAIN, (event) => {
     if (!isFromOverlayWindow(event)) return;
