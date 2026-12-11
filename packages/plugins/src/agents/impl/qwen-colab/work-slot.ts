@@ -33,6 +33,7 @@ import {
   inspectColabHardwareViaSsh,
   pushColabVmGuardianConfigViaSsh,
   type ColabGpuTier,
+  type ColabHardwareInfo,
 } from './ssh';
 import { startColabToolbox } from './toolbox';
 import {
@@ -550,6 +551,61 @@ export function dismissColabWorkSlot(slotId: string): void {
   const slot = readColabWorkSlotStatus(slotId);
   if (slot.active || slot.phase === 'starting' || slot.phase === 'stopping') return;
   markSlotStopped(slotId, 'Çalışma makinesi kapalı');
+}
+
+const SLOT_HARDWARE_PROBE_COOLDOWN_MS = 2_500;
+const lastSlotHardwareProbeAt = new Map<string, number>();
+const inFlightSlotHardwareProbes = new Map<string, Promise<void>>();
+
+/**
+ * Açık çalışma alanlarının anlık RAM, VRAM ve SSD verilerini mevcut SSH bağlantıları
+ * üzerinden okur. Boşta kapanma süresini sıfırlamaz ve zorla SSH yeniden başlatmaz.
+ */
+export async function refreshColabWorkSlotsHardware(options?: {
+  force?: boolean;
+  deps?: {
+    inspectHardware?: (colabBin: string, session: string) => Promise<ColabHardwareInfo | null>;
+    now?: () => number;
+  };
+}): Promise<ColabWorkSlotStatus[]> {
+  const active = listColabWorkSlots().filter((s) => s.active && s.phase === 'running');
+  if (active.length === 0) return listColabWorkSlots();
+  const now = options?.deps?.now ?? Date.now;
+  const inspect =
+    options?.deps?.inspectHardware ??
+    ((b: string, s: string) =>
+      inspectColabHardwareViaSsh(b, s, { timeoutMs: 8_000, allowForceFallback: false }));
+
+  await Promise.all(
+    active.map((slot) => {
+      const existing = inFlightSlotHardwareProbes.get(slot.id);
+      if (existing) return existing;
+      const lastAt = lastSlotHardwareProbeAt.get(slot.id) ?? 0;
+      if (
+        !options?.force &&
+        slot.hardware?.diskTotalGb !== undefined &&
+        slot.hardware?.diskTotalGb !== null &&
+        now() - lastAt < SLOT_HARDWARE_PROBE_COOLDOWN_MS
+      ) {
+        return Promise.resolve();
+      }
+      const task = (async () => {
+        const hw = await inspect(workBinary(slot.account), slot.session).catch(() => null);
+        lastSlotHardwareProbeAt.set(slot.id, now());
+        if (!hw) return;
+        const latest = readColabWorkSlotStatus(slot.id);
+        if (!latest.active || latest.session !== slot.session) return;
+        writeColabWorkSlotStatus({ hardware: hw }, slot.id);
+      })().finally(() => {
+        if (inFlightSlotHardwareProbes.get(slot.id) === task) {
+          inFlightSlotHardwareProbes.delete(slot.id);
+        }
+      });
+      inFlightSlotHardwareProbes.set(slot.id, task);
+      return task;
+    })
+  );
+  return listColabWorkSlots();
 }
 
 /** Makineler Colab tarafında (boşta kalma koruması, süre sınırı) kapandıysa durumu düzeltir. */

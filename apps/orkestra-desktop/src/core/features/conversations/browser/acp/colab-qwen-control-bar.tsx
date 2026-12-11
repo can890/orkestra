@@ -26,6 +26,10 @@ import type {
 import { mediaStudioViewDef } from '@core/features/media-studio/contributions/views';
 import { useNavigate } from '@core/primitives/navigation/browser/navigation-hooks';
 import {
+  ColabDeviceResources,
+  type ColabDeviceResourceItem,
+} from './colab-device-resources';
+import {
   COLAB_MACHINES,
   formatUnits,
   MACHINE_GROUP_LABELS,
@@ -73,14 +77,6 @@ function formatGpuVramLine(hardware: ColabHardwareInfoDto | null | undefined): s
   return combined || null;
 }
 
-function formatCpuRamLine(hardware: ColabHardwareInfoDto | null | undefined): string | null {
-  if (!hardware) return null;
-  const cpuPart = hardware.cpuCores !== null ? `${hardware.cpuCores} çekirdek` : null;
-  const ramPart = hardware.ramGb !== null ? `${Math.round(hardware.ramGb)} GB` : null;
-  const combined = [cpuPart, ramPart].filter(Boolean).join(' · ');
-  return combined || null;
-}
-
 function formatCountdownLabel(seconds: number | null | undefined, prefix: string): string | null {
   if (seconds === null || seconds === undefined || !Number.isFinite(seconds)) return null;
   const mins = Math.max(0, Math.ceil(seconds / 60));
@@ -120,6 +116,7 @@ export function ColabQwenControlBar({ providerId }: { providerId: string | null 
   // Ana makinenin görevi: sohbet yapay zekâsı ya da görsel + video (Medya Stüdyosu).
   const [selectedRole, setSelectedRole] = useState<'ai' | 'media' | null>(null);
   const [roleError, setRoleError] = useState<string | null>(null);
+  const [hardwareRefreshing, setHardwareRefreshing] = useState(false);
   const { navigate } = useNavigate();
   const lastServerVariantRef = useRef<ColabQwenVariantDto | null>(null);
   const userPinnedVariantRef = useRef(false);
@@ -163,16 +160,32 @@ export function ColabQwenControlBar({ providerId }: { providerId: string | null 
 
   const fetchStatus = useCallback(
     async (refresh = false) => {
+      if (refresh) setHardwareRefreshing(true);
       try {
         const client = await getAgentsClient();
         const next = await client.colabQwenStatus(refresh ? { refresh: true } : undefined);
         applyServerStatus(next);
       } catch {
         // Ağ/bağlantı hatasında sessizce mevcut durumu koru.
+      } finally {
+        if (refresh) setHardwareRefreshing(false);
       }
     },
     [applyServerStatus]
   );
+
+  const fetchLiveHardware = useCallback(async () => {
+    setHardwareRefreshing(true);
+    try {
+      const client = await getAgentsClient();
+      const next = await client.colabQwenStatus({ refreshHardware: true });
+      applyServerStatus(next);
+    } catch {
+      // Ağ/bağlantı hatasında son kaynak bilgisini koru.
+    } finally {
+      setHardwareRefreshing(false);
+    }
+  }, [applyServerStatus]);
 
   const phase = status?.phase;
   const aiStatus = status?.aiStatus;
@@ -207,6 +220,22 @@ export function ColabQwenControlBar({ providerId }: { providerId: string | null 
     }, intervalMs);
     return () => window.clearInterval(timer);
   }, [aiStatus, anyWorkSlotBusy, fetchStatus, isColabActive, open, phase]);
+
+  // Panel açıkken çalışan makinelerin RAM, VRAM ve SSD değerlerini canlı yenile.
+  const anyDeviceRunning = Boolean(
+    status &&
+    (status.activeSession ||
+      status.phase === 'running' ||
+      status.phase === 'compute_only' ||
+      workSlotsOf(status).some((slot) => slot.active))
+  );
+  useEffect(() => {
+    if (!open || !anyDeviceRunning) return;
+    const timer = window.setInterval(() => {
+      void fetchLiveHardware();
+    }, 6000);
+    return () => window.clearInterval(timer);
+  }, [anyDeviceRunning, fetchLiveHardware, open]);
 
   const handleStart = useCallback(
     async (variant: ColabQwenVariantDto, account?: string, family?: ColabAiFamilyDto) => {
@@ -556,7 +585,6 @@ export function ColabQwenControlBar({ providerId }: { providerId: string | null 
   const balanceAndRate = [rateLabel, balanceLabel].filter(Boolean).join(' · ');
 
   const gpuVramLine = vmActive ? formatGpuVramLine(status?.hardware) : null;
-  const cpuRamLine = vmActive ? formatCpuRamLine(status?.hardware) : null;
   const countdownLabel = vmActive
     ? computeOnly
       ? formatCountdownLabel(status?.computeIdleRemainingSec, 'Kapanışa')
@@ -1114,6 +1142,28 @@ export function ColabQwenControlBar({ providerId }: { providerId: string | null 
     </div>
   );
 
+  const activeDeviceResources: ColabDeviceResourceItem[] = [];
+  workSlots.forEach((slot, index) => {
+    if (!slot.active) return;
+    activeDeviceResources.push({
+      id: slot.id ?? slot.session ?? `work-${index}`,
+      label: `Çalışma alanı ${index + 1} · ${machineNameOf(slot.machine) ?? 'Colab'}`,
+      hardware: slot.hardware ?? null,
+    });
+  });
+  if (vmActive) {
+    const mainName = machineNameOf(currentMachine) ?? gpuShort ?? 'Colab';
+    activeDeviceResources.push({
+      id: 'main',
+      label:
+        effectiveLayout === 'split'
+          ? `${currentRole === 'media' ? 'Medya Stüdyosu' : 'Yapay zekâ'} · ${mainName}`
+          : `Colab · ${mainName}`,
+      badge: mainShared ? 'ortak' : null,
+      hardware: status?.hardware ?? null,
+    });
+  }
+
   return (
     <Popover.Root open={open} onOpenChange={handleOpenChange}>
       <Popover.Trigger
@@ -1208,34 +1258,18 @@ export function ColabQwenControlBar({ providerId }: { providerId: string | null 
             </div>
           )}
 
-          {/* Canlı telemetri (makine açıkken) */}
-          {vmActive && (gpuVramLine || cpuRamLine || countdownLabel || activeJobsCount > 0) && (
-            <div className="flex flex-col gap-1.5 rounded-lg border border-foreground/10 bg-foreground/[0.04] px-2.5 py-2">
-              {(gpuVramLine || cpuRamLine) && (
-                <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1 text-[11px]">
-                  {gpuVramLine && (
-                    <span className="font-medium text-foreground/90 tabular-nums">
-                      {gpuVramLine}
-                    </span>
-                  )}
-                  {cpuRamLine && (
-                    <span className="text-foreground-muted tabular-nums">{cpuRamLine}</span>
-                  )}
-                </div>
+          {/* Kalan süre ve aktif iş özeti (makine açıkken) */}
+          {vmActive && (countdownLabel || activeJobsCount > 0) && (
+            <div className="flex flex-wrap items-center justify-between gap-1.5 text-[11px]">
+              {countdownLabel ? (
+                <span className="text-foreground-muted tabular-nums">{countdownLabel}</span>
+              ) : (
+                <span />
               )}
-              {(countdownLabel || activeJobsCount > 0) && (
-                <div className="flex flex-wrap items-center justify-between gap-1.5 text-[11px]">
-                  {countdownLabel ? (
-                    <span className="text-foreground-muted tabular-nums">{countdownLabel}</span>
-                  ) : (
-                    <span />
-                  )}
-                  {activeJobsCount > 0 && (
-                    <span className="rounded-md border border-sky-500/30 bg-sky-500/15 px-1.5 py-0.5 text-[10.5px] font-medium text-sky-700 tabular-nums emdark:border-sky-400/25 emdark:text-sky-200">
-                      {activeJobsCount} aktif iş
-                    </span>
-                  )}
-                </div>
+              {activeJobsCount > 0 && (
+                <span className="rounded-md border border-sky-500/30 bg-sky-500/15 px-1.5 py-0.5 text-[10.5px] font-medium text-sky-700 tabular-nums emdark:border-sky-400/25 emdark:text-sky-200">
+                  {activeJobsCount} aktif iş
+                </span>
               )}
             </div>
           )}
@@ -1302,6 +1336,13 @@ export function ColabQwenControlBar({ providerId }: { providerId: string | null 
               </div>
             </div>
           )}
+
+          {/* Kullanılan cihazların anlık RAM, VRAM ve SSD verileri */}
+          <ColabDeviceResources
+            devices={activeDeviceResources}
+            refreshing={hardwareRefreshing}
+            onRefresh={() => void fetchLiveHardware()}
+          />
 
           {/* Ayrı düzen: iki kısa satır; tıklanan satırın seçimi açılır */}
           {effectiveLayout === 'split' ? (

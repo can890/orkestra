@@ -104,6 +104,11 @@ export const colabHardwareInfoSchema = z.object({
   gpuUtilPct: z.number().nullable(),
   cpuCores: z.number().nullable(),
   ramGb: z.number().nullable(),
+  ramUsedGb: z.number().nullable().optional(),
+  ramFreeGb: z.number().nullable().optional(),
+  diskTotalGb: z.number().nullable().optional(),
+  diskUsedGb: z.number().nullable().optional(),
+  diskFreeGb: z.number().nullable().optional(),
 });
 export type ColabHardwareInfoDto = z.infer<typeof colabHardwareInfoSchema>;
 
@@ -337,7 +342,12 @@ export const agentsContract = defineContract({
     key: providerInputSchema,
   }),
   colabQwenStatus: procedure({
-    input: z.object({ refresh: z.boolean().optional() }).optional(),
+    input: z
+      .object({
+        refresh: z.boolean().optional(),
+        refreshHardware: z.boolean().optional(),
+      })
+      .optional(),
     output: colabQwenStatusSchema,
   }),
   colabQwenStart: procedure({

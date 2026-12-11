@@ -32,6 +32,16 @@ export interface ColabHardwareInfo {
   gpuUtilPct: number | null;
   cpuCores: number | null;
   ramGb: number | null;
+  /** Anlık kullanılan RAM (GB). */
+  ramUsedGb?: number | null;
+  /** Anlık kalan / kullanılabilir RAM (GB). */
+  ramFreeGb?: number | null;
+  /** Toplam SSD / disk alanı (GB). */
+  diskTotalGb?: number | null;
+  /** Kullanılan SSD / disk alanı (GB). */
+  diskUsedGb?: number | null;
+  /** Kalan (boş) SSD / disk alanı (GB). */
+  diskFreeGb?: number | null;
 }
 
 export interface ColabComputeConfig {
@@ -672,6 +682,11 @@ function parseOptionalNumber(raw: string | undefined): number | null {
   return Number.isFinite(num) ? num : null;
 }
 
+function bytesToGb(bytes: number | null): number | null {
+  if (bytes === null || !Number.isFinite(bytes) || bytes < 0) return null;
+  return Math.round((bytes / (1024 * 1024 * 1024)) * 10) / 10;
+}
+
 export function parseColabHardwareOutput(output: string): ColabHardwareInfo | null {
   const trimmed = output.trim();
   if (!trimmed) return null;
@@ -681,7 +696,12 @@ export function parseColabHardwareOutput(output: string): ColabHardwareInfo | nu
   let vramUsedMb: number | null = null;
   let gpuUtilPct: number | null = null;
   let cpuCores: number | null = null;
-  let ramBytes: number | null = null;
+  let ramTotalBytes: number | null = null;
+  let ramUsedBytes: number | null = null;
+  let ramFreeBytes: number | null = null;
+  let diskTotalBytes: number | null = null;
+  let diskUsedBytes: number | null = null;
+  let diskFreeBytes: number | null = null;
 
   const lines = trimmed.split(/\r?\n/);
   for (const rawLine of lines) {
@@ -707,16 +727,69 @@ export function parseColabHardwareOutput(output: string): ColabHardwareInfo | nu
     }
 
     if (line.startsWith('RAM:')) {
-      const bytes = parseOptionalNumber(line.slice(4));
-      if (bytes !== null && bytes > 0) ramBytes = bytes;
+      const parts = line
+        .slice(4)
+        .split(',')
+        .map((part) => parseOptionalNumber(part));
+      const total = parts[0] ?? null;
+      const used = parts[1] ?? null;
+      const avail = parts[2] ?? null;
+      if (total !== null && total > 0) {
+        ramTotalBytes = total;
+        if (avail !== null && avail >= 0) {
+          ramFreeBytes = Math.min(total, avail);
+          ramUsedBytes = Math.max(0, total - ramFreeBytes);
+        } else if (used !== null && used >= 0) {
+          ramUsedBytes = Math.min(total, used);
+          ramFreeBytes = Math.max(0, total - ramUsedBytes);
+        }
+      }
       continue;
     }
 
-    // Ham free -b çıktısı: "Mem:   188978561024  ..."
-    const memMatch = /^Mem:\s+(\d+)/.exec(line);
+    if (line.startsWith('DISK:')) {
+      const parts = line
+        .slice(5)
+        .split(',')
+        .map((part) => parseOptionalNumber(part));
+      const total = parts[0] ?? null;
+      const used = parts[1] ?? null;
+      const avail = parts[2] ?? null;
+      if (total !== null && total > 0) {
+        diskTotalBytes = total;
+        if (used !== null && used >= 0) {
+          diskUsedBytes = Math.min(total, used);
+        }
+        if (avail !== null && avail >= 0) {
+          diskFreeBytes = Math.min(total, avail);
+        } else if (diskUsedBytes !== null) {
+          diskFreeBytes = Math.max(0, total - diskUsedBytes);
+        }
+        if (diskUsedBytes === null && diskFreeBytes !== null) {
+          diskUsedBytes = Math.max(0, total - diskFreeBytes);
+        }
+      }
+      continue;
+    }
+
+    // Ham free -b çıktısı: "Mem:   total  used  free  shared  buff/cache  available"
+    const memMatch = /^Mem:\s+(\d+)(?:\s+(\d+))?(?:\s+(\d+))?(?:\s+\d+)?(?:\s+\d+)?(?:\s+(\d+))?/.exec(
+      line
+    );
     if (memMatch) {
-      const bytes = Number(memMatch[1]);
-      if (Number.isFinite(bytes) && bytes > 0) ramBytes = bytes;
+      const total = Number(memMatch[1]);
+      if (Number.isFinite(total) && total > 0) {
+        ramTotalBytes = total;
+        const avail = memMatch[4] ? Number(memMatch[4]) : null;
+        const used = memMatch[2] ? Number(memMatch[2]) : null;
+        if (avail !== null && Number.isFinite(avail) && avail >= 0) {
+          ramFreeBytes = Math.min(total, avail);
+          ramUsedBytes = Math.max(0, total - ramFreeBytes);
+        } else if (used !== null && Number.isFinite(used) && used >= 0) {
+          ramUsedBytes = Math.min(total, used);
+          ramFreeBytes = Math.max(0, total - ramUsedBytes);
+        }
+      }
       continue;
     }
 
@@ -744,7 +817,12 @@ export function parseColabHardwareOutput(output: string): ColabHardwareInfo | nu
     }
   }
 
-  const ramGb = ramBytes !== null ? Math.round((ramBytes / (1024 * 1024 * 1024)) * 10) / 10 : null;
+  const ramGb = bytesToGb(ramTotalBytes);
+  const ramUsedGb = bytesToGb(ramUsedBytes);
+  const ramFreeGb = bytesToGb(ramFreeBytes);
+  const diskTotalGb = bytesToGb(diskTotalBytes);
+  const diskUsedGb = bytesToGb(diskUsedBytes);
+  const diskFreeGb = bytesToGb(diskFreeBytes);
   const gpuShort = gpuName ? deriveGpuShort(gpuName) : cpuCores !== null ? 'CPU' : null;
 
   if (
@@ -753,7 +831,8 @@ export function parseColabHardwareOutput(output: string): ColabHardwareInfo | nu
     vramUsedMb === null &&
     gpuUtilPct === null &&
     cpuCores === null &&
-    ramGb === null
+    ramGb === null &&
+    diskTotalGb === null
   ) {
     return null;
   }
@@ -766,6 +845,11 @@ export function parseColabHardwareOutput(output: string): ColabHardwareInfo | nu
     gpuUtilPct: gpuUtilPct !== null ? Math.round(gpuUtilPct) : null,
     cpuCores,
     ramGb,
+    ramUsedGb,
+    ramFreeGb,
+    diskTotalGb,
+    diskUsedGb,
+    diskFreeGb,
   };
 }
 
@@ -828,19 +912,24 @@ export async function inspectRemoteComputeActivityViaSsh(
 
 export async function inspectColabHardwareViaSsh(
   colabBin: string,
-  session: string
+  session: string,
+  options: { timeoutMs?: number; allowForceFallback?: boolean } = {}
 ): Promise<ColabHardwareInfo | null> {
   const validSession = assertValidColabSessionName(session);
   const probeCmd = [
     'GPU_LINE=$(nvidia-smi --query-gpu=name,memory.total,memory.used,utilization.gpu --format=csv,noheader,nounits 2>/dev/null | head -n1 || true)',
     'CPU_CORES=$(nproc 2>/dev/null || true)',
-    "RAM_BYTES=$(free -b 2>/dev/null | awk '/^Mem:/ {print $2}' || true)",
-    'printf "GPU:%s\\nCPU:%s\\nRAM:%s\\n" "$GPU_LINE" "$CPU_CORES" "$RAM_BYTES"',
+    `RAM_LINE=$(free -b 2>/dev/null | awk '/^Mem:/ {print $2 "," $3 "," ($7 != "" ? $7 : $4)}' || true)`,
+    `DISK_LINE=$(df -B1 -P /content 2>/dev/null | awk 'NR==2 {print $2 "," $3 "," $4}' || df -B1 -P / 2>/dev/null | awk 'NR==2 {print $2 "," $3 "," $4}' || true)`,
+    'printf "GPU:%s\\nCPU:%s\\nRAM:%s\\nDISK:%s\\n" "$GPU_LINE" "$CPU_CORES" "$RAM_LINE" "$DISK_LINE"',
   ].join('; ');
 
   try {
     const res = await runColabSshCommand(colabBin, validSession, [probeCmd], {
-      timeoutMs: 15_000,
+      timeoutMs: options.timeoutMs ?? 15_000,
+      ...(options.allowForceFallback !== undefined
+        ? { allowForceFallback: options.allowForceFallback }
+        : {}),
     });
     if (res.code !== 0) return null;
     return parseColabHardwareOutput(res.stdout);

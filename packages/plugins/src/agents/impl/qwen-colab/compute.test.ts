@@ -300,7 +300,7 @@ describe('isStopAiEngineIntent', () => {
 });
 
 describe('parseColabHardwareOutput', () => {
-  it('parses labeled nvidia-smi + nproc + free output accurately', () => {
+  it('parses labeled nvidia-smi + nproc + legacy single-value RAM output accurately', () => {
     const sample = [
       'GPU:NVIDIA RTX PRO 6000 Blackwell Server Edition, 97887, 12450, 18',
       'CPU:12',
@@ -314,6 +314,34 @@ describe('parseColabHardwareOutput', () => {
       gpuUtilPct: 18,
       cpuCores: 12,
       ramGb: 176,
+      ramUsedGb: null,
+      ramFreeGb: null,
+      diskTotalGb: null,
+      diskUsedGb: null,
+      diskFreeGb: null,
+    });
+  });
+
+  it('parses labeled GPU, CPU, RAM (total/used/available), and DISK (total/used/available)', () => {
+    const sample = [
+      'GPU:NVIDIA L4, 23034, 4096, 32',
+      'CPU:12',
+      'RAM:56863293440,6341124096,50522169344',
+      'DISK:253055008768,34994364416,218043867136',
+    ].join('\n');
+    expect(parseColabHardwareOutput(sample)).toEqual({
+      gpuName: 'NVIDIA L4',
+      gpuShort: 'L4',
+      vramTotalMb: 23034,
+      vramUsedMb: 4096,
+      gpuUtilPct: 32,
+      cpuCores: 12,
+      ramGb: 53,
+      ramUsedGb: 5.9,
+      ramFreeGb: 47.1,
+      diskTotalGb: 235.7,
+      diskUsedGb: 32.6,
+      diskFreeGb: 203.1,
     });
   });
 
@@ -332,6 +360,11 @@ describe('parseColabHardwareOutput', () => {
       gpuUtilPct: 64,
       cpuCores: 26,
       ramGb: 167.5,
+      ramUsedGb: 18.5,
+      ramFreeGb: 149,
+      diskTotalGb: null,
+      diskUsedGb: null,
+      diskFreeGb: null,
     });
   });
 
@@ -344,6 +377,11 @@ describe('parseColabHardwareOutput', () => {
       gpuUtilPct: null,
       cpuCores: 8,
       ramGb: 51,
+      ramUsedGb: null,
+      ramFreeGb: null,
+      diskTotalGb: null,
+      diskUsedGb: null,
+      diskFreeGb: null,
     });
     expect(parseColabHardwareOutput('   ')).toBeNull();
   });

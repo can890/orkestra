@@ -735,7 +735,13 @@ export const REMOTE_ALLOWED_PROCEDURES: Readonly<Record<string, Guard | null>> =
   'agents.listRemoteCatalog': guardWith(z.undefined()),
   'agents.accountUsage': null,
   'agents.colabQwenStatus': guardWith(
-    z.object({ refresh: z.boolean().optional() }).strict().optional()
+    z
+      .object({
+        refresh: z.boolean().optional(),
+        refreshHardware: z.boolean().optional(),
+      })
+      .strict()
+      .optional()
   ),
   'agents.colabQwenStart': guardWith(
     z.object({ variant: z.enum(['original', 'uncensored']).optional() }).strict().optional()

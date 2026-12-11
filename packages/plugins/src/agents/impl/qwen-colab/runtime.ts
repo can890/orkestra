@@ -536,20 +536,21 @@ function normalizePhase(raw: unknown): ColabQwenPhase {
 function normalizeHardware(raw: unknown): ColabHardwareInfo | null {
   if (!raw || typeof raw !== 'object') return null;
   const obj = raw as Partial<ColabHardwareInfo>;
+  const num = (value: unknown): number | null =>
+    typeof value === 'number' && Number.isFinite(value) ? value : null;
   return {
     gpuName: typeof obj.gpuName === 'string' ? obj.gpuName : null,
     gpuShort: typeof obj.gpuShort === 'string' ? obj.gpuShort : null,
-    vramTotalMb:
-      typeof obj.vramTotalMb === 'number' && Number.isFinite(obj.vramTotalMb)
-        ? obj.vramTotalMb
-        : null,
-    vramUsedMb:
-      typeof obj.vramUsedMb === 'number' && Number.isFinite(obj.vramUsedMb) ? obj.vramUsedMb : null,
-    gpuUtilPct:
-      typeof obj.gpuUtilPct === 'number' && Number.isFinite(obj.gpuUtilPct) ? obj.gpuUtilPct : null,
-    cpuCores:
-      typeof obj.cpuCores === 'number' && Number.isFinite(obj.cpuCores) ? obj.cpuCores : null,
-    ramGb: typeof obj.ramGb === 'number' && Number.isFinite(obj.ramGb) ? obj.ramGb : null,
+    vramTotalMb: num(obj.vramTotalMb),
+    vramUsedMb: num(obj.vramUsedMb),
+    gpuUtilPct: num(obj.gpuUtilPct),
+    cpuCores: num(obj.cpuCores),
+    ramGb: num(obj.ramGb),
+    ramUsedGb: num(obj.ramUsedGb),
+    ramFreeGb: num(obj.ramFreeGb),
+    diskTotalGb: num(obj.diskTotalGb),
+    diskUsedGb: num(obj.diskUsedGb),
+    diskFreeGb: num(obj.diskFreeGb),
   };
 }
 
@@ -1717,6 +1718,58 @@ export async function updateColabComputeConfig(
   }
 
   return nextStatus;
+}
+
+const MAIN_HARDWARE_PROBE_COOLDOWN_MS = 2_500;
+let lastMainHardwareProbeAt = 0;
+let inFlightMainHardwareProbe: Promise<ColabHardwareInfo | null> | null = null;
+
+/**
+ * Açık ana (yapay zekâ / ortak) makinenin anlık RAM, VRAM ve SSD verilerini mevcut SSH
+ * bağlantısı üzerinden okur. Boşta kapanma süresini sıfırlamaz ve zorla SSH yeniden başlatmaz.
+ */
+export async function refreshColabMainHardware(options?: {
+  force?: boolean;
+  deps?: {
+    inspectHardware?: (colabBin: string, session: string) => Promise<ColabHardwareInfo | null>;
+    now?: () => number;
+  };
+}): Promise<ColabHardwareInfo | null> {
+  const status = getColabQwenStatus();
+  if (!status.activeSession || isBusyPhase(status.phase) || status.phase === 'stopping') {
+    return null;
+  }
+  const now = options?.deps?.now ?? Date.now;
+  if (inFlightMainHardwareProbe) return inFlightMainHardwareProbe;
+  if (
+    !options?.force &&
+    status.hardware?.diskTotalGb !== undefined &&
+    status.hardware?.diskTotalGb !== null &&
+    now() - lastMainHardwareProbeAt < MAIN_HARDWARE_PROBE_COOLDOWN_MS
+  ) {
+    return status.hardware;
+  }
+
+  const session = mainSession();
+  const bin = mainColabBinary();
+  const inspect =
+    options?.deps?.inspectHardware ??
+    ((b: string, s: string) =>
+      inspectColabHardwareViaSsh(b, s, { timeoutMs: 8_000, allowForceFallback: false }));
+
+  const task = (async () => {
+    const hw = await inspect(bin, session).catch(() => null);
+    lastMainHardwareProbeAt = now();
+    if (!hw) return getColabQwenStatus().hardware;
+    const latest = getColabQwenStatus();
+    if (!latest.activeSession || mainSession() !== session) return null;
+    emitStatus({ hardware: hw });
+    return hw;
+  })().finally(() => {
+    if (inFlightMainHardwareProbe === task) inFlightMainHardwareProbe = null;
+  });
+  inFlightMainHardwareProbe = task;
+  return task;
 }
 
 export async function refreshColabQwenStatus(

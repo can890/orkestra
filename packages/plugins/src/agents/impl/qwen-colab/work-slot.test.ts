@@ -34,6 +34,7 @@ import {
   getPrimaryColabWorkspaceId,
   isMainSharedAsWork,
   listColabWorkSlots,
+  refreshColabWorkSlotsHardware,
   resolveColabComputeTarget,
   resolveColabWorkspaceRef,
   returnWorkMachineToMain,
@@ -340,5 +341,54 @@ describe('idle defaults', () => {
         idleDefaultsVersion: 2,
       })
     ).toEqual({ computeIdleTimeoutMinutes: 30, aiIdleTimeoutMinutes: 60 });
+  });
+});
+
+describe('live hardware refresh for work slots', () => {
+  it('updates active slot hardware (RAM, VRAM, SSD) and respects cooldown unless forced', async () => {
+    isolate({ phase: 'stopped' });
+    openSlot('sovra-is', 'L4');
+    let clock = 1_700_000_000_000;
+    const inspectHardware = vi.fn(async () => ({
+      gpuName: 'NVIDIA L4',
+      gpuShort: 'L4',
+      vramTotalMb: 23034,
+      vramUsedMb: 2048,
+      gpuUtilPct: 12,
+      cpuCores: 12,
+      ramGb: 53,
+      ramUsedGb: 8.5,
+      ramFreeGb: 44.5,
+      diskTotalGb: 235.7,
+      diskUsedGb: 40.2,
+      diskFreeGb: 195.5,
+    }));
+
+    const first = await refreshColabWorkSlotsHardware({
+      deps: { inspectHardware, now: () => clock },
+    });
+    expect(inspectHardware).toHaveBeenCalledTimes(1);
+    expect(first[0]?.hardware).toMatchObject({
+      vramTotalMb: 23034,
+      vramUsedMb: 2048,
+      ramGb: 53,
+      ramUsedGb: 8.5,
+      ramFreeGb: 44.5,
+      diskTotalGb: 235.7,
+      diskUsedGb: 40.2,
+      diskFreeGb: 195.5,
+    });
+
+    // Bekleme süresi dolmadan tekrar çağırmaz.
+    clock += 1_000;
+    await refreshColabWorkSlotsHardware({ deps: { inspectHardware, now: () => clock } });
+    expect(inspectHardware).toHaveBeenCalledTimes(1);
+
+    // force: true ile bekleme süresini atlayıp yeniler.
+    await refreshColabWorkSlotsHardware({
+      force: true,
+      deps: { inspectHardware, now: () => clock },
+    });
+    expect(inspectHardware).toHaveBeenCalledTimes(2);
   });
 });

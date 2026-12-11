@@ -15,9 +15,11 @@ import {
   setMainSharedAsWork,
   ensureColabQwenReady,
   getColabQwenStatus,
+  refreshColabMainHardware,
   refreshColabQwenStatus,
   getColabWorkSlotStatus,
   refreshColabWorkSlots,
+  refreshColabWorkSlotsHardware,
   returnWorkMachineToMain,
   startColabAiEngine,
   startColabComputeVm,
@@ -185,11 +187,20 @@ export function createAgentsWireController(options: CreateAgentsWireControllerOp
       ),
     colabQwenStatus: async (input) => {
       if (input?.refresh) {
-        const [status] = await Promise.all([
+        await Promise.all([
           refreshColabQwenStatus(),
           refreshColabWorkSlots().catch(() => null),
+          refreshColabMainHardware().catch(() => null),
+          refreshColabWorkSlotsHardware().catch(() => null),
         ]);
-        return withWorkSlot(status);
+        return withWorkSlot(getColabQwenStatus());
+      }
+      if (input?.refreshHardware) {
+        await Promise.all([
+          refreshColabMainHardware({ force: true }).catch(() => null),
+          refreshColabWorkSlotsHardware({ force: true }).catch(() => null),
+        ]);
+        return withWorkSlot(getColabQwenStatus());
       }
       return withWorkSlot(getColabQwenStatus());
     },
