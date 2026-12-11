@@ -10,7 +10,6 @@ import {
   Film,
   Image as ImageIcon,
   Loader2,
-  Pause,
   Plus,
   Power,
   SlidersHorizontal,
@@ -78,7 +77,8 @@ export interface StudioComposerProps {
   onCancel: () => void;
   onBootstrap: () => void;
   onDownloadPreset: (presetId: MediaStudioPresetIdDto, includeFastLora: boolean) => void;
-  onPauseAi: () => void;
+  /** Ana makineyi Medya Stüdyosu'na atar (sohbet modeli silinir). */
+  onAssignMain: () => void;
   onOpenModels: () => void;
   /** Önce `remove` modellerini siler, sonra `target` modelini indirir. */
   onSwapModel: (target: MediaStudioPresetIdDto, remove: MediaStudioPresetIdDto[]) => void;
@@ -351,7 +351,7 @@ export function StudioComposer({
   onCancel,
   onBootstrap,
   onDownloadPreset,
-  onPauseAi,
+  onAssignMain,
   onOpenModels,
   onSwapModel,
 }: StudioComposerProps) {
@@ -389,6 +389,11 @@ export function StudioComposer({
     setModelOpen(true);
   };
 
+  // Ana makine sohbete ayrılmışsa stüdyo orada çalışmaz; önce stüdyoya atanmalı.
+  const targetIsMain = Boolean(
+    status?.workspaces.find((ws) => ws.id === status.workspaceId)?.isMain
+  );
+  const mainNotMedia = targetIsMain && status?.mainRole !== 'media';
   const hasPrompt = draft.prompt.trim().length > 0;
   const missingImage = mode === 'flux2_edit' && draft.referenceImagePaths.length === 0;
   const canSubmit =
@@ -398,7 +403,8 @@ export function StudioComposer({
     !submitting &&
     hasPrompt &&
     !missingImage &&
-    !readiness.needsAiPause;
+    !readiness.needsAiPause &&
+    !mainNotMedia;
 
   // Yazı alanını içeriğe göre büyüt
   useEffect(() => {
@@ -438,6 +444,19 @@ export function StudioComposer({
         icon: <Loader2 className="size-3.5 animate-spin" />,
         text: 'Model değiştiriliyor: önce eski model siliniyor, ardından yenisi inecek…',
         progressPct: null,
+      };
+    } else if (mainNotMedia) {
+      notice = {
+        key: 'role',
+        tone: 'warning',
+        icon: <AlertTriangle className="size-3.5" />,
+        text: 'Bu makine sohbet yapay zekâsına ayrılmış. Görsel ve video için stüdyoya ata; sohbet modelinin dosyaları silinir.',
+        action: {
+          label: busyAction === 'assign' ? 'Geçiliyor…' : 'Stüdyoya ata',
+          icon: <ImageIcon className="size-3" />,
+          disabled: busyAction === 'assign',
+          onClick: onAssignMain,
+        },
       };
     } else if (!engineReady) {
       notice =
@@ -521,10 +540,10 @@ export function StudioComposer({
         icon: <AlertTriangle className="size-3.5" />,
         text: readiness.vramWarning ?? 'Sohbet modeli ekran kartını kullanıyor.',
         action: {
-          label: 'Sohbeti duraklat',
-          icon: <Pause className="size-3" />,
-          disabled: busyAction === 'toggleAi',
-          onClick: onPauseAi,
+          label: 'Stüdyoya ata',
+          icon: <ImageIcon className="size-3" />,
+          disabled: busyAction === 'assign',
+          onClick: onAssignMain,
         },
       };
     } else if (readiness.vramWarning) {

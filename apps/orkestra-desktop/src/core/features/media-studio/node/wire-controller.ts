@@ -9,6 +9,7 @@ export function createMediaStudioWireController(service: MediaStudioService): Co
     bootstrap: (input) => service.bootstrap(input),
     stopServer: (input) => service.stopServer(input),
     toggleAiOnMain: (input) => service.toggleAiOnMain(input),
+    assignMainMachine: (input) => service.assignMainMachine(input),
     downloadPreset: (input) => service.downloadPreset(input),
     deletePreset: (input) => service.deletePreset(input),
     downloadCustomLora: (input) => service.downloadCustomLora(input),

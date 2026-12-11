@@ -28,6 +28,7 @@ import {
   updateColabComputeConfig,
 } from '@orkestra/plugins/agents';
 import type { AgentProviderId } from '@orkestra/plugins/agents/types';
+import { assignMainMachineToMedia, getMediaStudioPreset } from '@orkestra/plugins/media-studio';
 import { err, ok, type Result } from '@orkestra/shared';
 import type { LiveModelProvider, LiveSource } from '@orkestra/wire/rpc';
 import { createController, type CallMeta, type Controller } from '@orkestra/wire/rpc';
@@ -249,6 +250,14 @@ export function createAgentsWireController(options: CreateAgentsWireControllerOp
     colabWorkToMain: async () => {
       returnWorkMachineToMain();
       return withFreshAccounts(getColabQwenStatus());
+    },
+    colabAssignMedia: async (input) => {
+      const preset = input?.presetId ? getMediaStudioPreset(input.presetId) : undefined;
+      if (input?.presetId && !preset) {
+        throw new Error(`Bilinmeyen model: ${input.presetId}`);
+      }
+      await assignMainMachineToMedia(preset ? { presetId: preset.id } : {});
+      return withWorkSlot(getColabQwenStatus());
     },
     colabWorkAdopt: async () => {
       adoptMainMachineAsWorkSlot();

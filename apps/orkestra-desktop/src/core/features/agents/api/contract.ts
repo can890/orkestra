@@ -175,6 +175,8 @@ export const colabQwenStatusSchema = z.object({
   sessionStartBalance: z.number().nullable().optional(),
   account: z.string().nullable().optional(),
   family: colabAiFamilySchema.optional(),
+  /** Ana makinenin görevi: sohbet yapay zekâsı ya da Medya Stüdyosu (görsel + video). */
+  mainRole: z.enum(['ai', 'media']).optional(),
   accounts: z
     .array(
       z.object({
@@ -413,6 +415,14 @@ export const agentsContract = defineContract({
   }),
   colabWorkToMain: procedure({
     input: z.void(),
+    output: colabQwenStatusSchema,
+  }),
+  /**
+   * Ana makineyi Medya Stüdyosu'na atar: sohbet modeli silinir, ComfyUI kurulur ve istenen
+   * görsel/video modeli iner. Geri dönüş için colabAiStart kullanılır (stüdyo dosyaları silinir).
+   */
+  colabAssignMedia: procedure({
+    input: z.object({ presetId: z.string().max(64).optional() }).optional(),
     output: colabQwenStatusSchema,
   }),
   colabComputeConfig: procedure({

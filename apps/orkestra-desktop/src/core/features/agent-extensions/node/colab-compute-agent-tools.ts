@@ -10,6 +10,7 @@
 
 import { randomBytes } from 'node:crypto';
 import {
+  COLAB_MAIN_MEDIA_ROLE_MESSAGE,
   downloadFromColab,
   ensureColabQwenReady,
   execOnColab,
@@ -1017,6 +1018,13 @@ export class ColabComputeAgentTools implements ConversationMcpServerProvider {
       return jsonText(status);
     }
 
+    // Makine Medya Stüdyosu'na atanmışsa sohbet modeli ajan tarafından açılmaz; bu, stüdyonun
+    // dosyalarını silerdi. Görev değişikliğini yalnız kullanıcı Colab menüsünden yapar.
+    const current = await this.actions.getColabQwenStatus();
+    if (current.activeSession && current.mainRole === 'media') {
+      return failure(COLAB_MAIN_MEDIA_ROLE_MESSAGE);
+    }
+
     if (action === 'start') {
       const status = await this.actions.startColabAiEngine(
         variantResult.value !== undefined ? { variant: variantResult.value } : undefined
@@ -1026,7 +1034,6 @@ export class ColabComputeAgentTools implements ConversationMcpServerProvider {
 
     let targetVariant = variantResult.value;
     if (!targetVariant) {
-      const current = await this.actions.getColabQwenStatus();
       targetVariant = current.variant === 'uncensored' ? 'original' : 'uncensored';
     }
     const status = await this.actions.startColabAiEngine({ variant: targetVariant });
@@ -1114,6 +1121,10 @@ export class ColabComputeAgentTools implements ConversationMcpServerProvider {
       const withAi =
         typeof args.with_ai === 'boolean' ? args.with_ai : variantResult.value !== undefined;
       if (withAi) {
+        const current = await this.actions.getColabQwenStatus();
+        if (current.activeSession && current.mainRole === 'media') {
+          return failure(COLAB_MAIN_MEDIA_ROLE_MESSAGE);
+        }
         const status = await this.actions.ensureColabQwenReady({
           ...(variantResult.value !== undefined ? { variant: variantResult.value } : {}),
           ...(gpuResult.value !== undefined ? { gpu: gpuResult.value } : {}),

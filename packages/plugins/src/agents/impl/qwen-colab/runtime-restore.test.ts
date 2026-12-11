@@ -65,6 +65,55 @@ describe('Colab state after an app restart', () => {
   });
 });
 
+describe('Colab main machine role (chat AI or media studio)', () => {
+  it('restores the media role while the machine is open and blocks chat auto-start', async () => {
+    writeState(
+      {
+        phase: 'compute_only',
+        aiStatus: 'stopped',
+        activeSession: true,
+        machine: 'G4',
+        account: 'ikinci',
+        mainRole: 'media',
+      },
+      999_999
+    );
+    vi.resetModules();
+    const runtime = await import('./runtime');
+    const status = runtime.getColabQwenStatus();
+    expect(status.mainRole).toBe('media');
+    expect(runtime.isColabMainAssignedToMedia(status)).toBe(true);
+    expect(runtime.COLAB_MAIN_MEDIA_ROLE_MESSAGE).toContain('Medya Stüdyosu');
+  });
+
+  it('defaults to the chat role for old state files and closed machines', async () => {
+    writeState({ phase: 'compute_only', aiStatus: 'stopped', activeSession: true }, 999_999);
+    vi.resetModules();
+    const runtime = await import('./runtime');
+    expect(runtime.getColabQwenStatus().mainRole).toBe('ai');
+    expect(runtime.isColabMainAssignedToMedia({ activeSession: false, mainRole: 'media' })).toBe(
+      false
+    );
+    expect(runtime.isColabMainAssignedToMedia({ activeSession: true, mainRole: 'ai' })).toBe(false);
+  });
+
+  it('removes only the other role files when switching', async () => {
+    const runtime = await import('./runtime');
+    const removeAi = runtime.buildAiModelRemovalScript();
+    expect(removeAi).toContain('pkill -x llama-server');
+    expect(removeAi).toContain(`rm -rf ${runtime.COLAB_AI_MODELS_ROOT}`);
+    expect(removeAi).not.toContain('ComfyUI');
+    expect(removeAi).toContain('AI_MODELS_REMOVED');
+
+    const removeMedia = runtime.buildMediaStudioRemovalScript();
+    expect(removeMedia).toContain('pkill -f "ComfyUI/main.py"');
+    expect(removeMedia).toContain('rm -rf /content/ComfyUI/models');
+    expect(removeMedia).not.toContain('/content/models ');
+    expect(removeMedia).not.toContain('llama-server');
+    expect(removeMedia).toContain('MEDIA_STUDIO_REMOVED');
+  });
+});
+
 describe('Colab AI model families', () => {
   it('maps DeepSeek and Qwen model ids to family and variant', async () => {
     const runtime = await import('./runtime');

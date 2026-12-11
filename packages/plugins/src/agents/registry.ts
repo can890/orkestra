@@ -12,7 +12,9 @@ import { provider as kimi } from './impl/kimi';
 import { provider as qwenColab } from './impl/qwen-colab';
 
 export {
+  assignColabMainMachineToMedia,
   beginColabComputeJob,
+  COLAB_MAIN_MEDIA_ROLE_MESSAGE,
   DEFAULT_AI_IDLE_MINUTES,
   DEFAULT_COMPUTE_IDLE_MINUTES,
   endColabComputeJob,
@@ -21,6 +23,7 @@ export {
   evaluateColabIdlePolicy,
   getColabComputeConfig,
   getColabQwenStatus,
+  isColabMainAssignedToMedia,
   isStopAiEngineIntent,
   isStopMachineIntent,
   recordColabAiActivity,
@@ -42,6 +45,7 @@ export {
   type ColabIdleAction,
   type ColabIdleEvaluation,
   type ColabIdlePolicyInput,
+  type ColabMachineRole,
   type ColabQwenPhase,
   type ColabQwenStatus,
   type ColabQwenVariant,
