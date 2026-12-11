@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   describeHeySovraNativeState,
   isHeySovraNativeAvailable,
@@ -65,6 +65,65 @@ function parseSpeakerLockState(raw: unknown): RemoteSpeakerLockState | null {
   };
 }
 
+type VacuumConfigSummary = {
+  configured: boolean;
+  name?: string;
+  model?: string;
+  did?: string;
+  localIp?: string;
+  supportsMop?: boolean;
+  supportsFan?: boolean;
+  lanCandidate?: { ip: string; did: string; hostname?: string } | null;
+};
+
+type VacuumDeviceSummary = {
+  did: string;
+  name: string;
+  model: string;
+  localIp: string;
+  isVacuum: boolean;
+};
+
+type VacuumQrStartResult =
+  | { ok: true; sessionId: string; qrDataUrl: string; loginUrl: string; expiresAt: number }
+  | { ok: false; error: string };
+
+type VacuumQrPollResult = {
+  status: 'waiting' | 'fetching_devices' | 'completed' | 'expired' | 'error';
+  error?: string;
+  devices?: VacuumDeviceSummary[];
+  selected?: VacuumConfigSummary;
+};
+
+type VacuumActionResult = {
+  ok: boolean;
+  summary: string;
+};
+
+const FAN_OPTIONS: readonly { id: 'quiet' | 'standard' | 'strong' | 'turbo'; label: string }[] = [
+  { id: 'quiet', label: 'Sessiz' },
+  { id: 'standard', label: 'Standart' },
+  { id: 'strong', label: 'Güçlü' },
+  { id: 'turbo', label: 'Turbo' },
+];
+
+const MOP_OPTIONS: readonly { id: 'sweep' | 'sweep_and_mop' | 'mop'; label: string }[] = [
+  { id: 'sweep', label: 'Süpür' },
+  { id: 'sweep_and_mop', label: 'Süpür + Paspas' },
+  { id: 'mop', label: 'Paspas' },
+];
+
+function openExternalUrlSafe(rawUrl: string): void {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+      window.open(parsed.toString(), '_blank', 'noopener,noreferrer');
+    }
+  } catch {
+    // Geçersiz URL açılmaz.
+  }
+}
+
 const REFRESH_INTERVAL_MS = 3_000;
 
 export function resolveHeySovraStatusBadge(status: HeySovraNativeStatus): {
@@ -112,8 +171,30 @@ export function HeySovraSettingsSection(props: {
   const [speakerBusy, setSpeakerBusy] = useState(false);
   const [speakerError, setSpeakerError] = useState<string | null>(null);
 
+  const [vacuumConfig, setVacuumConfig] = useState<VacuumConfigSummary | null>(null);
+  const [vacuumBusy, setVacuumBusy] = useState(false);
+  const [vacuumQr, setVacuumQr] = useState<{
+    sessionId: string;
+    qrDataUrl: string;
+    loginUrl: string;
+    status: 'waiting' | 'fetching_devices';
+  } | null>(null);
+  const [vacuumDevices, setVacuumDevices] = useState<VacuumDeviceSummary[]>([]);
+  const [vacuumManualOpen, setVacuumManualOpen] = useState(false);
+  const [vacuumIp, setVacuumIp] = useState('');
+  const [vacuumToken, setVacuumToken] = useState('');
+  const [vacuumNote, setVacuumNote] = useState<{ tone: 'ok' | 'error'; text: string } | null>(null);
+  const vacuumPollRef = useRef<ReturnType<typeof setInterval> | null>(null);
+
+  const stopVacuumPolling = useCallback(() => {
+    if (vacuumPollRef.current) {
+      clearInterval(vacuumPollRef.current);
+      vacuumPollRef.current = null;
+    }
+  }, []);
+
   const callHeySovra = useCallback(
-    async (path: 'heySovra.getState' | 'heySovra.setSettings', input: unknown) => {
+    async (path: string, input: unknown) => {
       if (props.connection) {
         return unwrapResult(await props.connection.call(path, input));
       }
@@ -165,6 +246,185 @@ export function HeySovraSettingsSection(props: {
       active = false;
     };
   }, [canSyncRemote, callHeySovra]);
+
+  useEffect(() => {
+    if (!canSyncRemote) {
+      setVacuumConfig(null);
+      stopVacuumPolling();
+      setVacuumQr(null);
+      return;
+    }
+    let active = true;
+    void callHeySovra('heySovra.vacuumGetConfig', { scanLan: true })
+      .then((res) => {
+        if (!active || !res || typeof res !== 'object') return;
+        const parsed = res as VacuumConfigSummary;
+        setVacuumConfig(parsed);
+        if (!parsed.configured && parsed.lanCandidate?.ip) {
+          setVacuumIp((prev) => prev || parsed.lanCandidate?.ip || '');
+        }
+      })
+      .catch(() => {
+        // Eski Mac sürümünde süpürge prosedürü yoksa sessizce gizle.
+        if (active) setVacuumConfig(null);
+      });
+    return () => {
+      active = false;
+      stopVacuumPolling();
+    };
+  }, [canSyncRemote, callHeySovra, stopVacuumPolling]);
+
+  async function startVacuumPairing(): Promise<void> {
+    if (!canSyncRemote || vacuumBusy) return;
+    triggerHaptic('light');
+    stopVacuumPolling();
+    setVacuumNote(null);
+    setVacuumDevices([]);
+    setVacuumBusy(true);
+    try {
+      const started = (await callHeySovra(
+        'heySovra.vacuumStartQrPairing',
+        undefined
+      )) as VacuumQrStartResult;
+      if (!started?.ok) {
+        setVacuumNote({ tone: 'error', text: started?.error || 'Xiaomi girişi başlatılamadı.' });
+        return;
+      }
+      setVacuumQr({
+        sessionId: started.sessionId,
+        qrDataUrl: started.qrDataUrl,
+        loginUrl: started.loginUrl,
+        status: 'waiting',
+      });
+      vacuumPollRef.current = setInterval(() => {
+        void callHeySovra('heySovra.vacuumPollQrPairing', { sessionId: started.sessionId })
+          .then((raw) => {
+            const polled = raw as VacuumQrPollResult;
+            if (polled.status === 'waiting' || polled.status === 'fetching_devices') {
+              setVacuumQr((prev) =>
+                prev
+                  ? { ...prev, status: polled.status as 'waiting' | 'fetching_devices' }
+                  : null
+              );
+              return;
+            }
+            stopVacuumPolling();
+            setVacuumQr(null);
+            if (polled.status === 'completed' && polled.selected) {
+              setVacuumConfig(polled.selected);
+              if (polled.devices && polled.devices.length > 1) {
+                setVacuumDevices(polled.devices);
+              }
+              setVacuumNote({
+                tone: 'ok',
+                text: `${polled.selected.name ?? 'Akıllı süpürge'} bağlandı. Artık “Hey Sovra, evi süpür” diyebilirsin.`,
+              });
+            } else {
+              setVacuumNote({
+                tone: 'error',
+                text: polled.error || 'Eşleştirme tamamlanamadı, tekrar dene.',
+              });
+            }
+          })
+          .catch(() => {
+            stopVacuumPolling();
+            setVacuumQr(null);
+            setVacuumNote({ tone: 'error', text: 'Eşleştirme durumu alınamadı.' });
+          });
+      }, 2_000);
+    } catch (cause) {
+      setVacuumNote({ tone: 'error', text: describeCallError(cause) });
+    } finally {
+      setVacuumBusy(false);
+    }
+  }
+
+  async function runVacuumAction(payload: {
+    action: 'start' | 'pause' | 'stop' | 'dock' | 'status' | 'battery' | 'set_fan' | 'set_mop' | 'locate';
+    fanLevel?: 'quiet' | 'standard' | 'strong' | 'turbo';
+    mopMode?: 'sweep' | 'mop' | 'sweep_and_mop';
+  }): Promise<void> {
+    if (!canSyncRemote || vacuumBusy) return;
+    triggerHaptic('light');
+    setVacuumBusy(true);
+    setVacuumNote(null);
+    try {
+      const res = (await callHeySovra('heySovra.vacuumAction', payload)) as VacuumActionResult;
+      setVacuumNote({ tone: res.ok ? 'ok' : 'error', text: res.summary });
+    } catch (cause) {
+      setVacuumNote({ tone: 'error', text: describeCallError(cause) });
+    } finally {
+      setVacuumBusy(false);
+    }
+  }
+
+  async function saveVacuumManual(): Promise<void> {
+    if (!canSyncRemote || vacuumBusy) return;
+    triggerHaptic('light');
+    setVacuumBusy(true);
+    setVacuumNote(null);
+    try {
+      const res = (await callHeySovra('heySovra.vacuumSaveManualConfig', {
+        ip: vacuumIp.trim(),
+        token: vacuumToken.trim(),
+      })) as { ok: boolean; error?: string; config?: VacuumConfigSummary };
+      if (res.ok && res.config) {
+        setVacuumConfig(res.config);
+        setVacuumManualOpen(false);
+        setVacuumToken('');
+        setVacuumNote({ tone: 'ok', text: 'Süpürge bağlantısı kaydedildi.' });
+      } else {
+        setVacuumNote({ tone: 'error', text: res.error || 'Bağlantı kaydedilemedi.' });
+      }
+    } catch (cause) {
+      setVacuumNote({ tone: 'error', text: describeCallError(cause) });
+    } finally {
+      setVacuumBusy(false);
+    }
+  }
+
+  async function selectVacuumDevice(did: string): Promise<void> {
+    if (!canSyncRemote || vacuumBusy) return;
+    triggerHaptic('light');
+    setVacuumBusy(true);
+    setVacuumNote(null);
+    try {
+      const res = (await callHeySovra('heySovra.vacuumSelectDevice', { did })) as {
+        ok: boolean;
+        error?: string;
+        config?: VacuumConfigSummary;
+      };
+      if (res.ok && res.config) {
+        setVacuumConfig(res.config);
+        setVacuumNote({ tone: 'ok', text: `${res.config.name ?? 'Süpürge'} seçildi.` });
+      } else {
+        setVacuumNote({ tone: 'error', text: res.error || 'Cihaz seçilemedi.' });
+      }
+    } catch (cause) {
+      setVacuumNote({ tone: 'error', text: describeCallError(cause) });
+    } finally {
+      setVacuumBusy(false);
+    }
+  }
+
+  async function disconnectVacuum(): Promise<void> {
+    if (!canSyncRemote || vacuumBusy) return;
+    triggerHaptic('light');
+    stopVacuumPolling();
+    setVacuumQr(null);
+    setVacuumBusy(true);
+    setVacuumNote(null);
+    try {
+      const res = (await callHeySovra('heySovra.vacuumClearConfig', undefined)) as VacuumConfigSummary;
+      setVacuumConfig(res);
+      setVacuumDevices([]);
+      setVacuumNote({ tone: 'ok', text: 'Akıllı süpürge bağlantısı kaldırıldı.' });
+    } catch (cause) {
+      setVacuumNote({ tone: 'error', text: describeCallError(cause) });
+    } finally {
+      setVacuumBusy(false);
+    }
+  }
 
   async function updateSpeakerLock(patch: {
     speakerLockEnabled?: boolean;
@@ -417,6 +677,229 @@ export function HeySovraSettingsSection(props: {
             </div>
           </div>
           <ErrorNote message={speakerError} />
+        </div>
+      ) : null}
+
+      {canSyncRemote && vacuumConfig ? (
+        <div className="set-speaker-group">
+          <p className="sv-label set-sublabel">Akıllı Süpürge (Xiaomi / Mi Home)</p>
+          <div className="sv-list">
+            <Row
+              leading={<SparklesIcon size={18} />}
+              title={vacuumConfig.configured ? (vacuumConfig.name ?? 'Akıllı Süpürge') : 'Süpürge bağlı değil'}
+              subtitle={
+                vacuumConfig.configured
+                  ? `${vacuumConfig.localIp ?? 'Ev ağı'} · Hey Sovra ile sesli yönetime hazır`
+                  : vacuumConfig.lanCandidate
+                    ? 'Ev ağında Xiaomi süpürge bulundu. Tek dokunuşla Xiaomi hesabından bağla.'
+                    : 'Xiaomi / Mi Home süpürgeni bağla; ardından sesle çalıştır, durdur veya şarja gönder.'
+              }
+              trailing={
+                vacuumConfig.configured ? (
+                  <span className="set-value is-ok">Bağlı</span>
+                ) : (
+                  <Button
+                    variant="primary"
+                    size="sm"
+                    disabled={vacuumBusy}
+                    onClick={() => {
+                      if (vacuumQr) {
+                        stopVacuumPolling();
+                        setVacuumQr(null);
+                      } else {
+                        void startVacuumPairing();
+                      }
+                    }}
+                  >
+                    {vacuumQr ? 'İptal' : 'Bağla'}
+                  </Button>
+                )
+              }
+            />
+
+            {!vacuumConfig.configured && vacuumQr ? (
+              <div className="set-vacuum-box">
+                <p className="set-vacuum-title">
+                  {vacuumQr.status === 'fetching_devices'
+                    ? 'Onay alındı, süpürgen bulunuyor…'
+                    : 'Aşağıdaki düğmeyle Xiaomi girişini açıp onayla'}
+                </p>
+                <Button
+                  variant="primary"
+                  block
+                  onClick={() => openExternalUrlSafe(vacuumQr.loginUrl)}
+                >
+                  Xiaomi giriş sayfasını aç
+                </Button>
+                <p className="set-vacuum-sub">
+                  İstersen başka bir telefondan bu QR kodu da okutabilirsin. Onay verince Sovra birkaç saniyede kendisi bağlanır.
+                </p>
+                <img
+                  src={vacuumQr.qrDataUrl}
+                  alt="Xiaomi QR kodu"
+                  className="set-vacuum-qr"
+                />
+              </div>
+            ) : null}
+
+            {!vacuumConfig.configured ? (
+              <div className="set-vacuum-box">
+                <div className="set-vacuum-actions">
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    disabled={vacuumBusy}
+                    onClick={() => setVacuumManualOpen((prev) => !prev)}
+                  >
+                    {vacuumManualOpen ? 'Manuel girişi gizle' : 'Manuel IP / Token'}
+                  </Button>
+                </div>
+                {vacuumManualOpen ? (
+                  <div className="set-vacuum-manual">
+                    <input
+                      type="text"
+                      className="set-vacuum-input"
+                      value={vacuumIp}
+                      onChange={(e) => setVacuumIp(e.target.value)}
+                      placeholder="Yerel IP (ör. 192.168.1.136)"
+                    />
+                    <input
+                      type="password"
+                      className="set-vacuum-input"
+                      value={vacuumToken}
+                      onChange={(e) => setVacuumToken(e.target.value)}
+                      placeholder="32 karakterlik cihaz anahtarı"
+                    />
+                    <Button
+                      variant="primary"
+                      size="sm"
+                      disabled={vacuumBusy || !vacuumIp.trim() || !vacuumToken.trim()}
+                      onClick={() => void saveVacuumManual()}
+                    >
+                      Kaydet
+                    </Button>
+                  </div>
+                ) : null}
+              </div>
+            ) : null}
+
+            {vacuumConfig.configured ? (
+              <div className="set-vacuum-box">
+                <div className="set-vacuum-actions">
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    disabled={vacuumBusy}
+                    onClick={() => void runVacuumAction({ action: 'status' })}
+                  >
+                    Durum
+                  </Button>
+                  <Button
+                    variant="primary"
+                    size="sm"
+                    disabled={vacuumBusy}
+                    onClick={() => void runVacuumAction({ action: 'start' })}
+                  >
+                    Başlat
+                  </Button>
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    disabled={vacuumBusy}
+                    onClick={() => void runVacuumAction({ action: 'pause' })}
+                  >
+                    Duraklat
+                  </Button>
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    disabled={vacuumBusy}
+                    onClick={() => void runVacuumAction({ action: 'dock' })}
+                  >
+                    Şarja dön
+                  </Button>
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    disabled={vacuumBusy}
+                    onClick={() => void runVacuumAction({ action: 'locate' })}
+                  >
+                    Bul
+                  </Button>
+                </div>
+
+                {vacuumConfig.supportsFan !== false ? (
+                  <div className="set-vacuum-group">
+                    <span className="set-speaker-strictness-label">Emiş gücü</span>
+                    <div className="set-speaker-chips">
+                      {FAN_OPTIONS.map((opt) => (
+                        <Chip
+                          key={opt.id}
+                          disabled={vacuumBusy}
+                          onClick={() => void runVacuumAction({ action: 'set_fan', fanLevel: opt.id })}
+                        >
+                          {opt.label}
+                        </Chip>
+                      ))}
+                    </div>
+                  </div>
+                ) : null}
+
+                {vacuumConfig.supportsMop ? (
+                  <div className="set-vacuum-group">
+                    <span className="set-speaker-strictness-label">Temizlik modu</span>
+                    <div className="set-speaker-chips">
+                      {MOP_OPTIONS.map((opt) => (
+                        <Chip
+                          key={opt.id}
+                          disabled={vacuumBusy}
+                          onClick={() => void runVacuumAction({ action: 'set_mop', mopMode: opt.id })}
+                        >
+                          {opt.label}
+                        </Chip>
+                      ))}
+                    </div>
+                  </div>
+                ) : null}
+
+                {vacuumDevices.length > 1 ? (
+                  <div className="set-vacuum-group">
+                    <span className="set-speaker-strictness-label">Cihaz seç</span>
+                    <div className="set-speaker-chips">
+                      {vacuumDevices.map((dev) => (
+                        <Chip
+                          key={dev.did}
+                          selected={vacuumConfig.did === dev.did}
+                          disabled={vacuumBusy}
+                          onClick={() => void selectVacuumDevice(dev.did)}
+                        >
+                          {dev.name}
+                        </Chip>
+                      ))}
+                    </div>
+                  </div>
+                ) : null}
+
+                <div className="set-vacuum-actions">
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    disabled={vacuumBusy}
+                    onClick={() => void disconnectVacuum()}
+                  >
+                    Bağlantıyı kes
+                  </Button>
+                </div>
+              </div>
+            ) : null}
+          </div>
+          {vacuumNote ? (
+            vacuumNote.tone === 'error' ? (
+              <ErrorNote message={vacuumNote.text} />
+            ) : (
+              <p className="set-note">{vacuumNote.text}</p>
+            )
+          ) : null}
         </div>
       ) : null}
 

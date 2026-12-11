@@ -15,6 +15,11 @@ import type {
   HeySovraTranscribePartialInput,
   HeySovraTranscribePartialOutput,
   HeySovraTriggerWakeInput,
+  HeySovraVacuumActionInput,
+  HeySovraVacuumActionOutput,
+  HeySovraVacuumConfigSummary,
+  HeySovraVacuumQrPollOutput,
+  HeySovraVacuumQrStartOutput,
 } from './types';
 
 export const heySovraDomain = 'heySovra' as const;
@@ -124,6 +129,47 @@ export const heySovraUiContract = defineContract({
   readClipboardContext: procedure({
     input: z.undefined().optional(),
     output: z.custom<HeySovraContextCaptureOutput>(),
+  }),
+  vacuumGetConfig: procedure({
+    input: z.object({ scanLan: z.boolean().optional() }).optional(),
+    output: z.custom<HeySovraVacuumConfigSummary>(),
+  }),
+  vacuumStartQrPairing: procedure({
+    input: z.undefined().optional(),
+    output: z.custom<HeySovraVacuumQrStartOutput>(),
+  }),
+  vacuumPollQrPairing: procedure({
+    input: z.object({ sessionId: z.string() }),
+    output: z.custom<HeySovraVacuumQrPollOutput>(),
+  }),
+  vacuumSelectDevice: procedure({
+    input: z.object({ did: z.string() }),
+    output: z.object({
+      ok: z.boolean(),
+      error: z.string().optional(),
+      config: z.custom<HeySovraVacuumConfigSummary>().optional(),
+    }),
+  }),
+  vacuumSaveManualConfig: procedure({
+    input: z.object({
+      ip: z.string(),
+      token: z.string(),
+      name: z.string().optional(),
+      model: z.string().optional(),
+    }),
+    output: z.object({
+      ok: z.boolean(),
+      error: z.string().optional(),
+      config: z.custom<HeySovraVacuumConfigSummary>().optional(),
+    }),
+  }),
+  vacuumClearConfig: procedure({
+    input: z.undefined().optional(),
+    output: z.custom<HeySovraVacuumConfigSummary>(),
+  }),
+  vacuumAction: procedure({
+    input: z.custom<HeySovraVacuumActionInput>(),
+    output: z.custom<HeySovraVacuumActionOutput>(),
   }),
   events: eventStream({
     key: z.void(),

@@ -522,6 +522,101 @@ export const heySovraTranscribePartialOutputSchema = z.object({
 });
 export type HeySovraTranscribePartialOutput = z.infer<typeof heySovraTranscribePartialOutputSchema>;
 
+export const heySovraVacuumLanCandidateSchema = z.object({
+  ip: z.string(),
+  did: z.string(),
+  hostname: z.string().optional(),
+  mac: z.string().optional(),
+});
+
+export const heySovraVacuumConfigSummarySchema = z.object({
+  configured: z.boolean(),
+  name: z.string().optional(),
+  model: z.string().optional(),
+  did: z.string().optional(),
+  localIp: z.string().optional(),
+  mac: z.string().optional(),
+  hostname: z.string().optional(),
+  protocol: z.enum(['miot', 'miio-legacy']).optional(),
+  tokenPreview: z.string().optional(),
+  supportsMop: z.boolean().optional(),
+  supportsFan: z.boolean().optional(),
+  lanCandidate: heySovraVacuumLanCandidateSchema.nullable().optional(),
+});
+export type HeySovraVacuumConfigSummary = z.infer<typeof heySovraVacuumConfigSummarySchema>;
+
+export const heySovraVacuumDeviceSummarySchema = z.object({
+  did: z.string(),
+  name: z.string(),
+  model: z.string(),
+  localIp: z.string(),
+  mac: z.string().optional(),
+  server: z.string().optional(),
+  isVacuum: z.boolean(),
+});
+export type HeySovraVacuumDeviceSummary = z.infer<typeof heySovraVacuumDeviceSummarySchema>;
+
+export const heySovraVacuumQrStartOutputSchema = z.union([
+  z.object({
+    ok: z.literal(true),
+    sessionId: z.string(),
+    qrDataUrl: z.string(),
+    loginUrl: z.string(),
+    expiresAt: z.number(),
+  }),
+  z.object({
+    ok: z.literal(false),
+    error: z.string(),
+  }),
+]);
+export type HeySovraVacuumQrStartOutput = z.infer<typeof heySovraVacuumQrStartOutputSchema>;
+
+export const heySovraVacuumQrPollInputSchema = z.object({
+  sessionId: z.string().min(1).max(128),
+});
+export type HeySovraVacuumQrPollInput = z.infer<typeof heySovraVacuumQrPollInputSchema>;
+
+export const heySovraVacuumQrPollOutputSchema = z.object({
+  status: z.enum(['waiting', 'fetching_devices', 'completed', 'expired', 'error']),
+  error: z.string().optional(),
+  devices: z.array(heySovraVacuumDeviceSummarySchema).optional(),
+  selected: heySovraVacuumConfigSummarySchema.optional(),
+});
+export type HeySovraVacuumQrPollOutput = z.infer<typeof heySovraVacuumQrPollOutputSchema>;
+
+export const heySovraVacuumSaveManualInputSchema = z.object({
+  ip: z.string().min(7).max(64),
+  token: z.string().min(32).max(64),
+  name: z.string().max(120).optional(),
+  model: z.string().max(120).optional(),
+});
+export type HeySovraVacuumSaveManualInput = z.infer<typeof heySovraVacuumSaveManualInputSchema>;
+
+export const heySovraVacuumActionInputSchema = z.object({
+  action: z.enum([
+    'start',
+    'pause',
+    'stop',
+    'dock',
+    'status',
+    'battery',
+    'set_fan',
+    'set_mop',
+    'locate',
+  ]),
+  fanLevel: z.enum(['quiet', 'standard', 'strong', 'turbo']).optional(),
+  mopMode: z.enum(['sweep', 'mop', 'sweep_and_mop']).optional(),
+  waterLevel: z.enum(['low', 'medium', 'high']).optional(),
+});
+export type HeySovraVacuumActionInput = z.infer<typeof heySovraVacuumActionInputSchema>;
+
+export const heySovraVacuumActionOutputSchema = z.object({
+  ok: z.boolean(),
+  summary: z.string(),
+  data: z.record(z.string(), z.unknown()).optional(),
+});
+export type HeySovraVacuumActionOutput = z.infer<typeof heySovraVacuumActionOutputSchema>;
+
 export const heySovraContract = defineContract({
   getState: procedure({
     input: heySovraChannelInputSchema,
@@ -610,6 +705,42 @@ export const heySovraContract = defineContract({
   readClipboardContext: procedure({
     input: z.undefined().optional(),
     output: heySovraContextCaptureOutputSchema,
+  }),
+  vacuumGetConfig: procedure({
+    input: z.object({ scanLan: z.boolean().optional() }).optional(),
+    output: heySovraVacuumConfigSummarySchema,
+  }),
+  vacuumStartQrPairing: procedure({
+    input: z.undefined().optional(),
+    output: heySovraVacuumQrStartOutputSchema,
+  }),
+  vacuumPollQrPairing: procedure({
+    input: heySovraVacuumQrPollInputSchema,
+    output: heySovraVacuumQrPollOutputSchema,
+  }),
+  vacuumSelectDevice: procedure({
+    input: z.object({ did: z.string().min(1).max(64) }),
+    output: z.object({
+      ok: z.boolean(),
+      error: z.string().optional(),
+      config: heySovraVacuumConfigSummarySchema.optional(),
+    }),
+  }),
+  vacuumSaveManualConfig: procedure({
+    input: heySovraVacuumSaveManualInputSchema,
+    output: z.object({
+      ok: z.boolean(),
+      error: z.string().optional(),
+      config: heySovraVacuumConfigSummarySchema.optional(),
+    }),
+  }),
+  vacuumClearConfig: procedure({
+    input: z.undefined().optional(),
+    output: heySovraVacuumConfigSummarySchema,
+  }),
+  vacuumAction: procedure({
+    input: heySovraVacuumActionInputSchema,
+    output: heySovraVacuumActionOutputSchema,
   }),
   events: eventStream({
     key: z.void(),

@@ -1135,6 +1135,76 @@
   background: var(--sv-line);
 }
 
+.set-vacuum-box {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 16px 14px;
+}
+
+.set-vacuum-box::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: 16px;
+  right: 0;
+  height: 1px;
+  background: var(--sv-line);
+}
+
+.set-vacuum-title {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--sv-fg);
+}
+
+.set-vacuum-sub {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--sv-fg-muted);
+}
+
+.set-vacuum-qr {
+  width: 176px;
+  height: 176px;
+  align-self: center;
+  border-radius: 12px;
+  background: #ffffff;
+  padding: 8px;
+}
+
+.set-vacuum-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.set-vacuum-group {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.set-vacuum-manual {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.set-vacuum-input {
+  width: 100%;
+  box-sizing: border-box;
+  border-radius: 10px;
+  border: 1px solid var(--sv-line);
+  background: var(--sv-bg);
+  color: var(--sv-fg);
+  padding: 10px 12px;
+  font-size: 14px;
+}
+
 .set-speaker-strictness-label {
   font-size: 13px;
   font-weight: 650;

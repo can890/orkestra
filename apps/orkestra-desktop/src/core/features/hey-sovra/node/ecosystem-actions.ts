@@ -7,6 +7,10 @@ import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import type { Logger } from '@orkestra/shared/logger';
 import type { HeySovraAtlasPort } from './hey-sovra-atlas';
+import {
+  HeySovraVacuumController,
+  type VacuumControlRequest,
+} from './vacuum-control';
 
 export type EcosystemExecResult = {
   readonly ok: boolean;
@@ -190,6 +194,7 @@ export type EcosystemActionsDeps = {
   readonly ensureDir?: (dir: string) => Promise<void>;
   readonly now?: () => number;
   readonly logger?: Pick<Logger, 'info' | 'warn' | 'debug'>;
+  readonly vacuumController?: HeySovraVacuumController;
 };
 
 export const DEFAULT_TV_KOPRU_URL = 'http://127.0.0.1:18765';
@@ -1017,6 +1022,7 @@ export class HeySovraEcosystemActions {
   private readonly hermesForwardUrl: string | null;
   private readonly huaweiSshHost: string;
   private readonly mediaOutputDir: string;
+  readonly vacuum: HeySovraVacuumController;
 
   constructor(private readonly deps: EcosystemActionsDeps = {}) {
     this.platform = deps.platform ?? process.platform;
@@ -1058,6 +1064,13 @@ export class HeySovraEcosystemActions {
     this.huaweiSshHost =
       sanitizeSingleLine(deps.huaweiSshHost ?? DEFAULT_HUAWEI_SSH_HOST, 64) ||
       DEFAULT_HUAWEI_SSH_HOST;
+    this.vacuum =
+      deps.vacuumController ??
+      new HeySovraVacuumController({
+        fetchFn: this.fetchFn,
+        now: this.now,
+        ...(deps.logger ? { logger: deps.logger } : {}),
+      });
     this.mediaOutputDir = deps.mediaOutputDir ?? join(homedir(), 'Downloads', 'HeySovraMedia');
   }
 
@@ -2809,6 +2822,11 @@ export class HeySovraEcosystemActions {
         ...(recentNotes.length > 0 ? { lastNobetciLine: recentNotes[recentNotes.length - 1] } : {}),
       },
     };
+  }
+
+  /** Evdeki akıllı robot süpürgeyi (Xiaomi / Mi Home) yerel ağ üzerinden kontrol eder. */
+  async vacuumControl(request: VacuumControlRequest): Promise<EcosystemActionResult> {
+    return this.vacuum.execute(request);
   }
 }
 

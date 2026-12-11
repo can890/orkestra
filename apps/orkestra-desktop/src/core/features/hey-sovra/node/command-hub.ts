@@ -35,6 +35,13 @@ import {
   type TvControlAction,
 } from './ecosystem-actions';
 import {
+  VACUUM_CONTROL_ACTIONS,
+  type VacuumControlAction,
+  type VacuumFanLevel,
+  type VacuumMopMode,
+  type VacuumWaterLevel,
+} from './vacuum-control';
+import {
   buildConfirmationQuestion,
   requiresSafetyConfirmation,
   type PendingConfirmationRecord,
@@ -81,6 +88,7 @@ export type CommandHubActionName =
   | 'atlas_handoff_status'
   | 'atlas_ruya_search'
   | 'tv_control'
+  | 'vacuum_control'
   | 'system_cockpit'
   | 'gmail_triage'
   | 'calendar_today'
@@ -117,6 +125,7 @@ export const COMMAND_HUB_ACTION_NAMES: ReadonlySet<CommandHubActionName> = new S
   'atlas_handoff_status',
   'atlas_ruya_search',
   'tv_control',
+  'vacuum_control',
   'system_cockpit',
   'gmail_triage',
   'calendar_today',
@@ -992,6 +1001,111 @@ export class HeySovraCommandHub {
           summary: res.summary,
           ...(res.data ? { data: res.data } : {}),
           ...(isForward ? { stopLoop: true } : {}),
+        };
+      }
+      case 'vacuum_control': {
+        const rawAction = readStringArg(call.args, 'action', 'command', 'subAction', 'operation')
+          .toLowerCase()
+          .replace(/[\s-]+/g, '_');
+        const actionAliases: Readonly<Record<string, VacuumControlAction>> = {
+          start: 'start',
+          sweep: 'start',
+          clean: 'start',
+          resume: 'start',
+          baslat: 'start',
+          calistir: 'start',
+          supur: 'start',
+          pause: 'pause',
+          duraklat: 'pause',
+          stop: 'stop',
+          durdur: 'stop',
+          kapat: 'stop',
+          dock: 'dock',
+          charge: 'dock',
+          return: 'dock',
+          home: 'dock',
+          sarj: 'dock',
+          sarja_don: 'dock',
+          status: 'status',
+          durum: 'status',
+          battery: 'battery',
+          pil: 'battery',
+          set_fan: 'set_fan',
+          fan: 'set_fan',
+          suction: 'set_fan',
+          power: 'set_fan',
+          set_mop: 'set_mop',
+          mop: 'set_mop',
+          water: 'set_mop',
+          paspas: 'set_mop',
+          locate: 'locate',
+          find: 'locate',
+          bul: 'locate',
+        };
+        const resolvedAction: VacuumControlAction = VACUUM_CONTROL_ACTIONS.has(
+          rawAction as VacuumControlAction
+        )
+          ? (rawAction as VacuumControlAction)
+          : (actionAliases[rawAction] ?? 'status');
+
+        const rawFan = readStringArg(call.args, 'fanLevel', 'fan', 'power', 'mode', 'level').toLowerCase();
+        const fanAliases: Readonly<Record<string, VacuumFanLevel>> = {
+          quiet: 'quiet',
+          silent: 'quiet',
+          sessiz: 'quiet',
+          eco: 'quiet',
+          low: 'quiet',
+          standard: 'standard',
+          normal: 'standard',
+          standart: 'standard',
+          medium: 'standard',
+          strong: 'strong',
+          guclu: 'strong',
+          high: 'strong',
+          turbo: 'turbo',
+          max: 'turbo',
+          maksimum: 'turbo',
+        };
+        const fanLevel = fanAliases[rawFan];
+
+        const rawMop = readStringArg(call.args, 'mopMode', 'mop', 'sweepMode', 'mode').toLowerCase();
+        const mopAliases: Readonly<Record<string, VacuumMopMode>> = {
+          sweep: 'sweep',
+          vacuum: 'sweep',
+          supur: 'sweep',
+          mop: 'mop',
+          paspas: 'mop',
+          sweep_and_mop: 'sweep_and_mop',
+          both: 'sweep_and_mop',
+          karma: 'sweep_and_mop',
+        };
+        const mopMode = mopAliases[rawMop];
+
+        const rawWater = readStringArg(call.args, 'waterLevel', 'water', 'su').toLowerCase();
+        const waterAliases: Readonly<Record<string, VacuumWaterLevel>> = {
+          low: 'low',
+          dusuk: 'low',
+          az: 'low',
+          medium: 'medium',
+          orta: 'medium',
+          normal: 'medium',
+          high: 'high',
+          yuksek: 'high',
+          cok: 'high',
+        };
+        const waterLevel = waterAliases[rawWater];
+
+        const res = await this.ecosystem.vacuumControl({
+          action: resolvedAction,
+          ...(fanLevel ? { fanLevel } : {}),
+          ...(mopMode ? { mopMode } : {}),
+          ...(waterLevel ? { waterLevel } : {}),
+        });
+        return {
+          ok: res.ok,
+          summary: res.summary,
+          ...(res.data ? { data: res.data } : {}),
+          stopLoop: true,
         };
       }
     }

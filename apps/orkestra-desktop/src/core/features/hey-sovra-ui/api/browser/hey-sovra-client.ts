@@ -20,4 +20,10 @@ export {
   type HeySovraTaskAnnouncementScope,
   type HeySovraTranscribePartialInput,
   type HeySovraTranscribePartialOutput,
+  type HeySovraVacuumActionInput,
+  type HeySovraVacuumActionOutput,
+  type HeySovraVacuumConfigSummary,
+  type HeySovraVacuumDeviceSummary,
+  type HeySovraVacuumQrPollOutput,
+  type HeySovraVacuumQrStartOutput,
 } from '../../browser/types';
