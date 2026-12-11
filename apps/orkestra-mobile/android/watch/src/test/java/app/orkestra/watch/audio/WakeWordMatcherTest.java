@@ -73,10 +73,14 @@ public class WakeWordMatcherTest {
 
     @Test
     public void matchStreamingRejectsAmbiguousMidSentencePhrases() {
-        // Saat eşleştiricisi "hey/ey/he + sonra" ifadesini bilerek esnek kabul eder (mevcut tasarım).
+        // Saat eşleştiricisi "hey/ey/he + sonra" ifadesini bilerek esnek kabul eder (mevcut tasarım),
+        // ancak günlük TV sözcüklerini ("sonradan", "sofrada", "sofradan") reddeder.
         String[] negatives = {
             "yemekten sonra sofraya otururuz",
-            "bugün hava çok güzel"
+            "bugün hava çok güzel",
+            "hey sonradan fark ettim",
+            "ey sofrada ekmek var mı",
+            "hey sofradan kalktık"
         };
         for (String sample : negatives) {
             assertFalse("Expected NO streaming wake for: " + sample,
@@ -86,11 +90,15 @@ public class WakeWordMatcherTest {
 
     @Test
     public void isolatedNearMissAcceptsHalfHeardWakeOnlyWhenShort() {
-        String[] positives = {"Ey son", "En son", "Sonra", "Hey son", "e sonra", "Sovra", "Ey sonra."};
+        String[] positives = {"Ey son", "Hey son", "Sovra", "HeySovra", "Ey sonra.", "Hey Sovra", "Ey Sovra"};
         for (String sample : positives) {
             assertTrue("Expected near-miss wake for: " + sample, WakeWordMatcher.isIsolatedNearMissWake(sample));
         }
-        String[] negatives = {"", "E", "Evet", "sonra gel", "en son ne oldu", "Bugün markete gittim", "Ne oldu"};
+        String[] negatives = {
+            "", "E", "Evet", "Sonra", "Sofra", "En son", "e sonra", "a son", "a sofra",
+            "Sonradan", "Sofrada", "Sofradan", "Hey soğuk",
+            "sonra gel", "en son ne oldu", "Bugün markete gittim", "Ne oldu"
+        };
         for (String sample : negatives) {
             assertFalse("Expected NO near-miss wake for: " + sample, WakeWordMatcher.isIsolatedNearMissWake(sample));
         }

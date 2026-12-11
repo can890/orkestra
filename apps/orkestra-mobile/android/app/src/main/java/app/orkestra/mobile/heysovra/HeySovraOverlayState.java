@@ -325,4 +325,32 @@ public final class HeySovraOverlayState {
     public static boolean shouldBeFocusable(boolean userComposing) {
         return userComposing;
     }
+
+    /**
+     * Henüz mesaj, canlı yanıt akışı, ek veya bekleyen onay yoksa ve kullanıcı yazma/genişletme
+     * moduna geçmediyse pencere ince kompakt Siri cam kapsülü olarak gösterilir.
+     */
+    public static boolean shouldUseCompactCapsule(
+            int messageCount,
+            boolean hasStreamingReply,
+            boolean hasAttachments,
+            boolean hasPendingApprovals,
+            boolean expandedByUser,
+            Phase phase) {
+        if (expandedByUser) return false;
+        if (messageCount > 0 || hasStreamingReply || hasAttachments || hasPendingApprovals) {
+            return false;
+        }
+        return phase != Phase.ERROR;
+    }
+
+    public synchronized boolean isCompactCapsulePreferred(boolean expandedByUser) {
+        return shouldUseCompactCapsule(
+                messages.size(),
+                hasStreamingReply(),
+                hasAttachments(),
+                hasPendingApprovals(),
+                expandedByUser,
+                phase);
+    }
 }

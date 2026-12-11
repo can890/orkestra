@@ -20,6 +20,8 @@ public final class HeySovraAudioUtils {
 
     static final double MIN_NOISE_FLOOR = 12.0;
     static final double MAX_NOISE_FLOOR = 320.0;
+    /** Sürekli TV/ortam sesi için geçici taban üst sınırı (hold sırasında). */
+    static final double MAX_AMBIENT_FLOOR = 1_800.0;
     static final int NORMALIZE_MIN_PEAK = 160;
     static final int NORMALIZE_MAX_PEAK = 6_500;
     static final double NORMALIZE_TARGET_PEAK = 14_000.0;
@@ -64,6 +66,15 @@ public final class HeySovraAudioUtils {
 
     public static double updateNoiseFloor(double currentFloor, double rms) {
         return Math.min(MAX_NOISE_FLOOR, Math.max(MIN_NOISE_FLOOR, currentFloor * 0.94 + rms * 0.06));
+    }
+
+    /**
+     * Yerel uyanma modeli 8 sn boyunca "Hey Sovra" duymadan sürekli ses işlediyse (TV/müzik),
+     * tabanı ortam ortalama RMS'ine nazikçe uyarlar ki KWS aralıksız yanlış uyanma üretmesin.
+     */
+    public static double absorbContinuousAmbient(double currentFloor, double meanRms) {
+        double blended = currentFloor * 0.30 + meanRms * 0.70;
+        return Math.min(MAX_AMBIENT_FLOOR, Math.max(currentFloor, Math.max(MIN_NOISE_FLOOR, blended)));
     }
 
     /**

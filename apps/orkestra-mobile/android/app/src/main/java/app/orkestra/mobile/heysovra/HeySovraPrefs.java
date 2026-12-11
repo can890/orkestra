@@ -40,6 +40,7 @@ public final class HeySovraPrefs {
     private static final String KEY_SPEAK_WHEN_LOCKED = "speak_when_locked";
     private static final String KEY_HEADSET_TRIGGER_ENABLED = "headset_trigger_enabled";
     private static final String KEY_LOCAL_WAKE_ONLY_ENABLED = "local_wake_only_enabled";
+    private static final String KEY_SPEAKER_LOCK_ENABLED = "speaker_lock_enabled";
     private static final String KEY_PENDING_ATLAS_NOTES = "pending_offline_atlas_notes";
     public static final int MAX_PENDING_ATLAS_NOTES = 20;
     private static final String KEY_LAST_STATUS = "last_status";
@@ -107,6 +108,15 @@ public final class HeySovraPrefs {
 
     public void setLocalWakeOnlyEnabled(boolean enabled) {
         prefs.edit().putBoolean(KEY_LOCAL_WAKE_ONLY_ENABLED, enabled).apply();
+    }
+
+    /** Masaüstünden öğrenilen son sahip-ses kilidi durumunu kalıcı olarak okur. */
+    public boolean isSpeakerLockEnabled() {
+        return prefs.getBoolean(KEY_SPEAKER_LOCK_ENABLED, false);
+    }
+
+    public void setSpeakerLockEnabled(boolean enabled) {
+        prefs.edit().putBoolean(KEY_SPEAKER_LOCK_ENABLED, enabled).apply();
     }
 
     public List<OfflineAtlasNote> loadPendingOfflineAtlasNotes() {
