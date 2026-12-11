@@ -4,6 +4,12 @@ import { describe, expect, it, vi, beforeEach } from 'vitest';
 import {
   buildColabToolboxCommand,
   COLAB_TOOLBOX_DIR,
+  COLAB_TOOLBOX_ENV_FILE,
+  COLAB_TOOLBOX_ENV_SCRIPT,
+  COLAB_TOOLBOX_EXTRA_PACKS,
+  COLAB_TOOLBOX_EXTRAS_SCRIPT,
+  COLAB_TOOLBOX_EXTRAS_VERSION,
+  COLAB_TOOLBOX_HELPER_SCRIPT,
   COLAB_TOOLBOX_SCRIPT,
   COLAB_TOOLBOX_VERSION,
   ensureColabToolbox,
@@ -28,6 +34,61 @@ describe('Colab toolbox', () => {
     expect(COLAB_TOOLBOX_SCRIPT).toContain('case "${1:-}" in');
     const check = spawnSync('bash', ['-n'], { input: COLAB_TOOLBOX_SCRIPT });
     expect(check.status, check.stderr.toString()).toBe(0);
+  });
+
+  it('installs the extra packs in the background without holding the connection', () => {
+    // Temel kurulum ek paket betiğini, ortam dosyasını ve bekleme komutunu yazar.
+    expect(COLAB_TOOLBOX_SCRIPT).toContain(`cat > "$DIR/env.sh" <<'SOVRA_ENV_EOF'`);
+    expect(COLAB_TOOLBOX_SCRIPT).toContain(`cat > "$DIR/extras.sh.tmp" <<'SOVRA_EXTRAS_EOF'`);
+    expect(COLAB_TOOLBOX_SCRIPT).toContain(`cat > /usr/local/bin/sovra-hazir <<'SOVRA_HELPER_EOF'`);
+    // "&" yalnız yönlendirilmiş komutta: aksi hâlde bağlantı ek paketler bitene dek açık kalır.
+    expect(COLAB_TOOLBOX_SCRIPT).toContain(
+      `[ -f "$DIR/extras.sh" ] || return 0; setsid nohup bash "$DIR/extras.sh" >>"$DIR/extras.log" 2>&1 </dev/null & }`
+    );
+    expect(COLAB_TOOLBOX_SCRIPT).not.toMatch(/\] && setsid nohup/);
+    // Zaten kurulu makinede de ek paketler (gerekirse) yeniden başlatılır.
+    expect(COLAB_TOOLBOX_SCRIPT).toContain('[ -f "$DONE" ] && { start_extras; exit 0; }');
+  });
+
+  it('ships valid extras, helper and environment scripts covering every pack', () => {
+    for (const script of [COLAB_TOOLBOX_EXTRAS_SCRIPT, COLAB_TOOLBOX_HELPER_SCRIPT]) {
+      const check = spawnSync('bash', ['-n'], { input: script });
+      expect(check.status, check.stderr.toString()).toBe(0);
+    }
+    for (const pack of COLAB_TOOLBOX_EXTRA_PACKS) {
+      expect(COLAB_TOOLBOX_EXTRAS_SCRIPT).toContain(`pack_${pack}() {`);
+      expect(COLAB_TOOLBOX_HELPER_SCRIPT).toContain(pack);
+    }
+    // Arka planda aynı anda tek çalışma; paket başına ayrı kilit ve işaret.
+    expect(COLAB_TOOLBOX_EXTRAS_SCRIPT).toContain('flock -n 8 || exit 0');
+    expect(COLAB_TOOLBOX_EXTRAS_SCRIPT).toContain(`ek-$name.v$V.done`);
+    expect(COLAB_TOOLBOX_EXTRAS_SCRIPT).toContain(`V=${COLAB_TOOLBOX_EXTRAS_VERSION}`);
+    // Android'de beta/canary/ext paketleri seçilmez.
+    expect(COLAB_TOOLBOX_EXTRAS_SCRIPT).toContain(
+      `grep -E '^platforms;android-[0-9]+(\\.[0-9]+)?$'`
+    );
+    expect(COLAB_TOOLBOX_ENV_SCRIPT).toContain('export ANDROID_HOME=/opt/android-sdk');
+    expect(COLAB_TOOLBOX_ENV_SCRIPT).toContain('/opt/flutter/bin');
+    expect(COLAB_TOOLBOX_ENV_FILE).toBe(`${COLAB_TOOLBOX_DIR}/env.sh`);
+  });
+
+  it('selects only stable Android platform and build-tools packages', () => {
+    const list = [
+      'platforms;android-37.1',
+      'platforms;android-37.2',
+      'platforms;android-37.2-ext25',
+      'platforms;android-38.0-beta1',
+      'platforms;android-CANARY',
+      'build-tools;37.0.0',
+      'build-tools;38.0.0-rc1',
+    ].join('\n');
+    const pick = (pattern: string) =>
+      spawnSync('bash', ['-c', `grep -E '${pattern}' | sort -uV | tail -1`], {
+        input: list,
+        encoding: 'utf8',
+      }).stdout.trim();
+    expect(pick('^platforms;android-[0-9]+(\\.[0-9]+)?$')).toBe('platforms;android-37.2');
+    expect(pick('^build-tools;[0-9]+\\.[0-9]+\\.[0-9]+$')).toBe('build-tools;37.0.0');
   });
 
   it('writes the script atomically before running it', () => {

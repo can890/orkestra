@@ -31,6 +31,10 @@ import {
   type RemoteComputeActivity,
 } from './ssh';
 import { findColabJobRecord, recordColabJob } from './job-registry';
+import { COLAB_TOOLBOX_ENV_FILE } from './toolbox';
+
+/** Araç kutusunun kurduğu dillerin ve Android araçlarının yollarını komuta tanıtır. */
+const TOOLBOX_ENV_SOURCE = `[ -f ${COLAB_TOOLBOX_ENV_FILE} ] && . ${COLAB_TOOLBOX_ENV_FILE}`;
 import { resolveColabComputeTarget } from './work-slot';
 
 export {
@@ -245,6 +249,7 @@ cleanup() {
   date +%s > ${COLAB_COMPUTE_DIR}/last_activity
 }
 trap cleanup EXIT
+${TOOLBOX_ENV_SOURCE}
 ${envExports}
 cd ${shellQuote(cwd)}
 ${payload}
@@ -307,6 +312,7 @@ export async function startColabJob(options: ColabJobStartOptions): Promise<Cola
 set +e
 mkdir -p ${COLAB_COMPUTE_JOBS_DIR}
 date +%s > ${COLAB_COMPUTE_DIR}/last_activity
+${TOOLBOX_ENV_SOURCE}
 ${envExports}
 cd ${shellQuote(cwd)}
 ${payload}
