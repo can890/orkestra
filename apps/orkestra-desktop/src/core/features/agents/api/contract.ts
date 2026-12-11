@@ -125,6 +125,7 @@ export const colabWorkSlotSchema = z.object({
   guardActive: z.boolean(),
   startedAt: z.number().nullable(),
   startBalance: z.number().nullable(),
+  autoScaled: z.boolean().optional(),
   updatedAt: z.number(),
 });
 export type ColabWorkSlotDto = z.infer<typeof colabWorkSlotSchema>;
@@ -165,6 +166,7 @@ export const colabQwenStatusSchema = z.object({
   updatedAt: z.number(),
   aiStatus: colabAiStatusSchema,
   autoOffloadEnabled: z.boolean(),
+  autoScaleEnabled: z.boolean().optional(),
   computeIdleTimeoutMinutes: z.number(),
   aiIdleTimeoutMinutes: z.number(),
   lastComputeActivityAt: z.number().nullable(),
@@ -452,6 +454,7 @@ export const agentsContract = defineContract({
   colabComputeConfig: procedure({
     input: z.object({
       autoOffloadEnabled: z.boolean().optional(),
+      autoScaleEnabled: z.boolean().optional(),
       computeIdleTimeoutMinutes: z.number().int().min(5).max(720).optional(),
       aiIdleTimeoutMinutes: z.number().int().min(5).max(720).optional(),
     }),

@@ -3,6 +3,10 @@ import { createHash, randomBytes } from 'node:crypto';
 import { existsSync, lstatSync, statSync } from 'node:fs';
 import { basename, isAbsolute, join, normalize, posix, resolve, sep } from 'node:path';
 import {
+  bootstrapBurstProjectDepsIfNeeded,
+  resolveAutoScaledColabTarget,
+} from './autoscaler';
+import {
   downloadFromColab,
   execOnColab,
   startColabJob,
@@ -635,11 +639,26 @@ export async function runProjectOnColab(
   options: ColabProjectRunOptions
 ): Promise<ColabProjectRunResult> {
   const downloads = (options.download ?? []).map(normalizeProjectRelativePath);
+  const routed = resolveAutoScaledColabTarget({
+    explicitSession: options.session,
+    command: options.command,
+  });
+  const effectiveSession = options.session ?? routed.session;
   const sync = await syncProjectToColab({
     localDir: options.localDir,
-    ...(options.session ? { session: options.session } : {}),
+    ...(effectiveSession ? { session: effectiveSession } : {}),
     ...(options.host ? { host: options.host } : {}),
   });
+
+  if (routed.autoScaledSlot) {
+    const target = resolveColabComputeTarget(effectiveSession);
+    await bootstrapBurstProjectDepsIfNeeded({
+      session: target.session,
+      remoteDir: sync.remoteDir,
+      command: options.command,
+      colabBin: target.colabBin,
+    });
+  }
 
   if (options.background) {
     const job = await startColabJob({
@@ -648,7 +667,7 @@ export async function runProjectOnColab(
       localDir: sync.localDir,
       ...(options.env ? { env: options.env } : {}),
       ...(options.label ? { label: options.label } : {}),
-      ...(options.session ? { session: options.session } : {}),
+      ...(effectiveSession ? { session: effectiveSession } : {}),
     });
     return { sync, job };
   }
@@ -658,7 +677,7 @@ export async function runProjectOnColab(
     cwd: sync.remoteDir,
     ...(options.env ? { env: options.env } : {}),
     ...(options.timeoutSec !== undefined ? { timeoutSec: options.timeoutSec } : {}),
-    ...(options.session ? { session: options.session } : {}),
+    ...(effectiveSession ? { session: effectiveSession } : {}),
   });
 
   if (downloads.length === 0) return { sync, result };
@@ -668,7 +687,7 @@ export async function runProjectOnColab(
         if (options.host) {
           const res = await downloadProjectPathToHost(
             options.host,
-            options.session,
+            effectiveSession,
             sync.remoteDir,
             sync.localDir,
             rel
@@ -678,7 +697,7 @@ export async function runProjectOnColab(
         const res = await downloadFromColab({
           remotePath: `${sync.remoteDir}/${rel}`,
           localPath: join(sync.localDir, rel),
-          ...(options.session ? { session: options.session } : {}),
+          ...(effectiveSession ? { session: effectiveSession } : {}),
         });
         return { path: rel, ...res, ok: res.ok };
       } catch (error) {

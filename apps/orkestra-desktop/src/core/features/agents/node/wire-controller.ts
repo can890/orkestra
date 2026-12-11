@@ -13,8 +13,10 @@ import {
   listColabWorkspaceJobs,
   setDefaultColabWorkSlot,
   setMainSharedAsWork,
+  ensureColabAutoScaleReaperRunning,
   ensureColabQwenReady,
   getColabQwenStatus,
+  reapIdleColabAutoScaledSlots,
   refreshColabMainHardware,
   refreshColabQwenStatus,
   getColabWorkSlotStatus,
@@ -192,6 +194,7 @@ export function createAgentsWireController(options: CreateAgentsWireControllerOp
           refreshColabWorkSlots().catch(() => null),
           refreshColabMainHardware().catch(() => null),
           refreshColabWorkSlotsHardware().catch(() => null),
+          reapIdleColabAutoScaledSlots().catch(() => null),
         ]);
         return withWorkSlot(getColabQwenStatus());
       }
@@ -435,10 +438,14 @@ type ColabStatusWithWork = ColabQwenStatus & {
 };
 
 function withWorkSlot(status: ColabQwenStatus): ColabStatusWithWork {
+  const workSlots = listColabWorkSlots();
+  if (workSlots.some((slot) => slot.autoScaled === true && slot.active)) {
+    ensureColabAutoScaleReaperRunning();
+  }
   return {
     ...status,
     workSlot: getColabWorkSlotStatus(),
-    workSlots: listColabWorkSlots(),
+    workSlots,
     defaultWorkSlotId: getPrimaryColabWorkspaceId(),
     mainSharedAsWork: isMainSharedAsWork(),
   };

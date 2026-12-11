@@ -1,0 +1,445 @@
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { ColabAccountInfo } from './accounts';
+import {
+  AUTO_SCALE_IDLE_GRACE_MS,
+  AUTO_SCALE_MACHINE_CANDIDATES,
+  AUTO_SCALE_VM_GUARD_IDLE_MINUTES,
+  bootstrapBurstProjectDepsIfNeeded,
+  detectColabBottleneck,
+  isHeavyColabCommand,
+  needsNodeProjectDeps,
+  pickAutoScaleAccount,
+  reapIdleColabAutoScaledSlots,
+  resetColabAutoScalerForTests,
+  resolveAutoScaledColabTarget,
+  trackColabSessionOpEnd,
+  trackColabSessionOpStart,
+  triggerColabAutoScaleBurst,
+} from './autoscaler';
+import { deriveMeasuredMachineRates } from './runtime';
+import type { ColabHardwareInfo } from './ssh';
+import {
+  defaultColabWorkSlotStatus,
+  writeColabWorkSlotStatus,
+  writeColabWorkSlots,
+  type ColabWorkSlotStatus,
+} from './work-slot-state';
+
+const hw = (over: Partial<ColabHardwareInfo> = {}): ColabHardwareInfo => ({
+  gpuName: 'Tesla T4',
+  gpuShort: 'T4',
+  vramTotalMb: 15360,
+  vramUsedMb: 500,
+  gpuUtilPct: 10,
+  cpuCores: 8,
+  ramGb: 51,
+  ramUsedGb: 6,
+  ramFreeGb: 45,
+  diskTotalGb: 235,
+  diskUsedGb: 30,
+  diskFreeGb: 205,
+  ...over,
+});
+
+const slot = (over: Partial<ColabWorkSlotStatus> = {}): ColabWorkSlotStatus => ({
+  ...defaultColabWorkSlotStatus(over.id ?? 'sovra-is'),
+  active: true,
+  phase: 'running',
+  machine: 'T4_HM',
+  hardware: hw(),
+  startedAt: 1_700_000_000_000,
+  ...over,
+});
+
+describe('deriveMeasuredMachineRates', () => {
+  it('learns real Google hourly rate for a standalone work slot (e.g. T4_HM = 2.17)', () => {
+    const next = deriveMeasuredMachineRates(
+      { G4: 12.35, L4: 2.73 },
+      [{ activeAssignments: 1, usageRatePerHour: 2.17, machines: ['T4_HM'] }]
+    );
+    expect(next).toEqual({ G4: 12.35, L4: 2.73, T4_HM: 2.17 });
+  });
+
+  it('updates an existing rate when Google changes live rate for a single machine', () => {
+    const next = deriveMeasuredMachineRates(
+      { T4_HM: 1.3 },
+      [{ activeAssignments: 1, usageRatePerHour: 2.174, machines: ['T4_HM'] }]
+    );
+    expect(next).toEqual({ T4_HM: 2.17 });
+  });
+
+  it('derives per-machine rate when multiple identical machines run on one account', () => {
+    const next = deriveMeasuredMachineRates({}, [
+      { activeAssignments: 2, usageRatePerHour: 5.46, machines: ['L4', 'L4'] },
+    ]);
+    expect(next).toEqual({ L4: 2.73 });
+  });
+
+  it('deduces one unknown machine rate on a mixed account without overwriting known rates', () => {
+    const next = deriveMeasuredMachineRates({ T4_HM: 2.17 }, [
+      { activeAssignments: 2, usageRatePerHour: 4.9, machines: ['T4_HM', 'L4'] },
+    ]);
+    expect(next).toEqual({ T4_HM: 2.17, L4: 2.73 });
+
+    // İkisi de zaten biliniyorsa karma toplamdan mevcut değeri bozmaz.
+    const unchanged = deriveMeasuredMachineRates({ T4_HM: 2.17, L4: 2.73 }, [
+      { activeAssignments: 2, usageRatePerHour: 5.1, machines: ['T4_HM', 'L4'] },
+    ]);
+    expect(unchanged).toBeNull();
+  });
+});
+
+describe('Colab autoscaler heuristics & account selection', () => {
+  it('classifies heavy commands and Node project runner commands accurately', () => {
+    expect(isHeavyColabCommand('pnpm exec nx build @orkestra/plugins')).toBe(true);
+    expect(isHeavyColabCommand('ffmpeg -i in.mp4 out.mp4')).toBe(true);
+    expect(isHeavyColabCommand('rg -n foo packages/')).toBe(false);
+
+    expect(needsNodeProjectDeps('pnpm exec vitest run')).toBe(true);
+    expect(needsNodeProjectDeps('pnpm install --frozen-lockfile')).toBe(false);
+    expect(needsNodeProjectDeps('ffmpeg -i a.mp4 b.mp4')).toBe(false);
+  });
+
+  it('detects bottlenecks on concurrency saturation, stacked heavy jobs, RAM/GPU pressure, or mux limits', () => {
+    const now = 1_700_000_000_000;
+    expect(
+      detectColabBottleneck({
+        inFlight: 0,
+        inFlightHeavy: 0,
+        incomingHeavy: false,
+        hardware: hw(),
+        lastMuxPressureAt: null,
+        now,
+      }).bottleneck
+    ).toBe(false);
+
+    expect(
+      detectColabBottleneck({
+        inFlight: 2,
+        inFlightHeavy: 0,
+        incomingHeavy: false,
+        hardware: hw(),
+        lastMuxPressureAt: null,
+        now,
+      }).bottleneck
+    ).toBe(true);
+
+    expect(
+      detectColabBottleneck({
+        inFlight: 1,
+        inFlightHeavy: 1,
+        incomingHeavy: true,
+        hardware: hw(),
+        lastMuxPressureAt: null,
+        now,
+      }).bottleneck
+    ).toBe(true);
+
+    expect(
+      detectColabBottleneck({
+        inFlight: 1,
+        inFlightHeavy: 0,
+        incomingHeavy: false,
+        hardware: hw({ ramGb: 50, ramUsedGb: 43 }),
+        lastMuxPressureAt: null,
+        now,
+      }).bottleneck
+    ).toBe(true);
+
+    expect(
+      detectColabBottleneck({
+        inFlight: 1,
+        inFlightHeavy: 0,
+        incomingHeavy: false,
+        hardware: hw(),
+        lastMuxPressureAt: now - 10_000,
+        now,
+      }).bottleneck
+    ).toBe(true);
+  });
+
+  it('prefers an idle second account with healthy balance for burst scaling', () => {
+    const accounts: ColabAccountInfo[] = [
+      {
+        id: 'ana',
+        label: 'Ana hesap',
+        balanceUnits: 2189,
+        usageRatePerHour: 2.17,
+        activeAssignments: 1,
+        error: null,
+      },
+      {
+        id: 'ikinci',
+        label: 'İkinci hesap',
+        balanceUnits: 2019,
+        usageRatePerHour: 0,
+        activeAssignments: 0,
+        error: null,
+      },
+    ];
+    expect(pickAutoScaleAccount(accounts, [slot({ account: null })], 'ana', false)).toBe('ikinci');
+
+    // İkinci hesabın bakiyesi bittiyse ana hesaba düşer.
+    const lowSecond: ColabAccountInfo[] = [
+      accounts[0]!,
+      { ...accounts[1]!, balanceUnits: 0.5 },
+    ];
+    expect(pickAutoScaleAccount(lowSecond, [slot({ account: null })], 'ana', false)).toBe('ana');
+
+    // Tüm hesaplar bittiyse açılış denemez.
+    const depleted: ColabAccountInfo[] = [
+      { ...accounts[0]!, balanceUnits: 0.2 },
+      { ...accounts[1]!, balanceUnits: 0 },
+    ];
+    expect(pickAutoScaleAccount(depleted, [], 'ana', false)).toBeNull();
+  });
+});
+
+describe('Colab autoscaler routing, burst launch, project deps & idle reaper', () => {
+  let tempDir: string;
+  let origWorkPath: string | undefined;
+
+  beforeEach(() => {
+    resetColabAutoScalerForTests();
+    tempDir = mkdtempSync(join(tmpdir(), 'sovra-autoscale-test-'));
+    origWorkPath = process.env.SOVRA_COLAB_WORK_STATE_FILE;
+    process.env.SOVRA_COLAB_WORK_STATE_FILE = join(tempDir, 'work-slot.json');
+  });
+
+  afterEach(() => {
+    resetColabAutoScalerForTests();
+    if (origWorkPath === undefined) delete process.env.SOVRA_COLAB_WORK_STATE_FILE;
+    else process.env.SOVRA_COLAB_WORK_STATE_FILE = origWorkPath;
+    rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  it('triggers background L4/T4 burst on bottleneck and routes work to the burst worker once ready', () => {
+    const primary = slot({ id: 'sovra-is', session: 'sovra-is', machine: 'T4_HM' });
+    writeColabWorkSlots({ defaultId: 'sovra-is', slots: [primary] });
+
+    const triggerBurst = vi.fn(async () => null);
+    trackColabSessionOpStart('sovra-is', 'pnpm exec nx build @orkestra/plugins');
+
+    const res = resolveAutoScaledColabTarget({
+      command: 'pnpm exec vitest run',
+      deps: {
+        getMainStatus: () => ({ activeSession: false, hardware: null }) as never,
+        getMainSession: () => 'sovra-ai',
+        isMainShared: () => false,
+        resolveDefaultTarget: () => ({ colabBin: 'colab', session: 'sovra-is' }),
+        getMuxPressureAt: () => null,
+        getComputeConfig: () => ({
+          autoOffloadEnabled: true,
+          autoScaleEnabled: true,
+          computeIdleTimeoutMinutes: 120,
+          aiIdleTimeoutMinutes: 120,
+        }),
+        triggerBurst,
+      },
+    });
+
+    expect(res.session).toBe('sovra-is');
+    expect(res.triggeredScale).toBe(true);
+    expect(triggerBurst).toHaveBeenCalledTimes(1);
+
+    // Yedek makine hazır olunca gelen yeni iş doğrudan ona yönlenir.
+    const burst = slot({
+      id: 'sovra-yedek-1',
+      session: 'sovra-yedek-1',
+      machine: 'L4',
+      autoScaled: true,
+    });
+    writeColabWorkSlots({ defaultId: 'sovra-is', slots: [primary, burst] });
+
+    const routed = resolveAutoScaledColabTarget({
+      command: 'pnpm exec vitest run',
+      deps: {
+        getMainStatus: () => ({ activeSession: false, hardware: null }) as never,
+        getMainSession: () => 'sovra-ai',
+        isMainShared: () => false,
+        resolveDefaultTarget: () => ({ colabBin: 'colab', session: 'sovra-is' }),
+        getMuxPressureAt: () => null,
+        getComputeConfig: () => ({
+          autoOffloadEnabled: true,
+          autoScaleEnabled: true,
+          computeIdleTimeoutMinutes: 120,
+          aiIdleTimeoutMinutes: 120,
+        }),
+        triggerBurst,
+      },
+    });
+    expect(routed.session).toBe('sovra-yedek-1');
+    expect(routed.autoRouted).toBe(true);
+    expect(routed.autoScaledSlot).toBe(true);
+    expect(routed.triggeredScale).toBe(false);
+    trackColabSessionOpEnd('sovra-is', 'pnpm exec nx build @orkestra/plugins');
+  });
+
+  it('provisions burst worker with L4 -> T4_HM -> T4 fallback, awaits toolbox, and uses short idle guard', async () => {
+    const primary = slot({ id: 'sovra-is', session: 'sovra-is', account: null, machine: 'T4_HM' });
+    writeColabWorkSlots({ defaultId: 'sovra-is', slots: [primary] });
+
+    const startWorkSlot = vi.fn(async (opts) =>
+      slot({
+        id: opts.slotId ?? 'sovra-yedek-1',
+        session: opts.slotId ?? 'sovra-yedek-1',
+        account: opts.account ?? null,
+        machine: 'L4',
+        autoScaled: true,
+      })
+    );
+
+    const started = await triggerColabAutoScaleBurst('yoğun iş', {
+      getComputeConfig: () => ({
+        autoOffloadEnabled: true,
+        autoScaleEnabled: true,
+        computeIdleTimeoutMinutes: 120,
+        aiIdleTimeoutMinutes: 120,
+      }),
+      getMainStatus: () => ({ activeSession: false }) as never,
+      getMainAccount: () => 'ana',
+      listAccountIds: () => ['ana', 'ikinci'],
+      readAccounts: async () => [
+        {
+          id: 'ana',
+          label: 'Ana hesap',
+          balanceUnits: 2100,
+          usageRatePerHour: 2.17,
+          activeAssignments: 1,
+          error: null,
+        },
+        {
+          id: 'ikinci',
+          label: 'İkinci hesap',
+          balanceUnits: 2000,
+          usageRatePerHour: 0,
+          activeAssignments: 0,
+          error: null,
+        },
+      ],
+      resolveBinary: () => 'colab',
+      startWorkSlot,
+      dismissSlot: vi.fn(),
+    });
+
+    expect(started?.id).toBe('sovra-yedek-1');
+    expect(startWorkSlot).toHaveBeenCalledWith(
+      expect.objectContaining({
+        slotId: 'sovra-yedek-1',
+        machine: 'L4',
+        fallbackMachines: AUTO_SCALE_MACHINE_CANDIDATES,
+        account: 'ikinci',
+        autoScaled: true,
+        awaitToolbox: true,
+        computeIdleTimeoutMinutes: AUTO_SCALE_VM_GUARD_IDLE_MINUTES,
+      })
+    );
+  });
+
+  it('installs project dependencies once on a fresh auto-scaled worker for JS commands only', async () => {
+    writeColabWorkSlotStatus(
+      slot({ id: 'sovra-yedek-1', session: 'sovra-yedek-1', autoScaled: true }),
+      'sovra-yedek-1'
+    );
+    const runCommand = vi.fn(async () => ({
+      stdout: 'SOVRA_DEPS_INSTALLED\n',
+      stderr: '',
+      code: 0,
+    }));
+
+    // JS dışı komutta kurulum yapılmaz.
+    expect(
+      await bootstrapBurstProjectDepsIfNeeded({
+        session: 'sovra-yedek-1',
+        remoteDir: '/content/projects/demo',
+        command: 'rg foo src/',
+        colabBin: 'colab',
+        runCommand,
+      })
+    ).toBe(false);
+    expect(runCommand).not.toHaveBeenCalled();
+
+    // İlk JS komutunda bir kez kurulum yapılır, ikincide önbellekten geçilir.
+    expect(
+      await bootstrapBurstProjectDepsIfNeeded({
+        session: 'sovra-yedek-1',
+        remoteDir: '/content/projects/demo',
+        command: 'pnpm exec vitest run',
+        colabBin: 'colab',
+        runCommand,
+      })
+    ).toBe(true);
+    expect(runCommand).toHaveBeenCalledTimes(1);
+
+    expect(
+      await bootstrapBurstProjectDepsIfNeeded({
+        session: 'sovra-yedek-1',
+        remoteDir: '/content/projects/demo',
+        command: 'pnpm exec oxlint',
+        colabBin: 'colab',
+        runCommand,
+      })
+    ).toBe(false);
+    expect(runCommand).toHaveBeenCalledTimes(1);
+  });
+
+  it('reaps idle auto-scaled slots only after all local and remote jobs finish and grace expires, never manual slots', async () => {
+    let clock = 1_700_000_000_000;
+    const manual = slot({ id: 'sovra-is', session: 'sovra-is', autoScaled: false, startedAt: clock });
+    const burst = slot({
+      id: 'sovra-yedek-1',
+      session: 'sovra-yedek-1',
+      machine: 'L4',
+      autoScaled: true,
+      startedAt: clock,
+    });
+    writeColabWorkSlots({ defaultId: 'sovra-is', slots: [manual, burst] });
+
+    const stopWorkSlot = vi.fn(async (id: string) => {
+      writeColabWorkSlotStatus({ active: false, phase: 'stopped', autoScaled: false }, id);
+      return defaultColabWorkSlotStatus(id);
+    });
+    const refreshStatus = vi.fn(async () => undefined);
+
+    // Henüz grace süresi dolmadı -> kapanmaz.
+    clock += 30_000;
+    expect(
+      await reapIdleColabAutoScaledSlots({
+        now: () => clock,
+        inspectRemoteActivity: async () => ({ activeJobs: 0, lastActivityAt: clock - 30_000 }),
+        stopWorkSlot,
+        refreshStatus,
+      })
+    ).toEqual([]);
+    expect(stopWorkSlot).not.toHaveBeenCalled();
+
+    // Uzak arka plan işi sürerken grace geçmiş olsa bile kapanmaz.
+    clock += AUTO_SCALE_IDLE_GRACE_MS + 10_000;
+    expect(
+      await reapIdleColabAutoScaledSlots({
+        now: () => clock,
+        inspectRemoteActivity: async () => ({ activeJobs: 1, lastActivityAt: clock }),
+        stopWorkSlot,
+        refreshStatus,
+      })
+    ).toEqual([]);
+    expect(stopWorkSlot).not.toHaveBeenCalled();
+
+    // Uzak iş bittikten sonra grace dolunca yalnız otomatik yedek makine kapanır; manuel kalır.
+    const finishedAt = clock;
+    clock += AUTO_SCALE_IDLE_GRACE_MS + 5_000;
+    const stopped = await reapIdleColabAutoScaledSlots({
+      now: () => clock,
+      inspectRemoteActivity: async () => ({ activeJobs: 0, lastActivityAt: finishedAt }),
+      stopWorkSlot,
+      refreshStatus,
+    });
+    expect(stopped).toEqual(['sovra-yedek-1']);
+    expect(stopWorkSlot).toHaveBeenCalledTimes(1);
+    expect(stopWorkSlot).toHaveBeenCalledWith('sovra-yedek-1');
+    expect(refreshStatus).toHaveBeenCalledTimes(1);
+  });
+});

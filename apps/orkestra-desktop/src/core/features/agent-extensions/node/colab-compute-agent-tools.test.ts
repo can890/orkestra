@@ -765,12 +765,14 @@ describe('ColabComputeAgentTools', () => {
     const configured = await callTool('conv-1', 'colab_machine_control', {
       action: 'configure',
       auto_offload: false,
+      auto_scale: false,
       compute_idle_minutes: 45,
       ai_idle_minutes: 90,
     });
     expect(configured.isError).toBeUndefined();
     expect(actions.updateColabComputeConfig).toHaveBeenCalledWith({
       autoOffloadEnabled: false,
+      autoScaleEnabled: false,
       computeIdleTimeoutMinutes: 45,
       aiIdleTimeoutMinutes: 90,
     });

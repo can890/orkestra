@@ -46,6 +46,8 @@ export interface ColabHardwareInfo {
 
 export interface ColabComputeConfig {
   autoOffloadEnabled: boolean;
+  /** Darboğaz algılandığında otomatik yedek L4/T4 makine açıp iş bitince kapatma. */
+  autoScaleEnabled?: boolean;
   computeIdleTimeoutMinutes: number;
   aiIdleTimeoutMinutes: number;
 }
@@ -496,6 +498,23 @@ export function isRetryableColabSshTransportError(res: {
   return RETRYABLE_COLAB_SSH_TRANSPORT_ERROR_RE.test(combined);
 }
 
+const muxPressureBySession = new Map<string, number>();
+
+/** SSH mux kanal doluluğunun son görüldüğü zamanı kaydeder (darboğaz sinyali). */
+export function recordColabMuxPressure(session: string, now: number = Date.now()): void {
+  muxPressureBySession.set(session, now);
+}
+
+/** Oturumda son mux kanal doluluğu zamanı (ms); yoksa null. */
+export function getColabMuxPressureAt(session: string): number | null {
+  return muxPressureBySession.get(session) ?? null;
+}
+
+/** Testler için mux baskı kaydını temizler. */
+export function resetColabMuxPressureForTests(): void {
+  muxPressureBySession.clear();
+}
+
 export async function runColabSshCommand(
   colabBin: string,
   session: string,
@@ -550,6 +569,7 @@ export async function runColabSshCommand(
         isColabSshMuxSessionLimitError(res) &&
         muxLimitRetries < COLAB_MUX_SESSION_LIMIT_BACKOFF_MS.length
       ) {
+        recordColabMuxPressure(validSession);
         const delayMs = COLAB_MUX_SESSION_LIMIT_BACKOFF_MS[muxLimitRetries]!;
         muxLimitRetries += 1;
         await sleep(delayMs);
@@ -667,6 +687,7 @@ export async function streamLocalFileOverSsh(
     return first;
   }
   if (isColabSshMuxSessionLimitError(first)) {
+    recordColabMuxPressure(assertValidColabSessionName(session));
     await new Promise((resolve) => setTimeout(resolve, 350));
   }
   return await streamLocalFileOverSshOnce(

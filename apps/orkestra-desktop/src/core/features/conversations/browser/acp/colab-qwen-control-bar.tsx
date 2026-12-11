@@ -480,6 +480,23 @@ export function ColabQwenControlBar({ providerId }: { providerId: string | null 
     }
   }, [applyServerStatus, fetchStatus, status]);
 
+  const handleToggleAutoScale = useCallback(async () => {
+    if (!status) return;
+    setPendingAction('config');
+    try {
+      const client = await getAgentsClient();
+      const next = await client.colabComputeConfig({
+        autoScaleEnabled: status.autoScaleEnabled === false,
+      });
+      applyServerStatus(next);
+    } catch (error) {
+      console.warn('[ColabQwenControlBar] colabComputeConfig autoScale failed:', error);
+      void fetchStatus(true);
+    } finally {
+      setPendingAction(null);
+    }
+  }, [applyServerStatus, fetchStatus, status]);
+
   const busy = status ? isBusyPhase(status.phase) : false;
   const stopping = status?.phase === 'stopping';
   const aiStarting = status?.aiStatus === 'starting';
@@ -1104,31 +1121,57 @@ export function ColabQwenControlBar({ providerId }: { providerId: string | null 
       {settingsOpen && (
         <div className="flex flex-col gap-2 border-t border-foreground/10 p-2">
           {withOffload && (
-            <button
-              type="button"
-              disabled={pendingAction !== null}
-              onClick={() => void handleToggleAutoOffload()}
-              className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg border border-foreground/10 bg-foreground/[0.04] px-2.5 py-2 text-left transition-colors hover:bg-foreground/[0.08] disabled:cursor-default disabled:opacity-50"
-            >
-              <span className="flex items-center gap-1.5 text-[11px] text-foreground/90">
-                <Zap
-                  className={`size-3.5 shrink-0 ${
-                    status?.autoOffloadEnabled ? 'text-foreground' : 'text-foreground-muted'
-                  }`}
-                  aria-hidden="true"
-                />
-                <span>Ağır işleri Colab&apos;a yönlendir</span>
-              </span>
-              <span
-                className={`shrink-0 rounded-full border px-2 py-0.5 text-[10px] font-semibold ${
-                  status?.autoOffloadEnabled
-                    ? 'border-foreground/15 bg-foreground/[0.08] text-foreground'
-                    : 'border-foreground/10 bg-foreground/[0.05] text-foreground-muted'
-                }`}
+            <>
+              <button
+                type="button"
+                disabled={pendingAction !== null}
+                onClick={() => void handleToggleAutoOffload()}
+                className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg border border-foreground/10 bg-foreground/[0.04] px-2.5 py-2 text-left transition-colors hover:bg-foreground/[0.08] disabled:cursor-default disabled:opacity-50"
               >
-                {status?.autoOffloadEnabled ? 'Açık' : 'Kapalı'}
-              </span>
-            </button>
+                <span className="flex items-center gap-1.5 text-[11px] text-foreground/90">
+                  <Zap
+                    className={`size-3.5 shrink-0 ${
+                      status?.autoOffloadEnabled ? 'text-foreground' : 'text-foreground-muted'
+                    }`}
+                    aria-hidden="true"
+                  />
+                  <span>Ağır işleri Colab&apos;a yönlendir</span>
+                </span>
+                <span
+                  className={`shrink-0 rounded-full border px-2 py-0.5 text-[10px] font-semibold ${
+                    status?.autoOffloadEnabled
+                      ? 'border-foreground/15 bg-foreground/[0.08] text-foreground'
+                      : 'border-foreground/10 bg-foreground/[0.05] text-foreground-muted'
+                  }`}
+                >
+                  {status?.autoOffloadEnabled ? 'Açık' : 'Kapalı'}
+                </span>
+              </button>
+              <button
+                type="button"
+                disabled={pendingAction !== null}
+                onClick={() => void handleToggleAutoScale()}
+                className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg border border-foreground/10 bg-foreground/[0.04] px-2.5 py-2 text-left transition-colors hover:bg-foreground/[0.08] disabled:cursor-default disabled:opacity-50"
+              >
+                <span className="flex flex-col text-left">
+                  <span className="text-[11px] text-foreground/90">
+                    Darboğazda otomatik L4/T4 aç
+                  </span>
+                  <span className="text-[10px] text-foreground-muted">
+                    Yük artınca yedek makine kurar, iş bitince kapatır
+                  </span>
+                </span>
+                <span
+                  className={`shrink-0 rounded-full border px-2 py-0.5 text-[10px] font-semibold ${
+                    status?.autoScaleEnabled !== false
+                      ? 'border-foreground/15 bg-foreground/[0.08] text-foreground'
+                      : 'border-foreground/10 bg-foreground/[0.05] text-foreground-muted'
+                  }`}
+                >
+                  {status?.autoScaleEnabled !== false ? 'Açık' : 'Kapalı'}
+                </span>
+              </button>
+            </>
           )}
           {status && (
             <ColabIdleSettings

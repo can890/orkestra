@@ -310,7 +310,11 @@ export function ColabWorkspaceList({
       : failed
         ? (slot.error ?? 'Açılamadı')
         : [
-            isDefault ? 'Birincil · komutlar buraya gider' : 'İkincil · seçilince kullanılır',
+            slot.autoScaled
+              ? 'Otomatik yedek · iş bitince kapanır'
+              : isDefault
+                ? 'Birincil · komutlar buraya gider'
+                : 'İkincil · seçilince kullanılır',
             // Hesap adı başlıktan buraya indi; başlıkta kartın tam adı görünsün.
             multiAccount ? accountLabel(slot.account) : null,
             running > 0 ? `${running} iş çalışıyor` : null,

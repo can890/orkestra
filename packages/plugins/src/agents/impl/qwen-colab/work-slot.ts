@@ -21,6 +21,7 @@ import {
   isMainAiInUse,
   mainColabBinary,
   parseColabUsage,
+  recordColabMachineRates,
   releaseMainMachineForWork,
   resolveColabBinary,
   stopMainAiForWork,
@@ -35,7 +36,7 @@ import {
   type ColabGpuTier,
   type ColabHardwareInfo,
 } from './ssh';
-import { startColabToolbox } from './toolbox';
+import { ensureColabToolbox, startColabToolbox } from './toolbox';
 import {
   COLAB_MAIN_WORKSPACE_ID,
   COLAB_WORK_SESSION,
@@ -324,11 +325,21 @@ export async function adoptMainMachineAsWorkSlot(
 
 export interface StartColabWorkSlotOptions {
   machine: ColabGpuTier;
+  /** İlk makine bulunamazsa sırayla denenecek alternatif makineler (ör. L4 -> T4_HM -> T4). */
+  fallbackMachines?: readonly ColabGpuTier[];
   account?: string;
   /** Bu alanı (yeniden) aç; makine ya da hesap farklıysa önceki makine kapanır. */
   slotId?: string;
   /** Açık alanlara dokunmadan yeni bir alan ekle. */
   add?: boolean;
+  /** Darboğazda otomatik açılan geçici yedek makine (işi bitince kendiliğinden kapanır). */
+  autoScaled?: boolean;
+  /** Makine arama süresi üst sınırı (ms); verilmezse varsayılan uzun bekleme kullanılır. */
+  maxWaitMs?: number;
+  /** Makine tarafındaki boşta kapanma koruma süresi (dk); verilmezse kullanıcı ayarı kullanılır. */
+  computeIdleTimeoutMinutes?: number;
+  /** True ise temel araç kutusu kurulmadan alan "çalışıyor" olarak işaretlenmez. */
+  awaitToolbox?: boolean;
 }
 
 export function startColabWorkSlot(
@@ -362,6 +373,11 @@ export function startColabWorkSlot(
 
   const run = (async (): Promise<ColabWorkSlotStatus> => {
     const prev = readColabWorkSlotStatus(slotId);
+    const autoScaled = options.autoScaled === true;
+    const candidateMachines: ColabGpuTier[] =
+      options.fallbackMachines && options.fallbackMachines.length > 0
+        ? [...new Set(options.fallbackMachines)]
+        : [options.machine];
     const requested =
       options.account && isKnownColabAccount(options.account)
         ? options.account
@@ -370,7 +386,10 @@ export function startColabWorkSlot(
       {
         phase: 'starting',
         machine: options.machine,
-        stageLabel: `Çalışma makinesi (${colabMachineDisplayName(options.machine)}) açılıyor...`,
+        autoScaled,
+        stageLabel: autoScaled
+          ? `Yedek makine (${candidateMachines.map(colabMachineDisplayName).join(' / ')}) aranıyor...`
+          : `Çalışma makinesi (${colabMachineDisplayName(options.machine)}) açılıyor...`,
         error: null,
       },
       slotId
@@ -401,6 +420,7 @@ export function startColabWorkSlot(
         new RegExp(`\\[${prev.session}\\]`).test(sessions.stdout);
       // Devralınan ana makine kapandıysa yeni açılış alanın kendi adıyla yapılır.
       const session = alreadyOpen ? prev.session : slotId;
+      let actualMachine: ColabGpuTier = options.machine;
 
       if (!alreadyOpen) {
         writeColabWorkSlotStatus(
@@ -408,7 +428,12 @@ export function startColabWorkSlot(
             account: accountId,
             machine: options.machine,
             session,
-            stageLabel: `${colabAccountLabel(pick.id)} · ${colabMachineDisplayName(options.machine)} açılıyor...`,
+            autoScaled,
+            stageLabel: `${colabAccountLabel(pick.id)} · ${
+              autoScaled
+                ? `Otomatik yedek (${candidateMachines.map(colabMachineDisplayName).join(' / ')}) açılıyor...`
+                : `${colabMachineDisplayName(options.machine)} açılıyor...`
+            }`,
           },
           slotId
         );
@@ -420,11 +445,12 @@ export function startColabWorkSlot(
         const created = await createColabSessionWhenAvailable({
           bin,
           session,
-          machines: [options.machine],
+          machines: candidateMachines,
           accountLabel: who,
-          purpose: 'Çalışma alanı',
+          purpose: autoScaled ? 'Otomatik yedek çalışma alanı' : 'Çalışma alanı',
           notify: (text) => void sendColabTelegram(text),
           signal: abort.signal,
+          ...(options.maxWaitMs !== undefined ? { maxWaitMs: options.maxWaitMs } : {}),
           onAttempt: ({ label }) => {
             writeColabWorkSlotStatus({ stageLabel: `${who} · ${label}` }, slotId);
           },
@@ -439,31 +465,49 @@ export function startColabWorkSlot(
           }
           throw new Error(created.error);
         }
+        actualMachine = created.machine;
       }
 
       const config = getColabComputeConfig();
+      const idleTimeoutMinutes =
+        options.computeIdleTimeoutMinutes ?? config.computeIdleTimeoutMinutes;
       const [hardware, guardOk, usage] = await Promise.all([
         inspectColabHardwareViaSsh(bin, session).catch(() => null),
         deployColabVmGuardianViaSsh(bin, session, {
-          computeIdleTimeoutMinutes: config.computeIdleTimeoutMinutes,
+          computeIdleTimeoutMinutes: idleTimeoutMinutes,
           aiIdleTimeoutMinutes: config.aiIdleTimeoutMinutes,
           touchComputeActivity: true,
           touchAiActivity: false,
         }).catch(() => false),
         execFileAsync(bin, ['usage'], { timeoutMs: 15_000 }).catch(() => null),
       ]);
-      // Çalışma alanı açılınca ajanların işleri için gereken araçlar arka planda kurulur
-      // (yalnız yapay zekâ için açılan ana makineye kurulmaz).
-      startColabToolbox(bin, session);
-      const balance = usage && usage.code === 0 ? parseColabUsage(usage.stdout).balanceUnits : null;
-      return writeColabWorkSlotStatus(
+      // Çalışma alanı açılınca ajanların işleri için gereken araçlar kurulur.
+      // Otomatik yedek makinede temel araç kutusu kurulana kadar "hazır" ilan edilmez.
+      if (options.awaitToolbox) {
+        writeColabWorkSlotStatus(
+          {
+            machine: actualMachine,
+            stageLabel: `${colabAccountLabel(pick.id)} · ${colabMachineDisplayName(actualMachine)} hazırlanıyor...`,
+          },
+          slotId
+        );
+        await ensureColabToolbox(bin, session, { reset: true }).catch(() => false);
+      } else {
+        startColabToolbox(bin, session);
+      }
+      const parsedUsage = usage && usage.code === 0 ? parseColabUsage(usage.stdout) : null;
+      const balance = parsedUsage?.balanceUnits ?? null;
+      const slot = writeColabWorkSlotStatus(
         {
           active: true,
           phase: 'running',
           account: accountId,
           session,
-          machine: options.machine,
-          stageLabel: `${colabAccountLabel(pick.id)} · ${colabMachineDisplayName(options.machine)}`,
+          machine: actualMachine,
+          autoScaled,
+          stageLabel: autoScaled
+            ? `${colabAccountLabel(pick.id)} · Otomatik yedek · ${colabMachineDisplayName(actualMachine)}`
+            : `${colabAccountLabel(pick.id)} · ${colabMachineDisplayName(actualMachine)}`,
           error: pick.switchedFrom
             ? `${colabAccountLabel(pick.switchedFrom)} bakiyesi bitti; ${colabAccountLabel(pick.id)} kullanılıyor.`
             : null,
@@ -474,6 +518,28 @@ export function startColabWorkSlot(
         },
         slotId
       );
+      if (parsedUsage) {
+        const mainStatus = getColabQwenStatus();
+        const activeOnAccount: ColabGpuTier[] = [];
+        if (mainStatus.activeSession && mainStatus.machine && getMainColabAccount() === pick.id) {
+          activeOnAccount.push(mainStatus.machine);
+        }
+        for (const s of readColabWorkSlots().slots) {
+          if (s.active && s.machine && (s.account ?? DEFAULT_COLAB_ACCOUNT_ID) === pick.id) {
+            activeOnAccount.push(s.machine);
+          }
+        }
+        if (activeOnAccount.length > 0) {
+          recordColabMachineRates([
+            {
+              activeAssignments: parsedUsage.activeAssignments,
+              usageRatePerHour: parsedUsage.usageRatePerHour,
+              machines: activeOnAccount,
+            },
+          ]);
+        }
+      }
+      return slot;
     } catch (error) {
       return writeColabWorkSlotStatus(
         {
@@ -524,6 +590,7 @@ function markSlotStopped(id: string, stageLabel: string): ColabWorkSlotStatus {
       guardActive: false,
       startedAt: null,
       startBalance: null,
+      autoScaled: false,
     },
     id
   );

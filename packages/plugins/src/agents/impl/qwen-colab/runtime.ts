@@ -251,6 +251,8 @@ export interface ColabQwenStatus {
   updatedAt: number;
   aiStatus: ColabAiStatus;
   autoOffloadEnabled: boolean;
+  /** Darboğazda otomatik yedek L4/T4 makine açma ve iş bitince kapatma özelliği. */
+  autoScaleEnabled?: boolean;
   computeIdleTimeoutMinutes: number;
   aiIdleTimeoutMinutes: number;
   lastComputeActivityAt: number | null;
@@ -385,6 +387,7 @@ interface PersistedStateFile {
 
 const DEFAULT_CONFIG: ColabComputeConfig = {
   autoOffloadEnabled: true,
+  autoScaleEnabled: true,
   computeIdleTimeoutMinutes: DEFAULT_COMPUTE_IDLE_MINUTES,
   aiIdleTimeoutMinutes: DEFAULT_AI_IDLE_MINUTES,
 };
@@ -403,6 +406,10 @@ function normalizeComputeConfig(
       typeof raw?.autoOffloadEnabled === 'boolean'
         ? raw.autoOffloadEnabled
         : base.autoOffloadEnabled,
+    autoScaleEnabled:
+      typeof raw?.autoScaleEnabled === 'boolean'
+        ? raw.autoScaleEnabled
+        : (base.autoScaleEnabled ?? true),
     computeIdleTimeoutMinutes: clampInt(
       raw?.computeIdleTimeoutMinutes,
       base.computeIdleTimeoutMinutes,
@@ -568,6 +575,7 @@ function createDefaultStatus(config: ColabComputeConfig): ColabQwenStatus {
     updatedAt: Date.now(),
     aiStatus: 'stopped',
     autoOffloadEnabled: config.autoOffloadEnabled,
+    autoScaleEnabled: config.autoScaleEnabled ?? true,
     computeIdleTimeoutMinutes: config.computeIdleTimeoutMinutes,
     aiIdleTimeoutMinutes: config.aiIdleTimeoutMinutes,
     lastComputeActivityAt: null,
@@ -616,6 +624,101 @@ function readMeasuredRatesFromDisk(): Partial<Record<ColabGpuTier, number>> {
   }
 }
 
+export interface ColabAccountRateObservation {
+  activeAssignments: number | null | undefined;
+  usageRatePerHour: number | null | undefined;
+  machines: readonly ColabGpuTier[];
+}
+
+/**
+ * Hesaplardan gelen canlı `usage` verisiyle gerçek saatlik tüketim oranlarını türetir:
+ * 1) Hesapta tek makine (veya aynı türden N makine) açıksa doğrudan kesin oranı yazar.
+ * 2) Hesapta birden çok farklı makine açıksa ve yalnızca birinin oranı bilinmiyorsa
+ *    bilinenlerin toplamını düşerek bilinmeyen makinenin oranını tamamlar.
+ */
+export function deriveMeasuredMachineRates(
+  existing: Partial<Record<ColabGpuTier, number>>,
+  observations: readonly ColabAccountRateObservation[]
+): Partial<Record<ColabGpuTier, number>> | null {
+  const next: Partial<Record<ColabGpuTier, number>> = { ...existing };
+  let changed = false;
+
+  // İlk geçiş: doğrudan ölçümler (tek makine veya aynı türden N makine) mevcut değeri de günceller.
+  for (const obs of observations) {
+    if (
+      typeof obs.usageRatePerHour !== 'number' ||
+      !Number.isFinite(obs.usageRatePerHour) ||
+      obs.usageRatePerHour <= 0
+    ) {
+      continue;
+    }
+    if (
+      typeof obs.activeAssignments !== 'number' ||
+      obs.activeAssignments <= 0 ||
+      obs.machines.length !== obs.activeAssignments
+    ) {
+      continue;
+    }
+    const first = obs.machines[0];
+    if (first && obs.machines.every((m) => m === first)) {
+      const rounded = Math.round((obs.usageRatePerHour / obs.machines.length) * 100) / 100;
+      if (rounded > 0 && next[first] !== rounded) {
+        next[first] = rounded;
+        changed = true;
+      }
+    }
+  }
+
+  // İkinci geçiş: karışık makinelerde yalnızca tek bilinmeyen varsa farktan türet (mevcut doğrudan
+  // ölçümün üstüne yazmaz).
+  for (const obs of observations) {
+    if (
+      typeof obs.usageRatePerHour !== 'number' ||
+      !Number.isFinite(obs.usageRatePerHour) ||
+      obs.usageRatePerHour <= 0
+    ) {
+      continue;
+    }
+    if (
+      typeof obs.activeAssignments !== 'number' ||
+      obs.activeAssignments < 2 ||
+      obs.machines.length !== obs.activeAssignments
+    ) {
+      continue;
+    }
+    let knownSum = 0;
+    const unknown: ColabGpuTier[] = [];
+    for (const machine of obs.machines) {
+      const known = next[machine];
+      if (typeof known === 'number' && known > 0) {
+        knownSum += known;
+      } else {
+        unknown.push(machine);
+      }
+    }
+    if (unknown.length === 1) {
+      const target = unknown[0]!;
+      const delta = Math.round((obs.usageRatePerHour - knownSum) * 100) / 100;
+      if (delta >= 0.05 && next[target] === undefined) {
+        next[target] = delta;
+        changed = true;
+      }
+    }
+  }
+
+  return changed ? next : null;
+}
+
+function persistMeasuredRates(next: Partial<Record<ColabGpuTier, number>>): void {
+  try {
+    const file = resolveColabMachineRatesPath();
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, `${JSON.stringify(next, null, 2)}\n`, 'utf8');
+  } catch {
+    // Diske yazılamazsa yalnız bellekte tut.
+  }
+}
+
 /**
  * Tek makine açıkken Google'ın bildirdiği saatlik tüketimi o makine türü için kaydeder;
  * makine listesindeki fiyatlar böylece tahmin yerine gerçek değeri gösterir.
@@ -625,19 +728,29 @@ function learnMachineRate(
   activeAssignments: number | null | undefined,
   ratePerHour: number | null | undefined
 ): Partial<Record<ColabGpuTier, number>> | null {
-  if (!machine || activeAssignments !== 1) return null;
-  if (typeof ratePerHour !== 'number' || !Number.isFinite(ratePerHour) || ratePerHour <= 0) {
-    return null;
-  }
-  const rounded = Math.round(ratePerHour * 100) / 100;
-  if (currentStatus.measuredRatesPerHour[machine] === rounded) return null;
-  const next = { ...currentStatus.measuredRatesPerHour, [machine]: rounded };
-  try {
-    const file = resolveColabMachineRatesPath();
-    mkdirSync(dirname(file), { recursive: true });
-    writeFileSync(file, `${JSON.stringify(next, null, 2)}\n`, 'utf8');
-  } catch {
-    // Diske yazılamazsa yalnız bellekte tut.
+  if (!machine) return null;
+  const next = deriveMeasuredMachineRates(currentStatus.measuredRatesPerHour, [
+    { activeAssignments, usageRatePerHour: ratePerHour, machines: [machine] },
+  ]);
+  if (!next) return null;
+  persistMeasuredRates(next);
+  return next;
+}
+
+/**
+ * Hem ana makine hem ayrı çalışma alanları için canlı hesap tüketimlerinden gerçek fiyatları
+ * öğrenir, diske yazar ve durumu günceller.
+ */
+export function recordColabMachineRates(
+  observations: readonly ColabAccountRateObservation[],
+  options: { emit?: boolean } = {}
+): Partial<Record<ColabGpuTier, number>> | null {
+  getColabQwenStatus();
+  const next = deriveMeasuredMachineRates(currentStatus.measuredRatesPerHour, observations);
+  if (!next) return null;
+  persistMeasuredRates(next);
+  if (options.emit !== false) {
+    emitStatus({ measuredRatesPerHour: next });
   }
   return next;
 }
@@ -654,6 +767,8 @@ function hydrateStatus(
     {
       autoOffloadEnabled:
         typeof raw.autoOffloadEnabled === 'boolean' ? raw.autoOffloadEnabled : undefined,
+      autoScaleEnabled:
+        typeof raw.autoScaleEnabled === 'boolean' ? raw.autoScaleEnabled : undefined,
       computeIdleTimeoutMinutes:
         typeof raw.computeIdleTimeoutMinutes === 'number'
           ? raw.computeIdleTimeoutMinutes
@@ -685,6 +800,7 @@ function hydrateStatus(
         : Date.now(),
     aiStatus: inferAiStatus(phase, raw.aiStatus, serverHealthy),
     autoOffloadEnabled: mergedConfig.autoOffloadEnabled,
+    autoScaleEnabled: mergedConfig.autoScaleEnabled ?? true,
     computeIdleTimeoutMinutes: mergedConfig.computeIdleTimeoutMinutes,
     aiIdleTimeoutMinutes: mergedConfig.aiIdleTimeoutMinutes,
     lastComputeActivityAt:
@@ -1015,6 +1131,7 @@ export function getColabQwenStatus(): ColabQwenStatus {
     currentStatus = {
       ...currentStatus,
       autoOffloadEnabled: diskConfig.autoOffloadEnabled,
+      autoScaleEnabled: diskConfig.autoScaleEnabled ?? true,
       computeIdleTimeoutMinutes: diskConfig.computeIdleTimeoutMinutes,
       aiIdleTimeoutMinutes: diskConfig.aiIdleTimeoutMinutes,
     };
@@ -1685,6 +1802,7 @@ export async function updateColabComputeConfig(
 
   const nextStatus = emitStatus({
     autoOffloadEnabled: nextConfig.autoOffloadEnabled,
+    autoScaleEnabled: nextConfig.autoScaleEnabled ?? true,
     computeIdleTimeoutMinutes: nextConfig.computeIdleTimeoutMinutes,
     aiIdleTimeoutMinutes: nextConfig.aiIdleTimeoutMinutes,
   });
@@ -1841,9 +1959,49 @@ export async function refreshColabQwenStatus(
       machine = parseColabSessionMachine(sessionsRes.stdout, mainSession());
     }
   }
-  const learnedRates = activeSession
-    ? learnMachineRate(machine, parsed?.activeAssignments, parsed?.usageRatePerHour)
-    : null;
+  // Hem ana makineden hem tüm açık çalışma alanlarından gerçek Google saatlik tüketimlerini öğren.
+  const activeWorkSlots = readColabWorkSlots().slots.filter((slot) => slot.active);
+  const mainAccountId = getMainColabAccount();
+  const rateObservations: ColabAccountRateObservation[] = [];
+  if (accountsInfo && accountsInfo.length > 0) {
+    for (const acc of accountsInfo) {
+      const machines: ColabGpuTier[] = [];
+      if (activeSession && machine && acc.id === mainAccountId) {
+        machines.push(machine);
+      }
+      for (const slot of activeWorkSlots) {
+        if ((slot.account ?? DEFAULT_COLAB_ACCOUNT_ID) === acc.id && slot.machine) {
+          machines.push(slot.machine);
+        }
+      }
+      if (machines.length > 0) {
+        rateObservations.push({
+          activeAssignments: acc.activeAssignments,
+          usageRatePerHour: acc.usageRatePerHour,
+          machines,
+        });
+      }
+    }
+  } else if (parsed) {
+    const machines: ColabGpuTier[] = [];
+    if (activeSession && machine) machines.push(machine);
+    for (const slot of activeWorkSlots) {
+      if ((slot.account ?? DEFAULT_COLAB_ACCOUNT_ID) === mainAccountId && slot.machine) {
+        machines.push(slot.machine);
+      }
+    }
+    if (machines.length > 0) {
+      rateObservations.push({
+        activeAssignments: parsed.activeAssignments,
+        usageRatePerHour: parsed.usageRatePerHour,
+        machines,
+      });
+    }
+  }
+  const learnedRates =
+    rateObservations.length > 0
+      ? recordColabMachineRates(rateObservations, { emit: false })
+      : null;
   const freshBalance = parsed?.balanceUnits ?? null;
   const sessionStartBalance = activeSession
     ? (currentStatus.sessionStartBalance ?? freshBalance ?? currentStatus.balanceUnits)

@@ -31,6 +31,12 @@ import {
   type RemoteComputeActivity,
 } from './ssh';
 import { findColabJobRecord, recordColabJob } from './job-registry';
+import {
+  recordColabSessionBackgroundActivity,
+  resolveAutoScaledColabTarget,
+  trackColabSessionOpEnd,
+  trackColabSessionOpStart,
+} from './autoscaler';
 import { COLAB_TOOLBOX_ENV_FILE } from './toolbox';
 import { resolveColabComputeTarget } from './work-slot';
 import { readColabWorkSlots } from './work-slot-state';
@@ -288,7 +294,12 @@ export async function inspectColabHardware(
 }
 
 export async function execOnColab(options: ColabExecOptions): Promise<ColabExecResult> {
-  const target = resolveColabComputeTarget(options.session);
+  const commandHint = options.command ?? options.script ?? options.python;
+  const routed = resolveAutoScaledColabTarget({
+    explicitSession: options.session,
+    command: commandHint,
+  });
+  const target = resolveColabComputeTarget(routed.session);
   const session = assertValidColabSessionName(target.session);
   const cwd = options.cwd?.trim() || '/content';
   const payload = buildPayloadExecution(options);
@@ -319,6 +330,7 @@ ${payload}
 `;
 
   beginColabComputeJob();
+  trackColabSessionOpStart(session, commandHint);
   try {
     const res = await runColabSshCommand(colabBin, session, ['bash'], {
       timeoutMs,
@@ -333,12 +345,18 @@ ${payload}
       session,
     };
   } finally {
+    trackColabSessionOpEnd(session, commandHint);
     endColabComputeJob();
   }
 }
 
 export async function startColabJob(options: ColabJobStartOptions): Promise<ColabJobInfo> {
-  const target = resolveColabComputeTarget(options.session);
+  const commandHint = options.command ?? options.script ?? options.python;
+  const routed = resolveAutoScaledColabTarget({
+    explicitSession: options.session,
+    command: commandHint,
+  });
+  const target = resolveColabComputeTarget(routed.session);
   const session = assertValidColabSessionName(target.session);
   const cwd = options.cwd?.trim() || '/content';
   const jobId = options.jobId ? validateJobId(options.jobId) : generateId('job');
@@ -416,6 +434,7 @@ echo "SOVRA_JOB_PID:$JOB_PID"
   const pidMatch = /SOVRA_JOB_PID:(\d+)/.exec(res.stdout);
   const pid = pidMatch ? Number(pidMatch[1]) : null;
   noteRemoteBackgroundJobStarted();
+  recordColabSessionBackgroundActivity(session);
   recordColabJob({
     jobId,
     name,

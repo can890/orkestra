@@ -15,6 +15,8 @@ import type { ColabGpuTier, ColabHardwareInfo } from './ssh';
 
 /** İlk çalışma alanının oturum adı; sonrakiler sovra-is-2, sovra-is-3 ... olur. */
 export const COLAB_WORK_SESSION = 'sovra-is';
+/** Darboğazda otomatik açılan geçici yedek makinelerin oturum adı öneki. */
+export const COLAB_AUTOSCALE_PREFIX = 'sovra-yedek';
 export const MAX_COLAB_WORK_SLOTS = 6;
 /** Yapay zekâ makinesinin çalışma alanı kimliği (ortak kullanımda birincil seçilebilir). */
 export const COLAB_MAIN_WORKSPACE_ID = 'main';
@@ -36,6 +38,8 @@ export interface ColabWorkSlotStatus {
   guardActive: boolean;
   startedAt: number | null;
   startBalance: number | null;
+  /** Darboğazda otomatik açılan geçici yedek makine mi (işi bitince kendiliğinden kapanır). */
+  autoScaled?: boolean;
   updatedAt: number;
 }
 
@@ -103,6 +107,7 @@ function normalizeSlot(raw: unknown): ColabWorkSlotStatus | null {
     id,
     session: session ?? id,
     active: r.active === true,
+    ...(r.autoScaled === true ? { autoScaled: true } : {}),
   };
 }
 
@@ -233,4 +238,20 @@ export function nextColabWorkSlotId(state: ColabWorkSlotsState = readColabWorkSl
     if (!used.has(id)) return id;
   }
   return `${COLAB_WORK_SESSION}-${Date.now()}`;
+}
+
+/** Darboğazda açılan yedek makine için kullanılmayan oturum adı (sovra-yedek-1, sovra-yedek-2...). */
+export function nextColabAutoScaleSlotId(
+  state: ColabWorkSlotsState = readColabWorkSlots()
+): string {
+  const used = new Set(
+    state.slots
+      .filter((s) => s.active || s.phase === 'starting' || s.phase === 'stopping')
+      .map((s) => s.id)
+  );
+  for (let n = 1; n < 100; n += 1) {
+    const id = `${COLAB_AUTOSCALE_PREFIX}-${n}`;
+    if (!used.has(id)) return id;
+  }
+  return `${COLAB_AUTOSCALE_PREFIX}-${Date.now()}`;
 }

@@ -949,12 +949,14 @@ describe('config persistence, clamping, and legacy state hydration', () => {
     const persisted = JSON.parse(readFileSync(configPath, 'utf8'));
     expect(persisted).toEqual({
       autoOffloadEnabled: false,
+      autoScaleEnabled: true,
       computeIdleTimeoutMinutes: 720,
       aiIdleTimeoutMinutes: 5,
       idleDefaultsVersion: 2,
     });
     expect(getColabComputeConfig()).toEqual({
       autoOffloadEnabled: false,
+      autoScaleEnabled: true,
       computeIdleTimeoutMinutes: 720,
       aiIdleTimeoutMinutes: 5,
     });

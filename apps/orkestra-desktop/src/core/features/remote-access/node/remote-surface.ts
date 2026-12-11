@@ -1722,6 +1722,7 @@ export const REMOTE_ALLOWED_PROCEDURES: Readonly<Record<string, Guard | null>> =
     z
       .object({
         autoOffloadEnabled: z.boolean().optional(),
+        autoScaleEnabled: z.boolean().optional(),
         computeIdleTimeoutMinutes: z.number().int().min(5).max(720).optional(),
         aiIdleTimeoutMinutes: z.number().int().min(5).max(720).optional(),
       })

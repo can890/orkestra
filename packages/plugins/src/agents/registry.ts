@@ -17,6 +17,7 @@ export {
   COLAB_MAIN_MEDIA_ROLE_MESSAGE,
   DEFAULT_AI_IDLE_MINUTES,
   DEFAULT_COMPUTE_IDLE_MINUTES,
+  deriveMeasuredMachineRates,
   endColabComputeJob,
   ensureColabQwenReady,
   ensureColabVmGuardian,
@@ -28,6 +29,7 @@ export {
   isStopMachineIntent,
   recordColabAiActivity,
   recordColabComputeActivity,
+  recordColabMachineRates,
   refreshColabMainHardware,
   refreshColabQwenStatus,
   resolveColabConfigPath,
@@ -138,6 +140,20 @@ export {
   COLAB_TOOLBOX_VERSION,
   ensureColabToolbox,
 } from './impl/qwen-colab/toolbox';
+
+export {
+  AUTO_SCALE_IDLE_GRACE_MS,
+  AUTO_SCALE_MACHINE_CANDIDATES,
+  AUTO_SCALE_MAX_WORKERS,
+  detectColabBottleneck,
+  ensureColabAutoScaleReaperRunning,
+  pickAutoScaleAccount,
+  reapIdleColabAutoScaledSlots,
+  stopColabAutoScaleReaper,
+  triggerColabAutoScaleBurst,
+  type ColabBottleneckDecision,
+  type ColabBottleneckSignals,
+} from './impl/qwen-colab/autoscaler';
 
 export { asAgentProviderId } from './types';
 export type { AgentProviderId } from './types';
