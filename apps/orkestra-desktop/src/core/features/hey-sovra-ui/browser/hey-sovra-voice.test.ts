@@ -853,6 +853,199 @@ describe('HeySovraVoiceRecorder — adaptif VAD zaman aşımı ve elle durdurma'
     expect(decodedSamples).toBeLessThanOrEqual(16_384 + 3_200);
     expect(decodedSamples).toBeGreaterThanOrEqual(16_384);
   });
+
+  it('verifySpeakerChunk verildiğinde getUserMedia autoGainControl: false ister, verilmediğinde true bırakır', async () => {
+    setupMockAudioEnv();
+    const getUserMedia = navigator.mediaDevices.getUserMedia as unknown as ReturnType<typeof vi.fn>;
+
+    const recorderWithoutLock = new HeySovraVoiceRecorder();
+    await recorderWithoutLock.start({ onComplete: vi.fn() });
+    expect(getUserMedia).toHaveBeenLastCalledWith({
+      audio: {
+        echoCancellation: true,
+        noiseSuppression: true,
+        autoGainControl: true,
+      },
+    });
+    recorderWithoutLock.cancel();
+
+    const recorderWithLock = new HeySovraVoiceRecorder();
+    await recorderWithLock.start({
+      verifySpeakerChunk: vi.fn(async () => 'owner' as const),
+      onComplete: vi.fn(),
+    });
+    expect(getUserMedia).toHaveBeenLastCalledWith({
+      audio: {
+        echoCancellation: true,
+        noiseSuppression: true,
+        autoGainControl: false,
+      },
+    });
+    recorderWithLock.cancel();
+  });
+
+  it('pending aşamasında kısık TV streaming metni tek başına speechConfirmed yapmaz ve bitişte son kontrol foreign ise onCancel ile iptal eder', async () => {
+    vi.useFakeTimers();
+    const { emitSamples } = setupMockAudioEnv();
+
+    const pushDictationChunk = vi.fn(async () => ({
+      success: true as const,
+      data: { text: 'televizyon reklamı', isEndpoint: false },
+    }));
+    const finishDictationStream = vi.fn(async () => ({
+      success: true as const,
+      data: { text: 'televizyon reklamı' },
+    }));
+    const cancelDictationStream = vi.fn(async () => {});
+    const streamingClient: StreamingDictationClient = {
+      startDictationStream: vi.fn(async () => ({
+        success: true as const,
+        data: { sessionId: 'stream-tv-pending', sampleRate: 16_000 },
+      })),
+      pushDictationChunk,
+      finishDictationStream,
+      cancelDictationStream,
+    };
+
+    const verifySpeakerChunk = vi.fn(async () => 'foreign' as const);
+    const speakerStates: Array<'pending' | 'owner' | 'foreign'> = [];
+    const onComplete = vi.fn();
+    const onCancel = vi.fn();
+    const recorder = new HeySovraVoiceRecorder();
+
+    await recorder.start({
+      streamingClient,
+      verifySpeakerChunk,
+      silenceStopMs: 500,
+      noSpeechTimeoutMs: 3_000,
+      onSpeakerStateChange: (state) => speakerStates.push(state),
+      onComplete,
+      onCancel,
+    });
+
+    // Eşik altında kısık TV sesi (< 0.018) ama Sherpa streaming metin üretiyor:
+    // toplam 2 x 4096 = 8192 örnek (< 12800 erken kontrol eşiği).
+    const quietTv = new Float32Array(4096).fill(0.008);
+    emitSamples(quietTv);
+    vi.advanceTimersByTime(150);
+    await Promise.resolve();
+    await Promise.resolve();
+    emitSamples(quietTv);
+    vi.advanceTimersByTime(200);
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(pushDictationChunk).toHaveBeenCalledTimes(2);
+    // Streaming metni tek başına speechConfirmed=true yapmadığı için silenceStopMs (500ms) sonra kayıt kapanmaz.
+    vi.advanceTimersByTime(700);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(recorder.isRecording).toBe(true);
+    expect(onComplete).not.toHaveBeenCalled();
+
+    // Kullanıcı/timeout kaydı bitirdiğinde pending olduğu için son verifySpeakerChunk çalışır -> foreign -> onCancel!
+    recorder.stop();
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(verifySpeakerChunk).toHaveBeenCalledTimes(1);
+    expect(speakerStates).toEqual(['foreign']);
+    expect(onComplete).not.toHaveBeenCalled();
+    expect(finishDictationStream).not.toHaveBeenCalled();
+    expect(cancelDictationStream).toHaveBeenCalledWith({ sessionId: 'stream-tv-pending' });
+    expect(onCancel).toHaveBeenCalledTimes(1);
+  });
+
+  it('owner doğrulandıktan sonra >= 0.5 sn (8000 örnek) yeni TV sesi birikip sessizlikle bitince son 1.0 sn kuyruk kontrolü TV metnini kırpar', async () => {
+    vi.useFakeTimers();
+    const { emitSamples } = setupMockAudioEnv();
+
+    let pushCount = 0;
+    const streamingClient: StreamingDictationClient = {
+      startDictationStream: vi.fn(async () => ({
+        success: true as const,
+        data: { sessionId: 'stream-tail-guard', sampleRate: 16_000 },
+      })),
+      pushDictationChunk: vi.fn(async () => {
+        pushCount += 1;
+        return {
+          success: true as const,
+          data: {
+            text:
+              pushCount <= 4
+                ? 'yarın hava nasıl'
+                : 'yarın hava nasıl son dakika spor haberleri',
+            isEndpoint: false,
+          },
+        };
+      }),
+      finishDictationStream: vi.fn(async () => ({
+        success: true as const,
+        data: { text: 'yarın hava nasıl son dakika spor haberleri' },
+      })),
+      cancelDictationStream: vi.fn(async () => {}),
+    };
+
+    // 1. erken kontrol -> owner, finalize öncesi son 1.0 sn kuyruk kontrolü -> foreign
+    const verdicts: Array<'owner' | 'foreign'> = ['owner', 'foreign'];
+    const verifySpeakerChunk = vi.fn(async () => verdicts.shift() ?? 'foreign');
+    const onComplete = vi.fn();
+    const recorder = new HeySovraVoiceRecorder();
+
+    await recorder.start({
+      streamingClient,
+      verifySpeakerChunk,
+      onComplete,
+    });
+
+    const speech = new Float32Array(4096);
+    for (let i = 0; i < speech.length; i += 1) {
+      speech[i] = i % 2 === 0 ? 0.14 : -0.14;
+    }
+
+    // 4 x 4096 = 16384 örnek -> owner doğrulanır (lastOwnerSamples = 16384)
+    for (let i = 0; i < 4; i += 1) {
+      emitSamples(speech);
+      vi.advanceTimersByTime(120);
+      await Promise.resolve();
+      await Promise.resolve();
+    }
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(verifySpeakerChunk).toHaveBeenCalledTimes(1);
+
+    // 2 x 4096 = +8192 örnek (>= 8000, < 9600 adım olduğu için periyodik kontrol tetiklenmez)
+    for (let i = 0; i < 2; i += 1) {
+      emitSamples(speech);
+      vi.advanceTimersByTime(120);
+      await Promise.resolve();
+      await Promise.resolve();
+    }
+    expect(verifySpeakerChunk).toHaveBeenCalledTimes(1);
+
+    // Sessizlik bitişinde son 1.0 sn kuyruk kontrolü çalışır -> foreign -> yalnızca sahibin metni + kırpılmış PCM
+    vi.advanceTimersByTime(650);
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(verifySpeakerChunk).toHaveBeenCalledTimes(2);
+    expect(streamingClient.finishDictationStream).not.toHaveBeenCalled();
+    expect(streamingClient.cancelDictationStream).toHaveBeenCalledWith({
+      sessionId: 'stream-tail-guard',
+    });
+    expect(onComplete).toHaveBeenCalledTimes(1);
+    const clip = onComplete.mock.calls[0]?.[0];
+    expect(clip).toMatchObject({
+      liveTranscript: 'yarın hava nasıl',
+      hadSpeech: true,
+      reason: 'silence',
+    });
+    const decodedSamples = atob(clip.pcm16Base64).length / 2;
+    expect(decodedSamples).toBeLessThanOrEqual(16_384 + 3_200);
+    expect(decodedSamples).toBeGreaterThanOrEqual(16_384);
+  });
 });
 
 describe('speaker-lock-check yardımcıları', () => {

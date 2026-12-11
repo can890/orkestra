@@ -3437,6 +3437,27 @@ describe('HeySovraService "yalnızca benim sesim"', () => {
     service.dispose();
   });
 
+  it('masaüstü ses klipleri (desktop ve wake-mac) kilit açıkken sahibin sesi değilse reddedilir', async () => {
+    const { service, daemon } = createSpeakerService({ enrolled: true });
+    await service.setSettings({ speakerLockEnabled: true });
+
+    const desktopOut = await service.processVoiceClip({
+      pcm16Base64: 'AAAAAAAAAAAAAAAAAAAAAA==',
+      mode: 'command',
+      source: 'desktop',
+    });
+    expect(desktopOut).toMatchObject({ transcript: '', wakeDetected: false, speakerRejected: true });
+
+    const wakeMacOut = await service.processVoiceClip({
+      pcm16Base64: 'AAAAAAAAAAAAAAAAAAAAAA==',
+      mode: 'wake-check',
+      source: 'wake-mac',
+    });
+    expect(wakeMacOut).toMatchObject({ transcript: '', wakeDetected: false, speakerRejected: true });
+    expect(daemon.verifySpeaker).toHaveBeenCalledTimes(2);
+    service.dispose();
+  });
+
   it('ses kaydı silinince kilit kapanır', async () => {
     const { service, daemon } = createSpeakerService({ enrolled: true });
     await service.setSettings({ speakerLockEnabled: true });

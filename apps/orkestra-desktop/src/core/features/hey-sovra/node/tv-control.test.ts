@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
+  DEFAULT_TV_ADB_TARGET,
   HeySovraEcosystemActions,
   readTvMediaSessionState,
   resolveTvAppTarget,
@@ -9,7 +10,7 @@ import {
 import { matchFastPath, matchTvMediaPlay } from './fast-path-router';
 
 const ADB = '/opt/homebrew/bin/adb';
-const TV = '192.168.1.172:5555';
+const TV = DEFAULT_TV_ADB_TARGET;
 const LAUNCHABLES = [
   'com.google.android.youtube.tv/com.google.android.apps.youtube.tv.activity.ShellActivity',
   'com.google.android.youtube.tvmusic/.activity.MainActivity',

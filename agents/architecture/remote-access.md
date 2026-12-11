@@ -206,7 +206,10 @@ cihaz iptal edilince silinir.
 Telefonun arka plan Hey Sovra uyandırma servisi (`HeySovraWakeService`), bildirim servisiyle aynı
 cihazda çakışmadan (`4409` düşmesi olmadan) bağlanabilmek için ayrı `heySovra` yardımcı kanalını
 kullanır. Bu kanal (`remote-surface.ts` `REMOTE_HEY_SOVRA_*`) yalnızca sıkı şema korumalı
-`heySovra.processVoiceClip` yordamını açar; canlı konu sunmaz (`REMOTE_HEY_SOVRA_TOPICS` boştur).
+`heySovra.processVoiceClip`, `heySovra.transcribePartial`, `heySovra.verifySpeaker`,
+`heySovra.sendMessage`, `heySovra.claimWake`, `heySovra.cancelListen`, `heySovra.getSyncSnapshot`,
+`heySovra.mergeSyncSnapshot`, `heySovra.resolveConfirmation` ve `heySovra.resolveAgentPermission`
+yordamlarını ve `heySovra.events` canlı akışını açar.
 Diğer tüm `heySovra.*`, `agentActivity.*`, `phoneControl.*` ve ana yüzey uç noktaları
 `UNKNOWN_PROCEDURE`/`UNKNOWN_TOPIC` ile reddedilir. Cihaz iptali (§8) bu kanalın oturumunu da
 `4403` ile kapatır.
@@ -217,7 +220,8 @@ Wear OS akıllı saat uygulaması (ör. Galaxy Watch 8 Classic), telefon üzerin
 eşleşme kaydıyla veya kendi eşleşmesiyle bağlandığında telefonun `heySovra` veya `notifications`
 servislerini `4409` ile düşürmemek için `heySovraWatch` yardımcı kanalını kullanır. Bu kanal
 (`remote-surface.ts` `REMOTE_HEY_SOVRA_WATCH_*`) yalnızca `heySovra.processVoiceClip`,
-`heySovra.sendMessage`, `heySovra.getState`, `heySovra.newConversation` ve `heySovra.setSettings`
+`heySovra.verifySpeaker`, `heySovra.sendMessage`, `heySovra.claimWake`, `heySovra.cancelListen`,
+`heySovra.getState`, `heySovra.newConversation` ve `heySovra.setSettings`
 yordamlarını ve biten görev bildirimlerini anında saate ulaştıran `heySovra.events` canlı akışını
 açar.
 
@@ -465,7 +469,7 @@ ve PTY, dosya okuma/yazma, ayar değiştirme, proje/görev oluşturma-silme, MCP
 | `heySovra.cancelListen` | `{channel?:"mobile"}?`; mobil Hey Sovra dinleme durumunu (`listening`/`wake-detected`) temiz biçimde boşta durumuna döndürür |
 | `heySovra.clearError` | `{channel?:"mobile"}?`; mobil Hey Sovra kanalındaki son hata bilgisini temizler |
 | `heySovra.setSettings` | `{autoSpeakReplies?, announceTaskCompletions?, taskAnnouncementMode?, atlasAccessEnabled?, autoRelistenOnClarify?, streamingTtsEnabled?, speakerLockEnabled?, speakerLockStrictness?, dispatchProvider?, dispatchModel?, dispatchEffort?, dispatchPermissionMode?, channel?:"mobile"}` (en az bir tercih zorunlu); uzak oturumda yalnızca izinli mobil tercihlerini değiştirir (arka plan servisi, görev kapsamı veya model ayarına izin verilmez) |
-| `heySovra.verifySpeaker` | `{pcm16Base64(16..2400000), sampleRate?(8000..48000)}`; ses klibini kayıtlı ses parmak iziyle doğrular (`enrollSpeaker` ve `clearSpeakerProfile` kapalıdır) |
+| `heySovra.verifySpeaker` | `{pcm16Base64(16..2400000), sampleRate?(8000..48000)}`; ses klibini kayıtlı ses parmak iziyle doğrular (`enrollSpeaker` ve `clearSpeakerProfile` kapalıdır). Arka plan `heySovra` ve `heySovraWatch` yardımcı kanallarında da sıkı şema korumasıyla açık (`notifications` kanalında kapalı) |
 | `heySovra.claimWake` | `{channel?:"mobile", source?, leaseMs?}`; cihazlar arası Tek Beyin uyandırma hakemliği (Mac daemon susturma ve çift yanıt engelleme). Arka plan `heySovra` yardımcı kanalında da açık |
 | `heySovra.suppressDaemon` | `{ms(500..60000)}`; Mac yerel uyandırma daemon'ını belirtilen süre boyunca geçici olarak susturur |
 | `heySovra.getSyncSnapshot` | yok; sır ve ses baytı içermeyen Tek Beyin konuşma ve görev eşitleme anlık görüntüsünü döner. Arka plan `heySovra` yardımcı kanalında da açık |

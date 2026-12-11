@@ -205,18 +205,57 @@ class SpeakerGate:
 
     def score_samples(self, samples) -> float | None:  # type: ignore[no-untyped-def]
         """Float32 [-1,1] 16 kHz mono ses için benzerlik puanı; karar verilemiyorsa None."""
-        if self.centroid is None or self.samples is None:
+        if self.centroid is None:
             return None
         voiced = voiced_samples(samples, self.np)
         if len(voiced) < int(MIN_VOICED_SEC * SAMPLE_RATE):
             return None
         emb = self.embed(voiced)
         by_centroid = float(emb @ self.centroid)
-        return round(by_centroid, 3)
+        score = by_centroid
+        if self.samples is not None and len(self.samples) > 0:
+            sample_sims = self.np.atleast_1d(self.samples @ emb)
+            if sample_sims.size > 0:
+                top_k = min(3, int(sample_sims.size))
+                top_k_mean = float(self.np.sort(sample_sims)[-top_k:].mean())
+                score = 0.70 * by_centroid + 0.30 * top_k_mean
+        return round(score, 3)
 
     def score_pcm16(self, pcm: bytes) -> float | None:
         samples = self.np.frombuffer(pcm, dtype=self.np.int16).astype(self.np.float32) / 32768.0
         return self.score_samples(samples)
+
+    def verify_pcm16(self, pcm: bytes, threshold: float) -> tuple[bool, float | None]:
+        """PCM16 sesi doğrular; >= 1.6 sn kliplerde hem tüm klibi hem pencereleri kontrol eder."""
+        samples = self.np.frombuffer(pcm, dtype=self.np.int16).astype(self.np.float32) / 32768.0
+        whole_score = self.score_samples(samples)
+        if whole_score is None:
+            return False, None
+
+        dur_sec = len(samples) / SAMPLE_RATE
+        if dur_sec < 1.6:
+            return whole_score >= threshold, whole_score
+
+        # Hızlı doğrulama (<30 ms) için en fazla ~4 pencere (baş, orta, kuyruk) değerlendir.
+        win_sec = 1.0
+        stride_sec = max(0.8, (dur_sec - win_sec) / 3.0)
+        segments = self.score_segments(samples, win_sec=win_sec, stride_sec=stride_sec)
+        scored_windows = [sc for _, _, sc in segments if sc is not None]
+        if not scored_windows:
+            return whole_score >= threshold, whole_score
+
+        owner_wins = sum(1 for sc in scored_windows if sc >= threshold)
+        foreign_wins = len(scored_windows) - owner_wins
+        tail_score = scored_windows[-1]
+
+        if owner_wins == 0:
+            return False, round(min(whole_score, max(scored_windows)), 3)
+        if foreign_wins > owner_wins:
+            median_win = float(self.np.median(scored_windows))
+            return False, round(min(whole_score, median_win), 3)
+        if tail_score < threshold:
+            return False, round(min(whole_score, tail_score), 3)
+        return whole_score >= threshold, whole_score
 
     def score_frames(self, frames: list[bytes]) -> float | None:
         return self.score_pcm16(b"".join(frames))
@@ -274,8 +313,8 @@ class SpeakerGate:
         frames: list[bytes],
         threshold: float,
         frame_ms: int = 100,
-        win_sec: float = 1.0,
-        stride_sec: float = 0.4,
+        win_sec: float = 0.85,
+        stride_sec: float = 0.3,
     ) -> tuple[list[bytes], bool, float | None]:
         """Klipteki yalnız kayıtlı kullanıcıya ait kareleri ayıklar; TV/yabancı kuyrukları keser.
 
@@ -283,7 +322,7 @@ class SpeakerGate:
         """
         if not frames:
             return [], False, None
-        if self.centroid is None or self.samples is None:
+        if self.centroid is None:
             return list(frames), False, None
 
         frame_sec = max(0.01, frame_ms / 1000.0)
@@ -314,6 +353,7 @@ class SpeakerGate:
 
         n_frames = len(frames)
         owner_cnt = [0] * n_frames
+        foreign_cnt = [0] * n_frames
         strong_foreign_cnt = [0] * n_frames
         strong_foreign_cutoff = threshold - 0.05
 
@@ -323,27 +363,36 @@ class SpeakerGate:
                 if s <= tm <= e:
                     owner_cnt[idx] += 1
             for s, e, sc in foreign_windows:
-                if sc < strong_foreign_cutoff and s <= tm <= e:
-                    strong_foreign_cnt[idx] += 1
+                if s <= tm <= e:
+                    foreign_cnt[idx] += 1
+                    if sc < strong_foreign_cutoff:
+                        strong_foreign_cnt[idx] += 1
 
-        keep = [owner_cnt[i] > 0 for i in range(n_frames)]
+        keep = [owner_cnt[i] > 0 and foreign_cnt[i] <= owner_cnt[i] for i in range(n_frames)]
 
-        # İki kullanıcı bölgesi arasındaki kısa (<0.8 sn) duraksamaları köprüle.
+        # İki kullanıcı bölgesi arasındaki kısa (<0.8 sn) duraksamaları köprüle;
+        # ancak aralıkta yabancı pencere baskınsa asla köprüleme yapma.
         max_gap_frames = max(1, int(round(0.8 / frame_sec)))
         kept_indices = [i for i, flag in enumerate(keep) if flag]
         for prev_i, next_i in zip(kept_indices, kept_indices[1:]):
             gap = next_i - prev_i - 1
             if 0 < gap < max_gap_frames:
-                for j in range(prev_i + 1, next_i):
-                    keep[j] = True
+                if not any(
+                    foreign_cnt[j] > owner_cnt[j] for j in range(prev_i + 1, next_i)
+                ):
+                    for j in range(prev_i + 1, next_i):
+                        keep[j] = True
 
-        # Baş ve sondaki açıkça yabancı/TV pencerelerinin baskın olduğu sınır karelerini kırp.
+        # Baş ve sondaki yabancı/TV pencerelerinin baskın olduğu sınır karelerini kırp.
         min_keep_strict = min(n_frames, max(1, int(round(MIN_VOICED_SEC / frame_sec))))
         min_keep_tied = min(n_frames, max(min_keep_strict, int(round(0.8 / frame_sec))))
         kept_count = sum(keep)
 
         def _should_trim_edge(idx: int) -> bool:
-            if strong_foreign_cnt[idx] > owner_cnt[idx] and kept_count > min_keep_strict:
+            if (
+                (foreign_cnt[idx] > owner_cnt[idx] or strong_foreign_cnt[idx] > owner_cnt[idx])
+                and kept_count > min_keep_strict
+            ):
                 return True
             if (
                 strong_foreign_cnt[idx] > 0
@@ -532,12 +581,15 @@ def serve_loop(gate: SpeakerGate, stdin=None, stdout=None) -> int:  # type: igno
                 continue
 
             try:
-                score = gate.score_pcm16(pcm)
+                if hasattr(gate, "verify_pcm16"):
+                    verified, score = gate.verify_pcm16(pcm, threshold)
+                else:
+                    score = gate.score_pcm16(pcm)
+                    verified = score is not None and score >= threshold
             except Exception as exc:
                 emit({"ok": False, "error": str(exc)})
                 continue
 
-            verified = score is not None and score >= threshold
             emit(
                 {
                     "ok": True,
@@ -633,8 +685,7 @@ def main(argv: list[str]) -> int:
             _emit({"ok": False, "error": "Ses parmak izi yok."})
             return 1
         pcm = sys.stdin.buffer.read()
-        score = gate.score_pcm16(pcm)
-        verified = score is not None and score >= args.threshold
+        verified, score = gate.verify_pcm16(pcm, args.threshold)
         _emit(
             {
                 "ok": True,

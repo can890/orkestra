@@ -1907,6 +1907,7 @@ export const REMOTE_NOTIFICATIONS_TOPICS: ReadonlySet<string> = new Set(['agentA
 export const REMOTE_HEY_SOVRA_PROCEDURES: ReadonlySet<string> = new Set([
   'heySovra.processVoiceClip',
   'heySovra.transcribePartial',
+  'heySovra.verifySpeaker',
   'heySovra.sendMessage',
   'heySovra.claimWake',
   'heySovra.cancelListen',
@@ -1924,6 +1925,7 @@ export const REMOTE_HEY_SOVRA_TOPICS: ReadonlySet<string> = new Set(['heySovra.e
  */
 export const REMOTE_HEY_SOVRA_WATCH_PROCEDURES: ReadonlySet<string> = new Set([
   'heySovra.processVoiceClip',
+  'heySovra.verifySpeaker',
   'heySovra.sendMessage',
   'heySovra.claimWake',
   'heySovra.cancelListen',

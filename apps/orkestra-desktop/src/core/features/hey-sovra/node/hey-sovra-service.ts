@@ -3337,15 +3337,21 @@ export class HeySovraService {
     input: HeySovraProcessVoiceClipInput
   ): Promise<HeySovraProcessVoiceClipOutput> {
     const channel = resolveChannelForSource(input.source);
-    // Telefon/saatten gelen ses sahibin sesine benzemiyorsa (TV / başka biri) hiç işlenmez.
-    if (input.device || input.source === 'wake-mobile') {
+    // Telefon/saat ve masaüstünden gelen ses sahibin sesine benzemiyorsa (TV / başka biri) hiç işlenmez.
+    if (
+      input.device ||
+      input.source === 'wake-mobile' ||
+      input.source === 'desktop' ||
+      input.source === 'wake-mac'
+    ) {
       await this.ensureHydrated();
       if (
-        await this.isForeignSpeaker(
+        this.speakerLockActive() &&
+        (await this.isForeignSpeaker(
           input.pcm16Base64,
           input.sampleRate,
-          `${input.mode} (${input.device ?? 'mobil'})`
-        )
+          `${input.mode} (${input.device ?? (input.source === 'wake-mobile' ? 'mobil' : input.source)})`
+        ))
       ) {
         return {
           transcript: '',
