@@ -32,6 +32,9 @@ import {
   heySovraSpeakerLockStrictnessSchema,
   heySovraSuppressDaemonInputSchema,
   heySovraSyncSnapshotSchema,
+  heySovraVacuumActionInputSchema,
+  heySovraVacuumQrPollInputSchema,
+  heySovraVacuumSaveManualInputSchema,
 } from '@core/features/hey-sovra/api/contract';
 import {
   phoneHelloInputSchema,
@@ -1511,6 +1514,13 @@ const heySovraResolveAgentPermissionRemoteInput = z
   .strict();
 
 const heySovraCaptureContextRemoteInput = z.undefined().optional();
+const heySovraVacuumGetConfigRemoteInput = z
+  .object({ scanLan: z.boolean().optional() })
+  .strict()
+  .optional();
+const heySovraVacuumSelectDeviceRemoteInput = z
+  .object({ did: z.string().min(1).max(64) })
+  .strict();
 
 const heySovraClaimWakeRemoteInput = z
   .object({
@@ -1846,6 +1856,13 @@ export const REMOTE_ALLOWED_PROCEDURES: Readonly<Record<string, Guard | null>> =
   'heySovra.resolveAgentPermission': guardWith(heySovraResolveAgentPermissionRemoteInput),
   'heySovra.captureScreenContext': guardWith(heySovraCaptureContextRemoteInput),
   'heySovra.readClipboardContext': guardWith(heySovraCaptureContextRemoteInput),
+  'heySovra.vacuumGetConfig': guardWith(heySovraVacuumGetConfigRemoteInput),
+  'heySovra.vacuumStartQrPairing': guardWith(heySovraCaptureContextRemoteInput),
+  'heySovra.vacuumPollQrPairing': guardWith(heySovraVacuumQrPollInputSchema.strict()),
+  'heySovra.vacuumSelectDevice': guardWith(heySovraVacuumSelectDeviceRemoteInput),
+  'heySovra.vacuumSaveManualConfig': guardWith(heySovraVacuumSaveManualInputSchema.strict()),
+  'heySovra.vacuumClearConfig': guardWith(heySovraCaptureContextRemoteInput),
+  'heySovra.vacuumAction': guardWith(heySovraVacuumActionInputSchema.strict()),
 };
 
 /**

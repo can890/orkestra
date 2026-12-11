@@ -474,6 +474,13 @@ ve PTY, dosya okuma/yazma, ayar değiştirme, proje/görev oluşturma-silme, MCP
 | `heySovra.resolveAgentPermission` | `{requestId, conversationId, approved, channel?:"mobile"}`; bekleyen ajan izin isteğini onaylar veya reddeder (`channel` her zaman `"mobile"` zorlanır). Arka plan `heySovra` yardımcı kanalında da açık |
 | `heySovra.captureScreenContext` | yok; masaüstü ekranından küçültülmüş güvenli ekran görüntüsü eki yakalar |
 | `heySovra.readClipboardContext` | yok; masaüstü panosundaki metin veya görseli güvenli ek olarak okur |
+| `heySovra.vacuumGetConfig` | `{scanLan?}?`; kayıtlı akıllı süpürge özetini (ham token gizli) ve ev ağı adayını döner |
+| `heySovra.vacuumStartQrPairing` | yok; Xiaomi Cloud QR / bağlantı giriş oturumu başlatır |
+| `heySovra.vacuumPollQrPairing` | `{sessionId}`; devam eden Xiaomi eşleştirme durumunu sorgular |
+| `heySovra.vacuumSelectDevice` | `{did}`; Xiaomi hesabından dönen cihazlar arasında süpürgeyi seçer |
+| `heySovra.vacuumSaveManualConfig` | `{ip, token, name?, model?}`; yerel IP ve 32 hex cihaz anahtarıyla süpürgeyi kaydeder |
+| `heySovra.vacuumClearConfig` | yok; kayıtlı süpürge bağlantısını kaldırır |
+| `heySovra.vacuumAction` | `{action, fanLevel?, mopMode?, waterLevel?}`; yerel ağ üzerinden süpürge komutu yürütür |
 | `agentActivity.getSnapshot` | Ajan etkinliği snapshot'ı (yalnızca uzak yüzeyde; §4.5). Arka plan `notifications` kanalında da açık |
 | `phoneControl.hello` | **Yalnızca `notifications` kanalında**, oturum başına (§4.5, `phone-control.md` §3.2): `{enabled, accessibility, device?:{model, android, width, height, scale}}` → `{accepted}` |
 | `phoneControl.respond` | **Yalnızca `notifications` kanalında**, oturum başına (§4.5, `phone-control.md` §3.3): `{id, ok:true, text?, image?}` ya da `{id, ok:false, error}`; `text` ≤ 64 KiB, `error` ≤ 2 KiB, `image.data` ≤ 4 MiB base64. Bilinmeyen `id` → `{accepted:false}` |
