@@ -3,10 +3,11 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { render } from 'vitest-browser-react';
 import { HeySovraDock } from './hey-sovra-dock';
 import {
+  createFreeDockPosition,
   HEY_SOVRA_ORB_SIZE,
   HEY_SOVRA_SNAP_TRANSITION,
+  HEY_SOVRA_TOP_SAFE_MARGIN,
   resolveDockAnchorCenter,
-  snapCenterToNearestEdge,
 } from './hey-sovra-orb';
 import {
   HeySovraAudioPlayer,
@@ -839,13 +840,27 @@ describe('HeySovraDock — yüzen mini küre ve kompakt sohbet paneli', () => {
     });
   });
 
-  it('gerçek Sovra logosunu render eder, boşta sağ kenarda yarım görünür ve hover ile tamamen açılır', async () => {
+  it('gerçek Sovra logosunu render eder, boşta kenara gizlenmeden %100 görünür ve hover ile yer değiştirmeden açılır', async () => {
     const screen = await render(<HeySovraDock />);
 
+    const dockEl = screen.container.querySelector(
+      '[data-testid="hey-sovra-orb-dock"]'
+    ) as HTMLDivElement | null;
     const orb = screen.getByTestId('hey-sovra-orb');
+    const orbEl = orb.element() as HTMLButtonElement;
     await expect.element(orb).toBeVisible();
     await expect.element(orb).toHaveAttribute('data-dock-edge', 'right');
-    await expect.element(orb).toHaveAttribute('data-peek-state', 'peek');
+    await expect.element(orb).toHaveAttribute('data-peek-state', 'visible');
+
+    // Başlık çubuğuyla çakışmaması için no-drag ve z-50 garantili olmalı.
+    expect(dockEl?.className).toContain('z-50');
+    expect(dockEl?.className).toContain('hey-sovra-no-drag');
+    expect(orbEl.className).toContain('hey-sovra-no-drag');
+
+    const beforeRect = orbEl.getBoundingClientRect();
+    expect(beforeRect.left).toBeGreaterThanOrEqual(11);
+    expect(beforeRect.right).toBeLessThanOrEqual(window.innerWidth - 11);
+    expect(beforeRect.top).toBeGreaterThanOrEqual(HEY_SOVRA_TOP_SAFE_MARGIN - 1);
 
     const orbLogo = screen.container.querySelector(
       '[data-testid="hey-sovra-orb"] img[data-testid="hey-sovra-logo"]'
@@ -856,11 +871,15 @@ describe('HeySovraDock — yüzen mini küre ve kompakt sohbet paneli', () => {
     await orb.hover();
 
     await vi.waitFor(() => {
-      expect(screen.container.querySelector('[data-testid="hey-sovra-orb"]')?.getAttribute('data-peek-state')).toBe(
-        'expanded'
-      );
+      expect(
+        screen.container.querySelector('[data-testid="hey-sovra-orb"]')?.getAttribute('data-peek-state')
+      ).toBe('expanded');
       expect(screen.container.textContent).toContain('Hey Sovra');
     });
+
+    // Hover'da sağ kenar sabit kalmalı (fare hedefi kaçmamalı).
+    const afterHoverRect = orbEl.getBoundingClientRect();
+    expect(Math.abs(afterHoverRect.right - beforeRect.right)).toBeLessThanOrEqual(2);
 
     await orb.click();
     await vi.waitFor(() => {
@@ -872,18 +891,23 @@ describe('HeySovraDock — yüzen mini küre ve kompakt sohbet paneli', () => {
     });
   });
 
-  it('sol kenara yakın sürükleyip bırakınca en yakın kenara (left) yapışır ve paneli ekran sınırları içinde açar', async () => {
+  it('ekranın herhangi bir yerine sürüklenince bırakıldığı yerde kalır, üst başlık çubuğunun altına kelepçelenir ve paneli sınırlar içinde açar', async () => {
     const screen = await render(<HeySovraDock />);
 
+    const dockEl = screen.container.querySelector(
+      '[data-testid="hey-sovra-orb-dock"]'
+    ) as HTMLDivElement | null;
     const orbEl = screen.container.querySelector(
       '[data-testid="hey-sovra-orb"]'
     ) as HTMLButtonElement | null;
+    expect(dockEl).not.toBeNull();
     expect(orbEl).not.toBeNull();
-    expect(orbEl?.getAttribute('data-dock-edge')).toBe('right');
 
     const rect = orbEl!.getBoundingClientRect();
-    const startX = Math.max(10, Math.min(window.innerWidth - 4, rect.left + 8));
-    const startY = Math.max(10, Math.min(window.innerHeight - 10, rect.top + rect.height / 2));
+    const startX = rect.left + rect.width / 2;
+    const startY = rect.top + rect.height / 2;
+    const freeX = Math.round(window.innerWidth * 0.34);
+    const freeY = Math.round(window.innerHeight * 0.42);
 
     orbEl!.dispatchEvent(
       new PointerEvent('pointerdown', {
@@ -894,32 +918,88 @@ describe('HeySovraDock — yüzen mini küre ve kompakt sohbet paneli', () => {
         clientY: startY,
       })
     );
-    orbEl!.dispatchEvent(
+    window.dispatchEvent(
       new PointerEvent('pointermove', {
         bubbles: true,
         button: 0,
         pointerId: 1,
-        clientX: 28,
-        clientY: Math.round(window.innerHeight * 0.45),
+        clientX: freeX,
+        clientY: freeY,
       })
     );
-    orbEl!.dispatchEvent(
+    window.dispatchEvent(
       new PointerEvent('pointerup', {
         bubbles: true,
         button: 0,
         pointerId: 1,
-        clientX: 28,
-        clientY: Math.round(window.innerHeight * 0.45),
+        clientX: freeX,
+        clientY: freeY,
       })
     );
 
+    const viewport = {
+      width: Math.max(320, window.innerWidth),
+      height: Math.max(320, window.innerHeight),
+    };
+    const expectedPos = createFreeDockPosition(freeX, freeY, viewport);
+    const expectedCenter = resolveDockAnchorCenter(expectedPos, viewport);
+    const half = HEY_SOVRA_ORB_SIZE / 2;
+
     await vi.waitFor(() => {
-      expect(orbEl?.getAttribute('data-dock-edge')).toBe('left');
+      const match = dockEl!.style.transform.match(
+        /^translate3d\(([-\d.]+)px,\s*([-\d.]+)px,\s*0(?:px)?\)$/
+      );
+      expect(match).not.toBeNull();
+      expect(Number(match![1])).toBeCloseTo(expectedCenter.x - half, 1);
+      expect(Number(match![2])).toBeCloseTo(expectedCenter.y - half, 1);
     });
 
     const saved = window.localStorage.getItem('hey-sovra-dock-position-v2');
     expect(saved).not.toBeNull();
-    expect(JSON.parse(saved!) as { edge: string }).toMatchObject({ edge: 'left' });
+    const parsedSaved = JSON.parse(saved!) as {
+      edge: string;
+      xRatio?: number;
+      yRatio?: number;
+    };
+    expect(parsedSaved.xRatio).toBeCloseTo(expectedPos.xRatio!, 2);
+    expect(parsedSaved.yRatio).toBeCloseTo(expectedPos.yRatio!, 2);
+
+    // Üst başlık çubuğunun içine (clientY = 4) sürüklemeye çalışınca top >= 52px altında kalmalı.
+    orbEl!.dispatchEvent(
+      new PointerEvent('pointerdown', {
+        bubbles: true,
+        button: 0,
+        pointerId: 2,
+        clientX: expectedCenter.x,
+        clientY: expectedCenter.y,
+      })
+    );
+    window.dispatchEvent(
+      new PointerEvent('pointermove', {
+        bubbles: true,
+        button: 0,
+        pointerId: 2,
+        clientX: Math.round(window.innerWidth * 0.5),
+        clientY: 4,
+      })
+    );
+    window.dispatchEvent(
+      new PointerEvent('pointerup', {
+        bubbles: true,
+        button: 0,
+        pointerId: 2,
+        clientX: Math.round(window.innerWidth * 0.5),
+        clientY: 4,
+      })
+    );
+
+    await vi.waitFor(() => {
+      const topMatch = dockEl!.style.transform.match(
+        /^translate3d\(([-\d.]+)px,\s*([-\d.]+)px,\s*0(?:px)?\)$/
+      );
+      expect(topMatch).not.toBeNull();
+      expect(Number(topMatch![2])).toBeGreaterThanOrEqual(HEY_SOVRA_TOP_SAFE_MARGIN);
+    });
 
     await screen.getByTestId('hey-sovra-orb').click();
     await vi.waitFor(() => {
@@ -927,16 +1007,15 @@ describe('HeySovraDock — yüzen mini küre ve kompakt sohbet paneli', () => {
         '[data-testid="hey-sovra-panel"]'
       ) as HTMLElement | null;
       expect(panel).not.toBeNull();
-      expect(panel?.getAttribute('data-dock-edge')).toBe('left');
       const panelRect = panel!.getBoundingClientRect();
       expect(panelRect.left).toBeGreaterThanOrEqual(15);
       expect(panelRect.right).toBeLessThanOrEqual(window.innerWidth - 15);
-      expect(panelRect.top).toBeGreaterThanOrEqual(15);
+      expect(panelRect.top).toBeGreaterThanOrEqual(HEY_SOVRA_TOP_SAFE_MARGIN - 1);
       expect(panelRect.bottom).toBeLessThanOrEqual(window.innerHeight - 15);
     });
   });
 
-  it('sürükleme sırasında ara pointermove adımlarında anında fare koordinatına taşınır ve bırakınca SNAP_TRANSITION ile kenara yapışır', async () => {
+  it('sürükleme sırasında ara pointermove adımlarında anında fare koordinatına taşınır ve bırakınca serbest konumda oturur', async () => {
     currentState = {
       ...DEFAULT_HEY_SOVRA_STATE,
       wakeWordEnabled: true,
@@ -960,8 +1039,8 @@ describe('HeySovraDock — yüzen mini küre ve kompakt sohbet paneli', () => {
 
     const half = HEY_SOVRA_ORB_SIZE / 2;
     const rect = orbEl!.getBoundingClientRect();
-    const startX = Math.max(10, Math.min(window.innerWidth - 4, rect.left + 8));
-    const startY = Math.max(10, Math.min(window.innerHeight - 10, rect.top + rect.height / 2));
+    const startX = rect.left + rect.width / 2;
+    const startY = rect.top + rect.height / 2;
 
     orbEl!.dispatchEvent(
       new PointerEvent('pointerdown', {
@@ -975,7 +1054,10 @@ describe('HeySovraDock — yüzen mini küre ve kompakt sohbet paneli', () => {
 
     // 1. ara adım (alt piksel koordinat, kabarcıklanmayan buton olayı)
     const mid1X = Math.min(window.innerWidth - half - 20, Math.max(half + 20, 220.5));
-    const mid1Y = Math.min(window.innerHeight - half - 20, Math.max(half + 20, 180.25));
+    const mid1Y = Math.min(
+      window.innerHeight - half - 20,
+      Math.max(HEY_SOVRA_TOP_SAFE_MARGIN + half + 20, 180.25)
+    );
     orbEl!.dispatchEvent(
       new PointerEvent('pointermove', {
         bubbles: false,
@@ -1001,8 +1083,11 @@ describe('HeySovraDock — yüzen mini küre ve kompakt sohbet paneli', () => {
     });
 
     // 2. ara adım (window üzerinden gelen hızlı fare hareketi)
-    const mid2X = Math.min(window.innerWidth - half - 20, Math.max(half + 20, 110.5));
-    const mid2Y = Math.min(window.innerHeight - half - 20, Math.max(half + 20, 240.75));
+    const mid2X = Math.min(window.innerWidth - half - 20, Math.max(half + 20, 195.5));
+    const mid2Y = Math.min(
+      window.innerHeight - half - 20,
+      Math.max(HEY_SOVRA_TOP_SAFE_MARGIN + half + 20, 240.75)
+    );
     window.dispatchEvent(
       new PointerEvent('pointermove', {
         bubbles: true,
@@ -1018,7 +1103,7 @@ describe('HeySovraDock — yüzen mini küre ve kompakt sohbet paneli', () => {
       new RegExp(`^translate3d\\(${mid2X - half}px,\\s*${mid2Y - half}px,\\s*0(?:px)?\\)$`)
     );
 
-    // Bırakma: en yakın kenara SNAP_TRANSITION ile mıknatıs gibi yapışır
+    // Bırakma: kenara yapışmaz, bırakıldığı serbest koordinatta oturur
     window.dispatchEvent(
       new PointerEvent('pointerup', {
         bubbles: true,
@@ -1033,65 +1118,66 @@ describe('HeySovraDock — yüzen mini küre ve kompakt sohbet paneli', () => {
       width: Math.max(320, window.innerWidth),
       height: Math.max(320, window.innerHeight),
     };
-    const expectedSnap = snapCenterToNearestEdge(mid2X, mid2Y, viewport);
-    const expectedCenter = resolveDockAnchorCenter(expectedSnap, viewport);
+    const expectedPos = createFreeDockPosition(mid2X, mid2Y, viewport);
+    const expectedCenter = resolveDockAnchorCenter(expectedPos, viewport);
 
     expect(dockEl!.style.transition).toBe(HEY_SOVRA_SNAP_TRANSITION);
-    const snapMatch = dockEl!.style.transform.match(
+    const dropMatch = dockEl!.style.transform.match(
       /^translate3d\(([-\d.]+)px,\s*([-\d.]+)px,\s*0(?:px)?\)$/
     );
-    expect(snapMatch).not.toBeNull();
-    expect(Number(snapMatch![1])).toBeCloseTo(expectedCenter.x - half, 2);
-    expect(Number(snapMatch![2])).toBeCloseTo(expectedCenter.y - half, 2);
+    expect(dropMatch).not.toBeNull();
+    expect(Number(dropMatch![1])).toBeCloseTo(expectedCenter.x - half, 2);
+    expect(Number(dropMatch![2])).toBeCloseTo(expectedCenter.y - half, 2);
 
     await vi.waitFor(() => {
       expect(dockEl!.getAttribute('data-dragging')).toBe('false');
-      expect(dockEl!.getAttribute('data-dock-edge')).toBe(expectedSnap.edge);
+      expect(dockEl!.getAttribute('data-dock-edge')).toBe(expectedPos.edge);
       expect(orbEl!.className).toContain('backdrop-blur-xl');
-      expect(dockEl!.style.transition).toBe(HEY_SOVRA_SNAP_TRANSITION);
     });
+  });
 
-    // Aynı kenara doğru biraz sürükleyip geri bırakınca da SNAP_TRANSITION ile geri kayar
-    const sameEdgeStartX = Math.max(10, expectedCenter.x);
-    const sameEdgeStartY = Math.max(10, expectedCenter.y);
-    const sameEdgeDragX = Math.min(window.innerWidth - half - 20, half + 44);
-    const sameEdgeDragY = sameEdgeStartY;
-
-    orbEl!.dispatchEvent(
-      new PointerEvent('pointerdown', {
-        bubbles: true,
-        button: 0,
-        pointerId: 8,
-        clientX: sameEdgeStartX,
-        clientY: sameEdgeStartY,
-      })
+  it('eski { edge: top, ratio } localStorage kaydını güvenli başlık çubuğu altı konuma otomatik yükseltir ve konuşmacı kilidini manuel kayıtta da uygular', async () => {
+    window.localStorage.setItem(
+      'hey-sovra-dock-position-v2',
+      JSON.stringify({ edge: 'top', ratio: 0.5 })
     );
-    window.dispatchEvent(
-      new PointerEvent('pointermove', {
-        bubbles: true,
-        button: 0,
-        pointerId: 8,
-        clientX: sameEdgeDragX,
-        clientY: sameEdgeDragY,
-      })
-    );
-    expect(dockEl!.style.transition).toBe('none');
+    currentState = {
+      ...DEFAULT_HEY_SOVRA_STATE,
+      speakerLockEnabled: true,
+      speakerEnrolled: true,
+    };
+    const captured: { current: VoiceRecorderOptions | null } = { current: null };
+    const fakeRecorder = {
+      isRecording: false,
+      start: vi.fn(async (options: VoiceRecorderOptions) => {
+        captured.current = options;
+        return true;
+      }),
+      stop: vi.fn(),
+      cancel: vi.fn(),
+    } as unknown as HeySovraVoiceRecorder;
 
-    window.dispatchEvent(
-      new PointerEvent('pointerup', {
-        bubbles: true,
-        button: 0,
-        pointerId: 8,
-        clientX: sameEdgeDragX,
-        clientY: sameEdgeDragY,
-      })
-    );
+    const screen = await render(<HeySovraDock defaultOpen voiceRecorder={fakeRecorder} />);
 
-    expect(dockEl!.style.transition).toBe(HEY_SOVRA_SNAP_TRANSITION);
+    const dockEl = screen.container.querySelector(
+      '[data-testid="hey-sovra-orb-dock"]'
+    ) as HTMLDivElement | null;
+    expect(dockEl).not.toBeNull();
+    const match = dockEl!.style.transform.match(
+      /^translate3d\(([-\d.]+)px,\s*([-\d.]+)px,\s*0(?:px)?\)$/
+    );
+    expect(match).not.toBeNull();
+    expect(Number(match![2])).toBeGreaterThanOrEqual(HEY_SOVRA_TOP_SAFE_MARGIN);
+
     await vi.waitFor(() => {
-      expect(dockEl!.getAttribute('data-dragging')).toBe('false');
-      expect(dockEl!.style.transition).toBe(HEY_SOVRA_SNAP_TRANSITION);
+      expect(getStateSpy).toHaveBeenCalled();
     });
+
+    await screen.getByTestId('hey-sovra-mic-button').click();
+    await vi.waitFor(() => {
+      expect(captured.current).not.toBeNull();
+    });
+    expect(typeof captured.current?.verifySpeakerChunk).toBe('function');
   });
 
   it('biten cevapları otomatik söyle anahtarı setSettings({ announceTaskCompletions: false, channel: desktop }) çağırır', async () => {

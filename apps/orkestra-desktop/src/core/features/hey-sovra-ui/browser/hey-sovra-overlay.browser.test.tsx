@@ -201,7 +201,10 @@ describe('HeySovraOverlayApp', () => {
 
     await vi.waitFor(() => {
       expect(card?.getAttribute('data-visible')).toBe('true');
+      expect(card?.getAttribute('data-surface-mode')).toBe('compact');
       expect(screen.container.textContent).toContain('Dinliyorum…');
+      // Aşama 1 kompakt Siri kapsülünde ağır başlık/sohbet kutusu görünmez
+      expect(screen.container.querySelector('[data-testid="hey-sovra-overlay-send"]')).toBeNull();
     });
 
     // Kart üzerine gelince tıklama geçirgenliği kapanır, ayrılınca tekrar açılır
@@ -212,6 +215,12 @@ describe('HeySovraOverlayApp', () => {
     card?.dispatchEvent(new MouseEvent('mouseout', { bubbles: true, relatedTarget: document.body }));
     await vi.waitFor(() => {
       expect(setIgnoreMouseSpy).toHaveBeenLastCalledWith(true);
+    });
+
+    // Klavyeyle yazma düğmesine basınca Aşama 2 Siri cevap/yazma kartına genişler
+    await screen.getByTestId('hey-sovra-overlay-expand-composer').click();
+    await vi.waitFor(() => {
+      expect(card?.getAttribute('data-surface-mode')).toBe('expanded');
     });
 
     const inputEl = screen.getByLabelText("Sovra'ya mesaj yaz");
@@ -316,6 +325,7 @@ describe('HeySovraOverlayApp', () => {
       expect(getStateSpy).toHaveBeenCalled();
     });
 
+    await screen.getByTestId('hey-sovra-overlay-expand-composer').click();
     const inputEl = screen.getByLabelText("Sovra'ya mesaj yaz");
     await inputEl.fill('tamam kapat');
     await screen.getByTestId('hey-sovra-overlay-send').click();
@@ -504,7 +514,7 @@ describe('HeySovraOverlayApp', () => {
     });
   });
 
-  it('Tek Beyin cihaz rozetini (varsayılan Mac veya state.hostName) başlıkta gösterir', async () => {
+  it('Tek Beyin cihaz rozetini (varsayılan Mac veya state.hostName) genişleyen kart başlığında gösterir', async () => {
     const bridge: HeySovraOverlayHostBridge = {
       hide: vi.fn(),
       focus: vi.fn(),
@@ -515,6 +525,11 @@ describe('HeySovraOverlayApp', () => {
 
     await vi.waitFor(() => {
       expect(eventListeners.length).toBe(1);
+    });
+
+    await screen.getByTestId('hey-sovra-overlay-expand-composer').click();
+
+    await vi.waitFor(() => {
       expect(
         screen.container.querySelector('[data-testid="hey-sovra-overlay-host-badge"]')?.textContent
       ).toBe('Mac');
@@ -719,6 +734,7 @@ describe('HeySovraOverlayApp', () => {
       expect(getStateSpy).toHaveBeenCalled();
     });
 
+    await screen.getByTestId('hey-sovra-overlay-expand-composer').click();
     await screen.getByTestId('hey-sovra-overlay-capture-screen').click();
     await vi.waitFor(() => {
       expect(captureScreenContextSpy).toHaveBeenCalledTimes(1);
@@ -1122,5 +1138,85 @@ describe('HeySovraOverlayApp', () => {
       ).toBeNull();
       expect(screen.container.textContent).toContain('tüm servisler sağlıklı.');
     });
+  });
+
+  it('kompakt Siri kapsülü boş alandan sürüklenince moveBy çağırır, buton tıklamasında sürüklemez ve konuşmacı kilidini manuel kayıtta da uygular', async () => {
+    currentState = {
+      ...currentState,
+      speakerLockEnabled: true,
+      speakerEnrolled: true,
+    };
+    const moveBySpy = vi.fn();
+    const captured: { current: VoiceRecorderOptions | null } = { current: null };
+    const fakeRecorder = {
+      isRecording: false,
+      start: vi.fn(async (options: VoiceRecorderOptions) => {
+        captured.current = options;
+        return true;
+      }),
+      stop: vi.fn(),
+      cancel: vi.fn(),
+    } as unknown as HeySovraVoiceRecorder;
+    const bridge: HeySovraOverlayHostBridge = {
+      hide: vi.fn(),
+      focus: vi.fn(),
+      setIgnoreMouseEvents: vi.fn(),
+      moveBy: moveBySpy,
+      openMainWindow: vi.fn(),
+      openTask: vi.fn(),
+    };
+
+    const screen = await render(
+      <HeySovraOverlayApp defaultVisible hostBridge={bridge} voiceRecorder={fakeRecorder} />
+    );
+
+    await vi.waitFor(() => {
+      expect(getStateSpy).toHaveBeenCalled();
+    });
+
+    const card = screen.container.querySelector(
+      '[data-testid="hey-sovra-overlay-card"]'
+    ) as HTMLElement | null;
+    expect(card?.getAttribute('data-surface-mode')).toBe('compact');
+
+    // Boş kapsül alanından tutup sürükleyince moveBy({ dx, dy }) gönderilmeli.
+    card?.dispatchEvent(
+      new PointerEvent('pointerdown', {
+        bubbles: true,
+        button: 0,
+        pointerId: 11,
+        clientX: 100,
+        clientY: 40,
+      })
+    );
+    window.dispatchEvent(
+      new PointerEvent('pointermove', {
+        bubbles: true,
+        button: 0,
+        pointerId: 11,
+        clientX: 60,
+        clientY: 95,
+      })
+    );
+    window.dispatchEvent(
+      new PointerEvent('pointerup', {
+        bubbles: true,
+        button: 0,
+        pointerId: 11,
+        clientX: 60,
+        clientY: 95,
+      })
+    );
+
+    expect(moveBySpy).toHaveBeenCalledWith({ dx: -40, dy: 55 });
+
+    // Mikrofon düğmesine tıklayınca sürükleme tetiklenmemeli ve konuşmacı kilidi devrede olmalı.
+    moveBySpy.mockClear();
+    await screen.getByTestId('hey-sovra-overlay-mic').click();
+    await vi.waitFor(() => {
+      expect(captured.current).not.toBeNull();
+    });
+    expect(moveBySpy).not.toHaveBeenCalled();
+    expect(typeof captured.current?.verifySpeakerChunk).toBe('function');
   });
 });

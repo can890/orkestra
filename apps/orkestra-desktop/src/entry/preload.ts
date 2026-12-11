@@ -42,6 +42,12 @@ contextBridge.exposeInMainWorld('electronAPI', {
     setIgnoreMouseEvents: (ignore: boolean) => {
       ipcRenderer.send('orkestra:hey-sovra-overlay:set-ignore-mouse', Boolean(ignore));
     },
+    moveBy: (delta: { dx: number; dy: number }) => {
+      ipcRenderer.send('orkestra:hey-sovra-overlay:move-by', {
+        dx: Number(delta?.dx) || 0,
+        dy: Number(delta?.dy) || 0,
+      });
+    },
     openMainWindow: () => {
       ipcRenderer.send('orkestra:hey-sovra-overlay:open-main');
     },

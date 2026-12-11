@@ -9,21 +9,30 @@ import type {
 import './hey-sovra.css';
 
 export const HEY_SOVRA_ORB_SIZE = 48;
-export const HEY_SOVRA_TOP_SAFE_MARGIN = 56;
-export const HEY_SOVRA_EDGE_SAFE_MARGIN = 32;
-export const HEY_SOVRA_PEEK_OFFSET = 21;
-export const HEY_SOVRA_REVEAL_GAP = 10;
+/** Üst Electron başlık çubuğunun (-webkit-app-region: drag) kesinlikle altı. */
+export const HEY_SOVRA_TOP_SAFE_MARGIN = 52;
+export const HEY_SOVRA_EDGE_SAFE_MARGIN = 12;
+/** Geriye dönük export uyumluluğu: küre artık kenara gizlenmez, her zaman %100 görünür. */
+export const HEY_SOVRA_PEEK_OFFSET = 0;
+export const HEY_SOVRA_REVEAL_GAP = 12;
 export const DEFAULT_HEY_SOVRA_DOCK_POSITION: HeySovraDockPosition = {
   edge: 'right',
   ratio: 0.84,
+  xRatio: 0.96,
+  yRatio: 0.84,
 };
 
 const DRAG_THRESHOLD_PX = 6;
-const DRAG_INNER_TRANSFORM = 'translate3d(0px, 0px, 0) scale(1.04)';
-export const HEY_SOVRA_SNAP_TRANSITION = 'transform 380ms cubic-bezier(0.22, 1, 0.36, 1)';
+const DRAG_INNER_TRANSFORM = 'translate3d(0px, 0px, 0) scale(1.05)';
+const REST_INNER_TRANSFORM = 'translate3d(0px, 0px, 0) scale(1)';
+export const HEY_SOVRA_SNAP_TRANSITION = 'transform 220ms cubic-bezier(0.22, 1, 0.36, 1)';
 const SNAP_TRANSITION = HEY_SOVRA_SNAP_TRANSITION;
-const REVEAL_TRANSITION =
-  'transform 300ms cubic-bezier(0.22, 1, 0.36, 1), box-shadow 240ms ease-out, border-color 220ms ease-out';
+const INNER_TRANSITION =
+  'transform 180ms cubic-bezier(0.22, 1, 0.36, 1), box-shadow 220ms ease-out, border-color 220ms ease-out';
+
+type NoDragStyle = React.CSSProperties & {
+  WebkitAppRegion?: 'drag' | 'no-drag';
+};
 
 function formatTranslate3d(x: number, y: number): string {
   return `translate3d(${x}px, ${y}px, 0)`;
@@ -39,69 +48,106 @@ export function clampNumber(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, value));
 }
 
+export function clampOrbCenter(
+  centerX: number,
+  centerY: number,
+  viewport: ViewportSize
+): { x: number; y: number } {
+  const half = HEY_SOVRA_ORB_SIZE / 2;
+  const minX = HEY_SOVRA_EDGE_SAFE_MARGIN + half;
+  const maxX = Math.max(minX, viewport.width - HEY_SOVRA_EDGE_SAFE_MARGIN - half);
+  const minY = HEY_SOVRA_TOP_SAFE_MARGIN + half;
+  const maxY = Math.max(minY, viewport.height - HEY_SOVRA_EDGE_SAFE_MARGIN - half);
+
+  return {
+    x: clampNumber(centerX, minX, maxX),
+    y: clampNumber(centerY, minY, maxY),
+  };
+}
+
+export function resolveNearestEdge(
+  centerX: number,
+  centerY: number,
+  viewport: ViewportSize
+): HeySovraDockEdge {
+  const distances: Array<{ edge: HeySovraDockEdge; distance: number }> = [
+    { edge: 'left', distance: Math.max(0, centerX) },
+    { edge: 'right', distance: Math.max(0, viewport.width - centerX) },
+    { edge: 'top', distance: Math.max(0, centerY - HEY_SOVRA_TOP_SAFE_MARGIN) },
+    { edge: 'bottom', distance: Math.max(0, viewport.height - centerY) },
+  ];
+
+  distances.sort((a, b) => a.distance - b.distance);
+  return distances[0]?.edge ?? 'right';
+}
+
 export function resolveDockAnchorCenter(
   position: HeySovraDockPosition,
   viewport: ViewportSize
 ): { x: number; y: number } {
-  const half = HEY_SOVRA_ORB_SIZE / 2;
-  const minY = HEY_SOVRA_TOP_SAFE_MARGIN + half;
-  const maxY = Math.max(minY, viewport.height - HEY_SOVRA_EDGE_SAFE_MARGIN - half);
-  const minX = HEY_SOVRA_EDGE_SAFE_MARGIN + half;
-  const maxX = Math.max(minX, viewport.width - HEY_SOVRA_EDGE_SAFE_MARGIN - half);
+  if (
+    typeof position.xRatio === 'number' &&
+    Number.isFinite(position.xRatio) &&
+    typeof position.yRatio === 'number' &&
+    Number.isFinite(position.yRatio)
+  ) {
+    return clampOrbCenter(
+      position.xRatio * viewport.width,
+      position.yRatio * viewport.height,
+      viewport
+    );
+  }
 
+  // Eski { edge, ratio } kayıtlarını güvenli ekran içi koordinatlara dönüştür.
+  const half = HEY_SOVRA_ORB_SIZE / 2;
   switch (position.edge) {
     case 'right':
-      return {
-        x: viewport.width - half,
-        y: clampNumber(position.ratio * viewport.height, minY, maxY),
-      };
+      return clampOrbCenter(
+        viewport.width - HEY_SOVRA_EDGE_SAFE_MARGIN - half,
+        position.ratio * viewport.height,
+        viewport
+      );
     case 'left':
-      return {
-        x: half,
-        y: clampNumber(position.ratio * viewport.height, minY, maxY),
-      };
+      return clampOrbCenter(
+        HEY_SOVRA_EDGE_SAFE_MARGIN + half,
+        position.ratio * viewport.height,
+        viewport
+      );
     case 'top':
-      return {
-        x: clampNumber(position.ratio * viewport.width, minX, maxX),
-        y: half,
-      };
+      return clampOrbCenter(
+        position.ratio * viewport.width,
+        HEY_SOVRA_TOP_SAFE_MARGIN + half,
+        viewport
+      );
     case 'bottom':
-      return {
-        x: clampNumber(position.ratio * viewport.width, minX, maxX),
-        y: viewport.height - half,
-      };
+      return clampOrbCenter(
+        position.ratio * viewport.width,
+        viewport.height - HEY_SOVRA_EDGE_SAFE_MARGIN - half,
+        viewport
+      );
   }
 }
 
+export function createFreeDockPosition(
+  centerX: number,
+  centerY: number,
+  viewport: ViewportSize
+): HeySovraDockPosition {
+  const clamped = clampOrbCenter(centerX, centerY, viewport);
+  const edge = resolveNearestEdge(clamped.x, clamped.y, viewport);
+  const xRatio = clampNumber(clamped.x / Math.max(1, viewport.width), 0, 1);
+  const yRatio = clampNumber(clamped.y / Math.max(1, viewport.height), 0, 1);
+  const ratio = edge === 'left' || edge === 'right' ? yRatio : xRatio;
+  return { edge, ratio, xRatio, yRatio };
+}
+
+/** Geriye dönük uyumluluk: artık bırakılan serbest noktayı güvenli sınırlar içinde korur. */
 export function snapCenterToNearestEdge(
   centerX: number,
   centerY: number,
   viewport: ViewportSize
 ): HeySovraDockPosition {
-  const distances: Array<{ edge: HeySovraDockEdge; distance: number }> = [
-    { edge: 'left', distance: Math.max(0, centerX) },
-    { edge: 'right', distance: Math.max(0, viewport.width - centerX) },
-    { edge: 'top', distance: Math.max(0, centerY) },
-    { edge: 'bottom', distance: Math.max(0, viewport.height - centerY) },
-  ];
-
-  distances.sort((a, b) => a.distance - b.distance);
-  const nearestEdge = distances[0]?.edge ?? 'right';
-  const half = HEY_SOVRA_ORB_SIZE / 2;
-
-  if (nearestEdge === 'left' || nearestEdge === 'right') {
-    const minY = HEY_SOVRA_TOP_SAFE_MARGIN + half;
-    const maxY = Math.max(minY, viewport.height - HEY_SOVRA_EDGE_SAFE_MARGIN - half);
-    const clampedY = clampNumber(centerY, minY, maxY);
-    const ratio = clampNumber(clampedY / Math.max(1, viewport.height), 0, 1);
-    return { edge: nearestEdge, ratio };
-  }
-
-  const minX = HEY_SOVRA_EDGE_SAFE_MARGIN + half;
-  const maxX = Math.max(minX, viewport.width - HEY_SOVRA_EDGE_SAFE_MARGIN - half);
-  const clampedX = clampNumber(centerX, minX, maxX);
-  const ratio = clampNumber(clampedX / Math.max(1, viewport.width), 0, 1);
-  return { edge: nearestEdge, ratio };
+  return createFreeDockPosition(centerX, centerY, viewport);
 }
 
 export type HeySovraOrbProps = {
@@ -175,6 +221,7 @@ export function HeySovraMiniGlyph({
   const glyphPx = isSmall ? 28 : 32;
   const radiusPx = isSmall ? 9 : 11;
   const boost = active ? Math.min(1, 0.35 + audioLevel * 0.9) : 0;
+  const ringScale = active ? 1 + Math.min(0.22, audioLevel * 0.25) : 1;
 
   return (
     <span
@@ -195,9 +242,10 @@ export function HeySovraMiniGlyph({
           className="hey-sovra-active-ring pointer-events-none absolute"
           style={{
             position: 'absolute',
-            inset: -3,
-            borderRadius: radiusPx + 2,
+            inset: -4,
+            borderRadius: radiusPx + 4,
             pointerEvents: 'none',
+            transform: `scale(${ringScale})`,
           }}
         />
       )}
@@ -206,8 +254,8 @@ export function HeySovraMiniGlyph({
         className={cn(
           'hey-sovra-logo-frame relative z-10 flex items-center justify-center overflow-hidden border transition-colors',
           active
-            ? 'border-emerald-300/65 ring-1 ring-sky-300/40'
-            : 'border-white/15 dark:border-white/12'
+            ? 'border-sky-300/75 ring-1 ring-fuchsia-300/40'
+            : 'border-white/20 dark:border-white/15'
         )}
         style={{
           display: 'inline-flex',
@@ -242,7 +290,7 @@ export function HeySovraMiniGlyph({
         <span
           aria-hidden="true"
           data-testid="hey-sovra-live-wave-badge"
-          className="pointer-events-none absolute -right-1 -bottom-1 z-20 flex h-3.5 items-center justify-center gap-[1.5px] rounded-full border border-emerald-300/60 bg-slate-950/92 px-1 shadow-xs"
+          className="pointer-events-none absolute -right-1 -bottom-1 z-20 flex h-3.5 items-center justify-center gap-[1.5px] rounded-full border border-sky-300/65 bg-slate-950/92 px-1 shadow-xs"
         >
           {[0, 1, 2].map((index) => {
             const baseHeight = index === 1 ? 7 : 5;
@@ -250,7 +298,7 @@ export function HeySovraMiniGlyph({
             return (
               <span
                 key={index}
-                className="hey-sovra-wave-bar w-[1.8px] rounded-full bg-emerald-300"
+                className="hey-sovra-wave-bar w-[1.8px] rounded-full bg-gradient-to-t from-sky-300 via-fuchsia-300 to-emerald-300"
                 style={{
                   height: `${Math.round(baseHeight * dynamicScale)}px`,
                   animationDelay: `${index * 150}ms`,
@@ -262,70 +310,6 @@ export function HeySovraMiniGlyph({
       )}
     </span>
   );
-}
-
-function getInnerShiftTransform(
-  edge: HeySovraDockEdge,
-  revealed: boolean,
-  dragging: boolean
-): string {
-  if (dragging) {
-    return DRAG_INNER_TRANSFORM;
-  }
-  const offset = revealed ? -HEY_SOVRA_REVEAL_GAP : HEY_SOVRA_PEEK_OFFSET;
-  switch (edge) {
-    case 'right':
-      return `translate3d(${offset}px, 0px, 0)`;
-    case 'left':
-      return `translate3d(${-offset}px, 0px, 0)`;
-    case 'top':
-      return `translate3d(0px, ${-offset}px, 0)`;
-    case 'bottom':
-      return `translate3d(0px, ${offset}px, 0)`;
-  }
-}
-
-function getShellAnchorStyle(edge: HeySovraDockEdge, ratio: number): React.CSSProperties {
-  switch (edge) {
-    case 'right':
-      return { position: 'absolute', right: 0, top: 0 };
-    case 'left':
-      return { position: 'absolute', left: 0, top: 0 };
-    case 'top':
-      if (ratio < 0.22) return { position: 'absolute', left: 0, top: 0 };
-      if (ratio > 0.78) return { position: 'absolute', right: 0, top: 0 };
-      return { position: 'absolute', left: '50%', top: 0, transform: 'translateX(-50%)' };
-    case 'bottom':
-      if (ratio < 0.22) return { position: 'absolute', left: 0, bottom: 0 };
-      if (ratio > 0.78) return { position: 'absolute', right: 0, bottom: 0 };
-      return { position: 'absolute', left: '50%', bottom: 0, transform: 'translateX(-50%)' };
-  }
-}
-
-function getHoverBridgeStyle(edge: HeySovraDockEdge): React.CSSProperties {
-  switch (edge) {
-    case 'right':
-      return { position: 'absolute', right: -16, top: 0, bottom: 0, width: 16 };
-    case 'left':
-      return { position: 'absolute', left: -16, top: 0, bottom: 0, width: 16 };
-    case 'top':
-      return { position: 'absolute', top: -16, left: 0, right: 0, height: 16 };
-    case 'bottom':
-      return { position: 'absolute', bottom: -16, left: 0, right: 0, height: 16 };
-  }
-}
-
-function getWakeDotClass(edge: HeySovraDockEdge): string {
-  switch (edge) {
-    case 'right':
-      return '-top-0.5 -left-0.5';
-    case 'left':
-      return '-top-0.5 -right-0.5';
-    case 'top':
-      return '-bottom-0.5 -right-0.5';
-    case 'bottom':
-      return '-top-0.5 -left-0.5';
-  }
 }
 
 export function HeySovraOrb({
@@ -353,7 +337,7 @@ export function HeySovraOrb({
   const initializedRef = useRef(false);
   const lastAppliedOuterTransformRef = useRef<string | null>(null);
   const lastAppliedInnerTransformRef = useRef<string | null>(null);
-  const pendingSnapRef = useRef<{ transform: string; expiresAt: number } | null>(null);
+  const pendingDropRef = useRef<{ transform: string; expiresAt: number } | null>(null);
   const cleanupWindowListenersRef = useRef<(() => void) | null>(null);
   const suppressNextClickRef = useRef(false);
 
@@ -361,8 +345,8 @@ export function HeySovraOrb({
     pointerId: number;
     startX: number;
     startY: number;
-    originCenterX: number;
-    originCenterY: number;
+    grabOffsetX: number;
+    grabOffsetY: number;
     lastCenterX: number;
     lastCenterY: number;
     moved: boolean;
@@ -373,32 +357,28 @@ export function HeySovraOrb({
 
   const liveHint = statusHint(listeningState, isRecording, isSpeaking, isBusy);
   const isAnimated = Boolean(liveHint);
-  const revealed = hovered || focused || open || isAnimated;
-  const showExpandedLabel = revealed && !dragging;
+  const showExpandedLabel = (hovered || focused || open || isAnimated) && !dragging;
   const formattedHotkey = formatHotkeyLabel(hotkey);
   const tooltipLabel = `Hey Sovra · ${formattedHotkey}`;
 
   const latestRef = useRef({
     viewport,
-    focused,
-    open,
-    isAnimated,
     onDockPositionChange,
     onToggle,
   });
   latestRef.current = {
     viewport,
-    focused,
-    open,
-    isAnimated,
     onDockPositionChange,
     onToggle,
   };
 
-  const snappedCenter = resolveDockAnchorCenter(dockPosition, viewport);
+  const anchorCenter = resolveDockAnchorCenter(dockPosition, viewport);
   const halfSize = HEY_SOVRA_ORB_SIZE / 2;
-  const outerTransform = formatTranslate3d(snappedCenter.x - halfSize, snappedCenter.y - halfSize);
-  const innerTransform = getInnerShiftTransform(dockPosition.edge, revealed, dragging);
+  const outerTransform = formatTranslate3d(anchorCenter.x - halfSize, anchorCenter.y - halfSize);
+  const innerTransform = dragging ? DRAG_INNER_TRANSFORM : REST_INNER_TRANSFORM;
+  // Ekranın sağ yarısındayken etiket sola, sol yarısındayken sağa açılır; küre 1 px bile kaymaz!
+  const expandToLeft = anchorCenter.x > viewport.width / 2;
+  const nearestEdge = resolveNearestEdge(anchorCenter.x, anchorCenter.y, viewport);
 
   const detachWindowDragListeners = useCallback(() => {
     cleanupWindowListenersRef.current?.();
@@ -432,21 +412,21 @@ export function HeySovraOrb({
       return;
     }
 
-    const pendingSnap = pendingSnapRef.current;
-    if (pendingSnap) {
-      if (outerTransform === pendingSnap.transform) {
-        pendingSnapRef.current = null;
+    const pendingDrop = pendingDropRef.current;
+    if (pendingDrop) {
+      if (outerTransform === pendingDrop.transform) {
+        pendingDropRef.current = null;
         if (innerEl && lastAppliedInnerTransformRef.current !== innerTransform) {
-          innerEl.style.transition = REVEAL_TRANSITION;
+          innerEl.style.transition = INNER_TRANSITION;
           innerEl.style.transform = innerTransform;
           lastAppliedInnerTransformRef.current = innerTransform;
         }
         return;
       }
-      if (performance.now() < pendingSnap.expiresAt) {
+      if (performance.now() < pendingDrop.expiresAt) {
         return;
       }
-      pendingSnapRef.current = null;
+      pendingDropRef.current = null;
     }
 
     if (dockEl && lastAppliedOuterTransformRef.current !== outerTransform) {
@@ -455,7 +435,7 @@ export function HeySovraOrb({
       lastAppliedOuterTransformRef.current = outerTransform;
     }
     if (innerEl && lastAppliedInnerTransformRef.current !== innerTransform) {
-      innerEl.style.transition = REVEAL_TRANSITION;
+      innerEl.style.transition = INNER_TRANSITION;
       innerEl.style.transform = innerTransform;
       lastAppliedInnerTransformRef.current = innerTransform;
     }
@@ -475,14 +455,15 @@ export function HeySovraOrb({
       drag.moved = true;
       const half = HEY_SOVRA_ORB_SIZE / 2;
       const currentViewport = latestRef.current.viewport;
-      const nextCenterX = clampNumber(clientX, half + 8, currentViewport.width - half - 8);
-      const nextCenterY = clampNumber(clientY, half + 8, currentViewport.height - half - 8);
-      drag.lastCenterX = nextCenterX;
-      drag.lastCenterY = nextCenterY;
+      const clamped = clampOrbCenter(
+        clientX - drag.grabOffsetX,
+        clientY - drag.grabOffsetY,
+        currentViewport
+      );
+      drag.lastCenterX = clamped.x;
+      drag.lastCenterY = clamped.y;
 
-      const left = nextCenterX - half;
-      const top = nextCenterY - half;
-      const liveTransform = formatTranslate3d(left, top);
+      const liveTransform = formatTranslate3d(clamped.x - half, clamped.y - half);
 
       const dockEl = dockElRef.current;
       if (dockEl) {
@@ -498,7 +479,7 @@ export function HeySovraOrb({
         lastAppliedInnerTransformRef.current = DRAG_INNER_TRANSFORM;
       }
 
-      pendingSnapRef.current = null;
+      pendingDropRef.current = null;
 
       if (!isDraggingRef.current) {
         isDraggingRef.current = true;
@@ -528,24 +509,16 @@ export function HeySovraOrb({
       }
 
       if (wasMoved) {
-        const {
-          viewport: currentViewport,
-          focused: isFocused,
-          open: isOpen,
-          isAnimated: animated,
-          onDockPositionChange: emitDockPositionChange,
-        } = latestRef.current;
+        const { viewport: currentViewport, onDockPositionChange: emitDockPositionChange } =
+          latestRef.current;
         const half = HEY_SOVRA_ORB_SIZE / 2;
-        const snapped = snapCenterToNearestEdge(finalX, finalY, currentViewport);
-        const targetCenter = resolveDockAnchorCenter(snapped, currentViewport);
-        const dropTransform = formatTranslate3d(finalX - half, finalY - half);
+        // Bırakıldığı yerde kalır; yalnızca güvenli pencere sınırlarına kelepçelenir.
+        const freePosition = createFreeDockPosition(finalX, finalY, currentViewport);
+        const targetCenter = resolveDockAnchorCenter(freePosition, currentViewport);
         const targetTransform = formatTranslate3d(targetCenter.x - half, targetCenter.y - half);
 
         const dockEl = dockElRef.current;
         if (dockEl) {
-          dockEl.style.transition = 'none';
-          dockEl.style.transform = dropTransform;
-          void dockEl.offsetWidth;
           dockEl.style.transition = SNAP_TRANSITION;
           dockEl.style.transform = targetTransform;
           lastAppliedOuterTransformRef.current = targetTransform;
@@ -553,14 +526,12 @@ export function HeySovraOrb({
 
         const innerEl = innerElRef.current;
         if (innerEl) {
-          const nextRevealed = isFocused || isOpen || animated;
-          const nextInnerTransform = getInnerShiftTransform(snapped.edge, nextRevealed, false);
-          innerEl.style.transition = REVEAL_TRANSITION;
-          innerEl.style.transform = nextInnerTransform;
-          lastAppliedInnerTransformRef.current = nextInnerTransform;
+          innerEl.style.transition = INNER_TRANSITION;
+          innerEl.style.transform = REST_INNER_TRANSFORM;
+          lastAppliedInnerTransformRef.current = REST_INNER_TRANSFORM;
         }
 
-        pendingSnapRef.current = {
+        pendingDropRef.current = {
           transform: targetTransform,
           expiresAt: performance.now() + 150,
         };
@@ -568,7 +539,7 @@ export function HeySovraOrb({
         isDraggingRef.current = false;
         setDragging(false);
         setHovered(false);
-        emitDockPositionChange(snapped);
+        emitDockPositionChange(freePosition);
         return;
       }
 
@@ -591,14 +562,18 @@ export function HeySovraOrb({
     detachWindowDragListeners();
 
     const targetButton = event.currentTarget;
+    const rawOffsetX = event.clientX - anchorCenter.x;
+    const rawOffsetY = event.clientY - anchorCenter.y;
+    // Fare dairesel küre üstündeyse tuttuğu noktayı koru; sentetik uzak tıklamalarda merkeze oturt.
+    const withinOrb = Math.abs(rawOffsetX) <= halfSize && Math.abs(rawOffsetY) <= halfSize;
     dragRef.current = {
       pointerId: event.pointerId,
       startX: event.clientX,
       startY: event.clientY,
-      originCenterX: snappedCenter.x,
-      originCenterY: snappedCenter.y,
-      lastCenterX: snappedCenter.x,
-      lastCenterY: snappedCenter.y,
+      grabOffsetX: withinOrb ? rawOffsetX : 0,
+      grabOffsetY: withinOrb ? rawOffsetY : 0,
+      lastCenterX: anchorCenter.x,
+      lastCenterY: anchorCenter.y,
       moved: false,
       captureEl: targetButton,
       lastMoveEvent: null,
@@ -653,16 +628,39 @@ export function HeySovraOrb({
     onToggle();
   };
 
-  const peekState = revealed ? 'expanded' : 'peek';
-  const shellAnchorStyle: React.CSSProperties = dragging
-    ? { position: 'absolute', left: 0, top: 0 }
-    : getShellAnchorStyle(dockPosition.edge, dockPosition.ratio);
+  const peekState = showExpandedLabel ? 'expanded' : 'visible';
+  const shellAnchorStyle: NoDragStyle =
+    !dragging && expandToLeft
+      ? { position: 'absolute', right: 0, top: 0, WebkitAppRegion: 'no-drag' }
+      : { position: 'absolute', left: 0, top: 0, WebkitAppRegion: 'no-drag' };
+
+  const dockStyle: NoDragStyle = {
+    position: 'fixed',
+    top: 0,
+    left: 0,
+    zIndex: 50,
+    width: `${HEY_SOVRA_ORB_SIZE}px`,
+    height: `${HEY_SOVRA_ORB_SIZE}px`,
+    willChange: 'transform',
+    contain: 'layout style',
+    WebkitAppRegion: 'no-drag',
+  };
+
+  const buttonStyle: NoDragStyle = {
+    display: 'inline-flex',
+    alignItems: 'center',
+    height: HEY_SOVRA_ORB_SIZE,
+    minWidth: HEY_SOVRA_ORB_SIZE,
+    width: showExpandedLabel ? undefined : HEY_SOVRA_ORB_SIZE,
+    touchAction: 'none',
+    WebkitAppRegion: 'no-drag',
+  };
 
   return (
     <div
       ref={dockElRef}
       data-testid="hey-sovra-orb-dock"
-      data-dock-edge={dockPosition.edge}
+      data-dock-edge={nearestEdge}
       data-peek-state={peekState}
       data-dragging={dragging ? 'true' : 'false'}
       onMouseEnter={() => {
@@ -671,17 +669,8 @@ export function HeySovraOrb({
       onMouseLeave={() => {
         if (!isDraggingRef.current) setHovered(false);
       }}
-      className="hey-sovra-orb-dock fixed top-0 left-0 z-40 select-none"
-      style={{
-        position: 'fixed',
-        top: 0,
-        left: 0,
-        zIndex: 40,
-        width: `${HEY_SOVRA_ORB_SIZE}px`,
-        height: `${HEY_SOVRA_ORB_SIZE}px`,
-        willChange: 'transform',
-        contain: 'layout style',
-      }}
+      className="hey-sovra-orb-dock hey-sovra-no-drag fixed top-0 left-0 z-50 select-none"
+      style={dockStyle}
     >
       <div style={shellAnchorStyle}>
         <div
@@ -689,24 +678,27 @@ export function HeySovraOrb({
           style={{
             position: 'relative',
             willChange: 'transform',
-          }}
-          className="hey-sovra-orb-inner relative"
+            WebkitAppRegion: 'no-drag',
+          } as NoDragStyle}
+          className="hey-sovra-orb-inner hey-sovra-no-drag relative"
         >
-          {/* Hover sırasında kenar boşluğunda titremeyi önleyen görünmez köprü */}
-          {!dragging && (
+          {isAnimated && (
             <span
               aria-hidden="true"
-              className="z-0 block"
-              style={getHoverBridgeStyle(dockPosition.edge)}
+              className="hey-sovra-orb-aura"
+              style={{
+                transform: `scale(${1 + Math.min(0.18, audioLevel * 0.22)})`,
+              }}
             />
           )}
 
           <button
             type="button"
             data-testid="hey-sovra-orb"
-            data-dock-edge={dockPosition.edge}
+            data-dock-edge={nearestEdge}
             data-peek-state={peekState}
             data-dragging={dragging ? 'true' : 'false'}
+            data-live={isAnimated ? 'true' : 'false'}
             aria-label={tooltipLabel}
             aria-expanded={open}
             title={tooltipLabel}
@@ -717,32 +709,34 @@ export function HeySovraOrb({
             onPointerUp={handlePointerUp}
             onPointerCancel={handlePointerCancel}
             onClick={handleClick}
-            style={{
-              display: 'inline-flex',
-              alignItems: 'center',
-              height: HEY_SOVRA_ORB_SIZE,
-              minWidth: HEY_SOVRA_ORB_SIZE,
-              width: showExpandedLabel ? undefined : HEY_SOVRA_ORB_SIZE,
-              touchAction: 'none',
-            }}
+            style={buttonStyle}
             className={cn(
-              'group relative z-10 flex items-center rounded-full border border-border/80 text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-300/60',
-              showExpandedLabel ? 'gap-2.5 pr-3.5 pl-2' : 'justify-center p-1.5',
-              open && !dragging && 'border-emerald-300/65 bg-card/95',
+              'hey-sovra-orb-button hey-sovra-no-drag group relative z-10 flex items-center rounded-full border border-white/18 text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-300/65 dark:border-white/14',
+              showExpandedLabel
+                ? expandToLeft
+                  ? 'flex-row-reverse gap-2.5 pr-2 pl-3.5'
+                  : 'gap-2.5 pr-3.5 pl-2'
+                : 'justify-center p-1.5',
+              open && !dragging && 'border-sky-300/65 bg-card/95',
               dragging
-                ? 'cursor-grabbing bg-card/96 shadow-[0_14px_30px_rgba(15,23,42,0.3)] backdrop-blur-none transition-none'
-                : 'cursor-pointer bg-card/88 shadow-[0_8px_28px_rgba(15,23,42,0.22)] backdrop-blur-xl transition-colors duration-200 hover:border-emerald-300/55 hover:shadow-[0_10px_32px_rgba(16,185,129,0.18)]'
+                ? 'cursor-grabbing bg-card/96 shadow-[0_16px_34px_rgba(15,23,42,0.34)] backdrop-blur-none transition-none'
+                : 'cursor-pointer bg-card/86 backdrop-blur-xl transition-colors duration-200 hover:border-sky-300/55 hover:bg-card/94'
             )}
           >
             <HeySovraMiniGlyph active={isAnimated} audioLevel={audioLevel} />
 
             {showExpandedLabel && (
-              <span className="pointer-events-none flex flex-col items-start pr-0.5 text-left leading-tight whitespace-nowrap">
+              <span
+                className={cn(
+                  'pointer-events-none flex flex-col leading-tight whitespace-nowrap',
+                  expandToLeft ? 'items-end pl-0.5 text-right' : 'items-start pr-0.5 text-left'
+                )}
+              >
                 <span className="text-[12.5px] font-medium tracking-[-0.01em] text-foreground">
                   Hey Sovra
                 </span>
                 {liveHint ? (
-                  <span className="text-[10.5px] text-emerald-600 dark:text-emerald-300">
+                  <span className="text-[10.5px] font-medium text-sky-500 dark:text-sky-300">
                     {liveHint}
                   </span>
                 ) : (
@@ -757,7 +751,7 @@ export function HeySovraOrb({
                 aria-label="Arka planda Hey Sovra etkin"
                 className={cn(
                   'pointer-events-none absolute z-20 flex size-3 items-center justify-center',
-                  getWakeDotClass(dockPosition.edge)
+                  expandToLeft ? '-top-0.5 -right-0.5' : '-top-0.5 -left-0.5'
                 )}
               >
                 <span
@@ -774,7 +768,10 @@ export function HeySovraOrb({
               <span
                 data-testid="hey-sovra-unread-dot"
                 aria-label="Tamamlanan görev bildirimi var"
-                className="pointer-events-none absolute -top-0.5 -left-0.5 z-20 flex size-3 items-center justify-center"
+                className={cn(
+                  'pointer-events-none absolute z-20 flex size-3 items-center justify-center',
+                  expandToLeft ? '-top-0.5 -left-0.5' : '-top-0.5 -right-0.5'
+                )}
               >
                 <span
                   className={cn(
