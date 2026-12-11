@@ -512,6 +512,15 @@ export const SETTINGS_SEARCH_INDEX: SettingsSearchEntry[] = [
     keywords: ['time'],
   },
   {
+    // SettingRow arama hedefi, görünen etiketin slug'ıdır.
+    id: slugifySettingLabel('Proje başına görünen sohbet'),
+    label: 'Proje başına görünen sohbet',
+    tab: 'interface',
+    description:
+      'Sol kenar çubuğunda her projenin altında kaç sohbet görüneceği; çalışan sohbetler her zaman görünür.',
+    keywords: ['sidebar', 'kenar çubuğu', 'sohbet sayısı', 'daha fazla göster', 'show more'],
+  },
+  {
     id: 'resource-monitor',
     label: 'Resource monitor',
     tab: 'interface',

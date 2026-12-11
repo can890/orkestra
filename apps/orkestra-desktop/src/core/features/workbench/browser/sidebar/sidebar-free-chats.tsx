@@ -40,7 +40,7 @@ import type { ConnectionState, SshConfig } from '@core/primitives/ssh/api';
 import { toTaskDndId } from './sidebar-dnd-ids';
 import { sidebarDragStore } from './sidebar-drag-store';
 import { SidebarGroup, SidebarMenu, SidebarMenuButton } from './sidebar-primitives';
-import { PROJECT_INITIAL_VISIBLE_TASKS } from './sidebar-store';
+import { FREE_CHATS_INITIAL_VISIBLE } from './sidebar-store';
 import { SidebarTaskItem } from './task-item';
 
 type SshMachineOption = SshConfig & { id: string };
@@ -489,10 +489,10 @@ export const SidebarFreeChatsList = observer(function SidebarFreeChatsList() {
   }
 
   const toggleOpen = () => store.toggleSectionOpen('freeChats');
-  const hasOverflow = !store.hasActiveFilter && entries.length > PROJECT_INITIAL_VISIBLE_TASKS;
+  const hasOverflow = !store.hasActiveFilter && entries.length > FREE_CHATS_INITIAL_VISIBLE;
   const showingAll = store.isShowingAllTasks(FREE_CHAT_PROJECT_ID);
   const visibleEntries =
-    hasOverflow && !showingAll ? entries.slice(0, PROJECT_INITIAL_VISIBLE_TASKS) : entries;
+    hasOverflow && !showingAll ? entries.slice(0, FREE_CHATS_INITIAL_VISIBLE) : entries;
   const hiddenCount = entries.length - visibleEntries.length;
 
   const dndIds = visibleEntries.map(({ projectId, taskId }) => toTaskDndId(projectId, taskId));

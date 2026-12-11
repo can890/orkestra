@@ -35,10 +35,12 @@ import { isBoardEligibleTask } from '@core/features/board/api/browser/board-elig
 import { isUnregisteredProject } from '@core/features/projects/api/browser/stores/project';
 import { getProjectStore } from '@core/features/projects/api/browser/stores/project-selectors';
 import { projectViewDef } from '@core/features/projects/contributions/views';
+import { useAppSettingsKey } from '@core/features/settings/api/browser/use-app-settings-key';
 import { getTaskStore } from '@core/features/tasks/api/browser/task-state/task-selectors';
 import { taskViewDef } from '@core/features/tasks/contributions/views';
 import { type SidebarRow } from '@core/features/workbench/browser/sidebar/sidebar-store';
 import { getSidebarStore } from '@core/features/workbench/contributions/browser/app-stores';
+import { SIDEBAR_PROJECT_VISIBLE_TASKS_DEFAULT } from '@core/primitives/app-settings/api';
 import {
   useViewParams,
   useWorkspaceSlots,
@@ -82,10 +84,25 @@ export const SidebarVirtualList = observer(function SidebarVirtualList() {
 
   const sensors = useSensors(useSensor(PointerSensor, { activationConstraint: { distance: 6 } }));
 
+  // Proje başına görünen sohbet sayısı arayüz ayarından gelir; mağaza satırları buna göre kısaltır.
+  const { value: interfaceSettings } = useAppSettingsKey('interface');
+  const projectVisibleTasks =
+    interfaceSettings?.sidebarProjectVisibleTasks ?? SIDEBAR_PROJECT_VISIBLE_TASKS_DEFAULT;
+  useEffect(() => {
+    sidebarStore.setProjectVisibleTaskLimit(projectVisibleTasks);
+  }, [projectVisibleTasks, sidebarStore]);
+
   const activeTaskProjectExpanded =
     currentView === 'task' && taskParams.projectId
       ? sidebarStore.effectiveExpandedProjectIds.has(taskParams.projectId)
       : null;
+
+  // Açık sohbet, proje listesi kısaltılmış olsa da kenar çubuğunda görünür kalır.
+  const activeTaskId = currentView === 'task' ? (taskParams.taskId ?? null) : null;
+  useEffect(() => {
+    sidebarStore.setActiveTask(activeTaskId);
+  }, [activeTaskId, sidebarStore]);
+
   const allDndIds = useMemo(
     () => rows.filter((row) => row.kind !== 'project-more').map(rowToDndId),
     [rows]

@@ -63,6 +63,11 @@ export type Theme = 'emlight' | 'emdark' | null;
 export type AccentPreset = 'default' | 'ocean' | 'emerald' | 'amber' | 'violet' | 'rose';
 export type FontScale = 'compact' | 'default' | 'comfortable';
 
+/** Proje başına varsayılan görünen sohbet sayısı; kalanlar "Daha fazla göster" ile açılır. */
+export const SIDEBAR_PROJECT_VISIBLE_TASKS_DEFAULT = 1;
+/** Ayarlardan seçilebilecek en yüksek proje başı sohbet sayısı. */
+export const SIDEBAR_PROJECT_VISIBLE_TASKS_MAX = 20;
+
 export type InterfaceSettings = {
   showTrayIcon: boolean;
   taskHoverAction: 'delete' | 'archive';
@@ -70,6 +75,8 @@ export type InterfaceSettings = {
   showLeftSidebarLineChanges: boolean;
   showLeftSidebarPrStatus: boolean;
   showLeftSidebarTimestamps: boolean;
+  /** Sol kenar çubuğunda her projenin altında varsayılan olarak görünen sohbet sayısı (0 olabilir). */
+  sidebarProjectVisibleTasks: number;
   hideContextBar: boolean;
   accentPreset: AccentPreset;
   fontScale: FontScale;

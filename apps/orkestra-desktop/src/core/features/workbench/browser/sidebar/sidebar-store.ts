@@ -13,6 +13,10 @@ import {
   workbenchSidebarMemento,
   type WorkbenchSidebarState,
 } from '@core/features/workbench/contributions/mementos';
+import {
+  SIDEBAR_PROJECT_VISIBLE_TASKS_DEFAULT,
+  SIDEBAR_PROJECT_VISIBLE_TASKS_MAX,
+} from '@core/primitives/app-settings/api';
 import type { Conversation, ConversationEvent } from '@core/primitives/conversations/api';
 import type { MementoHandle } from '@core/primitives/mementos/browser';
 import { FREE_CHAT_PROJECT_ID, isFreeChatProjectId } from '@core/primitives/projects/api';
@@ -144,7 +148,14 @@ export function taskMatchesFilter(
 type TaskEntry = { projectId: string; taskId: string };
 type WaitingEntry = TaskEntry & { conversationId: string; reason: 'awaiting-input' | 'error' };
 
-export const PROJECT_INITIAL_VISIBLE_TASKS = 5;
+/** "Sohbetler" (serbest sohbetler) bölümünde varsayılan görünen sohbet sayısı. */
+export const FREE_CHATS_INITIAL_VISIBLE = 5;
+
+/** Ajanı şu an çalışan (veya yanıt/izin bekleyen) sohbetler proje listesi kısaltılsa da görünür. */
+function isLiveTask(task: TaskStore): boolean {
+  const status = taskAgentStatus(task);
+  return status === 'working' || status === 'awaiting-input';
+}
 
 export type SidebarRow =
   | { kind: 'project'; projectId: string }
@@ -163,6 +174,13 @@ export class SidebarStore {
   searchQuery = '';
   statusFilter: SidebarStatusFilter = 'all';
   pendingScrollProjectId: string | null = null;
+  /** Her projenin altında varsayılan görünen sohbet sayısı (arayüz ayarından gelir, 0 olabilir). */
+  projectVisibleTaskLimit: number = SIDEBAR_PROJECT_VISIBLE_TASKS_DEFAULT;
+  /**
+   * Şu an açık olan sohbet. Kısaltılmış proje listesinde sınırın dışında kalsa da görünür; böylece
+   * gizli bir sohbete gidildiğinde tüm listeyi açmak gerekmez.
+   */
+  activeTaskId: string | null = null;
 
   constructor(private readonly projectManager: ProjectManagerStore) {
     // `_handle` must stay observable: computeds reading `state` before the
@@ -208,6 +226,18 @@ export class SidebarStore {
 
   setStatusFilter(f: SidebarStatusFilter): void {
     this.statusFilter = f;
+  }
+
+  setProjectVisibleTaskLimit(limit: number): void {
+    const next = Number.isFinite(limit)
+      ? Math.min(SIDEBAR_PROJECT_VISIBLE_TASKS_MAX, Math.max(0, Math.floor(limit)))
+      : SIDEBAR_PROJECT_VISIBLE_TASKS_DEFAULT;
+    if (next !== this.projectVisibleTaskLimit) this.projectVisibleTaskLimit = next;
+  }
+
+  /** Açık sohbeti bildirir (sohbet dışı bir görünüme geçildiğinde `null`). */
+  setActiveTask(taskId: string | null): void {
+    if (taskId !== this.activeTaskId) this.activeTaskId = taskId;
   }
 
   get projectOrder(): string[] {
@@ -478,27 +508,40 @@ export class SidebarStore {
 
       rows.push({ kind: 'project', projectId });
       if (expanded.has(projectId) && context) {
-        const shouldTruncate =
-          !hasFilter &&
-          filteredTasks.length > PROJECT_INITIAL_VISIBLE_TASKS &&
-          !this._showAllTasksProjectIds.has(projectId);
-        const visibleSlice = shouldTruncate
-          ? filteredTasks.slice(0, PROJECT_INITIAL_VISIBLE_TASKS)
-          : filteredTasks;
-        for (const task of visibleSlice) {
+        // Filtre/arama etkinken tüm eşleşenler sınırsız görünür. Aksi hâlde ilk N sohbet
+        // (ayardan), şu an çalışan sohbetler ve açık sohbet sıralarını koruyarak görünür;
+        // kalanlar "Daha fazla göster" ile listenin altında açılır.
+        const collapsedTasks = hasFilter
+          ? filteredTasks
+          : this.collapsedProjectTasks(filteredTasks);
+        const hiddenCount = filteredTasks.length - collapsedTasks.length;
+        const showAll = hiddenCount > 0 && this._showAllTasksProjectIds.has(projectId);
+        for (const task of showAll ? filteredTasks : collapsedTasks) {
           rows.push({ kind: 'task', projectId, taskId: task.data.id });
         }
-        if (!hasFilter && filteredTasks.length > PROJECT_INITIAL_VISIBLE_TASKS) {
+        if (hiddenCount > 0) {
           rows.push({
             kind: 'project-more',
             projectId,
-            hiddenCount: shouldTruncate ? filteredTasks.length - PROJECT_INITIAL_VISIBLE_TASKS : 0,
-            expanded: !shouldTruncate,
+            hiddenCount: showAll ? 0 : hiddenCount,
+            expanded: showAll,
           });
         }
       }
     }
     return rows;
+  }
+
+  /**
+   * Kısaltılmış proje listesinde görünen sohbetler: ilk `projectVisibleTaskLimit` sohbet, şu an
+   * çalışan sohbetler ve açık sohbet. Sıra korunur.
+   */
+  private collapsedProjectTasks(tasks: TaskStore[]): TaskStore[] {
+    const limit = this.projectVisibleTaskLimit;
+    const activeTaskId = this.activeTaskId;
+    return tasks.filter(
+      (task, index) => index < limit || task.data.id === activeTaskId || isLiveTask(task)
+    );
   }
 
   /** Visible unpinned tasks in the same order they are rendered in the project tree. */
@@ -744,13 +787,13 @@ export class SidebarStore {
     }
   }
 
+  /**
+   * Projeyi açar ve sohbeti açık sohbet olarak işaretler; kısaltılmış listenin dışında kalsa da
+   * tüm listeyi açmadan yalnızca o sohbet görünür.
+   */
   revealTask(projectId: string, taskId: string): void {
     this.revealProject(projectId);
-    const ids = this.visibleTaskIdsForProject(projectId);
-    const idx = ids.indexOf(taskId);
-    if (idx >= PROJECT_INITIAL_VISIBLE_TASKS) {
-      this._showAllTasksProjectIds.add(projectId);
-    }
+    this.setActiveTask(taskId);
   }
 
   setTaskSortBy(sortBy: SidebarTaskSortBy): void {

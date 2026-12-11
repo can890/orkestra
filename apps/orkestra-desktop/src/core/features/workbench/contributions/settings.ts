@@ -1,10 +1,12 @@
 import { z } from 'zod';
 import { COMMAND_CATALOG } from '@core/manifests/shared/command-catalog';
-import type {
-  InterfaceSettings,
-  KeyboardSettings,
-  OpenInSettings,
-  Theme,
+import {
+  SIDEBAR_PROJECT_VISIBLE_TASKS_DEFAULT,
+  SIDEBAR_PROJECT_VISIBLE_TASKS_MAX,
+  type InterfaceSettings,
+  type KeyboardSettings,
+  type OpenInSettings,
+  type Theme,
 } from '@core/primitives/app-settings/api';
 import { openInAppIdSchema } from '@core/primitives/open-in-apps/api/open-in-apps';
 import { defineSettingsContribution } from '@core/primitives/settings/api';
@@ -30,6 +32,13 @@ const interfaceSettingsSchema = z.object({
   showLeftSidebarLineChanges: z.boolean(),
   showLeftSidebarPrStatus: z.boolean(),
   showLeftSidebarTimestamps: z.boolean(),
+  sidebarProjectVisibleTasks: z
+    .number()
+    .int()
+    .min(0)
+    .max(SIDEBAR_PROJECT_VISIBLE_TASKS_MAX)
+    .catch(SIDEBAR_PROJECT_VISIBLE_TASKS_DEFAULT)
+    .default(SIDEBAR_PROJECT_VISIBLE_TASKS_DEFAULT),
   hideContextBar: z.boolean(),
   accentPreset: z
     .enum(['default', 'ocean', 'emerald', 'amber', 'violet', 'rose'])
@@ -66,6 +75,7 @@ export const interfaceSettingsContribution = defineSettingsContribution<
     showLeftSidebarLineChanges: true,
     showLeftSidebarPrStatus: true,
     showLeftSidebarTimestamps: true,
+    sidebarProjectVisibleTasks: SIDEBAR_PROJECT_VISIBLE_TASKS_DEFAULT,
     hideContextBar: false,
     accentPreset: 'default',
     fontScale: 'default',

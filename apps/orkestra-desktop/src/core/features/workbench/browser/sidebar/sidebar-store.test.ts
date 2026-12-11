@@ -217,6 +217,8 @@ describe('SidebarStore project ordering', () => {
     store.toggleProjectExpanded('project-1');
     store.toggleProjectExpanded('project-2');
     store.setTaskOrder('project-1', ['task-1a', 'task-1b']);
+    // Sıralamayı doğrulamak için proje başı sınırı tüm sohbetleri kapsayacak şekilde açılır.
+    store.setProjectVisibleTaskLimit(5);
 
     expect(store.visibleTaskEntries).toEqual([
       { projectId: 'project-1', taskId: 'task-1a' },
@@ -907,8 +909,12 @@ describe('SidebarStore snoozes', () => {
 });
 
 describe('SidebarStore project task limit and show more', () => {
-  it('shows at most 5 tasks per project by default with a show-more row and expands on toggle', () => {
-    const taskIds = Array.from({ length: 8 }, (_, idx) => `task-${idx + 1}`);
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  function storeWithTasks(count: number): SidebarStore {
+    const taskIds = Array.from({ length: count }, (_, idx) => `task-${idx + 1}`);
     const store = new SidebarStore(
       projectManagerWithTasks([
         {
@@ -919,19 +925,30 @@ describe('SidebarStore project task limit and show more', () => {
       ])
     );
     store.toggleProjectExpanded('project-1');
+    return store;
+  }
 
-    // Varsayılan: en fazla son 5 sohbet + "Daha fazla göster (3)" satırı
+  function visibleTaskIds(store: SidebarStore): string[] {
+    return store.sidebarRows.flatMap((row) => (row.kind === 'task' ? [row.taskId] : []));
+  }
+
+  function mockTaskStatuses(statuses: Record<string, string>) {
+    vi.spyOn(conversationRegistry, 'get').mockImplementation(
+      (taskId) => ({ taskStatus: statuses[taskId] ?? null, conversations: new Map() }) as never
+    );
+  }
+
+  it('shows 1 task per project by default with a show-more row and expands on toggle', () => {
+    const store = storeWithTasks(8);
+
+    // Varsayılan: yalnızca en son sohbet + "Daha fazla göster (7)" satırı
     expect(store.sidebarRows).toEqual([
       { kind: 'project', projectId: 'project-1' },
       { kind: 'task', projectId: 'project-1', taskId: 'task-8' },
-      { kind: 'task', projectId: 'project-1', taskId: 'task-7' },
-      { kind: 'task', projectId: 'project-1', taskId: 'task-6' },
-      { kind: 'task', projectId: 'project-1', taskId: 'task-5' },
-      { kind: 'task', projectId: 'project-1', taskId: 'task-4' },
-      { kind: 'project-more', projectId: 'project-1', hiddenCount: 3, expanded: false },
+      { kind: 'project-more', projectId: 'project-1', hiddenCount: 7, expanded: false },
     ]);
 
-    // "Daha fazla göster" tıklanınca tümü açılır ve "Daha az göster" görünür
+    // "Daha fazla göster" tıklanınca eski sohbetler altta listelenir ve "Daha az göster" görünür
     store.toggleShowAllTasks('project-1');
     expect(store.sidebarRows).toHaveLength(1 + 8 + 1);
     expect(store.sidebarRows.at(-1)).toEqual({
@@ -941,20 +958,107 @@ describe('SidebarStore project task limit and show more', () => {
       expanded: true,
     });
 
-    // Tekrar tıklayınca ilk 5'e geri döner
+    // Tekrar tıklayınca varsayılana geri döner
     store.toggleShowAllTasks('project-1');
-    expect(store.sidebarRows).toHaveLength(1 + 5 + 1);
+    expect(store.sidebarRows).toHaveLength(1 + 1 + 1);
 
-    // Proje kapatılıp açıldığında da varsayılan 5'e döner
+    // Proje kapatılıp açıldığında da varsayılana döner
     store.toggleShowAllTasks('project-1');
     store.toggleProjectExpanded('project-1');
     store.toggleProjectExpanded('project-1');
     expect(store.isShowingAllTasks('project-1')).toBe(false);
-    expect(store.sidebarRows).toHaveLength(1 + 5 + 1);
+    expect(store.sidebarRows).toHaveLength(1 + 1 + 1);
 
     // Filtre etkinken tüm eşleşenler sınır olmadan görünür
     store.setStatusFilter('settled');
     expect(store.sidebarRows.filter((r) => r.kind === 'task')).toHaveLength(8);
     expect(store.sidebarRows.some((r) => r.kind === 'project-more')).toBe(false);
+  });
+
+  it('follows the configured per-project limit, including 0', () => {
+    const store = storeWithTasks(8);
+
+    store.setProjectVisibleTaskLimit(3);
+    expect(visibleTaskIds(store)).toEqual(['task-8', 'task-7', 'task-6']);
+    expect(store.sidebarRows.at(-1)).toMatchObject({ kind: 'project-more', hiddenCount: 5 });
+
+    // 0: hiçbir sohbet görünmez, yalnızca "Daha fazla göster (8)" kalır
+    store.setProjectVisibleTaskLimit(0);
+    expect(store.sidebarRows).toEqual([
+      { kind: 'project', projectId: 'project-1' },
+      { kind: 'project-more', projectId: 'project-1', hiddenCount: 8, expanded: false },
+    ]);
+    store.toggleShowAllTasks('project-1');
+    expect(visibleTaskIds(store)).toHaveLength(8);
+
+    // Sınır sohbet sayısından büyükse "Daha fazla göster" satırı çıkmaz
+    store.setProjectVisibleTaskLimit(20);
+    expect(visibleTaskIds(store)).toHaveLength(8);
+    expect(store.sidebarRows.some((r) => r.kind === 'project-more')).toBe(false);
+
+    // Geçersiz değerler güvenli aralığa çekilir
+    store.setProjectVisibleTaskLimit(-4);
+    expect(store.projectVisibleTaskLimit).toBe(0);
+    store.setProjectVisibleTaskLimit(Number.NaN);
+    expect(store.projectVisibleTaskLimit).toBe(1);
+  });
+
+  it('always shows running chats beyond the limit, in their original order', () => {
+    mockTaskStatuses({ 'task-2': 'working', 'task-5': 'awaiting-input', 'task-4': 'completed' });
+    const store = storeWithTasks(8);
+
+    // Varsayılan 1: en son sohbet + çalışan/yanıt bekleyen sohbetler; bitmiş olan gizli kalır
+    expect(visibleTaskIds(store)).toEqual(['task-8', 'task-5', 'task-2']);
+    expect(store.sidebarRows.at(-1)).toMatchObject({ kind: 'project-more', hiddenCount: 5 });
+
+    // 0 olsa bile çalışan sohbetler görünür
+    store.setProjectVisibleTaskLimit(0);
+    expect(visibleTaskIds(store)).toEqual(['task-5', 'task-2']);
+    expect(store.sidebarRows.at(-1)).toMatchObject({ kind: 'project-more', hiddenCount: 6 });
+  });
+
+  it('shows only running chats and no show-more row when every chat is running', () => {
+    mockTaskStatuses({ 'task-1': 'working', 'task-2': 'working' });
+    const store = storeWithTasks(2);
+    store.setProjectVisibleTaskLimit(0);
+
+    expect(visibleTaskIds(store)).toEqual(['task-2', 'task-1']);
+    expect(store.sidebarRows.some((r) => r.kind === 'project-more')).toBe(false);
+  });
+
+  it('keeps the open chat visible instead of expanding the whole list', () => {
+    const store = storeWithTasks(8);
+
+    store.revealTask('project-1', 'task-3');
+    expect(store.isShowingAllTasks('project-1')).toBe(false);
+    expect(visibleTaskIds(store)).toEqual(['task-8', 'task-3']);
+    expect(store.sidebarRows.at(-1)).toMatchObject({ kind: 'project-more', hiddenCount: 6 });
+
+    // Başka bir gizli sohbet açılınca öncekinin yerini alır
+    store.setActiveTask('task-1');
+    expect(visibleTaskIds(store)).toEqual(['task-8', 'task-1']);
+
+    // "Daha az göster" sonrası da açık sohbet görünür kalır
+    store.toggleShowAllTasks('project-1');
+    store.toggleShowAllTasks('project-1');
+    expect(visibleTaskIds(store)).toEqual(['task-8', 'task-1']);
+
+    // Sohbet dışı bir görünüme geçilince yalnızca varsayılan sayı kalır
+    store.setActiveTask(null);
+    expect(visibleTaskIds(store)).toEqual(['task-8']);
+  });
+
+  it('keeps an open chat visible after it stops running', () => {
+    const statuses: Record<string, string> = { 'task-2': 'working' };
+    mockTaskStatuses(statuses);
+    const store = storeWithTasks(8);
+    store.setActiveTask('task-2');
+    expect(visibleTaskIds(store)).toEqual(['task-8', 'task-2']);
+
+    // Çalışma bitince sıradan bir sohbete döner ama açık olduğu için görünür kalır
+    delete statuses['task-2'];
+    expect(visibleTaskIds(store)).toEqual(['task-8', 'task-2']);
+    store.setActiveTask(null);
+    expect(visibleTaskIds(store)).toEqual(['task-8']);
   });
 });
