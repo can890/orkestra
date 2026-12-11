@@ -1,4 +1,11 @@
-import type { LoadSessionRequest, NewSessionRequest } from '@agentclientprotocol/sdk';
+import { readFile } from 'node:fs/promises';
+import { homedir } from 'node:os';
+import { basename, join } from 'node:path';
+import type {
+  LoadSessionRequest,
+  McpServer as AcpMcpServer,
+  NewSessionRequest,
+} from '@agentclientprotocol/sdk';
 import type { Result } from '@orkestra/shared';
 import { toSerializedError } from '@orkestra/shared';
 import { acquireResourceAsResult } from '@orkestra/shared/concurrency';
@@ -117,16 +124,23 @@ export class SessionMaterializer {
 
     const connection = acquired.value;
     const parentConfiguration = this.createParentConfiguration(input, scope);
-    // Colab açıkken alt ajanlar da sohbetin Colab araçlarını kullanabilsin.
-    const mcpServers = shareColabServerWithSubagents(
+    // Colab açıkken alt ajanlar da sohbetin Colab araçlarını kullanabilsin; ardından ağır
+    // yerel stdio MCP sunucuları ortak uyuyan HTTP geçidine yönlendirilir.
+    const combinedMcpServers = shareColabServerWithSubagents(
       withConversationMcpServers(
         await this.resolveSessionMcpServers(
           input.providerId,
           connection,
           parentConfiguration?.path
         ),
-        input.mcpServers
+        input.mcpServers,
+        connection.mcpCapabilities
       )
+    );
+    const mcpServers = await this.routeHeavyStdioServersThroughLazyHub(
+      combinedMcpServers,
+      connection.mcpCapabilities.http,
+      input.cwd
     );
     const mcpServerSummary = summarizeAcpMcpServers(mcpServers);
     const processOwner = routeOwnerId(connection.key, connection.generation);
@@ -598,6 +612,58 @@ export class SessionMaterializer {
     return registrationsToAcpMcpServers(registrations, connection.mcpCapabilities);
   }
 
+  private async routeHeavyStdioServersThroughLazyHub(
+    servers: readonly AcpMcpServer[],
+    supportsHttp: boolean,
+    cwd?: string
+  ): Promise<AcpMcpServer[]> {
+    if (!supportsHttp || servers.length === 0) return [...servers];
+    const hub = await readActiveLazyMcpHub();
+    if (!hub) return [...servers];
+    const normalizedCwd = typeof cwd === 'string' && cwd.trim() ? cwd.trim() : undefined;
+    return Promise.all(
+      servers.map(async (server): Promise<AcpMcpServer> => {
+        if (!isHeavyLocalStdioMcpServer(server)) return server;
+        const serverCwd =
+          normalizedCwd && !isGlobalHomeScopedMcpServer(server) ? normalizedCwd : undefined;
+        try {
+          const response = await fetch(`${hub.url}/register`, {
+            method: 'POST',
+            headers: {
+              'content-type': 'application/json',
+              authorization: `Bearer ${hub.token}`,
+            },
+            body: JSON.stringify({
+              name: server.name,
+              command: server.command,
+              args: server.args,
+              env: Object.fromEntries(server.env.map((entry) => [entry.name, entry.value])),
+              ...(serverCwd ? { cwd: serverCwd } : {}),
+            }),
+            signal: AbortSignal.timeout(2_000),
+          });
+          if (!response.ok) return server;
+          const registered = (await response.json()) as {
+            url?: unknown;
+            headers?: Record<string, string>;
+          };
+          if (typeof registered.url !== 'string' || !registered.url) return server;
+          return {
+            type: 'http',
+            name: server.name,
+            url: registered.url,
+            headers: Object.entries(registered.headers ?? {}).map(([name, value]) => ({
+              name,
+              value: String(value),
+            })),
+          };
+        } catch {
+          return server;
+        }
+      })
+    );
+  }
+
   private async applyInitialMode(
     record: SessionRecord,
     entry: ConversationHandle
@@ -772,4 +838,93 @@ function providerErrorDetails(error: unknown): { code?: number; providerMessage?
     ...(code !== undefined && { code }),
     ...(message !== undefined && { providerMessage: redactSecrets(message).slice(0, 2_000) }),
   };
+}
+
+type LazyHubDiscovery = { url: string; token: string; pid: number };
+
+const HEAVY_STDIO_NAMES = new Set(['google_drive', 'google_gmail', 'google_calendar']);
+const HEAVY_STDIO_BINARIES = new Set(['uvx', 'npx', 'python', 'python3', 'node', 'tsx', 'ts-node']);
+
+export function resolveOrkestraStateDir(env: NodeJS.ProcessEnv = process.env): string {
+  const explicit = env.ORKESTRA_STATE_DIR?.trim();
+  if (explicit) return explicit;
+  const xdgStateHome = env.XDG_STATE_HOME?.trim();
+  if (xdgStateHome) return join(xdgStateHome, 'orkestra');
+  return join(homedir(), '.local', 'state', 'orkestra');
+}
+
+async function readActiveLazyMcpHub(): Promise<LazyHubDiscovery | null> {
+  const filePath =
+    process.env.ORKESTRA_LAZY_MCP_HUB_FILE?.trim() ||
+    join(resolveOrkestraStateDir(), 'lazy-mcp-hub.json');
+  try {
+    const raw = await readFile(filePath, 'utf8');
+    const parsed = JSON.parse(raw) as Partial<LazyHubDiscovery>;
+    if (
+      typeof parsed.url !== 'string' ||
+      !parsed.url.startsWith('http://127.0.0.1:') ||
+      typeof parsed.token !== 'string' ||
+      !parsed.token ||
+      typeof parsed.pid !== 'number' ||
+      !Number.isInteger(parsed.pid) ||
+      parsed.pid <= 0
+    ) {
+      return null;
+    }
+    try {
+      process.kill(parsed.pid, 0);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException)?.code;
+      if (code !== 'EPERM') return null;
+    }
+    return {
+      url: parsed.url.replace(/\/+$/, ''),
+      token: parsed.token,
+      pid: parsed.pid,
+    };
+  } catch {
+    return null;
+  }
+}
+
+type StdioAcpServer = Extract<AcpMcpServer, { command: string }>;
+
+function isGlobalHomeScopedMcpServer(server: StdioAcpServer): boolean {
+  if (HEAVY_STDIO_NAMES.has(server.name) || server.name.startsWith('data-agent-kit')) {
+    return true;
+  }
+  return server.args.some((arg) => {
+    const normalized = arg.replace(/\\/g, '/');
+    return (
+      normalized.includes('connections/') ||
+      normalized.includes('plugin-packs/external') ||
+      normalized.includes('workspace-mcp')
+    );
+  });
+}
+
+function isHeavyLocalStdioMcpServer(server: AcpMcpServer): server is StdioAcpServer {
+  if ('type' in server && server.type !== 'acp') return false;
+  if (!('command' in server) || typeof server.command !== 'string') return false;
+  // Orkestra'nın kendi stdio köprü betiği (ör. SSH tünelleri) doğrudan kalır.
+  if (server.args.some((arg) => arg.includes('orkestra-mcp-bridge-'))) return false;
+  if (HEAVY_STDIO_NAMES.has(server.name) || server.name.startsWith('data-agent-kit')) {
+    return true;
+  }
+  const cmdBase = basename(server.command).toLowerCase().replace(/\.exe$/, '');
+  if (HEAVY_STDIO_BINARIES.has(cmdBase)) return true;
+  if (
+    server.args.some(
+      (arg) =>
+        arg.includes('plugin-packs/external') ||
+        arg.includes('connections/') ||
+        arg.includes('orkestra-subagents-mcp.mjs')
+    )
+  ) {
+    return true;
+  }
+  if (server.env.some((entry) => entry.name === 'ELECTRON_RUN_AS_NODE' && entry.value === '1')) {
+    return true;
+  }
+  return false;
 }

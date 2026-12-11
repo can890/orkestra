@@ -16,6 +16,11 @@ const STORE_NAME = 'transcripts';
 const PREFIX_KEY_PREFIX = '__prefix__:';
 const MAX_CACHED_CONVERSATIONS = 250;
 const MAX_CACHED_PREFIX_CONVERSATIONS = 150;
+const MAX_MEMORY_CONVERSATIONS = 20;
+const MAX_MEMORY_PREFIX_CONVERSATIONS = 12;
+const MAX_PREWARM_CONVERSATIONS = 10;
+const MAX_PREWARM_PREFIX_CONVERSATIONS = 6;
+const PRUNE_WRITE_INTERVAL = 25;
 const MAX_TURNS_PER_CONVERSATION = 120;
 
 type CachedTranscriptRecord = {
@@ -69,6 +74,78 @@ const memoryCache = new Map<string, CachedTranscriptRecord>();
 const prefixMemoryCache = new Map<string, CachedPrefixRecord>();
 let dbPromise: Promise<IDBDatabase | null> | null = null;
 let prewarmStarted = false;
+let regularDbWriteCount = 0;
+let prefixDbWriteCount = 0;
+
+function isHeySovraOverlaySurface(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    return new URLSearchParams(window.location.search).get('surface') === 'hey-sovra-overlay';
+  } catch {
+    return false;
+  }
+}
+
+function touchLru<V>(cache: Map<string, V>, key: string): V | undefined {
+  const entry = cache.get(key);
+  if (!entry) return undefined;
+  cache.delete(key);
+  cache.set(key, entry);
+  return entry;
+}
+
+function setLru<V>(cache: Map<string, V>, key: string, value: V, maxSize: number): void {
+  cache.delete(key);
+  cache.set(key, value);
+  while (cache.size > maxSize) {
+    const oldestKey = cache.keys().next().value;
+    if (oldestKey !== undefined) cache.delete(oldestKey);
+    else break;
+  }
+}
+
+function pruneIndexedDbBucket(
+  store: IDBObjectStore,
+  isPrefix: boolean,
+  maxPersisted: number
+): void {
+  const keysReq = store.getAllKeys();
+  keysReq.onsuccess = () => {
+    const keys = keysReq.result as string[] | undefined;
+    if (!Array.isArray(keys)) return;
+    const bucketKeys = keys.filter((key) =>
+      isPrefix ? key.startsWith(PREFIX_KEY_PREFIX) : !key.startsWith(PREFIX_KEY_PREFIX)
+    );
+    if (bucketKeys.length <= maxPersisted + 20) return;
+
+    const entries: Array<{ key: string; savedAt: number }> = [];
+    const cursorReq = store.openCursor();
+    cursorReq.onsuccess = () => {
+      const cursor = cursorReq.result;
+      if (cursor) {
+        const key = String(cursor.key);
+        const matchesBucket = isPrefix
+          ? key.startsWith(PREFIX_KEY_PREFIX)
+          : !key.startsWith(PREFIX_KEY_PREFIX);
+        if (matchesBucket) {
+          const val = cursor.value as { savedAt?: number } | undefined;
+          entries.push({ key, savedAt: val?.savedAt ?? 0 });
+        }
+        cursor.continue();
+        return;
+      }
+      if (entries.length <= maxPersisted) return;
+      entries.sort((a, b) => b.savedAt - a.savedAt);
+      for (const stale of entries.slice(maxPersisted)) {
+        try {
+          store.delete(stale.key);
+        } catch {
+          // yoksay
+        }
+      }
+    };
+  };
+}
 
 function openDb(): Promise<IDBDatabase | null> {
   if (typeof indexedDB === 'undefined') return Promise.resolve(null);
@@ -91,9 +168,9 @@ function openDb(): Promise<IDBDatabase | null> {
   return dbPromise;
 }
 
-/** Uygulama açılışında tüm kayıtlı sohbet önbelleğini arka planda RAM'e ısıtır (~5 ms). */
+/** İsteğe bağlı olarak en son birkaç sohbet önbelleğini arka planda sınırlı RAM LRU'suna ısıtır. */
 export function prewarmDesktopTranscriptCache(): void {
-  if (prewarmStarted || typeof indexedDB === 'undefined') return;
+  if (prewarmStarted || typeof indexedDB === 'undefined' || isHeySovraOverlaySurface()) return;
   prewarmStarted = true;
   void openDb().then((db) => {
     if (!db) return;
@@ -104,8 +181,8 @@ export function prewarmDesktopTranscriptCache(): void {
         const rows = req.result as Array<CachedTranscriptRecord | CachedPrefixRecord> | undefined;
         if (!Array.isArray(rows)) return;
         rows.sort((a, b) => (b.savedAt ?? 0) - (a.savedAt ?? 0));
-        let regularCount = 0;
-        let prefixCount = 0;
+        const recentRegular: CachedTranscriptRecord[] = [];
+        const recentPrefix: CachedPrefixRecord[] = [];
         for (const row of rows) {
           if (
             !row ||
@@ -116,27 +193,40 @@ export function prewarmDesktopTranscriptCache(): void {
             continue;
           }
           if (row.conversationId.startsWith(PREFIX_KEY_PREFIX)) {
-            if (prefixCount >= MAX_CACHED_PREFIX_CONVERSATIONS) continue;
+            if (recentPrefix.length >= MAX_PREWARM_PREFIX_CONVERSATIONS) continue;
             const convId = row.conversationId.slice(PREFIX_KEY_PREFIX.length);
             if (convId && !prefixMemoryCache.has(convId)) {
-              prefixMemoryCache.set(convId, {
+              recentPrefix.push({
                 conversationId: convId,
                 turns: sanitizeCachedTurns(row.turns as PrefixTranscriptTurn[]),
                 savedAt: row.savedAt ?? 0,
               });
-              prefixCount += 1;
             }
           } else {
-            if (regularCount >= MAX_CACHED_CONVERSATIONS) continue;
+            if (recentRegular.length >= MAX_PREWARM_CONVERSATIONS) continue;
             if (!memoryCache.has(row.conversationId)) {
               const rec = row as CachedTranscriptRecord;
-              memoryCache.set(row.conversationId, {
+              recentRegular.push({
                 ...rec,
                 turns: sanitizeCachedTurns(rec.turns),
               });
-              regularCount += 1;
             }
           }
+          if (
+            recentRegular.length >= MAX_PREWARM_CONVERSATIONS &&
+            recentPrefix.length >= MAX_PREWARM_PREFIX_CONVERSATIONS
+          ) {
+            break;
+          }
+        }
+        // En eski olandan en yeniye ekle ki en son sohbetler LRU'nun en sıcak ucunda kalsın.
+        for (let i = recentRegular.length - 1; i >= 0; i -= 1) {
+          const rec = recentRegular[i]!;
+          setLru(memoryCache, rec.conversationId, rec, MAX_MEMORY_CONVERSATIONS);
+        }
+        for (let i = recentPrefix.length - 1; i >= 0; i -= 1) {
+          const rec = recentPrefix[i]!;
+          setLru(prefixMemoryCache, rec.conversationId, rec, MAX_MEMORY_PREFIX_CONVERSATIONS);
         }
       };
     } catch {
@@ -145,13 +235,8 @@ export function prewarmDesktopTranscriptCache(): void {
   });
 }
 
-// Tarayıcı/Electron ortamında modül yüklendiği anda önbelleği ısıt.
-if (typeof window !== 'undefined' && typeof indexedDB !== 'undefined') {
-  prewarmDesktopTranscriptCache();
-}
-
 export function getCachedTranscriptSync(conversationId: string): TranscriptTurn[] | null {
-  const entry = memoryCache.get(conversationId);
+  const entry = touchLru(memoryCache, conversationId);
   if (!entry || entry.turns.length === 0) return null;
   return entry.turns;
 }
@@ -171,7 +256,7 @@ export async function loadCachedTranscript(
         const row = req.result as CachedTranscriptRecord | undefined;
         if (row && Array.isArray(row.turns) && row.turns.length > 0) {
           const cleanTurns = sanitizeCachedTurns(row.turns);
-          memoryCache.set(conversationId, { ...row, turns: cleanTurns });
+          setLru(memoryCache, conversationId, { ...row, turns: cleanTurns }, MAX_MEMORY_CONVERSATIONS);
           resolve(cleanTurns);
           return;
         }
@@ -209,13 +294,9 @@ export function saveCachedTranscript(
     turns: clean,
     savedAt: Date.now(),
   };
-  memoryCache.delete(conversationId);
-  memoryCache.set(conversationId, record);
-  while (memoryCache.size > MAX_CACHED_CONVERSATIONS) {
-    const oldestKey = memoryCache.keys().next().value;
-    if (oldestKey) memoryCache.delete(oldestKey);
-    else break;
-  }
+  setLru(memoryCache, conversationId, record, MAX_MEMORY_CONVERSATIONS);
+  regularDbWriteCount += 1;
+  const shouldPrune = regularDbWriteCount % PRUNE_WRITE_INTERVAL === 0;
 
   void openDb().then((db) => {
     if (!db) return;
@@ -223,24 +304,9 @@ export function saveCachedTranscript(
       const tx = db.transaction(STORE_NAME, 'readwrite');
       const store = tx.objectStore(STORE_NAME);
       store.put(record);
-      // Nadiren eski kayıtları temizle
-      if (memoryCache.size >= MAX_CACHED_CONVERSATIONS) {
-        const keysReq = store.getAllKeys();
-        keysReq.onsuccess = () => {
-          const keys = keysReq.result as string[] | undefined;
-          if (!Array.isArray(keys)) return;
-          const regularKeys = keys.filter((key) => !key.startsWith(PREFIX_KEY_PREFIX));
-          if (regularKeys.length <= MAX_CACHED_CONVERSATIONS + 20) return;
-          for (const key of regularKeys) {
-            if (!memoryCache.has(key)) {
-              try {
-                store.delete(key);
-              } catch {
-                // yoksay
-              }
-            }
-          }
-        };
+      // Diskteki kalıcı geçmişi MAX_CACHED_CONVERSATIONS (250) ile sınırla.
+      if (shouldPrune) {
+        pruneIndexedDbBucket(store, false, MAX_CACHED_CONVERSATIONS);
       }
     } catch {
       // Depolama doluysa sessizce yoksay.
@@ -267,7 +333,7 @@ function sanitizePrefixTurnsForStorage(
 }
 
 export function getCachedPrefixTurnsSync(conversationId: string): PrefixTranscriptTurn[] | null {
-  const entry = prefixMemoryCache.get(conversationId);
+  const entry = touchLru(prefixMemoryCache, conversationId);
   if (!entry || entry.turns.length === 0) return null;
   return entry.turns;
 }
@@ -287,11 +353,16 @@ export async function loadCachedPrefixTurns(
         const row = req.result as CachedPrefixRecord | undefined;
         if (row && Array.isArray(row.turns) && row.turns.length > 0) {
           const cleanTurns = sanitizeCachedTurns(row.turns);
-          prefixMemoryCache.set(conversationId, {
+          setLru(
+            prefixMemoryCache,
             conversationId,
-            turns: cleanTurns,
-            savedAt: row.savedAt ?? Date.now(),
-          });
+            {
+              conversationId,
+              turns: cleanTurns,
+              savedAt: row.savedAt ?? Date.now(),
+            },
+            MAX_MEMORY_PREFIX_CONVERSATIONS
+          );
           resolve(cleanTurns);
           return;
         }
@@ -312,17 +383,18 @@ export function saveCachedPrefixTurns(
   const clean = sanitizePrefixTurnsForStorage(turns);
   if (clean.length === 0) return;
   const now = Date.now();
-  prefixMemoryCache.delete(conversationId);
-  prefixMemoryCache.set(conversationId, {
+  setLru(
+    prefixMemoryCache,
     conversationId,
-    turns: clean,
-    savedAt: now,
-  });
-  while (prefixMemoryCache.size > MAX_CACHED_PREFIX_CONVERSATIONS) {
-    const oldestKey = prefixMemoryCache.keys().next().value;
-    if (oldestKey) prefixMemoryCache.delete(oldestKey);
-    else break;
-  }
+    {
+      conversationId,
+      turns: clean,
+      savedAt: now,
+    },
+    MAX_MEMORY_PREFIX_CONVERSATIONS
+  );
+  prefixDbWriteCount += 1;
+  const shouldPrune = prefixDbWriteCount % PRUNE_WRITE_INTERVAL === 0;
 
   void openDb().then((db) => {
     if (!db) return;
@@ -334,24 +406,8 @@ export function saveCachedPrefixTurns(
         turns: clean,
         savedAt: now,
       });
-      if (prefixMemoryCache.size >= MAX_CACHED_PREFIX_CONVERSATIONS) {
-        const keysReq = store.getAllKeys();
-        keysReq.onsuccess = () => {
-          const keys = keysReq.result as string[] | undefined;
-          if (!Array.isArray(keys)) return;
-          const prefixKeys = keys.filter((key) => key.startsWith(PREFIX_KEY_PREFIX));
-          if (prefixKeys.length <= MAX_CACHED_PREFIX_CONVERSATIONS + 20) return;
-          for (const key of prefixKeys) {
-            const convId = key.slice(PREFIX_KEY_PREFIX.length);
-            if (!prefixMemoryCache.has(convId)) {
-              try {
-                store.delete(key);
-              } catch {
-                // yoksay
-              }
-            }
-          }
-        };
+      if (shouldPrune) {
+        pruneIndexedDbBucket(store, true, MAX_CACHED_PREFIX_CONVERSATIONS);
       }
     } catch {
       // Depolama doluysa sessizce yoksay.

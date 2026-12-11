@@ -107,4 +107,65 @@ describe('withConversationMcpServers', () => {
       },
     ]);
   });
+
+  it('emits direct HTTP MCP servers when the agent advertises HTTP capability', () => {
+    expect(
+      withConversationMcpServers(
+        configured,
+        [
+          {
+            name: 'orkestra',
+            command: '/bin/node',
+            args: ['bridge.cjs'],
+            env: { TOKEN: 't' },
+            http: {
+              url: 'http://127.0.0.1:4321/mcp',
+              headers: { authorization: 'Bearer t', 'x-orkestra-tools-server': 'orkestra' },
+            },
+          },
+        ],
+        { http: true, sse: false }
+      )
+    ).toEqual([
+      { name: 'filesystem', command: 'npx', args: [], env: [] },
+      {
+        type: 'http',
+        name: 'orkestra',
+        url: 'http://127.0.0.1:4321/mcp',
+        headers: [
+          { name: 'authorization', value: 'Bearer t' },
+          { name: 'x-orkestra-tools-server', value: 'orkestra' },
+        ],
+      },
+    ]);
+  });
+
+  it('falls back to stdio when HTTP capability is false or http config is absent', () => {
+    expect(
+      withConversationMcpServers(
+        configured,
+        [
+          {
+            name: 'orkestra',
+            command: '/bin/node',
+            args: ['bridge.cjs'],
+            env: { TOKEN: 't' },
+            http: {
+              url: 'http://127.0.0.1:4321/mcp',
+              headers: { authorization: 'Bearer t' },
+            },
+          },
+        ],
+        { http: false, sse: false }
+      )
+    ).toEqual([
+      { name: 'filesystem', command: 'npx', args: [], env: [] },
+      {
+        name: 'orkestra',
+        command: '/bin/node',
+        args: ['bridge.cjs'],
+        env: [{ name: 'TOKEN', value: 't' }],
+      },
+    ]);
+  });
 });

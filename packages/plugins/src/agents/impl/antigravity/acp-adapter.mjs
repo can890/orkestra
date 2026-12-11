@@ -753,14 +753,16 @@ export function normalizeAcpMcpServers(mcpServers) {
     if (!entry || typeof entry !== 'object') continue;
     const name = typeof entry.name === 'string' ? entry.name.trim() : '';
     if (!name) continue;
-    if (
-      (entry.type === 'http' || (!entry.command && typeof entry.url === 'string')) &&
-      typeof entry.url === 'string' &&
-      entry.url.trim()
-    ) {
-      const headers = pairsToRecord(entry.headers);
+    const httpUrl =
+      typeof entry.url === 'string' && entry.url.trim()
+        ? entry.url.trim()
+        : typeof entry.http?.url === 'string' && entry.http.url.trim()
+          ? entry.http.url.trim()
+          : '';
+    if (httpUrl && (entry.type === 'http' || !entry.command || typeof entry.http?.url === 'string')) {
+      const headers = pairsToRecord(entry.headers ?? entry.http?.headers);
       normalized[name] = {
-        url: entry.url.trim(),
+        url: httpUrl,
         ...(Object.keys(headers).length > 0 ? { headers } : {}),
         disabled: entry.disabled === true,
       };
@@ -1441,10 +1443,41 @@ export class AntigravityBridge {
         !Array.isArray(existingConfig.mcpServers)
           ? existingConfig.mcpServers
           : {};
+      const hasHttpOrkestra = Object.entries(servers).some(
+        ([name, cfg]) =>
+          (name === 'orkestra' || name.startsWith('orkestra-')) &&
+          typeof cfg?.url === 'string' &&
+          !cfg?.command
+      );
+      const cleanedExisting = {};
+      for (const [name, cfg] of Object.entries(existingServers)) {
+        if (name in servers) continue;
+        // Eski stdio `orkestra*` köprü kayıtları (ör. orkestra-mcp-bridge-*, flow-mcp.mjs)
+        // artık kullanılmıyorsa temizlenir; kullanıcı sunucularına dokunulmaz.
+        if (
+          hasHttpOrkestra &&
+          (name === 'orkestra' || name.startsWith('orkestra-')) &&
+          cfg &&
+          typeof cfg === 'object' &&
+          typeof cfg.command === 'string' &&
+          Array.isArray(cfg.args) &&
+          cfg.args.some(
+            (arg) =>
+              typeof arg === 'string' &&
+              (arg.includes('orkestra-mcp-bridge-') ||
+                arg.includes('flow-mcp.mjs') ||
+                arg.includes('higgsfield-mcp.mjs') ||
+                arg.includes('orkestra-subagents-mcp.mjs'))
+          )
+        ) {
+          continue;
+        }
+        cleanedExisting[name] = cfg;
+      }
       const merged = {
         ...existingConfig,
         mcpServers: {
-          ...existingServers,
+          ...cleanedExisting,
           ...servers,
         },
       };

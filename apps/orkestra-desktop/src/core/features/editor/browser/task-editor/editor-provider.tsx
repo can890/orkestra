@@ -1,7 +1,15 @@
 import { autorun } from 'mobx';
 import { observer } from 'mobx-react-lite';
 import type * as monacoNS from 'monaco-editor';
-import { createContext, useCallback, useContext, useEffect, useRef, type ReactNode } from 'react';
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useRef,
+  useState,
+  type ReactNode,
+} from 'react';
 import { encodeFacetUri } from '@core/features/editor/api/browser/facet-binder/facet-uri';
 import { useIsActiveTask } from '@core/features/tasks/api/browser/hooks/use-is-active-task';
 import { useTaskViewContext } from '@core/features/tasks/contributions/browser/task-view-context';
@@ -91,20 +99,49 @@ export const EditorProvider = observer(function EditorProvider({
   // view state before switching models.
   const prevBufUriRef = useRef<string | undefined>(undefined);
 
+  // Monaco loads lazily on first file open or editor host mount so chat-only sessions stay free of Monaco heap.
+  const [monacoRequested, setMonacoRequested] = useState(
+    () => monacoBootstrap.getMonaco() !== null || Boolean(getActiveFileResource(paneTabManager))
+  );
+  const [monacoReady, setMonacoReady] = useState(() => monacoBootstrap.getMonaco() !== null);
+
+  useEffect(() => {
+    if (monacoRequested) return;
+    return autorun(() => {
+      if (getActiveFileResource(paneTabManager)) {
+        setMonacoRequested(true);
+      }
+    });
+  }, [monacoRequested, paneTabManager]);
+
+  useEffect(() => {
+    if (!monacoRequested || monacoReady) return;
+    let cancelled = false;
+    void monacoBootstrap
+      .init()
+      .then(() => {
+        if (!cancelled) setMonacoReady(true);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [monacoRequested, monacoReady]);
+
   // ---------------------------------------------------------------------------
   // Theme sync — update editor theme when app theme changes.
   // When this pane's editor is created it will inherit the current theme.
   // ---------------------------------------------------------------------------
   useEffect(() => {
+    if (!monacoReady) return;
     monacoBootstrap.setTheme(effectiveTheme);
-  }, [effectiveTheme]);
+  }, [effectiveTheme, monacoReady]);
 
   // ---------------------------------------------------------------------------
-  // Editor creation — fires once on mount. Creates a Monaco editor directly
-  // using the globally-loaded Monaco instance. Monaco is guaranteed to be loaded
-  // before any pane renders (bootstrap awaits init in main.tsx).
+  // Editor creation — fires once Monaco has lazily loaded for this pane.
   // ---------------------------------------------------------------------------
   useEffect(() => {
+    if (!monacoReady) return;
     const m = monacoBootstrap.getMonaco();
     if (!m) return;
     const binder = installMonacoFacetBinder();
@@ -153,7 +190,7 @@ export const EditorProvider = observer(function EditorProvider({
       containerRef.current = null;
     };
     // oxlint-disable-next-line react/exhaustive-deps
-  }, []);
+  }, [monacoReady]);
 
   useEffect(() => {
     const container = containerRef.current;
@@ -165,7 +202,7 @@ export const EditorProvider = observer(function EditorProvider({
       editorScopeInstance.setFocusDelegate(undefined);
       editorScopeInstance.attachRef(null);
     };
-  }, [editorScopeInstance]);
+  }, [editorScopeInstance, monacoReady]);
 
   // ---------------------------------------------------------------------------
   // Model attachment — autorun that re-evaluates whenever the pane-local active
@@ -218,7 +255,7 @@ export const EditorProvider = observer(function EditorProvider({
         }
       }),
     // oxlint-disable-next-line react/exhaustive-deps
-    []
+    [monacoReady]
   );
 
   // ---------------------------------------------------------------------------
@@ -272,6 +309,7 @@ export const EditorProvider = observer(function EditorProvider({
   // ---------------------------------------------------------------------------
   const setEditorHost = useCallback((el: HTMLElement | null) => {
     hostRef.current = el;
+    if (el) setMonacoRequested(true);
     const container = containerRef.current;
     const editor = editorRef.current;
     if (el && container && editor) {

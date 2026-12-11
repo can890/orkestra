@@ -4,8 +4,13 @@ import { err, type Result } from '@orkestra/shared';
 import type { McpServer } from '#primitives/mcp/api';
 import type { AgentConfigMcpError } from '#runtimes/agent-config/api';
 import { installMcpOAuthInputSchema, type InstallMcpOAuthInput } from '../../api/mcp-oauth';
-import { googleWorkspaceBridgeSource } from './google-workspace-bridge';
+import {
+  googleWorkspaceBridgeSource,
+  refreshInstalledGoogleWorkspaceBridges,
+} from './google-workspace-bridge';
 import { mcpOAuthBridgeSource } from './mcp-oauth-bridge';
+
+export { refreshInstalledGoogleWorkspaceBridges };
 
 export async function installMcpOAuth(
   input: InstallMcpOAuthInput,
@@ -60,6 +65,7 @@ export async function installMcpOAuth(
       timeout: 180,
     });
     if (!saved.success) await rm(directory, { recursive: true, force: true });
+    else if (google) void refreshInstalledGoogleWorkspaceBridges(home).catch(() => undefined);
     return saved;
   } catch {
     if (directory) await rm(directory, { recursive: true, force: true }).catch(() => {});

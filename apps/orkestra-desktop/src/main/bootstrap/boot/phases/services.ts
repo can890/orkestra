@@ -242,7 +242,6 @@ import { toPlaintextSecretStore } from '@main/host/secrets/plaintext-secret-stor
 import {
   hideHeySovraOverlayWindow,
   isHeySovraOverlayVisible,
-  prewarmHeySovraOverlayWindow,
   registerHeySovraOverlayIpc,
   showHeySovraOverlayWindow,
 } from '@main/host/hey-sovra-overlay-window';
@@ -533,6 +532,9 @@ export async function bootServices(
     phoneControl,
     projectChatActions,
   });
+  void agentTools.ensureLazyMcpHub().catch((error: unknown) => {
+    log.warn('lazy MCP hub initialization failed', { error: String(error) });
+  });
   // Atlas: kart metni başlık/commit iletisiyle aynı metin üretimiyle yazılır; servis aşağıda kurulur.
   const atlas = createDesktopAtlasService({
     db,
@@ -555,6 +557,7 @@ export async function bootServices(
     env: () => getUserShellEnv(),
     adapterPath: resolveDesktopAdapterPath,
     nodeExecutable: process.execPath,
+    tools: agentTools,
   });
   const mediaStudio = new MediaStudioService({
     pickImage: async () => {
@@ -1341,7 +1344,9 @@ export async function bootServices(
     router: hydrogenRouter,
     prewarmVoice: () => {
       voiceRuntime.localTts.warmUp();
-      voiceRuntime.streamingStt.warmUp();
+      if (isHeadless) {
+        voiceRuntime.streamingStt.warmUp();
+      }
     },
     voice: {
       streamingStt: voiceRuntime.streamingStt,
@@ -1741,23 +1746,25 @@ export async function bootServices(
     offHeySovraAgentStatus();
   });
 
-  // İlk sesli komutta soğuk başlangıç beklemesi olmaması için Hydrogen ACP (desktop + mobile) + Pocket TTS ön ısıtması.
-  // Huawei/başsız (SOVRA_HEADLESS=1) modda yalnızca overlay penceresi ve masaüstü yönlendiricisi atlanır.
+  // İlk sesli komutta soğuk başlangıç beklemesi olmaması için Hydrogen ACP ön ısıtması.
+  // Masaüstü Mac'te yalnızca paylaşımlı masaüstü yönlendiricisi ısıtılır; overlay ve ses işçileri
+  // ilk uyandırmada tembel açılır. Huawei/başsız (SOVRA_HEADLESS=1) modda mobil yönlendirici ile
+  // yerel TTS/STT işçileri önden ısıtılır.
   if (process.env.CI !== 'true' && process.env.NODE_ENV !== 'test') {
     let mobilePrewarmTimer: ReturnType<typeof setTimeout> | null = null;
     const prewarmTimer = setTimeout(() => {
       if (!isHeadless) {
-        prewarmHeySovraOverlayWindow();
         hydrogenRouter.warmUp('desktop');
+      } else {
+        // Başsız Huawei telefon/saat komutlarına yedek ana bilgisayar olarak cevap verir: soğuk
+        // dikte (~4 sn) + seslendirme (~10 sn) yüklemesi ilk komutu 15-20 sn geciktiriyordu.
+        voiceRuntime.localTts.warmUp();
+        voiceRuntime.streamingStt.warmUp();
+        mobilePrewarmTimer = setTimeout(() => {
+          hydrogenRouter.warmUp('mobile');
+        }, 1_500);
+        mobilePrewarmTimer.unref();
       }
-      // Başsız Huawei telefon/saat komutlarına yedek ana bilgisayar olarak cevap verir: soğuk
-      // dikte (~4 sn) + seslendirme (~10 sn) yüklemesi ilk komutu 15-20 sn geciktiriyordu.
-      voiceRuntime.localTts.warmUp();
-      voiceRuntime.streamingStt.warmUp();
-      mobilePrewarmTimer = setTimeout(() => {
-        hydrogenRouter.warmUp('mobile');
-      }, 1_500);
-      mobilePrewarmTimer.unref();
       if (process.platform === 'darwin') {
         void Promise.all([
           getProjects(db),

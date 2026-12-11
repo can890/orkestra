@@ -16,6 +16,7 @@ const OVERLAY_WIDTH = 560;
 const OVERLAY_HEIGHT = 410;
 const OVERLAY_BOTTOM_MARGIN = 8;
 const OVERLAY_HIDE_DELAY_MS = 180;
+export const OVERLAY_IDLE_DESTROY_MS = 5 * 60_000;
 
 export const HEY_SOVRA_OVERLAY_SURFACE = 'hey-sovra-overlay';
 export const HEY_SOVRA_OVERLAY_IPC_HIDE = 'orkestra:hey-sovra-overlay:hide';
@@ -29,12 +30,70 @@ export const HEY_SOVRA_OVERLAY_IPC_SET_IGNORE_MOUSE =
 let overlayWindow: BrowserWindow | null = null;
 let overlayVisible = false;
 let hideTimer: ReturnType<typeof setTimeout> | null = null;
+let idleDestroyTimer: ReturnType<typeof setTimeout> | null = null;
+let allowDestroy = false;
 let ipcRegistered = false;
 
-function buildOverlayUrl(): string {
-  const base = getRendererUrl();
-  const separator = base.includes('?') ? '&' : '?';
-  return `${base}${separator}surface=${HEY_SOVRA_OVERLAY_SURFACE}`;
+function clearHideTimer(): void {
+  if (hideTimer) {
+    clearTimeout(hideTimer);
+    hideTimer = null;
+  }
+}
+
+function clearIdleDestroyTimer(): void {
+  if (idleDestroyTimer) {
+    clearTimeout(idleDestroyTimer);
+    idleDestroyTimer = null;
+  }
+}
+
+function scheduleIdleDestroyTimer(): void {
+  clearIdleDestroyTimer();
+  idleDestroyTimer = setTimeout(() => {
+    idleDestroyTimer = null;
+    if (overlayVisible) return;
+    destroyHeySovraOverlayWindow();
+  }, OVERLAY_IDLE_DESTROY_MS);
+  idleDestroyTimer.unref?.();
+}
+
+export function destroyHeySovraOverlayWindow(): void {
+  clearHideTimer();
+  clearIdleDestroyTimer();
+  overlayVisible = false;
+  const win = overlayWindow;
+  overlayWindow = null;
+  if (!win || win.isDestroyed()) return;
+  allowDestroy = true;
+  try {
+    win.destroy();
+  } catch (error) {
+    log.debug('Hey Sovra overlay destroy failed', { error: String(error) });
+  } finally {
+    allowDestroy = false;
+  }
+}
+
+export function buildOverlayUrl(baseUrl = getRendererUrl()): string {
+  try {
+    const parsed = new URL(baseUrl);
+    if (parsed.pathname.endsWith('/index.html')) {
+      parsed.pathname = `${parsed.pathname.slice(0, -'/index.html'.length)}/hey-sovra-overlay.html`;
+    } else if (!parsed.pathname.endsWith('/hey-sovra-overlay.html')) {
+      const prefix = parsed.pathname.endsWith('/') ? parsed.pathname.slice(0, -1) : parsed.pathname;
+      parsed.pathname = `${prefix}/hey-sovra-overlay.html`;
+    }
+    parsed.searchParams.set('surface', HEY_SOVRA_OVERLAY_SURFACE);
+    return parsed.toString();
+  } catch {
+    const [withoutQuery, query] = baseUrl.split('?');
+    const cleanPath = (withoutQuery ?? baseUrl).replace(/\/index\.html$/, '').replace(/\/+$/, '');
+    const suffix = query
+      ? `${query}&surface=${HEY_SOVRA_OVERLAY_SURFACE}`
+      : `surface=${HEY_SOVRA_OVERLAY_SURFACE}`;
+    return `${cleanPath}/hey-sovra-overlay.html?${suffix}`;
+  }
 }
 
 function positionOverlayWindow(win: BrowserWindow): void {
@@ -141,17 +200,15 @@ function ensureOverlayWindow(): BrowserWindow {
   });
 
   win.on('close', (event) => {
-    if (shouldAllowWindowClose()) return;
+    if (allowDestroy || shouldAllowWindowClose()) return;
     event.preventDefault();
     if (isShutdownInProgress()) return;
     hideHeySovraOverlayWindow();
   });
 
   win.on('closed', () => {
-    if (hideTimer) {
-      clearTimeout(hideTimer);
-      hideTimer = null;
-    }
+    clearHideTimer();
+    clearIdleDestroyTimer();
     overlayVisible = false;
     if (overlayWindow === win) {
       overlayWindow = null;
@@ -173,18 +230,12 @@ export function isHeySovraOverlayVisible(): boolean {
 }
 
 export function prewarmHeySovraOverlayWindow(): void {
-  try {
-    ensureOverlayWindow();
-  } catch (error) {
-    log.debug('Hey Sovra overlay prewarm failed', { error: String(error) });
-  }
+  // Bellek optimizasyonu: pencere ilk kullanımda (~<80 ms) tembel oluşturulur; boşta 0 MB harcar.
 }
 
 export function showHeySovraOverlayWindow(options?: { focus?: boolean }): BrowserWindow {
-  if (hideTimer) {
-    clearTimeout(hideTimer);
-    hideTimer = null;
-  }
+  clearHideTimer();
+  clearIdleDestroyTimer();
 
   const win = ensureOverlayWindow();
   positionOverlayWindow(win);
@@ -212,20 +263,22 @@ export function showHeySovraOverlayWindow(options?: { focus?: boolean }): Browse
 export function hideHeySovraOverlayWindow(): void {
   const win = overlayWindow;
   overlayVisible = false;
-  if (!win || win.isDestroyed()) return;
+  if (!win || win.isDestroyed()) {
+    clearIdleDestroyTimer();
+    return;
+  }
 
   applyIgnoreMouseEvents(win, true);
   sendVisibilityToRenderer(win, false);
-  if (hideTimer) {
-    clearTimeout(hideTimer);
-  }
+  clearHideTimer();
   hideTimer = setTimeout(() => {
     hideTimer = null;
     if (!overlayVisible && overlayWindow && !overlayWindow.isDestroyed()) {
       overlayWindow.hide();
     }
   }, OVERLAY_HIDE_DELAY_MS);
-  hideTimer.unref();
+  hideTimer.unref?.();
+  scheduleIdleDestroyTimer();
 }
 
 export function focusHeySovraOverlayWindow(): void {

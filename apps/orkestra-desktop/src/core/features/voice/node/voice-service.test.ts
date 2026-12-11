@@ -7,6 +7,16 @@ import {
 } from '@core/features/voice/api/contract';
 import type { SecretStore } from '@core/primitives/secrets/api/secret-store';
 import {
+  DESKTOP_TTS_IDLE_UNLOAD_MS,
+  HEADLESS_TTS_IDLE_UNLOAD_MS,
+  resolveLocalTtsIdleUnloadMs,
+} from './local-tts-runner';
+import {
+  DESKTOP_STREAMING_STT_IDLE_UNLOAD_MS,
+  HEADLESS_STREAMING_STT_IDLE_UNLOAD_MS,
+  resolveStreamingSttIdleUnloadMs,
+} from './streaming-stt-runner';
+import {
   createVoiceService,
   ELEVENLABS_API_KEY_SECRET,
   OPENAI_STT_API_KEY_SECRET,
@@ -718,5 +728,21 @@ describe('VoiceWireController uzak TTS uç noktaları', () => {
         durationMs: 2450,
       })
     );
+  });
+});
+
+describe('Ses işçileri boşta kapatma süreleri (bellek optimizasyonu)', () => {
+  it('masaüstünde Pocket TTS 10 dk, Streaming STT 3 dk; yalnız SOVRA_HEADLESS=1 iken 6 saat olur', () => {
+    expect(resolveLocalTtsIdleUnloadMs({})).toBe(DESKTOP_TTS_IDLE_UNLOAD_MS);
+    expect(DESKTOP_TTS_IDLE_UNLOAD_MS).toBe(10 * 60_000);
+    expect(resolveLocalTtsIdleUnloadMs({ SOVRA_HEADLESS: '1' })).toBe(HEADLESS_TTS_IDLE_UNLOAD_MS);
+    expect(HEADLESS_TTS_IDLE_UNLOAD_MS).toBe(6 * 60 * 60_000);
+
+    expect(resolveStreamingSttIdleUnloadMs({})).toBe(DESKTOP_STREAMING_STT_IDLE_UNLOAD_MS);
+    expect(DESKTOP_STREAMING_STT_IDLE_UNLOAD_MS).toBe(3 * 60_000);
+    expect(resolveStreamingSttIdleUnloadMs({ SOVRA_HEADLESS: '1' })).toBe(
+      HEADLESS_STREAMING_STT_IDLE_UNLOAD_MS
+    );
+    expect(HEADLESS_STREAMING_STT_IDLE_UNLOAD_MS).toBe(6 * 60 * 60_000);
   });
 });

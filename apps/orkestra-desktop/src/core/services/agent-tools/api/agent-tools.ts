@@ -9,6 +9,7 @@ export type AgentToolsMcpServer = {
   command: string;
   args: string[];
   env?: Record<string, string>;
+  http?: { url: string; headers?: Record<string, string> };
 };
 
 /** Konuşmaya özel araç sunucusu hazırlanırken bilinen kapsam. */

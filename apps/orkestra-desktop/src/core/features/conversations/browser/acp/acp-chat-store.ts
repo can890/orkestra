@@ -120,7 +120,26 @@ export interface AgentAffordances {
 
 type StoredPromptAttachment = Extract<PromptAttachment, { type: 'attachment' }>;
 
+const DRAFT_ATTACHMENT_DATA_URL_CACHE_MAX = 24;
 const draftAttachmentDataUrlCache = new Map<string, string>();
+
+function getDraftAttachmentDataUrl(key: string): string | undefined {
+  const value = draftAttachmentDataUrlCache.get(key);
+  if (value === undefined) return undefined;
+  draftAttachmentDataUrlCache.delete(key);
+  draftAttachmentDataUrlCache.set(key, value);
+  return value;
+}
+
+function setDraftAttachmentDataUrl(key: string, url: string): void {
+  draftAttachmentDataUrlCache.delete(key);
+  draftAttachmentDataUrlCache.set(key, url);
+  while (draftAttachmentDataUrlCache.size > DRAFT_ATTACHMENT_DATA_URL_CACHE_MAX) {
+    const oldestKey = draftAttachmentDataUrlCache.keys().next().value;
+    if (oldestKey !== undefined) draftAttachmentDataUrlCache.delete(oldestKey);
+    else break;
+  }
+}
 
 export type AcpPromptAttachment = {
   ref: StoredPromptAttachment;
@@ -1899,7 +1918,7 @@ async function resolveDraftAttachmentDataUrl(
   attachmentId: string
 ): Promise<DraftAttachmentPreviewResult> {
   const cacheKey = `${conversationId}:${attachmentId}`;
-  const cached = draftAttachmentDataUrlCache.get(cacheKey);
+  const cached = getDraftAttachmentDataUrl(cacheKey);
   if (cached) return { kind: 'resolved', dataUrl: cached };
   try {
     const result = await store.downloadAttachment(attachmentId);
@@ -1909,7 +1928,7 @@ async function resolveDraftAttachmentDataUrl(
         : { kind: 'unavailable' };
     }
     const dataUrl = `data:${result.data.ref.mimeType};base64,${bytesToBase64(result.data.data)}`;
-    draftAttachmentDataUrlCache.set(cacheKey, dataUrl);
+    setDraftAttachmentDataUrl(cacheKey, dataUrl);
     return { kind: 'resolved', dataUrl };
   } catch {
     return { kind: 'unavailable' };

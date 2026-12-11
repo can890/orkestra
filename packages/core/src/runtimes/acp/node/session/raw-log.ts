@@ -55,10 +55,10 @@ export interface RawAcpLogEntry {
   event: RawAcpEvent;
 }
 
-const DEFAULT_MAX_ENTRIES = 50_000;
+const DEFAULT_MAX_ENTRIES = 5_000;
 // Retention is capped by bytes as well as entries so a chatty session (large tool
 // results, big prompts) cannot grow the in-memory log without bound.
-const DEFAULT_MAX_BYTES = 16 * 1024 * 1024;
+const DEFAULT_MAX_BYTES = 2 * 1024 * 1024;
 
 export interface RawAcpLogOptions {
   maxEntries?: number;

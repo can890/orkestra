@@ -88,22 +88,35 @@ function recordToPairs(record: Record<string, string> | undefined) {
 }
 
 /**
- * Appends conversation-scoped stdio servers. Stdio is mandatory for every ACP agent, so no
- * capability gate applies; a conversation server replaces a configured one with the same name.
+ * Appends conversation-scoped servers. When the agent advertises Streamable HTTP MCP support and
+ * the conversation server provides an `http` endpoint, emits `{ type: 'http', ... }` directly
+ * (avoiding spawning a local stdio bridge process). Otherwise falls back to stdio. A conversation
+ * server replaces a configured one with the same name.
  */
 export function withConversationMcpServers(
   servers: readonly AcpMcpServer[],
-  extra: readonly AcpSessionMcpServer[] | undefined
+  extra: readonly AcpSessionMcpServer[] | undefined,
+  capabilities?: AcpMcpCapabilities
 ): AcpMcpServer[] {
   if (!extra?.length) return [...servers];
   const names = new Set(extra.map((server) => server.name));
   return [
     ...servers.filter((server) => !names.has(server.name)),
-    ...extra.map((server) => ({
-      name: server.name,
-      command: server.command,
-      args: [...server.args],
-      env: Object.entries(server.env ?? {}).map(([name, value]) => ({ name, value })),
-    })),
+    ...extra.map((server): AcpMcpServer => {
+      if (capabilities?.http === true && server.http?.url) {
+        return {
+          type: 'http',
+          name: server.name,
+          url: server.http.url,
+          headers: recordToPairs(server.http.headers),
+        };
+      }
+      return {
+        name: server.name,
+        command: server.command,
+        args: [...server.args],
+        env: recordToPairs(server.env),
+      };
+    }),
   ];
 }

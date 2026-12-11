@@ -77,7 +77,17 @@ function readChildColabServer() {
   if (!raw) return null;
   try {
     const parsed = JSON.parse(raw);
-    if (!parsed || typeof parsed.command !== 'string' || !parsed.command) return null;
+    if (!parsed || typeof parsed !== 'object') return null;
+    if (parsed.type === 'http' && typeof parsed.url === 'string' && parsed.url) {
+      const headers = {};
+      if (parsed.headers && typeof parsed.headers === 'object') {
+        for (const [key, value] of Object.entries(parsed.headers)) {
+          if (typeof key === 'string' && key.trim() && typeof value === 'string') headers[key] = value;
+        }
+      }
+      return { type: 'http', url: parsed.url, headers };
+    }
+    if (typeof parsed.command !== 'string' || !parsed.command) return null;
     const env = {};
     if (parsed.env && typeof parsed.env === 'object') {
       for (const [key, value] of Object.entries(parsed.env)) {
@@ -85,6 +95,7 @@ function readChildColabServer() {
       }
     }
     return {
+      type: 'stdio',
       command: parsed.command,
       args: Array.isArray(parsed.args) ? parsed.args.filter((arg) => typeof arg === 'string') : [],
       env,
@@ -836,11 +847,18 @@ async function executeSubagent(args, routing, preserveFullEffort) {
     }
     if (colabTools && colabServer) {
       const key = 'mcp_servers.orkestra-colab.';
-      cliArgs.push(
-        '-c', key + 'command=' + JSON.stringify(colabServer.command),
-        '-c', key + 'args=' + JSON.stringify(colabServer.args),
-        '-c', key + 'env=' + tomlInlineTable(colabServer.env)
-      );
+      if (colabServer.type === 'http') {
+        cliArgs.push('-c', key + 'url=' + JSON.stringify(colabServer.url));
+        if (colabServer.headers && Object.keys(colabServer.headers).length > 0) {
+          cliArgs.push('-c', key + 'http_headers=' + tomlInlineTable(colabServer.headers));
+        }
+      } else {
+        cliArgs.push(
+          '-c', key + 'command=' + JSON.stringify(colabServer.command),
+          '-c', key + 'args=' + JSON.stringify(colabServer.args),
+          '-c', key + 'env=' + tomlInlineTable(colabServer.env)
+        );
+      }
     }
     cliArgs.push('-');
     stdinPayload = childPrompt;
@@ -869,16 +887,26 @@ async function executeSubagent(args, routing, preserveFullEffort) {
       // hemen ardından başka bir seçenek gelir.
       mcpConfigDir = mkdtempSync(join(tmpdir(), 'orkestra-subagent-mcp-'));
       const mcpConfigPath = join(mcpConfigDir, 'mcp.json');
-      writeFileSync(
-        mcpConfigPath,
-        JSON.stringify({
-          mcpServers: {
-            'orkestra-colab': {
+      const colabEntry =
+        colabServer.type === 'http'
+          ? {
+              type: 'http',
+              url: colabServer.url,
+              ...(colabServer.headers && Object.keys(colabServer.headers).length > 0
+                ? { headers: colabServer.headers }
+                : {}),
+            }
+          : {
               type: 'stdio',
               command: colabServer.command,
               args: colabServer.args,
               env: colabServer.env,
-            },
+            };
+      writeFileSync(
+        mcpConfigPath,
+        JSON.stringify({
+          mcpServers: {
+            'orkestra-colab': colabEntry,
           },
         }),
         { mode: 0o600 }
@@ -1578,9 +1606,14 @@ export const COLAB_MCP_SERVER_NAME = 'orkestra-colab';
 export const SUBAGENTS_COLAB_MCP_ENV = 'ORKESTRA_SUBAGENTS_COLAB_MCP';
 
 type StdioAcpMcpServer = Extract<AcpMcpServer, { command: string }>;
+type HttpAcpMcpServer = Extract<AcpMcpServer, { type: 'http' }>;
 
 function isStdioAcpMcpServer(server: AcpMcpServer): server is StdioAcpMcpServer {
   return 'command' in server && typeof server.command === 'string';
+}
+
+function isHttpAcpMcpServer(server: AcpMcpServer): server is HttpAcpMcpServer {
+  return 'type' in server && server.type === 'http' && typeof server.url === 'string';
 }
 
 /**
@@ -1590,19 +1623,26 @@ function isStdioAcpMcpServer(server: AcpMcpServer): server is StdioAcpMcpServer 
  */
 export function shareColabServerWithSubagents(servers: readonly AcpMcpServer[]): AcpMcpServer[] {
   const colab = servers.find(
-    (server): server is StdioAcpMcpServer =>
-      server.name === COLAB_MCP_SERVER_NAME && isStdioAcpMcpServer(server)
+    (server): server is StdioAcpMcpServer | HttpAcpMcpServer =>
+      server.name === COLAB_MCP_SERVER_NAME &&
+      (isStdioAcpMcpServer(server) || isHttpAcpMcpServer(server))
   );
   const index = servers.findIndex(
     (server) => server.name === BUILTIN_SUBAGENTS_MCP_NAME && isStdioAcpMcpServer(server)
   );
   if (!colab || index === -1) return [...servers];
   const subagents = servers[index] as StdioAcpMcpServer;
-  const payload = JSON.stringify({
-    command: colab.command,
-    args: colab.args,
-    env: Object.fromEntries(colab.env.map((entry) => [entry.name, entry.value])),
-  });
+  const payload = isHttpAcpMcpServer(colab)
+    ? JSON.stringify({
+        type: 'http',
+        url: colab.url,
+        headers: Object.fromEntries((colab.headers ?? []).map((entry) => [entry.name, entry.value])),
+      })
+    : JSON.stringify({
+        command: colab.command,
+        args: colab.args,
+        env: Object.fromEntries(colab.env.map((entry) => [entry.name, entry.value])),
+      });
   const next = [...servers];
   next[index] = {
     ...subagents,

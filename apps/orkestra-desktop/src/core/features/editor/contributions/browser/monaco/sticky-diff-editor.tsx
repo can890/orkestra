@@ -1,6 +1,6 @@
 import { autorun, observable, runInAction } from 'mobx';
 import type * as monaco from 'monaco-editor';
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { Facet } from '@core/features/editor/api/browser/open-file-store/facet-handle';
 import {
   openFileStore,
@@ -132,17 +132,34 @@ export function StickyDiffEditor({
   onEditorChangeRef.current = onEditorChange;
 
   const { effectiveTheme } = useTheme();
+  const diffStyleRef = useRef(diffStyle);
+  diffStyleRef.current = diffStyle;
+  const [monacoReady, setMonacoReady] = useState(() => monacoBootstrap.getMonaco() !== null);
 
-  // Create editor once on mount, dispose on unmount.
-  // Monaco is guaranteed ready because monacoBootstrap.init() is awaited in main.tsx.
   useEffect(() => {
+    if (monacoReady) return;
+    let cancelled = false;
+    void monacoBootstrap
+      .init()
+      .then(() => {
+        if (!cancelled) setMonacoReady(true);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [monacoReady]);
+
+  // Create editor once Monaco is ready, dispose on unmount.
+  useEffect(() => {
+    if (!monacoReady) return;
     const m = monacoBootstrap.getMonaco();
     if (!m || !mountRef.current) return;
 
     const editor = m.editor.createDiffEditor(mountRef.current, {
       ...DIFF_EDITOR_BASE_OPTIONS,
       readOnly: true,
-      renderSideBySide: diffStyle === 'split',
+      renderSideBySide: diffStyleRef.current === 'split',
     });
     onEditorChangeRef.current?.(editor);
 
@@ -181,17 +198,18 @@ export function StickyDiffEditor({
       emptyModels.modified = null;
     };
     // oxlint-disable-next-line react/exhaustive-deps
-  }, []);
+  }, [monacoReady]);
 
   // Sync diffStyle changes to the mounted editor.
   useEffect(() => {
     editorBox.get()?.updateOptions({ renderSideBySide: diffStyle === 'split' });
-  }, [diffStyle, editorBox]);
+  }, [diffStyle, editorBox, monacoReady]);
 
   // Sync global Monaco theme (affects all editor instances simultaneously).
   useEffect(() => {
+    if (!monacoReady) return;
     monacoBootstrap.setTheme(effectiveTheme);
-  }, [effectiveTheme]);
+  }, [effectiveTheme, monacoReady]);
 
   const originalKey = original ? sideUri(original) : null;
   const modifiedKey = modified ? sideUri(modified) : null;

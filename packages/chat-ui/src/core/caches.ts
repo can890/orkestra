@@ -163,7 +163,9 @@ function lruGet<V>(cache: Map<string, V>, key: string): V | undefined {
 }
 
 function lruSet<V>(cache: Map<string, V>, key: string, val: V, maxSize: number): void {
-  if (cache.size >= maxSize) {
+  if (cache.has(key)) {
+    cache.delete(key);
+  } else if (cache.size >= maxSize) {
     cache.delete(cache.keys().next().value!);
   }
   cache.set(key, val);
@@ -261,6 +263,7 @@ export type ParseCaches = {
 
 export type ChatCaches = SharedCaches & ParseCaches;
 
+export const RICH_INLINE_CACHE_MAX = 2000;
 const HIGHLIGHT_CACHE_MAX = 200;
 const DIFF_CACHE_MAX = 100;
 const MERMAID_CACHE_MAX = 100;
@@ -306,10 +309,10 @@ export function createSharedCaches(highlighter?: ChatHighlighter): SharedCaches 
 
     prepareRichInline(items) {
       const key = richInlineKey(items);
-      const cached = richInlineCache.get(key);
+      const cached = lruGet(richInlineCache, key);
       if (cached) return cached;
       const prepared = rawPrepareRichInline(items);
-      richInlineCache.set(key, prepared);
+      lruSet(richInlineCache, key, prepared, RICH_INLINE_CACHE_MAX);
       return prepared;
     },
 

@@ -5,12 +5,18 @@ import { promptInputSchema, queuedPromptSchema } from '#runtimes/acp/api/models/
 import { transcriptTurnSchema } from '#runtimes/acp/api/models/turns';
 import { transcriptPositionSchema, transcriptCoverageSchema } from './models/transcript';
 
-/** Conversation-scoped stdio MCP server appended to the provider's configured servers. */
+/** Conversation-scoped MCP server appended to the provider's configured servers. */
 export const acpSessionMcpServerSchema = z.object({
   name: z.string().min(1),
   command: z.string().min(1),
   args: z.array(z.string()),
   env: z.record(z.string(), z.string()).optional(),
+  http: z
+    .object({
+      url: z.string().min(1),
+      headers: z.record(z.string(), z.string()).optional(),
+    })
+    .optional(),
 });
 export type AcpSessionMcpServer = z.infer<typeof acpSessionMcpServerSchema>;
 

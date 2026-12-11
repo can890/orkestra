@@ -22,9 +22,15 @@ const execFileAsync = promisify(execFile);
 
 const POCKET_TTS_REPO_ID = 'wite-tech/pocket-tts-turkish';
 const DETECT_CACHE_TTL_MS = 30_000;
-// Sesli asistanda soğuk model yükleme (Mac ~3 sn, Huawei ~10 sn) her cevabı geciktiriyordu;
-// motor uzun süre bellekte tutulur (~500 MB).
-const IDLE_UNLOAD_MS = 6 * 60 * 60_000;
+// Masaüstünde (~700 MB RAM) 10 dk boşta kalınca kapatılır; uyanma anında paralel ısınır.
+// Yalnız yavaş Huawei sunucusunda (SOVRA_HEADLESS=1) 6 saat sıcak tutulur.
+export const DESKTOP_TTS_IDLE_UNLOAD_MS = 10 * 60_000;
+export const HEADLESS_TTS_IDLE_UNLOAD_MS = 6 * 60 * 60_000;
+
+export function resolveLocalTtsIdleUnloadMs(env: NodeJS.ProcessEnv = process.env): number {
+  return env.SOVRA_HEADLESS === '1' ? HEADLESS_TTS_IDLE_UNLOAD_MS : DESKTOP_TTS_IDLE_UNLOAD_MS;
+}
+
 const REQUEST_TIMEOUT_MS = 90_000;
 const AUDIO_CACHE_LIMIT = 80;
 
@@ -312,6 +318,7 @@ export type LocalTtsRunnerOptions = {
   resourcesPath?: string;
   appPath?: string;
   hubDir?: string;
+  idleUnloadMs?: number;
   logger?: { warn(message: string, context?: Record<string, unknown>): void };
 };
 
@@ -383,7 +390,10 @@ export class LocalTtsRunner implements LocalTtsPort {
         const pythonPath = status.pythonPath;
         const modelSource = status.modelPath ?? POCKET_TTS_REPO_ID;
         await this.runSerialized(async () => {
-          if (this.worker && !this.worker.proc.killed) return;
+          if (this.worker && !this.worker.proc.killed) {
+            this.scheduleIdleUnload();
+            return;
+          }
           this.clearIdleUnload();
           try {
             const proc = await this.ensureWorker(pythonPath, modelSource);
@@ -415,7 +425,9 @@ export class LocalTtsRunner implements LocalTtsPort {
               });
             });
           } finally {
-            this.scheduleIdleUnload();
+            if (this.worker && !this.worker.proc.killed) {
+              this.scheduleIdleUnload();
+            }
           }
         });
       } catch (error) {
@@ -501,9 +513,11 @@ export class LocalTtsRunner implements LocalTtsPort {
 
   private scheduleIdleUnload(): void {
     if (this.idleTimer) clearTimeout(this.idleTimer);
+    const delayMs = this.options.idleUnloadMs ?? resolveLocalTtsIdleUnloadMs();
+    if (delayMs <= 0) return;
     this.idleTimer = setTimeout(() => {
       this.dispose();
-    }, IDLE_UNLOAD_MS);
+    }, delayMs);
     this.idleTimer.unref();
   }
 

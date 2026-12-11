@@ -2143,3 +2143,63 @@ test('AntigravityBridge strips leaked SYSTEM_MESSAGE blocks from live streaming 
   assert.equal(streamedText, 'Test ediyorum.');
   assert.equal(proc.currentTurn.emitted, true);
 });
+
+test('materializeMcpServers writes HTTP entries cleanly over stale stdio orkestra entries while preserving user servers', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'orkestra-agy-mcp-http-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const mcpConfigPath = join(dir, 'mcp_config.json');
+  await writeFile(
+    mcpConfigPath,
+    JSON.stringify({
+      mcpServers: {
+        'user-custom': { command: '/usr/local/bin/custom-mcp', args: ['--flag'], env: { A: '1' } },
+        'orkestra-browser': {
+          command: '/Applications/Sovra.app/Contents/MacOS/Sovra',
+          args: ['/tmp/orkestra-mcp-bridge-old.cjs'],
+          env: { ELECTRON_RUN_AS_NODE: '1', ORKESTRA_TOOLS_TOKEN: 'stale' },
+        },
+        'orkestra-flow': {
+          command: '/Applications/Sovra.app/Contents/MacOS/Sovra',
+          args: ['/app/out/main/adapters/flow-mcp.mjs'],
+          env: { ELECTRON_RUN_AS_NODE: '1' },
+        },
+      },
+    })
+  );
+  const b = new AntigravityBridge({
+    cli: '/mock/agy',
+    directory: dir,
+    mcpConfigPath,
+    exec: (_cmd, _args, _opts, cb) => cb(null, 'model-1\tModel One\n'),
+  });
+  await b.newSession({
+    cwd: dir,
+    mcpServers: [
+      {
+        type: 'http',
+        name: 'orkestra-browser',
+        url: 'http://127.0.0.1:4567/mcp',
+        headers: [
+          { name: 'authorization', value: 'Bearer fresh-token' },
+          { name: 'x-orkestra-tools-server', value: 'browser' },
+        ],
+      },
+    ],
+  });
+  const written = JSON.parse(await readFile(mcpConfigPath, 'utf8'));
+  assert.deepEqual(written.mcpServers['user-custom'], {
+    command: '/usr/local/bin/custom-mcp',
+    args: ['--flag'],
+    env: { A: '1' },
+  });
+  assert.deepEqual(written.mcpServers['orkestra-browser'], {
+    url: 'http://127.0.0.1:4567/mcp',
+    headers: {
+      authorization: 'Bearer fresh-token',
+      'x-orkestra-tools-server': 'browser',
+    },
+    disabled: false,
+  });
+  assert.equal('command' in written.mcpServers['orkestra-browser'], false);
+  assert.equal(written.mcpServers['orkestra-flow'], undefined);
+});

@@ -1,5 +1,16 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
-import { accessSync, constants, mkdirSync } from 'node:fs';
+import {
+  accessSync,
+  chmodSync,
+  constants,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readlinkSync,
+  symlinkSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -171,13 +182,23 @@ export type WarmHydrogenRunnerOptions = {
   hedgeDelayMs?: number;
   now?: () => number;
   cwd?: string;
+  geminiDir?: string;
   resolveBinary?: () => string | null;
   spawnProcess?: SpawnAgyProcess;
   logger?: Pick<Logger, 'info' | 'warn' | 'debug'>;
 };
 
-// Sesli asistan "Hey Sovra" sonrası soğuk açılışa (10-20 sn) düşmesin diye uzun süre sıcak tutulur.
-const DEFAULT_IDLE_TIMEOUT_MS = 6 * 60 * 60_000;
+// Masaüstünde boşta bellek tutmamak için 20 dk sonra kapanır; yalnız yavaş Huawei sunucusunda
+// (SOVRA_HEADLESS=1) 6 saat sıcak tutulur.
+export const DESKTOP_IDLE_TIMEOUT_MS = 20 * 60_000;
+export const HEADLESS_IDLE_TIMEOUT_MS = 6 * 60 * 60_000;
+
+export function resolveDefaultHydrogenIdleTimeoutMs(
+  env: NodeJS.ProcessEnv = process.env
+): number {
+  return env.SOVRA_HEADLESS === '1' ? HEADLESS_IDLE_TIMEOUT_MS : DESKTOP_IDLE_TIMEOUT_MS;
+}
+
 export const DEFAULT_REQUEST_TIMEOUT_MS = 18_000;
 // Her soru artık kendi temiz ACP oturumunda koşar (bağlam birikmez); süreç yalnızca bellek
 // hijyeni için bu kadar sorudan sonra arka planda tazelenir.
@@ -192,6 +213,15 @@ const MIN_HEALTHY_LIFETIME_MS = 10_000;
 const DEFAULT_STREAM_JSON_FALLBACK_COOLDOWN_MS = 5 * 60_000;
 const MAX_LINE_BYTES = 2 * 1024 * 1024;
 const ISOLATED_ROUTER_DIR_NAME = 'sovra-hey-router';
+const ISOLATED_GEMINI_DIR_NAME = 'sovra-hey-gemini-dir';
+const GEMINI_AUTH_RUNTIME_ENTRIES = [
+  'antigravity-cli',
+  'antigravity',
+  'google_accounts.json',
+  'oauth_creds.json',
+  'settings.json',
+  'state.json',
+] as const;
 const MAX_ATLAS_LOOKUPS_PER_TURN = 2;
 const MAX_ROUTER_STEPS_PER_TURN = 3;
 const MAX_ATLAS_CONTEXT_CHARS = 1_200;
@@ -436,6 +466,65 @@ function ensureIsolatedCwd(customCwd?: string): string {
   return dir;
 }
 
+/**
+ * `agy acp` sürecinin kullanıcıdaki global MCP sunucularını yükleyerek yüzlerce MB
+ * bellek harcamasını önlemek için izole bir `--gemini-dir` hazırlar.
+ * Kimlik/çalışma dosyalarının içeriği okunmaz; yalnızca diskte varsa sembolik bağ kurulur.
+ */
+export function ensureIsolatedGeminiDir(options?: {
+  baseDir?: string;
+  sourceGeminiDir?: string;
+}): string {
+  const dir = options?.baseDir ?? join(tmpdir(), ISOLATED_GEMINI_DIR_NAME);
+  const configDir = join(dir, 'config');
+  const sourceDir = options?.sourceGeminiDir ?? join(homedir(), '.gemini');
+
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  try {
+    chmodSync(dir, 0o700);
+  } catch {
+    // İzin güncellemesi başarısız olsa bile dizin kullanılabilir.
+  }
+  mkdirSync(configDir, { recursive: true, mode: 0o700 });
+
+  writeFileSync(join(configDir, 'mcp_config.json'), '{"mcpServers":{}}\n', {
+    encoding: 'utf8',
+    mode: 0o600,
+  });
+  writeFileSync(join(configDir, 'config.json'), '{}', {
+    encoding: 'utf8',
+    mode: 0o600,
+  });
+
+  for (const entry of GEMINI_AUTH_RUNTIME_ENTRIES) {
+    const src = join(sourceDir, entry);
+    const dst = join(dir, entry);
+    try {
+      if (!existsSync(src)) continue;
+      let needsLink = true;
+      try {
+        const stat = lstatSync(dst);
+        if (stat.isSymbolicLink() && readlinkSync(dst) === src) {
+          needsLink = false;
+        } else if (stat.isSymbolicLink()) {
+          unlinkSync(dst);
+        } else {
+          needsLink = false;
+        }
+      } catch {
+        // Hedef henüz yok; sembolik bağ oluşturulacak.
+      }
+      if (needsLink) {
+        symlinkSync(src, dst);
+      }
+    } catch {
+      // Sembolik bağ yarışı veya izin hatası süreci engellemesin.
+    }
+  }
+
+  return dir;
+}
+
 export function normalizeHydrogenModelId(modelId?: string): string {
   const trimmed = modelId?.trim();
   if (
@@ -500,14 +589,16 @@ type WarmAcpProcessState = {
   stderrTail: string;
 };
 
-type ScopeSessionState = {
-  readonly scope: HydrogenRunnerScope;
+type SharedProcessState = {
   acpProc: WarmAcpProcessState | null;
+  acpInitPromise: Promise<WarmAcpProcessState> | null;
+  acpInitModelId: string | null;
   streamProc: WarmStreamProcessState | null;
+  streamQueue: Promise<void>;
+  streamInFlight: boolean;
   idleTimer: ReturnType<typeof setTimeout> | null;
   rewarmTimer: ReturnType<typeof setTimeout> | null;
   lastModelId: string | null;
-  queue: Promise<unknown>;
 };
 
 function extractAcpChunkText(update: Record<string, unknown>): string {
@@ -532,8 +623,9 @@ function formatJsonRpcError(error: unknown): string {
 
 /**
  * Antigravity CLI (`agy`) sürecini birincil olarak hafif `acp` JSON-RPC modunda
- * (sıfır MCP, izole boş çalışma dizini, ön-ısıtmalı oturum) sıcak tutar; el sıkışma
- * başarısız olursa otomatik olarak `stream-json` yedeğine geçer.
+ * (sıfır MCP, izole `--gemini-dir` + boş çalışma dizini, tüm kanallar arasında tek
+ * ortak sıcak süreç, her soruda temiz oturum) sıcak tutar; el sıkışma başarısız olursa
+ * otomatik olarak `stream-json` yedeğine geçer.
  */
 export class WarmHydrogenRunner implements HydrogenRunner {
   private readonly defaultModelId: string;
@@ -544,17 +636,29 @@ export class WarmHydrogenRunner implements HydrogenRunner {
   private readonly hedgeDelayMs: number;
   private readonly now: () => number;
   private readonly cwd?: string;
+  private readonly geminiDir?: string;
   private readonly resolveBinary: () => string | null;
   private readonly spawnProcess: SpawnAgyProcess;
   private readonly logger?: Pick<Logger, 'info' | 'warn' | 'debug'>;
 
-  private readonly scopes = new Map<HydrogenRunnerScope, ScopeSessionState>();
+  private readonly sharedProc: SharedProcessState = {
+    acpProc: null,
+    acpInitPromise: null,
+    acpInitModelId: null,
+    streamProc: null,
+    streamQueue: Promise.resolve(),
+    streamInFlight: false,
+    idleTimer: null,
+    rewarmTimer: null,
+    lastModelId: null,
+  };
+  private readonly scopeQueues = new Map<HydrogenRunnerScope, Promise<unknown>>();
   private streamJsonFallbackUntilMs = 0;
   private disposed = false;
 
   constructor(options: WarmHydrogenRunnerOptions = {}) {
     this.defaultModelId = normalizeHydrogenModelId(options.defaultModelId);
-    this.idleTimeoutMs = options.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS;
+    this.idleTimeoutMs = options.idleTimeoutMs ?? resolveDefaultHydrogenIdleTimeoutMs();
     this.requestTimeoutMs = options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
     this.maxTurnsPerSession = Math.max(
       1,
@@ -567,6 +671,7 @@ export class WarmHydrogenRunner implements HydrogenRunner {
     this.hedgeDelayMs = Math.max(0, options.hedgeDelayMs ?? DEFAULT_HEDGE_DELAY_MS);
     this.now = options.now ?? Date.now;
     this.cwd = options.cwd;
+    this.geminiDir = options.geminiDir;
     this.resolveBinary = options.resolveBinary ?? resolveAgyBinary;
     this.spawnProcess =
       options.spawnProcess ??
@@ -574,21 +679,40 @@ export class WarmHydrogenRunner implements HydrogenRunner {
     this.logger = options.logger;
   }
 
-  private getScopeState(scope: HydrogenRunnerScope): ScopeSessionState {
-    let existing = this.scopes.get(scope);
-    if (!existing) {
-      existing = {
-        scope,
-        acpProc: null,
-        streamProc: null,
-        idleTimer: null,
-        rewarmTimer: null,
-        lastModelId: null,
-        queue: Promise.resolve(),
-      };
-      this.scopes.set(scope, existing);
+  private enqueueForScope<T>(scope: HydrogenRunnerScope, work: () => Promise<T>): Promise<T> {
+    const prev = this.scopeQueues.get(scope) ?? Promise.resolve();
+    const job = prev.then(work);
+    this.scopeQueues.set(scope, job.catch(() => {}));
+    return job;
+  }
+
+  private hasActiveAcpPrompts(state: WarmAcpProcessState | null): boolean {
+    if (!state || state.closed) return false;
+    for (const entry of state.pending.values()) {
+      if (entry.isPrompt) return true;
     }
-    return existing;
+    return false;
+  }
+
+  private awaitWithAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+    if (!signal) return promise;
+    if (signal.aborted) {
+      return Promise.reject(new Error('Hey Sovra isteği iptal edildi.'));
+    }
+    return new Promise<T>((resolve, reject) => {
+      const onAbort = () => reject(new Error('Hey Sovra isteği iptal edildi.'));
+      signal.addEventListener('abort', onAbort, { once: true });
+      promise.then(
+        (value) => {
+          signal.removeEventListener('abort', onAbort);
+          resolve(value);
+        },
+        (error: unknown) => {
+          signal.removeEventListener('abort', onAbort);
+          reject(error);
+        }
+      );
+    });
   }
 
   private isStreamJsonFallbackActive(): boolean {
@@ -602,66 +726,61 @@ export class WarmHydrogenRunner implements HydrogenRunner {
   }
 
   /**
-   * Uygulama açılışında ACP oturumunu arka planda sessizce hazırlar; ilk sesli komutta
-   * soğuk başlangıç gecikmesini ortadan kaldırır.
+   * Uygulama açılışında veya uyandırmada ortak ACP oturumunu arka planda sessizce hazırlar;
+   * `desktop`/`mobile` gibi tüm kapsamlar aynı tek sıcak süreci paylaşır.
    */
   warmUp(scope: HydrogenRunnerScope = 'desktop'): void {
     if (this.disposed || this.isStreamJsonFallbackActive()) return;
-    const scopeState = this.getScopeState(scope);
-    const current = scopeState.acpProc;
+    const current = this.sharedProc.acpProc;
     if (current && !current.closed && current.ready && current.turns < this.maxTurnsPerSession) {
-      this.armIdleTimer(scopeState);
+      if (!this.hasActiveAcpPrompts(current)) {
+        this.armIdleTimer();
+      }
       return;
     }
-    const job = scopeState.queue.then(async () => {
-      if (this.disposed || this.isStreamJsonFallbackActive()) return;
-      try {
-        await this.ensureAcpReady(
-          scopeState,
-          scopeState.lastModelId ?? this.defaultModelId,
-          this.requestTimeoutMs
-        );
-        this.armIdleTimer(scopeState);
-      } catch (error) {
-        this.terminateAcpProcess(scopeState, 'Ön ısıtma tamamlanamadı.');
+    if (this.sharedProc.acpInitPromise) {
+      return;
+    }
+    const modelId = this.sharedProc.lastModelId ?? this.defaultModelId;
+    void this.ensureAcpReady(modelId, this.requestTimeoutMs)
+      .then((readyState) => {
+        if (!this.disposed && !readyState.closed && !this.hasActiveAcpPrompts(readyState)) {
+          this.armIdleTimer();
+        }
+      })
+      .catch((error: unknown) => {
+        if (!this.hasActiveAcpPrompts(this.sharedProc.acpProc)) {
+          this.terminateAcpProcess('Ön ısıtma tamamlanamadı.');
+        }
         this.logger?.debug('Hey Sovra ACP ön ısıtması atlandı', {
           scope,
           error: error instanceof Error ? error.message : String(error),
         });
-      }
-    });
-    scopeState.queue = job.catch(() => {});
+      });
   }
 
   resetSession(scope?: HydrogenRunnerScope): void {
-    if (scope) {
-      const scopeState = this.scopes.get(scope);
-      if (!scopeState) return;
-      this.resetScope(scopeState);
+    const current = this.sharedProc.acpProc;
+    if (scope && current && !current.closed && this.hasActiveAcpPrompts(current)) {
+      // Başka bir kapsamda süren aktif soru varsa ortak süreci öldürme; yalnızca yedek oturumu sıfırla.
+      current.sessionId = null;
       return;
     }
-    for (const scopeState of this.scopes.values()) {
-      this.resetScope(scopeState);
-    }
+    this.clearIdleTimer();
+    const hadAcp = Boolean(current);
+    this.terminateAcpProcess('Hey Sovra oturumu sıfırlandı.');
+    this.terminateStreamProcess('Hey Sovra oturumu sıfırlandı.');
+    if (hadAcp) this.scheduleRewarm(0);
   }
 
-  /** Oturumu kapatır ve bir sonraki sesli komut soğuk başlamasın diye hemen yeniden ısıtır. */
-  private resetScope(scopeState: ScopeSessionState): void {
-    this.clearIdleTimer(scopeState);
-    const hadAcp = Boolean(scopeState.acpProc);
-    this.terminateAcpProcess(scopeState, 'Hey Sovra oturumu sıfırlandı.');
-    this.terminateStreamProcess(scopeState, 'Hey Sovra oturumu sıfırlandı.');
-    if (hadAcp) this.scheduleRewarm(scopeState, 0);
-  }
-
-  private scheduleRewarm(scopeState: ScopeSessionState, delayMs: number): void {
-    if (this.disposed || scopeState.rewarmTimer) return;
-    scopeState.rewarmTimer = setTimeout(() => {
-      scopeState.rewarmTimer = null;
-      if (this.disposed || scopeState.acpProc) return;
-      this.warmUp(scopeState.scope);
+  private scheduleRewarm(delayMs: number): void {
+    if (this.disposed || this.sharedProc.rewarmTimer) return;
+    this.sharedProc.rewarmTimer = setTimeout(() => {
+      this.sharedProc.rewarmTimer = null;
+      if (this.disposed || this.sharedProc.acpProc || this.sharedProc.acpInitPromise) return;
+      this.warmUp('desktop');
     }, delayMs);
-    scopeState.rewarmTimer.unref?.();
+    this.sharedProc.rewarmTimer.unref?.();
   }
 
   ask(
@@ -676,36 +795,31 @@ export class WarmHydrogenRunner implements HydrogenRunner {
     }
   ): Promise<string> {
     const scope: HydrogenRunnerScope = options?.scope ?? 'desktop';
-    const scopeState = this.getScopeState(scope);
     const modelId = normalizeHydrogenModelId(options?.modelId ?? this.defaultModelId);
     const timeoutMs = options?.timeoutMs ?? this.requestTimeoutMs;
     const signal = options?.signal;
     const images = options?.images;
     const onChunk = options?.onChunk;
-    scopeState.lastModelId = modelId;
-    const job = scopeState.queue.then(() =>
-      this.runWithRetry(scopeState, prompt, modelId, timeoutMs, signal, images, onChunk)
+    this.sharedProc.lastModelId = modelId;
+    return this.enqueueForScope(scope, () =>
+      this.runWithRetry(scope, prompt, modelId, timeoutMs, signal, images, onChunk)
     );
-    scopeState.queue = job.catch(() => {});
-    return job;
   }
 
   dispose(): void {
     this.disposed = true;
-    for (const scopeState of this.scopes.values()) {
-      this.clearIdleTimer(scopeState);
-      if (scopeState.rewarmTimer) {
-        clearTimeout(scopeState.rewarmTimer);
-        scopeState.rewarmTimer = null;
-      }
-      this.terminateAcpProcess(scopeState, 'Hey Sovra oturumu kapatıldı.');
-      this.terminateStreamProcess(scopeState, 'Hey Sovra oturumu kapatıldı.');
+    this.clearIdleTimer();
+    if (this.sharedProc.rewarmTimer) {
+      clearTimeout(this.sharedProc.rewarmTimer);
+      this.sharedProc.rewarmTimer = null;
     }
-    this.scopes.clear();
+    this.terminateAcpProcess('Hey Sovra oturumu kapatıldı.');
+    this.terminateStreamProcess('Hey Sovra oturumu kapatıldı.');
+    this.scopeQueues.clear();
   }
 
   private async runWithRetry(
-    scopeState: ScopeSessionState,
+    scope: HydrogenRunnerScope,
     prompt: string,
     modelId: string,
     timeoutMs: number,
@@ -721,12 +835,12 @@ export class WarmHydrogenRunner implements HydrogenRunner {
     }
 
     if (this.isStreamJsonFallbackActive()) {
-      return this.runStreamJsonWithRetry(scopeState, prompt, modelId, timeoutMs, signal, onChunk);
+      return this.runStreamJsonWithRetry(scope, prompt, modelId, timeoutMs, signal, onChunk);
     }
 
     // Cooldown sona erdiyse hızlı ACP'ye geri dön; varsa eski stream-json sürecini temizle.
-    if (scopeState.streamProc) {
-      this.terminateStreamProcess(scopeState, 'ACP moduna geri dönülüyor.');
+    if (this.sharedProc.streamProc) {
+      this.terminateStreamProcess('ACP moduna geri dönülüyor.');
     }
 
     const binary = this.resolveBinary();
@@ -736,23 +850,26 @@ export class WarmHydrogenRunner implements HydrogenRunner {
 
     let state: WarmAcpProcessState;
     try {
-      state = await this.ensureAcpReady(scopeState, modelId, timeoutMs, signal);
+      state = await this.ensureAcpReady(modelId, timeoutMs, signal);
     } catch (initError) {
       if (this.disposed || signal?.aborted) throw initError;
       this.logger?.warn('Hey Sovra ACP başlatılamadı, geçici olarak stream-json yedeğine geçiliyor', {
-        scope: scopeState.scope,
+        scope,
         modelId,
         error: initError instanceof Error ? initError.message : String(initError),
       });
-      this.terminateAcpProcess(scopeState, 'ACP yedeğe düşürüldü.');
+      if (!this.hasActiveAcpPrompts(this.sharedProc.acpProc)) {
+        this.terminateAcpProcess('ACP yedeğe düşürüldü.');
+      }
       this.enterStreamJsonFallbackCooldown();
-      return this.runStreamJsonWithRetry(scopeState, prompt, modelId, timeoutMs, signal, onChunk);
+      return this.runStreamJsonWithRetry(scope, prompt, modelId, timeoutMs, signal, onChunk);
     }
 
     try {
       const reply = await this.sendAcpPromptHedged(
-        scopeState,
+        scope,
         state,
+        modelId,
         prompt,
         timeoutMs,
         signal,
@@ -760,21 +877,24 @@ export class WarmHydrogenRunner implements HydrogenRunner {
         onChunk
       );
       this.streamJsonFallbackUntilMs = 0;
-      this.rotateIfExhausted(scopeState, state);
+      this.rotateIfExhausted(state);
       return reply;
     } catch (firstError) {
       if (this.disposed || signal?.aborted) throw firstError;
       this.logger?.warn('Hey Sovra ACP oturumu hata verdi, bir kez yenileniyor', {
-        scope: scopeState.scope,
+        scope,
         modelId,
         error: firstError instanceof Error ? firstError.message : String(firstError),
       });
-      this.terminateAcpProcess(scopeState, 'Sıcak ACP oturumu yeniden başlatılıyor.');
+      if (this.sharedProc.acpProc === state && !this.hasActiveAcpPrompts(state)) {
+        this.terminateAcpProcess('Sıcak ACP oturumu yeniden başlatılıyor.');
+      }
       try {
-        const fresh = await this.ensureAcpReady(scopeState, modelId, timeoutMs, signal);
+        const fresh = await this.ensureAcpReady(modelId, timeoutMs, signal);
         const reply = await this.sendAcpPromptHedged(
-          scopeState,
+          scope,
           fresh,
+          modelId,
           prompt,
           timeoutMs,
           signal,
@@ -782,16 +902,16 @@ export class WarmHydrogenRunner implements HydrogenRunner {
           onChunk
         );
         this.streamJsonFallbackUntilMs = 0;
-        this.rotateIfExhausted(scopeState, fresh);
+        this.rotateIfExhausted(fresh);
         return reply;
       } catch (retryInitOrPromptError) {
         if (this.disposed || signal?.aborted) throw retryInitOrPromptError;
         // İkinci denemede oturum bile kurulamadıysa geçici bekleme süresiyle stream-json yedeğine düş.
-        if (!scopeState.acpProc || !scopeState.acpProc.ready) {
-          this.terminateAcpProcess(scopeState, 'ACP yedeğe düşürüldü.');
+        if (!this.sharedProc.acpProc || !this.sharedProc.acpProc.ready) {
+          this.terminateAcpProcess('ACP yedeğe düşürüldü.');
           this.enterStreamJsonFallbackCooldown();
           return this.runStreamJsonWithRetry(
-            scopeState,
+            scope,
             prompt,
             modelId,
             timeoutMs,
@@ -805,38 +925,67 @@ export class WarmHydrogenRunner implements HydrogenRunner {
   }
 
   private async ensureAcpReady(
-    scopeState: ScopeSessionState,
     modelId: string,
     timeoutMs: number,
     signal?: AbortSignal
   ): Promise<WarmAcpProcessState> {
-    this.clearIdleTimer(scopeState);
+    this.clearIdleTimer();
+    const existing = this.sharedProc.acpProc;
     if (
-      scopeState.acpProc &&
-      !scopeState.acpProc.closed &&
-      scopeState.acpProc.ready &&
-      scopeState.acpProc.modelId === modelId &&
-      scopeState.acpProc.turns < this.maxTurnsPerSession
+      existing &&
+      !existing.closed &&
+      existing.ready &&
+      existing.turns < this.maxTurnsPerSession
     ) {
-      return scopeState.acpProc;
+      if (existing.modelId === modelId || this.hasActiveAcpPrompts(existing)) {
+        return existing;
+      }
     }
 
-    if (scopeState.acpProc) {
-      this.terminateAcpProcess(scopeState, 'ACP oturumu yenileniyor.');
+    if (this.sharedProc.acpInitPromise && this.sharedProc.acpInitModelId === modelId) {
+      return this.awaitWithAbort(this.sharedProc.acpInitPromise, signal);
     }
 
+    if (existing && !this.hasActiveAcpPrompts(existing)) {
+      this.terminateAcpProcess('ACP oturumu yenileniyor.');
+    }
+
+    const initPromise = this.spawnAndInitAcpProcess(modelId, timeoutMs);
+    this.sharedProc.acpInitPromise = initPromise;
+    this.sharedProc.acpInitModelId = modelId;
+    initPromise
+      .finally(() => {
+        if (this.sharedProc.acpInitPromise === initPromise) {
+          this.sharedProc.acpInitPromise = null;
+          this.sharedProc.acpInitModelId = null;
+        }
+      })
+      .catch(() => {});
+
+    return this.awaitWithAbort(initPromise, signal);
+  }
+
+  private async spawnAndInitAcpProcess(
+    modelId: string,
+    timeoutMs: number
+  ): Promise<WarmAcpProcessState> {
     const binary = this.resolveBinary();
     if (!binary) {
       throw new Error('Antigravity CLI (agy) bulunamadı.');
     }
 
     const cwd = ensureIsolatedCwd(this.cwd);
+    const geminiDir = ensureIsolatedGeminiDir(
+      this.geminiDir ? { baseDir: this.geminiDir } : undefined
+    );
     const args = [
       '--model',
       modelId,
       '--effort',
       effortForModel(modelId),
       'acp',
+      '--gemini-dir',
+      geminiDir,
       '--include-default-customizations=false',
       '--disable-telemetry',
     ];
@@ -863,7 +1012,7 @@ export class WarmHydrogenRunner implements HydrogenRunner {
       activePromptId: null,
       stderrTail: '',
     };
-    scopeState.acpProc = state;
+    this.sharedProc.acpProc = state;
 
     const rl = createInterface({ input: child.stdout });
     rl.on('line', (line) => this.handleAcpStdoutLine(state, line));
@@ -880,19 +1029,19 @@ export class WarmHydrogenRunner implements HydrogenRunner {
     child.on('error', (error) => {
       state.closed = true;
       rl.close();
-      if (scopeState.acpProc === state) scopeState.acpProc = null;
+      if (this.sharedProc.acpProc === state) this.sharedProc.acpProc = null;
       this.rejectAllAcpPending(state, error instanceof Error ? error : new Error(String(error)));
     });
 
     child.on('close', (code, signalCode) => {
       const wasCurrentAndHealthy =
-        !state.closed && state.ready && scopeState.acpProc === state;
+        !state.closed && state.ready && this.sharedProc.acpProc === state;
       state.closed = true;
       rl.close();
-      if (scopeState.acpProc === state) scopeState.acpProc = null;
+      if (this.sharedProc.acpProc === state) this.sharedProc.acpProc = null;
       // Sıcak süreç beklenmedik şekilde öldüyse bir sonraki komut soğuk başlamasın.
       if (wasCurrentAndHealthy && this.now() - state.startedAt >= MIN_HEALTHY_LIFETIME_MS) {
-        this.scheduleRewarm(scopeState, REWARM_DELAY_MS);
+        this.scheduleRewarm(REWARM_DELAY_MS);
       }
       const suffix = state.stderrTail.trim() ? `: ${state.stderrTail.trim()}` : '';
       this.rejectAllAcpPending(
@@ -904,29 +1053,26 @@ export class WarmHydrogenRunner implements HydrogenRunner {
     });
 
     await this.sendAcpRpc(
-      scopeState,
       state,
       'initialize',
       { protocolVersion: 1, clientCapabilities: {} },
       timeoutMs,
-      false,
-      signal
+      false
     );
 
-    state.sessionId = await this.createAcpSession(scopeState, state, timeoutMs, signal);
+    state.sessionId = await this.createAcpSession(state, modelId, timeoutMs);
     state.ready = true;
     return state;
   }
 
   /** Sıcak süreçte yeni, boş bir ACP oturumu açar (~5 ms). */
   private async createAcpSession(
-    scopeState: ScopeSessionState,
     state: WarmAcpProcessState,
+    modelId: string,
     timeoutMs: number,
     signal?: AbortSignal
   ): Promise<string> {
     const created = (await this.sendAcpRpc(
-      scopeState,
       state,
       'session/new',
       { cwd: state.cwd, mcpServers: [] },
@@ -944,10 +1090,9 @@ export class WarmHydrogenRunner implements HydrogenRunner {
     }
 
     await this.sendAcpRpc(
-      scopeState,
       state,
       'session/set_config_option',
-      { sessionId, configId: 'model', value: state.modelId },
+      { sessionId, configId: 'model', value: modelId },
       timeoutMs,
       false,
       signal
@@ -956,10 +1101,10 @@ export class WarmHydrogenRunner implements HydrogenRunner {
   }
 
   /** Bir sonraki soru için arka planda yedek temiz oturum hazırlar. */
-  private refillSpareSession(scopeState: ScopeSessionState, state: WarmAcpProcessState): void {
+  private refillSpareSession(state: WarmAcpProcessState): void {
     if (state.closed || state.sessionId || state.refillingSession) return;
     state.refillingSession = true;
-    void this.createAcpSession(scopeState, state, this.requestTimeoutMs)
+    void this.createAcpSession(state, state.modelId, this.requestTimeoutMs)
       .then((sessionId) => {
         if (!state.closed && !state.sessionId) state.sessionId = sessionId;
       })
@@ -970,27 +1115,27 @@ export class WarmHydrogenRunner implements HydrogenRunner {
   }
 
   private async takeFreshSession(
-    scopeState: ScopeSessionState,
     state: WarmAcpProcessState,
+    modelId: string,
     timeoutMs: number,
     signal?: AbortSignal
   ): Promise<string> {
-    const spare = state.sessionId;
-    state.sessionId = null;
-    const sessionId = spare ?? (await this.createAcpSession(scopeState, state, timeoutMs, signal));
-    this.refillSpareSession(scopeState, state);
+    const spare = state.modelId === modelId ? state.sessionId : null;
+    if (spare) {
+      state.sessionId = null;
+    }
+    const sessionId = spare ?? (await this.createAcpSession(state, modelId, timeoutMs, signal));
+    this.refillSpareSession(state);
     return sessionId;
   }
 
   /** Tur sınırı dolan süreci kapatır ve arka planda hemen yenisini ısıtır. */
-  private rotateIfExhausted(scopeState: ScopeSessionState, state: WarmAcpProcessState): void {
+  private rotateIfExhausted(state: WarmAcpProcessState): void {
     if (state.turns < this.maxTurnsPerSession) return;
-    if (scopeState.acpProc !== state) return;
-    this.terminateAcpProcess(
-      scopeState,
-      'ACP süreci tur sınırına ulaştı, arka planda tazeleniyor.'
-    );
-    this.scheduleRewarm(scopeState, 0);
+    if (this.sharedProc.acpProc !== state) return;
+    if (this.hasActiveAcpPrompts(state)) return;
+    this.terminateAcpProcess('ACP süreci tur sınırına ulaştı, arka planda tazeleniyor.');
+    this.scheduleRewarm(0);
   }
 
   /**
@@ -999,8 +1144,9 @@ export class WarmHydrogenRunner implements HydrogenRunner {
    * İlk konuşmaya başlayan kazanır; diğeri anında iptal edilir (süreç öldürülmez).
    */
   private sendAcpPromptHedged(
-    scopeState: ScopeSessionState,
+    scope: HydrogenRunnerScope,
     state: WarmAcpProcessState,
+    modelId: string,
     prompt: string,
     timeoutMs: number,
     signal?: AbortSignal,
@@ -1008,9 +1154,9 @@ export class WarmHydrogenRunner implements HydrogenRunner {
     onChunk?: (chunk: string, fullBuffer: string) => void
   ): Promise<string> {
     const canHedge =
-      this.hedgeDelayMs > 0 && HEDGED_SCOPES.has(scopeState.scope) && !(images && images.length > 0);
+      this.hedgeDelayMs > 0 && HEDGED_SCOPES.has(scope) && !(images && images.length > 0);
     if (!canHedge) {
-      return this.sendAcpPrompt(scopeState, state, prompt, timeoutMs, signal, images, onChunk);
+      return this.sendAcpPrompt(state, modelId, prompt, timeoutMs, signal, images, onChunk);
     }
     if (signal?.aborted) {
       return Promise.reject(new Error('Hey Sovra isteği iptal edildi.'));
@@ -1056,8 +1202,8 @@ export class WarmHydrogenRunner implements HydrogenRunner {
           if (winner === index) onChunk?.(chunk, fullBuffer);
         };
         this.sendAcpPrompt(
-          scopeState,
           state,
+          modelId,
           prompt,
           timeoutMs,
           controller.signal,
@@ -1090,7 +1236,7 @@ export class WarmHydrogenRunner implements HydrogenRunner {
         hedgeTimer = null;
         if (settled || winner !== null || state.closed || signal?.aborted) return;
         this.logger?.debug('Hey Sovra yedek istek başlatıldı', {
-          scope: scopeState.scope,
+          scope,
           hedgeDelayMs: this.hedgeDelayMs,
         });
         launch();
@@ -1100,8 +1246,8 @@ export class WarmHydrogenRunner implements HydrogenRunner {
   }
 
   private async sendAcpPrompt(
-    scopeState: ScopeSessionState,
     state: WarmAcpProcessState,
+    modelId: string,
     prompt: string,
     timeoutMs: number,
     signal?: AbortSignal,
@@ -1111,9 +1257,9 @@ export class WarmHydrogenRunner implements HydrogenRunner {
     if (!state.ready || state.closed) {
       throw new Error('Antigravity ACP oturumu hazır değil.');
     }
-    this.clearIdleTimer(scopeState);
+    this.clearIdleTimer();
     // Her soru temiz oturumda: sohbet geçmişi zaten istemde var, eski turlar bağlamı şişirmez.
-    const sessionId = await this.takeFreshSession(scopeState, state, timeoutMs, signal);
+    const sessionId = await this.takeFreshSession(state, modelId, timeoutMs, signal);
     const promptBlocks: Array<
       { type: 'text'; text: string } | { type: 'image'; mimeType: string; data: string }
     > = [{ type: 'text', text: prompt }];
@@ -1129,7 +1275,6 @@ export class WarmHydrogenRunner implements HydrogenRunner {
       }
     }
     const text = (await this.sendAcpRpc(
-      scopeState,
       state,
       'session/prompt',
       {
@@ -1142,12 +1287,13 @@ export class WarmHydrogenRunner implements HydrogenRunner {
       onChunk
     )) as string;
     state.turns += 1;
-    if (!state.closed) this.armIdleTimer(scopeState);
+    if (!state.closed && !this.hasActiveAcpPrompts(state)) {
+      this.armIdleTimer();
+    }
     return text.trim();
   }
 
   private sendAcpRpc(
-    scopeState: ScopeSessionState,
     state: WarmAcpProcessState,
     method: string,
     params: Record<string, unknown>,
@@ -1180,9 +1326,9 @@ export class WarmHydrogenRunner implements HydrogenRunner {
         // Başka canlı soru yoksa süreç takılmış olabilir: kapat ve hemen yeniden ısıt.
         const otherPromptsLive = [...state.pending.values()].some((p) => p.isPrompt);
         if (!promptSessionId || !otherPromptsLive) {
-          const wasCurrent = scopeState.acpProc === state;
-          this.terminateAcpProcess(scopeState, 'Antigravity ACP yanıt zaman aşımına uğradı.');
-          if (wasCurrent && state.ready) this.scheduleRewarm(scopeState, 0);
+          const wasCurrent = this.sharedProc.acpProc === state;
+          this.terminateAcpProcess('Antigravity ACP yanıt zaman aşımına uğradı.');
+          if (wasCurrent && state.ready) this.scheduleRewarm(0);
         }
         reject(new Error(`Antigravity ACP (${method}) ${timeoutMs}ms içinde yanıt vermedi.`));
       }, timeoutMs);
@@ -1197,8 +1343,8 @@ export class WarmHydrogenRunner implements HydrogenRunner {
         if (promptSessionId) {
           // Süreci öldürme (sonraki komut soğuk başlardı); yalnızca bu oturumu iptal et.
           this.cancelAcpSession(state, promptSessionId);
-        } else {
-          this.terminateAcpProcess(scopeState, 'Hey Sovra isteği iptal edildi.');
+        } else if (!this.hasActiveAcpPrompts(state)) {
+          this.terminateAcpProcess('Hey Sovra isteği iptal edildi.');
         }
         reject(new Error('Hey Sovra isteği iptal edildi.'));
       };
@@ -1350,10 +1496,10 @@ export class WarmHydrogenRunner implements HydrogenRunner {
     }
   }
 
-  private terminateAcpProcess(scopeState: ScopeSessionState, reason: string): void {
-    this.clearIdleTimer(scopeState);
-    const current = scopeState.acpProc;
-    scopeState.acpProc = null;
+  private terminateAcpProcess(reason: string): void {
+    this.clearIdleTimer();
+    const current = this.sharedProc.acpProc;
+    this.sharedProc.acpProc = null;
     if (!current) return;
     this.rejectAllAcpPending(current, new Error(reason));
     if (!current.closed) {
@@ -1372,41 +1518,52 @@ export class WarmHydrogenRunner implements HydrogenRunner {
   }
 
   private async runStreamJsonWithRetry(
-    scopeState: ScopeSessionState,
+    scope: HydrogenRunnerScope,
     prompt: string,
     modelId: string,
     timeoutMs: number,
     signal?: AbortSignal,
     onChunk?: (chunk: string, fullBuffer: string) => void
   ): Promise<string> {
+    while (this.sharedProc.streamInFlight) {
+      await this.sharedProc.streamQueue;
+    }
+    let release!: () => void;
+    const done = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    this.sharedProc.streamQueue = done;
+    this.sharedProc.streamInFlight = true;
     try {
-      return await this.runStreamJsonOnce(scopeState, prompt, modelId, timeoutMs, signal, onChunk);
+      return await this.runStreamJsonOnce(prompt, modelId, timeoutMs, signal, onChunk);
     } catch (firstError) {
       if (this.disposed || signal?.aborted) throw firstError;
       this.logger?.warn('Hey Sovra sıcak agy stream-json oturumu hata verdi, bir kez yenileniyor', {
-        scope: scopeState.scope,
+        scope,
         modelId,
         error: firstError instanceof Error ? firstError.message : String(firstError),
       });
-      this.terminateStreamProcess(scopeState, 'Sıcak oturum yeniden başlatılıyor.');
-      return await this.runStreamJsonOnce(scopeState, prompt, modelId, timeoutMs, signal, onChunk);
+      this.terminateStreamProcess('Sıcak oturum yeniden başlatılıyor.');
+      return await this.runStreamJsonOnce(prompt, modelId, timeoutMs, signal, onChunk);
+    } finally {
+      if (this.sharedProc.streamQueue === done) {
+        this.sharedProc.streamInFlight = false;
+      }
+      release();
     }
   }
 
-  private ensureStreamProcess(
-    scopeState: ScopeSessionState,
-    modelId: string
-  ): WarmStreamProcessState {
+  private ensureStreamProcess(modelId: string): WarmStreamProcessState {
     if (
-      scopeState.streamProc &&
-      !scopeState.streamProc.closed &&
-      scopeState.streamProc.modelId === modelId &&
-      scopeState.streamProc.turns < this.maxTurnsPerSession
+      this.sharedProc.streamProc &&
+      !this.sharedProc.streamProc.closed &&
+      this.sharedProc.streamProc.modelId === modelId &&
+      this.sharedProc.streamProc.turns < this.maxTurnsPerSession
     ) {
-      return scopeState.streamProc;
+      return this.sharedProc.streamProc;
     }
-    if (scopeState.streamProc) {
-      this.terminateStreamProcess(scopeState, 'Sıcak stream-json oturumu yenileniyor.');
+    if (this.sharedProc.streamProc) {
+      this.terminateStreamProcess('Sıcak stream-json oturumu yenileniyor.');
     }
     const binary = this.resolveBinary();
     if (!binary) {
@@ -1437,10 +1594,10 @@ export class WarmHydrogenRunner implements HydrogenRunner {
       pending: null,
       stderrTail: '',
     };
-    scopeState.streamProc = state;
+    this.sharedProc.streamProc = state;
 
     const rl = createInterface({ input: child.stdout });
-    rl.on('line', (line) => this.handleStreamStdoutLine(scopeState, state, line));
+    rl.on('line', (line) => this.handleStreamStdoutLine(state, line));
 
     child.stderr.on('data', (chunk: Buffer | string) => {
       const next = state.stderrTail + chunk.toString();
@@ -1454,14 +1611,14 @@ export class WarmHydrogenRunner implements HydrogenRunner {
     child.on('error', (error) => {
       state.closed = true;
       rl.close();
-      if (scopeState.streamProc === state) scopeState.streamProc = null;
+      if (this.sharedProc.streamProc === state) this.sharedProc.streamProc = null;
       this.rejectStreamPending(state, error instanceof Error ? error : new Error(String(error)));
     });
 
     child.on('close', (code, signalCode) => {
       state.closed = true;
       rl.close();
-      if (scopeState.streamProc === state) scopeState.streamProc = null;
+      if (this.sharedProc.streamProc === state) this.sharedProc.streamProc = null;
       const suffix = state.stderrTail.trim() ? `: ${state.stderrTail.trim()}` : '';
       this.rejectStreamPending(
         state,
@@ -1474,11 +1631,7 @@ export class WarmHydrogenRunner implements HydrogenRunner {
     return state;
   }
 
-  private handleStreamStdoutLine(
-    scopeState: ScopeSessionState,
-    state: WarmStreamProcessState,
-    line: string
-  ): void {
+  private handleStreamStdoutLine(state: WarmStreamProcessState, line: string): void {
     const trimmed = line.trim();
     if (!trimmed) return;
     if (trimmed.length > MAX_LINE_BYTES) {
@@ -1527,7 +1680,7 @@ export class WarmHydrogenRunner implements HydrogenRunner {
       clearTimeout(pending.timer);
 
       if (result.status && result.status !== 'SUCCESS') {
-        this.armIdleTimer(scopeState);
+        this.armIdleTimer();
         const errMsg =
           typeof result.error === 'string' && result.error.trim()
             ? result.error.trim()
@@ -1539,11 +1692,10 @@ export class WarmHydrogenRunner implements HydrogenRunner {
       state.turns += 1;
       if (state.turns >= this.maxTurnsPerSession) {
         this.terminateStreamProcess(
-          scopeState,
           'Stream-json oturumu tur sınırına ulaştı, sonraki soruda tazelenecek.'
         );
       } else {
-        this.armIdleTimer(scopeState);
+        this.armIdleTimer();
       }
 
       const responseText =
@@ -1555,7 +1707,6 @@ export class WarmHydrogenRunner implements HydrogenRunner {
   }
 
   private runStreamJsonOnce(
-    scopeState: ScopeSessionState,
     prompt: string,
     modelId: string,
     timeoutMs: number,
@@ -1565,8 +1716,8 @@ export class WarmHydrogenRunner implements HydrogenRunner {
     if (signal?.aborted) {
       return Promise.reject(new Error('Hey Sovra isteği iptal edildi.'));
     }
-    this.clearIdleTimer(scopeState);
-    const state = this.ensureStreamProcess(scopeState, modelId);
+    this.clearIdleTimer();
+    const state = this.ensureStreamProcess(modelId);
 
     return new Promise<string>((resolve, reject) => {
       const timer = setTimeout(() => {
@@ -1574,7 +1725,7 @@ export class WarmHydrogenRunner implements HydrogenRunner {
           const pending = state.pending;
           state.pending = null;
           pending.cleanupAbort?.();
-          this.terminateStreamProcess(scopeState, 'Antigravity yanıt zaman aşımına uğradı.');
+          this.terminateStreamProcess('Antigravity yanıt zaman aşımına uğradı.');
           reject(new Error(`Antigravity yanıtı ${timeoutMs}ms içinde gelmedi.`));
         }
       }, timeoutMs);
@@ -1584,7 +1735,7 @@ export class WarmHydrogenRunner implements HydrogenRunner {
         if (state.pending?.timer === timer) {
           state.pending = null;
           clearTimeout(timer);
-          this.terminateStreamProcess(scopeState, 'Hey Sovra isteği iptal edildi.');
+          this.terminateStreamProcess('Hey Sovra isteği iptal edildi.');
           reject(new Error('Hey Sovra isteği iptal edildi.'));
         }
       };
@@ -1634,27 +1785,27 @@ export class WarmHydrogenRunner implements HydrogenRunner {
     pending.reject(error);
   }
 
-  private armIdleTimer(scopeState: ScopeSessionState): void {
-    this.clearIdleTimer(scopeState);
+  private armIdleTimer(): void {
+    this.clearIdleTimer();
     if (this.disposed || this.idleTimeoutMs <= 0) return;
-    scopeState.idleTimer = setTimeout(() => {
-      this.terminateAcpProcess(scopeState, 'Boşta kalma süresi doldu.');
-      this.terminateStreamProcess(scopeState, 'Boşta kalma süresi doldu.');
+    this.sharedProc.idleTimer = setTimeout(() => {
+      this.terminateAcpProcess('Boşta kalma süresi doldu.');
+      this.terminateStreamProcess('Boşta kalma süresi doldu.');
     }, this.idleTimeoutMs);
-    scopeState.idleTimer.unref();
+    this.sharedProc.idleTimer.unref();
   }
 
-  private clearIdleTimer(scopeState: ScopeSessionState): void {
-    if (scopeState.idleTimer) {
-      clearTimeout(scopeState.idleTimer);
-      scopeState.idleTimer = null;
+  private clearIdleTimer(): void {
+    if (this.sharedProc.idleTimer) {
+      clearTimeout(this.sharedProc.idleTimer);
+      this.sharedProc.idleTimer = null;
     }
   }
 
-  private terminateStreamProcess(scopeState: ScopeSessionState, reason: string): void {
-    this.clearIdleTimer(scopeState);
-    const current = scopeState.streamProc;
-    scopeState.streamProc = null;
+  private terminateStreamProcess(reason: string): void {
+    this.clearIdleTimer();
+    const current = this.sharedProc.streamProc;
+    this.sharedProc.streamProc = null;
     if (!current) return;
     this.rejectStreamPending(current, new Error(reason));
     if (!current.closed) {

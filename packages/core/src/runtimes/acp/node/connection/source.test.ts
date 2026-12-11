@@ -13,6 +13,7 @@ import {
   acpConnectionCacheKey,
   createAcpConnectionSource,
   isAcpConnectionError,
+  isMultiCwdAcpProvider,
   makeAcpConnectionKey,
 } from './source';
 
@@ -23,9 +24,9 @@ function makeBehavior(agent: FakeAcpAgent): IAcpBehavior {
   };
 }
 
-function connectionKey(cwd = '/tmp/workspace') {
+function connectionKey(cwd = '/tmp/workspace', providerId = 'claude') {
   return {
-    providerId: 'claude',
+    providerId,
     cwd,
   };
 }
@@ -50,12 +51,22 @@ function sourceDeps(
 }
 
 describe('createAcpConnectionSource', () => {
-  it('uses host path identity for connection keys', () => {
-    expect(makeAcpConnectionKey('claude', 'C:\\Repo')).toBe(
-      makeAcpConnectionKey('claude', 'c:\\repo')
+  it('uses shared keys for multi-cwd providers and host path identity for other providers', () => {
+    expect(isMultiCwdAcpProvider('claude')).toBe(true);
+    expect(isMultiCwdAcpProvider('antigravity')).toBe(true);
+    expect(isMultiCwdAcpProvider('codex')).toBe(false);
+    expect(isMultiCwdAcpProvider('custom-agent')).toBe(false);
+
+    expect(makeAcpConnectionKey('claude', '/tmp/workspace-1')).toBe('claude:shared');
+    expect(makeAcpConnectionKey('claude', '/tmp/workspace-2')).toBe('claude:shared');
+    expect(makeAcpConnectionKey('antigravity', '/tmp/workspace-1')).toBe('antigravity:shared');
+    expect(makeAcpConnectionKey('antigravity', '/tmp/workspace-2')).toBe('antigravity:shared');
+
+    expect(makeAcpConnectionKey('codex', 'C:\\Repo')).toBe(
+      makeAcpConnectionKey('codex', 'c:\\repo')
     );
-    expect(makeAcpConnectionKey('claude', '/Repo')).not.toBe(
-      makeAcpConnectionKey('claude', '/repo')
+    expect(makeAcpConnectionKey('codex', '/Repo')).not.toBe(
+      makeAcpConnectionKey('codex', '/repo')
     );
   });
 
@@ -121,16 +132,67 @@ describe('createAcpConnectionSource', () => {
     expect(host.allHandles).toHaveLength(2);
   });
 
-  it('provisions separate working directories independently', async () => {
-    const agent = new FakeAcpAgent();
-    const host = new FakeAcpProcessHost();
-    const source = createAcpConnectionSource(sourceDeps(host, vi.fn(), agent));
+  it.each(['claude', 'antigravity'])(
+    'shares a single process across working directories for multi-cwd provider %s',
+    async (providerId) => {
+      const agent = new FakeAcpAgent();
+      const host = new FakeAcpProcessHost();
+      const agentHost = testPluginHost({ providerId, acpBehavior: makeBehavior(agent) });
+      const source = createAcpConnectionSource(sourceDeps(host, vi.fn(), agent, agentHost));
+      const env = { ENV_TEST: 'shared' };
 
-    await acquireResourceAsResult(source, connectionKey('/tmp/workspace-1'), isAcpConnectionError);
-    await acquireResourceAsResult(source, connectionKey('/tmp/workspace-2'), isAcpConnectionError);
+      const first = await acquireResourceAsResult(
+        source,
+        { ...connectionKey('/tmp/workspace-1', providerId), env },
+        isAcpConnectionError
+      );
+      const second = await acquireResourceAsResult(
+        source,
+        { ...connectionKey('/tmp/workspace-2', providerId), env },
+        isAcpConnectionError
+      );
 
-    expect(host.allHandles).toHaveLength(2);
-  });
+      expect(isOk(first)).toBe(true);
+      expect(isOk(second)).toBe(true);
+      if (!isOk(first) || !isOk(second)) return;
+      expect(host.allHandles).toHaveLength(1);
+      expect(first.data.value).toBe(second.data.value);
+
+      await first.data.release();
+      expect(host.lastHandle.kill).not.toHaveBeenCalled();
+
+      await second.data.release();
+      expect(host.lastHandle.kill).toHaveBeenCalledWith('SIGTERM');
+    }
+  );
+
+  it.each(['codex', 'custom-agent'])(
+    'isolates processes per working directory for non-multi-cwd provider %s',
+    async (providerId) => {
+      const agent = new FakeAcpAgent();
+      const host = new FakeAcpProcessHost();
+      const agentHost = testPluginHost({ providerId, acpBehavior: makeBehavior(agent) });
+      const source = createAcpConnectionSource(sourceDeps(host, vi.fn(), agent, agentHost));
+      const env = { ENV_TEST: 'isolated' };
+
+      const first = await acquireResourceAsResult(
+        source,
+        { ...connectionKey('/tmp/workspace-1', providerId), env },
+        isAcpConnectionError
+      );
+      const second = await acquireResourceAsResult(
+        source,
+        { ...connectionKey('/tmp/workspace-2', providerId), env },
+        isAcpConnectionError
+      );
+
+      expect(isOk(first)).toBe(true);
+      expect(isOk(second)).toBe(true);
+      if (!isOk(first) || !isOk(second)) return;
+      expect(host.allHandles).toHaveLength(2);
+      expect(first.data.value).not.toBe(second.data.value);
+    }
+  );
 
   it('forwards provider environment settings to spawn resolution', async () => {
     const host = new FakeAcpProcessHost();

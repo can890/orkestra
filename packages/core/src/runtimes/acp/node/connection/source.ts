@@ -94,7 +94,21 @@ export function createAcpConnectionSource(
   return source;
 }
 
+/**
+ * ACP providers that accept `cwd` per `session/new` and `session/load` rather than binding a
+ * single working directory at process spawn time. Sharing one process per `(providerId, env)`
+ * avoids spawning duplicate agent runtimes across projects.
+ */
+const MULTI_CWD_ACP_PROVIDERS = new Set(['claude', 'antigravity']);
+
+export function isMultiCwdAcpProvider(providerId: string): boolean {
+  return MULTI_CWD_ACP_PROVIDERS.has(providerId);
+}
+
 export function makeAcpConnectionKey(providerId: string, cwd: string): string {
+  if (isMultiCwdAcpProvider(providerId)) {
+    return `${providerId}:shared`;
+  }
   return `${providerId}:${nativePathIdentityKey(cwd)}`;
 }
 

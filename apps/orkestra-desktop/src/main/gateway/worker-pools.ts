@@ -7,16 +7,16 @@ import type { DesktopWorkerId } from '@core/manifests/node/workers';
  * per pool.
  *
  * A pool trades fault isolation for memory: a crash of the host process
- * restarts every member. So only stateless request/response and
- * database-backed runtimes are pooled. The runtimes that own live user
- * sessions (agent and terminal PTYs, running scripts) stay dedicated, and so
- * does file search, whose indexing bursts would stall its poolmates.
+ * restarts every member. ACP stays dedicated, file search stays dedicated
+ * (lazy-started on first use so indexing bursts never stall other pools),
+ * PTY-backed workers (`terminals`, `scripts`, `tui-agents`) share a single
+ * `pty` pool, and filesystem/database runtimes share `fs` and `data` pools.
  */
 const desktopWorkerPools: Record<DesktopWorkerId, string | null> = {
   acp: null,
-  'tui-agents': null,
-  terminals: null,
-  scripts: null,
+  'tui-agents': 'pty',
+  terminals: 'pty',
+  scripts: 'pty',
   'file-search': null,
 
   'fs-watch': 'fs',

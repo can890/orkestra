@@ -1,9 +1,17 @@
 import { execFile } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 import { constants } from 'node:fs';
 import { access } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { isLocalHostRef } from '@orkestra/core/primitives/host/api';
+import {
+  FLOW_SPEC,
+  createMediaToolHandler,
+  httpsDownloader,
+  nodeCliRunner,
+} from '@orkestra/plugins/media/flow-mcp';
+import { HIGGSFIELD_SPEC } from '@orkestra/plugins/media/higgsfield-mcp';
 import {
   MEDIA_PROVIDER_IDS,
   MEDIA_PROVIDER_INFO,
@@ -16,6 +24,8 @@ import type {
   ConversationMcpServerProvider,
   ConversationToolContext,
 } from '@core/services/agent-tools/api/agent-tools';
+import { AGENT_TOOLS_BRIDGE_ENV } from '@core/services/agent-tools/node/agent-tools-bridge';
+import type { AgentToolsBridgeHost } from '@core/services/agent-tools/node/agent-tools-host';
 
 export type MediaCliResult = { exitCode: number; stdout: string; timedOut: boolean };
 
@@ -63,9 +73,18 @@ export type MediaProvidersServiceDeps = {
   adapterPath(fileName: string): string | null;
   /** Köprüyü çalıştıran Node (Electron ikilisi + `ELECTRON_RUN_AS_NODE`). */
   nodeExecutable: string;
+  /** Verildiğinde `orkestra-flow` ve `orkestra-higgsfield` ana süreçte barındırılır (sıfır köprü süreci). */
+  tools?: AgentToolsBridgeHost;
   exists?: (path: string) => Promise<boolean>;
   home?: string;
   now?: () => number;
+};
+
+type MediaSessionContext = {
+  conversationId: string;
+  outputDir: string;
+  requireConfirmation: boolean;
+  cli: string;
 };
 
 async function isExecutable(path: string): Promise<boolean> {
@@ -85,9 +104,58 @@ async function isExecutable(path: string): Promise<boolean> {
 export class MediaProvidersService implements ConversationMcpServerProvider {
   private readonly cache = new Map<MediaProviderId, MediaProviderStatus>();
   private readonly now: () => number;
+  private readonly sessions = new Map<MediaProviderId, Map<string, MediaSessionContext>>();
+  private readonly tokensByConversation = new Map<string, string>();
+  private readonly unregisters: Array<() => void> = [];
 
   constructor(private readonly deps: MediaProvidersServiceDeps) {
     this.now = deps.now ?? Date.now;
+    if (deps.tools) {
+      this.registerInProcessToolServers(deps.tools);
+    }
+  }
+
+  private registerInProcessToolServers(tools: AgentToolsBridgeHost): void {
+    for (const id of MEDIA_PROVIDER_IDS) {
+      const spec = id === 'flow' ? FLOW_SPEC : HIGGSFIELD_SPEC;
+      const info = MEDIA_PROVIDER_INFO[id];
+      const byToken = new Map<string, MediaSessionContext>();
+      this.sessions.set(id, byToken);
+      const unregister = tools.register({
+        id: info.serverName,
+        authenticate: (token) => (byToken.has(token) ? token : null),
+        handle: async (token, method, params) => {
+          const ctx = byToken.get(token);
+          if (!ctx) throw new Error('Media provider session not found.');
+          const handler = createMediaToolHandler(spec, {
+            run: nodeCliRunner,
+            executable: ctx.cli,
+            outputDir: ctx.outputDir,
+            requireConfirmation: ctx.requireConfirmation,
+            download: httpsDownloader,
+            env: this.inProcessCliEnv(),
+          });
+          if (method === 'describe') {
+            return {
+              name: spec.serverName,
+              instructions: spec.instructions,
+              tools: handler.listTools(),
+            };
+          }
+          if (method === 'call') {
+            return handler.callTool(String(params.name ?? ''), params.arguments);
+          }
+          throw new Error(`Unsupported method: ${method}`);
+        },
+      });
+      this.unregisters.push(unregister);
+    }
+  }
+
+  dispose(): void {
+    for (const unregister of this.unregisters.splice(0)) unregister();
+    this.sessions.clear();
+    this.tokensByConversation.clear();
   }
 
   private searchPath(): string[] {
@@ -99,6 +167,12 @@ export class MediaProvidersService implements ConversationMcpServerProvider {
 
   private cliEnv(): NodeJS.ProcessEnv {
     return { ...this.deps.env(), PATH: this.searchPath().join(delimiter) };
+  }
+
+  private inProcessCliEnv(): NodeJS.ProcessEnv {
+    const env = this.cliEnv();
+    delete env.ELECTRON_RUN_AS_NODE;
+    return env;
   }
 
   async resolveCli(id: MediaProviderId): Promise<string | null> {
@@ -170,9 +244,38 @@ export class MediaProvidersService implements ConversationMcpServerProvider {
     for (const id of MEDIA_PROVIDER_IDS) {
       if (!settings[id].enabled) continue;
       const info = MEDIA_PROVIDER_INFO[id];
-      const bridge = this.deps.adapterPath(info.adapter);
       const cli = await this.resolveCli(id);
-      if (!bridge || !cli) continue;
+      if (!cli) continue;
+      if (this.deps.tools) {
+        const byToken = this.sessions.get(id);
+        if (!byToken) continue;
+        const conversationKey = `${id}:${context.conversationId}`;
+        let token = this.tokensByConversation.get(conversationKey);
+        if (!token) {
+          token = randomBytes(24).toString('hex');
+          this.tokensByConversation.set(conversationKey, token);
+        }
+        const outputDir = context.workspacePath
+          ? join(context.workspacePath, 'orkestra-media')
+          : join(this.deps.home ?? homedir(), 'orkestra-media');
+        byToken.set(token, {
+          conversationId: context.conversationId,
+          outputDir,
+          requireConfirmation: settings[id].requireConfirmation,
+          cli,
+        });
+        const server = await this.deps.tools.bridgeServer({
+          name: info.serverName,
+          host: context.host,
+          token,
+          env: AGENT_TOOLS_BRIDGE_ENV,
+          serverId: info.serverName,
+        });
+        if (server) servers.push(server);
+        continue;
+      }
+      const bridge = this.deps.adapterPath(info.adapter);
+      if (!bridge) continue;
       const env: Record<string, string> = {
         ELECTRON_RUN_AS_NODE: '1',
         ORKESTRA_MEDIA_CLI: cli,

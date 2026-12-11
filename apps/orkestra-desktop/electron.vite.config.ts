@@ -141,6 +141,14 @@ export default defineConfig({
   renderer: {
     root: 'src/renderer',
     plugins: [react(), tailwindcss()],
+    build: {
+      rollupOptions: {
+        input: {
+          index: resolve('src/renderer/index.html'),
+          'hey-sovra-overlay': resolve('src/renderer/hey-sovra-overlay.html'),
+        },
+      },
+    },
     resolve: {
       alias: {
         '@': resolve('src'),

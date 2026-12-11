@@ -755,9 +755,10 @@ export class SessionManager {
     connection: AcpConnectionContext,
     params: CreateTerminalRequest
   ): Promise<CreateTerminalResponse> {
+    const cwd = this.recordForCallbacks(conversationId)?.input.cwd ?? connection.cwd;
     return this.ports.terminals.createTerminal(
       conversationId,
-      connection.cwd,
+      cwd,
       connection.env,
       params,
       connection.terminalCommand?.(params)
@@ -984,7 +985,7 @@ export class SessionManager {
         collaborationMode: configured.collaborationMode ?? null,
       };
       configOverrides = configuredOverrides(configured);
-      retained = { ...parsedV1.data.presentation, configured };
+      retained = stripPersistedPresentation({ ...parsedV1.data.presentation, configured });
       // The proof only covers the session it was recorded for.
       if (parsedV1.data.unpromptedSessionId === descriptor.sessionId) {
         unpromptedSessionId = parsedV1.data.unpromptedSessionId ?? null;
@@ -1048,7 +1049,19 @@ export class SessionManager {
   }
 
   private activeIntentPayload(conversationId: string) {
-    return this.retained.get(conversationId)?.intentPayload() ?? null;
+    const intent = this.retained.get(conversationId)?.intentPayload();
+    if (!intent) return null;
+    const payload = intent.payload as { presentation?: RetainedPresentation } | null | undefined;
+    if (!payload?.presentation?.lastKnownCapabilities?.availableCommands?.length) {
+      return intent;
+    }
+    return {
+      ...intent,
+      payload: {
+        ...payload,
+        presentation: stripPersistedPresentation(payload.presentation),
+      } as unknown as Serializable,
+    };
   }
 
   private async sanitizeIntent(
@@ -1225,11 +1238,23 @@ function currentResolvedConfiguration(
   return Object.keys(current).length > 0 ? current : undefined;
 }
 
+function stripPersistedPresentation(retained: RetainedPresentation): RetainedPresentation {
+  if (retained.lastKnownCapabilities.availableCommands.length === 0) return retained;
+  return {
+    ...retained,
+    lastKnownCapabilities: {
+      ...retained.lastKnownCapabilities,
+      availableCommands: [],
+    },
+  };
+}
+
 function persistedIntentPayload(
   descriptor: AcpStartInput,
   retained: RetainedPresentation,
   unpromptedSessionId: string | null
 ): Serializable {
+  const presentation = stripPersistedPresentation(retained);
   return {
     version: '1',
     conversationId: descriptor.conversationId,
@@ -1237,8 +1262,8 @@ function persistedIntentPayload(
     cwd: descriptor.cwd,
     sessionId: descriptor.sessionId,
     ...(unpromptedSessionId !== null && { unpromptedSessionId }),
-    configured: retained.configured,
-    presentation: retained,
+    configured: presentation.configured,
+    presentation,
   } as unknown as Serializable;
 }
 

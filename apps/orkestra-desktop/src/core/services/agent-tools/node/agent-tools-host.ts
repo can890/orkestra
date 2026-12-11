@@ -2,9 +2,14 @@ import { sshConnectionIdOf, type HostRef } from '@orkestra/core/primitives/host/
 import type { Logger } from '@orkestra/shared/logger';
 import type { SshClientProxy } from '@core/primitives/ssh/api/node/ssh-client-proxy';
 import type { AgentToolsMcpServer } from '@core/services/agent-tools/api/agent-tools';
-import { ensureAgentToolsBridgeScript, type AgentToolsBridgeEnvNames } from './agent-tools-bridge';
+import {
+  AGENT_TOOLS_SERVER_HEADER,
+  ensureAgentToolsBridgeScript,
+  type AgentToolsBridgeEnvNames,
+} from './agent-tools-bridge';
 import { AgentToolsRemoteEndpoints } from './agent-tools-remote-endpoints';
 import { startAgentToolsRpcServer, type AgentToolsRpcServer } from './agent-tools-rpc-server';
+import { LazyStdioMcpHub } from './lazy-mcp-hub';
 
 /** Paylaşılan RPC sunucusuna bağlanan bir araç sunucusu (ör. şef araçları, tarayıcı). */
 export type AgentToolServer = {
@@ -50,6 +55,11 @@ export type AgentToolsHostOptions = {
     directory?: string;
     refreshIntervalMs?: number;
   };
+  /** Ortak uyuyan stdio MCP geçidi (yerel ağır stdio sunucularını tek süreçte toplar). */
+  lazyMcpHub?: {
+    stateDir: string;
+    idleUnloadMs?: number;
+  };
 };
 
 type Binding = { server: AgentToolServer; conversationId: string };
@@ -65,6 +75,8 @@ const DEFAULT_REMOTE_DIRECTORY = '.orkestra/agent-tools';
 export class AgentToolsHost implements AgentToolsBridgeHost {
   private readonly servers = new Map<string, AgentToolServer>();
   private server: Promise<AgentToolsRpcServer> | null = null;
+  private lazyHub: LazyStdioMcpHub | null = null;
+  private lazyHubReady: Promise<{ url: string; token: string } | null> | null = null;
   private readonly remote: AgentToolsRemoteEndpoints | null;
   private disposed = false;
 
@@ -127,6 +139,13 @@ export class AgentToolsHost implements AgentToolsBridgeHost {
         [input.env.token]: input.token,
         ...serverEnv,
       },
+      http: {
+        url: server.mcpUrl,
+        headers: {
+          authorization: `Bearer ${input.token}`,
+          ...(input.serverId ? { [AGENT_TOOLS_SERVER_HEADER]: input.serverId } : {}),
+        },
+      },
     };
   }
 
@@ -135,9 +154,49 @@ export class AgentToolsHost implements AgentToolsBridgeHost {
     return (await this.ensureServer()).url;
   }
 
+  /** Yerel Streamable HTTP MCP uç noktası; gerekirse sunucuyu başlatır. */
+  async mcpUrl(): Promise<string> {
+    return (await this.ensureServer()).mcpUrl;
+  }
+
+  /**
+   * Paylaşılan uyuyan stdio MCP geçidini aynı loopback sunucusunda (`/mcp/lazy`) başlatır
+   * ve keşif dosyasını (`lazy-mcp-hub.json`, 0600) yazar. Yapılandırılmadıysa null döner.
+   */
+  async ensureLazyMcpHub(): Promise<{ url: string; token: string } | null> {
+    if (this.disposed || !this.options.lazyMcpHub) return null;
+    if (!this.lazyHubReady) {
+      const cfg = this.options.lazyMcpHub;
+      const starting = (async () => {
+        const server = await this.ensureServer();
+        if (this.disposed) return null;
+        const hub = new LazyStdioMcpHub({
+          stateDir: cfg.stateDir,
+          baseUrl: `http://127.0.0.1:${server.port}/mcp/lazy`,
+          ...(cfg.idleUnloadMs !== undefined ? { idleUnloadMs: cfg.idleUnloadMs } : {}),
+          logger: this.options.logger,
+        });
+        this.lazyHub = hub;
+        await hub.writeDiscoveryFile();
+        return { url: hub.baseUrl, token: hub.token };
+      })();
+      this.lazyHubReady = starting;
+      starting.catch(() => {
+        if (this.lazyHubReady === starting) this.lazyHubReady = null;
+      });
+    }
+    return this.lazyHubReady;
+  }
+
   async dispose(): Promise<void> {
     this.disposed = true;
     this.remote?.dispose();
+    const hub = this.lazyHub;
+    this.lazyHub = null;
+    this.lazyHubReady = null;
+    if (hub) {
+      await hub.dispose().catch(() => undefined);
+    }
     const server = this.server;
     this.server = null;
     if (server) {
@@ -155,6 +214,10 @@ export class AgentToolsHost implements AgentToolsBridgeHost {
         authenticate: (token, claimedServer) => this.authenticate(token, claimedServer),
         handle: (binding, method, params) =>
           binding.server.handle(binding.conversationId, method, params),
+        handleExtraRequest: async (request, response) => {
+          if (!this.lazyHub) return false;
+          return this.lazyHub.handleHttpRequest(request, response);
+        },
         logger: this.options.logger,
       });
       this.server = starting;

@@ -402,20 +402,30 @@ function startDesktopWorkersWithHost(
       return await worker.ready();
     })
   );
-  const fileSearchReady = timedReady(
-    'file-search',
-    watcherReady.then(async (watcher) => {
-      const worker = host.create(
-        ...fileSearchWorkerSpec({
-          executable: desktopWorkerPath('file-search'),
-          env: process.env,
-          dependencies: { watcher, userEnv: userShellEnv },
-          databasePath: resolveFileSearchDatabasePath(),
+  let fileSearchReadyPromise: Promise<FileSearchRuntimeClient> | null = null;
+  const ensureFileSearchReady = (): Promise<FileSearchRuntimeClient> => {
+    if (!fileSearchReadyPromise) {
+      const pending = timedReady(
+        'file-search',
+        watcherReady.then(async (watcher) => {
+          const worker = host.create(
+            ...fileSearchWorkerSpec({
+              executable: desktopWorkerPath('file-search'),
+              env: process.env,
+              dependencies: { watcher, userEnv: userShellEnv },
+              databasePath: resolveFileSearchDatabasePath(),
+            })
+          );
+          return await worker.ready();
         })
       );
-      return await worker.ready();
-    })
-  );
+      fileSearchReadyPromise = pending;
+      void pending.catch(() => {
+        if (fileSearchReadyPromise === pending) fileSearchReadyPromise = null;
+      });
+    }
+    return fileSearchReadyPromise;
+  };
   const gitReady = timedReady(
     'git',
     watcherReady.then(async (watcher) => {
@@ -523,7 +533,6 @@ function startDesktopWorkersWithHost(
     agentConfigReady,
     automationsReady,
     conversationsReady,
-    fileSearchReady,
     filesReady,
     gitReady,
     hostSettingsReady,
@@ -545,7 +554,7 @@ function startDesktopWorkersWithHost(
         automationsReady.then((result) => result.client)
       ),
       conversations: queuedClient(conversationsContract, () => conversationsReady),
-      fileSearch: queuedClient(fileSearchContract, () => fileSearchReady),
+      fileSearch: queuedClient(fileSearchContract, ensureFileSearchReady),
       files: queuedClient(filesContract, () => filesReady),
       git: queuedClient(gitContract, () => gitReady),
       hostDependencies: hostDependencies.client,

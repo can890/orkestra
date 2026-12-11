@@ -1,17 +1,32 @@
 import { EventEmitter } from 'node:events';
+import {
+  lstatSync,
+  mkdtempSync,
+  mkdirSync,
+  readFileSync,
+  readlinkSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
 import { describe, expect, it, vi } from 'vitest';
 import {
   DEFAULT_REQUEST_TIMEOUT_MS,
+  DESKTOP_IDLE_TIMEOUT_MS,
   DIRECT_REPLY_ACTIONS,
+  HEADLESS_IDLE_TIMEOUT_MS,
   HydrogenRouter,
   WarmHydrogenRunner,
   buildFallbackTaskCompletionSummary,
+  ensureIsolatedGeminiDir,
   extractStreamingReplyFromJson,
   isDirectReplyActionCall,
   matchProjectByName,
   parseHydrogenRouterResponse,
+  resolveDefaultHydrogenIdleTimeoutMs,
   shouldIncludeAtlasContext,
   type HydrogenProjectRef,
   type HydrogenRunner,
@@ -585,6 +600,8 @@ describe('WarmHydrogenRunner', () => {
       '--effort',
       'low',
       'acp',
+      '--gemini-dir',
+      expect.stringContaining('sovra-hey-gemini-dir'),
       '--include-default-customizations=false',
       '--disable-telemetry',
     ]);
@@ -659,26 +676,49 @@ describe('WarmHydrogenRunner', () => {
     expect(children[2]!.killed).toBe(true);
   });
 
-  it('isolates stateful ACP sessions across desktop, mobile, and summary scopes and supports resetSession(scope)', async () => {
+  it('shares one warm zero-MCP ACP process across desktop, mobile, summary, and vision scopes with isolated sessions per prompt', async () => {
     const children: FakeChildProcess[] = [];
+    const requests: Array<Record<string, unknown>> = [];
+    let sessionSeq = 0;
     const spawnProcess = vi.fn(() => {
       const child = new FakeChildProcess();
       children.push(child);
-      attachAcpAutoResponder(child, {
-        sessionId: `sid-${children.length}`,
-        onPrompt: (promptText, id, proc) => {
-          proc.emitJson({
-            jsonrpc: '2.0',
-            method: 'session/update',
-            params: {
-              update: {
-                sessionUpdate: 'agent_message_chunk',
-                content: { type: 'text', text: `echo:${promptText}` },
+      child.stdin.on('data', (chunk: Buffer | string) => {
+        for (const line of chunk.toString().split('\n').filter(Boolean)) {
+          const msg = JSON.parse(line) as {
+            id?: number;
+            method?: string;
+            params?: Record<string, unknown>;
+          };
+          requests.push(msg);
+          if (msg.method === 'initialize') {
+            child.emitJson({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1 } });
+          } else if (msg.method === 'session/new') {
+            sessionSeq += 1;
+            child.emitJson({
+              jsonrpc: '2.0',
+              id: msg.id,
+              result: { sessionId: `sid-${sessionSeq}` },
+            });
+          } else if (msg.method === 'session/set_config_option') {
+            child.emitJson({ jsonrpc: '2.0', id: msg.id, result: {} });
+          } else if (msg.method === 'session/prompt' && typeof msg.id === 'number') {
+            const promptParts = (msg.params?.prompt as Array<{ text?: string }> | undefined) ?? [];
+            const promptText = promptParts.map((p) => p.text ?? '').join('');
+            child.emitJson({
+              jsonrpc: '2.0',
+              method: 'session/update',
+              params: {
+                sessionId: msg.params?.sessionId,
+                update: {
+                  sessionUpdate: 'agent_message_chunk',
+                  content: { type: 'text', text: `echo:${promptText}` },
+                },
               },
-            },
-          });
-          proc.emitJson({ jsonrpc: '2.0', id, result: { stopReason: 'end_turn' } });
-        },
+            });
+            child.emitJson({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } });
+          }
+        }
       });
       return child as unknown as ChildProcessWithoutNullStreams;
     });
@@ -687,27 +727,73 @@ describe('WarmHydrogenRunner', () => {
       resolveBinary: () => '/usr/local/bin/agy',
       spawnProcess,
       idleTimeoutMs: 60_000,
+      hedgeDelayMs: 0,
     });
+
+    // desktop + mobile ön ısıtmaları tek ortak süreci paylaşır.
+    runner.warmUp('desktop');
+    runner.warmUp('mobile');
+    await new Promise((r) => setTimeout(r, 15));
+    expect(spawnProcess).toHaveBeenCalledTimes(1);
 
     await expect(runner.ask('d1', { scope: 'desktop' })).resolves.toBe('echo:d1');
     await expect(runner.ask('m1', { scope: 'mobile' })).resolves.toBe('echo:m1');
     await expect(runner.ask('s1', { scope: 'summary' })).resolves.toBe('echo:s1');
-    expect(spawnProcess).toHaveBeenCalledTimes(3);
+    await expect(runner.ask('v1', { scope: 'vision' })).resolves.toBe('echo:v1');
+    expect(spawnProcess).toHaveBeenCalledTimes(1);
 
-    // Aynı scope tekrar çağrıldığında kendi sıcak oturumunu kullanır.
-    await expect(runner.ask('d2', { scope: 'desktop' })).resolves.toBe('echo:d2');
-    expect(spawnProcess).toHaveBeenCalledTimes(3);
+    // Her kapsam kendi temiz ACP oturumunu (session/new) kullanır.
+    const promptSessions = requests
+      .filter((r) => r.method === 'session/prompt')
+      .map((r) => (r.params as { sessionId?: string } | undefined)?.sessionId);
+    expect(new Set(promptSessions).size).toBe(4);
 
-    // Sadece desktop sıfırlanınca mobile ve summary süreçleri canlı kalır.
+    // resetSession ortak süreci temizler ve sonraki komut için yeniden ısıtır.
     runner.resetSession('desktop');
     expect(children[0]!.killed).toBe(true);
-    expect(children[1]!.killed).toBe(false);
-    expect(children[2]!.killed).toBe(false);
 
-    await expect(runner.ask('d3', { scope: 'desktop' })).resolves.toBe('echo:d3');
-    expect(spawnProcess).toHaveBeenCalledTimes(4);
+    await expect(runner.ask('d2', { scope: 'desktop' })).resolves.toBe('echo:d2');
+    expect(spawnProcess).toHaveBeenCalledTimes(2);
 
     runner.dispose();
+  });
+
+  it('creates an isolated zero-MCP --gemini-dir with symlinks to existing auth/runtime entries and uses 20m desktop idle timeout', () => {
+    const root = mkdtempSync(join(tmpdir(), 'sovra-gemini-dir-test-'));
+    try {
+      const fakeHomeGemini = join(root, 'home-gemini');
+      const isolatedDir = join(root, 'isolated');
+      mkdirSync(join(fakeHomeGemini, 'antigravity-cli'), { recursive: true });
+      writeFileSync(join(fakeHomeGemini, 'settings.json'), '{"theme":"dark"}', 'utf8');
+      writeFileSync(join(fakeHomeGemini, 'state.json'), '{}', 'utf8');
+
+      const out = ensureIsolatedGeminiDir({
+        baseDir: isolatedDir,
+        sourceGeminiDir: fakeHomeGemini,
+      });
+      expect(out).toBe(isolatedDir);
+      expect(JSON.parse(readFileSync(join(isolatedDir, 'config', 'mcp_config.json'), 'utf8'))).toEqual({
+        mcpServers: {},
+      });
+      expect(readFileSync(join(isolatedDir, 'config', 'config.json'), 'utf8')).toBe('{}');
+
+      expect(lstatSync(join(isolatedDir, 'antigravity-cli')).isSymbolicLink()).toBe(true);
+      expect(readlinkSync(join(isolatedDir, 'antigravity-cli'))).toBe(
+        join(fakeHomeGemini, 'antigravity-cli')
+      );
+      expect(lstatSync(join(isolatedDir, 'settings.json')).isSymbolicLink()).toBe(true);
+      expect(lstatSync(join(isolatedDir, 'state.json')).isSymbolicLink()).toBe(true);
+
+      // Desktop varsayılanı 20 dk, yalnızca SOVRA_HEADLESS=1 için 6 saat.
+      expect(resolveDefaultHydrogenIdleTimeoutMs({})).toBe(DESKTOP_IDLE_TIMEOUT_MS);
+      expect(DESKTOP_IDLE_TIMEOUT_MS).toBe(20 * 60_000);
+      expect(resolveDefaultHydrogenIdleTimeoutMs({ SOVRA_HEADLESS: '1' })).toBe(
+        HEADLESS_IDLE_TIMEOUT_MS
+      );
+      expect(HEADLESS_IDLE_TIMEOUT_MS).toBe(6 * 60 * 60_000);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 
   it('unlatches stream-json fallback after cooldown and enforces maxTurnsPerSession in stream-json mode', async () => {

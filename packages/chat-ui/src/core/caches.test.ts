@@ -7,8 +7,20 @@
  * @vitest-environment jsdom
  */
 
-import { describe, expect, it } from 'vitest';
-import { createChatCaches } from './caches';
+import type * as RichInlineModule from '@chenglou/pretext/rich-inline';
+import { describe, expect, it, vi } from 'vitest';
+
+vi.mock('@chenglou/pretext/rich-inline', async (importOriginal) => {
+  const actual = await importOriginal<typeof RichInlineModule>();
+  return {
+    ...actual,
+    prepareRichInline: (items: Parameters<typeof actual.prepareRichInline>[0]) => ({
+      __mockItems: items,
+    }),
+  };
+});
+
+import { createChatCaches, RICH_INLINE_CACHE_MAX } from './caches';
 
 // ── computeDiff memoization ───────────────────────────────────────────────────
 
@@ -296,5 +308,30 @@ describe('createChatCaches().settledBlockCount', () => {
     caches.parseBlocksStreaming('m2', 'Other message, no boundary yet');
     expect(caches.settledBlockCount('m1')).toBe(1);
     expect(caches.settledBlockCount('m2')).toBe(0);
+  });
+});
+
+// ── prepareRichInline LRU eviction ────────────────────────────────────────────
+
+describe('createChatCaches().prepareRichInline', () => {
+  it('memoizes identical items and evicts the least-recently-used entry past RICH_INLINE_CACHE_MAX', () => {
+    const caches = createChatCaches();
+    const item = (id: number) => [{ text: `line-${id}`, font: '14px Inter' }];
+
+    const first = caches.prepareRichInline(item(0));
+    expect(caches.prepareRichInline(item(0))).toBe(first);
+
+    const second = caches.prepareRichInline(item(1));
+    for (let i = 2; i < RICH_INLINE_CACHE_MAX; i += 1) {
+      caches.prepareRichInline(item(i));
+    }
+
+    // Touch item 0 so item 1 becomes the least-recently-used entry.
+    expect(caches.prepareRichInline(item(0))).toBe(first);
+
+    // Inserting one more unique entry evicts item 1, while keeping item 0 cached.
+    caches.prepareRichInline(item(RICH_INLINE_CACHE_MAX));
+    expect(caches.prepareRichInline(item(0))).toBe(first);
+    expect(caches.prepareRichInline(item(1))).not.toBe(second);
   });
 });

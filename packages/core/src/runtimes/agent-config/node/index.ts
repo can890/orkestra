@@ -4,6 +4,7 @@ export {
   agentConfigComponentConfigSchema,
   createAgentConfigComponent,
 } from '#runtimes/agent-config/node/component';
+export { refreshInstalledGoogleWorkspaceBridges } from '#runtimes/agent-config/node/runtime/mcp-oauth';
 export { AgentConfigRuntime } from '#runtimes/agent-config/node/runtime/runtime';
 export type {
   AgentConfigRuntimeDeps,

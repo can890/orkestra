@@ -22,6 +22,8 @@ import {
 } from './browser-webview-types';
 
 const WEBVIEW_ALLOW_POPUPS_ATTRIBUTE = 'true' as unknown as boolean;
+const IDLE_SLEEP_MS = 20 * 60_000;
+const IDLE_CHECK_INTERVAL_MS = 60_000;
 
 /**
  * Katmanın yığın sırası: görev içeriğinin üstünde, açılır menü/diyalog/ipucu (z-50) ve
@@ -76,6 +78,26 @@ const BrowserWebviewEntry = observer(function BrowserWebviewEntry({
   const [webviewMount, setWebviewMount] = useState<WebviewMount | null>(null);
   const [crashState, setCrashState] = useState<CrashState>('live');
   const crashAutoReloadCountRef = useRef(0);
+  const [sleeping, setSleeping] = useState(false);
+  const sleepingRef = useRef(false);
+  sleepingRef.current = sleeping;
+  const lastActiveAtRef = useRef(Date.now());
+
+  const wake = useCallback(
+    (overrideUrl?: string) => {
+      lastActiveAtRef.current = Date.now();
+      if (!sleepingRef.current) return;
+      sleepingRef.current = false;
+      setSleeping(false);
+      setWebviewMount((current) => {
+        if (!current) return current;
+        const nextUrl =
+          overrideUrl ?? browserSessionStore.getSession(browserId)?.currentUrl ?? current.src;
+        return { ...current, src: nextUrl, revision: current.revision + 1 };
+      });
+    },
+    [browserId]
+  );
 
   // Ana süreç, kayıtlı bölümlere (partition) ait olmayan webview'leri kapatır; webview yalnızca
   // oturum kaydı tamamlanınca çizilir. Kimlik ve son adres ajan sorguları içindir.
@@ -127,10 +149,15 @@ const BrowserWebviewEntry = observer(function BrowserWebviewEntry({
     });
   }, [browserId, partition]);
 
-  // Sekmeden gelen adres yüklemeleri: webview hazırsa doğrudan, değilse yeni kaynakla yeniden bağla.
+  // Sekmeden gelen adres yüklemeleri: uyuyan sekmeyi uyandır, hazırsa doğrudan, değilse yeni kaynakla yeniden bağla.
   useEffect(
     () =>
       browserWebviewHost.attachLoader(browserId, (url) => {
+        lastActiveAtRef.current = Date.now();
+        if (sleepingRef.current) {
+          wake(url);
+          return;
+        }
         const currentAdapter = adapterRef.current;
         if (currentAdapter) {
           void currentAdapter.loadUrl(url).catch(() => {});
@@ -140,7 +167,7 @@ const BrowserWebviewEntry = observer(function BrowserWebviewEntry({
           current ? { ...current, src: url, revision: current.revision + 1 } : current
         );
       }),
-    [browserId]
+    [browserId, wake]
   );
 
   // Referansı sabit kalmalı: React satır içi ref geri çağrılarını her çizimde null + düğümle
@@ -184,11 +211,13 @@ const BrowserWebviewEntry = observer(function BrowserWebviewEntry({
     const onIpcMessage = (rawEvent: Event) => {
       const event = rawEvent as Event & { channel?: string; args?: unknown[] };
       if (event.channel === 'browser:pointer-down') {
+        lastActiveAtRef.current = Date.now();
         void getBrowserClient()
           .then((client) => client.setActiveBrowser({ browserId }))
           .catch(() => {});
         browserRightPanelStore.activateTabById(browserId);
       } else if (event.channel === 'browser:thumb-nav') {
+        lastActiveAtRef.current = Date.now();
         const direction = event.args?.[0];
         if (direction === 'back' && adapterRef.current?.canGoBack()) {
           adapterRef.current.goBack();
@@ -232,12 +261,39 @@ const BrowserWebviewEntry = observer(function BrowserWebviewEntry({
     if (!host) return;
     return autorun(() => {
       const currentSession = browserSessionStore.getSession(browserId);
-      applyPlacement(
-        host,
-        browserWebviewHost.placement(browserId),
-        browserAgentActivity.isActive(browserId) || Boolean(currentSession?.pictureInPicture)
-      );
+      const placement = browserWebviewHost.placement(browserId);
+      const agentActive = browserAgentActivity.isActive(browserId);
+      const inPip = Boolean(currentSession?.pictureInPicture);
+      if (placement.visible || agentActive || inPip) {
+        lastActiveAtRef.current = Date.now();
+        if (sleepingRef.current) {
+          wake();
+        }
+      }
+      applyPlacement(host, placement, agentActive || inPip);
     });
+  }, [browserId, wake]);
+
+  // Uzun süre gizli kalan ve ajan etkinliği olmayan sekmeleri uyutarak Chromium bellek yükünü düşürür.
+  useEffect(() => {
+    const timer = setInterval(() => {
+      if (sleepingRef.current) return;
+      const currentSession = browserSessionStore.getSession(browserId);
+      const placement = browserWebviewHost.placement(browserId);
+      if (
+        placement.visible ||
+        browserAgentActivity.isActive(browserId) ||
+        Boolean(currentSession?.pictureInPicture)
+      ) {
+        lastActiveAtRef.current = Date.now();
+        return;
+      }
+      if (Date.now() - lastActiveAtRef.current >= IDLE_SLEEP_MS) {
+        sleepingRef.current = true;
+        setSleeping(true);
+      }
+    }, IDLE_CHECK_INTERVAL_MS);
+    return () => clearInterval(timer);
   }, [browserId]);
 
   const webviewProps = useMemo(() => {
@@ -253,7 +309,7 @@ const BrowserWebviewEntry = observer(function BrowserWebviewEntry({
   return (
     <div ref={hostRef} data-browser-webview-host={browserId} style={HIDDEN_HOST_STYLE}>
       <div className="emlight relative bg-background" style={FILL_STYLE}>
-        {webviewProps && isRegistered ? (
+        {webviewProps && isRegistered && !sleeping ? (
           <webview
             key={`${browserId}:${webviewMount?.partition ?? 'partition'}:${webviewMount?.revision ?? 0}`}
             ref={attachWebview}

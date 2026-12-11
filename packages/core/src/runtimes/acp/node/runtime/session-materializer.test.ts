@@ -1,3 +1,7 @@
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { createServer } from 'node:http';
+import { homedir, tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { createScope, type Scope } from '@orkestra/shared/concurrency';
 import { deferred } from '@orkestra/shared/testing';
 import { describe, expect, it, vi, type Mock } from 'vitest';
@@ -11,7 +15,11 @@ import {
 import type { AcpConnectionEntry, AcpConnectionSource } from '#runtimes/acp/node/connection/source';
 import type { ConversationHandle } from './conversation-handle';
 import type { ConfigDimension, ConfigOverrides, SessionRecord } from './conversation-types';
-import { SessionMaterializer, type SessionMaterializerCallbacks } from './session-materializer';
+import {
+  resolveOrkestraStateDir,
+  SessionMaterializer,
+  type SessionMaterializerCallbacks,
+} from './session-materializer';
 
 describe('SessionMaterializer', () => {
   it('preserves the existing session after a failed load and cleans up its provisional route', async () => {
@@ -443,13 +451,220 @@ describe('SessionMaterializer', () => {
       }
     });
   });
+
+  describe('lazy MCP hub routing and state dir isolation', () => {
+    it('honors ORKESTRA_STATE_DIR and XDG_STATE_HOME precedence over default ~/.local/state/orkestra', () => {
+      expect(
+        resolveOrkestraStateDir({
+          ORKESTRA_STATE_DIR: ' /custom/orkestra-state ',
+          XDG_STATE_HOME: '/custom/xdg',
+        })
+      ).toBe('/custom/orkestra-state');
+      expect(
+        resolveOrkestraStateDir({
+          ORKESTRA_STATE_DIR: '   ',
+          XDG_STATE_HOME: '/custom/xdg',
+        })
+      ).toBe(join('/custom/xdg', 'orkestra'));
+      expect(resolveOrkestraStateDir({})).toBe(join(homedir(), '.local', 'state', 'orkestra'));
+    });
+
+    it('routes cwd-sensitive servers with cwd and global servers without cwd, honoring ORKESTRA_STATE_DIR and XDG_STATE_HOME', async () => {
+      const prevStateDir = process.env.ORKESTRA_STATE_DIR;
+      const prevXdgState = process.env.XDG_STATE_HOME;
+      const prevHubFile = process.env.ORKESTRA_LAZY_MCP_HUB_FILE;
+      const registrations: Array<{
+        name: string;
+        command: string;
+        args: string[];
+        cwd?: string;
+      }> = [];
+      let regCounter = 0;
+
+      const mockHub = createServer((req, res) => {
+        if (req.method === 'POST' && req.url === '/mcp/lazy/register') {
+          let body = '';
+          req.on('data', (chunk) => {
+            body += String(chunk);
+          });
+          req.on('end', () => {
+            const parsed = JSON.parse(body) as {
+              name: string;
+              command: string;
+              args: string[];
+              cwd?: string;
+            };
+            registrations.push(parsed);
+            const id = ++regCounter;
+            res.writeHead(200, { 'content-type': 'application/json' });
+            res.end(
+              JSON.stringify({
+                url: `http://127.0.0.1:1/mcp/lazy/${id}`,
+                headers: { authorization: 'Bearer mock-hub-token' },
+              })
+            );
+          });
+          return;
+        }
+        res.writeHead(404);
+        res.end();
+      });
+
+      await new Promise<void>((resolve) => mockHub.listen(0, '127.0.0.1', resolve));
+      const address = mockHub.address();
+      const port = typeof address === 'object' && address ? address.port : 0;
+      const tempRoot = await mkdtemp(join(tmpdir(), 'orkestra-session-mat-hub-'));
+
+      try {
+        delete process.env.ORKESTRA_LAZY_MCP_HUB_FILE;
+
+        // 1) Discovery via ORKESTRA_STATE_DIR
+        const explicitStateDir = join(tempRoot, 'explicit-state');
+        await mkdir(explicitStateDir, { recursive: true });
+        await writeFile(
+          join(explicitStateDir, 'lazy-mcp-hub.json'),
+          JSON.stringify({
+            url: `http://127.0.0.1:${port}/mcp/lazy`,
+            token: 'mock-hub-token',
+            pid: process.pid,
+          })
+        );
+        process.env.ORKESTRA_STATE_DIR = explicitStateDir;
+        delete process.env.XDG_STATE_HOME;
+
+        const h1 = makeAcpHarness();
+        h1.agent.newSession.mockResolvedValueOnce({ sessionId: 'sess-proj-a' });
+        h1.deps.agentHost.readMcpServers = vi.fn(async () => ({
+          success: true as const,
+          data: [
+            {
+              name: 'google_drive',
+              transport: 'stdio' as const,
+              command: 'uvx',
+              args: ['workspace-mcp==2.0.0', '--tools', 'drive'],
+              enabled: true,
+            },
+            {
+              name: 'data-agent-kit-bq',
+              transport: 'stdio' as const,
+              command: 'node',
+              args: ['/opt/plugin-packs/external/dak.mjs'],
+              enabled: true,
+            },
+            {
+              name: 'local-project-tool',
+              transport: 'stdio' as const,
+              command: 'node',
+              args: ['/opt/local-tool/server.mjs'],
+              enabled: true,
+            },
+          ],
+        }));
+
+        const setup1 = materializerHarness(
+          h1,
+          {},
+          { sessionId: null, cwd: '/workspace/project-a' },
+          { mcpCapabilities: { http: true, sse: false } }
+        );
+        try {
+          const res1 = await setup1.materialize();
+          expect(res1.success).toBe(true);
+        } finally {
+          await setup1.scope.dispose();
+        }
+
+        // 2) Discovery via XDG_STATE_HOME when ORKESTRA_STATE_DIR is unset
+        delete process.env.ORKESTRA_STATE_DIR;
+        const xdgRoot = join(tempRoot, 'xdg-state');
+        await mkdir(join(xdgRoot, 'orkestra'), { recursive: true });
+        await writeFile(
+          join(xdgRoot, 'orkestra', 'lazy-mcp-hub.json'),
+          JSON.stringify({
+            url: `http://127.0.0.1:${port}/mcp/lazy`,
+            token: 'mock-hub-token',
+            pid: process.pid,
+          })
+        );
+        process.env.XDG_STATE_HOME = xdgRoot;
+
+        const h2 = makeAcpHarness();
+        h2.agent.newSession.mockResolvedValueOnce({ sessionId: 'sess-proj-b' });
+        h2.deps.agentHost.readMcpServers = vi.fn(async () => ({
+          success: true as const,
+          data: [
+            {
+              name: 'google_drive',
+              transport: 'stdio' as const,
+              command: 'uvx',
+              args: ['workspace-mcp==2.0.0', '--tools', 'drive'],
+              enabled: true,
+            },
+            {
+              name: 'local-project-tool',
+              transport: 'stdio' as const,
+              command: 'node',
+              args: ['/opt/local-tool/server.mjs'],
+              enabled: true,
+            },
+          ],
+        }));
+
+        const setup2 = materializerHarness(
+          h2,
+          {},
+          { sessionId: null, cwd: '/workspace/project-b' },
+          { mcpCapabilities: { http: true, sse: false } }
+        );
+        try {
+          const res2 = await setup2.materialize();
+          expect(res2.success).toBe(true);
+        } finally {
+          await setup2.scope.dispose();
+        }
+
+        const driveRegs = registrations.filter((r) => r.name === 'google_drive');
+        expect(driveRegs).toHaveLength(2);
+        expect(driveRegs[0]!.cwd).toBeUndefined();
+        expect(driveRegs[1]!.cwd).toBeUndefined();
+
+        const dakReg = registrations.find((r) => r.name === 'data-agent-kit-bq');
+        expect(dakReg).toBeDefined();
+        expect(dakReg!.cwd).toBeUndefined();
+
+        const localRegs = registrations.filter((r) => r.name === 'local-project-tool');
+        expect(localRegs).toHaveLength(2);
+        expect(localRegs[0]!.cwd).toBe('/workspace/project-a');
+        expect(localRegs[1]!.cwd).toBe('/workspace/project-b');
+
+        const subagentRegs = registrations.filter((r) => r.name === 'orkestra-subagents');
+        expect(subagentRegs).toHaveLength(2);
+        expect(subagentRegs[0]!.cwd).toBe('/workspace/project-a');
+        expect(subagentRegs[1]!.cwd).toBe('/workspace/project-b');
+      } finally {
+        if (prevStateDir === undefined) delete process.env.ORKESTRA_STATE_DIR;
+        else process.env.ORKESTRA_STATE_DIR = prevStateDir;
+        if (prevXdgState === undefined) delete process.env.XDG_STATE_HOME;
+        else process.env.XDG_STATE_HOME = prevXdgState;
+        if (prevHubFile === undefined) delete process.env.ORKESTRA_LAZY_MCP_HUB_FILE;
+        else process.env.ORKESTRA_LAZY_MCP_HUB_FILE = prevHubFile;
+        mockHub.closeAllConnections();
+        await new Promise<void>((resolve) => mockHub.close(() => resolve()));
+        await rm(tempRoot, { recursive: true, force: true });
+      }
+    });
+  });
 });
 
 function materializerHarness(
   harness: ReturnType<typeof makeAcpHarness>,
   configOverrides: ConfigOverrides = {},
   inputOverrides: Parameters<typeof makeStartInput>[0] = {},
-  options: { unpromptedSessionId?: string | null; supportsLoadSession?: boolean } = {}
+  options: {
+    unpromptedSessionId?: string | null;
+    supportsLoadSession?: boolean;
+    mcpCapabilities?: { http: boolean; sse: boolean };
+  } = {}
 ) {
   const input = makeStartInput({
     conversationId: 'conv-materializer',
@@ -482,7 +697,7 @@ function materializerHarness(
     normalize: (update) => update as never,
     agent: harness.agent,
     supportsLoadSession: options.supportsLoadSession ?? true,
-    mcpCapabilities: { http: false, sse: false },
+    mcpCapabilities: options.mcpCapabilities ?? { http: false, sse: false },
   };
   const release = vi.fn(async () => {});
   const connections: AcpConnectionSource = {

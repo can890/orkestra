@@ -3451,3 +3451,67 @@ describe('HeySovraService "yalnızca benim sesim"', () => {
   });
 });
 
+describe('HeySovraService uyanma anında paralel ön ısıtma', () => {
+  it('triggerWake, claimWake ve processVoiceClip girişinde dikte bitmeden prewarmVoice ve router.warmUp çağırır', async () => {
+    const prewarmVoice = vi.fn();
+    const warmUp = vi.fn();
+    const order: string[] = [];
+    prewarmVoice.mockImplementation(() => order.push('prewarmVoice'));
+    warmUp.mockImplementation((scope?: string) => order.push(`warmUp:${scope ?? 'desktop'}`));
+
+    const store = createMemoryStore();
+    const service = new HeySovraService({
+      store,
+      router: {
+        route: vi.fn(async () => ({ intent: 'chat' as const, reply: 'Hazırım.' })),
+        warmUp,
+        dispose: vi.fn(),
+      },
+      voice: {
+        streamingStt: {
+          startSession: vi.fn(async () => {
+            order.push('stt:start');
+            return ok({ sessionId: 's-1', sampleRate: 16_000 });
+          }),
+          pushChunk: vi.fn(async () => ok({ text: 'selam', isEndpoint: false })),
+          finishSession: vi.fn(async () => ok({ text: 'selam', languageCode: 'tr' })),
+          cancelSession: vi.fn(async () => {}),
+        },
+        synthesize: vi.fn(async () => err({ type: 'local_tts_unavailable' as const, message: 'off' })),
+      },
+      taskService: { createTask: vi.fn() as never },
+      listProjects: async () => PROJECTS,
+      prewarmVoice,
+    });
+
+    // 1) claimWake (mobil) -> hem router.warmUp('mobile') hem prewarmVoice hemen çağrılır.
+    await service.claimWake({ channel: 'mobile', source: 'wake-mobile' });
+    expect(warmUp).toHaveBeenCalledWith('mobile');
+    expect(prewarmVoice).toHaveBeenCalledTimes(1);
+
+    warmUp.mockClear();
+    prewarmVoice.mockClear();
+
+    // 2) triggerWake (claimed: true dahil) -> router.warmUp('desktop') ve prewarmVoice hemen çağrılır.
+    await service.triggerWake({ source: 'daemon', phase: 'listening' }, { claimed: true });
+    expect(warmUp).toHaveBeenCalledWith('desktop');
+    expect(prewarmVoice).toHaveBeenCalledTimes(1);
+
+    warmUp.mockClear();
+    prewarmVoice.mockClear();
+    order.length = 0;
+
+    // 3) processVoiceClip -> STT başlamadan önce ön ısıtma tetiklenir.
+    await service.processVoiceClip({
+      pcm16Base64: 'AAAAAAAAAAAAAAAAAAAAAA==',
+      mode: 'command',
+      source: 'desktop',
+    });
+    expect(order.indexOf('warmUp:desktop')).toBeGreaterThanOrEqual(0);
+    expect(order.indexOf('prewarmVoice')).toBeGreaterThanOrEqual(0);
+    expect(order.indexOf('stt:start')).toBeGreaterThan(order.indexOf('prewarmVoice'));
+
+    service.dispose();
+  });
+});
+

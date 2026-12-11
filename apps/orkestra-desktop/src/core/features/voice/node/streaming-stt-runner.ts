@@ -19,8 +19,17 @@ const execFileAsync = promisify(execFile);
 export const STREAMING_STT_MODEL_REPO = 'mihuai/turkish-stt-66m-v2';
 export const STREAMING_STT_MODEL_SIZE_MB = 71;
 const DETECT_CACHE_TTL_MS = 30_000;
-// Telefon/saat komutlarında soğuk dikte motoru (Huawei ~4 sn) gecikme yaratıyordu; uzun süre sıcak tutulur.
-const IDLE_UNLOAD_MS = 6 * 60 * 60_000;
+// Masaüstünde wake_daemon zaten Sherpa-ONNX tuttuğu için ikinci işçi 3 dk boşta kalınca kapatılır.
+// Yalnız yavaş Huawei sunucusunda (SOVRA_HEADLESS=1) 6 saat sıcak tutulur.
+export const DESKTOP_STREAMING_STT_IDLE_UNLOAD_MS = 3 * 60_000;
+export const HEADLESS_STREAMING_STT_IDLE_UNLOAD_MS = 6 * 60 * 60_000;
+
+export function resolveStreamingSttIdleUnloadMs(env: NodeJS.ProcessEnv = process.env): number {
+  return env.SOVRA_HEADLESS === '1'
+    ? HEADLESS_STREAMING_STT_IDLE_UNLOAD_MS
+    : DESKTOP_STREAMING_STT_IDLE_UNLOAD_MS;
+}
+
 const REQUEST_TIMEOUT_MS = 45_000;
 const CHUNK_TIMEOUT_MS = 15_000;
 
@@ -195,6 +204,7 @@ export type StreamingSttRunnerOptions = {
   resourcesPath?: string;
   appPath?: string;
   hubDir?: string;
+  idleUnloadMs?: number;
   logger?: { warn(message: string, context?: Record<string, unknown>): void };
 };
 
@@ -308,9 +318,11 @@ export class StreamingSttRunner implements StreamingSttPort {
 
   private scheduleIdleUnload(): void {
     if (this.idleTimer) clearTimeout(this.idleTimer);
+    const delayMs = this.options.idleUnloadMs ?? resolveStreamingSttIdleUnloadMs();
+    if (delayMs <= 0) return;
     this.idleTimer = setTimeout(() => {
       this.dispose();
-    }, IDLE_UNLOAD_MS);
+    }, delayMs);
     this.idleTimer.unref();
   }
 

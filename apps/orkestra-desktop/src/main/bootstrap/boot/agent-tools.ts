@@ -1,4 +1,6 @@
+import { homedir } from 'node:os';
 import { join, posix } from 'node:path';
+import { refreshInstalledGoogleWorkspaceBridges } from '@orkestra/core/runtimes/agent-config/node';
 import type { Scope } from '@orkestra/shared/concurrency';
 import type { Logger } from '@orkestra/shared/logger';
 import { app, desktopCapturer, shell, systemPreferences } from 'electron';
@@ -66,6 +68,14 @@ export type AgentToolsServices = {
   readonly phoneAgentTools: PhoneAgentTools;
 };
 
+function resolveOrkestraStateDir(env: NodeJS.ProcessEnv = process.env): string {
+  const explicit = env.ORKESTRA_STATE_DIR?.trim();
+  if (explicit) return explicit;
+  const xdgStateHome = env.XDG_STATE_HOME?.trim();
+  if (xdgStateHome) return join(xdgStateHome, 'orkestra');
+  return join(homedir(), '.local', 'state', 'orkestra');
+}
+
 /**
  * Ajanlara sunulan Orkestra araç sunucularını kurar. Konuşmalar denetleyicisi şefi aynı
  * altyapıyla çalıştırır ve tarayıcı araçlarını her ACP oturumuna bağlanırken ekler.
@@ -97,7 +107,13 @@ export function createAgentToolsServices(deps: {
       // Uzak köprü workspace-server ile gelen Node çalışma zamanıyla çalışır.
       nodePath: (home) => posix.join(workspaceServerLayout(home).currentLink, 'node'),
     },
+    lazyMcpHub: {
+      stateDir: resolveOrkestraStateDir(),
+    },
   });
+  if (process.env.NODE_ENV !== 'test' && process.env.CI !== 'true') {
+    void refreshInstalledGoogleWorkspaceBridges(homedir()).catch(() => {});
+  }
   // Ana süreçteki tarayıcı kaydı ve sayfa kontrolcüleri.
   const browser = agentBrowserPort;
   const browserAgentTools = new BrowserAgentTools({

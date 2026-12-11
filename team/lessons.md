@@ -54,3 +54,17 @@ Compact, durable engineering invariants — keep additions concise and non-dupli
 3. **Wan 2.2 5B Spatial Alignment & Status Adapter Terminal States**
    - `Wan22ImageToVideoLatent` (`wan22_ti2v_5b`) requires width and height divisible by `32` (`step=32`, unlike `16` for 14B/FLUX.2).
    - Service-to-UI status adapters must surface terminal `recentJobs[0]` / `downloads[0]` (`completed`/`failed`) states when `activeJob` is cleared so UI gallery auto-refresh and error toasts fire reliably.
+
+## Sovra Memory Optimization (v1.2.231)
+
+1. **Never Fall Back to `process.cwd()` in Finder-Launched Electron**
+   - Finder-launched Electron inherits `process.cwd() === '/'` (read-only); main-process hubs (`LazyStdioMcpHub`) and media/tool handlers (`MediaProvidersService`) must never fall back to `process.cwd()`.
+   - Pass explicit session `cwd` for project-scoped servers (`orkestra-subagents`, local stdio MCPs), omit `cwd` with `homedir()` fallback for global home-scoped servers (`google_*`, `data-agent-kit*`), and default free-chat media outputs to `join(home, 'orkestra-media')`.
+
+2. **Split `processKey` vs `schemaCacheKey` & Bound Shared MCP Hub Registries**
+   - Ephemeral per-conversation env vars (temp parent config paths, tokens, conversation IDs) break raw-`env` schema cache hashing (0% hits, unbounded Map/disk growth).
+   - Separate `processKey` from normalized `schemaCacheKey`, enforce an LRU cap (`MAX_REGISTRY_ENTRIES = 64`, idle-only eviction), and prune disk schema caches.
+
+3. **Isolate Secondary Electron Windows & Keep Renderer Caches Lazy/Bounded**
+   - Loading main `index.html` in lightweight overlays (e.g., `hey-sovra-overlay`) loads the full React bundle, Monaco, and eager module-level IndexedDB dumps (~358 MB); give overlays a dedicated MPA entry (`hey-sovra-overlay.html`) and keep Monaco/transcript caches lazy and LRU-bounded.
+   - Honor `ORKESTRA_STATE_DIR` / `XDG_STATE_HOME` before `~/.local/state/orkestra` in discovery helpers so unit tests never touch a live desktop hub.

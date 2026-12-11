@@ -11,7 +11,6 @@ import { installChatUiRuntime } from '@core/features/conversations/api/browser/c
 import { initHandoffPersistence } from '@core/features/conversations/api/browser/handoff-visibility';
 import { configureDevPerfClient } from '@core/features/dev-perf/api/browser/client';
 import { installMonacoFacetBinder } from '@core/features/editor/browser/monaco/install-monaco-facet-binder';
-import { monacoBootstrap } from '@core/features/editor/browser/monaco/monaco-bootstrap';
 import { getProjectManagerStore } from '@core/features/projects/api/browser/stores/project-selectors';
 import { prefetchAppSettingsKey } from '@core/features/settings/api/browser/use-app-settings-key';
 import { initSoundPlayer, soundPlayer } from '@core/features/settings/browser/sound-player';
@@ -132,16 +131,8 @@ async function bootstrap() {
   // task compositions from the app scope, so it is wired after the scope exists.
   wireBrowserAgentRequests();
   // Give the app-global OpenFileStore its Monaco implementation before any
-  // file tab can acquire facets (handle creation awaits Monaco internally).
+  // file tab can acquire facets (handle creation loads Monaco lazily on first open).
   installMonacoFacetBinder();
-  // Monaco starts first but is never awaited before render: facet handles
-  // resolve it internally, so editors opened in the first second still work.
-  void monacoBootstrap
-    .init()
-    .catch((error: unknown) => {
-      log.warn('[monaco-bootstrap] init failed:', error);
-    })
-    .then(() => bootMark('monaco-ready'));
   initSoundPlayer();
   initNotificationDeliveryListener((sound, dedupeKey) => soundPlayer.play(sound, dedupeKey));
   initRendererPerfVitals();

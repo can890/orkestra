@@ -1,4 +1,4 @@
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { hostRef, LOCAL_HOST_REF } from '@orkestra/core/primitives/host/api';
@@ -65,6 +65,7 @@ describe('AgentToolsHost', () => {
       serverId: 'browser',
     });
     const url = await host.rpcUrl();
+    const mcpUrl = await host.mcpUrl();
     expect(browser).toEqual({
       name: 'orkestra-browser',
       command: process.execPath,
@@ -74,6 +75,13 @@ describe('AgentToolsHost', () => {
         ORKESTRA_TOOLS_URL: url,
         ORKESTRA_TOOLS_TOKEN: 'browser-token',
         ORKESTRA_TOOLS_SERVER: 'browser',
+      },
+      http: {
+        url: mcpUrl,
+        headers: {
+          authorization: 'Bearer browser-token',
+          'x-orkestra-tools-server': 'browser',
+        },
       },
     });
     const conductor = await host.bridgeServer({
@@ -86,6 +94,12 @@ describe('AgentToolsHost', () => {
       ELECTRON_RUN_AS_NODE: '1',
       ORKESTRA_ORCHESTRA_URL: url,
       ORKESTRA_ORCHESTRA_TOKEN: 'conductor-token',
+    });
+    expect(conductor?.http).toEqual({
+      url: mcpUrl,
+      headers: {
+        authorization: 'Bearer conductor-token',
+      },
     });
     // Tek betik ve tek RPC sunucusu paylaşılır.
     expect(conductor?.args).toEqual(browser?.args);
@@ -150,6 +164,132 @@ describe('AgentToolsHost', () => {
         serverId: 'browser',
       })
     ).resolves.toBeNull();
+  });
+
+  it('serves Streamable HTTP MCP directly on /mcp with auth, notifications and batching', async () => {
+    const mcpUrl = await host.mcpUrl();
+    const headers = {
+      authorization: 'Bearer browser-token',
+      'x-orkestra-tools-server': 'browser',
+      'content-type': 'application/json',
+    };
+
+    // GET /mcp -> 405 Method Not Allowed
+    expect((await fetch(mcpUrl, { method: 'GET', headers })).status).toBe(405);
+
+    // Invalid auth -> 403
+    expect(
+      (
+        await fetch(mcpUrl, {
+          method: 'POST',
+          headers: { ...headers, authorization: 'Bearer wrong' },
+          body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'ping' }),
+        })
+      ).status
+    ).toBe(403);
+    expect(
+      (
+        await fetch(mcpUrl, {
+          method: 'POST',
+          headers: { ...headers, 'x-orkestra-tools-server': 'orkestra' },
+          body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'ping' }),
+        })
+      ).status
+    ).toBe(403);
+
+    // Notification -> 202 Accepted with empty body
+    const notif = await fetch(mcpUrl, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }),
+    });
+    expect(notif.status).toBe(202);
+    expect(await notif.text()).toBe('');
+
+    // initialize, ping, tools/list, tools/call, unknown method
+    const initRes = await post(
+      mcpUrl,
+      'browser-token',
+      { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18' } },
+      'browser'
+    );
+    expect(initRes).toEqual({
+      status: 200,
+      body: {
+        jsonrpc: '2.0',
+        id: 1,
+        result: {
+          protocolVersion: '2025-06-18',
+          capabilities: { tools: { listChanged: false } },
+          serverInfo: { name: 'browser', version: '1.0.0' },
+          instructions: 'browser tools',
+        },
+      },
+    });
+
+    const batchRes = await post(
+      mcpUrl,
+      'browser-token',
+      [
+        { jsonrpc: '2.0', method: 'notifications/initialized' },
+        { jsonrpc: '2.0', id: 2, method: 'ping' },
+        { jsonrpc: '2.0', id: 3, method: 'tools/list' },
+        { jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'snapshot', arguments: {} } },
+        { jsonrpc: '2.0', id: 5, method: 'resources/list' },
+      ],
+      'browser'
+    );
+    expect(batchRes).toEqual({
+      status: 200,
+      body: [
+        { jsonrpc: '2.0', id: 2, result: {} },
+        { jsonrpc: '2.0', id: 3, result: { tools: [] } },
+        {
+          jsonrpc: '2.0',
+          id: 4,
+          result: {
+            content: [{ type: 'text', text: 'browser:chat-7:snapshot' }],
+            isError: false,
+          },
+        },
+        {
+          jsonrpc: '2.0',
+          id: 5,
+          error: { code: -32601, message: 'Method not found: resources/list' },
+        },
+      ],
+    });
+
+    // DELETE /mcp -> 200 {}
+    const del = await fetch(mcpUrl, { method: 'DELETE', headers });
+    expect(del.status).toBe(200);
+    expect(await del.json()).toEqual({});
+  });
+
+  it('starts and cleans up the lazy MCP hub discovery file', async () => {
+    const stateDir = join(directory, 'state');
+    const hubHost = new AgentToolsHost({
+      localDirectory: directory,
+      nodeExecutable: process.execPath,
+      logger: logger as never,
+      lazyMcpHub: { stateDir, idleUnloadMs: 5_000 },
+    });
+    try {
+      const info = await hubHost.ensureLazyMcpHub();
+      expect(info).not.toBeNull();
+      const discoveryPath = join(stateDir, 'lazy-mcp-hub.json');
+      const disk = JSON.parse(await readFile(discoveryPath, 'utf8')) as {
+        url: string;
+        token: string;
+        pid: number;
+      };
+      expect(disk).toEqual({ url: info!.url, token: info!.token, pid: process.pid });
+      expect((await stat(discoveryPath)).mode & 0o777).toBe(0o600);
+      await hubHost.dispose();
+      await expect(readFile(discoveryPath, 'utf8')).rejects.toThrow();
+    } finally {
+      await hubHost.dispose();
+    }
   });
 
   it('refuses to start after disposal', async () => {

@@ -647,7 +647,7 @@ export type HeySovraTaskCompletionNotification = {
 export type HeySovraServiceDeps = {
   readonly store: HeySovraStore;
   readonly router: Pick<HydrogenRouter, 'route' | 'dispose'> &
-    Partial<Pick<HydrogenRouter, 'summarizeTaskCompletion' | 'resetSession'>>;
+    Partial<Pick<HydrogenRouter, 'summarizeTaskCompletion' | 'resetSession' | 'warmUp'>>;
   readonly voice: HeySovraVoicePort;
   readonly taskService: HeySovraTaskDispatcher;
   readonly listProjects: () => Promise<readonly HeySovraProjectRecord[]>;
@@ -2653,7 +2653,8 @@ export class HeySovraService {
 
     // Cihazlar arası Tek Beyin uyandırma hakemliği: mobil aktif kiralama tutuyorsa arka plan Mac daemon'ı sessiz kalır.
     if (options?.claimed) {
-      // Hakemlik handleDaemonWake'te kazanıldı.
+      // Hakemlik handleDaemonWake'te kazanıldı; yine de uyanma başında yönlendirici + ses motorunu ısıt.
+      this.warmRouter(channel);
     } else if (wakeSource === 'daemon') {
       const claim = await this.claimWake({
         channel: 'desktop',
