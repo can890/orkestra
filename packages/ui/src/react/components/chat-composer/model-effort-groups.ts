@@ -94,8 +94,8 @@ export interface ModelTriggerDisplay {
 }
 
 const EFFORT_NAME_SUFFIX =
-  /\s*\((Düşük|Orta|Yüksek|Çok Yüksek|En Yüksek|Maksimum|Maks|Ultra|Low|Medium|High|XHigh|Extra High|Extra|Max)\)\s*$/i;
-const EFFORT_ID_SUFFIX = /-(low|medium|high|xhigh|extra|max|ultra)$/i;
+  /\s*\((Düşük|Orta|Yüksek|Çok Yüksek|En Yüksek|Maksimum|Maks|Ultra|Sürekli|Kalıcı|Low|Medium|High|XHigh|Extra High|Extra|Max|Persistent)\)\s*$/i;
+const EFFORT_ID_SUFFIX = /-(low|medium|high|xhigh|extra|max|ultra|persistent)$/i;
 
 const EFFORT_RANK: Record<string, number> = {
   varsayılan: 0,
@@ -115,6 +115,9 @@ const EFFORT_RANK: Record<string, number> = {
   maks: 5,
   max: 5,
   ultra: 6,
+  sürekli: 7,
+  kalıcı: 7,
+  persistent: 7,
 };
 
 const DEFAULT_EFFORT_LABELS: Record<string, string> = {
@@ -126,6 +129,7 @@ const DEFAULT_EFFORT_LABELS: Record<string, string> = {
   extra: 'Çok Yüksek',
   max: 'Maks',
   ultra: 'Ultra',
+  persistent: 'Sürekli',
 };
 
 function effortRank(labelOrId: string): number {

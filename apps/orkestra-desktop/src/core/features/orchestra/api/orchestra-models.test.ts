@@ -56,7 +56,9 @@ describe('orchestra model catalog', () => {
 
   it('applies the product rules to whole model families, not just catalog ids', () => {
     const astra = { id: 'gpt-6.1-astra', name: 'GPT-6.1 Astra', intelligence: 5, speed: 4 };
+    const astra63 = { id: 'gpt-6.3-astra', name: 'GPT-6.3 Astra', intelligence: 5, speed: 4 };
     expect(orchestraModelProfile('codex', astra).role).toBe('excluded');
+    expect(orchestraModelProfile('codex', astra63).role).toBe('excluded');
     expect(orchestraModelProfile('antigravity', { id: 'gpt-6-astra-high', name: 'x' }).role).toBe(
       'excluded'
     );
@@ -169,7 +171,7 @@ describe('orchestra model catalog', () => {
   });
 
   it('never selects an above-high effort for inherited worker settings', () => {
-    for (const label of ['xhigh', 'extra high', 'çok yüksek', 'max', 'ultra']) {
+    for (const label of ['xhigh', 'extra high', 'çok yüksek', 'max', 'ultra', 'persistent', 'sürekli']) {
       expect(cappedOrchestraEffort(label)).toBe('high');
     }
     expect(cappedOrchestraEffort('medium')).toBe('medium');

@@ -229,6 +229,7 @@ const FALLBACK_AGY_MODELS = [
 ];
 
 const FALLBACK_CODEX_MODELS = [
+  { slug: 'gpt-6.3-astra', name: 'GPT-6.3 Astra', efforts: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent'] },
   { slug: 'gpt-6.2-sol', name: 'GPT-6.2 Sol', efforts: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'] },
   { slug: 'gpt-6.2-astra', name: 'GPT-6.2 Astra', efforts: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'] },
   { slug: 'gpt-6.1-terra', name: 'GPT-6.1 Terra', efforts: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'] },
@@ -303,11 +304,11 @@ const TOOLS = [
         model: {
           type: 'string',
           description:
-            'Model slug veya doğal adı (örn. "gpt-6.2-sol", "gpt-6.2-astra", "claude-opus-5-5", "claude-sonnet-5-5", "gemini-4-neon-high", "kimi-code/k3.1-pro", "grok-4.7").',
+            'Model slug veya doğal adı (örn. "gpt-6.3-astra", "gpt-6.2-sol", "claude-opus-5-5", "claude-sonnet-5-5", "gemini-4-neon-high", "kimi-code/k3.1-pro", "grok-4.7").',
         },
         effort: {
           type: 'string',
-          enum: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
+          enum: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent'],
           description: 'Ana konuşmanın düşünme eforu devralınır; efor bilinmiyorsa bu seçenek kullanılır.',
         },
         mode: {
@@ -452,12 +453,15 @@ function normalizeEffort(effort) {
   if (['xhigh', 'x-high', 'extra-high', 'extra high', 'çok yüksek', 'cok yuksek'].includes(e)) return 'xhigh';
   if (['max', 'maximum', 'maks', 'highest', 'en yüksek'].includes(e)) return 'max';
   if (e === 'ultra') return 'ultra';
+  if (['persistent', 'sürekli', 'surekli', 'kalıcı', 'kalici'].includes(e)) return 'persistent';
   return undefined;
 }
 
 function capEffort(value) {
   const effort = normalizeEffort(value);
-  return effort === 'max' || effort === 'xhigh' || effort === 'ultra' ? 'high' : effort;
+  return effort === 'max' || effort === 'xhigh' || effort === 'ultra' || effort === 'persistent'
+    ? 'high'
+    : effort;
 }
 
 function readParentConfiguration() {
@@ -498,7 +502,7 @@ function inheritSubagentConfiguration(args, parent, preserveFullEffort = true) {
     provider,
     model:
       provider === 'antigravity' && !preserveFullEffort
-        ? selected?.replace(/-(xhigh|max|ultra)$/i, '-high')
+        ? selected?.replace(/-(xhigh|max|ultra|persistent)$/i, '-high')
         : selected,
     effort,
   };
@@ -573,7 +577,9 @@ function resolveModelSlug(provider, modelArg, effort, catalog) {
 
 function formatModelLabel(slug) {
   if (!slug) return '';
-  const stripped = slug.replace(/^kimi-code\//i, '').replace(/-(low|medium|high|xhigh|max|ultra)$/i, '');
+  const stripped = slug
+    .replace(/^kimi-code\//i, '')
+    .replace(/-(low|medium|high|xhigh|max|ultra|persistent)$/i, '');
   if (/^k3$/i.test(stripped)) return 'Kimi K3';
   if (/^kimi-for-coding$/i.test(stripped)) return 'Kimi K2.8 Preview';
   if (/^kimi-for-coding-highspeed$/i.test(stripped)) return 'Kimi K2.7 Highspeed';
@@ -588,7 +594,7 @@ function formatModelLabel(slug) {
 }
 
 function extractEffortFromSlug(slug) {
-  const match = /-(low|medium|high|xhigh|max|ultra)$/i.exec(slug || '');
+  const match = /-(low|medium|high|xhigh|max|ultra|persistent)$/i.exec(slug || '');
   return match ? match[1].toLowerCase() : undefined;
 }
 
@@ -825,7 +831,8 @@ async function executeSubagent(args, routing, preserveFullEffort) {
       '--dangerously-skip-permissions',
     ];
     if (effectiveEffort) {
-      const agyEffort = effectiveEffort === 'ultra' ? 'max' : effectiveEffort;
+      const agyEffort =
+        effectiveEffort === 'ultra' || effectiveEffort === 'persistent' ? 'max' : effectiveEffort;
       if (['low', 'medium', 'high', 'xhigh', 'max'].includes(agyEffort)) {
         cliArgs.push('--effort', agyEffort);
       }
@@ -922,7 +929,8 @@ async function executeSubagent(args, routing, preserveFullEffort) {
       '--dangerously-skip-permissions'
     );
     if (effectiveEffort) {
-      const claudeEffort = effectiveEffort === 'ultra' ? 'max' : effectiveEffort;
+      const claudeEffort =
+        effectiveEffort === 'ultra' || effectiveEffort === 'persistent' ? 'max' : effectiveEffort;
       if (['low', 'medium', 'high', 'xhigh', 'max'].includes(claudeEffort)) {
         cliArgs.push('--effort', claudeEffort);
       }

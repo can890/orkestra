@@ -54,6 +54,12 @@ export const plugin = definePlugin(
     models: {
       kind: 'selectable',
       modelOptions: {
+        'gpt-6.3-astra': {
+          name: 'GPT-6.3 Astra',
+          description:
+            'En yeni GPT-6.3 Astra amiral gemisi; karmaşık kodlama ve uzun soluklu ajan işleri için.',
+          modelFeatures: { intelligence: 5, speed: 4 },
+        },
         'gpt-6.2-sol': {
           name: 'GPT-6.2 Sol',
           description: 'En yeni GPT amiral gemisi; zor ve kritik kodlama işleri için.',

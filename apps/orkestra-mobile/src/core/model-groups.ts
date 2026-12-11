@@ -34,8 +34,8 @@ export type GroupedModelEntry =
     };
 
 const EFFORT_NAME_SUFFIX =
-  /\s*\((Düşük|Orta|Yüksek|Çok Yüksek|En Yüksek|Maksimum|Maks|Ultra|Low|Medium|High|XHigh|Extra High|Extra|Max)\)\s*$/i;
-const EFFORT_ID_SUFFIX = /-(low|medium|high|xhigh|extra|max|ultra)$/i;
+  /\s*\((Düşük|Orta|Yüksek|Çok Yüksek|En Yüksek|Maksimum|Maks|Ultra|Sürekli|Kalıcı|Low|Medium|High|XHigh|Extra High|Extra|Max|Persistent)\)\s*$/i;
+const EFFORT_ID_SUFFIX = /-(low|medium|high|xhigh|extra|max|ultra|persistent)$/i;
 
 const EFFORT_TR_LABELS: Record<string, string> = {
   default: 'Varsayılan',
@@ -55,6 +55,9 @@ const EFFORT_TR_LABELS: Record<string, string> = {
   maksimum: 'Maks',
   'en yüksek': 'Maks',
   ultra: 'Ultra',
+  persistent: 'Sürekli',
+  sürekli: 'Sürekli',
+  kalıcı: 'Sürekli',
 };
 
 const EFFORT_RANK: Record<string, number> = {
@@ -65,6 +68,7 @@ const EFFORT_RANK: Record<string, number> = {
   'çok yüksek': 4,
   maks: 5,
   ultra: 6,
+  sürekli: 7,
 };
 
 function normalizeEffortLabel(raw: string): { label: string; rank: number } {

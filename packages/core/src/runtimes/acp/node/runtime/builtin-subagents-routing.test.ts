@@ -299,7 +299,8 @@ describe('orkestra-subagents bridge with limit-aware routing', () => {
     });
     expect(standard.isError).toBe(false);
     expect(standard.json.provider).toBe('codex');
-    expect(standard.json.modelSlug).toBe('gpt-6.2-astra');
+    // Politikada gpt-6.2-astra olsa bile katalogdaki en yeni nesil gpt-6.3-astra'ya yükseltilir.
+    expect(standard.json.modelSlug).toBe('gpt-6.3-astra');
     expect(standard.json.routing).toMatchObject({
       action: 'pick',
       tier: 'execution',

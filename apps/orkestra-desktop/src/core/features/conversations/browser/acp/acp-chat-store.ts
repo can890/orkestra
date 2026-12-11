@@ -990,7 +990,7 @@ export class AcpChatStore {
       const availableEfforts = session.config.current().efforts?.available ?? [];
       let resolvedEffort: string | null = effort;
       if (availableEfforts.length > 0 && !availableEfforts.some((o) => o.id === effort)) {
-        const fallbackOrder = ['ultra', 'max', 'xhigh', 'high', 'medium', 'low', 'default'];
+        const fallbackOrder = ['persistent', 'ultra', 'max', 'xhigh', 'high', 'medium', 'low', 'default'];
         const requestedIndex = fallbackOrder.indexOf(effort.toLowerCase());
         const candidates =
           requestedIndex >= 0 ? fallbackOrder.slice(requestedIndex + 1) : fallbackOrder;

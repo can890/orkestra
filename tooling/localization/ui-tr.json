@@ -6073,7 +6073,7 @@
   "API key": "API anahtarı",
   "Open browser tab": "Tarayıcı sekmesi aç",
   "Press key": "Tuşa bas",
-  "model slug, e.g. gpt-6.2-astra": "model kimliği, ör. gpt-6.2-astra",
+  "model slug, e.g. gpt-6.3-astra": "model kimliği, ör. gpt-6.3-astra",
   "View video: ${0}": "Videoyu görüntüle: ${0}",
   "new issues in ${0}": "${0} içindeki yeni issue'lar",
   "new pull requests in ${0}": "${0} içindeki yeni pull request'ler",

@@ -604,6 +604,12 @@ describe('smart cross-provider routing enhancements', () => {
     const codexCatalog = ['gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-6.1-sol', 'gpt-5.6-sol'];
     expect(router.resolveLatestModelInCatalog('codex', 'gpt-5.6-sol', codexCatalog)).toBe('gpt-6.2-sol');
     expect(router.resolveLatestModelInCatalog('codex', 'gpt-6-astra', codexCatalog)).toBe('gpt-6.2-astra');
+    expect(
+      router.resolveLatestModelInCatalog('codex', 'gpt-6.2-astra', ['gpt-6.3-astra', ...codexCatalog])
+    ).toBe('gpt-6.3-astra');
+    expect(router.isLegacyModel('codex', 'gpt-6.3-astra', ['gpt-6.3-astra', ...codexCatalog])).toBe(
+      false
+    );
     expect(router.isLegacyModel('codex', 'gpt-5.6-sol', codexCatalog)).toBe(true);
     expect(router.isLegacyModel('codex', 'gpt-6.2-sol', codexCatalog)).toBe(false);
     expect(router.isLegacyModel('claude', 'claude-opus-4-8')).toBe(true);

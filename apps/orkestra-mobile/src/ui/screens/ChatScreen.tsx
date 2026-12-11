@@ -327,6 +327,8 @@ function formatEffortLabel(effort: string | null): string | null {
     case 'max':
     case 'ultra':
       return 'En yüksek';
+    case 'persistent':
+      return 'Sürekli';
     default:
       return effort;
   }

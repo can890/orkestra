@@ -15,6 +15,7 @@ const VALID_EFFORTS = new Set([
   'extra-high',
   'max',
   'ultra',
+  'persistent',
 ]);
 const providerControls = new Map([
   [
@@ -102,7 +103,7 @@ export function nativeSubagentInstructions(
           'Explicit user sub-agent routing (ON): in contrast, when the user explicitly asks you to run sub-agents without naming a specific provider or model, ' +
           'do NOT lock yourself to your own provider or parent model — call the orkestra-subagents MCP tool run_subagent ' +
           'without provider or model (mode="auto", pass prompt and optionally a short role or tier). ' +
-          'Sovra automatically chooses the best latest-generation model across all installed providers (upper-mid tier like Sonnet 5.5 / GPT-6.2 Astra / Gemini 4 Neon for standard work, ' +
+          'Sovra automatically chooses the best latest-generation model across all installed providers (upper-mid tier like Sonnet 5.5 / GPT-6.3 Astra / Gemini 4 Neon for standard work, ' +
           'or flagship tier like GPT-6.2 Sol / Claude Opus 5.5 / Gemini 4 Carbon for hard/architectural work), never picks legacy models, ' +
           `skips any provider with no quota or under ${threshold}% remaining headroom, and automatically fails over on runtime rate/quota errors.`
         );

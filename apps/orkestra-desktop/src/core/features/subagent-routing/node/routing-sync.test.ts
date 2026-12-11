@@ -118,7 +118,7 @@ describe('SubagentRoutingSync', () => {
       t.candidates.map((c) => c.model)
     );
     expect(allModels).toContain('gpt-6.2-sol');
-    expect(allModels).toContain('gpt-6.2-astra');
+    expect(allModels).toContain('gpt-6.3-astra');
     expect(allModels).toContain('claude-opus-5-5');
     expect(allModels).toContain('claude-sonnet-5-5');
     expect(allModels).toContain('gemini-4-neon-high');
