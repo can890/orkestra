@@ -1,6 +1,10 @@
 import { join } from 'node:path';
 import { LOCAL_HOST_REF } from '@orkestra/core/primitives/host/api';
-import { createSubagentRouter, resolveSubagentRoutingFile } from '@orkestra/core/runtimes/acp/node';
+import {
+  colabComputeInstructions,
+  createSubagentRouter,
+  resolveSubagentRoutingFile,
+} from '@orkestra/core/runtimes/acp/node';
 import {
   runtimeResolveErrorAsError,
   type RuntimeBroker,
@@ -671,6 +675,9 @@ export const desktopNodeControllers = {
         db,
         logger,
         projects,
+        // Huawei gibi SSH makinelerindeki sohbetler Colab'ın açık olduğunu buradan öğrenir.
+        remoteColabPolicy: (providerId, promptText) =>
+          colabComputeInstructions(providerId, promptText, process.env, { remote: true }),
         getProviderEnv: async (providerId) => {
           // Kullanıcı ACP ajanlarının sır deposundaki API anahtarları; ayarlardaki env üstün gelir.
           const agentSecrets = await acpRegistry.envSecretsFor(providerId);

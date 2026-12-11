@@ -25,6 +25,7 @@ import {
   createBuiltinSubagentsParentConfiguration,
   mergeWithBuiltinSubagentsMcp,
   resolveBuiltinSubagentsMcpRegistration,
+  shareColabServerWithSubagents,
 } from './builtin-subagents-mcp';
 import type { ConversationHandle } from './conversation-handle';
 import type { ConfigDimension, ConnectionLeaseState, SessionRecord } from './conversation-types';
@@ -116,9 +117,16 @@ export class SessionMaterializer {
 
     const connection = acquired.value;
     const parentConfiguration = this.createParentConfiguration(input, scope);
-    const mcpServers = withConversationMcpServers(
-      await this.resolveSessionMcpServers(input.providerId, connection, parentConfiguration?.path),
-      input.mcpServers
+    // Colab açıkken alt ajanlar da sohbetin Colab araçlarını kullanabilsin.
+    const mcpServers = shareColabServerWithSubagents(
+      withConversationMcpServers(
+        await this.resolveSessionMcpServers(
+          input.providerId,
+          connection,
+          parentConfiguration?.path
+        ),
+        input.mcpServers
+      )
     );
     const mcpServerSummary = summarizeAcpMcpServers(mcpServers);
     const processOwner = routeOwnerId(connection.key, connection.generation);

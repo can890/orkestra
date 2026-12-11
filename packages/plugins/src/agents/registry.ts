@@ -113,13 +113,24 @@ export {
 } from './impl/qwen-colab/workspace-jobs';
 
 export {
+  downloadColabPathToHost,
+  ensureColabToolboxForWorkspace,
   resolveColabProjectDir,
   runProjectOnColab,
   syncProjectToColab,
+  uploadHostPathToColab,
+  type ColabHostProcess,
   type ColabProjectRunOptions,
   type ColabProjectRunResult,
   type ColabProjectSyncResult,
+  type ColabRemoteProjectHost,
 } from './impl/qwen-colab/project-sync';
+
+export {
+  COLAB_TOOLBOX_DIR,
+  COLAB_TOOLBOX_VERSION,
+  ensureColabToolbox,
+} from './impl/qwen-colab/toolbox';
 
 export { asAgentProviderId } from './types';
 export type { AgentProviderId } from './types';

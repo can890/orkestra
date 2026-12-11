@@ -183,6 +183,8 @@ export function createAgentToolsServices(deps: {
   const colabComputeAgentTools = new ColabComputeAgentTools({
     tools: agentTools,
     logger: deps.logger,
+    // Huawei gibi SSH makinelerindeki projeler de Mac üzerinden Colab'a aktarılır.
+    getSshProxy: deps.getSshProxy,
     // Colab modelinde çalışan sohbetin kendi motorunu kapatmasını engellemek için.
     ...(peerChatActions?.getConversationProvider
       ? {

@@ -27,6 +27,9 @@ vi.mock('@orkestra/plugins/agents', () => ({
   listColabWorkspaceJobs: vi.fn(),
   resolveColabWorkspaceRef: vi.fn(),
   setDefaultColabWorkSlot: vi.fn(),
+  uploadHostPathToColab: vi.fn(),
+  downloadColabPathToHost: vi.fn(),
+  ensureColabToolboxForWorkspace: vi.fn(),
 }));
 
 vi.mock('@orkestra/plugins/media-studio', () => ({
@@ -115,9 +118,19 @@ const WORK_SLOTS = [
   { id: 'sovra-is-2', session: 'sovra-is-2', active: true, machine: 'A100' },
 ];
 
+function fakeSshProxy(connectionId: string, connected = true) {
+  return {
+    connectionId,
+    isConnected: connected,
+    client: {},
+    execScript: vi.fn(async () => ({ exitCode: 0, stdout: 'huawei\n', stderr: '' })),
+  };
+}
+
 function createHarness(
   actionOverrides: Partial<ColabComputeActions> = {},
-  providers: Record<string, string> = {}
+  providers: Record<string, string> = {},
+  sshProxies: Record<string, ReturnType<typeof fakeSshProxy>> = {}
 ) {
   let registeredHandler: BridgeHandler | undefined;
   let registeredAuthenticate: ((token: string) => string | null) | undefined;
@@ -199,6 +212,18 @@ function createHarness(
     stopColabJob: vi.fn(async (jobId) => ({ jobId, stopped: true })),
     uploadToColab: vi.fn(async () => ({ remotePath: '/content/data.tar', bytes: 1024 })),
     downloadFromColab: vi.fn(async () => ({ localPath: '/tmp/out.mp4', bytes: 2048 })),
+    uploadHostPathToColab: vi.fn(async (opts: { localPath: string }) => ({
+      ok: true,
+      localPath: opts.localPath,
+      remotePath: '/content/work/clip.mp4',
+      host: 'huawei',
+    })),
+    downloadColabPathToHost: vi.fn(async (opts: { localPath: string }) => ({
+      ok: true,
+      localPath: opts.localPath,
+      host: 'huawei',
+    })),
+    ensureColabToolboxForWorkspace: vi.fn(async () => true),
     listColabWorkSlots: vi.fn(() => WORK_SLOTS),
     getDefaultColabWorkSlotId: vi.fn(() => 'sovra-is'),
     resolveColabWorkspaceRef: vi.fn((ref: string | null | undefined) => {
@@ -240,6 +265,7 @@ function createHarness(
     logger: noopLogger,
     actions,
     resolveConversationProvider: async (conversationId) => providers[conversationId] ?? null,
+    getSshProxy: (connectionId) => sshProxies[connectionId] as never,
   });
 
   const callTool = async (
@@ -319,6 +345,109 @@ describe('ColabComputeAgentTools', () => {
 
     service.dispose();
     expect(unregister).toHaveBeenCalledTimes(1);
+  });
+
+  it('routes project runs and file transfers of remote SSH conversations through that machine', async () => {
+    const proxy = fakeSshProxy('huawei-ssh');
+    const { service, actions, callTool } = createHarness({}, {}, { 'huawei-ssh': proxy });
+    await service.conversationMcpServers({
+      conversationId: 'conv-remote',
+      projectId: 'proj-2',
+      taskId: 'task-2',
+      workspaceId: 'ws-2',
+      host: hostRef('remote', 'huawei-ssh'),
+      workspacePath: '/home/selim/project',
+    });
+
+    const run = await callTool('conv-remote', 'colab_project_run', {
+      local_dir: '/home/selim/project',
+      command: 'pnpm test',
+    });
+    expect(run.isError).toBeUndefined();
+    const runArgs = vi.mocked(actions.runProjectOnColab).mock.calls[0]![0];
+    expect(runArgs.localDir).toBe('/home/selim/project');
+    expect(runArgs.host).toMatchObject({ id: 'ssh:huawei-ssh', label: 'huawei' });
+
+    const up = await callTool('conv-remote', 'colab_upload', {
+      local_path: '/home/selim/project/clip.mp4',
+    });
+    expect(up.isError).toBeUndefined();
+    expect(actions.uploadHostPathToColab).toHaveBeenCalledWith(
+      expect.objectContaining({ localPath: '/home/selim/project/clip.mp4' })
+    );
+    expect(actions.uploadToColab).not.toHaveBeenCalled();
+
+    const down = await callTool('conv-remote', 'colab_download', {
+      remote_path: '/content/out.mp4',
+      local_path: '/home/selim/project/out.mp4',
+    });
+    expect(down.isError).toBeUndefined();
+    expect(actions.downloadColabPathToHost).toHaveBeenCalledWith(
+      expect.objectContaining({ remotePath: '/content/out.mp4' })
+    );
+    expect(actions.downloadFromColab).not.toHaveBeenCalled();
+    // Makine adı bağlantı başına bir kez sorulur.
+    expect(proxy.execScript).toHaveBeenCalledTimes(1);
+    service.dispose();
+  });
+
+  it('keeps local conversations on the Mac paths and explains a disconnected remote machine', async () => {
+    const { service, actions, callTool } = createHarness(
+      {},
+      {},
+      { 'huawei-ssh': fakeSshProxy('huawei-ssh', false) }
+    );
+    await service.conversationMcpServers({
+      conversationId: 'conv-local',
+      projectId: 'proj-1',
+      taskId: 'task-1',
+      workspaceId: 'ws-1',
+      host: LOCAL_HOST_REF,
+      workspacePath: '/Users/test/repo',
+    });
+    await service.conversationMcpServers({
+      conversationId: 'conv-remote',
+      projectId: 'proj-2',
+      taskId: 'task-2',
+      workspaceId: 'ws-2',
+      host: hostRef('remote', 'huawei-ssh'),
+      workspacePath: '/home/selim/project',
+    });
+
+    await callTool('conv-local', 'colab_upload', { local_path: '/Users/test/repo/a.bin' });
+    expect(actions.uploadToColab).toHaveBeenCalledTimes(1);
+    await callTool('conv-local', 'colab_project_run', {
+      local_dir: '/Users/test/repo',
+      command: 'ls',
+    });
+    expect(vi.mocked(actions.runProjectOnColab).mock.calls[0]![0].host).toBeUndefined();
+
+    const offline = await callTool('conv-remote', 'colab_project_run', {
+      local_dir: '/home/selim/project',
+      command: 'ls',
+    });
+    expect(offline.isError).toBe(true);
+    expect(offline.content[0]!.text).toContain('not connected');
+    expect(actions.runProjectOnColab).toHaveBeenCalledTimes(1);
+    service.dispose();
+  });
+
+  it('prepares the Colab toolbox on the targeted workspace before running commands', async () => {
+    const { service, actions, callTool } = createHarness();
+    await callTool('conv-1', 'colab_exec', { command: 'rg foo', workspace: 'A100' });
+    expect(actions.ensureColabToolboxForWorkspace).toHaveBeenCalledWith('sovra-is-2');
+    expect(actions.execOnColab).toHaveBeenCalledTimes(1);
+
+    await callTool('conv-1', 'colab_job_start', { command: 'ffmpeg -i a.mp4 b.mp4' });
+    await callTool('conv-1', 'colab_project_run', { local_dir: '/repo', command: 'pnpm test' });
+    expect(actions.ensureColabToolboxForWorkspace).toHaveBeenCalledTimes(3);
+
+    // Kurulum başarısız olsa da komut çalışır.
+    vi.mocked(actions.ensureColabToolboxForWorkspace).mockResolvedValueOnce(false);
+    const res = await callTool('conv-1', 'colab_exec', { command: 'echo hi' });
+    expect(res.isError).toBeUndefined();
+    expect(actions.execOnColab).toHaveBeenCalledTimes(2);
+    service.dispose();
   });
 
   it('handles colab_status for both cached and live refresh reads', async () => {

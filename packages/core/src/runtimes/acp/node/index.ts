@@ -35,3 +35,7 @@ export {
   resolveSubagentRoutingFile,
 } from './runtime/subagent-routing-file';
 export { createSubagentRouter } from './runtime/subagent-router';
+export {
+  colabComputeInstructions,
+  type ColabComputeInstructionOptions,
+} from './session/colab-compute-policy';

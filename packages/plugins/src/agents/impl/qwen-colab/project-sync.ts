@@ -1,7 +1,7 @@
-import { spawn } from 'node:child_process';
+import { spawn, type ChildProcess } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { existsSync, lstatSync, statSync } from 'node:fs';
-import { basename, isAbsolute, join, normalize, resolve, sep } from 'node:path';
+import { basename, isAbsolute, join, normalize, posix, resolve, sep } from 'node:path';
 import {
   downloadFromColab,
   execOnColab,
@@ -18,6 +18,7 @@ import {
   runColabSshCommand,
   shellQuote,
 } from './ssh';
+import { ensureColabToolbox } from './toolbox';
 import { resolveColabComputeTarget } from './work-slot';
 
 /**
@@ -25,12 +26,16 @@ import { resolveColabComputeTarget } from './work-slot';
  * yerine Colab'da çalıştırabilmesi için projeyi Colab'a eşitler. Yalnızca değişen dosyalar
  * gönderilir; git'in yok saydığı klasörler (node_modules, build çıktıları) hiç gönderilmez,
  * Colab'da kurulan bağımlılıklar da eşitlemeler arasında korunur.
+ *
+ * Proje bu Mac'te değil de SSH ile bağlı başka bir makinedeyse (ör. Huawei) `host` verilir:
+ * dosyalar o makinede tar'lanıp bu uygulama üzerinden doğrudan Colab'a akıtılır.
  */
 
 export const COLAB_PROJECTS_DIR = '/content/projects';
 const SYNC_TOKEN_FILE = '.sovra-sync-token';
 const MAX_SYNC_BYTES = 2 * 1024 * 1024 * 1024;
 const DELETE_BATCH = 400;
+const REMOTE_LIST_MAX_BYTES = 256 * 1024 * 1024;
 
 interface ProjectSyncState {
   token: string;
@@ -49,15 +54,44 @@ export interface ColabProjectSyncResult {
   deletedFiles: number;
   uploadedBytes: number;
   durationMs: number;
+  /** Proje başka bir makinedeyse onun adı (ör. "huawei"). */
+  host?: string;
 }
 
-export function resolveColabProjectDir(localDir: string): string {
-  const abs = resolve(localDir);
-  const hash = createHash('sha1').update(abs).digest('hex').slice(0, 8);
+/** Bir makinede başlatılmış, girdisi ve çıktısı akış olan süreç. */
+export interface ColabHostProcess {
+  readonly stdin: NodeJS.WritableStream;
+  readonly stdout: NodeJS.ReadableStream;
+  /** Süreç bitince çıkış kodu ve hata çıktısı; hiçbir zaman reddedilmez. */
+  readonly done: Promise<{ code: number; stderr: string }>;
+  kill(): void;
+}
+
+/** Projenin durduğu, SSH ile bağlı başka makine (ör. Huawei). */
+export interface ColabRemoteProjectHost {
+  /** Eşitleme durumunu makineye göre ayıran kimlik (ör. "ssh:<bağlantı>"). */
+  readonly id: string;
+  /** Kullanıcıya ve ajana gösterilen ad. */
+  readonly label: string;
+  /** Kısa komut çalıştırır; çıktıyı metin olarak verir. */
+  exec(
+    command: string,
+    options?: { timeoutMs?: number; maxStdoutBytes?: number }
+  ): Promise<{ code: number; stdout: string; stderr: string }>;
+  /** Uzun süren, akışlı komut başlatır (tar gibi). */
+  spawn(command: string): Promise<ColabHostProcess>;
+}
+
+export function resolveColabProjectDir(localDir: string, hostId?: string): string {
+  const abs = hostId ? posix.resolve(localDir) : resolve(localDir);
+  // Mac'teki projelerin Colab kopyası eskisi gibi kalır; diğer makinelerinkiler ayrı tutulur.
+  const hash = createHash('sha1')
+    .update(hostId ? `${hostId}\u0000${abs}` : abs)
+    .digest('hex')
+    .slice(0, 8);
   const name =
-    basename(abs)
-      .replace(/[^A-Za-z0-9._-]/g, '_')
-      .slice(0, 40) || 'project';
+    (hostId ? posix.basename(abs) : basename(abs)).replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 40) ||
+    'project';
   return `${COLAB_PROJECTS_DIR}/${name}-${hash}`;
 }
 
@@ -130,76 +164,193 @@ function fileSignature(localDir: string, rel: string): { sig: string; size: numb
   }
 }
 
-function streamFilesToColab(
+/**
+ * Uzak makinede proje dosyalarını "boyut:mtime<TAB>yol" kayıtları olarak (NUL ayrılmış) listeleyen
+ * komut. Git deposundaysa git'in gördüğü dosyalar, değilse bağımlılık klasörleri hariç tüm dosyalar.
+ */
+export function buildRemoteListCommand(dir: string): string {
+  return [
+    `cd ${shellQuote(dir)} || exit 3`,
+    '{ if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then git ls-files -co --exclude-standard -z;',
+    'else find . \\( -name node_modules -o -name .git -o -name .venv -o -name __pycache__ \\) -prune -o -type f -print0; fi; } |',
+    `perl -0 -ne 'chomp; s{^\\./}{}; next unless length; my @s = lstat($_); next unless @s; next unless (-f _ || -l _); print "$s[7]:$s[9]\\t$_\\0";'`,
+  ].join('\n');
+}
+
+/** `buildRemoteListCommand` çıktısını ayrıştırır. */
+export function parseRemoteFileList(
+  stdout: string
+): Array<{ rel: string; sig: string; size: number }> {
+  const seen = new Set<string>();
+  const out: Array<{ rel: string; sig: string; size: number }> = [];
+  for (const record of stdout.split('\0')) {
+    const tab = record.indexOf('\t');
+    if (tab <= 0) continue;
+    const sig = record.slice(0, tab);
+    const rel = record.slice(tab + 1);
+    if (!rel || seen.has(rel)) continue;
+    const size = Number(sig.split(':')[0]);
+    if (!Number.isFinite(size)) continue;
+    seen.add(rel);
+    out.push({ rel, sig, size });
+  }
+  return out;
+}
+
+function wrapChildProcess(child: ChildProcess): ColabHostProcess {
+  let stderr = '';
+  child.stderr?.on('data', (chunk: Buffer) => {
+    stderr += chunk.toString('utf8');
+  });
+  child.stdin?.on('error', () => undefined);
+  const done = new Promise<{ code: number; stderr: string }>((resolvePromise) => {
+    child.on('error', (err) => resolvePromise({ code: 1, stderr: `${stderr}${String(err)}` }));
+    child.on('close', (code) => resolvePromise({ code: code ?? 1, stderr }));
+  });
+  return {
+    stdin: child.stdin!,
+    stdout: child.stdout!,
+    done,
+    kill: () => {
+      child.kill('SIGTERM');
+    },
+  };
+}
+
+/** Colab'da komutu tek SSH ana bağlantısı üzerinden akışlı çalıştırır. */
+async function spawnOnColab(
   colabBin: string,
   session: string,
-  localDir: string,
-  files: string[],
-  remoteDir: string
+  remoteCmd: string
+): Promise<ColabHostProcess> {
+  const transport = await resolveColabSshTransport(colabBin, session, remoteCmd);
+  return wrapChildProcess(
+    spawn('ssh', transport.args, { stdio: ['pipe', 'pipe', 'pipe'], env: buildColabProcessEnv() })
+  );
+}
+
+/**
+ * Üreticinin çıktısını tüketicinin girdisine aktarır; ikisi de bitince sonuç döner. Biri hata
+ * verirse diğeri durdurulur. Aktarılan bayt sayısı da raporlanır.
+ */
+async function pipeHostProcesses(
+  producer: ColabHostProcess,
+  consumer: ColabHostProcess
+): Promise<{ code: number; stderr: string; bytes: number }> {
+  let bytes = 0;
+  producer.stdout.on('data', (chunk: Buffer | string) => {
+    bytes += typeof chunk === 'string' ? Buffer.byteLength(chunk) : chunk.length;
+  });
+  consumer.stdin.on('error', () => undefined);
+  producer.stdout.pipe(consumer.stdin);
+  const [prod, cons] = await Promise.all([
+    producer.done.then((res) => {
+      if (res.code !== 0) consumer.kill();
+      return res;
+    }),
+    consumer.done.then((res) => {
+      if (res.code !== 0) producer.kill();
+      return res;
+    }),
+  ]);
+  const stderr = [prod.stderr, cons.stderr]
+    .map((s) => s.trim())
+    .filter(Boolean)
+    .join('\n');
+  return { code: cons.code !== 0 ? cons.code : prod.code, stderr, bytes };
+}
+
+/** Eşitlenecek projenin kaynağı: bu Mac ya da uzak makine. */
+interface SyncSource {
+  key: string;
+  dir: string;
+  remoteDir: string;
+  hostLabel?: string;
+  list(): Promise<Array<{ rel: string; sig: string; size: number }>>;
+  /** Verilen göreli yolları gzip'li tar olarak üreten süreç. */
+  openTar(files: string[]): Promise<ColabHostProcess>;
+}
+
+function localSyncSource(localDir: string): SyncSource {
+  return {
+    key: localDir,
+    dir: localDir,
+    remoteDir: resolveColabProjectDir(localDir),
+    list: async () => {
+      const out: Array<{ rel: string; sig: string; size: number }> = [];
+      for (const rel of await listProjectFiles(localDir)) {
+        const info = fileSignature(localDir, rel);
+        if (info) out.push({ rel, ...info });
+      }
+      return out;
+    },
+    openTar: async (files) => {
+      const proc = wrapChildProcess(
+        spawn('tar', ['-czf', '-', '--null', '-T', '-'], {
+          cwd: localDir,
+          stdio: ['pipe', 'pipe', 'pipe'],
+          // macOS'un "._" meta dosyalarını arşive koyma.
+          env: { ...buildColabProcessEnv(), COPYFILE_DISABLE: '1' },
+        })
+      );
+      proc.stdin.end(`${files.join('\0')}\0`);
+      return proc;
+    },
+  };
+}
+
+function remoteSyncSource(host: ColabRemoteProjectHost, dir: string): SyncSource {
+  return {
+    key: `${host.id}\u0000${dir}`,
+    dir,
+    remoteDir: resolveColabProjectDir(dir, host.id),
+    hostLabel: host.label,
+    list: async () => {
+      const res = await host.exec(buildRemoteListCommand(dir), {
+        timeoutMs: 120_000,
+        maxStdoutBytes: REMOTE_LIST_MAX_BYTES,
+      });
+      if (res.code !== 0) {
+        throw new Error(
+          `Proje dosyaları ${host.label} makinesinde listelenemedi: ${(res.stderr || res.stdout).trim().slice(-400)}`
+        );
+      }
+      return parseRemoteFileList(res.stdout);
+    },
+    openTar: async (files) => {
+      const proc = await host.spawn(`cd ${shellQuote(dir)} && tar -czf - --null -T -`);
+      proc.stdin.end(`${files.join('\0')}\0`);
+      return proc;
+    },
+  };
+}
+
+async function streamFilesToColab(
+  colabBin: string,
+  session: string,
+  source: SyncSource,
+  files: string[]
 ): Promise<{ code: number; stderr: string }> {
-  return (async () => {
-    // macOS tar'ının ek başlıkları GNU tar'da uyarı üretir; bunları sustur.
-    const remoteCmd = `mkdir -p ${shellQuote(remoteDir)} && tar --warning=no-unknown-keyword -xzf - -C ${shellQuote(remoteDir)}`;
-    const transport = await resolveColabSshTransport(colabBin, session, remoteCmd);
-    return await new Promise<{ code: number; stderr: string }>((resolvePromise, reject) => {
-      let stderr = '';
-      let settled = false;
-      const finish = (code: number) => {
-        if (settled) return;
-        settled = true;
-        resolvePromise({ code, stderr });
-      };
-      const tarProc = spawn('tar', ['-czf', '-', '--null', '-T', '-'], {
-        cwd: localDir,
-        stdio: ['pipe', 'pipe', 'pipe'],
-        // macOS'un "._" meta dosyalarını arşive koyma.
-        env: { ...buildColabProcessEnv(), COPYFILE_DISABLE: '1' },
-      });
-      const sshProc = spawn('ssh', transport.args, {
-        stdio: ['pipe', 'pipe', 'pipe'],
-        env: buildColabProcessEnv(),
-      });
-      tarProc.stderr.on('data', (chunk: Buffer) => {
-        stderr += chunk.toString('utf8');
-      });
-      sshProc.stderr.on('data', (chunk: Buffer) => {
-        stderr += chunk.toString('utf8');
-      });
-      sshProc.stdin.on('error', () => undefined);
-      tarProc.stdout.pipe(sshProc.stdin);
-      tarProc.on('error', (err) => {
-        if (settled) return;
-        settled = true;
-        sshProc.kill('SIGTERM');
-        reject(err);
-      });
-      sshProc.on('error', (err) => {
-        if (settled) return;
-        settled = true;
-        tarProc.kill('SIGTERM');
-        reject(err);
-      });
-      let tarCode: number | null = null;
-      tarProc.on('close', (code) => {
-        tarCode = code ?? 1;
-      });
-      sshProc.on('close', (code) => {
-        const sshCode = code ?? 1;
-        finish(sshCode !== 0 ? sshCode : tarCode && tarCode !== 0 ? tarCode : 0);
-      });
-      tarProc.stdin.on('error', () => undefined);
-      tarProc.stdin.end(`${files.join('\0')}\0`);
-    });
-  })();
+  // macOS tar'ının ek başlıkları GNU tar'da uyarı üretir; bunları sustur.
+  const remoteCmd = `mkdir -p ${shellQuote(source.remoteDir)} && tar --warning=no-unknown-keyword -xzf - -C ${shellQuote(source.remoteDir)}`;
+  const consumer = await spawnOnColab(colabBin, session, remoteCmd);
+  let producer: ColabHostProcess;
+  try {
+    producer = await source.openTar(files);
+  } catch (error) {
+    consumer.kill();
+    throw error;
+  }
+  return pipeHostProcesses(producer, consumer);
 }
 
 async function syncProjectOnce(
-  localDir: string,
+  source: SyncSource,
   session: string,
   colabBin: string
 ): Promise<ColabProjectSyncResult> {
   const startedAt = Date.now();
-  const remoteDir = resolveColabProjectDir(localDir);
+  const remoteDir = source.remoteDir;
 
   const tokenRes = await runColabSshCommand(colabBin, session, [
     `cat ${shellQuote(`${remoteDir}/${SYNC_TOKEN_FILE}`)} 2>/dev/null || true`,
@@ -210,7 +361,7 @@ async function syncProjectOnce(
     );
   }
   const remoteToken = tokenRes.stdout.trim();
-  const previous = syncStates.get(localDir);
+  const previous = syncStates.get(source.key);
   // Makine değiştiyse ya da ilk kez eşitleniyorsa her şeyi gönder.
   const fullSync = !previous || !remoteToken || previous.token !== remoteToken;
   const prevFiles = fullSync ? new Map<string, string>() : previous.files;
@@ -218,12 +369,10 @@ async function syncProjectOnce(
   const current = new Map<string, string>();
   const changed: string[] = [];
   let uploadBytes = 0;
-  for (const rel of await listProjectFiles(localDir)) {
-    const info = fileSignature(localDir, rel);
-    if (!info) continue;
-    current.set(rel, info.sig);
-    if (prevFiles.get(rel) !== info.sig) {
-      changed.push(rel);
+  for (const info of await source.list()) {
+    current.set(info.rel, info.sig);
+    if (prevFiles.get(info.rel) !== info.sig) {
+      changed.push(info.rel);
       uploadBytes += info.size;
     }
   }
@@ -235,7 +384,7 @@ async function syncProjectOnce(
   const deleted = fullSync ? [] : [...prevFiles.keys()].filter((rel) => !current.has(rel));
 
   if (changed.length > 0) {
-    const up = await streamFilesToColab(colabBin, session, localDir, changed, remoteDir);
+    const up = await streamFilesToColab(colabBin, session, source, changed);
     if (up.code !== 0) {
       throw new Error(`Proje Colab'a gönderilemedi: ${up.stderr.trim().slice(-600)}`);
     }
@@ -262,43 +411,75 @@ async function syncProjectOnce(
     }
   }
 
-  syncStates.set(localDir, { token, files: current });
+  syncStates.set(source.key, { token, files: current });
   return {
-    localDir,
+    localDir: source.dir,
     remoteDir,
     fullSync,
     uploadedFiles: changed.length,
     deletedFiles: deleted.length,
     uploadedBytes: uploadBytes,
     durationMs: Date.now() - startedAt,
+    ...(source.hostLabel ? { host: source.hostLabel } : {}),
   };
+}
+
+async function resolveSyncSource(
+  localDir: string,
+  host?: ColabRemoteProjectHost
+): Promise<SyncSource> {
+  if (!localDir || !(host ? posix.isAbsolute(localDir) : isAbsolute(localDir))) {
+    throw new Error('"local_dir" mutlak bir klasör yolu olmalı (çalıştığın proje klasörü).');
+  }
+  if (host) {
+    const dir = posix.resolve(localDir);
+    const check = await host.exec(`test -d ${shellQuote(dir)}`, { timeoutMs: 20_000 });
+    if (check.code !== 0) {
+      throw new Error(`Klasör ${host.label} makinesinde bulunamadı: ${dir}`);
+    }
+    return remoteSyncSource(host, dir);
+  }
+  const dir = resolve(localDir);
+  if (!existsSync(dir) || !statSync(dir).isDirectory()) {
+    throw new Error(
+      `Klasör bu bilgisayarda bulunamadı: ${dir}. Proje başka bir makinedeyse colab_upload kullanın.`
+    );
+  }
+  return localSyncSource(dir);
 }
 
 /** Projeyi Colab'a eşitler; aynı klasör için eşitlemeler sırayla yapılır. */
 export async function syncProjectToColab(options: {
   localDir: string;
   session?: string;
+  /** Proje bu Mac'te değilse bulunduğu makine. */
+  host?: ColabRemoteProjectHost;
 }): Promise<ColabProjectSyncResult> {
-  if (!options.localDir || !isAbsolute(options.localDir)) {
-    throw new Error('"local_dir" mutlak bir klasör yolu olmalı (çalıştığın proje klasörü).');
-  }
-  const localDir = resolve(options.localDir);
-  if (!existsSync(localDir) || !statSync(localDir).isDirectory()) {
-    throw new Error(
-      `Klasör bu bilgisayarda bulunamadı: ${localDir}. Proje başka bir makinedeyse colab_upload kullanın.`
-    );
-  }
+  const source = await resolveSyncSource(options.localDir, options.host);
   const target = resolveColabComputeTarget(options.session);
   const session = assertValidColabSessionName(target.session);
-  const prev = syncQueues.get(localDir) ?? Promise.resolve();
+  const prev = syncQueues.get(source.key) ?? Promise.resolve();
   const run = prev
     .catch(() => undefined)
-    .then(() => syncProjectOnce(localDir, session, target.colabBin));
-  syncQueues.set(localDir, run);
+    .then(() => syncProjectOnce(source, session, target.colabBin));
+  syncQueues.set(source.key, run);
   try {
     return await run;
   } finally {
-    if (syncQueues.get(localDir) === run) syncQueues.delete(localDir);
+    if (syncQueues.get(source.key) === run) syncQueues.delete(source.key);
+  }
+}
+
+/**
+ * Ajan aracının hedeflediği çalışma alanı (verilmediyse varsayılan) için Colab araç kutusunu
+ * hazırlar; ilk açılışta kurulum sürüyorsa bitmesini bekler. Hata fırlatmaz.
+ */
+export async function ensureColabToolboxForWorkspace(session?: string): Promise<boolean> {
+  try {
+    const target = resolveColabComputeTarget(session);
+    return await ensureColabToolbox(target.colabBin, assertValidColabSessionName(target.session));
+  } catch {
+    return false;
   }
 }
 
@@ -309,9 +490,11 @@ export interface ColabProjectRunOptions {
   env?: Record<string, string>;
   background?: boolean;
   label?: string;
-  /** Çalıştırma sonrası Mac'e geri getirilecek proje içi göreli yollar. */
+  /** Çalıştırma sonrası projenin makinesine geri getirilecek proje içi göreli yollar. */
   download?: string[];
   session?: string;
+  /** Proje bu Mac'te değilse bulunduğu makine (ör. Huawei). */
+  host?: ColabRemoteProjectHost;
 }
 
 export interface ColabProjectRunResult {
@@ -319,6 +502,34 @@ export interface ColabProjectRunResult {
   result?: ColabExecResult;
   job?: ColabJobInfo;
   downloads?: Array<{ path: string; ok: boolean; error?: string } & Partial<ColabTransferResult>>;
+}
+
+/** Colab'daki proje kopyasından göreli yolları uzak makinedeki proje klasörüne geri getirir. */
+async function downloadProjectPathToHost(
+  host: ColabRemoteProjectHost,
+  session: string | undefined,
+  remoteDir: string,
+  dir: string,
+  rel: string
+): Promise<{ ok: boolean; error?: string; bytesTransferred?: number; durationMs?: number }> {
+  const startedAt = Date.now();
+  const target = resolveColabComputeTarget(session);
+  const colabSession = assertValidColabSessionName(target.session);
+  const producer = await spawnOnColab(
+    target.colabBin,
+    colabSession,
+    `cd ${shellQuote(remoteDir)} && tar -czf - -- ${shellQuote(rel)}`
+  );
+  let consumer: ColabHostProcess;
+  try {
+    consumer = await host.spawn(`mkdir -p ${shellQuote(dir)} && tar -xzf - -C ${shellQuote(dir)}`);
+  } catch (error) {
+    producer.kill();
+    throw error;
+  }
+  const res = await pipeHostProcesses(producer, consumer);
+  if (res.code !== 0) return { ok: false, error: res.stderr.slice(-400) || 'aktarım başarısız' };
+  return { ok: true, bytesTransferred: res.bytes, durationMs: Date.now() - startedAt };
 }
 
 /** Projeyi eşitleyip komutu Colab'daki kopyasında çalıştırır. */
@@ -329,6 +540,7 @@ export async function runProjectOnColab(
   const sync = await syncProjectToColab({
     localDir: options.localDir,
     ...(options.session ? { session: options.session } : {}),
+    ...(options.host ? { host: options.host } : {}),
   });
 
   if (options.background) {
@@ -355,6 +567,17 @@ export async function runProjectOnColab(
   const fetched: NonNullable<ColabProjectRunResult['downloads']> = [];
   for (const rel of downloads) {
     try {
+      if (options.host) {
+        const res = await downloadProjectPathToHost(
+          options.host,
+          options.session,
+          sync.remoteDir,
+          sync.localDir,
+          rel
+        );
+        fetched.push({ path: rel, ...res });
+        continue;
+      }
       const res = await downloadFromColab({
         remotePath: `${sync.remoteDir}/${rel}`,
         localPath: join(sync.localDir, rel),
@@ -370,4 +593,116 @@ export async function runProjectOnColab(
     }
   }
   return { sync, result, downloads: fetched };
+}
+
+/** Yolun klasör mü, dosya mı olduğunu soran kabuk komutu ("dir" / "file" / "none"). */
+function pathKindCommand(path: string): string {
+  const q = shellQuote(path);
+  return `if [ -d ${q} ]; then echo dir; elif [ -e ${q} ]; then echo file; else echo none; fi`;
+}
+
+/** Uzak makinedeki bir dosyayı ya da klasörü Colab'a yükler (Mac üzerinden akıtılır). */
+export async function uploadHostPathToColab(options: {
+  host: ColabRemoteProjectHost;
+  localPath: string;
+  remotePath?: string;
+  session?: string;
+}): Promise<ColabTransferResult & { host: string }> {
+  const { host } = options;
+  if (!posix.isAbsolute(options.localPath)) {
+    throw new Error('"local_path" mutlak bir yol olmalı.');
+  }
+  const localPath = posix.resolve(options.localPath);
+  const kind = await host.exec(pathKindCommand(localPath), { timeoutMs: 20_000 });
+  const what = kind.stdout.trim();
+  if (kind.code !== 0 || (what !== 'dir' && what !== 'file')) {
+    throw new Error(`Yüklenecek yol ${host.label} makinesinde bulunamadı: ${localPath}`);
+  }
+  const isDirectory = what === 'dir';
+  const remotePath = options.remotePath?.trim() || `/content/work/${posix.basename(localPath)}`;
+  const target = resolveColabComputeTarget(options.session);
+  const session = assertValidColabSessionName(target.session);
+  const startedAt = Date.now();
+  const consumer = await spawnOnColab(
+    target.colabBin,
+    session,
+    isDirectory
+      ? `mkdir -p ${shellQuote(remotePath)} && tar --warning=no-unknown-keyword -xzf - -C ${shellQuote(remotePath)}`
+      : `mkdir -p ${shellQuote(posix.dirname(remotePath))} && cat > ${shellQuote(remotePath)}`
+  );
+  let producer: ColabHostProcess;
+  try {
+    producer = await host.spawn(
+      isDirectory ? `tar -czf - -C ${shellQuote(localPath)} .` : `cat ${shellQuote(localPath)}`
+    );
+  } catch (error) {
+    consumer.kill();
+    throw error;
+  }
+  const res = await pipeHostProcesses(producer, consumer);
+  if (res.code !== 0) {
+    throw new Error(`Colab'a yükleme başarısız: ${res.stderr.slice(-400) || 'aktarım hatası'}`);
+  }
+  return {
+    ok: true,
+    localPath,
+    remotePath,
+    isDirectory,
+    bytesTransferred: res.bytes,
+    durationMs: Date.now() - startedAt,
+    host: host.label,
+  };
+}
+
+/** Colab'daki bir dosyayı ya da klasörü uzak makineye indirir (Mac üzerinden akıtılır). */
+export async function downloadColabPathToHost(options: {
+  host: ColabRemoteProjectHost;
+  remotePath: string;
+  localPath: string;
+  session?: string;
+}): Promise<ColabTransferResult & { host: string }> {
+  const { host } = options;
+  if (!posix.isAbsolute(options.localPath)) {
+    throw new Error('"local_path" mutlak bir yol olmalı.');
+  }
+  const localPath = posix.resolve(options.localPath);
+  const remotePath = options.remotePath.trim();
+  const target = resolveColabComputeTarget(options.session);
+  const session = assertValidColabSessionName(target.session);
+  const probe = await runColabSshCommand(target.colabBin, session, [pathKindCommand(remotePath)]);
+  const what = probe.stdout.trim();
+  if (probe.code !== 0 || (what !== 'dir' && what !== 'file')) {
+    throw new Error(`Colab'da yol bulunamadı: ${remotePath}`);
+  }
+  const isDirectory = what === 'dir';
+  const startedAt = Date.now();
+  const producer = await spawnOnColab(
+    target.colabBin,
+    session,
+    isDirectory ? `tar -czf - -C ${shellQuote(remotePath)} .` : `cat ${shellQuote(remotePath)}`
+  );
+  let consumer: ColabHostProcess;
+  try {
+    consumer = await host.spawn(
+      isDirectory
+        ? `mkdir -p ${shellQuote(localPath)} && tar -xzf - -C ${shellQuote(localPath)}`
+        : `mkdir -p ${shellQuote(posix.dirname(localPath))} && cat > ${shellQuote(localPath)}`
+    );
+  } catch (error) {
+    producer.kill();
+    throw error;
+  }
+  const res = await pipeHostProcesses(producer, consumer);
+  if (res.code !== 0) {
+    throw new Error(`Colab'dan indirme başarısız: ${res.stderr.slice(-400) || 'aktarım hatası'}`);
+  }
+  return {
+    ok: true,
+    localPath,
+    remotePath,
+    isDirectory,
+    bytesTransferred: res.bytes,
+    durationMs: Date.now() - startedAt,
+    host: host.label,
+  };
 }

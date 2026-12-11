@@ -9,6 +9,7 @@ import {
 } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
+import type { McpServer as AcpMcpServer } from '@agentclientprotocol/sdk';
 import type { McpServerRegistration } from '#primitives/mcp/api';
 import { SUBAGENT_ROUTING_SOURCE } from '#runtimes/acp/api/subagent-routing';
 
@@ -29,12 +30,83 @@ export interface ResolveBuiltinSubagentsBridgeOptions {
 export const SUBAGENTS_MCP_BRIDGE_SOURCE = String.raw`import { execFile, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
-import { homedir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
 
 const STATE_DIR =
   process.env.ORKESTRA_SUBAGENTS_DIR || join(homedir(), '.local', 'state', 'orkestra', 'subagents');
+
+// Colab: Sovra'da Colab işlem gücü açıkken alt ajanlar da ağır komutları bu makinede değil
+// Colab'da çalıştırmalı. Durum dosyaları masaüstünün yazdığı dosyalardır.
+const COLAB_STATE_FILE =
+  process.env.SOVRA_COLAB_STATE_FILE ||
+  join(homedir(), '.local', 'share', 'sovra-colab-qwen4', 'runtime-state.json');
+const COLAB_WORK_STATE_FILE =
+  process.env.SOVRA_COLAB_WORK_STATE_FILE || join(dirname(COLAB_STATE_FILE), 'work-slot.json');
+
+function readJsonFile(path) {
+  try {
+    if (!existsSync(path)) return null;
+    return JSON.parse(readFileSync(path, 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
+function colabComputeActive() {
+  const raw = readJsonFile(COLAB_STATE_FILE);
+  const status = raw && raw.status && typeof raw.status === 'object' ? raw.status : null;
+  if (status && status.autoOffloadEnabled === false) return false;
+  if (status) {
+    const phase = String(status.phase || '').toLowerCase();
+    const inactive = phase === 'stopped' || phase === 'stopping' || phase === 'error';
+    if (!inactive && (status.activeSession === true || phase === 'running' || phase === 'compute_only')) {
+      return true;
+    }
+  }
+  const work = readJsonFile(COLAB_WORK_STATE_FILE);
+  if (!work || typeof work !== 'object') return false;
+  const slots = Array.isArray(work.slots) ? work.slots : [work];
+  return slots.some((slot) => Boolean(slot) && slot.active === true);
+}
+
+// Ebeveyn sohbetin orkestra-colab sunucusu; masaüstü verirse alt ajana da bağlanır.
+function readChildColabServer() {
+  const raw = process.env.ORKESTRA_SUBAGENTS_COLAB_MCP;
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed.command !== 'string' || !parsed.command) return null;
+    const env = {};
+    if (parsed.env && typeof parsed.env === 'object') {
+      for (const [key, value] of Object.entries(parsed.env)) {
+        if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(key) && typeof value === 'string') env[key] = value;
+      }
+    }
+    return {
+      command: parsed.command,
+      args: Array.isArray(parsed.args) ? parsed.args.filter((arg) => typeof arg === 'string') : [],
+      env,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function colabChildPreamble(hasTools) {
+  return [
+    '[Sovra] Google Colab compute is ACTIVE. Do not run heavy commands on this machine: tests, type checks, linters, builds, package installs, dev servers, benchmarks, large codebase searches, ffmpeg/whisper/render and other media or ML jobs.',
+    hasTools
+      ? 'Run them on Colab with the orkestra-colab MCP tools: colab_project_run (pass your working directory as local_dir; it syncs the folder and runs the command there), colab_exec / colab_job_start for other work, colab_upload / colab_download for files.'
+      : 'You do not have the Colab tools in this run: do not run such commands yourself; finish the rest of the task and list in your final answer exactly which commands still need to run (the parent agent runs them on Colab).',
+    'Reading and editing files and tiny git commands are fine locally.',
+  ].join(' ');
+}
+
+function tomlInlineTable(values) {
+  return '{' + Object.entries(values).map(([key, value]) => key + ' = ' + JSON.stringify(value)).join(', ') + '}';
+}
 
 // Limit farkındalıklı yönlendirme: masaüstü ayar açıkken bu dosyayı yazar, kapalıyken siler.
 // Dosya yoksa ya da geçersizse köprü bugünkü davranışı aynen sürdürür.
@@ -717,6 +789,14 @@ async function executeSubagent(args, routing, preserveFullEffort) {
 
   writeRunState(runId, state);
 
+  // Colab açıksa alt ajana da söylenir; Claude ve Codex'e ebeveynin Colab araçları bağlanır.
+  const colabActive = colabComputeActive();
+  const colabServer = colabActive ? readChildColabServer() : null;
+  const isClaudeChild = !['antigravity', 'codex', 'kimi', 'grok', 'gemini'].includes(provider);
+  const colabTools = Boolean(colabServer) && (provider === 'codex' || isClaudeChild);
+  const childPrompt = colabActive ? colabChildPreamble(colabTools) + '\n\n' + prompt : prompt;
+  let mcpConfigDir = null;
+
   let cmd;
   let cliArgs;
   let stdinPayload = null;
@@ -739,7 +819,7 @@ async function executeSubagent(args, routing, preserveFullEffort) {
         cliArgs.push('--effort', agyEffort);
       }
     }
-    stdinPayload = JSON.stringify({ event: 'user', message: { content: prompt } }) + '\n';
+    stdinPayload = JSON.stringify({ event: 'user', message: { content: childPrompt } }) + '\n';
   } else if (provider === 'codex') {
     cmd = resolveBinary(['codex']);
     if (!cmd) throw new Error('codex CLI bulunamadı.');
@@ -754,44 +834,80 @@ async function executeSubagent(args, routing, preserveFullEffort) {
     if (effectiveEffort) {
       cliArgs.push('-c', 'model_reasoning_effort="' + effectiveEffort + '"');
     }
+    if (colabTools && colabServer) {
+      const key = 'mcp_servers.orkestra-colab.';
+      cliArgs.push(
+        '-c', key + 'command=' + JSON.stringify(colabServer.command),
+        '-c', key + 'args=' + JSON.stringify(colabServer.args),
+        '-c', key + 'env=' + tomlInlineTable(colabServer.env)
+      );
+    }
     cliArgs.push('-');
-    stdinPayload = prompt;
+    stdinPayload = childPrompt;
   } else if (provider === 'kimi') {
     cmd = resolveBinary(['kimi']);
     if (!cmd) throw new Error('kimi CLI bulunamadı.');
-    cliArgs = ['-p', prompt, '-m', modelSlug, '--output-format', 'stream-json'];
+    cliArgs = ['-p', childPrompt, '-m', modelSlug, '--output-format', 'stream-json'];
   } else if (provider === 'grok') {
     cmd = resolveBinary(['grok']);
     if (!cmd) throw new Error('grok CLI bulunamadı.');
     cliArgs = [
-      '-p', prompt, '-m', modelSlug, '--output-format',
+      '-p', childPrompt, '-m', modelSlug, '--output-format',
       preserveFullEffort ? 'stream-json' : 'streaming-json', '--always-approve',
     ];
     if (effectiveEffort && !preserveFullEffort) cliArgs.push('--reasoning-effort', effectiveEffort);
   } else if (provider === 'gemini') {
     cmd = resolveBinary(['gemini']);
     if (!cmd) throw new Error('gemini CLI bulunamadı.');
-    cliArgs = ['-p', prompt, '-m', modelSlug, '--output-format', 'stream-json', '--yolo'];
+    cliArgs = ['-p', childPrompt, '-m', modelSlug, '--output-format', 'stream-json', '--yolo'];
   } else {
     cmd = resolveBinary(['claude']);
     if (!cmd) throw new Error('claude CLI bulunamadı.');
-    cliArgs = [
-      '-p',
+    cliArgs = ['-p'];
+    if (colabTools && colabServer) {
+      // Dosya 0600 ve geçici; jeton komut satırında görünmez. Bayrak değişkenli olduğu için
+      // hemen ardından başka bir seçenek gelir.
+      mcpConfigDir = mkdtempSync(join(tmpdir(), 'orkestra-subagent-mcp-'));
+      const mcpConfigPath = join(mcpConfigDir, 'mcp.json');
+      writeFileSync(
+        mcpConfigPath,
+        JSON.stringify({
+          mcpServers: {
+            'orkestra-colab': {
+              type: 'stdio',
+              command: colabServer.command,
+              args: colabServer.args,
+              env: colabServer.env,
+            },
+          },
+        }),
+        { mode: 0o600 }
+      );
+      cliArgs.push('--mcp-config', mcpConfigPath);
+    }
+    cliArgs.push(
       '--output-format',
       'stream-json',
       '--verbose',
       '--model',
       modelSlug,
-      '--dangerously-skip-permissions',
-    ];
+      '--dangerously-skip-permissions'
+    );
     if (effectiveEffort) {
       const claudeEffort = effectiveEffort === 'ultra' ? 'max' : effectiveEffort;
       if (['low', 'medium', 'high', 'xhigh', 'max'].includes(claudeEffort)) {
         cliArgs.push('--effort', claudeEffort);
       }
     }
-    cliArgs.push(prompt);
+    cliArgs.push(childPrompt);
   }
+  const cleanupMcpConfig = () => {
+    if (!mcpConfigDir) return;
+    try {
+      rmSync(mcpConfigDir, { recursive: true, force: true });
+    } catch {}
+    mcpConfigDir = null;
+  };
 
   pushActivity({
     id: 'start-0',
@@ -994,6 +1110,7 @@ async function executeSubagent(args, routing, preserveFullEffort) {
     });
 
     child.on('error', (err) => {
+      cleanupMcpConfig();
       state.status = 'failed';
       state.summary = err.message;
       state.completedAt = Date.now();
@@ -1010,6 +1127,7 @@ async function executeSubagent(args, routing, preserveFullEffort) {
     });
 
     child.on('close', (code, signal) => {
+      cleanupMcpConfig();
       const alreadyCancelled = state.cancelled || isCancelledOnDisk();
       const killedBySignal = signal === 'SIGTERM' || signal === 'SIGKILL' || alreadyCancelled;
       if (killedBySignal) {
@@ -1450,6 +1568,48 @@ export function mergeWithBuiltinSubagentsMcp(
       ELECTRON_RUN_AS_NODE: '1',
     },
     enabled: true,
+  };
+  return next;
+}
+
+/** Ebeveyn sohbetin Colab araç sunucusunun adı (masaüstü her sohbete ekler). */
+export const COLAB_MCP_SERVER_NAME = 'orkestra-colab';
+/** Alt ajan köprüsünün Colab sunucusu tanımını okuduğu ortam değişkeni. */
+export const SUBAGENTS_COLAB_MCP_ENV = 'ORKESTRA_SUBAGENTS_COLAB_MCP';
+
+type StdioAcpMcpServer = Extract<AcpMcpServer, { command: string }>;
+
+function isStdioAcpMcpServer(server: AcpMcpServer): server is StdioAcpMcpServer {
+  return 'command' in server && typeof server.command === 'string';
+}
+
+/**
+ * Sohbetin Colab araç sunucusunu alt ajan köprüsüne tanıtır: köprü Colab açıkken başlattığı
+ * Claude ve Codex alt ajanlarına aynı sunucuyu bağlar; böylece alt ajanların ağır komutları da
+ * bu makinede değil Colab'da çalışır. Sunuculardan biri yoksa liste aynen döner.
+ */
+export function shareColabServerWithSubagents(servers: readonly AcpMcpServer[]): AcpMcpServer[] {
+  const colab = servers.find(
+    (server): server is StdioAcpMcpServer =>
+      server.name === COLAB_MCP_SERVER_NAME && isStdioAcpMcpServer(server)
+  );
+  const index = servers.findIndex(
+    (server) => server.name === BUILTIN_SUBAGENTS_MCP_NAME && isStdioAcpMcpServer(server)
+  );
+  if (!colab || index === -1) return [...servers];
+  const subagents = servers[index] as StdioAcpMcpServer;
+  const payload = JSON.stringify({
+    command: colab.command,
+    args: colab.args,
+    env: Object.fromEntries(colab.env.map((entry) => [entry.name, entry.value])),
+  });
+  const next = [...servers];
+  next[index] = {
+    ...subagents,
+    env: [
+      ...subagents.env.filter((entry) => entry.name !== SUBAGENTS_COLAB_MCP_ENV),
+      { name: SUBAGENTS_COLAB_MCP_ENV, value: payload },
+    ],
   };
   return next;
 }

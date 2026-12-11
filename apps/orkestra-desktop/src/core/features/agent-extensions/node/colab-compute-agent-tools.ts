@@ -9,10 +9,13 @@
  */
 
 import { randomBytes } from 'node:crypto';
+import { sshConnectionIdOf } from '@orkestra/core/primitives/host/api';
 import {
   COLAB_MAIN_MEDIA_ROLE_MESSAGE,
+  downloadColabPathToHost,
   downloadFromColab,
   ensureColabQwenReady,
+  ensureColabToolboxForWorkspace,
   execOnColab,
   getColabJobStatus,
   getColabQwenStatus,
@@ -34,11 +37,13 @@ import {
   stopColabJob,
   stopColabQwenRuntime,
   updateColabComputeConfig,
+  uploadHostPathToColab,
   uploadToColab,
   type ColabComputeConfig,
   type ColabGpuTier,
   type ColabQwenStatus,
   type ColabQwenVariant,
+  type ColabRemoteProjectHost,
 } from '@orkestra/plugins/agents';
 import {
   getMediaStudioStatus,
@@ -48,6 +53,7 @@ import {
   type MediaStudioPresetId,
 } from '@orkestra/plugins/media-studio';
 import type { Logger } from '@orkestra/shared/logger';
+import type { SshClientProxy } from '@core/primitives/ssh/api/node/ssh-client-proxy';
 import type {
   AgentToolCallResult,
   AgentToolsMcpServer,
@@ -56,6 +62,7 @@ import type {
 } from '@core/services/agent-tools/api/agent-tools';
 import { AGENT_TOOLS_BRIDGE_ENV } from '@core/services/agent-tools/node/agent-tools-bridge';
 import type { AgentToolsBridgeHost } from '@core/services/agent-tools/node/agent-tools-host';
+import { createSshColabProjectHost } from './colab-remote-host';
 
 export const COLAB_MCP_SERVER_NAME = 'orkestra-colab';
 export const COLAB_TOOLS_SERVER_ID = 'colab-compute';
@@ -104,6 +111,10 @@ const COLAB_COMPUTE_INSTRUCTIONS = [
   '- COLAB-FIRST RULE: whenever a Colab VM is active (`activeSession: true`, `running` or `compute_only`), this machine (Mac or Huawei) must not do the work. Run EVERY shell command on Colab — tests, type checks, linters, formatters, builds, package installs, scripts, dev servers, benchmarks, codebase searches, media/ML jobs — via `colab_project_run` (syncs your project folder first) or `colab_exec` / `colab_job_start` for non-project work.',
   '- Locally only: editing/reading files with your normal file tools, tiny git status/diff/log/commit, and steps that physically need this machine (macOS code signing/packaging, opening apps, USB/phone/device access, keychain/secrets). Never run a command locally just because it is small.',
   '- `colab_project_run` uploads only changed files and never sends git-ignored folders (node_modules, build output); install dependencies on Colab inside the project copy (they persist until the VM stops). Bring outputs back with its `download` option or `colab_download`.',
+  "- The same works when the project lives on another machine connected over SSH (e.g. Huawei): pass that machine's absolute paths to `colab_project_run` (`local_dir`), `colab_upload` and `colab_download`; Sovra streams the files between that machine and Colab.",
+  '- Colab machines get a toolbox installed automatically on first start: Node 24 + pnpm, ripgrep, fd, jq, ffmpeg, melt (MLT), sox, git-lfs, faster-whisper (CUDA), auto-editor and yt-dlp.',
+  '- Media and video work runs on Colab too, even when a skill says "local": ffmpeg/melt renders, auto-editor cuts, transcription (faster-whisper on CUDA instead of mlx-whisper), Blender/Python scripts. Upload inputs, run there, download the results.',
+  '- Sub-agents you start (run_subagent, `codex exec`, `claude -p`, built-in Agent/Task tools) must follow the same rule: tell them in their prompt that Colab is active and that heavy commands go through these tools or are left to you.',
   '- If a Colab tool fails, retry once; if it still fails, tell the user before running anything locally.',
   '- Use `colab_status` for VM phase, GPU/VRAM telemetry, credit balance, active jobs and idle countdowns; `colab_job_status` / `colab_job_stop` for background jobs.',
   '- Use `colab_ai_control(action="stop")` to pause the Qwen 4 AI model (`llama-server`) independently and free GPU VRAM without shutting down the VM; resume with `action="start"` or switch editions with `action="switch"`.',
@@ -316,13 +327,14 @@ const BASE_COLAB_COMPUTE_TOOLS = [
   {
     name: 'colab_upload',
     description:
-      'Upload a local file or directory from the host machine to the active Google Colab VM.',
+      'Upload a file or directory to the active Google Colab VM from the machine this conversation works on (this Mac, or the SSH machine such as Huawei when the project lives there).',
     inputSchema: {
       type: 'object',
       properties: {
         local_path: {
           type: 'string',
-          description: 'Absolute path to the local file or directory to upload.',
+          description:
+            'Absolute path of the file or directory to upload, on the machine this conversation works on.',
         },
         remote_path: {
           type: 'string',
@@ -341,7 +353,7 @@ const BASE_COLAB_COMPUTE_TOOLS = [
   {
     name: 'colab_download',
     description:
-      'Download a file or directory from the active Google Colab VM back to the host machine.',
+      'Download a file or directory from the active Google Colab VM back to the machine this conversation works on (this Mac, or the SSH machine such as Huawei).',
     inputSchema: {
       type: 'object',
       properties: {
@@ -351,7 +363,7 @@ const BASE_COLAB_COMPUTE_TOOLS = [
         },
         local_path: {
           type: 'string',
-          description: 'Destination path on the host machine.',
+          description: 'Absolute destination path on the machine this conversation works on.',
         },
         timeout_seconds: {
           type: 'number',
@@ -645,6 +657,22 @@ export type ColabComputeActions = {
     timeoutSec?: number;
     session?: string;
   }) => Promise<unknown>;
+  /** Uzak (SSH) makinedeki yolu Colab'a yükler. */
+  uploadHostPathToColab: (opts: {
+    host: ColabRemoteProjectHost;
+    localPath: string;
+    remotePath?: string;
+    session?: string;
+  }) => Promise<unknown>;
+  /** Colab'daki yolu uzak (SSH) makineye indirir. */
+  downloadColabPathToHost: (opts: {
+    host: ColabRemoteProjectHost;
+    remotePath: string;
+    localPath: string;
+    session?: string;
+  }) => Promise<unknown>;
+  /** Komuttan önce Colab araç kutusunun kurulu olmasını sağlar (ilk açılışta bekler). */
+  ensureColabToolboxForWorkspace: (session?: string) => Promise<boolean>;
   getMediaStudioStatus: (opts?: { workspace?: string; refresh?: boolean }) => Promise<unknown>;
   startMediaStudioGeneration: (request: MediaStudioGenerateRequest) => Promise<unknown>;
 };
@@ -674,6 +702,9 @@ const DEFAULT_COLAB_ACTIONS: ColabComputeActions = {
   stopColabJob,
   uploadToColab,
   downloadFromColab,
+  uploadHostPathToColab,
+  downloadColabPathToHost,
+  ensureColabToolboxForWorkspace,
   getMediaStudioStatus,
   startMediaStudioGeneration,
 };
@@ -684,6 +715,11 @@ export type ColabComputeAgentToolsDeps = {
   actions?: Partial<ColabComputeActions>;
   /** Aracı çağıran sohbetin sağlayıcısı (ör. 'qwen-colab'); bilinmiyorsa null. */
   resolveConversationProvider?: (conversationId: string) => Promise<string | null>;
+  /**
+   * SSH ile bağlı makinelerin (ör. Huawei) bağlantısı. Verilirse o makinelerde çalışan
+   * sohbetlerin proje klasörleri ve dosyaları Mac üzerinden Colab'a aktarılır.
+   */
+  getSshProxy?: (connectionId: string) => SshClientProxy | undefined;
 };
 
 /** Colab'daki yapay zekâ modelinde (llama-server) çalışan sağlayıcı. */
@@ -704,6 +740,10 @@ export class ColabComputeAgentTools implements ConversationMcpServerProvider {
   private readonly convByToken = new Map<string, string>();
   private readonly actions: ColabComputeActions;
   private readonly unregister: () => void;
+  /** Sohbet kimliği -> SSH bağlantısı (yalnızca uzak makinede çalışan sohbetler). */
+  private readonly remoteConnections = new Map<string, string>();
+  /** SSH bağlantısı -> makine adı (ör. "huawei"). */
+  private readonly hostLabels = new Map<string, string>();
 
   constructor(private readonly deps: ColabComputeAgentToolsDeps) {
     this.actions = { ...DEFAULT_COLAB_ACTIONS, ...deps.actions };
@@ -715,6 +755,10 @@ export class ColabComputeAgentTools implements ConversationMcpServerProvider {
   }
 
   async conversationMcpServers(context: ConversationToolContext): Promise<AgentToolsMcpServer[]> {
+    // Sohbet SSH ile bağlı bir makinede (ör. Huawei) çalışıyorsa yolları o makineye göre çözülür.
+    const connectionId = sshConnectionIdOf(context.host);
+    if (connectionId) this.remoteConnections.set(context.conversationId, connectionId);
+    else this.remoteConnections.delete(context.conversationId);
     const server = await this.deps.tools.bridgeServer({
       name: COLAB_MCP_SERVER_NAME,
       host: context.host,
@@ -729,6 +773,38 @@ export class ColabComputeAgentTools implements ConversationMcpServerProvider {
     this.unregister();
     this.tokens.clear();
     this.convByToken.clear();
+    this.remoteConnections.clear();
+    this.hostLabels.clear();
+  }
+
+  /**
+   * Sohbetin proje makinesi: Mac'teki sohbetler için null; SSH makinesindekiler için o makinenin
+   * arayüzü. Bağlantı yoksa açıklayıcı hata fırlatır.
+   */
+  private async remoteHostFor(conversationId: string): Promise<ColabRemoteProjectHost | null> {
+    const connectionId = this.remoteConnections.get(conversationId);
+    if (!connectionId) return null;
+    const proxy = this.deps.getSshProxy?.(connectionId);
+    if (!proxy?.isConnected) {
+      throw new Error(
+        'This conversation runs on a remote SSH machine, but that machine is not connected right now. Reconnect it in Sovra and try again.'
+      );
+    }
+    let label = this.hostLabels.get(connectionId);
+    if (!label) {
+      const res = await proxy
+        .execScript('hostname -s 2>/dev/null || hostname', { timeoutMs: 10_000 })
+        .catch(() => null);
+      label = res?.exitCode === 0 && res.stdout.trim() ? res.stdout.trim() : 'uzak makine';
+      this.hostLabels.set(connectionId, label);
+    }
+    return createSshColabProjectHost(proxy, label);
+  }
+
+  /** Komuttan önce araç kutusunu hazırlar; başarısız olsa da komut çalıştırılır. */
+  private async prepareToolbox(session?: string): Promise<void> {
+    const ok = await this.actions.ensureColabToolboxForWorkspace(session).catch(() => false);
+    if (!ok) this.deps.logger.debug('Colab araç kutusu hazırlanamadı; komut yine de çalışıyor');
   }
 
   private tokenFor(conversationId: string): string {
@@ -776,7 +852,7 @@ export class ColabComputeAgentTools implements ConversationMcpServerProvider {
         case 'colab_status':
           return await this.runStatus(args);
         case 'colab_project_run':
-          return await this.runProject(args);
+          return await this.runProject(conversationId, args);
         case 'colab_exec':
           return await this.runExec(args);
         case 'colab_job_start':
@@ -786,9 +862,9 @@ export class ColabComputeAgentTools implements ConversationMcpServerProvider {
         case 'colab_job_stop':
           return await this.runJobStop(args);
         case 'colab_upload':
-          return await this.runUpload(args);
+          return await this.runUpload(conversationId, args);
         case 'colab_download':
-          return await this.runDownload(args);
+          return await this.runDownload(conversationId, args);
         case 'colab_ai_control':
           return await this.runAiControl(args);
         case 'colab_machine_control':
@@ -834,7 +910,10 @@ export class ColabComputeAgentTools implements ConversationMcpServerProvider {
     };
   }
 
-  private async runProject(args: Record<string, unknown>): Promise<AgentToolCallResult> {
+  private async runProject(
+    conversationId: string,
+    args: Record<string, unknown>
+  ): Promise<AgentToolCallResult> {
     const localDir = readOptionalNonEmptyString(args.local_dir);
     if (!localDir) return failure('Parameter "local_dir" must be the absolute project path.');
     const command = readOptionalNonEmptyString(args.command);
@@ -854,9 +933,12 @@ export class ColabComputeAgentTools implements ConversationMcpServerProvider {
     const label = readOptionalNonEmptyString(args.label);
     const workspace = this.readWorkspace(args);
     if (workspace.error) return failure(workspace.error);
+    const host = await this.remoteHostFor(conversationId);
+    await this.prepareToolbox(workspace.session);
     const result = await this.actions.runProjectOnColab({
       localDir,
       command,
+      ...(host ? { host } : {}),
       ...(workspace.session ? { session: workspace.session } : {}),
       ...(args.background === true ? { background: true } : {}),
       ...(label !== undefined ? { label } : {}),
@@ -883,6 +965,7 @@ export class ColabComputeAgentTools implements ConversationMcpServerProvider {
     const cwd = readOptionalNonEmptyString(args.cwd);
     const workspace = this.readWorkspace(args);
     if (workspace.error) return failure(workspace.error);
+    await this.prepareToolbox(workspace.session);
     const result = await this.actions.execOnColab({
       ...(workspace.session ? { session: workspace.session } : {}),
       ...(command !== undefined ? { command } : {}),
@@ -910,6 +993,7 @@ export class ColabComputeAgentTools implements ConversationMcpServerProvider {
     const label = readOptionalNonEmptyString(args.label);
     const workspace = this.readWorkspace(args);
     if (workspace.error) return failure(workspace.error);
+    await this.prepareToolbox(workspace.session);
     const result = await this.actions.startColabJob({
       ...(workspace.session ? { session: workspace.session } : {}),
       ...(command !== undefined ? { command } : {}),
@@ -952,7 +1036,10 @@ export class ColabComputeAgentTools implements ConversationMcpServerProvider {
     return jsonText(result);
   }
 
-  private async runUpload(args: Record<string, unknown>): Promise<AgentToolCallResult> {
+  private async runUpload(
+    conversationId: string,
+    args: Record<string, unknown>
+  ): Promise<AgentToolCallResult> {
     const localPath = readOptionalNonEmptyString(args.local_path);
     if (!localPath) {
       return failure('Parameter "local_path" must be a non-empty path.');
@@ -963,6 +1050,17 @@ export class ColabComputeAgentTools implements ConversationMcpServerProvider {
 
     const workspace = this.readWorkspace(args);
     if (workspace.error) return failure(workspace.error);
+    const host = await this.remoteHostFor(conversationId);
+    if (host) {
+      return jsonText(
+        await this.actions.uploadHostPathToColab({
+          host,
+          localPath,
+          ...(workspace.session ? { session: workspace.session } : {}),
+          ...(remotePath !== undefined ? { remotePath } : {}),
+        })
+      );
+    }
     const result = await this.actions.uploadToColab({
       localPath,
       ...(workspace.session ? { session: workspace.session } : {}),
@@ -972,7 +1070,10 @@ export class ColabComputeAgentTools implements ConversationMcpServerProvider {
     return jsonText(result);
   }
 
-  private async runDownload(args: Record<string, unknown>): Promise<AgentToolCallResult> {
+  private async runDownload(
+    conversationId: string,
+    args: Record<string, unknown>
+  ): Promise<AgentToolCallResult> {
     const remotePath = readOptionalNonEmptyString(args.remote_path);
     if (!remotePath) {
       return failure('Parameter "remote_path" must be a non-empty path.');
@@ -986,6 +1087,17 @@ export class ColabComputeAgentTools implements ConversationMcpServerProvider {
 
     const workspace = this.readWorkspace(args);
     if (workspace.error) return failure(workspace.error);
+    const host = await this.remoteHostFor(conversationId);
+    if (host) {
+      return jsonText(
+        await this.actions.downloadColabPathToHost({
+          host,
+          remotePath,
+          localPath,
+          ...(workspace.session ? { session: workspace.session } : {}),
+        })
+      );
+    }
     const result = await this.actions.downloadFromColab({
       remotePath,
       localPath,

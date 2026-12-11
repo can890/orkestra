@@ -150,6 +150,24 @@ describe('colabComputePolicy', () => {
     expect(colabComputeInstructions('', 'Run whisper', env)).toBeUndefined();
   });
 
+  it('adds the toolbox, media and sub-agent rules, plus the remote-machine line only for SSH conversations', () => {
+    const dir = createTempDir();
+    const stateFile = join(dir, 'runtime-state.json');
+    const env: NodeJS.ProcessEnv = { VITEST: 'true', SOVRA_COLAB_STATE_FILE: stateFile };
+    writeStateFile(stateFile, makeActiveState({ activeSession: true, phase: 'compute_only' }));
+
+    const local = colabComputeInstructions('claude', 'Render the video', env)!;
+    expect(local).toContain('faster-whisper');
+    expect(local).toContain('Sub-agents you start');
+    expect(local).not.toContain('REMOTE MACHINE');
+    expect(local).not.toContain('null');
+
+    const remote = colabComputeInstructions('codex', 'Run the tests', env, { remote: true })!;
+    expect(remote).toContain('REMOTE MACHINE');
+    expect(remote).toContain("this machine's absolute paths");
+    expect(colabComputeInstructions('codex', '/compact', env, { remote: true })).toBeUndefined();
+  });
+
   it('returns mandatory offload instructions for every provider in both running and compute_only phases', () => {
     const dir = createTempDir();
     const stateFile = join(dir, 'runtime-state.json');

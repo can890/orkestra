@@ -17,6 +17,7 @@ import {
   isLocalHostRef,
   LOCAL_HOST_REF,
   parseHostRef,
+  sshConnectionIdOf,
   type HostRef,
   type SerializedHostRef,
 } from '@orkestra/core/primitives/host/api';
@@ -225,6 +226,11 @@ export type CreateConversationsWireControllerOptions = Readonly<{
     providerId: string;
     model?: string;
   }) => void;
+  /**
+   * Huawei gibi SSH makinelerinde çalışan sohbetlerin prompt'una eklenecek Colab kuralı. Colab
+   * durumu bu Mac'te tutulduğundan uzak oturum onu kendisi göremez; Colab kapalıysa undefined.
+   */
+  remoteColabPolicy?: (providerId: string, promptText: string) => string | undefined;
 }>;
 
 export function createConversationsWireController(
@@ -330,11 +336,14 @@ export function createConversationsWireController(
   const remoteMediaCache = new RemoteMediaResolveCache();
   // MCP servers are fixed when the session materializes, so they only matter at attach.
   const attachTarget = async (conversationId: string) =>
-    withProjectMemoryContext(
+    withRemoteColabInitialPrompt(
       options,
-      await withConversationMcpServers(
+      await withProjectMemoryContext(
         options,
-        applyManagedPolicyToAttachTarget(await target(conversationId))
+        await withConversationMcpServers(
+          options,
+          applyManagedPolicyToAttachTarget(await target(conversationId))
+        )
       )
     );
   const run = <T, E>(
@@ -428,7 +437,11 @@ export function createConversationsWireController(
         conversationOperations.deleteConversation(projectId, taskId, conversationId),
       attach: attachAcp,
       sendPrompt: (input) =>
-        run(input.conversationId, (client) => client.acp.sendPrompt(input, { timeoutMs: 0 })),
+        run(input.conversationId, (client, runtimeTarget) =>
+          client.acp.sendPrompt(withRemoteColabPolicy(options, input, runtimeTarget), {
+            timeoutMs: 0,
+          })
+        ),
       cancelTurn: (conversationId) =>
         run(conversationId, (client) => client.acp.cancelTurn({ conversationId })),
       deleteQueuedPrompt: (input) =>
@@ -624,13 +637,17 @@ export function createConversationsWireController(
       if (!attached.success) {
         return { ok: false, error: 'Sohbet oturumuna bağlanılamadı.' };
       }
-      const sent = await run(conversationId, (client) =>
+      const sent = await run(conversationId, (client, runtimeTarget) =>
         client.acp.sendPrompt(
-          {
-            conversationId,
-            promptId: randomUUID(),
-            prompt: { text: promptText },
-          },
+          withRemoteColabPolicy(
+            options,
+            {
+              conversationId,
+              promptId: randomUUID(),
+              prompt: { text: promptText },
+            },
+            runtimeTarget
+          ),
           { timeoutMs: 0 }
         )
       );
@@ -1075,7 +1092,10 @@ export function createConversationsWireController(
           );
           // İstemci (ör. mobil) prompt iletilirken bağlantıyı kesse bile başlatılan ajan görevi
           // sunucuda kesintisiz yürütülmeye devam etmelidir; bu yüzden meta.signal geçilmez.
-          const result = await client.acp.sendPrompt(input, { timeoutMs: 0 });
+          const result = await client.acp.sendPrompt(
+            withRemoteColabPolicy(options, input, runtimeTarget),
+            { timeoutMs: 0 }
+          );
           if (result.success) {
             if (options.onAppendConversationMessage && input.prompt.text.trim()) {
               options.onAppendConversationMessage({
@@ -1310,6 +1330,55 @@ async function withConversationMcpServers(
   });
   if (added.length === 0) return target;
   return { ...target, acpInput: { ...input, mcpServers: [...current, ...added] } };
+}
+
+/**
+ * Huawei gibi SSH makinelerinde çalışan sohbetin oturumu Colab'ın açık olduğunu göremez (Colab
+ * durumu bu Mac'te tutulur). Colab açıkken kural burada hazırlanır ve prompt'un gizli bağlamına
+ * eklenir; yerel sohbetlerde kuralı oturum kendisi ekler.
+ */
+export function remoteColabPolicyFor(
+  options: Pick<CreateConversationsWireControllerOptions, 'remoteColabPolicy'>,
+  target: Pick<ConversationRuntimeTarget, 'host' | 'providerId'>,
+  promptText: string
+): string | undefined {
+  if (!options.remoteColabPolicy || !sshConnectionIdOf(target.host) || !target.providerId) {
+    return undefined;
+  }
+  return options.remoteColabPolicy(target.providerId, promptText);
+}
+
+function withRemoteColabPolicy<T extends { prompt: { text: string; hiddenContext?: string } }>(
+  options: Pick<CreateConversationsWireControllerOptions, 'remoteColabPolicy'>,
+  input: T,
+  target: Pick<ConversationRuntimeTarget, 'host' | 'providerId'>
+): T {
+  const policy = remoteColabPolicyFor(options, target, input.prompt.text);
+  if (!policy) return input;
+  return {
+    ...input,
+    prompt: {
+      ...input.prompt,
+      hiddenContext: [input.prompt.hiddenContext, policy].filter(Boolean).join('\n\n'),
+    },
+  };
+}
+
+/** Uzak makinedeki yeni sohbetin ilk prompt'una Colab kuralını ekler (bkz. withRemoteColabPolicy). */
+function withRemoteColabInitialPrompt(
+  options: Pick<CreateConversationsWireControllerOptions, 'remoteColabPolicy'>,
+  target: ConversationRuntimeTarget
+): ConversationRuntimeTarget {
+  const input = target.acpInput;
+  const first = input?.initialQueue?.[0];
+  if (!input || !first) return target;
+  const policy = remoteColabPolicyFor(options, target, first.text);
+  if (!policy) return target;
+  const initialQueue = [
+    { ...first, hiddenContext: [first.hiddenContext, policy].filter(Boolean).join('\n\n') },
+    ...(input.initialQueue ?? []).slice(1),
+  ];
+  return { ...target, acpInput: { ...input, initialQueue } };
 }
 
 /**

@@ -53,6 +53,7 @@ import {
   type ColabHardwareInfo,
   type RemoteComputeActivity,
 } from './ssh';
+import { startColabToolbox } from './toolbox';
 import { readColabWorkSlots } from './work-slot-state';
 
 export { COLAB_MACHINE_IDS, colabMachineDisplayName, isAiCapableColabMachine } from './machines';
@@ -2423,6 +2424,8 @@ async function runProvisionSequence(
       return { hardware: hw, guardOk: ok };
     })(),
   ]);
+  // Ajanların işleri için gereken araçlar ilk açılışta arka planda kurulur.
+  startColabToolbox(colabBin, mainSession());
   const parsed = usageRes.code === 0 ? parseColabUsage(usageRes.stdout) : null;
   const now = Date.now();
   const effectiveGpuShort = hardware?.gpuShort ?? gpuShort;
@@ -2947,6 +2950,8 @@ export function startColabComputeVm(options?: {
       })),
       checkLocalQwenServerHealth(1500),
     ]);
+    // Ajanların işleri için gereken araçlar ilk açılışta arka planda kurulur.
+    startColabToolbox(colabBin, mainSession());
 
     const parsed = usageRes.code === 0 ? parseColabUsage(usageRes.stdout) : null;
     const machineLabel = openedMachine ? colabMachineDisplayName(openedMachine) : null;

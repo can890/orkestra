@@ -328,6 +328,23 @@ export function readColabComputeSnapshot(
   }
 }
 
+export type ColabComputeInstructionOptions = {
+  /**
+   * Sohbet SSH ile bağlı başka bir makinede (ör. Huawei) çalışıyor. Colab durumu o makinede
+   * bulunmadığından kural Mac'te hazırlanıp prompt'a eklenir; ajana yolların o makineye ait
+   * olduğu söylenir.
+   */
+  remote?: boolean;
+};
+
+/** Colab açıkken her sohbete eklenen, ortam ayrıntısı içermeyen ek kurallar. */
+export const COLAB_TOOLBOX_AND_DELEGATION_RULES =
+  'Colab machines get a toolbox installed automatically on first start (Node 24 + pnpm, ripgrep, fd, jq, ffmpeg, melt, sox, git-lfs, faster-whisper with CUDA, auto-editor, yt-dlp). Media and video work goes to Colab too, even when a skill or script says "local": ffmpeg/melt renders, auto-editor cuts, transcription (faster-whisper instead of mlx-whisper), Blender/Python scripts — upload the inputs, run there, download the results. Sub-agents you start (run_subagent, codex exec, claude -p, Agent/Task tools) do not see this rule on their own: say in their prompt that Colab is active and that heavy commands must go through the Colab tools or be left to you.';
+
+/** Uzak (SSH) makinede çalışan sohbete eklenen satır. */
+export const COLAB_REMOTE_MACHINE_RULE =
+  "REMOTE MACHINE: this conversation runs on a remote SSH machine (e.g. Huawei) and the orkestra-colab tools run through the Mac Sovra app. Pass this machine's absolute paths to colab_project_run (local_dir), colab_upload and colab_download; Sovra streams the files between this machine and Colab.";
+
 /**
  * Produces the global Google Colab compute offload instruction block for all ACP providers
  * whenever Colab is active and auto-offload is enabled. Returns `undefined` when Colab is
@@ -336,7 +353,8 @@ export function readColabComputeSnapshot(
 export function colabComputeInstructions(
   providerId: string,
   prompt?: string,
-  env: NodeJS.ProcessEnv = process.env
+  env: NodeJS.ProcessEnv = process.env,
+  options: ColabComputeInstructionOptions = {}
 ): string | undefined {
   if (!providerId?.trim()) return undefined;
   if (prompt && SLASH_COMMAND_RE.test(prompt)) return undefined;
@@ -366,9 +384,13 @@ export function colabComputeInstructions(
   return [
     `Google Colab compute server is ACTIVE (${statusDetails}).`,
     'MANDATORY OFFLOAD RULE (COLAB-FIRST): Because Google Colab is currently active, this machine (Mac or Huawei) must not do the work. Run EVERY shell command on Colab — tests, type checks, linters, formatters, builds, package installs, scripts, dev servers, benchmarks, codebase searches (grep/rg/find), media and ML jobs — using the orkestra-colab MCP tools: colab_project_run (syncs your current project folder to Colab, pass your working directory as local_dir, then runs the command there), colab_exec / colab_job_start / colab_job_status for non-project work, colab_upload / colab_download for files. Locally you may only edit and read files with your normal file tools, run tiny git status/diff/log/commit commands, and do steps that physically require this machine (macOS code signing/packaging, opening apps, USB/phone/device access, keychain/secrets). Never run a command locally just because it is small. If a Colab tool fails twice, tell the user before running anything locally.',
+    options.remote ? COLAB_REMOTE_MACHINE_RULE : null,
+    COLAB_TOOLBOX_AND_DELEGATION_RULES,
     providerId.trim() === COLAB_AI_PROVIDER_ID
       ? 'SELF-PRESERVATION: you yourself are running on the Colab AI model (llama-server) of this very VM. NEVER call colab_ai_control (stop/switch) or colab_machine_control (stop/start/switch); doing so shuts down your own model mid-task and the conversation dies with an API error. Do not stop the AI to free GPU VRAM; run compute jobs alongside it.'
       : 'Independent AI control: the Colab AI model (llama-server) is managed independently via colab_ai_control (stop/start/switch) — if heavy GPU VRAM is needed or the user asks to pause the uncensored/Qwen AI without shutting down the machine, use colab_ai_control(action="stop") instead of shutting down the VM.',
     `Idle auto-shutdown discipline: Colab auto-shuts down after ${computeIdle} min of compute inactivity (or ${aiIdle} min max when AI is running); never spawn unnecessary background loops that prevent idle shutdown.`,
-  ].join(' ');
+  ]
+    .filter(Boolean)
+    .join(' ');
 }

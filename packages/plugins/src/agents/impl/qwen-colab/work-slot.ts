@@ -32,6 +32,7 @@ import {
   pushColabVmGuardianConfigViaSsh,
   type ColabGpuTier,
 } from './ssh';
+import { startColabToolbox } from './toolbox';
 import {
   COLAB_WORK_SESSION,
   MAX_COLAB_WORK_SLOTS,
@@ -341,6 +342,8 @@ export function startColabWorkSlot(options: StartColabWorkSlotOptions): Promise<
         }).catch(() => false),
         execFileAsync(bin, ['usage'], { timeoutMs: 15_000 }).catch(() => null),
       ]);
+      // Ajanların işleri için gereken araçlar ilk açılışta arka planda kurulur.
+      startColabToolbox(bin, session);
       const balance = usage && usage.code === 0 ? parseColabUsage(usage.stdout).balanceUnits : null;
       return writeColabWorkSlotStatus(
         {
