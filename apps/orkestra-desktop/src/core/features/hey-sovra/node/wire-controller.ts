@@ -26,6 +26,13 @@ export function createHeySovraWireController(service: HeySovraService): Controll
     resolveAgentPermission: (input) => service.resolveAgentPermission(input),
     captureScreenContext: () => service.captureScreenContext(),
     readClipboardContext: () => service.readClipboardContext(),
+    vacuumGetConfig: (input) => service.vacuumGetConfig(input),
+    vacuumStartQrPairing: () => service.vacuumStartQrPairing(),
+    vacuumPollQrPairing: (input) => service.vacuumPollQrPairing(input),
+    vacuumSelectDevice: (input) => service.vacuumSelectDevice(input),
+    vacuumSaveManualConfig: (input) => service.vacuumSaveManualConfig(input),
+    vacuumClearConfig: () => service.vacuumClearConfig(),
+    vacuumAction: (input) => service.vacuumAction(input),
     events: service.eventHost,
   });
 }

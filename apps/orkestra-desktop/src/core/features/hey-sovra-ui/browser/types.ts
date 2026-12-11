@@ -139,6 +139,71 @@ export type HeySovraContextCaptureOutput = {
   error?: string;
 };
 
+export type HeySovraVacuumLanCandidate = {
+  ip: string;
+  did: string;
+  hostname?: string;
+  mac?: string;
+};
+
+export type HeySovraVacuumConfigSummary = {
+  configured: boolean;
+  name?: string;
+  model?: string;
+  did?: string;
+  localIp?: string;
+  mac?: string;
+  hostname?: string;
+  protocol?: 'miot' | 'miio-legacy';
+  tokenPreview?: string;
+  supportsMop?: boolean;
+  supportsFan?: boolean;
+  lanCandidate?: HeySovraVacuumLanCandidate | null;
+};
+
+export type HeySovraVacuumDeviceSummary = {
+  did: string;
+  name: string;
+  model: string;
+  localIp: string;
+  mac?: string;
+  server?: string;
+  isVacuum: boolean;
+};
+
+export type HeySovraVacuumQrStartOutput =
+  | {
+      ok: true;
+      sessionId: string;
+      qrDataUrl: string;
+      loginUrl: string;
+      expiresAt: number;
+    }
+  | {
+      ok: false;
+      error: string;
+    };
+
+export type HeySovraVacuumQrPollOutput = {
+  status: 'waiting' | 'fetching_devices' | 'completed' | 'expired' | 'error';
+  error?: string;
+  devices?: HeySovraVacuumDeviceSummary[];
+  selected?: HeySovraVacuumConfigSummary;
+};
+
+export type HeySovraVacuumActionInput = {
+  action: 'start' | 'pause' | 'stop' | 'dock' | 'status' | 'battery' | 'set_fan' | 'set_mop' | 'locate';
+  fanLevel?: 'quiet' | 'standard' | 'strong' | 'turbo';
+  mopMode?: 'sweep' | 'mop' | 'sweep_and_mop';
+  waterLevel?: 'low' | 'medium' | 'high';
+};
+
+export type HeySovraVacuumActionOutput = {
+  ok: boolean;
+  summary: string;
+  data?: Record<string, unknown>;
+};
+
 export type HeySovraState = {
   channel?: HeySovraChannel;
   activeConversationId?: string;

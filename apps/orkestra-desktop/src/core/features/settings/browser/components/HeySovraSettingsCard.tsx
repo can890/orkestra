@@ -10,6 +10,9 @@ import {
   type HeySovraState,
   type HeySovraTaskAnnouncementMode,
   type HeySovraTaskAnnouncementScope,
+  type HeySovraVacuumActionInput,
+  type HeySovraVacuumConfigSummary,
+  type HeySovraVacuumDeviceSummary,
 } from '@core/features/hey-sovra-ui/api/browser/hey-sovra-client';
 import { cn } from '@core/primitives/styling/browser/cn';
 import { SettingRow } from './SettingRow';
@@ -315,6 +318,364 @@ function SpeakerLockSection({
   );
 }
 
+function SmartVacuumSection({ disabled }: { disabled: boolean }) {
+  const [config, setConfig] = useState<HeySovraVacuumConfigSummary | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [qrState, setQrState] = useState<{
+    sessionId: string;
+    qrDataUrl: string;
+    loginUrl: string;
+    status: 'waiting' | 'fetching_devices';
+  } | null>(null);
+  const [discoveredDevices, setDiscoveredDevices] = useState<HeySovraVacuumDeviceSummary[]>([]);
+  const [showManual, setShowManual] = useState(false);
+  const [manualIp, setManualIp] = useState('');
+  const [manualToken, setManualToken] = useState('');
+  const [feedback, setFeedback] = useState<{ tone: 'ok' | 'error'; text: string } | null>(null);
+  const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
+
+  const stopPolling = useCallback(() => {
+    if (pollRef.current) {
+      clearInterval(pollRef.current);
+      pollRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    void getHeySovraClient()
+      .then((client) => client.vacuumGetConfig({ scanLan: true }))
+      .then((res) => {
+        if (!active || !res) return;
+        setConfig(res);
+        if (!res.configured && res.lanCandidate?.ip) {
+          setManualIp((prev) => prev || res.lanCandidate?.ip || '');
+        }
+      })
+      .catch(() => {
+        // Arka uç hazır değilse sessizce geç.
+      });
+    return () => {
+      active = false;
+      stopPolling();
+    };
+  }, [stopPolling]);
+
+  const startQr = useCallback(async () => {
+    stopPolling();
+    setFeedback(null);
+    setDiscoveredDevices([]);
+    setBusy(true);
+    try {
+      const client = await getHeySovraClient();
+      const started = await client.vacuumStartQrPairing(undefined);
+      if (!started.ok) {
+        setFeedback({ tone: 'error', text: started.error || 'QR kodu oluşturulamadı.' });
+        return;
+      }
+      setQrState({
+        sessionId: started.sessionId,
+        qrDataUrl: started.qrDataUrl,
+        loginUrl: started.loginUrl,
+        status: 'waiting',
+      });
+      pollRef.current = setInterval(() => {
+        void client
+          .vacuumPollQrPairing({ sessionId: started.sessionId })
+          .then((polled) => {
+            if (polled.status === 'waiting' || polled.status === 'fetching_devices') {
+              setQrState((prev) => (prev ? { ...prev, status: polled.status as 'waiting' | 'fetching_devices' } : null));
+              return;
+            }
+            stopPolling();
+            setQrState(null);
+            if (polled.status === 'completed' && polled.selected) {
+              setConfig(polled.selected);
+              if (polled.devices && polled.devices.length > 1) {
+                setDiscoveredDevices(polled.devices);
+              }
+              setFeedback({
+                tone: 'ok',
+                text: `${polled.selected.name ?? 'Akıllı süpürge'} bağlandı. Artık "Hey Sovra, evi süpür" diyebilirsin.`,
+              });
+            } else {
+              setFeedback({
+                tone: 'error',
+                text: polled.error || 'QR eşleştirme tamamlanamadı, tekrar dene.',
+              });
+            }
+          })
+          .catch(() => {
+            stopPolling();
+            setQrState(null);
+            setFeedback({ tone: 'error', text: 'Eşleştirme durumu okunamadı.' });
+          });
+      }, 2_000);
+    } catch (err) {
+      setFeedback({
+        tone: 'error',
+        text: err instanceof Error ? err.message : 'Xiaomi bağlantısı başlatılamadı.',
+      });
+    } finally {
+      setBusy(false);
+    }
+  }, [stopPolling]);
+
+  const cancelQr = useCallback(() => {
+    stopPolling();
+    setQrState(null);
+  }, [stopPolling]);
+
+  const selectDevice = useCallback(async (did: string) => {
+    setBusy(true);
+    setFeedback(null);
+    try {
+      const client = await getHeySovraClient();
+      const res = await client.vacuumSelectDevice({ did });
+      if (res.ok && res.config) {
+        setConfig(res.config);
+        setFeedback({ tone: 'ok', text: `${res.config.name ?? 'Süpürge'} seçildi.` });
+      } else {
+        setFeedback({ tone: 'error', text: res.error ?? 'Cihaz seçilemedi.' });
+      }
+    } catch {
+      setFeedback({ tone: 'error', text: 'Cihaz seçilemedi.' });
+    } finally {
+      setBusy(false);
+    }
+  }, []);
+
+  const saveManual = useCallback(async () => {
+    setBusy(true);
+    setFeedback(null);
+    try {
+      const client = await getHeySovraClient();
+      const res = await client.vacuumSaveManualConfig({
+        ip: manualIp.trim(),
+        token: manualToken.trim(),
+      });
+      if (res.ok && res.config) {
+        setConfig(res.config);
+        setShowManual(false);
+        setManualToken('');
+        setFeedback({ tone: 'ok', text: 'Süpürge bağlantısı kaydedildi.' });
+      } else {
+        setFeedback({ tone: 'error', text: res.error ?? 'Bağlantı kaydedilemedi.' });
+      }
+    } catch {
+      setFeedback({ tone: 'error', text: 'Bağlantı kaydedilemedi.' });
+    } finally {
+      setBusy(false);
+    }
+  }, [manualIp, manualToken]);
+
+  const disconnect = useCallback(async () => {
+    stopPolling();
+    setQrState(null);
+    setBusy(true);
+    setFeedback(null);
+    try {
+      const client = await getHeySovraClient();
+      const cleared = await client.vacuumClearConfig(undefined);
+      setConfig(cleared);
+      setDiscoveredDevices([]);
+      setFeedback({ tone: 'ok', text: 'Akıllı süpürge bağlantısı kaldırıldı.' });
+    } catch {
+      setFeedback({ tone: 'error', text: 'Bağlantı kaldırılamadı.' });
+    } finally {
+      setBusy(false);
+    }
+  }, [stopPolling]);
+
+  const runTestAction = useCallback(async (action: HeySovraVacuumActionInput['action']) => {
+    setBusy(true);
+    setFeedback(null);
+    try {
+      const client = await getHeySovraClient();
+      const res = await client.vacuumAction({ action });
+      setFeedback({ tone: res.ok ? 'ok' : 'error', text: res.summary });
+    } catch {
+      setFeedback({ tone: 'error', text: 'Süpürge komutu gönderilemedi.' });
+    } finally {
+      setBusy(false);
+    }
+  }, []);
+
+  const configured = config?.configured === true;
+  const description = configured
+    ? `${config?.name ?? 'Akıllı Süpürge'}${config?.localIp ? ` · ${config.localIp}` : ''} bağlı. "Hey Sovra, evi süpür / durdur / şarja dön / şarjı kaç / turbo moda al" diyebilirsin.`
+    : config?.lanCandidate
+      ? 'Ev ağında bir Xiaomi süpürge tespit edildi. Tek seferlik QR kodu okutarak Hey Sovra’ya bağlayabilirsin.'
+      : 'Xiaomi / Mi Home akıllı süpürgeni QR kodla bağla; ardından Mac, telefon ve saatten sesli yönet.';
+
+  return (
+    <>
+      <SettingRow
+        title="Akıllı süpürge (Xiaomi / Mi Home)"
+        description={description}
+        control={
+          <div className="flex shrink-0 flex-wrap items-center gap-2">
+            {configured ? (
+              <>
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  data-testid="hey-sovra-vacuum-status-btn"
+                  disabled={disabled || busy}
+                  onClick={() => void runTestAction('status')}
+                >
+                  Durum
+                </Button>
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  data-testid="hey-sovra-vacuum-start-btn"
+                  disabled={disabled || busy}
+                  onClick={() => void runTestAction('start')}
+                >
+                  Başlat
+                </Button>
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  data-testid="hey-sovra-vacuum-pause-btn"
+                  disabled={disabled || busy}
+                  onClick={() => void runTestAction('pause')}
+                >
+                  Duraklat
+                </Button>
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  data-testid="hey-sovra-vacuum-dock-btn"
+                  disabled={disabled || busy}
+                  onClick={() => void runTestAction('dock')}
+                >
+                  Şarja dön
+                </Button>
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  data-testid="hey-sovra-vacuum-clear-btn"
+                  disabled={disabled || busy}
+                  onClick={() => void disconnect()}
+                >
+                  Bağlantıyı kes
+                </Button>
+              </>
+            ) : (
+              <>
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  data-testid="hey-sovra-vacuum-manual-toggle"
+                  disabled={disabled || busy}
+                  onClick={() => setShowManual((prev) => !prev)}
+                >
+                  Manuel
+                </Button>
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  data-testid="hey-sovra-vacuum-qr-start"
+                  disabled={disabled || busy}
+                  onClick={() => (qrState ? cancelQr() : void startQr())}
+                >
+                  {qrState ? 'İptal' : 'QR ile bağla'}
+                </Button>
+              </>
+            )}
+          </div>
+        }
+      />
+
+      {qrState && (
+        <div
+          data-testid="hey-sovra-vacuum-qr-box"
+          className="flex flex-col items-start gap-3 rounded-md border border-border bg-muted/40 p-3 sm:flex-row sm:items-center"
+        >
+          <img
+            src={qrState.qrDataUrl}
+            alt="Xiaomi QR giriş kodu"
+            className="h-40 w-40 rounded-md bg-white p-2"
+          />
+          <div className="space-y-1.5 text-sm">
+            <p className="font-medium">
+              {qrState.status === 'fetching_devices'
+                ? 'Giriş onaylandı, süpürgen bulunuyor…'
+                : 'Telefonundan Xiaomi Home veya kamera ile bu QR kodu okut'}
+            </p>
+            <p className="text-xs text-muted-foreground">
+              Parolan saklanmaz; yalnızca ev ağı üzerinden süpürgeye komut göndermek için gereken cihaz anahtarı kaydedilir.
+            </p>
+          </div>
+        </div>
+      )}
+
+      {!configured && showManual && (
+        <div
+          data-testid="hey-sovra-vacuum-manual-form"
+          className="flex flex-col gap-2 rounded-md border border-border bg-muted/40 p-3 text-sm"
+        >
+          <div className="flex flex-col gap-2 sm:flex-row">
+            <input
+              type="text"
+              value={manualIp}
+              onChange={(e) => setManualIp(e.target.value)}
+              placeholder="Yerel IP (ör. 192.168.1.136)"
+              className="flex-1 rounded-md border border-border bg-background px-2.5 py-1.5 text-sm"
+            />
+            <input
+              type="password"
+              value={manualToken}
+              onChange={(e) => setManualToken(e.target.value)}
+              placeholder="32 karakterlik cihaz tokenı"
+              className="flex-1 rounded-md border border-border bg-background px-2.5 py-1.5 text-sm"
+            />
+            <Button
+              variant="secondary"
+              size="sm"
+              disabled={disabled || busy || !manualIp.trim() || !manualToken.trim()}
+              onClick={() => void saveManual()}
+            >
+              Kaydet
+            </Button>
+          </div>
+        </div>
+      )}
+
+      {discoveredDevices.length > 1 && (
+        <div className="flex flex-wrap items-center gap-2 rounded-md border border-border bg-muted/30 px-3 py-2 text-xs">
+          <span className="text-muted-foreground">Farklı bir Xiaomi cihazı seç:</span>
+          {discoveredDevices.map((dev) => (
+            <Button
+              key={dev.did}
+              variant={config?.did === dev.did ? 'secondary' : 'ghost'}
+              size="sm"
+              disabled={busy}
+              onClick={() => void selectDevice(dev.did)}
+            >
+              {dev.name}
+            </Button>
+          ))}
+        </div>
+      )}
+
+      {feedback && (
+        <p
+          data-testid="hey-sovra-vacuum-feedback"
+          className={cn(
+            'text-sm',
+            feedback.tone === 'error' ? 'text-destructive' : 'text-muted-foreground'
+          )}
+        >
+          {feedback.text}
+        </p>
+      )}
+    </>
+  );
+}
+
 export function HeySovraSettingsCard() {
   const [state, setState] = useState<HeySovraState>(DEFAULT_HEY_SOVRA_STATE);
   const [loading, setLoading] = useState(true);
@@ -557,6 +918,8 @@ export function HeySovraSettingsCard() {
           onStateChange={(next) => setState(normalizeHeySovraState(next))}
           updateSettings={updateSettings}
         />
+
+        <SmartVacuumSection disabled={controlsDisabled} />
 
         <SettingRow
           title="Uyanınca sesi/medyayı kıs"

@@ -44,6 +44,13 @@ import {
   type HeySovraTranscribePartialInput,
   type HeySovraTranscribePartialOutput,
   type HeySovraTriggerWakeInput,
+  type HeySovraVacuumActionInput,
+  type HeySovraVacuumActionOutput,
+  type HeySovraVacuumConfigSummary,
+  type HeySovraVacuumQrPollInput,
+  type HeySovraVacuumQrPollOutput,
+  type HeySovraVacuumQrStartOutput,
+  type HeySovraVacuumSaveManualInput,
   type HeySovraVerifySpeakerInput,
   type HeySovraVerifySpeakerOutput,
   type HeySovraWakeSource,
@@ -2400,6 +2407,48 @@ export class HeySovraService {
     await this.deps.daemon?.clearSpeakerProfile?.().catch(() => {});
     this.speakerEnrolled = false;
     return this.setSettings({ channel: 'desktop', speakerLockEnabled: false });
+  }
+
+  async vacuumGetConfig(input?: { scanLan?: boolean }): Promise<HeySovraVacuumConfigSummary> {
+    return this.commandHub.ecosystemActions.vacuum.getConfigSummary(input);
+  }
+
+  async vacuumStartQrPairing(): Promise<HeySovraVacuumQrStartOutput> {
+    return this.commandHub.ecosystemActions.vacuum.startQrPairing();
+  }
+
+  async vacuumPollQrPairing(input: HeySovraVacuumQrPollInput): Promise<HeySovraVacuumQrPollOutput> {
+    const res = this.commandHub.ecosystemActions.vacuum.pollQrPairing(input.sessionId);
+    return {
+      status: res.status,
+      ...(res.error ? { error: res.error } : {}),
+      ...(res.devices ? { devices: [...res.devices] } : {}),
+      ...(res.selected ? { selected: res.selected } : {}),
+    };
+  }
+
+  async vacuumSelectDevice(input: { did: string }): Promise<{
+    ok: boolean;
+    error?: string;
+    config?: HeySovraVacuumConfigSummary;
+  }> {
+    return this.commandHub.ecosystemActions.vacuum.selectDiscoveredDevice(input.did);
+  }
+
+  async vacuumSaveManualConfig(input: HeySovraVacuumSaveManualInput): Promise<{
+    ok: boolean;
+    error?: string;
+    config?: HeySovraVacuumConfigSummary;
+  }> {
+    return this.commandHub.ecosystemActions.vacuum.saveManualConfig(input);
+  }
+
+  async vacuumClearConfig(): Promise<HeySovraVacuumConfigSummary> {
+    return this.commandHub.ecosystemActions.vacuum.clearConfig();
+  }
+
+  async vacuumAction(input: HeySovraVacuumActionInput): Promise<HeySovraVacuumActionOutput> {
+    return this.commandHub.ecosystemActions.vacuum.execute(input);
   }
 
   /** Ses kilidi açık ve kayıtlı ses parmak izi var mı. */

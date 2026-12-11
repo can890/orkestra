@@ -189,6 +189,163 @@ function matchSmallTalk(foldedFull: string): { reply: string; intent: 'chat' | '
   return null;
 }
 
+const VACUUM_FILLERS = new Set([
+  'kanka', 'kankam', 'lutfen', 'hemen', 'bi', 'bir', 'simdi', 'hadi', 'ya', 'su', 'benim',
+  'akilli', 'evdeki', 'misin', 'musun', 'musunuz', 'misiniz', 'acaba', 'biraz', 'artik', 'geri',
+]);
+
+function vacuumCall(action: string, extra: Record<string, unknown> = {}): CommandHubActionCall {
+  return { action: 'vacuum_control', args: { action, ...extra } };
+}
+
+/**
+ * Evdeki akıllı robot süpürgeye yönelik Türkçe sesli komutları LLM'e gitmeden (<5 ms) yakalar.
+ * TV modundayken bile "süpürgeyi durdur" gibi açık süpürge komutları önce burada yakalanır.
+ */
+export function matchVacuumAction(rawCmd: string): FastPathMatch | null {
+  const words = rawCmd.split(' ').filter(Boolean);
+  if (words.length === 0 || words.length > 12) return null;
+
+  const hasExplicitVacuum = /\b(?:supurge\w*|robot\w*|xiaomi|mi\s*home|roborock|dreame)\b/.test(rawCmd);
+  const hasSweepContext = /\b(?:evi|yerleri|odalari|odayi|ortami|ev\s+icini)\s+(?:bi\s+|bir\s+)?(?:supur\w*|temizle\w*|paspasla\w*)|\b(?:supurmey\w*|temizlig\w*|paspas\w*|emis\s+gucu\w*)\b/.test(
+    rawCmd
+  );
+  const hasDockContext =
+    /\b(?:sarja|sarj\s+istasyon\w*|istasyona|yuvasina|dok\w*)\s+(?:geri\s+)?(?:don\w*|git\w*|gonder\w*|yolla\w*|al\w*)\b/.test(
+      rawCmd
+    ) || /\b(?:geri\s+)?sarja\s+(?:don\w*|git\w*|gonder\w*)\b/.test(rawCmd);
+
+  if (!hasExplicitVacuum && !hasSweepContext && !hasDockContext) return null;
+
+  const cleaned = words.filter((w) => !VACUUM_FILLERS.has(w)).join(' ').trim();
+  if (!cleaned) return null;
+
+  // 1. Şarja / istasyona gönder
+  if (
+    hasDockContext ||
+    (/\b(?:sarj\w*|istasyon\w*|yuva\w*|yerine)\b/.test(cleaned) &&
+      /\b(?:don\w*|git\w*|gonder\w*|yolla\w*|cekil\w*|birak\w*)\b/.test(cleaned))
+  ) {
+    return { kind: 'action_call', actionCall: vacuumCall('dock') };
+  }
+
+  // 2. Pil ve durum sorguları
+  if (
+    hasExplicitVacuum &&
+    /\b(?:sarj\w*|pil\w*|batarya\w*)\b/.test(cleaned) &&
+    /\b(?:kac|ne\s+kadar|yuzde|durum\w*|mi|mu|kaldi|kalmis|dolu|bit\w*)\b/.test(cleaned)
+  ) {
+    return { kind: 'action_call', actionCall: vacuumCall('battery') };
+  }
+  if (
+    hasExplicitVacuum &&
+    /\b(?:ne\s+durumda|ne\s+yapiyor\w*|calisiyor\s+mu|durumu|durum\s+ne|bitti\s+mi|bitirdi\s+mi|sarjda\s+mi)\b/.test(
+      cleaned
+    )
+  ) {
+    return { kind: 'action_call', actionCall: vacuumCall('status') };
+  }
+
+  // 3. Süpürgeyi bul / ses çıkar
+  if (
+    hasExplicitVacuum &&
+    /\b(?:nerede|nerde|bul|ses\s+cikar\w*|ot\w*|bip\w*)\b/.test(cleaned)
+  ) {
+    return { kind: 'action_call', actionCall: vacuumCall('locate') };
+  }
+
+  // 4. Duraklat / durdur
+  if (/\b(?:duraklat\w*|durakla\w*|beklet\w*|mola)\b/.test(cleaned)) {
+    return { kind: 'action_call', actionCall: vacuumCall('pause') };
+  }
+  if (
+    /\b(?:durdur\w*|dur\b|dursun|kapat\w*|bitir\w*|kes\b|sustur\w*|iptal)\b/.test(cleaned) &&
+    (hasExplicitVacuum || /\b(?:temizlig\w*|supurmey\w*|paspas\w*)\b/.test(cleaned))
+  ) {
+    return { kind: 'action_call', actionCall: vacuumCall('stop') };
+  }
+
+  // 5. Emiş gücü / fan seviyesi (+ isteğe bağlı hemen başlatma: "turbo modda evi süpür")
+  let fanLevel: 'quiet' | 'standard' | 'strong' | 'turbo' | null = null;
+  if (/\b(?:turbo|maksimum|max|en\s+yuksek|son\s+guc\w*|ful|full)\b/.test(cleaned)) {
+    fanLevel = 'turbo';
+  } else if (
+    /\b(?:guclu|kuvvetli|yuksek\s+(?:guc|mod|emis)|guc\w*\s+(?:artir\w*|arttir\w*|yukselt\w*))\b/.test(
+      cleaned
+    )
+  ) {
+    fanLevel = 'strong';
+  } else if (
+    /\b(?:sessiz\w*|eko|eco|dusuk\s+(?:guc|mod|emis)|yavas|guc\w*\s+(?:dusur\w*|azalt\w*|kis\w*))\b/.test(
+      cleaned
+    )
+  ) {
+    fanLevel = 'quiet';
+  } else if (
+    /\b(?:standart|normal|orta\s+(?:guc|mod|emis)|dengeli)\b/.test(cleaned) &&
+    (hasExplicitVacuum || /\b(?:mod\w*|emis|guc\w*)\b/.test(cleaned))
+  ) {
+    fanLevel = 'standard';
+  }
+
+  // 6. Paspas / su seviyesi
+  let waterLevel: 'low' | 'medium' | 'high' | null = null;
+  if (/\b(?:su\w*|islak\w*)\b/.test(cleaned)) {
+    if (/\b(?:yuksek|cok|fazla|artir\w*|arttir\w*|maksimum)\b/.test(cleaned)) waterLevel = 'high';
+    else if (/\b(?:dusuk|az|azalt\w*|kis\w*|hafif)\b/.test(cleaned)) waterLevel = 'low';
+    else if (/\b(?:orta|normal|standart)\b/.test(cleaned)) waterLevel = 'medium';
+  }
+
+  let mopMode: 'sweep' | 'mop' | 'sweep_and_mop' | null = null;
+  const hasMopWord = /\bpaspas\w*|\bsil\w*|\bmop\b/.test(cleaned);
+  const hasSweepWord = /\bsupur\w*/.test(cleaned);
+  if (
+    /\bhem\s+supur\w*\s+hem\s+paspas\w*|\bsupur\w*\s+ve\s+paspas\w*|\bpaspasli\s+supur\w*|\bsupurme\s+ve\s+paspas\b/.test(
+      rawCmd
+    )
+  ) {
+    mopMode = 'sweep_and_mop';
+  } else if (/\b(?:sadece|yalnizca)\s+supur\w*|\bpaspas(?:siz|\s+olmadan)\b/.test(cleaned)) {
+    mopMode = 'sweep';
+  } else if (
+    hasMopWord &&
+    !waterLevel &&
+    /\bmod\w*|\bpaspas\s+yap\w*|\bpaspasla\w*|\bsadece\s+paspas\b/.test(cleaned)
+  ) {
+    mopMode = hasSweepWord && !/\bsupurge\w*/.test(cleaned) ? 'sweep_and_mop' : 'mop';
+  }
+
+  const wantsStart =
+    /\b(?:calistir\w*|baslat\w*|basla\w*|ac\b|acsana|acar|devam\s+et\w*|evi\s+supur\w*|yerleri\s+supur\w*|odalari\s+supur\w*|evi\s+temizle\w*|temizle\w*|supur\b|supursun|supursene|paspasla\w*|paspas\s+yap\w*)\b/.test(
+      cleaned
+    ) && !/\b(?:mod\w*\s+(?:al|gec|yap|ayarla|degistir)|ayarla\w*)\b/.test(cleaned);
+
+  const calls: CommandHubActionCall[] = [];
+  if (fanLevel) {
+    calls.push(vacuumCall('set_fan', { fanLevel }));
+  }
+  if (mopMode || waterLevel) {
+    calls.push(
+      vacuumCall('set_mop', {
+        ...(mopMode ? { mopMode } : {}),
+        ...(waterLevel ? { waterLevel } : {}),
+      })
+    );
+  }
+  if (wantsStart) {
+    calls.push(vacuumCall('start'));
+  }
+
+  if (calls.length === 1) {
+    return { kind: 'action_call', actionCall: calls[0]! };
+  }
+  if (calls.length > 1) {
+    return { kind: 'action_calls', actionCalls: calls };
+  }
+
+  return null;
+}
+
 function matchTvAction(cmd: string): CommandHubActionCall | null {
   if (/^(?:tv(?:\s*yi)?|tvyi|televizyonu)\s+ac$/.test(cmd)) {
     return { action: 'tv_control', args: { action: 'power_on' } };
@@ -790,6 +947,12 @@ function matchSingleFastPath(input: FastPathMatchInput, raw: string): FastPathMa
 
   const cmd = stripVocativePrefix(foldedFull);
   if (!cmd) return null;
+
+  // Akıllı robot süpürge komutları TV modundan önce değerlendirilir (ör. "süpürgeyi durdur", "şarja geri dön").
+  const vacuumMatch = matchVacuumAction(cmd);
+  if (vacuumMatch) {
+    return vacuumMatch;
+  }
 
   // Sesli TV kumandası (TV modu / kanal / açık TV ifadeleri) LLM'siz anında çalışır.
   const tvRemoteCall = matchTvRemote(
