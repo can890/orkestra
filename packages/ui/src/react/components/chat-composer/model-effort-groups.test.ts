@@ -81,6 +81,36 @@ describe('buildGroupedModelEntries', () => {
     });
     expect(trigger).toEqual({ label: 'Claude Opus 5.5', effortLabel: 'Yüksek' });
   });
+
+  it('orders Codex persistent effort after ultra for GPT-6.3 Astra', () => {
+    const models = [{ id: 'gpt-6.3-astra', name: 'GPT-6.3 Astra' }];
+    const efforts = [
+      { id: 'persistent', name: 'Sürekli' },
+      { id: 'high', name: 'Yüksek' },
+      { id: 'ultra', name: 'Ultra' },
+      { id: 'low', name: 'Düşük' },
+      { id: 'max', name: 'En yüksek' },
+    ];
+
+    const { entries, trigger } = buildGroupedModelEntries(
+      models,
+      efforts,
+      'gpt-6.3-astra',
+      'persistent'
+    );
+
+    expect(entries).toHaveLength(1);
+    if (entries[0]?.kind === 'model') {
+      expect(entries[0].efforts.map((e) => e.value)).toEqual([
+        'low',
+        'high',
+        'max',
+        'ultra',
+        'persistent',
+      ]);
+    }
+    expect(trigger).toEqual({ label: 'GPT-6.3 Astra', effortLabel: 'Sürekli' });
+  });
 });
 
 describe('modellessAgentLabel', () => {

@@ -8,6 +8,7 @@ const AGENT_LABELS_TR: Record<string, string> = {
   'Extra high': 'Çok yüksek',
   Max: 'En yüksek',
   Ultra: 'Ultra',
+  Persistent: 'Sürekli',
   Auto: 'Otomatik',
   Plan: 'Plan',
   'Accept edits': 'Düzenlemeleri onayla',

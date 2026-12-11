@@ -86,7 +86,7 @@ function AddCandidate({
       <Input
         aria-label="Model"
         className="w-56"
-        placeholder="model slug, e.g. gpt-6.2-astra"
+        placeholder="model slug, e.g. gpt-6.3-astra"
         value={model}
         disabled={disabled}
         onChange={(event) => setModel(event.target.value)}

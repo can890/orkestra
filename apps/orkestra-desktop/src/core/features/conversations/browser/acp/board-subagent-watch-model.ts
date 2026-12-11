@@ -52,7 +52,7 @@ const DIFFICULTY_LABELS: Record<string, string> = {
   critical: 'Kritik',
 };
 
-const MODEL_EFFORT_SUFFIX_RE = /-(low|medium|high|xhigh|max|ultra)$/i;
+const MODEL_EFFORT_SUFFIX_RE = /-(low|medium|high|xhigh|max|ultra|persistent)$/i;
 const RAW_MODEL_SLUG_RE = /^[a-z0-9][a-z0-9._-]*$/;
 const DIFFICULTY_SUFFIX_RE = /\b(?:trivial|standard|hard|critical|basit|standart|zor|kritik)$/i;
 
@@ -71,6 +71,7 @@ export function formatEffortLabel(effort?: string | null): string | null {
   if (e === 'xhigh') return 'Çok Yüksek';
   if (e === 'max') return 'Maks';
   if (e === 'ultra') return 'Ultra';
+  if (e === 'persistent') return 'Sürekli';
   return effort;
 }
 

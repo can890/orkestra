@@ -142,6 +142,7 @@ const CATALOG: Record<string, Record<string, CatalogEntry>> = {
     ),
     'gpt-6-astra': profile('excluded', 'critical', 99, EXCLUDED_NOTE),
     'gpt-6.2-astra': profile('excluded', 'critical', 99, EXCLUDED_NOTE),
+    'gpt-6.3-astra': profile('excluded', 'critical', 99, EXCLUDED_NOTE),
     'gpt-6.1-sol': profile('legacy', 'critical', 9, 'Superseded by GPT-6.2 Sol.'),
     'gpt-6-sol': profile('legacy', 'critical', 9, 'Superseded by GPT-6.2 Sol.'),
     'gpt-5.6-sol': profile('legacy', 'critical', 9, 'Older generation; use GPT-6.2 Sol.'),
@@ -495,8 +496,12 @@ function normalizeEffortLabel(value: string): string {
   return value.trim().toLowerCase().replace(/[_]+/g, ' ');
 }
 
+const ABOVE_HIGH_EXTRA_EFFORTS = new Set(['persistent', 'sürekli', 'kalıcı']);
+
 export function exceedsHighOrchestraEffort(value: unknown): boolean {
-  return typeof value === 'string' && EFFORT_TOKENS.max.includes(normalizeEffortLabel(value));
+  if (typeof value !== 'string') return false;
+  const label = normalizeEffortLabel(value);
+  return EFFORT_TOKENS.max.includes(label) || ABOVE_HIGH_EXTRA_EFFORTS.has(label);
 }
 
 export function cappedOrchestraEffort(value: unknown): Exclude<OrchestraEffort, 'max'> | undefined {
@@ -507,11 +512,11 @@ export function cappedOrchestraEffort(value: unknown): Exclude<OrchestraEffort, 
 }
 
 export function orchestraEffortFromModel(model: string | null | undefined) {
-  return cappedOrchestraEffort(model?.match(/-(low|medium|high|xhigh|max|ultra)$/i)?.[1]);
+  return cappedOrchestraEffort(model?.match(/-(low|medium|high|xhigh|max|ultra|persistent)$/i)?.[1]);
 }
 
 export function capAntigravityModelEffort(model: string) {
-  return model.replace(/-(xhigh|max|ultra)$/i, '-high');
+  return model.replace(/-(xhigh|max|ultra|persistent)$/i, '-high');
 }
 
 /**

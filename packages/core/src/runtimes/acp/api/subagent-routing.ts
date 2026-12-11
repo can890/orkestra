@@ -338,11 +338,11 @@ function routingBaseModel(model) {
   return String(model || '')
     .trim()
     .toLowerCase()
-    .replace(/-(low|medium|high|xhigh|max|ultra)$/, '');
+    .replace(/-(low|medium|high|xhigh|max|ultra|persistent)$/, '');
 }
 
 function routingEffortSuffix(model) {
-  const match = /-(low|medium|high|xhigh|max|ultra)$/i.exec(String(model || '').trim());
+  const match = /-(low|medium|high|xhigh|max|ultra|persistent)$/i.exec(String(model || '').trim());
   return match ? match[1].toLowerCase() : null;
 }
 
@@ -381,7 +381,7 @@ function routingParseModelFamily(provider, slug) {
   const suffix = routingEffortSuffix(raw);
   const base = routingBaseModel(raw);
 
-  // Codex / OpenAI: gpt-<ver>-<line> (ör. gpt-6.2-sol, gpt-6.2-astra, gpt-6.1-terra, gpt-6-luna)
+  // Codex / OpenAI: gpt-<ver>-<line> (ör. gpt-6.3-astra, gpt-6.2-sol, gpt-6.2-astra, gpt-6.1-terra, gpt-6-luna)
   let m = /^gpt-(\d+(?:\.\d+)?)-([a-z][a-z0-9-]*)$/.exec(base);
   if (m) {
     return { family: 'gpt-' + m[2], version: routingParseVersionParts(m[1]), suffix };
@@ -490,7 +490,7 @@ function resolveLatestModelInCatalog(provider, model, catalog) {
     if (!candidateParsed || candidateParsed.family !== parsed.family) continue;
 
     // Antigravity gibi effort sonekli kataloglarda xhigh/max'a asla otomatik çıkma.
-    if (provider === 'antigravity' && (candidateParsed.suffix === 'xhigh' || candidateParsed.suffix === 'max' || candidateParsed.suffix === 'ultra')) {
+    if (provider === 'antigravity' && (candidateParsed.suffix === 'xhigh' || candidateParsed.suffix === 'max' || candidateParsed.suffix === 'ultra' || candidateParsed.suffix === 'persistent')) {
       continue;
     }
 

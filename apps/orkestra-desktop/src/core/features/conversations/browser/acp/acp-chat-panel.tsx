@@ -258,7 +258,7 @@ const SLASH_COMMANDS_SECTION = 'Commands';
 const SLASH_PROMPTS_SECTION = 'Prompts';
 
 const EFFORT_SUFFIX_RE =
-  /\s*\((Düşük|Orta|Yüksek|Çok Yüksek|En Yüksek|Maksimum|Maks|Ultra|Low|Medium|High|XHigh|Extra High|Extra|Max)\)\s*$/i;
+  /\s*\((Düşük|Orta|Yüksek|Çok Yüksek|En Yüksek|Maksimum|Maks|Ultra|Sürekli|Kalıcı|Low|Medium|High|XHigh|Extra High|Extra|Max|Persistent)\)\s*$/i;
 
 function staticEffortsForProvider(providerId: string): Record<string, ComposerEffortOption> | null {
   switch (providerId) {

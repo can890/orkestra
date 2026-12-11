@@ -81,7 +81,7 @@ export const DEFAULT_SUBAGENT_ROUTING_SETTINGS: SubagentRoutingSettings = {
       enabled: true,
       candidates: [
         { provider: 'claude', model: 'claude-sonnet-5-5', effort: 'high', enabled: true },
-        { provider: 'codex', model: 'gpt-6.2-astra', effort: 'high', enabled: true },
+        { provider: 'codex', model: 'gpt-6.3-astra', effort: 'high', enabled: true },
         { provider: 'antigravity', model: 'gemini-4-neon-high', enabled: true },
         { provider: 'kimi', model: 'kimi-code/k3.1-pro', enabled: true },
         { provider: 'grok', model: 'grok-4.7', enabled: true },
