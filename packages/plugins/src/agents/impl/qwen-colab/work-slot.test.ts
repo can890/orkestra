@@ -2,9 +2,16 @@ import './test-home';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { getColabQwenStatus, getMainColabSession } from './runtime';
-import { resolveColabSshControlPath } from './ssh';
+import { startColabToolbox } from './toolbox';
+import type * as Toolbox from './toolbox';
+
+// Araç kutusu gerçek makineye bağlanmasın; yalnız ne zaman başlatıldığı izlenir.
+vi.mock('./toolbox', async (importOriginal) => ({
+  ...(await importOriginal<typeof Toolbox>()),
+  startColabToolbox: vi.fn(),
+}));
 import {
   findColabJobRecord,
   markColabJobMoved,
@@ -12,6 +19,7 @@ import {
   recordColabJob,
 } from './job-registry';
 import { migrateIdleDefaults } from './runtime';
+import { resolveColabSshControlPath } from './ssh';
 import {
   adoptMainMachineAsWorkSlot,
   dismissColabWorkSlot,
@@ -76,8 +84,12 @@ describe('work machine adoption', () => {
     expect(getColabQwenStatus().activeSession).toBe(true);
     expect(getMainColabSession()).toBe('qwen4');
 
+    vi.mocked(startColabToolbox).mockClear();
     const work = adoptMainMachineAsWorkSlot();
     expect(work).toMatchObject({ active: true, session: 'qwen4', machine: 'G4', account: null });
+    // Yapay zekâ makinesi çalışma alanına çevrilince araç kurulumu o makinede başlar.
+    expect(startColabToolbox).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(startColabToolbox).mock.calls[0]![1]).toBe('qwen4');
     // Yapay zekâ tarafı boşaldı ve bir sonraki makinesini başka adla açacak.
     expect(getColabQwenStatus().activeSession).toBe(false);
     expect(getMainColabSession()).toBe('sovra-ai');
@@ -103,8 +115,11 @@ describe('work machine adoption', () => {
       serverHealthy: true,
       machine: 'G4',
     });
+    vi.mocked(startColabToolbox).mockClear();
     expect(adoptMainMachineAsWorkSlot()).toBeNull();
     expect(getColabQwenStatus().activeSession).toBe(true);
+    // Yalnız yapay zekâ olarak kalan makineye araç kurulmaz.
+    expect(startColabToolbox).not.toHaveBeenCalled();
   });
 
   it('keeps SSH sockets of different accounts apart', () => {
@@ -134,9 +149,9 @@ describe('stuck work machine start', () => {
     // Süre dolmadan dokunmaz.
     expect(settleStaleWorkStart(stuck, stuck.updatedAt + 60_000, false).phase).toBe('starting');
     // Bu süreçte sürerken de dokunmaz.
-    expect(
-      settleStaleWorkStart(stuck, stuck.updatedAt + STALE_WORK_START_MS + 1, true).phase
-    ).toBe('starting');
+    expect(settleStaleWorkStart(stuck, stuck.updatedAt + STALE_WORK_START_MS + 1, true).phase).toBe(
+      'starting'
+    );
     const settled = settleStaleWorkStart(stuck, stuck.updatedAt + STALE_WORK_START_MS + 1, false);
     expect(settled.phase).toBe('error');
     expect(settled.active).toBe(false);
@@ -232,12 +247,12 @@ describe('job registry', () => {
 
 describe('idle defaults', () => {
   it('moves untouched old defaults to the new 2-hour default but keeps user choices', () => {
-    expect(migrateIdleDefaults({ computeIdleTimeoutMinutes: 30, aiIdleTimeoutMinutes: 60 })).toEqual(
-      {}
-    );
-    expect(migrateIdleDefaults({ computeIdleTimeoutMinutes: 45, aiIdleTimeoutMinutes: 60 })).toEqual(
-      { computeIdleTimeoutMinutes: 45 }
-    );
+    expect(
+      migrateIdleDefaults({ computeIdleTimeoutMinutes: 30, aiIdleTimeoutMinutes: 60 })
+    ).toEqual({});
+    expect(
+      migrateIdleDefaults({ computeIdleTimeoutMinutes: 45, aiIdleTimeoutMinutes: 60 })
+    ).toEqual({ computeIdleTimeoutMinutes: 45 });
     // Yeni sürümde kaydedilen 30 dk kullanıcının seçimidir.
     expect(
       migrateIdleDefaults({

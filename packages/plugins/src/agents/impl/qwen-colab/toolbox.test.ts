@@ -36,6 +36,17 @@ describe('Colab toolbox', () => {
     expect(check.status, check.stderr.toString()).toBe(0);
   });
 
+  it('never changes the versions of Python packages already on the machine', () => {
+    // ComfyUI ve Colab'ın torch'u sistem Python'unu paylaşır: kurulu sürümler kısıt olarak verilir.
+    expect(COLAB_TOOLBOX_SCRIPT).toContain(
+      `pip freeze 2>/dev/null | grep '==' > "$DIR/pip-constraints.txt"`
+    );
+    expect(COLAB_TOOLBOX_SCRIPT).toContain('pip install -q -c "$DIR/pip-constraints.txt"');
+    expect(COLAB_TOOLBOX_SCRIPT).not.toContain('pip install -q -U');
+    // Olmazsa CLI'lar ayrı ortama kurulur.
+    expect(COLAB_TOOLBOX_SCRIPT).toContain('uv tool install -q "$tool"');
+  });
+
   it('installs the extra packs in the background without holding the connection', () => {
     // Temel kurulum ek paket betiğini, ortam dosyasını ve bekleme komutunu yazar.
     expect(COLAB_TOOLBOX_SCRIPT).toContain(`cat > "$DIR/env.sh" <<'SOVRA_ENV_EOF'`);

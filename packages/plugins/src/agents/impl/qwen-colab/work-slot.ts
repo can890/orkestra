@@ -198,6 +198,8 @@ export function adoptMainMachineAsWorkSlot(): ColabWorkSlotStatus | null {
   const released = releaseMainMachineForWork();
   if (!released) return null;
   const machineName = released.machine ? colabMachineDisplayName(released.machine) : 'Colab';
+  // Yapay zekâ makinesine araç kurulmaz; çalışma alanına çevrildiği an kurulum başlar.
+  startColabToolbox(workBinary(released.account), released.session);
   return writeColabWorkSlotStatus(
     {
       active: true,
@@ -342,7 +344,8 @@ export function startColabWorkSlot(options: StartColabWorkSlotOptions): Promise<
         }).catch(() => false),
         execFileAsync(bin, ['usage'], { timeoutMs: 15_000 }).catch(() => null),
       ]);
-      // Ajanların işleri için gereken araçlar ilk açılışta arka planda kurulur.
+      // Çalışma alanı açılınca ajanların işleri için gereken araçlar arka planda kurulur
+      // (yalnız yapay zekâ için açılan ana makineye kurulmaz).
       startColabToolbox(bin, session);
       const balance = usage && usage.code === 0 ? parseColabUsage(usage.stdout).balanceUnits : null;
       return writeColabWorkSlotStatus(

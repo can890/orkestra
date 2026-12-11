@@ -234,7 +234,15 @@ WRAP
   chmod +x /usr/local/bin/pnpm
 fi
 log "python araçları"
-pip install -q -U faster-whisper auto-editor yt-dlp >/dev/null 2>&1 || log "pip kısmen başarısız"
+# Sistem Python'u (Colab'ın torch'u, Medya Stüdyosu'nun ComfyUI'ı) ortaktır: kurulu hiçbir paketin
+# sürümü değişmesin diye mevcut sürümler kısıt olarak verilir. Olmazsa araçlar ayrı ortama kurulur.
+pip freeze 2>/dev/null | grep '==' > "$DIR/pip-constraints.txt"
+if ! pip install -q -c "$DIR/pip-constraints.txt" faster-whisper auto-editor yt-dlp >/dev/null 2>&1; then
+  log "python araçları ayrı ortama kuruluyor"
+  for tool in auto-editor yt-dlp whisper-ctranslate2; do
+    UV_TOOL_BIN_DIR=/usr/local/bin uv tool install -q "$tool" >/dev/null 2>&1 || log "$tool kurulamadı"
+  done
+fi
 # Ek paket betiği, ortam dosyası ve bekleme komutu.
 cat > "$DIR/env.sh" <<'SOVRA_ENV_EOF'
 ${COLAB_TOOLBOX_ENV_SCRIPT}SOVRA_ENV_EOF
