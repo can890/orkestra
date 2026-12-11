@@ -4,6 +4,8 @@ import {
   Check,
   ChevronDown,
   Cpu,
+  ExternalLink,
+  Image as ImageIcon,
   Loader2,
   Pause,
   Play,
@@ -14,6 +16,8 @@ import {
 } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { getAgentsClient } from '@core/features/agents/api/browser/client';
+import { mediaStudioViewDef } from '@core/features/media-studio/contributions/views';
+import { useNavigate } from '@core/primitives/navigation/browser/navigation-hooks';
 import {
   COLAB_MACHINES,
   formatUnits,
@@ -36,8 +40,12 @@ type PendingColabAction =
   | 'stop'
   | 'ai_stop'
   | 'ai_start'
+  | 'media_assign'
   | 'config'
   | 'work';
+
+/** Makine Medya Stüdyosu'na atanınca kurulan varsayılan sansürsüz görsel modeli. */
+const MEDIA_DEFAULT_PRESET = 'flux2-klein-9b-uncensored';
 
 const COLAB_LAYOUT_STORAGE_KEY = 'sovra.colab.layout';
 
@@ -101,6 +109,10 @@ export function ColabQwenControlBar({ providerId }: { providerId: string | null 
   const [confirmStopRole, setConfirmStopRole] = useState<'main' | null>(null);
   // İki makine açıkken "Tek makine"ye geçiş onayı.
   const [confirmShared, setConfirmShared] = useState(false);
+  // Ana makinenin görevi: sohbet yapay zekâsı ya da görsel + video (Medya Stüdyosu).
+  const [selectedRole, setSelectedRole] = useState<'ai' | 'media' | null>(null);
+  const [roleError, setRoleError] = useState<string | null>(null);
+  const { navigate } = useNavigate();
   const lastServerVariantRef = useRef<ColabQwenVariantDto | null>(null);
   const userPinnedVariantRef = useRef(false);
 
@@ -380,6 +392,21 @@ export function ColabQwenControlBar({ providerId }: { providerId: string | null 
     [applyServerStatus, fetchStatus]
   );
 
+  const handleAssignMedia = useCallback(async () => {
+    setPendingAction('media_assign');
+    setRoleError(null);
+    try {
+      const client = await getAgentsClient();
+      const next = await client.colabAssignMedia({ presetId: MEDIA_DEFAULT_PRESET });
+      applyServerStatus(next);
+    } catch (error) {
+      setRoleError(error instanceof Error ? error.message : String(error));
+      void fetchStatus(true);
+    } finally {
+      setPendingAction(null);
+    }
+  }, [applyServerStatus, fetchStatus]);
+
   const handleToggleAutoOffload = useCallback(async () => {
     if (!status) return;
     setPendingAction('config');
@@ -412,6 +439,8 @@ export function ColabQwenControlBar({ providerId }: { providerId: string | null 
     status &&
     (status.aiStatus === 'running' || (status.phase === 'running' && status.aiStatus !== 'stopped'))
   );
+  const currentRole: 'ai' | 'media' = vmActive && status?.mainRole === 'media' ? 'media' : 'ai';
+  const chosenRole: 'ai' | 'media' = selectedRole ?? currentRole;
   const hasError = status?.phase === 'error';
   const isTransitioning = busy || stopping || aiStarting || aiStopping || pendingAction !== null;
 
@@ -507,7 +536,9 @@ export function ColabQwenControlBar({ providerId }: { providerId: string | null 
     : null;
   const activeJobsCount = vmActive && status ? status.activeComputeJobs : 0;
 
-  const mainTriggerPart = vmActive ? `${gpuShort ?? 'Colab'}${aiRunning ? ' · AI' : ''}` : null;
+  const mainTriggerPart = vmActive
+    ? `${gpuShort ?? 'Colab'}${aiRunning ? ' · AI' : currentRole === 'media' ? ' · Stüdyo' : ''}`
+    : null;
   const workTriggerPart = workActive
     ? activeWorkSlots.map((slot) => machineShortName(slot.machine) ?? 'Colab').join('+')
     : null;
@@ -527,23 +558,31 @@ export function ColabQwenControlBar({ providerId }: { providerId: string | null 
           : stopping
             ? 'Colab kapatılıyor…'
             : 'Colab hazırlanıyor…')
-    : vmActive && computeOnly
-      ? `Colab${gpuShort ? ` ${gpuShort}` : ''} · Saf İşlem Gücü`
-      : vmActive && aiRunning
-        ? `Colab${gpuShort ? ` ${gpuShort}` : ''} · AI Aktif`
-        : vmActive
-          ? `Colab${gpuShort ? ` ${gpuShort}` : ''} · Aktif`
-          : workActive
-            ? // Yapay zekâ makinesi kapalı ama çalışma alanları açık: Colab kapalı değildir.
-              `Colab Açık · ${workTriggerPart} ${activeWorkSlots.length > 1 ? 'çalışma alanları' : 'çalışma alanı'}`
-            : hasError
-              ? 'Colab Hatası'
-              : 'Colab Kapalı';
+    : vmActive && currentRole === 'media'
+      ? `Colab${gpuShort ? ` ${gpuShort}` : ''} · Medya Stüdyosu`
+      : vmActive && computeOnly
+        ? `Colab${gpuShort ? ` ${gpuShort}` : ''} · Saf İşlem Gücü`
+        : vmActive && aiRunning
+          ? `Colab${gpuShort ? ` ${gpuShort}` : ''} · AI Aktif`
+          : vmActive
+            ? `Colab${gpuShort ? ` ${gpuShort}` : ''} · Aktif`
+            : workActive
+              ? // Yapay zekâ makinesi kapalı ama çalışma alanları açık: Colab kapalı değildir.
+                `Colab Açık · ${workTriggerPart} ${activeWorkSlots.length > 1 ? 'çalışma alanları' : 'çalışma alanı'}`
+              : hasError
+                ? 'Colab Hatası'
+                : 'Colab Kapalı';
 
   const tooltipSummary = [
     headerTitle,
     gpuVramLine,
-    vmActive ? (aiRunning ? `Qwen 4: ${variantLabel}` : 'AI kapalı · VRAM boş') : null,
+    vmActive
+      ? aiRunning
+        ? `${familyName(currentFamily)}: ${variantLabel}`
+        : currentRole === 'media'
+          ? 'Görsel ve video (Medya Stüdyosu)'
+          : 'AI kapalı · VRAM boş'
+      : null,
     countdownLabel,
     balanceAndRate || null,
   ]
@@ -1161,123 +1200,235 @@ export function ColabQwenControlBar({ providerId }: { providerId: string | null 
         ) : (
           /* AKTİF DURUM */
           <div className="flex flex-col gap-2">
-            {/* Yapay Zekâ (Qwen 4) kartı */}
+            {/* Makine görevi kartı: sohbet yapay zekâsı ya da görsel + video */}
             <div className="flex flex-col gap-2 rounded-lg border border-foreground/10 bg-foreground/[0.04] p-2.5">
               <div className="flex items-center justify-between gap-2">
                 <div className="flex items-center gap-1.5 font-medium text-foreground">
-                  <Sparkles className="size-3.5 text-foreground-muted" aria-hidden="true" />
-                  <span>Yapay Zekâ ({familyName(aiRunning ? currentFamily : chosenFamily)})</span>
+                  {chosenRole === 'media' ? (
+                    <ImageIcon className="size-3.5 text-foreground-muted" aria-hidden="true" />
+                  ) : (
+                    <Sparkles className="size-3.5 text-foreground-muted" aria-hidden="true" />
+                  )}
+                  <span>
+                    {chosenRole === 'media'
+                      ? 'Görsel ve Video'
+                      : `Yapay Zekâ (${familyName(aiRunning ? currentFamily : chosenFamily)})`}
+                  </span>
                 </div>
                 <span
-                  className={`rounded-md border px-1.5 py-0.5 text-[10px] font-medium ${aiBadge.className}`}
+                  className={`rounded-md border px-1.5 py-0.5 text-[10px] font-medium ${
+                    chosenRole === 'media'
+                      ? currentRole === 'media'
+                        ? 'border-foreground/15 bg-foreground/[0.08] text-foreground'
+                        : 'border-foreground/10 bg-foreground/[0.05] text-foreground-muted'
+                      : aiBadge.className
+                  }`}
                 >
-                  {aiBadge.label}
+                  {chosenRole === 'media'
+                    ? currentRole === 'media'
+                      ? 'Bu makinede'
+                      : 'Atanmadı'
+                    : aiBadge.label}
                 </span>
               </div>
 
-              {/* Qwen 4 / DeepSeek V4.1 seçici */}
-              {renderFamilyPicker()}
-
-              {/* Orijinal / Sansürsüz seçici */}
+              {/* Makine görevi: bir görev seçilince öbürünün dosyaları silinir */}
               <div className="grid grid-cols-2 rounded-md border border-foreground/10 bg-foreground/[0.05] p-0.5 text-[11px]">
-                <button
-                  type="button"
-                  disabled={aiStarting || aiStopping || pendingAction !== null}
-                  onClick={() => handleSelectVariant('original')}
-                  className={`cursor-pointer rounded py-1 text-center transition disabled:cursor-default disabled:opacity-50 ${
-                    selectedVariant === 'original'
-                      ? 'bg-background font-medium text-foreground shadow-xs emdark:bg-foreground/15'
-                      : 'text-foreground-muted hover:text-foreground'
-                  }`}
-                >
-                  Orijinal
-                </button>
-                <button
-                  type="button"
-                  disabled={aiStarting || aiStopping || pendingAction !== null}
-                  onClick={() => handleSelectVariant('uncensored')}
-                  className={`cursor-pointer rounded py-1 text-center transition disabled:cursor-default disabled:opacity-50 ${
-                    selectedVariant === 'uncensored'
-                      ? 'bg-background font-medium text-foreground shadow-xs emdark:bg-foreground/15'
-                      : 'text-foreground-muted hover:text-foreground'
-                  }`}
-                >
-                  Sansürsüz
-                </button>
+                {(
+                  [
+                    { id: 'ai', label: 'Sohbet' },
+                    { id: 'media', label: 'Görsel ve video' },
+                  ] as const
+                ).map((option) => (
+                  <button
+                    key={option.id}
+                    type="button"
+                    disabled={aiStarting || aiStopping || pendingAction !== null}
+                    onClick={() => {
+                      setSelectedRole(option.id);
+                      setRoleError(null);
+                    }}
+                    title={
+                      option.id === 'media'
+                        ? 'Makineyi görsel ve video üretimine ayır. Sohbet modelinin dosyaları silinir.'
+                        : 'Makineyi sohbet yapay zekâsına ayır. Görsel/video dosyaları silinir.'
+                    }
+                    className={`cursor-pointer rounded py-1 text-center transition disabled:cursor-default disabled:opacity-50 ${
+                      chosenRole === option.id
+                        ? 'bg-background font-medium text-foreground shadow-xs emdark:bg-foreground/15'
+                        : 'text-foreground-muted hover:text-foreground'
+                    }`}
+                  >
+                    {option.label}
+                  </button>
+                ))}
               </div>
 
-              {/* AI eylem düğmeleri */}
-              {aiStarting || aiStopping ? (
-                <div className="flex items-center justify-center gap-1.5 rounded-md border border-sky-500/25 bg-sky-500/10 py-1.5 text-[11px] text-sky-700 emdark:border-sky-400/20 emdark:text-sky-200">
-                  <Loader2 className="size-3 animate-spin" aria-hidden="true" />
-                  <span className="min-w-0 truncate" title={status?.stageLabel ?? undefined}>
-                    {aiStarting
-                      ? status?.phase === 'starting_vm' && status.stageLabel
-                        ? status.stageLabel
-                        : `${familyName(currentFamily)} başlatılıyor…`
-                      : `${familyName(currentFamily)} durduruluyor…`}
-                  </span>
-                  {aiStarting && status?.phase === 'starting_vm' && (
-                    // Google kart vermeyince makine sırada beklenir; buradan durdurulur.
-                    <button
+              {chosenRole === 'media' ? (
+                <div className="flex flex-col gap-2">
+                  <p className="text-[11px] leading-snug text-foreground-muted">
+                    {currentRole === 'media'
+                      ? 'Bu makine görsel ve video üretiyor (FLUX.2 ve Wan 2.2). Sohbet yapay zekâsı kapalı; ikisi aynı makinede birlikte çalışmaz.'
+                      : `${familyName(currentFamily)} sohbet modeli silinir, yerine Medya Stüdyosu ve sansürsüz FLUX.2 Klein 9B kurulur. Görsel ve video üretimi aynı anda çalışır.`}
+                  </p>
+                  {roleError ? (
+                    <p className="text-[11px] leading-snug text-rose-700 emdark:text-rose-300">
+                      {roleError}
+                    </p>
+                  ) : null}
+                  {currentRole === 'media' ? (
+                    <Button
                       type="button"
-                      disabled={pendingAction !== null}
-                      onClick={() => void handleStop()}
-                      title="Beklemeyi durdur"
-                      className="shrink-0 cursor-pointer rounded px-1 text-[10.5px] underline-offset-2 hover:underline disabled:opacity-50"
+                      size="xs"
+                      variant="ghost"
+                      onClick={() => {
+                        setOpen(false);
+                        navigate(mediaStudioViewDef());
+                      }}
+                      className="h-7 w-full justify-center gap-1.5 rounded-md border border-foreground/15 bg-foreground/[0.06] text-[11px] font-medium text-foreground hover:bg-foreground/[0.12]"
                     >
-                      Durdur
-                    </button>
+                      <ExternalLink className="size-3" aria-hidden="true" />
+                      Stüdyoyu Aç
+                    </Button>
+                  ) : (
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant="ghost"
+                      disabled={pendingAction !== null || aiStarting || aiStopping}
+                      onClick={() => void handleAssignMedia()}
+                      className="h-7 w-full justify-center gap-1.5 rounded-md border border-foreground/15 bg-foreground/[0.06] text-[11px] font-medium text-foreground hover:bg-foreground/[0.12] disabled:opacity-60"
+                    >
+                      {pendingAction === 'media_assign' ? (
+                        <Loader2 className="size-3 animate-spin" aria-hidden="true" />
+                      ) : (
+                        <ImageIcon className="size-3" aria-hidden="true" />
+                      )}
+                      {pendingAction === 'media_assign'
+                        ? 'Stüdyoya geçiliyor…'
+                        : 'Sil ve Stüdyoya Ata'}
+                    </Button>
                   )}
                 </div>
-              ) : aiRunning ? (
-                <div className="flex items-center gap-1.5">
-                  <Button
-                    type="button"
-                    size="xs"
-                    variant="ghost"
-                    disabled={pendingAction !== null}
-                    onClick={() => void handleAiStop()}
-                    title="Makineyi kapatmadan Qwen 4 sunucusunu durdur ve VRAM'i serbest bırak"
-                    className="h-7 flex-1 justify-center gap-1 rounded-md border border-amber-500/35 bg-amber-500/12 text-[11px] font-medium text-amber-800 hover:bg-amber-500/20 hover:text-amber-900 emdark:border-amber-400/25 emdark:text-amber-200 emdark:hover:text-amber-100"
-                  >
-                    <Pause className="size-3" aria-hidden="true" />
-                    AI&apos;ı Durdur
-                  </Button>
-                  <Button
-                    type="button"
-                    size="xs"
-                    variant="ghost"
-                    disabled={pendingAction !== null}
-                    onClick={() =>
-                      void (hasVariantDiff
-                        ? handleAiStart(selectedVariant, chosenFamily)
-                        : handleAiStart(otherVariant, currentFamily))
-                    }
-                    title="Makineyi kapatmadan seçili modele / sürüme geç"
-                    className="h-7 flex-1 justify-center gap-1 rounded-md border border-foreground/15 bg-foreground/[0.06] text-[11px] font-medium text-foreground hover:bg-foreground/[0.12]"
-                  >
-                    <ArrowLeftRight className="size-3" aria-hidden="true" />
-                    {hasVariantDiff
-                      ? 'Sürüme Geç'
-                      : otherVariant === 'uncensored'
-                        ? 'Sansürsüze Geç'
-                        : 'Orijinale Geç'}
-                  </Button>
-                </div>
               ) : (
-                <Button
-                  type="button"
-                  size="xs"
-                  variant="ghost"
-                  disabled={pendingAction !== null || !machineAiCapable}
-                  onClick={() => void handleAiStart(selectedVariant, chosenFamily)}
-                  title={`Açık Colab makinesinde ${familyName(chosenFamily)} yapay zekâsını başlat`}
-                  className="h-7 w-full justify-center gap-1.5 rounded-md border border-foreground/15 bg-foreground/[0.06] text-[11px] font-medium text-foreground hover:bg-foreground/[0.12] disabled:opacity-60"
-                >
-                  <Play className="size-3" aria-hidden="true" />
-                  {machineAiCapable ? "AI'ı Aktif Et" : 'Bu makinede AI çalışmaz'}
-                </Button>
+                <>
+                  {currentRole === 'media' ? (
+                    <p className="text-[11px] leading-snug text-foreground-muted">
+                      Sohbete geçince Medya Stüdyosu&apos;nun görsel ve video dosyaları silinir,
+                      seçtiğin model kurulur.
+                    </p>
+                  ) : null}
+
+                  {/* Qwen 4 / DeepSeek V4.1 seçici */}
+                  {renderFamilyPicker()}
+
+                  {/* Orijinal / Sansürsüz seçici */}
+                  <div className="grid grid-cols-2 rounded-md border border-foreground/10 bg-foreground/[0.05] p-0.5 text-[11px]">
+                    <button
+                      type="button"
+                      disabled={aiStarting || aiStopping || pendingAction !== null}
+                      onClick={() => handleSelectVariant('original')}
+                      className={`cursor-pointer rounded py-1 text-center transition disabled:cursor-default disabled:opacity-50 ${
+                        selectedVariant === 'original'
+                          ? 'bg-background font-medium text-foreground shadow-xs emdark:bg-foreground/15'
+                          : 'text-foreground-muted hover:text-foreground'
+                      }`}
+                    >
+                      Orijinal
+                    </button>
+                    <button
+                      type="button"
+                      disabled={aiStarting || aiStopping || pendingAction !== null}
+                      onClick={() => handleSelectVariant('uncensored')}
+                      className={`cursor-pointer rounded py-1 text-center transition disabled:cursor-default disabled:opacity-50 ${
+                        selectedVariant === 'uncensored'
+                          ? 'bg-background font-medium text-foreground shadow-xs emdark:bg-foreground/15'
+                          : 'text-foreground-muted hover:text-foreground'
+                      }`}
+                    >
+                      Sansürsüz
+                    </button>
+                  </div>
+
+                  {/* AI eylem düğmeleri */}
+                  {aiStarting || aiStopping ? (
+                    <div className="flex items-center justify-center gap-1.5 rounded-md border border-sky-500/25 bg-sky-500/10 py-1.5 text-[11px] text-sky-700 emdark:border-sky-400/20 emdark:text-sky-200">
+                      <Loader2 className="size-3 animate-spin" aria-hidden="true" />
+                      <span className="min-w-0 truncate" title={status?.stageLabel ?? undefined}>
+                        {aiStarting
+                          ? status?.phase === 'starting_vm' && status.stageLabel
+                            ? status.stageLabel
+                            : `${familyName(currentFamily)} başlatılıyor…`
+                          : `${familyName(currentFamily)} durduruluyor…`}
+                      </span>
+                      {aiStarting &&
+                        status?.phase === 'starting_vm' && (
+                          // Google kart vermeyince makine sırada beklenir; buradan durdurulur.
+                          <button
+                            type="button"
+                            disabled={pendingAction !== null}
+                            onClick={() => void handleStop()}
+                            title="Beklemeyi durdur"
+                            className="shrink-0 cursor-pointer rounded px-1 text-[10.5px] underline-offset-2 hover:underline disabled:opacity-50"
+                          >
+                            Durdur
+                          </button>
+                        )}
+                    </div>
+                  ) : aiRunning ? (
+                    <div className="flex items-center gap-1.5">
+                      <Button
+                        type="button"
+                        size="xs"
+                        variant="ghost"
+                        disabled={pendingAction !== null}
+                        onClick={() => void handleAiStop()}
+                        title="Makineyi kapatmadan Qwen 4 sunucusunu durdur ve VRAM'i serbest bırak"
+                        className="h-7 flex-1 justify-center gap-1 rounded-md border border-amber-500/35 bg-amber-500/12 text-[11px] font-medium text-amber-800 hover:bg-amber-500/20 hover:text-amber-900 emdark:border-amber-400/25 emdark:text-amber-200 emdark:hover:text-amber-100"
+                      >
+                        <Pause className="size-3" aria-hidden="true" />
+                        AI&apos;ı Durdur
+                      </Button>
+                      <Button
+                        type="button"
+                        size="xs"
+                        variant="ghost"
+                        disabled={pendingAction !== null}
+                        onClick={() =>
+                          void (hasVariantDiff
+                            ? handleAiStart(selectedVariant, chosenFamily)
+                            : handleAiStart(otherVariant, currentFamily))
+                        }
+                        title="Makineyi kapatmadan seçili modele / sürüme geç"
+                        className="h-7 flex-1 justify-center gap-1 rounded-md border border-foreground/15 bg-foreground/[0.06] text-[11px] font-medium text-foreground hover:bg-foreground/[0.12]"
+                      >
+                        <ArrowLeftRight className="size-3" aria-hidden="true" />
+                        {hasVariantDiff
+                          ? 'Sürüme Geç'
+                          : otherVariant === 'uncensored'
+                            ? 'Sansürsüze Geç'
+                            : 'Orijinale Geç'}
+                      </Button>
+                    </div>
+                  ) : (
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant="ghost"
+                      disabled={pendingAction !== null || !machineAiCapable}
+                      onClick={() => void handleAiStart(selectedVariant, chosenFamily)}
+                      title={`Açık Colab makinesinde ${familyName(chosenFamily)} yapay zekâsını başlat`}
+                      className="h-7 w-full justify-center gap-1.5 rounded-md border border-foreground/15 bg-foreground/[0.06] text-[11px] font-medium text-foreground hover:bg-foreground/[0.12] disabled:opacity-60"
+                    >
+                      <Play className="size-3" aria-hidden="true" />
+                      {!machineAiCapable
+                        ? 'Bu makinede AI çalışmaz'
+                        : currentRole === 'media'
+                          ? 'Sohbete Geç (stüdyo silinir)'
+                          : "AI'ı Aktif Et"}
+                    </Button>
+                  )}
+                </>
               )}
             </div>
 

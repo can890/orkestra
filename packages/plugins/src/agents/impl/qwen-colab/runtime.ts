@@ -2,6 +2,7 @@ import { spawn, type ChildProcess } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { COMFYUI_REMOTE_DIR } from '../../../media-studio/catalog';
 import {
   DEFAULT_COLAB_ACCOUNT_ID,
   colabAccountLabel,
@@ -274,7 +275,15 @@ export interface ColabQwenStatus {
   accounts: ColabAccountInfo[];
   /** Çalışan / kurulan yapay zekâ modeli ailesi. */
   family: ColabAiFamily;
+  /**
+   * Ana makinenin görevi: sohbet yapay zekâsı ya da Medya Stüdyosu (görsel + video).
+   * İkisi aynı makinede birlikte çalışmaz; görev değişince öbürünün dosyaları silinir.
+   */
+  mainRole?: ColabMachineRole;
 }
+
+/** Ana Colab makinesinin görevi. */
+export type ColabMachineRole = 'ai' | 'media';
 
 export interface ColabIdlePolicyInput {
   now: number;
@@ -575,6 +584,7 @@ function createDefaultStatus(config: ColabComputeConfig): ColabQwenStatus {
     session: null,
     accounts: [],
     family: 'qwen',
+    mainRole: 'ai',
   };
 }
 
@@ -716,6 +726,7 @@ function hydrateStatus(
       typeof raw.session === 'string' && /^[A-Za-z0-9._-]+$/.test(raw.session) ? raw.session : null,
     accounts: Array.isArray(raw.accounts) ? (raw.accounts as ColabAccountInfo[]) : [],
     family: raw.family === 'deepseek' || raw.family === 'deepseek41' ? raw.family : 'qwen',
+    mainRole: raw.mainRole === 'media' ? 'media' : 'ai',
   };
 }
 
@@ -948,6 +959,10 @@ function emitStatus(patch: Partial<ColabQwenStatus>): ColabQwenStatus {
     ...patch,
     updatedAt: now,
   };
+  // Makine kapanınca diskteki her şey gider; yeni makine varsayılan olarak sohbet görevindedir.
+  if (!merged.activeSession && merged.mainRole === 'media') {
+    merged.mainRole = 'ai';
+  }
   if (patch.computeIdleRemainingSec === undefined && patch.aiIdleRemainingSec === undefined) {
     const remaining = computeRemainingFields(merged, now);
     merged.computeIdleRemainingSec = remaining.computeIdleRemainingSec;
@@ -2362,6 +2377,21 @@ async function runProvisionSequence(
     }
   ).catch(() => undefined);
 
+  // Makine Medya Stüdyosu'na atanmışsa önce stüdyo durdurulup dosyaları silinir: sohbet
+  // yapay zekâsı ile görsel/video üretimi aynı makinede birlikte çalışmaz.
+  if (hasSession && currentStatus.mainRole === 'media') {
+    notify({
+      phase: 'starting_server',
+      aiStatus: 'starting',
+      stageLabel: 'Medya Stüdyosu kaldırılıyor (görsel ve video dosyaları siliniyor)...',
+      error: null,
+    });
+    await runColabSshCommand(colabBin, mainSession(), [buildMediaStudioRemovalScript()], {
+      timeoutMs: 60_000,
+    }).catch(() => undefined);
+  }
+  checkCancelled();
+
   const gpuShort =
     isDeepSeekFamily(family)
       ? await launchDeepSeekOnColab(colabBin, family, variant, notify, checkCancelled)
@@ -2405,6 +2435,7 @@ async function runProvisionSequence(
   return notify({
     phase: 'running',
     aiStatus: 'running',
+    mainRole: 'ai',
     variant,
     machine: provisionMachine,
     sessionStartBalance:
@@ -2421,6 +2452,103 @@ async function runProvisionSequence(
     lastComputeActivityAt: now,
     lastAiActivityAt: now,
     autoStopNotice: null,
+    error: null,
+  });
+}
+
+/** Sohbet yapay zekâsının modellerinin durduğu kök klasör (Qwen ve DeepSeek). */
+export const COLAB_AI_MODELS_ROOT = '/content/models';
+
+/** Ana makinedeki sohbet modelini durdurup model dosyalarını silen betik. */
+export function buildAiModelRemovalScript(): string {
+  return [
+    'pkill -x llama-server 2>/dev/null || true',
+    'sleep 1',
+    `rm -rf ${COLAB_AI_MODELS_ROOT} /content/llama-server.log /content/ds41-preheat.log /content/ds41-preheat.sh`,
+    `rm -f ${COLAB_COMPUTE_DIR}/last_ai_activity`,
+    'echo AI_MODELS_REMOVED',
+  ].join('; ');
+}
+
+/** Ana makinedeki Medya Stüdyosu'nu (ComfyUI) durdurup görsel/video modellerini silen betik. */
+export function buildMediaStudioRemovalScript(): string {
+  return [
+    'if [ -f /content/comfyui.pid ]; then kill "$(cat /content/comfyui.pid)" 2>/dev/null || true; rm -f /content/comfyui.pid; fi',
+    'pkill -f "ComfyUI/main.py" 2>/dev/null || true',
+    'pkill -f "/content/.sovra-studio-dl/" 2>/dev/null || true',
+    `rm -rf ${COMFYUI_REMOTE_DIR}/models /content/.sovra-studio-dl /content/comfyui.log`,
+    'echo MEDIA_STUDIO_REMOVED',
+  ].join('; ');
+}
+
+/** Ana makine açık ve Medya Stüdyosu'na atanmışsa true; bu durumda sohbet modeli kendiliğinden açılmaz. */
+export function isColabMainAssignedToMedia(
+  status: Pick<ColabQwenStatus, 'activeSession' | 'mainRole'> = getColabQwenStatus()
+): boolean {
+  return status.activeSession && status.mainRole === 'media';
+}
+
+export const COLAB_MAIN_MEDIA_ROLE_MESSAGE =
+  "Ana Colab makinesi şu an Medya Stüdyosu'na (görsel ve video) atanmış, sohbet yapay zekâsı bu makinede kapalı. Sohbet için Colab menüsünden makinenin görevini Sohbet yap; o zaman stüdyonun dosyaları silinir ve seçtiğin model kurulur.";
+
+/**
+ * Ana makinede zaten stüdyo dosyaları varsa (ör. elle kurulduysa) görevi silme yapmadan
+ * Medya Stüdyosu olarak işaretler.
+ */
+export function markColabMainAssignedToMedia(): ColabQwenStatus {
+  const prev = getColabQwenStatus();
+  if (!prev.activeSession || prev.mainRole === 'media') return prev;
+  const gpu = prev.hardware?.gpuShort;
+  return emitStatus({
+    mainRole: 'media',
+    ...(prev.aiStatus !== 'running'
+      ? { stageLabel: `${gpu ? `Colab ${gpu}` : 'Colab'} · Medya Stüdyosu` }
+      : {}),
+  });
+}
+
+/**
+ * Ana makineyi Medya Stüdyosu'na atar: sohbet modeli durdurulur ve dosyaları silinir.
+ * Stüdyonun kurulumu (ComfyUI + model) ayrıca Medya Stüdyosu tarafından yapılır.
+ */
+export async function assignColabMainMachineToMedia(): Promise<ColabQwenStatus> {
+  const prev = getColabQwenStatus();
+  if (!prev.activeSession) {
+    throw new Error('Ana Colab makinesi kapalı. Önce Colab menüsünden makineyi aç.');
+  }
+  if (inFlightEnsure || isColabAiStartingPhase(prev.phase)) {
+    throw new Error('Sohbet yapay zekâsı şu an açılıyor; bitince yeniden dene.');
+  }
+  if (prev.mainRole === 'media') return prev;
+
+  if (prev.aiStatus === 'running' || prev.serverHealthy || prev.tunnelOpen) {
+    await stopColabAiEngine();
+  }
+  emitStatus({
+    stageLabel: 'Sohbet modeli siliniyor (makine Medya Stüdyosu’na geçiyor)...',
+    error: null,
+  });
+  const res = await runColabSshCommand(
+    mainColabBinary(),
+    mainSession(),
+    [buildAiModelRemovalScript()],
+    { timeoutMs: 90_000 }
+  );
+  if (res.code !== 0 || !res.stdout.includes('AI_MODELS_REMOVED')) {
+    const detail = (res.stderr || res.stdout).trim().slice(-300);
+    emitStatus({ error: `Sohbet modeli silinemedi: ${detail || `kod ${res.code}`}` });
+    throw new Error(`Sohbet modeli silinemedi: ${detail || `kod ${res.code}`}`);
+  }
+  recordColabComputeActivity();
+  const gpu = currentStatus.hardware?.gpuShort;
+  return emitStatus({
+    mainRole: 'media',
+    phase: 'compute_only',
+    aiStatus: 'stopped',
+    serverHealthy: false,
+    tunnelOpen: false,
+    lastAiActivityAt: null,
+    stageLabel: `${gpu ? `Colab ${gpu}` : 'Colab'} · Medya Stüdyosu`,
     error: null,
   });
 }

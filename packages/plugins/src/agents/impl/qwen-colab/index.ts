@@ -36,7 +36,9 @@ import {
   COLAB_DS4_UNCENSORED_MODEL_ID,
   COLAB_DS41_ORIGINAL_MODEL_ID,
   COLAB_DS41_UNCENSORED_MODEL_ID,
+  COLAB_MAIN_MEDIA_ROLE_MESSAGE,
   isColabAiStartingPhase,
+  isColabMainAssignedToMedia,
   joinColabAiStartup,
   isDeepSeekFamily,
   COLAB_QWEN_ORIGINAL_MODEL_ID,
@@ -232,6 +234,8 @@ export function recoverColabAiEngine(): Promise<boolean> {
   if (aiRecovery) return aiRecovery;
   aiRecovery = (async () => {
     const status = getColabQwenStatus();
+    // Makine Medya Stüdyosu'na atanmışsa sohbet modeli geri açılmaz (stüdyo dosyaları silinirdi).
+    if (isColabMainAssignedToMedia(status)) return false;
     try {
       let ready: Awaited<ReturnType<typeof ensureColabQwenReady>>;
       if (status.activeSession) {
@@ -525,6 +529,11 @@ export const provider = registerPluginBehavior(plugin, {
               'agent_message_chunk',
               `Colab makinesi kapatıldı ve güvenli bağlantı durduruldu; artık kredinden tüketim yapılmıyor.${balanceText}`
             );
+            return { stopReason: 'end_turn' };
+          }
+
+          if (isColabMainAssignedToMedia()) {
+            await sendTextUpdate(p.sessionId, 'agent_message_chunk', COLAB_MAIN_MEDIA_ROLE_MESSAGE);
             return { stopReason: 'end_turn' };
           }
 

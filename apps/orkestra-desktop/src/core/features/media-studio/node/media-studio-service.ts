@@ -17,6 +17,7 @@ import {
   bootstrapMediaStudio,
   cancelMediaStudioGeneration,
   COMFYUI_LOCAL_PORT,
+  assignMainMachineToMedia,
   COMFYUI_REPO_URL,
   COMFYUI_TARGET_VERSION,
   DEFAULT_WAN22_NEGATIVE_PROMPT,
@@ -78,6 +79,10 @@ export interface MediaStudioDownloadCustomLoraInput {
   workspace?: string;
 }
 
+export interface MediaStudioAssignMainInput {
+  presetId?: MediaStudioPresetIdDto;
+}
+
 export interface MediaStudioCancelGenerationInput {
   jobId?: string;
 }
@@ -88,6 +93,7 @@ export interface MediaStudioEnginePort {
   bootstrap(input?: MediaStudioBootstrapInput): Promise<MediaStudioStatusDto>;
   stopServer(input?: MediaStudioStopServerInput): Promise<MediaStudioStatusDto>;
   toggleAiOnMain(input: MediaStudioToggleAiInput): Promise<MediaStudioStatusDto>;
+  assignMainMachine(input?: MediaStudioAssignMainInput): Promise<MediaStudioStatusDto>;
   downloadPreset(input: MediaStudioDownloadPresetInput): Promise<MediaStudioDownloadJobDto>;
   deletePreset(input: MediaStudioDeletePresetInput): Promise<MediaStudioStatusDto>;
   downloadCustomLora(
@@ -368,6 +374,7 @@ export function mapStatusToDto(
     diskFreeGb: status.freeDiskGb,
     diskTotalGb: status.totalDiskGb,
     aiRunningOnTarget: status.aiRunningOnTarget,
+    mainRole: status.mainRole,
     installedPresets: [...status.installedPresetIds],
     installedFastLoras: [...status.fastLoraInstalledPresetIds],
     installedCustomLoras: [...status.installedLoras],
@@ -389,6 +396,10 @@ function createDefaultMediaStudioEngine(): MediaStudioEnginePort {
     bootstrap: async (input) => mapStatusToDto(await bootstrapMediaStudio(input)),
     stopServer: async (input) => mapStatusToDto(await stopMediaStudioServer(input)),
     toggleAiOnMain: async (input) => mapStatusToDto(await toggleAiOnMainWorkspace(input.action)),
+    assignMainMachine: async (input) =>
+      mapStatusToDto(
+        await assignMainMachineToMedia(input?.presetId ? { presetId: input.presetId } : {})
+      ),
     downloadPreset: async (input) => mapDownloadJobToDto(await downloadMediaStudioPreset(input)),
     deletePreset: async (input) => {
       await deleteMediaStudioPreset(input);
@@ -460,6 +471,10 @@ export class MediaStudioService {
 
   toggleAiOnMain(input: MediaStudioToggleAiInput): Promise<MediaStudioStatusDto> {
     return this.engine.toggleAiOnMain(input);
+  }
+
+  assignMainMachine(input?: MediaStudioAssignMainInput): Promise<MediaStudioStatusDto> {
+    return this.engine.assignMainMachine(input);
   }
 
   downloadPreset(input: MediaStudioDownloadPresetInput): Promise<MediaStudioDownloadJobDto> {

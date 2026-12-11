@@ -256,19 +256,19 @@ export function MediaStudioPage() {
       'Stüdyo kapatılamadı'
     );
 
-  const handleToggleAi = (action: 'pause' | 'resume') =>
+  // Ana makineyi Medya Stüdyosu'na atar: sohbet modeli silinir, ComfyUI ve seçili model kurulur.
+  const handleAssignMain = () =>
     void runAction(
-      'toggleAi',
+      'assign',
       async () => {
         const client = await getMediaStudioClient();
-        handleStatusUpdate(await client.toggleAiOnMain({ action }));
-        toast.success(
-          action === 'pause'
-            ? 'Sohbet modeli duraklatıldı, ekran kartı boşaldı'
-            : 'Sohbet modeli yeniden başladı'
-        );
+        handleStatusUpdate(await client.assignMainMachine({ presetId: resolvePresetId(draft) }));
+        setSelectedWorkspace('main');
+        toast.success('Makine stüdyoya geçiyor', {
+          description: 'Sohbet modeli silindi; stüdyo ve seçili model kuruluyor.',
+        });
       },
-      'Sohbet modeli değiştirilemedi'
+      'Makine stüdyoya atanamadı'
     );
 
   const handleRefresh = () =>
@@ -634,7 +634,7 @@ export function MediaStudioPage() {
         onSpawnDedicatedG4={handleSpawnDedicatedG4}
         onBootstrap={handleBootstrap}
         onStopServer={handleStopServer}
-        onToggleAi={handleToggleAi}
+        onAssignMain={handleAssignMain}
         onRefresh={handleRefresh}
         onOpenComfyUi={handleOpenComfyUi}
         onOpenModels={() => setModelsOpen(true)}
@@ -671,7 +671,7 @@ export function MediaStudioPage() {
               onCancel={() => handleCancel(activeJob?.jobId)}
               onBootstrap={handleBootstrap}
               onDownloadPreset={handleDownloadPreset}
-              onPauseAi={() => handleToggleAi('pause')}
+              onAssignMain={handleAssignMain}
               onOpenModels={() => setModelsOpen(true)}
               onSwapModel={handleSwapModel}
             />

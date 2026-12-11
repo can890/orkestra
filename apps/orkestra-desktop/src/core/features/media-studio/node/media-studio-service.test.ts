@@ -11,6 +11,7 @@ vi.mock('@orkestra/plugins/media-studio', () => ({
   bootstrapMediaStudio: vi.fn(),
   stopMediaStudioServer: vi.fn(),
   toggleAiOnMainWorkspace: vi.fn(),
+  assignMainMachineToMedia: vi.fn(),
   downloadMediaStudioPreset: vi.fn(),
   deleteMediaStudioPreset: vi.fn(),
   downloadCustomLora: vi.fn(),
@@ -147,6 +148,7 @@ function createHarness() {
     bootstrap: vi.fn(async () => sampleStatus({ phase: 'bootstrapping' })),
     stopServer: vi.fn(async () => sampleStatus({ phase: 'stopped', comfyRunning: false })),
     toggleAiOnMain: vi.fn(async () => sampleStatus({ aiRunningOnTarget: false })),
+    assignMainMachine: vi.fn(async () => sampleStatus({ mainRole: 'media' })),
     downloadPreset: vi.fn(async () => sampleDownloadJob()),
     deletePreset: vi.fn(async () => sampleStatus({ installedPresets: [] })),
     downloadCustomLora: vi.fn(async () => sampleDownloadJob()),
@@ -212,6 +214,12 @@ describe('MediaStudioService', () => {
       presetId: 'flux2-dev-fp8',
       keepFilesFor: ['flux2-klein-9b-uncensored'],
     });
+
+    const assigned = await service.assignMainMachine({ presetId: 'flux2-klein-9b-uncensored' });
+    expect(engine.assignMainMachine).toHaveBeenCalledWith({
+      presetId: 'flux2-klein-9b-uncensored',
+    });
+    expect(assigned.mainRole).toBe('media');
 
     await service.downloadCustomLora({
       url: 'https://huggingface.co/org/repo/resolve/main/style.safetensors',
@@ -341,6 +349,7 @@ function samplePluginStatus(overrides: Partial<MediaStudioStatus> = {}): MediaSt
     freeDiskGb: 180,
     totalDiskGb: 250,
     aiRunningOnTarget: false,
+    mainRole: 'media',
     installedFiles: [],
     installedLoras: [],
     installedPresetIds: ['flux2-dev-fp8'],
@@ -438,6 +447,7 @@ describe('mapStatusToDto', () => {
     });
 
     const dto = mapStatusToDto(pluginStatus, () => [samplePluginGalleryItem()]);
+    expect(dto.mainRole).toBe('media');
 
     expect(dto.activeGeneration).not.toBeNull();
     expect(dto.activeGeneration).toMatchObject({

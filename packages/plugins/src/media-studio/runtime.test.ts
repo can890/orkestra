@@ -1,3 +1,4 @@
+import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -10,6 +11,9 @@ const colabMocks = vi.hoisted(() => ({
   recordColabComputeActivity: vi.fn(),
   startColabAiEngine: vi.fn(),
   stopColabAiEngine: vi.fn(),
+  assignColabMainMachineToMedia: vi.fn(),
+  isColabMainAssignedToMedia: vi.fn(() => true),
+  markColabMainAssignedToMedia: vi.fn(),
   addColabSshForward: vi.fn(),
   cancelColabSshForward: vi.fn(),
   ensureColabSshMaster: vi.fn(),
@@ -35,6 +39,17 @@ vi.mock('../agents/impl/qwen-colab/runtime', () => ({
   recordColabComputeActivity: colabMocks.recordColabComputeActivity,
   startColabAiEngine: colabMocks.startColabAiEngine,
   stopColabAiEngine: colabMocks.stopColabAiEngine,
+  assignColabMainMachineToMedia: colabMocks.assignColabMainMachineToMedia,
+  isColabMainAssignedToMedia: colabMocks.isColabMainAssignedToMedia,
+  markColabMainAssignedToMedia: colabMocks.markColabMainAssignedToMedia,
+  isColabAiStartingPhase: (phase: string) =>
+    [
+      'starting_vm',
+      'uploading_engine',
+      'downloading_model',
+      'starting_server',
+      'opening_tunnel',
+    ].includes(phase),
 }));
 
 vi.mock('../agents/impl/qwen-colab/ssh', async (importOriginal) => {
@@ -81,6 +96,7 @@ import {
 } from './gallery';
 import {
   ColabMediaStudioManager,
+  MAIN_MACHINE_NOT_MEDIA_MESSAGE,
   STUDIO_DOWNLOAD_STATE_DIR,
   buildComfyBootstrapScript,
   buildModelDownloadScript,
@@ -161,6 +177,35 @@ describe('media-studio runtime scripts & helpers', () => {
     expect(script).toContain('os.replace');
     expect(script).toContain('flux2-vae.safetensors');
     expect(script).toContain('nohup python3');
+  });
+
+  it('generates downloader Python that actually compiles (no stray nonlocal at module scope)', () => {
+    const script = buildModelDownloadScript(
+      'dl_compile_check',
+      [
+        {
+          source: 'url',
+          url: 'https://example.com/a.safetensors',
+          targetSubdir: 'loras',
+          localName: 'a.safetensors',
+        },
+      ],
+      { kind: 'custom_lora', label: 'A' }
+    );
+    const match = /<<'PYEOF'[^\n]*\n([\s\S]*?)\nPYEOF/.exec(script);
+    expect(match?.[1]).toBeTruthy();
+    const python = match![1]!;
+    expect(python).not.toMatch(/\bnonlocal\s+total_bytes\b/);
+    expect(python).toMatch(/\bglobal\s+total_bytes\b/);
+    const check = spawnSync('python3', ['-c', 'import ast,sys; ast.parse(sys.stdin.read())'], {
+      input: python,
+      encoding: 'utf8',
+    });
+    // python3 yoksa (ör. sade CI) derleme denetimi atlanır; metin denetimleri yine geçerlidir.
+    if (!check.error) {
+      expect(check.stderr).toBe('');
+      expect(check.status).toBe(0);
+    }
   });
 
   it('builds a single-shot remote inspect script covering ComfyUI, disk, VRAM, models, and downloads', () => {
@@ -317,6 +362,33 @@ describe('ColabMediaStudioManager multi-workspace tunnel isolation', () => {
       session: session ?? 'qwen4',
     }));
   }
+
+  it('refuses to set up the studio on the main machine while it is assigned to chat AI', async () => {
+    setupTwoWorkspaces();
+    colabMocks.isColabMainAssignedToMedia.mockReturnValue(false);
+    const manager = new ColabMediaStudioManager();
+    try {
+      await expect(manager.bootstrap({ workspace: 'main' })).rejects.toThrow(
+        MAIN_MACHINE_NOT_MEDIA_MESSAGE
+      );
+      await expect(
+        manager.downloadPreset({ presetId: 'flux2-klein-4b', workspace: 'main' })
+      ).rejects.toThrow(MAIN_MACHINE_NOT_MEDIA_MESSAGE);
+    } finally {
+      colabMocks.isColabMainAssignedToMedia.mockReturnValue(true);
+    }
+  });
+
+  it('assigns the main machine to media before bootstrapping it', async () => {
+    setupTwoWorkspaces();
+    colabMocks.assignColabMainMachineToMedia.mockResolvedValue(undefined);
+    colabMocks.runColabSshCommand.mockResolvedValue({ stdout: '{}', stderr: '', code: 0 });
+    const manager = new ColabMediaStudioManager();
+    const status = await manager.assignMainMachine({ presetId: 'flux2-klein-9b-uncensored' });
+    expect(colabMocks.assignColabMainMachineToMedia).toHaveBeenCalledTimes(1);
+    expect(status.workspace).toBe('main');
+    expect(status.phase).toBe('bootstrapping');
+  });
 
   it('bypasses status cache on workspace switch and never leaks main tunnel health to another VM', async () => {
     setupTwoWorkspaces();

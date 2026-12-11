@@ -161,6 +161,8 @@ export const mediaStudioStatusSchema = z.object({
   diskFreeGb: z.number().nullable(),
   diskTotalGb: z.number().nullable(),
   aiRunningOnTarget: z.boolean(),
+  /** Ana Colab makinesinin görevi: sohbet yapay zekâsı ya da Medya Stüdyosu. */
+  mainRole: z.enum(['ai', 'media']).optional(),
   installedPresets: z.array(mediaStudioPresetIdSchema),
   installedFastLoras: z.array(mediaStudioPresetIdSchema),
   installedCustomLoras: z.array(z.string()),

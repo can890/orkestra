@@ -2,9 +2,13 @@ import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { extname, join } from 'node:path';
 import {
+  assignColabMainMachineToMedia,
   getColabQwenStatus,
   getMainColabSession,
+  isColabAiStartingPhase,
+  isColabMainAssignedToMedia,
   mainColabBinary,
+  markColabMainAssignedToMedia,
   recordColabComputeActivity,
   startColabAiEngine,
   stopColabAiEngine,
@@ -155,6 +159,8 @@ export interface MediaStudioStatus {
   freeDiskGb: number | null;
   totalDiskGb: number | null;
   aiRunningOnTarget: boolean;
+  /** Ana Colab makinesinin görevi: sohbet yapay zekâsı ya da Medya Stüdyosu. */
+  mainRole: 'ai' | 'media';
   installedFiles: string[];
   installedLoras: string[];
   installedPresetIds: MediaStudioPresetId[];
@@ -477,7 +483,7 @@ export function buildModelDownloadScript(
     '    with urllib.request.urlopen(req, timeout=120) as resp, open(part, "wb") as fh:',
     '        cl = resp.headers.get("Content-Length")',
     '        if cl and cl.isdigit():',
-    '            nonlocal total_bytes',
+    '            global total_bytes',
     '            if total_bytes < base_bytes + int(cl):',
     '                total_bytes = base_bytes + int(cl)',
     '        while True:',
@@ -716,6 +722,19 @@ function sanitizeOutputFilename(original: string, jobId: string): string {
   const base = clean.slice(0, Math.max(1, clean.length - ext.length)).slice(0, 48);
   const stamp = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14);
   return `${stamp}_${jobId.slice(0, 8)}_${base}${ext}`;
+}
+
+export const MAIN_MACHINE_NOT_MEDIA_MESSAGE =
+  "Ana Colab makinesi sohbet yapay zekâsına ayrılmış. Görsel ve video için önce makineyi Medya Stüdyosu'na ata (sohbet modelinin dosyaları silinir) ya da ayrı bir G4 aç.";
+
+/**
+ * Sohbet yapay zekâsı ile görsel/video üretimi aynı makinede birlikte çalışmaz: ana makine
+ * yalnız Medya Stüdyosu'na atanmışsa stüdyo kurulur, model iner ya da üretim yapılır.
+ */
+function assertMainUsableForMedia(target: { kind: 'main' | 'work' }): void {
+  if (target.kind === 'main' && !isColabMainAssignedToMedia()) {
+    throw new Error(MAIN_MACHINE_NOT_MEDIA_MESSAGE);
+  }
 }
 
 export class ColabMediaStudioManager {
@@ -990,6 +1009,7 @@ export class ColabMediaStudioManager {
       freeDiskGb: inspect?.freeDiskGb ?? null,
       totalDiskGb: inspect?.totalDiskGb ?? null,
       aiRunningOnTarget: Boolean(target?.aiRunning),
+      mainRole: isColabMainAssignedToMedia() ? 'media' : 'ai',
       installedFiles,
       installedLoras,
       installedPresetIds,
@@ -1033,6 +1053,7 @@ export class ColabMediaStudioManager {
         ? checkComfyHealth(this.getComfyUrl(), 1_500)
         : Promise.resolve({ ok: false } as const),
     ]);
+    this.inferMainRoleFromMachine(target, inspect);
 
     return this.emit(
       this.buildStatusSnapshot(
@@ -1042,6 +1063,69 @@ export class ColabMediaStudioManager {
         forwardMatchesTarget && health.ok ? (health.version ?? null) : null
       )
     );
+  }
+
+  /**
+   * Ana makine stüdyo dosyalarını taşıyor ama görevi hâlâ "sohbet" görünüyorsa (ör. uygulama
+   * güncellemesinden önce elle kurulduysa) görevi Medya Stüdyosu olarak işaretler. Böylece
+   * sohbet modeli kendiliğinden açılıp stüdyo dosyalarını silmez.
+   */
+  private inferMainRoleFromMachine(
+    target: ResolvedStudioTarget,
+    inspect: RemoteInspectPayload | null
+  ): void {
+    if (target.kind !== 'main' || !inspect) return;
+    if (isColabMainAssignedToMedia()) return;
+    const hasMediaFiles = inspect.comfyRunning || inspect.installedFiles.length > 0;
+    if (!hasMediaFiles || target.aiRunning) return;
+    const main = getColabQwenStatus();
+    if (!main.activeSession || main.aiStatus === 'running' || isColabAiStartingPhase(main.phase)) {
+      return;
+    }
+    markColabMainAssignedToMedia();
+  }
+
+  /**
+   * Ana makineyi Medya Stüdyosu'na atar: sohbet modeli durdurulup silinir, ardından arka
+   * planda ComfyUI kurulur ve istenen model iner. Durum, stüdyo durum akışından izlenir.
+   */
+  async assignMainMachine(
+    options: { presetId?: MediaStudioPresetId; includeFastLora?: boolean } = {}
+  ): Promise<MediaStudioStatus> {
+    this.transientPhase = {
+      phase: 'bootstrapping',
+      stageLabel: 'Sohbet modeli siliniyor, makine Medya Stüdyosu’na geçiyor...',
+      error: null,
+    };
+    this.emit(this.buildStatusSnapshot(this.resolveTarget('main'), null, false));
+    try {
+      await assignColabMainMachineToMedia();
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      this.transientPhase = {
+        phase: 'error',
+        stageLabel: 'Makine Medya Stüdyosu’na geçirilemedi',
+        error: message,
+      };
+      this.emit(this.buildStatusSnapshot(this.resolveTarget('main'), null, false));
+      throw err;
+    }
+    this.selectedWorkspace = 'main';
+    void (async () => {
+      try {
+        await this.bootstrap({ workspace: 'main' });
+        if (options.presetId) {
+          await this.downloadPreset({
+            presetId: options.presetId,
+            workspace: 'main',
+            includeFastLora: options.includeFastLora ?? true,
+          });
+        }
+      } catch {
+        // Kurulum hatası stüdyo durumunda (transientPhase) gösterilir.
+      }
+    })();
+    return this.buildStatusSnapshot(this.resolveTarget('main'), null, false);
   }
 
   async bootstrap(options?: BootstrapMediaStudioOptions): Promise<MediaStudioStatus> {
@@ -1068,23 +1152,14 @@ export class ColabMediaStudioManager {
         this.selectedWorkspace = options.workspace.trim() || null;
       }
 
-      let target = this.resolveTarget(options?.workspace);
+      const target = this.resolveTarget(options?.workspace);
       if (!target) {
         throw new Error(
           'Açık Colab GPU makinesi bulunamadı. Önce bir Colab makinesi açın veya ayrı GPU başlatın.'
         );
       }
 
-      if (options?.pauseAiIfNeeded && target.kind === 'main' && target.aiRunning) {
-        this.transientPhase = {
-          phase: 'bootstrapping',
-          stageLabel: 'VRAM açmak için ana makinedeki yapay zekâ motoru duraklatılıyor...',
-          error: null,
-        };
-        this.emit(this.buildStatusSnapshot(target, null, false));
-        await stopColabAiEngine();
-        target = this.resolveTarget('main') ?? target;
-      }
+      assertMainUsableForMedia(target);
 
       this.transientPhase = {
         phase: 'bootstrapping',
@@ -1199,6 +1274,7 @@ export class ColabMediaStudioManager {
     if (!target) {
       throw new Error('Model indirmek için önce açık bir Colab makinesi seçin.');
     }
+    assertMainUsableForMedia(target);
 
     const includeFastLora = options.includeFastLora !== false;
     const inspect = await this.inspectRemote(target);
@@ -1318,6 +1394,7 @@ export class ColabMediaStudioManager {
     if (!target) {
       throw new Error('Özel LoRA indirmek için açık bir Colab makinesi gereklidir.');
     }
+    assertMainUsableForMedia(target);
 
     const inspect = await this.inspectRemote(target);
     if (
@@ -1725,6 +1802,12 @@ export function stopMediaStudioServer(options?: {
   workspace?: string;
 }): Promise<MediaStudioStatus> {
   return mediaStudioManager.stopServer(options);
+}
+
+export function assignMainMachineToMedia(
+  options: { presetId?: MediaStudioPresetId; includeFastLora?: boolean } = {}
+): Promise<MediaStudioStatus> {
+  return mediaStudioManager.assignMainMachine(options);
 }
 
 export function toggleAiOnMainWorkspace(

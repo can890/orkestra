@@ -5,9 +5,8 @@ import {
   ChevronDown,
   ExternalLink,
   Loader2,
+  Image as ImageIcon,
   Package,
-  Pause,
-  Play,
   Plus,
   Power,
   RefreshCw,
@@ -33,7 +32,7 @@ export interface StudioToolbarProps {
   onSpawnDedicatedG4: () => void;
   onBootstrap: () => void;
   onStopServer: () => void;
-  onToggleAi: (action: 'pause' | 'resume') => void;
+  onAssignMain: () => void;
   onRefresh: () => void;
   onOpenComfyUi: (url: string) => void;
   onOpenModels: () => void;
@@ -95,7 +94,7 @@ export function StudioToolbar({
   onSpawnDedicatedG4,
   onBootstrap,
   onStopServer,
-  onToggleAi,
+  onAssignMain,
   onRefresh,
   onOpenComfyUi,
   onOpenModels,
@@ -139,10 +138,6 @@ export function StudioToolbar({
   const diskTotal = status?.diskTotalGb ?? null;
   const diskPct =
     diskFree !== null && diskTotal ? clampPct(((diskTotal - diskFree) / diskTotal) * 100) : null;
-
-  const canResumeAi = Boolean(
-    status && !status.aiRunningOnTarget && activeWorkspace?.isMain && activeWorkspace.active
-  );
 
   const download = status?.activeDownload ?? null;
   const downloading = isDownloadActive(download);
@@ -321,44 +316,32 @@ export function StudioToolbar({
                   />
                 ) : null}
 
-                {status?.aiRunningOnTarget ? (
-                  <div className="flex items-center justify-between gap-2 pt-0.5">
-                    <span className="text-xs leading-snug text-foreground-muted">
-                      Sohbet modeli bu makinede açık
-                    </span>
-                    <Button
-                      size="xs"
-                      variant="secondary"
-                      disabled={busyAction === 'toggleAi'}
-                      onClick={() => onToggleAi('pause')}
-                    >
-                      {busyAction === 'toggleAi' ? (
-                        <Loader2 className="size-3 animate-spin" />
-                      ) : (
-                        <Pause className="size-3" />
-                      )}
-                      <span>Duraklat</span>
-                    </Button>
-                  </div>
-                ) : canResumeAi ? (
-                  <div className="flex items-center justify-between gap-2 pt-0.5">
-                    <span className="text-xs leading-snug text-foreground-muted">
-                      Sohbet modeli duraklatıldı
-                    </span>
-                    <Button
-                      size="xs"
-                      variant="ghost"
-                      disabled={busyAction === 'toggleAi'}
-                      onClick={() => onToggleAi('resume')}
-                    >
-                      {busyAction === 'toggleAi' ? (
-                        <Loader2 className="size-3 animate-spin" />
-                      ) : (
-                        <Play className="size-3" />
-                      )}
-                      <span>Devam ettir</span>
-                    </Button>
-                  </div>
+                {activeWorkspace?.isMain ? (
+                  status?.mainRole === 'media' ? (
+                    <p className="pt-0.5 text-xs leading-snug text-foreground-muted">
+                      Bu makine Medya Stüdyosu&apos;na atanmış; sohbet yapay zekâsı kapalı.
+                    </p>
+                  ) : (
+                    <div className="flex items-center justify-between gap-2 pt-0.5">
+                      <span className="text-xs leading-snug text-foreground-muted">
+                        Bu makine sohbete ayrılmış
+                      </span>
+                      <Button
+                        size="xs"
+                        variant="secondary"
+                        disabled={busyAction === 'assign'}
+                        onClick={onAssignMain}
+                        title="Sohbet modelini silip makineyi görsel ve video üretimine ayır"
+                      >
+                        {busyAction === 'assign' ? (
+                          <Loader2 className="size-3 animate-spin" />
+                        ) : (
+                          <ImageIcon className="size-3" />
+                        )}
+                        <span>Stüdyoya ata</span>
+                      </Button>
+                    </div>
+                  )
                 ) : null}
               </div>
             ) : null}

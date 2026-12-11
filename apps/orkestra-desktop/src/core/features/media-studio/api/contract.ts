@@ -45,6 +45,15 @@ export const mediaStudioContract = defineContract({
       .optional(),
     output: mediaStudioStatusSchema,
   }),
+  /** Ana makineyi Medya Stüdyosu'na atar: sohbet modeli silinir, stüdyo kurulur. */
+  assignMainMachine: procedure({
+    input: z
+      .object({
+        presetId: mediaStudioPresetIdSchema.optional(),
+      })
+      .optional(),
+    output: mediaStudioStatusSchema,
+  }),
   toggleAiOnMain: procedure({
     input: z.object({
       action: z.enum(['pause', 'resume']),
