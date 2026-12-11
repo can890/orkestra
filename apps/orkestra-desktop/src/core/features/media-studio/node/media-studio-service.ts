@@ -1,5 +1,7 @@
+import { open as fsOpen, realpath as fsRealpath, stat as fsStat } from 'node:fs/promises';
 import { extname, isAbsolute, relative, resolve, sep } from 'node:path';
 import type { ColabGpuTierDto } from '@core/features/agents/api/contract';
+import { MEDIA_STUDIO_GALLERY_MAX_CHUNK_BYTES } from '@core/features/media-studio/api/contract';
 import type {
   MediaStudioCatalogDto,
   MediaStudioDownloadJobDto,
@@ -82,6 +84,25 @@ export interface MediaStudioDownloadCustomLoraInput {
 export interface MediaStudioAssignMainInput {
   presetId?: MediaStudioPresetIdDto;
 }
+
+export interface MediaStudioReadGalleryMediaInput {
+  id: string;
+  offset?: number;
+  maxBytes?: number;
+}
+
+export interface MediaStudioReadGalleryMediaOutput {
+  id: string;
+  name: string;
+  mimeType: string;
+  size: number;
+  offset: number;
+  base64: string;
+  eof: boolean;
+  maxChunkBytes: number;
+}
+
+const DEFAULT_GALLERY_MEDIA_CHUNK_BYTES = 4 * 1024 * 1024;
 
 export interface MediaStudioCancelGenerationInput {
   jobId?: string;
@@ -506,6 +527,80 @@ export class MediaStudioService {
   async deleteGalleryItem(input: { id: string }): Promise<{ deleted: boolean }> {
     const result = await this.engine.deleteGalleryItem(input.id);
     return { deleted: Boolean(result.deleted) };
+  }
+
+  async readGalleryMedia(
+    input: MediaStudioReadGalleryMediaInput
+  ): Promise<MediaStudioReadGalleryMediaOutput> {
+    const id = input.id.trim();
+    if (!id) {
+      throw new Error('Geçersiz galeri öğesi kimliği.');
+    }
+    const items = await this.engine.listGallery();
+    const item = items.find((entry) => entry.id === id);
+    if (!item) {
+      throw new Error('Galeri öğesi bulunamadı.');
+    }
+    const outputDir = this.deps.getOutputDir
+      ? this.deps.getOutputDir()
+      : this.engine.getOutputDir();
+    const safePath = assertPathInsideMediaStudioOutputDir(item.filePath, outputDir);
+    const realOutputDir = await fsRealpath(outputDir).catch(() => resolve(outputDir));
+    let realPath: string;
+    try {
+      realPath = await fsRealpath(safePath);
+    } catch {
+      throw new Error('Galeri dosyası diskte bulunamadı.');
+    }
+    assertPathInsideMediaStudioOutputDir(realPath, realOutputDir);
+
+    const info = await fsStat(realPath);
+    if (!info.isFile()) {
+      throw new Error('Galeri öğesi okunabilir bir dosya değil.');
+    }
+
+    const requestedOffset =
+      typeof input.offset === 'number' && Number.isFinite(input.offset)
+        ? Math.floor(input.offset)
+        : 0;
+    const safeOffset = Math.max(0, Math.min(requestedOffset, info.size));
+    const requestedMax =
+      typeof input.maxBytes === 'number' && Number.isFinite(input.maxBytes)
+        ? Math.floor(input.maxBytes)
+        : DEFAULT_GALLERY_MEDIA_CHUNK_BYTES;
+    const limit = Math.max(1024, Math.min(requestedMax, MEDIA_STUDIO_GALLERY_MAX_CHUNK_BYTES));
+    const chunkLen = Math.max(0, Math.min(limit, info.size - safeOffset));
+
+    const buf = Buffer.alloc(chunkLen);
+    let bytesRead = 0;
+    if (chunkLen > 0) {
+      const fh = await fsOpen(realPath, 'r');
+      try {
+        while (bytesRead < chunkLen) {
+          const { bytesRead: n } = await fh.read(
+            buf,
+            bytesRead,
+            chunkLen - bytesRead,
+            safeOffset + bytesRead
+          );
+          if (n === 0) break;
+          bytesRead += n;
+        }
+      } finally {
+        await fh.close();
+      }
+    }
+
+    return {
+      id: item.id,
+      name: item.fileName,
+      mimeType: item.mimeType || inferMediaMimeType(realPath, item.kind),
+      size: info.size,
+      offset: safeOffset,
+      base64: buf.subarray(0, bytesRead).toString('base64'),
+      eof: safeOffset + bytesRead >= info.size,
+      maxChunkBytes: MEDIA_STUDIO_GALLERY_MAX_CHUNK_BYTES,
+    };
   }
 
   async pickImage(): Promise<{ path: string | null }> {

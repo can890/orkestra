@@ -1,15 +1,35 @@
-import { WireError, type Controller, type WireFile } from '@orkestra/wire/rpc';
+import { createHash } from 'node:crypto';
+import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { join as joinPath } from 'node:path';
+import {
+  WireError,
+  type Controller,
+  type LiveSnapshot,
+  type LiveSource,
+  type LiveUpdate,
+  type WireFile,
+} from '@orkestra/wire/rpc';
 import { z } from 'zod';
+import {
+  colabAiFamilySchema,
+  colabGpuTierSchema,
+  colabQwenVariantSchema,
+} from '@core/features/agents/api/contract';
 import {
   MAX_LOOP_INTERVAL_MS,
   MAX_LOOP_MAX_RUNS,
   MIN_LOOP_INTERVAL_MS,
 } from '@core/features/conversations/api/conversation-loop';
+import {
+  mediaStudioModeSchema,
+  mediaStudioPresetIdSchema,
+} from '@core/features/media-studio/api/model';
 import { TEAM_EFFORT_LEVELS } from '@core/features/orchestra/api/orchestra-team-blueprint';
 import {
   HEY_SOVRA_MAX_ATTACHMENT_BASE64_CHARS,
   HEY_SOVRA_MAX_ATTACHMENT_TEXT_CHARS,
   HEY_SOVRA_MAX_ATTACHMENTS,
+  heySovraSpeakerLockStrictnessSchema,
   heySovraSuppressDaemonInputSchema,
   heySovraSyncSnapshotSchema,
 } from '@core/features/hey-sovra/api/contract';
@@ -17,8 +37,10 @@ import {
   phoneHelloInputSchema,
   phoneRespondInputSchema,
 } from '@core/features/phone-control/api/contract';
+import { issueProviderIdSchema } from '@core/primitives/linked-issues/api';
 import { sidebarSnoozeInput } from '@core/primitives/mementos/api';
 import {
+  defaultRemoteMediaCacheDir,
   sanitizeRemoteHistoryResult,
   wrapLiveSourceForRemote,
   type RemotePayloadGuardOptions,
@@ -39,6 +61,29 @@ import {
 type Guard = (input: unknown) => string | null;
 
 const conversationIdInput = z.object({ conversationId: z.string().min(1).max(256) });
+const MOBILE_IMAGE_MAX_BYTES = 512 * 1024;
+const MOBILE_IMAGE_MAX_BASE64_CHARS = 699_056;
+const MOBILE_FILE_MAX_BYTES = 2 * 1024 * 1024;
+const MOBILE_FILE_MAX_BASE64_CHARS = 2_796_204;
+
+const MOBILE_FILE_MIME_TYPES = [
+  'application/pdf',
+  'text/plain',
+  'text/markdown',
+  'text/csv',
+  'application/json',
+  'text/html',
+  'text/xml',
+  'text/javascript',
+  'text/typescript',
+  'text/css',
+  'audio/mpeg',
+  'audio/wav',
+  'audio/mp4',
+  'audio/ogg',
+  'audio/webm',
+] as const;
+
 const mobileImage = z
   .object({
     name: z
@@ -50,7 +95,23 @@ const mobileImage = z
     data: z
       .string()
       .min(4)
-      .max(349_528)
+      .max(MOBILE_IMAGE_MAX_BASE64_CHARS)
+      .regex(/^[A-Za-z0-9+/]+={0,2}$/),
+  })
+  .strict();
+
+const mobileFile = z
+  .object({
+    name: z
+      .string()
+      .min(1)
+      .max(120)
+      .regex(/^[^/\\\u0000-\u001f]+$/u),
+    mimeType: z.enum(MOBILE_FILE_MIME_TYPES),
+    data: z
+      .string()
+      .min(4)
+      .max(MOBILE_FILE_MAX_BASE64_CHARS)
       .regex(/^[A-Za-z0-9+/]+={0,2}$/),
   })
   .strict();
@@ -61,15 +122,20 @@ const sendPromptInput = z.object({
   prompt: z
     .object({
       text: z.string().max(100_000),
-      // Mobil görseller yalnızca aşağıdaki kısıtlı bayt alanıyla alınır.
+      // Mobil görseller ve dosyalar yalnızca aşağıdaki kısıtlı bayt alanlarıyla alınır.
       hiddenContext: z.undefined().optional(),
       attachments: z.array(z.never()).max(0).optional(),
       mobileDelivery: z.literal(true).optional(),
-      mobileImages: z.array(mobileImage).min(1).max(2).optional(),
+      mobileImages: z.array(mobileImage).min(1).max(4).optional(),
+      mobileFiles: z.array(mobileFile).min(1).max(3).optional(),
     })
     .strict()
-    .refine((prompt) => Boolean(prompt.text.trim() || prompt.mobileImages?.length))
-    .refine((prompt) => !prompt.mobileImages || prompt.mobileDelivery === true),
+    .refine((prompt) =>
+      Boolean(prompt.text.trim() || prompt.mobileImages?.length || prompt.mobileFiles?.length)
+    )
+    .refine(
+      (prompt) => (!prompt.mobileImages && !prompt.mobileFiles) || prompt.mobileDelivery === true
+    ),
   placement: z.enum(['auto', 'queue', 'steer']).optional(),
 });
 const loadHistoryInput = z.object({
@@ -77,7 +143,64 @@ const loadHistoryInput = z.object({
   before: z.number().int().optional(),
   limit: z.number().int().min(1).max(200),
 });
-// Telefon kendi sıraya aldığı mesajı silebilir ya da "Şimdi gönder" ile öne alabilir.
+// Telefon sıradaki mesajı yerinde düzenleyebilir, silebilir ya da öne alabilir.
+const editQueuedPromptInput = z.union([
+  z
+    .object({
+      conversationId: z.string().min(1).max(256),
+      id: z.string().min(1).max(256),
+      input: z
+        .object({
+          text: z.string().trim().min(1).max(100_000),
+          hiddenContext: z.undefined().optional(),
+          attachments: z.array(z.never()).max(0).optional(),
+        })
+        .strict(),
+    })
+    .strict(),
+  z
+    .object({
+      conversationId: z.string().min(1).max(256),
+      id: z.string().min(1).max(256),
+      text: z.string().trim().min(1).max(100_000),
+    })
+    .strict(),
+]);
+const renameConversationInput = z
+  .object({
+    conversationId: z.string().min(1).max(256),
+    name: z.string().trim().min(1).max(200),
+  })
+  .strict();
+const moveTaskToProjectInput = z
+  .object({
+    taskId: z.string().min(1).max(256),
+    toProjectId: z.string().min(1).max(256),
+    chatTitle: z.string().trim().min(1).max(200).optional(),
+    createdProject: z.boolean().optional(),
+  })
+  .strict();
+const renameTaskRemoteInput = z.union([
+  z
+    .object({
+      key: z.object({ projectId: z.string().min(1).max(256) }).strict(),
+      input: z
+        .object({
+          taskId: z.string().min(1).max(256),
+          newName: z.string().trim().min(1).max(200),
+        })
+        .strict(),
+      mutationId: z.string().min(1).max(128).optional(),
+    })
+    .strict(),
+  z
+    .object({
+      projectId: z.string().min(1).max(256),
+      taskId: z.string().min(1).max(256),
+      newName: z.string().trim().min(1).max(200),
+    })
+    .strict(),
+]);
 const deleteQueuedPromptInput = z
   .object({ conversationId: z.string().min(1).max(256), id: z.string().min(1).max(256) })
   .strict();
@@ -476,6 +599,13 @@ const searchMessagesRemoteInput = z
 
 const projectMemoryGetStateInput = z.object({ projectId: z.string().min(1).max(256) }).strict();
 
+const projectMemoryCleanNameSchema = z
+  .string()
+  .min(1)
+  .max(128)
+  .regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/)
+  .refine((name) => !name.includes('..'));
+
 const projectMemoryReadInput = z
   .object({
     projectId: z.string().min(1).max(256),
@@ -483,10 +613,582 @@ const projectMemoryReadInput = z
   })
   .strict();
 
+const projectMemorySetEnabledInput = z
+  .object({
+    projectId: z.string().min(1).max(256),
+    enabled: z.boolean(),
+  })
+  .strict();
+
+const projectMemoryWriteInput = z
+  .object({
+    projectId: z.string().min(1).max(256),
+    name: projectMemoryCleanNameSchema,
+    description: z.string().trim().min(1).max(400),
+    content: z.string().max(24_000),
+  })
+  .strict();
+
+const projectMemoryRemoveInput = z
+  .object({
+    projectId: z.string().min(1).max(256),
+    name: projectMemoryCleanNameSchema,
+  })
+  .strict();
+
 const subagentRoutingPreviewInput = z
   .object({ refresh: z.boolean().optional() })
   .strict()
   .optional();
+
+// Colab yeni nesil çalışma alanları ve Medya Stüdyosu sıkı uzak erişim şemaları
+const colabWorkStartRemoteInput = z
+  .object({
+    gpu: colabGpuTierSchema,
+    account: z.string().min(1).max(32).optional(),
+    slotId: z.string().min(1).max(64).optional(),
+    add: z.boolean().optional(),
+  })
+  .strict();
+
+const colabWorkCloseRemoteInput = z
+  .object({
+    slotId: z.string().min(1).max(64),
+    moveJobsTo: z.string().min(1).max(64).nullable().optional(),
+  })
+  .strict();
+
+const colabWorkSlotIdRemoteInput = z
+  .object({
+    slotId: z.string().min(1).max(64),
+  })
+  .strict();
+
+const colabWorkAdoptRemoteInput = z
+  .object({ stopAi: z.boolean().optional() })
+  .strict()
+  .optional();
+
+const colabWorkShareMainRemoteInput = z.object({ shared: z.boolean() }).strict();
+
+const colabAssignMediaRemoteInput = z
+  .object({ presetId: z.string().min(1).max(64).optional() })
+  .strict()
+  .optional();
+
+const mediaStudioMobileImageSchema = z
+  .object({
+    name: z
+      .string()
+      .min(1)
+      .max(120)
+      .regex(/^[^/\\\u0000-\u001f]+$/u),
+    mimeType: z.enum(['image/png', 'image/jpeg', 'image/webp']),
+    data: z
+      .string()
+      .min(4)
+      .max(MOBILE_IMAGE_MAX_BASE64_CHARS)
+      .regex(/^[A-Za-z0-9+/]+={0,2}$/),
+  })
+  .strict();
+
+const mediaStudioStatusRemoteInput = z
+  .object({
+    workspace: z.string().min(1).max(64).optional(),
+    refresh: z.boolean().optional(),
+  })
+  .strict()
+  .optional();
+
+const mediaStudioBootstrapRemoteInput = z
+  .object({
+    workspace: z.string().min(1).max(64).optional(),
+    spawnDedicatedGpu: colabGpuTierSchema.optional(),
+    pauseAiIfNeeded: z.boolean().optional(),
+  })
+  .strict()
+  .optional();
+
+const mediaStudioStopServerRemoteInput = z
+  .object({
+    workspace: z.string().min(1).max(64).optional(),
+  })
+  .strict()
+  .optional();
+
+const mediaStudioAssignMainRemoteInput = z
+  .object({
+    presetId: mediaStudioPresetIdSchema.optional(),
+  })
+  .strict()
+  .optional();
+
+const mediaStudioToggleAiRemoteInput = z
+  .object({
+    action: z.enum(['pause', 'resume']),
+  })
+  .strict();
+
+const mediaStudioDownloadPresetRemoteInput = z
+  .object({
+    presetId: mediaStudioPresetIdSchema,
+    includeFastLora: z.boolean().optional(),
+    workspace: z.string().min(1).max(64).optional(),
+  })
+  .strict();
+
+const mediaStudioDeletePresetRemoteInput = z
+  .object({
+    presetId: mediaStudioPresetIdSchema,
+    workspace: z.string().min(1).max(64).optional(),
+    keepFilesFor: z.array(mediaStudioPresetIdSchema).max(9).optional(),
+  })
+  .strict();
+
+// Ham disk yolları (referenceImagePaths, startImagePath, endImagePath) uzak yüzeyde kesinlikle kapalıdır.
+const mediaStudioGenerateRemoteInput = z
+  .object({
+    mode: mediaStudioModeSchema,
+    presetId: mediaStudioPresetIdSchema,
+    prompt: z.string().trim().min(1).max(8_000),
+    negativePrompt: z.string().max(4_000).optional(),
+    width: z.number().int().min(256).max(2048),
+    height: z.number().int().min(256).max(2048),
+    steps: z.number().int().min(1).max(100).optional(),
+    cfg: z.number().min(0.5).max(20).optional(),
+    seed: z.number().int().optional(),
+    useFastLora: z.boolean().optional(),
+    frames: z.number().int().min(17).max(161).optional(),
+    fps: z.number().int().min(8).max(60).optional(),
+    shift: z.number().min(1).max(20).optional(),
+    loras: z
+      .array(
+        z
+          .object({
+            name: z.string().min(1).max(256),
+            strength: z.number().min(0).max(2).optional(),
+          })
+          .strict()
+      )
+      .max(4)
+      .optional(),
+    workspace: z.string().min(1).max(64).optional(),
+    mobileReferenceImages: z.array(mediaStudioMobileImageSchema).min(1).max(2).optional(),
+    mobileStartImage: mediaStudioMobileImageSchema.optional(),
+  })
+  .strict();
+
+const mediaStudioCancelGenerationRemoteInput = z
+  .object({
+    jobId: z.string().min(1).max(256).optional(),
+  })
+  .strict()
+  .optional();
+
+const mediaStudioDeleteGalleryItemRemoteInput = z
+  .object({
+    id: z.string().min(1).max(256),
+  })
+  .strict();
+
+const mediaStudioReadGalleryMediaRemoteInput = z
+  .object({
+    id: z.string().min(1).max(256),
+    offset: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).optional(),
+    maxBytes: z
+      .number()
+      .int()
+      .min(1024)
+      .max(8 * 1024 * 1024)
+      .optional(),
+  })
+  .strict();
+
+// Git yazma ve PR aksiyonları (force push, amend, noVerify ve bypassRequirements kapalı)
+const remoteGitFilePath = z
+  .string()
+  .min(1)
+  .max(1024)
+  .regex(/^(?!\/)(?!.*(?:^|\/)\.\.(?:\/|$))[^\\\u0000-\u001f]+$/u);
+
+const sourceControlStagePathsRemoteInput = z.union([
+  z
+    .object({
+      key: z.object({ workspaceId: z.string().min(1).max(256) }).strict(),
+      input: z.object({ paths: z.array(remoteGitFilePath).min(1).max(500) }).strict(),
+      mutationId: z.string().min(1).max(128).optional(),
+    })
+    .strict(),
+  z
+    .object({
+      workspaceId: z.string().min(1).max(256),
+      paths: z.array(remoteGitFilePath).min(1).max(500),
+    })
+    .strict(),
+]);
+
+const sourceControlStageAllRemoteInput = z.union([
+  z
+    .object({
+      key: z.object({ workspaceId: z.string().min(1).max(256) }).strict(),
+      input: z.object({}).strict().optional(),
+      mutationId: z.string().min(1).max(128).optional(),
+    })
+    .strict(),
+  z.object({ workspaceId: z.string().min(1).max(256) }).strict(),
+]);
+
+// amend, noVerify ve diğer commit seçenekleri uzak oturumda kesinlikle kapalıdır.
+const sourceControlCommitRemoteInput = z.union([
+  z
+    .object({
+      key: z.object({ workspaceId: z.string().min(1).max(256) }).strict(),
+      input: z.object({ message: z.string().trim().min(1).max(8_000) }).strict(),
+      mutationId: z.string().min(1).max(128).optional(),
+    })
+    .strict(),
+  z
+    .object({
+      workspaceId: z.string().min(1).max(256),
+      message: z.string().trim().min(1).max(8_000),
+    })
+    .strict(),
+]);
+
+// force, forceWithLease ve credentials uzak oturumda kesinlikle kapalıdır.
+const sourceControlPushStartRemoteInput = z
+  .object({
+    workspaceId: z.string().min(1).max(256),
+    options: z
+      .object({
+        remote: z.string().trim().min(1).max(128).optional(),
+      })
+      .strict()
+      .optional(),
+  })
+  .strict();
+
+const sourceControlPushCancelRemoteInput = z
+  .object({
+    jobId: z.string().min(1).max(256),
+  })
+  .strict();
+
+const pullRequestRepoUrlSchema = z.string().trim().min(1).max(2048);
+const pullRequestMergeStrategyRemoteSchema = z.enum(['merge', 'squash', 'rebase']);
+
+const pullRequestsGetForHeadRemoteInput = z
+  .object({
+    repositoryUrl: pullRequestRepoUrlSchema,
+    headRepositoryUrl: pullRequestRepoUrlSchema,
+    headRefName: z.string().trim().min(1).max(256),
+  })
+  .strict();
+
+const pullRequestsGetByUrlRemoteInput = z
+  .object({
+    repositoryUrl: pullRequestRepoUrlSchema,
+    url: z.string().trim().min(1).max(2048),
+  })
+  .strict();
+
+const pullRequestsCreateRemoteInput = z
+  .object({
+    repositoryUrl: pullRequestRepoUrlSchema,
+    headRepositoryUrl: pullRequestRepoUrlSchema.optional(),
+    head: z.string().trim().min(1).max(256),
+    base: z.string().trim().min(1).max(256),
+    title: z.string().trim().min(1).max(300),
+    body: z.string().max(64_000).optional(),
+    draft: z.boolean(),
+  })
+  .strict();
+
+const pullRequestsMarkReadyRemoteInput = z
+  .object({
+    repositoryUrl: pullRequestRepoUrlSchema,
+    number: z.number().int().positive().max(10_000_000),
+  })
+  .strict();
+
+// bypassRequirements uzak oturumda bilerek kapalıdır.
+const pullRequestsMergeRemoteInput = z
+  .object({
+    repositoryUrl: pullRequestRepoUrlSchema,
+    number: z.number().int().positive().max(10_000_000),
+    options: z
+      .object({
+        strategy: pullRequestMergeStrategyRemoteSchema,
+        commitHeadOid: z
+          .string()
+          .regex(/^[0-9a-f]{40,64}$/i)
+          .optional(),
+      })
+      .strict(),
+  })
+  .strict();
+
+const pullRequestsSetAutoMergeRemoteInput = z
+  .object({
+    repositoryUrl: pullRequestRepoUrlSchema,
+    number: z.number().int().positive().max(10_000_000),
+    enabled: z.boolean(),
+    strategy: pullRequestMergeStrategyRemoteSchema,
+  })
+  .strict();
+
+// Otomasyonlar (yalnızca listeleme, çalıştırma, iptal ve sahiplenme; create/update/delete/webhook kapalı)
+const automationsListRemoteInput = z
+  .object({ projectId: z.string().min(1).max(256).optional() })
+  .strict()
+  .optional();
+
+const automationsListRunsRemoteInput = z
+  .object({
+    projectId: z.string().min(1).max(256),
+    automationId: z.string().min(1).max(256),
+    status: z
+      .enum([
+        'scheduled',
+        'queued',
+        'provisioning_workspace',
+        'starting_session',
+        'done',
+        'failed',
+        'skipped',
+        'cancelled',
+      ])
+      .optional(),
+    before: z.number().int().positive().optional(),
+    limit: z.number().int().min(1).max(100).optional(),
+  })
+  .strict();
+
+const automationsStartRunRemoteInput = z
+  .object({
+    projectId: z.string().min(1).max(256),
+    automationId: z.string().min(1).max(256),
+  })
+  .strict();
+
+const automationsCancelRunRemoteInput = z
+  .object({
+    projectId: z.string().min(1).max(256),
+    automationId: z.string().min(1).max(256),
+    runId: z.string().min(1).max(256),
+  })
+  .strict();
+
+const automationsAdoptRunRemoteInput = z
+  .object({
+    automationId: z.string().min(1).max(256),
+    runId: z.string().min(1).max(256),
+  })
+  .strict();
+
+// Kod iş akışları (hooks ve openFolder kapalı; status.folder temizlenir)
+const codeWorkflowsListRunsRemoteInput = z
+  .object({ limit: z.number().int().min(1).max(200).optional() })
+  .strict()
+  .optional();
+
+const codeWorkflowsStartRemoteInput = z
+  .object({
+    workflow: z.string().min(1).max(256),
+    input: z.string().max(100_000),
+    key: z.string().max(500).optional(),
+  })
+  .strict();
+
+const codeWorkflowsAnswerRemoteInput = z
+  .object({
+    runId: z.string().min(1).max(256),
+    name: z.string().min(1).max(256),
+    choice: z.string().min(1).max(500),
+    reason: z.string().max(4000).optional(),
+  })
+  .strict();
+
+const codeWorkflowsRunIdRemoteInput = z
+  .object({
+    runId: z.string().min(1).max(256),
+  })
+  .strict();
+
+const codeWorkflowsCancelRemoteInput = z
+  .object({
+    runId: z.string().min(1).max(256),
+    reason: z.string().max(1000).optional(),
+  })
+  .strict();
+
+// İstem kütüphanesi (en çok 100 istem)
+const promptLibraryUpdateRemoteInput = z
+  .object({
+    prompts: z
+      .array(
+        z
+          .object({
+            id: z.string().trim().min(1).max(128),
+            title: z.string().trim().min(1).max(200),
+            prompt: z.string().trim().min(1).max(16_000),
+          })
+          .strict()
+      )
+      .max(100),
+  })
+  .strict();
+
+// Atlas, maliyet/kredi, önizleme sunucuları, ağ paylaşımları, issue'lar ve uzak makine sağlığı
+const atlasGetStatusRemoteInput = z
+  .object({ refresh: z.boolean().optional() })
+  .strict()
+  .optional();
+
+const atlasSearchRemoteInput = z
+  .object({
+    query: z.string().trim().min(1).max(400),
+    limit: z.number().int().min(1).max(20).optional(),
+  })
+  .strict();
+
+const atlasProjectHistoryRemoteInput = z
+  .object({ projectId: z.string().min(1).max(256) })
+  .strict();
+
+const atlasSetSkippedRemoteInput = z
+  .object({
+    conversationId: z.string().min(1).max(256),
+    skipped: z.boolean(),
+  })
+  .strict();
+
+const remoteHostRefSchema = z.discriminatedUnion('type', [
+  z.object({ type: z.literal('local'), id: z.literal('local') }).strict(),
+  z
+    .object({
+      type: z.literal('remote'),
+      id: z
+        .string()
+        .min(1)
+        .max(128)
+        .refine((id) => !id.includes('\0')),
+    })
+    .strict(),
+]);
+
+const usageLimitsConsumeResetCreditRemoteInput = z
+  .object({
+    host: remoteHostRefSchema,
+    providerId: z.string().min(1).max(64),
+    creditId: z.string().min(1).max(256).optional(),
+    idempotencyKey: z.string().min(1).max(128).optional(),
+  })
+  .strict();
+
+const usageLimitsGetLedgerSummaryRemoteInput = z
+  .object({ rangeDays: z.number().int().min(1).max(90).optional() })
+  .strict()
+  .optional();
+
+const previewServersListRemoteInput = z
+  .object({
+    projectId: z.string().min(1).max(256),
+    workspaceId: z.string().min(1).max(256),
+  })
+  .strict();
+
+const previewServerIdRemoteInput = z.object({ id: z.string().min(1).max(256) }).strict();
+
+const ARTIFACT_SHARE_REMOTE_MAX_TOTAL_BYTES = 5 * 1024 * 1024;
+const artifactShareRelPathSchema = z
+  .string()
+  .min(1)
+  .max(256)
+  .regex(/^(?!\/)(?!.*(?:^|\/)\.\.(?:\/|$))[^\\\u0000-\u001f]+$/u);
+
+const artifactSharesCreateRemoteInput = z
+  .object({
+    name: z.string().trim().min(1).max(200),
+    entry: artifactShareRelPathSchema,
+    files: z
+      .array(
+        z
+          .object({
+            path: artifactShareRelPathSchema,
+            base64: z
+              .string()
+              .max(Math.ceil((ARTIFACT_SHARE_REMOTE_MAX_TOTAL_BYTES * 4) / 3) + 4)
+              .regex(/^[A-Za-z0-9+/]*={0,2}$/),
+          })
+          .strict()
+      )
+      .min(1)
+      .max(20),
+  })
+  .strict()
+  .refine((payload) => {
+    let totalBytes = 0;
+    for (const file of payload.files) {
+      totalBytes += Buffer.from(file.base64, 'base64').length;
+      if (totalBytes > ARTIFACT_SHARE_REMOTE_MAX_TOTAL_BYTES) return false;
+    }
+    return true;
+  });
+
+const artifactSharesRevokeRemoteInput = z.object({ id: z.string().min(1).max(256) }).strict();
+
+// projectPath bilerek dışarıda bırakılır: uzak istemci ham disk yolu geçiremez.
+const issueQueryOptsRemoteSchema = z
+  .object({
+    accountContext: z.string().min(1).max(256).optional(),
+    limit: z.number().int().min(1).max(100).optional(),
+    projectId: z.string().min(1).max(256).optional(),
+    remote: z.string().min(1).max(256).optional(),
+    repositoryUrl: z.string().min(1).max(2048).optional(),
+  })
+  .strict();
+
+const issuesListRemoteInput = z
+  .object({
+    provider: issueProviderIdSchema,
+    options: issueQueryOptsRemoteSchema,
+  })
+  .strict();
+
+const issuesSearchRemoteInput = z
+  .object({
+    provider: issueProviderIdSchema,
+    options: issueQueryOptsRemoteSchema
+      .extend({ searchTerm: z.string().trim().min(1).max(400) })
+      .strict(),
+  })
+  .strict();
+
+const issuesGetContextRemoteInput = z
+  .object({
+    provider: issueProviderIdSchema,
+    options: issueQueryOptsRemoteSchema
+      .extend({
+        identifier: z.string().trim().min(1).max(256),
+        accountId: z.string().min(1).max(256).optional(),
+        issueUrl: z.string().min(1).max(2048).optional(),
+      })
+      .strict(),
+  })
+  .strict();
+
+const machinesGetMetricsRemoteInput = z
+  .object({ machineId: z.string().min(1).max(256).optional() })
+  .strict()
+  .optional();
+
+const heySovraVerifySpeakerRemoteInput = z
+  .object({
+    pcm16Base64: z.string().min(16).max(2_400_000),
+    sampleRate: z.number().int().min(8000).max(48000).optional(),
+  })
+  .strict();
 
 function sanitizeRemoteOrchestraSession(result: unknown): unknown {
   if (typeof result !== 'object' || result === null || Array.isArray(result)) return result;
@@ -509,6 +1211,226 @@ function sanitizeRemoteSubagentRoutingPreview(result: unknown): unknown {
   return {
     ...record,
     snapshotFile: '',
+  };
+}
+
+function sanitizeRemoteMediaStudioGalleryItem(item: unknown): unknown {
+  if (typeof item !== 'object' || item === null || Array.isArray(item)) return item;
+  const record = item as Record<string, unknown>;
+  if (!Object.hasOwn(record, 'filePath')) return item;
+  return { ...record, filePath: '' };
+}
+
+function sanitizeRemoteMediaStudioGallery(result: unknown): unknown {
+  if (!Array.isArray(result)) return result;
+  return result.map(sanitizeRemoteMediaStudioGalleryItem);
+}
+
+function sanitizeRemoteMediaStudioGenerationJob(result: unknown): unknown {
+  if (typeof result !== 'object' || result === null || Array.isArray(result)) return result;
+  const record = result as Record<string, unknown>;
+  if (!record['output']) return result;
+  return {
+    ...record,
+    output: sanitizeRemoteMediaStudioGalleryItem(record['output']),
+  };
+}
+
+function sanitizeRemoteMediaStudioStatus(result: unknown): unknown {
+  if (typeof result !== 'object' || result === null || Array.isArray(result)) return result;
+  const record = result as Record<string, unknown>;
+  if (!record['activeGeneration']) return result;
+  return {
+    ...record,
+    activeGeneration: sanitizeRemoteMediaStudioGenerationJob(record['activeGeneration']),
+  };
+}
+
+function sanitizeRemoteCodeWorkflowStatus(result: unknown): unknown {
+  if (typeof result !== 'object' || result === null || Array.isArray(result)) return result;
+  const record = result as Record<string, unknown>;
+  return {
+    ...record,
+    folder: '',
+  };
+}
+
+function sanitizeRemoteAtlasStatus(result: unknown): unknown {
+  if (typeof result !== 'object' || result === null || Array.isArray(result)) return result;
+  const record = result as Record<string, unknown>;
+  const settings = record['settings'];
+  const cli = record['cli'];
+  return {
+    ...record,
+    ...(typeof settings === 'object' && settings !== null && !Array.isArray(settings)
+      ? { settings: { ...(settings as Record<string, unknown>), executable: '' } }
+      : {}),
+    ...(typeof cli === 'object' && cli !== null && !Array.isArray(cli)
+      ? { cli: { ...(cli as Record<string, unknown>), executable: null } }
+      : {}),
+  };
+}
+
+/** Uzak istemciye yalnızca makine kimliği, görünen ad ve host adı verilir; tüm SSH sırları soyulur. */
+function sanitizeRemoteMachinesResult(result: unknown): unknown {
+  if (!Array.isArray(result)) return result;
+  return result
+    .filter(
+      (item): item is Record<string, unknown> =>
+        typeof item === 'object' && item !== null && !Array.isArray(item)
+    )
+    .map((item) => ({
+      id: typeof item['id'] === 'string' ? item['id'] : '',
+      name: typeof item['name'] === 'string' ? item['name'] : '',
+      host: typeof item['host'] === 'string' ? item['host'] : '',
+    }));
+}
+
+function sanitizeRemoteStorageUsage(result: unknown): unknown {
+  if (typeof result !== 'object' || result === null || Array.isArray(result)) return result;
+  const record = result as Record<string, unknown>;
+  const categories = record['categories'];
+  if (!Array.isArray(categories)) return result;
+  return {
+    ...record,
+    categories: categories.map((category) => {
+      if (typeof category !== 'object' || category === null || Array.isArray(category)) {
+        return category;
+      }
+      return { ...(category as Record<string, unknown>), paths: [] };
+    }),
+  };
+}
+
+function sanitizeRemoteStorageCleanupReport(result: unknown): unknown {
+  if (typeof result !== 'object' || result === null || Array.isArray(result)) return result;
+  const record = result as Record<string, unknown>;
+  const entries = record['entries'];
+  if (!Array.isArray(entries)) return result;
+  return {
+    ...record,
+    entries: entries.map((entry) => {
+      if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) return entry;
+      const entryRecord = entry as Record<string, unknown>;
+      if (!Object.hasOwn(entryRecord, 'path')) return entry;
+      return { ...entryRecord, path: '' };
+    }),
+  };
+}
+
+function sanitizeLogHealthPayload(value: unknown, depth = 0): unknown {
+  if (depth > 16 || value === null || value === undefined || typeof value !== 'object') {
+    return value;
+  }
+  if (Array.isArray(value)) {
+    let changed = false;
+    const out = value.map((item) => {
+      const next = sanitizeLogHealthPayload(item, depth + 1);
+      if (next !== item) changed = true;
+      return next;
+    });
+    return changed ? out : value;
+  }
+  const record = value as Record<string, unknown>;
+  let changed = false;
+  const out: Record<string, unknown> = {};
+  for (const [key, entry] of Object.entries(record)) {
+    if (key === 'logFilePath') {
+      out[key] = null;
+      if (entry !== null) changed = true;
+      continue;
+    }
+    const next = sanitizeLogHealthPayload(entry, depth + 1);
+    out[key] = next;
+    if (next !== entry) changed = true;
+  }
+  return changed ? out : value;
+}
+
+function wrapLogHealthLiveSource(source: LiveSource): LiveSource {
+  return {
+    async snapshot(): Promise<LiveSnapshot<unknown>> {
+      const snap = await source.snapshot();
+      const nextData = sanitizeLogHealthPayload(snap.data);
+      return nextData === snap.data ? snap : { ...snap, data: nextData };
+    },
+    subscribe(cb, subscribeOptions) {
+      return source.subscribe((update: LiveUpdate) => {
+        const nextDelta = sanitizeLogHealthPayload(update.delta);
+        cb(nextDelta === update.delta ? update : { ...update, delta: nextDelta });
+      }, subscribeOptions);
+    },
+  };
+}
+
+/** Git uzak depo URL'lerindeki gömülü kimlik bilgisi / token'ı (user:pass@ veya token@) soyar. */
+function stripUrlCredentials(raw: string): string {
+  if (!raw.includes('@')) return raw;
+  try {
+    const parsed = new URL(raw);
+    if (
+      (parsed.protocol === 'http:' ||
+        parsed.protocol === 'https:' ||
+        parsed.protocol === 'ssh:' ||
+        parsed.protocol === 'git:') &&
+      (parsed.username || parsed.password)
+    ) {
+      parsed.username = '';
+      parsed.password = '';
+      return parsed.toString();
+    }
+  } catch {
+    // Standart olmayan URL biçimleri için güvenli regex yedeği
+  }
+  return raw.replace(/^([a-z][a-z0-9+.-]*:\/\/)[^/?#@\s]+@/i, '$1');
+}
+
+function sanitizeRemotesPayload(value: unknown, depth = 0): unknown {
+  if (depth > 16 || value === null || value === undefined || typeof value !== 'object') {
+    return value;
+  }
+  if (Array.isArray(value)) {
+    let changed = false;
+    const out = value.map((item) => {
+      const next = sanitizeRemotesPayload(item, depth + 1);
+      if (next !== item) changed = true;
+      return next;
+    });
+    return changed ? out : value;
+  }
+  const record = value as Record<string, unknown>;
+  let changed = false;
+  const out: Record<string, unknown> = {};
+  for (const [key, entry] of Object.entries(record)) {
+    if (
+      (key === 'url' || key === 'fetchUrl' || key === 'pushUrl') &&
+      typeof entry === 'string'
+    ) {
+      const sanitized = stripUrlCredentials(entry);
+      out[key] = sanitized;
+      if (sanitized !== entry) changed = true;
+      continue;
+    }
+    const next = sanitizeRemotesPayload(entry, depth + 1);
+    out[key] = next;
+    if (next !== entry) changed = true;
+  }
+  return changed ? out : value;
+}
+
+function wrapRemotesLiveSource(source: LiveSource): LiveSource {
+  return {
+    async snapshot(): Promise<LiveSnapshot<unknown>> {
+      const snap = await source.snapshot();
+      const nextData = sanitizeRemotesPayload(snap.data);
+      return nextData === snap.data ? snap : { ...snap, data: nextData };
+    },
+    subscribe(cb, subscribeOptions) {
+      return source.subscribe((update: LiveUpdate) => {
+        const nextDelta = sanitizeRemotesPayload(update.delta);
+        cb(nextDelta === update.delta ? update : { ...update, delta: nextDelta });
+      }, subscribeOptions);
+    },
   };
 }
 
@@ -628,7 +1550,7 @@ const heySovraTranscribePartialRemoteInput = z
   })
   .strict();
 
-/** Uzak (mobil) oturum Hey Sovra ayarlarında mobil sesli okuma, biten görev anonsu, Atlas, akıcı ses ve görev ajan ayarlarını değiştirebilir. */
+/** Uzak (mobil) oturum Hey Sovra ayarlarında mobil sesli okuma, biten görev anonsu, Atlas, akıcı ses, ses kilidi ve görev ajan ayarlarını değiştirebilir. */
 const heySovraSetSettingsRemoteInput = z
   .object({
     autoSpeakReplies: z.boolean().optional(),
@@ -637,6 +1559,8 @@ const heySovraSetSettingsRemoteInput = z
     atlasAccessEnabled: z.boolean().optional(),
     autoRelistenOnClarify: z.boolean().optional(),
     streamingTtsEnabled: z.boolean().optional(),
+    speakerLockEnabled: z.boolean().optional(),
+    speakerLockStrictness: heySovraSpeakerLockStrictnessSchema.optional(),
     dispatchProvider: z.string().min(1).max(64).nullable().optional(),
     dispatchModel: z.string().min(1).max(128).nullable().optional(),
     dispatchEffort: z.string().min(1).max(32).nullable().optional(),
@@ -652,6 +1576,8 @@ const heySovraSetSettingsRemoteInput = z
       input.atlasAccessEnabled !== undefined ||
       input.autoRelistenOnClarify !== undefined ||
       input.streamingTtsEnabled !== undefined ||
+      input.speakerLockEnabled !== undefined ||
+      input.speakerLockStrictness !== undefined ||
       input.dispatchProvider !== undefined ||
       input.dispatchModel !== undefined ||
       input.dispatchEffort !== undefined ||
@@ -675,6 +1601,8 @@ export const REMOTE_ALLOWED_PROCEDURES: Readonly<Record<string, Guard | null>> =
   'projects.ensureFreeChatProject': null,
   'tasks.createTask': guardWith(createTaskInput),
   'tasks.deleteTask': guardWith(deleteTaskRemoteInput),
+  'tasks.moveTaskToProject': guardWith(moveTaskToProjectInput),
+  'tasks.taskList.rename': guardWith(renameTaskRemoteInput),
   'mementos.getSidebarSnoozes': guardWith(z.undefined()),
   'mementos.patchSidebarSnooze': guardWith(sidebarSnoozeInput),
   // Sohbet listeleri ve yeni ACP sohbeti başlatma
@@ -682,6 +1610,7 @@ export const REMOTE_ALLOWED_PROCEDURES: Readonly<Record<string, Guard | null>> =
   'conversations.getConversationsForTask': null,
   'conversations.getConversationsForProject': null,
   'conversations.createConversation': guardWith(createConversationInput),
+  'conversations.renameConversation': guardWith(renameConversationInput),
   'conversations.markConversationSeen': guardWith(conversationIdInput),
   'conversations.readMediaPreview': guardWith(readMediaPreviewInput),
   // Sohbeti sürdürme: oturumu bağla, geçmiş, prompt, iptal, yapılandırma, alt ajan ve devir
@@ -696,6 +1625,7 @@ export const REMOTE_ALLOWED_PROCEDURES: Readonly<Record<string, Guard | null>> =
   'conversations.acp.attach': guardWith(conversationIdInput),
   'conversations.acp.loadHistory': guardWith(loadHistoryInput),
   'conversations.acp.sendPrompt': guardWith(sendPromptInput),
+  'conversations.acp.editQueuedPrompt': guardWith(editQueuedPromptInput),
   'conversations.acp.cancelTurn': guardWith(conversationIdInput),
   'conversations.acp.deleteQueuedPrompt': guardWith(deleteQueuedPromptInput),
   'conversations.acp.changeQueuePromptOrder': guardWith(changeQueuePromptOrderInput),
@@ -730,7 +1660,21 @@ export const REMOTE_ALLOWED_PROCEDURES: Readonly<Record<string, Guard | null>> =
   'conversations.workflows.listRuns': guardWith(workflowListRunsInput),
   'conversations.workflows.startRun': guardWith(startWorkflowRunInput),
   'conversations.workflows.cancelRun': guardWith(cancelWorkflowRunInput),
-  // Ajan listesi, temizlenmiş model kataloğu, bağlı hesaplar ve kullanım limitleri (salt okunur)
+  // Kod iş akışları (hooks ve openFolder kapalı; status.folder temizlenir)
+  'conversations.codeWorkflows.status': guardWith(z.undefined()),
+  'conversations.codeWorkflows.listRuns': guardWith(codeWorkflowsListRunsRemoteInput),
+  'conversations.codeWorkflows.start': guardWith(codeWorkflowsStartRemoteInput),
+  'conversations.codeWorkflows.answer': guardWith(codeWorkflowsAnswerRemoteInput),
+  'conversations.codeWorkflows.pause': guardWith(codeWorkflowsRunIdRemoteInput),
+  'conversations.codeWorkflows.resume': guardWith(codeWorkflowsRunIdRemoteInput),
+  'conversations.codeWorkflows.cancel': guardWith(codeWorkflowsCancelRemoteInput),
+  // Otomasyonlar (yalnızca listeleme, çalıştırma, iptal ve sahiplenme; webhook ve yazma kapalı)
+  'automations.list': guardWith(automationsListRemoteInput),
+  'automations.listRuns': guardWith(automationsListRunsRemoteInput),
+  'automations.startRun': guardWith(automationsStartRunRemoteInput),
+  'automations.cancelRun': guardWith(automationsCancelRunRemoteInput),
+  'automations.adoptRun': guardWith(automationsAdoptRunRemoteInput),
+  // Ajan listesi, temizlenmiş model kataloğu, bağlı hesaplar, Colab çalışma alanları ve kullanım limitleri
   'agents.listMetadata': null,
   'agents.listRemoteCatalog': guardWith(z.undefined()),
   'agents.accountUsage': null,
@@ -744,16 +1688,33 @@ export const REMOTE_ALLOWED_PROCEDURES: Readonly<Record<string, Guard | null>> =
       .optional()
   ),
   'agents.colabQwenStart': guardWith(
-    z.object({ variant: z.enum(['original', 'uncensored']).optional() }).strict().optional()
+    z
+      .object({
+        variant: colabQwenVariantSchema.optional(),
+        family: colabAiFamilySchema.optional(),
+        gpu: colabGpuTierSchema.optional(),
+        account: z.string().min(1).max(32).optional(),
+      })
+      .strict()
+      .optional()
   ),
   'agents.colabQwenStop': guardWith(z.undefined()),
   'agents.colabAiStop': guardWith(z.undefined()),
   'agents.colabAiStart': guardWith(
-    z.object({ variant: z.enum(['original', 'uncensored']).optional() }).strict().optional()
+    z
+      .object({
+        variant: colabQwenVariantSchema.optional(),
+        family: colabAiFamilySchema.optional(),
+      })
+      .strict()
+      .optional()
   ),
   'agents.colabComputeStart': guardWith(
     z
-      .object({ gpu: z.enum(['G4', 'H100', 'A100', 'L4', 'T4', 'CPU']).optional() })
+      .object({
+        gpu: colabGpuTierSchema.optional(),
+        account: z.string().min(1).max(32).optional(),
+      })
       .strict()
       .optional()
   ),
@@ -761,21 +1722,67 @@ export const REMOTE_ALLOWED_PROCEDURES: Readonly<Record<string, Guard | null>> =
     z
       .object({
         autoOffloadEnabled: z.boolean().optional(),
-        computeIdleTimeoutMinutes: z.number().int().min(5).max(240).optional(),
-        aiIdleTimeoutMinutes: z.number().int().min(5).max(120).optional(),
+        computeIdleTimeoutMinutes: z.number().int().min(5).max(720).optional(),
+        aiIdleTimeoutMinutes: z.number().int().min(5).max(720).optional(),
       })
       .strict()
   ),
+  'agents.colabWorkStart': guardWith(colabWorkStartRemoteInput),
+  'agents.colabWorkClose': guardWith(colabWorkCloseRemoteInput),
+  'agents.colabWorkSetDefault': guardWith(colabWorkSlotIdRemoteInput),
+  'agents.colabWorkDismiss': guardWith(colabWorkSlotIdRemoteInput),
+  'agents.colabWorkspaceJobs': guardWith(z.undefined()),
+  'agents.colabWorkStop': guardWith(z.undefined()),
+  'agents.colabWorkAdopt': guardWith(colabWorkAdoptRemoteInput),
+  'agents.colabWorkShareMain': guardWith(colabWorkShareMainRemoteInput),
+  'agents.colabWorkToMain': guardWith(z.undefined()),
+  'agents.colabAssignMedia': guardWith(colabAssignMediaRemoteInput),
+  // Medya Stüdyosu (pickImage, revealOutput, openComfyUi, downloadCustomLora kapalı)
+  'mediaStudio.catalog': guardWith(z.undefined()),
+  'mediaStudio.status': guardWith(mediaStudioStatusRemoteInput),
+  'mediaStudio.bootstrap': guardWith(mediaStudioBootstrapRemoteInput),
+  'mediaStudio.stopServer': guardWith(mediaStudioStopServerRemoteInput),
+  'mediaStudio.assignMainMachine': guardWith(mediaStudioAssignMainRemoteInput),
+  'mediaStudio.toggleAiOnMain': guardWith(mediaStudioToggleAiRemoteInput),
+  'mediaStudio.downloadPreset': guardWith(mediaStudioDownloadPresetRemoteInput),
+  'mediaStudio.deletePreset': guardWith(mediaStudioDeletePresetRemoteInput),
+  'mediaStudio.generate': guardWith(mediaStudioGenerateRemoteInput),
+  'mediaStudio.cancelGeneration': guardWith(mediaStudioCancelGenerationRemoteInput),
+  'mediaStudio.listGallery': guardWith(z.undefined()),
+  'mediaStudio.deleteGalleryItem': guardWith(mediaStudioDeleteGalleryItemRemoteInput),
+  'mediaStudio.readGalleryMedia': guardWith(mediaStudioReadGalleryMediaRemoteInput),
+  // Kullanım limitleri, sıfırlama kredisi ve maliyet defteri (clearLedger/recordUsage kapalı)
   'usageLimits.get': null,
-  // Kurulu yetenekler (temizlenmiş salt okunur özet), genel mesaj araması, proje hafızası ve alt ajan yönlendirme önizlemesi
+  'usageLimits.consumeResetCredit': guardWith(usageLimitsConsumeResetCreditRemoteInput),
+  'usageLimits.getLedgerSummary': guardWith(usageLimitsGetLedgerSummaryRemoteInput),
+  'usageLimits.getConversationStats': guardWith(conversationIdInput.strict()),
+  // Kurulu yetenekler, arama, istem kütüphanesi, proje hafızası, Atlas ve alt ajan yönlendirme
   'skills.listRemoteInstalled': guardWith(z.undefined()),
   'search.searchMessages': guardWith(searchMessagesRemoteInput),
+  'promptLibrary.get': guardWith(z.undefined()),
+  'promptLibrary.update': guardWith(promptLibraryUpdateRemoteInput),
   'projectMemory.getState': guardWith(projectMemoryGetStateInput),
   'projectMemory.read': guardWith(projectMemoryReadInput),
+  'projectMemory.setEnabled': guardWith(projectMemorySetEnabledInput),
+  'projectMemory.write': guardWith(projectMemoryWriteInput),
+  'projectMemory.remove': guardWith(projectMemoryRemoveInput),
+  'atlas.getStatus': guardWith(atlasGetStatusRemoteInput),
+  'atlas.search': guardWith(atlasSearchRemoteInput),
+  'atlas.projectHistory': guardWith(atlasProjectHistoryRemoteInput),
+  'atlas.writeCard': guardWith(conversationIdInput.strict()),
+  'atlas.conversationState': guardWith(conversationIdInput.strict()),
+  'atlas.setSkipped': guardWith(atlasSetSkippedRemoteInput),
   'subagentRouting.preview': guardWith(subagentRoutingPreviewInput),
-  // Git değişen dosyalar ve hunk görünümü (salt okunur)
+  // Git değişen dosyalar, hunk, güvenli stage/commit/push (force/amend/noVerify kapalı) ve PR aksiyonları
   'sourceControl.checkout.getChangedFiles': guardWith(changedFilesInput),
   'sourceControl.checkout.getFileHunks': guardWith(fileHunksInput),
+  'sourceControl.checkout.model.stage': guardWith(sourceControlStagePathsRemoteInput),
+  'sourceControl.checkout.model.unstage': guardWith(sourceControlStagePathsRemoteInput),
+  'sourceControl.checkout.model.stageAll': guardWith(sourceControlStageAllRemoteInput),
+  'sourceControl.checkout.model.unstageAll': guardWith(sourceControlStageAllRemoteInput),
+  'sourceControl.checkout.model.commit': guardWith(sourceControlCommitRemoteInput),
+  'sourceControl.checkout.push.start': guardWith(sourceControlPushStartRemoteInput),
+  'sourceControl.checkout.push.cancel': guardWith(sourceControlPushCancelRemoteInput),
   'sourceControl.review.list': guardWith(reviewWorkspaceInput),
   'sourceControl.review.files': guardWith(reviewPullRequestInput),
   'sourceControl.review.hunks': guardWith(reviewFileInput),
@@ -784,6 +1791,30 @@ export const REMOTE_ALLOWED_PROCEDURES: Readonly<Record<string, Guard | null>> =
       .extend({ viewed: z.boolean(), account: z.string().regex(/^[0-9a-f]{64}$/) })
       .strict()
   ),
+  'pullRequests.getPullRequestsForHead': guardWith(pullRequestsGetForHeadRemoteInput),
+  'pullRequests.getPullRequestByUrl': guardWith(pullRequestsGetByUrlRemoteInput),
+  'pullRequests.createPullRequest': guardWith(pullRequestsCreateRemoteInput),
+  'pullRequests.markReadyForReview': guardWith(pullRequestsMarkReadyRemoteInput),
+  'pullRequests.mergePullRequest': guardWith(pullRequestsMergeRemoteInput),
+  'pullRequests.setPullRequestAutoMerge': guardWith(pullRequestsSetAutoMergeRemoteInput),
+  // Önizleme sunucuları, ağ paylaşımları, issue'lar, uzak makine sağlığı, depolama ve günlük doktoru
+  'previewServers.listForWorkspace': guardWith(previewServersListRemoteInput),
+  'previewServers.restart': guardWith(previewServerIdRemoteInput),
+  'previewServers.stop': guardWith(previewServerIdRemoteInput),
+  'artifactShares.list': guardWith(z.undefined()),
+  'artifactShares.create': guardWith(artifactSharesCreateRemoteInput),
+  'artifactShares.revoke': guardWith(artifactSharesRevokeRemoteInput),
+  'issues.checkAllConnections': guardWith(z.undefined()),
+  'issues.listIssues': guardWith(issuesListRemoteInput),
+  'issues.searchIssues': guardWith(issuesSearchRemoteInput),
+  'issues.getIssueContext': guardWith(issuesGetContextRemoteInput),
+  'machines.getMachines': guardWith(z.undefined()),
+  'machines.getMachineMetrics': guardWith(machinesGetMetricsRemoteInput),
+  'storageCleanup.getUsage': guardWith(z.undefined()),
+  'storageCleanup.preview': guardWith(z.undefined()),
+  'storageCleanup.runNow': guardWith(z.undefined()),
+  'storageCleanup.getLastReport': guardWith(z.undefined()),
+  'logHealth.runDoctor': guardWith(z.undefined()),
   // Bildirimler (yalnızca okundu/yok sayma durumu)
   'notifications.feed.markRead': null,
   'notifications.feed.markAllRead': null,
@@ -805,6 +1836,7 @@ export const REMOTE_ALLOWED_PROCEDURES: Readonly<Record<string, Guard | null>> =
   'heySovra.cancelListen': guardWith(heySovraMobileChannelInput),
   'heySovra.clearError': guardWith(heySovraMobileChannelInput),
   'heySovra.setSettings': guardWith(heySovraSetSettingsRemoteInput),
+  'heySovra.verifySpeaker': guardWith(heySovraVerifySpeakerRemoteInput),
   'heySovra.claimWake': guardWith(heySovraClaimWakeRemoteInput),
   'heySovra.suppressDaemon': guardWith(heySovraSuppressDaemonRemoteInput),
   'heySovra.getSyncSnapshot': guardWith(heySovraGetSyncSnapshotRemoteInput),
@@ -832,6 +1864,11 @@ export const REMOTE_ALLOWED_TOPICS: ReadonlySet<string> = new Set([
   'conversations.acp.session.agents',
   'conversations.acp.session.activeTurn',
   'agents.auth.list',
+  'sourceControl.repository.model.remotes',
+  'sourceControl.checkout.push',
+  'sourceControl.checkout.model.status',
+  'sourceControl.checkout.model.head',
+  'logHealth.report.report',
   'notifications.feed.list',
   'notifications.delivery',
   'heySovra.events',
@@ -1026,9 +2063,12 @@ export function createRemoteHeySovraWatchSurfaceController(
   });
 }
 
-function wireImage(image: z.infer<typeof mobileImage>): WireFile {
+function decodeAndVerifyMobileImageBytes(
+  image: { mimeType: 'image/png' | 'image/jpeg' | 'image/gif' | 'image/webp'; data: string },
+  maxBytes: number
+): Buffer {
   const bytes = Buffer.from(image.data, 'base64');
-  if (bytes.length > 256 * 1024 || bytes.toString('base64') !== image.data) {
+  if (bytes.length === 0 || bytes.length > maxBytes || bytes.toString('base64') !== image.data) {
     throw new WireError('CONTRACT_MISMATCH', 'Invalid mobile image encoding');
   }
   const format = image.mimeType;
@@ -1039,9 +2079,16 @@ function wireImage(image: z.infer<typeof mobileImage>): WireFile {
         ? bytes.subarray(0, 3).equals(Buffer.from('ffd8ff', 'hex'))
         : format === 'image/gif'
           ? /^GIF8[79]a$/.test(bytes.toString('ascii', 0, 6))
-          : bytes.toString('ascii', 0, 4) === 'RIFF' && bytes.toString('ascii', 8, 12) === 'WEBP';
+          : bytes.length >= 12 &&
+            bytes.toString('ascii', 0, 4) === 'RIFF' &&
+            bytes.toString('ascii', 8, 12) === 'WEBP';
   if (!valid) throw new WireError('CONTRACT_MISMATCH', 'Invalid mobile image format');
-  const meta = { name: image.name, mimeType: format, size: bytes.length };
+  return bytes;
+}
+
+function wireImage(image: z.infer<typeof mobileImage>): WireFile {
+  const bytes = decodeAndVerifyMobileImageBytes(image, MOBILE_IMAGE_MAX_BYTES);
+  const meta = { name: image.name, mimeType: image.mimeType, size: bytes.length };
   const stream = async function* () {
     yield bytes;
   };
@@ -1054,32 +2101,101 @@ function wireImage(image: z.infer<typeof mobileImage>): WireFile {
   };
 }
 
+function wireMobileFile(file: z.infer<typeof mobileFile>): WireFile {
+  const bytes = Buffer.from(file.data, 'base64');
+  if (
+    bytes.length === 0 ||
+    bytes.length > MOBILE_FILE_MAX_BYTES ||
+    bytes.toString('base64') !== file.data
+  ) {
+    throw new WireError('CONTRACT_MISMATCH', 'Invalid mobile file encoding');
+  }
+  if (file.mimeType === 'application/pdf') {
+    if (bytes.length < 5 || !bytes.subarray(0, 5).equals(Buffer.from('%PDF-', 'ascii'))) {
+      throw new WireError('CONTRACT_MISMATCH', 'Invalid mobile PDF format');
+    }
+  }
+  const meta = { name: file.name, mimeType: file.mimeType, size: bytes.length };
+  const stream = async function* () {
+    yield bytes;
+  };
+  return {
+    ...meta,
+    stream,
+    bytes: async () => bytes,
+    file: async () => ({ ...meta, stream }),
+    cancel() {},
+  };
+}
+
+function writeRemoteMediaStudioRefImage(
+  image: z.infer<typeof mediaStudioMobileImageSchema>,
+  cacheDir: string
+): string {
+  const bytes = decodeAndVerifyMobileImageBytes(image, MOBILE_IMAGE_MAX_BYTES);
+  const ext =
+    image.mimeType === 'image/png' ? '.png' : image.mimeType === 'image/jpeg' ? '.jpg' : '.webp';
+  const digest = createHash('sha256')
+    .update(image.mimeType)
+    .update(':')
+    .update(bytes)
+    .digest('hex')
+    .slice(0, 32);
+  const filePath = joinPath(cacheDir, `media-studio-ref-${digest}${ext}`);
+  mkdirSync(cacheDir, { recursive: true, mode: 0o700 });
+  if (!existsSync(filePath)) {
+    writeFileSync(filePath, bytes, { mode: 0o600 });
+  }
+  return filePath;
+}
+
+function prepareRemoteMediaStudioGenerateInput(
+  input: z.infer<typeof mediaStudioGenerateRemoteInput>,
+  cacheDir: string
+): Record<string, unknown> {
+  const { mobileReferenceImages, mobileStartImage, ...rest } = input;
+  const referenceImagePaths = mobileReferenceImages?.map((image) =>
+    writeRemoteMediaStudioRefImage(image, cacheDir)
+  );
+  const startImagePath = mobileStartImage
+    ? writeRemoteMediaStudioRefImage(mobileStartImage, cacheDir)
+    : undefined;
+  return {
+    ...rest,
+    ...(referenceImagePaths && referenceImagePaths.length > 0 ? { referenceImagePaths } : {}),
+    ...(startImagePath ? { startImagePath } : {}),
+  };
+}
+
 async function sendMobilePrompt(
   controller: Controller,
   path: string,
   input: z.infer<typeof sendPromptInput>
 ): Promise<unknown> {
-  const { text, mobileImages } = input.prompt;
-  const images = (mobileImages ?? []).map(wireImage);
+  const { text, mobileImages, mobileFiles } = input.prompt;
+  const uploadFiles: WireFile[] = [
+    ...(mobileImages ?? []).map(wireImage),
+    ...(mobileFiles ?? []).map(wireMobileFile),
+  ];
   const attachments: { id: string; type: 'attachment'; name: string; mimeType: string }[] = [];
   let submissionStarted = false;
   let submitted = false;
   try {
-    for (const image of images) {
+    for (const file of uploadFiles) {
       const uploaded = (await controller.call(
         'attachments.upload',
         {
           conversationId: input.conversationId,
         },
-        { uploadFile: image }
+        { uploadFile: file }
       )) as { success: boolean; data?: { id: string } };
       if (!uploaded.success || !uploaded.data)
-        return { success: false, error: { message: 'Görsel yüklenemedi.' } };
+        return { success: false, error: { message: 'Ek dosya yüklenemedi.' } };
       attachments.push({
         id: uploaded.data.id,
         type: 'attachment',
-        name: image.name,
-        mimeType: image.mimeType,
+        name: file.name,
+        mimeType: file.mimeType,
       });
     }
     submissionStarted = true;
@@ -1106,6 +2222,37 @@ async function sendMobilePrompt(
     }
   }
 }
+
+const LOG_HEALTH_REPORT_TOPIC = 'logHealth.report.report';
+const SOURCE_CONTROL_REMOTES_TOPIC = 'sourceControl.repository.model.remotes';
+
+function wrapRemoteLiveTopic(
+  topic: string,
+  source: LiveSource,
+  payloadGuard?: RemotePayloadGuardOptions
+): LiveSource {
+  const guarded = wrapLiveSourceForRemote(topic, source, payloadGuard);
+  if (topic === LOG_HEALTH_REPORT_TOPIC || topic.startsWith(`${LOG_HEALTH_REPORT_TOPIC}|`)) {
+    return wrapLogHealthLiveSource(guarded);
+  }
+  if (
+    topic === SOURCE_CONTROL_REMOTES_TOPIC ||
+    topic.startsWith(`${SOURCE_CONTROL_REMOTES_TOPIC}|`)
+  ) {
+    return wrapRemotesLiveSource(guarded);
+  }
+  return guarded;
+}
+
+const MEDIA_STUDIO_STATUS_PROCEDURES = new Set([
+  'mediaStudio.status',
+  'mediaStudio.bootstrap',
+  'mediaStudio.stopServer',
+  'mediaStudio.assignMainMachine',
+  'mediaStudio.toggleAiOnMain',
+  'mediaStudio.deletePreset',
+  'mediaStudio.cancelGeneration',
+]);
 
 function createAllowlistController(
   controllers: Record<string, Controller>,
@@ -1164,10 +2311,78 @@ function createAllowlistController(
       }
       let forwardInput: unknown = input;
       if (
-        (path === 'conversations.workflows.listRuns' || path === 'subagentRouting.preview') &&
+        (path === 'conversations.workflows.listRuns' ||
+          path === 'conversations.codeWorkflows.listRuns' ||
+          path === 'automations.list' ||
+          path === 'atlas.getStatus' ||
+          path === 'usageLimits.getLedgerSummary' ||
+          path === 'machines.getMachineMetrics' ||
+          path === 'subagentRouting.preview') &&
         input === undefined
       ) {
         forwardInput = {};
+      } else if (path === 'conversations.acp.editQueuedPrompt' && input && typeof input === 'object') {
+        const record = input as Record<string, unknown>;
+        if (typeof record['text'] === 'string') {
+          forwardInput = {
+            conversationId: record['conversationId'],
+            id: record['id'],
+            input: { text: record['text'] },
+          };
+        }
+      } else if (path === 'tasks.taskList.rename' && input && typeof input === 'object') {
+        const record = input as Record<string, unknown>;
+        if (typeof record['projectId'] === 'string') {
+          forwardInput = {
+            key: { projectId: record['projectId'] },
+            input: { taskId: record['taskId'], newName: record['newName'] },
+          };
+        }
+      } else if (
+        (path === 'sourceControl.checkout.model.stage' ||
+          path === 'sourceControl.checkout.model.unstage') &&
+        input &&
+        typeof input === 'object'
+      ) {
+        const record = input as Record<string, unknown>;
+        if (typeof record['workspaceId'] === 'string') {
+          forwardInput = {
+            key: { workspaceId: record['workspaceId'] },
+            input: { paths: record['paths'] },
+          };
+        }
+      } else if (
+        (path === 'sourceControl.checkout.model.stageAll' ||
+          path === 'sourceControl.checkout.model.unstageAll') &&
+        input &&
+        typeof input === 'object'
+      ) {
+        const record = input as Record<string, unknown>;
+        if (typeof record['workspaceId'] === 'string') {
+          forwardInput = {
+            key: { workspaceId: record['workspaceId'] },
+            input: {},
+          };
+        } else if (record['input'] === undefined) {
+          forwardInput = { ...record, input: {} };
+        }
+      } else if (
+        path === 'sourceControl.checkout.model.commit' &&
+        input &&
+        typeof input === 'object'
+      ) {
+        const record = input as Record<string, unknown>;
+        if (typeof record['workspaceId'] === 'string') {
+          forwardInput = {
+            key: { workspaceId: record['workspaceId'] },
+            input: { message: record['message'] },
+          };
+        }
+      } else if (path === 'mediaStudio.generate' && input && typeof input === 'object') {
+        forwardInput = prepareRemoteMediaStudioGenerateInput(
+          input as z.infer<typeof mediaStudioGenerateRemoteInput>,
+          payloadGuard?.cacheDir ?? defaultRemoteMediaCacheDir()
+        );
       } else if (
         path === 'heySovra.getState' ||
         path === 'heySovra.clearHistory' ||
@@ -1229,13 +2444,41 @@ function createAllowlistController(
       if (path === 'subagentRouting.preview') {
         return sanitizeRemoteSubagentRoutingPreview(result);
       }
+      if (path === 'mediaStudio.listGallery') {
+        return sanitizeRemoteMediaStudioGallery(result);
+      }
+      if (path === 'mediaStudio.generate') {
+        return sanitizeRemoteMediaStudioGenerationJob(result);
+      }
+      if (MEDIA_STUDIO_STATUS_PROCEDURES.has(path)) {
+        return sanitizeRemoteMediaStudioStatus(result);
+      }
+      if (path === 'conversations.codeWorkflows.status') {
+        return sanitizeRemoteCodeWorkflowStatus(result);
+      }
+      if (path === 'atlas.getStatus') {
+        return sanitizeRemoteAtlasStatus(result);
+      }
+      if (path === 'machines.getMachines') {
+        return sanitizeRemoteMachinesResult(result);
+      }
+      if (path === 'storageCleanup.getUsage') {
+        return sanitizeRemoteStorageUsage(result);
+      }
+      if (
+        path === 'storageCleanup.preview' ||
+        path === 'storageCleanup.runNow' ||
+        path === 'storageCleanup.getLastReport'
+      ) {
+        return sanitizeRemoteStorageCleanupReport(result);
+      }
       return result;
     },
     resolveLive(topic) {
       if (!policy.topicAllowed(topic)) return null;
       const routed = routeToDomain(topic, controllers);
       const source = routed ? routed.controller.resolveLive(routed.path) : null;
-      return source ? wrapLiveSourceForRemote(topic, source, payloadGuard) : null;
+      return source ? wrapRemoteLiveTopic(topic, source, payloadGuard) : null;
     },
     acquireLive(topic) {
       if (!policy.topicAllowed(topic)) return null;
@@ -1244,7 +2487,7 @@ function createAllowlistController(
       if (!lease) return null;
       // Kiralama kaynağı `ready()` ile verilir; koruma, tüketicinin aldığı kaynağa uygulanmalı.
       return {
-        ready: async () => wrapLiveSourceForRemote(topic, await lease.ready(), payloadGuard),
+        ready: async () => wrapRemoteLiveTopic(topic, await lease.ready(), payloadGuard),
         release: () => lease.release(),
       };
     },

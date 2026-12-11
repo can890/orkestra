@@ -40,6 +40,8 @@ import {
   describeHandoffLineage,
   formatTranscriptMarkdown,
   mapConversationLoops,
+  mapConversationUsageStats,
+  mapConversations,
   mapSessionAgents,
   mapSessionConfig,
   mapSessionPlan,
@@ -50,6 +52,7 @@ import {
   type AccountView,
   type AgentActivityView,
   type ArtifactView,
+  type ConversationUsageStatsView,
   type ConversationView,
   type HandoffRecordView,
   type PermissionView,
@@ -67,11 +70,22 @@ import {
   type TranscriptEntry,
 } from '@/core/mappers';
 import {
-  readOutbox,
+  MAX_MOBILE_FILES,
+  MAX_MOBILE_IMAGES,
+  MOBILE_FILE_MIME_TYPES,
+  formatMobileFileSize,
+  readMobileFile,
   readMobileImage,
+  readOutbox,
   updateOutbox,
   type ComposerDraft,
 } from '@/core/mobile-outbox';
+import {
+  listDraftStashes,
+  removeDraftStash,
+  saveDraftStash,
+  type DraftStashItem,
+} from '@/core/mobile-preferences';
 import {
   hasNativeSpeechRecognition,
   onNativeDictationEvent,
@@ -91,12 +105,14 @@ import {
   MAC_UPDATE_REQUIRED_NOTE,
   REMOTE_TOPICS,
   describeCallError,
+  isFreeChatProjectId,
   isUnsupportedProcedureError,
   topicOf,
   unwrapResult,
   type RemoteApi,
 } from '@/core/wire-client';
 import { AgentTeamSheet, type AgentTeamDraftState } from '../AgentTeamSheet';
+import { AtlasSheet } from '../AtlasSheet';
 import {
   extractActiveTurnStartedAt,
   extractMobilePromptSuggestionContext,
@@ -105,7 +121,9 @@ import {
   shouldShowMobileWorkingIndicator,
   stopReasonBannerText,
 } from '../chat-helpers';
+import { ChatWidgetCard, extractMobileWidgetFromTool, type MobileChatWidget } from '../ChatWidgetCard';
 import { CheckpointsSheet } from '../CheckpointsSheet';
+import { CodeReviewSheet } from '../CodeReviewSheet';
 import { ErrorNote, Loading, formatTokens, providerDisplayName } from '../components';
 import { ElicitationCard } from '../ElicitationCard';
 import { useLive } from '../hooks';
@@ -114,6 +132,7 @@ import {
   AlertCircleIcon,
   ArrowDownIcon,
   ArrowUpIcon,
+  BookOpenIcon,
   CheckIcon,
   ChevronDownIcon,
   ChevronRightIcon,
@@ -122,6 +141,7 @@ import {
   CopyIcon,
   EyeOffIcon,
   FileCodeIcon,
+  FolderIcon,
   GaugeIcon,
   GitBranchIcon,
   GlobeIcon,
@@ -138,23 +158,30 @@ import {
   RepeatIcon,
   RotateCcwIcon,
   SearchIcon,
+  ServerIcon,
   SettingsIcon,
   ShareIcon,
   ShieldAlertIcon,
-  SlashIcon,
   SparklesIcon,
   SquareStopIcon,
   TerminalIcon,
+  TrashIcon,
   VolumeIcon,
   WrenchIcon,
   XIcon,
 } from '../icons';
+import { IssuesSheet } from '../IssuesSheet';
 import { Button, Chip, IconButton, Option, Row, Section, Sheet, StatusDot, TopBar } from '../kit';
 import { LoopsSheet } from '../LoopsSheet';
 import { MarkdownView } from '../MarkdownView';
 import { MediaArtifactStrip } from '../MediaPreview';
 import { MobileDiffSheet } from '../MobileDiffSheet';
 import { ModelPickerSheet, type ConfigOptionKey } from '../ModelPickerSheet';
+import {
+  PromptLibrarySheet,
+  fetchPromptLibrary,
+  type MobilePromptTemplate,
+} from '../PromptLibrarySheet';
 import {
   CORE_USAGE_PROVIDERS,
   ProviderAvatar,
@@ -164,6 +191,11 @@ import {
   quotaTone,
 } from '../ProviderBrand';
 import type { Route } from '../router';
+import {
+  ArtifactSharesSheet,
+  PreviewServersSheet,
+  type QuickShareArtifact,
+} from '../SystemExtrasSheets';
 
 type ActiveModal =
   | 'options'
@@ -172,6 +204,10 @@ type ActiveModal =
   | 'checkpoints'
   | 'loops'
   | 'attach'
+  | 'prompt-library'
+  | 'link-chat'
+  | 'issues'
+  | 'draft-stash'
   | 'side-chat'
   | 'subagents'
   | 'media'
@@ -180,7 +216,78 @@ type ActiveModal =
   | 'quota'
   | 'diff'
   | 'add-tab'
+  | 'code-review'
+  | 'atlas'
+  | 'preview-servers'
+  | 'artifact-shares'
+  | 'move-project'
   | null;
+
+type LinkedChatContext = {
+  id: string;
+  title: string;
+  providerId: string;
+};
+
+type LinkedIssueContext = {
+  key: string;
+  title: string;
+  provider: string;
+  contextText: string;
+};
+
+const FILE_INPUT_ACCEPT = [
+  ...MOBILE_FILE_MIME_TYPES,
+  '.pdf',
+  '.txt',
+  '.md',
+  '.csv',
+  '.json',
+  '.html',
+  '.xml',
+  '.js',
+  '.jsx',
+  '.ts',
+  '.tsx',
+  '.css',
+  '.mp3',
+  '.wav',
+  '.m4a',
+  '.ogg',
+  '.webm',
+].join(',');
+
+function formatUsdCost(amount: number): string {
+  if (!Number.isFinite(amount) || amount <= 0) return '$0.00';
+  if (amount < 0.01) return `$${amount.toFixed(4)}`;
+  return `$${amount.toFixed(2)}`;
+}
+
+function slugifyTemplateCmd(title: string): string {
+  const slug = title
+    .toLocaleLowerCase('tr')
+    .replace(/ğ/g, 'g')
+    .replace(/ü/g, 'u')
+    .replace(/ş/g, 's')
+    .replace(/ı/g, 'i')
+    .replace(/ö/g, 'o')
+    .replace(/ç/g, 'c')
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 28);
+  return `/${slug || 'sablon'}`;
+}
+
+function collectWidgetsFromEntry(entry: TranscriptEntry): MobileChatWidget[] {
+  if (entry.kind !== 'tool') return [];
+  const direct = extractMobileWidgetFromTool(entry);
+  if (direct) return [direct];
+  const nested: MobileChatWidget[] = [];
+  for (const child of entry.children) {
+    nested.push(...collectWidgetsFromEntry(child));
+  }
+  return nested;
+}
 
 type SlashCommandItem = {
   cmd: string;
@@ -458,6 +565,8 @@ export function ChatScreen(props: {
   siblingConversations: ConversationView[];
   allConversations?: ConversationView[];
   projects?: ProjectView[];
+  allProjects?: ProjectView[];
+  hostAddresses?: readonly string[];
   sessions?: Record<string, SessionSummaryView>;
   catalogAgents?: RemoteCatalogAgent[];
   remoteSkills?: RemoteSkillView[];
@@ -469,12 +578,14 @@ export function ChatScreen(props: {
   handoffs?: Record<string, HandoffRecordView>;
   handoffRecord?: HandoffRecordView;
   onRefreshHandoffs?: () => void;
+  onConversationsChanged?: () => void;
   onRefreshUsage?: () => void;
   onRegisterBackHandler?: (handler: (() => boolean) | null) => void;
   onOpenVoiceSettings?: () => void;
   /** @deprecated Çekmece kaldırıldı; yok sayılır. */
   onOpenMenu?: () => void;
   onSwitchConversation: (route: Route) => void;
+  onNavigateConversation?: (route: Route) => void;
   back: () => void;
 }) {
   const [handle, setHandle] = useState<ConversationHandle | null>(null);
@@ -573,7 +684,8 @@ export function ChatScreen(props: {
       workspaceId={resolvedWorkspaceId}
       siblingConversations={props.siblingConversations}
       allConversations={props.allConversations ?? props.siblingConversations}
-      projects={props.projects ?? []}
+      projects={props.allProjects ?? props.projects ?? []}
+      hostAddresses={props.hostAddresses}
       sessions={props.sessions ?? {}}
       catalogAgents={props.catalogAgents ?? []}
       remoteSkills={props.remoteSkills ?? []}
@@ -590,10 +702,11 @@ export function ChatScreen(props: {
       agents={agents.data ?? []}
       workspaceStat={workspaceStat}
       onRefreshHandoffs={props.onRefreshHandoffs}
+      onConversationsChanged={props.onConversationsChanged}
       onRefreshUsage={props.onRefreshUsage}
       onRegisterBackHandler={props.onRegisterBackHandler}
       onOpenVoiceSettings={props.onOpenVoiceSettings}
-      onSwitchConversation={props.onSwitchConversation}
+      onSwitchConversation={props.onNavigateConversation ?? props.onSwitchConversation}
       onRetry={() => setRetryKey((k) => k + 1)}
       back={props.back}
     />
@@ -617,6 +730,7 @@ function ChatView(props: {
   siblingConversations: ConversationView[];
   allConversations: ConversationView[];
   projects: ProjectView[];
+  hostAddresses?: readonly string[];
   sessions: Record<string, SessionSummaryView>;
   catalogAgents: RemoteCatalogAgent[];
   remoteSkills: RemoteSkillView[];
@@ -633,6 +747,7 @@ function ChatView(props: {
   agents: SubagentView[];
   workspaceStat: TaskStatView | null;
   onRefreshHandoffs?: () => void;
+  onConversationsChanged?: () => void;
   onRefreshUsage?: () => void;
   onRegisterBackHandler?: (handler: (() => boolean) | null) => void;
   onOpenVoiceSettings?: () => void;
@@ -653,6 +768,7 @@ function ChatView(props: {
   const draft = composer.text;
   const sendingDraft = useRef(false);
   const imageInput = useRef<HTMLInputElement>(null);
+  const fileInput = useRef<HTMLInputElement>(null);
 
   function updateComposer(next: ComposerDraft): void {
     composerRef.current = next;
@@ -677,12 +793,12 @@ function ChatView(props: {
 
   async function addImages(files: File[]): Promise<void> {
     try {
-      if (composerRef.current.attachments.length + files.length > 2)
-        throw new Error('En fazla iki görsel eklenebilir.');
+      if (composerRef.current.attachments.length + files.length > MAX_MOBILE_IMAGES)
+        throw new Error(`En fazla ${MAX_MOBILE_IMAGES} görsel eklenebilir.`);
       const images = await Promise.all(files.map(readMobileImage));
       const current = composerRef.current;
-      if (current.attachments.length + images.length > 2)
-        throw new Error('En fazla iki görsel eklenebilir.');
+      if (current.attachments.length + images.length > MAX_MOBILE_IMAGES)
+        throw new Error(`En fazla ${MAX_MOBILE_IMAGES} görsel eklenebilir.`);
       updateComposer({ ...current, attachments: [...current.attachments, ...images] });
     } catch (error) {
       setToastMsg({
@@ -691,6 +807,45 @@ function ChatView(props: {
       });
     }
   }
+
+  async function addFiles(files: File[]): Promise<void> {
+    try {
+      const existingCount = composerRef.current.files?.length ?? 0;
+      if (existingCount + files.length > MAX_MOBILE_FILES)
+        throw new Error(`En fazla ${MAX_MOBILE_FILES} dosya eklenebilir.`);
+      const prepared = await Promise.all(files.map(readMobileFile));
+      const current = composerRef.current;
+      const curFiles = current.files ?? [];
+      if (curFiles.length + prepared.length > MAX_MOBILE_FILES)
+        throw new Error(`En fazla ${MAX_MOBILE_FILES} dosya eklenebilir.`);
+      updateComposer({ ...current, files: [...curFiles, ...prepared] });
+    } catch (error) {
+      setToastMsg({
+        tone: 'err',
+        text: error instanceof Error ? error.message : 'Dosya eklenemedi.',
+      });
+    }
+  }
+
+  const [localTitleOverride, setLocalTitleOverride] = useState<string | null>(null);
+  const displayTitle = localTitleOverride ?? props.title;
+  const [linkedChats, setLinkedChats] = useState<LinkedChatContext[]>([]);
+  const [linkedIssues, setLinkedIssues] = useState<LinkedIssueContext[]>([]);
+  const [promptTemplates, setPromptTemplates] = useState<MobilePromptTemplate[]>([]);
+  const [lazyConversations, setLazyConversations] = useState<ConversationView[] | null>(null);
+  const [loadingLazyConvs, setLoadingLazyConvs] = useState(false);
+  const [linkChatFilter, setLinkChatFilter] = useState('');
+  const [draftStashes, setDraftStashes] = useState<DraftStashItem[]>([]);
+  const [editingQueueId, setEditingQueueId] = useState<string | null>(null);
+  const [editingQueueText, setEditingQueueText] = useState('');
+  const [savingQueueEdit, setSavingQueueEdit] = useState(false);
+  const [convStats, setConvStats] = useState<ConversationUsageStatsView | null>(null);
+  const [loadingConvStats, setLoadingConvStats] = useState(false);
+  const [compactingContext, setCompactingContext] = useState(false);
+  const [renamingOpen, setRenamingOpen] = useState(false);
+  const [renameDraft, setRenameDraft] = useState('');
+  const [renamingBusy, setRenamingBusy] = useState(false);
+  const [movingProjectId, setMovingProjectId] = useState<string | null>(null);
 
   const [showScrollBtn, setShowScrollBtn] = useState(false);
   const [headerScrolled, setHeaderScrolled] = useState(false);
@@ -767,6 +922,7 @@ function ChatView(props: {
   }, []);
 
   useEffect(() => {
+    setLocalTitleOverride(null);
     setActiveModal(null);
     setForkOriginItemId(undefined);
     setHandoffTargetProvider(undefined);
@@ -782,6 +938,16 @@ function ChatView(props: {
     setGhostState({ signature: null, suggestion: null });
     setConsumedSignature(null);
     setCancellingStripAgentIds({});
+    setLinkedChats([]);
+    setLinkedIssues([]);
+    setEditingQueueId(null);
+    setEditingQueueText('');
+    setSavingQueueEdit(false);
+    setConvStats(null);
+    setRenamingOpen(false);
+    setRenameDraft('');
+    setRenamingBusy(false);
+    setMovingProjectId(null);
     fetchedSignatureRef.current = null;
     pendingScrollAnchorRef.current = null;
     fallbackTurnStartRef.current = null;
@@ -789,6 +955,78 @@ function ChatView(props: {
     seededSpeechConvRef.current = null;
     stopVoiceDictation();
   }, [props.conversationId, stopVoiceDictation]);
+
+  useEffect(() => {
+    setLocalTitleOverride(null);
+  }, [props.title]);
+
+  // Hazır istem şablonlarını `/` menüsü için sessizce yükle.
+  useEffect(() => {
+    let active = true;
+    void fetchPromptLibrary(props.api)
+      .then((list) => {
+        if (active) setPromptTemplates(list);
+      })
+      .catch(() => {
+        // Eski masaüstünde sessizce atla.
+      });
+    return () => {
+      active = false;
+    };
+  }, [props.api, props.conversationId]);
+
+  // Seçenekler açıldığında gerçek kümülatif token/maliyet istatistiklerini çek.
+  useEffect(() => {
+    if (activeModal !== 'options') return;
+    let active = true;
+    setLoadingConvStats(true);
+    void props.api
+      .call('usageLimits.getConversationStats', { conversationId: props.conversationId })
+      .then((raw) => {
+        if (active) setConvStats(mapConversationUsageStats(unwrapResult(raw)));
+      })
+      .catch(() => {
+        // Eski masaüstünde sessizce atla.
+      })
+      .finally(() => {
+        if (active) setLoadingConvStats(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [activeModal, props.api, props.conversationId]);
+
+  // Başka Sohbet Bağla açıldığında prop boşsa sohbetleri tembel yükle.
+  useEffect(() => {
+    if (activeModal !== 'link-chat') return;
+    setLinkChatFilter('');
+    const hasOthers = props.allConversations.some(
+      (c) => c.chatCapable && c.id !== props.conversationId
+    );
+    if (hasOthers || lazyConversations !== null) return;
+    let active = true;
+    setLoadingLazyConvs(true);
+    void props.api
+      .call('conversations.getConversations', undefined)
+      .then((raw) => {
+        if (active) setLazyConversations(mapConversations(unwrapResult(raw)));
+      })
+      .catch(() => {
+        if (active) setLazyConversations([]);
+      })
+      .finally(() => {
+        if (active) setLoadingLazyConvs(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [activeModal, props.api, props.allConversations, props.conversationId, lazyConversations]);
+
+  // Taslak Zulası açıldığında güncel listeyi oku.
+  useEffect(() => {
+    if (activeModal !== 'draft-stash') return;
+    setDraftStashes(listDraftStashes());
+  }, [activeModal]);
 
   useEffect(() => {
     return () => {
@@ -1429,17 +1667,38 @@ function ChatView(props: {
   ): Promise<boolean> {
     const trimmed = rawText.trim();
     const submittedDraft = clearDraft ? composerRef.current : undefined;
-    if ((!trimmed && !submittedDraft?.attachments.length) || (clearDraft && sendingDraft.current))
+    const submittedFiles = submittedDraft?.files;
+    const activeLinkedChats = clearDraft ? linkedChats : [];
+    const activeLinkedIssues = clearDraft ? linkedIssues : [];
+
+    const contextBlocks: string[] = [];
+    for (const chat of activeLinkedChats) {
+      const safeTitle = chat.title.replace(/"/g, "'").slice(0, 160);
+      contextBlocks.push(`<referenced_chat conversation_id="${chat.id}" title="${safeTitle}" />`);
+    }
+    for (const issue of activeLinkedIssues) {
+      contextBlocks.push(`[Issue ${issue.key} (${issue.provider})]\n${issue.contextText}`);
+    }
+    const baseText =
+      contextBlocks.length > 0
+        ? [contextBlocks.join('\n\n'), trimmed].filter(Boolean).join('\n\n')
+        : trimmed;
+
+    if (
+      (!baseText && !submittedDraft?.attachments.length && !submittedFiles?.length) ||
+      (clearDraft && sendingDraft.current)
+    ) {
       return false;
+    }
     stick.current = true;
     setShowScrollBtn(false);
 
-    let payloadText = trimmed;
+    let payloadText = baseText;
     if (pendingHandoffContext) {
       const separator = '\n\n';
-      const maxCtx = Math.max(0, MAX_PROMPT_CHARS - trimmed.length - separator.length);
+      const maxCtx = Math.max(0, MAX_PROMPT_CHARS - baseText.length - separator.length);
       const ctx = pendingHandoffContext.context.slice(0, maxCtx);
-      payloadText = ctx ? `${ctx}${separator}${trimmed}` : trimmed;
+      payloadText = ctx ? `${ctx}${separator}${baseText}` : baseText;
     }
 
     if (clearDraft) sendingDraft.current = true;
@@ -1447,14 +1706,19 @@ function ChatView(props: {
       payloadText,
       placement,
       submittedDraft?.attachments,
-      submittedDraft
+      submittedDraft,
+      submittedFiles
     );
     if (clearDraft) sendingDraft.current = false;
     if (!accepted) return false;
     if (submittedDraft && composerRef.current === submittedDraft) {
-      const empty = { text: '', attachments: [] };
+      const empty: ComposerDraft = { text: '', attachments: [] };
       composerRef.current = empty;
       setComposer(empty);
+    }
+    if (clearDraft) {
+      if (activeLinkedChats.length > 0) setLinkedChats([]);
+      if (activeLinkedIssues.length > 0) setLinkedIssues([]);
     }
 
     if (pendingHandoffContext) {
@@ -1572,6 +1836,135 @@ function ChatView(props: {
     }
   }
 
+  function startInlineQueueEdit(id: string, text: string): void {
+    triggerHaptic('light');
+    setEditingQueueId(id);
+    setEditingQueueText(text);
+  }
+
+  async function saveInlineQueueEdit(id: string): Promise<void> {
+    const clean = editingQueueText.trim();
+    if (!clean || savingQueueEdit) return;
+    triggerHaptic('medium');
+    setSavingQueueEdit(true);
+    let fellBackToDraft = false;
+    try {
+      const ok = await handle.editQueuedPrompt(id, clean, {
+        onFallbackToDraft: (fallbackText) => {
+          fellBackToDraft = true;
+          setDraft((prev) => (prev.trim() ? `${prev}\n\n${fallbackText}` : fallbackText));
+          requestAnimationFrame(() => textareaRef.current?.focus());
+        },
+      });
+      if (ok) {
+        setEditingQueueId(null);
+        setEditingQueueText('');
+        setToastMsg({ tone: 'ok', text: 'Sıradaki mesaj güncellendi.' });
+      } else if (fellBackToDraft) {
+        setEditingQueueId(null);
+        setEditingQueueText('');
+        setToastMsg({
+          tone: 'ok',
+          text: 'Eski masaüstü yerinde düzenlemeyi desteklemiyor; mesaj taslağa aktarıldı.',
+        });
+      }
+    } finally {
+      setSavingQueueEdit(false);
+    }
+  }
+
+  async function handleCompactContext(): Promise<void> {
+    if (isClosed || compactingContext) return;
+    triggerHaptic('medium');
+    setCompactingContext(true);
+    try {
+      const hasCompactCmd = (props.config?.availableCommands ?? []).some(
+        (cmd) => cmd.name.replace(/^\//, '').toLowerCase() === 'compact'
+      );
+      const compactText = hasCompactCmd
+        ? '/compact'
+        : 'Bağlamı sıkıştır: şu ana kadar yaptığımız işi, alınan kararları, değişen dosyaları ve kalan adımları kısa ve net maddelerle özetle.';
+      const sent = await sendWithOptionalHandoff(compactText, false, workingPlacement(session));
+      if (sent) {
+        setActiveModal(null);
+        setToastMsg({
+          tone: 'ok',
+          text: hasCompactCmd ? 'Bağlam sıkıştırma komutu gönderildi.' : 'Bağlam özetleme istendi.',
+        });
+      }
+    } finally {
+      setCompactingContext(false);
+    }
+  }
+
+  async function handleRenameConversation(): Promise<void> {
+    const clean = renameDraft.trim().slice(0, 200);
+    if (!clean || renamingBusy) return;
+    triggerHaptic('medium');
+    setRenamingBusy(true);
+    try {
+      unwrapResult(
+        await props.api.call('conversations.renameConversation', {
+          conversationId: props.conversationId,
+          name: clean,
+        })
+      );
+      setLocalTitleOverride(clean);
+      setRenamingOpen(false);
+      props.onConversationsChanged?.();
+      props.onRefreshHandoffs?.();
+      setToastMsg({ tone: 'ok', text: 'Sohbet adı güncellendi.' });
+    } catch (cause) {
+      setToastMsg({
+        tone: 'err',
+        text: isUnsupportedProcedureError(cause)
+          ? MAC_UPDATE_REQUIRED_NOTE
+          : describeCallError(cause),
+      });
+    } finally {
+      setRenamingBusy(false);
+    }
+  }
+
+  async function handleMoveToProject(targetProject: ProjectView): Promise<void> {
+    if (!props.taskId || movingProjectId) return;
+    triggerHaptic('medium');
+    setMovingProjectId(targetProject.id);
+    try {
+      unwrapResult(
+        await props.api.call('tasks.moveTaskToProject', {
+          taskId: props.taskId,
+          toProjectId: targetProject.id,
+          ...(displayTitle.trim() ? { chatTitle: displayTitle.trim().slice(0, 200) } : {}),
+        })
+      );
+      setActiveModal(null);
+      props.onConversationsChanged?.();
+      props.onRefreshHandoffs?.();
+      setToastMsg({ tone: 'ok', text: `Sohbet "${targetProject.name}" projesine taşındı.` });
+      props.onSwitchConversation({
+        name: 'chat',
+        conversationId: props.conversationId,
+        title: displayTitle,
+        providerId: props.providerId,
+        projectId: targetProject.id,
+        projectName: targetProject.name,
+        taskId: props.taskId,
+        taskName: props.taskName ?? displayTitle,
+        workspaceId: targetProject.repositoryWorkspaceId ?? undefined,
+      });
+    } catch (cause) {
+      setToastMsg({
+        tone: 'err',
+        text: isUnsupportedProcedureError(cause)
+          ? MAC_UPDATE_REQUIRED_NOTE
+          : describeCallError(cause),
+      });
+    } finally {
+      setMovingProjectId(null);
+    }
+  }
+
   function handleComposerKeyDown(event: ReactKeyboardEvent<HTMLTextAreaElement>): void {
     if (event.key === 'Tab' && !event.shiftKey && activeGhostSuggestion && draft === '') {
       event.preventDefault();
@@ -1580,7 +1973,14 @@ function ChatView(props: {
     }
     if ((event.metaKey || event.ctrlKey) && event.key === 'Enter') {
       event.preventDefault();
-      if (!isClosed && (draft.trim() !== '' || composer.attachments.length > 0)) {
+      if (
+        !isClosed &&
+        (draft.trim() !== '' ||
+          composer.attachments.length > 0 ||
+          (composer.files?.length ?? 0) > 0 ||
+          linkedChats.length > 0 ||
+          linkedIssues.length > 0)
+      ) {
         void send();
       }
       return;
@@ -1675,7 +2075,12 @@ function ChatView(props: {
   const cleanSearch = searchQuery.trim().toLocaleLowerCase('tr');
   const visibleEntries = useMemo(() => {
     if (!zenMode) return view.entries;
-    return view.entries.filter((entry) => entry.kind === 'message' || entry.kind === 'notice');
+    return view.entries.filter(
+      (entry) =>
+        entry.kind === 'message' ||
+        entry.kind === 'notice' ||
+        collectWidgetsFromEntry(entry).length > 0
+    );
   }, [view.entries, zenMode]);
 
   const searchMatchIds = useMemo(() => {
@@ -1937,16 +2342,21 @@ function ChatView(props: {
         text: `${normalized} `,
       };
     });
+    const templateCmds: SlashCommandItem[] = promptTemplates.map((tpl) => ({
+      cmd: slugifyTemplateCmd(tpl.title),
+      label: `Şablon · ${tpl.title}`,
+      text: tpl.prompt,
+    }));
     const seen = new Set<string>();
     const merged: SlashCommandItem[] = [];
-    for (const item of [...SLASH_COMMANDS, ...providerCmds, ...skillCmds]) {
+    for (const item of [...SLASH_COMMANDS, ...providerCmds, ...skillCmds, ...templateCmds]) {
       const key = item.cmd.toLowerCase();
       if (seen.has(key)) continue;
       seen.add(key);
       merged.push(item);
     }
     return merged;
-  }, [props.config?.availableCommands, props.remoteSkills]);
+  }, [props.config?.availableCommands, props.remoteSkills, promptTemplates]);
 
   const matchingSlashCommands = useMemo(() => {
     const trimmed = draft.trim().toLowerCase();
@@ -1965,7 +2375,46 @@ function ChatView(props: {
       slashDismissedDraft !== draft &&
       matchingSlashCommands.length > 0);
 
-  const hasDraftContent = draft.trim() !== '' || composer.attachments.length > 0;
+  const attachedFiles = composer.files ?? [];
+  const hasDraftContent =
+    draft.trim() !== '' ||
+    composer.attachments.length > 0 ||
+    attachedFiles.length > 0 ||
+    linkedChats.length > 0 ||
+    linkedIssues.length > 0;
+  const movableProjects = useMemo(
+    () =>
+      props.projects.filter((p) => p.id !== props.projectId && !isFreeChatProjectId(p.id)),
+    [props.projects, props.projectId]
+  );
+  const linkableConversations = useMemo(() => {
+    const source =
+      props.allConversations.some((c) => c.chatCapable && c.id !== props.conversationId)
+        ? props.allConversations
+        : (lazyConversations ?? props.allConversations);
+    const q = linkChatFilter.trim().toLocaleLowerCase('tr');
+    return source.filter((c) => {
+      if (!c.chatCapable || c.id === props.conversationId) return false;
+      if (!q) return true;
+      return (
+        c.title.toLocaleLowerCase('tr').includes(q) ||
+        providerDisplayName(c.providerId, props.agentNames).toLocaleLowerCase('tr').includes(q)
+      );
+    });
+  }, [props.allConversations, lazyConversations, props.conversationId, linkChatFilter, props.agentNames]);
+  const latestAssistantArtifact = useMemo<QuickShareArtifact | null>(() => {
+    for (let i = view.entries.length - 1; i >= 0; i -= 1) {
+      const entry = view.entries[i];
+      if (entry?.kind === 'message' && entry.role === 'assistant' && entry.text.trim()) {
+        return {
+          name: `${displayTitle || 'Sohbet'} — Son yanıt`,
+          content: entry.text.trim(),
+          entry: 'yanit.md',
+        };
+      }
+    }
+    return null;
+  }, [view.entries, displayTitle]);
   const showStop = canCancel || isCancelling;
   const modelChipText = [effectiveModelLabel || props.providerLabel, effectiveEffortLabel]
     .filter(Boolean)
@@ -2103,7 +2552,7 @@ function ChatView(props: {
       <TopBar
         title={
           <span className="cv-title-btn-inner">
-            <span>{props.title}</span>
+            <span>{displayTitle}</span>
             <ChevronDownIcon size={15} className="cv-title-chev" />
           </span>
         }
@@ -2476,26 +2925,32 @@ function ChatView(props: {
 
           {foldedRows.map((row) =>
             row.kind === 'turn-fold' ? (
-              <button
-                key={row.id}
-                type="button"
-                className={`cv-fold${row.expanded ? ' is-open' : ''}`}
-                aria-expanded={row.expanded}
-                onClick={() => {
-                  triggerHaptic('light');
-                  setExpandedFoldIds((prev) => {
-                    const next = new Set(prev);
-                    if (next.has(row.id)) next.delete(row.id);
-                    else next.add(row.id);
-                    return next;
-                  });
-                }}
-              >
-                <span className="cv-fold-line" aria-hidden="true" />
-                <span className="cv-fold-label">{row.label}</span>
-                <ChevronDownIcon size={15} className="cv-fold-chev" />
-                <span className="cv-fold-line" aria-hidden="true" />
-              </button>
+              <div key={row.id}>
+                <button
+                  type="button"
+                  className={`cv-fold${row.expanded ? ' is-open' : ''}`}
+                  aria-expanded={row.expanded}
+                  onClick={() => {
+                    triggerHaptic('light');
+                    setExpandedFoldIds((prev) => {
+                      const next = new Set(prev);
+                      if (next.has(row.id)) next.delete(row.id);
+                      else next.add(row.id);
+                      return next;
+                    });
+                  }}
+                >
+                  <span className="cv-fold-line" aria-hidden="true" />
+                  <span className="cv-fold-label">{row.label}</span>
+                  <ChevronDownIcon size={15} className="cv-fold-chev" />
+                  <span className="cv-fold-line" aria-hidden="true" />
+                </button>
+                {!row.expanded
+                  ? row.hiddenEntries
+                      .flatMap((hidden) => collectWidgetsFromEntry(hidden))
+                      .map((widget) => <ChatWidgetCard key={`fw:${widget.id}`} widget={widget} />)
+                  : null}
+              </div>
             ) : (
               <div
                 key={row.entry.id}
@@ -2534,122 +2989,218 @@ function ChatView(props: {
             )
           )}
 
-          {view.pending.map((item) => (
-            <div key={item.promptId} className="cv-user is-pending">
-              {item.attachments?.length ? (
-                <div className="cv-user-atts">
-                  {item.attachments.map((image, index) => (
-                    <img
-                      key={index}
-                      src={`data:${image.mimeType};base64,${image.data}`}
-                      alt={image.name}
-                      className="cv-user-thumb"
+          {view.pending.map((item) => {
+            const isEditingThis = editingQueueId === item.promptId;
+            return (
+              <div key={item.promptId} className="cv-user is-pending">
+                {item.attachments?.length || item.files?.length ? (
+                  <div className="cv-user-atts">
+                    {item.attachments?.map((image, index) => (
+                      <img
+                        key={`img-${index}`}
+                        src={`data:${image.mimeType};base64,${image.data}`}
+                        alt={image.name}
+                        className="cv-user-thumb"
+                      />
+                    ))}
+                    {item.files?.map((file, index) => (
+                      <span key={`file-${index}`} className="cv-tag">
+                        <PaperclipIcon size={12} />
+                        <span>{file.name}</span>
+                      </span>
+                    ))}
+                  </div>
+                ) : null}
+                {isEditingThis ? (
+                  <div
+                    className="cv-bubble"
+                    style={{
+                      width: '100%',
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: 8,
+                    }}
+                  >
+                    <textarea
+                      className="sv-field"
+                      rows={2}
+                      value={editingQueueText}
+                      disabled={savingQueueEdit}
+                      aria-label="Sıradaki mesajı düzenle"
+                      onChange={(event) => setEditingQueueText(event.target.value)}
                     />
-                  ))}
-                </div>
-              ) : null}
-              {item.text ? (
-                <div className="cv-bubble">
-                  <p className="cv-bubble-text">{item.text}</p>
-                </div>
-              ) : null}
-              <div className={`cv-pending-meta${item.state === 'failed' ? ' is-failed' : ''}`}>
-                {item.state === 'failed' ? (
-                  <>
-                    <span className="cv-pending-state">{item.error ?? 'Gönderilemedi'}</span>
-                    <button
-                      type="button"
-                      className="cv-link-btn"
-                      onClick={() => void handle.retry(item.promptId)}
-                    >
-                      Tekrar dene
-                    </button>
-                    <button
-                      type="button"
-                      className="cv-link-btn"
-                      onClick={() => handle.dismissPending(item.promptId)}
-                    >
-                      Sil
-                    </button>
-                  </>
-                ) : item.state === 'queued' ? (
-                  <>
-                    <span className="cv-pending-state">
-                      <ClockIcon size={13} />
-                      Sırada · tur bitince gönderilir
-                    </span>
-                    {(() => {
-                      const reason = queueReasonText(
-                        session?.queueReasons[item.promptId],
-                        props.providerLabel
-                      );
-                      return reason ? <span className="cv-pending-reason">{reason}</span> : null;
-                    })()}
-                    <span className="cv-pending-actions">
-                      {item.attachments?.length ? null : (
-                        <button
-                          type="button"
-                          className="cv-link-btn"
-                          onClick={() => {
-                            void handle.removeQueued(item.promptId).then((removed) => {
-                              if (removed)
-                                setDraft((prev) =>
-                                  prev.trim() ? `${prev}\n\n${item.text}` : item.text
-                                );
-                            });
-                          }}
-                        >
-                          Düzenle
-                        </button>
-                      )}
+                    <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        disabled={savingQueueEdit}
+                        onClick={() => {
+                          setEditingQueueId(null);
+                          setEditingQueueText('');
+                        }}
+                      >
+                        Vazgeç
+                      </Button>
+                      <Button
+                        variant="primary"
+                        size="sm"
+                        busy={savingQueueEdit}
+                        disabled={!editingQueueText.trim()}
+                        onClick={() => void saveInlineQueueEdit(item.promptId)}
+                      >
+                        Kaydet
+                      </Button>
+                    </div>
+                  </div>
+                ) : item.text ? (
+                  <div className="cv-bubble">
+                    <p className="cv-bubble-text">{item.text}</p>
+                  </div>
+                ) : null}
+                <div className={`cv-pending-meta${item.state === 'failed' ? ' is-failed' : ''}`}>
+                  {item.state === 'failed' ? (
+                    <>
+                      <span className="cv-pending-state">{item.error ?? 'Gönderilemedi'}</span>
                       <button
                         type="button"
                         className="cv-link-btn"
-                        onClick={() => void handle.removeQueued(item.promptId)}
+                        onClick={() => void handle.retry(item.promptId)}
                       >
-                        Sil
+                        Tekrar dene
                       </button>
                       <button
                         type="button"
-                        className="cv-link-btn is-accent"
-                        title="Çalışan turu durdurur ve bu mesajı hemen gönderir"
-                        onClick={() => void handle.sendQueuedNow(item.promptId)}
+                        className="cv-link-btn"
+                        onClick={() => handle.dismissPending(item.promptId)}
                       >
-                        Şimdi gönder
+                        Sil
                       </button>
-                    </span>
-                  </>
-                ) : item.state === 'waiting' ? (
-                  <>
+                    </>
+                  ) : item.state === 'queued' ? (
+                    <>
+                      <span className="cv-pending-state">
+                        <ClockIcon size={13} />
+                        Sırada · tur bitince gönderilir
+                      </span>
+                      {(() => {
+                        const reason = queueReasonText(
+                          session?.queueReasons[item.promptId],
+                          props.providerLabel
+                        );
+                        return reason ? <span className="cv-pending-reason">{reason}</span> : null;
+                      })()}
+                      <span className="cv-pending-actions">
+                        {item.attachments?.length || item.files?.length || isEditingThis ? null : (
+                          <button
+                            type="button"
+                            className="cv-link-btn"
+                            onClick={() => startInlineQueueEdit(item.promptId, item.text)}
+                          >
+                            Düzenle
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          className="cv-link-btn"
+                          onClick={() => void handle.removeQueued(item.promptId)}
+                        >
+                          Sil
+                        </button>
+                        <button
+                          type="button"
+                          className="cv-link-btn is-accent"
+                          title="Çalışan turu durdurur ve bu mesajı hemen gönderir"
+                          onClick={() => void handle.sendQueuedNow(item.promptId)}
+                        >
+                          Şimdi gönder
+                        </button>
+                      </span>
+                    </>
+                  ) : item.state === 'waiting' ? (
+                    <>
+                      <span className="cv-pending-state">
+                        Bağlantı bekleniyor · bağlanınca gönderilir
+                      </span>
+                      <span className="cv-pending-actions">
+                        {item.attachments?.length || item.files?.length || isEditingThis ? null : (
+                          <button
+                            type="button"
+                            className="cv-link-btn"
+                            onClick={() => startInlineQueueEdit(item.promptId, item.text)}
+                          >
+                            Düzenle
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          className="cv-link-btn"
+                          onClick={() => void handle.removeQueued(item.promptId)}
+                        >
+                          Sil
+                        </button>
+                      </span>
+                    </>
+                  ) : (
                     <span className="cv-pending-state">
-                      Bağlantı bekleniyor · bağlanınca gönderilir
+                      {item.state === 'delivered' ? 'Teslim edildi' : 'Gönderiliyor…'}
                     </span>
-                    <button
-                      type="button"
-                      className="cv-link-btn"
-                      onClick={() => void handle.removeQueued(item.promptId)}
-                    >
-                      Sil
-                    </button>
-                  </>
-                ) : (
-                  <span className="cv-pending-state">
-                    {item.state === 'delivered' ? 'Teslim edildi' : 'Gönderiliyor…'}
-                  </span>
-                )}
+                  )}
+                </div>
               </div>
-            </div>
-          ))}
+            );
+          })}
 
           {remoteQueuedPrompts.map((item) => {
             const busy = Boolean(busyRemoteQueueIds[item.id]);
+            const isEditingThis = editingQueueId === item.id;
             const reason = queueReasonText(
               item.queueReason ?? session?.queueReasons[item.id],
               props.providerLabel
             );
             return (
               <div key={`remote-q:${item.id}`} className="cv-user is-pending">
-                {item.text ? (
+                {isEditingThis ? (
+                  <div
+                    className="cv-bubble"
+                    style={{
+                      width: '100%',
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: 8,
+                    }}
+                  >
+                    <textarea
+                      className="sv-field"
+                      rows={2}
+                      value={editingQueueText}
+                      disabled={savingQueueEdit}
+                      aria-label="Sıradaki mesajı düzenle"
+                      onChange={(event) => setEditingQueueText(event.target.value)}
+                    />
+                    <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        disabled={savingQueueEdit}
+                        onClick={() => {
+                          setEditingQueueId(null);
+                          setEditingQueueText('');
+                        }}
+                      >
+                        Vazgeç
+                      </Button>
+                      <Button
+                        variant="primary"
+                        size="sm"
+                        busy={savingQueueEdit}
+                        disabled={!editingQueueText.trim()}
+                        onClick={() => void saveInlineQueueEdit(item.id)}
+                      >
+                        Kaydet
+                      </Button>
+                    </div>
+                  </div>
+                ) : item.text ? (
                   <div className="cv-bubble">
                     <p className="cv-bubble-text">{item.text}</p>
                   </div>
@@ -2661,6 +3212,16 @@ function ChatView(props: {
                   </span>
                   {reason ? <span className="cv-pending-reason">{reason}</span> : null}
                   <span className="cv-pending-actions">
+                    {!isEditingThis ? (
+                      <button
+                        type="button"
+                        className="cv-link-btn"
+                        disabled={busy}
+                        onClick={() => startInlineQueueEdit(item.id, item.text)}
+                      >
+                        Düzenle
+                      </button>
+                    ) : null}
                     <button
                       type="button"
                       className="cv-link-btn"
@@ -2974,11 +3535,14 @@ function ChatView(props: {
               Bu oturum kapalı — yeni mesaj gönderilemiyor.
             </div>
           ) : null}
-          {composer.attachments.length ? (
-            <div className="cv-attach-row">
+          {composer.attachments.length ||
+          attachedFiles.length ||
+          linkedChats.length ||
+          linkedIssues.length ? (
+            <div className="cv-attach-row" style={{ flexWrap: 'wrap', gap: 6 }}>
               {composer.attachments.map((image, index) => (
                 <button
-                  key={index}
+                  key={`img-${index}`}
                   type="button"
                   className="cv-attach"
                   aria-label={`${image.name} görselini kaldır`}
@@ -2998,6 +3562,110 @@ function ChatView(props: {
                   <span className="cv-attach-x" aria-hidden="true">
                     <XIcon size={12} />
                   </span>
+                </button>
+              ))}
+              {attachedFiles.map((file, index) => (
+                <button
+                  key={`file-${index}-${file.name}`}
+                  type="button"
+                  className="cv-tag"
+                  aria-label={`${file.name} dosyasını kaldır`}
+                  onClick={() => {
+                    const current = composerRef.current;
+                    const nextFiles = (current.files ?? []).filter((_, i) => i !== index);
+                    updateComposer({
+                      ...current,
+                      ...(nextFiles.length > 0 ? { files: nextFiles } : { files: undefined }),
+                    });
+                  }}
+                  style={{
+                    cursor: 'pointer',
+                    maxWidth: 210,
+                    padding: '4px 8px',
+                    gap: 5,
+                    border: '1px solid var(--sv-line)',
+                  }}
+                >
+                  <PaperclipIcon size={12} />
+                  <span
+                    style={{
+                      overflow: 'hidden',
+                      textOverflow: 'ellipsis',
+                      whiteSpace: 'nowrap',
+                    }}
+                  >
+                    {file.name}
+                  </span>
+                  {file.size ? (
+                    <span style={{ opacity: 0.7, flexShrink: 0 }}>
+                      {formatMobileFileSize(file.size)}
+                    </span>
+                  ) : null}
+                  <XIcon size={12} />
+                </button>
+              ))}
+              {linkedChats.map((chat) => (
+                <button
+                  key={`chat-ref:${chat.id}`}
+                  type="button"
+                  className="cv-tag"
+                  aria-label={`${chat.title} sohbet bağlamını kaldır`}
+                  onClick={() =>
+                    setLinkedChats((prev) => prev.filter((item) => item.id !== chat.id))
+                  }
+                  style={{
+                    cursor: 'pointer',
+                    maxWidth: 220,
+                    padding: '4px 8px',
+                    gap: 5,
+                    border: '1px solid var(--sv-line)',
+                  }}
+                >
+                  <MessageSquareIcon size={12} />
+                  <span
+                    style={{
+                      overflow: 'hidden',
+                      textOverflow: 'ellipsis',
+                      whiteSpace: 'nowrap',
+                    }}
+                  >
+                    @{chat.title}
+                  </span>
+                  <XIcon size={12} />
+                </button>
+              ))}
+              {linkedIssues.map((issue) => (
+                <button
+                  key={`issue-ref:${issue.provider}:${issue.key}`}
+                  type="button"
+                  className="cv-tag"
+                  aria-label={`${issue.key} görev bağlamını kaldır`}
+                  onClick={() =>
+                    setLinkedIssues((prev) =>
+                      prev.filter(
+                        (item) => !(item.provider === issue.provider && item.key === issue.key)
+                      )
+                    )
+                  }
+                  style={{
+                    cursor: 'pointer',
+                    maxWidth: 220,
+                    padding: '4px 8px',
+                    gap: 5,
+                    border: '1px solid var(--sv-line)',
+                  }}
+                >
+                  <ListChecksIcon size={12} />
+                  <span
+                    style={{
+                      overflow: 'hidden',
+                      textOverflow: 'ellipsis',
+                      whiteSpace: 'nowrap',
+                    }}
+                  >
+                    {issue.key} · {issue.title}
+                  </span>
+                  <XIcon size={12} />
                 </button>
               ))}
             </div>
@@ -3062,6 +3730,18 @@ function ChatView(props: {
                 const files = Array.from(event.currentTarget.files ?? []);
                 event.currentTarget.value = '';
                 if (files.length) void addImages(files);
+              }}
+            />
+            <input
+              ref={fileInput}
+              type="file"
+              accept={FILE_INPUT_ACCEPT}
+              multiple
+              hidden
+              onChange={(event) => {
+                const files = Array.from(event.currentTarget.files ?? []);
+                event.currentTarget.value = '';
+                if (files.length) void addFiles(files);
               }}
             />
             <IconButton
@@ -3183,15 +3863,18 @@ function ChatView(props: {
                   <MediaIcon size={19} />
                 </span>
               }
-              title="Görsel ekle"
+              title="Fotoğraf ekle"
               subtitle={
-                composer.attachments.length >= 2
-                  ? 'En fazla iki görsel eklenebilir'
-                  : `PNG, JPEG, GIF veya WebP · ${composer.attachments.length}/2`
+                composer.attachments.length >= MAX_MOBILE_IMAGES
+                  ? `En fazla ${MAX_MOBILE_IMAGES} fotoğraf eklenebilir`
+                  : `PNG, JPEG, GIF veya WebP · ≤ 512 KB · ${composer.attachments.length}/${MAX_MOBILE_IMAGES}`
               }
               onClick={() => {
-                if (composer.attachments.length >= 2) {
-                  setToastMsg({ tone: 'err', text: 'En fazla iki görsel eklenebilir.' });
+                if (composer.attachments.length >= MAX_MOBILE_IMAGES) {
+                  setToastMsg({
+                    tone: 'err',
+                    text: `En fazla ${MAX_MOBILE_IMAGES} fotoğraf eklenebilir.`,
+                  });
                   setActiveModal(null);
                   return;
                 }
@@ -3202,16 +3885,79 @@ function ChatView(props: {
             <Row
               leading={
                 <span className="cv-row-icon">
-                  <SlashIcon size={19} />
+                  <PaperclipIcon size={19} />
                 </span>
               }
-              title="Hızlı komutlar"
-              subtitle="/plan, /test, /ozet ve oturum komutları"
+              title="Dosya ekle"
+              subtitle={
+                attachedFiles.length >= MAX_MOBILE_FILES
+                  ? `En fazla ${MAX_MOBILE_FILES} dosya eklenebilir`
+                  : `PDF, belge, kod, ses · ≤ 2 MB · ${attachedFiles.length}/${MAX_MOBILE_FILES}`
+              }
               onClick={() => {
+                if (attachedFiles.length >= MAX_MOBILE_FILES) {
+                  setToastMsg({
+                    tone: 'err',
+                    text: `En fazla ${MAX_MOBILE_FILES} dosya eklenebilir.`,
+                  });
+                  setActiveModal(null);
+                  return;
+                }
+                fileInput.current?.click();
                 setActiveModal(null);
-                setSlashDismissedDraft(null);
-                setSlashMenuOpen(true);
               }}
+            />
+            <Row
+              leading={
+                <span className="cv-row-icon">
+                  <BookOpenIcon size={19} />
+                </span>
+              }
+              title="Hazır Şablonlar"
+              subtitle="Kayıtlı istem kütüphanesinden tek dokunuşla ekle"
+              chevron
+              onClick={() => setActiveModal('prompt-library')}
+            />
+            <Row
+              leading={
+                <span className="cv-row-icon">
+                  <GitBranchIcon size={19} />
+                </span>
+              }
+              title="Başka Sohbet Bağla"
+              subtitle={
+                linkedChats.length > 0
+                  ? `${linkedChats.length} sohbet referansı bağlı`
+                  : 'Başka bir sohbeti referans olarak ekle'
+              }
+              chevron
+              onClick={() => setActiveModal('link-chat')}
+            />
+            <Row
+              leading={
+                <span className="cv-row-icon">
+                  <ListChecksIcon size={19} />
+                </span>
+              }
+              title="Görev / Issue Bağla"
+              subtitle={
+                linkedIssues.length > 0
+                  ? `${linkedIssues.length} görev bağlandı`
+                  : 'GitHub, Linear, Jira veya Notion kaydı ekle'
+              }
+              chevron
+              onClick={() => setActiveModal('issues')}
+            />
+            <Row
+              leading={
+                <span className="cv-row-icon">
+                  <HistoryIcon size={19} />
+                </span>
+              }
+              title="Taslak Zulası"
+              subtitle="Yazdığın taslağı sakla veya kayıtlı taslağı geri yükle"
+              chevron
+              onClick={() => setActiveModal('draft-stash')}
             />
             <Row
               leading={
@@ -3221,6 +3967,7 @@ function ChatView(props: {
               }
               title="Yan sohbet"
               subtitle="Ana sohbeti bölmeden kısa bir soru sor"
+              chevron
               onClick={() => setActiveModal('side-chat')}
             />
           </div>
@@ -3232,7 +3979,7 @@ function ChatView(props: {
           open
           onClose={closeModal}
           title="Sohbet seçenekleri"
-          subtitle={props.title}
+          subtitle={displayTitle}
           className="cv-options-sheet"
         >
           <Section title="Oturum">
@@ -3294,43 +4041,149 @@ function ChatView(props: {
                 chevron
                 onClick={() => setActiveModal('quota')}
               />
-              {props.usage ? (
-                <div className="sv-row cv-ctx-row">
+              {props.usage || (convStats && convStats.totalTokens > 0) ? (
+                <div className="sv-row cv-ctx-row" style={{ alignItems: 'flex-start' }}>
                   <span className="cv-row-icon">
                     <LayersIcon size={19} />
                   </span>
-                  <span className="sv-row-main">
-                    <span className="sv-row-title">Bağlam kullanımı</span>
-                    <span className="sv-row-sub">
-                      {formatTokens(props.usage.contextUsed)} /{' '}
-                      {formatTokens(props.usage.contextSize)} token · %{props.usage.percent}
-                      {props.usage.cost
-                        ? ` · ${props.usage.cost.amount.toLocaleString('tr-TR', {
-                            maximumFractionDigits: 2,
-                          })} ${props.usage.cost.currency}`
-                        : ''}
-                    </span>
-                    <span
-                      className="cv-meter"
-                      role="progressbar"
-                      aria-label="Bağlam kullanımı"
-                      aria-valuenow={props.usage.percent}
-                      aria-valuemin={0}
-                      aria-valuemax={100}
-                    >
+                  <span className="sv-row-main" style={{ gap: 6 }}>
+                    <span className="sv-row-title">Bağlam ve token kullanımı</span>
+                    {props.usage ? (
+                      <>
+                        <span className="sv-row-sub">
+                          {formatTokens(props.usage.contextUsed)} /{' '}
+                          {formatTokens(props.usage.contextSize)} token · %{props.usage.percent}
+                          {props.usage.cost
+                            ? ` · ${props.usage.cost.amount.toLocaleString('tr-TR', {
+                                maximumFractionDigits: 2,
+                              })} ${props.usage.cost.currency}`
+                            : ''}
+                        </span>
+                        <span
+                          className="cv-meter"
+                          role="progressbar"
+                          aria-label="Bağlam kullanımı"
+                          aria-valuenow={props.usage.percent}
+                          aria-valuemin={0}
+                          aria-valuemax={100}
+                        >
+                          <span
+                            className={`cv-meter-fill${
+                              props.usage.percent >= 85
+                                ? ' is-danger'
+                                : props.usage.percent >= 65
+                                  ? ' is-warn'
+                                  : ''
+                            }`}
+                            style={{ width: `${props.usage.percent}%` }}
+                          />
+                        </span>
+                      </>
+                    ) : null}
+                    {convStats && convStats.totalTokens > 0 ? (
                       <span
-                        className={`cv-meter-fill${
-                          props.usage.percent >= 85
-                            ? ' is-danger'
-                            : props.usage.percent >= 65
-                              ? ' is-warn'
-                              : ''
-                        }`}
-                        style={{ width: `${props.usage.percent}%` }}
-                      />
-                    </span>
+                        className="sv-row-sub"
+                        style={{ display: 'flex', flexWrap: 'wrap', gap: '4px 10px' }}
+                      >
+                        <span>Girdi: {formatTokens(convStats.inputTokens)}</span>
+                        {convStats.cachedInputTokens > 0 ? (
+                          <span>Önbellek: {formatTokens(convStats.cachedInputTokens)}</span>
+                        ) : null}
+                        <span>Çıktı: {formatTokens(convStats.outputTokens)}</span>
+                        {convStats.reportedCostUsd !== undefined ||
+                        convStats.estimatedCostUsd !== undefined ? (
+                          <strong>
+                            {convStats.reportedCostUsd !== undefined
+                              ? formatUsdCost(convStats.reportedCostUsd)
+                              : `~${formatUsdCost(convStats.estimatedCostUsd ?? 0)}`}
+                          </strong>
+                        ) : null}
+                      </span>
+                    ) : loadingConvStats ? (
+                      <span className="sv-row-sub">Token kırılımı okunuyor…</span>
+                    ) : null}
+                    {!isClosed ? (
+                      <div style={{ marginTop: 4 }}>
+                        <Button
+                          variant="secondary"
+                          size="sm"
+                          busy={compactingContext}
+                          disabled={isWorking}
+                          leading={<SparklesIcon size={14} />}
+                          onClick={() => void handleCompactContext()}
+                        >
+                          Bağlamı Sıkıştır
+                        </Button>
+                      </div>
+                    ) : null}
                   </span>
                 </div>
+              ) : null}
+              {renamingOpen ? (
+                <div
+                  className="sv-row"
+                  style={{ flexDirection: 'column', alignItems: 'stretch', gap: 8 }}
+                >
+                  <span className="sv-label" style={{ margin: 0 }}>
+                    Sohbeti yeniden adlandır
+                  </span>
+                  <input
+                    type="text"
+                    className="sv-field"
+                    value={renameDraft}
+                    maxLength={200}
+                    placeholder="Yeni sohbet başlığı…"
+                    aria-label="Yeni sohbet başlığı"
+                    disabled={renamingBusy}
+                    onChange={(event) => setRenameDraft(event.target.value)}
+                  />
+                  <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end' }}>
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      disabled={renamingBusy}
+                      onClick={() => setRenamingOpen(false)}
+                    >
+                      Vazgeç
+                    </Button>
+                    <Button
+                      variant="primary"
+                      size="sm"
+                      busy={renamingBusy}
+                      disabled={!renameDraft.trim()}
+                      onClick={() => void handleRenameConversation()}
+                    >
+                      Kaydet
+                    </Button>
+                  </div>
+                </div>
+              ) : (
+                <Row
+                  leading={
+                    <span className="cv-row-icon">
+                      <MessageSquareIcon size={19} />
+                    </span>
+                  }
+                  title="Sohbeti yeniden adlandır"
+                  subtitle={displayTitle}
+                  onClick={() => {
+                    setRenameDraft(displayTitle);
+                    setRenamingOpen(true);
+                  }}
+                />
+              )}
+              {props.taskId && movableProjects.length > 0 ? (
+                <Row
+                  leading={
+                    <span className="cv-row-icon">
+                      <FolderIcon size={19} />
+                    </span>
+                  }
+                  title="Başka projeye taşı"
+                  subtitle={props.projectName || 'Serbest sohbeti projeye bağla'}
+                  chevron
+                  onClick={() => setActiveModal('move-project')}
+                />
               ) : null}
               <Row
                 leading={
@@ -3398,6 +4251,43 @@ function ChatView(props: {
                   subtitle={diffStatSummary}
                   chevron
                   onClick={() => setActiveModal('diff')}
+                />
+              ) : null}
+              {props.projectId && props.taskId ? (
+                <Row
+                  leading={
+                    <span className="cv-row-icon">
+                      <ShieldAlertIcon size={19} />
+                    </span>
+                  }
+                  title="Bağımsız kod incelemesi"
+                  subtitle="Farklı bir ajanla salt-okunur denetim başlat"
+                  chevron
+                  onClick={() => setActiveModal('code-review')}
+                />
+              ) : null}
+              <Row
+                leading={
+                  <span className="cv-row-icon">
+                    <BookOpenIcon size={19} />
+                  </span>
+                }
+                title="Atlas kartı & arama"
+                subtitle="Oturum kartı yaz, proje geçmişi ve notlarda ara"
+                chevron
+                onClick={() => setActiveModal('atlas')}
+              />
+              {props.projectId && props.workspaceId ? (
+                <Row
+                  leading={
+                    <span className="cv-row-icon">
+                      <ServerIcon size={19} />
+                    </span>
+                  }
+                  title="Canlı önizleme sunucuları"
+                  subtitle="Çalışma alanındaki geliştirme sunucularını aç"
+                  chevron
+                  onClick={() => setActiveModal('preview-servers')}
                 />
               ) : null}
               {conversationMedia.length > 0 ? (
@@ -3543,36 +4433,53 @@ function ChatView(props: {
             </Section>
           ) : null}
 
-          {canExportMarkdown ? (
-            <Section title="Dışa aktar">
-              <div className="sv-list">
-                <Row
-                  leading={
-                    <span className="cv-row-icon">
-                      <CopyIcon size={19} />
-                    </span>
-                  }
-                  title="Markdown olarak kopyala"
-                  onClick={() => {
-                    setActiveModal(null);
-                    void copyTranscriptMarkdown();
-                  }}
-                />
-                <Row
-                  leading={
-                    <span className="cv-row-icon">
-                      <ShareIcon size={19} />
-                    </span>
-                  }
-                  title="Paylaş"
-                  onClick={() => {
-                    setActiveModal(null);
-                    void shareTranscriptMarkdown();
-                  }}
-                />
-              </div>
-            </Section>
-          ) : null}
+          <Section title="Dışa aktar">
+            <div className="sv-list">
+              <Row
+                leading={
+                  <span className="cv-row-icon">
+                    <GlobeIcon size={19} />
+                  </span>
+                }
+                title="Çıktıyı ağda paylaş"
+                subtitle={
+                  latestAssistantArtifact
+                    ? 'Son yanıtı yerel ağ bağlantısıyla paylaş'
+                    : 'Aktif yerel ağ paylaşımlarını yönet'
+                }
+                chevron
+                onClick={() => setActiveModal('artifact-shares')}
+              />
+              {canExportMarkdown ? (
+                <>
+                  <Row
+                    leading={
+                      <span className="cv-row-icon">
+                        <CopyIcon size={19} />
+                      </span>
+                    }
+                    title="Markdown olarak kopyala"
+                    onClick={() => {
+                      setActiveModal(null);
+                      void copyTranscriptMarkdown();
+                    }}
+                  />
+                  <Row
+                    leading={
+                      <span className="cv-row-icon">
+                        <ShareIcon size={19} />
+                      </span>
+                    }
+                    title="Paylaş"
+                    onClick={() => {
+                      setActiveModal(null);
+                      void shareTranscriptMarkdown();
+                    }}
+                  />
+                </>
+              ) : null}
+            </div>
+          </Section>
         </Sheet>
       ) : null}
 
@@ -3843,12 +4750,308 @@ function ChatView(props: {
         <MobileDiffSheet
           api={props.api}
           workspaceId={props.workspaceId}
+          projectId={props.projectId}
+          taskId={props.taskId}
+          currentProviderId={props.providerId}
+          catalog={props.catalogAgents}
+          agentNames={props.agentNames}
+          onOpenConversation={(conversationId, providerId, title) => {
+            closeModal();
+            props.onConversationsChanged?.();
+            props.onRefreshHandoffs?.();
+            props.onSwitchConversation({
+              name: 'chat',
+              conversationId,
+              title,
+              providerId,
+              projectId: props.projectId,
+              projectName: props.projectName,
+              taskId: props.taskId,
+              taskName: props.taskName,
+              workspaceId: props.workspaceId,
+            });
+          }}
           onAskAboutFile={(filePath) => {
             setDraft(`\`${filePath}\` dosyasındaki değişiklikleri incele: `);
             requestAnimationFrame(() => textareaRef.current?.focus());
           }}
           onClose={closeModal}
         />
+      ) : null}
+
+      <PromptLibrarySheet
+        open={activeModal === 'prompt-library'}
+        onClose={closeModal}
+        api={props.api}
+        onPick={(content) => {
+          setDraft((prev) => (prev.trimEnd() ? `${prev.trimEnd()}\n\n${content}` : content));
+          requestAnimationFrame(() => textareaRef.current?.focus());
+        }}
+      />
+
+      <IssuesSheet
+        open={activeModal === 'issues'}
+        onClose={closeModal}
+        api={props.api}
+        projectId={props.projectId}
+        onSelectIssue={(issue) => {
+          setLinkedIssues((prev) => {
+            if (prev.some((item) => item.provider === issue.provider && item.key === issue.key)) {
+              return prev;
+            }
+            return [...prev, issue];
+          });
+          setToastMsg({ tone: 'ok', text: `${issue.key} bağlam olarak eklendi.` });
+        }}
+      />
+
+      {props.projectId && props.taskId ? (
+        <CodeReviewSheet
+          open={activeModal === 'code-review'}
+          onClose={closeModal}
+          api={props.api}
+          projectId={props.projectId}
+          taskId={props.taskId}
+          currentProviderId={props.providerId}
+          catalog={props.catalogAgents}
+          agentNames={props.agentNames}
+          onStarted={(conversationId, providerId, title) => {
+            closeModal();
+            props.onConversationsChanged?.();
+            props.onRefreshHandoffs?.();
+            props.onSwitchConversation({
+              name: 'chat',
+              conversationId,
+              title,
+              providerId,
+              projectId: props.projectId,
+              projectName: props.projectName,
+              taskId: props.taskId,
+              taskName: props.taskName,
+              workspaceId: props.workspaceId,
+            });
+          }}
+        />
+      ) : null}
+
+      <AtlasSheet
+        open={activeModal === 'atlas'}
+        onClose={closeModal}
+        api={props.api}
+        projectId={props.projectId}
+        projectName={props.projectName}
+        conversationId={props.conversationId}
+      />
+
+      {props.projectId && props.workspaceId ? (
+        <PreviewServersSheet
+          open={activeModal === 'preview-servers'}
+          onClose={closeModal}
+          api={props.api}
+          projectId={props.projectId}
+          workspaceId={props.workspaceId}
+          hostAddresses={props.hostAddresses}
+        />
+      ) : null}
+
+      <ArtifactSharesSheet
+        open={activeModal === 'artifact-shares'}
+        onClose={closeModal}
+        api={props.api}
+        quickArtifact={latestAssistantArtifact}
+      />
+
+      {activeModal === 'link-chat' ? (
+        <Sheet
+          open
+          onClose={closeModal}
+          size="full"
+          title="Başka Sohbet Bağla"
+          subtitle="Seçtiğin sohbet mesajına referans olarak eklenir"
+        >
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+            <div className="sv-search">
+              <SearchIcon size={17} />
+              <input
+                type="search"
+                value={linkChatFilter}
+                placeholder="Sohbet veya ajan ara…"
+                aria-label="Bağlanacak sohbeti ara"
+                onChange={(event) => setLinkChatFilter(event.target.value)}
+              />
+              {linkChatFilter ? (
+                <IconButton label="Aramayı temizle" onClick={() => setLinkChatFilter('')}>
+                  <XIcon size={16} />
+                </IconButton>
+              ) : null}
+            </div>
+            {loadingLazyConvs ? <Loading label="Sohbetler yükleniyor…" /> : null}
+            {!loadingLazyConvs && linkableConversations.length === 0 ? (
+              <p className="cv-sheet-note">Bağlanabilecek başka sohbet bulunamadı.</p>
+            ) : (
+              <div className="sv-list">
+                {linkableConversations.slice(0, 40).map((conv) => {
+                  const alreadyLinked = linkedChats.some((item) => item.id === conv.id);
+                  return (
+                    <Row
+                      key={conv.id}
+                      leading={
+                        <ProviderAvatar
+                          providerId={conv.providerId}
+                          size="sm"
+                          names={props.agentNames}
+                        />
+                      }
+                      title={conv.title}
+                      subtitle={providerDisplayName(conv.providerId, props.agentNames)}
+                      trailing={alreadyLinked ? <CheckIcon size={17} className="cv-check" /> : null}
+                      onClick={() => {
+                        setLinkedChats((prev) =>
+                          prev.some((item) => item.id === conv.id)
+                            ? prev.filter((item) => item.id !== conv.id)
+                            : [
+                                ...prev,
+                                { id: conv.id, title: conv.title, providerId: conv.providerId },
+                              ]
+                        );
+                        setActiveModal(null);
+                      }}
+                    />
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        </Sheet>
+      ) : null}
+
+      {activeModal === 'draft-stash' ? (
+        <Sheet
+          open
+          onClose={closeModal}
+          title="Taslak Zulası"
+          subtitle="Yarım kalan istemleri cihazda sakla ve geri yükle"
+        >
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+            {draft.trim() ? (
+              <Button
+                variant="primary"
+                size="md"
+                block
+                leading={<PlusIcon size={16} />}
+                onClick={() => {
+                  const saved = saveDraftStash(draft);
+                  if (saved) {
+                    setDraftStashes(listDraftStashes());
+                    setDraft('');
+                    setToastMsg({ tone: 'ok', text: 'Mevcut taslak zulaya kaydedildi.' });
+                  }
+                }}
+              >
+                Mevcut taslağı zulaya kaydet
+              </Button>
+            ) : null}
+            {draftStashes.length === 0 ? (
+              <p className="cv-sheet-note">
+                Henüz kayıtlı taslak yok. Mesaj kutusuna yazıp buradan saklayabilirsin.
+              </p>
+            ) : (
+              <div className="sv-list">
+                {draftStashes.map((item) => (
+                  <div
+                    key={item.id}
+                    className="sv-row"
+                    style={{ alignItems: 'center', gap: 8 }}
+                  >
+                    <button
+                      type="button"
+                      className="sv-row-main"
+                      style={{
+                        border: 0,
+                        background: 'transparent',
+                        color: 'inherit',
+                        textAlign: 'left',
+                        padding: 0,
+                        cursor: 'pointer',
+                      }}
+                      onClick={() => {
+                        triggerHaptic('light');
+                        setDraft((prev) =>
+                          prev.trimEnd() ? `${prev.trimEnd()}\n\n${item.text}` : item.text
+                        );
+                        setActiveModal(null);
+                        requestAnimationFrame(() => textareaRef.current?.focus());
+                      }}
+                    >
+                      <span
+                        className="sv-row-title"
+                        style={{
+                          overflow: 'hidden',
+                          display: '-webkit-box',
+                          WebkitLineClamp: 2,
+                          WebkitBoxOrient: 'vertical',
+                          whiteSpace: 'pre-wrap',
+                        }}
+                      >
+                        {item.text}
+                      </span>
+                      {item.createdAt > 0 ? (
+                        <span className="sv-row-sub">
+                          {new Date(item.createdAt).toLocaleString('tr-TR', {
+                            day: 'numeric',
+                            month: 'short',
+                            hour: '2-digit',
+                            minute: '2-digit',
+                          })}
+                        </span>
+                      ) : null}
+                    </button>
+                    <IconButton
+                      label="Taslağı sil"
+                      onClick={() => {
+                        removeDraftStash(item.id);
+                        setDraftStashes(listDraftStashes());
+                      }}
+                    >
+                      <TrashIcon size={16} />
+                    </IconButton>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </Sheet>
+      ) : null}
+
+      {activeModal === 'move-project' && props.taskId ? (
+        <Sheet
+          open
+          onClose={() => !movingProjectId && closeModal()}
+          title="Başka Projeye Taşı"
+          subtitle="Sohbeti ve görevi hedef projeye aktar"
+        >
+          <div className="sv-list">
+            {movableProjects.map((project) => (
+              <Row
+                key={project.id}
+                leading={
+                  <span className="cv-row-icon">
+                    {project.remote ? <ServerIcon size={18} /> : <FolderIcon size={18} />}
+                  </span>
+                }
+                title={movingProjectId === project.id ? 'Taşınıyor…' : project.name}
+                subtitle={project.path}
+                trailing={
+                  movingProjectId === project.id ? (
+                    <span className="spinner xs" aria-hidden="true" />
+                  ) : null
+                }
+                chevron={movingProjectId !== project.id}
+                onClick={movingProjectId ? undefined : () => void handleMoveToProject(project)}
+              />
+            ))}
+          </div>
+        </Sheet>
       ) : null}
 
       {activeModal === 'add-tab' && props.projectId && props.taskId ? (
@@ -5245,6 +6448,10 @@ function Entry(props: {
       return <InlinePlanCard entries={entry.entries} streaming={entry.streaming} />;
 
     case 'tool': {
+      const widget = extractMobileWidgetFromTool(entry);
+      if (widget) {
+        return <ChatWidgetCard widget={widget} />;
+      }
       const preview = entry.detail ? entry.detail.split('\n')[0]?.slice(0, 72) : null;
       const clippedOutput =
         entry.output && entry.output.length > 3500

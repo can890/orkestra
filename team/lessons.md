@@ -74,3 +74,11 @@ Compact, durable engineering invariants — keep additions concise and non-dupli
 
 5. **Deduplicate Global MCP Registrations & Add Idle Timers to All Helper Daemons**
    - Strip noisy inherited shell/session env vars (`PWD`, `SHLVL`, `TMPDIR`, tokens) and normalize `PATH` when keying global (`!cwd`) hub servers, classify remote `uvx` packages without relative paths as global home-scoped, and ensure every long-lived helper (including `speaker_gate.py serve`) has a desktop idle unload timer (`90s`) with transparent respawn.
+
+## Mobil Tam Özellik Eşitliği & Uzak Yüzey Paritesi
+
+1. **Uzak Yüzey Listeleri ve `.strict()` Şema Alan Eşleşmesi**
+   - Mobil `api.call` / `api.live` kullanan tüm bileşenler (yedek dallar dahil: `heySovra.getState`/`setSettings`, `pullRequests.getPullRequestByUrl`) hem `remote-surface.ts` hem `apps/orkestra-mobile/src/core/wire-client.ts` listelerinde birebir yer almalı ve `.strict()` Zod şema alan adları (`{ name, mimeType, data }`, `{ id, title, prompt }`) istemciyle tam eşleşmelidir.
+
+2. **Canlı Konu ve Liste Yordamlarında Sır ve Yerel Yol Temizliği**
+   - Uzak erişime açılan canlı konularda (`sourceControl.repository.model.remotes`, `logHealth.report.report`) ve liste yordamlarında (`machines.getMachines`, `mediaStudio.listGallery`) hem ilk `snapshot` hem akan `subscribe` deltaları üzerinde gömülü URL kimlik bilgileri (`user:token@`), SSH sırları ve ham yerel disk yolları soyulmalıdır.

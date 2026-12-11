@@ -76,21 +76,15 @@ import {
 } from '@/core/wire-client';
 import { ConnectionBanner, GlobalPermissionBanner, Loading, SovraMark } from './ui/components';
 import { CreateModal, type CreateMode } from './ui/CreateModal';
+import { HeySovraAssistant } from './ui/HeySovraAssistant';
 import { useConnectionStatus, useLive, useQuery } from './ui/hooks';
-import {
-  FolderIcon,
-  GaugeIcon,
-  LayoutGridIcon,
-  MessageSquareIcon,
-  SettingsIcon,
-} from './ui/icons';
+import { FolderIcon, GaugeIcon, LayoutGridIcon, MessageSquareIcon, SettingsIcon } from './ui/icons';
 import { TabBar, type TabId } from './ui/kit';
 import { NewChatSheet, type NewChatRequest } from './ui/NewChatSheet';
 import { NotificationsSheet } from './ui/NotificationsSheet';
 import { closeTopOverlay } from './ui/overlay-back';
 import { CORE_USAGE_PROVIDERS, primaryRemainingPercent } from './ui/ProviderBrand';
 import { QuickHostSheet } from './ui/QuickHostSheet';
-import { HeySovraAssistant } from './ui/HeySovraAssistant';
 import './styles/hey-sovra.css';
 import { useRouter } from './ui/router';
 import { AccountsScreen } from './ui/screens/AccountsScreen';
@@ -970,9 +964,7 @@ function PairedWorkbench(props: {
           }
           if (prompt) {
             try {
-              unwrapResult(
-                await api.call('conversations.acp.attach', { conversationId })
-              );
+              unwrapResult(await api.call('conversations.acp.attach', { conversationId }));
               unwrapResult(
                 await api.call('conversations.acp.sendPrompt', {
                   conversationId,
@@ -1221,7 +1213,56 @@ function PairedWorkbench(props: {
         workspaceId: project?.repositoryWorkspaceId ?? undefined,
       });
     },
-    [allConversations, conversations, projectList, push, record.hostId, selectedAgentId, state.hosts]
+    [
+      allConversations,
+      conversations,
+      projectList,
+      push,
+      record.hostId,
+      selectedAgentId,
+      state.hosts,
+    ]
+  );
+
+  const handleOpenTaskFromPano = useCallback(
+    (projectId: string, taskId: string) => {
+      allConversations.reload();
+      const project = projectList.find((p) => p.id === projectId);
+      const task = liveTasksById[taskId];
+      const existing = conversations.find((c) => c.taskId === taskId && c.chatCapable);
+      if (existing) {
+        push({
+          name: 'chat',
+          conversationId: existing.id,
+          title: resolveConversationTitle(existing, task?.name),
+          providerId: existing.providerId,
+          projectId,
+          projectName: project?.name,
+          taskId,
+          taskName: task?.name ?? existing.taskName,
+          workspaceId: task?.workspaceId ?? project?.repositoryWorkspaceId ?? undefined,
+        });
+        return;
+      }
+      if (taskId) {
+        push({
+          name: 'conversations',
+          projectId,
+          projectName: project?.name,
+          taskId,
+          taskName: task?.name ?? 'Görev',
+        });
+        return;
+      }
+      if (project) {
+        push({
+          name: 'tasks',
+          projectId: project.id,
+          projectName: project.name,
+        });
+      }
+    },
+    [allConversations, conversations, liveTasksById, projectList, push]
   );
 
   const activeTab: TabId | null =
@@ -1328,11 +1369,13 @@ function PairedWorkbench(props: {
                 workspaceId: target.workspaceId ?? undefined,
               })
             }
+            onOpenTask={handleOpenTaskFromPano}
           />
         ) : null}
 
         {route.name === 'projects' ? (
           <ProjectsScreen
+            api={api}
             projects={projectList}
             loading={projects.loading}
             error={projects.error}
@@ -1394,6 +1437,8 @@ function PairedWorkbench(props: {
             siblingConversations={siblingConversations}
             allConversations={conversations}
             projects={projectList}
+            allProjects={projectList}
+            hostAddresses={record.addresses}
             sessions={sessions}
             catalogAgents={catalogAgents}
             remoteSkills={remoteSkills}
@@ -1405,10 +1450,12 @@ function PairedWorkbench(props: {
             handoffs={handoffs}
             handoffRecord={handoffs[activeChatRoute.conversationId]}
             onRefreshHandoffs={refreshHandoffsAndConversations}
+            onConversationsChanged={() => allConversations.reload()}
             onRefreshUsage={() => setUsageTick((v) => v + 1)}
             onRegisterBackHandler={registerChildBackHandler}
             onOpenVoiceSettings={() => push({ name: 'settings', section: 'voice' })}
             onSwitchConversation={replace}
+            onNavigateConversation={push}
             back={back}
           />
         ) : null}
@@ -1476,8 +1523,7 @@ function PairedWorkbench(props: {
               id: 'pano',
               label: 'Pano',
               icon: <LayoutGridIcon size={22} />,
-              dot:
-                pendingPermissionItems.length > 0 || activeWorkingCount > 0 ? 'warn' : null,
+              dot: pendingPermissionItems.length > 0 || activeWorkingCount > 0 ? 'warn' : null,
             },
             { id: 'projects', label: 'Projeler', icon: <FolderIcon size={22} /> },
             {
@@ -1509,6 +1555,7 @@ function PairedWorkbench(props: {
 
       <NewChatSheet
         open={newChat.open}
+        api={api}
         providers={QUICK_CHAT_PROVIDERS}
         selectedProviderId={selectedAgentId}
         projects={projectList}

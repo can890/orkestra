@@ -2429,7 +2429,8 @@
 .cv-seg-btn {
   flex: 1;
   min-width: 0;
-  height: 38px;
+  min-height: 40px;
+  height: 40px;
   padding: 0 8px;
   border: 1px solid transparent;
   border-radius: var(--sv-r-sm);
@@ -4484,4 +4485,18 @@
   gap: 8px;
   padding-top: 8px;
   border-top: 1px solid var(--sv-line);
+}
+
+/* ── Sohbet içi widget ve diff/ek alt sayfa taşma koruması ────────────────── */
+
+.cv-assistant section[aria-label^='Widget:'] {
+  max-width: 100%;
+}
+
+.cv-assistant section[aria-label^='Widget:'] iframe {
+  max-width: 100%;
+}
+
+.cv-diff-files > div:last-child {
+  border-bottom: 0 !important;
 }

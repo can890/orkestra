@@ -6,13 +6,49 @@ export type OutboxScope = {
   conversationId: string;
 };
 
+export const MAX_MOBILE_IMAGES = 4;
+export const MAX_MOBILE_IMAGE_BYTES = 512 * 1024;
+export const MAX_MOBILE_FILES = 3;
+export const MAX_MOBILE_FILE_BYTES = 2 * 1024 * 1024;
+
+export const MOBILE_FILE_MIME_TYPES = [
+  'application/pdf',
+  'text/plain',
+  'text/markdown',
+  'text/csv',
+  'application/json',
+  'text/html',
+  'text/xml',
+  'text/javascript',
+  'text/typescript',
+  'text/css',
+  'audio/mpeg',
+  'audio/wav',
+  'audio/mp4',
+  'audio/ogg',
+  'audio/webm',
+] as const;
+
+export type MobileFileMimeType = (typeof MOBILE_FILE_MIME_TYPES)[number];
+
 export type MobileImage = {
   name: string;
   mimeType: 'image/png' | 'image/jpeg' | 'image/gif' | 'image/webp';
   data: string;
 };
 
-export type ComposerDraft = { text: string; attachments: MobileImage[] };
+export type MobilePromptFile = {
+  name: string;
+  mimeType: MobileFileMimeType;
+  data: string;
+  size?: number;
+};
+
+export type ComposerDraft = {
+  text: string;
+  attachments: MobileImage[];
+  files?: MobilePromptFile[];
+};
 
 type Snapshot = { draft: ComposerDraft; pending: PendingPrompt[] };
 
@@ -40,11 +76,22 @@ function read(key: string): Snapshot {
       typeof rec['draft'] === 'object' && rec['draft'] !== null && !Array.isArray(rec['draft'])
         ? (rec['draft'] as Record<string, unknown>)
         : {};
+    const rawFiles = Array.isArray(rawDraft['files'])
+      ? (rawDraft['files'] as MobilePromptFile[]).filter(
+          (item) =>
+            typeof item === 'object' &&
+            item !== null &&
+            typeof item.name === 'string' &&
+            typeof item.mimeType === 'string' &&
+            typeof item.data === 'string'
+        )
+      : [];
     const draft: ComposerDraft = {
       text: typeof rawDraft['text'] === 'string' ? rawDraft['text'] : '',
       attachments: Array.isArray(rawDraft['attachments'])
         ? (rawDraft['attachments'] as MobileImage[])
         : [],
+      ...(rawFiles.length > 0 ? { files: rawFiles } : {}),
     };
     const pending = Array.isArray(rec['pending']) ? (rec['pending'] as PendingPrompt[]) : [];
     return { draft, pending };
@@ -59,8 +106,21 @@ export function readOutbox(scope: OutboxScope): Snapshot {
 
 export function updateOutbox(scope: OutboxScope, update: (value: Snapshot) => Snapshot): Snapshot {
   const key = outboxKey(scope);
-  const next = update(read(key));
-  if (next.pending.length || next.draft.text || next.draft.attachments.length) {
+  const updated = update(read(key));
+  const normalizedDraft: ComposerDraft = {
+    text: updated.draft.text,
+    attachments: updated.draft.attachments,
+    ...(updated.draft.files && updated.draft.files.length > 0
+      ? { files: updated.draft.files }
+      : {}),
+  };
+  const next: Snapshot = { draft: normalizedDraft, pending: updated.pending };
+  if (
+    next.pending.length ||
+    next.draft.text ||
+    next.draft.attachments.length ||
+    (next.draft.files?.length ?? 0) > 0
+  ) {
     globalThis.localStorage.setItem(key, JSON.stringify(next));
   } else {
     globalThis.localStorage.removeItem(key);
@@ -102,7 +162,7 @@ export function claimOutbox(scope: OutboxScope | undefined): (() => void) | null
   return () => locks.delete(key);
 }
 
-const DEFAULT_MAX_COMPRESSED_BYTES = 240 * 1024;
+const DEFAULT_MAX_COMPRESSED_BYTES = 480 * 1024;
 const COMPRESS_MAX_SIDES = [1600, 1280, 960, 720, 512] as const;
 const COMPRESS_QUALITIES = [0.82, 0.7, 0.58, 0.45] as const;
 
@@ -235,8 +295,25 @@ export async function compressImageIfNeeded(
   return file;
 }
 
+function encodeBytesBase64(bytes: Uint8Array): string {
+  let binary = '';
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    const slice = bytes.subarray(i, Math.min(i + chunkSize, bytes.length));
+    binary += String.fromCharCode(...slice);
+  }
+  return btoa(binary);
+}
+
+export function formatMobileFileSize(bytes?: number): string {
+  if (typeof bytes !== 'number' || !Number.isFinite(bytes) || bytes <= 0) return '';
+  if (bytes < 1024) return `${Math.round(bytes)} B`;
+  if (bytes < 1024 * 1024) return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
 export async function readMobileImage(file: File): Promise<MobileImage> {
-  const prepared = file.size > 256 * 1024 ? await compressImageIfNeeded(file) : file;
+  const prepared = file.size > MAX_MOBILE_IMAGE_BYTES ? await compressImageIfNeeded(file) : file;
   const mimeType = prepared.type;
   if (
     mimeType !== 'image/png' &&
@@ -246,12 +323,99 @@ export async function readMobileImage(file: File): Promise<MobileImage> {
   ) {
     throw new Error('PNG, JPEG, GIF veya WebP biçiminde bir görsel seçin.');
   }
-  if (prepared.size === 0 || prepared.size > 256 * 1024) {
-    throw new Error('Her görsel en fazla 256 KB olabilir.');
+  if (prepared.size === 0 || prepared.size > MAX_MOBILE_IMAGE_BYTES) {
+    throw new Error('Her görsel en fazla 512 KB olabilir.');
   }
   const bytes = new Uint8Array(await prepared.arrayBuffer());
-  let binary = '';
-  for (const byte of bytes) binary += String.fromCharCode(byte);
   const name = prepared.name.replaceAll(/[/\\\u0000-\u001f]/gu, '_').slice(0, 120) || 'Görsel';
-  return { name, mimeType, data: btoa(binary) };
+  return { name, mimeType, data: encodeBytesBase64(bytes) };
+}
+
+const MIME_ALIASES: Readonly<Record<string, MobileFileMimeType>> = {
+  'application/javascript': 'text/javascript',
+  'application/x-javascript': 'text/javascript',
+  'application/typescript': 'text/typescript',
+  'application/xml': 'text/xml',
+  'text/x-markdown': 'text/markdown',
+  'audio/mp3': 'audio/mpeg',
+  'audio/x-wav': 'audio/wav',
+  'audio/m4a': 'audio/mp4',
+  'audio/x-m4a': 'audio/mp4',
+};
+
+const EXT_TO_MIME: Readonly<Record<string, MobileFileMimeType>> = {
+  pdf: 'application/pdf',
+  txt: 'text/plain',
+  log: 'text/plain',
+  yaml: 'text/plain',
+  yml: 'text/plain',
+  toml: 'text/plain',
+  py: 'text/plain',
+  rb: 'text/plain',
+  go: 'text/plain',
+  rs: 'text/plain',
+  java: 'text/plain',
+  kt: 'text/plain',
+  swift: 'text/plain',
+  c: 'text/plain',
+  cpp: 'text/plain',
+  h: 'text/plain',
+  sql: 'text/plain',
+  md: 'text/markdown',
+  markdown: 'text/markdown',
+  csv: 'text/csv',
+  json: 'application/json',
+  html: 'text/html',
+  htm: 'text/html',
+  xml: 'text/xml',
+  svg: 'text/xml',
+  js: 'text/javascript',
+  mjs: 'text/javascript',
+  cjs: 'text/javascript',
+  jsx: 'text/javascript',
+  ts: 'text/typescript',
+  mts: 'text/typescript',
+  cts: 'text/typescript',
+  tsx: 'text/typescript',
+  css: 'text/css',
+  mp3: 'audio/mpeg',
+  wav: 'audio/wav',
+  m4a: 'audio/mp4',
+  mp4: 'audio/mp4',
+  ogg: 'audio/ogg',
+  oga: 'audio/ogg',
+  webm: 'audio/webm',
+};
+
+function resolveMobileFileMimeType(file: File): MobileFileMimeType | null {
+  const rawType = file.type.trim().toLowerCase().split(';')[0]?.trim() ?? '';
+  if ((MOBILE_FILE_MIME_TYPES as readonly string[]).includes(rawType)) {
+    return rawType as MobileFileMimeType;
+  }
+  if (rawType && MIME_ALIASES[rawType]) {
+    return MIME_ALIASES[rawType]!;
+  }
+  const ext = file.name.toLowerCase().split('.').pop() ?? '';
+  if (ext && EXT_TO_MIME[ext]) {
+    return EXT_TO_MIME[ext]!;
+  }
+  return null;
+}
+
+export async function readMobileFile(file: File): Promise<MobilePromptFile> {
+  const mimeType = resolveMobileFileMimeType(file);
+  if (!mimeType) {
+    throw new Error(
+      'Desteklenmeyen dosya türü. PDF, metin, kod, JSON, CSV veya ses dosyası seçin.'
+    );
+  }
+  if (file.size === 0) {
+    throw new Error('Boş dosya eklenemez.');
+  }
+  if (file.size > MAX_MOBILE_FILE_BYTES) {
+    throw new Error('Her dosya en fazla 2 MB olabilir.');
+  }
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  const name = file.name.replaceAll(/[/\\\u0000-\u001f]/gu, '_').slice(0, 120) || 'Dosya';
+  return { name, mimeType, data: encodeBytesBase64(bytes), size: file.size };
 }

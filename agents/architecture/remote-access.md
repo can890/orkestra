@@ -299,12 +299,15 @@ ve PTY, dosya okuma/yazma, ayar değiştirme, proje/görev oluşturma-silme, MCP
 | `projects.ensureFreeChatProject` | Projesiz serbest sohbetler için dahili çalışma alanını hazırlar |
 | `tasks.createTask` | `{id(uuid), projectId, taskConfig(ACP), workspaceConfig}`; yeni görev ve ilk ACP sohbetini başlatır |
 | `tasks.deleteTask` | `{projectId, taskId}`; telefondan sohbeti siler. Uzak yüzey seçenekleri zorlar: yalnız sohbet kayıtları silinir, worktree ve dal korunur |
+| `tasks.moveTaskToProject` | `{taskId, toProjectId, chatTitle?(1..200), createdProject?}`; sohbet görevini başka bir projeye taşır |
+| `tasks.taskList.rename` | `{key:{projectId}, input:{taskId, newName(1..200)}, mutationId?}` (veya kısa biçim `{projectId, taskId, newName}`); görev adını değiştirir |
 | `mementos.getSidebarSnoozes` | yok | Etkin görev ertelemelerini listeler |
 | `mementos.patchSidebarSnooze` | sıkı | Bir görevi 30 dakika, 2 saat veya 24 saat erteler ya da erken uyandırır |
 | `conversations.getConversations` | Tüm sohbetler |
 | `conversations.getConversationsForTask` | `{projectId, taskId}` |
 | `conversations.getConversationsForProject` | `{projectId}` |
 | `conversations.createConversation` | `{id(uuid), projectId, taskId, provider, title, type:"acp", initialPrompt?}`; yeni ACP sohbeti başlatır |
+| `conversations.renameConversation` | `{conversationId, name(1..200)}`; sohbet başlığını günceller |
 | `conversations.markConversationSeen` | `{conversationId}` |
 | `conversations.readMediaPreview` | `{conversationId, uri, offset?, maxBytes?}`; hassas yollar hariç parçalı salt-okunur okuma. Dosya boyutu sınırı yok (`offset` serbest); çağrı başına `maxBytes` ≤ 8 MiB (base64 ile 16 MiB çerçeveye sığar). Yanıttaki `maxChunkBytes` yeni sunucuyu belirtir; yoksa eski sunucu (80 MB dosya / 40 MB konum sınırı). Uzak (SSH) çalışma alanındaki sohbetlerde dosya Mac'te değil sohbetin hostunda okunur (files runtime `offset` → SFTP → sıralı akış; yalnızca istenen aralık); host telefondan değil sohbetten gelir, aynı hassas yol listesi gerçek (symlink çözülmüş) yola da uygulanır; eksik dosya `Dosya bulunamadı (<SSH bağlantı adı>).` |
 | `conversations.sideChat.get` | `{conversationId, before?}`; ana sohbete ait ortak yan sohbet geçmişi, sayfa başına 40 mesaj |
@@ -312,7 +315,8 @@ ve PTY, dosya okuma/yazma, ayar değiştirme, proje/görev oluşturma-silme, MCP
 | `conversations.sideChat.clear` | `{conversationId}`; yalnız yan sohbet geçmişini temizler |
 | `conversations.acp.attach` | `{conversationId}`; oturumu (gerekirse) başlatıp bağlar |
 | `conversations.acp.loadHistory` | `{conversationId, before?, limit}`; `1 ≤ limit ≤ 200` |
-| `conversations.acp.sendPrompt` | `{conversationId, promptId(uuid), prompt:{text}, placement?:"auto"\|"queue"\|"steer"}`; `text` 1–100000 karakter; **`hiddenContext` ve `attachments` yok** |
+| `conversations.acp.sendPrompt` | `{conversationId, promptId(uuid), prompt:{text, mobileDelivery?, mobileImages?(≤4 × 512 KB), mobileFiles?(≤3 × 2 MiB, izinli MIME + PDF sihirli bayt kontrolü)}, placement?:"auto"\|"queue"\|"steer"}`; **`hiddenContext` ve ham `attachments` yok** |
+| `conversations.acp.editQueuedPrompt` | `{conversationId, id, input:{text(1..100000)}}` (veya kısa biçim `{conversationId, id, text}`); sıradaki mesajı yerinde düzenler (`hiddenContext` ve `attachments` kapalı) |
 | `conversations.acp.cancelTurn` | `{conversationId}` |
 | `conversations.acp.deleteQueuedPrompt` | `{conversationId, id}`; henüz gönderilmemiş sıradaki mesajı kaldırır (telefon "Sil"/"Düzenle") |
 | `conversations.acp.changeQueuePromptOrder` | `{conversationId, ids[≤200]}`; sırayı değiştirir (telefon "Şimdi gönder": öne al, sonra `cancelTurn`) |
@@ -343,28 +347,107 @@ ve PTY, dosya okuma/yazma, ayar değiştirme, proje/görev oluşturma-silme, MCP
 | `conversations.workflows.listRuns` | `{taskId?}?`; iş akışı çalıştırmalarını listeler |
 | `conversations.workflows.startRun` | `{projectId, taskId, workflowId, input(≤10000), autoApprove, maxConcurrency(1–4), isolateWorktrees?}`; kayıtlı iş akışını çalıştırır |
 | `conversations.workflows.cancelRun` | `{runId}`; çalışan iş akışını iptal eder |
+| `conversations.codeWorkflows.status` | Kod iş akışları durumu (`folder` yerel yolu uzak istemcide boşaltılır; `hooks` ve `openFolder` kapalıdır) |
+| `conversations.codeWorkflows.listRuns` | `{limit?(1–200)}?`; kod iş akışı çalıştırmalarını listeler |
+| `conversations.codeWorkflows.start` | `{workflow, input(≤100000), key?(≤500)}`; kod iş akışı başlatır |
+| `conversations.codeWorkflows.answer` | `{runId, name, choice, reason?(≤4000)}`; bekleyen kod iş akışı sorusunu yanıtlar |
+| `conversations.codeWorkflows.pause` | `{runId}`; çalışan kod iş akışını duraklatır |
+| `conversations.codeWorkflows.resume` | `{runId}`; duraklatılmış kod iş akışını sürdürür |
+| `conversations.codeWorkflows.cancel` | `{runId, reason?(≤1000)}`; kod iş akışını iptal eder |
+| `automations.list` | `{projectId?}?`; kayıtlı otomasyonları listeler (`create`/`update`/`delete`/`getWebhookInfo`/`rotateWebhookSecret` kapalıdır) |
+| `automations.listRuns` | `{projectId, automationId, status?, before?, limit?(1–100)}`; otomasyon çalıştırmalarını listeler |
+| `automations.startRun` | `{projectId, automationId}`; otomasyonu elle tetikler |
+| `automations.cancelRun` | `{projectId, automationId, runId}`; çalışan otomasyonu iptal eder |
+| `automations.adoptRun` | `{automationId, runId}`; otomasyon çalıştırmasını sohbet görevi olarak sahiplenir |
 | `agents.listMetadata` | Ajan/sağlayıcı listesi (ad, ikon vb.) |
 | `agents.listRemoteCatalog` | Temizlenmiş yerel ajan ve model kataloğu (`id, name, installed, supportsAcp, models[]`; ayar, ortam değişkeni, dosya yolu ve API anahtarı yok) |
-| `agents.colabQwenStatus` | Yerel Colab Qwen 4 çalışma durumu, kredi bakiyesi ve saatlik tüketim bilgisi (`refresh?: boolean`) |
-| `agents.colabQwenStart` | Colab Qwen 4 ekran kartı makinesini arka planda başlatır ve anlık durumu döndürür |
+| `agents.colabQwenStatus` | Yerel Colab Qwen 4 çalışma durumu, donanım, kredi bakiyesi ve saatlik tüketim bilgisi (`{refresh?, refreshHardware?}?`) |
+| `agents.colabQwenStart` | Colab yapay zekâ makinesini arka planda başlatır (`{variant?, family?:"qwen"\|"deepseek"\|"deepseek41", gpu?(11 katman), account?(1..32)}?`) |
 | `agents.colabQwenStop` | Açık Colab Qwen 4 makinesini ve yerel tüneli hemen durdurup güncel bakiyeyi döndürür |
 | `agents.colabAiStop` | Colab sanal makinesini açık tutarak yalnızca yapay zekâ model sunucusunu durdurur ve VRAM'i boşaltır |
-| `agents.colabAiStart` | Açık Colab makinesinde yapay zekâ model sunucusunu yeniden başlatır (`{variant?:"original"\|"uncensored"}?`) |
-| `agents.colabComputeStart` | Yapay zekâ sunucusu olmadan saf işlem gücü (compute-only) Colab makinesi başlatır (`{gpu?:"G4"\|"H100"\|"A100"\|"L4"\|"T4"\|"CPU"}?`) |
-| `agents.colabComputeConfig` | Otomatik iş aktarma ve boşta kalma sürelerini günceller (`{autoOffloadEnabled?, computeIdleTimeoutMinutes?(5–240), aiIdleTimeoutMinutes?(5–120)}`) |
+| `agents.colabAiStart` | Açık Colab makinesinde yapay zekâ model sunucusunu yeniden başlatır (`{variant?, family?:"qwen"\|"deepseek"\|"deepseek41"}?`) |
+| `agents.colabComputeStart` | Yapay zekâ sunucusu olmadan saf işlem gücü (compute-only) Colab makinesi başlatır (`{gpu?(11 katman), account?(1..32)}?`) |
+| `agents.colabComputeConfig` | Otomatik iş aktarma ve boşta kalma sürelerini günceller (`{autoOffloadEnabled?, computeIdleTimeoutMinutes?(5–720), aiIdleTimeoutMinutes?(5–720)}`) |
+| `agents.colabWorkStart` | `{gpu(11 katman), account?, slotId?, add?}`; yeni veya mevcut Colab çalışma alanını başlatır |
+| `agents.colabWorkClose` | `{slotId, moveJobsTo?}`; Colab çalışma alanını kapatır, istenirse çalışan işleri taşır |
+| `agents.colabWorkSetDefault` | `{slotId}`; komutların varsayılan gideceği Colab çalışma alanını seçer |
+| `agents.colabWorkDismiss` | `{slotId}`; durmuş/hatalı Colab çalışma alanı kartını kaldırır |
+| `agents.colabWorkspaceJobs` | Açık Colab çalışma alanlarındaki çalışan ve son işleri listeler |
+| `agents.colabWorkStop` | Varsayılan Colab çalışma alanını durdurur |
+| `agents.colabWorkAdopt` | `{stopAi?}?`; ana yapay zekâ makinesini kapatmadan çalışma alanına çevirir |
+| `agents.colabWorkShareMain` | `{shared}`; ana yapay zekâ makinesini ortak çalışma alanı olarak açar/kapatır |
+| `agents.colabWorkToMain` | Çalışma alanını ana makine rolüne geçirir |
+| `agents.colabAssignMedia` | `{presetId?}?`; ana Colab makinesini Medya Stüdyosu rolüne atar |
+| `mediaStudio.catalog` | Medya Stüdyosu destekli model katalog ve varsayılanlarını döndürür (`pickImage`, `revealOutput`, `openComfyUi`, `downloadCustomLora` kapalıdır) |
+| `mediaStudio.status` | `{workspace?, refresh?}?`; Medya Stüdyosu durumu (`activeGeneration.output.filePath` temizlenir) |
+| `mediaStudio.bootstrap` | `{workspace?, spawnDedicatedGpu?, pauseAiIfNeeded?}?`; ComfyUI sunucusunu kurar/başlatır |
+| `mediaStudio.stopServer` | `{workspace?}?`; Medya Stüdyosu ComfyUI sunucusunu durdurur |
+| `mediaStudio.assignMainMachine` | `{presetId?}?`; ana makineyi Medya Stüdyosu'na atar |
+| `mediaStudio.toggleAiOnMain` | `{action:"pause"\|"resume"}`; ana makinede yapay zekâ motorunu duraklatır/sürdürür |
+| `mediaStudio.downloadPreset` | `{presetId, includeFastLora?, workspace?}`; katalogdan model önayarını indirir |
+| `mediaStudio.deletePreset` | `{presetId, workspace?, keepFilesFor?}`; kurulu model önayarını siler |
+| `mediaStudio.generate` | Sıkı üretim isteği (ham disk yolları kapalı; `mobileReferenceImages` ≤ 2 ve `mobileStartImage` ≤ 512 KB base64 PNG/JPEG/WebP güvenli önbelleğe yazılır; yanıtta `output.filePath` temizlenir) |
+| `mediaStudio.cancelGeneration` | `{jobId?}?`; çalışan görsel/video üretimini iptal eder |
+| `mediaStudio.listGallery` | Üretilen galeri öğelerini listeler (tüm öğelerde `filePath` temizlenir) |
+| `mediaStudio.deleteGalleryItem` | `{id}`; tekil galeri öğesini siler |
+| `mediaStudio.readGalleryMedia` | `{id, offset?, maxBytes?(1024..8MiB)}`; yalnızca kayıtlı galeri kimliğiyle sınırlı, parçalı base64 galeri medya okuması |
 | `agents.accountUsage` | `{host, providerId}` salt okunur kullanım |
 | `usageLimits.get` | `{host, providerIds[], force?}` kullanım limitleri |
+| `usageLimits.consumeResetCredit` | `{host, providerId, creditId?, idempotencyKey?}`; sağlayıcı limit sıfırlama kredisini tüketir |
+| `usageLimits.getLedgerSummary` | `{rangeDays?(1–90)}?`; son N günün kullanım ve maliyet özeti (`clearLedger` ve `recordUsage` kapalıdır) |
+| `usageLimits.getConversationStats` | `{conversationId}`; tekil sohbetin kümülatif token ve maliyet kırılımı |
 | `skills.listRemoteInstalled` | Yerel hostta kurulu yeteneklerin temizlenmiş özeti (`id, name, description?, group?`; dosya yolu yok, kurulum/silme kapalı) |
 | `search.searchMessages` | `{query(1–200), projectId?, taskId?, limit?(1–30)}`; genel sohbet mesajı araması (çalışma alanı dosya içeriği araması kapalı) |
-| `projectMemory.getState` | `{projectId}`; proje hafızasının etkin durumunu ve girdi özetlerini okur (salt okunur; yazma/silme kapalı) |
-| `projectMemory.read` | `{projectId, name}`; tekil proje hafızası girdisini okur (salt okunur) |
+| `promptLibrary.get` | Kayıtlı istem kütüphanesi listesini döndürür |
+| `promptLibrary.update` | `{prompts[≤100]}`; istem kütüphanesini sıkı şemayla günceller |
+| `projectMemory.getState` | `{projectId}`; proje hafızasının etkin durumunu ve girdi özetlerini okur |
+| `projectMemory.read` | `{projectId, name}`; tekil proje hafızası girdisini okur |
+| `projectMemory.setEnabled` | `{projectId, enabled}`; proje hafızasını açar/kapatır |
+| `projectMemory.write` | `{projectId, name(1–128 temiz ad), description(1–400), content(≤24000)}`; proje hafızasına kayıt yazar |
+| `projectMemory.remove` | `{projectId, name(1–128 temiz ad)}`; proje hafızasından kayıt siler (`promptContext` kapalıdır) |
+| `atlas.getStatus` | `{refresh?}?`; Atlas durumu (`settings.executable` ve `cli.executable` yerel yolları temizlenir) |
+| `atlas.search` | `{query(1–400), limit?(1–20)}`; Atlas notlarında arama yapar |
+| `atlas.projectHistory` | `{projectId}`; proje için Atlas oturum geçmişini döner |
+| `atlas.writeCard` | `{conversationId}`; sohbet için Atlas oturum kartı yazar |
+| `atlas.conversationState` | `{conversationId}`; sohbetin Atlas kart yazım/atlama durumunu döner |
+| `atlas.setSkipped` | `{conversationId, skipped}`; sohbeti Atlas kart yazımından hariç tutar/çıkarır |
 | `subagentRouting.preview` | `{refresh?}?`; akıllı alt ajan yönlendirme önizleme tablosu (`snapshotFile` yerel yolu uzak istemcide boşaltılır) |
 | `sourceControl.checkout.getChangedFiles` | `{workspaceId, target}` çalışma ağacı / stage değişen dosyalar (salt okunur) |
 | `sourceControl.checkout.getFileHunks` | `{workspaceId, path, scope}` tekil dosya hunk diff parçaları (salt okunur) |
+| `sourceControl.checkout.model.stage` | `{key:{workspaceId}, input:{paths[1..500]}}` (veya kısa biçim `{workspaceId, paths}`); dosyaları stage'e alır |
+| `sourceControl.checkout.model.unstage` | `{key:{workspaceId}, input:{paths[1..500]}}` (veya kısa biçim `{workspaceId, paths}`); dosyaları stage'den çıkarır |
+| `sourceControl.checkout.model.stageAll` | `{key:{workspaceId}, input?:{}}` (veya `{workspaceId}`); tüm değişiklikleri stage'e alır |
+| `sourceControl.checkout.model.unstageAll` | `{key:{workspaceId}, input?:{}}` (veya `{workspaceId}`); tüm stage'i geri alır |
+| `sourceControl.checkout.model.commit` | `{key:{workspaceId}, input:{message(1..8000)}}` (veya `{workspaceId, message}`); commit oluşturur (**`amend` ve `noVerify` kapalıdır**) |
+| `sourceControl.checkout.push.start` | `{workspaceId, options?:{remote?}}`; push işini başlatır (**`force`, `forceWithLease` ve `credentials` kapalıdır**) |
+| `sourceControl.checkout.push.cancel` | `{jobId}`; çalışan push işini iptal eder |
 | `sourceControl.review.list` | `{workspaceId}` bağlı projenin kayıtlı depolarındaki açık PR'lar |
 | `sourceControl.review.files` | `{workspaceId, url}` PR değişiklikleri, dosya revizyonları ve hesap kapsamlı inceleme işaretleri |
 | `sourceControl.review.hunks` | `{workspaceId, url, path, revision}` belirtilen revizyonun PR diff parçaları |
 | `sourceControl.review.setViewed` | `{workspaceId, url, path, revision, account, viewed}` dosyanın inceleme durumunu değiştirir. `account` dosya yanıtındaki opak hesap kimliğidir |
+| `pullRequests.getPullRequestsForHead` | `{repositoryUrl, headRepositoryUrl, headRefName}`; mevcut dal için açık PR'ları bulur |
+| `pullRequests.getPullRequestByUrl` | `{repositoryUrl, url}`; kayıtlı depodaki belirli PR URL'sinin önbellek kaydını okur (taslak PR kontrolü / "Hazıra Çek" için) |
+| `pullRequests.createPullRequest` | `{repositoryUrl, headRepositoryUrl?, head, base, title, body?, draft}`; yeni PR oluşturur |
+| `pullRequests.markReadyForReview` | `{repositoryUrl, number}`; taslak PR'ı incelemeye hazır işaretler |
+| `pullRequests.mergePullRequest` | `{repositoryUrl, number, options:{strategy, commitHeadOid?}}`; PR'ı birleştirir (**`bypassRequirements` kapalıdır**) |
+| `pullRequests.setPullRequestAutoMerge` | `{repositoryUrl, number, enabled, strategy}`; PR otomatik birleştirmeyi açar/kapatır |
+| `previewServers.listForWorkspace` | `{projectId, workspaceId}`; çalışma alanındaki önizleme sunucularını listeler (`forwardManual` kapalıdır) |
+| `previewServers.restart` | `{id}`; önizleme sunucusunu yeniden başlatır |
+| `previewServers.stop` | `{id}`; önizleme sunucusunu durdurur |
+| `artifactShares.list` | Etkin yerel ağ paylaşımlarını listeler |
+| `artifactShares.create` | `{name, entry, files[1..20]}`; geçici yerel ağ paylaşımı oluşturur (toplam ≤ 5 MiB) |
+| `artifactShares.revoke` | `{id}`; etkin ağ paylaşımını iptal eder |
+| `issues.checkAllConnections` | Bağlı issue sağlayıcılarının bağlantı durumunu kontrol eder |
+| `issues.listIssues` | `{provider, options}`; seçili sağlayıcıdan issue listeler (`projectPath` kapalıdır) |
+| `issues.searchIssues` | `{provider, options:{..., searchTerm}}`; issue arar (`projectPath` kapalıdır) |
+| `issues.getIssueContext` | `{provider, options:{..., identifier}}`; tekil issue bağlamını getirir (`projectPath` kapalıdır) |
+| `machines.getMachines` | Uzak makinelerin temizlenmiş listesi (**yalnızca `{id, name, host}`**; kullanıcı adı, anahtar yolu, parola, port ve tüm SSH ayarları soyulur) |
+| `machines.getMachineMetrics` | `{machineId?}?`; makinenin CPU/RAM sağlık metrikleri |
+| `storageCleanup.getUsage` | Depolama kullanımı özeti (`categories[].paths` uzak istemcide boşaltılır) |
+| `storageCleanup.preview` | Depolama temizliği kuru çalıştırma önizlemesi (`entries[].path` temizlenir) |
+| `storageCleanup.runNow` | Depolama temizliğini çalıştırır (`entries[].path` temizlenir) |
+| `storageCleanup.getLastReport` | Son depolama temizliği raporu (`entries[].path` temizlenir) |
+| `logHealth.runDoctor` | Sistem/ajan sağlık doktoru kontrolünü çalıştırır (`revealLogFile` kapalıdır) |
 | `notifications.feed.markRead` | Bildirim durumu |
 | `notifications.feed.markAllRead` | Bildirim durumu |
 | `notifications.feed.dismiss` | Bildirim durumu |
@@ -381,7 +464,8 @@ ve PTY, dosya okuma/yazma, ayar değiştirme, proje/görev oluşturma-silme, MCP
 | `heySovra.selectConversation` | `{conversationId(1..128), channel?:"mobile"}`; mobil kanalda son 24 saatteki kayıtlı bir konuşmaya geçer |
 | `heySovra.cancelListen` | `{channel?:"mobile"}?`; mobil Hey Sovra dinleme durumunu (`listening`/`wake-detected`) temiz biçimde boşta durumuna döndürür |
 | `heySovra.clearError` | `{channel?:"mobile"}?`; mobil Hey Sovra kanalındaki son hata bilgisini temizler |
-| `heySovra.setSettings` | `{autoSpeakReplies?, announceTaskCompletions?, channel?:"mobile"}` (en az bir tercih zorunlu); uzak oturumda yalnızca mobil kanalın sesli okuma ve biten görev anonsu tercihlerini değiştirir (arka plan servisi, görev kapsamı veya model ayarına izin verilmez) |
+| `heySovra.setSettings` | `{autoSpeakReplies?, announceTaskCompletions?, taskAnnouncementMode?, atlasAccessEnabled?, autoRelistenOnClarify?, streamingTtsEnabled?, speakerLockEnabled?, speakerLockStrictness?, dispatchProvider?, dispatchModel?, dispatchEffort?, dispatchPermissionMode?, channel?:"mobile"}` (en az bir tercih zorunlu); uzak oturumda yalnızca izinli mobil tercihlerini değiştirir (arka plan servisi, görev kapsamı veya model ayarına izin verilmez) |
+| `heySovra.verifySpeaker` | `{pcm16Base64(16..2400000), sampleRate?(8000..48000)}`; ses klibini kayıtlı ses parmak iziyle doğrular (`enrollSpeaker` ve `clearSpeakerProfile` kapalıdır) |
 | `heySovra.claimWake` | `{channel?:"mobile", source?, leaseMs?}`; cihazlar arası Tek Beyin uyandırma hakemliği (Mac daemon susturma ve çift yanıt engelleme). Arka plan `heySovra` yardımcı kanalında da açık |
 | `heySovra.suppressDaemon` | `{ms(500..60000)}`; Mac yerel uyandırma daemon'ını belirtilen süre boyunca geçici olarak susturur |
 | `heySovra.getSyncSnapshot` | yok; sır ve ses baytı içermeyen Tek Beyin konuşma ve görev eşitleme anlık görüntüsünü döner. Arka plan `heySovra` yardımcı kanalında da açık |
@@ -412,6 +496,11 @@ ve PTY, dosya okuma/yazma, ayar değiştirme, proje/görev oluşturma-silme, MCP
 | `conversations.acp.session.agents` | `{conversationId}` | Alt ajanlar. Codex’in opak talimat belirteçleri okunabilir durum metniyle gösterilir |
 | `conversations.acp.session.activeTurn` | `{conversationId}` | Süren tur (bekleyen izin istekleri burada) |
 | `agents.auth.list` | `{host}` | Bağlı sağlayıcı hesapları ve oturum durumu (token yok) |
+| `sourceControl.repository.model.remotes` | `{projectId}` | Projenin Git uzak depoları (tüm URL'lerden gömülü kullanıcı adı / parola / token soyulur) |
+| `sourceControl.checkout.push` | `{jobId}` | Canlı push işi ilerlemesi ve sonucu |
+| `sourceControl.checkout.model.status` | `{workspaceId}` | Çalışma ağacı Git durum özeti |
+| `sourceControl.checkout.model.head` | `{workspaceId}` | Çalışma ağacı dal ve upstream bilgisi |
+| `logHealth.report.report` | yok | Günlük sağlığı raporu (`logFilePath` uzak istemcide her zaman `null` olarak temizlenir) |
 | `notifications.feed.list` | yok | Bildirim akışı |
 | `notifications.delivery` | yok | Bildirim teslim olayları |
 | `heySovra.events` | yok | Hey Sovra durum, uyandırma, canlı metin akışı (`reply-delta`), yanıt, ses ve görev başlatma canlı olay akışı |

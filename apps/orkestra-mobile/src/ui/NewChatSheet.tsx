@@ -5,10 +5,18 @@ import {
   type TeamBlueprint,
 } from '@/core/agent-team';
 import type { ConversationView, ProjectView, ProviderUsageView } from '@/core/mappers';
-import { isFreeChatProjectId } from '@/core/wire-client';
+import { isFreeChatProjectId, type RemoteApi } from '@/core/wire-client';
 import { AgentTeamConfigView, type AgentTeamDraftState } from './AgentTeamSheet';
 import { providerDisplayName } from './components';
-import { AgentTeamIcon, ArrowUpIcon, FolderIcon, SparklesIcon } from './icons';
+import {
+  AgentTeamIcon,
+  ArrowUpIcon,
+  FolderIcon,
+  ListChecksIcon,
+  SparklesIcon,
+  XIcon,
+} from './icons';
+import { IssuesSheet } from './IssuesSheet';
 import { Chip, Sheet } from './kit';
 import { ProviderAvatar, primaryRemainingPercent, quotaTone } from './ProviderBrand';
 
@@ -44,6 +52,7 @@ function readPlace(): string | null {
  */
 export function NewChatSheet(props: {
   open: boolean;
+  api?: RemoteApi;
   providers: readonly string[];
   selectedProviderId: string;
   projects: readonly ProjectView[];
@@ -64,6 +73,13 @@ export function NewChatSheet(props: {
   const [prompt, setPrompt] = useState('');
   const [providerId, setProviderId] = useState(props.selectedProviderId);
   const [place, setPlace] = useState<string | null>(null);
+  const [issuesOpen, setIssuesOpen] = useState(false);
+  const [linkedIssue, setLinkedIssue] = useState<{
+    title: string;
+    key: string;
+    provider: string;
+    contextText: string;
+  } | null>(null);
   const [teamDraft, setTeamDraft] = useState<AgentTeamDraftState>(() => {
     const prefs = loadAgentTeamPreferences(props.catalogAgents);
     return {
@@ -100,6 +116,8 @@ export function NewChatSheet(props: {
     if (!opening) return;
     setMode(props.initialMode ?? 'single');
     setProviderId(props.selectedProviderId);
+    setIssuesOpen(false);
+    setLinkedIssue(null);
     const prefs = loadAgentTeamPreferences(props.catalogAgents);
     setTeamDraft({
       blueprint: prefs.blueprint,
@@ -129,6 +147,7 @@ export function NewChatSheet(props: {
 
   const selectedProject = projects.find((p) => p.id === place) ?? null;
   const trimmed = prompt.trim();
+  const hasInitialContent = Boolean(trimmed || linkedIssue);
   const isTeam = mode === 'team';
 
   function submit(): void {
@@ -139,9 +158,13 @@ export function NewChatSheet(props: {
     } catch {
       // yoksay
     }
+    const issueBlock = linkedIssue
+      ? `[Issue ${linkedIssue.key} (${linkedIssue.provider})]\n${linkedIssue.contextText}`
+      : '';
+    const finalPrompt = [issueBlock, trimmed].filter(Boolean).join('\n\n');
     if (isTeam) {
       props.onSubmit({
-        prompt: trimmed,
+        prompt: finalPrompt,
         providerId: teamDraft.blueprint.lead.providerId,
         projectId: place,
         team: {
@@ -153,7 +176,7 @@ export function NewChatSheet(props: {
       });
       return;
     }
-    props.onSubmit({ prompt: trimmed, providerId, projectId: place });
+    props.onSubmit({ prompt: finalPrompt, providerId, projectId: place });
   }
 
   return (
@@ -182,7 +205,7 @@ export function NewChatSheet(props: {
               ? 'Başlatılıyor…'
               : isTeam
                 ? `${teamDraft.blueprint.presetName} ile başlat`
-                : trimmed
+                : hasInitialContent
                   ? `${providerDisplayName(providerId, props.agentNames)} ile başlat`
                   : 'Boş sohbet aç'}
           </span>
@@ -224,6 +247,42 @@ export function NewChatSheet(props: {
         aria-label="İlk mesaj"
         onChange={(event) => setPrompt(event.target.value)}
       />
+      {props.api ? (
+        <div
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            gap: 8,
+            marginTop: 8,
+            flexWrap: 'wrap',
+          }}
+        >
+          {linkedIssue ? (
+            <>
+              <Chip
+                selected
+                leading={<ListChecksIcon size={14} />}
+                onClick={() => setIssuesOpen(true)}
+              >
+                {linkedIssue.key} · {linkedIssue.title}
+              </Chip>
+              <button
+                type="button"
+                className="sv-btn is-ghost is-sm"
+                aria-label="Bağlı görevi kaldır"
+                onClick={() => setLinkedIssue(null)}
+                style={{ padding: '4px 8px' }}
+              >
+                <XIcon size={14} />
+              </button>
+            </>
+          ) : (
+            <Chip leading={<ListChecksIcon size={14} />} onClick={() => setIssuesOpen(true)}>
+              Issue bağla
+            </Chip>
+          )}
+        </div>
+      ) : null}
       {props.error ? (
         <div className="error-note" role="alert">
           {props.error}
@@ -290,6 +349,15 @@ export function NewChatSheet(props: {
           </div>
         </>
       )}
+      {props.api ? (
+        <IssuesSheet
+          open={issuesOpen}
+          onClose={() => setIssuesOpen(false)}
+          api={props.api}
+          projectId={place}
+          onSelectIssue={(issue) => setLinkedIssue(issue)}
+        />
+      ) : null}
     </Sheet>
   );
 }

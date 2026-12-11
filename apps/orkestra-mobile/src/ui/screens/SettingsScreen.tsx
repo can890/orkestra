@@ -18,6 +18,7 @@ import {
 import type { RemoteApi } from '@/core/wire-client';
 import { AgentNotificationsSection, SwitchRow } from '../AgentNotificationsSection';
 import { ErrorNote, SovraMark } from '../components';
+import { HeySovraSettingsSection } from '../HeySovraSettingsSection';
 import { useConnectionStatus } from '../hooks';
 import {
   CheckIcon,
@@ -28,18 +29,46 @@ import {
   PlusIcon,
   RefreshIcon,
   ServerIcon,
+  ShareIcon,
+  ShieldAlertIcon,
   SquareStopIcon,
+  TrashIcon,
   VolumeIcon,
   XIcon,
 } from '../icons';
 import { Button, Chip, Row, Section, Sheet, TopBar, useScrolled } from '../kit';
-import { HeySovraSettingsSection } from '../HeySovraSettingsSection';
 import { PhoneControlSection } from '../PhoneControlSection';
+import { ArtifactSharesSheet, LogHealthSheet, StorageCleanupSheet } from '../SystemExtrasSheets';
 
 declare const __APP_VERSION__: string;
 
 const APP_VERSION =
-  typeof __APP_VERSION__ === 'string' && __APP_VERSION__ ? __APP_VERSION__ : '1.2.88';
+  typeof __APP_VERSION__ === 'string' && __APP_VERSION__ ? __APP_VERSION__ : '1.2.183';
+
+const PROJECT_CHAT_LIMIT_KEY = 'sovra.mobile.projectChatLimit';
+
+type ProjectChatLimitOption = '3' | '5' | '10' | 'all';
+
+const PROJECT_CHAT_LIMIT_OPTIONS: readonly { id: ProjectChatLimitOption; label: string }[] = [
+  { id: '3', label: '3' },
+  { id: '5', label: '5' },
+  { id: '10', label: '10' },
+  { id: 'all', label: 'Tümü' },
+];
+
+function readProjectChatLimit(): ProjectChatLimitOption {
+  try {
+    const raw = localStorage.getItem(PROJECT_CHAT_LIMIT_KEY);
+    if (raw === '3' || raw === '5' || raw === '10' || raw === 'all') {
+      return raw;
+    }
+  } catch {
+    // depolama okunamazsa varsayılana düş
+  }
+  return '5';
+}
+
+type SystemToolSheet = 'storage' | 'health' | 'shares' | null;
 
 const THEME_OPTIONS: readonly { id: ThemeMode; label: string }[] = [
   { id: 'dark', label: 'Koyu' },
@@ -85,6 +114,20 @@ export function SettingsScreen(props: {
   const [addrError, setAddrError] = useState<string | null>(null);
   const [addrBusy, setAddrBusy] = useState(false);
   const [addrSaved, setAddrSaved] = useState(false);
+  const [projectChatLimit, setProjectChatLimit] =
+    useState<ProjectChatLimitOption>(readProjectChatLimit);
+  const [systemSheet, setSystemSheet] = useState<SystemToolSheet>(null);
+
+  function updateProjectChatLimit(next: ProjectChatLimitOption): void {
+    triggerHaptic('light');
+    setProjectChatLimit(next);
+    try {
+      localStorage.setItem(PROJECT_CHAT_LIMIT_KEY, next);
+    } catch {
+      // yoksay
+    }
+    window.dispatchEvent(new Event('sovra:prefs-changed'));
+  }
 
   useEffect(() => {
     if (status.kind === 'connected' && props.api) {
@@ -308,10 +351,7 @@ export function SettingsScreen(props: {
                 const selected = voiceState.preferences.localTtsVoice === voice.id;
                 const isPreviewing = previewPlayback?.voiceId === voice.id;
                 return (
-                  <div
-                    key={voice.id}
-                    className={`voice-pill${selected ? ' is-selected' : ''}`}
-                  >
+                  <div key={voice.id} className={`voice-pill${selected ? ' is-selected' : ''}`}>
                     <button
                       type="button"
                       role="radio"
@@ -354,7 +394,11 @@ export function SettingsScreen(props: {
                     <button
                       type="button"
                       className={`voice-preview-btn${isPreviewing ? ' is-playing' : ''}`}
-                      aria-label={isPreviewing ? `${voice.name} önizlemeyi durdur` : `${voice.name} sesini önizle`}
+                      aria-label={
+                        isPreviewing
+                          ? `${voice.name} önizlemeyi durdur`
+                          : `${voice.name} sesini önizle`
+                      }
                       title="Önizle"
                       onClick={() => toggleVoicePreview(voice.id)}
                     >
@@ -414,25 +458,89 @@ export function SettingsScreen(props: {
 
         <AgentNotificationsSection hosts={props.hosts} />
 
-        <HeySovraSettingsSection hosts={props.hosts} />
+        <HeySovraSettingsSection
+          hosts={props.hosts}
+          api={props.api}
+          connection={props.manager.connection}
+          connected={status.kind === 'connected'}
+        />
 
         <PhoneControlSection hosts={props.hosts} />
 
         <Section title="Görünüm" className="set-section">
           <div className="sv-list set-theme">
-            <div className="set-theme-chips" role="radiogroup" aria-label="Tema">
-              {THEME_OPTIONS.map((option) => (
-                <Chip
-                  key={option.id}
-                  selected={theme === option.id}
-                  onClick={() => setThemeMode(option.id)}
-                >
-                  {option.label}
-                </Chip>
-              ))}
+            <div className="set-appearance-group">
+              <span className="set-appearance-label">Tema</span>
+              <div className="set-theme-chips" role="radiogroup" aria-label="Tema">
+                {THEME_OPTIONS.map((option) => (
+                  <Chip
+                    key={option.id}
+                    selected={theme === option.id}
+                    onClick={() => setThemeMode(option.id)}
+                  >
+                    {option.label}
+                  </Chip>
+                ))}
+              </div>
+            </div>
+            <div className="set-appearance-divider" />
+            <div className="set-appearance-group">
+              <span className="set-appearance-label">Proje Başına Sohbet</span>
+              <div
+                className="set-limit-chips"
+                role="radiogroup"
+                aria-label="Proje başına gösterilen sohbet sayısı"
+              >
+                {PROJECT_CHAT_LIMIT_OPTIONS.map((option) => (
+                  <Chip
+                    key={option.id}
+                    selected={projectChatLimit === option.id}
+                    onClick={() => updateProjectChatLimit(option.id)}
+                  >
+                    {option.label}
+                  </Chip>
+                ))}
+              </div>
             </div>
           </div>
         </Section>
+
+        {props.api ? (
+          <Section title="Sistem ve Araçlar" className="set-section">
+            <div className="sv-list">
+              <Row
+                leading={<TrashIcon size={19} />}
+                title="Depolama Temizliği"
+                subtitle="Çalışma alanları, günlükler ve önbellek boyutu"
+                chevron
+                onClick={() => {
+                  triggerHaptic('light');
+                  setSystemSheet('storage');
+                }}
+              />
+              <Row
+                leading={<ShieldAlertIcon size={19} />}
+                title="Sistem Sağlığı ve Doktor"
+                subtitle="Hata grupları ve tek tık masaüstü tanı raporu"
+                chevron
+                onClick={() => {
+                  triggerHaptic('light');
+                  setSystemSheet('health');
+                }}
+              />
+              <Row
+                leading={<ShareIcon size={19} />}
+                title="Yerel Ağ Paylaşımları"
+                subtitle="Paylaşılan HTML ve belge bağlantıları"
+                chevron
+                onClick={() => {
+                  triggerHaptic('light');
+                  setSystemSheet('shares');
+                }}
+              />
+            </div>
+          </Section>
+        ) : null}
 
         <Section title="Hakkında" className="set-section">
           <div className="sv-list">
@@ -513,6 +621,26 @@ export function SettingsScreen(props: {
           eşleştirmen gerekir.
         </p>
       </Sheet>
+
+      {props.api ? (
+        <>
+          <StorageCleanupSheet
+            open={systemSheet === 'storage'}
+            onClose={() => setSystemSheet(null)}
+            api={props.api}
+          />
+          <LogHealthSheet
+            open={systemSheet === 'health'}
+            onClose={() => setSystemSheet(null)}
+            api={props.api}
+          />
+          <ArtifactSharesSheet
+            open={systemSheet === 'shares'}
+            onClose={() => setSystemSheet(null)}
+            api={props.api}
+          />
+        </>
+      ) : null}
     </main>
   );
 }

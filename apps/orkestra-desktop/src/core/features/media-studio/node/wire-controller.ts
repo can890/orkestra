@@ -17,6 +17,7 @@ export function createMediaStudioWireController(service: MediaStudioService): Co
     cancelGeneration: (input) => service.cancelGeneration(input),
     listGallery: () => service.listGallery(),
     deleteGalleryItem: (input) => service.deleteGalleryItem(input),
+    readGalleryMedia: (input) => service.readGalleryMedia(input),
     pickImage: () => service.pickImage(),
     revealOutput: (input) => service.revealOutput(input),
     openComfyUi: (input) => service.openComfyUi(input),

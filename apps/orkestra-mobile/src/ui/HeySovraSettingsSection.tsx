@@ -12,21 +12,58 @@ import {
   setHeySovraNativeEnabled,
   setHeySovraSpeakWhenLocked,
   subscribeHeySovraNativeEvents,
+  type HeySovraConnection,
   type HeySovraNativeStatus,
 } from '@/core/hey-sovra';
+import { triggerHaptic } from '@/core/native-bridge';
 import type { PairingRecord } from '@/core/pairing-store';
+import {
+  describeCallError,
+  isUnsupportedProcedureError,
+  unwrapResult,
+  type RemoteApi,
+} from '@/core/wire-client';
 import { SwitchRow } from './AgentNotificationsSection';
+import { ErrorNote } from './components';
 import {
   BellIcon,
   HeadphonesIcon,
   LayoutGridIcon,
   MaximizeIcon,
   MicIcon,
+  ShieldAlertIcon,
   SparklesIcon,
   VolumeIcon,
   ZapIcon,
 } from './icons';
-import { Button, Row, Section } from './kit';
+import { Button, Chip, Row, Section } from './kit';
+
+type SpeakerLockStrictness = 'loose' | 'normal' | 'strict';
+
+const STRICTNESS_OPTIONS: readonly { id: SpeakerLockStrictness; label: string }[] = [
+  { id: 'loose', label: 'Gevşek' },
+  { id: 'normal', label: 'Normal' },
+  { id: 'strict', label: 'Sıkı' },
+];
+
+type RemoteSpeakerLockState = {
+  enabled: boolean;
+  strictness: SpeakerLockStrictness;
+  enrolled: boolean;
+};
+
+function parseSpeakerLockState(raw: unknown): RemoteSpeakerLockState | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const rec = raw as Record<string, unknown>;
+  const rawStrict = rec['speakerLockStrictness'];
+  const strictness: SpeakerLockStrictness =
+    rawStrict === 'loose' || rawStrict === 'strict' ? rawStrict : 'normal';
+  return {
+    enabled: rec['speakerLockEnabled'] === true,
+    strictness,
+    enrolled: rec['speakerEnrolled'] === true,
+  };
+}
 
 const REFRESH_INTERVAL_MS = 3_000;
 
@@ -63,9 +100,31 @@ export function resolveHeySovraStatusBadge(status: HeySovraNativeStatus): {
  * Ekran kapalıyken sesli uyanma anahtarı, canlı servis durumu, üstte gösterme izni,
  * pil kısıtlaması muafiyeti ve Xiaomi HyperOS kurulum ipuçları.
  */
-export function HeySovraSettingsSection(props: { hosts: readonly PairingRecord[] }) {
+export function HeySovraSettingsSection(props: {
+  hosts: readonly PairingRecord[];
+  api?: RemoteApi;
+  connection?: HeySovraConnection;
+  connected?: boolean;
+}) {
   const bridge = isHeySovraNativeAvailable();
   const [status, setStatus] = useState<HeySovraNativeStatus>(() => readHeySovraNativeStatus());
+  const [speakerLock, setSpeakerLock] = useState<RemoteSpeakerLockState | null>(null);
+  const [speakerBusy, setSpeakerBusy] = useState(false);
+  const [speakerError, setSpeakerError] = useState<string | null>(null);
+
+  const callHeySovra = useCallback(
+    async (path: 'heySovra.getState' | 'heySovra.setSettings', input: unknown) => {
+      if (props.connection) {
+        return unwrapResult(await props.connection.call(path, input));
+      }
+      if (props.api) {
+        const rawCall = props.api.call as (p: string, i: unknown) => Promise<unknown>;
+        return unwrapResult(await rawCall(path, input));
+      }
+      throw new Error('Bağlantı yok');
+    },
+    [props.api, props.connection]
+  );
 
   const refresh = useCallback(() => {
     setStatus(readHeySovraNativeStatus());
@@ -83,6 +142,73 @@ export function HeySovraSettingsSection(props: { hosts: readonly PairingRecord[]
       window.removeEventListener('sovra:resume', refresh);
     };
   }, [bridge, refresh]);
+
+  const canSyncRemote = Boolean(props.connected && (props.connection || props.api));
+
+  useEffect(() => {
+    if (!canSyncRemote) return;
+    let active = true;
+    void callHeySovra('heySovra.getState', { channel: 'mobile' })
+      .then((res) => {
+        if (!active) return;
+        const parsed = parseSpeakerLockState(res);
+        if (parsed) {
+          setSpeakerLock(parsed);
+          setSpeakerError(null);
+        }
+      })
+      .catch(() => {
+        // Eski Mac'lerde veya geçici kopmada sessizce gizle.
+        if (active) setSpeakerLock(null);
+      });
+    return () => {
+      active = false;
+    };
+  }, [canSyncRemote, callHeySovra]);
+
+  async function updateSpeakerLock(patch: {
+    speakerLockEnabled?: boolean;
+    speakerLockStrictness?: SpeakerLockStrictness;
+  }): Promise<void> {
+    if (!canSyncRemote || speakerBusy) return;
+    triggerHaptic('light');
+    setSpeakerBusy(true);
+    setSpeakerError(null);
+    setSpeakerLock((prev) =>
+      prev
+        ? {
+            ...prev,
+            ...(patch.speakerLockEnabled !== undefined
+              ? { enabled: patch.speakerLockEnabled }
+              : {}),
+            ...(patch.speakerLockStrictness !== undefined
+              ? { strictness: patch.speakerLockStrictness }
+              : {}),
+          }
+        : prev
+    );
+    try {
+      const updated = await callHeySovra('heySovra.setSettings', {
+        ...patch,
+        channel: 'mobile',
+      });
+      const parsed = parseSpeakerLockState(updated);
+      if (parsed) setSpeakerLock(parsed);
+    } catch (cause) {
+      if (!isUnsupportedProcedureError(cause)) {
+        setSpeakerError(describeCallError(cause));
+      }
+      // Sunucu reddederse güncel durumu tekrar çek.
+      void callHeySovra('heySovra.getState', { channel: 'mobile' })
+        .then((res) => {
+          const parsed = parseSpeakerLockState(res);
+          if (parsed) setSpeakerLock(parsed);
+        })
+        .catch(() => {});
+    } finally {
+      setSpeakerBusy(false);
+    }
+  }
 
   const badge = resolveHeySovraStatusBadge(status);
   const overlayGranted = status.hasOverlayPermission !== false;
@@ -241,6 +367,59 @@ export function HeySovraSettingsSection(props: { hosts: readonly PairingRecord[]
         ) : null}
       </div>
 
+      {canSyncRemote && speakerLock ? (
+        <div className="set-speaker-group">
+          <p className="sv-label set-sublabel">Ses Parmak İzi ve TV Filtresi</p>
+          <div className="sv-list">
+            <SwitchRow
+              checked={speakerLock.enabled}
+              disabled={speakerBusy}
+              leading={<ShieldAlertIcon size={19} />}
+              label="Yalnızca benim sesim"
+              description={
+                speakerLock.enrolled
+                  ? 'Ses kayıtlı · TV ve yabancı sesleri eler.'
+                  : "Mac'ten ses kaydet · ses parmak izi henüz oluşturulmadı."
+              }
+              onChange={(checked) => {
+                void updateSpeakerLock({ speakerLockEnabled: checked });
+              }}
+            />
+            <div className="sv-row set-speaker-status-row">
+              <span className="sv-row-main">
+                <span className="sv-row-title">Ses profili</span>
+                <span className="sv-row-sub">Masaüstü Hey Sovra ses kaydı durumu</span>
+              </span>
+              <span className={`set-value${speakerLock.enrolled ? ' is-ok' : ' is-warn'}`}>
+                {speakerLock.enrolled ? 'Ses kayıtlı' : "Mac'ten ses kaydet"}
+              </span>
+            </div>
+            <div className="set-speaker-strictness">
+              <span className="set-speaker-strictness-label">TV Filtresi Hassasiyeti</span>
+              <div
+                className="set-speaker-chips"
+                role="radiogroup"
+                aria-label="TV Filtresi Hassasiyeti"
+              >
+                {STRICTNESS_OPTIONS.map((option) => (
+                  <Chip
+                    key={option.id}
+                    selected={speakerLock.strictness === option.id}
+                    disabled={speakerBusy}
+                    onClick={() => {
+                      void updateSpeakerLock({ speakerLockStrictness: option.id });
+                    }}
+                  >
+                    {option.label}
+                  </Chip>
+                ))}
+              </div>
+            </div>
+          </div>
+          <ErrorNote message={speakerError} />
+        </div>
+      ) : null}
+
       {bridge && status.enabled && !status.ignoringBatteryOptimizations ? (
         <div className="set-callout is-warn">
           <p className="set-callout-title">Pil kısıtlaması dinlemeyi durdurabilir</p>
@@ -264,8 +443,8 @@ export function HeySovraSettingsSection(props: { hosts: readonly PairingRecord[]
         <details className="set-details">
           <summary>Xiaomi / HyperOS arka plan kurulum ipuçları</summary>
           <p className="set-note">
-            Xiaomi, Redmi veya POCO (HyperOS / MIUI) cihazlarda servisin uykuda kapanmaması ve
-            kayan panelden görevin açılabilmesi için Uygulama Bilgisi ekranından şu üç izni aç:
+            Xiaomi, Redmi veya POCO (HyperOS / MIUI) cihazlarda servisin uykuda kapanmaması ve kayan
+            panelden görevin açılabilmesi için Uygulama Bilgisi ekranından şu üç izni aç:
           </p>
           <p className="set-note">
             1. <strong>Otomatik başlatma (Autostart)</strong>: Açık

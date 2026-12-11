@@ -611,6 +611,7 @@ export type TranscriptEntry =
       kind: 'tool';
       id: string;
       title: string;
+      name?: string;
       status: ToolStatusView;
       detail: string | null;
       toolKind?: string;
@@ -624,6 +625,8 @@ export type TranscriptEntry =
       locations?: string[];
       badge?: string | null;
       artifacts?: ArtifactView[];
+      widget?: unknown;
+      rawInput?: unknown;
       children: TranscriptEntry[];
     } & TranscriptTurnMeta)
   | ({ kind: 'notice'; id: string; tone: 'error' | 'info'; text: string } & TranscriptTurnMeta);
@@ -827,6 +830,19 @@ function mapItem(item: Record<string, unknown>): TranscriptEntry | null {
             ? mapBackgroundTask(item['backgroundTask'], status)
             : undefined;
         const rawTitle = str(item['title']) || str(item['name']) || 'Araç çağrısı';
+        const toolName = nonEmptyStr(item['name']) ?? nonEmptyStr(item['tool']) ?? undefined;
+        const widget =
+          item['widget'] !== undefined && item['widget'] !== null ? item['widget'] : undefined;
+        const rawInput =
+          item['rawInput'] !== undefined && item['rawInput'] !== null
+            ? item['rawInput']
+            : item['input'] !== undefined && item['input'] !== null
+              ? item['input']
+              : item['arguments'] !== undefined && item['arguments'] !== null
+                ? item['arguments']
+                : item['args'] !== undefined && item['args'] !== null
+                  ? item['args']
+                  : undefined;
         const normalizedTeam = normalizeAgentTeamToolCall(item, rawTitle, detail, badge);
         const finalTitle = normalizedTeam?.title ?? rawTitle;
         const finalDetail = normalizedTeam ? normalizedTeam.detail : detail || null;
@@ -835,6 +851,7 @@ function mapItem(item: Record<string, unknown>): TranscriptEntry | null {
           kind: 'tool',
           id,
           title: finalTitle,
+          ...(toolName ? { name: toolName } : {}),
           status,
           detail: finalDetail,
           toolKind,
@@ -847,6 +864,8 @@ function mapItem(item: Record<string, unknown>): TranscriptEntry | null {
           ...(locations.length > 0 ? { locations } : {}),
           ...(finalBadge ? { badge: finalBadge } : {}),
           ...(artifacts.length > 0 ? { artifacts } : {}),
+          ...(widget !== undefined ? { widget } : {}),
+          ...(rawInput !== undefined ? { rawInput } : {}),
           children: arr(item['children']).filter(isRecord).map(mapItem).filter(isEntry),
         };
       }
@@ -979,6 +998,17 @@ export function authLabel(kind: AuthKind): string {
 }
 
 export type UsageWindowView = { label: string; usedPercent: number; resetsAt: string | null };
+export type UsageResetCreditView = {
+  id: string;
+  title?: string;
+  description?: string;
+  status?: string;
+};
+export type UsageResetCreditsView = {
+  availableCount: number;
+  canRedeem?: boolean;
+  credits: UsageResetCreditView[];
+};
 export type ProviderUsageView = {
   providerId: string;
   status: 'available' | 'unavailable' | 'auth-required' | 'error';
@@ -990,7 +1020,39 @@ export type ProviderUsageView = {
   refreshError?: string | null;
   windows: UsageWindowView[];
   balances: { label: string; value: number; unit: string }[];
+  resetCredits?: UsageResetCreditsView;
 };
+
+function mapResetCredits(raw: unknown): UsageResetCreditsView | undefined {
+  if (!isRecord(raw)) return undefined;
+  const credits: UsageResetCreditView[] = [];
+  for (const item of arr(raw['credits'])) {
+    if (!isRecord(item)) continue;
+    const id = nonEmptyStr(item['id']);
+    if (!id) continue;
+    const title = nonEmptyStr(item['title']);
+    const description = nonEmptyStr(item['description']);
+    const status = nonEmptyStr(item['status']);
+    credits.push({
+      id,
+      ...(title ? { title } : {}),
+      ...(description ? { description } : {}),
+      ...(status ? { status } : {}),
+    });
+  }
+  const availableCount = Math.max(
+    0,
+    Math.round(
+      num(raw['availableCount']) ??
+        credits.filter((credit) => credit.status === 'available').length
+    )
+  );
+  return {
+    availableCount,
+    ...(typeof raw['canRedeem'] === 'boolean' ? { canRedeem: raw['canRedeem'] } : {}),
+    credits,
+  };
+}
 
 export function mapUsage(data: unknown): ProviderUsageView[] {
   const providers = isRecord(data) ? arr(data['providers']) : [];
@@ -1002,6 +1064,7 @@ export function mapUsage(data: unknown): ProviderUsageView[] {
       const source = nonEmptyStr(provider['source']);
       const measuredAt = nonEmptyStr(provider['measuredAt']);
       const refreshError = nonEmptyStr(provider['refreshError']);
+      const resetCredits = mapResetCredits(provider['resetCredits']);
       return {
         providerId: str(provider['providerId']),
         status:
@@ -1028,8 +1091,58 @@ export function mapUsage(data: unknown): ProviderUsageView[] {
             value: num(balance['value']) ?? 0,
             unit: str(balance['unit']),
           })),
+        ...(resetCredits ? { resetCredits } : {}),
       };
     });
+}
+
+export type ConversationUsageStatsView = {
+  source: 'provider-log' | 'ledger' | 'none';
+  providerId?: string;
+  model?: string;
+  inputTokens: number;
+  cachedInputTokens: number;
+  cacheWriteTokens: number;
+  outputTokens: number;
+  totalTokens: number;
+  reportedCostUsd?: number;
+  estimatedCostUsd?: number;
+  workDurationMs?: number;
+};
+
+export function mapConversationUsageStats(data: unknown): ConversationUsageStatsView | null {
+  if (!isRecord(data)) return null;
+  const rawSource = data['source'];
+  const source: ConversationUsageStatsView['source'] =
+    rawSource === 'provider-log' || rawSource === 'ledger' ? rawSource : 'none';
+  const inputTokens = Math.max(0, Math.round(num(data['inputTokens']) ?? 0));
+  const cachedInputTokens = Math.max(0, Math.round(num(data['cachedInputTokens']) ?? 0));
+  const cacheWriteTokens = Math.max(0, Math.round(num(data['cacheWriteTokens']) ?? 0));
+  const outputTokens = Math.max(0, Math.round(num(data['outputTokens']) ?? 0));
+  const totalTokens = Math.max(
+    0,
+    Math.round(num(data['totalTokens']) ?? inputTokens + cachedInputTokens + outputTokens)
+  );
+  const providerId = nonEmptyStr(data['providerId']);
+  const model = nonEmptyStr(data['model']);
+  const reportedCostUsd = num(data['reportedCostUsd']);
+  const estimatedCostUsd = num(data['estimatedCostUsd']);
+  const workDurationMs = num(data['workDurationMs']);
+  return {
+    source,
+    ...(providerId ? { providerId } : {}),
+    ...(model ? { model } : {}),
+    inputTokens,
+    cachedInputTokens,
+    cacheWriteTokens,
+    outputTokens,
+    totalTokens,
+    ...(reportedCostUsd !== null && reportedCostUsd >= 0 ? { reportedCostUsd } : {}),
+    ...(estimatedCostUsd !== null && estimatedCostUsd >= 0 ? { estimatedCostUsd } : {}),
+    ...(workDurationMs !== null && workDurationMs >= 0
+      ? { workDurationMs: Math.round(workDurationMs) }
+      : {}),
+  };
 }
 
 export type AgentMetaView = { id: string; name: string };

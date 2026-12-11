@@ -1,5 +1,6 @@
-import { readFileSync } from 'node:fs';
-import { dirname, resolve } from 'node:path';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { WireError, type Controller } from '@orkestra/wire/rpc';
 import { describe, expect, it, vi } from 'vitest';
@@ -101,6 +102,11 @@ function allDomainSpies(): Record<string, Controller> {
 const FORBIDDEN_DOMAINS = [
   'account',
   'appSettings',
+  'browser',
+  'catalog',
+  'chrome',
+  'computerUse',
+  'desktopApps',
   'devPerf',
   'editor',
   'files',
@@ -109,46 +115,67 @@ const FORBIDDEN_DOMAINS = [
   'hostMaintenance',
   'hosts',
   'integrations',
-  'issues',
   'legacyPort',
+  'lifecycleHooks',
+  'lifecycleScripts',
   'logging',
-  'logHealth',
-  'machines',
+  'managedPolicy',
   'mcp',
+  'mcpApps',
+  'mediaProviders',
   'outsideAgents',
-  'previewServers',
+  'pluginPacks',
+  'projectRepositories',
   'projectSettings',
   'projectWorkspaces',
-  'promptLibrary',
-  'pullRequests',
   'remoteAccess',
   'repository',
   'secrets',
+  'simulator',
+  'snapshot',
   'ssh',
   'telemetry',
   'terminals',
   'updates',
   'workspaceRegistry',
   'workspaces',
-  'lifecycleScripts',
-  'automations',
-  'browser',
-  'catalog',
 ];
 const ALLOWED_DOMAINS = new Set([
   'agents',
+  // Sıkı boyut/dosya sınırlı geçici yerel ağ paylaşımları (`list`, `create` ≤5 MiB/≤20 dosya, `revoke`).
+  'artifactShares',
+  // Temizlenmiş Atlas durumu (`executable` yok), arama, proje geçmişi ve oturum kartı yönetimi.
+  'atlas',
+  // Yalnızca listeleme, çalıştırma, iptal ve sahiplenme (`create`/`update`/`delete`/webhook sırları kapalı).
+  'automations',
   'conversations',
   'heySovra',
+  // Salt okunur issue bağlantı/liste/arama/bağlam (`projectPath` kapalı).
+  'issues',
+  // Yalnızca `runDoctor` ve `logFilePath: null` temizlenmiş `report.report` (`revealLogFile` kapalı).
+  'logHealth',
+  // Yalnızca SSH sırları soyulmuş `getMachines` (`{id,name,host}`) ve `getMachineMetrics`.
+  'machines',
+  // Medya Stüdyosu (ham disk yolları, `pickImage`/`revealOutput`/`openComfyUi`/`downloadCustomLora` kapalı).
+  'mediaStudio',
   'mementos',
   'notifications',
-  // Yalnızca salt okunur proje hafızası (`getState`, `read`); yazma/silme kapalıdır.
+  // Yalnızca `listForWorkspace`, `restart`, `stop` (`forwardManual` kapalı).
+  'previewServers',
+  // Proje hafızası okuma/açma-kapama/temiz-adlı yazma-silme (`promptContext` kapalı).
   'projectMemory',
   'projects',
+  // İstem kütüphanesi (`get`, `update` ≤100 istem).
+  'promptLibrary',
+  // PR bulma, oluşturma, hazır işaretleme, güvenli birleştirme (`bypassRequirements` kapalı) ve auto-merge.
+  'pullRequests',
   // Yalnızca genel sohbet mesajı araması (`searchMessages`); dosya içeriği araması kapalıdır.
   'search',
   // Yalnızca temizlenmiş kurulu yetenek özeti (`listRemoteInstalled`); kurulum/silme/yol kapalıdır.
   'skills',
   'sourceControl',
+  // Yalnızca yolları temizlenmiş depolama kullanımı, önizleme, temizlik ve son rapor.
+  'storageCleanup',
   // Yalnızca temizlenmiş yönlendirme önizlemesi (`preview`, `snapshotFile` boşaltılır).
   'subagentRouting',
   'tasks',
@@ -227,12 +254,20 @@ describe('remote surface allowlist', () => {
       /\.tui\./,
       /attachments/,
       /startLogin|sendLoginInput|loginOutput|cancelLogin|markUrlHandled/,
-      // deleteQueuedPrompt yalnızca henüz gönderilmemiş sıradaki bir mesajı kaldırır.
-      // tasks.deleteTask: tek sohbet silme; uzak yüzey seçenekleri zorlar (worktree ve dal korunur).
-      /\.(delete(?!QueuedPrompt$|Task$)|install|update|uninstall|rename|setStatus|archive)/,
+      // İzin verilen dar üyeler açıkça hariç tutulur:
+      // - deleteQueuedPrompt (sıradaki mesaj), tasks.deleteTask (worktree/dal korumalı),
+      //   mediaStudio.deletePreset & mediaStudio.deleteGalleryItem (yalnızca Medya Stüdyosu öğeleri)
+      // - promptLibrary.update (en çok 100 istem, sıkı şema)
+      // - conversations.renameConversation & tasks.taskList.rename (yalnızca başlık)
+      /\.(delete(?!QueuedPrompt$|Task$|Preset$|GalleryItem$)|install|uninstall|setStatus|archive)/,
+      /^(?!promptLibrary\.update$).*\.update$/,
+      /^(?!conversations\.renameConversation$|tasks\.taskList\.rename$).*\.rename/,
       /exportRawAcpLog|exportAcpTranscript|terminate|switchView/,
       /getSettings|updateSettings|resolveInstallation/,
-      /commit|push|pull|publish|stage|unstage|revert|applyHunk|mergeLocalBranch|renameCurrentBranch/i,
+      /webhook|rotateWebhookSecret|downloadCustomLora|pickImage|revealOutput|openComfyUi|revealLogFile|openFolder|\.hooks$|forwardManual|clearLedger|recordUsage|enrollSpeaker|clearSpeakerProfile|saveMachine|deleteMachine|renameMachine/i,
+      // Git yazmada yalnızca güvenli stage/unstage/commit (amend/noVerify yok) ve push (force yok) açıktır;
+      // yıkıcı git işlemleri (revert, applyHunk, mergeLocalBranch, renameCurrentBranch, publish, pull) kapalıdır.
+      /(?<!pullRequests\.)\bpull\b|publish|revert|applyHunk|mergeLocalBranch|renameCurrentBranch/i,
     ];
     for (const entry of entries) {
       for (const pattern of risky)
@@ -1070,9 +1105,6 @@ describe('remote surface allowlist', () => {
     ).rejects.toMatchObject({ code: 'CONTRACT_MISMATCH' });
 
     for (const blocked of [
-      'projectMemory.write',
-      'projectMemory.remove',
-      'projectMemory.setEnabled',
       'projectMemory.promptContext',
       'skills.install',
       'skills.installBatch',
@@ -1610,6 +1642,919 @@ describe('remote surface allowlist', () => {
       notifSurface.call('heySovra.sendMessage', { text: 'merhaba' })
     ).rejects.toMatchObject({ code: 'UNKNOWN_PROCEDURE' });
   });
+  it('guards new-gen Colab workspace procedures and 11 GPU tiers strictly', async () => {
+    const controllers = allDomainSpies();
+    const surface = createRemoteSurfaceController(controllers);
+
+    await expect(
+      surface.call('agents.colabQwenStart', {
+        variant: 'uncensored',
+        family: 'deepseek41',
+        gpu: 'A100_HM',
+        account: 'acc-1',
+      })
+    ).resolves.toBe('called');
+    await expect(
+      surface.call('agents.colabAiStart', { variant: 'original', family: 'deepseek' })
+    ).resolves.toBe('called');
+    await expect(
+      surface.call('agents.colabComputeStart', { gpu: 'V6E1', account: 'acc-2' })
+    ).resolves.toBe('called');
+    await expect(
+      surface.call('agents.colabComputeConfig', {
+        autoOffloadEnabled: true,
+        computeIdleTimeoutMinutes: 720,
+        aiIdleTimeoutMinutes: 720,
+      })
+    ).resolves.toBe('called');
+    await expect(
+      surface.call('agents.colabWorkStart', {
+        gpu: 'T4_HM',
+        account: 'acc-1',
+        slotId: 'slot-1',
+        add: true,
+      })
+    ).resolves.toBe('called');
+    await expect(
+      surface.call('agents.colabWorkClose', { slotId: 'slot-1', moveJobsTo: 'main' })
+    ).resolves.toBe('called');
+    await expect(
+      surface.call('agents.colabWorkSetDefault', { slotId: 'slot-1' })
+    ).resolves.toBe('called');
+    await expect(surface.call('agents.colabWorkDismiss', { slotId: 'slot-1' })).resolves.toBe(
+      'called'
+    );
+    await expect(surface.call('agents.colabWorkspaceJobs', undefined)).resolves.toBe('called');
+    await expect(surface.call('agents.colabWorkStop', undefined)).resolves.toBe('called');
+    await expect(surface.call('agents.colabWorkAdopt', { stopAi: true })).resolves.toBe('called');
+    await expect(surface.call('agents.colabWorkShareMain', { shared: true })).resolves.toBe(
+      'called'
+    );
+    await expect(surface.call('agents.colabWorkToMain', undefined)).resolves.toBe('called');
+    await expect(
+      surface.call('agents.colabAssignMedia', { presetId: 'flux2-dev-fp8' })
+    ).resolves.toBe('called');
+
+    for (const [path, bad] of [
+      ['agents.colabQwenStart', { family: 'llama' }],
+      ['agents.colabQwenStart', { gpu: 'RTX4090' }],
+      ['agents.colabQwenStart', { account: 'a'.repeat(33) }],
+      ['agents.colabComputeConfig', { computeIdleTimeoutMinutes: 721 }],
+      ['agents.colabComputeConfig', { aiIdleTimeoutMinutes: 4 }],
+      ['agents.colabWorkStart', { gpu: 'T4', extra: true }],
+      ['agents.colabWorkClose', { slotId: '' }],
+      ['agents.colabWorkShareMain', { shared: 'yes' }],
+    ] as const) {
+      await expect(surface.call(path, bad)).rejects.toMatchObject({ code: 'CONTRACT_MISMATCH' });
+    }
+  });
+
+  it('guards mediaStudio endpoints, sanitizes filePath, writes safe mobile ref images, and blocks host dialogs', async () => {
+    const cacheDir = mkdtempSync(join(tmpdir(), 'orkestra-remote-ms-'));
+    try {
+      const controllers = allDomainSpies();
+      const surface = createRemoteSurfaceController(controllers, { cacheDir });
+
+      await expect(surface.call('mediaStudio.catalog', undefined)).resolves.toBe('called');
+      await expect(
+        surface.call('mediaStudio.bootstrap', { spawnDedicatedGpu: 'L4', pauseAiIfNeeded: true })
+      ).resolves.toBe('called');
+      await expect(surface.call('mediaStudio.stopServer', undefined)).resolves.toBe('called');
+      await expect(
+        surface.call('mediaStudio.assignMainMachine', { presetId: 'flux2-dev-fp8' })
+      ).resolves.toBe('called');
+      await expect(
+        surface.call('mediaStudio.toggleAiOnMain', { action: 'pause' })
+      ).resolves.toBe('called');
+      await expect(
+        surface.call('mediaStudio.downloadPreset', {
+          presetId: 'flux2-dev-fp8',
+          includeFastLora: true,
+        })
+      ).resolves.toBe('called');
+      await expect(
+        surface.call('mediaStudio.deletePreset', {
+          presetId: 'flux2-dev-fp8',
+          keepFilesFor: ['flux2-klein-4b'],
+        })
+      ).resolves.toBe('called');
+      await expect(
+        surface.call('mediaStudio.cancelGeneration', { jobId: 'gen-1' })
+      ).resolves.toBe('called');
+      await expect(surface.call('mediaStudio.deleteGalleryItem', { id: 'item-1' })).resolves.toBe(
+        'called'
+      );
+      await expect(
+        surface.call('mediaStudio.readGalleryMedia', {
+          id: 'item-1',
+          offset: 0,
+          maxBytes: 4 * 1024 * 1024,
+        })
+      ).resolves.toBe('called');
+
+      // listGallery & status & generate çıktılarında yerel filePath temizlenir.
+      vi.mocked(controllers.mediaStudio!.call).mockResolvedValueOnce([
+        { id: 'g1', fileName: 'out.png', filePath: '/Users/secret/.sovra/outputs/out.png' },
+      ]);
+      const gallery = (await surface.call('mediaStudio.listGallery', undefined)) as Array<
+        Record<string, unknown>
+      >;
+      expect(gallery[0]).toMatchObject({ id: 'g1', fileName: 'out.png', filePath: '' });
+      expect(JSON.stringify(gallery)).not.toContain('/Users/secret');
+
+      vi.mocked(controllers.mediaStudio!.call).mockResolvedValueOnce({
+        phase: 'ready',
+        activeGeneration: {
+          jobId: 'j1',
+          output: { id: 'g1', fileName: 'out.png', filePath: '/Users/secret/out.png' },
+        },
+      });
+      const status = await surface.call('mediaStudio.status', { refresh: true });
+      expect(JSON.stringify(status)).not.toContain('/Users/secret');
+
+      // mediaStudio.generate ham yolları reddeder; mobileReferenceImages ve mobileStartImage güvenli önbelleğe yazılır.
+      const pngBase64 = Buffer.from('89504e470d0a1a0a0000000d', 'hex').toString('base64');
+      const baseGen = {
+        mode: 'flux2_edit' as const,
+        presetId: 'flux2-dev-fp8' as const,
+        prompt: 'cyberpunk istanbul',
+        width: 1024,
+        height: 1024,
+      };
+      for (const badGen of [
+        { ...baseGen, referenceImagePaths: ['/etc/passwd'] },
+        { ...baseGen, startImagePath: '/Users/secret/a.png' },
+        { ...baseGen, endImagePath: '/Users/secret/b.png' },
+        {
+          ...baseGen,
+          mobileReferenceImages: [
+            { name: 'bad.png', mimeType: 'image/png', data: Buffer.from('not-a-png').toString('base64') },
+          ],
+        },
+        {
+          ...baseGen,
+          mobileReferenceImages: [
+            { name: '1.png', mimeType: 'image/png', data: pngBase64 },
+            { name: '2.png', mimeType: 'image/png', data: pngBase64 },
+            { name: '3.png', mimeType: 'image/png', data: pngBase64 },
+          ],
+        },
+      ]) {
+        await expect(surface.call('mediaStudio.generate', badGen)).rejects.toMatchObject({
+          code: 'CONTRACT_MISMATCH',
+        });
+      }
+
+      vi.mocked(controllers.mediaStudio!.call).mockResolvedValueOnce({
+        jobId: 'gen-2',
+        output: { id: 'g2', fileName: 'gen2.png', filePath: '/Users/secret/gen2.png' },
+      });
+      const genResult = await surface.call('mediaStudio.generate', {
+        ...baseGen,
+        mobileReferenceImages: [{ name: 'ref.png', mimeType: 'image/png', data: pngBase64 }],
+        mobileStartImage: { name: 'start.png', mimeType: 'image/png', data: pngBase64 },
+      });
+      expect(JSON.stringify(genResult)).not.toContain('/Users/secret');
+      const lastGenerateCall = vi.mocked(controllers.mediaStudio!.call).mock.calls.at(-1);
+      expect(lastGenerateCall?.[0]).toBe('generate');
+      const forwardedGen = lastGenerateCall?.[1] as Record<string, unknown>;
+      expect(forwardedGen).not.toHaveProperty('mobileReferenceImages');
+      expect(forwardedGen).not.toHaveProperty('mobileStartImage');
+      const refPaths = forwardedGen['referenceImagePaths'] as string[];
+      const startPath = forwardedGen['startImagePath'] as string;
+      expect(refPaths).toHaveLength(1);
+      expect(refPaths[0]!.startsWith(cacheDir)).toBe(true);
+      expect(existsSync(refPaths[0]!)).toBe(true);
+      expect(startPath.startsWith(cacheDir)).toBe(true);
+
+      for (const blocked of [
+        'mediaStudio.pickImage',
+        'mediaStudio.revealOutput',
+        'mediaStudio.openComfyUi',
+        'mediaStudio.downloadCustomLora',
+      ]) {
+        await expect(surface.call(blocked, {})).rejects.toMatchObject({
+          code: 'UNKNOWN_PROCEDURE',
+        });
+      }
+    } finally {
+      rmSync(cacheDir, { recursive: true, force: true });
+    }
+  });
+
+  it('supports up to 4x512KB mobileImages, 3x2MiB mobileFiles (with PDF magic check), editQueuedPrompt, renameConversation, and task move/rename', async () => {
+    const controllers = allDomainSpies();
+    const call = vi.fn(async (path: string) =>
+      path === 'attachments.upload'
+        ? { success: true, data: { id: `att-${call.mock.calls.length}` } }
+        : { success: true, data: { queued: false } }
+    );
+    controllers.conversations!.call = call;
+    const surface = createRemoteSurfaceController(controllers);
+
+    const pngBase64 = Buffer.from('89504e470d0a1a0a0000000d', 'hex').toString('base64');
+    const pdfBase64 = Buffer.from('%PDF-1.7\nhello', 'ascii').toString('base64');
+    const txtBase64 = Buffer.from('merhaba not', 'utf8').toString('base64');
+
+    const promptId = '6b241101-e2bb-4255-8caf-4136c566a962';
+    await expect(
+      surface.call('conversations.acp.sendPrompt', {
+        conversationId: 'c1',
+        promptId,
+        prompt: {
+          text: '',
+          mobileDelivery: true,
+          mobileImages: [
+            { name: '1.png', mimeType: 'image/png', data: pngBase64 },
+            { name: '2.png', mimeType: 'image/png', data: pngBase64 },
+            { name: '3.png', mimeType: 'image/png', data: pngBase64 },
+            { name: '4.png', mimeType: 'image/png', data: pngBase64 },
+          ],
+          mobileFiles: [
+            { name: 'rapor.pdf', mimeType: 'application/pdf', data: pdfBase64 },
+            { name: 'not.txt', mimeType: 'text/plain', data: txtBase64 },
+          ],
+        },
+      })
+    ).resolves.toEqual({ success: true, data: { queued: false } });
+    // 4 görsel + 2 dosya + 1 acp.sendPrompt = 7 çağrı
+    expect(call).toHaveBeenCalledTimes(7);
+
+    // Geçersiz PDF sihirli baytı, mobileDelivery eksikliği, 5. görsel, 4. dosya, yasak MIME ve hiddenContext reddedilir.
+    for (const bad of [
+      {
+        conversationId: 'c1',
+        promptId: '7b241101-e2bb-4255-8caf-4136c566a962',
+        prompt: {
+          text: 'test',
+          mobileDelivery: true,
+          mobileFiles: [
+            { name: 'fake.pdf', mimeType: 'application/pdf', data: Buffer.from('NOTPDF').toString('base64') },
+          ],
+        },
+      },
+      {
+        conversationId: 'c1',
+        promptId: '8b241101-e2bb-4255-8caf-4136c566a962',
+        prompt: {
+          text: 'test',
+          mobileFiles: [{ name: 'a.txt', mimeType: 'text/plain', data: txtBase64 }],
+        },
+      },
+      {
+        conversationId: 'c1',
+        promptId: '9b241101-e2bb-4255-8caf-4136c566a962',
+        prompt: {
+          text: 'test',
+          mobileDelivery: true,
+          mobileFiles: [{ name: 'run.sh', mimeType: 'application/x-sh', data: txtBase64 }],
+        },
+      },
+      {
+        conversationId: 'c1',
+        promptId: 'ab241101-e2bb-4255-8caf-4136c566a962',
+        prompt: {
+          text: 'test',
+          mobileDelivery: true,
+          hiddenContext: 'secret',
+          mobileFiles: [{ name: 'a.txt', mimeType: 'text/plain', data: txtBase64 }],
+        },
+      },
+    ]) {
+      await expect(surface.call('conversations.acp.sendPrompt', bad)).rejects.toMatchObject({
+        code: 'CONTRACT_MISMATCH',
+      });
+    }
+
+    // editQueuedPrompt hem düz hem sözleşme zarfı biçimini kabul eder ve gizli alanları reddeder.
+    await expect(
+      surface.call('conversations.acp.editQueuedPrompt', {
+        conversationId: 'c1',
+        id: 'q1',
+        text: 'Güncel metin',
+      })
+    ).resolves.toEqual({ success: true, data: { queued: false } });
+    expect(call).toHaveBeenLastCalledWith(
+      'acp.editQueuedPrompt',
+      { conversationId: 'c1', id: 'q1', input: { text: 'Güncel metin' } },
+      undefined
+    );
+    await expect(
+      surface.call('conversations.acp.editQueuedPrompt', {
+        conversationId: 'c1',
+        id: 'q1',
+        input: { text: 'Zarf metin' },
+      })
+    ).resolves.toEqual({ success: true, data: { queued: false } });
+    await expect(
+      surface.call('conversations.acp.editQueuedPrompt', {
+        conversationId: 'c1',
+        id: 'q1',
+        input: { text: 'x', hiddenContext: 'yasak' },
+      })
+    ).rejects.toMatchObject({ code: 'CONTRACT_MISMATCH' });
+
+    // renameConversation, moveTaskToProject ve tasks.taskList.rename
+    await expect(
+      surface.call('conversations.renameConversation', { conversationId: 'c1', name: 'Yeni ad' })
+    ).resolves.toEqual({ success: true, data: { queued: false } });
+    await expect(
+      surface.call('conversations.renameConversation', { conversationId: 'c1', name: '   ' })
+    ).rejects.toMatchObject({ code: 'CONTRACT_MISMATCH' });
+
+    await expect(
+      surface.call('tasks.moveTaskToProject', {
+        taskId: 't1',
+        toProjectId: 'p2',
+        chatTitle: 'Taşınan',
+        createdProject: false,
+      })
+    ).resolves.toBe('called');
+    await expect(
+      surface.call('tasks.taskList.rename', {
+        projectId: 'p1',
+        taskId: 't1',
+        newName: 'Yeni görev',
+      })
+    ).resolves.toBe('called');
+    expect(controllers.tasks!.call).toHaveBeenLastCalledWith(
+      'taskList.rename',
+      { key: { projectId: 'p1' }, input: { taskId: 't1', newName: 'Yeni görev' } },
+      undefined
+    );
+    await expect(
+      surface.call('tasks.taskList.rename', {
+        key: { projectId: 'p1' },
+        input: { taskId: 't1', newName: 'Zarf görev' },
+      })
+    ).resolves.toBe('called');
+    await expect(
+      surface.call('tasks.taskList.rename', { projectId: 'p1', taskId: 't1', newName: ' ' })
+    ).rejects.toMatchObject({ code: 'CONTRACT_MISMATCH' });
+  });
+
+  it('guards Git write and Pull Request actions strictly (forbids amend, noVerify, force push, and bypassRequirements)', async () => {
+    const controllers = allDomainSpies();
+    const surface = createRemoteSurfaceController(controllers);
+
+    await expect(
+      surface.call('sourceControl.checkout.model.stage', {
+        workspaceId: 'w1',
+        paths: ['src/app.ts'],
+      })
+    ).resolves.toBe('called');
+    expect(controllers.sourceControl!.call).toHaveBeenLastCalledWith(
+      'checkout.model.stage',
+      { key: { workspaceId: 'w1' }, input: { paths: ['src/app.ts'] } },
+      undefined
+    );
+    await expect(
+      surface.call('sourceControl.checkout.model.unstage', {
+        key: { workspaceId: 'w1' },
+        input: { paths: ['src/app.ts'] },
+      })
+    ).resolves.toBe('called');
+    await expect(
+      surface.call('sourceControl.checkout.model.stageAll', { workspaceId: 'w1' })
+    ).resolves.toBe('called');
+    await expect(
+      surface.call('sourceControl.checkout.model.unstageAll', { key: { workspaceId: 'w1' } })
+    ).resolves.toBe('called');
+    await expect(
+      surface.call('sourceControl.checkout.model.commit', {
+        workspaceId: 'w1',
+        message: 'feat: mobil git yazma',
+      })
+    ).resolves.toBe('called');
+    await expect(
+      surface.call('sourceControl.checkout.push.start', {
+        workspaceId: 'w1',
+        options: { remote: 'origin' },
+      })
+    ).resolves.toBe('called');
+    await expect(
+      surface.call('sourceControl.checkout.push.cancel', { jobId: 'job-1' })
+    ).resolves.toBe('called');
+
+    expect(surface.resolveLive('sourceControl.checkout.push|{"jobId":"job-1"}')).not.toBeNull();
+    expect(
+      surface.resolveLive('sourceControl.checkout.model.status|{"workspaceId":"w1"}')
+    ).not.toBeNull();
+    expect(
+      surface.resolveLive('sourceControl.checkout.model.head|{"workspaceId":"w1"}')
+    ).not.toBeNull();
+
+    for (const [path, bad] of [
+      ['sourceControl.checkout.model.stage', { workspaceId: 'w1', paths: ['../secret'] }],
+      ['sourceControl.checkout.model.stage', { workspaceId: 'w1', paths: ['/etc/passwd'] }],
+      [
+        'sourceControl.checkout.model.commit',
+        { workspaceId: 'w1', message: 'msg', amend: true },
+      ],
+      [
+        'sourceControl.checkout.model.commit',
+        { key: { workspaceId: 'w1' }, input: { message: 'msg', options: { noVerify: true } } },
+      ],
+      [
+        'sourceControl.checkout.push.start',
+        { workspaceId: 'w1', options: { force: true } },
+      ],
+      [
+        'sourceControl.checkout.push.start',
+        { workspaceId: 'w1', options: { forceWithLease: true } },
+      ],
+      [
+        'sourceControl.checkout.push.start',
+        { workspaceId: 'w1', credentials: { token: 'ghp_123' } },
+      ],
+    ] as const) {
+      await expect(surface.call(path, bad)).rejects.toMatchObject({ code: 'CONTRACT_MISMATCH' });
+    }
+
+    // PR aksiyonları
+    await expect(
+      surface.call('pullRequests.getPullRequestsForHead', {
+        repositoryUrl: 'https://github.com/org/repo',
+        headRepositoryUrl: 'https://github.com/org/repo',
+        headRefName: 'feat/mobile',
+      })
+    ).resolves.toBe('called');
+    await expect(
+      surface.call('pullRequests.getPullRequestByUrl', {
+        repositoryUrl: 'https://github.com/org/repo',
+        url: 'https://github.com/org/repo/pull/42',
+      })
+    ).resolves.toBe('called');
+    for (const badByUrl of [
+      { repositoryUrl: '', url: 'https://github.com/org/repo/pull/42' },
+      { repositoryUrl: 'https://github.com/org/repo', url: '' },
+      {
+        repositoryUrl: 'https://github.com/org/repo',
+        url: 'https://github.com/org/repo/pull/42',
+        extra: true,
+      },
+      null,
+    ]) {
+      await expect(surface.call('pullRequests.getPullRequestByUrl', badByUrl)).rejects.toMatchObject(
+        { code: 'CONTRACT_MISMATCH' }
+      );
+    }
+
+    // sourceControl.repository.model.remotes hem snapshot hem delta içinde gömülü kimlik bilgisini soyar.
+    let remotesListener: ((update: unknown) => void) | undefined;
+    vi.mocked(controllers.sourceControl!.resolveLive).mockReturnValueOnce({
+      snapshot: vi.fn(async () => ({
+        generation: 1,
+        sequence: 1,
+        timestamp: 1_000,
+        data: {
+          remotes: [
+            {
+              name: 'origin',
+              url: 'https://user:ghp_secret@github.com/org/repo.git',
+            },
+            {
+              name: 'mirror',
+              url: 'http://tok_secret@git.internal/org/repo.git',
+            },
+          ],
+        },
+      })),
+      subscribe: vi.fn((cb: (update: unknown) => void) => {
+        remotesListener = cb;
+        return () => {};
+      }),
+    } as never);
+    const remotesLive = surface.resolveLive(
+      'sourceControl.repository.model.remotes|{"projectId":"p1"}'
+    );
+    expect(remotesLive).not.toBeNull();
+    const remotesSnap = await remotesLive!.snapshot();
+    expect(remotesSnap.data).toEqual({
+      remotes: [
+        { name: 'origin', url: 'https://github.com/org/repo.git' },
+        { name: 'mirror', url: 'http://git.internal/org/repo.git' },
+      ],
+    });
+    expect(JSON.stringify(remotesSnap)).not.toContain('ghp_secret');
+    expect(JSON.stringify(remotesSnap)).not.toContain('tok_secret');
+
+    const receivedRemotesUpdates: unknown[] = [];
+    await remotesLive!.subscribe((u) => receivedRemotesUpdates.push(u));
+    remotesListener?.({
+      generation: 1,
+      baseSequence: 1,
+      sequence: 2,
+      timestamp: 1_001,
+      delta: {
+        remotes: [{ name: 'origin', url: 'https://user:ghp_secret@github.com/org/repo.git' }],
+      },
+    });
+    expect(receivedRemotesUpdates).toHaveLength(1);
+    expect((receivedRemotesUpdates[0] as { delta: unknown }).delta).toEqual({
+      remotes: [{ name: 'origin', url: 'https://github.com/org/repo.git' }],
+    });
+    expect(JSON.stringify(receivedRemotesUpdates)).not.toContain('ghp_secret');
+    await expect(
+      surface.call('pullRequests.createPullRequest', {
+        repositoryUrl: 'https://github.com/org/repo',
+        head: 'feat/mobile',
+        base: 'main',
+        title: 'Mobil güncelleme',
+        body: 'Açıklama',
+        draft: false,
+      })
+    ).resolves.toBe('called');
+    await expect(
+      surface.call('pullRequests.markReadyForReview', {
+        repositoryUrl: 'https://github.com/org/repo',
+        number: 42,
+      })
+    ).resolves.toBe('called');
+    await expect(
+      surface.call('pullRequests.mergePullRequest', {
+        repositoryUrl: 'https://github.com/org/repo',
+        number: 42,
+        options: { strategy: 'squash' },
+      })
+    ).resolves.toBe('called');
+    await expect(
+      surface.call('pullRequests.setPullRequestAutoMerge', {
+        repositoryUrl: 'https://github.com/org/repo',
+        number: 42,
+        enabled: true,
+        strategy: 'squash',
+      })
+    ).resolves.toBe('called');
+
+    // bypassRequirements reddedilir.
+    await expect(
+      surface.call('pullRequests.mergePullRequest', {
+        repositoryUrl: 'https://github.com/org/repo',
+        number: 42,
+        options: { strategy: 'squash', bypassRequirements: true },
+      })
+    ).rejects.toMatchObject({ code: 'CONTRACT_MISMATCH' });
+  });
+
+  it('guards automations, codeWorkflows, promptLibrary, projectMemory writes, atlas, and usageLimits', async () => {
+    const controllers = allDomainSpies();
+    const surface = createRemoteSurfaceController(controllers);
+
+    // Automations
+    await expect(surface.call('automations.list', undefined)).resolves.toBe('called');
+    await expect(
+      surface.call('automations.listRuns', { projectId: 'p1', automationId: 'a1', limit: 20 })
+    ).resolves.toBe('called');
+    await expect(
+      surface.call('automations.startRun', { projectId: 'p1', automationId: 'a1' })
+    ).resolves.toBe('called');
+    await expect(
+      surface.call('automations.cancelRun', { projectId: 'p1', automationId: 'a1', runId: 'r1' })
+    ).resolves.toBe('called');
+    await expect(
+      surface.call('automations.adoptRun', { automationId: 'a1', runId: 'r1' })
+    ).resolves.toBe('called');
+    for (const blocked of [
+      'automations.create',
+      'automations.update',
+      'automations.delete',
+      'automations.getWebhookInfo',
+      'automations.rotateWebhookSecret',
+    ]) {
+      await expect(surface.call(blocked, {})).rejects.toMatchObject({ code: 'UNKNOWN_PROCEDURE' });
+    }
+
+    // Code workflows (folder sanitized; hooks & openFolder blocked)
+    vi.mocked(controllers.conversations!.call).mockResolvedValueOnce({
+      enabled: true,
+      folder: '/Users/secret/.orkestra/workflows',
+      definitions: [],
+      problems: [],
+    });
+    const cwStatus = (await surface.call('conversations.codeWorkflows.status', undefined)) as Record<
+      string,
+      unknown
+    >;
+    expect(cwStatus['folder']).toBe('');
+    expect(JSON.stringify(cwStatus)).not.toContain('/Users/secret');
+    await expect(surface.call('conversations.codeWorkflows.listRuns', undefined)).resolves.toBe(
+      'called'
+    );
+    await expect(
+      surface.call('conversations.codeWorkflows.start', { workflow: 'deploy', input: '{}' })
+    ).resolves.toBe('called');
+    await expect(
+      surface.call('conversations.codeWorkflows.answer', {
+        runId: 'r1',
+        name: 'confirm',
+        choice: 'yes',
+      })
+    ).resolves.toBe('called');
+    await expect(
+      surface.call('conversations.codeWorkflows.pause', { runId: 'r1' })
+    ).resolves.toBe('called');
+    await expect(
+      surface.call('conversations.codeWorkflows.resume', { runId: 'r1' })
+    ).resolves.toBe('called');
+    await expect(
+      surface.call('conversations.codeWorkflows.cancel', { runId: 'r1', reason: 'stop' })
+    ).resolves.toBe('called');
+    for (const blocked of [
+      'conversations.codeWorkflows.hooks',
+      'conversations.codeWorkflows.openFolder',
+    ]) {
+      await expect(surface.call(blocked, undefined)).rejects.toMatchObject({
+        code: 'UNKNOWN_PROCEDURE',
+      });
+    }
+
+    // Prompt library
+    await expect(surface.call('promptLibrary.get', undefined)).resolves.toBe('called');
+    await expect(
+      surface.call('promptLibrary.update', {
+        prompts: [{ id: 'p1', title: 'İncele', prompt: 'Kodu incele' }],
+      })
+    ).resolves.toBe('called');
+    await expect(
+      surface.call('promptLibrary.update', {
+        prompts: Array.from({ length: 101 }, (_, i) => ({ id: `${i}`, title: 't', prompt: 'p' })),
+      })
+    ).rejects.toMatchObject({ code: 'CONTRACT_MISMATCH' });
+
+    // Project memory writes
+    await expect(
+      surface.call('projectMemory.setEnabled', { projectId: 'p1', enabled: true })
+    ).resolves.toBe('called');
+    await expect(
+      surface.call('projectMemory.write', {
+        projectId: 'p1',
+        name: 'architecture.md',
+        description: 'Mimari notlar',
+        content: 'İçerik',
+      })
+    ).resolves.toBe('called');
+    await expect(
+      surface.call('projectMemory.remove', { projectId: 'p1', name: 'architecture.md' })
+    ).resolves.toBe('called');
+    for (const bad of [
+      { projectId: 'p1', name: '../evil', description: 'x', content: 'y' },
+      { projectId: 'p1', name: 'a/b', description: 'x', content: 'y' },
+      { projectId: 'p1', name: 'ok', description: 'd'.repeat(401), content: 'y' },
+      { projectId: 'p1', name: 'ok', description: 'd', content: 'c'.repeat(24_001) },
+    ]) {
+      await expect(surface.call('projectMemory.write', bad)).rejects.toMatchObject({
+        code: 'CONTRACT_MISMATCH',
+      });
+    }
+
+    // Atlas (sanitizes executable paths)
+    vi.mocked(controllers.atlas!.call).mockResolvedValueOnce({
+      settings: {
+        searchEnabled: true,
+        autoCardEnabled: true,
+        cardLanguage: 'tr',
+        executable: '/Users/secret/.local/bin/atlas',
+      },
+      cli: { available: true, executable: '/Users/secret/.local/bin/atlas', message: null },
+      lastError: null,
+      recentCards: [],
+      skippedConversations: 0,
+    });
+    const atlasStatus = await surface.call('atlas.getStatus', undefined);
+    expect(JSON.stringify(atlasStatus)).not.toContain('/Users/secret');
+    await expect(surface.call('atlas.search', { query: 'senkro', limit: 5 })).resolves.toBe(
+      'called'
+    );
+    await expect(surface.call('atlas.projectHistory', { projectId: 'p1' })).resolves.toBe('called');
+    await expect(surface.call('atlas.writeCard', { conversationId: 'c1' })).resolves.toBe('called');
+    await expect(surface.call('atlas.conversationState', { conversationId: 'c1' })).resolves.toBe(
+      'called'
+    );
+    await expect(
+      surface.call('atlas.setSkipped', { conversationId: 'c1', skipped: true })
+    ).resolves.toBe('called');
+
+    // Usage limits
+    await expect(
+      surface.call('usageLimits.consumeResetCredit', {
+        host: { type: 'local', id: 'local' },
+        providerId: 'claude',
+      })
+    ).resolves.toBe('called');
+    await expect(surface.call('usageLimits.getLedgerSummary', { rangeDays: 30 })).resolves.toBe(
+      'called'
+    );
+    await expect(
+      surface.call('usageLimits.getConversationStats', { conversationId: 'c1' })
+    ).resolves.toBe('called');
+    for (const blocked of ['usageLimits.clearLedger', 'usageLimits.recordUsage']) {
+      await expect(surface.call(blocked, {})).rejects.toMatchObject({ code: 'UNKNOWN_PROCEDURE' });
+    }
+  });
+
+  it('guards previewServers, artifactShares, issues, machines (strips SSH secrets), heySovra speaker lock, storageCleanup, and logHealth', async () => {
+    const controllers = allDomainSpies();
+    const surface = createRemoteSurfaceController(controllers);
+
+    // Preview servers
+    await expect(
+      surface.call('previewServers.listForWorkspace', { projectId: 'p1', workspaceId: 'w1' })
+    ).resolves.toBe('called');
+    await expect(surface.call('previewServers.restart', { id: 'srv-1' })).resolves.toBe('called');
+    await expect(surface.call('previewServers.stop', { id: 'srv-1' })).resolves.toBe('called');
+    await expect(surface.call('previewServers.forwardManual', {})).rejects.toMatchObject({
+      code: 'UNKNOWN_PROCEDURE',
+    });
+
+    // Artifact shares (<= 5 MiB, <= 20 files)
+    await expect(surface.call('artifactShares.list', undefined)).resolves.toBe('called');
+    await expect(
+      surface.call('artifactShares.create', {
+        name: 'Demo',
+        entry: 'index.html',
+        files: [{ path: 'index.html', base64: Buffer.from('<h1>ok</h1>').toString('base64') }],
+      })
+    ).resolves.toBe('called');
+    await expect(surface.call('artifactShares.revoke', { id: 'sh-1' })).resolves.toBe('called');
+    await expect(
+      surface.call('artifactShares.create', {
+        name: 'TooMany',
+        entry: '0.txt',
+        files: Array.from({ length: 21 }, (_, i) => ({
+          path: `${i}.txt`,
+          base64: Buffer.from('a').toString('base64'),
+        })),
+      })
+    ).rejects.toMatchObject({ code: 'CONTRACT_MISMATCH' });
+
+    // Issues (forbids projectPath)
+    await expect(surface.call('issues.checkAllConnections', undefined)).resolves.toBe('called');
+    await expect(
+      surface.call('issues.listIssues', { provider: 'github', options: { projectId: 'p1' } })
+    ).resolves.toBe('called');
+    await expect(
+      surface.call('issues.searchIssues', {
+        provider: 'linear',
+        options: { projectId: 'p1', searchTerm: 'login' },
+      })
+    ).resolves.toBe('called');
+    await expect(
+      surface.call('issues.getIssueContext', {
+        provider: 'github',
+        options: { projectId: 'p1', identifier: '#42' },
+      })
+    ).resolves.toBe('called');
+    await expect(
+      surface.call('issues.listIssues', {
+        provider: 'github',
+        options: { projectPath: '/Users/secret/repo' },
+      })
+    ).rejects.toMatchObject({ code: 'CONTRACT_MISMATCH' });
+
+    // Machines: kritik SSH sanitizasyonu — yalnızca { id, name, host } kalır!
+    vi.mocked(controllers.machines!.call).mockResolvedValueOnce([
+      {
+        id: 'm1',
+        name: 'Huawei',
+        host: '100.64.0.10',
+        port: 2222,
+        username: 'secretuser',
+        authType: 'key',
+        privateKeyPath: '/Users/secret/.ssh/id_ed25519',
+        password: 'super-secret-password',
+        passphrase: 'super-secret-passphrase',
+        proxyJump: 'bastion.internal',
+      },
+    ]);
+    const machines = await surface.call('machines.getMachines', undefined);
+    expect(machines).toEqual([{ id: 'm1', name: 'Huawei', host: '100.64.0.10' }]);
+    const machinesJson = JSON.stringify(machines);
+    for (const secretText of [
+      'secretuser',
+      'id_ed25519',
+      'super-secret',
+      'bastion.internal',
+      '2222',
+    ]) {
+      expect(machinesJson).not.toContain(secretText);
+    }
+    await expect(
+      surface.call('machines.getMachineMetrics', { machineId: 'm1' })
+    ).resolves.toBe('called');
+    for (const blocked of [
+      'machines.saveMachine',
+      'machines.deleteMachine',
+      'machines.renameMachine',
+      'machines.updateHostSettings',
+    ]) {
+      await expect(surface.call(blocked, {})).rejects.toMatchObject({ code: 'UNKNOWN_PROCEDURE' });
+    }
+
+    // Hey Sovra speaker lock settings & verifySpeaker
+    await expect(
+      surface.call('heySovra.setSettings', {
+        speakerLockEnabled: true,
+        speakerLockStrictness: 'strict',
+      })
+    ).resolves.toBe('called');
+    await expect(
+      surface.call('heySovra.verifySpeaker', {
+        pcm16Base64: 'A'.repeat(64),
+        sampleRate: 16000,
+      })
+    ).resolves.toBe('called');
+    await expect(
+      surface.call('heySovra.setSettings', { speakerLockStrictness: 'invalid' })
+    ).rejects.toMatchObject({ code: 'CONTRACT_MISMATCH' });
+    for (const blocked of ['heySovra.enrollSpeaker', 'heySovra.clearSpeakerProfile']) {
+      await expect(surface.call(blocked, {})).rejects.toMatchObject({ code: 'UNKNOWN_PROCEDURE' });
+    }
+
+    // Storage cleanup sanitization
+    vi.mocked(controllers.storageCleanup!.call).mockResolvedValueOnce({
+      measuredAt: 1,
+      categories: [
+        { category: 'logs', bytes: 1024, paths: ['/Users/secret/logs'], neverRemoved: false },
+      ],
+    });
+    const usage = await surface.call('storageCleanup.getUsage', undefined);
+    expect(usage).toEqual({
+      measuredAt: 1,
+      categories: [{ category: 'logs', bytes: 1024, paths: [], neverRemoved: false }],
+    });
+
+    vi.mocked(controllers.storageCleanup!.call).mockResolvedValueOnce({
+      trigger: 'preview',
+      dryRun: true,
+      startedAt: 1,
+      finishedAt: 2,
+      bytes: 100,
+      worktrees: 1,
+      entries: [
+        {
+          kind: 'worktree',
+          outcome: 'would-remove',
+          reason: 'stale',
+          path: '/Users/secret/wt/old',
+          workspaceId: 'w1',
+          projectId: 'p1',
+          projectName: 'Orkestra',
+          taskIds: ['t1'],
+          taskName: 'Old',
+          bytes: 100,
+        },
+      ],
+    });
+    const cleanupPreview = await surface.call('storageCleanup.preview', undefined);
+    expect(JSON.stringify(cleanupPreview)).not.toContain('/Users/secret');
+
+    // Log health runDoctor & live topic logFilePath: null
+    await expect(surface.call('logHealth.runDoctor', undefined)).resolves.toBe('called');
+    await expect(surface.call('logHealth.revealLogFile', undefined)).rejects.toMatchObject({
+      code: 'UNKNOWN_PROCEDURE',
+    });
+
+    let logListener: ((update: unknown) => void) | undefined;
+    vi.mocked(controllers.logHealth!.resolveLive).mockReturnValueOnce({
+      snapshot: vi.fn(async () => ({
+        generation: 1,
+        sequence: 1,
+        timestamp: 1_000,
+        data: {
+          status: 'ready',
+          logFilePath: '/Users/secret/Library/Logs/sovra.log',
+          sessionStartedAt: 1,
+          windowStartedAt: 1,
+          windowDays: 7,
+          truncated: false,
+          groups: [],
+        },
+      })),
+      subscribe: vi.fn((cb: (update: unknown) => void) => {
+        logListener = cb;
+        return () => {};
+      }),
+    } as never);
+    const logLive = surface.resolveLive('logHealth.report.report');
+    expect(logLive).not.toBeNull();
+    const snap = await logLive!.snapshot();
+    expect((snap.data as Record<string, unknown>)['logFilePath']).toBeNull();
+    const receivedLogUpdates: unknown[] = [];
+    await logLive!.subscribe((u) => receivedLogUpdates.push(u));
+    logListener?.({
+      generation: 1,
+      baseSequence: 1,
+      sequence: 2,
+      timestamp: 1_001,
+      delta: { logFilePath: '/Users/secret/Library/Logs/sovra.log', status: 'ready' },
+    });
+    expect(JSON.stringify(receivedLogUpdates)).not.toContain('/Users/secret');
+    expect(
+      ((receivedLogUpdates[0] as { delta: Record<string, unknown> }).delta)['logFilePath']
+    ).toBeNull();
+  });
+
   it('is documented: every allowlisted entry appears in the protocol document', () => {
     const here = dirname(fileURLToPath(import.meta.url));
     const doc = readFileSync(

@@ -8,10 +8,13 @@ import {
   updateOutbox,
   type ComposerDraft,
   type MobileImage,
+  type MobilePromptFile,
 } from './mobile-outbox';
 import { TranscriptStore } from './transcript-store';
 import {
+  RemoteCallError,
   describeCallError,
+  isUnsupportedProcedureError,
   REMOTE_TOPICS,
   topicOf,
   unwrapResult,
@@ -44,6 +47,7 @@ export type PendingPrompt = {
   text: string;
   placement: PromptPlacement;
   attachments?: MobileImage[];
+  files?: MobilePromptFile[];
   /**
    * `waiting`: masaüstüne bağlantı yok; mesaj telefonda bekler ve bağlantı gelince kendiliğinden
    * gönderilir. `queued`: masaüstü sırasında, tur bitince gönderilir.
@@ -88,10 +92,17 @@ export type ConversationHandle = {
     text: string,
     placement?: PromptPlacement,
     attachments?: MobileImage[],
-    draft?: ComposerDraft
+    draft?: ComposerDraft,
+    files?: MobilePromptFile[]
   ): Promise<boolean>;
   retry(promptId: string): Promise<boolean>;
   dismissPending(promptId: string): void;
+  /** Sıradaki mesajı yerinde düzenler; eski masaüstü desteklemiyorsa sil+taslağa geri al fallback'ine düşer. */
+  editQueuedPrompt(
+    id: string,
+    text: string,
+    options?: { onFallbackToDraft?: (text: string) => void }
+  ): Promise<boolean>;
   /** Sıradaki mesajı masaüstü sırasından kaldırır (bağlantı beklerken yalnızca telefondan). */
   removeQueued(promptId: string): Promise<boolean>;
   /** Kullanıcının açık isteği: sıradaki mesajı öne alır ve çalışan turu durdurur. */
@@ -394,7 +405,8 @@ export function openConversation(
             draft:
               draft &&
               value.draft.text === draft.text &&
-              JSON.stringify(value.draft.attachments) === JSON.stringify(draft.attachments)
+              JSON.stringify(value.draft.attachments) === JSON.stringify(draft.attachments) &&
+              JSON.stringify(value.draft.files ?? []) === JSON.stringify(draft.files ?? [])
                 ? { text: '', attachments: [] }
                 : value.draft,
             pending: update(value.pending),
@@ -439,13 +451,18 @@ export function openConversation(
   }
 
   async function doSend(item: PendingPrompt, placement: PromptPlacement): Promise<void> {
+    const wireFiles = item.files?.length
+      ? item.files.map(({ name, mimeType, data }) => ({ name, mimeType, data }))
+      : undefined;
+    const hasMedia = Boolean(item.attachments?.length || wireFiles?.length);
     const input = {
       conversationId,
       promptId: item.promptId,
       prompt: {
         text: item.text,
-        ...(scope ? { mobileDelivery: true } : {}),
+        ...(scope || hasMedia ? { mobileDelivery: true as const } : {}),
         ...(item.attachments?.length ? { mobileImages: item.attachments } : {}),
+        ...(wireFiles ? { mobileFiles: wireFiles } : {}),
       },
       placement,
     };
@@ -454,18 +471,29 @@ export function openConversation(
       try {
         raw = await api.call('conversations.acp.sendPrompt', input);
       } catch (cause) {
-        if (
-          !(cause instanceof WireError && cause.code === 'CONTRACT_MISMATCH') ||
-          item.attachments?.length ||
-          item.state === 'sending'
-        )
+        if (cause instanceof WireError && cause.code === 'CONTRACT_MISMATCH') {
+          if (wireFiles?.length) {
+            throw new RemoteCallError(
+              "Dosya ekleri bu Mac'teki Sovra sürümünde desteklenmiyor. Masaüstü uygulamasını güncelleyip tekrar dene.",
+              'CONTRACT_MISMATCH'
+            );
+          }
+          if (item.attachments?.length) {
+            throw new RemoteCallError(
+              "Görsel eki masaüstü tarafından kabul edilmedi (eski sürümde en fazla 2 görsel × 256 KB desteklenir). Mac'teki Sovra uygulamasını güncelle.",
+              'CONTRACT_MISMATCH'
+            );
+          }
+          if (item.state === 'sending') throw cause;
+          // Eski masaüstünün doğrulayıcısı yeni alanı reddeder; ilk gönderim güvenle yapılabilir.
+          raw = await api.call('conversations.acp.sendPrompt', {
+            ...input,
+            prompt: { text: item.text },
+            placement: placement === 'steer' ? (scope ? 'queue' : 'auto') : placement,
+          });
+        } else {
           throw cause;
-        // Eski masaüstünün doğrulayıcısı yeni alanı reddeder; ilk gönderim güvenle yapılabilir.
-        raw = await api.call('conversations.acp.sendPrompt', {
-          ...input,
-          prompt: { text: item.text },
-          placement: placement === 'steer' ? (scope ? 'queue' : 'auto') : placement,
-        });
+        }
       }
       const data = unwrapResult(raw);
       const queued =
@@ -473,7 +501,7 @@ export function openConversation(
       updatePending(item.promptId, {
         state: queued ? 'queued' : 'delivered',
         error: null,
-        ...(queued ? {} : { attachments: undefined }),
+        ...(queued ? {} : { attachments: undefined, files: undefined }),
       });
       if (!disposed) void refreshLatest();
     } catch (cause) {
@@ -544,9 +572,15 @@ export function openConversation(
       listeners.add(listener);
       return () => listeners.delete(listener);
     },
-    async send(text, placement = 'auto', attachments, draft) {
+    async send(text, placement = 'auto', attachments, draft, files) {
       const trimmed = text.trim();
-      if ((!trimmed && !attachments?.length) || trimmed.length > MAX_PROMPT_CHARS) return false;
+      const effectiveFiles = files ?? draft?.files;
+      if (
+        (!trimmed && !attachments?.length && !effectiveFiles?.length) ||
+        trimmed.length > MAX_PROMPT_CHARS
+      ) {
+        return false;
+      }
       actionError = null;
       const accepted = changePending(
         (items) => [
@@ -555,7 +589,8 @@ export function openConversation(
             promptId: newPromptId(),
             text: trimmed,
             placement,
-            attachments,
+            ...(attachments?.length ? { attachments } : {}),
+            ...(effectiveFiles?.length ? { files: effectiveFiles } : {}),
             state: 'waiting',
             error: null,
           },
@@ -574,6 +609,66 @@ export function openConversation(
     },
     dismissPending(promptId) {
       changePending((items) => items.filter((item) => item.promptId !== promptId));
+    },
+    async editQueuedPrompt(id, text, options) {
+      const trimmed = text.trim();
+      if (!trimmed || trimmed.length > MAX_PROMPT_CHARS) return false;
+      const localItem = pending.find((candidate) => candidate.promptId === id);
+      if (localItem?.state === 'waiting') {
+        return updatePending(id, { text: trimmed });
+      }
+      try {
+        unwrapResult(
+          await api.call('conversations.acp.editQueuedPrompt', {
+            conversationId,
+            id,
+            text: trimmed,
+          })
+        );
+        actionError = null;
+        if (localItem) {
+          updatePending(id, { text: trimmed });
+        } else {
+          emit();
+        }
+        return true;
+      } catch (cause) {
+        const unsupported =
+          isUnsupportedProcedureError(cause) ||
+          (cause instanceof WireError && cause.code === 'CONTRACT_MISMATCH');
+        if (unsupported) {
+          // Eski masaüstünde yerinde düzenleme yoksa temizce sil + taslağa geri al fallback'ine düş.
+          try {
+            unwrapResult(
+              await api.call('conversations.acp.deleteQueuedPrompt', { conversationId, id })
+            );
+            if (localItem) {
+              changePending((items) => items.filter((entry) => entry.promptId !== id));
+            }
+            if (options?.onFallbackToDraft) {
+              options.onFallbackToDraft(trimmed);
+            } else if (scope) {
+              updateOutbox(scope, (value) => ({
+                ...value,
+                draft: {
+                  ...value.draft,
+                  text: value.draft.text.trim() ? `${value.draft.text}\n\n${trimmed}` : trimmed,
+                },
+              }));
+            }
+            actionError = null;
+            emit();
+            return false;
+          } catch (fallbackErr) {
+            actionError = describeCallError(fallbackErr);
+            emit();
+            return false;
+          }
+        }
+        actionError = describeCallError(cause);
+        emit();
+        return false;
+      }
     },
     async removeQueued(promptId) {
       const item = pending.find((candidate) => candidate.promptId === promptId);

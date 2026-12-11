@@ -11,6 +11,8 @@ import {
   mediaStudioStatusSchema,
 } from './model';
 
+export const MEDIA_STUDIO_GALLERY_MAX_CHUNK_BYTES = 8 * 1024 * 1024;
+
 export const mediaStudioDomain = 'mediaStudio' as const;
 
 export const mediaStudioContract = defineContract({
@@ -106,6 +108,23 @@ export const mediaStudioContract = defineContract({
       id: z.string().min(1),
     }),
     output: z.object({ deleted: z.boolean() }),
+  }),
+  readGalleryMedia: procedure({
+    input: z.object({
+      id: z.string().min(1).max(256),
+      offset: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).optional(),
+      maxBytes: z.number().int().min(1024).max(MEDIA_STUDIO_GALLERY_MAX_CHUNK_BYTES).optional(),
+    }),
+    output: z.object({
+      id: z.string(),
+      name: z.string(),
+      mimeType: z.string(),
+      size: z.number().int().nonnegative(),
+      offset: z.number().int().nonnegative(),
+      base64: z.string(),
+      eof: z.boolean(),
+      maxChunkBytes: z.number().int().positive(),
+    }),
   }),
   pickImage: procedure({
     input: z.void(),

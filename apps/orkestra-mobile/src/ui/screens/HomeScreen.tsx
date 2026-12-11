@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useState, useSyncExternalStore } from 'react';
 import type { ConnectionStatus } from '@/core/connection-state';
 import {
   buildInbox,
@@ -15,6 +15,11 @@ import {
   type ProjectView,
   type SessionSummaryView,
 } from '@/core/mappers';
+import {
+  getProjectChatLimit,
+  projectChatLimitToNumber,
+  subscribeMobilePrefs,
+} from '@/core/mobile-preferences';
 import { triggerHaptic } from '@/core/native-bridge';
 import { DeleteChatRow } from '../DeleteChatRow';
 import { SNOOZE_DURATIONS, type TaskSnoozes } from '@/core/task-snoozes';
@@ -102,7 +107,13 @@ export function HomeScreen(props: {
   const [actionsFor, setActionsFor] = useState<InboxRow | null>(null);
   const [snoozedOpen, setSnoozedOpen] = useState(false);
   const [olderLimit, setOlderLimit] = useState(GROUP_PAGE);
+  const [projectLimitExpanded, setProjectLimitExpanded] = useState(false);
   const { scrolled, onScroll } = useScrolled();
+  const projectChatLimitPref = useSyncExternalStore(
+    subscribeMobilePrefs,
+    getProjectChatLimit,
+    getProjectChatLimit
+  );
 
   // Mesaj içeriklerinde tam metin arama (300 ms debounce; eski Mac'te sessizce atlar).
   useEffect(() => {
@@ -165,6 +176,52 @@ export function HomeScreen(props: {
     projectFilter && inbox.projectChips.some((chip) => chip.id === projectFilter)
       ? projectFilter
       : null;
+
+  useEffect(() => {
+    setProjectLimitExpanded(false);
+  }, [activeFilter, projectChatLimitPref]);
+
+  const projectChatLimitNum = projectChatLimitToNumber(projectChatLimitPref);
+  const { limitedGroups, hiddenByProjectLimit } = useMemo(() => {
+    if (projectChatLimitNum === null || projectLimitExpanded || query.trim().length > 0) {
+      return { limitedGroups: inbox.groups, hiddenByProjectLimit: 0 };
+    }
+    let hidden = 0;
+    if (activeFilter !== null) {
+      let remaining = projectChatLimitNum;
+      const groups = inbox.groups
+        .map((group) => {
+          if (remaining <= 0) {
+            hidden += group.rows.length;
+            return { ...group, rows: [] };
+          }
+          const kept = group.rows.slice(0, remaining);
+          hidden += group.rows.length - kept.length;
+          remaining -= kept.length;
+          return { ...group, rows: kept };
+        })
+        .filter((group) => group.rows.length > 0);
+      return { limitedGroups: groups, hiddenByProjectLimit: hidden };
+    }
+    const perProject = new Map<string, number>();
+    const groups = inbox.groups
+      .map((group) => {
+        const kept: InboxRow[] = [];
+        for (const row of group.rows) {
+          const bucket = row.isFreeChat ? '__free__' : row.projectId;
+          const seen = perProject.get(bucket) ?? 0;
+          if (seen < projectChatLimitNum) {
+            perProject.set(bucket, seen + 1);
+            kept.push(row);
+          } else {
+            hidden += 1;
+          }
+        }
+        return { ...group, rows: kept };
+      })
+      .filter((group) => group.rows.length > 0);
+    return { limitedGroups: groups, hiddenByProjectLimit: hidden };
+  }, [inbox.groups, activeFilter, projectChatLimitNum, projectLimitExpanded, query]);
 
   function open(row: InboxRow): void {
     props.onOpenConversation({
@@ -481,7 +538,7 @@ export function HomeScreen(props: {
           </Section>
         ) : null}
 
-        {inbox.groups.map((group) => {
+        {limitedGroups.map((group) => {
           const budget = Math.max(0, olderLimit - renderedOlder);
           const rows = group.rows.slice(0, budget);
           renderedOlder += rows.length;
@@ -503,7 +560,18 @@ export function HomeScreen(props: {
           );
         })}
 
-        {inbox.groups.reduce((sum, g) => sum + g.rows.length, 0) > olderLimit ? (
+        {hiddenByProjectLimit > 0 ? (
+          <button
+            type="button"
+            className="sv-btn is-secondary is-block home-more"
+            onClick={() => {
+              triggerHaptic('light');
+              setProjectLimitExpanded(true);
+            }}
+          >
+            Tümünü göster (+{hiddenByProjectLimit})
+          </button>
+        ) : limitedGroups.reduce((sum, g) => sum + g.rows.length, 0) > olderLimit ? (
           <button
             type="button"
             className="sv-btn is-secondary is-block home-more"

@@ -1,10 +1,12 @@
 import { useMemo, useState } from 'react';
 import { compactTime, conversationStatus } from '@/core/inbox';
 import type { ConversationView, ProjectView, SessionSummaryView } from '@/core/mappers';
-import { isFreeChatProjectId } from '@/core/wire-client';
+import { isFreeChatProjectId, type RemoteApi } from '@/core/wire-client';
+import { AtlasSheet } from '../AtlasSheet';
 import { ErrorNote, Loading } from '../components';
 import type { CreateMode } from '../CreateModal';
 import {
+  BookOpenIcon,
   FolderIcon,
   FolderPlusIcon,
   MessageSquareIcon,
@@ -30,6 +32,7 @@ type ProjectStat = { chats: number; working: number; lastAt: number };
 const EMPTY_STAT: ProjectStat = { chats: 0, working: 0, lastAt: 0 };
 
 export function ProjectsScreen(props: {
+  api?: RemoteApi;
   projects: ProjectView[];
   loading: boolean;
   error: string | null;
@@ -43,6 +46,7 @@ export function ProjectsScreen(props: {
 }) {
   const [search, setSearch] = useState('');
   const [actionsFor, setActionsFor] = useState<ProjectView | null>(null);
+  const [atlasOpen, setAtlasOpen] = useState(false);
   const { scrolled, onScroll } = useScrolled();
   const q = search.trim().toLocaleLowerCase('tr');
 
@@ -99,9 +103,16 @@ export function ProjectsScreen(props: {
         title="Projeler"
         subtitle={visibleProjects.length > 0 ? `${visibleProjects.length} proje` : undefined}
         trailing={
-          <IconButton label="Yeni proje" onClick={() => props.onOpenCreate('project')}>
-            <FolderPlusIcon size={21} />
-          </IconButton>
+          <>
+            {props.api ? (
+              <IconButton label="Atlas Hafızası" onClick={() => setAtlasOpen(true)}>
+                <BookOpenIcon size={20} />
+              </IconButton>
+            ) : null}
+            <IconButton label="Yeni proje" onClick={() => props.onOpenCreate('project')}>
+              <FolderPlusIcon size={21} />
+            </IconButton>
+          </>
         }
       />
 
@@ -246,6 +257,9 @@ export function ProjectsScreen(props: {
           />
         </div>
       </Sheet>
+      {props.api ? (
+        <AtlasSheet open={atlasOpen} onClose={() => setAtlasOpen(false)} api={props.api} />
+      ) : null}
     </main>
   );
 }

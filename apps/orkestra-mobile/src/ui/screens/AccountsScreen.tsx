@@ -6,16 +6,32 @@ import {
   type ProviderUsageView,
   type SubagentRoutingPreviewView,
 } from '@/core/mappers';
-import { unwrapResult, type RemoteApi } from '@/core/wire-client';
+import { triggerHaptic } from '@/core/native-bridge';
+import {
+  LOCAL_HOST,
+  MAC_UPDATE_REQUIRED_NOTE,
+  describeCallError,
+  isUnsupportedProcedureError,
+  unwrapResult,
+  type RemoteApi,
+} from '@/core/wire-client';
 import { ErrorNote, Loading, providerDisplayName } from '../components';
-import { GaugeIcon, RefreshIcon } from '../icons';
-import { EmptyState, IconButton, Row, Section, TopBar, useScrolled } from '../kit';
+import {
+  ChevronDownIcon,
+  GaugeIcon,
+  RefreshIcon,
+  RotateCcwIcon,
+  ServerIcon,
+  SparklesIcon,
+} from '../icons';
+import { Button, EmptyState, IconButton, Row, Section, TopBar, useScrolled } from '../kit';
 import {
   CORE_USAGE_PROVIDERS,
   ProviderAvatar,
   formatResetCountdown,
   quotaTone,
 } from '../ProviderBrand';
+import { CostLedgerSection, RemoteMachinesSection } from '../SystemExtrasSheets';
 
 const CLOCK_TICK_MS = 30_000;
 
@@ -44,6 +60,29 @@ type Card = {
 
 type Tightest = { name: string; remaining: number; label: string; resetsAt: string | null };
 
+type ResetCreditsInfo = {
+  availableCount: number;
+  canRedeem: boolean;
+  label?: string;
+};
+
+/** `mappers.ts` paralel güncellenirken güvenli çalışma zamanı okuması. */
+function readResetCredits(usage: ProviderUsageView | undefined): ResetCreditsInfo | null {
+  if (!usage || typeof usage !== 'object') return null;
+  const raw = (usage as Record<string, unknown>)['resetCredits'];
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const rec = raw as Record<string, unknown>;
+  const availableCount =
+    typeof rec['availableCount'] === 'number' && Number.isFinite(rec['availableCount'])
+      ? Math.floor(rec['availableCount'])
+      : 0;
+  const canRedeem = rec['canRedeem'] !== false;
+  if (availableCount <= 0 || !canRedeem) return null;
+  const label =
+    typeof rec['label'] === 'string' && rec['label'].trim() ? rec['label'].trim() : undefined;
+  return { availableCount, canRedeem, ...(label ? { label } : {}) };
+}
+
 /** Limitler: sağlayıcı başına her kota penceresi tek ince çubuk; en sıkışık pencere üstte özetlenir. */
 export function AccountsScreen(props: {
   api: RemoteApi;
@@ -62,6 +101,11 @@ export function AccountsScreen(props: {
 }) {
   const [now, setNow] = useState(() => Date.now());
   const [routing, setRouting] = useState<SubagentRoutingPreviewView | null>(null);
+  const [ledgerOpen, setLedgerOpen] = useState(false);
+  const [machinesOpen, setMachinesOpen] = useState(false);
+  const [creditNotice, setCreditNotice] = useState<{ tone: 'ok' | 'err'; text: string } | null>(
+    null
+  );
   const { scrolled, onScroll } = useScrolled();
   useEffect(() => {
     const timer = setInterval(() => setNow(Date.now()), CLOCK_TICK_MS);
@@ -157,6 +201,15 @@ export function AccountsScreen(props: {
 
       <div className="sv-scroll lim-scroll" onScroll={onScroll}>
         <ErrorNote message={props.accountsError ?? props.usageError} />
+        {creditNotice ? (
+          creditNotice.tone === 'err' ? (
+            <ErrorNote message={creditNotice.text} />
+          ) : (
+            <div className="lim-ok-note" role="status">
+              {creditNotice.text}
+            </div>
+          )
+        ) : null}
         {initialLoading && props.accountsLoading ? (
           <Loading label="Limitler sorgulanıyor…" />
         ) : null}
@@ -186,7 +239,19 @@ export function AccountsScreen(props: {
 
         <div className="lim-stack">
           {withData.map((card) => (
-            <LimitCard key={card.providerId} card={card} now={now} agentNames={props.agentNames} />
+            <LimitCard
+              key={card.providerId}
+              card={card}
+              now={now}
+              api={props.api}
+              connected={props.connected}
+              agentNames={props.agentNames}
+              onRedeemed={(text) => {
+                setCreditNotice({ tone: 'ok', text });
+                props.onRefreshUsage();
+              }}
+              onRedeemError={(text) => setCreditNotice({ tone: 'err', text })}
+            />
           ))}
         </div>
 
@@ -201,11 +266,7 @@ export function AccountsScreen(props: {
                     key={`${row.tierId}:${row.provider}:${row.model}`}
                     className={`route-row${row.recommended ? ' is-recommended' : ''}`}
                   >
-                    <ProviderAvatar
-                      providerId={row.provider}
-                      size="sm"
-                      names={props.agentNames}
-                    />
+                    <ProviderAvatar providerId={row.provider} size="sm" names={props.agentNames} />
                     <div className="route-row-main">
                       <strong>
                         {row.tierLabel} · {row.model}
@@ -255,6 +316,50 @@ export function AccountsScreen(props: {
           </Section>
         ) : null}
 
+        <div className="lim-folds">
+          <details
+            className="sv-fold-card"
+            open={ledgerOpen}
+            onToggle={(event) => setLedgerOpen(event.currentTarget.open)}
+          >
+            <summary className="sv-fold-card-summary">
+              <span className="sv-fold-card-title">
+                <SparklesIcon size={16} />
+                <span>Harcama Defteri (90 Gün)</span>
+              </span>
+              <ChevronDownIcon size={17} className="sv-fold-card-chev" />
+            </summary>
+            {ledgerOpen ? (
+              <div className="sv-fold-card-body">
+                <CostLedgerSection
+                  api={props.api}
+                  connected={props.connected}
+                  agentNames={props.agentNames}
+                />
+              </div>
+            ) : null}
+          </details>
+
+          <details
+            className="sv-fold-card"
+            open={machinesOpen}
+            onToggle={(event) => setMachinesOpen(event.currentTarget.open)}
+          >
+            <summary className="sv-fold-card-summary">
+              <span className="sv-fold-card-title">
+                <ServerIcon size={16} />
+                <span>Uzak Sunucular (SSH / Huawei)</span>
+              </span>
+              <ChevronDownIcon size={17} className="sv-fold-card-chev" />
+            </summary>
+            {machinesOpen ? (
+              <div className="sv-fold-card-body is-machines">
+                <RemoteMachinesSection api={props.api} connected={props.connected} />
+              </div>
+            ) : null}
+          </details>
+        </div>
+
         <p className="lim-foot">
           Limitler {props.hostName} üzerindeki ajan oturumlarından okunur; erişim anahtarları
           telefona gönderilmez.
@@ -270,10 +375,21 @@ function resetPhrase(resetsAt: string | null): string | null {
   return `${reset} yenilenir`;
 }
 
-function LimitCard(props: { card: Card; now: number; agentNames: Record<string, string> }) {
+function LimitCard(props: {
+  card: Card;
+  now: number;
+  api: RemoteApi;
+  connected: boolean;
+  agentNames: Record<string, string>;
+  onRedeemed: (message: string) => void;
+  onRedeemError: (message: string) => void;
+}) {
   const { card, now } = props;
   const { usage, account } = card;
   const email = usage?.account || account?.account;
+  const resetCredits = useMemo(() => readResetCredits(usage), [usage]);
+  const [confirmingCredit, setConfirmingCredit] = useState(false);
+  const [redeeming, setRedeeming] = useState(false);
 
   const windows = useMemo(() => {
     if (!usage?.windows.length) return [];
@@ -281,6 +397,28 @@ function LimitCard(props: { card: Card; now: number; agentNames: Record<string, 
     const expired = usage.windows.filter((w) => isWindowExpired(w.resetsAt, now));
     return [...active, ...expired];
   }, [usage, now]);
+
+  async function handleConfirmRedeem(): Promise<void> {
+    if (!resetCredits || redeeming || !props.connected) return;
+    triggerHaptic('medium');
+    setRedeeming(true);
+    try {
+      unwrapResult(
+        await props.api.call('usageLimits.consumeResetCredit', {
+          host: LOCAL_HOST,
+          providerId: card.providerId,
+        })
+      );
+      setConfirmingCredit(false);
+      props.onRedeemed(`${card.name} sıfırlama kredisi kullanıldı; kota yenileniyor.`);
+    } catch (cause) {
+      props.onRedeemError(
+        isUnsupportedProcedureError(cause) ? MAC_UPDATE_REQUIRED_NOTE : describeCallError(cause)
+      );
+    } finally {
+      setRedeeming(false);
+    }
+  }
 
   return (
     <section className="lim-card" aria-label={card.name}>
@@ -347,6 +485,50 @@ function LimitCard(props: { card: Card; now: number; agentNames: Record<string, 
         <p className="lim-note is-warn">
           Son yenileme başarısız: {usage.refreshError} Önceki ölçüm gösteriliyor.
         </p>
+      ) : null}
+
+      {resetCredits ? (
+        <div className="lim-reset-wrap">
+          {confirmingCredit ? (
+            <div className="lim-reset-confirm">
+              <span>{card.name} sıfırlama kredisi kullanılsın mı?</span>
+              <div className="lim-reset-actions">
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  disabled={redeeming}
+                  onClick={() => setConfirmingCredit(false)}
+                >
+                  Vazgeç
+                </Button>
+                <Button
+                  variant="primary"
+                  size="sm"
+                  busy={redeeming}
+                  disabled={!props.connected}
+                  leading={<RotateCcwIcon size={14} />}
+                  onClick={() => void handleConfirmRedeem()}
+                >
+                  Evet, Kullan
+                </Button>
+              </div>
+            </div>
+          ) : (
+            <Button
+              variant="secondary"
+              size="sm"
+              block
+              disabled={!props.connected}
+              leading={<RotateCcwIcon size={14} />}
+              onClick={() => {
+                triggerHaptic('light');
+                setConfirmingCredit(true);
+              }}
+            >
+              Sıfırlama Kredisi Kullan ({resetCredits.availableCount} hak)
+            </Button>
+          )}
+        </div>
       ) : null}
     </section>
   );

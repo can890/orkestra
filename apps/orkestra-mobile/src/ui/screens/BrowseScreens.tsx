@@ -1,4 +1,4 @@
-import { useMemo, useState, type ReactNode } from 'react';
+import { useEffect, useMemo, useState, useSyncExternalStore, type ReactNode } from 'react';
 import type { ConnectionManager } from '@/core/connection-manager';
 import {
   compactTime,
@@ -19,6 +19,11 @@ import {
   type TaskStatView,
   type TaskView,
 } from '@/core/mappers';
+import {
+  getProjectChatLimit,
+  projectChatLimitToNumber,
+  subscribeMobilePrefs,
+} from '@/core/mobile-preferences';
 import { triggerHaptic } from '@/core/native-bridge';
 import { DeleteChatRow } from '../DeleteChatRow';
 import { getSnooze, type TaskSnoozes } from '@/core/task-snoozes';
@@ -46,6 +51,7 @@ import {
   PlusIcon,
   SparklesIcon,
   TerminalIcon,
+  TrashIcon,
 } from '../icons';
 import { Button, EmptyState, IconButton, Row, Section, Sheet, TopBar, useScrolled } from '../kit';
 import { CORE_USAGE_PROVIDERS, ProviderAvatar } from '../ProviderBrand';
@@ -126,18 +132,34 @@ export function TasksScreen(props: {
   const [actionsFor, setActionsFor] = useState<TaskRowModel | null>(null);
   const [snoozedOpen, setSnoozedOpen] = useState(false);
   const [closedOpen, setClosedOpen] = useState(false);
+  const [showAllOpen, setShowAllOpen] = useState(false);
   const [memoryOpen, setMemoryOpen] = useState(false);
   const [memoryState, setMemoryState] = useState<ProjectMemoryStateView | null>(null);
   const [memoryLoading, setMemoryLoading] = useState(false);
   const [memoryError, setMemoryError] = useState<string | null>(null);
   const [selectedMemory, setSelectedMemory] = useState<ProjectMemoryEntryView | null>(null);
   const [readingMemoryName, setReadingMemoryName] = useState<string | null>(null);
+  const [togglingMemory, setTogglingMemory] = useState(false);
+  const [memoryFormMode, setMemoryFormMode] = useState<'new' | 'edit' | null>(null);
+  const [draftMemName, setDraftMemName] = useState('');
+  const [draftMemDesc, setDraftMemDesc] = useState('');
+  const [draftMemContent, setDraftMemContent] = useState('');
+  const [memorySaving, setMemorySaving] = useState(false);
+  const [confirmDeleteMemName, setConfirmDeleteMemName] = useState<string | null>(null);
+  const [memoryDeleting, setMemoryDeleting] = useState(false);
   const { scrolled, onScroll } = useScrolled();
   const isFree = isFreeChatProjectId(props.projectId);
+  const chatLimitPref = useSyncExternalStore(
+    subscribeMobilePrefs,
+    getProjectChatLimit,
+    getProjectChatLimit
+  );
 
-  async function openProjectMemory(): Promise<void> {
-    setMemoryOpen(true);
-    setSelectedMemory(null);
+  useEffect(() => {
+    setShowAllOpen(false);
+  }, [props.projectId, chatLimitPref]);
+
+  async function refreshMemoryState(): Promise<void> {
     setMemoryError(null);
     setMemoryLoading(true);
     try {
@@ -154,10 +176,134 @@ export function TasksScreen(props: {
     }
   }
 
+  async function openProjectMemory(): Promise<void> {
+    setMemoryOpen(true);
+    setSelectedMemory(null);
+    setMemoryFormMode(null);
+    setConfirmDeleteMemName(null);
+    await refreshMemoryState();
+  }
+
+  async function toggleProjectMemoryEnabled(): Promise<void> {
+    if (!memoryState || togglingMemory) return;
+    triggerHaptic('light');
+    setTogglingMemory(true);
+    setMemoryError(null);
+    const nextEnabled = !memoryState.enabled;
+    try {
+      unwrapResult(
+        await props.api.call('projectMemory.setEnabled', {
+          projectId: props.projectId,
+          enabled: nextEnabled,
+        })
+      );
+      setMemoryState((prev) => (prev ? { ...prev, enabled: nextEnabled } : prev));
+    } catch (cause) {
+      setMemoryError(
+        isUnsupportedProcedureError(cause) ? MAC_UPDATE_REQUIRED_NOTE : describeCallError(cause)
+      );
+    } finally {
+      setTogglingMemory(false);
+    }
+  }
+
+  function openNewMemoryForm(): void {
+    triggerHaptic('light');
+    setSelectedMemory(null);
+    setConfirmDeleteMemName(null);
+    setMemoryError(null);
+    setDraftMemName('');
+    setDraftMemDesc('');
+    setDraftMemContent('');
+    setMemoryFormMode('new');
+  }
+
+  function openEditMemoryForm(entry: ProjectMemoryEntryView): void {
+    triggerHaptic('light');
+    setConfirmDeleteMemName(null);
+    setMemoryError(null);
+    setDraftMemName(entry.name);
+    setDraftMemDesc(entry.description);
+    setDraftMemContent(entry.content);
+    setMemoryFormMode('edit');
+  }
+
+  async function handleSaveMemoryNote(): Promise<void> {
+    if (memorySaving) return;
+    const cleanName = draftMemName.trim();
+    const cleanDesc = draftMemDesc.trim();
+    if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(cleanName) || cleanName.includes('..')) {
+      setMemoryError('Not adı harf/rakamla başlamalı ve yalnızca harf, rakam, ., _, - içermeli.');
+      return;
+    }
+    if (!cleanDesc) {
+      setMemoryError('Kısa açıklama alanı zorunludur.');
+      return;
+    }
+    if (draftMemContent.length > 24_000) {
+      setMemoryError('Not içeriği en fazla 24.000 karakter olabilir.');
+      return;
+    }
+    triggerHaptic('medium');
+    setMemorySaving(true);
+    setMemoryError(null);
+    try {
+      unwrapResult(
+        await props.api.call('projectMemory.write', {
+          projectId: props.projectId,
+          name: cleanName,
+          description: cleanDesc.slice(0, 400),
+          content: draftMemContent,
+        })
+      );
+      const savedMode = memoryFormMode;
+      setMemoryFormMode(null);
+      await refreshMemoryState();
+      if (savedMode === 'edit') {
+        await readMemoryEntry(cleanName);
+      } else {
+        setSelectedMemory(null);
+      }
+    } catch (cause) {
+      setMemoryError(
+        isUnsupportedProcedureError(cause) ? MAC_UPDATE_REQUIRED_NOTE : describeCallError(cause)
+      );
+    } finally {
+      setMemorySaving(false);
+    }
+  }
+
+  async function handleDeleteMemoryNote(name: string): Promise<void> {
+    if (memoryDeleting) return;
+    triggerHaptic('warning');
+    setMemoryDeleting(true);
+    setMemoryError(null);
+    try {
+      unwrapResult(
+        await props.api.call('projectMemory.remove', {
+          projectId: props.projectId,
+          name,
+        })
+      );
+      setConfirmDeleteMemName(null);
+      if (selectedMemory?.name === name) {
+        setSelectedMemory(null);
+      }
+      await refreshMemoryState();
+    } catch (cause) {
+      setMemoryError(
+        isUnsupportedProcedureError(cause) ? MAC_UPDATE_REQUIRED_NOTE : describeCallError(cause)
+      );
+    } finally {
+      setMemoryDeleting(false);
+    }
+  }
+
   async function readMemoryEntry(name: string): Promise<void> {
     if (readingMemoryName) return;
     triggerHaptic('light');
     setReadingMemoryName(name);
+    setConfirmDeleteMemName(null);
     setMemoryError(null);
     try {
       const raw = unwrapResult(
@@ -281,6 +427,32 @@ export function TasksScreen(props: {
     />
   );
 
+  const openLimit = projectChatLimitToNumber(chatLimitPref);
+  const { visibleOpenRows, hiddenOpenCount } = useMemo(() => {
+    if (openLimit === null || showAllOpen || groups.open.length <= openLimit) {
+      return { visibleOpenRows: groups.open, hiddenOpenCount: 0 };
+    }
+    const kept: TaskRowModel[] = [];
+    const keptIds = new Set<string>();
+    for (const row of groups.open) {
+      if (row.task.pinned || row.status !== 'idle') {
+        kept.push(row);
+        keptIds.add(row.task.id);
+      }
+    }
+    for (const row of groups.open) {
+      if (kept.length >= openLimit) break;
+      if (keptIds.has(row.task.id)) continue;
+      kept.push(row);
+      keptIds.add(row.task.id);
+    }
+    const ordered = groups.open.filter((row) => keptIds.has(row.task.id));
+    return {
+      visibleOpenRows: ordered,
+      hiddenOpenCount: Math.max(0, groups.open.length - ordered.length),
+    };
+  }, [groups.open, openLimit, showAllOpen]);
+
   const subtitle = isFree
     ? 'Projeye bağlı olmayan sohbetler'
     : props.projectPath
@@ -337,7 +509,19 @@ export function TasksScreen(props: {
                 : 'Sohbetler'
             }
           >
-            {groups.open.map((r) => renderRow(r))}
+            {visibleOpenRows.map((r) => renderRow(r))}
+            {hiddenOpenCount > 0 ? (
+              <button
+                type="button"
+                className="sv-btn is-secondary is-block home-more"
+                onClick={() => {
+                  triggerHaptic('light');
+                  setShowAllOpen(true);
+                }}
+              >
+                Tümünü göster (+{hiddenOpenCount})
+              </button>
+            ) : null}
           </Section>
         ) : null}
 
@@ -432,54 +616,212 @@ export function TasksScreen(props: {
         onClose={() => {
           setMemoryOpen(false);
           setSelectedMemory(null);
+          setMemoryFormMode(null);
+          setConfirmDeleteMemName(null);
         }}
-        title={selectedMemory ? selectedMemory.name : 'Proje Hafızası'}
+        size={memoryFormMode ? 'full' : 'auto'}
+        title={
+          memoryFormMode === 'new'
+            ? 'Yeni Hafıza Notu'
+            : memoryFormMode === 'edit'
+              ? 'Notu Düzenle'
+              : selectedMemory
+                ? selectedMemory.name
+                : 'Proje Hafızası'
+        }
         subtitle={selectedMemory ? selectedMemory.description || props.projectName : props.projectName}
         headerAction={
-          selectedMemory ? (
+          memoryFormMode ? (
+            <Button
+              variant="ghost"
+              size="sm"
+              disabled={memorySaving}
+              onClick={() => setMemoryFormMode(null)}
+            >
+              Vazgeç
+            </Button>
+          ) : selectedMemory ? (
             <Button variant="ghost" size="sm" onClick={() => setSelectedMemory(null)}>
               Listeye Dön
             </Button>
-          ) : undefined
+          ) : (
+            <Button
+              variant="primary"
+              size="sm"
+              leading={<PlusIcon size={15} />}
+              onClick={openNewMemoryForm}
+            >
+              Yeni Not
+            </Button>
+          )
         }
       >
-        <ErrorNote message={memoryError} />
-        {memoryLoading ? <Loading label="Proje hafızası okunuyor…" /> : null}
-        {selectedMemory ? (
-          <article className="mem-card">
-            <pre className="mem-content">{selectedMemory.content || 'İçerik boş.'}</pre>
-          </article>
-        ) : memoryState ? (
-          memoryState.entries.length === 0 ? (
-            <EmptyState icon={<BookOpenIcon size={30} />} title="Kayıtlı hafıza notu yok">
-              {memoryState.enabled
-                ? 'Ajanlar proje hakkında kalıcı notlar kaydettikçe burada görünür.'
-                : 'Bu proje için ortak proje hafızası masaüstünde kapalı.'}
-            </EmptyState>
-          ) : (
-            <div className="mem-list">
-              {memoryState.entries.map((entry) => (
-                <button
-                  key={entry.name}
-                  type="button"
-                  className="mem-card is-pressable"
-                  disabled={readingMemoryName === entry.name}
-                  onClick={() => void readMemoryEntry(entry.name)}
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+          <ErrorNote message={memoryError} />
+          {memoryLoading ? <Loading label="Proje hafızası okunuyor…" /> : null}
+
+          {memoryFormMode ? (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+              <div>
+                <span className="sv-label">Not adı</span>
+                <input
+                  type="text"
+                  className="sv-field"
+                  value={draftMemName}
+                  disabled={memoryFormMode === 'edit' || memorySaving}
+                  placeholder="Örn: mimari.md"
+                  onChange={(event) => setDraftMemName(event.target.value)}
+                />
+              </div>
+              <div>
+                <span className="sv-label">Kısa açıklama</span>
+                <input
+                  type="text"
+                  className="sv-field"
+                  value={draftMemDesc}
+                  maxLength={400}
+                  disabled={memorySaving}
+                  placeholder="Bu not ne hakkında?"
+                  onChange={(event) => setDraftMemDesc(event.target.value)}
+                />
+              </div>
+              <div>
+                <span className="sv-label">İçerik</span>
+                <textarea
+                  className="sv-field"
+                  rows={8}
+                  value={draftMemContent}
+                  disabled={memorySaving}
+                  placeholder="Ajanların her sohbette bilmesi gereken proje kuralları ve kararlar…"
+                  onChange={(event) => setDraftMemContent(event.target.value)}
+                />
+              </div>
+              <div style={{ display: 'flex', gap: 8 }}>
+                <Button
+                  variant="primary"
+                  size="md"
+                  block
+                  busy={memorySaving}
+                  disabled={!draftMemName.trim() || !draftMemDesc.trim()}
+                  onClick={() => void handleSaveMemoryNote()}
                 >
-                  <div className="mem-card-head">
-                    <strong>{entry.name}</strong>
-                    {readingMemoryName === entry.name ? (
-                      <span className="spinner xs" aria-hidden="true" />
-                    ) : (
-                      <span>{Math.max(1, Math.round(entry.size / 1024))} KB</span>
-                    )}
-                  </div>
-                  {entry.description ? <p className="mem-card-desc">{entry.description}</p> : null}
-                </button>
-              ))}
+                  {memoryFormMode === 'edit' ? 'Güncelle' : 'Kaydet'}
+                </Button>
+                <Button
+                  variant="secondary"
+                  size="md"
+                  disabled={memorySaving}
+                  onClick={() => setMemoryFormMode(null)}
+                >
+                  Vazgeç
+                </Button>
+              </div>
             </div>
-          )
-        ) : null}
+          ) : selectedMemory ? (
+            <>
+              <article className="mem-card">
+                <pre className="mem-content">{selectedMemory.content || 'İçerik boş.'}</pre>
+              </article>
+              <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end', flexWrap: 'wrap' }}>
+                {confirmDeleteMemName === selectedMemory.name ? (
+                  <>
+                    <Button
+                      variant="danger"
+                      size="sm"
+                      busy={memoryDeleting}
+                      leading={<TrashIcon size={14} />}
+                      onClick={() => void handleDeleteMemoryNote(selectedMemory.name)}
+                    >
+                      Evet, Sil
+                    </Button>
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      disabled={memoryDeleting}
+                      onClick={() => setConfirmDeleteMemName(null)}
+                    >
+                      Vazgeç
+                    </Button>
+                  </>
+                ) : (
+                  <>
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      onClick={() => openEditMemoryForm(selectedMemory)}
+                    >
+                      Düzenle
+                    </Button>
+                    <Button
+                      variant="danger"
+                      size="sm"
+                      leading={<TrashIcon size={14} />}
+                      onClick={() => {
+                        triggerHaptic('light');
+                        setConfirmDeleteMemName(selectedMemory.name);
+                      }}
+                    >
+                      Sil
+                    </Button>
+                  </>
+                )}
+              </div>
+            </>
+          ) : memoryState ? (
+            <>
+              <div className="sv-list">
+                <Row
+                  title="Proje hafızası etkin"
+                  subtitle={
+                    memoryState.enabled
+                      ? 'Notlar ajanlara otomatik bağlam olarak aktarılır'
+                      : 'Kapalı · ajanlara aktarılmaz'
+                  }
+                  trailing={
+                    <Button
+                      variant={memoryState.enabled ? 'primary' : 'secondary'}
+                      size="sm"
+                      busy={togglingMemory}
+                      onClick={() => void toggleProjectMemoryEnabled()}
+                    >
+                      {memoryState.enabled ? 'Açık' : 'Kapalı'}
+                    </Button>
+                  }
+                />
+              </div>
+
+              {memoryState.entries.length === 0 ? (
+                <EmptyState icon={<BookOpenIcon size={30} />} title="Kayıtlı hafıza notu yok">
+                  {memoryState.enabled
+                    ? 'Sağ üstteki + Yeni Not düğmesiyle bu projeye kalıcı not ekleyebilirsin.'
+                    : 'Önce proje hafızasını etkinleştirip yeni not ekleyebilirsin.'}
+                </EmptyState>
+              ) : (
+                <div className="mem-list">
+                  {memoryState.entries.map((entry) => (
+                    <button
+                      key={entry.name}
+                      type="button"
+                      className="mem-card is-pressable"
+                      disabled={readingMemoryName === entry.name}
+                      onClick={() => void readMemoryEntry(entry.name)}
+                    >
+                      <div className="mem-card-head">
+                        <strong>{entry.name}</strong>
+                        {readingMemoryName === entry.name ? (
+                          <span className="spinner xs" aria-hidden="true" />
+                        ) : (
+                          <span>{Math.max(1, Math.round(entry.size / 1024))} KB</span>
+                        )}
+                      </div>
+                      {entry.description ? <p className="mem-card-desc">{entry.description}</p> : null}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </>
+          ) : null}
+        </div>
       </Sheet>
     </main>
   );

@@ -26,6 +26,7 @@ import {
   unwrapResult,
   type RemoteApi,
 } from '@/core/wire-client';
+import { AutomationsView } from '../AutomationsView';
 import { ErrorNote, Loading, providerDisplayName } from '../components';
 import { useLive } from '../hooks';
 import {
@@ -41,11 +42,23 @@ import {
   WorkflowIcon,
   XIcon,
 } from '../icons';
-import { Button, Chip, EmptyState, IconButton, Section, Sheet, StatusDot, TopBar, useScrolled } from '../kit';
+import {
+  Button,
+  Chip,
+  EmptyState,
+  IconButton,
+  Section,
+  Sheet,
+  StatusDot,
+  TopBar,
+  useScrolled,
+} from '../kit';
+import { MediaStudioView } from '../MediaStudioView';
 import { ProviderAvatar } from '../ProviderBrand';
 import type { HomeOpenTarget } from './HomeScreen';
 
-type PanoSegment = 'agents' | 'workflows';
+type PanoSegment = 'agents' | 'workflows' | 'studio';
+type FlowsSubTab = 'steps' | 'automations';
 
 function newUuid(): string {
   const c = globalThis.crypto;
@@ -72,8 +85,9 @@ function workflowRunStatusLabel(status: WorkflowRunView['status']): string {
 
 /**
  * Canlı Pano ekranı:
- * 1) Canlı Ajanlar — tüm projelerdeki onay bekleyen, çalışan ve yeni biten sohbetleri tek yerden yönetir.
- * 2) İş Akışları — Mac'teki kayıtlı iş akışlarını ve aktif çalışmaları izler / başlatır / iptal eder.
+ * 1) Canlı — tüm projelerdeki onay bekleyen, çalışan ve yeni biten sohbetleri tek yerden yönetir.
+ * 2) Akışlar — adım akışları ile zamanlı otomasyonlar ve kod iş akışlarını yönetir.
+ * 3) Stüdyo — Google Colab üzerindeki Medya Stüdyosu görsel ve video üretim merkezi.
  */
 export function PanoScreen(props: {
   api: RemoteApi;
@@ -85,8 +99,10 @@ export function PanoScreen(props: {
   snoozes: TaskSnoozes;
   agentNames: Record<string, string>;
   onOpenConversation: (target: HomeOpenTarget) => void;
+  onOpenTask?: (projectId: string, taskId: string) => void;
 }) {
   const [segment, setSegment] = useState<PanoSegment>('agents');
+  const [flowsSubTab, setFlowsSubTab] = useState<FlowsSubTab>('steps');
   const [busyConvId, setBusyConvId] = useState<string | null>(null);
   const [speakingConvId, setSpeakingConvId] = useState<string | null>(null);
   const [actionNote, setActionNote] = useState<{ tone: 'ok' | 'err'; text: string } | null>(null);
@@ -126,10 +142,7 @@ export function PanoScreen(props: {
   );
 
   const recentFinished = useMemo(() => {
-    const allOlder = [
-      ...inbox.pinned,
-      ...inbox.groups.flatMap((g) => g.rows),
-    ];
+    const allOlder = [...inbox.pinned, ...inbox.groups.flatMap((g) => g.rows)];
     return allOlder.slice(0, 6);
   }, [inbox.pinned, inbox.groups]);
 
@@ -154,10 +167,33 @@ export function PanoScreen(props: {
   }, [props.api, props.connected]);
 
   useEffect(() => {
-    if (segment === 'workflows') {
+    if (segment === 'workflows' && flowsSubTab === 'steps') {
       void loadWorkflows();
     }
-  }, [segment, loadWorkflows]);
+  }, [segment, flowsSubTab, loadWorkflows]);
+
+  const handleOpenTask = useCallback(
+    (projectId: string, taskId: string) => {
+      if (props.onOpenTask) {
+        props.onOpenTask(projectId, taskId);
+        return;
+      }
+      const match =
+        props.conversations.find((c) => c.taskId === taskId && c.chatCapable) ??
+        props.conversations.find((c) => c.projectId === projectId && c.chatCapable);
+      if (!match) return;
+      const proj = props.projects.find((p) => p.id === projectId);
+      props.onOpenConversation({
+        conversation: match,
+        projectId,
+        projectName: proj?.name ?? null,
+        taskId: match.taskId,
+        taskName: match.title,
+        workspaceId: proj?.repositoryWorkspaceId ?? null,
+      });
+    },
+    [props]
+  );
 
   function openRow(row: InboxRow): void {
     props.onOpenConversation({
@@ -240,7 +276,9 @@ export function PanoScreen(props: {
     setWfError(null);
     try {
       const project = realProjects.find((p) => p.id === launchProjectId);
-      const existingTaskConv = props.conversations.find((c) => c.projectId === launchProjectId && c.taskId);
+      const existingTaskConv = props.conversations.find(
+        (c) => c.projectId === launchProjectId && c.taskId
+      );
       let taskId = existingTaskConv?.taskId ?? '';
       if (!taskId) {
         taskId = newUuid();
@@ -290,6 +328,7 @@ export function PanoScreen(props: {
     (row) => row.status === 'permission' || row.status === 'question'
   );
   const liveTotal = awaiting.length + inbox.working.length;
+  const runningWorkflowCount = runs.filter((r) => r.status === 'running').length;
 
   return (
     <main className="sv-screen pano-screen">
@@ -297,11 +336,9 @@ export function PanoScreen(props: {
         large
         scrolled={scrolled}
         title="Canlı Pano"
-        subtitle={
-          liveTotal > 0 ? `${liveTotal} aktif ajan · ${props.hostName}` : props.hostName
-        }
+        subtitle={liveTotal > 0 ? `${liveTotal} aktif ajan · ${props.hostName}` : props.hostName}
         trailing={
-          segment === 'workflows' ? (
+          segment === 'workflows' && flowsSubTab === 'steps' ? (
             <IconButton label="Yenile" onClick={() => void loadWorkflows()}>
               <RefreshIcon size={20} />
             </IconButton>
@@ -316,18 +353,36 @@ export function PanoScreen(props: {
             role="tab"
             aria-selected={segment === 'agents'}
             className={segment === 'agents' ? 'is-active' : ''}
-            onClick={() => setSegment('agents')}
+            onClick={() => {
+              triggerHaptic('light');
+              setSegment('agents');
+            }}
           >
-            Canlı Ajanlar {liveTotal > 0 ? `(${liveTotal})` : ''}
+            Canlı{liveTotal > 0 ? ` (${liveTotal})` : ''}
           </button>
           <button
             type="button"
             role="tab"
             aria-selected={segment === 'workflows'}
             className={segment === 'workflows' ? 'is-active' : ''}
-            onClick={() => setSegment('workflows')}
+            onClick={() => {
+              triggerHaptic('light');
+              setSegment('workflows');
+            }}
           >
-            İş Akışları {runs.filter((r) => r.status === 'running').length > 0 ? `(${runs.filter((r) => r.status === 'running').length})` : ''}
+            Akışlar{runningWorkflowCount > 0 ? ` (${runningWorkflowCount})` : ''}
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={segment === 'studio'}
+            className={segment === 'studio' ? 'is-active' : ''}
+            onClick={() => {
+              triggerHaptic('light');
+              setSegment('studio');
+            }}
+          >
+            Stüdyo
           </button>
         </div>
 
@@ -345,7 +400,8 @@ export function PanoScreen(props: {
           <>
             {awaiting.length === 0 && inbox.working.length === 0 && recentFinished.length === 0 ? (
               <EmptyState icon={<LayoutGridIcon size={32} />} title="Şu an aktif ajan yok">
-                Bir sohbet veya Ajan Takımı başlattığında tüm onaylar, çalışan ajanlar ve hızlı kontroller burada toplanır.
+                Bir sohbet veya Ajan Takımı başlattığında tüm onaylar, çalışan ajanlar ve hızlı
+                kontroller burada toplanır.
               </EmptyState>
             ) : null}
 
@@ -435,98 +491,126 @@ export function PanoScreen(props: {
 
         {segment === 'workflows' ? (
           <>
-            <ErrorNote message={wfError} />
-            {wfLoading && workflows.length === 0 && runs.length === 0 ? (
-              <Loading label="İş akışları yükleniyor…" />
-            ) : null}
+            <div className="pano-sub-chips" role="tablist" aria-label="Akış türleri">
+              <Chip selected={flowsSubTab === 'steps'} onClick={() => setFlowsSubTab('steps')}>
+                Adım Akışları
+              </Chip>
+              <Chip
+                selected={flowsSubTab === 'automations'}
+                onClick={() => setFlowsSubTab('automations')}
+              >
+                Otomasyonlar & Kod
+              </Chip>
+            </div>
 
-            {runs.length > 0 ? (
-              <Section title="Çalışmalar" count={runs.length}>
-                <div className="pano-stack">
-                  {runs.map((run) => {
-                    const proj = props.projects.find((p) => p.id === run.projectId);
-                    return (
-                      <article key={run.id} className="pano-wf-card">
-                        <div className="pano-card-head">
-                          <span className="pano-wf-icon">
-                            <WorkflowIcon size={18} />
-                          </span>
-                          <div className="pano-card-titles">
-                            <strong>{run.workflowName}</strong>
-                            <span>
-                              {workflowRunStatusLabel(run.status)}
-                              {proj ? ` · ${proj.name}` : ''}
+            {flowsSubTab === 'steps' ? (
+              <>
+                <ErrorNote message={wfError} />
+                {wfLoading && workflows.length === 0 && runs.length === 0 ? (
+                  <Loading label="İş akışları yükleniyor…" />
+                ) : null}
+
+                {runs.length > 0 ? (
+                  <Section title="Çalışmalar" count={runs.length}>
+                    <div className="pano-stack">
+                      {runs.map((run) => {
+                        const proj = props.projects.find((p) => p.id === run.projectId);
+                        return (
+                          <article key={run.id} className="pano-wf-card">
+                            <div className="pano-card-head">
+                              <span className="pano-wf-icon">
+                                <WorkflowIcon size={18} />
+                              </span>
+                              <div className="pano-card-titles">
+                                <strong>{run.workflowName}</strong>
+                                <span>
+                                  {workflowRunStatusLabel(run.status)}
+                                  {proj ? ` · ${proj.name}` : ''}
+                                </span>
+                              </div>
+                              {run.status === 'running' ? (
+                                <Button
+                                  variant="danger"
+                                  size="sm"
+                                  busy={cancellingRunId === run.id}
+                                  leading={<SquareStopIcon size={12} />}
+                                  onClick={() => void cancelWorkflowRun(run.id)}
+                                >
+                                  İptal
+                                </Button>
+                              ) : null}
+                            </div>
+                            <div className="pano-wf-steps">
+                              {run.steps.map((step) => (
+                                <span key={step.id} className={`pano-wf-step is-${step.status}`}>
+                                  {step.id}
+                                </span>
+                              ))}
+                            </div>
+                          </article>
+                        );
+                      })}
+                    </div>
+                  </Section>
+                ) : null}
+
+                {workflows.length > 0 ? (
+                  <Section title="Kayıtlı İş Akışları" count={workflows.length}>
+                    <div className="pano-stack">
+                      {workflows.map((wf) => (
+                        <article key={wf.id} className="pano-wf-card">
+                          <div className="pano-card-head">
+                            <span className="pano-wf-icon">
+                              <WorkflowIcon size={18} />
                             </span>
-                          </div>
-                          {run.status === 'running' ? (
+                            <div className="pano-card-titles">
+                              <strong>{wf.name}</strong>
+                              <span>{wf.description || `${wf.steps.length} adım`}</span>
+                            </div>
                             <Button
-                              variant="danger"
+                              variant="primary"
                               size="sm"
-                              busy={cancellingRunId === run.id}
-                              leading={<SquareStopIcon size={12} />}
-                              onClick={() => void cancelWorkflowRun(run.id)}
+                              leading={<PlayIcon size={13} />}
+                              onClick={() => {
+                                setLaunchWf(wf);
+                                setLaunchProjectId(realProjects[0]?.id ?? '');
+                                setLaunchInput('');
+                              }}
                             >
-                              İptal
+                              Çalıştır
                             </Button>
-                          ) : null}
-                        </div>
-                        <div className="pano-wf-steps">
-                          {run.steps.map((step) => (
-                            <span key={step.id} className={`pano-wf-step is-${step.status}`}>
-                              {step.id}
-                            </span>
-                          ))}
-                        </div>
-                      </article>
-                    );
-                  })}
-                </div>
-              </Section>
-            ) : null}
-
-            {workflows.length > 0 ? (
-              <Section title="Kayıtlı İş Akışları" count={workflows.length}>
-                <div className="pano-stack">
-                  {workflows.map((wf) => (
-                    <article key={wf.id} className="pano-wf-card">
-                      <div className="pano-card-head">
-                        <span className="pano-wf-icon">
-                          <WorkflowIcon size={18} />
-                        </span>
-                        <div className="pano-card-titles">
-                          <strong>{wf.name}</strong>
-                          <span>{wf.description || `${wf.steps.length} adım`}</span>
-                        </div>
-                        <Button
-                          variant="primary"
-                          size="sm"
-                          leading={<PlayIcon size={13} />}
-                          onClick={() => {
-                            setLaunchWf(wf);
-                            setLaunchProjectId(realProjects[0]?.id ?? '');
-                            setLaunchInput('');
-                          }}
-                        >
-                          Çalıştır
-                        </Button>
-                      </div>
-                      <div className="pano-wf-steps">
-                        {wf.steps.map((s) => (
-                          <span key={s.id} className="pano-wf-step">
-                            {s.id} · {providerDisplayName(s.agent, props.agentNames)}
-                          </span>
-                        ))}
-                      </div>
-                    </article>
-                  ))}
-                </div>
-              </Section>
-            ) : !wfLoading && !wfError ? (
-              <EmptyState icon={<WorkflowIcon size={32} />} title="Kayıtlı iş akışı yok">
-                Mac&apos;teki Sovra uygulamasında oluşturduğun çok adımlı iş akışları burada görünür ve telefondan tek dokunuşla başlatılabilir.
-              </EmptyState>
-            ) : null}
+                          </div>
+                          <div className="pano-wf-steps">
+                            {wf.steps.map((s) => (
+                              <span key={s.id} className="pano-wf-step">
+                                {s.id} · {providerDisplayName(s.agent, props.agentNames)}
+                              </span>
+                            ))}
+                          </div>
+                        </article>
+                      ))}
+                    </div>
+                  </Section>
+                ) : !wfLoading && !wfError ? (
+                  <EmptyState icon={<WorkflowIcon size={32} />} title="Kayıtlı iş akışı yok">
+                    Mac&apos;teki Sovra uygulamasında oluşturduğun çok adımlı iş akışları burada
+                    görünür ve telefondan tek dokunuşla başlatılabilir.
+                  </EmptyState>
+                ) : null}
+              </>
+            ) : (
+              <AutomationsView
+                api={props.api}
+                connected={props.connected}
+                projects={realProjects}
+                onOpenTask={handleOpenTask}
+              />
+            )}
           </>
+        ) : null}
+
+        {segment === 'studio' ? (
+          <MediaStudioView api={props.api} connected={props.connected} />
         ) : null}
       </div>
 
