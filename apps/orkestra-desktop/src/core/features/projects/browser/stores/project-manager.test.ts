@@ -582,6 +582,45 @@ describe('ProjectManagerStore project creation', () => {
     expect(mocks.projectContextStoreDispose).not.toHaveBeenCalled();
   });
 
+  it('yields between startup projects and prioritizes the restored view without loading it twice', async () => {
+    const projects = Array.from({ length: 24 }, (_, i) => localProject({ id: 'project-' + i }));
+    projectListState.set({ projects });
+    const store = new ProjectManagerStore();
+    try {
+      await store.load();
+      expect(store.projects.size).toBe(projects.length);
+      expect(mocks.mementoSubject.mock.calls.length).toBeLessThanOrEqual(2);
+      await store.hydrateProjectContext('project-23');
+      expect(store.projects.get('project-23')?.context?.kind).toBe('available');
+      expect(store.projects.get('project-20')?.context?.kind).toBe('hydrating');
+      await vi.waitFor(() => expect(mocks.taskListLoad).toHaveBeenCalledTimes(projects.length));
+      expect(mocks.mementoSubject).toHaveBeenCalledTimes(projects.length);
+    } finally {
+      store.dispose();
+    }
+  });
+
+  it('skips removed projects in the startup queue and cancels pending work on disposal', async () => {
+    const projects = Array.from({ length: 12 }, (_, i) => localProject({ id: 'project-' + i }));
+    const store = new ProjectManagerStore();
+    projectListState.set({ projects });
+    await store.load();
+    projectListState.set({ projects: projects.slice(0, 3) });
+    await vi.waitFor(() => expect(store.projects.size).toBe(3));
+    await vi.waitFor(() =>
+      expect(store.projects.get('project-2')?.context?.kind).toBe('available')
+    );
+    expect(mocks.mementoSubject).toHaveBeenCalledTimes(3);
+    store.dispose();
+
+    const second = new ProjectManagerStore();
+    projectListState.set({ projects });
+    await second.load();
+    second.dispose();
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(mocks.mementoSubject).toHaveBeenCalledTimes(5);
+  });
+
   it('publishes Project context before background Task hydration finishes', async () => {
     const project = localProject();
     let resolveTaskList: () => void = () => {};

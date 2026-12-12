@@ -1189,6 +1189,16 @@ describe('HeySovraOverlayApp', () => {
         clientY: 40,
       })
     );
+    for (let x = 99; x > 60; x--) {
+      window.dispatchEvent(
+        new PointerEvent('pointermove', {
+          bubbles: true,
+          pointerId: 11,
+          clientX: x,
+          clientY: 65,
+        })
+      );
+    }
     window.dispatchEvent(
       new PointerEvent('pointermove', {
         bubbles: true,
@@ -1208,7 +1218,8 @@ describe('HeySovraOverlayApp', () => {
       })
     );
 
-    expect(moveBySpy).toHaveBeenCalledWith({ dx: -40, dy: 55 });
+    await new Promise<void>((done) => requestAnimationFrame(() => done()));
+    expect(moveBySpy).toHaveBeenCalledExactlyOnceWith({ dx: -40, dy: 55 });
 
     // Mikrofon düğmesine tıklayınca sürükleme tetiklenmemeli ve konuşmacı kilidi devrede olmalı.
     moveBySpy.mockClear();

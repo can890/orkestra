@@ -12,6 +12,7 @@ import {
 } from 'lucide-react';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { getVoiceClient } from '@core/features/voice/api/browser/client';
+import { createDragFrame } from '@core/primitives/workbench-shell/browser/drag-frame';
 import {
   buildDefaultPromptForAttachments,
   formatAttachmentChip,
@@ -940,6 +941,10 @@ export function HeySovraOverlayApp({
   // Görünürlük kapandığında şeffaf alan tıklama geçirgenliğini hemen aç; açıkken kart dışını geçirgen tut.
   useEffect(() => {
     if (!visible) {
+      cleanupWindowDragRef.current?.();
+      cleanupWindowDragRef.current = null;
+      isWindowDraggingRef.current = false;
+      setIsWindowDragging(false);
       syncIgnoreMouse(true);
       return;
     }
@@ -1532,7 +1537,19 @@ export function HeySovraOverlayApp({
       const startPt = resolveDragPointerCoords(event);
       let lastX = startPt.x;
       let lastY = startPt.y;
+      let latest = startPt;
       let moved = false;
+      const frame = createDragFrame();
+
+      // Pencere göreli hareket eder. Birleştirilen olayların toplam mesafesini koru.
+      const moveWindow = () => {
+        const dx = Math.round(latest.x - lastX);
+        const dy = Math.round(latest.y - lastY);
+        if (dx === 0 && dy === 0) return;
+        lastX += dx;
+        lastY += dy;
+        bridgeRef.current.moveBy?.({ dx, dy });
+      };
 
       const onWindowPointerMove = (moveEvent: PointerEvent) => {
         if (moveEvent.pointerId !== pointerId) return;
@@ -1546,17 +1563,16 @@ export function HeySovraOverlayApp({
           setIsWindowDragging(true);
           syncIgnoreMouse(false);
         }
-        const dx = Math.round(pt.x - lastX);
-        const dy = Math.round(pt.y - lastY);
-        if (dx !== 0 || dy !== 0) {
-          lastX += dx;
-          lastY += dy;
-          bridgeRef.current.moveBy?.({ dx, dy });
-        }
+        latest = pt;
+        frame.schedule(moveWindow);
       };
 
       const finishWindowDrag = (endEvent: PointerEvent) => {
         if (endEvent.pointerId !== pointerId) return;
+        if (moved) {
+          if (endEvent.type === 'pointerup') latest = resolveDragPointerCoords(endEvent);
+          moveWindow();
+        }
         cleanupWindowDragRef.current?.();
         cleanupWindowDragRef.current = null;
         if (isWindowDraggingRef.current) {
@@ -1569,6 +1585,7 @@ export function HeySovraOverlayApp({
       window.addEventListener('pointerup', finishWindowDrag, { capture: true });
       window.addEventListener('pointercancel', finishWindowDrag, { capture: true });
       cleanupWindowDragRef.current = () => {
+        frame.cancel();
         window.removeEventListener('pointermove', onWindowPointerMove, { capture: true });
         window.removeEventListener('pointerup', finishWindowDrag, { capture: true });
         window.removeEventListener('pointercancel', finishWindowDrag, { capture: true });

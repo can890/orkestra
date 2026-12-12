@@ -1015,6 +1015,35 @@ describe('HeySovraDock — yüzen mini küre ve kompakt sohbet paneli', () => {
     });
   });
 
+  it('hızlı hareketlerde aynı kareye fazladan konum yazmaz ve bırakma noktasını korur', async () => {
+    const screen = await render(<HeySovraDock />);
+    const orb = screen.container.querySelector<HTMLButtonElement>('[data-testid="hey-sovra-orb"]')!;
+    const dock = screen.container.querySelector<HTMLElement>('[data-testid="hey-sovra-orb-dock"]')!;
+    const send = (type: string, x: number) =>
+      orb.dispatchEvent(
+        new PointerEvent(type, {
+          pointerId: 24,
+          bubbles: true,
+          cancelable: true,
+          clientX: x,
+          clientY: 140,
+          buttons: 1,
+        })
+      );
+    send('pointerdown', 60);
+    send('pointermove', 85);
+    const changes = new MutationObserver(() => {});
+    changes.observe(dock, { attributes: true, attributeFilter: ['style'] });
+    for (let i = 0; i < 120; i++) send('pointermove', 90 + i);
+    const writes = changes.takeRecords().length;
+    changes.disconnect();
+    send('pointerup', 215);
+    await new Promise<void>((done) => requestAnimationFrame(() => done()));
+    expect(writes).toBeLessThanOrEqual(1);
+    expect(dock.style.transform).toMatch(/^translate3d\(191px,\s*116px,/);
+    expect(dock.dataset.dragging).toBe('false');
+  });
+
   it('sürükleme sırasında ara pointermove adımlarında anında fare koordinatına taşınır ve bırakınca serbest konumda oturur', async () => {
     currentState = {
       ...DEFAULT_HEY_SOVRA_STATE,

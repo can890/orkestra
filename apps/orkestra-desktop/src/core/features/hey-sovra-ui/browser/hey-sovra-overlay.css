@@ -112,6 +112,9 @@
 
 .hey-sovra-overlay-card[data-dragging='true'] {
   cursor: grabbing;
+  background-color: #111623;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
   transition: opacity 150ms ease;
 }
 
@@ -223,6 +226,13 @@
 .hey-sovra-siri-orb-btn[data-barge-in='true'] .hey-sovra-siri-orb-aura {
   opacity: 0.92;
   animation-duration: 2.6s;
+}
+
+.hey-sovra-overlay-card[data-dragging='true'] .hey-sovra-siri-orb-aura,
+.hey-sovra-overlay-card[data-dragging='true'] .hey-sovra-active-ring,
+.hey-sovra-overlay-card[data-dragging='true']::before {
+  animation-play-state: paused;
+  filter: none;
 }
 
 .hey-sovra-siri-orb-ring {

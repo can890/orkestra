@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import sovraLogo from '@/assets/images/orkestra/orkestra.png';
 import { cn } from '@core/primitives/styling/browser/cn';
+import { createDragFrame } from '@core/primitives/workbench-shell/browser/drag-frame';
 import type {
   HeySovraDockEdge,
   HeySovraDockPosition,
@@ -351,7 +352,8 @@ export function HeySovraOrb({
     lastCenterY: number;
     moved: boolean;
     captureEl: HTMLButtonElement | null;
-    lastMoveEvent: Event | null;
+    frame: ReturnType<typeof createDragFrame>;
+    waitingForFrame: boolean;
   } | null>(null);
   const lastPointerToggleRef = useRef(0);
 
@@ -441,53 +443,50 @@ export function HeySovraOrb({
     }
   }, [outerTransform, innerTransform]);
 
-  const applyPointerMove = useCallback(
-    (pointerId: number, clientX: number, clientY: number, nativeEvent: Event | null) => {
-      const drag = dragRef.current;
-      if (!drag || drag.pointerId !== pointerId) return;
-      if (nativeEvent && drag.lastMoveEvent === nativeEvent) return;
-      drag.lastMoveEvent = nativeEvent;
-
-      const dx = clientX - drag.startX;
-      const dy = clientY - drag.startY;
-      if (!drag.moved && Math.hypot(dx, dy) < DRAG_THRESHOLD_PX) return;
-
+  const applyPointerMove = useCallback((event: PointerEvent) => {
+    const drag = dragRef.current;
+    if (!drag || drag.pointerId !== event.pointerId) return;
+    const { clientX, clientY } = event;
+    if (!drag.moved) {
+      if (Math.hypot(clientX - drag.startX, clientY - drag.startY) < DRAG_THRESHOLD_PX) return;
       drag.moved = true;
-      const half = HEY_SOVRA_ORB_SIZE / 2;
-      const currentViewport = latestRef.current.viewport;
-      const clamped = clampOrbCenter(
-        clientX - drag.grabOffsetX,
-        clientY - drag.grabOffsetY,
-        currentViewport
-      );
-      drag.lastCenterX = clamped.x;
-      drag.lastCenterY = clamped.y;
-
-      const liveTransform = formatTranslate3d(clamped.x - half, clamped.y - half);
-
-      const dockEl = dockElRef.current;
-      if (dockEl) {
-        dockEl.style.transition = 'none';
-        dockEl.style.transform = liveTransform;
-        lastAppliedOuterTransformRef.current = liveTransform;
-      }
-
-      const innerEl = innerElRef.current;
-      if (innerEl) {
-        innerEl.style.transition = 'none';
-        innerEl.style.transform = DRAG_INNER_TRANSFORM;
+      isDraggingRef.current = true;
+      pendingDropRef.current = null;
+      if (dockElRef.current) dockElRef.current.style.transition = 'none';
+      if (innerElRef.current) {
+        innerElRef.current.style.transition = 'none';
+        innerElRef.current.style.transform = DRAG_INNER_TRANSFORM;
         lastAppliedInnerTransformRef.current = DRAG_INNER_TRANSFORM;
       }
+      setDragging(true);
+    }
 
-      pendingDropRef.current = null;
+    const center = clampOrbCenter(
+      clientX - drag.grabOffsetX,
+      clientY - drag.grabOffsetY,
+      latestRef.current.viewport
+    );
+    drag.lastCenterX = center.x;
+    drag.lastCenterY = center.y;
+    if (drag.waitingForFrame) return;
 
-      if (!isDraggingRef.current) {
-        isDraggingRef.current = true;
-        setDragging(true);
-      }
-    },
-    []
-  );
+    // İlk hareketi bekletme. Aynı karedeki diğer hareketlerden yalnızca sonuncusunu çiz.
+    const paint = () => {
+      const dock = dockElRef.current;
+      if (!dock || dragRef.current !== drag) return;
+      const half = HEY_SOVRA_ORB_SIZE / 2;
+      const transform = formatTranslate3d(drag.lastCenterX - half, drag.lastCenterY - half);
+      if (transform === lastAppliedOuterTransformRef.current) return;
+      dock.style.transform = transform;
+      lastAppliedOuterTransformRef.current = transform;
+    };
+    paint();
+    drag.waitingForFrame = true;
+    drag.frame.schedule(() => {
+      drag.waitingForFrame = false;
+      paint();
+    });
+  }, []);
 
   const finishDrag = useCallback(
     (pointerId: number, cancelled = false, fallbackTarget?: Element | null) => {
@@ -557,7 +556,7 @@ export function HeySovraOrb({
   );
 
   const handlePointerDown = (event: React.PointerEvent<HTMLButtonElement>) => {
-    if (event.button !== 0) return;
+    if (event.button !== 0 || dragRef.current) return;
     suppressNextClickRef.current = false;
     detachWindowDragListeners();
 
@@ -566,6 +565,7 @@ export function HeySovraOrb({
     const rawOffsetY = event.clientY - anchorCenter.y;
     // Fare dairesel küre üstündeyse tuttuğu noktayı koru; sentetik uzak tıklamalarda merkeze oturt.
     const withinOrb = Math.abs(rawOffsetX) <= halfSize && Math.abs(rawOffsetY) <= halfSize;
+    const frame = createDragFrame();
     dragRef.current = {
       pointerId: event.pointerId,
       startX: event.clientX,
@@ -576,24 +576,36 @@ export function HeySovraOrb({
       lastCenterY: anchorCenter.y,
       moved: false,
       captureEl: targetButton,
-      lastMoveEvent: null,
+      frame,
+      waitingForFrame: false,
     };
 
-    const handleWindowPointerMove = (moveEvent: PointerEvent) => {
-      applyPointerMove(moveEvent.pointerId, moveEvent.clientX, moveEvent.clientY, moveEvent);
-    };
     const handleWindowPointerUp = (upEvent: PointerEvent) => {
+      const drag = dragRef.current;
+      if (drag?.moved && drag.pointerId === upEvent.pointerId) {
+        const center = clampOrbCenter(
+          upEvent.clientX - drag.grabOffsetX,
+          upEvent.clientY - drag.grabOffsetY,
+          latestRef.current.viewport
+        );
+        drag.lastCenterX = center.x;
+        drag.lastCenterY = center.y;
+      }
       finishDrag(upEvent.pointerId, false, targetButton);
     };
     const handleWindowPointerCancel = (cancelEvent: PointerEvent) => {
       finishDrag(cancelEvent.pointerId, true, targetButton);
     };
 
-    window.addEventListener('pointermove', handleWindowPointerMove, { capture: true, passive: true });
+    const handleBlur = () => finishDrag(event.pointerId, true, targetButton);
+    window.addEventListener('blur', handleBlur);
+    window.addEventListener('pointermove', applyPointerMove, { capture: true, passive: true });
     window.addEventListener('pointerup', handleWindowPointerUp, { capture: true });
     window.addEventListener('pointercancel', handleWindowPointerCancel, { capture: true });
     cleanupWindowListenersRef.current = () => {
-      window.removeEventListener('pointermove', handleWindowPointerMove, { capture: true });
+      frame.cancel();
+      window.removeEventListener('blur', handleBlur);
+      window.removeEventListener('pointermove', applyPointerMove, true);
       window.removeEventListener('pointerup', handleWindowPointerUp, { capture: true });
       window.removeEventListener('pointercancel', handleWindowPointerCancel, { capture: true });
     };
@@ -603,18 +615,6 @@ export function HeySovraOrb({
     } catch {
       // Sentetik test olaylarında pointer capture desteklenmeyebilir.
     }
-  };
-
-  const handlePointerMove = (event: React.PointerEvent<HTMLButtonElement>) => {
-    applyPointerMove(event.pointerId, event.clientX, event.clientY, event.nativeEvent);
-  };
-
-  const handlePointerUp = (event: React.PointerEvent<HTMLButtonElement>) => {
-    finishDrag(event.pointerId, false, event.currentTarget);
-  };
-
-  const handlePointerCancel = (event: React.PointerEvent<HTMLButtonElement>) => {
-    finishDrag(event.pointerId, true, event.currentTarget);
   };
 
   const handleClick = (event: React.MouseEvent<HTMLButtonElement>) => {
@@ -705,9 +705,6 @@ export function HeySovraOrb({
             onFocus={() => setFocused(true)}
             onBlur={() => setFocused(false)}
             onPointerDown={handlePointerDown}
-            onPointerMove={handlePointerMove}
-            onPointerUp={handlePointerUp}
-            onPointerCancel={handlePointerCancel}
             onClick={handleClick}
             style={buttonStyle}
             className={cn(

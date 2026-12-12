@@ -168,6 +168,11 @@
   backface-visibility: hidden;
 }
 
+.hey-sovra-orb-dock[data-dragging='true'] .hey-sovra-orb-button {
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+
 .hey-sovra-orb-dock[data-dragging='true'] .hey-sovra-active-ring,
 .hey-sovra-orb-dock[data-dragging='true'] .hey-sovra-orb-aura {
   animation: none;

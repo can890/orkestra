@@ -209,14 +209,14 @@ export class SidebarStore {
       stopSnoozeTimer: false,
       expandedProjectIds: computed.struct,
       effectiveExpandedProjectIds: computed.struct,
-      sidebarRows: computed,
-      pinnedSidebarEntries: computed,
-      freeChatEntries: computed,
+      sidebarRows: computed.struct,
+      pinnedSidebarEntries: computed.struct,
+      freeChatEntries: computed.struct,
       hasActiveFilter: computed,
       canReorderFreeChats: computed,
       orderedFreeChatTasks: computed,
       freeChatOrderIds: computed.struct,
-      settledEntries: computed,
+      settledEntries: computed.struct,
     });
   }
 
@@ -467,9 +467,13 @@ export class SidebarStore {
       (project) => !isFreeChatProjectId(project.id)
     );
 
-    return [...all].sort((a, b) => {
-      const ai = this.projectOrder.indexOf(a.id);
-      const bi = this.projectOrder.indexOf(b.id);
+    const positions = new Map<string, number>();
+    this.projectOrder.forEach((id, index) => {
+      if (!positions.has(id)) positions.set(id, index);
+    });
+    return all.sort((a, b) => {
+      const ai = positions.get(a.id) ?? -1;
+      const bi = positions.get(b.id) ?? -1;
       if (ai === -1 && bi === -1) return this.compareSidebarProjects(a, b);
       if (ai === -1) return -1;
       if (bi === -1) return 1;
@@ -486,6 +490,11 @@ export class SidebarStore {
 
     for (const project of this.orderedProjects) {
       const projectId = project.id;
+      // Kapalı projelerin sohbetleri yalnızca arama ve filtreleme için gerekli.
+      if (!hasFilter && !expanded.has(projectId)) {
+        rows.push({ kind: 'project', projectId });
+        continue;
+      }
       const projectName = project.name ?? '';
       const context = asAvailableProject(project);
       const visibleUnpinned = context

@@ -56,6 +56,10 @@ import type {
   StartProjectCreationResult,
 } from '../../../browser/stores/project-creation-types';
 
+// Let the renderer handle input between groups of background projects.
+const STARTUP_PROJECT_BATCH = 2;
+const STARTUP_PROJECT_INTERVAL_MS = 16;
+
 interface ProjectContextHydration {
   readonly identity: object;
   readonly promise: Promise<void>;
@@ -66,6 +70,8 @@ export class ProjectManagerStore {
   pendingCreationIds = observable.set<string>();
   private _projectCreationJobs = new Map<string, { cancel(): Promise<void> }>();
   private _projectContextHydrations = new Map<string, ProjectContextHydration>();
+  private readonly _startupProjects = new Set<string>();
+  private _startupTimer: ReturnType<typeof setTimeout> | undefined;
   private _loadPromise: Promise<void> | null = null;
   private _ensureFreeChatPromises = new Map<string, Promise<Project | null>>();
   private readonly _projectListScope: Scope = createScope({ label: 'project-list-replica' });
@@ -91,6 +97,8 @@ export class ProjectManagerStore {
     if (this._disposed) return;
     this._disposed = true;
     this._projectContextHydrations.clear();
+    clearTimeout(this._startupTimer);
+    this._startupProjects.clear();
     runInAction(() => {
       for (const project of this.projects.values()) {
         if (project.context?.kind === 'available') void project.context.context.dispose();
@@ -132,7 +140,7 @@ export class ProjectManagerStore {
             return;
           }
           if (!current.value) return;
-          this._applyProjectListSnapshot(current.value.projects);
+          this._applyProjectListSnapshot(current.value.projects, !resolved);
           if (resolved) return;
           resolved = true;
           resolve();
@@ -142,23 +150,50 @@ export class ProjectManagerStore {
     });
   }
 
-  private _applyProjectListSnapshot(rows: readonly (LocalProject | SshProject)[]): void {
+  private _applyProjectListSnapshot(
+    rows: readonly (LocalProject | SshProject)[],
+    initial: boolean
+  ): void {
     if (this._disposed) return;
     const seen = new Set(rows.map((project) => project.id));
-    for (const project of rows) {
-      this._applyProjectSnapshot(project);
+    for (const [index, project] of rows.entries()) {
+      this._applyProjectSnapshot(project, initial && index >= STARTUP_PROJECT_BATCH);
     }
+    this._scheduleStartupProjects();
     runInAction(() => {
       for (const [projectId, project] of this.projects) {
         if (seen.has(projectId) || this.pendingCreationIds.has(projectId)) continue;
         this.projects.delete(projectId);
+        this._startupProjects.delete(projectId);
         this._projectContextHydrations.delete(projectId);
         if (project.context?.kind === 'available') void project.context.context.dispose();
       }
     });
   }
 
-  private _applyProjectSnapshot(project: LocalProject | SshProject): void {
+  private _scheduleStartupProjects(): void {
+    if (this._disposed || !this._startupProjects.size || this._startupTimer !== undefined) return;
+    this._startupTimer = setTimeout(() => {
+      this._startupTimer = undefined;
+      if (this._disposed || !this._startupProjects.size) return;
+      // Navigation restoration takes the direct path below. Also prioritize a
+      // project the user selected while the sidebar was still loading.
+      const ref = getNavigation().currentRef;
+      const activeId = (ref.params as { projectId?: string } | undefined)?.projectId;
+      let remaining = STARTUP_PROJECT_BATCH;
+      if (activeId && this._startupProjects.has(activeId)) {
+        void this._startOrReuseProjectContext(activeId);
+        remaining--;
+      }
+      for (const id of this._startupProjects) {
+        void this._startOrReuseProjectContext(id);
+        if (--remaining === 0) break;
+      }
+      this._scheduleStartupProjects();
+    }, STARTUP_PROJECT_INTERVAL_MS);
+  }
+
+  private _applyProjectSnapshot(project: LocalProject | SshProject, defer = false): void {
     let store: ProjectStore | undefined;
     runInAction(() => {
       const current = this.projects.get(project.id);
@@ -175,11 +210,20 @@ export class ProjectManagerStore {
       current.updateData(project);
     });
     if (store?.data && store.context === null) {
-      void this._startOrReuseProjectContext(store.id);
+      if (defer) {
+        const queued = store;
+        this._startupProjects.add(queued.id);
+        runInAction(() => {
+          queued.context = { kind: 'hydrating', project };
+        });
+      } else {
+        void this._startOrReuseProjectContext(store.id);
+      }
     }
   }
 
   private _startOrReuseProjectContext(projectId: string): Promise<void> {
+    this._startupProjects.delete(projectId);
     if (this._disposed) return Promise.resolve();
     const inFlight = this._projectContextHydrations.get(projectId);
     if (inFlight) return inFlight.promise;
@@ -610,6 +654,7 @@ export class ProjectManagerStore {
 
     runInAction(() => {
       this.projects.delete(projectId);
+      this._startupProjects.delete(projectId);
       this._projectContextHydrations.delete(projectId);
     });
     try {

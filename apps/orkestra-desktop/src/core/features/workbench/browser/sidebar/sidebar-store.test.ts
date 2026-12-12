@@ -1,4 +1,4 @@
-import { observable, runInAction } from 'mobx';
+import { autorun, observable, runInAction } from 'mobx';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { conversationRegistry } from '@core/features/conversations/api/browser/stores/conversation-registry';
 import * as sourceControlSelectors from '@core/features/source-control/api/browser/stores/source-control-selectors';
@@ -97,6 +97,38 @@ function mementoHandle(initial: WorkbenchSidebarState): MementoHandle<WorkbenchS
 }
 
 describe('SidebarStore project ordering', () => {
+  it('skips collapsed task lists until expansion or filtering needs them', () => {
+    const tasks = observable.map([['one', task('one', '2026-01-01')]]);
+    const readTasks = vi.fn(() => ({ tasks }));
+    const project = { id: 'p', context: { kind: 'available', context: { get: readTasks } } };
+    const store = new SidebarStore({
+      projects: new Map([['p', project]]),
+    } as unknown as SidebarProjectManager);
+    store.attachMemento(
+      mementoHandle({
+        version: '1',
+        expandedProjectIds: [],
+        projectOrder: [],
+        taskOrderByProject: {},
+        taskSortBy: 'created-at',
+      })
+    );
+    const render = vi.fn();
+    const stop = autorun(() => render(store.sidebarRows));
+    try {
+      expect(readTasks).not.toHaveBeenCalled();
+      store.toggleProjectExpanded('p');
+      expect(store.sidebarRows).toHaveLength(2);
+      const previous = store.sidebarRows;
+      runInAction(() => tasks.set('one', task('one', '2026-01-02')));
+      expect(store.sidebarRows).toBe(previous);
+      expect(render).toHaveBeenCalledTimes(2);
+    } finally {
+      stop();
+      store.dispose();
+    }
+  });
+
   it('keeps a restored collapsed project collapsed during initial task hydration', () => {
     const tasks = observable.map<string, ReturnType<typeof task>>();
     const project = observable({
