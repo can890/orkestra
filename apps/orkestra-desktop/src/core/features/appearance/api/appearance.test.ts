@@ -115,6 +115,51 @@ describe('palette → token derivation', () => {
     }
   });
 
+  it('repaints the surfaces index.css hard-codes for the dark theme', () => {
+    // .emdark bu yüzeyleri saf siyah/mavi-siyah sabitlerle tanımlar; özel tema hepsini ezmeli.
+    const hardCoded = [
+      '--background-secondary',
+      '--background-secondary-1',
+      '--background-secondary-2',
+      '--background-tertiary',
+      '--background-tertiary-1',
+      '--background-quaternary',
+      '--background-quaternary-1',
+      '--background-quaternary-2',
+      '--monaco-bg',
+      '--monaco-gutter',
+      '--xterm-bg',
+      '--composer-surface',
+      '--composer-surface-hover',
+      '--composer-surface-selected',
+      '--composer-surface-elevated',
+      '--composer-surface-elevated-hover',
+      '--chat-bg',
+      '--chat-bg-1',
+      '--chat-bg-2',
+      '--chat-bg-3',
+      '--chat-user-card-bg',
+      '--chat-bubble-user',
+      '--chat-mention-chip-bg',
+      '--chat-mention-file-bg',
+      '--chat-mention-custom-bg',
+      '--chat-code-bg',
+      '--chat-table-header-bg',
+    ];
+    const { vars } = deriveThemeVars(theme({ palette: { background: '#191919', accent: '#d97757' } }));
+    for (const token of hardCoded) {
+      expect(vars[token], token).toBeTruthy();
+    }
+    expect(vars['--background-secondary']).toBe(vars['--em-background']);
+    expect(vars['--chat-bubble-user']).not.toBe(vars['--em-background']);
+  });
+
+  it('offers Graphite and Dusk as starting points', () => {
+    const ids = BUILT_IN_THEME_SEEDS.map((seed) => seed.id);
+    expect(ids).toContain('graphite');
+    expect(ids).toContain('dusk');
+  });
+
   it('writes an unlayered rule on the polarity class', () => {
     const css = themeStylesheet(
       theme({ polarity: 'light', palette: { background: '#fafafa', accent: '#0a7' } })

@@ -84,6 +84,36 @@ export const BUILT_IN_THEME_SEEDS: ReadonlyArray<{
       info: '#268bd2',
     },
   },
+  {
+    // Saf siyah yerine yumuşak, nötr bir koyu gri; metin bembeyaz değil.
+    id: 'graphite',
+    name: 'Graphite',
+    polarity: 'dark',
+    palette: {
+      background: '#191919',
+      foreground: '#ececec',
+      accent: '#d97757',
+      success: '#7fb07a',
+      danger: '#e0695a',
+      warning: '#d9a54a',
+      info: '#6a9bcc',
+    },
+  },
+  {
+    // Graphite'ın serin kardeşi: zemine çok az mavi karışır, nötr rampa bu tonu taşır.
+    id: 'dusk',
+    name: 'Dusk',
+    polarity: 'dark',
+    palette: {
+      background: '#141621',
+      foreground: '#e6e7ec',
+      accent: '#d97757',
+      success: '#79be7e',
+      danger: '#df6c5a',
+      warning: '#e5c872',
+      info: '#67b5ed',
+    },
+  },
 ];
 
 /** Var olan (yerleşik ya da özel) bir temadan yeni özel tema oluşturur. */
@@ -227,6 +257,36 @@ const APP_SEMANTIC_ALIASES: ReadonlyArray<[app: string, em: string]> = [
   ['--background-success', '--em-background-success'],
   ['--background-success-hover', '--em-background-success-hover'],
   ['--border-success', '--em-border-success'],
+  // index.css'in koyu bloğu (.emdark) bu yüzeyleri saf siyah/mavi-siyah sabitlerle tanımlar.
+  // Özel tema bunları da kendi nötr rampasına bağlamazsa başlık, sohbet balonu, yazı kutusu,
+  // kod bloğu ve terminal yerleşik koyu temanın renginde kalır ve tema parçalı görünür.
+  ['--background-secondary', '--em-background'],
+  ['--background-secondary-1', '--em-neutral-1'],
+  ['--background-secondary-2', '--em-neutral-4'],
+  ['--background-tertiary', '--em-neutral-1'],
+  ['--background-tertiary-1', '--em-neutral-3'],
+  ['--background-quaternary', '--em-neutral-1'],
+  ['--background-quaternary-1', '--em-neutral-2'],
+  ['--background-quaternary-2', '--em-neutral-3'],
+  ['--monaco-bg', '--em-surface-paper'],
+  ['--monaco-gutter', '--em-surface-paper'],
+  ['--xterm-bg', '--em-surface-paper'],
+  ['--composer-surface', '--em-surface-paper'],
+  ['--composer-surface-hover', '--em-surface-paper-hover'],
+  ['--composer-surface-selected', '--em-surface-paper-selected'],
+  ['--composer-surface-elevated', '--em-surface-elevated'],
+  ['--composer-surface-elevated-hover', '--em-surface-elevated-hover'],
+  ['--chat-bg', '--em-surface-paper'],
+  ['--chat-bg-1', '--em-neutral-2'],
+  ['--chat-bg-2', '--em-neutral-3'],
+  ['--chat-bg-3', '--em-neutral-4'],
+  ['--chat-user-card-bg', '--em-neutral-3'],
+  ['--chat-bubble-user', '--em-neutral-3'],
+  ['--chat-mention-chip-bg', '--em-neutral-4'],
+  ['--chat-mention-file-bg', '--em-neutral-4'],
+  ['--chat-mention-custom-bg', '--em-neutral-4'],
+  ['--chat-code-bg', '--em-neutral-2'],
+  ['--chat-table-header-bg', '--em-neutral-3'],
 ];
 
 export type ContrastAdjustment = {
