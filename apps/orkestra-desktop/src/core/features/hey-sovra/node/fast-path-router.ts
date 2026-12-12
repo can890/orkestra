@@ -207,23 +207,6 @@ function smartHomeCall(
   return { action: 'smart_home_control', args: { target, action, ...extra } };
 }
 
-function parseTurkishSmallInt(text: string): number | undefined {
-  const numMatch = text.match(/(-?\d{1,2})/);
-  if (numMatch?.[1]) return Number(numMatch[1]);
-  const words: Readonly<Record<string, number>> = {
-    bir: 1,
-    iki: 2,
-    uc: 3,
-    dort: 4,
-    bes: 5,
-    alti: 6,
-  };
-  for (const [w, n] of Object.entries(words)) {
-    if (new RegExp(`\\b${w}\\b`).test(text)) return n;
-  }
-  return undefined;
-}
-
 /**
  * Evdeki akıllı cihazlara (hava temizleyici, kedi tuvaleti, mama kabı, Samsung buzdolabı,
  * Haier çamaşır/kurutma, Beko bulaşık) yönelik Türkçe sesli komutları (<5 ms) yakalar.
@@ -321,21 +304,37 @@ export function matchSmartHomeAction(rawCmd: string): FastPathMatch | null {
     }
   }
 
-  // 3. Akıllı Mama Kabı (iCSee Home / Smart Life)
-  if (
-    /\b(?:mama\s+kab\w*|kedi\w*\s+mama\w*|mama\s+ver\w*|mama\s+dok\w*|mama\s+koy\w*|kediyi\s+besle\w*|porsiyon\s+mama)\b/.test(
-      rawCmd
-    )
-  ) {
-    if (!/\b(?:ver|dok|koy|besle|verir|versene)\b/.test(rawCmd) ||
-        /\b(?:ne\s+durumda|durum\w*|var\s+mi|bitti\s+mi|ne\s+zaman|saat\s+kacta|verme|besleme|verildi)\b/.test(rawCmd)) {
+  // 3. Akıllı mama kabı. Soru, geçmiş zaman ve olumsuz ifadeler besleme isteği değildir.
+  const namedPet = /\b(?:dobby|dobbi|dobi|doby)(?:yi|ye)?\b/.test(rawCmd);
+  if (/\bmama\w*\b/.test(rawCmd) || (namedPet && /\bbesle\w*\b/.test(rawCmd)) ||
+      /\bkedi\w*\s+besle\w*\b/.test(rawCmd)) {
+    const askStatus = /\b(?:ne\s+durumda|durum\w*|var\s+mi|bitti\s+mi|ne\s+zaman|saat\s+kacta|kac|seviye\w*|kaldi|verd\w*|verildi\w*|beslendi\w*|ne\s+kadar|hazir|bagli|cevrimici|cevrimdisi)\b/.test(rawCmd);
+    if (askStatus) return { kind: 'action_call', actionCall: smartHomeCall('pet_feeder', 'status') };
+    if (/\b(?:verme\w*|besleme|dokme|koyma|vazgec|sakin|iptal|istemiyorum)\b/.test(rawCmd)) {
+      return { kind: 'instant_reply', intent: 'chat', reply: 'Mama komutu göndermedim.' };
+    }
+    if (/\b(?:ver|versene|verir misin|dok|koy|besle|besler misin|beslesene)\b$/.test(rawCmd)) {
+      const counts = rawCmd.match(/\b(?:\d+|sifir|bir|iki|uc|dort|bes|alti|yedi|sekiz|dokuz|on|yarim|bucuk|cift)\b/g) ?? [];
+      if (counts.length > 1 || /\b(?:sonra|yarin|saat|aksam|sabah|her|zamanla|dakika|defa|kez|kere|gram|yarim|bucuk|cift)\b/.test(rawCmd)) {
+        return { kind: 'instant_reply', intent: 'chat', reply: 'Tek seferlik besleme için porsiyon sayısını açıkça söyle. Mama verilmedi.' };
+      }
+      const amount = counts[0];
+      const portions = amount === undefined ? undefined : /^\d+$/.test(amount) ? Number(amount)
+        : ['sifir', 'bir', 'iki', 'uc', 'dort', 'bes', 'alti', 'yedi', 'sekiz', 'dokuz', 'on'].indexOf(amount);
+      if (portions !== undefined && (portions < 1 || portions > 10)) {
+        return { kind: 'instant_reply', intent: 'chat', reply: 'Bu porsiyon sayısı desteklenmiyor. Mama verilmedi.' };
+      }
+      return {
+        kind: 'action_call',
+        actionCall: smartHomeCall('pet_feeder', 'feed', {
+          ...(portions !== undefined ? { portions } : {}),
+          ...(namedPet ? { deviceName: 'Dobby' } : {}),
+        }),
+      };
+    }
+    if (/\bmama\s+kab\w*\b/.test(rawCmd)) {
       return { kind: 'action_call', actionCall: smartHomeCall('pet_feeder', 'status') };
     }
-    const portions = parseTurkishSmallInt(rawCmd);
-    return {
-      kind: 'action_call',
-      actionCall: smartHomeCall('pet_feeder', 'feed', portions && portions > 0 ? { portions } : {}),
-    };
   }
 
   // 4. Samsung Buzdolabı (SmartThings)

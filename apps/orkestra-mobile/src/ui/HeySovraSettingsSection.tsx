@@ -1214,6 +1214,11 @@ export function HeySovraSettingsSection(props: {
                       {p.label} {p.connected ? `(${p.deviceCount} cihaz)` : '· Bağlı değil'}
                     </span>
                     <div className="set-vacuum-actions">
+                      {p.provider === 'icsee' && p.connected ? (
+                        <Chip disabled={smartHomeBusy} onClick={() => void runSmartHomeAction({ target: 'pet_feeder', action: 'status' })}>
+                          Kestirmeyi kontrol et
+                        </Chip>
+                      ) : null}
                       {p.provider === 'xiaomi' && p.connected ? (
                         <>
                           <Chip disabled={smartHomeBusy} onClick={() => void runSmartHomeAction({ target: 'air_purifier', action: 'status' })}>
@@ -1288,6 +1293,13 @@ export function HeySovraSettingsSection(props: {
                       )}
                     </div>
 
+                    {p.provider === 'icsee' && (p.connected || smartHomeSetup === 'icsee') ? (
+                      <p className="set-note">
+                        {p.connected
+                          ? 'Tek porsiyon için sesli onay gerekir. Bu komut mama miktarını ölçemez.'
+                          : 'iCSee Home kestirmesini Mac’te Sovra ayarlarından bağla.'}
+                      </p>
+                    ) : null}
                     {smartHomeSetup === 'google_home' && p.provider === 'google_home' && !p.connected ? (
                       <div className="set-vacuum-manual">
                         <p className="set-note">

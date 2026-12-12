@@ -11,6 +11,7 @@ import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import type { Logger } from '@orkestra/shared/logger';
+import { createIcseePort, type IcseePort } from './icsee-feeder';
 import { encodeQr, qrToSvgPath } from '@core/features/remote-access/api/qr-code';
 import {
   controlRefrigerator,
@@ -294,8 +295,8 @@ export type StoredGoogleHomeConfig = {
 export type StoredIcseeConfig = {
   readonly enabled: boolean;
   readonly name: string;
-  readonly localIp?: string;
-  readonly appPackage: string;
+  // Kimliksiz eski telefon ayarları kendiliğinden etkinleşmez.
+  readonly shortcutId?: string;
   readonly updatedAt: number;
 };
 
@@ -365,6 +366,7 @@ export type SmartHomeConnectResult = {
 };
 
 export type SmartHomeControllerDeps = {
+  readonly icseePort?: IcseePort;
   readonly smartThingsPort?: SmartThingsPort;
   readonly storePath?: string;
   readonly fetchFn?: typeof fetch;
@@ -918,6 +920,9 @@ export type GoogleHomeOAuthStartResult =
 /* -------------------------------------------------------------------------- */
 
 export class HeySovraSmartHomeController {
+  private readonly icseePort: IcseePort;
+  private feeding = false;
+  private lastFeedAttempt: number | undefined;
   private readonly smartThingsPort: SmartThingsPort;
   private readonly storePath: string;
   private readonly fetchFn: typeof fetch;
@@ -929,6 +934,7 @@ export class HeySovraSmartHomeController {
   private readonly googleOAuthSessions = new Map<string, GoogleHomeOAuthSession>();
 
   constructor(deps: SmartHomeControllerDeps = {}) {
+    this.icseePort = deps.icseePort ?? createIcseePort();
     this.smartThingsPort = deps.smartThingsPort ?? createSmartThingsPort();
     this.storePath = deps.storePath ?? DEFAULT_SMART_HOME_STORE_PATH();
     this.fetchFn = deps.fetchFn ?? fetch;
@@ -1021,7 +1027,23 @@ export class HeySovraSmartHomeController {
       });
     }
 
+    const feeder = config.icsee?.enabled && config.icsee.shortcutId ? config.icsee : undefined;
+    if (feeder?.shortcutId) {
+      devices.push({
+        id: feeder.shortcutId, provider: 'icsee', kind: 'pet_feeder', name: feeder.name,
+        model: 'iCSee Home · 1 porsiyon',
+      });
+    }
+
     const providers: SmartHomeProviderStatus[] = [
+      {
+        provider: 'icsee',
+        connected: Boolean(feeder),
+        label: 'iCSee Home (Mama kabı)',
+        deviceCount: feeder ? 1 : 0,
+        accountHint: feeder ? feeder.name + ' · Mac kestirmesi' : undefined,
+        updatedAt: feeder?.updatedAt,
+      },
       {
         provider: 'google_home',
         connected: Boolean(config.googleHome?.accessToken),
@@ -1084,6 +1106,10 @@ export class HeySovraSmartHomeController {
 
   async getState(): Promise<SmartHomePublicState> {
     const config = await this.loadConfig();
+    const feeder = config.icsee;
+    if (feeder?.enabled && feeder.shortcutId && !(await this.icseeAvailable(feeder))) {
+      return this.toPublicState({ ...config, icsee: { ...feeder, enabled: false } });
+    }
     return this.toPublicState(config);
   }
 
@@ -2277,12 +2303,28 @@ export class HeySovraSmartHomeController {
   }
 
   /* ------------------------------------------------------------------------ */
-  // Önceki istemcilerin ayarını kaldırabilmek için çağrı korunur.
+  private async icseeAvailable(feeder: StoredIcseeConfig): Promise<boolean> {
+    if (!feeder.enabled || !feeder.shortcutId) return false;
+    const id = await this.icseePort.find(feeder.name).catch(() => null);
+    return id === feeder.shortcutId;
+  }
+
   async configureIcseeFeeder(input: { readonly enabled: boolean; readonly name?: string }): Promise<SmartHomeConnectResult> {
     if (!input.enabled) {
-      return { ok: true, summary: 'Eski iCSee ayarı kaldırıldı.', state: await this.disconnectProvider('icsee') };
+      return { ok: true, summary: 'iCSee bağlantısı kaldırıldı.', state: await this.disconnectProvider('icsee') };
     }
-    return { ok: false, error: 'Bu iCSee modeli için doğrudan besleme bağlantısı kurulamadı.' };
+    const name = input.name?.trim().normalize('NFC');
+    if (!name || !/^[\p{L}\p{N}][\p{L}\p{N} ._-]{0,39}$/u.test(name)) {
+      return { ok: false, error: 'iCSee Home’daki cihaz adını gir.' };
+    }
+    const shortcutId = await this.icseePort.find(name).catch(() => null);
+    if (!shortcutId) {
+      return { ok: false, error: 'Mac’te “' + name + ' 1 Porsiyon” adlı tek bir iCSee kestirmesi bulunmalı.' };
+    }
+    const current = await this.loadConfig();
+    const icsee = { enabled: true, name, shortcutId, updatedAt: this.now() };
+    await this.saveConfig({ ...current, icsee });
+    return { ok: true, summary: name + ' için tek porsiyon komutu bağlandı. Mama verilmedi.', state: this.toPublicState({ ...current, icsee }) };
   }
 
   /* ------------------------------------------------------------------------ */
@@ -2812,7 +2854,7 @@ export class HeySovraSmartHomeController {
       coveredKinds.add('cat_litter_box');
       tasks.push(this.executeCatLitterBox({ target: 'cat_litter_box', action: 'status' }).then((r) => r.summary).catch(() => null));
     }
-    if (config.smartLife?.devices.some((d) => d.kind === 'pet_feeder')) {
+    if (config.icsee?.shortcutId || config.smartLife?.devices.some((d) => d.kind === 'pet_feeder')) {
       coveredKinds.add('pet_feeder');
       tasks.push(this.executePetFeeder({ target: 'pet_feeder', action: 'status' }).then((r) => r.summary).catch(() => null));
     }
@@ -3208,16 +3250,76 @@ export class HeySovraSmartHomeController {
     }
   }
 
-  private async executePetFeeder(req: SmartHomeControlRequest): Promise<SmartHomeControlResult> {
+  // Onay, tam olarak seçilen cihaza ve porsiyona aittir. Cihaz değişirse yeni onay gerekir.
+  async prepareFeeding(portions: number, deviceName?: string): Promise<
+    { ok: true; deviceId: string; summary: string } | { ok: false; summary: string }
+  > {
+    if (!Number.isInteger(portions) || portions < 1 || portions > 10) {
+      return { ok: false, summary: 'Porsiyon sayısı geçersiz. Mama verilmedi.' };
+    }
+    if (this.feeding || (this.lastFeedAttempt !== undefined && this.now() - this.lastFeedAttempt < 60000)) {
+      return { ok: false, summary: 'Son bir dakika içinde besleme istendi. Yeni komut göndermedim.' };
+    }
+    const config = await this.loadConfig();
+    const feeder = config.icsee;
+    const name = deviceName?.trim().toLocaleLowerCase('tr-TR');
+    const matches = (n: string) => !name || name === n.toLocaleLowerCase('tr-TR');
+    const devices = (config.smartLife?.devices ?? []).filter(d => d.kind === 'pet_feeder' && matches(d.name));
+    const icsee = feeder?.enabled && feeder.shortcutId && matches(feeder.name) ? feeder : undefined;
+    if (devices.length + Number(Boolean(icsee)) > 1) {
+      return { ok: false, summary: 'Birden fazla mama kabı var. Cihazın adını söyle.' };
+    }
+    if (icsee?.shortcutId) {
+      if (portions !== 1) return { ok: false, summary: 'iCSee Home’da yalnızca tek porsiyon bağlı. Mama verilmedi.' };
+      if (!(await this.icseeAvailable(icsee))) return { ok: false, summary: 'iCSee kestirmesi değişmiş. Yeniden bağla.' };
+      return { ok: true, deviceId: icsee.shortcutId, summary: icsee.name + ' için bir porsiyon mama vereyim mi?' };
+    }
+    const dev = devices[0];
+    if (!dev) return { ok: false, summary: 'Eşleşen mama kabı bulunamadı.' };
+    return { ok: true, deviceId: dev.id, summary: dev.name + ' için ' + portions + ' porsiyon mama vereyim mi?' };
+  }
+
+  async confirmFeeding(deviceId: string, portions: number): Promise<SmartHomeControlResult> {
+    if (this.feeding || (this.lastFeedAttempt !== undefined && this.now() - this.lastFeedAttempt < 60000)) {
+      return { ok: false, summary: 'Az önce besleme istendi. İkinci kez mama göndermedim.' };
+    }
+    this.feeding = true;
+    try {
+      return await this.executePetFeeder({ target: 'pet_feeder', action: 'feed', portions }, deviceId);
+    } finally {
+      this.feeding = false;
+    }
+  }
+
+  private async executePetFeeder(req: SmartHomeControlRequest, approvedId?: string): Promise<SmartHomeControlResult> {
+    if (req.action === 'feed' && !approvedId) {
+      return { ok: false, summary: 'Mama vermek için önce Hey Sovra üzerinden sesli onay ver.' };
+    }
     const config = await this.loadConfig();
     const portions = req.portions ?? 1;
     if (!Number.isInteger(portions) || portions < 1 || portions > 10) {
       return { ok: false, summary: 'Porsiyon sayısı geçersiz. Mama komutu gönderilmedi.' };
     }
 
-    // 1. Önce Smart Life / Tuya üzerinde kayıtlı bir mama kabı varsa doğrudan buluttan çalıştır
+    const icsee = config.icsee;
+    if (icsee?.enabled && icsee.shortcutId && (!approvedId || approvedId === icsee.shortcutId)) {
+      if (portions !== 1 || !(await this.icseeAvailable(icsee))) {
+        return { ok: false, summary: 'iCSee tek porsiyon kestirmesi doğrulanamadı. İşlem yapılmadı.' };
+      }
+      if (req.action === 'status') {
+        return { ok: true, summary: icsee.name + ' için tek porsiyon komutu Mac’te hazır. Mama seviyesi ve cihazın çevrimiçi durumu okunamıyor.' };
+      }
+      if (req.action !== 'feed') return { ok: false, summary: 'Bu mama kabı komutu desteklenmiyor.' };
+      this.lastFeedAttempt = this.now();
+      try {
+        await this.icseePort.run(icsee.shortcutId);
+        return { ok: true, summary: icsee.name + ' için tek porsiyon kestirmesini çalıştırdım. Mama çıkışını doğrulayamıyorum.' };
+      } catch {
+        return { ok: false, summary: 'iCSee komutunun sonucunu doğrulayamadım. Tekrar göndermeden önce kabı kontrol et.' };
+      }
+    }
     const sl = config.smartLife;
-    const tuyaFeeder = sl?.devices.find((d) => d.kind === 'pet_feeder');
+    const tuyaFeeder = sl?.devices.find((d) => d.kind === 'pet_feeder' && (!approvedId || approvedId === d.id));
     if (sl && tuyaFeeder) {
       if (req.action === 'status') {
         const detailRes = await this.tuyaRequest(sl, 'GET', '/v1.0/m/life/ha/devices/detail', {
@@ -3236,6 +3338,7 @@ export class HeySovraSmartHomeController {
       if (req.action !== 'feed') return { ok: false, summary: 'Bu mama kabı komutu desteklenmiyor.' };
       try {
         const cmd = this.resolveTuyaCommandDp(tuyaFeeder, /^(manual_feed|feed_num|feed)$/i, /^$/, portions);
+        this.lastFeedAttempt = this.now();
         const result = await this.tuyaRequest(sl, 'POST',
           `/v1.1/m/thing/${encodeURIComponent(tuyaFeeder.id)}/commands`, undefined, { commands: [cmd] });
         if (result.result === false) return { ok: false, summary: 'Mama kabı komutu kabul etmedi.' };

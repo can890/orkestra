@@ -4405,7 +4405,10 @@ export class HeySovraService {
     // Bekleyen güvenlik onayı varsa kullanıcının kısa Türkçe sesli onay/red yanıtını doğrudan işle.
     const pendingConfirm = this.safetyGate.getPending(channel);
     if (pendingConfirm) {
-      const voiceConfirmDecision = detectConfirmationVoiceReply(text);
+      const voiceConfirmDecision = detectConfirmationVoiceReply(text, pendingConfirm.actionType);
+      if (pendingConfirm.actionType === 'pet_feed' && !voiceConfirmDecision) {
+        this.safetyGate.consume(channel, pendingConfirm.id);
+      }
       if (voiceConfirmDecision) {
         const consumed = this.safetyGate.consume(channel, pendingConfirm.id);
         const conv = this.getActiveConversation(channel);

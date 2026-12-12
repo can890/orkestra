@@ -693,6 +693,7 @@ function SmartHomeSection({ disabled }: { disabled: boolean }) {
   } | null>(null);
 
   const [smartLifeCode, setSmartLifeCode] = useState('');
+  const [feederName, setFeederName] = useState('');
   const [stToken, setStToken] = useState('');
   const [ghClientId, setGhClientId] = useState('');
   const [ghClientSecret, setGhClientSecret] = useState('');
@@ -956,6 +957,28 @@ function SmartHomeSection({ disabled }: { disabled: boolean }) {
   };
 
 
+  const connectFeeder = async () => {
+    setBusy(true);
+    setFeedback(null);
+    try {
+      const client = await getHeySovraClient();
+      const result = await client.smartHomeConfigureIcsee({ enabled: true, name: feederName.trim() });
+      if (!mountedRef.current) return;
+      if (result.ok && result.state) {
+        setState(result.state);
+        setActiveSetup(null);
+      }
+      setFeedback({
+        tone: result.ok ? 'ok' : 'error',
+        text: result.summary || result.error || 'Kestirme bulunamadı.',
+      });
+    } catch {
+      setFeedback({ tone: 'error', text: 'Mac’teki kestirmeye erişilemedi.' });
+    } finally {
+      if (mountedRef.current) setBusy(false);
+    }
+  };
+
   const disconnectProvider = async (provider: HeySovraSmartHomeProviderId) => {
     setBusy(true);
     setFeedback(null);
@@ -1024,11 +1047,23 @@ function SmartHomeSection({ disabled }: { disabled: boolean }) {
                   <div className="font-medium">{p.label}</div>
                   <div className="text-xs text-muted-foreground">
                     {p.connected
-                      ? `Hesap bağlı · ${p.deviceCount} kayıt${p.accountHint ? ` (${p.accountHint})` : ''}`
+                      ? p.provider === 'icsee'
+                        ? p.accountHint
+                        : `Hesap bağlı · ${p.deviceCount} kayıt${p.accountHint ? ` (${p.accountHint})` : ''}`
                       : 'Bağlı değil'}
                   </div>
                 </div>
                 <div className="flex flex-wrap items-center gap-1.5">
+                  {p.provider === 'icsee' && p.connected && (
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      disabled={busy}
+                      onClick={() => void runAction({ target: 'pet_feeder', action: 'status' })}
+                    >
+                      Kestirmeyi kontrol et
+                    </Button>
+                  )}
                   {p.provider === 'xiaomi' && p.connected && (
                     <>
                       <Button
@@ -1169,6 +1204,34 @@ function SmartHomeSection({ disabled }: { disabled: boolean }) {
                   <p className="text-xs text-muted-foreground">
                     Aynı modelden birden çok kayıt varsa sesli komut, ev ağında tek eşleşme olduğunda çalışır.
                   </p>
+                </div>
+              )}
+              {p.provider === 'icsee' && p.connected && (
+                <p className="text-xs text-muted-foreground">
+                  “Mama ver” dediğinde Sovra onayını bekler. Tek porsiyonluk iCSee komutu çalışır.
+                  Mama seviyesi ve mama çıkışı bu bağlantıda görünmez.
+                </p>
+              )}
+              {p.provider === 'icsee' && !p.connected && activeSetup === 'icsee' && (
+                <div className="space-y-2">
+                  <p className="text-xs text-muted-foreground">
+                    Mac’te iCSee Home → Ben → Sahne yönetimi bölümünde elle besleme için bir porsiyonluk
+                    manuel sahne oluştur. Adını “{feederName.trim() || 'Dobby'} 1 Porsiyon” yapıp Siri’ye ekle.
+                  </p>
+                  <div className="flex flex-wrap gap-2">
+                    <input
+                      aria-label="Mama kabının adı"
+                      placeholder="Cihaz adı"
+                      maxLength={40}
+                      value={feederName}
+                      onChange={(event) => setFeederName(event.target.value)}
+                      className="rounded-md border border-border bg-background px-2.5 py-1.5 text-sm"
+                    />
+                    <Button size="sm" variant="secondary" disabled={busy || !feederName.trim()}
+                      onClick={() => void connectFeeder()}>
+                      Kestirmeyi bağla
+                    </Button>
+                  </div>
                 </div>
               )}
               {activeSetup === 'google_home' && p.provider === 'google_home' && !p.connected && (

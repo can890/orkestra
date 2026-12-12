@@ -170,6 +170,7 @@ export type CommandHubPersistedReminder = {
 };
 
 export type CommandHubConfirmationPayload = {
+  readonly feeding?: { readonly deviceId: string; readonly portions: number };
   readonly action: CommandHubActionName;
   readonly args: Record<string, unknown>;
 };
@@ -705,21 +706,36 @@ export class HeySovraCommandHub {
     options?: { bypassConfirmation?: boolean }
   ): Promise<CommandHubExecutionResult> {
     const bypass = options?.bypassConfirmation === true;
-    const effectiveActionType = this.resolveRiskActionType(call);
+    let feeding: CommandHubConfirmationPayload['feeding'];
+    let feedingQuestion: string | undefined;
+    if (call.action === 'smart_home_control' &&
+        ['pet_feeder', 'feeder', 'mama_kabi'].includes(readStringArg(call.args, 'target', 'device', 'kind').toLowerCase()) &&
+        ['feed', 'mama'].includes(readStringArg(call.args, 'action', 'command', 'operation').toLowerCase())) {
+      const count = readNumberArg(call.args, 'portions', 'count');
+      if (count === undefined && (call.args.portions != null || call.args.count != null)) {
+        return { ok: false, summary: 'Porsiyon sayısını anlayamadım. Mama verilmedi.', stopLoop: true };
+      }
+      const portions = count ?? 1;
+      const ready = await this.ecosystem.smartHome.prepareFeeding(portions, readStringArg(call.args, 'deviceName'));
+      if (!ready.ok) return { ...ready, stopLoop: true };
+      feeding = { deviceId: ready.deviceId, portions };
+      feedingQuestion = ready.summary;
+    }
+    const effectiveActionType = feeding ? 'pet_feed' : this.resolveRiskActionType(call);
 
     if (
       !bypass &&
       requiresSafetyConfirmation(effectiveActionType, {
-        requiresConfirmation: call.requiresConfirmation,
+        requiresConfirmation: Boolean(feeding) || call.requiresConfirmation,
       })
     ) {
-      const summary = this.describePendingAction(call, context);
+      const summary = feedingQuestion ?? this.describePendingAction(call, context);
       const record = this.deps.safetyGate.queue({
         channel: context.channel,
         actionType: effectiveActionType,
         summary,
         question: buildConfirmationQuestion(summary),
-        payload: { action: call.action, args: call.args },
+        payload: { action: call.action, args: call.args, ...(feeding ? { feeding } : {}) },
       });
       return {
         ok: true,
@@ -1229,6 +1245,11 @@ export class HeySovraCommandHub {
     record: PendingConfirmationRecord<CommandHubConfirmationPayload>,
     projects: ReadonlyArray<{ readonly id: string; readonly name: string }>
   ): Promise<CommandHubExecutionResult> {
+    if (record.actionType === 'pet_feed' && record.payload.feeding) {
+      const { deviceId, portions } = record.payload.feeding;
+      const result = await this.ecosystem.smartHome.confirmFeeding(deviceId, portions);
+      return { ...result, stopLoop: true };
+    }
     return this.executeAction(
       {
         action: record.payload.action,

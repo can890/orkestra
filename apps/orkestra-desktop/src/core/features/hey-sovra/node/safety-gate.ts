@@ -165,8 +165,16 @@ function containsWholePhrase(normalized: string, phrase: string): boolean {
  * Kullanıcının sesli veya yazılı yanıtının bekleyen güvenlik onayı için
  * olumlu mu (`approve`), olumsuz mu (`reject`), yoksa ilgisiz mi (`null`) olduğunu belirler.
  */
-export function detectConfirmationVoiceReply(text: string): SafetyConfirmationVoiceDecision {
+export function detectConfirmationVoiceReply(text: string, actionType?: string): SafetyConfirmationVoiceDecision {
   const normalized = foldTurkishText(text);
+  // “Evet ama mama verme” ve konu değişikliği gibi ifadeler besleme onayı değildir.
+  if (actionType === 'pet_feed') {
+    if (/^(?:evet(?: (?:mama ver|ver|onayliyorum))?|onayla|onayliyorum)$/.test(normalized)) {
+      return 'approve';
+    }
+    if (/\b(?:hayir|iptal|vazgec|verme|besleme|dur|yapma)\b/.test(normalized)) return 'reject';
+    return null;
+  }
   if (!normalized) return null;
   const words = normalized.split(' ').filter(Boolean);
   if (words.length === 0 || words.length > MAX_CONFIRMATION_REPLY_WORDS) {
