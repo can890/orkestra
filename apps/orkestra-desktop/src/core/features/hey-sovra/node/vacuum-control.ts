@@ -703,6 +703,7 @@ export function parseMiotVacuumSpecJson(
         if (
           !waterLevel &&
           (propName === 'water-level' ||
+            propName === 'water-state' ||
             propName === 'mop-water-output' ||
             propName === 'water-grade' ||
             desc.includes('water level') ||
@@ -1327,7 +1328,7 @@ export class HeySovraVacuumController {
   }
 
   private async loadConfig(): Promise<VacuumStoredConfig | null> {
-    if (this.cachedConfig !== undefined) return this.cachedConfig;
+    if (this.cachedConfig) return this.cachedConfig;
     try {
       const raw = await readFile(this.storePath, 'utf8');
       const parsed = JSON.parse(raw) as Partial<VacuumStoredConfig>;
@@ -1349,9 +1350,8 @@ export class HeySovraVacuumController {
         return this.cachedConfig;
       }
     } catch {
-      // Henüz kayıtlı süpürge yok.
+      // Henüz kayıtlı süpürge yok; null önbelleğe alınmaz ki dışarıdan yazılırsa hemen görülsün.
     }
-    this.cachedConfig = null;
     return null;
   }
 
