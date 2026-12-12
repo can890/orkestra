@@ -218,7 +218,6 @@ export type StoredHaierDevice = {
 
 export type StoredHaierHonConfig = {
   readonly email: string;
-  readonly password: string;
   readonly mobileId: string;
   readonly sessionId?: string;
   readonly codeVerifier?: string;
@@ -1804,7 +1803,7 @@ export class HeySovraSmartHomeController {
 
   private async authenticateHaierHon(
     email: string,
-    password: string,
+    password: string | undefined,
     existing?: { sessionId?: string; codeVerifier?: string }
   ): Promise<{
     sessionId: string;
@@ -1853,6 +1852,10 @@ export class HeySovraSmartHomeController {
       if (renewed) return renewed;
     }
 
+    if (!password) {
+      throw new Error('hOn oturumu yenilenemedi. Ayarlardan hOn hesabına yeniden giriş yap.');
+    }
+
     // Tam CIAM PKCE girişi
     const codeVerifier = randomBytes(64).toString('base64url');
     const codeChallenge = createHash('sha256').update(codeVerifier, 'utf8').digest('base64url');
@@ -1861,11 +1864,13 @@ export class HeySovraSmartHomeController {
       password,
       code_challenge: codeChallenge,
     });
+    // Yetkilendirme adresi kimlik bilgisi içeriyor. Hata metnine veya yönlendirmeye taşıma.
     const authRes = await fetchWithTimeout(
       this.fetchFn,
       `${HAIER_HON_API_URL}/ciam/authorize?${qs.toString()}`,
-      { method: 'GET', headers: baseHeaders }
-    );
+      { method: 'GET', headers: baseHeaders, redirect: 'error' }
+    ).catch(() => null);
+    if (!authRes) throw new Error('hOn giriş hizmetine erişilemedi.');
     if (authRes.status === 401) {
       throw new Error('Haier hOn e-posta veya şifresi hatalı.');
     }
@@ -1965,9 +1970,16 @@ export class HeySovraSmartHomeController {
           };
         });
 
+      if (!devices.some((d) => d.kind === 'washer' || d.kind === 'dryer' || d.kind === 'dishwasher')) {
+        return {
+          ok: false,
+          error: rawAppliances.length
+            ? 'hOn hesabında uyumlu bir makine bulunamadı.'
+            : 'hOn makine listesi alınamadı. Cihazların kayıtlı olduğu hesabı kontrol et.',
+        };
+      }
       const stored: StoredHaierHonConfig = {
         email,
-        password,
         mobileId,
         sessionId: tokens.sessionId,
         codeVerifier: tokens.codeVerifier,
@@ -2004,12 +2016,14 @@ export class HeySovraSmartHomeController {
     ) {
       return cfg;
     }
-    const tokens = await this.authenticateHaierHon(cfg.email, cfg.password, {
+    const tokens = await this.authenticateHaierHon(cfg.email, undefined, {
       sessionId: cfg.sessionId,
       codeVerifier: cfg.codeVerifier,
     });
     const next: StoredHaierHonConfig = {
-      ...cfg,
+      email: cfg.email,
+      mobileId: cfg.mobileId,
+      devices: cfg.devices,
       sessionId: tokens.sessionId,
       codeVerifier: tokens.codeVerifier,
       idToken: tokens.idToken,

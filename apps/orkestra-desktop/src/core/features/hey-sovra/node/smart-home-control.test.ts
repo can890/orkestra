@@ -1,4 +1,4 @@
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -304,18 +304,43 @@ describe('HeySovraSmartHomeController integrations', () => {
       return new Response('{}', { status: 404 });
     }) as unknown as typeof fetch;
 
-    const controller = new HeySovraSmartHomeController({ storePath, fetchFn });
+    let now = Date.now();
+    const controller = new HeySovraSmartHomeController({ storePath, fetchFn, now: () => now });
     const conn = await controller.connectHaierHon({ email: 'selim@example.com', password: 'secret' });
     expect(conn.ok).toBe(true);
     expect(conn.state?.devices).toHaveLength(2);
+    expect(JSON.parse(await readFile(storePath, 'utf8')).haierHon).not.toHaveProperty('password');
+    now += 8 * 3600_000;
 
     const status = await controller.execute({ target: 'washer', action: 'status' });
     expect(status.ok).toBe(true);
     expect(status.summary).toContain('42 dakika');
+    expect(vi.mocked(fetchFn).mock.calls.filter(([url]) => String(url).includes('/ciam/authorize'))).toHaveLength(1);
+    expect(vi.mocked(fetchFn).mock.calls.filter(([url]) => String(url).includes('/ciam/token'))).toHaveLength(2);
 
     const pause = await controller.execute({ target: 'washer', action: 'pause' });
     expect(pause.ok).toBe(false);
     expect(pause.summary).toContain('uzaktan kontrol');
+  });
+
+  it('does not mark an empty hOn account as paired', async () => {
+    const fetchFn = vi.fn(async (url: string) => {
+      if (url.includes('/ciam/authorize')) return Response.json({ session_id: 'sample' });
+      if (url.includes('/ciam/token')) return Response.json({ tokens: { id_token: 'a', cognito_token: 'b' } });
+      return Response.json({ payload: { appliances: [] } });
+    }) as unknown as typeof fetch;
+    const controller = new HeySovraSmartHomeController({ storePath, fetchFn });
+    const result = await controller.connectHaierHon({ email: 'sample@example.com', password: 'example' });
+    expect(result.ok).toBe(false);
+    expect((await controller.getState()).providers.find((p) => p.provider === 'haier_hon')?.connected).toBe(false);
+  });
+
+  it('does not expose hOn authorization URLs when a network error includes the URL', async () => {
+    const fetchFn = vi.fn(async (url: string) => { throw new Error(url); }) as unknown as typeof fetch;
+    const controller = new HeySovraSmartHomeController({ storePath, fetchFn });
+    const result = await controller.connectHaierHon({ email: 'sample@example.com', password: 'example' });
+    expect(result.ok).toBe(false);
+    expect(result.error).not.toContain('example');
   });
 
   it('connects Beko HomeWhiz and decodes dishwasher shadow remaining time', async () => {
