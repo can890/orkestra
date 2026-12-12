@@ -870,6 +870,47 @@ describe('remote background job tracking and host watchdog re-evaluation', () =>
       stopWatchdog();
     }
   });
+
+  it('invokes reapAutoScaled on every tick even when the main AI VM is stopped', async () => {
+    vi.useFakeTimers();
+    const stateFile = createIsolatedStateFile();
+    writeFileSync(
+      stateFile,
+      JSON.stringify({
+        ownerPid: process.pid,
+        status: {
+          phase: 'stopped',
+          aiStatus: 'stopped',
+          activeSession: false,
+          serverHealthy: false,
+          updatedAt: Date.now(),
+        },
+      }),
+      'utf8'
+    );
+    expect(getColabQwenStatus().activeSession).toBe(false);
+
+    const reapAutoScaled = vi.fn(async () => ['sovra-yedek-1']);
+    const inspectRemoteActivity = vi.fn(async () => null);
+    const stopWatchdog = startColabWatchdog({
+      intervalMs: 1_000,
+      deps: {
+        reapAutoScaled,
+        inspectRemoteActivity,
+      },
+    });
+
+    try {
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(reapAutoScaled).toHaveBeenCalledTimes(1);
+      expect(inspectRemoteActivity).not.toHaveBeenCalled();
+
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(reapAutoScaled).toHaveBeenCalledTimes(2);
+    } finally {
+      stopWatchdog();
+    }
+  });
 });
 
 describe('immediate starting state on startColabComputeVm and startColabAiEngine', () => {
@@ -969,6 +1010,59 @@ describe('config persistence, clamping, and legacy state hydration', () => {
     expect(lowClamped.aiIdleTimeoutMinutes).toBe(720);
   });
 
+  it('caps computeIdleTimeoutMinutes at 10m for auto-scaled work slots while pushing full timeout to manual slots', async () => {
+    const stateFile = createIsolatedStateFile();
+    const workFile = join(join(stateFile, '..'), 'work-slot.json');
+    const prevWorkFile = process.env.SOVRA_COLAB_WORK_STATE_FILE;
+    process.env.SOVRA_COLAB_WORK_STATE_FILE = workFile;
+
+    try {
+      writeColabWorkSlotStatus(
+        { active: true, phase: 'running', session: 'sovra-is', machine: 'T4_HM', autoScaled: false },
+        'sovra-is'
+      );
+      writeColabWorkSlotStatus(
+        {
+          active: true,
+          phase: 'running',
+          session: 'sovra-yedek-1',
+          machine: 'L4',
+          autoScaled: true,
+        },
+        'sovra-yedek-1'
+      );
+
+      const pushGuardianConfig = vi.fn(async () => true);
+      await updateColabComputeConfig(
+        { computeIdleTimeoutMinutes: 120, aiIdleTimeoutMinutes: 180 },
+        { pushGuardianConfig }
+      );
+
+      expect(pushGuardianConfig).toHaveBeenCalledWith(expect.any(String), 'sovra-is', {
+        computeIdleTimeoutMinutes: 120,
+        aiIdleTimeoutMinutes: 180,
+      });
+      expect(pushGuardianConfig).toHaveBeenCalledWith(expect.any(String), 'sovra-yedek-1', {
+        computeIdleTimeoutMinutes: 10,
+        aiIdleTimeoutMinutes: 180,
+      });
+
+      // Kullanıcı 10 dakikanın altında bir değer seçerse (ör. 5 dk) yedek makine de ona düşer.
+      pushGuardianConfig.mockClear();
+      await updateColabComputeConfig(
+        { computeIdleTimeoutMinutes: 5, aiIdleTimeoutMinutes: 60 },
+        { pushGuardianConfig }
+      );
+      expect(pushGuardianConfig).toHaveBeenCalledWith(expect.any(String), 'sovra-yedek-1', {
+        computeIdleTimeoutMinutes: 5,
+        aiIdleTimeoutMinutes: 60,
+      });
+    } finally {
+      if (prevWorkFile === undefined) delete process.env.SOVRA_COLAB_WORK_STATE_FILE;
+      else process.env.SOVRA_COLAB_WORK_STATE_FILE = prevWorkFile;
+    }
+  });
+
   it('tracks compute jobs and activity timestamps cleanly', () => {
     createIsolatedStateFile();
     const t1 = 1_700_000_100_000;
@@ -1030,6 +1124,8 @@ describe('registry exports', () => {
     }
     expect(agentsRegistry.DEFAULT_COMPUTE_IDLE_MINUTES).toBe(120);
     expect(agentsRegistry.DEFAULT_AI_IDLE_MINUTES).toBe(120);
+    expect(agentsRegistry.AUTO_SCALE_VM_GUARD_IDLE_MINUTES).toBe(10);
+    expect(agentsRegistry.AUTO_SCALE_IDLE_GRACE_MS).toBe(10 * 60_000);
   });
 });
 

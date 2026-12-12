@@ -30,6 +30,11 @@ Compact, durable engineering invariants — keep additions concise and non-dupli
    - Any synchronous state-file reader injected into `SessionCell` hidden context must skip default home paths under `VITEST` unless an explicit env-var override is set.
    - Any new `remote-surface.ts` procedure must be mirrored simultaneously in mobile `wire-client.ts` and `agents/architecture/remote-access.md`.
 
+4. **Auto-Scaled Burst Worker 10-Minute Shutdown Guardrails**
+   - Run `reapAutoScaled` inside `startColabWatchdog` BEFORE the `if (!status.activeSession)` early exit so burst workers are always reaped even when the main AI VM is stopped.
+   - Cap `computeIdleTimeoutMinutes` at `AUTO_SCALE_IDLE_TIMEOUT_MINUTES` (`10`) for `autoScaled: true` slots inside both `updateColabComputeConfig` and `pushIdleConfigToWorkSlots` so manual 120m updates never overwrite a burst worker's VM guardian.
+   - Preserve `idleSince` across transient primary-slot pressure and reconcile self-stopped VMs via `refreshWorkSlots` when SSH returns `null` after idle grace.
+
 ## Hey Sovra TV Sesi Filtreleme & Konuşmacı Kilidi
 
 1. **Streaming Dikte Sonunda PCM16 Tamponunu Koru**
@@ -82,3 +87,14 @@ Compact, durable engineering invariants — keep additions concise and non-dupli
 
 2. **Canlı Konu ve Liste Yordamlarında Sır ve Yerel Yol Temizliği**
    - Uzak erişime açılan canlı konularda (`sourceControl.repository.model.remotes`, `logHealth.report.report`) ve liste yordamlarında (`machines.getMachines`, `mediaStudio.listGallery`) hem ilk `snapshot` hem akan `subscribe` deltaları üzerinde gömülü URL kimlik bilgileri (`user:token@`), SSH sırları ve ham yerel disk yolları soyulmalıdır.
+
+## Hey Sovra Çoklu Cihaz TV Filtresi & Siri Arayüzü
+
+1. **Restricted Remote Allowlists vs Fail-Open Speaker Checks**
+   - Missing `heySovra.verifySpeaker` from `REMOTE_HEY_SOVRA_PROCEDURES` and `REMOTE_HEY_SOVRA_WATCH_PROCEDURES` caused phone (`HeySovraHostRpc`) and watch (`WatchHostRpc`) speaker checks to fail silently and fail-open (`return true`), letting TV audio pass as the owner. Always verify remote procedure allowlist parity across both restricted surfaces and `agents/architecture/remote-access.md` for every fail-open security/audio check.
+
+2. **No AGC or PCM-Free Dictation Bypasses Under Speaker Lock**
+   - Chromium `autoGainControl: true` amplifies quiet background TV during auto-relisten, and Android `SpeechRecognizer` yields no raw PCM (`lastUtterancePcm = null`), silently bypassing speaker lock when unlocked. Disable AGC when `verifySpeakerChunk` is active, disable unverified `SpeechRecognizer` bypasses when speaker lock is enabled, gate wake overlays on speaker claim, and block streaming text from confirming speech before speaker verification.
+
+3. **Frameless Electron Floating Controls & Free-Drag Coordinates**
+   - Placing an in-app orb near the top edge (`y < 52px`) without `WebkitAppRegion: 'no-drag'` lets Electron's draggable titlebar swallow clicks, and hover-offset shifts dodge the pointer. Keep floating controls below a `52px` top inset with explicit `no-drag`, persist free placement as viewport ratios `(xRatio, yRatio)` with legacy edge migration, and never shift interactive triggers away on hover.

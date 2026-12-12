@@ -53,7 +53,11 @@ import {
   type ColabHardwareInfo,
   type RemoteComputeActivity,
 } from './ssh';
-import { clearMainSharedWork, readColabWorkSlots } from './work-slot-state';
+import {
+  AUTO_SCALE_IDLE_TIMEOUT_MINUTES,
+  clearMainSharedWork,
+  readColabWorkSlots,
+} from './work-slot-state';
 
 export { COLAB_MACHINE_IDS, colabMachineDisplayName, isAiCapableColabMachine } from './machines';
 
@@ -322,6 +326,7 @@ export interface ColabWatchdogDeps {
   }) => Promise<boolean>;
   stopAiEngine: () => Promise<ColabQwenStatus>;
   stopVm: () => Promise<ColabQwenStatus>;
+  reapAutoScaled?: () => Promise<string[]>;
   now: () => number;
 }
 
@@ -1793,8 +1798,12 @@ export async function ensureColabVmGuardian(options?: {
 }
 
 export async function updateColabComputeConfig(
-  patch: Partial<ColabComputeConfig>
+  patch: Partial<ColabComputeConfig>,
+  deps?: {
+    pushGuardianConfig?: typeof pushColabVmGuardianConfigViaSsh;
+  }
 ): Promise<ColabQwenStatus> {
+  const pushGuardianConfig = deps?.pushGuardianConfig ?? pushColabVmGuardianConfigViaSsh;
   const current = getColabQwenStatus();
   const existingConfig = readComputeConfigFromDisk();
   const nextConfig = normalizeComputeConfig(patch, existingConfig);
@@ -1811,21 +1820,32 @@ export async function updateColabComputeConfig(
     computeIdleTimeoutMinutes: nextConfig.computeIdleTimeoutMinutes,
     aiIdleTimeoutMinutes: nextConfig.aiIdleTimeoutMinutes,
   };
-  // Açık çalışma alanlarının bekçileri de yeni süreleri hemen kullansın.
+  // Açık çalışma alanlarının bekçileri de yeni süreleri hemen kullansın (otomatik yedek makineler
+  // 10 dakikalık tavanı asla aşmaz).
   const workPushes = readColabWorkSlots()
     .slots.filter((slot) => slot.active && slot.session !== mainSession())
-    .map((slot) =>
-      pushColabVmGuardianConfigViaSsh(
+    .map((slot) => {
+      const slotIdle =
+        slot.autoScaled === true
+          ? {
+              ...idle,
+              computeIdleTimeoutMinutes: Math.min(
+                idle.computeIdleTimeoutMinutes,
+                AUTO_SCALE_IDLE_TIMEOUT_MINUTES
+              ),
+            }
+          : idle;
+      return pushGuardianConfig(
         resolveColabAccountBinary(slot.account, resolveColabBinary()),
         slot.session,
-        idle
-      ).catch(() => false)
-    );
+        slotIdle
+      ).catch(() => false);
+    });
 
   if (current.activeSession) {
     const colabBin = mainColabBinary();
     const [pushed] = await Promise.all([
-      pushColabVmGuardianConfigViaSsh(colabBin, mainSession(), idle).catch(() => false),
+      pushGuardianConfig(colabBin, mainSession(), idle).catch(() => false),
       ...workPushes,
     ]);
     if (pushed && !nextStatus.vmGuardActive) {
@@ -3365,6 +3385,11 @@ export function startColabWatchdog(options: ColabWatchdogOptions = {}): () => vo
     if (stopped || tickRunning) return;
     tickRunning = true;
     try {
+      if (options.deps?.reapAutoScaled) {
+        await options.deps.reapAutoScaled().catch(() => []);
+        if (stopped) return;
+      }
+
       let status = getColabQwenStatus();
       if (!status.activeSession || isBusyPhase(status.phase)) return;
 

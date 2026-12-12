@@ -99,7 +99,7 @@ afterEach(() => {
 });
 
 describe('HeySovraOrb mobile edge dock and logo', () => {
-  it('renders the real Sovra logo in peek state by default and keeps it visible with active ring', () => {
+  it('renders the real Sovra logo fully visible by default and keeps it visible with active ring', () => {
     const idleHtml = renderToStaticMarkup(
       <HeySovraOrb
         inChat={false}
@@ -112,7 +112,7 @@ describe('HeySovraOrb mobile edge dock and logo', () => {
       />
     );
     expect(idleHtml).toContain('data-dock-edge="right"');
-    expect(idleHtml).toContain('data-peek-state="peek"');
+    expect(idleHtml).toContain('data-peek-state="visible"');
     expect(idleHtml).toContain('class="hey-sovra-orb-logo"');
     expect(idleHtml).toContain('<img ');
     expect(idleHtml).not.toContain('hey-sovra-orb-ring');
@@ -134,16 +134,16 @@ describe('HeySovraOrb mobile edge dock and logo', () => {
     expect(activeHtml).toContain('class="hey-sovra-orb-logo"');
   });
 
-  it('tucks ~42% into the docked edge when idle and springs fully inside when revealed', () => {
+  it('keeps the orb fully visible inside both edges without clipping into screen borders', () => {
     const viewport = { width: 390, height: 844 };
 
-    const rightPeek = resolveMobileOrbCoords({
+    const rightIdle = resolveMobileOrbCoords({
       position: { edge: 'right', ratioY: 0.72 },
       viewport,
       inChat: false,
       revealed: false,
     });
-    expect(rightPeek.x).toBe(390 - HEY_SOVRA_MOBILE_ORB_SIZE + 20);
+    expect(rightIdle.x).toBe(390 - HEY_SOVRA_MOBILE_ORB_SIZE - HEY_SOVRA_MOBILE_REVEAL_GAP);
 
     const rightExpanded = resolveMobileOrbCoords({
       position: { edge: 'right', ratioY: 0.72 },
@@ -153,13 +153,13 @@ describe('HeySovraOrb mobile edge dock and logo', () => {
     });
     expect(rightExpanded.x).toBe(390 - HEY_SOVRA_MOBILE_ORB_SIZE - HEY_SOVRA_MOBILE_REVEAL_GAP);
 
-    const leftPeek = resolveMobileOrbCoords({
+    const leftIdle = resolveMobileOrbCoords({
       position: { edge: 'left', ratioY: 0.5 },
       viewport,
       inChat: false,
       revealed: false,
     });
-    expect(leftPeek.x).toBe(-20);
+    expect(leftIdle.x).toBe(HEY_SOVRA_MOBILE_REVEAL_GAP);
 
     const leftExpanded = resolveMobileOrbCoords({
       position: { edge: 'left', ratioY: 0.5 },
@@ -255,7 +255,7 @@ describe('HeySovraOrb mobile edge dock and logo', () => {
     });
     expect(button.classList.contains('is-dragging')).toBe(true);
     expect(button.style.transition).toBe('none');
-    expect(button.style.transform).toBe('translate3d(226.5px, 396.25px, 0) scale(1.05)');
+    expect(button.style.transform).toBe('translate3d(224.5px, 394.25px, 0) scale(1.05)');
     const rendersAfterDragStart = renderCount;
     expect(rendersAfterDragStart).toBe(rendersBeforeDrag + 1);
 
@@ -295,7 +295,7 @@ describe('HeySovraOrb mobile edge dock and logo', () => {
       window.dispatchEvent(createPointerEvent('pointermove', { clientX: 90.5, clientY: 320.5 }));
     });
     expect(button.style.transition).toBe('none');
-    expect(button.style.transform).toBe('translate3d(66.5px, 296.5px, 0) scale(1.05)');
+    expect(button.style.transform).toBe('translate3d(64.5px, 294.5px, 0) scale(1.05)');
 
     act(() => {
       window.dispatchEvent(createPointerEvent('pointerup', { clientX: 90.5, clientY: 320.5 }));
@@ -332,7 +332,7 @@ describe('HeySovraOrb mobile edge dock and logo', () => {
       );
     });
     expect(button.style.transition).toBe('none');
-    expect(button.style.transform).toBe('translate3d(50.5px, 296.5px, 0) scale(1.05)');
+    expect(button.style.transform).toBe('translate3d(48.5px, 294.5px, 0) scale(1.05)');
 
     act(() => {
       button.dispatchEvent(
@@ -526,11 +526,22 @@ describe('HeySovraAssistant announcements and task completion toggle', () => {
     });
     expect(playedUrls).toHaveLength(1);
 
-    // Çekmeceyi aç ve "Biten cevapları otomatik söyle" anahtarını kapat.
+    // Çekmeceyi aç: ayarlar varsayılan olarak gizli, üst çubuktaki Ayarlar düğmesiyle açılır.
     const orb = activeHost.querySelector('button.hey-sovra-orb');
     expect(orb).not.toBeNull();
     await act(async () => {
       orb?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      await Promise.resolve();
+    });
+
+    expect(activeHost.querySelector('.hey-sovra-settings-drawer')).toBeNull();
+    expect(activeHost.querySelector('.hey-sovra-live-orb')).not.toBeNull();
+    const settingsBtn = activeHost.querySelector(
+      'button[aria-label="Ayarlar"]'
+    ) as HTMLButtonElement | null;
+    expect(settingsBtn).not.toBeNull();
+    await act(async () => {
+      settingsBtn?.click();
       await Promise.resolve();
     });
 
@@ -620,6 +631,16 @@ describe('HeySovraAssistant announcements and task completion toggle', () => {
     const orb = host.querySelector('button.hey-sovra-orb') as HTMLButtonElement | null;
     await act(async () => {
       orb?.click();
+      await Promise.resolve();
+    });
+
+    // Ayarlar çekmecesini aç
+    const settingsToggle = host.querySelector(
+      'button[aria-label="Ayarlar"]'
+    ) as HTMLButtonElement | null;
+    expect(settingsToggle).not.toBeNull();
+    await act(async () => {
+      settingsToggle?.click();
       await Promise.resolve();
     });
 
@@ -886,6 +907,17 @@ describe('HeySovraAssistant announcements and task completion toggle', () => {
     const orb = activeHost.querySelector('button.hey-sovra-orb') as HTMLButtonElement | null;
     await act(async () => {
       orb?.click();
+      await Promise.resolve();
+    });
+
+    // Üstte göster izni eksikse Ayarlar düğmesinde uyarı noktası görünür, açılınca izin düğmesi çıkar.
+    expect(activeHost.querySelector('.hey-sovra-icon-alert-dot')).not.toBeNull();
+    const settingsToggle = activeHost.querySelector(
+      'button[aria-label="Ayarlar"]'
+    ) as HTMLButtonElement | null;
+    expect(settingsToggle).not.toBeNull();
+    await act(async () => {
+      settingsToggle?.click();
       await Promise.resolve();
     });
 
@@ -2289,6 +2321,108 @@ describe('HeySovraAssistant announcements and task completion toggle', () => {
     const assistantBubbles = activeHost.querySelectorAll('.hey-sovra-bubble.is-assistant');
     expect(assistantBubbles).toHaveLength(1);
     expect(assistantBubbles[0]?.textContent).toContain(finalText);
+
+    delete (window as unknown as { SovraHeySovra?: unknown }).SovraHeySovra;
+  });
+
+  it('keeps settings collapsed behind header toggle by default and renders interactive Siri live orb', async () => {
+    const startInAppListen = vi.fn(() => JSON.stringify({ ok: true }));
+    (window as unknown as { SovraHeySovra?: Record<string, unknown> }).SovraHeySovra = {
+      getStatusJson: () =>
+        JSON.stringify({
+          supported: true,
+          enabled: true,
+          running: true,
+          hasMicPermission: true,
+          hasOverlayPermission: true,
+          ignoringBatteryOptimizations: true,
+          speakWhenLocked: true,
+          state: 'listening',
+        }),
+      startInAppListen,
+    };
+
+    const connection: HeySovraConnection = {
+      async call(path) {
+        if (path === 'heySovra.getState') {
+          return {
+            messages: [],
+            conversations: [],
+            settings: {
+              wakeWordEnabled: true,
+              autoSpeakReplies: true,
+              announceTaskCompletions: true,
+              atlasAccessEnabled: true,
+            },
+            busy: false,
+          };
+        }
+        return {};
+      },
+      async attach() {
+        return () => undefined;
+      },
+    };
+
+    activeHost = document.createElement('div');
+    document.body.appendChild(activeHost);
+    activeRoot = createRoot(activeHost);
+
+    await act(async () => {
+      activeRoot?.render(
+        <HeySovraAssistant
+          connection={connection}
+          hosts={[]}
+          connected
+          inChat={false}
+          onOpenConversation={() => undefined}
+        />
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const orb = activeHost.querySelector('button.hey-sovra-orb') as HTMLButtonElement | null;
+    await act(async () => {
+      orb?.click();
+      await Promise.resolve();
+    });
+
+    // Varsayılan açılışta 3 ayar çubuğu gizli, üst Siri şeridi ve yaşayan küre görünür olmalı.
+    expect(activeHost.querySelector('.hey-sovra-siri-strip')).not.toBeNull();
+    expect(activeHost.querySelector('.hey-sovra-settings-drawer')).toBeNull();
+    expect(activeHost.querySelector('.hey-sovra-wake-bar')).toBeNull();
+    expect(activeHost.querySelector('.hey-sovra-announce-bar')).toBeNull();
+    expect(activeHost.querySelector('.hey-sovra-config-card')).toBeNull();
+
+    const liveOrb = activeHost.querySelector('button.hey-sovra-live-orb') as HTMLButtonElement | null;
+    expect(liveOrb).not.toBeNull();
+    await act(async () => {
+      liveOrb?.click();
+      await Promise.resolve();
+    });
+    expect(startInAppListen).toHaveBeenCalledTimes(1);
+
+    // Ayarlar düğmesi ayar çekmecesini açıp kapatmalı.
+    const settingsBtn = activeHost.querySelector(
+      'button[aria-label="Ayarlar"]'
+    ) as HTMLButtonElement | null;
+    expect(settingsBtn?.getAttribute('aria-expanded')).toBe('false');
+    await act(async () => {
+      settingsBtn?.click();
+      await Promise.resolve();
+    });
+    expect(settingsBtn?.getAttribute('aria-expanded')).toBe('true');
+    expect(activeHost.querySelector('.hey-sovra-settings-drawer')).not.toBeNull();
+    expect(activeHost.querySelector('.hey-sovra-wake-bar')).not.toBeNull();
+    expect(activeHost.querySelector('.hey-sovra-announce-bar')).not.toBeNull();
+    expect(activeHost.querySelector('.hey-sovra-config-card')).not.toBeNull();
+
+    await act(async () => {
+      settingsBtn?.click();
+      await Promise.resolve();
+    });
+    expect(activeHost.querySelector('.hey-sovra-settings-drawer')).toBeNull();
 
     delete (window as unknown as { SovraHeySovra?: unknown }).SovraHeySovra;
   });

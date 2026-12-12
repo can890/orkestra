@@ -24,9 +24,10 @@ import { formatAttachmentChip } from './hey-sovra-attachments';
 import {
   clampNumber,
   HEY_SOVRA_ORB_SIZE,
-  HEY_SOVRA_REVEAL_GAP,
+  HEY_SOVRA_TOP_SAFE_MARGIN,
   HeySovraMiniGlyph,
   resolveDockAnchorCenter,
+  resolveNearestEdge,
   type ViewportSize,
 } from './hey-sovra-orb';
 import type {
@@ -96,126 +97,74 @@ const PANEL_VIEWPORT_PAD = 16;
 const PANEL_GAP = 12;
 const PANEL_MAX_WIDTH = 364;
 const PANEL_MAX_HEIGHT = 480;
-const EXPANDED_ORB_CLEARANCE = 168;
+
+type NoDragStyle = React.CSSProperties & {
+  WebkitAppRegion?: 'drag' | 'no-drag';
+};
 
 function computePanelStyle(
   dockPosition: HeySovraDockPosition,
   viewport: ViewportSize
-): React.CSSProperties {
+): NoDragStyle {
   const width = Math.min(PANEL_MAX_WIDTH, Math.max(260, viewport.width - PANEL_VIEWPORT_PAD * 2));
+  const topSafe = HEY_SOVRA_TOP_SAFE_MARGIN;
   const anchor = resolveDockAnchorCenter(dockPosition, viewport);
+  const half = HEY_SOVRA_ORB_SIZE / 2;
+  const orbLeft = anchor.x - half;
+  const orbRight = anchor.x + half;
+  const orbTop = anchor.y - half;
+  const orbBottom = anchor.y + half;
   const maxLeft = Math.max(PANEL_VIEWPORT_PAD, viewport.width - width - PANEL_VIEWPORT_PAD);
 
-  if (dockPosition.edge === 'top') {
-    const top = HEY_SOVRA_REVEAL_GAP + HEY_SOVRA_ORB_SIZE + PANEL_GAP;
+  const spaceLeft = orbLeft - PANEL_GAP - PANEL_VIEWPORT_PAD;
+  const spaceRight = viewport.width - (orbRight + PANEL_GAP) - PANEL_VIEWPORT_PAD;
+  const spaceAbove = orbTop - PANEL_GAP - topSafe;
+  const spaceBelow = viewport.height - (orbBottom + PANEL_GAP) - PANEL_VIEWPORT_PAD;
+
+  // 1) Kürenin soluna veya sağına tam sığıyorsa yatayda yanına aç (ekrandan taşmadan).
+  if (spaceLeft >= width || spaceRight >= width) {
+    const placeLeft =
+      spaceLeft >= width && (spaceRight < width || anchor.x >= viewport.width / 2);
+    const left = placeLeft
+      ? clampNumber(orbLeft - PANEL_GAP - width, PANEL_VIEWPORT_PAD, maxLeft)
+      : clampNumber(orbRight + PANEL_GAP, PANEL_VIEWPORT_PAD, maxLeft);
+
     const maxHeight = Math.min(
       PANEL_MAX_HEIGHT,
-      Math.max(220, viewport.height - top - PANEL_VIEWPORT_PAD)
+      Math.max(220, viewport.height - topSafe - PANEL_VIEWPORT_PAD)
     );
-    const left = clampNumber(anchor.x - width / 2, PANEL_VIEWPORT_PAD, maxLeft);
+    const maxTop = Math.max(topSafe, viewport.height - maxHeight - PANEL_VIEWPORT_PAD);
+    const preferredTop =
+      anchor.y >= viewport.height * 0.62 ? orbBottom - maxHeight : anchor.y - maxHeight * 0.42;
+    const top = clampNumber(preferredTop, topSafe, maxTop);
     return { left, top, width, maxHeight };
   }
 
-  if (dockPosition.edge === 'bottom') {
-    const bottom = HEY_SOVRA_REVEAL_GAP + HEY_SOVRA_ORB_SIZE + PANEL_GAP;
-    const maxHeight = Math.min(
-      PANEL_MAX_HEIGHT,
-      Math.max(220, viewport.height - bottom - PANEL_VIEWPORT_PAD)
-    );
-    const left = clampNumber(anchor.x - width / 2, PANEL_VIEWPORT_PAD, maxLeft);
-    return { left, bottom, width, maxHeight };
-  }
-
-  if (dockPosition.edge === 'left') {
-    if (viewport.width >= EXPANDED_ORB_CLEARANCE + width + PANEL_VIEWPORT_PAD) {
-      const maxHeight = Math.min(
-        PANEL_MAX_HEIGHT,
-        Math.max(220, viewport.height - PANEL_VIEWPORT_PAD * 2)
-      );
-      const top = clampNumber(
-        anchor.y - maxHeight / 2,
-        PANEL_VIEWPORT_PAD,
-        Math.max(PANEL_VIEWPORT_PAD, viewport.height - maxHeight - PANEL_VIEWPORT_PAD)
-      );
-      return {
-        left: clampNumber(EXPANDED_ORB_CLEARANCE, PANEL_VIEWPORT_PAD, maxLeft),
-        top,
-        width,
-        maxHeight,
-      };
-    }
-
-    if (anchor.y >= viewport.height * 0.5) {
-      const orbTop = anchor.y - HEY_SOVRA_ORB_SIZE / 2;
-      const bottom = clampNumber(
-        viewport.height - (orbTop - PANEL_GAP),
-        PANEL_VIEWPORT_PAD,
-        Math.max(PANEL_VIEWPORT_PAD, viewport.height - 240)
-      );
-      const maxHeight = Math.min(
-        PANEL_MAX_HEIGHT,
-        Math.max(220, viewport.height - bottom - PANEL_VIEWPORT_PAD)
-      );
-      return { left: PANEL_VIEWPORT_PAD, bottom, width, maxHeight };
-    }
-
-    const orbBottom = anchor.y + HEY_SOVRA_ORB_SIZE / 2;
-    const top = clampNumber(
-      orbBottom + PANEL_GAP,
-      PANEL_VIEWPORT_PAD,
-      Math.max(PANEL_VIEWPORT_PAD, viewport.height - 240)
-    );
-    const maxHeight = Math.min(
-      PANEL_MAX_HEIGHT,
-      Math.max(220, viewport.height - top - PANEL_VIEWPORT_PAD)
-    );
-    return { left: PANEL_VIEWPORT_PAD, top, width, maxHeight };
-  }
-
-  // Sağ kenar: alt bölgede orb'un hemen üstünde, orta/üst bölgede solunda açılır.
-  if (anchor.y >= viewport.height * 0.62) {
-    const orbTop = anchor.y - HEY_SOVRA_ORB_SIZE / 2;
+  // 2) Dar pencerede veya küre ortadaysa dikeyde daha geniş olan tarafa (üst/alt) aç.
+  const left = clampNumber(anchor.x - width / 2, PANEL_VIEWPORT_PAD, maxLeft);
+  if (spaceAbove >= spaceBelow) {
     const bottom = clampNumber(
       viewport.height - (orbTop - PANEL_GAP),
       PANEL_VIEWPORT_PAD,
-      Math.max(PANEL_VIEWPORT_PAD, viewport.height - 240)
+      Math.max(PANEL_VIEWPORT_PAD, viewport.height - topSafe - 220)
     );
     const maxHeight = Math.min(
       PANEL_MAX_HEIGHT,
-      Math.max(220, viewport.height - bottom - PANEL_VIEWPORT_PAD)
+      Math.max(220, viewport.height - bottom - topSafe)
     );
-    return { left: maxLeft, bottom, width, maxHeight };
+    return { left, bottom, width, maxHeight };
   }
 
-  if (viewport.width >= EXPANDED_ORB_CLEARANCE + width + PANEL_VIEWPORT_PAD) {
-    const maxHeight = Math.min(
-      PANEL_MAX_HEIGHT,
-      Math.max(220, viewport.height - PANEL_VIEWPORT_PAD * 2)
-    );
-    const left = clampNumber(
-      viewport.width - EXPANDED_ORB_CLEARANCE - width,
-      PANEL_VIEWPORT_PAD,
-      maxLeft
-    );
-    const top = clampNumber(
-      anchor.y - maxHeight / 2,
-      PANEL_VIEWPORT_PAD,
-      Math.max(PANEL_VIEWPORT_PAD, viewport.height - maxHeight - PANEL_VIEWPORT_PAD)
-    );
-    return { left, top, width, maxHeight };
-  }
-
-  const orbBottom = anchor.y + HEY_SOVRA_ORB_SIZE / 2;
   const top = clampNumber(
     orbBottom + PANEL_GAP,
-    PANEL_VIEWPORT_PAD,
-    Math.max(PANEL_VIEWPORT_PAD, viewport.height - 240)
+    topSafe,
+    Math.max(topSafe, viewport.height - 240)
   );
   const maxHeight = Math.min(
     PANEL_MAX_HEIGHT,
     Math.max(220, viewport.height - top - PANEL_VIEWPORT_PAD)
   );
-  return { left: maxLeft, top, width, maxHeight };
+  return { left, top, width, maxHeight };
 }
 
 function formatRelativeTimeTr(timestamp: number): string {
@@ -390,18 +339,21 @@ export function HeySovraPanel({
     }
   };
 
-  const panelStyle: React.CSSProperties = {
+  const resolvedCenter = resolveDockAnchorCenter(dockPosition, viewport);
+  const resolvedEdge = resolveNearestEdge(resolvedCenter.x, resolvedCenter.y, viewport);
+  const panelStyle: NoDragStyle = {
     position: 'fixed',
-    zIndex: 40,
+    zIndex: 50,
+    WebkitAppRegion: 'no-drag',
     ...computePanelStyle(dockPosition, viewport),
   };
 
   return (
     <section
       data-testid="hey-sovra-panel"
-      data-dock-edge={dockPosition.edge}
+      data-dock-edge={resolvedEdge}
       aria-label="Hey Sovra mini sohbet paneli"
-      className="hey-sovra-panel-enter fixed z-40 flex flex-col overflow-hidden rounded-[22px] border border-border/80 bg-card/92 text-foreground shadow-[0_20px_54px_rgba(15,23,42,0.28)] backdrop-blur-xl"
+      className="hey-sovra-panel-enter hey-sovra-no-drag fixed z-50 flex flex-col overflow-hidden rounded-[22px] border border-border/80 bg-card/92 text-foreground shadow-[0_20px_54px_rgba(15,23,42,0.28)] backdrop-blur-xl"
       style={panelStyle}
     >
       {/* Üst başlık çubuğu */}

@@ -177,18 +177,23 @@ public final class WakeWordMatcher {
         return MatchResult.noMatch();
     }
 
-    /** Tek başına, kısa söylenip STT'nin "Hey Sovra"yı yarım duyduğu başlangıç sözcükleri. */
+    /** Tek başına, kısa söylenip STT'nin "Hey Sovra"yı yarım duyduğu güçlü hitap ön ekleri. */
     private static final Set<String> NEAR_MISS_HEADS = new HashSet<>(Arrays.asList(
-            "hey", "ey", "he", "hay", "hei", "hee", "e", "en", "ay", "hi", "a"));
+            "hey", "ey", "hay", "hei", "hee", "hi"));
+    /** Tek başına yalnızca gerçekten Sovra'ya özgü (TV'de sık geçen "sonra/sofra" hariç) kelimeler. */
     private static final Set<String> NEAR_MISS_SINGLE = new HashSet<>(Arrays.asList(
-            "sovra", "sonra", "sofra", "savra", "sorva", "sevra", "sobra", "suvra", "sovram",
+            "sovra", "sovvra", "savra", "sorva", "sevra", "sobra", "suvra", "sovram",
+            "sovre", "sopra", "sohra", "zovra",
             "heysovra", "eysovra", "heysonra", "eysonra", "heyson", "eyson", "heysofra"));
+    /** "Hey/Ey" ön ekinden sonra kesilmiş yarım "Sovra" kökleri. */
+    private static final Set<String> NEAR_MISS_TRUNCATED_TAILS = new HashSet<>(Arrays.asList(
+            "son", "sov", "sof", "sovr", "sorv", "sofr"));
 
     /**
-     * Cihaz içi akışlı tanımada kısa ve tek başına söylenen bir ifadenin (ör. "Ey son", "En son",
-     * "Sonra") yarım duyulmuş "Hey Sovra" olup olmadığını söyler. Yalnız konuşmanın tamamı en
-     * fazla iki sözcükse kullanılır; çağıran ayrıca ifadenin kısa ve sessizlikle çevrili
-     * olduğunu doğrular.
+     * Cihaz içi akışlı tanımada kısa ve tek başına söylenen bir ifadenin (ör. "Ey son", "Hey son",
+     * "Sovra", "Ey sonra") yarım duyulmuş "Hey Sovra" olup olmadığını söyler. TV'de sık geçen
+     * tekil gündelik Türkçe kelimeleri ("sonra", "sofra") ve belirsiz iki kelimelik kalıpları
+     * ("en son", "a so...", "e sonra") reddeder.
      */
     public static boolean isIsolatedNearMissWake(String transcript) {
         if (transcript == null) return false;
@@ -196,12 +201,13 @@ public final class WakeWordMatcher {
         if (tokens.isEmpty() || tokens.size() > 2) return false;
         if (tokens.size() == 1) {
             String only = tokens.get(0).norm;
+            if (AMBIGUOUS_SOVRA_TOKENS.contains(only)) return false;
             return NEAR_MISS_SINGLE.contains(only) || isSovraToken(only);
         }
         String first = tokens.get(0).norm;
         String second = tokens.get(1).norm;
         if (!NEAR_MISS_HEADS.contains(first)) return false;
-        return second.startsWith("so") && second.length() >= 3 && second.length() <= 6;
+        return NEAR_MISS_TRUNCATED_TAILS.contains(second) || isSovraToken(second);
     }
 
     /** Cümle ortasında belirsiz "sonra / sofra" varyantlarını kabul eden güçlü hitap ön ekleri. */

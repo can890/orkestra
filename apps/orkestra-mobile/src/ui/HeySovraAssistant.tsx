@@ -63,6 +63,7 @@ import {
   HistoryIcon,
   MicIcon,
   RotateCcwIcon,
+  SettingsIcon,
   SquareStopIcon,
   VolumeIcon,
   XIcon,
@@ -81,9 +82,9 @@ const BUSY_SAFETY_TIMEOUT_MS = 32_000;
 const NATIVE_MIC_START_TIMEOUT_MS = 4_500;
 
 export const HEY_SOVRA_MOBILE_DOCK_STORAGE_KEY = 'hey-sovra-mobile-dock-v2';
-export const HEY_SOVRA_MOBILE_ORB_SIZE = 48;
-export const HEY_SOVRA_MOBILE_PEEK_RATIO = 0.42;
-export const HEY_SOVRA_MOBILE_REVEAL_GAP = 10;
+export const HEY_SOVRA_MOBILE_ORB_SIZE = 52;
+export const HEY_SOVRA_MOBILE_PEEK_RATIO = 0;
+export const HEY_SOVRA_MOBILE_REVEAL_GAP = 12;
 export const HEY_SOVRA_MOBILE_DRAG_THRESHOLD_PX = 8;
 
 export const MOBILE_ORB_SNAP_TRANSITION = 'transform 360ms cubic-bezier(0.22, 1, 0.36, 1)';
@@ -149,22 +150,18 @@ export function resolveMobileOrbCoords(options: {
   inChat: boolean;
   revealed: boolean;
 }): { x: number; y: number } {
-  const { position, viewport, inChat, revealed } = options;
+  const { position, viewport, inChat } = options;
   const size = HEY_SOVRA_MOBILE_ORB_SIZE;
-  const peekOffset = Math.round(size * HEY_SOVRA_MOBILE_PEEK_RATIO);
   const bottomSafe = inChat ? MOBILE_ORB_CHAT_BOTTOM_SAFE_MARGIN : MOBILE_ORB_BOTTOM_SAFE_MARGIN;
   const minY = MOBILE_ORB_TOP_SAFE_MARGIN;
   const maxY = Math.max(minY, viewport.height - bottomSafe - size);
   const y = Math.round(clamp(position.ratioY * viewport.height - size / 2, minY, maxY));
 
+  // Küre artık ekran dışına gömülmez; her kenarda tam görünür ve rahat dokunulur durur.
   const x =
     position.edge === 'left'
-      ? revealed
-        ? HEY_SOVRA_MOBILE_REVEAL_GAP
-        : -peekOffset
-      : revealed
-        ? Math.max(HEY_SOVRA_MOBILE_REVEAL_GAP, viewport.width - size - HEY_SOVRA_MOBILE_REVEAL_GAP)
-        : viewport.width - size + peekOffset;
+      ? HEY_SOVRA_MOBILE_REVEAL_GAP
+      : Math.max(HEY_SOVRA_MOBILE_REVEAL_GAP, viewport.width - size - HEY_SOVRA_MOBILE_REVEAL_GAP);
 
   return { x: Math.round(x), y };
 }
@@ -488,7 +485,7 @@ export function HeySovraOrb(props: {
       type="button"
       className={classes}
       data-dock-edge={dockPosition.edge}
-      data-peek-state={revealed ? 'expanded' : 'peek'}
+      data-peek-state={revealed ? 'expanded' : 'visible'}
       aria-label="Hey Sovra sesli asistanı aç"
       style={{
         width: `${HEY_SOVRA_MOBILE_ORB_SIZE}px`,
@@ -527,6 +524,7 @@ export function HeySovraAssistant(props: HeySovraAssistantProps) {
     conversationId?: string;
   } | null>(null);
   const [view, setView] = useState<'chat' | 'history'>('chat');
+  const [settingsOpen, setSettingsOpen] = useState(false);
   const [dispatchConfigOpen, setDispatchConfigOpen] = useState(false);
   const [state, setState] = useState<HeySovraState>(EMPTY_HEY_SOVRA_STATE);
   const [nativeStatus, setNativeStatus] = useState<HeySovraNativeStatus>(() =>
@@ -1145,6 +1143,7 @@ export function HeySovraAssistant(props: HeySovraAssistantProps) {
   useEffect(() => {
     if (open) return;
     setView('chat');
+    setSettingsOpen(false);
     setLiveTranscript('');
     clearNativeMicStartTimer();
     clearPendingAutoRelistenTimer();
@@ -1890,7 +1889,10 @@ export function HeySovraAssistant(props: HeySovraAssistantProps) {
             if (event.target === event.currentTarget) setOpen(false);
           }}
         >
-          <section className="hey-sovra-sheet">
+          <section
+            className={`hey-sovra-sheet${isListeningNow ? ' is-listening' : ''}${isThinkingNow ? ' is-thinking' : ''}${isSpeakingNow ? ' is-speaking' : ''}`}
+          >
+            <div className="hey-sovra-siri-strip" aria-hidden="true" />
             <div className="hey-sovra-handle" aria-hidden="true" />
 
             <header className="hey-sovra-header">
@@ -1925,11 +1927,28 @@ export function HeySovraAssistant(props: HeySovraAssistantProps) {
                 </button>
                 <button
                   type="button"
+                  className={`hey-sovra-icon-btn${settingsOpen ? ' is-active' : ''}`}
+                  aria-label="Ayarlar"
+                  aria-expanded={settingsOpen}
+                  title="Hey Sovra ayarları"
+                  onClick={() => {
+                    triggerHaptic('light');
+                    setSettingsOpen((prev) => !prev);
+                  }}
+                >
+                  <SettingsIcon size={16} />
+                  {needsOverlayPermission || needsBatteryExemption ? (
+                    <span className="hey-sovra-icon-alert-dot" aria-hidden="true" />
+                  ) : null}
+                </button>
+                <button
+                  type="button"
                   className={`hey-sovra-icon-btn${view === 'history' ? ' is-active' : ''}`}
                   aria-label="Geçmiş konuşmalar"
                   title="Son 24 saatlik konuşmalar"
                   onClick={() => {
                     triggerHaptic('light');
+                    setSettingsOpen(false);
                     setView((prev) => (prev === 'history' ? 'chat' : 'history'));
                   }}
                 >
@@ -1961,237 +1980,241 @@ export function HeySovraAssistant(props: HeySovraAssistantProps) {
               </div>
             </header>
 
-            {nativeStatus.supported ? (
-              <div className="hey-sovra-wake-bar">
-                <div className="hey-sovra-wake-meta">
-                  <span className="hey-sovra-wake-label">Ekran kapalıyken dinle</span>
-                  <span className="hey-sovra-wake-sub">
-                    {describeHeySovraNativeState(nativeStatus)}
-                  </span>
-                </div>
-                <div className="hey-sovra-wake-actions">
-                  {needsOverlayPermission ? (
-                    <button
-                      type="button"
-                      className="hey-sovra-battery-btn"
-                      onClick={handleRequestOverlayPermission}
-                    >
-                      Üstte göster izni
-                    </button>
-                  ) : null}
-                  {needsBatteryExemption ? (
-                    <button
-                      type="button"
-                      className="hey-sovra-battery-btn"
-                      onClick={handleRequestBatteryExemption}
-                    >
-                      Pil kısıtını kaldır
-                    </button>
-                  ) : null}
-                  <button
-                    type="button"
-                    className={`hey-sovra-toggle-pill${nativeStatus.enabled ? ' is-on' : ''}`}
-                    onClick={handleToggleScreenOffWake}
-                  >
-                    {nativeStatus.enabled ? 'Açık' : 'Kapalı'}
-                  </button>
-                </div>
-              </div>
-            ) : null}
+            {settingsOpen ? (
+              <div className="hey-sovra-settings-drawer" data-settings-drawer="open">
+                {nativeStatus.supported ? (
+                  <div className="hey-sovra-wake-bar">
+                    <div className="hey-sovra-wake-meta">
+                      <span className="hey-sovra-wake-label">Ekran kapalıyken dinle</span>
+                      <span className="hey-sovra-wake-sub">
+                        {describeHeySovraNativeState(nativeStatus)}
+                      </span>
+                    </div>
+                    <div className="hey-sovra-wake-actions">
+                      {needsOverlayPermission ? (
+                        <button
+                          type="button"
+                          className="hey-sovra-battery-btn"
+                          onClick={handleRequestOverlayPermission}
+                        >
+                          Üstte göster izni
+                        </button>
+                      ) : null}
+                      {needsBatteryExemption ? (
+                        <button
+                          type="button"
+                          className="hey-sovra-battery-btn"
+                          onClick={handleRequestBatteryExemption}
+                        >
+                          Pil kısıtını kaldır
+                        </button>
+                      ) : null}
+                      <button
+                        type="button"
+                        className={`hey-sovra-toggle-pill${nativeStatus.enabled ? ' is-on' : ''}`}
+                        onClick={handleToggleScreenOffWake}
+                      >
+                        {nativeStatus.enabled ? 'Açık' : 'Kapalı'}
+                      </button>
+                    </div>
+                  </div>
+                ) : null}
 
-            <div className="hey-sovra-announce-bar">
-              <div className="hey-sovra-wake-meta">
-                <span className="hey-sovra-wake-label">Biten görevleri haber ver</span>
-                <span className="hey-sovra-wake-sub">
-                  {state.settings.announceTaskCompletions
-                    ? state.settings.taskAnnouncementMode === 'notification'
-                      ? 'Görev bitince sessiz bildirimle haber verir'
-                      : state.settings.taskAnnouncementMode === 'voice'
-                        ? 'Ajan işi bitince kısa özet sesli okunur'
-                        : 'Görev bitince sesli ve bildirimle haber verir'
-                    : 'Kapalı · yalnız bildirim gelir'}
-                </span>
-              </div>
-              <div className="hey-sovra-wake-actions">
-                <button
-                  type="button"
-                  role="switch"
-                  aria-checked={state.settings.announceTaskCompletions}
-                  aria-label="Biten cevapları otomatik söyle"
-                  className={`hey-sovra-toggle-pill${state.settings.announceTaskCompletions ? ' is-on' : ''}`}
-                  onClick={() => void handleToggleAnnounceTaskCompletions()}
-                >
-                  {state.settings.announceTaskCompletions ? 'Açık' : 'Kapalı'}
-                </button>
-              </div>
-            </div>
-
-            {state.settings.announceTaskCompletions ? (
-              <div
-                className="hey-sovra-announce-modes"
-                role="radiogroup"
-                aria-label="Haber verme yöntemi"
-              >
-                {(
-                  [
-                    { id: 'voice-and-notification', label: 'Ses + Bildirim' },
-                    { id: 'voice', label: 'Sesli' },
-                    { id: 'notification', label: 'Bildirim' },
-                  ] as const
-                ).map((option) => {
-                  const active =
-                    (state.settings.taskAnnouncementMode ?? 'voice-and-notification') === option.id;
-                  return (
-                    <button
-                      key={option.id}
-                      type="button"
-                      role="radio"
-                      aria-checked={active}
-                      className={`hey-sovra-mode-pill${active ? ' is-active' : ''}`}
-                      onClick={() => void handleSelectTaskAnnouncementMode(option.id)}
-                    >
-                      {option.label}
-                    </button>
-                  );
-                })}
-              </div>
-            ) : null}
-
-            <div className="hey-sovra-config-card">
-              <button
-                type="button"
-                className="hey-sovra-config-summary"
-                aria-expanded={dispatchConfigOpen}
-                onClick={() => {
-                  triggerHaptic('light');
-                  setDispatchConfigOpen((prev) => !prev);
-                }}
-              >
-                <div className="hey-sovra-wake-meta">
-                  <span className="hey-sovra-wake-label">Görev Ajanı &amp; Atlas</span>
-                  <span className="hey-sovra-wake-sub">{dispatchSummary}</span>
-                </div>
-                <span className="hey-sovra-config-chevron">
-                  {dispatchConfigOpen ? 'Gizle' : 'Seç'}
-                </span>
-              </button>
-
-              {dispatchConfigOpen ? (
-                <div className="hey-sovra-config-body">
-                  <div className="hey-sovra-config-row">
-                    <span className="hey-sovra-config-field-label">Atlas hafıza erişimi</span>
+                <div className="hey-sovra-announce-bar">
+                  <div className="hey-sovra-wake-meta">
+                    <span className="hey-sovra-wake-label">Biten görevleri haber ver</span>
+                    <span className="hey-sovra-wake-sub">
+                      {state.settings.announceTaskCompletions
+                        ? state.settings.taskAnnouncementMode === 'notification'
+                          ? 'Görev bitince sessiz bildirimle haber verir'
+                          : state.settings.taskAnnouncementMode === 'voice'
+                            ? 'Ajan işi bitince kısa özet sesli okunur'
+                            : 'Görev bitince sesli ve bildirimle haber verir'
+                        : 'Kapalı · yalnız bildirim gelir'}
+                    </span>
+                  </div>
+                  <div className="hey-sovra-wake-actions">
                     <button
                       type="button"
                       role="switch"
-                      aria-checked={state.settings.atlasAccessEnabled}
-                      aria-label="Atlas hafıza erişimi"
-                      className={`hey-sovra-toggle-pill${state.settings.atlasAccessEnabled ? ' is-on' : ''}`}
-                      onClick={() =>
-                        void handleUpdateDispatchOrAtlasSettings({
-                          atlasAccessEnabled: !state.settings.atlasAccessEnabled,
-                        })
-                      }
+                      aria-checked={state.settings.announceTaskCompletions}
+                      aria-label="Biten cevapları otomatik söyle"
+                      className={`hey-sovra-toggle-pill${state.settings.announceTaskCompletions ? ' is-on' : ''}`}
+                      onClick={() => void handleToggleAnnounceTaskCompletions()}
                     >
-                      {state.settings.atlasAccessEnabled ? 'Açık' : 'Kapalı'}
+                      {state.settings.announceTaskCompletions ? 'Açık' : 'Kapalı'}
                     </button>
                   </div>
-
-                  <label className="hey-sovra-config-row">
-                    <span className="hey-sovra-config-field-label">Ajan</span>
-                    <select
-                      aria-label="Sesli görev ajanı"
-                      className="hey-sovra-config-select"
-                      value={state.settings.dispatchProvider ?? ''}
-                      onChange={(event) => {
-                        const nextProvider = event.target.value.trim() || null;
-                        void handleUpdateDispatchOrAtlasSettings({
-                          dispatchProvider: nextProvider,
-                          dispatchModel: null,
-                          dispatchEffort: null,
-                        });
-                      }}
-                    >
-                      <option value="">Otomatik (son kullanılan)</option>
-                      {dispatchAgents.map((agent) => (
-                        <option key={agent.id} value={agent.id}>
-                          {agent.name}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-
-                  {availableDispatchModels.length > 0 ? (
-                    <label className="hey-sovra-config-row">
-                      <span className="hey-sovra-config-field-label">Model</span>
-                      <select
-                        aria-label="Sesli görev modeli"
-                        className="hey-sovra-config-select"
-                        value={state.settings.dispatchModel ?? ''}
-                        onChange={(event) => {
-                          void handleUpdateDispatchOrAtlasSettings({
-                            dispatchModel: event.target.value.trim() || null,
-                          });
-                        }}
-                      >
-                        <option value="">Ajan varsayılanı</option>
-                        {availableDispatchModels.map((model) => (
-                          <option key={model.id} value={model.id}>
-                            {model.name}
-                          </option>
-                        ))}
-                      </select>
-                    </label>
-                  ) : null}
-
-                  {availableDispatchEfforts.length > 0 ? (
-                    <label className="hey-sovra-config-row">
-                      <span className="hey-sovra-config-field-label">Efor</span>
-                      <select
-                        aria-label="Sesli görev eforu"
-                        className="hey-sovra-config-select"
-                        value={state.settings.dispatchEffort ?? ''}
-                        onChange={(event) => {
-                          void handleUpdateDispatchOrAtlasSettings({
-                            dispatchEffort: event.target.value.trim() || null,
-                          });
-                        }}
-                      >
-                        <option value="">Varsayılan</option>
-                        {availableDispatchEfforts.map((effort) => (
-                          <option key={effort.id} value={effort.id}>
-                            {effort.name}
-                          </option>
-                        ))}
-                      </select>
-                    </label>
-                  ) : null}
-
-                  <label className="hey-sovra-config-row">
-                    <span className="hey-sovra-config-field-label">İzin modu</span>
-                    <select
-                      aria-label="Sesli görev izin modu"
-                      className="hey-sovra-config-select"
-                      value={state.settings.dispatchPermissionMode ?? ''}
-                      onChange={(event) => {
-                        const val = event.target.value.trim();
-                        void handleUpdateDispatchOrAtlasSettings({
-                          dispatchPermissionMode: val
-                            ? (val as HeySovraDispatchPermissionMode)
-                            : null,
-                        });
-                      }}
-                    >
-                      <option value="">Uygulama varsayılanı</option>
-                      {Object.entries(DISPATCH_PERMISSION_LABELS).map(([id, label]) => (
-                        <option key={id} value={id}>
-                          {label}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
                 </div>
-              ) : null}
-            </div>
+
+                {state.settings.announceTaskCompletions ? (
+                  <div
+                    className="hey-sovra-announce-modes"
+                    role="radiogroup"
+                    aria-label="Haber verme yöntemi"
+                  >
+                    {(
+                      [
+                        { id: 'voice-and-notification', label: 'Ses + Bildirim' },
+                        { id: 'voice', label: 'Sesli' },
+                        { id: 'notification', label: 'Bildirim' },
+                      ] as const
+                    ).map((option) => {
+                      const active =
+                        (state.settings.taskAnnouncementMode ?? 'voice-and-notification') === option.id;
+                      return (
+                        <button
+                          key={option.id}
+                          type="button"
+                          role="radio"
+                          aria-checked={active}
+                          className={`hey-sovra-mode-pill${active ? ' is-active' : ''}`}
+                          onClick={() => void handleSelectTaskAnnouncementMode(option.id)}
+                        >
+                          {option.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                ) : null}
+
+                <div className="hey-sovra-config-card">
+                  <button
+                    type="button"
+                    className="hey-sovra-config-summary"
+                    aria-expanded={dispatchConfigOpen}
+                    onClick={() => {
+                      triggerHaptic('light');
+                      setDispatchConfigOpen((prev) => !prev);
+                    }}
+                  >
+                    <div className="hey-sovra-wake-meta">
+                      <span className="hey-sovra-wake-label">Görev Ajanı &amp; Atlas</span>
+                      <span className="hey-sovra-wake-sub">{dispatchSummary}</span>
+                    </div>
+                    <span className="hey-sovra-config-chevron">
+                      {dispatchConfigOpen ? 'Gizle' : 'Seç'}
+                    </span>
+                  </button>
+
+                  {dispatchConfigOpen ? (
+                    <div className="hey-sovra-config-body">
+                      <div className="hey-sovra-config-row">
+                        <span className="hey-sovra-config-field-label">Atlas hafıza erişimi</span>
+                        <button
+                          type="button"
+                          role="switch"
+                          aria-checked={state.settings.atlasAccessEnabled}
+                          aria-label="Atlas hafıza erişimi"
+                          className={`hey-sovra-toggle-pill${state.settings.atlasAccessEnabled ? ' is-on' : ''}`}
+                          onClick={() =>
+                            void handleUpdateDispatchOrAtlasSettings({
+                              atlasAccessEnabled: !state.settings.atlasAccessEnabled,
+                            })
+                          }
+                        >
+                          {state.settings.atlasAccessEnabled ? 'Açık' : 'Kapalı'}
+                        </button>
+                      </div>
+
+                      <label className="hey-sovra-config-row">
+                        <span className="hey-sovra-config-field-label">Ajan</span>
+                        <select
+                          aria-label="Sesli görev ajanı"
+                          className="hey-sovra-config-select"
+                          value={state.settings.dispatchProvider ?? ''}
+                          onChange={(event) => {
+                            const nextProvider = event.target.value.trim() || null;
+                            void handleUpdateDispatchOrAtlasSettings({
+                              dispatchProvider: nextProvider,
+                              dispatchModel: null,
+                              dispatchEffort: null,
+                            });
+                          }}
+                        >
+                          <option value="">Otomatik (son kullanılan)</option>
+                          {dispatchAgents.map((agent) => (
+                            <option key={agent.id} value={agent.id}>
+                              {agent.name}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+
+                      {availableDispatchModels.length > 0 ? (
+                        <label className="hey-sovra-config-row">
+                          <span className="hey-sovra-config-field-label">Model</span>
+                          <select
+                            aria-label="Sesli görev modeli"
+                            className="hey-sovra-config-select"
+                            value={state.settings.dispatchModel ?? ''}
+                            onChange={(event) => {
+                              void handleUpdateDispatchOrAtlasSettings({
+                                dispatchModel: event.target.value.trim() || null,
+                              });
+                            }}
+                          >
+                            <option value="">Ajan varsayılanı</option>
+                            {availableDispatchModels.map((model) => (
+                              <option key={model.id} value={model.id}>
+                                {model.name}
+                              </option>
+                            ))}
+                          </select>
+                        </label>
+                      ) : null}
+
+                      {availableDispatchEfforts.length > 0 ? (
+                        <label className="hey-sovra-config-row">
+                          <span className="hey-sovra-config-field-label">Efor</span>
+                          <select
+                            aria-label="Sesli görev eforu"
+                            className="hey-sovra-config-select"
+                            value={state.settings.dispatchEffort ?? ''}
+                            onChange={(event) => {
+                              void handleUpdateDispatchOrAtlasSettings({
+                                dispatchEffort: event.target.value.trim() || null,
+                              });
+                            }}
+                          >
+                            <option value="">Varsayılan</option>
+                            {availableDispatchEfforts.map((effort) => (
+                              <option key={effort.id} value={effort.id}>
+                                {effort.name}
+                              </option>
+                            ))}
+                          </select>
+                        </label>
+                      ) : null}
+
+                      <label className="hey-sovra-config-row">
+                        <span className="hey-sovra-config-field-label">İzin modu</span>
+                        <select
+                          aria-label="Sesli görev izin modu"
+                          className="hey-sovra-config-select"
+                          value={state.settings.dispatchPermissionMode ?? ''}
+                          onChange={(event) => {
+                            const val = event.target.value.trim();
+                            void handleUpdateDispatchOrAtlasSettings({
+                              dispatchPermissionMode: val
+                                ? (val as HeySovraDispatchPermissionMode)
+                                : null,
+                            });
+                          }}
+                        >
+                          <option value="">Uygulama varsayılanı</option>
+                          {Object.entries(DISPATCH_PERMISSION_LABELS).map(([id, label]) => (
+                            <option key={id} value={id}>
+                              {label}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                    </div>
+                  ) : null}
+                </div>
+              </div>
+            ) : null}
 
             {view === 'history' ? (
               <div className="hey-sovra-history">
@@ -2261,9 +2284,39 @@ export function HeySovraAssistant(props: HeySovraAssistantProps) {
               <div className="hey-sovra-messages">
                 {state.messages.length === 0 && !liveTranscript && !streamingReply ? (
                   <div className="hey-sovra-empty">
-                    <p className="hey-sovra-empty-title">Dinliyorum, ne yapalım?</p>
+                    <button
+                      type="button"
+                      className={`hey-sovra-live-orb${isListeningNow ? ' is-listening' : ''}${isThinkingNow ? ' is-thinking' : ''}${isSpeakingNow ? ' is-speaking' : ''}`}
+                      aria-label={recording ? 'Kaydı bitir' : 'Konuşmaya başla'}
+                      style={
+                        {
+                          '--mic-level': micLevel.toFixed(3),
+                        } as CSSProperties
+                      }
+                      onClick={() => void handleToggleMic()}
+                    >
+                      <span className="hey-sovra-live-orb-aura" aria-hidden="true" />
+                      <span className="hey-sovra-live-orb-wave" aria-hidden="true" />
+                      <span className="hey-sovra-live-orb-core" aria-hidden="true">
+                        <img
+                          src={sovraIcon}
+                          alt=""
+                          draggable={false}
+                          className="hey-sovra-live-orb-logo"
+                        />
+                      </span>
+                    </button>
+                    <p className="hey-sovra-empty-title">
+                      {recording
+                        ? 'Dinliyorum…'
+                        : isThinkingNow
+                          ? 'Sovra düşünüyor…'
+                          : isSpeakingNow
+                            ? 'Yanıtlıyor…'
+                            : 'Dinliyorum, ne yapalım?'}
+                    </p>
                     <p className="hey-sovra-empty-hint">
-                      Kısa sorular sorabilir veya herhangi bir projen için doğrudan yeni iş
+                      Konuşmak için küreye dokun ya da aşağıdan yaz; projelerinde doğrudan görev
                       başlatabilirsin.
                     </p>
                   </div>

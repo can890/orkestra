@@ -14,6 +14,8 @@ import android.provider.Settings;
 import android.text.Editable;
 import android.text.TextUtils;
 import android.text.TextWatcher;
+import android.transition.AutoTransition;
+import android.transition.TransitionManager;
 import android.util.DisplayMetrics;
 import android.util.Log;
 import android.util.TypedValue;
@@ -25,26 +27,27 @@ import android.view.WindowInsets;
 import android.view.WindowManager;
 import android.view.animation.AccelerateInterpolator;
 import android.view.animation.DecelerateInterpolator;
+import android.view.animation.OvershootInterpolator;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputMethodManager;
 import android.widget.EditText;
 import android.widget.FrameLayout;
-import android.widget.ImageButton;
-import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
 import android.window.OnBackInvokedCallback;
 import android.window.OnBackInvokedDispatcher;
-import app.orkestra.mobile.R;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
- * Android sistem geneli (diğer uygulamaların üstünde) aşağıdan yukarıya açılan,
- * göz yormayan sade koyu cam "Hey Sovra" kayan alt paneli (`TYPE_APPLICATION_OVERLAY`).
- * Pasif aşamalarda `FLAG_NOT_FOCUSABLE` ile açık uygulamanın odağını çalmaz; yalnızca kullanıcı
- * metin kutusuna dokunduğunda odaklanabilir olur ve gönder/kapat/geri tuşuyla odağı ve klavyeyi bırakır.
+ * Android sistem geneli (diğer uygulamaların üstünde) Siri / Apple Intelligence tarzı
+ * ışıltılı cam "Hey Sovra" kayan paneli (`TYPE_APPLICATION_OVERLAY`).
+ * - Aşama 1 (Kompakt Siri Kapsülü): Yeni uyanmada ince, yüzen, 30dp oval buzlu cam kapsül,
+ *   canlı ses dalgalı Sovra küresi, canlı akan sözler, klavye ve kapat düğmesi.
+ * - Aşama 2 (Akıcı Genişleme): Mesaj, canlı yanıt akışı, görev kartı, onay/izin veya klavye
+ *   dokunuşunda yumuşak animasyonla ferah cam karta genişler; üst tutamaçtan aşağı kaydırarak
+ *   kapatma (swipe-down dismiss) destekler.
  */
 public final class HeySovraOverlayController {
     private static final String TAG = "HeySovraOverlay";
@@ -69,9 +72,21 @@ public final class HeySovraOverlayController {
     private final AtomicBoolean userComposingText = new AtomicBoolean(false);
 
     private OverlayRootLayout overlayRoot;
-    private LinearLayout cardContainer;
-    private View accentBar;
-    private View statusDot;
+    private HeySovraAuraView auraCard;
+    private LinearLayout contentStack;
+
+    // Aşama 1: Kompakt Siri Kapsülü
+    private LinearLayout compactCapsuleRow;
+    private HeySovraAuraView.SovraWaveOrbView capsuleOrbView;
+    private TextView capsulePrimaryTextView;
+    private TextView capsuleHostTagView;
+    private FrameLayout capsuleKeyboardBtn;
+    private FrameLayout capsuleCloseBtn;
+
+    // Aşama 2: Genişletilmiş Cam Kart
+    private LinearLayout expandedContainer;
+    private LinearLayout dragHandleZone;
+    private HeySovraAuraView.SovraWaveOrbView headerOrbView;
     private TextView hostBadgeView;
     private TextView statusTextView;
     private ScrollView messagesScrollView;
@@ -82,12 +97,13 @@ public final class HeySovraOverlayController {
     private LinearLayout approvalsContainer;
     private LinearLayout contextRowLayout;
     private LinearLayout attachmentChipsLayout;
-    private TextView screenCaptureButton;
-    private TextView clipboardButton;
     private EditText inputEditText;
     private View micPulseRing;
-    private ImageButton micButton;
-    private ImageButton sendButton;
+    private FrameLayout micButton;
+    private HeySovraAuraView.SovraVectorIconView micIconView;
+    private FrameLayout sendButton;
+    private HeySovraAuraView.SovraVectorIconView sendIconView;
+
     private volatile long lastAudioLevelEmitMs = 0L;
     private volatile float lastEmittedAudioLevel = 0f;
 
@@ -95,7 +111,11 @@ public final class HeySovraOverlayController {
     private boolean windowFocusable = false;
     private boolean attached = false;
     private boolean dismissing = false;
+    private boolean expandedByUser = false;
+    private boolean currentlyCompact = true;
     private int bottomInsetPx = 0;
+    private float swipeStartRawY = 0f;
+    private float swipeDeltaY = 0f;
     private OnBackInvokedCallback backInvokedCallback;
     private final Runnable scheduledAutoDismiss = () -> dismissAnimatedInternal(false);
 
@@ -166,10 +186,11 @@ public final class HeySovraOverlayController {
         state.setPhase(HeySovraOverlayState.Phase.LISTENING, "");
         mainHandler.post(() -> {
             if (!canDrawOverlays()) return;
-            ensureAttachedAndAnimateIn();
             if (resetConversation) {
+                expandedByUser = false;
                 hideKeyboardAndClearFocusOnMain(true);
             }
+            ensureAttachedAndAnimateIn();
             renderStateOnMain();
         });
     }
@@ -189,7 +210,7 @@ public final class HeySovraOverlayController {
         });
     }
 
-    /** Kayıt sırasında normalize edilmiş ses düzeyini (0..1) kısarak monokrom nabız halkasına yansıtır. */
+    /** Kayıt sırasında normalize edilmiş ses düzeyini (0..1) aura çerçevesi ve küreye yansıtır. */
     public void setAudioLevel(float level) {
         float clamped = HeySovraOverlayState.clampAudioLevel(level);
         long now = System.currentTimeMillis();
@@ -204,19 +225,28 @@ public final class HeySovraOverlayController {
     }
 
     private void applyAudioLevelPulseOnMain(float level) {
+        if (auraCard != null) {
+            auraCard.setAudioLevel(level);
+        }
+        if (capsuleOrbView != null) {
+            capsuleOrbView.setAudioLevel(level);
+        }
+        if (headerOrbView != null) {
+            headerOrbView.setAudioLevel(level);
+        }
         if (micPulseRing == null) return;
         boolean listening = state.getPhase() == HeySovraOverlayState.Phase.LISTENING;
         if (!listening || level <= 0.01f) {
             micPulseRing.setScaleX(1f);
             micPulseRing.setScaleY(1f);
-            micPulseRing.setAlpha(listening ? 0.16f : 0f);
+            micPulseRing.setAlpha(listening ? 0.24f : 0f);
             return;
         }
-        float scale = 1.0f + level * 0.36f;
-        float alpha = 0.18f + level * 0.44f;
+        float scale = 1.0f + level * 0.38f;
+        float alpha = 0.26f + level * 0.48f;
         micPulseRing.setScaleX(scale);
         micPulseRing.setScaleY(scale);
-        micPulseRing.setAlpha(Math.min(0.65f, alpha));
+        micPulseRing.setAlpha(Math.min(0.75f, alpha));
     }
 
     public void appendUserMessage(String text) {
@@ -228,12 +258,16 @@ public final class HeySovraOverlayController {
         });
     }
 
-    /** Canlı SpeechRecognizer ara metnini kayan panelde anlık balon olarak gösterir. */
+    /** Canlı ses ara metnini kompakt kapsülde veya genişlemiş sohbette anlık gösterir. */
     public void setLivePartialTranscript(String partial) {
         state.setLivePartialTranscript(partial);
         mainHandler.post(() -> {
             if (!attached) return;
             String current = state.getLivePartialTranscript();
+            if (currentlyCompact) {
+                renderCapsuleTextOnMain();
+                return;
+            }
             if (!current.isEmpty() && livePartialTextView != null) {
                 livePartialTextView.setText(current);
                 updateMessagesScrollHeightOnMain();
@@ -248,6 +282,10 @@ public final class HeySovraOverlayController {
         state.setStreamingReplyDelta(turnId, text);
         mainHandler.post(() -> {
             if (!attached) return;
+            if (currentlyCompact) {
+                renderStateOnMain();
+                return;
+            }
             String current = state.getStreamingReplyText();
             if (!current.isEmpty() && streamingReplyTextView != null) {
                 streamingReplyTextView.setText(current);
@@ -395,24 +433,30 @@ public final class HeySovraOverlayController {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.KITKAT_WATCH) {
                     overlayRoot.requestApplyInsets();
                 }
-                if (cardContainer != null) {
-                    cardContainer.setAlpha(0f);
-                    cardContainer.setTranslationY(dp(44));
-                    cardContainer.animate()
+                if (auraCard != null) {
+                    auraCard.setAlpha(0f);
+                    auraCard.setScaleX(0.92f);
+                    auraCard.setScaleY(0.92f);
+                    auraCard.setTranslationY(dp(38));
+                    auraCard.animate()
                             .alpha(1f)
+                            .scaleX(1f)
+                            .scaleY(1f)
                             .translationY(0f)
-                            .setDuration(240L)
-                            .setInterpolator(new DecelerateInterpolator(1.6f))
+                            .setDuration(260L)
+                            .setInterpolator(new DecelerateInterpolator(1.8f))
                             .start();
                 }
             } catch (Throwable error) {
                 attached = false;
                 Log.w(TAG, "addView failed: " + error.getClass().getSimpleName() + ": " + error.getMessage());
             }
-        } else if (cardContainer != null) {
-            cardContainer.animate().cancel();
-            cardContainer.setAlpha(1f);
-            cardContainer.setTranslationY(0f);
+        } else if (auraCard != null) {
+            auraCard.animate().cancel();
+            auraCard.setAlpha(1f);
+            auraCard.setScaleX(1f);
+            auraCard.setScaleY(1f);
+            auraCard.setTranslationY(0f);
         }
     }
 
@@ -425,13 +469,15 @@ public final class HeySovraOverlayController {
         }
         if (dismissing) return;
         dismissing = true;
-        if (cardContainer != null) {
-            cardContainer.animate().cancel();
-            cardContainer.animate()
+        if (auraCard != null) {
+            auraCard.animate().cancel();
+            auraCard.animate()
                     .alpha(0f)
-                    .translationY(dp(36))
-                    .setDuration(180L)
-                    .setInterpolator(new AccelerateInterpolator(1.3f))
+                    .scaleX(0.94f)
+                    .scaleY(0.94f)
+                    .translationY(dp(42))
+                    .setDuration(190L)
+                    .setInterpolator(new AccelerateInterpolator(1.4f))
                     .withEndAction(() -> {
                         dismissing = false;
                         detachNow();
@@ -458,6 +504,8 @@ public final class HeySovraOverlayController {
         attached = false;
         dismissing = false;
         windowFocusable = false;
+        expandedByUser = false;
+        currentlyCompact = true;
         userComposingText.set(false);
     }
 
@@ -546,7 +594,9 @@ public final class HeySovraOverlayController {
     private void updateLayoutForConfigurationOnMain() {
         if (!attached || overlayRoot == null || activeLayoutParams == null || windowManager == null) return;
         DisplayMetrics metrics = context.getResources().getDisplayMetrics();
-        int widthPx = Math.min(metrics.widthPixels - dp(20), dp(460));
+        int margin = currentlyCompact ? dp(24) : dp(16);
+        int maxW = currentlyCompact ? dp(410) : dp(460);
+        int widthPx = Math.min(metrics.widthPixels - margin, maxW);
         activeLayoutParams.width = Math.max(dp(280), widthPx);
         try {
             windowManager.updateViewLayout(overlayRoot, activeLayoutParams);
@@ -567,7 +617,7 @@ public final class HeySovraOverlayController {
         }
 
         DisplayMetrics metrics = context.getResources().getDisplayMetrics();
-        int widthPx = Math.min(metrics.widthPixels - dp(20), dp(460));
+        int widthPx = Math.min(metrics.widthPixels - dp(20), dp(440));
         WindowManager.LayoutParams params = new WindowManager.LayoutParams(
                 Math.max(dp(280), widthPx),
                 WindowManager.LayoutParams.WRAP_CONTENT,
@@ -575,7 +625,7 @@ public final class HeySovraOverlayController {
                 flags,
                 PixelFormat.TRANSLUCENT);
         params.gravity = Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL;
-        params.y = dp(14);
+        params.y = dp(16);
         params.softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
                 | WindowManager.LayoutParams.SOFT_INPUT_STATE_HIDDEN;
         return params;
@@ -616,27 +666,119 @@ public final class HeySovraOverlayController {
             return false;
         });
 
-        cardContainer = new LinearLayout(context);
-        cardContainer.setOrientation(LinearLayout.VERTICAL);
-        cardContainer.setPadding(dp(14), dp(10), dp(14), dp(12));
-        cardContainer.setElevation(dp(14));
-        cardContainer.setBackground(makeRoundedDrawable(
-                Color.parseColor("#F211141C"),
-                dp(24),
-                dp(1),
-                Color.parseColor("#26FFFFFF")));
+        auraCard = new HeySovraAuraView(context);
+        auraCard.setElevation(dp(18));
+        auraCard.setPadding(dp(4), dp(4), dp(4), dp(4));
         FrameLayout.LayoutParams cardLp = new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.WRAP_CONTENT);
-        overlayRoot.addView(cardContainer, cardLp);
+        overlayRoot.addView(auraCard, cardLp);
 
-        // Üst aksan çubuğu
-        accentBar = new View(context);
-        accentBar.setBackground(makeRoundedDrawable(Color.parseColor("#5EEAD4"), dp(3), 0, 0));
-        LinearLayout.LayoutParams accentLp = new LinearLayout.LayoutParams(dp(42), dp(3.5f));
-        accentLp.gravity = Gravity.CENTER_HORIZONTAL;
-        accentLp.bottomMargin = dp(10);
-        cardContainer.addView(accentBar, accentLp);
+        contentStack = new LinearLayout(context);
+        contentStack.setOrientation(LinearLayout.VERTICAL);
+        contentStack.setClipChildren(false);
+        contentStack.setClipToPadding(false);
+        auraCard.addView(contentStack, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT));
+
+        buildCompactCapsuleViews();
+        buildExpandedCardViews();
+    }
+
+    /** Aşama 1: İnce, zarif, yüzen Siri cam kapsülü. */
+    private void buildCompactCapsuleViews() {
+        compactCapsuleRow = new LinearLayout(context);
+        compactCapsuleRow.setOrientation(LinearLayout.HORIZONTAL);
+        compactCapsuleRow.setGravity(Gravity.CENTER_VERTICAL);
+        compactCapsuleRow.setPadding(dp(10), dp(9), dp(10), dp(9));
+        compactCapsuleRow.setMinimumHeight(dp(58));
+        attachSwipeDownDismiss(compactCapsuleRow);
+
+        capsuleOrbView = new HeySovraAuraView.SovraWaveOrbView(context);
+        capsuleOrbView.setContentDescription("Mikrofonu başlat veya bitir");
+        capsuleOrbView.setOnClickListener(v -> {
+            cancelScheduledAutoDismiss();
+            if (callback != null) callback.onMicPressed();
+        });
+        LinearLayout.LayoutParams orbLp = new LinearLayout.LayoutParams(dp(40), dp(40));
+        orbLp.rightMargin = dp(10);
+        compactCapsuleRow.addView(capsuleOrbView, orbLp);
+
+        LinearLayout textCol = new LinearLayout(context);
+        textCol.setOrientation(LinearLayout.VERTICAL);
+        textCol.setGravity(Gravity.CENTER_VERTICAL);
+        textCol.setOnClickListener(v -> expandToCardOnMain(false));
+
+        capsulePrimaryTextView = new TextView(context);
+        capsulePrimaryTextView.setText("Dinliyorum…");
+        capsulePrimaryTextView.setTextColor(Color.parseColor("#F8FAFC"));
+        capsulePrimaryTextView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f);
+        capsulePrimaryTextView.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        capsulePrimaryTextView.setMaxLines(2);
+        capsulePrimaryTextView.setEllipsize(TextUtils.TruncateAt.END);
+        textCol.addView(capsulePrimaryTextView);
+
+        capsuleHostTagView = new TextView(context);
+        capsuleHostTagView.setTextColor(Color.parseColor("#94A3B8"));
+        capsuleHostTagView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
+        capsuleHostTagView.setMaxLines(1);
+        capsuleHostTagView.setEllipsize(TextUtils.TruncateAt.END);
+        capsuleHostTagView.setVisibility(View.GONE);
+        LinearLayout.LayoutParams hostTagLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        hostTagLp.topMargin = dp(1);
+        textCol.addView(capsuleHostTagView, hostTagLp);
+
+        LinearLayout.LayoutParams textColLp = new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+        textColLp.rightMargin = dp(8);
+        compactCapsuleRow.addView(textCol, textColLp);
+
+        capsuleKeyboardBtn = makeGlassIconButton(
+                HeySovraAuraView.SovraVectorIconView.IconKind.KEYBOARD,
+                Color.parseColor("#E2E8F0"),
+                Color.parseColor("#18FFFFFF"),
+                dp(34),
+                "Yazarak sor");
+        capsuleKeyboardBtn.setOnClickListener(v -> expandToCardOnMain(true));
+        LinearLayout.LayoutParams kbLp = new LinearLayout.LayoutParams(dp(34), dp(34));
+        kbLp.rightMargin = dp(6);
+        compactCapsuleRow.addView(capsuleKeyboardBtn, kbLp);
+
+        capsuleCloseBtn = makeGlassIconButton(
+                HeySovraAuraView.SovraVectorIconView.IconKind.CLOSE,
+                Color.parseColor("#CBD5E1"),
+                Color.parseColor("#14FFFFFF"),
+                dp(32),
+                "Kapat");
+        capsuleCloseBtn.setOnClickListener(v -> dismissAnimatedInternal(true));
+        compactCapsuleRow.addView(capsuleCloseBtn, new LinearLayout.LayoutParams(dp(32), dp(32)));
+
+        contentStack.addView(compactCapsuleRow, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT));
+    }
+
+    /** Aşama 2: Genişletilmiş ferah Siri cam kartı. */
+    private void buildExpandedCardViews() {
+        expandedContainer = new LinearLayout(context);
+        expandedContainer.setOrientation(LinearLayout.VERTICAL);
+        expandedContainer.setPadding(dp(14), dp(8), dp(14), dp(12));
+        expandedContainer.setVisibility(View.GONE);
+        expandedContainer.setClipChildren(false);
+        expandedContainer.setClipToPadding(false);
+
+        // Tutamaç + aşağı kaydırarak kapatma bölgesi
+        dragHandleZone = new LinearLayout(context);
+        dragHandleZone.setOrientation(LinearLayout.VERTICAL);
+        dragHandleZone.setGravity(Gravity.CENTER_HORIZONTAL);
+        dragHandleZone.setPadding(0, dp(2), 0, dp(8));
+        attachSwipeDownDismiss(dragHandleZone);
+
+        View handlePill = new View(context);
+        handlePill.setBackground(makeRoundedDrawable(Color.parseColor("#40FFFFFF"), dp(3), 0, 0));
+        dragHandleZone.addView(handlePill, new LinearLayout.LayoutParams(dp(38), dp(4)));
 
         // Başlık satırı
         LinearLayout header = new LinearLayout(context);
@@ -645,17 +787,17 @@ public final class HeySovraOverlayController {
         LinearLayout.LayoutParams headerLp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT);
-        headerLp.bottomMargin = dp(8);
+        headerLp.topMargin = dp(8);
 
-        ImageView iconView = new ImageView(context);
-        iconView.setImageResource(R.mipmap.ic_launcher_round);
-        LinearLayout.LayoutParams iconLp = new LinearLayout.LayoutParams(dp(26), dp(26));
-        iconLp.rightMargin = dp(9);
-        header.addView(iconView, iconLp);
+        headerOrbView = new HeySovraAuraView.SovraWaveOrbView(context);
+        LinearLayout.LayoutParams hOrbLp = new LinearLayout.LayoutParams(dp(30), dp(30));
+        hOrbLp.rightMargin = dp(9);
+        header.addView(headerOrbView, hOrbLp);
 
         LinearLayout titleCol = new LinearLayout(context);
         titleCol.setOrientation(LinearLayout.VERTICAL);
-        LinearLayout.LayoutParams titleColLp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+        LinearLayout.LayoutParams titleColLp = new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
 
         LinearLayout titleRow = new LinearLayout(context);
         titleRow.setOrientation(LinearLayout.HORIZONTAL);
@@ -664,58 +806,47 @@ public final class HeySovraOverlayController {
         TextView titleView = new TextView(context);
         titleView.setText("Hey Sovra");
         titleView.setTextColor(Color.parseColor("#F8FAFC"));
-        titleView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
-        titleView.setTypeface(Typeface.DEFAULT_BOLD);
+        titleView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f);
+        titleView.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
         titleRow.addView(titleView);
 
         hostBadgeView = new TextView(context);
         hostBadgeView.setTextColor(Color.parseColor("#BAE6FD"));
         hostBadgeView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
         hostBadgeView.setTypeface(Typeface.DEFAULT_BOLD);
-        hostBadgeView.setPadding(dp(7), dp(2), dp(7), dp(2));
+        hostBadgeView.setPadding(dp(8), dp(2), dp(8), dp(2));
         hostBadgeView.setMaxLines(1);
         hostBadgeView.setEllipsize(TextUtils.TruncateAt.END);
         hostBadgeView.setBackground(makeRoundedDrawable(
-                Color.parseColor("#1D2A3D"), dp(9), dp(1), Color.parseColor("#3838BDF8")));
+                Color.parseColor("#1D2D44"), dp(10), dp(1), Color.parseColor("#4438BDF8")));
         hostBadgeView.setVisibility(View.GONE);
         LinearLayout.LayoutParams badgeLp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
         badgeLp.leftMargin = dp(7);
         titleRow.addView(hostBadgeView, badgeLp);
-
         titleCol.addView(titleRow);
-
-        LinearLayout statusRow = new LinearLayout(context);
-        statusRow.setOrientation(LinearLayout.HORIZONTAL);
-        statusRow.setGravity(Gravity.CENTER_VERTICAL);
-
-        statusDot = new View(context);
-        statusDot.setBackground(makeCircleDrawable(Color.parseColor("#34D399")));
-        LinearLayout.LayoutParams dotLp = new LinearLayout.LayoutParams(dp(6), dp(6));
-        dotLp.rightMargin = dp(6);
-        statusRow.addView(statusDot, dotLp);
 
         statusTextView = new TextView(context);
         statusTextView.setText("Dinliyorum…");
         statusTextView.setTextColor(Color.parseColor("#7DD3FC"));
         statusTextView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
-        statusRow.addView(statusTextView);
+        titleCol.addView(statusTextView);
 
-        titleCol.addView(statusRow);
         header.addView(titleCol, titleColLp);
 
-        TextView closeBtn = new TextView(context);
-        closeBtn.setText("✕");
-        closeBtn.setGravity(Gravity.CENTER);
-        closeBtn.setTextColor(Color.parseColor("#CBD5E1"));
-        closeBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
-        closeBtn.setBackground(makeCircleDrawable(Color.parseColor("#18FFFFFF")));
-        closeBtn.setContentDescription("Kapat");
+        FrameLayout closeBtn = makeGlassIconButton(
+                HeySovraAuraView.SovraVectorIconView.IconKind.CLOSE,
+                Color.parseColor("#CBD5E1"),
+                Color.parseColor("#18FFFFFF"),
+                dp(32),
+                "Kapat");
         closeBtn.setOnClickListener(v -> dismissAnimatedInternal(true));
-        LinearLayout.LayoutParams closeLp = new LinearLayout.LayoutParams(dp(30), dp(30));
-        header.addView(closeBtn, closeLp);
+        header.addView(closeBtn, new LinearLayout.LayoutParams(dp(32), dp(32)));
 
-        cardContainer.addView(header, headerLp);
+        dragHandleZone.addView(header, headerLp);
+        expandedContainer.addView(dragHandleZone, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT));
 
         // Mesaj listesi
         messagesScrollView = new ScrollView(context);
@@ -731,16 +862,16 @@ public final class HeySovraOverlayController {
         messagesScrollView.addView(messagesListLayout, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.WRAP_CONTENT));
-        cardContainer.addView(messagesScrollView, scrollLp);
+        expandedContainer.addView(messagesScrollView, scrollLp);
 
         emptyHintView = new TextView(context);
         emptyHintView.setText("Dinliyorum… konuşabilir ya da aşağıdan yazabilirsin.");
         emptyHintView.setTextColor(Color.parseColor("#94A3B8"));
         emptyHintView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
         emptyHintView.setGravity(Gravity.CENTER);
-        emptyHintView.setPadding(dp(8), dp(14), dp(8), dp(14));
+        emptyHintView.setPadding(dp(8), dp(12), dp(8), dp(12));
 
-        // Bekleyen güvenlik onayı & ajan izin kartları konteyneri (monokrom)
+        // Bekleyen güvenlik onayı & ajan izin kartları
         approvalsContainer = new LinearLayout(context);
         approvalsContainer.setOrientation(LinearLayout.VERTICAL);
         approvalsContainer.setVisibility(View.GONE);
@@ -748,9 +879,9 @@ public final class HeySovraOverlayController {
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT);
         approvalsLp.bottomMargin = dp(8);
-        cardContainer.addView(approvalsContainer, approvalsLp);
+        expandedContainer.addView(approvalsContainer, approvalsLp);
 
-        // Bağlam ekleme çubuğu: Ekran + Pano monokrom düğmeleri ve ekli çipler
+        // Bağlam ekleme çubuğu (modern vektör simgeli Ekran + Pano hapları)
         contextRowLayout = new LinearLayout(context);
         contextRowLayout.setOrientation(LinearLayout.HORIZONTAL);
         contextRowLayout.setGravity(Gravity.CENTER_VERTICAL);
@@ -759,9 +890,9 @@ public final class HeySovraOverlayController {
                 LinearLayout.LayoutParams.WRAP_CONTENT);
         contextRowLp.bottomMargin = dp(8);
 
-        screenCaptureButton = makeMonochromeChipButton("Ekran");
-        screenCaptureButton.setContentDescription("Ekran görüntüsü ekle");
-        screenCaptureButton.setOnClickListener(v -> {
+        LinearLayout screenCaptureBtn = makeContextPillButton(
+                HeySovraAuraView.SovraVectorIconView.IconKind.SCREEN, "Ekran", "Ekran görüntüsü ekle");
+        screenCaptureBtn.setOnClickListener(v -> {
             cancelScheduledAutoDismiss();
             hideKeyboardAndClearFocusOnMain(false);
             if (callback != null) callback.onCaptureScreenRequested();
@@ -769,18 +900,18 @@ public final class HeySovraOverlayController {
         LinearLayout.LayoutParams screenBtnLp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
         screenBtnLp.rightMargin = dp(6);
-        contextRowLayout.addView(screenCaptureButton, screenBtnLp);
+        contextRowLayout.addView(screenCaptureBtn, screenBtnLp);
 
-        clipboardButton = makeMonochromeChipButton("Pano");
-        clipboardButton.setContentDescription("Panodaki metni ekle");
-        clipboardButton.setOnClickListener(v -> {
+        LinearLayout clipboardBtn = makeContextPillButton(
+                HeySovraAuraView.SovraVectorIconView.IconKind.CLIPBOARD, "Pano", "Panodaki metni ekle");
+        clipboardBtn.setOnClickListener(v -> {
             cancelScheduledAutoDismiss();
             if (callback != null) callback.onReadClipboardRequested();
         });
         LinearLayout.LayoutParams clipBtnLp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
         clipBtnLp.rightMargin = dp(8);
-        contextRowLayout.addView(clipboardButton, clipBtnLp);
+        contextRowLayout.addView(clipboardBtn, clipBtnLp);
 
         attachmentChipsLayout = new LinearLayout(context);
         attachmentChipsLayout.setOrientation(LinearLayout.HORIZONTAL);
@@ -788,24 +919,26 @@ public final class HeySovraOverlayController {
         contextRowLayout.addView(attachmentChipsLayout, new LinearLayout.LayoutParams(
                 0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
 
-        cardContainer.addView(contextRowLayout, contextRowLp);
+        expandedContainer.addView(contextRowLayout, contextRowLp);
 
-        // Alt giriş çubuğu
+        // Alt yüzen cam hap giriş çubuğu
         LinearLayout composer = new LinearLayout(context);
         composer.setOrientation(LinearLayout.HORIZONTAL);
         composer.setGravity(Gravity.CENTER_VERTICAL);
-        composer.setPadding(dp(12), dp(5), dp(6), dp(5));
+        composer.setPadding(dp(14), dp(5), dp(6), dp(5));
         composer.setBackground(makeRoundedDrawable(
-                Color.parseColor("#1A1F2B"),
-                dp(20),
+                Color.parseColor("#18FFFFFF"),
+                dp(24),
                 dp(1),
-                Color.parseColor("#24FFFFFF")));
+                Color.parseColor("#2AFFFFFF")));
+        composer.setClipChildren(false);
+        composer.setClipToPadding(false);
 
         inputEditText = new EditText(context);
-        inputEditText.setHint("Yaz veya konuş…");
-        inputEditText.setHintTextColor(Color.parseColor("#7C8B9E"));
+        inputEditText.setHint("Sovra'ya yaz veya konuş…");
+        inputEditText.setHintTextColor(Color.parseColor("#8A99B0"));
         inputEditText.setTextColor(Color.parseColor("#F8FAFC"));
-        inputEditText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
+        inputEditText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
         inputEditText.setBackground(null);
         inputEditText.setMaxLines(3);
         inputEditText.setImeOptions(EditorInfo.IME_ACTION_SEND);
@@ -862,9 +995,10 @@ public final class HeySovraOverlayController {
             @Override
             public void afterTextChanged(Editable s) {}
         });
-        LinearLayout.LayoutParams inputLp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
-        composer.addView(inputEditText, inputLp);
+        composer.addView(inputEditText, new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
 
+        // Modern vektör mikrofon düğmesi + canlı nabız halkası
         FrameLayout micSlot = new FrameLayout(context);
         micSlot.setClipChildren(false);
         micSlot.setClipToPadding(false);
@@ -872,50 +1006,164 @@ public final class HeySovraOverlayController {
         micPulseRing = new View(context);
         GradientDrawable pulseDrawable = new GradientDrawable();
         pulseDrawable.setShape(GradientDrawable.OVAL);
-        pulseDrawable.setColor(Color.parseColor("#24E2E8F0"));
-        pulseDrawable.setStroke(dp(1.5f), Color.parseColor("#88E2E8F0"));
+        pulseDrawable.setColor(Color.parseColor("#2438BDF8"));
+        pulseDrawable.setStroke(dp(1.5f), Color.parseColor("#9934D399"));
         micPulseRing.setBackground(pulseDrawable);
         micPulseRing.setAlpha(0f);
-        FrameLayout.LayoutParams ringLp = new FrameLayout.LayoutParams(dp(34), dp(34));
+        FrameLayout.LayoutParams ringLp = new FrameLayout.LayoutParams(dp(36), dp(36));
         ringLp.gravity = Gravity.CENTER;
         micSlot.addView(micPulseRing, ringLp);
 
-        micButton = new ImageButton(context);
-        micButton.setImageResource(android.R.drawable.ic_btn_speak_now);
-        micButton.setColorFilter(Color.WHITE);
+        micButton = new FrameLayout(context);
+        micButton.setBackground(makeCircleDrawable(Color.parseColor("#243045")));
         micButton.setContentDescription("Mikrofonu başlat");
-        micButton.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
-        micButton.setPadding(dp(7), dp(7), dp(7), dp(7));
-        micButton.setBackground(makeCircleDrawable(Color.parseColor("#263042")));
+        micIconView = new HeySovraAuraView.SovraVectorIconView(
+                context, HeySovraAuraView.SovraVectorIconView.IconKind.MIC);
+        micIconView.setIconColor(Color.WHITE);
+        FrameLayout.LayoutParams micIconLp = new FrameLayout.LayoutParams(dp(19), dp(19));
+        micIconLp.gravity = Gravity.CENTER;
+        micButton.addView(micIconView, micIconLp);
         micButton.setOnClickListener(v -> {
             cancelScheduledAutoDismiss();
             hideKeyboardAndClearFocusOnMain(false);
             if (callback != null) callback.onMicPressed();
         });
-        FrameLayout.LayoutParams micInnerLp = new FrameLayout.LayoutParams(dp(34), dp(34));
+        FrameLayout.LayoutParams micInnerLp = new FrameLayout.LayoutParams(dp(36), dp(36));
         micInnerLp.gravity = Gravity.CENTER;
         micSlot.addView(micButton, micInnerLp);
 
         LinearLayout.LayoutParams micLp = new LinearLayout.LayoutParams(dp(42), dp(42));
         micLp.rightMargin = dp(4);
-        composer.setClipChildren(false);
-        composer.setClipToPadding(false);
         composer.addView(micSlot, micLp);
 
-        sendButton = new ImageButton(context);
-        sendButton.setImageResource(android.R.drawable.ic_menu_send);
-        sendButton.setColorFilter(Color.parseColor("#0B111D"));
+        // Modern vektör gönder düğmesi (yukarı ok)
+        sendButton = new FrameLayout(context);
+        sendButton.setBackground(makeCircleDrawable(Color.parseColor("#38BDF8")));
         sendButton.setContentDescription("Gönder");
-        sendButton.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
-        sendButton.setPadding(dp(7), dp(7), dp(7), dp(7));
-        sendButton.setBackground(makeCircleDrawable(Color.parseColor("#7DD3FC")));
+        sendIconView = new HeySovraAuraView.SovraVectorIconView(
+                context, HeySovraAuraView.SovraVectorIconView.IconKind.SEND);
+        sendIconView.setIconColor(Color.parseColor("#08101C"));
+        FrameLayout.LayoutParams sendIconLp = new FrameLayout.LayoutParams(dp(18), dp(18));
+        sendIconLp.gravity = Gravity.CENTER;
+        sendButton.addView(sendIconView, sendIconLp);
         sendButton.setOnClickListener(v -> submitTypedMessage());
-        LinearLayout.LayoutParams sendLp = new LinearLayout.LayoutParams(dp(34), dp(34));
-        composer.addView(sendButton, sendLp);
+        composer.addView(sendButton, new LinearLayout.LayoutParams(dp(36), dp(36)));
 
-        cardContainer.addView(composer, new LinearLayout.LayoutParams(
+        expandedContainer.addView(composer, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT));
+
+        contentStack.addView(expandedContainer, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT));
+    }
+
+    /** Üst tutamaçtan veya kapsülden aşağı kaydırarak kapatma (swipe-down dismiss). */
+    private void attachSwipeDownDismiss(View target) {
+        target.setOnTouchListener((v, event) -> {
+            if (auraCard == null) return false;
+            switch (event.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN:
+                    swipeStartRawY = event.getRawY();
+                    swipeDeltaY = 0f;
+                    return false;
+                case MotionEvent.ACTION_MOVE:
+                    float dy = event.getRawY() - swipeStartRawY;
+                    if (dy > dp(6)) {
+                        swipeDeltaY = dy;
+                        auraCard.setTranslationY(dy);
+                        float fade = Math.max(0.35f, 1f - (dy / dp(180)));
+                        auraCard.setAlpha(fade);
+                        return true;
+                    }
+                    return false;
+                case MotionEvent.ACTION_UP:
+                case MotionEvent.ACTION_CANCEL:
+                    if (swipeDeltaY > dp(64)) {
+                        swipeDeltaY = 0f;
+                        dismissAnimatedInternal(true);
+                        return true;
+                    }
+                    if (swipeDeltaY > 0f) {
+                        swipeDeltaY = 0f;
+                        auraCard.animate()
+                                .translationY(0f)
+                                .alpha(1f)
+                                .setDuration(220L)
+                                .setInterpolator(new OvershootInterpolator(1.2f))
+                                .start();
+                        return true;
+                    }
+                    return false;
+                default:
+                    return false;
+            }
+        });
+    }
+
+    private void expandToCardOnMain(boolean focusKeyboard) {
+        cancelScheduledAutoDismiss();
+        expandedByUser = true;
+        renderStateOnMain();
+        if (focusKeyboard && inputEditText != null) {
+            setWindowFocusableOnMain(true);
+            userComposingText.set(true);
+            inputEditText.requestFocus();
+            if (inputMethodManager != null) {
+                inputEditText.post(() -> {
+                    try {
+                        inputMethodManager.showSoftInput(inputEditText, InputMethodManager.SHOW_IMPLICIT);
+                    } catch (Throwable ignored) {
+                    }
+                });
+            }
+        }
+    }
+
+    private FrameLayout makeGlassIconButton(
+            HeySovraAuraView.SovraVectorIconView.IconKind kind,
+            int iconColor,
+            int bgColor,
+            int sizePx,
+            String contentDescription) {
+        FrameLayout btn = new FrameLayout(context);
+        btn.setBackground(makeCircleDrawable(bgColor));
+        btn.setContentDescription(contentDescription);
+        HeySovraAuraView.SovraVectorIconView icon = new HeySovraAuraView.SovraVectorIconView(context, kind);
+        icon.setIconColor(iconColor);
+        int iconSize = Math.round(sizePx * 0.54f);
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(iconSize, iconSize);
+        lp.gravity = Gravity.CENTER;
+        btn.addView(icon, lp);
+        return btn;
+    }
+
+    private LinearLayout makeContextPillButton(
+            HeySovraAuraView.SovraVectorIconView.IconKind iconKind,
+            String label,
+            String contentDescription) {
+        LinearLayout pill = new LinearLayout(context);
+        pill.setOrientation(LinearLayout.HORIZONTAL);
+        pill.setGravity(Gravity.CENTER_VERTICAL);
+        pill.setPadding(dp(10), dp(5), dp(11), dp(5));
+        pill.setContentDescription(contentDescription);
+        pill.setBackground(makeRoundedDrawable(
+                Color.parseColor("#16FFFFFF"), dp(14), dp(1), Color.parseColor("#26FFFFFF")));
+
+        HeySovraAuraView.SovraVectorIconView icon =
+                new HeySovraAuraView.SovraVectorIconView(context, iconKind);
+        icon.setIconColor(Color.parseColor("#BAE6FD"));
+        LinearLayout.LayoutParams iconLp = new LinearLayout.LayoutParams(dp(14), dp(14));
+        iconLp.rightMargin = dp(5);
+        pill.addView(icon, iconLp);
+
+        TextView text = new TextView(context);
+        text.setText(label);
+        text.setTextColor(Color.parseColor("#E2E8F0"));
+        text.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+        text.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+        pill.addView(text);
+        return pill;
     }
 
     private void submitTypedMessage() {
@@ -941,19 +1189,7 @@ public final class HeySovraOverlayController {
         boolean hasText = txt != null && !txt.toString().trim().isEmpty();
         boolean enabled = hasText || state.hasAttachments();
         sendButton.setEnabled(enabled);
-        sendButton.setAlpha(enabled ? 1f : 0.35f);
-    }
-
-    private TextView makeMonochromeChipButton(String label) {
-        TextView btn = new TextView(context);
-        btn.setText(label);
-        btn.setTextColor(Color.parseColor("#E2E8F0"));
-        btn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
-        btn.setTypeface(Typeface.DEFAULT_BOLD);
-        btn.setPadding(dp(10), dp(5), dp(10), dp(5));
-        btn.setBackground(makeRoundedDrawable(
-                Color.parseColor("#1D222D"), dp(12), dp(1), Color.parseColor("#2E3646")));
-        return btn;
+        sendButton.setAlpha(enabled ? 1f : 0.34f);
     }
 
     private void renderContextRowOnMain() {
@@ -963,11 +1199,11 @@ public final class HeySovraOverlayController {
         for (HeySovraContextCapture.Attachment item : items) {
             String chipLabel;
             if (HeySovraContextCapture.KIND_SCREENSHOT.equals(item.kind)) {
-                chipLabel = "Ekran eklendi ✕";
+                chipLabel = "Ekran eklendi ×";
             } else if (HeySovraContextCapture.KIND_CLIPBOARD.equals(item.kind)) {
-                chipLabel = "Pano eklendi ✕";
+                chipLabel = "Pano eklendi ×";
             } else {
-                chipLabel = "Görsel eklendi ✕";
+                chipLabel = "Görsel eklendi ×";
             }
             TextView chip = new TextView(context);
             chip.setText(chipLabel);
@@ -976,9 +1212,9 @@ public final class HeySovraOverlayController {
             chip.setTypeface(Typeface.DEFAULT_BOLD);
             chip.setMaxLines(1);
             chip.setEllipsize(TextUtils.TruncateAt.END);
-            chip.setPadding(dp(9), dp(4), dp(9), dp(4));
+            chip.setPadding(dp(10), dp(4), dp(10), dp(4));
             chip.setBackground(makeRoundedDrawable(
-                    Color.parseColor("#2B3342"), dp(12), dp(1), Color.parseColor("#526078")));
+                    Color.parseColor("#2B3B55"), dp(14), dp(1), Color.parseColor("#5538BDF8")));
             chip.setOnClickListener(v -> {
                 state.removeAttachment(item.kind);
                 renderContextRowOnMain();
@@ -1014,7 +1250,7 @@ public final class HeySovraOverlayController {
         card.setOrientation(LinearLayout.VERTICAL);
         card.setPadding(dp(12), dp(10), dp(12), dp(10));
         card.setBackground(makeRoundedDrawable(
-                Color.parseColor("#181C24"), dp(14), dp(1), Color.parseColor("#3B4454")));
+                Color.parseColor("#18FFFFFF"), dp(16), dp(1), Color.parseColor("#3338BDF8")));
         LinearLayout.LayoutParams cardLp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
         cardLp.bottomMargin = dp(6);
@@ -1022,7 +1258,7 @@ public final class HeySovraOverlayController {
 
         TextView badge = new TextView(context);
         badge.setText("GÜVENLİK ONAYI");
-        badge.setTextColor(Color.parseColor("#CBD5E1"));
+        badge.setTextColor(Color.parseColor("#7DD3FC"));
         badge.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f);
         badge.setTypeface(Typeface.DEFAULT_BOLD);
         card.addView(badge);
@@ -1071,7 +1307,7 @@ public final class HeySovraOverlayController {
         card.setOrientation(LinearLayout.VERTICAL);
         card.setPadding(dp(12), dp(10), dp(12), dp(10));
         card.setBackground(makeRoundedDrawable(
-                Color.parseColor("#181C24"), dp(14), dp(1), Color.parseColor("#3B4454")));
+                Color.parseColor("#18FFFFFF"), dp(16), dp(1), Color.parseColor("#3338BDF8")));
         LinearLayout.LayoutParams cardLp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
         cardLp.bottomMargin = dp(6);
@@ -1080,7 +1316,7 @@ public final class HeySovraOverlayController {
         TextView badge = new TextView(context);
         String header = perm.projectName.isEmpty() ? "AJAN İZİN İSTEĞİ" : perm.projectName.toUpperCase() + " · İZİN";
         badge.setText(header);
-        badge.setTextColor(Color.parseColor("#CBD5E1"));
+        badge.setTextColor(Color.parseColor("#7DD3FC"));
         badge.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f);
         badge.setTypeface(Typeface.DEFAULT_BOLD);
         card.addView(badge);
@@ -1148,26 +1384,50 @@ public final class HeySovraOverlayController {
         btn.setGravity(Gravity.CENTER);
         btn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
         btn.setTypeface(Typeface.DEFAULT_BOLD);
-        btn.setPadding(dp(10), dp(7), dp(10), dp(7));
+        btn.setPadding(dp(10), dp(8), dp(10), dp(8));
         if (primary) {
-            btn.setTextColor(Color.parseColor("#0B111D"));
-            btn.setBackground(makeRoundedDrawable(Color.parseColor("#F1F5F9"), dp(10), 0, 0));
+            btn.setTextColor(Color.parseColor("#08101C"));
+            btn.setBackground(makeRoundedDrawable(Color.parseColor("#F1F5F9"), dp(12), 0, 0));
         } else {
             btn.setTextColor(Color.parseColor("#CBD5E1"));
             btn.setBackground(makeRoundedDrawable(
-                    Color.parseColor("#242A36"), dp(10), dp(1), Color.parseColor("#384152")));
+                    Color.parseColor("#22FFFFFF"), dp(12), dp(1), Color.parseColor("#33FFFFFF")));
         }
         return btn;
     }
 
     private void renderHostBadgeOnMain() {
-        if (hostBadgeView == null) return;
         String host = state.getHostName();
-        if (host.isEmpty()) {
-            hostBadgeView.setVisibility(View.GONE);
+        if (hostBadgeView != null) {
+            if (host.isEmpty()) {
+                hostBadgeView.setVisibility(View.GONE);
+            } else {
+                hostBadgeView.setText(host);
+                hostBadgeView.setVisibility(View.VISIBLE);
+            }
+        }
+        if (capsuleHostTagView != null) {
+            if (host.isEmpty()) {
+                capsuleHostTagView.setVisibility(View.GONE);
+            } else {
+                capsuleHostTagView.setText("Hey Sovra · " + host);
+                capsuleHostTagView.setVisibility(View.VISIBLE);
+            }
+        }
+    }
+
+    private void renderCapsuleTextOnMain() {
+        if (capsulePrimaryTextView == null) return;
+        String livePartial = state.getLivePartialTranscript();
+        if (!livePartial.isEmpty()) {
+            capsulePrimaryTextView.setText(livePartial);
+            capsulePrimaryTextView.setTextColor(Color.parseColor("#F8FAFC"));
         } else {
-            hostBadgeView.setText(host);
-            hostBadgeView.setVisibility(View.VISIBLE);
+            HeySovraOverlayState.Phase phase = state.getPhase();
+            capsulePrimaryTextView.setText(state.statusLabel());
+            capsulePrimaryTextView.setTextColor(phase == HeySovraOverlayState.Phase.ERROR
+                    ? Color.parseColor("#FCA5A5")
+                    : Color.parseColor("#E0F2FE"));
         }
     }
 
@@ -1179,6 +1439,45 @@ public final class HeySovraOverlayController {
                 || phase == HeySovraOverlayState.Phase.THINKING
                 || phase == HeySovraOverlayState.Phase.SPEAKING;
 
+        if (auraCard != null) {
+            auraCard.setPhase(phase);
+        }
+        if (capsuleOrbView != null) {
+            capsuleOrbView.setPhase(phase);
+        }
+        if (headerOrbView != null) {
+            headerOrbView.setPhase(phase);
+        }
+
+        boolean nextCompact = state.isCompactCapsulePreferred(expandedByUser || userComposingText.get());
+        if (nextCompact != currentlyCompact) {
+            currentlyCompact = nextCompact;
+            if (attached && contentStack != null) {
+                try {
+                    AutoTransition transition = new AutoTransition();
+                    transition.setDuration(220L);
+                    TransitionManager.beginDelayedTransition(contentStack, transition);
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+
+        if (auraCard != null) {
+            auraCard.setCornerRadiusDp(currentlyCompact ? 30f : 26f);
+        }
+        if (compactCapsuleRow != null) {
+            compactCapsuleRow.setVisibility(currentlyCompact ? View.VISIBLE : View.GONE);
+        }
+        if (expandedContainer != null) {
+            expandedContainer.setVisibility(currentlyCompact ? View.GONE : View.VISIBLE);
+        }
+
+        if (currentlyCompact) {
+            renderCapsuleTextOnMain();
+            applyAudioLevelPulseOnMain(state.getAudioLevel());
+            return;
+        }
+
         if (statusTextView != null) {
             statusTextView.setText(state.statusLabel());
             if (phase == HeySovraOverlayState.Phase.ERROR) {
@@ -1187,27 +1486,25 @@ public final class HeySovraOverlayController {
                 statusTextView.setTextColor(Color.parseColor(active ? "#7DD3FC" : "#94A3B8"));
             }
         }
-        if (statusDot != null) {
-            int dotColor = phase == HeySovraOverlayState.Phase.ERROR
-                    ? Color.parseColor("#F87171")
-                    : (active ? Color.parseColor("#34D399") : Color.parseColor("#64748B"));
-            statusDot.setBackground(makeCircleDrawable(dotColor));
-        }
-        if (accentBar != null) {
-            int barColor = phase == HeySovraOverlayState.Phase.LISTENING
-                    ? Color.parseColor("#34D399")
-                    : (phase == HeySovraOverlayState.Phase.SPEAKING || phase == HeySovraOverlayState.Phase.THINKING
-                            ? Color.parseColor("#38BDF8")
-                            : Color.parseColor("#475569"));
-            accentBar.setBackground(makeRoundedDrawable(barColor, dp(3), 0, 0));
-        }
-        if (micButton != null) {
+        if (micButton != null && micIconView != null) {
             boolean isListening = phase == HeySovraOverlayState.Phase.LISTENING;
             boolean isSpeaking = phase == HeySovraOverlayState.Phase.SPEAKING;
-            micButton.setBackground(makeCircleDrawable(
-                    Color.parseColor(isListening ? "#10B981" : (isSpeaking ? "#334155" : "#263042"))));
-            micButton.setContentDescription(
-                    isSpeaking ? "Sözünü kes ve konuş" : (isListening ? "Dinliyorum" : "Mikrofonu başlat"));
+            if (isListening) {
+                micButton.setBackground(makeCircleDrawable(Color.parseColor("#10B981")));
+                micIconView.setIconKind(HeySovraAuraView.SovraVectorIconView.IconKind.STOP);
+                micIconView.setIconColor(Color.parseColor("#04120E"));
+                micButton.setContentDescription("Dinlemeyi bitir ve gönder");
+            } else if (isSpeaking) {
+                micButton.setBackground(makeCircleDrawable(Color.parseColor("#334155")));
+                micIconView.setIconKind(HeySovraAuraView.SovraVectorIconView.IconKind.MIC);
+                micIconView.setIconColor(Color.WHITE);
+                micButton.setContentDescription("Sözünü kes ve konuş");
+            } else {
+                micButton.setBackground(makeCircleDrawable(Color.parseColor("#243045")));
+                micIconView.setIconKind(HeySovraAuraView.SovraVectorIconView.IconKind.MIC);
+                micIconView.setIconColor(Color.parseColor("#E0F2FE"));
+                micButton.setContentDescription("Mikrofonu başlat");
+            }
         }
         applyAudioLevelPulseOnMain(state.getAudioLevel());
 
@@ -1221,6 +1518,8 @@ public final class HeySovraOverlayController {
             if (items.isEmpty() && livePartial.isEmpty() && streamingReply.isEmpty()) {
                 if (phase == HeySovraOverlayState.Phase.THINKING) {
                     emptyHintView.setText("Düşünüyor…");
+                } else if (phase == HeySovraOverlayState.Phase.ERROR && !state.getErrorMessage().isEmpty()) {
+                    emptyHintView.setText(state.getErrorMessage());
                 } else {
                     emptyHintView.setText("Dinliyorum… konuşabilir ya da aşağıdan yazabilirsin.");
                 }
@@ -1248,10 +1547,10 @@ public final class HeySovraOverlayController {
     private void updateMessagesScrollHeightOnMain() {
         if (messagesScrollView == null) return;
         DisplayMetrics metrics = context.getResources().getDisplayMetrics();
-        int maxScrollPx = Math.min(dp(220), Math.round(metrics.heightPixels * 0.34f));
+        int maxScrollPx = Math.min(dp(230), Math.round(metrics.heightPixels * 0.34f));
         messagesScrollView.measure(
                 View.MeasureSpec.makeMeasureSpec(
-                        Math.max(dp(260), metrics.widthPixels - dp(48)),
+                        Math.max(dp(260), metrics.widthPixels - dp(56)),
                         View.MeasureSpec.AT_MOST),
                 View.MeasureSpec.makeMeasureSpec(maxScrollPx, View.MeasureSpec.AT_MOST));
         LinearLayout.LayoutParams lp = (LinearLayout.LayoutParams) messagesScrollView.getLayoutParams();
@@ -1274,11 +1573,11 @@ public final class HeySovraOverlayController {
         bubble.setText(text);
         bubble.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
         bubble.setLineSpacing(dp(2), 1.0f);
-        bubble.setPadding(dp(12), dp(8), dp(12), dp(8));
+        bubble.setPadding(dp(13), dp(9), dp(13), dp(9));
         bubble.setMaxWidth(dp(320));
-        bubble.setTextColor(Color.parseColor("#E2E8F0"));
+        bubble.setTextColor(Color.parseColor("#E0F2FE"));
         bubble.setBackground(makeRoundedDrawable(
-                Color.parseColor("#1D2636"), dp(16), dp(1), Color.parseColor("#6634D399")));
+                Color.parseColor("#2422D3EE"), dp(18), dp(1), Color.parseColor("#7734D399")));
         livePartialTextView = bubble;
         row.addView(bubble);
         return row;
@@ -1298,11 +1597,11 @@ public final class HeySovraOverlayController {
         bubble.setText(text);
         bubble.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
         bubble.setLineSpacing(dp(2), 1.0f);
-        bubble.setPadding(dp(12), dp(8), dp(12), dp(8));
+        bubble.setPadding(dp(13), dp(9), dp(13), dp(9));
         bubble.setMaxWidth(dp(320));
         bubble.setTextColor(Color.parseColor("#F1F5F9"));
         bubble.setBackground(makeRoundedDrawable(
-                Color.parseColor("#191E2A"), dp(16), dp(1), Color.parseColor("#4D7DD3FC")));
+                Color.parseColor("#18FFFFFF"), dp(18), dp(1), Color.parseColor("#5538BDF8")));
         streamingReplyTextView = bubble;
         row.addView(bubble);
         return row;
@@ -1323,16 +1622,16 @@ public final class HeySovraOverlayController {
             bubble.setText(item.text);
             bubble.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
             bubble.setLineSpacing(dp(2), 1.0f);
-            bubble.setPadding(dp(12), dp(8), dp(12), dp(8));
+            bubble.setPadding(dp(13), dp(9), dp(13), dp(9));
             bubble.setMaxWidth(dp(320));
             if (item.role == HeySovraOverlayState.Role.USER) {
                 bubble.setTextColor(Color.parseColor("#F8FAFC"));
                 bubble.setBackground(makeRoundedDrawable(
-                        Color.parseColor("#232C3D"), dp(16), dp(1), Color.parseColor("#2E3B52")));
+                        Color.parseColor("#2B3B82F6"), dp(18), dp(1), Color.parseColor("#5560A5FA")));
             } else {
                 bubble.setTextColor(Color.parseColor("#E2E8F0"));
                 bubble.setBackground(makeRoundedDrawable(
-                        Color.parseColor("#191E2A"), dp(16), dp(1), Color.parseColor("#1FFFFFFF")));
+                        Color.parseColor("#16FFFFFF"), dp(18), dp(1), Color.parseColor("#22FFFFFF")));
             }
             row.addView(bubble);
         }
@@ -1340,9 +1639,9 @@ public final class HeySovraOverlayController {
         if (item.role == HeySovraOverlayState.Role.ASSISTANT && item.hasOpenTarget()) {
             LinearLayout card = new LinearLayout(context);
             card.setOrientation(LinearLayout.VERTICAL);
-            card.setPadding(dp(12), dp(8), dp(12), dp(8));
+            card.setPadding(dp(13), dp(9), dp(13), dp(9));
             card.setBackground(makeRoundedDrawable(
-                    Color.parseColor("#172536"), dp(14), dp(1), Color.parseColor("#4D38BDF8")));
+                    Color.parseColor("#2038BDF8"), dp(16), dp(1), Color.parseColor("#5538BDF8")));
             card.setOnClickListener(v -> {
                 dismiss();
                 if (callback != null) {

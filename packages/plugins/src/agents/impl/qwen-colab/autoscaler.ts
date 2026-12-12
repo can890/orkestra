@@ -27,12 +27,14 @@ import { COLAB_TOOLBOX_DIR } from './toolbox';
 import {
   dismissColabWorkSlot,
   isMainSharedAsWork,
+  refreshColabWorkSlots,
   resolveColabComputeTarget,
   startColabWorkSlot,
   stopColabWorkSlot,
   type StartColabWorkSlotOptions,
 } from './work-slot';
 import {
+  AUTO_SCALE_IDLE_TIMEOUT_MINUTES,
   MAX_COLAB_WORK_SLOTS,
   nextColabAutoScaleSlotId,
   readColabWorkSlots,
@@ -46,14 +48,14 @@ import {
  *   tıkanması algılandığında arka planda sırayla L4 -> T4 (Yüksek RAM) -> T4 arar.
  * - Açılan yedek makineye temel araç kutusunu (ve proje komutlarında gerekiyorsa proje
  *   bağımlılıklarını) otomatik kurar, ardından gelen işleri en boş makineye dengeler.
- * - Yedek makinede hem yerel hem uzak tüm işler bittiğinde ve kısa bekleme süresi (90 sn)
+ * - Yedek makinede hem yerel hem uzak tüm işler bittiğinde ve boşta bekleme süresi (10 dk)
  *   dolduğunda makineyi otomatik kapatıp bakiye/fiyat durumunu tazeler.
  */
 
 export const AUTO_SCALE_MACHINE_CANDIDATES: readonly ColabGpuTier[] = ['L4', 'T4_HM', 'T4'];
 export const AUTO_SCALE_MAX_WORKERS = 2;
-export const AUTO_SCALE_IDLE_GRACE_MS = 90_000;
-export const AUTO_SCALE_VM_GUARD_IDLE_MINUTES = 10;
+export const AUTO_SCALE_VM_GUARD_IDLE_MINUTES = AUTO_SCALE_IDLE_TIMEOUT_MINUTES;
+export const AUTO_SCALE_IDLE_GRACE_MS = AUTO_SCALE_VM_GUARD_IDLE_MINUTES * 60_000;
 export const AUTO_SCALE_FAILURE_COOLDOWN_MS = 5 * 60_000;
 export const AUTO_SCALE_SEARCH_MAX_WAIT_MS = 8 * 60_000;
 export const AUTO_SCALE_REAPER_INTERVAL_MS = 20_000;
@@ -680,6 +682,7 @@ export interface ReapAutoScaleDeps {
     timeoutMs?: number
   ) => Promise<RemoteComputeActivity | null>;
   stopWorkSlot: (slotId: string) => Promise<ColabWorkSlotStatus>;
+  refreshWorkSlots?: () => Promise<ColabWorkSlotStatus[]>;
   refreshStatus: () => Promise<unknown>;
   getMuxPressureAt: (session: string) => number | null;
   now: () => number;
@@ -692,6 +695,7 @@ function defaultReapDeps(): ReapAutoScaleDeps {
     resolveAccountBinary: (account) => resolveColabAccountBinary(account, resolveColabBinary()),
     inspectRemoteActivity: inspectRemoteComputeActivityViaSsh,
     stopWorkSlot: stopColabWorkSlot,
+    refreshWorkSlots: refreshColabWorkSlots,
     refreshStatus: () => refreshColabQwenStatus({ skipRemoteActivityProbe: true }),
     getMuxPressureAt: getColabMuxPressureAt,
     now: Date.now,
@@ -700,7 +704,7 @@ function defaultReapDeps(): ReapAutoScaleDeps {
 }
 
 /**
- * Otomatik açılmış yedek makineleri denetler; yerel + uzak tüm işleri bitmiş ve kısa
+ * Otomatik açılmış yedek makineleri denetler; yerel + uzak tüm işleri bitmiş ve 10 dakikalık
  * bekleme süresi dolmuş olanları otomatik kapatır.
  */
 export async function reapIdleColabAutoScaledSlots(
@@ -731,6 +735,7 @@ export async function reapIdleColabAutoScaledSlots(
   );
 
   const stoppedIds: string[] = [];
+  let refreshedWorkSlots = false;
 
   for (const slot of autoSlots) {
     if (getSessionInFlightCount(slot.session) > 0) {
@@ -738,7 +743,7 @@ export async function reapIdleColabAutoScaledSlots(
       continue;
     }
     if (primaryStillUnderPressure) {
-      idleSinceBySession.delete(slot.session);
+      // Birincil darboğaz geçiciyse yedek makinenin birikmiş boşta süresini sıfırlama.
       continue;
     }
 
@@ -753,7 +758,16 @@ export async function reapIdleColabAutoScaledSlots(
     const bin = deps.resolveAccountBinary(slot.account);
     const remote = await deps.inspectRemoteActivity(bin, slot.session, 10_000).catch(() => null);
     if (remote === null) {
-      // Geçici SSH okuma hatasında çalışan işi yanlışlıkla öldürme.
+      // VM içi 10 dk bekçisi makineyi zaten kapattıysa SSH ulaşılamaz olur; yerel boşta süresi
+      // dolduysa colab sessions ile durumu bir kez eşitle (canlı işi zorla öldürmeden).
+      const firstIdle = idleSinceBySession.get(slot.session);
+      const localIdleExpired =
+        (lastLocal > 0 && now - lastLocal >= deps.idleGraceMs) ||
+        (firstIdle !== undefined && now - firstIdle >= deps.idleGraceMs);
+      if (localIdleExpired && !refreshedWorkSlots) {
+        refreshedWorkSlots = true;
+        await deps.refreshWorkSlots?.().catch(() => undefined);
+      }
       continue;
     }
     if (remote.activeJobs > 0) {
@@ -784,8 +798,10 @@ export async function reapIdleColabAutoScaledSlots(
     stoppedIds.push(slot.id);
   }
 
-  if (stoppedIds.length > 0) {
-    await deps.refreshStatus().catch(() => undefined);
+  if (stoppedIds.length > 0 || refreshedWorkSlots) {
+    if (stoppedIds.length > 0) {
+      await deps.refreshStatus().catch(() => undefined);
+    }
     const remaining = deps
       .readWorkSlots()
       .slots.some((s) => s.autoScaled === true && (s.active || s.phase === 'starting'));

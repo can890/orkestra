@@ -1403,6 +1403,7 @@ describe('remote surface allowlist', () => {
     expect([...REMOTE_HEY_SOVRA_PROCEDURES]).toEqual([
       'heySovra.processVoiceClip',
       'heySovra.transcribePartial',
+      'heySovra.verifySpeaker',
       'heySovra.sendMessage',
       'heySovra.claimWake',
       'heySovra.cancelListen',
@@ -1485,6 +1486,27 @@ describe('remote surface allowlist', () => {
       await expect(surface.call('heySovra.transcribePartial', badPartial)).rejects.toMatchObject({
         code: 'CONTRACT_MISMATCH',
       });
+    }
+    await expect(
+      heySovraSurface.call('heySovra.verifySpeaker', {
+        pcm16Base64: 'A'.repeat(64),
+        sampleRate: 16000,
+      })
+    ).resolves.toBe('called');
+    expect(controllers.heySovra!.call).toHaveBeenLastCalledWith(
+      'verifySpeaker',
+      { pcm16Base64: 'A'.repeat(64), sampleRate: 16000 },
+      undefined
+    );
+    for (const badVerify of [
+      { pcm16Base64: 'short' },
+      { pcm16Base64: 'A'.repeat(64), sampleRate: 4000 },
+      { pcm16Base64: 'A'.repeat(64), extra: true },
+      null,
+    ]) {
+      await expect(
+        heySovraSurface.call('heySovra.verifySpeaker', badVerify)
+      ).rejects.toMatchObject({ code: 'CONTRACT_MISMATCH' });
     }
     await expect(
       heySovraSurface.call('heySovra.sendMessage', {
@@ -1635,6 +1657,12 @@ describe('remote surface allowlist', () => {
     await expect(notifSurface.call('heySovra.processVoiceClip', validClip)).rejects.toMatchObject({
       code: 'UNKNOWN_PROCEDURE',
     });
+    await expect(
+      notifSurface.call('heySovra.verifySpeaker', {
+        pcm16Base64: 'A'.repeat(64),
+        sampleRate: 16000,
+      })
+    ).rejects.toMatchObject({ code: 'UNKNOWN_PROCEDURE' });
     await expect(
       notifSurface.call('heySovra.setSettings', { autoSpeakReplies: true })
     ).rejects.toMatchObject({ code: 'UNKNOWN_PROCEDURE' });
@@ -2737,6 +2765,7 @@ describe('smartwatch heySovraWatch channel surface', () => {
 
     expect([...REMOTE_HEY_SOVRA_WATCH_PROCEDURES]).toEqual([
       'heySovra.processVoiceClip',
+      'heySovra.verifySpeaker',
       'heySovra.sendMessage',
       'heySovra.claimWake',
       'heySovra.cancelListen',
@@ -2745,6 +2774,19 @@ describe('smartwatch heySovraWatch channel surface', () => {
       'heySovra.setSettings',
     ]);
     expect([...REMOTE_HEY_SOVRA_WATCH_TOPICS]).toEqual(['heySovra.events']);
+
+    await expect(
+      watchSurface.call('heySovra.verifySpeaker', {
+        pcm16Base64: 'A'.repeat(64),
+        sampleRate: 16000,
+      })
+    ).resolves.toMatchObject({
+      ok: true,
+      input: { pcm16Base64: 'A'.repeat(64), sampleRate: 16000 },
+    });
+    await expect(
+      watchSurface.call('heySovra.verifySpeaker', { pcm16Base64: 'short' })
+    ).rejects.toMatchObject({ code: 'CONTRACT_MISMATCH' });
 
     await expect(
       watchSurface.call('heySovra.processVoiceClip', {

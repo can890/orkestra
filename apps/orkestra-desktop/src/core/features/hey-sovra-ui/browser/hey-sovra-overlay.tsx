@@ -2,6 +2,7 @@ import {
   ArrowRight,
   ArrowUp,
   Clipboard,
+  Keyboard,
   Mic,
   Monitor,
   Square,
@@ -47,6 +48,7 @@ export type HeySovraOverlayHostBridge = {
   hide: () => void;
   focus: () => void;
   setIgnoreMouseEvents?: (ignore: boolean) => void;
+  moveBy?: (delta: { dx: number; dy: number }) => void;
   openMainWindow: () => void;
   openTask: (task: { projectId: string; taskId: string; conversationId: string }) => void;
   onVisibilityChange?: (callback: (visible: boolean) => void) => () => void;
@@ -96,12 +98,41 @@ function isEditableElement(target: EventTarget | null): boolean {
   );
 }
 
+const WINDOW_DRAG_THRESHOLD_PX = 4;
+
+function isInteractiveDragBlocker(target: EventTarget | null): boolean {
+  if (!(target instanceof Element)) return false;
+  return Boolean(target.closest('button, textarea, input, select, a, [role="button"]'));
+}
+
+function resolveDragPointerCoords(event: {
+  screenX: number;
+  screenY: number;
+  clientX: number;
+  clientY: number;
+}): { x: number; y: number } {
+  const hasScreenCoords =
+    Number.isFinite(event.screenX) &&
+    Number.isFinite(event.screenY) &&
+    (event.screenX !== 0 || event.screenY !== 0 || (event.clientX === 0 && event.clientY === 0));
+  return hasScreenCoords
+    ? { x: event.screenX, y: event.screenY }
+    : { x: event.clientX, y: event.clientY };
+}
+
 function resolveDefaultHostBridge(): HeySovraOverlayHostBridge {
-  const api = typeof window !== 'undefined' ? window.electronAPI?.heySovraOverlay : undefined;
+  const api = (
+    typeof window !== 'undefined' ? window.electronAPI?.heySovraOverlay : undefined
+  ) as
+    | (NonNullable<Window['electronAPI']['heySovraOverlay']> & {
+        moveBy?: (delta: { dx: number; dy: number }) => void;
+      })
+    | undefined;
   return {
     hide: () => api?.hide(),
     focus: () => api?.focus(),
     setIgnoreMouseEvents: (ignore) => api?.setIgnoreMouseEvents?.(ignore),
+    moveBy: (delta) => api?.moveBy?.(delta),
     openMainWindow: () => api?.openMainWindow(),
     openTask: (task) => api?.openTask(task),
     onVisibilityChange: api?.onVisibilityChange,
@@ -261,9 +292,13 @@ export function HeySovraOverlayApp({
   const [capturingKind, setCapturingKind] = useState<'screenshot' | 'clipboard' | null>(null);
   const [resolvingConfirmationId, setResolvingConfirmationId] = useState<string | null>(null);
   const [resolvingPermissionIds, setResolvingPermissionIds] = useState<Record<string, boolean>>({});
+  const [composerOpen, setComposerOpen] = useState(false);
+  const [isWindowDragging, setIsWindowDragging] = useState(false);
 
   const visibleRef = useRef(visible);
   visibleRef.current = visible;
+  const isWindowDraggingRef = useRef(false);
+  const cleanupWindowDragRef = useRef<(() => void) | null>(null);
   const stateRef = useRef(state);
   stateRef.current = state;
   const attachmentsRef = useRef(attachments);
@@ -353,6 +388,7 @@ export function HeySovraOverlayApp({
     partialInFlightRef.current = false;
     setInterimTranscript('');
     setStreamingReply(null);
+    setComposerOpen(false);
     setVisible(false);
     syncIgnoreMouse(true);
     playerRef.current?.stop();
@@ -532,10 +568,11 @@ export function HeySovraOverlayApp({
       pendingAutoCloseRef.current = false;
       userTypingRef.current = false;
 
-      // Cevaptan sonra kendiliğinden açılan veya sesli uyandırmayla başlayan mikrofona
-      // TV/başka biri konuştuysa ekrana yazmadan sessizce yok say; otomatik yeniden dinlemede
+      // Konuşmacı kilidi açık ve ses parmak izi kayıtlıysa, manuel başlatma dahil
+      // TV/başka birinin sesini ekrana yazmadan sessizce yok say; otomatik yeniden dinlemede
       // kullanıcıyı dinlemeye devam et (en fazla 3 kez).
-      const enforceSpeakerLock = Boolean(meta?.fromAutoRelisten || meta?.fromVoiceWake);
+      const enforceSpeakerLock =
+        stateRef.current.speakerLockEnabled === true && stateRef.current.speakerEnrolled === true;
       if (enforceSpeakerLock && (await isForeignVoiceClip(clip, stateRef.current))) {
         if (meta?.fromAutoRelisten) {
           foreignVoiceSkipsRef.current += 1;
@@ -712,7 +749,6 @@ export function HeySovraOverlayApp({
       const fromVoiceWake =
         typeof options === 'object' && options !== null && options.fromVoiceWake === true;
       const enforceSpeakerLock =
-        (fromAutoRelisten || fromVoiceWake) &&
         stateRef.current.speakerLockEnabled === true &&
         stateRef.current.speakerEnrolled === true;
       if (!fromAutoRelisten) {
@@ -894,6 +930,8 @@ export function HeySovraOverlayApp({
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      cleanupWindowDragRef.current?.();
+      cleanupWindowDragRef.current = null;
       clearAutoCloseTimer();
       clearAutoRelisten();
     };
@@ -907,21 +945,28 @@ export function HeySovraOverlayApp({
     }
     syncIgnoreMouse(true);
 
-    const handleMouseMove = (event: MouseEvent) => {
+    const handlePointerActivity = (event: MouseEvent | PointerEvent) => {
+      if (isWindowDraggingRef.current) {
+        syncIgnoreMouse(false);
+        return;
+      }
       const card = cardRef.current;
       if (!card) return;
       const rect = card.getBoundingClientRect();
+      const pad = 4;
       const insideCard =
-        event.clientX >= rect.left &&
-        event.clientX <= rect.right &&
-        event.clientY >= rect.top &&
-        event.clientY <= rect.bottom;
+        event.clientX >= rect.left - pad &&
+        event.clientX <= rect.right + pad &&
+        event.clientY >= rect.top - pad &&
+        event.clientY <= rect.bottom + pad;
       syncIgnoreMouse(!insideCard);
     };
 
-    window.addEventListener('mousemove', handleMouseMove, { passive: true });
+    window.addEventListener('mousemove', handlePointerActivity, { passive: true });
+    window.addEventListener('pointermove', handlePointerActivity, { passive: true });
     return () => {
-      window.removeEventListener('mousemove', handleMouseMove);
+      window.removeEventListener('mousemove', handlePointerActivity);
+      window.removeEventListener('pointermove', handlePointerActivity);
     };
   }, [syncIgnoreMouse, visible]);
 
@@ -982,6 +1027,7 @@ export function HeySovraOverlayApp({
         recordingSessionRef.current += 1;
         partialInFlightRef.current = false;
         setInterimTranscript('');
+        setComposerOpen(false);
         syncIgnoreMouse(true);
         playerRef.current?.stop();
         const wasListening =
@@ -1113,6 +1159,7 @@ export function HeySovraOverlayApp({
               clearAutoRelisten();
               pendingAutoCloseRef.current = false;
               playerRef.current?.stop();
+              setComposerOpen(false);
               setVisible(true);
               setLocalError(null);
               setDismissedBackendError(null);
@@ -1459,6 +1506,77 @@ export function HeySovraOverlayApp({
     [clearAutoCloseTimer, syncIgnoreMouse]
   );
 
+  const handleExpandComposer = useCallback(() => {
+    setComposerOpen(true);
+    syncIgnoreMouse(false);
+    bridgeRef.current.focus();
+    requestAnimationFrame(() => {
+      inputRef.current?.focus();
+    });
+  }, [syncIgnoreMouse]);
+
+  const handleSurfacePointerDown = useCallback(
+    (event: React.PointerEvent<HTMLElement>) => {
+      if (!visibleRef.current) return;
+      syncIgnoreMouse(false);
+      bridgeRef.current.focus();
+
+      if (event.button !== 0 || isInteractiveDragBlocker(event.target)) {
+        return;
+      }
+
+      cleanupWindowDragRef.current?.();
+      cleanupWindowDragRef.current = null;
+
+      const pointerId = event.pointerId;
+      const startPt = resolveDragPointerCoords(event);
+      let lastX = startPt.x;
+      let lastY = startPt.y;
+      let moved = false;
+
+      const onWindowPointerMove = (moveEvent: PointerEvent) => {
+        if (moveEvent.pointerId !== pointerId) return;
+        const pt = resolveDragPointerCoords(moveEvent);
+        if (!moved) {
+          if (Math.hypot(pt.x - startPt.x, pt.y - startPt.y) < WINDOW_DRAG_THRESHOLD_PX) {
+            return;
+          }
+          moved = true;
+          isWindowDraggingRef.current = true;
+          setIsWindowDragging(true);
+          syncIgnoreMouse(false);
+        }
+        const dx = Math.round(pt.x - lastX);
+        const dy = Math.round(pt.y - lastY);
+        if (dx !== 0 || dy !== 0) {
+          lastX += dx;
+          lastY += dy;
+          bridgeRef.current.moveBy?.({ dx, dy });
+        }
+      };
+
+      const finishWindowDrag = (endEvent: PointerEvent) => {
+        if (endEvent.pointerId !== pointerId) return;
+        cleanupWindowDragRef.current?.();
+        cleanupWindowDragRef.current = null;
+        if (isWindowDraggingRef.current) {
+          isWindowDraggingRef.current = false;
+          setIsWindowDragging(false);
+        }
+      };
+
+      window.addEventListener('pointermove', onWindowPointerMove, { capture: true, passive: true });
+      window.addEventListener('pointerup', finishWindowDrag, { capture: true });
+      window.addEventListener('pointercancel', finishWindowDrag, { capture: true });
+      cleanupWindowDragRef.current = () => {
+        window.removeEventListener('pointermove', onWindowPointerMove, { capture: true });
+        window.removeEventListener('pointerup', finishWindowDrag, { capture: true });
+        window.removeEventListener('pointercancel', finishWindowDrag, { capture: true });
+      };
+    },
+    [syncIgnoreMouse]
+  );
+
   const isListening =
     isRecording ||
     state.listeningState === 'listening' ||
@@ -1484,6 +1602,19 @@ export function HeySovraOverlayApp({
   const confirmationDisabled =
     state.busy ||
     (pendingConfirmation !== null && resolvingConfirmationId === pendingConfirmation.id);
+  const isExpandedCard =
+    composerOpen ||
+    visibleMessages.length > 0 ||
+    Boolean(streamingReply?.text) ||
+    Boolean(pendingConfirmation) ||
+    pendingPermissions.length > 0 ||
+    Boolean(visibleError) ||
+    attachments.length > 0 ||
+    draft.trim().length > 0;
+  const clampedAudioLevel = Math.min(1, Math.max(0, audioLevel));
+  const cardDynamicStyle = {
+    '--siri-level': clampedAudioLevel.toFixed(3),
+  } as React.CSSProperties;
 
   return (
     <div className="hey-sovra-overlay-root">
@@ -1493,442 +1624,566 @@ export function HeySovraOverlayApp({
         aria-label="Hey Sovra mini asistan"
         data-testid="hey-sovra-overlay-card"
         data-visible={visible ? 'true' : 'false'}
+        data-surface-mode={isExpandedCard ? 'expanded' : 'compact'}
+        data-phase={status.phase}
+        data-dragging={isWindowDragging ? 'true' : 'false'}
         className="hey-sovra-overlay-card"
+        style={cardDynamicStyle}
         onPointerEnter={() => {
           if (visibleRef.current) syncIgnoreMouse(false);
         }}
+        onPointerMove={() => {
+          if (visibleRef.current) syncIgnoreMouse(false);
+        }}
         onPointerLeave={() => {
-          syncIgnoreMouse(true);
+          if (!isWindowDraggingRef.current) syncIgnoreMouse(true);
         }}
         onMouseEnter={() => {
           if (visibleRef.current) syncIgnoreMouse(false);
         }}
+        onMouseMove={() => {
+          if (visibleRef.current) syncIgnoreMouse(false);
+        }}
         onMouseLeave={() => {
-          syncIgnoreMouse(true);
+          if (!isWindowDraggingRef.current) syncIgnoreMouse(true);
         }}
-        onPointerDown={() => {
-          if (visibleRef.current) {
-            syncIgnoreMouse(false);
-            bridgeRef.current.focus();
-          }
-        }}
+        onPointerDown={handleSurfacePointerDown}
       >
-        <div className="hey-sovra-overlay-glow-bar" data-phase={status.phase} />
-
-        <header className="hey-sovra-overlay-header">
-          <div className="hey-sovra-overlay-identity">
-            <HeySovraMiniGlyph size="sm" active={status.active} audioLevel={audioLevel} />
-            <div className="flex flex-col min-w-0">
-              <div className="hey-sovra-overlay-title-row">
-                <span className="hey-sovra-overlay-title">Hey Sovra</span>
-                <span
-                  data-testid="hey-sovra-overlay-host-badge"
-                  className="hey-sovra-overlay-host-badge"
-                >
-                  {hostLabel}
-                </span>
-              </div>
+        {!isExpandedCard ? (
+          <div
+            data-testid="hey-sovra-overlay-compact"
+            className="hey-sovra-siri-compact"
+          >
+            <button
+              type="button"
+              aria-label={
+                isListening
+                  ? 'Dinlemeyi durdur'
+                  : isSpeaking
+                    ? 'Sözünü kes / Konuş'
+                    : 'Mikrofonu başlat'
+              }
+              title={
+                isListening
+                  ? 'Dinlemeyi durdur'
+                  : isSpeaking
+                    ? 'Sözünü kes / Konuş'
+                    : 'Mikrofonu başlat'
+              }
+              data-testid="hey-sovra-overlay-mic"
+              data-active={isListening ? 'true' : 'false'}
+              data-barge-in={isSpeaking && !isListening ? 'true' : 'false'}
+              className="hey-sovra-siri-orb-btn"
+              onClick={handleToggleMic}
+            >
               <span
-                className="hey-sovra-overlay-status"
-                data-active={status.active ? 'true' : 'false'}
-              >
-                <span className="hey-sovra-overlay-status-dot" />
-                <span>{status.label}</span>
-                {isSpeaking && !isListening ? (
-                  <span
-                    data-testid="hey-sovra-overlay-barge-in-hint"
-                    className="hey-sovra-overlay-barge-in-hint"
-                  >
-                    Sözünü kes / Konuş
-                  </span>
-                ) : null}
+                aria-hidden="true"
+                className="hey-sovra-siri-orb-aura"
+                style={{
+                  transform: `scale(${1 + clampedAudioLevel * 0.24})`,
+                }}
+              />
+              <span className="hey-sovra-siri-orb-ring">
+                <HeySovraMiniGlyph size="md" active={status.active} audioLevel={audioLevel} />
               </span>
-            </div>
-          </div>
-
-          <div className="hey-sovra-overlay-actions">
-            <button
-              type="button"
-              className="hey-sovra-overlay-chip-btn"
-              onClick={() => {
-                clearAutoCloseTimer();
-                pendingAutoCloseRef.current = false;
-                setVisible(false);
-                syncIgnoreMouse(true);
-                bridgeRef.current.openMainWindow();
-              }}
-            >
-              Sovra&apos;yı Aç
             </button>
-            <button
-              type="button"
-              aria-label="Kapat"
-              className="hey-sovra-overlay-icon-btn"
-              onClick={hideOverlayNow}
-            >
-              <X className="size-4" />
-            </button>
-          </div>
-        </header>
 
-        <div ref={listRef} className="hey-sovra-overlay-messages">
-          {visibleMessages.length === 0 && !streamingReply?.text ? (
-            <div className="hey-sovra-overlay-empty">
+            <div className="hey-sovra-siri-compact-body">
               {isListening ? (
-                <>
-                  <div className="hey-sovra-overlay-bars" aria-hidden="true">
-                    {[0.65, 1, 0.8, 0.55].map((scale, index) => {
+                <div className="hey-sovra-siri-compact-line">
+                  <div
+                    data-testid="hey-sovra-overlay-voice-pulse"
+                    className="hey-sovra-overlay-bars"
+                    aria-hidden="true"
+                  >
+                    {VOICE_PULSE_BAR_SCALES.map((scale, index) => {
                       const height = Math.max(
-                        6,
-                        Math.round((8 + Math.min(1, audioLevel) * 10) * scale)
+                        5,
+                        Math.round((6 + clampedAudioLevel * 12) * scale)
                       );
                       return <span key={index} style={{ height }} />;
                     })}
                   </div>
-                  <span>Dinliyorum… konuşabilir ya da aşağıdan yazabilirsin.</span>
-                </>
+                  <span
+                    data-testid="hey-sovra-overlay-interim-transcript"
+                    data-placeholder={interimTranscript ? 'false' : 'true'}
+                    className="hey-sovra-siri-compact-text"
+                  >
+                    {interimTranscript || 'Dinliyorum…'}
+                  </span>
+                </div>
               ) : isThinking ? (
-                <span>Düşünüyor…</span>
+                <div className="hey-sovra-siri-compact-line">
+                  <span className="hey-sovra-siri-thinking-dots" aria-hidden="true">
+                    <span />
+                    <span />
+                    <span />
+                  </span>
+                  <span className="hey-sovra-siri-compact-text">Düşünüyor…</span>
+                </div>
+              ) : isSpeaking ? (
+                <div className="hey-sovra-siri-compact-line">
+                  <span className="hey-sovra-siri-compact-text">Konuşuyor…</span>
+                  <span
+                    data-testid="hey-sovra-overlay-barge-in-hint"
+                    className="hey-sovra-overlay-barge-in-hint"
+                  >
+                    Sözünü kes
+                  </span>
+                </div>
               ) : (
-                <span>Ne yapmamı istersin?</span>
+                <>
+                  <span className="hey-sovra-siri-compact-text">Hey Sovra</span>
+                  <span className="hey-sovra-siri-compact-sub">Konuş ya da yaz</span>
+                </>
               )}
             </div>
-          ) : (
-            <>
-              {visibleMessages.map((message) => (
-                <div
-                  key={message.id}
-                  data-role={message.role}
-                  className="hey-sovra-overlay-row"
-                >
-                  <div className="hey-sovra-overlay-bubble">{message.text}</div>
 
-                  {message.role === 'assistant' && message.dispatchedTask ? (
-                    <div
-                      data-testid="hey-sovra-overlay-task-card"
-                      className="hey-sovra-overlay-task-card"
+            <div className="hey-sovra-siri-compact-actions">
+              <button
+                type="button"
+                data-testid="hey-sovra-overlay-expand-composer"
+                aria-label="Klavyeyle yaz"
+                title="Klavyeyle yaz"
+                className="hey-sovra-siri-glass-btn"
+                onClick={handleExpandComposer}
+              >
+                <Keyboard className="size-3.5" />
+              </button>
+              <button
+                type="button"
+                aria-label="Kapat"
+                title="Kapat"
+                className="hey-sovra-siri-glass-btn"
+                onClick={hideOverlayNow}
+              >
+                <X className="size-3.5" />
+              </button>
+            </div>
+          </div>
+        ) : (
+          <>
+            <header className="hey-sovra-overlay-header">
+              <div className="hey-sovra-overlay-identity">
+                <HeySovraMiniGlyph size="sm" active={status.active} audioLevel={audioLevel} />
+                <div className="flex flex-col min-w-0">
+                  <div className="hey-sovra-overlay-title-row">
+                    <span className="hey-sovra-overlay-title">Hey Sovra</span>
+                    <span
+                      data-testid="hey-sovra-overlay-host-badge"
+                      className="hey-sovra-overlay-host-badge"
                     >
-                      <div className="hey-sovra-overlay-task-meta">
-                        <span className="hey-sovra-overlay-task-project">
-                          {message.dispatchedTask.projectName}
-                        </span>
-                        <span className="hey-sovra-overlay-task-title">
-                          {message.dispatchedTask.taskTitle}
-                        </span>
-                      </div>
-                      <button
-                        type="button"
-                        className="hey-sovra-overlay-task-open"
-                        onClick={() => handleOpenTask(message.dispatchedTask!)}
+                      {hostLabel}
+                    </span>
+                  </div>
+                  <span
+                    className="hey-sovra-overlay-status"
+                    data-active={status.active ? 'true' : 'false'}
+                  >
+                    <span className="hey-sovra-overlay-status-dot" />
+                    <span>{status.label}</span>
+                    {isSpeaking && !isListening ? (
+                      <span
+                        data-testid="hey-sovra-overlay-barge-in-hint"
+                        className="hey-sovra-overlay-barge-in-hint"
                       >
-                        <span>Sohbete Git</span>
-                        <ArrowRight className="size-3" />
-                      </button>
+                        Sözünü kes / Konuş
+                      </span>
+                    ) : null}
+                  </span>
+                </div>
+              </div>
+
+              <div className="hey-sovra-overlay-actions">
+                <button
+                  type="button"
+                  className="hey-sovra-overlay-chip-btn"
+                  onClick={() => {
+                    clearAutoCloseTimer();
+                    pendingAutoCloseRef.current = false;
+                    setComposerOpen(false);
+                    setVisible(false);
+                    syncIgnoreMouse(true);
+                    bridgeRef.current.openMainWindow();
+                  }}
+                >
+                  Sovra&apos;yı Aç
+                </button>
+                <button
+                  type="button"
+                  aria-label="Kapat"
+                  className="hey-sovra-overlay-icon-btn"
+                  onClick={hideOverlayNow}
+                >
+                  <X className="size-4" />
+                </button>
+              </div>
+            </header>
+
+            <div ref={listRef} className="hey-sovra-overlay-messages">
+              {visibleMessages.length === 0 && !streamingReply?.text ? (
+                <div className="hey-sovra-overlay-empty">
+                  {isListening ? (
+                    <>
+                      <div className="hey-sovra-overlay-bars" aria-hidden="true">
+                        {[0.65, 1, 0.8, 0.55].map((scale, index) => {
+                          const height = Math.max(
+                            6,
+                            Math.round((8 + clampedAudioLevel * 10) * scale)
+                          );
+                          return <span key={index} style={{ height }} />;
+                        })}
+                      </div>
+                      <span>Dinliyorum… konuşabilir ya da yazabilirsin.</span>
+                    </>
+                  ) : isThinking ? (
+                    <span>Düşünüyor…</span>
+                  ) : (
+                    <span>Ne yapmamı istersin?</span>
+                  )}
+                </div>
+              ) : (
+                <>
+                  {visibleMessages.map((message) => (
+                    <div
+                      key={message.id}
+                      data-role={message.role}
+                      className="hey-sovra-overlay-row"
+                    >
+                      <div className="hey-sovra-overlay-bubble">{message.text}</div>
+
+                      {message.role === 'assistant' && message.dispatchedTask ? (
+                        <div
+                          data-testid="hey-sovra-overlay-task-card"
+                          className="hey-sovra-overlay-task-card"
+                        >
+                          <div className="hey-sovra-overlay-task-meta">
+                            <span className="hey-sovra-overlay-task-project">
+                              {message.dispatchedTask.projectName}
+                            </span>
+                            <span className="hey-sovra-overlay-task-title">
+                              {message.dispatchedTask.taskTitle}
+                            </span>
+                          </div>
+                          <button
+                            type="button"
+                            className="hey-sovra-overlay-task-open"
+                            onClick={() => handleOpenTask(message.dispatchedTask!)}
+                          >
+                            <span>Sohbete Git</span>
+                            <ArrowRight className="size-3" />
+                          </button>
+                        </div>
+                      ) : null}
+
+                      {message.role === 'assistant' && message.audioBase64 ? (
+                        <button
+                          type="button"
+                          className="hey-sovra-overlay-audio-btn"
+                          onClick={() => {
+                            if (playingMessageId === message.id) {
+                              playerRef.current?.stop();
+                            } else {
+                              replayMessageAudio(message);
+                            }
+                          }}
+                        >
+                          {playingMessageId === message.id ? (
+                            <>
+                              <VolumeX className="size-3.5" />
+                              <span>Sustur</span>
+                            </>
+                          ) : (
+                            <>
+                              <Volume2 className="size-3.5" />
+                              <span>Dinle</span>
+                            </>
+                          )}
+                        </button>
+                      ) : null}
+                    </div>
+                  ))}
+                  {streamingReply?.text ? (
+                    <div
+                      data-role="assistant"
+                      data-testid="hey-sovra-overlay-streaming-reply"
+                      className="hey-sovra-overlay-row"
+                    >
+                      <div className="hey-sovra-overlay-bubble hey-sovra-overlay-bubble-streaming">
+                        {streamingReply.text}
+                        <span className="hey-sovra-overlay-stream-caret" aria-hidden="true" />
+                      </div>
                     </div>
                   ) : null}
+                </>
+              )}
+            </div>
 
-                  {message.role === 'assistant' && message.audioBase64 ? (
-                    <button
-                      type="button"
-                      className="hey-sovra-overlay-audio-btn"
-                      onClick={() => {
-                        if (playingMessageId === message.id) {
-                          playerRef.current?.stop();
-                        } else {
-                          replayMessageAudio(message);
+            {pendingConfirmation || pendingPermissions.length > 0 ? (
+              <div className="hey-sovra-overlay-action-tray">
+                {pendingConfirmation ? (
+                  <div
+                    data-testid="hey-sovra-overlay-confirmation-card"
+                    className="hey-sovra-overlay-confirm-card"
+                  >
+                    <div className="hey-sovra-overlay-confirm-body">
+                      <span className="hey-sovra-overlay-confirm-kicker">Onay gerekiyor</span>
+                      <p className="hey-sovra-overlay-confirm-summary">
+                        {pendingConfirmation.summary}
+                      </p>
+                    </div>
+                    <div className="hey-sovra-overlay-confirm-actions">
+                      <button
+                        type="button"
+                        data-testid="hey-sovra-overlay-confirm-cancel"
+                        disabled={confirmationDisabled}
+                        className="hey-sovra-overlay-btn-ghost"
+                        onClick={() =>
+                          void handleResolveConfirmation(pendingConfirmation.id, false)
                         }
-                      }}
-                    >
-                      {playingMessageId === message.id ? (
-                        <>
-                          <VolumeX className="size-3.5" />
-                          <span>Sustur</span>
-                        </>
-                      ) : (
-                        <>
-                          <Volume2 className="size-3.5" />
-                          <span>Dinle</span>
-                        </>
-                      )}
-                    </button>
-                  ) : null}
-                </div>
-              ))}
-              {streamingReply?.text ? (
-                <div
-                  data-role="assistant"
-                  data-testid="hey-sovra-overlay-streaming-reply"
-                  className="hey-sovra-overlay-row"
-                >
-                  <div className="hey-sovra-overlay-bubble hey-sovra-overlay-bubble-streaming">
-                    {streamingReply.text}
-                    <span className="hey-sovra-overlay-stream-caret" aria-hidden="true" />
+                      >
+                        İptal
+                      </button>
+                      <button
+                        type="button"
+                        data-testid="hey-sovra-overlay-confirm-approve"
+                        disabled={confirmationDisabled}
+                        className="hey-sovra-overlay-btn-primary"
+                        onClick={() => void handleResolveConfirmation(pendingConfirmation.id, true)}
+                      >
+                        Onayla
+                      </button>
+                    </div>
                   </div>
-                </div>
-              ) : null}
-            </>
-          )}
-        </div>
+                ) : null}
 
-        {pendingConfirmation || pendingPermissions.length > 0 ? (
-          <div className="hey-sovra-overlay-action-tray">
-            {pendingConfirmation ? (
-              <div
-                data-testid="hey-sovra-overlay-confirmation-card"
-                className="hey-sovra-overlay-confirm-card"
-              >
-                <div className="hey-sovra-overlay-confirm-body">
-                  <span className="hey-sovra-overlay-confirm-kicker">Onay gerekiyor</span>
-                  <p className="hey-sovra-overlay-confirm-summary">{pendingConfirmation.summary}</p>
-                </div>
-                <div className="hey-sovra-overlay-confirm-actions">
-                  <button
-                    type="button"
-                    data-testid="hey-sovra-overlay-confirm-cancel"
-                    disabled={confirmationDisabled}
-                    className="hey-sovra-overlay-btn-ghost"
-                    onClick={() => void handleResolveConfirmation(pendingConfirmation.id, false)}
+                {pendingPermissions.length > 0 ? (
+                  <div
+                    data-testid="hey-sovra-overlay-permissions"
+                    className="hey-sovra-overlay-permissions"
                   >
-                    İptal
-                  </button>
-                  <button
-                    type="button"
-                    data-testid="hey-sovra-overlay-confirm-approve"
-                    disabled={confirmationDisabled}
-                    className="hey-sovra-overlay-btn-primary"
-                    onClick={() => void handleResolveConfirmation(pendingConfirmation.id, true)}
-                  >
-                    Onayla
-                  </button>
-                </div>
+                    {pendingPermissions.map((permission) => {
+                      const isBusyPerm = Boolean(resolvingPermissionIds[permission.requestId]);
+                      return (
+                        <div
+                          key={permission.requestId}
+                          data-testid="hey-sovra-overlay-permission-item"
+                          className="hey-sovra-overlay-permission-item"
+                        >
+                          <div className="hey-sovra-overlay-permission-meta">
+                            <span className="hey-sovra-overlay-permission-heading">
+                              <span className="hey-sovra-overlay-permission-project">
+                                {permission.projectName}
+                              </span>
+                              <span className="hey-sovra-overlay-permission-sep"> · </span>
+                              <span>{permission.title}</span>
+                            </span>
+                            {permission.detail ? (
+                              <span className="hey-sovra-overlay-permission-detail">
+                                {permission.detail}
+                              </span>
+                            ) : null}
+                          </div>
+                          <div className="hey-sovra-overlay-permission-actions">
+                            <button
+                              type="button"
+                              data-testid={`hey-sovra-overlay-permission-deny-${permission.requestId}`}
+                              disabled={isBusyPerm}
+                              className="hey-sovra-overlay-btn-ghost"
+                              onClick={() => void handleResolvePermission(permission, false)}
+                            >
+                              Reddet
+                            </button>
+                            <button
+                              type="button"
+                              data-testid={`hey-sovra-overlay-permission-allow-${permission.requestId}`}
+                              disabled={isBusyPerm}
+                              className="hey-sovra-overlay-btn-primary"
+                              onClick={() => void handleResolvePermission(permission, true)}
+                            >
+                              İzin Ver
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                ) : null}
               </div>
             ) : null}
 
-            {pendingPermissions.length > 0 ? (
+            {visibleError ? (
+              <div className="hey-sovra-overlay-error" role="alert">
+                <span>{visibleError}</span>
+                <button
+                  type="button"
+                  aria-label="Hatayı kapat"
+                  className="hey-sovra-overlay-icon-btn"
+                  onClick={handleDismissError}
+                >
+                  <X className="size-3.5" />
+                </button>
+              </div>
+            ) : null}
+
+            {attachments.length > 0 ? (
               <div
-                data-testid="hey-sovra-overlay-permissions"
-                className="hey-sovra-overlay-permissions"
+                data-testid="hey-sovra-overlay-attachments"
+                className="hey-sovra-overlay-attachments"
               >
-                {pendingPermissions.map((permission) => {
-                  const isBusyPerm = Boolean(resolvingPermissionIds[permission.requestId]);
+                {attachments.map((attachment, index) => {
+                  const chip = formatAttachmentChip(attachment);
                   return (
-                    <div
-                      key={permission.requestId}
-                      data-testid="hey-sovra-overlay-permission-item"
-                      className="hey-sovra-overlay-permission-item"
+                    <span
+                      key={`${attachment.kind}-${index}`}
+                      data-testid={`hey-sovra-overlay-attachment-${attachment.kind}`}
+                      className="hey-sovra-overlay-attachment-chip"
                     >
-                      <div className="hey-sovra-overlay-permission-meta">
-                        <span className="hey-sovra-overlay-permission-heading">
-                          <span className="hey-sovra-overlay-permission-project">
-                            {permission.projectName}
-                          </span>
-                          <span className="hey-sovra-overlay-permission-sep"> · </span>
-                          <span>{permission.title}</span>
-                        </span>
-                        {permission.detail ? (
-                          <span className="hey-sovra-overlay-permission-detail">
-                            {permission.detail}
-                          </span>
-                        ) : null}
-                      </div>
-                      <div className="hey-sovra-overlay-permission-actions">
-                        <button
-                          type="button"
-                          data-testid={`hey-sovra-overlay-permission-deny-${permission.requestId}`}
-                          disabled={isBusyPerm}
-                          className="hey-sovra-overlay-btn-ghost"
-                          onClick={() => void handleResolvePermission(permission, false)}
-                        >
-                          Reddet
-                        </button>
-                        <button
-                          type="button"
-                          data-testid={`hey-sovra-overlay-permission-allow-${permission.requestId}`}
-                          disabled={isBusyPerm}
-                          className="hey-sovra-overlay-btn-primary"
-                          onClick={() => void handleResolvePermission(permission, true)}
-                        >
-                          İzin Ver
-                        </button>
-                      </div>
-                    </div>
+                      {attachment.kind === 'clipboard' ? (
+                        <Clipboard className="size-3 shrink-0" />
+                      ) : (
+                        <Monitor className="size-3 shrink-0" />
+                      )}
+                      <span className="hey-sovra-overlay-attachment-label">{chip.title}</span>
+                      {chip.preview ? (
+                        <span className="hey-sovra-overlay-attachment-preview">{chip.preview}</span>
+                      ) : null}
+                      <button
+                        type="button"
+                        aria-label={`${chip.title} ekini kaldır`}
+                        className="hey-sovra-overlay-attachment-remove"
+                        onClick={() => handleRemoveAttachment(index)}
+                      >
+                        <X className="size-3" />
+                      </button>
+                    </span>
                   );
                 })}
               </div>
             ) : null}
-          </div>
-        ) : null}
 
-        {visibleError ? (
-          <div className="hey-sovra-overlay-error" role="alert">
-            <span>{visibleError}</span>
-            <button
-              type="button"
-              aria-label="Hatayı kapat"
-              className="hey-sovra-overlay-icon-btn"
-              onClick={handleDismissError}
-            >
-              <X className="size-3.5" />
-            </button>
-          </div>
-        ) : null}
-
-        {attachments.length > 0 ? (
-          <div
-            data-testid="hey-sovra-overlay-attachments"
-            className="hey-sovra-overlay-attachments"
-          >
-            {attachments.map((attachment, index) => {
-              const chip = formatAttachmentChip(attachment);
-              return (
-                <span
-                  key={`${attachment.kind}-${index}`}
-                  data-testid={`hey-sovra-overlay-attachment-${attachment.kind}`}
-                  className="hey-sovra-overlay-attachment-chip"
+            {isListening ? (
+              <div
+                data-testid="hey-sovra-overlay-live-voice"
+                className="hey-sovra-overlay-live-voice"
+              >
+                <div
+                  data-testid="hey-sovra-overlay-voice-pulse"
+                  className="hey-sovra-overlay-bars"
+                  aria-hidden="true"
                 >
-                  {attachment.kind === 'clipboard' ? (
-                    <Clipboard className="size-3 shrink-0" />
-                  ) : (
-                    <Monitor className="size-3 shrink-0" />
-                  )}
-                  <span className="hey-sovra-overlay-attachment-label">{chip.title}</span>
-                  {chip.preview ? (
-                    <span className="hey-sovra-overlay-attachment-preview">{chip.preview}</span>
-                  ) : null}
-                  <button
-                    type="button"
-                    aria-label={`${chip.title} ekini kaldır`}
-                    className="hey-sovra-overlay-attachment-remove"
-                    onClick={() => handleRemoveAttachment(index)}
-                  >
-                    <X className="size-3" />
-                  </button>
+                  {VOICE_PULSE_BAR_SCALES.map((scale, index) => {
+                    const height = Math.max(
+                      5,
+                      Math.round((6 + clampedAudioLevel * 12) * scale)
+                    );
+                    return <span key={index} style={{ height }} />;
+                  })}
+                </div>
+                <span
+                  data-testid="hey-sovra-overlay-interim-transcript"
+                  className={
+                    interimTranscript
+                      ? 'hey-sovra-overlay-interim-text'
+                      : 'hey-sovra-overlay-interim-text hey-sovra-overlay-interim-placeholder'
+                  }
+                >
+                  {interimTranscript || 'Dinliyorum… konuşabilirsin'}
                 </span>
-              );
-            })}
-          </div>
-        ) : null}
+              </div>
+            ) : null}
 
-        {isListening ? (
-          <div
-            data-testid="hey-sovra-overlay-live-voice"
-            className="hey-sovra-overlay-live-voice"
-          >
-            <div
-              data-testid="hey-sovra-overlay-voice-pulse"
-              className="hey-sovra-overlay-bars"
-              aria-hidden="true"
-            >
-              {VOICE_PULSE_BAR_SCALES.map((scale, index) => {
-                const height = Math.max(
-                  5,
-                  Math.round((6 + Math.min(1, audioLevel) * 12) * scale)
-                );
-                return <span key={index} style={{ height }} />;
-              })}
+            <div className="hey-sovra-overlay-composer">
+              <div className="hey-sovra-overlay-context-btns">
+                <button
+                  type="button"
+                  aria-label="Ekranı Göster"
+                  title="Ekranı Göster"
+                  data-testid="hey-sovra-overlay-capture-screen"
+                  data-active={hasScreenAttachment ? 'true' : 'false'}
+                  disabled={capturingKind !== null || state.busy}
+                  className="hey-sovra-overlay-context-btn"
+                  onClick={() => void handleCaptureScreen()}
+                >
+                  <Monitor className="size-3.5" />
+                </button>
+                <button
+                  type="button"
+                  aria-label="Panoyu Ekle"
+                  title="Panoyu Ekle"
+                  data-testid="hey-sovra-overlay-read-clipboard"
+                  data-active={hasClipboardAttachment ? 'true' : 'false'}
+                  disabled={capturingKind !== null || state.busy}
+                  className="hey-sovra-overlay-context-btn"
+                  onClick={() => void handleReadClipboard()}
+                >
+                  <Clipboard className="size-3.5" />
+                </button>
+              </div>
+
+              <textarea
+                ref={inputRef}
+                rows={1}
+                value={draft}
+                placeholder="Sovra'ya yaz veya konuş…"
+                aria-label="Sovra'ya mesaj yaz"
+                className="hey-sovra-overlay-input"
+                onPointerDown={() => bridgeRef.current.focus()}
+                onFocus={() => bridgeRef.current.focus()}
+                onChange={(event) => {
+                  const nextVal = event.target.value;
+                  setDraft(nextVal);
+                  if (nextVal.trim().length > 0) {
+                    userTypingRef.current = true;
+                    clearAutoRelisten();
+                  }
+                }}
+                onKeyDown={(event) => {
+                  if (event.key === 'Enter' && !event.shiftKey) {
+                    event.preventDefault();
+                    void handleSendMessage(draft);
+                  }
+                }}
+              />
+
+              <button
+                type="button"
+                aria-label={
+                  isListening
+                    ? 'Dinlemeyi durdur'
+                    : isSpeaking
+                      ? 'Sözünü kes / Konuş'
+                      : 'Mikrofonu başlat'
+                }
+                title={
+                  isListening
+                    ? 'Dinlemeyi durdur'
+                    : isSpeaking
+                      ? 'Sözünü kes / Konuş'
+                      : 'Mikrofonu başlat'
+                }
+                data-testid="hey-sovra-overlay-mic"
+                data-active={isListening ? 'true' : 'false'}
+                data-barge-in={isSpeaking && !isListening ? 'true' : 'false'}
+                className="hey-sovra-overlay-mic-btn"
+                onClick={handleToggleMic}
+              >
+                {isListening ? <Square className="size-3.5" /> : <Mic className="size-4" />}
+              </button>
+
+              <button
+                type="button"
+                aria-label="Gönder"
+                data-testid="hey-sovra-overlay-send"
+                disabled={!canSend}
+                className="hey-sovra-overlay-send-btn"
+                onClick={() => void handleSendMessage(draft)}
+              >
+                <ArrowUp className="size-4" />
+              </button>
             </div>
-            <span
-              data-testid="hey-sovra-overlay-interim-transcript"
-              className={
-                interimTranscript
-                  ? 'hey-sovra-overlay-interim-text'
-                  : 'hey-sovra-overlay-interim-text hey-sovra-overlay-interim-placeholder'
-              }
-            >
-              {interimTranscript || 'Dinliyorum… konuşabilirsin'}
-            </span>
-          </div>
-        ) : null}
-
-        <div className="hey-sovra-overlay-composer">
-          <div className="hey-sovra-overlay-context-btns">
-            <button
-              type="button"
-              aria-label="Ekranı Göster"
-              title="Ekranı Göster"
-              data-testid="hey-sovra-overlay-capture-screen"
-              data-active={hasScreenAttachment ? 'true' : 'false'}
-              disabled={capturingKind !== null || state.busy}
-              className="hey-sovra-overlay-context-btn"
-              onClick={() => void handleCaptureScreen()}
-            >
-              <Monitor className="size-3.5" />
-            </button>
-            <button
-              type="button"
-              aria-label="Panoyu Ekle"
-              title="Panoyu Ekle"
-              data-testid="hey-sovra-overlay-read-clipboard"
-              data-active={hasClipboardAttachment ? 'true' : 'false'}
-              disabled={capturingKind !== null || state.busy}
-              className="hey-sovra-overlay-context-btn"
-              onClick={() => void handleReadClipboard()}
-            >
-              <Clipboard className="size-3.5" />
-            </button>
-          </div>
-
-          <textarea
-            ref={inputRef}
-            rows={1}
-            value={draft}
-            placeholder="Sovra'ya yaz veya konuş…"
-            aria-label="Sovra'ya mesaj yaz"
-            className="hey-sovra-overlay-input"
-            onPointerDown={() => bridgeRef.current.focus()}
-            onFocus={() => bridgeRef.current.focus()}
-            onChange={(event) => {
-              const nextVal = event.target.value;
-              setDraft(nextVal);
-              if (nextVal.trim().length > 0) {
-                userTypingRef.current = true;
-                clearAutoRelisten();
-              }
-            }}
-            onKeyDown={(event) => {
-              if (event.key === 'Enter' && !event.shiftKey) {
-                event.preventDefault();
-                void handleSendMessage(draft);
-              }
-            }}
-          />
-
-          <button
-            type="button"
-            aria-label={
-              isListening
-                ? 'Dinlemeyi durdur'
-                : isSpeaking
-                  ? 'Sözünü kes / Konuş'
-                  : 'Mikrofonu başlat'
-            }
-            title={
-              isListening
-                ? 'Dinlemeyi durdur'
-                : isSpeaking
-                  ? 'Sözünü kes / Konuş'
-                  : 'Mikrofonu başlat'
-            }
-            data-testid="hey-sovra-overlay-mic"
-            data-active={isListening ? 'true' : 'false'}
-            data-barge-in={isSpeaking && !isListening ? 'true' : 'false'}
-            className="hey-sovra-overlay-mic-btn"
-            onClick={handleToggleMic}
-          >
-            {isListening ? <Square className="size-3.5" /> : <Mic className="size-4" />}
-          </button>
-
-          <button
-            type="button"
-            aria-label="Gönder"
-            data-testid="hey-sovra-overlay-send"
-            disabled={!canSend}
-            className="hey-sovra-overlay-send-btn"
-            onClick={() => void handleSendMessage(draft)}
-          >
-            <ArrowUp className="size-4" />
-          </button>
-        </div>
+          </>
+        )}
       </section>
     </div>
   );

@@ -1167,16 +1167,23 @@ public final class HeySovraHostRpc {
         return out;
     }
 
-    /** Kırpılmış sesi base64 (NO_WRAP) yapar; sınırı aşarsa veya ses yoksa null (eklenmez). */
-    private static String encodeSpeakerPcm(byte[] pcm, int maxBytes) {
+    /** Kırpılmış ve kısık sesi dengelenmiş PCM16'yı base64 (NO_WRAP) yapar; sınırı aşarsa veya ses yoksa null. */
+    static String encodeSpeakerPcm(byte[] pcm, int maxBytes) {
         byte[] trimmed = trimSpeakerPcm(pcm, maxBytes);
         if (trimmed == null) return null;
+        byte[] normalized = HeySovraAudioUtils.normalizeQuietPcm16(trimmed);
         try {
-            String b64 = android.util.Base64.encodeToString(trimmed, android.util.Base64.NO_WRAP);
+            String b64 = android.util.Base64.encodeToString(normalized, android.util.Base64.NO_WRAP);
             if (b64 == null || b64.isEmpty() || b64.length() > MAX_PCM_BASE64_LENGTH) return null;
             return b64;
         } catch (RuntimeException ignored) {
-            return null;
+            // Saf JVM birim testlerinde android.util.Base64 stub null/exception verebilir; java.util.Base64'e düş.
+            try {
+                String b64 = java.util.Base64.getEncoder().encodeToString(normalized);
+                return (b64 == null || b64.isEmpty() || b64.length() > MAX_PCM_BASE64_LENGTH) ? null : b64;
+            } catch (RuntimeException ignoredFallback) {
+                return null;
+            }
         }
     }
 

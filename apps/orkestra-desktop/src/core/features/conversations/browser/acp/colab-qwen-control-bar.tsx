@@ -1158,7 +1158,7 @@ export function ColabQwenControlBar({ providerId }: { providerId: string | null 
                     Darboğazda otomatik L4/T4 aç
                   </span>
                   <span className="text-[10px] text-foreground-muted">
-                    Yük artınca yedek makine kurar, iş bitince kapatır
+                    Yük artınca yedek makine kurar, iş bitince 10 dk sonra kapatır
                   </span>
                 </span>
                 <span

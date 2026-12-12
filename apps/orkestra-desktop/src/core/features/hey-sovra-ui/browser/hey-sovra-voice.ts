@@ -24,6 +24,7 @@ const SPEAKER_EARLY_CHECK_MIN_SAMPLES = 12_800; // ~0.8 sn @ 16 kHz
 const SPEAKER_EARLY_CHECK_MAX_SAMPLES = 48_000; // 3 sn @ 16 kHz
 const SPEAKER_TRAILING_WINDOW_SAMPLES = 16_000; // ~1.0 sn @ 16 kHz
 const SPEAKER_TRAILING_STEP_SAMPLES = 9_600; // ~0.6 sn @ 16 kHz
+const SPEAKER_FINAL_TAIL_MIN_NEW_SAMPLES = 8_000; // ~0.5 sn @ 16 kHz
 const SPEAKER_UNKNOWN_RETRY_SAMPLES = 6_400; // ~0.4 sn @ 16 kHz
 const SPEAKER_OWNER_CUTOFF_MARGIN_SAMPLES = 3_200; // ~200 ms @ 16 kHz
 const SPEAKER_TRAILING_FOREIGN_CUTOFF_HITS = 2;
@@ -552,7 +553,7 @@ export class HeySovraVoiceRecorder {
       audio: {
         echoCancellation: true,
         noiseSuppression: true,
-        autoGainControl: true,
+        autoGainControl: !options.verifySpeakerChunk,
       },
     });
     const streamStartPromise = streamingClient
@@ -878,7 +879,9 @@ export class HeySovraVoiceRecorder {
           const cleaned = cleanDictationText(res.data.text, { removeFillerWords: true });
           if (cleaned && cleaned !== streaming.lastLiveText) {
             streaming.lastLiveText = cleaned;
-            if (!recording.speechConfirmed) {
+            const speakerAllowsConfirm =
+              !recording.options.verifySpeakerChunk || recording.speakerState === 'owner';
+            if (!recording.speechConfirmed && speakerAllowsConfirm) {
               recording.speechConfirmed = true;
               recording.lastSpeechAt = Date.now();
             }
@@ -953,6 +956,10 @@ export class HeySovraVoiceRecorder {
             recording.lastOwnerLiveText = recording.streaming?.lastLiveText ?? '';
             recording.lastSpeakerCheckSamples = recording.totalSamples;
             recording.trailingForeignHits = 0;
+            if (!recording.speechConfirmed && recording.lastOwnerLiveText) {
+              recording.speechConfirmed = true;
+              recording.lastSpeechAt = Date.now();
+            }
             recording.options.onSpeakerStateChange?.('owner');
             if (recording.lastOwnerLiveText) {
               recording.options.onLiveTranscript?.(recording.lastOwnerLiveText);
@@ -1098,29 +1105,28 @@ export class HeySovraVoiceRecorder {
       .catch(() => {});
   }
 
-  private finalizeWithOwnerTrim(
+  private cancelStreaming(streaming: ActiveStreamingDictation | null): void {
+    if (!streaming) return;
+    streaming.failed = true;
+    streaming.abort.abort();
+    void streaming.client
+      .cancelDictationStream({ sessionId: streaming.sessionId })
+      .catch(() => {});
+  }
+
+  private completeWithOwnerTrim(
     recording: ActiveRecording,
+    streaming: ActiveStreamingDictation | null,
+    merged: Int16Array,
+    durationMs: number,
     reason: CapturedVoiceClip['reason']
   ): void {
-    if (recording.stopped) return;
-    recording.stopped = true;
-    const durationMs = Date.now() - recording.startedAt;
-    const merged = concatInt16Chunks(recording.chunks, recording.totalSamples);
     const trimEnd = Math.min(
       merged.length,
       recording.lastOwnerSamples + SPEAKER_OWNER_CUTOFF_MARGIN_SAMPLES
     );
     const ownerSlice = trimEnd > 0 ? merged.subarray(0, trimEnd) : merged;
-    const streaming = recording.streaming;
-    if (streaming) {
-      streaming.failed = true;
-      streaming.abort.abort();
-      void streaming.client
-        .cancelDictationStream({ sessionId: streaming.sessionId })
-        .catch(() => {});
-    }
-    this.cleanup(recording);
-    recording.options.onLevel?.(0);
+    this.cancelStreaming(streaming);
 
     if (ownerSlice.length === 0) {
       recording.options.onCancel?.();
@@ -1136,6 +1142,94 @@ export class HeySovraVoiceRecorder {
       hadSpeech: true,
       reason,
       ...(ownerLiveText ? { liveTranscript: ownerLiveText } : {}),
+    });
+  }
+
+  private finalizeWithOwnerTrim(
+    recording: ActiveRecording,
+    reason: CapturedVoiceClip['reason']
+  ): void {
+    if (recording.stopped) return;
+    recording.stopped = true;
+    const durationMs = Date.now() - recording.startedAt;
+    const merged = concatInt16Chunks(recording.chunks, recording.totalSamples);
+    this.cleanup(recording);
+    recording.options.onLevel?.(0);
+    this.completeWithOwnerTrim(recording, recording.streaming, merged, durationMs, reason);
+  }
+
+  private async finalizeWithSpeakerGate(
+    recording: ActiveRecording,
+    streaming: ActiveStreamingDictation | null,
+    merged: Int16Array,
+    durationMs: number,
+    hadSpeech: boolean,
+    reason: CapturedVoiceClip['reason'],
+    sessionGen: number
+  ): Promise<void> {
+    const verifySpeakerChunk = recording.options.verifySpeakerChunk;
+    if (verifySpeakerChunk) {
+      const targetSr = streaming?.sampleRate ?? TARGET_SAMPLE_RATE;
+
+      if (recording.speakerState === 'pending') {
+        const checkSlice =
+          merged.length > SPEAKER_EARLY_CHECK_MAX_SAMPLES
+            ? merged.subarray(merged.length - SPEAKER_EARLY_CHECK_MAX_SAMPLES)
+            : merged;
+        const verdict = await verifySpeakerChunk(
+          int16ToBase64(normalizeQuietPcm16(checkSlice)),
+          targetSr
+        ).catch(() => 'unknown' as const);
+        if (sessionGen !== this.sessionGeneration) {
+          this.cancelStreaming(streaming);
+          return;
+        }
+        if (verdict === 'foreign') {
+          recording.options.onSpeakerStateChange?.('foreign');
+          this.cancelStreaming(streaming);
+          recording.options.onCancel?.();
+          return;
+        }
+        if (verdict === 'owner') {
+          recording.speakerState = 'owner';
+          recording.options.onSpeakerStateChange?.('owner');
+        }
+      } else if (
+        recording.speakerState === 'owner' &&
+        recording.lastOwnerSamples > 0 &&
+        merged.length - recording.lastOwnerSamples >= SPEAKER_FINAL_TAIL_MIN_NEW_SAMPLES
+      ) {
+        const tailSlice =
+          merged.length > SPEAKER_TRAILING_WINDOW_SAMPLES
+            ? merged.subarray(merged.length - SPEAKER_TRAILING_WINDOW_SAMPLES)
+            : merged;
+        const verdict = await verifySpeakerChunk(
+          int16ToBase64(normalizeQuietPcm16(tailSlice)),
+          targetSr
+        ).catch(() => 'unknown' as const);
+        if (sessionGen !== this.sessionGeneration) {
+          this.cancelStreaming(streaming);
+          return;
+        }
+        if (verdict === 'foreign') {
+          this.completeWithOwnerTrim(recording, streaming, merged, durationMs, reason);
+          return;
+        }
+      }
+    }
+
+    if (streaming && !streaming.failed) {
+      await this.finalizeStreaming(recording, streaming, merged, durationMs, hadSpeech, reason);
+      return;
+    }
+
+    const normalized = normalizeQuietPcm16(merged);
+    recording.options.onComplete({
+      pcm16Base64: int16ToBase64(normalized),
+      sampleRate: TARGET_SAMPLE_RATE,
+      durationMs,
+      hadSpeech,
+      reason,
     });
   }
 
@@ -1223,27 +1317,35 @@ export class HeySovraVoiceRecorder {
     recording.options.onLevel?.(0);
 
     if (merged.length === 0 || durationMs < MIN_CLIP_DURATION_MS) {
-      if (streaming) {
-        streaming.failed = true;
-        streaming.abort.abort();
-        void streaming.client
-          .cancelDictationStream({ sessionId: streaming.sessionId })
-          .catch(() => {});
-      }
+      this.cancelStreaming(streaming);
       recording.options.onCancel?.();
       return;
     }
 
     if (reason === 'timeout' && !hadSpeech && !streaming?.lastLiveText.trim()) {
-      if (streaming) {
-        streaming.failed = true;
-        streaming.abort.abort();
-        void streaming.client
-          .cancelDictationStream({ sessionId: streaming.sessionId })
-          .catch(() => {});
-      }
+      this.cancelStreaming(streaming);
       recording.options.onCancel?.();
       return;
+    }
+
+    if (recording.options.verifySpeakerChunk) {
+      const needsFinalCheck =
+        recording.speakerState === 'pending' ||
+        (recording.speakerState === 'owner' &&
+          recording.lastOwnerSamples > 0 &&
+          merged.length - recording.lastOwnerSamples >= SPEAKER_FINAL_TAIL_MIN_NEW_SAMPLES);
+      if (needsFinalCheck) {
+        void this.finalizeWithSpeakerGate(
+          recording,
+          streaming,
+          merged,
+          durationMs,
+          hadSpeech,
+          reason,
+          this.sessionGeneration
+        );
+        return;
+      }
     }
 
     if (streaming && !streaming.failed) {

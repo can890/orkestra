@@ -1,51 +1,118 @@
+@keyframes hey-sovra-siri-aura-rotate {
+  0% {
+    transform: rotate(0deg);
+  }
+  100% {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes hey-sovra-siri-breathe {
+  0%,
+  100% {
+    opacity: 0.74;
+    transform: scale(0.985);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1.03);
+  }
+}
+
+@keyframes hey-sovra-siri-thinking-pulse {
+  0%,
+  100% {
+    opacity: 0.45;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+
+@keyframes hey-sovra-stream-caret-blink {
+  0%,
+  100% {
+    opacity: 0.25;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+
 .hey-sovra-overlay-root {
   width: 100vw;
   height: 100vh;
   display: flex;
   flex-direction: column;
-  justify-content: flex-end;
-  align-items: center;
-  padding: 12px 16px 10px;
+  justify-content: flex-start;
+  align-items: flex-end;
+  padding: 10px 10px 14px;
   box-sizing: border-box;
   background: transparent;
   overflow: hidden;
   pointer-events: none;
   font-family:
+    'SF Pro Text',
     'Inter Variable',
     Inter,
     -apple-system,
     BlinkMacSystemFont,
-    'SF Pro Text',
     sans-serif;
 }
 
 .hey-sovra-overlay-card {
+  --siri-level: 0;
   position: relative;
-  width: min(528px, 100%);
-  max-height: min(460px, calc(100vh - 22px));
+  width: min(352px, 100%);
+  max-height: min(496px, calc(100vh - 24px));
   display: flex;
   flex-direction: column;
-  border-radius: 24px;
+  border-radius: 28px;
   background:
-    radial-gradient(120% 80% at 50% 0%, rgba(56, 189, 248, 0.08) 0%, rgba(16, 185, 129, 0.04) 36%, transparent 72%),
-    rgba(13, 16, 23, 0.92);
-  border: 1px solid rgba(255, 255, 255, 0.11);
+    radial-gradient(
+      140% 110% at 12% 0%,
+      rgba(56, 189, 248, 0.14) 0%,
+      rgba(129, 140, 248, 0.08) 38%,
+      rgba(232, 121, 249, 0.05) 68%,
+      transparent 100%
+    ),
+    linear-gradient(160deg, rgba(22, 26, 38, 0.82) 0%, rgba(11, 14, 22, 0.88) 100%);
+  border: 1px solid rgba(255, 255, 255, 0.18);
   box-shadow:
-    0 22px 54px -16px rgba(0, 0, 0, 0.72),
-    0 4px 16px rgba(0, 0, 0, 0.35),
-    inset 0 1px 0 rgba(255, 255, 255, 0.12);
-  backdrop-filter: blur(28px) saturate(145%);
-  -webkit-backdrop-filter: blur(28px) saturate(145%);
-  color: #f1f5f9;
+    0 24px 56px -14px rgba(0, 0, 0, 0.64),
+    0 6px 20px rgba(0, 0, 0, 0.34),
+    inset 0 1px 0 rgba(255, 255, 255, 0.24),
+    inset 0 -1px 0 rgba(255, 255, 255, 0.06);
+  backdrop-filter: blur(42px) saturate(190%);
+  -webkit-backdrop-filter: blur(42px) saturate(190%);
+  color: #f8fafc;
   outline: none;
   overflow: hidden;
   pointer-events: auto;
+  cursor: grab;
+  user-select: none;
+  transform-origin: top right;
   opacity: 0;
-  transform: translate3d(0, 26px, 0) scale(0.972);
+  transform: translate3d(0, -10px, 0) scale(0.95);
   transition:
-    transform 250ms cubic-bezier(0.22, 1, 0.36, 1),
-    opacity 200ms ease-out;
-  will-change: transform, opacity;
+    width 320ms cubic-bezier(0.22, 1, 0.36, 1),
+    border-radius 300ms cubic-bezier(0.22, 1, 0.36, 1),
+    transform 280ms cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 200ms ease-out,
+    box-shadow 260ms ease;
+  will-change: transform, opacity, width;
+}
+
+.hey-sovra-overlay-card[data-surface-mode='expanded'] {
+  width: min(392px, 100%);
+  border-radius: 24px;
+  cursor: default;
+  user-select: text;
+}
+
+.hey-sovra-overlay-card[data-dragging='true'] {
+  cursor: grabbing;
+  transition: opacity 150ms ease;
 }
 
 .hey-sovra-overlay-card[data-visible='true'] {
@@ -55,68 +122,244 @@
 
 .hey-sovra-overlay-card[data-visible='false'] {
   opacity: 0;
-  transform: translate3d(0, 22px, 0) scale(0.98);
+  transform: translate3d(0, -8px, 0) scale(0.96);
   pointer-events: none;
 }
 
-.hey-sovra-overlay-glow-bar {
-  height: 2.5px;
-  width: 100%;
-  background: linear-gradient(
-    90deg,
-    rgba(148, 163, 184, 0.12),
-    rgba(148, 163, 184, 0.28),
-    rgba(148, 163, 184, 0.12)
+/* Apple Intelligence / Siri esintili çok renkli canlı kenar ışığı */
+.hey-sovra-overlay-card::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  padding: 1.5px;
+  background: conic-gradient(
+    from 135deg,
+    rgba(56, 189, 248, 0.72),
+    rgba(129, 140, 248, 0.72),
+    rgba(232, 121, 249, 0.7),
+    rgba(52, 211, 153, 0.72),
+    rgba(56, 189, 248, 0.72)
   );
-  transition: opacity 220ms ease;
+  -webkit-mask:
+    linear-gradient(#fff 0 0) content-box,
+    linear-gradient(#fff 0 0);
+  -webkit-mask-composite: xor;
+  mask-composite: exclude;
+  pointer-events: none;
+  opacity: 0.42;
+  transition: opacity 260ms ease;
+  z-index: 3;
 }
 
-.hey-sovra-overlay-glow-bar[data-phase='listening'],
-.hey-sovra-overlay-glow-bar[data-phase='speaking'] {
-  background: linear-gradient(
-    90deg,
-    rgba(52, 211, 153, 0.15) 0%,
-    rgba(56, 189, 248, 0.92) 35%,
-    rgba(52, 211, 153, 0.92) 65%,
-    rgba(56, 189, 248, 0.15) 100%
+.hey-sovra-overlay-card[data-phase='listening']::before,
+.hey-sovra-overlay-card[data-phase='speaking']::before {
+  opacity: calc(0.76 + var(--siri-level) * 0.24);
+}
+
+.hey-sovra-overlay-card[data-phase='thinking']::before {
+  opacity: 0.72;
+  animation: hey-sovra-siri-thinking-pulse 1.5s ease-in-out infinite;
+}
+
+.hey-sovra-overlay-card[data-phase='listening'],
+.hey-sovra-overlay-card[data-phase='speaking'] {
+  box-shadow:
+    0 24px 56px -14px rgba(0, 0, 0, 0.64),
+    0 0 calc(22px + var(--siri-level) * 20px) -4px rgba(129, 140, 248, 0.34),
+    0 0 calc(16px + var(--siri-level) * 14px) -4px rgba(56, 189, 248, 0.28),
+    inset 0 1px 0 rgba(255, 255, 255, 0.28);
+}
+
+/* Aşama 1: Kompakt Işıltılı Siri Kapsülü */
+.hey-sovra-siri-compact {
+  position: relative;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-height: 70px;
+  padding: 12px 13px 12px 14px;
+}
+
+.hey-sovra-siri-orb-btn {
+  appearance: none;
+  position: relative;
+  flex-shrink: 0;
+  width: 44px;
+  height: 44px;
+  padding: 0;
+  border: none;
+  border-radius: 999px;
+  background: transparent;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  isolation: isolate;
+}
+
+.hey-sovra-siri-orb-aura {
+  position: absolute;
+  inset: -4px;
+  border-radius: 999px;
+  background: conic-gradient(
+    from 0deg,
+    rgba(56, 189, 248, 0.92),
+    rgba(99, 102, 241, 0.92),
+    rgba(232, 121, 249, 0.9),
+    rgba(52, 211, 153, 0.9),
+    rgba(56, 189, 248, 0.92)
   );
-  background-size: 200% 100%;
-  animation: hey-sovra-overlay-shimmer 2.1s ease-in-out infinite;
+  filter: blur(7px);
+  opacity: 0.56;
+  animation: hey-sovra-siri-aura-rotate 4.4s linear infinite;
+  transition: transform 90ms ease-out, opacity 220ms ease;
+  pointer-events: none;
+  z-index: 0;
 }
 
-.hey-sovra-overlay-glow-bar[data-phase='thinking'] {
-  background: linear-gradient(
-    90deg,
-    rgba(56, 189, 248, 0.18) 0%,
-    rgba(125, 211, 252, 0.78) 50%,
-    rgba(56, 189, 248, 0.18) 100%
+.hey-sovra-siri-orb-btn[data-active='true'] .hey-sovra-siri-orb-aura,
+.hey-sovra-siri-orb-btn[data-barge-in='true'] .hey-sovra-siri-orb-aura {
+  opacity: 0.92;
+  animation-duration: 2.6s;
+}
+
+.hey-sovra-siri-orb-ring {
+  position: relative;
+  z-index: 1;
+  width: 42px;
+  height: 42px;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: radial-gradient(
+    circle at 30% 24%,
+    rgba(36, 44, 62, 0.95) 0%,
+    rgba(13, 17, 26, 0.96) 75%
   );
-  background-size: 180% 100%;
-  animation: hey-sovra-overlay-shimmer 1.4s ease-in-out infinite;
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.28),
+    0 4px 14px rgba(0, 0, 0, 0.42);
 }
 
-@keyframes hey-sovra-overlay-shimmer {
-  0% {
-    background-position: 0% 50%;
-    opacity: 0.72;
-  }
-  50% {
-    background-position: 100% 50%;
-    opacity: 1;
-  }
-  100% {
-    background-position: 0% 50%;
-    opacity: 0.72;
-  }
+.hey-sovra-siri-compact-body {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 3px;
 }
 
+.hey-sovra-siri-compact-line {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.hey-sovra-siri-compact-text {
+  min-width: 0;
+  flex: 1 1 auto;
+  font-size: 13.5px;
+  font-weight: 500;
+  letter-spacing: -0.012em;
+  line-height: 1.32;
+  color: rgba(248, 250, 252, 0.96);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  word-break: break-word;
+}
+
+.hey-sovra-siri-compact-text[data-placeholder='true'] {
+  color: rgba(226, 232, 240, 0.84);
+}
+
+.hey-sovra-siri-compact-sub {
+  font-size: 11px;
+  line-height: 1.25;
+  color: rgba(148, 163, 184, 0.86);
+}
+
+.hey-sovra-siri-thinking-dots {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.hey-sovra-siri-thinking-dots span {
+  width: 5px;
+  height: 5px;
+  border-radius: 999px;
+  background: linear-gradient(135deg, #38bdf8, #e879f9);
+  animation: hey-sovra-siri-thinking-pulse 1.15s ease-in-out infinite;
+}
+
+.hey-sovra-siri-thinking-dots span:nth-child(2) {
+  animation-delay: 160ms;
+}
+
+.hey-sovra-siri-thinking-dots span:nth-child(3) {
+  animation-delay: 320ms;
+}
+
+.hey-sovra-siri-compact-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+.hey-sovra-siri-glass-btn {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(255, 255, 255, 0.07);
+  color: rgba(226, 232, 240, 0.86);
+  cursor: pointer;
+  transition:
+    background 150ms ease,
+    border-color 150ms ease,
+    color 150ms ease,
+    transform 120ms ease;
+}
+
+.hey-sovra-siri-glass-btn:hover {
+  background: rgba(255, 255, 255, 0.15);
+  border-color: rgba(255, 255, 255, 0.24);
+  color: #ffffff;
+}
+
+.hey-sovra-siri-glass-btn:active {
+  transform: scale(0.95);
+}
+
+/* Aşama 2: Genişletilmiş Siri Cevap Kartı */
 .hey-sovra-overlay-header {
+  position: relative;
+  z-index: 2;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
-  padding: 11px 14px 9px;
-  border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+  gap: 8px;
+  padding: 11px 13px 9px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  cursor: grab;
+  user-select: none;
+}
+
+.hey-sovra-overlay-card[data-dragging='true'] .hey-sovra-overlay-header {
+  cursor: grabbing;
 }
 
 .hey-sovra-overlay-identity {
@@ -134,7 +377,7 @@
 }
 
 .hey-sovra-overlay-title {
-  font-size: 13px;
+  font-size: 12.5px;
   font-weight: 600;
   letter-spacing: -0.01em;
   color: rgba(248, 250, 252, 0.96);
@@ -145,10 +388,10 @@
   align-items: center;
   padding: 1px 7px;
   border-radius: 999px;
-  background: rgba(255, 255, 255, 0.06);
-  border: 1px solid rgba(255, 255, 255, 0.11);
-  color: rgba(203, 213, 225, 0.82);
-  font-size: 10px;
+  background: rgba(255, 255, 255, 0.07);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  color: rgba(203, 213, 225, 0.85);
+  font-size: 9.5px;
   font-weight: 500;
   line-height: 1.5;
   letter-spacing: 0.01em;
@@ -159,12 +402,12 @@
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  font-size: 11.5px;
-  color: rgba(148, 163, 184, 0.92);
+  font-size: 11px;
+  color: rgba(148, 163, 184, 0.9);
 }
 
 .hey-sovra-overlay-status[data-active='true'] {
-  color: rgba(125, 211, 252, 0.95);
+  color: rgba(165, 226, 255, 0.96);
 }
 
 .hey-sovra-overlay-status-dot {
@@ -175,25 +418,28 @@
 }
 
 .hey-sovra-overlay-status[data-active='true'] .hey-sovra-overlay-status-dot {
-  background: #34d399;
-  box-shadow: 0 0 8px rgba(52, 211, 153, 0.7);
+  background: linear-gradient(135deg, #38bdf8, #e879f9);
+  box-shadow: 0 0 8px rgba(129, 140, 248, 0.8);
 }
 
 .hey-sovra-overlay-actions {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
   flex-shrink: 0;
 }
 
 .hey-sovra-overlay-chip-btn {
   appearance: none;
-  border: 1px solid rgba(255, 255, 255, 0.1);
-  background: rgba(255, 255, 255, 0.05);
-  color: rgba(226, 232, 240, 0.88);
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  border: 1px solid rgba(255, 255, 255, 0.11);
+  background: rgba(255, 255, 255, 0.06);
+  color: rgba(226, 232, 240, 0.86);
   border-radius: 999px;
-  padding: 4px 10px;
-  font-size: 11px;
+  padding: 4px 9px;
+  font-size: 10.5px;
   font-weight: 500;
   cursor: pointer;
   transition:
@@ -203,8 +449,8 @@
 }
 
 .hey-sovra-overlay-chip-btn:hover {
-  background: rgba(255, 255, 255, 0.11);
-  border-color: rgba(255, 255, 255, 0.2);
+  background: rgba(255, 255, 255, 0.13);
+  border-color: rgba(255, 255, 255, 0.22);
   color: #ffffff;
 }
 
@@ -213,11 +459,11 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 28px;
-  height: 28px;
+  width: 26px;
+  height: 26px;
   border-radius: 999px;
   border: 1px solid transparent;
-  background: rgba(255, 255, 255, 0.05);
+  background: rgba(255, 255, 255, 0.06);
   color: rgba(203, 213, 225, 0.88);
   cursor: pointer;
   transition:
@@ -226,27 +472,29 @@
 }
 
 .hey-sovra-overlay-icon-btn:hover {
-  background: rgba(255, 255, 255, 0.12);
+  background: rgba(255, 255, 255, 0.14);
   color: #ffffff;
 }
 
 .hey-sovra-overlay-messages {
+  position: relative;
+  z-index: 2;
   flex: 1 1 auto;
-  min-height: 76px;
-  max-height: 238px;
+  min-height: 52px;
+  max-height: 268px;
   overflow-y: auto;
-  padding: 12px 14px;
+  padding: 11px 13px;
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 9px;
 }
 
 .hey-sovra-overlay-messages::-webkit-scrollbar {
-  width: 5px;
+  width: 4px;
 }
 
 .hey-sovra-overlay-messages::-webkit-scrollbar-thumb {
-  background: rgba(148, 163, 184, 0.24);
+  background: rgba(148, 163, 184, 0.26);
   border-radius: 999px;
 }
 
@@ -254,39 +502,42 @@
   display: flex;
   align-items: center;
   justify-content: center;
-  gap: 12px;
-  min-height: 68px;
-  padding: 8px 10px;
+  gap: 10px;
+  min-height: 46px;
+  padding: 6px 8px;
   text-align: center;
-  color: rgba(203, 213, 225, 0.84);
-  font-size: 13px;
+  color: rgba(203, 213, 225, 0.82);
+  font-size: 12.5px;
 }
 
 .hey-sovra-overlay-bars {
   display: inline-flex;
   align-items: center;
-  gap: 3px;
+  gap: 2.5px;
   height: 18px;
+  flex-shrink: 0;
 }
 
 .hey-sovra-overlay-bars span {
   display: block;
   width: 2.5px;
   border-radius: 999px;
-  background: rgba(226, 232, 240, 0.88);
+  background: linear-gradient(180deg, #7dd3fc 0%, #c084fc 55%, #34d399 100%);
   transition: height 80ms ease;
 }
 
 .hey-sovra-overlay-live-voice {
+  position: relative;
+  z-index: 2;
   display: flex;
   align-items: center;
   gap: 9px;
-  margin: 0 12px 6px;
-  padding: 6px 11px;
-  border-radius: 12px;
-  background: rgba(255, 255, 255, 0.045);
-  border: 1px solid rgba(255, 255, 255, 0.11);
-  color: rgba(226, 232, 240, 0.92);
+  margin: 0 11px 6px;
+  padding: 7px 11px;
+  border-radius: 14px;
+  background: rgba(255, 255, 255, 0.055);
+  border: 1px solid rgba(165, 180, 252, 0.2);
+  color: rgba(241, 245, 249, 0.94);
   font-size: 12px;
   line-height: 1.35;
 }
@@ -299,53 +550,43 @@
   -webkit-box-orient: vertical;
   overflow: hidden;
   word-break: break-word;
-  color: rgba(241, 245, 249, 0.92);
+  color: rgba(248, 250, 252, 0.95);
 }
 
 .hey-sovra-overlay-bubble-streaming {
-  border-color: rgba(125, 211, 252, 0.24);
+  border-color: rgba(125, 211, 252, 0.28);
 }
 
 .hey-sovra-overlay-stream-caret {
   display: inline-block;
-  width: 6px;
+  width: 5px;
   height: 12px;
   margin-left: 4px;
   border-radius: 2px;
   vertical-align: -1px;
-  background: rgba(125, 211, 252, 0.85);
+  background: linear-gradient(180deg, #7dd3fc, #e879f9);
   animation: hey-sovra-stream-caret-blink 0.9s ease-in-out infinite;
 }
 
-@keyframes hey-sovra-stream-caret-blink {
-  0%,
-  100% {
-    opacity: 0.25;
-  }
-  50% {
-    opacity: 1;
-  }
-}
-
 .hey-sovra-overlay-interim-placeholder {
-  color: rgba(148, 163, 184, 0.85);
+  color: rgba(148, 163, 184, 0.86);
 }
 
 .hey-sovra-overlay-barge-in-hint {
-  margin-left: 6px;
+  margin-left: 5px;
   padding: 1px 7px;
   border-radius: 999px;
-  border: 1px solid rgba(255, 255, 255, 0.14);
-  background: rgba(255, 255, 255, 0.06);
-  color: rgba(226, 232, 240, 0.84);
-  font-size: 10px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: rgba(255, 255, 255, 0.08);
+  color: rgba(241, 245, 249, 0.88);
+  font-size: 9.5px;
   font-weight: 500;
 }
 
 .hey-sovra-overlay-row {
   display: flex;
   flex-direction: column;
-  max-width: 88%;
+  max-width: 90%;
 }
 
 .hey-sovra-overlay-row[data-role='user'] {
@@ -359,25 +600,25 @@
 }
 
 .hey-sovra-overlay-bubble {
-  border-radius: 16px;
-  padding: 9px 13px;
+  border-radius: 17px;
+  padding: 8.5px 12.5px;
   font-size: 13px;
-  line-height: 1.48;
+  line-height: 1.46;
   white-space: pre-wrap;
   word-break: break-word;
 }
 
 .hey-sovra-overlay-row[data-role='user'] .hey-sovra-overlay-bubble {
-  background: rgba(51, 65, 85, 0.72);
-  border: 1px solid rgba(148, 163, 184, 0.22);
+  background: linear-gradient(135deg, rgba(56, 189, 248, 0.24), rgba(129, 140, 248, 0.26));
+  border: 1px solid rgba(165, 180, 252, 0.28);
   color: #f8fafc;
   border-bottom-right-radius: 6px;
 }
 
 .hey-sovra-overlay-row[data-role='assistant'] .hey-sovra-overlay-bubble {
-  background: rgba(26, 32, 44, 0.84);
-  border: 1px solid rgba(255, 255, 255, 0.08);
-  color: #e2e8f0;
+  background: rgba(255, 255, 255, 0.065);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  color: rgba(241, 245, 249, 0.95);
   border-bottom-left-radius: 6px;
 }
 
@@ -388,9 +629,9 @@
   justify-content: space-between;
   gap: 10px;
   padding: 8px 11px;
-  border-radius: 13px;
-  background: rgba(15, 23, 42, 0.78);
-  border: 1px solid rgba(125, 211, 252, 0.22);
+  border-radius: 14px;
+  background: rgba(15, 23, 42, 0.62);
+  border: 1px solid rgba(125, 211, 252, 0.26);
 }
 
 .hey-sovra-overlay-task-meta {
@@ -420,8 +661,8 @@
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  border: 1px solid rgba(125, 211, 252, 0.3);
-  background: rgba(56, 189, 248, 0.12);
+  border: 1px solid rgba(125, 211, 252, 0.32);
+  background: rgba(56, 189, 248, 0.14);
   color: #e0f2fe;
   border-radius: 10px;
   padding: 5px 9px;
@@ -431,7 +672,7 @@
 }
 
 .hey-sovra-overlay-task-open:hover {
-  background: rgba(56, 189, 248, 0.22);
+  background: rgba(56, 189, 248, 0.24);
 }
 
 .hey-sovra-overlay-audio-btn {
@@ -449,15 +690,17 @@
 }
 
 .hey-sovra-overlay-audio-btn:hover {
-  color: #e2e8f0;
+  color: #f1f5f9;
 }
 
 .hey-sovra-overlay-error {
-  margin: 0 14px 8px;
+  position: relative;
+  z-index: 2;
+  margin: 0 12px 8px;
   padding: 7px 11px;
-  border-radius: 11px;
-  background: rgba(127, 29, 29, 0.36);
-  border: 1px solid rgba(248, 113, 113, 0.32);
+  border-radius: 12px;
+  background: rgba(127, 29, 29, 0.42);
+  border: 1px solid rgba(248, 113, 113, 0.35);
   color: #fecaca;
   font-size: 12px;
   display: flex;
@@ -467,48 +710,50 @@
 }
 
 .hey-sovra-overlay-composer {
+  position: relative;
+  z-index: 2;
   display: flex;
   align-items: flex-end;
-  gap: 8px;
-  margin: 2px 12px 12px;
-  padding: 6px 8px 6px 12px;
-  border-radius: 18px;
-  background: rgba(255, 255, 255, 0.055);
-  border: 1px solid rgba(255, 255, 255, 0.1);
+  gap: 6px;
+  margin: 2px 11px 11px;
+  padding: 5px 6px 5px 8px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.075);
+  border: 1px solid rgba(255, 255, 255, 0.14);
   transition: border-color 150ms ease, background 150ms ease;
 }
 
 .hey-sovra-overlay-composer:focus-within {
-  border-color: rgba(125, 211, 252, 0.45);
-  background: rgba(255, 255, 255, 0.075);
+  border-color: rgba(165, 180, 252, 0.5);
+  background: rgba(255, 255, 255, 0.1);
 }
 
 .hey-sovra-overlay-input {
   flex: 1 1 auto;
-  min-height: 24px;
-  max-height: 82px;
+  min-height: 22px;
+  max-height: 76px;
   resize: none;
   border: none;
   outline: none;
   background: transparent;
   color: #f8fafc;
   font: inherit;
-  font-size: 13px;
-  line-height: 1.45;
-  padding: 4px 0;
+  font-size: 12.5px;
+  line-height: 1.4;
+  padding: 4px 2px;
 }
 
 .hey-sovra-overlay-input::placeholder {
-  color: rgba(148, 163, 184, 0.72);
+  color: rgba(148, 163, 184, 0.78);
 }
 
 .hey-sovra-overlay-mic-btn {
   appearance: none;
-  width: 32px;
-  height: 32px;
+  width: 30px;
+  height: 30px;
   border-radius: 999px;
-  border: 1px solid rgba(255, 255, 255, 0.1);
-  background: rgba(255, 255, 255, 0.07);
+  border: 1px solid rgba(255, 255, 255, 0.13);
+  background: rgba(255, 255, 255, 0.08);
   color: #e2e8f0;
   display: inline-flex;
   align-items: center;
@@ -519,31 +764,31 @@
 }
 
 .hey-sovra-overlay-mic-btn[data-active='true'] {
-  background: linear-gradient(135deg, rgba(16, 185, 129, 0.9), rgba(14, 165, 233, 0.9));
-  border-color: rgba(125, 211, 252, 0.65);
+  background: linear-gradient(135deg, rgba(56, 189, 248, 0.92), rgba(168, 85, 247, 0.9));
+  border-color: rgba(196, 181, 253, 0.72);
   color: #ffffff;
-  box-shadow: 0 0 14px rgba(52, 211, 153, 0.42);
+  box-shadow: 0 0 14px rgba(129, 140, 248, 0.48);
 }
 
 .hey-sovra-overlay-mic-btn[data-barge-in='true'] {
-  background: rgba(241, 245, 249, 0.14);
-  border-color: rgba(241, 245, 249, 0.36);
+  background: rgba(241, 245, 249, 0.16);
+  border-color: rgba(241, 245, 249, 0.4);
   color: #f8fafc;
-  box-shadow: 0 0 0 2px rgba(241, 245, 249, 0.1);
+  box-shadow: 0 0 0 2px rgba(241, 245, 249, 0.12);
 }
 
 .hey-sovra-overlay-mic-btn[data-barge-in='true']:hover {
-  background: rgba(241, 245, 249, 0.24);
-  border-color: rgba(248, 250, 252, 0.55);
+  background: rgba(241, 245, 249, 0.25);
+  border-color: rgba(248, 250, 252, 0.58);
 }
 
 .hey-sovra-overlay-send-btn {
   appearance: none;
-  width: 32px;
-  height: 32px;
+  width: 30px;
+  height: 30px;
   border-radius: 999px;
   border: none;
-  background: rgba(125, 211, 252, 0.92);
+  background: linear-gradient(135deg, #7dd3fc, #a5b4fc);
   color: #090d16;
   display: inline-flex;
   align-items: center;
@@ -554,7 +799,7 @@
 }
 
 .hey-sovra-overlay-send-btn:disabled {
-  opacity: 0.32;
+  opacity: 0.3;
   cursor: default;
 }
 
@@ -563,10 +808,12 @@
 }
 
 .hey-sovra-overlay-action-tray {
+  position: relative;
+  z-index: 2;
   display: flex;
   flex-direction: column;
   gap: 6px;
-  margin: 0 12px 8px;
+  margin: 0 11px 8px;
   max-height: 160px;
   overflow-y: auto;
 }
@@ -586,9 +833,9 @@
   gap: 8px;
   padding: 9px 11px;
   border-radius: 14px;
-  background: rgba(255, 255, 255, 0.048);
-  border: 1px solid rgba(255, 255, 255, 0.13);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.07);
 }
 
 .hey-sovra-overlay-confirm-body {
@@ -603,7 +850,7 @@
   font-weight: 600;
   letter-spacing: 0.03em;
   text-transform: uppercase;
-  color: rgba(148, 163, 184, 0.85);
+  color: rgba(148, 163, 184, 0.88);
 }
 
 .hey-sovra-overlay-confirm-summary {
@@ -634,8 +881,8 @@
   gap: 10px;
   padding: 8px 10px;
   border-radius: 13px;
-  background: rgba(255, 255, 255, 0.042);
-  border: 1px solid rgba(255, 255, 255, 0.11);
+  background: rgba(255, 255, 255, 0.055);
+  border: 1px solid rgba(255, 255, 255, 0.12);
 }
 
 .hey-sovra-overlay-permission-meta {
@@ -682,7 +929,7 @@
 .hey-sovra-overlay-btn-primary {
   appearance: none;
   border: 1px solid rgba(248, 250, 252, 0.25);
-  background: rgba(241, 245, 249, 0.92);
+  background: rgba(241, 245, 249, 0.94);
   color: #0f172a;
   border-radius: 9px;
   padding: 4px 10px;
@@ -705,8 +952,8 @@
 
 .hey-sovra-overlay-btn-ghost {
   appearance: none;
-  border: 1px solid rgba(255, 255, 255, 0.13);
-  background: rgba(255, 255, 255, 0.055);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.06);
   color: rgba(226, 232, 240, 0.86);
   border-radius: 9px;
   padding: 4px 9px;
@@ -720,7 +967,7 @@
 }
 
 .hey-sovra-overlay-btn-ghost:hover:not(:disabled) {
-  background: rgba(255, 255, 255, 0.11);
+  background: rgba(255, 255, 255, 0.13);
   color: #ffffff;
 }
 
@@ -730,10 +977,12 @@
 }
 
 .hey-sovra-overlay-attachments {
+  position: relative;
+  z-index: 2;
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
-  margin: 0 12px 6px;
+  margin: 0 11px 6px;
 }
 
 .hey-sovra-overlay-attachment-chip {
@@ -743,9 +992,9 @@
   max-width: 240px;
   padding: 3px 6px 3px 8px;
   border-radius: 999px;
-  background: rgba(255, 255, 255, 0.065);
-  border: 1px solid rgba(255, 255, 255, 0.13);
-  color: rgba(226, 232, 240, 0.92);
+  background: rgba(255, 255, 255, 0.075);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  color: rgba(226, 232, 240, 0.94);
   font-size: 11px;
   line-height: 1.3;
 }
@@ -782,16 +1031,16 @@
 }
 
 .hey-sovra-overlay-attachment-remove:hover {
-  background: rgba(255, 255, 255, 0.12);
+  background: rgba(255, 255, 255, 0.14);
   color: #ffffff;
 }
 
 .hey-sovra-overlay-context-btns {
   display: inline-flex;
   align-items: center;
-  gap: 2px;
+  gap: 1px;
   flex-shrink: 0;
-  padding-bottom: 2px;
+  padding-bottom: 1px;
 }
 
 .hey-sovra-overlay-context-btn {
@@ -799,8 +1048,8 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 28px;
-  height: 28px;
+  width: 26px;
+  height: 26px;
   padding: 0;
   border-radius: 999px;
   border: 1px solid transparent;
@@ -815,13 +1064,13 @@
 }
 
 .hey-sovra-overlay-context-btn:hover:not(:disabled) {
-  background: rgba(255, 255, 255, 0.08);
+  background: rgba(255, 255, 255, 0.1);
   color: #f8fafc;
 }
 
 .hey-sovra-overlay-context-btn[data-active='true'] {
-  background: rgba(255, 255, 255, 0.1);
-  border-color: rgba(255, 255, 255, 0.16);
+  background: rgba(255, 255, 255, 0.13);
+  border-color: rgba(255, 255, 255, 0.2);
   color: #f8fafc;
 }
 

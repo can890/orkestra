@@ -145,6 +145,7 @@ export {
   AUTO_SCALE_IDLE_GRACE_MS,
   AUTO_SCALE_MACHINE_CANDIDATES,
   AUTO_SCALE_MAX_WORKERS,
+  AUTO_SCALE_VM_GUARD_IDLE_MINUTES,
   detectColabBottleneck,
   ensureColabAutoScaleReaperRunning,
   pickAutoScaleAccount,

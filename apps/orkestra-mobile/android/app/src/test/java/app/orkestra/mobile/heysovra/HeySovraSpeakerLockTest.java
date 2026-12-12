@@ -260,4 +260,35 @@ public class HeySovraSpeakerLockTest {
         assertTrue(HeySovraHostRpc.parseVerifySpeakerResult(new JSONObject().put("success", false)));
         assertTrue(HeySovraHostRpc.parseVerifySpeakerResult(null));
     }
+
+    @Test
+    public void liveDictationIsBypassedWhenSpeakerLockIsActive() {
+        assertTrue(HeySovraWakeService.shouldUseLiveDictationForOverlay(true, false, true, false));
+        assertFalse(HeySovraWakeService.shouldUseLiveDictationForOverlay(true, false, true, true));
+        assertFalse(HeySovraWakeService.shouldUseLiveDictationForOverlay(false, false, true, false));
+        assertFalse(HeySovraWakeService.shouldUseLiveDictationForOverlay(true, true, true, false));
+    }
+
+    @Test
+    public void encodeSpeakerPcmNormalizesQuietVoiceForWeSpeaker() {
+        int samples = HeySovraHostRpc.MIN_SPEAKER_PCM_BYTES / 2;
+        short[] quiet = new short[samples];
+        for (int i = 0; i < samples; i++) {
+            quiet[i] = (short) (i % 2 == 0 ? 500 : -500);
+        }
+        byte[] raw = HeySovraAudioUtils.shortsToLittleEndianBytes(quiet, quiet.length);
+        String b64 = HeySovraHostRpc.encodeSpeakerPcm(raw, HeySovraHostRpc.MAX_WAKE_VOICE_PCM_BYTES);
+        assertTrue(b64 != null && !b64.isEmpty());
+        byte[] decoded = java.util.Base64.getDecoder().decode(b64);
+        assertEquals(raw.length, decoded.length);
+        short first = (short) ((decoded[0] & 0xff) | ((decoded[1] & 0xff) << 8));
+        assertTrue("Expected quiet speaker PCM to be boosted (>= 3500), got " + first, first >= 3500);
+    }
+
+    @Test
+    public void continuousAmbientAbsorbsTvRmsOnPhone() {
+        double floor = HeySovraAudioUtils.absorbContinuousAmbient(40.0, 1_500.0);
+        assertTrue("Expected floor to adapt upward for TV ambient, got " + floor, floor > 1_000.0);
+        assertTrue(HeySovraAudioUtils.adaptiveThreshold(floor, HeySovraWakeService.MIN_SPEECH_RMS) > 1_500.0);
+    }
 }

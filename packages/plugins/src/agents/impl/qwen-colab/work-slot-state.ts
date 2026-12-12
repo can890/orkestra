@@ -17,6 +17,8 @@ import type { ColabGpuTier, ColabHardwareInfo } from './ssh';
 export const COLAB_WORK_SESSION = 'sovra-is';
 /** Darboğazda otomatik açılan geçici yedek makinelerin oturum adı öneki. */
 export const COLAB_AUTOSCALE_PREFIX = 'sovra-yedek';
+/** Otomatik açılan yedek Colab makinelerinin iş bitiminden sonraki boşta kapanma süresi (dk). */
+export const AUTO_SCALE_IDLE_TIMEOUT_MINUTES = 10;
 export const MAX_COLAB_WORK_SLOTS = 6;
 /** Yapay zekâ makinesinin çalışma alanı kimliği (ortak kullanımda birincil seçilebilir). */
 export const COLAB_MAIN_WORKSPACE_ID = 'main';

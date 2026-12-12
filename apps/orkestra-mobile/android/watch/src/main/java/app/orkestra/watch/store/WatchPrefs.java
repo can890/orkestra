@@ -38,6 +38,7 @@ public final class WatchPrefs {
     private static final String KEY_WAKE_ENABLED = "wake_enabled";
     private static final String KEY_SPEAK_REPLIES = "speak_replies";
     private static final String KEY_ANNOUNCE_TASKS = "announce_tasks";
+    private static final String KEY_SPEAKER_LOCK_ENABLED = "speaker_lock_enabled";
     private static final String KEY_LAST_STATUS = "last_status";
     private static final String KEY_LAST_TRANSCRIPT = "last_transcript";
     private static final String KEY_LAST_REPLY = "last_reply";
@@ -80,6 +81,15 @@ public final class WatchPrefs {
 
     public void setAnnounceTasksEnabled(boolean enabled) {
         prefs.edit().putBoolean(KEY_ANNOUNCE_TASKS, enabled).apply();
+    }
+
+    /** Masaüstünden öğrenilen son sahip-ses kilidi durumunu kalıcı olarak okur. */
+    public boolean isSpeakerLockEnabled() {
+        return prefs.getBoolean(KEY_SPEAKER_LOCK_ENABLED, false);
+    }
+
+    public void setSpeakerLockEnabled(boolean enabled) {
+        prefs.edit().putBoolean(KEY_SPEAKER_LOCK_ENABLED, enabled).apply();
     }
 
     public String getLastStatus() {

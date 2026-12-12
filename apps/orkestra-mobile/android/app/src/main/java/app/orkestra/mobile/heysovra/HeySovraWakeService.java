@@ -316,10 +316,21 @@ public final class HeySovraWakeService extends Service {
 
     /**
      * Ekran açık ve kilitli değilken Android yerel `SpeechRecognizer` ile canlı kelime kelime dikte
-     * kullanılır; ekran kapalı veya kilitliyken arka plan `AudioRecord` PCM akışı korunur.
+     * kullanılır; ekran kapalı/kilitliyken veya konuşmacı kilidi açıkken ham PCM yakalayan
+     * `AudioRecord` + `SovraLocalStt` + `verifySpeaker` hattı korunur.
      */
     static boolean shouldUseLiveDictationForOverlay(
             boolean screenInteractive, boolean deviceLocked, boolean liveDictationAvailable) {
+        return shouldUseLiveDictationForOverlay(
+                screenInteractive, deviceLocked, liveDictationAvailable, false);
+    }
+
+    static boolean shouldUseLiveDictationForOverlay(
+            boolean screenInteractive,
+            boolean deviceLocked,
+            boolean liveDictationAvailable,
+            boolean speakerLockActive) {
+        if (speakerLockActive) return false;
         return screenInteractive && !deviceLocked && liveDictationAvailable;
     }
 
@@ -895,8 +906,12 @@ public final class HeySovraWakeService extends Service {
     }
 
     private boolean shouldUseLiveDictationNow() {
+        boolean lockActive = sessionSpeakerLock || (prefs != null && prefs.isSpeakerLockEnabled());
         return shouldUseLiveDictationForOverlay(
-                isScreenInteractive(), isDeviceLocked(), HeySovraLiveDictation.isAvailable(this));
+                isScreenInteractive(),
+                isDeviceLocked(),
+                HeySovraLiveDictation.isAvailable(this),
+                lockActive);
     }
 
     private void cancelActiveServiceLiveDictation() {
@@ -1248,15 +1263,20 @@ public final class HeySovraWakeService extends Service {
                             if (kws.session == null) {
                                 if (rms < threshold) {
                                     noiseFloor = HeySovraAudioUtils.updateNoiseFloor(noiseFloor, rms);
+                                    noiseFloor = applyLocalAmbientHold(noiseFloor, rms);
                                     continue;
                                 }
                                 kws.session = local.newSession();
                                 kws.feedRecent(kws.session, KWS_PRE_ROLL_BLOCKS + 1);
                                 kws.blocks = 1;
                                 kws.silence = 0;
+                                kws.rmsSum = rms;
+                                kws.rmsBlocks = 1;
                             } else {
                                 kws.session.accept(block, read);
                                 kws.blocks++;
+                                kws.rmsSum += rms;
+                                kws.rmsBlocks++;
                                 if (rms >= threshold * 0.72) {
                                     kws.silence = 0;
                                 } else {
@@ -1268,9 +1288,10 @@ public final class HeySovraWakeService extends Service {
                                 kws.lastText = heard;
                                 WakeWordMatcher.MatchResult wakeMatch = WakeWordMatcher.matchStreaming(heard);
                                 if (wakeMatch.matched) {
+                                    clearLocalAmbientHold();
                                     logI("Local streaming wake detected blocks=" + kws.blocks
                                             + " text=" + clip(heard, 64));
-                                    lastWakeScoreDb = wakeScoreDb(kws.peakRms, noiseFloor);
+                                    lastWakeScoreDb = wakeScoreDb(kws.peakRms, scoringLocalFloor(noiseFloor));
                                     lastWakePcm = kws.recentPcm(kws.blocks + KWS_PRE_ROLL_BLOCKS + 1);
                                     SovraLocalStt.Session wakeSession = kws.detachSession();
                                     kws.reset();
@@ -1286,10 +1307,11 @@ public final class HeySovraWakeService extends Service {
                             if (kws.silence >= KWS_END_SILENCE_BLOCKS) {
                                 if (kws.blocks <= KWS_NEAR_MISS_MAX_BLOCKS
                                         && WakeWordMatcher.isIsolatedNearMissWake(heard)) {
-                                    // "Ey son", "En son", "Sonra": kısa ve tek başına → yarım duyulan Hey Sovra.
+                                    // Kısa ve tek başına yarım duyulan Hey Sovra.
+                                    clearLocalAmbientHold();
                                     logI("Local near-miss wake accepted text=" + clip(heard, 32)
                                             + " blocks=" + kws.blocks);
-                                    lastWakeScoreDb = wakeScoreDb(kws.peakRms, noiseFloor);
+                                    lastWakeScoreDb = wakeScoreDb(kws.peakRms, scoringLocalFloor(noiseFloor));
                                     lastWakePcm = kws.recentPcm(kws.blocks + KWS_PRE_ROLL_BLOCKS + 1);
                                     pendingWakeClaim = true;
                                     kws.reset();
@@ -1306,10 +1328,17 @@ public final class HeySovraWakeService extends Service {
                                 }
                                 kws.endSession();
                             } else if (kws.blocks >= KWS_MAX_BLOCKS) {
+                                // 8 sn aralıksız ses ve "Hey Sovra" yok (TV/ortam konuşması):
+                                // tabanı ortam ortalamasına nazikçe uyarlayıp kısa bir hold uygula.
+                                double meanRms = kws.rmsBlocks > 0 ? kws.rmsSum / kws.rmsBlocks : rms;
+                                rememberLocalBaseFloor(noiseFloor);
+                                noiseFloor = HeySovraAudioUtils.absorbContinuousAmbient(noiseFloor, meanRms);
+                                long holdMs = startLocalAmbientHold(noiseFloor);
+                                logI(String.format(
+                                        java.util.Locale.US,
+                                        "Continuous ambient sound; pausing KWS meanRms=%.1f floor=%.1f hold=%ds",
+                                        meanRms, noiseFloor, holdMs / 1000L));
                                 kws.endSession();
-                                kws.session = local.newSession();
-                                kws.feedRecent(kws.session, KWS_ROLL_BLOCKS);
-                                kws.blocks = KWS_ROLL_BLOCKS;
                             }
                             continue;
                         }
@@ -1746,6 +1775,9 @@ public final class HeySovraWakeService extends Service {
                     HeySovraHostRpc.ClaimWakeResult claim = hostRpc.claimWake(
                             "mobile", "wake-mobile", "", Double.NaN, normalized);
                     sessionSpeakerLock = claim.speakerLockEnabled;
+                    if (!claim.unsupported && prefs != null) {
+                        prefs.setSpeakerLockEnabled(claim.speakerLockEnabled);
+                    }
                     if (claim.speakerRejected) {
                         logI("Wake rejected: speaker is not the owner (on-device gate)");
                         setStatus(HeySovraPrefs.STATUS_LISTENING, "");
@@ -1808,6 +1840,9 @@ public final class HeySovraWakeService extends Service {
         HeySovraHostRpc.ClaimWakeResult claim = hostRpc.claimWake(
                 "mobile", "wake-mobile", "", Double.NaN, normalized);
         sessionSpeakerLock = claim.speakerLockEnabled;
+        if (!claim.unsupported && prefs != null) {
+            prefs.setSpeakerLockEnabled(claim.speakerLockEnabled);
+        }
         if (claim.speakerRejected) {
             logI("Wake rejected: speaker is not the owner (wake-check)");
             setStatus(desktopConnected ? HeySovraPrefs.STATUS_LISTENING : HeySovraPrefs.STATUS_OFFLINE, "");
@@ -2005,6 +2040,8 @@ public final class HeySovraWakeService extends Service {
         int silence = 0;
         String lastText = "";
         double peakRms = 0.0;
+        double rmsSum = 0.0;
+        int rmsBlocks = 0;
 
         void push(short[] block, int count) {
             int n = Math.min(count, BLOCK_SAMPLES);
@@ -2042,6 +2079,8 @@ public final class HeySovraWakeService extends Service {
             silence = 0;
             lastText = "";
             peakRms = 0.0;
+            rmsSum = 0.0;
+            rmsBlocks = 0;
         }
 
         void reset() {
@@ -2188,6 +2227,63 @@ public final class HeySovraWakeService extends Service {
         }
     }
 
+    // Sürekli TV/ortam konuşmasında yükseltilen tabanı kısa süre koruyarak aralıksız KWS döngüsünü önler.
+    private static final long LOCAL_AMBIENT_HOLD_BASE_MS = 15_000L;
+    private static final long LOCAL_AMBIENT_HOLD_MAX_MS = 90_000L;
+    private static final int LOCAL_AMBIENT_QUIET_RELEASE_BLOCKS = 30; // 3 sn gerçek sessizlik
+    private double localAmbientBaseFloor = 0.0;
+    private double localAmbientHoldFloor = 0.0;
+    private long localAmbientHoldUntilMs = 0L;
+    private int localAmbientStrikes = 0;
+    private int localAmbientQuietBlocks = 0;
+
+    private double scoringLocalFloor(double floor) {
+        double f = Math.min(floor, HeySovraAudioUtils.MAX_NOISE_FLOOR);
+        if (localAmbientBaseFloor > 0.0) f = Math.min(f, localAmbientBaseFloor);
+        return f;
+    }
+
+    private void rememberLocalBaseFloor(double floorBeforeAbsorb) {
+        if (localAmbientBaseFloor <= 0.0) {
+            localAmbientBaseFloor = Math.min(floorBeforeAbsorb, HeySovraAudioUtils.MAX_NOISE_FLOOR);
+        }
+    }
+
+    private long startLocalAmbientHold(double floor) {
+        localAmbientStrikes = Math.min(localAmbientStrikes + 1, 5);
+        long holdMs = Math.min(
+                LOCAL_AMBIENT_HOLD_MAX_MS, LOCAL_AMBIENT_HOLD_BASE_MS << (localAmbientStrikes - 1));
+        localAmbientHoldFloor = Math.max(localAmbientHoldFloor, floor);
+        localAmbientHoldUntilMs = System.currentTimeMillis() + holdMs;
+        localAmbientQuietBlocks = 0;
+        return holdMs;
+    }
+
+    private void clearLocalAmbientHold() {
+        localAmbientBaseFloor = 0.0;
+        localAmbientHoldFloor = 0.0;
+        localAmbientHoldUntilMs = 0L;
+        localAmbientStrikes = 0;
+        localAmbientQuietBlocks = 0;
+    }
+
+    private double applyLocalAmbientHold(double floor, double rms) {
+        if (localAmbientHoldFloor <= 0.0) return floor;
+        if (rms < localAmbientHoldFloor * 0.42) {
+            if (++localAmbientQuietBlocks >= LOCAL_AMBIENT_QUIET_RELEASE_BLOCKS) {
+                clearLocalAmbientHold();
+                return floor;
+            }
+        } else {
+            localAmbientQuietBlocks = 0;
+        }
+        if (System.currentTimeMillis() >= localAmbientHoldUntilMs) {
+            localAmbientHoldFloor = 0.0;
+            return floor;
+        }
+        return Math.max(floor, localAmbientHoldFloor);
+    }
+
     /** Uyanma sesinin gürültüye oranı (dB). */
     static double wakeScoreDb(double peakRms, double noiseFloor) {
         return 20.0 * Math.log10(Math.max(peakRms, 1.0) / Math.max(noiseFloor, 10.0));
@@ -2215,9 +2311,14 @@ public final class HeySovraWakeService extends Service {
                     logI("Wake yielded to another device (owner=" + claim.owner
                             + ", score=" + String.format(java.util.Locale.US, "%.1f", scoreDb) + ")");
                 }
+                if (!claim.unsupported && prefs != null) {
+                    prefs.setSpeakerLockEnabled(claim.speakerLockEnabled);
+                }
                 if (localClaimGen.get() == claimGen) {
-                    // Eski/çevrimdışı masaüstünde (fallback) kilit kapalı sayılır: davranış değişmez.
-                    sessionSpeakerLock = claim.speakerLockEnabled;
+                    // Eski/çevrimdışı masaüstünde (fallback) mevcut bilinen kilit durumu korunur.
+                    if (!claim.unsupported) {
+                        sessionSpeakerLock = claim.speakerLockEnabled;
+                    }
                     localClaimState = claim.granted ? LOCAL_CLAIM_GRANTED : LOCAL_CLAIM_DENIED;
                 }
             });
@@ -2309,8 +2410,10 @@ public final class HeySovraWakeService extends Service {
 
         boolean claimNeeded = wakeSession != null || pendingWakeClaim;
         pendingWakeClaim = false;
+        boolean knownSpeakerLock = prefs != null && prefs.isSpeakerLockEnabled();
         if (claimNeeded) {
-            // Hakemlik ağ turu mikrofonu bekletmesin: arka planda sorulur, metin gönderilmeden önce okunur.
+            // Masaüstünden öğrenilen kilit durumunu anında etkin tut ki ilk anda kilitsiz başlamasın.
+            sessionSpeakerLock = knownSpeakerLock;
             startLocalClaim(lastWakeScoreDb);
         } else {
             localClaimGen.incrementAndGet();
@@ -2320,6 +2423,18 @@ public final class HeySovraWakeService extends Service {
             lastWakePcm = null;
         }
         lastUtterancePcm = null;
+
+        // Konuşmacı kilidi açıkken yabancı TV uyanmasında overlay hiç açılmadan önce doğrula.
+        if (claimNeeded && (sessionSpeakerLock || knownSpeakerLock)) {
+            if (!awaitLocalClaim() || localClaimState == LOCAL_CLAIM_DENIED) {
+                logI("Local wake rejected before opening overlay (speaker lock / arbitration)");
+                if (wakeSession != null) wakeSession.release();
+                if (prefs != null && prefs.isEnabled()) {
+                    setStatus(desktopConnected ? HeySovraPrefs.STATUS_LISTENING : HeySovraPrefs.STATUS_OFFLINE, "");
+                }
+                return;
+            }
+        }
 
         setStatus(HeySovraPrefs.STATUS_WAKE, "");
         if (shouldShowOverlayNow()) {
@@ -2560,11 +2675,16 @@ public final class HeySovraWakeService extends Service {
                 if (!heard.equals(kws.lastText)) {
                     kws.lastText = heard;
                     if (WakeWordMatcher.matchStreaming(heard).matched) {
+                        boolean lockGuard = sessionSpeakerLock || (prefs != null && prefs.isSpeakerLockEnabled());
+                        lastWakePcm = kws.recentPcm(kws.blocks + KWS_PRE_ROLL_BLOCKS + 1);
+                        startLocalClaim(wakeScoreDb(kws.peakRms, scoringLocalFloor(floor)));
+                        if (lockGuard && !awaitLocalClaim()) {
+                            logI("Barge-in wake rejected by speaker lock / arbitration; keeping current turn");
+                            kws.endSession();
+                            continue;
+                        }
                         logI("Barge-in: Hey Sovra heard while thinking/speaking text=" + clip(heard, 48));
                         abandonVoiceTurn();
-                        // Saat de duyduysa yine yalnız en net duyan cihaz devam eder.
-                        lastWakePcm = kws.recentPcm(kws.blocks + KWS_PRE_ROLL_BLOCKS + 1);
-                        startLocalClaim(wakeScoreDb(kws.peakRms, floor));
                         return new VoiceTurnResult(TextTurnOutcome.END, kws.detachSession());
                     }
                 }
@@ -2740,7 +2860,7 @@ public final class HeySovraWakeService extends Service {
                     }
                     byte[] capturedPcm = voicePcm.toByteArray();
                     if (lockActive && speakerState == 0) {
-                        boolean owner = true;
+                        boolean owner = false;
                         if (speakerVerifyFuture != null) {
                             try {
                                 owner = Boolean.TRUE.equals(
@@ -2752,9 +2872,13 @@ public final class HeySovraWakeService extends Service {
                             trailingCheckPending = false;
                         } else if (capturedPcm.length >= TrailingSpeakerTracker.MIN_END_VERIFY_BYTES) {
                             owner = hostRpc.verifySpeaker(tailPcmSlice(capturedPcm, 96_000));
+                        } else {
+                            logI("Post-wake utterance too short to verify (<0.4s, bytes="
+                                    + capturedPcm.length + "); rejecting under speaker lock");
+                            owner = false;
                         }
                         if (!owner) {
-                            logI("Finished post-wake utterance rejected as foreign speaker; falling back to bare wake");
+                            logI("Finished post-wake utterance rejected as foreign/unverified speaker; falling back to bare wake");
                             showLocalPartial("", lastShown);
                             commandStarted = false;
                             break;
@@ -2972,7 +3096,7 @@ public final class HeySovraWakeService extends Service {
                                         || (silence >= 3 && session.isEndpoint())))) {
                     byte[] capturedPcm = voicePcm.toByteArray();
                     if (lockActive && speakerState == 0) {
-                        boolean owner = true;
+                        boolean owner = false;
                         if (speakerVerifyFuture != null) {
                             try {
                                 owner = Boolean.TRUE.equals(
@@ -2984,9 +3108,13 @@ public final class HeySovraWakeService extends Service {
                             trailingCheckPending = false;
                         } else if (capturedPcm.length >= TrailingSpeakerTracker.MIN_END_VERIFY_BYTES) {
                             owner = hostRpc.verifySpeaker(tailPcmSlice(capturedPcm, 96_000));
+                        } else {
+                            logI("Finished utterance too short to verify (<0.4s, bytes="
+                                    + capturedPcm.length + "); rejecting under speaker lock");
+                            owner = false;
                         }
                         if (!owner) {
-                            logI("Finished utterance rejected as foreign speaker; staying in listening mode");
+                            logI("Finished utterance rejected as foreign/unverified speaker; staying in listening mode");
                             tracker.reset();
                             trailingCheckPending = false;
                             session.release();

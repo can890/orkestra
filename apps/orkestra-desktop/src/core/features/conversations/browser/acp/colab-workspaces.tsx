@@ -311,7 +311,7 @@ export function ColabWorkspaceList({
         ? (slot.error ?? 'Açılamadı')
         : [
             slot.autoScaled
-              ? 'Otomatik yedek · iş bitince kapanır'
+              ? 'Otomatik yedek · iş bitince 10 dk sonra kapanır'
               : isDefault
                 ? 'Birincil · komutlar buraya gider'
                 : 'İkincil · seçilince kullanılır',

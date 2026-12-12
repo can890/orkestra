@@ -71,7 +71,8 @@ MODEL_REPO = os.environ.get("SOVRA_STREAMING_STT_MODEL_REPO", "mihuai/turkish-st
 DEEP_LINK_SCHEME = os.environ.get("SOVRA_DEEP_LINK_SCHEME", "orkestra").strip() or "orkestra"
 REQUIRED_MODEL_FILES = ("tokens.txt", "encoder.int8.onnx", "decoder.int8.onnx", "joiner.int8.onnx")
 
-SHORT_PREFIXES = {"hey", "ey", "he"}
+SHORT_PREFIXES = {"hey", "ey"}
+STRICT_SHORT_PREFIXES = {"he"}
 GREETING_PREFIXES = {"merhaba", "selam"}
 PHONETIC_SOVRA_TARGETS = {
     "sovra", "sonra", "sofra", "sorva", "savra", "sora",
@@ -128,8 +129,10 @@ def detect_hey_sovra_wake(transcript: str) -> tuple[bool, str, str]:
     for i in range(len(tokens) - 1):
         first, _, _ = tokens[i]
         second, _, second_end = tokens[i + 1]
-        if (first in SHORT_PREFIXES and second in PHONETIC_SOVRA_TARGETS) or (
-            first in GREETING_PREFIXES and second in GREETING_SOVRA_TARGETS
+        if (
+            (first in SHORT_PREFIXES and second in PHONETIC_SOVRA_TARGETS)
+            or (first in STRICT_SHORT_PREFIXES and second in GREETING_SOVRA_TARGETS)
+            or (first in GREETING_PREFIXES and second in GREETING_SOVRA_TARGETS)
         ):
             return True, clean_tail(raw[second_end:]), f"{first} {second}"
 
@@ -1321,9 +1324,7 @@ def _capture_followup_command(
                         f"(benzerlik={score:.3f} eşik={thr:.2f})"
                     )
                     noise_floor = min(0.05, max(noise_floor, rms * 0.72))
-                    pre_roll = collections.deque(
-                        captured[-PRE_ROLL_FRAMES:], maxlen=PRE_ROLL_FRAMES
-                    )
+                    pre_roll.clear()
                     captured = []
                     started = False
                     voiced_frames = 0
@@ -1373,6 +1374,38 @@ def _capture_followup_command(
                 if wait_frames >= FOLLOWUP_WAIT_FRAMES:
                     return _give_up()
                 continue
+            if lock_active and speaker_lock is not None and not owner_confirmed:
+                score, thr = speaker_lock.score(captured, bridge_meta_cache)
+                if score is None or score < thr:
+                    if score is not None:
+                        stats["foreign_skips"] += 1
+                        _log(
+                            f"Kısa takip kaydında yabancı/TV sesi atlandı "
+                            f"(benzerlik={score:.3f} eşik={thr:.2f}, kare={len(captured)})"
+                        )
+                    else:
+                        stats["short"] += 1
+                        wait_frames += candidate_frames
+                        _log(
+                            f"Kısa takip kaydında sesli süre yetersiz, atlandı "
+                            f"(kare={len(captured)})"
+                        )
+                    captured = []
+                    started = False
+                    voiced_frames = 0
+                    candidate_frames = 0
+                    silent_frames = 0
+                    owner_confirmed = False
+                    last_owner_len = 0
+                    trailing_foreign_streak = 0
+                    last_check_len = 0
+                    pre_roll.clear()
+                    if (
+                        wait_frames >= FOLLOWUP_WAIT_FRAMES
+                        or total_wait_frames >= FOLLOWUP_SPEAKER_MAX_TOTAL_FRAMES
+                    ):
+                        return _give_up()
+                    continue
             return captured, noise_floor, True
 
         if len(captured) >= FOLLOWUP_MAX_FRAMES:

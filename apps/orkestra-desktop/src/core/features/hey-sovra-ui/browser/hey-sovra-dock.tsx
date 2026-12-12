@@ -9,8 +9,10 @@ import {
 } from './hey-sovra-attachments';
 import {
   clampNumber,
+  createFreeDockPosition,
   DEFAULT_HEY_SOVRA_DOCK_POSITION,
   HeySovraOrb,
+  resolveDockAnchorCenter,
   type ViewportSize,
 } from './hey-sovra-orb';
 import { HeySovraPanel } from './hey-sovra-panel';
@@ -146,7 +148,7 @@ function readViewportSize(): ViewportSize {
   };
 }
 
-function loadSavedDockPosition(): HeySovraDockPosition {
+function loadSavedDockPosition(viewport: ViewportSize): HeySovraDockPosition {
   if (typeof window === 'undefined') {
     return DEFAULT_HEY_SOVRA_DOCK_POSITION;
   }
@@ -154,6 +156,18 @@ function loadSavedDockPosition(): HeySovraDockPosition {
     const raw = window.localStorage.getItem(DOCK_POSITION_STORAGE_KEY);
     if (!raw) return DEFAULT_HEY_SOVRA_DOCK_POSITION;
     const parsed = JSON.parse(raw) as Partial<HeySovraDockPosition> | null;
+    if (
+      typeof parsed?.xRatio === 'number' &&
+      Number.isFinite(parsed.xRatio) &&
+      typeof parsed?.yRatio === 'number' &&
+      Number.isFinite(parsed.yRatio)
+    ) {
+      return createFreeDockPosition(
+        clampNumber(parsed.xRatio, 0, 1) * viewport.width,
+        clampNumber(parsed.yRatio, 0, 1) * viewport.height,
+        viewport
+      );
+    }
     const edge = parsed?.edge;
     const ratio = parsed?.ratio;
     if (
@@ -161,10 +175,15 @@ function loadSavedDockPosition(): HeySovraDockPosition {
       typeof ratio === 'number' &&
       Number.isFinite(ratio)
     ) {
-      return { edge, ratio: clampNumber(ratio, 0, 1) };
+      // Eski kenar-kilitli kayıtları güvenli ekran içi serbest koordinata yükselt.
+      const legacyCenter = resolveDockAnchorCenter(
+        { edge, ratio: clampNumber(ratio, 0, 1) },
+        viewport
+      );
+      return createFreeDockPosition(legacyCenter.x, legacyCenter.y, viewport);
     }
   } catch {
-    // localStorage erişilemiyorsa varsayılan kenar konumunu kullan.
+    // localStorage erişilemiyorsa varsayılan konumu kullan.
   }
   return DEFAULT_HEY_SOVRA_DOCK_POSITION;
 }
@@ -294,10 +313,10 @@ export function HeySovraDock({
   const [capturingKind, setCapturingKind] = useState<'screenshot' | 'clipboard' | null>(null);
   const [resolvingConfirmationId, setResolvingConfirmationId] = useState<string | null>(null);
   const [resolvingPermissionIds, setResolvingPermissionIds] = useState<Record<string, boolean>>({});
-  const [dockPosition, setDockPosition] = useState<HeySovraDockPosition>(() =>
-    loadSavedDockPosition()
-  );
   const [viewport, setViewport] = useState<ViewportSize>(() => readViewportSize());
+  const [dockPosition, setDockPosition] = useState<HeySovraDockPosition>(() =>
+    loadSavedDockPosition(readViewportSize())
+  );
 
   useEffect(() => {
     const handleResize = () => {
@@ -311,6 +330,12 @@ export function HeySovraDock({
     const normalized: HeySovraDockPosition = {
       edge: next.edge,
       ratio: clampNumber(next.ratio, 0, 1),
+      ...(typeof next.xRatio === 'number' && Number.isFinite(next.xRatio)
+        ? { xRatio: clampNumber(next.xRatio, 0, 1) }
+        : {}),
+      ...(typeof next.yRatio === 'number' && Number.isFinite(next.yRatio)
+        ? { yRatio: clampNumber(next.yRatio, 0, 1) }
+        : {}),
     };
     setDockPosition(normalized);
     persistDockPosition(normalized);
@@ -452,10 +477,11 @@ export function HeySovraDock({
       clearAutoRelisten();
       userTypingRef.current = false;
 
-      // Cevaptan sonra kendiliğinden açılan veya sesli uyandırmayla başlayan mikrofona
-      // TV/başka biri konuştuysa ekrana yazmadan sessizce yok say; otomatik yeniden dinlemede
+      // Konuşmacı kilidi açık ve ses parmak izi kayıtlıysa, manuel başlatma dahil
+      // TV/başka birinin sesini ekrana yazmadan sessizce yok say; otomatik yeniden dinlemede
       // kullanıcıyı dinlemeye devam et (en fazla 3 kez).
-      const enforceSpeakerLock = Boolean(meta?.fromAutoRelisten || meta?.fromVoiceWake);
+      const enforceSpeakerLock =
+        stateRef.current.speakerLockEnabled === true && stateRef.current.speakerEnrolled === true;
       if (enforceSpeakerLock && (await isForeignVoiceClip(clip, stateRef.current))) {
         if (meta?.fromAutoRelisten) {
           foreignVoiceSkipsRef.current += 1;
@@ -626,7 +652,6 @@ export function HeySovraDock({
       const fromVoiceWake =
         typeof options === 'object' && options !== null && options.fromVoiceWake === true;
       const enforceSpeakerLock =
-        (fromAutoRelisten || fromVoiceWake) &&
         stateRef.current.speakerLockEnabled === true &&
         stateRef.current.speakerEnrolled === true;
       if (!fromAutoRelisten) {

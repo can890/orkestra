@@ -24,6 +24,10 @@ export type HeySovraDockEdge = 'right' | 'left' | 'top' | 'bottom';
 export type HeySovraDockPosition = {
   edge: HeySovraDockEdge;
   ratio: number;
+  /** Pencere içi serbest yatay merkez oranı (0..1). */
+  xRatio?: number;
+  /** Pencere içi serbest dikey merkez oranı (0..1). */
+  yRatio?: number;
 };
 
 export type HeySovraSource = 'desktop' | 'mobile' | 'wake-mac' | 'wake-mobile';
