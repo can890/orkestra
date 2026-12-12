@@ -42,6 +42,12 @@ import {
   type VacuumWaterLevel,
 } from './vacuum-control';
 import {
+  SMART_HOME_ACTION_KINDS,
+  SMART_HOME_DEVICE_KINDS,
+  type SmartHomeActionKind,
+  type SmartHomeDeviceKind,
+} from './smart-home-control';
+import {
   buildConfirmationQuestion,
   requiresSafetyConfirmation,
   type PendingConfirmationRecord,
@@ -89,6 +95,7 @@ export type CommandHubActionName =
   | 'atlas_ruya_search'
   | 'tv_control'
   | 'vacuum_control'
+  | 'smart_home_control'
   | 'system_cockpit'
   | 'gmail_triage'
   | 'calendar_today'
@@ -126,6 +133,7 @@ export const COMMAND_HUB_ACTION_NAMES: ReadonlySet<CommandHubActionName> = new S
   'atlas_ruya_search',
   'tv_control',
   'vacuum_control',
+  'smart_home_control',
   'system_cockpit',
   'gmail_triage',
   'calendar_today',
@@ -1101,6 +1109,131 @@ export class HeySovraCommandHub {
           ...(mopMode ? { mopMode } : {}),
           ...(waterLevel ? { waterLevel } : {}),
         });
+        return {
+          ok: res.ok,
+          summary: res.summary,
+          ...(res.data ? { data: res.data } : {}),
+          stopLoop: true,
+        };
+      }
+      case 'smart_home_control': {
+        const rawTarget = readStringArg(call.args, 'target', 'device', 'kind').toLowerCase();
+        const targetAliases: Readonly<Record<string, SmartHomeDeviceKind | 'all'>> = {
+          all: 'all',
+          home: 'all',
+          ev: 'all',
+          air_purifier: 'air_purifier',
+          purifier: 'air_purifier',
+          hava_temizleyici: 'air_purifier',
+          cat_litter_box: 'cat_litter_box',
+          litter: 'cat_litter_box',
+          kedi_tuvaleti: 'cat_litter_box',
+          pet_feeder: 'pet_feeder',
+          feeder: 'pet_feeder',
+          mama_kabi: 'pet_feeder',
+          refrigerator: 'refrigerator',
+          fridge: 'refrigerator',
+          buzdolabi: 'refrigerator',
+          washer: 'washer',
+          camasir: 'washer',
+          dryer: 'dryer',
+          kurutma: 'dryer',
+          dishwasher: 'dishwasher',
+          bulasik: 'dishwasher',
+        };
+        const target: SmartHomeDeviceKind | 'all' =
+          rawTarget === 'all'
+            ? 'all'
+            : SMART_HOME_DEVICE_KINDS.has(rawTarget as SmartHomeDeviceKind)
+              ? (rawTarget as SmartHomeDeviceKind)
+              : (targetAliases[rawTarget] ?? 'all');
+
+        const rawAction = readStringArg(call.args, 'action', 'command', 'operation').toLowerCase();
+        const actionAliases: Readonly<Record<string, SmartHomeActionKind>> = {
+          status: 'status',
+          durum: 'status',
+          home_status: 'home_status',
+          turn_on: 'turn_on',
+          on: 'turn_on',
+          ac: 'turn_on',
+          turn_off: 'turn_off',
+          off: 'turn_off',
+          kapat: 'turn_off',
+          start: 'start',
+          baslat: 'start',
+          calistir: 'start',
+          pause: 'pause',
+          duraklat: 'pause',
+          resume: 'resume',
+          devam: 'resume',
+          stop: 'stop',
+          durdur: 'stop',
+          clean: 'clean',
+          temizle: 'clean',
+          empty: 'empty',
+          bosalt: 'empty',
+          deodorize: 'deodorize',
+          koku: 'deodorize',
+          feed: 'feed',
+          mama: 'feed',
+          set_mode: 'set_mode',
+          mode: 'set_mode',
+          set_fan: 'set_fan',
+          fan: 'set_fan',
+          set_temperature: 'set_temperature',
+          temp: 'set_temperature',
+          rapid_cool_on: 'rapid_cool_on',
+          rapid_cool_off: 'rapid_cool_off',
+          rapid_freeze_on: 'rapid_freeze_on',
+          rapid_freeze_off: 'rapid_freeze_off',
+        };
+        const action: SmartHomeActionKind = SMART_HOME_ACTION_KINDS.has(
+          rawAction as SmartHomeActionKind
+        )
+          ? (rawAction as SmartHomeActionKind)
+          : (actionAliases[rawAction] ?? (target === 'all' ? 'home_status' : 'status'));
+
+        const mode = readStringArg(call.args, 'mode');
+        const rawFan = readStringArg(call.args, 'fanLevel', 'fan').toLowerCase();
+        const fanLevel =
+          rawFan === 'low' || rawFan === 'medium' || rawFan === 'high' ? rawFan : undefined;
+        const portions = readNumberArg(call.args, 'portions', 'count');
+        const rawZone = readStringArg(call.args, 'zone').toLowerCase();
+        const zone = rawZone === 'freezer' || rawZone === 'fridge' ? rawZone : undefined;
+        const temperature = readNumberArg(call.args, 'temperature', 'temp');
+
+        const res = await this.ecosystem.smartHomeControl({
+          target,
+          action,
+          ...(mode ? { mode } : {}),
+          ...(fanLevel ? { fanLevel } : {}),
+          ...(portions !== undefined ? { portions } : {}),
+          ...(zone ? { zone } : {}),
+          ...(temperature !== undefined ? { temperature } : {}),
+        });
+
+        // iCSee mama kabı telefon köprüsü yedek akışı: bağlı telefonda uygulamayı açmayı dene
+        const phoneApp = res.data?.fallbackPhoneApp as
+          | { packageName?: string; appName?: string; portions?: number }
+          | undefined;
+        if (phoneApp?.packageName && this.deps.deviceActions.phoneAction) {
+          const phoneRes = await this.deps.deviceActions
+            .phoneAction({
+              channel: context.channel,
+              action: 'open_app',
+              params: { package: phoneApp.packageName, app: phoneApp.appName ?? 'iCSee Home' },
+            })
+            .catch(() => null);
+          if (phoneRes?.ok) {
+            return {
+              ok: true,
+              summary: `Telefonunda iCSee Home uygulamasını açtım; buradan ${phoneApp.portions ?? 1} porsiyon mama verebilirsin.`,
+              data: res.data,
+              stopLoop: true,
+            };
+          }
+        }
+
         return {
           ok: res.ok,
           summary: res.summary,

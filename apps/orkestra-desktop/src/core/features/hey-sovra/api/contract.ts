@@ -617,6 +617,172 @@ export const heySovraVacuumActionOutputSchema = z.object({
 });
 export type HeySovraVacuumActionOutput = z.infer<typeof heySovraVacuumActionOutputSchema>;
 
+export const heySovraSmartHomeProviderIdSchema = z.enum([
+  'xiaomi',
+  'smart_life',
+  'smartthings',
+  'haier_hon',
+  'beko_homewhiz',
+  'icsee',
+]);
+export type HeySovraSmartHomeProviderId = z.infer<typeof heySovraSmartHomeProviderIdSchema>;
+
+export const heySovraSmartHomeDeviceKindSchema = z.enum([
+  'air_purifier',
+  'cat_litter_box',
+  'pet_feeder',
+  'refrigerator',
+  'washer',
+  'dryer',
+  'dishwasher',
+  'other',
+]);
+export type HeySovraSmartHomeDeviceKind = z.infer<typeof heySovraSmartHomeDeviceKindSchema>;
+
+export const heySovraSmartHomePublicDeviceSchema = z.object({
+  id: z.string(),
+  provider: heySovraSmartHomeProviderIdSchema,
+  kind: heySovraSmartHomeDeviceKindSchema,
+  name: z.string(),
+  model: z.string().optional(),
+  online: z.boolean().optional(),
+});
+export type HeySovraSmartHomePublicDevice = z.infer<typeof heySovraSmartHomePublicDeviceSchema>;
+
+export const heySovraSmartHomeProviderStatusSchema = z.object({
+  provider: heySovraSmartHomeProviderIdSchema,
+  connected: z.boolean(),
+  label: z.string(),
+  accountHint: z.string().optional(),
+  deviceCount: z.number().int().nonnegative(),
+  updatedAt: z.number().optional(),
+});
+export type HeySovraSmartHomeProviderStatus = z.infer<typeof heySovraSmartHomeProviderStatusSchema>;
+
+export const heySovraSmartHomePublicStateSchema = z.object({
+  providers: z.array(heySovraSmartHomeProviderStatusSchema),
+  devices: z.array(heySovraSmartHomePublicDeviceSchema),
+});
+export type HeySovraSmartHomePublicState = z.infer<typeof heySovraSmartHomePublicStateSchema>;
+
+export const heySovraSmartHomeQrStartOutputSchema = z.union([
+  z.object({
+    ok: z.literal(true),
+    sessionId: z.string(),
+    qrDataUrl: z.string(),
+    loginUrl: z.string().optional(),
+    expiresAt: z.number(),
+  }),
+  z.object({
+    ok: z.literal(false),
+    error: z.string(),
+  }),
+]);
+export type HeySovraSmartHomeQrStartOutput = z.infer<typeof heySovraSmartHomeQrStartOutputSchema>;
+
+export const heySovraSmartHomeStartSmartLifeQrInputSchema = z.object({
+  userCode: z.string().min(4).max(64),
+});
+export type HeySovraSmartHomeStartSmartLifeQrInput = z.infer<
+  typeof heySovraSmartHomeStartSmartLifeQrInputSchema
+>;
+
+export const heySovraSmartHomeQrPollInputSchema = z.object({
+  sessionId: z.string().min(1).max(128),
+});
+export type HeySovraSmartHomeQrPollInput = z.infer<typeof heySovraSmartHomeQrPollInputSchema>;
+
+export const heySovraSmartHomeQrPollOutputSchema = z.object({
+  status: z.enum(['waiting', 'fetching_devices', 'completed', 'expired', 'error']),
+  error: z.string().optional(),
+  devices: z.array(heySovraSmartHomePublicDeviceSchema).optional(),
+  state: heySovraSmartHomePublicStateSchema.optional(),
+});
+export type HeySovraSmartHomeQrPollOutput = z.infer<typeof heySovraSmartHomeQrPollOutputSchema>;
+
+export const heySovraSmartHomeConnectResultSchema = z.object({
+  ok: z.boolean(),
+  error: z.string().optional(),
+  summary: z.string().optional(),
+  state: heySovraSmartHomePublicStateSchema.optional(),
+});
+export type HeySovraSmartHomeConnectResult = z.infer<typeof heySovraSmartHomeConnectResultSchema>;
+
+export const heySovraSmartHomeConnectSmartThingsInputSchema = z.object({
+  accessToken: z.string().min(8).max(4096),
+  refreshToken: z.string().max(4096).optional(),
+  clientId: z.string().max(256).optional(),
+  clientSecret: z.string().max(256).optional(),
+});
+export type HeySovraSmartHomeConnectSmartThingsInput = z.infer<
+  typeof heySovraSmartHomeConnectSmartThingsInputSchema
+>;
+
+export const heySovraSmartHomeConnectHaierHonInputSchema = z.object({
+  email: z.string().min(3).max(256),
+  password: z.string().min(1).max(256),
+});
+export type HeySovraSmartHomeConnectHaierHonInput = z.infer<
+  typeof heySovraSmartHomeConnectHaierHonInputSchema
+>;
+
+export const heySovraSmartHomeConnectBekoHomeWhizInputSchema = z.object({
+  username: z.string().min(3).max(256),
+  password: z.string().min(1).max(256),
+});
+export type HeySovraSmartHomeConnectBekoHomeWhizInput = z.infer<
+  typeof heySovraSmartHomeConnectBekoHomeWhizInputSchema
+>;
+
+export const heySovraSmartHomeConfigureIcseeInputSchema = z.object({
+  enabled: z.boolean(),
+  name: z.string().max(120).optional(),
+  localIp: z.string().max(64).optional(),
+  appPackage: z.string().max(120).optional(),
+});
+export type HeySovraSmartHomeConfigureIcseeInput = z.infer<
+  typeof heySovraSmartHomeConfigureIcseeInputSchema
+>;
+
+export const heySovraSmartHomeDisconnectProviderInputSchema = z.object({
+  provider: heySovraSmartHomeProviderIdSchema,
+});
+export type HeySovraSmartHomeDisconnectProviderInput = z.infer<
+  typeof heySovraSmartHomeDisconnectProviderInputSchema
+>;
+
+export const heySovraSmartHomeActionInputSchema = z.object({
+  target: z.union([heySovraSmartHomeDeviceKindSchema, z.literal('all')]),
+  action: z.enum([
+    'status',
+    'turn_on',
+    'turn_off',
+    'start',
+    'pause',
+    'resume',
+    'stop',
+    'clean',
+    'empty',
+    'deodorize',
+    'feed',
+    'set_mode',
+    'set_fan',
+    'set_temperature',
+    'rapid_cool_on',
+    'rapid_cool_off',
+    'rapid_freeze_on',
+    'rapid_freeze_off',
+    'home_status',
+  ]),
+  mode: z.string().max(64).optional(),
+  fanLevel: z.enum(['low', 'medium', 'high']).optional(),
+  portions: z.number().int().min(1).max(10).optional(),
+  zone: z.enum(['fridge', 'freezer']).optional(),
+  temperature: z.number().min(-30).max(30).optional(),
+  deviceName: z.string().max(120).optional(),
+});
+export type HeySovraSmartHomeActionInput = z.infer<typeof heySovraSmartHomeActionInputSchema>;
+
 export const heySovraContract = defineContract({
   getState: procedure({
     input: heySovraChannelInputSchema,
@@ -740,6 +906,46 @@ export const heySovraContract = defineContract({
   }),
   vacuumAction: procedure({
     input: heySovraVacuumActionInputSchema,
+    output: heySovraVacuumActionOutputSchema,
+  }),
+  smartHomeGetState: procedure({
+    input: z.undefined().optional(),
+    output: heySovraSmartHomePublicStateSchema,
+  }),
+  smartHomeStartXiaomiQr: procedure({
+    input: z.undefined().optional(),
+    output: heySovraSmartHomeQrStartOutputSchema,
+  }),
+  smartHomeStartSmartLifeQr: procedure({
+    input: heySovraSmartHomeStartSmartLifeQrInputSchema,
+    output: heySovraSmartHomeQrStartOutputSchema,
+  }),
+  smartHomePollQr: procedure({
+    input: heySovraSmartHomeQrPollInputSchema,
+    output: heySovraSmartHomeQrPollOutputSchema,
+  }),
+  smartHomeConnectSmartThings: procedure({
+    input: heySovraSmartHomeConnectSmartThingsInputSchema,
+    output: heySovraSmartHomeConnectResultSchema,
+  }),
+  smartHomeConnectHaierHon: procedure({
+    input: heySovraSmartHomeConnectHaierHonInputSchema,
+    output: heySovraSmartHomeConnectResultSchema,
+  }),
+  smartHomeConnectBekoHomeWhiz: procedure({
+    input: heySovraSmartHomeConnectBekoHomeWhizInputSchema,
+    output: heySovraSmartHomeConnectResultSchema,
+  }),
+  smartHomeConfigureIcsee: procedure({
+    input: heySovraSmartHomeConfigureIcseeInputSchema,
+    output: heySovraSmartHomeConnectResultSchema,
+  }),
+  smartHomeDisconnectProvider: procedure({
+    input: heySovraSmartHomeDisconnectProviderInputSchema,
+    output: heySovraSmartHomePublicStateSchema,
+  }),
+  smartHomeAction: procedure({
+    input: heySovraSmartHomeActionInputSchema,
     output: heySovraVacuumActionOutputSchema,
   }),
   events: eventStream({

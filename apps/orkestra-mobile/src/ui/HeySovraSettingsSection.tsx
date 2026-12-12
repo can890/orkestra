@@ -186,6 +186,56 @@ export function HeySovraSettingsSection(props: {
   const [vacuumNote, setVacuumNote] = useState<{ tone: 'ok' | 'error'; text: string } | null>(null);
   const vacuumPollRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
+  type SmartHomeProviderId =
+    | 'xiaomi'
+    | 'smart_life'
+    | 'smartthings'
+    | 'haier_hon'
+    | 'beko_homewhiz'
+    | 'icsee';
+  type SmartHomePublicState = {
+    providers: Array<{
+      provider: SmartHomeProviderId;
+      connected: boolean;
+      label: string;
+      accountHint?: string;
+      deviceCount: number;
+    }>;
+    devices: Array<{
+      id: string;
+      provider: SmartHomeProviderId;
+      kind: string;
+      name: string;
+      model?: string;
+    }>;
+  };
+  const [smartHomeState, setSmartHomeState] = useState<SmartHomePublicState | null>(null);
+  const [smartHomeOpen, setSmartHomeOpen] = useState(false);
+  const [smartHomeSetup, setSmartHomeSetup] = useState<SmartHomeProviderId | null>(null);
+  const [smartHomeBusy, setSmartHomeBusy] = useState(false);
+  const [smartHomeNote, setSmartHomeNote] = useState<{ tone: 'ok' | 'error'; text: string } | null>(null);
+  const [smartHomeQr, setSmartHomeQr] = useState<{
+    provider: 'xiaomi' | 'smart_life';
+    sessionId: string;
+    qrDataUrl: string;
+    loginUrl?: string;
+    status: string;
+  } | null>(null);
+  const [slUserCode, setSlUserCode] = useState('');
+  const [stToken, setStToken] = useState('');
+  const [honEmail, setHonEmail] = useState('');
+  const [honPass, setHonPass] = useState('');
+  const [bekoEmail, setBekoEmail] = useState('');
+  const [bekoPass, setBekoPass] = useState('');
+  const smartHomePollRef = useRef<ReturnType<typeof setInterval> | null>(null);
+
+  const stopSmartHomePolling = useCallback(() => {
+    if (smartHomePollRef.current) {
+      clearInterval(smartHomePollRef.current);
+      smartHomePollRef.current = null;
+    }
+  }, []);
+
   const stopVacuumPolling = useCallback(() => {
     if (vacuumPollRef.current) {
       clearInterval(vacuumPollRef.current);
@@ -252,9 +302,20 @@ export function HeySovraSettingsSection(props: {
       setVacuumConfig(null);
       stopVacuumPolling();
       setVacuumQr(null);
+      setSmartHomeState(null);
+      stopSmartHomePolling();
+      setSmartHomeQr(null);
       return;
     }
     let active = true;
+    void callHeySovra('heySovra.smartHomeGetState', undefined)
+      .then((res) => {
+        if (!active || !res || typeof res !== 'object') return;
+        setSmartHomeState(res as SmartHomePublicState);
+      })
+      .catch(() => {
+        if (active) setSmartHomeState(null);
+      });
     void callHeySovra('heySovra.vacuumGetConfig', { scanLan: true })
       .then((res) => {
         if (!active || !res || typeof res !== 'object') return;
@@ -423,6 +484,135 @@ export function HeySovraSettingsSection(props: {
       setVacuumNote({ tone: 'error', text: describeCallError(cause) });
     } finally {
       setVacuumBusy(false);
+    }
+  }
+
+  function pollSmartHomeQr(provider: 'xiaomi' | 'smart_life', sessionId: string): void {
+    stopSmartHomePolling();
+    smartHomePollRef.current = setInterval(() => {
+      void callHeySovra('heySovra.smartHomePollQr', { sessionId })
+        .then((raw) => {
+          const poll = raw as {
+            status: string;
+            error?: string;
+            devices?: unknown[];
+            state?: SmartHomePublicState;
+          };
+          if (poll.status === 'completed') {
+            stopSmartHomePolling();
+            setSmartHomeQr(null);
+            setSmartHomeSetup(null);
+            if (poll.state) setSmartHomeState(poll.state);
+            setSmartHomeNote({
+              tone: 'ok',
+              text: `${provider === 'xiaomi' ? 'Xiaomi Home' : 'Smart Life'} bağlandı (${poll.devices?.length ?? 0} cihaz).`,
+            });
+          } else if (poll.status === 'expired' || poll.status === 'error') {
+            stopSmartHomePolling();
+            setSmartHomeQr(null);
+            setSmartHomeNote({ tone: 'error', text: poll.error || 'Eşleştirme tamamlanamadı.' });
+          } else {
+            setSmartHomeQr((prev) => (prev ? { ...prev, status: poll.status } : prev));
+          }
+        })
+        .catch(() => {});
+    }, 2_000);
+  }
+
+  async function runSmartHomeAction(input: Record<string, unknown>): Promise<void> {
+    if (!canSyncRemote || smartHomeBusy) return;
+    triggerHaptic('light');
+    setSmartHomeBusy(true);
+    setSmartHomeNote(null);
+    try {
+      const res = (await callHeySovra('heySovra.smartHomeAction', input)) as {
+        ok: boolean;
+        summary: string;
+      };
+      setSmartHomeNote({ tone: res.ok ? 'ok' : 'error', text: res.summary });
+    } catch (cause) {
+      setSmartHomeNote({ tone: 'error', text: describeCallError(cause) });
+    } finally {
+      setSmartHomeBusy(false);
+    }
+  }
+
+  async function startSmartHomeQr(provider: 'xiaomi' | 'smart_life'): Promise<void> {
+    if (!canSyncRemote || smartHomeBusy) return;
+    triggerHaptic('light');
+    setSmartHomeBusy(true);
+    setSmartHomeNote(null);
+    try {
+      const res = (await (provider === 'xiaomi'
+        ? callHeySovra('heySovra.smartHomeStartXiaomiQr', undefined)
+        : callHeySovra('heySovra.smartHomeStartSmartLifeQr', { userCode: slUserCode.trim() }))) as
+        | { ok: true; sessionId: string; qrDataUrl: string; loginUrl?: string }
+        | { ok: false; error: string };
+      if (!res.ok) {
+        setSmartHomeNote({ tone: 'error', text: res.error });
+        return;
+      }
+      setSmartHomeQr({
+        provider,
+        sessionId: res.sessionId,
+        qrDataUrl: res.qrDataUrl,
+        loginUrl: res.loginUrl,
+        status: 'waiting',
+      });
+      pollSmartHomeQr(provider, res.sessionId);
+    } catch (cause) {
+      setSmartHomeNote({ tone: 'error', text: describeCallError(cause) });
+    } finally {
+      setSmartHomeBusy(false);
+    }
+  }
+
+  async function submitSmartHomeConnect(
+    procedureName: string,
+    payload: Record<string, unknown>,
+    onSuccessReset: () => void
+  ): Promise<void> {
+    if (!canSyncRemote || smartHomeBusy) return;
+    triggerHaptic('light');
+    setSmartHomeBusy(true);
+    setSmartHomeNote(null);
+    try {
+      const res = (await callHeySovra(procedureName, payload)) as {
+        ok: boolean;
+        error?: string;
+        summary?: string;
+        state?: SmartHomePublicState;
+      };
+      if (res.ok) {
+        if (res.state) setSmartHomeState(res.state);
+        onSuccessReset();
+        setSmartHomeSetup(null);
+        setSmartHomeNote({ tone: 'ok', text: res.summary || 'Bağlandı.' });
+      } else {
+        setSmartHomeNote({ tone: 'error', text: res.error || 'Bağlantı kurulamadı.' });
+      }
+    } catch (cause) {
+      setSmartHomeNote({ tone: 'error', text: describeCallError(cause) });
+    } finally {
+      setSmartHomeBusy(false);
+    }
+  }
+
+  async function disconnectSmartHome(provider: SmartHomeProviderId): Promise<void> {
+    if (!canSyncRemote || smartHomeBusy) return;
+    triggerHaptic('light');
+    setSmartHomeBusy(true);
+    setSmartHomeNote(null);
+    try {
+      const next = (await callHeySovra('heySovra.smartHomeDisconnectProvider', {
+        provider,
+      })) as SmartHomePublicState;
+      setSmartHomeState(next);
+      setSmartHomeNote({ tone: 'ok', text: 'Sağlayıcı bağlantısı kaldırıldı.' });
+    } catch (cause) {
+      setSmartHomeNote({ tone: 'error', text: describeCallError(cause) });
+    } finally {
+      setSmartHomeBusy(false);
     }
   }
 
@@ -898,6 +1088,284 @@ export function HeySovraSettingsSection(props: {
               <ErrorNote message={vacuumNote.text} />
             ) : (
               <p className="set-note">{vacuumNote.text}</p>
+            )
+          ) : null}
+        </div>
+      ) : null}
+
+      {canSyncRemote && smartHomeState ? (
+        <div className="set-speaker-block">
+          <div className="sv-list">
+            <Row
+              leading={<ZapIcon size={18} />}
+              title="Diğer akıllı ev cihazları"
+              subtitle={
+                smartHomeState.providers.some((p) => p.connected)
+                  ? `${smartHomeState.providers.filter((p) => p.connected).length} platform · ${smartHomeState.devices.length} cihaz bağlı`
+                  : 'Hava temizleyici, kedi tuvaleti, mama kabı ve beyaz eşyaları bağla.'
+              }
+              trailing={
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  onClick={() => setSmartHomeOpen((prev) => !prev)}
+                >
+                  {smartHomeOpen ? 'Gizle' : 'Yönet'}
+                </Button>
+              }
+            />
+            {smartHomeOpen ? (
+              <div className="set-vacuum-body">
+                {smartHomeState.providers.some((p) => p.connected) ? (
+                  <div className="set-vacuum-actions">
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      disabled={smartHomeBusy}
+                      onClick={() => void runSmartHomeAction({ target: 'all', action: 'home_status' })}
+                    >
+                      Tüm ev durumu
+                    </Button>
+                  </div>
+                ) : null}
+
+                {smartHomeState.providers.map((p) => (
+                  <div key={p.provider} className="set-vacuum-group">
+                    <span className="set-speaker-strictness-label">
+                      {p.label} {p.connected ? `(${p.deviceCount} cihaz)` : '· Bağlı değil'}
+                    </span>
+                    <div className="set-vacuum-actions">
+                      {p.provider === 'xiaomi' && p.connected ? (
+                        <>
+                          <Chip disabled={smartHomeBusy} onClick={() => void runSmartHomeAction({ target: 'air_purifier', action: 'status' })}>
+                            Durum
+                          </Chip>
+                          <Chip disabled={smartHomeBusy} onClick={() => void runSmartHomeAction({ target: 'air_purifier', action: 'turn_on' })}>
+                            Aç
+                          </Chip>
+                          <Chip disabled={smartHomeBusy} onClick={() => void runSmartHomeAction({ target: 'air_purifier', action: 'turn_off' })}>
+                            Kapat
+                          </Chip>
+                        </>
+                      ) : null}
+                      {p.provider === 'smart_life' && p.connected ? (
+                        <>
+                          <Chip disabled={smartHomeBusy} onClick={() => void runSmartHomeAction({ target: 'cat_litter_box', action: 'status' })}>
+                            Durum
+                          </Chip>
+                          <Chip disabled={smartHomeBusy} onClick={() => void runSmartHomeAction({ target: 'cat_litter_box', action: 'clean' })}>
+                            Temizle
+                          </Chip>
+                        </>
+                      ) : null}
+                      {p.provider === 'smartthings' && p.connected ? (
+                        <Chip disabled={smartHomeBusy} onClick={() => void runSmartHomeAction({ target: 'refrigerator', action: 'status' })}>
+                          Buzdolabı
+                        </Chip>
+                      ) : null}
+                      {p.provider === 'haier_hon' && p.connected ? (
+                        <>
+                          <Chip disabled={smartHomeBusy} onClick={() => void runSmartHomeAction({ target: 'washer', action: 'status' })}>
+                            Çamaşır
+                          </Chip>
+                          <Chip disabled={smartHomeBusy} onClick={() => void runSmartHomeAction({ target: 'dryer', action: 'status' })}>
+                            Kurutma
+                          </Chip>
+                        </>
+                      ) : null}
+                      {p.provider === 'beko_homewhiz' && p.connected ? (
+                        <Chip disabled={smartHomeBusy} onClick={() => void runSmartHomeAction({ target: 'dishwasher', action: 'status' })}>
+                          Bulaşık
+                        </Chip>
+                      ) : null}
+                      {p.provider === 'icsee' ? (
+                        <Button
+                          variant="secondary"
+                          size="sm"
+                          disabled={smartHomeBusy}
+                          onClick={() =>
+                            void submitSmartHomeConnect(
+                              'heySovra.smartHomeConfigureIcsee',
+                              { enabled: !p.connected },
+                              () => {}
+                            )
+                          }
+                        >
+                          {p.connected ? 'Kapat' : 'Köprüyü aç'}
+                        </Button>
+                      ) : p.connected ? (
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          disabled={smartHomeBusy}
+                          onClick={() => void disconnectSmartHome(p.provider)}
+                        >
+                          Kaldır
+                        </Button>
+                      ) : (
+                        <Button
+                          variant="secondary"
+                          size="sm"
+                          disabled={smartHomeBusy}
+                          onClick={() => {
+                            if (p.provider === 'xiaomi') {
+                              void startSmartHomeQr('xiaomi');
+                            } else {
+                              setSmartHomeSetup((prev) => (prev === p.provider ? null : p.provider));
+                            }
+                          }}
+                        >
+                          {p.provider === 'xiaomi' ? 'QR ile bağla' : 'Bağla'}
+                        </Button>
+                      )}
+                    </div>
+
+                    {smartHomeSetup === 'smart_life' && p.provider === 'smart_life' && !p.connected ? (
+                      <div className="set-vacuum-manual">
+                        <input
+                          className="set-vacuum-input"
+                          type="text"
+                          value={slUserCode}
+                          onChange={(e) => setSlUserCode(e.target.value)}
+                          placeholder="Smart Life Kullanıcı Kodu"
+                        />
+                        <Button
+                          variant="secondary"
+                          size="sm"
+                          disabled={smartHomeBusy || slUserCode.trim().length < 4}
+                          onClick={() => void startSmartHomeQr('smart_life')}
+                        >
+                          QR Oluştur
+                        </Button>
+                      </div>
+                    ) : null}
+
+                    {smartHomeSetup === 'smartthings' && p.provider === 'smartthings' && !p.connected ? (
+                      <div className="set-vacuum-manual">
+                        <input
+                          className="set-vacuum-input"
+                          type="password"
+                          value={stToken}
+                          onChange={(e) => setStToken(e.target.value)}
+                          placeholder="SmartThings erişim tokenı"
+                        />
+                        <Button
+                          variant="secondary"
+                          size="sm"
+                          disabled={smartHomeBusy || stToken.trim().length < 8}
+                          onClick={() =>
+                            void submitSmartHomeConnect(
+                              'heySovra.smartHomeConnectSmartThings',
+                              { accessToken: stToken.trim() },
+                              () => setStToken('')
+                            )
+                          }
+                        >
+                          Bağlan
+                        </Button>
+                      </div>
+                    ) : null}
+
+                    {smartHomeSetup === 'haier_hon' && p.provider === 'haier_hon' && !p.connected ? (
+                      <div className="set-vacuum-manual">
+                        <input
+                          className="set-vacuum-input"
+                          type="email"
+                          value={honEmail}
+                          onChange={(e) => setHonEmail(e.target.value)}
+                          placeholder="hOn e-posta"
+                        />
+                        <input
+                          className="set-vacuum-input"
+                          type="password"
+                          value={honPass}
+                          onChange={(e) => setHonPass(e.target.value)}
+                          placeholder="hOn şifre"
+                        />
+                        <Button
+                          variant="secondary"
+                          size="sm"
+                          disabled={smartHomeBusy || !honEmail.trim() || !honPass}
+                          onClick={() =>
+                            void submitSmartHomeConnect(
+                              'heySovra.smartHomeConnectHaierHon',
+                              { email: honEmail.trim(), password: honPass },
+                              () => setHonPass('')
+                            )
+                          }
+                        >
+                          Giriş yap
+                        </Button>
+                      </div>
+                    ) : null}
+
+                    {smartHomeSetup === 'beko_homewhiz' && p.provider === 'beko_homewhiz' && !p.connected ? (
+                      <div className="set-vacuum-manual">
+                        <input
+                          className="set-vacuum-input"
+                          type="email"
+                          value={bekoEmail}
+                          onChange={(e) => setBekoEmail(e.target.value)}
+                          placeholder="HomeWhiz e-posta"
+                        />
+                        <input
+                          className="set-vacuum-input"
+                          type="password"
+                          value={bekoPass}
+                          onChange={(e) => setBekoPass(e.target.value)}
+                          placeholder="HomeWhiz şifre"
+                        />
+                        <Button
+                          variant="secondary"
+                          size="sm"
+                          disabled={smartHomeBusy || !bekoEmail.trim() || !bekoPass}
+                          onClick={() =>
+                            void submitSmartHomeConnect(
+                              'heySovra.smartHomeConnectBekoHomeWhiz',
+                              { username: bekoEmail.trim(), password: bekoPass },
+                              () => setBekoPass('')
+                            )
+                          }
+                        >
+                          Giriş yap
+                        </Button>
+                      </div>
+                    ) : null}
+                  </div>
+                ))}
+
+                {smartHomeQr ? (
+                  <div className="set-vacuum-qr">
+                    <img
+                      src={smartHomeQr.qrDataUrl}
+                      alt="Akıllı ev QR kodu"
+                      className="set-vacuum-qr-img"
+                    />
+                    <p className="set-note">
+                      {smartHomeQr.provider === 'smart_life'
+                        ? 'Smart Life → Ben → Sağ üstteki Tara ile bu QR kodu okut.'
+                        : 'Xiaomi Home ile bu QR kodu okut.'}
+                    </p>
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      onClick={() => {
+                        stopSmartHomePolling();
+                        setSmartHomeQr(null);
+                      }}
+                    >
+                      İptal
+                    </Button>
+                  </div>
+                ) : null}
+              </div>
+            ) : null}
+          </div>
+          {smartHomeNote ? (
+            smartHomeNote.tone === 'error' ? (
+              <ErrorNote message={smartHomeNote.text} />
+            ) : (
+              <p className="set-note">{smartHomeNote.text}</p>
             )
           ) : null}
         </div>

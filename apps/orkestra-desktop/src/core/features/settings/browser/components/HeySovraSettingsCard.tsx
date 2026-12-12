@@ -10,6 +10,9 @@ import {
   type HeySovraState,
   type HeySovraTaskAnnouncementMode,
   type HeySovraTaskAnnouncementScope,
+  type HeySovraSmartHomeActionInput,
+  type HeySovraSmartHomeProviderId,
+  type HeySovraSmartHomePublicState,
   type HeySovraVacuumActionInput,
   type HeySovraVacuumConfigSummary,
   type HeySovraVacuumDeviceSummary,
@@ -676,6 +679,573 @@ function SmartVacuumSection({ disabled }: { disabled: boolean }) {
   );
 }
 
+function SmartHomeSection({ disabled }: { disabled: boolean }) {
+  const [state, setState] = useState<HeySovraSmartHomePublicState | null>(null);
+  const [expanded, setExpanded] = useState(false);
+  const [activeSetup, setActiveSetup] = useState<HeySovraSmartHomeProviderId | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [feedback, setFeedback] = useState<{ tone: 'ok' | 'error'; text: string } | null>(null);
+  const [qrState, setQrState] = useState<{
+    provider: 'xiaomi' | 'smart_life';
+    sessionId: string;
+    qrDataUrl: string;
+    status: string;
+  } | null>(null);
+
+  const [smartLifeCode, setSmartLifeCode] = useState('');
+  const [stToken, setStToken] = useState('');
+  const [haierEmail, setHaierEmail] = useState('');
+  const [haierPassword, setHaierPassword] = useState('');
+  const [bekoUser, setBekoUser] = useState('');
+  const [bekoPassword, setBekoPassword] = useState('');
+
+  const pollTimerRef = useRef<number | null>(null);
+  const mountedRef = useRef(true);
+
+  const stopPolling = useCallback(() => {
+    if (pollTimerRef.current !== null) {
+      window.clearInterval(pollTimerRef.current);
+      pollTimerRef.current = null;
+    }
+  }, []);
+
+  const refreshState = useCallback(async () => {
+    try {
+      const client = await getHeySovraClient();
+      const next = await client.smartHomeGetState(undefined);
+      if (mountedRef.current) setState(next);
+    } catch {
+      // Backend henüz hazır değilse sessizce bekle
+    }
+  }, []);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    void refreshState();
+    return () => {
+      mountedRef.current = false;
+      stopPolling();
+    };
+  }, [refreshState, stopPolling]);
+
+  const startQrPolling = useCallback(
+    (provider: 'xiaomi' | 'smart_life', sessionId: string) => {
+      stopPolling();
+      pollTimerRef.current = window.setInterval(() => {
+        void getHeySovraClient().then(async (client) => {
+          try {
+            const poll = await client.smartHomePollQr({ sessionId });
+            if (!mountedRef.current) return;
+            if (poll.status === 'completed') {
+              stopPolling();
+              setQrState(null);
+              setActiveSetup(null);
+              if (poll.state) setState(poll.state);
+              else void refreshState();
+              setFeedback({
+                tone: 'ok',
+                text: `${provider === 'xiaomi' ? 'Xiaomi Home' : 'Smart Life'} bağlandı (${poll.devices?.length ?? 0} cihaz bulundu).`,
+              });
+            } else if (poll.status === 'expired' || poll.status === 'error') {
+              stopPolling();
+              setQrState(null);
+              setFeedback({
+                tone: 'error',
+                text: poll.error || 'QR eşleştirme tamamlanamadı.',
+              });
+            } else {
+              setQrState((prev) => (prev ? { ...prev, status: poll.status } : prev));
+            }
+          } catch {
+            // Geçici hata; sonraki turda yeniden dene
+          }
+        });
+      }, 2_000);
+    },
+    [refreshState, stopPolling]
+  );
+
+  const runAction = async (input: HeySovraSmartHomeActionInput) => {
+    setBusy(true);
+    setFeedback(null);
+    try {
+      const client = await getHeySovraClient();
+      const res = await client.smartHomeAction(input);
+      if (mountedRef.current) {
+        setFeedback({ tone: res.ok ? 'ok' : 'error', text: res.summary });
+      }
+    } catch (err) {
+      if (mountedRef.current) {
+        setFeedback({
+          tone: 'error',
+          text: err instanceof Error ? err.message : 'Komut çalıştırılamadı.',
+        });
+      }
+    } finally {
+      if (mountedRef.current) setBusy(false);
+    }
+  };
+
+  const startXiaomiQr = async () => {
+    setBusy(true);
+    setFeedback(null);
+    try {
+      const client = await getHeySovraClient();
+      const res = await client.smartHomeStartXiaomiQr(undefined);
+      if (!mountedRef.current) return;
+      if (!res.ok) {
+        setFeedback({ tone: 'error', text: res.error });
+        return;
+      }
+      setQrState({ provider: 'xiaomi', sessionId: res.sessionId, qrDataUrl: res.qrDataUrl, status: 'waiting' });
+      startQrPolling('xiaomi', res.sessionId);
+    } finally {
+      if (mountedRef.current) setBusy(false);
+    }
+  };
+
+  const startSmartLifeQr = async () => {
+    setBusy(true);
+    setFeedback(null);
+    try {
+      const client = await getHeySovraClient();
+      const res = await client.smartHomeStartSmartLifeQr({ userCode: smartLifeCode.trim() });
+      if (!mountedRef.current) return;
+      if (!res.ok) {
+        setFeedback({ tone: 'error', text: res.error });
+        return;
+      }
+      setQrState({
+        provider: 'smart_life',
+        sessionId: res.sessionId,
+        qrDataUrl: res.qrDataUrl,
+        status: 'waiting',
+      });
+      startQrPolling('smart_life', res.sessionId);
+    } finally {
+      if (mountedRef.current) setBusy(false);
+    }
+  };
+
+  const connectSmartThings = async () => {
+    setBusy(true);
+    setFeedback(null);
+    try {
+      const client = await getHeySovraClient();
+      const res = await client.smartHomeConnectSmartThings({ accessToken: stToken.trim() });
+      if (!mountedRef.current) return;
+      if (res.ok && res.state) {
+        setState(res.state);
+        setStToken('');
+        setActiveSetup(null);
+        setFeedback({ tone: 'ok', text: res.summary || 'Samsung SmartThings bağlandı.' });
+      } else {
+        setFeedback({ tone: 'error', text: res.error || 'SmartThings bağlanamadı.' });
+      }
+    } finally {
+      if (mountedRef.current) setBusy(false);
+    }
+  };
+
+  const connectHaierHon = async () => {
+    setBusy(true);
+    setFeedback(null);
+    try {
+      const client = await getHeySovraClient();
+      const res = await client.smartHomeConnectHaierHon({
+        email: haierEmail.trim(),
+        password: haierPassword,
+      });
+      if (!mountedRef.current) return;
+      if (res.ok && res.state) {
+        setState(res.state);
+        setHaierPassword('');
+        setActiveSetup(null);
+        setFeedback({ tone: 'ok', text: res.summary || 'Haier hOn bağlandı.' });
+      } else {
+        setFeedback({ tone: 'error', text: res.error || 'Haier hOn bağlanamadı.' });
+      }
+    } finally {
+      if (mountedRef.current) setBusy(false);
+    }
+  };
+
+  const connectBekoHomeWhiz = async () => {
+    setBusy(true);
+    setFeedback(null);
+    try {
+      const client = await getHeySovraClient();
+      const res = await client.smartHomeConnectBekoHomeWhiz({
+        username: bekoUser.trim(),
+        password: bekoPassword,
+      });
+      if (!mountedRef.current) return;
+      if (res.ok && res.state) {
+        setState(res.state);
+        setBekoPassword('');
+        setActiveSetup(null);
+        setFeedback({ tone: 'ok', text: res.summary || 'Beko HomeWhiz bağlandı.' });
+      } else {
+        setFeedback({ tone: 'error', text: res.error || 'Beko HomeWhiz bağlanamadı.' });
+      }
+    } finally {
+      if (mountedRef.current) setBusy(false);
+    }
+  };
+
+  const toggleIcsee = async (enabled: boolean) => {
+    setBusy(true);
+    setFeedback(null);
+    try {
+      const client = await getHeySovraClient();
+      const res = await client.smartHomeConfigureIcsee({ enabled });
+      if (!mountedRef.current) return;
+      if (res.state) setState(res.state);
+      setFeedback({ tone: res.ok ? 'ok' : 'error', text: res.summary || res.error || '' });
+    } finally {
+      if (mountedRef.current) setBusy(false);
+    }
+  };
+
+  const disconnectProvider = async (provider: HeySovraSmartHomeProviderId) => {
+    setBusy(true);
+    setFeedback(null);
+    try {
+      const client = await getHeySovraClient();
+      const next = await client.smartHomeDisconnectProvider({ provider });
+      if (mountedRef.current) {
+        setState(next);
+        setFeedback({ tone: 'ok', text: 'Sağlayıcı bağlantısı kaldırıldı.' });
+      }
+    } finally {
+      if (mountedRef.current) setBusy(false);
+    }
+  };
+
+  const connectedCount = state?.providers.filter((p) => p.connected).length ?? 0;
+
+  return (
+    <>
+      <SettingRow
+        title="Diğer akıllı ev cihazları"
+        description={
+          connectedCount > 0
+            ? `${connectedCount} platform bağlı (${state?.devices.length ?? 0} cihaz). Hava temizleyici, kedi tuvaleti, mama kabı ve beyaz eşyaları sesle yönet.`
+            : 'Xiaomi hava temizleyici, Smart Life kedi tuvaleti, Samsung buzdolabı, Haier çamaşır/kurutma, Beko bulaşık ve iCSee mama kabını bağla.'
+        }
+        control={
+          <div className="flex shrink-0 flex-wrap items-center gap-2">
+            {connectedCount > 0 && (
+              <Button
+                variant="secondary"
+                size="sm"
+                disabled={disabled || busy}
+                onClick={() => void runAction({ target: 'all', action: 'home_status' })}
+              >
+                Ev durumu
+              </Button>
+            )}
+            <Button
+              variant="secondary"
+              size="sm"
+              data-testid="hey-sovra-smart-home-toggle"
+              disabled={disabled}
+              onClick={() => setExpanded((prev) => !prev)}
+            >
+              {expanded ? 'Gizle' : 'Cihazları yönet'}
+            </Button>
+          </div>
+        }
+      />
+
+      {expanded && state && (
+        <div
+          data-testid="hey-sovra-smart-home-panel"
+          className="space-y-2.5 rounded-md border border-border bg-muted/30 p-3 text-sm"
+        >
+          {state.providers.map((p) => (
+            <div
+              key={p.provider}
+              className="space-y-2 rounded-md border border-border/70 bg-background/80 p-2.5"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <div className="font-medium">{p.label}</div>
+                  <div className="text-xs text-muted-foreground">
+                    {p.connected
+                      ? `Bağlı · ${p.deviceCount} cihaz${p.accountHint ? ` (${p.accountHint})` : ''}`
+                      : 'Bağlı değil'}
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {p.provider === 'xiaomi' && p.connected && (
+                    <>
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        disabled={busy}
+                        onClick={() => void runAction({ target: 'air_purifier', action: 'status' })}
+                      >
+                        Hava durumu
+                      </Button>
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        disabled={busy}
+                        onClick={() => void runAction({ target: 'air_purifier', action: 'turn_on' })}
+                      >
+                        Aç
+                      </Button>
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        disabled={busy}
+                        onClick={() => void runAction({ target: 'air_purifier', action: 'turn_off' })}
+                      >
+                        Kapat
+                      </Button>
+                    </>
+                  )}
+                  {p.provider === 'smart_life' && p.connected && (
+                    <>
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        disabled={busy}
+                        onClick={() => void runAction({ target: 'cat_litter_box', action: 'status' })}
+                      >
+                        Durum
+                      </Button>
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        disabled={busy}
+                        onClick={() => void runAction({ target: 'cat_litter_box', action: 'clean' })}
+                      >
+                        Temizle
+                      </Button>
+                    </>
+                  )}
+                  {p.provider === 'smartthings' && p.connected && (
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      disabled={busy}
+                      onClick={() => void runAction({ target: 'refrigerator', action: 'status' })}
+                    >
+                      Buzdolabı
+                    </Button>
+                  )}
+                  {p.provider === 'haier_hon' && p.connected && (
+                    <>
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        disabled={busy}
+                        onClick={() => void runAction({ target: 'washer', action: 'status' })}
+                      >
+                        Çamaşır
+                      </Button>
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        disabled={busy}
+                        onClick={() => void runAction({ target: 'dryer', action: 'status' })}
+                      >
+                        Kurutma
+                      </Button>
+                    </>
+                  )}
+                  {p.provider === 'beko_homewhiz' && p.connected && (
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      disabled={busy}
+                      onClick={() => void runAction({ target: 'dishwasher', action: 'status' })}
+                    >
+                      Bulaşık
+                    </Button>
+                  )}
+                  {p.provider === 'icsee' ? (
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      disabled={busy}
+                      onClick={() => void toggleIcsee(!p.connected)}
+                    >
+                      {p.connected ? 'Kapat' : 'Köprüyü aç'}
+                    </Button>
+                  ) : p.connected ? (
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      disabled={busy}
+                      onClick={() => void disconnectProvider(p.provider)}
+                    >
+                      Kaldır
+                    </Button>
+                  ) : (
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      disabled={busy}
+                      onClick={() => {
+                        setFeedback(null);
+                        if (p.provider === 'xiaomi') {
+                          void startXiaomiQr();
+                        } else {
+                          setActiveSetup((prev) => (prev === p.provider ? null : p.provider));
+                        }
+                      }}
+                    >
+                      {p.provider === 'xiaomi' ? 'QR ile bağla' : 'Bağla'}
+                    </Button>
+                  )}
+                </div>
+              </div>
+
+              {activeSetup === 'smart_life' && p.provider === 'smart_life' && !p.connected && (
+                <div className="flex flex-col gap-2 pt-1 sm:flex-row">
+                  <input
+                    type="text"
+                    value={smartLifeCode}
+                    onChange={(e) => setSmartLifeCode(e.target.value)}
+                    placeholder="Smart Life Kullanıcı Kodu (Ben → Ayarlar → Hesap)"
+                    className="flex-1 rounded-md border border-border bg-background px-2.5 py-1.5 text-sm"
+                  />
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    disabled={busy || smartLifeCode.trim().length < 4}
+                    onClick={() => void startSmartLifeQr()}
+                  >
+                    QR Oluştur
+                  </Button>
+                </div>
+              )}
+
+              {activeSetup === 'smartthings' && p.provider === 'smartthings' && !p.connected && (
+                <div className="flex flex-col gap-2 pt-1 sm:flex-row">
+                  <input
+                    type="password"
+                    value={stToken}
+                    onChange={(e) => setStToken(e.target.value)}
+                    placeholder="SmartThings erişim tokenı"
+                    className="flex-1 rounded-md border border-border bg-background px-2.5 py-1.5 text-sm"
+                  />
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    disabled={busy || stToken.trim().length < 8}
+                    onClick={() => void connectSmartThings()}
+                  >
+                    Bağlan
+                  </Button>
+                </div>
+              )}
+
+              {activeSetup === 'haier_hon' && p.provider === 'haier_hon' && !p.connected && (
+                <div className="flex flex-col gap-2 pt-1 sm:flex-row">
+                  <input
+                    type="email"
+                    value={haierEmail}
+                    onChange={(e) => setHaierEmail(e.target.value)}
+                    placeholder="hOn e-posta"
+                    className="flex-1 rounded-md border border-border bg-background px-2.5 py-1.5 text-sm"
+                  />
+                  <input
+                    type="password"
+                    value={haierPassword}
+                    onChange={(e) => setHaierPassword(e.target.value)}
+                    placeholder="hOn şifre"
+                    className="flex-1 rounded-md border border-border bg-background px-2.5 py-1.5 text-sm"
+                  />
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    disabled={busy || !haierEmail.trim() || !haierPassword}
+                    onClick={() => void connectHaierHon()}
+                  >
+                    Giriş yap
+                  </Button>
+                </div>
+              )}
+
+              {activeSetup === 'beko_homewhiz' && p.provider === 'beko_homewhiz' && !p.connected && (
+                <div className="flex flex-col gap-2 pt-1 sm:flex-row">
+                  <input
+                    type="email"
+                    value={bekoUser}
+                    onChange={(e) => setBekoUser(e.target.value)}
+                    placeholder="HomeWhiz e-posta"
+                    className="flex-1 rounded-md border border-border bg-background px-2.5 py-1.5 text-sm"
+                  />
+                  <input
+                    type="password"
+                    value={bekoPassword}
+                    onChange={(e) => setBekoPassword(e.target.value)}
+                    placeholder="HomeWhiz şifre"
+                    className="flex-1 rounded-md border border-border bg-background px-2.5 py-1.5 text-sm"
+                  />
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    disabled={busy || !bekoUser.trim() || !bekoPassword}
+                    onClick={() => void connectBekoHomeWhiz()}
+                  >
+                    Giriş yap
+                  </Button>
+                </div>
+              )}
+            </div>
+          ))}
+
+          {qrState && (
+            <div className="flex flex-col items-start gap-3 rounded-md border border-border bg-background p-3 sm:flex-row sm:items-center">
+              <img
+                src={qrState.qrDataUrl}
+                alt="Akıllı ev QR kodu"
+                className="h-40 w-40 rounded-md bg-white p-2"
+              />
+              <div className="space-y-1.5 text-sm">
+                <p className="font-medium">
+                  {qrState.status === 'fetching_devices'
+                    ? 'Onay alındı, cihazlar aktarılıyor…'
+                    : qrState.provider === 'smart_life'
+                      ? 'Smart Life uygulamasında Ben → Sağ üstteki Tara ile bu QR kodu okut'
+                      : 'Telefonundan Xiaomi Home veya kamera ile bu QR kodu okut'}
+                </p>
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => {
+                    stopPolling();
+                    setQrState(null);
+                  }}
+                >
+                  İptal
+                </Button>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {feedback && (
+        <p
+          data-testid="hey-sovra-smart-home-feedback"
+          className={cn(
+            'text-sm',
+            feedback.tone === 'error' ? 'text-destructive' : 'text-muted-foreground'
+          )}
+        >
+          {feedback.text}
+        </p>
+      )}
+    </>
+  );
+}
+
 export function HeySovraSettingsCard() {
   const [state, setState] = useState<HeySovraState>(DEFAULT_HEY_SOVRA_STATE);
   const [loading, setLoading] = useState(true);
@@ -920,6 +1490,8 @@ export function HeySovraSettingsCard() {
         />
 
         <SmartVacuumSection disabled={controlsDisabled} />
+
+        <SmartHomeSection disabled={controlsDisabled} />
 
         <SettingRow
           title="Uyanınca sesi/medyayı kıs"

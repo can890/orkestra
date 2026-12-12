@@ -204,6 +204,104 @@ export type HeySovraVacuumActionOutput = {
   data?: Record<string, unknown>;
 };
 
+export type HeySovraSmartHomeProviderId =
+  | 'xiaomi'
+  | 'smart_life'
+  | 'smartthings'
+  | 'haier_hon'
+  | 'beko_homewhiz'
+  | 'icsee';
+
+export type HeySovraSmartHomeDeviceKind =
+  | 'air_purifier'
+  | 'cat_litter_box'
+  | 'pet_feeder'
+  | 'refrigerator'
+  | 'washer'
+  | 'dryer'
+  | 'dishwasher'
+  | 'other';
+
+export type HeySovraSmartHomePublicDevice = {
+  id: string;
+  provider: HeySovraSmartHomeProviderId;
+  kind: HeySovraSmartHomeDeviceKind;
+  name: string;
+  model?: string;
+  online?: boolean;
+};
+
+export type HeySovraSmartHomeProviderStatus = {
+  provider: HeySovraSmartHomeProviderId;
+  connected: boolean;
+  label: string;
+  accountHint?: string;
+  deviceCount: number;
+  updatedAt?: number;
+};
+
+export type HeySovraSmartHomePublicState = {
+  providers: HeySovraSmartHomeProviderStatus[];
+  devices: HeySovraSmartHomePublicDevice[];
+};
+
+export type HeySovraSmartHomeQrStartOutput =
+  | {
+      ok: true;
+      sessionId: string;
+      qrDataUrl: string;
+      loginUrl?: string;
+      expiresAt: number;
+    }
+  | {
+      ok: false;
+      error: string;
+    };
+
+export type HeySovraSmartHomeQrPollOutput = {
+  status: 'waiting' | 'fetching_devices' | 'completed' | 'expired' | 'error';
+  error?: string;
+  devices?: HeySovraSmartHomePublicDevice[];
+  state?: HeySovraSmartHomePublicState;
+};
+
+export type HeySovraSmartHomeConnectResult = {
+  ok: boolean;
+  error?: string;
+  summary?: string;
+  state?: HeySovraSmartHomePublicState;
+};
+
+export type HeySovraSmartHomeActionInput = {
+  target: HeySovraSmartHomeDeviceKind | 'all';
+  action:
+    | 'status'
+    | 'turn_on'
+    | 'turn_off'
+    | 'start'
+    | 'pause'
+    | 'resume'
+    | 'stop'
+    | 'clean'
+    | 'empty'
+    | 'deodorize'
+    | 'feed'
+    | 'set_mode'
+    | 'set_fan'
+    | 'set_temperature'
+    | 'rapid_cool_on'
+    | 'rapid_cool_off'
+    | 'rapid_freeze_on'
+    | 'rapid_freeze_off'
+    | 'home_status';
+  mode?: string;
+  fanLevel?: 'low' | 'medium' | 'high';
+  portions?: number;
+  zone?: 'fridge' | 'freezer';
+  temperature?: number;
+  deviceName?: string;
+};
+
 export type HeySovraState = {
   channel?: HeySovraChannel;
   activeConversationId?: string;

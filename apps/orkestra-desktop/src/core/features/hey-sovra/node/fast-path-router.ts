@@ -198,6 +198,208 @@ function vacuumCall(action: string, extra: Record<string, unknown> = {}): Comman
   return { action: 'vacuum_control', args: { action, ...extra } };
 }
 
+function smartHomeCall(
+  target: string,
+  action: string,
+  extra: Record<string, unknown> = {}
+): CommandHubActionCall {
+  return { action: 'smart_home_control', args: { target, action, ...extra } };
+}
+
+function parseTurkishSmallInt(text: string): number | undefined {
+  const numMatch = text.match(/(-?\d{1,2})/);
+  if (numMatch?.[1]) return Number(numMatch[1]);
+  const words: Readonly<Record<string, number>> = {
+    bir: 1,
+    iki: 2,
+    uc: 3,
+    dort: 4,
+    bes: 5,
+    alti: 6,
+  };
+  for (const [w, n] of Object.entries(words)) {
+    if (new RegExp(`\\b${w}\\b`).test(text)) return n;
+  }
+  return undefined;
+}
+
+/**
+ * Evdeki akıllı cihazlara (hava temizleyici, kedi tuvaleti, mama kabı, Samsung buzdolabı,
+ * Haier çamaşır/kurutma, Beko bulaşık) yönelik Türkçe sesli komutları (<5 ms) yakalar.
+ */
+export function matchSmartHomeAction(rawCmd: string): FastPathMatch | null {
+  const words = rawCmd.split(' ').filter(Boolean);
+  if (words.length === 0 || words.length > 14) return null;
+
+  // 0. Genel akıllı ev özeti ("evdeki cihazlar ne durumda", "akıllı ev ne durumda")
+  if (
+    /\b(?:evdeki\s+(?:akilli\s+)?cihazlar|akilli\s+(?:ev|cihazlar)|tum\s+cihazlar)\b/.test(rawCmd) &&
+    /\b(?:ne\s+durumda|durum\w*|nasil|ozet\w*)\b/.test(rawCmd)
+  ) {
+    return { kind: 'action_call', actionCall: smartHomeCall('all', 'home_status') };
+  }
+
+  // 1. Xiaomi Hava Temizleyici
+  const hasAirPurifier =
+    /\b(?:hava\s+temizley\w*|hava\s+temizle\w*|purifier|air\s+purifier)\b/.test(rawCmd);
+  const hasAirQualityQuery =
+    /\b(?:hava\s+kalite\w*|odanin\s+havasi|evin\s+havasi|pm\s*2\s*5|odada\s+nem|nem\s+kac|nem\s+orani)\b/.test(
+      rawCmd
+    );
+  if (hasAirPurifier || hasAirQualityQuery) {
+    if (
+      hasAirQualityQuery ||
+      /\b(?:ne\s+durumda|durumu|kalite\w*|nasil|kac|nem|sicaklik|filtre)\b/.test(rawCmd)
+    ) {
+      return { kind: 'action_call', actionCall: smartHomeCall('air_purifier', 'status') };
+    }
+    if (/\b(?:gece|uyku|sessiz)\b/.test(rawCmd)) {
+      return {
+        kind: 'action_call',
+        actionCall: smartHomeCall('air_purifier', 'set_mode', { mode: 'sleep' }),
+      };
+    }
+    if (/\b(?:otomatik|oto|auto)\b/.test(rawCmd)) {
+      return {
+        kind: 'action_call',
+        actionCall: smartHomeCall('air_purifier', 'set_mode', { mode: 'auto' }),
+      };
+    }
+    if (/\b(?:turbo|favori|maksimum|max|en\s+yuksek)\b/.test(rawCmd)) {
+      return {
+        kind: 'action_call',
+        actionCall: smartHomeCall('air_purifier', 'set_mode', { mode: 'favorite' }),
+      };
+    }
+    if (/\b(?:hiz\w*|fan\w*)\b/.test(rawCmd)) {
+      if (/\b(?:yuksek|artir\w*|arttir\w*|yukselt\w*)\b/.test(rawCmd)) {
+        return {
+          kind: 'action_call',
+          actionCall: smartHomeCall('air_purifier', 'set_fan', { fanLevel: 'high' }),
+        };
+      }
+      if (/\b(?:dusuk|azalt\w*|dusur\w*|kis\w*)\b/.test(rawCmd)) {
+        return {
+          kind: 'action_call',
+          actionCall: smartHomeCall('air_purifier', 'set_fan', { fanLevel: 'low' }),
+        };
+      }
+      if (/\b(?:orta|normal)\b/.test(rawCmd)) {
+        return {
+          kind: 'action_call',
+          actionCall: smartHomeCall('air_purifier', 'set_fan', { fanLevel: 'medium' }),
+        };
+      }
+    }
+    if (/\b(?:kapat\w*|durdur\w*|dur\b)\b/.test(rawCmd)) {
+      return { kind: 'action_call', actionCall: smartHomeCall('air_purifier', 'turn_off') };
+    }
+    if (/\b(?:ac\b|acsana|acar|calistir\w*|baslat\w*)\b/.test(rawCmd)) {
+      return { kind: 'action_call', actionCall: smartHomeCall('air_purifier', 'turn_on') };
+    }
+  }
+
+  // 2. Akıllı Kedi Tuvaleti (Smart Life)
+  if (/\b(?:kedi\s+tuvalet\w*|kum\s+kab\w*|kedi\s+kum\w*|tuvalet\s+kab\w*)\b/.test(rawCmd)) {
+    if (/\b(?:bosalt\w*|dok\w*)\b/.test(rawCmd)) {
+      return { kind: 'action_call', actionCall: smartHomeCall('cat_litter_box', 'empty') };
+    }
+    if (/\b(?:koku\w*|deodor\w*|sprey\w*|ferahlat\w*)\b/.test(rawCmd)) {
+      return { kind: 'action_call', actionCall: smartHomeCall('cat_litter_box', 'deodorize') };
+    }
+    if (/\b(?:temizle\w*|calistir\w*|baslat\w*|dondur\w*)\b/.test(rawCmd)) {
+      return { kind: 'action_call', actionCall: smartHomeCall('cat_litter_box', 'clean') };
+    }
+    if (/\b(?:ne\s+durumda|durum\w*|dolu\s+mu|kac\s+kez|kilo\w*|agirlik)\b/.test(rawCmd)) {
+      return { kind: 'action_call', actionCall: smartHomeCall('cat_litter_box', 'status') };
+    }
+  }
+
+  // 3. Akıllı Mama Kabı (iCSee Home / Smart Life)
+  if (
+    /\b(?:mama\s+kab\w*|kedi\w*\s+mama\w*|mama\s+ver\w*|mama\s+dok\w*|mama\s+koy\w*|kediyi\s+besle\w*|porsiyon\s+mama)\b/.test(
+      rawCmd
+    )
+  ) {
+    if (/\b(?:ne\s+durumda|durum\w*|var\s+mi|bitti\s+mi)\b/.test(rawCmd)) {
+      return { kind: 'action_call', actionCall: smartHomeCall('pet_feeder', 'status') };
+    }
+    const portions = parseTurkishSmallInt(rawCmd);
+    return {
+      kind: 'action_call',
+      actionCall: smartHomeCall('pet_feeder', 'feed', portions && portions > 0 ? { portions } : {}),
+    };
+  }
+
+  // 4. Samsung Buzdolabı (SmartThings)
+  const hasFridge = /\b(?:buzdolab\w*|dondurucu\w*|buzluk\w*|derin\s+dondurucu\w*)\b/.test(rawCmd);
+  const hasRapidCool = /\bhizli\s+sogut\w*\b/.test(rawCmd);
+  const hasRapidFreeze = /\bhizli\s+dondur\w*\b/.test(rawCmd);
+  if (hasFridge || hasRapidCool || hasRapidFreeze) {
+    if (hasRapidCool) {
+      const off = /\b(?:kapat\w*|durdur\w*|iptal)\b/.test(rawCmd);
+      return {
+        kind: 'action_call',
+        actionCall: smartHomeCall('refrigerator', off ? 'rapid_cool_off' : 'rapid_cool_on'),
+      };
+    }
+    if (hasRapidFreeze) {
+      const off = /\b(?:kapat\w*|durdur\w*|iptal)\b/.test(rawCmd);
+      return {
+        kind: 'action_call',
+        actionCall: smartHomeCall('refrigerator', off ? 'rapid_freeze_off' : 'rapid_freeze_on'),
+      };
+    }
+    const tempMatch = rawCmd.match(/(?:eksi\s+)?(-?\d{1,2})\s*(?:derece|c\b)/);
+    if (tempMatch?.[1] && /\b(?:yap|ayarla\w*|dusur\w*|cikar\w*|getir\w*|al)\b/.test(rawCmd)) {
+      let temp = Number(tempMatch[1]);
+      if (/\beksi\b/.test(rawCmd) && temp > 0) temp = -temp;
+      const zone = /\b(?:dondurucu\w*|buzluk\w*)\b/.test(rawCmd) ? 'freezer' : 'fridge';
+      return {
+        kind: 'action_call',
+        actionCall: smartHomeCall('refrigerator', 'set_temperature', { zone, temperature: temp }),
+      };
+    }
+    if (/\b(?:kac\s+derece|derece\w*|sicaklik|kapisi\s+acik|kapi\w*|ne\s+durumda|durum\w*)\b/.test(rawCmd)) {
+      return { kind: 'action_call', actionCall: smartHomeCall('refrigerator', 'status') };
+    }
+  }
+
+  // 5. Beyaz Eşyalar: Haier Çamaşır, Haier Kurutma, Beko Bulaşık
+  let applianceTarget: 'washer' | 'dryer' | 'dishwasher' | null = null;
+  if (/\b(?:camasir\s+makine\w*|camasirlar\w*)\b/.test(rawCmd)) {
+    applianceTarget = 'washer';
+  } else if (/\b(?:kurutma\s+makine\w*|kurutucu\w*)\b/.test(rawCmd)) {
+    applianceTarget = 'dryer';
+  } else if (/\b(?:bulasik\s+makine\w*|bulasiklar\w*)\b/.test(rawCmd)) {
+    applianceTarget = 'dishwasher';
+  }
+
+  if (applianceTarget) {
+    if (
+      /\b(?:ne\s+durumda|durum\w*|bitti\s+mi|bitirdi\s+mi|kac\s+dakika\w*|ne\s+kadar\s+kaldi|kalan\s+sure|calisiyor\s+mu)\b/.test(
+        rawCmd
+      )
+    ) {
+      return { kind: 'action_call', actionCall: smartHomeCall(applianceTarget, 'status') };
+    }
+    if (/\b(?:duraklat\w*|beklet\w*)\b/.test(rawCmd)) {
+      return { kind: 'action_call', actionCall: smartHomeCall(applianceTarget, 'pause') };
+    }
+    if (/\b(?:devam\s+et\w*)\b/.test(rawCmd)) {
+      return { kind: 'action_call', actionCall: smartHomeCall(applianceTarget, 'resume') };
+    }
+    if (/\b(?:durdur\w*|kapat\w*|iptal\w*|bitir\w*)\b/.test(rawCmd)) {
+      return { kind: 'action_call', actionCall: smartHomeCall(applianceTarget, 'stop') };
+    }
+    if (/\b(?:baslat\w*|calistir\w*|ac\b|acsana)\b/.test(rawCmd)) {
+      return { kind: 'action_call', actionCall: smartHomeCall(applianceTarget, 'start') };
+    }
+  }
+
+  return null;
+}
+
 /**
  * Evdeki akıllı robot süpürgeye yönelik Türkçe sesli komutları LLM'e gitmeden (<5 ms) yakalar.
  * TV modundayken bile "süpürgeyi durdur" gibi açık süpürge komutları önce burada yakalanır.
@@ -948,10 +1150,14 @@ function matchSingleFastPath(input: FastPathMatchInput, raw: string): FastPathMa
   const cmd = stripVocativePrefix(foldedFull);
   if (!cmd) return null;
 
-  // Akıllı robot süpürge komutları TV modundan önce değerlendirilir (ör. "süpürgeyi durdur", "şarja geri dön").
+  // Akıllı robot süpürge ve akıllı ev cihazı komutları TV modundan önce değerlendirilir.
   const vacuumMatch = matchVacuumAction(cmd);
   if (vacuumMatch) {
     return vacuumMatch;
+  }
+  const smartHomeMatch = matchSmartHomeAction(cmd);
+  if (smartHomeMatch) {
+    return smartHomeMatch;
   }
 
   // Sesli TV kumandası (TV modu / kanal / açık TV ifadeleri) LLM'siz anında çalışır.

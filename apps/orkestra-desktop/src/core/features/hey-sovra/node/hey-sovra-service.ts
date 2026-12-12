@@ -44,6 +44,18 @@ import {
   type HeySovraTranscribePartialInput,
   type HeySovraTranscribePartialOutput,
   type HeySovraTriggerWakeInput,
+  type HeySovraSmartHomeActionInput,
+  type HeySovraSmartHomeConfigureIcseeInput,
+  type HeySovraSmartHomeConnectBekoHomeWhizInput,
+  type HeySovraSmartHomeConnectHaierHonInput,
+  type HeySovraSmartHomeConnectResult,
+  type HeySovraSmartHomeConnectSmartThingsInput,
+  type HeySovraSmartHomeDisconnectProviderInput,
+  type HeySovraSmartHomePublicState,
+  type HeySovraSmartHomeQrPollInput,
+  type HeySovraSmartHomeQrPollOutput,
+  type HeySovraSmartHomeQrStartOutput,
+  type HeySovraSmartHomeStartSmartLifeQrInput,
   type HeySovraVacuumActionInput,
   type HeySovraVacuumActionOutput,
   type HeySovraVacuumConfigSummary,
@@ -2449,6 +2461,111 @@ export class HeySovraService {
 
   async vacuumAction(input: HeySovraVacuumActionInput): Promise<HeySovraVacuumActionOutput> {
     return this.commandHub.ecosystemActions.vacuum.execute(input);
+  }
+
+  async smartHomeGetState(): Promise<HeySovraSmartHomePublicState> {
+    const state = await this.commandHub.ecosystemActions.smartHome.getState();
+    return {
+      providers: [...state.providers],
+      devices: [...state.devices],
+    };
+  }
+
+  async smartHomeStartXiaomiQr(): Promise<HeySovraSmartHomeQrStartOutput> {
+    return this.commandHub.ecosystemActions.smartHome.startXiaomiQrPairing();
+  }
+
+  async smartHomeStartSmartLifeQr(
+    input: HeySovraSmartHomeStartSmartLifeQrInput
+  ): Promise<HeySovraSmartHomeQrStartOutput> {
+    return this.commandHub.ecosystemActions.smartHome.startSmartLifeQrPairing(input.userCode);
+  }
+
+  async smartHomePollQr(input: HeySovraSmartHomeQrPollInput): Promise<HeySovraSmartHomeQrPollOutput> {
+    const res = await this.commandHub.ecosystemActions.smartHome.pollQrPairing(input.sessionId);
+    return {
+      status: res.status,
+      ...(res.error ? { error: res.error } : {}),
+      ...(res.devices ? { devices: [...res.devices] } : {}),
+      ...(res.state
+        ? {
+            state: {
+              providers: [...res.state.providers],
+              devices: [...res.state.devices],
+            },
+          }
+        : {}),
+    };
+  }
+
+  async smartHomeConnectSmartThings(
+    input: HeySovraSmartHomeConnectSmartThingsInput
+  ): Promise<HeySovraSmartHomeConnectResult> {
+    const res = await this.commandHub.ecosystemActions.smartHome.connectSmartThings(input);
+    return {
+      ok: res.ok,
+      ...(res.error ? { error: res.error } : {}),
+      ...(res.summary ? { summary: res.summary } : {}),
+      ...(res.state
+        ? { state: { providers: [...res.state.providers], devices: [...res.state.devices] } }
+        : {}),
+    };
+  }
+
+  async smartHomeConnectHaierHon(
+    input: HeySovraSmartHomeConnectHaierHonInput
+  ): Promise<HeySovraSmartHomeConnectResult> {
+    const res = await this.commandHub.ecosystemActions.smartHome.connectHaierHon(input);
+    return {
+      ok: res.ok,
+      ...(res.error ? { error: res.error } : {}),
+      ...(res.summary ? { summary: res.summary } : {}),
+      ...(res.state
+        ? { state: { providers: [...res.state.providers], devices: [...res.state.devices] } }
+        : {}),
+    };
+  }
+
+  async smartHomeConnectBekoHomeWhiz(
+    input: HeySovraSmartHomeConnectBekoHomeWhizInput
+  ): Promise<HeySovraSmartHomeConnectResult> {
+    const res = await this.commandHub.ecosystemActions.smartHome.connectBekoHomeWhiz(input);
+    return {
+      ok: res.ok,
+      ...(res.error ? { error: res.error } : {}),
+      ...(res.summary ? { summary: res.summary } : {}),
+      ...(res.state
+        ? { state: { providers: [...res.state.providers], devices: [...res.state.devices] } }
+        : {}),
+    };
+  }
+
+  async smartHomeConfigureIcsee(
+    input: HeySovraSmartHomeConfigureIcseeInput
+  ): Promise<HeySovraSmartHomeConnectResult> {
+    const res = await this.commandHub.ecosystemActions.smartHome.configureIcseeFeeder(input);
+    return {
+      ok: res.ok,
+      ...(res.error ? { error: res.error } : {}),
+      ...(res.summary ? { summary: res.summary } : {}),
+      ...(res.state
+        ? { state: { providers: [...res.state.providers], devices: [...res.state.devices] } }
+        : {}),
+    };
+  }
+
+  async smartHomeDisconnectProvider(
+    input: HeySovraSmartHomeDisconnectProviderInput
+  ): Promise<HeySovraSmartHomePublicState> {
+    const state = await this.commandHub.ecosystemActions.smartHome.disconnectProvider(input.provider);
+    return {
+      providers: [...state.providers],
+      devices: [...state.devices],
+    };
+  }
+
+  async smartHomeAction(input: HeySovraSmartHomeActionInput): Promise<HeySovraVacuumActionOutput> {
+    return this.commandHub.ecosystemActions.smartHome.execute(input);
   }
 
   /** Ses kilidi açık ve kayıtlı ses parmak izi var mı. */

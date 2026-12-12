@@ -11,6 +11,10 @@ import {
   HeySovraVacuumController,
   type VacuumControlRequest,
 } from './vacuum-control';
+import {
+  HeySovraSmartHomeController,
+  type SmartHomeControlRequest,
+} from './smart-home-control';
 
 export type EcosystemExecResult = {
   readonly ok: boolean;
@@ -195,6 +199,7 @@ export type EcosystemActionsDeps = {
   readonly now?: () => number;
   readonly logger?: Pick<Logger, 'info' | 'warn' | 'debug'>;
   readonly vacuumController?: HeySovraVacuumController;
+  readonly smartHomeController?: HeySovraSmartHomeController;
 };
 
 export const DEFAULT_TV_KOPRU_URL = 'http://127.0.0.1:18765';
@@ -1023,6 +1028,7 @@ export class HeySovraEcosystemActions {
   private readonly huaweiSshHost: string;
   private readonly mediaOutputDir: string;
   readonly vacuum: HeySovraVacuumController;
+  readonly smartHome: HeySovraSmartHomeController;
 
   constructor(private readonly deps: EcosystemActionsDeps = {}) {
     this.platform = deps.platform ?? process.platform;
@@ -1070,6 +1076,19 @@ export class HeySovraEcosystemActions {
         fetchFn: this.fetchFn,
         now: this.now,
         ...(deps.logger ? { logger: deps.logger } : {}),
+      });
+    this.smartHome =
+      deps.smartHomeController ??
+      new HeySovraSmartHomeController({
+        fetchFn: this.fetchFn,
+        now: this.now,
+        ...(deps.logger ? { logger: deps.logger } : {}),
+        getVacuumStatusSummary: async () => {
+          const cfg = await this.vacuum.getConfigSummary({ scanLan: false });
+          if (!cfg.configured) return null;
+          const res = await this.vacuum.execute({ action: 'status' });
+          return res.ok ? res.summary : null;
+        },
       });
     this.mediaOutputDir = deps.mediaOutputDir ?? join(homedir(), 'Downloads', 'HeySovraMedia');
   }
@@ -2827,6 +2846,11 @@ export class HeySovraEcosystemActions {
   /** Evdeki akıllı robot süpürgeyi (Xiaomi / Mi Home) yerel ağ üzerinden kontrol eder. */
   async vacuumControl(request: VacuumControlRequest): Promise<EcosystemActionResult> {
     return this.vacuum.execute(request);
+  }
+
+  /** Evdeki diğer akıllı ev cihazlarını (hava temizleyici, kedi tuvaleti, mama kabı, beyaz eşyalar) yönetir. */
+  async smartHomeControl(request: SmartHomeControlRequest): Promise<EcosystemActionResult> {
+    return this.smartHome.execute(request);
   }
 }
 

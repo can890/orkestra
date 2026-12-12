@@ -15,6 +15,12 @@ import type {
   HeySovraTranscribePartialInput,
   HeySovraTranscribePartialOutput,
   HeySovraTriggerWakeInput,
+  HeySovraSmartHomeActionInput,
+  HeySovraSmartHomeConnectResult,
+  HeySovraSmartHomeProviderId,
+  HeySovraSmartHomePublicState,
+  HeySovraSmartHomeQrPollOutput,
+  HeySovraSmartHomeQrStartOutput,
   HeySovraVacuumActionInput,
   HeySovraVacuumActionOutput,
   HeySovraVacuumConfigSummary,
@@ -169,6 +175,56 @@ export const heySovraUiContract = defineContract({
   }),
   vacuumAction: procedure({
     input: z.custom<HeySovraVacuumActionInput>(),
+    output: z.custom<HeySovraVacuumActionOutput>(),
+  }),
+  smartHomeGetState: procedure({
+    input: z.undefined().optional(),
+    output: z.custom<HeySovraSmartHomePublicState>(),
+  }),
+  smartHomeStartXiaomiQr: procedure({
+    input: z.undefined().optional(),
+    output: z.custom<HeySovraSmartHomeQrStartOutput>(),
+  }),
+  smartHomeStartSmartLifeQr: procedure({
+    input: z.object({ userCode: z.string() }),
+    output: z.custom<HeySovraSmartHomeQrStartOutput>(),
+  }),
+  smartHomePollQr: procedure({
+    input: z.object({ sessionId: z.string() }),
+    output: z.custom<HeySovraSmartHomeQrPollOutput>(),
+  }),
+  smartHomeConnectSmartThings: procedure({
+    input: z.object({
+      accessToken: z.string(),
+      refreshToken: z.string().optional(),
+      clientId: z.string().optional(),
+      clientSecret: z.string().optional(),
+    }),
+    output: z.custom<HeySovraSmartHomeConnectResult>(),
+  }),
+  smartHomeConnectHaierHon: procedure({
+    input: z.object({ email: z.string(), password: z.string() }),
+    output: z.custom<HeySovraSmartHomeConnectResult>(),
+  }),
+  smartHomeConnectBekoHomeWhiz: procedure({
+    input: z.object({ username: z.string(), password: z.string() }),
+    output: z.custom<HeySovraSmartHomeConnectResult>(),
+  }),
+  smartHomeConfigureIcsee: procedure({
+    input: z.object({
+      enabled: z.boolean(),
+      name: z.string().optional(),
+      localIp: z.string().optional(),
+      appPackage: z.string().optional(),
+    }),
+    output: z.custom<HeySovraSmartHomeConnectResult>(),
+  }),
+  smartHomeDisconnectProvider: procedure({
+    input: z.object({ provider: z.custom<HeySovraSmartHomeProviderId>() }),
+    output: z.custom<HeySovraSmartHomePublicState>(),
+  }),
+  smartHomeAction: procedure({
+    input: z.custom<HeySovraSmartHomeActionInput>(),
     output: z.custom<HeySovraVacuumActionOutput>(),
   }),
   events: eventStream({

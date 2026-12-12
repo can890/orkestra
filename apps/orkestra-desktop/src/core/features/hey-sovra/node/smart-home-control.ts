@@ -1,0 +1,3062 @@
+import {
+  createCipheriv,
+  createDecipheriv,
+  createHash,
+  createHmac,
+  randomBytes,
+  randomUUID,
+} from 'node:crypto';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { homedir } from 'node:os';
+import { dirname, join } from 'node:path';
+import type { Logger } from '@orkestra/shared/logger';
+import { encodeQr, qrToSvgPath } from '@core/features/remote-access/api/qr-code';
+import {
+  callXiaomiCloudEncrypted,
+  createUdpMiioTransport,
+  discoverXiaomiCloudDevices,
+  fetchMiotSpecDocument,
+  fetchServiceTokenFromLocation,
+  generateXiaomiAgent,
+  stripXiaomiJsonPrefix,
+  type MiioTransport,
+  type VacuumDiscoveredCloudDevice,
+} from './vacuum-control';
+
+export type SmartHomeProviderId =
+  | 'xiaomi'
+  | 'smart_life'
+  | 'smartthings'
+  | 'haier_hon'
+  | 'beko_homewhiz'
+  | 'icsee';
+
+export type SmartHomeDeviceKind =
+  | 'air_purifier'
+  | 'cat_litter_box'
+  | 'pet_feeder'
+  | 'refrigerator'
+  | 'washer'
+  | 'dryer'
+  | 'dishwasher'
+  | 'other';
+
+export type SmartHomeActionKind =
+  | 'status'
+  | 'turn_on'
+  | 'turn_off'
+  | 'start'
+  | 'pause'
+  | 'resume'
+  | 'stop'
+  | 'clean'
+  | 'empty'
+  | 'deodorize'
+  | 'feed'
+  | 'set_mode'
+  | 'set_fan'
+  | 'set_temperature'
+  | 'rapid_cool_on'
+  | 'rapid_cool_off'
+  | 'rapid_freeze_on'
+  | 'rapid_freeze_off'
+  | 'home_status';
+
+export const SMART_HOME_DEVICE_KINDS: ReadonlySet<SmartHomeDeviceKind> = new Set([
+  'air_purifier',
+  'cat_litter_box',
+  'pet_feeder',
+  'refrigerator',
+  'washer',
+  'dryer',
+  'dishwasher',
+  'other',
+]);
+
+export const SMART_HOME_ACTION_KINDS: ReadonlySet<SmartHomeActionKind> = new Set([
+  'status',
+  'turn_on',
+  'turn_off',
+  'start',
+  'pause',
+  'resume',
+  'stop',
+  'clean',
+  'empty',
+  'deodorize',
+  'feed',
+  'set_mode',
+  'set_fan',
+  'set_temperature',
+  'rapid_cool_on',
+  'rapid_cool_off',
+  'rapid_freeze_on',
+  'rapid_freeze_off',
+  'home_status',
+]);
+
+export type SmartHomeControlRequest = {
+  readonly target: SmartHomeDeviceKind | 'all';
+  readonly action: SmartHomeActionKind;
+  readonly mode?: string;
+  readonly fanLevel?: 'low' | 'medium' | 'high';
+  readonly portions?: number;
+  readonly zone?: 'fridge' | 'freezer';
+  readonly temperature?: number;
+  readonly deviceName?: string;
+};
+
+export type SmartHomeControlResult = {
+  readonly ok: boolean;
+  readonly summary: string;
+  readonly data?: Record<string, unknown>;
+};
+
+/* -------------------------------------------------------------------------- */
+/*  Kalıcı Yapılandırma Tipleri (~/.sovra/smart-home.json, 0600)              */
+/* -------------------------------------------------------------------------- */
+
+export type MiotPropSpec = {
+  readonly siid: number;
+  readonly piid: number;
+  readonly valueList?: ReadonlyArray<{ readonly value: number; readonly description: string }>;
+};
+
+export type XiaomiAirPurifierMiotSpec = {
+  readonly model: string;
+  readonly urn?: string;
+  readonly fetchedAt: number;
+  readonly on?: MiotPropSpec;
+  readonly mode?: MiotPropSpec;
+  readonly fanLevel?: MiotPropSpec;
+  readonly pm25?: MiotPropSpec;
+  readonly temperature?: MiotPropSpec;
+  readonly humidity?: MiotPropSpec;
+  readonly filterLife?: MiotPropSpec;
+};
+
+export type StoredXiaomiDevice = {
+  readonly did: string;
+  readonly name: string;
+  readonly model: string;
+  readonly kind: SmartHomeDeviceKind;
+  readonly token: string;
+  readonly localIp: string;
+  readonly mac?: string;
+  readonly server: string;
+  readonly miotSpec?: XiaomiAirPurifierMiotSpec;
+};
+
+export type StoredXiaomiCloudAuth = {
+  readonly userId: string;
+  readonly ssecurity: string;
+  readonly serviceToken: string;
+  readonly agent: string;
+  readonly updatedAt: number;
+};
+
+export type StoredTuyaDpSpec = {
+  readonly code: string;
+  readonly type: string;
+  readonly values?: string;
+};
+
+export type StoredSmartLifeDevice = {
+  readonly id: string;
+  readonly name: string;
+  readonly category: string;
+  readonly productName?: string;
+  readonly kind: SmartHomeDeviceKind;
+  readonly online?: boolean;
+  readonly functions?: readonly StoredTuyaDpSpec[];
+  readonly statusSpecs?: readonly StoredTuyaDpSpec[];
+};
+
+export type StoredSmartLifeConfig = {
+  readonly userCode: string;
+  readonly endpoint: string;
+  readonly uid: string;
+  readonly accessToken: string;
+  readonly refreshToken: string;
+  readonly expireTimeMs: number;
+  readonly terminalId?: string;
+  readonly devices: readonly StoredSmartLifeDevice[];
+  readonly updatedAt: number;
+};
+
+export type StoredSmartThingsDevice = {
+  readonly deviceId: string;
+  readonly name: string;
+  readonly label?: string;
+  readonly kind: SmartHomeDeviceKind;
+  readonly capabilities: readonly string[];
+  readonly components?: readonly string[];
+};
+
+export type StoredSmartThingsConfig = {
+  readonly authMode: 'pat' | 'oauth';
+  readonly accessToken: string;
+  readonly refreshToken?: string;
+  readonly clientId?: string;
+  readonly clientSecret?: string;
+  readonly expiresAtMs?: number;
+  readonly devices: readonly StoredSmartThingsDevice[];
+  readonly updatedAt: number;
+};
+
+export type StoredHaierDevice = {
+  readonly macAddress: string;
+  readonly name: string;
+  readonly applianceType: string;
+  readonly applianceModelId?: string;
+  readonly code?: string;
+  readonly series?: string;
+  readonly kind: SmartHomeDeviceKind;
+};
+
+export type StoredHaierHonConfig = {
+  readonly email: string;
+  readonly password: string;
+  readonly mobileId: string;
+  readonly sessionId?: string;
+  readonly codeVerifier?: string;
+  readonly idToken?: string;
+  readonly accessToken?: string;
+  readonly refreshToken?: string;
+  readonly cognitoToken?: string;
+  readonly tokenObtainedAtMs?: number;
+  readonly devices: readonly StoredHaierDevice[];
+  readonly updatedAt: number;
+};
+
+export type StoredHomeWhizByteMap = {
+  readonly stateReadIndex?: number;
+  readonly stateWriteIndex?: number;
+  readonly stateValues?: Readonly<Record<string, number>>;
+  readonly stateLabels?: Readonly<Record<number, string>>;
+  readonly remainingHourIndex?: number;
+  readonly remainingMinuteIndex?: number;
+  readonly remoteControlReadIndex?: number;
+  readonly programReadIndex?: number;
+  readonly programLabels?: Readonly<Record<number, string>>;
+};
+
+export type StoredBekoDevice = {
+  readonly applianceId: string;
+  readonly name: string;
+  readonly model: string;
+  readonly applianceType: number;
+  readonly connectivity: string;
+  readonly kind: SmartHomeDeviceKind;
+  readonly byteMap?: StoredHomeWhizByteMap;
+};
+
+export type StoredBekoHomeWhizConfig = {
+  readonly username: string;
+  readonly password: string;
+  readonly accessKey?: string;
+  readonly secretKey?: string;
+  readonly sessionToken?: string;
+  readonly expirationMs?: number;
+  readonly devices: readonly StoredBekoDevice[];
+  readonly updatedAt: number;
+};
+
+export type StoredIcseeConfig = {
+  readonly enabled: boolean;
+  readonly name: string;
+  readonly localIp?: string;
+  readonly appPackage: string;
+  readonly updatedAt: number;
+};
+
+export type SmartHomeStoredConfig = {
+  readonly version: 1;
+  readonly xiaomi?: {
+    readonly cloudAuth?: StoredXiaomiCloudAuth;
+    readonly devices: readonly StoredXiaomiDevice[];
+    readonly updatedAt: number;
+  };
+  readonly smartLife?: StoredSmartLifeConfig;
+  readonly smartThings?: StoredSmartThingsConfig;
+  readonly haierHon?: StoredHaierHonConfig;
+  readonly bekoHomeWhiz?: StoredBekoHomeWhizConfig;
+  readonly icsee?: StoredIcseeConfig;
+};
+
+export type SmartHomePublicDevice = {
+  readonly id: string;
+  readonly provider: SmartHomeProviderId;
+  readonly kind: SmartHomeDeviceKind;
+  readonly name: string;
+  readonly model?: string;
+  readonly online?: boolean;
+};
+
+export type SmartHomeProviderStatus = {
+  readonly provider: SmartHomeProviderId;
+  readonly connected: boolean;
+  readonly label: string;
+  readonly accountHint?: string;
+  readonly deviceCount: number;
+  readonly updatedAt?: number;
+};
+
+export type SmartHomePublicState = {
+  readonly providers: readonly SmartHomeProviderStatus[];
+  readonly devices: readonly SmartHomePublicDevice[];
+};
+
+export type SmartHomeQrStartResult =
+  | {
+      readonly ok: true;
+      readonly sessionId: string;
+      readonly qrDataUrl: string;
+      readonly loginUrl?: string;
+      readonly expiresAt: number;
+    }
+  | {
+      readonly ok: false;
+      readonly error: string;
+    };
+
+export type SmartHomeQrPollResult = {
+  readonly status: 'waiting' | 'fetching_devices' | 'completed' | 'expired' | 'error';
+  readonly error?: string;
+  readonly devices?: readonly SmartHomePublicDevice[];
+  readonly state?: SmartHomePublicState;
+};
+
+export type SmartHomeConnectResult = {
+  readonly ok: boolean;
+  readonly error?: string;
+  readonly summary?: string;
+  readonly state?: SmartHomePublicState;
+};
+
+export type SmartHomeControllerDeps = {
+  readonly storePath?: string;
+  readonly fetchFn?: typeof fetch;
+  readonly transport?: MiioTransport;
+  readonly now?: () => number;
+  readonly logger?: Pick<Logger, 'info' | 'warn' | 'debug'>;
+  /** Genel ev durumu sorgusunda süpürge özetini de eklemek için isteğe bağlı kanca. */
+  readonly getVacuumStatusSummary?: () => Promise<string | null>;
+};
+
+const DEFAULT_SMART_HOME_STORE_PATH = (): string => join(homedir(), '.sovra', 'smart-home.json');
+
+const TUYA_QR_HOST = 'apigw.iotbing.com';
+const TUYA_CLIENT_ID = 'HA_3y9q4ak7g4ephrvke';
+const TUYA_SCHEMA = 'haauthorize';
+
+const SMARTTHINGS_API_BASE = 'https://api.smartthings.com/v1';
+const SMARTTHINGS_OAUTH_TOKEN_URL = 'https://api.smartthings.com/oauth/token';
+
+const HAIER_HON_API_URL = 'https://api-iot.he.services';
+const HAIER_HON_API_KEY = 'GRCqFhC6Gk@ikWXm1RmnSmX1cm,MxY-configuration';
+const HAIER_HON_APP_VERSION = '2.27.9';
+
+const HOMEWHIZ_AUTH_URL = 'https://api.arcelikiot.com/auth/login';
+const HOMEWHIZ_API_HOST = 'api.arcelikiot.com';
+const HOMEWHIZ_SMARTHOME_HOST = 'smarthome.arcelikiot.com';
+const HOMEWHIZ_IOT_HOST = 'ajf7v9dcoe69w-ats.iot.eu-west-1.amazonaws.com';
+const HOMEWHIZ_REGION = 'eu-west-1';
+
+const AIR_PURIFIER_RE = /airpurifier|airp|purifier|hava\s*temiz/i;
+const CAT_LITTER_RE = /cwts|mws|litter|tuvalet|kum\s*kab|catbox|petkit.*pura|catlink/i;
+const PET_FEEDER_RE = /cwwsq|cwtswsq|feeder|mama|besle/i;
+const FRIDGE_RE = /refrigerator|fridge|buzdolab|oic\.d\.refrigerator/i;
+const WASHER_RE = /\bwm\b|\bwd\b|washer|washing|camasir|çamaşır/i;
+const DRYER_RE = /\btd\b|dryer|tumble|kurut/i;
+const DISHWASHER_RE = /\bdw\b|dishwasher|bulasik|bulaşık/i;
+
+/* -------------------------------------------------------------------------- */
+/*  Yardımcı Fonksiyonlar (Maskeleme, QR SVG, Zaman Aşımı, AWS4, Tuya GCM)    */
+/* -------------------------------------------------------------------------- */
+
+function maskAccountHint(raw: string | undefined): string | undefined {
+  if (!raw) return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  if (trimmed.includes('@')) {
+    const [user, domain] = trimmed.split('@');
+    if (user && domain) {
+      const head = user.slice(0, Math.min(2, user.length));
+      return `${head}***@${domain}`;
+    }
+  }
+  if (trimmed.length <= 6) return '***';
+  return `${trimmed.slice(0, 3)}…${trimmed.slice(-3)}`;
+}
+
+export function renderQrSvgDataUrl(payload: string): string {
+  const matrix = encodeQr(payload);
+  const { d, viewSize } = qrToSvgPath(matrix, 4);
+  const svg =
+    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${viewSize} ${viewSize}" shape-rendering="crispEdges">` +
+    `<rect width="100%" height="100%" fill="#ffffff"/>` +
+    `<path d="${d}" fill="#111111"/>` +
+    `</svg>`;
+  return `data:image/svg+xml;base64,${Buffer.from(svg, 'utf8').toString('base64')}`;
+}
+
+async function fetchWithTimeout(
+  fetchFn: typeof fetch,
+  url: string,
+  init: RequestInit = {},
+  timeoutMs = 12_000
+): Promise<Response> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  timer.unref();
+  try {
+    return await fetchFn(url, { ...init, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export function classifySmartHomeKind(hints: {
+  readonly model?: string;
+  readonly category?: string;
+  readonly name?: string;
+  readonly applianceType?: string | number;
+  readonly capabilities?: readonly string[];
+}): SmartHomeDeviceKind {
+  const combined = [
+    hints.model ?? '',
+    hints.category ?? '',
+    hints.name ?? '',
+    typeof hints.applianceType === 'string' ? hints.applianceType : '',
+    ...(hints.capabilities ?? []),
+  ]
+    .join(' ')
+    .toLowerCase();
+
+  if (typeof hints.applianceType === 'number') {
+    // Beko HomeWhiz cihaz tipi kodları (1=Çamaşır, 2=Buzdolabı, 3=Bulaşık, 4=Fırın, 5=Kurutma)
+    if (hints.applianceType === 3) return 'dishwasher';
+    if (hints.applianceType === 1) return 'washer';
+    if (hints.applianceType === 5) return 'dryer';
+    if (hints.applianceType === 2) return 'refrigerator';
+  }
+
+  if (AIR_PURIFIER_RE.test(combined)) return 'air_purifier';
+  if (CAT_LITTER_RE.test(combined)) return 'cat_litter_box';
+  if (PET_FEEDER_RE.test(combined)) return 'pet_feeder';
+  if (FRIDGE_RE.test(combined) || (hints.capabilities ?? []).includes('refrigeration')) {
+    return 'refrigerator';
+  }
+  if (DISHWASHER_RE.test(combined)) return 'dishwasher';
+  if (DRYER_RE.test(combined)) return 'dryer';
+  if (WASHER_RE.test(combined)) return 'washer';
+  return 'other';
+}
+
+function formatRemainingTr(minutes: number): string {
+  const clean = Math.max(0, Math.round(minutes));
+  if (clean <= 0) return 'bitmek üzere';
+  const h = Math.floor(clean / 60);
+  const m = clean % 60;
+  if (h > 0 && m > 0) return `${h} saat ${m} dakika`;
+  if (h > 0) return `${h} saat`;
+  return `${m} dakika`;
+}
+
+/* -------------------------------------------------------------------------- */
+/*  Tuya / Smart Life Customer API Kripto Yardımcıları (Zero-Dep)             */
+/* -------------------------------------------------------------------------- */
+
+const TUYA_NONCE_ALPHABET = 'ABCDEFGHJKMNPQRSTWXYZabcdefhijkmnprstwxyz2345678';
+
+function tuyaRandomNonce(len = 12): string {
+  const bytes = randomBytes(len);
+  let out = '';
+  for (let i = 0; i < len; i += 1) {
+    out += TUYA_NONCE_ALPHABET[bytes[i]! % TUYA_NONCE_ALPHABET.length];
+  }
+  return out;
+}
+
+export function tuyaDeriveSecret(rid: string, sid: string, hashKey: string): string {
+  let message = hashKey;
+  if (sid) {
+    const mod = 16;
+    const len = Math.min(sid.length, mod);
+    let ecode = '';
+    for (let i = 0; i < len; i += 1) {
+      const idx = sid.charCodeAt(i) % mod;
+      ecode += sid[idx] ?? '';
+    }
+    message += `_${ecode}`;
+  }
+  const digestHex = createHmac('sha256', Buffer.from(rid, 'utf8'))
+    .update(Buffer.from(message, 'utf8'))
+    .digest('hex');
+  return digestHex.slice(0, 16);
+}
+
+export function tuyaAesGcmEncrypt(rawJson: string, secret: string, fixedNonce?: string): string {
+  const nonceStr = fixedNonce ?? tuyaRandomNonce(12);
+  const nonce = Buffer.from(nonceStr, 'utf8');
+  const key = Buffer.from(secret, 'utf8');
+  const cipher = createCipheriv('aes-128-gcm', key, nonce);
+  const encrypted = Buffer.concat([cipher.update(Buffer.from(rawJson, 'utf8')), cipher.final()]);
+  const authTag = cipher.getAuthTag();
+  const combinedCiphertext = Buffer.concat([encrypted, authTag]);
+  return nonce.toString('base64') + combinedCiphertext.toString('base64');
+}
+
+export function tuyaAesGcmDecrypt(cipherDataB64: string, secret: string): string {
+  const raw = Buffer.from(cipherDataB64, 'base64');
+  if (raw.length < 28) {
+    throw new Error('Smart Life şifreli yanıtı geçersiz.');
+  }
+  const nonce = raw.subarray(0, 12);
+  const ciphertext = raw.subarray(12, raw.length - 16);
+  const authTag = raw.subarray(raw.length - 16);
+  const key = Buffer.from(secret, 'utf8');
+  const decipher = createDecipheriv('aes-128-gcm', key, nonce);
+  decipher.setAuthTag(authTag);
+  const decrypted = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
+  return decrypted.toString('utf8');
+}
+
+export function tuyaRestfulSign(
+  hashKey: string,
+  queryEncdata: string,
+  bodyEncdata: string,
+  headers: Readonly<Record<string, string>>
+): string {
+  const signKeys = ['X-appKey', 'X-requestId', 'X-sid', 'X-time', 'X-token'];
+  const headerParts: string[] = [];
+  for (const key of signKeys) {
+    const val = headers[key];
+    if (val) headerParts.push(`${key}=${val}`);
+  }
+  let signStr = headerParts.join('||');
+  if (queryEncdata) signStr += queryEncdata;
+  if (bodyEncdata) signStr += bodyEncdata;
+  return createHmac('sha256', Buffer.from(hashKey, 'utf8'))
+    .update(Buffer.from(signStr, 'utf8'))
+    .digest('hex');
+}
+
+/* -------------------------------------------------------------------------- */
+/*  AWS Signature V4 Yardımcıları (Beko HomeWhiz REST & IoT Data Plane)       */
+/* -------------------------------------------------------------------------- */
+
+function hmacSha256(key: Buffer | string, msg: string): Buffer {
+  return createHmac('sha256', key).update(msg, 'utf8').digest();
+}
+
+function sha256Hex(payload: string): string {
+  return createHash('sha256').update(payload, 'utf8').digest('hex');
+}
+
+export function buildAwsV4SignedHeaders(input: {
+  readonly method: 'GET' | 'POST';
+  readonly host: string;
+  readonly canonicalUri: string;
+  readonly canonicalQueryString?: string;
+  readonly body?: string;
+  readonly region: string;
+  readonly service: 'execute-api' | 'iotdata';
+  readonly accessKey: string;
+  readonly secretKey: string;
+  readonly sessionToken: string;
+  readonly nowMs?: number;
+}): Record<string, string> {
+  const date = new Date(input.nowMs ?? Date.now());
+  const iso = date.toISOString().replace(/[:-]|\.\d{3}/g, '');
+  const amzDate = `${iso.slice(0, 15)}Z`;
+  const dateStamp = iso.slice(0, 8);
+  const bodyStr = input.body ?? '';
+  const payloadHash = sha256Hex(bodyStr);
+
+  const canonicalHeaders =
+    `host:${input.host}\n` +
+    `x-amz-date:${amzDate}\n` +
+    `x-amz-security-token:${input.sessionToken}\n`;
+  const signedHeaders = 'host;x-amz-date;x-amz-security-token';
+  const canonicalRequest = [
+    input.method,
+    input.canonicalUri,
+    input.canonicalQueryString ?? '',
+    canonicalHeaders,
+    signedHeaders,
+    payloadHash,
+  ].join('\n');
+
+  const credentialScope = `${dateStamp}/${input.region}/${input.service}/aws4_request`;
+  const stringToSign = [
+    'AWS4-HMAC-SHA256',
+    amzDate,
+    credentialScope,
+    sha256Hex(canonicalRequest),
+  ].join('\n');
+
+  const kDate = hmacSha256(`AWS4${input.secretKey}`, dateStamp);
+  const kRegion = hmacSha256(kDate, input.region);
+  const kService = hmacSha256(kRegion, input.service);
+  const kSigning = hmacSha256(kService, 'aws4_request');
+  const signature = hmacSha256(kSigning, stringToSign).toString('hex');
+
+  const authorization =
+    `AWS4-HMAC-SHA256 Credential=${input.accessKey}/${credentialScope}, ` +
+    `SignedHeaders=${signedHeaders}, Signature=${signature}`;
+
+  return {
+    'x-amz-date': amzDate,
+    'x-amz-security-token': input.sessionToken,
+    Authorization: authorization,
+    'User-Agent': 'HomeWhiz/1.0',
+    Accept: 'application/json',
+    ...(bodyStr ? { 'Content-Type': 'application/json' } : {}),
+  };
+}
+
+/* -------------------------------------------------------------------------- */
+/*  Xiaomi Hava Temizleyici MIoT-Spec v2 Ayrıştırıcı                          */
+/* -------------------------------------------------------------------------- */
+
+function extractMiotName(urn: string): string {
+  const parts = urn.toLowerCase().split(':');
+  return parts[3] ?? urn.toLowerCase();
+}
+
+export function parseMiotAirPurifierSpecJson(
+  model: string,
+  specJson: Record<string, unknown>,
+  urn?: string,
+  nowMs = Date.now()
+): XiaomiAirPurifierMiotSpec | null {
+  const services = Array.isArray(specJson.services)
+    ? (specJson.services as Array<Record<string, unknown>>)
+    : [];
+  if (services.length === 0) return null;
+
+  let on: MiotPropSpec | undefined;
+  let mode: MiotPropSpec | undefined;
+  let fanLevel: MiotPropSpec | undefined;
+  let pm25: MiotPropSpec | undefined;
+  let temperature: MiotPropSpec | undefined;
+  let humidity: MiotPropSpec | undefined;
+  let filterLife: MiotPropSpec | undefined;
+
+  for (const svc of services) {
+    if (typeof svc.iid !== 'number' || typeof svc.type !== 'string') continue;
+    const siid = svc.iid;
+    const svcName = extractMiotName(svc.type);
+    const props = Array.isArray(svc.properties)
+      ? (svc.properties as Array<Record<string, unknown>>)
+      : [];
+
+    for (const prop of props) {
+      if (typeof prop.iid !== 'number' || typeof prop.type !== 'string') continue;
+      const piid = prop.iid;
+      const propName = extractMiotName(prop.type);
+      const rawVals = Array.isArray(prop['value-list']) ? prop['value-list'] : undefined;
+      const valueList = rawVals
+        ?.filter(
+          (v): v is { value: number; description: string } =>
+            Boolean(v && typeof v === 'object' && typeof (v as { value?: unknown }).value === 'number' && typeof (v as { description?: unknown }).description === 'string')
+        )
+        .map((v) => ({ value: v.value, description: v.description }));
+
+      const ref: MiotPropSpec = {
+        siid,
+        piid,
+        ...(valueList && valueList.length > 0 ? { valueList } : {}),
+      };
+
+      if (svcName === 'air-purifier' || svcName === 'air-fresh') {
+        if (propName === 'on' && !on) on = ref;
+        else if (propName === 'mode' && !mode) mode = ref;
+        else if (propName === 'fan-level' && !fanLevel) fanLevel = ref;
+      } else if (svcName === 'environment') {
+        if ((propName === 'pm2.5-density' || propName === 'air-quality') && !pm25) pm25 = ref;
+        else if (propName === 'temperature' && !temperature) temperature = ref;
+        else if (propName === 'relative-humidity' && !humidity) humidity = ref;
+      } else if (svcName === 'filter') {
+        if ((propName === 'filter-life-level' || propName === 'filter-left-level') && !filterLife) {
+          filterLife = ref;
+        }
+      }
+    }
+  }
+
+  if (!on && !mode && !pm25) return null;
+  return {
+    model,
+    ...(urn ? { urn } : {}),
+    fetchedAt: nowMs,
+    ...(on ? { on } : {}),
+    ...(mode ? { mode } : {}),
+    ...(fanLevel ? { fanLevel } : {}),
+    ...(pm25 ? { pm25 } : {}),
+    ...(temperature ? { temperature } : {}),
+    ...(humidity ? { humidity } : {}),
+    ...(filterLife ? { filterLife } : {}),
+  };
+}
+
+function buildDefaultAirPurifierSpec(model: string, nowMs = Date.now()): XiaomiAirPurifierMiotSpec {
+  return {
+    model,
+    fetchedAt: nowMs,
+    on: { siid: 2, piid: 2 },
+    mode: {
+      siid: 2,
+      piid: 5,
+      valueList: [
+        { value: 0, description: 'Auto' },
+        { value: 1, description: 'Sleep' },
+        { value: 2, description: 'Favorite' },
+      ],
+    },
+    fanLevel: {
+      siid: 2,
+      piid: 4,
+      valueList: [
+        { value: 1, description: 'Level 1' },
+        { value: 2, description: 'Level 2' },
+        { value: 3, description: 'Level 3' },
+      ],
+    },
+    pm25: { siid: 3, piid: 6 },
+    humidity: { siid: 3, piid: 7 },
+    temperature: { siid: 3, piid: 8 },
+    filterLife: { siid: 4, piid: 3 },
+  };
+}
+
+function describeAirQualityTr(pm25: number): string {
+  if (pm25 <= 20) return 'çok temiz';
+  if (pm25 <= 50) return 'iyi';
+  if (pm25 <= 100) return 'orta';
+  return 'kirli';
+}
+
+/* -------------------------------------------------------------------------- */
+/*  Beko HomeWhiz Byte-Map Çözümleyici                                        */
+/* -------------------------------------------------------------------------- */
+
+function homeWhizClamp(byteVal: number): number {
+  return byteVal < 128 ? byteVal : byteVal - 128;
+}
+
+export function extractHomeWhizByteMap(configJson: Record<string, unknown>): StoredHomeWhizByteMap {
+  const deviceStates = configJson.deviceStates as Record<string, unknown> | undefined;
+  const stateReadIndex =
+    typeof deviceStates?.wifiArrayReadIndex === 'number'
+      ? deviceStates.wifiArrayReadIndex
+      : typeof deviceStates?.wfaIndex === 'number'
+        ? deviceStates.wfaIndex
+        : undefined;
+  const stateWriteIndex =
+    typeof deviceStates?.wifiArrayWriteIndex === 'number'
+      ? deviceStates.wifiArrayWriteIndex
+      : stateReadIndex;
+
+  const stateValues: Record<string, number> = {};
+  const stateLabels: Record<number, string> = {};
+  const statesArr = Array.isArray(deviceStates?.states)
+    ? (deviceStates.states as Array<Record<string, unknown>>)
+    : [];
+  for (const s of statesArr) {
+    const key = typeof s.strKey === 'string' ? s.strKey : '';
+    const val = typeof s.wifiArrayValue === 'number' ? s.wifiArrayValue : null;
+    if (key && val !== null) {
+      stateValues[key] = val;
+      stateLabels[val] = key;
+    }
+  }
+
+  const progress = configJson.progressVariables as Record<string, unknown> | undefined;
+  const remaining =
+    (progress?.remaining as Record<string, unknown> | undefined) ??
+    (progress?.remainingOrElapsed as Record<string, unknown> | undefined);
+  const remHour = remaining?.hour as Record<string, unknown> | undefined;
+  const remMin = remaining?.minute as Record<string, unknown> | undefined;
+
+  const remoteCtrl = configJson.remoteControl as Record<string, unknown> | undefined;
+  const remoteControlReadIndex =
+    typeof remoteCtrl?.wifiArrayReadIndex === 'number' ? remoteCtrl.wifiArrayReadIndex : undefined;
+
+  const program = configJson.program as Record<string, unknown> | undefined;
+  const programReadIndex =
+    typeof program?.wifiArrayIndex === 'number' ? program.wifiArrayIndex : undefined;
+  const programLabels: Record<number, string> = {};
+  const progValues = Array.isArray(program?.values)
+    ? (program.values as Array<Record<string, unknown>>)
+    : [];
+  for (const p of progValues) {
+    const key = typeof p.strKey === 'string' ? p.strKey : '';
+    const val = typeof p.wifiArrayValue === 'number' ? p.wifiArrayValue : null;
+    if (key && val !== null) programLabels[val] = key;
+  }
+
+  return {
+    ...(stateReadIndex !== undefined ? { stateReadIndex } : {}),
+    ...(stateWriteIndex !== undefined ? { stateWriteIndex } : {}),
+    ...(Object.keys(stateValues).length > 0 ? { stateValues, stateLabels } : {}),
+    ...(typeof remHour?.wifiArrayIndex === 'number' ? { remainingHourIndex: remHour.wifiArrayIndex } : {}),
+    ...(typeof remMin?.wifiArrayIndex === 'number' ? { remainingMinuteIndex: remMin.wifiArrayIndex } : {}),
+    ...(remoteControlReadIndex !== undefined ? { remoteControlReadIndex } : {}),
+    ...(programReadIndex !== undefined ? { programReadIndex } : {}),
+    ...(Object.keys(programLabels).length > 0 ? { programLabels } : {}),
+  };
+}
+
+function translateHomeWhizStateTr(rawKey: string | undefined): string {
+  const k = (rawKey ?? '').toUpperCase();
+  if (k.includes('RUNNING') || k.includes('WASH') || k.includes('SPIN') || k.includes('DRY')) {
+    return 'çalışıyor';
+  }
+  if (k.includes('PAUS')) return 'duraklatıldı';
+  if (k.includes('FINISH') || k.includes('END') || k.includes('DONE') || k.includes('READY')) {
+    return 'bitti';
+  }
+  if (k.includes('OFF') || k.includes('STANDBY')) return 'kapalı';
+  if (k.includes('ON') || k.includes('IDLE')) return 'hazır';
+  if (k.includes('TIME_DELAY') || k.includes('DELAY')) return 'zaman ertelemede';
+  return rawKey ? rawKey.toLowerCase().replace(/_/g, ' ') : 'hazır';
+}
+
+/* -------------------------------------------------------------------------- */
+/*  QR Oturum Tipleri                                                         */
+/* -------------------------------------------------------------------------- */
+
+type SmartHomeQrSession = {
+  readonly id: string;
+  readonly provider: 'xiaomi' | 'smart_life';
+  readonly expiresAt: number;
+  status: 'waiting' | 'fetching_devices' | 'completed' | 'expired' | 'error';
+  error?: string;
+  devices: readonly SmartHomePublicDevice[];
+  aborted: boolean;
+};
+
+/* -------------------------------------------------------------------------- */
+/*  Ana Çoklu Akıllı Ev Denetleyicisi                                         */
+/* -------------------------------------------------------------------------- */
+
+export class HeySovraSmartHomeController {
+  private readonly storePath: string;
+  private readonly fetchFn: typeof fetch;
+  private readonly transport: MiioTransport;
+  private readonly now: () => number;
+  private readonly logger?: Pick<Logger, 'info' | 'warn' | 'debug'>;
+  private readonly getVacuumStatusSummary?: () => Promise<string | null>;
+  private readonly qrSessions = new Map<string, SmartHomeQrSession>();
+  private cachedConfig: SmartHomeStoredConfig | null = null;
+
+  constructor(deps: SmartHomeControllerDeps = {}) {
+    this.storePath = deps.storePath ?? DEFAULT_SMART_HOME_STORE_PATH();
+    this.fetchFn = deps.fetchFn ?? fetch;
+    this.transport = deps.transport ?? createUdpMiioTransport();
+    this.now = deps.now ?? Date.now;
+    this.logger = deps.logger;
+    this.getVacuumStatusSummary = deps.getVacuumStatusSummary;
+  }
+
+  private async loadConfig(): Promise<SmartHomeStoredConfig> {
+    if (this.cachedConfig) return this.cachedConfig;
+    try {
+      const raw = await readFile(this.storePath, 'utf8');
+      const parsed = JSON.parse(raw) as Partial<SmartHomeStoredConfig>;
+      if (parsed && parsed.version === 1) {
+        this.cachedConfig = parsed as SmartHomeStoredConfig;
+        return this.cachedConfig;
+      }
+    } catch {
+      // Dosya henüz yoksa önbelleğe boş yazma — dışarıdan yazılırsa hemen görülsün.
+    }
+    return { version: 1 };
+  }
+
+  private async saveConfig(next: SmartHomeStoredConfig): Promise<void> {
+    this.cachedConfig = next;
+    await mkdir(dirname(this.storePath), { recursive: true, mode: 0o700 });
+    await writeFile(this.storePath, JSON.stringify(next, null, 2), {
+      encoding: 'utf8',
+      mode: 0o600,
+    });
+  }
+
+  private toPublicState(config: SmartHomeStoredConfig): SmartHomePublicState {
+    const devices: SmartHomePublicDevice[] = [];
+
+    for (const d of config.xiaomi?.devices ?? []) {
+      devices.push({
+        id: d.did,
+        provider: 'xiaomi',
+        kind: d.kind,
+        name: d.name,
+        model: d.model || undefined,
+      });
+    }
+    for (const d of config.smartLife?.devices ?? []) {
+      devices.push({
+        id: d.id,
+        provider: 'smart_life',
+        kind: d.kind,
+        name: d.name,
+        model: d.productName || d.category || undefined,
+        online: d.online,
+      });
+    }
+    for (const d of config.smartThings?.devices ?? []) {
+      devices.push({
+        id: d.deviceId,
+        provider: 'smartthings',
+        kind: d.kind,
+        name: d.label || d.name,
+      });
+    }
+    for (const d of config.haierHon?.devices ?? []) {
+      devices.push({
+        id: d.macAddress,
+        provider: 'haier_hon',
+        kind: d.kind,
+        name: d.name,
+        model: d.applianceType || undefined,
+      });
+    }
+    for (const d of config.bekoHomeWhiz?.devices ?? []) {
+      devices.push({
+        id: d.applianceId,
+        provider: 'beko_homewhiz',
+        kind: d.kind,
+        name: d.name,
+        model: d.model || undefined,
+      });
+    }
+    if (config.icsee?.enabled) {
+      devices.push({
+        id: 'icsee-feeder',
+        provider: 'icsee',
+        kind: 'pet_feeder',
+        name: config.icsee.name || 'Akıllı Mama Kabı',
+        model: 'iCSee Home',
+      });
+    }
+
+    const providers: SmartHomeProviderStatus[] = [
+      {
+        provider: 'xiaomi',
+        connected: Boolean((config.xiaomi?.devices.length ?? 0) > 0),
+        label: 'Xiaomi Home (Hava Temizleyici)',
+        accountHint: config.xiaomi?.cloudAuth ? maskAccountHint(config.xiaomi.cloudAuth.userId) : undefined,
+        deviceCount: config.xiaomi?.devices.length ?? 0,
+        updatedAt: config.xiaomi?.updatedAt,
+      },
+      {
+        provider: 'smart_life',
+        connected: Boolean(config.smartLife?.accessToken),
+        label: 'Smart Life (Kedi Tuvaleti)',
+        accountHint: maskAccountHint(config.smartLife?.userCode),
+        deviceCount: config.smartLife?.devices.length ?? 0,
+        updatedAt: config.smartLife?.updatedAt,
+      },
+      {
+        provider: 'smartthings',
+        connected: Boolean(config.smartThings?.accessToken),
+        label: 'Samsung SmartThings (Buzdolabı)',
+        accountHint: config.smartThings?.authMode === 'oauth' ? 'OAuth2' : config.smartThings?.accessToken ? 'Token bağlı' : undefined,
+        deviceCount: config.smartThings?.devices.length ?? 0,
+        updatedAt: config.smartThings?.updatedAt,
+      },
+      {
+        provider: 'haier_hon',
+        connected: Boolean(config.haierHon?.email),
+        label: 'Haier hOn (Çamaşır & Kurutma)',
+        accountHint: maskAccountHint(config.haierHon?.email),
+        deviceCount: config.haierHon?.devices.length ?? 0,
+        updatedAt: config.haierHon?.updatedAt,
+      },
+      {
+        provider: 'beko_homewhiz',
+        connected: Boolean(config.bekoHomeWhiz?.username),
+        label: 'Beko HomeWhiz (Bulaşık Makinesi)',
+        accountHint: maskAccountHint(config.bekoHomeWhiz?.username),
+        deviceCount: config.bekoHomeWhiz?.devices.length ?? 0,
+        updatedAt: config.bekoHomeWhiz?.updatedAt,
+      },
+      {
+        provider: 'icsee',
+        connected: Boolean(config.icsee?.enabled),
+        label: 'iCSee Home (Mama Kabı)',
+        accountHint: config.icsee?.enabled ? 'Telefon köprüsü' : undefined,
+        deviceCount: config.icsee?.enabled ? 1 : 0,
+        updatedAt: config.icsee?.updatedAt,
+      },
+    ];
+
+    return { providers, devices };
+  }
+
+  async getState(): Promise<SmartHomePublicState> {
+    const config = await this.loadConfig();
+    return this.toPublicState(config);
+  }
+
+  async disconnectProvider(provider: SmartHomeProviderId): Promise<SmartHomePublicState> {
+    const current = await this.loadConfig();
+    const next: SmartHomeStoredConfig = {
+      version: 1,
+      ...(provider !== 'xiaomi' && current.xiaomi ? { xiaomi: current.xiaomi } : {}),
+      ...(provider !== 'smart_life' && current.smartLife ? { smartLife: current.smartLife } : {}),
+      ...(provider !== 'smartthings' && current.smartThings ? { smartThings: current.smartThings } : {}),
+      ...(provider !== 'haier_hon' && current.haierHon ? { haierHon: current.haierHon } : {}),
+      ...(provider !== 'beko_homewhiz' && current.bekoHomeWhiz
+        ? { bekoHomeWhiz: current.bekoHomeWhiz }
+        : {}),
+      ...(provider !== 'icsee' && current.icsee ? { icsee: current.icsee } : {}),
+    };
+    await this.saveConfig(next);
+    return this.toPublicState(next);
+  }
+
+  /* ------------------------------------------------------------------------ */
+  /*  1. Xiaomi Home QR Eşleştirme (Hava Temizleyici + Diğer Wi-Fi Cihazlar)  */
+  /* ------------------------------------------------------------------------ */
+
+  async startXiaomiQrPairing(): Promise<SmartHomeQrStartResult> {
+    for (const [id, prev] of this.qrSessions) {
+      if (prev.provider === 'xiaomi') {
+        prev.aborted = true;
+        this.qrSessions.delete(id);
+      }
+    }
+
+    const agent = generateXiaomiAgent();
+    const loginParams = new URLSearchParams({
+      _qrsize: '320',
+      qs: '%3Fsid%3Dxiaomiio%26_json%3Dtrue',
+      callback: 'https://sts.api.io.mi.com/sts',
+      _hasLogo: 'false',
+      sid: 'xiaomiio',
+      serviceParam: '',
+      _locale: 'tr_TR',
+      _dc: String(this.now()),
+    });
+
+    try {
+      const initRes = await fetchWithTimeout(
+        this.fetchFn,
+        `https://account.xiaomi.com/longPolling/loginUrl?${loginParams.toString()}`,
+        { headers: { 'User-Agent': agent } }
+      );
+      if (!initRes.ok) {
+        return { ok: false, error: 'Xiaomi QR giriş bağlantısı alınamadı.' };
+      }
+      const initJson = stripXiaomiJsonPrefix(await initRes.text());
+      const qrUrl = typeof initJson.qr === 'string' ? initJson.qr : '';
+      const loginUrl = typeof initJson.loginUrl === 'string' ? initJson.loginUrl : '';
+      const lpUrl = typeof initJson.lp === 'string' ? initJson.lp : '';
+      const timeoutSec =
+        typeof initJson.timeout === 'number' && initJson.timeout > 30 ? initJson.timeout : 300;
+      if (!qrUrl || !lpUrl) {
+        return { ok: false, error: 'Xiaomi QR kodu üretilemedi.' };
+      }
+
+      const qrImgRes = await fetchWithTimeout(this.fetchFn, qrUrl, {
+        headers: { 'User-Agent': agent },
+      });
+      if (!qrImgRes.ok) {
+        return { ok: false, error: 'Xiaomi QR görseli indirilemedi.' };
+      }
+      const imgBuf = Buffer.from(await qrImgRes.arrayBuffer());
+      const mime = qrImgRes.headers.get('content-type') || 'image/png';
+      const qrDataUrl = `data:${mime};base64,${imgBuf.toString('base64')}`;
+
+      const sessionId = randomUUID();
+      const expiresAt = this.now() + timeoutSec * 1_000;
+      const session: SmartHomeQrSession = {
+        id: sessionId,
+        provider: 'xiaomi',
+        expiresAt,
+        status: 'waiting',
+        devices: [],
+        aborted: false,
+      };
+      this.qrSessions.set(sessionId, session);
+      void this.runXiaomiQrLongPoll(session, lpUrl, agent);
+
+      return { ok: true, sessionId, qrDataUrl, loginUrl, expiresAt };
+    } catch (err) {
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : 'Xiaomi QR bağlantısı başlatılamadı.',
+      };
+    }
+  }
+
+  private async runXiaomiQrLongPoll(
+    session: SmartHomeQrSession,
+    lpUrl: string,
+    agent: string
+  ): Promise<void> {
+    try {
+      while (!session.aborted && this.now() < session.expiresAt) {
+        let res: Response | null = null;
+        try {
+          res = await fetchWithTimeout(this.fetchFn, lpUrl, { headers: { 'User-Agent': agent } }, 12_000);
+        } catch {
+          continue;
+        }
+        if (session.aborted) return;
+        if (!res || res.status !== 200) {
+          if (res && res.status >= 400 && res.status < 500) {
+            session.status = 'expired';
+            session.error = 'Xiaomi QR kodunun süresi doldu.';
+            return;
+          }
+          continue;
+        }
+
+        const body = stripXiaomiJsonPrefix(await res.text());
+        const userId = body.userId !== undefined ? String(body.userId) : '';
+        const ssecurity = typeof body.ssecurity === 'string' ? body.ssecurity : '';
+        const location = typeof body.location === 'string' ? body.location : '';
+        if (!userId || !ssecurity || !location) {
+          session.status = 'error';
+          session.error = 'Xiaomi giriş yanıtı eksik geldi.';
+          return;
+        }
+
+        session.status = 'fetching_devices';
+        const serviceToken = await fetchServiceTokenFromLocation(this.fetchFn, location, agent);
+        if (!serviceToken) {
+          session.status = 'error';
+          session.error = 'Xiaomi servis oturumu açılamadı.';
+          return;
+        }
+
+        const cloudAuth: StoredXiaomiCloudAuth = {
+          userId,
+          ssecurity,
+          serviceToken,
+          agent,
+          updatedAt: this.now(),
+        };
+        const discovered = await discoverXiaomiCloudDevices(this.fetchFn, cloudAuth);
+        const imported = await this.importXiaomiCloudDevices(discovered, cloudAuth);
+        if (imported.length === 0) {
+          session.status = 'error';
+          session.error = 'Xiaomi hesabında süpürge dışında uyumlu Wi-Fi cihazı bulunamadı.';
+          return;
+        }
+
+        session.devices = imported.map((d) => ({
+          id: d.did,
+          provider: 'xiaomi',
+          kind: d.kind,
+          name: d.name,
+          model: d.model,
+        }));
+        session.status = 'completed';
+        return;
+      }
+
+      if (!session.aborted && session.status === 'waiting') {
+        session.status = 'expired';
+        session.error = 'QR kodunun süresi doldu.';
+      }
+    } catch (err) {
+      if (!session.aborted) {
+        session.status = 'error';
+        session.error = err instanceof Error ? err.message : 'Xiaomi eşleştirmesi başarısız oldu.';
+      }
+    }
+  }
+
+  async importXiaomiCloudDevices(
+    discovered: readonly VacuumDiscoveredCloudDevice[],
+    cloudAuth?: StoredXiaomiCloudAuth
+  ): Promise<readonly StoredXiaomiDevice[]> {
+    const nonVacuums = discovered.filter((d) => !d.isVacuum);
+    const storedDevices: StoredXiaomiDevice[] = [];
+
+    for (const dev of nonVacuums) {
+      const kind = classifySmartHomeKind({ model: dev.model, name: dev.name });
+      let miotSpec: XiaomiAirPurifierMiotSpec | undefined;
+      if (kind === 'air_purifier') {
+        const doc = await fetchMiotSpecDocument(dev.model, this.fetchFn).catch(() => null);
+        miotSpec =
+          (doc ? parseMiotAirPurifierSpecJson(dev.model, doc.specJson, doc.urn, this.now()) : null) ??
+          buildDefaultAirPurifierSpec(dev.model, this.now());
+      }
+      storedDevices.push({
+        did: dev.did,
+        name: dev.name,
+        model: dev.model,
+        kind,
+        token: dev.token,
+        localIp: dev.localIp,
+        ...(dev.mac ? { mac: dev.mac } : {}),
+        server: dev.server,
+        ...(miotSpec ? { miotSpec } : {}),
+      });
+    }
+
+    const current = await this.loadConfig();
+    await this.saveConfig({
+      ...current,
+      xiaomi: {
+        ...(cloudAuth ? { cloudAuth } : current.xiaomi?.cloudAuth ? { cloudAuth: current.xiaomi.cloudAuth } : {}),
+        devices: storedDevices,
+        updatedAt: this.now(),
+      },
+    });
+    return storedDevices;
+  }
+
+  /* ------------------------------------------------------------------------ */
+  /*  2. Smart Life / Tuya QR Eşleştirme & Customer API                       */
+  /* ------------------------------------------------------------------------ */
+
+  async startSmartLifeQrPairing(userCodeRaw: string): Promise<SmartHomeQrStartResult> {
+    const userCode = userCodeRaw.trim();
+    if (!userCode || userCode.length < 4) {
+      return {
+        ok: false,
+        error:
+          'Smart Life uygulamasından Kullanıcı Kodunu gir (Ben → Ayarlar → Hesap ve Güvenlik → Kullanıcı Kodu).',
+      };
+    }
+
+    for (const [id, prev] of this.qrSessions) {
+      if (prev.provider === 'smart_life') {
+        prev.aborted = true;
+        this.qrSessions.delete(id);
+      }
+    }
+
+    try {
+      const qs = new URLSearchParams({
+        clientid: TUYA_CLIENT_ID,
+        usercode: userCode,
+        schema: TUYA_SCHEMA,
+      });
+      const res = await fetchWithTimeout(
+        this.fetchFn,
+        `https://${TUYA_QR_HOST}/v1.0/m/life/home-assistant/qrcode/tokens?${qs.toString()}`,
+        { method: 'POST' }
+      );
+      const body = (await res.json()) as {
+        success?: boolean;
+        msg?: string;
+        result?: { qrcode?: string };
+      };
+      const qrToken = body.result?.qrcode?.trim() ?? '';
+      if (!body.success || !qrToken) {
+        return {
+          ok: false,
+          error: body.msg || 'Smart Life QR kodu oluşturulamadı; Kullanıcı Kodunu kontrol et.',
+        };
+      }
+
+      const loginPayload = `tuyaSmart--qrLogin?token=${qrToken}`;
+      const qrDataUrl = renderQrSvgDataUrl(loginPayload);
+      const sessionId = randomUUID();
+      const expiresAt = this.now() + 180_000;
+      const session: SmartHomeQrSession = {
+        id: sessionId,
+        provider: 'smart_life',
+        expiresAt,
+        status: 'waiting',
+        devices: [],
+        aborted: false,
+      };
+      this.qrSessions.set(sessionId, session);
+      void this.runSmartLifeQrPoll(session, qrToken, userCode);
+
+      return { ok: true, sessionId, qrDataUrl, loginUrl: loginPayload, expiresAt };
+    } catch (err) {
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : 'Smart Life QR başlatılamadı.',
+      };
+    }
+  }
+
+  private async runSmartLifeQrPoll(
+    session: SmartHomeQrSession,
+    qrToken: string,
+    userCode: string
+  ): Promise<void> {
+    try {
+      while (!session.aborted && this.now() < session.expiresAt) {
+        await new Promise((r) => setTimeout(r, 2_000));
+        if (session.aborted) return;
+
+        const qs = new URLSearchParams({ clientid: TUYA_CLIENT_ID, usercode: userCode });
+        let body: {
+          success?: boolean;
+          code?: number;
+          msg?: string;
+          t?: number;
+          result?: {
+            access_token?: string;
+            refresh_token?: string;
+            expire_time?: number;
+            uid?: string;
+            endpoint?: string;
+            terminal_id?: string;
+          };
+        };
+        try {
+          const res = await fetchWithTimeout(
+            this.fetchFn,
+            `https://${TUYA_QR_HOST}/v1.0/m/life/home-assistant/qrcode/tokens/${encodeURIComponent(qrToken)}?${qs.toString()}`,
+            { method: 'GET' }
+          );
+          body = (await res.json()) as typeof body;
+        } catch {
+          continue;
+        }
+
+        if (!body.success) {
+          // 1106 / waiting benzeri kodlar kullanıcı henüz okutmadı demektir
+          if (body.code === 1010 || /expire/i.test(body.msg ?? '')) {
+            session.status = 'expired';
+            session.error = 'Smart Life QR kodunun süresi doldu.';
+            return;
+          }
+          continue;
+        }
+
+        const result = body.result;
+        if (!result?.access_token || !result.refresh_token || !result.endpoint) {
+          session.status = 'error';
+          session.error = 'Smart Life giriş yanıtı eksik geldi.';
+          return;
+        }
+
+        session.status = 'fetching_devices';
+        const baseTimeMs = typeof body.t === 'number' && body.t > 0 ? body.t : this.now();
+        const expireSec = typeof result.expire_time === 'number' ? result.expire_time : 7_200;
+        let smartLifeCfg: StoredSmartLifeConfig = {
+          userCode,
+          endpoint: result.endpoint.replace(/\/+$/, ''),
+          uid: result.uid ?? '',
+          accessToken: result.access_token,
+          refreshToken: result.refresh_token,
+          expireTimeMs: baseTimeMs + expireSec * 1_000,
+          ...(result.terminal_id ? { terminalId: result.terminal_id } : {}),
+          devices: [],
+          updatedAt: this.now(),
+        };
+
+        const devices = await this.discoverSmartLifeDevices(smartLifeCfg);
+        smartLifeCfg = { ...smartLifeCfg, devices, updatedAt: this.now() };
+        const current = await this.loadConfig();
+        await this.saveConfig({ ...current, smartLife: smartLifeCfg });
+
+        session.devices = devices.map((d) => ({
+          id: d.id,
+          provider: 'smart_life',
+          kind: d.kind,
+          name: d.name,
+          model: d.productName || d.category,
+          online: d.online,
+        }));
+        session.status = 'completed';
+        return;
+      }
+
+      if (!session.aborted && session.status === 'waiting') {
+        session.status = 'expired';
+        session.error = 'Smart Life QR kodunun süresi doldu.';
+      }
+    } catch (err) {
+      if (!session.aborted) {
+        session.status = 'error';
+        session.error = err instanceof Error ? err.message : 'Smart Life eşleştirmesi başarısız.';
+      }
+    }
+  }
+
+  async pollQrPairing(sessionId: string): Promise<SmartHomeQrPollResult> {
+    const session = this.qrSessions.get(sessionId);
+    if (!session) {
+      return { status: 'expired', error: 'Eşleştirme oturumu bulunamadı.' };
+    }
+    const state = session.status === 'completed' ? await this.getState() : undefined;
+    return {
+      status: session.status,
+      ...(session.error ? { error: session.error } : {}),
+      ...(session.devices.length > 0 ? { devices: session.devices } : {}),
+      ...(state ? { state } : {}),
+    };
+  }
+
+  private async tuyaRequest(
+    cfg: StoredSmartLifeConfig,
+    method: 'GET' | 'POST',
+    path: string,
+    params?: Record<string, unknown>,
+    body?: Record<string, unknown>,
+    skipRefresh = false
+  ): Promise<{ result: unknown; updatedCfg: StoredSmartLifeConfig }> {
+    let activeCfg = cfg;
+    if (!skipRefresh && activeCfg.expireTimeMs - 60_000 <= this.now()) {
+      const refreshed = await this.tuyaRequest(
+        activeCfg,
+        'GET',
+        `/v1.0/m/token/${encodeURIComponent(activeCfg.refreshToken)}`,
+        undefined,
+        undefined,
+        true
+      );
+      const resObj = refreshed.result as Record<string, unknown> | null;
+      if (resObj && typeof resObj.accessToken === 'string' && typeof resObj.refreshToken === 'string') {
+        const expireSec = typeof resObj.expireTime === 'number' ? resObj.expireTime : 7_200;
+        activeCfg = {
+          ...activeCfg,
+          accessToken: resObj.accessToken,
+          refreshToken: resObj.refreshToken,
+          uid: typeof resObj.uid === 'string' ? resObj.uid : activeCfg.uid,
+          expireTimeMs: this.now() + expireSec * 1_000,
+          updatedAt: this.now(),
+        };
+        const current = await this.loadConfig();
+        await this.saveConfig({ ...current, smartLife: activeCfg });
+      }
+    }
+
+    const rid = randomUUID();
+    const sid = '';
+    const hashKey = createHash('md5')
+      .update(`${rid}${activeCfg.refreshToken}`, 'utf8')
+      .digest('hex');
+    const secret = tuyaDeriveSecret(rid, sid, hashKey);
+
+    let queryEncdata = '';
+    let url = `${activeCfg.endpoint}${path}`;
+    if (params && Object.keys(params).length > 0) {
+      queryEncdata = tuyaAesGcmEncrypt(JSON.stringify(params), secret);
+      const qs = new URLSearchParams({ encdata: queryEncdata });
+      url = `${url}?${qs.toString()}`;
+    }
+
+    let bodyEncdata = '';
+    let bodyPayload: string | undefined;
+    if (body && Object.keys(body).length > 0) {
+      bodyEncdata = tuyaAesGcmEncrypt(JSON.stringify(body), secret);
+      bodyPayload = JSON.stringify({ encdata: bodyEncdata });
+    }
+
+    const headers: Record<string, string> = {
+      'X-appKey': TUYA_CLIENT_ID,
+      'X-requestId': rid,
+      'X-sid': sid,
+      'X-time': String(this.now()),
+      ...(activeCfg.accessToken ? { 'X-token': activeCfg.accessToken } : {}),
+    };
+    headers['X-sign'] = tuyaRestfulSign(hashKey, queryEncdata, bodyEncdata, headers);
+    if (bodyPayload) headers['Content-Type'] = 'application/json';
+
+    const res = await fetchWithTimeout(this.fetchFn, url, {
+      method,
+      headers,
+      ...(bodyPayload ? { body: bodyPayload } : {}),
+    });
+    if (!res.ok) {
+      throw new Error(`Smart Life isteği başarısız oldu (HTTP ${res.status}).`);
+    }
+    const rawJson = (await res.json()) as {
+      success?: boolean;
+      code?: unknown;
+      msg?: string;
+      result?: unknown;
+    };
+    if (!rawJson.success) {
+      throw new Error(rawJson.msg || `Smart Life hatası (${String(rawJson.code ?? '')})`);
+    }
+    if (typeof rawJson.result === 'string' && rawJson.result.length > 0) {
+      const decrypted = tuyaAesGcmDecrypt(rawJson.result, secret);
+      try {
+        return { result: JSON.parse(decrypted), updatedCfg: activeCfg };
+      } catch {
+        return { result: decrypted, updatedCfg: activeCfg };
+      }
+    }
+    return { result: rawJson.result, updatedCfg: activeCfg };
+  }
+
+  private async discoverSmartLifeDevices(
+    cfg: StoredSmartLifeConfig
+  ): Promise<readonly StoredSmartLifeDevice[]> {
+    const homesRes = await this.tuyaRequest(cfg, 'GET', '/v1.0/m/life/users/homes');
+    const homes = Array.isArray(homesRes.result)
+      ? (homesRes.result as Array<Record<string, unknown>>)
+      : [];
+    const devices: StoredSmartLifeDevice[] = [];
+    const seen = new Set<string>();
+
+    for (const home of homes) {
+      const homeId = home.ownerId !== undefined ? String(home.ownerId) : '';
+      if (!homeId) continue;
+      const devRes = await this.tuyaRequest(homesRes.updatedCfg, 'GET', '/v1.0/m/life/ha/home/devices', {
+        homeId,
+      });
+      const list = Array.isArray(devRes.result)
+        ? (devRes.result as Array<Record<string, unknown>>)
+        : [];
+      for (const item of list) {
+        const id = typeof item.id === 'string' ? item.id : '';
+        if (!id || seen.has(id)) continue;
+        seen.add(id);
+        const name = typeof item.name === 'string' ? item.name : 'Smart Life Cihaz';
+        const category = typeof item.category === 'string' ? item.category : '';
+        const productName = typeof item.product_name === 'string' ? item.product_name : undefined;
+        const online = typeof item.online === 'boolean' ? item.online : undefined;
+
+        let functions: StoredTuyaDpSpec[] | undefined;
+        let statusSpecs: StoredTuyaDpSpec[] | undefined;
+        try {
+          const specRes = await this.tuyaRequest(
+            devRes.updatedCfg,
+            'GET',
+            `/v1.1/m/life/${encodeURIComponent(id)}/specifications`
+          );
+          const specObj = specRes.result as Record<string, unknown> | null;
+          if (specObj && Array.isArray(specObj.functions)) {
+            functions = (specObj.functions as Array<Record<string, unknown>>)
+              .filter((f) => typeof f.code === 'string')
+              .map((f) => ({
+                code: String(f.code),
+                type: typeof f.type === 'string' ? f.type : 'Boolean',
+                ...(typeof f.values === 'string' ? { values: f.values } : {}),
+              }));
+          }
+          if (specObj && Array.isArray(specObj.status)) {
+            statusSpecs = (specObj.status as Array<Record<string, unknown>>)
+              .filter((s) => typeof s.code === 'string')
+              .map((s) => ({
+                code: String(s.code),
+                type: typeof s.type === 'string' ? s.type : 'String',
+                ...(typeof s.values === 'string' ? { values: s.values } : {}),
+              }));
+          }
+        } catch {
+          // Özellik şeması alınamazsa cihazı yine de kaydet.
+        }
+
+        const kind = classifySmartHomeKind({
+          category,
+          model: productName,
+          name,
+          capabilities: [
+            ...(functions?.map((f) => f.code) ?? []),
+            ...(statusSpecs?.map((s) => s.code) ?? []),
+          ],
+        });
+
+        devices.push({
+          id,
+          name,
+          category,
+          ...(productName ? { productName } : {}),
+          kind,
+          ...(online !== undefined ? { online } : {}),
+          ...(functions ? { functions } : {}),
+          ...(statusSpecs ? { statusSpecs } : {}),
+        });
+      }
+    }
+
+    return devices;
+  }
+
+  /* ------------------------------------------------------------------------ */
+  /*  3. Samsung SmartThings Bağlantısı (Buzdolabı)                           */
+  /* ------------------------------------------------------------------------ */
+
+  async connectSmartThings(input: {
+    readonly accessToken: string;
+    readonly refreshToken?: string;
+    readonly clientId?: string;
+    readonly clientSecret?: string;
+  }): Promise<SmartHomeConnectResult> {
+    const accessToken = input.accessToken.trim();
+    if (!accessToken) {
+      return { ok: false, error: 'SmartThings erişim tokenını gir.' };
+    }
+
+    try {
+      const res = await fetchWithTimeout(this.fetchFn, `${SMARTTHINGS_API_BASE}/devices`, {
+        headers: { Authorization: `Bearer ${accessToken}`, Accept: 'application/json' },
+      });
+      if (res.status === 401 || res.status === 403) {
+        return { ok: false, error: 'SmartThings tokenı geçersiz veya yetkisiz.' };
+      }
+      if (!res.ok) {
+        return { ok: false, error: `SmartThings bağlantı hatası (HTTP ${res.status}).` };
+      }
+
+      const body = (await res.json()) as { items?: Array<Record<string, unknown>> };
+      const items = Array.isArray(body.items) ? body.items : [];
+      const devices: StoredSmartThingsDevice[] = items
+        .filter((d) => typeof d.deviceId === 'string')
+        .map((d) => {
+          const componentsRaw = Array.isArray(d.components)
+            ? (d.components as Array<Record<string, unknown>>)
+            : [];
+          const capabilities: string[] = [];
+          const components: string[] = [];
+          for (const comp of componentsRaw) {
+            if (typeof comp.id === 'string') components.push(comp.id);
+            const caps = Array.isArray(comp.capabilities)
+              ? (comp.capabilities as Array<Record<string, unknown>>)
+              : [];
+            for (const c of caps) {
+              if (typeof c.id === 'string' && !capabilities.includes(c.id)) capabilities.push(c.id);
+            }
+          }
+          const name = typeof d.name === 'string' ? d.name : 'Samsung Cihaz';
+          const label = typeof d.label === 'string' && d.label.trim() ? d.label.trim() : undefined;
+          const ocf = d.ocf as Record<string, unknown> | undefined;
+          const model =
+            (typeof ocf?.ocfDeviceType === 'string' ? ocf.ocfDeviceType : '') ||
+            (typeof d.deviceTypeName === 'string' ? d.deviceTypeName : '');
+
+          const kind = classifySmartHomeKind({
+            name: label || name,
+            model,
+            capabilities,
+          });
+          return {
+            deviceId: String(d.deviceId),
+            name,
+            ...(label ? { label } : {}),
+            kind,
+            capabilities,
+            components,
+          };
+        });
+
+      const hasOAuth = Boolean(input.refreshToken?.trim() && input.clientId?.trim() && input.clientSecret?.trim());
+      const stored: StoredSmartThingsConfig = {
+        authMode: hasOAuth ? 'oauth' : 'pat',
+        accessToken,
+        ...(hasOAuth
+          ? {
+              refreshToken: input.refreshToken!.trim(),
+              clientId: input.clientId!.trim(),
+              clientSecret: input.clientSecret!.trim(),
+              expiresAtMs: this.now() + 23 * 3_600_000,
+            }
+          : {}),
+        devices,
+        updatedAt: this.now(),
+      };
+      const current = await this.loadConfig();
+      await this.saveConfig({ ...current, smartThings: stored });
+
+      const state = this.toPublicState({ ...current, smartThings: stored });
+      return {
+        ok: true,
+        summary: `Samsung SmartThings bağlandı (${devices.length} cihaz bulundu).`,
+        state,
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : 'SmartThings bağlantısı kurulamadı.',
+      };
+    }
+  }
+
+  private async ensureSmartThingsToken(cfg: StoredSmartThingsConfig): Promise<StoredSmartThingsConfig> {
+    if (
+      cfg.authMode !== 'oauth' ||
+      !cfg.refreshToken ||
+      !cfg.clientId ||
+      !cfg.clientSecret ||
+      (cfg.expiresAtMs && cfg.expiresAtMs - 120_000 > this.now())
+    ) {
+      return cfg;
+    }
+
+    const basic = Buffer.from(`${cfg.clientId}:${cfg.clientSecret}`, 'utf8').toString('base64');
+    const body = new URLSearchParams({
+      grant_type: 'refresh_token',
+      refresh_token: cfg.refreshToken,
+    });
+    const res = await fetchWithTimeout(this.fetchFn, SMARTTHINGS_OAUTH_TOKEN_URL, {
+      method: 'POST',
+      headers: {
+        Authorization: `Basic ${basic}`,
+        'Content-Type': 'application/x-www-form-urlencoded',
+      },
+      body: body.toString(),
+    });
+    if (!res.ok) return cfg;
+    const json = (await res.json()) as {
+      access_token?: string;
+      refresh_token?: string;
+      expires_in?: number;
+    };
+    if (!json.access_token) return cfg;
+    const next: StoredSmartThingsConfig = {
+      ...cfg,
+      accessToken: json.access_token,
+      refreshToken: json.refresh_token || cfg.refreshToken,
+      expiresAtMs: this.now() + (typeof json.expires_in === 'number' ? json.expires_in : 86_400) * 1_000,
+      updatedAt: this.now(),
+    };
+    const current = await this.loadConfig();
+    await this.saveConfig({ ...current, smartThings: next });
+    return next;
+  }
+
+  /* ------------------------------------------------------------------------ */
+  /*  4. Haier hOn Bağlantısı (2026 CIAM PKCE — Çamaşır & Kurutma Makinesi)   */
+  /* ------------------------------------------------------------------------ */
+
+  private async authenticateHaierHon(
+    email: string,
+    password: string,
+    existing?: { sessionId?: string; codeVerifier?: string }
+  ): Promise<{
+    sessionId: string;
+    codeVerifier: string;
+    idToken: string;
+    accessToken: string;
+    refreshToken: string;
+    cognitoToken: string;
+  }> {
+    const baseHeaders = {
+      'x-api-key': HAIER_HON_API_KEY,
+      'User-Agent': 'Chrome/999.999.999.999',
+      Accept: 'application/json',
+    };
+
+    const exchangeToken = async (sessionId: string, codeVerifier: string) => {
+      const res = await fetchWithTimeout(this.fetchFn, `${HAIER_HON_API_URL}/ciam/token`, {
+        method: 'POST',
+        headers: { ...baseHeaders, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ session_id: sessionId, code_verifier: codeVerifier }),
+      });
+      if (!res.ok) return null;
+      const json = (await res.json()) as {
+        tokens?: {
+          id_token?: string;
+          access_token?: string;
+          refresh_token?: string;
+          cognito_token?: string;
+        };
+      };
+      const t = json.tokens;
+      if (!t?.id_token || !t.cognito_token) return null;
+      return {
+        sessionId,
+        codeVerifier,
+        idToken: t.id_token,
+        accessToken: t.access_token ?? '',
+        refreshToken: t.refresh_token ?? '',
+        cognitoToken: t.cognito_token,
+      };
+    };
+
+    // Önce mevcut oturumla ucuz yenileme dene
+    if (existing?.sessionId && existing.codeVerifier) {
+      const renewed = await exchangeToken(existing.sessionId, existing.codeVerifier).catch(() => null);
+      if (renewed) return renewed;
+    }
+
+    // Tam CIAM PKCE girişi
+    const codeVerifier = randomBytes(64).toString('base64url');
+    const codeChallenge = createHash('sha256').update(codeVerifier, 'utf8').digest('base64url');
+    const qs = new URLSearchParams({
+      username: email,
+      password,
+      code_challenge: codeChallenge,
+    });
+    const authRes = await fetchWithTimeout(
+      this.fetchFn,
+      `${HAIER_HON_API_URL}/ciam/authorize?${qs.toString()}`,
+      { method: 'GET', headers: baseHeaders }
+    );
+    if (authRes.status === 401) {
+      throw new Error('Haier hOn e-posta veya şifresi hatalı.');
+    }
+    if (!authRes.ok) {
+      throw new Error(`Haier hOn girişi başarısız oldu (HTTP ${authRes.status}).`);
+    }
+    const authJson = (await authRes.json()) as { session_id?: string };
+    const sessionId = authJson.session_id ?? '';
+    if (!sessionId) {
+      throw new Error('Haier hOn oturum kimliği alınamadı.');
+    }
+
+    const tokens = await exchangeToken(sessionId, codeVerifier);
+    if (!tokens) {
+      throw new Error('Haier hOn erişim belirteci alınamadı.');
+    }
+    return tokens;
+  }
+
+  async connectHaierHon(input: {
+    readonly email: string;
+    readonly password: string;
+  }): Promise<SmartHomeConnectResult> {
+    const email = input.email.trim();
+    const password = input.password;
+    if (!email || !password) {
+      return { ok: false, error: 'Haier hOn e-posta ve şifresini gir.' };
+    }
+
+    try {
+      const tokens = await this.authenticateHaierHon(email, password);
+      const mobileId = `sovra-${randomBytes(4).toString('hex')}`;
+      const apiHeaders = {
+        'x-api-key': HAIER_HON_API_KEY,
+        'id-token': tokens.idToken,
+        'cognito-token': tokens.cognitoToken,
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+      };
+
+      let rawAppliances: Array<Record<string, unknown>> = [];
+      const unifiedRes = await fetchWithTimeout(
+        this.fetchFn,
+        `${HAIER_HON_API_URL}/unified-api/v1/view/appliance-list`,
+        {
+          method: 'POST',
+          headers: apiHeaders,
+          body: JSON.stringify({ deviceId: mobileId }),
+        }
+      );
+      if (unifiedRes.ok) {
+        const uJson = (await unifiedRes.json()) as {
+          modules?: { applianceList?: { payload?: { appliances?: Array<Record<string, unknown>> } } };
+        };
+        rawAppliances = uJson.modules?.applianceList?.payload?.appliances ?? [];
+      }
+
+      if (rawAppliances.length === 0) {
+        const legacyRes = await fetchWithTimeout(
+          this.fetchFn,
+          `${HAIER_HON_API_URL}/commands/v1/appliance`,
+          { method: 'GET', headers: apiHeaders }
+        );
+        if (legacyRes.ok) {
+          const lJson = (await legacyRes.json()) as {
+            payload?: { appliances?: Array<Record<string, unknown>> };
+          };
+          rawAppliances = lJson.payload?.appliances ?? [];
+        }
+      }
+
+      const devices: StoredHaierDevice[] = rawAppliances
+        .filter((a) => typeof a.macAddress === 'string')
+        .map((a) => {
+          const applianceType = typeof a.applianceTypeName === 'string'
+            ? a.applianceTypeName
+            : typeof a.applianceType === 'string'
+              ? a.applianceType
+              : '';
+          const nick =
+            (typeof a.nickName === 'string' && a.nickName.trim()) ||
+            (typeof a.modelName === 'string' && a.modelName.trim()) ||
+            `Haier ${applianceType || 'Cihaz'}`;
+          const kind = classifySmartHomeKind({
+            applianceType,
+            name: nick,
+            model: typeof a.modelName === 'string' ? a.modelName : undefined,
+          });
+          return {
+            macAddress: String(a.macAddress),
+            name: nick,
+            applianceType,
+            ...(a.applianceModelId !== undefined ? { applianceModelId: String(a.applianceModelId) } : {}),
+            ...(typeof a.code === 'string' ? { code: a.code } : {}),
+            ...(typeof a.series === 'string' ? { series: a.series } : {}),
+            kind,
+          };
+        });
+
+      const stored: StoredHaierHonConfig = {
+        email,
+        password,
+        mobileId,
+        sessionId: tokens.sessionId,
+        codeVerifier: tokens.codeVerifier,
+        idToken: tokens.idToken,
+        accessToken: tokens.accessToken,
+        refreshToken: tokens.refreshToken,
+        cognitoToken: tokens.cognitoToken,
+        tokenObtainedAtMs: this.now(),
+        devices,
+        updatedAt: this.now(),
+      };
+      const current = await this.loadConfig();
+      await this.saveConfig({ ...current, haierHon: stored });
+      return {
+        ok: true,
+        summary: `Haier hOn bağlandı (${devices.length} cihaz bulundu).`,
+        state: this.toPublicState({ ...current, haierHon: stored }),
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : 'Haier hOn bağlantısı kurulamadı.',
+      };
+    }
+  }
+
+  private async ensureHaierTokens(cfg: StoredHaierHonConfig): Promise<StoredHaierHonConfig> {
+    const sevenHoursMs = 7 * 3_600_000;
+    if (
+      cfg.idToken &&
+      cfg.cognitoToken &&
+      cfg.tokenObtainedAtMs &&
+      this.now() - cfg.tokenObtainedAtMs < sevenHoursMs
+    ) {
+      return cfg;
+    }
+    const tokens = await this.authenticateHaierHon(cfg.email, cfg.password, {
+      sessionId: cfg.sessionId,
+      codeVerifier: cfg.codeVerifier,
+    });
+    const next: StoredHaierHonConfig = {
+      ...cfg,
+      sessionId: tokens.sessionId,
+      codeVerifier: tokens.codeVerifier,
+      idToken: tokens.idToken,
+      accessToken: tokens.accessToken,
+      refreshToken: tokens.refreshToken,
+      cognitoToken: tokens.cognitoToken,
+      tokenObtainedAtMs: this.now(),
+      updatedAt: this.now(),
+    };
+    const current = await this.loadConfig();
+    await this.saveConfig({ ...current, haierHon: next });
+    return next;
+  }
+
+  /* ------------------------------------------------------------------------ */
+  /*  5. Beko HomeWhiz Bağlantısı (Arçelik/Beko Cloud + AWS IoT Data Plane)   */
+  /* ------------------------------------------------------------------------ */
+
+  private async loginHomeWhiz(username: string, password: string): Promise<{
+    accessKey: string;
+    secretKey: string;
+    sessionToken: string;
+    expirationMs: number;
+  }> {
+    const res = await fetchWithTimeout(this.fetchFn, HOMEWHIZ_AUTH_URL, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'User-Agent': 'HomeWhiz/1.0',
+        Accept: 'application/json',
+      },
+      body: JSON.stringify({ username, password }),
+    });
+    const body = (await res.json()) as {
+      success?: boolean;
+      message?: string;
+      data?: {
+        credentials?: {
+          accessKey?: string;
+          secretKey?: string;
+          sessionToken?: string;
+          expiration?: number;
+        };
+      };
+    };
+    const creds = body.data?.credentials;
+    if (!res.ok || body.success === false || !creds?.accessKey || !creds.secretKey || !creds.sessionToken) {
+      throw new Error(
+        body.message ||
+          'Beko HomeWhiz girişi başarısız. Google ile açtıysan HomeWhiz uygulamasından hesap şifresi belirlemelisin.'
+      );
+    }
+    return {
+      accessKey: creds.accessKey,
+      secretKey: creds.secretKey,
+      sessionToken: creds.sessionToken,
+      expirationMs: typeof creds.expiration === 'number' ? creds.expiration : this.now() + 3_000_000,
+    };
+  }
+
+  private async homeWhizSignedRequest(
+    creds: { accessKey: string; secretKey: string; sessionToken: string },
+    input: {
+      readonly method: 'GET' | 'POST';
+      readonly host: string;
+      readonly canonicalUri: string;
+      readonly canonicalQueryString?: string;
+      readonly body?: string;
+      readonly service: 'execute-api' | 'iotdata';
+    }
+  ): Promise<Response> {
+    const headers = buildAwsV4SignedHeaders({
+      method: input.method,
+      host: input.host,
+      canonicalUri: input.canonicalUri,
+      canonicalQueryString: input.canonicalQueryString,
+      body: input.body,
+      region: HOMEWHIZ_REGION,
+      service: input.service,
+      accessKey: creds.accessKey,
+      secretKey: creds.secretKey,
+      sessionToken: creds.sessionToken,
+      nowMs: this.now(),
+    });
+    const url =
+      `https://${input.host}${input.canonicalUri}` +
+      (input.canonicalQueryString ? `?${input.canonicalQueryString}` : '');
+    return fetchWithTimeout(this.fetchFn, url, {
+      method: input.method,
+      headers,
+      ...(input.body ? { body: input.body } : {}),
+    });
+  }
+
+  async connectBekoHomeWhiz(input: {
+    readonly username: string;
+    readonly password: string;
+  }): Promise<SmartHomeConnectResult> {
+    const username = input.username.trim();
+    const password = input.password;
+    if (!username || !password) {
+      return { ok: false, error: 'Beko HomeWhiz e-posta ve şifresini gir.' };
+    }
+
+    try {
+      const creds = await this.loginHomeWhiz(username, password);
+      const homesRes = await this.homeWhizSignedRequest(creds, {
+        method: 'GET',
+        host: HOMEWHIZ_SMARTHOME_HOST,
+        canonicalUri: '/my-homes',
+        service: 'execute-api',
+      });
+      if (!homesRes.ok) {
+        return { ok: false, error: `HomeWhiz ev listesi alınamadı (HTTP ${homesRes.status}).` };
+      }
+      const homesJson = (await homesRes.json()) as { data?: Array<{ id?: number }> };
+      const homes = Array.isArray(homesJson.data) ? homesJson.data : [];
+      const devices: StoredBekoDevice[] = [];
+
+      for (const home of homes) {
+        if (typeof home.id !== 'number') continue;
+        const devRes = await this.homeWhizSignedRequest(creds, {
+          method: 'GET',
+          host: HOMEWHIZ_SMARTHOME_HOST,
+          canonicalUri: `/my-homes/${home.id}`,
+          service: 'execute-api',
+        });
+        if (!devRes.ok) continue;
+        const devJson = (await devRes.json()) as {
+          data?: { appliances?: Array<Record<string, unknown>> };
+        };
+        const list = devJson.data?.appliances ?? [];
+        for (const a of list) {
+          const applianceId = typeof a.applianceId === 'string' ? a.applianceId : '';
+          if (!applianceId) continue;
+          const name = typeof a.name === 'string' && a.name.trim() ? a.name.trim() : 'Beko Cihaz';
+          const model = typeof a.model === 'string' ? a.model : '';
+          const applianceType = typeof a.applianceType === 'number' ? a.applianceType : 0;
+          const connectivity = typeof a.connectivity === 'string' ? a.connectivity : 'WIFI';
+          const kind = classifySmartHomeKind({ applianceType, model, name });
+
+          let byteMap: StoredHomeWhizByteMap | undefined;
+          try {
+            const idxRes = await this.homeWhizSignedRequest(creds, {
+              method: 'GET',
+              host: HOMEWHIZ_API_HOST,
+              canonicalUri: '/procam/contents',
+              canonicalQueryString: `applianceId=${encodeURIComponent(applianceId)}&ctype=CONFIGURATION&lang=en-GB&testMode=true`,
+              service: 'execute-api',
+            });
+            if (idxRes.ok) {
+              const idxJson = (await idxRes.json()) as {
+                data?: { results?: Array<{ cid?: string; ctype?: string; ver?: number; lang?: string }> };
+              };
+              const cfgDesc = idxJson.data?.results?.find((r) => r.ctype === 'CONFIGURATION');
+              if (cfgDesc?.cid && cfgDesc.ver !== undefined && cfgDesc.lang) {
+                const s3Url = `https://s3-eu-west-1.amazonaws.com/procam-contents/CONFIGURATIONS/${cfgDesc.cid}/v${cfgDesc.ver}/${cfgDesc.cid}.${cfgDesc.lang}.json`;
+                const s3Res = await fetchWithTimeout(this.fetchFn, s3Url);
+                if (s3Res.ok) {
+                  const cfgJson = (await s3Res.json()) as Record<string, unknown>;
+                  byteMap = extractHomeWhizByteMap(cfgJson);
+                }
+              }
+            }
+          } catch {
+            // Byte haritası opsiyonel; gölge ham olarak yine okunabilir.
+          }
+
+          devices.push({
+            applianceId,
+            name,
+            model,
+            applianceType,
+            connectivity,
+            kind,
+            ...(byteMap ? { byteMap } : {}),
+          });
+        }
+      }
+
+      const stored: StoredBekoHomeWhizConfig = {
+        username,
+        password,
+        accessKey: creds.accessKey,
+        secretKey: creds.secretKey,
+        sessionToken: creds.sessionToken,
+        expirationMs: creds.expirationMs,
+        devices,
+        updatedAt: this.now(),
+      };
+      const current = await this.loadConfig();
+      await this.saveConfig({ ...current, bekoHomeWhiz: stored });
+      return {
+        ok: true,
+        summary: `Beko HomeWhiz bağlandı (${devices.length} cihaz bulundu).`,
+        state: this.toPublicState({ ...current, bekoHomeWhiz: stored }),
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : 'Beko HomeWhiz bağlantısı kurulamadı.',
+      };
+    }
+  }
+
+  private async ensureHomeWhizCreds(cfg: StoredBekoHomeWhizConfig): Promise<StoredBekoHomeWhizConfig> {
+    if (
+      cfg.accessKey &&
+      cfg.secretKey &&
+      cfg.sessionToken &&
+      cfg.expirationMs &&
+      cfg.expirationMs - 120_000 > this.now()
+    ) {
+      return cfg;
+    }
+    const creds = await this.loginHomeWhiz(cfg.username, cfg.password);
+    const next: StoredBekoHomeWhizConfig = {
+      ...cfg,
+      accessKey: creds.accessKey,
+      secretKey: creds.secretKey,
+      sessionToken: creds.sessionToken,
+      expirationMs: creds.expirationMs,
+      updatedAt: this.now(),
+    };
+    const current = await this.loadConfig();
+    await this.saveConfig({ ...current, bekoHomeWhiz: next });
+    return next;
+  }
+
+  /* ------------------------------------------------------------------------ */
+  /*  6. iCSee Home (Akıllı Mama Kabı — Telefon Köprüsü)                      */
+  /* ------------------------------------------------------------------------ */
+
+  async configureIcseeFeeder(input: {
+    readonly enabled: boolean;
+    readonly name?: string;
+    readonly localIp?: string;
+    readonly appPackage?: string;
+  }): Promise<SmartHomeConnectResult> {
+    const current = await this.loadConfig();
+    const icsee: StoredIcseeConfig = {
+      enabled: input.enabled,
+      name: input.name?.trim() || 'Akıllı Mama Kabı',
+      ...(input.localIp?.trim() ? { localIp: input.localIp.trim() } : {}),
+      appPackage: input.appPackage?.trim() || 'com.xm.csee',
+      updatedAt: this.now(),
+    };
+    await this.saveConfig({ ...current, icsee });
+    return {
+      ok: true,
+      summary: input.enabled
+        ? 'iCSee Home akıllı mama kabı telefon köprüsü açıldı.'
+        : 'iCSee Home akıllı mama kabı devre dışı bırakıldı.',
+      state: this.toPublicState({ ...current, icsee }),
+    };
+  }
+
+  /* ------------------------------------------------------------------------ */
+  /*  Ana Sesli / Arayüz Komut Yürütücüsü                                     */
+  /* ------------------------------------------------------------------------ */
+
+  async execute(request: SmartHomeControlRequest): Promise<SmartHomeControlResult> {
+    if (request.action === 'home_status' || request.target === 'all') {
+      return this.executeHomeStatus();
+    }
+
+    switch (request.target) {
+      case 'air_purifier':
+        return this.executeAirPurifier(request);
+      case 'cat_litter_box':
+        return this.executeCatLitterBox(request);
+      case 'pet_feeder':
+        return this.executePetFeeder(request);
+      case 'refrigerator':
+        return this.executeRefrigerator(request);
+      case 'washer':
+        return this.executeHaierOrBekoAppliance('washer', request);
+      case 'dryer':
+        return this.executeHaierOrBekoAppliance('dryer', request);
+      case 'dishwasher':
+        return this.executeHaierOrBekoAppliance('dishwasher', request);
+      default:
+        return {
+          ok: false,
+          summary: 'Bu akıllı cihaz için desteklenen bir komut bulunamadı.',
+        };
+    }
+  }
+
+  private async executeHomeStatus(): Promise<SmartHomeControlResult> {
+    const config = await this.loadConfig();
+    const tasks: Array<Promise<string | null>> = [];
+
+    if (this.getVacuumStatusSummary) {
+      tasks.push(this.getVacuumStatusSummary().catch(() => null));
+    }
+    if (config.xiaomi?.devices.some((d) => d.kind === 'air_purifier')) {
+      tasks.push(this.executeAirPurifier({ target: 'air_purifier', action: 'status' }).then((r) => r.summary).catch(() => null));
+    }
+    if (config.smartLife?.devices.some((d) => d.kind === 'cat_litter_box')) {
+      tasks.push(this.executeCatLitterBox({ target: 'cat_litter_box', action: 'status' }).then((r) => r.summary).catch(() => null));
+    }
+    if (config.smartThings?.devices.some((d) => d.kind === 'refrigerator')) {
+      tasks.push(this.executeRefrigerator({ target: 'refrigerator', action: 'status' }).then((r) => r.summary).catch(() => null));
+    }
+    if (config.haierHon?.devices.some((d) => d.kind === 'washer')) {
+      tasks.push(this.executeHaierOrBekoAppliance('washer', { target: 'washer', action: 'status' }).then((r) => r.summary).catch(() => null));
+    }
+    if (config.haierHon?.devices.some((d) => d.kind === 'dryer')) {
+      tasks.push(this.executeHaierOrBekoAppliance('dryer', { target: 'dryer', action: 'status' }).then((r) => r.summary).catch(() => null));
+    }
+    if (config.bekoHomeWhiz?.devices.some((d) => d.kind === 'dishwasher')) {
+      tasks.push(this.executeHaierOrBekoAppliance('dishwasher', { target: 'dishwasher', action: 'status' }).then((r) => r.summary).catch(() => null));
+    }
+
+    if (tasks.length === 0) {
+      return {
+        ok: false,
+        summary: 'Henüz bağlı bir akıllı ev cihazı yok. Ayarlardan cihazlarını kolayca bağlayabilirsin.',
+      };
+    }
+
+    const lines = (await Promise.all(tasks)).filter((s): s is string => Boolean(s && s.trim()));
+    if (lines.length === 0) {
+      return { ok: false, summary: 'Bağlı cihazların durumuna şu an ulaşılamadı.' };
+    }
+    return { ok: true, summary: lines.join(' ') };
+  }
+
+  /* ------------------------------------------------------------------------ */
+  /*  Xiaomi Hava Temizleyici Yürütme (Yerel UDP + Xiaomi Cloud Yedeği)       */
+  /* ------------------------------------------------------------------------ */
+
+  private async xiaomiMiotGet(
+    dev: StoredXiaomiDevice,
+    cloudAuth: StoredXiaomiCloudAuth | undefined,
+    props: ReadonlyArray<{ did: string; siid: number; piid: number }>
+  ): Promise<Array<{ siid: number; piid: number; code: number; value?: unknown }> | null> {
+    if (dev.localIp && dev.token) {
+      try {
+        const res = await this.transport.sendCommand(dev.localIp, dev.token, 'get_properties', props, {
+          timeoutMs: 2_500,
+          retries: 1,
+        });
+        if (Array.isArray(res)) {
+          return res as Array<{ siid: number; piid: number; code: number; value?: unknown }>;
+        }
+      } catch {
+        // Yerel erişim başarısızsa bulut yedeğine düş.
+      }
+    }
+    if (cloudAuth) {
+      const resp = await callXiaomiCloudEncrypted(
+        this.fetchFn,
+        cloudAuth,
+        dev.server || 'in',
+        '/miotspec/prop/get',
+        { params: props }
+      );
+      const list = resp?.result;
+      if (Array.isArray(list)) {
+        return list as Array<{ siid: number; piid: number; code: number; value?: unknown }>;
+      }
+    }
+    return null;
+  }
+
+  private async xiaomiMiotSet(
+    dev: StoredXiaomiDevice,
+    cloudAuth: StoredXiaomiCloudAuth | undefined,
+    props: ReadonlyArray<{ did: string; siid: number; piid: number; value: unknown }>
+  ): Promise<boolean> {
+    if (dev.localIp && dev.token) {
+      try {
+        const res = await this.transport.sendCommand(dev.localIp, dev.token, 'set_properties', props, {
+          timeoutMs: 2_500,
+          retries: 1,
+        });
+        if (Array.isArray(res) && res.every((r) => (r as { code?: number }).code === 0)) {
+          return true;
+        }
+      } catch {
+        // Bulut yedeğine düş.
+      }
+    }
+    if (cloudAuth) {
+      const resp = await callXiaomiCloudEncrypted(
+        this.fetchFn,
+        cloudAuth,
+        dev.server || 'in',
+        '/miotspec/prop/set',
+        { params: props }
+      );
+      const list = resp?.result;
+      if (Array.isArray(list) && list.every((r) => (r as { code?: number }).code === 0)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private async executeAirPurifier(req: SmartHomeControlRequest): Promise<SmartHomeControlResult> {
+    const config = await this.loadConfig();
+    const dev = config.xiaomi?.devices.find((d) => d.kind === 'air_purifier');
+    if (!dev) {
+      return {
+        ok: false,
+        summary: 'Xiaomi hava temizleyici henüz bağlı değil; ayarlardan Xiaomi hesabını eşleştirebilirsin.',
+      };
+    }
+
+    const spec = dev.miotSpec ?? buildDefaultAirPurifierSpec(dev.model, this.now());
+    const cloudAuth = config.xiaomi?.cloudAuth;
+
+    if (req.action === 'turn_on' || req.action === 'start') {
+      const onRef = spec.on ?? { siid: 2, piid: 2 };
+      const ok = await this.xiaomiMiotSet(dev, cloudAuth, [
+        { did: dev.did, siid: onRef.siid, piid: onRef.piid, value: true },
+      ]);
+      return ok
+        ? { ok: true, summary: `${dev.name} açıldı.` }
+        : { ok: false, summary: `${dev.name} açılamadı; elektrik ve Wi-Fi bağlantısını kontrol et.` };
+    }
+
+    if (req.action === 'turn_off' || req.action === 'stop') {
+      const onRef = spec.on ?? { siid: 2, piid: 2 };
+      const ok = await this.xiaomiMiotSet(dev, cloudAuth, [
+        { did: dev.did, siid: onRef.siid, piid: onRef.piid, value: false },
+      ]);
+      return ok
+        ? { ok: true, summary: `${dev.name} kapatıldı.` }
+        : { ok: false, summary: `${dev.name} kapatılamadı.` };
+    }
+
+    if (req.action === 'set_mode') {
+      const modeRef = spec.mode ?? { siid: 2, piid: 5 };
+      const desired = (req.mode ?? 'auto').toLowerCase();
+      let value = 0;
+      let labelTr = 'otomatik';
+      if (/sleep|gece|uyku|sessiz/.test(desired)) {
+        value = modeRef.valueList?.find((v) => /sleep|silent|night/i.test(v.description))?.value ?? 1;
+        labelTr = 'uyku';
+      } else if (/fav|turbo|yuksek|guclu|max/.test(desired)) {
+        value = modeRef.valueList?.find((v) => /fav|turbo|high|manual/i.test(v.description))?.value ?? 2;
+        labelTr = 'yüksek';
+      } else {
+        value = modeRef.valueList?.find((v) => /auto/i.test(v.description))?.value ?? 0;
+        labelTr = 'otomatik';
+      }
+      const ok = await this.xiaomiMiotSet(dev, cloudAuth, [
+        { did: dev.did, siid: modeRef.siid, piid: modeRef.piid, value },
+      ]);
+      return ok
+        ? { ok: true, summary: `${dev.name} ${labelTr} moda alındı.` }
+        : { ok: false, summary: `${dev.name} modu değiştirilemedi.` };
+    }
+
+    if (req.action === 'set_fan') {
+      const fanRef = spec.fanLevel ?? { siid: 2, piid: 4 };
+      const levelMap = { low: 1, medium: 2, high: 3 } as const;
+      const labelMap = { low: 'düşük', medium: 'orta', high: 'yüksek' } as const;
+      const lvl = req.fanLevel ?? 'medium';
+      const ok = await this.xiaomiMiotSet(dev, cloudAuth, [
+        { did: dev.did, siid: fanRef.siid, piid: fanRef.piid, value: levelMap[lvl] },
+      ]);
+      return ok
+        ? { ok: true, summary: `${dev.name} fan hızı ${labelMap[lvl]} seviyeye alındı.` }
+        : { ok: false, summary: `${dev.name} fan hızı ayarlanamadı.` };
+    }
+
+    // status
+    const refs = [spec.on, spec.mode, spec.pm25, spec.temperature, spec.humidity, spec.filterLife].filter(
+      (r): r is MiotPropSpec => Boolean(r)
+    );
+    const props = refs.map((r) => ({ did: dev.did, siid: r.siid, piid: r.piid }));
+    const values = await this.xiaomiMiotGet(dev, cloudAuth, props);
+    if (!values) {
+      return {
+        ok: false,
+        summary: `${dev.name} cihazına şu an ulaşılamıyor; prizde ve Wi-Fi'a bağlı olduğundan emin ol.`,
+      };
+    }
+
+    const findVal = (ref?: MiotPropSpec) =>
+      ref
+        ? values.find((v) => v.siid === ref.siid && v.piid === ref.piid && v.code === 0)?.value
+        : undefined;
+
+    const isOn = findVal(spec.on);
+    const pm25 = findVal(spec.pm25);
+    const temp = findVal(spec.temperature);
+    const hum = findVal(spec.humidity);
+    const filter = findVal(spec.filterLife);
+
+    const parts: string[] = [`${dev.name} şu an ${isOn === false ? 'kapalı' : 'açık'}`];
+    if (typeof pm25 === 'number') {
+      parts.push(`hava kalitesi ${describeAirQualityTr(pm25)} (PM2.5: ${Math.round(pm25)})`);
+    }
+    if (typeof temp === 'number') parts.push(`sıcaklık ${Math.round(temp)} derece`);
+    if (typeof hum === 'number') parts.push(`nem yüzde ${Math.round(hum)}`);
+    if (typeof filter === 'number') parts.push(`filtre ömrü yüzde ${Math.round(filter)}`);
+
+    return { ok: true, summary: `${parts.join(', ')}.` };
+  }
+
+  /* ------------------------------------------------------------------------ */
+  /*  Smart Life / Tuya — Akıllı Kedi Tuvaleti & Mama Kabı                    */
+  /* ------------------------------------------------------------------------ */
+
+  private resolveTuyaCommandDp(
+    dev: StoredSmartLifeDevice,
+    candidates: readonly RegExp[],
+    defaultCode: string,
+    defaultValue: unknown
+  ): { code: string; value: unknown } {
+    const funcs = dev.functions ?? [];
+    for (const re of candidates) {
+      const hit = funcs.find((f) => re.test(f.code));
+      if (hit) {
+        if (hit.type === 'Enum' && hit.values) {
+          try {
+            const parsed = JSON.parse(hit.values) as { range?: string[] };
+            if (Array.isArray(parsed.range) && parsed.range.length > 0) {
+              const preferred =
+                parsed.range.find((v) => /clean|start|on|auto|empty|deodor/i.test(v)) ??
+                parsed.range[0]!;
+              return { code: hit.code, value: preferred };
+            }
+          } catch {
+            // Varsayılana devam
+          }
+        }
+        return { code: hit.code, value: defaultValue };
+      }
+    }
+    return { code: defaultCode, value: defaultValue };
+  }
+
+  private async executeCatLitterBox(req: SmartHomeControlRequest): Promise<SmartHomeControlResult> {
+    const config = await this.loadConfig();
+    const sl = config.smartLife;
+    const dev =
+      sl?.devices.find((d) => d.kind === 'cat_litter_box') ??
+      sl?.devices.find((d) => /kedi|tuvalet|kum|litter|cat/i.test(d.name));
+    if (!sl || !dev) {
+      return {
+        ok: false,
+        summary: 'Akıllı kedi tuvaleti henüz bağlı değil; ayarlardan Smart Life QR ile eşleştirebilirsin.',
+      };
+    }
+
+    try {
+      if (req.action === 'clean' || req.action === 'start') {
+        const cmd = this.resolveTuyaCommandDp(
+          dev,
+          [/^manual_clean$/i, /^start$/i, /^clean$/i, /^cleanup$/i, /^clean_now$/i, /clean/i],
+          'start',
+          true
+        );
+        await this.tuyaRequest(sl, 'POST', `/v1.1/m/thing/${encodeURIComponent(dev.id)}/commands`, undefined, {
+          commands: [cmd],
+        });
+        return { ok: true, summary: `${dev.name} temizleme döngüsünü başlattım.` };
+      }
+
+      if (req.action === 'empty') {
+        const cmd = this.resolveTuyaCommandDp(
+          dev,
+          [/^empty$/i, /^empty_litter$/i, /^dump$/i, /^clear_sand$/i, /empty|dump|clear/i],
+          'empty',
+          true
+        );
+        await this.tuyaRequest(sl, 'POST', `/v1.1/m/thing/${encodeURIComponent(dev.id)}/commands`, undefined, {
+          commands: [cmd],
+        });
+        return { ok: true, summary: `${dev.name} kum boşaltma işlemini başlattım.` };
+      }
+
+      if (req.action === 'deodorize') {
+        const cmd = this.resolveTuyaCommandDp(
+          dev,
+          [/^deodorize$/i, /^odor_removal$/i, /^deodor$/i, /deodor|odor|purify/i],
+          'deodorize',
+          true
+        );
+        await this.tuyaRequest(sl, 'POST', `/v1.1/m/thing/${encodeURIComponent(dev.id)}/commands`, undefined, {
+          commands: [cmd],
+        });
+        return { ok: true, summary: `${dev.name} koku gidermeyi çalıştırdım.` };
+      }
+
+      // status
+      const detailRes = await this.tuyaRequest(sl, 'GET', '/v1.0/m/life/ha/devices/detail', {
+        devIds: dev.id,
+      });
+      const list = Array.isArray(detailRes.result)
+        ? (detailRes.result as Array<Record<string, unknown>>)
+        : [];
+      const item = list[0];
+      const online = item?.online !== false;
+      const statusArr = Array.isArray(item?.status)
+        ? (item.status as Array<{ code?: string; value?: unknown }>)
+        : [];
+      const map = new Map<string, unknown>();
+      for (const s of statusArr) {
+        if (s.code) map.set(s.code.toLowerCase(), s.value);
+      }
+
+      const parts: string[] = [`${dev.name} ${online ? 'çevrimiçi' : 'şu an çevrimdışı'}`];
+      const times = map.get('excretion_times_day') ?? map.get('toilet_times') ?? map.get('clean_times');
+      if (typeof times === 'number') parts.push(`bugün ${times} kez kullanıldı`);
+      const binFull = map.get('trash_full') ?? map.get('bin_full') ?? map.get('full_status');
+      if (binFull === true) parts.push('atık haznesi dolu görünüyor');
+      else if (binFull === false) parts.push('atık haznesi uygun');
+      const weight = map.get('cat_weight');
+      if (typeof weight === 'number' && weight > 0) {
+        const kg = weight > 100 ? (weight / 1000).toFixed(1) : weight.toFixed(1);
+        parts.push(`son ölçülen kedi ağırlığı ${kg} kilo`);
+      }
+
+      return { ok: true, summary: `${parts.join(', ')}.` };
+    } catch (err) {
+      return {
+        ok: false,
+        summary: `${dev.name} ile iletişim kurulamadı: ${err instanceof Error ? err.message : 'bağlantı hatası'}.`,
+      };
+    }
+  }
+
+  private async executePetFeeder(req: SmartHomeControlRequest): Promise<SmartHomeControlResult> {
+    const config = await this.loadConfig();
+    const portions = Math.max(1, Math.min(10, Math.round(req.portions ?? 1)));
+
+    // 1. Önce Smart Life / Tuya üzerinde kayıtlı bir mama kabı varsa doğrudan buluttan çalıştır
+    const sl = config.smartLife;
+    const tuyaFeeder = sl?.devices.find((d) => d.kind === 'pet_feeder');
+    if (sl && tuyaFeeder) {
+      if (req.action === 'status') {
+        const detailRes = await this.tuyaRequest(sl, 'GET', '/v1.0/m/life/ha/devices/detail', {
+          devIds: tuyaFeeder.id,
+        });
+        const list = Array.isArray(detailRes.result)
+          ? (detailRes.result as Array<Record<string, unknown>>)
+          : [];
+        const online = list[0]?.online !== false;
+        return {
+          ok: true,
+          summary: `${tuyaFeeder.name} şu an ${online ? 'çevrimiçi ve hazır' : 'çevrimdışı'}.`,
+        };
+      }
+      const cmd = this.resolveTuyaCommandDp(
+        tuyaFeeder,
+        [/^manual_feed$/i, /^feed_num$/i, /^feed$/i, /feed/i],
+        'manual_feed',
+        portions
+      );
+      await this.tuyaRequest(
+        sl,
+        'POST',
+        `/v1.1/m/thing/${encodeURIComponent(tuyaFeeder.id)}/commands`,
+        undefined,
+        { commands: [{ code: cmd.code, value: portions }] }
+      );
+      return { ok: true, summary: `${tuyaFeeder.name} üzerinden ${portions} porsiyon mama verdim.` };
+    }
+
+    // 2. iCSee Home telefon köprüsü
+    const icsee = config.icsee;
+    if (icsee?.enabled) {
+      return {
+        ok: true,
+        summary: `${icsee.name} iCSee Home uygulamasından yönetiliyor; telefonunda iCSee Home uygulamasını açıyorum.`,
+        data: {
+          fallbackPhoneApp: {
+            packageName: icsee.appPackage || 'com.xm.csee',
+            appName: 'iCSee Home',
+            portions,
+          },
+        },
+      };
+    }
+
+    return {
+      ok: false,
+      summary:
+        'Akıllı mama kabı henüz bağlı değil. iCSee Home doğrudan dış API vermediği için ayarlardan telefon köprüsünü açabilir veya cihaz destekliyorsa Smart Life ile bağlayabilirsin.',
+    };
+  }
+
+  /* ------------------------------------------------------------------------ */
+  /*  Samsung SmartThings — Buzdolabı                                         */
+  /* ------------------------------------------------------------------------ */
+
+  private async executeRefrigerator(req: SmartHomeControlRequest): Promise<SmartHomeControlResult> {
+    const config = await this.loadConfig();
+    const stRaw = config.smartThings;
+    const dev = stRaw?.devices.find((d) => d.kind === 'refrigerator') ?? stRaw?.devices[0];
+    if (!stRaw || !dev) {
+      return {
+        ok: false,
+        summary: 'Samsung buzdolabı henüz bağlı değil; ayarlardan SmartThings hesabını bağlayabilirsin.',
+      };
+    }
+
+    try {
+      const st = await this.ensureSmartThingsToken(stRaw);
+      const authHeaders = {
+        Authorization: `Bearer ${st.accessToken}`,
+        Accept: 'application/json',
+        'Content-Type': 'application/json',
+      };
+      const label = dev.label || dev.name || 'Samsung buzdolabı';
+
+      if (req.action === 'rapid_cool_on' || req.action === 'rapid_cool_off') {
+        const enable = req.action === 'rapid_cool_on';
+        const command = dev.capabilities.includes('samsungce.powerCool')
+          ? { component: 'main', capability: 'samsungce.powerCool', command: enable ? 'activate' : 'deactivate', arguments: [] }
+          : { component: 'main', capability: 'refrigeration', command: 'setRapidCooling', arguments: [enable] };
+        const res = await fetchWithTimeout(
+          this.fetchFn,
+          `${SMARTTHINGS_API_BASE}/devices/${encodeURIComponent(dev.deviceId)}/commands`,
+          { method: 'POST', headers: authHeaders, body: JSON.stringify({ commands: [command] }) }
+        );
+        if (!res.ok) {
+          return { ok: false, summary: `${label} hızlı soğutma ayarı değiştirilemedi.` };
+        }
+        return {
+          ok: true,
+          summary: `${label} hızlı soğutma ${enable ? 'açıldı' : 'kapatıldı'}.`,
+        };
+      }
+
+      if (req.action === 'rapid_freeze_on' || req.action === 'rapid_freeze_off') {
+        const enable = req.action === 'rapid_freeze_on';
+        const command = dev.capabilities.includes('samsungce.powerFreeze')
+          ? { component: 'main', capability: 'samsungce.powerFreeze', command: enable ? 'activate' : 'deactivate', arguments: [] }
+          : { component: 'main', capability: 'refrigeration', command: 'setRapidFreezing', arguments: [enable] };
+        const res = await fetchWithTimeout(
+          this.fetchFn,
+          `${SMARTTHINGS_API_BASE}/devices/${encodeURIComponent(dev.deviceId)}/commands`,
+          { method: 'POST', headers: authHeaders, body: JSON.stringify({ commands: [command] }) }
+        );
+        if (!res.ok) {
+          return { ok: false, summary: `${label} hızlı dondurma ayarı değiştirilemedi.` };
+        }
+        return {
+          ok: true,
+          summary: `${label} hızlı dondurma ${enable ? 'açıldı' : 'kapatıldı'}.`,
+        };
+      }
+
+      if (req.action === 'set_temperature' && typeof req.temperature === 'number') {
+        const component = req.zone === 'freezer' ? 'freezer' : 'cooler';
+        const res = await fetchWithTimeout(
+          this.fetchFn,
+          `${SMARTTHINGS_API_BASE}/devices/${encodeURIComponent(dev.deviceId)}/commands`,
+          {
+            method: 'POST',
+            headers: authHeaders,
+            body: JSON.stringify({
+              commands: [
+                {
+                  component,
+                  capability: 'thermostatCoolingSetpoint',
+                  command: 'setCoolingSetpoint',
+                  arguments: [req.temperature],
+                },
+              ],
+            }),
+          }
+        );
+        if (!res.ok) {
+          return { ok: false, summary: `${label} sıcaklığı ayarlanamadı.` };
+        }
+        const zoneTr = req.zone === 'freezer' ? 'dondurucu' : 'soğutucu';
+        return {
+          ok: true,
+          summary: `${label} ${zoneTr} sıcaklığı ${req.temperature} dereceye ayarlandı.`,
+        };
+      }
+
+      // status
+      const res = await fetchWithTimeout(
+        this.fetchFn,
+        `${SMARTTHINGS_API_BASE}/devices/${encodeURIComponent(dev.deviceId)}/status`,
+        { headers: authHeaders }
+      );
+      if (res.status === 401) {
+        return {
+          ok: false,
+          summary: 'SmartThings oturumunun süresi dolmuş; ayarlardan yeniden bağlaman gerekiyor.',
+        };
+      }
+      if (!res.ok) {
+        return { ok: false, summary: `${label} durumuna şu an ulaşılamıyor.` };
+      }
+
+      const json = (await res.json()) as {
+        components?: Record<string, Record<string, Record<string, { value?: unknown }>>>;
+      };
+      const comps = json.components ?? {};
+      const coolerTemp =
+        comps.cooler?.temperatureMeasurement?.temperature?.value ??
+        comps.cooler?.thermostatCoolingSetpoint?.coolingSetpoint?.value ??
+        comps.main?.temperatureMeasurement?.temperature?.value;
+      const freezerTemp =
+        comps.freezer?.temperatureMeasurement?.temperature?.value ??
+        comps.freezer?.thermostatCoolingSetpoint?.coolingSetpoint?.value;
+      const doorState =
+        comps.main?.contactSensor?.contact?.value ??
+        comps.cooler?.contactSensor?.contact?.value ??
+        comps.main?.['samsungce.doorState']?.doorState?.value;
+      const rapidCool =
+        comps.main?.refrigeration?.rapidCooling?.value ??
+        comps.main?.['samsungce.powerCool']?.activated?.value;
+      const rapidFreeze =
+        comps.main?.refrigeration?.rapidFreezing?.value ??
+        comps.main?.['samsungce.powerFreeze']?.activated?.value;
+
+      const parts: string[] = [label];
+      if (typeof coolerTemp === 'number') parts.push(`soğutucu ${coolerTemp} derece`);
+      if (typeof freezerTemp === 'number') parts.push(`dondurucu ${freezerTemp} derece`);
+      if (doorState === 'open') parts.push('dikkat, kapısı açık');
+      else if (doorState === 'closed') parts.push('kapısı kapalı');
+      if (rapidCool === true || rapidCool === 'on') parts.push('hızlı soğutma açık');
+      if (rapidFreeze === true || rapidFreeze === 'on') parts.push('hızlı dondurma açık');
+
+      return {
+        ok: true,
+        summary: parts.length > 1 ? `${parts[0]}: ${parts.slice(1).join(', ')}.` : `${label} normal çalışıyor.`,
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        summary: `Samsung buzdolabına ulaşılamadı: ${err instanceof Error ? err.message : 'bağlantı hatası'}.`,
+      };
+    }
+  }
+
+  /* ------------------------------------------------------------------------ */
+  /*  Haier hOn (Çamaşır / Kurutma) & Beko HomeWhiz (Bulaşık)                 */
+  /* ------------------------------------------------------------------------ */
+
+  private async executeHaierOrBekoAppliance(
+    kind: 'washer' | 'dryer' | 'dishwasher',
+    req: SmartHomeControlRequest
+  ): Promise<SmartHomeControlResult> {
+    const config = await this.loadConfig();
+
+    const haierDev = config.haierHon?.devices.find((d) => d.kind === kind);
+    if (config.haierHon && haierDev) {
+      return this.executeHaierAppliance(config.haierHon, haierDev, req);
+    }
+
+    const bekoDev = config.bekoHomeWhiz?.devices.find((d) => d.kind === kind);
+    if (config.bekoHomeWhiz && bekoDev) {
+      return this.executeBekoAppliance(config.bekoHomeWhiz, bekoDev, req);
+    }
+
+    const labelMap = {
+      washer: 'Haier çamaşır makinesi',
+      dryer: 'Haier kurutma makinesi',
+      dishwasher: 'Beko bulaşık makinesi',
+    } as const;
+    const providerHint = kind === 'dishwasher' ? 'Beko HomeWhiz' : 'Haier hOn';
+    return {
+      ok: false,
+      summary: `${labelMap[kind]} henüz bağlı değil; ayarlardan ${providerHint} hesabını bağlayabilirsin.`,
+    };
+  }
+
+  private async executeHaierAppliance(
+    cfgRaw: StoredHaierHonConfig,
+    dev: StoredHaierDevice,
+    req: SmartHomeControlRequest
+  ): Promise<SmartHomeControlResult> {
+    try {
+      const cfg = await this.ensureHaierTokens(cfgRaw);
+      const headers = {
+        'x-api-key': HAIER_HON_API_KEY,
+        'id-token': cfg.idToken ?? '',
+        'cognito-token': cfg.cognitoToken ?? '',
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+      };
+
+      const ctxQs = new URLSearchParams({
+        macAddress: dev.macAddress,
+        applianceType: dev.applianceType,
+        category: 'CYCLE',
+      });
+      const ctxRes = await fetchWithTimeout(
+        this.fetchFn,
+        `${HAIER_HON_API_URL}/commands/v1/context?${ctxQs.toString()}`,
+        { method: 'GET', headers }
+      );
+      const ctxJson = ctxRes.ok
+        ? ((await ctxRes.json()) as {
+            payload?: {
+              shadow?: { parameters?: Record<string, { parNewVal?: string | number }> };
+              activity?: { attributes?: Record<string, unknown> };
+            };
+          })
+        : null;
+      const params = ctxJson?.payload?.shadow?.parameters ?? {};
+      const readParam = (key: string): string => {
+        const val = params[key]?.parNewVal;
+        return val !== undefined && val !== null ? String(val) : '';
+      };
+
+      const machMode = Number(readParam('machMode') || '0');
+      const remMinutes = Number(readParam('remainingTimeMM') || '0');
+      const remoteValid = readParam('remoteCtrValid');
+
+      if (req.action === 'status') {
+        const modeMap: Record<number, string> = {
+          0: 'kapalı',
+          1: 'hazır',
+          2: 'çalışıyor',
+          3: 'duraklatıldı',
+          4: 'gecikmeli başlatmada',
+          5: 'gecikmeli duraklatıldı',
+          6: 'hata durumunda',
+          7: 'bitti',
+        };
+        const stateTr = modeMap[machMode] ?? 'hazır';
+        const parts = [`${dev.name} şu an ${stateTr}`];
+        if ((machMode === 2 || machMode === 3) && remMinutes > 0) {
+          parts.push(`kalan süre yaklaşık ${formatRemainingTr(remMinutes)}`);
+        }
+        if (remoteValid === '0') {
+          parts.push('uzaktan kontrol makineden kapalı');
+        }
+        return { ok: true, summary: `${parts.join(', ')}.` };
+      }
+
+      if (remoteValid === '0') {
+        return {
+          ok: false,
+          summary: `${dev.name} üzerinde uzaktan kontrol düğmesi açık değil; makineden uzaktan kontrolü açarsan komutu uygulayabilirim.`,
+        };
+      }
+
+      const cmdMap: Partial<Record<SmartHomeActionKind, { cmd: string; tr: string }>> = {
+        start: { cmd: 'startProgram', tr: 'başlatıldı' },
+        pause: { cmd: 'pauseProgram', tr: 'duraklatıldı' },
+        resume: { cmd: 'resumeProgram', tr: 'devam ettirildi' },
+        stop: { cmd: 'stopProgram', tr: 'durduruldu' },
+      };
+      const chosen = cmdMap[req.action];
+      if (!chosen) {
+        return { ok: false, summary: `${dev.name} için bu işlem desteklenmiyor.` };
+      }
+
+      const nowIso = new Date(this.now()).toISOString();
+      const sendRes = await fetchWithTimeout(this.fetchFn, `${HAIER_HON_API_URL}/commands/v1/send`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          macAddress: dev.macAddress,
+          timestamp: nowIso,
+          commandName: chosen.cmd,
+          transactionId: `${dev.macAddress}_${nowIso}`,
+          applianceOptions: {},
+          device: {
+            appVersion: HAIER_HON_APP_VERSION,
+            deviceModel: 'Sovra',
+            osVersion: 999,
+            mobileOs: 'android',
+            mobileId: cfg.mobileId,
+          },
+          attributes: {
+            channel: 'mobileApp',
+            origin: 'standardProgram',
+            energyLabel: '0',
+          },
+          ancillaryParameters: {},
+          parameters: {},
+          applianceType: dev.applianceType,
+        }),
+      });
+      const sendJson = sendRes.ok
+        ? ((await sendRes.json()) as { payload?: { resultCode?: string } })
+        : null;
+      if (sendJson?.payload?.resultCode === '0') {
+        return { ok: true, summary: `${dev.name} ${chosen.tr}.` };
+      }
+      return {
+        ok: false,
+        summary: `${dev.name} komutu kabul etmedi; makinenin açık ve uzaktan kontrolde olduğundan emin ol.`,
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        summary: `${dev.name} ile iletişim kurulamadı: ${err instanceof Error ? err.message : 'bağlantı hatası'}.`,
+      };
+    }
+  }
+
+  private async executeBekoAppliance(
+    cfgRaw: StoredBekoHomeWhizConfig,
+    dev: StoredBekoDevice,
+    req: SmartHomeControlRequest
+  ): Promise<SmartHomeControlResult> {
+    try {
+      const cfg = await this.ensureHomeWhizCreds(cfgRaw);
+      const creds = {
+        accessKey: cfg.accessKey ?? '',
+        secretKey: cfg.secretKey ?? '',
+        sessionToken: cfg.sessionToken ?? '',
+      };
+
+      const shadowRes = await this.homeWhizSignedRequest(creds, {
+        method: 'GET',
+        host: HOMEWHIZ_IOT_HOST,
+        canonicalUri: `/things/${encodeURIComponent(dev.applianceId)}/shadow`,
+        service: 'iotdata',
+      });
+      const shadowJson = shadowRes.ok
+        ? ((await shadowRes.json()) as {
+            state?: {
+              reported?: {
+                connected?: boolean | string;
+                wfa?: number[];
+                wfaStartOffset?: number | string;
+              };
+            };
+          })
+        : null;
+
+      const reported = shadowJson?.state?.reported;
+      const offset = Number(reported?.wfaStartOffset ?? 26);
+      const wfa = Array.isArray(reported?.wfa) ? reported.wfa : null;
+      const bytes = wfa ? [...new Array<number>(offset).fill(0), ...wfa] : null;
+      const bm = dev.byteMap;
+
+      if (req.action === 'status') {
+        if (!bytes) {
+          return {
+            ok: true,
+            summary: `${dev.name} şu an kapalı veya çevrimdışı görünüyor.`,
+          };
+        }
+        const rawState =
+          bm?.stateReadIndex !== undefined && bm.stateReadIndex < bytes.length
+            ? homeWhizClamp(bytes[bm.stateReadIndex]!)
+            : undefined;
+        const stateKey = rawState !== undefined ? bm?.stateLabels?.[rawState] : undefined;
+        const stateTr = translateHomeWhizStateTr(stateKey);
+        const remH =
+          bm?.remainingHourIndex !== undefined && bm.remainingHourIndex < bytes.length
+            ? homeWhizClamp(bytes[bm.remainingHourIndex]!)
+            : 0;
+        const remM =
+          bm?.remainingMinuteIndex !== undefined && bm.remainingMinuteIndex < bytes.length
+            ? homeWhizClamp(bytes[bm.remainingMinuteIndex]!)
+            : 0;
+        const totalMin = remH * 60 + remM;
+
+        const parts = [`${dev.name} şu an ${stateTr}`];
+        if (totalMin > 0 && stateTr !== 'kapalı' && stateTr !== 'bitti') {
+          parts.push(`kalan süre yaklaşık ${formatRemainingTr(totalMin)}`);
+        }
+        return { ok: true, summary: `${parts.join(', ')}.` };
+      }
+
+      // Komut gönderme (başlat / duraklat / durdur)
+      if (bm?.remoteControlReadIndex !== undefined && bytes && bm.remoteControlReadIndex < bytes.length) {
+        if (homeWhizClamp(bytes[bm.remoteControlReadIndex]!) === 0) {
+          return {
+            ok: false,
+            summary: `${dev.name} üzerinde uzaktan kontrol açık değil; makineden uzaktan kontrol tuşunu aktif edersen çalıştırabilirim.`,
+          };
+        }
+      }
+
+      const writeIdx = bm?.stateWriteIndex ?? bm?.stateReadIndex;
+      const findStateVal = (pattern: RegExp): number | undefined => {
+        if (!bm?.stateValues) return undefined;
+        for (const [k, v] of Object.entries(bm.stateValues)) {
+          if (pattern.test(k)) return v;
+        }
+        return undefined;
+      };
+
+      let targetVal: number | undefined;
+      let trLabel = '';
+      if (req.action === 'start' || req.action === 'resume') {
+        targetVal = findStateVal(/RUNNING|START/i) ?? 30;
+        trLabel = 'başlatıldı';
+      } else if (req.action === 'pause') {
+        targetVal = findStateVal(/PAUS/i) ?? 20;
+        trLabel = 'duraklatıldı';
+      } else if (req.action === 'stop') {
+        targetVal = findStateVal(/CANCEL|OFF|STOP/i) ?? 10;
+        trLabel = 'durduruldu';
+      }
+
+      if (writeIdx === undefined || targetVal === undefined) {
+        return { ok: false, summary: `${dev.name} için bu komut eşleşmedi.` };
+      }
+
+      const isTuyaBridge = dev.applianceId.startsWith('T');
+      const topicSuffix = isTuyaBridge ? '/tuyacommand' : '/command';
+      const topicPayload = JSON.stringify({
+        type: 'write',
+        prm: `[${writeIdx},${targetVal}]`,
+        ...(isTuyaBridge ? { applianceId: dev.applianceId } : {}),
+      });
+      const pubRes = await this.homeWhizSignedRequest(creds, {
+        method: 'POST',
+        host: HOMEWHIZ_IOT_HOST,
+        canonicalUri: `/topics/${encodeURIComponent(dev.applianceId)}${topicSuffix}`,
+        canonicalQueryString: 'qos=1',
+        body: topicPayload,
+        service: 'iotdata',
+      });
+      if (pubRes.ok) {
+        return { ok: true, summary: `${dev.name} ${trLabel}.` };
+      }
+      return {
+        ok: false,
+        summary: `${dev.name} komutu alamadı; makinenin açık ve Wi-Fi bağlantısında olduğundan emin ol.`,
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        summary: `${dev.name} ile iletişim kurulamadı: ${err instanceof Error ? err.message : 'bağlantı hatası'}.`,
+      };
+    }
+  }
+}

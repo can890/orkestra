@@ -33,6 +33,16 @@ export function createHeySovraWireController(service: HeySovraService): Controll
     vacuumSaveManualConfig: (input) => service.vacuumSaveManualConfig(input),
     vacuumClearConfig: () => service.vacuumClearConfig(),
     vacuumAction: (input) => service.vacuumAction(input),
+    smartHomeGetState: () => service.smartHomeGetState(),
+    smartHomeStartXiaomiQr: () => service.smartHomeStartXiaomiQr(),
+    smartHomeStartSmartLifeQr: (input) => service.smartHomeStartSmartLifeQr(input),
+    smartHomePollQr: (input) => service.smartHomePollQr(input),
+    smartHomeConnectSmartThings: (input) => service.smartHomeConnectSmartThings(input),
+    smartHomeConnectHaierHon: (input) => service.smartHomeConnectHaierHon(input),
+    smartHomeConnectBekoHomeWhiz: (input) => service.smartHomeConnectBekoHomeWhiz(input),
+    smartHomeConfigureIcsee: (input) => service.smartHomeConfigureIcsee(input),
+    smartHomeDisconnectProvider: (input) => service.smartHomeDisconnectProvider(input),
+    smartHomeAction: (input) => service.smartHomeAction(input),
     events: service.eventHost,
   });
 }

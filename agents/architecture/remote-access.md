@@ -481,6 +481,16 @@ ve PTY, dosya okuma/yazma, ayar değiştirme, proje/görev oluşturma-silme, MCP
 | `heySovra.vacuumSaveManualConfig` | `{ip, token, name?, model?}`; yerel IP ve 32 hex cihaz anahtarıyla süpürgeyi kaydeder |
 | `heySovra.vacuumClearConfig` | yok; kayıtlı süpürge bağlantısını kaldırır |
 | `heySovra.vacuumAction` | `{action, fanLevel?, mopMode?, waterLevel?}`; yerel ağ üzerinden süpürge komutu yürütür |
+| `heySovra.smartHomeGetState` | yok; bağlı akıllı ev sağlayıcılarını (maskeli) ve keşfedilen cihaz listesini döner |
+| `heySovra.smartHomeStartXiaomiQr` | yok; Xiaomi Home (hava temizleyici vb.) için QR giriş oturumu başlatır |
+| `heySovra.smartHomeStartSmartLifeQr` | `{userCode}`; Smart Life / Tuya QR eşleştirme oturumu başlatır |
+| `heySovra.smartHomePollQr` | `{sessionId}`; Xiaomi veya Smart Life QR eşleştirme durumunu sorgular |
+| `heySovra.smartHomeConnectSmartThings` | `{accessToken, refreshToken?, clientId?, clientSecret?}`; Samsung SmartThings hesabını bağlar |
+| `heySovra.smartHomeConnectHaierHon` | `{email, password}`; Haier hOn (çamaşır/kurutma) hesabını bağlar |
+| `heySovra.smartHomeConnectBekoHomeWhiz` | `{username, password}`; Beko HomeWhiz (bulaşık makinesi) hesabını bağlar |
+| `heySovra.smartHomeConfigureIcsee` | `{enabled, name?, localIp?, appPackage?}`; iCSee Home mama kabı telefon köprüsünü ayarlar |
+| `heySovra.smartHomeDisconnectProvider` | `{provider}`; seçilen akıllı ev sağlayıcı bağlantısını kaldırır |
+| `heySovra.smartHomeAction` | `{target, action, mode?, fanLevel?, portions?, zone?, temperature?}`; akıllı ev cihazına komut gönderir |
 | `agentActivity.getSnapshot` | Ajan etkinliği snapshot'ı (yalnızca uzak yüzeyde; §4.5). Arka plan `notifications` kanalında da açık |
 | `phoneControl.hello` | **Yalnızca `notifications` kanalında**, oturum başına (§4.5, `phone-control.md` §3.2): `{enabled, accessibility, device?:{model, android, width, height, scale}}` → `{accepted}` |
 | `phoneControl.respond` | **Yalnızca `notifications` kanalında**, oturum başına (§4.5, `phone-control.md` §3.3): `{id, ok:true, text?, image?}` ya da `{id, ok:false, error}`; `text` ≤ 64 KiB, `error` ≤ 2 KiB, `image.data` ≤ 4 MiB base64. Bilinmeyen `id` → `{accepted:false}` |

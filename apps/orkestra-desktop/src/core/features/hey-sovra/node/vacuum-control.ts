@@ -780,12 +780,11 @@ export function parseMiotVacuumSpecJson(
   };
 }
 
-/** `miot-spec.org` üzerinden modelin resmi MIoT şemasını indirip ayrıştırır. */
-export async function fetchMiotSpecForModel(
+/** `miot-spec.org` üzerinden herhangi bir Xiaomi modelinin ham MIoT-Spec v2 belgesini indirir. */
+export async function fetchMiotSpecDocument(
   model: string,
-  fetchFn: typeof fetch = fetch,
-  nowMs = Date.now()
-): Promise<VacuumMiotSpec | null> {
+  fetchFn: typeof fetch = fetch
+): Promise<{ readonly urn: string; readonly specJson: Record<string, unknown> } | null> {
   const cleanModel = model.trim();
   if (!cleanModel) return null;
   try {
@@ -822,13 +821,24 @@ export async function fetchMiotSpecForModel(
       });
       if (!specRes.ok) return null;
       const specJson = (await specRes.json()) as Record<string, unknown>;
-      return parseMiotVacuumSpecJson(cleanModel, specJson, urn, nowMs);
+      return { urn, specJson };
     } finally {
       clearTimeout(timer2);
     }
   } catch {
     return null;
   }
+}
+
+/** `miot-spec.org` üzerinden modelin resmi MIoT şemasını indirip ayrıştırır. */
+export async function fetchMiotSpecForModel(
+  model: string,
+  fetchFn: typeof fetch = fetch,
+  nowMs = Date.now()
+): Promise<VacuumMiotSpec | null> {
+  const doc = await fetchMiotSpecDocument(model, fetchFn);
+  if (!doc) return null;
+  return parseMiotVacuumSpecJson(model.trim(), doc.specJson, doc.urn, nowMs);
 }
 
 /** Çevrimdışı ortamlar için standart Xiaomi MIoT-Spec v2 varsayılan şeması. */
@@ -1009,12 +1019,12 @@ export function resolveWaterLevelValueFromSpec(
 /*  Xiaomi Cloud QR Giriş ve Cihaz Keşfi (Sıfır Harici Bağımlılık)           */
 /* -------------------------------------------------------------------------- */
 
-function stripXiaomiJsonPrefix(raw: string): Record<string, unknown> {
+export function stripXiaomiJsonPrefix(raw: string): Record<string, unknown> {
   const cleaned = raw.replace(/^&&&START&&&/, '').trim();
   return JSON.parse(cleaned) as Record<string, unknown>;
 }
 
-function generateXiaomiAgent(): string {
+export function generateXiaomiAgent(): string {
   const letters = 'abcdefghijklmnopqrstuvwxyz';
   const upper = 'ABCDE';
   let rnd = '';
@@ -1064,7 +1074,7 @@ function decryptXiaomiRc4(signedNonceB64: string, b64Payload: string): string {
   return rc4Drop1024(key, Buffer.from(b64Payload, 'base64')).toString('utf8');
 }
 
-async function callXiaomiCloudEncrypted(
+export async function callXiaomiCloudEncrypted(
   fetchFn: typeof fetch,
   auth: { userId: string; ssecurity: string; serviceToken: string; agent: string },
   server: string,
@@ -1138,7 +1148,7 @@ function extractServiceTokenFromHeaders(headers: Headers): string | null {
   return null;
 }
 
-async function fetchServiceTokenFromLocation(
+export async function fetchServiceTokenFromLocation(
   fetchFn: typeof fetch,
   locationUrl: string,
   agent: string
@@ -1174,7 +1184,7 @@ async function fetchServiceTokenFromLocation(
   return null;
 }
 
-async function discoverXiaomiCloudDevices(
+export async function discoverXiaomiCloudDevices(
   fetchFn: typeof fetch,
   auth: { userId: string; ssecurity: string; serviceToken: string; agent: string }
 ): Promise<readonly VacuumDiscoveredCloudDevice[]> {
