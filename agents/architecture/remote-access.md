@@ -489,6 +489,8 @@ ve PTY, dosya okuma/yazma, ayar değiştirme, proje/görev oluşturma-silme, MCP
 | `heySovra.smartHomeStartXiaomiQr` | yok; Xiaomi Home (hava temizleyici vb.) için QR giriş oturumu başlatır |
 | `heySovra.smartHomeStartSmartLifeQr` | `{userCode}`; Smart Life / Tuya QR eşleştirme oturumu başlatır |
 | `heySovra.smartHomePollQr` | `{sessionId}`; Xiaomi veya Smart Life QR eşleştirme durumunu sorgular |
+| `heySovra.smartHomeStartGoogleHomeOAuth` | `{clientId, clientSecret, redirectPort?}`; Google Home tek Gmail OAuth2 giriş oturumu başlatır |
+| `heySovra.smartHomePollGoogleHomeOAuth` | `{sessionId}`; devam eden Google Home OAuth2 giriş durumunu sorgular |
 | `heySovra.smartHomeConnectSmartThings` | `{accessToken, refreshToken?, clientId?, clientSecret?}`; Samsung SmartThings hesabını bağlar |
 | `heySovra.smartHomeConnectHaierHon` | `{email, password}`; Haier hOn (çamaşır/kurutma) hesabını bağlar |
 | `heySovra.smartHomeConnectBekoHomeWhiz` | `{username, password}`; Beko HomeWhiz (bulaşık makinesi) hesabını bağlar |

@@ -6,6 +6,7 @@ import {
   randomBytes,
   randomUUID,
 } from 'node:crypto';
+import { createServer, type Server } from 'node:http';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -24,6 +25,7 @@ import {
 } from './vacuum-control';
 
 export type SmartHomeProviderId =
+  | 'google_home'
   | 'xiaomi'
   | 'smart_life'
   | 'smartthings'
@@ -262,6 +264,28 @@ export type StoredBekoHomeWhizConfig = {
   readonly updatedAt: number;
 };
 
+export type StoredGoogleHomeDevice = {
+  readonly resourceId: string;
+  readonly name: string;
+  readonly deviceType?: string;
+  readonly room?: string;
+  readonly kind: SmartHomeDeviceKind;
+  readonly traits?: readonly string[];
+};
+
+export type StoredGoogleHomeConfig = {
+  readonly clientId?: string;
+  readonly clientSecret?: string;
+  readonly accessToken: string;
+  readonly refreshToken?: string;
+  readonly expiresAtMs?: number;
+  readonly accountEmail?: string;
+  readonly structureId?: string;
+  readonly structureName?: string;
+  readonly devices: readonly StoredGoogleHomeDevice[];
+  readonly updatedAt: number;
+};
+
 export type StoredIcseeConfig = {
   readonly enabled: boolean;
   readonly name: string;
@@ -272,6 +296,7 @@ export type StoredIcseeConfig = {
 
 export type SmartHomeStoredConfig = {
   readonly version: 1;
+  readonly googleHome?: StoredGoogleHomeConfig;
   readonly xiaomi?: {
     readonly cloudAuth?: StoredXiaomiCloudAuth;
     readonly devices: readonly StoredXiaomiDevice[];
@@ -345,6 +370,12 @@ export type SmartHomeControllerDeps = {
 };
 
 const DEFAULT_SMART_HOME_STORE_PATH = (): string => join(homedir(), '.sovra', 'smart-home.json');
+
+const GOOGLE_HOME_MCP_URL = 'https://home.googleapis.com/mcp';
+const GOOGLE_OAUTH_AUTH_URL = 'https://accounts.google.com/o/oauth2/v2/auth';
+const GOOGLE_OAUTH_TOKEN_URL = 'https://oauth2.googleapis.com/token';
+const GOOGLE_HOME_SCOPE = 'https://www.googleapis.com/auth/home.platform.v2';
+const GOOGLE_USERINFO_URL = 'https://www.googleapis.com/oauth2/v2/userinfo';
 
 const TUYA_QR_HOST = 'apigw.iotbing.com';
 const TUYA_CLIENT_ID = 'HA_3y9q4ak7g4ephrvke';
@@ -839,6 +870,32 @@ type SmartHomeQrSession = {
   aborted: boolean;
 };
 
+type GoogleHomeOAuthSession = {
+  readonly id: string;
+  readonly stateToken: string;
+  readonly expiresAt: number;
+  readonly redirectUri: string;
+  readonly authUrl: string;
+  status: 'waiting' | 'fetching_devices' | 'completed' | 'expired' | 'error';
+  error?: string;
+  devices: readonly SmartHomePublicDevice[];
+  server?: Server;
+  timer?: ReturnType<typeof setTimeout>;
+};
+
+export type GoogleHomeOAuthStartResult =
+  | {
+      readonly ok: true;
+      readonly sessionId: string;
+      readonly authUrl: string;
+      readonly redirectUri: string;
+      readonly expiresAt: number;
+    }
+  | {
+      readonly ok: false;
+      readonly error: string;
+    };
+
 /* -------------------------------------------------------------------------- */
 /*  Ana Çoklu Akıllı Ev Denetleyicisi                                         */
 /* -------------------------------------------------------------------------- */
@@ -851,6 +908,7 @@ export class HeySovraSmartHomeController {
   private readonly logger?: Pick<Logger, 'info' | 'warn' | 'debug'>;
   private readonly getVacuumStatusSummary?: () => Promise<string | null>;
   private readonly qrSessions = new Map<string, SmartHomeQrSession>();
+  private readonly googleOAuthSessions = new Map<string, GoogleHomeOAuthSession>();
   private cachedConfig: SmartHomeStoredConfig | null = null;
 
   constructor(deps: SmartHomeControllerDeps = {}) {
@@ -889,6 +947,15 @@ export class HeySovraSmartHomeController {
   private toPublicState(config: SmartHomeStoredConfig): SmartHomePublicState {
     const devices: SmartHomePublicDevice[] = [];
 
+    for (const d of config.googleHome?.devices ?? []) {
+      devices.push({
+        id: d.resourceId,
+        provider: 'google_home',
+        kind: d.kind,
+        name: d.name,
+        model: d.deviceType || 'Google Home',
+      });
+    }
     for (const d of config.xiaomi?.devices ?? []) {
       devices.push({
         id: d.did,
@@ -945,6 +1012,17 @@ export class HeySovraSmartHomeController {
     }
 
     const providers: SmartHomeProviderStatus[] = [
+      {
+        provider: 'google_home',
+        connected: Boolean(config.googleHome?.accessToken),
+        label: 'Google Home (Tek Gmail ile Tüm Ev)',
+        accountHint:
+          maskAccountHint(config.googleHome?.accountEmail) ??
+          config.googleHome?.structureName ??
+          (config.googleHome?.accessToken ? 'Gmail bağlı' : undefined),
+        deviceCount: config.googleHome?.devices.length ?? 0,
+        updatedAt: config.googleHome?.updatedAt,
+      },
       {
         provider: 'xiaomi',
         connected: Boolean((config.xiaomi?.devices.length ?? 0) > 0),
@@ -1007,6 +1085,7 @@ export class HeySovraSmartHomeController {
     const current = await this.loadConfig();
     const next: SmartHomeStoredConfig = {
       version: 1,
+      ...(provider !== 'google_home' && current.googleHome ? { googleHome: current.googleHome } : {}),
       ...(provider !== 'xiaomi' && current.xiaomi ? { xiaomi: current.xiaomi } : {}),
       ...(provider !== 'smart_life' && current.smartLife ? { smartLife: current.smartLife } : {}),
       ...(provider !== 'smartthings' && current.smartThings ? { smartThings: current.smartThings } : {}),
@@ -2172,7 +2251,7 @@ export class HeySovraSmartHomeController {
       enabled: input.enabled,
       name: input.name?.trim() || 'Akıllı Mama Kabı',
       ...(input.localIp?.trim() ? { localIp: input.localIp.trim() } : {}),
-      appPackage: input.appPackage?.trim() || 'com.xm.csee',
+      appPackage: input.appPackage?.trim() || 'com.jf.jlink',
       updatedAt: this.now(),
     };
     await this.saveConfig({ ...current, icsee });
@@ -2183,6 +2262,485 @@ export class HeySovraSmartHomeController {
         : 'iCSee Home akıllı mama kabı devre dışı bırakıldı.',
       state: this.toPublicState({ ...current, icsee }),
     };
+  }
+
+  /* ------------------------------------------------------------------------ */
+  /*  0. Google Home (Tek Gmail OAuth2 + Home MCP Streamable HTTP)            */
+  /* ------------------------------------------------------------------------ */
+
+  private closeGoogleOAuthSession(session: GoogleHomeOAuthSession): void {
+    if (session.timer) {
+      clearTimeout(session.timer);
+      session.timer = undefined;
+    }
+    if (session.server) {
+      try {
+        session.server.close();
+      } catch {
+        // Zaten kapalı
+      }
+      session.server = undefined;
+    }
+  }
+
+  async startGoogleHomeOAuth(input: {
+    readonly clientId: string;
+    readonly clientSecret: string;
+    readonly redirectPort?: number;
+  }): Promise<GoogleHomeOAuthStartResult> {
+    const clientId = input.clientId.trim();
+    const clientSecret = input.clientSecret.trim();
+    if (!clientId || !clientSecret) {
+      return {
+        ok: false,
+        error: 'Google Cloud OAuth İstemci Kimliği (Client ID) ve Gizli Anahtarını (Client Secret) gir.',
+      };
+    }
+
+    for (const prev of this.googleOAuthSessions.values()) {
+      this.closeGoogleOAuthSession(prev);
+    }
+    this.googleOAuthSessions.clear();
+
+    const sessionId = randomUUID();
+    const stateToken = randomBytes(16).toString('hex');
+    const port = input.redirectPort && input.redirectPort > 1024 ? input.redirectPort : 8989;
+    const expiresAt = this.now() + 300_000;
+
+    return new Promise<GoogleHomeOAuthStartResult>((resolve) => {
+      const server = createServer((req, res) => {
+        const reqUrl = new URL(req.url || '/', `http://127.0.0.1:${boundPort}`);
+        if (reqUrl.pathname !== '/oauth/callback') {
+          res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+          res.end('Not found');
+          return;
+        }
+        const code = reqUrl.searchParams.get('code') ?? '';
+        const returnedState = reqUrl.searchParams.get('state') ?? '';
+        const oauthError = reqUrl.searchParams.get('error') ?? '';
+        const activeSession = this.googleOAuthSessions.get(sessionId);
+
+        if (!activeSession || returnedState !== activeSession.stateToken) {
+          res.writeHead(400, { 'Content-Type': 'text/html; charset=utf-8' });
+          res.end('<h3>Geçersiz veya süresi dolmuş Google giriş oturumu.</h3>');
+          return;
+        }
+        if (oauthError || !code) {
+          activeSession.status = 'error';
+          activeSession.error = oauthError
+            ? `Google girişi iptal edildi veya reddedildi (${oauthError}).`
+            : 'Google yetkilendirme kodu gelmedi.';
+          this.closeGoogleOAuthSession(activeSession);
+          res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+          res.end('<h3>Giriş tamamlanamadı. Bu sekmeyi kapatabilirsin.</h3>');
+          return;
+        }
+
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end(
+          '<!doctype html><html lang="tr"><body style="font-family:system-ui;padding:32px;text-align:center;">' +
+            '<h2>Google Home bağlantısı alındı</h2>' +
+            '<p>Sovra evindeki cihazları yüklüyor. Bu sekmeyi kapatıp Sovra’ya dönebilirsin.</p>' +
+            '</body></html>'
+        );
+
+        activeSession.status = 'fetching_devices';
+        this.closeGoogleOAuthSession(activeSession);
+        void this.completeGoogleHomeOAuth(
+          activeSession,
+          clientId,
+          clientSecret,
+          code,
+          activeSession.redirectUri
+        );
+      });
+
+      let boundPort = port;
+      const startListen = (targetPort: number, allowFallback: boolean) => {
+        server.once('error', () => {
+          if (allowFallback && targetPort !== 0) {
+            startListen(0, false);
+          } else {
+            resolve({ ok: false, error: 'Yerel Google giriş dinleyicisi başlatılamadı.' });
+          }
+        });
+        server.listen(targetPort, '127.0.0.1', () => {
+          const addr = server.address();
+          boundPort = typeof addr === 'object' && addr ? addr.port : targetPort;
+          const redirectUri = `http://127.0.0.1:${boundPort}/oauth/callback`;
+          const params = new URLSearchParams({
+            client_id: clientId,
+            redirect_uri: redirectUri,
+            response_type: 'code',
+            scope: `${GOOGLE_HOME_SCOPE} email`,
+            access_type: 'offline',
+            prompt: 'consent',
+            state: stateToken,
+          });
+          const authUrl = `${GOOGLE_OAUTH_AUTH_URL}?${params.toString()}`;
+          const session: GoogleHomeOAuthSession = {
+            id: sessionId,
+            stateToken,
+            expiresAt,
+            redirectUri,
+            authUrl,
+            status: 'waiting',
+            devices: [],
+            server,
+          };
+          session.timer = setTimeout(() => {
+            if (session.status === 'waiting') {
+              session.status = 'expired';
+              session.error = 'Google giriş süresi doldu; yeniden başlatabilirsin.';
+            }
+            this.closeGoogleOAuthSession(session);
+          }, 300_000);
+          session.timer.unref();
+          this.googleOAuthSessions.set(sessionId, session);
+          resolve({ ok: true, sessionId, authUrl, redirectUri, expiresAt });
+        });
+      };
+
+      startListen(port, true);
+    });
+  }
+
+  private async completeGoogleHomeOAuth(
+    session: GoogleHomeOAuthSession,
+    clientId: string,
+    clientSecret: string,
+    code: string,
+    redirectUri: string
+  ): Promise<void> {
+    try {
+      const tokenRes = await fetchWithTimeout(this.fetchFn, GOOGLE_OAUTH_TOKEN_URL, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({
+          code,
+          client_id: clientId,
+          client_secret: clientSecret,
+          redirect_uri: redirectUri,
+          grant_type: 'authorization_code',
+        }).toString(),
+      });
+      const tokenJson = (await tokenRes.json()) as {
+        access_token?: string;
+        refresh_token?: string;
+        expires_in?: number;
+        error_description?: string;
+        error?: string;
+      };
+      if (!tokenRes.ok || !tokenJson.access_token) {
+        session.status = 'error';
+        session.error =
+          tokenJson.error_description || tokenJson.error || 'Google erişim belirteci alınamadı.';
+        return;
+      }
+
+      let accountEmail: string | undefined;
+      try {
+        const uiRes = await fetchWithTimeout(this.fetchFn, GOOGLE_USERINFO_URL, {
+          headers: { Authorization: `Bearer ${tokenJson.access_token}` },
+        });
+        if (uiRes.ok) {
+          const uiJson = (await uiRes.json()) as { email?: string };
+          if (typeof uiJson.email === 'string') accountEmail = uiJson.email;
+        }
+      } catch {
+        // E-posta bilgisi opsiyonel
+      }
+
+      const discovered = await this.discoverGoogleHomeDevices(tokenJson.access_token);
+      const stored: StoredGoogleHomeConfig = {
+        clientId,
+        clientSecret,
+        accessToken: tokenJson.access_token,
+        ...(tokenJson.refresh_token ? { refreshToken: tokenJson.refresh_token } : {}),
+        expiresAtMs:
+          this.now() + (typeof tokenJson.expires_in === 'number' ? tokenJson.expires_in : 3_600) * 1_000,
+        ...(accountEmail ? { accountEmail } : {}),
+        ...(discovered.structureId ? { structureId: discovered.structureId } : {}),
+        ...(discovered.structureName ? { structureName: discovered.structureName } : {}),
+        devices: discovered.devices,
+        updatedAt: this.now(),
+      };
+      const current = await this.loadConfig();
+      await this.saveConfig({ ...current, googleHome: stored });
+
+      session.devices = discovered.devices.map((d) => ({
+        id: d.resourceId,
+        provider: 'google_home',
+        kind: d.kind,
+        name: d.name,
+        model: d.deviceType || 'Google Home',
+      }));
+      session.status = 'completed';
+    } catch (err) {
+      session.status = 'error';
+      session.error =
+        err instanceof Error
+          ? err.message
+          : 'Google Home cihazları alınamadı. Hesabında Google Home Premium Advanced aktif olmalı.';
+    }
+  }
+
+  async pollGoogleHomeOAuth(sessionId: string): Promise<SmartHomeQrPollResult> {
+    const session = this.googleOAuthSessions.get(sessionId);
+    if (!session) {
+      return { status: 'expired', error: 'Google giriş oturumu bulunamadı.' };
+    }
+    const state = session.status === 'completed' ? await this.getState() : undefined;
+    return {
+      status: session.status,
+      ...(session.error ? { error: session.error } : {}),
+      ...(session.devices.length > 0 ? { devices: session.devices } : {}),
+      ...(state ? { state } : {}),
+    };
+  }
+
+  private async ensureGoogleHomeToken(cfg: StoredGoogleHomeConfig): Promise<StoredGoogleHomeConfig> {
+    if (
+      !cfg.refreshToken ||
+      !cfg.clientId ||
+      !cfg.clientSecret ||
+      (cfg.expiresAtMs && cfg.expiresAtMs - 120_000 > this.now())
+    ) {
+      return cfg;
+    }
+    const res = await fetchWithTimeout(this.fetchFn, GOOGLE_OAUTH_TOKEN_URL, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        client_id: cfg.clientId,
+        client_secret: cfg.clientSecret,
+        refresh_token: cfg.refreshToken,
+        grant_type: 'refresh_token',
+      }).toString(),
+    });
+    if (!res.ok) return cfg;
+    const json = (await res.json()) as { access_token?: string; expires_in?: number };
+    if (!json.access_token) return cfg;
+    const next: StoredGoogleHomeConfig = {
+      ...cfg,
+      accessToken: json.access_token,
+      expiresAtMs:
+        this.now() + (typeof json.expires_in === 'number' ? json.expires_in : 3_600) * 1_000,
+      updatedAt: this.now(),
+    };
+    const current = await this.loadConfig();
+    await this.saveConfig({ ...current, googleHome: next });
+    return next;
+  }
+
+  private async callGoogleHomeMcp(
+    accessToken: string,
+    toolName: string,
+    args: Record<string, unknown> = {}
+  ): Promise<unknown> {
+    const res = await fetchWithTimeout(this.fetchFn, GOOGLE_HOME_MCP_URL, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        'Content-Type': 'application/json',
+        Accept: 'application/json, text/event-stream',
+        'MCP-Protocol-Version': '2025-06-18',
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'tools/call',
+        params: { name: toolName, arguments: args },
+      }),
+    });
+    if (res.status === 401) {
+      throw new Error('Google Home oturumunun süresi dolmuş; yeniden bağlaman gerekiyor.');
+    }
+    if (res.status === 403) {
+      throw new Error(
+        'Google Home API erişimi reddedildi; Google Home Premium Advanced aboneliği ve Google Cloud Home API izni gerekiyor.'
+      );
+    }
+    const rawText = await res.text();
+    if (!res.ok) {
+      throw new Error(`Google Home isteği başarısız oldu (HTTP ${res.status}).`);
+    }
+
+    // Streamable HTTP JSON veya SSE (`data: {...}`) yanıtlarını destekle
+    let rpcObj: Record<string, unknown> | null = null;
+    const trimmed = rawText.trim();
+    if (trimmed.startsWith('{')) {
+      rpcObj = JSON.parse(trimmed) as Record<string, unknown>;
+    } else {
+      for (const line of trimmed.split('\n')) {
+        if (line.startsWith('data:')) {
+          const payload = line.slice(5).trim();
+          if (payload.startsWith('{')) {
+            rpcObj = JSON.parse(payload) as Record<string, unknown>;
+          }
+        }
+      }
+    }
+    if (!rpcObj) return null;
+    if (rpcObj.error && typeof rpcObj.error === 'object') {
+      const msg = (rpcObj.error as { message?: string }).message;
+      throw new Error(msg || 'Google Home komutu hata döndürdü.');
+    }
+    const result = rpcObj.result as
+      | { structuredContent?: unknown; content?: Array<{ type?: string; text?: string }>; isError?: boolean }
+      | undefined;
+    if (result?.isError) {
+      const errText = result.content?.find((c) => typeof c.text === 'string')?.text;
+      throw new Error(errText || 'Google Home işlemi tamamlanamadı.');
+    }
+    if (result?.structuredContent !== undefined) return result.structuredContent;
+    const textPart = result?.content?.find((c) => typeof c.text === 'string')?.text;
+    if (textPart) {
+      try {
+        return JSON.parse(textPart);
+      } catch {
+        return textPart;
+      }
+    }
+    return result;
+  }
+
+  private async discoverGoogleHomeDevices(accessToken: string): Promise<{
+    structureId?: string;
+    structureName?: string;
+    devices: readonly StoredGoogleHomeDevice[];
+  }> {
+    const homesRaw = (await this.callGoogleHomeMcp(accessToken, 'list_homes', {})) as
+      | Record<string, unknown>
+      | Array<Record<string, unknown>>
+      | null;
+    const homesList = Array.isArray(homesRaw)
+      ? homesRaw
+      : Array.isArray((homesRaw as { homes?: unknown } | null)?.homes)
+        ? ((homesRaw as { homes: Array<Record<string, unknown>> }).homes)
+        : Array.isArray((homesRaw as { structures?: unknown } | null)?.structures)
+          ? ((homesRaw as { structures: Array<Record<string, unknown>> }).structures)
+          : [];
+
+    const firstHome = homesList[0];
+    const structureId =
+      typeof firstHome?.structure_id === 'string'
+        ? firstHome.structure_id
+        : typeof firstHome?.id === 'string'
+          ? firstHome.id
+          : undefined;
+    const structureName =
+      typeof firstHome?.name === 'string' ? firstHome.name : undefined;
+
+    const resourcesRaw = (await this.callGoogleHomeMcp(
+      accessToken,
+      'list_home_resources',
+      structureId ? { structure_id: structureId } : {}
+    )) as Record<string, unknown> | Array<Record<string, unknown>> | null;
+
+    const resList = Array.isArray(resourcesRaw)
+      ? resourcesRaw
+      : Array.isArray((resourcesRaw as { resources?: unknown } | null)?.resources)
+        ? ((resourcesRaw as { resources: Array<Record<string, unknown>> }).resources)
+        : Array.isArray((resourcesRaw as { devices?: unknown } | null)?.devices)
+          ? ((resourcesRaw as { devices: Array<Record<string, unknown>> }).devices)
+          : [];
+
+    const devices: StoredGoogleHomeDevice[] = [];
+    for (const item of resList) {
+      const resourceId =
+        typeof item.resource_id === 'string'
+          ? item.resource_id
+          : typeof item.id === 'string'
+            ? item.id
+            : '';
+      if (!resourceId) continue;
+      const name = typeof item.name === 'string' && item.name.trim() ? item.name.trim() : 'Akıllı Cihaz';
+      const deviceType =
+        typeof item.device_type === 'string'
+          ? item.device_type
+          : typeof item.type === 'string'
+            ? item.type
+            : undefined;
+      const room = typeof item.room === 'string' ? item.room : undefined;
+      const traits = Array.isArray(item.traits)
+        ? item.traits.map((t) => (typeof t === 'string' ? t : String((t as { name?: unknown })?.name ?? ''))).filter(Boolean)
+        : undefined;
+      const kind = classifySmartHomeKind({
+        name,
+        model: deviceType,
+        capabilities: traits,
+      });
+      devices.push({
+        resourceId,
+        name,
+        ...(deviceType ? { deviceType } : {}),
+        ...(room ? { room } : {}),
+        kind,
+        ...(traits && traits.length > 0 ? { traits } : {}),
+      });
+    }
+
+    return { structureId, structureName, devices };
+  }
+
+  private async executeViaGoogleHome(
+    kind: SmartHomeDeviceKind,
+    req: SmartHomeControlRequest
+  ): Promise<SmartHomeControlResult | null> {
+    const config = await this.loadConfig();
+    const ghRaw = config.googleHome;
+    const dev = ghRaw?.devices.find((d) => d.kind === kind);
+    if (!ghRaw || !dev) return null;
+
+    try {
+      const gh = await this.ensureGoogleHomeToken(ghRaw);
+      if (req.action === 'status') {
+        const states = await this.callGoogleHomeMcp(gh.accessToken, 'list_home_states', {
+          ...(gh.structureId ? { structure_id: gh.structureId } : {}),
+          resource_ids: [dev.resourceId],
+        });
+        const text =
+          typeof states === 'string'
+            ? states
+            : JSON.stringify(states ?? {}).slice(0, 220);
+        return {
+          ok: true,
+          summary: `${dev.name} (Google Home): ${text}`,
+        };
+      }
+
+      const commandMap: Partial<Record<SmartHomeActionKind, { trait: string; command: string; params?: Record<string, unknown>; tr: string }>> = {
+        turn_on: { trait: 'OnOff', command: 'On', tr: 'açıldı' },
+        turn_off: { trait: 'OnOff', command: 'Off', tr: 'kapatıldı' },
+        start: { trait: 'OperationalState', command: 'Start', tr: 'başlatıldı' },
+        pause: { trait: 'OperationalState', command: 'Pause', tr: 'duraklatıldı' },
+        resume: { trait: 'OperationalState', command: 'Resume', tr: 'devam ettirildi' },
+        stop: { trait: 'OperationalState', command: 'Stop', tr: 'durduruldu' },
+        clean: { trait: 'OperationalState', command: 'Start', tr: 'temizleme başlatıldı' },
+      };
+      const mapped = commandMap[req.action];
+      if (!mapped) {
+        return { ok: false, summary: `${dev.name} için bu komut Google Home üzerinden desteklenmiyor.` };
+      }
+      await this.callGoogleHomeMcp(gh.accessToken, 'run_home_actions', {
+        ...(gh.structureId ? { structure_id: gh.structureId } : {}),
+        actions: [
+          {
+            resource_id: dev.resourceId,
+            trait: mapped.trait,
+            command: mapped.command,
+            ...(mapped.params ? { parameters: mapped.params } : {}),
+          },
+        ],
+      });
+      return { ok: true, summary: `${dev.name} ${mapped.tr}.` };
+    } catch (err) {
+      return {
+        ok: false,
+        summary: `${dev.name} (Google Home) komutu çalıştırılamadı: ${err instanceof Error ? err.message : 'bağlantı hatası'}.`,
+      };
+    }
   }
 
   /* ------------------------------------------------------------------------ */
@@ -2220,27 +2778,47 @@ export class HeySovraSmartHomeController {
   private async executeHomeStatus(): Promise<SmartHomeControlResult> {
     const config = await this.loadConfig();
     const tasks: Array<Promise<string | null>> = [];
+    const coveredKinds = new Set<SmartHomeDeviceKind>();
 
     if (this.getVacuumStatusSummary) {
       tasks.push(this.getVacuumStatusSummary().catch(() => null));
     }
     if (config.xiaomi?.devices.some((d) => d.kind === 'air_purifier')) {
+      coveredKinds.add('air_purifier');
       tasks.push(this.executeAirPurifier({ target: 'air_purifier', action: 'status' }).then((r) => r.summary).catch(() => null));
     }
     if (config.smartLife?.devices.some((d) => d.kind === 'cat_litter_box')) {
+      coveredKinds.add('cat_litter_box');
       tasks.push(this.executeCatLitterBox({ target: 'cat_litter_box', action: 'status' }).then((r) => r.summary).catch(() => null));
     }
     if (config.smartThings?.devices.some((d) => d.kind === 'refrigerator')) {
+      coveredKinds.add('refrigerator');
       tasks.push(this.executeRefrigerator({ target: 'refrigerator', action: 'status' }).then((r) => r.summary).catch(() => null));
     }
     if (config.haierHon?.devices.some((d) => d.kind === 'washer')) {
+      coveredKinds.add('washer');
       tasks.push(this.executeHaierOrBekoAppliance('washer', { target: 'washer', action: 'status' }).then((r) => r.summary).catch(() => null));
     }
     if (config.haierHon?.devices.some((d) => d.kind === 'dryer')) {
+      coveredKinds.add('dryer');
       tasks.push(this.executeHaierOrBekoAppliance('dryer', { target: 'dryer', action: 'status' }).then((r) => r.summary).catch(() => null));
     }
     if (config.bekoHomeWhiz?.devices.some((d) => d.kind === 'dishwasher')) {
+      coveredKinds.add('dishwasher');
       tasks.push(this.executeHaierOrBekoAppliance('dishwasher', { target: 'dishwasher', action: 'status' }).then((r) => r.summary).catch(() => null));
+    }
+    if (config.googleHome?.devices.length) {
+      const ghKinds = new Set<SmartHomeDeviceKind>();
+      for (const dev of config.googleHome.devices) {
+        if (!coveredKinds.has(dev.kind) && !ghKinds.has(dev.kind)) {
+          ghKinds.add(dev.kind);
+          tasks.push(
+            this.executeViaGoogleHome(dev.kind, { target: 'all', action: 'status' })
+              .then((r) => r?.summary ?? null)
+              .catch(() => null)
+          );
+        }
+      }
     }
 
     if (tasks.length === 0) {
@@ -2333,9 +2911,11 @@ export class HeySovraSmartHomeController {
     const config = await this.loadConfig();
     const dev = config.xiaomi?.devices.find((d) => d.kind === 'air_purifier');
     if (!dev) {
+      const ghFallback = await this.executeViaGoogleHome('air_purifier', req);
+      if (ghFallback) return ghFallback;
       return {
         ok: false,
-        summary: 'Xiaomi hava temizleyici henüz bağlı değil; ayarlardan Xiaomi hesabını eşleştirebilirsin.',
+        summary: 'Xiaomi hava temizleyici henüz bağlı değil; ayarlardan Xiaomi QR veya Google Home ile bağlayabilirsin.',
       };
     }
 
@@ -2473,9 +3053,11 @@ export class HeySovraSmartHomeController {
       sl?.devices.find((d) => d.kind === 'cat_litter_box') ??
       sl?.devices.find((d) => /kedi|tuvalet|kum|litter|cat/i.test(d.name));
     if (!sl || !dev) {
+      const ghFallback = await this.executeViaGoogleHome('cat_litter_box', req);
+      if (ghFallback) return ghFallback;
       return {
         ok: false,
-        summary: 'Akıllı kedi tuvaleti henüz bağlı değil; ayarlardan Smart Life QR ile eşleştirebilirsin.',
+        summary: 'Akıllı kedi tuvaleti henüz bağlı değil; ayarlardan Smart Life QR veya Google Home ile bağlayabilirsin.',
       };
     }
 
@@ -2602,7 +3184,7 @@ export class HeySovraSmartHomeController {
         summary: `${icsee.name} iCSee Home uygulamasından yönetiliyor; telefonunda iCSee Home uygulamasını açıyorum.`,
         data: {
           fallbackPhoneApp: {
-            packageName: icsee.appPackage || 'com.xm.csee',
+            packageName: icsee.appPackage || 'com.jf.jlink',
             appName: 'iCSee Home',
             portions,
           },
@@ -2626,9 +3208,11 @@ export class HeySovraSmartHomeController {
     const stRaw = config.smartThings;
     const dev = stRaw?.devices.find((d) => d.kind === 'refrigerator') ?? stRaw?.devices[0];
     if (!stRaw || !dev) {
+      const ghFallback = await this.executeViaGoogleHome('refrigerator', req);
+      if (ghFallback) return ghFallback;
       return {
         ok: false,
-        summary: 'Samsung buzdolabı henüz bağlı değil; ayarlardan SmartThings hesabını bağlayabilirsin.',
+        summary: 'Samsung buzdolabı henüz bağlı değil; ayarlardan SmartThings veya Google Home ile bağlayabilirsin.',
       };
     }
 
@@ -2787,6 +3371,9 @@ export class HeySovraSmartHomeController {
       return this.executeBekoAppliance(config.bekoHomeWhiz, bekoDev, req);
     }
 
+    const ghFallback = await this.executeViaGoogleHome(kind, req);
+    if (ghFallback) return ghFallback;
+
     const labelMap = {
       washer: 'Haier çamaşır makinesi',
       dryer: 'Haier kurutma makinesi',
@@ -2795,7 +3382,7 @@ export class HeySovraSmartHomeController {
     const providerHint = kind === 'dishwasher' ? 'Beko HomeWhiz' : 'Haier hOn';
     return {
       ok: false,
-      summary: `${labelMap[kind]} henüz bağlı değil; ayarlardan ${providerHint} hesabını bağlayabilirsin.`,
+      summary: `${labelMap[kind]} henüz bağlı değil; ayarlardan Google Home veya ${providerHint} hesabını bağlayabilirsin.`,
     };
   }
 

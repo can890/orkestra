@@ -21,6 +21,7 @@ import type {
   HeySovraSmartHomePublicState,
   HeySovraSmartHomeQrPollOutput,
   HeySovraSmartHomeQrStartOutput,
+  HeySovraSmartHomeStartGoogleOAuthOutput,
   HeySovraVacuumActionInput,
   HeySovraVacuumActionOutput,
   HeySovraVacuumConfigSummary,
@@ -190,6 +191,18 @@ export const heySovraUiContract = defineContract({
     output: z.custom<HeySovraSmartHomeQrStartOutput>(),
   }),
   smartHomePollQr: procedure({
+    input: z.object({ sessionId: z.string() }),
+    output: z.custom<HeySovraSmartHomeQrPollOutput>(),
+  }),
+  smartHomeStartGoogleHomeOAuth: procedure({
+    input: z.object({
+      clientId: z.string(),
+      clientSecret: z.string(),
+      redirectPort: z.number().int().optional(),
+    }),
+    output: z.custom<HeySovraSmartHomeStartGoogleOAuthOutput>(),
+  }),
+  smartHomePollGoogleHomeOAuth: procedure({
     input: z.object({ sessionId: z.string() }),
     output: z.custom<HeySovraSmartHomeQrPollOutput>(),
   }),

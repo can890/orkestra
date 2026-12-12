@@ -55,6 +55,8 @@ import {
   type HeySovraSmartHomeQrPollInput,
   type HeySovraSmartHomeQrPollOutput,
   type HeySovraSmartHomeQrStartOutput,
+  type HeySovraSmartHomeStartGoogleOAuthInput,
+  type HeySovraSmartHomeStartGoogleOAuthOutput,
   type HeySovraSmartHomeStartSmartLifeQrInput,
   type HeySovraVacuumActionInput,
   type HeySovraVacuumActionOutput,
@@ -2483,6 +2485,31 @@ export class HeySovraService {
 
   async smartHomePollQr(input: HeySovraSmartHomeQrPollInput): Promise<HeySovraSmartHomeQrPollOutput> {
     const res = await this.commandHub.ecosystemActions.smartHome.pollQrPairing(input.sessionId);
+    return {
+      status: res.status,
+      ...(res.error ? { error: res.error } : {}),
+      ...(res.devices ? { devices: [...res.devices] } : {}),
+      ...(res.state
+        ? {
+            state: {
+              providers: [...res.state.providers],
+              devices: [...res.state.devices],
+            },
+          }
+        : {}),
+    };
+  }
+
+  async smartHomeStartGoogleHomeOAuth(
+    input: HeySovraSmartHomeStartGoogleOAuthInput
+  ): Promise<HeySovraSmartHomeStartGoogleOAuthOutput> {
+    return this.commandHub.ecosystemActions.smartHome.startGoogleHomeOAuth(input);
+  }
+
+  async smartHomePollGoogleHomeOAuth(
+    input: HeySovraSmartHomeQrPollInput
+  ): Promise<HeySovraSmartHomeQrPollOutput> {
+    const res = await this.commandHub.ecosystemActions.smartHome.pollGoogleHomeOAuth(input.sessionId);
     return {
       status: res.status,
       ...(res.error ? { error: res.error } : {}),

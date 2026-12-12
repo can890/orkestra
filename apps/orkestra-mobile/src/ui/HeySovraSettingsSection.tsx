@@ -187,6 +187,7 @@ export function HeySovraSettingsSection(props: {
   const vacuumPollRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
   type SmartHomeProviderId =
+    | 'google_home'
     | 'xiaomi'
     | 'smart_life'
     | 'smartthings'
@@ -219,6 +220,14 @@ export function HeySovraSettingsSection(props: {
     sessionId: string;
     qrDataUrl: string;
     loginUrl?: string;
+    status: string;
+  } | null>(null);
+  const [ghClientId, setGhClientId] = useState('');
+  const [ghClientSecret, setGhClientSecret] = useState('');
+  const [ghOAuthSession, setGhOAuthSession] = useState<{
+    sessionId: string;
+    authUrl: string;
+    redirectUri: string;
     status: string;
   } | null>(null);
   const [slUserCode, setSlUserCode] = useState('');
@@ -530,6 +539,74 @@ export function HeySovraSettingsSection(props: {
         summary: string;
       };
       setSmartHomeNote({ tone: res.ok ? 'ok' : 'error', text: res.summary });
+    } catch (cause) {
+      setSmartHomeNote({ tone: 'error', text: describeCallError(cause) });
+    } finally {
+      setSmartHomeBusy(false);
+    }
+  }
+
+  async function startGoogleHomeOAuth(): Promise<void> {
+    if (!canSyncRemote || smartHomeBusy) return;
+    triggerHaptic('light');
+    stopSmartHomePolling();
+    setSmartHomeQr(null);
+    setSmartHomeBusy(true);
+    setSmartHomeNote(null);
+    try {
+      const res = (await callHeySovra('heySovra.smartHomeStartGoogleHomeOAuth', {
+        clientId: ghClientId.trim(),
+        clientSecret: ghClientSecret.trim(),
+      })) as
+        | { ok: true; sessionId: string; authUrl: string; redirectUri: string }
+        | { ok: false; error: string };
+      if (!res.ok) {
+        setSmartHomeNote({ tone: 'error', text: res.error });
+        return;
+      }
+      setGhOAuthSession({
+        sessionId: res.sessionId,
+        authUrl: res.authUrl,
+        redirectUri: res.redirectUri,
+        status: 'waiting',
+      });
+      setSmartHomeNote({
+        tone: 'ok',
+        text: 'Google ile giriş hazır. Mac tarayıcısında veya aşağıdaki düğmeyle Gmail onayı ver; onaylayınca cihazlar otomatik eklenecek.',
+      });
+      openExternalUrlSafe(res.authUrl);
+      smartHomePollRef.current = setInterval(() => {
+        void callHeySovra('heySovra.smartHomePollGoogleHomeOAuth', { sessionId: res.sessionId })
+          .then((raw) => {
+            const poll = raw as {
+              status: string;
+              error?: string;
+              devices?: unknown[];
+              state?: SmartHomePublicState;
+            };
+            if (poll.status === 'completed') {
+              stopSmartHomePolling();
+              setGhOAuthSession(null);
+              setSmartHomeSetup(null);
+              setGhClientSecret('');
+              if (poll.state) setSmartHomeState(poll.state);
+              setSmartHomeNote({
+                tone: 'ok',
+                text: `Google Home Gmail ile bağlandı (${poll.devices?.length ?? 0} cihaz).`,
+              });
+            } else if (poll.status === 'expired' || poll.status === 'error') {
+              stopSmartHomePolling();
+              setGhOAuthSession(null);
+              setSmartHomeNote({
+                tone: 'error',
+                text: poll.error || 'Google Home girişi tamamlanamadı.',
+              });
+            } else {
+              setGhOAuthSession((prev) => (prev ? { ...prev, status: poll.status } : prev));
+            }
+          })
+          .catch(() => {});
+      }, 2_000);
     } catch (cause) {
       setSmartHomeNote({ tone: 'error', text: describeCallError(cause) });
     } finally {
@@ -1215,13 +1292,63 @@ export function HeySovraSettingsSection(props: {
                             }
                           }}
                         >
-                          {p.provider === 'xiaomi' ? 'QR ile bağla' : 'Bağla'}
+                          {p.provider === 'google_home'
+                            ? 'Gmail ile bağla'
+                            : p.provider === 'xiaomi'
+                              ? 'QR ile bağla'
+                              : 'Bağla'}
                         </Button>
                       )}
                     </div>
 
+                    {smartHomeSetup === 'google_home' && p.provider === 'google_home' && !p.connected ? (
+                      <div className="set-vacuum-manual">
+                        <p className="set-note">
+                          Tek Gmail hesabıyla Google Home’daki tüm cihazları bağlar. Google Cloud OAuth
+                          bilgilerini girip Gmail ile onayla; yönlendirme adresi yerel bilgisayar
+                          üzerinden tamamlanır (Google Home Premium Advanced hesabı gerekir).
+                        </p>
+                        <input
+                          className="set-vacuum-input"
+                          type="text"
+                          value={ghClientId}
+                          onChange={(e) => setGhClientId(e.target.value)}
+                          placeholder="Google OAuth Client ID"
+                        />
+                        <input
+                          className="set-vacuum-input"
+                          type="password"
+                          value={ghClientSecret}
+                          onChange={(e) => setGhClientSecret(e.target.value)}
+                          placeholder="Google OAuth Client Secret"
+                        />
+                        <div className="set-vacuum-actions">
+                          <Button
+                            variant="secondary"
+                            size="sm"
+                            disabled={smartHomeBusy || !ghClientId.trim() || !ghClientSecret.trim()}
+                            onClick={() => void startGoogleHomeOAuth()}
+                          >
+                            Google ile Giriş Yap
+                          </Button>
+                          {ghOAuthSession ? (
+                            <Button
+                              variant="ghost"
+                              size="sm"
+                              onClick={() => openExternalUrlSafe(ghOAuthSession.authUrl)}
+                            >
+                              Giriş sayfasını tekrar aç
+                            </Button>
+                          ) : null}
+                        </div>
+                      </div>
+                    ) : null}
+
                     {smartHomeSetup === 'smart_life' && p.provider === 'smart_life' && !p.connected ? (
                       <div className="set-vacuum-manual">
+                        <p className="set-note">
+                          Smart Life hesabın Gmail ile bağlı olsa bile şifresiz QR ile çalışır.
+                        </p>
                         <input
                           className="set-vacuum-input"
                           type="text"
@@ -1242,6 +1369,19 @@ export function HeySovraSettingsSection(props: {
 
                     {smartHomeSetup === 'smartthings' && p.provider === 'smartthings' && !p.connected ? (
                       <div className="set-vacuum-manual">
+                        <p className="set-note">
+                          Samsung hesabın Gmail ile bağlıysa önce tarayıcıda Google ile giriş yap,
+                          oluşturduğun erişim anahtarını aşağıya yapıştır.
+                        </p>
+                        <div className="set-vacuum-actions">
+                          <Button
+                            variant="secondary"
+                            size="sm"
+                            onClick={() => openExternalUrlSafe('https://account.smartthings.com/tokens')}
+                          >
+                            Google ile Samsung’u Aç
+                          </Button>
+                        </div>
                         <input
                           className="set-vacuum-input"
                           type="password"
@@ -1268,12 +1408,17 @@ export function HeySovraSettingsSection(props: {
 
                     {smartHomeSetup === 'haier_hon' && p.provider === 'haier_hon' && !p.connected ? (
                       <div className="set-vacuum-manual">
+                        <p className="set-note">
+                          hOn dış uygulamalara Google girişini açmıyor. Gmail’le bağlıysan yukarıdan
+                          Google Home’u kullan ya da hOn uygulamasında bir kez Şifremi unuttum ile aynı
+                          Gmail’e şifre belirle (Google girişin bozulmaz).
+                        </p>
                         <input
                           className="set-vacuum-input"
                           type="email"
                           value={honEmail}
                           onChange={(e) => setHonEmail(e.target.value)}
-                          placeholder="hOn e-posta"
+                          placeholder="hOn e-posta (Gmail adresin)"
                         />
                         <input
                           className="set-vacuum-input"
@@ -1301,12 +1446,17 @@ export function HeySovraSettingsSection(props: {
 
                     {smartHomeSetup === 'beko_homewhiz' && p.provider === 'beko_homewhiz' && !p.connected ? (
                       <div className="set-vacuum-manual">
+                        <p className="set-note">
+                          HomeWhiz dış uygulamalara Google girişini açmıyor. Gmail’le bağlıysan
+                          yukarıdan Google Home’u kullan ya da HomeWhiz uygulamasında bir kez Şifremi
+                          unuttum ile aynı Gmail’e şifre belirle (Google girişin bozulmaz).
+                        </p>
                         <input
                           className="set-vacuum-input"
                           type="email"
                           value={bekoEmail}
                           onChange={(e) => setBekoEmail(e.target.value)}
-                          placeholder="HomeWhiz e-posta"
+                          placeholder="HomeWhiz e-posta (Gmail adresin)"
                         />
                         <input
                           className="set-vacuum-input"

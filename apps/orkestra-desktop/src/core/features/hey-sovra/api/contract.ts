@@ -618,6 +618,7 @@ export const heySovraVacuumActionOutputSchema = z.object({
 export type HeySovraVacuumActionOutput = z.infer<typeof heySovraVacuumActionOutputSchema>;
 
 export const heySovraSmartHomeProviderIdSchema = z.enum([
+  'google_home',
   'xiaomi',
   'smart_life',
   'smartthings',
@@ -742,6 +743,32 @@ export const heySovraSmartHomeConfigureIcseeInputSchema = z.object({
 });
 export type HeySovraSmartHomeConfigureIcseeInput = z.infer<
   typeof heySovraSmartHomeConfigureIcseeInputSchema
+>;
+
+export const heySovraSmartHomeStartGoogleOAuthInputSchema = z.object({
+  clientId: z.string().min(8).max(512),
+  clientSecret: z.string().min(6).max(512),
+  redirectPort: z.number().int().min(1025).max(65535).optional(),
+});
+export type HeySovraSmartHomeStartGoogleOAuthInput = z.infer<
+  typeof heySovraSmartHomeStartGoogleOAuthInputSchema
+>;
+
+export const heySovraSmartHomeStartGoogleOAuthOutputSchema = z.union([
+  z.object({
+    ok: z.literal(true),
+    sessionId: z.string(),
+    authUrl: z.string(),
+    redirectUri: z.string(),
+    expiresAt: z.number(),
+  }),
+  z.object({
+    ok: z.literal(false),
+    error: z.string(),
+  }),
+]);
+export type HeySovraSmartHomeStartGoogleOAuthOutput = z.infer<
+  typeof heySovraSmartHomeStartGoogleOAuthOutputSchema
 >;
 
 export const heySovraSmartHomeDisconnectProviderInputSchema = z.object({
@@ -921,6 +948,14 @@ export const heySovraContract = defineContract({
     output: heySovraSmartHomeQrStartOutputSchema,
   }),
   smartHomePollQr: procedure({
+    input: heySovraSmartHomeQrPollInputSchema,
+    output: heySovraSmartHomeQrPollOutputSchema,
+  }),
+  smartHomeStartGoogleHomeOAuth: procedure({
+    input: heySovraSmartHomeStartGoogleOAuthInputSchema,
+    output: heySovraSmartHomeStartGoogleOAuthOutputSchema,
+  }),
+  smartHomePollGoogleHomeOAuth: procedure({
     input: heySovraSmartHomeQrPollInputSchema,
     output: heySovraSmartHomeQrPollOutputSchema,
   }),

@@ -694,6 +694,9 @@ function SmartHomeSection({ disabled }: { disabled: boolean }) {
 
   const [smartLifeCode, setSmartLifeCode] = useState('');
   const [stToken, setStToken] = useState('');
+  const [ghClientId, setGhClientId] = useState('');
+  const [ghClientSecret, setGhClientSecret] = useState('');
+  const [ghAuthUrl, setGhAuthUrl] = useState<string | null>(null);
   const [haierEmail, setHaierEmail] = useState('');
   const [haierPassword, setHaierPassword] = useState('');
   const [bekoUser, setBekoUser] = useState('');
@@ -822,6 +825,61 @@ function SmartHomeSection({ disabled }: { disabled: boolean }) {
         status: 'waiting',
       });
       startQrPolling('smart_life', res.sessionId);
+    } finally {
+      if (mountedRef.current) setBusy(false);
+    }
+  };
+
+  const startGoogleHomeOAuth = async () => {
+    setBusy(true);
+    setFeedback(null);
+    try {
+      const client = await getHeySovraClient();
+      const res = await client.smartHomeStartGoogleHomeOAuth({
+        clientId: ghClientId.trim(),
+        clientSecret: ghClientSecret.trim(),
+      });
+      if (!mountedRef.current) return;
+      if (!res.ok) {
+        setFeedback({ tone: 'error', text: res.error });
+        return;
+      }
+      setGhAuthUrl(res.authUrl);
+      window.open(res.authUrl, '_blank', 'noopener,noreferrer');
+      setFeedback({
+        tone: 'ok',
+        text: 'Tarayıcıda Google giriş ekranı açıldı; Gmail hesabını seçip onayladıktan sonra cihazlar otomatik eklenecek.',
+      });
+      stopPolling();
+      pollTimerRef.current = window.setInterval(() => {
+        void getHeySovraClient().then(async (c) => {
+          try {
+            const poll = await c.smartHomePollGoogleHomeOAuth({ sessionId: res.sessionId });
+            if (!mountedRef.current) return;
+            if (poll.status === 'completed') {
+              stopPolling();
+              setGhAuthUrl(null);
+              setGhClientSecret('');
+              setActiveSetup(null);
+              if (poll.state) setState(poll.state);
+              else void refreshState();
+              setFeedback({
+                tone: 'ok',
+                text: `Google Home bağlandı (${poll.devices?.length ?? 0} cihaz bulundu).`,
+              });
+            } else if (poll.status === 'expired' || poll.status === 'error') {
+              stopPolling();
+              setGhAuthUrl(null);
+              setFeedback({
+                tone: 'error',
+                text: poll.error || 'Google Home girişi tamamlanamadı.',
+              });
+            }
+          } catch {
+            // Geçici hata; sonraki turda yeniden dene
+          }
+        });
+      }, 2_000);
     } finally {
       if (mountedRef.current) setBusy(false);
     }
@@ -1104,97 +1162,168 @@ function SmartHomeSection({ disabled }: { disabled: boolean }) {
                 </div>
               </div>
 
+              {activeSetup === 'google_home' && p.provider === 'google_home' && !p.connected && (
+                <div className="space-y-2 pt-1">
+                  <p className="text-xs text-muted-foreground">
+                    Google Home uygulamasına bağlı tüm cihazlarını (Beko, Haier, Samsung, Xiaomi, Smart Life) tek Gmail ile bağlar. Google Cloud OAuth bilgilerini girip Google ile Giriş Yap’a bas.
+                  </p>
+                  <div className="flex flex-col gap-2 sm:flex-row">
+                    <input
+                      type="text"
+                      value={ghClientId}
+                      onChange={(e) => setGhClientId(e.target.value)}
+                      placeholder="Google OAuth Client ID"
+                      className="flex-1 rounded-md border border-border bg-background px-2.5 py-1.5 text-sm"
+                    />
+                    <input
+                      type="password"
+                      value={ghClientSecret}
+                      onChange={(e) => setGhClientSecret(e.target.value)}
+                      placeholder="Google OAuth Client Secret"
+                      className="flex-1 rounded-md border border-border bg-background px-2.5 py-1.5 text-sm"
+                    />
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      disabled={busy || ghClientId.trim().length < 8 || ghClientSecret.trim().length < 6}
+                      onClick={() => void startGoogleHomeOAuth()}
+                    >
+                      Google ile Giriş Yap
+                    </Button>
+                  </div>
+                  {ghAuthUrl && (
+                    <a
+                      href={ghAuthUrl}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="inline-block text-xs underline"
+                    >
+                      Tarayıcı açılmadıysa Google giriş sayfasını buradan aç
+                    </a>
+                  )}
+                </div>
+              )}
+
               {activeSetup === 'smart_life' && p.provider === 'smart_life' && !p.connected && (
-                <div className="flex flex-col gap-2 pt-1 sm:flex-row">
-                  <input
-                    type="text"
-                    value={smartLifeCode}
-                    onChange={(e) => setSmartLifeCode(e.target.value)}
-                    placeholder="Smart Life Kullanıcı Kodu (Ben → Ayarlar → Hesap)"
-                    className="flex-1 rounded-md border border-border bg-background px-2.5 py-1.5 text-sm"
-                  />
-                  <Button
-                    variant="secondary"
-                    size="sm"
-                    disabled={busy || smartLifeCode.trim().length < 4}
-                    onClick={() => void startSmartLifeQr()}
-                  >
-                    QR Oluştur
-                  </Button>
+                <div className="space-y-1.5 pt-1">
+                  <p className="text-xs text-muted-foreground">
+                    Gmail ile bağlı hesaplarda da şifresiz QR ile çalışır.
+                  </p>
+                  <div className="flex flex-col gap-2 sm:flex-row">
+                    <input
+                      type="text"
+                      value={smartLifeCode}
+                      onChange={(e) => setSmartLifeCode(e.target.value)}
+                      placeholder="Smart Life Kullanıcı Kodu (Ben → Ayarlar → Hesap)"
+                      className="flex-1 rounded-md border border-border bg-background px-2.5 py-1.5 text-sm"
+                    />
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      disabled={busy || smartLifeCode.trim().length < 4}
+                      onClick={() => void startSmartLifeQr()}
+                    >
+                      QR Oluştur
+                    </Button>
+                  </div>
                 </div>
               )}
 
               {activeSetup === 'smartthings' && p.provider === 'smartthings' && !p.connected && (
-                <div className="flex flex-col gap-2 pt-1 sm:flex-row">
-                  <input
-                    type="password"
-                    value={stToken}
-                    onChange={(e) => setStToken(e.target.value)}
-                    placeholder="SmartThings erişim tokenı"
-                    className="flex-1 rounded-md border border-border bg-background px-2.5 py-1.5 text-sm"
-                  />
-                  <Button
-                    variant="secondary"
-                    size="sm"
-                    disabled={busy || stToken.trim().length < 8}
-                    onClick={() => void connectSmartThings()}
-                  >
-                    Bağlan
-                  </Button>
+                <div className="space-y-2 pt-1">
+                  <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+                    <span>Samsung hesabın Gmail ile bağlıysa tarayıcıda Google ile giriş yapıp token oluştur:</span>
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      onClick={() =>
+                        window.open('https://account.smartthings.com/tokens', '_blank', 'noopener,noreferrer')
+                      }
+                    >
+                      Google ile Samsung’u Aç
+                    </Button>
+                  </div>
+                  <div className="flex flex-col gap-2 sm:flex-row">
+                    <input
+                      type="password"
+                      value={stToken}
+                      onChange={(e) => setStToken(e.target.value)}
+                      placeholder="SmartThings erişim tokenı"
+                      className="flex-1 rounded-md border border-border bg-background px-2.5 py-1.5 text-sm"
+                    />
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      disabled={busy || stToken.trim().length < 8}
+                      onClick={() => void connectSmartThings()}
+                    >
+                      Bağlan
+                    </Button>
+                  </div>
                 </div>
               )}
 
               {activeSetup === 'haier_hon' && p.provider === 'haier_hon' && !p.connected && (
-                <div className="flex flex-col gap-2 pt-1 sm:flex-row">
-                  <input
-                    type="email"
-                    value={haierEmail}
-                    onChange={(e) => setHaierEmail(e.target.value)}
-                    placeholder="hOn e-posta"
-                    className="flex-1 rounded-md border border-border bg-background px-2.5 py-1.5 text-sm"
-                  />
-                  <input
-                    type="password"
-                    value={haierPassword}
-                    onChange={(e) => setHaierPassword(e.target.value)}
-                    placeholder="hOn şifre"
-                    className="flex-1 rounded-md border border-border bg-background px-2.5 py-1.5 text-sm"
-                  />
-                  <Button
-                    variant="secondary"
-                    size="sm"
-                    disabled={busy || !haierEmail.trim() || !haierPassword}
-                    onClick={() => void connectHaierHon()}
-                  >
-                    Giriş yap
-                  </Button>
+                <div className="space-y-1.5 pt-1">
+                  <p className="text-xs text-muted-foreground">
+                    Hesabın Gmail ile açıldıysa ya yukarıdan Google Home ile bağla, ya da hOn uygulamasında “Şifremi unuttum” diyerek aynı Gmail adresine bir hesap şifresi tanımla.
+                  </p>
+                  <div className="flex flex-col gap-2 sm:flex-row">
+                    <input
+                      type="email"
+                      value={haierEmail}
+                      onChange={(e) => setHaierEmail(e.target.value)}
+                      placeholder="hOn e-posta (Gmail adresin)"
+                      className="flex-1 rounded-md border border-border bg-background px-2.5 py-1.5 text-sm"
+                    />
+                    <input
+                      type="password"
+                      value={haierPassword}
+                      onChange={(e) => setHaierPassword(e.target.value)}
+                      placeholder="hOn şifre"
+                      className="flex-1 rounded-md border border-border bg-background px-2.5 py-1.5 text-sm"
+                    />
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      disabled={busy || !haierEmail.trim() || !haierPassword}
+                      onClick={() => void connectHaierHon()}
+                    >
+                      Giriş yap
+                    </Button>
+                  </div>
                 </div>
               )}
 
               {activeSetup === 'beko_homewhiz' && p.provider === 'beko_homewhiz' && !p.connected && (
-                <div className="flex flex-col gap-2 pt-1 sm:flex-row">
-                  <input
-                    type="email"
-                    value={bekoUser}
-                    onChange={(e) => setBekoUser(e.target.value)}
-                    placeholder="HomeWhiz e-posta"
-                    className="flex-1 rounded-md border border-border bg-background px-2.5 py-1.5 text-sm"
-                  />
-                  <input
-                    type="password"
-                    value={bekoPassword}
-                    onChange={(e) => setBekoPassword(e.target.value)}
-                    placeholder="HomeWhiz şifre"
-                    className="flex-1 rounded-md border border-border bg-background px-2.5 py-1.5 text-sm"
-                  />
-                  <Button
-                    variant="secondary"
-                    size="sm"
-                    disabled={busy || !bekoUser.trim() || !bekoPassword}
-                    onClick={() => void connectBekoHomeWhiz()}
-                  >
-                    Giriş yap
-                  </Button>
+                <div className="space-y-1.5 pt-1">
+                  <p className="text-xs text-muted-foreground">
+                    Hesabın Gmail ile açıldıysa ya yukarıdan Google Home ile bağla, ya da HomeWhiz uygulamasında “Şifremi unuttum” diyerek aynı Gmail adresine bir şifre tanımla.
+                  </p>
+                  <div className="flex flex-col gap-2 sm:flex-row">
+                    <input
+                      type="email"
+                      value={bekoUser}
+                      onChange={(e) => setBekoUser(e.target.value)}
+                      placeholder="HomeWhiz e-posta (Gmail adresin)"
+                      className="flex-1 rounded-md border border-border bg-background px-2.5 py-1.5 text-sm"
+                    />
+                    <input
+                      type="password"
+                      value={bekoPassword}
+                      onChange={(e) => setBekoPassword(e.target.value)}
+                      placeholder="HomeWhiz şifre"
+                      className="flex-1 rounded-md border border-border bg-background px-2.5 py-1.5 text-sm"
+                    />
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      disabled={busy || !bekoUser.trim() || !bekoPassword}
+                      onClick={() => void connectBekoHomeWhiz()}
+                    >
+                      Giriş yap
+                    </Button>
+                  </div>
                 </div>
               )}
             </div>

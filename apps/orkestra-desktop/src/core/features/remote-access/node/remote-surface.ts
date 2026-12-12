@@ -39,6 +39,7 @@ import {
   heySovraSmartHomeConnectSmartThingsInputSchema,
   heySovraSmartHomeDisconnectProviderInputSchema,
   heySovraSmartHomeQrPollInputSchema,
+  heySovraSmartHomeStartGoogleOAuthInputSchema,
   heySovraSmartHomeStartSmartLifeQrInputSchema,
   heySovraVacuumActionInputSchema,
   heySovraVacuumQrPollInputSchema,
@@ -1875,6 +1876,10 @@ export const REMOTE_ALLOWED_PROCEDURES: Readonly<Record<string, Guard | null>> =
   'heySovra.smartHomeStartXiaomiQr': guardWith(heySovraCaptureContextRemoteInput),
   'heySovra.smartHomeStartSmartLifeQr': guardWith(heySovraSmartHomeStartSmartLifeQrInputSchema.strict()),
   'heySovra.smartHomePollQr': guardWith(heySovraSmartHomeQrPollInputSchema.strict()),
+  'heySovra.smartHomeStartGoogleHomeOAuth': guardWith(
+    heySovraSmartHomeStartGoogleOAuthInputSchema.strict()
+  ),
+  'heySovra.smartHomePollGoogleHomeOAuth': guardWith(heySovraSmartHomeQrPollInputSchema.strict()),
   'heySovra.smartHomeConnectSmartThings': guardWith(heySovraSmartHomeConnectSmartThingsInputSchema.strict()),
   'heySovra.smartHomeConnectHaierHon': guardWith(heySovraSmartHomeConnectHaierHonInputSchema.strict()),
   'heySovra.smartHomeConnectBekoHomeWhiz': guardWith(heySovraSmartHomeConnectBekoHomeWhizInputSchema.strict()),

@@ -29,6 +29,7 @@ export {
   type HeySovraSmartHomePublicState,
   type HeySovraSmartHomeQrPollOutput,
   type HeySovraSmartHomeQrStartOutput,
+  type HeySovraSmartHomeStartGoogleOAuthOutput,
   type HeySovraVacuumActionInput,
   type HeySovraVacuumActionOutput,
   type HeySovraVacuumConfigSummary,

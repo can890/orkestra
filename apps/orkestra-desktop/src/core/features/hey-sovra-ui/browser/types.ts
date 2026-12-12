@@ -209,12 +209,26 @@ export type HeySovraVacuumActionOutput = {
 };
 
 export type HeySovraSmartHomeProviderId =
+  | 'google_home'
   | 'xiaomi'
   | 'smart_life'
   | 'smartthings'
   | 'haier_hon'
   | 'beko_homewhiz'
   | 'icsee';
+
+export type HeySovraSmartHomeStartGoogleOAuthOutput =
+  | {
+      ok: true;
+      sessionId: string;
+      authUrl: string;
+      redirectUri: string;
+      expiresAt: number;
+    }
+  | {
+      ok: false;
+      error: string;
+    };
 
 export type HeySovraSmartHomeDeviceKind =
   | 'air_purifier'

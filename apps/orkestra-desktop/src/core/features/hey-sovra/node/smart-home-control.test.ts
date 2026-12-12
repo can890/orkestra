@@ -419,9 +419,122 @@ describe('HeySovraSmartHomeController integrations', () => {
     const feed = await controller.execute({ target: 'pet_feeder', action: 'feed', portions: 2 });
     expect(feed.ok).toBe(true);
     expect(feed.data?.fallbackPhoneApp).toMatchObject({
-      packageName: 'com.xm.csee',
+      packageName: 'com.jf.jlink',
       portions: 2,
     });
+  });
+
+  it('connects Google Home via loopback Gmail OAuth and controls devices over MCP fallback', async () => {
+    const mcpCalls: Array<{ name: string; args: Record<string, unknown> }> = [];
+    const fetchFn = vi.fn(async (url: string, init?: RequestInit) => {
+      if (url.includes('oauth2.googleapis.com/token')) {
+        return new Response(
+          JSON.stringify({
+            access_token: 'gh-access-1',
+            refresh_token: 'gh-refresh-1',
+            expires_in: 3600,
+          }),
+          { status: 200 }
+        );
+      }
+      if (url.includes('googleapis.com/oauth2/v2/userinfo')) {
+        return new Response(JSON.stringify({ email: 'selim@gmail.com' }), { status: 200 });
+      }
+      if (url.includes('home.googleapis.com/mcp')) {
+        const body = JSON.parse(String(init?.body ?? '{}')) as {
+          params?: { name?: string; arguments?: Record<string, unknown> };
+        };
+        const name = body.params?.name ?? '';
+        const args = body.params?.arguments ?? {};
+        mcpCalls.push({ name, args });
+        if (name === 'list_homes') {
+          return new Response(
+            JSON.stringify({
+              jsonrpc: '2.0',
+              id: 1,
+              result: { structuredContent: { homes: [{ structure_id: 'home-1', name: 'Evim' }] } },
+            }),
+            { status: 200 }
+          );
+        }
+        if (name === 'list_home_resources') {
+          return new Response(
+            JSON.stringify({
+              jsonrpc: '2.0',
+              id: 1,
+              result: {
+                structuredContent: {
+                  resources: [
+                    { resource_id: 'dev-dw-1', name: 'Beko Bulaşık Makinesi', device_type: 'DISHWASHER' },
+                    { resource_id: 'dev-ap-1', name: 'Salon Hava Temizleyici', device_type: 'AIR_PURIFIER' },
+                  ],
+                },
+              },
+            }),
+            { status: 200 }
+          );
+        }
+        if (name === 'list_home_states') {
+          return new Response(
+            JSON.stringify({
+              jsonrpc: '2.0',
+              id: 1,
+              result: { content: [{ type: 'text', text: 'Çalışıyor, kalan 35 dk' }] },
+            }),
+            { status: 200 }
+          );
+        }
+        if (name === 'run_home_actions') {
+          return new Response(
+            JSON.stringify({ jsonrpc: '2.0', id: 1, result: { structuredContent: { ok: true } } }),
+            { status: 200 }
+          );
+        }
+      }
+      return new Response('{}', { status: 404 });
+    }) as unknown as typeof fetch;
+
+    const controller = new HeySovraSmartHomeController({ storePath, fetchFn });
+    const started = await controller.startGoogleHomeOAuth({
+      clientId: '12345.apps.googleusercontent.com',
+      clientSecret: 'g-secret-123',
+      redirectPort: 0,
+    });
+    expect(started.ok).toBe(true);
+    if (!started.ok) return;
+
+    const parsedAuth = new URL(started.authUrl);
+    const stateParam = parsedAuth.searchParams.get('state') ?? '';
+    expect(stateParam.length).toBeGreaterThan(8);
+
+    // Simüle edilen tarayıcı OAuth geri dönüşü (gerçek yerel loopback sunucuya)
+    const cbRes = await fetch(`${started.redirectUri}?code=test-auth-code&state=${encodeURIComponent(stateParam)}`);
+    expect(cbRes.status).toBe(200);
+
+    // Arka plandaki token + cihaz keşfinin tamamlanmasını bekle
+    let polled = await controller.pollGoogleHomeOAuth(started.sessionId);
+    for (let i = 0; i < 20 && polled.status !== 'completed' && polled.status !== 'error'; i++) {
+      await new Promise((r) => setTimeout(r, 25));
+      polled = await controller.pollGoogleHomeOAuth(started.sessionId);
+    }
+    expect(polled.status).toBe('completed');
+    expect(polled.devices).toHaveLength(2);
+
+    // Direkt Beko bağlı olmasa bile Google Home yedeğinden çalışmalı
+    const status = await controller.execute({ target: 'dishwasher', action: 'status' });
+    expect(status.ok).toBe(true);
+    expect(status.summary).toContain('Beko Bulaşık Makinesi');
+    expect(status.summary).toContain('35 dk');
+
+    const off = await controller.execute({ target: 'air_purifier', action: 'turn_off' });
+    expect(off.ok).toBe(true);
+    expect(off.summary).toContain('kapatıldı');
+    expect(mcpCalls.some((c) => c.name === 'run_home_actions')).toBe(true);
+
+    // Genel ev durumu da Google Home cihazlarını kapsamalı
+    const home = await controller.execute({ target: 'all', action: 'home_status' });
+    expect(home.ok).toBe(true);
+    expect(home.summary).toContain('Beko Bulaşık Makinesi');
   });
 });
 

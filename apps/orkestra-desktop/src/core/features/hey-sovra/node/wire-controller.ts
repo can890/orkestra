@@ -37,6 +37,8 @@ export function createHeySovraWireController(service: HeySovraService): Controll
     smartHomeStartXiaomiQr: () => service.smartHomeStartXiaomiQr(),
     smartHomeStartSmartLifeQr: (input) => service.smartHomeStartSmartLifeQr(input),
     smartHomePollQr: (input) => service.smartHomePollQr(input),
+    smartHomeStartGoogleHomeOAuth: (input) => service.smartHomeStartGoogleHomeOAuth(input),
+    smartHomePollGoogleHomeOAuth: (input) => service.smartHomePollGoogleHomeOAuth(input),
     smartHomeConnectSmartThings: (input) => service.smartHomeConnectSmartThings(input),
     smartHomeConnectHaierHon: (input) => service.smartHomeConnectHaierHon(input),
     smartHomeConnectBekoHomeWhiz: (input) => service.smartHomeConnectBekoHomeWhiz(input),
