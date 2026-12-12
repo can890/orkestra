@@ -7,6 +7,7 @@ import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import type { Logger } from '@orkestra/shared/logger';
 import type { HeySovraAtlasPort } from './hey-sovra-atlas';
+import { SmartHomePhone, type SmartHomePhoneDeps } from './smart-home-phone';
 import {
   HeySovraVacuumController,
   type VacuumControlRequest,
@@ -200,6 +201,7 @@ export type EcosystemActionsDeps = {
   readonly logger?: Pick<Logger, 'info' | 'warn' | 'debug'>;
   readonly vacuumController?: HeySovraVacuumController;
   readonly smartHomeController?: HeySovraSmartHomeController;
+  readonly phoneControl?: SmartHomePhoneDeps['phone'];
 };
 
 export const DEFAULT_TV_KOPRU_URL = 'http://127.0.0.1:18765';
@@ -1081,6 +1083,14 @@ export class HeySovraEcosystemActions {
       deps.smartHomeController ??
       new HeySovraSmartHomeController({
         fetchFn: this.fetchFn,
+        phone: deps.phoneControl
+          ? new SmartHomePhone({
+              phone: deps.phoneControl,
+              adb: () => this.resolveBinary('adb'),
+              exec: this.execFile,
+              sleep: deps.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms))),
+            })
+          : undefined,
         now: this.now,
         ...(deps.logger ? { logger: deps.logger } : {}),
         getVacuumStatusSummary: async () => {

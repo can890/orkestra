@@ -989,11 +989,10 @@ function SmartHomeSection({ disabled }: { disabled: boolean }) {
         description={
           connectedCount > 0
             ? `${connectedCount} platform bağlı (${state?.devices.length ?? 0} cihaz). Hava temizleyici, kedi tuvaleti, mama kabı ve beyaz eşyaları sesle yönet.`
-            : 'Xiaomi hava temizleyici, Smart Life kedi tuvaleti, Samsung buzdolabı, Haier çamaşır/kurutma, Beko bulaşık ve iCSee mama kabını bağla.'
+            : 'Telefondaki açık oturumlarla şifresiz dene veya doğrudan bir hesap bağla.'
         }
         control={
           <div className="flex shrink-0 flex-wrap items-center gap-2">
-            {connectedCount > 0 && (
               <Button
                 variant="secondary"
                 size="sm"
@@ -1002,7 +1001,6 @@ function SmartHomeSection({ disabled }: { disabled: boolean }) {
               >
                 Ev durumu
               </Button>
-            )}
             <Button
               variant="secondary"
               size="sm"
@@ -1021,6 +1019,23 @@ function SmartHomeSection({ disabled }: { disabled: boolean }) {
           data-testid="hey-sovra-smart-home-panel"
           className="space-y-2.5 rounded-md border border-border bg-muted/30 p-3 text-sm"
         >
+          <div className="space-y-2">
+            <div className="font-medium">Telefonla şifresiz kontrol</div>
+            <p className="text-xs text-muted-foreground">
+              Android’de Sovra telefon kontrolünü aç ve ekran kilidini kaldır. USB ile durum
+              sorabilirsin. Kablosuz kullanım ve desteklenen düğmeler için Sovra erişilebilirlik izni
+              gerekir. Doğrudan bağlantı yoksa ilgili uygulama telefonda açılır.
+            </p>
+            <div className="flex flex-wrap gap-1.5">
+              {([['washer', 'Çamaşır'], ['dryer', 'Kurutma'], ['dishwasher', 'Bulaşık'],
+                ['air_purifier', 'Hava temizleyici'], ['cat_litter_box', 'Kedi tuvaleti'],
+                ['pet_feeder', 'Mama kabı'], ['refrigerator', 'Buzdolabı']] as const).map(([target, label]) => (
+                <Button key={target} size="sm" variant="secondary" disabled={disabled || busy}
+                  onClick={() => void runAction({ target, action: 'status' })}>{label}</Button>
+              ))}
+            </div>
+          </div>
+          <div className="font-medium">Doğrudan hesap bağlantıları</div>
           {state.providers.map((p) => (
             <div
               key={p.provider}
@@ -1165,7 +1180,7 @@ function SmartHomeSection({ disabled }: { disabled: boolean }) {
               {activeSetup === 'google_home' && p.provider === 'google_home' && !p.connected && (
                 <div className="space-y-2 pt-1">
                   <p className="text-xs text-muted-foreground">
-                    Google Home uygulamasına bağlı tüm cihazlarını (Beko, Haier, Samsung, Xiaomi, Smart Life) tek Gmail ile bağlar. Google Cloud OAuth bilgilerini girip Google ile Giriş Yap’a bas.
+                    Bu seçenek Google Home’a önceden eklediğin uyumlu cihazlar içindir. Google Cloud OAuth bilgilerini girip Google ile giriş yap.
                   </p>
                   <div className="flex flex-col gap-2 sm:flex-row">
                     <input
@@ -1266,7 +1281,7 @@ function SmartHomeSection({ disabled }: { disabled: boolean }) {
               {activeSetup === 'haier_hon' && p.provider === 'haier_hon' && !p.connected && (
                 <div className="space-y-1.5 pt-1">
                   <p className="text-xs text-muted-foreground">
-                    Hesabın Gmail ile açıldıysa ya yukarıdan Google Home ile bağla, ya da hOn uygulamasında “Şifremi unuttum” diyerek aynı Gmail adresine bir hesap şifresi tanımla.
+                    Google ile giriş yaptıysan yukarıdaki telefon kontrolünü kullan. Buraya yalnızca ayrı bir hOn hesabının şifresini gir.
                   </p>
                   <div className="flex flex-col gap-2 sm:flex-row">
                     <input
@@ -1298,7 +1313,7 @@ function SmartHomeSection({ disabled }: { disabled: boolean }) {
               {activeSetup === 'beko_homewhiz' && p.provider === 'beko_homewhiz' && !p.connected && (
                 <div className="space-y-1.5 pt-1">
                   <p className="text-xs text-muted-foreground">
-                    Hesabın Gmail ile açıldıysa ya yukarıdan Google Home ile bağla, ya da HomeWhiz uygulamasında “Şifremi unuttum” diyerek aynı Gmail adresine bir şifre tanımla.
+                    Google ile giriş yaptıysan yukarıdaki telefon kontrolünü kullan. Buraya yalnızca ayrı bir HomeWhiz hesabının şifresini gir.
                   </p>
                   <div className="flex flex-col gap-2 sm:flex-row">
                     <input

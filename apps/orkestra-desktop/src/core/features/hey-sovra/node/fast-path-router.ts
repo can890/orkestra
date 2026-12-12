@@ -230,6 +230,8 @@ function parseTurkishSmallInt(text: string): number | undefined {
 export function matchSmartHomeAction(rawCmd: string): FastPathMatch | null {
   const words = rawCmd.split(' ').filter(Boolean);
   if (words.length === 0 || words.length > 14) return null;
+  // Olumsuz bir istek hiçbir zaman cihaz komutuna dönüşmesin.
+  if (/\b(?:acma|kapatma|durdurma|duraklatma|baslatma|calistirma|bosaltma|dondurme|iptal etme)\b/.test(rawCmd)) return null;
 
   // 0. Genel akıllı ev özeti ("evdeki cihazlar ne durumda", "akıllı ev ne durumda")
   if (
@@ -301,13 +303,16 @@ export function matchSmartHomeAction(rawCmd: string): FastPathMatch | null {
 
   // 2. Akıllı Kedi Tuvaleti (Smart Life)
   if (/\b(?:kedi\s+tuvalet\w*|kum\s+kab\w*|kedi\s+kum\w*|tuvalet\s+kab\w*)\b/.test(rawCmd)) {
+    if (/\b(?:temizleme|temizlendi|calisiyor|temizliyor|temizledi|dolu|durum\w*|ne\s+durumda|kac\s+kez|agirlik)\b/.test(rawCmd)) {
+      return { kind: 'action_call', actionCall: smartHomeCall('cat_litter_box', 'status') };
+    }
     if (/\b(?:bosalt\w*|dok\w*)\b/.test(rawCmd)) {
       return { kind: 'action_call', actionCall: smartHomeCall('cat_litter_box', 'empty') };
     }
     if (/\b(?:koku\w*|deodor\w*|sprey\w*|ferahlat\w*)\b/.test(rawCmd)) {
       return { kind: 'action_call', actionCall: smartHomeCall('cat_litter_box', 'deodorize') };
     }
-    if (/\b(?:temizle\w*|calistir\w*|baslat\w*|dondur\w*)\b/.test(rawCmd)) {
+    if (/\b(?:temizle|temizlesene|calistir|baslat|dondur)\b/.test(rawCmd)) {
       return { kind: 'action_call', actionCall: smartHomeCall('cat_litter_box', 'clean') };
     }
     if (/\b(?:ne\s+durumda|durum\w*|dolu\s+mu|kac\s+kez|kilo\w*|agirlik)\b/.test(rawCmd)) {
@@ -321,7 +326,8 @@ export function matchSmartHomeAction(rawCmd: string): FastPathMatch | null {
       rawCmd
     )
   ) {
-    if (/\b(?:ne\s+durumda|durum\w*|var\s+mi|bitti\s+mi)\b/.test(rawCmd)) {
+    if (!/\b(?:ver|dok|koy|besle|verir|versene)\b/.test(rawCmd) ||
+        /\b(?:ne\s+durumda|durum\w*|var\s+mi|bitti\s+mi|ne\s+zaman|saat\s+kacta|verme|besleme|verildi)\b/.test(rawCmd)) {
       return { kind: 'action_call', actionCall: smartHomeCall('pet_feeder', 'status') };
     }
     const portions = parseTurkishSmallInt(rawCmd);
@@ -369,7 +375,7 @@ export function matchSmartHomeAction(rawCmd: string): FastPathMatch | null {
   let applianceTarget: 'washer' | 'dryer' | 'dishwasher' | null = null;
   if (/\b(?:camasir\s+makine\w*|camasirlar\w*)\b/.test(rawCmd)) {
     applianceTarget = 'washer';
-  } else if (/\b(?:kurutma\s+makine\w*|kurutucu\w*)\b/.test(rawCmd)) {
+  } else if (/\b(?:kurutma(?:\s+makine\w*)?|kurutucu\w*)\b/.test(rawCmd)) {
     applianceTarget = 'dryer';
   } else if (/\b(?:bulasik\s+makine\w*|bulasiklar\w*)\b/.test(rawCmd)) {
     applianceTarget = 'dishwasher';
@@ -377,7 +383,7 @@ export function matchSmartHomeAction(rawCmd: string): FastPathMatch | null {
 
   if (applianceTarget) {
     if (
-      /\b(?:ne\s+durumda|durum\w*|bitti\s+mi|bitirdi\s+mi|kac\s+dakika\w*|ne\s+kadar\s+kaldi|kalan\s+sure|calisiyor\s+mu)\b/.test(
+      /\b(?:ne\s+durumda|durum\w*|bitti\s+mi|bitirdi\s+mi|kac\s+dakika\w*|ne\s+kadar(?:\s+sure\w*)?\s+kaldi|ne\s+zaman\s+bit\w*|kalan\s+sure|calisiyor\s+mu)\b/.test(
         rawCmd
       )
     ) {

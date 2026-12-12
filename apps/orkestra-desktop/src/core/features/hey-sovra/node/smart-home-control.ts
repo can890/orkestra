@@ -11,6 +11,7 @@ import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import type { Logger } from '@orkestra/shared/logger';
+import type { SmartHomePhone } from './smart-home-phone';
 import { encodeQr, qrToSvgPath } from '@core/features/remote-access/api/qr-code';
 import {
   callXiaomiCloudEncrypted,
@@ -360,6 +361,7 @@ export type SmartHomeConnectResult = {
 };
 
 export type SmartHomeControllerDeps = {
+  readonly phone?: Pick<SmartHomePhone, 'control'>;
   readonly storePath?: string;
   readonly fetchFn?: typeof fetch;
   readonly transport?: MiioTransport;
@@ -395,7 +397,7 @@ const HOMEWHIZ_IOT_HOST = 'ajf7v9dcoe69w-ats.iot.eu-west-1.amazonaws.com';
 const HOMEWHIZ_REGION = 'eu-west-1';
 
 const AIR_PURIFIER_RE = /airpurifier|airp|purifier|hava\s*temiz/i;
-const CAT_LITTER_RE = /cwts|mws|litter|tuvalet|kum\s*kab|catbox|petkit.*pura|catlink/i;
+const CAT_LITTER_RE = /cwts|mws|litter|tuvalet|kum\s*kab|catbox|petkit.*pura|catlink|haustier\s+cb001/i;
 const PET_FEEDER_RE = /cwwsq|cwtswsq|feeder|mama|besle/i;
 const FRIDGE_RE = /refrigerator|fridge|buzdolab|oic\.d\.refrigerator/i;
 const WASHER_RE = /\bwm\b|\bwd\b|washer|washing|camasir|çamaşır/i;
@@ -901,6 +903,7 @@ export type GoogleHomeOAuthStartResult =
 /* -------------------------------------------------------------------------- */
 
 export class HeySovraSmartHomeController {
+  private readonly phone: SmartHomeControllerDeps['phone'];
   private readonly storePath: string;
   private readonly fetchFn: typeof fetch;
   private readonly transport: MiioTransport;
@@ -912,6 +915,7 @@ export class HeySovraSmartHomeController {
   private cachedConfig: SmartHomeStoredConfig | null = null;
 
   constructor(deps: SmartHomeControllerDeps = {}) {
+    this.phone = deps.phone;
     this.storePath = deps.storePath ?? DEFAULT_SMART_HOME_STORE_PATH();
     this.fetchFn = deps.fetchFn ?? fetch;
     this.transport = deps.transport ?? createUdpMiioTransport();
@@ -1015,7 +1019,7 @@ export class HeySovraSmartHomeController {
       {
         provider: 'google_home',
         connected: Boolean(config.googleHome?.accessToken),
-        label: 'Google Home (Tek Gmail ile Tüm Ev)',
+        label: 'Google Home',
         accountHint:
           maskAccountHint(config.googleHome?.accountEmail) ??
           config.googleHome?.structureName ??
@@ -2791,6 +2795,11 @@ export class HeySovraSmartHomeController {
       coveredKinds.add('cat_litter_box');
       tasks.push(this.executeCatLitterBox({ target: 'cat_litter_box', action: 'status' }).then((r) => r.summary).catch(() => null));
     }
+    if (config.smartLife?.devices.some((d) => d.kind === 'pet_feeder')) {
+      coveredKinds.add('pet_feeder');
+      tasks.push(this.executePetFeeder({ target: 'pet_feeder', action: 'status' }).then((r) => r.summary).catch(() => null));
+    }
+    if (config.icsee && !config.icsee.enabled) coveredKinds.add('pet_feeder');
     if (config.smartThings?.devices.some((d) => d.kind === 'refrigerator')) {
       coveredKinds.add('refrigerator');
       tasks.push(this.executeRefrigerator({ target: 'refrigerator', action: 'status' }).then((r) => r.summary).catch(() => null));
@@ -2812,6 +2821,7 @@ export class HeySovraSmartHomeController {
       for (const dev of config.googleHome.devices) {
         if (!coveredKinds.has(dev.kind) && !ghKinds.has(dev.kind)) {
           ghKinds.add(dev.kind);
+          coveredKinds.add(dev.kind);
           tasks.push(
             this.executeViaGoogleHome(dev.kind, { target: 'all', action: 'status' })
               .then((r) => r?.summary ?? null)
@@ -2821,6 +2831,10 @@ export class HeySovraSmartHomeController {
       }
     }
 
+    if (this.phone) {
+      tasks.push(this.phone.control({ target: 'all', action: 'home_status' }, coveredKinds)
+        .then((r) => r.ok ? r.summary : null).catch(() => null));
+    }
     if (tasks.length === 0) {
       return {
         ok: false,
@@ -2913,6 +2927,7 @@ export class HeySovraSmartHomeController {
     if (!dev) {
       const ghFallback = await this.executeViaGoogleHome('air_purifier', req);
       if (ghFallback) return ghFallback;
+      if (this.phone) return this.phone.control(req);
       return {
         ok: false,
         summary: 'Xiaomi hava temizleyici henüz bağlı değil; ayarlardan Xiaomi QR veya Google Home ile bağlayabilirsin.',
@@ -3055,6 +3070,7 @@ export class HeySovraSmartHomeController {
     if (!sl || !dev) {
       const ghFallback = await this.executeViaGoogleHome('cat_litter_box', req);
       if (ghFallback) return ghFallback;
+      if (this.phone) return this.phone.control(req);
       return {
         ok: false,
         summary: 'Akıllı kedi tuvaleti henüz bağlı değil; ayarlardan Smart Life QR veya Google Home ile bağlayabilirsin.',
@@ -3176,8 +3192,11 @@ export class HeySovraSmartHomeController {
       return { ok: true, summary: `${tuyaFeeder.name} üzerinden ${portions} porsiyon mama verdim.` };
     }
 
-    // 2. iCSee Home telefon köprüsü
+    // Bulut bağlı değilse yalnızca etkin telefon köprüsünü kullan.
+    const google = await this.executeViaGoogleHome('pet_feeder', req);
+    if (google) return google;
     const icsee = config.icsee;
+    if (this.phone && icsee?.enabled !== false) return this.phone.control(req);
     if (icsee?.enabled) {
       return {
         ok: true,
@@ -3210,6 +3229,7 @@ export class HeySovraSmartHomeController {
     if (!stRaw || !dev) {
       const ghFallback = await this.executeViaGoogleHome('refrigerator', req);
       if (ghFallback) return ghFallback;
+      if (this.phone) return this.phone.control(req);
       return {
         ok: false,
         summary: 'Samsung buzdolabı henüz bağlı değil; ayarlardan SmartThings veya Google Home ile bağlayabilirsin.',
@@ -3373,6 +3393,7 @@ export class HeySovraSmartHomeController {
 
     const ghFallback = await this.executeViaGoogleHome(kind, req);
     if (ghFallback) return ghFallback;
+    if (this.phone) return this.phone.control(req);
 
     const labelMap = {
       washer: 'Haier çamaşır makinesi',

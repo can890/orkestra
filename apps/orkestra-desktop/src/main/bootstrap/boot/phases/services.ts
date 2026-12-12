@@ -1293,6 +1293,7 @@ export async function bootServices(
   const heySovraAtlasPort = createHeySovraAtlasPort(atlas, { logger: log });
   const heySovraEcosystemActions = new HeySovraEcosystemActions({
     atlas: heySovraAtlasPort,
+    phoneControl,
     isAtlasAccessEnabled: async () =>
       heySovraRef ? (await heySovraRef.getState({ channel: 'desktop' })).atlasAccessEnabled : true,
     fetchFn: (input, init) =>

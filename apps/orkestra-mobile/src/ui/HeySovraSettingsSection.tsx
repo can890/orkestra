@@ -341,8 +341,9 @@ export function HeySovraSettingsSection(props: {
     return () => {
       active = false;
       stopVacuumPolling();
+      stopSmartHomePolling();
     };
-  }, [canSyncRemote, callHeySovra, stopVacuumPolling]);
+  }, [canSyncRemote, callHeySovra, stopVacuumPolling, stopSmartHomePolling]);
 
   async function startVacuumPairing(): Promise<void> {
     if (!canSyncRemote || vacuumBusy) return;
@@ -1193,7 +1194,19 @@ export function HeySovraSettingsSection(props: {
             />
             {smartHomeOpen ? (
               <div className="set-vacuum-body">
-                {smartHomeState.providers.some((p) => p.connected) ? (
+                <p className="set-note">
+                  Telefon kontrolü açıkken USB ile durum sorabilirsin. Kablosuz kullanım ve desteklenen
+                  düğmeler için Sovra erişilebilirlik izni gerekir. Doğrudan bağlantı yoksa cihazın
+                  uygulaması açılır. Ekran kilidi açık olmalı.
+                </p>
+                <div className="set-vacuum-actions">
+                  {([['washer', 'Çamaşır'], ['dryer', 'Kurutma'], ['dishwasher', 'Bulaşık'],
+                    ['air_purifier', 'Hava temizleyici'], ['cat_litter_box', 'Kedi tuvaleti'],
+                    ['pet_feeder', 'Mama kabı'], ['refrigerator', 'Buzdolabı']] as const).map(([target, label]) => (
+                    <Chip key={target} disabled={smartHomeBusy}
+                      onClick={() => void runSmartHomeAction({ target, action: 'status' })}>{label}</Chip>
+                  ))}
+                </div>
                   <div className="set-vacuum-actions">
                     <Button
                       variant="secondary"
@@ -1204,7 +1217,6 @@ export function HeySovraSettingsSection(props: {
                       Tüm ev durumu
                     </Button>
                   </div>
-                ) : null}
 
                 {smartHomeState.providers.map((p) => (
                   <div key={p.provider} className="set-vacuum-group">
@@ -1304,9 +1316,8 @@ export function HeySovraSettingsSection(props: {
                     {smartHomeSetup === 'google_home' && p.provider === 'google_home' && !p.connected ? (
                       <div className="set-vacuum-manual">
                         <p className="set-note">
-                          Tek Gmail hesabıyla Google Home’daki tüm cihazları bağlar. Google Cloud OAuth
-                          bilgilerini girip Gmail ile onayla; yönlendirme adresi yerel bilgisayar
-                          üzerinden tamamlanır (Google Home Premium Advanced hesabı gerekir).
+                          Google Home’a önceden eklediğin uyumlu cihazlar için Google Cloud OAuth
+                          bilgilerini girip Google ile onayla. Yönlendirme Mac’te tamamlanır.
                         </p>
                         <input
                           className="set-vacuum-input"
@@ -1409,9 +1420,8 @@ export function HeySovraSettingsSection(props: {
                     {smartHomeSetup === 'haier_hon' && p.provider === 'haier_hon' && !p.connected ? (
                       <div className="set-vacuum-manual">
                         <p className="set-note">
-                          hOn dış uygulamalara Google girişini açmıyor. Gmail’le bağlıysan yukarıdan
-                          Google Home’u kullan ya da hOn uygulamasında bir kez Şifremi unuttum ile aynı
-                          Gmail’e şifre belirle (Google girişin bozulmaz).
+                          Google ile giriş yaptıysan telefon kontrolünü kullan. Buraya yalnızca
+                          ayrı bir hOn hesabının şifresini gir.
                         </p>
                         <input
                           className="set-vacuum-input"
@@ -1447,9 +1457,8 @@ export function HeySovraSettingsSection(props: {
                     {smartHomeSetup === 'beko_homewhiz' && p.provider === 'beko_homewhiz' && !p.connected ? (
                       <div className="set-vacuum-manual">
                         <p className="set-note">
-                          HomeWhiz dış uygulamalara Google girişini açmıyor. Gmail’le bağlıysan
-                          yukarıdan Google Home’u kullan ya da HomeWhiz uygulamasında bir kez Şifremi
-                          unuttum ile aynı Gmail’e şifre belirle (Google girişin bozulmaz).
+                          Google ile giriş yaptıysan telefon kontrolünü kullan. Buraya yalnızca
+                          ayrı bir HomeWhiz hesabının şifresini gir.
                         </p>
                         <input
                           className="set-vacuum-input"
