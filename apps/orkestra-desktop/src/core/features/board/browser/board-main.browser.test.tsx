@@ -2,6 +2,10 @@ import { observable, runInAction } from 'mobx';
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  boardDragStore,
+  MAIN_DROP_ZONE_ATTRIBUTE,
+} from '@core/features/board/api/browser/board-drag-store';
 import type { BoardLayoutState } from '@core/features/board/contributions/mementos';
 import type { MementoHandle } from '@core/primitives/mementos/browser';
 import { BoardStore } from './board-store';
@@ -133,6 +137,80 @@ describe('BoardMain', () => {
       'span 3 / span 3',
     ]);
   });
+
+  it('coalesces pointer bursts and uses the release position even before the next frame', async () => {
+    await render(['a', 'b', 'c']);
+    container.setAttribute(MAIN_DROP_ZONE_ATTRIBUTE, '');
+    const bounds = vi
+      .spyOn(container, 'getBoundingClientRect')
+      .mockReturnValue(new DOMRect(0, 0, 900, 600));
+    vi.spyOn(tiles()[1]!, 'getBoundingClientRect').mockReturnValue(new DOMRect(300, 0, 300, 600));
+    const insert = vi.spyOn(fixture.store as BoardStore, 'insertAt');
+    const header = tiles()[0]!.querySelector('header')!;
+    const move = (x: number) =>
+      window.dispatchEvent(new PointerEvent('pointermove', { clientX: x, clientY: 300 }));
+    const frame = () => new Promise<void>((done) => requestAnimationFrame(() => done()));
+    await act(async () => {
+      header.dispatchEvent(
+        new PointerEvent('pointerdown', { bubbles: true, clientX: 20, clientY: 20 })
+      );
+      for (let x = 310; x < 430; x++) move(x);
+      await frame();
+    });
+    expect(bounds).toHaveBeenCalledTimes(1);
+    const hit = boardDragStore.hit;
+    expect(hit).toMatchObject({ side: 'left', targetTaskId: 'b' });
+    await act(async () => {
+      move(370);
+      await frame();
+    });
+    expect(boardDragStore.hit).toBe(hit);
+    await act(async () => {
+      move(580);
+      window.dispatchEvent(new PointerEvent('pointerup', { clientX: 450, clientY: 599 }));
+      await frame();
+    });
+    expect(insert).toHaveBeenCalledWith(
+      { projectId: 'p', taskId: 'a' },
+      { side: 'bottom', targetTaskId: 'b' }
+    );
+    expect(boardDragStore.showOverlay).toBe(false);
+    expect(boardDragStore.pointer).toBeNull();
+  });
+
+  it.each(['pointercancel', 'blur'])(
+    'discards pending previews on %s and ignores other pointers',
+    async (reason) => {
+      await render(['a', 'b', 'c']);
+      container.setAttribute(MAIN_DROP_ZONE_ATTRIBUTE, '');
+      const bounds = vi.spyOn(container, 'getBoundingClientRect');
+      const insert = vi.spyOn(fixture.store as BoardStore, 'insertAt');
+      const header = tiles()[0]!.querySelector('header')!;
+      const pointer = (type: string, pointerId: number, x = 250) =>
+        new PointerEvent(type, {
+          bubbles: true,
+          cancelable: true,
+          pointerId,
+          clientX: x,
+          clientY: 100,
+        });
+      await act(async () => {
+        header.dispatchEvent(pointer('pointerdown', 2, 20));
+        window.dispatchEvent(pointer('pointermove', 3));
+        window.dispatchEvent(pointer('pointerup', 3));
+        expect(boardDragStore.droppable).toBe(false);
+        window.dispatchEvent(pointer('pointermove', 2));
+        expect(boardDragStore.droppable).toBe(true);
+        window.dispatchEvent(reason === 'blur' ? new Event('blur') : pointer('pointercancel', 2));
+        window.dispatchEvent(pointer('pointerup', 2));
+        await new Promise<void>((done) => requestAnimationFrame(() => done()));
+      });
+      expect(bounds).not.toHaveBeenCalled();
+      expect(insert).not.toHaveBeenCalled();
+      expect(boardDragStore.droppable).toBe(false);
+      expect(boardDragStore.pointer).toBeNull();
+    }
+  );
 
   it('keeps exactly one tile active and moves it on pointer down', async () => {
     await render(['a', 'b', 'c']);

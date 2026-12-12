@@ -16,6 +16,7 @@ import {
 import { observer } from 'mobx-react-lite';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
+import { useBoardDrag } from '@core/features/board/api/browser/use-board-drag';
 import { ConnectionStatusDot } from '@core/features/machines/contributions/browser/connection-status-dot';
 import {
   isUnregisteredProject,
@@ -47,19 +48,13 @@ import {
   getOpenProjectFolderLabel,
   openLocalProjectFolder,
 } from './project-path-action';
-import {
-  isPointOverMainDropZone,
-  resolveMainDropTarget,
-  sidebarDragStore,
-} from './sidebar-drag-store';
+import { resolveMainDropTarget } from './sidebar-drag-store';
 import {
   SidebarItemMiniButton,
   SidebarMenuAction,
   SidebarMenuButton,
   SidebarMenuRow,
 } from './sidebar-primitives';
-
-const CREATE_DRAG_THRESHOLD_PX = 6;
 
 const UNREGISTERED_STAGE_LABEL: Record<ProjectCreationStage, string> = {
   'creating-repo': 'Depo oluşturuluyor…',
@@ -81,9 +76,12 @@ export const SidebarProjectItem = observer(function SidebarProjectItem({
   const openRenameProject = useOpenModal('renameProjectModal');
   const [copiedPath, setCopiedPath] = useState(false);
   const copiedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const suppressCreateClickRef = useRef(false);
-  const cleanupCreateDragRef = useRef<(() => void) | null>(null);
-  const [createDragChipPos, setCreateDragChipPos] = useState<{ x: number; y: number } | null>(null);
+  const {
+    startDrag,
+    dragLabel,
+    chipRef,
+    suppressClickRef: suppressCreateClickRef,
+  } = useBoardDrag();
 
   const project = getProjectStore(projectId);
 
@@ -93,7 +91,6 @@ export const SidebarProjectItem = observer(function SidebarProjectItem({
         clearTimeout(copiedTimerRef.current);
         copiedTimerRef.current = null;
       }
-      cleanupCreateDragRef.current?.();
     },
     []
   );
@@ -168,38 +165,12 @@ export const SidebarProjectItem = observer(function SidebarProjectItem({
     e.stopPropagation();
     if (e.button !== 0 || isCreateDisabled) return;
 
-    const startX = e.clientX;
-    const startY = e.clientY;
-    const dragLabel = `${projectLabel} · Yeni sohbet`;
-    let dragging = false;
-
-    const cleanup = () => {
-      window.removeEventListener('pointermove', onMove, true);
-      window.removeEventListener('pointerup', onEnd, true);
-      window.removeEventListener('pointercancel', onCancel, true);
-      cleanupCreateDragRef.current = null;
-      setCreateDragChipPos(null);
-      sidebarDragStore.reset();
-    };
-
-    const onMove = (moveEvent: PointerEvent) => {
-      const point = { x: moveEvent.clientX, y: moveEvent.clientY };
-      if (!dragging) {
-        if (Math.hypot(point.x - startX, point.y - startY) < CREATE_DRAG_THRESHOLD_PX) return;
-        dragging = true;
-        suppressCreateClickRef.current = true;
-        prefetchRepository();
-        sidebarDragStore.start(true, isPointOverMainDropZone(point), dragLabel, null);
-      }
-      sidebarDragStore.updatePoint(point);
-      setCreateDragChipPos(point);
-    };
-
-    const onEnd = (endEvent: PointerEvent) => {
-      const point = { x: endEvent.clientX, y: endEvent.clientY };
-      const hit = dragging ? resolveMainDropTarget(point, null) : null;
-      cleanup();
-      if (hit) {
+    startDrag(e, {
+      label: `${projectLabel} · Yeni sohbet`,
+      onStart: prefetchRepository,
+      onDrop(point) {
+        const hit = resolveMainDropTarget(point);
+        if (!hit) return;
         getSidebarStore().expandProject(projectId);
         void quickCreateTask({
           projectId,
@@ -210,24 +181,8 @@ export const SidebarProjectItem = observer(function SidebarProjectItem({
             ...(hit.targetTaskId ? { targetTaskId: hit.targetTaskId } : {}),
           },
         });
-      }
-      if (dragging) {
-        window.setTimeout(() => {
-          suppressCreateClickRef.current = false;
-        }, 0);
-      }
-    };
-
-    const onCancel = () => {
-      cleanup();
-      suppressCreateClickRef.current = false;
-    };
-
-    cleanupCreateDragRef.current?.();
-    window.addEventListener('pointermove', onMove, true);
-    window.addEventListener('pointerup', onEnd, true);
-    window.addEventListener('pointercancel', onCancel, true);
-    cleanupCreateDragRef.current = cleanup;
+      },
+    });
   };
 
   const renderSpinnerWithTooltip = () => {
@@ -477,15 +432,16 @@ export const SidebarProjectItem = observer(function SidebarProjectItem({
         </ContextMenu.Item>
       </ContextMenu.Content>
     </ContextMenu.Root>
-      {createDragChipPos && typeof document !== 'undefined'
+      {dragLabel && typeof document !== 'undefined'
         ? createPortal(
             <div
               data-testid="project-create-drag-chip"
               className="pointer-events-none fixed z-[9999] flex max-w-64 items-center gap-1.5 truncate rounded-md border border-border bg-background-tertiary-2 px-2.5 py-1 text-xs font-medium text-foreground shadow-lg"
-              style={{ left: createDragChipPos.x + 12, top: createDragChipPos.y + 8 }}
+              ref={chipRef}
+              style={{ left: 12, top: 8 }}
             >
               <Plus className="size-3.5 shrink-0 text-primary" />
-              <span className="truncate">{projectLabel} · Yeni sohbet</span>
+              <span className="truncate">{dragLabel}</span>
             </div>,
             document.body
           )

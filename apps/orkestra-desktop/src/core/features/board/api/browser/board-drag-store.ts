@@ -1,4 +1,4 @@
-import { makeAutoObservable } from 'mobx';
+import { makeAutoObservable, observable } from 'mobx';
 import type { BoardDropSide } from '@core/features/board/api/board-layout';
 
 /** DOM marker of the main content area that accepts sidebar and board-tile drags. */
@@ -155,7 +155,7 @@ class BoardDragStore {
   hit: MainDropHit | null = null;
 
   constructor() {
-    makeAutoObservable(this);
+    makeAutoObservable(this, { pointer: observable.ref, hit: observable.struct });
   }
 
   start(

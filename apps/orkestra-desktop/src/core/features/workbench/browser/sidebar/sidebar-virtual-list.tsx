@@ -23,6 +23,7 @@ import {
 import { CSS } from '@dnd-kit/utilities';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import { ChevronDown, ChevronUp } from 'lucide-react';
+import { observable, runInAction, type IObservableValue } from 'mobx';
 import { observer } from 'mobx-react-lite';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
@@ -46,6 +47,7 @@ import {
   useWorkspaceSlots,
 } from '@core/primitives/navigation/browser/navigation-hooks';
 import { isFreeChatProjectId } from '@core/primitives/projects/api';
+import { createDragFrame } from '@core/primitives/workbench-shell/browser/drag-frame';
 import { SidebarProjectItem } from './project-item';
 import { SidebarAttentionSection } from './sidebar-attention-section';
 import { parseDndId, toProjectDndId, toTaskDndId } from './sidebar-dnd-ids';
@@ -76,11 +78,11 @@ export const SidebarVirtualList = observer(function SidebarVirtualList() {
   const scrollRef = useRef<HTMLDivElement>(null);
   const initialPointerYRef = useRef<number | null>(null);
   const initialScrollTopRef = useRef(0);
-  const dragPointerYRef = useRef<number | null>(null);
   const pointerRef = useRef<{ x: number; y: number } | null>(null);
   const stopTrackingRef = useRef<(() => void) | null>(null);
   const [activeDragId, setActiveDragId] = useState<string | null>(null);
-  const [dragPointerY, setDragPointerY] = useState<number | null>(null);
+  // Only the insertion line needs to render when the pointer moves between rows.
+  const [dragPointerY] = useState(() => observable.box<number | null>(null));
 
   const sensors = useSensors(useSensor(PointerSensor, { activationConstraint: { distance: 6 } }));
 
@@ -211,8 +213,7 @@ export const SidebarVirtualList = observer(function SidebarVirtualList() {
   ]);
 
   function setCurrentDragPointerY(pointerY: number | null) {
-    dragPointerYRef.current = pointerY;
-    setDragPointerY(pointerY);
+    runInAction(() => dragPointerY.set(pointerY));
   }
 
   // Tracks the real pointer for the whole drag: dnd-kit's own delta is scroll-adjusted, and only
@@ -221,13 +222,26 @@ export const SidebarVirtualList = observer(function SidebarVirtualList() {
     stopPointerTracking();
     const seed = getEventClientPoint(activator);
     pointerRef.current = seed;
+    const frame = createDragFrame();
+    const pointerId = 'pointerId' in activator ? activator.pointerId : null;
+    const onRelease = (event: PointerEvent) => {
+      if (pointerId !== null && event.pointerId !== pointerId) return;
+      pointerRef.current = { x: event.clientX, y: event.clientY };
+    };
     const onMove = (event: PointerEvent) => {
+      if (pointerId !== null && event.pointerId !== pointerId) return;
+      if (event.cancelable) event.preventDefault();
       const point = { x: event.clientX, y: event.clientY };
       pointerRef.current = point;
-      sidebarDragStore.updatePoint(point);
+      frame.schedule(() => sidebarDragStore.updatePoint(point));
     };
     window.addEventListener('pointermove', onMove, true);
-    stopTrackingRef.current = () => window.removeEventListener('pointermove', onMove, true);
+    window.addEventListener('pointerup', onRelease, true);
+    stopTrackingRef.current = () => {
+      window.removeEventListener('pointermove', onMove, true);
+      window.removeEventListener('pointerup', onRelease, true);
+      frame.cancel();
+    };
   }
 
   function stopPointerTracking() {
@@ -276,7 +290,7 @@ export const SidebarVirtualList = observer(function SidebarVirtualList() {
 
   function handleDragEnd(event: DragEndEvent) {
     const { active, over } = event;
-    const pointerY = dragPointerYRef.current;
+    const pointerY = dragPointerY.get();
     // Decided before the state is cleared: a drop that ends over the main area opens the item in
     // the hovered direction (left/right side-by-side or top/bottom stacked).
     const activeId = String(active.id);
@@ -552,7 +566,11 @@ function DragOverlayContent({ dndId }: { dndId: string }) {
   );
 }
 
-function InsertionIndicator({ pointerY }: { pointerY: number | null }) {
+const InsertionIndicator = observer(function InsertionIndicator({
+  pointerY,
+}: {
+  pointerY: IObservableValue<number | null>;
+}) {
   const { active, over } = useDndContext();
   if (!active || !over || active.id === over.id) return null;
   const activeParsed = parseDndId(String(active.id));
@@ -567,7 +585,7 @@ function InsertionIndicator({ pointerY }: { pointerY: number | null }) {
   }
   const overRect = over.rect;
   if (!overRect) return null;
-  const isAbove = isCursorAbove(pointerY, active.rect.current.translated, overRect);
+  const isAbove = isCursorAbove(pointerY.get(), active.rect.current.translated, overRect);
   const top = isAbove ? overRect.top : overRect.top + overRect.height;
   return createPortal(
     <div
@@ -585,7 +603,7 @@ function InsertionIndicator({ pointerY }: { pointerY: number | null }) {
     />,
     document.body
   );
-}
+});
 
 interface SortableRowProps {
   dndId: string;

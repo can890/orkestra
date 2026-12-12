@@ -11,7 +11,10 @@ import {
 } from 'react';
 import type { BrowserPickedElement } from '@core/features/browser/api';
 import { browserControlsRegistry } from '@core/features/browser/api/browser/browser-controls-registry';
-import { browserRightPanelStore } from '@core/features/browser/api/browser/browser-right-panel-store';
+import {
+  browserRightPanelStore,
+  clampPanelWidth,
+} from '@core/features/browser/api/browser/browser-right-panel-store';
 import { browserSessionStore } from '@core/features/browser/api/browser/browser-session-store';
 import { browserWebviewHost } from '@core/features/browser/api/browser/browser-webview-host';
 import { getBrowserClient } from '@core/features/browser/api/browser/client';
@@ -37,6 +40,7 @@ import { BrowserRightPanelTabs } from './browser-right-panel-tabs';
 import { BrowserStartPage } from './browser-start-page';
 import { canOpenBrowserUrlExternally, openBrowserUrlExternally } from './browser-toolbar-actions';
 import { useBrowserWebviewSlot } from './browser-webview-slot';
+import { useDragPreview } from './use-drag-preview';
 
 const DEFAULT_DEVICE_VIEWPORT: DeviceViewportState = {
   presetId: 'responsive',
@@ -58,7 +62,8 @@ export const BrowserRightPanelShell = observer(function BrowserRightPanelShell({
   const maximized = browserRightPanelStore.isMaximized(projectId, taskId);
   const tabIds = browserRightPanelStore.tabsForTask(projectId, taskId);
   const activeBrowserId = browserRightPanelStore.activeTabForTask(projectId, taskId);
-  const panelWidth = browserRightPanelStore.panelWidth;
+  const { preview, move, finish } = useDragPreview<number>();
+  const panelWidth = preview ?? browserRightPanelStore.panelWidth;
   const taskScope = useViewScopeInstance();
   const previewServers = usePreviewServers();
 
@@ -77,6 +82,12 @@ export const BrowserRightPanelShell = observer(function BrowserRightPanelShell({
     startX: number;
     startWidth: number;
   } | null>(null);
+
+  useEffect(() => {
+    resizeGestureRef.current = null;
+    setResizing(false);
+    finish();
+  }, [finish, projectId, taskId, isOpen, maximized]);
 
   const session = activeBrowserId ? browserSessionStore.getSession(activeBrowserId) : undefined;
   const adapter = activeBrowserId ? browserControlsRegistry.getAdapter(activeBrowserId) : null;
@@ -192,7 +203,7 @@ export const BrowserRightPanelShell = observer(function BrowserRightPanelShell({
   if (!isOpen) return null;
 
   const beginResize = (event: ReactPointerEvent<HTMLDivElement>) => {
-    if (event.button !== 0 || maximized) return;
+    if (event.button !== 0 || maximized || resizeGestureRef.current) return;
     event.preventDefault();
     resizeGestureRef.current = {
       pointerId: event.pointerId,
@@ -210,14 +221,17 @@ export const BrowserRightPanelShell = observer(function BrowserRightPanelShell({
   const moveResize = (event: ReactPointerEvent<HTMLDivElement>) => {
     const g = resizeGestureRef.current;
     if (!g || g.pointerId !== event.pointerId) return;
+    event.preventDefault();
     const next = g.startWidth - (event.clientX - g.startX);
-    browserRightPanelStore.setPanelWidth(next);
+    move(clampPanelWidth(next));
   };
 
   const endResize = (event: ReactPointerEvent<HTMLDivElement>) => {
     const g = resizeGestureRef.current;
     if (!g || g.pointerId !== event.pointerId) return;
     resizeGestureRef.current = null;
+    const width = finish();
+    if (width !== null) browserRightPanelStore.setPanelWidth(width);
     setResizing(false);
     try {
       if (event.currentTarget.hasPointerCapture(event.pointerId)) {
@@ -268,6 +282,7 @@ export const BrowserRightPanelShell = observer(function BrowserRightPanelShell({
           onPointerMove={moveResize}
           onPointerUp={endResize}
           onPointerCancel={endResize}
+          onLostPointerCapture={endResize}
         />
       ) : null}
 

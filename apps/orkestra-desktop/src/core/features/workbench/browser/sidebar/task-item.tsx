@@ -1,7 +1,7 @@
 import { Tooltip } from '@orkestra/ui/react/primitives';
 import { FolderGit2, GitBranch, Laptop, Server } from 'lucide-react';
 import { observer } from 'mobx-react-lite';
-import { useEffect, useRef, useState } from 'react';
+import { useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
   addTaskToBoard,
@@ -10,6 +10,14 @@ import {
   removeTaskFromBoard,
 } from '@core/features/board/api/browser/board-actions';
 import { isBoardEligibleTask } from '@core/features/board/api/browser/board-eligibility';
+import { useBoardDrag } from '@core/features/board/api/browser/use-board-drag';
+import {
+  ATTACH_CHAT_CONTEXT_EVENT,
+  COMPOSER_DRAG_OVER_ATTR,
+  COMPOSER_DROP_ZONE_ATTR,
+  findComposerDropZoneAt,
+  type AttachChatContextEventDetail,
+} from '@core/features/conversations/api/browser/chat-drop';
 import {
   collectOpenConversationIds,
   useTaskViewSwitchAction,
@@ -39,14 +47,6 @@ import {
   getTaskWorkspace,
   getTaskComposition,
 } from '@core/features/workbench/api/browser/task-composition-selectors';
-import {
-  ATTACH_CHAT_CONTEXT_EVENT,
-  COMPOSER_DRAG_OVER_ATTR,
-  COMPOSER_DROP_ZONE_ATTR,
-  clearComposerDropHighlights,
-  findComposerDropZoneAt,
-  type AttachChatContextEventDetail,
-} from '@core/features/conversations/api/browser/chat-drop';
 import { TaskSidebarTrailingSlot } from '@core/features/workbench/browser/sidebar/task-sidebar-agent-status';
 import { getSidebarStore } from '@core/features/workbench/contributions/browser/app-stores';
 import { homeViewDef } from '@core/features/workbench/contributions/views';
@@ -64,11 +64,7 @@ import { queryClient } from '@core/primitives/query/browser/query-client';
 import { cn } from '@core/primitives/styling/browser/cn';
 import { selectCurrentPr } from '@root/src/core/services/pull-requests/api';
 import { PrBadge } from '@root/src/core/services/pull-requests/browser/components/pr-badge';
-import {
-  isPointOverMainDropZone,
-  resolveMainDropTarget,
-  sidebarDragStore,
-} from './sidebar-drag-store';
+import { resolveMainDropTarget } from './sidebar-drag-store';
 import { SidebarMenuAction, SidebarMenuRow } from './sidebar-primitives';
 import { sidebarUndoStore } from './sidebar-undo-store';
 import { TaskProviderIcons } from './task-provider-icons';
@@ -92,8 +88,6 @@ export interface SidebarTaskReorder {
   canMoveDown: boolean;
   move: (delta: -1 | 1) => void;
 }
-
-const DIRECT_DRAG_THRESHOLD_PX = 6;
 
 const snoozeUntilFormatter = new Intl.DateTimeFormat('tr-TR', {
   day: 'numeric',
@@ -154,12 +148,8 @@ export const SidebarTaskItem = observer(function SidebarTaskItem({
   const taskName = task.data.name;
   const isFreeChat = isFreeChatProjectId(projectId);
 
-  const suppressClickRef = useRef(false);
-  const cleanupDragRef = useRef<(() => void) | null>(null);
-  const [dragChipPos, setDragChipPos] = useState<{ x: number; y: number } | null>(null);
+  const { startDrag, dragLabel, chipRef, suppressClickRef } = useBoardDrag();
   const [dragOverComposer, setDragOverComposer] = useState(false);
-
-  useEffect(() => () => cleanupDragRef.current?.(), []);
 
   const openTask = () => {
     if (suppressClickRef.current) {
@@ -171,100 +161,50 @@ export const SidebarTaskItem = observer(function SidebarTaskItem({
 
   const startDirectDrag = (e: React.PointerEvent<HTMLDivElement>) => {
     if (!enableDirectDragToMain || e.button !== 0 || !isBoardEligibleTask(task)) return;
-    const startX = e.clientX;
-    const startY = e.clientY;
-    let dragging = false;
-
-    const cleanup = () => {
-      window.removeEventListener('pointermove', onMove, true);
-      window.removeEventListener('pointerup', onEnd, true);
-      window.removeEventListener('pointercancel', onCancel, true);
-      cleanupDragRef.current = null;
-      setDragChipPos(null);
-      setDragOverComposer(false);
-      clearComposerDropHighlights();
-      sidebarDragStore.reset();
-    };
-
-    const onMove = (moveEvent: PointerEvent) => {
-      const point = { x: moveEvent.clientX, y: moveEvent.clientY };
-      if (!dragging) {
-        const dist = Math.hypot(point.x - startX, point.y - startY);
-        if (dist < DIRECT_DRAG_THRESHOLD_PX) return;
-        dragging = true;
-        suppressClickRef.current = true;
-        sidebarDragStore.start(true, isPointOverMainDropZone(point), taskName || 'Sohbet', taskId);
-      }
-      const composerZone = findComposerDropZoneAt(point);
-      clearComposerDropHighlights();
-      if (composerZone) {
-        composerZone.setAttribute(COMPOSER_DRAG_OVER_ATTR, 'true');
-        setDragOverComposer(true);
-        sidebarDragStore.reset();
-      } else {
-        setDragOverComposer(false);
-        if (!sidebarDragStore.droppable) {
-          sidebarDragStore.start(
-            true,
-            isPointOverMainDropZone(point),
-            taskName || 'Sohbet',
-            taskId
+    let highlighted: HTMLElement | null = null;
+    startDrag(e, {
+      label: taskName || 'Sohbet',
+      taskId,
+      previewAlternate(point) {
+        const zone = point ? findComposerDropZoneAt(point) : null;
+        if (zone !== highlighted) {
+          highlighted?.removeAttribute(COMPOSER_DRAG_OVER_ATTR);
+          zone?.setAttribute(COMPOSER_DRAG_OVER_ATTR, 'true');
+          highlighted = zone;
+          setDragOverComposer(Boolean(zone));
+        }
+        return Boolean(zone);
+      },
+      onDrop(point) {
+        const targetConversationId =
+          findComposerDropZoneAt(point)?.getAttribute(COMPOSER_DROP_ZONE_ATTR);
+        if (targetConversationId) {
+          const detail: AttachChatContextEventDetail = {
+            targetConversationId,
+            projectId,
+            taskId,
+            title: taskName || 'Sohbet',
+          };
+          window.dispatchEvent(new CustomEvent(ATTACH_CHAT_CONTEXT_EVENT, { detail }));
+          return;
+        }
+        const hit = resolveMainDropTarget(point, taskId);
+        if (hit) {
+          dropTaskOnMainArea(
+            { projectId, taskId },
+            { side: hit.side, ...(hit.targetTaskId ? { targetTaskId: hit.targetTaskId } : {}) }
           );
         }
-        sidebarDragStore.updatePoint(point);
-      }
-      setDragChipPos(point);
-    };
-
-    const onEnd = (endEvent: PointerEvent) => {
-      const point = { x: endEvent.clientX, y: endEvent.clientY };
-      const composerZone = dragging ? findComposerDropZoneAt(point) : null;
-      const targetConversationId = composerZone?.getAttribute(COMPOSER_DROP_ZONE_ATTR) ?? null;
-      const hit = dragging && !targetConversationId ? resolveMainDropTarget(point, taskId) : null;
-      cleanup();
-      if (targetConversationId) {
-        const detail: AttachChatContextEventDetail = {
-          targetConversationId,
-          projectId,
-          taskId,
-          title: taskName || 'Sohbet',
-        };
-        window.dispatchEvent(new CustomEvent(ATTACH_CHAT_CONTEXT_EVENT, { detail }));
-      } else if (hit) {
-        dropTaskOnMainArea(
-          { projectId, taskId },
-          { side: hit.side, ...(hit.targetTaskId ? { targetTaskId: hit.targetTaskId } : {}) }
-        );
-      }
-      if (dragging) {
-        window.setTimeout(() => {
-          suppressClickRef.current = false;
-        }, 0);
-      }
-    };
-
-    const onCancel = () => {
-      cleanup();
-      suppressClickRef.current = false;
-    };
-
-    cleanupDragRef.current?.();
-    window.addEventListener('pointermove', onMove, true);
-    window.addEventListener('pointerup', onEnd, true);
-    window.addEventListener('pointercancel', onCancel, true);
-    cleanupDragRef.current = () => {
-      window.removeEventListener('pointermove', onMove, true);
-      window.removeEventListener('pointerup', onEnd, true);
-      window.removeEventListener('pointercancel', onCancel, true);
-      setDragChipPos(null);
-      sidebarDragStore.reset();
-    };
+      },
+    });
   };
 
   const isCurrentlyActiveTask = () => {
     const ref = getNavigation().currentRef;
     const navParams = ref.params as { projectId?: string; taskId?: string };
-    return ref.viewId === 'task' && navParams.taskId === taskId && navParams.projectId === projectId;
+    return (
+      ref.viewId === 'task' && navParams.taskId === taskId && navParams.projectId === projectId
+    );
   };
 
   const leaveTaskIfActive = () => {
@@ -558,11 +498,12 @@ export const SidebarTaskItem = observer(function SidebarTaskItem({
           </div>
         </Tooltip.Content>
       </Tooltip.Root>
-      {dragChipPos && typeof document !== 'undefined'
+      {dragLabel && typeof document !== 'undefined'
         ? createPortal(
             <div
               className="pointer-events-none fixed z-[9999] max-w-64 truncate rounded-md border border-border bg-background-tertiary-2 px-2.5 py-1 text-xs font-medium text-foreground shadow-lg"
-              style={{ left: dragChipPos.x + 12, top: dragChipPos.y + 8 }}
+              ref={chipRef}
+              style={{ left: 12, top: 8 }}
             >
               {dragOverComposer
                 ? `@ ${taskName || 'Sohbet'} · Bağlam olarak bırak`

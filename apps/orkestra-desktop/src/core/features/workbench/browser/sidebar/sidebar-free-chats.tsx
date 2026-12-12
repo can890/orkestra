@@ -13,7 +13,7 @@ import {
   Settings2,
 } from 'lucide-react';
 import { observer } from 'mobx-react-lite';
-import { useEffect, useRef, useState } from 'react';
+import { useState } from 'react';
 import { createPortal } from 'react-dom';
 import type { BoardDropTarget } from '@core/features/board/api/board-layout';
 import {
@@ -21,10 +21,8 @@ import {
   dropTaskOnMainArea,
   openCreatedTask,
 } from '@core/features/board/api/browser/board-actions';
-import {
-  isPointOverMainDropZone,
-  resolveMainDropTarget,
-} from '@core/features/board/api/browser/board-drag-store';
+import { resolveMainDropTarget } from '@core/features/board/api/browser/board-drag-store';
+import { useBoardDrag } from '@core/features/board/api/browser/use-board-drag';
 import { nextDefaultConversationTitle } from '@core/features/conversations/api/browser/conversation-title-utils';
 import { resolveQuickConversationAgent } from '@core/features/conversations/api/browser/quick-conversation';
 import { getMachinesStore } from '@core/features/machines/contributions/app-stores';
@@ -38,7 +36,6 @@ import { useNavigate } from '@core/primitives/navigation/browser/navigation-hook
 import { FREE_CHAT_PROJECT_ID } from '@core/primitives/projects/api';
 import type { ConnectionState, SshConfig } from '@core/primitives/ssh/api';
 import { toTaskDndId } from './sidebar-dnd-ids';
-import { sidebarDragStore } from './sidebar-drag-store';
 import { SidebarGroup, SidebarMenu, SidebarMenuButton } from './sidebar-primitives';
 import { FREE_CHATS_INITIAL_VISIBLE } from './sidebar-store';
 import { SidebarTaskItem } from './task-item';
@@ -48,15 +45,6 @@ type SshMachineOption = SshConfig & { id: string };
 type FreeChatStartTarget =
   | { type: 'local'; label: string }
   | { type: 'ssh'; connectionId: string; label: string };
-
-interface FreeChatDragChipState {
-  x: number;
-  y: number;
-  label: string;
-  isSsh: boolean;
-}
-
-const FREE_CHAT_DRAG_THRESHOLD_PX = 6;
 
 function getLocalMachineLabel(): string {
   if (typeof navigator !== 'undefined' && /mac/i.test(navigator.platform || navigator.userAgent)) {
@@ -105,11 +93,8 @@ export const SidebarNewChatButton = observer(function SidebarNewChatButton() {
   const [creating, setCreating] = useState(false);
   const [creatingLabel, setCreatingLabel] = useState<string | null>(null);
   const [pickerOpen, setPickerOpen] = useState(false);
-  const [dragChip, setDragChip] = useState<FreeChatDragChipState | null>(null);
-  const suppressClickRef = useRef(false);
-  const cleanupDragRef = useRef<(() => void) | null>(null);
-
-  useEffect(() => () => cleanupDragRef.current?.(), []);
+  const { startDrag, dragLabel, chipRef, suppressClickRef } = useBoardDrag();
+  const [draggingSsh, setDraggingSsh] = useState(false);
 
   const localLabel = getLocalMachineLabel();
   const sshMachines = readConfiguredSshMachines();
@@ -225,81 +210,38 @@ export const SidebarNewChatButton = observer(function SidebarNewChatButton() {
     e.stopPropagation();
     if (e.button !== 0 || creating) return;
 
-    const startX = e.clientX;
-    const startY = e.clientY;
-    const dragLabel = `${target.label} · Yeni sohbet`;
-    let dragging = false;
-
-    const cleanup = () => {
-      window.removeEventListener('pointermove', onMove, true);
-      window.removeEventListener('pointerup', onEnd, true);
-      window.removeEventListener('pointercancel', onCancel, true);
-      cleanupDragRef.current = null;
-      setDragChip(null);
-      sidebarDragStore.reset();
-    };
-
-    const onMove = (moveEvent: PointerEvent) => {
-      const point = { x: moveEvent.clientX, y: moveEvent.clientY };
-      if (!dragging) {
-        if (Math.hypot(point.x - startX, point.y - startY) < FREE_CHAT_DRAG_THRESHOLD_PX) return;
-        dragging = true;
-        suppressClickRef.current = true;
+    startDrag(e, {
+      label: `${target.label} · Yeni sohbet`,
+      onStart() {
+        setDraggingSsh(target.type === 'ssh');
         setPickerOpen(false);
-        sidebarDragStore.start(true, isPointOverMainDropZone(point), dragLabel, null);
-      }
-      sidebarDragStore.updatePoint(point);
-      setDragChip({
-        x: point.x,
-        y: point.y,
-        label: dragLabel,
-        isSsh: target.type === 'ssh',
-      });
-    };
-
-    const onEnd = (endEvent: PointerEvent) => {
-      const point = { x: endEvent.clientX, y: endEvent.clientY };
-      const hit = dragging ? resolveMainDropTarget(point, null) : null;
-      cleanup();
-      if (hit) {
+      },
+      onDrop(point) {
+        const hit = resolveMainDropTarget(point);
+        if (!hit) return;
         void handleStartFreeChat(target, {
           side: hit.side,
           ...(hit.targetTaskId ? { targetTaskId: hit.targetTaskId } : {}),
         });
-      }
-      if (dragging) {
-        window.setTimeout(() => {
-          suppressClickRef.current = false;
-        }, 0);
-      }
-    };
-
-    const onCancel = () => {
-      cleanup();
-      suppressClickRef.current = false;
-    };
-
-    cleanupDragRef.current?.();
-    window.addEventListener('pointermove', onMove, true);
-    window.addEventListener('pointerup', onEnd, true);
-    window.addEventListener('pointercancel', onCancel, true);
-    cleanupDragRef.current = cleanup;
+      },
+    });
   };
 
   const dragChipPortal =
-    dragChip && typeof document !== 'undefined'
+    dragLabel && typeof document !== 'undefined'
       ? createPortal(
           <div
             data-testid="free-chat-drag-chip"
             className="pointer-events-none fixed z-[9999] flex max-w-64 items-center gap-1.5 truncate rounded-md border border-border bg-background-tertiary-2 px-2.5 py-1 text-xs font-medium text-foreground shadow-lg"
-            style={{ left: dragChip.x + 12, top: dragChip.y + 8 }}
+            ref={chipRef}
+            style={{ left: 12, top: 8 }}
           >
-            {dragChip.isSsh ? (
+            {draggingSsh ? (
               <Server className="size-3.5 shrink-0 text-foreground-muted" />
             ) : (
               <Laptop className="size-3.5 shrink-0 text-foreground-muted" />
             )}
-            <span className="truncate">{dragChip.label}</span>
+            <span className="truncate">{dragLabel}</span>
           </div>,
           document.body
         )

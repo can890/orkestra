@@ -47,7 +47,7 @@ export function taskBrowserPanelKey(projectId: string, taskId: string): string {
   return `${projectId}\u0000${taskId}`;
 }
 
-function clampPanelWidth(width: number): number {
+export function clampPanelWidth(width: number): number {
   if (!Number.isFinite(width)) return DEFAULT_BROWSER_PANEL_WIDTH;
   return Math.max(MIN_BROWSER_PANEL_WIDTH, Math.min(MAX_BROWSER_PANEL_WIDTH, Math.round(width)));
 }
@@ -174,6 +174,7 @@ export class BrowserRightPanelStore {
 
   setPanelWidth(width: number): void {
     const next = clampPanelWidth(width);
+    if (next === this.panelWidth) return;
     this.panelWidth = next;
     persistPanelWidth(next);
   }

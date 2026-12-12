@@ -28,11 +28,11 @@ const SidebarDropOverlay = observer(function SidebarDropOverlay() {
     <div
       data-testid="sidebar-drop-overlay"
       data-drop-side={side}
-      className="pointer-events-none absolute inset-0 z-50 bg-background/25 backdrop-blur-[1px]"
+      className="pointer-events-none absolute inset-0 z-50 bg-background/25"
     >
       {hit ? (
         <div
-          className="border-primary/70 bg-primary/12 absolute flex flex-col items-center justify-center gap-2 rounded-md border-2 border-dashed p-4 text-center shadow-sm transition-all duration-100 ease-out"
+          className="border-primary/70 bg-primary/12 absolute flex flex-col items-center justify-center gap-2 rounded-md border-2 border-dashed p-4 text-center shadow-sm"
           style={{
             left: `${hit.previewRect.left}px`,
             top: `${hit.previewRect.top}px`,

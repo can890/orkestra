@@ -14,6 +14,10 @@ import { createPortal } from 'react-dom';
 import { browserMiniPlayerStore } from '@core/features/browser/api/browser/browser-mini-player-store';
 import { browserRightPanelStore } from '@core/features/browser/api/browser/browser-right-panel-store';
 import { browserSessionStore } from '@core/features/browser/api/browser/browser-session-store';
+import {
+  browserWebviewHost,
+  type BrowserWebviewClaim,
+} from '@core/features/browser/api/browser/browser-webview-host';
 import { getBrowserClient } from '@core/features/browser/api/browser/client';
 import { cn } from '@core/primitives/styling/browser/cn';
 import { useViewScopeInstance } from '@core/primitives/view-scopes/react';
@@ -21,13 +25,14 @@ import {
   startMiniPlayerGesture,
   stepMiniPlayerGesture,
   type MiniPlayerGesture,
+  type MiniPlayerGestureStep,
 } from './browser-mini-player-gesture';
 import {
   MINI_PLAYER_CORNER_RADIUS,
   resolveMiniPlayerFrame,
   type ResizeDirection,
 } from './browser-mini-player-layout';
-import { useBrowserWebviewSlot } from './browser-webview-slot';
+import { useDragPreview } from './use-drag-preview';
 
 type ContainerRect = { left: number; top: number; width: number; height: number };
 
@@ -75,8 +80,9 @@ export const BrowserFloatingMiniPlayer = observer(function BrowserFloatingMiniPl
   const [dragging, setDragging] = useState(false);
   const [pillOpen, setPillOpen] = useState(false);
 
-  const placeholderRef = useRef<HTMLDivElement | null>(null);
-  const regionRef = useRef<HTMLDivElement | null>(null);
+  const claimRef = useRef<BrowserWebviewClaim | null>(null);
+  const { preview, move, finish } =
+    useDragPreview<Extract<MiniPlayerGestureStep, { kind: 'move' | 'resize' }>>();
   const handleRef = useRef<HTMLDivElement | null>(null);
   const gestureRef = useRef<MiniPlayerGesture | null>(null);
   const captureRef = useRef<HTMLElement | null>(null);
@@ -112,43 +118,60 @@ export const BrowserFloatingMiniPlayer = observer(function BrowserFloatingMiniPl
     };
   }, [containerRef, show]);
 
-  const frame = show
-    ? resolveMiniPlayerFrame(entry.geometry, {
-        width: containerRect.width,
-        height: containerRect.height,
-      })
-    : null;
+  const geometry =
+    preview?.kind === 'move'
+      ? { ...entry.geometry, ...preview.position }
+      : (preview?.frame ?? entry.geometry);
+  const frame = show ? resolveMiniPlayerFrame(geometry, containerRect) : null;
+  const fixedLeft = Math.round(containerRect.left + (frame?.x ?? 0));
+  const fixedTop = Math.round(containerRect.top + (frame?.y ?? 0));
+  const visible = Boolean(frame);
 
-  useBrowserWebviewSlot({
-    browserId: browserId ?? '',
-    placeholderRef,
-    regionRef,
-    show: Boolean(show && frame),
-    interactive: !dragging,
-    scopeId: taskScope?.id,
-    highlight: null,
-    zIndex: 48,
-    cornerRadius: MINI_PLAYER_CORNER_RADIUS,
-  });
+  // Çerçeve ve webview aynı sabit koordinatları kullanır. Konum değişikliği
+  // ResizeObserver'ı tetiklemediği için içeriği de aynı çizimde taşı.
+  useLayoutEffect(() => {
+    if (!visible || !browserId) return;
+    const claim = browserWebviewHost.claim(browserId, {
+      zIndex: 48,
+      cornerRadius: MINI_PLAYER_CORNER_RADIUS,
+    });
+    claimRef.current = claim;
+    return () => {
+      claimRef.current = null;
+      claim.release();
+    };
+  }, [browserId, visible]);
+
+  const width = frame?.width;
+  const height = frame?.height;
+  useLayoutEffect(() => {
+    if (!width || !height) return;
+    const rect = { left: fixedLeft, top: fixedTop, width, height };
+    claimRef.current?.update({
+      rect,
+      region: rect,
+      interactive: !dragging,
+      scopeId: taskScope?.id,
+    });
+  }, [browserId, fixedLeft, fixedTop, width, height, dragging, taskScope?.id]);
 
   useEffect(() => {
     setPillOpen(false);
     gestureRef.current = null;
+    captureRef.current = null;
     setDragging(false);
-  }, [browserId]);
+    finish();
+  }, [browserId, show, projectId, taskId, finish]);
 
   if (!show || !frame || !browserId || typeof document === 'undefined') {
     return null;
   }
 
-  const fixedLeft = Math.round(containerRect.left + frame.x);
-  const fixedTop = Math.round(containerRect.top + frame.y);
-
   const beginGesture = (
     event: ReactPointerEvent<HTMLElement>,
     direction: ResizeDirection | null
   ) => {
-    if (event.button !== 0) return;
+    if (event.button !== 0 || gestureRef.current) return;
     event.preventDefault();
     event.stopPropagation();
     gestureRef.current = startMiniPlayerGesture(event, direction, frame);
@@ -164,6 +187,15 @@ export const BrowserFloatingMiniPlayer = observer(function BrowserFloatingMiniPl
   const finishGesture = (): MiniPlayerGesture | null => {
     const gesture = gestureRef.current;
     gestureRef.current = null;
+    const step = finish();
+    if (step?.kind === 'move') {
+      browserMiniPlayerStore.move(projectId, taskId, step.position);
+    } else if (step?.kind === 'resize') {
+      browserMiniPlayerStore.resize(projectId, taskId, step.frame.width, step.frame.height, {
+        x: step.frame.x,
+        y: step.frame.y,
+      });
+    }
     setDragging(false);
     if (gesture && captureRef.current) {
       try {
@@ -190,15 +222,9 @@ export const BrowserFloatingMiniPlayer = observer(function BrowserFloatingMiniPl
       finishGesture();
       return;
     }
+    event.preventDefault();
     if (!gesture.moved) gestureRef.current = { ...gesture, moved: true };
-    if (step.kind === 'move') {
-      browserMiniPlayerStore.move(projectId, taskId, step.position);
-      return;
-    }
-    browserMiniPlayerStore.resize(projectId, taskId, step.frame.width, step.frame.height, {
-      x: step.frame.x,
-      y: step.frame.y,
-    });
+    move(step);
   };
 
   const endGesture = (event: ReactPointerEvent<HTMLElement>) => {
@@ -245,24 +271,6 @@ export const BrowserFloatingMiniPlayer = observer(function BrowserFloatingMiniPl
           zIndex: 47,
         }}
       />
-      <div
-        ref={regionRef}
-        className="pointer-events-none fixed"
-        style={{
-          left: fixedLeft,
-          top: fixedTop,
-          width: frame.width,
-          height: frame.height,
-          borderRadius: MINI_PLAYER_CORNER_RADIUS,
-          zIndex: 48,
-        }}
-      >
-        <div
-          ref={placeholderRef}
-          className="h-full w-full"
-          style={{ borderRadius: MINI_PLAYER_CORNER_RADIUS }}
-        />
-      </div>
       <section
         aria-label={session?.title || session?.currentUrl || 'Yüzen tarayıcı'}
         data-browser-mini-player={browserId}
@@ -279,6 +287,7 @@ export const BrowserFloatingMiniPlayer = observer(function BrowserFloatingMiniPl
         <div className="pointer-events-none absolute inset-0 rounded-[inherit] ring-1 ring-white/15 ring-inset" />
 
         <div
+          data-browser-mini-player-handle=""
           ref={handleRef}
           data-pill-open={pillOpen ? '' : undefined}
           className="group pointer-events-auto absolute top-2 right-2 z-[49] size-4 cursor-grab touch-none active:cursor-grabbing"

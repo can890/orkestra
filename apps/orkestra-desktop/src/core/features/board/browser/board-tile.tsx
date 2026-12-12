@@ -3,11 +3,8 @@ import { Button, Tooltip, toast } from '@orkestra/ui/react/primitives';
 import { Check, Copy, ExternalLink, Maximize2, Minimize2, X } from 'lucide-react';
 import { observer } from 'mobx-react-lite';
 import { useEffect, useRef, useState, type ReactNode } from 'react';
-import {
-  boardDragStore,
-  isPointOverMainDropZone,
-  resolveMainDropTarget,
-} from '@core/features/board/api/browser/board-drag-store';
+import { resolveMainDropTarget } from '@core/features/board/api/browser/board-drag-store';
+import { useBoardDrag } from '@core/features/board/api/browser/use-board-drag';
 import { getBoardStore } from '@core/features/board/contributions/app-stores';
 import { taskAgentStatus } from '@core/features/conversations/api/browser/conversation-selectors';
 import { conversationRegistry } from '@core/features/conversations/api/browser/stores/conversation-registry';
@@ -17,8 +14,6 @@ import { taskViewDef } from '@core/features/tasks/contributions/views';
 import { useNavigate } from '@core/primitives/navigation/browser/navigation-hooks';
 import { cn } from '@core/primitives/styling/browser/cn';
 import { boardProjectHostLabel, boardProjectName } from './board-project-info';
-
-const TILE_DRAG_THRESHOLD_PX = 6;
 
 export interface BoardTileProps {
   readonly projectId: string;
@@ -51,14 +46,12 @@ export const BoardTile = observer(function BoardTile({
 }: BoardTileProps) {
   const { navigate } = useNavigate();
   const focus = () => onFocus(taskId);
-  const cleanupDragRef = useRef<(() => void) | null>(null);
+  const { startDrag, chipRef, dragLabel: activeLabel } = useBoardDrag();
   const copyResetTimerRef = useRef<number | null>(null);
-  const [dragChipPos, setDragChipPos] = useState<{ x: number; y: number } | null>(null);
   const [chatIdCopied, setChatIdCopied] = useState(false);
 
   useEffect(
     () => () => {
-      cleanupDragRef.current?.();
       if (copyResetTimerRef.current !== null) {
         window.clearTimeout(copyResetTimerRef.current);
       }
@@ -103,53 +96,20 @@ export const BoardTile = observer(function BoardTile({
     if (e.button !== 0 || isMaximized) return;
     if ((e.target as HTMLElement | null)?.closest('button')) return;
 
-    const startX = e.clientX;
-    const startY = e.clientY;
-    let dragging = false;
-
-    const cleanup = () => {
-      window.removeEventListener('pointermove', onMove, true);
-      window.removeEventListener('pointerup', onEnd, true);
-      window.removeEventListener('pointercancel', onCancel, true);
-      cleanupDragRef.current = null;
-      setDragChipPos(null);
-      boardDragStore.reset();
-    };
-
-    const onMove = (moveEvent: PointerEvent) => {
-      const point = { x: moveEvent.clientX, y: moveEvent.clientY };
-      if (!dragging) {
-        if (Math.hypot(point.x - startX, point.y - startY) < TILE_DRAG_THRESHOLD_PX) return;
-        dragging = true;
-        boardDragStore.start(true, isPointOverMainDropZone(point), dragLabel, taskId);
-      }
-      boardDragStore.updatePoint(point);
-      setDragChipPos(point);
-    };
-
-    const onEnd = (endEvent: PointerEvent) => {
-      const point = { x: endEvent.clientX, y: endEvent.clientY };
-      const hit = dragging ? resolveMainDropTarget(point, taskId) : null;
-      cleanup();
-      if (hit) {
+    startDrag(e, {
+      label: dragLabel,
+      taskId,
+      onDrop(point) {
+        const hit = resolveMainDropTarget(point, taskId);
+        if (!hit) return;
         const board = getBoardStore();
         board.insertAt(
           { projectId, taskId },
           { side: hit.side, ...(hit.targetTaskId ? { targetTaskId: hit.targetTaskId } : {}) }
         );
         board.requestFocus(taskId);
-      }
-    };
-
-    const onCancel = () => {
-      cleanup();
-    };
-
-    cleanupDragRef.current?.();
-    window.addEventListener('pointermove', onMove, true);
-    window.addEventListener('pointerup', onEnd, true);
-    window.addEventListener('pointercancel', onCancel, true);
-    cleanupDragRef.current = cleanup;
+      },
+    });
   };
 
   return (
@@ -223,12 +183,13 @@ export const BoardTile = observer(function BoardTile({
           }
         />
       </div>
-      {dragChipPos && (
+      {activeLabel && (
         <div
           className="pointer-events-none fixed z-50 rounded-md border border-border bg-background-tertiary px-2.5 py-1 text-xs font-medium text-foreground shadow-md"
-          style={{ left: dragChipPos.x + 12, top: dragChipPos.y + 12 }}
+          ref={chipRef}
+          style={{ left: 12, top: 12 }}
         >
-          {dragLabel}
+          {activeLabel}
         </div>
       )}
     </div>
