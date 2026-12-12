@@ -149,9 +149,9 @@ describe('SimulatorService', () => {
     expect(calls).toEqual([]);
   });
 
-  it('macOS dışında "unsupported" döner ve süreç başlatmaz', async () => {
+  it('macOS dışında Android desteği yoksa "unsupported" döner ve süreç başlatmaz', async () => {
     const { calls, run } = recorder();
-    const service = new SimulatorService({ run, platform: 'linux' });
+    const service = new SimulatorService({ run, platform: 'linux', android: null });
     expect(service.supported).toBe(false);
     const result = await service.listDevices();
     expect(result).toMatchObject({ success: false, error: { type: 'unsupported' } });

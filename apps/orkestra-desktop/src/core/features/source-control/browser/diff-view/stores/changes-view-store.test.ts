@@ -1,6 +1,6 @@
 import type { GitChange } from '@orkestra/core/runtimes/git/api';
 import { makeAutoObservable, runInAction } from 'mobx';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { type PrStore } from '@core/features/source-control/api/browser/stores/pr-store';
 import { portablePath } from '@core/primitives/desktop-runtime/api';
 import { type GitCheckoutStore } from '../../stores/git-checkout-store';
@@ -11,13 +11,15 @@ import {
 } from './changes-view-store';
 
 class FakeGitCheckoutStore {
+  stageAllFiles = vi.fn();
+  stageFiles = vi.fn();
   unstagedFileChanges: GitChange[] = [];
   stagedFileChanges: GitChange[] = [];
   isLoading = true;
   error: string | undefined = undefined;
 
   constructor() {
-    makeAutoObservable(this);
+    makeAutoObservable(this, { stageAllFiles: false, stageFiles: false });
   }
 
   setStatus({
@@ -77,6 +79,53 @@ function createStore(persisted?: ExpandedSections) {
 
   return { git, pr, persistence, store };
 }
+
+describe('ChangesViewStore file filter', () => {
+  it('targets visible files for bulk actions and never stages an empty filtered list', async () => {
+    const { git, store } = createStore();
+    git.setStatus({ unstaged: [change('app.ts'), change('app.test.ts')] });
+    store.toggleHideTestFiles();
+    expect(store.filteredPaths).toEqual(['app.ts']);
+    await store.stageVisibleFiles();
+    expect(git.stageFiles).toHaveBeenCalledWith(['app.ts']);
+    git.setStatus({ unstaged: [change('app.test.ts')] });
+    expect(store.filteredPaths).toEqual([]);
+    expect(await store.stageVisibleFiles()).toBeNull();
+    expect(git.stageFiles).toHaveBeenCalledOnce();
+    expect(git.stageAllFiles).not.toHaveBeenCalled();
+    store.toggleHideTestFiles();
+    expect(store.filteredPaths).toBeNull();
+    await store.stageVisibleFiles();
+    expect(git.stageAllFiles).toHaveBeenCalledOnce();
+    store.dispose();
+  });
+
+  it('drops hidden selections and limits select-all to visible paths', () => {
+    const { git, store } = createStore();
+    git.setStatus({ unstaged: [change('app.ts'), change('app.test.ts'), change('tests/a.ts')] });
+    store.toggleUnstagedItem('app.test.ts');
+    store.toggleHideTestFiles();
+    expect([...store.unstagedSelection]).toEqual([]);
+    store.toggleAllUnstaged();
+    expect([...store.unstagedSelection]).toEqual(['app.ts']);
+    expect(store.unstagedSelectionState).toBe('all');
+    store.toggleHideTestFiles();
+    expect(store.unstagedSelectionState).toBe('partial');
+    store.toggleAllUnstaged();
+    expect(store.unstagedSelection.size).toBe(3);
+    store.dispose();
+  });
+
+  it('keeps the selection empty when every change is hidden', () => {
+    const { git, store } = createStore();
+    git.setStatus({ unstaged: [change('example.spec.ts')] });
+    store.toggleHideTestFiles();
+    store.toggleAllUnstaged();
+    expect(store.unstagedSelectionState).toBe('none');
+    expect(store.unstagedSelection.size).toBe(0);
+    store.dispose();
+  });
+});
 
 describe('ChangesViewStore expanded sections', () => {
   it('opens changed files by default after the first git load', () => {

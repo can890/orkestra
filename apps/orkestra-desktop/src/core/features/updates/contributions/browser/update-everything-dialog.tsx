@@ -1,5 +1,5 @@
 /**
- * UpdateEverythingDialog — Unified modal showing Sovra Desktop app update state
+ * UpdateEverythingDialog — Shared modal showing Sovra Desktop app update state
  * plus all installed AI Agent CLI statuses & quick check/update actions (Feature #6).
  *
  * Adapted from T3 Code (MIT License) UpdateEverythingDialog.tsx.

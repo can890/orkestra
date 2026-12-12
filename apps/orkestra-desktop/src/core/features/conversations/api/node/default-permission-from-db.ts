@@ -5,7 +5,7 @@ import {
 } from '@core/features/conversations/api/default-permission-mode';
 import type { AppDb } from '@core/services/app-db/node/db';
 import { appSettings } from '@core/services/app-db/node/schema';
-import { clampPermissionSelectionToPolicy } from './managed-permission-policy';
+import { clampPermissionSelectionToPolicy } from '../../node/managed-permission-policy';
 
 type SettingsReaderDb = Pick<AppDb, 'select'>;
 

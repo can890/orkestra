@@ -26,8 +26,7 @@ export const HISTORY_PAGE_SIZE = 50;
 export const MAX_PROMPT_CHARS = 100_000;
 
 /**
- * `steer`: çalışan tura canlı yönlendirme; `queue`: tur bitince kendiliğinden gönderilir. Masaüstü
- * çalışan turu bir mesaj yüzünden asla durdurmaz (alamayan ajanda `steer` de sıraya girer).
+ * `steer`: çalışan tura canlı yönlendirme; `queue`: tur bitince kendiliğinden gönderilir.
  */
 export type PromptPlacement = 'auto' | 'queue' | 'steer';
 
@@ -547,7 +546,8 @@ export function openConversation(
         if (
           !disposed &&
           liveReady &&
-          pending.some((item) => item.state === 'waiting') &&
+          // Gönderim sırasında yeniden denenen önceki bir mesaj da turu kaçırmış olabilir.
+          pending.some((item) => item.state === 'waiting' || item.state === 'sending') &&
           !actionError
         ) {
           flushWaiting();

@@ -2,6 +2,7 @@ import { execFileSync } from 'node:child_process';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { err, ok } from '@orkestra/shared';
+import { deferred } from '@orkestra/shared/testing';
 import { describe, expect, it, vi } from 'vitest';
 import type { AgentEvent } from '@core/primitives/agents/api';
 import {
@@ -166,7 +167,7 @@ function createFixture(overrides?: {
   transcript?: string;
   ttsBytes?: Uint8Array;
   ttsFails?: boolean;
-  ttsDelayMs?: number;
+  ttsReady?: Promise<void>;
   listenWatchdogMs?: number;
   busyWatchdogMs?: number;
   now?: () => number;
@@ -204,9 +205,7 @@ function createFixture(overrides?: {
   );
   const cancelSession = vi.fn(async () => {});
   const synthesize = vi.fn(async () => {
-    if (overrides?.ttsDelayMs) {
-      await new Promise((r) => setTimeout(r, overrides.ttsDelayMs));
-    }
+    if (overrides?.ttsReady) await overrides.ttsReady;
     if (overrides?.ttsFails) {
       return err({ type: 'local_tts_failed' as const, message: 'tts error' });
     }
@@ -353,19 +352,18 @@ function createFixture(overrides?: {
 
 describe('HeySovraService', () => {
   it('delivers desktop text immediately without blocking on TTS and emits async audio event with echo suppression', async () => {
-    const f = createFixture({ ttsDelayMs: 30 });
-    const started = Date.now();
+    const speech = deferred<void>();
+    const f = createFixture({ ttsReady: speech.promise });
     const result = await f.service.sendMessage({
       text: 'Selam nasılsın?',
       source: 'desktop',
       includeAudio: true,
     });
-    const elapsed = Date.now() - started;
 
     expect(result.message.role).toBe('assistant');
     expect(result.message.intent).toBe('chat');
     // Etkileşimli masaüstü yanıtı TTS'i beklemeden anında döner.
-    expect(elapsed).toBeLessThan(25);
+    expect(f.events.some((event) => event.type === 'audio')).toBe(false);
     expect(result.message.audioBase64).toBeUndefined();
     expect(result.state.channel).toBe('desktop');
     expect(result.state.busy).toBe(false);
@@ -377,7 +375,8 @@ describe('HeySovraService', () => {
     expect(f.store.savedHistoryByChannel.desktop[1]?.audioBase64).toBeUndefined();
 
     // Arka plan TTS tamamlandığında `audio` olayı gelir ve daemon yankı bastırması güncellenir.
-    await new Promise((r) => setTimeout(r, 60));
+    speech.resolve();
+    await vi.waitFor(() => expect(f.events.some((event) => event.type === 'audio')).toBe(true));
     const audioEvent = f.events.find((ev) => ev.type === 'audio');
     expect(audioEvent).toBeDefined();
     expect(audioEvent?.channel).toBe('desktop');

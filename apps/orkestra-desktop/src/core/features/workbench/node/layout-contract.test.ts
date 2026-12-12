@@ -130,6 +130,10 @@ const checks: ContractCheck[] = [
     scope: surfaceDirs,
     allowlist: [
       {
+        path: 'core/features/source-control/browser/diff-view/stores/changes-view-store.ts',
+        reason: 'Persist the existing user preference for filtering test files across projects.',
+      },
+      {
         path: 'core/features/tasks/contributions/browser/task-config/initial-conversation-section.tsx',
         reason:
           'New-conversation preferences (auto-approve, chat-ui opt-in) — user preferences, ' +
@@ -197,6 +201,21 @@ function sourceText(relPath: string): string {
 }
 
 describe('workbench layout contract', () => {
+  it('limits changes-view storage to the test file filter preference', () => {
+    const source = sourceText(
+      'core/features/source-control/browser/diff-view/stores/changes-view-store.ts'
+    );
+    expect(
+      source
+        .split('\n')
+        .filter((line) => /\blocalStorage\b|useLocalStorage/.test(line))
+        .map((line) => line.trim())
+    ).toEqual([
+      "return window.localStorage.getItem(HIDE_TEST_FILES_KEY) === '1';",
+      "window.localStorage.setItem(HIDE_TEST_FILES_KEY, this.hideTestFiles ? '1' : '0');",
+    ]);
+  });
+
   it('scans a plausible source tree', () => {
     // Guard against the walker silently scanning nothing (e.g. after a move).
     expect(sourceFiles.length).toBeGreaterThan(500);

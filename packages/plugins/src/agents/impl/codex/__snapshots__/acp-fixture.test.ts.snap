@@ -68,9 +68,11 @@ exports[`Codex ACP fixture parsing > transcript 1`] = `
       },
     ],
     "seq": 1,
+    "startedAt": 1577836800000,
   },
   "committed": [
     {
+      "completedAt": 1577836800000,
       "id": "synthetic-codex-session:turn:0",
       "initiator": "user",
       "items": [
@@ -93,6 +95,14 @@ exports[`Codex ACP fixture parsing > transcript 1`] = `
           "text": "I will read the sample file.",
         },
         {
+          "entries": [
+            {
+              "content": "Read the sample file",
+              "id": "session-plan:entry:0",
+              "priority": "medium",
+              "status": "completed",
+            },
+          ],
           "id": "synthetic-codex-session:turn:0:plan",
           "kind": "create-plan-tool-call",
           "planId": "session-plan",
@@ -124,6 +134,7 @@ exports[`Codex ACP fixture parsing > transcript 1`] = `
         },
       ],
       "seq": 0,
+      "startedAt": 1577836800000,
     },
   ],
 }

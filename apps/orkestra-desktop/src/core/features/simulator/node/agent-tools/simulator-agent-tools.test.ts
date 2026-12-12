@@ -108,10 +108,10 @@ describe('SimulatorAgentTools', () => {
     expect(tools.specs).toHaveLength(1);
   });
 
-  it('macOS dışında sunucu eklemez', async () => {
+  it('macOS dışında Android desteği yoksa sunucu eklemez', async () => {
     const other = new SimulatorAgentTools({
       tools: createToolsHost().host,
-      simulator: new SimulatorService({ platform: 'linux' }),
+      simulator: new SimulatorService({ platform: 'linux', android: null }),
       isEnabled: async () => true,
       logger: logger as never,
     });
@@ -142,6 +142,10 @@ describe('SimulatorAgentTools', () => {
       'open_url',
       'install_app',
       'launch_app',
+      'tap',
+      'swipe',
+      'input_text',
+      'key_event',
     ]);
   });
 

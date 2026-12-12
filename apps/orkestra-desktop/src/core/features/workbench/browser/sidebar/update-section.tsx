@@ -2,7 +2,7 @@ import { Button, MicroLabel, Tooltip } from '@orkestra/ui/react/primitives';
 import { CircleArrowUp } from 'lucide-react';
 import { observer } from 'mobx-react-lite';
 import { useState } from 'react';
-import { UpdateEverythingDialog } from '@core/features/updates/browser/update-everything-dialog';
+import { UpdateEverythingDialog } from '@core/features/updates/contributions/browser/update-everything-dialog';
 import { getUpdateStore } from '@core/features/updates/contributions/app-stores';
 import { cn } from '@core/primitives/styling/browser/cn';
 

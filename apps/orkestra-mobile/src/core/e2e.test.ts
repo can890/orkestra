@@ -283,6 +283,45 @@ describe('mobil istemci ↔ gerçek geçit (127.0.0.1)', () => {
     handle.dispose();
   });
 
+  it('başka bir mesaj gönderilirken yeniden denenen mesaj da bir kez teslim edilir', async () => {
+    const { manager: m } = start();
+    await waitFor(() => m.status().kind === 'connected', 'bağlantı');
+    const api = createRemoteApi(m.connection);
+    const handle = openConversation(api, 'c1');
+    const original = desktop.controller.call.bind(desktop.controller);
+    let finishSecond!: () => void;
+    const second = new Promise<void>((resolve) => {
+      finishSecond = resolve;
+    });
+    const attempts: string[] = [];
+    desktop.controller.call = async (path, input, meta) => {
+      if (path === 'conversations.acp.sendPrompt') {
+        attempts.push((input as { promptId: string }).promptId);
+        if (attempts.length === 1) {
+          return { success: false, error: { type: 'session-closed', message: 'oturum kapalı' } };
+        }
+        if (attempts.length === 2) await second;
+      }
+      return original(path, input, meta);
+    };
+    try {
+      await waitFor(() => handle.getState().phase === 'ready', 'sohbet hazır');
+      await handle.send('ilk');
+      await waitFor(() => handle.getState().pending[0]?.state === 'failed', 'ilk hata');
+      await handle.send('ikinci');
+      await waitFor(() => attempts.length === 2, 'ikinci gönderim');
+      const [firstId, secondId] = attempts;
+      expect(await handle.retry(firstId!)).toBe(true);
+      finishSecond();
+      await waitFor(() => handle.getState().pending[1]?.state === 'delivered', 'ikinci teslim');
+      await waitFor(() => handle.getState().pending[0]?.state === 'delivered', 'ilk teslim', 1500);
+      expect(attempts).toEqual([firstId, secondId, firstId]);
+    } finally {
+      finishSecond();
+      handle.dispose();
+    }
+  });
+
   it('çalışan tura canlı yönlendirme (steer) gönderir; eski masaüstü reddederse auto ile yeniden dener', async () => {
     const { manager: m } = start();
     await waitFor(() => m.status().kind === 'connected', 'bağlantı');
@@ -687,6 +726,26 @@ describe('mobil istemci ↔ gerçek geçit (127.0.0.1)', () => {
     }
   });
 
+  it('okunamayan giden kutusunu boş sayıp üzerine yazmaz', () => {
+    const scope = { hostId: 'h1', deviceId: 'd1', conversationId: 'c1' };
+    const setItem = vi.fn();
+    const removeItem = vi.fn();
+    vi.stubGlobal('localStorage', {
+      get length(): number {
+        throw new Error('erişim yok');
+      },
+      getItem: () => {
+        throw new Error('erişim yok');
+      },
+      setItem,
+      removeItem,
+    });
+    expect(() => updateOutbox(scope, (value) => value)).toThrow();
+    expect(setItem).not.toHaveBeenCalled();
+    expect(removeItem).not.toHaveBeenCalled();
+    expect(pendingChats(scope.deviceId, scope.hostId)).toEqual([]);
+  });
+
   it('mobile-outbox bozuk JSON ile çökmez ve compressImageIfNeeded node ortamında zarifçe orijinali döner', async () => {
     const values = new Map<string, string>();
     vi.stubGlobal('localStorage', {
@@ -701,6 +760,25 @@ describe('mobil istemci ↔ gerçek geçit (127.0.0.1)', () => {
     const scope = { hostId: 'h1', deviceId: 'd1', conversationId: 'c1' };
     values.set(`orkestra.mobile-outbox.v1:${JSON.stringify(['d1', 'h1', 'c1'])}`, '{bozuk json');
     expect(readOutbox(scope)).toEqual({ draft: { text: '', attachments: [] }, pending: [] });
+    const pending = {
+      promptId: 'm1',
+      text: 'bekliyor',
+      state: 'waiting',
+      placement: 'auto',
+      error: null,
+    };
+    values.set(
+      [...values.keys()][0]!,
+      JSON.stringify({
+        draft: { text: 'taslak', attachments: [null] },
+        pending: [null, {}, { state: 'sending' }, pending],
+      })
+    );
+    expect(readOutbox(scope)).toEqual({
+      draft: { text: 'taslak', attachments: [] },
+      pending: [pending],
+    });
+    expect(pendingChats(scope.deviceId, scope.hostId)).toEqual(['c1']);
 
     const bigBytes = new Uint8Array(300 * 1024);
     const bigFile = new File([bigBytes], 'foto.jpg', { type: 'image/jpeg' });

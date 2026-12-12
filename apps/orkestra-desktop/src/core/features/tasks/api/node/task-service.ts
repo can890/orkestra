@@ -40,7 +40,10 @@ import {
   type WorkspaceLifecycleParticipant,
 } from '@core/features/workspaces/api/node/lifecycle-participants';
 import type { WorkspacePlacementResolver } from '@core/features/workspaces/api/node/placement/workspace-placement-resolver';
-import { createWorkspaceRegistry } from '@core/features/workspaces/api/node/registry';
+import {
+  createWorkspaceRegistry,
+  workspaceRegistryTable as workspaces,
+} from '@core/features/workspaces/api/node/registry';
 import {
   createWorktreeThroughRegistry,
   type WorkspaceCreationOutcome,
@@ -68,7 +71,7 @@ import { compileWorktreeGitPlan } from '@core/primitives/workspaces/api';
 import type { AppDb } from '@core/services/app-db/node/db';
 import { AppDbKeyValueStore } from '@core/services/app-db/node/key-value-store';
 import { appDbPokes } from '@core/services/app-db/node/pokes';
-import { tasks, workspaces, type WorkspaceRow } from '@core/services/app-db/node/schema';
+import { tasks, type WorkspaceRow } from '@core/services/app-db/node/schema';
 import { archiveTask } from '../../node/operations/archiveTask';
 import { createTask, resolveProjectPreservePatterns } from '../../node/operations/createTask';
 import {

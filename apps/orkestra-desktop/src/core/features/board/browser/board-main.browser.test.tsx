@@ -29,13 +29,16 @@ vi.mock('./board-project-info', () => ({
   boardProjectName: (projectId: string) => `Project ${projectId}`,
   boardProjectHostLabel: () => undefined,
 }));
-vi.mock('@core/features/tasks/api/browser/task-state/task-selectors', () => ({
+vi.mock('@core/features/tasks/api/browser/task-state/task-selectors', async (load) => ({
+  ...(await load<Record<string, unknown>>()),
   getTaskStore: () => undefined,
 }));
-vi.mock('@core/features/conversations/api/browser/conversation-selectors', () => ({
+vi.mock('@core/features/conversations/api/browser/conversation-selectors', async (load) => ({
+  ...(await load<Record<string, unknown>>()),
   taskAgentStatus: () => null,
 }));
-vi.mock('@core/primitives/navigation/browser/navigation-hooks', () => ({
+vi.mock('@core/primitives/navigation/browser/navigation-hooks', async (load) => ({
+  ...(await load<Record<string, unknown>>()),
   useNavigate: () => ({ navigate: vi.fn() }),
 }));
 
@@ -99,14 +102,13 @@ describe('BoardMain', () => {
 
   it('shows the empty state with an add action when there are no tiles', async () => {
     await render([]);
-    expect(container.textContent).toContain('See several tasks side by side');
+    expect(container.textContent).toContain('Birden fazla sohbeti yan yana takip edin');
     expect(container.textContent).toContain('Add task');
     expect(grid()).toBeNull();
   });
 
   it.each([
     [1, '1', '1', 1],
-    [2, '2', '1', 2],
     [4, '2', '2', 2],
     [5, '3', '2', 6],
     [6, '3', '2', 3],
@@ -142,10 +144,20 @@ describe('BoardMain', () => {
     expect(tiles().filter((tile) => tile.dataset.focused === 'true')).toHaveLength(1);
   });
 
+  it('shows two resizable tiles side by side', async () => {
+    await render(['a', 'b']);
+    expect(grid()?.dataset.layout).toBe('split');
+    expect(tiles()).toHaveLength(2);
+    const [left, right] = tiles().map((tile) => tile.getBoundingClientRect());
+    expect(left!.width).toBeGreaterThan(0);
+    expect(right!.width).toBeGreaterThan(0);
+    expect(right!.left).toBeGreaterThanOrEqual(left!.right);
+  });
+
   it('removes a tile and hands focus to a neighbour', async () => {
     await render(['a', 'b', 'c']);
     await act(async () => {
-      button(tiles()[0]!, 'Remove from board')!.click();
+      button(tiles()[0]!, 'Panodan çıkar')!.click();
     });
     expect(tiles().map((tile) => tile.dataset.taskId)).toEqual(['b', 'c']);
     expect(activeIds()).toEqual(['b']);
@@ -154,12 +166,12 @@ describe('BoardMain', () => {
   it('maximizes one tile and restores the grid', async () => {
     await render(['a', 'b', 'c', 'd']);
     await act(async () => {
-      button(tiles()[1]!, 'Maximize')!.click();
+      button(tiles()[1]!, 'Büyüt (çift tık)')!.click();
     });
     expect(tiles().map((tile) => tile.dataset.taskId)).toEqual(['b']);
     expect(activeIds()).toEqual(['b']);
     await act(async () => {
-      button(tiles()[0]!, 'Shrink to grid')!.click();
+      button(tiles()[0]!, 'Izgaraya dön')!.click();
     });
     expect(tiles()).toHaveLength(4);
     expect(grid()?.dataset.columns).toBe('2');

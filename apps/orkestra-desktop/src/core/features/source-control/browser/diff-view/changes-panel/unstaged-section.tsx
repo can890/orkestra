@@ -3,7 +3,6 @@ import { EmptyState } from '@orkestra/ui/react/components';
 import { Button, toast } from '@orkestra/ui/react/primitives';
 import { FlaskConicalOff, Plus, Undo2 } from 'lucide-react';
 import { observer } from 'mobx-react-lite';
-import { isTestFilePath } from '../stores/test-file-filter';
 import { gitCheckoutStoreToken } from '@core/features/source-control/contributions/browser/workspace-store-tokens';
 import { formatErrorType } from '@core/features/tasks/api/browser/utils';
 import {
@@ -25,23 +24,17 @@ import { usePrefetchDiffModels } from './hooks/use-prefetch-diff-models';
 /** Always-visible header row; rendered as a direct child of the sections group. */
 export const UnstagedSectionHeader = observer(function UnstagedSectionHeader() {
   const taskView = useTaskComposition();
-  const workspace = useWorkspace();
-  const git = workspace.get(gitCheckoutStoreToken);
   const changesView = taskView.diffView?.changesView;
   const { mode: viewMode, setMode: setViewMode } = useChangesViewMode('unstaged');
 
   if (!changesView) return null;
-
-  const visibleChanges = changesView.hideTestFiles
-    ? git.unstagedFileChanges.filter((c) => !isTestFilePath(c.path))
-    : git.unstagedFileChanges;
 
   return (
     <SectionHeader
       label="Changed"
       collapsed={!changesView.expandedSections.unstaged}
       onToggleCollapsed={() => changesView.toggleExpanded('unstaged')}
-      count={visibleChanges.length}
+      count={changesView.visibleUnstagedChanges.length}
       selectionState={changesView.unstagedSelectionState}
       onToggleAll={() => changesView.toggleAllUnstaged()}
       actions={
@@ -81,9 +74,7 @@ export const UnstagedSectionBody = observer(function UnstagedSectionBody() {
   const changesView = diffView?.changesView;
 
   const rawChanges = git.unstagedFileChanges;
-  const changes = changesView?.hideTestFiles
-    ? rawChanges.filter((c) => !isTestFilePath(c.path))
-    : rawChanges;
+  const changes = changesView?.visibleUnstagedChanges ?? rawChanges;
   const hasChanges = changes.length > 0;
   const hasStagedChanges = git.stagedFileChanges.length > 0;
 
@@ -151,15 +142,19 @@ export const UnstagedSectionBody = observer(function UnstagedSectionBody() {
   };
 
   const handleDiscardAll = () => {
+    const paths = changesView.filteredPaths;
+    if (paths?.length === 0) return;
     void (async () => {
       const outcome = await openConfirmActionModal({
-        title: 'Discard All Changes',
+        title: paths ? 'Görünen değişiklikleri geri al' : 'Discard All Changes',
         variant: 'destructive',
-        description: 'Are you sure you want to discard all changes? This can not be undone.',
+        description: paths
+          ? `Görünen ${paths.length} dosyadaki değişiklikler silinecek. Gizli test dosyaları korunacak. Bu işlem geri alınamaz.`
+          : 'Are you sure you want to discard all changes? This can not be undone.',
       });
       if (!outcome.success) return;
 
-      const result = await git.discardAllFiles();
+      const result = paths ? await git.discardFiles(paths) : await git.discardAllFiles();
       if (!result.success) {
         toast.error(`Failed to discard changes: ${formatErrorType(result.error)} `);
       }
@@ -178,8 +173,8 @@ export const UnstagedSectionBody = observer(function UnstagedSectionBody() {
   };
 
   const handleStageAll = () => {
-    void git.stageAllFiles().then((result) => {
-      if (!result.success) {
+    void changesView.stageVisibleFiles().then((result) => {
+      if (result && !result.success) {
         toast.error(`Failed to stage changes: ${formatErrorType(result.error)} `);
       }
     });
@@ -187,9 +182,14 @@ export const UnstagedSectionBody = observer(function UnstagedSectionBody() {
 
   return (
     <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-      {!hasChanges && (
+      {!hasChanges && rawChanges.length > 0 ? (
+        <EmptyState
+          label="Test dosyaları gizli"
+          description="Tüm değişiklikler filtreyle gizlendi."
+        />
+      ) : !hasChanges ? (
         <EmptyState label="Working tree clean" description="No uncommitted file changes." />
-      )}
+      ) : null}
       {hasChanges && (
         <ActionCard
           selectedCount={changesView.unstagedSelection.size}
@@ -223,21 +223,25 @@ export const UnstagedSectionBody = observer(function UnstagedSectionBody() {
                 size="xs"
                 disabled={!hasChanges}
                 onClick={handleDiscardAll}
-                title="Discard all changes"
+                title={
+                  changesView.hideTestFiles
+                    ? 'Görünen değişiklikleri geri al'
+                    : 'Discard all changes'
+                }
                 className="text-foreground-destructive"
               >
                 <Undo2 className="size-3" />
-                Discard all
+                {changesView.hideTestFiles ? 'Görünenleri geri al' : 'Discard all'}
               </Button>
               <Button
                 variant="secondary"
                 size="xs"
                 disabled={!hasChanges}
                 onClick={handleStageAll}
-                title="Stage all changes"
+                title={changesView.hideTestFiles ? 'Görünenleri hazırla' : 'Stage all changes'}
               >
                 <Plus className="size-3" />
-                Stage all
+                {changesView.hideTestFiles ? 'Görünenleri hazırla' : 'Stage all'}
               </Button>
             </>
           }

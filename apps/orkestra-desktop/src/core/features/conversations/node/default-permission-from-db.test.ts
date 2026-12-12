@@ -3,7 +3,7 @@ import {
   resolveDefaultPermissionForProvider,
   resolveEffectiveDefaultPermissionMode,
 } from '@core/features/conversations/api/default-permission-mode';
-import { resolveServerAcpPermissionDefaults } from './default-permission-from-db';
+import { resolveServerAcpPermissionDefaults } from '../api/node/default-permission-from-db';
 
 function makeMockDb(tasksJson: string | null) {
   return {

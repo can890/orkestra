@@ -1231,6 +1231,8 @@ export class AcpChatStore {
       if (
         this._disposed ||
         this._historyEpoch !== epoch ||
+        // An empty live page is authoritative too. Never restore stale turns over it.
+        (this.historyKnown && !this.historyLoading) ||
         turns.length === 0 ||
         this.chatState.transcript.state.committedTurns.length > 0
       ) {
@@ -1261,6 +1263,7 @@ export class AcpChatStore {
     if (
       this._disposed ||
       this._historyEpoch !== epoch ||
+      (this.historyKnown && !this.historyLoading) ||
       this.chatState.transcript.state.committedTurns.length > 0
     ) {
       return;

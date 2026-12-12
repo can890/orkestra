@@ -46,7 +46,7 @@ import {
   clearComposerDropHighlights,
   findComposerDropZoneAt,
   type AttachChatContextEventDetail,
-} from '@core/features/conversations/browser/acp/attached-chat-context';
+} from '@core/features/conversations/api/browser/chat-drop';
 import { TaskSidebarTrailingSlot } from '@core/features/workbench/browser/sidebar/task-sidebar-agent-status';
 import { getSidebarStore } from '@core/features/workbench/contributions/browser/app-stores';
 import { homeViewDef } from '@core/features/workbench/contributions/views';

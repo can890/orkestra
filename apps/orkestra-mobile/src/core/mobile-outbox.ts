@@ -63,7 +63,33 @@ function emptySnapshot(): Snapshot {
   return { draft: { text: '', attachments: [] }, pending: [] };
 }
 
-function read(key: string): Snapshot {
+function isImage(value: unknown): value is MobileImage {
+  if (!value || typeof value !== 'object') return false;
+  const image = value as Partial<MobileImage>;
+  return (
+    typeof image.name === 'string' &&
+    typeof image.data === 'string' &&
+    !!image.data &&
+    ['image/png', 'image/jpeg', 'image/gif', 'image/webp'].includes(image.mimeType ?? '')
+  );
+}
+
+function isPending(value: unknown): value is PendingPrompt {
+  if (!value || typeof value !== 'object') return false;
+  const item = value as Partial<PendingPrompt>;
+  return (
+    typeof item.promptId === 'string' &&
+    !!item.promptId &&
+    typeof item.text === 'string' &&
+    ['auto', 'queue', 'steer'].includes(item.placement ?? '') &&
+    ['waiting', 'sending', 'queued', 'delivered', 'failed'].includes(item.state ?? '') &&
+    (item.error === null || typeof item.error === 'string') &&
+    (item.attachments === undefined ||
+      (Array.isArray(item.attachments) && item.attachments.every(isImage)))
+  );
+}
+
+function read(key: string, forUpdate = false): Snapshot {
   try {
     const raw = globalThis.localStorage?.getItem(key);
     if (!raw) return emptySnapshot();
@@ -89,13 +115,15 @@ function read(key: string): Snapshot {
     const draft: ComposerDraft = {
       text: typeof rawDraft['text'] === 'string' ? rawDraft['text'] : '',
       attachments: Array.isArray(rawDraft['attachments'])
-        ? (rawDraft['attachments'] as MobileImage[])
+        ? rawDraft['attachments'].filter(isImage)
         : [],
       ...(rawFiles.length > 0 ? { files: rawFiles } : {}),
     };
-    const pending = Array.isArray(rec['pending']) ? (rec['pending'] as PendingPrompt[]) : [];
+    const pending = Array.isArray(rec['pending']) ? rec['pending'].filter(isPending) : [];
     return { draft, pending };
-  } catch {
+  } catch (error) {
+    // Geçici bir okuma hatasında önceki taslağın ve mesajların üzerine yazma.
+    if (forUpdate) throw error;
     return emptySnapshot();
   }
 }
@@ -106,7 +134,7 @@ export function readOutbox(scope: OutboxScope): Snapshot {
 
 export function updateOutbox(scope: OutboxScope, update: (value: Snapshot) => Snapshot): Snapshot {
   const key = outboxKey(scope);
-  const updated = update(read(key));
+  const updated = update(read(key, true));
   const normalizedDraft: ComposerDraft = {
     text: updated.draft.text,
     attachments: updated.draft.attachments,
@@ -129,6 +157,15 @@ export function updateOutbox(scope: OutboxScope, update: (value: Snapshot) => Sn
 }
 
 export function pendingChats(deviceId: string, hostId: string): string[] {
+  try {
+    return listPendingChats(deviceId, hostId);
+  } catch {
+    // Tarayıcı depolamayı kapatmışsa sonraki bağlantıda tekrar dene.
+    return [];
+  }
+}
+
+function listPendingChats(deviceId: string, hostId: string): string[] {
   const storage = globalThis.localStorage;
   if (!storage) return [];
   const prefix = PREFIX + JSON.stringify([deviceId, hostId]).slice(0, -1) + ',';

@@ -1,6 +1,7 @@
 import { computed, makeObservable, observable, reaction, runInAction, when } from 'mobx';
 import { type PrStore } from '@core/features/source-control/api/browser/stores/pr-store';
 import { type GitCheckoutStore } from '../../stores/git-checkout-store';
+import { isTestFilePath } from './test-file-filter';
 
 export type SelectionState = 'all' | 'none' | 'partial';
 
@@ -47,6 +48,7 @@ export class ChangesViewStore {
   ) {
     makeObservable(this, {
       hideTestFiles: observable,
+      visibleUnstagedChanges: computed,
       expandedSections: computed,
       unstagedSelectionState: computed,
       stagedSelectionState: computed,
@@ -56,7 +58,7 @@ export class ChangesViewStore {
     this._disposeReactions.push(
       reaction(
         () => ({
-          unstaged: this.gitCheckout.unstagedFileChanges.map((c) => c.path),
+          unstaged: this.visibleUnstagedChanges.map((c) => c.path),
           staged: this.gitCheckout.stagedFileChanges.map((c) => c.path),
         }),
         ({ unstaged, staged }) => {
@@ -163,8 +165,25 @@ export class ChangesViewStore {
     runInAction(() => this.sections.set(next));
   }
 
+  get visibleUnstagedChanges() {
+    const changes = this.gitCheckout.unstagedFileChanges;
+    return this.hideTestFiles ? changes.filter((change) => !isTestFilePath(change.path)) : changes;
+  }
+
+  // A filtered list must never fall back to a repository-wide operation, even when empty.
+  get filteredPaths(): string[] | null {
+    return this.hideTestFiles ? this.visibleUnstagedChanges.map((change) => change.path) : null;
+  }
+
+  async stageVisibleFiles() {
+    const paths = this.filteredPaths;
+    if (paths === null) return this.gitCheckout.stageAllFiles();
+    if (!paths.length) return null;
+    return this.gitCheckout.stageFiles(paths);
+  }
+
   get unstagedSelectionState(): SelectionState {
-    const total = this.gitCheckout.unstagedFileChanges.length;
+    const total = this.visibleUnstagedChanges.length;
     const selected = this.unstagedSelection.size;
     if (total === 0 || selected === 0) return 'none';
     if (selected === total) return 'all';
@@ -180,6 +199,7 @@ export class ChangesViewStore {
   }
 
   toggleUnstagedItem(path: string): void {
+    if (this.hideTestFiles && isTestFilePath(path)) return;
     if (this.unstagedSelection.has(path)) {
       this.unstagedSelection.delete(path);
     } else {
@@ -191,7 +211,7 @@ export class ChangesViewStore {
     if (this.unstagedSelectionState === 'all') {
       this.unstagedSelection.clear();
     } else {
-      for (const c of this.gitCheckout.unstagedFileChanges) {
+      for (const c of this.visibleUnstagedChanges) {
         this.unstagedSelection.add(c.path);
       }
     }

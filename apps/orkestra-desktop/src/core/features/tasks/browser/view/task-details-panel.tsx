@@ -1,4 +1,4 @@
-import type { AgentActivityEntry, AgentState } from '@orkestra/core/runtimes/acp/api/client';
+import type { AgentState } from '@orkestra/core/runtimes/acp/api/client';
 import { DropdownMenu, Tooltip } from '@orkestra/ui/react/primitives';
 import {
   ArrowDown,
@@ -25,22 +25,10 @@ import {
 import { observer } from 'mobx-react-lite';
 import { useEffect, useRef, useState } from 'react';
 import { browserRightPanelStore } from '@core/features/browser/api/browser/browser-right-panel-store';
-import { getConversationsClient } from '@core/features/conversations/api/browser/client';
-import { isSupersededConversation } from '@core/features/conversations/api/browser/handoff-visibility';
-import { getAcpChatResourceManager } from '@core/features/conversations/browser/acp/acp-chat-resource-manager';
-import { AcpSubagentsPanel } from '@core/features/conversations/browser/acp/acp-subagents-panel';
 import {
-  findToolNode,
-  nativeSubagentName,
-  toolFeedEntries,
-  transcriptTurns,
-} from '@core/features/conversations/browser/acp/subagent-activity';
-import type { OrchestraSession } from '@core/features/orchestra/api/orchestra';
-import {
-  isAgentTeamWorkerTitle,
-  isOrchestraWorkerActive,
-  orchestraWorkerToAgentState,
-} from '@core/features/orchestra/api/orchestra-subagent-adapter';
+  TaskAgentsPanel,
+  useTaskAgentActivity,
+} from '@core/features/conversations/contributions/browser/task-agent-activity';
 import {
   asAvailableProject,
   getProjectStore,
@@ -58,7 +46,6 @@ import {
 } from '@core/features/tasks/api/browser/task-state/task-selectors';
 import { useTaskViewContext } from '@core/features/tasks/contributions/browser/task-view-context';
 import {
-  useConversations,
   usePreviewServers,
   useTaskComposition,
   useWorkspace,
@@ -97,7 +84,6 @@ export const TaskDetailsPanel = observer(function TaskDetailsPanel({
   const taskPayload = getRegisteredTaskData(projectId, taskId);
   const workspace = useWorkspace();
   const taskView = useTaskComposition();
-  const conversations = useConversations();
   const previews = usePreviewServers();
   const gitCheckout = workspace.get(gitCheckoutStoreToken);
   const lifecycleScriptsMgr = workspace.get(lifecycleScriptsStoreToken);
@@ -107,7 +93,6 @@ export const TaskDetailsPanel = observer(function TaskDetailsPanel({
   const [copiedBranch, setCopiedBranch] = useState(false);
   const [dockPanel, setDockPanel] = useState<'none' | 'history' | 'media'>('none');
   const [, setLiveTick] = useState(0);
-  const [orchestraSessions, setOrchestraSessions] = useState<OrchestraSession[]>([]);
   const stableMediaRef = useRef<{ sig: string; items: TaskMediaItem[] }>({ sig: '', items: [] });
 
   const isFreeChat = isFreeChatProjectId(projectId);
@@ -143,177 +128,7 @@ export const TaskDetailsPanel = observer(function TaskDetailsPanel({
 
   const scriptTabs = lifecycleScriptsMgr?.tabs ?? [];
   const servers = previews.servers;
-  const allConversations = Array.from(conversations.conversations.values()).filter(
-    (c) => !isSupersededConversation(c.data.id)
-  );
-  const primaryConversationIds = allConversations
-    .filter((c) => !isAgentTeamWorkerTitle(c.data.title))
-    .map((c) => c.data.id);
-  const primaryConversationIdsKey = primaryConversationIds.join('|');
-  const hasActivePrimarySession = allConversations.some(
-    (c) => !isAgentTeamWorkerTitle(c.data.title) && conversations.isSessionActive(c.data.id)
-  );
-  const hasActiveOrchestraWorker = orchestraSessions.some((session) =>
-    session.workers.some((worker) =>
-      isOrchestraWorkerActive(worker, conversations.conversations.get(worker.workerId)?.status)
-    )
-  );
-  const orchestraWorkerIds = orchestraSessions.flatMap((session) =>
-    session.workers.map((worker) => worker.workerId)
-  );
-  const orchestraWorkerIdsKey = orchestraWorkerIds.join('|');
-
-  // Görevdeki Orkestra / Ajan Takımı oturumlarını ve işçilerini izle;
-  // aktif şef veya çalışan işçi varken düzenli yenileyerek alt ajan kartlarını canlı tut.
-  useEffect(() => {
-    const ids = primaryConversationIdsKey ? primaryConversationIdsKey.split('|') : [];
-    if (ids.length === 0) {
-      setOrchestraSessions([]);
-      return;
-    }
-    let cancelled = false;
-    const refresh = () => {
-      void getConversationsClient()
-        .then((client) =>
-          Promise.all(
-            ids.map((conversationId) =>
-              client.orchestra.get({ conversationId }).catch(() => null)
-            )
-          )
-        )
-        .then((results) => {
-          if (cancelled) return;
-          const next = results.filter((session): session is OrchestraSession => session !== null);
-          setOrchestraSessions(next);
-        })
-        .catch(() => {});
-    };
-    refresh();
-    const shouldPoll = hasActivePrimarySession || hasActiveOrchestraWorker;
-    if (!shouldPoll) {
-      return () => {
-        cancelled = true;
-      };
-    }
-    const timer = window.setInterval(refresh, 1500);
-    return () => {
-      cancelled = true;
-      window.clearInterval(timer);
-    };
-  }, [primaryConversationIdsKey, hasActivePrimarySession, hasActiveOrchestraWorker]);
-
-  // Görevdeki tüm ACP oturumlarından alt ajanları ve üretilen medyaları topla;
-  // transkript düğümlerinden gerçek isim / canlı adım / prompt / yanıt bilgilerini zenginleştir.
-  const acpManager = getAcpChatResourceManager(taskId, projectId);
-
-  // Orkestra / Ajan Takımı işçilerinin kendi sohbet depolarını canlı izle ki
-  // sağ alt ajan panelinde araç adımları ve yanıtlar normal alt ajanlar gibi canlı aksın.
-  useEffect(() => {
-    const workerIds = orchestraWorkerIdsKey ? orchestraWorkerIdsKey.split('|') : [];
-    if (workerIds.length === 0) return;
-    for (const workerId of workerIds) {
-      const workerStore = acpManager.acquire(workerId);
-      workerStore.bootstrap();
-    }
-    return () => {
-      for (const workerId of workerIds) {
-        acpManager.release(workerId);
-      }
-    };
-  }, [acpManager, orchestraWorkerIdsKey]);
-
-  const subagents: AgentState[] = [];
-  const seenSubagentIds = new Set<string>();
-  const cancelByAgentId = new Map<string, () => Promise<void> | void>();
-  const allTurnGroups: Array<ReturnType<typeof transcriptTurns>> = [];
-  for (const conv of allConversations) {
-    const store = acpManager.get(conv.data.id);
-    if (!store) continue;
-    const turns = transcriptTurns(store.chatState.transcript.state);
-    if (turns.length > 0) allTurnGroups.push(turns);
-    if (store.agents.length === 0) continue;
-    const parentEffort = store.effort ?? undefined;
-    for (const agent of store.agents) {
-      let node = agent.toolCallId ? findToolNode(turns, agent.toolCallId) : null;
-      if (!node && agent.agentId) {
-        for (const turn of turns) {
-          for (const item of turn.items) {
-            if (item.kind === 'spawn-subagent-tool-call' && item.agentId === agent.agentId) {
-              node = item;
-              break;
-            }
-          }
-          if (node) break;
-        }
-      }
-      let resolvedName = agent.name;
-      let resolvedPrompt = agent.prompt?.trim() ? agent.prompt : undefined;
-      let resolvedSummary = agent.summary?.trim() ? agent.summary : undefined;
-      let resolvedActivities = agent.activities;
-      const resolvedEffort = agent.effort?.trim() ? agent.effort : parentEffort;
-
-      if (node && node.kind === 'spawn-subagent-tool-call') {
-        if (!resolvedName || resolvedName.trim() === 'Agent') {
-          resolvedName = nativeSubagentName(node);
-        }
-        if (!resolvedPrompt && node.inputSummary?.trim()) {
-          resolvedPrompt = node.inputSummary.trim();
-        }
-        if (!resolvedSummary && node.outputText?.trim()) {
-          resolvedSummary = node.outputText.trim();
-        }
-        if ((!resolvedActivities || resolvedActivities.length === 0) && node.children?.length) {
-          resolvedActivities = toolFeedEntries(node.children)
-            .filter((entry): entry is Extract<typeof entry, { kind: 'tool' }> => entry.kind === 'tool')
-            .map<AgentActivityEntry>((entry) => ({
-              id: entry.id,
-              kind: entry.status === 'error' ? 'error' : 'tool',
-              title: entry.title,
-              ...(entry.detail ? { detail: entry.detail } : {}),
-              status: entry.status,
-            }));
-        }
-      }
-
-      const enriched: AgentState = {
-        ...agent,
-        name: resolvedName,
-        ...(resolvedEffort ? { effort: resolvedEffort } : {}),
-        ...(resolvedPrompt ? { prompt: resolvedPrompt } : {}),
-        ...(resolvedSummary ? { summary: resolvedSummary } : {}),
-        ...(resolvedActivities ? { activities: resolvedActivities } : {}),
-      };
-      seenSubagentIds.add(enriched.agentId);
-      subagents.push(enriched);
-      const cancelFn = () => store.cancelSubagent(agent.agentId);
-      cancelByAgentId.set(agent.agentId, cancelFn);
-      if (agent.toolCallId) cancelByAgentId.set(agent.toolCallId, cancelFn);
-    }
-  }
-
-  for (const session of orchestraSessions) {
-    for (const worker of session.workers) {
-      if (seenSubagentIds.has(worker.workerId)) continue;
-      seenSubagentIds.add(worker.workerId);
-      const workerStore = acpManager.get(worker.workerId);
-      const liveTurns = workerStore
-        ? transcriptTurns(workerStore.chatState.transcript.state)
-        : undefined;
-      const liveStatus = conversations.conversations.get(worker.workerId)?.status;
-      const agentState = orchestraWorkerToAgentState({
-        worker,
-        liveStatus,
-        liveTurns,
-      });
-      subagents.push(agentState);
-      const conductorId = session.conversationId;
-      const workerId = worker.workerId;
-      cancelByAgentId.set(workerId, async () => {
-        const client = await getConversationsClient();
-        await client.orchestra.cancelWorker({ conversationId: conductorId, workerId });
-      });
-    }
-  }
+  const { subagents, cancelByAgentId, allTurnGroups } = useTaskAgentActivity(projectId, taskId);
   const rawMediaItems = collectTaskMedia(allTurnGroups);
   const mediaSig = rawMediaItems.map((m) => m.id).join('\n');
   if (stableMediaRef.current.sig !== mediaSig) {
@@ -814,16 +629,14 @@ const LiveWorkDock = observer(function LiveWorkDock({
           onClose={onCloseDockPanel}
         />
       ) : showHistoryPanel ? (
-        <AcpSubagentsPanel
-          embedded
+        <TaskAgentsPanel
           mode="history"
           agents={subagents}
           onClose={onCloseDockPanel}
           onCancelSubagent={onCancelSubagent}
         />
       ) : showLiveAgents ? (
-        <AcpSubagentsPanel
-          embedded
+        <TaskAgentsPanel
           mode="live"
           agents={subagents}
           onCancelSubagent={onCancelSubagent}

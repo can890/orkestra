@@ -1,6 +1,8 @@
 import { describe, expect, it, vi } from 'vitest';
 import { TaskComposition } from '@core/features/workbench/api/browser/task-composition';
 
+vi.mock('@core/features/workbench/api/browser/task-tab-registry', () => ({ taskTabView: {} }));
+
 function createTaskCompositionHarness() {
   const open = vi.fn();
   const revealFile = vi.fn();
@@ -9,7 +11,7 @@ function createTaskCompositionHarness() {
   const taskView = Object.create(TaskComposition.prototype) as TaskComposition;
 
   Object.defineProperties(taskView, {
-    editorView: { value: { revealFile } },
+    editorView: { configurable: true, value: { revealFile } },
     paneLayout: { value: { open } },
     chrome: { value: { commands: { focusRegion, openSidebarTab } } },
   });

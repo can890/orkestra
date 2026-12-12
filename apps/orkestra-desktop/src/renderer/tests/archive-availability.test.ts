@@ -19,6 +19,7 @@ const mocks = vi.hoisted(() => {
   };
   return {
     task,
+    restoreSnoozedTask: vi.fn(),
     manager: {
       tasks: new Map([[task.data.id, task]]),
       archiveTask: vi.fn().mockResolvedValue(undefined),
@@ -38,6 +39,8 @@ vi.mock('@core/features/tasks/api/browser/task-state/task-selectors', () => ({
   taskHostActionAvailability: mocks.hostAction,
 }));
 vi.mock('@core/features/projects/api/browser/stores/project-selectors', () => ({
+  getProjectStore: () => ({ id: 'project-1' }),
+  projectDisplayName: () => 'Offline project',
   getProjectViewStore: () => ({ taskView: mocks.taskView }),
 }));
 vi.mock('@core/features/projects/contributions/browser/project-availability-ui', () => ({
@@ -64,6 +67,9 @@ vi.mock('@core/manifests/browser/modal-api', () => ({
   useOpenModal: () => vi.fn(),
   openModal: vi.fn(),
 }));
+vi.mock('@core/primitives/navigation/browser/navigation-selectors', () => ({
+  getNavigation: () => ({ currentRef: { viewId: 'home', params: {} } }),
+}));
 vi.mock('@core/primitives/navigation/browser/navigation-hooks', () => ({
   useNavigate: () => ({ navigate: vi.fn() }),
   useViewParams: () => ({ taskId: 'task-1', projectId: 'project-1' }),
@@ -86,8 +92,11 @@ vi.mock('@core/features/workbench/api/browser/task-composition-selectors', () =>
   getTaskComposition: () => undefined,
   getTaskWorkspace: () => null,
 }));
+vi.mock('@core/features/workbench/browser/sidebar/sidebar-undo-store', () => ({
+  sidebarUndoStore: { push: vi.fn() },
+}));
 vi.mock('@core/features/workbench/contributions/browser/app-stores', () => ({
-  getSidebarStore: vi.fn(),
+  getSidebarStore: () => ({ restoreSnoozedTask: mocks.restoreSnoozedTask }),
 }));
 vi.mock('@core/features/browser/api/browser/browser-controls-registry', () => ({
   browserControlsRegistry: {},
@@ -119,6 +128,11 @@ vi.mock('@core/primitives/keybindings/browser', () => ({ useSearchFocusHotkeys: 
 vi.mock('@core/primitives/keybindings/browser/shortcut', () => ({ BoundShortcut: () => null }));
 vi.mock('@orkestra/ui/react/primitives', () => ({
   Button: mocks.button,
+  Tooltip: {
+    Root: ({ children }: { children: ReactNode }) => children,
+    Trigger: ({ render }: { render: ReactNode }) => render,
+    Content: () => null,
+  },
   Checkbox: () => null,
   RelativeTime: () => null,
   ToggleGroup: {},
@@ -171,6 +185,7 @@ describe('archive UI availability for provisioned tasks on an unreachable host',
     const props = mocks.menu.mock.calls[0]![0];
     expect(props.archiveDisabledReason).toBeUndefined();
     props.onArchive();
+    if (surface === 'sidebar') expect(mocks.restoreSnoozedTask).toHaveBeenCalledWith('task-1');
     expect(mocks.manager.archiveTask).toHaveBeenCalledWith('task-1');
   });
 

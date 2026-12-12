@@ -444,7 +444,7 @@ function dequeuePromptEffects(queuedPrompts: readonly QueuedPrompt[]): {
 
 /** A prompt may be injected into the running turn while a foreground or agent-originated turn is active. */
 export function canSteer(s: SessionMachineState): boolean {
-  return s.phase.kind === 'working' || s.agentTurnActive;
+  return s.phase.kind === 'working' || (s.phase.kind === 'ready' && s.agentTurnActive);
 }
 
 export function isPromptReady(lifecycle: SessionLifecycle): boolean {

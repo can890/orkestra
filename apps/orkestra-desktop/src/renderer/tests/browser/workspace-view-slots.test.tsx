@@ -12,6 +12,21 @@ vi.mock('@core/features/workbench/browser/sidebar/left-sidebar', () => ({
 vi.mock('@core/features/workbench/browser/window-scope', () => ({
   WindowScope: ({ children }: { children: ReactNode }) => children,
 }));
+vi.mock('@core/features/browser/browser/browser-webview-layer', () => ({
+  BrowserWebviewLayer: () => null,
+}));
+vi.mock('@core/features/hey-sovra-ui/browser/hey-sovra-dock', () => ({
+  HeySovraDock: () => null,
+}));
+vi.mock('@core/features/workbench/browser/history-swipe-navigation', () => ({
+  HistorySwipeNavigation: () => null,
+}));
+vi.mock('@core/features/workbench/browser/quit-hold-overlay', () => ({
+  QuitHoldOverlay: () => null,
+}));
+vi.mock('@core/features/workbench/browser/sidebar/sidebar-drop-overlay', () => ({
+  MainDropZone: ({ children }: { children: ReactNode }) => children,
+}));
 vi.mock('@core/primitives/navigation/browser/navigation-hooks', () => ({
   useWorkspaceSlots: navigationMocks.useWorkspaceSlots,
   useWorkspaceViewParams: () => ({ params: {} }),

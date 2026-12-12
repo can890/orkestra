@@ -14,6 +14,10 @@ import { AcpLiveSession } from '@core/features/conversations/browser/acp/acp-liv
 import type { ProjectHostAccessState } from '@core/features/projects/api/browser/stores/project-context';
 
 const fixture = vi.hoisted(() => ({ context: undefined as unknown }));
+vi.mock('@core/features/conversations/browser/acp/acp-transcript-cache', async (load) => ({
+  ...(await load<Record<string, unknown>>()),
+  saveCachedTranscript: vi.fn(),
+}));
 vi.mock('@core/features/conversations/api/browser/chat/shared-chat-context', () => ({
   getSharedChatContext: () => fixture.context,
 }));

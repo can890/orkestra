@@ -12,6 +12,7 @@ import type {
 import { ok } from '@orkestra/shared';
 import { deferred } from '@orkestra/shared/testing';
 import '@orkestra/ui/style.css';
+import '@renderer/index.css';
 import type { PromptEditorModel } from '@orkestra/ui/react/components';
 import {
   client,
@@ -43,7 +44,7 @@ const fixture = vi.hoisted(() => ({
   providerId: 'codex',
   agents: [] as Array<
     Pick<AgentMetadata, 'id' | 'name'> & {
-      capabilities: Pick<AgentMetadata['capabilities'], 'auth'>;
+      capabilities: Pick<AgentMetadata['capabilities'], 'auth' | 'acp' | 'models'>;
     }
   >,
   pane: undefined as { readonly resolvedTabs: unknown[] } | undefined,
@@ -53,6 +54,16 @@ beforeAll(() => {
     globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT: boolean }
   ).IS_REACT_ACT_ENVIRONMENT = true;
 });
+vi.mock('@core/features/conversations/browser/acp/acp-transcript-cache', async (load) => ({
+  ...(await load<Record<string, unknown>>()),
+  saveCachedTranscript: vi.fn(),
+}));
+vi.mock('@core/features/settings/api/browser/use-app-settings-key', () => ({
+  useAppSettingsKey: () => ({ value: {}, update: vi.fn() }),
+}));
+vi.mock('@core/features/lifecycle-hooks/api/browser/client', () => ({
+  getLifecycleHooksClient: async () => ({ getState: async () => ({ status: 'disabled' }) }),
+}));
 vi.mock('@core/features/conversations/api/browser/client', () => ({
   getConversationsClient: async () => fixture.client,
 }));
@@ -61,6 +72,7 @@ vi.mock('@core/features/conversations/api/browser/chat/shared-chat-context', () 
 }));
 vi.mock('@core/features/conversations/api/browser/stores/conversation-registry', () => ({
   conversationRegistry: {
+    onRebindProject: vi.fn(),
     get: () => ({
       conversations: new Map([
         [
@@ -156,6 +168,14 @@ vi.mock('@core/features/code-review/contributions/browser/review-findings-panel'
   ReviewFindingsSidePanel: () => null,
 }));
 
+function testChatPanel() {
+  return (
+    <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+      <AcpChatPanel />
+    </QueryClientProvider>
+  );
+}
+
 it.each([false, true])(
   'restores the sign-in screen with retained history=%s',
   async (populated) => {
@@ -168,6 +188,8 @@ it.each([false, true])(
         id: 'droid',
         name: 'Droid',
         capabilities: {
+          acp: { kind: 'supported' },
+          models: { kind: 'none' },
           auth: {
             kind: 'supported',
             methods: [
@@ -210,14 +232,10 @@ it.each([false, true])(
     const parent = document.createElement('div');
     parent.style.cssText = 'width:1000px;height:700px;position:relative;font-family:system-ui';
     parent.className = 'emlight';
-    const css = document.createElement('style');
-    css.textContent =
-      '.relative {position:relative}.absolute {position:absolute}.h-full {height:100%}.overflow-hidden {overflow:hidden}.inset-0 {inset:0}.pointer-events-auto {pointer-events:auto}';
-    document.head.append(css);
     document.body.append(parent);
     const root = createRoot(parent);
     try {
-      await act(async () => root.render(<AcpChatPanel />));
+      await act(async () => root.render(testChatPanel()));
       await vi.waitFor(() =>
         expect(parent.querySelector('[contenteditable="true"]')).not.toBeNull()
       );
@@ -249,7 +267,7 @@ it.each([false, true])(
       });
       expect(retry).not.toHaveBeenCalled();
       const authError = store.loadError;
-      await act(async () => page.getByRole('button', { name: 'Retry', exact: true }).click());
+      await act(async () => page.getByRole('button', { name: 'Tekrar Dene', exact: true }).click());
       expect(retry).toHaveBeenCalledOnce();
       await act(async () =>
         runInAction(() => {
@@ -273,7 +291,6 @@ it.each([false, true])(
       store.dispose();
       context.dispose();
       parent.remove();
-      css.remove();
       fixture.providerId = 'codex';
       fixture.restored = false;
       fixture.agents = [];
@@ -300,13 +317,7 @@ it('adds an inline image mention only when the draft already had text at attachm
   document.body.append(parent);
   const root = createRoot(parent);
   try {
-    await act(async () =>
-      root.render(
-        <QueryClientProvider client={new QueryClient()}>
-          <AcpChatPanel />
-        </QueryClientProvider>
-      )
-    );
+    await act(async () => root.render(testChatPanel()));
     const input = parent.querySelector<HTMLInputElement>('input[type="file"]')!;
     const editor = parent.querySelector<HTMLElement>('[data-testid="prompt-editor"]')!;
     const addImage = async (name: string) => {
@@ -371,10 +382,6 @@ it('restores caret, viewport and undo/redo across conversation and non-chat tab 
   const parent = document.createElement('div');
   parent.style.cssText = 'width:1000px;height:700px;position:relative;font-family:system-ui';
   parent.className = 'emlight';
-  const css = document.createElement('style');
-  css.textContent =
-    '.relative {position:relative}.absolute {position:absolute}.h-full {height:100%}.overflow-hidden {overflow:hidden}.inset-0 {inset:0}';
-  document.head.append(css);
   document.body.append(parent);
   const root = createRoot(parent);
   type Editor = ReturnType<PromptEditorModel['attach']>['editor'];
@@ -390,7 +397,7 @@ it('restores caret, viewport and undo/redo across conversation and non-chat tab 
     await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
   }
   try {
-    await act(async () => root.render(<AcpChatPanel />));
+    await act(async () => root.render(testChatPanel()));
     await vi.waitFor(() => expect(input()).not.toBeNull());
     const editor = input().editor;
     await act(async () => {
@@ -447,7 +454,6 @@ it('restores caret, viewport and undo/redo across conversation and non-chat tab 
     fixture.pane = undefined;
     context.dispose();
     parent.remove();
-    css.remove();
   }
 });
 
@@ -529,17 +535,13 @@ it.each([
   const parent = document.createElement('div');
   parent.style.cssText = 'width:1000px;height:700px;position:relative;font-family:system-ui';
   parent.className = 'emlight';
-  const css = document.createElement('style');
-  css.textContent =
-    '.relative {position:relative}.absolute {position:absolute}.h-full {height:100%}.overflow-hidden {overflow:hidden}.inset-0 {inset:0}';
-  document.head.append(css);
   document.body.append(parent);
   const root = createRoot(parent);
   const editor = () => parent.querySelector<HTMLElement>('[contenteditable="true"]');
   const editorY = () => editor()!.getBoundingClientRect().top - parent.getBoundingClientRect().top;
   let initialEditorY: number | undefined;
   try {
-    await act(async () => root.render(<AcpChatPanel />));
+    await act(async () => root.render(testChatPanel()));
     if (!restored) {
       await vi.waitFor(() => expect(editor()).not.toBeNull());
       expect(editorY()).toBeLessThan(450);
@@ -658,7 +660,6 @@ it.each([
     await session.dispose();
     context.dispose();
     parent.remove();
-    css.remove();
   }
 });
 
@@ -779,7 +780,7 @@ it.each([
     document.body.append(parent);
     const root = createRoot(parent);
     try {
-      await act(async () => root.render(<AcpChatPanel />));
+      await act(async () => root.render(testChatPanel()));
       store.bootstrap();
       await vi.waitFor(() => expect(store.messageCount).toBe(2));
       await vi.waitFor(() => expect(parent.textContent).toContain('Work currently in progress'));

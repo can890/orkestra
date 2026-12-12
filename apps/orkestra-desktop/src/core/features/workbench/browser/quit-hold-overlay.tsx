@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
-import { getDesktopWireClient } from '@renderer/lib/runtime/desktop-wire-client';
+import { getHostClient } from '@core/primitives/desktop-host/browser/host-client';
+import { log } from '@core/primitives/logging/browser/logger';
 
 const HINT_VISIBLE_MS = 1500;
 
@@ -15,19 +16,24 @@ export function QuitHoldOverlay() {
     let hideTimer: number | undefined;
     let unsubscribe: (() => void) | undefined;
 
-    void getDesktopWireClient().then(async (client) => {
-      const nextUnsubscribe = await client.host.events.subscribe(undefined, {
-        onEvent: (event) => {
-          if (event.type !== 'quit-shortcut-hint') return;
-          setVisible(true);
-          window.clearTimeout(hideTimer);
-          hideTimer = window.setTimeout(() => setVisible(false), HINT_VISIBLE_MS);
-        },
-        onGap: () => {},
+    void getHostClient()
+      .then(async (client) => {
+        if (disposed) return;
+        const nextUnsubscribe = await client.events.subscribe(undefined, {
+          onEvent: (event) => {
+            if (disposed || event.type !== 'quit-shortcut-hint') return;
+            setVisible(true);
+            window.clearTimeout(hideTimer);
+            hideTimer = window.setTimeout(() => setVisible(false), HINT_VISIBLE_MS);
+          },
+          onGap: () => {},
+        });
+        if (disposed) nextUnsubscribe();
+        else unsubscribe = nextUnsubscribe;
+      })
+      .catch((error: unknown) => {
+        if (!disposed) log.warn('Çıkış uyarısı dinlenemedi', { error });
       });
-      if (disposed) nextUnsubscribe();
-      else unsubscribe = nextUnsubscribe;
-    });
 
     return () => {
       disposed = true;
@@ -46,7 +52,7 @@ export function QuitHoldOverlay() {
     <div
       role="status"
       aria-live="polite"
-      className="pointer-events-none fixed inset-x-0 top-[20%] z-[200] flex justify-center animate-in fade-in zoom-in-95 duration-150"
+      className="pointer-events-none fixed inset-x-0 top-[20%] z-[200] flex animate-in justify-center duration-150 zoom-in-95 fade-in"
     >
       <div className="rounded-full border border-border-1 bg-foreground/95 px-6 py-3 text-base font-semibold text-background shadow-2xl">
         Çıkmak için {shortcut} tuşuna tekrar basın

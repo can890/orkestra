@@ -16,12 +16,13 @@ const mocks = vi.hoisted(() => ({
   },
 }));
 
-vi.mock('@orkestra/ui/react/primitives', async () => {
+vi.mock('@orkestra/ui/react/primitives', async (importOriginal) => {
   const { createElement } = await import('react');
   const Container = ({ children }: { children?: React.ReactNode }) =>
     createElement('div', null, children);
 
   return {
+    ...(await importOriginal<Record<string, unknown>>()),
     Field: { Root: Container },
     Label: Container,
     MicroLabel: Container,

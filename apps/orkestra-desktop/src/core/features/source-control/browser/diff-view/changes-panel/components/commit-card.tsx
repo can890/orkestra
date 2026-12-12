@@ -57,7 +57,11 @@ export const CommitCard = observer(function CommitCard({ autoStage = false }: Co
   const stageAllIfNeeded = async (): Promise<boolean> => {
     if (!autoStage) return true;
     changesView.suppressNextAutoExpand('staged');
-    const result = await git.stageAllFiles();
+    const result = await changesView.stageVisibleFiles();
+    if (!result) {
+      setPhase('idle');
+      return false;
+    }
     if (!result.success) {
       toast.error(`Failed to stage changes: ${formatErrorType(result.error)} `);
       setPhase('idle');

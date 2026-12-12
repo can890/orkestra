@@ -7,7 +7,7 @@ import { err, ok, type Result } from '@orkestra/shared';
 import { and, eq, isNull, sql } from 'drizzle-orm';
 import { isContextHandoffSystemPrompt } from '@core/features/conversations/api/context-handoff-package';
 import { conversationWireEvents } from '@core/features/conversations/api/node';
-import { resolveServerAcpPermissionDefaults } from '@core/features/conversations/node/default-permission-from-db';
+import { resolveServerAcpPermissionDefaults } from '@core/features/conversations/api/node/default-permission-from-db';
 import {
   buildHostConversationCreateInput,
   compensateHostConversationRecord,

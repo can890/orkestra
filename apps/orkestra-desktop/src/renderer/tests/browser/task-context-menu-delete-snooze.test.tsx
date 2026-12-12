@@ -13,7 +13,10 @@ import { openModal } from '@core/manifests/browser/modal-api';
 import { modalStore } from '@core/primitives/modals/react/modal-store';
 import { ThemeProvider } from '@core/primitives/theme/browser/theme-provider';
 import { ModalRenderer } from '@renderer/lib/modal/modal-renderer';
-import { SidebarMenuAction, SidebarMenuRow } from './sidebar-primitives';
+import {
+  SidebarMenuAction,
+  SidebarMenuRow,
+} from '@core/features/workbench/browser/sidebar/sidebar-primitives';
 
 const preflightMock = vi.hoisted(() => ({
   fn: vi.fn(),
@@ -26,10 +29,7 @@ vi.mock('@core/features/tasks/api/browser/client', () => ({
 }));
 
 vi.mock('@core/features/tasks/api/browser/task-state/task-selectors', async (importOriginal) => {
-  const actual =
-    await importOriginal<
-      typeof import('@core/features/tasks/api/browser/task-state/task-selectors')
-    >();
+  const actual = await importOriginal<Record<string, unknown>>();
   return {
     ...actual,
     taskHostActionAvailability: () => ({ kind: 'enabled' }),

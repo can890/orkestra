@@ -20,6 +20,10 @@ import { AcpChatStore } from '@core/features/conversations/browser/acp/acp-chat-
 import type { ProjectHostAccessState } from '@core/features/projects/api/browser/stores/project-context';
 
 const fixture = vi.hoisted(() => ({ client: undefined as unknown, context: undefined as unknown }));
+vi.mock('@core/features/conversations/browser/acp/acp-transcript-cache', async (load) => ({
+  ...(await load<Record<string, unknown>>()),
+  saveCachedTranscript: vi.fn(),
+}));
 vi.mock('@core/features/conversations/api/browser/client', () => ({
   getConversationsClient: async () => fixture.client,
 }));

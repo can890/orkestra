@@ -199,11 +199,10 @@ import { withArtifactOutputContext, withProjectWorkspaceContext } from './artifa
 import {
   ATTACH_CHAT_CONTEXT_EVENT,
   COMPOSER_DROP_ZONE_ATTR,
-  buildReferencedChatsContext,
-  searchRecentChatMentions,
   type AttachChatContextEventDetail,
   type AttachedChatRef,
-} from './attached-chat-context';
+} from '@core/features/conversations/api/browser/chat-drop';
+import { buildReferencedChatsContext, searchRecentChatMentions } from './attached-chat-context';
 import { BoardSubagentHeaderPill, BoardSubagentMiniWatch } from './board-subagent-mini-watch';
 import {
   ChatMiniTerminalController,

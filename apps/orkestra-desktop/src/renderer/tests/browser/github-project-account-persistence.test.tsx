@@ -53,7 +53,8 @@ vi.mock('@core/features/projects/api/browser/stores/project-selectors', () => ({
 vi.mock('@core/features/integrations/api/browser/use-project-account', () => ({
   useProjectAccount: () => ({ value: personal, provenance: { kind: 'set' } }),
 }));
-vi.mock('@core/features/integrations/api/browser/use-provider-accounts', () => ({
+vi.mock('@core/features/integrations/api/browser/use-provider-accounts', async (load) => ({
+  ...(await load<Record<string, unknown>>()),
   useAccounts: () => ({ data: [personal, work] }),
 }));
 vi.mock('@core/features/source-control/api/browser/stores/source-control-selectors', () => ({

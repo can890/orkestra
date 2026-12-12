@@ -1,15 +1,11 @@
 import { openFixture } from '@tooling/utils/db';
 import { eq } from 'drizzle-orm';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { conversationRegistryTable as conversations } from '@core/features/conversations/api/node/registry';
+import { workspaceRegistryTable as workspaces } from '@core/features/workspaces/api/node/registry';
 import { FREE_CHAT_PROJECT_ID } from '@core/primitives/projects/api';
 import { appDbPokes } from '@core/services/app-db/node/pokes';
-import {
-  conversations,
-  projects,
-  tasks,
-  terminals,
-  workspaces,
-} from '@core/services/app-db/node/schema';
+import { projects, tasks, terminals } from '@core/services/app-db/node/schema';
 import { taskWireEvents } from '../event-host';
 import { moveTaskToProject } from './moveTaskToProject';
 

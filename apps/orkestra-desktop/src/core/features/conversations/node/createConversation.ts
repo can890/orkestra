@@ -30,7 +30,7 @@ import type { TelemetryService } from '@core/primitives/telemetry/api/telemetry'
 import type { AppDb } from '@core/services/app-db/node/db';
 import { appDbPokes } from '@core/services/app-db/node/pokes';
 import { tasks } from '@core/services/app-db/node/schema';
-import { resolveServerAcpPermissionDefaults } from './default-permission-from-db';
+import { resolveServerAcpPermissionDefaults } from '../api/node/default-permission-from-db';
 import { launchTuiConversation } from './launch-tui-conversation';
 import {
   assertProviderAllowedByPolicy,

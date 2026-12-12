@@ -78,7 +78,7 @@ describe('AcpChatStore cleared model notice', () => {
         ({
           session: { state: { pendingPrompt: null }, setPendingPrompt: vi.fn() },
           transcript: {
-            state: { displayTurns: [], activeTurnSnapshot: null },
+            state: { committedTurns: [], displayTurns: [], activeTurnSnapshot: null },
             needsHistory: false,
             applyPage: () => true,
           },

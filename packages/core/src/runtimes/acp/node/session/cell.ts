@@ -615,20 +615,18 @@ export class SessionCell {
     try {
       const settled = new Promise<boolean>((resolve) => {
         let done = false;
-        let timer: ReturnType<typeof setTimeout> | undefined;
-        let unsub: (() => void) | undefined;
         const finish = (ready: boolean): void => {
           if (done) return;
           done = true;
-          if (timer) clearTimeout(timer);
-          unsub?.();
+          clearTimeout(timer);
+          unsub();
           resolve(ready);
         };
-        unsub = this.machine.subscribe(() => {
+        const unsub = this.machine.subscribe(() => {
           if (isIdle()) finish(true);
           else if (isClosed()) finish(false);
         });
-        timer = setTimeout(() => finish(isIdle()), timeoutMs);
+        const timer = setTimeout(() => finish(isIdle()), timeoutMs);
         // Check again synchronously in case cancellation already transitioned before subscription.
         if (isIdle()) finish(true);
         else if (isClosed()) finish(false);

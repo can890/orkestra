@@ -1,6 +1,8 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { TaskComposition } from './task-composition';
 
+vi.mock('@core/features/workbench/api/browser/task-tab-registry', () => ({ taskTabView: {} }));
+
 const mocks = vi.hoisted(() => ({
   navigation: { currentRef: { viewId: 'task', params: { projectId: 'project', taskId: 'task' } } },
   project: vi.fn(),

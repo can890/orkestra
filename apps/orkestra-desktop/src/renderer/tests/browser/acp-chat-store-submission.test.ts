@@ -37,9 +37,16 @@ const mementoTestState = vi.hoisted(() => ({
 }));
 
 const conversationClientTestState = vi.hoisted(() => ({
+  loadCachedTranscript: vi.fn<() => Promise<HistoryPage['turns'] | null>>(async () => null),
   uploadAttachment: vi.fn(),
   downloadAttachment: vi.fn(),
   deleteAttachment: vi.fn(),
+}));
+
+vi.mock('@core/features/conversations/browser/acp/acp-transcript-cache', async (load) => ({
+  ...(await load<Record<string, unknown>>()),
+  loadCachedTranscript: conversationClientTestState.loadCachedTranscript,
+  saveCachedTranscript: vi.fn(),
 }));
 
 vi.mock('@core/features/conversations/api/browser/chat/shared-chat-context', () => ({
@@ -184,6 +191,7 @@ describe('AcpChatStore prompt submission', () => {
       const store = new AcpChatStore('conversation-1', 'project-1', 'task-1', host as never);
       store.session = {
         sessionState: { current: idleState },
+        usage: { current: () => null },
         get usable() {
           return usable.get();
         },
@@ -294,7 +302,7 @@ describe('AcpChatStore prompt submission', () => {
     }
   });
 
-  it('keeps drafting local while rejecting remote actions on an unusable session', () => {
+  it('keeps drafting local while rejecting remote actions on an unusable session', async () => {
     const remoteAction = vi.fn();
     const store = createStore(idleState(), remoteAction, {
       usable: false,
@@ -308,7 +316,7 @@ describe('AcpChatStore prompt submission', () => {
       store.setModel('model');
       store.setMode('mode');
       store.setEffort('high');
-      store.setCollaborationMode('plan');
+      await store.setCollaborationMode('plan');
       store.stop();
       store.deleteQueuedPrompt('queued');
       store.reorderQueuedPrompts(['queued']);
@@ -480,10 +488,13 @@ describe('AcpChatStore prompt submission', () => {
     expect(store.draftText).toBe('');
   });
 
-  it('restores the persisted draft when the live session is unavailable', async () => {
+  it('keeps the persisted draft when the live session is unavailable', async () => {
     const store = createStore(idleState(), vi.fn());
     const attachment = promptAttachment('attachment-no-session', 'data:image/png;base64,AQ==');
-    store.session = null;
+    runInAction(() => {
+      store.session = null;
+      store.historyLoading = false;
+    });
     store.setDraftText('retry me');
     store.addDraftAttachments([attachment]);
 
@@ -491,7 +502,9 @@ describe('AcpChatStore prompt submission', () => {
 
     await vi.waitFor(() => expect(store.draftText).toBe('retry me'));
     expect(store.draftAttachments).toEqual([attachment]);
-    expect(setPendingPrompt).toHaveBeenLastCalledWith(null);
+    expect(chatSessionTestState.pendingPrompt).toBeNull();
+    expect(setPendingPrompt).not.toHaveBeenCalled();
+    expect(store.submitHoldReason).toBeTruthy();
     expect(mementoTestState.producer?.()).toEqual({
       version: '1',
       text: 'retry me',
@@ -842,6 +855,22 @@ describe('AcpChatStore prompt submission', () => {
     store.dispose();
   });
 
+  it('does not replace a live empty history with a late disk snapshot', async () => {
+    const disk = deferred<HistoryPage['turns']>();
+    conversationClientTestState.loadCachedTranscript.mockReturnValueOnce(disk.promise);
+    const live = fakeLiveSession(idleState(), { turns: [], nextCursor: null });
+    const store = await bootstrapWithSession(live.session);
+    try {
+      expect(store.historyKnown).toBe(true);
+      disk.resolve(historyPage('stale').turns);
+      await disk.promise;
+      await new Promise((resolve) => requestAnimationFrame(resolve));
+      expect(transcriptTestState.committedTurns).toEqual([]);
+    } finally {
+      store.dispose();
+    }
+  });
+
   it('keeps the attached composer available when background activation fails', async () => {
     const loadHistory = vi.fn(async () => ({
       success: false as const,
@@ -894,7 +923,7 @@ describe('AcpChatStore prompt submission', () => {
       )
       .mockResolvedValue();
 
-    store.setCollaborationMode('plan');
+    await store.setCollaborationMode('plan');
 
     await vi.waitFor(() => expect(setOption).toHaveBeenCalledWith('collaborationMode', 'plan'));
     expect(rememberPreference).toHaveBeenCalledWith({ collaborationMode: 'plan' });
@@ -934,6 +963,8 @@ describe('AcpChatStore prompt submission', () => {
       expect(historySeed).toHaveBeenCalledOnce();
 
       live.loadHistory.mockResolvedValueOnce({ success: true, data: historyPage('recovered') });
+      // A revision alone must not trigger another failed activation. Finish the replay first.
+      live.sessionState.set({ ...idleState(), lifecycle: 'replaying', historyRevision: 1 });
       live.sessionState.set({ ...idleState(), historyRevision: 1 });
       await vi.waitFor(() => expect(transcriptTestState.committedTurns[0]?.id).toBe('recovered'));
       expect(store.loadError).toBeNull();
@@ -1202,6 +1233,7 @@ function createStore(
   store.session = {
     usable: true,
     sessionState: { current: () => state },
+    usage: { current: () => null },
     sendPrompt,
     dispose: vi.fn(),
     ...sessionOverrides,

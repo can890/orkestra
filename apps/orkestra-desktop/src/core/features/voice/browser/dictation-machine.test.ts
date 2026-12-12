@@ -53,8 +53,14 @@ describe('dictationReducer', () => {
   it('geçersiz geçişleri yok sayar', () => {
     const transcribing: DictationState = { kind: 'transcribing' };
     expect(dictationReducer(transcribing, { type: 'start' })).toBe(transcribing);
-    expect(dictationReducer(transcribing, { type: 'cancel' })).toBe(transcribing);
     expect(dictationReducer(initialDictationState, { type: 'stop' })).toBe(initialDictationState);
+  });
+
+  it('yazıya dökme iptal edilince geç yanıtları yok sayar', () => {
+    const cancelled = dictationReducer({ kind: 'transcribing' }, { type: 'cancel' });
+    expect(cancelled).toEqual({ kind: 'idle' });
+    expect(dictationReducer(cancelled, { type: 'transcribed' })).toBe(cancelled);
+    expect(dictationReducer(cancelled, { type: 'failed', message: 'geç' })).toBe(cancelled);
   });
 });
 

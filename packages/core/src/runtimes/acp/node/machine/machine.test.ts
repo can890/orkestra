@@ -335,14 +335,20 @@ describe('Steer and priority front queuing', () => {
     expect(isErr(decide(closed, { type: 'Steer', prompt }))).toBe(true);
   });
 
-  it('canSteer only holds for a working foreground turn', () => {
+  it('allows steering during a foreground turn or active agent turn', () => {
     expect(canSteer(makeWorking())).toBe(true);
+    const agentTurn = evolve(makeReady(), { type: 'AgentActivity', active: true }).state;
+    expect(canSteer(agentTurn)).toBe(true);
+  });
+
+  it('rejects steering outside usable phases even if agent activity is still reported', () => {
     expect(canSteer(makeReady())).toBe(false);
     expect(canSteer(initialMachineState(CONV_ID))).toBe(false);
     const cancelling = evolve(makeWorking(), { type: 'CancellationRequested' }).state;
     expect(canSteer(cancelling)).toBe(false);
+    expect(canSteer(evolve(cancelling, { type: 'AgentActivity', active: true }).state)).toBe(false);
     const agentTurn = evolve(makeReady(), { type: 'AgentActivity', active: true }).state;
-    expect(canSteer(agentTurn)).toBe(false);
+    expect(canSteer(evolve(agentTurn, { type: 'ProcessClosed', exitCode: 1 }).state)).toBe(false);
   });
 
   it('keeps Prompt queueing unchanged while working', () => {
