@@ -201,30 +201,16 @@ final class MicCaptureController {
     }
 
     @discardableResult
-    private func configureAndStartEngine(reason: String, processVoice: Bool = true) -> Bool {
+    private func configureAndStartEngine(reason: String) -> Bool {
         teardownEngine()
 
         let nextEngine = AVAudioEngine()
         let inputNode = nextEngine.inputNode
-        // Donanım destekliyorsa görüşme tipi yankı ve gürültü temizliğini kullan.
-        // Otomatik kazanç uzaktaki televizyonu da yükseltebilir.
-        if processVoice {
-            do {
-                try inputNode.setVoiceProcessingEnabled(true)
-                inputNode.isVoiceProcessingAGCEnabled = false
-                if #available(macOS 14.0, *) {
-                    inputNode.voiceProcessingOtherAudioDuckingConfiguration =
-                        AVAudioVoiceProcessingOtherAudioDuckingConfiguration(
-                            enableAdvancedDucking: false, duckingLevel: .min)
-                }
-            } catch {
-                return configureAndStartEngine(reason: reason, processVoice: false)
-            }
-        }
+        // Görüşme modu bazı Mac'lerde yedi kanal açıyor. Uyandırma için
+        // varsayılan girişi koru, gürültüyü komut yakalanırken süz.
         let inputFormat = inputNode.outputFormat(forBus: 0)
 
         guard inputFormat.sampleRate > 0, inputFormat.channelCount > 0 else {
-            if processVoice { return configureAndStartEngine(reason: reason, processVoice: false) }
             recordFailure(
                 reason: reason,
                 detail: "kullanılabilir mikrofon girişi bulunamadı (sr=\(inputFormat.sampleRate), ch=\(inputFormat.channelCount))"
@@ -233,7 +219,6 @@ final class MicCaptureController {
         }
 
         guard let converter = AVAudioConverter(from: inputFormat, to: targetFormat) else {
-            if processVoice { return configureAndStartEngine(reason: reason, processVoice: false) }
             recordFailure(reason: reason, detail: "ses dönüştürücü oluşturulamadı")
             return false
         }
@@ -295,7 +280,6 @@ final class MicCaptureController {
         } catch {
             engine = nextEngine
             teardownEngine()
-            if processVoice { return configureAndStartEngine(reason: reason, processVoice: false) }
             recordFailure(reason: reason, detail: "ses motoru başlatılamadı: \(error.localizedDescription)")
             return false
         }

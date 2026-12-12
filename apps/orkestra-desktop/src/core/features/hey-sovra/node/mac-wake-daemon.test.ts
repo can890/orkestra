@@ -1012,6 +1012,27 @@ describe('MacWakeDaemonController', () => {
       expect(parsed.gapLen).toBeLessThan(30);
     });
 
+    it('yalın uyandırmaya erken yanıt verir, komutun içindeki duraklamada bekler', () => {
+      const pyCode = [
+        'import sys',
+        `sys.path.insert(0, ${JSON.stringify(scriptDir)})`,
+        'import wake_daemon as wd',
+        'frames = [bytes(wd.FRAME_BYTES)] * 15',
+        'calls = []',
+        'def decode(blocks):',
+        '    calls.append(len(blocks))',
+        '    return "Hey Sovra!"',
+        'for quiet in range(5): assert not wd._early_bare_wake(frames, quiet, decode)',
+        'assert not calls',
+        'assert wd._early_bare_wake(frames, 5, decode) == "hey sovra"',
+        'assert calls == [15]',
+        'for phrase in ("Hey Sovra yarın sabah", "he sonra görüşürüz", ""):',
+        '    assert not wd._early_bare_wake(frames, 5, lambda _: phrase)',
+        'assert len(frames) == 15 and wd.SILENCE_FRAMES_TO_END == 22',
+      ].join('\n');
+      execFileSync('python3', ['-c', pyCode], { encoding: 'utf8' });
+    });
+
     it('yanlış uyanmaları reddeder, ilk heceyi ve 12 saniyeyi geçen komutu korur', () => {
       const pyCode = [
         'import json, math, os, sys, threading, time',

@@ -38,6 +38,7 @@ FRAME_BYTES = FRAME_SAMPLES * 2  # Int16 mono
 
 VAD_MIN_RMS = float(os.environ.get("SOVRA_WAKE_RMS_THRESHOLD", "0.010"))
 INITIAL_NOISE_FLOOR = 0.004
+BARE_WAKE_SILENCE_FRAMES = 5   # Yalnızca uyandırma sözü söylendiyse 0,5 sn sonra yanıtla
 SILENCE_FRAMES_TO_END = 22     # 2,2 sn düşünme ve nefes arası
 MAX_SPEECH_FRAMES = 300        # 30 sn üst sınır
 PRE_ROLL_FRAMES = 4            # İlk heceden önceki kısa tampon
@@ -576,6 +577,21 @@ def _candidate_bridge_files() -> list[Path]:
 
 def _vad_threshold(noise_floor: float) -> float:
     return max(VAD_MIN_RMS, noise_floor * 2.5 + 0.006)
+
+
+def _early_bare_wake(
+    frames: list[bytes], silent_frames: int, decode_fn,  # type: ignore[no-untyped-def]
+) -> str:
+    """Komut başlamışsa ara sonucu kullanma ve aynı tamponu dinlemeye devam et."""
+    if silent_frames != BARE_WAKE_SILENCE_FRAMES or len(frames) < silent_frames + 3:
+        return ""
+    try:
+        raw = str(decode_fn(frames) or "").strip()
+    except Exception as exc:
+        _log(f"Kısa uyandırma çözümleme hatası: {exc}")
+        return ""
+    matched, command, phrase = detect_hey_sovra_wake(raw)
+    return phrase if matched and not command else ""
 
 
 def _followup_threshold(noise_floor: float, wake_peak_rms: float = 0.0) -> float:
@@ -1204,6 +1220,10 @@ def run_daemon() -> int:
         barge_in_gate = BargeInGate()
         rolling_tracker = RollingWakeTracker()
         suppressed_broken_until_ms = 0.0
+        # Başlangıçta mikrofon açıldığı halde duyulur örnek gelmeyen durumları
+        # ayırt et. Sesin kendisini veya ortamda konuşulanları günlüğe yazma.
+        meter_count = meter_crossings = 0
+        meter_peak = 0.0
 
         try:
             while not _STOP:
@@ -1219,6 +1239,19 @@ def run_daemon() -> int:
 
                 rms = _pcm16_rms(frame, np)
                 now_ms = time.time() * 1000.0
+                if meter_count < 1800:
+                    meter_count += 1
+                    meter_peak = max(meter_peak, rms)
+                    meter_crossings += int(rms >= _vad_threshold(noise_floor))
+                    if meter_count % 150 == 0:
+                        _log(
+                            f"Mikrofon ölçümü: tepe={meter_peak:.4f} "
+                            f"eşik={_vad_threshold(noise_floor):.4f} "
+                            f"aşım={meter_crossings} "
+                            f"bastırma={int(suppress_until_ms > now_ms)}"
+                        )
+                        meter_peak = 0.0
+                        meter_crossings = 0
 
                 # Ses tanıtma kaydı sürerken hiçbir şeye tepki verme (kullanıcı "Hey Sovra" diyor).
                 if now_ms < float(bridge_meta_cache.get("pause_until_ms", 0.0) or 0.0):
@@ -1379,7 +1412,24 @@ def run_daemon() -> int:
                     silent_frames = 0
 
                 wake_candidate: tuple[list[bytes], str, str] | None = None
-                if silent_frames >= SILENCE_FRAMES_TO_END or len(speech_frames) >= MAX_SPEECH_FRAMES:
+                bare_phrase = ""
+                if silent_frames == BARE_WAKE_SILENCE_FRAMES and (
+                    time.monotonic() - last_wake_at >= WAKE_COOLDOWN_SEC
+                ):
+                    bare_phrase = _early_bare_wake(
+                        speech_frames,
+                        silent_frames,
+                        lambda frames: _decode_utterance(recognizer, hotwords_encoded, frames, np),
+                    )
+                if bare_phrase:
+                    # Ortak ses kimliği kontrolü ve cihaz seçimi aşağıda aynen uygulanır.
+                    wake_candidate = (speech_frames, "", bare_phrase)
+                    speech_frames = []
+                    in_speech = False
+                    silent_frames = 0
+                    pre_roll.clear()
+                    rolling_tracker.reset()
+                elif silent_frames >= SILENCE_FRAMES_TO_END or len(speech_frames) >= MAX_SPEECH_FRAMES:
                     captured = speech_frames
                     speech_frames = []
                     in_speech = False
