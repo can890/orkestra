@@ -49,6 +49,7 @@ export {
   type ColabIdleEvaluation,
   type ColabIdlePolicyInput,
   type ColabMachineRole,
+  type ColabOffloadMode,
   type ColabQwenPhase,
   type ColabQwenStatus,
   type ColabQwenVariant,
@@ -124,6 +125,7 @@ export {
 export {
   downloadColabPathToHost,
   ensureColabToolboxForWorkspace,
+  invalidateProjectSyncSession,
   resolveColabProjectDir,
   runProjectOnColab,
   syncProjectToColab,
@@ -134,6 +136,14 @@ export {
   type ColabProjectSyncResult,
   type ColabRemoteProjectHost,
 } from './impl/qwen-colab/project-sync';
+
+export {
+  classifyColabCommand,
+  type ClassifyColabCommandOptions,
+  type ColabCommandCategory,
+  type ColabCommandClassification,
+  type ColabCommandTarget,
+} from './impl/qwen-colab/compute-routing';
 
 export {
   COLAB_TOOLBOX_DIR,

@@ -965,6 +965,7 @@ describe('config persistence, clamping, and legacy state hydration', () => {
     expect(status.phase).toBe('running');
     expect(status.aiStatus).toBe('running');
     expect(status.autoOffloadEnabled).toBe(true);
+    expect(status.offloadMode).toBe('hybrid');
     expect(status.computeIdleTimeoutMinutes).toBe(DEFAULT_COMPUTE_IDLE_MINUTES);
     expect(status.aiIdleTimeoutMinutes).toBe(DEFAULT_AI_IDLE_MINUTES);
     expect(status.activeComputeJobs).toBe(0);
@@ -982,6 +983,7 @@ describe('config persistence, clamping, and legacy state hydration', () => {
     });
 
     expect(updated.autoOffloadEnabled).toBe(false);
+    expect(updated.offloadMode).toBe('off');
     expect(updated.computeIdleTimeoutMinutes).toBe(720);
     expect(updated.aiIdleTimeoutMinutes).toBe(5);
 
@@ -990,6 +992,7 @@ describe('config persistence, clamping, and legacy state hydration', () => {
     const persisted = JSON.parse(readFileSync(configPath, 'utf8'));
     expect(persisted).toEqual({
       autoOffloadEnabled: false,
+      offloadMode: 'off',
       autoScaleEnabled: true,
       computeIdleTimeoutMinutes: 720,
       aiIdleTimeoutMinutes: 5,
@@ -997,6 +1000,7 @@ describe('config persistence, clamping, and legacy state hydration', () => {
     });
     expect(getColabComputeConfig()).toEqual({
       autoOffloadEnabled: false,
+      offloadMode: 'off',
       autoScaleEnabled: true,
       computeIdleTimeoutMinutes: 720,
       aiIdleTimeoutMinutes: 5,
@@ -1008,6 +1012,58 @@ describe('config persistence, clamping, and legacy state hydration', () => {
     });
     expect(lowClamped.computeIdleTimeoutMinutes).toBe(5);
     expect(lowClamped.aiIdleTimeoutMinutes).toBe(720);
+    expect(lowClamped.offloadMode).toBe('off');
+  });
+
+  it('persists 3-mode offloadMode cleanly and stays backward-compatible with autoOffloadEnabled patches', async () => {
+    const stateFile = createIsolatedStateFile();
+    const configPath = resolveColabConfigPath();
+
+    // Varsayılan hibrit moddur.
+    expect(getColabComputeConfig().offloadMode).toBe('hybrid');
+    expect(getColabQwenStatus().offloadMode).toBe('hybrid');
+
+    // colab_all modu autoOffloadEnabled=true olarak kaydedilir.
+    const allMode = await updateColabComputeConfig({ offloadMode: 'colab_all' });
+    expect(allMode.offloadMode).toBe('colab_all');
+    expect(allMode.autoOffloadEnabled).toBe(true);
+    expect(JSON.parse(readFileSync(configPath, 'utf8')).offloadMode).toBe('colab_all');
+    expect(JSON.parse(readFileSync(stateFile, 'utf8')).status.offloadMode).toBe('colab_all');
+
+    // Eski boolean patch `autoOffloadEnabled: true` mevcut `colab_all` modunu korur.
+    const keptAll = await updateColabComputeConfig({ autoOffloadEnabled: true });
+    expect(keptAll.offloadMode).toBe('colab_all');
+    expect(keptAll.autoOffloadEnabled).toBe(true);
+
+    // Eski boolean patch `autoOffloadEnabled: false` modu `off` yapar.
+    const offMode = await updateColabComputeConfig({ autoOffloadEnabled: false });
+    expect(offMode.offloadMode).toBe('off');
+    expect(offMode.autoOffloadEnabled).toBe(false);
+
+    // `off` sonrası `autoOffloadEnabled: true` modu `hybrid`e döndürür.
+    const backHybrid = await updateColabComputeConfig({ autoOffloadEnabled: true });
+    expect(backHybrid.offloadMode).toBe('hybrid');
+    expect(backHybrid.autoOffloadEnabled).toBe(true);
+
+    // Diskte `offloadMode` olmayan eski config.json dosyası geriye uyumlu okunur.
+    writeFileSync(
+      configPath,
+      JSON.stringify({
+        autoOffloadEnabled: false,
+        computeIdleTimeoutMinutes: 60,
+        aiIdleTimeoutMinutes: 90,
+        idleDefaultsVersion: 2,
+      }),
+      'utf8'
+    );
+    expect(getColabComputeConfig()).toMatchObject({
+      autoOffloadEnabled: false,
+      offloadMode: 'off',
+    });
+    expect(getColabQwenStatus()).toMatchObject({
+      autoOffloadEnabled: false,
+      offloadMode: 'off',
+    });
   });
 
   it('caps computeIdleTimeoutMinutes at 10m for auto-scaled work slots while pushing full timeout to manual slots', async () => {
@@ -1117,6 +1173,8 @@ describe('registry exports', () => {
       'downloadFromColab',
       'inspectColabHardware',
       'parseColabHardwareOutput',
+      'classifyColabCommand',
+      'invalidateProjectSyncSession',
     ] as const;
 
     for (const key of expectedFns) {

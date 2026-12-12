@@ -5,6 +5,7 @@ import {
   resolveColabAccountBinary,
   type ColabAccountInfo,
 } from './accounts';
+import { classifyColabCommand } from './compute-routing';
 import {
   getColabComputeConfig,
   getColabQwenStatus,
@@ -69,9 +70,6 @@ const VRAM_PRESSURE_RATIO = 0.85;
 const VRAM_SEVERE_RATIO = 0.9;
 const GPU_PRESSURE_PCT = 85;
 
-const HEAVY_COMMAND_RE =
-  /\b(?:pnpm|npm|yarn|bun|nx|vitest|jest|mocha|pytest|cargo|rustc|gradle|gradlew|mvn|flutter|dart|tsc|tsgo|vite|webpack|esbuild|tsdown|rollup|oxlint|eslint|ffmpeg|ffprobe|melt|blender|whisper|faster-whisper|auto-editor|electron-builder|docker|python3?\s+.*(?:train|render|build|encode|infer|transcribe))\b/i;
-
 const NODE_PROJECT_RUNNER_RE =
   /\b(?:pnpm|npm|npx|yarn|nx|vitest|jest|tsc|tsgo|oxlint|eslint|oxfmt|vite|tsx|tsdown|electron-builder)\b/i;
 
@@ -100,8 +98,7 @@ export interface ColabBottleneckDecision {
 }
 
 export function isHeavyColabCommand(command?: string): boolean {
-  if (!command) return false;
-  return HEAVY_COMMAND_RE.test(command);
+  return classifyColabCommand(command).heavy;
 }
 
 export function needsNodeProjectDeps(command?: string): boolean {
@@ -393,7 +390,11 @@ export function triggerColabAutoScaleBurst(
 
   const deps = { ...defaultBurstDeps(), ...overrides };
   const config = deps.getComputeConfig();
-  if (config.autoScaleEnabled === false || config.autoOffloadEnabled === false) {
+  if (
+    config.autoScaleEnabled === false ||
+    config.autoOffloadEnabled === false ||
+    config.offloadMode === 'off'
+  ) {
     return Promise.resolve(null);
   }
   const now = deps.now();

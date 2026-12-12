@@ -1,6 +1,7 @@
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { readHostLoadSnapshot, type HostLoadSnapshot } from './colab-host-load';
 
 const DEFAULT_COMPUTE_IDLE_TIMEOUT_MINUTES = 120;
 const DEFAULT_AI_IDLE_TIMEOUT_MINUTES = 120;
@@ -18,6 +19,8 @@ export type ColabComputeHardware = {
   ramGb: number | null;
 };
 
+export type ColabOffloadMode = 'hybrid' | 'colab_all' | 'off';
+
 export type ColabComputePolicySnapshot = {
   ownerPid: number | null;
   active: boolean;
@@ -25,6 +28,7 @@ export type ColabComputePolicySnapshot = {
   phase: string;
   aiStatus: string;
   variant: string | null;
+  offloadMode: ColabOffloadMode;
   autoOffloadEnabled: boolean;
   computeIdleTimeoutMinutes: number;
   aiIdleTimeoutMinutes: number;
@@ -47,6 +51,7 @@ type RawColabStatus = {
   phase?: unknown;
   aiStatus?: unknown;
   variant?: unknown;
+  offloadMode?: unknown;
   autoOffloadEnabled?: unknown;
   computeIdleTimeoutMinutes?: unknown;
   aiIdleTimeoutMinutes?: unknown;
@@ -83,6 +88,27 @@ function readOptionalFiniteNumber(value: unknown): number | null {
 
 function readPositiveNumber(value: unknown, fallback: number): number {
   return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : fallback;
+}
+
+function normalizeColabOffloadMode(
+  rawOffloadMode: unknown,
+  rawAutoOffloadEnabled: unknown
+): ColabOffloadMode {
+  if (typeof rawOffloadMode === 'string') {
+    const normalized = rawOffloadMode.trim().toLowerCase();
+    if (normalized === 'hybrid' || normalized === 'colab_all' || normalized === 'off') {
+      return normalized;
+    }
+  }
+  return rawAutoOffloadEnabled === false ? 'off' : 'hybrid';
+}
+
+function safeReadHostLoadSnapshot(): HostLoadSnapshot | null {
+  try {
+    return readHostLoadSnapshot();
+  } catch {
+    return null;
+  }
 }
 
 function parseHardware(raw: unknown): ColabComputeHardware | null {
@@ -302,7 +328,8 @@ export function readColabComputeSnapshot(
       (activeSession || phase === 'running' || phase === 'compute_only');
     const aiStatus = readOptionalString(status.aiStatus)?.toLowerCase() ?? '';
     const variant = readOptionalString(status.variant);
-    const autoOffloadEnabled = status.autoOffloadEnabled !== false;
+    const offloadMode = normalizeColabOffloadMode(status.offloadMode, status.autoOffloadEnabled);
+    const autoOffloadEnabled = offloadMode !== 'off';
     const computeIdleTimeoutMinutes = readPositiveNumber(
       status.computeIdleTimeoutMinutes,
       DEFAULT_COMPUTE_IDLE_TIMEOUT_MINUTES
@@ -323,6 +350,7 @@ export function readColabComputeSnapshot(
       phase,
       aiStatus,
       variant,
+      offloadMode,
       autoOffloadEnabled,
       computeIdleTimeoutMinutes,
       aiIdleTimeoutMinutes,
@@ -345,6 +373,11 @@ export type ColabComputeInstructionOptions = {
    * olduğu söylenir.
    */
   remote?: boolean;
+  /**
+   * İsteğe bağlı yerel makine yük ölçümü (deterministik testler veya uzak makine telemetrisi için).
+   * Belirtilmezse yerel ve Vitest dışı oturumlarda canlı sensörden güvenli biçimde okunur.
+   */
+  hostLoad?: HostLoadSnapshot | null;
 };
 
 /** Colab'da bağımsız komutların sıraya girmeden paralel çalıştırılması kuralı. */
@@ -353,16 +386,27 @@ export const COLAB_PARALLEL_EXECUTION_RULE =
 
 /** Colab açıkken her sohbete eklenen, ortam ayrıntısı içermeyen ek kurallar. */
 export const COLAB_TOOLBOX_AND_DELEGATION_RULES =
-  'Colab work machines get a base toolbox automatically when they open (an AI-only machine only once commands are sent to it): (Node 24 + pnpm, ripgrep, fd, jq, ffmpeg, melt, sox, git-lfs, faster-whisper with CUDA, auto-editor, yt-dlp), then within ~5 minutes in the background everything else: Blender 5 (GPU), Android SDK + JDK 17/21, Flutter, Go, Rust, Bun, Deno, headless Chromium (Playwright), LibreOffice, pandoc, ImageMagick, Tesseract OCR (tur), PostgreSQL, Redis, mediainfo, exiftool, mkvtoolnix, rclone, aria2, Xvfb and fonts; their paths (ANDROID_HOME etc.) are set in Colab commands. If one is not found yet, run `sovra-hazir <pack>` (yardimci, ofis, tarayici, diller, veritabani, blender, android, flutter; `sovra-hazir` alone shows status): it waits until the pack is ready. Media and video work goes to Colab too, even when a skill or script says "local": ffmpeg/melt renders, auto-editor cuts, transcription (faster-whisper instead of mlx-whisper), Blender/Python scripts — upload the inputs, run there, download the results. Sub-agents you start (run_subagent, codex exec, claude -p, Agent/Task tools) do not see this rule on their own: say in their prompt that Colab is active and that heavy commands must go through the Colab tools or be left to you.';
+  'Colab work machines get a base toolbox automatically when they open (an AI-only machine only once commands are sent to it): (Node 24 + pnpm, ripgrep, fd, jq, ffmpeg, melt, sox, git-lfs, faster-whisper with CUDA, auto-editor, yt-dlp), then within ~5 minutes in the background everything else: Blender 5 (GPU), Android SDK + JDK 17/21, Flutter, Go, Rust, Bun, Deno, headless Chromium (Playwright), LibreOffice, pandoc, ImageMagick, Tesseract OCR (tur), PostgreSQL, Redis, mediainfo, exiftool, mkvtoolnix, rclone, aria2, Xvfb and fonts; their paths (ANDROID_HOME etc.) are set in Colab commands. If one is not found yet, run `sovra-hazir <pack>` (yardimci, ofis, tarayici, diller, veritabani, blender, android, flutter; `sovra-hazir` alone shows status): it waits until the pack is ready. Media and video work goes to Colab too, even when a skill or script says "local": ffmpeg/melt renders, auto-editor cuts, transcription (faster-whisper instead of mlx-whisper), Blender/Python scripts — upload the inputs, run there, download the results. Sub-agents you start (run_subagent, codex exec, claude -p, Agent/Task tools) do not see this rule on their own: say in their prompt that Colab is active and that heavy commands (tests, type checks, linters, builds, installs, media/ML) must go through the Colab tools or be left to you (in hybrid mode, tiny file reads/searches and lightweight git stay local).';
 
 /** Uzak (SSH) makinede çalışan sohbete eklenen satır. */
 export const COLAB_REMOTE_MACHINE_RULE =
   "REMOTE MACHINE: this conversation runs on a remote SSH machine (e.g. Huawei) and the orkestra-colab tools run through the Mac Sovra app. Pass this machine's absolute paths to colab_project_run (local_dir), colab_upload and colab_download; Sovra streams the files between this machine and Colab.";
 
+const HYBRID_OFFLOAD_RULE =
+  'HYBRID OFFLOAD RULE (FAST LOCAL + COLAB HEAVY): ' +
+  'FAST LOCAL (run directly on this machine — 10x–40x faster, near-zero RAM/CPU): reading/editing files with file tools, codebase/file search (rg, grep, fd, find), lightweight git commands (status, diff, log, branch, show, ls-files, commit, rev-parse, worktree), tiny read-only probes (ls, stat, cat, head, tail, wc, jq, which, node -v, node --check, python3 -m py_compile), and device-only steps (macOS code signing/packaging, opening apps, USB/ADB/phone/watch, keychain/secrets). ' +
+  'OFFLOAD TO COLAB (protects Mac 16 GB & Huawei 15 GB + runs in parallel): ALL test suites (vitest, jest, pytest, mocha, cargo test, go test, gradle, flutter test), ALL type checks (tsgo, tsc, mypy, pyright), ALL linters/formatters (oxlint, eslint, ruff, biome, prettier), ALL builds and package installs (pnpm/npm/yarn/bun/pip/uv install/build, vite, electron-vite, nx, webpack, cargo, gradle, flutter, docker), ALL headless browser/Playwright runs, dev servers, benchmarks, ALL media/video/audio/3D/GPU/ML workloads (ffmpeg, melt, blender, faster-whisper, auto-editor, heavy Python/ML), any command likely taking >3s or >150 MB RAM, and ALL parallel verification fan-outs. Never install missing project dependencies (node_modules, .venv) locally just to run a check when Colab is active. Use the orkestra-colab MCP tools: colab_project_run (syncs your current project folder to Colab, pass your working directory as local_dir, then runs the command there), colab_exec / colab_job_start / colab_job_status for non-project work, colab_upload / colab_download for files. If a Colab tool fails twice, tell the user before running heavy work locally.';
+
+const STRICT_COLAB_ALL_RULE =
+  'MANDATORY OFFLOAD RULE (COLAB-FIRST): Because Google Colab is currently active, this machine (Mac or Huawei) must not do the work. Run EVERY shell command on Colab — tests, type checks, linters, formatters, builds, package installs, scripts, dev servers, benchmarks, codebase searches (grep/rg/find), media and ML jobs — using the orkestra-colab MCP tools: colab_project_run (syncs your current project folder to Colab, pass your working directory as local_dir, then runs the command there), colab_exec / colab_job_start / colab_job_status for non-project work, colab_upload / colab_download for files. Locally you may only edit and read files with your normal file tools, run tiny git status/diff/log/commit commands, and do steps that physically require this machine (macOS code signing/packaging, opening apps, USB/phone/device access, keychain/secrets). Never run a command locally just because it is small. If a Colab tool fails twice, tell the user before running anything locally.';
+
+const REMOTE_HYBRID_HOST_GUARD =
+  'REMOTE HOST PROTECTION: Huawei runs live background services with limited free RAM, so keep only ultra-light reads/searches (rg/fd/git status) local on Huawei and send every test, lint, typecheck, install, build, and media job to Colab.';
+
 /**
  * Produces the global Google Colab compute offload instruction block for all ACP providers
- * whenever Colab is active and auto-offload is enabled. Returns `undefined` when Colab is
- * inactive, auto-offload is paused, or the prompt is a slash command.
+ * whenever Colab is active and offload is not disabled (`off`). Returns `undefined` when Colab is
+ * inactive, offload is paused/off, or the prompt is a slash command.
  */
 export function colabComputeInstructions(
   providerId: string,
@@ -375,18 +419,36 @@ export function colabComputeInstructions(
 
   const snapshot = readColabComputeSnapshot(env);
   const work = readColabWorkSlotActive(env);
-  if (snapshot && !snapshot.autoOffloadEnabled) return undefined;
+  if (snapshot && (snapshot.offloadMode === 'off' || !snapshot.autoOffloadEnabled)) {
+    return undefined;
+  }
   if (!work.active && (!snapshot || !snapshot.active)) {
     return undefined;
   }
+
+  const offloadMode: ColabOffloadMode = snapshot?.offloadMode ?? 'hybrid';
+  if (offloadMode === 'off') return undefined;
+
+  const hostLoad =
+    options.hostLoad !== undefined
+      ? options.hostLoad
+      : !options.remote && !env.VITEST
+        ? safeReadHostLoadSnapshot()
+        : null;
 
   const mainActive = Boolean(snapshot?.active);
   const hardwareSummary = mainActive && snapshot ? formatHardwareSummary(snapshot.hardware) : null;
   const aiState = mainActive && snapshot ? formatAiEngineState(snapshot) : 'stopped';
   const computeIdle = snapshot?.computeIdleTimeoutMinutes ?? DEFAULT_COMPUTE_IDLE_TIMEOUT_MINUTES;
   const aiIdle = snapshot?.aiIdleTimeoutMinutes ?? DEFAULT_AI_IDLE_TIMEOUT_MINUTES;
+  const routingLabel =
+    offloadMode === 'hybrid' && hostLoad?.level === 'stressed'
+      ? 'Routing: hybrid · HOST PROTECTION ACTIVE'
+      : `Routing: ${offloadMode}`;
 
   const statusDetails = [
+    routingLabel,
+    hostLoad ? `Host: ${hostLoad.summary}` : null,
     work.active ? describeWorkspaces(work.workspaces) : null,
     hardwareSummary ? `Hardware: ${hardwareSummary}` : null,
     `AI engine: ${aiState}`,
@@ -395,9 +457,16 @@ export function colabComputeInstructions(
     .filter(Boolean)
     .join(' | ');
 
+  const hostProtectionWarning =
+    offloadMode === 'hybrid' && hostLoad?.level === 'stressed'
+      ? `HOST PROTECTION ACTIVE (${hostLoad.summary}): this machine is under memory/CPU pressure — keep ONLY file reads/edits and tiny git commands local; offload even borderline or quick checks to Colab until load drops.`
+      : null;
+
   return [
     `Google Colab compute server is ACTIVE (${statusDetails}).`,
-    'MANDATORY OFFLOAD RULE (COLAB-FIRST): Because Google Colab is currently active, this machine (Mac or Huawei) must not do the work. Run EVERY shell command on Colab — tests, type checks, linters, formatters, builds, package installs, scripts, dev servers, benchmarks, codebase searches (grep/rg/find), media and ML jobs — using the orkestra-colab MCP tools: colab_project_run (syncs your current project folder to Colab, pass your working directory as local_dir, then runs the command there), colab_exec / colab_job_start / colab_job_status for non-project work, colab_upload / colab_download for files. Locally you may only edit and read files with your normal file tools, run tiny git status/diff/log/commit commands, and do steps that physically require this machine (macOS code signing/packaging, opening apps, USB/phone/device access, keychain/secrets). Never run a command locally just because it is small. If a Colab tool fails twice, tell the user before running anything locally.',
+    hostProtectionWarning,
+    offloadMode === 'colab_all' ? STRICT_COLAB_ALL_RULE : HYBRID_OFFLOAD_RULE,
+    offloadMode === 'hybrid' && options.remote ? REMOTE_HYBRID_HOST_GUARD : null,
     COLAB_PARALLEL_EXECUTION_RULE,
     options.remote ? COLAB_REMOTE_MACHINE_RULE : null,
     COLAB_TOOLBOX_AND_DELEGATION_RULES,

@@ -20,6 +20,7 @@ import type {
   ColabAiFamilyDto,
   ColabGpuTierDto,
   ColabHardwareInfoDto,
+  ColabOffloadModeDto,
   ColabQwenStatusDto,
   ColabQwenVariantDto,
 } from '@core/features/agents/api/contract';
@@ -463,22 +464,29 @@ export function ColabQwenControlBar({ providerId }: { providerId: string | null 
     }
   }, [applyServerStatus, fetchStatus]);
 
-  const handleToggleAutoOffload = useCallback(async () => {
-    if (!status) return;
-    setPendingAction('config');
-    try {
-      const client = await getAgentsClient();
-      const next = await client.colabComputeConfig({
-        autoOffloadEnabled: !status.autoOffloadEnabled,
-      });
-      applyServerStatus(next);
-    } catch (error) {
-      console.warn('[ColabQwenControlBar] colabComputeConfig failed:', error);
-      void fetchStatus(true);
-    } finally {
-      setPendingAction(null);
-    }
-  }, [applyServerStatus, fetchStatus, status]);
+  const offloadMode: ColabOffloadModeDto =
+    status?.offloadMode ?? (status?.autoOffloadEnabled === false ? 'off' : 'hybrid');
+
+  const handleSetOffloadMode = useCallback(
+    async (mode: ColabOffloadModeDto) => {
+      if (!status || offloadMode === mode) return;
+      setPendingAction('config');
+      try {
+        const client = await getAgentsClient();
+        const next = await client.colabComputeConfig({
+          offloadMode: mode,
+          autoOffloadEnabled: mode !== 'off',
+        });
+        applyServerStatus(next);
+      } catch (error) {
+        console.warn('[ColabQwenControlBar] colabComputeConfig failed:', error);
+        void fetchStatus(true);
+      } finally {
+        setPendingAction(null);
+      }
+    },
+    [applyServerStatus, fetchStatus, offloadMode, status]
+  );
 
   const handleToggleAutoScale = useCallback(async () => {
     if (!status) return;
@@ -1098,7 +1106,7 @@ export function ColabQwenControlBar({ providerId }: { providerId: string | null 
   };
 
   /** Otomatik yönlendirme ve boşta kapanma ayarları: katlanır, panel kısa kalsın. */
-  const renderSettings = (withOffload: boolean) => (
+  const renderSettings = () => (
     <div className="flex shrink-0 flex-col overflow-hidden rounded-lg border border-foreground/10">
       <button
         type="button"
@@ -1108,9 +1116,7 @@ export function ColabQwenControlBar({ providerId }: { providerId: string | null 
         <span>Ayarlar</span>
         <span className="flex min-w-0 items-center gap-1.5">
           <span className="truncate text-[10px]">
-            {withOffload
-              ? `Yönlendirme ${status?.autoOffloadEnabled ? 'açık' : 'kapalı'} · boşta kapanma`
-              : 'Boşta kapanma süreleri'}
+            {`Yönlendirme: ${offloadMode === 'hybrid' ? 'Hibrit' : offloadMode === 'colab_all' ? 'Tümü Colab' : 'Kapalı'} · boşta kapanma`}
           </span>
           <ChevronDown
             className={`size-3.5 shrink-0 transition-transform ${settingsOpen ? 'rotate-180' : ''}`}
@@ -1120,59 +1126,77 @@ export function ColabQwenControlBar({ providerId }: { providerId: string | null 
       </button>
       {settingsOpen && (
         <div className="flex flex-col gap-2 border-t border-foreground/10 p-2">
-          {withOffload && (
-            <>
-              <button
-                type="button"
-                disabled={pendingAction !== null}
-                onClick={() => void handleToggleAutoOffload()}
-                className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg border border-foreground/10 bg-foreground/[0.04] px-2.5 py-2 text-left transition-colors hover:bg-foreground/[0.08] disabled:cursor-default disabled:opacity-50"
-              >
-                <span className="flex items-center gap-1.5 text-[11px] text-foreground/90">
-                  <Zap
-                    className={`size-3.5 shrink-0 ${
-                      status?.autoOffloadEnabled ? 'text-foreground' : 'text-foreground-muted'
-                    }`}
-                    aria-hidden="true"
-                  />
-                  <span>Ağır işleri Colab&apos;a yönlendir</span>
-                </span>
-                <span
-                  className={`shrink-0 rounded-full border px-2 py-0.5 text-[10px] font-semibold ${
-                    status?.autoOffloadEnabled
-                      ? 'border-foreground/15 bg-foreground/[0.08] text-foreground'
-                      : 'border-foreground/10 bg-foreground/[0.05] text-foreground-muted'
+          <div className="flex flex-col gap-1.5 rounded-lg border border-foreground/10 bg-foreground/[0.04] p-2">
+            <span className="flex items-center gap-1.5 text-[11px] font-medium text-foreground/90">
+              <Zap
+                className={`size-3.5 shrink-0 ${
+                  offloadMode !== 'off' ? 'text-foreground' : 'text-foreground-muted'
+                }`}
+                aria-hidden="true"
+              />
+              <span>İş yönlendirme modu</span>
+            </span>
+            <div
+              role="radiogroup"
+              aria-label="İş yönlendirme modu"
+              className="grid grid-cols-3 rounded-md border border-foreground/10 bg-foreground/[0.05] p-0.5 text-[10.5px]"
+            >
+              {(
+                [
+                  { id: 'hybrid', label: 'Hibrit' },
+                  { id: 'colab_all', label: 'Tümü Colab' },
+                  { id: 'off', label: 'Kapalı' },
+                ] as const
+              ).map((option) => (
+                <button
+                  key={option.id}
+                  type="button"
+                  role="radio"
+                  aria-checked={offloadMode === option.id}
+                  disabled={pendingAction !== null}
+                  onClick={() => void handleSetOffloadMode(option.id)}
+                  className={`cursor-pointer rounded py-1 text-center transition disabled:cursor-default disabled:opacity-50 ${
+                    offloadMode === option.id
+                      ? 'bg-background font-medium text-foreground shadow-xs emdark:bg-foreground/15'
+                      : 'text-foreground-muted hover:text-foreground'
                   }`}
                 >
-                  {status?.autoOffloadEnabled ? 'Açık' : 'Kapalı'}
-                </span>
-              </button>
-              <button
-                type="button"
-                disabled={pendingAction !== null}
-                onClick={() => void handleToggleAutoScale()}
-                className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg border border-foreground/10 bg-foreground/[0.04] px-2.5 py-2 text-left transition-colors hover:bg-foreground/[0.08] disabled:cursor-default disabled:opacity-50"
-              >
-                <span className="flex flex-col text-left">
-                  <span className="text-[11px] text-foreground/90">
-                    Darboğazda otomatik L4/T4 aç
-                  </span>
-                  <span className="text-[10px] text-foreground-muted">
-                    Yük artınca yedek makine kurar, iş bitince 10 dk sonra kapatır
-                  </span>
-                </span>
-                <span
-                  className={`shrink-0 rounded-full border px-2 py-0.5 text-[10px] font-semibold ${
-                    status?.autoScaleEnabled !== false
-                      ? 'border-foreground/15 bg-foreground/[0.08] text-foreground'
-                      : 'border-foreground/10 bg-foreground/[0.05] text-foreground-muted'
-                  }`}
-                >
-                  {status?.autoScaleEnabled !== false ? 'Açık' : 'Kapalı'}
-                </span>
-              </button>
-            </>
-          )}
+                  {option.label}
+                </button>
+              ))}
+            </div>
+            <span className="text-[10px] leading-snug text-foreground-muted">
+              {offloadMode === 'hybrid'
+                ? "Arama ve ufak işler yerelde · test, derleme ve medya Colab'da"
+                : offloadMode === 'colab_all'
+                  ? "Tüm kabuk komutları doğrudan Colab'da çalışır"
+                  : 'Otomatik Colab yönlendirmesi kapalı'}
+            </span>
+          </div>
+          <button
+            type="button"
+            disabled={pendingAction !== null}
+            onClick={() => void handleToggleAutoScale()}
+            className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg border border-foreground/10 bg-foreground/[0.04] px-2.5 py-2 text-left transition-colors hover:bg-foreground/[0.08] disabled:cursor-default disabled:opacity-50"
+          >
+            <span className="flex flex-col text-left">
+              <span className="text-[11px] text-foreground/90">
+                Darboğazda otomatik L4/T4 aç
+              </span>
+              <span className="text-[10px] text-foreground-muted">
+                Yük artınca yedek makine kurar, iş bitince 10 dk sonra kapatır
+              </span>
+            </span>
+            <span
+              className={`shrink-0 rounded-full border px-2 py-0.5 text-[10px] font-semibold ${
+                status?.autoScaleEnabled !== false
+                  ? 'border-foreground/15 bg-foreground/[0.08] text-foreground'
+                  : 'border-foreground/10 bg-foreground/[0.05] text-foreground-muted'
+              }`}
+            >
+              {status?.autoScaleEnabled !== false ? 'Açık' : 'Kapalı'}
+            </span>
+          </button>
           {status && (
             <ColabIdleSettings
               status={status}
@@ -1447,6 +1471,7 @@ export function ColabQwenControlBar({ providerId }: { providerId: string | null 
                 <Power className="size-3.5" aria-hidden="true" />
                 İptal Et / Kapat
               </Button>
+              {renderSettings()}
             </div>
           ) : !vmActive ? (
             /* KAPALI DURUM */
@@ -1499,7 +1524,7 @@ export function ColabQwenControlBar({ providerId }: { providerId: string | null 
                 </Button>
               </div>
 
-              {renderSettings(false)}
+              {renderSettings()}
             </div>
           ) : (
             /* AKTİF DURUM */
@@ -1736,7 +1761,7 @@ export function ColabQwenControlBar({ providerId }: { providerId: string | null 
                 )}
               </div>
 
-              {renderSettings(true)}
+              {renderSettings()}
 
               {/* Makineyi Kapat */}
               <Button

@@ -96,7 +96,11 @@ describe('Colab autoscaler heuristics & account selection', () => {
   it('classifies heavy commands and Node project runner commands accurately', () => {
     expect(isHeavyColabCommand('pnpm exec nx build @orkestra/plugins')).toBe(true);
     expect(isHeavyColabCommand('ffmpeg -i in.mp4 out.mp4')).toBe(true);
+    expect(isHeavyColabCommand('git status && pnpm test')).toBe(true);
+    expect(isHeavyColabCommand('python3 train.py')).toBe(true);
     expect(isHeavyColabCommand('rg -n foo packages/')).toBe(false);
+    expect(isHeavyColabCommand('git status')).toBe(false);
+    expect(isHeavyColabCommand('codesign --verify /Applications/Orkestra.app')).toBe(false);
 
     expect(needsNodeProjectDeps('pnpm exec vitest run')).toBe(true);
     expect(needsNodeProjectDeps('pnpm install --frozen-lockfile')).toBe(false);

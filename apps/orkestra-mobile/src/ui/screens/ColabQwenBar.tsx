@@ -22,6 +22,7 @@ import { Button, Chip, Sheet } from '../kit';
 type ColabQwenVariant = 'original' | 'uncensored';
 type ColabAiFamily = 'qwen' | 'deepseek' | 'deepseek41';
 type ColabAiStatus = 'stopped' | 'starting' | 'running' | 'stopping' | 'error';
+type ColabOffloadMode = 'hybrid' | 'colab_all' | 'off';
 type ColabGpuTier =
   | 'T4'
   | 'T4_HM'
@@ -118,6 +119,7 @@ interface MobileColabQwenStatus {
   updatedAt: number;
   aiStatus?: ColabAiStatus;
   autoOffloadEnabled?: boolean;
+  offloadMode?: ColabOffloadMode;
   computeIdleTimeoutMinutes?: number;
   aiIdleTimeoutMinutes?: number;
   lastComputeActivityAt?: number | null;
@@ -714,6 +716,8 @@ export function MobileColabQwenBar(props: {
   const mainIsPrimary = vmActive && (defaultWorkSlotId === MAIN_WORKSPACE_ID || activeSlots.length === 0);
 
   const autoOffloadEnabled = status?.autoOffloadEnabled ?? true;
+  const offloadMode: ColabOffloadMode =
+    status?.offloadMode ?? (autoOffloadEnabled ? 'hybrid' : 'off');
   const computeTimeoutMins = status?.computeIdleTimeoutMinutes ?? 120;
   const aiTimeoutMins = status?.aiIdleTimeoutMinutes ?? 60;
   const selectedNewMachineInfo =
@@ -1354,31 +1358,50 @@ export function MobileColabQwenBar(props: {
               <summary>
                 <span className="sv-colab-fold-title">Yönlendirme & Kapanma Süreleri</span>
                 <span className="sv-colab-fold-summary-meta">
-                  {computeTimeoutMins} / {aiTimeoutMins} dk
+                  {offloadMode === 'hybrid'
+                    ? 'Hibrit'
+                    : offloadMode === 'colab_all'
+                      ? 'Tümü Colab'
+                      : 'Kapalı'}{' '}
+                  · {computeTimeoutMins} / {aiTimeoutMins} dk
                 </span>
                 <ChevronDownIcon size={16} className="sv-colab-fold-chev" />
               </summary>
               <div className="sv-colab-fold-body">
-                <button
-                  type="button"
-                  role="switch"
-                  aria-checked={autoOffloadEnabled}
-                  className="sv-colab-switch-row"
-                  disabled={pendingAction !== null}
-                  onClick={() =>
-                    void runAction('config:offload', 'agents.colabComputeConfig', {
-                      autoOffloadEnabled: !autoOffloadEnabled,
-                    })
-                  }
-                >
-                  <span className="sv-colab-switch-copy">
-                    <strong>Ağır işleri Colab&apos;a yönlendir</strong>
-                    <small>Derleme, test ve medya komutları otomatik gider</small>
-                  </span>
-                  <span className={`sv-switch${autoOffloadEnabled ? ' is-on' : ''}`}>
-                    <span className="sv-switch-knob" />
-                  </span>
-                </button>
+                <div className="sv-colab-subblock">
+                  <span className="sv-colab-sublabel">İş yönlendirme modu</span>
+                  <div className="sv-colab-chip-wrap" role="radiogroup" aria-label="İş yönlendirme modu">
+                    {(
+                      [
+                        { id: 'hybrid', label: 'Hibrit' },
+                        { id: 'colab_all', label: 'Tümü Colab' },
+                        { id: 'off', label: 'Kapalı' },
+                      ] as const
+                    ).map((option) => (
+                      <Chip
+                        key={option.id}
+                        selected={offloadMode === option.id}
+                        disabled={pendingAction !== null}
+                        onClick={() => {
+                          if (offloadMode === option.id) return;
+                          void runAction(`config:mode:${option.id}`, 'agents.colabComputeConfig', {
+                            offloadMode: option.id,
+                            autoOffloadEnabled: option.id !== 'off',
+                          });
+                        }}
+                      >
+                        {option.label}
+                      </Chip>
+                    ))}
+                  </div>
+                  <p className="sv-colab-hint">
+                    {offloadMode === 'hybrid'
+                      ? "Arama ve ufak işler yerelde · test, derleme ve medya Colab'da"
+                      : offloadMode === 'colab_all'
+                        ? "Tüm kabuk komutları doğrudan Colab'da çalışır"
+                        : 'Otomatik Colab yönlendirmesi kapalı'}
+                  </p>
+                </div>
 
                 <div className="sv-colab-subblock">
                   <span className="sv-colab-sublabel">İşlem boşta kapanma süresi</span>

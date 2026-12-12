@@ -38,4 +38,12 @@ export { createSubagentRouter } from './runtime/subagent-router';
 export {
   colabComputeInstructions,
   type ColabComputeInstructionOptions,
+  type ColabOffloadMode,
 } from './session/colab-compute-policy';
+export {
+  evaluateHostLoad,
+  readHostLoadSnapshot,
+  resetHostLoadCache,
+  type HostLoadLevel,
+  type HostLoadSnapshot,
+} from './session/colab-host-load';

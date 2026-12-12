@@ -44,8 +44,12 @@ export interface ColabHardwareInfo {
   diskFreeGb?: number | null;
 }
 
+export type ColabOffloadMode = 'hybrid' | 'colab_all' | 'off';
+
 export interface ColabComputeConfig {
   autoOffloadEnabled: boolean;
+  /** Komut yönlendirme modu: hibrit, tümü Colab veya kapalı. */
+  offloadMode?: ColabOffloadMode;
   /** Darboğaz algılandığında otomatik yedek L4/T4 makine açıp iş bitince kapatma. */
   autoScaleEnabled?: boolean;
   computeIdleTimeoutMinutes: number;
@@ -195,6 +199,21 @@ export function subscribeColabSshMasterExit(listener: (session: string) => void)
   return () => masterExitListeners.delete(listener);
 }
 
+function notifyColabSshMasterExit(session: string): void {
+  for (const listener of masterExitListeners) {
+    try {
+      listener(session);
+    } catch {
+      // Dinleyici hatası ana bağlantı yönetimini bozmamalı.
+    }
+  }
+}
+
+/** Testler için ana SSH bağlantısı kapanış olayını tetikler. */
+export function notifyColabSshMasterExitForTests(session: string): void {
+  notifyColabSshMasterExit(session);
+}
+
 async function isColabSshMasterAlive(
   colabBin: string,
   session: string,
@@ -281,13 +300,7 @@ async function startColabSshMasterAttempt(
     masterAliveUntil.delete(controlPath);
     if (ownedMasters.get(controlPath)?.proc === proc) {
       ownedMasters.delete(controlPath);
-      for (const listener of masterExitListeners) {
-        try {
-          listener(session);
-        } catch {
-          // Dinleyici hatası ana bağlantı yönetimini bozmamalı.
-        }
-      }
+      notifyColabSshMasterExit(session);
     }
   });
   proc.on('error', () => {
@@ -363,6 +376,7 @@ export async function closeColabSshMaster(colabBin: string, session: string): Pr
       // Süreç kapanmış olabilir.
     }
   }
+  notifyColabSshMasterExit(validSession);
 }
 
 /** Ana bağlantı hazırsa onun üzerinden, değilse doğrudan bağlanan ssh argümanlarını döndürür. */

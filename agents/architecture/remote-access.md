@@ -371,7 +371,7 @@ ve PTY, dosya okuma/yazma, ayar değiştirme, proje/görev oluşturma-silme, MCP
 | `agents.colabAiStop` | Colab sanal makinesini açık tutarak yalnızca yapay zekâ model sunucusunu durdurur ve VRAM'i boşaltır |
 | `agents.colabAiStart` | Açık Colab makinesinde yapay zekâ model sunucusunu yeniden başlatır (`{variant?, family?:"qwen"\|"deepseek"\|"deepseek41"}?`) |
 | `agents.colabComputeStart` | Yapay zekâ sunucusu olmadan saf işlem gücü (compute-only) Colab makinesi başlatır (`{gpu?(11 katman), account?(1..32)}?`) |
-| `agents.colabComputeConfig` | Otomatik iş aktarma ve boşta kalma sürelerini günceller (`{autoOffloadEnabled?, computeIdleTimeoutMinutes?(5–720), aiIdleTimeoutMinutes?(5–720)}`) |
+| `agents.colabComputeConfig` | Otomatik iş aktarma modunu, otomatik ölçeklemeyi ve boşta kalma sürelerini günceller (`{offloadMode?("hybrid"\|"colab_all"\|"off"), autoOffloadEnabled?, autoScaleEnabled?, computeIdleTimeoutMinutes?(5–720), aiIdleTimeoutMinutes?(5–720)}`) |
 | `agents.colabWorkStart` | `{gpu(11 katman), account?, slotId?, add?}`; yeni veya mevcut Colab çalışma alanını başlatır |
 | `agents.colabWorkClose` | `{slotId, moveJobsTo?}`; Colab çalışma alanını kapatır, istenirse çalışan işleri taşır |
 | `agents.colabWorkSetDefault` | `{slotId}`; komutların varsayılan gideceği Colab çalışma alanını seçer |

@@ -121,7 +121,8 @@ console.log(JSON.stringify({ type: 'result', result: JSON.stringify({ args, mcp 
       );
       const active = await run(2);
       const prompt = active.args.at(-1)!;
-      expect(prompt).toContain('[Sovra] Google Colab compute is ACTIVE');
+      expect(prompt).toContain('[Sovra] Google Colab compute is ACTIVE (mode: hybrid)');
+      expect(prompt).toContain('rg, grep, fd, find');
       expect(prompt).toContain('colab_project_run');
       expect(prompt.endsWith('Run the tests')).toBe(true);
       expect(JSON.parse(active.mcp!)).toEqual({
@@ -140,11 +141,34 @@ console.log(JSON.stringify({ type: 'result', result: JSON.stringify({ args, mcp 
       await writeFile(
         stateFile,
         JSON.stringify({
+          status: { activeSession: true, phase: 'compute_only', offloadMode: 'colab_all' },
+        })
+      );
+      const strictAll = await run(3);
+      const strictPrompt = strictAll.args.at(-1)!;
+      expect(strictPrompt).toContain('[Sovra] Google Colab compute is ACTIVE (mode: colab_all)');
+      expect(strictPrompt).toContain('Run EVERY shell command on Colab');
+      expect(strictPrompt).toContain('colab_project_run');
+
+      await writeFile(
+        stateFile,
+        JSON.stringify({
+          status: { activeSession: true, phase: 'compute_only', offloadMode: 'off' },
+        })
+      );
+      const offMode = await run(4);
+      expect(offMode.args.at(-1)).toBe('Run the tests');
+      expect(offMode.mcp).toBeNull();
+
+      await writeFile(
+        stateFile,
+        JSON.stringify({
           status: { activeSession: true, phase: 'compute_only', autoOffloadEnabled: false },
         })
       );
-      const paused = await run(3);
+      const paused = await run(5);
       expect(paused.args.at(-1)).toBe('Run the tests');
+      expect(paused.mcp).toBeNull();
     } finally {
       bridge.kill();
       await rm(directory, { recursive: true, force: true });

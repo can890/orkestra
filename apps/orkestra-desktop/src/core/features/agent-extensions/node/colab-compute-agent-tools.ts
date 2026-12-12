@@ -42,6 +42,7 @@ import {
   uploadToColab,
   type ColabComputeConfig,
   type ColabGpuTier,
+  type ColabOffloadMode,
   type ColabQwenStatus,
   type ColabQwenVariant,
   type ColabRemoteProjectHost,
@@ -69,6 +70,8 @@ export const COLAB_MCP_SERVER_NAME = 'orkestra-colab';
 export const COLAB_TOOLS_SERVER_ID = 'colab-compute';
 
 const VALID_VARIANTS: ReadonlySet<ColabQwenVariant> = new Set(['original', 'uncensored']);
+const ALL_OFFLOAD_MODES: readonly ColabOffloadMode[] = ['hybrid', 'colab_all', 'off'];
+const VALID_OFFLOAD_MODES: ReadonlySet<ColabOffloadMode> = new Set(ALL_OFFLOAD_MODES);
 const ALL_GPU_TIERS: readonly ColabGpuTier[] = [
   'G4',
   'H100',
@@ -109,8 +112,11 @@ const VALID_STUDIO_PRESET_IDS: ReadonlySet<MediaStudioPresetId> = new Set(ALL_ST
 
 const COLAB_COMPUTE_INSTRUCTIONS = [
   'Google Colab remote compute tools (`orkestra-colab`).',
-  '- COLAB-FIRST RULE: whenever a Colab VM is active (`activeSession: true`, `running` or `compute_only`), this machine (Mac or Huawei) must not do the work. Run EVERY shell command on Colab — tests, type checks, linters, formatters, builds, package installs, scripts, dev servers, benchmarks, codebase searches, media/ML jobs — via `colab_project_run` (syncs your project folder first) or `colab_exec` / `colab_job_start` for non-project work.',
-  '- Locally only: editing/reading files with your normal file tools, tiny git status/diff/log/commit, and steps that physically need this machine (macOS code signing/packaging, opening apps, USB/phone/device access, keychain/secrets). Never run a command locally just because it is small.',
+  '- HYBRID ROUTING DEFAULT (`offloadMode: "hybrid"`): whenever a Colab VM is active (`activeSession: true`, `running` or `compute_only`), split work for maximum speed and host protection:',
+  '  - FAST LOCAL: file edits/reads with your normal file tools, codebase searches (`rg`, `grep`, `fd`, `find`), tiny `git` commands (`status`, `diff`, `log`, `commit`, `branch`), and device-only operations (macOS code signing/packaging, opening apps, USB/phone/device access, keychain/secrets).',
+  '  - COLAB COMPUTE (`colab_project_run` / `colab_exec` / `colab_job_start`): run ALL tests, type checks, linters, formatters, builds, package installs, Playwright/browser checks, dev servers, benchmarks, and media/video/3D/GPU/ML workloads on Colab.',
+  '  - DYNAMIC HOST PROTECTION: if local Mac/Huawei load is `elevated` or `stressed` (check `hostLoad` in `colab_status`), shift even parallel searches and medium scripts onto Colab so the host stays smooth.',
+  '  - STRICT `colab_all` MODE: if `offloadMode` is set to `"colab_all"`, run ALL shell commands on Colab (only normal file edits/reads, tiny git status/diff/log/commit, and device-only ops stay local).',
   '- `colab_project_run` uploads only changed files and never sends git-ignored folders (node_modules, build output); install dependencies on Colab inside the project copy (they persist until the VM stops). Bring outputs back with its `download` option or `colab_download`.',
   '- PARALLEL EXECUTION (NO QUEUING): Colab executes multiple commands and background jobs concurrently over multiplexed SSH channels. Emit independent `colab_project_run` / `colab_exec` calls in parallel in the same turn instead of chaining unrelated commands sequentially; use `background: true` or `colab_job_start` for long commands (>90s) so they never hit MCP timeouts while you continue other work, and distribute heavy concurrent tasks across open workspaces via `workspace`. Under sustained bottleneck pressure, Sovra automatically searches for a burst L4/T4 worker, installs the toolbox/deps, balances work onto it, and closes it 10 min after its jobs finish.',
   "- The same works when the project lives on another machine connected over SSH (e.g. Huawei): pass that machine's absolute paths to `colab_project_run` (`local_dir`), `colab_upload` and `colab_download`; Sovra streams the files between that machine and Colab.",
@@ -118,11 +124,11 @@ const COLAB_COMPUTE_INSTRUCTIONS = [
   '- Media and video work runs on Colab too, even when a skill says "local": ffmpeg/melt renders, auto-editor cuts, transcription (faster-whisper on CUDA instead of mlx-whisper), Blender/Python scripts. Upload inputs, run there, download the results.',
   '- Sub-agents you start (run_subagent, `codex exec`, `claude -p`, built-in Agent/Task tools) must follow the same rule: tell them in their prompt that Colab is active and that heavy commands go through these tools or are left to you.',
   '- If a Colab tool fails, retry once; if it still fails, tell the user before running anything locally.',
-  '- Use `colab_status` for VM phase, GPU/VRAM telemetry, credit balance, active jobs and idle countdowns; `colab_job_status` / `colab_job_stop` for background jobs.',
+  '- Use `colab_status` for VM phase, active `offloadMode`, live local `hostLoad`, GPU/VRAM telemetry, credit balance, active jobs and idle countdowns; `colab_job_status` / `colab_job_stop` for background jobs.',
   '- Use `colab_ai_control(action="stop")` to pause the Qwen 4 AI model (`llama-server`) independently and free GPU VRAM without shutting down the VM; resume with `action="start"` or switch editions with `action="switch"`.',
   '- Several separate work machines ("workspaces") can be open at once (e.g. an L4 and an A100). Commands go to the default workspace automatically; pass `workspace` (its id like "sovra-is-2", its machine name like "A100", or "main" for the AI machine) to run on a specific one. `colab_status` lists them in `workSlots`; `colab_job_status` with `workspace: "all"` shows which job runs where.',
   '- Open another workspace with `colab_machine_control(action="start_work", gpu=..., add_workspace=true)`; close one with `action="stop_work", workspace=..., move_jobs_to=...` (running jobs restart from the beginning on the target workspace).',
-  '- Idle auto-shutdown protects Colab credits (default: 2 hours idle for compute machines and 2 hours for the AI engine, adjustable up to 12 hours). Adjust or toggle auto-offload via `colab_machine_control(action="configure")`, or start/stop/switch machines via `colab_machine_control`.',
+  '- Idle auto-shutdown protects Colab credits (default: 2 hours idle for compute machines and 2 hours for the AI engine, adjustable up to 12 hours). Adjust `offload_mode` (`"hybrid"`, `"colab_all"`, `"off"`) or idle timeouts via `colab_machine_control(action="configure")`, or start/stop/switch machines via `colab_machine_control`.',
   '- Use `colab_studio_status` to inspect Colab Media Studio (ComfyUI health, installed FLUX.2 & Wan 2.2 presets, VRAM/disk, active jobs) and `colab_studio_generate` to launch FLUX.2 image or Wan 2.2 video generations on Colab.',
 ].join('\n');
 
@@ -149,7 +155,7 @@ const BASE_COLAB_COMPUTE_TOOLS = [
   {
     name: 'colab_status',
     description:
-      'Inspect the current Google Colab VM state, Qwen 4 AI engine status, GPU/VRAM/CPU/RAM hardware telemetry, credit balance, active compute jobs, auto-offload setting, and idle shutdown countdowns.',
+      'Inspect the current Google Colab VM state, active offloadMode, live local hostLoad snapshot, Qwen 4 AI engine status, GPU/VRAM/CPU/RAM hardware telemetry, credit balance, active compute jobs, auto-offload setting, and idle shutdown countdowns.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -166,7 +172,7 @@ const BASE_COLAB_COMPUTE_TOOLS = [
   {
     name: 'colab_project_run',
     description:
-      'Sync your working project folder to the active Colab VM (only changed files; git-ignored folders such as node_modules are never sent and dependencies installed on Colab persist) and run a shell command inside the Colab copy. While Colab is active use this for EVERY command: tests, type checks, linters, formatters, builds, package installs, scripts, dev servers, benchmarks and searches over the codebase. Supports concurrent calls in the same turn (no queuing); use "background": true for commands expected to run >90s so other work proceeds in parallel. Edit files with your normal editing tools, then call this; edits are synced before each run. Use "download" to bring generated files back to this machine.',
+      'Sync your working project folder to the active Colab VM (only changed files; git-ignored folders such as node_modules are never sent and dependencies installed on Colab persist) and run a shell command inside the Colab copy. Under the default Hybrid mode, keep fast file edits, codebase searches (rg/grep/fd/find), tiny git commands, and device-only ops local, while running ALL tests, type checks, linters, formatters, builds, package installs, Playwright/browser checks, dev servers, benchmarks, and media/video/3D/GPU/ML workloads here — and shift heavier searches/scripts here too when local hostLoad is elevated/stressed or when offloadMode is "colab_all". Supports concurrent calls in the same turn (no queuing); use "background": true for commands expected to run >90s so other work proceeds in parallel. Edit files with your normal editing tools, then call this; edits are synced before each run. Use "download" to bring generated files back to this machine.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -449,6 +455,12 @@ const BASE_COLAB_COMPUTE_TOOLS = [
           type: 'string',
           description:
             'For action="stop_work": move the running jobs of the closing workspace to this workspace (id, machine name or "main") before closing. They restart from the beginning there.',
+        },
+        offload_mode: {
+          type: 'string',
+          enum: ['hybrid', 'colab_all', 'off'],
+          description:
+            'Compute routing mode: "hybrid" (recommended — fast local search/git, heavy tests/builds/media on Colab), "colab_all" (strict all commands on Colab), or "off".',
         },
         auto_offload: {
           type: 'boolean',
@@ -733,6 +745,8 @@ export type ColabComputeAgentToolsDeps = {
    * sohbetlerin proje klasörleri ve dosyaları Mac üzerinden Colab'a aktarılır.
    */
   getSshProxy?: (connectionId: string) => SshClientProxy | undefined;
+  /** Yerel makinenin anlık CPU/RAM yükünü okur (`colab_status` içine eklenir). */
+  readHostLoad?: () => unknown;
 };
 
 /** Colab'daki yapay zekâ modelinde (llama-server) çalışan sağlayıcı. */
@@ -899,8 +913,18 @@ export class ColabComputeAgentTools implements ConversationMcpServerProvider {
     const status = refresh
       ? await this.actions.refreshColabQwenStatus()
       : await this.actions.getColabQwenStatus();
+    let hostLoad: unknown = null;
+    if (this.deps.readHostLoad) {
+      try {
+        hostLoad = this.deps.readHostLoad() ?? null;
+      } catch {
+        hostLoad = null;
+      }
+    }
     return jsonText({
       ...status,
+      offloadMode: status.offloadMode ?? (status.autoOffloadEnabled ? 'hybrid' : 'off'),
+      hostLoad,
       workSlot: this.actions.getColabWorkSlotStatus(),
       workSlots: this.actions.listColabWorkSlots(),
       defaultWorkSlotId:
@@ -1279,6 +1303,15 @@ export class ColabComputeAgentTools implements ConversationMcpServerProvider {
     }
 
     const patch: Partial<ColabComputeConfig> = {};
+    if (args.offload_mode !== undefined) {
+      if (
+        typeof args.offload_mode !== 'string' ||
+        !VALID_OFFLOAD_MODES.has(args.offload_mode as ColabOffloadMode)
+      ) {
+        return failure('Parameter "offload_mode" must be one of "hybrid", "colab_all", or "off".');
+      }
+      patch.offloadMode = args.offload_mode as ColabOffloadMode;
+    }
     if (args.auto_offload !== undefined) {
       if (typeof args.auto_offload !== 'boolean') {
         return failure('Parameter "auto_offload" must be a boolean.');
@@ -1317,7 +1350,7 @@ export class ColabComputeAgentTools implements ConversationMcpServerProvider {
     }
     if (Object.keys(patch).length === 0) {
       return failure(
-        'Provide at least one configuration field: "auto_offload", "auto_scale", "compute_idle_minutes", or "ai_idle_minutes".'
+        'Provide at least one configuration field: "offload_mode", "auto_offload", "auto_scale", "compute_idle_minutes", or "ai_idle_minutes".'
       );
     }
     const status = await this.actions.updateColabComputeConfig(patch);

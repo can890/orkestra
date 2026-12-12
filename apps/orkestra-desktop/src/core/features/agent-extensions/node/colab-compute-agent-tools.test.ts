@@ -128,10 +128,23 @@ function fakeSshProxy(connectionId: string, connected = true) {
   };
 }
 
+const SAMPLE_HOST_LOAD = {
+  level: 'healthy',
+  cpuCores: 10,
+  load1m: 1.5,
+  loadPerCore: 0.15,
+  totalMemGb: 24,
+  availableMemGb: 14.2,
+  freeMemRatio: 0.59,
+  summary: 'Host healthy (load 1.50/10, 14.2/24 GB free)',
+  measuredAt: 1_700_000_000_000,
+};
+
 function createHarness(
   actionOverrides: Partial<ColabComputeActions> = {},
   providers: Record<string, string> = {},
-  sshProxies: Record<string, ReturnType<typeof fakeSshProxy>> = {}
+  sshProxies: Record<string, ReturnType<typeof fakeSshProxy>> = {},
+  readHostLoad: () => unknown = () => SAMPLE_HOST_LOAD
 ) {
   let registeredHandler: BridgeHandler | undefined;
   let registeredAuthenticate: ((token: string) => string | null) | undefined;
@@ -267,6 +280,7 @@ function createHarness(
     actions,
     resolveConversationProvider: async (conversationId) => providers[conversationId] ?? null,
     getSshProxy: (connectionId) => sshProxies[connectionId] as never,
+    readHostLoad,
   });
 
   const callTool = async (
@@ -339,6 +353,9 @@ describe('ColabComputeAgentTools', () => {
       expect(desc.tools.map((t) => t.name)).toEqual(EXPECTED_TOOL_NAMES);
       expect(desc.instructions).toContain('colab_exec');
       expect(desc.instructions).toContain('colab_project_run');
+      expect(desc.instructions).toContain('HYBRID ROUTING DEFAULT');
+      expect(desc.instructions).toContain('colab_all');
+      expect(desc.instructions).toContain('hostLoad');
       expect(desc.instructions).toContain('PARALLEL EXECUTION (NO QUEUING)');
       expect(desc.instructions).toContain('closes it 10 min after its jobs finish');
       expect(desc.instructions).toContain('colab_ai_control');
@@ -460,12 +477,48 @@ describe('ColabComputeAgentTools', () => {
     expect(cached.isError).toBeUndefined();
     expect(actions.getColabQwenStatus).toHaveBeenCalledTimes(1);
     expect(actions.refreshColabQwenStatus).not.toHaveBeenCalled();
-    expect(JSON.parse(cached.content[0]!.text)).toMatchObject({ balanceUnits: 2388 });
+    expect(JSON.parse(cached.content[0]!.text)).toMatchObject({
+      balanceUnits: 2388,
+      offloadMode: 'hybrid',
+      hostLoad: {
+        level: 'healthy',
+        cpuCores: 10,
+        load1m: 1.5,
+      },
+    });
 
     const live = await callTool('conv-1', 'colab_status', { refresh: true });
     expect(live.isError).toBeUndefined();
     expect(actions.refreshColabQwenStatus).toHaveBeenCalledTimes(1);
-    expect(JSON.parse(live.content[0]!.text)).toMatchObject({ balanceUnits: 2380 });
+    expect(JSON.parse(live.content[0]!.text)).toMatchObject({
+      balanceUnits: 2380,
+      offloadMode: 'hybrid',
+      hostLoad: { level: 'healthy' },
+    });
+
+    service.dispose();
+  });
+
+  it('derives offloadMode fallback in colab_status and safely returns null hostLoad on error', async () => {
+    const { service, callTool } = createHarness(
+      {
+        getColabQwenStatus: vi.fn(() =>
+          makeSampleStatus({ autoOffloadEnabled: false })
+        ) as ColabComputeActions['getColabQwenStatus'],
+      },
+      {},
+      {},
+      () => {
+        throw new Error('sensor unavailable');
+      }
+    );
+
+    const res = await callTool('conv-1', 'colab_status', {});
+    expect(res.isError).toBeUndefined();
+    expect(JSON.parse(res.content[0]!.text)).toMatchObject({
+      offloadMode: 'off',
+      hostLoad: null,
+    });
 
     service.dispose();
   });
@@ -778,10 +831,29 @@ describe('ColabComputeAgentTools', () => {
       aiIdleTimeoutMinutes: 90,
     });
 
+    for (const mode of ['hybrid', 'colab_all', 'off'] as const) {
+      const modeRes = await callTool('conv-1', 'colab_machine_control', {
+        action: 'configure',
+        offload_mode: mode,
+      });
+      expect(modeRes.isError).toBeUndefined();
+      expect(actions.updateColabComputeConfig).toHaveBeenLastCalledWith({
+        offloadMode: mode,
+      });
+    }
+
+    const invalidMode = await callTool('conv-1', 'colab_machine_control', {
+      action: 'configure',
+      offload_mode: 'turbo',
+    });
+    expect(invalidMode.isError).toBe(true);
+    expect(invalidMode.content[0]!.text).toContain('offload_mode');
+
     const emptyConfig = await callTool('conv-1', 'colab_machine_control', {
       action: 'configure',
     });
     expect(emptyConfig.isError).toBe(true);
+    expect(emptyConfig.content[0]!.text).toContain('offload_mode');
 
     const outOfRange = await callTool('conv-1', 'colab_machine_control', {
       action: 'configure',

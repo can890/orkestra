@@ -54,21 +54,32 @@ function readJsonFile(path) {
   }
 }
 
-function colabComputeActive() {
+function normalizeColabOffloadMode(status) {
+  if (status && typeof status.offloadMode === 'string') {
+    const normalized = status.offloadMode.trim().toLowerCase();
+    if (normalized === 'hybrid' || normalized === 'colab_all' || normalized === 'off') {
+      return normalized;
+    }
+  }
+  return status && status.autoOffloadEnabled === false ? 'off' : 'hybrid';
+}
+
+function readColabOffloadMode() {
   const raw = readJsonFile(COLAB_STATE_FILE);
   const status = raw && raw.status && typeof raw.status === 'object' ? raw.status : null;
-  if (status && status.autoOffloadEnabled === false) return false;
+  const mode = normalizeColabOffloadMode(status);
+  if (status && mode === 'off') return null;
   if (status) {
     const phase = String(status.phase || '').toLowerCase();
     const inactive = phase === 'stopped' || phase === 'stopping' || phase === 'error';
     if (!inactive && (status.activeSession === true || phase === 'running' || phase === 'compute_only')) {
-      return true;
+      return mode;
     }
   }
   const work = readJsonFile(COLAB_WORK_STATE_FILE);
-  if (!work || typeof work !== 'object') return false;
+  if (!work || typeof work !== 'object') return null;
   const slots = Array.isArray(work.slots) ? work.slots : [work];
-  return slots.some((slot) => Boolean(slot) && slot.active === true);
+  return slots.some((slot) => Boolean(slot) && slot.active === true) ? mode : null;
 }
 
 // Ebeveyn sohbetin orkestra-colab sunucusu; masaüstü verirse alt ajana da bağlanır.
@@ -105,13 +116,22 @@ function readChildColabServer() {
   }
 }
 
-function colabChildPreamble(hasTools) {
+function colabChildPreamble(hasTools, mode = 'hybrid') {
+  if (mode === 'colab_all') {
+    return [
+      '[Sovra] Google Colab compute is ACTIVE (mode: colab_all). Run EVERY shell command on Colab — tests, type checks, linters, formatters, builds, package installs, scripts, dev servers, benchmarks, codebase searches (grep/rg/find), and media or ML jobs. Never run a shell command locally just because it is small.',
+      hasTools
+        ? 'Run them on Colab with the orkestra-colab MCP tools: colab_project_run (pass your working directory as local_dir; it syncs the folder and runs the command there), colab_exec / colab_job_start for other work, colab_upload / colab_download for files. Fire independent commands in parallel in the same turn instead of queuing them sequentially, and use background: true (or colab_job_start) for commands over ~90s.'
+        : 'You do not have the Colab tools in this run: do not run shell commands yourself; finish the rest of the task and list in your final answer exactly which commands still need to run (the parent agent runs them on Colab).',
+      'Only reading/editing files with file tools and tiny git status/diff/log commands may stay local.',
+    ].join(' ');
+  }
   return [
-    '[Sovra] Google Colab compute is ACTIVE. Do not run heavy commands on this machine: tests, type checks, linters, builds, package installs, dev servers, benchmarks, large codebase searches, ffmpeg/whisper/render and other media or ML jobs.',
+    '[Sovra] Google Colab compute is ACTIVE (mode: hybrid). Run quick file reads/edits, codebase/file searches (rg, grep, fd, find), and tiny git commands (status, diff, log, show) locally (fast, near-zero load).',
+    'Offload ALL heavy work to Colab: tests, type checks, linters/formatters, builds, package installs, Playwright/headless browser checks, dev servers, benchmarks, and media/video/audio/3D/ML jobs (ffmpeg, whisper, blender, heavy Python).',
     hasTools
       ? 'Run them on Colab with the orkestra-colab MCP tools: colab_project_run (pass your working directory as local_dir; it syncs the folder and runs the command there), colab_exec / colab_job_start for other work, colab_upload / colab_download for files. Fire independent commands in parallel in the same turn instead of queuing them sequentially, and use background: true (or colab_job_start) for commands over ~90s.'
-      : 'You do not have the Colab tools in this run: do not run such commands yourself; finish the rest of the task and list in your final answer exactly which commands still need to run (the parent agent runs them on Colab).',
-    'Reading and editing files and tiny git commands are fine locally.',
+      : 'You do not have the Colab tools in this run: do not run heavy commands yourself; finish the rest of the task and list in your final answer exactly which commands still need to run (the parent agent runs them on Colab).',
   ].join(' ');
 }
 
@@ -807,11 +827,11 @@ async function executeSubagent(args, routing, preserveFullEffort) {
   writeRunState(runId, state);
 
   // Colab açıksa alt ajana da söylenir; Claude ve Codex'e ebeveynin Colab araçları bağlanır.
-  const colabActive = colabComputeActive();
-  const colabServer = colabActive ? readChildColabServer() : null;
+  const colabMode = readColabOffloadMode();
+  const colabServer = colabMode ? readChildColabServer() : null;
   const isClaudeChild = !['antigravity', 'codex', 'kimi', 'grok', 'gemini'].includes(provider);
   const colabTools = Boolean(colabServer) && (provider === 'codex' || isClaudeChild);
-  const childPrompt = colabActive ? colabChildPreamble(colabTools) + '\n\n' + prompt : prompt;
+  const childPrompt = colabMode ? colabChildPreamble(colabTools, colabMode) + '\n\n' + prompt : prompt;
   let mcpConfigDir = null;
 
   let cmd;

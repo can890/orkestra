@@ -6,13 +6,20 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   buildRemoteListCommand,
+  buildStreamExtractCommand,
   COLAB_PROJECTS_DIR,
+  invalidateProjectSyncSession,
   normalizeProjectRelativePath,
   parseRemoteFileList,
   resetProjectSyncState,
   resolveColabProjectDir,
+  SYNC_TOKEN_FRESH_MS,
+  SYNC_TOKEN_MISMATCH_EXIT_CODE,
   syncProjectToColab,
+  type ColabRemoteProjectHost,
+  type UploadFilesOptions,
 } from './project-sync';
+import { notifyColabSshMasterExitForTests } from './ssh';
 
 describe('Colab project sync helpers', () => {
   it('maps a local project folder to a stable, safe folder on Colab', () => {
@@ -166,13 +173,242 @@ describe('syncProjectToColab concurrency and workspace isolation', () => {
     // Takipçi çağrısı taze belirteç penceresinde değişim görmediği için ek SSH yapmadı.
     expect(runSsh).toHaveBeenCalledTimes(2);
 
-    // Aynı taze pencerede (3 sn içinde) dosya değişirse değişikliği hemen yakalar ve gönderir.
+    // Aynı taze pencerede dosya değişirse iyimser tek turda (ek readRemoteToken SSH'sız) gönderir.
     clock += 500;
     files[0] = { rel: 'src/app.ts', sig: '120:1705', size: 120 };
     const r5 = await syncProjectToColab({ localDir: '/repo/demo', deps });
     expect(r5.fullSync).toBe(false);
     expect(r5.uploadedFiles).toBe(1);
     expect(uploadCalls).toHaveBeenCalledTimes(2);
+    expect(runSsh).toHaveBeenCalledTimes(2);
+    expect(uploadCalls).toHaveBeenLastCalledWith(
+      'colab',
+      'sovra-is',
+      expect.anything(),
+      ['src/app.ts'],
+      { expectedToken: remoteToken }
+    );
+  });
+
+  it('uses a 45s token freshness window and falls back to fullSync cleanly when optimistic upload exits 86', async () => {
+    expect(SYNC_TOKEN_FRESH_MS).toBe(45_000);
+    let clock = 1_700_000_000_000;
+    const files = [
+      { rel: 'src/a.ts', sig: '10:1', size: 10 },
+      { rel: 'src/b.ts', sig: '20:1', size: 20 },
+    ];
+    let remoteToken = '';
+    const uploadCalls = vi.fn(
+      async (
+        _bin: string,
+        _session: string,
+        _source: unknown,
+        _files: string[],
+        opts?: UploadFilesOptions
+      ) => {
+        if (opts?.expectedToken && opts.expectedToken !== remoteToken) {
+          return { code: SYNC_TOKEN_MISMATCH_EXIT_CODE, stderr: '' };
+        }
+        return { code: 0, stderr: '' };
+      }
+    );
+    const runSsh = vi.fn(
+      async (_bin: string, _session: string, args: string[], opts?: { input?: string }) => {
+        if (args[0] === 'bash' && opts?.input) {
+          const match = /printf '%s' '([^']+)' > \.sovra-sync-token/.exec(opts.input);
+          if (match?.[1]) remoteToken = match[1];
+          return { stdout: '', stderr: '', code: 0 };
+        }
+        return { stdout: remoteToken, stderr: '', code: 0 };
+      }
+    );
+    const deps = {
+      now: () => clock,
+      runSsh,
+      uploadFiles: uploadCalls,
+      resolveTarget: () => ({ colabBin: 'colab', session: 'sovra-is' }),
+      resolveSource: async (dir: string) => ({
+        key: dir,
+        dir,
+        remoteDir: '/content/projects/demo-12345678',
+        list: async () => [...files],
+        openTar: async () => {
+          throw new Error('not used');
+        },
+      }),
+    };
+
+    const first = await syncProjectToColab({ localDir: '/repo/demo', deps });
+    expect(first.fullSync).toBe(true);
+    expect(first.uploadedFiles).toBe(2);
+    const firstToken = remoteToken;
+    expect(firstToken).toBeTruthy();
+
+    // 30 sn sonra (45 sn pencere içinde) değişiklik yoksa 0 ek SSH.
+    clock += 30_000;
+    const noDiff = await syncProjectToColab({ localDir: '/repo/demo', deps });
+    expect(noDiff.fullSync).toBe(false);
+    expect(noDiff.uploadedFiles).toBe(0);
+    expect(runSsh).toHaveBeenCalledTimes(2);
+
+    // VM sıfırlandı (uzak belirteç silindi) ve yerelde tek dosya değişti:
+    // iyimser yükleme 86 döner, ardından otomatik tam eşitleme tüm dosyaları yükler.
+    remoteToken = '';
+    clock += 1_000;
+    files[0] = { rel: 'src/a.ts', sig: '15:2', size: 15 };
+    const recovered = await syncProjectToColab({ localDir: '/repo/demo', deps });
+    expect(recovered.fullSync).toBe(true);
+    expect(recovered.uploadedFiles).toBe(2);
+    expect(uploadCalls).toHaveBeenCalledTimes(3);
+    expect(uploadCalls.mock.calls[1]?.[3]).toEqual(['src/a.ts']);
+    expect(uploadCalls.mock.calls[1]?.[4]).toEqual({ expectedToken: firstToken });
+    expect(uploadCalls.mock.calls[2]?.[3]).toEqual(['src/a.ts', 'src/b.ts']);
+    expect(uploadCalls.mock.calls[2]?.[4]).toBeUndefined();
+    expect(remoteToken).toBeTruthy();
+    expect(remoteToken).not.toBe(firstToken);
+
+    // Tar çıkarma komutunun belirteç kontrolünü ve çıkış kodu 86'yı ürettiğini doğrula.
+    const guardedCmd = buildStreamExtractCommand('/content/projects/demo', 'tok123');
+    expect(guardedCmd).toContain('.sovra-sync-token');
+    expect(guardedCmd).toContain('tok123');
+    expect(guardedCmd).toContain('tar --warning=no-unknown-keyword -xzf - -C');
+    expect(guardedCmd).toContain(`exit ${SYNC_TOKEN_MISMATCH_EXIT_CODE}`);
+    const unguardedCmd = buildStreamExtractCommand('/content/projects/demo');
+    expect(unguardedCmd).toContain('mkdir -p');
+    expect(unguardedCmd).not.toContain(`exit ${SYNC_TOKEN_MISMATCH_EXIT_CODE}`);
+  });
+
+  it('invalidates cached sync state automatically when an SSH master exits or invalidateProjectSyncSession is called', async () => {
+    let clock = 1_700_000_000_000;
+    const tokensBySession = new Map<string, string>();
+    const runSsh = vi.fn(
+      async (_bin: string, session: string, args: string[], opts?: { input?: string }) => {
+        if (args[0] === 'bash' && opts?.input) {
+          const match = /printf '%s' '([^']+)' > \.sovra-sync-token/.exec(opts.input);
+          if (match?.[1]) tokensBySession.set(session, match[1]);
+          return { stdout: '', stderr: '', code: 0 };
+        }
+        return { stdout: tokensBySession.get(session) ?? '', stderr: '', code: 0 };
+      }
+    );
+    const deps = {
+      now: () => clock,
+      runSsh,
+      uploadFiles: vi.fn(async () => ({ code: 0, stderr: '' })),
+      resolveTarget: (session?: string) => ({ colabBin: 'colab', session: session ?? 'sovra-is' }),
+      resolveSource: async (dir: string) => ({
+        key: dir,
+        dir,
+        remoteDir: '/content/projects/demo-12345678',
+        list: async () => [{ rel: 'index.ts', sig: '10:1', size: 10 }],
+        openTar: async () => {
+          throw new Error('not used');
+        },
+      }),
+    };
+
+    await syncProjectToColab({ localDir: '/repo/demo', session: 'sovra-is', deps });
+    await syncProjectToColab({ localDir: '/repo/demo', session: 'sovra-is-2', deps });
+    runSsh.mockClear();
+
+    // SSH ana bağlantısı koptuğunda yalnız o oturumun önbelleği silinir.
+    clock += 1_000;
+    notifyColabSshMasterExitForTests('sovra-is');
+
+    // sovra-is-2 hâlâ taze önbellekten 0 SSH ile geçer.
+    const r2 = await syncProjectToColab({ localDir: '/repo/demo', session: 'sovra-is-2', deps });
+    expect(r2.fullSync).toBe(false);
+    expect(runSsh).not.toHaveBeenCalled();
+
+    // sovra-is önbelleği temizlendiği için tekrar tam doğrulama/eşitleme yapar.
+    const r1 = await syncProjectToColab({ localDir: '/repo/demo', session: 'sovra-is', deps });
+    expect(r1.fullSync).toBe(true);
+    expect(runSsh).toHaveBeenCalled();
+
+    // Manuel invalidateProjectSyncSession tüm oturumları da temizleyebilir.
+    runSsh.mockClear();
+    invalidateProjectSyncSession();
+    const r2Again = await syncProjectToColab({ localDir: '/repo/demo', session: 'sovra-is-2', deps });
+    expect(r2Again.fullSync).toBe(true);
+    expect(runSsh).toHaveBeenCalled();
+  });
+
+  it('lists remote Huawei host projects in a single SSH roundtrip without redundant test -d and reports missing dirs cleanly', async () => {
+    const exec = vi
+      .fn<ColabRemoteProjectHost['exec']>()
+      .mockResolvedValueOnce({ code: 0, stdout: '12:1700\tsrc/main.ts\0', stderr: '' })
+      .mockResolvedValueOnce({ code: 3, stdout: '', stderr: '' });
+    const host: ColabRemoteProjectHost = {
+      id: 'ssh:huawei',
+      label: 'Huawei',
+      exec,
+      spawn: async () => {
+        throw new Error('not used');
+      },
+    };
+    let remoteToken = '';
+    const deps = {
+      runSsh: vi.fn(
+        async (_bin: string, _session: string, args: string[], opts?: { input?: string }) => {
+          if (args[0] === 'bash' && opts?.input) {
+            const match = /printf '%s' '([^']+)' > \.sovra-sync-token/.exec(opts.input);
+            if (match?.[1]) remoteToken = match[1];
+            return { stdout: '', stderr: '', code: 0 };
+          }
+          return { stdout: remoteToken, stderr: '', code: 0 };
+        }
+      ),
+      uploadFiles: vi.fn(async () => ({ code: 0, stderr: '' })),
+      resolveTarget: () => ({ colabBin: 'colab', session: 'sovra-is' }),
+    };
+
+    const res = await syncProjectToColab({ localDir: '/home/selim/projects/demo', host, deps });
+    expect(res.fullSync).toBe(true);
+    expect(res.uploadedFiles).toBe(1);
+    expect(res.host).toBe('Huawei');
+    // `test -d` için ekstra SSH turu yapılmaz; tek `host.exec` ile listeleme tamamlanır.
+    expect(exec).toHaveBeenCalledTimes(1);
+    expect(exec.mock.calls[0]?.[0]).not.toContain('test -d');
+
+    await expect(
+      syncProjectToColab({ localDir: '/home/selim/projects/missing', host, deps })
+    ).rejects.toThrow('Klasör Huawei makinesinde bulunamadı: /home/selim/projects/missing');
+  });
+
+  it('lists local project files asynchronously without blocking', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'sovra-async-lstat-'));
+    try {
+      mkdirSync(join(root, 'src'), { recursive: true });
+      writeFileSync(join(root, 'src', 'one.ts'), 'export const a = 1;\n');
+      writeFileSync(join(root, 'src', 'two.ts'), 'export const b = 2;\n');
+      let remoteToken = '';
+      const uploaded: string[][] = [];
+      const res = await syncProjectToColab({
+        localDir: root,
+        deps: {
+          runSsh: vi.fn(
+            async (_bin: string, _session: string, args: string[], opts?: { input?: string }) => {
+              if (args[0] === 'bash' && opts?.input) {
+                const match = /printf '%s' '([^']+)' > \.sovra-sync-token/.exec(opts.input);
+                if (match?.[1]) remoteToken = match[1];
+                return { stdout: '', stderr: '', code: 0 };
+              }
+              return { stdout: remoteToken, stderr: '', code: 0 };
+            }
+          ),
+          uploadFiles: vi.fn(async (_bin, _session, _source, files) => {
+            uploaded.push([...files].sort((a, b) => a.localeCompare(b)));
+            return { code: 0, stderr: '' };
+          }),
+          resolveTarget: () => ({ colabBin: 'colab', session: 'sovra-is' }),
+        },
+      });
+      expect(res.fullSync).toBe(true);
+      expect(res.uploadedFiles).toBe(2);
+      expect(uploaded).toEqual([['src/one.ts', 'src/two.ts']]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 
   it('syncs the same project to different Colab workspaces concurrently without blocking or clobbering tokens', async () => {

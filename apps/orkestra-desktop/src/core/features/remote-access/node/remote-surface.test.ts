@@ -1691,9 +1691,17 @@ describe('remote surface allowlist', () => {
     await expect(
       surface.call('agents.colabComputeConfig', {
         autoOffloadEnabled: true,
+        offloadMode: 'hybrid',
+        autoScaleEnabled: true,
         computeIdleTimeoutMinutes: 720,
         aiIdleTimeoutMinutes: 720,
       })
+    ).resolves.toBe('called');
+    await expect(
+      surface.call('agents.colabComputeConfig', { offloadMode: 'colab_all' })
+    ).resolves.toBe('called');
+    await expect(
+      surface.call('agents.colabComputeConfig', { offloadMode: 'off', autoOffloadEnabled: false })
     ).resolves.toBe('called');
     await expect(
       surface.call('agents.colabWorkStart', {
@@ -1729,6 +1737,7 @@ describe('remote surface allowlist', () => {
       ['agents.colabQwenStart', { account: 'a'.repeat(33) }],
       ['agents.colabComputeConfig', { computeIdleTimeoutMinutes: 721 }],
       ['agents.colabComputeConfig', { aiIdleTimeoutMinutes: 4 }],
+      ['agents.colabComputeConfig', { offloadMode: 'invalid' }],
       ['agents.colabWorkStart', { gpu: 'T4', extra: true }],
       ['agents.colabWorkClose', { slotId: '' }],
       ['agents.colabWorkShareMain', { shared: 'yes' }],

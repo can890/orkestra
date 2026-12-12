@@ -13,6 +13,7 @@ import {
   resetColabComputePolicyCache,
   resolveColabComputeStateFile,
 } from './colab-compute-policy';
+import { evaluateHostLoad } from './colab-host-load';
 
 const tempDirs: string[] = [];
 const originalColabStateFile = process.env.SOVRA_COLAB_STATE_FILE;
@@ -122,7 +123,7 @@ describe('colabComputePolicy', () => {
     );
   });
 
-  it('returns undefined when Colab is stopped, stopping, or error, when autoOffloadEnabled is false, or on slash commands', () => {
+  it('returns undefined when Colab is stopped, stopping, or error, when offloadMode is off or autoOffloadEnabled is false, or on slash commands', () => {
     const dir = createTempDir();
     const stateFile = join(dir, 'runtime-state.json');
     const env: NodeJS.ProcessEnv = { VITEST: 'true', SOVRA_COLAB_STATE_FILE: stateFile };
@@ -140,6 +141,16 @@ describe('colabComputePolicy', () => {
     );
     resetColabComputePolicyCache();
     expect(readColabComputeSnapshot(env)?.active).toBe(true);
+    expect(readColabComputeSnapshot(env)?.offloadMode).toBe('off');
+    expect(readColabComputeSnapshot(env)?.autoOffloadEnabled).toBe(false);
+    expect(colabComputeInstructions('claude', 'Build project', env)).toBeUndefined();
+
+    writeStateFile(
+      stateFile,
+      makeActiveState({ activeSession: true, phase: 'running', offloadMode: 'off' })
+    );
+    resetColabComputePolicyCache();
+    expect(readColabComputeSnapshot(env)?.offloadMode).toBe('off');
     expect(readColabComputeSnapshot(env)?.autoOffloadEnabled).toBe(false);
     expect(colabComputeInstructions('claude', 'Build project', env)).toBeUndefined();
 
@@ -150,7 +161,7 @@ describe('colabComputePolicy', () => {
     expect(colabComputeInstructions('', 'Run whisper', env)).toBeUndefined();
   });
 
-  it('adds the toolbox, media and sub-agent rules, plus the remote-machine line only for SSH conversations', () => {
+  it('adds the toolbox, media and sub-agent rules, plus the remote-machine and remote Huawei guard lines only for SSH conversations', () => {
     const dir = createTempDir();
     const stateFile = join(dir, 'runtime-state.json');
     const env: NodeJS.ProcessEnv = { VITEST: 'true', SOVRA_COLAB_STATE_FILE: stateFile };
@@ -160,15 +171,18 @@ describe('colabComputePolicy', () => {
     expect(local).toContain('faster-whisper');
     expect(local).toContain('Sub-agents you start');
     expect(local).not.toContain('REMOTE MACHINE');
+    expect(local).not.toContain('REMOTE HOST PROTECTION');
     expect(local).not.toContain('null');
 
     const remote = colabComputeInstructions('codex', 'Run the tests', env, { remote: true })!;
     expect(remote).toContain('REMOTE MACHINE');
+    expect(remote).toContain('REMOTE HOST PROTECTION');
+    expect(remote).toContain('Huawei runs live background services');
     expect(remote).toContain("this machine's absolute paths");
     expect(colabComputeInstructions('codex', '/compact', env, { remote: true })).toBeUndefined();
   });
 
-  it('returns mandatory offload instructions for every provider in both running and compute_only phases', () => {
+  it('defaults legacy state files without offloadMode to hybrid mode for every provider in both running and compute_only phases', () => {
     const dir = createTempDir();
     const stateFile = join(dir, 'runtime-state.json');
     const env: NodeJS.ProcessEnv = { VITEST: 'true', SOVRA_COLAB_STATE_FILE: stateFile };
@@ -195,16 +209,20 @@ describe('colabComputePolicy', () => {
         })
       );
       resetColabComputePolicyCache();
+      expect(readColabComputeSnapshot(env)?.offloadMode).toBe('hybrid');
 
       for (const provider of providers) {
         const guidance = colabComputeInstructions(provider, 'Transcribe this video', env);
         expect(guidance).toBeDefined();
         expect(guidance).toContain('Google Colab compute server is ACTIVE');
-        expect(guidance).toContain('MANDATORY OFFLOAD RULE');
+        expect(guidance).toContain('Routing: hybrid');
+        expect(guidance).toContain('HYBRID OFFLOAD RULE (FAST LOCAL + COLAB HEAVY)');
+        expect(guidance).toContain('FAST LOCAL');
+        expect(guidance).toContain('OFFLOAD TO COLAB');
+        expect(guidance).not.toContain('MANDATORY OFFLOAD RULE (COLAB-FIRST)');
         expect(guidance).toContain('PARALLEL EXECUTION (NO QUEUING)');
         expect(guidance).toContain('shuts it down 10 min after its jobs finish');
         expect(guidance).toContain('colab_project_run');
-        expect(guidance).toContain('Run EVERY shell command on Colab');
         expect(guidance).toContain('orkestra-colab');
         expect(guidance).toContain('colab_exec');
         expect(guidance).toContain('colab_job_start');
@@ -217,6 +235,62 @@ describe('colabComputePolicy', () => {
         );
       }
     }
+  });
+
+  it('supports strict colab_all mode and tightens hybrid mode when host load is stressed', () => {
+    const dir = createTempDir();
+    const stateFile = join(dir, 'runtime-state.json');
+    const env: NodeJS.ProcessEnv = { VITEST: 'true', SOVRA_COLAB_STATE_FILE: stateFile };
+
+    writeStateFile(
+      stateFile,
+      makeActiveState({ activeSession: true, phase: 'running', offloadMode: 'colab_all' })
+    );
+    resetColabComputePolicyCache();
+    expect(readColabComputeSnapshot(env)?.offloadMode).toBe('colab_all');
+
+    const strictGuidance = colabComputeInstructions('codex', 'Run tests', env)!;
+    expect(strictGuidance).toContain('Routing: colab_all');
+    expect(strictGuidance).toContain('MANDATORY OFFLOAD RULE (COLAB-FIRST)');
+    expect(strictGuidance).toContain('Run EVERY shell command on Colab');
+    expect(strictGuidance).not.toContain('HYBRID OFFLOAD RULE');
+
+    writeStateFile(
+      stateFile,
+      makeActiveState({ activeSession: true, phase: 'running', offloadMode: 'hybrid' })
+    );
+    resetColabComputePolicyCache();
+
+    const GB = 1024 ** 3;
+    const healthyHost = evaluateHostLoad({
+      cpuCores: 10,
+      load1m: 3.0,
+      totalMemBytes: 16 * GB,
+      availableMemBytes: 9.5 * GB,
+      measuredAt: 1000,
+    });
+    const stressedHost = evaluateHostLoad({
+      cpuCores: 10,
+      load1m: 9.2,
+      totalMemBytes: 16 * GB,
+      availableMemBytes: 2.1 * GB,
+      measuredAt: 2000,
+    });
+
+    const healthyGuidance = colabComputeInstructions('claude', 'Edit file', env, {
+      hostLoad: healthyHost,
+    })!;
+    expect(healthyGuidance).toContain('Routing: hybrid | Host: healthy (9.5/16.0 GB free, load 0.30/core)');
+    expect(healthyGuidance).not.toContain('HOST PROTECTION ACTIVE');
+
+    const stressedGuidance = colabComputeInstructions('claude', 'Edit file', env, {
+      hostLoad: stressedHost,
+    })!;
+    expect(stressedGuidance).toContain('Routing: hybrid · HOST PROTECTION ACTIVE');
+    expect(stressedGuidance).toContain('Host: STRESSED (2.1/16.0 GB free, load 0.92/core)');
+    expect(stressedGuidance).toContain(
+      'HOST PROTECTION ACTIVE (STRESSED (2.1/16.0 GB free, load 0.92/core)): this machine is under memory/CPU pressure'
+    );
   });
 
   it('tells agents running on the Colab AI model never to stop their own engine', () => {
@@ -348,6 +422,7 @@ describe('colabComputePolicy', () => {
     expect(work.workspaces.map((w) => w.id)).toEqual(['sovra-is', 'sovra-is-2']);
 
     const guidance = colabComputeInstructions('claude', 'Train the model', env);
+    expect(guidance).toContain('Routing: hybrid');
     expect(guidance).toContain('Separate work machines: L4 [workspace "sovra-is"]');
     expect(guidance).toContain('A100 [workspace "sovra-is-2", default]');
     expect(guidance).not.toContain('H100');
@@ -426,7 +501,7 @@ describe('colabComputePolicy', () => {
     expect(activeContextBlock?.type).toBe('text');
     if (activeContextBlock?.type === 'text') {
       expect(activeContextBlock.text).toContain('Google Colab compute server is ACTIVE');
-      expect(activeContextBlock.text).toContain('MANDATORY OFFLOAD RULE');
+      expect(activeContextBlock.text).toContain('HYBRID OFFLOAD RULE (FAST LOCAL + COLAB HEAVY)');
       expect(activeContextBlock.text).toContain('AI engine: running (uncensored)');
       expect(activeContextBlock.text).toContain('30m compute / 60m AI max');
     }
@@ -452,6 +527,7 @@ describe('colabComputePolicy', () => {
     expect(stoppedContextBlock?.type).toBe('text');
     if (stoppedContextBlock?.type === 'text') {
       expect(stoppedContextBlock.text).not.toContain('Google Colab compute server is ACTIVE');
+      expect(stoppedContextBlock.text).not.toContain('HYBRID OFFLOAD RULE');
       expect(stoppedContextBlock.text).not.toContain('MANDATORY OFFLOAD RULE');
     }
   });

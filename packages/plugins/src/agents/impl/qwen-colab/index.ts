@@ -56,8 +56,19 @@ import {
   stopColabAiEngine,
   stopColabQwenRuntime,
   variantFromModelId,
+  type ColabOffloadMode,
   type ColabQwenVariant,
 } from './runtime';
+
+export {
+  classifyColabCommand,
+  type ClassifyColabCommandOptions,
+  type ColabCommandCategory,
+  type ColabCommandClassification,
+  type ColabCommandTarget,
+} from './compute-routing';
+export { invalidateProjectSyncSession } from './project-sync';
+export type { ColabOffloadMode };
 
 const models = {
   [COLAB_QWEN_ORIGINAL_MODEL_ID]: {

@@ -51,6 +51,7 @@ import {
   type ColabComputeConfig,
   type ColabGpuTier,
   type ColabHardwareInfo,
+  type ColabOffloadMode,
   type RemoteComputeActivity,
 } from './ssh';
 import {
@@ -68,6 +69,7 @@ export {
   type ColabComputeConfig,
   type ColabGpuTier,
   type ColabHardwareInfo,
+  type ColabOffloadMode,
 };
 
 export const COLAB_QWEN_SESSION = 'qwen4';
@@ -255,6 +257,8 @@ export interface ColabQwenStatus {
   updatedAt: number;
   aiStatus: ColabAiStatus;
   autoOffloadEnabled: boolean;
+  /** Komut yönlendirme modu: hibrit, tümü Colab veya kapalı. */
+  offloadMode?: ColabOffloadMode;
   /** Darboğazda otomatik yedek L4/T4 makine açma ve iş bitince kapatma özelliği. */
   autoScaleEnabled?: boolean;
   computeIdleTimeoutMinutes: number;
@@ -392,10 +396,15 @@ interface PersistedStateFile {
 
 const DEFAULT_CONFIG: ColabComputeConfig = {
   autoOffloadEnabled: true,
+  offloadMode: 'hybrid',
   autoScaleEnabled: true,
   computeIdleTimeoutMinutes: DEFAULT_COMPUTE_IDLE_MINUTES,
   aiIdleTimeoutMinutes: DEFAULT_AI_IDLE_MINUTES,
 };
+
+function isValidOffloadMode(value: unknown): value is ColabOffloadMode {
+  return value === 'hybrid' || value === 'colab_all' || value === 'off';
+}
 
 function clampInt(value: unknown, fallback: number, min: number, max: number): number {
   if (typeof value !== 'number' || !Number.isFinite(value)) return fallback;
@@ -406,11 +415,33 @@ function normalizeComputeConfig(
   raw: Partial<ColabComputeConfig> | null | undefined,
   base: ColabComputeConfig = DEFAULT_CONFIG
 ): ColabComputeConfig {
+  const baseMode: ColabOffloadMode = isValidOffloadMode(base.offloadMode)
+    ? base.offloadMode
+    : base.autoOffloadEnabled === false
+      ? 'off'
+      : 'hybrid';
+
+  let offloadMode: ColabOffloadMode;
+  let autoOffloadEnabled: boolean;
+  if (isValidOffloadMode(raw?.offloadMode)) {
+    offloadMode = raw.offloadMode;
+    autoOffloadEnabled = offloadMode !== 'off';
+  } else if (typeof raw?.autoOffloadEnabled === 'boolean') {
+    if (raw.autoOffloadEnabled === false) {
+      offloadMode = 'off';
+      autoOffloadEnabled = false;
+    } else {
+      offloadMode = baseMode === 'off' ? 'hybrid' : baseMode;
+      autoOffloadEnabled = true;
+    }
+  } else {
+    offloadMode = baseMode;
+    autoOffloadEnabled = offloadMode !== 'off';
+  }
+
   return {
-    autoOffloadEnabled:
-      typeof raw?.autoOffloadEnabled === 'boolean'
-        ? raw.autoOffloadEnabled
-        : base.autoOffloadEnabled,
+    autoOffloadEnabled,
+    offloadMode,
     autoScaleEnabled:
       typeof raw?.autoScaleEnabled === 'boolean'
         ? raw.autoScaleEnabled
@@ -580,6 +611,11 @@ function createDefaultStatus(config: ColabComputeConfig): ColabQwenStatus {
     updatedAt: Date.now(),
     aiStatus: 'stopped',
     autoOffloadEnabled: config.autoOffloadEnabled,
+    offloadMode: isValidOffloadMode(config.offloadMode)
+      ? config.offloadMode
+      : config.autoOffloadEnabled
+        ? 'hybrid'
+        : 'off',
     autoScaleEnabled: config.autoScaleEnabled ?? true,
     computeIdleTimeoutMinutes: config.computeIdleTimeoutMinutes,
     aiIdleTimeoutMinutes: config.aiIdleTimeoutMinutes,
@@ -772,6 +808,7 @@ function hydrateStatus(
     {
       autoOffloadEnabled:
         typeof raw.autoOffloadEnabled === 'boolean' ? raw.autoOffloadEnabled : undefined,
+      offloadMode: isValidOffloadMode(raw.offloadMode) ? raw.offloadMode : undefined,
       autoScaleEnabled:
         typeof raw.autoScaleEnabled === 'boolean' ? raw.autoScaleEnabled : undefined,
       computeIdleTimeoutMinutes:
@@ -805,6 +842,7 @@ function hydrateStatus(
         : Date.now(),
     aiStatus: inferAiStatus(phase, raw.aiStatus, serverHealthy),
     autoOffloadEnabled: mergedConfig.autoOffloadEnabled,
+    offloadMode: mergedConfig.offloadMode,
     autoScaleEnabled: mergedConfig.autoScaleEnabled ?? true,
     computeIdleTimeoutMinutes: mergedConfig.computeIdleTimeoutMinutes,
     aiIdleTimeoutMinutes: mergedConfig.aiIdleTimeoutMinutes,
@@ -1136,6 +1174,7 @@ export function getColabQwenStatus(): ColabQwenStatus {
     currentStatus = {
       ...currentStatus,
       autoOffloadEnabled: diskConfig.autoOffloadEnabled,
+      offloadMode: diskConfig.offloadMode,
       autoScaleEnabled: diskConfig.autoScaleEnabled ?? true,
       computeIdleTimeoutMinutes: diskConfig.computeIdleTimeoutMinutes,
       aiIdleTimeoutMinutes: diskConfig.aiIdleTimeoutMinutes,
@@ -1811,6 +1850,7 @@ export async function updateColabComputeConfig(
 
   const nextStatus = emitStatus({
     autoOffloadEnabled: nextConfig.autoOffloadEnabled,
+    offloadMode: nextConfig.offloadMode,
     autoScaleEnabled: nextConfig.autoScaleEnabled ?? true,
     computeIdleTimeoutMinutes: nextConfig.computeIdleTimeoutMinutes,
     aiIdleTimeoutMinutes: nextConfig.aiIdleTimeoutMinutes,

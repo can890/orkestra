@@ -81,6 +81,9 @@ export type ColabQwenVariantDto = z.infer<typeof colabQwenVariantSchema>;
 export const colabAiStatusSchema = z.enum(['stopped', 'starting', 'running', 'stopping', 'error']);
 export type ColabAiStatusDto = z.infer<typeof colabAiStatusSchema>;
 
+export const colabOffloadModeSchema = z.enum(['hybrid', 'colab_all', 'off']);
+export type ColabOffloadModeDto = z.infer<typeof colabOffloadModeSchema>;
+
 export const colabGpuTierSchema = z.enum([
   'G4',
   'H100',
@@ -166,6 +169,7 @@ export const colabQwenStatusSchema = z.object({
   updatedAt: z.number(),
   aiStatus: colabAiStatusSchema,
   autoOffloadEnabled: z.boolean(),
+  offloadMode: colabOffloadModeSchema.optional(),
   autoScaleEnabled: z.boolean().optional(),
   computeIdleTimeoutMinutes: z.number(),
   aiIdleTimeoutMinutes: z.number(),
@@ -454,6 +458,7 @@ export const agentsContract = defineContract({
   colabComputeConfig: procedure({
     input: z.object({
       autoOffloadEnabled: z.boolean().optional(),
+      offloadMode: colabOffloadModeSchema.optional(),
       autoScaleEnabled: z.boolean().optional(),
       computeIdleTimeoutMinutes: z.number().int().min(5).max(720).optional(),
       aiIdleTimeoutMinutes: z.number().int().min(5).max(720).optional(),

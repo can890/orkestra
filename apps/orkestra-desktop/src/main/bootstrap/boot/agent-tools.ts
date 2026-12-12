@@ -1,5 +1,6 @@
 import { homedir } from 'node:os';
 import { join, posix } from 'node:path';
+import { readHostLoadSnapshot } from '@orkestra/core/runtimes/acp/node';
 import { refreshInstalledGoogleWorkspaceBridges } from '@orkestra/core/runtimes/agent-config/node';
 import type { Scope } from '@orkestra/shared/concurrency';
 import type { Logger } from '@orkestra/shared/logger';
@@ -201,6 +202,8 @@ export function createAgentToolsServices(deps: {
     logger: deps.logger,
     // Huawei gibi SSH makinelerindeki projeler de Mac üzerinden Colab'a aktarılır.
     getSshProxy: deps.getSshProxy,
+    // Yerel makinenin anlık CPU/RAM yükünü `colab_status` çıktısına ekler.
+    readHostLoad: () => readHostLoadSnapshot(),
     // Colab modelinde çalışan sohbetin kendi motorunu kapatmasını engellemek için.
     ...(peerChatActions?.getConversationProvider
       ? {

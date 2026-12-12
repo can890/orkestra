@@ -63,6 +63,25 @@ describe('Colab state after an app restart', () => {
       machine: 'G4',
     });
   });
+
+  it('restores offloadMode from persisted runtime-state.json across restart', async () => {
+    writeState(
+      {
+        phase: 'compute_only',
+        aiStatus: 'stopped',
+        activeSession: true,
+        offloadMode: 'colab_all',
+        autoOffloadEnabled: true,
+      },
+      999_999
+    );
+    vi.resetModules();
+    const runtime = await import('./runtime');
+    expect(runtime.getColabQwenStatus()).toMatchObject({
+      offloadMode: 'colab_all',
+      autoOffloadEnabled: true,
+    });
+  });
 });
 
 describe('Colab main machine role (chat AI or media studio)', () => {

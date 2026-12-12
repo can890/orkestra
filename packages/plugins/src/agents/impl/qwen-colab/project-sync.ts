@@ -1,6 +1,7 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
-import { existsSync, lstatSync, statSync } from 'node:fs';
+import { existsSync, statSync } from 'node:fs';
+import { lstat } from 'node:fs/promises';
 import { basename, isAbsolute, join, normalize, posix, resolve, sep } from 'node:path';
 import {
   bootstrapBurstProjectDepsIfNeeded,
@@ -21,6 +22,7 @@ import {
   resolveColabSshTransport,
   runColabSshCommand,
   shellQuote,
+  subscribeColabSshMasterExit,
 } from './ssh';
 import { ensureColabToolbox } from './toolbox';
 import { resolveColabComputeTarget } from './work-slot';
@@ -40,8 +42,11 @@ const SYNC_TOKEN_FILE = '.sovra-sync-token';
 const MAX_SYNC_BYTES = 2 * 1024 * 1024 * 1024;
 const DELETE_BATCH = 400;
 const REMOTE_LIST_MAX_BYTES = 256 * 1024 * 1024;
-/** Yakın zamanda doğrulanmış eşitlemede dosya değişikliği yoksa ek SSH kontrolünü atla. */
-const SYNC_TOKEN_FRESH_MS = 3_000;
+const LSTAT_CONCURRENCY = 64;
+/** Yakın zamanda doğrulanmış eşitlemede belirteç önbelleği süresi (SSH kapanınca anında temizlenir). */
+export const SYNC_TOKEN_FRESH_MS = 45_000;
+/** İyimser artımlı yüklemede uzak belirteç uyuşmazsa (VM sıfırlanmışsa) dönülen çıkış kodu. */
+export const SYNC_TOKEN_MISMATCH_EXIT_CODE = 86;
 
 interface ProjectSyncState {
   token: string;
@@ -54,11 +59,34 @@ const syncStates = new Map<string, ProjectSyncState>();
 const activeSyncs = new Map<string, Promise<ColabProjectSyncResult>>();
 const pendingFollowerSyncs = new Map<string, Promise<ColabProjectSyncResult>>();
 
+/** Belirli bir Colab oturumunun (veya tümünün) proje eşitleme belirteç önbelleğini temizler. */
+export function invalidateProjectSyncSession(session?: string): void {
+  if (!session) {
+    syncStates.clear();
+    return;
+  }
+  for (const key of syncStates.keys()) {
+    const parts = key.split('\u0000');
+    if (parts[1] === session) {
+      syncStates.delete(key);
+    }
+  }
+}
+
+// Ana SSH bağlantısı kopar veya kapatılırsa o oturumun belirteç önbelleğini anında sıfırla.
+subscribeColabSshMasterExit((session) => {
+  invalidateProjectSyncSession(session);
+});
+
 /** Testler için proje eşitleme önbelleğini ve kuyruklarını temizler. */
 export function resetProjectSyncState(): void {
   syncStates.clear();
   activeSyncs.clear();
   pendingFollowerSyncs.clear();
+}
+
+export interface UploadFilesOptions {
+  expectedToken?: string;
 }
 
 export interface ProjectSyncDeps {
@@ -67,7 +95,8 @@ export interface ProjectSyncDeps {
     colabBin: string,
     session: string,
     source: SyncSource,
-    files: string[]
+    files: string[],
+    options?: UploadFilesOptions
   ) => Promise<{ code: number; stderr: string }>;
   resolveTarget?: typeof resolveColabComputeTarget;
   resolveSource?: (localDir: string, host?: ColabRemoteProjectHost) => Promise<SyncSource>;
@@ -181,11 +210,14 @@ async function listProjectFiles(localDir: string): Promise<string[]> {
     .map((entry) => entry.slice(prefix.length));
 }
 
-function fileSignature(localDir: string, rel: string): { sig: string; size: number } | null {
+async function fileSignatureAsync(
+  localDir: string,
+  rel: string
+): Promise<{ rel: string; sig: string; size: number } | null> {
   try {
-    const st = lstatSync(join(localDir, rel));
+    const st = await lstat(join(localDir, rel));
     if (!st.isFile() && !st.isSymbolicLink()) return null;
-    return { sig: `${st.size}:${Math.round(st.mtimeMs)}`, size: st.size };
+    return { rel, sig: `${st.size}:${Math.round(st.mtimeMs)}`, size: st.size };
   } catch {
     // git'te kayıtlı ama diskte silinmiş dosya.
     return null;
@@ -305,10 +337,14 @@ function localSyncSource(localDir: string): SyncSource {
     dir: localDir,
     remoteDir: resolveColabProjectDir(localDir),
     list: async () => {
+      const files = await listProjectFiles(localDir);
       const out: Array<{ rel: string; sig: string; size: number }> = [];
-      for (const rel of await listProjectFiles(localDir)) {
-        const info = fileSignature(localDir, rel);
-        if (info) out.push({ rel, ...info });
+      for (let i = 0; i < files.length; i += LSTAT_CONCURRENCY) {
+        const batch = files.slice(i, i + LSTAT_CONCURRENCY);
+        const results = await Promise.all(batch.map((rel) => fileSignatureAsync(localDir, rel)));
+        for (const info of results) {
+          if (info) out.push(info);
+        }
       }
       return out;
     },
@@ -338,6 +374,9 @@ function remoteSyncSource(host: ColabRemoteProjectHost, dir: string): SyncSource
         timeoutMs: 120_000,
         maxStdoutBytes: REMOTE_LIST_MAX_BYTES,
       });
+      if (res.code === 3) {
+        throw new Error(`Klasör ${host.label} makinesinde bulunamadı: ${dir}`);
+      }
       if (res.code !== 0) {
         throw new Error(
           `Proje dosyaları ${host.label} makinesinde listelenemedi: ${(res.stderr || res.stdout).trim().slice(-400)}`
@@ -353,14 +392,25 @@ function remoteSyncSource(host: ColabRemoteProjectHost, dir: string): SyncSource
   };
 }
 
+/** Uzak tar açma komutunu üretir; `expectedToken` verilirse tek SSH turunda belirteci de doğrular. */
+export function buildStreamExtractCommand(remoteDir: string, expectedToken?: string): string {
+  const remoteDirQ = shellQuote(remoteDir);
+  if (expectedToken) {
+    const tokenFileQ = shellQuote(`${remoteDir}/${SYNC_TOKEN_FILE}`);
+    return `if [ "$(cat ${tokenFileQ} 2>/dev/null)" = ${shellQuote(expectedToken)} ]; then tar --warning=no-unknown-keyword -xzf - -C ${remoteDirQ}; else exit ${SYNC_TOKEN_MISMATCH_EXIT_CODE}; fi`;
+  }
+  return `mkdir -p ${remoteDirQ} && tar --warning=no-unknown-keyword -xzf - -C ${remoteDirQ}`;
+}
+
 async function streamFilesToColab(
   colabBin: string,
   session: string,
   source: SyncSource,
-  files: string[]
+  files: string[],
+  options?: UploadFilesOptions
 ): Promise<{ code: number; stderr: string }> {
   // macOS tar'ının ek başlıkları GNU tar'da uyarı üretir; bunları sustur.
-  const remoteCmd = `mkdir -p ${shellQuote(source.remoteDir)} && tar --warning=no-unknown-keyword -xzf - -C ${shellQuote(source.remoteDir)}`;
+  const remoteCmd = buildStreamExtractCommand(source.remoteDir, options?.expectedToken);
   const consumer = await spawnOnColab(colabBin, session, remoteCmd);
   let producer: ColabHostProcess;
   try {
@@ -404,18 +454,22 @@ async function syncProjectOnce(
   let remoteToken: string;
 
   if (tokenFresh && previous) {
-    // Kısa süre önce bu makinede doğrulanan proje için dosya değişikliği yoksa SSH turunu atla.
+    // Taze belirteç penceresinde önce yerel farka bak: değişiklik yoksa 0 SSH, varsa tek turda
+    // iyimser belirteç doğrulamalı yükleme yap (uyuşmazsa exit 86 ile tam eşitlemeye düş).
     listed = await source.list();
-    let hasLocalDiff = false;
-    const seen = new Set<string>();
+    const current = new Map<string, string>();
+    const changed: string[] = [];
+    let uploadBytes = 0;
     for (const info of listed) {
-      seen.add(info.rel);
+      current.set(info.rel, info.sig);
       if (previous.files.get(info.rel) !== info.sig) {
-        hasLocalDiff = true;
-        break;
+        changed.push(info.rel);
+        uploadBytes += info.size;
       }
     }
-    if (!hasLocalDiff && seen.size === previous.files.size) {
+    const deleted = [...previous.files.keys()].filter((rel) => !current.has(rel));
+
+    if (changed.length === 0 && deleted.length === 0) {
       return {
         localDir: source.dir,
         remoteDir,
@@ -427,7 +481,74 @@ async function syncProjectOnce(
         ...(source.hostLabel ? { host: source.hostLabel } : {}),
       };
     }
-    remoteToken = await readRemoteToken();
+
+    let tokenMismatch = false;
+    if (changed.length > 0) {
+      if (uploadBytes > MAX_SYNC_BYTES) {
+        throw new Error(
+          `Gönderilecek proje dosyaları çok büyük (${Math.round(uploadBytes / 1024 / 1024)} MB). Büyük veri dosyalarını colab_upload ile ayrıca gönderin.`
+        );
+      }
+      const up = await uploadFiles(colabBin, session, source, changed, {
+        expectedToken: previous.token,
+      });
+      if (up.code === SYNC_TOKEN_MISMATCH_EXIT_CODE) {
+        tokenMismatch = true;
+      } else if (up.code !== 0) {
+        throw new Error(`Proje Colab'a gönderilemedi: ${up.stderr.trim().slice(-600)}`);
+      }
+    }
+
+    if (!tokenMismatch) {
+      if (deleted.length > 0) {
+        const deleteLines: string[] = [`cd ${shellQuote(remoteDir)}`];
+        for (let i = 0; i < deleted.length; i += DELETE_BATCH) {
+          deleteLines.push(
+            `rm -f -- ${deleted
+              .slice(i, i + DELETE_BATCH)
+              .map(shellQuote)
+              .join(' ')}`
+          );
+        }
+        const script =
+          changed.length === 0
+            ? [
+                `if [ "$(cat ${shellQuote(`${remoteDir}/${SYNC_TOKEN_FILE}`)} 2>/dev/null)" = ${shellQuote(previous.token)} ]; then`,
+                ...deleteLines.map((line) => `  ${line}`),
+                'else',
+                `  exit ${SYNC_TOKEN_MISMATCH_EXIT_CODE}`,
+                'fi',
+              ].join('\n')
+            : deleteLines.join('\n');
+        const tailRes = await runSsh(colabBin, session, ['bash'], {
+          input: `${script}\n`,
+          timeoutMs: 60_000,
+        });
+        if (tailRes.code === SYNC_TOKEN_MISMATCH_EXIT_CODE) {
+          tokenMismatch = true;
+        } else if (tailRes.code !== 0) {
+          throw new Error(`Colab'daki proje güncellenemedi: ${tailRes.stderr.trim().slice(-400)}`);
+        }
+      }
+
+      if (!tokenMismatch) {
+        const finishedAt = now();
+        syncStates.set(stateKey, { token: previous.token, files: current, verifiedAt: finishedAt });
+        return {
+          localDir: source.dir,
+          remoteDir,
+          fullSync: false,
+          uploadedFiles: changed.length,
+          deletedFiles: deleted.length,
+          uploadedBytes: uploadBytes,
+          durationMs: finishedAt - startedAt,
+          ...(source.hostLabel ? { host: source.hostLabel } : {}),
+        };
+      }
+    }
+
+    // Uzak belirteç uyuşmadı (VM sıfırlanmış ya da klasör silinmiş); tam eşitlemeye düş.
+    remoteToken = '';
   } else {
     // Uzak belirteç kontrolü ile yerel dosya taramasını paralel yap.
     [remoteToken, listed] = await Promise.all([readRemoteToken(), source.list()]);
@@ -505,10 +626,6 @@ async function resolveSyncSource(
   }
   if (host) {
     const dir = posix.resolve(localDir);
-    const check = await host.exec(`test -d ${shellQuote(dir)}`, { timeoutMs: 20_000 });
-    if (check.code !== 0) {
-      throw new Error(`Klasör ${host.label} makinesinde bulunamadı: ${dir}`);
-    }
     return remoteSyncSource(host, dir);
   }
   const dir = resolve(localDir);
