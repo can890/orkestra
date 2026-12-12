@@ -208,7 +208,8 @@ export const heySovraUiContract = defineContract({
   }),
   smartHomeConnectSmartThings: procedure({
     input: z.object({
-      accessToken: z.string(),
+      useCli: z.literal(true).optional(),
+      accessToken: z.string().optional(),
       refreshToken: z.string().optional(),
       clientId: z.string().optional(),
       clientSecret: z.string().optional(),

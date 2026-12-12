@@ -885,12 +885,14 @@ function SmartHomeSection({ disabled }: { disabled: boolean }) {
     }
   };
 
-  const connectSmartThings = async () => {
+  const connectSmartThings = async (useCli = false) => {
     setBusy(true);
-    setFeedback(null);
+    setFeedback(useCli ? { tone: 'ok', text: 'Samsung girişini tarayıcıdan onayla.' } : null);
     try {
       const client = await getHeySovraClient();
-      const res = await client.smartHomeConnectSmartThings({ accessToken: stToken.trim() });
+      const res = await client.smartHomeConnectSmartThings(
+        useCli ? { useCli: true } : { accessToken: stToken.trim() }
+      );
       if (!mountedRef.current) return;
       if (res.ok && res.state) {
         setState(res.state);
@@ -900,6 +902,8 @@ function SmartHomeSection({ disabled }: { disabled: boolean }) {
       } else {
         setFeedback({ tone: 'error', text: res.error || 'SmartThings bağlanamadı.' });
       }
+    } catch {
+      setFeedback({ tone: 'error', text: 'Samsung girişi tamamlanamadı. Lütfen tekrar dene.' });
     } finally {
       if (mountedRef.current) setBusy(false);
     }
@@ -1074,14 +1078,24 @@ function SmartHomeSection({ disabled }: { disabled: boolean }) {
                     </>
                   )}
                   {p.provider === 'smartthings' && p.connected && (
-                    <Button
-                      variant="secondary"
-                      size="sm"
-                      disabled={busy}
-                      onClick={() => void runAction({ target: 'refrigerator', action: 'status' })}
-                    >
-                      Buzdolabı
-                    </Button>
+                    <>
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        disabled={busy}
+                        onClick={() => void runAction({ target: 'refrigerator', action: 'status' })}
+                      >
+                        Buzdolabı durumu
+                      </Button>
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        disabled={busy}
+                        onClick={() => void connectSmartThings(true)}
+                      >
+                        Cihazları yenile
+                      </Button>
+                    </>
                   )}
                   {p.provider === 'haier_hon' && p.connected && (
                     <>
@@ -1227,7 +1241,15 @@ function SmartHomeSection({ disabled }: { disabled: boolean }) {
               {activeSetup === 'smartthings' && p.provider === 'smartthings' && !p.connected && (
                 <div className="space-y-2 pt-1">
                   <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
-                    <span>Samsung hesabın Gmail ile bağlıysa tarayıcıda Google ile giriş yapıp token oluştur:</span>
+                    <span>Samsung hesabınla giriş yapıp SmartThings erişimini onayla. Yalnızca buzdolabı kayıtları eklenecek.</span>
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      disabled={busy}
+                      onClick={() => void connectSmartThings(true)}
+                    >
+                      Samsung ile giriş yap
+                    </Button>
                     <Button
                       variant="ghost"
                       size="sm"
@@ -1235,7 +1257,7 @@ function SmartHomeSection({ disabled }: { disabled: boolean }) {
                         window.open('https://account.smartthings.com/tokens', '_blank', 'noopener,noreferrer')
                       }
                     >
-                      Google ile Samsung’u Aç
+                      Geçici erişim anahtarı oluştur
                     </Button>
                   </div>
                   <div className="flex flex-col gap-2 sm:flex-row">
@@ -1243,7 +1265,7 @@ function SmartHomeSection({ disabled }: { disabled: boolean }) {
                       type="password"
                       value={stToken}
                       onChange={(e) => setStToken(e.target.value)}
-                      placeholder="SmartThings erişim tokenı"
+                      placeholder="Geçici SmartThings anahtarı (24 saat)"
                       className="flex-1 rounded-md border border-border bg-background px-2.5 py-1.5 text-sm"
                     />
                     <Button

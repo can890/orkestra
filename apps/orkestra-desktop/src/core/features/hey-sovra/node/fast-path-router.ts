@@ -79,6 +79,7 @@ function foldTurkish(raw: string): string {
     .replace(/ş/g, 's')
     .replace(/ü/g, 'u')
     .replace(/\u0307/g, '')
+    .replace(/(?:^|\s)[−-](?=\d+\s*(?:derece|c\b))/g, ' eksi ')
     .replace(/[^a-z0-9\s:]+/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
@@ -338,10 +339,18 @@ export function matchSmartHomeAction(rawCmd: string): FastPathMatch | null {
   }
 
   // 4. Samsung Buzdolabı (SmartThings)
-  const hasFridge = /\b(?:buzdolab\w*|dondurucu\w*|buzluk\w*|derin\s+dondurucu\w*)\b/.test(rawCmd);
+  const hasFridge = /\b(?:buz\s*dolab\w*|dondurucu\w*|buzlu[kg]\w*|derin\s+dondurucu\w*)\b/.test(rawCmd);
   const hasRapidCool = /\bhizli\s+sogut\w*\b/.test(rawCmd);
   const hasRapidFreeze = /\bhizli\s+dondur\w*\b/.test(rawCmd);
   if (hasFridge || hasRapidCool || hasRapidFreeze) {
+    // Modu soran kullanıcı için hiçbir açma veya kapatma komutu üretme.
+    if (/\b(?:acik|kapali|aktif|devrede|calisiyor|cevrimici|cevrimdisi|bagli|ne durumda|durum\w*|ne zaman)\b/.test(rawCmd)) {
+      return { kind: 'action_call', actionCall: smartHomeCall('refrigerator', 'status') };
+    }
+    if ((hasRapidCool || hasRapidFreeze) &&
+        !/\b(?:ac|acsana|acar|kapat|kapatsana|kapatir|durdur|baslat|etkinlestir|iptal|calistir)\b/.test(rawCmd)) {
+      return { kind: 'action_call', actionCall: smartHomeCall('refrigerator', 'status') };
+    }
     if (hasRapidCool) {
       const off = /\b(?:kapat\w*|durdur\w*|iptal)\b/.test(rawCmd);
       return {
@@ -356,11 +365,11 @@ export function matchSmartHomeAction(rawCmd: string): FastPathMatch | null {
         actionCall: smartHomeCall('refrigerator', off ? 'rapid_freeze_off' : 'rapid_freeze_on'),
       };
     }
-    const tempMatch = rawCmd.match(/(?:eksi\s+)?(-?\d{1,2})\s*(?:derece|c\b)/);
+    const tempMatch = rawCmd.match(/\b(?:eksi\s+)?(\d{1,2})\s*(?:derece|c\b)/);
     if (tempMatch?.[1] && /\b(?:yap|ayarla\w*|dusur\w*|cikar\w*|getir\w*|al)\b/.test(rawCmd)) {
       let temp = Number(tempMatch[1]);
       if (/\beksi\b/.test(rawCmd) && temp > 0) temp = -temp;
-      const zone = /\b(?:dondurucu\w*|buzluk\w*)\b/.test(rawCmd) ? 'freezer' : 'fridge';
+      const zone = /\b(?:dondurucu\w*|buzlu[kg]\w*)\b/.test(rawCmd) ? 'freezer' : 'fridge';
       return {
         kind: 'action_call',
         actionCall: smartHomeCall('refrigerator', 'set_temperature', { zone, temperature: temp }),

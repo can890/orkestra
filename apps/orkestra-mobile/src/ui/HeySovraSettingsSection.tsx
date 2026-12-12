@@ -1356,16 +1356,25 @@ export function HeySovraSettingsSection(props: {
                     {smartHomeSetup === 'smartthings' && p.provider === 'smartthings' && !p.connected ? (
                       <div className="set-vacuum-manual">
                         <p className="set-note">
-                          Samsung hesabın Gmail ile bağlıysa önce tarayıcıda Google ile giriş yap,
-                          oluşturduğun erişim anahtarını aşağıya yapıştır.
+                          Samsung girişini Mac’teki tarayıcıda onayla. Yalnızca buzdolabı kayıtları eklenecek.
                         </p>
                         <div className="set-vacuum-actions">
                           <Button
                             variant="secondary"
                             size="sm"
+                            disabled={smartHomeBusy}
+                            onClick={() => void submitSmartHomeConnect(
+                              'heySovra.smartHomeConnectSmartThings', { useCli: true }, () => setStToken('')
+                            )}
+                          >
+                            Samsung ile giriş yap
+                          </Button>
+                          <Button
+                            variant="ghost"
+                            size="sm"
                             onClick={() => openExternalUrlSafe('https://account.smartthings.com/tokens')}
                           >
-                            Google ile Samsung’u Aç
+                            Geçici anahtar oluştur
                           </Button>
                         </div>
                         <input

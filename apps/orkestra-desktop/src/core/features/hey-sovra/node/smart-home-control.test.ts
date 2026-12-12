@@ -192,6 +192,7 @@ describe('HeySovraSmartHomeController integrations', () => {
   });
 
   it('connects Samsung SmartThings and reads refrigerator status + rapid cooling', async () => {
+    let cooling = 'off';
     const fetchFn = vi.fn(async (url: string, init?: RequestInit) => {
       if (url.endsWith('/devices')) {
         return new Response(
@@ -213,13 +214,14 @@ describe('HeySovraSmartHomeController integrations', () => {
           { status: 200 }
         );
       }
+      if (url.endsWith('/devices/fridge-1/health')) return Response.json({ state: 'ONLINE' });
       if (url.endsWith('/devices/fridge-1/status')) {
         return new Response(
           JSON.stringify({
             components: {
               main: {
                 contactSensor: { contact: { value: 'closed' } },
-                refrigeration: { rapidCooling: { value: 'off' } },
+                refrigeration: { rapidCooling: { value: cooling } },
               },
               cooler: { temperatureMeasurement: { temperature: { value: 4 } } },
               freezer: { temperatureMeasurement: { temperature: { value: -18 } } },
@@ -229,6 +231,8 @@ describe('HeySovraSmartHomeController integrations', () => {
         );
       }
       if (url.endsWith('/devices/fridge-1/commands') && init?.method === 'POST') {
+        expect(JSON.parse(String(init.body)).commands[0].arguments).toEqual(['on']);
+        cooling = 'on';
         return new Response(JSON.stringify({ results: [{ status: 'ACCEPTED' }] }), { status: 200 });
       }
       return new Response('{}', { status: 404 });
@@ -248,6 +252,45 @@ describe('HeySovraSmartHomeController integrations', () => {
     const cool = await controller.execute({ target: 'refrigerator', action: 'rapid_cool_on' });
     expect(cool.ok).toBe(true);
     expect(cool.summary).toContain('hızlı soğutma açıldı');
+  });
+
+  it('saves only the Samsung fridge and never dispatches to offline hardware', async () => {
+    const smartThingsPort = {
+      devices: vi.fn(async () => [
+        { deviceId: 'tv', name: 'TV' },
+        { deviceId: 'fridge', name: 'Samsung-Refrigerator', label: 'Mutfak' },
+      ]),
+      read: vi.fn(async () => ({
+        health: { state: 'OFFLINE' },
+        components: { cooler: { temperatureMeasurement: { temperature: { value: 3 } } } },
+      })),
+      send: vi.fn(),
+      logout: vi.fn(),
+    };
+    const controller = new HeySovraSmartHomeController({ storePath, smartThingsPort });
+    const res = await controller.connectSmartThings({ useCli: true });
+    expect(res.ok).toBe(true);
+    expect(res.state?.devices.map((device) => device.name)).toEqual(['Mutfak']);
+    const saved = JSON.parse(await readFile(storePath, 'utf8')).smartThings;
+    expect(saved).not.toHaveProperty('accessToken');
+    expect(saved).not.toHaveProperty('refreshToken');
+    const reopened = new HeySovraSmartHomeController({ storePath, smartThingsPort });
+    const status = await reopened.execute({ target: 'refrigerator', action: 'status' });
+    expect(status.summary).toContain('çevrimdışı');
+    expect(status.summary).not.toContain('derece');
+    const action = await reopened.execute({ target: 'refrigerator', action: 'rapid_cool_on' });
+    expect(action.ok).toBe(false);
+    expect(smartThingsPort.send).not.toHaveBeenCalled();
+    await reopened.disconnectProvider('smartthings');
+    expect(smartThingsPort.logout).toHaveBeenCalledOnce();
+    expect((await reopened.getState()).devices).toEqual([]);
+  });
+
+  it('does not claim a Samsung connection when there is no refrigerator', async () => {
+    const port = { devices: async () => [{deviceId:'tv',name:'TV'}], read: vi.fn(), send: vi.fn(), logout: vi.fn() };
+    const controller = new HeySovraSmartHomeController({ storePath, smartThingsPort:port });
+    expect((await controller.connectSmartThings({ useCli:true })).ok).toBe(false);
+    expect((await controller.getState()).providers.find(p=>p.provider==='smartthings')?.connected).toBe(false);
   });
 
   it('connects Haier hOn (2026 CIAM PKCE) and reports washer remaining time & remote-control guard', async () => {
@@ -638,6 +681,16 @@ describe('fast-path smart home Turkish voice routing', () => {
   it('uses a native fan command for a short Turkish speed request',()=>{
     expect(match('hava temizleyicisini yükselt')).toMatchObject({
       actionCall:{action:'smart_home_control',args:{target:'air_purifier',action:'set_fan',fanLevel:'high'}},
+    });
+  });
+
+  it.each(['Hızlı soğutma açık mı', 'Hızlı dondurma kapalı mı', 'Buzdolabı çevrimiçi mi', 'Buzluğun kapısı açık mı'])('only reads for %s', (text) => {
+    expect(match(text)).toMatchObject({actionCall:{action:'smart_home_control',args:{target:'refrigerator',action:'status'}}});
+  });
+
+  it('preserves freezer temperature signs', () => {
+    expect(match('Dondurucuyu -18 derece yap')).toMatchObject({
+      actionCall:{args:{target:'refrigerator',action:'set_temperature',zone:'freezer',temperature:-18}},
     });
   });
 

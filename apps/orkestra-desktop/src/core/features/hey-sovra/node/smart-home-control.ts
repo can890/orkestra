@@ -13,6 +13,12 @@ import { dirname, join } from 'node:path';
 import type { Logger } from '@orkestra/shared/logger';
 import { encodeQr, qrToSvgPath } from '@core/features/remote-access/api/qr-code';
 import {
+  controlRefrigerator,
+  createSmartThingsPort,
+  type RefrigeratorSnapshot,
+  type SmartThingsPort,
+} from './smartthings-refrigerator';
+import {
   callXiaomiCloudEncrypted,
   createUdpMiioTransport,
   discoverXiaomiCloudDevices,
@@ -196,8 +202,8 @@ export type StoredSmartThingsDevice = {
 };
 
 export type StoredSmartThingsConfig = {
-  readonly authMode: 'pat' | 'oauth';
-  readonly accessToken: string;
+  readonly authMode: 'pat' | 'oauth' | 'cli';
+  readonly accessToken?: string;
   readonly refreshToken?: string;
   readonly clientId?: string;
   readonly clientSecret?: string;
@@ -359,6 +365,7 @@ export type SmartHomeConnectResult = {
 };
 
 export type SmartHomeControllerDeps = {
+  readonly smartThingsPort?: SmartThingsPort;
   readonly storePath?: string;
   readonly fetchFn?: typeof fetch;
   readonly transport?: MiioTransport;
@@ -911,6 +918,7 @@ export type GoogleHomeOAuthStartResult =
 /* -------------------------------------------------------------------------- */
 
 export class HeySovraSmartHomeController {
+  private readonly smartThingsPort: SmartThingsPort;
   private readonly storePath: string;
   private readonly fetchFn: typeof fetch;
   private readonly transport: MiioTransport;
@@ -921,6 +929,7 @@ export class HeySovraSmartHomeController {
   private readonly googleOAuthSessions = new Map<string, GoogleHomeOAuthSession>();
 
   constructor(deps: SmartHomeControllerDeps = {}) {
+    this.smartThingsPort = deps.smartThingsPort ?? createSmartThingsPort();
     this.storePath = deps.storePath ?? DEFAULT_SMART_HOME_STORE_PATH();
     this.fetchFn = deps.fetchFn ?? fetch;
     this.transport = deps.transport ?? createUdpMiioTransport();
@@ -1042,9 +1051,13 @@ export class HeySovraSmartHomeController {
       },
       {
         provider: 'smartthings',
-        connected: Boolean(config.smartThings?.accessToken),
+        connected: Boolean(
+          (config.smartThings?.authMode === 'cli' || config.smartThings?.accessToken) &&
+            config.smartThings?.devices.some((d) => d.kind === 'refrigerator')
+        ),
         label: 'Samsung SmartThings (Buzdolabı)',
-        accountHint: config.smartThings?.authMode === 'oauth' ? 'OAuth2' : config.smartThings?.accessToken ? 'Token bağlı' : undefined,
+        accountHint: config.smartThings?.authMode === 'cli' ? 'Samsung hesabı' :
+          config.smartThings?.authMode === 'oauth' ? 'OAuth2' : config.smartThings?.accessToken ? 'Geçici erişim' : undefined,
         deviceCount: config.smartThings?.devices.length ?? 0,
         updatedAt: config.smartThings?.updatedAt,
       },
@@ -1076,6 +1089,9 @@ export class HeySovraSmartHomeController {
 
   async disconnectProvider(provider: SmartHomeProviderId): Promise<SmartHomePublicState> {
     const current = await this.loadConfig();
+    if (provider === 'smartthings' && current.smartThings?.authMode === 'cli') {
+      await this.smartThingsPort.logout();
+    }
     const next: SmartHomeStoredConfig = {
       version: 1,
       ...(provider !== 'google_home' && current.googleHome ? { googleHome: current.googleHome } : {}),
@@ -1660,29 +1676,33 @@ export class HeySovraSmartHomeController {
   /* ------------------------------------------------------------------------ */
 
   async connectSmartThings(input: {
-    readonly accessToken: string;
+    readonly useCli?: boolean;
+    readonly accessToken?: string;
     readonly refreshToken?: string;
     readonly clientId?: string;
     readonly clientSecret?: string;
   }): Promise<SmartHomeConnectResult> {
-    const accessToken = input.accessToken.trim();
-    if (!accessToken) {
-      return { ok: false, error: 'SmartThings erişim tokenını gir.' };
+    const accessToken = input.accessToken?.trim();
+    if (!input.useCli && !accessToken) {
+      return { ok: false, error: 'Samsung hesabına giriş yap veya geçici erişim anahtarı gir.' };
     }
-
     try {
-      const res = await fetchWithTimeout(this.fetchFn, `${SMARTTHINGS_API_BASE}/devices`, {
-        headers: { Authorization: `Bearer ${accessToken}`, Accept: 'application/json' },
-      });
-      if (res.status === 401 || res.status === 403) {
-        return { ok: false, error: 'SmartThings tokenı geçersiz veya yetkisiz.' };
+      let items: Array<Record<string, unknown>>;
+      if (input.useCli) {
+        items = await this.smartThingsPort.devices();
+      } else {
+        const res = await fetchWithTimeout(this.fetchFn, `${SMARTTHINGS_API_BASE}/devices`, {
+          headers: { Authorization: `Bearer ${accessToken}`, Accept: 'application/json' },
+        });
+        if (res.status === 401 || res.status === 403) {
+          return { ok: false, error: 'SmartThings oturumu geçersiz veya yetkisiz.' };
+        }
+        if (!res.ok) {
+          return { ok: false, error: `SmartThings bağlantı hatası (HTTP ${res.status}).` };
+        }
+        const body = (await res.json()) as { items?: Array<Record<string, unknown>> };
+        items = Array.isArray(body.items) ? body.items : [];
       }
-      if (!res.ok) {
-        return { ok: false, error: `SmartThings bağlantı hatası (HTTP ${res.status}).` };
-      }
-
-      const body = (await res.json()) as { items?: Array<Record<string, unknown>> };
-      const items = Array.isArray(body.items) ? body.items : [];
       const devices: StoredSmartThingsDevice[] = items
         .filter((d) => typeof d.deviceId === 'string')
         .map((d) => {
@@ -1708,7 +1728,7 @@ export class HeySovraSmartHomeController {
             (typeof d.deviceTypeName === 'string' ? d.deviceTypeName : '');
 
           const kind = classifySmartHomeKind({
-            name: label || name,
+            name: [name, label].filter(Boolean).join(' '),
             model,
             capabilities,
           });
@@ -1720,12 +1740,15 @@ export class HeySovraSmartHomeController {
             capabilities,
             components,
           };
-        });
-
-      const hasOAuth = Boolean(input.refreshToken?.trim() && input.clientId?.trim() && input.clientSecret?.trim());
+        })
+        .filter((device) => device.kind === 'refrigerator');
+      if (!devices.length) {
+        return { ok: false, error: 'Samsung hesabında buzdolabı bulunamadı. SmartThings’teki ev ve hesap seçimini kontrol et.' };
+      }
+      const hasOAuth = !input.useCli && Boolean(input.refreshToken?.trim() && input.clientId?.trim() && input.clientSecret?.trim());
       const stored: StoredSmartThingsConfig = {
-        authMode: hasOAuth ? 'oauth' : 'pat',
-        accessToken,
+        authMode: input.useCli ? 'cli' : hasOAuth ? 'oauth' : 'pat',
+        ...(!input.useCli && accessToken ? { accessToken } : {}),
         ...(hasOAuth
           ? {
               refreshToken: input.refreshToken!.trim(),
@@ -1743,7 +1766,7 @@ export class HeySovraSmartHomeController {
       const state = this.toPublicState({ ...current, smartThings: stored });
       return {
         ok: true,
-        summary: `Samsung SmartThings bağlandı (${devices.length} cihaz bulundu).`,
+        summary: `Samsung hesabı bağlandı. ${devices.length} buzdolabı kaydı bulundu.`,
         state,
       };
     } catch (err) {
@@ -3236,148 +3259,57 @@ export class HeySovraSmartHomeController {
   private async executeRefrigerator(req: SmartHomeControlRequest): Promise<SmartHomeControlResult> {
     const config = await this.loadConfig();
     const stRaw = config.smartThings;
-    const dev = stRaw?.devices.find((d) => d.kind === 'refrigerator');
+    const devices = (stRaw?.devices ?? []).filter((d) => d.kind === 'refrigerator');
+    const name = req.deviceName?.trim().toLocaleLowerCase('tr-TR');
+    const candidates = name ? devices.filter((d) =>
+      (d.label || d.name).toLocaleLowerCase('tr-TR') === name) : devices;
+    if (devices.length && candidates.length !== 1) {
+      return { ok: false, summary: 'Hangi buzdolabı olduğunu belirleyemedim. SmartThings’teki cihaz adını söyle.' };
+    }
+    const dev = candidates[0];
     if (!stRaw || !dev) {
       const ghFallback = await this.executeViaGoogleHome('refrigerator', req);
       if (ghFallback) return ghFallback;
-      return {
-        ok: false,
-        summary: 'Samsung buzdolabı henüz bağlı değil; ayarlardan SmartThings veya Google Home ile bağlayabilirsin.',
-      };
+      return { ok: false, summary: 'Buzdolabı henüz bağlı değil. Ayarlardan SmartThings hesabını bağlayabilirsin.' };
     }
 
     try {
+      if (stRaw.authMode === 'cli') {
+        return await controlRefrigerator(req,
+          () => this.smartThingsPort.read(dev.deviceId),
+          (cmd) => this.smartThingsPort.send(dev.deviceId, cmd));
+      }
       const st = await this.ensureSmartThingsToken(stRaw);
-      const authHeaders = {
+      if (!st.accessToken) return {ok:false,summary:'SmartThings hesabına yeniden giriş yap.'};
+      const url = `${SMARTTHINGS_API_BASE}/devices/${encodeURIComponent(dev.deviceId)}`;
+      const headers = {
         Authorization: `Bearer ${st.accessToken}`,
         Accept: 'application/json',
         'Content-Type': 'application/json',
       };
-      const label = dev.label || dev.name || 'Samsung buzdolabı';
-
-      if (req.action === 'rapid_cool_on' || req.action === 'rapid_cool_off') {
-        const enable = req.action === 'rapid_cool_on';
-        const command = dev.capabilities.includes('samsungce.powerCool')
-          ? { component: 'main', capability: 'samsungce.powerCool', command: enable ? 'activate' : 'deactivate', arguments: [] }
-          : { component: 'main', capability: 'refrigeration', command: 'setRapidCooling', arguments: [enable] };
-        const res = await fetchWithTimeout(
-          this.fetchFn,
-          `${SMARTTHINGS_API_BASE}/devices/${encodeURIComponent(dev.deviceId)}/commands`,
-          { method: 'POST', headers: authHeaders, body: JSON.stringify({ commands: [command] }) }
-        );
-        if (!res.ok) {
-          return { ok: false, summary: `${label} hızlı soğutma ayarı değiştirilemedi.` };
+      return await controlRefrigerator(req, async () => {
+        const [health, status] = await Promise.all([
+          fetchWithTimeout(this.fetchFn, url + '/health', { headers }),
+          fetchWithTimeout(this.fetchFn, url + '/status', { headers }),
+        ]);
+        if ([health.status,status.status].some((code)=>code===401||code===403)) {
+          throw new Error('SmartThings hesabına yeniden giriş yap.');
         }
-        return {
-          ok: true,
-          summary: `${label} hızlı soğutma ${enable ? 'açıldı' : 'kapatıldı'}.`,
-        };
-      }
-
-      if (req.action === 'rapid_freeze_on' || req.action === 'rapid_freeze_off') {
-        const enable = req.action === 'rapid_freeze_on';
-        const command = dev.capabilities.includes('samsungce.powerFreeze')
-          ? { component: 'main', capability: 'samsungce.powerFreeze', command: enable ? 'activate' : 'deactivate', arguments: [] }
-          : { component: 'main', capability: 'refrigeration', command: 'setRapidFreezing', arguments: [enable] };
-        const res = await fetchWithTimeout(
-          this.fetchFn,
-          `${SMARTTHINGS_API_BASE}/devices/${encodeURIComponent(dev.deviceId)}/commands`,
-          { method: 'POST', headers: authHeaders, body: JSON.stringify({ commands: [command] }) }
-        );
-        if (!res.ok) {
-          return { ok: false, summary: `${label} hızlı dondurma ayarı değiştirilemedi.` };
+        if (!health.ok || !status.ok) throw new Error('SmartThings cihaz durumunu bildirmedi.');
+        const body = await status.json() as Pick<RefrigeratorSnapshot,'components'>;
+        return { health:await health.json() as RefrigeratorSnapshot['health'], components:body.components??{} };
+      }, async (cmd) => {
+        const res = await fetchWithTimeout(this.fetchFn,url+'/commands',{
+          method:'POST',headers,body:JSON.stringify({commands:[cmd]}),
+        });
+        if(!res.ok) throw new Error('SmartThings isteği reddetti.');
+        const result=await res.json() as {results?:{status?:string}[]};
+        if (!result.results?.length || !result.results.every((r) => r.status === 'ACCEPTED' || r.status === 'COMPLETED')) {
+          throw new Error('SmartThings komutu kabul etmedi.');
         }
-        return {
-          ok: true,
-          summary: `${label} hızlı dondurma ${enable ? 'açıldı' : 'kapatıldı'}.`,
-        };
-      }
-
-      if (req.action === 'set_temperature' && typeof req.temperature === 'number') {
-        const component = req.zone === 'freezer' ? 'freezer' : 'cooler';
-        const res = await fetchWithTimeout(
-          this.fetchFn,
-          `${SMARTTHINGS_API_BASE}/devices/${encodeURIComponent(dev.deviceId)}/commands`,
-          {
-            method: 'POST',
-            headers: authHeaders,
-            body: JSON.stringify({
-              commands: [
-                {
-                  component,
-                  capability: 'thermostatCoolingSetpoint',
-                  command: 'setCoolingSetpoint',
-                  arguments: [req.temperature],
-                },
-              ],
-            }),
-          }
-        );
-        if (!res.ok) {
-          return { ok: false, summary: `${label} sıcaklığı ayarlanamadı.` };
-        }
-        const zoneTr = req.zone === 'freezer' ? 'dondurucu' : 'soğutucu';
-        return {
-          ok: true,
-          summary: `${label} ${zoneTr} sıcaklığı ${req.temperature} dereceye ayarlandı.`,
-        };
-      }
-
-      // status
-      const res = await fetchWithTimeout(
-        this.fetchFn,
-        `${SMARTTHINGS_API_BASE}/devices/${encodeURIComponent(dev.deviceId)}/status`,
-        { headers: authHeaders }
-      );
-      if (res.status === 401) {
-        return {
-          ok: false,
-          summary: 'SmartThings oturumunun süresi dolmuş; ayarlardan yeniden bağlaman gerekiyor.',
-        };
-      }
-      if (!res.ok) {
-        return { ok: false, summary: `${label} durumuna şu an ulaşılamıyor.` };
-      }
-
-      const json = (await res.json()) as {
-        components?: Record<string, Record<string, Record<string, { value?: unknown }>>>;
-      };
-      const comps = json.components ?? {};
-      const coolerTemp =
-        comps.cooler?.temperatureMeasurement?.temperature?.value ??
-        comps.cooler?.thermostatCoolingSetpoint?.coolingSetpoint?.value ??
-        comps.main?.temperatureMeasurement?.temperature?.value;
-      const freezerTemp =
-        comps.freezer?.temperatureMeasurement?.temperature?.value ??
-        comps.freezer?.thermostatCoolingSetpoint?.coolingSetpoint?.value;
-      const doorState =
-        comps.main?.contactSensor?.contact?.value ??
-        comps.cooler?.contactSensor?.contact?.value ??
-        comps.main?.['samsungce.doorState']?.doorState?.value;
-      const rapidCool =
-        comps.main?.refrigeration?.rapidCooling?.value ??
-        comps.main?.['samsungce.powerCool']?.activated?.value;
-      const rapidFreeze =
-        comps.main?.refrigeration?.rapidFreezing?.value ??
-        comps.main?.['samsungce.powerFreeze']?.activated?.value;
-
-      const parts: string[] = [label];
-      if (typeof coolerTemp === 'number') parts.push(`soğutucu ${coolerTemp} derece`);
-      if (typeof freezerTemp === 'number') parts.push(`dondurucu ${freezerTemp} derece`);
-      if (doorState === 'open') parts.push('dikkat, kapısı açık');
-      else if (doorState === 'closed') parts.push('kapısı kapalı');
-      if (rapidCool === true || rapidCool === 'on') parts.push('hızlı soğutma açık');
-      if (rapidFreeze === true || rapidFreeze === 'on') parts.push('hızlı dondurma açık');
-
-      return {
-        ok: true,
-        summary: parts.length > 1 ? `${parts[0]}: ${parts.slice(1).join(', ')}.` : `${label} normal çalışıyor.`,
-      };
-    } catch (err) {
-      return {
-        ok: false,
-        summary: `Samsung buzdolabına ulaşılamadı: ${err instanceof Error ? err.message : 'bağlantı hatası'}.`,
-      };
+      });
+    } catch {
+      return { ok:false,summary:'Samsung buzdolabına ulaşılamadı. SmartThings bağlantısını kontrol et.' };
     }
   }
 

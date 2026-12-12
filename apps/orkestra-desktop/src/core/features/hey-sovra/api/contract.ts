@@ -710,11 +710,14 @@ export const heySovraSmartHomeConnectResultSchema = z.object({
 export type HeySovraSmartHomeConnectResult = z.infer<typeof heySovraSmartHomeConnectResultSchema>;
 
 export const heySovraSmartHomeConnectSmartThingsInputSchema = z.object({
-  accessToken: z.string().min(8).max(4096),
+  useCli: z.literal(true).optional(),
+  accessToken: z.string().min(8).max(4096).optional(),
   refreshToken: z.string().max(4096).optional(),
   clientId: z.string().max(256).optional(),
   clientSecret: z.string().max(256).optional(),
-});
+}).refine((input) => input.useCli
+  ? !input.accessToken && !input.refreshToken && !input.clientId && !input.clientSecret
+  : Boolean(input.accessToken));
 export type HeySovraSmartHomeConnectSmartThingsInput = z.infer<
   typeof heySovraSmartHomeConnectSmartThingsInputSchema
 >;
