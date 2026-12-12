@@ -1733,8 +1733,8 @@ export function startInAppVoiceRecording(options?: {
   silenceStopMs?: number;
   onLevel?: (level: number) => void;
 }): InAppVoiceRecorder {
-  const maxDurationMs = options?.maxDurationMs ?? 10_000;
-  const silenceStopMs = options?.silenceStopMs ?? 1_300;
+  const maxDurationMs = options?.maxDurationMs ?? 30_000;
+  const silenceStopMs = options?.silenceStopMs ?? 2_200;
   let cancelled = false;
   let stopped = false;
   let finishFn: (() => void) | null = null;
@@ -1842,7 +1842,7 @@ export function startInAppVoiceRecording(options?: {
           channelCount: 1,
           echoCancellation: true,
           noiseSuppression: true,
-          autoGainControl: true,
+          autoGainControl: false,
         },
       })
       .then((mediaStream) => {
@@ -1902,6 +1902,7 @@ export function startInAppVoiceRecording(options?: {
                 finalize();
               }
             } else {
+              if (now - lastSpeechAt > 300) pcm.fill(0);
               chunks.push(pcm);
               totalSamples += pcm.length;
               if (now - lastSpeechAt >= silenceStopMs) {

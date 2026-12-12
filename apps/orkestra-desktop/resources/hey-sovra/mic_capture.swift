@@ -28,7 +28,36 @@ signal(SIGTERM) { _ in
 }
 signal(SIGPIPE, SIG_IGN)
 
+// Ses tanıma veya cihaz seçimi beklerken dolan boru mikrofonu durdurmasın.
+// Yavaş okuyucuda bellek büyümesini sınırlayıp blokları sırayla yaz.
+final class MicOutput {
+    private let queue = DispatchQueue(label: "sovra.mic.stdout")
+    private let slots = DispatchSemaphore(value: 64)
+
+    func enqueue(_ samples: UnsafePointer<Int16>, count: Int) {
+        guard slots.wait(timeout: .now()) == .success else { return }
+        let data = Data(bytes: samples, count: count * MemoryLayout<Int16>.size)
+        queue.async { [slots] in
+            defer { slots.signal() }
+            data.withUnsafeBytes { bytes in
+                guard let start = bytes.baseAddress else { return }
+                var written = 0
+                while written < bytes.count && !shouldStop {
+                    let n = Darwin.write(STDOUT_FILENO, start.advanced(by: written), bytes.count - written)
+                    if n < 0 && errno == EINTR { continue }
+                    if n <= 0 {
+                        shouldStop = true
+                        return
+                    }
+                    written += n
+                }
+            }
+        }
+    }
+}
+
 final class MicCaptureController {
+    private let output = MicOutput()
     private let targetFormat: AVAudioFormat
     private var engine: AVAudioEngine?
     private var configObserver: NSObjectProtocol?
@@ -177,6 +206,8 @@ final class MicCaptureController {
 
         let nextEngine = AVAudioEngine()
         let inputNode = nextEngine.inputNode
+        // Görüşme modu bazı Mac'lerde yedi kanal açıyor. Uyandırma için
+        // varsayılan girişi koru, gürültüyü komut yakalanırken süz.
         let inputFormat = inputNode.outputFormat(forBus: 0)
 
         guard inputFormat.sampleRate > 0, inputFormat.channelCount > 0 else {
@@ -195,6 +226,7 @@ final class MicCaptureController {
         let ratio = targetSampleRate / inputFormat.sampleRate
         let outFormat = targetFormat
 
+        let micOutput = output
         inputNode.installTap(onBus: 0, bufferSize: tapBufferSize, format: inputFormat) { buffer, _ in
             if shouldStop {
                 return
@@ -228,17 +260,7 @@ final class MicCaptureController {
                 return
             }
 
-            let byteCount = frameCount * MemoryLayout<Int16>.size
-            let rawPtr = UnsafeRawPointer(channelData[0])
-            var written = 0
-            while written < byteCount {
-                let rc = Darwin.write(STDOUT_FILENO, rawPtr.advanced(by: written), byteCount - written)
-                if rc <= 0 {
-                    shouldStop = true
-                    break
-                }
-                written += rc
-            }
+            micOutput.enqueue(channelData[0], count: frameCount)
         }
         tapInstalled = true
 

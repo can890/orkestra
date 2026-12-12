@@ -218,16 +218,18 @@ public final class HeySovraAudioUtils {
     }
 
     /**
-     * Önce MIC, yedek olarak VOICE_RECOGNITION kaynağıyla AudioRecord açar.
+     * Görüşme tipi gürültü bastırmayı tercih eder. Desteklenmiyorsa eski kaynakları dener.
      * Harici kablolu/USB veya Bluetooth kulaklık bağlıysa onu tercih eder; yalnızca
      * harici kulaklık mikrofonu yokken dahili mikrofonu (`TYPE_BUILTIN_MIC`) sabitler.
      */
     public static AudioRecord openBestAudioRecord(Context context, int sampleRate, int blockSamples) {
         int minBuf = AudioRecord.getMinBufferSize(
                 sampleRate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
-        int bufSize = Math.max(minBuf * 2, blockSamples * 2 * 4);
-        int[] sources = {MediaRecorder.AudioSource.MIC, MediaRecorder.AudioSource.VOICE_RECOGNITION};
-        String[] sourceNames = {"MIC", "VOICE_RECOGNITION"};
+        // Uyanma yanıtı beklenirken kaydın başı taşmasın.
+        int bufSize = Math.max(minBuf * 2, blockSamples * 2 * 45);
+        int[] sources = {MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+                MediaRecorder.AudioSource.MIC, MediaRecorder.AudioSource.VOICE_RECOGNITION};
+        String[] sourceNames = {"VOICE_COMMUNICATION", "MIC", "VOICE_RECOGNITION"};
 
         for (int i = 0; i < sources.length; i++) {
             int source = sources[i];

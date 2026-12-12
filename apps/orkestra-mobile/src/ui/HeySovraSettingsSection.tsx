@@ -921,10 +921,10 @@ export function HeySovraSettingsSection(props: {
               checked={speakerLock.enabled}
               disabled={speakerBusy}
               leading={<ShieldAlertIcon size={19} />}
-              label="Yalnızca benim sesim"
+              label="Yalnızca benim sesimle uyan"
               description={
                 speakerLock.enrolled
-                  ? 'Ses kayıtlı · TV ve yabancı sesleri eler.'
+                  ? 'Sesin yalnızca “Hey Sovra” derken kontrol edilir. Sonrasında yakındaki başka biri de komut verebilir.'
                   : "Mac'ten ses kaydet · ses parmak izi henüz oluşturulmadı."
               }
               onChange={(checked) => {
@@ -941,11 +941,11 @@ export function HeySovraSettingsSection(props: {
               </span>
             </div>
             <div className="set-speaker-strictness">
-              <span className="set-speaker-strictness-label">TV Filtresi Hassasiyeti</span>
+              <span className="set-speaker-strictness-label">Uyandırma hassasiyeti</span>
               <div
                 className="set-speaker-chips"
                 role="radiogroup"
-                aria-label="TV Filtresi Hassasiyeti"
+                aria-label="Uyandırma hassasiyeti"
               >
                 {STRICTNESS_OPTIONS.map((option) => (
                   <Chip

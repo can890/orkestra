@@ -156,7 +156,7 @@ function SpeakerLockSection({
       if (result.ok) {
         setMessage({
           tone: 'ok',
-          text: 'Sesin kaydedildi. Artık Sovra yalnızca senin sesine cevap verecek.',
+          text: 'Sesin kaydedildi. Sovra, “Hey Sovra” dediğinde sesini kontrol edecek.',
         });
         setPhase('idle');
       } else {
@@ -190,16 +190,16 @@ function SpeakerLockSection({
   return (
     <>
       <SettingRow
-        title="Yalnızca benim sesime cevap ver"
+        title="Yalnızca benim sesimle uyan"
         description={
           enrolled
-            ? 'Açıkken Mac, telefon ve saat TV, radyo veya başka birinin sesine tepki vermez; yalnız senin "Hey Sovra"na ve komutlarına cevap verir.'
-            : 'Önce aşağıdan sesini bir kez tanıt; sonra Sovra yalnız senin sesine cevap verir.'
+            ? 'Sesin yalnızca “Hey Sovra” derken kontrol edilir. Sonrasında yakındaki başka biri de komut verebilir.'
+            : 'Önce sesini tanıt. Sovra uyanırken sesini kontrol edecek.'
         }
         control={
           <Switch
             data-testid="hey-sovra-settings-speaker-lock-switch"
-            aria-label="Yalnızca benim sesime cevap ver"
+            aria-label="Yalnızca benim sesimle uyan"
             checked={lockOn}
             disabled={disabled || !enrolled || busy}
             onCheckedChange={(next) => {
@@ -285,7 +285,7 @@ function SpeakerLockSection({
         <div className={cn(!lockOn && 'pointer-events-none opacity-45')}>
           <SettingRow
             title="Ses tanıma sıkılığı"
-            description="Seni bazen duymuyorsa gevşet; TV hâlâ araya giriyorsa sıkılaştır."
+            description="Hey Sovra dediğinde seni tanımıyorsa gevşet. TV sesiyle uyanıyorsa sıkılaştır."
             control={
               <Select.Root
                 value={state.speakerLockStrictness ?? 'normal'}

@@ -276,7 +276,7 @@ export const heySovraSendMessageInputSchema = z.object({
   attachments: z.array(heySovraAttachmentSchema).max(HEY_SOVRA_MAX_ATTACHMENTS).optional(),
   /** Komutu gönderen cihaz (uzak bağlantı katmanı doldurur); sırası olmayan cihaz susturulur. */
   device: z.enum(['phone', 'watch']).optional(),
-  /** Cihazda yazıya çevrilen sesli komutun kaydı (16 kHz mono PCM16); ses kilidi kontrolü için. */
+  /** Eski istemcilerden gelebilir. Komut kaydı kimlik kontrolünde kullanılmaz. */
   voicePcm16Base64: z.string().min(16).max(2_400_000).optional(),
 });
 export type HeySovraSendMessageInput = z.infer<typeof heySovraSendMessageInputSchema>;
@@ -439,7 +439,7 @@ export const heySovraClaimWakeOutputSchema = z.object({
   granted: z.boolean(),
   activeOwner: heySovraChannelSchema.nullable(),
   retryAfterMs: z.number().int().nonnegative(),
-  /** Ses kilidi açık ve ses parmak izi var: cihaz komut sesini de göndermeli. */
+  /** Uyandırmada ses profili kullanıldı. Komut için ek ses örneği gerekmez. */
   speakerLockEnabled: z.boolean().optional(),
   /** Uyanma sesi kayıtlı sahibin sesine benzemedi (TV / başka biri). */
   speakerRejected: z.boolean().optional(),

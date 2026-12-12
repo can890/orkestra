@@ -38,25 +38,22 @@ FRAME_BYTES = FRAME_SAMPLES * 2  # Int16 mono
 
 VAD_MIN_RMS = float(os.environ.get("SOVRA_WAKE_RMS_THRESHOLD", "0.010"))
 INITIAL_NOISE_FLOOR = 0.004
-SILENCE_FRAMES_TO_END = 6       # ~0.6 sn sessizlik -> konuşma bitti
-MAX_SPEECH_FRAMES = 120         # ~12.0 sn üst pencere (tek nefeste uzun komutlar kesilmesin)
-PRE_ROLL_FRAMES = 3             # ~0.3 sn konuşma öncesi tampon
+BARE_WAKE_SILENCE_FRAMES = 5   # Yalnızca uyandırma sözü söylendiyse 0,5 sn sonra yanıtla
+SILENCE_FRAMES_TO_END = 22     # 2,2 sn düşünme ve nefes arası
+MAX_SPEECH_FRAMES = 300        # 30 sn üst sınır
+PRE_ROLL_FRAMES = 4            # İlk heceden önceki kısa tampon
 WAKE_COOLDOWN_SEC = 2.2
 BRIDGE_META_REFRESH_SEC = 0.4
-CHIME_DRAIN_FRAMES = 5          # ~0.45-0.50 sn uyandırma sesi yankı boşaltma
 FOLLOWUP_WAIT_FRAMES = 65       # ~6.5 sn takip komutu bekleme
-FOLLOWUP_MIN_VOICED_FRAMES = 3  # ~0.30 sn (en az 3 sesli kare) gerçek konuşma eşiği
-FOLLOWUP_SILENCE_FRAMES = 6     # ~0.6 sn sessizlik -> takip komutu bitti
-FOLLOWUP_MAX_FRAMES = 100       # ~10.0 sn takip komutu üst süresi
-FOLLOWUP_SPEAKER_MAX_TOTAL_FRAMES = 110  # ~11.0 sn yabancı/TV atlanırken toplam bekleme üst sınırı
+FOLLOWUP_MIN_VOICED_FRAMES = 2
+FOLLOWUP_SILENCE_FRAMES = SILENCE_FRAMES_TO_END
+FOLLOWUP_MAX_FRAMES = MAX_SPEECH_FRAMES
 WAKE_ROLLING_WINDOW_FRAMES = 28  # ~2.8 sn sürekli konuşma/TV sırasında kayan uyandırma penceresi
 WAKE_ROLLING_STRIDE_FRAMES = 14  # ~1.4 sn kayan uyandırma denetim aralığı
 WAKE_ROLLING_RESET_AT_FRAMES = 50  # ~5.0 sn uyandırmasız sürekli TV -> tamponu yuvarla
 WAKE_ROLLING_KEEP_FRAMES = 15    # ~1.5 sn yuvarlama sonrası korunan kuyruk
-WAKE_ARMED_LOW_ENERGY_RATIO = 0.42  # kilitli uyandırmada tepe enerjinin altı = kullanıcı sustu
-WAKE_ARMED_LOW_ENERGY_FRAMES = 6    # ~0.6 sn düşük enerji -> TV kuyruğunu kes
-WAKE_ARMED_TAIL_CHECK_STRIDE = 5    # ~0.5 sn arayla yabancı kuyruk kontrolü
-WAKE_ARMED_FOREIGN_TAIL_HITS = 2    # 2 ardışık yabancı kuyruk -> erken kesim
+WAKE_ARMED_LOW_ENERGY_RATIO = 0.25
+WAKE_ARMED_LOW_ENERGY_FRAMES = SILENCE_FRAMES_TO_END
 AUDIO_READ_TIMEOUT_SEC = 10.0   # 10 sn boyunca kare gelmezse ses sürecini yeniden başlat
 MEDIA_DUCK_TIMEOUT_SEC = 0.5    # osascript kısma/geri alma üst bekleme süresi
 MEDIA_DUCK_TARGET_MAX_VOL = 15
@@ -66,8 +63,8 @@ BARGE_IN_MIN_RMS_INT16 = float(os.environ.get("SOVRA_BARGE_IN_MIN_RMS_INT16", "2
 BARGE_IN_MIN_RMS = BARGE_IN_MIN_RMS_INT16 / 32768.0
 BARGE_IN_NOISE_MULTIPLIER = 5.0
 BARGE_IN_MIN_HIGH_FRAMES = 3    # >= 300 ms yüksek enerjili yakın konuşma
-BARGE_IN_SILENCE_FRAMES = 5     # ~500 ms sessizlik -> söz kesme çözümleme
-BARGE_IN_MAX_FRAMES = 32        # ~3.2 sn söz kesme üst penceresi
+BARGE_IN_SILENCE_FRAMES = SILENCE_FRAMES_TO_END
+BARGE_IN_MAX_FRAMES = MAX_SPEECH_FRAMES
 BARGE_IN_COOLDOWN_SEC = 1.0
 
 MODEL_REPO = os.environ.get("SOVRA_STREAMING_STT_MODEL_REPO", "mihuai/turkish-stt-66m-v2")
@@ -485,7 +482,7 @@ def _play_wake_chime() -> None:
     sound = Path("/System/Library/Sounds/Pop.aiff")
     afplay = shutil.which("afplay")
     if afplay and sound.is_file():
-        _spawn_detached_reaped([afplay, str(sound)])
+        _spawn_detached_reaped([afplay, "-v", "0.25", str(sound)])
 
 
 def _duck_macos_media() -> dict[str, int | bool] | None:
@@ -582,18 +579,40 @@ def _vad_threshold(noise_floor: float) -> float:
     return max(VAD_MIN_RMS, noise_floor * 2.5 + 0.006)
 
 
-def _followup_threshold(noise_floor: float, wake_peak_rms: float = 0.0) -> float:
-    """Takip komutu başlangıç eşiği.
+def _early_bare_wake(
+    frames: list[bytes], silent_frames: int, decode_fn,  # type: ignore[no-untyped-def]
+) -> str:
+    """Komut başlamışsa ara sonucu kullanma ve aynı tamponu dinlemeye devam et."""
+    if silent_frames != BARE_WAKE_SILENCE_FRAMES or len(frames) < silent_frames + 3:
+        return ""
+    try:
+        raw = str(decode_fn(frames) or "").strip()
+    except Exception as exc:
+        _log(f"Kısa uyandırma çözümleme hatası: {exc}")
+        return ""
+    matched, command, phrase = detect_hey_sovra_wake(raw)
+    return phrase if matched and not command else ""
 
-    Ortamda TV/müzik varsa gürültü tabanı yükselir ve 2.5x taban eşiği kullanıcının sesini
-    aşamaz; komut hiç başlamaz ve "takip komutu gelmedi" olur. Kullanıcı az önce "Hey Sovra"yı
-    belli bir seviyede söyledi: eşik o seviyenin %30'unu geçmez (ama taban + %25'in altına inmez).
-    """
-    base = _vad_threshold(noise_floor)
-    if wake_peak_rms <= 0.0:
-        return base
-    capped = max(VAD_MIN_RMS, noise_floor * 1.25, wake_peak_rms * 0.30)
-    return min(base, capped)
+
+def _followup_threshold(noise_floor: float, wake_peak_rms: float = 0.0) -> float:
+    """Başlangıçta hem ortamı hem de yakın uyandırma sesini referans al."""
+    if wake_peak_rms <= 0:
+        return _vad_threshold(noise_floor)
+    return max(VAD_MIN_RMS, noise_floor * 1.5, min(0.067, wake_peak_rms * 0.22))
+
+
+def _quiet_background(frames: list[bytes], threshold: float, np_mod: object) -> list[bytes]:
+    """Kelimelerin iki yanında 300 ms bırak. Uzun araları zaman kaydırmadan sustur."""
+    keep = [False] * len(frames)
+    for i, frame in enumerate(frames):
+        if _pcm16_rms(frame, np_mod) >= threshold:
+            for j in range(max(0, i - 3), min(len(frames), i + 4)):
+                keep[j] = True
+    # Sert ünsüzler çok düşük enerjili olabilir. Kuyrukta TV sürmüyorsa son
+    # kelimeyi daha geniş tut. Bekleme süresi ve sesin zamanlaması değişmez.
+    if len(frames) >= 9 and _peak_rms(frames[-2:], np_mod) < 0.008:
+        keep[-9:] = [True] * 9
+    return [frame if active else bytes(len(frame)) for frame, active in zip(frames, keep)]
 
 
 def _peak_rms(frames: list[bytes], np_mod: object) -> float:
@@ -649,10 +668,14 @@ class BargeInGate:
         self.frames.append(frame)
         if rms > threshold:
             self.high_frames += 1
+        if rms > threshold * 0.72:
             self.silent_frames = 0
         else:
             self.silent_frames += 1
 
+        if self.high_frames < BARGE_IN_MIN_HIGH_FRAMES and self.silent_frames >= 3:
+            self.reset()
+            return None
         if (
             self.silent_frames >= BARGE_IN_SILENCE_FRAMES
             or len(self.frames) >= BARGE_IN_MAX_FRAMES
@@ -786,60 +809,6 @@ class SpeakerLock:
         except Exception:
             return 0.37
 
-    def score(
-        self, frames: list[bytes], cache: dict[str, object]
-    ) -> tuple[float | None, float]:
-        thr = self.threshold(cache)
-        if not self.is_active(cache):
-            return None, thr
-        gate = self._gate
-        if gate is None:
-            return None, thr
-        try:
-            return gate.score_frames(frames), thr  # type: ignore[attr-defined]
-        except Exception as exc:
-            _log(f"Ses parmak izi anlık ölçülemedi: {exc}")
-            return None, thr
-
-    def filter_owner_frames(
-        self, frames: list[bytes], cache: dict[str, object], label: str
-    ) -> tuple[list[bytes], bool]:
-        if not bool(cache.get("speaker_lock_enabled", False)):
-            return frames, True
-        if not self.is_active(cache):
-            return frames, True
-        gate = self._gate
-        if gate is None:
-            return frames, True
-        thr = self.threshold(cache)
-        try:
-            if hasattr(gate, "filter_owner_frames"):
-                filtered, has_owner, best_score = gate.filter_owner_frames(  # type: ignore[attr-defined]
-                    frames, thr, frame_ms=FRAME_MS
-                )
-            else:
-                best_score = gate.score_frames(frames)  # type: ignore[attr-defined]
-                has_owner = best_score is not None and best_score >= thr
-                filtered = list(frames) if has_owner else []
-        except Exception as exc:
-            _log(f"Ses parmak izi süzülemedi ({label}): {exc}")
-            return frames, True
-
-        if has_owner:
-            shown = "çok kısa" if best_score is None else f"{best_score:.3f}"
-            if len(filtered) < len(frames):
-                _log(
-                    f"Ses tanındı ve süzüldü ({label}, benzerlik={shown} eşik={thr:.2f}, "
-                    f"kare={len(filtered)}/{len(frames)})"
-                )
-            else:
-                _log(f"Ses tanındı ({label}, benzerlik={shown} eşik={thr:.2f})")
-            return filtered, True
-
-        shown = "çok kısa" if best_score is None else f"{best_score:.3f}"
-        _log(f"Ses tanınmadı, yok sayıldı ({label}, benzerlik={shown} eşik={thr:.2f})")
-        return [], False
-
     def check(self, frames: list[bytes], cache: dict[str, object], label: str) -> bool:
         if not bool(cache.get("speaker_lock_enabled", False)):
             return True
@@ -952,24 +921,18 @@ class RollingWakeTracker:
     - Kilitlenmemişken (`armed=False`): 28. kareden itibaren her 14 karede uyandırma arar;
       eşleşirse hemen kesmez, uyandırmayı kilitleyip (`armed=True`) önceki TV gürültüsünü atar.
       Eşleşme yoksa 50. karede tamponu 15 kareye yuvarlar.
-    - Kilitliyken (`armed=True`): tamponu 50. karede asla yuvarlamaz; tek nefeslik uzun komutları
-      korur ve yalnızca yakın-mikrofon enerji düşüşü (`>=6` kare tepe*0.42 altı) veya konuşmacı
-      kilidinde 2 ardışık yabancı kuyruk tespitiyle erken kesim yapar.
+    - Uyandırma bulununca yalnızca uzun bir enerji düşüşü bitiş sayılır.
     """
 
     def __init__(self) -> None:
         self.armed = False
         self.peak_rms = 0.0
         self.low_energy_frames = 0
-        self.foreign_tail_hits = 0
-        self.last_tail_check_len = 0
 
     def reset(self) -> None:
         self.armed = False
         self.peak_rms = 0.0
         self.low_energy_frames = 0
-        self.foreign_tail_hits = 0
-        self.last_tail_check_len = 0
 
     def _finalize_cut(
         self,
@@ -1001,8 +964,6 @@ class RollingWakeTracker:
         now: float,
         np_mod: object,
         decode_fn,  # type: ignore[no-untyped-def]
-        speaker_lock: SpeakerLock | None = None,
-        bridge_meta_cache: dict[str, object] | None = None,
     ) -> tuple[bool, list[bytes], str, str, list[bytes], float]:
         if not self.armed:
             if (
@@ -1027,17 +988,6 @@ class RollingWakeTracker:
                     kept = list(tail)
                     self.peak_rms = _peak_rms(kept, np_mod)
                     self.low_energy_frames = 0
-                    self.foreign_tail_hits = 0
-                    self.last_tail_check_len = len(kept)
-                    if (
-                        speaker_lock is not None
-                        and bridge_meta_cache is not None
-                        and speaker_lock.is_active(bridge_meta_cache)
-                        and len(kept) >= 12
-                    ):
-                        tail_score, thr = speaker_lock.score(kept[-10:], bridge_meta_cache)
-                        if tail_score is not None and tail_score < thr:
-                            self.foreign_tail_hits = 1
                     return False, [], "", "", kept, noise_floor
 
             if len(speech_frames) >= WAKE_ROLLING_RESET_AT_FRAMES:
@@ -1050,15 +1000,15 @@ class RollingWakeTracker:
             return False, [], "", "", speech_frames, noise_floor
 
         # Uyandırma kilitliyken 50. karede asla yuvarlama yapma; yalnızca gerçek bitişte erken kes.
-        if rms < self.peak_rms * WAKE_ARMED_LOW_ENERGY_RATIO:
+        if rms < max(noise_floor * 1.5, min(0.06, self.peak_rms * WAKE_ARMED_LOW_ENERGY_RATIO)):
             self.low_energy_frames += 1
         else:
             self.low_energy_frames = 0
-            self.peak_rms = max(self.peak_rms, rms)
+            self.peak_rms = max(self.peak_rms * 0.97, rms)
 
-        # (a) Yakın-mikrofon enerji düşüşü: kullanıcı susmuş, yalnız daha kısık TV kalmış.
+        # Daha kısık ortam sesi sürse de uzun duraklamada bitir.
         if self.low_energy_frames >= WAKE_ARMED_LOW_ENERGY_FRAMES:
-            trim_tail = max(0, self.low_energy_frames - 2)
+            trim_tail = max(0, self.low_energy_frames - 4)
             end_len = max(4, len(speech_frames) - trim_tail)
             return self._finalize_cut(
                 speech_frames[:end_len],
@@ -1068,32 +1018,6 @@ class RollingWakeTracker:
                 decode_fn,
                 speech_frames,
             )
-
-        # (b) Konuşmacı kilidi açıkken ardışık yabancı kuyruk tespiti.
-        if (
-            speaker_lock is not None
-            and bridge_meta_cache is not None
-            and speaker_lock.is_active(bridge_meta_cache)
-            and len(speech_frames) >= 12
-            and (len(speech_frames) - self.last_tail_check_len)
-            >= WAKE_ARMED_TAIL_CHECK_STRIDE
-        ):
-            self.last_tail_check_len = len(speech_frames)
-            tail_score, thr = speaker_lock.score(speech_frames[-10:], bridge_meta_cache)
-            if tail_score is not None and tail_score < thr:
-                self.foreign_tail_hits += 1
-            elif tail_score is not None and tail_score >= thr:
-                self.foreign_tail_hits = 0
-
-            if self.foreign_tail_hits >= WAKE_ARMED_FOREIGN_TAIL_HITS:
-                return self._finalize_cut(
-                    speech_frames,
-                    noise_floor,
-                    last_wake_at,
-                    now,
-                    decode_fn,
-                    speech_frames,
-                )
 
         return False, [], "", "", speech_frames, noise_floor
 
@@ -1112,76 +1036,16 @@ def _check_rolling_wake(
     return tracker.step(speech_frames, rms, noise_floor, last_wake_at, now, np_mod, decode_fn)
 
 
-def _verify_and_clean_wake(
+def _verify_wake(
     captured: list[bytes],
-    phrase: str,
-    command_text: str,
     speaker_lock: SpeakerLock,
     bridge_meta_cache: dict[str, object],
-    decode_fn,  # type: ignore[no-untyped-def]
-) -> tuple[bool, list[bytes], str, str]:
-    """Uyandırma kaydını konuşmacı kilidiyle doğrular; TV kuyruğunu kesip gerekirse yeniden çözer."""
-    if not speaker_lock.is_active(bridge_meta_cache):
-        return True, captured, command_text, phrase
-
-    filtered, has_owner = speaker_lock.filter_owner_frames(
-        captured, bridge_meta_cache, f"uyandırma {phrase!r}"
-    )
-    if not has_owner:
-        return False, [], "", phrase
-
-    thr = speaker_lock.threshold(bridge_meta_cache)
-    trimmed = len(filtered) < len(captured) - 3
-    trailing_foreign = False
-    if command_text and len(captured) >= 16:
-        tail_score, _ = speaker_lock.score(captured[-10:], bridge_meta_cache)
-        if tail_score is not None and tail_score < thr:
-            trailing_foreign = True
-
-    if command_text and (trimmed or trailing_foreign):
-        clean_frames = list(filtered)
-        while len(clean_frames) > 10:
-            t_score, _ = speaker_lock.score(clean_frames[-10:], bridge_meta_cache)
-            if t_score is None or t_score >= thr:
-                break
-            next_len = max(8, len(clean_frames) - 4)
-            if next_len == len(clean_frames):
-                break
-            clean_frames = clean_frames[:next_len]
-
-        try:
-            clean_transcript = str(decode_fn(clean_frames) or "").strip()
-        except Exception as exc:
-            _log(f"Temizlenmiş uyandırma çözümleme hatası: {exc}")
-            clean_transcript = ""
-
-        c_matched, c_cmd, c_phrase = detect_hey_sovra_wake(clean_transcript)
-        if c_matched:
-            _log(
-                f"Uyandırma yabancı sesten arındırıldı ({len(clean_frames)}/{len(captured)} kare): "
-                f"{c_cmd!r}"
-            )
-            return True, clean_frames, c_cmd, c_phrase
-
-        norm_tokens = {
-            normalize_turkish(m.group(0))
-            for m in re.finditer(r"[A-Za-zÇĞİÖŞÜçğıöşü0-9]+", clean_transcript)
-        }
-        has_sovra_hint = bool(norm_tokens & (PHONETIC_SOVRA_TARGETS | COMBINED_SINGLE_TOKENS))
-        leading_trimmed = (
-            bool(clean_frames) and bool(captured) and (clean_frames[0] is not captured[0])
-        )
-        if leading_trimmed and clean_transcript and not has_sovra_hint:
-            _log(f"Uyandırma kelimesi yabancı seste kaldı, yok sayıldı: {clean_transcript!r}")
-            return False, [], "", phrase
-
-        _log(
-            f"Uyandırma sonrası yabancı kuyruk temizlendi ({len(clean_frames)}/{len(captured)} kare); "
-            "yalın uyandırmaya geçiliyor"
-        )
-        return True, clean_frames, "", phrase
-
-    return True, filtered, command_text, phrase
+    np_mod: object,
+) -> bool:
+    """Kısa uyandırma örneğini denetle. Komutun devamı kimlik kararını değiştirmez."""
+    start = next((i for i, frame in enumerate(captured)
+                  if _pcm16_rms(frame, np_mod) >= VAD_MIN_RMS), 0)
+    return speaker_lock.check(captured[start:start + 12], bridge_meta_cache, "uyandırma")
 
 
 def _capture_followup_command(
@@ -1191,234 +1055,62 @@ def _capture_followup_command(
     bridge_meta_cache: dict[str, object],
     ignore_suppress_until_ms: float = 0.0,
     wake_peak_rms: float = 0.0,
-    drain_chime: bool = True,
-    speaker_lock: SpeakerLock | None = None,
 ) -> tuple[list[bytes], float, bool]:
-    """
-    Açık mikrofon akışından kesintisiz takip komutu yakalar.
-    Yankı bastırma (`suppressUntilMs`) penceresine uyar; konuşmacı kilidi etkinse
-    TV/yabancı konuşmayı atlar ve kullanıcı bitip TV konuşmaya devam ederse hemen keser.
-    Dönüş: (yakalanan_kareler, güncel_gürültü_tabanı, akış_sağlıklı_mı)
-    """
+    """Aynı akışta dinle. Bildirim sesi sırasında gelen ilk heceleri de tamponda tut."""
     if audio_proc.stdout is None:
         return [], noise_floor, False
 
-    lock_active = bool(speaker_lock is not None and speaker_lock.is_active(bridge_meta_cache))
-    stats = {"max_rms": 0.0, "suppressed": 0, "short": 0, "foreign_skips": 0}
-
-    def _give_up() -> tuple[list[bytes], float, bool]:
-        _log(
-            "Takip bekleme bitti: en yüksek ses={:.4f} eşik={:.4f} taban={:.4f} "
-            "bastırılan kare={} kısa ses={} atlanan yabancı={}".format(
-                stats["max_rms"],
-                _followup_threshold(noise_floor, wake_peak_rms),
-                noise_floor,
-                stats["suppressed"],
-                stats["short"],
-                stats["foreign_skips"],
-            )
-        )
-        return [], noise_floor, True
-
-    # Uyandırma çınlamasının (Pop.aiff) mikrofondaki yankısını tamamen boşalt (~450-500 ms).
-    for _ in range(CHIME_DRAIN_FRAMES if drain_chime else 0):
-        if _STOP:
-            return [], noise_floor, False
-        drained = _read_audio_frame(audio_proc, FRAME_BYTES)
-        if drained is None:
-            return [], noise_floor, False
-
     pre_roll: collections.deque[bytes] = collections.deque(maxlen=PRE_ROLL_FRAMES)
     captured: list[bytes] = []
-    started = False
-    voiced_frames = 0
-    candidate_frames = 0
-    wait_frames = 0
-    silent_frames = 0
-    owner_confirmed = False
-    last_owner_len = 0
-    trailing_foreign_streak = 0
-    last_check_len = 0
-    total_wait_frames = 0
-
-    while not _STOP:
+    voiced = quiet = 0
+    start_level = _followup_threshold(noise_floor, wake_peak_rms)
+    keep_level = start_level * 0.72
+    for elapsed in range(FOLLOWUP_WAIT_FRAMES + FOLLOWUP_MAX_FRAMES):
+        if _STOP:
+            return [], noise_floor, False
         frame = _read_audio_frame(audio_proc, FRAME_BYTES)
         if frame is None:
-            return captured, noise_floor, False
-
-        total_wait_frames += 1
-
+            return [], noise_floor, False
         suppress_until_ms, _, _ = _read_bridge_meta(bridge_meta_cache)
-        if (
-            suppress_until_ms > 0
-            and suppress_until_ms > ignore_suppress_until_ms
-            and (time.time() * 1000.0) < suppress_until_ms
-        ):
-            captured = []
-            started = False
-            voiced_frames = 0
-            candidate_frames = 0
-            silent_frames = 0
-            owner_confirmed = False
-            last_owner_len = 0
-            trailing_foreign_streak = 0
-            last_check_len = 0
+        if suppress_until_ms > max(ignore_suppress_until_ms, time.time() * 1000.0):
             pre_roll.clear()
-            stats["suppressed"] += 1
-            wait_frames += 1
-            if wait_frames >= FOLLOWUP_WAIT_FRAMES:
-                return _give_up()
+            captured.clear()
+            voiced = quiet = 0
             continue
 
-        if (
-            lock_active
-            and not owner_confirmed
-            and total_wait_frames >= FOLLOWUP_SPEAKER_MAX_TOTAL_FRAMES
-        ):
-            return _give_up()
-
         rms = _pcm16_rms(frame, np_mod)
-        stats["max_rms"] = max(stats["max_rms"], rms)
-        cmd_threshold = _followup_threshold(noise_floor, wake_peak_rms)
-
-        if not started:
+        if not captured:
+            if elapsed >= FOLLOWUP_WAIT_FRAMES:
+                break
             pre_roll.append(frame)
-            if rms >= cmd_threshold:
-                started = True
-                voiced_frames = 1
-                candidate_frames = 1
-                silent_frames = 0
-                owner_confirmed = False
-                last_owner_len = 0
-                trailing_foreign_streak = 0
-                last_check_len = 0
-                captured = list(pre_roll)
-            else:
+            start_level = _followup_threshold(noise_floor, wake_peak_rms)
+            if rms < start_level:
                 noise_floor = _update_noise_floor(noise_floor, rms)
-                wait_frames += 1
-                if wait_frames >= FOLLOWUP_WAIT_FRAMES:
-                    return _give_up()
+                continue
+            captured = list(pre_roll)
+            pre_roll.clear()
+            voiced, quiet = 1, 0
+            keep_level = max(start_level * 0.72, min(0.048, rms * 0.20))
             continue
 
         captured.append(frame)
-        candidate_frames += 1
-        if rms < cmd_threshold:
-            silent_frames += 1
+        if rms >= keep_level:
+            voiced += 1
+            quiet = 0
         else:
-            voiced_frames += 1
-            silent_frames = 0
+            quiet += 1
+        if voiced < FOLLOWUP_MIN_VOICED_FRAMES and quiet >= 3:
+            # Tek karelik tık veya bildirim sesi komut başlatmasın.
+            pre_roll.extend(captured[-2:])
+            captured.clear()
+            continue
+        if quiet >= FOLLOWUP_SILENCE_FRAMES or len(captured) >= FOLLOWUP_MAX_FRAMES:
+            # Son bir saniyede ortam gerçekten sustuysa düşük sesli son heceleri de sakla.
+            margin = 9 if quiet >= 10 and _peak_rms(captured[-10:], np_mod) < 0.008 else 4
+            end = len(captured) - max(0, quiet - margin)
+            return _quiet_background(captured[:end], keep_level, np_mod), noise_floor, True
 
-        if lock_active and speaker_lock is not None:
-            if (
-                not owner_confirmed
-                and len(captured) >= 8
-                and (len(captured) - last_check_len) >= 4
-            ):
-                last_check_len = len(captured)
-                score, thr = speaker_lock.score(captured[-10:], bridge_meta_cache)
-                if score is not None and score >= thr:
-                    owner_confirmed = True
-                    last_owner_len = len(captured)
-                    trailing_foreign_streak = 0
-                elif score is not None and score < thr:
-                    stats["foreign_skips"] += 1
-                    _log(
-                        f"Takip beklemede yabancı/TV sesi atlandı "
-                        f"(benzerlik={score:.3f} eşik={thr:.2f})"
-                    )
-                    noise_floor = min(0.05, max(noise_floor, rms * 0.72))
-                    pre_roll.clear()
-                    captured = []
-                    started = False
-                    voiced_frames = 0
-                    candidate_frames = 0
-                    silent_frames = 0
-                    last_check_len = 0
-                    if total_wait_frames >= FOLLOWUP_SPEAKER_MAX_TOTAL_FRAMES:
-                        return _give_up()
-                    continue
-            elif (
-                owner_confirmed
-                and len(captured) >= 10
-                and (len(captured) - last_check_len) >= 4
-            ):
-                last_check_len = len(captured)
-                score, thr = speaker_lock.score(captured[-10:], bridge_meta_cache)
-                if score is not None and score >= thr:
-                    last_owner_len = len(captured)
-                    trailing_foreign_streak = 0
-                elif score is not None and score < thr:
-                    trailing_foreign_streak += 1
-                    if trailing_foreign_streak >= 2 or (
-                        score < thr - 0.08 and (len(captured) - last_owner_len) >= 8
-                    ):
-                        cut_len = min(len(captured), last_owner_len + 2)
-                        _log(
-                            f"Takip komutu sonunda yabancı/TV sesi kesildi "
-                            f"(benzerlik={score:.3f} eşik={thr:.2f}, kare={cut_len}/{len(captured)})"
-                        )
-                        return captured[:cut_len], noise_floor, True
-
-        if silent_frames >= FOLLOWUP_SILENCE_FRAMES:
-            if voiced_frames < FOLLOWUP_MIN_VOICED_FRAMES:
-                # 3 sesli kareden kısa pop/çıt yankısını at ve kalan 6.5 sn penceresinde beklemeyi sürdür.
-                wait_frames += candidate_frames
-                stats["short"] += 1
-                captured = []
-                started = False
-                voiced_frames = 0
-                candidate_frames = 0
-                silent_frames = 0
-                owner_confirmed = False
-                last_owner_len = 0
-                trailing_foreign_streak = 0
-                last_check_len = 0
-                pre_roll.clear()
-                if wait_frames >= FOLLOWUP_WAIT_FRAMES:
-                    return _give_up()
-                continue
-            if lock_active and speaker_lock is not None and not owner_confirmed:
-                score, thr = speaker_lock.score(captured, bridge_meta_cache)
-                if score is None or score < thr:
-                    if score is not None:
-                        stats["foreign_skips"] += 1
-                        _log(
-                            f"Kısa takip kaydında yabancı/TV sesi atlandı "
-                            f"(benzerlik={score:.3f} eşik={thr:.2f}, kare={len(captured)})"
-                        )
-                    else:
-                        stats["short"] += 1
-                        wait_frames += candidate_frames
-                        _log(
-                            f"Kısa takip kaydında sesli süre yetersiz, atlandı "
-                            f"(kare={len(captured)})"
-                        )
-                    captured = []
-                    started = False
-                    voiced_frames = 0
-                    candidate_frames = 0
-                    silent_frames = 0
-                    owner_confirmed = False
-                    last_owner_len = 0
-                    trailing_foreign_streak = 0
-                    last_check_len = 0
-                    pre_roll.clear()
-                    if (
-                        wait_frames >= FOLLOWUP_WAIT_FRAMES
-                        or total_wait_frames >= FOLLOWUP_SPEAKER_MAX_TOTAL_FRAMES
-                    ):
-                        return _give_up()
-                    continue
-            return captured, noise_floor, True
-
-        if len(captured) >= FOLLOWUP_MAX_FRAMES:
-            if voiced_frames < FOLLOWUP_MIN_VOICED_FRAMES:
-                return [], noise_floor, True
-            if owner_confirmed and last_owner_len > 0 and trailing_foreign_streak > 0:
-                return captured[: min(len(captured), last_owner_len + 2)], noise_floor, True
-            return captured, noise_floor, True
-
-    return captured, noise_floor, False
+    return [], noise_floor, not _STOP
 
 
 def _pcm16_rms(frame: bytes, np_mod: object) -> float:
@@ -1439,6 +1131,12 @@ def _decode_utterance(
         if hotwords_encoded
         else recognizer.create_stream()
     )
+    # Tek nefeste verilen komutlarda da kelimelerin arasındaki ortam sesini azalt.
+    levels = sorted((_pcm16_rms(frame, np_mod) for frame in frames), reverse=True)
+    if len(levels) >= 3:
+        # Tek bir darbe eşiği yükseltip normal sesi silmesin.
+        level = max(VAD_MIN_RMS * 0.65, min(0.04, levels[2] * 0.16))
+        frames = _quiet_background(frames, level, np_mod)
     raw = b"".join(frames)
     samples = np_mod.frombuffer(raw, dtype=np_mod.int16).astype(np_mod.float32) / 32768.0
     if samples.size == 0:
@@ -1522,6 +1220,10 @@ def run_daemon() -> int:
         barge_in_gate = BargeInGate()
         rolling_tracker = RollingWakeTracker()
         suppressed_broken_until_ms = 0.0
+        # Başlangıçta mikrofon açıldığı halde duyulur örnek gelmeyen durumları
+        # ayırt et. Sesin kendisini veya ortamda konuşulanları günlüğe yazma.
+        meter_count = meter_crossings = 0
+        meter_peak = 0.0
 
         try:
             while not _STOP:
@@ -1537,6 +1239,19 @@ def run_daemon() -> int:
 
                 rms = _pcm16_rms(frame, np)
                 now_ms = time.time() * 1000.0
+                if meter_count < 1800:
+                    meter_count += 1
+                    meter_peak = max(meter_peak, rms)
+                    meter_crossings += int(rms >= _vad_threshold(noise_floor))
+                    if meter_count % 150 == 0:
+                        _log(
+                            f"Mikrofon ölçümü: tepe={meter_peak:.4f} "
+                            f"eşik={_vad_threshold(noise_floor):.4f} "
+                            f"aşım={meter_crossings} "
+                            f"bastırma={int(suppress_until_ms > now_ms)}"
+                        )
+                        meter_peak = 0.0
+                        meter_crossings = 0
 
                 # Ses tanıtma kaydı sürerken hiçbir şeye tepki verme (kullanıcı "Hey Sovra" diyor).
                 if now_ms < float(bridge_meta_cache.get("pause_until_ms", 0.0) or 0.0):
@@ -1550,7 +1265,7 @@ def run_daemon() -> int:
 
                 # Sovra kendi yanıtını seslendirirken normal yankıyı yoksay; yalnızca yüksek enerjili
                 # yakın-mikrofon "Hey Sovra" / "Dur Sovra" söz kesmesine izin ver.
-                if (
+                if barge_in_gate.active or (
                     suppress_until_ms > 0
                     and suppress_until_ms > suppressed_broken_until_ms
                     and now_ms < suppress_until_ms
@@ -1563,9 +1278,6 @@ def run_daemon() -> int:
                     barge_candidate = barge_in_gate.feed(frame, rms, noise_floor)
                     if not barge_candidate:
                         continue
-                    if not speaker_lock.check(barge_candidate, bridge_meta_cache, "söz kesme"):
-                        continue
-
                     try:
                         barge_transcript = _decode_utterance(
                             recognizer, hotwords_encoded, barge_candidate, np
@@ -1580,6 +1292,9 @@ def run_daemon() -> int:
                     b_matched, b_cmd, b_phrase = detect_barge_in_wake(barge_transcript)
                     now = time.monotonic()
                     if not (b_matched and (now - last_wake_at) >= BARGE_IN_COOLDOWN_SEC):
+                        continue
+
+                    if not _verify_wake(barge_candidate, speaker_lock, bridge_meta_cache, np):
                         continue
 
                     suppressed_broken_until_ms = suppress_until_ms
@@ -1633,7 +1348,7 @@ def run_daemon() -> int:
                             noise_floor,
                             bridge_meta_cache,
                             ignore_suppress_until_ms=suppressed_broken_until_ms,
-                            speaker_lock=speaker_lock,
+                            wake_peak_rms=_peak_rms(barge_candidate, np),
                         )
                     finally:
                         _restore_macos_media(duck_state)
@@ -1644,12 +1359,6 @@ def run_daemon() -> int:
                         break
 
                     followup_cmd = ""
-                    if len(followup_frames) >= 4:
-                        followup_frames, has_owner = speaker_lock.filter_owner_frames(
-                            followup_frames, bridge_meta_cache, "söz kesme takip"
-                        )
-                        if not has_owner:
-                            followup_frames = []
                     if len(followup_frames) >= 4:
                         _, fresh_hw, _ = _read_bridge_meta(bridge_meta_cache, force=True)
                         if fresh_hw:
@@ -1697,13 +1406,30 @@ def run_daemon() -> int:
                     continue
 
                 speech_frames.append(frame)
-                if rms < vad_threshold:
+                if rms < vad_threshold * 0.72:
                     silent_frames += 1
                 else:
                     silent_frames = 0
 
                 wake_candidate: tuple[list[bytes], str, str] | None = None
-                if silent_frames >= SILENCE_FRAMES_TO_END or len(speech_frames) >= MAX_SPEECH_FRAMES:
+                bare_phrase = ""
+                if silent_frames == BARE_WAKE_SILENCE_FRAMES and (
+                    time.monotonic() - last_wake_at >= WAKE_COOLDOWN_SEC
+                ):
+                    bare_phrase = _early_bare_wake(
+                        speech_frames,
+                        silent_frames,
+                        lambda frames: _decode_utterance(recognizer, hotwords_encoded, frames, np),
+                    )
+                if bare_phrase:
+                    # Ortak ses kimliği kontrolü ve cihaz seçimi aşağıda aynen uygulanır.
+                    wake_candidate = (speech_frames, "", bare_phrase)
+                    speech_frames = []
+                    in_speech = False
+                    silent_frames = 0
+                    pre_roll.clear()
+                    rolling_tracker.reset()
+                elif silent_frames >= SILENCE_FRAMES_TO_END or len(speech_frames) >= MAX_SPEECH_FRAMES:
                     captured = speech_frames
                     speech_frames = []
                     in_speech = False
@@ -1743,8 +1469,6 @@ def run_daemon() -> int:
                         time.monotonic(),
                         np,
                         lambda frames: _decode_utterance(recognizer, hotwords_encoded, frames, np),
-                        speaker_lock=speaker_lock,
-                        bridge_meta_cache=bridge_meta_cache,
                     )
                     if rolling_hit:
                         in_speech = False
@@ -1755,15 +1479,7 @@ def run_daemon() -> int:
 
                 if wake_candidate is not None:
                     captured, command_text, phrase = wake_candidate
-                    wake_ok, captured, command_text, phrase = _verify_and_clean_wake(
-                        captured,
-                        phrase,
-                        command_text,
-                        speaker_lock,
-                        bridge_meta_cache,
-                        lambda frames: _decode_utterance(recognizer, hotwords_encoded, frames, np),
-                    )
-                    if not wake_ok:
+                    if not _verify_wake(captured, speaker_lock, bridge_meta_cache, np):
                         continue
 
                     last_wake_at = time.monotonic()
@@ -1818,25 +1534,16 @@ def run_daemon() -> int:
                         wake_peak = _peak_rms(captured, np)
                         followup_cmd = ""
                         stream_ok = True
-                        # Ses kilidi açıkken TV/başka biri pencereyi doldurabilir; bir tur fazla dinle.
-                        attempts = 3 if bridge_meta_cache.get("speaker_lock_enabled") else 2
-                        for attempt in range(attempts):
+                        for _ in range(2):
                             followup_frames, noise_floor, stream_ok = _capture_followup_command(
                                 audio_proc,
                                 np,
                                 noise_floor,
                                 bridge_meta_cache,
                                 wake_peak_rms=wake_peak,
-                                drain_chime=(attempt == 0),
-                                speaker_lock=speaker_lock,
                             )
                             if not stream_ok or len(followup_frames) < 4:
                                 break
-                            followup_frames, has_owner = speaker_lock.filter_owner_frames(
-                                followup_frames, bridge_meta_cache, "takip komutu"
-                            )
-                            if not has_owner or len(followup_frames) < 4:
-                                continue
                             _, fresh_hw, _ = _read_bridge_meta(bridge_meta_cache, force=True)
                             if fresh_hw:
                                 refresh_hotwords(fresh_hw)

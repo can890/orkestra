@@ -1165,7 +1165,7 @@ describe('HeySovraDock — yüzen mini küre ve kompakt sohbet paneli', () => {
     });
   });
 
-  it('eski { edge: top, ratio } localStorage kaydını güvenli başlık çubuğu altı konuma otomatik yükseltir ve konuşmacı kilidini manuel kayıtta da uygular', async () => {
+  it('eski { edge: top, ratio } localStorage kaydını güvenli başlık çubuğu altı konuma otomatik yükseltir ve manuel kayıtta ses kimliğini yeniden sınamaz', async () => {
     window.localStorage.setItem(
       'hey-sovra-dock-position-v2',
       JSON.stringify({ edge: 'top', ratio: 0.5 })
@@ -1206,7 +1206,7 @@ describe('HeySovraDock — yüzen mini küre ve kompakt sohbet paneli', () => {
     await vi.waitFor(() => {
       expect(captured.current).not.toBeNull();
     });
-    expect(typeof captured.current?.verifySpeakerChunk).toBe('function');
+    expect(captured.current).not.toHaveProperty('verifySpeakerChunk');
   });
 
   it('biten cevapları otomatik söyle anahtarı setSettings({ announceTaskCompletions: false, channel: desktop }) çağırır', async () => {

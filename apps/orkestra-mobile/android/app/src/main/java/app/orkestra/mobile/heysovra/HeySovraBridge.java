@@ -1,5 +1,6 @@
 package app.orkestra.mobile.heysovra;
 
+import app.orkestra.audio.VoiceEffects;
 import android.Manifest;
 import android.annotation.SuppressLint;
 import android.app.Activity;
@@ -696,6 +697,7 @@ public final class HeySovraBridge {
             clearStandaloneRef(session);
             return;
         }
+        VoiceEffects effects = new VoiceEffects(recorder);
         AcousticEchoCanceler aec = HeySovraAudioUtils.attachHardwareAec(recorder);
         short[] block = new short[HeySovraWakeService.BLOCK_SAMPLES];
         try {
@@ -714,6 +716,7 @@ public final class HeySovraBridge {
                 session.callback.onCancelled();
             }
         } finally {
+            effects.release();
             HeySovraAudioUtils.releaseHardwareAec(aec);
             try {
                 recorder.stop();

@@ -26,8 +26,8 @@ public final class HeySovraLiveDictation {
     private static final String TAG = "HeySovraLiveDictation";
 
     public static final String DEFAULT_LANGUAGE = "tr-TR";
-    public static final long COMPLETE_SILENCE_MS = 600L;
-    public static final long POSSIBLY_COMPLETE_SILENCE_MS = 500L;
+    public static final long COMPLETE_SILENCE_MS = 2_200L;
+    public static final long POSSIBLY_COMPLETE_SILENCE_MS = 2_200L;
     public static final long MINIMUM_SPEECH_LENGTH_MS = 900L;
     public static final int ERROR_UNAVAILABLE = -1001;
 

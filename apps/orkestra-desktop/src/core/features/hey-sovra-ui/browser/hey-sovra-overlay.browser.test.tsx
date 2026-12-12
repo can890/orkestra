@@ -486,7 +486,7 @@ describe('HeySovraOverlayApp', () => {
     await screen.getByTestId('hey-sovra-overlay-mic').click();
     await vi.waitFor(() => {
       expect(startRecorderSpy).toHaveBeenCalledTimes(1);
-      expect(suppressDaemonSpy).toHaveBeenCalledWith({ ms: 16_500 });
+      expect(suppressDaemonSpy).toHaveBeenCalledWith({ ms: 31_500 });
     });
 
     // Arka plan dinleme fazındayken ana süreç overlay'i gizlerse cancelListen çağrılmalı
@@ -1140,7 +1140,7 @@ describe('HeySovraOverlayApp', () => {
     });
   });
 
-  it('kompakt Siri kapsülü boş alandan sürüklenince moveBy çağırır, buton tıklamasında sürüklemez ve konuşmacı kilidini manuel kayıtta da uygular', async () => {
+  it('kompakt Siri kapsülü boş alandan sürüklenince moveBy çağırır, buton tıklamasında sürüklemez ve manuel kayıtta ses kimliğini yeniden sınamaz', async () => {
     currentState = {
       ...currentState,
       speakerLockEnabled: true,
@@ -1228,6 +1228,6 @@ describe('HeySovraOverlayApp', () => {
       expect(captured.current).not.toBeNull();
     });
     expect(moveBySpy).not.toHaveBeenCalled();
-    expect(typeof captured.current?.verifySpeakerChunk).toBe('function');
+    expect(captured.current).not.toHaveProperty('verifySpeakerChunk');
   });
 });
