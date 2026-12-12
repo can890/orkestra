@@ -556,4 +556,62 @@ describe('HeySovraCommandHub', () => {
       taskAnnouncementMode: 'notification',
     });
   });
+
+  it('keeps stopLoop off for deep smart-home/vacuum queries and gates reset_filter via safety confirmation', async () => {
+    const smartHomeControl = vi.fn(async () => ({
+      ok: true,
+      summary: 'Haustier CB001 detay: son ağırlık 4,4 kg',
+      data: { lastWeightGrams: 4400 },
+    }));
+    const vacuumControl = vi.fn(async () => ({
+      ok: true,
+      summary: 'Ana fırça %75, HEPA %50',
+      data: { mainBrushPercent: 75 },
+    }));
+    const ecosystem = {
+      smartHomeControl,
+      vacuumControl,
+      dispose: vi.fn(),
+    } as unknown as HeySovraEcosystemActions;
+
+    const safetyGate = new SafetyConfirmationGate<CommandHubConfirmationPayload>();
+    const hub = new HeySovraCommandHub({
+      ports: {},
+      deviceActions: new HeySovraDeviceActions(),
+      ecosystemActions: ecosystem,
+      safetyGate,
+    });
+    hubs.push(hub);
+
+    const ctx = { channel: 'desktop' as const, userText: 'kedi kaç kiloydu', projects: [] };
+    const inspectRes = await hub.executeAction(
+      { action: 'smart_home_control', args: { target: 'cat_litter_box', action: 'inspect' } },
+      ctx
+    );
+    expect(inspectRes.ok).toBe(true);
+    expect(inspectRes.stopLoop).toBeUndefined();
+
+    const consRes = await hub.executeAction(
+      { action: 'vacuum_control', args: { action: 'consumables' } },
+      ctx
+    );
+    expect(consRes.ok).toBe(true);
+    expect(consRes.stopLoop).toBeUndefined();
+
+    const controlRes = await hub.executeAction(
+      { action: 'smart_home_control', args: { target: 'air_purifier', action: 'turn_on' } },
+      ctx
+    );
+    expect(controlRes.ok).toBe(true);
+    expect(controlRes.stopLoop).toBe(true);
+
+    // reset_filter güvenlik onayından geçmeli
+    const gatedReset = await hub.executeAction(
+      { action: 'smart_home_control', args: { target: 'air_purifier', action: 'reset_filter' } },
+      ctx
+    );
+    expect(gatedReset.pendingConfirmation).toBeDefined();
+    expect(gatedReset.stopLoop).toBe(true);
+    expect(smartHomeControl).toHaveBeenCalledTimes(2);
+  });
 });

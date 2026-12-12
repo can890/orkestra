@@ -721,7 +721,12 @@ export class HeySovraCommandHub {
       feeding = { deviceId: ready.deviceId, portions };
       feedingQuestion = ready.summary;
     }
-    const effectiveActionType = feeding ? 'pet_feed' : this.resolveRiskActionType(call);
+    const effectiveActionType = feeding
+      ? 'pet_feed'
+      : call.action === 'smart_home_control' &&
+          readStringArg(call.args, 'action', 'command', 'operation').toLowerCase() === 'reset_filter'
+        ? 'delete_action'
+        : this.resolveRiskActionType(call);
 
     if (
       !bypass &&
@@ -1065,6 +1070,37 @@ export class HeySovraCommandHub {
           locate: 'locate',
           find: 'locate',
           bul: 'locate',
+          inspect: 'inspect',
+          detail: 'inspect',
+          detay: 'inspect',
+          query: 'inspect',
+          consumables: 'consumables',
+          maintenance: 'consumables',
+          bakim: 'consumables',
+          filtre: 'consumables',
+          firca: 'consumables',
+          history: 'history',
+          gecmis: 'history',
+          rooms: 'rooms',
+          maps: 'rooms',
+          odalar: 'rooms',
+          clean_room: 'clean_room',
+          room_clean: 'clean_room',
+          oda_temizle: 'clean_room',
+          set_volume: 'set_volume',
+          volume: 'set_volume',
+          ses: 'set_volume',
+          set_repeat: 'set_repeat',
+          repeat: 'set_repeat',
+          twice: 'set_repeat',
+          cift_gecis: 'set_repeat',
+          set_mop_route: 'set_mop_route',
+          mop_route: 'set_mop_route',
+          route: 'set_mop_route',
+          rota: 'set_mop_route',
+          set_dnd: 'set_dnd',
+          dnd: 'set_dnd',
+          rahatsiz_etme: 'set_dnd',
         };
         const resolvedAction: VacuumControlAction = VACUUM_CONTROL_ACTIONS.has(
           rawAction as VacuumControlAction
@@ -1119,17 +1155,42 @@ export class HeySovraCommandHub {
         };
         const waterLevel = waterAliases[rawWater];
 
+        const volume = readNumberArg(call.args, 'volume', 'level');
+        const enabled = readBooleanArg(call.args, 'enabled', 'on', 'active');
+        const rawRoute = readStringArg(call.args, 'mopRoute', 'route').toLowerCase();
+        const mopRoute = rawRoute === 'y' || rawRoute === 's' ? rawRoute : undefined;
+        const roomName = readStringArg(call.args, 'roomName', 'room') || undefined;
+        const roomId = readNumberArg(call.args, 'roomId');
+        const dndStartHour = readNumberArg(call.args, 'dndStartHour', 'startHour');
+        const dndStartMinute = readNumberArg(call.args, 'dndStartMinute', 'startMinute');
+        const dndEndHour = readNumberArg(call.args, 'dndEndHour', 'endHour');
+        const dndEndMinute = readNumberArg(call.args, 'dndEndMinute', 'endMinute');
+
         const res = await this.ecosystem.vacuumControl({
           action: resolvedAction,
           ...(fanLevel ? { fanLevel } : {}),
           ...(mopMode ? { mopMode } : {}),
           ...(waterLevel ? { waterLevel } : {}),
+          ...(volume !== undefined ? { volume } : {}),
+          ...(enabled !== undefined ? { enabled } : {}),
+          ...(mopRoute ? { mopRoute } : {}),
+          ...(roomName ? { roomName } : {}),
+          ...(roomId !== undefined ? { roomId } : {}),
+          ...(dndStartHour !== undefined ? { dndStartHour } : {}),
+          ...(dndStartMinute !== undefined ? { dndStartMinute } : {}),
+          ...(dndEndHour !== undefined ? { dndEndHour } : {}),
+          ...(dndEndMinute !== undefined ? { dndEndMinute } : {}),
         });
+        const isDeepQuery =
+          resolvedAction === 'inspect' ||
+          resolvedAction === 'consumables' ||
+          resolvedAction === 'history' ||
+          resolvedAction === 'rooms';
         return {
           ok: res.ok,
           summary: res.summary,
           ...(res.data ? { data: res.data } : {}),
-          stopLoop: true,
+          ...(isDeepQuery ? {} : { stopLoop: true }),
         };
       }
       case 'smart_home_control': {
@@ -1164,10 +1225,28 @@ export class HeySovraCommandHub {
               ? (rawTarget as SmartHomeDeviceKind)
               : (targetAliases[rawTarget] ?? 'all');
 
-        const rawAction = readStringArg(call.args, 'action', 'command', 'operation').toLowerCase();
+        const rawAction = readStringArg(call.args, 'action', 'command', 'operation')
+          .toLowerCase()
+          .replace(/[\s-]+/g, '_');
         const actionAliases: Readonly<Record<string, SmartHomeActionKind>> = {
           status: 'status',
           durum: 'status',
+          inspect: 'inspect',
+          detail: 'inspect',
+          detay: 'inspect',
+          query: 'inspect',
+          history: 'history',
+          gecmis: 'history',
+          maintenance: 'maintenance',
+          bakim: 'maintenance',
+          list_programs: 'list_programs',
+          programs: 'list_programs',
+          programlar: 'list_programs',
+          list_scenes: 'list_scenes',
+          scenes: 'list_scenes',
+          sahneler: 'list_scenes',
+          trigger_scene: 'trigger_scene',
+          scene: 'trigger_scene',
           home_status: 'home_status',
           turn_on: 'turn_on',
           on: 'turn_on',
@@ -1190,18 +1269,55 @@ export class HeySovraCommandHub {
           bosalt: 'empty',
           deodorize: 'deodorize',
           koku: 'deodorize',
+          uv: 'deodorize',
+          sterilize: 'deodorize',
           feed: 'feed',
           mama: 'feed',
           set_mode: 'set_mode',
           mode: 'set_mode',
           set_fan: 'set_fan',
           fan: 'set_fan',
+          set_fan_level: 'set_fan_level',
+          fan_speed: 'set_fan_level',
           set_temperature: 'set_temperature',
           temp: 'set_temperature',
           rapid_cool_on: 'rapid_cool_on',
           rapid_cool_off: 'rapid_cool_off',
           rapid_freeze_on: 'rapid_freeze_on',
           rapid_freeze_off: 'rapid_freeze_off',
+          set_child_lock: 'set_child_lock',
+          child_lock: 'set_child_lock',
+          cocuk_kilidi: 'set_child_lock',
+          set_display: 'set_display',
+          display: 'set_display',
+          screen: 'set_display',
+          ekran: 'set_display',
+          set_sound: 'set_sound',
+          sound: 'set_sound',
+          alarm: 'set_sound',
+          ses: 'set_sound',
+          set_light: 'set_light',
+          light: 'set_light',
+          isik: 'set_light',
+          set_auto_clean: 'set_auto_clean',
+          auto_clean: 'set_auto_clean',
+          otomatik_temizle: 'set_auto_clean',
+          set_delay: 'set_delay',
+          delay: 'set_delay',
+          gecikme: 'set_delay',
+          set_vacation_mode: 'set_vacation_mode',
+          vacation: 'set_vacation_mode',
+          tatil: 'set_vacation_mode',
+          set_door_alarm: 'set_door_alarm',
+          door_alarm: 'set_door_alarm',
+          kapi_alarmi: 'set_door_alarm',
+          set_energy_saving: 'set_energy_saving',
+          energy_saving: 'set_energy_saving',
+          enerji_tasarrufu: 'set_energy_saving',
+          self_check: 'self_check',
+          diagnostics: 'self_check',
+          kendi_testi: 'self_check',
+          reset_filter: 'reset_filter',
         };
         const action: SmartHomeActionKind = SMART_HOME_ACTION_KINDS.has(
           rawAction as SmartHomeActionKind
@@ -1213,10 +1329,39 @@ export class HeySovraCommandHub {
         const rawFan = readStringArg(call.args, 'fanLevel', 'fan').toLowerCase();
         const fanLevel =
           rawFan === 'low' || rawFan === 'medium' || rawFan === 'high' ? rawFan : undefined;
+        const fanSpeed = readNumberArg(call.args, 'fanSpeed', 'speed', 'level');
         const portions = readNumberArg(call.args, 'portions', 'count');
         const rawZone = readStringArg(call.args, 'zone').toLowerCase();
         const zone = rawZone === 'freezer' || rawZone === 'fridge' ? rawZone : undefined;
         const temperature = readNumberArg(call.args, 'temperature', 'temp');
+        const enabled = readBooleanArg(call.args, 'enabled', 'on', 'active');
+        const rawDisplay = readStringArg(call.args, 'displayLevel', 'brightness').toLowerCase();
+        const displayLevel =
+          rawDisplay === 'off' || rawDisplay === 'dim' || rawDisplay === 'bright'
+            ? rawDisplay
+            : undefined;
+        const rawLightLevel = readStringArg(call.args, 'lightLevel', 'brightness').toLowerCase();
+        const lightLevel =
+          rawLightLevel === 'low' || rawLightLevel === 'medium' || rawLightLevel === 'high'
+            ? rawLightLevel
+            : undefined;
+        const rawLightSetting = readStringArg(call.args, 'lightSetting', 'setting').toLowerCase();
+        const lightSetting =
+          rawLightSetting === 'interior' ||
+          rawLightSetting === 'night' ||
+          rawLightSetting === 'gradual'
+            ? rawLightSetting
+            : undefined;
+        const delaySeconds = readNumberArg(call.args, 'delaySeconds', 'seconds');
+        const delayMinutes = readNumberArg(call.args, 'delayMinutes', 'minutes');
+        const alarmSound = readNumberArg(call.args, 'alarmSound', 'soundTone');
+        const energyLevel = readNumberArg(call.args, 'energyLevel');
+        const program = readStringArg(call.args, 'program', 'programName') || undefined;
+        const spinSpeed = readNumberArg(call.args, 'spinSpeed', 'spin');
+        const dryLevel = readStringArg(call.args, 'dryLevel') || undefined;
+        const steam = readBooleanArg(call.args, 'steam');
+        const antiCrease = readBooleanArg(call.args, 'antiCrease');
+        const sceneName = readStringArg(call.args, 'sceneName', 'scene') || undefined;
 
         const deviceName = readStringArg(call.args, 'deviceName');
         const res = await this.ecosystem.smartHomeControl({
@@ -1225,16 +1370,38 @@ export class HeySovraCommandHub {
           ...(deviceName ? { deviceName } : {}),
           ...(mode ? { mode } : {}),
           ...(fanLevel ? { fanLevel } : {}),
+          ...(fanSpeed !== undefined ? { fanSpeed } : {}),
           ...(portions !== undefined ? { portions } : {}),
           ...(zone ? { zone } : {}),
           ...(temperature !== undefined ? { temperature } : {}),
+          ...(enabled !== undefined ? { enabled } : {}),
+          ...(displayLevel ? { displayLevel } : {}),
+          ...(lightLevel ? { lightLevel } : {}),
+          ...(lightSetting ? { lightSetting } : {}),
+          ...(delaySeconds !== undefined ? { delaySeconds } : {}),
+          ...(delayMinutes !== undefined ? { delayMinutes } : {}),
+          ...(alarmSound !== undefined ? { alarmSound } : {}),
+          ...(energyLevel !== undefined ? { energyLevel } : {}),
+          ...(program ? { program } : {}),
+          ...(spinSpeed !== undefined ? { spinSpeed } : {}),
+          ...(dryLevel ? { dryLevel } : {}),
+          ...(steam !== undefined ? { steam } : {}),
+          ...(antiCrease !== undefined ? { antiCrease } : {}),
+          ...(sceneName ? { sceneName } : {}),
         });
+
+        const isDeepQuery =
+          action === 'inspect' ||
+          action === 'history' ||
+          action === 'maintenance' ||
+          action === 'list_programs' ||
+          action === 'list_scenes';
 
         return {
           ok: res.ok,
           summary: res.summary,
           ...(res.data ? { data: res.data } : {}),
-          stopLoop: true,
+          ...(isDeepQuery ? {} : { stopLoop: true }),
         };
       }
     }
@@ -1266,6 +1433,7 @@ export class HeySovraCommandHub {
 
   dispose(): void {
     this.disposed = true;
+    this.ecosystem.dispose();
     for (const timer of this.reminderTimers.values()) {
       clearTimeout(timer);
     }

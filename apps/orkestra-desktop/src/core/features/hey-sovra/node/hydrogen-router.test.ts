@@ -1474,3 +1474,22 @@ describe('WarmHydrogenRunner latency guards', () => {
   });
 });
 
+describe('isDirectReplyActionCall smart-home deep query handling', () => {
+  it('allows second LLM synthesis turn for smart_home_control & vacuum_control deep queries while keeping direct controls 1-turn', () => {
+    expect(isDirectReplyActionCall({ action: 'smart_home_control', args: { target: 'cat_litter_box', action: 'inspect' } })).toBe(false);
+    expect(isDirectReplyActionCall({ action: 'smart_home_control', args: { target: 'refrigerator', action: 'history' } })).toBe(false);
+    expect(isDirectReplyActionCall({ action: 'smart_home_control', args: { target: 'washer', action: 'maintenance' } })).toBe(false);
+    expect(isDirectReplyActionCall({ action: 'smart_home_control', args: { target: 'washer', action: 'list_programs' } })).toBe(false);
+    expect(isDirectReplyActionCall({ action: 'smart_home_control', args: { target: 'all', action: 'list_scenes' } })).toBe(false);
+    expect(isDirectReplyActionCall({ action: 'vacuum_control', args: { action: 'inspect' } })).toBe(false);
+    expect(isDirectReplyActionCall({ action: 'vacuum_control', args: { action: 'consumables' } })).toBe(false);
+    expect(isDirectReplyActionCall({ action: 'vacuum_control', args: { action: 'history' } })).toBe(false);
+    expect(isDirectReplyActionCall({ action: 'vacuum_control', args: { action: 'rooms' } })).toBe(false);
+
+    expect(isDirectReplyActionCall({ action: 'smart_home_control', args: { target: 'air_purifier', action: 'turn_on' } })).toBe(true);
+    expect(isDirectReplyActionCall({ action: 'smart_home_control', args: { target: 'refrigerator', action: 'status' } })).toBe(true);
+    expect(isDirectReplyActionCall({ action: 'vacuum_control', args: { action: 'start' } })).toBe(true);
+    expect(isDirectReplyActionCall({ action: 'vacuum_control', args: { action: 'set_volume', volume: 5 } })).toBe(true);
+  });
+});
+

@@ -411,7 +411,25 @@ export function HeySovraSettingsSection(props: {
   }
 
   async function runVacuumAction(payload: {
-    action: 'start' | 'pause' | 'stop' | 'dock' | 'status' | 'battery' | 'set_fan' | 'set_mop' | 'locate';
+    action:
+      | 'start'
+      | 'pause'
+      | 'stop'
+      | 'dock'
+      | 'status'
+      | 'battery'
+      | 'set_fan'
+      | 'set_mop'
+      | 'locate'
+      | 'inspect'
+      | 'consumables'
+      | 'history'
+      | 'rooms'
+      | 'clean_room'
+      | 'set_volume'
+      | 'set_repeat'
+      | 'set_mop_route'
+      | 'set_dnd';
     fanLevel?: 'quiet' | 'standard' | 'strong' | 'turbo';
     mopMode?: 'sweep' | 'mop' | 'sweep_and_mop';
   }): Promise<void> {
@@ -1063,6 +1081,14 @@ export function HeySovraSettingsSection(props: {
                     Durum
                   </Button>
                   <Button
+                    variant="secondary"
+                    size="sm"
+                    disabled={vacuumBusy}
+                    onClick={() => void runVacuumAction({ action: 'inspect' })}
+                  >
+                    Detay & Bakım
+                  </Button>
+                  <Button
                     variant="primary"
                     size="sm"
                     disabled={vacuumBusy}
@@ -1224,6 +1250,9 @@ export function HeySovraSettingsSection(props: {
                           <Chip disabled={smartHomeBusy} onClick={() => void runSmartHomeAction({ target: 'air_purifier', action: 'status' })}>
                             Durum
                           </Chip>
+                          <Chip disabled={smartHomeBusy} onClick={() => void runSmartHomeAction({ target: 'air_purifier', action: 'inspect' })}>
+                            Detay
+                          </Chip>
                           <Chip disabled={smartHomeBusy} onClick={() => void runSmartHomeAction({ target: 'air_purifier', action: 'turn_on' })}>
                             Aç
                           </Chip>
@@ -1237,23 +1266,40 @@ export function HeySovraSettingsSection(props: {
                           <Chip disabled={smartHomeBusy} onClick={() => void runSmartHomeAction({ target: 'cat_litter_box', action: 'status' })}>
                             Durum
                           </Chip>
+                          <Chip disabled={smartHomeBusy} onClick={() => void runSmartHomeAction({ target: 'cat_litter_box', action: 'inspect' })}>
+                            Detay & Kilo
+                          </Chip>
                           <Chip disabled={smartHomeBusy} onClick={() => void runSmartHomeAction({ target: 'cat_litter_box', action: 'clean' })}>
                             Temizle
+                          </Chip>
+                          <Chip disabled={smartHomeBusy} onClick={() => void runSmartHomeAction({ target: 'cat_litter_box', action: 'deodorize' })}>
+                            UV / Koku
                           </Chip>
                         </>
                       ) : null}
                       {p.provider === 'smartthings' && p.connected ? (
-                        <Chip disabled={smartHomeBusy} onClick={() => void runSmartHomeAction({ target: 'refrigerator', action: 'status' })}>
-                          Buzdolabı
-                        </Chip>
+                        <>
+                          <Chip disabled={smartHomeBusy} onClick={() => void runSmartHomeAction({ target: 'refrigerator', action: 'status' })}>
+                            Buzdolabı
+                          </Chip>
+                          <Chip disabled={smartHomeBusy} onClick={() => void runSmartHomeAction({ target: 'refrigerator', action: 'inspect' })}>
+                            Detay & Enerji
+                          </Chip>
+                        </>
                       ) : null}
                       {p.provider === 'haier_hon' && p.connected ? (
                         <>
                           <Chip disabled={smartHomeBusy} onClick={() => void runSmartHomeAction({ target: 'washer', action: 'status' })}>
                             Çamaşır
                           </Chip>
+                          <Chip disabled={smartHomeBusy} onClick={() => void runSmartHomeAction({ target: 'washer', action: 'inspect' })}>
+                            Çamaşır detay
+                          </Chip>
                           <Chip disabled={smartHomeBusy} onClick={() => void runSmartHomeAction({ target: 'dryer', action: 'status' })}>
                             Kurutma
+                          </Chip>
+                          <Chip disabled={smartHomeBusy} onClick={() => void runSmartHomeAction({ target: 'dryer', action: 'inspect' })}>
+                            Kurutma detay
                           </Chip>
                         </>
                       ) : null}

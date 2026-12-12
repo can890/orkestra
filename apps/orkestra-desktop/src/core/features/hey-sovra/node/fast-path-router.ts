@@ -218,7 +218,12 @@ export function matchSmartHomeAction(rawCmd: string): FastPathMatch | null {
   if (/\b(?:acma|kapatma|durdurma|duraklatma|baslatma|calistirma|bosaltma|dondurme|iptal etme)\b/.test(rawCmd)) return null;
 
   // 0. Genel akıllı ev özeti ("evdeki cihazlar ne durumda", "akıllı ev ne durumda")
+  const hasAllDeepCue =
+    /\b(?:detay\w*|gecmis\w*|bakim\w*|istatistik\w*|enerji\w*|elektrik\w*|watt|kwh|su\s+harca\w*|tuketim\w*|sahne\w*|senaryo\w*|ariza\w*|hata\w*)\b/.test(
+      rawCmd
+    );
   if (
+    !hasAllDeepCue &&
     /\b(?:evdeki\s+(?:akilli\s+)?cihazlar|akilli\s+(?:ev|cihazlar)|tum\s+cihazlar)\b/.test(rawCmd) &&
     /\b(?:ne\s+durumda|durum\w*|nasil|ozet\w*)\b/.test(rawCmd)
   ) {
@@ -233,9 +238,95 @@ export function matchSmartHomeAction(rawCmd: string): FastPathMatch | null {
       rawCmd
     );
   if (hasAirPurifier || hasAirQualityQuery) {
+    const isQuestion = /\b(?:mi|mu|misin|musun|kac|ne\s+durumda|durumu|nasil|var\s+mi|ne\s+kadar|hangi)\b/.test(
+      rawCmd
+    );
+    const hasAirDeepQuery =
+      /\b(?:detay\w*|bakim\w*|filtre\w*|kac\s+gun|kac\s+saat|omr\w*|devir\w*|rpm|motor\w*|ariza\w*|hata\w*|sifirla\w*|reset\w*)\b/.test(
+        rawCmd
+      );
+    if (hasAirDeepQuery) return null;
+
+    // Çocuk kilidi aç/kapat
+    if (/\bcocuk\s+kilid\w*\b/.test(rawCmd)) {
+      if (isQuestion) return null;
+      if (/\b(?:kapat\w*|kaldir\w*|devre\s+disi|coz\w*)\b/.test(rawCmd)) {
+        return {
+          kind: 'action_call',
+          actionCall: smartHomeCall('air_purifier', 'set_child_lock', { enabled: false }),
+        };
+      }
+      if (/\b(?:ac\b|acsana|acar|etkinlestir\w*|kilitle\w*|aktif\w*)\b/.test(rawCmd)) {
+        return {
+          kind: 'action_call',
+          actionCall: smartHomeCall('air_purifier', 'set_child_lock', { enabled: true }),
+        };
+      }
+      return null;
+    }
+
+    // Ekran / LED parlaklığı (off / dim / bright)
+    if (/\b(?:ekran\w*|isig\w*|isik\w*|led\w*|gosterge\w*)\b/.test(rawCmd)) {
+      if (isQuestion) return null;
+      if (/\b(?:kapat\w*|sondur\w*)\b/.test(rawCmd)) {
+        return {
+          kind: 'action_call',
+          actionCall: smartHomeCall('air_purifier', 'set_display', { displayLevel: 'off' }),
+        };
+      }
+      if (/\b(?:kis\w*|azalt\w*|los|dusuk|yarim|gece)\b/.test(rawCmd)) {
+        return {
+          kind: 'action_call',
+          actionCall: smartHomeCall('air_purifier', 'set_display', { displayLevel: 'dim' }),
+        };
+      }
+      if (/\b(?:ac\b|acsana|acar|parlak|yuksek|tam)\b/.test(rawCmd)) {
+        return {
+          kind: 'action_call',
+          actionCall: smartHomeCall('air_purifier', 'set_display', { displayLevel: 'bright' }),
+        };
+      }
+      return null;
+    }
+
+    // Bip / uyarı sesi
+    if (/\b(?:bip\w*|uyari\s+ses\w*|sesini|sesi)\b/.test(rawCmd) && !/\b(?:fan|hiz|mod)\b/.test(rawCmd)) {
+      if (isQuestion) return null;
+      if (/\b(?:kapat\w*|sustur\w*|kes\b)\b/.test(rawCmd)) {
+        return {
+          kind: 'action_call',
+          actionCall: smartHomeCall('air_purifier', 'set_sound', { enabled: false }),
+        };
+      }
+      if (/\b(?:ac\b|acsana|acar|etkinlestir\w*)\b/.test(rawCmd)) {
+        return {
+          kind: 'action_call',
+          actionCall: smartHomeCall('air_purifier', 'set_sound', { enabled: true }),
+        };
+      }
+      return null;
+    }
+
+    // Sayısal manuel fan kademesi (0-14)
+    const fanNumMatch = rawCmd.match(/\b(\d{1,2})\b/);
+    if (
+      fanNumMatch?.[1] &&
+      /\b(?:seviye\w*|kademe\w*|hiz\w*|fan\w*)\b/.test(rawCmd) &&
+      /\b(?:yap|ayarla\w*|al|getir\w*|olsun|cek|cikar\w*|indir\w*)\b/.test(rawCmd) &&
+      !isQuestion
+    ) {
+      const fanSpeed = Number(fanNumMatch[1]);
+      if (Number.isInteger(fanSpeed) && fanSpeed >= 0 && fanSpeed <= 14) {
+        return {
+          kind: 'action_call',
+          actionCall: smartHomeCall('air_purifier', 'set_fan_level', { fanSpeed }),
+        };
+      }
+    }
+
     if (
       hasAirQualityQuery ||
-      /\b(?:ne\s+durumda|durumu|kalite\w*|nasil|kac|nem|sicaklik|filtre)\b/.test(rawCmd)
+      /\b(?:ne\s+durumda|durumu|kalite\w*|nasil|kac|nem|sicaklik)\b/.test(rawCmd)
     ) {
       return { kind: 'action_call', actionCall: smartHomeCall('air_purifier', 'status') };
     }
@@ -287,19 +378,99 @@ export function matchSmartHomeAction(rawCmd: string): FastPathMatch | null {
 
   // 2. Akıllı Kedi Tuvaleti (Smart Life)
   if (/\b(?:kedi\s+tuvalet\w*|kum\s+kab\w*|kedi\s+kum\w*|tuvalet\s+kab\w*)\b/.test(rawCmd)) {
-    if (/\b(?:temizleme|temizlendi|calisiyor|temizliyor|temizledi|dolu|durum\w*|ne\s+durumda|kac\s+kez|agirlik)\b/.test(rawCmd)) {
+    const isLitterQuestion = /\b(?:mi|mu|misin|musun|kac|ne\s+zaman|ne\s+kadar|nasil|hangi|en\s+son)\b/.test(
+      rawCmd
+    );
+    // Kilo, ziyaret geçmişi, süre, arıza, bakım veya ayar sorgularını Hydrogen'e bırak (inspect/history).
+    if (
+      /\b(?:en\s+son|gecmis\w*|tarih\w*|ne\s+zaman|kilo\w*|agirlik\w*|tart\w*|ne\s+kadar\s+kal\w*|sure\w*|detay\w*|ariza\w*|hata\w*|sensor\w*|motor\w*|filtre\w*|bakim\w*|bugun\s+kac|kac\s+kez|kac\s+kere|kac\s+defa)\b/.test(
+        rawCmd
+      )
+    ) {
+      return null;
+    }
+    // Otomatik temizlik aç/kapat
+    if (/\botomatik\s+temiz\w*\b/.test(rawCmd)) {
+      if (isLitterQuestion) return null;
+      if (/\b(?:kapat\w*|devre\s+disi|durdur\w*)\b/.test(rawCmd)) {
+        return {
+          kind: 'action_call',
+          actionCall: smartHomeCall('cat_litter_box', 'set_auto_clean', { enabled: false }),
+        };
+      }
+      if (/\b(?:ac\b|acsana|acar|etkinlestir\w*|aktif\w*)\b/.test(rawCmd)) {
+        return {
+          kind: 'action_call',
+          actionCall: smartHomeCall('cat_litter_box', 'set_auto_clean', { enabled: true }),
+        };
+      }
+      return null;
+    }
+    // Temizleme gecikmesi (0-600 sn)
+    if (/\b(?:gecikme\w*|bekleme\s+sure\w*)\b/.test(rawCmd)) {
+      if (isLitterQuestion) return null;
+      const delayMatch = rawCmd.match(/\b(\d{1,3})\s*(dakika|dk|saniye|sn)\b/);
+      if (delayMatch?.[1] && delayMatch[2] && /\b(?:yap|ayarla\w*|olsun|cek|al|getir\w*)\b/.test(rawCmd)) {
+        const rawVal = Number(delayMatch[1]);
+        const delaySeconds = delayMatch[2].startsWith('d') ? rawVal * 60 : rawVal;
+        if (Number.isInteger(delaySeconds) && delaySeconds >= 0 && delaySeconds <= 600) {
+          return {
+            kind: 'action_call',
+            actionCall: smartHomeCall('cat_litter_box', 'set_delay', { delaySeconds }),
+          };
+        }
+      }
+      return null;
+    }
+    // Işık / LED aç/kapat
+    if (/\b(?:isig\w*|isik\w*|led\w*|lamba\w*)\b/.test(rawCmd)) {
+      if (isLitterQuestion) return null;
+      if (/\b(?:kapat\w*|sondur\w*)\b/.test(rawCmd)) {
+        return {
+          kind: 'action_call',
+          actionCall: smartHomeCall('cat_litter_box', 'set_light', { enabled: false }),
+        };
+      }
+      if (/\b(?:ac\b|acsana|acar|yak\w*)\b/.test(rawCmd)) {
+        return {
+          kind: 'action_call',
+          actionCall: smartHomeCall('cat_litter_box', 'set_light', { enabled: true }),
+        };
+      }
+      return null;
+    }
+    // Uyku / bekleme modu
+    if (/\b(?:uyku\s+mod\w*|gece\s+mod\w*|sessiz\s+mod\w*)\b/.test(rawCmd) && !isLitterQuestion) {
+      return {
+        kind: 'action_call',
+        actionCall: smartHomeCall('cat_litter_box', 'set_mode', { mode: 'sleep' }),
+      };
+    }
+    if (/\b(?:bekleme\s+mod\w*|normal\s+mod\w*|standby)\b/.test(rawCmd) && !isLitterQuestion) {
+      return {
+        kind: 'action_call',
+        actionCall: smartHomeCall('cat_litter_box', 'set_mode', { mode: 'standby' }),
+      };
+    }
+    if (/\b(?:temizleme|temizlendi|calisiyor|temizliyor|temizledi|dolu|durum\w*|ne\s+durumda)\b/.test(rawCmd)) {
       return { kind: 'action_call', actionCall: smartHomeCall('cat_litter_box', 'status') };
     }
     if (/\b(?:bosalt\w*|dok\w*)\b/.test(rawCmd)) {
       return { kind: 'action_call', actionCall: smartHomeCall('cat_litter_box', 'empty') };
     }
-    if (/\b(?:koku\w*|deodor\w*|sprey\w*|ferahlat\w*)\b/.test(rawCmd)) {
+    if (/\b(?:uv|steril\w*|koku\w*|deodor\w*|sprey\w*|ferahlat\w*)\b/.test(rawCmd) && !isLitterQuestion) {
       return { kind: 'action_call', actionCall: smartHomeCall('cat_litter_box', 'deodorize') };
     }
     if (/\b(?:temizle|temizlesene|calistir|baslat|dondur)\b/.test(rawCmd)) {
       return { kind: 'action_call', actionCall: smartHomeCall('cat_litter_box', 'clean') };
     }
-    if (/\b(?:ne\s+durumda|durum\w*|dolu\s+mu|kac\s+kez|kilo\w*|agirlik|beklemede|calisiyor)\b/.test(rawCmd)) {
+    if (!isLitterQuestion && /\b(?:kapat\w*|durdur\w*)\b/.test(rawCmd)) {
+      return { kind: 'action_call', actionCall: smartHomeCall('cat_litter_box', 'turn_off') };
+    }
+    if (!isLitterQuestion && /\b(?:ac\b|acsana|acar)\b/.test(rawCmd)) {
+      return { kind: 'action_call', actionCall: smartHomeCall('cat_litter_box', 'turn_on') };
+    }
+    if (/\b(?:ne\s+durumda|durum\w*|dolu\s+mu|beklemede|calisiyor)\b/.test(rawCmd)) {
       return { kind: 'action_call', actionCall: smartHomeCall('cat_litter_box', 'status') };
     }
   }
@@ -342,8 +513,172 @@ export function matchSmartHomeAction(rawCmd: string): FastPathMatch | null {
   const hasRapidCool = /\bhizli\s+sogut\w*\b/.test(rawCmd);
   const hasRapidFreeze = /\bhizli\s+dondur\w*\b/.test(rawCmd);
   if (hasFridge || hasRapidCool || hasRapidFreeze) {
+    const isFridgeQuestion = /\b(?:mi|mu|misin|musun|acik\s+mi|kapali\s+mi|kac|ne\s+kadar|ne\s+zaman|nasil|hangi|en\s+son|durum\w*|ne\s+durumda)\b/.test(
+      rawCmd
+    );
+    // Kapı geçmişi, elektrik/watt tüketimi, detay, arıza, panel kilidi, Wi-Fi/yazılım sorularını Hydrogen'e bırak.
+    if (
+      /\b(?:en\s+son|gecmis\w*|ne\s+zaman|kac\s+kere|kac\s+kez|kac\s+defa|watt|elektrik\w*|kwh|guc\s+tuket\w*|tuketim\w*|detay\w*|ariza\w*|hata\w*|panel\s+kilid\w*|cocuk\s+kilid\w*|wifi|wi\s*fi|yazilim\w*|guncelleme\w*)\b/.test(
+        rawCmd
+      )
+    ) {
+      return null;
+    }
+
+    // Kendi kendine sağlık testi
+    if (/\b(?:kendi\w*\s+test|tani\s+calistir|sistem\s+testi|self\s*check|saglik\s+testi)\b/.test(rawCmd)) {
+      if (isFridgeQuestion) return null;
+      return { kind: 'action_call', actionCall: smartHomeCall('refrigerator', 'self_check') };
+    }
+
+    // Tatil modu
+    if (/\btatil\s+mod\w*\b/.test(rawCmd)) {
+      if (isFridgeQuestion) return null;
+      if (/\b(?:kapat\w*|iptal|durdur\w*|cik\w*)\b/.test(rawCmd)) {
+        return {
+          kind: 'action_call',
+          actionCall: smartHomeCall('refrigerator', 'set_vacation_mode', { enabled: false }),
+        };
+      }
+      if (/\b(?:ac\b|acsana|acar|baslat\w*|etkinlestir\w*|al|gec\w*)\b/.test(rawCmd)) {
+        return {
+          kind: 'action_call',
+          actionCall: smartHomeCall('refrigerator', 'set_vacation_mode', { enabled: true }),
+        };
+      }
+      return null;
+    }
+
+    // İç / gece / kademeli aydınlatma
+    if (/\b(?:gece\s+(?:isig\w*|aydinlatma\w*)|kademeli\s+(?:isig\w*|isik|aydinlatma\w*)|ic\s+(?:isig\w*|isik|aydinlatma\w*)|isig\w*|isik|aydinlatma\w*|lamba\w*)\b/.test(rawCmd)) {
+      if (isFridgeQuestion) return null;
+      const isNight = /\bgece\b/.test(rawCmd);
+      const isGradual = /\bkademeli\b/.test(rawCmd);
+      const lightSetting = isNight ? 'night' : isGradual ? 'gradual' : 'interior';
+      if (!isNight && !isGradual) {
+        if (/\b(?:dusuk|kis\w*|az)\b/.test(rawCmd)) {
+          return {
+            kind: 'action_call',
+            actionCall: smartHomeCall('refrigerator', 'set_light', {
+              lightSetting: 'interior',
+              lightLevel: 'low',
+            }),
+          };
+        }
+        if (/\b(?:orta|normal)\b/.test(rawCmd)) {
+          return {
+            kind: 'action_call',
+            actionCall: smartHomeCall('refrigerator', 'set_light', {
+              lightSetting: 'interior',
+              lightLevel: 'medium',
+            }),
+          };
+        }
+        if (/\b(?:yuksek|parlak|tam)\b/.test(rawCmd)) {
+          return {
+            kind: 'action_call',
+            actionCall: smartHomeCall('refrigerator', 'set_light', {
+              lightSetting: 'interior',
+              lightLevel: 'high',
+            }),
+          };
+        }
+      }
+      if (/\b(?:kapat\w*|sondur\w*)\b/.test(rawCmd)) {
+        return {
+          kind: 'action_call',
+          actionCall: smartHomeCall('refrigerator', 'set_light', {
+            lightSetting,
+            enabled: false,
+          }),
+        };
+      }
+      if (/\b(?:ac\b|acsana|acar|yak\w*|etkinlestir\w*)\b/.test(rawCmd)) {
+        return {
+          kind: 'action_call',
+          actionCall: smartHomeCall('refrigerator', 'set_light', {
+            lightSetting,
+            enabled: true,
+          }),
+        };
+      }
+      return null;
+    }
+
+    // Kapı alarmı aç/kapat veya ton 1-4
+    if (/\bkapi\s+alarm\w*\b/.test(rawCmd)) {
+      if (isFridgeQuestion) return null;
+      const toneMatch = rawCmd.match(/\b([1-4])\b/);
+      if (toneMatch?.[1] && /\b(?:ton\w*|ses\w*|yap|ayarla\w*|sec\w*|al)\b/.test(rawCmd)) {
+        return {
+          kind: 'action_call',
+          actionCall: smartHomeCall('refrigerator', 'set_door_alarm', {
+            alarmSound: Number(toneMatch[1]),
+          }),
+        };
+      }
+      if (/\b(?:kapat\w*|sustur\w*|iptal)\b/.test(rawCmd)) {
+        return {
+          kind: 'action_call',
+          actionCall: smartHomeCall('refrigerator', 'set_door_alarm', { enabled: false }),
+        };
+      }
+      if (/\b(?:ac\b|acsana|acar|etkinlestir\w*)\b/.test(rawCmd)) {
+        return {
+          kind: 'action_call',
+          actionCall: smartHomeCall('refrigerator', 'set_door_alarm', { enabled: true }),
+        };
+      }
+      return null;
+    }
+
+    // Buzdolabı bip sesi
+    if (/\b(?:bip\w*|uyari\s+ses\w*|sesini|sesi)\b/.test(rawCmd)) {
+      if (isFridgeQuestion) return null;
+      if (/\b(?:kapat\w*|sustur\w*|kes\b)\b/.test(rawCmd)) {
+        return {
+          kind: 'action_call',
+          actionCall: smartHomeCall('refrigerator', 'set_sound', { enabled: false }),
+        };
+      }
+      if (/\b(?:ac\b|acsana|acar|etkinlestir\w*)\b/.test(rawCmd)) {
+        return {
+          kind: 'action_call',
+          actionCall: smartHomeCall('refrigerator', 'set_sound', { enabled: true }),
+        };
+      }
+      return null;
+    }
+
+    // AI enerji tasarruf seviyesi
+    if (/\b(?:enerji\s+tasarruf\w*|yapay\s+zeka\s+tasarruf\w*|ai\s+enerji\w*)\b/.test(rawCmd)) {
+      if (isFridgeQuestion) return null;
+      const lvlMatch = rawCmd.match(/\b([12])\b/);
+      if (lvlMatch?.[1]) {
+        return {
+          kind: 'action_call',
+          actionCall: smartHomeCall('refrigerator', 'set_energy_saving', {
+            energyLevel: Number(lvlMatch[1]),
+          }),
+        };
+      }
+      if (/\b(?:dusur\w*|azalt\w*|normal|standart)\b/.test(rawCmd)) {
+        return {
+          kind: 'action_call',
+          actionCall: smartHomeCall('refrigerator', 'set_energy_saving', { energyLevel: 1 }),
+        };
+      }
+      if (/\b(?:yuksek|artir\w*|arttir\w*|maksimum|max|ac\b|etkinlestir\w*)\b/.test(rawCmd)) {
+        return {
+          kind: 'action_call',
+          actionCall: smartHomeCall('refrigerator', 'set_energy_saving', { energyLevel: 2 }),
+        };
+      }
+      return null;
+    }
+
     // Modu soran kullanıcı için hiçbir açma veya kapatma komutu üretme.
-    if (/\b(?:acik|kapali|aktif|devrede|calisiyor|cevrimici|cevrimdisi|bagli|ne durumda|durum\w*|ne zaman)\b/.test(rawCmd)) {
+    if (/\b(?:acik|kapali|aktif|devrede|calisiyor|cevrimici|cevrimdisi|bagli|ne durumda|durum\w*)\b/.test(rawCmd)) {
       return { kind: 'action_call', actionCall: smartHomeCall('refrigerator', 'status') };
     }
     if ((hasRapidCool || hasRapidFreeze) &&
@@ -390,6 +725,14 @@ export function matchSmartHomeAction(rawCmd: string): FastPathMatch | null {
   }
 
   if (applianceTarget) {
+    // İstatistik, bakım, geçmiş, program listesi, elektrik/su tüketimi veya detaylı sorular Hydrogen'e gider.
+    if (
+      /\b(?:en\s+son|gecmis\w*|istatistik\w*|toplam\w*|kac\s+kere|kac\s+kez|su\s+harca\w*|litre|elektrik\w*|enerji\w*|kwh|bakim\w*|filtre\w*|tambur\w*|kazan\w*|cekmec\w*|programlar\w*|hangi\s+program\w*|secenek\w*|detay\w*|hata\w*|ariza\w*|kilo\w*|agirlik\w*|yuk\w*|kac\s+derece|kac\s+devir)\b/.test(
+        rawCmd
+      )
+    ) {
+      return null;
+    }
     if (
       /\b(?:ne\s+durumda|durum\w*|bitti\s+mi|bitirdi\s+mi|kac\s+dakika\w*|ne\s+kadar(?:\s+sure\w*)?\s+kaldi|ne\s+zaman\s+bit\w*|kalan\s+sure|calisiyor\s+mu)\b/.test(
         rawCmd
@@ -407,6 +750,14 @@ export function matchSmartHomeAction(rawCmd: string): FastPathMatch | null {
       return { kind: 'action_call', actionCall: smartHomeCall(applianceTarget, 'stop') };
     }
     if (/\b(?:baslat\w*|calistir\w*|ac\b|acsana)\b/.test(rawCmd)) {
+      // Belirli program, sıcaklık, devir veya erteleme belirtilmişse Hydrogen'in parametreli başlatmasına bırak.
+      if (
+        /\b(?:derece|devir|rpm|ertele\w*|saat\s+sonra|dakika\s+sonra|buhar\w*|kirisik\w*|pamuk\w*|sentetik\w*|yorgan\w*|hizli|eko|eco|narin\w*|yun\w*|bebek\w*|alerji\w*|hijyen\w*|spor\w*|kot\w*|mix|karma|durula\w*|sikma\w*|dolap\w*|utu\w*|ekstra|program\w*)\b/.test(
+          rawCmd
+        )
+      ) {
+        return null;
+      }
       return { kind: 'action_call', actionCall: smartHomeCall(applianceTarget, 'start') };
     }
   }
@@ -420,7 +771,16 @@ export function matchSmartHomeAction(rawCmd: string): FastPathMatch | null {
  */
 export function matchVacuumAction(rawCmd: string): FastPathMatch | null {
   const words = rawCmd.split(' ').filter(Boolean);
-  if (words.length === 0 || words.length > 12) return null;
+  if (words.length === 0 || words.length > 14) return null;
+
+  // Başka bir akıllı ev cihazı açıkça geçiyorsa süpürge hızlı yolu devreye girmesin.
+  if (
+    /\b(?:kedi\s+tuvalet\w*|kum\s+kab\w*|kedi\s+kum\w*|tuvalet\s+kab\w*|hava\s+temizley\w*|hava\s+temizle\w*|purifier|buz\s*dolab\w*|dondurucu\w*|buzlu[kg]\w*|camasir\s+makine\w*|kurutma(?:\s+makine\w*)?|bulasik\s+makine\w*|mama\s+kab\w*)\b/.test(
+      rawCmd
+    )
+  ) {
+    return null;
+  }
 
   const hasExplicitVacuum = /\b(?:supurge\w*|robot\w*|xiaomi|mi\s*home|roborock|dreame)\b/.test(rawCmd);
   const hasSweepContext = /\b(?:evi|yerleri|odalari|odayi|ortami|ev\s+icini)\s+(?:bi\s+|bir\s+)?(?:supur\w*|temizle\w*|paspasla\w*)|\b(?:supurmey\w*|temizlig\w*|paspas\w*|emis\s+gucu\w*)\b/.test(
@@ -433,8 +793,19 @@ export function matchVacuumAction(rawCmd: string): FastPathMatch | null {
 
   if (!hasExplicitVacuum && !hasSweepContext && !hasDockContext) return null;
 
+  // Sarf malzemesi, bakım, geçmiş, harita/oda seçimi veya detaylı soruları Hydrogen'e bırak.
+  if (
+    /\b(?:firca\w*|hepa|filtre\w*|bakim\w*|sarf\w*|omur\w*|omr\w*|kac\s+saat|en\s+son|gecmis\w*|metrekare|m2|alan\w*|ne\s+kadar\s+sur\w*|toz\s+hazne\w*|su\s+tank\w*|harita\w*|detay\w*|ariza\w*|hata\w*|zamanla\w*|salon\w*|mutfa[kg]\w*|yatak\s+oda\w*|oturma\s+oda\w*|cocuk\s+oda\w*|calisma\s+oda\w*|koridor\w*|antre\w*|banyo\w*|balkon\w*|room\s*\d+|oda\s*\d+|hangi\s+oda\w*|odalar\s+(?:neler|hangileri))\b/.test(
+      rawCmd
+    )
+  ) {
+    return null;
+  }
+
   const cleaned = words.filter((w) => !VACUUM_FILLERS.has(w)).join(' ').trim();
   if (!cleaned) return null;
+
+  const isVacQuestion = /\b(?:mi|mu|kac|ne\s+kadar|nasil|saat\s+kac|hangi|durum\w*)\b/.test(cleaned);
 
   // 1. Şarja / istasyona gönder
   if (
@@ -468,6 +839,61 @@ export function matchVacuumAction(rawCmd: string): FastPathMatch | null {
     /\b(?:nerede|nerde|bul|ses\s+cikar\w*|ot\w*|bip\w*)\b/.test(cleaned)
   ) {
     return { kind: 'action_call', actionCall: vacuumCall('locate') };
+  }
+
+  // 3b. Konuşma ses seviyesi (0-10)
+  if (hasExplicitVacuum && /\b(?:sesini|ses\s+seviye\w*|sesi)\b/.test(cleaned)) {
+    if (isVacQuestion) return null;
+    const volMatch = cleaned.match(/\b(\d{1,2})\b/);
+    if (volMatch?.[1] && /\b(?:yap|ayarla\w*|al|olsun|cek|getir\w*|cikar\w*|indir\w*)\b/.test(cleaned)) {
+      const volume = Number(volMatch[1]);
+      if (Number.isInteger(volume) && volume >= 0 && volume <= 10) {
+        return { kind: 'action_call', actionCall: vacuumCall('set_volume', { volume }) };
+      }
+    }
+    if (/\b(?:kapat\w*|sustur\w*|sifirla\w*|sifir)\b/.test(cleaned)) {
+      return { kind: 'action_call', actionCall: vacuumCall('set_volume', { volume: 0 }) };
+    }
+    if (/\b(?:ful|full|tam|maksimum|max|en\s+yuksek)\b/.test(cleaned)) {
+      return { kind: 'action_call', actionCall: vacuumCall('set_volume', { volume: 10 }) };
+    }
+    return null;
+  }
+
+  // 3c. Çift geçiş (2x)
+  if (hasExplicitVacuum && /\b(?:cift\s+gecis\w*|iki\s+kez|2x|cift\s+temizlik\w*)\b/.test(cleaned)) {
+    if (isVacQuestion) return null;
+    if (/\b(?:kapat\w*|iptal|devre\s+disi)\b/.test(cleaned)) {
+      return { kind: 'action_call', actionCall: vacuumCall('set_repeat', { enabled: false }) };
+    }
+    if (/\b(?:ac\b|acsana|acar|etkinlestir\w*|aktif\w*|yap)\b/.test(cleaned)) {
+      return { kind: 'action_call', actionCall: vacuumCall('set_repeat', { enabled: true }) };
+    }
+    return null;
+  }
+
+  // 3d. Paspas rotası (S / Y)
+  if (/\b(?:paspas\s+rota\w*|paspas\s+desen\w*|rota\w*|y\s+(?:rota|sekli|mod\w*|paspas)|s\s+(?:rota|sekli|mod\w*|paspas)|derin\s+paspas)\b/.test(cleaned)) {
+    if (isVacQuestion) return null;
+    if (/\b(?:y|derin)\b/.test(cleaned)) {
+      return { kind: 'action_call', actionCall: vacuumCall('set_mop_route', { mopRoute: 'y' }) };
+    }
+    if (/\b(?:s|standart|normal)\b/.test(cleaned)) {
+      return { kind: 'action_call', actionCall: vacuumCall('set_mop_route', { mopRoute: 's' }) };
+    }
+    return null;
+  }
+
+  // 3e. Rahatsız etme (DND) — özel saat verildiyse Hydrogen'e bırak
+  if (hasExplicitVacuum && /\b(?:rahatsiz\s+etme\w*|dnd)\b/.test(cleaned)) {
+    if (isVacQuestion || /\d/.test(cleaned)) return null;
+    if (/\b(?:kapat\w*|iptal|devre\s+disi)\b/.test(cleaned)) {
+      return { kind: 'action_call', actionCall: vacuumCall('set_dnd', { enabled: false }) };
+    }
+    if (/\b(?:ac\b|acsana|acar|etkinlestir\w*|aktif\w*)\b/.test(cleaned)) {
+      return { kind: 'action_call', actionCall: vacuumCall('set_dnd', { enabled: true }) };
+    }
+    return null;
   }
 
   // 4. Duraklat / durdur

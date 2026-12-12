@@ -2595,6 +2595,11 @@ export class HeySovraService {
     return this.commandHub.ecosystemActions.smartHome.execute(input);
   }
 
+  /** Bağlı akıllı ev cihazlarının arka plan canlı olay takibini (ör. kedi tuvaleti anlık ağırlık/ziyaret) başlatır. */
+  startSmartHomeTracking(): void {
+    this.commandHub.ecosystemActions.startSmartHomeTracking();
+  }
+
   /** Ses kilidi açık ve kayıtlı ses parmak izi var mı. */
   private speakerLockActive(): boolean {
     return this.settings.speakerLockEnabled === true && this.speakerEnrolled;

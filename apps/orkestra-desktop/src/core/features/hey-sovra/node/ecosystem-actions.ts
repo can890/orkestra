@@ -1070,13 +1070,6 @@ export class HeySovraEcosystemActions {
     this.huaweiSshHost =
       sanitizeSingleLine(deps.huaweiSshHost ?? DEFAULT_HUAWEI_SSH_HOST, 64) ||
       DEFAULT_HUAWEI_SSH_HOST;
-    this.vacuum =
-      deps.vacuumController ??
-      new HeySovraVacuumController({
-        fetchFn: this.fetchFn,
-        now: this.now,
-        ...(deps.logger ? { logger: deps.logger } : {}),
-      });
     this.smartHome =
       deps.smartHomeController ??
       new HeySovraSmartHomeController({
@@ -1089,6 +1082,20 @@ export class HeySovraEcosystemActions {
           const res = await this.vacuum.execute({ action: 'status' });
           return res.ok ? res.summary : null;
         },
+        getVacuumInspectSummary: async () => {
+          const cfg = await this.vacuum.getConfigSummary({ scanLan: false });
+          if (!cfg.configured) return null;
+          const res = await this.vacuum.execute({ action: 'inspect' });
+          return res.ok ? res.summary : null;
+        },
+      });
+    this.vacuum =
+      deps.vacuumController ??
+      new HeySovraVacuumController({
+        fetchFn: this.fetchFn,
+        now: this.now,
+        getXiaomiCloudAuth: () => this.smartHome.getXiaomiCloudAuth(),
+        ...(deps.logger ? { logger: deps.logger } : {}),
       });
     this.mediaOutputDir = deps.mediaOutputDir ?? join(homedir(), 'Downloads', 'HeySovraMedia');
   }
@@ -2851,6 +2858,16 @@ export class HeySovraEcosystemActions {
   /** Evdeki diğer akıllı ev cihazlarını (hava temizleyici, kedi tuvaleti, mama kabı, beyaz eşyalar) yönetir. */
   async smartHomeControl(request: SmartHomeControlRequest): Promise<EcosystemActionResult> {
     return this.smartHome.execute(request);
+  }
+
+  /** Smart Life canlı olay dinleyicisini (kedi kilosu & ziyaret takibi) başlatır. */
+  startSmartHomeTracking(): void {
+    this.smartHome.startLiveTracking();
+  }
+
+  /** Arka plandaki akıllı ev dinleyicilerini temizce kapatır. */
+  dispose(): void {
+    this.smartHome.dispose();
   }
 }
 

@@ -532,4 +532,156 @@ describe('fast-path-router süpürge sesli komutları', () => {
       await rm(tempDir, { recursive: true, force: true });
     }
   });
+
+  it('S10T 2 (szkj.vacuum.fc01eu) için bakım, detay, ses, çift geçiş, paspas rotası, DND, odalar ve locate komutlarını yürütür', async () => {
+    const tempDir = await mkdtemp(join(tmpdir(), 'sovra-s10t2-'));
+    try {
+      const sent: Array<{ method: string; params: unknown }> = [];
+      const propsMap: Record<string, unknown> = {
+        '2:1': 5, // Charging
+        '2:2': 0, // Fault none
+        '2:4': 1, // Fan standard
+        '2:5': 2, // Sweep and Mop
+        '2:6': 2, // Water medium
+        '3:1': 100, // Battery
+        '4:2': 6, // Voice volume
+        '7:1': true, // Repeat 2x
+        '7:3': 1, // Dustbin + tank installed
+        '7:4': 1, // Mop cloth installed
+        '7:7': 1, // Y-route
+        '7:8': 63, // Side brush %
+        '7:9': 126, // Side brush left h
+        '7:10': 75, // Main brush %
+        '7:11': 226, // Main brush left h
+        '7:12': 50, // HEPA %
+        '7:13': 76, // HEPA left h
+        '7:14': 100, // Mop %
+        '7:15': 180, // Mop left h
+        '7:22': 41, // Clean time 41 min
+        '7:23': 36, // Clean area 36 m2
+        '10:2': 1790589050, // Current map id
+        '12:1': true, // DND enabled
+        '12:2': 22,
+        '12:3': 0,
+        '12:4': 8,
+        '12:5': 0,
+      };
+      const transport: MiioTransport = {
+        handshake: vi.fn(async (ip) => ({ ip, deviceId: 1066973233, stamp: 100 })),
+        sendCommand: vi.fn(async (_ip, _token, method, params) => {
+          sent.push({ method, params });
+          if (method === 'get_properties' && Array.isArray(params)) {
+            return params.map((p: { siid: number; piid: number }) => ({
+              siid: p.siid,
+              piid: p.piid,
+              code: 0,
+              value: propsMap[`${p.siid}:${p.piid}`],
+            }));
+          }
+          if (method === 'action' && params && typeof params === 'object') {
+            const act = params as { siid: number; aiid: number };
+            if (act.siid === 10 && act.aiid === 1) {
+              return { out: [{ piid: 1, value: JSON.stringify([{ id: 1790589050, name: 'Harita1' }]) }] };
+            }
+            if (act.siid === 10 && act.aiid === 13) {
+              return {
+                out: [{ piid: 2, value: JSON.stringify([{ id: 10, name: 'Salon' }, { id: 11, name: 'Mutfak' }]) }],
+              };
+            }
+          }
+          return { code: 0 };
+        }),
+      };
+
+      const controller = new HeySovraVacuumController({
+        storePath: join(tempDir, 'vacuum.json'),
+        transport,
+        fetchFn: vi.fn(async () => new Response('{}', { status: 404 })) as unknown as typeof fetch,
+        readArpTable: async () => '',
+      });
+      await controller.saveManualConfig({
+        ip: '192.168.1.136',
+        token: TEST_TOKEN,
+        name: 'Xiaomi Robot Vacuum S10T 2',
+        model: 'szkj.vacuum.fc01eu',
+      });
+
+      const cons = await controller.execute({ action: 'consumables' });
+      expect(cons.ok).toBe(true);
+      expect(cons.summary).toContain('Ana fırça: %75');
+      expect(cons.summary).toContain('HEPA filtre: %50');
+
+      const insp = await controller.execute({ action: 'inspect' });
+      expect(insp.ok).toBe(true);
+      expect(insp.summary).toContain('41 dakika');
+      expect(insp.summary).toContain('36 m²');
+      expect(insp.summary).toContain('22:00–08:00');
+
+      const loc = await controller.execute({ action: 'locate' });
+      expect(loc.ok).toBe(true);
+      expect(
+        sent.some(
+          (s) =>
+            s.method === 'set_properties' &&
+            Array.isArray(s.params) &&
+            (s.params[0] as { siid: number; piid: number; value: number }).siid === 4 &&
+            (s.params[0] as { siid: number; piid: number; value: number }).piid === 1 &&
+            (s.params[0] as { siid: number; piid: number; value: number }).value === 1
+        )
+      ).toBe(true);
+
+      const vol = await controller.execute({ action: 'set_volume', volume: 8 });
+      expect(vol.ok).toBe(true);
+      expect(vol.summary).toContain('8');
+
+      const rep = await controller.execute({ action: 'set_repeat', enabled: true });
+      expect(rep.ok).toBe(true);
+
+      const route = await controller.execute({ action: 'set_mop_route', mopRoute: 'y' });
+      expect(route.ok).toBe(true);
+      expect(route.summary).toContain('Y');
+
+      const dnd = await controller.execute({
+        action: 'set_dnd',
+        enabled: true,
+        dndStartHour: 23,
+        dndStartMinute: 30,
+        dndEndHour: 7,
+        dndEndMinute: 0,
+      });
+      expect(dnd.ok).toBe(true);
+      expect(dnd.summary).toContain('23:30');
+
+      const rooms = await controller.execute({ action: 'rooms' });
+      expect(rooms.ok).toBe(true);
+      expect(rooms.summary).toContain('Salon');
+      expect(rooms.summary).toContain('Mutfak');
+    } finally {
+      await rm(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it('yeni süpürge kontrollerini hızlı yakalar, sarf/geçmiş/oda sorularını Hydrogen yönlendiricisine bırakır', () => {
+    expect(match('süpürgenin sesini 6 yap')).toEqual({
+      kind: 'action_call',
+      actionCall: { action: 'vacuum_control', args: { action: 'set_volume', volume: 6 } },
+    });
+    expect(match('süpürgede çift geçişi aç')).toEqual({
+      kind: 'action_call',
+      actionCall: { action: 'vacuum_control', args: { action: 'set_repeat', enabled: true } },
+    });
+    expect(match('süpürge paspas rotasını Y yap')).toEqual({
+      kind: 'action_call',
+      actionCall: { action: 'vacuum_control', args: { action: 'set_mop_route', mopRoute: 'y' } },
+    });
+    expect(match('süpürgede rahatsız etmeyi kapat')).toEqual({
+      kind: 'action_call',
+      actionCall: { action: 'vacuum_control', args: { action: 'set_dnd', enabled: false } },
+    });
+    // Derin sorular ve oda seçimi LLM'e bırakılır
+    expect(match('süpürgenin fırçası yüzde kaç kaldı')).toBeNull();
+    expect(match('süpürge en son kaç metrekare temizledi')).toBeNull();
+    expect(match('süpürgenin haritasında hangi odalar var')).toBeNull();
+    expect(match('süpürge salonu süpürsün')).toBeNull();
+  });
 });

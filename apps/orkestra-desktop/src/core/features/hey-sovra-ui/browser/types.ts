@@ -196,10 +196,37 @@ export type HeySovraVacuumQrPollOutput = {
 };
 
 export type HeySovraVacuumActionInput = {
-  action: 'start' | 'pause' | 'stop' | 'dock' | 'status' | 'battery' | 'set_fan' | 'set_mop' | 'locate';
+  action:
+    | 'start'
+    | 'pause'
+    | 'stop'
+    | 'dock'
+    | 'status'
+    | 'battery'
+    | 'set_fan'
+    | 'set_mop'
+    | 'locate'
+    | 'inspect'
+    | 'consumables'
+    | 'history'
+    | 'rooms'
+    | 'clean_room'
+    | 'set_volume'
+    | 'set_repeat'
+    | 'set_mop_route'
+    | 'set_dnd';
   fanLevel?: 'quiet' | 'standard' | 'strong' | 'turbo';
   mopMode?: 'sweep' | 'mop' | 'sweep_and_mop';
   waterLevel?: 'low' | 'medium' | 'high';
+  volume?: number;
+  enabled?: boolean;
+  mopRoute?: 's' | 'y';
+  roomName?: string;
+  roomId?: number;
+  dndStartHour?: number;
+  dndStartMinute?: number;
+  dndEndHour?: number;
+  dndEndMinute?: number;
 };
 
 export type HeySovraVacuumActionOutput = {
@@ -294,6 +321,12 @@ export type HeySovraSmartHomeActionInput = {
   target: HeySovraSmartHomeDeviceKind | 'all';
   action:
     | 'status'
+    | 'inspect'
+    | 'history'
+    | 'maintenance'
+    | 'list_programs'
+    | 'list_scenes'
+    | 'trigger_scene'
     | 'turn_on'
     | 'turn_off'
     | 'start'
@@ -306,18 +339,45 @@ export type HeySovraSmartHomeActionInput = {
     | 'feed'
     | 'set_mode'
     | 'set_fan'
+    | 'set_fan_level'
     | 'set_temperature'
     | 'rapid_cool_on'
     | 'rapid_cool_off'
     | 'rapid_freeze_on'
     | 'rapid_freeze_off'
+    | 'set_child_lock'
+    | 'set_display'
+    | 'set_sound'
+    | 'set_light'
+    | 'set_auto_clean'
+    | 'set_delay'
+    | 'set_vacation_mode'
+    | 'set_door_alarm'
+    | 'set_energy_saving'
+    | 'self_check'
+    | 'reset_filter'
     | 'home_status';
   mode?: string;
   fanLevel?: 'low' | 'medium' | 'high';
+  fanSpeed?: number;
   portions?: number;
   zone?: 'fridge' | 'freezer';
   temperature?: number;
   deviceName?: string;
+  enabled?: boolean;
+  displayLevel?: 'off' | 'dim' | 'bright';
+  lightLevel?: 'low' | 'medium' | 'high';
+  lightSetting?: 'interior' | 'night' | 'gradual';
+  delaySeconds?: number;
+  delayMinutes?: number;
+  alarmSound?: number;
+  energyLevel?: number;
+  program?: string;
+  spinSpeed?: number;
+  dryLevel?: string;
+  steam?: boolean;
+  antiCrease?: boolean;
+  sceneName?: string;
 };
 
 export type HeySovraState = {

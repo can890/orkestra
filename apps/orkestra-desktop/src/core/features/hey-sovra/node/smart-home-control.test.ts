@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -748,5 +748,564 @@ describe('fast-path smart home Turkish voice routing', () => {
       kind: 'action_call',
       actionCall: { action: 'smart_home_control', args: { target: 'all', action: 'home_status' } },
     });
+  });
+
+  it('routes new direct device controls fast and leaves analytical/historical questions to Hydrogen', () => {
+    // Yeni hızlı kontroller
+    expect(match('hava temizleyicide çocuk kilidini aç')).toEqual({
+      kind: 'action_call',
+      actionCall: {
+        action: 'smart_home_control',
+        args: { target: 'air_purifier', action: 'set_child_lock', enabled: true },
+      },
+    });
+    expect(match('hava temizleyicinin ekranını kapat')).toEqual({
+      kind: 'action_call',
+      actionCall: {
+        action: 'smart_home_control',
+        args: { target: 'air_purifier', action: 'set_display', displayLevel: 'off' },
+      },
+    });
+    expect(match('hava temizleyicinin hızını 9 yap')).toEqual({
+      kind: 'action_call',
+      actionCall: {
+        action: 'smart_home_control',
+        args: { target: 'air_purifier', action: 'set_fan_level', fanSpeed: 9 },
+      },
+    });
+    expect(match('kedi tuvaletinde otomatik temizliği kapat')).toEqual({
+      kind: 'action_call',
+      actionCall: {
+        action: 'smart_home_control',
+        args: { target: 'cat_litter_box', action: 'set_auto_clean', enabled: false },
+      },
+    });
+    expect(match('kedi tuvaletinin gecikmesini 3 dakika yap')).toEqual({
+      kind: 'action_call',
+      actionCall: {
+        action: 'smart_home_control',
+        args: { target: 'cat_litter_box', action: 'set_delay', delaySeconds: 180 },
+      },
+    });
+    expect(match('kedi tuvaletinde uv aç')).toEqual({
+      kind: 'action_call',
+      actionCall: {
+        action: 'smart_home_control',
+        args: { target: 'cat_litter_box', action: 'deodorize' },
+      },
+    });
+    expect(match('buzdolabında tatil modunu aç')).toEqual({
+      kind: 'action_call',
+      actionCall: {
+        action: 'smart_home_control',
+        args: { target: 'refrigerator', action: 'set_vacation_mode', enabled: true },
+      },
+    });
+    expect(match('buzdolabının gece ışığını kapat')).toEqual({
+      kind: 'action_call',
+      actionCall: {
+        action: 'smart_home_control',
+        args: { target: 'refrigerator', action: 'set_light', lightSetting: 'night', enabled: false },
+      },
+    });
+    expect(match('buzdolabının kapı alarm tonunu 3 yap')).toEqual({
+      kind: 'action_call',
+      actionCall: {
+        action: 'smart_home_control',
+        args: { target: 'refrigerator', action: 'set_door_alarm', alarmSound: 3 },
+      },
+    });
+
+    // Geçmiş, ağırlık, enerji, bakım, filtre ve parametreli başlatma soruları Hydrogen'e kalır
+    expect(match('kedi tuvalete girdiğinde en son kaç kiloydu')).toBeNull();
+    expect(match('kedi bugün tuvalete kaç kez girdi')).toBeNull();
+    expect(match('buzdolabının kapısı en son ne zaman açıldı')).toBeNull();
+    expect(match('buzdolabı kaç watt elektrik harcıyor')).toBeNull();
+    expect(match('hava temizleyicinin filtresinin kaç günü kaldı')).toBeNull();
+    expect(match('çamaşır makinesi toplam kaç litre su harcadı')).toBeNull();
+    expect(match('çamaşır makinesini pamuklu 40 derecede başlat')).toBeNull();
+  });
+});
+
+describe('extended smart home capabilities (kedi ağırlık geçmişi, hava temizleyici detay, hOn programlar)', () => {
+  let tempDir: string;
+
+  beforeEach(async () => {
+    tempDir = await mkdtemp(join(tmpdir(), 'sovra-ext-sh-'));
+  });
+
+  afterEach(async () => {
+    await rm(tempDir, { recursive: true, force: true });
+  });
+
+  it('kedi tuvaleti inspect çıktısında sıfırlanmış canlı ağırlık yerine kayıtlı son kiloyu ve arıza bitlerini gösterir', async () => {
+    const storePath = join(tempDir, 'smart-home.json');
+    const historyPath = join(tempDir, 'smart-home-history.json');
+    await writeFile(
+      storePath,
+      JSON.stringify({
+        version: 1,
+        smartLife: {
+          userCode: 'TESTCODE',
+          terminalId: 'term-1',
+          endpoint: 'https://apigw.tuyaeu.com',
+          accessToken: 'acc',
+          refreshToken: 'ref',
+          expireTimeMs: Date.now() + 3_600_000,
+          uid: 'uid-1',
+          updatedAt: Date.now(),
+          devices: [
+            {
+              id: 'dev-cb001',
+              name: 'Haustier CB001',
+              category: 'msp',
+              kind: 'cat_litter_box',
+              functions: [
+                { code: 'status', type: 'Enum', values: '{"range":["standby","sleep","uv"]}' },
+                { code: 'delay_clean_time', type: 'Integer', values: '{"min":0,"max":600}' },
+                { code: 'auto_clean', type: 'Boolean', values: '{}' },
+                { code: 'light', type: 'Boolean', values: '{}' },
+              ],
+              statusSpecs: [
+                {
+                  code: 'fault',
+                  type: 'Bitmap',
+                  values: '{"label":["motor_fault","g_sensor_fault","full_fault","box_out","filter_fault"]}',
+                },
+              ],
+            },
+          ],
+        },
+      })
+    );
+
+    const { createHash } = await import('node:crypto');
+    const sentCommands: Array<Record<string, unknown>> = [];
+    const fetchFn = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes('/v1.0/m/life/ha/devices/detail')) {
+        return new Response(
+          JSON.stringify({
+            success: true,
+            result: [
+              {
+                id: 'dev-cb001',
+                online: true,
+                status: [
+                  { code: 'status', value: 'standby' },
+                  { code: 'switch', value: true },
+                  { code: 'cat_weight', value: 0 },
+                  { code: 'excretion_times_day', value: 3 },
+                  { code: 'excretion_time_day', value: 165 },
+                  { code: 'auto_clean', value: true },
+                  { code: 'delay_clean_time', value: 180 },
+                  { code: 'light', value: true },
+                  { code: 'fault', value: 4 },
+                ],
+              },
+            ],
+          }),
+          { status: 200 }
+        );
+      }
+      if (url.includes('/commands')) {
+        const rawBody = JSON.parse(String(init?.body ?? '{}')) as { encdata?: string };
+        const hdrs = (init?.headers ?? {}) as Record<string, string>;
+        const rid = hdrs['X-requestId'] ?? '';
+        const hashKey = createHash('md5').update(`${rid}ref`, 'utf8').digest('hex');
+        const secret = tuyaDeriveSecret(rid, '', hashKey);
+        if (rawBody.encdata) {
+          // tuyaAesGcmEncrypt formatı: base64(nonce12) + base64(cipher+tag)
+          const b64Nonce = rawBody.encdata.slice(0, 16);
+          const combined = Buffer.concat([
+            Buffer.from(b64Nonce, 'base64'),
+            Buffer.from(rawBody.encdata.slice(16), 'base64'),
+          ]).toString('base64');
+          sentCommands.push(JSON.parse(tuyaAesGcmDecrypt(combined, secret)) as Record<string, unknown>);
+        }
+        return new Response(JSON.stringify({ success: true, result: true }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ success: true, result: [] }), { status: 200 });
+    }) as unknown as typeof fetch;
+
+    const controller = new HeySovraSmartHomeController({
+      storePath,
+      historyStorePath: historyPath,
+      fetchFn,
+    });
+
+    // Önce MQTT ile kaydedilmiş gibi ağırlık kaydı düşelim
+    const { SmartHomeHistoryStore } = await import('./smart-home-history');
+    const hist = new SmartHomeHistoryStore({ storePath: historyPath });
+    await hist.recordCatLitterUpdate({
+      deviceId: 'dev-cb001',
+      deviceName: 'Haustier CB001',
+      source: 'mqtt',
+      weightGrams: 4650,
+      dailyCount: 3,
+      dailyDurationSec: 165,
+    });
+
+    const inspectRes = await controller.execute({ target: 'cat_litter_box', action: 'inspect' });
+    expect(inspectRes.ok).toBe(true);
+    expect(inspectRes.summary).toContain('4,65 kg');
+    expect(inspectRes.summary).toContain('atık haznesi dolu');
+    expect(inspectRes.summary).toContain('3 dakika');
+
+    // CB001 deodorize komutu status: "uv" gönderir
+    const uvRes = await controller.execute({ target: 'cat_litter_box', action: 'deodorize' });
+    expect(uvRes.ok).toBe(true);
+    expect(sentCommands[0]).toEqual({ commands: [{ code: 'status', value: 'uv' }] });
+
+    // Temizleme gecikmesi
+    const delayRes = await controller.execute({
+      target: 'cat_litter_box',
+      action: 'set_delay',
+      delaySeconds: 240,
+    });
+    expect(delayRes.ok).toBe(true);
+    expect(sentCommands[1]).toEqual({ commands: [{ code: 'delay_clean_time', value: 240 }] });
+  });
+
+  it('Xiaomi hava temizleyici detayında filtre gün/saat ve motor devrini okur, çocuk kilidi/ekran/ses/hız ayarlar', async () => {
+    const storePath = join(tempDir, 'smart-home.json');
+    await writeFile(
+      storePath,
+      JSON.stringify({
+        version: 1,
+        xiaomi: {
+          updatedAt: Date.now(),
+          devices: [
+            {
+              did: '101',
+              name: 'Hava Temizleyici',
+              model: 'xiaomi.airp.cpa4',
+              localIp: '192.168.1.198',
+              token: '0123456789abcdef0123456789abcdef',
+              kind: 'air_purifier',
+            },
+          ],
+        },
+      })
+    );
+
+    const setCalls: unknown[] = [];
+    const props: Record<string, unknown> = {
+      '2:1': true,
+      '2:2': 0,
+      '2:4': 0,
+      '3:4': 9,
+      '4:1': 42,
+      '4:3': 4224,
+      '4:4': 115,
+      '6:1': true,
+      '8:1': false,
+      '9:1': 416,
+      '9:11': 7,
+      '13:2': 2,
+    };
+
+    const controller = new HeySovraSmartHomeController({
+      storePath,
+      historyStorePath: join(tempDir, 'hist.json'),
+      transport: {
+        handshake: async (ip) => ({ ip, deviceId: 101, stamp: 1 }),
+        sendCommand: async (_ip, _token, method, params) => {
+          if (method === 'get_properties' && Array.isArray(params)) {
+            return params.map((p: { siid: number; piid: number }) => ({
+              siid: p.siid,
+              piid: p.piid,
+              code: 0,
+              value: props[`${p.siid}:${p.piid}`],
+            }));
+          }
+          if (method === 'set_properties' && Array.isArray(params)) {
+            setCalls.push(params);
+            for (const p of params as Array<{ siid: number; piid: number; value: unknown }>) {
+              props[`${p.siid}:${p.piid}`] = p.value;
+            }
+            return params.map((p: { siid: number; piid: number }) => ({
+              siid: p.siid,
+              piid: p.piid,
+              code: 0,
+            }));
+          }
+          return { code: 0 };
+        },
+      },
+    });
+
+    const insp = await controller.execute({ target: 'air_purifier', action: 'inspect' });
+    expect(insp.ok).toBe(true);
+    expect(insp.summary).toContain('115 gün');
+    expect(insp.summary).toContain('4224 saat');
+    expect(insp.summary).toContain('416 RPM');
+
+    const lock = await controller.execute({
+      target: 'air_purifier',
+      action: 'set_child_lock',
+      enabled: true,
+    });
+    expect(lock.ok).toBe(true);
+
+    const disp = await controller.execute({
+      target: 'air_purifier',
+      action: 'set_display',
+      displayLevel: 'dim',
+    });
+    expect(disp.ok).toBe(true);
+
+    const spd = await controller.execute({
+      target: 'air_purifier',
+      action: 'set_fan_level',
+      fanSpeed: 10,
+    });
+    expect(spd.ok).toBe(true);
+    expect(setCalls.length).toBeGreaterThanOrEqual(3);
+  });
+
+  it('Haier hOn inspect ile su/elektrik istatistikleri ve bakım verisini okur, program listesini ve parametreli başlatmayı destekler', async () => {
+    const storePath = join(tempDir, 'smart-home.json');
+    await writeFile(
+      storePath,
+      JSON.stringify({
+        version: 1,
+        haierHon: {
+          email: 'test@example.com',
+          mobileId: 'mob-1',
+          idToken: 'id-tok',
+          cognitoToken: 'cog-tok',
+          refreshToken: 'ref-tok',
+          tokenObtainedAtMs: Date.now(),
+          updatedAt: Date.now(),
+          devices: [
+            {
+              macAddress: 'AA-BB-CC-DD-EE-FF',
+              name: 'Haier Çamaşır Makinesi',
+              applianceType: 'WM',
+              code: '31018500',
+              fwVersion: '1.2.3',
+              eepromId: '99',
+              kind: 'washer',
+            },
+          ],
+        },
+      })
+    );
+
+    let sentStartBody: Record<string, unknown> | null = null;
+    const fetchFn = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes('/commands/v1/context')) {
+        return new Response(
+          JSON.stringify({
+            payload: {
+              shadow: {
+                parameters: {
+                  machMode: { parNewVal: '1' },
+                  remoteCtrValid: { parNewVal: '1' },
+                  doorStatus: { parNewVal: '0' },
+                  totalWaterUsed: { parNewVal: '1715' },
+                  totalElectricityUsed: { parNewVal: '20.82' },
+                  totalWashCycle: { parNewVal: '39' },
+                },
+              },
+              lastConnEvent: { category: 'CONNECTED' },
+            },
+          }),
+          { status: 200 }
+        );
+      }
+      if (url.includes('/commands/v1/statistics')) {
+        return new Response(
+          JSON.stringify({
+            payload: {
+              programsCounter: 39,
+              mostUsedPrograms: [{ programName: 'COTTON', count: 18 }],
+            },
+          }),
+          { status: 200 }
+        );
+      }
+      if (url.includes('/commands/v1/maintenance-cycle')) {
+        return new Response(
+          JSON.stringify({
+            payload: {
+              drumCleaning: { tot: 50, count: 38, remaining: 12 },
+            },
+          }),
+          { status: 200 }
+        );
+      }
+      if (url.includes('/commands/v1/retrieve-last-activity')) {
+        return new Response(
+          JSON.stringify({
+            attributes: { programName: 'COTTON', estimatedConsumption: '0.62' },
+          }),
+          { status: 200 }
+        );
+      }
+      if (url.includes('/commands/v1/retrieve')) {
+        return new Response(
+          JSON.stringify({
+            payload: {
+              startProgram: {
+                programs: {
+                  'PROGRAMS.WM.IOT_COTTON': {
+                    parameters: {
+                      prCode: { fixedValue: '1' },
+                      temp: { minimumValue: '20', maximumValue: '90', defaultValue: '40' },
+                      spinSpeed: { enumValues: ['400', '800', '1200', '1400'], defaultValue: '1200' },
+                      delayTime: { minimumValue: '0', maximumValue: '1440', defaultValue: '0' },
+                    },
+                  },
+                  'PROGRAMS.WM.IOT_SYNTHETICS': {
+                    parameters: {
+                      prCode: { fixedValue: '2' },
+                      temp: { minimumValue: '20', maximumValue: '60', defaultValue: '40' },
+                    },
+                  },
+                },
+              },
+            },
+          }),
+          { status: 200 }
+        );
+      }
+      if (url.includes('/commands/v1/send')) {
+        sentStartBody = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+        return new Response(JSON.stringify({ payload: { resultCode: '0' } }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ payload: {} }), { status: 200 });
+    }) as unknown as typeof fetch;
+
+    const controller = new HeySovraSmartHomeController({
+      storePath,
+      historyStorePath: join(tempDir, 'hist.json'),
+      fetchFn,
+    });
+
+    const insp = await controller.execute({ target: 'washer', action: 'inspect' });
+    expect(insp.ok).toBe(true);
+    expect(insp.summary).toContain('1715');
+    expect(insp.summary).toContain('20,82');
+    expect(insp.summary).toContain('39');
+
+    const progs = await controller.execute({ target: 'washer', action: 'list_programs' });
+    expect(progs.ok).toBe(true);
+    expect(progs.summary).toContain('Pamuklu');
+    expect(progs.summary).toContain('Sentetik');
+
+    const started = await controller.execute({
+      target: 'washer',
+      action: 'start',
+      program: 'pamuklu',
+      temperature: 40,
+      spinSpeed: 1200,
+      delayMinutes: 60,
+    });
+    expect(started.ok).toBe(true);
+    expect(sentStartBody).not.toBeNull();
+    const params = (sentStartBody as unknown as { parameters?: Record<string, unknown> }).parameters;
+    expect(String(params?.['temp'])).toBe('40');
+    expect(String(params?.['spinSpeed'])).toBe('1200');
+    expect(String(params?.['delayTime'])).toBe('60');
+  });
+
+  it('kedi tuvaletinde Smart Life oturumu dolsa bile yerel kayıtlı kedi kilosunu döndürür ve mama kabında inspect/history destekler', async () => {
+    const tempDir = await mkdtemp(join(tmpdir(), 'hey-sovra-offline-fallback-'));
+    const storePath = join(tempDir, 'smart-home.json');
+    const historyStorePath = join(tempDir, 'smart-home-history.json');
+
+    await writeFile(
+      storePath,
+      JSON.stringify({
+        version: 1,
+        smartLife: {
+          endpoint: 'https://apigw.iotbing.com',
+          accessToken: 'expired-tok',
+          refreshToken: 'expired-ref',
+          uid: 'u1',
+          expireTime: Date.now() + 3600_000,
+          terminalId: 't1',
+          clientId: 'HA_3y9q4ak7g4ephrvke',
+          devices: [
+            {
+              id: 'cat-1',
+              name: 'Haustier CB001',
+              category: 'msp',
+              kind: 'cat_litter_box',
+              online: true,
+              status: [],
+            },
+          ],
+        },
+        icsee: {
+          enabled: true,
+          name: 'Dobby',
+          shortcutId: 'icsee-feed-1',
+        },
+      }),
+      'utf8'
+    );
+
+    await writeFile(
+      historyStorePath,
+      JSON.stringify({
+        version: 1,
+        updatedAt: Date.now(),
+        catLitter: {
+          deviceId: 'cat-1',
+          deviceName: 'Haustier CB001',
+          lastKnownWeightGrams: 4650,
+          lastKnownWeightAt: Date.now() - 15 * 60_000,
+          visits: [
+            {
+              id: 'v1',
+              timestamp: Date.now() - 15 * 60_000,
+              weightGrams: 4650,
+              durationSec: 42,
+              source: 'mqtt',
+            },
+          ],
+        },
+        events: [
+          {
+            id: 'e1',
+            timestamp: Date.now() - 30 * 60_000,
+            deviceKind: 'pet_feeder',
+            deviceName: 'Dobby',
+            eventType: 'feed',
+            summary: '1 porsiyon mama verildi',
+          },
+        ],
+      }),
+      'utf8'
+    );
+
+    const fetchFn = (async () =>
+      new Response(JSON.stringify({ success: false, code: 1010, msg: 'token is expired' }), {
+        status: 200,
+      })) as unknown as typeof fetch;
+
+    const controller = new HeySovraSmartHomeController({
+      storePath,
+      historyStorePath,
+      fetchFn,
+      icseePort: {
+        find: async () => 'icsee-feed-1',
+        run: async () => undefined,
+      },
+    });
+
+    const catInspect = await controller.execute({ target: 'cat_litter_box', action: 'inspect' });
+    expect(catInspect.ok).toBe(true);
+    expect(catInspect.summary).toContain('Smart Life oturumu yenilenmeli');
+    expect(catInspect.summary).toContain('4,65 kg');
+
+    const feederInspect = await controller.execute({ target: 'pet_feeder', action: 'inspect' });
+    expect(feederInspect.ok).toBe(true);
+    expect(feederInspect.summary).toContain('Dobby');
+    expect(feederInspect.summary).toContain('1 porsiyon mama verildi');
   });
 });

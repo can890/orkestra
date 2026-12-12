@@ -1768,6 +1768,7 @@ export async function bootServices(
   if (process.env.CI !== 'true' && process.env.NODE_ENV !== 'test') {
     let mobilePrewarmTimer: ReturnType<typeof setTimeout> | null = null;
     const prewarmTimer = setTimeout(() => {
+      heySovra.startSmartHomeTracking();
       if (!isHeadless) {
         hydrogenRouter.warmUp('desktop');
       } else {

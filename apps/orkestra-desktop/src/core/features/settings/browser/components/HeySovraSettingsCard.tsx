@@ -506,7 +506,7 @@ function SmartVacuumSection({ disabled }: { disabled: boolean }) {
 
   const configured = config?.configured === true;
   const description = configured
-    ? `${config?.name ?? 'Akıllı Süpürge'}${config?.localIp ? ` · ${config.localIp}` : ''} bağlı. "Hey Sovra, evi süpür / durdur / şarja dön / şarjı kaç / turbo moda al" diyebilirsin.`
+    ? `${config?.name ?? 'Akıllı Süpürge'}${config?.localIp ? ` · ${config.localIp}` : ''} bağlı. "Hey Sovra, evi süpür / fırça ömrü nasıl / son temizlik / şarja dön / sesini 5 yap" diyebilirsin.`
     : config?.lanCandidate
       ? 'Ev ağında bir Xiaomi süpürge tespit edildi. Tek seferlik QR kodu okutarak Hey Sovra’ya bağlayabilirsin.'
       : 'Xiaomi / Mi Home akıllı süpürgeni QR kodla bağla; ardından Mac, telefon ve saatten sesli yönet.';
@@ -528,6 +528,15 @@ function SmartVacuumSection({ disabled }: { disabled: boolean }) {
                   onClick={() => void runTestAction('status')}
                 >
                   Durum
+                </Button>
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  data-testid="hey-sovra-vacuum-inspect-btn"
+                  disabled={disabled || busy}
+                  onClick={() => void runTestAction('inspect')}
+                >
+                  Detay & Bakım
                 </Button>
                 <Button
                   variant="secondary"
@@ -1078,6 +1087,14 @@ function SmartHomeSection({ disabled }: { disabled: boolean }) {
                         variant="secondary"
                         size="sm"
                         disabled={busy}
+                        onClick={() => void runAction({ target: 'air_purifier', action: 'inspect' })}
+                      >
+                        Detay
+                      </Button>
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        disabled={busy}
                         onClick={() => void runAction({ target: 'air_purifier', action: 'turn_on' })}
                       >
                         Aç
@@ -1106,9 +1123,25 @@ function SmartHomeSection({ disabled }: { disabled: boolean }) {
                         variant="secondary"
                         size="sm"
                         disabled={busy}
+                        onClick={() => void runAction({ target: 'cat_litter_box', action: 'inspect' })}
+                      >
+                        Detay & Kilo
+                      </Button>
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        disabled={busy}
                         onClick={() => void runAction({ target: 'cat_litter_box', action: 'clean' })}
                       >
                         Temizle
+                      </Button>
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        disabled={busy}
+                        onClick={() => void runAction({ target: 'cat_litter_box', action: 'deodorize' })}
+                      >
+                        UV / Koku
                       </Button>
                     </>
                   )}
@@ -1121,6 +1154,14 @@ function SmartHomeSection({ disabled }: { disabled: boolean }) {
                         onClick={() => void runAction({ target: 'refrigerator', action: 'status' })}
                       >
                         Buzdolabı durumu
+                      </Button>
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        disabled={busy}
+                        onClick={() => void runAction({ target: 'refrigerator', action: 'inspect' })}
+                      >
+                        Detay & Enerji
                       </Button>
                       <Button
                         variant="ghost"
@@ -1146,9 +1187,25 @@ function SmartHomeSection({ disabled }: { disabled: boolean }) {
                         variant="secondary"
                         size="sm"
                         disabled={busy}
+                        onClick={() => void runAction({ target: 'washer', action: 'inspect' })}
+                      >
+                        Çamaşır detay
+                      </Button>
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        disabled={busy}
                         onClick={() => void runAction({ target: 'dryer', action: 'status' })}
                       >
                         Kurutma
+                      </Button>
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        disabled={busy}
+                        onClick={() => void runAction({ target: 'dryer', action: 'inspect' })}
+                      >
+                        Kurutma detay
                       </Button>
                     </>
                   )}

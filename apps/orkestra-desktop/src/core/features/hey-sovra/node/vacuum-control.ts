@@ -7,6 +7,8 @@ import { homedir, networkInterfaces } from 'node:os';
 import { dirname, join } from 'node:path';
 import type { Logger } from '@orkestra/shared/logger';
 
+import { formatTurkishDateTime } from './smart-home-history';
+
 export type VacuumControlAction =
   | 'start'
   | 'pause'
@@ -16,11 +18,21 @@ export type VacuumControlAction =
   | 'battery'
   | 'set_fan'
   | 'set_mop'
-  | 'locate';
+  | 'locate'
+  | 'inspect'
+  | 'consumables'
+  | 'history'
+  | 'rooms'
+  | 'clean_room'
+  | 'set_volume'
+  | 'set_repeat'
+  | 'set_mop_route'
+  | 'set_dnd';
 
 export type VacuumFanLevel = 'quiet' | 'standard' | 'strong' | 'turbo';
 export type VacuumMopMode = 'sweep' | 'mop' | 'sweep_and_mop';
 export type VacuumWaterLevel = 'low' | 'medium' | 'high';
+export type VacuumMopRoute = 's' | 'y';
 
 export const VACUUM_CONTROL_ACTIONS: ReadonlySet<VacuumControlAction> = new Set([
   'start',
@@ -32,6 +44,15 @@ export const VACUUM_CONTROL_ACTIONS: ReadonlySet<VacuumControlAction> = new Set(
   'set_fan',
   'set_mop',
   'locate',
+  'inspect',
+  'consumables',
+  'history',
+  'rooms',
+  'clean_room',
+  'set_volume',
+  'set_repeat',
+  'set_mop_route',
+  'set_dnd',
 ]);
 
 export type VacuumControlRequest = {
@@ -39,6 +60,15 @@ export type VacuumControlRequest = {
   readonly fanLevel?: VacuumFanLevel;
   readonly mopMode?: VacuumMopMode;
   readonly waterLevel?: VacuumWaterLevel;
+  readonly volume?: number;
+  readonly enabled?: boolean;
+  readonly mopRoute?: VacuumMopRoute;
+  readonly roomName?: string;
+  readonly roomId?: number;
+  readonly dndStartHour?: number;
+  readonly dndStartMinute?: number;
+  readonly dndEndHour?: number;
+  readonly dndEndMinute?: number;
 };
 
 export type VacuumControlResult = {
@@ -77,6 +107,35 @@ export type VacuumMiotSpec = {
   readonly pauseSweeping?: VacuumMiotActionRef;
   readonly startCharge?: VacuumMiotActionRef;
   readonly locate?: VacuumMiotActionRef;
+  readonly alarmProp?: VacuumMiotPropRef;
+  readonly volume?: VacuumMiotPropRef;
+  readonly fault?: VacuumMiotPropRef;
+  readonly repeatState?: VacuumMiotPropRef;
+  readonly doorState?: VacuumMiotPropRef;
+  readonly clothState?: VacuumMiotPropRef;
+  readonly mopRoute?: VacuumMiotPropRef;
+  readonly sideBrushLife?: VacuumMiotPropRef;
+  readonly sideBrushHours?: VacuumMiotPropRef;
+  readonly mainBrushLife?: VacuumMiotPropRef;
+  readonly mainBrushHours?: VacuumMiotPropRef;
+  readonly hypaLife?: VacuumMiotPropRef;
+  readonly hypaHours?: VacuumMiotPropRef;
+  readonly mopLife?: VacuumMiotPropRef;
+  readonly mopHours?: VacuumMiotPropRef;
+  readonly cleaningTime?: VacuumMiotPropRef;
+  readonly cleaningArea?: VacuumMiotPropRef;
+  readonly curMapId?: VacuumMiotPropRef;
+  readonly dndEnable?: VacuumMiotPropRef;
+  readonly dndStartHour?: VacuumMiotPropRef;
+  readonly dndStartMinute?: VacuumMiotPropRef;
+  readonly dndEndHour?: VacuumMiotPropRef;
+  readonly dndEndMinute?: VacuumMiotPropRef;
+  readonly setDnd?: VacuumMiotActionRef;
+  readonly getMapList?: VacuumMiotActionRef;
+  readonly getMapRoomList?: VacuumMiotActionRef;
+  readonly startRoomSweep?: VacuumMiotActionRef;
+  readonly setRoomClean?: VacuumMiotActionRef;
+  readonly orderCount?: VacuumMiotPropRef;
 };
 
 export type VacuumProtocol = 'miot' | 'miio-legacy';
@@ -177,12 +236,20 @@ export type MiioTransport = {
   discoverLan?(timeoutMs?: number): Promise<readonly VacuumLanCandidate[]>;
 };
 
+export type VacuumXiaomiCloudAuth = {
+  readonly userId: string;
+  readonly ssecurity: string;
+  readonly serviceToken: string;
+  readonly agent: string;
+};
+
 export type VacuumControllerDeps = {
   readonly storePath?: string;
   readonly fetchFn?: typeof fetch;
   readonly transport?: MiioTransport;
   readonly dnsLookupFn?: (hostname: string) => Promise<string | null>;
   readonly readArpTable?: () => Promise<string>;
+  readonly getXiaomiCloudAuth?: () => Promise<VacuumXiaomiCloudAuth | undefined>;
   readonly now?: () => number;
   readonly logger?: Pick<Logger, 'info' | 'warn' | 'debug'>;
 };
@@ -631,6 +698,35 @@ export function parseMiotVacuumSpecJson(
   let pauseSweeping: VacuumMiotActionRef | undefined;
   let startCharge: VacuumMiotActionRef | undefined;
   let locate: VacuumMiotActionRef | undefined;
+  let alarmProp: VacuumMiotPropRef | undefined;
+  let volume: VacuumMiotPropRef | undefined;
+  let fault: VacuumMiotPropRef | undefined;
+  let repeatState: VacuumMiotPropRef | undefined;
+  let doorState: VacuumMiotPropRef | undefined;
+  let clothState: VacuumMiotPropRef | undefined;
+  let mopRoute: VacuumMiotPropRef | undefined;
+  let sideBrushLife: VacuumMiotPropRef | undefined;
+  let sideBrushHours: VacuumMiotPropRef | undefined;
+  let mainBrushLife: VacuumMiotPropRef | undefined;
+  let mainBrushHours: VacuumMiotPropRef | undefined;
+  let hypaLife: VacuumMiotPropRef | undefined;
+  let hypaHours: VacuumMiotPropRef | undefined;
+  let mopLife: VacuumMiotPropRef | undefined;
+  let mopHours: VacuumMiotPropRef | undefined;
+  let cleaningTime: VacuumMiotPropRef | undefined;
+  let cleaningArea: VacuumMiotPropRef | undefined;
+  let curMapId: VacuumMiotPropRef | undefined;
+  let dndEnable: VacuumMiotPropRef | undefined;
+  let dndStartHour: VacuumMiotPropRef | undefined;
+  let dndStartMinute: VacuumMiotPropRef | undefined;
+  let dndEndHour: VacuumMiotPropRef | undefined;
+  let dndEndMinute: VacuumMiotPropRef | undefined;
+  let setDnd: VacuumMiotActionRef | undefined;
+  let getMapList: VacuumMiotActionRef | undefined;
+  let getMapRoomList: VacuumMiotActionRef | undefined;
+  let startRoomSweep: VacuumMiotActionRef | undefined;
+  let setRoomClean: VacuumMiotActionRef | undefined;
+  let orderCount: VacuumMiotPropRef | undefined;
 
   for (const svc of services) {
     if (typeof svc.iid !== 'number' || typeof svc.type !== 'string') continue;
@@ -658,9 +754,41 @@ export function parseMiotVacuumSpecJson(
       if (isVacuumSvc && propName === 'status' && !status) {
         status = ref;
       }
+      if (isVacuumSvc && propName === 'fault' && !fault) {
+        fault = ref;
+      }
       if ((isBatterySvc || propName === 'battery-level') && propName === 'battery-level' && !battery) {
         battery = ref;
       }
+      if (svcName === 'alarm' && propName === 'alarm' && !alarmProp) {
+        alarmProp = ref;
+      }
+      if ((svcName === 'alarm' || svcName === 'speaker') && propName === 'volume' && !volume) {
+        volume = ref;
+      }
+      if (propName === 'repeat-state' && !repeatState) repeatState = ref;
+      if (propName === 'door-state' && !doorState) doorState = ref;
+      if (propName === 'cloth-state' && !clothState) clothState = ref;
+      if (propName === 'mop-route' && !mopRoute) mopRoute = ref;
+      if ((propName === 'side-brush-life' || (svcName === 'brush-cleaner' && propName === 'brush-life-level')) && !sideBrushLife) {
+        sideBrushLife = ref;
+      }
+      if (propName === 'side-brush-hours' && !sideBrushHours) sideBrushHours = ref;
+      if (propName === 'main-brush-life' && !mainBrushLife) mainBrushLife = ref;
+      if (propName === 'main-brush-hours' && !mainBrushHours) mainBrushHours = ref;
+      if ((propName === 'hypa-life' || propName === 'filter-life-level') && !hypaLife) hypaLife = ref;
+      if ((propName === 'hypa-hours' || propName === 'filter-left-time') && !hypaHours) hypaHours = ref;
+      if (propName === 'mop-life' && !mopLife) mopLife = ref;
+      if (propName === 'mop-hours' && !mopHours) mopHours = ref;
+      if ((propName === 'cleaning-time' || propName === 'clean-time') && !cleaningTime) cleaningTime = ref;
+      if ((propName === 'cleaning-area' || propName === 'clean-area') && !cleaningArea) cleaningArea = ref;
+      if (propName === 'cur-map-id' && !curMapId) curMapId = ref;
+      if (propName === 'dnd-enable' && !dndEnable) dndEnable = ref;
+      if (propName === 'dnd-start-hour' && !dndStartHour) dndStartHour = ref;
+      if (propName === 'dnd-start-minute' && !dndStartMinute) dndStartMinute = ref;
+      if (propName === 'dnd-end-hour' && !dndEndHour) dndEndHour = ref;
+      if (propName === 'dnd-end-minute' && !dndEndMinute) dndEndMinute = ref;
+      if (propName === 'all-enable-count' && !orderCount) orderCount = ref;
 
       // Emiş gücü / fan seviyesi
       if (writable) {
@@ -756,6 +884,11 @@ export function parseMiotVacuumSpecJson(
       ) {
         locate = { siid, aiid };
       }
+      if (actName === 'set-notdisturb' && !setDnd) setDnd = { siid, aiid };
+      if (actName === 'get-map-list' && !getMapList) getMapList = { siid, aiid };
+      if (actName === 'get-map-room-list' && !getMapRoomList) getMapRoomList = { siid, aiid };
+      if (actName === 'start-room-sweep' && !startRoomSweep) startRoomSweep = { siid, aiid };
+      if (actName === 'set-room-clean' && !setRoomClean) setRoomClean = { siid, aiid };
     }
   }
 
@@ -777,6 +910,98 @@ export function parseMiotVacuumSpecJson(
     ...(pauseSweeping ? { pauseSweeping } : {}),
     ...(startCharge ? { startCharge } : {}),
     ...(locate ? { locate } : {}),
+    ...(alarmProp ? { alarmProp } : {}),
+    ...(volume ? { volume } : {}),
+    ...(fault ? { fault } : {}),
+    ...(repeatState ? { repeatState } : {}),
+    ...(doorState ? { doorState } : {}),
+    ...(clothState ? { clothState } : {}),
+    ...(mopRoute ? { mopRoute } : {}),
+    ...(sideBrushLife ? { sideBrushLife } : {}),
+    ...(sideBrushHours ? { sideBrushHours } : {}),
+    ...(mainBrushLife ? { mainBrushLife } : {}),
+    ...(mainBrushHours ? { mainBrushHours } : {}),
+    ...(hypaLife ? { hypaLife } : {}),
+    ...(hypaHours ? { hypaHours } : {}),
+    ...(mopLife ? { mopLife } : {}),
+    ...(mopHours ? { mopHours } : {}),
+    ...(cleaningTime ? { cleaningTime } : {}),
+    ...(cleaningArea ? { cleaningArea } : {}),
+    ...(curMapId ? { curMapId } : {}),
+    ...(dndEnable ? { dndEnable } : {}),
+    ...(dndStartHour ? { dndStartHour } : {}),
+    ...(dndStartMinute ? { dndStartMinute } : {}),
+    ...(dndEndHour ? { dndEndHour } : {}),
+    ...(dndEndMinute ? { dndEndMinute } : {}),
+    ...(setDnd ? { setDnd } : {}),
+    ...(getMapList ? { getMapList } : {}),
+    ...(getMapRoomList ? { getMapRoomList } : {}),
+    ...(startRoomSweep ? { startRoomSweep } : {}),
+    ...(setRoomClean ? { setRoomClean } : {}),
+    ...(orderCount ? { orderCount } : {}),
+  };
+}
+
+/**
+ * Daha önce kaydedilmiş `vacuum.json` şemasında eksik kalan genişletilmiş
+ * `szkj.vacuum.fc01eu` (Xiaomi S10T 2) sensör/eylem referanslarını tamamlar.
+ */
+export function enrichKnownVacuumSpec(spec: VacuumMiotSpec): VacuumMiotSpec {
+  if (spec.model !== 'szkj.vacuum.fc01eu') return spec;
+  return {
+    ...spec,
+    fault: spec.fault ?? { siid: 2, piid: 2 },
+    alarmProp: spec.alarmProp ?? { siid: 4, piid: 1, valueList: [{ value: 1, description: 'Play' }] },
+    volume: spec.volume ?? { siid: 4, piid: 2 },
+    repeatState: spec.repeatState ?? { siid: 7, piid: 1 },
+    doorState: spec.doorState ?? {
+      siid: 7,
+      piid: 3,
+      valueList: [
+        { value: 0, description: 'Empty' },
+        { value: 1, description: 'Dust Box' },
+        { value: 2, description: 'Water Box' },
+        { value: 3, description: 'Two-in-One Box' },
+      ],
+    },
+    clothState: spec.clothState ?? {
+      siid: 7,
+      piid: 4,
+      valueList: [
+        { value: 0, description: 'Empty' },
+        { value: 1, description: 'On' },
+      ],
+    },
+    mopRoute: spec.mopRoute ?? {
+      siid: 7,
+      piid: 7,
+      valueList: [
+        { value: 0, description: 'S' },
+        { value: 1, description: 'Y' },
+      ],
+    },
+    sideBrushLife: spec.sideBrushLife ?? { siid: 7, piid: 8 },
+    sideBrushHours: spec.sideBrushHours ?? { siid: 7, piid: 9 },
+    mainBrushLife: spec.mainBrushLife ?? { siid: 7, piid: 10 },
+    mainBrushHours: spec.mainBrushHours ?? { siid: 7, piid: 11 },
+    hypaLife: spec.hypaLife ?? { siid: 7, piid: 12 },
+    hypaHours: spec.hypaHours ?? { siid: 7, piid: 13 },
+    mopLife: spec.mopLife ?? { siid: 7, piid: 14 },
+    mopHours: spec.mopHours ?? { siid: 7, piid: 15 },
+    cleaningTime: spec.cleaningTime ?? { siid: 7, piid: 22 },
+    cleaningArea: spec.cleaningArea ?? { siid: 7, piid: 23 },
+    curMapId: spec.curMapId ?? { siid: 10, piid: 2 },
+    dndEnable: spec.dndEnable ?? { siid: 12, piid: 1 },
+    dndStartHour: spec.dndStartHour ?? { siid: 12, piid: 2 },
+    dndStartMinute: spec.dndStartMinute ?? { siid: 12, piid: 3 },
+    dndEndHour: spec.dndEndHour ?? { siid: 12, piid: 4 },
+    dndEndMinute: spec.dndEndMinute ?? { siid: 12, piid: 5 },
+    setDnd: spec.setDnd ?? { siid: 12, aiid: 1 },
+    getMapList: spec.getMapList ?? { siid: 10, aiid: 1 },
+    getMapRoomList: spec.getMapRoomList ?? { siid: 10, aiid: 13 },
+    startRoomSweep: spec.startRoomSweep ?? { siid: 2, aiid: 6 },
+    setRoomClean: spec.setRoomClean ?? { siid: 7, aiid: 3 },
+    orderCount: spec.orderCount ?? { siid: 8, piid: 18 },
   };
 }
 
@@ -1321,6 +1546,7 @@ export class HeySovraVacuumController {
   private readonly transport: MiioTransport;
   private readonly dnsLookupFn: (hostname: string) => Promise<string | null>;
   private readonly readArpTable: () => Promise<string>;
+  private readonly getXiaomiCloudAuth?: () => Promise<VacuumXiaomiCloudAuth | undefined>;
   private readonly now: () => number;
   private readonly logger?: Pick<Logger, 'info' | 'warn' | 'debug'>;
   private readonly qrSessions = new Map<string, QrPairingSession>();
@@ -1333,6 +1559,7 @@ export class HeySovraVacuumController {
     this.transport = deps.transport ?? createUdpMiioTransport();
     this.dnsLookupFn = deps.dnsLookupFn ?? defaultDnsLookup;
     this.readArpTable = deps.readArpTable ?? defaultReadArpTable;
+    this.getXiaomiCloudAuth = deps.getXiaomiCloudAuth;
     this.now = deps.now ?? Date.now;
     this.logger = deps.logger;
   }
@@ -1784,7 +2011,7 @@ export class HeySovraVacuumController {
   }
 
   private async ensureMiotSpec(config: VacuumStoredConfig): Promise<VacuumMiotSpec> {
-    if (config.miotSpec) return config.miotSpec;
+    if (config.miotSpec) return enrichKnownVacuumSpec(config.miotSpec);
     let model = config.model;
     if (!model) {
       try {
@@ -1802,7 +2029,9 @@ export class HeySovraVacuumController {
     const fetched = model
       ? await fetchMiotSpecForModel(model, this.fetchFn, this.now())
       : null;
-    const spec = fetched ?? buildDefaultMiotVacuumSpec(model || 'xiaomi.vacuum', this.now());
+    const spec = enrichKnownVacuumSpec(
+      fetched ?? buildDefaultMiotVacuumSpec(model || 'xiaomi.vacuum', this.now())
+    );
     const updated: VacuumStoredConfig = {
       ...config,
       ...(model ? { model } : {}),
@@ -1811,6 +2040,109 @@ export class HeySovraVacuumController {
     };
     await this.saveConfig(updated).catch(() => {});
     return spec;
+  }
+
+  private async fetchCloudCleaningHistory(config: VacuumStoredConfig): Promise<readonly string[]> {
+    if (!this.getXiaomiCloudAuth || !config.did) return [];
+    const auth = await this.getXiaomiCloudAuth().catch(() => undefined);
+    if (!auth) return [];
+    const server = config.server || 'in';
+    const nowSec = Math.floor(this.now() / 1000);
+    const twoWeeksAgo = nowSec - 14 * 86_400;
+    const [timeResp, areaResp, statusResp] = await Promise.all([
+      callXiaomiCloudEncrypted(this.fetchFn, auth, server, '/user/get_user_device_data', {
+        did: config.did,
+        type: 'prop',
+        key: '7.22',
+        time_start: twoWeeksAgo,
+        time_end: nowSec,
+        limit: 120,
+      }).catch(() => null),
+      callXiaomiCloudEncrypted(this.fetchFn, auth, server, '/user/get_user_device_data', {
+        did: config.did,
+        type: 'prop',
+        key: '7.23',
+        time_start: twoWeeksAgo,
+        time_end: nowSec,
+        limit: 120,
+      }).catch(() => null),
+      callXiaomiCloudEncrypted(this.fetchFn, auth, server, '/user/get_user_device_data', {
+        did: config.did,
+        type: 'prop',
+        key: '2.1',
+        time_start: twoWeeksAgo,
+        time_end: nowSec,
+        limit: 60,
+      }).catch(() => null),
+    ]);
+
+    const parseNum = (val: unknown): number | null => {
+      if (typeof val === 'number') return val;
+      if (typeof val === 'string') {
+        try {
+          const arr = JSON.parse(val) as unknown;
+          if (Array.isArray(arr) && typeof arr[0] === 'number') return arr[0];
+        } catch {
+          const n = Number(val);
+          if (Number.isFinite(n)) return n;
+        }
+      }
+      return null;
+    };
+
+    const rawTime = Array.isArray(timeResp?.result)
+      ? (timeResp.result as Array<{ time?: number; value?: unknown }>)
+      : [];
+    const rawArea = Array.isArray(areaResp?.result)
+      ? (areaResp.result as Array<{ time?: number; value?: unknown }>)
+      : [];
+    const rawStatus = Array.isArray(statusResp?.result)
+      ? (statusResp.result as Array<{ time?: number; value?: unknown }>)
+      : [];
+
+    // Ardışık temizlik dakikalık kayıtlarını (boşluk > 20 dk ise yeni oturum) özetle
+    const timePoints = rawTime
+      .map((r) => ({ sec: Number(r.time ?? 0), mins: parseNum(r.value) }))
+      .filter((p): p is { sec: number; mins: number } => p.sec > 0 && p.mins !== null && p.mins > 0)
+      .sort((a, b) => b.sec - a.sec);
+
+    const areaPoints = rawArea
+      .map((r) => ({ sec: Number(r.time ?? 0), area: parseNum(r.value) }))
+      .filter((p): p is { sec: number; area: number } => p.sec > 0 && p.area !== null && p.area >= 0);
+
+    const sessions: Array<{ endSec: number; mins: number; area?: number }> = [];
+    for (const pt of timePoints) {
+      const existing = sessions.find((s) => Math.abs(s.endSec - pt.sec) <= 3_600);
+      if (existing) {
+        if (pt.mins > existing.mins) existing.mins = pt.mins;
+        if (pt.sec > existing.endSec) existing.endSec = pt.sec;
+      } else {
+        sessions.push({ endSec: pt.sec, mins: pt.mins });
+      }
+    }
+    for (const sess of sessions) {
+      const nearAreas = areaPoints.filter((a) => Math.abs(a.sec - sess.endSec) <= 3_600);
+      if (nearAreas.length > 0) {
+        sess.area = Math.max(...nearAreas.map((a) => a.area));
+      }
+    }
+
+    if (sessions.length > 0) {
+      return sessions.slice(0, 8).map((s) => {
+        const ts = formatTurkishDateTime(s.endSec * 1000, this.now());
+        const areaStr = s.area !== undefined ? `, ${s.area} m²` : '';
+        return `${ts}: ${s.mins} dakika temizlik${areaStr}`;
+      });
+    }
+
+    // Yalnızca durum geçişleri varsa son durum değişikliklerini özetle
+    return rawStatus.slice(0, 6).flatMap((r) => {
+      const sec = Number(r.time ?? 0);
+      const code = parseNum(r.value);
+      if (sec <= 0 || code === null) return [];
+      const ts = formatTurkishDateTime(sec * 1000, this.now());
+      return [`${ts}: ${translateVacuumStatusDescription(undefined, code)}`];
+    });
   }
 
   private async runLegacyAction(
@@ -1879,6 +2211,33 @@ export class HeySovraVacuumController {
           ok: false,
           summary: 'Bu süpürge modelinde uzaktan paspas ayarı desteklenmiyor.',
         };
+      case 'inspect':
+      case 'consumables':
+      case 'history':
+      case 'rooms':
+      case 'clean_room':
+      case 'set_volume':
+      case 'set_repeat':
+      case 'set_mop_route':
+      case 'set_dnd': {
+        if (request.action === 'inspect' || request.action === 'consumables') {
+          const raw = await send('get_consumable').catch(() => null);
+          const c = (Array.isArray(raw) ? raw[0] : raw) as Record<string, unknown> | undefined;
+          if (c && typeof c === 'object') {
+            return {
+              ok: true,
+              summary: `Süpürge sarf malzeme özeti: ${JSON.stringify(c)}`,
+              data: c,
+            };
+          }
+          const st = await this.runLegacyAction(config, { action: 'status' });
+          return st;
+        }
+        return {
+          ok: false,
+          summary: 'Bu süpürge özelliği eski protokolde desteklenmiyor.',
+        };
+      }
     }
   }
 
@@ -1888,24 +2247,108 @@ export class HeySovraVacuumController {
     request: VacuumControlRequest
   ): Promise<VacuumControlResult> {
     const did = config.did || 'vacuum';
-    const callAction = (ref: VacuumMiotActionRef) =>
+    const callAction = (ref: VacuumMiotActionRef, inParams: unknown[] = []) =>
       this.transport.sendCommand(config.localIp, config.token, 'action', {
         did,
         siid: ref.siid,
         aiid: ref.aiid,
-        in: [],
+        in: inParams,
       });
-    const setProp = (siid: number, piid: number, value: number) =>
+    const setProp = (siid: number, piid: number, value: number | string | boolean) =>
       this.transport.sendCommand(config.localIp, config.token, 'set_properties', [
         { did, siid, piid, value },
       ]);
-    const getProps = (refs: ReadonlyArray<{ siid: number; piid: number }>) =>
-      this.transport.sendCommand(
-        config.localIp,
-        config.token,
-        'get_properties',
-        refs.map((r) => ({ did, siid: r.siid, piid: r.piid }))
+    const getPropsChunked = async (
+      refs: ReadonlyArray<{ siid: number; piid: number }>
+    ): Promise<Array<Record<string, unknown>>> => {
+      const out: Array<Record<string, unknown>> = [];
+      for (let i = 0; i < refs.length; i += 10) {
+        const chunk = refs.slice(i, i + 10);
+        try {
+          const raw = await this.transport.sendCommand(
+            config.localIp,
+            config.token,
+            'get_properties',
+            chunk.map((r) => ({ did, siid: r.siid, piid: r.piid }))
+          );
+          if (Array.isArray(raw)) {
+            out.push(...(raw as Array<Record<string, unknown>>));
+          }
+        } catch (err) {
+          const code = (err as { miioCode?: number })?.miioCode;
+          if (code === -32601 || code === -9999 || refs.length <= 2) {
+            throw err;
+          }
+        }
+      }
+      return out;
+    };
+    const findPropVal = (
+      list: readonly Record<string, unknown>[],
+      ref?: VacuumMiotPropRef
+    ): unknown => {
+      if (!ref) return undefined;
+      const item = list.find(
+        (entry) => entry.siid === ref.siid && entry.piid === ref.piid && entry.code === 0
       );
+      return item?.value;
+    };
+
+    const readMapsAndRooms = async (): Promise<{
+      maps: Array<{ id: number; name: string; cur?: boolean }>;
+      rooms: Array<{ id: number; name: string }>;
+      curMapId?: number;
+    }> => {
+      const maps: Array<{ id: number; name: string; cur?: boolean }> = [];
+      const rooms: Array<{ id: number; name: string }> = [];
+      let curMapId: number | undefined;
+      if (spec.curMapId) {
+        const curRaw = await getPropsChunked([spec.curMapId]);
+        const val = findPropVal(curRaw, spec.curMapId);
+        if (typeof val === 'number' && val > 0) curMapId = val;
+      }
+      if (spec.getMapList) {
+        const mRaw = (await callAction(spec.getMapList).catch(() => null)) as
+          | { out?: Array<{ value?: unknown }> }
+          | null;
+        const jsonStr = mRaw?.out?.[0]?.value;
+        if (typeof jsonStr === 'string') {
+          try {
+            const parsed = JSON.parse(jsonStr) as Array<{ id?: number; name?: string; cur?: boolean }>;
+            for (const m of parsed) {
+              if (typeof m.id === 'number') {
+                maps.push({ id: m.id, name: m.name || `Harita ${m.id}`, cur: m.cur });
+                if (m.cur && !curMapId) curMapId = m.id;
+              }
+            }
+          } catch {
+            // Yoksay.
+          }
+        }
+      }
+      if (!curMapId && maps.length > 0) {
+        curMapId = maps[0]!.id;
+      }
+      if (spec.getMapRoomList && curMapId) {
+        const rRaw = (await callAction(spec.getMapRoomList, [{ piid: 2, value: curMapId }]).catch(
+          () => null
+        )) as { out?: Array<{ value?: unknown }> } | null;
+        const jsonStr = rRaw?.out?.[0]?.value;
+        if (typeof jsonStr === 'string') {
+          try {
+            const parsed = JSON.parse(jsonStr) as Array<{ id?: number; name?: string }>;
+            for (const r of parsed) {
+              if (typeof r.id === 'number') {
+                rooms.push({ id: r.id, name: r.name || `Oda ${r.id}` });
+              }
+            }
+          } catch {
+            // Yoksay.
+          }
+        }
+      }
+      return { maps, rooms, ...(curMapId ? { curMapId } : {}) };
+    };
 
     switch (request.action) {
       case 'start': {
@@ -1929,11 +2372,400 @@ export class HeySovraVacuumController {
         return { ok: true, summary: 'Süpürgeyi şarja gönderdim.' };
       }
       case 'locate': {
-        if (!spec.locate) {
-          return { ok: false, summary: 'Bu süpürgede ses çıkarma komutu tanımlı değil.' };
+        if (spec.locate) {
+          await callAction(spec.locate);
+          return { ok: true, summary: 'Süpürgeden ses çıkardım.' };
         }
-        await callAction(spec.locate);
-        return { ok: true, summary: 'Süpürgeden ses çıkardım.' };
+        if (spec.alarmProp) {
+          const playVal = spec.alarmProp.valueList?.[0]?.value ?? 1;
+          await setProp(spec.alarmProp.siid, spec.alarmProp.piid, playVal);
+          return { ok: true, summary: 'Süpürgeden ses çıkardım.' };
+        }
+        return { ok: false, summary: 'Bu süpürgede ses çıkarma komutu tanımlı değil.' };
+      }
+      case 'set_volume': {
+        if (!spec.volume) {
+          return { ok: false, summary: 'Bu süpürgede ses seviyesi ayarı desteklenmiyor.' };
+        }
+        const rawVol = request.volume;
+        if (typeof rawVol !== 'number' || !Number.isFinite(rawVol)) {
+          return { ok: false, summary: 'Ses seviyesi için 0 ile 10 arasında bir sayı söyle.' };
+        }
+        const clamped = Math.max(0, Math.min(10, Math.round(rawVol)));
+        await setProp(spec.volume.siid, spec.volume.piid, clamped);
+        return {
+          ok: true,
+          summary:
+            clamped === 0
+              ? 'Süpürgenin sesli uyarılarını sessize aldım.'
+              : `Süpürgenin ses seviyesini ${clamped} olarak ayarladım.`,
+        };
+      }
+      case 'set_repeat': {
+        if (!spec.repeatState) {
+          return { ok: false, summary: 'Bu süpürgede çift geçiş temizleme ayarı bulunamadı.' };
+        }
+        const enable = request.enabled !== false;
+        await setProp(spec.repeatState.siid, spec.repeatState.piid, enable ? 1 : 0);
+        return {
+          ok: true,
+          summary: `Süpürgede çift geçiş (2x) temizleme ${enable ? 'açıldı' : 'kapatıldı'}.`,
+        };
+      }
+      case 'set_mop_route': {
+        if (!spec.mopRoute) {
+          return { ok: false, summary: 'Bu süpürgede paspas rotası ayarı bulunamadı.' };
+        }
+        const isY = request.mopRoute === 'y';
+        const targetVal =
+          spec.mopRoute.valueList?.find((v) =>
+            isY ? /^y$/i.test(v.description) : /^s$/i.test(v.description)
+          )?.value ?? (isY ? 1 : 0);
+        await setProp(spec.mopRoute.siid, spec.mopRoute.piid, targetVal);
+        return {
+          ok: true,
+          summary: `Süpürgenin paspas rotasını ${isY ? 'Y tipi (yoğun)' : 'S tipi (standart)'} olarak ayarladım.`,
+        };
+      }
+      case 'set_dnd': {
+        if (!spec.setDnd) {
+          return { ok: false, summary: 'Bu süpürgede rahatsız etme (DND) ayarı desteklenmiyor.' };
+        }
+        const dndRefs = [
+          spec.dndEnable,
+          spec.dndStartHour,
+          spec.dndStartMinute,
+          spec.dndEndHour,
+          spec.dndEndMinute,
+        ].filter((r): r is VacuumMiotPropRef => Boolean(r));
+        const current = dndRefs.length ? await getPropsChunked(dndRefs) : [];
+        const enable = request.enabled !== false ? 1 : 0;
+        const sh =
+          typeof request.dndStartHour === 'number'
+            ? Math.max(0, Math.min(23, Math.round(request.dndStartHour)))
+            : Number(findPropVal(current, spec.dndStartHour) ?? 22);
+        const sm =
+          typeof request.dndStartMinute === 'number'
+            ? Math.max(0, Math.min(59, Math.round(request.dndStartMinute)))
+            : Number(findPropVal(current, spec.dndStartMinute) ?? 0);
+        const eh =
+          typeof request.dndEndHour === 'number'
+            ? Math.max(0, Math.min(23, Math.round(request.dndEndHour)))
+            : Number(findPropVal(current, spec.dndEndHour) ?? 8);
+        const em =
+          typeof request.dndEndMinute === 'number'
+            ? Math.max(0, Math.min(59, Math.round(request.dndEndMinute)))
+            : Number(findPropVal(current, spec.dndEndMinute) ?? 0);
+        const tzOffsetSec = new Date().getTimezoneOffset() * 60;
+        await callAction(spec.setDnd, [
+          { piid: 1, value: enable },
+          { piid: 2, value: sh },
+          { piid: 3, value: sm },
+          { piid: 4, value: eh },
+          { piid: 5, value: em },
+          { piid: 6, value: tzOffsetSec },
+        ]);
+        const fmt = (h: number, m: number) => `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`;
+        return {
+          ok: true,
+          summary: enable
+            ? `Süpürgenin rahatsız etme modu ${fmt(sh, sm)}–${fmt(eh, em)} arasında açıldı.`
+            : 'Süpürgenin rahatsız etme modu kapatıldı.',
+        };
+      }
+      case 'rooms': {
+        const { maps, rooms } = await readMapsAndRooms();
+        const mapPart = maps.length
+          ? `Haritalar: ${maps.map((m) => `${m.name}${m.cur ? ' (aktif)' : ''}`).join(', ')}.`
+          : 'Kayıtlı harita bilgisi alınamadı.';
+        const roomPart = rooms.length
+          ? `Odalar: ${rooms.map((r) => `${r.name} (ID ${r.id})`).join(', ')}.`
+          : 'Haritada kayıtlı ayrı oda bulunamadı.';
+        return {
+          ok: true,
+          summary: `${mapPart} ${roomPart}`,
+          data: { maps, rooms },
+        };
+      }
+      case 'clean_room': {
+        const { rooms } = await readMapsAndRooms();
+        const wantedName = request.roomName?.trim().toLocaleLowerCase('tr-TR');
+        let targetRoom =
+          typeof request.roomId === 'number'
+            ? rooms.find((r) => r.id === request.roomId)
+            : undefined;
+        if (!targetRoom && wantedName) {
+          targetRoom = rooms.find((r) => r.name.toLocaleLowerCase('tr-TR') === wantedName) ??
+            rooms.find((r) => r.name.toLocaleLowerCase('tr-TR').includes(wantedName));
+        }
+        if (!targetRoom) {
+          const listStr = rooms.length
+            ? `Kayıtlı odalar: ${rooms.map((r) => r.name).join(', ')}.`
+            : 'Haritada isimlendirilmiş oda yok; Mi Home uygulamasından odaları ayırıp isimlendirebilirsin.';
+          return { ok: false, summary: `Bu isimde bir oda bulamadım. ${listStr}` };
+        }
+        if (spec.setRoomClean) {
+          await callAction(spec.setRoomClean, [
+            { piid: 24, value: JSON.stringify([targetRoom.id]) },
+            { piid: 25, value: 0 },
+            { piid: 26, value: 1 },
+          ]);
+          return { ok: true, summary: `Süpürgeyi ${targetRoom.name} odasını temizlemesi için başlattım.` };
+        }
+        if (spec.startRoomSweep) {
+          await callAction(spec.startRoomSweep, [{ piid: 10, value: JSON.stringify([targetRoom.id]) }]);
+          return { ok: true, summary: `Süpürgeyi ${targetRoom.name} odasını temizlemesi için başlattım.` };
+        }
+        return { ok: false, summary: 'Bu süpürgede oda bazlı temizlik komutu tanımlı değil.' };
+      }
+      case 'consumables': {
+        const refs = [
+          spec.mainBrushLife,
+          spec.mainBrushHours,
+          spec.sideBrushLife,
+          spec.sideBrushHours,
+          spec.hypaLife,
+          spec.hypaHours,
+          spec.mopLife,
+          spec.mopHours,
+        ].filter((r): r is VacuumMiotPropRef => Boolean(r));
+        if (refs.length === 0) {
+          return { ok: false, summary: 'Bu süpürgede sarf malzeme sensörleri tanımlı değil.' };
+        }
+        const list = await getPropsChunked(refs);
+        const fmtPart = (label: string, lifeRef?: VacuumMiotPropRef, hoursRef?: VacuumMiotPropRef) => {
+          const life = findPropVal(list, lifeRef);
+          const hours = findPropVal(list, hoursRef);
+          if (typeof life !== 'number' && typeof hours !== 'number') return null;
+          const parts: string[] = [];
+          if (typeof life === 'number') parts.push(`%${Math.round(life)}`);
+          if (typeof hours === 'number') parts.push(`${Math.round(hours)} saat kaldı`);
+          return `${label}: ${parts.join(' (')}${parts.length > 1 ? ')' : ''}`;
+        };
+        const items = [
+          fmtPart('Ana fırça', spec.mainBrushLife, spec.mainBrushHours),
+          fmtPart('Yan fırça', spec.sideBrushLife, spec.sideBrushHours),
+          fmtPart('HEPA filtre', spec.hypaLife, spec.hypaHours),
+          fmtPart('Paspas bezi', spec.mopLife, spec.mopHours),
+        ].filter((s): s is string => Boolean(s));
+        if (items.length === 0) {
+          return { ok: false, summary: 'Süpürge sarf malzeme bilgileri okunamadı.' };
+        }
+        return {
+          ok: true,
+          summary: `${config.name} sarf malzeme durumu — ${items.join(', ')}.`,
+          data: { consumables: items },
+        };
+      }
+      case 'history':
+      case 'inspect': {
+        const allRefs = [
+          spec.status,
+          spec.battery,
+          spec.fault,
+          spec.fanLevel,
+          spec.sweepMopType,
+          spec.waterLevel,
+          spec.repeatState,
+          spec.doorState,
+          spec.clothState,
+          spec.mopRoute,
+          spec.volume,
+          spec.mainBrushLife,
+          spec.mainBrushHours,
+          spec.sideBrushLife,
+          spec.sideBrushHours,
+          spec.hypaLife,
+          spec.hypaHours,
+          spec.mopLife,
+          spec.mopHours,
+          spec.cleaningTime,
+          spec.cleaningArea,
+          spec.dndEnable,
+          spec.dndStartHour,
+          spec.dndStartMinute,
+          spec.dndEndHour,
+          spec.dndEndMinute,
+          spec.orderCount,
+        ].filter((r): r is VacuumMiotPropRef => Boolean(r));
+
+        const [list, mapData, cloudHistory] = await Promise.all([
+          getPropsChunked(allRefs),
+          request.action === 'inspect' ? readMapsAndRooms().catch(() => ({ maps: [], rooms: [] })) : Promise.resolve({ maps: [], rooms: [] }),
+          this.fetchCloudCleaningHistory(config).catch(() => []),
+        ]);
+
+        const statusVal = findPropVal(list, spec.status);
+        const batteryVal = findPropVal(list, spec.battery);
+        const faultVal = findPropVal(list, spec.fault);
+        const fanVal = findPropVal(list, spec.fanLevel);
+        const mopVal = findPropVal(list, spec.sweepMopType);
+        const waterVal = findPropVal(list, spec.waterLevel);
+        const repeatVal = findPropVal(list, spec.repeatState);
+        const doorVal = findPropVal(list, spec.doorState);
+        const clothVal = findPropVal(list, spec.clothState);
+        const routeVal = findPropVal(list, spec.mopRoute);
+        const volVal = findPropVal(list, spec.volume);
+        const cleanMin = findPropVal(list, spec.cleaningTime);
+        const cleanArea = findPropVal(list, spec.cleaningArea);
+
+        const desc =
+          typeof statusVal === 'number'
+            ? spec.status?.valueList?.find((v) => v.value === statusVal)?.description
+            : undefined;
+        const stateTr = translateVacuumStatusDescription(desc, typeof statusVal === 'number' ? statusVal : undefined);
+
+        const lines: string[] = [`${config.name} (${config.model}) — Detaylı Durum:`];
+        lines.push(
+          `- Durum: ${stateTr}${typeof batteryVal === 'number' ? `, pil %${Math.round(batteryVal)}` : ''}`
+        );
+        if (typeof faultVal === 'number' && faultVal > 0 && faultVal !== 2105) {
+          lines.push(`- Hata kodu: ${faultVal}`);
+        }
+
+        const modeParts: string[] = [];
+        if (typeof fanVal === 'number') {
+          const d = spec.fanLevel?.valueList?.find((v) => v.value === fanVal)?.description;
+          const tr =
+            d && /silent|quiet/i.test(d)
+              ? 'sessiz'
+              : d && /standard/i.test(d)
+                ? 'standart'
+                : d && /medium|strong/i.test(d)
+                  ? 'güçlü/orta'
+                  : d && /turbo/i.test(d)
+                    ? 'turbo'
+                    : d ?? String(fanVal);
+          modeParts.push(`emiş gücü ${tr}`);
+        }
+        if (typeof mopVal === 'number') {
+          const d = spec.sweepMopType?.valueList?.find((v) => v.value === mopVal)?.description;
+          const tr =
+            d && /and|both/i.test(d)
+              ? 'süpürme ve paspas'
+              : d && /mop/i.test(d)
+                ? 'yalnızca paspas'
+                : 'yalnızca süpürme';
+          modeParts.push(`temizlik modu ${tr}`);
+        }
+        if (typeof waterVal === 'number') {
+          const d = spec.waterLevel?.valueList?.find((v) => v.value === waterVal)?.description;
+          const tr =
+            d && /low/i.test(d) ? 'düşük' : d && /high/i.test(d) ? 'yüksek' : 'orta';
+          modeParts.push(`su seviyesi ${tr}`);
+        }
+        if (typeof routeVal === 'number') {
+          modeParts.push(`paspas rotası ${routeVal === 1 ? 'Y tipi (yoğun)' : 'S tipi (standart)'}`);
+        }
+        if (typeof repeatVal === 'number') {
+          modeParts.push(`çift geçiş (2x) ${repeatVal === 1 ? 'açık' : 'kapalı'}`);
+        }
+        if (modeParts.length) lines.push(`- Aktif ayarlar: ${modeParts.join(', ')}`);
+
+        const attachParts: string[] = [];
+        if (typeof doorVal === 'number') {
+          const map: Record<number, string> = {
+            0: 'hazne takılı değil',
+            1: 'toz haznesi takılı',
+            2: 'su tankı takılı',
+            3: '2’si 1 arada toz/su haznesi takılı',
+          };
+          attachParts.push(map[doorVal] ?? `hazne kodu ${doorVal}`);
+        }
+        if (typeof clothVal === 'number') {
+          attachParts.push(clothVal === 1 ? 'paspas bezi takılı' : 'paspas bezi takılı değil');
+        }
+        if (typeof volVal === 'number') {
+          attachParts.push(`sesli uyarı seviyesi ${volVal}/10`);
+        }
+        if (attachParts.length) lines.push(`- Donanım & Ses: ${attachParts.join(', ')}`);
+
+        const consParts: string[] = [];
+        const addCons = (label: string, lRef?: VacuumMiotPropRef, hRef?: VacuumMiotPropRef) => {
+          const l = findPropVal(list, lRef);
+          const h = findPropVal(list, hRef);
+          if (typeof l === 'number') {
+            consParts.push(`${label} %${Math.round(l)}${typeof h === 'number' ? ` (${Math.round(h)} saat kaldı)` : ''}`);
+          }
+        };
+        addCons('Ana fırça', spec.mainBrushLife, spec.mainBrushHours);
+        addCons('Yan fırça', spec.sideBrushLife, spec.sideBrushHours);
+        addCons('HEPA filtre', spec.hypaLife, spec.hypaHours);
+        addCons('Paspas bezi', spec.mopLife, spec.mopHours);
+        if (consParts.length) lines.push(`- Sarf malzemeler: ${consParts.join(', ')}`);
+
+        if (typeof cleanMin === 'number' || typeof cleanArea === 'number') {
+          const parts: string[] = [];
+          if (typeof cleanMin === 'number') parts.push(`${cleanMin} dakika`);
+          if (typeof cleanArea === 'number') parts.push(`${cleanArea} m²`);
+          lines.push(`- Son temizlik ölçümü: ${parts.join(', ')}`);
+        }
+
+        const dndEn = findPropVal(list, spec.dndEnable);
+        const dndSh = findPropVal(list, spec.dndStartHour);
+        const dndSm = findPropVal(list, spec.dndStartMinute);
+        const dndEh = findPropVal(list, spec.dndEndHour);
+        const dndEm = findPropVal(list, spec.dndEndMinute);
+        if (typeof dndEn === 'number' || typeof dndEn === 'boolean') {
+          const pad = (n: unknown) => String(typeof n === 'number' ? n : 0).padStart(2, '0');
+          const dndActive = dndEn === 1 || dndEn === true;
+          lines.push(
+            `- Rahatsız etme (DND): ${dndActive ? 'açık' : 'kapalı'} (${pad(dndSh)}:${pad(dndSm)}–${pad(dndEh)}:${pad(dndEm)})`
+          );
+        }
+
+        const orderCnt = findPropVal(list, spec.orderCount);
+        if (typeof orderCnt === 'string' && orderCnt.trim()) {
+          let formattedOrder: string | null = orderCnt.trim();
+          if (formattedOrder.startsWith('[')) {
+            try {
+              const parsed = JSON.parse(formattedOrder) as unknown;
+              if (
+                Array.isArray(parsed) &&
+                parsed.length === 2 &&
+                typeof parsed[0] === 'number' &&
+                typeof parsed[1] === 'number'
+              ) {
+                formattedOrder =
+                  parsed[0] === 0 && parsed[1] === 0
+                    ? null
+                    : `${parsed[0]} kayıtlı (${parsed[1]} etkin)`;
+              }
+            } catch {
+              // ham değeri koru
+            }
+          }
+          if (formattedOrder) {
+            lines.push(`- Zamanlanmış temizlik kaydı: ${formattedOrder}`);
+          }
+        }
+
+        if (mapData.maps.length > 0 || mapData.rooms.length > 0) {
+          lines.push(
+            `- Harita & Odalar: ${mapData.maps.map((m) => m.name).join(', ') || 'Harita'} / Odalar: ${mapData.rooms.map((r) => r.name).join(', ') || 'yok'}`
+          );
+        }
+
+        if (cloudHistory.length > 0) {
+          lines.push(`- Son temizlik geçmişi:\n  ${cloudHistory.join('\n  ')}`);
+        }
+
+        if (request.action === 'inspect') {
+          lines.push(
+            '- Kullanılabilir kontroller: başlat, duraklat, durdur, şarja dön, ses çıkar/bul, emiş gücü (sessiz/standart/güçlü/turbo), paspas modu & su seviyesi, paspas rotası (S/Y), çift geçiş (2x), ses seviyesi (0-10), rahatsız etme saatleri, oda temizliği.'
+          );
+        }
+
+        return {
+          ok: true,
+          summary: lines.join('\n'),
+          data: {
+            state: stateTr,
+            battery: typeof batteryVal === 'number' ? Math.round(batteryVal) : null,
+            cleaningMinutes: typeof cleanMin === 'number' ? cleanMin : null,
+            cleaningArea: typeof cleanArea === 'number' ? cleanArea : null,
+          },
+        };
       }
       case 'status':
       case 'battery': {
@@ -1943,8 +2775,7 @@ export class HeySovraVacuumController {
         if (reqRefs.length === 0) {
           reqRefs.push({ key: 'status', siid: 2, piid: 1 }, { key: 'battery', siid: 3, piid: 1 });
         }
-        const raw = await getProps(reqRefs);
-        const list = Array.isArray(raw) ? (raw as Array<Record<string, unknown>>) : [];
+        const list = await getPropsChunked(reqRefs);
         let batteryVal: number | null = null;
         let statusVal: number | undefined;
         for (const item of list) {
