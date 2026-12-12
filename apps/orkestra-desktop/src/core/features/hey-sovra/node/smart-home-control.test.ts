@@ -251,6 +251,9 @@ describe('HeySovraSmartHomeController integrations', () => {
   });
 
   it('connects Haier hOn (2026 CIAM PKCE) and reports washer remaining time & remote-control guard', async () => {
+    let connection: string | undefined = 'CONNECTED';
+    let remote = '0';
+    let mode = '2';
     const fetchFn = vi.fn(async (url: string) => {
       if (url.includes('/ciam/authorize')) {
         return new Response(JSON.stringify({ session_id: 'sess-1' }), { status: 200 });
@@ -289,11 +292,13 @@ describe('HeySovraSmartHomeController integrations', () => {
         return new Response(
           JSON.stringify({
             payload: {
+              resultCode: '0',
+              lastConnEvent: { category: connection },
               shadow: {
                 parameters: {
-                  machMode: { parNewVal: '2' },
+                  machMode: { parNewVal: mode },
                   remainingTimeMM: { parNewVal: '42' },
-                  remoteCtrValid: { parNewVal: '0' },
+                  remoteCtrValid: { parNewVal: remote },
                 },
               },
             },
@@ -321,6 +326,22 @@ describe('HeySovraSmartHomeController integrations', () => {
     const pause = await controller.execute({ target: 'washer', action: 'pause' });
     expect(pause.ok).toBe(false);
     expect(pause.summary).toContain('uzaktan kontrol');
+    remote = '1';
+    const live = await controller.execute({ target: 'dryer', action: 'status' });
+    expect(live.summary).toContain('uzaktan kontrol açık');
+    connection = 'DISCONNECTED';
+    const stale = await controller.execute({ target: 'washer', action: 'status' });
+    expect(stale.summary).toContain('Çamaşır makinesi çevrimdışı');
+    expect(stale.summary).not.toContain('42 dakika');
+    expect(stale.summary).not.toContain('çalışıyor');
+    expect((await controller.execute({ target: 'washer', action: 'start' })).ok).toBe(false);
+    mode = '7';
+    const finished = await controller.execute({ target: 'dryer', action: 'status' });
+    expect(finished.summary).toContain('çevrimdışı');
+    expect(finished.summary).toContain('Son kayıtlı program tamamlandı');
+    connection = undefined;
+    expect((await controller.execute({ target: 'dryer', action: 'start' })).ok).toBe(false);
+    expect(vi.mocked(fetchFn).mock.calls.some(([url]) => String(url).includes('/commands/v1/send'))).toBe(false);
   });
 
   it('does not mark an empty hOn account as paired', async () => {

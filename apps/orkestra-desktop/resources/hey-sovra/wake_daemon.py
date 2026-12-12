@@ -28,6 +28,9 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
+# İmzalı uygulama paketine ses modülünün önbelleğini yazma.
+sys.dont_write_bytecode = True
+
 SAMPLE_RATE = 16000
 FRAME_MS = 100
 FRAME_SAMPLES = int(SAMPLE_RATE * FRAME_MS / 1000)

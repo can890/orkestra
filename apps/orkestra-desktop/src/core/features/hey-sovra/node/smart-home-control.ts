@@ -3421,6 +3421,10 @@ export class HeySovraSmartHomeController {
     dev: StoredHaierDevice,
     req: SmartHomeControlRequest
   ): Promise<SmartHomeControlResult> {
+    const label =
+      dev.kind === 'washer' ? 'Çamaşır makinesi' :
+      dev.kind === 'dryer' ? 'Kurutma makinesi' :
+      dev.kind === 'dishwasher' ? 'Bulaşık makinesi' : dev.name;
     try {
       const cfg = await this.ensureHaierTokens(cfgRaw);
       const headers = {
@@ -3444,8 +3448,9 @@ export class HeySovraSmartHomeController {
       const ctxJson = ctxRes.ok
         ? ((await ctxRes.json()) as {
             payload?: {
+              resultCode?: string | number;
+              lastConnEvent?: { category?: string };
               shadow?: { parameters?: Record<string, { parNewVal?: string | number }> };
-              activity?: { attributes?: Record<string, unknown> };
             };
           })
         : null;
@@ -3455,10 +3460,25 @@ export class HeySovraSmartHomeController {
         return val !== undefined && val !== null ? String(val) : '';
       };
 
-      if (!ctxJson?.payload?.shadow || !readParam('machMode')) {
-        return { ok: false, summary: `${dev.name} durumuna erişilemiyor. Komut gönderilmedi.` };
+      const payload = ctxJson?.payload;
+      if (!payload || (payload.resultCode != null && String(payload.resultCode) !== '0')) {
+        return { ok: false, summary: `${label} için hOn durum bilgisi alınamadı.` };
       }
-      const machMode = Number(readParam('machMode'));
+      // hOn, bağlantı kesildikten sonra da son program verilerini döndürüyor.
+      const connection = payload.lastConnEvent?.category?.trim().toUpperCase();
+      const machMode = readParam('machMode') ? Number(readParam('machMode')) : null;
+      if (connection !== 'CONNECTED') {
+        const offline = connection === 'DISCONNECTED';
+        const info = offline ? `${label} çevrimdışı.` : `${label} için canlı bağlantı doğrulanamadı.`;
+        if (req.action !== 'status') return { ok: false, summary: info + ' Komut gönderilmedi.' };
+        return {
+          ok: offline,
+          summary: info + (machMode === 7 ? ' Son kayıtlı program tamamlandı.' : ''),
+        };
+      }
+      if (machMode === null || !Number.isInteger(machMode)) {
+        return { ok: false, summary: `${label} için program durumu alınamadı.` };
+      }
       const remMinutes = Number(readParam('remainingTimeMM') || '0');
       const remoteValid = readParam('remoteCtrValid');
 
@@ -3473,29 +3493,28 @@ export class HeySovraSmartHomeController {
           6: 'hata durumunda',
           7: 'bitti',
         };
-        const stateTr = modeMap[machMode] ?? 'hazır';
-        const parts = [`${dev.name} şu an ${stateTr}`];
+        const stateTr = modeMap[machMode] ?? 'bağlı, program durumu bilinmiyor';
+        const parts = [machMode === 7 ? `${label} programı tamamlandı` : `${label} şu an ${stateTr}`];
         if ((machMode === 2 || machMode === 3) && remMinutes > 0) {
           parts.push(`kalan süre yaklaşık ${formatRemainingTr(remMinutes)}`);
         }
-        if (remoteValid !== '1') {
-          parts.push('uzaktan kontrol makineden kapalı');
-        }
+        parts.push(remoteValid === '1' ? 'uzaktan kontrol açık' :
+          remoteValid === '0' ? 'uzaktan kontrol kapalı' : 'uzaktan kontrol izni doğrulanamadı');
         return { ok: true, summary: `${parts.join(', ')}.` };
       }
 
       if (remoteValid !== '1') {
         return {
           ok: false,
-          summary: `${dev.name} üzerinde uzaktan kontrol düğmesi açık değil; makineden uzaktan kontrolü açarsan komutu uygulayabilirim.`,
+          summary: `${label} için uzaktan kontrol izni yok. Makinenin panelinden uzaktan kontrolü aç.`,
         };
       }
 
       const cmdMap: Partial<Record<SmartHomeActionKind, { cmd: string; tr: string }>> = {
-        start: { cmd: 'startProgram', tr: 'başlatıldı' },
-        pause: { cmd: 'pauseProgram', tr: 'duraklatıldı' },
-        resume: { cmd: 'resumeProgram', tr: 'devam ettirildi' },
-        stop: { cmd: 'stopProgram', tr: 'durduruldu' },
+        start: { cmd: 'startProgram', tr: 'başlatma' },
+        pause: { cmd: 'pauseProgram', tr: 'duraklatma' },
+        resume: { cmd: 'resumeProgram', tr: 'devam' },
+        stop: { cmd: 'stopProgram', tr: 'durdurma' },
       };
       const chosen = cmdMap[req.action];
       if (!chosen) {
@@ -3533,7 +3552,7 @@ export class HeySovraSmartHomeController {
         ? ((await sendRes.json()) as { payload?: { resultCode?: string } })
         : null;
       if (sendJson?.payload?.resultCode === '0') {
-        return { ok: true, summary: `${dev.name} ${chosen.tr}.` };
+        return { ok: true, summary: `hOn, ${label.toLocaleLowerCase('tr-TR')} için ${chosen.tr} komutunu kabul etti.` };
       }
       return {
         ok: false,
