@@ -202,6 +202,7 @@ describe('colabComputePolicy', () => {
         expect(guidance).toContain('Google Colab compute server is ACTIVE');
         expect(guidance).toContain('MANDATORY OFFLOAD RULE');
         expect(guidance).toContain('PARALLEL EXECUTION (NO QUEUING)');
+        expect(guidance).toContain('shuts it down 10 min after its jobs finish');
         expect(guidance).toContain('colab_project_run');
         expect(guidance).toContain('Run EVERY shell command on Colab');
         expect(guidance).toContain('orkestra-colab');

@@ -34,6 +34,7 @@ import {
   getPrimaryColabWorkspaceId,
   isMainSharedAsWork,
   listColabWorkSlots,
+  pushIdleConfigToWorkSlots,
   refreshColabWorkSlotsHardware,
   resolveColabComputeTarget,
   resolveColabWorkspaceRef,
@@ -390,5 +391,35 @@ describe('live hardware refresh for work slots', () => {
       deps: { inspectHardware, now: () => clock },
     });
     expect(inspectHardware).toHaveBeenCalledTimes(2);
+  });
+
+  it('caps computeIdleTimeoutMinutes at 10m for auto-scaled work slots in pushIdleConfigToWorkSlots', async () => {
+    isolate({ phase: 'stopped' });
+    openSlot('sovra-is', 'L4');
+    writeColabWorkSlotStatus(
+      {
+        active: true,
+        phase: 'running',
+        session: 'sovra-yedek-1',
+        machine: 'L4',
+        autoScaled: true,
+      },
+      'sovra-yedek-1'
+    );
+
+    const pushGuardianConfig = vi.fn(async () => true);
+    await pushIdleConfigToWorkSlots(
+      { computeIdleTimeoutMinutes: 120, aiIdleTimeoutMinutes: 120 },
+      { pushGuardianConfig }
+    );
+
+    expect(pushGuardianConfig).toHaveBeenCalledWith(expect.any(String), 'sovra-is', {
+      computeIdleTimeoutMinutes: 120,
+      aiIdleTimeoutMinutes: 120,
+    });
+    expect(pushGuardianConfig).toHaveBeenCalledWith(expect.any(String), 'sovra-yedek-1', {
+      computeIdleTimeoutMinutes: 10,
+      aiIdleTimeoutMinutes: 120,
+    });
   });
 });

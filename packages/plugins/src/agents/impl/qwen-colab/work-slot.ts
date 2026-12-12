@@ -38,6 +38,7 @@ import {
 } from './ssh';
 import { ensureColabToolbox, startColabToolbox } from './toolbox';
 import {
+  AUTO_SCALE_IDLE_TIMEOUT_MINUTES,
   COLAB_MAIN_WORKSPACE_ID,
   COLAB_WORK_SESSION,
   MAX_COLAB_WORK_SLOTS,
@@ -705,16 +706,34 @@ export async function refreshColabWorkSlot(): Promise<ColabWorkSlotStatus> {
 }
 
 /** Otomatik kapanma ayarı değişince tüm açık çalışma alanlarına yeni süreleri gönderir. */
-export async function pushIdleConfigToWorkSlots(config: {
-  computeIdleTimeoutMinutes: number;
-  aiIdleTimeoutMinutes: number;
-}): Promise<void> {
+export async function pushIdleConfigToWorkSlots(
+  config: {
+    computeIdleTimeoutMinutes: number;
+    aiIdleTimeoutMinutes: number;
+  },
+  deps?: {
+    pushGuardianConfig?: typeof pushColabVmGuardianConfigViaSsh;
+  }
+): Promise<void> {
+  const pushGuardianConfig = deps?.pushGuardianConfig ?? pushColabVmGuardianConfigViaSsh;
   await Promise.all(
     listColabWorkSlots()
       .filter((s) => s.active)
-      .map((s) =>
-        pushColabVmGuardianConfigViaSsh(workBinary(s.account), s.session, config).catch(() => false)
-      )
+      .map((s) => {
+        const effectiveConfig =
+          s.autoScaled === true
+            ? {
+                ...config,
+                computeIdleTimeoutMinutes: Math.min(
+                  config.computeIdleTimeoutMinutes,
+                  AUTO_SCALE_IDLE_TIMEOUT_MINUTES
+                ),
+              }
+            : config;
+        return pushGuardianConfig(workBinary(s.account), s.session, effectiveConfig).catch(
+          () => false
+        );
+      })
   );
 }
 

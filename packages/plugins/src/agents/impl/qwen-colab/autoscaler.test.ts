@@ -386,7 +386,12 @@ describe('Colab autoscaler routing, burst launch, project deps & idle reaper', (
     expect(runCommand).toHaveBeenCalledTimes(1);
   });
 
-  it('reaps idle auto-scaled slots only after all local and remote jobs finish and grace expires, never manual slots', async () => {
+  it('uses a single 10-minute post-job idle timeout for both local reaper and VM guardian', () => {
+    expect(AUTO_SCALE_VM_GUARD_IDLE_MINUTES).toBe(10);
+    expect(AUTO_SCALE_IDLE_GRACE_MS).toBe(10 * 60_000);
+  });
+
+  it('reaps idle auto-scaled slots only after all local and remote jobs finish and 10m grace expires, never manual slots', async () => {
     let clock = 1_700_000_000_000;
     const manual = slot({ id: 'sovra-is', session: 'sovra-is', autoScaled: false, startedAt: clock });
     const burst = slot({
@@ -403,43 +408,172 @@ describe('Colab autoscaler routing, burst launch, project deps & idle reaper', (
       return defaultColabWorkSlotStatus(id);
     });
     const refreshStatus = vi.fn(async () => undefined);
+    const refreshWorkSlots = vi.fn(async () => []);
 
-    // Henüz grace süresi dolmadı -> kapanmaz.
-    clock += 30_000;
+    // 9 dakika boşta: 10 dk dolmadığı için henüz kapanmaz.
+    clock += 9 * 60_000;
     expect(
       await reapIdleColabAutoScaledSlots({
         now: () => clock,
-        inspectRemoteActivity: async () => ({ activeJobs: 0, lastActivityAt: clock - 30_000 }),
+        inspectRemoteActivity: async () => ({ activeJobs: 0, lastActivityAt: clock - 9 * 60_000 }),
         stopWorkSlot,
+        refreshWorkSlots,
         refreshStatus,
       })
     ).toEqual([]);
     expect(stopWorkSlot).not.toHaveBeenCalled();
 
-    // Uzak arka plan işi sürerken grace geçmiş olsa bile kapanmaz.
-    clock += AUTO_SCALE_IDLE_GRACE_MS + 10_000;
+    // Uzak arka plan işi sürerken 10 dk geçmiş olsa bile kapanmaz.
+    clock += 2 * 60_000;
     expect(
       await reapIdleColabAutoScaledSlots({
         now: () => clock,
         inspectRemoteActivity: async () => ({ activeJobs: 1, lastActivityAt: clock }),
         stopWorkSlot,
+        refreshWorkSlots,
         refreshStatus,
       })
     ).toEqual([]);
     expect(stopWorkSlot).not.toHaveBeenCalled();
 
-    // Uzak iş bittikten sonra grace dolunca yalnız otomatik yedek makine kapanır; manuel kalır.
+    // Uzak iş bittikten 9 dakika sonra hâlâ kapanmaz.
     const finishedAt = clock;
-    clock += AUTO_SCALE_IDLE_GRACE_MS + 5_000;
+    clock += 9 * 60_000;
+    expect(
+      await reapIdleColabAutoScaledSlots({
+        now: () => clock,
+        inspectRemoteActivity: async () => ({ activeJobs: 0, lastActivityAt: finishedAt }),
+        stopWorkSlot,
+        refreshWorkSlots,
+        refreshStatus,
+      })
+    ).toEqual([]);
+    expect(stopWorkSlot).not.toHaveBeenCalled();
+
+    // Uzak iş bittikten >= 10 dakika sonra yalnız otomatik yedek makine kapanır; manuel kalır.
+    clock += 60_000;
     const stopped = await reapIdleColabAutoScaledSlots({
       now: () => clock,
       inspectRemoteActivity: async () => ({ activeJobs: 0, lastActivityAt: finishedAt }),
       stopWorkSlot,
+      refreshWorkSlots,
       refreshStatus,
     });
     expect(stopped).toEqual(['sovra-yedek-1']);
     expect(stopWorkSlot).toHaveBeenCalledTimes(1);
     expect(stopWorkSlot).toHaveBeenCalledWith('sovra-yedek-1');
     expect(refreshStatus).toHaveBeenCalledTimes(1);
+  });
+
+  it('preserves accumulated idleSince across temporary primary bottleneck pressure so burst worker reaps immediately once pressure clears', async () => {
+    let clock = 1_700_000_000_000;
+    const manual = slot({ id: 'sovra-is', session: 'sovra-is', autoScaled: false, startedAt: clock });
+    const burst = slot({
+      id: 'sovra-yedek-1',
+      session: 'sovra-yedek-1',
+      machine: 'L4',
+      autoScaled: true,
+      startedAt: clock,
+    });
+    writeColabWorkSlots({ defaultId: 'sovra-is', slots: [manual, burst] });
+
+    const stopWorkSlot = vi.fn(async (id: string) => {
+      writeColabWorkSlotStatus({ active: false, phase: 'stopped', autoScaled: false }, id);
+      return defaultColabWorkSlotStatus(id);
+    });
+    const refreshStatus = vi.fn(async () => undefined);
+    const refreshWorkSlots = vi.fn(async () => []);
+
+    // İlk kontrolde uzak son aktivite null ise idleSince bu ana (t = 10 dk) kaydedilir.
+    clock += AUTO_SCALE_IDLE_GRACE_MS;
+    expect(
+      await reapIdleColabAutoScaledSlots({
+        now: () => clock,
+        inspectRemoteActivity: async () => ({ activeJobs: 0, lastActivityAt: null }),
+        stopWorkSlot,
+        refreshWorkSlots,
+        refreshStatus,
+      })
+    ).toEqual([]);
+    expect(stopWorkSlot).not.toHaveBeenCalled();
+
+    // Birincil makine geçici olarak darboğaza girer (2 ağır komut).
+    trackColabSessionOpStart('sovra-is', 'pnpm exec nx build @orkestra/plugins', clock);
+    trackColabSessionOpStart('sovra-is', 'pnpm exec vitest run', clock);
+
+    clock += 6 * 60_000;
+    expect(
+      await reapIdleColabAutoScaledSlots({
+        now: () => clock,
+        inspectRemoteActivity: async () => ({ activeJobs: 0, lastActivityAt: null }),
+        stopWorkSlot,
+        refreshWorkSlots,
+        refreshStatus,
+      })
+    ).toEqual([]);
+    expect(stopWorkSlot).not.toHaveBeenCalled();
+
+    // Birincil baskı kalkınca ve toplam boşta süresi >= 10 dk olunca yeniden 10 dk beklemeden anında kapanır.
+    trackColabSessionOpEnd('sovra-is', 'pnpm exec nx build @orkestra/plugins', clock);
+    trackColabSessionOpEnd('sovra-is', 'pnpm exec vitest run', clock);
+
+    clock += 4 * 60_000;
+    const stopped = await reapIdleColabAutoScaledSlots({
+      now: () => clock,
+      inspectRemoteActivity: async () => ({ activeJobs: 0, lastActivityAt: null }),
+      stopWorkSlot,
+      refreshWorkSlots,
+      refreshStatus,
+    });
+    expect(stopped).toEqual(['sovra-yedek-1']);
+    expect(stopWorkSlot).toHaveBeenCalledTimes(1);
+  });
+
+  it('reconciles work slots via refreshWorkSlots when SSH returns null after >= 10m idle without force-stopping a potentially live job', async () => {
+    let clock = 1_700_000_000_000;
+    const burst = slot({
+      id: 'sovra-yedek-1',
+      session: 'sovra-yedek-1',
+      machine: 'L4',
+      autoScaled: true,
+      startedAt: clock,
+    });
+    writeColabWorkSlots({ defaultId: 'sovra-yedek-1', slots: [burst] });
+
+    const stopWorkSlot = vi.fn(async (id: string) => defaultColabWorkSlotStatus(id));
+    const refreshStatus = vi.fn(async () => undefined);
+    const refreshWorkSlots = vi.fn(async () => {
+      writeColabWorkSlotStatus({ active: false, phase: 'stopped', autoScaled: false }, 'sovra-yedek-1');
+      return [];
+    });
+
+    // 10 dk dolmadan SSH sorgusu bile yapılmaz ve refreshWorkSlots tetiklenmez.
+    clock += 9 * 60_000;
+    expect(
+      await reapIdleColabAutoScaledSlots({
+        now: () => clock,
+        inspectRemoteActivity: async () => null,
+        stopWorkSlot,
+        refreshWorkSlots,
+        refreshStatus,
+      })
+    ).toEqual([]);
+    expect(refreshWorkSlots).not.toHaveBeenCalled();
+    expect(stopWorkSlot).not.toHaveBeenCalled();
+
+    // >= 10 dk boşta kalınca SSH null dönerse (ör. VM içi 10 dk bekçisi zaten kapattıysa)
+    // stopWorkSlot zorlamadan refreshWorkSlots ile durumu eşitler.
+    clock += 60_000;
+    expect(
+      await reapIdleColabAutoScaledSlots({
+        now: () => clock,
+        inspectRemoteActivity: async () => null,
+        stopWorkSlot,
+        refreshWorkSlots,
+        refreshStatus,
+      })
+    ).toEqual([]);
+    expect(refreshWorkSlots).toHaveBeenCalledTimes(1);
+    expect(stopWorkSlot).not.toHaveBeenCalled();
   });
 });

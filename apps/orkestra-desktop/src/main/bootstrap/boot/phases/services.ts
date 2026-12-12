@@ -12,7 +12,13 @@ import {
   LOCAL_HOST_REF,
   type HostRef,
 } from '@orkestra/core/primitives/host/api';
-import { startColabWatchdog } from '@orkestra/plugins/agents';
+import {
+  ensureColabAutoScaleReaperRunning,
+  listColabWorkSlots,
+  reapIdleColabAutoScaledSlots,
+  startColabWatchdog,
+  stopColabAutoScaleReaper,
+} from '@orkestra/plugins/agents';
 import { integrationPluginRegistry } from '@orkestra/plugins/integrations';
 import { err, ok } from '@orkestra/shared';
 import { runWithTimeout } from '@orkestra/shared/scheduling';
@@ -736,6 +742,9 @@ export async function bootServices(
     createSystemSink: createSystemNotificationSink,
   });
   const stopColabWatchdog = startColabWatchdog({
+    deps: {
+      reapAutoScaled: () => reapIdleColabAutoScaledSlots(),
+    },
     onAutoStop: ({ kind, reason }) => {
       const isAiStop = kind === 'stop_ai';
       notificationService.publish({
@@ -749,8 +758,14 @@ export async function bootServices(
       });
     },
   });
+  if (
+    listColabWorkSlots().some((s) => s.autoScaled === true && (s.active || s.phase === 'starting'))
+  ) {
+    ensureColabAutoScaleReaperRunning();
+  }
   appScope.add(() => {
     stopColabWatchdog();
+    stopColabAutoScaleReaper();
   });
   const legacyAccountImports = new LegacyAccountImports(db, plaintextSecrets, log);
   const legacyIntegrationAccounts = new LegacyIntegrationAccountsMigration(

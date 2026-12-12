@@ -340,6 +340,7 @@ describe('ColabComputeAgentTools', () => {
       expect(desc.instructions).toContain('colab_exec');
       expect(desc.instructions).toContain('colab_project_run');
       expect(desc.instructions).toContain('PARALLEL EXECUTION (NO QUEUING)');
+      expect(desc.instructions).toContain('closes it 10 min after its jobs finish');
       expect(desc.instructions).toContain('colab_ai_control');
       expect(desc.instructions).toContain('2 hours');
       expect(desc.instructions).toContain('up to 12 hours');
