@@ -9,7 +9,6 @@ vi.mock('@core/features/projects/api/browser/stores/project-selectors', () => ({
 }));
 vi.mock('@core/features/conversations/api/browser/stores/conversation-registry', () => ({
   conversationRegistry: {
-    onRebindProject: vi.fn(),
     get: () => ({ conversations: new Map([['c1', { data: { type: state.type } }]]) }),
     onRebindProject: vi.fn(),
   },
