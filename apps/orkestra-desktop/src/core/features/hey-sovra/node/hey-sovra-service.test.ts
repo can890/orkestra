@@ -2700,8 +2700,11 @@ describe('HeySovraService', () => {
       'assert gate.feed(f, 0.14, 0.004) is None',
       'assert gate.feed(f, 0.15, 0.004) is None',
       'assert gate.feed(f, 0.16, 0.004) is None',
-      'out = None',
-      'for _ in range(5): out = out or gate.feed(f, 0.01, 0.004)',
+      'assert gate.high_frames == 3',
+      'for _ in range(12): assert gate.feed(f, 0.01, 0.004) is None',
+      'for _ in range(40): assert gate.feed(f, 0.14, 0.004) is None',
+      'for _ in range(21): assert gate.feed(f, 0.01, 0.004) is None',
+      'out = gate.feed(f, 0.01, 0.004)',
       'assert out is not None and len(out) >= 3',
       'print(json.dumps({"ok": True, "captured": len(out)}))',
     ].join('\n');
@@ -3372,7 +3375,8 @@ describe('HeySovraService "yalnızca benim sesim"', () => {
   it('telefon/saat uyanma sesi sahibin değilse hakemliğe girmez, sahibinse kilit bilgisini döner', async () => {
     const { service, daemon } = createSpeakerService({ enrolled: true });
     await service.setSettings({ speakerLockEnabled: true });
-    const pcm = 'AAAAAAAAAAAAAAAAAAAAAA==';
+    const wake = Buffer.alloc(38_400, 8);
+    const pcm = Buffer.concat([Buffer.alloc(12_800), wake, Buffer.alloc(64_000, 2)]).toString('base64');
 
     const rejected = await service.claimWake({
       channel: 'mobile',
@@ -3382,6 +3386,7 @@ describe('HeySovraService "yalnızca benim sesim"', () => {
       pcm16Base64: pcm,
     });
     expect(rejected).toMatchObject({ granted: false, speakerRejected: true, speakerLockEnabled: true });
+    expect(daemon.verifySpeaker).toHaveBeenCalledWith(wake, SPEAKER_LOCK_THRESHOLDS.normal);
 
     daemon.verifySpeaker.mockResolvedValueOnce({ checked: true, verified: true, score: 0.7 });
     const granted = await service.claimWake({
@@ -3407,24 +3412,23 @@ describe('HeySovraService "yalnızca benim sesim"', () => {
     service.dispose();
   });
 
-  it('cihazda yazıya çevrilen komut sahibin sesi değilse cevap üretmez', async () => {
-    const { service, router } = createSpeakerService({ enrolled: true });
+  it('eski istemci komutla birlikte ses gönderse de kimliği tekrar kontrol etmez', async () => {
+    const { service, daemon, router } = createSpeakerService({ enrolled: true });
+    router.route.mockResolvedValue({ text: 'Peki' });
     await service.setSettings({ speakerLockEnabled: true });
     const out = await service.sendMessage({
-      text: 'televizyonu kapat',
+      text: 'bir şey söyle',
       source: 'wake-mobile',
       device: 'phone',
       voicePcm16Base64: 'AAAAAAAAAAAAAAAAAAAAAA==',
     });
-    expect(out.speakerRejected).toBe(true);
-    expect(out.message.text).toBe('');
-    expect(router.route).not.toHaveBeenCalled();
-    expect(out.state.messages.some((m) => m.text === 'televizyonu kapat')).toBe(false);
+    expect(out.speakerRejected).toBeUndefined();
+    expect(daemon.verifySpeaker).not.toHaveBeenCalled();
     service.dispose();
   });
 
-  it('telefondan gelen ses klibi sahibin değilse çözümlenmez', async () => {
-    const { service } = createSpeakerService({ enrolled: true });
+  it('saatten gelen komutu tekrar kimlik kontrolünden geçirmez', async () => {
+    const { service, daemon } = createSpeakerService({ enrolled: true });
     await service.setSettings({ speakerLockEnabled: true });
     const out = await service.processVoiceClip({
       pcm16Base64: 'AAAAAAAAAAAAAAAAAAAAAA==',
@@ -3432,11 +3436,12 @@ describe('HeySovraService "yalnızca benim sesim"', () => {
       source: 'wake-mobile',
       device: 'watch',
     });
-    expect(out).toMatchObject({ transcript: '', wakeDetected: false, speakerRejected: true });
+    expect(out.speakerRejected).toBeUndefined();
+    expect(daemon.verifySpeaker).not.toHaveBeenCalled();
     service.dispose();
   });
 
-  it('masaüstü ses klipleri (desktop ve wake-mac) kilit açıkken sahibin sesi değilse reddedilir', async () => {
+  it('masaüstünde yalnızca uyandırma örneğini kontrol eder', async () => {
     const { service, daemon } = createSpeakerService({ enrolled: true });
     await service.setSettings({ speakerLockEnabled: true });
 
@@ -3445,7 +3450,7 @@ describe('HeySovraService "yalnızca benim sesim"', () => {
       mode: 'command',
       source: 'desktop',
     });
-    expect(desktopOut).toMatchObject({ transcript: '', wakeDetected: false, speakerRejected: true });
+    expect(desktopOut.speakerRejected).toBeUndefined();
 
     const wakeMacOut = await service.processVoiceClip({
       pcm16Base64: 'AAAAAAAAAAAAAAAAAAAAAA==',
@@ -3453,7 +3458,7 @@ describe('HeySovraService "yalnızca benim sesim"', () => {
       source: 'wake-mac',
     });
     expect(wakeMacOut).toMatchObject({ transcript: '', wakeDetected: false, speakerRejected: true });
-    expect(daemon.verifySpeaker).toHaveBeenCalledTimes(2);
+    expect(daemon.verifySpeaker).toHaveBeenCalledTimes(1);
     service.dispose();
   });
 

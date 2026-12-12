@@ -1,9 +1,9 @@
 import { cleanDictationText } from '@core/features/voice/api/speech-text';
 
 export const TARGET_SAMPLE_RATE = 16_000 as const;
-export const DEFAULT_SILENCE_STOP_MS = 580;
+export const DEFAULT_SILENCE_STOP_MS = 2_200;
 export const DEFAULT_NO_SPEECH_TIMEOUT_MS = 6_000;
-export const DEFAULT_MAX_CLIP_MS = 15_000;
+export const DEFAULT_MAX_CLIP_MS = 30_000;
 export const DEFAULT_PARTIAL_PCM_INTERVAL_MS = 1_200;
 export const STREAM_DICTATION_CHUNK_SAMPLES = 3_200; // ~200 ms @ 16 kHz
 export const MIN_CLIP_DURATION_MS = 280;
@@ -12,7 +12,6 @@ const PARTIAL_MIN_SAMPLES = Math.floor(TARGET_SAMPLE_RATE * 0.25);
 export const INITIAL_NOISE_FLOOR = 0.005;
 export const MIN_NOISE_FLOOR = 0.002;
 export const MAX_NOISE_FLOOR = 0.045;
-export const NOISE_CALIBRATION_MS = 120;
 const NOISE_FLOOR_EMA_ALPHA = 0.08;
 const MIN_SPEECH_THRESHOLD = 0.01;
 export const MIN_SPEECH_HOLD_MS = 90;
@@ -20,16 +19,8 @@ const NORMALIZE_MIN_PEAK = 200;
 const NORMALIZE_MAX_PEAK = 5_000;
 const NORMALIZE_TARGET_PEAK = 13_000;
 const NORMALIZE_MAX_GAIN = 5;
-const SPEAKER_EARLY_CHECK_MIN_SAMPLES = 12_800; // ~0.8 sn @ 16 kHz
-const SPEAKER_EARLY_CHECK_MAX_SAMPLES = 48_000; // 3 sn @ 16 kHz
-const SPEAKER_TRAILING_WINDOW_SAMPLES = 16_000; // ~1.0 sn @ 16 kHz
-const SPEAKER_TRAILING_STEP_SAMPLES = 9_600; // ~0.6 sn @ 16 kHz
-const SPEAKER_FINAL_TAIL_MIN_NEW_SAMPLES = 8_000; // ~0.5 sn @ 16 kHz
-const SPEAKER_UNKNOWN_RETRY_SAMPLES = 6_400; // ~0.4 sn @ 16 kHz
-const SPEAKER_OWNER_CUTOFF_MARGIN_SAMPLES = 3_200; // ~200 ms @ 16 kHz
-const SPEAKER_TRAILING_FOREIGN_CUTOFF_HITS = 2;
-const SPEAKER_MAX_FOREIGN_RESETS = 8;
-const SPEAKER_FOREIGN_TIMEOUT_FLOOR_MS = 9_000;
+const PRE_ROLL_SAMPLES = Math.round(TARGET_SAMPLE_RATE * 0.35);
+const SOFT_END_MS = 300;
 
 export type AudioElementLike = {
   src: string;
@@ -180,33 +171,6 @@ function concatInt16Chunks(chunks: Int16Array[], totalSamples: number): Int16Arr
     offset += chunk.length;
   }
   return merged;
-}
-
-function sliceInt16Chunks(
-  chunks: Int16Array[],
-  totalSamples: number,
-  startSample: number,
-  endSample: number = totalSamples
-): Int16Array {
-  const clampedStart = Math.max(0, Math.min(totalSamples, startSample));
-  const clampedEnd = Math.max(clampedStart, Math.min(totalSamples, endSample));
-  const length = clampedEnd - clampedStart;
-  if (length <= 0) return new Int16Array(0);
-  const out = new Int16Array(length);
-  let cursor = 0;
-  let written = 0;
-  for (const chunk of chunks) {
-    const chunkEnd = cursor + chunk.length;
-    if (chunkEnd > clampedStart && cursor < clampedEnd) {
-      const from = Math.max(0, clampedStart - cursor);
-      const to = Math.min(chunk.length, clampedEnd - cursor);
-      out.set(chunk.subarray(from, to), written);
-      written += to - from;
-    }
-    cursor = chunkEnd;
-    if (cursor >= clampedEnd) break;
-  }
-  return out;
 }
 
 type QueuedAudioChunk = {
@@ -459,11 +423,6 @@ export type VoiceRecorderOptions = {
   partialIntervalMs?: number;
   streamingClient?: StreamingDictationClient | null;
   language?: string;
-  verifySpeakerChunk?: (
-    pcm16Base64: string,
-    sampleRate: number
-  ) => Promise<'owner' | 'foreign' | 'unknown'>;
-  onSpeakerStateChange?: (state: 'pending' | 'owner' | 'foreign') => void;
   onLevel?: (normalizedLevel: number) => void;
   onLiveTranscript?: (text: string) => void;
   onPartialPcm?: (pcmBase64: string) => void;
@@ -479,6 +438,7 @@ type ActiveStreamingDictation = {
   abort: AbortController;
   pcmQueue: Int16Array[];
   queuedSamples: number;
+  nextChunk: number;
   inFlight: Promise<void> | null;
   lastLiveText: string;
   failed: boolean;
@@ -491,6 +451,7 @@ type ActiveRecording = {
   processorNode: ScriptProcessorNode;
   silentGain: GainNode;
   chunks: Int16Array[];
+  quietTail: Int16Array[];
   totalSamples: number;
   startedAt: number;
   noiseFloor: number;
@@ -502,16 +463,8 @@ type ActiveRecording = {
   checkTimer: ReturnType<typeof setInterval>;
   stopped: boolean;
   streaming: ActiveStreamingDictation | null;
-  streamingRestartGen: number;
-  speakerState: 'pending' | 'owner';
-  speakerCheckInFlight: boolean;
-  speechStartSample: number;
-  lastSpeakerCheckSamples: number;
-  lastOwnerSamples: number;
-  lastOwnerLiveText: string;
-  trailingForeignHits: number;
-  foreignResets: number;
-  lastRms: number;
+  speechPeak: number;
+  streamAbort: AbortController;
   options: VoiceRecorderOptions;
 };
 
@@ -553,7 +506,7 @@ export class HeySovraVoiceRecorder {
       audio: {
         echoCancellation: true,
         noiseSuppression: true,
-        autoGainControl: !options.verifySpeakerChunk,
+        autoGainControl: false,
       },
     });
     const streamStartPromise = streamingClient
@@ -565,21 +518,15 @@ export class HeySovraVoiceRecorder {
           .catch(() => null)
       : Promise.resolve(null);
 
-    const [micResult, streamStartResult] = await Promise.allSettled([
-      micPromise,
-      streamStartPromise,
-    ]);
-
-    const startedStream =
-      streamStartResult.status === 'fulfilled' && streamStartResult.value?.success
-        ? streamStartResult.value.data
-        : null;
-
+    // Canlı yazım hazırlanırken mikrofonu bekletme. İlk heceler de tam kayıtta kalır.
+    const [micResult] = await Promise.allSettled([micPromise]);
     const cancelStartedStream = () => {
       streamAbort.abort();
-      if (streamingClient && startedStream) {
-        void streamingClient.cancelDictationStream({ sessionId: startedStream.sessionId }).catch(() => {});
-      }
+      void streamStartPromise.then((result) => {
+        if (streamingClient && result?.success) {
+          void streamingClient.cancelDictationStream({ sessionId: result.data.sessionId }).catch(() => {});
+        }
+      });
     };
 
     if (micResult.status === 'rejected') {
@@ -644,21 +591,6 @@ export class HeySovraVoiceRecorder {
       return false;
     }
 
-    const streamingState: ActiveStreamingDictation | null =
-      streamingClient && startedStream
-        ? {
-            client: streamingClient,
-            sessionId: startedStream.sessionId,
-            sampleRate: startedStream.sampleRate || TARGET_SAMPLE_RATE,
-            abort: streamAbort,
-            pcmQueue: [],
-            queuedSamples: 0,
-            inFlight: null,
-            lastLiveText: '',
-            failed: false,
-          }
-        : null;
-
     const now = Date.now();
     const silenceStopMs = options.silenceStopMs ?? DEFAULT_SILENCE_STOP_MS;
     const noSpeechTimeoutMs = options.noSpeechTimeoutMs ?? DEFAULT_NO_SPEECH_TIMEOUT_MS;
@@ -676,6 +608,7 @@ export class HeySovraVoiceRecorder {
       silentGain,
       chunks: [],
       totalSamples: 0,
+      quietTail: [],
       startedAt: now,
       noiseFloor: INITIAL_NOISE_FLOOR,
       speechStartedAt: null,
@@ -684,17 +617,9 @@ export class HeySovraVoiceRecorder {
       lastPartialEmitAt: now,
       lastPartialSamples: 0,
       stopped: false,
-      streaming: streamingState,
-      streamingRestartGen: 0,
-      speakerState: 'pending',
-      speakerCheckInFlight: false,
-      speechStartSample: 0,
-      lastSpeakerCheckSamples: 0,
-      lastOwnerSamples: 0,
-      lastOwnerLiveText: '',
-      trailingForeignHits: 0,
-      foreignResets: 0,
-      lastRms: 0,
+      streaming: null,
+      speechPeak: 0,
+      streamAbort,
       options,
       checkTimer: setInterval(() => {
         if (recording.stopped) return;
@@ -708,11 +633,7 @@ export class HeySovraVoiceRecorder {
           this.finalize(recording, 'silence');
           return;
         }
-        const effectiveNoSpeechTimeoutMs =
-          options.verifySpeakerChunk && recording.foreignResets > 0
-            ? Math.max(noSpeechTimeoutMs, SPEAKER_FOREIGN_TIMEOUT_FLOOR_MS)
-            : noSpeechTimeoutMs;
-        if (!recording.speechConfirmed && elapsed >= effectiveNoSpeechTimeoutMs) {
+        if (!recording.speechConfirmed && elapsed >= noSpeechTimeoutMs) {
           this.finalize(recording, 'timeout');
         }
       }, 100),
@@ -722,68 +643,66 @@ export class HeySovraVoiceRecorder {
       if (recording.stopped) return;
       const channel = event.inputBuffer.getChannelData(0);
       const rms = computeRms(channel);
-      recording.lastRms = rms;
       const normalized = Math.min(1, rms * 5.2);
       recording.options.onLevel?.(normalized);
 
       const sampleNow = Date.now();
-      const elapsed = sampleNow - recording.startedAt;
-      const isCalibrating = elapsed < NOISE_CALIBRATION_MS;
-      if (isCalibrating) {
+      const startLevel = computeAdaptiveSpeechThreshold(recording.noiseFloor);
+      // Konuşma başladıktan sonra daha yumuşak heceleri de tut. Tek bir yüksek ses
+      // tüm cümle boyunca eşiği yukarıda tutmasın.
+      const keepLevel = Math.max(
+        startLevel * 0.65,
+        Math.min(0.045, recording.speechPeak * 0.18)
+      );
+      if (rms >= (recording.speechConfirmed ? keepLevel : startLevel)) {
+        recording.speechStartedAt ??= sampleNow;
+        recording.speechPeak = Math.max(rms, recording.speechPeak * 0.96);
+        const speechMs = sampleNow - recording.speechStartedAt + (channel.length * 1000) / audioCtx.sampleRate;
+        if (speechMs >= MIN_SPEECH_HOLD_MS) recording.speechConfirmed = true;
+        recording.lastSpeechAt = sampleNow;
+      } else if (!recording.speechConfirmed) {
+        recording.speechStartedAt = null;
+        recording.speechPeak = 0;
         recording.noiseFloor = updateNoiseFloor(recording.noiseFloor, rms);
       }
 
-      const speechThreshold = computeAdaptiveSpeechThreshold(recording.noiseFloor);
-      if (rms >= speechThreshold) {
-        if (recording.speechStartedAt === null) {
-          recording.speechStartedAt = sampleNow;
-          recording.speechStartSample = recording.totalSamples;
-        } else if (sampleNow - recording.speechStartedAt >= MIN_SPEECH_HOLD_MS) {
-          recording.speechConfirmed = true;
+      const pcm16 = downsampleToInt16Pcm(channel, audioCtx.sampleRate, TARGET_SAMPLE_RATE);
+      if (pcm16.length === 0) return;
+      if (recording.speechConfirmed && sampleNow - recording.lastSpeechAt > SOFT_END_MS) {
+        // Duraklamanın son iki bloğunu beklet. Yeniden konuşulursa ilk sessiz
+        // ünsüzler kaybolmaz, daha eski ortam sesleri aynı uzunlukta sessizliğe dönüşür.
+        recording.quietTail.push(pcm16);
+        if (recording.quietTail.length <= 2) return;
+        const quiet = recording.quietTail.shift()!;
+        quiet.fill(0);
+        recording.chunks.push(quiet);
+        recording.totalSamples += quiet.length;
+        if (recording.streaming && !recording.streaming.failed) {
+          this.queueSpeech(recording, recording.streaming);
         }
-        recording.lastSpeechAt = sampleNow;
-      } else {
-        if (!recording.speechConfirmed) {
-          recording.speechStartedAt = null;
-        }
-        if (!isCalibrating) {
-          recording.noiseFloor = updateNoiseFloor(recording.noiseFloor, rms);
-        }
-      }
-
-      const targetSr = recording.streaming?.sampleRate ?? TARGET_SAMPLE_RATE;
-      const pcm16 = downsampleToInt16Pcm(channel, audioCtx.sampleRate, targetSr);
-      let liveStreamActive = false;
-      if (pcm16.length > 0) {
-        recording.chunks.push(pcm16);
-        recording.totalSamples += pcm16.length;
-
-        const liveStream = recording.streaming;
-        if (liveStream && !liveStream.failed) {
-          liveStreamActive = true;
-          liveStream.pcmQueue.push(pcm16);
-          liveStream.queuedSamples += pcm16.length;
-          if (liveStream.queuedSamples >= STREAM_DICTATION_CHUNK_SAMPLES && !liveStream.inFlight) {
-            void this.drainStreamingQueue(recording, liveStream, false);
-          }
-        }
-      }
-
-      if (recording.options.verifySpeakerChunk) {
-        this.maybeCheckSpeaker(recording, targetSr);
-      }
-
-      if (liveStreamActive) {
         return;
       }
-
-      const speakerAllowsPartial =
-        !recording.options.verifySpeakerChunk ||
-        (recording.speakerState === 'owner' && recording.trailingForeignHits === 0);
+      for (const prior of recording.quietTail) {
+        recording.chunks.push(prior);
+        recording.totalSamples += prior.length;
+      }
+      recording.quietTail.length = 0;
+      recording.chunks.push(pcm16);
+      recording.totalSamples += pcm16.length;
+      if (!recording.speechConfirmed) {
+        // Beklerken sadece ilk hece için kısa bir tampon tut, ortamı yazıya gönderme.
+        while (recording.totalSamples - recording.chunks[0]!.length >= PRE_ROLL_SAMPLES) {
+          recording.totalSamples -= recording.chunks.shift()!.length;
+        }
+        return;
+      }
+      const liveStream = recording.streaming;
+      if (liveStream && !liveStream.failed) {
+        this.queueSpeech(recording, liveStream);
+        return;
+      }
       if (
-        speakerAllowsPartial &&
         recording.options.onPartialPcm &&
-        (recording.speechConfirmed || recording.speechStartedAt !== null) &&
         recording.totalSamples > recording.lastPartialSamples &&
         recording.totalSamples >= PARTIAL_MIN_SAMPLES &&
         sampleNow - recording.lastPartialEmitAt >= partialIntervalMs
@@ -809,6 +728,27 @@ export class HeySovraVoiceRecorder {
     silentGain.connect(audioCtx.destination);
 
     this.active = recording;
+    void streamStartPromise.then((result) => {
+      if (!streamingClient || !result?.success) return;
+      const { sessionId, sampleRate } = result.data;
+      if (recording.stopped || this.active !== recording || (sampleRate && sampleRate !== TARGET_SAMPLE_RATE)) {
+        void streamingClient.cancelDictationStream({ sessionId }).catch(() => {});
+        return;
+      }
+      recording.streaming = {
+        client: streamingClient,
+        sessionId,
+        sampleRate: TARGET_SAMPLE_RATE,
+        abort: streamAbort,
+        pcmQueue: [],
+        queuedSamples: 0,
+        nextChunk: 0,
+        inFlight: null,
+        lastLiveText: '',
+        failed: false,
+      };
+      if (recording.speechConfirmed) this.queueSpeech(recording, recording.streaming);
+    });
     return true;
   }
 
@@ -822,16 +762,22 @@ export class HeySovraVoiceRecorder {
     const current = this.active;
     if (!current) return;
     current.stopped = true;
-    if (current.streaming) {
-      current.streaming.failed = true;
-      current.streaming.abort.abort();
-      void current.streaming.client
-        .cancelDictationStream({ sessionId: current.streaming.sessionId })
-        .catch(() => {});
-    }
+    current.streamAbort.abort();
+    this.cancelStreaming(current.streaming);
     this.cleanup(current);
     current.options.onLevel?.(0);
     current.options.onCancel?.();
+  }
+
+  private queueSpeech(recording: ActiveRecording, stream: ActiveStreamingDictation): void {
+    while (stream.nextChunk < recording.chunks.length) {
+      const chunk = recording.chunks[stream.nextChunk++]!;
+      stream.pcmQueue.push(chunk);
+      stream.queuedSamples += chunk.length;
+    }
+    if (stream.queuedSamples >= STREAM_DICTATION_CHUNK_SAMPLES && !stream.inFlight) {
+      void this.drainStreamingQueue(recording, stream, false);
+    }
   }
 
   private drainStreamingQueue(
@@ -879,21 +825,7 @@ export class HeySovraVoiceRecorder {
           const cleaned = cleanDictationText(res.data.text, { removeFillerWords: true });
           if (cleaned && cleaned !== streaming.lastLiveText) {
             streaming.lastLiveText = cleaned;
-            const speakerAllowsConfirm =
-              !recording.options.verifySpeakerChunk || recording.speakerState === 'owner';
-            if (!recording.speechConfirmed && speakerAllowsConfirm) {
-              recording.speechConfirmed = true;
-              recording.lastSpeechAt = Date.now();
-            }
-            const canEmitLive =
-              !recording.options.verifySpeakerChunk ||
-              (recording.speakerState === 'owner' && recording.trailingForeignHits === 0);
-            if (!recording.stopped && canEmitLive) {
-              recording.options.onLiveTranscript?.(cleaned);
-            }
-            if (!recording.stopped && recording.options.verifySpeakerChunk) {
-              this.maybeCheckSpeaker(recording, streaming.sampleRate);
-            }
+            if (!recording.stopped) recording.options.onLiveTranscript?.(cleaned);
           }
         }
       } catch {
@@ -912,199 +844,6 @@ export class HeySovraVoiceRecorder {
     return work;
   }
 
-  private maybeCheckSpeaker(recording: ActiveRecording, targetSr: number): void {
-    const verifySpeakerChunk = recording.options.verifySpeakerChunk;
-    if (!verifySpeakerChunk || recording.stopped || recording.speakerCheckInFlight) return;
-
-    if (recording.speakerState === 'pending') {
-      const hasSpeechSignal =
-        recording.speechConfirmed || Boolean(recording.streaming?.lastLiveText);
-      if (!hasSpeechSignal) return;
-      const speechSamples = recording.totalSamples - recording.speechStartSample;
-      if (speechSamples < SPEAKER_EARLY_CHECK_MIN_SAMPLES) return;
-      if (
-        recording.lastSpeakerCheckSamples > 0 &&
-        recording.totalSamples - recording.lastSpeakerCheckSamples < SPEAKER_UNKNOWN_RETRY_SAMPLES
-      ) {
-        return;
-      }
-
-      const endSample = recording.totalSamples;
-      const startSample = Math.max(
-        recording.speechStartSample,
-        endSample - SPEAKER_EARLY_CHECK_MAX_SAMPLES
-      );
-      const sampleSlice = sliceInt16Chunks(
-        recording.chunks,
-        recording.totalSamples,
-        startSample,
-        endSample
-      );
-      if (sampleSlice.length === 0) return;
-      const pcm16Base64 = int16ToBase64(normalizeQuietPcm16(sampleSlice));
-
-      recording.speakerCheckInFlight = true;
-      void verifySpeakerChunk(pcm16Base64, targetSr)
-        .catch(() => 'unknown' as const)
-        .then((verdict) => {
-          recording.speakerCheckInFlight = false;
-          if (recording.stopped || this.active !== recording) return;
-
-          if (verdict === 'owner') {
-            recording.speakerState = 'owner';
-            recording.lastOwnerSamples = recording.totalSamples;
-            recording.lastOwnerLiveText = recording.streaming?.lastLiveText ?? '';
-            recording.lastSpeakerCheckSamples = recording.totalSamples;
-            recording.trailingForeignHits = 0;
-            if (!recording.speechConfirmed && recording.lastOwnerLiveText) {
-              recording.speechConfirmed = true;
-              recording.lastSpeechAt = Date.now();
-            }
-            recording.options.onSpeakerStateChange?.('owner');
-            if (recording.lastOwnerLiveText) {
-              recording.options.onLiveTranscript?.(recording.lastOwnerLiveText);
-            }
-            return;
-          }
-
-          if (verdict === 'foreign') {
-            recording.options.onSpeakerStateChange?.('foreign');
-            recording.foreignResets += 1;
-            const noSpeechTimeoutMs =
-              recording.options.noSpeechTimeoutMs ?? DEFAULT_NO_SPEECH_TIMEOUT_MS;
-            const elapsed = Date.now() - recording.startedAt;
-            if (
-              elapsed > Math.max(noSpeechTimeoutMs + 3_000, SPEAKER_FOREIGN_TIMEOUT_FLOOR_MS) ||
-              recording.foreignResets >= SPEAKER_MAX_FOREIGN_RESETS
-            ) {
-              this.cancel();
-              return;
-            }
-            this.resetAfterForeignVoice(recording);
-            return;
-          }
-
-          recording.lastSpeakerCheckSamples = recording.totalSamples;
-        });
-      return;
-    }
-
-    // speakerState === 'owner': arka plandaki TV/başka konuşma devraldığında erken kesim kontrolü.
-    if (recording.totalSamples < SPEAKER_TRAILING_WINDOW_SAMPLES) return;
-    if (recording.totalSamples - recording.lastSpeakerCheckSamples < SPEAKER_TRAILING_STEP_SAMPLES) {
-      return;
-    }
-
-    const trailingSlice = sliceInt16Chunks(
-      recording.chunks,
-      recording.totalSamples,
-      recording.totalSamples - SPEAKER_TRAILING_WINDOW_SAMPLES,
-      recording.totalSamples
-    );
-    if (trailingSlice.length === 0) return;
-    const pcm16Base64 = int16ToBase64(normalizeQuietPcm16(trailingSlice));
-
-    recording.speakerCheckInFlight = true;
-    void verifySpeakerChunk(pcm16Base64, targetSr)
-      .catch(() => 'unknown' as const)
-      .then((verdict) => {
-        recording.speakerCheckInFlight = false;
-        if (recording.stopped || this.active !== recording) return;
-
-        recording.lastSpeakerCheckSamples = recording.totalSamples;
-        if (verdict === 'owner') {
-          recording.lastOwnerSamples = recording.totalSamples;
-          recording.lastOwnerLiveText =
-            recording.streaming?.lastLiveText ?? recording.lastOwnerLiveText;
-          recording.trailingForeignHits = 0;
-          return;
-        }
-
-        if (verdict === 'foreign') {
-          recording.trailingForeignHits += 1;
-          if (recording.trailingForeignHits >= SPEAKER_TRAILING_FOREIGN_CUTOFF_HITS) {
-            this.finalizeWithOwnerTrim(recording, 'silence');
-          }
-        }
-      });
-  }
-
-  private resetAfterForeignVoice(recording: ActiveRecording): void {
-    recording.chunks = [];
-    recording.totalSamples = 0;
-    recording.speechConfirmed = false;
-    recording.speechStartedAt = null;
-    recording.speechStartSample = 0;
-    recording.lastPartialSamples = 0;
-    recording.lastSpeakerCheckSamples = 0;
-    recording.lastOwnerSamples = 0;
-    recording.lastOwnerLiveText = '';
-    recording.trailingForeignHits = 0;
-    recording.noiseFloor = Math.min(
-      MAX_NOISE_FLOOR,
-      Math.max(recording.noiseFloor, recording.lastRms * 0.72)
-    );
-
-    const oldStream = recording.streaming;
-    if (oldStream) {
-      oldStream.failed = true;
-      oldStream.abort.abort();
-      void oldStream.client
-        .cancelDictationStream({ sessionId: oldStream.sessionId })
-        .catch(() => {});
-      recording.streaming = null;
-    }
-
-    const streamingClient = recording.options.streamingClient ?? null;
-    if (!streamingClient) return;
-
-    const restartGen = ++recording.streamingRestartGen;
-    const nextAbort = new AbortController();
-    void streamingClient
-      .startDictationStream(
-        { language: recording.options.language ?? 'tr' },
-        { signal: nextAbort.signal, timeoutMs: 8_000 }
-      )
-      .then((res) => {
-        if (
-          recording.stopped ||
-          this.active !== recording ||
-          recording.streamingRestartGen !== restartGen
-        ) {
-          if (res?.success) {
-            void streamingClient
-              .cancelDictationStream({ sessionId: res.data.sessionId })
-              .catch(() => {});
-          }
-          return;
-        }
-        if (!res?.success) return;
-
-        const freshStream: ActiveStreamingDictation = {
-          client: streamingClient,
-          sessionId: res.data.sessionId,
-          sampleRate: res.data.sampleRate || TARGET_SAMPLE_RATE,
-          abort: nextAbort,
-          pcmQueue: [],
-          queuedSamples: 0,
-          inFlight: null,
-          lastLiveText: '',
-          failed: false,
-        };
-        if (recording.totalSamples > 0 && recording.chunks.length > 0) {
-          for (const chunk of recording.chunks) {
-            freshStream.pcmQueue.push(chunk);
-            freshStream.queuedSamples += chunk.length;
-          }
-        }
-        recording.streaming = freshStream;
-        if (freshStream.queuedSamples >= STREAM_DICTATION_CHUNK_SAMPLES) {
-          void this.drainStreamingQueue(recording, freshStream, false);
-        }
-      })
-      .catch(() => {});
-  }
-
   private cancelStreaming(streaming: ActiveStreamingDictation | null): void {
     if (!streaming) return;
     streaming.failed = true;
@@ -1112,125 +851,6 @@ export class HeySovraVoiceRecorder {
     void streaming.client
       .cancelDictationStream({ sessionId: streaming.sessionId })
       .catch(() => {});
-  }
-
-  private completeWithOwnerTrim(
-    recording: ActiveRecording,
-    streaming: ActiveStreamingDictation | null,
-    merged: Int16Array,
-    durationMs: number,
-    reason: CapturedVoiceClip['reason']
-  ): void {
-    const trimEnd = Math.min(
-      merged.length,
-      recording.lastOwnerSamples + SPEAKER_OWNER_CUTOFF_MARGIN_SAMPLES
-    );
-    const ownerSlice = trimEnd > 0 ? merged.subarray(0, trimEnd) : merged;
-    this.cancelStreaming(streaming);
-
-    if (ownerSlice.length === 0) {
-      recording.options.onCancel?.();
-      return;
-    }
-
-    const normalized = normalizeQuietPcm16(ownerSlice);
-    const ownerLiveText = recording.lastOwnerLiveText.trim();
-    recording.options.onComplete({
-      pcm16Base64: int16ToBase64(normalized),
-      sampleRate: TARGET_SAMPLE_RATE,
-      durationMs,
-      hadSpeech: true,
-      reason,
-      ...(ownerLiveText ? { liveTranscript: ownerLiveText } : {}),
-    });
-  }
-
-  private finalizeWithOwnerTrim(
-    recording: ActiveRecording,
-    reason: CapturedVoiceClip['reason']
-  ): void {
-    if (recording.stopped) return;
-    recording.stopped = true;
-    const durationMs = Date.now() - recording.startedAt;
-    const merged = concatInt16Chunks(recording.chunks, recording.totalSamples);
-    this.cleanup(recording);
-    recording.options.onLevel?.(0);
-    this.completeWithOwnerTrim(recording, recording.streaming, merged, durationMs, reason);
-  }
-
-  private async finalizeWithSpeakerGate(
-    recording: ActiveRecording,
-    streaming: ActiveStreamingDictation | null,
-    merged: Int16Array,
-    durationMs: number,
-    hadSpeech: boolean,
-    reason: CapturedVoiceClip['reason'],
-    sessionGen: number
-  ): Promise<void> {
-    const verifySpeakerChunk = recording.options.verifySpeakerChunk;
-    if (verifySpeakerChunk) {
-      const targetSr = streaming?.sampleRate ?? TARGET_SAMPLE_RATE;
-
-      if (recording.speakerState === 'pending') {
-        const checkSlice =
-          merged.length > SPEAKER_EARLY_CHECK_MAX_SAMPLES
-            ? merged.subarray(merged.length - SPEAKER_EARLY_CHECK_MAX_SAMPLES)
-            : merged;
-        const verdict = await verifySpeakerChunk(
-          int16ToBase64(normalizeQuietPcm16(checkSlice)),
-          targetSr
-        ).catch(() => 'unknown' as const);
-        if (sessionGen !== this.sessionGeneration) {
-          this.cancelStreaming(streaming);
-          return;
-        }
-        if (verdict === 'foreign') {
-          recording.options.onSpeakerStateChange?.('foreign');
-          this.cancelStreaming(streaming);
-          recording.options.onCancel?.();
-          return;
-        }
-        if (verdict === 'owner') {
-          recording.speakerState = 'owner';
-          recording.options.onSpeakerStateChange?.('owner');
-        }
-      } else if (
-        recording.speakerState === 'owner' &&
-        recording.lastOwnerSamples > 0 &&
-        merged.length - recording.lastOwnerSamples >= SPEAKER_FINAL_TAIL_MIN_NEW_SAMPLES
-      ) {
-        const tailSlice =
-          merged.length > SPEAKER_TRAILING_WINDOW_SAMPLES
-            ? merged.subarray(merged.length - SPEAKER_TRAILING_WINDOW_SAMPLES)
-            : merged;
-        const verdict = await verifySpeakerChunk(
-          int16ToBase64(normalizeQuietPcm16(tailSlice)),
-          targetSr
-        ).catch(() => 'unknown' as const);
-        if (sessionGen !== this.sessionGeneration) {
-          this.cancelStreaming(streaming);
-          return;
-        }
-        if (verdict === 'foreign') {
-          this.completeWithOwnerTrim(recording, streaming, merged, durationMs, reason);
-          return;
-        }
-      }
-    }
-
-    if (streaming && !streaming.failed) {
-      await this.finalizeStreaming(recording, streaming, merged, durationMs, hadSpeech, reason);
-      return;
-    }
-
-    const normalized = normalizeQuietPcm16(merged);
-    recording.options.onComplete({
-      pcm16Base64: int16ToBase64(normalized),
-      sampleRate: TARGET_SAMPLE_RATE,
-      durationMs,
-      hadSpeech,
-      reason,
-    });
   }
 
   private async finalizeStreaming(
@@ -1255,9 +875,8 @@ export class HeySovraVoiceRecorder {
             { signal: streaming.abort.signal, timeoutMs: 5_000 }
           )
           .catch(() => null);
-        const rawFinal =
-          (finished && finished.success ? finished.data.text.trim() : '') ||
-          streaming.lastLiveText.trim();
+        // Sonuç gelmediyse eksik ara metni göndermek yerine tam sesi çöz.
+        const rawFinal = finished?.success ? finished.data.text.trim() : '';
         const cleaned =
           cleanDictationText(rawFinal, { removeFillerWords: true }) || rawFinal;
         if (cleaned) {
@@ -1298,16 +917,6 @@ export class HeySovraVoiceRecorder {
 
   private finalize(recording: ActiveRecording, reason: CapturedVoiceClip['reason']): void {
     if (recording.stopped) return;
-    if (
-      reason === 'timeout' &&
-      recording.options.verifySpeakerChunk &&
-      recording.speakerState === 'owner' &&
-      recording.trailingForeignHits >= 1 &&
-      recording.lastOwnerSamples > 0
-    ) {
-      this.finalizeWithOwnerTrim(recording, 'timeout');
-      return;
-    }
     recording.stopped = true;
     const durationMs = Date.now() - recording.startedAt;
     const merged = concatInt16Chunks(recording.chunks, recording.totalSamples);
@@ -1316,36 +925,17 @@ export class HeySovraVoiceRecorder {
     this.cleanup(recording);
     recording.options.onLevel?.(0);
 
+    if (!streaming) recording.streamAbort.abort();
     if (merged.length === 0 || durationMs < MIN_CLIP_DURATION_MS) {
       this.cancelStreaming(streaming);
       recording.options.onCancel?.();
       return;
     }
 
-    if (reason === 'timeout' && !hadSpeech && !streaming?.lastLiveText.trim()) {
+    if (!hadSpeech && (reason !== 'manual' || recording.speechStartedAt === null)) {
       this.cancelStreaming(streaming);
       recording.options.onCancel?.();
       return;
-    }
-
-    if (recording.options.verifySpeakerChunk) {
-      const needsFinalCheck =
-        recording.speakerState === 'pending' ||
-        (recording.speakerState === 'owner' &&
-          recording.lastOwnerSamples > 0 &&
-          merged.length - recording.lastOwnerSamples >= SPEAKER_FINAL_TAIL_MIN_NEW_SAMPLES);
-      if (needsFinalCheck) {
-        void this.finalizeWithSpeakerGate(
-          recording,
-          streaming,
-          merged,
-          durationMs,
-          hadSpeech,
-          reason,
-          this.sessionGeneration
-        );
-        return;
-      }
     }
 
     if (streaming && !streaming.failed) {
@@ -1365,7 +955,6 @@ export class HeySovraVoiceRecorder {
   }
 
   private cleanup(recording: ActiveRecording): void {
-    recording.streamingRestartGen += 1;
     clearInterval(recording.checkTimer);
     try {
       recording.processorNode.onaudioprocess = null;

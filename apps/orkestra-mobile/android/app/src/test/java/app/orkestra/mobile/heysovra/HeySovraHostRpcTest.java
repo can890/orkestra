@@ -63,9 +63,9 @@ public class HeySovraHostRpcTest {
 
         assertEquals(3, HeySovraWakeService.WAKE_MIN_SPEECH_BLOCKS);
         assertEquals(5, HeySovraWakeService.WAKE_SILENCE_BLOCKS);
-        assertEquals(6, HeySovraWakeService.CMD_SILENCE_BLOCKS);
-        assertEquals(5, HeySovraWakeService.FOLLOWUP_SILENCE_BLOCKS);
-        assertEquals(160L, HeySovraWakeService.CHIME_ECHO_DRAIN_MS);
+        assertEquals(22, HeySovraWakeService.CMD_SILENCE_BLOCKS);
+        assertEquals(22, HeySovraWakeService.FOLLOWUP_SILENCE_BLOCKS);
+        assertEquals(300, HeySovraWakeService.CMD_MAX_BLOCKS);
         assertEquals(115.0, HeySovraWakeService.MIN_SPEECH_RMS, 1e-6);
         assertEquals(60, HeySovraWakeService.FOLLOWUP_START_WAIT_BLOCKS);
         assertEquals(5, HeySovraWakeService.MAX_FOLLOWUP_TURNS);

@@ -141,7 +141,7 @@ const DEFAULT_CONVERSATION_TITLE = 'Yeni konuşma';
 const MAX_REPLY_AUDIO_BYTES = Math.floor(2.5 * 1024 * 1024);
 const STREAM_CHUNK_RAW_BYTES = 160_000;
 const DEFAULT_PROVIDER_ID = 'antigravity';
-const DEFAULT_LISTEN_WATCHDOG_MS = 18_000;
+const DEFAULT_LISTEN_WATCHDOG_MS = 45_000;
 export const BUSY_WATCHDOG_MS = 40_000;
 export const BUSY_WATCHDOG_ATLAS_MS = 55_000;
 /**
@@ -895,6 +895,27 @@ function buildWorktreeBranchName(title: string): string {
     .slice(0, 32);
   const suffix = randomUUID().slice(0, 6);
   return `hey-sovra/${slug || 'gorev'}-${suffix}`;
+}
+
+/** Uzun bir "Hey Sovra + komut" kaydında yalnızca ilk sözü karşılaştır.
+ * 16 kHz mono PCM16, 100 ms'lik bloklar. Kısa örneklere dokunma.
+ */
+function wakeSpeakerSample(pcm16Base64: string): string {
+  const pcm = Buffer.from(pcm16Base64, 'base64');
+  const block = 3_200;
+  const limit = 12 * block;
+  if (pcm.length <= limit) return pcm16Base64;
+  let start = 0;
+  // Telefon ve saatteki konuşma öncesi tampon en fazla 400 ms.
+  while (start < 4 * block) {
+    let energy = 0;
+    for (let i = start; i < start + block; i += 2) {
+      energy += pcm.readInt16LE(i) ** 2;
+    }
+    if (energy >= 1600 * 115 ** 2) break;
+    start += block;
+  }
+  return pcm.subarray(start, start + limit).toString('base64');
 }
 
 function splitPcm16Base64Chunks(pcm16Base64: string): string[] {
@@ -2611,7 +2632,7 @@ export class HeySovraService {
   ): Promise<boolean> {
     if (!pcm16Base64 || !this.speakerLockActive()) return false;
     const result = await this.verifySpeaker({
-      pcm16Base64,
+      pcm16Base64: wakeSpeakerSample(pcm16Base64),
       ...(sampleRate !== undefined ? { sampleRate } : {}),
     }).catch(() => null);
     if (result?.checked && !result.verified) {
@@ -2624,10 +2645,7 @@ export class HeySovraService {
     return false;
   }
 
-  /**
-   * Uygulama içinden açılan mikrofonla (ör. cevaptan sonra otomatik dinleme) yakalanan sesin
-   * kullanıcıya ait olup olmadığını söyler. Kilit kapalıysa ya da ölçülemezse her zaman geçer.
-   */
+  /** Uyandırma örneğini doğrular. Eski istemcilerin doğrudan sorgularını da destekler. */
   async verifySpeaker(input: HeySovraVerifySpeakerInput): Promise<HeySovraVerifySpeakerOutput> {
     await this.ensureHydrated();
     const daemon = this.deps.daemon;
@@ -3371,23 +3389,6 @@ export class HeySovraService {
 
   async sendMessage(input: HeySovraSendMessageInput): Promise<HeySovraSendMessageOutput> {
     const channel = resolveChannelForSource(input.source);
-    // Cihazda yazıya çevrilen sesli komut sahibin sesine benzemiyorsa süren turu bile kesme.
-    if (input.voicePcm16Base64) {
-      await this.ensureHydrated();
-      if (await this.isForeignSpeaker(input.voicePcm16Base64, 16_000, `komut (${input.device ?? channel})`)) {
-        return {
-          message: {
-            id: `speaker-rejected-${randomUUID()}`,
-            role: 'assistant',
-            text: '',
-            createdAt: this.now(),
-            source: input.source ?? 'mobile',
-          },
-          state: this.buildState(channel),
-          speakerRejected: true,
-        };
-      }
-    }
     const isVoiceOrigin = input.source === 'wake-mac' || input.source === 'wake-mobile';
     if (isVoiceOrigin) {
       // Yeni sesli komut, takılan/eski turu beklemez: süren tur anında iptal edilir.
@@ -3530,22 +3531,10 @@ export class HeySovraService {
     input: HeySovraProcessVoiceClipInput
   ): Promise<HeySovraProcessVoiceClipOutput> {
     const channel = resolveChannelForSource(input.source);
-    // Telefon/saat ve masaüstünden gelen ses sahibin sesine benzemiyorsa (TV / başka biri) hiç işlenmez.
-    if (
-      input.device ||
-      input.source === 'wake-mobile' ||
-      input.source === 'desktop' ||
-      input.source === 'wake-mac'
-    ) {
+    // Ses kimliğini yalnızca uyandırma sırasında denetle.
+    if (input.mode === 'wake-check') {
       await this.ensureHydrated();
-      if (
-        this.speakerLockActive() &&
-        (await this.isForeignSpeaker(
-          input.pcm16Base64,
-          input.sampleRate,
-          `${input.mode} (${input.device ?? (input.source === 'wake-mobile' ? 'mobil' : input.source)})`
-        ))
-      ) {
+      if (await this.isForeignSpeaker(input.pcm16Base64, input.sampleRate, 'uyanma')) {
         return {
           transcript: '',
           wakeDetected: false,

@@ -1,5 +1,7 @@
 package app.orkestra.watch.service;
 
+import app.orkestra.audio.CommandSpeech;
+import app.orkestra.audio.VoiceEffects;
 import android.Manifest;
 import android.app.Notification;
 import android.app.NotificationChannel;
@@ -96,8 +98,6 @@ public final class WatchWakeService extends Service {
     private static final int CMD_START_WAIT_BLOCKS = 60; // 6.0 sn
     private static final int FOLLOWUP_START_WAIT_BLOCKS = 65; // 6.5 sn
     private static final int TASK_FOLLOWUP_WAIT_BLOCKS = 75; // 7.5 sn biten görevi geliştirme penceresi
-    private static final int CMD_SILENCE_BLOCKS = 11; // 1.1 sn
-    private static final int CMD_MAX_BLOCKS = 140; // 14.0 sn
     private static final int MAX_FOLLOWUP_TURNS = 6;
     // Cihaz içi akışlı Türkçe tanıma (sherpa-onnx): anında uyanma + canlı komut yazısı
     private static final int KWS_RING_BLOCKS = 20; // 2.0 sn geri sarma tamponu
@@ -105,8 +105,7 @@ public final class WatchWakeService extends Service {
     private static final int KWS_END_SILENCE_BLOCKS = 6; // 600 ms sessizlikte cümleyi kapat
     private static final int KWS_MAX_BLOCKS = 80; // 8.0 sn'de akışı yuvarla
     private static final int KWS_ROLL_BLOCKS = 15; // yuvarlarken son 1.5 sn yeniden beslenir
-    private static final int LOCAL_CMD_SILENCE_BLOCKS = 8; // 800 ms sessizlikte komut biter
-    private static final int LOCAL_BARE_WAKE_SILENCE_BLOCKS = 4; // "Hey Sovra" sonrası 400 ms
+    private static final int LOCAL_BARE_WAKE_SILENCE_BLOCKS = 8;
     private static final int KWS_NEAR_MISS_MAX_BLOCKS = 26; // yarım duyulan Hey Sovra en çok 2.6 sn
 
     private static final double MIN_SPEECH_RMS = 110.0;
@@ -144,20 +143,10 @@ public final class WatchWakeService extends Service {
     private volatile double lastWakeScoreDb = 0.0;
     /** Sahip-ses kilidi: son uyanmanın ham sesi (PCM16 LE); hakemlik isteğine bir kez eklenir. */
     private volatile byte[] lastWakePcm = null;
-    /** Sahip-ses kilidi: son hakemlik yanıtı masaüstünde kilidin açık olduğunu söyledi mi. */
-    private volatile boolean sessionSpeakerLock = false;
-    /** Mevcut oturum sesli uyanmayla mı başlatıldı (elle dokunmada kilit aranmaz). */
-    private volatile boolean voiceTriggeredSession = false;
-    /** Son yerel komutun ham sesi (≤12 sn); kilit açıksa sendMessage'a eklenir. */
-    private volatile byte[] lastUtterancePcm = null;
+    private double wakePeakRms;
 
     private static double wakeScoreDb(double peakRms, double noiseFloor) {
         return 20.0 * Math.log10(Math.max(peakRms, 1.0) / Math.max(noiseFloor, 10.0));
-    }
-
-    private boolean isSpeakerLockActiveForVoice() {
-        return sessionSpeakerLock
-                || (voiceTriggeredSession && prefs != null && prefs.isSpeakerLockEnabled());
     }
 
     private void startWatchClaim(double scoreDb) {
@@ -167,11 +156,8 @@ public final class WatchWakeService extends Service {
         try {
             activeClaim = wakeCheckExecutor.submit(() -> {
                 boolean granted = hostRpc.claimWake(scoreDb, wakePcm);
-                if (hostRpc.wasLastClaimResolved()) {
-                    sessionSpeakerLock = hostRpc.isLastClaimSpeakerLockEnabled();
-                    if (prefs != null) prefs.setSpeakerLockEnabled(sessionSpeakerLock);
-                } else if (prefs != null) {
-                    sessionSpeakerLock = prefs.isSpeakerLockEnabled();
+                if (hostRpc.wasLastClaimResolved() && prefs != null) {
+                    prefs.setSpeakerLockEnabled(hostRpc.isLastClaimSpeakerLockEnabled());
                 }
                 return granted;
             });
@@ -631,6 +617,7 @@ public final class WatchWakeService extends Service {
                     publishIdlePhase("");
                 }
 
+                VoiceEffects voiceEffects = new VoiceEffects(recorder);
                 try {
                     recorder.startRecording();
                     failures = 0;
@@ -790,6 +777,7 @@ public final class WatchWakeService extends Service {
                                     resetAmbientWindow();
                                     Log.i(TAG, "Local streaming wake detected blocks=" + kws.blocks
                                             + " textLen=" + heard.length());
+                                    wakePeakRms = kws.peakRms;
                                     lastWakeScoreDb = wakeScoreDb(kws.peakRms, scoringFloor(noiseFloor));
                                     lastWakePcm = kws.recentPcm(kws.blocks + KWS_PRE_ROLL_BLOCKS + 1);
                                     SovraLocalStt.Session wakeSession = kws.detachSession();
@@ -806,6 +794,7 @@ public final class WatchWakeService extends Service {
                                 if (kws.blocks <= KWS_NEAR_MISS_MAX_BLOCKS
                                         && WakeWordMatcher.isIsolatedNearMissWake(heard)) {
                                     Log.i(TAG, "Local near-miss wake accepted blocks=" + kws.blocks);
+                                    wakePeakRms = kws.peakRms;
                                     lastWakeScoreDb = wakeScoreDb(kws.peakRms, scoringFloor(noiseFloor));
                                     lastWakePcm = kws.recentPcm(kws.blocks + KWS_PRE_ROLL_BLOCKS + 1);
                                     startWatchClaim(lastWakeScoreDb);
@@ -985,6 +974,7 @@ public final class WatchWakeService extends Service {
                 } catch (Throwable error) {
                     Log.w(TAG, "audioLoop exception: " + error.getMessage());
                 } finally {
+                    voiceEffects.release();
                     kws.reset();
                     try {
                         recorder.stop();
@@ -1087,6 +1077,7 @@ public final class WatchWakeService extends Service {
                 if (!heard.equals(kws.lastText)) {
                     kws.lastText = heard;
                     if (WakeWordMatcher.matchStreaming(heard).matched) {
+                        wakePeakRms = kws.peakRms;
                         lastWakePcm = kws.recentPcm(kws.blocks + KWS_PRE_ROLL_BLOCKS + 1);
                         startWatchClaim(wakeScoreDb(kws.peakRms, scoringFloor(floor)));
                         boolean granted = awaitWatchClaim();
@@ -1216,91 +1207,6 @@ public final class WatchWakeService extends Service {
         return out;
     }
 
-    /**
-     * Sahip konuşması doğrulandıktan sonra arka plandaki TV/yabancı sese geçişi kayan pencerelerle
-     * izler; arka arkaya iki pencerede yabancı ses görülürse sahibin son doğrulanmış metnine ve
-     * kırpılmış PCM aralığına dönmek için kesme sinyali üretir.
-     */
-    public static final class TrailingSpeakerTracker {
-        public static final int EARLY_VERIFY_BYTES = 24_000; // ≈0.75 sn (16 kHz mono PCM16)
-        public static final int MIN_END_VERIFY_BYTES = 12_800; // ≈0.40 sn
-        public static final int TRAILING_WINDOW_BYTES = 32_000; // ≈1.0 sn
-        public static final int TRAILING_STEP_BYTES = 16_000; // ≈0.5 sn
-        public static final int TRAILING_FOREIGN_CUTOFF_HITS = 2;
-        public static final int OWNER_TAIL_MARGIN_BYTES = 6_400; // ≈0.2 sn
-
-        boolean ownerVerified;
-        String lastOwnerText = "";
-        int lastOwnerPcmLen;
-        int lastTrailingCheckBytes;
-        int trailingForeignHits;
-
-        public void reset() {
-            ownerVerified = false;
-            lastOwnerText = "";
-            lastOwnerPcmLen = 0;
-            lastTrailingCheckBytes = 0;
-            trailingForeignHits = 0;
-        }
-
-        public void onOwnerVerified(String currentText, int currentPcmBytes) {
-            ownerVerified = true;
-            lastOwnerText = currentText == null ? "" : currentText.trim();
-            lastOwnerPcmLen = Math.max(0, currentPcmBytes);
-            lastTrailingCheckBytes = Math.max(0, currentPcmBytes);
-            trailingForeignHits = 0;
-        }
-
-        public boolean shouldTriggerTrailingCheck(int currentPcmBytes, boolean checkInFlight) {
-            return ownerVerified
-                    && !checkInFlight
-                    && currentPcmBytes >= TRAILING_WINDOW_BYTES
-                    && (currentPcmBytes - lastTrailingCheckBytes) >= TRAILING_STEP_BYTES;
-        }
-
-        public boolean onTrailingResult(boolean isOwner, String currentText, int currentPcmBytes) {
-            int safeBytes = Math.max(0, currentPcmBytes);
-            lastTrailingCheckBytes = safeBytes;
-            if (isOwner) {
-                String clean = currentText == null ? "" : currentText.trim();
-                if (!clean.isEmpty() || lastOwnerText.isEmpty()) {
-                    lastOwnerText = clean;
-                }
-                lastOwnerPcmLen = safeBytes;
-                trailingForeignHits = 0;
-                return false;
-            }
-            trailingForeignHits++;
-            return trailingForeignHits >= TRAILING_FOREIGN_CUTOFF_HITS && !lastOwnerText.isEmpty();
-        }
-
-        public boolean hasTrailingForeign() {
-            return trailingForeignHits > 0;
-        }
-
-        public String getLastOwnerText() {
-            return lastOwnerText;
-        }
-
-        public int getLastOwnerPcmLen() {
-            return lastOwnerPcmLen;
-        }
-
-        public int getTrailingForeignHits() {
-            return trailingForeignHits;
-        }
-
-        public boolean isOwnerVerified() {
-            return ownerVerified;
-        }
-
-        public byte[] trimmedOwnerPcm(byte[] fullPcm) {
-            if (fullPcm == null || fullPcm.length == 0) return new byte[0];
-            int maxBytes = Math.min(fullPcm.length, lastOwnerPcmLen + OWNER_TAIL_MARGIN_BYTES);
-            return headPcmSlice(fullPcm, maxBytes);
-        }
-    }
-
     private boolean isLocalCaptureAborted() {
         return stopRequested || cancelCurrentCaptureRequested || manualListenRequested;
     }
@@ -1334,16 +1240,13 @@ public final class WatchWakeService extends Service {
         ensureWakeLockHeld();
         cancelCurrentCaptureRequested = false;
         finishCurrentCaptureRequested = false;
-        voiceTriggeredSession = !manualTrigger;
         if (wakeSession != null) {
-            sessionSpeakerLock = prefs != null && prefs.isSpeakerLockEnabled();
             startWatchClaim(lastWakeScoreDb);
             if (!awaitWatchClaim()) {
                 Log.i(TAG, "Local wake rejected before opening watch UI");
                 activeClaim = null;
                 wakeSession.release();
                 WatchMainActivity.wakeYieldedAtMs = System.currentTimeMillis();
-                voiceTriggeredSession = false;
                 return;
             }
             activeClaim = null;
@@ -1351,13 +1254,9 @@ public final class WatchWakeService extends Service {
             bringWatchUiToFront("Hey Sovra", true);
         } else if (manualTrigger) {
             // Elle başlatılan dinleme: hakemlik yok, sahip-ses doğrulaması da gerekmez.
-            sessionSpeakerLock = false;
+            wakePeakRms = 0;
             lastWakePcm = null;
-        } else {
-            // Sesli near-miss uyanma: masaüstünden bilinen konuşmacı kilidini anında koru.
-            sessionSpeakerLock = sessionSpeakerLock || (prefs != null && prefs.isSpeakerLockEnabled());
         }
-        lastUtterancePcm = null;
 
         String convId = targetConvId == null ? "" : targetConvId;
         String taskTitle = targetTaskTitle == null ? "" : targetTaskTitle;
@@ -1393,9 +1292,6 @@ public final class WatchWakeService extends Service {
                             return;
                         }
                         speaker.playWakeChimeBlocking();
-                        drainRecorder(recorder, block, 180L);
-                    } else if (turn > 0) {
-                        drainRecorder(recorder, block, 180L);
                     }
                     text = captureLocalUtterance(
                             recorder,
@@ -1435,11 +1331,8 @@ public final class WatchWakeService extends Service {
                 final String sendText = text;
                 final String sendConv = convId;
                 final int gen = watchTurnGen.incrementAndGet();
-                // Sahip-ses kilidi açıksa komutun ham sesi de gider (al ve temizle).
-                final byte[] sendVoice = isSpeakerLockActiveForVoice() ? lastUtterancePcm : null;
-                lastUtterancePcm = null;
                 Future<WatchHostRpc.VoiceResponse> respFuture = voiceTurnExecutor.submit(
-                        () -> hostRpc.sendMessage(sendText, prefs.isSpeakRepliesEnabled(), sendConv, sendVoice));
+                        () -> hostRpc.sendMessage(sendText, prefs.isSpeakRepliesEnabled(), sendConv));
                 BargeInWait waited = awaitWithBargeIn(recorder, block, noiseFloor, local, respFuture::isDone);
                 if (waited.aborted) return;
                 if (waited.bargeInSession != null) {
@@ -1491,7 +1384,6 @@ public final class WatchWakeService extends Service {
             }
         } finally {
             if (wakeSession != null) wakeSession.release();
-            voiceTriggeredSession = false;
             finishCurrentCaptureRequested = false;
             WatchSessionHub.publishAudioLevel(0f);
         }
@@ -1510,176 +1402,41 @@ public final class WatchWakeService extends Service {
             SovraLocalStt.Session session,
             WatchSessionHub.Phase phase,
             String label) {
-        double floor = noiseFloor;
-        int silence = 0;
-        int blocks = 0;
+        CommandSpeech speech = new CommandSpeech(
+                WatchAudioUtils.adaptiveThreshold(noiseFloor, MIN_SPEECH_RMS),
+                wakePeakRms, true);
         int emptyReads = 0;
-        String cmd = localCommandPart(session.text());
-        boolean commandStarted = !cmd.isEmpty();
-        boolean lockActive = isSpeakerLockActiveForVoice();
-        int speakerState = lockActive ? 0 : 1; // 0=bekliyor, 1=sahip
-        Future<Boolean> speakerVerifyFuture = null;
-        boolean trailingCheckPending = false;
-        TrailingSpeakerTracker tracker = new TrailingSpeakerTracker();
-        String lastShown = (!lockActive || speakerState == 1)
-                ? publishLocalPartial(cmd, null, phase, label)
-                : null;
-        lastUtterancePcm = null;
-        // Sahip-ses doğrulaması için komut sesi: yalnız etkin konuşmada tampon kopyası (≤12 sn).
-        java.io.ByteArrayOutputStream voicePcm = new java.io.ByteArrayOutputStream(64 * 1024);
+        String lastShown = null;
+        boolean hasCommand = !localCommandPart(session.text()).isEmpty();
         try {
-            while (true) {
+            for (int blocks = 0; ; ) {
                 if (isLocalCaptureAborted()) return null;
-                if (!lockActive && isSpeakerLockActiveForVoice()) {
-                    lockActive = true;
-                    speakerState = 0;
-                    tracker.reset();
-                }
                 int read = recorder.read(block, 0, block.length);
                 if (read <= 0) {
                     if (read < 0 || ++emptyReads > 50) return null;
                     continue;
                 }
-                double rms = WatchAudioUtils.computeRms(block, read);
-                double threshold = WatchAudioUtils.adaptiveThreshold(floor, MIN_SPEECH_RMS * 0.90);
-                WatchSessionHub.publishAudioLevel(WatchAudioUtils.normalizeLevel(rms, floor));
-                session.accept(block, read);
-                WatchAudioUtils.appendCappedPcm(voicePcm, block, read, WatchHostRpc.MAX_COMMAND_VOICE_PCM_BYTES);
+                emptyReads = 0;
                 blocks++;
-                if (rms >= threshold * 0.72) {
-                    silence = 0;
-                } else {
-                    silence++;
-                }
-                cmd = localCommandPart(session.text());
-                if (!cmd.isEmpty()) commandStarted = true;
-
-                if (speakerVerifyFuture != null && speakerVerifyFuture.isDone()) {
-                    boolean owner = true;
-                    try {
-                        owner = Boolean.TRUE.equals(speakerVerifyFuture.get());
-                    } catch (Throwable ignored) {
-                        owner = true;
-                    }
-                    speakerVerifyFuture = null;
-                    if (speakerState == 0) {
-                        trailingCheckPending = false;
-                        if (!owner) {
-                            Log.i(TAG, "Post-wake audio rejected as foreign speaker; falling back to bare wake");
-                            publishLocalPartial("", lastShown, phase, label);
-                            commandStarted = false;
-                            break;
-                        }
-                        speakerState = 1;
-                        tracker.onOwnerVerified(cmd, voicePcm.size());
-                        lastShown = publishLocalPartial(cmd, lastShown, phase, label);
-                    } else if (speakerState == 1 && trailingCheckPending) {
-                        trailingCheckPending = false;
-                        if (tracker.onTrailingResult(owner, cmd, voicePcm.size())) {
-                            Log.i(TAG, "Post-wake trailing audio switched to foreign speaker; returning owner utterance");
-                            String ownerText = tracker.getLastOwnerText();
-                            publishLocalPartial(ownerText, lastShown, phase, label);
-                            finishCurrentCaptureRequested = false;
-                            lastUtterancePcm = tracker.trimmedOwnerPcm(voicePcm.toByteArray());
-                            return ownerText;
-                        }
-                        if (!owner && tracker.getLastOwnerText().isEmpty()) {
-                            Log.i(TAG, "Post-wake trailing audio foreign before owner words; falling back to bare wake");
-                            publishLocalPartial("", lastShown, phase, label);
-                            commandStarted = false;
-                            break;
-                        }
-                    } else {
-                        trailingCheckPending = false;
-                    }
-                }
-
-                if (!lockActive || (speakerState == 1 && !tracker.hasTrailingForeign())) {
+                double rms = WatchAudioUtils.computeRms(block, read);
+                WatchSessionHub.publishAudioLevel(WatchAudioUtils.normalizeLevel(rms, noiseFloor));
+                speech.feed(block, read, rms, session::accept);
+                String cmd = localCommandPart(session.text());
+                if (!cmd.isEmpty()) hasCommand = true;
+                if (activeClaim == null) {
                     lastShown = publishLocalPartial(cmd, lastShown, phase, label);
                 }
-
-                if (lockActive
-                        && speakerState == 0
-                        && speakerVerifyFuture == null
-                        && voicePcm.size() >= TrailingSpeakerTracker.EARLY_VERIFY_BYTES) {
-                    final byte[] snap = tailPcmSlice(voicePcm.toByteArray(), 96_000);
-                    try {
-                        speakerVerifyFuture = wakeCheckExecutor.submit(() -> hostRpc.verifySpeaker(snap));
-                        trailingCheckPending = false;
-                    } catch (RuntimeException ignored) {
-                        speakerState = 1;
-                        tracker.onOwnerVerified(cmd, voicePcm.size());
-                    }
-                } else if (lockActive
-                        && speakerState == 1
-                        && tracker.shouldTriggerTrailingCheck(voicePcm.size(), speakerVerifyFuture != null)) {
-                    final byte[] tail = tailPcmSlice(
-                            voicePcm.toByteArray(), TrailingSpeakerTracker.TRAILING_WINDOW_BYTES);
-                    try {
-                        speakerVerifyFuture = wakeCheckExecutor.submit(() -> hostRpc.verifySpeaker(tail));
-                        trailingCheckPending = true;
-                    } catch (RuntimeException ignored) {
-                        trailingCheckPending = false;
-                    }
-                }
-
-                boolean finishNow = finishCurrentCaptureRequested;
-                if (commandStarted
-                        && (finishNow
-                                || silence >= LOCAL_CMD_SILENCE_BLOCKS
-                                || (silence >= 3 && session.isEndpoint())
-                                || blocks >= CMD_MAX_BLOCKS)) {
-                    byte[] capturedPcm = voicePcm.toByteArray();
-                    if (lockActive && speakerState == 0) {
-                        boolean owner = false;
-                        if (speakerVerifyFuture != null) {
-                            try {
-                                owner = Boolean.TRUE.equals(
-                                        speakerVerifyFuture.get(1_500L, TimeUnit.MILLISECONDS));
-                            } catch (Throwable ignored) {
-                                owner = true;
-                            }
-                            speakerVerifyFuture = null;
-                            trailingCheckPending = false;
-                        } else if (capturedPcm.length >= TrailingSpeakerTracker.MIN_END_VERIFY_BYTES) {
-                            owner = hostRpc.verifySpeaker(tailPcmSlice(capturedPcm, 96_000));
-                        } else {
-                            Log.i(TAG, "Post-wake utterance too short to verify (<0.4s, bytes="
-                                    + capturedPcm.length + "); rejecting under speaker lock");
-                            owner = false;
-                        }
-                        if (!owner) {
-                            Log.i(TAG, "Finished post-wake utterance rejected as foreign/unverified speaker; falling back to bare wake");
-                            publishLocalPartial("", lastShown, phase, label);
-                            commandStarted = false;
-                            break;
-                        }
-                        speakerState = 1;
-                    }
-                    if (lockActive
-                            && speakerState == 1
-                            && tracker.hasTrailingForeign()
-                            && !tracker.getLastOwnerText().isEmpty()) {
-                        String ownerText = tracker.getLastOwnerText();
-                        publishLocalPartial(ownerText, lastShown, phase, label);
-                        finishCurrentCaptureRequested = false;
-                        lastUtterancePcm = tracker.trimmedOwnerPcm(capturedPcm);
-                        return ownerText;
-                    }
-                    String fin = localCommandPart(session.finish());
-                    if (fin.isEmpty()) fin = cmd;
-                    publishLocalPartial(fin, lastShown, phase, label);
-                    finishCurrentCaptureRequested = false;
-                    lastUtterancePcm = fin.isEmpty() ? null : capturedPcm;
-                    return fin;
-                }
-                if (!commandStarted
-                        && (finishNow || silence >= LOCAL_BARE_WAKE_SILENCE_BLOCKS || blocks >= CMD_MAX_BLOCKS)) {
-                    break;
-                }
+                boolean bareWake = !hasCommand && speech.quietBlocks() >= LOCAL_BARE_WAKE_SILENCE_BLOCKS;
+                if (!bareWake && !finishCurrentCaptureRequested && !speech.finished()) continue;
+                // Son heceleri çözmeden boş uyandırma ya da bitmiş komut kararı verme.
+                String fin = localCommandPart(session.finish());
+                if (fin.isEmpty()) fin = cmd;
+                if (fin.isEmpty() && !finishCurrentCaptureRequested) break;
+                finishCurrentCaptureRequested = false;
+                publishLocalPartial(fin, lastShown, phase, label);
+                return fin;
             }
         } finally {
-            if (speakerVerifyFuture != null) speakerVerifyFuture.cancel(true);
             session.release();
         }
         finishCurrentCaptureRequested = false;
@@ -1692,7 +1449,6 @@ public final class WatchWakeService extends Service {
             return null;
         }
         speaker.playWakeChimeBlocking();
-        drainRecorder(recorder, block, 180L);
         if (isLocalCaptureAborted()) return null;
         return captureLocalUtterance(recorder, block, noiseFloor, local, CMD_START_WAIT_BLOCKS, phase, label);
     }
@@ -1707,247 +1463,44 @@ public final class WatchWakeService extends Service {
             WatchSessionHub.Phase phase,
             String label) {
         SovraLocalStt.Session session = local.newSession();
-        double floor = noiseFloor;
-        boolean started = false;
-        int waitBlocks = 0;
-        int silence = 0;
-        int blocks = 0;
+        CommandSpeech speech = new CommandSpeech(
+                WatchAudioUtils.adaptiveThreshold(noiseFloor, MIN_SPEECH_RMS),
+                wakePeakRms, false);
         int emptyReads = 0;
         String lastShown = null;
-        lastUtterancePcm = null;
-        // Sahip-ses kilidi açıkken: ses sahibinki diye doğrulanana kadar ekrana hiçbir yazı basılmaz;
-        // yabancı ses gelirse sessizce atlanıp sahip dinlenmeye devam edilir.
-        final boolean lockActive = isSpeakerLockActiveForVoice();
-        int speakerState = lockActive ? 0 : 1; // 0=bekliyor, 1=sahip, -1=yabancı
-        Future<Boolean> speakerVerifyFuture = null;
-        boolean trailingCheckPending = false;
-        TrailingSpeakerTracker tracker = new TrailingSpeakerTracker();
-        int foreignSkips = 0;
-        final long foreignWaitDeadlineMs =
-                System.currentTimeMillis() + Math.max(9_000L, startWaitBlocks * 100L + 3_500L);
-        // Sahip-ses doğrulaması için komut sesi: yalnız etkin konuşmada tampon kopyası (≤12 sn).
-        java.io.ByteArrayOutputStream voicePcm = new java.io.ByteArrayOutputStream(64 * 1024);
         try {
-            while (true) {
+            for (int blocks = 0; ; ) {
                 if (isLocalCaptureAborted()) return null;
                 int read = recorder.read(block, 0, block.length);
                 if (read <= 0) {
                     if (read < 0 || ++emptyReads > 50) return null;
                     continue;
                 }
+                emptyReads = 0;
+                blocks++;
                 double rms = WatchAudioUtils.computeRms(block, read);
-                double threshold = WatchAudioUtils.adaptiveThreshold(floor, MIN_SPEECH_RMS * 0.90);
-                WatchSessionHub.publishAudioLevel(WatchAudioUtils.normalizeLevel(rms, floor));
-                session.accept(block, read);
-                WatchAudioUtils.appendCappedPcm(voicePcm, block, read, WatchHostRpc.MAX_COMMAND_VOICE_PCM_BYTES);
-                String cmd = localCommandPart(session.text());
-                boolean meaningful = !cmd.isEmpty();
-
-                // Erken ve kayan ses doğrulama sonucunu kontrol et (ekrana yazı yalnız sahip doğrulandıysa çıkar).
-                if (speakerVerifyFuture != null && speakerVerifyFuture.isDone()) {
-                    boolean owner = true;
-                    try {
-                        owner = Boolean.TRUE.equals(speakerVerifyFuture.get());
-                    } catch (Throwable ignored) {
-                        owner = true;
+                WatchSessionHub.publishAudioLevel(WatchAudioUtils.normalizeLevel(rms, noiseFloor));
+                speech.feed(block, read, rms, session::accept);
+                if (!speech.started()) {
+                    if (finishCurrentCaptureRequested || blocks >= startWaitBlocks) {
+                        finishCurrentCaptureRequested = false;
+                        return "";
                     }
-                    speakerVerifyFuture = null;
-                    if (speakerState == 0) {
-                        trailingCheckPending = false;
-                        speakerState = owner ? 1 : -1;
-                        if (owner) {
-                            tracker.onOwnerVerified(cmd, voicePcm.size());
-                            lastShown = publishLocalPartial(cmd, lastShown, phase, label);
-                        } else {
-                            Log.i(TAG, "Live utterance rejected as foreign speaker; hiding transcript and continuing");
-                            lastShown = publishLocalPartial("", lastShown, phase, label);
-                        }
-                    } else if (speakerState == 1 && trailingCheckPending) {
-                        trailingCheckPending = false;
-                        if (tracker.onTrailingResult(owner, cmd, voicePcm.size())) {
-                            Log.i(TAG, "Trailing audio switched to foreign speaker; returning owner utterance");
-                            String ownerText = tracker.getLastOwnerText();
-                            publishLocalPartial(ownerText, lastShown, phase, label);
-                            finishCurrentCaptureRequested = false;
-                            lastUtterancePcm = tracker.trimmedOwnerPcm(voicePcm.toByteArray());
-                            return ownerText;
-                        }
-                        if (!owner && tracker.getLastOwnerText().isEmpty()) {
-                            Log.i(TAG, "Trailing audio foreign before owner words; treating as foreign speaker");
-                            speakerState = -1;
-                            tracker.reset();
-                            lastShown = publishLocalPartial("", lastShown, phase, label);
-                        }
-                    } else {
-                        trailingCheckPending = false;
-                    }
+                    continue;
                 }
-
-                if (speakerState == 1 && !tracker.hasTrailingForeign()) {
+                String cmd = localCommandPart(session.text());
+                if (activeClaim == null) {
                     lastShown = publishLocalPartial(cmd, lastShown, phase, label);
                 }
-                if (!started) {
-                    waitBlocks++;
-                    if (rms >= threshold || meaningful) {
-                        started = true;
-                        silence = 0;
-                    } else {
-                        // Konuşma başlamadan önceki sessizlik doğrulama sesine katılmaz.
-                        voicePcm.reset();
-                        floor = WatchAudioUtils.updateNoiseFloor(floor, rms);
-                        if (waitBlocks >= startWaitBlocks || finishCurrentCaptureRequested) {
-                            finishCurrentCaptureRequested = false;
-                            return "";
-                        }
-                    }
-                    continue;
-                }
-                blocks++;
-                if (rms >= threshold * 0.72) {
-                    silence = 0;
-                } else {
-                    silence++;
-                }
-
-                // Kilit açıkken ~0.75 sn konuşma birikince arka planda hızlıca ses sahibini doğrula.
-                if (lockActive
-                        && speakerState == 0
-                        && speakerVerifyFuture == null
-                        && voicePcm.size() >= TrailingSpeakerTracker.EARLY_VERIFY_BYTES) {
-                    final byte[] snap = tailPcmSlice(voicePcm.toByteArray(), 96_000);
-                    try {
-                        speakerVerifyFuture = wakeCheckExecutor.submit(() -> hostRpc.verifySpeaker(snap));
-                        trailingCheckPending = false;
-                    } catch (RuntimeException ignored) {
-                        speakerState = 1;
-                        tracker.onOwnerVerified(cmd, voicePcm.size());
-                    }
-                } else if (lockActive
-                        && speakerState == 1
-                        && tracker.shouldTriggerTrailingCheck(voicePcm.size(), speakerVerifyFuture != null)) {
-                    final byte[] tail = tailPcmSlice(
-                            voicePcm.toByteArray(), TrailingSpeakerTracker.TRAILING_WINDOW_BYTES);
-                    try {
-                        speakerVerifyFuture = wakeCheckExecutor.submit(() -> hostRpc.verifySpeaker(tail));
-                        trailingCheckPending = true;
-                    } catch (RuntimeException ignored) {
-                        trailingCheckPending = false;
-                    }
-                }
-
-                // Yabancı ses kesinleştiyse: hızlıca sıfırlayıp sahibi dinlemeye dön (kör nokta yok).
-                if (speakerState == -1) {
-                    boolean finishRequested = finishCurrentCaptureRequested;
-                    if (silence >= 2 || blocks >= 12 || finishRequested) {
-                        if (speakerVerifyFuture != null) {
-                            speakerVerifyFuture.cancel(true);
-                            speakerVerifyFuture = null;
-                        }
-                        trailingCheckPending = false;
-                        tracker.reset();
-                        session.release();
-                        session = local.newSession();
-                        voicePcm.reset();
-                        floor = Math.min(600.0, Math.max(floor, rms * 0.72));
-                        started = false;
-                        silence = 0;
-                        blocks = 0;
-                        waitBlocks = 0;
-                        speakerState = 0;
-                        lastShown = null;
-                        if (finishRequested
-                                || ++foreignSkips >= 10
-                                || System.currentTimeMillis() >= foreignWaitDeadlineMs) {
-                            finishCurrentCaptureRequested = false;
-                            return "";
-                        }
-                    }
-                    continue;
-                }
-
-                if (finishCurrentCaptureRequested
-                        || blocks >= CMD_MAX_BLOCKS
-                        || (meaningful
-                                && (silence >= LOCAL_CMD_SILENCE_BLOCKS
-                                        || (silence >= 3 && session.isEndpoint())))) {
-                    byte[] capturedPcm = voicePcm.toByteArray();
-                    // Konuşma kısa sürdüyse veya erken doğrulama bitmediyse ekrana yazmadan önce doğrula.
-                    if (lockActive && speakerState == 0) {
-                        boolean owner = false;
-                        if (speakerVerifyFuture != null) {
-                            try {
-                                owner = Boolean.TRUE.equals(
-                                        speakerVerifyFuture.get(1_500L, TimeUnit.MILLISECONDS));
-                            } catch (Throwable ignored) {
-                                owner = true;
-                            }
-                            speakerVerifyFuture = null;
-                            trailingCheckPending = false;
-                        } else if (capturedPcm.length >= TrailingSpeakerTracker.MIN_END_VERIFY_BYTES) {
-                            owner = hostRpc.verifySpeaker(tailPcmSlice(capturedPcm, 96_000));
-                        } else {
-                            Log.i(TAG, "Finished utterance too short to verify (<0.4s, bytes="
-                                    + capturedPcm.length + "); rejecting under speaker lock");
-                            owner = false;
-                        }
-                        if (!owner) {
-                            Log.i(TAG, "Finished utterance rejected as foreign/unverified speaker; staying in listening mode");
-                            tracker.reset();
-                            trailingCheckPending = false;
-                            session.release();
-                            session = local.newSession();
-                            voicePcm.reset();
-                            floor = Math.min(600.0, Math.max(floor, rms * 0.72));
-                            started = false;
-                            silence = 0;
-                            blocks = 0;
-                            waitBlocks = 0;
-                            speakerState = 0;
-                            lastShown = null;
-                            boolean finishRequested = finishCurrentCaptureRequested;
-                            finishCurrentCaptureRequested = false;
-                            if (finishRequested
-                                    || ++foreignSkips >= 10
-                                    || System.currentTimeMillis() >= foreignWaitDeadlineMs) {
-                                return "";
-                            }
-                            continue;
-                        }
-                        speakerState = 1;
-                    }
-                    if (lockActive
-                            && speakerState == 1
-                            && tracker.hasTrailingForeign()
-                            && !tracker.getLastOwnerText().isEmpty()) {
-                        String ownerText = tracker.getLastOwnerText();
-                        publishLocalPartial(ownerText, lastShown, phase, label);
-                        finishCurrentCaptureRequested = false;
-                        lastUtterancePcm = tracker.trimmedOwnerPcm(capturedPcm);
-                        return ownerText;
-                    }
-                    String fin = localCommandPart(session.finish());
-                    if (fin.isEmpty()) fin = cmd;
-                    publishLocalPartial(fin, lastShown, phase, label);
-                    finishCurrentCaptureRequested = false;
-                    lastUtterancePcm = fin.isEmpty() ? null : capturedPcm;
-                    return fin;
-                }
-                if (!meaningful && silence >= 10) {
-                    started = false;
-                    voicePcm.reset();
-                    if (lockActive) {
-                        speakerState = 0;
-                        trailingCheckPending = false;
-                        tracker.reset();
-                        if (speakerVerifyFuture != null) {
-                            speakerVerifyFuture.cancel(true);
-                            speakerVerifyFuture = null;
-                        }
-                    }
-                }
+                if (!finishCurrentCaptureRequested && !speech.finished()) continue;
+                // Son heceleri çözmeden boş uyandırma ya da bitmiş komut kararı verme.
+                String fin = localCommandPart(session.finish());
+                if (fin.isEmpty()) fin = cmd;
+                finishCurrentCaptureRequested = false;
+                publishLocalPartial(fin, lastShown, phase, label);
+                return fin;
             }
         } finally {
-            if (speakerVerifyFuture != null) speakerVerifyFuture.cancel(true);
             session.release();
         }
     }
@@ -2052,7 +1605,6 @@ public final class WatchWakeService extends Service {
         if (playChime && !hasPreSpokenCarry) {
             suppressMicUntilMs = System.currentTimeMillis() + 1_500L;
             speaker.playWakeChimeBlocking();
-            drainRecorder(recorder, block, 180L);
         } else if (playChime) {
             speaker.vibrateTick();
         }
@@ -2127,7 +1679,6 @@ public final class WatchWakeService extends Service {
                 turn < MAX_FOLLOWUP_TURNS && !stopRequested && !manualListenRequested && !cancelCurrentCaptureRequested;
                 turn++) {
             ensureWakeLockHeld();
-            drainRecorder(recorder, block, 180L);
             suppressMicUntilMs = 0L;
             finishCurrentCaptureRequested = false;
 
@@ -2177,69 +1728,38 @@ public final class WatchWakeService extends Service {
             int maxWaitBlocks,
             List<byte[]> initialCarryBlocks) {
         ByteArrayOutputStream buf = new ByteArrayOutputStream(SAMPLE_RATE * 2 * 10);
-        Deque<byte[]> preRoll = new ArrayDeque<>(PRE_ROLL_BLOCKS + 1);
-        double floor = initialNoiseFloor;
-        boolean started = false;
         int waitBlocks = 0;
-        int silenceBlocks = 0;
-        int recordedBlocks = 0;
 
         if (initialCarryBlocks != null && !initialCarryBlocks.isEmpty()) {
-            started = true;
             for (byte[] chunk : initialCarryBlocks) {
                 if (chunk != null && chunk.length > 0) {
                     buf.write(chunk, 0, chunk.length);
-                    recordedBlocks++;
                 }
             }
         }
 
+        CommandSpeech speech = new CommandSpeech(
+                WatchAudioUtils.adaptiveThreshold(initialNoiseFloor, MIN_SPEECH_RMS), 0, buf.size() > 0);
+        CommandSpeech.Sink sink = (samples, n) -> {
+            byte[] pcm = WatchAudioUtils.shortsToLittleEndianBytes(samples, n);
+            buf.write(pcm, 0, pcm.length);
+        };
         while (!stopRequested && !cancelCurrentCaptureRequested) {
             if (manualListenRequested) return null;
             int read = recorder.read(block, 0, block.length);
             if (read <= 0) continue;
 
             double rms = WatchAudioUtils.computeRms(block, read);
-            double threshold = WatchAudioUtils.adaptiveThreshold(floor, MIN_SPEECH_RMS * 0.90);
-            WatchSessionHub.publishAudioLevel(WatchAudioUtils.normalizeLevel(rms, floor));
-            byte[] pcm = WatchAudioUtils.shortsToLittleEndianBytes(block, read);
-
-            if (!started) {
-                waitBlocks++;
-                if (rms >= threshold) {
-                    started = true;
-                    for (byte[] prior : preRoll) buf.write(prior, 0, prior.length);
-                    preRoll.clear();
-                    buf.write(pcm, 0, pcm.length);
-                    recordedBlocks = 1;
-                } else {
-                    floor = WatchAudioUtils.updateNoiseFloor(floor, rms);
-                    if (preRoll.size() >= PRE_ROLL_BLOCKS) preRoll.removeFirst();
-                    preRoll.addLast(pcm);
-                    if (finishCurrentCaptureRequested || waitBlocks >= maxWaitBlocks) {
-                        break;
-                    }
-                }
-            } else {
-                buf.write(pcm, 0, pcm.length);
-                recordedBlocks++;
-                if (rms >= threshold * 0.72) {
-                    silenceBlocks = 0;
-                } else {
-                    silenceBlocks++;
-                }
-                if (finishCurrentCaptureRequested
-                        || silenceBlocks >= CMD_SILENCE_BLOCKS
-                        || recordedBlocks >= CMD_MAX_BLOCKS) {
-                    break;
-                }
-            }
+            WatchSessionHub.publishAudioLevel(WatchAudioUtils.normalizeLevel(rms, initialNoiseFloor));
+            speech.feed(block, read, rms, sink);
+            if (finishCurrentCaptureRequested || speech.finished()) break;
+            if (!speech.started() && ++waitBlocks >= maxWaitBlocks) break;
         }
 
         finishCurrentCaptureRequested = false;
         if (stopRequested || cancelCurrentCaptureRequested) return null;
         byte[] out = buf.toByteArray();
-        if (!started || out.length < SAMPLE_RATE / 2) return null;
+        if (!speech.started() || out.length < SAMPLE_RATE / 2) return null;
         return out;
     }
 
@@ -2373,14 +1893,6 @@ public final class WatchWakeService extends Service {
         } finally {
             WatchSessionHub.publishAudioLevel(0f);
             suppressMicUntilMs = System.currentTimeMillis() + ECHO_COOLDOWN_MS;
-        }
-    }
-
-    private void drainRecorder(AudioRecord recorder, short[] scratch, long durationMs) {
-        long until = System.currentTimeMillis() + durationMs;
-        while (System.currentTimeMillis() < until && !stopRequested) {
-            int r = recorder.read(scratch, 0, Math.min(scratch.length, SAMPLE_RATE / 20));
-            if (r <= 0) break;
         }
     }
 

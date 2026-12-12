@@ -1604,8 +1604,6 @@ export function HeySovraAssistant(props: HeySovraAssistantProps) {
 
     try {
       const rec = startInAppVoiceRecording({
-        maxDurationMs: 12_000,
-        silenceStopMs: 1_100,
         onLevel: setMicLevel,
       });
       recorderRef.current = rec;

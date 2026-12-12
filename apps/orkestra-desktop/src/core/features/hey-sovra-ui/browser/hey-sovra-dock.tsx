@@ -25,7 +25,6 @@ import {
   type StreamingDictationClient,
 } from './hey-sovra-voice';
 import { getHeySovraClient } from './heySovra-client';
-import { checkSpeakerPcm, isForeignVoiceClip } from './speaker-lock-check';
 import {
   DEFAULT_HEY_SOVRA_STATE,
   type HeySovraAttachment,
@@ -365,7 +364,6 @@ export function HeySovraDock({
   const userTypingRef = useRef(false);
   const pendingAutoRelistenRef = useRef(false);
   const autoRelistenTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const foreignVoiceSkipsRef = useRef(0);
   const recordingSessionRef = useRef(0);
   const partialInFlightRef = useRef(false);
   const messageAudioChunksRef = useRef<
@@ -463,10 +461,7 @@ export function HeySovraDock({
   }, []);
 
   const handleVoiceClipComplete = useCallback(
-    async (
-      clip: CapturedVoiceClip,
-      meta?: { fromAutoRelisten?: boolean; fromVoiceWake?: boolean }
-    ) => {
+    async (clip: CapturedVoiceClip) => {
       recordingSessionRef.current += 1;
       partialInFlightRef.current = false;
       setInterimTranscript('');
@@ -476,28 +471,6 @@ export function HeySovraDock({
       setLocalError(null);
       clearAutoRelisten();
       userTypingRef.current = false;
-
-      // Konuşmacı kilidi açık ve ses parmak izi kayıtlıysa, manuel başlatma dahil
-      // TV/başka birinin sesini ekrana yazmadan sessizce yok say; otomatik yeniden dinlemede
-      // kullanıcıyı dinlemeye devam et (en fazla 3 kez).
-      const enforceSpeakerLock =
-        stateRef.current.speakerLockEnabled === true && stateRef.current.speakerEnrolled === true;
-      if (enforceSpeakerLock && (await isForeignVoiceClip(clip, stateRef.current))) {
-        if (meta?.fromAutoRelisten) {
-          foreignVoiceSkipsRef.current += 1;
-          if (mountedRef.current && foreignVoiceSkipsRef.current <= 3 && !userTypingRef.current) {
-            scheduleAutoRelistenRef.current();
-            return;
-          }
-        }
-        foreignVoiceSkipsRef.current = 0;
-        if (mountedRef.current) {
-          setState((prev) => ({ ...prev, busy: false, listeningState: 'idle' }));
-        }
-        cancelBackendListen();
-        return;
-      }
-      foreignVoiceSkipsRef.current = 0;
 
       const attachedItems = attachmentsRef.current;
       const liveText = clip.liveTranscript?.trim() ?? '';
@@ -641,22 +614,11 @@ export function HeySovraDock({
         );
       }
     },
-    [cancelBackendListen, clearAutoRelisten, playReplyAudio]
+    [clearAutoRelisten, playReplyAudio]
   );
 
   const startRecording = useCallback(
-    async (options?: { fromAutoRelisten?: boolean; fromVoiceWake?: boolean }) => {
-      // Düğmeye doğrudan bağlandığında ilk argüman tıklama olayıdır; yalnız açık bayrağa güven.
-      const fromAutoRelisten =
-        typeof options === 'object' && options !== null && options.fromAutoRelisten === true;
-      const fromVoiceWake =
-        typeof options === 'object' && options !== null && options.fromVoiceWake === true;
-      const enforceSpeakerLock =
-        stateRef.current.speakerLockEnabled === true &&
-        stateRef.current.speakerEnrolled === true;
-      if (!fromAutoRelisten) {
-        foreignVoiceSkipsRef.current = 0;
-      }
+    async () => {
       setLocalError(null);
       clearAutoRelisten();
       playerRef.current?.stop();
@@ -694,21 +656,6 @@ export function HeySovraDock({
 
       const started = await recorderRef.current?.start({
         streamingClient,
-        ...(enforceSpeakerLock
-          ? {
-              verifySpeakerChunk: (pcm16Base64: string, sampleRate: number) =>
-                checkSpeakerPcm(pcm16Base64, sampleRate, stateRef.current),
-              onSpeakerStateChange: (speakerState: 'pending' | 'owner' | 'foreign') => {
-                if (
-                  speakerState === 'foreign' &&
-                  mountedRef.current &&
-                  recordingSessionRef.current === sessionId
-                ) {
-                  setInterimTranscript('');
-                }
-              },
-            }
-          : {}),
         onLevel: (level) => setAudioLevel(level),
         onLiveTranscript: (liveText) => {
           if (mountedRef.current && recordingSessionRef.current === sessionId && liveText.trim()) {
@@ -744,7 +691,7 @@ export function HeySovraDock({
             });
         },
         onComplete: (clip) => {
-          void handleVoiceClipComplete(clip, { fromAutoRelisten, fromVoiceWake });
+          void handleVoiceClipComplete(clip);
         },
         onCancel: () => {
           recordingSessionRef.current += 1;
@@ -809,7 +756,7 @@ export function HeySovraDock({
         return;
       }
       pendingAutoRelistenRef.current = false;
-      void startRecording({ fromAutoRelisten: true });
+      void startRecording();
     }, AUTO_RELISTEN_ECHO_GUARD_MS);
   }, [startRecording]);
 
@@ -1076,9 +1023,7 @@ export function HeySovraDock({
               setOpen(true);
               setLocalError(null);
               if (event.autoListen === true && !event.daemonCapturing) {
-                void startRecording({
-                  fromVoiceWake: event.wakeSource === 'daemon' || event.wakeSource === 'wake-mac',
-                });
+                void startRecording();
               }
               return;
             }

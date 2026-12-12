@@ -28,7 +28,36 @@ signal(SIGTERM) { _ in
 }
 signal(SIGPIPE, SIG_IGN)
 
+// Ses tanıma veya cihaz seçimi beklerken dolan boru mikrofonu durdurmasın.
+// Yavaş okuyucuda bellek büyümesini sınırlayıp blokları sırayla yaz.
+final class MicOutput {
+    private let queue = DispatchQueue(label: "sovra.mic.stdout")
+    private let slots = DispatchSemaphore(value: 64)
+
+    func enqueue(_ samples: UnsafePointer<Int16>, count: Int) {
+        guard slots.wait(timeout: .now()) == .success else { return }
+        let data = Data(bytes: samples, count: count * MemoryLayout<Int16>.size)
+        queue.async { [slots] in
+            defer { slots.signal() }
+            data.withUnsafeBytes { bytes in
+                guard let start = bytes.baseAddress else { return }
+                var written = 0
+                while written < bytes.count && !shouldStop {
+                    let n = Darwin.write(STDOUT_FILENO, start.advanced(by: written), bytes.count - written)
+                    if n < 0 && errno == EINTR { continue }
+                    if n <= 0 {
+                        shouldStop = true
+                        return
+                    }
+                    written += n
+                }
+            }
+        }
+    }
+}
+
 final class MicCaptureController {
+    private let output = MicOutput()
     private let targetFormat: AVAudioFormat
     private var engine: AVAudioEngine?
     private var configObserver: NSObjectProtocol?
@@ -172,14 +201,30 @@ final class MicCaptureController {
     }
 
     @discardableResult
-    private func configureAndStartEngine(reason: String) -> Bool {
+    private func configureAndStartEngine(reason: String, processVoice: Bool = true) -> Bool {
         teardownEngine()
 
         let nextEngine = AVAudioEngine()
         let inputNode = nextEngine.inputNode
+        // Donanım destekliyorsa görüşme tipi yankı ve gürültü temizliğini kullan.
+        // Otomatik kazanç uzaktaki televizyonu da yükseltebilir.
+        if processVoice {
+            do {
+                try inputNode.setVoiceProcessingEnabled(true)
+                inputNode.isVoiceProcessingAGCEnabled = false
+                if #available(macOS 14.0, *) {
+                    inputNode.voiceProcessingOtherAudioDuckingConfiguration =
+                        AVAudioVoiceProcessingOtherAudioDuckingConfiguration(
+                            enableAdvancedDucking: false, duckingLevel: .min)
+                }
+            } catch {
+                return configureAndStartEngine(reason: reason, processVoice: false)
+            }
+        }
         let inputFormat = inputNode.outputFormat(forBus: 0)
 
         guard inputFormat.sampleRate > 0, inputFormat.channelCount > 0 else {
+            if processVoice { return configureAndStartEngine(reason: reason, processVoice: false) }
             recordFailure(
                 reason: reason,
                 detail: "kullanılabilir mikrofon girişi bulunamadı (sr=\(inputFormat.sampleRate), ch=\(inputFormat.channelCount))"
@@ -188,6 +233,7 @@ final class MicCaptureController {
         }
 
         guard let converter = AVAudioConverter(from: inputFormat, to: targetFormat) else {
+            if processVoice { return configureAndStartEngine(reason: reason, processVoice: false) }
             recordFailure(reason: reason, detail: "ses dönüştürücü oluşturulamadı")
             return false
         }
@@ -195,6 +241,7 @@ final class MicCaptureController {
         let ratio = targetSampleRate / inputFormat.sampleRate
         let outFormat = targetFormat
 
+        let micOutput = output
         inputNode.installTap(onBus: 0, bufferSize: tapBufferSize, format: inputFormat) { buffer, _ in
             if shouldStop {
                 return
@@ -228,17 +275,7 @@ final class MicCaptureController {
                 return
             }
 
-            let byteCount = frameCount * MemoryLayout<Int16>.size
-            let rawPtr = UnsafeRawPointer(channelData[0])
-            var written = 0
-            while written < byteCount {
-                let rc = Darwin.write(STDOUT_FILENO, rawPtr.advanced(by: written), byteCount - written)
-                if rc <= 0 {
-                    shouldStop = true
-                    break
-                }
-                written += rc
-            }
+            micOutput.enqueue(channelData[0], count: frameCount)
         }
         tapInstalled = true
 
@@ -258,6 +295,7 @@ final class MicCaptureController {
         } catch {
             engine = nextEngine
             teardownEngine()
+            if processVoice { return configureAndStartEngine(reason: reason, processVoice: false) }
             recordFailure(reason: reason, detail: "ses motoru başlatılamadı: \(error.localizedDescription)")
             return false
         }

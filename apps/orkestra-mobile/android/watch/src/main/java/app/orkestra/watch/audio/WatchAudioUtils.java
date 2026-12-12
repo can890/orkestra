@@ -165,8 +165,10 @@ public final class WatchAudioUtils {
     public static AudioRecord openBestAudioRecord(Context context, int sampleRate, int blockSamples) {
         int minBuf = AudioRecord.getMinBufferSize(
                 sampleRate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
-        int bufSize = Math.max(minBuf * 2, blockSamples * 2 * 6);
-        int[] sources = {MediaRecorder.AudioSource.VOICE_RECOGNITION, MediaRecorder.AudioSource.MIC};
+        // Uyanma yanıtı beklenirken kaydın başı taşmasın.
+        int bufSize = Math.max(minBuf * 2, blockSamples * 2 * 45);
+        int[] sources = {MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+                MediaRecorder.AudioSource.VOICE_RECOGNITION, MediaRecorder.AudioSource.MIC};
         for (int source : sources) {
             try {
                 AudioRecord rec = new AudioRecord(

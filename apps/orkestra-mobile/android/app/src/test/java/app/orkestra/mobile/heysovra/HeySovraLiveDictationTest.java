@@ -15,8 +15,8 @@ public class HeySovraLiveDictationTest {
     @Test
     public void exposesTightTurkishDictationDefaultsAndClampsRmsLevel() {
         assertEquals("tr-TR", HeySovraLiveDictation.DEFAULT_LANGUAGE);
-        assertEquals(600L, HeySovraLiveDictation.COMPLETE_SILENCE_MS);
-        assertEquals(500L, HeySovraLiveDictation.POSSIBLY_COMPLETE_SILENCE_MS);
+        assertEquals(2_200L, HeySovraLiveDictation.COMPLETE_SILENCE_MS);
+        assertEquals(2_200L, HeySovraLiveDictation.POSSIBLY_COMPLETE_SILENCE_MS);
         assertEquals(900L, HeySovraLiveDictation.MINIMUM_SPEECH_LENGTH_MS);
 
         assertEquals(0f, HeySovraLiveDictation.normalizeRmsDb(-5f), 1e-6f);

@@ -2,6 +2,7 @@ apply plugin: 'com.android.application'
 apply from: '../sherpa-onnx.gradle'
 
 android {
+    sourceSets.main.java.srcDir '../shared/src/main/java'
     namespace = "app.orkestra.watch"
     compileSdk = rootProject.ext.compileSdkVersion
 
