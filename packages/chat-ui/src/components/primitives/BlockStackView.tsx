@@ -2,7 +2,7 @@ import { BLOCK_REGISTRY } from '@components/rows/markdown/block-registry';
 import type { StackLayout } from '@core/compose';
 import type { Measured } from '@core/define';
 import type { BlockLeafLayout } from '@core/layout/layout-types';
-import { For } from 'solid-js';
+import { For, createMemo } from 'solid-js';
 import { Dynamic } from 'solid-js/web';
 
 function BlockLeafRender(props: { node: Measured<BlockLeafLayout> }) {
@@ -18,23 +18,23 @@ export type BlockStackViewProps = {
 };
 
 export function BlockStackView(props: BlockStackViewProps) {
-  const placed = () => props.node.layout.placed;
+  // stack() allocates fresh placement wrappers on each streamed chunk.
+  // Keep a settled block mounted only while its measured child and position
+  // are identical. A growing paragraph or code fence gets a new measurement
+  // and must remount because leaf renderers snapshot their layout at mount.
+  const placed = createMemo<StackLayout['placed']>((previous) =>
+    props.node.layout.placed.map((item, index) => {
+      const old = previous?.[index];
+      return old && old.child === item.child && old.top === item.top && old.id === item.id
+        ? old
+        : item;
+    })
+  );
   return (
     <div
       data-chat-message-body={props.messageBodyRole}
       style={{ position: 'relative', height: `${props.node.height}px`, width: '100%' }}
     >
-      {/*
-       * Key by reference. stack() rebuilds placed[] with fresh wrapper objects
-       * every layout pass, so <For> recreates each row on every streaming chunk.
-       * That remount is intentional: block defs snapshot props.node.layout at
-       * mount (e.g. `const l = props.node.layout` in code.def / prose.def), so a
-       * growing block's content only stays in sync if its row is recreated when
-       * the layout changes. (A persistent-row optimization keyed by block id was
-       * tried and reverted — it left growing blocks frozen at their first layout
-       * while the reserved height kept growing, producing one-line code blocks
-       * surrounded by blank space until the turn committed.)
-       */}
       <For each={placed()}>
         {(p) => (
           <div

@@ -71,6 +71,22 @@ describe('createChatCaches().parseBlocksStreaming', () => {
     expect(caches.parseBlocksStreaming('m1', '   ')).toEqual([]);
   });
 
+  it('shares a growing tail until the next change, eviction or commit', () => {
+    const caches = createChatCaches();
+    const text = 'First.\n\nSecond';
+    const blocks = caches.parseBlocksStreaming('m1', text);
+    expect(caches.parseBlocksStreaming('m1', text)).toBe(blocks);
+    const extended = caches.parseBlocksStreaming('m1', text + ' paragraph');
+    expect(extended[0]).toBe(blocks[0]);
+    expect(extended[1]).not.toBe(blocks[1]);
+    expect(caches.parseBlocksStreaming('m1', text)).not.toBe(extended);
+    caches.evictBlocks('m1');
+    const fresh = caches.parseBlocksStreaming('m1', text);
+    expect(fresh[0]).not.toBe(blocks[0]);
+    caches.parseBlocks('m1', text);
+    expect(caches.parseBlocksStreaming('m1', text)).not.toBe(fresh);
+  });
+
   it('parses a simple growing paragraph without a boundary', () => {
     const caches = createChatCaches();
     const blocks = caches.parseBlocksStreaming('m1', 'Hello world');

@@ -59,7 +59,7 @@ describe('scrolling a 2 000-row transcript', () => {
   it('reports sweep, wheel and streaming cost', async () => {
     await page.viewport(1100, 900);
     const raf = timeAnimationFrames();
-    const m = mountTranscript({ width: 900, height: 800, turns: mixedTranscript(370) });
+    const m = mountTranscript({ width: 900, height: 800, turns: mixedTranscript(425) });
     try {
       await sleep(400);
       m.scrollEl.scrollTop = 0;

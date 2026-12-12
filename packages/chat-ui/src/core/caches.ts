@@ -61,6 +61,8 @@ import { parseMarkdownToBlocks } from './markdown/parse';
 // re-parse/re-measure/re-render into O(tail) per chunk.
 
 type StreamingRecord = {
+  /** Share the current tail between measurement, rendering and screen-reader text. */
+  latest?: { text: string; blocks: Block[] };
   /** Portion of the message text whose blocks are stable (object-identity-stable). */
   stableText: string;
   /** Parsed Block objects for stableText. Never mutated after creation. */
@@ -412,9 +414,9 @@ export function createParseCaches(
     },
 
     parseBlocksStreaming(id, markdown) {
-      if (!markdown.trim()) return [];
-
       let rec = streamCache.get(id);
+      if (rec?.latest?.text === markdown) return rec.latest.blocks;
+      if (!markdown.trim()) return [];
 
       // If the text is not an append (edit/replay), reset and treat all content
       // as a fresh growing tail with no stable prefix.
@@ -459,7 +461,10 @@ export function createParseCaches(
           )
         : [];
 
-      return growingBlocks.length > 0 ? [...rec.stableBlocks, ...growingBlocks] : rec.stableBlocks;
+      const blocks =
+        growingBlocks.length > 0 ? [...rec.stableBlocks, ...growingBlocks] : rec.stableBlocks;
+      rec.latest = { text: markdown, blocks };
+      return blocks;
     },
 
     settledBlockCount(id) {

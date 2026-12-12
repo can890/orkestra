@@ -110,6 +110,28 @@ async function mountAtBottom(width: number, turns = 60): Promise<Mounted> {
 }
 
 describe('wheel scrolling an idle transcript', () => {
+  it('küçük yön değişimlerinde aynı mesaj satırlarını tekrar oluşturmaz', async () => {
+    const m = await mountAtBottom(900);
+    m.scrollEl.scrollTop = Math.round(maxScroll(m) / 2);
+    await waitStill(m.scrollEl);
+    await sleep(300);
+    const canvas = m.host.querySelector('[data-chat-canvas]')!;
+    let mountedRows = 0;
+    const observer = new MutationObserver((changes) => {
+      for (const change of changes) mountedRows += change.addedNodes.length;
+    });
+    observer.observe(canvas, { childList: true });
+    try {
+      for (let step = 0; step < 20; step++) {
+        m.scrollEl.scrollTop += step % 2 === 0 ? -3 : 3;
+        await paint();
+      }
+      expect(mountedRows).toBeLessThanOrEqual(4);
+    } finally {
+      observer.disconnect();
+    }
+  });
+
   for (const width of [900, 520, 320]) {
     it(`moves the content by exactly the wheel delta and never snaps back (${width} px)`, async () => {
       const m = await mountAtBottom(width);
@@ -130,7 +152,27 @@ describe('wheel scrolling an idle transcript', () => {
 
 describe('anchoring inside an item that spans several rows', () => {
   it('keeps a viewport that starts inside an output card in place when heights change', async () => {
-    const m = await mountAtBottom(900, 40);
+    // Düz dosya yolları kart üretmez. Ekranda görülecek gerçek bir medya bağlantısı ekle.
+    const turns = mixedTranscript(40);
+    const turnWithOutput = turns[37]!;
+    turns[37] = {
+      ...turnWithOutput,
+      items: [
+        ...turnWithOutput.items,
+        {
+          kind: 'message',
+          id: 'media',
+          seq: 99,
+          role: 'assistant',
+          text: 'Çıktı\n\n[Video](/work/out/t37-clip.mp4)',
+        },
+      ] as Item[],
+    };
+    const m = mountTranscript({ width: 900, height: 700, turns });
+    mounted = m;
+    await waitStill(m.scrollEl);
+    m.view.scrollToBottom();
+    await waitStill(m.scrollEl);
     // Bir yanıtın çıktı kartı (aynı öğenin ikinci satırı) görüş alanının üstüne gelsin.
     const card = [...m.host.querySelectorAll<HTMLElement>('[data-unit-kind="artifact"]')].at(-1);
     expect(card).toBeDefined();
@@ -160,7 +202,7 @@ describe('anchoring inside an item that spans several rows', () => {
     turn('Başlıyorum.');
     await sleep(200);
     turn('Başlıyorum. '.repeat(40));
-    setVideoAspect('/work/out/t34-clip.mp4', 1080, 1920);
+    setVideoAspect('/work/out/t37-clip.mp4', 1080, 1920);
     await sleep(300);
     await paint();
     expect(topOf(m, cardId)! - before).toBeCloseTo(0, 0);
@@ -168,6 +210,35 @@ describe('anchoring inside an item that spans several rows', () => {
 });
 
 describe('wheel scrolling while a turn streams', () => {
+  it('bitmiş paragrafı korurken yazılmakta olan kodu ve sonraki metni günceller', async () => {
+    const m = mountTranscript({ width: 800, height: 650, turns: [] });
+    mounted = m;
+    const update = (text: string) =>
+      m.state.transcript.activeTurn.set(
+        {
+          id: 'live-code',
+          seq: 1,
+          initiator: 'user',
+          items: [{ kind: 'message', id: 'answer', seq: 1, role: 'assistant', text }] as Item[],
+        },
+        'generating'
+      );
+    const code = 'Tamamlanan paragraf.\n\n```ts\nconst first = 1;';
+    update(code);
+    await paint();
+    const body = () => m.host.querySelector<HTMLElement>('[data-chat-message-body="assistant"]')!;
+    const paragraph = body().firstElementChild;
+    expect(paragraph?.textContent).toContain('Tamamlanan');
+    update(code + '\nconst second = 2;');
+    await paint();
+    expect(body().firstElementChild).toBe(paragraph);
+    expect(body().textContent).toContain('second');
+    update(code + '\nconst second = 2;\n```\n\nSonuç geldi.');
+    await paint();
+    expect(body().firstElementChild).toBe(paragraph);
+    expect(body().textContent).toContain('Sonuç');
+  });
+
   for (const width of [900, 320]) {
     it(`is never pulled back down, and re-engages following at the bottom (${width} px)`, async () => {
       const m = mountTranscript({
@@ -225,6 +296,8 @@ describe('wheel scrolling while a turn streams', () => {
       const timer = setInterval(stream, 40);
       try {
         await sleep(400);
+        // Onuncu parça da 400 ms'de gelir. Boyut ve konumun ekrana işlendiği kareyi bekle.
+        await paint();
         expect(maxScroll(m) - m.scrollEl.scrollTop).toBeLessThanOrEqual(1);
 
         // Eşik (48 px) içinde kalan küçük adımlar ve büyük adımlarla yukarı.
@@ -245,7 +318,10 @@ describe('wheel scrolling while a turn streams', () => {
 
         // En alta in: takip yeniden başlar ve yeni içerikle birlikte en altta kalır.
         for (let k = 0; k < 40 && maxScroll(m) - m.scrollEl.scrollTop > 1; k += 1) {
-          await wheel(m.scrollEl, 400);
+          // Dar ekranda aynı metin daha çok satıra yayılır ve test boyunca uzar.
+          // Uzaktayken daha büyük adım at, sona yaklaşırken yine 400 px kaydır.
+          const remaining = maxScroll(m) - m.scrollEl.scrollTop;
+          await wheel(m.scrollEl, Math.max(400, Math.ceil(remaining / 5)));
           await paint();
         }
         await sleep(400);

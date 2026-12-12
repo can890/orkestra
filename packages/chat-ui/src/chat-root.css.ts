@@ -75,7 +75,8 @@ export const unitRowWrapper = style({
   top: 0,
   left: 0,
   width: '100%',
-  willChange: 'transform',
+  // Native scrolling moves the canvas as a whole. Avoid promoting every rich
+  // message (including offscreen rows) to a separate compositor layer.
   contain: 'layout paint style',
 });
 

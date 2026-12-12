@@ -102,15 +102,12 @@ const DEFAULT_CONTENT_CLASS = defaultContentClass;
 // Vertical breathing room added above the first row and below the last row.
 const TRANSCRIPT_VERTICAL_PADDING = 32;
 
-// Symmetric overscan used when idle or velocity unknown
-const OVERSCAN_BASE = 12;
-// Leading buffer in the direction of scroll; trailing buffer behind it
-const OVERSCAN_LEADING = 20;
-const OVERSCAN_TRAILING = 8;
+// Keep a stable buffer on both sides. A wheel reversal must not remount two
+// bands of rich rows just because the sign of the last delta changed.
+const OVERSCAN_ROWS = 12;
+const RANGE_SLACK = 2;
 
-// Idle-time prefetch: how many rows beyond the overscan window to pre-measure
-// during requestIdleCallback slices. Rows ahead in scroll direction get a
-// larger budget; behind get a smaller one.
+// Measure rows beyond the mounted window only in short idle slices.
 const PREFETCH_AHEAD = 40;
 const PREFETCH_BEHIND = 20;
 // Stop the current idle slice if less than this many ms remain (leaves headroom
@@ -374,7 +371,6 @@ export function ChatRoot(props: ChatRootProps) {
   const rowEls = new Map<number, HTMLDivElement>();
 
   const [totalHeight, setTotalHeight] = createSignal(0);
-  const [scrollVelocity, setScrollVelocity] = createSignal(0);
   const [viewHeight, setViewHeight] = createSignal(600);
   const [containerWidth, setContainerWidth] = createSignal(0);
   const [contentColumnLeft, setContentColumnLeft] = createSignal(0);
@@ -883,33 +879,26 @@ export function ChatRoot(props: ChatRootProps) {
   // are never subscribed inside a rAF callback — they just return cached values).
   // They must NOT write any signals or DOM nodes.
 
-  /**
-   * Computes the list of unit indices that should be rendered, using the
-   * direction-aware asymmetric overscan and the current shadow scroll geometry.
-   */
   function computeVisible(): number[] {
-    const st = shadowScrollTop;
-    const vh = shadowViewHeight;
-    const v = scrollVelocity();
-    let before: number;
-    let after: number;
-    if (v > 0) {
-      before = OVERSCAN_TRAILING;
-      after = OVERSCAN_LEADING;
-    } else if (v < 0) {
-      before = OVERSCAN_LEADING;
-      after = OVERSCAN_TRAILING;
-    } else {
-      before = OVERSCAN_BASE;
-      after = OVERSCAN_BASE;
+    const st = Math.max(0, shadowScrollTop - padTop());
+    const { start, end } = virt.range(st, shadowViewHeight, OVERSCAN_ROWS);
+    const current = visible();
+    // Small moves stay inside the existing buffer. Never reuse an index that
+    // disappeared when a transcript was shortened or switched.
+    if (
+      current.length > 0 &&
+      lastVisibleEnd < virt.count &&
+      (start !== 0 || lastVisibleStart === 0) &&
+      (end !== virt.count - 1 || lastVisibleEnd === end) &&
+      Math.abs(start - lastVisibleStart) <= RANGE_SLACK &&
+      Math.abs(end - lastVisibleEnd) <= RANGE_SLACK
+    ) {
+      return current;
     }
-    const { start, end } = virt.range(Math.max(0, st - padTop()), vh, before, after);
-    const n = units().length;
-    const visEnd = Math.min(end, n - 1);
     lastVisibleStart = start;
-    lastVisibleEnd = visEnd;
+    lastVisibleEnd = end;
     const arr: number[] = [];
-    for (let i = start; i <= visEnd; i++) arr.push(i);
+    for (let i = start; i <= end; i++) arr.push(i);
     return arr;
   }
 
@@ -1274,7 +1263,6 @@ export function ChatRoot(props: ChatRootProps) {
     shadowScrollTop = st;
     shadowViewHeight = viewHeight();
     const userDelta = domSt - expectedScrollTop;
-    setScrollVelocity(userDelta);
 
     // Smooth-scroll suppression: while a smooth scroll animation is in flight
     // the browser moves scrollTop without user input. Keep expectedScrollTop in
@@ -1293,7 +1281,6 @@ export function ChatRoot(props: ChatRootProps) {
       ) {
         endSmoothScroll();
       }
-      schedulePrefetch();
       return;
     }
 
@@ -1329,8 +1316,6 @@ export function ChatRoot(props: ChatRootProps) {
     } else {
       reachStartFired = false;
     }
-
-    schedulePrefetch();
   };
 
   const animatePhase = (): boolean => tweenRegistry.advance(performance.now());
@@ -1440,6 +1425,7 @@ export function ChatRoot(props: ChatRootProps) {
       }
     }
 
+    schedulePrefetch();
     return false;
   };
 
@@ -1478,44 +1464,94 @@ export function ChatRoot(props: ChatRootProps) {
     scheduler.request();
   });
 
-  // Idle-time prefetch state — referenced by readPhase / schedulePrefetch
+  // Keep both cursors across idle slices. Repeated geometry passes should
+  // neither start over behind the viewport nor use a previous model's range.
   let prefetchIdleId: ReturnType<typeof requestIdleCallback> | null = null;
-  let prefetchStart = -1;
-  let prefetchEnd = -1;
-
-  const schedulePrefetch = () => {
-    if (prefetchIdleId !== null) return;
-    prefetchIdleId = requestIdleCallback(runPrefetchSlice, { timeout: 500 });
-  };
+  let prefetchTimer: ReturnType<typeof setTimeout> | null = null;
+  let prefetchWindow: {
+    start: number;
+    end: number;
+    width: number;
+    epoch: number;
+    version: number;
+    count: number;
+    next: number;
+    previous: number;
+  } | null = null;
 
   const cancelPrefetch = () => {
-    if (prefetchIdleId !== null) {
-      cancelIdleCallback(prefetchIdleId);
-      prefetchIdleId = null;
+    if (prefetchIdleId !== null) cancelIdleCallback(prefetchIdleId);
+    if (prefetchTimer !== null) clearTimeout(prefetchTimer);
+    prefetchIdleId = null;
+    prefetchTimer = null;
+  };
+
+  const schedulePrefetch = () => {
+    if (prefetchTimer !== null || prefetchIdleId !== null) return;
+    const us = units();
+    const width = containerWidth();
+    if (!us.length || width <= 0 || lastVisibleEnd < 0) return;
+    const epoch = measureEpoch();
+    if (
+      !prefetchWindow ||
+      prefetchWindow.version !== committedUnitsVersion() ||
+      prefetchWindow.count !== us.length ||
+      prefetchWindow.width !== width ||
+      prefetchWindow.epoch !== epoch ||
+      prefetchWindow.start !== lastVisibleStart ||
+      prefetchWindow.end !== lastVisibleEnd
+    ) {
+      prefetchWindow = {
+        start: lastVisibleStart,
+        end: lastVisibleEnd,
+        width,
+        epoch,
+        version: committedUnitsVersion(),
+        count: us.length,
+        next: lastVisibleEnd + 1,
+        previous: lastVisibleStart - 1,
+      };
     }
+    const plan = prefetchWindow;
+    if (
+      plan.next > Math.min(plan.end + PREFETCH_AHEAD, us.length - 1) &&
+      plan.previous < Math.max(plan.start - PREFETCH_BEHIND, 0)
+    )
+      return;
+
+    const remaining = SCROLL_SETTLE_MS - (performance.now() - lastUserScrollAt);
+    if (remaining > 0) {
+      prefetchTimer = setTimeout(() => {
+        prefetchTimer = null;
+        schedulePrefetch();
+      }, Math.ceil(remaining));
+      return;
+    }
+    prefetchIdleId = requestIdleCallback(runPrefetchSlice, { timeout: 500 });
   };
 
   const runPrefetchSlice = (deadline: IdleDeadline) => {
     prefetchIdleId = null;
-
-    const visStart = lastVisibleStart;
-    const visEnd = lastVisibleEnd;
-    const us = units();
-    const n = us.length;
-    if (n === 0) return;
-
-    const ahead = Math.min(visEnd + PREFETCH_AHEAD, n - 1);
-    const behind = Math.max(visStart - PREFETCH_BEHIND, 0);
-
-    if (prefetchStart < 0 || prefetchEnd < 0) {
-      prefetchStart = visEnd + 1;
-      prefetchEnd = ahead;
+    const plan = prefetchWindow;
+    if (
+      !plan ||
+      plan.version !== committedUnitsVersion() ||
+      plan.count !== units().length ||
+      plan.width !== containerWidth() ||
+      plan.epoch !== measureEpoch() ||
+      plan.start !== lastVisibleStart ||
+      plan.end !== lastVisibleEnd ||
+      performance.now() - lastUserScrollAt < SCROLL_SETTLE_MS
+    ) {
+      schedulePrefetch();
+      return;
     }
 
-    const w = containerWidth();
+    const us = units();
+    const ahead = Math.min(plan.end + PREFETCH_AHEAD, us.length - 1);
+    const behind = Math.max(plan.start - PREFETCH_BEHIND, 0);
+    const w = plan.width;
     const t = theme();
-
-    let measured = 0;
 
     const prefetchUnit = (ui: number): void => {
       const u = us.at(ui);
@@ -1539,24 +1575,20 @@ export function ChatRoot(props: ChatRootProps) {
       if (delta !== 0) onHeightChanged(ui, delta);
     };
 
-    while (prefetchStart <= prefetchEnd && deadline.timeRemaining() >= PREFETCH_MIN_REMAINING_MS) {
-      prefetchUnit(prefetchStart);
+    const stopAt = performance.now() + 3;
+    let measured = 0;
+    while (plan.next <= ahead || plan.previous >= behind) {
+      if (performance.now() >= stopAt) break;
+      if (
+        deadline.timeRemaining() < PREFETCH_MIN_REMAINING_MS &&
+        !(deadline.didTimeout && !measured)
+      )
+        break;
+      if (plan.next <= ahead) prefetchUnit(plan.next++);
+      else prefetchUnit(plan.previous--);
       measured++;
-      prefetchStart++;
     }
-
-    if (prefetchStart > prefetchEnd) {
-      let backCursor = visStart - 1;
-      while (backCursor >= behind && deadline.timeRemaining() >= PREFETCH_MIN_REMAINING_MS) {
-        prefetchUnit(backCursor);
-        measured++;
-        backCursor--;
-      }
-    }
-
-    if (measured > 0 && prefetchStart <= prefetchEnd) {
-      schedulePrefetch();
-    }
+    schedulePrefetch();
   };
 
   // ── Scroll helpers ────────────────────────────────────────────────────────

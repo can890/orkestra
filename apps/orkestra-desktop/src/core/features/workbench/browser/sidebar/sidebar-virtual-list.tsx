@@ -25,7 +25,7 @@ import { useVirtualizer } from '@tanstack/react-virtual';
 import { ChevronDown, ChevronUp } from 'lucide-react';
 import { observable, runInAction, type IObservableValue } from 'mobx';
 import { observer } from 'mobx-react-lite';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import type { BoardDropTarget } from '@core/features/board/api/board-layout';
 import {
@@ -110,17 +110,19 @@ export const SidebarVirtualList = observer(function SidebarVirtualList() {
     [rows]
   );
 
-  const virtualizer = useVirtualizer({
-    count: rows.length,
-    getScrollElement: () => scrollRef.current,
-    getItemKey: (index) => {
+  // A new key function invalidates the virtualizer's measurements for every row.
+  const getItemKey = useCallback(
+    (index: number) => {
       const row = rows[index];
       if (!row) return index;
       if (row.kind === 'project') return `project:${row.projectId}`;
       if (row.kind === 'project-more') return `more:${row.projectId}`;
       return `task:${row.projectId}:${row.taskId}`;
     },
-    estimateSize: (index) => {
+    [rows]
+  );
+  const estimateSize = useCallback(
+    (index: number) => {
       const row = rows[index];
       if (row?.kind === 'project') {
         return index === 0 ? PROJECT_ROW_HEIGHT : PROJECT_ROW_HEIGHT + PROJECT_GROUP_GAP;
@@ -130,6 +132,15 @@ export const SidebarVirtualList = observer(function SidebarVirtualList() {
       }
       return TASK_ROW_HEIGHT;
     },
+    [rows]
+  );
+
+  const virtualizer = useVirtualizer({
+    count: rows.length,
+    getScrollElement: () => scrollRef.current,
+    getItemKey,
+    estimateSize,
+    useFlushSync: activeDragId !== null,
     overscan: 8,
   });
 
@@ -365,7 +376,7 @@ export const SidebarVirtualList = observer(function SidebarVirtualList() {
     <DndContext
       sensors={sensors}
       collisionDetection={sidebarCollision}
-      measuring={{ droppable: { strategy: MeasuringStrategy.Always } }}
+      measuring={{ droppable: { strategy: MeasuringStrategy.WhileDragging } }}
       autoScroll={{ threshold: { x: 0, y: 0.18 }, acceleration: 8, interval: 5 }}
       onDragStart={handleDragStart}
       onDragMove={handleDragMove}
