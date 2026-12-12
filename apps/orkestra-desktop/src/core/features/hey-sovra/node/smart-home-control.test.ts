@@ -146,10 +146,12 @@ describe('HeySovraSmartHomeController integrations', () => {
   });
 
   it('controls Xiaomi Air Purifier locally via miio transport', async () => {
+    let enabled = true;
     const sendCommand = vi.fn(async (_ip: string, _tok: string, method: string) => {
+      if (method === 'set_properties') enabled = false;
       if (method === 'get_properties') {
         return [
-          { siid: 2, piid: 2, code: 0, value: true },
+          { siid: 2, piid: 2, code: 0, value: enabled },
           { siid: 2, piid: 5, code: 0, value: 0 },
           { siid: 3, piid: 6, code: 0, value: 14 },
           { siid: 3, piid: 7, code: 0, value: 48 },
@@ -411,17 +413,63 @@ describe('HeySovraSmartHomeController integrations', () => {
     expect(pause.summary).toContain('duraklatıldı');
   });
 
-  it('enables iCSee Home pet feeder bridge and returns fallbackPhoneApp payload', async () => {
+  it('never launches a phone app or marks the old iCSee switch as paired', async () => {
     const controller = new HeySovraSmartHomeController({ storePath });
-    const cfg = await controller.configureIcseeFeeder({ enabled: true, name: 'Dobby Mama Kabı' });
-    expect(cfg.ok).toBe(true);
+    const cfg = await controller.configureIcseeFeeder({ enabled: true });
+    expect(cfg.ok).toBe(false);
+    expect((await controller.getState()).devices).toEqual([]);
+    for (const target of ['pet_feeder', 'air_purifier', 'washer', 'dryer', 'dishwasher', 'cat_litter_box', 'refrigerator'] as const) {
+      const result = await controller.execute({target, action:'status'});
+      expect(result.ok).toBe(false);
+      expect(result.data).toBeUndefined();
+    }
+    expect((await controller.execute({target:'pet_feeder',action:'feed'})).ok).toBe(false);
+  });
 
-    const feed = await controller.execute({ target: 'pet_feeder', action: 'feed', portions: 2 });
-    expect(feed.ok).toBe(true);
-    expect(feed.data?.fallbackPhoneApp).toMatchObject({
-      packageName: 'com.jf.jlink',
-      portions: 2,
-    });
+  it('uses the matching LAN id on a changed address and checks 4 Compact state after writes', async () => {
+    let power=false;
+    const transport: MiioTransport = {
+      discoverLan: async()=>[{ip:'192.168.1.77',did:'12'}],
+      handshake: async()=>null,
+      sendCommand: vi.fn(async(ip,_token,method,props)=>{
+        expect(ip).toBe('192.168.1.77');
+        expect(props).toEqual(expect.arrayContaining([expect.objectContaining({did:'12',siid:2,piid:1})]));
+        if(method==='set_properties') {
+          power=true;
+          return [{code:0}];
+        }
+        return [{siid:2,piid:1,code:0,value:power},{siid:3,piid:4,code:0,value:9},{siid:4,piid:1,code:0,value:41}];
+      }),
+    };
+    const controller = new HeySovraSmartHomeController({storePath, transport});
+    const record = {name:'Salon',model:'xiaomi.airp.cpa4',localIp:'192.168.1.80',token:'a'.repeat(32),server:'de',isVacuum:false};
+    await controller.importXiaomiCloudDevices([{...record,did:'11',name:'Eski'},{...record,did:'12'}]);
+    const status=await controller.execute({target:'air_purifier',action:'status'});
+    expect(status.summary).toContain('Salon şu an kapalı');
+    expect(status.summary).toContain('PM2.5: 9');
+    expect(status.summary).toContain('yüzde 41');
+    const on=await controller.execute({target:'air_purifier',action:'turn_on'});
+    expect(on.ok).toBe(true);
+    expect(transport.sendCommand).toHaveBeenCalledTimes(3);
+    const off=await controller.execute({target:'air_purifier',action:'turn_off'});
+    expect(off.ok).toBe(false);
+  });
+
+  it('does not guess between two active purifiers or claim an empty reply means on',async()=>{
+    const sendCommand=vi.fn(async()=>[]);
+    const controller=new HeySovraSmartHomeController({storePath,transport:{
+      handshake:async()=>null,sendCommand,discoverLan:async()=>[
+        {ip:'192.168.1.40',did:'1'},{ip:'192.168.1.41',did:'2'}
+      ]
+    }});
+    const record={model:'xiaomi.airp.cpa4',localIp:'',token:'a'.repeat(32),server:'de',isVacuum:false};
+    await controller.importXiaomiCloudDevices([{...record,did:'1',name:'Salon'},{...record,did:'2',name:'Ofis'}]);
+    const off=await controller.execute({target:'air_purifier',action:'turn_off'});
+    expect(off.ok).toBe(false);
+    expect(sendCommand).not.toHaveBeenCalled();
+    const state=await controller.execute({target:'air_purifier',action:'status',deviceName:'Ofis'});
+    expect(state.ok).toBe(false);
+    expect(sendCommand).toHaveBeenCalledTimes(1);
   });
 
   it('connects Google Home via loopback Gmail OAuth and controls devices over MCP fallback', async () => {
@@ -540,6 +588,12 @@ describe('HeySovraSmartHomeController integrations', () => {
 
 describe('fast-path smart home Turkish voice routing', () => {
   const match = (text: string) => matchFastPath({ userText: text, channel: 'mobile' });
+
+  it('uses a native fan command for a short Turkish speed request',()=>{
+    expect(match('hava temizleyicisini yükselt')).toMatchObject({
+      actionCall:{action:'smart_home_control',args:{target:'air_purifier',action:'set_fan',fanLevel:'high'}},
+    });
+  });
 
   it('routes all home smart devices without LLM latency', () => {
     expect(match('hava temizleyiciyi aç')).toEqual({

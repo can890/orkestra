@@ -1195,18 +1195,8 @@ export function HeySovraSettingsSection(props: {
             {smartHomeOpen ? (
               <div className="set-vacuum-body">
                 <p className="set-note">
-                  Telefon kontrolü açıkken USB ile durum sorabilirsin. Kablosuz kullanım ve desteklenen
-                  düğmeler için Sovra erişilebilirlik izni gerekir. Doğrudan bağlantı yoksa cihazın
-                  uygulaması açılır. Ekran kilidi açık olmalı.
+                  QR kodunu Mac’te açıp Xiaomi Home veya Smart Life ile bir kez onayla. Komutlar doğrudan cihaza veya üretici hesabına gider.
                 </p>
-                <div className="set-vacuum-actions">
-                  {([['washer', 'Çamaşır'], ['dryer', 'Kurutma'], ['dishwasher', 'Bulaşık'],
-                    ['air_purifier', 'Hava temizleyici'], ['cat_litter_box', 'Kedi tuvaleti'],
-                    ['pet_feeder', 'Mama kabı'], ['refrigerator', 'Buzdolabı']] as const).map(([target, label]) => (
-                    <Chip key={target} disabled={smartHomeBusy}
-                      onClick={() => void runSmartHomeAction({ target, action: 'status' })}>{label}</Chip>
-                  ))}
-                </div>
                   <div className="set-vacuum-actions">
                     <Button
                       variant="secondary"
@@ -1267,22 +1257,7 @@ export function HeySovraSettingsSection(props: {
                           Bulaşık
                         </Chip>
                       ) : null}
-                      {p.provider === 'icsee' ? (
-                        <Button
-                          variant="secondary"
-                          size="sm"
-                          disabled={smartHomeBusy}
-                          onClick={() =>
-                            void submitSmartHomeConnect(
-                              'heySovra.smartHomeConfigureIcsee',
-                              { enabled: !p.connected },
-                              () => {}
-                            )
-                          }
-                        >
-                          {p.connected ? 'Kapat' : 'Köprüyü aç'}
-                        </Button>
-                      ) : p.connected ? (
+                      {p.connected ? (
                         <Button
                           variant="ghost"
                           size="sm"
@@ -1316,7 +1291,7 @@ export function HeySovraSettingsSection(props: {
                     {smartHomeSetup === 'google_home' && p.provider === 'google_home' && !p.connected ? (
                       <div className="set-vacuum-manual">
                         <p className="set-note">
-                          Google Home’a önceden eklediğin uyumlu cihazlar için Google Cloud OAuth
+                          Google Home’a önceden eklediğin uyumlu cihazlar için Google Home Premium Advanced ve Google Cloud OAuth
                           bilgilerini girip Google ile onayla. Yönlendirme Mac’te tamamlanır.
                         </p>
                         <input
@@ -1420,8 +1395,7 @@ export function HeySovraSettingsSection(props: {
                     {smartHomeSetup === 'haier_hon' && p.provider === 'haier_hon' && !p.connected ? (
                       <div className="set-vacuum-manual">
                         <p className="set-note">
-                          Google ile giriş yaptıysan telefon kontrolünü kullan. Buraya yalnızca
-                          ayrı bir hOn hesabının şifresini gir.
+                          Yalnızca hOn hesabının şifresini kullan. Sadece Google ile giriş yapıyorsan Google Home’a bağlı uyumlu cihazları oradan ekleyebilirsin.
                         </p>
                         <input
                           className="set-vacuum-input"
@@ -1457,8 +1431,7 @@ export function HeySovraSettingsSection(props: {
                     {smartHomeSetup === 'beko_homewhiz' && p.provider === 'beko_homewhiz' && !p.connected ? (
                       <div className="set-vacuum-manual">
                         <p className="set-note">
-                          Google ile giriş yaptıysan telefon kontrolünü kullan. Buraya yalnızca
-                          ayrı bir HomeWhiz hesabının şifresini gir.
+                          Yalnızca HomeWhiz hesabının şifresini kullan. Sadece Google ile giriş yapıyorsan Google Home’a bağlı uyumlu cihazları oradan ekleyebilirsin.
                         </p>
                         <input
                           className="set-vacuum-input"

@@ -1202,37 +1202,17 @@ export class HeySovraCommandHub {
         const zone = rawZone === 'freezer' || rawZone === 'fridge' ? rawZone : undefined;
         const temperature = readNumberArg(call.args, 'temperature', 'temp');
 
+        const deviceName = readStringArg(call.args, 'deviceName');
         const res = await this.ecosystem.smartHomeControl({
           target,
           action,
+          ...(deviceName ? { deviceName } : {}),
           ...(mode ? { mode } : {}),
           ...(fanLevel ? { fanLevel } : {}),
           ...(portions !== undefined ? { portions } : {}),
           ...(zone ? { zone } : {}),
           ...(temperature !== undefined ? { temperature } : {}),
         });
-
-        // iCSee mama kabı telefon köprüsü yedek akışı: bağlı telefonda uygulamayı açmayı dene
-        const phoneApp = res.data?.fallbackPhoneApp as
-          | { packageName?: string; appName?: string; portions?: number }
-          | undefined;
-        if (phoneApp?.packageName && this.deps.deviceActions.phoneAction) {
-          const phoneRes = await this.deps.deviceActions
-            .phoneAction({
-              channel: context.channel,
-              action: 'open_app',
-              params: { package: phoneApp.packageName, app: phoneApp.appName ?? 'iCSee Home' },
-            })
-            .catch(() => null);
-          if (phoneRes?.ok) {
-            return {
-              ok: true,
-              summary: `Telefonunda iCSee Home uygulamasını açtım; buradan ${phoneApp.portions ?? 1} porsiyon mama verebilirsin.`,
-              data: res.data,
-              stopLoop: true,
-            };
-          }
-        }
 
         return {
           ok: res.ok,

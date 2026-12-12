@@ -606,7 +606,7 @@ function SmartVacuumSection({ disabled }: { disabled: boolean }) {
             <p className="font-medium">
               {qrState.status === 'fetching_devices'
                 ? 'Giriş onaylandı, süpürgen bulunuyor…'
-                : 'Telefonundan Xiaomi Home veya kamera ile bu QR kodu okut'}
+                : 'Xiaomi Home’da + → Tara ile okut ve hesabında onayla.'}
             </p>
             <p className="text-xs text-muted-foreground">
               Parolan saklanmaz; yalnızca ev ağı üzerinden süpürgeye komut göndermek için gereken cihaz anahtarı kaydedilir.
@@ -951,19 +951,6 @@ function SmartHomeSection({ disabled }: { disabled: boolean }) {
     }
   };
 
-  const toggleIcsee = async (enabled: boolean) => {
-    setBusy(true);
-    setFeedback(null);
-    try {
-      const client = await getHeySovraClient();
-      const res = await client.smartHomeConfigureIcsee({ enabled });
-      if (!mountedRef.current) return;
-      if (res.state) setState(res.state);
-      setFeedback({ tone: res.ok ? 'ok' : 'error', text: res.summary || res.error || '' });
-    } finally {
-      if (mountedRef.current) setBusy(false);
-    }
-  };
 
   const disconnectProvider = async (provider: HeySovraSmartHomeProviderId) => {
     setBusy(true);
@@ -988,8 +975,8 @@ function SmartHomeSection({ disabled }: { disabled: boolean }) {
         title="Diğer akıllı ev cihazları"
         description={
           connectedCount > 0
-            ? `${connectedCount} platform bağlı (${state?.devices.length ?? 0} cihaz). Hava temizleyici, kedi tuvaleti, mama kabı ve beyaz eşyaları sesle yönet.`
-            : 'Telefondaki açık oturumlarla şifresiz dene veya doğrudan bir hesap bağla.'
+            ? `${connectedCount} hesap bağlı. Toplam ${state?.devices.length ?? 0} cihaz kaydı var. Durum sorgusuyla erişimi kontrol et.`
+            : 'Xiaomi Home ve Smart Life için QR ile giriş yap. Komutlar doğrudan cihaza veya üretici hesabına gider.'
         }
         control={
           <div className="flex shrink-0 flex-wrap items-center gap-2">
@@ -1019,23 +1006,10 @@ function SmartHomeSection({ disabled }: { disabled: boolean }) {
           data-testid="hey-sovra-smart-home-panel"
           className="space-y-2.5 rounded-md border border-border bg-muted/30 p-3 text-sm"
         >
-          <div className="space-y-2">
-            <div className="font-medium">Telefonla şifresiz kontrol</div>
-            <p className="text-xs text-muted-foreground">
-              Android’de Sovra telefon kontrolünü aç ve ekran kilidini kaldır. USB ile durum
-              sorabilirsin. Kablosuz kullanım ve desteklenen düğmeler için Sovra erişilebilirlik izni
-              gerekir. Doğrudan bağlantı yoksa ilgili uygulama telefonda açılır.
-            </p>
-            <div className="flex flex-wrap gap-1.5">
-              {([['washer', 'Çamaşır'], ['dryer', 'Kurutma'], ['dishwasher', 'Bulaşık'],
-                ['air_purifier', 'Hava temizleyici'], ['cat_litter_box', 'Kedi tuvaleti'],
-                ['pet_feeder', 'Mama kabı'], ['refrigerator', 'Buzdolabı']] as const).map(([target, label]) => (
-                <Button key={target} size="sm" variant="secondary" disabled={disabled || busy}
-                  onClick={() => void runAction({ target, action: 'status' })}>{label}</Button>
-              ))}
-            </div>
-          </div>
-          <div className="font-medium">Doğrudan hesap bağlantıları</div>
+          <p className="text-xs text-muted-foreground">
+            Xiaomi Home ve Smart Life’ta QR kodunu bir kez onayla. Sonraki komutlar için telefon ekranı gerekmez.
+            Bağlantıyı sınamak için cihazın durumunu sor.
+          </p>
           {state.providers.map((p) => (
             <div
               key={p.provider}
@@ -1046,7 +1020,7 @@ function SmartHomeSection({ disabled }: { disabled: boolean }) {
                   <div className="font-medium">{p.label}</div>
                   <div className="text-xs text-muted-foreground">
                     {p.connected
-                      ? `Bağlı · ${p.deviceCount} cihaz${p.accountHint ? ` (${p.accountHint})` : ''}`
+                      ? `Hesap bağlı · ${p.deviceCount} kayıt${p.accountHint ? ` (${p.accountHint})` : ''}`
                       : 'Bağlı değil'}
                   </div>
                 </div>
@@ -1059,7 +1033,7 @@ function SmartHomeSection({ disabled }: { disabled: boolean }) {
                         disabled={busy}
                         onClick={() => void runAction({ target: 'air_purifier', action: 'status' })}
                       >
-                        Hava durumu
+                        Durum
                       </Button>
                       <Button
                         variant="secondary"
@@ -1139,16 +1113,7 @@ function SmartHomeSection({ disabled }: { disabled: boolean }) {
                       Bulaşık
                     </Button>
                   )}
-                  {p.provider === 'icsee' ? (
-                    <Button
-                      variant="secondary"
-                      size="sm"
-                      disabled={busy}
-                      onClick={() => void toggleIcsee(!p.connected)}
-                    >
-                      {p.connected ? 'Kapat' : 'Köprüyü aç'}
-                    </Button>
-                  ) : p.connected ? (
+                  {p.connected ? (
                     <Button
                       variant="ghost"
                       size="sm"
@@ -1177,10 +1142,25 @@ function SmartHomeSection({ disabled }: { disabled: boolean }) {
                 </div>
               </div>
 
+              {p.provider === 'xiaomi' && p.connected && (
+                <div className="space-y-1">
+                  {state.devices.filter((d) => d.provider === 'xiaomi' && d.kind === 'air_purifier').map((device) => (
+                    <div className="flex flex-wrap items-center justify-between gap-1.5" key={device.id}>
+                      <span className="text-xs text-muted-foreground">{device.name}</span>
+                      <Button size="sm" variant="secondary" disabled={busy} onClick={() => void runAction({
+                        target: 'air_purifier', action: 'status', deviceName: device.name,
+                      })}>Bağlantıyı sına</Button>
+                    </div>
+                  ))}
+                  <p className="text-xs text-muted-foreground">
+                    Aynı modelden birden çok kayıt varsa sesli komut, ev ağında tek eşleşme olduğunda çalışır.
+                  </p>
+                </div>
+              )}
               {activeSetup === 'google_home' && p.provider === 'google_home' && !p.connected && (
                 <div className="space-y-2 pt-1">
                   <p className="text-xs text-muted-foreground">
-                    Bu seçenek Google Home’a önceden eklediğin uyumlu cihazlar içindir. Google Cloud OAuth bilgilerini girip Google ile giriş yap.
+                    Google Home’a önceden eklediğin uyumlu cihazlar için Google Home Premium Advanced ve Google Cloud OAuth gerekir. Xiaomi ve Smart Life için doğrudan QR bağlantısını kullanabilirsin.
                   </p>
                   <div className="flex flex-col gap-2 sm:flex-row">
                     <input
@@ -1281,7 +1261,7 @@ function SmartHomeSection({ disabled }: { disabled: boolean }) {
               {activeSetup === 'haier_hon' && p.provider === 'haier_hon' && !p.connected && (
                 <div className="space-y-1.5 pt-1">
                   <p className="text-xs text-muted-foreground">
-                    Google ile giriş yaptıysan yukarıdaki telefon kontrolünü kullan. Buraya yalnızca ayrı bir hOn hesabının şifresini gir.
+                    Yalnızca hOn hesabının şifresini kullan. Sadece Google ile giriş yapıyorsan Google Home’a bağlı uyumlu cihazları oradan ekleyebilirsin.
                   </p>
                   <div className="flex flex-col gap-2 sm:flex-row">
                     <input
@@ -1313,7 +1293,7 @@ function SmartHomeSection({ disabled }: { disabled: boolean }) {
               {activeSetup === 'beko_homewhiz' && p.provider === 'beko_homewhiz' && !p.connected && (
                 <div className="space-y-1.5 pt-1">
                   <p className="text-xs text-muted-foreground">
-                    Google ile giriş yaptıysan yukarıdaki telefon kontrolünü kullan. Buraya yalnızca ayrı bir HomeWhiz hesabının şifresini gir.
+                    Yalnızca HomeWhiz hesabının şifresini kullan. Sadece Google ile giriş yapıyorsan Google Home’a bağlı uyumlu cihazları oradan ekleyebilirsin.
                   </p>
                   <div className="flex flex-col gap-2 sm:flex-row">
                     <input
@@ -1349,7 +1329,8 @@ function SmartHomeSection({ disabled }: { disabled: boolean }) {
               <img
                 src={qrState.qrDataUrl}
                 alt="Akıllı ev QR kodu"
-                className="h-40 w-40 rounded-md bg-white p-2"
+                onLoad={(event) => event.currentTarget.scrollIntoView({ block: 'center' })}
+                className="h-56 w-56 rounded-md bg-white p-2"
               />
               <div className="space-y-1.5 text-sm">
                 <p className="font-medium">

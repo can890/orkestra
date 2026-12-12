@@ -273,7 +273,7 @@ export function matchSmartHomeAction(rawCmd: string): FastPathMatch | null {
         actionCall: smartHomeCall('air_purifier', 'set_mode', { mode: 'favorite' }),
       };
     }
-    if (/\b(?:hiz\w*|fan\w*)\b/.test(rawCmd)) {
+    if (/\b(?:hiz\w*|fan\w*|yukselt\w*|arttir\w*|azalt\w*|dusur\w*)\b/.test(rawCmd)) {
       if (/\b(?:yuksek|artir\w*|arttir\w*|yukselt\w*)\b/.test(rawCmd)) {
         return {
           kind: 'action_call',
@@ -315,7 +315,7 @@ export function matchSmartHomeAction(rawCmd: string): FastPathMatch | null {
     if (/\b(?:temizle|temizlesene|calistir|baslat|dondur)\b/.test(rawCmd)) {
       return { kind: 'action_call', actionCall: smartHomeCall('cat_litter_box', 'clean') };
     }
-    if (/\b(?:ne\s+durumda|durum\w*|dolu\s+mu|kac\s+kez|kilo\w*|agirlik)\b/.test(rawCmd)) {
+    if (/\b(?:ne\s+durumda|durum\w*|dolu\s+mu|kac\s+kez|kilo\w*|agirlik|beklemede|calisiyor)\b/.test(rawCmd)) {
       return { kind: 'action_call', actionCall: smartHomeCall('cat_litter_box', 'status') };
     }
   }
