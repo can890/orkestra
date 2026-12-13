@@ -354,6 +354,11 @@ export function HeySovraDock({
   stateRef.current = state;
   const openRef = useRef(open);
   openRef.current = open;
+
+  // Baloncuk açıldığında köşe penceresi kapanır; konuşma tek yerde görünür.
+  useEffect(() => {
+    if (open) window.electronAPI?.heySovraOverlay?.yieldToDock?.();
+  }, [open]);
   const isRecordingRef = useRef(isRecording);
   isRecordingRef.current = isRecording;
   const playingMessageIdRef = useRef(playingMessageId);
@@ -1018,6 +1023,13 @@ export function HeySovraDock({
               playerRef.current?.stop();
               if (event.targetSurface === 'overlay' || event.overlayActive === true) {
                 setLocalError(null);
+                // Konuşma köşe penceresinde sürüyor: aynı sohbet iki yerde görünmesin.
+                if (openRef.current) {
+                  recordingSessionRef.current += 1;
+                  recorderRef.current?.cancel();
+                  setInterimTranscript('');
+                  setOpen(false);
+                }
                 return;
               }
               setOpen(true);

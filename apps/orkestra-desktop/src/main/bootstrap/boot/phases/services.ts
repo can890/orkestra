@@ -1769,6 +1769,12 @@ export async function bootServices(
     showOverlayWindow: showHeySovraOverlayWindow,
     hideOverlayWindow: hideHeySovraOverlayWindow,
     isOverlayWindowVisible: isHeySovraOverlayVisible,
+    isMainWindowOnScreen: () => {
+      const win = getMainWindow();
+      return Boolean(
+        win && !win.isDestroyed() && win.isVisible() && !win.isMinimized() && win.isFocused()
+      );
+    },
     hotkey: DEFAULT_HEY_SOVRA_HOTKEY,
     logger: log,
   });

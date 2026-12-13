@@ -3,6 +3,7 @@ import {
   ArrowUp,
   Clipboard,
   Keyboard,
+  Maximize2,
   Mic,
   Monitor,
   Square,
@@ -82,6 +83,8 @@ async function resolveOptionalStreamingDictationClient(): Promise<StreamingDicta
 
 const DESKTOP_CHANNEL = 'desktop' as const;
 const MAX_VISIBLE_MESSAGES = 12;
+/** Mini köşe penceresinde sesli kullanımda yalnız son soru-cevap görünür. */
+const MINI_VISIBLE_MESSAGES = 2;
 const MAX_TRACKED_AUDIO_KEYS = 64;
 const FAREWELL_AUDIO_WAIT_MS = 4_500;
 const FAREWELL_SILENT_CLOSE_MS = 1_100;
@@ -1550,7 +1553,9 @@ export function HeySovraOverlayApp({
     isSpeaking,
     isThinking,
   });
-  const visibleMessages = state.messages.slice(-MAX_VISIBLE_MESSAGES);
+  const visibleMessages = state.messages.slice(
+    -(composerOpen ? MAX_VISIBLE_MESSAGES : MINI_VISIBLE_MESSAGES)
+  );
   const activeBackendError =
     state.lastError && state.lastError !== dismissedBackendError ? state.lastError : null;
   const visibleError = localError || activeBackendError;
@@ -1758,7 +1763,9 @@ export function HeySovraOverlayApp({
               <div className="hey-sovra-overlay-actions">
                 <button
                   type="button"
-                  className="hey-sovra-overlay-chip-btn"
+                  aria-label="Sovra'da aç"
+                  title="Sovra'da aç"
+                  className="hey-sovra-overlay-icon-btn"
                   onClick={() => {
                     clearAutoCloseTimer();
                     pendingAutoCloseRef.current = false;
@@ -1768,7 +1775,7 @@ export function HeySovraOverlayApp({
                     bridgeRef.current.openMainWindow();
                   }}
                 >
-                  Sovra&apos;yı Aç
+                  <Maximize2 className="size-3.5" />
                 </button>
                 <button
                   type="button"
@@ -1776,7 +1783,7 @@ export function HeySovraOverlayApp({
                   className="hey-sovra-overlay-icon-btn"
                   onClick={hideOverlayNow}
                 >
-                  <X className="size-4" />
+                  <X className="size-3.5" />
                 </button>
               </div>
             </header>

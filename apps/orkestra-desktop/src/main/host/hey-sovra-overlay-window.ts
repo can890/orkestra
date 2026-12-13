@@ -12,8 +12,8 @@ import {
 } from '@main/host/window';
 import { log } from '@main/lib/logger';
 
-export const OVERLAY_WIDTH = 420;
-export const OVERLAY_HEIGHT = 520;
+export const OVERLAY_WIDTH = 360;
+export const OVERLAY_HEIGHT = 440;
 export const OVERLAY_RIGHT_MARGIN = 18;
 export const OVERLAY_TOP_MARGIN = 14;
 const OVERLAY_WORKAREA_EDGE_PADDING = 8;
@@ -24,6 +24,7 @@ export const HEY_SOVRA_OVERLAY_SURFACE = 'hey-sovra-overlay';
 export const HEY_SOVRA_OVERLAY_IPC_HIDE = 'orkestra:hey-sovra-overlay:hide';
 export const HEY_SOVRA_OVERLAY_IPC_FOCUS = 'orkestra:hey-sovra-overlay:focus';
 export const HEY_SOVRA_OVERLAY_IPC_OPEN_MAIN = 'orkestra:hey-sovra-overlay:open-main';
+export const HEY_SOVRA_OVERLAY_IPC_YIELD = 'orkestra:hey-sovra-overlay:yield';
 export const HEY_SOVRA_OVERLAY_IPC_OPEN_TASK = 'orkestra:hey-sovra-overlay:open-task';
 export const HEY_SOVRA_OVERLAY_IPC_VISIBILITY = 'orkestra:hey-sovra-overlay:visibility';
 export const HEY_SOVRA_OVERLAY_IPC_SET_IGNORE_MOUSE =
@@ -131,7 +132,7 @@ function positionOverlayWindow(win: BrowserWindow): void {
     const anchorPoint = customPosition ?? screen.getCursorScreenPoint();
     const display = screen.getDisplayNearestPoint(anchorPoint);
     const workArea = display?.workArea ?? screen.getPrimaryDisplay().workArea;
-    const width = Math.min(OVERLAY_WIDTH, Math.max(320, workArea.width - 24));
+    const width = Math.min(OVERLAY_WIDTH, Math.max(300, workArea.width - 24));
     const height = Math.min(OVERLAY_HEIGHT, Math.max(260, workArea.height - 24));
 
     if (customPosition) {
@@ -410,6 +411,12 @@ export function registerHeySovraOverlayIpc(): void {
       moveHeySovraOverlayWindowBy(dx, dy);
     }
   );
+
+  // Ana penceredeki baloncuk açıldı: köşe penceresi kapanır (aynı sohbet iki yerde görünmesin).
+  ipcMain.on(HEY_SOVRA_OVERLAY_IPC_YIELD, (event) => {
+    if (isFromOverlayWindow(event)) return;
+    if (overlayVisible) hideHeySovraOverlayWindow();
+  });
 
   ipcMain.on(HEY_SOVRA_OVERLAY_IPC_OPEN_MAIN, (event) => {
     if (!isFromOverlayWindow(event)) return;

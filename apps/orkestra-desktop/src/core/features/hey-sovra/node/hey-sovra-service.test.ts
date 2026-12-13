@@ -160,6 +160,7 @@ function createFixture(overrides?: {
   showOverlayWindow?: (options?: { focus?: boolean }) => void;
   hideOverlayWindow?: () => void;
   isOverlayWindowVisible?: () => boolean;
+  isMainWindowOnScreen?: () => boolean;
   playHostAudioFallback?: (audioBytes: Uint8Array, mimeType: string) => Promise<void>;
   onTaskCompletionNotification?: (
     notification: HeySovraTaskCompletionNotification
@@ -315,6 +316,9 @@ function createFixture(overrides?: {
     showMainWindow,
     ...(overrides?.showOverlayWindow ? { showOverlayWindow: overrides.showOverlayWindow } : {}),
     ...(overrides?.hideOverlayWindow ? { hideOverlayWindow: overrides.hideOverlayWindow } : {}),
+    ...(overrides?.isMainWindowOnScreen
+      ? { isMainWindowOnScreen: overrides.isMainWindowOnScreen }
+      : {}),
     ...(overrides?.isOverlayWindowVisible
       ? { isOverlayWindowVisible: overrides.isOverlayWindowVisible }
       : {}),
@@ -1982,6 +1986,42 @@ describe('HeySovraService', () => {
     expect(res.sessionEnded).toBeUndefined();
     expect(res.message.intent).toBe('dispatch_project_task');
     expect(res.state.messages).toHaveLength(2);
+
+    f.unsub();
+    f.service.dispose();
+  });
+
+  it('shows the conversation only in the in-app bubble while Sovra is on screen, otherwise only in the corner window', async () => {
+    let overlayVisible = true;
+    let mainOnScreen = true;
+    const showOverlayWindow = vi.fn(() => {
+      overlayVisible = true;
+    });
+    const hideOverlayWindow = vi.fn(() => {
+      overlayVisible = false;
+    });
+    const f = createFixture({
+      showOverlayWindow,
+      hideOverlayWindow,
+      isOverlayWindowVisible: () => overlayVisible,
+      isMainWindowOnScreen: () => mainOnScreen,
+    });
+
+    // Sovra öndeyken: köşe penceresi kapanır, yalnız uygulama içi baloncuk açılır.
+    await f.service.triggerWake({ source: 'daemon', phase: 'listening', daemonCapturing: true });
+    expect(showOverlayWindow).not.toHaveBeenCalled();
+    expect(hideOverlayWindow).toHaveBeenCalledTimes(1);
+    expect(f.showMainWindow).not.toHaveBeenCalled();
+    const dockWake = f.events.filter((ev) => ev.type === 'wake').at(-1);
+    expect(dockWake?.targetSurface).toBe('dock');
+    expect(dockWake?.overlayActive).toBeUndefined();
+
+    // Sovra ekranda değilken: yalnız köşe penceresi.
+    mainOnScreen = false;
+    await f.service.triggerWake({ source: 'daemon', phase: 'cancelled' });
+    await f.service.triggerWake({ source: 'daemon', phase: 'listening', daemonCapturing: true });
+    expect(showOverlayWindow).toHaveBeenCalledWith({ focus: false });
+    expect(f.events.filter((ev) => ev.type === 'wake').at(-1)?.targetSurface).toBe('overlay');
 
     f.unsub();
     f.service.dispose();

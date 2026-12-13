@@ -728,6 +728,8 @@ export type HeySovraServiceDeps = {
   readonly showOverlayWindow?: (options?: { focus?: boolean }) => void;
   readonly hideOverlayWindow?: () => void;
   readonly isOverlayWindowVisible?: () => boolean;
+  /** Sovra ana penceresi şu an ekranda ve önde mi (öyleyse konuşma uygulama içi baloncukta açılır). */
+  readonly isMainWindowOnScreen?: () => boolean;
   readonly hotkey?: string;
   readonly listenWatchdogMs?: number;
   readonly busyWatchdogMs?: number;
@@ -3011,16 +3013,12 @@ export class HeySovraService {
       return result.state;
     }
 
-    if (this.deps.showOverlayWindow) {
-      this.deps.showOverlayWindow({
-        focus: wakeSource === 'shortcut' || wakeSource === 'tray',
-      });
-    } else {
-      this.deps.showMainWindow?.();
-    }
+    const surface = this.presentWakeSurface(channel, {
+      focus: wakeSource === 'shortcut' || wakeSource === 'tray',
+    });
 
     const wakeTargetMeta = {
-      targetSurface: this.deps.showOverlayWindow ? ('overlay' as const) : ('dock' as const),
+      targetSurface: surface,
       ...(this.desktopOverlayActive(channel) ? { overlayActive: true } : {}),
     };
 
@@ -3933,9 +3931,8 @@ export class HeySovraService {
             this.clearBusyWatchdog(channel);
             const isBackgroundWake = input.source === 'wake-mac' || input.source === 'wake-mobile';
             if (isBackgroundWake) {
-              if (channel === 'desktop' && this.deps.showOverlayWindow) {
-                this.deps.showOverlayWindow({ focus: false });
-              }
+              const surface =
+                channel === 'desktop' ? this.presentWakeSurface(channel, { focus: false }) : null;
               this.setListeningState(channel, 'wake-detected');
               const state = this.buildState(channel);
               this.eventHost.emit(undefined, {
@@ -3945,9 +3942,7 @@ export class HeySovraService {
                 wakeSource: input.source,
                 autoListen: false,
                 ...(input.source === 'wake-mac' ? { daemonCapturing: true } : {}),
-                ...(channel === 'desktop' && this.deps.showOverlayWindow
-                  ? { targetSurface: 'overlay' as const }
-                  : {}),
+                ...(surface ? { targetSurface: surface } : {}),
                 ...(this.desktopOverlayActive(channel) ? { overlayActive: true } : {}),
               });
               return {
@@ -5680,6 +5675,29 @@ export class HeySovraService {
     }
 
     return '';
+  }
+
+  /**
+   * Konuşma tek yerde açılır: Sovra ana penceresi ekranda ve öndeyse uygulama içi baloncuk,
+   * değilse sağ üst köşedeki mini pencere. Seçilmeyen yüzey kapatılır.
+   */
+  private presentWakeSurface(
+    channel: HeySovraChannel,
+    options: { focus: boolean }
+  ): 'overlay' | 'dock' {
+    const showOverlay = this.deps.showOverlayWindow;
+    const mainOnScreen = this.deps.isMainWindowOnScreen?.() === true;
+    if (channel === 'desktop' && showOverlay && !mainOnScreen) {
+      showOverlay(options);
+      return 'overlay';
+    }
+    if (this.deps.isOverlayWindowVisible?.()) {
+      this.deps.hideOverlayWindow?.();
+    }
+    if (!mainOnScreen) {
+      this.deps.showMainWindow?.();
+    }
+    return 'dock';
   }
 
   private desktopOverlayActive(channel: HeySovraChannel): boolean {

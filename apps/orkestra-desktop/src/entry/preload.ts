@@ -51,6 +51,9 @@ contextBridge.exposeInMainWorld('electronAPI', {
     openMainWindow: () => {
       ipcRenderer.send('orkestra:hey-sovra-overlay:open-main');
     },
+    yieldToDock: () => {
+      ipcRenderer.send('orkestra:hey-sovra-overlay:yield');
+    },
     openTask: (task: { projectId: string; taskId: string; conversationId: string }) => {
       ipcRenderer.send('orkestra:hey-sovra-overlay:open-task', task);
     },

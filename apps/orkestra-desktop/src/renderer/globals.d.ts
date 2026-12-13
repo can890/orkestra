@@ -11,6 +11,8 @@ declare global {
         focus: () => void;
         setIgnoreMouseEvents: (ignore: boolean) => void;
         openMainWindow: () => void;
+        /** Uygulama içi baloncuk açıldı: köşe penceresini gizle. */
+        yieldToDock?: () => void;
         openTask: (task: { projectId: string; taskId: string; conversationId: string }) => void;
         onVisibilityChange: (callback: (visible: boolean) => void) => () => void;
       };
