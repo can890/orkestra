@@ -1,6 +1,7 @@
 import { hostRef, LOCAL_HOST_REF } from '@orkestra/core/primitives/host/api';
 import { noopLogger } from '@orkestra/shared/logger';
 import { describe, expect, it, vi } from 'vitest';
+import type { ReadColabHostLoad } from './colab-host-profile';
 
 vi.mock('@orkestra/plugins/agents', () => ({
   getColabQwenStatus: vi.fn(),
@@ -27,6 +28,7 @@ vi.mock('@orkestra/plugins/agents', () => ({
   listColabWorkSlots: vi.fn(),
   listColabWorkspaceJobs: vi.fn(),
   resolveColabWorkspaceRef: vi.fn(),
+  resolveAutoScaledColabTarget: vi.fn(),
   setDefaultColabWorkSlot: vi.fn(),
   uploadHostPathToColab: vi.fn(),
   downloadColabPathToHost: vi.fn(),
@@ -58,6 +60,7 @@ type ToolCallOutput = {
 
 const EXPECTED_TOOL_NAMES = [
   'colab_status',
+  'colab_route',
   'colab_project_run',
   'colab_exec',
   'colab_job_start',
@@ -129,7 +132,7 @@ function fakeSshProxy(connectionId: string, connected = true) {
 }
 
 const SAMPLE_HOST_LOAD = {
-  level: 'healthy',
+  level: 'healthy' as const,
   cpuCores: 10,
   load1m: 1.5,
   loadPerCore: 0.15,
@@ -144,7 +147,14 @@ function createHarness(
   actionOverrides: Partial<ColabComputeActions> = {},
   providers: Record<string, string> = {},
   sshProxies: Record<string, ReturnType<typeof fakeSshProxy>> = {},
-  readHostLoad: () => unknown = () => SAMPLE_HOST_LOAD
+  readHostLoad: ReadColabHostLoad = (remote) =>
+    remote
+      ? {
+          ...SAMPLE_HOST_LOAD,
+          cpuCores: remote.cpuCores,
+          totalMemGb: remote.totalMemBytes / 1024 ** 3,
+        }
+      : SAMPLE_HOST_LOAD
 ) {
   let registeredHandler: BridgeHandler | undefined;
   let registeredAuthenticate: ((token: string) => string | null) | undefined;
@@ -240,6 +250,14 @@ function createHarness(
     ensureColabToolboxForWorkspace: vi.fn(async () => true),
     listColabWorkSlots: vi.fn(() => WORK_SLOTS),
     getDefaultColabWorkSlotId: vi.fn(() => 'sovra-is'),
+    resolveAutoScaledColabTarget: vi.fn(() => ({
+      session: 'sovra-is',
+      autoRouted: false,
+      autoScaledSlot: false,
+      triggeredScale: false,
+      bottleneckReason: null,
+      route: { target: 'colab', session: 'sovra-is', kind: 'parallel', reason: 'ready' } as const,
+    })),
     resolveColabWorkspaceRef: vi.fn((ref: string | null | undefined) => {
       const wanted = ref?.trim().toLowerCase();
       if (wanted === 'main') return { kind: 'main' as const, session: 'qwen4' };
@@ -310,7 +328,7 @@ function createHarness(
 }
 
 describe('ColabComputeAgentTools', () => {
-  it('registers orkestra-colab and exposes all 9 tools for both local and remote SSH conversations', async () => {
+  it('registers orkestra-colab and exposes all compute tools for both local and remote SSH conversations', async () => {
     const {
       service,
       toolsHost,
@@ -406,8 +424,13 @@ describe('ColabComputeAgentTools', () => {
       expect.objectContaining({ remotePath: '/content/out.mp4' })
     );
     expect(actions.downloadFromColab).not.toHaveBeenCalled();
-    // Makine adı bağlantı başına bir kez sorulur.
-    expect(proxy.execScript).toHaveBeenCalledTimes(1);
+    // Makine adı bir kez, yük bilgisi yönlendirme öncesinde ayrıca sorulur.
+    expect(proxy.execScript.mock.calls).toHaveLength(2);
+    expect(proxy.execScript).toHaveBeenNthCalledWith(
+      2,
+      expect.stringContaining('/proc/meminfo'),
+      expect.anything()
+    );
     service.dispose();
   });
 
@@ -523,6 +546,110 @@ describe('ColabComputeAgentTools', () => {
     service.dispose();
   });
 
+  it('plans on the SSH project computer and never syncs or runs commands for local decisions', async () => {
+    const proxy = fakeSshProxy('remote');
+    proxy.execScript
+      .mockResolvedValueOnce({ exitCode: 0, stdout: 'huawei', stderr: '' })
+      .mockResolvedValue({
+        exitCode: 0,
+        stdout: '14\n2.0\n15728640\n7340032\nIntel Core Ultra 5\n',
+        stderr: '',
+      });
+    const { service, callTool, actions } = createHarness({}, {}, { remote: proxy });
+    await service.conversationMcpServers({
+      conversationId: 'ssh',
+      projectId: 'p',
+      taskId: 't',
+      workspaceId: 'w',
+      host: hostRef('remote', 'remote'),
+      workspacePath: '/home/app',
+    });
+    vi.mocked(actions.resolveAutoScaledColabTarget).mockReturnValue({
+      session: 'l',
+      autoRouted: false,
+      autoScaledSlot: false,
+      triggeredScale: true,
+      bottleneckReason: null,
+      route: { target: 'local', kind: 'build', reason: 'prepare' },
+    });
+    const result = await callTool('ssh', 'colab_project_run', {
+      command: 'cargo build',
+      local_dir: '/home/app',
+    });
+    expect(JSON.parse(result.content[0]!.text)).toMatchObject({
+      executed: false,
+      target: 'local',
+      preparing: true,
+    });
+    expect(actions.resolveAutoScaledColabTarget).toHaveBeenCalledWith(
+      expect.objectContaining({
+        command: 'cargo build',
+        projectHost: expect.objectContaining({
+          cpuCores: 14,
+          cpuModel: 'Intel Core Ultra 5',
+          totalMemGb: 15,
+        }),
+      })
+    );
+    expect(actions.runProjectOnColab).not.toHaveBeenCalled();
+    expect(actions.ensureColabToolboxForWorkspace).not.toHaveBeenCalled();
+    expect(proxy.execScript.mock.calls.flat().join(' ')).not.toContain('cargo build');
+    const plan = await callTool('ssh', 'colab_route', {
+      command: 'cargo build',
+      local_dir: '/home/app',
+      last_local_seconds: 90,
+      remaining_seconds: 30,
+      overhead_seconds: 20,
+    });
+    expect(JSON.parse(plan.content[0]!.text)).toMatchObject({ executed: false });
+    expect(actions.resolveAutoScaledColabTarget).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        triggerScale: false,
+        timing: { localSeconds: 90, remainingSeconds: 30, overheadSeconds: 20 },
+      })
+    );
+    const invalid = await callTool('ssh', 'colab_route', { command: 'pnpm build', memory_gb: -2 });
+    expect(invalid.isError).toBe(true);
+    const manual = await callTool('ssh', 'colab_project_run', {
+      command: 'cargo build',
+      local_dir: '/home/app',
+      workspace: 'A100',
+    });
+    expect(manual.isError).toBeUndefined();
+    expect(actions.runProjectOnColab).toHaveBeenCalledWith(
+      expect.objectContaining({ session: 'sovra-is-2' })
+    );
+    service.dispose();
+  });
+
+  it('reserves concurrent project slots before sync and releases reservations on failure', async () => {
+    const { service, actions, callTool } = createHarness();
+    const counts: number[] = [];
+    vi.mocked(actions.resolveAutoScaledColabTarget).mockImplementation((opts) => {
+      const occupied = opts?.preparing?.get('g') ?? 0;
+      counts.push(occupied);
+      const session = occupied ? 'v' : 'g';
+      return {
+        session,
+        autoRouted: true,
+        autoScaledSlot: false,
+        triggeredScale: false,
+        bottleneckReason: null,
+        route: { target: 'colab', session, kind: 'build', reason: 'test' },
+      };
+    });
+    vi.mocked(actions.runProjectOnColab).mockRejectedValueOnce(new Error('sync failed'));
+    const launch = () =>
+      callTool('conv', 'colab_project_run', { local_dir: '/repo', command: 'pnpm build' });
+    await Promise.all([launch(), launch()]);
+    await launch();
+    expect(counts).toEqual([0, 1, 0]);
+    expect(
+      vi.mocked(actions.ensureColabToolboxForWorkspace).mock.calls.map(([session]) => session)
+    ).toEqual(['g', 'v', 'g']);
+    service.dispose();
+  });
+
   it('validates and delegates colab_project_run', async () => {
     const { service, actions, callTool } = createHarness();
 
@@ -548,6 +675,7 @@ describe('ColabComputeAgentTools', () => {
     expect(actions.runProjectOnColab).toHaveBeenCalledWith({
       localDir: '/repo',
       command: 'pnpm test',
+      session: 'sovra-is',
       download: ['coverage'],
       timeoutSec: 120,
     });
@@ -586,6 +714,7 @@ describe('ColabComputeAgentTools', () => {
     });
     expect(res.isError).toBeUndefined();
     expect(actions.execOnColab).toHaveBeenCalledWith({
+      session: 'sovra-is',
       script: 'import torch\nprint(torch.cuda.is_available())',
       mode: 'python',
       cwd: '/content/work',
@@ -612,6 +741,7 @@ describe('ColabComputeAgentTools', () => {
     });
     expect(started.isError).toBeUndefined();
     expect(actions.startColabJob).toHaveBeenCalledWith({
+      session: 'sovra-is',
       command: 'python train.py',
       mode: 'shell',
       cwd: '/content/train',

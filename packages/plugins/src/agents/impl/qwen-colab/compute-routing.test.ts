@@ -17,6 +17,8 @@ describe('classifyColabCommand', () => {
       '/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" Info.plist',
       'xcrun notarytool history',
       'diskutil list',
+      'electron-builder --mac',
+      'xcodebuild -scheme App',
       'pmset -g batt',
     ];
 
@@ -103,7 +105,6 @@ describe('classifyColabCommand', () => {
       'prettier --check .',
       'oxfmt --check',
       'playwright test',
-      'electron-builder --mac',
       'docker build .',
       'pip install -r requirements.txt',
       'uv run pytest',
@@ -113,7 +114,6 @@ describe('classifyColabCommand', () => {
       'go test ./...',
       'go build ./cmd/app',
       'swift build',
-      'xcodebuild -scheme App',
       'NODE_ENV=test /usr/local/bin/pnpm exec vitest run',
     ];
 

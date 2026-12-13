@@ -225,8 +225,10 @@ export async function createColabSessionWhenAvailable(options: {
     attempts: attempt,
   });
 
+  const unavailable = new Set<ColabGpuTier>();
   for (;;) {
     for (const machine of options.machines) {
+      if (unavailable.has(machine)) continue;
       if (options.signal?.aborted) return cancelled();
       attempt += 1;
       const waitedMs = now() - started;
@@ -252,6 +254,18 @@ export async function createColabSessionWhenAvailable(options: {
         return { ok: true, machine, attempts: attempt };
       }
       lastError = describeColabNewFailure(res, machine, options.accountLabel);
+      // Yalnız bu hızlandırıcı plana kapalıysa listedeki diğer türü bekletme.
+      // Hesap, kimlik doğrulama veya bakiye hatalarında yeni oturum deneme.
+      if (
+        options.machines.length > 1 &&
+        /(?:gpu|accelerator|machine type|tpu)\b.{0,80}(?:not supported|unavailable for|not available (?:for|to)|not eligible|not entitled)|(?:unsupported|ineligible) (?:gpu|accelerator|machine type|tpu)/i.test(
+          res.stderr + '\n' + res.stdout
+        ) &&
+        !/insufficient|balance|unauthenticated|not logged in/i.test(res.stderr + res.stdout)
+      ) {
+        unavailable.add(machine);
+        if (options.machines.some((m) => !unavailable.has(m))) continue;
+      }
       if (!isColabCapacityFailure(res)) {
         return { ok: false, cancelled: false, error: lastError, attempts: attempt };
       }

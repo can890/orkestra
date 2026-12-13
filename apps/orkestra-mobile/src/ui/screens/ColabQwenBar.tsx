@@ -1396,7 +1396,7 @@ export function MobileColabQwenBar(props: {
                   </div>
                   <p className="sv-colab-hint">
                     {offloadMode === 'hybrid'
-                      ? "Arama ve ufak işler yerelde · test, derleme ve medya Colab'da"
+                      ? 'Tek çekirdekli işler cihazda kalır. Paralel işler için cihaz yükü ve hazır makinelerin hızı karşılaştırılır.'
                       : offloadMode === 'colab_all'
                         ? "Tüm kabuk komutları doğrudan Colab'da çalışır"
                         : 'Otomatik Colab yönlendirmesi kapalı'}

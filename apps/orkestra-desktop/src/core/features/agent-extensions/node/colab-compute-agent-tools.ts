@@ -1,7 +1,7 @@
 /**
  * ColabComputeAgentTools — Global Colab compute offload MCP server (`orkestra-colab`).
  *
- * Exposes 9 compute & runtime control tools to every local and remote (SSH) ACP/PTY
+ * Exposes compute & runtime control tools to every local and remote (SSH) ACP/PTY
  * conversation through `AgentToolsBridgeHost`, so any AI provider (Claude, Codex,
  * Gemini, Antigravity, Kimi, Qwen 4, etc.) can offload GPU/CPU workloads to the
  * user's active Google Colab VM, transfer files, pause/resume the Qwen 4 AI server
@@ -30,6 +30,7 @@ import {
   listColabWorkSlots,
   listColabWorkspaceJobs,
   resolveColabWorkspaceRef,
+  resolveAutoScaledColabTarget,
   setDefaultColabWorkSlot,
   startColabJob,
   startColabWorkSlot,
@@ -46,6 +47,7 @@ import {
   type ColabQwenStatus,
   type ColabQwenVariant,
   type ColabRemoteProjectHost,
+  type WorkRoute,
 } from '@orkestra/plugins/agents';
 import {
   getMediaStudioStatus,
@@ -64,6 +66,12 @@ import type {
 } from '@core/services/agent-tools/api/agent-tools';
 import { AGENT_TOOLS_BRIDGE_ENV } from '@core/services/agent-tools/node/agent-tools-bridge';
 import type { AgentToolsBridgeHost } from '@core/services/agent-tools/node/agent-tools-host';
+import {
+  ColabRunHistory,
+  readProjectHostLoad,
+  readRouteTiming,
+  type ReadColabHostLoad,
+} from './colab-host-profile';
 import { createSshColabProjectHost } from './colab-remote-host';
 
 export const COLAB_MCP_SERVER_NAME = 'orkestra-colab';
@@ -114,19 +122,19 @@ const COLAB_COMPUTE_INSTRUCTIONS = [
   'Google Colab remote compute tools (`orkestra-colab`).',
   '- HYBRID ROUTING DEFAULT (`offloadMode: "hybrid"`): whenever a Colab VM is active (`activeSession: true`, `running` or `compute_only`), split work for maximum speed and host protection:',
   '  - FAST LOCAL: file edits/reads with your normal file tools, codebase searches (`rg`, `grep`, `fd`, `find`), tiny `git` commands (`status`, `diff`, `log`, `commit`, `branch`), and device-only operations (macOS code signing/packaging, opening apps, USB/phone/device access, keychain/secrets).',
-  '  - COLAB COMPUTE (`colab_project_run` / `colab_exec` / `colab_job_start`): run ALL tests, type checks, linters, formatters, builds, package installs, Playwright/browser checks, dev servers, benchmarks, and media/video/3D/GPU/ML workloads on Colab.',
-  '  - DYNAMIC HOST PROTECTION: if local Mac/Huawei load is `elevated` or `stressed` (check `hostLoad` in `colab_status`), shift even parallel searches and medium scripts onto Colab so the host stays smooth.',
+  '  - Use colab_project_run without workspace for each independent project step. It compares the real project host with ready workers. If executed=false and target=local, run it once with your native shell on that host using normal approvals. A wait result means no suitable worker yet. Never treat either as command output.',
+  '  - For other tasks, check colab_route before uploading. Prefer local single-threaded work. Parallel builds and CPU ray tracing prefer G4 then TPU v6e host CPUs. When the host is busy, consider ready H100, v5e, A100 and L4 workers. Do not run CUDA on TPUs. Never wait for a faster slot if useful local work is possible.',
+  '  - Only move unstarted tests, frames or other independent work. Check colab_route with local_seconds (full run), remaining_seconds and overhead_seconds before any safe restart. Never duplicate side effects or stop a live job automatically.',
   '  - STRICT `colab_all` MODE: if `offloadMode` is set to `"colab_all"`, run ALL shell commands on Colab (only normal file edits/reads, tiny git status/diff/log/commit, and device-only ops stay local).',
   '- `colab_project_run` uploads only changed files and never sends git-ignored folders (node_modules, build output); install dependencies on Colab inside the project copy (they persist until the VM stops). Bring outputs back with its `download` option or `colab_download`.',
-  '- PARALLEL EXECUTION (NO QUEUING): Colab executes multiple commands and background jobs concurrently over multiplexed SSH channels. Emit independent `colab_project_run` / `colab_exec` calls in parallel in the same turn instead of chaining unrelated commands sequentially; use `background: true` or `colab_job_start` for long commands (>90s) so they never hit MCP timeouts while you continue other work, and distribute heavy concurrent tasks across open workspaces via `workspace`. Under sustained bottleneck pressure, Sovra automatically searches for a burst L4/T4 worker, installs the toolbox/deps, balances work onto it, and closes it 10 min after its jobs finish.',
+  '- PARALLEL EXECUTION (NO QUEUING): Colab executes multiple commands and background jobs concurrently over multiplexed SSH channels. Emit independent `colab_project_run` / `colab_exec` calls in parallel in the same turn instead of chaining unrelated commands sequentially; use `background: true` or `colab_job_start` for long commands (>90s) so they never hit MCP timeouts while you continue other work, and let Sovra choose the fastest compatible workspace per independent step. With auto-scale enabled Sovra can prepare a temporary worker, installs the toolbox/deps, balances work onto it, and closes it 10 min after its jobs finish.',
   "- The same works when the project lives on another machine connected over SSH (e.g. Huawei): pass that machine's absolute paths to `colab_project_run` (`local_dir`), `colab_upload` and `colab_download`; Sovra streams the files between that machine and Colab.",
   '- Colab work machines get a base toolbox automatically when they open (an AI-only machine only once commands are sent to it): (Node 24 + pnpm, ripgrep, fd, jq, ffmpeg, melt (MLT), sox, git-lfs, faster-whisper (CUDA), auto-editor, yt-dlp), then within ~5 minutes in the background: Blender 5 (GPU), Android SDK + JDK 17/21, Flutter, Go, Rust, Bun, Deno, headless Chromium (Playwright), LibreOffice, pandoc, ImageMagick, Tesseract OCR, PostgreSQL, Redis and more; their paths are set in Colab commands. If a tool is not found yet, run `sovra-hazir <pack>` (yardimci, ofis, tarayici, diller, veritabani, blender, android, flutter; `sovra-hazir` alone shows status).',
-  '- Media and video work runs on Colab too, even when a skill says "local": ffmpeg/melt renders, auto-editor cuts, transcription (faster-whisper on CUDA instead of mlx-whisper), Blender/Python scripts. Upload inputs, run there, download the results.',
-  '- Sub-agents you start (run_subagent, `codex exec`, `claude -p`, built-in Agent/Task tools) must follow the same rule: tell them in their prompt that Colab is active and that heavy commands go through these tools or are left to you.',
-  '- If a Colab tool fails, retry once; if it still fails, tell the user before running anything locally.',
+  '- For media or ML, select a compatible accelerator first. Keep uploads, execution and downloads on that same workspace. Never transfer credentials or private data without permission.',
+  '- Sub-agents must follow the same routing policy. A failed command may have side effects. Verify job status before any retry.',
   '- Use `colab_status` for VM phase, active `offloadMode`, live local `hostLoad`, GPU/VRAM telemetry, credit balance, active jobs and idle countdowns; `colab_job_status` / `colab_job_stop` for background jobs.',
   '- Use `colab_ai_control(action="stop")` to pause the Qwen 4 AI model (`llama-server`) independently and free GPU VRAM without shutting down the VM; resume with `action="start"` or switch editions with `action="switch"`.',
-  '- Several separate work machines ("workspaces") can be open at once (e.g. an L4 and an A100). Commands go to the default workspace automatically; pass `workspace` (its id like "sovra-is-2", its machine name like "A100", or "main" for the AI machine) to run on a specific one. `colab_status` lists them in `workSlots`; `colab_job_status` with `workspace: "all"` shows which job runs where.',
+  '- Several separate work machines ("workspaces") can be open at once (e.g. an L4 and an A100). Unpinned commands are routed by workload and current load; pass `workspace` (its id like "sovra-is-2", its machine name like "A100", or "main" for the AI machine) to run on a specific one. `colab_status` lists them in `workSlots`; `colab_job_status` with `workspace: "all"` shows which job runs where.',
   '- Open another workspace with `colab_machine_control(action="start_work", gpu=..., add_workspace=true)`; close one with `action="stop_work", workspace=..., move_jobs_to=...` (running jobs restart from the beginning on the target workspace).',
   '- Idle auto-shutdown protects Colab credits (default: 2 hours idle for compute machines and 2 hours for the AI engine, adjustable up to 12 hours). Adjust `offload_mode` (`"hybrid"`, `"colab_all"`, `"off"`) or idle timeouts via `colab_machine_control(action="configure")`, or start/stop/switch machines via `colab_machine_control`.',
   '- Use `colab_studio_status` to inspect Colab Media Studio (ComfyUI health, installed FLUX.2 & Wan 2.2 presets, VRAM/disk, active jobs) and `colab_studio_generate` to launch FLUX.2 image or Wan 2.2 video generations on Colab.',
@@ -135,7 +143,7 @@ const COLAB_COMPUTE_INSTRUCTIONS = [
 const WORKSPACE_PROPERTY = {
   type: 'string',
   description:
-    'Optional workspace to run on: workspace id (e.g. "sovra-is-2"), machine name (e.g. "A100", "L4") or "main" for the AI machine. Omit to use the default workspace.',
+    'Optional workspace to run on: workspace id (e.g. "sovra-is-2"), machine name (e.g. "A100", "L4") or "main" for the AI machine. Omit for automatic routing. Pin for stateful steps, transfers and commands that need files from an earlier run.',
 } as const;
 
 /** Komut çalıştıran araçlara isteğe bağlı "workspace" alanı eklenir. */
@@ -150,6 +158,25 @@ const WORKSPACE_AWARE_TOOLS: ReadonlySet<string> = new Set([
   'colab_studio_status',
   'colab_studio_generate',
 ]);
+
+const TIMING_PROPERTIES = {
+  local_seconds: {
+    type: 'number',
+    exclusiveMinimum: 0,
+    description:
+      'Expected full runtime on the project computer, including its queue. Omit when unknown.',
+  },
+  overhead_seconds: {
+    type: 'number',
+    minimum: 0,
+    description: 'Expected setup, transfer both ways and remote queue time, in seconds.',
+  },
+  memory_gb: {
+    type: 'number',
+    exclusiveMinimum: 0,
+    description: 'Minimum available system RAM in GiB, if known.',
+  },
+};
 
 const BASE_COLAB_COMPUTE_TOOLS = [
   {
@@ -170,12 +197,44 @@ const BASE_COLAB_COMPUTE_TOOLS = [
     annotations: { title: 'Colab status & telemetry', readOnlyHint: true, openWorldHint: false },
   },
   {
-    name: 'colab_project_run',
+    name: 'colab_route',
     description:
-      'Sync your working project folder to the active Colab VM (only changed files; git-ignored folders such as node_modules are never sent and dependencies installed on Colab persist) and run a shell command inside the Colab copy. Under the default Hybrid mode, keep fast file edits, codebase searches (rg/grep/fd/find), tiny git commands, and device-only ops local, while running ALL tests, type checks, linters, formatters, builds, package installs, Playwright/browser checks, dev servers, benchmarks, and media/video/3D/GPU/ML workloads here — and shift heavier searches/scripts here too when local hostLoad is elevated/stressed or when offloadMode is "colab_all". Supports concurrent calls in the same turn (no queuing); use "background": true for commands expected to run >90s so other work proceeds in parallel. Edit files with your normal editing tools, then call this; edits are synced before each run. Use "download" to bring generated files back to this machine.',
+      'Plan one workload on the real project host or a compatible ready Colab workspace. Never runs the command, moves a running process or uploads files. Recheck at safe task boundaries. Pass remaining_seconds to compare continuing against a full restart. Only prepare=true may warm a compatible worker if automatic scaling is enabled.',
     inputSchema: {
       type: 'object',
       properties: {
+        command: { type: 'string', description: 'Command to classify, without credentials.' },
+        local_dir: { type: 'string', description: 'Project directory for timing history.' },
+        ...TIMING_PROPERTIES,
+        remaining_seconds: {
+          type: 'number',
+          minimum: 0,
+          description:
+            'Time to finish on the current host. Supply local_seconds for a complete restart or the next independent piece.',
+        },
+        last_local_seconds: {
+          type: 'number',
+          exclusiveMinimum: 0,
+          description: 'Actual duration of a previous successful local run of this exact command.',
+        },
+        prepare: {
+          type: 'boolean',
+          description: 'Allow nonblocking worker preparation for an authorized job.',
+        },
+      },
+      required: ['command'],
+      additionalProperties: false,
+    },
+    annotations: { title: 'Choose execution host', readOnlyHint: false, openWorldHint: true },
+  },
+  {
+    name: 'colab_project_run',
+    description:
+      'Automatically choose the project computer or a compatible Colab workspace. A local decision returns executed=false without uploading anything. Then run the command with the normal project shell and its permissions. A wait decision means no compatible worker is ready. To force remote execution pin an open workspace. Remote runs sync changed files, support parallel jobs, background and download. Use background for commands over 90s.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        ...TIMING_PROPERTIES,
         local_dir: {
           type: 'string',
           description:
@@ -460,7 +519,7 @@ const BASE_COLAB_COMPUTE_TOOLS = [
           type: 'string',
           enum: ['hybrid', 'colab_all', 'off'],
           description:
-            'Compute routing mode: "hybrid" (recommended — fast local search/git, heavy tests/builds/media on Colab), "colab_all" (strict all commands on Colab), or "off".',
+            'Compute routing mode: "hybrid" (recommended — local single-thread work, adaptive parallel execution), "colab_all" (strict all commands on Colab), or "off".',
         },
         auto_offload: {
           type: 'boolean',
@@ -469,7 +528,7 @@ const BASE_COLAB_COMPUTE_TOOLS = [
         auto_scale: {
           type: 'boolean',
           description:
-            'For action="configure": enable or disable automatic burst L4/T4 scaling when Colab hits a bottleneck (auto-closes 10 min after its jobs finish).',
+            'For action="configure": enable or disable automatic compatible capacity (G4 then v6e for CPU work, NVIDIA only for CUDA) (auto-closes 10 min after its jobs finish).',
         },
         compute_idle_minutes: {
           type: 'number',
@@ -635,6 +694,7 @@ export type ColabComputeActions = {
   /** Komutların gittiği birincil alan (çalışma alanı ya da ortak yapay zekâ makinesi `main`). */
   getPrimaryColabWorkspaceId?: () => string | null;
   resolveColabWorkspaceRef: typeof resolveColabWorkspaceRef;
+  resolveAutoScaledColabTarget: typeof resolveAutoScaledColabTarget;
   setDefaultColabWorkSlot: (id: string) => unknown;
   closeColabWorkspace: (
     slotId: string,
@@ -715,6 +775,7 @@ const DEFAULT_COLAB_ACTIONS: ColabComputeActions = {
   listColabWorkSlots,
   getDefaultColabWorkSlotId,
   getPrimaryColabWorkspaceId,
+  resolveAutoScaledColabTarget,
   resolveColabWorkspaceRef,
   setDefaultColabWorkSlot,
   closeColabWorkspace,
@@ -745,8 +806,8 @@ export type ColabComputeAgentToolsDeps = {
    * sohbetlerin proje klasörleri ve dosyaları Mac üzerinden Colab'a aktarılır.
    */
   getSshProxy?: (connectionId: string) => SshClientProxy | undefined;
-  /** Yerel makinenin anlık CPU/RAM yükünü okur (`colab_status` içine eklenir). */
-  readHostLoad?: () => unknown;
+  /** Proje makinesinin anlık CPU/RAM yükünü okur (`colab_status` içine eklenir). */
+  readHostLoad?: ReadColabHostLoad;
 };
 
 /** Colab'daki yapay zekâ modelinde (llama-server) çalışan sağlayıcı. */
@@ -770,6 +831,9 @@ export class ColabComputeAgentTools implements ConversationMcpServerProvider {
   /** Sohbet kimliği -> SSH bağlantısı (yalnızca uzak makinede çalışan sohbetler). */
   private readonly remoteConnections = new Map<string, string>();
   /** SSH bağlantısı -> makine adı (ör. "huawei"). */
+  private readonly history = new ColabRunHistory();
+  // Komut başlamadan, eşitleme sürerken de eşzamanlı işler aynı alana yığılmasın.
+  private readonly reservations = new Map<string, number>();
   private readonly hostLabels = new Map<string, string>();
 
   constructor(private readonly deps: ColabComputeAgentToolsDeps) {
@@ -877,7 +941,26 @@ export class ColabComputeAgentTools implements ConversationMcpServerProvider {
       }
       switch (name) {
         case 'colab_status':
-          return await this.runStatus(args);
+          return await this.runStatus(conversationId, args);
+        case 'colab_route': {
+          const command = readOptionalNonEmptyString(args.command);
+          if (!command) return failure('Parameter "command" must be a non-empty string.');
+          const host = await this.remoteHostFor(conversationId);
+          const key = this.history.key(
+            host,
+            readOptionalNonEmptyString(args.local_dir) ?? '',
+            command
+          );
+          if (args.last_local_seconds !== undefined) {
+            const seconds = readOptionalPositiveNumber(
+              args.last_local_seconds,
+              'last_local_seconds'
+            );
+            if (seconds.error || !seconds.value) return failure('Invalid last_local_seconds.');
+            this.history.record(key, 'local', seconds.value);
+          }
+          return jsonText(await this.planRun(host, key, command, args, args.prepare === true));
+        }
         case 'colab_project_run':
           return await this.runProject(conversationId, args);
         case 'colab_exec':
@@ -908,19 +991,60 @@ export class ColabComputeAgentTools implements ConversationMcpServerProvider {
     }
   }
 
-  private async runStatus(args: Record<string, unknown>): Promise<AgentToolCallResult> {
+  private async planRun(
+    host: ColabRemoteProjectHost | null,
+    key: string,
+    command: string,
+    args: Record<string, unknown>,
+    prepare: boolean,
+    reserve = false
+  ): Promise<WorkRoute & { executed: false; preparing: boolean; next: string }> {
+    const timing = readRouteTiming(args);
+    const learned = this.history.read(key, 'local');
+    if (timing.localSeconds === undefined && learned !== undefined) timing.localSeconds = learned;
+    const plan = this.actions.resolveAutoScaledColabTarget({
+      command,
+      projectHost: await readProjectHostLoad(host, this.deps.readHostLoad),
+      triggerScale: prepare,
+      preparing: this.reservations,
+      timing,
+      measured: (session) => {
+        const run = this.history.read(key, session);
+        if (run === undefined) return undefined;
+        return (
+          run +
+          (timing.overheadSeconds === undefined
+            ? (this.history.read(key, 'overhead:' + session) ?? 0)
+            : 0)
+        );
+      },
+    });
+    const route = plan.route;
+    if (!route) throw new Error('Çalışma makinesi seçilemedi.');
+    if (reserve && route.target === 'colab' && route.session) {
+      this.reservations.set(route.session, (this.reservations.get(route.session) ?? 0) + 1);
+    }
+    const next =
+      route.target === 'local'
+        ? 'Use the native shell on the project computer with its normal permissions. Recheck before the next independent step.'
+        : route.target === 'wait'
+          ? 'No compatible worker is ready. Continue other independent work. Do not substitute an incompatible accelerator.'
+          : 'Use the selected Colab session for this step. Do not restart or stop an existing job.';
+    return { ...route, executed: false, preparing: plan.triggeredScale, next };
+  }
+
+  private async runStatus(
+    conversationId: string,
+    args: Record<string, unknown>
+  ): Promise<AgentToolCallResult> {
     const refresh = args.refresh === true;
     const status = refresh
       ? await this.actions.refreshColabQwenStatus()
       : await this.actions.getColabQwenStatus();
-    let hostLoad: unknown = null;
-    if (this.deps.readHostLoad) {
-      try {
-        hostLoad = this.deps.readHostLoad() ?? null;
-      } catch {
-        hostLoad = null;
-      }
-    }
+    const hostLoad = await readProjectHostLoad(
+      await this.remoteHostFor(conversationId),
+      this.deps.readHostLoad
+    );
     return jsonText({
       ...status,
       offloadMode: status.offloadMode ?? (status.autoOffloadEnabled ? 'hybrid' : 'off'),
@@ -972,19 +1096,58 @@ export class ColabComputeAgentTools implements ConversationMcpServerProvider {
     const workspace = this.readWorkspace(args);
     if (workspace.error) return failure(workspace.error);
     const host = await this.remoteHostFor(conversationId);
-    await this.prepareToolbox(workspace.session);
-    const result = await this.actions.runProjectOnColab({
-      localDir,
-      command,
-      ...(host ? { host } : {}),
-      ...(workspace.session ? { session: workspace.session } : {}),
-      ...(args.background === true ? { background: true } : {}),
-      ...(label !== undefined ? { label } : {}),
-      ...(Array.isArray(download) ? { download: download as string[] } : {}),
-      ...(envResult.value !== undefined ? { env: envResult.value } : {}),
-      ...(timeoutResult.value !== undefined ? { timeoutSec: timeoutResult.value } : {}),
-    });
-    return jsonText(result);
+    const key = this.history.key(host, localDir, command);
+    let routing: WorkRoute | undefined;
+    if (!workspace.session) {
+      const plan = await this.planRun(
+        host,
+        key,
+        commandWithDeviceHint(command, envResult.value),
+        args,
+        true,
+        true
+      );
+      if (plan.target !== 'colab' || !plan.session) return jsonText(plan);
+      workspace.session = plan.session;
+      routing = {
+        target: plan.target,
+        kind: plan.kind,
+        reason: plan.reason,
+        machine: plan.machine,
+        session: plan.session,
+      };
+    }
+    const session = workspace.session;
+    try {
+      const started = Date.now();
+      await this.prepareToolbox(session);
+      const result = await this.actions.runProjectOnColab({
+        localDir,
+        command,
+        ...(host ? { host } : {}),
+        ...(workspace.session ? { session: workspace.session } : {}),
+        ...(args.background === true ? { background: true } : {}),
+        ...(label !== undefined ? { label } : {}),
+        ...(Array.isArray(download) ? { download: download as string[] } : {}),
+        ...(envResult.value !== undefined ? { env: envResult.value } : {}),
+        ...(timeoutResult.value !== undefined ? { timeoutSec: timeoutResult.value } : {}),
+      });
+      if (result.result?.exitCode === 0 && !result.downloads?.some((file) => !file.ok)) {
+        this.history.record(key, workspace.session, result.result.durationMs / 1000);
+        this.history.record(
+          key,
+          'overhead:' + workspace.session,
+          (Date.now() - started - result.result.durationMs) / 1000
+        );
+      }
+      return jsonText(routing ? { ...result, routing } : result);
+    } finally {
+      if (routing) {
+        const remaining = (this.reservations.get(session) ?? 1) - 1;
+        if (remaining > 0) this.reservations.set(session, remaining);
+        else this.reservations.delete(session);
+      }
+    }
   }
 
   private async runExec(args: Record<string, unknown>): Promise<AgentToolCallResult> {
@@ -1003,6 +1166,10 @@ export class ColabComputeAgentTools implements ConversationMcpServerProvider {
     const cwd = readOptionalNonEmptyString(args.cwd);
     const workspace = this.readWorkspace(args);
     if (workspace.error) return failure(workspace.error);
+    workspace.session ??= this.actions.resolveAutoScaledColabTarget({
+      command: commandWithDeviceHint(command ?? script ?? '', envResult.value),
+      preparing: this.reservations,
+    }).session;
     await this.prepareToolbox(workspace.session);
     const result = await this.actions.execOnColab({
       ...(workspace.session ? { session: workspace.session } : {}),
@@ -1031,6 +1198,10 @@ export class ColabComputeAgentTools implements ConversationMcpServerProvider {
     const label = readOptionalNonEmptyString(args.label);
     const workspace = this.readWorkspace(args);
     if (workspace.error) return failure(workspace.error);
+    workspace.session ??= this.actions.resolveAutoScaledColabTarget({
+      command: commandWithDeviceHint(command ?? script ?? '', envResult.value),
+      preparing: this.reservations,
+    }).session;
     await this.prepareToolbox(workspace.session);
     const result = await this.actions.startColabJob({
       ...(workspace.session ? { session: workspace.session } : {}),
@@ -1446,6 +1617,15 @@ export class ColabComputeAgentTools implements ConversationMcpServerProvider {
     });
     return jsonText(job);
   }
+}
+
+function commandWithDeviceHint(command: string, env?: Record<string, string>): string {
+  const device = Object.keys(env ?? {}).find((k) =>
+    /^(?:CUDA_VISIBLE_DEVICES|NVIDIA_VISIBLE_DEVICES|TPU_NAME|TPU_WORKER_ID|XRT_TPU_CONFIG)$/.test(
+      k
+    )
+  );
+  return device ? device + '=1 ' + command : command;
 }
 
 function readOptionalNonEmptyString(value: unknown): string | undefined {

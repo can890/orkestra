@@ -7,6 +7,19 @@ import {
 } from './accounts';
 import { classifyColabCommand } from './compute-routing';
 import {
+  burstOrder,
+  chooseExecution,
+  commandWorkload,
+  CPU_BURST_ORDER,
+  isCompatibleWorker,
+  machineSpeed,
+  type ProjectHostProfile,
+  type RouteTiming,
+  type WorkRoute,
+  type Workload,
+} from './compute-speed';
+import { isColabMachineId } from './machines';
+import {
   getColabComputeConfig,
   getColabQwenStatus,
   getMainColabAccount,
@@ -46,14 +59,14 @@ import {
 /**
  * Darboğaz algılama ve otomatik yedek Colab makine ölçekleyicisi:
  * - Mevcut çalışma alanında yoğun eşzamanlı iş, yüksek RAM/VRAM/GPU baskısı veya SSH mux
- *   tıkanması algılandığında arka planda sırayla L4 -> T4 (Yüksek RAM) -> T4 arar.
+ *   tıkanması algılandığında arka planda işe uygun makineleri arar. CPU işlerinde önce G4 ve v6e denenir.
  * - Açılan yedek makineye temel araç kutusunu (ve proje komutlarında gerekiyorsa proje
  *   bağımlılıklarını) otomatik kurar, ardından gelen işleri en boş makineye dengeler.
  * - Yedek makinede hem yerel hem uzak tüm işler bittiğinde ve boşta bekleme süresi (10 dk)
  *   dolduğunda makineyi otomatik kapatıp bakiye/fiyat durumunu tazeler.
  */
 
-export const AUTO_SCALE_MACHINE_CANDIDATES: readonly ColabGpuTier[] = ['L4', 'T4_HM', 'T4'];
+export const AUTO_SCALE_MACHINE_CANDIDATES: readonly ColabGpuTier[] = CPU_BURST_ORDER;
 export const AUTO_SCALE_MAX_WORKERS = 2;
 export const AUTO_SCALE_VM_GUARD_IDLE_MINUTES = AUTO_SCALE_IDLE_TIMEOUT_MINUTES;
 export const AUTO_SCALE_IDLE_GRACE_MS = AUTO_SCALE_VM_GUARD_IDLE_MINUTES * 60_000;
@@ -229,6 +242,8 @@ export function pickAutoScaleAccount(
 }
 
 export interface WorkspaceLoadCandidate {
+  machine?: ColabGpuTier | null;
+  preparing?: number;
   session: string;
   isPrimary: boolean;
   autoScaled: boolean;
@@ -239,7 +254,8 @@ export interface WorkspaceLoadCandidate {
 export function pickLeastLoadedWorkspace(
   candidates: readonly WorkspaceLoadCandidate[],
   inFlightCounts: ReadonlyMap<string, number>,
-  heavyCounts: ReadonlyMap<string, number>
+  heavyCounts: ReadonlyMap<string, number>,
+  kind?: Workload
 ): WorkspaceLoadCandidate | null {
   if (candidates.length === 0) return null;
   if (candidates.length === 1) return candidates[0]!;
@@ -248,7 +264,9 @@ export function pickLeastLoadedWorkspace(
     const inFlight = inFlightCounts.get(candidate.session) ?? 0;
     const heavy = heavyCounts.get(candidate.session) ?? 0;
     const ramRatio = ratioOf(candidate.hardware?.ramUsedGb, candidate.hardware?.ramGb) ?? 0;
-    const score = inFlight * 10 + heavy * 15 + ramRatio * 5;
+    const score = kind
+      ? -availableSpeed(candidate, kind, inFlight, heavy)
+      : inFlight * 10 + heavy * 15 + ramRatio * 5;
     return { candidate, inFlight, score };
   });
 
@@ -260,6 +278,38 @@ export function pickLeastLoadedWorkspace(
   });
 
   return scored[0]?.candidate ?? candidates[0]!;
+}
+
+function availableSpeed(
+  candidate: WorkspaceLoadCandidate,
+  kind: Workload,
+  count: number,
+  heavy: number
+): number {
+  const hw = candidate.hardware;
+  const ram = ratioOf(hw?.ramUsedGb, hw?.ramGb) ?? 0;
+  const busyGpu =
+    kind === 'gpu' &&
+    ((hw?.gpuUtilPct ?? 0) >= GPU_PRESSURE_PCT ||
+      (ratioOf(hw?.vramUsedMb, hw?.vramTotalMb) ?? 0) >= VRAM_SEVERE_RATIO);
+  const pressure = busyGpu || ram >= RAM_SEVERE_RATIO ? 4 : ram >= RAM_PRESSURE_RATIO ? 2 : 1;
+  const load =
+    1 +
+    Math.max(heavy, candidate.preparing ?? 0) +
+    Math.max(0, count - heavy) * 0.15 +
+    recentJobs(candidate.session);
+  return machineSpeed(kind, candidate.machine ?? null, hw) / (pressure * load);
+}
+
+// İş durumunu sorgulayan mevcut akıştan beslenir. Ek yoklama makineyi uyanık tutmaz.
+const jobCounts = new Map<string, { count: number; updated: number }>();
+function recentJobs(session: string) {
+  const sample = jobCounts.get(session);
+  return sample && Date.now() - sample.updated < 90_000 ? sample.count : 0;
+}
+export function recordColabJobCount(session: string, count: number) {
+  if (count > 0) jobCounts.set(session, { count, updated: Date.now() });
+  else jobCounts.delete(session);
 }
 
 const inFlightOpsBySession = new Map<string, number>();
@@ -329,6 +379,7 @@ export function recordColabSessionBackgroundActivity(
   session: string,
   now: number = Date.now()
 ): void {
+  recordColabJobCount(session, recentJobs(session) + 1);
   lastActivityBySession.set(session, now);
   idleSinceBySession.delete(session);
   if (isAutoScaledSession(session)) {
@@ -339,6 +390,7 @@ export function recordColabSessionBackgroundActivity(
 function clearSessionTracking(session: string): void {
   inFlightOpsBySession.delete(session);
   inFlightHeavyBySession.delete(session);
+  jobCounts.delete(session);
   lastActivityBySession.delete(session);
   idleSinceBySession.delete(session);
   const prefix = `${session}\u0000`;
@@ -384,7 +436,8 @@ function defaultBurstDeps(): AutoScaleBurstDeps {
  */
 export function triggerColabAutoScaleBurst(
   _reason?: string,
-  overrides: Partial<AutoScaleBurstDeps> = {}
+  overrides: Partial<AutoScaleBurstDeps> = {},
+  machines: readonly ColabGpuTier[] = AUTO_SCALE_MACHINE_CANDIDATES
 ): Promise<ColabWorkSlotStatus | null> {
   if (inFlightBurstStart) return inFlightBurstStart;
 
@@ -404,6 +457,10 @@ export function triggerColabAutoScaleBurst(
 
   const state = deps.readWorkSlots();
   const openSlots = state.slots.filter((s) => s.active || s.phase === 'starting');
+  const eligibleMachines = machines.filter(
+    (machine) => !openSlots.some((slot) => slot.phase === 'starting' && slot.machine === machine)
+  );
+  if (!eligibleMachines.length) return Promise.resolve(null);
   const autoScaledOpen = openSlots.filter((s) => s.autoScaled === true);
   if (
     autoScaledOpen.length >= AUTO_SCALE_MAX_WORKERS ||
@@ -432,8 +489,8 @@ export function triggerColabAutoScaleBurst(
 
       const started = await deps.startWorkSlot({
         slotId,
-        machine: AUTO_SCALE_MACHINE_CANDIDATES[0]!,
-        fallbackMachines: AUTO_SCALE_MACHINE_CANDIDATES,
+        machine: eligibleMachines[0]!,
+        fallbackMachines: eligibleMachines,
         account: chosenAccount,
         autoScaled: true,
         maxWaitMs: AUTO_SCALE_SEARCH_MAX_WAIT_MS,
@@ -472,6 +529,11 @@ export interface ResolveAutoScaledTargetOptions {
   explicitSession?: string;
   command?: string;
   triggerScale?: boolean;
+  /** Yalnızca hibrit planlamada kullanılır. Açıkça istenen uzak komut yerelde yürütülmez. */
+  projectHost?: ProjectHostProfile | null;
+  timing?: RouteTiming;
+  measured?: (session: string) => number | undefined;
+  preparing?: ReadonlyMap<string, number>;
   deps?: {
     readWorkSlots?: () => ColabWorkSlotsState;
     getMainStatus?: typeof getColabQwenStatus;
@@ -480,7 +542,10 @@ export interface ResolveAutoScaledTargetOptions {
     resolveDefaultTarget?: (session?: string) => { colabBin: string; session: string };
     getMuxPressureAt?: (session: string) => number | null;
     getComputeConfig?: typeof getColabComputeConfig;
-    triggerBurst?: (reason?: string) => Promise<ColabWorkSlotStatus | null>;
+    triggerBurst?: (
+      reason?: string,
+      machines?: readonly ColabGpuTier[]
+    ) => Promise<ColabWorkSlotStatus | null>;
     now?: () => number;
   };
 }
@@ -491,13 +556,14 @@ export interface AutoScaledTargetResolution {
   autoScaledSlot: boolean;
   triggeredScale: boolean;
   bottleneckReason: string | null;
+  route?: WorkRoute;
 }
 
 /**
  * Bir komut için hedef Colab oturumunu seçer:
  * - Açıktan oturum/çalışma alanı verilmişse ona dokunmaz.
- * - Birden çok hazır çalışma alanı varsa yükü en düşük olana yönlendirir.
- * - Seçilen makinede darboğaz varsa ve otomatik ölçekleme açıksa arka planda L4/T4 aramasını
+ * - Ağır işlerde uyum, anlık yük ve iş türüne göre en hızlı hazır alanı seçer.
+ * - Seçilen makinede darboğaz varsa ve otomatik ölçekleme açıksa arka planda uygun yedek aramasını
  *   başlatır (mevcut komutu bloklamaz).
  */
 export function resolveAutoScaledColabTarget(
@@ -524,10 +590,20 @@ export function resolveAutoScaledColabTarget(
   const checkMainShared = options.deps?.isMainShared ?? isMainSharedAsWork;
   const getMuxPressure = options.deps?.getMuxPressureAt ?? getColabMuxPressureAt;
   const getConfig = options.deps?.getComputeConfig ?? getColabComputeConfig;
-  const triggerBurst = options.deps?.triggerBurst ?? triggerColabAutoScaleBurst;
+  const triggerBurst =
+    options.deps?.triggerBurst ??
+    ((reason, machines) => triggerColabAutoScaleBurst(reason, {}, machines));
   const now = (options.deps?.now ?? Date.now)();
 
   const defaultTarget = resolveDefault(undefined);
+  const hybridPlan = options.projectHost !== undefined;
+  const config = getConfig();
+  const mode = config.autoOffloadEnabled === false ? 'off' : (config.offloadMode ?? 'hybrid');
+  const kind = commandWorkload(options.command);
+  const adaptive = mode !== 'off' && kind !== 'device' && kind !== 'single';
+  const enabled =
+    mode !== 'off' && config.autoScaleEnabled !== false && options.triggerScale !== false;
+  const accelerated = kind === 'gpu' || kind === 'tpu';
   const activeReadySlots = state.slots.filter((s) => s.active && s.phase === 'running');
   const mainStatus = getMain();
   const mainSess = getMainSess();
@@ -537,6 +613,9 @@ export function resolveAutoScaledColabTarget(
 
   const candidates: WorkspaceLoadCandidate[] = activeReadySlots.map((slot) => ({
     session: slot.session,
+    preparing: options.preparing?.get(slot.session) ?? 0,
+    machine:
+      slot.machine ?? (isColabMachineId(slot.hardware?.gpuShort) ? slot.hardware.gpuShort : null),
     isPrimary: slot.session === defaultTarget.session,
     autoScaled: slot.autoScaled === true,
     hardware: slot.hardware,
@@ -544,35 +623,104 @@ export function resolveAutoScaledColabTarget(
   if (mainReady && !candidates.some((c) => c.session === mainSess)) {
     candidates.push({
       session: mainSess,
+      preparing: options.preparing?.get(mainSess) ?? 0,
+      machine:
+        mainStatus.machine ??
+        (isColabMachineId(mainStatus.hardware?.gpuShort) ? mainStatus.hardware.gpuShort : null),
       isPrimary: mainSess === defaultTarget.session,
       autoScaled: false,
       hardware: mainStatus.hardware,
     });
   }
 
-  // Aktif makine yoksa soğuk başlatma yapma; mevcut varsayılan hedefe bırak.
-  if (candidates.length === 0) {
+  // Yalnızca hazır ve iş yüküyle uyumlu makineleri değerlendir.
+  const usable = candidates.filter((c) => {
+    if (accelerated && !isCompatibleWorker(kind, c.machine ?? null)) return false;
+    const free = c.hardware?.ramFreeGb ?? c.hardware?.ramGb;
+    return !options.timing?.memoryGb || free == null || free >= options.timing.memoryGb;
+  });
+  if (activeReadySlots.some((s) => s.autoScaled)) ensureColabAutoScaleReaperRunning();
+  const incomingHeavy = adaptive || isHeavyColabCommand(options.command);
+  const measurements = new Map(usable.map((c) => [c.session, options.measured?.(c.session)]));
+  const ranked = pickLeastLoadedWorkspace(
+    usable,
+    inFlightOpsBySession,
+    inFlightHeavyBySession,
+    adaptive ? kind : undefined
+  );
+  // Aynı işi daha önce çalıştırmış iki makine arasında gözlenen toplam süre belirleyici.
+  // Yeni makineyi, daha önce ölçüm yok diye hiç değerlendirmeden eleme.
+  const expected = (c: WorkspaceLoadCandidate) => {
+    const measured = measurements.get(c.session);
+    if (measured === undefined) return Infinity;
+    const speed = availableSpeed(
+      c,
+      kind,
+      getSessionInFlightCount(c.session),
+      getSessionHeavyInFlightCount(c.session)
+    );
+    return (measured * machineSpeed(kind, c.machine ?? null, c.hardware)) / Math.max(1, speed);
+  };
+  const picked =
+    adaptive && ranked && measurements.get(ranked.session) !== undefined
+      ? usable.reduce((best, c) => (expected(c) < expected(best) ? c : best), ranked)
+      : ranked;
+  const worker = picked
+    ? {
+        session: picked.session,
+        machine: picked.machine ?? null,
+        speed: availableSpeed(
+          picked,
+          kind,
+          getSessionInFlightCount(picked.session),
+          getSessionHeavyInFlightCount(picked.session)
+        ),
+        measuredSeconds:
+          measurements.get(picked.session) === undefined ? undefined : expected(picked),
+      }
+    : undefined;
+  const route = hybridPlan
+    ? chooseExecution(kind, mode, options.projectHost ?? null, worker, options.timing)
+    : undefined;
+  const order = burstOrder(kind);
+  const open = state.slots.filter((s) => s.active || s.phase === 'starting');
+  const mayStart =
+    enabled &&
+    adaptive &&
+    (mainReady || open.length > 0) &&
+    open.length < MAX_COLAB_WORK_SLOTS &&
+    open.filter((s) => s.autoScaled).length < AUTO_SCALE_MAX_WORKERS &&
+    (!lastBurstFailureAt || now - lastBurstFailureAt >= AUTO_SCALE_FAILURE_COOLDOWN_MS) &&
+    !inFlightBurstStart &&
+    !open.some((s) => s.autoScaled && s.phase === 'starting');
+  const prepare = (reason: string, machines: readonly ColabGpuTier[]) => {
+    if (!mayStart || options.timing?.remainingSeconds === 0) return false;
+    const pending = open.filter((s) => s.phase === 'starting');
+    const tiers = machines.filter((machine) => !pending.some((s) => s.machine === machine));
+    if (!tiers.length) return false;
+    void triggerBurst(reason, tiers).catch(() => null);
+    return true;
+  };
+  if (!picked) {
+    const triggeredScale = prepare('uygun makine bekleniyor', order);
+    if (!hybridPlan && accelerated) {
+      throw new Error(
+        kind === 'gpu' ? 'Hazır bir NVIDIA çalışma alanı yok.' : 'Hazır bir TPU çalışma alanı yok.'
+      );
+    }
     return {
       session: defaultTarget.session,
       autoRouted: false,
       autoScaledSlot: false,
-      triggeredScale: false,
+      triggeredScale,
       bottleneckReason: null,
+      route,
     };
   }
-
-  if (activeReadySlots.some((s) => s.autoScaled === true)) {
-    ensureColabAutoScaleReaperRunning();
-  }
-
-  const picked =
-    pickLeastLoadedWorkspace(candidates, inFlightOpsBySession, inFlightHeavyBySession) ??
-    candidates[0]!;
-
-  const incomingHeavy = isHeavyColabCommand(options.command);
+  const background = recentJobs(picked.session);
   const decision = detectColabBottleneck({
-    inFlight: getSessionInFlightCount(picked.session),
-    inFlightHeavy: getSessionHeavyInFlightCount(picked.session),
+    inFlight: getSessionInFlightCount(picked.session) + background,
+    inFlightHeavy: getSessionHeavyInFlightCount(picked.session) + background,
     incomingHeavy,
     hardware: picked.hardware,
     lastMuxPressureAt: getMuxPressure(picked.session),
@@ -582,20 +730,43 @@ export function resolveAutoScaledColabTarget(
   let triggeredScale = false;
   if (
     decision.bottleneck &&
-    options.triggerScale !== false &&
-    getConfig().autoScaleEnabled !== false
+    incomingHeavy &&
+    (route?.target !== 'local' || options.projectHost?.level === 'stressed')
   ) {
-    // Başka hazır ve tamamen boş makine yoksa arka planda yedek L4/T4 aramasını tetikle.
-    const hasIdleSpare = candidates.some(
-      (c) => c.session !== picked.session && getSessionInFlightCount(c.session) === 0
+    const idle = usable.some(
+      (c) =>
+        c.session !== picked.session &&
+        getSessionInFlightCount(c.session) + recentJobs(c.session) + (c.preparing ?? 0) === 0
     );
-    const hasStartingAutoScale = state.slots.some(
-      (s) => s.autoScaled === true && s.phase === 'starting'
-    );
-    if (!hasIdleSpare && !hasStartingAutoScale && !inFlightBurstStart) {
-      triggeredScale = true;
-      void triggerBurst(decision.reason ?? undefined).catch(() => null);
-    }
+    if (!idle) triggeredScale = prepare(decision.reason ?? 'yoğunluk', order);
+  } else if (
+    adaptive &&
+    hybridPlan &&
+    !accelerated &&
+    mode === 'hybrid' &&
+    (kind === 'build' ||
+      kind === 'ray' ||
+      options.projectHost?.level === 'stressed' ||
+      (options.timing?.localSeconds ?? 0) > 30) &&
+    !usable.some((c) => c.machine === 'G4' || c.machine === 'V6E1') &&
+    (options.timing?.remainingSeconds ?? options.timing?.localSeconds ?? Infinity) > 30
+  ) {
+    // Yavaş birincil makine varken yerel işi bekletme. Bir sonraki parça hazır yedeği kullanır.
+    const upgrades = order.filter((tier) => {
+      if (tier !== 'G4' && tier !== 'V6E1') return false;
+      const speed = machineSpeed(kind, tier);
+      return (
+        speed > (worker?.speed ?? 0) &&
+        chooseExecution(
+          kind,
+          mode,
+          options.projectHost ?? null,
+          { machine: tier, session: '', speed },
+          options.timing
+        ).target === 'colab'
+      );
+    });
+    triggeredScale = prepare('daha hızlı paralel işlemci', upgrades);
   }
 
   return {
@@ -604,6 +775,7 @@ export function resolveAutoScaledColabTarget(
     autoScaledSlot: picked.autoScaled,
     triggeredScale,
     bottleneckReason: decision.reason,
+    ...(route ? { route } : {}),
   };
 }
 
@@ -840,6 +1012,7 @@ export function resetColabAutoScalerForTests(): void {
   stopColabAutoScaleReaper();
   inFlightOpsBySession.clear();
   inFlightHeavyBySession.clear();
+  jobCounts.clear();
   lastActivityBySession.clear();
   idleSinceBySession.clear();
   bootstrappedProjectDirs.clear();

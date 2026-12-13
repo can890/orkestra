@@ -19,6 +19,7 @@ export type HostLoadLevel = 'healthy' | 'elevated' | 'stressed';
 
 export interface HostLoadSnapshot {
   level: HostLoadLevel;
+  cpuModel?: string;
   cpuCores: number;
   load1m: number;
   loadPerCore: number;
@@ -219,8 +220,11 @@ export function readHostLoadSnapshot(options?: {
   const platform = deps?.platform ?? process.platform;
 
   let cpuCores = 1;
+  let cpuModel: string | undefined;
   try {
-    cpuCores = deps?.cpus ? deps.cpus() : osCpus().length;
+    const processors = deps?.cpus ? [] : osCpus();
+    cpuCores = deps?.cpus ? deps.cpus() : processors.length;
+    cpuModel = processors[0]?.model;
   } catch {
     cpuCores = 1;
   }
@@ -268,6 +272,7 @@ export function readHostLoadSnapshot(options?: {
     availableMemBytes,
     measuredAt,
   });
+  if (cpuModel) snapshot.cpuModel = cpuModel;
   cachedSnapshot = snapshot;
   return snapshot;
 }

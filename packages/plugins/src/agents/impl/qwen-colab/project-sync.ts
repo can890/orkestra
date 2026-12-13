@@ -422,6 +422,13 @@ async function streamFilesToColab(
   return pipeHostProcesses(producer, consumer);
 }
 
+// Aynı kural hem yerel hem SSH projelerinin tam ve artımlı eşitlemesinde uygulanır.
+function maySyncProjectFile({ rel }: { rel: string }): boolean {
+  return !/(?:^|\/)(?:\.ssh|\.aws|\.gnupg|\.kube)(?:\/|$)|(?:^|\/)(?:\.env(?:\..*)?|auth\.json|credentials(?:\.json)?|\.npmrc|\.netrc|\.pypirc|id_(?:rsa|ed25519|ecdsa)|[^/]+\.(?:key|p12|pfx))$/i.test(
+    rel
+  );
+}
+
 async function syncProjectOnce(
   source: SyncSource,
   session: string,
@@ -456,7 +463,7 @@ async function syncProjectOnce(
   if (tokenFresh && previous) {
     // Taze belirteç penceresinde önce yerel farka bak: değişiklik yoksa 0 SSH, varsa tek turda
     // iyimser belirteç doğrulamalı yükleme yap (uyuşmazsa exit 86 ile tam eşitlemeye düş).
-    listed = await source.list();
+    listed = (await source.list()).filter(maySyncProjectFile);
     const current = new Map<string, string>();
     const changed: string[] = [];
     let uploadBytes = 0;
@@ -552,6 +559,7 @@ async function syncProjectOnce(
   } else {
     // Uzak belirteç kontrolü ile yerel dosya taramasını paralel yap.
     [remoteToken, listed] = await Promise.all([readRemoteToken(), source.list()]);
+    listed = listed.filter(maySyncProjectFile);
   }
 
   // Makine değiştiyse ya da ilk kez eşitleniyorsa her şeyi gönder.

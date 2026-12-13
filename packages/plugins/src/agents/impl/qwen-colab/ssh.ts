@@ -50,7 +50,7 @@ export interface ColabComputeConfig {
   autoOffloadEnabled: boolean;
   /** Komut yönlendirme modu: hibrit, tümü Colab veya kapalı. */
   offloadMode?: ColabOffloadMode;
-  /** Darboğaz algılandığında otomatik yedek L4/T4 makine açıp iş bitince kapatma. */
+  /** Darboğaz algılandığında işe uygun yedek makine açıp iş bitince kapatma. */
   autoScaleEnabled?: boolean;
   computeIdleTimeoutMinutes: number;
   aiIdleTimeoutMinutes: number;

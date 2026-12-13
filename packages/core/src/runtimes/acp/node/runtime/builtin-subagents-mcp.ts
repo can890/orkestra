@@ -121,16 +121,16 @@ function colabChildPreamble(hasTools, mode = 'hybrid') {
     return [
       '[Sovra] Google Colab compute is ACTIVE (mode: colab_all). Run EVERY shell command on Colab — tests, type checks, linters, formatters, builds, package installs, scripts, dev servers, benchmarks, codebase searches (grep/rg/find), and media or ML jobs. Never run a shell command locally just because it is small.',
       hasTools
-        ? 'Run them on Colab with the orkestra-colab MCP tools: colab_project_run (pass your working directory as local_dir; it syncs the folder and runs the command there), colab_exec / colab_job_start for other work, colab_upload / colab_download for files. Fire independent commands in parallel in the same turn instead of queuing them sequentially, and use background: true (or colab_job_start) for commands over ~90s.'
+        ? 'Use the orkestra-colab MCP tools: colab_project_run (pass your working directory as local_dir), colab_exec / colab_job_start for other work, colab_upload / colab_download for files. Fire independent commands in parallel in the same turn instead of queuing them sequentially, and use background: true (or colab_job_start) for commands over ~90s.'
         : 'You do not have the Colab tools in this run: do not run shell commands yourself; finish the rest of the task and list in your final answer exactly which commands still need to run (the parent agent runs them on Colab).',
       'Only reading/editing files with file tools and tiny git status/diff/log commands may stay local.',
     ].join(' ');
   }
   return [
     '[Sovra] Google Colab compute is ACTIVE (mode: hybrid). Run quick file reads/edits, codebase/file searches (rg, grep, fd, find), and tiny git commands (status, diff, log, show) locally (fast, near-zero load).',
-    'Offload ALL heavy work to Colab: tests, type checks, linters/formatters, builds, package installs, Playwright/headless browser checks, dev servers, benchmarks, and media/video/audio/3D/ML jobs (ffmpeg, whisper, blender, heavy Python).',
+    'Keep short and single-threaded work on the project computer. Use colab_route or unpinned colab_project_run for parallel builds, tests and renders. If executed=false and target=local use the normal project shell once. If target=wait do other work. G4 then v6e CPUs are preferred for parallel builds. Pin a compatible NVIDIA workspace for CUDA. Never restart live work.',
     hasTools
-      ? 'Run them on Colab with the orkestra-colab MCP tools: colab_project_run (pass your working directory as local_dir; it syncs the folder and runs the command there), colab_exec / colab_job_start for other work, colab_upload / colab_download for files. Fire independent commands in parallel in the same turn instead of queuing them sequentially, and use background: true (or colab_job_start) for commands over ~90s.'
+      ? 'Use the orkestra-colab MCP tools: colab_project_run with local_dir, colab_exec / colab_job_start for remote commands and colab_upload / colab_download for files. Run independent tasks in parallel and use background: true for commands over ~90s.'
       : 'You do not have the Colab tools in this run: do not run heavy commands yourself; finish the rest of the task and list in your final answer exactly which commands still need to run (the parent agent runs them on Colab).',
   ].join(' ');
 }

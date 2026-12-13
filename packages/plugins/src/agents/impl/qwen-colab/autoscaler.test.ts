@@ -5,7 +5,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ColabAccountInfo } from './accounts';
 import {
   AUTO_SCALE_IDLE_GRACE_MS,
-  AUTO_SCALE_MACHINE_CANDIDATES,
   AUTO_SCALE_VM_GUARD_IDLE_MINUTES,
   bootstrapBurstProjectDepsIfNeeded,
   detectColabBottleneck,
@@ -13,6 +12,7 @@ import {
   needsNodeProjectDeps,
   pickAutoScaleAccount,
   reapIdleColabAutoScaledSlots,
+  recordColabJobCount,
   resetColabAutoScalerForTests,
   resolveAutoScaledColabTarget,
   trackColabSessionOpEnd,
@@ -220,7 +220,7 @@ describe('Colab autoscaler routing, burst launch, project deps & idle reaper', (
     rmSync(tempDir, { recursive: true, force: true });
   });
 
-  it('triggers background L4/T4 burst on bottleneck and routes work to the burst worker once ready', () => {
+  it('triggers a compatible background burst on bottleneck and routes work to the burst worker once ready', () => {
     const primary = slot({ id: 'sovra-is', session: 'sovra-is', machine: 'T4_HM' });
     writeColabWorkSlots({ defaultId: 'sovra-is', slots: [primary] });
 
@@ -282,7 +282,7 @@ describe('Colab autoscaler routing, burst launch, project deps & idle reaper', (
     trackColabSessionOpEnd('sovra-is', 'pnpm exec nx build @orkestra/plugins');
   });
 
-  it('provisions burst worker with L4 -> T4_HM -> T4 fallback, awaits toolbox, and uses short idle guard', async () => {
+  it('provisions burst worker with G4 -> V6E1 fallback, awaits toolbox, and uses short idle guard', async () => {
     const primary = slot({ id: 'sovra-is', session: 'sovra-is', account: null, machine: 'T4_HM' });
     writeColabWorkSlots({ defaultId: 'sovra-is', slots: [primary] });
 
@@ -333,14 +333,114 @@ describe('Colab autoscaler routing, burst launch, project deps & idle reaper', (
     expect(startWorkSlot).toHaveBeenCalledWith(
       expect.objectContaining({
         slotId: 'sovra-yedek-1',
-        machine: 'L4',
-        fallbackMachines: AUTO_SCALE_MACHINE_CANDIDATES,
+        machine: 'G4',
+        fallbackMachines: ['G4', 'V6E1', 'H100', 'V5E1', 'A100_HM', 'A100', 'L4'],
         account: 'ikinci',
         autoScaled: true,
         awaitToolbox: true,
         computeIdleTimeoutMinutes: AUTO_SCALE_VM_GUARD_IDLE_MINUTES,
       })
     );
+  });
+
+  it('selects G4 then v6e for new pieces without touching pinned sessions or replaying work', () => {
+    const l4 = slot({ id: 'l', session: 'l', machine: 'L4' });
+    const g4 = slot({ id: 'g', session: 'g', machine: 'G4', hardware: hw({ cpuCores: 48 }) });
+    const v6 = slot({ id: 'v', session: 'v', machine: 'V6E1', hardware: hw({ cpuCores: 44 }) });
+    let slots = [l4, v6, g4];
+    const triggerBurst = vi.fn(async () => null);
+    const deps = {
+      readWorkSlots: () => ({ defaultId: 'l', slots }),
+      getMainStatus: () => ({ activeSession: false }) as never,
+      getMainSession: () => 'main',
+      getMuxPressureAt: () => null,
+      resolveDefaultTarget: (session?: string) => ({ session: session ?? 'l', colabBin: 'colab' }),
+      getComputeConfig: () => ({
+        autoOffloadEnabled: true,
+        autoScaleEnabled: true,
+        computeIdleTimeoutMinutes: 120,
+        aiIdleTimeoutMinutes: 120,
+      }),
+      triggerBurst,
+    };
+    const projectHost = {
+      level: 'healthy' as const,
+      cpuCores: 10,
+      cpuModel: 'Apple M5',
+      loadPerCore: 0.2,
+      availableMemGb: 8,
+    };
+    const resolve = (command: string) =>
+      resolveAutoScaledColabTarget({ command, projectHost, deps });
+    expect(resolve('cargo build').route).toMatchObject({ target: 'colab', session: 'g' });
+    expect(resolve('cargo build -j1').route?.target).toBe('local');
+    const byHistory = resolveAutoScaledColabTarget({
+      projectHost,
+      deps,
+      command: 'cargo build',
+      measured: (session) => (session === 'g' ? 90 : session === 'v' ? 25 : undefined),
+      timing: { localSeconds: 60 },
+    });
+    expect(byHistory.route).toMatchObject({ target: 'colab', session: 'v', remoteSeconds: 25 });
+    const off = resolveAutoScaledColabTarget({
+      projectHost,
+      command: 'cargo build',
+      deps: {
+        ...deps,
+        getComputeConfig: () => ({ ...deps.getComputeConfig(), autoOffloadEnabled: false }),
+      },
+    });
+    expect(off.route?.target).toBe('local');
+    expect(triggerBurst).not.toHaveBeenCalled();
+    expect(
+      resolveAutoScaledColabTarget({ command: 'cargo build', explicitSession: 'l', deps }).session
+    ).toBe('l');
+    expect(
+      resolveAutoScaledColabTarget({
+        projectHost,
+        command: 'cargo build',
+        deps,
+        preparing: new Map([['g', 1]]),
+      }).route?.session
+    ).toBe('v');
+    recordColabJobCount('g', 2);
+    expect(resolve('cargo build').route?.session).toBe('v');
+    recordColabJobCount('g', 0);
+    slots = [l4, { ...g4, phase: 'starting', active: false }, v6];
+    expect(resolve('pnpm run build').route?.session).toBe('v');
+    expect(resolve('nvidia-smi').route?.session).toBe('l');
+    slots = [v6];
+    expect(resolve('torchrun train.py').route?.target).toBe('wait');
+    expect(triggerBurst.mock.calls[0]).not.toContainEqual(expect.arrayContaining(['V6E1']));
+    slots = [l4];
+    triggerBurst.mockClear();
+    expect(
+      resolveAutoScaledColabTarget({
+        projectHost,
+        command: 'cargo build',
+        deps: {
+          ...deps,
+          getComputeConfig: () => ({ ...deps.getComputeConfig(), autoScaleEnabled: false }),
+        },
+      }).triggeredScale
+    ).toBe(false);
+    expect(triggerBurst).not.toHaveBeenCalled();
+    expect(resolve('cargo build').route?.target).toBe('local');
+    expect(triggerBurst).toHaveBeenCalledWith(expect.any(String), ['G4', 'V6E1']);
+    slots = [g4];
+    expect(resolve('cargo build').route?.session).toBe('g');
+    expect(
+      resolveAutoScaledColabTarget({
+        projectHost,
+        deps,
+        command: 'cargo build',
+        timing: { memoryGb: 80 },
+      }).route?.target
+    ).toBe('wait');
+    slots = [];
+    triggerBurst.mockClear();
+    expect(resolve('cargo build').route?.target).toBe('local');
+    expect(triggerBurst).not.toHaveBeenCalled();
   });
 
   it('installs project dependencies once on a fresh auto-scaled worker for JS commands only', async () => {

@@ -1167,7 +1167,7 @@ export function ColabQwenControlBar({ providerId }: { providerId: string | null 
             </div>
             <span className="text-[10px] leading-snug text-foreground-muted">
               {offloadMode === 'hybrid'
-                ? "Arama ve ufak işler yerelde · test, derleme ve medya Colab'da"
+                ? 'Tek çekirdekli işler cihazda kalır. Paralel işler için cihaz yükü ve hazır makinelerin hızı karşılaştırılır.'
                 : offloadMode === 'colab_all'
                   ? "Tüm kabuk komutları doğrudan Colab'da çalışır"
                   : 'Otomatik Colab yönlendirmesi kapalı'}
@@ -1181,10 +1181,11 @@ export function ColabQwenControlBar({ providerId }: { providerId: string | null 
           >
             <span className="flex flex-col text-left">
               <span className="text-[11px] text-foreground/90">
-                Darboğazda otomatik L4/T4 aç
+                İşe uygun yedek makineyi otomatik aç
               </span>
               <span className="text-[10px] text-foreground-muted">
-                Yük artınca yedek makine kurar, iş bitince 10 dk sonra kapatır
+                Paralel işlem için önce G4, sonra TPU v6e denenir. Yedek 10 dk boşta kalınca
+                kapanır.
               </span>
             </span>
             <span

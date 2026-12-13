@@ -50,6 +50,7 @@ const DEVICE_LOCAL_COMMANDS = new Set([
   'plutil',
   'plistbuddy',
   'xcrun',
+  'xcodebuild',
   'diskutil',
   'pmset',
 ]);
@@ -109,7 +110,13 @@ const COLAB_HEAVY_COMMANDS = new Set([
   'poetry',
   'make',
   'cmake',
-  'xcodebuild',
+  'ninja',
+  'gcc',
+  'clang',
+  'rtrace',
+  'rpict',
+  'rtpict',
+  'rcontrib',
 ]);
 
 const LIGHTWEIGHT_GIT_SUBCOMMANDS = new Set([
@@ -632,7 +639,10 @@ function classifySingleSegment(segment: string, depth = 0): SegmentClassificatio
   const args = tokens.slice(1);
 
   // Yalnız cihazın kendisinde çalışabilen yerel komutlar (macOS imza, keychain, adb vb.).
-  if (DEVICE_LOCAL_COMMANDS.has(cmd)) {
+  if (
+    DEVICE_LOCAL_COMMANDS.has(cmd) ||
+    (tokens.includes('electron-builder') && args.includes('--mac'))
+  ) {
     return {
       kind: 'device_local',
       coreFast: true,

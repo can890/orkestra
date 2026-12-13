@@ -119,7 +119,14 @@ describe('syncProjectToColab concurrency and workspace isolation', () => {
       releaseFirstUpload = resolve;
     });
 
-    const files = [{ rel: 'src/app.ts', sig: '100:1700', size: 100 }];
+    const files = [
+      'src/app.ts',
+      '.env',
+      'config/.env.local',
+      'auth.json',
+      'personal/credentials.json',
+      'id_ed25519',
+    ].map((rel) => ({ rel, sig: '100:1700', size: 100 }));
     let remoteToken = '';
     const sshCalls: string[] = [];
     const listCalls = vi.fn(async () => files);

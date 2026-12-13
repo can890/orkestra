@@ -162,9 +162,12 @@ export {
   reapIdleColabAutoScaledSlots,
   stopColabAutoScaleReaper,
   triggerColabAutoScaleBurst,
+  resolveAutoScaledColabTarget,
   type ColabBottleneckDecision,
   type ColabBottleneckSignals,
 } from './impl/qwen-colab/autoscaler';
+
+export type { ProjectHostProfile, RouteTiming, WorkRoute } from './impl/qwen-colab/compute-speed';
 
 export { asAgentProviderId } from './types';
 export type { AgentProviderId } from './types';

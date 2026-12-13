@@ -136,6 +136,29 @@ describe('createColabSessionWhenAvailable', () => {
     expect(res.ok && res.machine).toBe('G4');
   });
 
+  it('tries the TPU host in the same round when G4 capacity or entitlement is missing', async () => {
+    for (const error of [
+      busy,
+      { code: 1, stdout: '', stderr: 'GPU G4 not available for this subscription' },
+    ]) {
+      const calls: string[][] = [];
+      const res = await createColabSessionWhenAvailable({
+        bin: 'colab',
+        session: 'worker',
+        machines: ['G4', 'V6E1', 'L4'],
+        run: async (_bin, args) => {
+          calls.push(args);
+          return calls.length === 1 ? error : ok;
+        },
+        sleep: async () => {
+          throw new Error('Unnecessary queue');
+        },
+      });
+      expect(res).toMatchObject({ ok: true, machine: 'V6E1', attempts: 2 });
+      expect(calls[1]).toEqual(['new', '-s', 'worker', '--tpu', 'V6E1']);
+    }
+  });
+
   it('stops right away on errors that waiting cannot fix', async () => {
     let calls = 0;
     const res = await createColabSessionWhenAvailable({

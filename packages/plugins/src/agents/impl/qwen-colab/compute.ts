@@ -33,6 +33,7 @@ import {
 import { findColabJobRecord, recordColabJob } from './job-registry';
 import {
   recordColabSessionBackgroundActivity,
+  recordColabJobCount,
   resolveAutoScaledColabTarget,
   trackColabSessionOpEnd,
   trackColabSessionOpStart,
@@ -615,6 +616,7 @@ print(json.dumps({"jobs": results, "activeCount": active_count}))
   const jobs = Array.isArray(parsed.jobs) ? parsed.jobs : [];
   const activeCount = typeof parsed.activeCount === 'number' ? parsed.activeCount : 0;
 
+  recordColabJobCount(session, activeCount);
   // Ana makinenin sayacı yalnız ana makinenin işleriyle güncellenir.
   if (session === getMainColabSession()) setRemoteBackgroundJobCount(activeCount);
 

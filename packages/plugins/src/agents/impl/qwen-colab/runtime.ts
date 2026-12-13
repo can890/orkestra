@@ -259,7 +259,7 @@ export interface ColabQwenStatus {
   autoOffloadEnabled: boolean;
   /** Komut yönlendirme modu: hibrit, tümü Colab veya kapalı. */
   offloadMode?: ColabOffloadMode;
-  /** Darboğazda otomatik yedek L4/T4 makine açma ve iş bitince kapatma özelliği. */
+  /** Darboğazda otomatik işe uygun yedek makine açma ve iş bitince kapatma özelliği. */
   autoScaleEnabled?: boolean;
   computeIdleTimeoutMinutes: number;
   aiIdleTimeoutMinutes: number;

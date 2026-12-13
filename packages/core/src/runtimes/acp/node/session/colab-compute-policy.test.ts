@@ -177,7 +177,8 @@ describe('colabComputePolicy', () => {
     const remote = colabComputeInstructions('codex', 'Run the tests', env, { remote: true })!;
     expect(remote).toContain('REMOTE MACHINE');
     expect(remote).toContain('REMOTE HOST PROTECTION');
-    expect(remote).toContain('Huawei runs live background services');
+    expect(remote).toContain('actual SSH project host load');
+    expect(remote).toContain('colab_route');
     expect(remote).toContain("this machine's absolute paths");
     expect(colabComputeInstructions('codex', '/compact', env, { remote: true })).toBeUndefined();
   });
@@ -216,7 +217,7 @@ describe('colabComputePolicy', () => {
         expect(guidance).toBeDefined();
         expect(guidance).toContain('Google Colab compute server is ACTIVE');
         expect(guidance).toContain('Routing: hybrid');
-        expect(guidance).toContain('HYBRID OFFLOAD RULE (FAST LOCAL + COLAB HEAVY)');
+        expect(guidance).toContain('HYBRID OFFLOAD RULE (ADAPTIVE)');
         expect(guidance).toContain('FAST LOCAL');
         expect(guidance).toContain('OFFLOAD TO COLAB');
         expect(guidance).not.toContain('MANDATORY OFFLOAD RULE (COLAB-FIRST)');
@@ -391,6 +392,26 @@ describe('colabComputePolicy', () => {
     expect(guidance).toContain('120 min max when AI is running');
   });
 
+  it('lets hybrid work start on the host while only a pending slot exists', () => {
+    const dir = createTempDir();
+    const env = {
+      VITEST: 'true',
+      SOVRA_COLAB_STATE_FILE: join(dir, 'runtime-state.json'),
+      SOVRA_COLAB_WORK_STATE_FILE: join(dir, 'work-slot.json'),
+    };
+    writeFileSync(
+      env.SOVRA_COLAB_WORK_STATE_FILE,
+      JSON.stringify({ slots: [{ phase: 'starting', machine: 'G4', active: false }] })
+    );
+    expect(colabComputeInstructions('codex', 'build', env)).toContain('workspace pending');
+    writeStateFile(
+      env.SOVRA_COLAB_STATE_FILE,
+      makeActiveState({ activeSession: false, phase: 'stopped', offloadMode: 'off' })
+    );
+    resetColabComputePolicyCache();
+    expect(colabComputeInstructions('codex', 'build', env)).toBeUndefined();
+  });
+
   it('lists every open workspace and marks the default one', () => {
     const dir = createTempDir();
     const stateFile = join(dir, 'runtime-state.json');
@@ -432,7 +453,7 @@ describe('colabComputePolicy', () => {
     const legacy = readColabWorkSlotActive(env);
     expect(legacy.workspaces).toEqual([{ id: 'sovra-is', machine: 'L4', isDefault: true }]);
     expect(colabComputeInstructions('claude', 'Train', env)).toContain(
-      'Separate work machine: L4 (commands are routed there automatically)'
+      'Separate work machine: L4 (available for compatible tasks)'
     );
   });
 
@@ -501,7 +522,7 @@ describe('colabComputePolicy', () => {
     expect(activeContextBlock?.type).toBe('text');
     if (activeContextBlock?.type === 'text') {
       expect(activeContextBlock.text).toContain('Google Colab compute server is ACTIVE');
-      expect(activeContextBlock.text).toContain('HYBRID OFFLOAD RULE (FAST LOCAL + COLAB HEAVY)');
+      expect(activeContextBlock.text).toContain('HYBRID OFFLOAD RULE (ADAPTIVE)');
       expect(activeContextBlock.text).toContain('AI engine: running (uncensored)');
       expect(activeContextBlock.text).toContain('30m compute / 60m AI max');
     }
