@@ -335,6 +335,8 @@ public class MainActivity extends BridgeActivity {
     public void onResume() {
         super.onResume();
         AgentNotifyBridge.setAppVisible(true);
+        // Konuşma tek yerde görünsün: uygulama açıkken yüzen Hey Sovra penceresi kapanır.
+        HeySovraWakeService.onAppBecameVisible();
         AgentActivityService.retryPendingReloadIfNeeded(this);
         HeySovraWakeService.ensureStartedIfEnabled(this);
         WebView activeWebView = getBridge() != null ? getBridge().getWebView() : null;

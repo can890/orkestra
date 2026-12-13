@@ -171,6 +171,8 @@ public final class HeySovraWakeService extends Service {
     private static final Object IN_APP_LOCK = new Object();
     private static final Object MIC_RELEASE_LOCK = new Object();
     private static volatile InAppCaptureSession activeInAppSession = null;
+    /** Çalışan servis; uygulama öne gelince yüzen pencereyi kapatmak için. */
+    private static volatile HeySovraWakeService current = null;
 
     private static volatile boolean running = false;
     private static volatile boolean audioLoopAlive = false;
@@ -624,6 +626,7 @@ public final class HeySovraWakeService extends Service {
     @Override
     public void onCreate() {
         super.onCreate();
+        current = this;
         main = new Handler(Looper.getMainLooper());
         prefs = new HeySovraPrefs(this);
         speaker = new HeySovraSpeaker(this);
@@ -3668,6 +3671,17 @@ public final class HeySovraWakeService extends Service {
         }
     }
 
+    /**
+     * Sovra uygulaması öne geldi: konuşma uygulama içinde görünür, yüzen pencere kapanır.
+     * Sesli oturum kesilmez (yalnız pencere kaldırılır), böylece cevap sesli olarak sürer.
+     */
+    public static void onAppBecameVisible() {
+        HeySovraWakeService svc = current;
+        if (svc == null || svc.overlayController == null) return;
+        if (!svc.overlayController.isShowingOrPending()) return;
+        svc.overlayController.dismissImmediate();
+    }
+
     private boolean shouldShowOverlayNow() {
         return overlayController != null
                 && HeySovraOverlayState.shouldShowSystemOverlay(
@@ -4553,6 +4567,7 @@ public final class HeySovraWakeService extends Service {
 
     @Override
     public void onDestroy() {
+        if (current == this) current = null;
         cancelPendingOneShotShutdown();
         stopRequested = true;
         running = false;

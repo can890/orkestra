@@ -47,7 +47,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
  *   canlı ses dalgalı Sovra küresi, canlı akan sözler, klavye ve kapat düğmesi.
  * - Aşama 2 (Akıcı Genişleme): Mesaj, canlı yanıt akışı, görev kartı, onay/izin veya klavye
  *   dokunuşunda yumuşak animasyonla ferah cam karta genişler; üst tutamaçtan aşağı kaydırarak
- *   kapatma (swipe-down dismiss) destekler.
+ *   kapatma (yukarı kaydırarak) destekler.
  */
 public final class HeySovraOverlayController {
     private static final String TAG = "HeySovraOverlay";
@@ -113,7 +113,9 @@ public final class HeySovraOverlayController {
     private boolean dismissing = false;
     private boolean expandedByUser = false;
     private boolean currentlyCompact = true;
-    private int bottomInsetPx = 0;
+    /** Mini pencerede sesli kullanımda görünen mesaj sayısı (son soru + cevap). */
+    private static final int MINI_VISIBLE_MESSAGES = 2;
+    private int topInsetPx = 0;
     private float swipeStartRawY = 0f;
     private float swipeDeltaY = 0f;
     private OnBackInvokedCallback backInvokedCallback;
@@ -437,7 +439,7 @@ public final class HeySovraOverlayController {
                     auraCard.setAlpha(0f);
                     auraCard.setScaleX(0.92f);
                     auraCard.setScaleY(0.92f);
-                    auraCard.setTranslationY(dp(38));
+                    auraCard.setTranslationY(-dp(24));
                     auraCard.animate()
                             .alpha(1f)
                             .scaleX(1f)
@@ -475,7 +477,7 @@ public final class HeySovraOverlayController {
                     .alpha(0f)
                     .scaleX(0.94f)
                     .scaleY(0.94f)
-                    .translationY(dp(42))
+                    .translationY(-dp(24))
                     .setDuration(190L)
                     .setInterpolator(new AccelerateInterpolator(1.4f))
                     .withEndAction(() -> {
@@ -594,10 +596,10 @@ public final class HeySovraOverlayController {
     private void updateLayoutForConfigurationOnMain() {
         if (!attached || overlayRoot == null || activeLayoutParams == null || windowManager == null) return;
         DisplayMetrics metrics = context.getResources().getDisplayMetrics();
-        int margin = currentlyCompact ? dp(24) : dp(16);
-        int maxW = currentlyCompact ? dp(410) : dp(460);
+        int margin = dp(16);
+        int maxW = currentlyCompact ? dp(300) : dp(336);
         int widthPx = Math.min(metrics.widthPixels - margin, maxW);
-        activeLayoutParams.width = Math.max(dp(280), widthPx);
+        activeLayoutParams.width = Math.max(dp(260), widthPx);
         try {
             windowManager.updateViewLayout(overlayRoot, activeLayoutParams);
         } catch (Throwable ignored) {
@@ -617,15 +619,17 @@ public final class HeySovraOverlayController {
         }
 
         DisplayMetrics metrics = context.getResources().getDisplayMetrics();
-        int widthPx = Math.min(metrics.widthPixels - dp(20), dp(440));
+        int widthPx = Math.min(metrics.widthPixels - dp(16), dp(300));
         WindowManager.LayoutParams params = new WindowManager.LayoutParams(
-                Math.max(dp(280), widthPx),
+                Math.max(dp(260), widthPx),
                 WindowManager.LayoutParams.WRAP_CONTENT,
                 type,
                 flags,
                 PixelFormat.TRANSLUCENT);
-        params.gravity = Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL;
-        params.y = dp(16);
+        // Sovra ekranda değilken konuşma sağ üst köşede küçük bir pencerede açılır.
+        params.gravity = Gravity.TOP | Gravity.END;
+        params.x = dp(8);
+        params.y = dp(6);
         params.softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
                 | WindowManager.LayoutParams.SOFT_INPUT_STATE_HIDDEN;
         return params;
@@ -636,19 +640,20 @@ public final class HeySovraOverlayController {
         overlayRoot.setClipChildren(false);
         overlayRoot.setClipToPadding(false);
         overlayRoot.setFocusableInTouchMode(true);
+        // Mini pencere sağ üstte durur: yalnız durum çubuğu kadar üst boşluk bırakılır.
         overlayRoot.setOnApplyWindowInsetsListener((v, insets) -> {
-            int bottom = 0;
+            int top = 0;
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                Insets barsAndIme = insets.getInsets(
-                        WindowInsets.Type.navigationBars() | WindowInsets.Type.ime());
-                bottom = Math.max(0, barsAndIme.bottom);
+                Insets bars = insets.getInsets(
+                        WindowInsets.Type.statusBars() | WindowInsets.Type.displayCutout());
+                top = Math.max(0, bars.top);
             } else {
                 @SuppressWarnings("deprecation")
-                int deprecatedBottom = insets.getSystemWindowInsetBottom();
-                bottom = Math.max(0, deprecatedBottom);
+                int deprecatedTop = insets.getSystemWindowInsetTop();
+                top = Math.max(0, deprecatedTop);
             }
-            bottomInsetPx = bottom;
-            v.setPadding(0, 0, 0, bottomInsetPx);
+            topInsetPx = top;
+            v.setPadding(0, topInsetPx, 0, 0);
             return insets;
         });
         overlayRoot.setOnTouchListener((v, event) -> {
@@ -1058,7 +1063,7 @@ public final class HeySovraOverlayController {
                 LinearLayout.LayoutParams.WRAP_CONTENT));
     }
 
-    /** Üst tutamaçtan veya kapsülden aşağı kaydırarak kapatma (swipe-down dismiss). */
+    /** Mini pencere üstte durduğu için tutamaçtan veya kapsülden yukarı kaydırarak kapatılır. */
     private void attachSwipeDownDismiss(View target) {
         target.setOnTouchListener((v, event) -> {
             if (auraCard == null) return false;
@@ -1068,10 +1073,10 @@ public final class HeySovraOverlayController {
                     swipeDeltaY = 0f;
                     return false;
                 case MotionEvent.ACTION_MOVE:
-                    float dy = event.getRawY() - swipeStartRawY;
+                    float dy = swipeStartRawY - event.getRawY();
                     if (dy > dp(6)) {
                         swipeDeltaY = dy;
-                        auraCard.setTranslationY(dy);
+                        auraCard.setTranslationY(-dy);
                         float fade = Math.max(0.35f, 1f - (dy / dp(180)));
                         auraCard.setAlpha(fade);
                         return true;
@@ -1079,7 +1084,7 @@ public final class HeySovraOverlayController {
                     return false;
                 case MotionEvent.ACTION_UP:
                 case MotionEvent.ACTION_CANCEL:
-                    if (swipeDeltaY > dp(64)) {
+                    if (swipeDeltaY > dp(48)) {
                         swipeDeltaY = 0f;
                         dismissAnimatedInternal(true);
                         return true;
@@ -1513,6 +1518,10 @@ public final class HeySovraOverlayController {
             livePartialTextView = null;
             streamingReplyTextView = null;
             List<HeySovraOverlayState.MessageItem> items = state.snapshotMessages();
+            if (!windowFocusable && items.size() > MINI_VISIBLE_MESSAGES) {
+                // Sesli kullanımda mini pencere yalnız son soru-cevabı gösterir.
+                items = items.subList(items.size() - MINI_VISIBLE_MESSAGES, items.size());
+            }
             String livePartial = state.getLivePartialTranscript();
             String streamingReply = state.getStreamingReplyText();
             if (items.isEmpty() && livePartial.isEmpty() && streamingReply.isEmpty()) {
@@ -1547,10 +1556,10 @@ public final class HeySovraOverlayController {
     private void updateMessagesScrollHeightOnMain() {
         if (messagesScrollView == null) return;
         DisplayMetrics metrics = context.getResources().getDisplayMetrics();
-        int maxScrollPx = Math.min(dp(230), Math.round(metrics.heightPixels * 0.34f));
+        int maxScrollPx = Math.min(dp(190), Math.round(metrics.heightPixels * 0.28f));
         messagesScrollView.measure(
                 View.MeasureSpec.makeMeasureSpec(
-                        Math.max(dp(260), metrics.widthPixels - dp(56)),
+                        Math.min(dp(308), Math.max(dp(232), metrics.widthPixels - dp(44))),
                         View.MeasureSpec.AT_MOST),
                 View.MeasureSpec.makeMeasureSpec(maxScrollPx, View.MeasureSpec.AT_MOST));
         LinearLayout.LayoutParams lp = (LinearLayout.LayoutParams) messagesScrollView.getLayoutParams();
