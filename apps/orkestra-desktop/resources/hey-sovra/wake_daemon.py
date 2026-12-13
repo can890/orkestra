@@ -26,6 +26,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import wave
 from pathlib import Path
 
 # İmzalı uygulama paketine ses modülünün önbelleğini yazma.
@@ -54,6 +55,7 @@ WAKE_ROLLING_RESET_AT_FRAMES = 50  # ~5.0 sn uyandırmasız sürekli TV -> tampo
 WAKE_ROLLING_KEEP_FRAMES = 15    # ~1.5 sn yuvarlama sonrası korunan kuyruk
 WAKE_ARMED_LOW_ENERGY_RATIO = 0.25
 WAKE_ARMED_LOW_ENERGY_FRAMES = SILENCE_FRAMES_TO_END
+COMMAND_CLIP_MAX_AGE_SEC = 120.0  # Uygulamanın okumadığı komut kayıtları en geç 2 dk sonra silinir
 AUDIO_READ_TIMEOUT_SEC = 10.0   # 10 sn boyunca kare gelmezse ses sürecini yeniden başlat
 MEDIA_DUCK_TIMEOUT_SEC = 0.5    # osascript kısma/geri alma üst bekleme süresi
 MEDIA_DUCK_TARGET_MAX_VOL = 15
@@ -185,6 +187,64 @@ def _resolve_user_data_dir() -> Path:
     if env_dir:
         return Path(env_dir)
     return Path.home() / "Library" / "Application Support" / "orkestra"
+
+
+def _command_clip_dir() -> Path:
+    return _resolve_user_data_dir() / "hey-sovra" / "clips"
+
+
+def _save_command_clip(frames: list[bytes]) -> str | None:
+    """Komut sesini kısa ömürlü WAV olarak sakla.
+
+    Küçük akış modeli uyandırma sözünü hızlı yakalar ama komutun kendisini sık sık yanlış yazar.
+    Uygulama bu kaydı daha güçlü yerel Whisper ile yeniden çözer, okuduktan sonra siler.
+    """
+    if not frames:
+        return None
+    try:
+        clip_dir = _command_clip_dir()
+        clip_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(clip_dir, 0o700)
+        except OSError:
+            pass
+        now = time.time()
+        for old in clip_dir.glob("cmd-*.wav"):
+            try:
+                if now - old.stat().st_mtime > COMMAND_CLIP_MAX_AGE_SEC:
+                    old.unlink()
+            except OSError:
+                continue
+        path = clip_dir / f"cmd-{int(now * 1000)}-{os.getpid()}.wav"
+        with wave.open(str(path), "wb") as wav:
+            wav.setnchannels(1)
+            wav.setsampwidth(2)
+            wav.setframerate(SAMPLE_RATE)
+            wav.writeframes(b"".join(frames))
+        return str(path)
+    except Exception as exc:
+        _log(f"Komut sesi kaydedilemedi: {exc}")
+        return None
+
+
+def _command_payload(
+    command_text: str,
+    frames: list[bytes],
+    has_wake: bool,
+    score: float | None = None,
+) -> dict[str, object]:
+    payload: dict[str, object] = {
+        "source": "daemon",
+        "phase": "command",
+        "commandText": command_text,
+    }
+    if score is not None:
+        payload["score"] = score
+    clip_path = _save_command_clip(frames)
+    if clip_path:
+        payload["audioPath"] = clip_path
+        payload["audioHasWake"] = has_wake
+    return payload
 
 
 def _resolve_model_dir() -> Path | None:
@@ -1378,11 +1438,7 @@ def run_daemon() -> int:
                     if followup_cmd:
                         _log(f"Söz kesme takip komutu algılandı: {followup_cmd!r}")
                         if not _post_bridge_wake(
-                            {
-                                "source": "daemon",
-                                "phase": "command",
-                                "commandText": followup_cmd,
-                            }
+                            _command_payload(followup_cmd, followup_frames, has_wake=False)
                         ):
                             _open_deep_link(followup_cmd)
                     else:
@@ -1489,12 +1545,7 @@ def run_daemon() -> int:
                     # Tek nefeste komut geldiyse hemen ilet (önce hangi cihazın cevap vereceği sorulur).
                     if command_text:
                         reached, granted = _post_bridge_wake_ex(
-                            {
-                                "source": "daemon",
-                                "phase": "command",
-                                "commandText": command_text,
-                                "score": wake_score,
-                            }
+                            _command_payload(command_text, captured, has_wake=True, score=wake_score)
                         )
                         if not reached:
                             _play_wake_chime()
@@ -1575,11 +1626,7 @@ def run_daemon() -> int:
                     if followup_cmd:
                         _log(f"Takip komutu algılandı: {followup_cmd!r}")
                         if not _post_bridge_wake(
-                            {
-                                "source": "daemon",
-                                "phase": "command",
-                                "commandText": followup_cmd,
-                            }
+                            _command_payload(followup_cmd, followup_frames, has_wake=False)
                         ):
                             _open_deep_link(followup_cmd)
                     else:

@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { mkdir, unlink, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, unlink, writeFile } from 'node:fs/promises';
 import { hostname, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -84,6 +84,7 @@ import {
   DEFAULT_HEY_SOVRA_HOTKEY,
 } from '@core/features/hey-sovra/api/contract';
 import { attachEcosystemActions } from '@core/features/hey-sovra/node/command-hub';
+import { createHeySovraCommandRefiner } from '@core/features/hey-sovra/node/command-refiner';
 import { HeySovraDeviceActions } from '@core/features/hey-sovra/node/device-actions';
 import { listDesktopHeySovraDispatchAgents } from '@core/features/hey-sovra/node/dispatch-agents';
 import { HeySovraEcosystemActions } from '@core/features/hey-sovra/node/ecosystem-actions';
@@ -102,6 +103,7 @@ import {
   buildStreamingHotwords,
   HEY_SOVRA_SPOKEN_PROJECT_ALIASES,
 } from '@core/features/voice/api/custom-words';
+import { createSilentWavBytes } from '@core/features/voice/node/local-stt-runner';
 import {
   conversationRegistryTable,
   liveConversations,
@@ -1254,6 +1256,22 @@ export async function bootServices(
   const hydrogenRunner = new WarmHydrogenRunner({ logger: log });
   const hydrogenRouter = new HydrogenRouter(hydrogenRunner);
   let heySovraRef: HeySovraService | null = null;
+  // "Hey Sovra" komutlarını küçük akış modeli yerine Mac'teki yerel Whisper ile yeniden yazıya dök.
+  const heySovraCommandRefiner = createHeySovraCommandRefiner({
+    isAvailable: async () => {
+      const prefs = await voiceRuntime.voiceOperations.getPreferences();
+      const status = await voiceRuntime.localStt.detect({
+        ...(prefs.localSttPythonPath ? { customPythonPath: prefs.localSttPythonPath } : {}),
+      });
+      return status.available;
+    },
+    transcribe: (input) => voiceRuntime.localStt.transcribe(input),
+    getPreferences: () => voiceRuntime.voiceOperations.getPreferences(),
+    readFile: async (path) => new Uint8Array(await readFile(path)),
+    removeFile: (path) => unlink(path),
+    silentWav: () => createSilentWavBytes(400, 16_000),
+    logger: log,
+  });
   const macWakeDaemon = new MacWakeDaemonController({
     userDataDir: app.getPath('userData'),
     resourcesPath: process.resourcesPath,
@@ -1263,13 +1281,18 @@ export async function bootServices(
     onWake: async (payload) => {
       if (!heySovraRef) return true;
       // Hakemlik sonucu Mac uyandırma servisine döner: kaybederse "duydum" sesi ve dinleme olmaz.
-      const res = await heySovraRef.handleDaemonWake({
-        source: payload.source,
-        commandText: payload.commandText,
-        phase: payload.phase,
-        daemonCapturing: payload.daemonCapturing,
-        ...(payload.score !== undefined ? { score: payload.score } : {}),
-      });
+      const res = await heySovraRef.handleDaemonWake(
+        {
+          source: payload.source,
+          commandText: payload.commandText,
+          phase: payload.phase,
+          daemonCapturing: payload.daemonCapturing,
+          ...(payload.score !== undefined ? { score: payload.score } : {}),
+        },
+        payload.audioPath
+          ? { path: payload.audioPath, hasWake: payload.audioHasWake === true }
+          : undefined
+      );
       return res.granted;
     },
     logger: log,
@@ -1363,6 +1386,7 @@ export async function bootServices(
         voiceRuntime.streamingStt.warmUp();
       }
     },
+    commandRefiner: heySovraCommandRefiner,
     voice: {
       streamingStt: voiceRuntime.streamingStt,
       getCustomWords: () =>

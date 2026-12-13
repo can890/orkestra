@@ -55,6 +55,7 @@ export type VoiceRuntimeBundle = {
   readonly voiceOperations: VoiceService;
   readonly streamingStt: StreamingSttRunner;
   readonly localTts: LocalTtsRunner;
+  readonly localStt: LocalSttRunner;
 };
 
 export function createVoiceRuntime(db: AppDb, scope?: Scope): VoiceRuntimeBundle {
@@ -92,7 +93,7 @@ export function createVoiceRuntime(db: AppDb, scope?: Scope): VoiceRuntimeBundle
     localTts,
     logger: log,
   });
-  return { voiceOperations, streamingStt, localTts };
+  return { voiceOperations, streamingStt, localTts, localStt };
 }
 
 export function createVoiceOperations(db: AppDb, scope?: Scope): VoiceService {

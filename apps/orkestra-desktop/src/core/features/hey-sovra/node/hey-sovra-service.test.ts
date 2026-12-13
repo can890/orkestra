@@ -3,6 +3,7 @@ import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { err, ok } from '@orkestra/shared';
 import { deferred } from '@orkestra/shared/testing';
+import type { HeySovraCommandRefinerPort } from './command-refiner';
 import { describe, expect, it, vi } from 'vitest';
 import type { AgentEvent } from '@core/primitives/agents/api';
 import {
@@ -178,6 +179,7 @@ function createFixture(overrides?: {
   finishSessionImpl?: NonNullable<HeySovraVoicePort['streamingStt']>['finishSession'];
   ttsDurationMs?: number;
   prewarmVoice?: () => void;
+  commandRefiner?: HeySovraCommandRefinerPort;
 }) {
   const store = createMemoryStore({
     withConversations: overrides?.withConversationsStore,
@@ -296,6 +298,7 @@ function createFixture(overrides?: {
     voice,
     taskService: { createTask },
     listProjects: async () => PROJECTS,
+    ...(overrides?.commandRefiner ? { commandRefiner: overrides.commandRefiner } : {}),
     ...(overrides?.atlas ? { atlas: overrides.atlas } : {}),
     ...(overrides?.listDispatchAgents ? { listDispatchAgents: overrides.listDispatchAgents } : {}),
     ...(overrides?.startDispatchedConversation
@@ -1024,6 +1027,108 @@ describe('HeySovraService', () => {
     // Kısa gerçek komut (cevapla birkaç kelime ortak olsa da) normal işlenir.
     const real = await f.service.sendMessage({ text: 'seni dinliyorum dedin ya hadi YouTube aç', source: 'wake-mobile' });
     expect(real.message.text).not.toBe('');
+
+    f.unsub();
+    f.service.dispose();
+  });
+
+  it('replaces the Mac listener fast transcript with the stronger Whisper result before routing', async () => {
+    const refine = vi.fn(async () => 'Televizyonu kapat.');
+    const discard = vi.fn();
+    const warmUp = vi.fn();
+    const f = createFixture({
+      commandRefiner: { refine, refinePcm16: vi.fn(async () => null), discard, warmUp },
+    });
+
+    await f.service.handleDaemonWake({ source: 'daemon', phase: 'listening', daemonCapturing: true });
+    expect(warmUp).toHaveBeenCalledTimes(1);
+
+    const res = await f.service.handleDaemonWake(
+      { source: 'daemon', phase: 'command', commandText: 'televizyonu kap' },
+      { path: '/clips/cmd-1.wav', hasWake: false }
+    );
+    expect(res.granted).toBe(true);
+    const userTexts = async () =>
+      (await f.service.getState({ channel: 'desktop' })).messages
+        .filter((m) => m.role === 'user')
+        .map((m) => m.text);
+    await vi.waitFor(async () => expect(await userTexts()).toContain('Televizyonu kapat.'));
+    expect(await userTexts()).not.toContain('televizyonu kap');
+    expect(refine).toHaveBeenCalledWith(expect.objectContaining({ audioPath: '/clips/cmd-1.wav' }));
+    expect(discard).not.toHaveBeenCalled();
+
+    f.unsub();
+    f.service.dispose();
+  });
+
+  it('re-transcribes phone and watch voice clips with the stronger Whisper model', async () => {
+    const pcm = Buffer.alloc(640).toString('base64');
+    const refinePcm16 = vi.fn(async () => 'Hey Sovra, televizyonu kapat.');
+    const refiner = { refine: vi.fn(async () => null), refinePcm16, discard: vi.fn(), warmUp: vi.fn() };
+
+    // Tek nefeste "Hey Sovra + komut": komut Whisper metninden ayrılır.
+    const f1 = createFixture({ transcript: 'Hey sonra televizyonu kap', commandRefiner: refiner });
+    const r1 = await f1.service.processVoiceClip({ pcm16Base64: pcm, mode: 'wake-check', source: 'wake-mobile' });
+    expect(r1.wakeDetected).toBe(true);
+    expect(r1.commandText).toBe('televizyonu kapat.');
+    expect(refinePcm16).toHaveBeenCalledWith(expect.objectContaining({ sampleRate: 16000 }));
+    f1.unsub();
+    f1.service.dispose();
+
+    // Yalın "Hey Sovra" ve uyandırmasız ses Whisper'a hiç gitmez (hız).
+    refinePcm16.mockClear();
+    const f2 = createFixture({ transcript: 'Hey Sovra', commandRefiner: refiner });
+    await f2.service.processVoiceClip({ pcm16Base64: pcm, mode: 'wake-check', source: 'wake-mobile' });
+    const f3 = createFixture({ transcript: 'yarın bakarız', commandRefiner: refiner });
+    await f3.service.processVoiceClip({ pcm16Base64: pcm, mode: 'wake-check', source: 'wake-mobile' });
+    expect(refinePcm16).not.toHaveBeenCalled();
+    for (const f of [f2, f3]) {
+      f.unsub();
+      f.service.dispose();
+    }
+
+    // Takip komutu: Whisper sonucu doğrudan kullanılır; uydurma sonuçta hızlı metin kalır.
+    refinePcm16.mockResolvedValueOnce("Dobi'ye mama ver.");
+    const f4 = createFixture({ transcript: 'dobiye mama', commandRefiner: refiner });
+    const r4 = await f4.service.processVoiceClip({ pcm16Base64: pcm, mode: 'command', source: 'wake-mobile' });
+    expect(r4.transcript).toBe("Dobi'ye mama ver.");
+    f4.unsub();
+    f4.service.dispose();
+
+    refinePcm16.mockResolvedValueOnce('Altyazı M.K.');
+    const f5 = createFixture({ transcript: 'saat kaç', commandRefiner: refiner });
+    const r5 = await f5.service.processVoiceClip({ pcm16Base64: pcm, mode: 'command', source: 'wake-mobile' });
+    expect(r5.transcript).toBe('saat kaç');
+    f5.unsub();
+    f5.service.dispose();
+  });
+
+  it('keeps the fast transcript when Whisper returns nothing and discards unused clips', async () => {
+    const refine = vi.fn(async () => null);
+    const discard = vi.fn();
+    const f = createFixture({
+      commandRefiner: { refine, refinePcm16: vi.fn(async () => null), discard, warmUp: vi.fn() },
+    });
+
+    await f.service.handleDaemonWake(
+      { source: 'daemon', phase: 'command', commandText: 'saat kaç' },
+      { path: '/clips/cmd-2.wav', hasWake: true }
+    );
+    await vi.waitFor(async () =>
+      expect(
+        (await f.service.getState({ channel: 'desktop' })).messages.some(
+          (m) => m.role === 'user' && m.text === 'saat kaç'
+        )
+      ).toBe(true)
+    );
+
+    // "Dur" gibi kesme komutları beklemeden işlenir; kayıt kullanılmadan silinir.
+    await f.service.handleDaemonWake(
+      { source: 'daemon', phase: 'command', commandText: 'dur' },
+      { path: '/clips/cmd-3.wav', hasWake: false }
+    );
+    expect(discard).toHaveBeenCalledWith('/clips/cmd-3.wav');
+    expect(refine).toHaveBeenCalledTimes(1);
 
     f.unsub();
     f.service.dispose();

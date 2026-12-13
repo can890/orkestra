@@ -3,7 +3,7 @@ import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { access, chmod, mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { homedir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import type { Logger } from '@orkestra/shared/logger';
 
@@ -56,6 +56,10 @@ export type WakeBridgePayload = {
   readonly daemonCapturing?: boolean;
   /** Uyanma sesinin gürültüye oranı (dB); Mac/telefon/saat hakemliğinde kullanılır. */
   readonly score?: number;
+  /** Komut sesinin kısa ömürlü WAV kaydı (yalnız uygulama veri klasöründeki clips dizininden). */
+  readonly audioPath?: string;
+  /** Kayıt "Hey Sovra" sözünü de içeriyor mu (tek nefeste verilen komut). */
+  readonly audioHasWake?: boolean;
 };
 
 export type WakeBridgeMetaUpdate = {
@@ -1234,6 +1238,15 @@ export class MacWakeDaemonController {
     }
   }
 
+  /** Köprüye gelen kayıt yolunu yalnız uygulamanın kendi komut kaydı klasöründeyse kabul eder. */
+  private acceptCommandClipPath(rawPath: string): string | undefined {
+    const clipDir = resolve(this.options.userDataDir, 'hey-sovra', 'clips');
+    const candidate = resolve(rawPath.trim());
+    if (!candidate.toLowerCase().endsWith('.wav')) return undefined;
+    if (dirname(candidate) !== clipDir) return undefined;
+    return candidate;
+  }
+
   private async handleBridgeRequest(
     req: IncomingMessage,
     res: ServerResponse,
@@ -1280,6 +1293,8 @@ export class MacWakeDaemonController {
     let phase: WakeBridgePhase | undefined;
     let daemonCapturing: boolean | undefined;
     let score: number | undefined;
+    let audioPath: string | undefined;
+    let audioHasWake: boolean | undefined;
     if (rawBody.trim()) {
       try {
         const parsed = JSON.parse(rawBody) as {
@@ -1287,6 +1302,8 @@ export class MacWakeDaemonController {
           phase?: unknown;
           daemonCapturing?: unknown;
           score?: unknown;
+          audioPath?: unknown;
+          audioHasWake?: unknown;
         };
         if (typeof parsed.commandText === 'string' && parsed.commandText.trim()) {
           commandText = parsed.commandText.trim().slice(0, 4000);
@@ -1304,6 +1321,12 @@ export class MacWakeDaemonController {
         if (typeof parsed.score === 'number' && Number.isFinite(parsed.score)) {
           score = Math.max(-60, Math.min(120, parsed.score));
         }
+        if (typeof parsed.audioPath === 'string') {
+          audioPath = this.acceptCommandClipPath(parsed.audioPath);
+        }
+        if (typeof parsed.audioHasWake === 'boolean') {
+          audioHasWake = parsed.audioHasWake;
+        }
       } catch {
         send(400, { ok: false, error: 'invalid_json' });
         return;
@@ -1317,6 +1340,8 @@ export class MacWakeDaemonController {
         ...(phase !== undefined ? { phase } : {}),
         ...(daemonCapturing !== undefined ? { daemonCapturing } : {}),
         ...(score !== undefined ? { score } : {}),
+        ...(audioPath !== undefined ? { audioPath } : {}),
+        ...(audioPath !== undefined && audioHasWake !== undefined ? { audioHasWake } : {}),
       };
       const result = await this.options.onWake(wakePayload);
       send(200, { ok: true, granted: result !== false });

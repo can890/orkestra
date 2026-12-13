@@ -83,6 +83,13 @@ import {
   HEY_SOVRA_SPOKEN_PROJECT_ALIASES,
 } from '@core/features/voice/api/custom-words';
 import { splitSpeechChunks } from '@core/features/voice/api/speech-text';
+import {
+  COMMAND_REFINE_TIMEOUT_MS,
+  type HeySovraCommandRefinerPort,
+  acceptRefinedText,
+  buildCommandRefinePrompt,
+  pickRefinedCommand,
+} from './command-refiner';
 import { resolveEffectiveDispatchModel } from './dispatch-agents';
 import {
   HeySovraCommandHub,
@@ -670,6 +677,8 @@ export type HeySovraServiceDeps = {
   readonly router: Pick<HydrogenRouter, 'route' | 'dispose'> &
     Partial<Pick<HydrogenRouter, 'summarizeTaskCompletion' | 'resetSession' | 'warmUp'>>;
   readonly voice: HeySovraVoicePort;
+  /** Mac dinleyicisinin kaydettiği komut sesini güçlü yerel Whisper ile yeniden yazıya döker. */
+  readonly commandRefiner?: HeySovraCommandRefinerPort;
   readonly taskService: HeySovraTaskDispatcher;
   readonly listProjects: () => Promise<readonly HeySovraProjectRecord[]>;
   readonly ensureFreeChatProject?: () => Promise<HeySovraProjectRecord | null>;
@@ -2383,10 +2392,17 @@ export class HeySovraService {
    * Mac uyandırma servisinden gelen bildirim: önce hakemlik beklenir (kaybederse Mac sessiz kalır,
    * "duydum" sesi ve dinleme ekranı açılmaz), kazanırsa uyanma arka planda işlenir.
    */
-  async handleDaemonWake(input: NonNullable<HeySovraTriggerWakeInput>): Promise<{ granted: boolean }> {
+  async handleDaemonWake(
+    input: NonNullable<HeySovraTriggerWakeInput>,
+    audio?: { readonly path: string; readonly hasWake: boolean }
+  ): Promise<{ granted: boolean }> {
     await this.ensureHydrated();
     const commandText = input.commandText?.trim() ?? '';
     const isInterrupt = Boolean(commandText) && detectHeySovraInterruptCommand(commandText).matched;
+    if (input.phase === 'listening') {
+      // Komut gelmeden güçlü modeli belleğe al; komut anında beklenmesin.
+      this.deps.commandRefiner?.warmUp();
+    }
     if (input.phase !== 'cancelled' && !isInterrupt) {
       const claim = await this.claimWake({
         channel: 'desktop',
@@ -2398,11 +2414,108 @@ export class HeySovraService {
         this.deps.logger?.info('Hey Sovra: Mac uyanmayı başka cihaza bıraktı', {
           owner: claim.activeOwner,
         });
+        if (audio) this.deps.commandRefiner?.discard(audio.path);
         return { granted: false };
       }
     }
+    const refiner = this.deps.commandRefiner;
+    if (audio && refiner && input.phase === 'command' && commandText && !isInterrupt) {
+      void this.refineDaemonCommand(refiner, input, commandText, audio)
+        .then((refinedInput) => this.triggerWake(refinedInput, { claimed: true }))
+        .catch(() => {});
+      return { granted: true };
+    }
+    if (audio) this.deps.commandRefiner?.discard(audio.path);
     void this.triggerWake(input, { claimed: true }).catch(() => {});
     return { granted: true };
+  }
+
+  /**
+   * Telefon/saatten gelen sesin hızlı model metnini güçlü yerel Whisper sonucuyla değiştirir.
+   * Boş ses, "dur/sus" gibi kesme komutları ve komutsuz yalın "Hey Sovra" hızlı yoldan geçer.
+   */
+  private async refineClipTranscript(params: {
+    readonly fastText: string;
+    readonly mode: HeySovraProcessVoiceClipInput['mode'];
+    readonly pcm16Base64: string;
+    readonly sampleRate: number;
+    readonly customWords: readonly string[];
+    readonly signal: AbortSignal;
+  }): Promise<string> {
+    const refiner = this.deps.commandRefiner;
+    const fastText = params.fastText.trim();
+    if (!refiner || !fastText || params.signal.aborted) return params.fastText;
+    if (detectHeySovraInterruptCommand(fastText).matched) return params.fastText;
+    if (params.mode === 'wake-check') {
+      const fastWake = detectHeySovraWake(fastText);
+      if (!fastWake.matched || !fastWake.commandText.trim()) return params.fastText;
+    }
+    const abort = new AbortController();
+    const onParentAbort = () => abort.abort();
+    params.signal.addEventListener('abort', onParentAbort, { once: true });
+    const timer = setTimeout(() => abort.abort(), COMMAND_REFINE_TIMEOUT_MS);
+    try {
+      const pcm = Buffer.from(params.pcm16Base64, 'base64');
+      const raw = await refiner.refinePcm16({
+        pcm16: new Uint8Array(pcm.buffer, pcm.byteOffset, pcm.byteLength),
+        sampleRate: params.sampleRate,
+        signal: abort.signal,
+      });
+      const accepted = acceptRefinedText(raw, buildCommandRefinePrompt(params.customWords));
+      if (!accepted) return params.fastText;
+      const refined = applyCustomWords(applyTechPhoneticFixes(accepted), params.customWords).trim();
+      if (params.mode === 'wake-check') {
+        const wake = detectHeySovraWake(refined);
+        // Whisper uyandırma sözünü ayıramazsa komutu güvenle bölemeyiz; hızlı metin kalır.
+        if (!wake.matched || !wake.commandText.trim()) return params.fastText;
+      }
+      if (refined !== fastText) {
+        this.deps.logger?.info('Hey Sovra: cihaz komutu güçlü modelle düzeltildi', {
+          fast: fastText,
+          refined,
+        });
+      }
+      return refined;
+    } catch {
+      return params.fastText;
+    } finally {
+      clearTimeout(timer);
+      params.signal.removeEventListener('abort', onParentAbort);
+    }
+  }
+
+  /** Hızlı modelin yazdığı komutu, kayıt varsa Whisper sonucuyla değiştirir; şüphede hızlı metin kalır. */
+  private async refineDaemonCommand(
+    refiner: HeySovraCommandRefinerPort,
+    input: NonNullable<HeySovraTriggerWakeInput>,
+    fastText: string,
+    audio: { readonly path: string; readonly hasWake: boolean }
+  ): Promise<NonNullable<HeySovraTriggerWakeInput>> {
+    const abort = new AbortController();
+    const timer = setTimeout(() => abort.abort(), COMMAND_REFINE_TIMEOUT_MS);
+    try {
+      const [refinedText, customWords] = await Promise.all([
+        refiner.refine({ audioPath: audio.path, signal: abort.signal }),
+        this.getCustomWordsFast().catch(() => [] as readonly string[]),
+      ]);
+      const chosen = pickRefinedCommand({
+        fastText,
+        refinedText,
+        audioHasWake: audio.hasWake,
+        prompt: buildCommandRefinePrompt(customWords),
+      });
+      if (chosen !== fastText) {
+        this.deps.logger?.info('Hey Sovra: komut güçlü modelle düzeltildi', {
+          fast: fastText,
+          refined: chosen,
+        });
+      }
+      return { ...input, commandText: chosen };
+    } catch {
+      return input;
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   private speakerLockBridgeMeta(): WakeBridgeMetaUpdate {
@@ -3565,6 +3678,7 @@ export class HeySovraService {
     }
     // Ses çözümlenirken yönlendirici ve seslendirme motoru paralel ısınsın.
     this.warmRouter(channel);
+    this.deps.commandRefiner?.warmUp();
     return this.exclusiveForChannel(channel, async () => {
       await this.ensureHydrated();
       if (this.pruneExpiredConversations(channel)) {
@@ -3611,6 +3725,14 @@ export class HeySovraService {
           customWords,
           clipAbort.signal
         );
+        transcript = await this.refineClipTranscript({
+          fastText: transcript,
+          mode: input.mode,
+          pcm16Base64: input.pcm16Base64,
+          sampleRate: input.sampleRate ?? 16000,
+          customWords,
+          signal: clipAbort.signal,
+        });
         if (clipWatchdogFired || clipAbort.signal.aborted || this.disposed) {
           return {
             transcript: '',

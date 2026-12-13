@@ -41,6 +41,8 @@ export type LocalSttPort = {
     language?: string;
     model?: string;
     customPythonPath?: string;
+    /** Whisper'a verilecek kısa ipucu metni (özel adlar, sık kelimeler). */
+    prompt?: string;
     signal?: AbortSignal;
   }): Promise<Result<Transcription, VoiceError>>;
   test(options?: {
@@ -65,23 +67,24 @@ const PYTHON_WORKER_SCRIPT = [
   '  audio_path = req["audioPath"]',
   '  model = req["model"]',
   '  lang = req.get("language") or None',
+  '  prompt = req.get("prompt") or None',
   '  if engine == "mlx-whisper":',
   '    import mlx_whisper',
-  '    res = mlx_whisper.transcribe(audio_path, path_or_hf_repo=model, language=lang, fp16=True)',
+  '    res = mlx_whisper.transcribe(audio_path, path_or_hf_repo=model, language=lang, fp16=True, initial_prompt=prompt)',
   '    return (res.get("text") or "").strip(), res.get("language")',
   '  if engine == "faster-whisper":',
   '    from faster_whisper import WhisperModel',
   '    if _cached_faster["key"] != model:',
   '      _cached_faster["model"] = WhisperModel(model, device="cpu", compute_type="int8")',
   '      _cached_faster["key"] = model',
-  '    segments, info = _cached_faster["model"].transcribe(audio_path, language=lang, vad_filter=True)',
+  '    segments, info = _cached_faster["model"].transcribe(audio_path, language=lang, vad_filter=True, initial_prompt=prompt)',
   '    return " ".join(s.text.strip() for s in segments if s.text).strip(), getattr(info, "language", None)',
   '  if engine == "whisper":',
   '    import whisper',
   '    if _cached_openai["key"] != model:',
   '      _cached_openai["model"] = whisper.load_model(model)',
   '      _cached_openai["key"] = model',
-  '    res = _cached_openai["model"].transcribe(audio_path, language=lang)',
+  '    res = _cached_openai["model"].transcribe(audio_path, language=lang, initial_prompt=prompt)',
   '    return (res.get("text") or "").strip(), res.get("language")',
   '  raise RuntimeError(f"Unsupported engine: {engine}")',
   'for raw in sys.stdin:',
@@ -515,6 +518,7 @@ export class LocalSttRunner implements LocalSttPort {
     language?: string;
     model?: string;
     customPythonPath?: string;
+    prompt?: string;
     signal?: AbortSignal;
   }): Promise<Result<Transcription, VoiceError>> {
     const status = await this.detect({ customPythonPath: input.customPythonPath });
@@ -559,6 +563,7 @@ export class LocalSttRunner implements LocalSttPort {
           audioPath: tmpAudioPath,
           model: snapshotPath,
           ...(cleanLanguage ? { language: cleanLanguage } : {}),
+          ...(input.prompt?.trim() ? { prompt: input.prompt.trim().slice(0, 400) } : {}),
         });
 
         const response = await new Promise<WorkerResponse>((resolve, reject) => {

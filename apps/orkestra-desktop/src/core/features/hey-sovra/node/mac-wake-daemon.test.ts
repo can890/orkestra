@@ -381,6 +381,43 @@ describe('MacWakeDaemonController', () => {
       phase: 'cancelled',
     });
 
+    // Komut kaydı yalnız uygulamanın kendi clips klasöründen kabul edilir.
+    const postWake = (body: Record<string, unknown>) =>
+      fetch(`http://127.0.0.1:${bridge!.port}/wake`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${bridge!.token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify(body),
+      });
+    await postWake({
+      phase: 'command',
+      commandText: 'televizyonu kap',
+      audioPath: '/tmp/userData/hey-sovra/clips/cmd-1.wav',
+      audioHasWake: false,
+    });
+    expect(onWake).toHaveBeenLastCalledWith({
+      source: 'daemon',
+      phase: 'command',
+      commandText: 'televizyonu kap',
+      audioPath: '/tmp/userData/hey-sovra/clips/cmd-1.wav',
+      audioHasWake: false,
+    });
+    for (const audioPath of [
+      '/etc/passwd',
+      '/tmp/userData/hey-sovra/clips/../bridge.json',
+      '/tmp/userData/hey-sovra/clips/sub/cmd.wav',
+      '/tmp/userData/hey-sovra/clips/cmd.txt',
+    ]) {
+      await postWake({ phase: 'command', commandText: 'saat kaç', audioPath, audioHasWake: true });
+      expect(onWake).toHaveBeenLastCalledWith({
+        source: 'daemon',
+        phase: 'command',
+        commandText: 'saat kaç',
+      });
+    }
+
     // Yankı bastırma, proje anahtar kelimeleri ve mediaDuckOnWake köprü JSON dosyalarına yazılır
     await controller.updateBridgeMeta({
       suppressUntilMs: 1_700_000_005_000,
