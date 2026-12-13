@@ -14,6 +14,8 @@ vi.mock('@orkestra/plugins/agents', () => ({
   updateColabComputeConfig: vi.fn(),
   execOnColab: vi.fn(),
   runProjectOnColab: vi.fn(),
+  runMacProject: vi.fn(),
+  supportsMacWorker: vi.fn(),
   startColabJob: vi.fn(),
   startColabWorkSlot: vi.fn(),
   stopColabWorkSlot: vi.fn(),
@@ -154,7 +156,8 @@ function createHarness(
           cpuCores: remote.cpuCores,
           totalMemGb: remote.totalMemBytes / 1024 ** 3,
         }
-      : SAMPLE_HOST_LOAD
+      : SAMPLE_HOST_LOAD,
+  allowMacWorker?: (id: string) => Promise<boolean>
 ) {
   let registeredHandler: BridgeHandler | undefined;
   let registeredAuthenticate: ((token: string) => string | null) | undefined;
@@ -218,6 +221,19 @@ function createHarness(
       makeSampleStatus({ ...patch })
     ) as ColabComputeActions['updateColabComputeConfig'],
     execOnColab: vi.fn(async () => ({ exitCode: 0, stdout: 'ok\n', stderr: '' })),
+    supportsMacWorker: vi.fn(() => true),
+    runMacProject: vi.fn(async () => ({
+      sync: { uploadedFiles: 1, uploadedBytes: 8, durationMs: 1 },
+      result: {
+        ok: true,
+        stdout: 'mac-ready',
+        stderr: '',
+        session: 'mac',
+        durationMs: 40,
+        exitCode: 0,
+      },
+      downloads: [],
+    })),
     runProjectOnColab: vi.fn(async () => ({
       sync: { remoteDir: '/content/projects/app-1234abcd', uploadedFiles: 3 },
       result: { exitCode: 0, stdout: 'tests ok\n', stderr: '' },
@@ -299,6 +315,7 @@ function createHarness(
     resolveConversationProvider: async (conversationId) => providers[conversationId] ?? null,
     getSshProxy: (connectionId) => sshProxies[connectionId] as never,
     readHostLoad,
+    ...(allowMacWorker ? { allowMacWorker } : {}),
   });
 
   const callTool = async (
@@ -647,6 +664,133 @@ describe('ColabComputeAgentTools', () => {
     expect(
       vi.mocked(actions.ensureColabToolboxForWorkspace).mock.calls.map(([session]) => session)
     ).toEqual(['g', 'v', 'g']);
+    service.dispose();
+  });
+
+  it('executes portable commands from an approved SSH workspace on the desktop, not on Colab', async () => {
+    const proxy = fakeSshProxy('peer');
+    proxy.execScript
+      .mockResolvedValueOnce({ exitCode: 0, stdout: 'huawei', stderr: '' })
+      .mockResolvedValue({
+        exitCode: 0,
+        stdout: '18\n1.0\n15728640\n7340032\nIntel(R) Core(TM) Ultra 5 125H\n',
+        stderr: '',
+      });
+    const approved = vi.fn(async (id: string) => id === 'peer');
+    const { service, callTool, actions } = createHarness(
+      {},
+      {},
+      { peer: proxy },
+      undefined,
+      approved
+    );
+    await service.conversationMcpServers({
+      conversationId: 'one',
+      projectId: 'p',
+      taskId: 't',
+      workspaceId: 'w',
+      host: hostRef('remote', 'peer'),
+      workspacePath: '/remote/work',
+    });
+    vi.mocked(actions.resolveAutoScaledColabTarget).mockImplementation((opts) => ({
+      session: 'l',
+      autoRouted: false,
+      autoScaledSlot: false,
+      triggeredScale: false,
+      bottleneckReason: null,
+      route: {
+        target: opts?.mac && !opts.sourceOnly ? 'mac' : 'local',
+        kind: 'single',
+        reason: 'selected',
+      },
+    }));
+    const args = { command: 'python3 check.py', local_dir: '/remote/work/sub' };
+    const checked = await callTool('one', 'colab_route', args);
+    expect(JSON.parse(checked.content[0]!.text)).toMatchObject({ target: 'mac', executed: false });
+    expect(actions.runMacProject).not.toHaveBeenCalled();
+    const result = await callTool('one', 'colab_project_run', args);
+    expect(JSON.parse(result.content[0]!.text)).toMatchObject({
+      routing: { target: 'mac' },
+      result: { stdout: 'mac-ready' },
+    });
+    expect(actions.runMacProject).toHaveBeenCalledWith(
+      expect.objectContaining({
+        root: '/remote/work',
+        localDir: args.local_dir,
+        command: args.command,
+      })
+    );
+    expect(actions.resolveAutoScaledColabTarget).toHaveBeenCalledWith(
+      expect.objectContaining({
+        projectHost: expect.objectContaining({ cpuCores: 18 }),
+        mac: expect.objectContaining({ host: expect.objectContaining({ cpuCores: 10 }) }),
+      })
+    );
+    expect(actions.ensureColabToolboxForWorkspace).not.toHaveBeenCalled();
+    expect(actions.runProjectOnColab).not.toHaveBeenCalled();
+    for (const override of [
+      { local_dir: '/remote/work-alt' },
+      { local_dir: '/remote/work/../other' },
+      { command: 'systemctl status demo' },
+      { command: 'git status' },
+    ]) {
+      const denied = await callTool('one', 'colab_project_run', { ...args, ...override });
+      expect(JSON.parse(denied.content[0]!.text)).toMatchObject({
+        target: 'local',
+        executed: false,
+      });
+    }
+    approved.mockResolvedValue(false);
+    await callTool('one', 'colab_project_run', args);
+    expect(actions.runMacProject).toHaveBeenCalledTimes(1);
+    service.dispose();
+  });
+
+  it('keeps Mac background jobs scoped to the requesting conversation', async () => {
+    const proxy = fakeSshProxy('remote');
+    const { service, callTool, actions } = createHarness(
+      {},
+      {},
+      { remote: proxy },
+      undefined,
+      async () => true
+    );
+    await service.conversationMcpServers({
+      conversationId: 'a',
+      projectId: 'p',
+      taskId: 't',
+      workspaceId: 'w',
+      host: hostRef('remote', 'remote'),
+      workspacePath: '/home/app',
+    });
+    vi.mocked(actions.resolveAutoScaledColabTarget).mockReturnValue({
+      session: 'l',
+      autoRouted: false,
+      autoScaledSlot: false,
+      triggeredScale: false,
+      bottleneckReason: null,
+      route: { target: 'mac', kind: 'build', reason: 'ready' },
+    });
+    vi.mocked(actions.runMacProject).mockImplementation(
+      ({ signal }) =>
+        new Promise((_, reject) => {
+          signal.addEventListener('abort', () => reject(new Error('cancelled')), { once: true });
+        })
+    );
+    const launched = await callTool('a', 'colab_project_run', {
+      command: 'make -j2',
+      local_dir: '/home/app',
+      background: true,
+    });
+    const { job } = JSON.parse(launched.content[0]!.text);
+    expect(job.session).toBe('mac');
+    const op = async (owner: string, name: string) =>
+      JSON.parse((await callTool(owner, name, { job_id: job.jobId })).content[0]!.text);
+    expect((await op('a', 'colab_job_status')).job.status).toBe('running');
+    expect((await op('b', 'colab_job_status')).job).toBeNull();
+    expect((await op('b', 'colab_job_stop')).stopped).toBe(false);
+    expect((await op('a', 'colab_job_stop')).stopped).toBe(true);
+    expect(actions.stopColabJob).not.toHaveBeenCalled();
     service.dispose();
   });
 

@@ -397,7 +397,7 @@ export const COLAB_REMOTE_MACHINE_RULE =
   "REMOTE MACHINE: this conversation runs on a remote SSH machine (e.g. Huawei) and the orkestra-colab tools run through the Mac Sovra app. Pass this machine's absolute paths to colab_project_run (local_dir), colab_upload and colab_download; Sovra streams the files between this machine and Colab.";
 
 const HYBRID_OFFLOAD_RULE =
-  'HYBRID OFFLOAD RULE (ADAPTIVE): FAST LOCAL: keep file operations, search, small git commands, single-threaded work and device-only operations (macOS packaging, signing, USB, secrets) on the project computer. ' +
+  'HYBRID OFFLOAD RULE (ADAPTIVE): FAST LOCAL: keep file operations, search, small git commands, single-threaded work on a local project and device-only operations (macOS packaging, signing, USB, secrets) on the project computer. ' +
   'OFFLOAD TO COLAB: use orkestra-colab colab_project_run with local_dir and command, without workspace, for each independent build, test group, parallel render or heavy project step. If executed=false and target=local, immediately run it once with the normal project shell and permissions. Never claim an unexecuted command succeeded. If target=wait, only continue other safe steps. ' +
   'For non-project work use colab_route before colab_exec / colab_job_start. Prefer G4 then the TPU v6e host CPU for large builds and CPU ray tracing. Under pressure use other compatible ready workers when useful. CUDA jobs need NVIDIA, TPU jobs need TPU-compatible code. Use colab_upload / colab_download with the chosen workspace. ' +
   'Start safe host work while capacity is pending. Re-evaluate at independent boundaries, keeping completed tests and frames. For running jobs use colab_route with remaining_seconds, local_seconds (full restart) and overhead_seconds. Never stop or duplicate a running job or repeat side effects. Report known local timings with last_local_seconds for the same command and project. ';
@@ -406,7 +406,7 @@ const STRICT_COLAB_ALL_RULE =
   'MANDATORY OFFLOAD RULE (COLAB-FIRST): Because Google Colab is currently active, this machine (Mac or Huawei) must not do the work. Run EVERY shell command on Colab — tests, type checks, linters, formatters, builds, package installs, scripts, dev servers, benchmarks, codebase searches (grep/rg/find), media and ML jobs — using the orkestra-colab MCP tools: colab_project_run (syncs your current project folder to Colab, pass your working directory as local_dir, then runs the command there), colab_exec / colab_job_start / colab_job_status for non-project work, colab_upload / colab_download for files. Locally you may only edit and read files with your normal file tools, run tiny git status/diff/log/commit commands, and do steps that physically require this machine (macOS code signing/packaging, opening apps, USB/phone/device access, keychain/secrets). Never run a command locally just because it is small. If a Colab tool fails twice, tell the user before running anything locally.';
 
 const REMOTE_HYBRID_HOST_GUARD =
-  'REMOTE HOST PROTECTION: use the actual SSH project host load from colab_status and colab_route, never the desktop load. Keep background services responsive.';
+  'REMOTE HOST PROTECTION: Sovra compares actual SSH project host load with the authorized Mac and compatible ready Colab workers. For SSH projects including Huawei use unpinned colab_project_run for ALL portable computation, even single-threaded commands. If colab_route selects mac, use colab_project_run, not the SSH shell. Mac runs isolated offline copies. Use relative paths and download for new outputs. Keep edits, git, system operations and Linux-specific services on the source. If executed=false and target=local run once with normal project permissions. Never replay a command that has started.';
 
 /**
  * Produces the global Google Colab compute offload instruction block for all ACP providers
@@ -428,6 +428,13 @@ export function colabComputeInstructions(
     return undefined;
   }
   if (!work.active && (!snapshot || !snapshot.active)) {
+    if (options.remote && snapshot?.offloadMode !== 'colab_all') {
+      return [
+        COLAB_REMOTE_MACHINE_RULE,
+        REMOTE_HYBRID_HOST_GUARD,
+        'No Colab worker is ready. Use colab_status to check macWorkerAvailable before portable work.',
+      ].join(' ');
+    }
     if (work.pending && snapshot?.offloadMode !== 'colab_all') {
       return 'Colab workspace pending. Start supported tasks on the project computer now, then recheck colab_route before the next independent tests or frames. Do not restart running work or duplicate side effects. Use only compatible hardware for accelerator jobs.';
     }

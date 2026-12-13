@@ -27,7 +27,9 @@ const machines: Record<ColabGpuTier, CpuScores> = {
   CPU_HM: [22, 19, 16, 24],
   CPU: [18, 5, 4, 5],
 };
-const apple: Record<string, CpuScores> = {
+const processors: Record<string, CpuScores> = {
+  // Huawei MateBook 14 (FLMH-XX) Ubuntu ölçümü, Geekbench 6 sonucu 16761553.
+  'intel core ultra 5 125h': [54, 66, 70, 95],
   'm4 max': [91, 152, 153, 168],
   m5: [100, 100, 100, 100],
   m6: [111, 121, 123, 130],
@@ -135,8 +137,10 @@ function hostSpeed(kind: Workload, host: ProjectHostProfile): number {
   const model = (host.cpuModel ?? '')
     .trim()
     .toLowerCase()
-    .replace(/^apple\s+/, '');
-  const scores = apple[model];
+    .replace(/^apple\s+/, '')
+    .replace(/\((?:tm|r)\)/g, '')
+    .replace(/\s+/g, ' ');
+  const scores = processors[model];
   // Tanınmayan yongalar için mantıksal çekirdek sayısı yalnızca başlangıç kestirimidir.
   const estimate = scores?.[cpuIndex(kind)] ?? Math.min(300, 6 * Math.max(1, host.cpuCores));
   return estimate * Math.max(0.25, 1 - Math.max(0, host.loadPerCore - 0.4));
@@ -151,7 +155,7 @@ export interface RouteTiming {
 }
 
 export interface WorkRoute {
-  target: 'local' | 'colab' | 'wait';
+  target: 'local' | 'mac' | 'colab' | 'wait';
   kind: Workload;
   reason: string;
   machine?: ColabGpuTier | null;
@@ -167,17 +171,95 @@ export interface RouteWorker {
   measuredSeconds?: number;
 }
 
+/** Yalnızca izinli SSH projelerinde Mac, projenin bulunduğu makineden ayrı bir hedeftir. */
+export interface MacWorker {
+  host: ProjectHostProfile;
+  running: number;
+  supported?: boolean;
+  measuredSeconds?: number;
+  overheadSeconds?: number;
+}
+
+function chooseWithMac(
+  kind: Workload,
+  source: ProjectHostProfile,
+  mac: MacWorker,
+  remote: RouteWorker | undefined,
+  timing: RouteTiming
+): WorkRoute {
+  const memory = timing.memoryGb ?? 0;
+  const sourceFits = source.availableMemGb >= memory;
+  const sourceSpeed = hostSpeed(kind, source);
+  const desktopFree =
+    mac.supported !== false &&
+    mac.host.level !== 'stressed' &&
+    mac.host.availableMemGb >= memory &&
+    mac.running < (kind === 'single' ? 2 : 1);
+  const desktopSpeed = desktopFree ? hostSpeed(kind, mac.host) / (1 + 0.25 * mac.running) : 0;
+  const remaining = timing.remainingSeconds ?? timing.localSeconds;
+  const continuing = timing.remainingSeconds !== undefined;
+  const sourceTime = sourceFits ? (remaining ?? Infinity) : Infinity;
+  const local: WorkRoute = { target: 'local', kind, reason: 'Proje bilgisayarında devam et.' };
+  const wait: WorkRoute = { target: 'wait', kind, reason: 'Belleği yeterli hazır makine yok.' };
+  if (continuing && timing.localSeconds === undefined) return local;
+
+  // Aynı iş için gözlenen süre veya mevcut işlemci oranı. Aktarım hem gidişi hem dönüşü içerir.
+  const duration = (speed: number, measured?: number, overhead = 0) => {
+    if (speed <= 0) return Infinity;
+    return overhead + (measured ?? ((timing.localSeconds ?? Infinity) * sourceSpeed) / speed);
+  };
+  const macTime = duration(desktopSpeed, mac.measuredSeconds, mac.overheadSeconds);
+  const colabTime = remote
+    ? duration(remote.speed, remote.measuredSeconds, timing.overheadSeconds)
+    : Infinity;
+  const timed = remaining !== undefined || (Number.isFinite(macTime) && Number.isFinite(colabTime));
+  const preferCloud = !!remote && (timed ? colabTime < macTime : remote.speed > desktopSpeed);
+  const bestTime = preferCloud ? colabTime : macTime;
+  const bestSpeed = preferCloud && remote ? remote.speed : desktopSpeed;
+  if (bestSpeed <= 0) return sourceFits ? local : wait;
+  if (sourceFits && remaining !== undefined) {
+    const gain = sourceTime - bestTime;
+    if (gain <= 0 || (continuing && gain < Math.max(15, sourceTime * 0.2))) {
+      return {
+        ...local,
+        localSeconds: remaining,
+        remoteSeconds: Math.ceil(bestTime),
+        reason: 'Kalan süre aktarım veya yeniden başlatmayı karşılamıyor.',
+      };
+    }
+  } else if (sourceFits && source.level !== 'stressed' && bestSpeed <= sourceSpeed) {
+    return local;
+  }
+  const times =
+    remaining === undefined ? {} : { localSeconds: remaining, remoteSeconds: Math.ceil(bestTime) };
+  if (preferCloud && remote) {
+    return {
+      target: 'colab',
+      kind,
+      session: remote.session,
+      machine: remote.machine,
+      reason: 'Hazır Colab makinesi bu iş için daha uygun.',
+      ...times,
+    };
+  }
+  return { target: 'mac', kind, reason: 'Mac bu işi devralabilir.', ...times };
+}
+
 export function chooseExecution(
   kind: Workload,
   mode: ColabOffloadMode,
   host: ProjectHostProfile | null,
   worker: RouteWorker | undefined,
-  timing: RouteTiming = {}
+  timing: RouteTiming = {},
+  mac?: MacWorker
 ): WorkRoute {
   const local = (reason: string): WorkRoute => ({ target: 'local', kind, reason });
   if (timing.remainingSeconds === 0) return local('İş tamamlandı.');
   if (mode === 'off' || kind === 'device') return local('Bu iş bilgisayarda kalmalı.');
   const accelerator = kind === 'gpu' || kind === 'tpu';
+  if (mode === 'hybrid' && mac && host && !accelerator) {
+    return chooseWithMac(kind, host, mac, worker, timing);
+  }
   const noMemory = !!host && (timing.memoryGb ?? 0) > host.availableMemGb;
   const forced = mode === 'colab_all' || accelerator || noMemory;
   if (!forced && kind === 'single') return local('Tek çekirdekli veya kısa iş.');

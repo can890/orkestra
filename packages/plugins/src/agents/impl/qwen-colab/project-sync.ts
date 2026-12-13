@@ -429,6 +429,20 @@ function maySyncProjectFile({ rel }: { rel: string }): boolean {
   );
 }
 
+/** Mac ve Colab aynı dosya seçimini kullanır. Özel dosyaları aktarmadan önce dışarıda bırak. */
+export async function macSyncSource(host: ColabRemoteProjectHost, dir: string) {
+  const source = remoteSyncSource(host, dir);
+  const files = (await source.list())
+    .filter(maySyncProjectFile)
+    .filter(
+      ({ rel }) =>
+        !/(?:^|\/)(?:node_modules|\.git|\.venv|\.config|\.envrc|\.docker|\.pki|\.cache|\.locals?)(?:\/|$)|\.(?:pem|kdbx|jks|keystore)$/i.test(
+          rel
+        )
+    );
+  return { files, open: () => source.openTar(files.map((file) => file.rel)) };
+}
+
 async function syncProjectOnce(
   source: SyncSource,
   session: string,

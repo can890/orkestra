@@ -186,7 +186,11 @@ import type {
   ConversationToolContext,
 } from '@core/services/agent-tools/api/agent-tools';
 import { AppDbKeyValueStore } from '@core/services/app-db/node/key-value-store';
-import { projects as projectsTable, tasks as tasksTable } from '@core/services/app-db/node/schema';
+import {
+  projects as projectsTable,
+  sshConnections,
+  tasks as tasksTable,
+} from '@core/services/app-db/node/schema';
 import { createNotificationService } from '@core/services/notifications/node';
 import { isBackgroundWorkerConversationTitle } from '@core/services/notifications/node/producers/agent-status-producer';
 import { LegacyAccountImports } from '@core/services/provider-accounts/node/migrations/legacy-account-imports';
@@ -531,6 +535,19 @@ export async function bootServices(
   } = createAgentToolsServices({
     scope: appScope,
     getSshProxy: (connectionId) => infrastructure.ssh.manager.getProxy(connectionId),
+    getMacWorkerEndpoint: async (connectionId) => {
+      const [endpoint] = await db
+        .select({
+          id: sshConnections.id,
+          host: sshConnections.host,
+          port: sshConnections.port,
+          username: sshConnections.username,
+        })
+        .from(sshConnections)
+        .where(eq(sshConnections.id, connectionId))
+        .limit(1);
+      return endpoint;
+    },
     previewServers: previewServerAccess,
     isComputerUseEnabled: async () => (await appSettingsService.get('computerUse')).enabled,
     isWidgetsEnabled: async () => (await appSettingsService.get('widgets')).enabled,

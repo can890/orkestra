@@ -1167,7 +1167,7 @@ export function ColabQwenControlBar({ providerId }: { providerId: string | null 
             </div>
             <span className="text-[10px] leading-snug text-foreground-muted">
               {offloadMode === 'hybrid'
-                ? 'Tek çekirdekli işler cihazda kalır. Paralel işler için cihaz yükü ve hazır makinelerin hızı karşılaştırılır.'
+                ? 'İzin verdiğin uzak projelerde Mac de çalışabilir. Sovra cihaz yüküne ve işin türüne göre en hızlı hazır makineyi seçer.'
                 : offloadMode === 'colab_all'
                   ? "Tüm kabuk komutları doğrudan Colab'da çalışır"
                   : 'Otomatik Colab yönlendirmesi kapalı'}

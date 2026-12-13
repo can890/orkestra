@@ -412,6 +412,24 @@ describe('colabComputePolicy', () => {
     expect(colabComputeInstructions('codex', 'build', env)).toBeUndefined();
   });
 
+  it('keeps authorized SSH projects eligible for Mac work without a Colab session', () => {
+    const env = {
+      VITEST: 'true',
+      SOVRA_COLAB_STATE_FILE: join(createTempDir(), 'runtime-state.json'),
+    };
+    const rules = colabComputeInstructions('codex', 'compute', env, { remote: true });
+    expect(rules).toContain('macWorkerAvailable');
+    expect(rules).toContain('even single-threaded');
+    expect(rules).not.toContain('server is ACTIVE');
+    expect(colabComputeInstructions('codex', 'compute', env)).toBeUndefined();
+    writeStateFile(
+      env.SOVRA_COLAB_STATE_FILE,
+      makeActiveState({ offloadMode: 'off', activeSession: false, phase: 'stopped' })
+    );
+    resetColabComputePolicyCache();
+    expect(colabComputeInstructions('codex', 'compute', env, { remote: true })).toBeUndefined();
+  });
+
   it('lists every open workspace and marks the default one', () => {
     const dir = createTempDir();
     const stateFile = join(dir, 'runtime-state.json');

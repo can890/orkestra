@@ -104,3 +104,120 @@ describe('adaptive routing', () => {
     ).toBe('local');
   });
 });
+
+describe('Huawei SSH projects with an authorized Mac', () => {
+  const huawei = {
+    ...mac,
+    cpuCores: 18,
+    cpuModel: 'Intel(R) Core(TM) Ultra 5 125H',
+    availableMemGb: 5,
+  };
+  const desktop = { host: mac, running: 0 };
+  const busy = { host: { ...mac, level: 'stressed' as const }, running: 0 };
+  it.each([
+    ['single', 'G4', 'mac', 'colab'],
+    ['single', 'V6E1', 'mac', 'local'],
+    ['single', 'L4', 'mac', 'local'],
+    ['build', 'G4', 'colab', 'colab'],
+    ['build', 'V6E1', 'colab', 'colab'],
+    ['build', 'V5E1', 'mac', 'local'],
+    ['parallel', 'G4', 'colab', 'colab'],
+    ['parallel', 'H100', 'mac', 'colab'],
+    ['parallel', 'A100_HM', 'mac', 'local'],
+    ['ray', 'V5E1', 'colab', 'colab'],
+    ['ray', 'A100', 'mac', 'local'],
+    ['gpu', 'L4', 'colab', 'colab'],
+    ['tpu', 'V6E1', 'colab', 'colab'],
+  ] as const)('ranks %s on %s', (kind, tier, ready, stressed) => {
+    const cloud = worker(tier, kind);
+    expect(chooseExecution(kind, 'hybrid', huawei, cloud, {}, desktop).target).toBe(ready);
+    expect(chooseExecution(kind, 'hybrid', huawei, cloud, {}, busy).target).toBe(stressed);
+  });
+  it('includes the Mac even with no Colab and leaves the source in control for special cases', () => {
+    expect(chooseExecution('single', 'hybrid', huawei, undefined, {}, desktop).target).toBe('mac');
+    expect(chooseExecution('single', 'hybrid', huawei, undefined, {}, busy).target).toBe('local');
+    expect(
+      chooseExecution('single', 'hybrid', huawei, undefined, {}, { ...desktop, running: 2 }).target
+    ).toBe('local');
+    expect(chooseExecution('build', 'off', huawei, worker('G4'), {}, desktop).target).toBe('local');
+    expect(chooseExecution('device', 'hybrid', huawei, worker('G4'), {}, desktop).target).toBe(
+      'local'
+    );
+    expect(chooseExecution('build', 'colab_all', huawei, undefined, {}, desktop).target).toBe(
+      'wait'
+    );
+    expect(chooseExecution('tpu', 'hybrid', huawei, undefined, {}, desktop).target).toBe('wait');
+    expect(
+      chooseExecution('build', 'hybrid', huawei, undefined, { memoryGb: 12 }, desktop).target
+    ).toBe('wait');
+    expect(
+      chooseExecution('build', 'hybrid', huawei, undefined, { memoryGb: 6 }, desktop).target
+    ).toBe('mac');
+  });
+  it('picks a faster ready slot over a busy Mac and respects the source RAM floor', () => {
+    expect(chooseExecution('build', 'hybrid', huawei, worker('H100'), {}, busy).target).toBe(
+      'colab'
+    );
+    expect(
+      chooseExecution('parallel', 'hybrid', huawei, worker('V5E1', 'parallel'), {}, busy).target
+    ).toBe('colab');
+    expect(
+      chooseExecution('build', 'hybrid', huawei, worker('A100_HM'), { memoryGb: 12 }, desktop)
+        .target
+    ).toBe('colab');
+  });
+
+  it('still compares Huawei to ready workers when a Mac executable is missing', () => {
+    const missing = { ...desktop, supported: false };
+    expect(
+      chooseExecution('single', 'hybrid', huawei, worker('G4', 'single'), {}, missing).target
+    ).toBe('colab');
+    expect(
+      chooseExecution('single', 'hybrid', huawei, worker('L4', 'single'), {}, missing).target
+    ).toBe('local');
+  });
+
+  it('uses actual timings and does not restart nearly finished work', () => {
+    const fast = worker('G4');
+    expect(
+      chooseExecution(
+        'build',
+        'hybrid',
+        huawei,
+        fast,
+        { localSeconds: 100, remainingSeconds: 14 },
+        desktop
+      ).target
+    ).toBe('local');
+    expect(
+      chooseExecution(
+        'build',
+        'hybrid',
+        huawei,
+        fast,
+        { localSeconds: 100, overheadSeconds: 80 },
+        desktop
+      ).target
+    ).toBe('mac');
+    expect(
+      chooseExecution(
+        'single',
+        'hybrid',
+        huawei,
+        undefined,
+        { localSeconds: 10 },
+        { ...desktop, overheadSeconds: 8 }
+      ).target
+    ).toBe('local');
+    expect(
+      chooseExecution(
+        'build',
+        'hybrid',
+        huawei,
+        { ...fast, measuredSeconds: 95 },
+        { localSeconds: 100 },
+        { ...desktop, measuredSeconds: 40 }
+      ).target
+    ).toBe('mac');
+  });
+});

@@ -10,11 +10,17 @@ export function createSshColabProjectHost(
   proxy: SshClientProxy,
   label: string
 ): ColabRemoteProjectHost {
+  const generation = proxy.client;
+  const checkConnection = () => {
+    if (!proxy.isConnected || proxy.client !== generation) {
+      throw new Error('SSH bağlantısı değişti. İşin durumunu kontrol edin.');
+    }
+  };
   return {
     id: `ssh:${proxy.connectionId}`,
     label,
     exec: async (command, options) => {
-      if (!proxy.isConnected) throw new Error(`${label} makinesine SSH bağlantısı yok.`);
+      checkConnection();
       const res = await proxy.execScript(command, {
         timeoutMs: options?.timeoutMs ?? 60_000,
         ...(options?.maxStdoutBytes !== undefined
@@ -23,7 +29,10 @@ export function createSshColabProjectHost(
       });
       return { code: res.exitCode, stdout: res.stdout, stderr: res.stderr };
     },
-    spawn: (command) => openSshProcess(proxy, label, command),
+    spawn: (command) => {
+      checkConnection();
+      return openSshProcess(proxy, label, command);
+    },
   };
 }
 
@@ -42,10 +51,15 @@ function openSshProcess(
         reject(error);
         return;
       }
+      if (!proxy.isConnected || proxy.client !== client) {
+        channel.close();
+        reject(new Error('SSH bağlantısı değişti.'));
+        return;
+      }
       let stderr = '';
       let exitCode: number | null = null;
       channel.stderr.on('data', (chunk: Buffer | string) => {
-        stderr += typeof chunk === 'string' ? chunk : chunk.toString('utf8');
+        stderr = (stderr + chunk.toString()).slice(-32_768);
       });
       channel.on('exit', (code: number | null) => {
         if (typeof code === 'number') exitCode = code;

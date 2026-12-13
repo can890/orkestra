@@ -128,7 +128,7 @@ function colabChildPreamble(hasTools, mode = 'hybrid') {
   }
   return [
     '[Sovra] Google Colab compute is ACTIVE (mode: hybrid). Run quick file reads/edits, codebase/file searches (rg, grep, fd, find), and tiny git commands (status, diff, log, show) locally (fast, near-zero load).',
-    'Keep short and single-threaded work on the project computer. Use colab_route or unpinned colab_project_run for parallel builds, tests and renders. If executed=false and target=local use the normal project shell once. If target=wait do other work. G4 then v6e CPUs are preferred for parallel builds. Pin a compatible NVIDIA workspace for CUDA. Never restart live work.',
+    'For authorized SSH projects such as Huawei, send all portable computation including single-thread tasks through unpinned colab_project_run. Keep edits and system changes on the source. On local projects keep short and single-threaded work on this computer. Use colab_route or unpinned colab_project_run for parallel builds, tests and renders. If executed=false and target=local use the normal project shell once. If target=wait do other work. G4 then v6e CPUs are preferred for parallel builds. Pin a compatible NVIDIA workspace for CUDA. Never restart live work.',
     hasTools
       ? 'Use the orkestra-colab MCP tools: colab_project_run with local_dir, colab_exec / colab_job_start for remote commands and colab_upload / colab_download for files. Run independent tasks in parallel and use background: true for commands over ~90s.'
       : 'You do not have the Colab tools in this run: do not run heavy commands yourself; finish the rest of the task and list in your final answer exactly which commands still need to run (the parent agent runs them on Colab).',

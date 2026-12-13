@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto';
+import { lstat, readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join, posix } from 'node:path';
 import { evaluateHostLoad, readHostLoadSnapshot } from '@orkestra/core/runtimes/acp/node';
@@ -84,6 +86,9 @@ function resolveOrkestraStateDir(env: NodeJS.ProcessEnv = process.env): string {
 export function createAgentToolsServices(deps: {
   scope: Scope;
   getSshProxy(connectionId: string): SshClientProxy | undefined;
+  getMacWorkerEndpoint?(
+    connectionId: string
+  ): Promise<{ id: string; host: string; port: number; username: string } | undefined>;
   previewServers: LoopbackForwardBackend;
   /** Genel "Bilgisayar kullanımı" ayarı (varsayılan kapalı). */
   isComputerUseEnabled(): Promise<boolean>;
@@ -202,6 +207,30 @@ export function createAgentToolsServices(deps: {
     logger: deps.logger,
     // Huawei gibi SSH makinelerindeki projeler de Mac üzerinden Colab'a aktarılır.
     getSshProxy: deps.getSshProxy,
+    // İzin Mac'te tutulur. Uzak sohbet adı, model beyanı veya komut parametresi yetki vermez.
+    allowMacWorker: async (id) => {
+      if (process.platform !== 'darwin' || !deps.getMacWorkerEndpoint) return false;
+      try {
+        const file = join(app.getPath('userData'), 'colab-mac-hosts.json');
+        const info = await lstat(file);
+        if (
+          !info.isFile() ||
+          info.uid !== process.getuid?.() ||
+          (info.mode & 0o077) !== 0 ||
+          info.size > 16384
+        )
+          return false;
+        const allowed: unknown = JSON.parse(await readFile(file, 'utf8'));
+        const endpoint = await deps.getMacWorkerEndpoint(id);
+        if (!endpoint || !Array.isArray(allowed)) return false;
+        const key = createHash('sha256')
+          .update(JSON.stringify([endpoint.id, endpoint.host, endpoint.port, endpoint.username]))
+          .digest('hex');
+        return allowed.includes(key);
+      } catch {
+        return false;
+      }
+    },
     // Yerel ve SSH proje bilgisayarlarında aynı yük ölçütlerini kullan.
     readHostLoad: (remote) => (remote ? evaluateHostLoad(remote) : readHostLoadSnapshot()),
     // Colab modelinde çalışan sohbetin kendi motorunu kapatmasını engellemek için.

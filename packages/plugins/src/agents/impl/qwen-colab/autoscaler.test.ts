@@ -443,6 +443,54 @@ describe('Colab autoscaler routing, burst launch, project deps & idle reaper', (
     expect(triggerBurst).not.toHaveBeenCalled();
   });
 
+  it('can use a trusted Mac while waiting and never picks a TPU for a GPU task', () => {
+    const l4 = slot({ id: 'l', session: 'l', machine: 'L4', hardware: hw({ cpuCores: 12 }) });
+    const g4 = slot({ id: 'g', session: 'g', machine: 'G4', hardware: hw({ cpuCores: 48 }) });
+    const v6 = slot({ id: 'v', session: 'v', machine: 'V6E1', hardware: hw({ cpuCores: 44 }) });
+    let slots: ColabWorkSlotStatus[] = [];
+    const deps = {
+      readWorkSlots: () => ({ defaultId: 'l', slots }),
+      getMainStatus: () => ({ activeSession: false }) as never,
+      getMainSession: () => 'main',
+      getMuxPressureAt: () => null,
+      resolveDefaultTarget: () => ({ session: 'l', colabBin: 'colab' }),
+      getComputeConfig: () => ({
+        autoOffloadEnabled: true,
+        autoScaleEnabled: false,
+        computeIdleTimeoutMinutes: 120,
+        aiIdleTimeoutMinutes: 120,
+      }),
+    };
+    const projectHost = {
+      level: 'healthy' as const,
+      cpuCores: 18,
+      cpuModel: 'Intel(R) Core(TM) Ultra 5 125H',
+      loadPerCore: 0.2,
+      availableMemGb: 5,
+    };
+    const mac = { host: { ...projectHost, cpuCores: 10, cpuModel: 'Apple M5' }, running: 0 };
+    const route = (command: string) =>
+      resolveAutoScaledColabTarget({ command, projectHost, mac, deps }).route;
+    expect(route('python3 check.py')?.target).toBe('mac');
+    slots = [l4, { ...g4, active: false, phase: 'starting' }];
+    expect(route('cargo build')?.target).toBe('mac');
+    slots = [l4, v6, g4];
+    expect(route('pnpm build')).toMatchObject({ target: 'colab', session: 'g' });
+    expect(route('cargo build -j1')?.target).toBe('mac');
+    slots = [v6];
+    expect(route('rtrace -n 16 scene.oct')?.session).toBe('v');
+    expect(route('torchrun train.py')?.target).toBe('wait');
+    expect(
+      resolveAutoScaledColabTarget({
+        command: 'git status',
+        sourceOnly: true,
+        projectHost,
+        mac,
+        deps,
+      }).route?.target
+    ).toBe('local');
+  });
+
   it('installs project dependencies once on a fresh auto-scaled worker for JS commands only', async () => {
     writeColabWorkSlotStatus(
       slot({ id: 'sovra-yedek-1', session: 'sovra-yedek-1', autoScaled: true }),

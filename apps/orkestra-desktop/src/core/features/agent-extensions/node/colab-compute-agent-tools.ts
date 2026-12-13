@@ -9,6 +9,7 @@
  */
 
 import { randomBytes } from 'node:crypto';
+import { posix } from 'node:path';
 import { sshConnectionIdOf } from '@orkestra/core/primitives/host/api';
 import {
   COLAB_MAIN_MEDIA_ROLE_MESSAGE,
@@ -20,6 +21,8 @@ import {
   getColabJobStatus,
   getColabQwenStatus,
   refreshColabQwenStatus,
+  runMacProject,
+  supportsMacWorker,
   runProjectOnColab,
   startColabAiEngine,
   startColabComputeVm,
@@ -72,6 +75,7 @@ import {
   readRouteTiming,
   type ReadColabHostLoad,
 } from './colab-host-profile';
+import { ColabMacJobs, needsSourceComputer } from './colab-mac-jobs';
 import { createSshColabProjectHost } from './colab-remote-host';
 
 export const COLAB_MCP_SERVER_NAME = 'orkestra-colab';
@@ -122,8 +126,8 @@ const COLAB_COMPUTE_INSTRUCTIONS = [
   'Google Colab remote compute tools (`orkestra-colab`).',
   '- HYBRID ROUTING DEFAULT (`offloadMode: "hybrid"`): whenever a Colab VM is active (`activeSession: true`, `running` or `compute_only`), split work for maximum speed and host protection:',
   '  - FAST LOCAL: file edits/reads with your normal file tools, codebase searches (`rg`, `grep`, `fd`, `find`), tiny `git` commands (`status`, `diff`, `log`, `commit`, `branch`), and device-only operations (macOS code signing/packaging, opening apps, USB/phone/device access, keychain/secrets).',
-  '  - Use colab_project_run without workspace for each independent project step. It compares the real project host with ready workers. If executed=false and target=local, run it once with your native shell on that host using normal approvals. A wait result means no suitable worker yet. Never treat either as command output.',
-  '  - For other tasks, check colab_route before uploading. Prefer local single-threaded work. Parallel builds and CPU ray tracing prefer G4 then TPU v6e host CPUs. When the host is busy, consider ready H100, v5e, A100 and L4 workers. Do not run CUDA on TPUs. Never wait for a faster slot if useful local work is possible.',
+  '  - Use colab_project_run without workspace for each independent project step. For authorized SSH projects including Huawei, send even single-threaded tasks through colab_project_run. It compares the SSH host, Mac and ready Colab workers. If executed=false and target=local, run it once with your native shell on that host using normal approvals. A wait result means no suitable worker yet. Never treat either as command output.',
+  '  - For other tasks, check colab_route before uploading. For an authorized SSH project use colab_project_run even without Colab. If colab_route selects mac use colab_project_run without workspace. Parallel builds and CPU ray tracing prefer G4 then TPU v6e host CPUs. When the host is busy, consider ready H100, v5e, A100 and L4 workers. Do not run CUDA on TPUs. Never wait for a faster slot if useful local work is possible.',
   '  - Only move unstarted tests, frames or other independent work. Check colab_route with local_seconds (full run), remaining_seconds and overhead_seconds before any safe restart. Never duplicate side effects or stop a live job automatically.',
   '  - STRICT `colab_all` MODE: if `offloadMode` is set to `"colab_all"`, run ALL shell commands on Colab (only normal file edits/reads, tiny git status/diff/log/commit, and device-only ops stay local).',
   '- `colab_project_run` uploads only changed files and never sends git-ignored folders (node_modules, build output); install dependencies on Colab inside the project copy (they persist until the VM stops). Bring outputs back with its `download` option or `colab_download`.',
@@ -199,7 +203,7 @@ const BASE_COLAB_COMPUTE_TOOLS = [
   {
     name: 'colab_route',
     description:
-      'Plan one workload on the real project host or a compatible ready Colab workspace. Never runs the command, moves a running process or uploads files. Recheck at safe task boundaries. Pass remaining_seconds to compare continuing against a full restart. Only prepare=true may warm a compatible worker if automatic scaling is enabled.',
+      'Compare the project host, authorized Mac and ready Colab workspaces. Never runs the command, moves a running process or uploads files. Recheck at safe task boundaries. Pass remaining_seconds to compare continuing against a full restart. Only prepare=true may warm a compatible worker if automatic scaling is enabled.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -230,7 +234,7 @@ const BASE_COLAB_COMPUTE_TOOLS = [
   {
     name: 'colab_project_run',
     description:
-      'Automatically choose the project computer or a compatible Colab workspace. A local decision returns executed=false without uploading anything. Then run the command with the normal project shell and its permissions. A wait decision means no compatible worker is ready. To force remote execution pin an open workspace. Remote runs sync changed files, support parallel jobs, background and download. Use background for commands over 90s.',
+      'Automatically compare the project computer, an authorized Mac and compatible Colab workers. Mac jobs run offline in an isolated temporary project copy. Use relative paths, request new result files in download and poll mac- job ids via colab_job_status. Keep source edits and system operations on the original host. A local decision returns executed=false without uploading anything. Then run the command with the normal project shell and its permissions. A wait decision means no compatible worker is ready. To force remote execution pin an open workspace. Remote runs sync changed files, support parallel jobs, background and download. Use background for commands over 90s.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -705,6 +709,8 @@ export type ColabComputeActions = {
     patch: Partial<ColabComputeConfig>
   ) => ColabQwenStatus | Promise<ColabQwenStatus>;
   runProjectOnColab: typeof runProjectOnColab;
+  runMacProject: typeof runMacProject;
+  supportsMacWorker: typeof supportsMacWorker;
   execOnColab: (opts: {
     command?: string;
     script?: string;
@@ -782,6 +788,8 @@ const DEFAULT_COLAB_ACTIONS: ColabComputeActions = {
   listColabWorkspaceJobs,
   updateColabComputeConfig,
   execOnColab,
+  runMacProject,
+  supportsMacWorker,
   runProjectOnColab,
   startColabJob,
   getColabJobStatus,
@@ -808,6 +816,7 @@ export type ColabComputeAgentToolsDeps = {
   getSshProxy?: (connectionId: string) => SshClientProxy | undefined;
   /** Proje makinesinin anlık CPU/RAM yükünü okur (`colab_status` içine eklenir). */
   readHostLoad?: ReadColabHostLoad;
+  allowMacWorker?: (connectionId: string) => Promise<boolean>;
 };
 
 /** Colab'daki yapay zekâ modelinde (llama-server) çalışan sağlayıcı. */
@@ -830,6 +839,8 @@ export class ColabComputeAgentTools implements ConversationMcpServerProvider {
   private readonly unregister: () => void;
   /** Sohbet kimliği -> SSH bağlantısı (yalnızca uzak makinede çalışan sohbetler). */
   private readonly remoteConnections = new Map<string, string>();
+  private readonly roots = new Map<string, string>();
+  private readonly macJobs = new ColabMacJobs();
   /** SSH bağlantısı -> makine adı (ör. "huawei"). */
   private readonly history = new ColabRunHistory();
   // Komut başlamadan, eşitleme sürerken de eşzamanlı işler aynı alana yığılmasın.
@@ -850,6 +861,10 @@ export class ColabComputeAgentTools implements ConversationMcpServerProvider {
     const connectionId = sshConnectionIdOf(context.host);
     if (connectionId) this.remoteConnections.set(context.conversationId, connectionId);
     else this.remoteConnections.delete(context.conversationId);
+    this.roots.delete(context.conversationId);
+    if (connectionId && context.workspacePath && posix.isAbsolute(context.workspacePath)) {
+      this.roots.set(context.conversationId, posix.normalize(context.workspacePath));
+    }
     const server = await this.deps.tools.bridgeServer({
       name: COLAB_MCP_SERVER_NAME,
       host: context.host,
@@ -865,6 +880,8 @@ export class ColabComputeAgentTools implements ConversationMcpServerProvider {
     this.tokens.clear();
     this.convByToken.clear();
     this.remoteConnections.clear();
+    this.roots.clear();
+    this.macJobs.dispose();
     this.hostLabels.clear();
   }
 
@@ -959,7 +976,9 @@ export class ColabComputeAgentTools implements ConversationMcpServerProvider {
             if (seconds.error || !seconds.value) return failure('Invalid last_local_seconds.');
             this.history.record(key, 'local', seconds.value);
           }
-          return jsonText(await this.planRun(host, key, command, args, args.prepare === true));
+          return jsonText(
+            await this.planRun(conversationId, host, key, command, args, args.prepare === true)
+          );
         }
         case 'colab_project_run':
           return await this.runProject(conversationId, args);
@@ -968,9 +987,9 @@ export class ColabComputeAgentTools implements ConversationMcpServerProvider {
         case 'colab_job_start':
           return await this.runJobStart(args);
         case 'colab_job_status':
-          return await this.runJobStatus(args);
+          return await this.runJobStatus(conversationId, args);
         case 'colab_job_stop':
-          return await this.runJobStop(args);
+          return await this.runJobStop(conversationId, args);
         case 'colab_upload':
           return await this.runUpload(conversationId, args);
         case 'colab_download':
@@ -991,7 +1010,37 @@ export class ColabComputeAgentTools implements ConversationMcpServerProvider {
     }
   }
 
+  private async macWorkspace(
+    conversationId: string,
+    host: ColabRemoteProjectHost | null,
+    dir?: string
+  ) {
+    const id = this.remoteConnections.get(conversationId);
+    const root = this.roots.get(conversationId);
+    if (
+      !id ||
+      !root ||
+      root === '/' ||
+      !host ||
+      host.id !== 'ssh:' + id ||
+      !this.deps.allowMacWorker ||
+      !this.actions.supportsMacWorker() ||
+      !(await this.deps.allowMacWorker(id))
+    )
+      return undefined;
+    if (
+      dir &&
+      (!posix.isAbsolute(dir) ||
+        dir.split('/').includes('..') ||
+        (posix.normalize(dir) !== root &&
+          !posix.normalize(dir).startsWith(root.replace(/\/$/, '') + '/')))
+    )
+      return undefined;
+    return root;
+  }
+
   private async planRun(
+    conversationId: string,
     host: ColabRemoteProjectHost | null,
     key: string,
     command: string,
@@ -1002,9 +1051,26 @@ export class ColabComputeAgentTools implements ConversationMcpServerProvider {
     const timing = readRouteTiming(args);
     const learned = this.history.read(key, 'local');
     if (timing.localSeconds === undefined && learned !== undefined) timing.localSeconds = learned;
+    const [projectHost, macRoot] = await Promise.all([
+      readProjectHostLoad(host, this.deps.readHostLoad),
+      this.macWorkspace(conversationId, host, readOptionalNonEmptyString(args.local_dir)),
+    ]);
+    const desktop = macRoot ? await readProjectHostLoad(null, this.deps.readHostLoad) : null;
     const plan = this.actions.resolveAutoScaledColabTarget({
       command,
-      projectHost: await readProjectHostLoad(host, this.deps.readHostLoad),
+      projectHost,
+      sourceOnly: !!host && needsSourceComputer(command),
+      ...(desktop
+        ? {
+            mac: {
+              host: desktop,
+              supported: this.actions.supportsMacWorker(command),
+              running: this.macJobs.running + (this.reservations.get('mac') ?? 0),
+              measuredSeconds: this.history.read(key, 'mac'),
+              overheadSeconds: this.history.read(key, 'overhead:mac'),
+            },
+          }
+        : {}),
       triggerScale: prepare,
       preparing: this.reservations,
       timing,
@@ -1024,12 +1090,16 @@ export class ColabComputeAgentTools implements ConversationMcpServerProvider {
     if (reserve && route.target === 'colab' && route.session) {
       this.reservations.set(route.session, (this.reservations.get(route.session) ?? 0) + 1);
     }
+    if (reserve && route.target === 'mac')
+      this.reservations.set('mac', (this.reservations.get('mac') ?? 0) + 1);
     const next =
-      route.target === 'local'
-        ? 'Use the native shell on the project computer with its normal permissions. Recheck before the next independent step.'
-        : route.target === 'wait'
-          ? 'No compatible worker is ready. Continue other independent work. Do not substitute an incompatible accelerator.'
-          : 'Use the selected Colab session for this step. Do not restart or stop an existing job.';
+      route.target === 'mac'
+        ? 'Run colab_project_run without workspace from this SSH project. Use relative paths. Only requested new outputs are returned.'
+        : route.target === 'local'
+          ? 'Use the native shell on the project computer with its normal permissions. Recheck before the next independent step.'
+          : route.target === 'wait'
+            ? 'No compatible worker is ready. Continue other independent work. Do not substitute an incompatible accelerator.'
+            : 'Use the selected Colab session for this step. Do not restart or stop an existing job.';
     return { ...route, executed: false, preparing: plan.triggeredScale, next };
   }
 
@@ -1041,14 +1111,15 @@ export class ColabComputeAgentTools implements ConversationMcpServerProvider {
     const status = refresh
       ? await this.actions.refreshColabQwenStatus()
       : await this.actions.getColabQwenStatus();
-    const hostLoad = await readProjectHostLoad(
-      await this.remoteHostFor(conversationId),
-      this.deps.readHostLoad
-    );
+    const host = await this.remoteHostFor(conversationId);
+    const hostLoad = await readProjectHostLoad(host, this.deps.readHostLoad);
+    const mac = await this.macWorkspace(conversationId, host);
+    const macHostLoad = mac ? await readProjectHostLoad(null, this.deps.readHostLoad) : null;
     return jsonText({
       ...status,
       offloadMode: status.offloadMode ?? (status.autoOffloadEnabled ? 'hybrid' : 'off'),
       hostLoad,
+      ...(host ? { macHostLoad, macWorkerAvailable: !!macHostLoad } : {}),
       workSlot: this.actions.getColabWorkSlotStatus(),
       workSlots: this.actions.listColabWorkSlots(),
       defaultWorkSlotId:
@@ -1100,6 +1171,7 @@ export class ColabComputeAgentTools implements ConversationMcpServerProvider {
     let routing: WorkRoute | undefined;
     if (!workspace.session) {
       const plan = await this.planRun(
+        conversationId,
         host,
         key,
         commandWithDeviceHint(command, envResult.value),
@@ -1107,6 +1179,49 @@ export class ColabComputeAgentTools implements ConversationMcpServerProvider {
         true,
         true
       );
+      if (plan.target === 'mac') {
+        let task: ReturnType<ColabMacJobs['run']>;
+        try {
+          const root = await this.macWorkspace(conversationId, host, localDir);
+          if (!host || !root) return failure('Mac çalışma izni veya proje bağlantısı değişti.');
+          const macRoute: WorkRoute = { target: 'mac', kind: plan.kind, reason: plan.reason };
+          const execute = async (signal: AbortSignal) => {
+            const started = Date.now();
+            const outcome = await this.actions.runMacProject({
+              host,
+              root,
+              localDir,
+              command,
+              signal,
+              ...(Array.isArray(download) ? { download: download as string[] } : {}),
+              ...(envResult.value ? { env: envResult.value } : {}),
+              ...(timeoutResult.value ? { timeoutSec: timeoutResult.value } : {}),
+            });
+            if (outcome.result.ok && !outcome.downloads.some((entry) => !entry.ok)) {
+              this.history.record(key, 'mac', outcome.result.durationMs / 1000);
+              this.history.record(
+                key,
+                'overhead:mac',
+                (Date.now() - started - outcome.result.durationMs) / 1000
+              );
+            }
+            return outcome;
+          };
+          if (args.background === true) {
+            return jsonText({
+              routing: macRoute,
+              job: this.macJobs.start(conversationId, label, execute),
+            });
+          }
+          task = this.macJobs.run(execute);
+        } finally {
+          this.releaseReservation('mac');
+        }
+        return jsonText({
+          ...(await task),
+          routing: { target: 'mac', kind: plan.kind, reason: plan.reason },
+        });
+      }
       if (plan.target !== 'colab' || !plan.session) return jsonText(plan);
       workspace.session = plan.session;
       routing = {
@@ -1142,12 +1257,14 @@ export class ColabComputeAgentTools implements ConversationMcpServerProvider {
       }
       return jsonText(routing ? { ...result, routing } : result);
     } finally {
-      if (routing) {
-        const remaining = (this.reservations.get(session) ?? 1) - 1;
-        if (remaining > 0) this.reservations.set(session, remaining);
-        else this.reservations.delete(session);
-      }
+      if (routing) this.releaseReservation(session);
     }
+  }
+
+  private releaseReservation(session: string) {
+    const remaining = (this.reservations.get(session) ?? 1) - 1;
+    if (remaining > 0) this.reservations.set(session, remaining);
+    else this.reservations.delete(session);
   }
 
   private async runExec(args: Record<string, unknown>): Promise<AgentToolCallResult> {
@@ -1215,12 +1332,23 @@ export class ColabComputeAgentTools implements ConversationMcpServerProvider {
     return jsonText(result);
   }
 
-  private async runJobStatus(args: Record<string, unknown>): Promise<AgentToolCallResult> {
+  private async runJobStatus(
+    conversationId: string,
+    args: Record<string, unknown>
+  ): Promise<AgentToolCallResult> {
     const jobId = readOptionalNonEmptyString(args.job_id);
     const tailResult = readOptionalPositiveInt(args.tail_lines, 'tail_lines');
     if (tailResult.error) return failure(tailResult.error);
+    if (jobId?.startsWith('mac-') || args.workspace === 'mac')
+      return jsonText(this.macJobs.status(conversationId, jobId, tailResult.value));
     if (readOptionalNonEmptyString(args.workspace)?.toLowerCase() === 'all') {
-      return jsonText(await this.actions.listColabWorkspaceJobs());
+      const cloud = await this.actions.listColabWorkspaceJobs();
+      const mac = this.macJobs.status(conversationId);
+      return jsonText(
+        mac.jobs.length && Array.isArray(cloud)
+          ? [...cloud, { workspaceId: 'mac', label: 'Mac', ...mac }]
+          : cloud
+      );
     }
     const workspace = this.readWorkspace(args);
     if (workspace.error) return failure(workspace.error);
@@ -1232,11 +1360,15 @@ export class ColabComputeAgentTools implements ConversationMcpServerProvider {
     return jsonText(result);
   }
 
-  private async runJobStop(args: Record<string, unknown>): Promise<AgentToolCallResult> {
+  private async runJobStop(
+    conversationId: string,
+    args: Record<string, unknown>
+  ): Promise<AgentToolCallResult> {
     const jobId = readOptionalNonEmptyString(args.job_id);
     if (!jobId) {
       return failure('Parameter "job_id" must be a non-empty string.');
     }
+    if (jobId.startsWith('mac-')) return jsonText(this.macJobs.stop(conversationId, jobId));
     const workspace = this.readWorkspace(args);
     if (workspace.error) return failure(workspace.error);
     const result = workspace.session

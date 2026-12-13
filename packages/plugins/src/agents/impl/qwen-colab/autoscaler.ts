@@ -13,6 +13,7 @@ import {
   CPU_BURST_ORDER,
   isCompatibleWorker,
   machineSpeed,
+  type MacWorker,
   type ProjectHostProfile,
   type RouteTiming,
   type WorkRoute,
@@ -531,6 +532,9 @@ export interface ResolveAutoScaledTargetOptions {
   triggerScale?: boolean;
   /** Yalnızca hibrit planlamada kullanılır. Açıkça istenen uzak komut yerelde yürütülmez. */
   projectHost?: ProjectHostProfile | null;
+  /** Bağlantı izni ve yük ölçümü doğrulanmış ikinci bilgisayar. */
+  mac?: MacWorker;
+  sourceOnly?: boolean;
   timing?: RouteTiming;
   measured?: (session: string) => number | undefined;
   preparing?: ReadonlyMap<string, number>;
@@ -600,6 +604,20 @@ export function resolveAutoScaledColabTarget(
   const config = getConfig();
   const mode = config.autoOffloadEnabled === false ? 'off' : (config.offloadMode ?? 'hybrid');
   const kind = commandWorkload(options.command);
+  if (hybridPlan && options.sourceOnly && mode === 'hybrid') {
+    return {
+      session: defaultTarget.session,
+      autoRouted: false,
+      autoScaledSlot: false,
+      triggeredScale: false,
+      bottleneckReason: null,
+      route: {
+        target: 'local',
+        kind,
+        reason: 'Bu komut projenin kendi dosyalarını veya sistemini gerektiriyor.',
+      },
+    };
+  }
   const adaptive = mode !== 'off' && kind !== 'device' && kind !== 'single';
   const enabled =
     mode !== 'off' && config.autoScaleEnabled !== false && options.triggerScale !== false;
@@ -646,7 +664,7 @@ export function resolveAutoScaledColabTarget(
     usable,
     inFlightOpsBySession,
     inFlightHeavyBySession,
-    adaptive ? kind : undefined
+    adaptive || (options.mac && kind === 'single') ? kind : undefined
   );
   // Aynı işi daha önce çalıştırmış iki makine arasında gözlenen toplam süre belirleyici.
   // Yeni makineyi, daha önce ölçüm yok diye hiç değerlendirmeden eleme.
@@ -680,7 +698,7 @@ export function resolveAutoScaledColabTarget(
       }
     : undefined;
   const route = hybridPlan
-    ? chooseExecution(kind, mode, options.projectHost ?? null, worker, options.timing)
+    ? chooseExecution(kind, mode, options.projectHost ?? null, worker, options.timing, options.mac)
     : undefined;
   const order = burstOrder(kind);
   const open = state.slots.filter((s) => s.active || s.phase === 'starting');
@@ -762,7 +780,8 @@ export function resolveAutoScaledColabTarget(
           mode,
           options.projectHost ?? null,
           { machine: tier, session: '', speed },
-          options.timing
+          options.timing,
+          options.mac
         ).target === 'colab'
       );
     });

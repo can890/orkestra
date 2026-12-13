@@ -167,7 +167,19 @@ export {
   type ColabBottleneckSignals,
 } from './impl/qwen-colab/autoscaler';
 
-export type { ProjectHostProfile, RouteTiming, WorkRoute } from './impl/qwen-colab/compute-speed';
+export {
+  runMacProject,
+  supportsMacWorker,
+  type MacProjectRequest,
+  type MacProjectResult,
+} from './impl/qwen-colab/mac-project';
+
+export type {
+  MacWorker,
+  ProjectHostProfile,
+  RouteTiming,
+  WorkRoute,
+} from './impl/qwen-colab/compute-speed';
 
 export { asAgentProviderId } from './types';
 export type { AgentProviderId } from './types';
