@@ -1309,3 +1309,140 @@ describe('extended smart home capabilities (kedi ağırlık geçmişi, hava temi
     expect(feederInspect.summary).toContain('1 porsiyon mama verildi');
   });
 });
+
+describe('oturum bekçisi (bağlantılar ertesi gün kopmasın)', () => {
+  let tempDir: string;
+
+  beforeEach(async () => {
+    tempDir = await mkdtemp(join(tmpdir(), 'sovra-keepalive-'));
+  });
+
+  afterEach(async () => {
+    await rm(tempDir, { recursive: true, force: true });
+  });
+
+  it('süresi yaklaşan Smart Life oturumunu eski erişim anahtarını göndermeden yeniler ve kaydeder', async () => {
+    const storePath = join(tempDir, 'smart-home.json');
+    const now = Date.now();
+    await writeFile(
+      storePath,
+      JSON.stringify({
+        version: 1,
+        smartLife: {
+          userCode: 'TESTCODE',
+          terminalId: 'term-1',
+          endpoint: 'https://apigw.tuyaeu.com',
+          accessToken: 'eski-erisim',
+          refreshToken: 'yenileme-1',
+          expireTimeMs: now + 5 * 60_000,
+          uid: 'uid-1',
+          updatedAt: now,
+          devices: [{ id: 'dev-1', name: 'Kedi', category: 'msp', kind: 'cat_litter_box', functions: [] }],
+        },
+      })
+    );
+    const seen: Array<{ url: string; token: string | null }> = [];
+    const fetchFn = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input);
+      const headers = new Headers(init?.headers);
+      seen.push({ url, token: headers.get('X-token') });
+      if (url.includes('/v1.0/m/token/')) {
+        return new Response(
+          JSON.stringify({
+            success: true,
+            result: { accessToken: 'yeni-erisim', refreshToken: 'yenileme-2', expireTime: 7200, uid: 'uid-1' },
+          }),
+          { status: 200 }
+        );
+      }
+      return new Response(JSON.stringify({ success: true, result: [] }), { status: 200 });
+    });
+    const controller = new HeySovraSmartHomeController({ storePath, fetchFn: fetchFn as typeof fetch });
+
+    await controller.keepSessionsAlive();
+
+    const refreshCall = seen.find((c) => c.url.includes('/v1.0/m/token/yenileme-1'));
+    expect(refreshCall).toBeDefined();
+    expect(refreshCall?.token).toBeNull();
+    const saved = JSON.parse(await readFile(storePath, 'utf8')) as {
+      smartLife: { accessToken: string; refreshToken: string; expireTimeMs: number };
+    };
+    expect(saved.smartLife.accessToken).toBe('yeni-erisim');
+    expect(saved.smartLife.refreshToken).toBe('yenileme-2');
+    expect(saved.smartLife.expireTimeMs).toBeGreaterThan(now + 60 * 60_000);
+  });
+
+  it('süresi dolmamış Smart Life oturumuna dokunmaz', async () => {
+    const storePath = join(tempDir, 'smart-home.json');
+    await writeFile(
+      storePath,
+      JSON.stringify({
+        version: 1,
+        smartLife: {
+          userCode: 'T',
+          terminalId: 't',
+          endpoint: 'https://apigw.tuyaeu.com',
+          accessToken: 'a',
+          refreshToken: 'r',
+          expireTimeMs: Date.now() + 90 * 60_000,
+          uid: 'u',
+          updatedAt: Date.now(),
+          devices: [],
+        },
+      })
+    );
+    const fetchFn = vi.fn(async () => new Response('{}', { status: 200 }));
+    const controller = new HeySovraSmartHomeController({ storePath, fetchFn: fetchFn as typeof fetch });
+    await controller.keepSessionsAlive();
+    expect(fetchFn).not.toHaveBeenCalled();
+  });
+
+  it('hOn kimlik jetonunu yenileme anahtarı ve oturum kimliğiyle tazeler', async () => {
+    const storePath = join(tempDir, 'smart-home.json');
+    const now = Date.now();
+    await writeFile(
+      storePath,
+      JSON.stringify({
+        version: 1,
+        haierHon: {
+          email: 'a@b.c',
+          mobileId: 'sovra-1',
+          devices: [],
+          sessionId: 'oturum-1',
+          codeVerifier: 'dogrulayici',
+          idToken: 'eski-kimlik',
+          accessToken: 'eski-erisim',
+          refreshToken: 'hon-yenileme',
+          cognitoToken: 'eski-cognito',
+          tokenObtainedAtMs: now - 9 * 3_600_000,
+          updatedAt: now,
+        },
+      })
+    );
+    const bodies: Array<{ url: string; body: unknown }> = [];
+    const fetchFn = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input);
+      bodies.push({ url, body: init?.body ? JSON.parse(String(init.body)) : null });
+      if (url.endsWith('/ciam/refresh')) {
+        return new Response(
+          JSON.stringify({ tokens: { id_token: 'yeni-kimlik', access_token: 'yeni-erisim', cognito_token: 'yeni-cognito' } }),
+          { status: 200 }
+        );
+      }
+      return new Response('{}', { status: 401 });
+    });
+    const controller = new HeySovraSmartHomeController({ storePath, fetchFn: fetchFn as typeof fetch });
+
+    await controller.keepSessionsAlive();
+
+    const refresh = bodies.find((b) => b.url.endsWith('/ciam/refresh'));
+    expect(refresh?.body).toEqual({ refresh_token: 'hon-yenileme', session_id: 'oturum-1' });
+    const saved = JSON.parse(await readFile(storePath, 'utf8')) as {
+      haierHon: { idToken: string; cognitoToken: string; refreshToken: string; tokenObtainedAtMs: number };
+    };
+    expect(saved.haierHon.idToken).toBe('yeni-kimlik');
+    expect(saved.haierHon.cognitoToken).toBe('yeni-cognito');
+    expect(saved.haierHon.refreshToken).toBe('hon-yenileme');
+    expect(saved.haierHon.tokenObtainedAtMs).toBeGreaterThanOrEqual(now);
+  });
+});

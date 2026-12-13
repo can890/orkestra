@@ -467,6 +467,10 @@ const SMARTTHINGS_API_BASE = 'https://api.smartthings.com/v1';
 const SMARTTHINGS_OAUTH_TOKEN_URL = 'https://api.smartthings.com/oauth/token';
 
 const HAIER_HON_API_URL = 'https://api-iot.he.services';
+/** Smart Life erişim anahtarı bu kadar süre kala yenilenir. */
+const TUYA_REFRESH_MARGIN_MS = 10 * 60_000;
+/** Oturum bekçisinin bakma aralığı. */
+const SESSION_KEEP_ALIVE_INTERVAL_MS = 5 * 60_000;
 const HAIER_HON_API_KEY = 'GRCqFhC6Gk@ikWXm1RmnSmX1cm,MxY-configuration';
 const HAIER_HON_APP_VERSION = '2.27.9';
 
@@ -1299,6 +1303,7 @@ export class HeySovraSmartHomeController {
   private readonly qrSessions = new Map<string, SmartHomeQrSession>();
   private readonly googleOAuthSessions = new Map<string, GoogleHomeOAuthSession>();
   private tuyaRefreshInFlight: Promise<StoredSmartLifeConfig> | null = null;
+  private keepAliveTimer: ReturnType<typeof setInterval> | null = null;
   private haierRefreshInFlight: Promise<StoredHaierHonConfig> | null = null;
   private tuyaMq: TuyaSharingMqClient | null = null;
   private readonly haierProgramsCache = new Map<
@@ -1335,6 +1340,7 @@ export class HeySovraSmartHomeController {
    * `~/.sovra/smart-home-history.json` içine yazar.
    */
   startLiveTracking(): void {
+    this.startSessionKeepAlive();
     if (this.tuyaMq) return;
     this.tuyaMq = new TuyaSharingMqClient({
       logger: this.logger,
@@ -1349,7 +1355,50 @@ export class HeySovraSmartHomeController {
     this.tuyaMq.start();
   }
 
+  /**
+   * Bağlantılar ertesi gün kopmasın: Smart Life erişim anahtarı ~2 saatte, hOn kimlik jetonu
+   * ~8 saatte doluyor. Kullanılmasa da süresi dolmadan tazele; yedek anahtarlar böylece canlı kalır.
+   */
+  private startSessionKeepAlive(): void {
+    if (this.keepAliveTimer) return;
+    const tick = (): void => {
+      void this.keepSessionsAlive().catch(() => undefined);
+    };
+    this.keepAliveTimer = setInterval(tick, SESSION_KEEP_ALIVE_INTERVAL_MS);
+    this.keepAliveTimer.unref?.();
+    const first = setTimeout(tick, 30_000);
+    first.unref?.();
+  }
+
+  /** Süresi yaklaşan oturumları yeniler; hatalar yalnız günlüğe yazılır. */
+  async keepSessionsAlive(): Promise<void> {
+    const cfg = await this.loadConfig();
+    const sl = cfg.smartLife;
+    if (sl?.refreshToken && sl.expireTimeMs - TUYA_REFRESH_MARGIN_MS <= this.now()) {
+      try {
+        await this.tuyaRequest(sl, 'GET', '/v1.0/m/life/users/homes');
+      } catch (error) {
+        this.logger?.warn('Akıllı ev: Smart Life oturumu tazelenemedi', {
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+    }
+    if (cfg.haierHon) {
+      try {
+        await this.ensureHaierTokens(cfg.haierHon);
+      } catch (error) {
+        this.logger?.warn('Akıllı ev: hOn oturumu tazelenemedi', {
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+    }
+  }
+
   dispose(): void {
+    if (this.keepAliveTimer) {
+      clearInterval(this.keepAliveTimer);
+      this.keepAliveTimer = null;
+    }
     if (this.tuyaMq) {
       this.tuyaMq.stop();
       this.tuyaMq = null;
@@ -2045,14 +2094,16 @@ export class HeySovraSmartHomeController {
     skipRefresh = false
   ): Promise<{ result: unknown; updatedCfg: StoredSmartLifeConfig }> {
     let activeCfg = cfg;
-    if (!skipRefresh && activeCfg.expireTimeMs - 60_000 <= this.now()) {
+    if (!skipRefresh && activeCfg.expireTimeMs - TUYA_REFRESH_MARGIN_MS <= this.now()) {
       // Eşzamanlı çağrıların tek kullanımlık refresh token'ı yarışla bozmasını engelle.
       if (!this.tuyaRefreshInFlight) {
         this.tuyaRefreshInFlight = (async () => {
           const latest = (await this.loadConfig()).smartLife ?? activeCfg;
-          if (latest.expireTimeMs - 60_000 > this.now()) return latest;
+          if (latest.expireTimeMs - TUYA_REFRESH_MARGIN_MS > this.now()) return latest;
+          // Resmi Tuya paylaşım kütüphanesi gibi: yenileme isteğinde süresi dolmuş erişim anahtarı
+          // gönderilmez. Gönderilirse Tuya yenilemeyi reddediyor ve bağlantı ertesi gün kopuyordu.
           const refreshed = await this.tuyaRequest(
-            latest,
+            { ...latest, accessToken: '' },
             'GET',
             `/v1.0/m/token/${encodeURIComponent(latest.refreshToken)}`,
             undefined,
@@ -2383,7 +2434,7 @@ export class HeySovraSmartHomeController {
   private async authenticateHaierHon(
     email: string,
     password: string | undefined,
-    existing?: { sessionId?: string; codeVerifier?: string }
+    existing?: { sessionId?: string; codeVerifier?: string; refreshToken?: string }
   ): Promise<{
     sessionId: string;
     codeVerifier: string;
@@ -2424,6 +2475,38 @@ export class HeySovraSmartHomeController {
         cognitoToken: t.cognito_token,
       };
     };
+
+    // Kalıcı yenileme: kimlik jetonu ~8 saatte doluyor. hOn uygulaması gibi yenileme anahtarı +
+    // oturum kimliğiyle tazele (eski yol yalnız ikinci jetonu yeniliyor, kimlik jetonunu eski
+    // bıraktığı için sunucu ertesi gün 403 veriyordu).
+    if (existing?.sessionId && existing.refreshToken) {
+      const res = await fetchWithTimeout(this.fetchFn, `${HAIER_HON_API_URL}/ciam/refresh`, {
+        method: 'POST',
+        headers: { ...baseHeaders, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ refresh_token: existing.refreshToken, session_id: existing.sessionId }),
+      }).catch(() => null);
+      if (res?.ok) {
+        const json = (await res.json().catch(() => null)) as {
+          tokens?: {
+            id_token?: string;
+            access_token?: string;
+            refresh_token?: string;
+            cognito_token?: string;
+          };
+        } | null;
+        const t = json?.tokens;
+        if (t?.id_token && t.cognito_token) {
+          return {
+            sessionId: existing.sessionId,
+            codeVerifier: existing.codeVerifier ?? '',
+            idToken: t.id_token,
+            accessToken: t.access_token ?? '',
+            refreshToken: t.refresh_token || existing.refreshToken,
+            cognitoToken: t.cognito_token,
+          };
+        }
+      }
+    }
 
     // Önce mevcut oturumla ucuz yenileme dene
     if (existing?.sessionId && existing.codeVerifier) {
@@ -2611,6 +2694,7 @@ export class HeySovraSmartHomeController {
         const tokens = await this.authenticateHaierHon(latest.email, undefined, {
           sessionId: latest.sessionId,
           codeVerifier: latest.codeVerifier,
+          refreshToken: latest.refreshToken,
         });
         const next: StoredHaierHonConfig = {
           email: latest.email,
