@@ -14,8 +14,6 @@ import android.provider.Settings;
 import android.text.Editable;
 import android.text.TextUtils;
 import android.text.TextWatcher;
-import android.transition.AutoTransition;
-import android.transition.TransitionManager;
 import android.util.DisplayMetrics;
 import android.util.Log;
 import android.util.TypedValue;
@@ -864,6 +862,7 @@ public final class HeySovraOverlayController {
         hostBadgeView.setTypeface(Typeface.DEFAULT_BOLD);
         hostBadgeView.setPadding(dp(8), dp(2), dp(8), dp(2));
         hostBadgeView.setMaxLines(1);
+        hostBadgeView.setMaxWidth(dp(96));
         hostBadgeView.setEllipsize(TextUtils.TruncateAt.END);
         hostBadgeView.setBackground(makeRoundedDrawable(
                 Color.parseColor("#1D2D44"), dp(10), dp(1), Color.parseColor("#4438BDF8")));
@@ -1241,6 +1240,11 @@ public final class HeySovraOverlayController {
     }
 
     private void renderContextRowOnMain() {
+        if (contextRowLayout != null) {
+            // Sesli kullanımda "Ekran / Pano" düğmeleri gizli; yazarken ya da ek varken görünür.
+            boolean showContext = windowFocusable || !state.snapshotAttachments().isEmpty();
+            contextRowLayout.setVisibility(showContext ? View.VISIBLE : View.GONE);
+        }
         if (attachmentChipsLayout == null) return;
         attachmentChipsLayout.removeAllViews();
         List<HeySovraContextCapture.Attachment> items = state.snapshotAttachments();
@@ -1444,13 +1448,28 @@ public final class HeySovraOverlayController {
         return btn;
     }
 
+    /** "SELIM-MacBook-Air" gibi uzun cihaz adlarını kısa ve okunur bir etikete çevirir. */
+    static String shortHostLabel(String host) {
+        String raw = host == null ? "" : host.trim();
+        if (raw.isEmpty()) return "";
+        String lower = raw.toLowerCase(java.util.Locale.ROOT);
+        if (lower.contains("macbook") || lower.contains("imac") || lower.contains("mac mini")
+                || lower.endsWith("-mac") || lower.equals("mac")) {
+            return "Mac";
+        }
+        if (lower.contains("huawei")) return "Huawei";
+        String first = raw.split("[-_.\\s]+")[0];
+        if (first.isEmpty()) first = raw;
+        return first.length() > 14 ? first.substring(0, 13) + "\u2026" : first;
+    }
+
     private void renderHostBadgeOnMain() {
         String host = state.getHostName();
         if (hostBadgeView != null) {
             if (host.isEmpty()) {
                 hostBadgeView.setVisibility(View.GONE);
             } else {
-                hostBadgeView.setText(host);
+                hostBadgeView.setText(shortHostLabel(host));
                 hostBadgeView.setVisibility(View.VISIBLE);
             }
         }
@@ -1458,7 +1477,7 @@ public final class HeySovraOverlayController {
             if (host.isEmpty()) {
                 capsuleHostTagView.setVisibility(View.GONE);
             } else {
-                capsuleHostTagView.setText("Hey Sovra · " + host);
+                capsuleHostTagView.setText("Hey Sovra · " + shortHostLabel(host));
                 capsuleHostTagView.setVisibility(View.VISIBLE);
             }
         }
@@ -1501,17 +1520,18 @@ public final class HeySovraOverlayController {
         if (nextCompact != currentlyCompact) {
             currentlyCompact = nextCompact;
             if (attached && contentStack != null) {
-                try {
-                    AutoTransition transition = new AutoTransition();
-                    transition.setDuration(220L);
-                    TransitionManager.beginDelayedTransition(contentStack, transition);
-                } catch (Throwable ignored) {
+                // Otomatik geçiş bir an boş kutu gösteriyordu: anında değiştir, içeriği yumuşakça belirt.
+                View incoming = nextCompact ? compactCapsuleRow : expandedContainer;
+                if (incoming != null) {
+                    incoming.animate().cancel();
+                    incoming.setAlpha(0f);
+                    incoming.animate().alpha(1f).setDuration(180L).start();
                 }
             }
         }
 
         if (auraCard != null) {
-            auraCard.setCornerRadiusDp(currentlyCompact ? 30f : 26f);
+            auraCard.setCornerRadiusDp(currentlyCompact ? 32f : 32f);
         }
         if (compactCapsuleRow != null) {
             compactCapsuleRow.setVisibility(currentlyCompact ? View.VISIBLE : View.GONE);
@@ -1675,17 +1695,19 @@ public final class HeySovraOverlayController {
             bubble.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
             bubble.setLineSpacing(dp(2), 1.0f);
             bubble.setPadding(dp(13), dp(9), dp(13), dp(9));
-            bubble.setMaxWidth(dp(320));
+            bubble.setMaxWidth(Math.round(context.getResources().getDisplayMetrics().widthPixels * 0.72f));
             if (item.role == HeySovraOverlayState.Role.USER) {
                 bubble.setTextColor(Color.parseColor("#F8FAFC"));
                 bubble.setBackground(makeRoundedDrawable(
-                        Color.parseColor("#2B3B82F6"), dp(18), dp(1), Color.parseColor("#5560A5FA")));
+                        Color.parseColor("#FF2A3F6E"), dp(18), 0, 0));
             } else {
                 bubble.setTextColor(Color.parseColor("#E2E8F0"));
                 bubble.setBackground(makeRoundedDrawable(
-                        Color.parseColor("#16FFFFFF"), dp(18), dp(1), Color.parseColor("#22FFFFFF")));
+                        Color.parseColor("#FF1A2030"), dp(18), 0, 0));
             }
-            row.addView(bubble);
+            // Baloncuk yazı kadar genişler (önce tüm satırı kaplıyordu); kullanıcı sağda, Sovra solda.
+            row.addView(bubble, new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT));
         }
 
         if (item.role == HeySovraOverlayState.Role.ASSISTANT && item.hasOpenTarget()) {

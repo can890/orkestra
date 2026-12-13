@@ -19,13 +19,13 @@ import android.view.animation.LinearInterpolator;
  * Yalnız pencere ekrandayken canlandırılır; kapanınca animasyon durur (pil dostu).
  */
 public final class HeySovraEdgeGlowView extends View {
+    // Yumuşak, soluk mavi-lila; gökkuşağı yerine sakin bir ışık.
     private static final int[] GLOW_COLORS = {
-        0xFF38BDF8, // gök mavisi
-        0xFF818CF8, // çivit
-        0xFFC084FC, // mor
-        0xFFF472B6, // pembe
-        0xFF34D399, // zümrüt
-        0xFF38BDF8,
+        0xFF8FAEEA, // soluk mavi
+        0xFFA79FE6, // lavanta
+        0xFFB9A9EA, // açık lila
+        0xFF9CC0EC, // buz mavisi
+        0xFF8FAEEA,
     };
 
     private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.DITHER_FLAG);
@@ -54,7 +54,7 @@ public final class HeySovraEdgeGlowView extends View {
         if (w <= 0 || h <= 0) return;
         fadeShader = new LinearGradient(
                 0f, 0f, 0f, h,
-                new int[] {0x00FFFFFF, 0x40FFFFFF, 0xB0FFFFFF, 0xFFFFFFFF},
+                new int[] {0x00FFFFFF, 0x1EFFFFFF, 0x5CFFFFFF, 0x8CFFFFFF},
                 new float[] {0f, 0.45f, 0.82f, 1f},
                 Shader.TileMode.CLAMP);
         colorShader = new LinearGradient(
@@ -74,18 +74,20 @@ public final class HeySovraEdgeGlowView extends View {
     /** Konuşma ses seviyesi (0..1); parıltı yoğunluğunu yumuşakça günceller. */
     public void setLevel(float value) {
         float clamped = Math.max(0f, Math.min(1f, value));
-        level = level * 0.6f + clamped * 0.4f;
+        // Çok yavaş yumuşatma: ses titreşimleri ışığı yakıp söndürmesin, yalnız nefes gibi artsın.
+        level = level * 0.94f + clamped * 0.06f;
         applyLevelAlpha();
     }
 
     private void applyLevelAlpha() {
-        setAlpha(0.62f + level * 0.38f);
+        float target = 0.7f + level * 0.15f;
+        if (Math.abs(getAlpha() - target) > 0.01f) setAlpha(target);
     }
 
     public void start() {
         if (flowAnimator != null && flowAnimator.isRunning()) return;
         flowAnimator = ValueAnimator.ofFloat(0f, 1f);
-        flowAnimator.setDuration(4_200L);
+        flowAnimator.setDuration(7_000L);
         flowAnimator.setRepeatCount(ValueAnimator.INFINITE);
         flowAnimator.setInterpolator(new LinearInterpolator());
         flowAnimator.addUpdateListener(anim -> {

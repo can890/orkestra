@@ -22,13 +22,13 @@ import android.widget.FrameLayout;
  * Eski Gingerbread sistem simgelerini (`android.R.drawable.ic_*`) tamamen ortadan kaldırır.
  */
 public final class HeySovraAuraView extends FrameLayout {
+    // Yumuşak, soluk mavi-lila tonlar (gökkuşağı renkleri yorucuydu).
     private static final int[] AURA_COLORS_ACTIVE = {
-        Color.parseColor("#22D3EE"), // Camgöbeği
-        Color.parseColor("#3B82F6"), // Safir mavi
-        Color.parseColor("#A855F7"), // Yumuşak mor
-        Color.parseColor("#F472B6"), // Pembe parıltı
-        Color.parseColor("#34D399"), // Zümrüt
-        Color.parseColor("#22D3EE")  // Kesintisiz döngü
+        Color.parseColor("#9DB8F2"), // Soluk mavi
+        Color.parseColor("#AFA9EC"), // Lavanta
+        Color.parseColor("#C3B4EE"), // Açık lila
+        Color.parseColor("#A6C4F0"), // Buz mavisi
+        Color.parseColor("#9DB8F2")  // Kesintisiz döngü
     };
 
     private static final int[] AURA_COLORS_ERROR = {
@@ -39,11 +39,9 @@ public final class HeySovraAuraView extends FrameLayout {
     };
 
     private static final int[] AURA_COLORS_IDLE = {
-        Color.parseColor("#38BDF8"),
-        Color.parseColor("#6366F1"),
-        Color.parseColor("#A78BFA"),
-        Color.parseColor("#34D399"),
-        Color.parseColor("#38BDF8")
+        Color.parseColor("#7F93B8"),
+        Color.parseColor("#9288C2"),
+        Color.parseColor("#7F93B8")
     };
 
     private final Paint fillPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -76,7 +74,8 @@ public final class HeySovraAuraView extends FrameLayout {
         cornerRadiusPx = dp(30f);
 
         fillPaint.setStyle(Paint.Style.FILL);
-        fillPaint.setColor(Color.parseColor("#E80B0F19"));
+        // Tam opak koyu zemin: arkadaki uygulama içinden görünmez.
+        fillPaint.setColor(Color.parseColor("#FF0D111C"));
 
         sheenPaint.setStyle(Paint.Style.FILL);
 
@@ -121,20 +120,20 @@ public final class HeySovraAuraView extends FrameLayout {
             long targetDuration;
             switch (resolved) {
                 case THINKING:
-                    targetDuration = 1_900L;
+                    targetDuration = 3_600L;
                     break;
                 case LISTENING:
-                    targetDuration = 2_800L;
+                    targetDuration = 6_000L;
                     break;
                 case SPEAKING:
-                    targetDuration = 3_400L;
+                    targetDuration = 6_000L;
                     break;
                 case ERROR:
-                    targetDuration = 2_400L;
+                    targetDuration = 6_000L;
                     break;
                 case IDLE:
                 default:
-                    targetDuration = 6_400L;
+                    targetDuration = 9_000L;
                     break;
             }
             if (rotationAnimator.getDuration() != targetDuration) {
@@ -201,7 +200,8 @@ public final class HeySovraAuraView extends FrameLayout {
         boolean active = phase == HeySovraOverlayState.Phase.LISTENING
                 || phase == HeySovraOverlayState.Phase.THINKING
                 || phase == HeySovraOverlayState.Phase.SPEAKING;
-        float energy = phase == HeySovraOverlayState.Phase.LISTENING ? smoothedLevel : (active ? 0.35f : 0.08f);
+        // Kenar ışığı sesle titremez (yanıp sönme hissi veriyordu); yalnız yavaşça döner.
+        float energy = active ? 0.3f : 0.08f;
 
         SweepGradient chosen = phase == HeySovraOverlayState.Phase.ERROR
                 ? errorGradient
@@ -214,8 +214,9 @@ public final class HeySovraAuraView extends FrameLayout {
 
             // Yumuşak dış aura parıltısı
             outerGlowPaint.setShader(chosen);
-            outerGlowPaint.setStrokeWidth(dp(4.8f + energy * 3.0f));
-            outerGlowPaint.setAlpha(Math.round((active ? 72f : 34f) + energy * 64f));
+            // Dış halo çok hafif: kartın çevresinde yumuşak bir ışıltı, keskin renk bandı yok.
+            outerGlowPaint.setStrokeWidth(dp(6f));
+            outerGlowPaint.setAlpha(active ? 30 : 16);
             glowRect.set(inset - dp(1.0f), inset - dp(1.0f), w - inset + dp(1.0f), h - inset + dp(1.0f));
             canvas.drawRoundRect(glowRect, r + dp(1f), r + dp(1f), outerGlowPaint);
         }
@@ -230,8 +231,8 @@ public final class HeySovraAuraView extends FrameLayout {
         // Keskin dönen Siri kenar şeridi
         if (chosen != null) {
             borderPaint.setShader(chosen);
-            borderPaint.setStrokeWidth(dp(active ? (1.8f + energy * 0.8f) : 1.15f));
-            borderPaint.setAlpha(Math.round(active ? (205f + energy * 50f) : 120f));
+            borderPaint.setStrokeWidth(dp(1.1f));
+            borderPaint.setAlpha(active ? 120 : 70);
             canvas.drawRoundRect(cardRect, r, r, borderPaint);
         } else {
             canvas.drawRoundRect(cardRect, r, r, innerRimPaint);
@@ -250,12 +251,11 @@ public final class HeySovraAuraView extends FrameLayout {
      */
     public static final class SovraWaveOrbView extends View {
         private static final int[] ORB_RING_COLORS = {
-            Color.parseColor("#22D3EE"),
-            Color.parseColor("#3B82F6"),
-            Color.parseColor("#C084FC"),
-            Color.parseColor("#F472B6"),
-            Color.parseColor("#34D399"),
-            Color.parseColor("#22D3EE")
+            Color.parseColor("#9DB8F2"),
+            Color.parseColor("#AFA9EC"),
+            Color.parseColor("#C3B4EE"),
+            Color.parseColor("#A6C4F0"),
+            Color.parseColor("#9DB8F2")
         };
 
         private static final int[] ORB_ERROR_COLORS = {
