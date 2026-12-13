@@ -47,7 +47,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
  *   canlı ses dalgalı Sovra küresi, canlı akan sözler, klavye ve kapat düğmesi.
  * - Aşama 2 (Akıcı Genişleme): Mesaj, canlı yanıt akışı, görev kartı, onay/izin veya klavye
  *   dokunuşunda yumuşak animasyonla ferah cam karta genişler; üst tutamaçtan aşağı kaydırarak
- *   kapatma (yukarı kaydırarak) destekler.
+ *   kapatma (swipe-down dismiss) destekler.
  */
 public final class HeySovraOverlayController {
     private static final String TAG = "HeySovraOverlay";
@@ -115,7 +115,8 @@ public final class HeySovraOverlayController {
     private boolean currentlyCompact = true;
     /** Mini pencerede sesli kullanımda görünen mesaj sayısı (son soru + cevap). */
     private static final int MINI_VISIBLE_MESSAGES = 2;
-    private int topInsetPx = 0;
+    private int bottomInsetPx = 0;
+    private HeySovraEdgeGlowView edgeGlow;
     private float swipeStartRawY = 0f;
     private float swipeDeltaY = 0f;
     private OnBackInvokedCallback backInvokedCallback;
@@ -229,6 +230,9 @@ public final class HeySovraOverlayController {
     private void applyAudioLevelPulseOnMain(float level) {
         if (auraCard != null) {
             auraCard.setAudioLevel(level);
+        }
+        if (edgeGlow != null) {
+            edgeGlow.setLevel(level);
         }
         if (capsuleOrbView != null) {
             capsuleOrbView.setAudioLevel(level);
@@ -437,18 +441,19 @@ public final class HeySovraOverlayController {
                 }
                 if (auraCard != null) {
                     auraCard.setAlpha(0f);
-                    auraCard.setScaleX(0.92f);
-                    auraCard.setScaleY(0.92f);
-                    auraCard.setTranslationY(-dp(24));
+                    auraCard.setScaleX(0.96f);
+                    auraCard.setScaleY(0.96f);
+                    auraCard.setTranslationY(dp(120));
                     auraCard.animate()
                             .alpha(1f)
                             .scaleX(1f)
                             .scaleY(1f)
                             .translationY(0f)
-                            .setDuration(260L)
-                            .setInterpolator(new DecelerateInterpolator(1.8f))
+                            .setDuration(420L)
+                            .setInterpolator(new OvershootInterpolator(0.9f))
                             .start();
                 }
+                showEdgeGlowOnMain();
             } catch (Throwable error) {
                 attached = false;
                 Log.w(TAG, "addView failed: " + error.getClass().getSimpleName() + ": " + error.getMessage());
@@ -459,7 +464,35 @@ public final class HeySovraOverlayController {
             auraCard.setScaleX(1f);
             auraCard.setScaleY(1f);
             auraCard.setTranslationY(0f);
+            showEdgeGlowOnMain();
         }
+    }
+
+    /** Kart yanlardan ve alttan biraz içeride; parıltı ise ekranın kenarlarına kadar uzanır. */
+    private void applyEdgePaddingOnMain() {
+        if (overlayRoot == null) return;
+        int side = dp(10);
+        int bottomGap = bottomInsetPx + dp(10);
+        overlayRoot.setPadding(side, dp(8), side, bottomGap);
+        if (edgeGlow != null && edgeGlow.getLayoutParams() instanceof FrameLayout.LayoutParams) {
+            FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) edgeGlow.getLayoutParams();
+            lp.leftMargin = -side;
+            lp.rightMargin = -side;
+            lp.bottomMargin = -bottomGap;
+            edgeGlow.setLayoutParams(lp);
+        }
+    }
+
+    private void showEdgeGlowOnMain() {
+        if (edgeGlow == null) return;
+        edgeGlow.animate().cancel();
+        edgeGlow.setTranslationY(dp(60));
+        edgeGlow.animate()
+                .translationY(0f)
+                .setDuration(380L)
+                .setInterpolator(new DecelerateInterpolator(1.6f))
+                .start();
+        edgeGlow.start();
     }
 
     private void dismissAnimatedInternal(boolean notifyCallback) {
@@ -471,14 +504,18 @@ public final class HeySovraOverlayController {
         }
         if (dismissing) return;
         dismissing = true;
+        if (edgeGlow != null) {
+            edgeGlow.animate().cancel();
+            edgeGlow.animate().alpha(0f).translationY(dp(60)).setDuration(220L).start();
+        }
         if (auraCard != null) {
             auraCard.animate().cancel();
             auraCard.animate()
                     .alpha(0f)
-                    .scaleX(0.94f)
-                    .scaleY(0.94f)
-                    .translationY(-dp(24))
-                    .setDuration(190L)
+                    .scaleX(0.97f)
+                    .scaleY(0.97f)
+                    .translationY(dp(140))
+                    .setDuration(240L)
                     .setInterpolator(new AccelerateInterpolator(1.4f))
                     .withEndAction(() -> {
                         dismissing = false;
@@ -495,6 +532,10 @@ public final class HeySovraOverlayController {
 
     private void detachNow() {
         mainHandler.removeCallbacks(scheduledAutoDismiss);
+        if (edgeGlow != null) {
+            edgeGlow.animate().cancel();
+            edgeGlow.stop();
+        }
         hideKeyboardAndClearFocusOnMain(true);
         unregisterBackInvokedCallbackOnMain();
         if (attached && windowManager != null && overlayRoot != null) {
@@ -595,11 +636,8 @@ public final class HeySovraOverlayController {
 
     private void updateLayoutForConfigurationOnMain() {
         if (!attached || overlayRoot == null || activeLayoutParams == null || windowManager == null) return;
-        DisplayMetrics metrics = context.getResources().getDisplayMetrics();
-        int margin = dp(16);
-        int maxW = currentlyCompact ? dp(300) : dp(336);
-        int widthPx = Math.min(metrics.widthPixels - margin, maxW);
-        activeLayoutParams.width = Math.max(dp(260), widthPx);
+        activeLayoutParams.width = WindowManager.LayoutParams.MATCH_PARENT;
+        applyEdgePaddingOnMain();
         try {
             windowManager.updateViewLayout(overlayRoot, activeLayoutParams);
         } catch (Throwable ignored) {
@@ -618,18 +656,16 @@ public final class HeySovraOverlayController {
             flags |= WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE;
         }
 
-        DisplayMetrics metrics = context.getResources().getDisplayMetrics();
-        int widthPx = Math.min(metrics.widthPixels - dp(16), dp(300));
         WindowManager.LayoutParams params = new WindowManager.LayoutParams(
-                Math.max(dp(260), widthPx),
+                WindowManager.LayoutParams.MATCH_PARENT,
                 WindowManager.LayoutParams.WRAP_CONTENT,
                 type,
                 flags,
                 PixelFormat.TRANSLUCENT);
-        // Sovra ekranda değilken konuşma sağ üst köşede küçük bir pencerede açılır.
-        params.gravity = Gravity.TOP | Gravity.END;
-        params.x = dp(8);
-        params.y = dp(6);
+        // Gemini/Siri tarzı: ekranın altından kayarak gelir.
+        params.gravity = Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL;
+        params.x = 0;
+        params.y = 0;
         params.softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
                 | WindowManager.LayoutParams.SOFT_INPUT_STATE_HIDDEN;
         return params;
@@ -640,20 +676,20 @@ public final class HeySovraOverlayController {
         overlayRoot.setClipChildren(false);
         overlayRoot.setClipToPadding(false);
         overlayRoot.setFocusableInTouchMode(true);
-        // Mini pencere sağ üstte durur: yalnız durum çubuğu kadar üst boşluk bırakılır.
+        // Gemini/Siri tarzı: kart ekranın altında, gezinme çubuğu ve klavyenin hemen üstünde durur.
         overlayRoot.setOnApplyWindowInsetsListener((v, insets) -> {
-            int top = 0;
+            int bottom = 0;
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                Insets bars = insets.getInsets(
-                        WindowInsets.Type.statusBars() | WindowInsets.Type.displayCutout());
-                top = Math.max(0, bars.top);
+                Insets barsAndIme = insets.getInsets(
+                        WindowInsets.Type.navigationBars() | WindowInsets.Type.ime());
+                bottom = Math.max(0, barsAndIme.bottom);
             } else {
                 @SuppressWarnings("deprecation")
-                int deprecatedTop = insets.getSystemWindowInsetTop();
-                top = Math.max(0, deprecatedTop);
+                int deprecatedBottom = insets.getSystemWindowInsetBottom();
+                bottom = Math.max(0, deprecatedBottom);
             }
-            topInsetPx = top;
-            v.setPadding(0, topInsetPx, 0, 0);
+            bottomInsetPx = bottom;
+            applyEdgePaddingOnMain();
             return insets;
         });
         overlayRoot.setOnTouchListener((v, event) -> {
@@ -671,13 +707,20 @@ public final class HeySovraOverlayController {
             return false;
         });
 
+        // Ekranın alt kenarından yükselen renkli parıltı (kartın arkasında).
+        edgeGlow = new HeySovraEdgeGlowView(context);
+        overlayRoot.addView(edgeGlow, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, dp(170), Gravity.BOTTOM));
+
         auraCard = new HeySovraAuraView(context);
         auraCard.setElevation(dp(18));
         auraCard.setPadding(dp(4), dp(4), dp(4), dp(4));
         FrameLayout.LayoutParams cardLp = new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.WRAP_CONTENT);
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM);
         overlayRoot.addView(auraCard, cardLp);
+        applyEdgePaddingOnMain();
 
         contentStack = new LinearLayout(context);
         contentStack.setOrientation(LinearLayout.VERTICAL);
@@ -1063,7 +1106,7 @@ public final class HeySovraOverlayController {
                 LinearLayout.LayoutParams.WRAP_CONTENT));
     }
 
-    /** Mini pencere üstte durduğu için tutamaçtan veya kapsülden yukarı kaydırarak kapatılır. */
+    /** Tutamaçtan veya kapsülden aşağı kaydırarak kapatma (swipe-down dismiss). */
     private void attachSwipeDownDismiss(View target) {
         target.setOnTouchListener((v, event) -> {
             if (auraCard == null) return false;
@@ -1073,10 +1116,10 @@ public final class HeySovraOverlayController {
                     swipeDeltaY = 0f;
                     return false;
                 case MotionEvent.ACTION_MOVE:
-                    float dy = swipeStartRawY - event.getRawY();
+                    float dy = event.getRawY() - swipeStartRawY;
                     if (dy > dp(6)) {
                         swipeDeltaY = dy;
-                        auraCard.setTranslationY(-dy);
+                        auraCard.setTranslationY(dy);
                         float fade = Math.max(0.35f, 1f - (dy / dp(180)));
                         auraCard.setAlpha(fade);
                         return true;
@@ -1559,7 +1602,7 @@ public final class HeySovraOverlayController {
         int maxScrollPx = Math.min(dp(190), Math.round(metrics.heightPixels * 0.28f));
         messagesScrollView.measure(
                 View.MeasureSpec.makeMeasureSpec(
-                        Math.min(dp(308), Math.max(dp(232), metrics.widthPixels - dp(44))),
+                        Math.max(dp(260), metrics.widthPixels - dp(48)),
                         View.MeasureSpec.AT_MOST),
                 View.MeasureSpec.makeMeasureSpec(maxScrollPx, View.MeasureSpec.AT_MOST));
         LinearLayout.LayoutParams lp = (LinearLayout.LayoutParams) messagesScrollView.getLayoutParams();

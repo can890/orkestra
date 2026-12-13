@@ -91,6 +91,10 @@ public final class HeySovraWakeService extends Service {
     // Komut kaydı sınırları (kilitli ekran / yedek PCM)
     public static final int CMD_START_WAIT_BLOCKS = 55; // 5.5 sn konuşma başlangıcı bekle
     public static final int FOLLOWUP_START_WAIT_BLOCKS = 60; // 6.0 sn sessiz devam konuşması bekle
+    /** Cevap bitti ve devam beklenmiyor: panel kısa bir okuma payından sonra kapanır. */
+    static final long REPLY_END_DISMISS_MS = 1_600L;
+    /** Sessiz devam penceresi doldu: konuşma bitti, panel hemen kapanır. */
+    static final long CONVERSATION_END_DISMISS_MS = 600L;
     public static final int CMD_SILENCE_BLOCKS = CommandSpeech.END_BLOCKS;
     public static final int FOLLOWUP_SILENCE_BLOCKS = CommandSpeech.END_BLOCKS;
     public static final int CMD_MAX_BLOCKS = CommandSpeech.MAX_BLOCKS;
@@ -3521,7 +3525,8 @@ public final class HeySovraWakeService extends Service {
                 && !overlayReplyInProgress) {
             overlayController.setPhase(HeySovraOverlayState.Phase.IDLE, "");
             if (!overlayController.isUserComposingText()) {
-                overlayController.scheduleAutoDismiss(3_200L);
+                // Sessiz devam süresi zaten doldu: konuşma bitti, panel hemen aşağı kayıp kapanır.
+                overlayController.scheduleAutoDismiss(CONVERSATION_END_DISMISS_MS);
                 activeOverlaySession = false;
             }
         }
@@ -3657,7 +3662,7 @@ public final class HeySovraWakeService extends Service {
             } else if (resetToStandby) {
                 overlayController.setPhase(HeySovraOverlayState.Phase.IDLE, "");
                 if (!overlayController.isUserComposingText() && !overlayController.hasPendingApprovals()) {
-                    long dismissDelay = keepOverlayForOneShot ? ONE_SHOT_OVERLAY_KEEPALIVE_MS : 3_200L;
+                    long dismissDelay = keepOverlayForOneShot ? ONE_SHOT_OVERLAY_KEEPALIVE_MS : REPLY_END_DISMISS_MS;
                     overlayController.scheduleAutoDismiss(dismissDelay);
                     if (!keepOverlayForOneShot) {
                         activeOverlaySession = false;
