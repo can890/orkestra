@@ -3113,10 +3113,29 @@ public final class HeySovraWakeService extends Service {
         ByteArrayOutputStream cmdBuf = new ByteArrayOutputStream(SAMPLE_RATE * 2 * 10);
         CommandSpeech speech = new CommandSpeech(
                 HeySovraAudioUtils.adaptiveThreshold(noiseFloor, MIN_SPEECH_RMS), 0, false);
+        // Konuşurken söylenenler panelde canlı yazılsın: kayıt Mac'e giderken telefondaki küçük
+        // model de aynı sesi çözer. Kesin metin yine Mac'ten (güçlü model) gelir ve bunun yerine geçer.
+        SovraLocalStt.Session liveSession = null;
+        if (activeOverlaySession && overlayController != null) {
+            try {
+                SovraLocalStt liveStt = SovraLocalStt.getIfReady();
+                if (liveStt != null) liveSession = liveStt.newSession();
+            } catch (Throwable ignored) {
+                liveSession = null;
+            }
+        }
+        final SovraLocalStt.Session live = liveSession;
         CommandSpeech.Sink sink = (pcm, count) -> {
             int bytes = HeySovraAudioUtils.shortsToLittleEndianBytes(pcm, count, frameBuf);
             cmdBuf.write(frameBuf, 0, bytes);
+            if (live != null) {
+                try {
+                    live.accept(pcm, count);
+                } catch (Throwable ignored) {
+                }
+            }
         };
+        String lastLiveShown = null;
         double currentFloor = noiseFloor;
         int startDismissSeq = overlayDismissSeq.get();
 
@@ -3144,10 +3163,19 @@ public final class HeySovraWakeService extends Service {
             } else {
                 recordedBlocks++;
                 peakRms = Math.max(peakRms, rms);
+                if (live != null) {
+                    try {
+                        lastLiveShown = showLocalPartial(localCommandPart(live.text()), lastLiveShown);
+                    } catch (Throwable ignored) {
+                    }
+                }
             }
             if (speech.finished()) break;
         }
 
+        if (live != null) {
+            live.release();
+        }
         if (overlayController != null) {
             overlayController.setAudioLevel(0f);
         }

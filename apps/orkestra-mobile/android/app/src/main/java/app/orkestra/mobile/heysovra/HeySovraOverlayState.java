@@ -122,6 +122,9 @@ public final class HeySovraOverlayState {
         this.errorMessage = errorMessage == null ? "" : errorMessage.trim();
         if (this.phase != Phase.LISTENING) {
             this.audioLevel = 0f;
+        }
+        // Düşünürken söylenen cümle ekranda kalır; kesin metin gelince (kullanıcı mesajı) yerini alır.
+        if (this.phase != Phase.LISTENING && this.phase != Phase.THINKING) {
             this.livePartialTranscript = "";
         }
         if (this.phase == Phase.ERROR) {
