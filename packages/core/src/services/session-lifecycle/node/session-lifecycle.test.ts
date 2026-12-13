@@ -189,6 +189,30 @@ describe('createSessionLifecycle', () => {
       lifecycle.dispose();
     });
 
+    it('counts quiet time from the final output even when list updates are throttled', async () => {
+      const clock = createManualClock(0);
+      const harness = makeHarness();
+      const lifecycle = createSessionLifecycle({
+        ...baseOptions(harness),
+        clock,
+        idlePolicy: { kind: 'idle-after', outputMs: 60_000, quietMs: 30_000 },
+        sweepIntervalMs: 120_000,
+      });
+      harness.keys.add('s1');
+      harness.judgments.set('s1', { running: true, busy: false, quiet: true });
+      lifecycle.recordOutput('s1');
+      await clock.advanceBy(29_000);
+      lifecycle.recordOutput('s1');
+      expect(lifecycle.activity('s1').lastOutputAt).toBe(0);
+      await clock.advanceBy(29_999);
+      await lifecycle.sweepNow();
+      expect(harness.deactivations).toEqual([]);
+      await clock.advanceBy(2);
+      await lifecycle.sweepNow();
+      expect(harness.deactivations).toEqual([{ key: 's1', cause: 'idle' }]);
+      lifecycle.dispose();
+    });
+
     it('never applies the quiet window to a busy session', async () => {
       const clock = createManualClock(0);
       const harness = makeHarness();

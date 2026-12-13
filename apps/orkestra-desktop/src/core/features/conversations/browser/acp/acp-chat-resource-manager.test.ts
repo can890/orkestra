@@ -76,8 +76,13 @@ describe('ACP view handoff resource lifetime', () => {
     expect(workingStore.dispose).not.toHaveBeenCalled();
     expect(activeStore.dispose).not.toHaveBeenCalled();
 
-    // Remaining detached stores dispose once the 45s grace window elapses.
-    vi.advanceTimersByTime(45_000);
+    vi.advanceTimersByTime(29_999);
+    expect(detached[1]!.dispose).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(1);
+    expect(workingStore.dispose).not.toHaveBeenCalled();
+    state.workingIds.clear();
+    vi.advanceTimersByTime(30_000);
+    expect(workingStore.dispose).toHaveBeenCalledOnce();
     for (let i = 1; i < 7; i += 1) {
       expect(detached[i]!.dispose).toHaveBeenCalledOnce();
     }

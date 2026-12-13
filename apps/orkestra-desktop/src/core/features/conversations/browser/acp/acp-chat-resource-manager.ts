@@ -2,8 +2,8 @@ import { conversationRegistry } from '@core/features/conversations/api/browser/s
 import { getProjectHostAccess } from '@core/features/projects/api/browser/stores/project-selectors';
 import { AcpChatStore } from './acp-chat-store';
 
-// Sekmeler ve projeler arası gezinirken son sohbetleri 45 sn sıcak tut; en fazla 6 boşta depo sakla.
-const GRACE_MS = 45_000;
+// Sekmeler ve projeler arası gezinirken son sohbetleri 30 sn sıcak tut; en fazla 6 boşta depo sakla.
+const GRACE_MS = 30_000;
 const MAX_DETACHED_STORES = 6;
 
 type Entry = {
@@ -113,11 +113,16 @@ export class AcpChatResourceManager {
 
     // Schedule disposal after grace period and enforce the global detached cap.
     if (entry.graceTimer !== null) clearTimeout(entry.graceTimer);
-    entry.graceTimer = setTimeout(() => {
+    const checkDetached = () => {
       const e = this._entries.get(conversationId);
-      if (!e || e.refCount > 0) return;
+      if (e !== entry || e.refCount > 0) return;
+      if (isStoreWorking(e.store)) {
+        e.graceTimer = setTimeout(checkDetached, GRACE_MS);
+        return;
+      }
       this.disposeDetachedEntry(conversationId, e);
-    }, GRACE_MS);
+    };
+    entry.graceTimer = setTimeout(checkDetached, GRACE_MS);
     _detachedQueue.delete(entry);
     _detachedQueue.set(entry, { manager: this, conversationId, entry });
     evictOverflowDetached();

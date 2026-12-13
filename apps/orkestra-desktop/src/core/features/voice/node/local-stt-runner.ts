@@ -18,7 +18,7 @@ import {
 const execFileAsync = promisify(execFile);
 
 const DETECT_CACHE_TTL_MS = 30_000;
-const IDLE_UNLOAD_MS = 5 * 60_000;
+const IDLE_UNLOAD_MS = 30_000;
 const REQUEST_TIMEOUT_MS = 120_000;
 
 const MLX_MODEL_PRIORITY = [

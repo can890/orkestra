@@ -26,6 +26,8 @@ export type AcpWorkerSpecInput = {
   logger?: Logger;
   dependencies: ProvidedWireComponentRequirements<AcpComponent['requirements']>;
   intentsFilePath: string;
+  /** Optional shorter desktop window for verified quiet sessions and unused connections. */
+  quietIdleMs?: number;
 };
 
 /**
@@ -54,9 +56,12 @@ export function acpWorkerSpec(
           session: {
             kind: 'idle-after',
             outputMs: SESSION_IDLE_MS,
-            quietMs: QUIET_SESSION_IDLE_MS,
+            quietMs: input.quietIdleMs ?? QUIET_SESSION_IDLE_MS,
           },
-          connectionIdleTtlMs: ACP_CONNECTION_IDLE_TTL_MS,
+          connectionIdleTtlMs: input.quietIdleMs ?? ACP_CONNECTION_IDLE_TTL_MS,
+          ...(input.quietIdleMs !== undefined
+            ? { sweepIntervalMs: Math.min(60_000, Math.ceil(input.quietIdleMs / 6)) }
+            : {}),
         },
       },
     },

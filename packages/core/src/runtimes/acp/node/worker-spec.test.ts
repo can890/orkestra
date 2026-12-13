@@ -5,6 +5,22 @@ import { QUIET_SESSION_IDLE_MS, SESSION_IDLE_MS } from '#services/session-lifecy
 import { ACP_CONNECTION_IDLE_TTL_MS, acpWorkerSpec, type AcpWorkerSpecInput } from './worker-spec';
 
 describe('acpWorkerSpec', () => {
+  it('uses the desktop idle window only for verified quiet sessions and unused connections', () => {
+    const [component, options] = acpWorkerSpec({
+      pluginRegistry: createPluginRegistry<CLIAgentPluginProvider>(),
+      executable: '/w/acp.mjs',
+      env: {},
+      dependencies: {} as AcpWorkerSpecInput['dependencies'],
+      intentsFilePath: '/data/acp-intents.json',
+      quietIdleMs: 30_000,
+    });
+    expect(component.configSchema.parse(options.config).lifecycle).toEqual({
+      session: { kind: 'idle-after', outputMs: SESSION_IDLE_MS, quietMs: 30_000 },
+      connectionIdleTtlMs: 30_000,
+      sweepIntervalMs: 5_000,
+    });
+  });
+
   it('bakes the session idle window and connection TTL into the config', () => {
     const env = { PATH: '/usr/bin' };
     const [component, options] = acpWorkerSpec({

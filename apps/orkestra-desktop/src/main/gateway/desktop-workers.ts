@@ -288,6 +288,7 @@ function startDesktopWorkersWithHost(
           userEnv: userShellEnv,
         },
         intentsFilePath: sessionIntentFilePaths().acp,
+        quietIdleMs: 30_000,
       })
     );
     return { client: await worker.ready(), worker };

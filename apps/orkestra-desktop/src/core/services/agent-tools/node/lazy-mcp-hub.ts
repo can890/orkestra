@@ -6,7 +6,7 @@ import { homedir, tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import type { Logger } from '@orkestra/shared/logger';
 
-const DEFAULT_IDLE_UNLOAD_MS = 2 * 60_000;
+const DEFAULT_IDLE_UNLOAD_MS = 30_000;
 const DEFAULT_WARM_CACHE_UNLOAD_MS = 5_000;
 const HANDSHAKE_TIMEOUT_MS = 120_000;
 const CALL_TIMEOUT_MS = 15 * 60_000;
@@ -210,7 +210,7 @@ export function computeLazyMcpSchemaCacheKey(reg: LazyMcpServerRegistration): st
  *   yalnızca TEK bir alt süreç başlatılır; eşzamanlı çağrılar yeniden yazılan JSON-RPC kimlikleriyle
  *   çoğullanır.
  * - Yalnızca şema ısındırma (`initialize` / `tools/list`) için açılan alt süreçler `warmCacheUnloadMs`
- *   (varsayılan 5 sn) sonra, gerçek araç çağrısı gören alt süreçler ise `idleUnloadMs` (varsayılan 2 dk)
+ *   (varsayılan 5 sn) sonra, gerçek araç çağrısı gören alt süreçler ise `idleUnloadMs` (varsayılan 30 sn)
  *   dolunca süreç grubuyla birlikte kapatılır.
  */
 export class LazyStdioMcpHub {

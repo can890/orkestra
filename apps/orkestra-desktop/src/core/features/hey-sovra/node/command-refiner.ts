@@ -10,7 +10,7 @@ import { detectHeySovraWake } from './wake-word';
 
 export const COMMAND_REFINE_TIMEOUT_MS = 8_000;
 
-const WARM_UP_INTERVAL_MS = 4 * 60_000;
+const WARM_UP_INTERVAL_MS = 30_000;
 const MAX_REFINED_CHARS = 4_000;
 
 /** Whisper'ın sessiz/boş seste uydurduğu bilinen Türkçe kalıplar. */

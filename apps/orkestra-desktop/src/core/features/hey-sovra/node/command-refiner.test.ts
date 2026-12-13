@@ -150,11 +150,16 @@ describe('createHeySovraCommandRefiner', () => {
 
   it('ısıtmayı sık tekrarlamaz', async () => {
     const deps = makeDeps();
-    const refiner = createHeySovraCommandRefiner({ ...deps, now: () => 1_000 });
+    let now = 1_000;
+    const refiner = createHeySovraCommandRefiner({ ...deps, now: () => now });
     refiner.warmUp();
     await vi.waitFor(() => expect(deps.transcribe).toHaveBeenCalledTimes(1));
+    now += 29_999;
     refiner.warmUp();
     await Promise.resolve();
     expect(deps.transcribe).toHaveBeenCalledTimes(1);
+    now += 1;
+    refiner.warmUp();
+    await vi.waitFor(() => expect(deps.transcribe).toHaveBeenCalledTimes(2));
   });
 });

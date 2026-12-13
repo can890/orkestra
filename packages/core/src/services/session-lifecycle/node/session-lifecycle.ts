@@ -34,7 +34,7 @@ type ActivityTracker = {
   startedAt(): number | null;
   attach(): void;
   detach(): void;
-  snapshot(): ActivityFields;
+  snapshot(forIdleCheck?: boolean): ActivityFields;
 };
 
 function compileIdlePolicy(config: IdlePolicyConfig): IdlePolicy {
@@ -74,6 +74,8 @@ function compileIdlePolicy(config: IdlePolicyConfig): IdlePolicy {
 function createActivityTracker(now: () => number): ActivityTracker {
   let lastInputAt: number | null = null;
   let lastOutputAt: number | null = null;
+  // The UI timestamp is throttled. Short idle windows must see even the last token of a reply.
+  let latestOutputAt: number | null = null;
   let startedAt: number | null = null;
   let attachedClients = 0;
   let detachedAt: number | null = now();
@@ -84,6 +86,7 @@ function createActivityTracker(now: () => number): ActivityTracker {
     },
     recordOutput() {
       const timestamp = now();
+      latestOutputAt = timestamp;
       if (lastOutputAt === null || timestamp - lastOutputAt >= ACTIVITY_OUTPUT_THROTTLE_MS) {
         lastOutputAt = timestamp;
       }
@@ -102,8 +105,13 @@ function createActivityTracker(now: () => number): ActivityTracker {
       attachedClients = Math.max(0, attachedClients - 1);
       if (attachedClients === 0) detachedAt = now();
     },
-    snapshot() {
-      return { attachedClients, detachedAt, lastInputAt, lastOutputAt };
+    snapshot(forIdleCheck = false) {
+      return {
+        attachedClients,
+        detachedAt,
+        lastInputAt,
+        lastOutputAt: forIdleCheck ? latestOutputAt : lastOutputAt,
+      };
     },
   };
 }
@@ -169,12 +177,12 @@ export function createSessionLifecycle<TResume, TCtx>(
     return false;
   }
 
-  function activity(key: string): ActivityFields {
+  function activity(key: string, forIdleCheck = false): ActivityFields {
     if (!reviveTombstoned(key, 'passive')) {
       // Transient snapshot matching a fresh tracker; nothing is stored.
       return { lastInputAt: null, lastOutputAt: null, attachedClients: 0, detachedAt: clock.now() };
     }
-    return trackerFor(key).snapshot();
+    return trackerFor(key).snapshot(forIdleCheck);
   }
 
   /** Start of the key's current session as seen by `started`; null when never reported. */
@@ -267,7 +275,7 @@ export function createSessionLifecycle<TResume, TCtx>(
   // --- eviction (contract 5) ---------------------------------------------------
 
   function judgeIdle(key: string, now: number): boolean {
-    const fields = activity(key);
+    const fields = activity(key, true);
     const judgment = snapshot(key, fields);
     if (!judgment) return false;
     return policy(judgment, fields, now, startedAt(key)).action === 'deactivate';
@@ -345,7 +353,7 @@ export function createSessionLifecycle<TResume, TCtx>(
 
         for (const key of entries()) {
           try {
-            const fields = activity(key);
+            const fields = activity(key, true);
             const judgment = snapshot(key, fields);
             if (!judgment) continue;
             const decision = policy(judgment, fields, clock.now(), startedAt(key));
