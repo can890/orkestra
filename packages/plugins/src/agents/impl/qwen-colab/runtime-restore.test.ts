@@ -210,5 +210,14 @@ describe('Colab AI model families', () => {
     expect(launchOrig).toContain(
       'dd if=/content/models/ds41-1214/IQ1_M/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ1_M-00003-of-00007.gguf'
     );
+
+    // Claude Code `opus` takma adını `deepseek-v4-0731` olarak gönderse bile canlı 1214
+    // ailesinde Türkçe engellenmez, ancak düşünme bütçesi korunur.
+    const pluginIndex = await import('./index');
+    expect(pluginIndex.colabSystemInstruction(runtime.COLAB_DS4_ORIGINAL_MODEL_ID)).toBeNull();
+    expect(pluginIndex.colabSystemInstruction(runtime.COLAB_QWEN_UNCENSORED_MODEL_ID)).toBeNull();
+    expect(pluginIndex.colabMaxThinkingTokens(runtime.COLAB_DS4_ORIGINAL_MODEL_ID)).toBe(
+      pluginIndex.COLAB_DS_MAX_THINKING_TOKENS
+    );
   });
 });

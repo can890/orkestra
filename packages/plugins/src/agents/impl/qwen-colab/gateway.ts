@@ -97,13 +97,17 @@ export interface ColabAiGatewayOptions {
 
 /** Sınır dolduğunda modele düşünmeyi bırakıp cevaba geçmesini söyleyen not. */
 export const COLAB_THINKING_BUDGET_MESSAGE =
-  '\n\nI have thought enough; now I will answer directly, in English.\n';
+  '\n\nI have thought enough; now I will answer directly.\n';
 
 const UNREACHABLE_MESSAGE =
   'Colab yapay zekâ sunucusuna ulaşılamadı (tünel kapalı ya da model yükleniyor).';
 
 function sendGatewayError(res: http.ServerResponse, status: number, message: string): void {
-  sendGatewayJson(res, status, JSON.stringify({ type: 'error', error: { type: 'api_error', message } }));
+  sendGatewayJson(
+    res,
+    status,
+    JSON.stringify({ type: 'error', error: { type: 'api_error', message } })
+  );
 }
 
 function sendGatewayJson(res: http.ServerResponse, status: number, payload: string): void {
@@ -134,9 +138,12 @@ export function toAnthropicContextError(raw: string): string | null {
   const error = isObject(parsed) && isObject(parsed.error) ? parsed.error : null;
   if (!error) return null;
   const message = typeof error.message === 'string' ? error.message : '';
-  const match = /\((\d+) tokens\) exceeds the available context size \((\d+) tokens\)/.exec(message);
+  const match = /\((\d+) tokens\) exceeds the available context size \((\d+) tokens\)/.exec(
+    message
+  );
   if (error.type !== 'exceed_context_size_error' && !match) return null;
-  const actual = typeof error.n_prompt_tokens === 'number' ? error.n_prompt_tokens : Number(match?.[1]);
+  const actual =
+    typeof error.n_prompt_tokens === 'number' ? error.n_prompt_tokens : Number(match?.[1]);
   const limit = typeof error.n_ctx === 'number' ? error.n_ctx : Number(match?.[2]);
   if (!Number.isFinite(actual) || !Number.isFinite(limit)) return null;
   return JSON.stringify({
@@ -162,7 +169,9 @@ async function readBody(req: http.IncomingMessage): Promise<Buffer> {
  * sessizce düşer. Bu ayarlar orada `extra_params` içinde gönderilmelidir.
  */
 function isAnthropicMessagesPath(url: string | undefined): boolean {
-  return /^\/v1\/messages(?:[/?]|$)/.test(url ?? '') && !/^\/v1\/messages\/count_tokens/.test(url ?? '');
+  return (
+    /^\/v1\/messages(?:[/?]|$)/.test(url ?? '') && !/^\/v1\/messages\/count_tokens/.test(url ?? '')
+  );
 }
 
 /** İstenen sınırı ve istemcinin (Claude Code) kendi bütçesini birlikte uygular. */
@@ -179,7 +188,10 @@ function capThinking(body: Json, limit: number, anthropic: boolean): Json {
     reasoning_budget_message: COLAB_THINKING_BUDGET_MESSAGE,
   };
   if (!anthropic) return { ...body, ...fields };
-  const next: Json = { ...body, extra_params: { ...(isObject(body.extra_params) ? body.extra_params : {}), ...fields } };
+  const next: Json = {
+    ...body,
+    extra_params: { ...(isObject(body.extra_params) ? body.extra_params : {}), ...fields },
+  };
   if (thinking && thinking.type === 'enabled') {
     next.thinking = { ...thinking, budget_tokens: budget };
   }
@@ -323,7 +335,10 @@ export function createColabAiGatewayServer(options: ColabAiGatewayOptions): http
               });
               upRes.on('end', () => {
                 const raw = Buffer.concat(chunks);
-                const translated = size <= MAX_ERROR_BODY_BYTES ? toAnthropicContextError(raw.toString('utf8')) : null;
+                const translated =
+                  size <= MAX_ERROR_BODY_BYTES
+                    ? toAnthropicContextError(raw.toString('utf8'))
+                    : null;
                 if (translated) {
                   sendGatewayJson(res, 400, translated);
                   return;

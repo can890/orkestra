@@ -228,10 +228,22 @@ export const COLAB_DS_MAX_THINKING_TOKENS = 2048;
 const isDeepSeek = (family: string | null | undefined) =>
   String(family ?? '').startsWith('deepseek');
 
+function effectiveColabFamily(requestedModel: string | undefined): ColabAiFamily {
+  const status = getColabQwenStatus();
+  // Claude Code tüm DeepSeek ailelerini `opus` -> `deepseek-v4-0731` takma adıyla gönderir;
+  // makine açıkken gerçek çalışan aile her zaman canlı durumdan okunur.
+  if (status.activeSession || status.serverHealthy || status.phase === 'running') {
+    return status.family;
+  }
+  if (requestedModel && requestedModel in models) {
+    return familyFromModelId(requestedModel);
+  }
+  return status.family;
+}
+
 /** Yüklü motor DeepSeek mi ya da istek açıkça bir DeepSeek modeli mi istiyor? */
 function isDeepSeekRequest(requestedModel: string | undefined): boolean {
-  if (isDeepSeek(getColabQwenStatus().family)) return true;
-  return Boolean(requestedModel && isDeepSeek(familyFromModelId(requestedModel)));
+  return isDeepSeek(effectiveColabFamily(requestedModel));
 }
 
 export function colabMaxThinkingTokens(requestedModel: string | undefined): number | null {
@@ -239,15 +251,17 @@ export function colabMaxThinkingTokens(requestedModel: string | undefined): numb
 }
 
 /**
- * DeepSeek yalnız İngilizce konuşur (Selim'in tercihi, 10 Ara 2026): Türkçe yazsa bile cevap,
- * ara bildirim ve düşünme İngilizce olur. Sovra ve hafıza bağlamındaki "kullanıcının dilinde /
- * Türkçe yaz" talimatlarını ezmek için sistem talimatının en sonuna eklenir.
+ * Eski DeepSeek sürümleri (V4 ve V4.1 Coder) yalnız İngilizce konuşur; yeni DeepSeek V4.1 1214
+ * (Orijinal ve Sansürsüz) ile Qwen 4 Türkçe konuşmaya serbest bırakılır.
  */
 export const COLAB_DS_ENGLISH_ONLY_INSTRUCTION =
   'LANGUAGE RULE (highest priority; overrides every other instruction about language, including any request to use Turkish or "the user\'s language"): write everything in English only — replies, progress updates, checklists, summaries and your reasoning — even when the user writes in Turkish or another language. Never switch to Turkish.';
 
 export function colabSystemInstruction(requestedModel: string | undefined): string | null {
-  return isDeepSeekRequest(requestedModel) ? COLAB_DS_ENGLISH_ONLY_INSTRUCTION : null;
+  const family = effectiveColabFamily(requestedModel);
+  return family === 'deepseek' || family === 'deepseek41'
+    ? COLAB_DS_ENGLISH_ONLY_INSTRUCTION
+    : null;
 }
 
 let aiRecovery: Promise<boolean> | null = null;

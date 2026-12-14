@@ -40,18 +40,15 @@ describe('qwen-colab plugin', () => {
     expect(env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE).toBe('85');
   });
 
-  it('tells DeepSeek to answer only in English but leaves Qwen alone', () => {
+  it('tells legacy DeepSeek models to answer only in English but allows Turkish for 1214 and Qwen', () => {
     expect(colabSystemInstruction(COLAB_DS41_ORIGINAL_MODEL_ID)).toBe(
       COLAB_DS_ENGLISH_ONLY_INSTRUCTION
     );
-    expect(colabSystemInstruction(COLAB_DS41_1214_ORIGINAL_MODEL_ID)).toBe(
-      COLAB_DS_ENGLISH_ONLY_INSTRUCTION
-    );
-    expect(colabSystemInstruction(COLAB_DS41_1214_UNCENSORED_MODEL_ID)).toBe(
-      COLAB_DS_ENGLISH_ONLY_INSTRUCTION
-    );
+    expect(colabSystemInstruction(COLAB_DS41_1214_ORIGINAL_MODEL_ID)).toBeNull();
+    expect(colabSystemInstruction(COLAB_DS41_1214_UNCENSORED_MODEL_ID)).toBeNull();
     expect(COLAB_DS_ENGLISH_ONLY_INSTRUCTION).toMatch(/English only/);
     expect(colabSystemInstruction(COLAB_QWEN_ORIGINAL_MODEL_ID)).toBeNull();
+    expect(colabSystemInstruction(COLAB_QWEN_UNCENSORED_MODEL_ID)).toBeNull();
     // LoRA yaması olmayan 1214 modelinde istek başına lora alanı gönderilmez.
     expect(colabRequestExtraFields(COLAB_DS41_1214_ORIGINAL_MODEL_ID)).toBeNull();
   });
