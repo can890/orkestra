@@ -51,4 +51,14 @@ describe('HistoryRefreshTrigger', () => {
     trigger.observe({ lifecycle: 'replaying', historyRevision: 3 }, false);
     expect(trigger.observe({ lifecycle: 'ready', historyRevision: 3 }, true)).toBe(false);
   });
+
+  it('does not request a history refresh when an idle session suspends or closes', () => {
+    // Regression: suspending clears historyRevision to undefined; observing ready(5) -> closed(undefined)
+    // triggered loadHistory(), which immediately woke the suspended session in an endless 30s loop.
+    const trigger = new HistoryRefreshTrigger({ lifecycle: 'ready', historyRevision: 5 });
+    expect(trigger.observe(suspended, false)).toBe(false);
+    expect(trigger.observe(starting, false)).toBe(false);
+    expect(trigger.observe(replaying, false)).toBe(true);
+    expect(trigger.observe({ lifecycle: 'ready', historyRevision: 5 }, false)).toBe(true);
+  });
 });

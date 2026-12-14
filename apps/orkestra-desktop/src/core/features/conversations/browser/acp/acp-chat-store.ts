@@ -1765,7 +1765,11 @@ export class AcpChatStore {
             // A newer head arrived during the read: catch up immediately. Backoff is
             // for unavailable/failed reads, not normal transcript progress.
             if (this._historyRefreshRequested) continue;
-            if (attempt >= MAX_HISTORY_REFRESH_RETRIES) break;
+            if (attempt >= MAX_HISTORY_REFRESH_RETRIES) {
+              // Avoid endless wake loops if loadHistory repeatedly times out (e.g. WireError).
+              this._historyRefreshTrigger?.markRestoreFailed();
+              break;
+            }
             this._historyRefreshRequested = true;
             await systemClock.sleep(Math.min(1_000 * 2 ** attempt++, 15_000), {
               signal: this._scope.signal,
@@ -1787,6 +1791,13 @@ export class AcpChatStore {
     const session = this.session;
     const epoch = this._historyEpoch;
     if (!session || !session.usable || this.hostAccess?.liveAction.kind === 'disabled') return true;
+    if (
+      session.sessionState.current().lifecycle === 'closed' &&
+      this.historyKnown &&
+      !this.chatState.transcript.needsHistory
+    ) {
+      return true;
+    }
 
     try {
       const transcript = this.chatState.transcript;

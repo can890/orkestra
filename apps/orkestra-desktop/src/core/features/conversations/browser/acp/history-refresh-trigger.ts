@@ -41,7 +41,12 @@ export class HistoryRefreshTrigger {
     historyLoading: boolean
   ): boolean {
     const replayCompleted = this.previousLifecycle === 'replaying' && state.lifecycle === 'ready';
-    const historyChanged = this.previousHistoryRevision !== state.historyRevision;
+    // Suspending or closing drops the live history revision to `undefined`; treating that drop as a
+    // history change would call `loadHistory` and immediately wake the session we just idled out.
+    const historyChanged =
+      state.lifecycle !== 'closed' &&
+      state.historyRevision !== undefined &&
+      this.previousHistoryRevision !== state.historyRevision;
     this.previousLifecycle = state.lifecycle;
     this.previousHistoryRevision = state.historyRevision;
     if (replayCompleted || state.lifecycle === 'working') this.restoreFailed = false;
