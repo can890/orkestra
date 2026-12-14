@@ -164,10 +164,10 @@ describe('Colab AI model families', () => {
     expect(runtime.isDeepSeekFamily('deepseek41_1214')).toBe(true);
     expect(runtime.isDeepSeekFamily('qwen')).toBe(false);
     expect(runtime.deepSeekUsesLora('deepseek41')).toBe(true);
-    expect(runtime.deepSeekUsesLora('deepseek41_1214')).toBe(false);
+    expect(runtime.deepSeekUsesLora('deepseek41_1214')).toBe(true);
   });
 
-  it('restores deepseek41_1214 family from persisted state and builds AtomicChat scripts', async () => {
+  it('restores deepseek41_1214 family from persisted state and builds IQ2_XXS + DERISKED LoRA scripts', async () => {
     writeState(
       {
         phase: 'running',
@@ -192,32 +192,40 @@ describe('Colab AI model families', () => {
     const origDl = runtime.buildDeepSeekDownloadScript(spec!, 'original');
     const uncDl = runtime.buildDeepSeekDownloadScript(spec!, 'uncensored');
     expect(origDl.script).toContain('AtomicChat/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF');
-    expect(uncDl.script).toContain('AtomicChat/DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-GGUF');
-    // Sürüm geçişinde 3. parça (103 GB Engram) silinmez; diğer gövde parçaları temizlenir.
-    expect(uncDl.script).toContain('00001-of-00007.gguf');
-    expect(uncDl.script).toContain('00007-of-00007.gguf');
-    expect(uncDl.script).not.toMatch(/rm -f [^\n]*00003-of-00007\.gguf/);
-    expect(uncDl.script).toContain('*DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ1_M-00003-of-00007.gguf');
+    expect(origDl.script).toContain('IQ2_XXS-Engram-Q3_K/*');
+    expect(uncDl.script).toContain('unigilby/DeepSeek-V4.1-Flash-1214-DERISKED-lora');
+    expect(uncDl.script).toContain('DeepSeek-V4.1-Flash-1214-DERISKED-lora.gguf');
+    expect(uncDl.script).toContain('adapter.lora.alpha');
 
     const launchOrig = runtime.buildDeepSeekLaunchScript(spec!, 'original', origDl.firstShard);
     const launchUnc = runtime.buildDeepSeekLaunchScript(spec!, 'uncensored', uncDl.firstShard);
-    expect(launchOrig).toContain('--alias deepseek-v4.1-flash-1214-original');
-    expect(launchUnc).toContain('--alias deepseek-v4.1-flash-1214-uncensored');
+    expect(launchOrig).toContain('--alias deepseek-v4.1-flash-1214');
+    expect(launchUnc).toContain('--alias deepseek-v4.1-flash-1214');
+    expect(launchOrig).toContain(
+      '--lora /content/models/ds41-1214/DeepSeek-V4.1-Flash-1214-DERISKED-lora.gguf --lora-init-without-apply'
+    );
     expect(launchOrig).toContain(
       '--mmproj /content/models/ds41-1214/mmproj-DeepSeek-V4.1-Flash-1214-BF16.gguf'
     );
-    expect(launchOrig).not.toContain('--lora ');
     expect(launchOrig).toContain(
-      'dd if=/content/models/ds41-1214/IQ1_M/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ1_M-00003-of-00007.gguf'
+      'dd if=/content/models/ds41-1214/IQ2_XXS-Engram-Q3_K/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-Engram-Q3_K-00003-of-00007.gguf'
     );
 
     // Claude Code `opus` takma adını `deepseek-v4-0731` olarak gönderse bile canlı 1214
-    // ailesinde Türkçe engellenmez, ancak düşünme bütçesi korunur.
+    // ailesinde Türkçe engellenmez, düşünme bütçesi ve anında LoRA sürüm geçişi çalışır.
     const pluginIndex = await import('./index');
     expect(pluginIndex.colabSystemInstruction(runtime.COLAB_DS4_ORIGINAL_MODEL_ID)).toBeNull();
     expect(pluginIndex.colabSystemInstruction(runtime.COLAB_QWEN_UNCENSORED_MODEL_ID)).toBeNull();
     expect(pluginIndex.colabMaxThinkingTokens(runtime.COLAB_DS4_ORIGINAL_MODEL_ID)).toBe(
       pluginIndex.COLAB_DS_MAX_THINKING_TOKENS
     );
+    expect(
+      pluginIndex.colabRequestExtraFields(runtime.COLAB_DS41_1214_UNCENSORED_MODEL_ID)
+    ).toEqual({
+      lora: [{ id: 0, scale: 1 }],
+    });
+    expect(pluginIndex.colabRequestExtraFields(runtime.COLAB_DS41_1214_ORIGINAL_MODEL_ID)).toEqual({
+      lora: [{ id: 0, scale: 0 }],
+    });
   });
 });

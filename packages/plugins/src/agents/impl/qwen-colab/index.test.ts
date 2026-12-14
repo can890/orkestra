@@ -49,7 +49,7 @@ describe('qwen-colab plugin', () => {
     expect(COLAB_DS_ENGLISH_ONLY_INSTRUCTION).toMatch(/English only/);
     expect(colabSystemInstruction(COLAB_QWEN_ORIGINAL_MODEL_ID)).toBeNull();
     expect(colabSystemInstruction(COLAB_QWEN_UNCENSORED_MODEL_ID)).toBeNull();
-    // LoRA yaması olmayan 1214 modelinde istek başına lora alanı gönderilmez.
+    // Varsayılan (Qwen) durumda istek başına DeepSeek LoRA alanı gönderilmez.
     expect(colabRequestExtraFields(COLAB_DS41_1214_ORIGINAL_MODEL_ID)).toBeNull();
   });
 

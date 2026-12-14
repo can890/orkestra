@@ -126,6 +126,8 @@ export interface DeepSeekSpec {
   mmprojFile: string | null;
   loraRepo: string | null;
   loraFile: string | null;
+  /** LoRA Hugging Face'te PEFT safetensors olarak duruyorsa indirilince GGUF'a çevrilir. */
+  loraPeftSource?: { file: string; alpha: number } | null;
   remoteDir: string;
   /** Sunucunun bildirdiği ad; başka modelin sunucusu bununla eşleşmez, yeniden başlatılır. */
   serverAlias: string;
@@ -185,28 +187,29 @@ const DS41_SPEC: DeepSeekSpec = {
   loadMinutes: 3,
 };
 
-// DeepSeek V4.1 Flash 1214 (AtomicChat GSQ-RCO IQ1_M): bilgisayar kullanımı ve paralel araç
-// çağrısı geliştirilmiş 14 Aralık sürümü. Parça 3 (103 GB) Engram arama tablosudur ve Orijinal
-// ile Sansürsüz arasında ortaktır; sürüm geçişinde yalnız gövde (~113 GB) değişir, görsel okur.
+// DeepSeek V4.1 Flash 1214 (AtomicChat GSQ-RCO IQ2_XXS + Q3_K Engram, 209 GB): bilgisayar
+// kullanımı, Türkçe ve paralel araç çağrısı güçlü 14 Aralık sürümü. Parça 3 (79 GB) Engram
+// arama tablosudur; sansürsüz geçişi 11 MB'lık DERISKED LoRA yamasıyla anında yapılır.
 const DS41_1214_SPEC: DeepSeekSpec = {
   family: 'deepseek41_1214',
   label: 'DeepSeek V4.1 1214',
   originalId: 'deepseek-v4.1-1214',
   uncensoredId: 'deepseek-v4.1-1214-uncensored',
   repo: 'AtomicChat/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF',
-  uncensoredRepo: 'AtomicChat/DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-GGUF',
-  quantDir: 'IQ1_M',
-  shardPrefix: 'DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ1_M',
+  uncensoredRepo: null,
+  quantDir: 'IQ2_XXS-Engram-Q3_K',
+  shardPrefix: 'DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-Engram-Q3_K',
   shardCount: 7,
   engramFile: null,
   engramShardIndex: 3,
   mmprojFile: 'mmproj-DeepSeek-V4.1-Flash-1214-BF16.gguf',
-  loraRepo: null,
-  loraFile: null,
+  loraRepo: 'unigilby/DeepSeek-V4.1-Flash-1214-DERISKED-lora',
+  loraFile: 'DeepSeek-V4.1-Flash-1214-DERISKED-lora.gguf',
+  loraPeftSource: { file: 'adapter_model.safetensors', alpha: 8.0 },
   remoteDir: '/content/models/ds41-1214',
   serverAlias: 'deepseek-v4.1-flash-1214',
-  sizeLabel: '217 GB',
-  downloadMinutes: 12,
+  sizeLabel: '209 GB',
+  downloadMinutes: 11,
   loadMinutes: 3,
 };
 
@@ -2264,25 +2267,65 @@ ls ${firstShard}
     return { script, firstShard };
   }
 
+  const loraDownloadBlock = spec.loraPeftSource
+    ? `if [ ! -f ${spec.remoteDir}/${spec.loraFile} ]; then
+  pip install -q -U huggingface_hub gguf safetensors >/dev/null 2>&1 || true
+  python3 - <<'PY'
+import numpy as np, gguf
+from huggingface_hub import hf_hub_download
+from safetensors import safe_open
+src = hf_hub_download(${JSON.stringify(spec.loraRepo)}, ${JSON.stringify(spec.loraPeftSource.file)}, local_dir="/tmp/ds-lora-src")
+w = gguf.GGUFWriter(${JSON.stringify(`${spec.remoteDir}/${spec.loraFile}`)}, arch="deepseek41")
+w.add_type(gguf.GGUFType.ADAPTER)
+w.add_string("adapter.type", "lora")
+w.add_float32("adapter.lora.alpha", ${spec.loraPeftSource.alpha})
+with safe_open(src, framework="numpy") as f:
+    for k in sorted(f.keys()):
+        parts = k.split(".")
+        layer = parts[3]
+        side = "lora_a" if parts[6] == "lora_A" else "lora_b"
+        arr = np.ascontiguousarray(f.get_tensor(k), dtype=np.float32)
+        w.add_tensor(f"blk.{layer}.attn_output_b.weight.{side}", arr)
+w.write_header_to_file()
+w.write_kv_data_to_file()
+w.write_tensors_to_file()
+w.close()
+PY
+  rm -rf /tmp/ds-lora-src
+fi`
+    : `if [ ! -f ${spec.remoteDir}/${spec.loraFile} ]; then
+  python3 - <<'PY'
+from huggingface_hub import hf_hub_download
+hf_hub_download("${spec.loraRepo}", "${spec.loraFile}", local_dir="${spec.remoteDir}")
+PY
+fi`;
+
   const script = `set -e
 # Başka model seçildi: önceki modelin dosyaları silinir (gerektiğinde yeniden iner).
 rm -rf ${otherDirs}
 mkdir -p ${quantDir}
+# Eski sıkıştırma klasörü kaldıysa (ör. IQ1_M -> IQ2_XXS-Engram-Q3_K) diski boşalt.
+for d in ${spec.remoteDir}/*/; do
+  [ -d "$d" ] || continue
+  base=$(basename "$d")
+  if [ "$base" != "${spec.quantDir}" ]; then
+    pkill -x llama-server || true
+    rm -rf "$d"
+  fi
+done
 if ! { ${presentCheck}; }; then
+  rm -rf ${spec.remoteDir}/.cache /root/.cache/huggingface
   export HF_XET_HIGH_PERFORMANCE=1
+  export HF_XET_CHUNK_CACHE_SIZE_BYTES=1073741824
   pip install -q -U huggingface_hub hf_xet >/dev/null 2>&1 || true
   python3 - <<'PY'
 from huggingface_hub import snapshot_download
 snapshot_download("${targetRepo}", allow_patterns=${JSON.stringify(patterns)}, local_dir="${spec.remoteDir}")
 PY
+  rm -rf ${spec.remoteDir}/.cache /root/.cache/huggingface
 fi
 ${spec.engramFile ? `# Engram dosyası gövdenin son parçasıdır; llama.cpp diğer parçaları aynı klasörden açar.\nln -sf ../${spec.engramFile} ${quantDir}/${shardName(spec.shardCount)}\n` : ''}# Yama küçüktür ve her zaman iner: Orijinal/Sansürsüz geçişi yeniden yükleme olmadan yapılır.
-if [ ! -f ${spec.remoteDir}/${spec.loraFile} ]; then
-  python3 - <<'PY'
-from huggingface_hub import hf_hub_download
-hf_hub_download("${spec.loraRepo}", "${spec.loraFile}", local_dir="${spec.remoteDir}")
-PY
-fi
+${loraDownloadBlock}
 ls ${firstShard}
 `;
   return { script, firstShard };

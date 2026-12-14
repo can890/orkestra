@@ -113,13 +113,13 @@ const models = {
   [COLAB_DS41_1214_ORIGINAL_MODEL_ID]: {
     name: 'DeepSeek V4.1 Flash 1214 Orijinal (AtomicChat)',
     description:
-      '14 Aralık DeepSeek V4.1 Flash 1214 (AtomicChat GSQ-RCO IQ1_M); gelişmiş bilgisayar kullanımı ve paralel araç çağrısı, görsel okur, 128 bin bağlam. Yalnız Colab G4; ilk açılış ~15 dk (217 GB iner).',
+      '14 Aralık DeepSeek V4.1 Flash 1214 (AtomicChat GSQ-RCO IQ2_XXS + Q3_K Engram); Türkçe ve bilgisayar kullanımı güçlü, görsel okur, 128 bin bağlam. Yalnız Colab G4; ilk açılış ~14 dk (209 GB iner).',
     modelFeatures: { contextWindowSize: 131072, intelligence: 5, speed: 3 },
   },
   [COLAB_DS41_1214_UNCENSORED_MODEL_ID]: {
-    name: 'DeepSeek V4.1 Flash 1214 Sansürsüz (AtomicChat)',
+    name: 'DeepSeek V4.1 Flash 1214 Sansürsüz (DERISKED)',
     description:
-      'DeepSeek V4.1 Flash 1214 Sansürsüz (AtomicChat GSQ-RCO IQ1_M); görsel okur, 128 bin bağlam. Orijinalle geçişte ortak 103 GB Engram korunur, yalnız gövde (~113 GB) değişir. Yalnız Colab G4.',
+      'DeepSeek V4.1 Flash 1214 üzerine 11 MB DERISKED sansürsüz LoRA yaması; Türkçe ve görsel destekli, Orijinalle anında geçiş, 128 bin bağlam. Yalnız Colab G4.',
     modelFeatures: { contextWindowSize: 131072, intelligence: 5, speed: 3 },
   },
 };
