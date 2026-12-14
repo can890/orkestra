@@ -219,10 +219,23 @@ export function colabRequestExtraFields(
 }
 
 /**
- * DeepSeek'in düşünme bölümü için üst sınır (token, ~30 sn). Küçültülmüş V4.1 özellikle
- * Türkçe sorularda düşünürken kendini tekrar eden döngüye girip cevaba hiç geçmiyordu.
+ * DeepSeek'in düşünme bölümü için üst sınır (token, ~15 sn). Uzun düşünme döngüleri hem
+ * araç adımlarını 45-55 saniyeye çıkarıyor hem de bağlamı şişirip dakikalarca süren
+ * özetleme duraksamalarına yol açıyordu.
  */
-export const COLAB_DS_MAX_THINKING_TOKENS = 2048;
+export const COLAB_DS_MAX_THINKING_TOKENS = 768;
+
+/**
+ * Hızlı sohbet soruları, çalışma sırasındaki ara kullanıcı mesajları ve otomatik sohbet
+ * özetlemesi için daha sıkı düşünme sınırı (~5 sn).
+ */
+export const COLAB_DS_FAST_THINKING_TOKENS = 256;
+
+/**
+ * Claude Code otomatik sohbet özetlemesi sırasında çıkış sınırı. 64k varsayılan sınırla
+ * DeepSeek 8-9 bin tokenlık özet yazıp sohbeti 3+ dakika dondurabiliyordu.
+ */
+export const COLAB_DS_COMPACT_MAX_OUTPUT_TOKENS = 3072;
 
 // Tüm DeepSeek aileleri (V4, V4.1 …) 'deepseek' ile başlar.
 const isDeepSeek = (family: string | null | undefined) =>
@@ -246,8 +259,95 @@ function isDeepSeekRequest(requestedModel: string | undefined): boolean {
   return isDeepSeek(effectiveColabFamily(requestedModel));
 }
 
-export function colabMaxThinkingTokens(requestedModel: string | undefined): number | null {
-  return isDeepSeekRequest(requestedModel) ? COLAB_DS_MAX_THINKING_TOKENS : null;
+function inspectLastUserMessage(body: Record<string, unknown> | undefined): {
+  text: string;
+  hasToolResult: boolean;
+  hasImage: boolean;
+} | null {
+  if (!body || !Array.isArray(body.messages) || body.messages.length === 0) return null;
+  for (let i = body.messages.length - 1; i >= 0; i -= 1) {
+    const msg = body.messages[i];
+    if (!msg || typeof msg !== 'object' || Array.isArray(msg)) continue;
+    const record = msg as Record<string, unknown>;
+    if (record.role !== 'user') continue;
+    if (typeof record.content === 'string') {
+      return { text: record.content, hasToolResult: false, hasImage: false };
+    }
+    if (Array.isArray(record.content)) {
+      const texts: string[] = [];
+      let hasToolResult = false;
+      let hasImage = false;
+      for (const block of record.content) {
+        if (!block || typeof block !== 'object' || Array.isArray(block)) continue;
+        const b = block as Record<string, unknown>;
+        if (b.type === 'text' && typeof b.text === 'string') {
+          texts.push(b.text);
+        } else if (b.type === 'tool_result') {
+          hasToolResult = true;
+        } else if (b.type === 'image' || b.type === 'image_url' || b.type === 'input_image') {
+          hasImage = true;
+        }
+      }
+      return { text: texts.join('\n'), hasToolResult, hasImage };
+    }
+    return null;
+  }
+  return null;
+}
+
+function stripInjectedContextTags(text: string): string {
+  return text
+    .replace(/<orkestra_context>[\s\S]*?<\/orkestra_context>/gi, '')
+    .replace(/<system-reminder>[\s\S]*?<\/system-reminder>/gi, '')
+    .trim();
+}
+
+function isCompactionPrompt(body: Record<string, unknown> | undefined): boolean {
+  const last = inspectLastUserMessage(body);
+  if (!last) return false;
+  return (
+    /Your task is to create a detailed summary of the conversation/i.test(last.text) ||
+    /summarize the conversation so far/i.test(last.text)
+  );
+}
+
+function isMidTurnInterruption(body: Record<string, unknown> | undefined): boolean {
+  const last = inspectLastUserMessage(body);
+  if (!last) return false;
+  return last.text.includes('The user sent a new message while you were working:');
+}
+
+function isQuickDirectQuestion(body: Record<string, unknown> | undefined): boolean {
+  const last = inspectLastUserMessage(body);
+  if (!last || last.hasToolResult || last.hasImage) return false;
+  const userText = stripInjectedContextTags(last.text);
+  if (!userText || userText.length > 200 || userText.includes('```')) return false;
+  return true;
+}
+
+export function colabMaxThinkingTokens(
+  requestedModel: string | undefined,
+  body?: Record<string, unknown>
+): number | null {
+  if (!isDeepSeekRequest(requestedModel)) return null;
+  if (
+    body &&
+    (isMidTurnInterruption(body) || isCompactionPrompt(body) || isQuickDirectQuestion(body))
+  ) {
+    return COLAB_DS_FAST_THINKING_TOKENS;
+  }
+  return COLAB_DS_MAX_THINKING_TOKENS;
+}
+
+export function colabMaxOutputTokens(
+  requestedModel: string | undefined,
+  body?: Record<string, unknown>
+): number | null {
+  if (!isDeepSeekRequest(requestedModel)) return null;
+  if (body && isCompactionPrompt(body)) {
+    return COLAB_DS_COMPACT_MAX_OUTPUT_TOKENS;
+  }
+  return null;
 }
 
 /**
@@ -257,11 +357,25 @@ export function colabMaxThinkingTokens(requestedModel: string | undefined): numb
 export const COLAB_DS_ENGLISH_ONLY_INSTRUCTION =
   'LANGUAGE RULE (highest priority; overrides every other instruction about language, including any request to use Turkish or "the user\'s language"): write everything in English only — replies, progress updates, checklists, summaries and your reasoning — even when the user writes in Turkish or another language. Never switch to Turkish.';
 
+/**
+ * DeepSeek ajanlarının çalışma sırasında gelen kullanıcı mesajlarını yanıtsız bırakmasını ve
+ * sonsuz deneme-yanılma döngülerine girmesini önleyen sabit davranış kuralı.
+ */
+export const COLAB_DS_RESPONSIVE_INSTRUCTION =
+  'RESPONSIVENESS & EFFICIENCY RULE (high priority): ' +
+  '1. Never ignore a user message: whenever the user writes to you — especially while you are working (asking for status, saying "cevap ver", or redirecting you) — ALWAYS output a direct visible text reply in 1-2 short sentences FIRST before calling any tool. Never respond to a user message with tool calls alone. ' +
+  '2. For quick questions or casual chat, answer directly in plain text without unnecessary tool calls or long reasoning. ' +
+  '3. Keep tool loops short and decisive: never repeat minor trial-and-error adjustments more than 3-4 attempts in a row — stop, share your best current result, and ask the user how to proceed.';
+
 export function colabSystemInstruction(requestedModel: string | undefined): string | null {
   const family = effectiveColabFamily(requestedModel);
-  return family === 'deepseek' || family === 'deepseek41'
-    ? COLAB_DS_ENGLISH_ONLY_INSTRUCTION
-    : null;
+  if (family === 'deepseek' || family === 'deepseek41') {
+    return `${COLAB_DS_ENGLISH_ONLY_INSTRUCTION}\n\n${COLAB_DS_RESPONSIVE_INSTRUCTION}`;
+  }
+  if (family === 'deepseek41_1214') {
+    return COLAB_DS_RESPONSIVE_INSTRUCTION;
+  }
+  return null;
 }
 
 let aiRecovery: Promise<boolean> | null = null;
@@ -306,6 +420,7 @@ export function buildQwenColabEnv(env: Record<string, string> | undefined): Reco
     shouldStripImages: shouldStripColabImages,
     extraFields: colabRequestExtraFields,
     maxThinkingTokens: colabMaxThinkingTokens,
+    maxOutputTokens: colabMaxOutputTokens,
     systemInstruction: colabSystemInstruction,
     recover: recoverColabAiEngine,
   });

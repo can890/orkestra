@@ -80,7 +80,18 @@ export interface ColabAiGatewayOptions {
    * kendini tekrar eden döngüye girip hiç cevaba geçmeyebiliyor; ekranda yalnız "düşünüyor"
    * kalıyordu. Sınır dolunca sunucu düşünmeyi kapatıp cevaba geçirir. null: sınır yok.
    */
-  maxThinkingTokens?: (requestedModel: string | undefined) => number | null;
+  maxThinkingTokens?: (
+    requestedModel: string | undefined,
+    body?: Record<string, unknown>
+  ) => number | null;
+  /**
+   * Yanıtın toplam çıkış uzunluğu için isteğe bağlı üst sınır (ör. otomatik sohbet özetlemesinin
+   * binlerce kelime üretip sohbeti dakikalarca dondurmaması için). null: sınır yok.
+   */
+  maxOutputTokens?: (
+    requestedModel: string | undefined,
+    body?: Record<string, unknown>
+  ) => number | null;
   /**
    * Sistem talimatının sonuna eklenecek kural (ör. DeepSeek'in yalnız İngilizce konuşması).
    * Sona eklenir ki diğer dil talimatlarını geçersiz kılsın; sabit olduğu için sunucunun istem
@@ -198,6 +209,24 @@ function capThinking(body: Json, limit: number, anthropic: boolean): Json {
   return next;
 }
 
+/** İstenen çıkış üst sınırını uygular; istemcinin daha küçük sınırı varsa korur. */
+function capOutputTokens(body: Json, limit: number): Json {
+  const next: Json = { ...body };
+  let modified = false;
+  if (typeof next.max_tokens === 'number' && next.max_tokens > limit) {
+    next.max_tokens = limit;
+    modified = true;
+  } else if (next.max_tokens === undefined) {
+    next.max_tokens = limit;
+    modified = true;
+  }
+  if (typeof next.max_completion_tokens === 'number' && next.max_completion_tokens > limit) {
+    next.max_completion_tokens = limit;
+    modified = true;
+  }
+  return modified ? next : body;
+}
+
 /** Anthropic `system` alanının ya da OpenAI sistem mesajının sonuna talimat ekler. */
 export function appendSystemInstruction(body: Json, text: string, anthropic: boolean): Json {
   if (anthropic) {
@@ -264,13 +293,26 @@ async function prepareBody(
   }
   let thinkingLimit: number | null = null;
   try {
-    thinkingLimit = options.maxThinkingTokens ? options.maxThinkingTokens(model) : null;
+    thinkingLimit = options.maxThinkingTokens ? options.maxThinkingTokens(model, body) : null;
   } catch {
     thinkingLimit = null;
   }
   if (thinkingLimit !== null && thinkingLimit > 0 && Array.isArray(body.messages)) {
     body = capThinking(body, thinkingLimit, anthropic);
     changed = true;
+  }
+  let outputLimit: number | null = null;
+  try {
+    outputLimit = options.maxOutputTokens ? options.maxOutputTokens(model, body) : null;
+  } catch {
+    outputLimit = null;
+  }
+  if (outputLimit !== null && outputLimit > 0 && Array.isArray(body.messages)) {
+    const capped = capOutputTokens(body, outputLimit);
+    if (capped !== body) {
+      body = capped;
+      changed = true;
+    }
   }
   let instruction: string | null = null;
   try {

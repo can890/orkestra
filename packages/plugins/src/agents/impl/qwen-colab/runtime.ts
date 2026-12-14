@@ -2409,6 +2409,9 @@ nohup ${DS4_ENGINE_DIR}/build/bin/llama-server \\
   --cache-ram ${cacheRamMb} \\
   -c ${COLAB_DS4_CONTEXT_WINDOW} \\
   -np 1 \\
+  --no-reasoning-preserve \\
+  --reasoning-budget 768 \\
+  --reasoning-budget-message "I have thought enough; now I will answer directly." \\
   --host 127.0.0.1 --port ${COLAB_QWEN_PORT} \\
   --alias ${effectiveAlias} \\
   --jinja \\

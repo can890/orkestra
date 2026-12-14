@@ -210,12 +210,18 @@ describe('Colab AI model families', () => {
     expect(launchOrig).toContain(
       'dd if=/content/models/ds41-1214/IQ2_XXS-Engram-Q3_K/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-Engram-Q3_K-00003-of-00007.gguf'
     );
+    expect(launchOrig).toContain('--no-reasoning-preserve');
+    expect(launchOrig).toContain('--reasoning-budget 768');
 
     // Claude Code `opus` takma adını `deepseek-v4-0731` olarak gönderse bile canlı 1214
-    // ailesinde Türkçe engellenmez, düşünme bütçesi ve anında LoRA sürüm geçişi çalışır.
+    // ailesinde Türkçe engellenmez, yanıt hızı/kuralı ve anında LoRA sürüm geçişi çalışır.
     const pluginIndex = await import('./index');
-    expect(pluginIndex.colabSystemInstruction(runtime.COLAB_DS4_ORIGINAL_MODEL_ID)).toBeNull();
-    expect(pluginIndex.colabSystemInstruction(runtime.COLAB_QWEN_UNCENSORED_MODEL_ID)).toBeNull();
+    expect(pluginIndex.colabSystemInstruction(runtime.COLAB_DS4_ORIGINAL_MODEL_ID)).toBe(
+      pluginIndex.COLAB_DS_RESPONSIVE_INSTRUCTION
+    );
+    expect(pluginIndex.colabSystemInstruction(runtime.COLAB_QWEN_UNCENSORED_MODEL_ID)).toBe(
+      pluginIndex.COLAB_DS_RESPONSIVE_INSTRUCTION
+    );
     expect(pluginIndex.colabMaxThinkingTokens(runtime.COLAB_DS4_ORIGINAL_MODEL_ID)).toBe(
       pluginIndex.COLAB_DS_MAX_THINKING_TOKENS
     );

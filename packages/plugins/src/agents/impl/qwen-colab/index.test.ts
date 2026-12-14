@@ -2,8 +2,14 @@ import './test-home';
 import { describe, expect, it } from 'vitest';
 import { COLAB_AI_GATEWAY_URL } from './gateway';
 import {
+  COLAB_DS_COMPACT_MAX_OUTPUT_TOKENS,
   COLAB_DS_ENGLISH_ONLY_INSTRUCTION,
+  COLAB_DS_FAST_THINKING_TOKENS,
+  COLAB_DS_MAX_THINKING_TOKENS,
+  COLAB_DS_RESPONSIVE_INSTRUCTION,
   buildQwenColabEnv,
+  colabMaxOutputTokens,
+  colabMaxThinkingTokens,
   colabRequestExtraFields,
   colabSystemInstruction,
   enrichQwenColabUpdate,
@@ -40,17 +46,82 @@ describe('qwen-colab plugin', () => {
     expect(env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE).toBe('85');
   });
 
-  it('tells legacy DeepSeek models to answer only in English but allows Turkish for 1214 and Qwen', () => {
-    expect(colabSystemInstruction(COLAB_DS41_ORIGINAL_MODEL_ID)).toBe(
-      COLAB_DS_ENGLISH_ONLY_INSTRUCTION
+  it('tells legacy DeepSeek models to answer only in English, allows Turkish for 1214, and enforces responsiveness', () => {
+    const legacy = colabSystemInstruction(COLAB_DS41_ORIGINAL_MODEL_ID);
+    expect(legacy).toContain(COLAB_DS_ENGLISH_ONLY_INSTRUCTION);
+    expect(legacy).toContain(COLAB_DS_RESPONSIVE_INSTRUCTION);
+    expect(colabSystemInstruction(COLAB_DS41_1214_ORIGINAL_MODEL_ID)).toBe(
+      COLAB_DS_RESPONSIVE_INSTRUCTION
     );
-    expect(colabSystemInstruction(COLAB_DS41_1214_ORIGINAL_MODEL_ID)).toBeNull();
-    expect(colabSystemInstruction(COLAB_DS41_1214_UNCENSORED_MODEL_ID)).toBeNull();
+    expect(colabSystemInstruction(COLAB_DS41_1214_UNCENSORED_MODEL_ID)).toBe(
+      COLAB_DS_RESPONSIVE_INSTRUCTION
+    );
     expect(COLAB_DS_ENGLISH_ONLY_INSTRUCTION).toMatch(/English only/);
     expect(colabSystemInstruction(COLAB_QWEN_ORIGINAL_MODEL_ID)).toBeNull();
     expect(colabSystemInstruction(COLAB_QWEN_UNCENSORED_MODEL_ID)).toBeNull();
     // Varsayılan (Qwen) durumda istek başına DeepSeek LoRA alanı gönderilmez.
     expect(colabRequestExtraFields(COLAB_DS41_1214_ORIGINAL_MODEL_ID)).toBeNull();
+  });
+
+  it('tightens thinking budget for quick questions, mid-turn messages, and compaction while capping compaction output', () => {
+    const m = COLAB_DS41_1214_ORIGINAL_MODEL_ID;
+    // Normal araç / çok adımlı istek: 768 token düşünme sınırı, çıkış sınırı yok.
+    const toolBody = {
+      messages: [
+        {
+          role: 'user',
+          content: [{ type: 'tool_result', tool_use_id: 't1', content: 'ok' }],
+        },
+      ],
+    };
+    expect(colabMaxThinkingTokens(m, toolBody)).toBe(COLAB_DS_MAX_THINKING_TOKENS);
+    expect(colabMaxOutputTokens(m, toolBody)).toBeNull();
+
+    // Kısa doğrudan sohbet sorusu (eklenen orkestra_context bloğu hariç tutulur): hızlı 256 token sınırı.
+    const quickBody = {
+      messages: [
+        {
+          role: 'user',
+          content:
+            'selam kanka naber <orkestra_context>cok uzun sistem metni...</orkestra_context>',
+        },
+      ],
+    };
+    expect(colabMaxThinkingTokens(m, quickBody)).toBe(COLAB_DS_FAST_THINKING_TOKENS);
+    expect(colabMaxOutputTokens(m, quickBody)).toBeNull();
+
+    // Çalışma sırasında gelen ara kullanıcı mesajı: hemen görünür yanıt için 256 token sınırı.
+    const midTurnBody = {
+      messages: [
+        {
+          role: 'user',
+          content: [
+            { type: 'tool_result', tool_use_id: 't2', content: 'done' },
+            {
+              type: 'text',
+              text: 'The user sent a new message while you were working:\nhey adamım cevap ver',
+            },
+          ],
+        },
+      ],
+    };
+    expect(colabMaxThinkingTokens(m, midTurnBody)).toBe(COLAB_DS_FAST_THINKING_TOKENS);
+
+    // Otomatik sohbet özetlemesi: 256 düşünme + 3072 çıkış sınırı (dakikalarca dondurmaz).
+    const compactBody = {
+      messages: [
+        {
+          role: 'user',
+          content: 'Your task is to create a detailed summary of the conversation so far.',
+        },
+      ],
+    };
+    expect(colabMaxThinkingTokens(m, compactBody)).toBe(COLAB_DS_FAST_THINKING_TOKENS);
+    expect(colabMaxOutputTokens(m, compactBody)).toBe(COLAB_DS_COMPACT_MAX_OUTPUT_TOKENS);
+
+    // Qwen 4 için sınır uygulanmaz.
+    expect(colabMaxThinkingTokens(COLAB_QWEN_ORIGINAL_MODEL_ID, compactBody)).toBeNull();
+    expect(colabMaxOutputTokens(COLAB_QWEN_ORIGINAL_MODEL_ID, compactBody)).toBeNull();
   });
 
   it('localizes model options to Qwen 4, DeepSeek V4, V4.1 Coder, and V4.1 1214', () => {

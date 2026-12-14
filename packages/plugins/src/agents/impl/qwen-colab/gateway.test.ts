@@ -34,7 +34,11 @@ describe('stripImagesFromRequestBody', () => {
       { type: 'text', text: COLAB_IMAGE_PLACEHOLDER },
     ]);
     expect(out.messages[1]?.content).toEqual([
-      { type: 'tool_result', tool_use_id: 't1', content: [{ type: 'text', text: COLAB_IMAGE_PLACEHOLDER }] },
+      {
+        type: 'tool_result',
+        tool_use_id: 't1',
+        content: [{ type: 'text', text: COLAB_IMAGE_PLACEHOLDER }],
+      },
     ]);
     expect(out.messages[2]?.content).toBe('düz metin');
     // Asıl gövde değişmez.
@@ -77,7 +81,9 @@ describe('toAnthropicContextError', () => {
   });
 
   it('leaves other errors alone', () => {
-    expect(toAnthropicContextError('{"error":{"message":"bad","type":"invalid_request_error"}}')).toBeNull();
+    expect(
+      toAnthropicContextError('{"error":{"message":"bad","type":"invalid_request_error"}}')
+    ).toBeNull();
     expect(toAnthropicContextError('not json')).toBeNull();
   });
 });
@@ -89,7 +95,11 @@ describe('appendSystemInstruction', () => {
       'base\n\nEnglish only.'
     );
     expect(
-      appendSystemInstruction({ system: [{ type: 'text', text: 'base' }], messages: [] }, RULE, true).system
+      appendSystemInstruction(
+        { system: [{ type: 'text', text: 'base' }], messages: [] },
+        RULE,
+        true
+      ).system
     ).toEqual([
       { type: 'text', text: 'base' },
       { type: 'text', text: RULE },
@@ -99,7 +109,12 @@ describe('appendSystemInstruction', () => {
 
   it('appends to the OpenAI system message or adds one first', () => {
     const withSystem = appendSystemInstruction(
-      { messages: [{ role: 'system', content: 'base' }, { role: 'user', content: 'hi' }] },
+      {
+        messages: [
+          { role: 'system', content: 'base' },
+          { role: 'user', content: 'hi' },
+        ],
+      },
       RULE,
       false
     );
@@ -107,7 +122,11 @@ describe('appendSystemInstruction', () => {
       { role: 'system', content: 'base\n\nEnglish only.' },
       { role: 'user', content: 'hi' },
     ]);
-    const without = appendSystemInstruction({ messages: [{ role: 'user', content: 'hi' }] }, RULE, false);
+    const without = appendSystemInstruction(
+      { messages: [{ role: 'user', content: 'hi' }] },
+      RULE,
+      false
+    );
     expect(without.messages).toEqual([
       { role: 'system', content: RULE },
       { role: 'user', content: 'hi' },
@@ -161,7 +180,10 @@ describe('createColabAiGatewayServer', () => {
     expect(res.status).toBe(200);
     expect(await res.text()).toBe('data: one\n\ndata: two\n\n');
     const forwarded = JSON.parse(received[0] ?? '{}') as typeof request;
-    expect(forwarded.messages[0]?.content[0]).toEqual({ type: 'text', text: COLAB_IMAGE_PLACEHOLDER });
+    expect(forwarded.messages[0]?.content[0]).toEqual({
+      type: 'text',
+      text: COLAB_IMAGE_PLACEHOLDER,
+    });
     expect(forwarded.messages[0]?.content[1]).toEqual({ type: 'text', text: 'devam' });
   });
 
@@ -241,7 +263,11 @@ describe('createColabAiGatewayServer', () => {
       messages,
       thinking: { type: 'enabled', budget_tokens: 31999 },
     });
-    await post('/v1/messages', { model: 'm', messages, thinking: { type: 'enabled', budget_tokens: 500 } });
+    await post('/v1/messages', {
+      model: 'm',
+      messages,
+      thinking: { type: 'enabled', budget_tokens: 500 },
+    });
     await post('/v1/messages', { model: 'm', messages });
     await post('/v1/chat/completions', { model: 'm', messages });
     await post('/v1/messages', { model: 'm', messages, thinking: { type: 'disabled' } });
@@ -273,7 +299,9 @@ describe('createColabAiGatewayServer', () => {
           // Motor aynı porttan geri gelir.
           revived = http.createServer((_req, res) => res.end('geri geldi'));
           servers.push(revived);
-          await new Promise<void>((resolve) => revived!.listen(deadPort, '127.0.0.1', () => resolve()));
+          await new Promise<void>((resolve) =>
+            revived!.listen(deadPort, '127.0.0.1', () => resolve())
+          );
           return true;
         },
       })
@@ -321,7 +349,8 @@ describe('createColabAiGatewayServer', () => {
   it('rewrites context overflow on /v1/messages but passes other 400s through', async () => {
     const upstreamPort = await listen(
       http.createServer((req, res) => {
-        const body = req.headers['x-case'] === 'ctx' ? LLAMA_CONTEXT_ERROR : '{"error":{"message":"baska"}}';
+        const body =
+          req.headers['x-case'] === 'ctx' ? LLAMA_CONTEXT_ERROR : '{"error":{"message":"baska"}}';
         res.writeHead(400, { 'content-type': 'application/json; charset=utf-8' });
         res.end(body);
       })
@@ -333,7 +362,11 @@ describe('createColabAiGatewayServer', () => {
       fetch(`http://127.0.0.1:${gatewayPort}${path}`, {
         method: 'POST',
         headers: { 'content-type': 'application/json', 'x-case': kind },
-        body: JSON.stringify({ model: 'm', stream: true, messages: [{ role: 'user', content: 'hi' }] }),
+        body: JSON.stringify({
+          model: 'm',
+          stream: true,
+          messages: [{ role: 'user', content: 'hi' }],
+        }),
       });
     const ctx = await call('/v1/messages', 'ctx');
     expect(ctx.status).toBe(400);
@@ -347,6 +380,47 @@ describe('createColabAiGatewayServer', () => {
     const openai = await call('/v1/chat/completions', 'ctx');
     expect(openai.status).toBe(400);
     expect(await openai.text()).toBe(LLAMA_CONTEXT_ERROR);
+  });
+
+  it('caps max_tokens via maxOutputTokens while keeping smaller client limits', async () => {
+    const { received, upstreamPort } = await captureUpstream();
+    const gatewayPort = await listen(
+      createColabAiGatewayServer({
+        upstreamPort,
+        shouldStripImages: () => false,
+        maxThinkingTokens: (_model, body) => (JSON.stringify(body).includes('compact') ? 256 : 768),
+        maxOutputTokens: (_model, body) => (JSON.stringify(body).includes('compact') ? 3072 : null),
+      })
+    );
+    const post = (body: unknown) =>
+      fetch(`http://127.0.0.1:${gatewayPort}/v1/messages`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(body),
+      }).then((r) => r.text());
+
+    await post({
+      model: 'ds',
+      max_tokens: 64000,
+      messages: [{ role: 'user', content: 'compact summary' }],
+    });
+    await post({
+      model: 'ds',
+      max_tokens: 1024,
+      messages: [{ role: 'user', content: 'compact small' }],
+    });
+    await post({
+      model: 'ds',
+      max_tokens: 64000,
+      messages: [{ role: 'user', content: 'normal coding task' }],
+    });
+
+    const [compactBig, compactSmall, normal] = received.map((r) => JSON.parse(r));
+    expect(compactBig.max_tokens).toBe(3072);
+    expect(compactBig.extra_params.thinking_budget_tokens).toBe(256);
+    expect(compactSmall.max_tokens).toBe(1024);
+    expect(normal.max_tokens).toBe(64000);
+    expect(normal.extra_params.thinking_budget_tokens).toBe(768);
   });
 
   it('adds the system instruction only when the option returns one', async () => {
@@ -370,7 +444,11 @@ describe('createColabAiGatewayServer', () => {
       fetch(`http://127.0.0.1:${gatewayPort}/v1/messages`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ model, system: 'base', messages: [{ role: 'user', content: 'selam' }] }),
+        body: JSON.stringify({
+          model,
+          system: 'base',
+          messages: [{ role: 'user', content: 'selam' }],
+        }),
       });
     await post('ds');
     await post('qwen');
