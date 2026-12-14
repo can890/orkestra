@@ -44,6 +44,7 @@ import {
   updateColabComputeConfig,
   uploadHostPathToColab,
   uploadToColab,
+  type ColabAiFamily,
   type ColabComputeConfig,
   type ColabGpuTier,
   type ColabOffloadMode,
@@ -82,6 +83,13 @@ export const COLAB_MCP_SERVER_NAME = 'orkestra-colab';
 export const COLAB_TOOLS_SERVER_ID = 'colab-compute';
 
 const VALID_VARIANTS: ReadonlySet<ColabQwenVariant> = new Set(['original', 'uncensored']);
+const ALL_AI_FAMILIES: readonly ColabAiFamily[] = [
+  'qwen',
+  'deepseek',
+  'deepseek41',
+  'deepseek41_1214',
+];
+const VALID_AI_FAMILIES: ReadonlySet<ColabAiFamily> = new Set(ALL_AI_FAMILIES);
 const ALL_OFFLOAD_MODES: readonly ColabOffloadMode[] = ['hybrid', 'colab_all', 'off'];
 const VALID_OFFLOAD_MODES: ReadonlySet<ColabOffloadMode> = new Set(ALL_OFFLOAD_MODES);
 const ALL_GPU_TIERS: readonly ColabGpuTier[] = [
@@ -462,7 +470,13 @@ const BASE_COLAB_COMPUTE_TOOLS = [
         variant: {
           type: 'string',
           enum: ['original', 'uncensored'],
-          description: 'Optional Qwen 4 model edition for "start" or "switch".',
+          description: 'Optional AI model edition for "start" or "switch".',
+        },
+        family: {
+          type: 'string',
+          enum: [...ALL_AI_FAMILIES],
+          description:
+            'Optional Colab AI model family ("qwen", "deepseek", "deepseek41", or "deepseek41_1214"). DeepSeek models require G4.',
         },
       },
       required: ['action'],
@@ -491,7 +505,13 @@ const BASE_COLAB_COMPUTE_TOOLS = [
         variant: {
           type: 'string',
           enum: ['original', 'uncensored'],
-          description: 'Optional Qwen 4 variant when starting with AI.',
+          description: 'Optional AI model variant when starting with AI.',
+        },
+        family: {
+          type: 'string',
+          enum: [...ALL_AI_FAMILIES],
+          description:
+            'Optional Colab AI model family when starting with AI ("qwen", "deepseek", "deepseek41", or "deepseek41_1214").',
         },
         gpu: {
           type: 'string',
@@ -675,12 +695,16 @@ export type ColabComputeActions = {
   refreshColabQwenStatus: () => Promise<ColabQwenStatus>;
   ensureColabQwenReady: (opts?: {
     variant?: ColabQwenVariant;
+    family?: ColabAiFamily;
     gpu?: ColabGpuTier;
     account?: string;
   }) => Promise<ColabQwenStatus>;
   stopColabQwenRuntime: () => Promise<ColabQwenStatus>;
   stopColabAiEngine: () => Promise<ColabQwenStatus>;
-  startColabAiEngine: (opts?: { variant?: ColabQwenVariant }) => Promise<ColabQwenStatus>;
+  startColabAiEngine: (opts?: {
+    variant?: ColabQwenVariant;
+    family?: ColabAiFamily;
+  }) => Promise<ColabQwenStatus>;
   startColabComputeVm: (opts?: {
     gpu?: ColabGpuTier;
     account?: string;
@@ -1465,6 +1489,8 @@ export class ColabComputeAgentTools implements ConversationMcpServerProvider {
     }
     const variantResult = readOptionalVariant(args.variant);
     if (variantResult.error) return failure(variantResult.error);
+    const familyResult = readOptionalFamily(args.family);
+    if (familyResult.error) return failure(familyResult.error);
 
     if (action === 'stop') {
       const status = await this.actions.stopColabAiEngine();
@@ -1479,17 +1505,25 @@ export class ColabComputeAgentTools implements ConversationMcpServerProvider {
     }
 
     if (action === 'start') {
+      const startOpts = {
+        ...(variantResult.value !== undefined ? { variant: variantResult.value } : {}),
+        ...(familyResult.value !== undefined ? { family: familyResult.value } : {}),
+      };
       const status = await this.actions.startColabAiEngine(
-        variantResult.value !== undefined ? { variant: variantResult.value } : undefined
+        Object.keys(startOpts).length > 0 ? startOpts : undefined
       );
       return jsonText(status);
     }
 
+    const targetFamily = familyResult.value;
     let targetVariant = variantResult.value;
-    if (!targetVariant) {
+    if (!targetVariant && (!targetFamily || targetFamily === current.family)) {
       targetVariant = current.variant === 'uncensored' ? 'original' : 'uncensored';
     }
-    const status = await this.actions.startColabAiEngine({ variant: targetVariant });
+    const status = await this.actions.startColabAiEngine({
+      ...(targetVariant !== undefined ? { variant: targetVariant } : {}),
+      ...(targetFamily !== undefined ? { family: targetFamily } : {}),
+    });
     return jsonText(status);
   }
 
@@ -1575,13 +1609,17 @@ export class ColabComputeAgentTools implements ConversationMcpServerProvider {
     if (action === 'start') {
       const variantResult = readOptionalVariant(args.variant);
       if (variantResult.error) return failure(variantResult.error);
+      const familyResult = readOptionalFamily(args.family);
+      if (familyResult.error) return failure(familyResult.error);
       const gpuResult = readOptionalGpu(args.gpu);
       if (gpuResult.error) return failure(gpuResult.error);
       if (args.with_ai !== undefined && typeof args.with_ai !== 'boolean') {
         return failure('Parameter "with_ai" must be a boolean.');
       }
       const withAi =
-        typeof args.with_ai === 'boolean' ? args.with_ai : variantResult.value !== undefined;
+        typeof args.with_ai === 'boolean'
+          ? args.with_ai
+          : variantResult.value !== undefined || familyResult.value !== undefined;
       if (withAi) {
         const current = await this.actions.getColabQwenStatus();
         if (current.activeSession && current.mainRole === 'media') {
@@ -1589,6 +1627,7 @@ export class ColabComputeAgentTools implements ConversationMcpServerProvider {
         }
         const status = await this.actions.ensureColabQwenReady({
           ...(variantResult.value !== undefined ? { variant: variantResult.value } : {}),
+          ...(familyResult.value !== undefined ? { family: familyResult.value } : {}),
           ...(gpuResult.value !== undefined ? { gpu: gpuResult.value } : {}),
           ...(account ? { account } : {}),
         });
@@ -1783,6 +1822,14 @@ function readOptionalVariant(value: unknown): { value?: ColabQwenVariant; error?
     return { value: value as ColabQwenVariant };
   }
   return { error: 'Parameter "variant" must be "original" or "uncensored".' };
+}
+
+function readOptionalFamily(value: unknown): { value?: ColabAiFamily; error?: string } {
+  if (value === undefined) return {};
+  if (typeof value === 'string' && VALID_AI_FAMILIES.has(value as ColabAiFamily)) {
+    return { value: value as ColabAiFamily };
+  }
+  return { error: `Parameter "family" must be one of ${ALL_AI_FAMILIES.join(', ')}.` };
 }
 
 function readOptionalGpu(value: unknown): { value?: ColabGpuTier; error?: string } {

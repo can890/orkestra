@@ -422,4 +422,18 @@ describe('live hardware refresh for work slots', () => {
       aiIdleTimeoutMinutes: 120,
     });
   });
+
+  it('routes to an active work slot even when stopped main retains the same session name', () => {
+    isolate({
+      phase: 'stopped',
+      activeSession: false,
+      account: null,
+      session: 'sovra-is',
+    });
+    openSlot('sovra-is', 'G4', null);
+    const ref = resolveColabWorkspaceRef('sovra-is');
+    expect(ref?.kind).toBe('work');
+    expect(ref?.kind === 'work' && ref.slot.id).toBe('sovra-is');
+    expect(resolveColabComputeTarget('sovra-is').session).toBe('sovra-is');
+  });
 });

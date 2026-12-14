@@ -41,6 +41,7 @@ export {
   stopColabQwenRuntime,
   subscribeColabQwenStatus,
   updateColabComputeConfig,
+  type ColabAiFamily,
   type ColabAiStatus,
   type ColabComputeConfig,
   type ColabGpuTier,

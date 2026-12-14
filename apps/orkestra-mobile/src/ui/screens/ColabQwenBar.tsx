@@ -20,7 +20,7 @@ import {
 import { Button, Chip, Sheet } from '../kit';
 
 type ColabQwenVariant = 'original' | 'uncensored';
-type ColabAiFamily = 'qwen' | 'deepseek' | 'deepseek41';
+type ColabAiFamily = 'qwen' | 'deepseek' | 'deepseek41' | 'deepseek41_1214';
 type ColabAiStatus = 'stopped' | 'starting' | 'running' | 'stopping' | 'error';
 type ColabOffloadMode = 'hybrid' | 'colab_all' | 'off';
 type ColabGpuTier =
@@ -160,22 +160,41 @@ interface ColabMachineChip {
 
 const COLAB_MACHINE_CHIPS: readonly ColabMachineChip[] = [
   { id: 'T4', short: 'T4', name: 'T4', spec: '16 GB VRAM', approxRate: 1.2 },
-  { id: 'T4_HM', short: 'T4+', name: 'T4 · Yüksek RAM', spec: '16 GB VRAM · Yüksek RAM', approxRate: 1.3 },
+  {
+    id: 'T4_HM',
+    short: 'T4+',
+    name: 'T4 · Yüksek RAM',
+    spec: '16 GB VRAM · Yüksek RAM',
+    approxRate: 1.3,
+  },
   { id: 'L4', short: 'L4', name: 'L4', spec: '24 GB VRAM', approxRate: 1.7 },
   { id: 'A100', short: 'A100', name: 'A100', spec: '40 GB VRAM', approxRate: 5.4 },
-  { id: 'A100_HM', short: 'A100+', name: 'A100 · Yüksek RAM', spec: '40 GB VRAM · Yüksek RAM', approxRate: 5.6 },
+  {
+    id: 'A100_HM',
+    short: 'A100+',
+    name: 'A100 · Yüksek RAM',
+    spec: '40 GB VRAM · Yüksek RAM',
+    approxRate: 5.6,
+  },
   { id: 'G4', short: 'G4', name: 'G4 · RTX PRO 6000', spec: '96 GB VRAM', approxRate: 12.35 },
   { id: 'H100', short: 'H100', name: 'H100', spec: '80 GB VRAM', approxRate: 18 },
   { id: 'V5E1', short: 'TPU v5e', name: 'TPU v5e', spec: 'Google TPU', approxRate: 2.9 },
   { id: 'V6E1', short: 'TPU v6e', name: 'TPU v6e', spec: 'Google TPU', approxRate: 4.1 },
   { id: 'CPU', short: 'CPU', name: 'CPU', spec: 'Ekran kartsız', approxRate: 0.08 },
-  { id: 'CPU_HM', short: 'CPU+', name: 'CPU · Yüksek RAM', spec: 'Ekran kartsız · Yüksek RAM', approxRate: 0.14 },
+  {
+    id: 'CPU_HM',
+    short: 'CPU+',
+    name: 'CPU · Yüksek RAM',
+    spec: 'Ekran kartsız · Yüksek RAM',
+    approxRate: 0.14,
+  },
 ];
 
 const AI_FAMILIES: ReadonlyArray<{ id: ColabAiFamily; label: string }> = [
   { id: 'qwen', label: 'Qwen 4' },
   { id: 'deepseek', label: 'DeepSeek V4' },
   { id: 'deepseek41', label: 'DeepSeek V4.1' },
+  { id: 'deepseek41_1214', label: 'DeepSeek V4.1 1214' },
 ];
 
 const IDLE_TIMEOUT_OPTIONS: readonly number[] = [30, 60, 120, 240, 480, 720];
@@ -377,9 +396,10 @@ export function MobileColabQwenBar(props: {
   const [confirmMainStop, setConfirmMainStop] = useState(false);
   const [notice, setNotice] = useState<{ tone: 'info' | 'error'; text: string } | null>(null);
 
-  const lastServerSelectionRef = useRef<{ family: ColabAiFamily; variant: ColabQwenVariant } | null>(
-    null
-  );
+  const lastServerSelectionRef = useRef<{
+    family: ColabAiFamily;
+    variant: ColabQwenVariant;
+  } | null>(null);
   const userPinnedSelectionRef = useRef(false);
   const jobsUnsupportedRef = useRef(false);
 
@@ -394,7 +414,11 @@ export function MobileColabQwenBar(props: {
 
     const nextVariant: ColabQwenVariant = next.variant === 'uncensored' ? 'uncensored' : 'original';
     const nextFamily: ColabAiFamily =
-      next.family === 'deepseek' || next.family === 'deepseek41' ? next.family : 'qwen';
+      next.family === 'deepseek' ||
+      next.family === 'deepseek41' ||
+      next.family === 'deepseek41_1214'
+        ? next.family
+        : 'qwen';
 
     const shouldSync =
       next.phase === 'running' ||
@@ -467,7 +491,7 @@ export function MobileColabQwenBar(props: {
   const aiStatus = status?.aiStatus;
   const vmActive = Boolean(
     status &&
-      (status.activeSession || status.phase === 'running' || status.phase === 'compute_only')
+    (status.activeSession || status.phase === 'running' || status.phase === 'compute_only')
   );
   const busy = isBusyPhase(phase);
   const stopping = phase === 'stopping';
@@ -584,7 +608,11 @@ export function MobileColabQwenBar(props: {
   const supportsComputeControls = status ? status.aiStatus !== undefined : true;
   const hasError = status?.phase === 'error' || slots.some((s) => s.phase === 'error' && !s.active);
   const currentFamily: ColabAiFamily =
-    status?.family === 'deepseek' || status?.family === 'deepseek41' ? status.family : 'qwen';
+    status?.family === 'deepseek' ||
+    status?.family === 'deepseek41' ||
+    status?.family === 'deepseek41_1214'
+      ? status.family
+      : 'qwen';
   const currentVariant: ColabQwenVariant =
     status?.variant === 'uncensored' ? 'uncensored' : 'original';
   const mainRole = status?.mainRole ?? 'ai';
@@ -625,7 +653,15 @@ export function MobileColabQwenBar(props: {
       return `Colab${gpuPart ? ` ${gpuPart}` : ''}`;
     }
     return 'Colab';
-  }, [activeSlots, aiRunning, hasAnyTransitioning, mainGpuShort, mainRole, totalActiveDevices, vmActive]);
+  }, [
+    activeSlots,
+    aiRunning,
+    hasAnyTransitioning,
+    mainGpuShort,
+    mainRole,
+    totalActiveDevices,
+    vmActive,
+  ]);
 
   const chipStateClass = hasAnyTransitioning
     ? 'is-busy'
@@ -697,7 +733,11 @@ export function MobileColabQwenBar(props: {
   };
 
   const handleStartOrSwitchAi = () => {
-    const payload = { family: selectedFamily, variant: selectedVariant };
+    const payload = {
+      family: selectedFamily,
+      variant: selectedVariant,
+      ...(!vmActive && selectedFamily !== 'qwen' ? { gpu: 'G4' as const } : {}),
+    };
     if (vmActive && supportsComputeControls) {
       void runAction('ai_start', 'agents.colabAiStart', payload, { resetSelectionPin: true });
     } else {
@@ -713,7 +753,8 @@ export function MobileColabQwenBar(props: {
   const mainJobsCount = vmActive ? runningJobsOf(MAIN_WORKSPACE_ID) : 0;
   const mainRoleLabel =
     mainRole === 'media' ? 'Medya' : mainShared ? 'Ortak' : aiRunning ? 'AI' : 'İş';
-  const mainIsPrimary = vmActive && (defaultWorkSlotId === MAIN_WORKSPACE_ID || activeSlots.length === 0);
+  const mainIsPrimary =
+    vmActive && (defaultWorkSlotId === MAIN_WORKSPACE_ID || activeSlots.length === 0);
 
   const autoOffloadEnabled = status?.autoOffloadEnabled ?? true;
   const offloadMode: ColabOffloadMode =
@@ -799,7 +840,9 @@ export function MobileColabQwenBar(props: {
                   size="sm"
                   busy={pendingAction === 'compute_start'}
                   disabled={pendingAction !== null}
-                  onClick={() => void runAction('compute_start', 'agents.colabComputeStart', undefined)}
+                  onClick={() =>
+                    void runAction('compute_start', 'agents.colabComputeStart', undefined)
+                  }
                 >
                   Hızlı Başlat
                 </Button>
@@ -817,12 +860,12 @@ export function MobileColabQwenBar(props: {
                           className={`sv-colab-dot ${busy || stopping ? 'is-busy' : 'is-running'}`}
                           aria-hidden="true"
                         />
-                        <strong>
-                          Ana Makine{mainGpuShort ? ` · ${mainGpuShort}` : ''}
-                        </strong>
+                        <strong>Ana Makine{mainGpuShort ? ` · ${mainGpuShort}` : ''}</strong>
                       </div>
                       <div className="sv-colab-badges">
-                        <span className={`sv-colab-pill is-role-${mainRole === 'media' ? 'media' : aiRunning ? 'ai' : 'work'}`}>
+                        <span
+                          className={`sv-colab-pill is-role-${mainRole === 'media' ? 'media' : aiRunning ? 'ai' : 'work'}`}
+                        >
                           {mainRoleLabel}
                         </span>
                         {mainIsPrimary ? (
@@ -865,7 +908,8 @@ export function MobileColabQwenBar(props: {
 
                   {busy || stopping ? (
                     <p className="sv-colab-stage-line">
-                      {status?.stageLabel || (stopping ? 'Makine kapatılıyor…' : 'Makine hazırlanıyor…')}
+                      {status?.stageLabel ||
+                        (stopping ? 'Makine kapatılıyor…' : 'Makine hazırlanıyor…')}
                     </p>
                   ) : (
                     <>
@@ -903,11 +947,7 @@ export function MobileColabQwenBar(props: {
                         Ana makinede {mainJobsCount} aktif iş çalışıyor. Yine de kapatılsın mı?
                       </span>
                       <div className="sv-colab-confirm-actions">
-                        <Button
-                          variant="ghost"
-                          size="sm"
-                          onClick={() => setConfirmMainStop(false)}
-                        >
+                        <Button variant="ghost" size="sm" onClick={() => setConfirmMainStop(false)}>
                           Vazgeç
                         </Button>
                         <Button
@@ -1043,7 +1083,8 @@ export function MobileColabQwenBar(props: {
 
                     {isStarting || isStopping ? (
                       <p className="sv-colab-stage-line">
-                        {slot.stageLabel || (isStopping ? 'Alan kapatılıyor…' : 'Sırada / açılıyor…')}
+                        {slot.stageLabel ||
+                          (isStopping ? 'Alan kapatılıyor…' : 'Sırada / açılıyor…')}
                       </p>
                     ) : isFailed ? (
                       <p className="sv-colab-stage-line is-error">
@@ -1064,7 +1105,9 @@ export function MobileColabQwenBar(props: {
                           )}
                           {status?.computeIdleRemainingSec !== undefined &&
                           status?.computeIdleRemainingSec !== null ? (
-                            <span>{formatCountdown(status.computeIdleRemainingSec, 'Kapanışa')}</span>
+                            <span>
+                              {formatCountdown(status.computeIdleRemainingSec, 'Kapanışa')}
+                            </span>
                           ) : null}
                         </div>
                       </>
@@ -1093,11 +1136,7 @@ export function MobileColabQwenBar(props: {
                           </label>
                         ) : null}
                         <div className="sv-colab-confirm-actions">
-                          <Button
-                            variant="ghost"
-                            size="sm"
-                            onClick={() => setClosingSlotId(null)}
-                          >
+                          <Button variant="ghost" size="sm" onClick={() => setClosingSlotId(null)}>
                             Vazgeç
                           </Button>
                           {runningJobs > 0 && targets.length > 0 ? (
@@ -1197,7 +1236,9 @@ export function MobileColabQwenBar(props: {
                   variant="primary"
                   block
                   leading={<SparklesIcon size={16} />}
-                  busy={pendingAction === 'ai_start' || pendingAction === 'qwen_start' || aiStarting}
+                  busy={
+                    pendingAction === 'ai_start' || pendingAction === 'qwen_start' || aiStarting
+                  }
                   disabled={aiStopping || busy || stopping || pendingAction !== null}
                   onClick={handleStartOrSwitchAi}
                 >
@@ -1267,9 +1308,7 @@ export function MobileColabQwenBar(props: {
                     size="sm"
                     busy={pendingAction === 'assign_media'}
                     disabled={pendingAction !== null}
-                    onClick={() =>
-                      void runAction('assign_media', 'agents.colabAssignMedia', {})
-                    }
+                    onClick={() => void runAction('assign_media', 'agents.colabAssignMedia', {})}
                   >
                     Medya Stüdyosuna Ata
                   </Button>
@@ -1370,7 +1409,11 @@ export function MobileColabQwenBar(props: {
               <div className="sv-colab-fold-body">
                 <div className="sv-colab-subblock">
                   <span className="sv-colab-sublabel">İş yönlendirme modu</span>
-                  <div className="sv-colab-chip-wrap" role="radiogroup" aria-label="İş yönlendirme modu">
+                  <div
+                    className="sv-colab-chip-wrap"
+                    role="radiogroup"
+                    aria-label="İş yönlendirme modu"
+                  >
                     {(
                       [
                         { id: 'hybrid', label: 'Hibrit' },

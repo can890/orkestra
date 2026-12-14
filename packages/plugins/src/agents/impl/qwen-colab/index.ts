@@ -36,7 +36,10 @@ import {
   COLAB_DS4_UNCENSORED_MODEL_ID,
   COLAB_DS41_ORIGINAL_MODEL_ID,
   COLAB_DS41_UNCENSORED_MODEL_ID,
+  COLAB_DS41_1214_ORIGINAL_MODEL_ID,
+  COLAB_DS41_1214_UNCENSORED_MODEL_ID,
   COLAB_MAIN_MEDIA_ROLE_MESSAGE,
+  deepSeekUsesLora,
   isColabAiStartingPhase,
   isColabMainAssignedToMedia,
   joinColabAiStartup,
@@ -107,6 +110,18 @@ const models = {
       'DeepSeek V4.1 Flash Coder üzerine Heretic sansürsüz yaması; görsel okur, Orijinalle anında geçiş, 128 bin bağlam. Yalnız Colab G4.',
     modelFeatures: { contextWindowSize: 131072, intelligence: 5, speed: 3 },
   },
+  [COLAB_DS41_1214_ORIGINAL_MODEL_ID]: {
+    name: 'DeepSeek V4.1 Flash 1214 Orijinal (AtomicChat)',
+    description:
+      '14 Aralık DeepSeek V4.1 Flash 1214 (AtomicChat GSQ-RCO IQ1_M); gelişmiş bilgisayar kullanımı ve paralel araç çağrısı, görsel okur, 128 bin bağlam. Yalnız Colab G4; ilk açılış ~15 dk (217 GB iner).',
+    modelFeatures: { contextWindowSize: 131072, intelligence: 5, speed: 3 },
+  },
+  [COLAB_DS41_1214_UNCENSORED_MODEL_ID]: {
+    name: 'DeepSeek V4.1 Flash 1214 Sansürsüz (AtomicChat)',
+    description:
+      'DeepSeek V4.1 Flash 1214 Sansürsüz (AtomicChat GSQ-RCO IQ1_M); görsel okur, 128 bin bağlam. Orijinalle geçişte ortak 103 GB Engram korunur, yalnız gövde (~113 GB) değişir. Yalnız Colab G4.',
+    modelFeatures: { contextWindowSize: 131072, intelligence: 5, speed: 3 },
+  },
 };
 
 function visibleModel(id: string): string {
@@ -116,7 +131,9 @@ function visibleModel(id: string): string {
   // çalıştığına durumdan bakılır.
   const status = getColabQwenStatus();
   if (isDeepSeekFamily(status.family)) {
-    return aiModelId(status.family, id === 'haiku' ? 'uncensored' : status.variant);
+    const resolvedVariant =
+      id === 'haiku' ? 'uncensored' : id === 'opus' ? 'original' : status.variant;
+    return aiModelId(status.family, resolvedVariant);
   }
   if (id === 'opus') return COLAB_DS4_ORIGINAL_MODEL_ID;
   return id === 'haiku' ? COLAB_QWEN_UNCENSORED_MODEL_ID : COLAB_QWEN_ORIGINAL_MODEL_ID;
@@ -196,7 +213,7 @@ export async function shouldStripColabImages(requestedModel: string | undefined)
 export function colabRequestExtraFields(
   requestedModel: string | undefined
 ): Record<string, unknown> | null {
-  if (!isDeepSeekFamily(getColabQwenStatus().family) || !requestedModel) return null;
+  if (!deepSeekUsesLora(getColabQwenStatus().family) || !requestedModel) return null;
   const scale = variantFromModelId(requestedModel) === 'uncensored' ? 1 : 0;
   return { lora: [{ id: 0, scale }] };
 }
@@ -208,7 +225,8 @@ export function colabRequestExtraFields(
 export const COLAB_DS_MAX_THINKING_TOKENS = 2048;
 
 // Tüm DeepSeek aileleri (V4, V4.1 …) 'deepseek' ile başlar.
-const isDeepSeek = (family: string | null | undefined) => String(family ?? '').startsWith('deepseek');
+const isDeepSeek = (family: string | null | undefined) =>
+  String(family ?? '').startsWith('deepseek');
 
 /** Yüklü motor DeepSeek mi ya da istek açıkça bir DeepSeek modeli mi istiyor? */
 function isDeepSeekRequest(requestedModel: string | undefined): boolean {

@@ -26,10 +26,7 @@ import type {
 } from '@core/features/agents/api/contract';
 import { mediaStudioViewDef } from '@core/features/media-studio/contributions/views';
 import { useNavigate } from '@core/primitives/navigation/browser/navigation-hooks';
-import {
-  ColabDeviceResources,
-  type ColabDeviceResourceItem,
-} from './colab-device-resources';
+import { ColabDeviceResources, type ColabDeviceResourceItem } from './colab-device-resources';
 import {
   COLAB_MACHINES,
   formatUnits,
@@ -249,9 +246,10 @@ export function ColabQwenControlBar({ providerId }: { providerId: string | null 
           ...(account ? { account } : {}),
           ...(family ? { family } : {}),
           // DeepSeek yalnız G4'e sığar.
-          ...(family === 'deepseek' || family === 'deepseek41' ? { gpu: 'G4' as const } : {}),
+          ...(family && family !== 'qwen' ? { gpu: 'G4' as const } : {}),
         });
         userPinnedVariantRef.current = false;
+        setSelectedFamily(null);
         applyServerStatus(next);
       } catch (error) {
         console.warn('[ColabQwenControlBar] colabQwenStart failed:', error);
@@ -438,6 +436,7 @@ export function ColabQwenControlBar({ providerId }: { providerId: string | null 
         const client = await getAgentsClient();
         const next = await client.colabAiStart({ variant, ...(family ? { family } : {}) });
         userPinnedVariantRef.current = false;
+        setSelectedFamily(null);
         applyServerStatus(next);
       } catch (error) {
         console.warn('[ColabQwenControlBar] colabAiStart failed:', error);
@@ -583,10 +582,20 @@ export function ColabQwenControlBar({ providerId }: { providerId: string | null 
   const currentVariant: ColabQwenVariantDto =
     status?.variant === 'uncensored' ? 'uncensored' : 'original';
   const currentFamily: ColabAiFamilyDto =
-    status?.family === 'deepseek' || status?.family === 'deepseek41' ? status.family : 'qwen';
+    status?.family === 'deepseek' ||
+    status?.family === 'deepseek41' ||
+    status?.family === 'deepseek41_1214'
+      ? status.family
+      : 'qwen';
   const chosenFamily: ColabAiFamilyDto = selectedFamily ?? currentFamily;
   const familyName = (family: ColabAiFamilyDto) =>
-    family === 'deepseek41' ? 'DeepSeek V4.1' : family === 'deepseek' ? 'DeepSeek V4' : 'Qwen 4';
+    family === 'deepseek41_1214'
+      ? 'DeepSeek V4.1 1214'
+      : family === 'deepseek41'
+        ? 'DeepSeek V4.1'
+        : family === 'deepseek'
+          ? 'DeepSeek V4'
+          : 'Qwen 4';
   // DeepSeek modelleri ancak G4'ün belleğine sığar.
   const deepseekFits = !vmActive || currentMachine === null || currentMachine === 'G4';
   const otherVariant: ColabQwenVariantDto =
@@ -957,8 +966,8 @@ export function ColabQwenControlBar({ providerId }: { providerId: string | null 
   );
 
   const renderFamilyPicker = () => (
-    <div className="grid grid-cols-3 rounded-md border border-foreground/10 bg-foreground/[0.05] p-0.5 text-[11px]">
-      {(['qwen', 'deepseek', 'deepseek41'] as const).map((family) => {
+    <div className="grid grid-cols-2 gap-0.5 rounded-md border border-foreground/10 bg-foreground/[0.05] p-0.5 text-[11px]">
+      {(['qwen', 'deepseek', 'deepseek41', 'deepseek41_1214'] as const).map((family) => {
         const blocked = family !== 'qwen' && !deepseekFits;
         return (
           <button
@@ -969,11 +978,13 @@ export function ColabQwenControlBar({ providerId }: { providerId: string | null 
             title={
               blocked
                 ? `${familyName(family)} yalnız G4 makinesinde çalışır`
-                : family === 'deepseek41'
-                  ? 'DeepSeek V4.1 Coder: kodlamada en güçlü, görsel okur, Türkçesi zayıf; ilk açılışı ~15 dk (yalnız G4). Seçince önceki modelin dosyaları silinir.'
-                  : family === 'deepseek'
-                    ? 'DeepSeek V4 Flash: Türkçesi iyi, kodlamada güçlü; ilk açılışı ~18 dk (yalnız G4). Seçince önceki modelin dosyaları silinir.'
-                    : 'Qwen 4 35B: hızlı açılır (~3 dk), G4/H100/A100. Seçince önceki modelin dosyaları silinir.'
+                : family === 'deepseek41_1214'
+                  ? 'DeepSeek V4.1 1214 (AtomicChat): bilgisayar kullanımı ve paralel araç çağrısı, görsel okur; ilk açılışı ~15 dk (217 GB, yalnız G4). Orijinal ve Sansürsüz geçişi gövdeyi (~113 GB) değiştirir.'
+                  : family === 'deepseek41'
+                    ? 'DeepSeek V4.1 Coder (1017): kodlamada en güçlü, görsel okur, Türkçesi zayıf; ilk açılışı ~15 dk (yalnız G4). Seçince önceki modelin dosyaları silinir.'
+                    : family === 'deepseek'
+                      ? 'DeepSeek V4 Flash: Türkçesi iyi, kodlamada güçlü; ilk açılışı ~18 dk (yalnız G4). Seçince önceki modelin dosyaları silinir.'
+                      : 'Qwen 4 35B: hızlı açılır (~3 dk), G4/H100/A100. Seçince önceki modelin dosyaları silinir.'
             }
             className={`cursor-pointer rounded py-1 text-center transition disabled:cursor-default disabled:opacity-50 ${
               chosenFamily === family

@@ -1,16 +1,19 @@
 import './test-home';
 import { describe, expect, it } from 'vitest';
+import { COLAB_AI_GATEWAY_URL } from './gateway';
 import {
   COLAB_DS_ENGLISH_ONLY_INSTRUCTION,
   buildQwenColabEnv,
+  colabRequestExtraFields,
   colabSystemInstruction,
   enrichQwenColabUpdate,
   localizeQwenColabOptions,
   normalizeQwenColabUsageUpdate,
   plugin,
 } from './index';
-import { COLAB_AI_GATEWAY_URL } from './gateway';
 import {
+  COLAB_DS41_1214_ORIGINAL_MODEL_ID,
+  COLAB_DS41_1214_UNCENSORED_MODEL_ID,
   COLAB_DS41_ORIGINAL_MODEL_ID,
   COLAB_QWEN_ORIGINAL_MODEL_ID,
   COLAB_QWEN_UNCENSORED_MODEL_ID,
@@ -38,12 +41,22 @@ describe('qwen-colab plugin', () => {
   });
 
   it('tells DeepSeek to answer only in English but leaves Qwen alone', () => {
-    expect(colabSystemInstruction(COLAB_DS41_ORIGINAL_MODEL_ID)).toBe(COLAB_DS_ENGLISH_ONLY_INSTRUCTION);
+    expect(colabSystemInstruction(COLAB_DS41_ORIGINAL_MODEL_ID)).toBe(
+      COLAB_DS_ENGLISH_ONLY_INSTRUCTION
+    );
+    expect(colabSystemInstruction(COLAB_DS41_1214_ORIGINAL_MODEL_ID)).toBe(
+      COLAB_DS_ENGLISH_ONLY_INSTRUCTION
+    );
+    expect(colabSystemInstruction(COLAB_DS41_1214_UNCENSORED_MODEL_ID)).toBe(
+      COLAB_DS_ENGLISH_ONLY_INSTRUCTION
+    );
     expect(COLAB_DS_ENGLISH_ONLY_INSTRUCTION).toMatch(/English only/);
     expect(colabSystemInstruction(COLAB_QWEN_ORIGINAL_MODEL_ID)).toBeNull();
+    // LoRA yaması olmayan 1214 modelinde istek başına lora alanı gönderilmez.
+    expect(colabRequestExtraFields(COLAB_DS41_1214_ORIGINAL_MODEL_ID)).toBeNull();
   });
 
-  it('localizes model options to both Original and Heretic v2 Uncensored Qwen 4', () => {
+  it('localizes model options to Qwen 4, DeepSeek V4, V4.1 Coder, and V4.1 1214', () => {
     const mapped = localizeQwenColabOptions([
       {
         id: 'model',
@@ -58,8 +71,7 @@ describe('qwen-colab plugin', () => {
       COLAB_QWEN_ORIGINAL_MODEL_ID
     );
     expect(
-      mapped?.[0]?.type === 'select' &&
-        mapped[0].options.map((o) => ('value' in o ? o.value : ''))
+      mapped?.[0]?.type === 'select' && mapped[0].options.map((o) => ('value' in o ? o.value : ''))
     ).toEqual([
       COLAB_QWEN_ORIGINAL_MODEL_ID,
       COLAB_QWEN_UNCENSORED_MODEL_ID,
@@ -67,9 +79,13 @@ describe('qwen-colab plugin', () => {
       'deepseek-v4-0731-uncensored',
       'deepseek-v4-flash',
       'deepseek-v4-flash-uncensored',
+      'deepseek-v4.1-1214',
+      'deepseek-v4.1-1214-uncensored',
     ]);
     expect(variantFromModelId(COLAB_QWEN_ORIGINAL_MODEL_ID)).toBe('original');
     expect(variantFromModelId(COLAB_QWEN_UNCENSORED_MODEL_ID)).toBe('uncensored');
+    expect(variantFromModelId(COLAB_DS41_1214_ORIGINAL_MODEL_ID)).toBe('original');
+    expect(variantFromModelId(COLAB_DS41_1214_UNCENSORED_MODEL_ID)).toBe('uncensored');
   });
 
   it('parses colab usage output reliably', () => {

@@ -139,17 +139,76 @@ describe('Colab AI model families', () => {
     // 1.2.214-215 sohbetlerindeki 'deepseek-v4-flash' V4.1 olarak kalır (kendiliğinden V4'e geçmez).
     expect(runtime.familyFromModelId('deepseek-v4-flash')).toBe('deepseek41');
     expect(runtime.familyFromModelId('deepseek-v4-flash-uncensored')).toBe('deepseek41');
+    expect(runtime.familyFromModelId('deepseek-v4.1-1214')).toBe('deepseek41_1214');
+    expect(runtime.familyFromModelId('deepseek-v4.1-1214-uncensored')).toBe('deepseek41_1214');
     expect(runtime.familyFromModelId('deepseek-v4-0731')).toBe('deepseek');
     expect(runtime.familyFromModelId('deepseek-v4-0731-uncensored')).toBe('deepseek');
     expect(runtime.familyFromModelId('qwen4-original')).toBe('qwen');
     expect(runtime.variantFromModelId('deepseek-v4-0731-uncensored')).toBe('uncensored');
     expect(runtime.variantFromModelId('deepseek-v4-flash-uncensored')).toBe('uncensored');
+    expect(runtime.variantFromModelId('deepseek-v4.1-1214')).toBe('original');
+    expect(runtime.variantFromModelId('deepseek-v4.1-1214-uncensored')).toBe('uncensored');
     expect(runtime.aiModelId('deepseek', 'original')).toBe('deepseek-v4-0731');
     expect(runtime.aiModelId('deepseek41', 'uncensored')).toBe('deepseek-v4-flash-uncensored');
+    expect(runtime.aiModelId('deepseek41_1214', 'original')).toBe('deepseek-v4.1-1214');
+    expect(runtime.aiModelId('deepseek41_1214', 'uncensored')).toBe(
+      'deepseek-v4.1-1214-uncensored'
+    );
     expect(runtime.aiModelId('qwen', 'uncensored')).toBe('qwen4-uncensored');
     expect(runtime.familyVariantLabel('deepseek', 'uncensored')).toBe('DeepSeek V4 · Sansürsüz');
     expect(runtime.familyVariantLabel('deepseek41', 'original')).toBe('DeepSeek V4.1 · Orijinal');
+    expect(runtime.familyVariantLabel('deepseek41_1214', 'uncensored')).toBe(
+      'DeepSeek V4.1 1214 · Sansürsüz'
+    );
     expect(runtime.isDeepSeekFamily('deepseek41')).toBe(true);
+    expect(runtime.isDeepSeekFamily('deepseek41_1214')).toBe(true);
     expect(runtime.isDeepSeekFamily('qwen')).toBe(false);
+    expect(runtime.deepSeekUsesLora('deepseek41')).toBe(true);
+    expect(runtime.deepSeekUsesLora('deepseek41_1214')).toBe(false);
+  });
+
+  it('restores deepseek41_1214 family from persisted state and builds AtomicChat scripts', async () => {
+    writeState(
+      {
+        phase: 'running',
+        aiStatus: 'running',
+        activeSession: true,
+        serverHealthy: true,
+        machine: 'G4',
+        family: 'deepseek41_1214',
+        variant: 'uncensored',
+      },
+      999_999
+    );
+    vi.resetModules();
+    const runtime = await import('./runtime');
+    expect(runtime.getColabQwenStatus()).toMatchObject({
+      family: 'deepseek41_1214',
+      variant: 'uncensored',
+    });
+
+    const spec = runtime.deepSeekSpec('deepseek41_1214');
+    expect(spec).not.toBeNull();
+    const origDl = runtime.buildDeepSeekDownloadScript(spec!, 'original');
+    const uncDl = runtime.buildDeepSeekDownloadScript(spec!, 'uncensored');
+    expect(origDl.script).toContain('AtomicChat/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF');
+    expect(uncDl.script).toContain('AtomicChat/DeepSeek-V4.1-Flash-1214-Uncensored-GSQ-RCO-GGUF');
+    // Sürüm geçişinde 3. parça (103 GB Engram) silinmez; diğer gövde parçaları temizlenir.
+    expect(uncDl.script).toContain('00001-of-00007.gguf');
+    expect(uncDl.script).toContain('00007-of-00007.gguf');
+    expect(uncDl.script).not.toMatch(/rm -f [^\n]*00003-of-00007\.gguf/);
+    expect(uncDl.script).toContain('*DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ1_M-00003-of-00007.gguf');
+
+    const launchOrig = runtime.buildDeepSeekLaunchScript(spec!, 'original', origDl.firstShard);
+    const launchUnc = runtime.buildDeepSeekLaunchScript(spec!, 'uncensored', uncDl.firstShard);
+    expect(launchOrig).toContain('--alias deepseek-v4.1-flash-1214-original');
+    expect(launchUnc).toContain('--alias deepseek-v4.1-flash-1214-uncensored');
+    expect(launchOrig).toContain(
+      '--mmproj /content/models/ds41-1214/mmproj-DeepSeek-V4.1-Flash-1214-BF16.gguf'
+    );
+    expect(launchOrig).not.toContain('--lora ');
+    expect(launchOrig).toContain(
+      'dd if=/content/models/ds41-1214/IQ1_M/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ1_M-00003-of-00007.gguf'
+    );
   });
 });

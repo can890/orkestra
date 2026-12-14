@@ -213,8 +213,12 @@ export function resolveColabWorkspaceRef(ref: string | null | undefined): ColabW
   if (!wanted) return null;
   const lower = wanted.toLowerCase();
   const mainSession = getMainColabSession();
-  if (lower === 'main' || lower === 'ai' || lower === 'ana' || wanted === mainSession) {
-    return getColabQwenStatus().activeSession ? { kind: 'main', session: mainSession } : null;
+  const mainActive = getColabQwenStatus().activeSession;
+  if (lower === 'main' || lower === 'ai' || lower === 'ana') {
+    return mainActive ? { kind: 'main', session: mainSession } : null;
+  }
+  if (mainActive && wanted === mainSession) {
+    return { kind: 'main', session: mainSession };
   }
   const active = readColabWorkSlots().slots.filter((s) => s.active);
   const byId = active.find((s) => s.id === wanted);
@@ -234,9 +238,17 @@ export function resolveColabWorkspaceRef(ref: string | null | undefined): ColabW
 export function resolveColabComputeTarget(session?: string): { colabBin: string; session: string } {
   const explicit = session?.trim();
   const mainSession = getMainColabSession();
+  const mainActive = getColabQwenStatus().activeSession;
   const state = readColabWorkSlots();
   if (explicit) {
-    if (explicit === mainSession) return { colabBin: mainColabBinary(), session: mainSession };
+    if (mainActive && explicit === mainSession) {
+      return { colabBin: mainColabBinary(), session: mainSession };
+    }
+    const activeSlot = state.slots.find(
+      (s) => s.active && (s.session === explicit || s.id === explicit)
+    );
+    if (activeSlot)
+      return { colabBin: workBinary(activeSlot.account), session: activeSlot.session };
     const slot = state.slots.find((s) => s.session === explicit || s.id === explicit);
     if (slot) return { colabBin: workBinary(slot.account), session: slot.session };
     return { colabBin: mainColabBinary(), session: explicit };
