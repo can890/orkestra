@@ -43,7 +43,7 @@ describe('qwen-colab plugin', () => {
     expect(env.CLAUDE_CODE_MAX_OUTPUT_TOKENS).toBe('64000');
     // Claude Code Colab modellerini 1M pencereli sanmasın: özet gerçek 131k sınırından önce.
     expect(env.CLAUDE_CODE_AUTO_COMPACT_WINDOW).toBe('131072');
-    expect(env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE).toBe('85');
+    expect(env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE).toBe('75');
   });
 
   it('tells legacy DeepSeek models to answer only in English, allows Turkish for 1214, and enforces responsiveness', () => {
@@ -119,9 +119,12 @@ describe('qwen-colab plugin', () => {
     expect(colabMaxThinkingTokens(m, compactBody)).toBe(COLAB_DS_FAST_THINKING_TOKENS);
     expect(colabMaxOutputTokens(m, compactBody)).toBe(COLAB_DS_COMPACT_MAX_OUTPUT_TOKENS);
 
-    // Qwen 4 için sınır uygulanmaz.
+    // Qwen 4 için düşünme sınırı uygulanmaz, ama özetleme çıkış sınırı Qwen 4'te de korunur.
     expect(colabMaxThinkingTokens(COLAB_QWEN_ORIGINAL_MODEL_ID, compactBody)).toBeNull();
-    expect(colabMaxOutputTokens(COLAB_QWEN_ORIGINAL_MODEL_ID, compactBody)).toBeNull();
+    expect(colabMaxOutputTokens(COLAB_QWEN_ORIGINAL_MODEL_ID, compactBody)).toBe(
+      COLAB_DS_COMPACT_MAX_OUTPUT_TOKENS
+    );
+    expect(colabMaxOutputTokens(COLAB_QWEN_ORIGINAL_MODEL_ID, toolBody)).toBeNull();
   });
 
   it('localizes model options to Qwen 4, DeepSeek V4, V4.1 Coder, and V4.1 1214', () => {

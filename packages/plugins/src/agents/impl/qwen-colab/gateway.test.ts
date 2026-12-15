@@ -5,10 +5,14 @@ import { afterEach, describe, expect, it } from 'vitest';
 import {
   COLAB_IMAGE_PLACEHOLDER,
   COLAB_THINKING_BUDGET_MESSAGE,
+  buildDeterministicCompactionSummary,
   createColabAiGatewayServer,
   appendSystemInstruction,
+  isCompactionRequestBody,
+  pruneCompactionToolResults,
   stripImagesFromRequestBody,
   toAnthropicContextError,
+  trimMessagesToFitContext,
 } from './gateway';
 
 const IMAGE = { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'AAAA' } };
@@ -455,5 +459,202 @@ describe('createColabAiGatewayServer', () => {
     const [ds, qwen] = received.map((r) => JSON.parse(r));
     expect(ds.system).toBe('base\n\nEnglish only.');
     expect(qwen.system).toBe('base');
+  });
+
+  it('prunes oversized old tool results on compaction and auto-trims when upstream overflows', async () => {
+    const received: Array<Record<string, unknown>> = [];
+    let attempt = 0;
+    const upstreamPort = await listen(
+      http.createServer(async (req, res) => {
+        const chunks: Buffer[] = [];
+        for await (const c of req) chunks.push(c as Buffer);
+        const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>;
+        received.push(parsed);
+        attempt += 1;
+        if (attempt === 1) {
+          res.writeHead(400, { 'content-type': 'application/json' });
+          res.end(LLAMA_CONTEXT_ERROR);
+          return;
+        }
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            id: 'msg_ok',
+            type: 'message',
+            role: 'assistant',
+            content: [{ type: 'text', text: '<summary>Proje ozeti basariyla uretildi.</summary>' }],
+            stop_reason: 'end_turn',
+          })
+        );
+      })
+    );
+    const gatewayPort = await listen(
+      createColabAiGatewayServer({ upstreamPort, shouldStripImages: () => false })
+    );
+
+    const hugeOutput = 'A'.repeat(20_000);
+    const messages = [
+      { role: 'user', content: 'Hitler 30 sn video projesini tamamla' },
+      { role: 'assistant', content: [{ type: 'tool_use', id: 'tu1', name: 'Bash', input: { command: 'ls' } }] },
+      { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tu1', content: hugeOutput }] },
+      { role: 'assistant', content: [{ type: 'tool_use', id: 'tu2', name: 'Read', input: { file_path: 'src/render.py' } }] },
+      { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tu2', content: 'B'.repeat(20_000) }] },
+      { role: 'assistant', content: 'Render tamamlanmak uzere' },
+      {
+        role: 'user',
+        content: 'Your task is to create a detailed summary of the conversation so far.',
+      },
+    ];
+
+    const res = await fetch(`http://127.0.0.1:${gatewayPort}/v1/messages`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'deepseek-v4.1-1214', stream: false, messages }),
+    });
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { content: Array<{ text: string }> };
+    expect(body.content[0]?.text).toContain('Proje ozeti basariyla uretildi');
+    expect(attempt).toBe(2);
+    // İlk istekte bile eski 20KB araç çıktısı budanmış olmalı.
+    expect(JSON.stringify(received[0]).length).toBeLessThan(JSON.stringify(messages).length);
+    // İkinci (overflow sonrası) istek daha da küçültülmüş olmalı.
+    expect(JSON.stringify(received[1]).length).toBeLessThanOrEqual(
+      JSON.stringify(received[0]).length
+    );
+  });
+
+  it('retries compaction without thinking on empty text and falls back to deterministic summary', async () => {
+    const received: Array<Record<string, unknown>> = [];
+    const upstreamPort = await listen(
+      http.createServer(async (req, res) => {
+        const chunks: Buffer[] = [];
+        for await (const c of req) chunks.push(c as Buffer);
+        received.push(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+        // Her iki denemede de yalnız thinking dönüp boş text döndür (summarization produced empty response senaryosu).
+        res.writeHead(200, { 'content-type': 'text/event-stream' });
+        res.end(
+          'event: message_start\ndata: {"type":"message_start","message":{"id":"m1"}}\n\n' +
+            'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"hmm"}}\n\n' +
+            'event: message_stop\ndata: {"type":"message_stop"}\n\n'
+        );
+      })
+    );
+    const gatewayPort = await listen(
+      createColabAiGatewayServer({ upstreamPort, shouldStripImages: () => false })
+    );
+
+    const res = await fetch(`http://127.0.0.1:${gatewayPort}/v1/messages`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        model: 'deepseek-v4.1-1214',
+        stream: true,
+        messages: [
+          { role: 'user', content: '30 saniyelik video montajini bitir' },
+          { role: 'assistant', content: 'Seslendirme bitti, sahne 3 hazirlaniyor.' },
+          {
+            role: 'user',
+            content: 'Your task is to create a detailed summary of the conversation so far.',
+          },
+        ],
+      }),
+    });
+    expect(res.status).toBe(200);
+    const sse = await res.text();
+    // İkinci denemede thinking kapatılmış olmalı.
+    expect(received.length).toBe(2);
+    expect((received[1]?.thinking as { type?: string })?.type).toBe('disabled');
+    expect(
+      (received[1]?.extra_params as { thinking_budget_tokens?: number })?.thinking_budget_tokens
+    ).toBe(0);
+    // Boş kalınca deterministik özet SSE içinde üretilmiş olmalı.
+    expect(sse).toContain('<summary>');
+    expect(sse).toContain('30 saniyelik video montajini bitir');
+  });
+
+  it('emits SSE keepalive comments during silent upstream prefill', async () => {
+    const upstreamPort = await listen(
+      http.createServer((_req, res) => {
+        res.writeHead(200, { 'content-type': 'text/event-stream' });
+        res.flushHeaders();
+        setTimeout(() => {
+          res.end('data: done\n\n');
+        }, 90);
+      })
+    );
+    const gatewayPort = await listen(
+      createColabAiGatewayServer({
+        upstreamPort,
+        shouldStripImages: () => false,
+        keepaliveIntervalMs: 25,
+      })
+    );
+    const res = await fetch(`http://127.0.0.1:${gatewayPort}/v1/messages`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'm', stream: true, messages: [{ role: 'user', content: 'hi' }] }),
+    });
+    const text = await res.text();
+    expect(text).toContain(': keepalive\n\n');
+    expect(text).toContain('data: done\n\n');
+  });
+});
+
+describe('compaction helpers', () => {
+  it('detects compaction prompts, trims preserving tool pairs, and builds deterministic summaries', () => {
+    expect(
+      isCompactionRequestBody({
+        messages: [
+          {
+            role: 'user',
+            content: 'Your task is to create a detailed summary of the conversation so far.',
+          },
+        ],
+      })
+    ).toBe(true);
+    expect(
+      isCompactionRequestBody({ messages: [{ role: 'user', content: 'normal coding task' }] })
+    ).toBe(false);
+
+    const body = {
+      messages: [
+        { role: 'user', content: 'Ana proje hedefi' },
+        {
+          role: 'assistant',
+          content: [{ type: 'tool_use', id: 't1', name: 'Bash', input: { command: 'echo 1' } }],
+        },
+        {
+          role: 'user',
+          content: [{ type: 'tool_result', tool_use_id: 't1', content: 'X'.repeat(8000) }],
+        },
+        {
+          role: 'assistant',
+          content: [{ type: 'tool_use', id: 't2', name: 'Read', input: { file_path: 'app.ts' } }],
+        },
+        {
+          role: 'user',
+          content: [{ type: 'tool_result', tool_use_id: 't2', content: 'Y'.repeat(8000) }],
+        },
+        { role: 'assistant', content: 'Son ilerleme notu' },
+        {
+          role: 'user',
+          content: 'Your task is to create a detailed summary of the conversation so far.',
+        },
+      ],
+    };
+
+    const pruned = pruneCompactionToolResults(body);
+    expect(pruned.changed).toBe(true);
+    const trimmed = trimMessagesToFitContext(body, 1500);
+    const trimmedMsgs = trimmed.messages as Array<{ role: string; content: unknown }>;
+    // İlk kullanıcı hedefi ve son özetleme yönergesi korunur.
+    expect(JSON.stringify(trimmedMsgs[0])).toContain('Ana proje hedefi');
+    expect(JSON.stringify(trimmedMsgs[trimmedMsgs.length - 1])).toContain('detailed summary');
+
+    const summary = buildDeterministicCompactionSummary(body);
+    expect(summary).toContain('<summary>');
+    expect(summary).toContain('Ana proje hedefi');
+    expect(summary).toContain('app.ts');
+    expect(summary).toContain('Son ilerleme notu');
   });
 });

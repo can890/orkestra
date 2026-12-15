@@ -1,7 +1,14 @@
 import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import type { Client, SessionConfigOption } from '@agentclientprotocol/sdk';
+import type {
+  Client,
+  LoadSessionRequest,
+  NewSessionRequest,
+  PromptRequest,
+  PromptResponse,
+  SessionConfigOption,
+} from '@agentclientprotocol/sdk';
 import type { EnrichHook } from '@orkestra/core/runtimes/acp/api';
 import {
   definePlugin,
@@ -26,7 +33,25 @@ import { claudeAdapter } from '../claude/adapter';
 import { buildClaudeHookConfig } from '../claude/hooks';
 import { buildClaudeSessionMcp } from '../claude/session-mcp';
 import { buildClaudeTrustBehavior } from '../claude/trust';
-import { COLAB_AI_GATEWAY_URL, ensureColabAiGateway } from './gateway';
+import {
+  COLAB_AI_GATEWAY_URL,
+  ensureColabAiGateway,
+  isCompactionRequestBody,
+} from './gateway';
+import {
+  MAX_AUTO_RENEWALS_PER_TURN,
+  MAX_CONSECUTIVE_NO_PROGRESS_RENEWALS,
+  SessionRenewalTracker,
+  type SessionRolloverStore,
+  buildFreshContextContinuationPrompt,
+  buildProjectContinuationSummary,
+  detectRenewalTrigger,
+  isSyntheticContextErrorChunk,
+  readRecentJsonlDigest,
+  resolveColabClaudeConfigDir,
+  shouldProactivelyRenewContext,
+  type ContextUsageLike,
+} from './context-renewal';
 import {
   COLAB_QWEN_BASE_URL,
   COLAB_QWEN_DEFAULT_CONTEXT_WINDOW,
@@ -303,12 +328,7 @@ function stripInjectedContextTags(text: string): string {
 }
 
 function isCompactionPrompt(body: Record<string, unknown> | undefined): boolean {
-  const last = inspectLastUserMessage(body);
-  if (!last) return false;
-  return (
-    /Your task is to create a detailed summary of the conversation/i.test(last.text) ||
-    /summarize the conversation so far/i.test(last.text)
-  );
+  return isCompactionRequestBody(body);
 }
 
 function isMidTurnInterruption(body: Record<string, unknown> | undefined): boolean {
@@ -343,10 +363,10 @@ export function colabMaxOutputTokens(
   requestedModel: string | undefined,
   body?: Record<string, unknown>
 ): number | null {
-  if (!isDeepSeekRequest(requestedModel)) return null;
   if (body && isCompactionPrompt(body)) {
     return COLAB_DS_COMPACT_MAX_OUTPUT_TOKENS;
   }
+  if (!isDeepSeekRequest(requestedModel)) return null;
   return null;
 }
 
@@ -438,9 +458,10 @@ export function buildQwenColabEnv(env: Record<string, string> | undefined): Reco
     // Claude Code Colab modellerini tanımaz ve pencereyi çok büyük (1M) sanar; yalnız yüzde
     // vermek özeti 131k sınırı aşıldıktan sonraya bırakıyordu ("exceeds the available context
     // size"). Pencere en küçük Colab modelinin gerçek sınırına (DeepSeek: 131072) sabitlenir;
-    // özet ~94k'de (131072 - 20k çıktı payı, %85) başlar ve bir sonraki tura yer kalır.
+    // özet ~83k'de (131072 - 20k çıktı payı, %75) başlar ve büyük tekil araç çıktıları bile
+    // 131k tavanına çarpmadan yeni bağlama aktarılır.
     CLAUDE_CODE_AUTO_COMPACT_WINDOW: String(COLAB_DS4_CONTEXT_WINDOW),
-    CLAUDE_AUTOCOMPACT_PCT_OVERRIDE: '85',
+    CLAUDE_AUTOCOMPACT_PCT_OVERRIDE: '75',
     CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
   };
 }
@@ -534,6 +555,645 @@ export const plugin = definePlugin(
   }
 );
 
+function extractHiddenContextBlocks(prompt: PromptRequest['prompt']): PromptRequest['prompt'] {
+  return prompt.filter(
+    (block) =>
+      block.type === 'text' &&
+      (/<orkestra_context>/i.test(block.text) || /<orkestra_attachments>/i.test(block.text))
+  );
+}
+
+function extractNonTextPromptBlocks(prompt: PromptRequest['prompt']): PromptRequest['prompt'] {
+  return prompt.filter((block) => block.type !== 'text');
+}
+
+function isSlashCommandText(text: string): boolean {
+  const cleaned = stripInjectedContextTags(text);
+  return /^\s*\/[a-z][\w-]*(?:\s|$)/i.test(cleaned);
+}
+
+export interface WrapColabAcpSessionDeps {
+  ensureReady?: (options: {
+    variant: ColabQwenVariant;
+    family: ColabAiFamily;
+    onProgress?: (status: { phase: string; stageLabel: string }) => void;
+  }) => Promise<unknown>;
+  fetchSlotUsage?: typeof fetchLiveColabSlotUsage;
+  getStatus?: typeof getColabQwenStatus;
+  recordActivity?: () => unknown;
+  isMainAssignedToMedia?: typeof isColabMainAssignedToMedia;
+  stopAiEngine?: typeof stopColabAiEngine;
+  stopMachine?: typeof stopColabQwenRuntime;
+  rolloverStore?: SessionRolloverStore;
+  configDir?: string;
+  summarizeForRenewal?: (options: {
+    externalSessionId: string;
+    internalSessionId: string;
+    model: string;
+    englishOnly: boolean;
+    latestUserText: string;
+    abortSignal?: AbortSignal;
+    tracker: SessionRenewalTracker;
+    configDir: string;
+  }) => Promise<string>;
+  usagePollIntervalMs?: number;
+}
+
+interface ActiveTurnObserver {
+  detectedContextError: string | null;
+  assistantText: string;
+  hadProgress: boolean;
+}
+
+/**
+ * Colab açık kaynaklı ajan (Qwen 4 / DeepSeek V4 / V4.1) ACP bağlantısını sarmalar:
+ * - Bağlam dolduğunda, özetleme başarısız olduğunda ya da yüksek bağlamda zaman aşımı
+ *   yaşandığında hatayı kullanıcıya yansıtmadan geçmişi özetler, şeffaf biçimde yeni
+ *   taze bir oturum açar, eski→yeni oturum eşlemesini diske kaydeder ve projeyi kaldığı
+ *   yerden otomatik olarak devam ettirir.
+ */
+export function wrapColabAcpSession(
+  connectAgent: (wrapClient: (client: Client) => Client) => AcpAgentApi,
+  deps: WrapColabAcpSessionDeps = {}
+): AcpAgentApi {
+  const ensureReadyFn = deps.ensureReady ?? ensureColabQwenReady;
+  const fetchSlotUsageFn = deps.fetchSlotUsage ?? fetchLiveColabSlotUsage;
+  const getStatusFn = deps.getStatus ?? getColabQwenStatus;
+  const recordActivityFn = deps.recordActivity ?? recordColabAiActivity;
+  const isMediaRoleFn = deps.isMainAssignedToMedia ?? isColabMainAssignedToMedia;
+  const stopAiFn = deps.stopAiEngine ?? stopColabAiEngine;
+  const stopMachineFn = deps.stopMachine ?? stopColabQwenRuntime;
+  const configDir = deps.configDir ?? resolveColabClaudeConfigDir();
+  const usagePollIntervalMs = deps.usagePollIntervalMs ?? 3_500;
+
+  let activeClient: Client | null = null;
+  const sessionVariants = new Map<string, ColabQwenVariant>();
+  const sessionFamilies = new Map<string, ColabAiFamily>();
+  let liveContextWindowSize = COLAB_QWEN_DEFAULT_CONTEXT_WINDOW;
+  const lastEmittedUsage = new Map<string, ContextUsageLike>();
+  const activeTurns = new Map<string, ActiveTurnObserver>();
+  const cancelledSessions = new Set<string>();
+  const turnAborts = new Map<string, AbortController>();
+  const freshRolloverWindow = new Map<string, number>();
+  const tracker = new SessionRenewalTracker(deps.rolloverStore);
+
+  const agent = connectAgent((client) => {
+    activeClient = client;
+    return new Proxy(client, {
+      get(target, key) {
+        if (key === 'sessionUpdate') {
+          return (params: Parameters<typeof client.sessionUpdate>[0]) => {
+            const externalSessionId = tracker.toExternalSessionId(params.sessionId);
+            const routedParams =
+              externalSessionId === params.sessionId
+                ? params
+                : { ...params, sessionId: externalSessionId };
+            const update = routedParams.update;
+
+            if (update.sessionUpdate === 'config_option_update') {
+              return client.sessionUpdate({
+                ...routedParams,
+                update: {
+                  ...update,
+                  configOptions: localizeQwenColabOptions(update.configOptions) ?? [],
+                },
+              });
+            }
+
+            if (update.sessionUpdate === 'usage_update') {
+              const normalized = normalizeQwenColabUsageUpdate(update, liveContextWindowSize);
+              lastEmittedUsage.set(externalSessionId, {
+                used: normalized.used,
+                size: normalized.size,
+              });
+              return client.sessionUpdate({
+                ...routedParams,
+                update: normalized,
+              });
+            }
+
+            const turn = activeTurns.get(externalSessionId);
+            if (update.sessionUpdate === 'tool_call' || update.sessionUpdate === 'tool_call_update') {
+              const rawUpdate = update as { title?: unknown; kind?: unknown; status?: unknown };
+              const title = typeof rawUpdate.title === 'string' ? rawUpdate.title : '';
+              if (title) tracker.recordToolActivity(externalSessionId, title);
+              if (turn) turn.hadProgress = true;
+            } else if (
+              update.sessionUpdate === 'agent_message_chunk' &&
+              update.content.type === 'text'
+            ) {
+              const chunkText = update.content.text;
+              if (turn && isSyntheticContextErrorChunk(chunkText)) {
+                turn.detectedContextError = chunkText.trim();
+                return Promise.resolve();
+              }
+              if (turn) {
+                turn.assistantText += chunkText;
+                if (chunkText.trim().length > 0) turn.hadProgress = true;
+              }
+            }
+
+            return client.sessionUpdate(routedParams);
+          };
+        }
+
+        const value = Reflect.get(target, key);
+        if (typeof value !== 'function') return value;
+        return (...args: unknown[]) => {
+          const first = args[0];
+          if (
+            first &&
+            typeof first === 'object' &&
+            !Array.isArray(first) &&
+            typeof (first as { sessionId?: unknown }).sessionId === 'string'
+          ) {
+            const extId = tracker.toExternalSessionId((first as { sessionId: string }).sessionId);
+            if (extId !== (first as { sessionId: string }).sessionId) {
+              return (value as (...a: unknown[]) => unknown).apply(target, [
+                { ...(first as Record<string, unknown>), sessionId: extId },
+                ...args.slice(1),
+              ]);
+            }
+          }
+          return (value as (...a: unknown[]) => unknown).apply(target, args);
+        };
+      },
+    });
+  });
+
+  const syncLiveSlotUsage = async (externalSessionId: string): Promise<ContextUsageLike | null> => {
+    const slot = await fetchSlotUsageFn();
+    if (!slot) return lastEmittedUsage.get(externalSessionId) ?? null;
+    if (slot.isProcessing) {
+      recordActivityFn();
+    }
+    liveContextWindowSize = slot.contextSize;
+    // Yeni taze bağlama henüz geçildiyse eski slot önbelleği ilk birkaç saniye dolu görünebilir;
+    // yeni oturum çalışana kadar sıfırlanan sayacı eski yüksek değerle ezme.
+    const resetAt = freshRolloverWindow.get(externalSessionId) ?? 0;
+    if (resetAt > 0 && Date.now() - resetAt < 4_000 && !slot.isProcessing) {
+      return lastEmittedUsage.get(externalSessionId) ?? { used: 0, size: slot.contextSize };
+    }
+    const prev = lastEmittedUsage.get(externalSessionId);
+    // Aktif çalışma yoksa ve sunucu 0 bildiriyorsa önceki oturumun bilinen kullanımını sıfırlama.
+    const nextUsed = slot.contextUsed > 0 ? slot.contextUsed : (prev?.used ?? 0);
+    const nextUsage = { used: nextUsed, size: slot.contextSize };
+    if (prev && prev.used === nextUsed && prev.size === slot.contextSize) return nextUsage;
+    lastEmittedUsage.set(externalSessionId, nextUsage);
+    if (activeClient) {
+      try {
+        await activeClient.sessionUpdate({
+          sessionId: externalSessionId,
+          update: {
+            sessionUpdate: 'usage_update',
+            used: nextUsed,
+            size: slot.contextSize,
+          },
+        });
+      } catch {
+        // İstemci kapandıysa sessizce yoksay.
+      }
+    }
+    return nextUsage;
+  };
+
+  const sendTextUpdate = async (
+    externalSessionId: string,
+    kind: 'agent_thought_chunk' | 'agent_message_chunk',
+    text: string
+  ) => {
+    if (!activeClient) return;
+    try {
+      await activeClient.sessionUpdate({
+        sessionId: externalSessionId,
+        update: {
+          sessionUpdate: kind,
+          content: { type: 'text', text },
+        },
+      });
+    } catch {
+      // İstemci kapandıysa sessizce yoksay.
+    }
+  };
+
+  const emitResetUsage = async (externalSessionId: string) => {
+    const size = liveContextWindowSize > 0 ? liveContextWindowSize : COLAB_DS4_CONTEXT_WINDOW;
+    const reset = { used: 0, size };
+    lastEmittedUsage.set(externalSessionId, reset);
+    freshRolloverWindow.set(externalSessionId, Date.now());
+    if (!activeClient) return;
+    try {
+      await activeClient.sessionUpdate({
+        sessionId: externalSessionId,
+        update: {
+          sessionUpdate: 'usage_update',
+          used: 0,
+          size,
+        },
+      });
+    } catch {
+      // İstemci kapandıysa sessizce yoksay.
+    }
+  };
+
+  const map = <T extends { configOptions?: SessionConfigOption[] | null }>(result: T): T => ({
+    ...result,
+    configOptions: localizeQwenColabOptions(result.configOptions),
+  });
+
+  const rolloverToFreshSession = async (
+    externalSessionId: string,
+    options: {
+      latestUserText: string;
+      hiddenContextBlocks: PromptRequest['prompt'];
+      attachmentBlocks?: PromptRequest['prompt'];
+      isProactiveUserTurn: boolean;
+      abortSignal: AbortSignal;
+    }
+  ): Promise<PromptRequest['prompt'] | null> => {
+    const newSessionReq = tracker.buildNewSessionRequest(externalSessionId);
+    if (!newSessionReq) return null;
+
+    const oldInternalId = tracker.getInternalSessionId(externalSessionId);
+    const tracked = tracker.get(externalSessionId);
+    const family = sessionFamilies.get(externalSessionId) ?? getStatusFn().family;
+    const variant = sessionVariants.get(externalSessionId) ?? getStatusFn().variant;
+    const modelId = tracked?.model ?? aiModelId(family, variant);
+    const englishOnly = family === 'deepseek' || family === 'deepseek41';
+
+    const summary = deps.summarizeForRenewal
+      ? await deps.summarizeForRenewal({
+          externalSessionId,
+          internalSessionId: oldInternalId,
+          model: modelId,
+          englishOnly,
+          latestUserText: options.latestUserText,
+          abortSignal: options.abortSignal,
+          tracker,
+          configDir,
+        })
+      : await buildProjectContinuationSummary({
+          tracked,
+          jsonlDigest: readRecentJsonlDigest(oldInternalId, configDir),
+          latestUserText: options.latestUserText,
+          model: modelId,
+          englishOnly,
+          abortSignal: options.abortSignal,
+        });
+
+    if (cancelledSessions.has(externalSessionId)) return null;
+
+    const created = await agent.newSession(newSessionReq);
+    const freshInternalId = created.sessionId;
+
+    if (tracked?.model && agent.setSessionConfigOption) {
+      try {
+        await agent.setSessionConfigOption({
+          sessionId: freshInternalId,
+          configId: 'model',
+          value: claudeModelAlias(tracked.model),
+        });
+      } catch {
+        // Model seçeneği aynıysa veya desteklenmiyorsa devam et.
+      }
+    }
+    if (tracked?.modeId && agent.setSessionMode) {
+      try {
+        await agent.setSessionMode({
+          sessionId: freshInternalId,
+          modeId: tracked.modeId,
+        });
+      } catch {
+        // Mod geri yüklenemezse varsayılanla devam et.
+      }
+    }
+
+    const renewalNumber = tracker.applyRollover(externalSessionId, freshInternalId);
+    if (oldInternalId !== freshInternalId && agent.closeSession) {
+      void agent.closeSession({ sessionId: oldInternalId }).catch(() => undefined);
+    }
+
+    await emitResetUsage(externalSessionId);
+    await sendTextUpdate(
+      externalSessionId,
+      'agent_thought_chunk',
+      `Yeni taze bağlam hazır (#${renewalNumber}), geçmiş özeti aktarıldı; projeye devam ediliyor.\n`
+    );
+
+    const continuationText = buildFreshContextContinuationPrompt({
+      summary,
+      latestUserText: options.latestUserText,
+      renewalNumber,
+      englishOnly,
+      isProactiveUserTurn: options.isProactiveUserTurn,
+    });
+
+    return [
+      ...(options.attachmentBlocks ?? []),
+      { type: 'text', text: continuationText },
+      ...options.hiddenContextBlocks,
+    ];
+  };
+
+  const wrapped: AcpAgentApi = {
+    initialize: (p) => agent.initialize(p),
+    newSession: async (p: NewSessionRequest) => {
+      const created = await agent.newSession(p);
+      tracker.registerNewSession(created.sessionId, p);
+      return map(created);
+    },
+    prompt: async (p) => {
+      const externalSessionId = p.sessionId;
+      const text = extractPromptText(p.prompt);
+      if (isStopAiEngineIntent(text)) {
+        await sendTextUpdate(
+          externalSessionId,
+          'agent_thought_chunk',
+          'Colab yapay zekâ motoru durduruluyor (makine açık kalıyor)...\n'
+        );
+        const paused = await stopAiFn();
+        const gpuLabel = paused.hardware?.gpuShort ? ` (${paused.hardware.gpuShort})` : '';
+        await sendTextUpdate(
+          externalSessionId,
+          'agent_message_chunk',
+          `Yalnızca Colab üzerindeki yapay zekâ motoru durduruldu ve ekran kartı belleği boşaltıldı. Colab makinesi${gpuLabel} işlem gücü görevleri için açık kalmaya devam ediyor.`
+        );
+        return { stopReason: 'end_turn' };
+      }
+      if (isStopMachineIntent(text)) {
+        await sendTextUpdate(
+          externalSessionId,
+          'agent_thought_chunk',
+          'Colab makinesi kapatılıyor...\n'
+        );
+        const stopped = await stopMachineFn();
+        const balanceText =
+          stopped.balanceUnits !== null
+            ? ` Kalan bakiye: ${stopped.balanceUnits.toFixed(0)} birim.`
+            : '';
+        await sendTextUpdate(
+          externalSessionId,
+          'agent_message_chunk',
+          `Colab makinesi kapatıldı ve güvenli bağlantı durduruldu; artık kredinden tüketim yapılmıyor.${balanceText}`
+        );
+        return { stopReason: 'end_turn' };
+      }
+
+      if (isMediaRoleFn()) {
+        await sendTextUpdate(externalSessionId, 'agent_message_chunk', COLAB_MAIN_MEDIA_ROLE_MESSAGE);
+        return { stopReason: 'end_turn' };
+      }
+
+      const preferredVariant = sessionVariants.get(externalSessionId) ?? getStatusFn().variant;
+      const preferredFamily = sessionFamilies.get(externalSessionId) ?? getStatusFn().family;
+      let lastLabel = '';
+      await ensureReadyFn({
+        variant: preferredVariant,
+        family: preferredFamily,
+        onProgress: (status: { phase: string; stageLabel: string }) => {
+          if (status.phase === 'running' || status.stageLabel === lastLabel) return;
+          lastLabel = status.stageLabel;
+          void sendTextUpdate(externalSessionId, 'agent_thought_chunk', `${status.stageLabel}\n`);
+        },
+      });
+      recordActivityFn();
+
+      if (lastLabel) {
+        await sendTextUpdate(
+          externalSessionId,
+          'agent_thought_chunk',
+          'Colab makinesi hazır, görev başlatılıyor.\n'
+        );
+      }
+
+      cancelledSessions.delete(externalSessionId);
+      const turnAbort = new AbortController();
+      turnAborts.set(externalSessionId, turnAbort);
+
+      const hiddenContextBlocks = extractHiddenContextBlocks(p.prompt);
+      const attachmentBlocks = extractNonTextPromptBlocks(p.prompt);
+      const slashCommand = isSlashCommandText(text);
+      tracker.recordUserPrompt(externalSessionId, text);
+
+      const usagePoll = setInterval(() => {
+        void syncLiveSlotUsage(externalSessionId);
+      }, usagePollIntervalMs);
+      usagePoll.unref?.();
+
+      try {
+        let currentPromptBlocks = p.prompt;
+
+        // Proaktif kontrol: bu oturumun bilinen bağlam doluluğu zaten %85+ ise yeni tura
+        // taşma riskiyle girmek yerine doğrudan özetle taze bağlama geç.
+        const knownUsage = lastEmittedUsage.get(externalSessionId);
+        if (
+          !slashCommand &&
+          shouldProactivelyRenewContext(knownUsage) &&
+          tracker.canCreateFreshSession(externalSessionId)
+        ) {
+          await sendTextUpdate(
+            externalSessionId,
+            'agent_thought_chunk',
+            'Bağlam doluluk sınırına yaklaştığı için geçmiş özetlenip taze bağlama aktarılıyor...\n'
+          );
+          const freshBlocks = await rolloverToFreshSession(externalSessionId, {
+            latestUserText: text,
+            hiddenContextBlocks,
+            attachmentBlocks,
+            isProactiveUserTurn: true,
+            abortSignal: turnAbort.signal,
+          });
+          if (cancelledSessions.has(externalSessionId)) return { stopReason: 'cancelled' };
+          if (freshBlocks) currentPromptBlocks = freshBlocks;
+        }
+
+        let consecutiveNoProgress = 0;
+        for (let renewal = 0; renewal <= MAX_AUTO_RENEWALS_PER_TURN; renewal += 1) {
+          if (cancelledSessions.has(externalSessionId)) return { stopReason: 'cancelled' };
+          const internalSessionId = tracker.getInternalSessionId(externalSessionId);
+          const observer: ActiveTurnObserver = {
+            detectedContextError: null,
+            assistantText: '',
+            hadProgress: false,
+          };
+          activeTurns.set(externalSessionId, observer);
+
+          let result: PromptResponse | null = null;
+          let thrownError: unknown = null;
+          try {
+            result = await agent.prompt({
+              ...p,
+              sessionId: internalSessionId,
+              prompt: currentPromptBlocks,
+            });
+          } catch (err) {
+            thrownError = err;
+          } finally {
+            activeTurns.delete(externalSessionId);
+            if (observer.assistantText.trim()) {
+              tracker.recordAssistantNote(externalSessionId, observer.assistantText);
+            }
+          }
+
+          if (cancelledSessions.has(externalSessionId)) return { stopReason: 'cancelled' };
+
+          const usageAfter =
+            (await syncLiveSlotUsage(externalSessionId).catch(() => null)) ??
+            lastEmittedUsage.get(externalSessionId);
+          const triggerReason = detectRenewalTrigger({
+            thrownError,
+            syntheticContextError: observer.detectedContextError,
+            stopReason: result?.stopReason ?? null,
+            usage: usageAfter,
+          });
+
+          if (!triggerReason) {
+            if (thrownError) throw thrownError;
+            return result ?? { stopReason: 'end_turn' };
+          }
+
+          if (observer.hadProgress) {
+            consecutiveNoProgress = 0;
+          } else {
+            consecutiveNoProgress += 1;
+          }
+
+          const canRenew =
+            !slashCommand &&
+            renewal < MAX_AUTO_RENEWALS_PER_TURN &&
+            consecutiveNoProgress < MAX_CONSECUTIVE_NO_PROGRESS_RENEWALS &&
+            tracker.canCreateFreshSession(externalSessionId);
+
+          if (!canRenew) {
+            if (thrownError) throw thrownError;
+            if (observer.detectedContextError) {
+              await sendTextUpdate(
+                externalSessionId,
+                'agent_message_chunk',
+                observer.detectedContextError
+              );
+            }
+            return result ?? { stopReason: 'end_turn' };
+          }
+
+          await sendTextUpdate(
+            externalSessionId,
+            'agent_thought_chunk',
+            `\nBağlam yenileniyor (${triggerReason}); geçmiş özetlenip taze bağlama aktarılıyor, projeye kaldığı yerden devam edilecek...\n`
+          );
+
+          const freshBlocks = await rolloverToFreshSession(externalSessionId, {
+            latestUserText: text,
+            hiddenContextBlocks,
+            isProactiveUserTurn: false,
+            abortSignal: turnAbort.signal,
+          });
+          if (cancelledSessions.has(externalSessionId)) return { stopReason: 'cancelled' };
+          if (!freshBlocks) {
+            if (thrownError) throw thrownError;
+            return result ?? { stopReason: 'end_turn' };
+          }
+          currentPromptBlocks = freshBlocks;
+        }
+
+        return { stopReason: 'end_turn' };
+      } finally {
+        clearInterval(usagePoll);
+        turnAborts.delete(externalSessionId);
+        recordActivityFn();
+        void syncLiveSlotUsage(externalSessionId);
+      }
+    },
+    cancel: (p) => {
+      cancelledSessions.add(p.sessionId);
+      turnAborts.get(p.sessionId)?.abort();
+      return agent.cancel({
+        ...p,
+        sessionId: tracker.getInternalSessionId(p.sessionId),
+      });
+    },
+  };
+
+  if (agent.loadSession) {
+    wrapped.loadSession = async (p: LoadSessionRequest) => {
+      const targetInternalId = tracker.resolvePersistedInternalId(p.sessionId);
+      let loadedInternalId = targetInternalId;
+      let loaded;
+      try {
+        loaded = await agent.loadSession!({ ...p, sessionId: targetInternalId });
+      } catch (err) {
+        if (targetInternalId === p.sessionId) throw err;
+        // Kaydedilen taze oturum diskte yoksa orijinal oturuma düş.
+        loadedInternalId = p.sessionId;
+        loaded = await agent.loadSession!(p);
+      }
+      tracker.registerLoadedSession(p.sessionId, loadedInternalId, p);
+      void syncLiveSlotUsage(p.sessionId);
+      return map(loaded);
+    };
+  }
+  if (agent.setSessionConfigOption) {
+    wrapped.setSessionConfigOption = async (p) => {
+      if (typeof p.value === 'string' && p.configId === 'model') {
+        sessionVariants.set(p.sessionId, variantFromModelId(p.value));
+        sessionFamilies.set(p.sessionId, familyFromModelId(p.value));
+        tracker.setModel(p.sessionId, p.value);
+      }
+      const internalSessionId = tracker.getInternalSessionId(p.sessionId);
+      return map(
+        await agent.setSessionConfigOption!(
+          typeof p.value === 'string' && p.configId === 'model'
+            ? { ...p, sessionId: internalSessionId, value: claudeModelAlias(p.value) }
+            : { ...p, sessionId: internalSessionId }
+        )
+      );
+    };
+  }
+  if (agent.setSessionMode) {
+    wrapped.setSessionMode = (p) => {
+      tracker.setMode(p.sessionId, p.modeId);
+      return agent.setSessionMode!({
+        ...p,
+        sessionId: tracker.getInternalSessionId(p.sessionId),
+      });
+    };
+  }
+  if (agent.closeSession) {
+    wrapped.closeSession = async (p) => {
+      const internalSessionId = tracker.getInternalSessionId(p.sessionId);
+      sessionVariants.delete(p.sessionId);
+      sessionFamilies.delete(p.sessionId);
+      lastEmittedUsage.delete(p.sessionId);
+      cancelledSessions.delete(p.sessionId);
+      freshRolloverWindow.delete(p.sessionId);
+      turnAborts.get(p.sessionId)?.abort();
+      turnAborts.delete(p.sessionId);
+      tracker.removeSession(p.sessionId);
+      return await agent.closeSession!({ ...p, sessionId: internalSessionId });
+    };
+  }
+  if (agent.extMethod) {
+    wrapped.extMethod = (method, params) => {
+      if (
+        params &&
+        typeof params === 'object' &&
+        !Array.isArray(params) &&
+        typeof (params as { sessionId?: unknown }).sessionId === 'string'
+      ) {
+        const internalSessionId = tracker.getInternalSessionId(
+          (params as { sessionId: string }).sessionId
+        );
+        return agent.extMethod!(method, {
+          ...(params as Record<string, unknown>),
+          sessionId: internalSessionId,
+        });
+      }
+      return agent.extMethod!(method, params);
+    };
+  }
+  return wrapped;
+}
+
 export const provider = registerPluginBehavior(plugin, {
   mcp: passthroughMcpAdapter('.orkestra/qwen-colab-claude/.claude.json'),
   hooks: buildClaudeHookConfig(configRoots(homeConfigRoot('.orkestra/qwen-colab-claude'))),
@@ -558,216 +1218,7 @@ export const provider = registerPluginBehavior(plugin, {
     buildSpawn: buildQwenColabSpawn,
     enrich: enrichQwenColabUpdate,
     connect(io, toClient) {
-      let activeClient: Client | null = null;
-      const sessionVariants = new Map<string, ColabQwenVariant>();
-      const sessionFamilies = new Map<string, ColabAiFamily>();
-      let liveContextWindowSize = COLAB_QWEN_DEFAULT_CONTEXT_WINDOW;
-      const lastEmittedUsage = new Map<string, { used: number; size: number }>();
-
-      const agent = connectStdioAcp(io, (raw) => {
-        const client = toClient(raw);
-        activeClient = client;
-        return new Proxy(client, {
-          get(target, key) {
-            if (key === 'sessionUpdate')
-              return (params: Parameters<typeof client.sessionUpdate>[0]) => {
-                const update = params.update;
-                if (update.sessionUpdate === 'config_option_update') {
-                  return client.sessionUpdate({
-                    ...params,
-                    update: {
-                      ...update,
-                      configOptions: localizeQwenColabOptions(update.configOptions) ?? [],
-                    },
-                  });
-                }
-                if (update.sessionUpdate === 'usage_update') {
-                  const normalized = normalizeQwenColabUsageUpdate(update, liveContextWindowSize);
-                  lastEmittedUsage.set(params.sessionId, {
-                    used: normalized.used,
-                    size: normalized.size,
-                  });
-                  return client.sessionUpdate({
-                    ...params,
-                    update: normalized,
-                  });
-                }
-                return client.sessionUpdate(params);
-              };
-            const value = Reflect.get(target, key);
-            return typeof value === 'function' ? value.bind(target) : value;
-          },
-        });
-      });
-
-      const syncLiveSlotUsage = async (sessionId: string) => {
-        if (!activeClient) return;
-        const slot = await fetchLiveColabSlotUsage();
-        if (!slot) return;
-        if (slot.isProcessing) {
-          recordColabAiActivity();
-        }
-        liveContextWindowSize = slot.contextSize;
-        const prev = lastEmittedUsage.get(sessionId);
-        // Aktif çalışma yoksa ve sunucu 0 bildiriyorsa önceki oturumun bilinen kullanımını sıfırlama.
-        const nextUsed = slot.contextUsed > 0 ? slot.contextUsed : (prev?.used ?? 0);
-        if (prev && prev.used === nextUsed && prev.size === slot.contextSize) return;
-        lastEmittedUsage.set(sessionId, { used: nextUsed, size: slot.contextSize });
-        try {
-          await activeClient.sessionUpdate({
-            sessionId,
-            update: {
-              sessionUpdate: 'usage_update',
-              used: nextUsed,
-              size: slot.contextSize,
-            },
-          });
-        } catch {
-          // İstemci kapandıysa sessizce yoksay.
-        }
-      };
-
-      const sendTextUpdate = async (
-        sessionId: string,
-        kind: 'agent_thought_chunk' | 'agent_message_chunk',
-        text: string
-      ) => {
-        if (!activeClient) return;
-        try {
-          await activeClient.sessionUpdate({
-            sessionId,
-            update: {
-              sessionUpdate: kind,
-              content: { type: 'text', text },
-            },
-          });
-        } catch {
-          // İstemci kapandıysa sessizce yoksay.
-        }
-      };
-
-      const map = <T extends { configOptions?: SessionConfigOption[] | null }>(result: T): T => ({
-        ...result,
-        configOptions: localizeQwenColabOptions(result.configOptions),
-      });
-
-      const wrapped: AcpAgentApi = {
-        initialize: (p) => agent.initialize(p),
-        newSession: async (p) => map(await agent.newSession(p)),
-        prompt: async (p) => {
-          const text = extractPromptText(p.prompt);
-          if (isStopAiEngineIntent(text)) {
-            await sendTextUpdate(
-              p.sessionId,
-              'agent_thought_chunk',
-              'Colab yapay zekâ motoru durduruluyor (makine açık kalıyor)...\n'
-            );
-            const paused = await stopColabAiEngine();
-            const gpuLabel = paused.hardware?.gpuShort ? ` (${paused.hardware.gpuShort})` : '';
-            await sendTextUpdate(
-              p.sessionId,
-              'agent_message_chunk',
-              `Yalnızca Colab üzerindeki yapay zekâ motoru durduruldu ve ekran kartı belleği boşaltıldı. Colab makinesi${gpuLabel} işlem gücü görevleri için açık kalmaya devam ediyor.`
-            );
-            return { stopReason: 'end_turn' };
-          }
-          if (isStopMachineIntent(text)) {
-            await sendTextUpdate(
-              p.sessionId,
-              'agent_thought_chunk',
-              'Colab makinesi kapatılıyor...\n'
-            );
-            const stopped = await stopColabQwenRuntime();
-            const balanceText =
-              stopped.balanceUnits !== null
-                ? ` Kalan bakiye: ${stopped.balanceUnits.toFixed(0)} birim.`
-                : '';
-            await sendTextUpdate(
-              p.sessionId,
-              'agent_message_chunk',
-              `Colab makinesi kapatıldı ve güvenli bağlantı durduruldu; artık kredinden tüketim yapılmıyor.${balanceText}`
-            );
-            return { stopReason: 'end_turn' };
-          }
-
-          if (isColabMainAssignedToMedia()) {
-            await sendTextUpdate(p.sessionId, 'agent_message_chunk', COLAB_MAIN_MEDIA_ROLE_MESSAGE);
-            return { stopReason: 'end_turn' };
-          }
-
-          const preferredVariant = sessionVariants.get(p.sessionId) ?? getColabQwenStatus().variant;
-          const preferredFamily = sessionFamilies.get(p.sessionId) ?? getColabQwenStatus().family;
-          let lastLabel = '';
-          await ensureColabQwenReady({
-            variant: preferredVariant,
-            family: preferredFamily,
-            onProgress: (status) => {
-              if (status.phase === 'running' || status.stageLabel === lastLabel) return;
-              lastLabel = status.stageLabel;
-              void sendTextUpdate(p.sessionId, 'agent_thought_chunk', `${status.stageLabel}\n`);
-            },
-          });
-          recordColabAiActivity();
-
-          if (lastLabel) {
-            await sendTextUpdate(
-              p.sessionId,
-              'agent_thought_chunk',
-              'Colab makinesi hazır, görev başlatılıyor.\n'
-            );
-          }
-
-          void syncLiveSlotUsage(p.sessionId);
-          const usagePoll = setInterval(() => {
-            void syncLiveSlotUsage(p.sessionId);
-          }, 3_500);
-
-          try {
-            return await agent.prompt(p);
-          } finally {
-            clearInterval(usagePoll);
-            recordColabAiActivity();
-            void syncLiveSlotUsage(p.sessionId);
-          }
-        },
-        cancel: (p) => agent.cancel(p),
-      };
-
-      if (agent.loadSession) {
-        wrapped.loadSession = async (p) => {
-          const loaded = map(await agent.loadSession!(p));
-          void syncLiveSlotUsage(p.sessionId);
-          return loaded;
-        };
-      }
-      if (agent.setSessionConfigOption) {
-        wrapped.setSessionConfigOption = async (p) => {
-          if (typeof p.value === 'string' && p.configId === 'model') {
-            sessionVariants.set(p.sessionId, variantFromModelId(p.value));
-            sessionFamilies.set(p.sessionId, familyFromModelId(p.value));
-          }
-          return map(
-            await agent.setSessionConfigOption!(
-              typeof p.value === 'string' && p.configId === 'model'
-                ? { ...p, value: claudeModelAlias(p.value) }
-                : p
-            )
-          );
-        };
-      }
-      if (agent.setSessionMode) wrapped.setSessionMode = (p) => agent.setSessionMode!(p);
-      if (agent.closeSession) {
-        wrapped.closeSession = async (p) => {
-          sessionVariants.delete(p.sessionId);
-          sessionFamilies.delete(p.sessionId);
-          lastEmittedUsage.delete(p.sessionId);
-          return await agent.closeSession!(p);
-        };
-      }
-      if (agent.extMethod) {
-        wrapped.extMethod = (method, params) => agent.extMethod!(method, params);
-      }
-      return wrapped;
+      return wrapColabAcpSession((wrapClient) => connectStdioAcp(io, (raw) => wrapClient(toClient(raw))));
     },
   },
 });
