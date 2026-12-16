@@ -105,6 +105,7 @@ const FORBIDDEN_DOMAINS = [
   'browser',
   'catalog',
   'chrome',
+  'cinetic',
   'computerUse',
   'desktopApps',
   'devPerf',
@@ -1125,9 +1126,9 @@ describe('remote surface allowlist', () => {
   it('telefondan sohbet silmede kod klasörünü ve dalı her zaman korur', async () => {
     const controllers: Record<string, Controller> = { ...allDomainSpies() };
     const surface = createRemoteSurfaceController(controllers);
-    await expect(
-      surface.call('tasks.deleteTask', { projectId: 'p1', taskId: 't1' })
-    ).resolves.toBe('called');
+    await expect(surface.call('tasks.deleteTask', { projectId: 'p1', taskId: 't1' })).resolves.toBe(
+      'called'
+    );
     expect(controllers.tasks!.call).toHaveBeenLastCalledWith(
       'deleteTask',
       {
@@ -1186,9 +1187,9 @@ describe('remote surface allowlist', () => {
       { channel: 'mobile' },
       undefined
     );
-    await expect(surface.call('heySovra.clearHistory', { channel: 'desktop' })).rejects.toMatchObject(
-      { code: 'CONTRACT_MISMATCH' }
-    );
+    await expect(
+      surface.call('heySovra.clearHistory', { channel: 'desktop' })
+    ).rejects.toMatchObject({ code: 'CONTRACT_MISMATCH' });
 
     await expect(surface.call('heySovra.newConversation', undefined)).resolves.toBe('called');
     expect(controllers.heySovra!.call).toHaveBeenLastCalledWith(
@@ -1225,9 +1226,9 @@ describe('remote surface allowlist', () => {
       {},
       null,
     ]) {
-      await expect(
-        surface.call('heySovra.selectConversation', badSelect)
-      ).rejects.toMatchObject({ code: 'CONTRACT_MISMATCH' });
+      await expect(surface.call('heySovra.selectConversation', badSelect)).rejects.toMatchObject({
+        code: 'CONTRACT_MISMATCH',
+      });
     }
 
     await expect(surface.call('heySovra.cancelListen', undefined)).resolves.toBe('called');
@@ -1239,9 +1240,9 @@ describe('remote surface allowlist', () => {
     await expect(surface.call('heySovra.cancelListen', { channel: 'mobile' })).resolves.toBe(
       'called'
     );
-    await expect(surface.call('heySovra.cancelListen', { channel: 'desktop' })).rejects.toMatchObject(
-      { code: 'CONTRACT_MISMATCH' }
-    );
+    await expect(
+      surface.call('heySovra.cancelListen', { channel: 'desktop' })
+    ).rejects.toMatchObject({ code: 'CONTRACT_MISMATCH' });
 
     await expect(
       surface.call('heySovra.sendMessage', {
@@ -1276,9 +1277,9 @@ describe('remote surface allowlist', () => {
       { ...validClip, source: 'wake-mobile' },
       undefined
     );
-    await expect(
-      surface.call('heySovra.setSettings', { autoSpeakReplies: false })
-    ).resolves.toBe('called');
+    await expect(surface.call('heySovra.setSettings', { autoSpeakReplies: false })).resolves.toBe(
+      'called'
+    );
     expect(controllers.heySovra!.call).toHaveBeenLastCalledWith(
       'setSettings',
       { autoSpeakReplies: false, channel: 'mobile' },
@@ -1428,9 +1429,9 @@ describe('remote surface allowlist', () => {
         },
       ],
     };
-    await expect(
-      surface.call('heySovra.processVoiceClip', clipWithAttachment)
-    ).resolves.toBe('called');
+    await expect(surface.call('heySovra.processVoiceClip', clipWithAttachment)).resolves.toBe(
+      'called'
+    );
     expect(controllers.heySovra!.call).toHaveBeenLastCalledWith(
       'processVoiceClip',
       { ...clipWithAttachment, source: 'wake-mobile' },
@@ -1455,7 +1456,9 @@ describe('remote surface allowlist', () => {
       },
       {
         ...validClip,
-        attachments: [{ kind: 'screenshot', mimeType: 'image/png', dataBase64: 'A'.repeat(2_097_153) }],
+        attachments: [
+          { kind: 'screenshot', mimeType: 'image/png', dataBase64: 'A'.repeat(2_097_153) },
+        ],
       },
     ]) {
       await expect(
@@ -1504,9 +1507,9 @@ describe('remote surface allowlist', () => {
       { pcm16Base64: 'A'.repeat(64), extra: true },
       null,
     ]) {
-      await expect(
-        heySovraSurface.call('heySovra.verifySpeaker', badVerify)
-      ).rejects.toMatchObject({ code: 'CONTRACT_MISMATCH' });
+      await expect(heySovraSurface.call('heySovra.verifySpeaker', badVerify)).rejects.toMatchObject(
+        { code: 'CONTRACT_MISMATCH' }
+      );
     }
     await expect(
       heySovraSurface.call('heySovra.sendMessage', {
@@ -1583,9 +1586,9 @@ describe('remote surface allowlist', () => {
 
     await expect(surface.call('heySovra.captureScreenContext', undefined)).resolves.toBe('called');
     await expect(surface.call('heySovra.readClipboardContext', undefined)).resolves.toBe('called');
-    await expect(surface.call('heySovra.captureScreenContext', { extra: true })).rejects.toMatchObject(
-      { code: 'CONTRACT_MISMATCH' }
-    );
+    await expect(
+      surface.call('heySovra.captureScreenContext', { extra: true })
+    ).rejects.toMatchObject({ code: 'CONTRACT_MISMATCH' });
 
     // Yeni Tek Beyin uzak uçları (clearError, claimWake, suppressDaemon, getSyncSnapshot, mergeSyncSnapshot)
     await expect(surface.call('heySovra.clearError', undefined)).resolves.toBe('called');
@@ -1594,9 +1597,9 @@ describe('remote surface allowlist', () => {
       { channel: 'mobile' },
       undefined
     );
-    await expect(
-      surface.call('heySovra.clearError', { channel: 'desktop' })
-    ).rejects.toMatchObject({ code: 'CONTRACT_MISMATCH' });
+    await expect(surface.call('heySovra.clearError', { channel: 'desktop' })).rejects.toMatchObject(
+      { code: 'CONTRACT_MISMATCH' }
+    );
 
     await expect(
       heySovraSurface.call('heySovra.claimWake', { source: 'wake-mobile', leaseMs: 10_000 })
@@ -1634,9 +1637,7 @@ describe('remote surface allowlist', () => {
     ).rejects.toMatchObject({ code: 'CONTRACT_MISMATCH' });
 
     for (const path of [
-      ...Object.keys(REMOTE_ALLOWED_PROCEDURES).filter(
-        (p) => !REMOTE_HEY_SOVRA_PROCEDURES.has(p)
-      ),
+      ...Object.keys(REMOTE_ALLOWED_PROCEDURES).filter((p) => !REMOTE_HEY_SOVRA_PROCEDURES.has(p)),
       ...Object.keys(REMOTE_ONLY_PROCEDURES),
       ...Object.keys(REMOTE_PHONE_CONTROL_PROCEDURES),
     ]) {
@@ -1714,9 +1715,9 @@ describe('remote surface allowlist', () => {
     await expect(
       surface.call('agents.colabWorkClose', { slotId: 'slot-1', moveJobsTo: 'main' })
     ).resolves.toBe('called');
-    await expect(
-      surface.call('agents.colabWorkSetDefault', { slotId: 'slot-1' })
-    ).resolves.toBe('called');
+    await expect(surface.call('agents.colabWorkSetDefault', { slotId: 'slot-1' })).resolves.toBe(
+      'called'
+    );
     await expect(surface.call('agents.colabWorkDismiss', { slotId: 'slot-1' })).resolves.toBe(
       'called'
     );
@@ -1760,9 +1761,9 @@ describe('remote surface allowlist', () => {
       await expect(
         surface.call('mediaStudio.assignMainMachine', { presetId: 'flux2-dev-fp8' })
       ).resolves.toBe('called');
-      await expect(
-        surface.call('mediaStudio.toggleAiOnMain', { action: 'pause' })
-      ).resolves.toBe('called');
+      await expect(surface.call('mediaStudio.toggleAiOnMain', { action: 'pause' })).resolves.toBe(
+        'called'
+      );
       await expect(
         surface.call('mediaStudio.downloadPreset', {
           presetId: 'flux2-dev-fp8',
@@ -1775,9 +1776,9 @@ describe('remote surface allowlist', () => {
           keepFilesFor: ['flux2-klein-4b'],
         })
       ).resolves.toBe('called');
-      await expect(
-        surface.call('mediaStudio.cancelGeneration', { jobId: 'gen-1' })
-      ).resolves.toBe('called');
+      await expect(surface.call('mediaStudio.cancelGeneration', { jobId: 'gen-1' })).resolves.toBe(
+        'called'
+      );
       await expect(surface.call('mediaStudio.deleteGalleryItem', { id: 'item-1' })).resolves.toBe(
         'called'
       );
@@ -1825,7 +1826,11 @@ describe('remote surface allowlist', () => {
         {
           ...baseGen,
           mobileReferenceImages: [
-            { name: 'bad.png', mimeType: 'image/png', data: Buffer.from('not-a-png').toString('base64') },
+            {
+              name: 'bad.png',
+              mimeType: 'image/png',
+              data: Buffer.from('not-a-png').toString('base64'),
+            },
           ],
         },
         {
@@ -1926,7 +1931,11 @@ describe('remote surface allowlist', () => {
           text: 'test',
           mobileDelivery: true,
           mobileFiles: [
-            { name: 'fake.pdf', mimeType: 'application/pdf', data: Buffer.from('NOTPDF').toString('base64') },
+            {
+              name: 'fake.pdf',
+              mimeType: 'application/pdf',
+              data: Buffer.from('NOTPDF').toString('base64'),
+            },
           ],
         },
       },
@@ -2084,18 +2093,12 @@ describe('remote surface allowlist', () => {
     for (const [path, bad] of [
       ['sourceControl.checkout.model.stage', { workspaceId: 'w1', paths: ['../secret'] }],
       ['sourceControl.checkout.model.stage', { workspaceId: 'w1', paths: ['/etc/passwd'] }],
-      [
-        'sourceControl.checkout.model.commit',
-        { workspaceId: 'w1', message: 'msg', amend: true },
-      ],
+      ['sourceControl.checkout.model.commit', { workspaceId: 'w1', message: 'msg', amend: true }],
       [
         'sourceControl.checkout.model.commit',
         { key: { workspaceId: 'w1' }, input: { message: 'msg', options: { noVerify: true } } },
       ],
-      [
-        'sourceControl.checkout.push.start',
-        { workspaceId: 'w1', options: { force: true } },
-      ],
+      ['sourceControl.checkout.push.start', { workspaceId: 'w1', options: { force: true } }],
       [
         'sourceControl.checkout.push.start',
         { workspaceId: 'w1', options: { forceWithLease: true } },
@@ -2132,9 +2135,9 @@ describe('remote surface allowlist', () => {
       },
       null,
     ]) {
-      await expect(surface.call('pullRequests.getPullRequestByUrl', badByUrl)).rejects.toMatchObject(
-        { code: 'CONTRACT_MISMATCH' }
-      );
+      await expect(
+        surface.call('pullRequests.getPullRequestByUrl', badByUrl)
+      ).rejects.toMatchObject({ code: 'CONTRACT_MISMATCH' });
     }
 
     // sourceControl.repository.model.remotes hem snapshot hem delta içinde gömülü kimlik bilgisini soyar.
@@ -2269,10 +2272,10 @@ describe('remote surface allowlist', () => {
       definitions: [],
       problems: [],
     });
-    const cwStatus = (await surface.call('conversations.codeWorkflows.status', undefined)) as Record<
-      string,
-      unknown
-    >;
+    const cwStatus = (await surface.call(
+      'conversations.codeWorkflows.status',
+      undefined
+    )) as Record<string, unknown>;
     expect(cwStatus['folder']).toBe('');
     expect(JSON.stringify(cwStatus)).not.toContain('/Users/secret');
     await expect(surface.call('conversations.codeWorkflows.listRuns', undefined)).resolves.toBe(
@@ -2288,12 +2291,12 @@ describe('remote surface allowlist', () => {
         choice: 'yes',
       })
     ).resolves.toBe('called');
-    await expect(
-      surface.call('conversations.codeWorkflows.pause', { runId: 'r1' })
-    ).resolves.toBe('called');
-    await expect(
-      surface.call('conversations.codeWorkflows.resume', { runId: 'r1' })
-    ).resolves.toBe('called');
+    await expect(surface.call('conversations.codeWorkflows.pause', { runId: 'r1' })).resolves.toBe(
+      'called'
+    );
+    await expect(surface.call('conversations.codeWorkflows.resume', { runId: 'r1' })).resolves.toBe(
+      'called'
+    );
     await expect(
       surface.call('conversations.codeWorkflows.cancel', { runId: 'r1', reason: 'stop' })
     ).resolves.toBe('called');
@@ -2476,9 +2479,9 @@ describe('remote surface allowlist', () => {
     ]) {
       expect(machinesJson).not.toContain(secretText);
     }
-    await expect(
-      surface.call('machines.getMachineMetrics', { machineId: 'm1' })
-    ).resolves.toBe('called');
+    await expect(surface.call('machines.getMachineMetrics', { machineId: 'm1' })).resolves.toBe(
+      'called'
+    );
     for (const blocked of [
       'machines.saveMachine',
       'machines.deleteMachine',
@@ -2588,7 +2591,7 @@ describe('remote surface allowlist', () => {
     });
     expect(JSON.stringify(receivedLogUpdates)).not.toContain('/Users/secret');
     expect(
-      ((receivedLogUpdates[0] as { delta: Record<string, unknown> }).delta)['logFilePath']
+      (receivedLogUpdates[0] as { delta: Record<string, unknown> }).delta['logFilePath']
     ).toBeNull();
   });
 
@@ -2814,7 +2817,9 @@ describe('smartwatch heySovraWatch channel surface', () => {
     });
 
     // İzin dışı ana yüzey çağrıları saat kanalında reddedilir.
-    await expect(watchSurface.call('conversations.getConversations', undefined)).rejects.toMatchObject({
+    await expect(
+      watchSurface.call('conversations.getConversations', undefined)
+    ).rejects.toMatchObject({
       code: 'UNKNOWN_PROCEDURE',
     });
 

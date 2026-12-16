@@ -49,6 +49,12 @@ const config: Configuration = {
       to: 'hey-sovra',
       filter: ['**/*'],
     },
+    // Gömülü Cinetic v3 Hareket Tasarımı Stüdyosu yeteneği ve araçları.
+    {
+      from: 'resources/cinetic-studio',
+      to: 'cinetic-studio',
+      filter: ['**/*', '!**/__pycache__/**', '!**/*.pyc'],
+    },
   ],
   asarUnpack: [
     'out/main/adapters/**',

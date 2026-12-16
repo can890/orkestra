@@ -1,9 +1,13 @@
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import type { PermissionOptionKind } from '@agentclientprotocol/sdk';
 import { isOk } from '@orkestra/shared';
 import { noopLogger } from '@orkestra/shared/logger';
 import { describe, expect, it, vi } from 'vitest';
 import { FakeAcpAgent, nativeSubagentContextBlock } from '#runtimes/acp/node/acp-test-support';
 import { peerChatMessagingInstructions, SessionCell } from './cell';
+import { resetCineticPolicyCacheForTests } from './cinetic-studio-policy';
 
 function makePendingCell(agent = new FakeAcpAgent()) {
   const cell = new SessionCell({
@@ -868,5 +872,80 @@ describe('peerChatMessagingInstructions', () => {
     expect(peerChatMessagingInstructions('conv-1', 'claude')).toContain(
       'Current Sovra chat ID: conv-1.'
     );
+  });
+});
+
+describe('SessionCell Cinetic v3 Studio context injection', () => {
+  it('injects Cinetic v3 hidden context for Turkish/English motion-design prompts and omits it for ordinary coding prompts', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'sovra-cell-cinetic-'));
+    const stateFile = join(dir, 'state.json');
+    const prevStateFile = process.env.SOVRA_CINETIC_STATE_FILE;
+    writeFileSync(
+      stateFile,
+      JSON.stringify({
+        version: '3.0.0',
+        enabled: true,
+        autoTrigger: true,
+        skillDir: '/opt/cinetic/skill',
+        scriptsDir: '/opt/cinetic/skill/scripts',
+        pythonPath: '/opt/cinetic/venv/bin/python',
+        ffmpegPath: '/usr/bin/ffmpeg',
+        ffprobePath: '/usr/bin/ffprobe',
+        depsReady: true,
+        missingPackages: [],
+        syncedAgents: ['claude', 'codex'],
+        updatedAt: 1_760_000_000_000,
+      }),
+      'utf8'
+    );
+    process.env.SOVRA_CINETIC_STATE_FILE = stateFile;
+    resetCineticPolicyCacheForTests();
+
+    try {
+      const { cell, agent } = makeCell();
+      agent.prompt = vi.fn().mockResolvedValue({ stopReason: 'end_turn' });
+
+      await cell.prompt({ text: 'Uygulamamız için kısa bir lansman videosu çıkar' });
+      const trBlocks = agent.prompt.mock.calls[0]?.[0]?.prompt as Array<{
+        type: string;
+        text?: string;
+      }>;
+      const trContext = trBlocks.find(
+        (b) => b.type === 'text' && b.text?.includes('<orkestra_context>')
+      );
+      expect(trContext?.text).toContain('Cinetic v3 Studio');
+      expect(trContext?.text).toContain('orkestra-cinetic');
+      expect(trContext?.text).toContain('pythonPath=/opt/cinetic/venv/bin/python');
+
+      await cell.prompt({ text: 'Build a kinetic typography launch film for v3' });
+      const enBlocks = agent.prompt.mock.calls[1]?.[0]?.prompt as Array<{
+        type: string;
+        text?: string;
+      }>;
+      const enContext = enBlocks.find(
+        (b) => b.type === 'text' && b.text?.includes('<orkestra_context>')
+      );
+      expect(enContext?.text).toContain('Cinetic v3 Studio');
+      expect(enContext?.text).toContain('cinetic_load_guide');
+
+      await cell.prompt({ text: 'Fix the button animation CSS transition in the header' });
+      const codeBlocks = agent.prompt.mock.calls[2]?.[0]?.prompt as Array<{
+        type: string;
+        text?: string;
+      }>;
+      const codeContext = codeBlocks.find(
+        (b) => b.type === 'text' && b.text?.includes('<orkestra_context>')
+      );
+      expect(codeContext?.text).not.toContain('Cinetic v3 Studio');
+      expect(codeContext?.text).not.toContain('orkestra-cinetic');
+    } finally {
+      resetCineticPolicyCacheForTests();
+      if (prevStateFile === undefined) {
+        delete process.env.SOVRA_CINETIC_STATE_FILE;
+      } else {
+        process.env.SOVRA_CINETIC_STATE_FILE = prevStateFile;
+      }
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

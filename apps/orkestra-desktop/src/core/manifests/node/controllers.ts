@@ -30,8 +30,6 @@ import { BackgroundImageStore } from '@core/features/appearance/node/background-
 import { createAppearanceWireController } from '@core/features/appearance/node/wire-controller';
 import { ArtifactShareServer } from '@core/features/artifact-shares/node/artifact-share-server';
 import { createArtifactSharesWireController } from '@core/features/artifact-shares/node/wire-controller';
-import type { DesktopAppsService } from '@core/features/desktop-apps/node/desktop-apps-service';
-import { createDesktopAppsWireController } from '@core/features/desktop-apps/node/wire-controller';
 import type { AtlasService } from '@core/features/atlas/node/atlas-service';
 import { createAtlasWireController } from '@core/features/atlas/node/wire-controller';
 import type { AutomationsService } from '@core/features/automations/api/node/automations-service';
@@ -46,12 +44,16 @@ import {
   createChromeWireController,
   type ChromeOperations,
 } from '@core/features/chrome/node/wire-controller';
+import type { CineticService } from '@core/features/cinetic/node/cinetic-service';
+import { createCineticWireController } from '@core/features/cinetic/node/wire-controller';
 import {
   createComputerUseWireController,
   type ComputerUseControllerDeps,
 } from '@core/features/computer-use/node/wire-controller';
 import type { CompensationRunner } from '@core/features/conversations/node/createConversation';
 import { createConversationsWireController } from '@core/features/conversations/node/wire-controller';
+import type { DesktopAppsService } from '@core/features/desktop-apps/node/desktop-apps-service';
+import { createDesktopAppsWireController } from '@core/features/desktop-apps/node/wire-controller';
 import {
   createDevPerfWireController,
   type DevPerfOperations,
@@ -218,6 +220,8 @@ export type DesktopControllerContext = {
   readonly automationWebhooks: AutomationWebhookServer;
   readonly browserOperations: BrowserOperations;
   readonly chromeOperations: ChromeOperations;
+  /** Cinetic v3 hareket tasarımı stüdyosu çalışma zamanı ve yetenek eşitleme servisi. */
+  readonly cinetic: CineticService;
   readonly compensation: CompensationRunner;
   /** MCP servers added to every ACP conversation (the in-app browser tools). */
   readonly conversationMcpServers: readonly ConversationMcpServerProvider[];
@@ -415,6 +419,9 @@ export const desktopNodeControllers = {
   },
   atlas: {
     create: ({ atlas }) => createAtlasWireController(atlas),
+  },
+  cinetic: {
+    create: ({ cinetic }) => createCineticWireController(cinetic),
   },
   mediaProviders: {
     create: ({ mediaProviders }) => createMediaProvidersWireController(mediaProviders),

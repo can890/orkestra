@@ -23,6 +23,7 @@ import { integrationPluginRegistry } from '@orkestra/plugins/integrations';
 import { err, ok } from '@orkestra/shared';
 import { runWithTimeout } from '@orkestra/shared/scheduling';
 import { peek } from '@orkestra/wire/state';
+import { and, desc, eq } from 'drizzle-orm';
 import {
   app,
   BrowserWindow,
@@ -35,7 +36,6 @@ import {
   shell,
   systemPreferences,
 } from 'electron';
-import { and, desc, eq } from 'drizzle-orm';
 import { providerTokenRegistry } from '@core/features/account/api/node/provider-token-registry';
 import { AccountAuthServerClient } from '@core/features/account/node/services/account-auth-server-client';
 import { AccountOAuthClient } from '@core/features/account/node/services/account-oauth-client';
@@ -43,18 +43,21 @@ import type { AccountKVSchema } from '@core/features/account/node/services/accou
 import { AccountCredentialStore } from '@core/features/account/node/services/credential-store';
 import { createOrkestraAccountService } from '@core/features/account/node/services/orkestra-account-service';
 import { ProviderTokenDispatcher } from '@core/features/account/node/services/provider-token-dispatcher';
-import { getPluginMetadata } from '@core/features/agents/api/node/plugin-registry';
 import { createProjectChatActions } from '@core/features/agent-extensions/node/project-chat-actions';
+import { getPluginMetadata } from '@core/features/agents/api/node/plugin-registry';
 import { AtlasAgentTools } from '@core/features/atlas/node/atlas-agent-tools';
-import { createProject } from '@core/features/projects/node/operations/create-project';
-import { ensureDefaultRepositoriesRoot } from '@core/features/projects/node/operations/ensure-default-repositories-root';
-import { ensureFreeChatProject } from '@core/features/projects/node/operations/ensure-free-chat-project';
 import type { AtlasService } from '@core/features/atlas/node/atlas-service';
 import { createDesktopAtlasService } from '@core/features/atlas/node/desktop-atlas';
 import { AutomationsService } from '@core/features/automations/api/node/automations-service';
 import { buildAutomationDeployment } from '@core/features/automations/node/deployment-builder';
 import { resolveAutomationRuntimeClient } from '@core/features/automations/node/runtime-client-resolver';
 import { AutomationWebhookServer } from '@core/features/automations/node/webhook-server';
+import { CineticAgentTools } from '@core/features/cinetic/node/cinetic-agent-tools';
+import { CineticService } from '@core/features/cinetic/node/cinetic-service';
+import {
+  conversationRegistryTable,
+  liveConversations,
+} from '@core/features/conversations/api/node/registry';
 import { collectConversationMcpServers } from '@core/features/conversations/node/conversation-mcp-servers';
 import { createConversationDeletionSweepKind } from '@core/features/conversations/node/sweep/conversation-deletion-sweep';
 import { ConversationBackfillService } from '@core/features/conversations/node/sync/conversation-backfill';
@@ -80,9 +83,7 @@ import { githubIdentityClient } from '@core/features/github/node/services/github
 import { LegacyGitHubTokenMigrationStore } from '@core/features/github/node/services/legacy-github-token-migration-store';
 import { clearOctokitCache } from '@core/features/github/node/services/octokit-cache';
 import { createGitHubRepositoryService } from '@core/features/github/node/services/repo-service';
-import {
-  DEFAULT_HEY_SOVRA_HOTKEY,
-} from '@core/features/hey-sovra/api/contract';
+import { DEFAULT_HEY_SOVRA_HOTKEY } from '@core/features/hey-sovra/api/contract';
 import { attachEcosystemActions } from '@core/features/hey-sovra/node/command-hub';
 import { createHeySovraCommandRefiner } from '@core/features/hey-sovra/node/command-refiner';
 import { HeySovraDeviceActions } from '@core/features/hey-sovra/node/device-actions';
@@ -93,21 +94,9 @@ import {
   createDbHeySovraStore,
   HeySovraService,
 } from '@core/features/hey-sovra/node/hey-sovra-service';
-import {
-  HydrogenRouter,
-  WarmHydrogenRunner,
-} from '@core/features/hey-sovra/node/hydrogen-router';
+import { HydrogenRouter, WarmHydrogenRunner } from '@core/features/hey-sovra/node/hydrogen-router';
 import { MacWakeDaemonController } from '@core/features/hey-sovra/node/mac-wake-daemon';
 import { createTekBeyinSyncStore } from '@core/features/hey-sovra/node/tek-beyin-sync';
-import {
-  buildStreamingHotwords,
-  HEY_SOVRA_SPOKEN_PROJECT_ALIASES,
-} from '@core/features/voice/api/custom-words';
-import { createSilentWavBytes } from '@core/features/voice/node/local-stt-runner';
-import {
-  conversationRegistryTable,
-  liveConversations,
-} from '@core/features/conversations/api/node/registry';
 import { createProjectIntegrationAccountResolver } from '@core/features/integrations/api/node/project-integration-account-resolver';
 import { integrationsEvents } from '@core/features/integrations/node/event-host';
 import { IntegrationAccountStore } from '@core/features/integrations/node/integration-account-store';
@@ -141,7 +130,10 @@ import {
   loadStoredIntegrationAccounts,
 } from '@core/features/projects/api/node/settings/effective-settings';
 import { ProjectSettingsService } from '@core/features/projects/api/node/settings/project-settings-service';
+import { createProject } from '@core/features/projects/node/operations/create-project';
 import type { ProjectDeletionDependencies } from '@core/features/projects/node/operations/deleteProject';
+import { ensureDefaultRepositoriesRoot } from '@core/features/projects/node/operations/ensure-default-repositories-root';
+import { ensureFreeChatProject } from '@core/features/projects/node/operations/ensure-free-chat-project';
 import {
   getProjectById,
   getProjectByPath,
@@ -163,6 +155,11 @@ import { createLocalCliTextGenerator } from '@core/features/text-generation/node
 import { TextGenerationService } from '@core/features/text-generation/node/text-generation-service';
 import { INDICATOR_USAGE_PROVIDERS } from '@core/features/usage-limits/api/usage-limits';
 import { usageLimitsServiceFor } from '@core/features/usage-limits/node/wire-controller';
+import {
+  buildStreamingHotwords,
+  HEY_SOVRA_SPOKEN_PROJECT_ALIASES,
+} from '@core/features/voice/api/custom-words';
+import { createSilentWavBytes } from '@core/features/voice/node/local-stt-runner';
 import { desktopHostEvents } from '@core/features/workbench/node/event-host';
 import {
   createWorkspaceLifecycleParticipants,
@@ -247,22 +244,19 @@ import {
 } from '@main/host/deep-link/deep-link-main';
 import { DesktopAppConnectorsBridge } from '@main/host/desktop-apps/desktop-app-connectors';
 import { ElectronDesktopAppsHost } from '@main/host/desktop-apps/desktop-app-host';
-import { HostAttachmentRegistry } from '@main/host/host-attachment-registry';
-import { createSystemNotificationSink } from '@main/host/notifications/system-notification-sink';
-import { encryptedAppSecretsStore } from '@main/host/secrets/encrypted-app-secrets-store';
-import { toPlaintextSecretStore } from '@main/host/secrets/plaintext-secret-store';
 import {
   hideHeySovraOverlayWindow,
   isHeySovraOverlayVisible,
   registerHeySovraOverlayIpc,
   showHeySovraOverlayWindow,
 } from '@main/host/hey-sovra-overlay-window';
+import { HostAttachmentRegistry } from '@main/host/host-attachment-registry';
+import { createSystemNotificationSink } from '@main/host/notifications/system-notification-sink';
+import { encryptedAppSecretsStore } from '@main/host/secrets/encrypted-app-secrets-store';
+import { toPlaintextSecretStore } from '@main/host/secrets/plaintext-secret-store';
 import { setTrayHeySovraWakeHandler, setTrayVisible } from '@main/host/tray';
 import { installUpdateNotifications } from '@main/host/updates/update-notifications';
-import {
-  createVoiceRuntime,
-  isSecureStorageAvailable,
-} from '@main/host/voice/voice-operations';
+import { createVoiceRuntime, isSecureStorageAvailable } from '@main/host/voice/voice-operations';
 import { applyNativeTheme, getMainWindow, isAppFocused, showMainWindow } from '@main/host/window';
 import { log } from '@main/lib/logger';
 import { telemetryService } from '@main/lib/telemetry';
@@ -283,6 +277,8 @@ export type ServicesBundle = {
   readonly projectMemory: AgentToolsServices['projectMemory'];
   /** Atlas bağlantısı: arama kaynağı ve oturum kartları (ikisi de varsayılan kapalı). */
   readonly atlas: AtlasService;
+  /** Cinetic v3 hareket tasarımı stüdyosu çalışma zamanı ve yetenek eşitleme servisi. */
+  readonly cinetic: CineticService;
   /** Higgsfield ve Flow medya CLI'ları (varsayılan kapalı). */
   readonly mediaProviders: MediaProvidersService;
   /** FLUX.2 ve Wan 2.2 yerel Colab Medya Stüdyosu servisi. */
@@ -576,6 +572,22 @@ export async function bootServices(
     logger: log,
   });
   const atlasAgentTools = new AtlasAgentTools({ tools: agentTools, atlas, logger: log });
+  const cinetic = new CineticService({
+    settings: () => appSettingsService.get('cinetic'),
+    env: () => getUserShellEnv(),
+    resourcesPath: process.resourcesPath,
+    appPath: app.getAppPath(),
+    logger: log,
+  });
+  const cineticAgentTools = new CineticAgentTools({
+    tools: agentTools,
+    cinetic,
+    settings: () => appSettingsService.get('cinetic'),
+    logger: log,
+  });
+  if (process.env.NODE_ENV !== 'test' && process.env.CI !== 'true') {
+    void cinetic.bootstrapInBackground();
+  }
   const mediaProviders = new MediaProvidersService({
     settings: () => appSettingsService.get('mediaProviders'),
     run: nodeMediaCliRunner,
@@ -601,6 +613,7 @@ export async function bootServices(
     openExternal: (url) => shell.openExternal(url),
   });
   appScope.add(() => atlasAgentTools.dispose());
+  appScope.add(() => cineticAgentTools.dispose());
   // Chrome köprüsü varsayılan kapalıdır; yalnızca açık ve uzantı bağlıyken araç sunar.
   const chromeBridge = createChromeBridgeService({ db, tools: agentTools, scope: appScope });
   const conversationMcpServers: readonly ConversationMcpServerProvider[] = [
@@ -611,6 +624,7 @@ export async function bootServices(
     computerAgentTools,
     atlasAgentTools,
     mediaProviders,
+    cineticAgentTools,
     t3AgentTools,
     colabComputeAgentTools,
   ];
@@ -1327,8 +1341,7 @@ export async function bootServices(
     },
     chromeBridge,
     phoneControl,
-    fetchFn: (input, init) =>
-      net.fetch(typeof input === 'string' ? input : input.toString(), init),
+    fetchFn: (input, init) => net.fetch(typeof input === 'string' ? input : input.toString(), init),
     logger: log,
   });
   const heySovraAtlasPort = createHeySovraAtlasPort(atlas, { logger: log });
@@ -1336,8 +1349,7 @@ export async function bootServices(
     atlas: heySovraAtlasPort,
     isAtlasAccessEnabled: async () =>
       heySovraRef ? (await heySovraRef.getState({ channel: 'desktop' })).atlasAccessEnabled : true,
-    fetchFn: (input, init) =>
-      net.fetch(typeof input === 'string' ? input : input.toString(), init),
+    fetchFn: (input, init) => net.fetch(typeof input === 'string' ? input : input.toString(), init),
     // TV ekranını görme: ayrı, sıcak tutulan bir model oturumu (yeni sohbet açmaz).
     tvVision: {
       ask: (prompt, image) =>
@@ -1664,11 +1676,7 @@ export async function bootServices(
               conversationId: notification.conversationId,
             }
           : { kind: 'app' },
-        sound: notification.voiceDelivered
-          ? null
-          : isError
-            ? 'needs_attention'
-            : 'task_complete',
+        sound: notification.voiceDelivered ? null : isError ? 'needs_attention' : 'task_complete',
         dedupeKey: `hey-sovra-task:${notification.turnKey}`,
       });
     },
@@ -1904,6 +1912,7 @@ export async function bootServices(
     chromeBridge,
     projectMemory,
     atlas,
+    cinetic,
     mediaProviders,
     mediaStudio,
     computerAgentTools,

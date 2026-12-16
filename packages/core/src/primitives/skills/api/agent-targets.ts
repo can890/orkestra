@@ -159,6 +159,18 @@ export const ADDITIONAL_GOOGLE_SKILL_REPOS: readonly AdditionalGoogleRepo[] = [
   },
 ] as const;
 
+export const FEATURED_COMMUNITY_SKILL_REPOS: readonly AdditionalGoogleRepo[] = [
+  {
+    id: 'cinetic-v3-studio',
+    name: 'Cinetic v3 Motion Design Studio',
+    repo: 'Leonxlnx/cinetic',
+    url: 'https://github.com/Leonxlnx/cinetic',
+    description:
+      'Cinematic launch films, kinetic typography, animated UI and motion design studio for coding agents.',
+    category: 'Motion & Video',
+  },
+] as const;
+
 export function getAgentTargetDescriptor(id: SkillAgentTarget): SkillAgentTargetDescriptor {
   const found = SKILL_AGENT_TARGETS.find((item) => item.id === id);
   return found ?? SKILL_AGENT_TARGETS[0];

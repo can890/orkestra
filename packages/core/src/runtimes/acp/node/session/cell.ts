@@ -51,6 +51,7 @@ import {
   type SessionMachineContext,
 } from '#runtimes/acp/node/machine/machine';
 import { createMachineEffectDriver, type MachineEffectDriver } from '../machine/primitive';
+import { readSubagentRoutingSnapshotMeta } from '../runtime/subagent-routing-file';
 import { attachmentContent } from './attachment-content';
 import { BackgroundTaskWatcher } from './background-task-watcher';
 import type {
@@ -59,12 +60,12 @@ import type {
   SessionCellDeps,
   SessionPromptResult,
 } from './cell-deps';
+import { cineticStudioInstructions } from './cinetic-studio-policy';
 import { CodexSubagentWatcher } from './codex-subagent-watcher';
 import { colabComputeInstructions } from './colab-compute-policy';
 import { ElicitationBroker } from './elicitation-broker';
 import { formatElicitationTranscriptSummary } from './elicitation-summary';
 import { antigravityLiveProgressInstructions } from './live-progress-policy';
-import { readSubagentRoutingSnapshotMeta } from '../runtime/subagent-routing-file';
 import { nativeSubagentInstructions } from './native-subagent-policy';
 import { PermissionBroker } from './permission-broker';
 import { promptErrorMessageTr } from './prompt-error-tr';
@@ -1012,11 +1013,16 @@ export class SessionCell {
     resolvedAttachments: readonly ResolvedPromptAttachment[]
   ) {
     const routingMeta = readSubagentRoutingSnapshotMeta();
-    const nativePolicy = nativeSubagentInstructions(this.deps.providerId, this.config, prompt.text, {
-      smartRoutingEnabled: routingMeta.enabled,
-      thresholdPercent: routingMeta.thresholdPercent,
-      allowAutonomousSelfDelegation: routingMeta.allowAutonomousSelfDelegation,
-    });
+    const nativePolicy = nativeSubagentInstructions(
+      this.deps.providerId,
+      this.config,
+      prompt.text,
+      {
+        smartRoutingEnabled: routingMeta.enabled,
+        thresholdPercent: routingMeta.thresholdPercent,
+        allowAutonomousSelfDelegation: routingMeta.allowAutonomousSelfDelegation,
+      }
+    );
     const liveProgressPolicy = antigravityLiveProgressInstructions(
       this.deps.providerId,
       this.config,
@@ -1028,6 +1034,7 @@ export class SessionCell {
       prompt.text
     );
     const colabComputePolicy = colabComputeInstructions(this.deps.providerId, prompt.text);
+    const cineticStudioPolicy = cineticStudioInstructions(this.deps.providerId, prompt.text);
     const liveProgressWithPeer = liveProgressPolicy
       ? [liveProgressPolicy, peerChatPolicy].filter(Boolean).join(' ')
       : undefined;
@@ -1039,6 +1046,7 @@ export class SessionCell {
       nativeOrPeer,
       liveProgressWithPeer,
       colabComputePolicy,
+      cineticStudioPolicy,
     ]
       .filter(Boolean)
       .join('\n\n');

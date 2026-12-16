@@ -1,6 +1,7 @@
 import type { HostRef } from '@orkestra/core/primitives/host/api';
 import {
   ADDITIONAL_GOOGLE_SKILL_REPOS,
+  FEATURED_COMMUNITY_SKILL_REPOS,
   GOOGLE_FEATURED_20_SLUGS,
   SKILL_AGENT_TARGETS,
   SKILL_GROUP_META,
@@ -53,6 +54,13 @@ const QUICK_REPOS = [
     category: '226+ Skills',
   },
   ...ADDITIONAL_GOOGLE_SKILL_REPOS.map((item) => ({
+    id: item.id,
+    name: item.name,
+    repo: item.repo,
+    description: item.description,
+    category: item.category,
+  })),
+  ...FEATURED_COMMUNITY_SKILL_REPOS.map((item) => ({
     id: item.id,
     name: item.name,
     repo: item.repo,

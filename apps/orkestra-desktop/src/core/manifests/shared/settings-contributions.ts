@@ -5,6 +5,7 @@ import {
   browserPreviewSettingsContribution,
   browserSettingsContribution,
 } from '@core/features/browser/contributions/settings';
+import { cineticSettingsContribution } from '@core/features/cinetic/contributions/settings';
 import { computerUseSettingsContribution } from '@core/features/computer-use/contributions/settings';
 import { chatSettingsContribution } from '@core/features/conversations/contributions/chat-settings';
 import { filesSettingsContribution } from '@core/features/editor/contributions/settings';
@@ -76,6 +77,7 @@ export const appSettingsSchemaContributions = {
   atlas: atlasSettingsContribution,
   subagentRouting: subagentRoutingSettingsContribution,
   mediaProviders: mediaProvidersSettingsContribution,
+  cinetic: cineticSettingsContribution,
 } as const;
 
 export type AppSettings = SettingsValues<typeof appSettingsSchemaContributions>;

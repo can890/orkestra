@@ -90,6 +90,7 @@ export function createDesktopWireOptions(
     conversationMcpServers: services.conversationMcpServers,
     projectMemory: services.projectMemory,
     atlas: services.atlas,
+    cinetic: services.cinetic,
     mediaProviders: services.mediaProviders,
     mediaStudio: services.mediaStudio,
     db: database.db,

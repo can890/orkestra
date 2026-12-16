@@ -8,6 +8,7 @@ import { automationsContract, automationsDomain } from '@core/features/automatio
 import { browserContract, browserDomain } from '@core/features/browser/api';
 import { catalogDomain, catalogWireContract } from '@core/features/catalog/api';
 import { chromeContract, chromeDomain } from '@core/features/chrome/api/contract';
+import { cineticContract, cineticDomain } from '@core/features/cinetic/api';
 import { computerUseContract, computerUseDomain } from '@core/features/computer-use/api';
 import { conversationsContract, conversationsDomain } from '@core/features/conversations/api';
 import { desktopAppsContract, desktopAppsDomain } from '@core/features/desktop-apps/api';
@@ -125,6 +126,7 @@ export const desktopDomainContracts = {
   [machinesDomain]: machinesContract,
   [projectMemoryDomain]: projectMemoryContract,
   [atlasDomain]: atlasContract,
+  [cineticDomain]: cineticContract,
   [mediaProvidersDomain]: mediaProvidersContract,
   [mediaStudioDomain]: mediaStudioContract,
   [subagentRoutingDomain]: subagentRoutingContract,

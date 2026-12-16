@@ -98,3 +98,11 @@ Compact, durable engineering invariants — keep additions concise and non-dupli
 
 3. **Frameless Electron Floating Controls & Free-Drag Coordinates**
    - Placing an in-app orb near the top edge (`y < 52px`) without `WebkitAppRegion: 'no-drag'` lets Electron's draggable titlebar swallow clicks, and hover-offset shifts dodge the pointer. Keep floating controls below a `52px` top inset with explicit `no-drag`, persist free placement as viewport ratios `(xRatio, yRatio)` with legacy edge migration, and never shift interactive triggers away on hover.
+
+## Cinetic v3 Stüdyo & Dot-Prefixed Worktree Araçları
+
+1. **Dot-Prefixed Worktree Paths & `oxfmt` Verification**
+   - Worktrees under hidden parent directories like `~/.orkestra-dev/wt/...` are silently skipped by default `oxfmt --check` ignore traversal; pass `--ignore-path /dev/null` when checking explicit files inside hidden worktrees so formatting regressions are never missed.
+
+2. **Bundled Local Python Runtime & Hidden-Context Parity**
+   - When desktop services publish a shared local state file (`~/.local/share/sovra-cinetic/state.json`) consumed by `SessionCell` hidden-context policies, persist atomically (`tmp` + `rename`), await settings persistence (`updateAsync`) before refreshing state from UI toggles, enforce `VITEST` home-directory isolation, and never fall back to `process.cwd()` in MCP tool handlers (packaged Electron defaults to `/`).

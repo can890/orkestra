@@ -216,6 +216,28 @@ export const SETTINGS_SEARCH_INDEX: SettingsSearchEntry[] = [
     keywords: ['higgsfield', 'flow', 'gflow', 'veo', 'görsel', 'video', 'medya', 'media', 'kredi'],
   },
   {
+    id: 'cinetic-studio',
+    label: 'Cinetic v3 Hareket Tasarımı Stüdyosu',
+    tab: 'integrations',
+    description:
+      'Lansman filmleri, ürün demoları, kinetik tipografi ve hareketli grafikler için otomatik Cinetic v3 stüdyo entegrasyonu.',
+    keywords: [
+      'cinetic',
+      'cinetic-studio',
+      'motion',
+      'hareket',
+      'lansman',
+      'tanıtım',
+      'video',
+      'film',
+      'tipografi',
+      'animasyon',
+      'stüdyo',
+      'studio',
+      'remotion',
+    ],
+  },
+  {
     id: '1password-op-referans-cozucu',
     label: '1Password op:// referans çözücü & Sır Maskeleme',
     tab: 'integrations',
