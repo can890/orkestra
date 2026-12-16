@@ -2947,7 +2947,11 @@ describe('HeySovraService', () => {
 
   it('steers an existing task via steer_task and re-announces when the follow-up turn finishes', async () => {
     let clock = 1_700_000_000_000;
-    const steerer = vi.fn(async () => ({ ok: true as const }));
+    const steerer = vi.fn(
+      async (_input: { conversationId: string; promptText: string; hiddenContext?: string }) => ({
+        ok: true as const,
+      })
+    );
     const f = createFixture({
       withConversationsStore: true,
       now: () => (clock += 1_000),
@@ -2992,10 +2996,14 @@ describe('HeySovraService', () => {
       targetConversationId: 'conv-existing-1',
     });
 
-    expect(steerer).toHaveBeenCalledWith({
-      conversationId: 'conv-existing-1',
-      promptText: 'Sipariş ekranına tarih filtresi de ekle.',
-    });
+    expect(steerer).toHaveBeenCalledWith(
+      expect.objectContaining({
+        conversationId: 'conv-existing-1',
+        promptText: 'Sipariş ekranına tarih filtresi de ekle.',
+        hiddenContext: expect.stringContaining("Kullanıcının adı Selim'dir"),
+      })
+    );
+    expect(steerer.mock.calls[0]?.[0]?.hiddenContext).toContain('Atlas notlarına erişimin var');
     expect(steered.message.intent).toBe('steer_task');
     expect(steered.message.dispatchedTask?.actionKind).toBe('steered');
     expect(steered.state.trackedTasks?.[0]).toMatchObject({
@@ -3682,6 +3690,71 @@ describe('HeySovraService uyanma anında paralel ön ısıtma', () => {
     expect(order.indexOf('stt:start')).toBeGreaterThan(order.indexOf('prewarmVoice'));
 
     service.dispose();
+  });
+
+  it('passes Selim user identity and Atlas access rule in hiddenContext to dispatched and steered agents', async () => {
+    const f = createFixture({
+      routeImpl: async ({ userText }) => {
+        if (userText.includes('yönlendir')) {
+          return {
+            intent: 'steer_task',
+            reply: 'Tamam, ilettim.',
+            conversationId: 'conv-steer-selim',
+            projectId: 'proj-can',
+            projectName: 'cansellerai',
+            taskTitle: 'Mevcut görev',
+            agentPrompt: 'Buna ek test yaz.',
+          };
+        }
+        return {
+          intent: 'dispatch_project_task',
+          reply: 'Tamam, başlattım.',
+          projectId: 'proj-can',
+          projectName: 'cansellerai',
+          taskTitle: 'Atlas kontrolü',
+          agentPrompt: 'Atlas notlarını dikkate alarak raporu hazırla.',
+        };
+      },
+    });
+    const steerer = vi.fn(
+      async (_input: { conversationId: string; promptText: string; hiddenContext?: string }) => ({
+        ok: true as const,
+      })
+    );
+    f.service.setConversationSteerer(steerer);
+
+    await f.service.sendMessage({
+      text: 'Can Seller AI projesinde raporu hazırla',
+      source: 'desktop',
+      includeAudio: false,
+    });
+
+    const firstTaskParams = vi.mocked(f.createTask).mock.calls[0]?.[0];
+    const initialQueue = firstTaskParams?.taskConfig.initialConversation?.initialQueue;
+    expect(initialQueue).toHaveLength(1);
+    expect(initialQueue?.[0]?.text).toBe('Atlas notlarını dikkate alarak raporu hazırla.');
+    expect(initialQueue?.[0]?.hiddenContext).toContain("Kullanıcının adı Selim'dir");
+    expect(initialQueue?.[0]?.hiddenContext).toContain('Atlas notlarına erişimin var');
+
+    // Atlas erişimi kapatılırsa kullanıcı adı (Selim) korunur, Atlas erişimi iddia edilmez.
+    await f.service.setSettings({ atlasAccessEnabled: false });
+    await f.service.sendMessage({
+      text: 'Mevcut görevi yönlendir',
+      source: 'desktop',
+      includeAudio: false,
+    });
+    expect(steerer).toHaveBeenCalledWith(
+      expect.objectContaining({
+        conversationId: 'conv-steer-selim',
+        promptText: 'Buna ek test yaz.',
+      })
+    );
+    const steeredCtx = steerer.mock.calls[0]?.[0]?.hiddenContext ?? '';
+    expect(steeredCtx).toContain("Kullanıcının adı Selim'dir");
+    expect(steeredCtx).not.toContain('Atlas notlarına erişimin var');
+
+    f.unsub();
+    f.service.dispose();
   });
 });
 

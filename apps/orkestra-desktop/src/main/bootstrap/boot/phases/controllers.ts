@@ -104,7 +104,7 @@ export async function bootControllers(
         });
         assertRpcSuccess(loadResult, 'loadHistory');
       });
-      services.heySovra.setConversationSteerer(async ({ conversationId, promptText }) => {
+      services.heySovra.setConversationSteerer(async ({ conversationId, promptText, hiddenContext }) => {
         try {
           await ensureTaskWorkspaceReady(conversationId);
           const attachResult = await conversationsController.call('acp.attach', { conversationId });
@@ -115,7 +115,10 @@ export async function bootControllers(
           const sendResult = await conversationsController.call('acp.sendPrompt', {
             conversationId,
             promptId: randomUUID(),
-            prompt: { text: promptText },
+            prompt: {
+              text: promptText,
+              ...(hiddenContext ? { hiddenContext } : {}),
+            },
             placement: 'steer',
           });
           assertRpcSuccess(sendResult, 'sendPrompt');
@@ -280,13 +283,16 @@ export async function bootControllers(
             .catch(() => null)) as { turns?: unknown } | null;
           return extractMessages(cached?.turns);
         },
-        steerChat: async (conversationId, prompt) => {
+        steerChat: async (conversationId, prompt, hiddenContext) => {
           try {
             await conversationsController.call('acp.attach', { conversationId }).catch(() => {});
             const result = (await conversationsController.call('acp.sendPrompt', {
               conversationId,
               promptId: randomUUID(),
-              prompt: { text: prompt },
+              prompt: {
+                text: prompt,
+                ...(hiddenContext ? { hiddenContext } : {}),
+              },
               placement: 'steer',
             })) as { success?: boolean; error?: { message?: string } } | null;
             if (result && result.success === false) {

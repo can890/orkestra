@@ -21,6 +21,7 @@ import {
   HydrogenRouter,
   WarmHydrogenRunner,
   buildFallbackTaskCompletionSummary,
+  buildHeySovraAgentHiddenContext,
   ensureIsolatedGeminiDir,
   extractStreamingReplyFromJson,
   isDirectReplyActionCall,
@@ -1324,6 +1325,49 @@ describe('Speed F1: streaming reply JSON extraction, direct-reply action skip, a
     const atlasPrompt = ask.mock.calls[1]![0];
     expect(atlasPrompt).toContain('<atlas-notes source="atlas baglam" untrusted="true">');
     expect(atlasPrompt).not.toContain('A'.repeat(1_300));
+  });
+
+  it('always tells the router and summary prompt the user is Selim and Atlas notes are accessible', async () => {
+    expect(shouldIncludeAtlasContext('Benim adım ne?')).toBe(true);
+    expect(shouldIncludeAtlasContext('Atlas notlarıma erişimin var mı?')).toBe(true);
+    expect(shouldIncludeAtlasContext('Kedimin adı neydi?')).toBe(true);
+    expect(shouldIncludeAtlasContext('İstanbulda hava nasıl?')).toBe(false);
+
+    const ask = vi.fn<HydrogenRunner['ask']>(async () =>
+      JSON.stringify({ intent: 'chat', reply: 'Adın Selim ve Atlas notlarına erişimim var.' })
+    );
+    const router = new HydrogenRouter({ ask, dispose: vi.fn() });
+
+    await router.route({
+      userText: 'Selam',
+      history: [],
+      projects: [],
+      atlas: {
+        lookup: vi.fn(async () => ({ ok: true, source: 'atlas ara', content: '' })),
+      },
+    });
+    const routerPrompt = ask.mock.calls[0]![0];
+    expect(routerPrompt).toContain("Kullanıcının adı Selim'dir");
+    expect(routerPrompt).toContain('Atlas notlarına erişimin var');
+    expect(routerPrompt).toContain('asla "Atlas notlarına erişimim yok" deme');
+
+    ask.mockResolvedValueOnce('Orkestra görevi tamamlandı, Selim.');
+    await router.summarizeTaskCompletion({
+      projectName: 'Orkestra-ana',
+      taskTitle: 'Atlas kuralı',
+      rawReply: 'Kural eklendi.',
+      outcome: 'completed',
+    });
+    const summaryPrompt = ask.mock.calls[1]![0];
+    expect(summaryPrompt).toContain("Kullanıcının adı Selim'dir");
+
+    const withAtlas = buildHeySovraAgentHiddenContext({ atlasAccessEnabled: true });
+    expect(withAtlas).toContain("Kullanıcının adı Selim'dir");
+    expect(withAtlas).toContain('Atlas notlarına erişimin var');
+
+    const withoutAtlas = buildHeySovraAgentHiddenContext({ atlasAccessEnabled: false });
+    expect(withoutAtlas).toContain("Kullanıcının adı Selim'dir");
+    expect(withoutAtlas).not.toContain('Atlas notlarına erişimin var');
   });
 });
 

@@ -206,7 +206,8 @@ export type CommandHubPorts = {
   ) => Promise<readonly CommandHubChatMessage[]>;
   readonly steerChat?: (
     conversationId: string,
-    prompt: string
+    prompt: string,
+    hiddenContext?: string
   ) => Promise<{ ok: boolean; error?: string }>;
   readonly cancelChat?: (conversationId: string) => Promise<{ ok: boolean; error?: string }>;
   readonly listPendingPermissionsForConversation?: (
@@ -339,15 +340,15 @@ export function isDestructiveComputerGoal(goal: string): boolean {
 /** Sesli bilgisayar görevi için ajana verilen kısa, eylem odaklı yönerge. */
 export function buildComputerTaskPrompt(target: ComputerTarget, goal: string): string {
   const common = [
-    `Kullanıcının sesli komutu: "${goal}"`,
+    `Selim'in sesli komutu: "${goal}"`,
     '',
     'Bu bir sesli asistan görevi: soru sorma, plan anlatma, hemen yap ve olabildiğince hızlı bitir.',
-    'Kullanıcının dosyalarını silme, satın alma yapma, mesaj/e-posta gönderme gibi geri alınamaz işler yapma.',
+    'Selim\'in dosyalarını silme, satın alma yapma, mesaj/e-posta gönderme gibi geri alınamaz işler yapma.',
     'İş bitince yalnızca tek kısa Türkçe cümleyle ne yaptığını yaz (sesli okunacak).',
   ];
   if (target === 'tv') {
     return [
-      'Sen kullanıcının evdeki TCL Google TV televizyonunu (Android 14) kumanda eden bir operatörsün.',
+      "Sen Selim'in evdeki TCL Google TV televizyonunu (Android 14) kumanda eden bir operatörsün.",
       ...common,
       '',
       'Nasıl yapılır:',
@@ -362,7 +363,7 @@ export function buildComputerTaskPrompt(target: ComputerTarget, goal: string): s
   }
   if (target === 'mac') {
     return [
-      "Sen kullanıcının Mac bilgisayarını yöneten bir operatörsün; görev Mac'in kendi ekranında yapılacak.",
+      "Sen Selim'in Mac bilgisayarını yöneten bir operatörsün; görev Mac'in kendi ekranında yapılacak.",
       ...common,
       '',
       'Nasıl yapılır:',
@@ -374,7 +375,7 @@ export function buildComputerTaskPrompt(target: ComputerTarget, goal: string): s
     ].join('\n');
   }
   return [
-    "Sen kullanıcının evdeki Huawei Linux bilgisayarını (Ubuntu, GNOME Wayland masaüstü) yöneten bir operatörsün.",
+    "Sen Selim'in evdeki Huawei Linux bilgisayarını (Ubuntu, GNOME Wayland masaüstü) yöneten bir operatörsün.",
     ...common,
     '',
     'Nasıl yapılır:',
@@ -565,7 +566,8 @@ export function buildAgentTeamSettingsForHeySovra(input: {
     maxParallel: 3,
     autoApproveWorkers: true,
     isolateWorktrees: true,
-    routingNotes: 'Hey Sovra sesli komutla başlatılan 3 katmanlı Ajan Takımı oturumu.',
+    routingNotes:
+      'Hey Sovra sesli komutla başlatılan 3 katmanlı Ajan Takımı oturumu. Kullanıcının adı Selim\'dir; Atlas notlarına erişim dikkate alınmalıdır.',
     teamBlueprint: blueprint,
   };
 }

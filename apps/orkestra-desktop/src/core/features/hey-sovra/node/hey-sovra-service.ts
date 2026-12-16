@@ -103,6 +103,7 @@ import { HeySovraDeviceActions } from './device-actions';
 import { matchFastPath } from './fast-path-router';
 import {
   buildFallbackTaskCompletionSummary,
+  buildHeySovraAgentHiddenContext,
   normalizeHydrogenModelId,
   type HydrogenAtlasPort,
   type HydrogenProjectRef,
@@ -700,6 +701,7 @@ export type HeySovraServiceDeps = {
   readonly steerConversation?: (input: {
     conversationId: string;
     promptText: string;
+    hiddenContext?: string;
   }) => Promise<{ ok: true } | { ok: false; error: string }>;
   readonly createLocalProject?: (input: {
     name: string;
@@ -1067,6 +1069,7 @@ export class HeySovraService {
     | ((input: {
         conversationId: string;
         promptText: string;
+        hiddenContext?: string;
       }) => Promise<{ ok: true } | { ok: false; error: string }>)
     | null = null;
   private localProjectCreator:
@@ -1138,6 +1141,7 @@ export class HeySovraService {
     steerer: (input: {
       conversationId: string;
       promptText: string;
+      hiddenContext?: string;
     }) => Promise<{ ok: true } | { ok: false; error: string }>
   ): void {
     this.conversationSteerer = steerer;
@@ -1173,9 +1177,12 @@ export class HeySovraService {
       listActiveChats: () => this.runtimeCommandPorts.listActiveChats?.() ?? Promise.resolve([]),
       readChatMessages: (conversationId, limit) =>
         this.runtimeCommandPorts.readChatMessages?.(conversationId, limit) ?? Promise.resolve([]),
-      steerChat: (conversationId, prompt) =>
-        this.runtimeCommandPorts.steerChat?.(conversationId, prompt) ??
-        Promise.resolve({ ok: false, error: 'Sohbet yönlendirme bağlı değil.' }),
+      steerChat: (conversationId, prompt, hiddenContext) =>
+        this.runtimeCommandPorts.steerChat?.(
+          conversationId,
+          prompt,
+          hiddenContext ?? this.buildAgentHiddenContext()
+        ) ?? Promise.resolve({ ok: false, error: 'Sohbet yönlendirme bağlı değil.' }),
       cancelChat: (conversationId) =>
         this.runtimeCommandPorts.cancelChat?.(conversationId) ??
         Promise.resolve({ ok: false, error: 'Sohbet durdurma bağlı değil.' }),
@@ -4966,8 +4973,12 @@ export class HeySovraService {
           this.conversationSteerer ??
           this.deps.steerConversation ??
           (this.runtimeCommandPorts.steerChat
-            ? (req: { conversationId: string; promptText: string }) =>
-                this.runtimeCommandPorts.steerChat!(req.conversationId, req.promptText)
+            ? (req: { conversationId: string; promptText: string; hiddenContext?: string }) =>
+                this.runtimeCommandPorts.steerChat!(
+                  req.conversationId,
+                  req.promptText,
+                  req.hiddenContext
+                )
             : null);
         const promptText = decision.agentPrompt?.trim() || text;
         if (!steerer) {
@@ -4978,6 +4989,7 @@ export class HeySovraService {
             steerer({
               conversationId: decision.conversationId,
               promptText,
+              hiddenContext: this.buildAgentHiddenContext(),
             })
           );
           if (
@@ -5431,6 +5443,12 @@ export class HeySovraService {
     });
   }
 
+  private buildAgentHiddenContext(): string {
+    return buildHeySovraAgentHiddenContext({
+      atlasAccessEnabled: this.settings.atlasAccessEnabled,
+    });
+  }
+
   private async dispatchTaskToProject(input: {
     project: HeySovraProjectRecord;
     taskTitle: string;
@@ -5450,6 +5468,7 @@ export class HeySovraService {
     }
     const taskId = randomUUID();
     const conversationId = randomUUID();
+    const agentHiddenContext = this.buildAgentHiddenContext();
 
     const makeParams = (workspaceConfig: CreateTaskParams['workspaceConfig']): CreateTaskParams => ({
       id: taskId,
@@ -5462,6 +5481,12 @@ export class HeySovraService {
           provider: input.provider,
           title: input.taskTitle,
           initialPrompt: input.agentPrompt,
+          initialQueue: [
+            {
+              text: input.agentPrompt,
+              hiddenContext: agentHiddenContext,
+            },
+          ],
           type: 'acp',
           ...(input.model ? { model: input.model } : {}),
           ...(input.effort ? { effort: input.effort } : {}),
