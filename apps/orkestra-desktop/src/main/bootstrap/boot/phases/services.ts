@@ -1295,6 +1295,7 @@ export async function bootServices(
     appPath: app.getAppPath(),
     appVersion: app.getVersion(),
     deepLinkScheme: DEEP_LINK_SCHEME,
+    onPartial: (text) => heySovraRef?.handleDaemonPartial(text),
     onWake: async (payload) => {
       if (!heySovraRef) return true;
       // Hakemlik sonucu Mac uyandırma servisine döner: kaybederse "duydum" sesi ve dinleme olmaz.

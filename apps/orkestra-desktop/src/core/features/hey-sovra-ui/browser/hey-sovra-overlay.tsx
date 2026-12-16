@@ -156,6 +156,12 @@ function isSessionEndedReply(payload: {
   );
 }
 
+function LiveCaption({ text }: { text: string }) {
+  const tail = text.length > 56 ? '…' + text.slice(-54).replace(/^\S*\s/, '') : text;
+  const start = tail.lastIndexOf(' ') + 1;
+  return <>{tail.slice(0, start)}<strong style={{ color: '#71edbd' }}>{tail.slice(start)}</strong></>;
+}
+
 function buildAudioDedupeKeys(
   messageId: string,
   turnId?: string,
@@ -1022,6 +1028,12 @@ export function HeySovraOverlayApp({
             if (event.channel && event.channel !== DESKTOP_CHANNEL) return;
             if (disposed) return;
 
+            if (event.type === 'state' && event.daemonCapturing && event.text) {
+              setInterimTranscript(event.text);
+              return;
+            }
+            if (event.type === 'wake' && event.daemonCapturing) setInterimTranscript('');
+
             if (event.type === 'reply-delta') {
               if (typeof event.text === 'string' && event.text.trim()) {
                 setStreamingReply({
@@ -1079,7 +1091,8 @@ export function HeySovraOverlayApp({
                     ),
                   };
                 });
-                if (visibleRef.current || event.overlayActive === true) {
+                // Pencere kapanırken yerel görünürlük gecikebilir. Aynı sesi dock da çalmasın.
+                if (event.overlayActive === true) {
                   playReplyAudio(resolvedMessageId, audioBase64, audioMimeType, {
                     force: isAnnouncement,
                     turnId: event.turnId,
@@ -1125,7 +1138,7 @@ export function HeySovraOverlayApp({
 
             if (event.type === 'reply' && event.autoRelisten === true) {
               if (
-                (visibleRef.current || event.overlayActive === true) &&
+                event.overlayActive === true &&
                 !isSessionEndedReply(event) &&
                 stateRef.current.autoRelistenOnClarify !== false
               ) {
@@ -1140,7 +1153,7 @@ export function HeySovraOverlayApp({
             if (
               (event.type === 'reply' || event.type === 'task-dispatched') &&
               event.message?.audioBase64 &&
-              (visibleRef.current || event.overlayActive === true)
+              event.overlayActive === true
             ) {
               playReplyAudio(
                 event.message.id,
@@ -1160,7 +1173,7 @@ export function HeySovraOverlayApp({
             if (
               event.type === 'reply' &&
               isSessionEndedReply(event) &&
-              (visibleRef.current || event.overlayActive === true)
+              event.overlayActive === true
             ) {
               clearAutoRelisten();
               scheduleFarewellClose(Boolean(event.message?.audioBase64));
@@ -1675,7 +1688,7 @@ export function HeySovraOverlayApp({
                     data-placeholder={interimTranscript ? 'false' : 'true'}
                     className="hey-sovra-siri-compact-text"
                   >
-                    {interimTranscript || 'Dinliyorum…'}
+                    {interimTranscript ? <LiveCaption text={interimTranscript} /> : 'Dinliyorum…'}
                   </span>
                 </div>
               ) : isThinking ? (
@@ -2056,7 +2069,7 @@ export function HeySovraOverlayApp({
                       : 'hey-sovra-overlay-interim-text hey-sovra-overlay-interim-placeholder'
                   }
                 >
-                  {interimTranscript || 'Dinliyorum… konuşabilirsin'}
+                  {interimTranscript ? <LiveCaption text={interimTranscript} /> : 'Dinliyorum… konuşabilirsin'}
                 </span>
               </div>
             ) : null}

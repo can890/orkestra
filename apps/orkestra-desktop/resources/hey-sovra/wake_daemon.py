@@ -658,7 +658,8 @@ def _followup_threshold(noise_floor: float, wake_peak_rms: float = 0.0) -> float
     """Başlangıçta hem ortamı hem de yakın uyandırma sesini referans al."""
     if wake_peak_rms <= 0:
         return _vad_threshold(noise_floor)
-    return max(VAD_MIN_RMS, noise_floor * 1.5, min(0.067, wake_peak_rms * 0.22))
+    wake_limit = min(0.067, max(0.020, _vad_threshold(noise_floor)) / 0.72)
+    return max(VAD_MIN_RMS, noise_floor * 1.5, min(wake_limit, wake_peak_rms * 0.22))
 
 
 def _quiet_background(frames: list[bytes], threshold: float, np_mod: object) -> list[bytes]:
@@ -902,6 +903,8 @@ def _post_bridge_wake_ex(payload: dict[str, object]) -> tuple[bool, bool]:
     Mac, telefon ve saat aynı "Hey Sovra"yı duyduysa Sovra yalnız en net duyana izin verir;
     `granted` false ise Mac sessiz kalır (ses çalmaz, dinlemez).
     """
+    preview = payload.get("phase") == "partial"
+    route = "partial" if preview else "wake"
     for bridge_file in _candidate_bridge_files():
         if not bridge_file.is_file():
             continue
@@ -913,7 +916,7 @@ def _post_bridge_wake_ex(payload: dict[str, object]) -> tuple[bool, bool]:
                 continue
             body = json.dumps(payload).encode("utf-8")
             req = urllib.request.Request(
-                f"http://127.0.0.1:{port}/wake",
+                f"http://127.0.0.1:{port}/{route}",
                 data=body,
                 method="POST",
                 headers={
@@ -921,7 +924,9 @@ def _post_bridge_wake_ex(payload: dict[str, object]) -> tuple[bool, bool]:
                     "Authorization": f"Bearer {token}",
                 },
             )
-            with urllib.request.urlopen(req, timeout=3.0) as resp:
+            with urllib.request.urlopen(req, timeout=0.08 if preview else 3.0) as resp:
+                if preview:
+                    return True, True
                 if 200 <= resp.status < 300:
                     granted = True
                     try:
@@ -1108,6 +1113,38 @@ def _verify_wake(
     return speaker_lock.check(captured[start:start + 12], bridge_meta_cache, "uyandırma")
 
 
+class _Caption:
+    """Komut çözümünden bağımsız, yalnızca dinleme penceresine giden ara yazı."""
+    def __init__(self, engine, hints, np):
+        self.engine, self.np = engine, np
+        self.stream = None
+        self.hints = hints
+        self.last = ""
+        self.count = 0
+        self.failed = False
+
+    def push(self, frames):
+        if self.failed:
+            return
+        try:
+            if self.stream is None:
+                self.stream = self.engine.create_stream(self.hints) if self.hints else self.engine.create_stream()
+            data = self.np.frombuffer(b"".join(frames[self.count:]), dtype=self.np.int16)
+            self.count = len(frames)
+            self.stream.accept_waveform(SAMPLE_RATE, (data.astype(self.np.float32) / 32768.0).tolist())
+            while self.engine.is_ready(self.stream):
+                self.engine.decode_stream(self.stream)
+            text = str(self.engine.get_result(self.stream) or "").strip()
+            matched, tail, _ = detect_hey_sovra_wake(text)
+            if matched:
+                text = tail
+            if text and text != self.last:
+                self.last = text
+                _post_bridge_wake({"phase": "partial", "text": text})
+        except Exception:
+            self.failed = True
+
+
 def _capture_followup_command(
     audio_proc: subprocess.Popen[bytes],
     np_mod: object,
@@ -1115,14 +1152,16 @@ def _capture_followup_command(
     bridge_meta_cache: dict[str, object],
     ignore_suppress_until_ms: float = 0.0,
     wake_peak_rms: float = 0.0,
+    caption=None,
+    seed=None,
 ) -> tuple[list[bytes], float, bool]:
     """Aynı akışta dinle. Bildirim sesi sırasında gelen ilk heceleri de tamponda tut."""
     if audio_proc.stdout is None:
         return [], noise_floor, False
 
     pre_roll: collections.deque[bytes] = collections.deque(maxlen=PRE_ROLL_FRAMES)
-    captured: list[bytes] = []
-    voiced = quiet = 0
+    captured: list[bytes] = list(seed or [])
+    voiced, quiet = len(captured), 0
     start_level = _followup_threshold(noise_floor, wake_peak_rms)
     keep_level = start_level * 0.72
     for elapsed in range(FOLLOWUP_WAIT_FRAMES + FOLLOWUP_MAX_FRAMES):
@@ -1150,7 +1189,9 @@ def _capture_followup_command(
             captured = list(pre_roll)
             pre_roll.clear()
             voiced, quiet = 1, 0
-            keep_level = max(start_level * 0.72, min(0.048, rms * 0.20))
+            # Yüksek başlayan komutta devam eşiğini ortam gürültüsüne göre sınırla.
+            ceiling = max(0.020, _vad_threshold(noise_floor))
+            keep_level = min(ceiling, max(start_level * 0.72, min(0.048, rms * 0.20)))
             continue
 
         captured.append(frame)
@@ -1164,6 +1205,8 @@ def _capture_followup_command(
             pre_roll.extend(captured[-2:])
             captured.clear()
             continue
+        if caption and voiced >= FOLLOWUP_MIN_VOICED_FRAMES:
+            caption.push(captured)
         if quiet >= FOLLOWUP_SILENCE_FRAMES or len(captured) >= FOLLOWUP_MAX_FRAMES:
             # Son bir saniyede ortam gerçekten sustuysa düşük sesli son heceleri de sakla.
             margin = 9 if quiet >= 10 and _peak_rms(captured[-10:], np_mod) < 0.008 else 4
@@ -1195,7 +1238,7 @@ def _decode_utterance(
     levels = sorted((_pcm16_rms(frame, np_mod) for frame in frames), reverse=True)
     if len(levels) >= 3:
         # Tek bir darbe eşiği yükseltip normal sesi silmesin.
-        level = max(VAD_MIN_RMS * 0.65, min(0.04, levels[2] * 0.16))
+        level = max(VAD_MIN_RMS * 0.65, min(0.020, levels[2] * 0.16))
         frames = _quiet_background(frames, level, np_mod)
     raw = b"".join(frames)
     samples = np_mod.frombuffer(raw, dtype=np_mod.int16).astype(np_mod.float32) / 32768.0
@@ -1409,6 +1452,7 @@ def run_daemon() -> int:
                             bridge_meta_cache,
                             ignore_suppress_until_ms=suppressed_broken_until_ms,
                             wake_peak_rms=_peak_rms(barge_candidate, np),
+                            caption=_Caption(recognizer, hotwords_encoded, np) if bridge_reached else None,
                         )
                     finally:
                         _restore_macos_media(duck_state)
@@ -1469,6 +1513,16 @@ def run_daemon() -> int:
 
                 wake_candidate: tuple[list[bytes], str, str] | None = None
                 bare_phrase = ""
+                seed = None
+                # Tek nefeste söylenen uzun komutun sonunu beklemeden dinleme ekranını aç.
+                if len(speech_frames) in (16, 24) and time.monotonic() - last_wake_at >= WAKE_COOLDOWN_SEC:
+                    try:
+                        early = _decode_utterance(recognizer, hotwords_encoded, speech_frames, np)
+                        matched, tail, phrase = detect_hey_sovra_wake(early)
+                        if matched and tail and not silent_frames:
+                            bare_phrase, seed = phrase, list(speech_frames)
+                    except Exception:
+                        pass
                 if silent_frames == BARE_WAKE_SILENCE_FRAMES and (
                     time.monotonic() - last_wake_at >= WAKE_COOLDOWN_SEC
                 ):
@@ -1576,7 +1630,8 @@ def run_daemon() -> int:
                     try:
                         if fresh_duck:
                             duck_state = _duck_macos_media()
-                        _play_wake_chime()
+                        if not seed:
+                            _play_wake_chime()
                         if not bridge_reached:
                             _open_deep_link(phase="listening")
 
@@ -1592,6 +1647,8 @@ def run_daemon() -> int:
                                 noise_floor,
                                 bridge_meta_cache,
                                 wake_peak_rms=wake_peak,
+                                seed=seed,
+                                caption=_Caption(recognizer, hotwords_encoded, np) if bridge_reached else None,
                             )
                             if not stream_ok or len(followup_frames) < 4:
                                 break
@@ -1610,6 +1667,7 @@ def run_daemon() -> int:
                                 followup_cmd = re_tail if re_matched else followup_raw.strip()
                             if followup_cmd:
                                 break
+                            seed = None
                             _log(
                                 f"Takip sesi anlaşılamadı ({len(followup_frames)} kare, "
                                 f"çözüm={followup_raw!r}); yeniden dinleniyor"
@@ -1626,7 +1684,7 @@ def run_daemon() -> int:
                     if followup_cmd:
                         _log(f"Takip komutu algılandı: {followup_cmd!r}")
                         if not _post_bridge_wake(
-                            _command_payload(followup_cmd, followup_frames, has_wake=False)
+                            _command_payload(followup_cmd, followup_frames, has_wake=bool(seed))
                         ):
                             _open_deep_link(followup_cmd)
                     else:

@@ -303,11 +303,13 @@ describe('MacWakeDaemonController', () => {
   it('starts a localhost Bearer-protected wake bridge, writes bridge JSON atomically with mediaDuckOnWake, handles /wake, and cleans up on stop', async () => {
     const fs = createMemoryFs();
     const onWake = vi.fn();
+    const onPartial = vi.fn();
     const controller = new MacWakeDaemonController({
       userDataDir: '/tmp/userData',
       homeDir: '/Users/tester',
       platform: 'darwin',
       onWake,
+      onPartial,
       fs,
       exec: vi.fn(async () => ({ stdout: '', stderr: '' })),
     });
@@ -334,6 +336,15 @@ describe('MacWakeDaemonController', () => {
       body: JSON.stringify({ commandText: 'test' }),
     });
     expect(unauth.status).toBe(401);
+    expect(onWake).not.toHaveBeenCalled();
+
+    const partial = await fetch(`http://127.0.0.1:${bridge!.port}/partial`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${bridge!.token}` },
+      body: JSON.stringify({ text: 'bugün hava' }),
+    });
+    expect(partial.status).toBe(200);
+    expect(onPartial).toHaveBeenCalledWith('bugün hava');
     expect(onWake).not.toHaveBeenCalled();
 
     // Doğru token -> 200 ve onWake tetiklenir
@@ -1095,6 +1106,12 @@ describe('MacWakeDaemonController', () => {
         '    return wd._capture_followup_command(SimpleNamespace(stdout=True), np, 0.004, cache, wake_peak_rms=0.2)',
         'captured, _, ok = capture([voice] * 170 + [quiet] * 24)',
         'assert ok and captured[:170] == [voice] * 170',
+        'normal = np.full(wd.FRAME_SAMPLES, 1000, dtype=np.int16).tobytes()',
+        'started, _, ok = capture([normal] * 8 + [quiet] * 24)',
+        'assert ok and started[:8] == [normal] * 8',
+        'lower = np.full(wd.FRAME_SAMPLES, 750, dtype=np.int16).tobytes()',
+        'continued, _, ok = capture([voice] * 5 + [lower] * 28 + [quiet] * 24)',
+        'assert ok and continued[5:33] == [lower] * 28',
         'soft = np.full(wd.FRAME_SAMPLES, 480, dtype=np.int16).tobytes()',
         'soft_end, _, ok = capture([voice] * 5 + [soft] * 6 + [quiet] * 22)',
         'assert ok and soft_end[5:11] == [soft] * 6',

@@ -865,6 +865,12 @@ export function HeySovraDock({
             if (event.channel && event.channel !== DESKTOP_CHANNEL) return;
             if (disposed) return;
 
+            if (event.type === 'state' && event.daemonCapturing && event.text) {
+              setInterimTranscript(event.text);
+              return;
+            }
+            if (event.type === 'wake' && event.daemonCapturing) setInterimTranscript('');
+
             if (event.type === 'reply-delta') {
               if (typeof event.text === 'string' && event.text.trim()) {
                 setStreamingReply({

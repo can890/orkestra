@@ -873,6 +873,16 @@ describe('HeySovraOverlayApp', () => {
       intent: 'clarify',
     };
 
+    // Görünürlük henüz güncellenmese bile dock'a ayrılan ses burada çalınmaz.
+    eventListeners[0]?.({
+      type: 'audio',
+      channel: 'desktop',
+      messageId: 'dock-only',
+      audioBase64: btoa('dock-only'),
+      audioMimeType: 'audio/wav',
+    });
+    expect(createdAudios).toHaveLength(0);
+
     eventListeners[0]?.({
       type: 'audio',
       channel: 'desktop',
@@ -1015,6 +1025,11 @@ describe('HeySovraOverlayApp', () => {
         screen.container.querySelector('[data-testid="hey-sovra-overlay-interim-transcript"]')
           ?.textContent
       ).toContain('Orkestra testlerini çalıştır');
+    });
+
+    eventListeners[0]?.({ type: 'state', channel: 'desktop', daemonCapturing: true, text: 'Bugün hava' });
+    await vi.waitFor(() => {
+      expect(screen.container.querySelector('[data-testid="hey-sovra-overlay-interim-transcript"] strong')?.textContent).toBe('hava');
     });
   });
 

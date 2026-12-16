@@ -127,6 +127,7 @@ export type MacWakeDaemonOptions = {
   readonly appPath?: string;
   readonly appVersion?: string;
   readonly deepLinkScheme?: string;
+  readonly onPartial?: (text: string) => void;
   /** `false` dönerse Mac uyanmayı başka cihaza bırakır (servis sessiz kalır). */
   readonly onWake: (payload: WakeBridgePayload) => void | boolean | Promise<void | boolean>;
   readonly logger?: Pick<Logger, 'info' | 'warn' | 'debug'>;
@@ -1263,7 +1264,7 @@ export class MacWakeDaemonController {
     }
 
     const url = req.url?.split('?')[0] ?? '';
-    if (url !== '/wake') {
+    if (url !== '/wake' && url !== '/partial') {
       send(404, { ok: false, error: 'not_found' });
       return;
     }
@@ -1286,6 +1287,21 @@ export class MacWakeDaemonController {
       }
     } catch {
       send(400, { ok: false, error: 'read_failed' });
+      return;
+    }
+
+    if (url === '/partial') {
+      try {
+        const value = JSON.parse(rawBody)?.text;
+        if (typeof value !== 'string' || !value.trim()) {
+          send(400, { ok: false });
+          return;
+        }
+        this.options.onPartial?.(value.trim().slice(-4000));
+        send(200, { ok: true });
+      } catch {
+        send(400, { ok: false });
+      }
       return;
     }
 

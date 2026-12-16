@@ -2397,6 +2397,14 @@ export class HeySovraService {
     });
   }
 
+  handleDaemonPartial(text: string): void {
+    if (this.disposed || this.channels.desktop.listeningState !== 'listening') return;
+    // Ara yazı yalnızca ekranda gösterilir, konuşma geçmişine eklenmez.
+    this.eventHost.emit(undefined, {
+      type: 'state', channel: 'desktop', daemonCapturing: true, text,
+    });
+  }
+
   /**
    * Mac uyandırma servisinden gelen bildirim: önce hakemlik beklenir (kaybederse Mac sessiz kalır,
    * "duydum" sesi ve dinleme ekranı açılmaz), kazanırsa uyanma arka planda işlenir.
